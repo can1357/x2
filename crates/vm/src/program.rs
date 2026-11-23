@@ -2481,6 +2481,8 @@ enum MainSource<'a> {
     File(&'a str),
     /// A compiled (`.pyc`) script file at this absolute path.
     Compiled(&'a str),
+    /// A `TypeScript`/`JavaScript` script file at this absolute path.
+    TypeScript(&'a str),
     /// The program text of `-c`.
     Command(&'a str),
     /// The program read from stdin.
@@ -2521,6 +2523,9 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     if is_pyc_file(path, &raw) {
         return finish(vm, inspect, |vm| run_compiled_main(vm, path, raw));
     }
+    if is_ts_or_js_file(Path::new(path)) {
+        return finish(vm, inspect, |vm| run_ts_main(vm, path, raw));
+    }
     let raw = if flags(vm).skip_first_line {
         // CPython pushes the first newline back, so line numbers stay the same.
         raw.iter()
@@ -2547,6 +2552,37 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
 fn is_pyc_file(path: &str, raw: &[u8]) -> bool {
     let magic = source::pyc_magic_number_token().to_le_bytes();
     path.ends_with(".pyc") || raw.get(..2) == Some(&magic[..2])
+}
+
+/// Whether `path` names a `TypeScript` or `JavaScript` file (`.ts`, `.mts`, `.cts`, `.js`,
+/// `.mjs`, `.cjs`, in any ASCII case), which runs through the `TypeScript` compiler.
+fn is_ts_or_js_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["ts", "mts", "cts", "js", "mjs", "cjs"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Runs a `TypeScript`/`JavaScript` main: `__main__` gets the script's file attributes and
+/// the JS globals as its builtins; a rejected program raises `SyntaxError`.
+fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResult<()> {
+    crate::js_runtime::register_ts_loader(import::load_ts_module);
+    crate::js_runtime::ensure_installed(vm)?;
+    let source = String::from_utf8(raw).map_err(|error| {
+        vm.rt.raise(
+            Exc::SyntaxError,
+            format_args!(
+                "Non-UTF-8 code starting at byte {} in file {path}",
+                error.utf8_error().valid_up_to()
+            ),
+        )
+    })?;
+    let code = import::compile_ts(vm, &source, path)?;
+    let namespace = new_main(vm, MainSource::TypeScript(path))?;
+    import::exec_ts_code(vm, namespace, code)
 }
 
 /// Runs a `.pyc` main without invoking its importlib loader.
@@ -2934,12 +2970,15 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let main = module::new(&mut vm.rt, name)?;
     let namespace = module::namespace(main);
     let script_file = match main_source {
-        MainSource::File(path) | MainSource::Compiled(path) => main_path_value(vm, path)?,
+        MainSource::File(path) | MainSource::Compiled(path) | MainSource::TypeScript(path) => {
+            main_path_value(vm, path)?
+        }
         _ => Value::NONE,
     };
     let loader = match main_source {
         MainSource::File(_) => import::main_source_loader(vm, name, script_file)?,
         MainSource::Compiled(_) => import::main_sourceless_loader(vm, name, script_file)?,
+        MainSource::TypeScript(_) => import::main_ts_loader(vm, name, script_file)?,
         MainSource::Command(_)
         | MainSource::Stdin
         | MainSource::Module
@@ -2963,7 +3002,9 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let builtins_key = vm.rt.name(Name::Builtins);
     dict::setitem(&mut vm.rt, namespace, builtins_key, builtins)?;
     let file = match main_source {
-        MainSource::File(_) | MainSource::Compiled(_) => Some(script_file),
+        MainSource::File(_) | MainSource::Compiled(_) | MainSource::TypeScript(_) => {
+            Some(script_file)
+        }
         MainSource::Stdin => Some(intern::intern_static(&mut vm.rt, "<stdin>")?),
         MainSource::Command(_) | MainSource::Module | MainSource::Interactive => None,
     };

@@ -1,0 +1,1224 @@
+//! The JS globals dict: `console`, `Math`, the `Object`/`Array`/`String`/`Number`/`Boolean`
+//! constructors, the `Error` family, `parseInt`/`parseFloat`/`isNaN`/`isFinite`.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use abi::Value;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::typeobj::Type;
+use objects::{
+    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, container, mro,
+    repr, typeops,
+};
+
+use super::collections::{entries_of, is_map, is_regexp, is_set, regexp_type};
+use super::ops_helpers::{
+    get_prop, is_js_space, is_primitive, number_of, same_value_zero, set_prop, to_text,
+};
+use super::protos::has_own;
+use super::{
+    JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_FUNCTION_PROTO_KEY, JS_MAP_TYPE, JS_NUMBER_PROTO_KEY,
+    JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE, JS_SET_TYPE,
+    JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, PROTO_FIELD, TypeKey,
+    add_natives, arg, from_utf16, int_value, is_callable, is_proto_dict, js_strict_eq,
+    js_to_number, js_to_string, js_to_uint32, js_truthy, name, new_proto_dict_rt, new_str,
+    number_value, own_keys, proto_dict_proto, put, range_error, registered, rust_text, state_rt,
+    type_error, type_namespace, type_rt,
+};
+use crate::state::VmThread;
+
+/// `Object` (the constructor class).
+static JS_OBJECT_CTOR: TypeKey = TypeKey::new("js.Object");
+/// `Array` (the constructor class).
+static JS_ARRAY_CTOR: TypeKey = TypeKey::new("js.Array");
+/// `String` (the constructor class).
+static JS_STRING_CTOR: TypeKey = TypeKey::new("js.String");
+/// `Number` (the constructor class).
+static JS_NUMBER_CTOR: TypeKey = TypeKey::new("js.Number");
+/// `Boolean` (the constructor class).
+static JS_BOOLEAN_CTOR: TypeKey = TypeKey::new("js.Boolean");
+
+/// A native function of the globals: no receiver, any number of arguments.
+const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+/// A static method of a constructor class.
+const fn static_fn(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::static_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+/// A constructor's `__new__` (receives the class, then the arguments).
+const fn constructor(f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+/// Whether `ctor` is the JS `Array` class.
+pub fn is_array_ctor(rt: &Rt, ctor: Value) -> bool {
+    type_rt(rt, &JS_ARRAY_CTOR).is_some_and(|ty| ty.value(rt) == ctor)
+}
+
+/// Whether `ctor` is the JS `Object` class.
+pub fn is_object_ctor(rt: &Rt, ctor: Value) -> bool {
+    type_rt(rt, &JS_OBJECT_CTOR).is_some_and(|ty| ty.value(rt) == ctor)
+}
+
+/// Creates the globals dict (the prototypes and collection types already exist).
+pub fn install(vm: &mut VmThread) -> PyResult<Value> {
+    let globals_value = dict::new(&mut vm.rt)?;
+    let globals = Gc::<Dict>::exact(globals_value).expect("fresh dict");
+    // Class lowering (`__build_class__`, `super`, decorators) uses these Python builtins.
+    let python = vm.builtins();
+    if let Some(python) = Gc::<Dict>::downcast(python) {
+        for key in ["__build_class__", "super", "property", "staticmethod", "classmethod"] {
+            let key = name(&mut vm.rt, key)?;
+            if let Some(value) = dict::lookup(&mut vm.rt, python, key)? {
+                dict::setitem(&mut vm.rt, globals, key, value)?;
+            }
+        }
+    }
+    let rt = &mut vm.rt;
+    put(rt, globals, "undefined", Value::UNDEFINED)?;
+    put(rt, globals, "NaN", Value::from_f64(f64::NAN))?;
+    put(rt, globals, "Infinity", Value::from_f64(f64::INFINITY))?;
+    put(rt, globals, "globalThis", globals_value)?;
+    add_natives(rt, globals, GLOBAL_FUNCTIONS)?;
+
+    let console = dict::new(rt)?;
+    add_natives(rt, Gc::<Dict>::exact(console).expect("fresh dict"), CONSOLE_FUNCTIONS)?;
+    put(rt, globals, "console", console)?;
+
+    let math = dict::new(rt)?;
+    let math_dict = Gc::<Dict>::exact(math).expect("fresh dict");
+    add_natives(rt, math_dict, MATH_FUNCTIONS)?;
+    for (key, value) in [
+        ("PI", core::f64::consts::PI),
+        ("E", core::f64::consts::E),
+        ("LN2", core::f64::consts::LN_2),
+        ("LN10", core::f64::consts::LN_10),
+        ("LOG2E", core::f64::consts::LOG2_E),
+        ("LOG10E", core::f64::consts::LOG10_E),
+        ("SQRT2", core::f64::consts::SQRT_2),
+        ("SQRT1_2", core::f64::consts::FRAC_1_SQRT_2),
+    ] {
+        put(rt, math_dict, key, Value::from_f64(value))?;
+    }
+    put(rt, globals, "Math", math)?;
+
+    let json = super::json::install(rt)?;
+    put(rt, globals, "JSON", json)?;
+
+    install_constructors(rt, globals)?;
+    install_errors(rt, globals)?;
+    for (key, ty) in [("Map", &JS_MAP_TYPE), ("Set", &JS_SET_TYPE)] {
+        let ty = registered(rt, ty)?;
+        let class = ty.value(rt);
+        put(rt, globals, key, class)?;
+    }
+    let regexp = regexp_type(rt)?.value(rt);
+    put(rt, globals, "RegExp", regexp)?;
+    Ok(globals_value)
+}
+
+/// Creates a constructor class and adds it to the globals with its `prototype`.
+fn constructor_class(
+    rt: &mut Rt,
+    globals: Gc<Dict>,
+    key: &'static TypeKey,
+    class_name: &'static str,
+    methods: &'static [MethodDef],
+    proto: Option<&'static super::StateKey>,
+) -> PyResult<Gc<Type>> {
+    let base = rt.ty(BuiltinType::Object);
+    let ty = typeops::new_static_type(
+        rt,
+        &typeops::StaticTypeSpec {
+            name: class_name,
+            module: "js",
+            doc: None,
+            layout: base.layout(),
+            flags: TypeFlags::NONE,
+            methods,
+        },
+        &[base],
+    )?;
+    super::vm_of(rt).register_type(key, ty);
+    if let Some(proto) = proto {
+        let proto = state_rt(rt, proto);
+        put(rt, type_namespace(ty), "prototype", proto)?;
+    }
+    let class = ty.value(rt);
+    put(rt, globals, class_name, class)?;
+    Ok(ty)
+}
+
+/// `Object`, `Array`, `String`, `Number`, `Boolean`.
+fn install_constructors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    constructor_class(rt, globals, &JS_OBJECT_CTOR, "Object", OBJECT_STATICS, Some(&JS_OBJECT_PROTO_KEY))?;
+    constructor_class(rt, globals, &JS_ARRAY_CTOR, "Array", ARRAY_STATICS, Some(&JS_ARRAY_PROTO_KEY))?;
+    constructor_class(rt, globals, &JS_STRING_CTOR, "String", STRING_STATICS, Some(&JS_STRING_PROTO_KEY))?;
+    let number = constructor_class(rt, globals, &JS_NUMBER_CTOR, "Number", NUMBER_STATICS, Some(&JS_NUMBER_PROTO_KEY))?;
+    constructor_class(rt, globals, &JS_BOOLEAN_CTOR, "Boolean", BOOLEAN_STATICS, None)?;
+    let namespace = type_namespace(number);
+    for (key, value) in [
+        ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
+        ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+        ("MAX_VALUE", f64::MAX),
+        ("MIN_VALUE", 5e-324),
+        ("EPSILON", f64::EPSILON),
+        ("NaN", f64::NAN),
+        ("POSITIVE_INFINITY", f64::INFINITY),
+        ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+    ] {
+        put(rt, namespace, key, Value::from_f64(value))?;
+    }
+    for key in ["parseInt", "parseFloat"] {
+        let key_value = name(rt, key)?;
+        if let Some(function) = dict::lookup(rt, globals, key_value)? {
+            dict::setitem(rt, namespace, key_value, function)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Global functions.
+// ---------------------------------------------------------------------------------------
+
+static GLOBAL_FUNCTIONS: &[MethodDef] = &[
+    function("parseInt", parse_int),
+    function("parseFloat", parse_float),
+    function("isNaN", is_nan),
+    function("isFinite", is_finite),
+];
+
+/// `parseInt(string, radix)`.
+fn parse_int(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = to_text(rt, arg(args, 0))?;
+    let mut text = text.trim_start_matches(is_js_space);
+    let negative = text.starts_with('-');
+    if negative || text.starts_with('+') {
+        text = &text[1..];
+    }
+    let mut radix = if arg(args, 1).is_undefined() { 0 } else { super::js_to_int32(rt, args[1])? };
+    if radix != 0 && !(2..=36).contains(&radix) {
+        return Ok(Value::from_f64(f64::NAN));
+    }
+    if (radix == 0 || radix == 16) && (text.starts_with("0x") || text.starts_with("0X")) {
+        text = &text[2..];
+        radix = 16;
+    }
+    if radix == 0 {
+        radix = 10;
+    }
+    let radix = u32::try_from(radix).unwrap_or(10);
+    let digits: Vec<u32> = text.chars().map_while(|c| c.to_digit(radix)).collect();
+    if digits.is_empty() {
+        return Ok(Value::from_f64(f64::NAN));
+    }
+    let value = digits.iter().fold(0.0_f64, |acc, &d| acc.mul_add(f64::from(radix), f64::from(d)));
+    Ok(number_value(if negative { -value } else { value }))
+}
+
+/// The longest prefix of `text` that is a `StrDecimalLiteral`, parsed.
+pub fn parse_float_text(text: &str) -> f64 {
+    let text = text.trim_start_matches(is_js_space);
+    let (sign, body) = match text.as_bytes().first() {
+        Some(b'-') => (-1.0, &text[1..]),
+        Some(b'+') => (1.0, &text[1..]),
+        _ => (1.0, text),
+    };
+    if body.starts_with("Infinity") {
+        return sign * f64::INFINITY;
+    }
+    let bytes = body.as_bytes();
+    let mut end = 0;
+    let mut digits = 0;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+        digits += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'.' {
+        end += 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return f64::NAN;
+    }
+    if end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
+        let mut exp_end = end + 1;
+        if exp_end < bytes.len() && (bytes[exp_end] == b'+' || bytes[exp_end] == b'-') {
+            exp_end += 1;
+        }
+        let exp_digits_start = exp_end;
+        while exp_end < bytes.len() && bytes[exp_end].is_ascii_digit() {
+            exp_end += 1;
+        }
+        if exp_end > exp_digits_start {
+            end = exp_end;
+        }
+    }
+    sign * body[..end].parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// `parseFloat(string)`.
+fn parse_float(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = to_text(rt, arg(args, 0))?;
+    Ok(Value::from_f64(parse_float_text(&text)))
+}
+
+/// `isNaN(x)`.
+fn is_nan(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(js_to_number(rt, arg(args, 0))?.is_nan()))
+}
+
+/// `isFinite(x)`.
+fn is_finite(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(js_to_number(rt, arg(args, 0))?.is_finite()))
+}
+
+// ---------------------------------------------------------------------------------------
+// console.
+// ---------------------------------------------------------------------------------------
+
+static CONSOLE_FUNCTIONS: &[MethodDef] = &[
+    function("log", console_log),
+    function("info", console_log),
+    function("debug", console_log),
+    function("error", console_error),
+    function("warn", console_error),
+    function("trace", console_error),
+    function("assert", console_assert),
+];
+
+/// Writes `text` to `sys.<stream>`.
+fn write_stream(rt: &mut Rt, stream: &'static str, text: &str) -> PyResult<()> {
+    let sys = super::vm_of(rt).interpreter().sys_module();
+    let key = name(rt, stream)?;
+    let Some(target) = attribute::getattr_opt(rt, sys, key)? else {
+        return Ok(());
+    };
+    if target.is_none() {
+        return Ok(());
+    }
+    let write_key = name(rt, "write")?;
+    let write = attribute::getattr(rt, target, write_key)?;
+    let text = new_str(rt, text)?;
+    call::call(rt, write, &[text], Value::NONE)?;
+    Ok(())
+}
+
+/// The `console.log` line for `args`: strings raw, everything else inspected.
+fn format_line(rt: &mut Rt, args: &[Value]) -> PyResult<String> {
+    let mut line = String::new();
+    for (index, &value) in args.iter().enumerate() {
+        if index > 0 {
+            line.push(' ');
+        }
+        if value.is_str() {
+            line.push_str(&to_text(rt, value)?);
+        } else {
+            line.push_str(&inspect(rt, value, 0)?);
+        }
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+fn console_log(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let line = format_line(rt, args)?;
+    write_stream(rt, "stdout", &line)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn console_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let line = format_line(rt, args)?;
+    write_stream(rt, "stderr", &line)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn console_assert(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if js_truthy(arg(args, 0)) {
+        return Ok(Value::UNDEFINED);
+    }
+    let mut line = String::from("Assertion failed");
+    if args.len() > 1 {
+        line.push_str(": ");
+        let rest = format_line(rt, &args[1..])?;
+        line.push_str(&rest);
+    } else {
+        line.push('\n');
+    }
+    write_stream(rt, "stderr", &line)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// A string quoted the way Node's inspector shows it.
+fn quote(text: &str) -> String {
+    let delimiter = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(delimiter);
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            c if c == delimiter => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(delimiter);
+    out
+}
+
+/// Whether `key` prints unquoted as an object key.
+fn is_identifier(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Joins inspected entries as Node does: one line when short, else one entry per line.
+fn braces(prefix: &str, open: &str, close: &str, entries: &[String], depth: usize) -> String {
+    if entries.is_empty() {
+        return format!("{prefix}{open}{close}");
+    }
+    let total: usize = entries.iter().map(|e| e.len() + 2).sum::<usize>() + prefix.len();
+    if total <= 72 && !entries.iter().any(|e| e.contains('\n')) {
+        return format!("{prefix}{open} {} {close}", entries.join(", "));
+    }
+    let indent = "  ".repeat(depth + 1);
+    let closing = "  ".repeat(depth);
+    let body: Vec<String> = entries.iter().map(|e| format!("{indent}{e}")).collect();
+    format!("{prefix}{open}\n{}\n{closing}{close}", body.join(",\n"))
+}
+
+/// The name of a function or class, if any.
+fn function_name(rt: &mut Rt, value: Value) -> PyResult<String> {
+    let key = name(rt, "__name__")?;
+    Ok(match attribute::getattr_opt(rt, value, key)? {
+        Some(n) => Gc::<Str>::exact(n).map_or_else(String::new, rust_text),
+        None => String::new(),
+    })
+}
+
+/// Node-style `util.inspect` of `value` at nesting `depth`.
+pub fn inspect(rt: &mut Rt, value: Value, depth: usize) -> PyResult<String> {
+    if let Some(text) = Gc::<Str>::exact(value) {
+        return Ok(if depth == 0 { rust_text(text) } else { quote(&rust_text(text)) });
+    }
+    if is_primitive(value) || !value.is_heap() {
+        if value.is_float() && value.as_f64() == 0.0 && value.as_f64().is_sign_negative() {
+            return Ok("-0".into());
+        }
+        return to_text(rt, value);
+    }
+    if let Some(items) = Gc::<List>::downcast(value) {
+        if depth > 2 {
+            return Ok("[Array]".into());
+        }
+        let mut entries = Vec::with_capacity(list::len(items));
+        let len = list::len(items);
+        for index in 0..len.min(100) {
+            let item = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
+            entries.push(inspect(rt, item, depth + 1)?);
+        }
+        if len > 100 {
+            entries.push(format!("... {} more items", len - 100));
+        }
+        return Ok(braces("", "[", "]", &entries, depth));
+    }
+    if Gc::<Dict>::downcast(value).is_some() {
+        let prefix = if is_proto_dict(rt, value) && proto_dict_proto(rt, value).is_none() {
+            "[Object: null prototype] "
+        } else {
+            ""
+        };
+        if depth > 2 {
+            return Ok("[Object]".into());
+        }
+        return inspect_properties(rt, value, prefix, depth);
+    }
+    if is_map(rt, value) || is_set(rt, value) {
+        let map = is_map(rt, value);
+        let storage = entries_of(rt, value)?;
+        let mut entries = Vec::new();
+        let mut cursor = 0;
+        while let Some((key, item)) = dict::next_item(storage, &mut cursor) {
+            let shown = inspect(rt, key, depth + 1)?;
+            entries.push(if map { format!("{shown} => {}", inspect(rt, item, depth + 1)?) } else { shown });
+        }
+        let prefix = format!("{}({}) ", if map { "Map" } else { "Set" }, dict::len(storage));
+        return Ok(braces(&prefix, "{", "}", &entries, depth));
+    }
+    if is_regexp(rt, value) {
+        return to_text(rt, value);
+    }
+    let base_exception = rt.ty(BuiltinType::BaseException);
+    if mro::is_subtype(rt.type_of(value), base_exception) {
+        let text = error_text(rt, value)?;
+        return to_text(rt, text);
+    }
+    if let Some(ty) = Gc::<Type>::downcast(value) {
+        let shown = ty.display_name().to_string();
+        return Ok(format!("[class {shown}]"));
+    }
+    if is_callable(rt, value) {
+        let shown = function_name(rt, value)?;
+        return Ok(if shown.is_empty() || shown == "<lambda>" {
+            "[Function (anonymous)]".into()
+        } else {
+            format!("[Function: {shown}]")
+        });
+    }
+    let dunder = name(rt, "__dict__")?;
+    if let Some(namespace) = attribute::getattr_opt(rt, value, dunder)?
+        && Gc::<Dict>::downcast(namespace).is_some()
+    {
+        let class_name = rt.type_of(value).display_name().to_string();
+        if depth > 2 {
+            return Ok(format!("[{class_name}]"));
+        }
+        return inspect_properties(rt, namespace, &format!("{class_name} "), depth);
+    }
+    let shown = repr::repr(rt, value)?;
+    Ok(Gc::<Str>::exact(shown).map_or_else(String::new, rust_text))
+}
+
+/// `{ key: value, … }` for a dict's own entries.
+fn inspect_properties(rt: &mut Rt, value: Value, prefix: &str, depth: usize) -> PyResult<String> {
+    let storage = Gc::<Dict>::downcast(value).expect("caller checked a dict");
+    let mut entries = Vec::with_capacity(dict::len(storage));
+    let mut cursor = 0;
+    while let Some((key, item)) = dict::next_item(storage, &mut cursor) {
+        let key_text = to_text(rt, key)?;
+        let key_shown = if is_identifier(&key_text) { key_text } else { quote(&key_text) };
+        let item_shown = inspect(rt, item, depth + 1)?;
+        entries.push(format!("{key_shown}: {item_shown}"));
+    }
+    Ok(braces(prefix, "{", "}", &entries, depth))
+}
+
+// ---------------------------------------------------------------------------------------
+// Math.
+// ---------------------------------------------------------------------------------------
+
+static MATH_FUNCTIONS: &[MethodDef] = &[
+    function("abs", math_abs),
+    function("floor", math_floor),
+    function("ceil", math_ceil),
+    function("round", math_round),
+    function("trunc", math_trunc),
+    function("sign", math_sign),
+    function("sqrt", math_sqrt),
+    function("cbrt", math_cbrt),
+    function("pow", math_pow),
+    function("min", math_min),
+    function("max", math_max),
+    function("sin", math_sin),
+    function("cos", math_cos),
+    function("tan", math_tan),
+    function("asin", math_asin),
+    function("acos", math_acos),
+    function("atan", math_atan),
+    function("atan2", math_atan2),
+    function("sinh", math_sinh),
+    function("cosh", math_cosh),
+    function("tanh", math_tanh),
+    function("exp", math_exp),
+    function("expm1", math_expm1),
+    function("log", math_log),
+    function("log2", math_log2),
+    function("log10", math_log10),
+    function("log1p", math_log1p),
+    function("clz32", math_clz32),
+    function("imul", math_imul),
+    function("fround", math_fround),
+    function("hypot", math_hypot),
+    function("random", math_random),
+];
+
+/// The first argument as a double.
+fn num_arg(rt: &mut Rt, args: &[Value], index: usize) -> PyResult<f64> {
+    js_to_number(rt, arg(args, index))
+}
+
+/// A one-argument `Math` function on doubles.
+fn unary(rt: &mut Rt, args: &[Value], f: fn(f64) -> f64) -> PyResult<Value> {
+    Ok(Value::from_f64(f(num_arg(rt, args, 0)?)))
+}
+
+/// A rounding function: ints pass through, integral results become ints.
+fn rounding(rt: &mut Rt, args: &[Value], f: fn(f64) -> f64) -> PyResult<Value> {
+    let value = arg(args, 0);
+    if value.is_int() {
+        return Ok(value);
+    }
+    Ok(number_value(f(num_arg(rt, args, 0)?)))
+}
+
+fn math_abs(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    if value.is_int() {
+        return Ok(int_value(value.as_int().abs()));
+    }
+    unary(rt, args, f64::abs)
+}
+fn math_floor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    rounding(rt, args, f64::floor)
+}
+fn math_ceil(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    rounding(rt, args, f64::ceil)
+}
+fn math_round(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    rounding(rt, args, |x| {
+        if !x.is_finite() || x.fract() == 0.0 {
+            return x;
+        }
+        let rounded = (x + 0.5).floor();
+        if rounded == 0.0 && x < 0.0 { -0.0 } else { rounded }
+    })
+}
+fn math_trunc(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    rounding(rt, args, f64::trunc)
+}
+fn math_sign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let x = num_arg(rt, args, 0)?;
+    Ok(if x.is_nan() || x == 0.0 { Value::from_f64(x) } else { int_value(if x > 0.0 { 1 } else { -1 }) })
+}
+fn math_sqrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::sqrt)
+}
+fn math_cbrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::cbrt)
+}
+fn math_pow(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    super::ops_helpers::binop(rt, compiler::opflags::JS_OP_POW, arg(args, 0), arg(args, 1))
+}
+
+/// `Math.min`/`Math.max`.
+fn extreme(rt: &mut Rt, args: &[Value], max: bool) -> PyResult<Value> {
+    if !args.is_empty() && args.iter().all(|v| v.is_int()) {
+        let ints = args.iter().map(|v| v.as_int());
+        let pick = if max { ints.max() } else { ints.min() };
+        return Ok(int_value(pick.unwrap_or(0)));
+    }
+    let mut best = if max { f64::NEG_INFINITY } else { f64::INFINITY };
+    for &value in args {
+        let x = js_to_number(rt, value)?;
+        if x.is_nan() {
+            best = f64::NAN;
+        } else if !best.is_nan() {
+            let better = if max {
+                x > best || (x == 0.0 && best == 0.0 && best.is_sign_negative())
+            } else {
+                x < best || (x == 0.0 && best == 0.0 && x.is_sign_negative())
+            };
+            if better {
+                best = x;
+            }
+        }
+    }
+    Ok(Value::from_f64(best))
+}
+fn math_min(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    extreme(rt, args, false)
+}
+fn math_max(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    extreme(rt, args, true)
+}
+fn math_sin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::sin)
+}
+fn math_cos(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::cos)
+}
+fn math_tan(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::tan)
+}
+fn math_asin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::asin)
+}
+fn math_acos(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::acos)
+}
+fn math_atan(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::atan)
+}
+fn math_atan2(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let y = num_arg(rt, args, 0)?;
+    let x = num_arg(rt, args, 1)?;
+    Ok(Value::from_f64(y.atan2(x)))
+}
+fn math_sinh(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::sinh)
+}
+fn math_cosh(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::cosh)
+}
+fn math_tanh(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::tanh)
+}
+fn math_exp(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::exp)
+}
+fn math_expm1(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::exp_m1)
+}
+fn math_log(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::ln)
+}
+fn math_log2(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::log2)
+}
+fn math_log10(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::log10)
+}
+fn math_log1p(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    unary(rt, args, f64::ln_1p)
+}
+fn math_clz32(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let x = js_to_uint32(rt, arg(args, 0))?;
+    Ok(int_value(i64::from(x.leading_zeros())))
+}
+fn math_imul(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let a = super::js_to_int32(rt, arg(args, 0))?;
+    let b = super::js_to_int32(rt, arg(args, 1))?;
+    Ok(int_value(i64::from(a.wrapping_mul(b))))
+}
+fn math_fround(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let round: fn(f64) -> f64 = |x| f64::from(x as f32);
+    unary(rt, args, round)
+}
+fn math_hypot(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let mut sum = 0.0_f64;
+    let mut infinite = false;
+    let mut nan = false;
+    for &value in args {
+        let x = js_to_number(rt, value)?;
+        infinite |= x.is_infinite();
+        nan |= x.is_nan();
+        sum = x.mul_add(x, sum);
+    }
+    Ok(Value::from_f64(if infinite { f64::INFINITY } else if nan { f64::NAN } else { sum.sqrt() }))
+}
+
+/// The `Math.random` generator state (xorshift64*), seeded from the clock on first use.
+static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn math_random(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let mut state = RANDOM_STATE.load(Ordering::Relaxed);
+    if state == 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15, |d| u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or(1));
+        state = nanos | 1;
+    }
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    RANDOM_STATE.store(state, Ordering::Relaxed);
+    let bits = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+    let fraction = bits as f64 / (1_u64 << 53) as f64;
+    Ok(Value::from_f64(fraction))
+}
+
+// ---------------------------------------------------------------------------------------
+// Object.
+// ---------------------------------------------------------------------------------------
+
+static OBJECT_STATICS: &[MethodDef] = &[
+    constructor(object_new),
+    static_fn("keys", object_keys),
+    static_fn("getOwnPropertyNames", object_keys),
+    static_fn("values", object_values),
+    static_fn("entries", object_entries),
+    static_fn("assign", object_assign),
+    static_fn("create", object_create),
+    static_fn("fromEntries", object_from_entries),
+    static_fn("hasOwn", object_has_own),
+    static_fn("is", object_is),
+    static_fn("freeze", object_identity),
+    static_fn("seal", object_identity),
+    static_fn("preventExtensions", object_identity),
+    static_fn("isFrozen", object_false),
+    static_fn("isSealed", object_false),
+    static_fn("getPrototypeOf", object_get_prototype_of),
+    static_fn("setPrototypeOf", object_set_prototype_of),
+    static_fn("defineProperty", object_define_property),
+];
+
+fn object_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    if value.is_none() || value.is_undefined() || is_primitive(value) {
+        return dict::new(rt);
+    }
+    Ok(value)
+}
+
+/// `ToObject` check for the `Object.*` functions.
+fn require_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if value.is_none() || value.is_undefined() {
+        return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    Ok(value)
+}
+
+fn object_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    Ok(own_keys(rt, obj)?.value(rt))
+}
+
+fn object_values(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    let keys = own_keys(rt, obj)?;
+    let out = list::with_capacity(rt, list::len(keys))?;
+    for index in 0..list::len(keys) {
+        let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+        let value = get_prop(rt, obj, key)?;
+        list::append(rt, out, value)?;
+    }
+    Ok(out.value(rt))
+}
+
+fn object_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    let keys = own_keys(rt, obj)?;
+    let out = list::with_capacity(rt, list::len(keys))?;
+    for index in 0..list::len(keys) {
+        let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+        let value = get_prop(rt, obj, key)?;
+        let pair = list::from_slice(rt, &[key, value])?;
+        list::append(rt, out, pair)?;
+    }
+    Ok(out.value(rt))
+}
+
+fn object_assign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let target = require_object(rt, arg(args, 0))?;
+    for &source in args.iter().skip(1) {
+        if source.is_none() || source.is_undefined() {
+            continue;
+        }
+        let keys = own_keys(rt, source)?;
+        for index in 0..list::len(keys) {
+            let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+            let value = get_prop(rt, source, key)?;
+            set_prop(rt, target, key, value)?;
+        }
+    }
+    Ok(target)
+}
+
+fn object_create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let proto = arg(args, 0);
+    if !proto.is_none() && is_primitive(proto) {
+        return Err(type_error(rt, "Object prototype may only be an Object or null"));
+    }
+    let object_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+    let created = if proto == object_proto { dict::new(rt)? } else { new_proto_dict_rt(rt, proto)? };
+    let properties = arg(args, 1);
+    if !properties.is_undefined() {
+        let keys = own_keys(rt, properties)?;
+        for index in 0..list::len(keys) {
+            let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+            let descriptor = get_prop(rt, properties, key)?;
+            define(rt, created, key, descriptor)?;
+        }
+    }
+    Ok(created)
+}
+
+fn object_from_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let out = dict::new(rt)?;
+    let target = Gc::<Dict>::exact(out).expect("fresh dict");
+    let iterable = arg(args, 0);
+    let source = if is_map(rt, iterable) {
+        let key = name(rt, "entries")?;
+        let entries = attribute::getattr(rt, iterable, key)?;
+        call::call(rt, entries, &[], Value::NONE)?
+    } else {
+        iterable
+    };
+    let iterator = container::iter(rt, source)?;
+    while let Some(entry) = container::next(rt, iterator)? {
+        let key = super::ops_helpers::get_elem(rt, entry, int_value(0))?;
+        let value = super::ops_helpers::get_elem(rt, entry, int_value(1))?;
+        let key = js_to_string(rt, key)?;
+        dict::setitem(rt, target, key, value)?;
+    }
+    Ok(out)
+}
+
+fn object_has_own(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    Ok(Value::from_bool(has_own(rt, obj, arg(args, 1))?))
+}
+
+fn object_is(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (a, b) = (arg(args, 0), arg(args, 1));
+    if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
+        if x == 0.0 && y == 0.0 {
+            return Ok(Value::from_bool(x.is_sign_negative() == y.is_sign_negative()));
+        }
+        return Ok(Value::from_bool(same_value_zero(a, b)));
+    }
+    Ok(Value::from_bool(js_strict_eq(a, b)))
+}
+
+fn object_identity(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(arg(args, 0))
+}
+
+const fn object_false(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    Ok(Value::FALSE)
+}
+
+fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    if is_proto_dict(rt, obj) {
+        return Ok(proto_dict_proto(rt, obj));
+    }
+    let key = if Gc::<Dict>::downcast(obj).is_some() {
+        &JS_OBJECT_PROTO_KEY
+    } else if obj.is_list() {
+        &JS_ARRAY_PROTO_KEY
+    } else if obj.is_str() {
+        &JS_STRING_PROTO_KEY
+    } else if obj.is_int() || obj.is_float() {
+        &JS_NUMBER_PROTO_KEY
+    } else if is_callable(rt, obj) && Gc::<Type>::downcast(obj).is_none() {
+        &JS_FUNCTION_PROTO_KEY
+    } else {
+        return Ok(rt.type_of(obj).value(rt));
+    };
+    Ok(state_rt(rt, key))
+}
+
+fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (obj, proto) = (arg(args, 0), arg(args, 1));
+    if !proto.is_none() && is_primitive(proto) {
+        return Err(type_error(rt, "Object prototype may only be an Object or null"));
+    }
+    if is_proto_dict(rt, obj) {
+        objects::instance::set_field(rt, obj, PROTO_FIELD, proto);
+        return Ok(obj);
+    }
+    if Gc::<Dict>::downcast(obj).is_some() && proto == state_rt(rt, &JS_OBJECT_PROTO_KEY) {
+        return Ok(obj);
+    }
+    Err(type_error(rt, "Object.setPrototypeOf is only supported on objects made by Object.create"))
+}
+
+/// Applies a property descriptor's `value` (accessors are not supported).
+fn define(rt: &mut Rt, obj: Value, key: Value, descriptor: Value) -> PyResult<()> {
+    if Gc::<Dict>::downcast(descriptor).is_none() {
+        return Err(type_error(rt, "Property description must be an object"));
+    }
+    let get = name(rt, "get")?;
+    if !get_prop(rt, descriptor, get)?.is_undefined() {
+        return Err(type_error(rt, "accessor properties are not supported"));
+    }
+    let value_key = name(rt, "value")?;
+    let value = get_prop(rt, descriptor, value_key)?;
+    set_prop(rt, obj, key, value)
+}
+
+fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    let key = js_to_string(rt, arg(args, 1))?;
+    define(rt, obj, key, arg(args, 2))?;
+    Ok(obj)
+}
+
+// ---------------------------------------------------------------------------------------
+// Array, String, Number, Boolean.
+// ---------------------------------------------------------------------------------------
+
+static ARRAY_STATICS: &[MethodDef] = &[
+    constructor(array_new),
+    static_fn("isArray", array_is_array),
+    static_fn("from", array_from),
+    static_fn("of", array_of),
+];
+
+fn array_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if args.len() == 1 && (args[0].is_int() || args[0].is_float()) {
+        let n = number_of(args[0]).unwrap_or(f64::NAN);
+        if !(n >= 0.0 && n.fract() == 0.0 && n < 4_294_967_296.0) {
+            return Err(range_error(rt, "Invalid array length"));
+        }
+        let n = n as usize;
+        let out = list::with_capacity(rt, n)?;
+        super::ops_helpers::resize_list(rt, out, n)?;
+        return Ok(out.value(rt));
+    }
+    list::from_slice(rt, args)
+}
+
+fn array_is_array(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(Gc::<List>::downcast(arg(args, 0)).is_some()))
+}
+
+fn array_from(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let source = arg(args, 0);
+    let map = arg(args, 1);
+    let out = list::with_capacity(rt, 0)?;
+    if source.is_none() || source.is_undefined() {
+        return Err(type_error(rt, "Array.from requires an array-like or iterable object"));
+    }
+    if let Some(text) = Gc::<Str>::exact(source) {
+        for cp in string::code_points(text) {
+            let piece = string::from_code_points(rt, &[cp])?;
+            list::append(rt, out, piece)?;
+        }
+    } else if Gc::<Dict>::downcast(source).is_some() {
+        let length_key = name(rt, "length")?;
+        let length = get_prop(rt, source, length_key)?;
+        let n = js_to_number(rt, length)?;
+        let n = if n.is_nan() { 0 } else { n.clamp(0.0, 4_294_967_295.0) as usize };
+        for index in 0..n {
+            let value = super::ops_helpers::get_elem(rt, source, int_value(i64::try_from(index).unwrap_or(0)))?;
+            list::append(rt, out, value)?;
+        }
+    } else if is_primitive(source) {
+        return Ok(out.value(rt));
+    } else {
+        let iterator = container::iter(rt, source)?;
+        while let Some(item) = container::next(rt, iterator)? {
+            list::append(rt, out, item)?;
+        }
+    }
+    if !map.is_undefined() {
+        for index in 0..list::len(out) {
+            let item = list::item_at(out, index).unwrap_or(Value::UNDEFINED);
+            let at = int_value(i64::try_from(index).unwrap_or(0));
+            let mapped = call::call(rt, map, &[item, at], Value::NONE)?;
+            list::setitem(rt, out, at, mapped)?;
+        }
+    }
+    Ok(out.value(rt))
+}
+
+fn array_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    list::from_slice(rt, args)
+}
+
+static STRING_STATICS: &[MethodDef] = &[
+    constructor(string_new),
+    static_fn("fromCharCode", string_from_char_code),
+    static_fn("fromCodePoint", string_from_code_point),
+];
+
+fn string_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if args.is_empty() {
+        return new_str(rt, "");
+    }
+    js_to_string(rt, args[0])
+}
+
+fn string_from_char_code(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let mut units = Vec::with_capacity(args.len());
+    for &value in args {
+        let unit = js_to_uint32(rt, value)? as u16;
+        units.push(unit);
+    }
+    from_utf16(rt, &units)
+}
+
+fn string_from_code_point(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let mut points = Vec::with_capacity(args.len());
+    for &value in args {
+        let n = js_to_number(rt, value)?;
+        if !(0.0..=1_114_111.0).contains(&n) || n.fract() != 0.0 {
+            return Err(range_error(rt, format_args!("Invalid code point {}", super::ops_helpers::number_to_text(n))));
+        }
+        let point = n as u32;
+        points.push(point);
+    }
+    string::from_code_points(rt, &points)
+}
+
+static NUMBER_STATICS: &[MethodDef] = &[
+    constructor(number_new),
+    static_fn("isNaN", number_is_nan),
+    static_fn("isFinite", number_is_finite),
+    static_fn("isInteger", number_is_integer),
+    static_fn("isSafeInteger", number_is_safe_integer),
+];
+
+fn number_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if args.is_empty() {
+        return Ok(int_value(0));
+    }
+    let value = args[0];
+    if value.is_int() || value.is_float() {
+        return Ok(value);
+    }
+    Ok(number_value(js_to_number(rt, value)?))
+}
+
+fn number_is_nan(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(number_of(arg(args, 0)).is_some_and(f64::is_nan)))
+}
+
+fn number_is_finite(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(number_of(arg(args, 0)).is_some_and(f64::is_finite)))
+}
+
+fn number_is_integer(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(number_of(arg(args, 0)).is_some_and(|x| x.is_finite() && x.fract() == 0.0)))
+}
+
+fn number_is_safe_integer(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(
+        number_of(arg(args, 0)).is_some_and(|x| x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0),
+    ))
+}
+
+static BOOLEAN_STATICS: &[MethodDef] = &[constructor(boolean_new)];
+
+fn boolean_new(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(js_truthy(arg(args, 0))))
+}
+
+// ---------------------------------------------------------------------------------------
+// Errors.
+// ---------------------------------------------------------------------------------------
+
+static ERROR_METHODS: &[MethodDef] = &[
+    MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: error_init }),
+    MethodDef::method("toString", NativeFn::NoArgs(error_text)),
+    MethodDef::method("__str__", NativeFn::NoArgs(error_message)),
+];
+
+/// The JS error classes, most derived first (for naming instances).
+static ERROR_CLASSES: [(&TypeKey, &str); 5] = [
+    (&JS_TYPE_ERROR_TYPE, "TypeError"),
+    (&JS_RANGE_ERROR_TYPE, "RangeError"),
+    (&JS_REFERENCE_ERROR_TYPE, "ReferenceError"),
+    (&JS_SYNTAX_ERROR_TYPE, "SyntaxError"),
+    (&JS_ERROR_TYPE, "Error"),
+];
+
+/// Creates `Error` (an `Exception` subclass) and its subclasses.
+fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    let exception = rt.ty(BuiltinType::Exception);
+    let error = typeops::new_static_type(
+        rt,
+        &typeops::StaticTypeSpec {
+            name: "Error",
+            module: "js",
+            doc: Some("The JavaScript Error class."),
+            layout: exception.layout(),
+            flags: TypeFlags::BASE_TYPE,
+            methods: ERROR_METHODS,
+        },
+        &[exception],
+    )?;
+    super::vm_of(rt).register_type(&JS_ERROR_TYPE, error);
+    let class = error.value(rt);
+    put(rt, globals, "Error", class)?;
+    for &(key, class_name) in &ERROR_CLASSES[..4] {
+        let ty = typeops::new_static_type(
+            rt,
+            &typeops::StaticTypeSpec {
+                name: class_name,
+                module: "js",
+                doc: None,
+                layout: error.layout(),
+                flags: TypeFlags::BASE_TYPE,
+                methods: &[],
+            },
+            &[error],
+        )?;
+        super::vm_of(rt).register_type(key, ty);
+        let class = ty.value(rt);
+        let key = new_str(rt, class_name)?;
+        dict::setitem(rt, globals, key, class)?;
+    }
+    Ok(())
+}
+
+/// `new Error(message?, options?)`: sets `message`, `name` and `cause`.
+fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let message = match arg(args, 0) {
+        v if v.is_undefined() => new_str(rt, "")?,
+        v => js_to_string(rt, v)?,
+    };
+    let message_key = name(rt, "message")?;
+    attribute::setattr(rt, this, message_key, message)?;
+    let actual = rt.type_of(this);
+    let class_name = ERROR_CLASSES
+        .iter()
+        .find(|(key, _)| type_rt(rt, key).is_some_and(|ty| mro::is_subtype(actual, ty)))
+        .map_or("Error", |(_, n)| *n);
+    let name_value = new_str(rt, class_name)?;
+    let name_key = name(rt, "name")?;
+    attribute::setattr(rt, this, name_key, name_value)?;
+    let options = arg(args, 1);
+    if Gc::<Dict>::downcast(options).is_some() {
+        let cause_key = name(rt, "cause")?;
+        if let Some(storage) = Gc::<Dict>::downcast(options)
+            && let Some(cause) = dict::lookup(rt, storage, cause_key)?
+        {
+            attribute::setattr(rt, this, cause_key, cause)?;
+        }
+    }
+    let args_tuple = tuple::from_slice(rt, &[message])?;
+    let args_key = name(rt, "args")?;
+    attribute::setattr(rt, this, args_key, args_tuple)?;
+    Ok(Value::NONE)
+}
+
+/// The `message` of an error, or `str(exc)` for Python exceptions.
+fn error_message(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let key = name(rt, "message")?;
+    match attribute::getattr_opt(rt, this, key)? {
+        Some(message) if message.is_str() => Ok(message),
+        _ => {
+            let key = name(rt, "args")?;
+            if let Some(args) = attribute::getattr_opt(rt, this, key)?
+                && let Some(args) = Gc::<Tuple>::downcast(args)
+                && tuple::len(args) == 1
+            {
+                return js_to_string(rt, tuple::item(args, 0));
+            }
+            let base = rt.ty(BuiltinType::BaseException);
+            let str_method = mro::lookup_name(rt, base, objects::Name::Str);
+            match str_method {
+                Some(method) => call::call_with_self(rt, method, this, &[], Value::NONE),
+                None => new_str(rt, ""),
+            }
+        }
+    }
+}
+
+/// `Error.prototype.toString`: `"name: message"` (or just one when the other is empty).
+pub fn error_text(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let key = name(rt, "name")?;
+    let error_name = match attribute::getattr_opt(rt, this, key)? {
+        Some(n) if n.is_str() => to_text(rt, n)?,
+        _ => rt.type_of(this).display_name().to_string(),
+    };
+    let message = error_message(rt, this)?;
+    let message = to_text(rt, message)?;
+    let mut text = error_name;
+    if !message.is_empty() {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&message);
+    }
+    new_str(rt, &text)
+}

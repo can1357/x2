@@ -391,7 +391,7 @@ pub type TeardownHook = fn(&mut VmThread);
 pub type ThreadExitHook = fn(&mut VmThread);
 
 /// Number of compiler intrinsics ([`compiler::Intrinsic`]).
-const INTRINSICS: usize = 10;
+const INTRINSICS: usize = 17;
 
 /// How many polls in a row a forced GIL switch waits for a recording to end before the
 /// release aborts it (docs/design/threads.md §7.3): a loop recording ends within an iteration,
@@ -2751,6 +2751,13 @@ const fn intrinsic_index(intrinsic: Intrinsic) -> usize {
         Intrinsic::SetTypeParamDefault => 7,
         Intrinsic::SubscriptGeneric => 8,
         Intrinsic::TypeAlias => 9,
+        Intrinsic::JsNew => 10,
+        Intrinsic::JsDeleteProp => 11,
+        Intrinsic::JsEnumKeys => 12,
+        Intrinsic::JsThrowWrap => 13,
+        Intrinsic::JsUnwrapExc => 14,
+        Intrinsic::JsObjectRest => 15,
+        Intrinsic::JsImport => 16,
     }
 }
 

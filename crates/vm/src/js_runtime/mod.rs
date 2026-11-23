@@ -1,0 +1,792 @@
+//! The isolated `JavaScript` runtime used by `TypeScript`/`JavaScript` modules.
+//!
+//! Everything here lives beside Python, never inside it: the JS globals form their own dict
+//! (passed as `Function::builtins` of TS/JS modules), the prototypes of arrays, strings,
+//! objects, numbers and functions are per-interpreter dicts stored under [`StateKey`]s, and
+//! the JS-only types (`JsProtoDict`, `JsThrownValue`, the `Error` family, `Map`, `Set`,
+//! `RegExp`) are registered under [`TypeKey`]s. No Python builtin type or the Python
+//! `builtins` module gains a single attribute.
+//!
+//! [`ensure_installed`] builds all of it lazily, on the first TS/JS script or import.
+
+mod collections;
+mod globals;
+mod json;
+mod ops_helpers;
+mod protos;
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use abi::Value;
+use compiler::{CodeFlags, Intrinsic};
+use objects::descr::{self, BoundMethod, NativeFunction};
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::typeobj::Type;
+use objects::{
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, instance,
+    intern, mro, typeops,
+};
+
+pub use ops_helpers::{
+    js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
+    js_load_method_slow, js_set_elem_slow, js_set_prop_slow, js_strict_eq, js_to_int32,
+    js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof,
+    js_unary_slow,
+};
+
+use crate::function::Function;
+use crate::registry::{StateKey, TypeKey};
+use crate::state::VmThread;
+
+/// The JS globals dict (`console`, `Math`, `undefined`, …) given to TS/JS modules as builtins.
+pub static JS_BUILTINS_KEY: StateKey = StateKey::new("js.builtins");
+/// `Array.prototype`: methods dispatched for exact lists.
+pub static JS_ARRAY_PROTO_KEY: StateKey = StateKey::new("js.Array.prototype");
+/// `String.prototype`: methods dispatched for exact strings.
+pub static JS_STRING_PROTO_KEY: StateKey = StateKey::new("js.String.prototype");
+/// `Object.prototype`: the fallback of every dict.
+pub static JS_OBJECT_PROTO_KEY: StateKey = StateKey::new("js.Object.prototype");
+/// `Number.prototype`: methods dispatched for ints and floats.
+pub static JS_NUMBER_PROTO_KEY: StateKey = StateKey::new("js.Number.prototype");
+/// `Function.prototype`: `call`, `apply`, `bind`.
+pub static JS_FUNCTION_PROTO_KEY: StateKey = StateKey::new("js.Function.prototype");
+/// `Generator.prototype`: `next`, `return`, `throw` returning `{ value, done }`.
+pub static JS_GENERATOR_PROTO_KEY: StateKey = StateKey::new("js.Generator.prototype");
+
+/// `JsProtoDict`: a `dict` subclass whose trailing field 0 is the JS `[[Prototype]]`.
+pub static JS_PROTO_DICT_TYPE: TypeKey = TypeKey::new("JsProtoDict");
+/// `JsThrownValue`: an `Exception` carrying a thrown non-exception JS value in field 0.
+pub static JS_THROWN_VALUE_TYPE: TypeKey = TypeKey::new("JsThrownValue");
+/// JS `Error`.
+pub static JS_ERROR_TYPE: TypeKey = TypeKey::new("Error");
+/// JS `TypeError`.
+pub static JS_TYPE_ERROR_TYPE: TypeKey = TypeKey::new("js.TypeError");
+/// JS `RangeError`.
+pub static JS_RANGE_ERROR_TYPE: TypeKey = TypeKey::new("RangeError");
+/// JS `ReferenceError`.
+pub static JS_REFERENCE_ERROR_TYPE: TypeKey = TypeKey::new("ReferenceError");
+/// JS `SyntaxError`.
+pub static JS_SYNTAX_ERROR_TYPE: TypeKey = TypeKey::new("js.SyntaxError");
+/// JS `Map`.
+pub static JS_MAP_TYPE: TypeKey = TypeKey::new("Map");
+/// JS `Set`.
+pub static JS_SET_TYPE: TypeKey = TypeKey::new("js.Set");
+/// JS `RegExp`.
+pub static JS_REGEXP_TYPE: TypeKey = TypeKey::new("RegExp");
+
+/// The `[[Prototype]]` field of a `JsProtoDict`.
+pub const PROTO_FIELD: u32 = 0;
+/// The thrown-value field of a `JsThrownValue`.
+const THROWN_FIELD: u32 = 0;
+
+/// Loads a `TypeScript`/`JavaScript` source file as a module: `(vm, path, module key)`. The
+/// loader registers the module in `sys.modules` under the key before running its body.
+pub type TsLoaderHook = fn(&mut VmThread, &Path, &str) -> PyResult<Value>;
+
+/// The registered `TypeScript` module loader ([`register_ts_loader`]).
+static TS_LOADER: OnceLock<TsLoaderHook> = OnceLock::new();
+
+/// Connects the `TypeScript` compiler's module loader to `import` from TS/JS code. The first
+/// registration wins.
+pub fn register_ts_loader(hook: TsLoaderHook) {
+    let _ = TS_LOADER.set(hook);
+}
+
+/// Installs the JS runtime into this interpreter once; later calls return at once.
+///
+/// # Errors
+/// Propagates allocation and type-creation failures.
+pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
+    if !vm.state(&JS_BUILTINS_KEY).is_unbound() {
+        return Ok(());
+    }
+    install_core_types(vm)?;
+    protos::install(vm)?;
+    collections::install(vm)?;
+    let builtins = globals::install(vm)?;
+    for (id, def) in [
+        (Intrinsic::JsNew, &JS_NEW),
+        (Intrinsic::JsDeleteProp, &JS_DELETE_PROP),
+        (Intrinsic::JsEnumKeys, &JS_ENUM_KEYS),
+        (Intrinsic::JsThrowWrap, &JS_THROW_WRAP),
+        (Intrinsic::JsUnwrapExc, &JS_UNWRAP_EXC),
+        (Intrinsic::JsObjectRest, &JS_OBJECT_REST),
+        (Intrinsic::JsImport, &JS_IMPORT),
+    ] {
+        let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
+        vm.set_intrinsic(id, value);
+    }
+    vm.set_state(&JS_BUILTINS_KEY, builtins);
+    Ok(())
+}
+
+/// The JS globals dict, installing the runtime first if needed.
+///
+/// # Errors
+/// Propagates [`ensure_installed`]'s failures.
+pub fn builtins_dict(vm: &mut VmThread) -> PyResult<Value> {
+    ensure_installed(vm)?;
+    Ok(vm.state(&JS_BUILTINS_KEY))
+}
+
+/// Whether `value` is a `JsProtoDict` (or an instance of a subclass of it).
+pub fn is_proto_dict(rt: &Rt, value: Value) -> bool {
+    if !value.is_obj() {
+        return false;
+    }
+    // SAFETY: every runtime handed to the JS helpers is the `rt` of a live `VmThread`.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    vm.registered_type(&JS_PROTO_DICT_TYPE)
+        .is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
+}
+
+/// The `[[Prototype]]` of a `JsProtoDict` (`None` for a null prototype); `UNDEFINED` for any
+/// other value.
+pub fn proto_dict_proto(rt: &Rt, value: Value) -> Value {
+    if !is_proto_dict(rt, value) {
+        return Value::UNDEFINED;
+    }
+    match instance::field(rt, value, PROTO_FIELD) {
+        v if v.is_unbound() => Value::NONE,
+        v => v,
+    }
+}
+
+/// A fresh, empty `JsProtoDict` whose prototype is `proto` (`None` for `Object.create(null)`).
+///
+/// # Errors
+/// Propagates allocation failures; raises if the runtime is not installed.
+pub fn new_proto_dict(vm: &mut VmThread, proto: Value) -> PyResult<Value> {
+    new_proto_dict_rt(&mut vm.rt, proto)
+}
+
+/// [`new_proto_dict`] from a runtime.
+pub(crate) fn new_proto_dict_rt(rt: &mut Rt, proto: Value) -> PyResult<Value> {
+    let ty = registered(rt, &JS_PROTO_DICT_TYPE)?;
+    let storage = dict::new_with_type(rt, ty)?;
+    let value = storage.value(rt);
+    instance::set_field(rt, value, PROTO_FIELD, proto);
+    Ok(value)
+}
+
+/// `Array.prototype` (`UNBOUND` before installation).
+pub fn array_proto(vm: &VmThread) -> Value {
+    vm.state(&JS_ARRAY_PROTO_KEY)
+}
+
+/// `String.prototype` (`UNBOUND` before installation).
+pub fn string_proto(vm: &VmThread) -> Value {
+    vm.state(&JS_STRING_PROTO_KEY)
+}
+
+/// `Object.prototype` (`UNBOUND` before installation).
+pub fn object_proto(vm: &VmThread) -> Value {
+    vm.state(&JS_OBJECT_PROTO_KEY)
+}
+
+/// `Number.prototype` (`UNBOUND` before installation).
+pub fn number_proto(vm: &VmThread) -> Value {
+    vm.state(&JS_NUMBER_PROTO_KEY)
+}
+
+/// `Function.prototype` (`UNBOUND` before installation).
+pub fn function_proto(vm: &VmThread) -> Value {
+    vm.state(&JS_FUNCTION_PROTO_KEY)
+}
+
+// ---------------------------------------------------------------------------------------
+// Shared helpers for the runtime's submodules.
+// ---------------------------------------------------------------------------------------
+
+/// The `VmThread` around `rt`.
+pub(crate) const fn vm_of(rt: &mut Rt) -> &mut VmThread {
+    // SAFETY: every runtime handed to the JS natives is the `rt` of a live `VmThread`, and
+    // callers use the returned reference in place of `rt`.
+    unsafe { VmThread::from_rt(rt) }
+}
+
+/// A per-interpreter state value, read from a runtime.
+pub(crate) fn state_rt(rt: &Rt, key: &'static StateKey) -> Value {
+    // SAFETY: every runtime handed to the JS helpers is the `rt` of a live `VmThread`.
+    unsafe { VmThread::from_rt_ref(rt) }.state(key)
+}
+
+/// A registered JS type, read from a runtime.
+pub(crate) fn type_rt(rt: &Rt, key: &'static TypeKey) -> Option<Gc<Type>> {
+    // SAFETY: every runtime handed to the JS helpers is the `rt` of a live `VmThread`.
+    unsafe { VmThread::from_rt_ref(rt) }.registered_type(key)
+}
+
+/// A registered JS type, or `SystemError` when the runtime is not installed.
+pub(crate) fn registered(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Gc<Type>> {
+    type_rt(rt, key).ok_or_else(|| {
+        rt.raise(
+            Exc::SystemError,
+            "the JavaScript runtime is not installed",
+        )
+    })
+}
+
+/// Whether `value` is an instance of the registered JS type `key`.
+pub(crate) fn is_js_instance(rt: &Rt, value: Value, key: &'static TypeKey) -> bool {
+    value.is_obj() && type_rt(rt, key).is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
+}
+
+/// Positional argument `index`, or `undefined` when missing.
+pub(crate) fn arg(args: &[Value], index: usize) -> Value {
+    args.get(index).copied().unwrap_or(Value::UNDEFINED)
+}
+
+/// A new string from Rust text.
+pub(crate) fn new_str(rt: &mut Rt, text: &str) -> PyResult<Value> {
+    string::from_str(rt, text)
+}
+
+/// The interned string `text`.
+pub(crate) fn name(rt: &mut Rt, text: &'static str) -> PyResult<Value> {
+    intern::intern_static(rt, text)
+}
+
+/// The text of a string as Rust text (lone surrogates become U+FFFD).
+pub(crate) fn rust_text(text: Gc<Str>) -> String {
+    string::code_points(text)
+        .map(|cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
+        .collect()
+}
+
+/// Whether `text` is exactly the ASCII literal `lit`.
+pub(crate) fn str_is(text: Gc<Str>, lit: &str) -> bool {
+    string::len(text) == lit.len() && string::code_points(text).zip(lit.bytes()).all(|(a, b)| a == u32::from(b))
+}
+
+/// The UTF-16 code units of a string.
+pub(crate) fn utf16_units(text: Gc<Str>) -> Vec<u16> {
+    let mut units = Vec::with_capacity(string::len(text));
+    for cp in string::code_points(text) {
+        if cp > 0xFFFF {
+            let v = cp - 0x1_0000;
+            units.push(0xD800 + u16::try_from(v >> 10).unwrap_or(0));
+            units.push(0xDC00 + u16::try_from(v & 0x3FF).unwrap_or(0));
+        } else {
+            units.push(u16::try_from(cp).unwrap_or(0xFFFD));
+        }
+    }
+    units
+}
+
+/// A string from UTF-16 code units: valid pairs combine, lone surrogates stay code points.
+pub(crate) fn from_utf16(rt: &mut Rt, units: &[u16]) -> PyResult<Value> {
+    let mut points = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let unit = u32::from(units[index]);
+        if (0xD800..0xDC00).contains(&unit)
+            && let Some(&low) = units.get(index + 1)
+            && (0xDC00..0xE000).contains(&u32::from(low))
+        {
+            points.push(0x1_0000 + ((unit - 0xD800) << 10) + (u32::from(low) - 0xDC00));
+            index += 2;
+            continue;
+        }
+        points.push(unit);
+        index += 1;
+    }
+    string::from_code_points(rt, &points)
+}
+
+/// A JS number result: an immediate int when `f` is integral, not `-0` and in range,
+/// else a float.
+pub(crate) fn number_value(f: f64) -> Value {
+    if f.fract() == 0.0 && f.abs() < 70_368_744_177_664.0 && !(f == 0.0 && f.is_sign_negative()) {
+        let i = f as i64;
+        if let Some(v) = Value::int(i) {
+            return v;
+        }
+    }
+    Value::from_f64(f)
+}
+
+/// A JS number from an `i64`: an immediate int when in range, else a float.
+pub(crate) fn int_value(i: i64) -> Value {
+    let f = i as f64;
+    Value::int(i).unwrap_or_else(|| Value::from_f64(f))
+}
+
+/// Whether a native function body takes the JS receiver as its first argument (the
+/// prototype methods).
+pub(crate) fn native_takes_this(value: Value) -> bool {
+    descr::native_def(value).is_some_and(protos::takes_this)
+}
+
+/// Whether a JS function value binds the receiver: a `Function` whose code uses `this` or is
+/// a method, or a native prototype method.
+pub(crate) fn binds_receiver(value: Value) -> bool {
+    if let Some(function) = Gc::<Function>::exact(value) {
+        let code = function.code();
+        return code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD);
+    }
+    native_takes_this(value)
+}
+
+/// Calls `func` with `this` bound the way a JS method call would bind it: `JS_THIS` code
+/// through a bound method, `METHOD` code and native prototype methods with `this` first,
+/// anything else without `this`.
+pub(crate) fn call_this(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(function) = Gc::<Function>::exact(func) {
+        let code = function.code();
+        if code.has_flags(CodeFlags::JS_THIS) {
+            return crate::call::call_python_with_this(vm_of(rt), function, this, args);
+        }
+        if code.has_flags(CodeFlags::METHOD) {
+            return call::call_with_self(rt, func, this, args, Value::NONE);
+        }
+        return call::call(rt, func, args, Value::NONE);
+    }
+    if native_takes_this(func) {
+        return call::call_with_self(rt, func, this, args, Value::NONE);
+    }
+    call::call(rt, func, args, Value::NONE)
+}
+
+/// Whether `value` is callable from JS.
+pub(crate) fn is_callable(rt: &Rt, value: Value) -> bool {
+    value.is_func()
+        || Gc::<NativeFunction>::downcast(value).is_some()
+        || Gc::<BoundMethod>::downcast(value).is_some()
+        || (value.is_heap() && rt.type_of(value).slot(objects::Slot::Call).is_some())
+}
+
+/// Raises a JS error of the registered type `key` (or the Python fallback `exc`).
+pub(crate) fn throw(rt: &mut Rt, key: &'static TypeKey, exc: Exc, message: impl core::fmt::Display) -> objects::Raised {
+    let text = message.to_string();
+    match type_rt(rt, key) {
+        Some(ty) => rt.raise_class(ty, text),
+        None => rt.raise(exc, text),
+    }
+}
+
+/// Raises a JS `TypeError`.
+pub(crate) fn type_error(rt: &mut Rt, message: impl core::fmt::Display) -> objects::Raised {
+    throw(rt, &JS_TYPE_ERROR_TYPE, Exc::TypeError, message)
+}
+
+/// Raises a JS `RangeError`.
+pub(crate) fn range_error(rt: &mut Rt, message: impl core::fmt::Display) -> objects::Raised {
+    throw(rt, &JS_RANGE_ERROR_TYPE, Exc::ValueError, message)
+}
+
+/// Raises a JS `SyntaxError`.
+pub(crate) fn syntax_error(rt: &mut Rt, message: impl core::fmt::Display) -> objects::Raised {
+    throw(rt, &JS_SYNTAX_ERROR_TYPE, Exc::SyntaxError, message)
+}
+
+/// Fills a namespace dict with native functions created from `defs` (receiver `None`).
+pub(crate) fn add_natives(rt: &mut Rt, target: Gc<Dict>, defs: &'static [MethodDef]) -> PyResult<()> {
+    for def in defs {
+        let function = descr::new_native_function(rt, def, Value::NONE)?;
+        let key = new_str(rt, def.name)?;
+        let key = match Gc::<Str>::exact(key) {
+            Some(text) => intern::intern(rt, text)?,
+            None => key,
+        };
+        dict::setitem(rt, target, key, function)?;
+    }
+    Ok(())
+}
+
+/// Sets `target[key] = value` for a static key.
+pub(crate) fn put(rt: &mut Rt, target: Gc<Dict>, key: &'static str, value: Value) -> PyResult<()> {
+    let key = name(rt, key)?;
+    dict::setitem(rt, target, key, value)
+}
+
+/// The namespace dict of a static type, for adding class attributes at install time.
+pub(crate) fn type_namespace(ty: Gc<Type>) -> Gc<Dict> {
+    Gc::<Dict>::exact(ty.dict.get()).expect("a static type has an exact namespace dict")
+}
+
+/// The own enumerable string keys of `obj`, as a fresh list.
+pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
+    let out = list::with_capacity(rt, 0)?;
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        let mut cursor = 0;
+        while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+            let key = js_to_string(rt, key)?;
+            list::append(rt, out, key)?;
+        }
+    } else if let Some(items) = Gc::<List>::exact(obj) {
+        for index in 0..list::len(items) {
+            let key = new_str(rt, &index.to_string())?;
+            list::append(rt, out, key)?;
+        }
+    } else if let Some(text) = Gc::<Str>::exact(obj) {
+        for index in 0..string::utf16_len(text) {
+            let key = new_str(rt, &index.to_string())?;
+            list::append(rt, out, key)?;
+        }
+    } else if obj.is_heap() && !obj.is_bigint() {
+        let dunder = name(rt, "__dict__")?;
+        if let Some(namespace) = attribute::getattr_opt(rt, obj, dunder)?
+            && let Some(storage) = Gc::<Dict>::downcast(namespace)
+        {
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+                if Gc::<Str>::exact(key).is_some() {
+                    list::append(rt, out, key)?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------
+// Core types.
+// ---------------------------------------------------------------------------------------
+
+/// Creates `JsProtoDict` and `JsThrownValue`.
+fn install_core_types(vm: &mut VmThread) -> PyResult<()> {
+    let base = vm.rt.ty(BuiltinType::Dict);
+    let mut layout = base.layout();
+    layout.fields += 1;
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "JsProtoDict",
+            module: "js",
+            doc: Some("A JavaScript object created with a [[Prototype]] other than Object.prototype."),
+            layout,
+            flags: TypeFlags::BASE_TYPE,
+            methods: &[],
+        },
+        &[base],
+    )?;
+    vm.register_type(&JS_PROTO_DICT_TYPE, ty);
+    let base = vm.rt.ty(BuiltinType::Exception);
+    let mut layout = base.layout();
+    layout.fields += 1;
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "JsThrownValue",
+            module: "js",
+            doc: Some("A JavaScript value thrown with `throw` that is not an exception."),
+            layout,
+            flags: TypeFlags::NONE,
+            methods: THROWN_METHODS,
+        },
+        &[base],
+    )?;
+    vm.register_type(&JS_THROWN_VALUE_TYPE, ty);
+    Ok(())
+}
+
+static THROWN_METHODS: &[MethodDef] = &[
+    MethodDef::method("__str__", NativeFn::NoArgs(thrown_str)),
+    MethodDef::getter("value", thrown_value),
+];
+
+fn thrown_value(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    match instance::field(rt, this, THROWN_FIELD) {
+        v if v.is_unbound() => Ok(Value::UNDEFINED),
+        v => Ok(v),
+    }
+}
+
+fn thrown_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let value = thrown_value(rt, this)?;
+    js_to_string(rt, value)
+}
+
+// ---------------------------------------------------------------------------------------
+// Intrinsics.
+// ---------------------------------------------------------------------------------------
+
+static JS_NEW: MethodDef = MethodDef::method(
+    "_js_new",
+    NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: js_new },
+);
+static JS_DELETE_PROP: MethodDef = MethodDef::method(
+    "_js_delete_prop",
+    NativeFn::Positional { min: 2, max: 2, f: js_delete_prop },
+);
+static JS_ENUM_KEYS: MethodDef = MethodDef::method("_js_enum_keys", NativeFn::OneArg(js_enum_keys));
+static JS_THROW_WRAP: MethodDef = MethodDef::method("_js_throw_wrap", NativeFn::OneArg(js_throw_wrap));
+static JS_UNWRAP_EXC: MethodDef = MethodDef::method("_js_unwrap_exc", NativeFn::OneArg(js_unwrap_exc));
+static JS_OBJECT_REST: MethodDef = MethodDef::method(
+    "_js_object_rest",
+    NativeFn::Positional { min: 2, max: 2, f: js_object_rest },
+);
+static JS_IMPORT: MethodDef = MethodDef::method(
+    "_js_import",
+    NativeFn::Positional { min: 1, max: 2, f: js_import },
+);
+
+/// Whether a constructor's result replaces the new object (`return obj` in a constructor).
+const fn is_js_object(value: Value) -> bool {
+    value.is_heap() && !value.is_str() && !value.is_bigint()
+}
+
+/// `new ctor(...args)`.
+fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let ctor = args[0];
+    let rest = &args[1..];
+    if let Some(ty) = Gc::<Type>::downcast(ctor) {
+        let init_name = name(rt, "__init__")?;
+        let init = Gc::<Str>::exact(init_name).and_then(|text| mro::lookup(ty, text));
+        let js_init = init.filter(|init| {
+            Gc::<Function>::exact(*init).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
+        });
+        let Some(init) = js_init else {
+            return call::call(rt, ctor, rest, Value::NONE);
+        };
+        let new_name = name(rt, "__new__")?;
+        let new = attribute::getattr(rt, ctor, new_name)?;
+        let obj = call::call_with_self(rt, new, ctor, rest, Value::NONE)?;
+        if !mro::is_subtype(rt.type_of(obj), ty) {
+            return Ok(obj);
+        }
+        let result = call::call_with_self(rt, init, obj, rest, Value::NONE)?;
+        return Ok(if is_js_object(result) { result } else { obj });
+    }
+    if ctor.is_func() {
+        let key = name(rt, "prototype")?;
+        let proto = match attribute::getattr_opt(rt, ctor, key)? {
+            Some(proto) if is_js_object(proto) => proto,
+            _ => {
+                let proto = dict::new(rt)?;
+                attribute::setattr(rt, ctor, key, proto)?;
+                proto
+            }
+        };
+        let obj = new_proto_dict_rt(rt, proto)?;
+        let result = call_this(rt, ctor, obj, rest)?;
+        return Ok(if is_js_object(result) { result } else { obj });
+    }
+    if is_callable(rt, ctor) {
+        return call::call(rt, ctor, rest, Value::NONE);
+    }
+    let shown = js_to_string(rt, ctor).ok().and_then(Gc::<Str>::exact).map_or_else(String::new, rust_text);
+    Err(type_error(rt, format_args!("{shown} is not a constructor")))
+}
+
+/// `delete obj[key]`.
+fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (obj, key) = (args[0], args[1]);
+    if obj.is_none() || obj.is_undefined() {
+        return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        let text = js_to_string(rt, key)?;
+        if dict::lookup(rt, storage, text)?.is_some() {
+            dict::delitem(rt, storage, text)?;
+        } else if !key.is_str() && dict::lookup(rt, storage, key)?.is_some() {
+            dict::delitem(rt, storage, key)?;
+        }
+        return Ok(Value::TRUE);
+    }
+    if let Some(items) = Gc::<List>::exact(obj) {
+        if let Some(index) = ops_helpers::array_index(rt, key)?
+            && index < list::len(items)
+        {
+            let at = int_value(i64::try_from(index).unwrap_or(i64::MAX));
+            list::setitem(rt, items, at, Value::UNDEFINED)?;
+        }
+        return Ok(Value::TRUE);
+    }
+    if obj.is_obj() {
+        let key = js_to_string(rt, key)?;
+        if attribute::getattr_opt(rt, obj, key)?.is_some() {
+            attribute::delattr(rt, obj, key)?;
+        }
+    }
+    Ok(Value::TRUE)
+}
+
+/// `for (k in obj)`: own then inherited enumerable string keys, without duplicates.
+fn js_enum_keys(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
+    let out = own_keys(rt, obj)?;
+    if Gc::<Dict>::downcast(obj).is_some() && is_proto_dict(rt, obj) {
+        let seen = dict::new(rt)?;
+        let seen = Gc::<Dict>::exact(seen).expect("fresh dict");
+        for index in 0..list::len(out) {
+            let key = list::item_at(out, index).unwrap_or(Value::UNDEFINED);
+            dict::setitem(rt, seen, key, Value::TRUE)?;
+        }
+        let object = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+        let mut proto = proto_dict_proto(rt, obj);
+        let mut depth = 0;
+        while is_js_object(proto) && proto != object && depth < 10_000 {
+            let keys = own_keys(rt, proto)?;
+            for index in 0..list::len(keys) {
+                let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+                if dict::lookup(rt, seen, key)?.is_none() {
+                    dict::setitem(rt, seen, key, Value::TRUE)?;
+                    list::append(rt, out, key)?;
+                }
+            }
+            if !is_proto_dict(rt, proto) {
+                break;
+            }
+            proto = proto_dict_proto(rt, proto);
+            depth += 1;
+        }
+    }
+    Ok(out.value(rt))
+}
+
+/// Wraps a thrown JS value in `JsThrownValue` unless it is already a `BaseException`.
+pub(crate) fn wrap_thrown_value(rt: &mut Rt, val: Value) -> PyResult<Value> {
+    js_throw_wrap(rt, Value::NONE, val)
+}
+
+/// `throw val`: exceptions pass through, anything else is wrapped in `JsThrownValue`.
+fn js_throw_wrap(rt: &mut Rt, _: Value, val: Value) -> PyResult<Value> {
+    let base = rt.ty(BuiltinType::BaseException);
+    if val.is_heap() && mro::is_subtype(rt.type_of(val), base) {
+        return Ok(val);
+    }
+    let ty = registered(rt, &JS_THROWN_VALUE_TYPE)?;
+    let class = ty.value(rt);
+    let text = js_to_string(rt, val).unwrap_or(Value::UNDEFINED);
+    let message = if text.is_str() { text } else { Value::NONE };
+    let exc = call::call(rt, class, &[message], Value::NONE)?;
+    instance::set_field(rt, exc, THROWN_FIELD, val);
+    Ok(exc)
+}
+
+/// `catch (e)`: the raw thrown value of a `JsThrownValue`, else the exception itself.
+fn js_unwrap_exc(rt: &mut Rt, _: Value, exc: Value) -> PyResult<Value> {
+    if is_js_instance(rt, exc, &JS_THROWN_VALUE_TYPE) {
+        return thrown_value(rt, exc);
+    }
+    Ok(exc)
+}
+
+/// `{ a, ...rest } = obj`: the own keys of `obj` not named in `excluded`, as a fresh dict.
+fn js_object_rest(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (obj, excluded) = (args[0], args[1]);
+    let out = dict::new(rt)?;
+    let target = Gc::<Dict>::exact(out).expect("fresh dict");
+    let excluded = Gc::<Tuple>::downcast(excluded);
+    let skip = |rt: &mut Rt, key: Value| -> PyResult<bool> {
+        let Some(excluded) = excluded else { return Ok(false) };
+        for &name in tuple::as_slice(&excluded) {
+            if js_abstract_eq(rt, name, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(storage, &mut cursor) {
+            let key = js_to_string(rt, key)?;
+            if !skip(rt, key)? {
+                dict::setitem(rt, target, key, value)?;
+            }
+        }
+        return Ok(out);
+    }
+    let keys = own_keys(rt, obj)?;
+    for index in 0..list::len(keys) {
+        let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+        if !skip(rt, key)? {
+            let value = ops_helpers::get_prop(rt, obj, key)?;
+            dict::setitem(rt, target, key, value)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The suffixes tried, in order, for a relative import specifier.
+const RELATIVE_CANDIDATES: [&str; 10] = [
+    "", ".ts", ".mts", ".js", ".mjs", ".py", "/index.ts", "/index.js", "/__init__.py", "/index.mjs",
+];
+
+/// `import … from specifier` in the file `from_file`.
+fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(spec) = Gc::<Str>::exact(args[0]).map(rust_text) else {
+        return Err(type_error(rt, "module specifier must be a string"));
+    };
+    let from = Gc::<Str>::exact(arg(args, 1)).map_or_default(rust_text);
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+        let base = Path::new(&from).parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let joined = base.join(&spec);
+        let found = RELATIVE_CANDIDATES.iter().find_map(|suffix| {
+            let mut text = joined.as_os_str().to_os_string();
+            text.push(suffix);
+            let path = PathBuf::from(text);
+            path.is_file().then_some(path)
+        });
+        let Some(path) = found else {
+            return Err(rt.raise(
+                Exc::ModuleNotFoundError,
+                format_args!("Cannot find module '{spec}' imported from '{from}'"),
+            ));
+        };
+        let path = path.canonicalize().unwrap_or(path);
+        return load_path(vm_of(rt), &path);
+    }
+    let bare = spec.strip_prefix("node:").unwrap_or(&spec);
+    let module_name = new_str(rt, bare)?;
+    crate::import::import_module(vm_of(rt), module_name)
+}
+
+/// Loads (or finds in `sys.modules`) the module at `path`, keyed by its path text.
+fn load_path(vm: &mut VmThread, path: &Path) -> PyResult<Value> {
+    let key_text = path.to_string_lossy().into_owned();
+    let key = new_str(&mut vm.rt, &key_text)?;
+    if let Some(modules) = Gc::<Dict>::downcast(vm.modules())
+        && let Some(module) = dict::lookup(&mut vm.rt, modules, key)?
+    {
+        return Ok(module);
+    }
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if extension == "py" {
+        return load_python_file(vm, path, key);
+    }
+    match TS_LOADER.get() {
+        Some(loader) => loader(vm, path, &key_text),
+        None => Err(vm.rt.raise(
+            Exc::ImportError,
+            format_args!("no TypeScript loader is registered to import '{key_text}'"),
+        )),
+    }
+}
+
+/// Runs a Python source file as a module through `importlib.util`, registered in
+/// `sys.modules` under `key` before its body runs.
+fn load_python_file(vm: &mut VmThread, path: &Path, key: Value) -> PyResult<Value> {
+    let util_name = new_str(&mut vm.rt, "importlib.util")?;
+    let util = crate::import::import_module(vm, util_name)?;
+    let rt = &mut vm.rt;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("module");
+    let module_name = new_str(rt, stem)?;
+    let location = new_str(rt, &path.to_string_lossy())?;
+    let attr = name(rt, "spec_from_file_location")?;
+    let from_location = attribute::getattr(rt, util, attr)?;
+    let spec = call::call(rt, from_location, &[module_name, location], Value::NONE)?;
+    let attr = name(rt, "module_from_spec")?;
+    let from_spec = attribute::getattr(rt, util, attr)?;
+    let module = call::call(rt, from_spec, &[spec], Value::NONE)?;
+    if let Some(modules) = Gc::<Dict>::downcast(vm.modules()) {
+        dict::setitem(&mut vm.rt, modules, key, module)?;
+    }
+    let rt = &mut vm.rt;
+    let attr = name(rt, "loader")?;
+    let loader = attribute::getattr(rt, spec, attr)?;
+    let attr = name(rt, "exec_module")?;
+    let exec = attribute::getattr(rt, loader, attr)?;
+    if let Err(raised) = call::call(rt, exec, &[module], Value::NONE) {
+        if let Some(modules) = Gc::<Dict>::downcast(vm.modules()) {
+            let _ = dict::remove_fast(&mut vm.rt, modules, key);
+        }
+        return Err(raised);
+    }
+    Ok(module)
+}

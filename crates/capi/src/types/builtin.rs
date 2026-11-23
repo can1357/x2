@@ -111,7 +111,9 @@ const fn facts(builtin: BuiltinType) -> Facts {
         B::FrozenDict => f(56, 0, 0x0040_5542, 0, 0, 0),
         B::Range => f(48, 0, 0x1122, 0, 0, 0),
         B::Slice => f(40, 0, 0x5102, 0, 0, 0),
-        B::NoneType | B::NotImplementedType | B::Ellipsis => f(16, 0, 0x1102, 0, 0, 0),
+        B::NoneType | B::NotImplementedType | B::Ellipsis | B::UndefinedType => {
+            f(16, 0, 0x1102, 0, 0, 0)
+        }
         B::Function => f(152, 0, 0x0002_5902, 96, 88, 136),
         B::BuiltinFunction => f(56, 0, 0x5982, 40, 0, 48),
         B::Method => f(48, 0, 0x5902, 32, 0, 40),

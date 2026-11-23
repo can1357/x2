@@ -16,8 +16,8 @@
 //! is the number of usable slots: `capacity`, or 0 once the instance's `__dict__` has been
 //! materialised. Objects allocated with `size_of::<Instance>()` have no inline slots.
 //!
-//! Also here: the types of the three constants that are immediates, `NoneType`,
-//! `NotImplementedType` and `ellipsis`.
+//! Also here: the types of the four constants that are immediates, `NoneType`,
+//! `NotImplementedType`, `ellipsis` and `UndefinedType` (`JavaScript`'s `undefined`).
 
 use core::ptr::{self, NonNull};
 use core::slice;
@@ -441,7 +441,7 @@ pub const fn layout(fields: u16) -> InstanceLayout {
 }
 
 /// Registers the family and sets the layouts and namespaces of `object`'s storage and of
-/// `NoneType`, `NotImplementedType` and `ellipsis` (§5.3).
+/// `NoneType`, `NotImplementedType`, `ellipsis` (§5.3) and `UndefinedType`.
 pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.register_kind::<Instance>();
     for builtin in [
@@ -449,12 +449,14 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
         BuiltinType::NoneType,
         BuiltinType::NotImplementedType,
         BuiltinType::Ellipsis,
+        BuiltinType::UndefinedType,
     ] {
         rt.set_builtin_layout(builtin, layout(0));
     }
     rt.set_builtin_methods(BuiltinType::NoneType, NONE_METHODS);
     rt.set_builtin_methods(BuiltinType::NotImplementedType, NOT_IMPLEMENTED_METHODS);
     rt.set_builtin_methods(BuiltinType::Ellipsis, ELLIPSIS_METHODS);
+    rt.set_builtin_methods(BuiltinType::UndefinedType, UNDEFINED_METHODS);
     Ok(())
 }
 
@@ -567,6 +569,27 @@ static ELLIPSIS_METHODS: &[MethodDef] = &[
     MethodDef::method("__reduce__", NativeFn::NoArgs(ellipsis_repr)).with_doc("Helper for pickle."),
 ];
 
+/// `hash(undefined)`: a constant (ASCII `UNDE`), shared by `UndefinedType.__hash__` and the
+/// `crate::hashing::hash` fast path.
+pub const UNDEFINED_HASH: i64 = 0x554E_4445;
+
+/// The namespace of `UndefinedType`, the type of `JavaScript`'s `undefined`.
+static UNDEFINED_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(undefined_new))
+        .with_doc("Create and return a new object.  See help(type) for accurate signature."),
+    MethodDef::method("__repr__", NativeFn::NoArgs(undefined_repr)).with_doc("Return repr(self)."),
+    MethodDef::method("__str__", NativeFn::NoArgs(undefined_repr)).with_doc("Return str(self)."),
+    MethodDef::method("__bool__", NativeFn::NoArgs(undefined_bool))
+        .with_doc("True if self else False"),
+    MethodDef::method("__hash__", NativeFn::NoArgs(undefined_hash)).with_doc("Return hash(self)."),
+    MethodDef::method("__eq__", NativeFn::OneArg(undefined_eq)).with_doc("Return self==value."),
+    MethodDef::method("__ne__", NativeFn::OneArg(undefined_ne)).with_doc("Return self!=value."),
+    MethodDef::method("__lt__", NativeFn::OneArg(unordered)).with_doc("Return self<value."),
+    MethodDef::method("__le__", NativeFn::OneArg(unordered)).with_doc("Return self<=value."),
+    MethodDef::method("__gt__", NativeFn::OneArg(unordered)).with_doc("Return self>value."),
+    MethodDef::method("__ge__", NativeFn::OneArg(unordered)).with_doc("Return self>=value."),
+];
+
 /// `TypeError: X takes no arguments` unless the call has none.
 fn no_arguments(rt: &mut Rt, args: &[Value], type_name: &str) -> PyResult<()> {
     if args.is_empty() {
@@ -617,7 +640,7 @@ const fn none_ne(_rt: &mut Rt, _this: Value, other: Value) -> PyResult<Value> {
     })
 }
 
-/// Orderings of `None`: `NotImplemented`.
+/// Orderings of `None` and `undefined`: `NotImplemented`.
 const fn unordered(_rt: &mut Rt, _this: Value, _other: Value) -> PyResult<Value> {
     Ok(Value::NOT_IMPLEMENTED)
 }
@@ -655,4 +678,43 @@ fn ellipsis_new(rt: &mut Rt, _cls: Value, args: &[Value], _kwnames: Value) -> Py
 /// `repr(Ellipsis)`.
 const fn ellipsis_repr(rt: &mut Rt, _this: Value) -> PyResult<Value> {
     Ok(rt.name(Name::EllipsisText))
+}
+
+/// `UndefinedType()`: the `undefined` singleton.
+fn undefined_new(rt: &mut Rt, _cls: Value, args: &[Value], _kwnames: Value) -> PyResult<Value> {
+    no_arguments(rt, args, "UndefinedType")?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `repr(undefined)` and `str(undefined)`.
+const fn undefined_repr(rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    Ok(rt.name(Name::UndefinedText))
+}
+
+/// `bool(undefined)`.
+const fn undefined_bool(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    Ok(Value::FALSE)
+}
+
+/// `hash(undefined)`: [`UNDEFINED_HASH`].
+fn undefined_hash(rt: &mut Rt, _this: Value) -> PyResult<Value> {
+    int::from_i64(rt, UNDEFINED_HASH)
+}
+
+/// `undefined == other`: true only for `undefined`.
+const fn undefined_eq(_rt: &mut Rt, _this: Value, other: Value) -> PyResult<Value> {
+    Ok(if other.is_undefined() {
+        Value::TRUE
+    } else {
+        Value::NOT_IMPLEMENTED
+    })
+}
+
+/// `undefined != other`.
+const fn undefined_ne(_rt: &mut Rt, _this: Value, other: Value) -> PyResult<Value> {
+    Ok(if other.is_undefined() {
+        Value::FALSE
+    } else {
+        Value::NOT_IMPLEMENTED
+    })
 }

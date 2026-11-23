@@ -1,0 +1,21 @@
+[package]
+name = "wasm"
+description = "WebAssembly for x2: binary decoder, validator, arm64 and x86-64 AOT compiler, runtime, WASI preview1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jit.workspace = true
+libc.workspace = true
+
+[features]
+# Exposes `wasm::test_builder` (the in-tree binary encoder) to integration tests of other crates.
+test-builder = []
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Integration tests under `tests/` build modules with `wasm::test_builder`.
+wasm = { path = ".", features = ["test-builder"] }

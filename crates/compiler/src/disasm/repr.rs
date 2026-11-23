@@ -19,6 +19,7 @@ impl fmt::Display for ConstantRepr<'_> {
         match self.constant {
             Constant::None => f.write_str("None"),
             Constant::Ellipsis => f.write_str("Ellipsis"),
+            Constant::Undefined => f.write_str("undefined"),
             Constant::Bool(value) => f.write_str(if *value { "True" } else { "False" }),
             Constant::Int(Int::Small(value)) => write!(f, "{value}"),
             Constant::Int(Int::Big {
@@ -348,6 +349,7 @@ mod tests {
         for (constant, expected) in [
             (Constant::None, "None"),
             (Constant::Ellipsis, "Ellipsis"),
+            (Constant::Undefined, "undefined"),
             (Constant::Bool(true), "True"),
             (Constant::Bool(false), "False"),
             (Constant::Int(Int::Small(i64::MIN)), "-9223372036854775808"),

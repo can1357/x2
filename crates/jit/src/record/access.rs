@@ -2112,6 +2112,65 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.guard(IrOp::NE, result, missing)
 }
 
+/// A `JavaScript` own-property read of the exact dict in slot `slot` (`dict`) at the key `key`
+/// (an exact `str`, present at recording): the constant `key`, or slot `key_slot` guarded
+/// `str` (a key of another type would be converted to a string by the runtime). The entry
+/// found inline (`DPROBE` + `ALOAD`), else the `dict_get` helper guarded not `MISSING`.
+pub(super) fn dict_own_get(
+    rec: &mut Recorder,
+    slot: usize,
+    dict: Gc<Dict>,
+    key: Value,
+    key_slot: Option<usize>,
+) -> RecResult<IrRef> {
+    let receiver = guard_dict(rec, slot, dict)?;
+    if let Some(key_slot) = key_slot {
+        rec.get(key_slot)?;
+    }
+    if let Some((at, _, _)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
+        return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0);
+    }
+    let key = match key_slot {
+        Some(key_slot) => value_ref(rec, key_slot)?,
+        None => rec.constant(key)?,
+    };
+    let value = helpers::call(rec, helpers::DICT_GET, &[receiver, key])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, value, missing)?;
+    Ok(value)
+}
+
+/// A `JavaScript` own-property store of register A of `insn` into the exact dict in slot
+/// `slot` (`dict`) at the key `key` (an exact `str`): the constant `key`, or slot `key_slot`
+/// guarded `str`. An existing entry is overwritten inline (`DPROBE`, `ASTORE`, the mutation
+/// count and the barrier); otherwise the `dict_set` helper, guarded not `MISSING`.
+pub(super) fn dict_own_set(
+    rec: &mut Recorder,
+    insn: &Insn,
+    slot: usize,
+    dict: Gc<Dict>,
+    key: Value,
+    key_slot: Option<usize>,
+) -> RecResult<()> {
+    let receiver = guard_dict(rec, slot, dict)?;
+    if let Some(key_slot) = key_slot {
+        rec.get(key_slot)?;
+    }
+    let value = value_ref(rec, insn.a)?;
+    // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
+    let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
+    if plain && let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
+        return store_entry(rec, insn, receiver, found, value);
+    }
+    let key = match key_slot {
+        Some(key_slot) => value_ref(rec, key_slot)?,
+        None => rec.constant(key)?,
+    };
+    let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)
+}
+
 /// Stores `value` (register A of `insn`, a plain ref) into the dict entry `entry` of
 /// `receiver` whose value word is at `at` and held `previous` at recording: the value
 /// guarded different (same bits store nothing and bump nothing), the mutation count bumped,
@@ -3666,7 +3725,7 @@ fn source_refs(rec: &mut Recorder, source: &SliceSource) -> RecResult<[IrRef; 3]
 /// negative shift count, `MemoryError`); the result a `val` (an immediate or a big int).
 pub(super) fn int_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef) -> RecResult<IrRef> {
     let byte = insn.op as u8;
-    if !(0x70..=0xbc).contains(&byte) {
+    if !super::is_arith_byte(byte) {
         return Err(Abort("not an arithmetic opcode"));
     }
     let index = usize::from(byte & 0x0f);
@@ -3699,8 +3758,7 @@ pub(super) fn wide_binary(
     result: Value,
 ) -> RecResult<Option<IrRef>> {
     let byte = insn.op as u8;
-    let op = (0x70..=0xbc)
-        .contains(&byte)
+    let op = super::is_arith_byte(byte)
         .then(|| objects::BinOp::ALL.get(usize::from(byte & 0x0f)).copied())
         .flatten();
     let wide = IrType::I64.guarded();

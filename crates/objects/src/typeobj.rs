@@ -874,6 +874,8 @@ impl crate::runtime::RtShared {
             BuiltinType::NoneType
         } else if value.is_ellipsis() {
             BuiltinType::Ellipsis
+        } else if value.is_undefined() {
+            BuiltinType::UndefinedType
         } else {
             // `--gc-verify` poisons the dead temporaries the collector clears: a read of one
             // is a liveness bug (a collection with a stale published `pc`), trapped here in

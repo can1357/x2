@@ -209,6 +209,9 @@ impl Builder<'_> {
         if value == Value::ELLIPSIS {
             return Some(Constant::Ellipsis);
         }
+        if value.is_undefined() {
+            return Some(Constant::Undefined);
+        }
         if value == Value::TRUE || value == Value::FALSE {
             return Some(Constant::Bool(value == Value::TRUE));
         }

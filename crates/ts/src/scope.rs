@@ -1,0 +1,1697 @@
+//! Scope analysis: resolves every binding of a parsed [`Program`] before code generation.
+//!
+//! The analyzer walks the tree once with a stack of lexical frames, then settles captures
+//! and frame slots:
+//!
+//! - `var` declarations and function-level function declarations hoist to the enclosing
+//!   function (or module) scope; `let`/`const`/`class` and block-level function declarations
+//!   are scoped to their block, and every one of them gets its own frame slot, so sibling
+//!   blocks that both declare `let x` never share a slot.
+//! - A binding read or written by a nested function becomes a cell: its owner creates the
+//!   cell (`CellSource::Slot`) and every function between the owner and the user, the user
+//!   included, receives it through its closure (`CellSource::Closure`), in the order of
+//!   [`FuncScope::free`].
+//! - `this` is a binding of the nearest non-arrow function: slot 0 of methods, constructors
+//!   and static initializers, and of plain functions that reference it (through nested arrows
+//!   too), which then compile with `CodeFlags::JS_THIS`. Arrows reach it as a captured cell.
+//! - A `for (let …)` loop whose head bindings are captured is listed in
+//!   [`ScopeTable::per_iter`] so the code generator gives each iteration a fresh cell.
+//! - `const enum` members with constant initializers are folded into
+//!   [`ScopeTable::const_enums`].
+//! - At module top level, exported declarations (and every top-level declaration of a
+//!   script) are globals of the module namespace; `export { a as b }` makes every store to
+//!   `a` also store the global `b`.
+//!
+//! Function-like nodes are keyed by their `span.start` ([`ScopeTable::func_of`]); identifier
+//! references, declaration names and parameter names by the `span.start` of their identifier
+//! ([`ScopeTable::refs`]); declarations without an identifier span (functions, classes,
+//! enums, namespaces) by the `span.start` of the declaration ([`ScopeTable::decls`]).
+
+use std::collections::HashMap;
+
+use frontend::ast::PyString;
+
+use crate::ast::{
+    ArrayElem, ArrayPatElem, ArrowBody, AssignTarget, BinaryOp, CallArg, ClassMember, ExportDecl,
+    Expr, ForEachLeft, ForInit, MemberProp, MethodKind, ObjectProp, Param, Pattern, Program,
+    PropKey, Stmt, UnaryOp, VarKind,
+};
+use crate::{CompileError, Mode};
+
+/// Index of a function-like scope in [`ScopeTable::funcs`]; the module is `0`.
+pub type FuncId = usize;
+
+/// Index of a binding in [`ScopeTable::bindings`].
+pub type BindingId = usize;
+
+/// The module scope's [`FuncId`].
+pub const MODULE: FuncId = 0;
+
+/// What kind of code unit a function-like scope compiles to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FuncKind {
+    /// The module (or script) body.
+    Module,
+    /// A `function` declaration or expression, or an object-literal method or accessor.
+    Function,
+    /// An arrow function: `this` and `super` resolve lexically.
+    Arrow,
+    /// A class instance method.
+    Method,
+    /// A class instance getter.
+    Getter,
+    /// A class instance setter.
+    Setter,
+    /// A class constructor, compiled to `__init__`, possibly synthesized.
+    Constructor,
+    /// A `static` method or accessor: `this` is the class (a `classmethod` when used).
+    StaticMethod,
+    /// A class body, run by `__build_class__` with the namespace in slot 0.
+    ClassBody,
+    /// The static field initializers and `static {}` blocks of a class, called with the
+    /// class as `this` once it exists.
+    StaticInit,
+    /// A `namespace` body, called with the namespace object.
+    Namespace,
+}
+
+impl FuncKind {
+    /// Whether `this` inside resolves to this function's own `this` binding.
+    pub const fn provides_this(self) -> bool {
+        matches!(
+            self,
+            Self::Function
+                | Self::Method
+                | Self::Getter
+                | Self::Setter
+                | Self::Constructor
+                | Self::StaticMethod
+                | Self::StaticInit
+        )
+    }
+
+    /// Whether `this` resolves through to the enclosing function.
+    pub const fn is_transparent(self) -> bool {
+        matches!(self, Self::Arrow | Self::ClassBody)
+    }
+
+    /// Whether the function always has a `this` slot (a Python `self`), used or not.
+    pub const fn always_this(self) -> bool {
+        matches!(
+            self,
+            Self::Method | Self::Getter | Self::Setter | Self::Constructor | Self::StaticInit
+        )
+    }
+}
+
+/// What declared a binding.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum BindKind {
+    /// A compiler-created binding (a destructured parameter's argument, `...args`).
+    Hidden,
+    /// `var`.
+    Var,
+    /// An `enum` (merges with namespaces and functions of the same name).
+    Enum,
+    /// A `namespace`.
+    Namespace,
+    /// A function declaration.
+    Function,
+    /// A formal parameter.
+    Param,
+    /// `let`, or a `catch` parameter.
+    Let,
+    /// `const`.
+    Const,
+    /// A class declaration's outer binding (`let`-like).
+    Class,
+    /// A class's inner, read-only name binding (also the home object `super` uses).
+    ClassInner,
+    /// A named function expression's own read-only name.
+    FuncName,
+    /// An `import` binding (read-only).
+    Import,
+    /// The `this` of a function.
+    This,
+}
+
+impl BindKind {
+    /// Whether assigning to the binding is an error.
+    pub const fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Const | Self::ClassInner | Self::FuncName | Self::Import | Self::This
+        )
+    }
+
+    /// Whether two declarations of this kind and `other` in one scope share a binding.
+    const fn merges_with(self, other: Self) -> bool {
+        matches!(
+            self,
+            Self::Var | Self::Enum | Self::Namespace | Self::Function | Self::Param
+        ) && matches!(
+            other,
+            Self::Var | Self::Enum | Self::Namespace | Self::Function | Self::Param
+        )
+    }
+}
+
+/// One binding: a variable, parameter, function, class, import or `this`.
+#[derive(Clone, Debug)]
+pub struct Binding {
+    /// The declared name.
+    pub name: Box<str>,
+    /// What declared it.
+    pub kind: BindKind,
+    /// The function whose frame holds it.
+    pub owner: FuncId,
+    /// Its frame slot in the owner (absolute: generator slot and `this` included). Unused
+    /// for globals.
+    pub slot: u32,
+    /// Whether a nested function uses it: the slot holds a cell.
+    pub captured: bool,
+    /// Whether it lives in the module namespace (`LOAD_GLOBAL`/`STORE_GLOBAL`).
+    pub global: bool,
+    /// Extra module globals every store to it also writes (`export { a as b }`).
+    pub mirrors: Vec<Box<str>>,
+    /// The namespace object binding an exported namespace member is also stored on.
+    pub ns_mirror: Option<BindingId>,
+    /// Whether any code references it.
+    pub referenced: bool,
+}
+
+/// One function-like scope.
+#[derive(Clone, Debug)]
+pub struct FuncScope {
+    /// The code unit kind.
+    pub kind: FuncKind,
+    /// The function whose code creates this one (`MAKE_FUNCTION`) and supplies its cells.
+    pub parent: Option<FuncId>,
+    /// `async`, or a module with top-level `await`.
+    pub is_async: bool,
+    /// `function*`.
+    pub is_generator: bool,
+    /// The `this` binding, in slot `base()`, when the function has one.
+    pub this_binding: Option<BindingId>,
+    /// One binding per non-rest formal parameter, in order (a hidden one for a
+    /// destructured parameter).
+    pub params: Vec<BindingId>,
+    /// The `...rest` parameter's slot binding.
+    pub rest: Option<BindingId>,
+    /// Bindings declared directly in the function's top scope, besides `this` and the
+    /// parameter slots: hoisted `var`s and functions, top-level lexical declarations,
+    /// destructured parameter names, imports.
+    pub body_bindings: Vec<BindingId>,
+    /// Every binding with a frame slot, in slot order starting at `base()`.
+    pub slots: Vec<BindingId>,
+    /// The closure: captured bindings of enclosing functions, in closure order.
+    pub free: Vec<BindingId>,
+}
+
+impl FuncScope {
+    /// Whether calls create a generator, coroutine or async generator.
+    pub const fn is_resumable(&self) -> bool {
+        self.is_async || self.is_generator
+    }
+
+    /// The first slot after the generator object (resumable code) or the namespace mapping
+    /// (class bodies).
+    pub const fn base(&self) -> u32 {
+        if matches!(self.kind, FuncKind::ClassBody) {
+            1
+        } else {
+            self.is_resumable() as u32
+        }
+    }
+
+    /// Positional parameter slots, `this` included (`co_argcount`).
+    pub fn argcount(&self) -> u32 {
+        u32::from(self.this_binding.is_some()) + self.params.len() as u32
+    }
+
+    /// Fixed frame slots.
+    pub const fn nlocals(&self) -> u32 {
+        self.base() + self.slots.len() as u32
+    }
+}
+
+/// A lexical scope other than a function's top scope, for the bindings it declares.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BlockKey {
+    /// A `{ … }` statement, by its `span.start`.
+    Block(u32),
+    /// The protected block of a `try`, by the statement's `span.start`.
+    Try(u32),
+    /// The `finally` block of a `try`, by the statement's `span.start`.
+    Finally(u32),
+    /// A `catch` clause (parameter and body), by the clause's `span.start`.
+    Catch(u32),
+    /// The head of a `for (;;)` loop, by the statement's `span.start`.
+    For(u32),
+    /// The per-iteration binding of a `for…in`/`for…of`, by the statement's `span.start`.
+    ForEach(u32),
+    /// The case block of a `switch`, by the statement's `span.start`.
+    Switch(u32),
+    /// The scope holding a class's inner name binding, by the class's `span.start`.
+    Class(u32),
+    /// A `static { … }` block, by its `span.start`.
+    Static(u32),
+}
+
+/// The scopes of one class.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassInfo {
+    /// The class body unit.
+    pub body: FuncId,
+    /// The constructor (explicit or synthesized), compiled to `__init__`.
+    pub ctor: FuncId,
+    /// The static initializer, when the class has static fields or blocks.
+    pub static_init: Option<FuncId>,
+    /// The inner name binding, which holds the class once it is created.
+    pub binding: BindingId,
+}
+
+/// The compile-time value of an enum member.
+#[derive(Clone, PartialEq, Debug)]
+pub enum EnumValue {
+    /// A number.
+    Num(f64),
+    /// A string.
+    Str(PyString),
+}
+
+/// Everything the code generator needs to know about bindings.
+#[derive(Clone, Debug, Default)]
+pub struct ScopeTable {
+    /// The function-like scopes; [`MODULE`] first.
+    pub funcs: Vec<FuncScope>,
+    /// Every binding.
+    pub bindings: Vec<Binding>,
+    /// The binding each identifier (reference, declaration name, parameter) resolves to,
+    /// by the identifier's `span.start`. Absent: a global.
+    pub refs: HashMap<u32, BindingId>,
+    /// The scope of each function-like node, by its `span.start`.
+    pub func_of: HashMap<u32, FuncId>,
+    /// The binding a function, class, enum or namespace declaration (or a named function
+    /// expression, for its own name) initializes, by the node's `span.start`.
+    pub decls: HashMap<u32, BindingId>,
+    /// The bindings each block-like scope declares.
+    pub blocks: HashMap<BlockKey, Vec<BindingId>>,
+    /// The scopes of each class, by the class's `span.start`.
+    pub classes: HashMap<u32, ClassInfo>,
+    /// The bindings of each `import`'s specifiers, in order, by the declaration's
+    /// `span.start`.
+    pub imports: HashMap<u32, Vec<BindingId>>,
+    /// The captured `let`/`const` head bindings of each `for (;;)` loop that needs a fresh
+    /// cell per iteration, by the statement's `span.start`.
+    pub per_iter: HashMap<u32, Vec<BindingId>>,
+    /// Member values of each `enum` declaration (`None` when computed at run time), by
+    /// the declaration's `span.start`.
+    pub enum_values: HashMap<u32, Vec<Option<EnumValue>>>,
+    /// The constant members of each `const enum` binding, for inlining `E.A`.
+    pub const_enums: HashMap<BindingId, HashMap<Box<str>, EnumValue>>,
+}
+
+impl ScopeTable {
+    /// The function `this` resolves to inside `func`, when it has one.
+    pub fn this_of(&self, func: FuncId) -> Option<BindingId> {
+        let mut current = func;
+        loop {
+            let scope = &self.funcs[current];
+            if scope.kind.is_transparent() {
+                current = scope.parent?;
+            } else if scope.kind.provides_this() {
+                return scope.this_binding;
+            } else {
+                return None;
+            }
+        }
+    }
+}
+
+/// Analyzes `program`.
+pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError> {
+    let mut analyzer = Analyzer {
+        t: ScopeTable::default(),
+        frames: Vec::new(),
+        uses: Vec::new(),
+        per_iter: Vec::new(),
+        func: MODULE,
+        script: mode == Mode::Script || !program.is_module,
+        error: None,
+    };
+    analyzer.module(program);
+    if let Some(error) = analyzer.error {
+        return Err(error);
+    }
+    Ok(analyzer.finish())
+}
+
+/// Where an `export` in the current function's top scope sends the binding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExportTarget {
+    /// Exports are not allowed here.
+    None,
+    /// A module global.
+    Global,
+    /// A property of the namespace object in this binding.
+    Namespace(BindingId),
+}
+
+/// Where a frame records the bindings it declares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FrameKey {
+    /// A function's top scope.
+    Func(FuncId),
+    /// A block-like scope.
+    Block(BlockKey),
+    /// Not recorded (a named function expression's name scope).
+    None,
+}
+
+#[derive(Debug)]
+struct Frame {
+    func: FuncId,
+    key: FrameKey,
+    names: HashMap<Box<str>, BindingId>,
+    class: Option<BindingId>,
+    export: ExportTarget,
+}
+
+struct Analyzer {
+    t: ScopeTable,
+    frames: Vec<Frame>,
+    uses: Vec<(FuncId, BindingId)>,
+    per_iter: Vec<(u32, Vec<BindingId>)>,
+    func: FuncId,
+    script: bool,
+    error: Option<CompileError>,
+}
+
+/// The body of a function being analyzed.
+#[derive(Clone, Copy)]
+enum FnBody<'p> {
+    Stmts(&'p [Stmt]),
+    Expr(&'p Expr),
+}
+
+impl Analyzer {
+    // ── scopes and declarations ─────────────────────────────────────────────────
+
+    fn new_func(&mut self, kind: FuncKind, is_async: bool, is_generator: bool) -> FuncId {
+        let parent = (!self.t.funcs.is_empty()).then_some(self.func);
+        self.t.funcs.push(FuncScope {
+            kind,
+            parent,
+            is_async,
+            is_generator,
+            this_binding: None,
+            params: Vec::new(),
+            rest: None,
+            body_bindings: Vec::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        });
+        self.t.funcs.len() - 1
+    }
+
+    fn push_frame(&mut self, key: FrameKey, export: ExportTarget) {
+        self.frames.push(Frame {
+            func: self.func,
+            key,
+            names: HashMap::new(),
+            class: None,
+            export,
+        });
+    }
+
+    fn pop_frame(&mut self) {
+        self.frames.pop();
+    }
+
+    /// Makes `func` current with a new top frame; returns the previous function.
+    fn enter_func(&mut self, func: FuncId, export: ExportTarget) -> FuncId {
+        let saved = self.func;
+        self.func = func;
+        self.push_frame(FrameKey::Func(func), export);
+        saved
+    }
+
+    fn leave_func(&mut self, saved: FuncId) {
+        self.pop_frame();
+        self.func = saved;
+    }
+
+    fn new_binding(&mut self, name: &str, kind: BindKind, owner: FuncId) -> BindingId {
+        self.t.bindings.push(Binding {
+            name: name.into(),
+            kind,
+            owner,
+            slot: 0,
+            captured: false,
+            global: false,
+            mirrors: Vec::new(),
+            ns_mirror: None,
+            referenced: false,
+        });
+        self.t.bindings.len() - 1
+    }
+
+    /// Declares `name` in frame `index`, merging with a mergeable earlier declaration.
+    fn declare_in(&mut self, index: usize, name: &str, kind: BindKind, exported: bool) -> BindingId {
+        let frame = &self.frames[index];
+        let binding = if let Some(&existing) = frame.names.get(name)
+            && self.t.bindings[existing].kind.merges_with(kind)
+        {
+            let current = &mut self.t.bindings[existing];
+            current.kind = current.kind.max(kind);
+            existing
+        } else {
+            let (func, key) = (frame.func, frame.key);
+            let binding = self.new_binding(name, kind, func);
+            match key {
+                FrameKey::Func(func) if !matches!(kind, BindKind::Param | BindKind::This) => {
+                    self.t.funcs[func].body_bindings.push(binding);
+                }
+                FrameKey::Func(_) => {}
+                FrameKey::Block(key) => self.t.blocks.entry(key).or_default().push(binding),
+                FrameKey::None => {}
+            }
+            let module_top = key == FrameKey::Func(MODULE);
+            if module_top && self.script {
+                self.t.bindings[binding].global = true;
+            }
+            self.frames[index].names.insert(name.into(), binding);
+            binding
+        };
+        if exported {
+            match self.frames[index].export {
+                ExportTarget::Global => self.t.bindings[binding].global = true,
+                ExportTarget::Namespace(ns) => self.t.bindings[binding].ns_mirror = Some(ns),
+                ExportTarget::None => {}
+            }
+        }
+        binding
+    }
+
+    fn declare(&mut self, name: &str, kind: BindKind, exported: bool) -> BindingId {
+        let index = self.frames.len() - 1;
+        self.declare_in(index, name, kind, exported)
+    }
+
+    /// Declares a `var` in the current function's top scope.
+    fn declare_var(&mut self, name: &str, exported: bool) -> BindingId {
+        let func = self.func;
+        let index = self
+            .frames
+            .iter()
+            .rposition(|frame| frame.key == FrameKey::Func(func))
+            .expect("every function has a top frame");
+        self.declare_in(index, name, BindKind::Var, exported)
+    }
+
+    fn lookup(&self, name: &str) -> Option<BindingId> {
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|frame| frame.names.get(name).copied())
+    }
+
+    fn use_binding(&mut self, binding: BindingId) {
+        self.uses.push((self.func, binding));
+    }
+
+    fn resolve(&mut self, name: &str, start: u32) {
+        if let Some(binding) = self.lookup(name) {
+            self.t.refs.insert(start, binding);
+            self.use_binding(binding);
+        }
+    }
+
+    fn ensure_this(&mut self, func: FuncId) -> BindingId {
+        if let Some(binding) = self.t.funcs[func].this_binding {
+            return binding;
+        }
+        let binding = self.new_binding("this", BindKind::This, func);
+        self.t.funcs[func].this_binding = Some(binding);
+        binding
+    }
+
+    fn resolve_this(&mut self) {
+        let mut current = self.func;
+        loop {
+            let scope = &self.t.funcs[current];
+            if scope.kind.is_transparent() {
+                match scope.parent {
+                    Some(parent) => current = parent,
+                    None => return,
+                }
+            } else if scope.kind.provides_this() {
+                let binding = self.ensure_this(current);
+                self.use_binding(binding);
+                return;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn resolve_super(&mut self, span: crate::token::Span) {
+        let class = self.frames.iter().rev().find_map(|frame| frame.class);
+        match class {
+            Some(binding) => {
+                self.use_binding(binding);
+                self.resolve_this();
+            }
+            None => self.fail("'super' keyword unexpected here", span),
+        }
+    }
+
+    fn fail(&mut self, message: &str, span: crate::token::Span) {
+        if self.error.is_none() {
+            self.error = Some(CompileError::at(message, span));
+        }
+    }
+
+    // ── hoisting ───────────────────────────────────────────────────────────────
+
+    /// Declares every `var` of `stmts` (not inside nested functions) in the current
+    /// function's top scope.
+    fn hoist_vars(&mut self, stmts: &[Stmt], exported: bool) {
+        for stmt in stmts {
+            self.hoist_vars_stmt(stmt, exported);
+        }
+    }
+
+    fn hoist_var_pattern(&mut self, pat: &Pattern, exported: bool) {
+        let mut names = Vec::new();
+        pattern_names(pat, &mut names);
+        for name in names {
+            self.declare_var(name, exported);
+        }
+    }
+
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one arm per syntax form keeps each construct's lowering in one place"
+    )]
+    fn hoist_vars_stmt(&mut self, stmt: &Stmt, exported: bool) {
+        match stmt {
+            Stmt::VarDecl {
+                kind: VarKind::Var,
+                decls,
+                ..
+            } => {
+                for decl in decls {
+                    self.hoist_var_pattern(&decl.pat, exported);
+                }
+            }
+            Stmt::Block(body, _) => self.hoist_vars(body, false),
+            Stmt::Labeled { body, .. } => self.hoist_vars_stmt(body, false),
+            Stmt::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.hoist_vars_stmt(consequent, false);
+                if let Some(alternate) = alternate {
+                    self.hoist_vars_stmt(alternate, false);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                self.hoist_vars_stmt(body, false);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::VarDecl {
+                    kind: VarKind::Var,
+                    decls,
+                    ..
+                }) = init
+                {
+                    for decl in decls {
+                        self.hoist_var_pattern(&decl.pat, false);
+                    }
+                }
+                self.hoist_vars_stmt(body, false);
+            }
+            Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+                if let ForEachLeft::VarDecl {
+                    kind: VarKind::Var,
+                    pat,
+                    ..
+                } = left
+                {
+                    self.hoist_var_pattern(pat, false);
+                }
+                self.hoist_vars_stmt(body, false);
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    self.hoist_vars(&case.body, false);
+                }
+            }
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+                ..
+            } => {
+                self.hoist_vars(block, false);
+                if let Some(handler) = handler {
+                    self.hoist_vars(&handler.body, false);
+                }
+                if let Some(finalizer) = finalizer {
+                    self.hoist_vars(finalizer, false);
+                }
+            }
+            Stmt::Export(
+                ExportDecl::Named {
+                    decl: Some(decl), ..
+                },
+                _,
+            ) => self.hoist_vars_stmt(decl, true),
+            _ => {}
+        }
+    }
+
+    /// Declares the lexical declarations (and block-level functions) directly in `stmts`
+    /// in the current frame.
+    fn hoist_lexical(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.hoist_lexical_stmt(stmt, false);
+        }
+    }
+
+    fn hoist_lexical_stmt(&mut self, stmt: &Stmt, exported: bool) {
+        match stmt {
+            Stmt::VarDecl { kind, decls, .. } if *kind != VarKind::Var => {
+                let kind = if *kind == VarKind::Const {
+                    BindKind::Const
+                } else {
+                    BindKind::Let
+                };
+                for decl in decls {
+                    let mut names = Vec::new();
+                    pattern_names(&decl.pat, &mut names);
+                    for name in names {
+                        self.declare(name, kind, exported);
+                    }
+                }
+            }
+            Stmt::FuncDecl(decl) => {
+                let binding = self.declare(&decl.name, BindKind::Function, exported);
+                self.t.decls.insert(decl.span.start, binding);
+            }
+            Stmt::ClassDecl(decl) => {
+                let binding = self.declare(&decl.name, BindKind::Class, exported);
+                self.t.decls.insert(decl.span.start, binding);
+            }
+            Stmt::EnumDecl { name, span, .. } => {
+                let binding = self.declare(name, BindKind::Enum, exported);
+                self.t.decls.insert(span.start, binding);
+            }
+            Stmt::NamespaceDecl { name, span, .. } => {
+                let binding = self.declare(name, BindKind::Namespace, exported);
+                self.t.decls.insert(span.start, binding);
+            }
+            Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => {
+                self.hoist_lexical_stmt(decl, true);
+            }
+            Stmt::Export(ExportDecl::DefaultFunc(func), _) => {
+                if let Some(name) = &func.name {
+                    let binding = self.declare(name, BindKind::Function, false);
+                    self.t.decls.insert(func.span.start, binding);
+                }
+            }
+            Stmt::Export(ExportDecl::DefaultClass(class), _) => {
+                if let Some(name) = &class.name {
+                    let binding = self.declare(name, BindKind::Class, false);
+                    self.t.decls.insert(class.span.start, binding);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ── module and functions ────────────────────────────────────────────────────
+
+    fn module(&mut self, program: &Program) {
+        let module = self.new_func(FuncKind::Module, false, false);
+        let export = if self.script {
+            ExportTarget::None
+        } else {
+            ExportTarget::Global
+        };
+        self.func = module;
+        self.push_frame(FrameKey::Func(module), export);
+        for stmt in &program.body {
+            if let Stmt::Import(decl) = stmt {
+                let mut bindings = Vec::with_capacity(decl.specifiers.len());
+                for specifier in &decl.specifiers {
+                    let local = match specifier {
+                        crate::ast::ImportSpecifier::Default(local)
+                        | crate::ast::ImportSpecifier::Namespace(local)
+                        | crate::ast::ImportSpecifier::Named { local, .. } => local,
+                    };
+                    bindings.push(self.declare(local, BindKind::Import, false));
+                }
+                self.t.imports.insert(decl.span.start, bindings);
+            }
+        }
+        self.hoist_vars(&program.body, false);
+        self.hoist_lexical(&program.body);
+        self.stmts(&program.body);
+        self.pop_frame();
+    }
+
+    fn params(&mut self, func: FuncId, params: &[Param]) {
+        let mut patterns = Vec::new();
+        for (index, param) in params.iter().enumerate() {
+            let binding = if let Pattern::Ident(name, span) = &param.pat {
+                let binding = self.declare(name, BindKind::Param, false);
+                self.t.refs.insert(span.start, binding);
+                binding
+            } else {
+                patterns.push(&param.pat);
+                self.new_binding(&format!(".arg{index}"), BindKind::Hidden, func)
+            };
+            let scope = &mut self.t.funcs[func];
+            if param.is_rest {
+                scope.rest = Some(binding);
+            } else {
+                scope.params.push(binding);
+            }
+        }
+        for pat in &patterns {
+            let mut names = Vec::new();
+            pattern_names(pat, &mut names);
+            for name in names {
+                self.declare(name, BindKind::Param, false);
+            }
+        }
+        for param in params {
+            if let Some(default) = &param.default {
+                self.expr(default);
+            }
+            self.pattern(&param.pat);
+        }
+    }
+
+    /// Analyzes a function whose scope `func` is current with its top frame pushed.
+    fn function_body(&mut self, func: FuncId, params: &[Param], body: FnBody<'_>) {
+        self.params(func, params);
+        match body {
+            FnBody::Stmts(stmts) => {
+                self.hoist_vars(stmts, false);
+                self.hoist_lexical(stmts);
+                self.stmts(stmts);
+            }
+            FnBody::Expr(expr) => self.expr(expr),
+        }
+    }
+
+    fn function(
+        &mut self,
+        kind: FuncKind,
+        key: u32,
+        params: &[Param],
+        body: FnBody<'_>,
+        is_async: bool,
+        is_generator: bool,
+    ) -> FuncId {
+        let func = self.new_func(kind, is_async, is_generator);
+        self.t.func_of.insert(key, func);
+        if kind.always_this() {
+            self.ensure_this(func);
+        }
+        let saved = self.enter_func(func, ExportTarget::None);
+        self.function_body(func, params, body);
+        self.leave_func(saved);
+        func
+    }
+
+    // ── classes ─────────────────────────────────────────────────────────────────
+
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one arm per syntax form keeps each construct's lowering in one place"
+    )]
+    fn class(
+        &mut self,
+        span_start: u32,
+        name: Option<&str>,
+        super_class: Option<&Expr>,
+        members: &[ClassMember],
+    ) {
+        if let Some(super_class) = super_class {
+            self.expr(super_class);
+        }
+        let derived = super_class.is_some();
+        self.push_frame(FrameKey::Block(BlockKey::Class(span_start)), ExportTarget::None);
+        let inner = self.declare(name.unwrap_or(".class"), BindKind::ClassInner, false);
+        self.frames.last_mut().expect("the class frame").class = Some(inner);
+
+        let body = self.new_func(FuncKind::ClassBody, false, false);
+        let saved = self.enter_func(body, ExportTarget::None);
+        for member in members {
+            if let ClassMember::Method {
+                key: PropKey::Computed(key),
+                ..
+            } = member
+            {
+                self.expr(key);
+            }
+        }
+        let ctor = self.constructor(members, derived);
+        for member in members {
+            if let ClassMember::Method {
+                kind,
+                is_static,
+                is_async,
+                is_generator,
+                params,
+                body,
+                span,
+                ..
+            } = member
+            {
+                let kind = match (is_static, kind) {
+                    (true, _) => FuncKind::StaticMethod,
+                    (false, MethodKind::Method) => FuncKind::Method,
+                    (false, MethodKind::Get) => FuncKind::Getter,
+                    (false, MethodKind::Set) => FuncKind::Setter,
+                };
+                self.function(
+                    kind,
+                    span.start,
+                    params,
+                    FnBody::Stmts(body),
+                    *is_async,
+                    *is_generator,
+                );
+            }
+        }
+        self.leave_func(saved);
+
+        let has_static = members.iter().any(|member| {
+            matches!(
+                member,
+                ClassMember::Field {
+                    is_static: true,
+                    ..
+                } | ClassMember::StaticBlock(..)
+            )
+        });
+        let static_init = has_static.then(|| {
+            let func = self.new_func(FuncKind::StaticInit, false, false);
+            self.ensure_this(func);
+            let saved = self.enter_func(func, ExportTarget::None);
+            for member in members {
+                match member {
+                    ClassMember::Field {
+                        key,
+                        is_static: true,
+                        value,
+                        ..
+                    } => {
+                        if let PropKey::Computed(key) = key {
+                            self.expr(key);
+                        }
+                        if let Some(value) = value {
+                            self.expr(value);
+                        }
+                    }
+                    ClassMember::StaticBlock(body, span) => {
+                        self.hoist_vars(body, false);
+                        self.push_frame(
+                            FrameKey::Block(BlockKey::Static(span.start)),
+                            ExportTarget::None,
+                        );
+                        self.hoist_lexical(body);
+                        self.stmts(body);
+                        self.pop_frame();
+                    }
+                    _ => {}
+                }
+            }
+            self.leave_func(saved);
+            func
+        });
+        self.pop_frame();
+        self.t.classes.insert(
+            span_start,
+            ClassInfo {
+                body,
+                ctor,
+                static_init,
+                binding: inner,
+            },
+        );
+    }
+
+    /// The constructor scope: instance field initializers first (they see neither the
+    /// parameters nor the body's declarations), then the parameters and body.
+    fn constructor(&mut self, members: &[ClassMember], derived: bool) -> FuncId {
+        let explicit = members.iter().find_map(|member| match member {
+            ClassMember::Constructor { params, body, span } => Some((params, body, span)),
+            _ => None,
+        });
+        let func = self.new_func(FuncKind::Constructor, false, false);
+        self.ensure_this(func);
+        if let Some((_, _, span)) = explicit {
+            self.t.func_of.insert(span.start, func);
+        }
+        let saved = self.enter_func(func, ExportTarget::None);
+        for member in members {
+            if let ClassMember::Field {
+                key,
+                is_static: false,
+                value,
+                ..
+            } = member
+            {
+                if let PropKey::Computed(key) = key {
+                    self.expr(key);
+                }
+                if let Some(value) = value {
+                    self.expr(value);
+                }
+            }
+        }
+        match explicit {
+            Some((params, body, _)) => self.function_body(func, params, FnBody::Stmts(body)),
+            None if derived => {
+                let args = self.new_binding(".args", BindKind::Hidden, func);
+                self.t.funcs[func].rest = Some(args);
+                let class = self.frames.iter().rev().find_map(|frame| frame.class);
+                if let Some(class) = class {
+                    self.use_binding(class);
+                }
+                self.resolve_this();
+            }
+            None => {}
+        }
+        self.leave_func(saved);
+        func
+    }
+
+    // ── statements ──────────────────────────────────────────────────────────────
+
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.stmt(stmt);
+        }
+    }
+
+    fn block(&mut self, key: BlockKey, stmts: &[Stmt]) {
+        self.push_frame(FrameKey::Block(key), ExportTarget::None);
+        self.hoist_lexical(stmts);
+        self.stmts(stmts);
+        self.pop_frame();
+    }
+
+    fn var_decls(&mut self, decls: &[crate::ast::VarDeclarator]) {
+        for decl in decls {
+            if let Some(init) = &decl.init {
+                self.expr(init);
+            }
+            self.pattern(&decl.pat);
+        }
+    }
+
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one arm per syntax form keeps each construct's lowering in one place"
+    )]
+    fn stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Block(body, span) => self.block(BlockKey::Block(span.start), body),
+            Stmt::VarDecl { decls, .. } => self.var_decls(decls),
+            Stmt::FuncDecl(decl) => {
+                self.function(
+                    FuncKind::Function,
+                    decl.span.start,
+                    &decl.params,
+                    FnBody::Stmts(&decl.body),
+                    decl.is_async,
+                    decl.is_generator,
+                );
+            }
+            Stmt::ClassDecl(decl) => self.class(
+                decl.span.start,
+                Some(&decl.name),
+                decl.super_class.as_deref(),
+                &decl.members,
+            ),
+            Stmt::EnumDecl {
+                name,
+                is_const,
+                members,
+                span,
+            } => self.enum_decl(name, *is_const, members, span.start),
+            Stmt::NamespaceDecl { name, body, span } => {
+                let func = self.new_func(FuncKind::Namespace, false, false);
+                self.t.func_of.insert(span.start, func);
+                let saved = self.func;
+                self.func = func;
+                self.push_frame(FrameKey::Func(func), ExportTarget::None);
+                let param = self.declare(name, BindKind::Param, false);
+                self.t.funcs[func].params.push(param);
+                self.frames.last_mut().expect("the namespace frame").export =
+                    ExportTarget::Namespace(param);
+                self.hoist_vars(body, false);
+                self.hoist_lexical(body);
+                self.stmts(body);
+                self.leave_func(saved);
+            }
+            Stmt::Import(_)
+            | Stmt::Empty(_)
+            | Stmt::Debugger(_)
+            | Stmt::Break(..)
+            | Stmt::Continue(..) => {}
+            Stmt::Export(decl, _) => self.export(decl),
+            Stmt::Expr(expr, _) | Stmt::Throw(expr, _) => self.expr(expr),
+            Stmt::Return(expr, _) => {
+                if let Some(expr) = expr {
+                    self.expr(expr);
+                }
+            }
+            Stmt::Labeled { body, .. } => self.stmt(body),
+            Stmt::If {
+                test,
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.expr(test);
+                self.stmt(consequent);
+                if let Some(alternate) = alternate {
+                    self.stmt(alternate);
+                }
+            }
+            Stmt::While { test, body, .. } | Stmt::DoWhile { body, test, .. } => {
+                self.expr(test);
+                self.stmt(body);
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+                span,
+            } => {
+                self.push_frame(FrameKey::Block(BlockKey::For(span.start)), ExportTarget::None);
+                match init {
+                    Some(ForInit::VarDecl { kind, decls, .. }) => {
+                        if *kind != VarKind::Var {
+                            let before = self.t.bindings.len();
+                            let kind = if *kind == VarKind::Const {
+                                BindKind::Const
+                            } else {
+                                BindKind::Let
+                            };
+                            for decl in decls {
+                                let mut names = Vec::new();
+                                pattern_names(&decl.pat, &mut names);
+                                for name in names {
+                                    self.declare(name, kind, false);
+                                }
+                            }
+                            let head: Vec<BindingId> = (before..self.t.bindings.len()).collect();
+                            self.per_iter.push((span.start, head));
+                        }
+                        self.var_decls(decls);
+                    }
+                    Some(ForInit::Expr(expr)) => self.expr(expr),
+                    None => {}
+                }
+                if let Some(test) = test {
+                    self.expr(test);
+                }
+                if let Some(update) = update {
+                    self.expr(update);
+                }
+                self.stmt(body);
+                self.pop_frame();
+            }
+            Stmt::ForIn {
+                left, right, body, span,
+            } => self.for_each(left, right, body, span.start),
+            Stmt::ForOf {
+                is_await,
+                left,
+                right,
+                body,
+                span,
+            } => {
+                if *is_await {
+                    self.note_await();
+                }
+                self.for_each(left, right, body, span.start);
+            }
+            Stmt::Switch {
+                discriminant,
+                cases,
+                span,
+            } => {
+                self.expr(discriminant);
+                self.push_frame(
+                    FrameKey::Block(BlockKey::Switch(span.start)),
+                    ExportTarget::None,
+                );
+                for case in cases {
+                    self.hoist_lexical(&case.body);
+                }
+                for case in cases {
+                    if let Some(test) = &case.test {
+                        self.expr(test);
+                    }
+                    self.stmts(&case.body);
+                }
+                self.pop_frame();
+            }
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+                span,
+            } => {
+                self.block(BlockKey::Try(span.start), block);
+                if let Some(handler) = handler {
+                    self.push_frame(
+                        FrameKey::Block(BlockKey::Catch(handler.span.start)),
+                        ExportTarget::None,
+                    );
+                    if let Some(param) = &handler.param {
+                        let mut names = Vec::new();
+                        pattern_names(param, &mut names);
+                        for name in names {
+                            self.declare(name, BindKind::Let, false);
+                        }
+                        self.pattern(param);
+                    }
+                    self.hoist_lexical(&handler.body);
+                    self.stmts(&handler.body);
+                    self.pop_frame();
+                }
+                if let Some(finalizer) = finalizer {
+                    self.block(BlockKey::Finally(span.start), finalizer);
+                }
+            }
+        }
+    }
+
+    fn for_each(&mut self, left: &ForEachLeft, right: &Expr, body: &Stmt, start: u32) {
+        self.expr(right);
+        self.push_frame(FrameKey::Block(BlockKey::ForEach(start)), ExportTarget::None);
+        match left {
+            ForEachLeft::VarDecl { kind, pat, .. } => {
+                if *kind != VarKind::Var {
+                    let kind = if *kind == VarKind::Const {
+                        BindKind::Const
+                    } else {
+                        BindKind::Let
+                    };
+                    let mut names = Vec::new();
+                    pattern_names(pat, &mut names);
+                    for name in names {
+                        self.declare(name, kind, false);
+                    }
+                }
+                self.pattern(pat);
+            }
+            ForEachLeft::Pattern(pat) => self.pattern(pat),
+        }
+        self.stmt(body);
+        self.pop_frame();
+    }
+
+    fn export(&mut self, decl: &ExportDecl) {
+        match decl {
+            ExportDecl::Named {
+                decl: Some(decl), ..
+            } => self.stmt(decl),
+            ExportDecl::Named {
+                decl: None,
+                specifiers,
+                source: None,
+            } => {
+                for specifier in specifiers {
+                    let Some(binding) = self.frames.first().and_then(|frame| {
+                        frame.names.get(&*specifier.local).copied()
+                    }) else {
+                        continue;
+                    };
+                    self.use_binding(binding);
+                    let entry = &mut self.t.bindings[binding];
+                    if !(entry.global && entry.name == specifier.exported)
+                        && !entry.mirrors.contains(&specifier.exported)
+                    {
+                        entry.mirrors.push(specifier.exported.clone());
+                    }
+                }
+            }
+            ExportDecl::Named { .. } | ExportDecl::All { .. } => {}
+            ExportDecl::DefaultExpr(expr) => self.expr(expr),
+            ExportDecl::DefaultFunc(func) => {
+                self.function(
+                    FuncKind::Function,
+                    func.span.start,
+                    &func.params,
+                    FnBody::Stmts(&func.body),
+                    func.is_async,
+                    func.is_generator,
+                );
+            }
+            ExportDecl::DefaultClass(class) => self.class(
+                class.span.start,
+                class.name.as_deref(),
+                class.super_class.as_deref(),
+                &class.members,
+            ),
+        }
+    }
+
+    fn enum_decl(
+        &mut self,
+        name: &str,
+        is_const: bool,
+        members: &[crate::ast::EnumMember],
+        start: u32,
+    ) {
+        let mut known: HashMap<Box<str>, EnumValue> = HashMap::new();
+        let mut values = Vec::with_capacity(members.len());
+        let mut next = Some(0.0_f64);
+        for member in members {
+            let value = match &member.init {
+                Some(init) => {
+                    self.expr(init);
+                    eval_enum(init, &known, name)
+                }
+                None => next.map(EnumValue::Num),
+            };
+            next = match &value {
+                Some(EnumValue::Num(value)) => Some(value + 1.0),
+                _ => None,
+            };
+            if let Some(value) = &value {
+                known.insert(member.name.clone(), value.clone());
+            }
+            values.push(value);
+        }
+        self.t.enum_values.insert(start, values);
+        if is_const && let Some(&binding) = self.t.decls.get(&start) {
+            self.t
+                .const_enums
+                .entry(binding)
+                .or_default()
+                .extend(known);
+        }
+    }
+
+    fn note_await(&mut self) {
+        if self.func == MODULE {
+            self.t.funcs[MODULE].is_async = true;
+        }
+    }
+
+    // ── expressions and patterns ────────────────────────────────────────────────
+
+    fn pattern(&mut self, pat: &Pattern) {
+        match pat {
+            Pattern::Ident(name, span) => self.resolve(name, span.start),
+            Pattern::Array { elems, .. } => {
+                for elem in elems.iter().flatten() {
+                    match elem {
+                        ArrayPatElem::Elem { pat, default } => {
+                            if let Some(default) = default {
+                                self.expr(default);
+                            }
+                            self.pattern(pat);
+                        }
+                        ArrayPatElem::Rest(pat) => self.pattern(pat),
+                    }
+                }
+            }
+            Pattern::Object { props, rest, .. } => {
+                for prop in props {
+                    if let PropKey::Computed(key) = &prop.key {
+                        self.expr(key);
+                    }
+                    if let Some(default) = &prop.default {
+                        self.expr(default);
+                    }
+                    self.pattern(&prop.value);
+                }
+                if let Some(rest) = rest {
+                    self.pattern(rest);
+                }
+            }
+            Pattern::Member(expr, _) => self.expr(expr),
+        }
+    }
+
+    fn args(&mut self, args: &[CallArg]) {
+        for arg in args {
+            match arg {
+                CallArg::Expr(expr) | CallArg::Spread(expr) => self.expr(expr),
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one arm per syntax form keeps each construct's lowering in one place"
+    )]
+    fn expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Null(_)
+            | Expr::Undefined(_)
+            | Expr::Bool(..)
+            | Expr::Int(..)
+            | Expr::Float(..)
+            | Expr::BigInt(..)
+            | Expr::Str(..)
+            | Expr::Regex { .. }
+            | Expr::NewTarget(_)
+            | Expr::ImportMeta(_) => {}
+            Expr::Ident(name, span) => self.resolve(name, span.start),
+            Expr::This(_) => self.resolve_this(),
+            Expr::Super(span) => self.resolve_super(*span),
+            Expr::Array(elems, _) => {
+                for elem in elems {
+                    match elem {
+                        ArrayElem::Expr(expr) | ArrayElem::Spread(expr) => self.expr(expr),
+                        ArrayElem::Hole => {}
+                    }
+                }
+            }
+            Expr::Object(props, _) => {
+                for prop in props {
+                    match prop {
+                        ObjectProp::KeyValue { key, value, .. } => {
+                            if let PropKey::Computed(key) = key {
+                                self.expr(key);
+                            }
+                            self.expr(value);
+                        }
+                        ObjectProp::Method {
+                            key,
+                            is_async,
+                            is_generator,
+                            params,
+                            body,
+                            span,
+                            ..
+                        } => {
+                            if let PropKey::Computed(key) = key {
+                                self.expr(key);
+                            }
+                            self.function(
+                                FuncKind::Function,
+                                span.start,
+                                params,
+                                FnBody::Stmts(body),
+                                *is_async,
+                                *is_generator,
+                            );
+                        }
+                        ObjectProp::Spread(expr, _) => self.expr(expr),
+                    }
+                }
+            }
+            Expr::Template { exprs, tag, .. } => {
+                if let Some(tag) = tag {
+                    self.expr(tag);
+                }
+                for expr in exprs {
+                    self.expr(expr);
+                }
+            }
+            Expr::Unary { arg, .. } | Expr::Update { arg, .. } => self.expr(arg),
+            Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            Expr::Conditional {
+                test,
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.expr(test);
+                self.expr(consequent);
+                self.expr(alternate);
+            }
+            Expr::Assign { left, right, .. } => {
+                match left {
+                    AssignTarget::Ident(name, span) => self.resolve(name, span.start),
+                    AssignTarget::Member(expr) => self.expr(expr),
+                    AssignTarget::Pattern(pat) => self.pattern(pat),
+                }
+                self.expr(right);
+            }
+            Expr::Member { object, prop, .. } => {
+                self.expr(object);
+                if let MemberProp::Computed(key) = prop {
+                    self.expr(key);
+                }
+            }
+            Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
+                self.expr(callee);
+                self.args(args);
+            }
+            Expr::FuncExpr(func) => {
+                let named = func.name.is_some();
+                if let Some(name) = &func.name {
+                    self.push_frame(FrameKey::None, ExportTarget::None);
+                    let binding = self.declare(name, BindKind::FuncName, false);
+                    self.t.decls.insert(func.span.start, binding);
+                }
+                self.function(
+                    FuncKind::Function,
+                    func.span.start,
+                    &func.params,
+                    FnBody::Stmts(&func.body),
+                    func.is_async,
+                    func.is_generator,
+                );
+                if named {
+                    self.pop_frame();
+                }
+            }
+            Expr::Arrow {
+                params,
+                body,
+                is_async,
+                span,
+            } => {
+                let body = match body {
+                    ArrowBody::Expr(expr) => FnBody::Expr(expr),
+                    ArrowBody::Block(stmts) => FnBody::Stmts(stmts),
+                };
+                self.function(FuncKind::Arrow, span.start, params, body, *is_async, false);
+            }
+            Expr::ClassExpr(class) => self.class(
+                class.span.start,
+                class.name.as_deref(),
+                class.super_class.as_deref(),
+                &class.members,
+            ),
+            Expr::Sequence(exprs, _) => {
+                for expr in exprs {
+                    self.expr(expr);
+                }
+            }
+            Expr::Await(arg, _) => {
+                self.note_await();
+                self.expr(arg);
+            }
+            Expr::Yield { arg, .. } => {
+                if let Some(arg) = arg {
+                    self.expr(arg);
+                }
+            }
+            Expr::OptionalChain(expr, _) | Expr::ImportCall(expr, _) => self.expr(expr),
+            Expr::PrivateIn { right, .. } => self.expr(right),
+        }
+    }
+
+    // ── captures and slots ──────────────────────────────────────────────────────
+
+    fn finish(mut self) -> ScopeTable {
+        let mut pending = std::mem::take(&mut self.uses);
+        let mut index = 0;
+        while index < pending.len() {
+            let (func, binding) = pending[index];
+            index += 1;
+            if let Some(ns) = self.t.bindings[binding].ns_mirror {
+                pending.push((func, ns));
+            }
+            let entry = &mut self.t.bindings[binding];
+            entry.referenced = true;
+            if entry.global || entry.owner == func {
+                continue;
+            }
+            entry.captured = true;
+            let owner = entry.owner;
+            let mut current = func;
+            while current != owner {
+                let scope = &mut self.t.funcs[current];
+                if !scope.free.contains(&binding) {
+                    scope.free.push(binding);
+                }
+                match scope.parent {
+                    Some(parent) => current = parent,
+                    None => break,
+                }
+            }
+        }
+        let mut owned: Vec<Vec<BindingId>> = vec![Vec::new(); self.t.funcs.len()];
+        for (id, binding) in self.t.bindings.iter().enumerate() {
+            if !binding.global {
+                owned[binding.owner].push(id);
+            }
+        }
+        for (func, owned) in owned.into_iter().enumerate() {
+            let scope = &self.t.funcs[func];
+            let mut slots: Vec<BindingId> = Vec::with_capacity(owned.len());
+            slots.extend(scope.this_binding);
+            slots.extend(scope.params.iter().copied());
+            slots.extend(scope.rest);
+            for binding in owned {
+                if !slots.contains(&binding) {
+                    slots.push(binding);
+                }
+            }
+            let base = scope.base();
+            for (index, &binding) in slots.iter().enumerate() {
+                self.t.bindings[binding].slot = base + index as u32;
+            }
+            self.t.funcs[func].slots = slots;
+        }
+        for (start, head) in std::mem::take(&mut self.per_iter) {
+            let captured: Vec<BindingId> = head
+                .into_iter()
+                .filter(|&binding| self.t.bindings[binding].captured)
+                .collect();
+            if !captured.is_empty() {
+                self.t.per_iter.insert(start, captured);
+            }
+        }
+        self.t
+    }
+}
+
+/// Appends the names a binding pattern declares.
+pub fn pattern_names<'p>(pat: &'p Pattern, names: &mut Vec<&'p str>) {
+    match pat {
+        Pattern::Ident(name, _) => names.push(name),
+        Pattern::Array { elems, .. } => {
+            for elem in elems.iter().flatten() {
+                match elem {
+                    ArrayPatElem::Elem { pat, .. } => pattern_names(pat, names),
+                    ArrayPatElem::Rest(pat) => pattern_names(pat, names),
+                }
+            }
+        }
+        Pattern::Object { props, rest, .. } => {
+            for prop in props {
+                pattern_names(&prop.value, names);
+            }
+            if let Some(rest) = rest {
+                pattern_names(rest, names);
+            }
+        }
+        Pattern::Member(..) => {}
+    }
+}
+
+/// `ToInt32`.
+pub fn to_int32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let truncated = value.trunc();
+    let modulo = truncated.rem_euclid(4_294_967_296.0);
+    (modulo as u64 as u32) as i32
+}
+
+/// `ToUint32`.
+pub fn to_uint32(value: f64) -> u32 {
+    to_int32(value) as u32
+}
+
+/// The compile-time value of an enum member initializer, when it is a constant expression
+/// over literals and earlier members (`B = A * 2`, `C = E.A | 4`).
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "one arm per syntax form keeps each construct's lowering in one place"
+)]
+fn eval_enum(expr: &Expr, known: &HashMap<Box<str>, EnumValue>, name: &str) -> Option<EnumValue> {
+    let number = |expr: &Expr| match eval_enum(expr, known, name)? {
+        EnumValue::Num(value) => Some(value),
+        EnumValue::Str(_) => None,
+    };
+    Some(match expr {
+        Expr::Int(value, _) => EnumValue::Num(*value as f64),
+        Expr::Float(value, _) => EnumValue::Num(*value),
+        Expr::Str(value, _) => EnumValue::Str(value.clone()),
+        Expr::Template {
+            quasis,
+            exprs,
+            tag: None,
+            ..
+        } if exprs.is_empty() => EnumValue::Str(quasis.first()?.cooked.clone()?),
+        Expr::Ident(member, _) => known.get(member)?.clone(),
+        Expr::Member {
+            object,
+            prop: MemberProp::Ident(member),
+            optional: false,
+            ..
+        } if matches!(&**object, Expr::Ident(object, _) if &**object == name) => {
+            known.get(member)?.clone()
+        }
+        Expr::Unary { op, arg, .. } => {
+            let value = number(arg)?;
+            EnumValue::Num(match op {
+                UnaryOp::Plus => value,
+                UnaryOp::Minus => -value,
+                UnaryOp::BitNot => f64::from(!to_int32(value)),
+                _ => return None,
+            })
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            if *op == BinaryOp::Add
+                && let (Some(EnumValue::Str(left)), Some(EnumValue::Str(right))) = (
+                    eval_enum(left, known, name),
+                    eval_enum(right, known, name),
+                )
+            {
+                let mut joined = left;
+                joined.push_py_str(right.as_py_str());
+                return Some(EnumValue::Str(joined));
+            }
+            let (a, b) = (number(left)?, number(right)?);
+            let shift = to_uint32(b) & 31;
+            EnumValue::Num(match op {
+                BinaryOp::Add => a + b,
+                BinaryOp::Sub => a - b,
+                BinaryOp::Mul => a * b,
+                BinaryOp::Div => a / b,
+                BinaryOp::Mod => a % b,
+                BinaryOp::Pow => a.powf(b),
+                BinaryOp::BitAnd => f64::from(to_int32(a) & to_int32(b)),
+                BinaryOp::BitOr => f64::from(to_int32(a) | to_int32(b)),
+                BinaryOp::BitXor => f64::from(to_int32(a) ^ to_int32(b)),
+                BinaryOp::Shl => f64::from(to_int32(a).wrapping_shl(shift)),
+                BinaryOp::Shr => f64::from(to_int32(a).wrapping_shr(shift)),
+                BinaryOp::UShr => f64::from(to_uint32(a).wrapping_shr(shift)),
+                _ => return None,
+            })
+        }
+        _ => return None,
+    })
+}

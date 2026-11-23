@@ -79,6 +79,7 @@ pub mod hot;
 pub mod import;
 pub mod interpreters;
 pub mod jit_api;
+pub mod js_runtime;
 pub mod module;
 pub mod modules;
 pub mod monitoring;

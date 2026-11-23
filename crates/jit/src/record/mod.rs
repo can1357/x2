@@ -41,6 +41,7 @@ mod generic;
 mod inherit;
 pub(crate) mod iter;
 mod join;
+mod js;
 mod set_probe;
 mod split_count;
 mod unstable;
@@ -118,6 +119,12 @@ impl Insn {
     }
 }
 
+/// True for the byte of a Python arithmetic opcode (`0x70..=0xbc` with a low nibble of at
+/// most `0x0c`): the `JavaScript` opcodes in the gaps (`0x7d..=0x7f`, `0x8d..=0x8f`, …) are not.
+pub(crate) const fn is_arith_byte(byte: u8) -> bool {
+    matches!(byte, 0x70..=0xbc) && (byte & 0x0f) <= 0x0c
+}
+
 /// What [`RecordSink::after`] still has to record for the instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Pending {
@@ -132,6 +139,8 @@ pub(crate) enum Pending {
     /// `ITER_NEXT` recorded as exhausted (`iter::iter_next` proved it): control must fall
     /// through to the next instruction.
     IterEnd,
+    /// A `JavaScript` comparison, truth test, `typeof` or branch ([`js::after`]).
+    Js,
 }
 
 /// How `after` turns the operands `before` prepared into guards.
@@ -159,6 +168,9 @@ pub(crate) enum Mode {
     /// `**` with a `float` base of these bits when the recording met it (`arith::flt_pow`
     /// decides by it whether the inline half-integer power applies).
     Power(u64),
+    /// The `JavaScript` truth of a `flt` operand (`x`; `y` the constant 0.0) whose bits at
+    /// recording are these: `NaN` is false, so a true outcome also guards `x == x`.
+    FloatTruth(u64),
 }
 
 /// The operands `before` prepared for `after`.
@@ -3664,7 +3676,7 @@ impl Recorder {
                 }
                 Op::NOP | Op::LOAD_GLOBAL | Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::LOAD_NONE => {}
                 Op::MOVE if !reads(insn.d as usize) => {}
-                _ if (0x70..=0xbc).contains(&(insn.op as u8))
+                _ if is_arith_byte(insn.op as u8)
                     && !reads(insn.b)
                     && !reads(insn.c) => {}
                 _ => return None,
@@ -3739,7 +3751,7 @@ impl Recorder {
                 Op::NOP | Op::LOAD_GLOBAL | Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::LOAD_NONE
                     if keeps(insn.a) => {}
                 Op::MOVE if !reads(insn.d as usize) && keeps(insn.a) => {}
-                _ if (0x70..=0xbc).contains(&(insn.op as u8))
+                _ if is_arith_byte(insn.op as u8)
                     && !reads(insn.b)
                     && !reads(insn.c)
                     && keeps(insn.a) => {}
@@ -3809,7 +3821,17 @@ impl Recorder {
             | Op::CMP_GE
             | Op::CMP_IS
             | Op::CMP_IS_NOT => arith::before(self, insn),
-            _ if (0x70..=0xbc).contains(&byte) => arith::before(self, insn),
+            _ if is_arith_byte(byte) => arith::before(self, insn),
+            Op::JS_BINOP
+            | Op::JS_BINOP_K
+            | Op::JS_UNARY
+            | Op::JS_BR_TRUTHY
+            | Op::JS_BR_CMP
+            | Op::JS_GET_PROP
+            | Op::JS_SET_PROP
+            | Op::JS_LOAD_METHOD
+            | Op::JS_GET_ELEM
+            | Op::JS_SET_ELEM => js::before(self, insn),
             Op::LOAD_GLOBAL => access::load_global(self, insn),
             Op::LOAD_ATTR => access::load_attr(self, insn),
             Op::STORE_ATTR => access::store_attr(self, insn),
@@ -4039,6 +4061,7 @@ impl Recorder {
             Pending::Done => Ok(()),
             Pending::Control => control::after(self, insn, next),
             Pending::Arith => arith::after(self, insn),
+            Pending::Js => js::after(self, insn, next),
             Pending::IterNext if next == insn.target() || self.skips_fused_unpack(insn, next) => {
                 Ok(())
             }
@@ -5382,7 +5405,7 @@ impl Elided {
             Op::JMP => insn.target() > insn.pc,
             Op::NOP | Op::LOAD_GLOBAL | Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::LOAD_NONE => true,
             Op::MOVE => !reads(insn.d as usize),
-            _ => (0x70..=0xbc).contains(&(insn.op as u8)) && !reads(insn.b) && !reads(insn.c),
+            _ => is_arith_byte(insn.op as u8) && !reads(insn.b) && !reads(insn.c),
         }
     }
 }

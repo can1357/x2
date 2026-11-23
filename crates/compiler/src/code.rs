@@ -134,6 +134,11 @@ bit_flags! {
         HAS_DOCSTRING = 0x0400_0000,
         /// A function defined directly in a class body.
         METHOD = 0x0800_0000,
+        /// `TypeScript`/`JavaScript` code: `JavaScript` semantics for the `JS_*` opcodes, arity
+        /// and `undefined` for missing parameters.
+        JS = 0x1000_0000,
+        /// `JavaScript` code with its own `this` binding in a frame slot (not an arrow function).
+        JS_THIS = 0x2000_0000,
     }
 }
 
@@ -307,6 +312,8 @@ pub enum Constant {
     None,
     /// `...`.
     Ellipsis,
+    /// `JavaScript`'s `undefined`.
+    Undefined,
     /// `True` or `False`.
     Bool(bool),
     /// An exact integer.
@@ -378,6 +385,20 @@ pub enum Intrinsic {
     SubscriptGeneric,
     /// `typealias(name, type_params_or_none, evaluate_value)`: a `typing.TypeAliasType`.
     TypeAlias,
+    /// `js_new(constructor, *args)`: the `JavaScript` `new` operator.
+    JsNew,
+    /// `js_delete_prop(object, key)`: the `JavaScript` `delete` operator.
+    JsDeleteProp,
+    /// `js_enum_keys(object)`: the enumerable string keys `for … in` visits.
+    JsEnumKeys,
+    /// `js_throw_wrap(value)`: wraps a thrown `JavaScript` value as an exception.
+    JsThrowWrap,
+    /// `js_unwrap_exc(exception)`: the `JavaScript` value a caught exception carries.
+    JsUnwrapExc,
+    /// `js_object_rest(object, excluded_keys)`: the object of an object-rest pattern.
+    JsObjectRest,
+    /// `js_import(specifier)`: a `TypeScript`/`JavaScript` module import.
+    JsImport,
 }
 
 impl Constant {

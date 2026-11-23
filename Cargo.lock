@@ -27,6 +27,7 @@ dependencies = [
  "objects",
  "unicode",
  "vm",
+ "wasm",
  "xutf",
 ]
 
@@ -54,7 +55,9 @@ dependencies = [
  "gc",
  "jit",
  "libc",
+ "ts",
  "vm",
+ "wasm",
 ]
 
 [[package]]
@@ -150,6 +153,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "compiler",
+ "frontend",
+]
+
+[[package]]
 name = "unicode"
 version = "0.1.0"
 
@@ -163,8 +175,18 @@ dependencies = [
  "gc",
  "libc",
  "objects",
+ "ts",
  "unicode",
  "xutf",
+]
+
+[[package]]
+name = "wasm"
+version = "0.1.0"
+dependencies = [
+ "jit",
+ "libc",
+ "wasm",
 ]
 
 [[package]]

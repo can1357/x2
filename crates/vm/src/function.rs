@@ -330,8 +330,14 @@ fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
 }
 
 /// The exact-arity count for `code` (F7): plain positional parameters only, no generator.
+///
+/// `JavaScript` functions whose slot 0 is `this` (`CodeFlags::JS_THIS`) have none: a plain
+/// call must go through the binder, which supplies `undefined` as `this`
+/// (`call::bind_js_params`). Other `JavaScript` code (arrow functions, class methods) keeps
+/// the exact-arity path.
 fn fast_arity(code: &Code) -> u16 {
     let simple = !code.is_resumable()
+        && !code.has_flags(CodeFlags::JS_THIS)
         && code.kwonly() == 0
         && code.param_base() == 0
         && !code.has_flags(CodeFlags::VARARGS)

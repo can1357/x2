@@ -93,7 +93,7 @@ fn resumable(body: &[Ins]) -> CodeUnit {
 #[test]
 fn decode_rule() {
     let valid = unit(&[Ins::ad(Op::NOP, 0, 0)]);
-    for bits in [0x7d, 0xd0, 0xe0, 0xf0, 0xff] {
+    for bits in [0xae, 0xd0, 0xe0, 0xf0, 0xff] {
         let mut invalid = valid.clone();
         invalid.code[1] = Ins::from_bits(bits);
         pair("decode", &valid, &invalid);
@@ -185,6 +185,33 @@ fn slice_window_requires_two_or_three_bounds() {
             &unit(&[Ins::abc(Op::BUILD_SLICE, 0, 1, count)]),
         );
     }
+}
+
+#[test]
+fn js_flags_are_range_checked() {
+    use compiler::opflags::{JS_BR_CMP_MAX, JS_BR_IF_TRUE, JS_OP_MAX, JS_UNARY_MAX};
+
+    let binop = |flags| unit(&[Ins::abc(Op::JS_BINOP, 0, 1, 2), Ins::x(flags)]);
+    pair("flags", &binop(JS_OP_MAX), &binop(JS_OP_MAX + 1));
+    accepted(&binop(0));
+
+    let binop_k = |flags| {
+        let mut code = unit(&[Ins::abc(Op::JS_BINOP_K, 0, 1, 0), Ins::x(flags)]);
+        code.consts.push(Constant::Undefined);
+        code
+    };
+    pair("flags", &binop_k(JS_OP_MAX), &binop_k(JS_OP_MAX + 1));
+
+    let unary = |flags| unit(&[Ins::abc(Op::JS_UNARY, 0, 1, flags)]);
+    pair("flags", &unary(JS_UNARY_MAX as u8), &unary(JS_UNARY_MAX as u8 + 1));
+
+    let truthy = |flags| unit(&[Ins::abc(Op::JS_BR_TRUTHY, 0, flags, 0), Ins::x_jump(0)]);
+    accepted(&truthy(0));
+    pair("flags", &truthy(JS_BR_IF_TRUE as u8), &truthy(JS_BR_IF_TRUE as u8 + 1));
+
+    let cmp = |flags| unit(&[Ins::abc(Op::JS_BR_CMP, 0, 1, flags), Ins::x_jump(0)]);
+    accepted(&cmp(0));
+    pair("flags", &cmp(JS_BR_CMP_MAX as u8), &cmp(JS_BR_CMP_MAX as u8 + 1));
 }
 
 #[test]

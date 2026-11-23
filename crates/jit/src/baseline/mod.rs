@@ -1349,9 +1349,13 @@ fn loop_ranges(canon: &[Ins]) -> Vec<core::ops::RangeInclusive<usize>> {
         };
         let displacement = match canon[pc].op() {
             Some(abi::Op::JMP | abi::Op::BR_TRUE | abi::Op::BR_FALSE) => Some(canon[pc].sd()),
-            Some(abi::Op::BR_CMP_VV | abi::Op::BR_CMP_VK | abi::Op::ITER_NEXT) => {
-                canon.get(pc + 1).map(|word| word.x_displacement())
-            }
+            Some(
+                abi::Op::BR_CMP_VV
+                | abi::Op::BR_CMP_VK
+                | abi::Op::ITER_NEXT
+                | abi::Op::JS_BR_TRUTHY
+                | abi::Op::JS_BR_CMP,
+            ) => canon.get(pc + 1).map(|word| word.x_displacement()),
             _ => None,
         };
         if let Some(target) =

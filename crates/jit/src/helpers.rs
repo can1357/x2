@@ -515,6 +515,20 @@ pub const TRACING_OFF: CallId = CallId(115);
 /// monitoring tool is active (as [`TRACE_FOREIGN`]); otherwise the C function runs and the
 /// result is its result or `Value::ERR` with the exception pending. Every effect.
 pub const TRACE_CDIRECT: CallId = CallId(116);
+/// `JavaScript` `ToInt32` of a float (`vm::js_runtime::js_to_int32_f64`): the `i32` result
+/// sign-extended to `i64` (`NaN` and infinities are 0). Pure.
+pub const JS_TO_INT32: CallId = CallId(117);
+/// `JavaScript` `%` on floats: the truncated (C `fmod`) remainder, `NaN` canonical. Pure.
+pub const JS_FMOD: CallId = CallId(118);
+/// `JavaScript` `**` on floats (`Math.pow`: `x ** NaN` is `NaN`, `x ** 0` is 1, `(±1) ** ±∞`
+/// is `NaN`), `NaN` canonical. Pure.
+pub const JS_POW: CallId = CallId(119);
+/// `JavaScript` `ToString` of a primitive (`vm::js_runtime::js_to_string`).
+///
+/// Returns an exact `str`, or `Value::ERR` with the exception pending. Allocates and may
+/// raise; the recorder calls it only for numbers, bools, `null` and `undefined`, whose
+/// conversion runs no user code.
+pub const JS_TO_STRING: CallId = CallId(120);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -595,8 +609,43 @@ extern "C" fn half_pow(x: f64, y: f64) -> f64 {
     float::positive_power(x, y)
 }
 
+/// [`JS_TO_INT32`].
+extern "C" fn js_to_int32(f: f64) -> i64 {
+    i64::from(vm::js_runtime::js_to_int32_f64(f))
+}
+
+/// [`JS_FMOD`].
+extern "C" fn js_fmod(a: f64, b: f64) -> f64 {
+    Value::from_f64(a % b).as_f64()
+}
+
+/// [`JS_POW`].
+extern "C" fn js_pow(a: f64, b: f64) -> f64 {
+    let power = if b.is_nan() {
+        f64::NAN
+    } else if b == 0.0 {
+        1.0
+    } else if a.abs() == 1.0 && b.is_infinite() {
+        f64::NAN
+    } else {
+        a.powf(b)
+    };
+    Value::from_f64(power).as_f64()
+}
+
+/// [`JS_TO_STRING`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `v` is a number, a bool,
+/// `None` or `undefined` (the trace guards its type), so no user code runs.
+unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(vm::js_runtime::js_to_string(rt, v))
+}
+
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 117]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 121]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1428,6 +1477,34 @@ static TABLE: LazyLock<[CallInfo; 117]> = LazyLock::new(|| {
             &[TH, ArgKind::Ptr, VL, VL, VL, VL],
             IrType::VAL,
             ANYTHING,
+        ),
+        entry(
+            "js_to_int32",
+            js_to_int32 as *const () as usize,
+            &[FP],
+            IrType::I64,
+            Effects::PURE,
+        ),
+        entry(
+            "js_fmod",
+            js_fmod as *const () as usize,
+            &[FP, FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "js_pow",
+            js_pow as *const () as usize,
+            &[FP, FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "js_to_string",
+            js_to_string as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
         ),
     ]
 });
@@ -3927,6 +4004,10 @@ mod tests {
             (TRACE_FOREIGN, "trace_foreign"),
             (TRACING_OFF, "tracing_off"),
             (TRACE_CDIRECT, "trace_cdirect"),
+            (JS_TO_INT32, "js_to_int32"),
+            (JS_FMOD, "js_fmod"),
+            (JS_POW, "js_pow"),
+            (JS_TO_STRING, "js_to_string"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {
@@ -3945,6 +4026,24 @@ mod tests {
         assert_eq!(info(GETATTR).effects.call_op(), IrOp::CALLS, "runs Python");
         assert_eq!(info(SIN).ir_args(), 1, "no thread");
         assert_eq!(info(CALL).ir_args(), 4, "thread not counted");
+        assert_eq!(info(JS_TO_INT32).effects.call_op(), IrOp::CALLN, "pure");
+        assert_eq!(info(JS_FMOD).effects.call_op(), IrOp::CALLN, "pure");
+        assert_eq!(info(JS_POW).effects.call_op(), IrOp::CALLN, "pure");
+        assert_eq!(info(JS_TO_STRING).effects.call_op(), IrOp::CALLA, "allocates");
+    }
+
+    #[test]
+    fn js_number_helpers_follow_ecmascript() {
+        assert_eq!(js_to_int32(4_294_967_296.0 + 5.0), 5, "wraps modulo 2**32");
+        assert_eq!(js_to_int32(2_147_483_648.0), -2_147_483_648, "sign-extends");
+        assert_eq!(js_to_int32(f64::NAN), 0, "NaN is 0");
+        assert_eq!(js_to_int32(-1.9), -1, "truncates");
+        assert_eq!(js_fmod(-7.0, 3.0).to_bits(), (-1.0_f64).to_bits(), "dividend's sign");
+        assert!(js_fmod(1.0, 0.0).is_nan(), "x % 0 is NaN");
+        assert!(js_pow(1.0, f64::INFINITY).is_nan(), "1 ** Infinity is NaN");
+        assert_eq!(js_pow(f64::NAN, 0.0).to_bits(), 1.0_f64.to_bits(), "NaN ** 0 is 1");
+        assert!(js_pow(2.0, f64::NAN).is_nan(), "x ** NaN is NaN");
+        assert_eq!(js_pow(2.0, 10.0).to_bits(), 1024.0_f64.to_bits(), "2 ** 10");
     }
 
     #[test]

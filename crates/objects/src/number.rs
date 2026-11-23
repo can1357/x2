@@ -584,6 +584,7 @@ pub fn truthy(rt: &mut Rt, value: Value) -> PyResult<bool> {
         Kind::List => return Ok(Gc::<List>::exact(value).is_some_and(|l| list::len(l) != 0)),
         Kind::Tuple => return Ok(Gc::<Tuple>::exact(value).is_some_and(|t| tuple::len(t) != 0)),
         Kind::Dict => return Ok(Gc::<Dict>::exact(value).is_some_and(|d| dict::len(d) != 0)),
+        Kind::Special if value.is_undefined() => return Ok(false),
         Kind::Special if value.is_not_implemented() => {
             return Err(rt.raise(
                 Exc::TypeError,

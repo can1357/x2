@@ -343,6 +343,7 @@ fn label(rt: &Rt, value: Value) -> String {
         Kind::Special if value.is_unbound() => "unbound".into(),
         Kind::Special if value.is_no_self() => "noself".into(),
         Kind::Special if value.is_ellipsis() => "ellipsis".into(),
+        Kind::Special if value.is_undefined() => "undefined".into(),
         Kind::Special if value.is_not_implemented() => "notimplemented".into(),
         Kind::Special => "special".into(),
         Kind::Str => "str".into(),

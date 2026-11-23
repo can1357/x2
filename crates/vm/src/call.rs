@@ -143,6 +143,71 @@ pub fn call_python(
     vm.rt.from_abi(word)
 }
 
+/// Calls an exact Python/JS function with an explicit receiver (`this`) bound to slot 0.
+pub fn call_python_with_this(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    this: Value,
+    args: &[Value],
+) -> PyResult<Value> {
+    if function.entry().is_null() {
+        let mut this_root = RootRange::new(&raw const this, 1);
+        let mut args_root = RootRange::new(args.as_ptr(), args.len());
+        // SAFETY: both ranges and their immutable input storage are live until unlinked.
+        unsafe {
+            vm.rt.th.link_roots(&raw mut this_root);
+            vm.rt.th.link_roots(&raw mut args_root);
+        }
+        let result = function::prepare(vm, function);
+        // SAFETY: unlink the ranges in reverse linking order, including on error.
+        unsafe {
+            vm.rt.th.unlink_roots(&raw mut args_root);
+            vm.rt.th.unlink_roots(&raw mut this_root);
+        }
+        result?;
+    }
+    if function.code().is_resumable() {
+        // SAFETY: `args` is a live slice.
+        return unsafe {
+            make_generator(
+                vm,
+                function,
+                Some(this),
+                args.as_ptr(),
+                args.len(),
+                Value::NONE,
+            )
+        };
+    }
+    let base = frame::push_entry(vm, function, &[])?;
+    // SAFETY: `base` is the frame `push_entry` just made innermost; we pass `args` separately
+    // through `bind` with `Some(this)` as the receiver.
+    let bound = unsafe {
+        let count = args.len();
+        let copy = count.min(function.code().framesize());
+        if copy > 0 {
+            ptr::copy_nonoverlapping(args.as_ptr(), base, copy);
+        }
+        bind(
+            vm,
+            function,
+            Some(this),
+            base,
+            count,
+            Value::NONE,
+            Target::Frame(base),
+        )
+    };
+    if let Err(raised) = bound {
+        // SAFETY: `base` is still the innermost frame.
+        unsafe { frame::pop_entry(vm, base) };
+        return Err(raised);
+    }
+    // SAFETY: the frame is complete and bound; `entry` is its code's first instruction.
+    let word = unsafe { frame::run_nested(vm, Start::At(function.entry()), base) };
+    vm.rt.from_abi(word)
+}
+
 /// Runs a function with a locals mapping.
 ///
 /// CPython's `_PyEval_Vector(func, locals, no arguments)`, the entry of `__build_class__`
@@ -465,10 +530,96 @@ pub unsafe fn call_method_from_frame(
         if st.r(b).is_no_self() {
             st.w(b - 1, st.r(b - 2));
             call_from_frame(st, o, ret_dst, b + 1, count, kwnames)
+        } else if let Some(function) = Gc::<Function>::exact(st.r(b - 2))
+            && function.code().has_flags(CodeFlags::JS_THIS)
+        {
+            js_this_method_from_frame(st, o, ret_dst, b, count, kwnames, function)
         } else {
             call_from_frame(st, o, ret_dst, b, count + 1, kwnames)
         }
     }
+}
+
+/// `CALL_METHOD` of a `JavaScript` function whose slot 0 is `this` (`CodeFlags::JS_THIS`)
+/// with a real receiver in `R[B]`: the receiver becomes `this`.
+///
+/// `JS_THIS` code has no exact arity ([`function::NO_FAST_ARITY`]), because a plain `CALL`
+/// must bind `undefined` as `this`; folding the receiver into the arguments as
+/// [`call_from_frame`] does would make the binder treat it as the first argument. The
+/// receiver rule that feeds this path (`JS_LOAD_METHOD`): `JS_THIS` and `METHOD` functions
+/// and native prototype methods get the object as receiver; every other `JavaScript`
+/// function stored on an object (arrow functions, functions not using `this`) gets
+/// `NO_SELF`, so `obj.f(5)` passes `5` as the first argument.
+///
+/// # Safety
+/// As [`call_method_from_frame`]; `R[B]` holds the receiver and `function` is `R[B-2]`.
+#[inline(always)]
+unsafe fn js_this_method_from_frame(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    b: usize,
+    count: usize,
+    kwnames: Value,
+    function: Gc<Function>,
+) -> Ctl {
+    let code = function.code();
+    if kwnames.is_none()
+        && !function.entry().is_null()
+        && !code.is_resumable()
+        && code.param_base() == 0
+        && takes_positionally(&code, count + 1)
+    {
+        // The receiver and the arguments already sit in the parameter order.
+        // SAFETY: linked exact function taking exactly the window's values (caller contract).
+        return unsafe {
+            enter_py(
+                st,
+                o,
+                ret_dst,
+                b,
+                count + 1,
+                Value::heap(Kind::Func, function.as_ptr()),
+            )
+        };
+    }
+    let window = st.base.wrapping_add(b);
+    let outcome = slow_opt!(st, o, js_this_method_slow(st.th, window, count, kwnames));
+    // SAFETY: as for `call_from_frame`; on `MISSING` the window holds the bound frame.
+    unsafe { finish_call(st, o, ret_dst, b, outcome) }
+}
+
+/// Slow path of [`js_this_method_from_frame`]: binds `window[0]` as `this` and the `nargs`
+/// values after it as arguments (answering `MISSING`), or creates the generator.
+///
+/// # Safety
+/// As [`call_slow`]; `window[-2]` is an exact `JS_THIS` function and `window[0]` its
+/// receiver, followed by `nargs` values.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn js_this_method_slow(
+    th: *mut Thread,
+    window: *mut Value,
+    nargs: usize,
+    kwnames: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // SAFETY: the callee and receiver slots are part of the window.
+    let (callee, receiver) = unsafe { (window.offset(FUNC_SLOT).read(), window.read()) };
+    let function = Gc::<Function>::exact(callee).expect("JS_THIS method callee");
+    // SAFETY: caller contract; the binder copies the arguments to rooted scratch first.
+    to_abi(unsafe {
+        enter_python(
+            vm,
+            function,
+            Some(receiver),
+            window,
+            window.add(1),
+            nargs,
+            kwnames,
+        )
+    })
 }
 
 /// `CALL_EX` from a handler: calls `R[window-2]` with `*R[window]` and `**R[window+1]`
@@ -1039,7 +1190,9 @@ unsafe fn make_generator(
     let kind = GenKind::of(&code).expect("resumable code has a generator kind");
     let object = generator::alloc(&mut vm.rt, kind, function)?;
     let given = nargs + usize::from(receiver.is_some());
-    if kwnames.is_none() && takes_positionally(&code, given) {
+    // `JS_THIS` code called without a receiver needs the binder to supply `undefined`.
+    let needs_this = receiver.is_none() && code.has_flags(CodeFlags::JS_THIS);
+    if kwnames.is_none() && !needs_this && takes_positionally(&code, given) {
         // Exactly the plain positional parameters (a generator expression's iterator, a
         // simple generator function): nothing to bind, nothing allocates, so the
         // arguments go straight into the image without the binder's scratch slots.
@@ -1137,6 +1290,13 @@ unsafe fn bind(
     let code = function.code();
     let base = code.param_base();
     let count = code.param_count();
+    // `JavaScript` `this` (slot 0 of `JS_THIS` code): the receiver of a method call, else
+    // `undefined` for a plain call.
+    let receiver = if code.has_flags(CodeFlags::JS_THIS) {
+        Some(receiver.unwrap_or(Value::UNDEFINED))
+    } else {
+        receiver
+    };
     let given = nargs + usize::from(receiver.is_some());
     if let Target::Frame(frame) = target
         && !fits(vm, frame, base + count)
@@ -1185,6 +1345,9 @@ fn bind_params(
     kwnames: Value,
     params: &mut abi::RootSlots<'_>,
 ) -> PyResult<()> {
+    if code.has_flags(CodeFlags::JS) {
+        return bind_js_params(rt, function, code, inputs, kwnames, params);
+    }
     let argcount = code.argcount();
     let posonly = code.posonly();
     let total = argcount + code.kwonly();
@@ -1307,6 +1470,71 @@ fn bind_params(
         if missing {
             let names = missing_names(code, params, argcount, total);
             return Err(missing_arguments(rt, &qualname(), "keyword-only", &names));
+        }
+    }
+    Ok(())
+}
+
+/// The `JavaScript` binding rules (`CodeFlags::JS`) from `inputs` into `params` (all
+/// `UNBOUND` on entry). For `JS_THIS` code `inputs[0]` is already `this` ([`bind`]).
+///
+/// Missing positional parameters are `undefined` (default-value expressions run in the
+/// prologue), excess ones are dropped unless a rest parameter (`VARARGS`) collects them as a
+/// `list` (a `JavaScript` array). Keyword arguments from Python callers match parameter
+/// names.
+fn bind_js_params(
+    rt: &mut Rt,
+    function: Gc<Function>,
+    code: &Code,
+    inputs: &[Value],
+    kwnames: Value,
+    params: &mut abi::RootSlots<'_>,
+) -> PyResult<()> {
+    let argcount = code.argcount();
+    let total = argcount + code.kwonly();
+    let kwtuple = Gc::<Tuple>::exact(kwnames);
+    let kwcount = kwtuple.map_or(0, tuple::len);
+    let npos = inputs.len() - kwcount;
+    let copied = npos.min(argcount);
+    params.copy_from_slice(0, &inputs[..copied]);
+    if code.has_flags(CodeFlags::VARARGS) {
+        params.set(total, list::from_slice(rt, &inputs[copied..npos])?);
+    }
+    if let Some(kwtuple) = kwtuple {
+        let param_name = |index: usize| code.slot_name(code.param_base() + index);
+        for index in 0..kwcount {
+            let keyword = tuple::item(kwtuple, index);
+            let key = Gc::<Str>::downcast(keyword);
+            let found = (0..total).find(|&slot| {
+                let name = param_name(slot);
+                name == keyword
+                    || key.is_some_and(|key| {
+                        Gc::<Str>::downcast(name).is_some_and(|name| string::eq(name, key))
+                    })
+            });
+            let (Some(slot), Some(_)) = (found, key) else {
+                let qualname = text_of(function.field(FunctionField::QualName));
+                let Some(key) = key else {
+                    return Err(rt.raise(
+                        Exc::TypeError,
+                        format_args!("{qualname}() keywords must be strings"),
+                    ));
+                };
+                return Err(unexpected_keyword(
+                    rt,
+                    code,
+                    &qualname,
+                    kwtuple,
+                    key,
+                    &param_name,
+                ));
+            };
+            params.set(slot, inputs[npos + index]);
+        }
+    }
+    for param in params.cells().iter().take(total) {
+        if param.get().is_unbound() {
+            param.set(Value::UNDEFINED);
         }
     }
     Ok(())

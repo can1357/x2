@@ -96,6 +96,7 @@ pub mod unicodedata;
 #[cfg(any(target_os = "macos", x2_uuid))]
 pub mod uuid;
 pub mod warnings;
+pub mod wasm;
 pub mod weakref;
 pub mod zlib;
 #[cfg(x2_zstd)]
@@ -146,6 +147,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "pwd", pwd::init);
     register_native(vm, "_posixsubprocess", posixsubprocess::init);
     register_native(vm, "mmap", mmap::init);
+    register_native(vm, "wasm", wasm::init);
     register_native(vm, "_json", json::init);
     register_native(vm, "grp", grp::init);
     register_native(vm, "fcntl", fcntl::init);

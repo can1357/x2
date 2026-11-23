@@ -249,6 +249,7 @@ define_names! {
         FalseText = "False",
         EllipsisText = "Ellipsis",
         NotImplementedText = "NotImplemented",
+        UndefinedText = "undefined",
         Lambda = "<lambda>",
         ModuleCode = "<module>",
         Buffer = "__buffer__",

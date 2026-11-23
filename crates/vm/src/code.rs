@@ -2511,6 +2511,7 @@ fn constant_value(
     match constant {
         ConstView::None => Ok(Value::NONE),
         ConstView::Ellipsis => Ok(Value::ELLIPSIS),
+        ConstView::Undefined => Ok(Value::UNDEFINED),
         ConstView::Bool(truth) => Ok(Value::from_bool(truth)),
         ConstView::Int(small) => Value::int(small).map_or_else(|| int::from_i64(rt, small), Ok),
         ConstView::BigInt {

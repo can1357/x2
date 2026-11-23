@@ -16,6 +16,7 @@
 //! 6e-6f     `super().name` without a `super` object (CPython's `LOAD_SUPER_ATTR`)
 //! 70-bc     arithmetic: VV 70-7c, VK 80-8c, KV 90-9c, in-place VV a0-ac, in-place VK b0-bc;
 //!           af STORE_ATTR_POLY (a quickened form: be-df is full)
+//!           7d-7f, 8d-8f, 9d-9f and ad: `JavaScript`/`TypeScript` operations (ae spare)
 //! be-df     quickened forms, runtime only (cf and de-df requested by the inline-cache
 //!           contract, `docs/contracts/caches.md` §3; c6-ce by the vm for module methods, str
 //!           iteration, namespace and polymorphic attributes, native methods, properties and
@@ -499,6 +500,12 @@ macro_rules! for_each_op {
             0x7b XORVV [ABC(W, R, R)],
             /// `R[A] = R[B] | R[C]`.
             0x7c ORVV [ABC(W, R, R)],
+            /// `R[A]` = `JavaScript` binary operator X (`JS_OP_*`) applied to `R[B]` and `R[C]`.
+            0x7d JS_BINOP [ABC(W, R, R) + FLG],
+            /// `R[A]` = `JavaScript` binary operator X (`JS_OP_*`) applied to `R[B]` and `K[C]`.
+            0x7e JS_BINOP_K [ABC(W, R, K) + FLG],
+            /// `R[A]` = `JavaScript` unary operator C (`JS_UNARY_*`) applied to `R[B]`.
+            0x7f JS_UNARY [ABC(W, R, FLG)],
             /// `R[A] = R[B] + K[C]`.
             0x80 ADDVK [ABC(W, R, K)],
             /// `R[A] = R[B] - K[C]`.
@@ -525,6 +532,14 @@ macro_rules! for_each_op {
             0x8b XORVK [ABC(W, R, K)],
             /// `R[A] = R[B] | K[C]`.
             0x8c ORVK [ABC(W, R, K)],
+            /// Jump by X when the `JavaScript` truthiness of `R[A]` equals B (1: truthy, 0: falsy).
+            0x8d JS_BR_TRUTHY [ABC(R, FLG, Z) + J],
+            /// Compare `R[A]` with `R[B]` as `JavaScript` comparison C says
+            /// (`JS_BR_CMP_* << 1 | sense`) and jump by X when taken.
+            0x8e JS_BR_CMP [ABC(R, R, FLG) + J],
+            /// `R[A]` = `JavaScript` property `R[B].name`, name from attribute site C; a miss
+            /// yields `undefined`.
+            0x8f JS_GET_PROP [ABC(W, R, I_ATTR)],
             /// `R[A] = K[C] + R[B]`.
             0x90 ADDKV [ABC(W, R, K)],
             /// `R[A] = K[C] - R[B]`.
@@ -551,6 +566,13 @@ macro_rules! for_each_op {
             0x9b XORKV [ABC(W, R, K)],
             /// `R[A] = K[C] | R[B]`.
             0x9c ORKV [ABC(W, R, K)],
+            /// `JavaScript` property store `R[B].name = R[A]`, name from attribute site C.
+            0x9d JS_SET_PROP [ABC(R, R, I_ATTR)],
+            /// `JavaScript` method lookup on `R[B]`: callable to `R[A]`, receiver or `NoSelf` to
+            /// `R[A+2]` (F6), as `LOAD_METHOD` leaves them; name from attribute site C.
+            0x9e JS_LOAD_METHOD [ABC(W_METHOD, R, I_ATTR)],
+            /// `R[A]` = `JavaScript` element `R[B][R[C]]`; a miss yields `undefined`.
+            0x9f JS_GET_ELEM [ABC(W, R, R) + I_ITEM],
             /// `R[A] = R[B] += R[C]` (`__iadd__` first).
             0xa0 IADDVV [ABC(W, R, R)],
             /// `R[A] = R[B] -= R[C]`.
@@ -577,6 +599,8 @@ macro_rules! for_each_op {
             0xab IXORVV [ABC(W, R, R)],
             /// `R[A] = R[B] |= R[C]`.
             0xac IORVV [ABC(W, R, R)],
+            /// `JavaScript` element store `R[B][R[C]] = R[A]`.
+            0xad JS_SET_ELEM [ABC(R, R, R) + I_ITEM],
             /// Quickened `STORE_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type
             /// version, each entry an inline-value or slot-field store (ADR 0018's entries).
             /// In the last spare byte of the arithmetic block: the quickened range is full.
@@ -848,8 +872,24 @@ mod tests {
 
     #[test]
     fn table_has_every_opcode_of_the_plan() {
-        // Core, eight additions, five arithmetic families, range count, quickened opcodes.
-        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 35);
+        // Core, eight additions, five arithmetic families, range count, quickened opcodes,
+        // `JavaScript` operations.
+        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 35 + 10);
+        for (byte, op) in [
+            (0x7d, Op::JS_BINOP),
+            (0x7e, Op::JS_BINOP_K),
+            (0x7f, Op::JS_UNARY),
+            (0x8d, Op::JS_BR_TRUTHY),
+            (0x8e, Op::JS_BR_CMP),
+            (0x8f, Op::JS_GET_PROP),
+            (0x9d, Op::JS_SET_PROP),
+            (0x9e, Op::JS_LOAD_METHOD),
+            (0x9f, Op::JS_GET_ELEM),
+            (0xad, Op::JS_SET_ELEM),
+        ] {
+            assert_eq!(Op::from_u8(byte), Some(op), "{byte:#04x}");
+            assert!(!op.is_quickened(), "{op:?}");
+        }
         assert_eq!(Op::from_u8(0xbd), Some(Op::TRY_COUNT_RANGE_BIT));
         for byte in 0x00..=0x6f {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
@@ -882,14 +922,7 @@ mod tests {
 
     #[test]
     fn reserved_ranges_are_empty() {
-        let reserved = [
-            0x7d..=0x7f,
-            0x8d..=0x8f,
-            0x9d..=0x9f,
-            0xad..=0xae,
-            JIT_OPCODES,
-            INSTRUMENTATION_OPCODES,
-        ];
+        let reserved = [0xae..=0xae, JIT_OPCODES, INSTRUMENTATION_OPCODES];
         for range in reserved {
             for byte in range {
                 assert_eq!(Op::from_u8(byte), None, "{byte:#04x}");
@@ -1010,6 +1043,12 @@ mod tests {
             Op::LOAD_SUPER_ATTR,
             Op::LOAD_SUPER_METHOD,
             Op::TRY_COUNT_RANGE_BIT,
+            Op::JS_BINOP,
+            Op::JS_BINOP_K,
+            Op::JS_BR_TRUTHY,
+            Op::JS_BR_CMP,
+            Op::JS_GET_ELEM,
+            Op::JS_SET_ELEM,
         ];
         for &op in Op::ALL.iter().filter(|op| !op.is_quickened()) {
             assert_eq!(
@@ -1027,14 +1066,25 @@ mod tests {
             Op::ITER_NEXT,
             Op::AITER_NEXT,
             Op::SEND,
+            Op::JS_BR_TRUTHY,
+            Op::JS_BR_CMP,
         ] {
             assert_eq!(op.info().x, Some(Role::Jump));
+        }
+        for op in [Op::JS_BINOP, Op::JS_BINOP_K] {
+            assert_eq!(op.info().x, Some(Role::Flags), "{op:?}");
+        }
+        for op in [Op::JS_GET_ELEM, Op::JS_SET_ELEM] {
+            assert_eq!(op.info().x, Some(Role::Site(SiteKind::Item)), "{op:?}");
         }
         for op in [
             Op::LOAD_ATTR,
             Op::STORE_ATTR,
             Op::LOAD_METHOD,
             Op::LOAD_GLOBAL,
+            Op::JS_GET_PROP,
+            Op::JS_SET_PROP,
+            Op::JS_LOAD_METHOD,
         ] {
             assert_eq!(op.words(), 1, "{op:?}: hot named ops stay one word");
         }

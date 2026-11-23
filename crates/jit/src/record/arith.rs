@@ -140,10 +140,11 @@ fn dunder(
     calls::binary_dunder(rec, insn, a, b, operator)
 }
 
-/// The operator of an arithmetic opcode (bytes `0x70..=0xbc`).
+/// The operator of a Python arithmetic opcode (bytes `0x70..=0xbc` whose low nibble is at most
+/// `0x0c`; the `JavaScript` opcodes in the gaps have none).
 fn binop(op: Op) -> Option<BinOp> {
     let byte = op as u8;
-    if !(0x70..=0xbc).contains(&byte) {
+    if !super::is_arith_byte(byte) {
         return None;
     }
     BINOPS.get(usize::from(byte & 0x0f)).copied()
@@ -895,4 +896,34 @@ fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef, base: Option<f64>) -> RecResu
 fn nonzero(rec: &mut Recorder, y: IrRef) -> RecResult<()> {
     let zero = rec.kflt(0.0)?;
     rec.guard(IrOp::NE, y, zero)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn javascript_opcodes_are_not_arithmetic() {
+        for op in [
+            Op::JS_BINOP,
+            Op::JS_BINOP_K,
+            Op::JS_UNARY,
+            Op::JS_BR_TRUTHY,
+            Op::JS_BR_CMP,
+            Op::JS_GET_PROP,
+            Op::JS_SET_PROP,
+            Op::JS_LOAD_METHOD,
+            Op::JS_GET_ELEM,
+            Op::JS_SET_ELEM,
+        ] {
+            assert!(binop(op).is_none(), "{} has no Python operator", op.name());
+            assert!(!crate::record::is_arith_byte(op as u8), "{}", op.name());
+        }
+    }
+
+    #[test]
+    fn python_arithmetic_opcodes_keep_their_operators() {
+        assert_eq!(binop(Op::from_u8(0x70).expect("opcode")), Some(BinOp::Add));
+        assert_eq!(binop(Op::from_u8(0xbc).expect("opcode")), Some(BinOp::Or));
+    }
 }

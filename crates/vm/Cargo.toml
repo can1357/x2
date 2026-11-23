@@ -12,6 +12,7 @@ frontend.workspace = true
 gc.workspace = true
 libc.workspace = true
 objects.workspace = true
+ts.workspace = true
 unicode.workspace = true
 xutf.workspace = true
 

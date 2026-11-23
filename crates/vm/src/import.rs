@@ -221,7 +221,10 @@ pub fn import_builtin(
 /// `KeyError: name` when the import left no `sys.modules` entry.
 pub fn import_module(vm: &mut VmThread, name: Value) -> PyResult<Value> {
     let (globals, builtins) = match vm.python_frames().next() {
-        Some(frame) => (frame.function.globals(), frame.function.builtins()),
+        Some(frame) if !frame.function.code().has_flags(compiler::CodeFlags::JS) => {
+            (frame.function.globals(), frame.function.builtins())
+        }
+        Some(frame) => (frame.function.globals(), vm.builtins()),
         None => (dict::new(&mut vm.rt)?, vm.builtins()),
     };
     let fromlist = list::from_slice(&mut vm.rt, &[])?;
@@ -1132,6 +1135,7 @@ static NAMESPACE_EPOCH: StateKey = StateKey::new("import.namespace_epoch");
 /// loader methods support inspect, linecache and `pkgutil.get_data` without delegating
 /// execution to host Python.
 pub fn install_sys_import_hooks(vm: &mut VmThread) -> PyResult<()> {
+    crate::js_runtime::register_ts_loader(load_ts_module);
     if vm.state(&IMPORT_HOOKS_INSTALLED) == Value::TRUE {
         return Ok(());
     }
@@ -2286,6 +2290,7 @@ fn file_find_spec(
         }
         candidate.truncate(root);
     }
+    let root = directory_prefix(&mut candidate);
     let mut loaders = Loaders::of(&mut vm.rt, finder)?;
     while let Some((suffix, class)) = loaders.next(&mut vm.rt)? {
         let file_name = string::concat(&mut vm.rt, cache_module, suffix)?;
@@ -2300,7 +2305,11 @@ fn file_find_spec(
         }
     }
     let Some(location) = namespace else {
-        return Ok(Value::NONE);
+        // Nothing Python matched: a `TypeScript`/`JavaScript` module of that name, if any.
+        return Ok(
+            ts_file_spec(vm, fullname, cache, cache_module, tail, &mut candidate, root)?
+                .unwrap_or(Value::NONE),
+        );
     };
     let locations = list::from_slice(&mut vm.rt, &[location])?;
     let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, locations)?;
@@ -2890,6 +2899,295 @@ fn execute_code(vm: &mut VmThread, object: Value, code: Gc<crate::code::Code>) -
     };
     let function = function::new(vm, code, namespace, builtins)?;
     call::run_with_locals(vm, function, namespace).map(drop)
+}
+
+/// The suffixes `FileFinder` falls back to when no Python module, package or namespace
+/// portion matched (`import helper` finds `helper.ts`). They are not finder suffixes:
+/// `importlib.machinery.SOURCE_SUFFIXES` and `FileFinder._loaders` stay CPython's.
+const TS_SUFFIXES: [&str; 4] = [".ts", ".mts", ".js", ".mjs"];
+
+static TS_LOADER_TYPE: TypeKey = TypeKey::new("TsFileLoader");
+
+/// The native `TsFileLoader(name, path)`: loads a `TypeScript`/`JavaScript` file as a module
+/// whose globals fall back to the JS globals instead of Python's builtins.
+static TS_LOADER_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(metadata_new)),
+    MethodDef::method("__init__", NativeFn::Keywords(ts_loader_constructor)),
+    MethodDef::getset("__dict__", attrs::dict_get, attrs::dict_set),
+    MethodDef::method(
+        "get_filename",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: loader_filename_entry,
+        },
+    ),
+    MethodDef::method("get_source", NativeFn::OneArg(ts_loader_source)),
+    MethodDef::method("get_code", NativeFn::OneArg(ts_loader_code)),
+    MethodDef::method("is_package", NativeFn::OneArg(ts_loader_is_package)),
+    MethodDef::method("create_module", NativeFn::OneArg(loader_create_module)),
+    MethodDef::method("exec_module", NativeFn::OneArg(ts_loader_exec_module)),
+    MethodDef::method("get_data", NativeFn::OneArg(loader_get_data)),
+];
+
+fn ts_loader_constructor(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    let values = constructor_args(
+        rt,
+        args,
+        kw,
+        &["name", "path"],
+        2,
+        2,
+        "TsFileLoader.__init__",
+    )?;
+    source_loader_init(rt, this, &values)
+}
+
+/// A `TsFileLoader` for module `name` (a str) at `path` (a str).
+fn new_ts_loader(vm: &mut VmThread, name: Value, path: Value) -> PyResult<Value> {
+    let ty = register_metadata_type(
+        vm,
+        &TS_LOADER_TYPE,
+        "TsFileLoader",
+        "_frozen_importlib_external",
+        TS_LOADER_METHODS,
+    )?;
+    let loader = instance::new(&mut vm.rt, ty)?;
+    source_loader_init(&mut vm.rt, loader, &[name, path])?;
+    Ok(loader)
+}
+
+/// The loader's file name after `loader_check`, as text.
+fn ts_loader_path(rt: &mut Rt, this: Value, name: Value) -> PyResult<String> {
+    let path = loader_filename(rt, this, name)?;
+    Ok(text(path).unwrap_or_default())
+}
+
+fn ts_loader_source(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    let path = ts_loader_path(rt, this, name)?;
+    // SAFETY: loader methods run in the VmThread whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let source = read_ts_source(vm, Path::new(&path))?;
+    string::from_str(&mut vm.rt, &source)
+}
+
+fn ts_loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    let path = ts_loader_path(rt, this, name)?;
+    // SAFETY: loader methods run in the VmThread whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let source = read_ts_source(vm, Path::new(&path))?;
+    Ok(compile_ts(vm, &source, &path)?.value(&vm.rt))
+}
+
+fn ts_loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    loader_check(rt, this, name)?;
+    Ok(Value::FALSE)
+}
+
+fn ts_loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value> {
+    let key = rt.name(Name::DunderName);
+    let name = attribute::getattr(rt, module, key)?;
+    let path = ts_loader_path(rt, this, name)?;
+    // SAFETY: loader methods run in the VmThread whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    crate::js_runtime::ensure_installed(vm)?;
+    let source = read_ts_source(vm, Path::new(&path))?;
+    let code = compile_ts(vm, &source, &path)?;
+    let dict_key = vm.rt.name(Name::Dict);
+    let namespace = attribute::getattr(&mut vm.rt, module, dict_key)?;
+    let namespace = Gc::<Dict>::downcast(namespace)
+        .ok_or_else(|| vm.rt.raise(Exc::TypeError, "exec() globals must be a dict"))?;
+    exec_ts_code(vm, namespace, code)?;
+    Ok(Value::NONE)
+}
+
+/// The spec of the `TypeScript`/`JavaScript` module `fullname` at `<directory>/<tail><suffix>`
+/// for the first of [`TS_SUFFIXES`] the finder's listing `cache` holds; `None` when none does.
+/// `directory[..root]` is the finder's directory prefix ([`directory_prefix`]).
+fn ts_file_spec(
+    vm: &mut VmThread,
+    fullname: Value,
+    cache: Value,
+    cache_module: Gc<Str>,
+    tail: Gc<Str>,
+    directory: &mut String,
+    root: usize,
+) -> PyResult<Option<Value>> {
+    for suffix in TS_SUFFIXES {
+        let suffix_value = intern::intern_static(&mut vm.rt, suffix)?;
+        let suffix_text = Gc::<Str>::downcast(suffix_value).expect("interned suffix");
+        let file_name = string::concat(&mut vm.rt, cache_module, suffix_text)?;
+        if !listed(&mut vm.rt, cache, file_name)? {
+            continue;
+        }
+        directory.truncate(root);
+        let _ = write!(directory, "{}{suffix}", *tail);
+        if !Path::new(directory.as_str()).is_file() {
+            continue;
+        }
+        let file = string::from_str(&mut vm.rt, directory)?;
+        let loader = new_ts_loader(vm, fullname, file)?;
+        let origin = absolute_origin(&mut vm.rt, directory, file)?;
+        let spec = new_spec(vm, fullname, loader, origin, Value::NONE)?;
+        clear_initializing(&mut vm.rt, spec)?;
+        return Ok(Some(spec));
+    }
+    Ok(None)
+}
+
+/// `path` made absolute as `spec_from_file_location` does; `file` is `path` as a str.
+fn absolute_origin(rt: &mut Rt, path: &str, file: Value) -> PyResult<Value> {
+    if path.starts_with('/') {
+        return Ok(file);
+    }
+    let Ok(current) = std::env::current_dir() else {
+        return Ok(file);
+    };
+    let current = current.to_string_lossy();
+    let relative = path.strip_prefix("./").unwrap_or(path);
+    string::from_str(rt, &format!("{}/{relative}", current.trim_end_matches('/')))
+}
+
+/// Reads the UTF-8 text of the `TypeScript`/`JavaScript` file at `path`.
+fn read_ts_source(vm: &mut VmThread, path: &Path) -> PyResult<String> {
+    let raw = std::fs::read(path).map_err(|error| os_error(&mut vm.rt, error, path))?;
+    String::from_utf8(raw).map_err(|error| {
+        vm.rt.raise(
+            Exc::SyntaxError,
+            format_args!(
+                "Non-UTF-8 code starting at byte {} in file {}",
+                error.utf8_error().valid_up_to(),
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Compiles `TypeScript`/`JavaScript` module `source`, read from `filename`, to a `Code`.
+///
+/// # Errors
+/// A rejected program raises `SyntaxError` at its line and column.
+pub(crate) fn compile_ts(
+    vm: &mut VmThread,
+    source: &str,
+    filename: &str,
+) -> PyResult<Gc<crate::code::Code>> {
+    let unit = ts::compile_module(source, filename)
+        .map_err(|error| ts_syntax_error(vm, &error, source, filename))?;
+    vm.load_code(&unit)
+}
+
+/// Raises the `SyntaxError(message, (filename, lineno, offset, text))` of a rejected
+/// `TypeScript`/`JavaScript` `source` read from `filename`.
+fn ts_syntax_error(
+    vm: &mut VmThread,
+    error: &ts::CompileError,
+    source: &str,
+    filename: &str,
+) -> Raised {
+    let rt = &mut vm.rt;
+    let result = (|| -> PyResult<Value> {
+        let message = string::from_str(rt, &error.message)?;
+        let line_text = usize::try_from(error.line)
+            .ok()
+            .and_then(|line| line.checked_sub(1))
+            .and_then(|index| source.lines().nth(index));
+        let fields = [
+            string::from_str(rt, filename)?,
+            objects::int::from_i64(rt, i64::from(error.line))?,
+            objects::int::from_i64(rt, i64::from(error.column))?,
+            match line_text {
+                Some(line) => {
+                    let line = line.trim_end_matches('\r');
+                    string::from_str(rt, &format!("{line}\n"))?
+                }
+                None => Value::NONE,
+            },
+        ];
+        let location = tuple::from_slice(rt, &fields)?;
+        let args = tuple::from_slice(rt, &[message, location])?;
+        let class = rt.ty(Exc::SyntaxError.builtin());
+        objects::exceptions::materialize(rt, class, objects::ErrArg::Args(args))
+    })();
+    match result {
+        Ok(exception) => rt.raise_value(exception),
+        Err(raised) => raised,
+    }
+}
+
+/// Runs compiled `TypeScript`/`JavaScript` module `code` with `namespace` as its globals and
+/// locals; names it does not define resolve in the JS globals, which also become the
+/// namespace's `__builtins__`.
+///
+/// # Errors
+/// Propagates the module body's exception.
+pub(crate) fn exec_ts_code(
+    vm: &mut VmThread,
+    namespace: Gc<Dict>,
+    code: Gc<crate::code::Code>,
+) -> PyResult<()> {
+    let builtins = crate::js_runtime::builtins_dict(vm)?;
+    let builtins_key = vm.rt.name(Name::Builtins);
+    dict::setitem(&mut vm.rt, namespace, builtins_key, builtins)?;
+    let code_value = code.value(&vm.rt);
+    vm.audit("exec", &[code_value])?;
+    let globals = namespace.value(&vm.rt);
+    let function = function::new(vm, code, globals, builtins)?;
+    call::run_with_locals(vm, function, globals).map(drop)
+}
+
+/// Loads the `TypeScript`/`JavaScript` file at `path` as the module `fullname`.
+///
+/// The source is compiled first (a rejected program raises `SyntaxError` and registers
+/// nothing); the new module, with `__file__`, `__package__`, `__loader__` (a
+/// `TsFileLoader`) and `__spec__`, enters `sys.modules` before its body runs so circular
+/// imports see it, and leaves again when the body raises. This is the JS runtime's
+/// [`crate::js_runtime::TsLoaderHook`].
+///
+/// # Errors
+/// `OSError` when the file cannot be read, `SyntaxError` for invalid source, or the module
+/// body's exception.
+pub fn load_ts_module(vm: &mut VmThread, path: &Path, fullname: &str) -> PyResult<Value> {
+    crate::js_runtime::ensure_installed(vm)?;
+    let source = read_ts_source(vm, path)?;
+    let filename = path.to_string_lossy();
+    let code = compile_ts(vm, &source, &filename)?;
+    let name = string::from_str(&mut vm.rt, fullname)?;
+    let file = string::from_str(&mut vm.rt, &filename)?;
+    let module = module::new(&mut vm.rt, name)?;
+    let module_value = module.value(&vm.rt);
+    let namespace = module::namespace(module);
+    let loader = new_ts_loader(vm, name, file)?;
+    let origin = absolute_origin(&mut vm.rt, &filename, file)?;
+    let spec = new_spec(vm, name, loader, origin, Value::NONE)?;
+    clear_initializing(&mut vm.rt, spec)?;
+    // A module keyed by its path (a relative JS import) is in no package.
+    let package = if fullname.contains('/') {
+        ""
+    } else {
+        fullname.rsplit_once('.').map_or("", |(parent, _)| parent)
+    };
+    let package = string::from_str(&mut vm.rt, package)?;
+    for (key, value) in [
+        (Name::File, file),
+        (Name::Package, package),
+        (Name::Loader, loader),
+        (Name::Spec, spec),
+    ] {
+        let key = vm.rt.name(key);
+        dict::setitem(&mut vm.rt, namespace, key, value)?;
+    }
+    let modules = Gc::<Dict>::downcast(vm.modules());
+    if let Some(modules) = modules {
+        dict::setitem(&mut vm.rt, modules, name, module_value)?;
+    }
+    if let Err(raised) = exec_ts_code(vm, namespace, code) {
+        if let Some(modules) = modules {
+            let _ = dict::remove_fast(&mut vm.rt, modules, name);
+        }
+        return Err(raised);
+    }
+    Ok(module_value)
 }
 
 /// Raises `OSError(errno, strerror, filename)` (the errno's subclass) for `error`.
@@ -3899,6 +4197,11 @@ fn builtin_is_package(rt: &mut Rt, _this: Value, name: Value) -> PyResult<Value>
 /// script).
 pub(crate) fn main_source_loader(vm: &mut VmThread, name: Value, path: Value) -> PyResult<Value> {
     new_loader(vm, name, path, LoaderKind::Source)
+}
+
+/// A `TypeScript`/`JavaScript` main's `TsFileLoader`.
+pub(crate) fn main_ts_loader(vm: &mut VmThread, name: Value, path: Value) -> PyResult<Value> {
+    new_ts_loader(vm, name, path)
 }
 
 /// A `.pyc` main's `SourcelessFileLoader`, initialized without importing its Python bases.

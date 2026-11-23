@@ -73,6 +73,15 @@ mod stmt;
 mod verify;
 mod warnings;
 
+/// The emitter and operand types a front end outside this crate (`TypeScript`) builds code
+/// units with.
+pub mod build {
+    pub use crate::emit::{Emitter, InsId, Region, Scratch, Suspended, UnitMeta};
+    pub use crate::flow::SlotSet;
+    pub use crate::operand::{Count, Flags, Imm, Label, Operand, Reg, Site};
+    pub use crate::regs::{CallWindow, Registers};
+}
+
 pub use code::{
     CallSite, CellDesc, CellIdx, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
     ExceptionEntry, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LimitError, Location,

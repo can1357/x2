@@ -625,6 +625,7 @@ fn cycle_tracked(ty: Gc<Type>) -> bool {
             | BuiltinType::NoneType
             | BuiltinType::NotImplementedType
             | BuiltinType::Ellipsis
+            | BuiltinType::UndefinedType
             | BuiltinType::Code
             | BuiltinType::RangeIterator
             | BuiltinType::LongRangeIterator

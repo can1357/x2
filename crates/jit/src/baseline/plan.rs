@@ -25,6 +25,7 @@ pub(super) const NONE: u64 = Value::NONE.to_bits();
 pub(super) const TRUE: u64 = Value::TRUE.to_bits();
 pub(super) const FALSE: u64 = Value::FALSE.to_bits();
 pub(super) const UNBOUND: u64 = Value::UNBOUND.to_bits();
+pub(super) const UNDEFINED: u64 = Value::UNDEFINED.to_bits();
 /// `bits >> 47` of every immediate int.
 pub(super) const INT_HI: u64 = match Value::int(0) {
     Some(zero) => zero.to_bits() >> 47,
@@ -314,6 +315,81 @@ pub(super) enum Arith {
     FloorDiv,
     Lshift,
     Rshift,
+}
+
+/// An ordering or (strict) equality of two immediate ints, as `JavaScript` compares them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum JsCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl JsCmp {
+    /// The comparison of a `JS_BR_CMP` C operand (`id << 1 | sense`) and whether the branch is
+    /// taken when it holds; `None` for an invalid operand. Abstract and strict equality agree
+    /// on two immediate ints.
+    pub(super) const fn of_branch(c: u32) -> Option<(Self, bool)> {
+        use compiler::opflags as f;
+        let cmp = match c >> 1 {
+            f::JS_BR_CMP_SEQ | f::JS_BR_CMP_AEQ => Self::Eq,
+            f::JS_BR_CMP_SNE | f::JS_BR_CMP_ANE => Self::Ne,
+            f::JS_BR_CMP_LT => Self::Lt,
+            f::JS_BR_CMP_LE => Self::Le,
+            f::JS_BR_CMP_GT => Self::Gt,
+            f::JS_BR_CMP_GE => Self::Ge,
+            _ => return None,
+        };
+        Some((cmp, c & f::JS_BR_CMP_SENSE_BIT != 0))
+    }
+}
+
+/// A `JS_BINOP`/`JS_BINOP_K` operator with an immediate-int template; the others (and any
+/// operand that is no immediate int) take the generic step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum JsArith {
+    /// `+`/`-` (overflow out of the int range takes the generic step).
+    Add,
+    Sub,
+    /// `*` (overflow and a `-0` result take the generic step).
+    Mul,
+    /// The 32-bit operators (`ToInt32` of an immediate int is its low 32 bits): never miss.
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+    /// `===`, `!==` and the orderings: a bool.
+    Cmp(JsCmp),
+}
+
+impl JsArith {
+    /// The template of the `JS_BINOP` X operand `x`, if it has one.
+    pub(super) const fn of(x: u32) -> Option<Self> {
+        use compiler::opflags as f;
+        Some(match x {
+            f::JS_OP_ADD => Self::Add,
+            f::JS_OP_SUB => Self::Sub,
+            f::JS_OP_MUL => Self::Mul,
+            f::JS_OP_BITAND => Self::And,
+            f::JS_OP_BITOR => Self::Or,
+            f::JS_OP_BITXOR => Self::Xor,
+            f::JS_OP_SHL => Self::Shl,
+            f::JS_OP_SHR => Self::Shr,
+            f::JS_OP_USHR => Self::Ushr,
+            f::JS_OP_SEQ => Self::Cmp(JsCmp::Eq),
+            f::JS_OP_SNE => Self::Cmp(JsCmp::Ne),
+            f::JS_OP_LT => Self::Cmp(JsCmp::Lt),
+            f::JS_OP_LE => Self::Cmp(JsCmp::Le),
+            f::JS_OP_GT => Self::Cmp(JsCmp::Gt),
+            f::JS_OP_GE => Self::Cmp(JsCmp::Ge),
+            _ => return None,
+        })
+    }
 }
 
 /// The operand shape of a binary opcode (in-place forms are `Vv`/`Vk`).

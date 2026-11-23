@@ -337,7 +337,7 @@ impl Compiler<'_> {
             ExprDesc::Bool(value) => Some(value),
             ExprDesc::SmallInt(value) => Some(value != 0),
             ExprDesc::Const(index) => match self.unit().emit.constant_at(index) {
-                Constant::None => Some(false),
+                Constant::None | Constant::Undefined => Some(false),
                 Constant::Ellipsis => Some(true),
                 Constant::Bool(value) => Some(*value),
                 Constant::Int(Int::Small(value)) => Some(*value != 0),

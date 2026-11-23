@@ -207,6 +207,70 @@ pub fn code_point_at(text: Gc<Str>, index: usize) -> u32 {
     text.point(index)
 }
 
+/// Number of `UTF-16` code units of `text` (`JavaScript`'s `.length`): its length when every
+/// code point is in the BMP (canonical width 1 or 2, O(1)), else one more per astral code
+/// point.
+pub fn utf16_len(text: Gc<Str>) -> usize {
+    utf16_len_of(text.width(), len(text), |index| text.point(index))
+}
+
+/// The `UTF-16` code unit at `index` of `text` (`JavaScript`'s `charCodeAt`), splitting astral
+/// code points into surrogate pairs; `None` when `index` is out of range. O(1) unless `text`
+/// holds an astral code point.
+pub fn utf16_unit_at(text: Gc<Str>, index: usize) -> Option<u16> {
+    utf16_unit_of(text.width(), len(text), |at| text.point(at), index)
+}
+
+/// The one-unit string at `UTF-16` index `index` of `text` (`JavaScript`'s `text[index]`).
+///
+/// Returns a lone surrogate for half of an astral code point, or `None` when `index` is out
+/// of range. Latin-1 units reuse the shared one-character strings.
+pub fn utf16_char_at(rt: &mut Rt, text: Gc<Str>, index: usize) -> PyResult<Option<Value>> {
+    let Some(unit) = utf16_unit_at(text, index) else {
+        return Ok(None);
+    };
+    let cp = u32::from(unit);
+    from_known(rt, &[cp], cp).map(Some)
+}
+
+/// [`utf16_len`] of `count` code points read by `point`, stored `width` bytes per unit.
+fn utf16_len_of(width: usize, count: usize, point: impl Fn(usize) -> u32) -> usize {
+    if width <= 2 {
+        return count;
+    }
+    count + (0..count).filter(|&index| point(index) > 0xFFFF).count()
+}
+
+/// [`utf16_unit_at`] of `count` code points read by `point`, stored `width` bytes per unit.
+fn utf16_unit_of(
+    width: usize,
+    count: usize,
+    point: impl Fn(usize) -> u32,
+    index: usize,
+) -> Option<u16> {
+    if width <= 2 {
+        return (index < count).then(|| point(index) as u16);
+    }
+    let mut remaining = index;
+    for at in 0..count {
+        let cp = point(at);
+        if cp <= 0xFFFF {
+            if remaining == 0 {
+                return Some(cp as u16);
+            }
+            remaining -= 1;
+        } else {
+            let offset = cp - 0x1_0000;
+            match remaining {
+                0 => return Some((0xD800 | (offset >> 10)) as u16),
+                1 => return Some((0xDC00 | (offset & 0x3FF)) as u16),
+                _ => remaining -= 2,
+            }
+        }
+    }
+    None
+}
+
 /// The code point of a one-character string, `None` for any other length (no call, no
 /// panic branch), for interpreter fast paths such as an inline `ord`.
 #[inline(always)]
@@ -1541,7 +1605,59 @@ pub fn new_zeroed_with_type(
 
 #[cfg(test)]
 mod tests {
-    use super::tail_word;
+    use super::{tail_word, utf16_len_of, utf16_unit_of};
+
+    /// The `UTF-16` length and every unit (plus one past the end) of `text`, read through the
+    /// width-generic helpers at its canonical width.
+    fn utf16_of(text: &str) -> (usize, Vec<Option<u16>>) {
+        let points: Vec<u32> = text.chars().map(u32::from).collect();
+        let width = match points.iter().copied().max().unwrap_or(0) {
+            0..=0xFF => 1,
+            0x100..=0xFFFF => 2,
+            _ => 4,
+        };
+        let point = |index: usize| points[index];
+        let length = utf16_len_of(width, points.len(), point);
+        let units = (0..=length)
+            .map(|index| utf16_unit_of(width, points.len(), point, index))
+            .collect();
+        (length, units)
+    }
+
+    /// What `str::encode_utf16` gives, terminated by the out-of-range `None`.
+    fn expected(text: &str) -> (usize, Vec<Option<u16>>) {
+        let mut units: Vec<Option<u16>> = text.encode_utf16().map(Some).collect();
+        let length = units.len();
+        units.push(None);
+        (length, units)
+    }
+
+    #[test]
+    fn utf16_of_ascii_and_latin1_is_the_code_points() {
+        for text in ["", "a", "hello", "caf\u{e9}"] {
+            assert_eq!(utf16_of(text), expected(text), "{text:?}");
+        }
+        assert_eq!(utf16_of("abc").1[1], Some(u16::from(b'b')));
+    }
+
+    #[test]
+    fn utf16_of_bmp_text_is_the_code_points() {
+        for text in ["\u{3b1}\u{3b2}\u{3b3}", "x\u{20ac}y", "\u{ffff}"] {
+            assert_eq!(utf16_of(text), expected(text), "{text:?}");
+        }
+        assert_eq!(utf16_of("\u{20ac}").0, 1);
+    }
+
+    #[test]
+    fn utf16_of_astral_text_splits_surrogate_pairs() {
+        let (length, units) = utf16_of("\u{1f600}");
+        assert_eq!(length, 2);
+        assert_eq!(units, [Some(0xD83D), Some(0xDE00), None]);
+        for text in ["a\u{1f600}b", "\u{1f600}\u{1f600}", "\u{10ffff}\u{e9}\u{10000}"] {
+            assert_eq!(utf16_of(text), expected(text), "{text:?}");
+        }
+        assert_eq!(utf16_of("a\u{1f600}b").1[3], Some(u16::from(b'b')));
+    }
 
     #[test]
     fn tail_word_matches_a_byte_loop_for_every_tail_length() {

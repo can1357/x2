@@ -148,9 +148,9 @@ enum Equality {
 /// otherwise (its own `__eq__` or `__ne__`, or a type this does not model).
 #[inline(always)]
 fn equality(rt: &Rt, value: Value, ne: bool) -> Option<Equality> {
-    if value.is_none() {
-        // `NoneType.__eq__` / `__ne__` answer `None` itself and decline anything else; the
-        // type is immutable.
+    if value.is_none() || value.is_undefined() {
+        // `NoneType.__eq__` / `__ne__` (and `UndefinedType`'s) answer the singleton itself and
+        // decline anything else; the types are immutable.
         return Some(Equality::Identity(TypeFlags::NONE));
     }
     if value.is_int_or_bool() || value.is_float() || value.is_kind(Kind::BigInt) {

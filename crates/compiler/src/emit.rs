@@ -32,6 +32,7 @@ use crate::code::{
 };
 use crate::flow::{Flow, SlotSet, merge};
 use crate::live::live_tops;
+use crate::opflags;
 use crate::operand::{Label, Operand, Reg, Site};
 use crate::pool::{ConstPool, NamePool};
 
@@ -151,7 +152,12 @@ impl Inst {
     const fn is_conditional_branch(&self) -> bool {
         matches!(
             self.op,
-            Op::BR_TRUE | Op::BR_FALSE | Op::BR_CMP_VV | Op::BR_CMP_VK
+            Op::BR_TRUE
+                | Op::BR_FALSE
+                | Op::BR_CMP_VV
+                | Op::BR_CMP_VK
+                | Op::JS_BR_TRUTHY
+                | Op::JS_BR_CMP
         )
     }
 
@@ -160,6 +166,18 @@ impl Inst {
         match self.op {
             Op::BR_TRUE => self.op = Op::BR_FALSE,
             Op::BR_FALSE => self.op = Op::BR_TRUE,
+            Op::JS_BR_TRUTHY => {
+                let Operand::Flags(bits) = self.fields[1] else {
+                    unreachable!("JS_BR_TRUTHY carries its sense in B")
+                };
+                self.fields[1] = Operand::Flags(bits ^ opflags::JS_BR_IF_TRUE);
+            }
+            Op::JS_BR_CMP => {
+                let Operand::Flags(bits) = self.fields[2] else {
+                    unreachable!("JS_BR_CMP carries its comparison in C")
+                };
+                self.fields[2] = Operand::Flags(bits ^ opflags::JS_BR_CMP_SENSE_BIT);
+            }
             _ => {
                 let Operand::Flags(bits) = self.fields[2] else {
                     unreachable!("BR_CMP_* carries its comparison in C")

@@ -1,0 +1,650 @@
+//! Tokens produced by the lexer and consumed by the parser.
+//!
+//! The lexer turns the whole source into a `Vec<Token>` ending in exactly one
+//! [`TokenKind::Eof`]; the parser walks that vector by index, so speculative parses
+//! (generic arrows, generic calls) checkpoint and rewind by saving the index.
+//!
+//! # Conventions every lexer and parser follows
+//!
+//! - **Contextual keywords are identifiers.** Only the words `ECMAScript` reserves in
+//!   strict code (plus `await`, `yield` and `enum`) get their own [`TokenKind`]
+//!   variant. `let`, `static`, `async`, `of`, `from`, `as`, `get`, `set`, `type`,
+//!   `namespace`, `declare`, `readonly`, … arrive as [`TokenKind::Ident`], so variables
+//!   with those names keep working; the parser recognizes them with
+//!   [`TokenKind::is_ident_named`] (see [`CONTEXTUAL_KEYWORDS`]).
+//! - **Every `>` is its own [`TokenKind::Gt`].** The lexer never produces
+//!   [`TokenKind::GtEq`], [`TokenKind::Shr`], [`TokenKind::UShr`],
+//!   [`TokenKind::ShrEq`] or [`TokenKind::UShrEq`]: the type-argument parser must be
+//!   able to close `Array<Array<number>>` one `>` at a time. In operator position the
+//!   parser calls [`glue_greater`], which fuses adjacent `>`/`=` tokens back into the
+//!   compound operator (the scheme the `TypeScript` compiler's scanner uses).
+//! - **Regular expressions** are recognized by the lexer from the previous significant
+//!   token ([`TokenKind::allows_regex_after`]).
+//! - **Template literals** are split at `${`/`}` into [`TokenKind::TemplateHead`],
+//!   [`TokenKind::TemplateMiddle`] and [`TokenKind::TemplateTail`] pieces (or one
+//!   [`TokenKind::TemplateNoSub`]), with the substitution expressions' tokens in between.
+
+use std::fmt;
+
+use frontend::ast::PyString;
+
+/// A half-open byte range of the source plus the position of its first character.
+///
+/// `start`/`end` are byte offsets into the UTF-8 source. `line` and `col` locate
+/// `start` and are both 1-based; `col` counts `char`s from the start of the line.
+/// [`Span::default`] (all zero) marks a node the parser synthesized without source text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Span {
+    /// Byte offset of the first byte.
+    pub start: u32,
+    /// Byte offset one past the last byte.
+    pub end: u32,
+    /// 1-based line of `start`.
+    pub line: u32,
+    /// 1-based column of `start`, in `char`s.
+    pub col: u32,
+}
+
+impl Span {
+    /// A span from its four parts.
+    pub const fn new(start: u32, end: u32, line: u32, col: u32) -> Self {
+        Self {
+            start,
+            end,
+            line,
+            col,
+        }
+    }
+
+    /// The span from the start of `self` to the end of `last` (`last` must not start
+    /// before `self`); line and column stay those of `self`.
+    pub const fn to(self, last: Self) -> Self {
+        Self {
+            start: self.start,
+            end: last.end,
+            line: self.line,
+            col: self.col,
+        }
+    }
+}
+
+/// One lexed token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Token {
+    /// What the token is, with its decoded payload.
+    pub kind: TokenKind,
+    /// Where the token's source text lies.
+    pub span: Span,
+    /// Whether a line terminator (including one inside a multi-line comment)
+    /// separates this token from the previous one; drives automatic semicolon
+    /// insertion and the `[no LineTerminator here]` restrictions.
+    pub has_newline_before: bool,
+}
+
+/// One piece of a template literal between backticks, `${` and `}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateChunk {
+    /// The cooked value with escapes processed, or `None` when the chunk contains an
+    /// escape that is invalid in a template (legal only in tagged templates, where the
+    /// tag receives `undefined` for it). Surrogate escapes such as `\uD800` are kept as
+    /// code points; an escaped surrogate pair becomes one astral code point.
+    pub cooked: Option<PyString>,
+    /// The raw source text between the delimiters, with `\r\n` and `\r` normalized
+    /// to `\n` (what `String.raw` and `strings.raw` expose).
+    pub raw: Box<str>,
+}
+
+/// The kind of a [`Token`] together with its decoded payload.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TokenKind {
+    // ── Literals ────────────────────────────────────────────────────────────
+    /// A numeric literal whose value is an integer in `0..=2^53 - 1`
+    /// (`Number.MAX_SAFE_INTEGER`), whatever its spelling: `42`, `0x2a`, `0b101`,
+    /// `0o17`, `1_000`, `1.0`, `1e3` all lex as `Int`. Exact, so codegen can emit
+    /// `LOAD_SMALLINT` / `Constant::Int` without float rounding.
+    Int(i64),
+    /// Any other numeric literal (fractional, or beyond the safe-integer range),
+    /// rounded to the nearest `f64` as `ECMAScript` specifies.
+    Float(f64),
+    /// A `BigInt` literal: its digits with numeric separators and the trailing `n`
+    /// removed, keeping any radix prefix (`123n` → `"123"`, `0xFF_FFn` → `"0xFFFF"`).
+    BigInt(Box<str>),
+    /// A string literal's value with escapes processed (lone surrogates allowed,
+    /// escaped surrogate pairs combined).
+    Str(PyString),
+    /// A whole template literal without substitutions: `` `text` ``.
+    TemplateNoSub(TemplateChunk),
+    /// The first piece of a template literal, from `` ` `` up to the first `${`.
+    TemplateHead(TemplateChunk),
+    /// A piece between a substitution's `}` and the next `${`.
+    TemplateMiddle(TemplateChunk),
+    /// The last piece, from a substitution's `}` to the closing `` ` ``.
+    TemplateTail(TemplateChunk),
+    /// A regular expression literal `/pattern/flags`.
+    Regex {
+        /// The source text between the slashes, verbatim.
+        pattern: Box<str>,
+        /// The flag letters after the closing slash, verbatim.
+        flags: Box<str>,
+    },
+
+    // ── Names ───────────────────────────────────────────────────────────────
+    /// An identifier, with `\u` escapes decoded. Also every contextual keyword.
+    Ident(Box<str>),
+    /// A private name `#name`; the payload omits the `#`.
+    PrivateIdent(Box<str>),
+
+    // ── Reserved words ──────────────────────────────────────────────────────
+    /// `await`
+    Await,
+    /// `break`
+    Break,
+    /// `case`
+    Case,
+    /// `catch`
+    Catch,
+    /// `class`
+    Class,
+    /// `const`
+    Const,
+    /// `continue`
+    Continue,
+    /// `debugger`
+    Debugger,
+    /// `default`
+    Default,
+    /// `delete`
+    Delete,
+    /// `do`
+    Do,
+    /// `else`
+    Else,
+    /// `enum`
+    Enum,
+    /// `export`
+    Export,
+    /// `extends`
+    Extends,
+    /// `false`
+    False,
+    /// `finally`
+    Finally,
+    /// `for`
+    For,
+    /// `function`
+    Function,
+    /// `if`
+    If,
+    /// `import`
+    Import,
+    /// `in`
+    In,
+    /// `instanceof`
+    Instanceof,
+    /// `new`
+    New,
+    /// `null`
+    Null,
+    /// `return`
+    Return,
+    /// `super`
+    Super,
+    /// `switch`
+    Switch,
+    /// `this`
+    This,
+    /// `throw`
+    Throw,
+    /// `true`
+    True,
+    /// `try`
+    Try,
+    /// `typeof`
+    Typeof,
+    /// `var`
+    Var,
+    /// `void`
+    Void,
+    /// `while`
+    While,
+    /// `with`
+    With,
+    /// `yield`
+    Yield,
+
+    // ── Punctuators ─────────────────────────────────────────────────────────
+    /// `(`
+    LParen,
+    /// `)`
+    RParen,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
+    /// `{`
+    LBrace,
+    /// `}`
+    RBrace,
+    /// `.`
+    Dot,
+    /// `...`
+    Ellipsis,
+    /// `;`
+    Semi,
+    /// `,`
+    Comma,
+    /// `<`
+    Lt,
+    /// `>` (the lexer emits one per `>` character; see [`glue_greater`])
+    Gt,
+    /// `<=`
+    LtEq,
+    /// `>=` (formed only by [`glue_greater`])
+    GtEq,
+    /// `==`
+    EqEq,
+    /// `!=`
+    NotEq,
+    /// `===`
+    EqEqEq,
+    /// `!==`
+    NotEqEq,
+    /// `+`
+    Plus,
+    /// `-`
+    Minus,
+    /// `*`
+    Star,
+    /// `/`
+    Slash,
+    /// `%`
+    Percent,
+    /// `**`
+    StarStar,
+    /// `++`
+    PlusPlus,
+    /// `--`
+    MinusMinus,
+    /// `<<`
+    Shl,
+    /// `>>` (formed only by [`glue_greater`])
+    Shr,
+    /// `>>>` (formed only by [`glue_greater`])
+    UShr,
+    /// `&`
+    Amp,
+    /// `|`
+    Pipe,
+    /// `^`
+    Caret,
+    /// `!`
+    Bang,
+    /// `~`
+    Tilde,
+    /// `&&`
+    AmpAmp,
+    /// `||`
+    PipePipe,
+    /// `??`
+    QuestionQuestion,
+    /// `?`
+    Question,
+    /// `?.` (never followed by a decimal digit: `a?.5:b` lexes as `?` `.5` `:`)
+    QuestionDot,
+    /// `:`
+    Colon,
+    /// `=`
+    Eq,
+    /// `+=`
+    PlusEq,
+    /// `-=`
+    MinusEq,
+    /// `*=`
+    StarEq,
+    /// `/=`
+    SlashEq,
+    /// `%=`
+    PercentEq,
+    /// `**=`
+    StarStarEq,
+    /// `<<=`
+    ShlEq,
+    /// `>>=` (formed only by [`glue_greater`])
+    ShrEq,
+    /// `>>>=` (formed only by [`glue_greater`])
+    UShrEq,
+    /// `&=`
+    AmpEq,
+    /// `|=`
+    PipeEq,
+    /// `^=`
+    CaretEq,
+    /// `&&=`
+    AmpAmpEq,
+    /// `||=`
+    PipePipeEq,
+    /// `??=`
+    QuestionQuestionEq,
+    /// `=>`
+    Arrow,
+    /// `@`
+    At,
+
+    /// End of input; always the last token, exactly once.
+    Eof,
+}
+
+/// The identifiers the parser treats as keywords in some positions only.
+///
+/// They lex as [`TokenKind::Ident`]; outside their special positions they are
+/// ordinary names (`let type = 1; type += from.as;`).
+pub const CONTEXTUAL_KEYWORDS: &[&str] = &[
+    "abstract",
+    "accessor",
+    "as",
+    "asserts",
+    "async",
+    "declare",
+    "from",
+    "get",
+    "implements",
+    "infer",
+    "interface",
+    "is",
+    "keyof",
+    "let",
+    "module",
+    "namespace",
+    "of",
+    "out",
+    "override",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "satisfies",
+    "set",
+    "static",
+    "type",
+    "unique",
+    "using",
+];
+
+/// Whether `name` is one of the [`CONTEXTUAL_KEYWORDS`].
+pub fn is_contextual_keyword(name: &str) -> bool {
+    CONTEXTUAL_KEYWORDS.contains(&name)
+}
+
+impl TokenKind {
+    /// The reserved-word token spelled `text`, if `text` is a reserved word.
+    ///
+    /// Contextual keywords return `None`: they lex as [`TokenKind::Ident`].
+    pub fn keyword_from_str(text: &str) -> Option<Self> {
+        Some(match text {
+            "await" => Self::Await,
+            "break" => Self::Break,
+            "case" => Self::Case,
+            "catch" => Self::Catch,
+            "class" => Self::Class,
+            "const" => Self::Const,
+            "continue" => Self::Continue,
+            "debugger" => Self::Debugger,
+            "default" => Self::Default,
+            "delete" => Self::Delete,
+            "do" => Self::Do,
+            "else" => Self::Else,
+            "enum" => Self::Enum,
+            "export" => Self::Export,
+            "extends" => Self::Extends,
+            "false" => Self::False,
+            "finally" => Self::Finally,
+            "for" => Self::For,
+            "function" => Self::Function,
+            "if" => Self::If,
+            "import" => Self::Import,
+            "in" => Self::In,
+            "instanceof" => Self::Instanceof,
+            "new" => Self::New,
+            "null" => Self::Null,
+            "return" => Self::Return,
+            "super" => Self::Super,
+            "switch" => Self::Switch,
+            "this" => Self::This,
+            "throw" => Self::Throw,
+            "true" => Self::True,
+            "try" => Self::Try,
+            "typeof" => Self::Typeof,
+            "var" => Self::Var,
+            "void" => Self::Void,
+            "while" => Self::While,
+            "with" => Self::With,
+            "yield" => Self::Yield,
+            _ => return None,
+        })
+    }
+
+    /// The spelling of a reserved-word token, or `None` for any other token.
+    pub const fn keyword_str(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Await => "await",
+            Self::Break => "break",
+            Self::Case => "case",
+            Self::Catch => "catch",
+            Self::Class => "class",
+            Self::Const => "const",
+            Self::Continue => "continue",
+            Self::Debugger => "debugger",
+            Self::Default => "default",
+            Self::Delete => "delete",
+            Self::Do => "do",
+            Self::Else => "else",
+            Self::Enum => "enum",
+            Self::Export => "export",
+            Self::Extends => "extends",
+            Self::False => "false",
+            Self::Finally => "finally",
+            Self::For => "for",
+            Self::Function => "function",
+            Self::If => "if",
+            Self::Import => "import",
+            Self::In => "in",
+            Self::Instanceof => "instanceof",
+            Self::New => "new",
+            Self::Null => "null",
+            Self::Return => "return",
+            Self::Super => "super",
+            Self::Switch => "switch",
+            Self::This => "this",
+            Self::Throw => "throw",
+            Self::True => "true",
+            Self::Try => "try",
+            Self::Typeof => "typeof",
+            Self::Var => "var",
+            Self::Void => "void",
+            Self::While => "while",
+            Self::With => "with",
+            Self::Yield => "yield",
+            _ => return None,
+        })
+    }
+
+    /// The spelling of a punctuator token, or `None` for any other token.
+    pub const fn punct_str(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::LBracket => "[",
+            Self::RBracket => "]",
+            Self::LBrace => "{",
+            Self::RBrace => "}",
+            Self::Dot => ".",
+            Self::Ellipsis => "...",
+            Self::Semi => ";",
+            Self::Comma => ",",
+            Self::Lt => "<",
+            Self::Gt => ">",
+            Self::LtEq => "<=",
+            Self::GtEq => ">=",
+            Self::EqEq => "==",
+            Self::NotEq => "!=",
+            Self::EqEqEq => "===",
+            Self::NotEqEq => "!==",
+            Self::Plus => "+",
+            Self::Minus => "-",
+            Self::Star => "*",
+            Self::Slash => "/",
+            Self::Percent => "%",
+            Self::StarStar => "**",
+            Self::PlusPlus => "++",
+            Self::MinusMinus => "--",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::UShr => ">>>",
+            Self::Amp => "&",
+            Self::Pipe => "|",
+            Self::Caret => "^",
+            Self::Bang => "!",
+            Self::Tilde => "~",
+            Self::AmpAmp => "&&",
+            Self::PipePipe => "||",
+            Self::QuestionQuestion => "??",
+            Self::Question => "?",
+            Self::QuestionDot => "?.",
+            Self::Colon => ":",
+            Self::Eq => "=",
+            Self::PlusEq => "+=",
+            Self::MinusEq => "-=",
+            Self::StarEq => "*=",
+            Self::SlashEq => "/=",
+            Self::PercentEq => "%=",
+            Self::StarStarEq => "**=",
+            Self::ShlEq => "<<=",
+            Self::ShrEq => ">>=",
+            Self::UShrEq => ">>>=",
+            Self::AmpEq => "&=",
+            Self::PipeEq => "|=",
+            Self::CaretEq => "^=",
+            Self::AmpAmpEq => "&&=",
+            Self::PipePipeEq => "||=",
+            Self::QuestionQuestionEq => "??=",
+            Self::Arrow => "=>",
+            Self::At => "@",
+            _ => return None,
+        })
+    }
+
+    /// The name of an [`TokenKind::Ident`] token (contextual keywords included).
+    pub fn as_ident(&self) -> Option<&str> {
+        match self {
+            Self::Ident(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the identifier `name`, e.g. `is_ident_named("of")` for the
+    /// contextual keyword in `for (x of xs)`.
+    pub fn is_ident_named(&self, name: &str) -> bool {
+        self.as_ident() == Some(name)
+    }
+
+    /// The text of the token as an `IdentifierName`: identifiers and reserved words
+    /// alike. Property names (`obj.default`, `{ class: 1 }`), import/export
+    /// specifier names and class member names accept either.
+    pub fn identifier_name(&self) -> Option<&str> {
+        match self {
+            Self::Ident(name) => Some(name),
+            _ => self.keyword_str(),
+        }
+    }
+
+    /// Whether a `/` right after this token starts a regular expression rather than
+    /// a division.
+    ///
+    /// True after punctuators and keywords that leave the parser expecting an
+    /// operand (`(`, `,`, `=`, `return`, `typeof`, `=>`, `}`, …, and the start of
+    /// input), false after tokens that end an operand: names, literals, `this`,
+    /// `super`, `true`, `false`, `null`, `)`, `]`, `++`, `--`. `}` counts as
+    /// operand-expecting because a regex starting a statement after a block is far
+    /// more common than dividing an object literal.
+    pub const fn allows_regex_after(&self) -> bool {
+        !matches!(
+            self,
+            Self::Int(_)
+                | Self::Float(_)
+                | Self::BigInt(_)
+                | Self::Str(_)
+                | Self::TemplateNoSub(_)
+                | Self::TemplateTail(_)
+                | Self::Regex { .. }
+                | Self::Ident(_)
+                | Self::PrivateIdent(_)
+                | Self::This
+                | Self::Super
+                | Self::True
+                | Self::False
+                | Self::Null
+                | Self::RParen
+                | Self::RBracket
+                | Self::PlusPlus
+                | Self::MinusMinus
+        )
+    }
+}
+
+/// Fuses the `>` at `tokens[0]` with the directly adjacent `>`/`=` tokens after it.
+///
+/// Returns the compound operator ([`TokenKind::Gt`], [`TokenKind::GtEq`],
+/// [`TokenKind::Shr`], [`TokenKind::ShrEq`], [`TokenKind::UShr`] or
+/// [`TokenKind::UShrEq`]) and how many tokens it spans, or `None` when `tokens[0]`
+/// is not a `>`. Tokens are adjacent when no byte separates them
+/// (`next.span.start == prev.span.end`), so `a > > b` stays two `>`s.
+/// The parser calls this wherever a binary or assignment operator may appear.
+pub fn glue_greater(tokens: &[Token]) -> Option<(TokenKind, usize)> {
+    let first = tokens.first()?;
+    if first.kind != TokenKind::Gt {
+        return None;
+    }
+    let adjacent = |index: usize, kind: &TokenKind| {
+        tokens.get(index).is_some_and(|token| {
+            &token.kind == kind && token.span.start == tokens[index - 1].span.end
+        })
+    };
+    let mut count = 1;
+    while count < 3 && adjacent(count, &TokenKind::Gt) {
+        count += 1;
+    }
+    let assign = adjacent(count, &TokenKind::Eq);
+    let kind = match (count, assign) {
+        (1, false) => TokenKind::Gt,
+        (1, true) => TokenKind::GtEq,
+        (2, false) => TokenKind::Shr,
+        (2, true) => TokenKind::ShrEq,
+        (_, false) => TokenKind::UShr,
+        (_, true) => TokenKind::UShrEq,
+    };
+    Some((kind, count + usize::from(assign)))
+}
+
+impl fmt::Display for TokenKind {
+    /// How error messages name the token: ``"`{`"``, ``"`class`"``,
+    /// ``"identifier `foo`"``, `"number"`, `"end of input"`, ….
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(text) = self.keyword_str().or_else(|| self.punct_str()) {
+            return write!(f, "`{text}`");
+        }
+        match self {
+            Self::Ident(name) => write!(f, "identifier `{name}`"),
+            Self::PrivateIdent(name) => write!(f, "private name `#{name}`"),
+            Self::Int(_) | Self::Float(_) => f.write_str("number"),
+            Self::BigInt(_) => f.write_str("bigint literal"),
+            Self::Str(_) => f.write_str("string"),
+            Self::TemplateNoSub(_)
+            | Self::TemplateHead(_)
+            | Self::TemplateMiddle(_)
+            | Self::TemplateTail(_) => f.write_str("template literal"),
+            Self::Regex { .. } => f.write_str("regular expression"),
+            Self::Eof => f.write_str("end of input"),
+            _ => unreachable!("keywords and punctuators are spelled above"),
+        }
+    }
+}

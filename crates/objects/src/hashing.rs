@@ -17,6 +17,7 @@ use abi::{Kind, Value};
 
 use crate::call::call_method_value;
 use crate::error::{Exc, PyResult, Raised};
+use crate::instance;
 use crate::layout::Gc;
 use crate::names::Slot;
 use crate::runtime::Rt;
@@ -35,6 +36,7 @@ pub fn hash(rt: &mut Rt, value: Value) -> PyResult<i64> {
         Kind::Float => return Ok(float::hash(value.as_f64())),
         Kind::BigInt => return Ok(int::hash(value)),
         Kind::List | Kind::Dict => return Err(unhashable(rt, value)),
+        Kind::Special if value.is_undefined() => return Ok(instance::UNDEFINED_HASH),
         _ => {}
     }
     if let Some(text) = Gc::<Str>::exact(value) {

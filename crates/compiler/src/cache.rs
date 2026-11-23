@@ -52,7 +52,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -604,6 +604,8 @@ pub enum ConstView<'a> {
     None,
     /// `...`.
     Ellipsis,
+    /// `JavaScript`'s `undefined`.
+    Undefined,
     /// `True` or `False`.
     Bool(bool),
     /// An int that fits `i64`.
@@ -900,6 +902,7 @@ impl<'a> UnitView<'a> {
             consts.push(match constant? {
                 ConstView::None => Constant::None,
                 ConstView::Ellipsis => Constant::Ellipsis,
+                ConstView::Undefined => Constant::Undefined,
                 ConstView::Bool(value) => Constant::Bool(value),
                 ConstView::Int(value) => Constant::Int(Int::Small(value)),
                 ConstView::BigInt {
@@ -1527,12 +1530,13 @@ impl Writer {
                     .position(|known| known == intrinsic)
                     .expect("every intrinsic is listed") as u8);
             }
+            Constant::Undefined => self.u8(18),
         }
     }
 }
 
 /// Every [`Intrinsic`], in tag order.
-pub const INTRINSICS: [Intrinsic; 10] = [
+pub const INTRINSICS: [Intrinsic; 17] = [
     Intrinsic::StopAsyncIteration,
     Intrinsic::PrintExpr,
     Intrinsic::TypeVar,
@@ -1543,6 +1547,13 @@ pub const INTRINSICS: [Intrinsic; 10] = [
     Intrinsic::SetTypeParamDefault,
     Intrinsic::SubscriptGeneric,
     Intrinsic::TypeAlias,
+    Intrinsic::JsNew,
+    Intrinsic::JsDeleteProp,
+    Intrinsic::JsEnumKeys,
+    Intrinsic::JsThrowWrap,
+    Intrinsic::JsUnwrapExc,
+    Intrinsic::JsObjectRest,
+    Intrinsic::JsImport,
 ];
 
 /// The [`FunctionInputs`] bits a blob may carry.
@@ -1800,6 +1811,7 @@ impl<'a> Reader<'a> {
                         .ok_or_else(|| invalid("bad intrinsic"))?,
                 )
             }
+            18 => ConstView::Undefined,
             _ => return Err(invalid("bad constant tag")),
         })
     }

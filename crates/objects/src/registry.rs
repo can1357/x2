@@ -104,6 +104,7 @@ builtin_types! {
     NoneType = "NoneType", Instance, [Object], [];
     NotImplementedType = "NotImplementedType", Instance, [Object], [];
     Ellipsis = "ellipsis", Instance, [Object], [];
+    UndefinedType = "UndefinedType", Instance, [Object], [];
     Function = "function", Function, [Object], [METHOD_DESCRIPTOR, SUPPORTS_WEAKREF];
     BuiltinFunction = "builtin_function_or_method", NativeFunction, [Object], [SUPPORTS_WEAKREF];
     Method = "method", BoundMethod, [Object], [SUPPORTS_WEAKREF];

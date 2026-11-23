@@ -1,0 +1,503 @@
+//! Classes: every `JavaScript` class is a real Python type built by `__build_class__`.
+//!
+//! ```text
+//! [base = <extends expression>]
+//! MAKE_CELL <inner name>                      when methods capture it (super, own name)
+//! window: LOAD_BUILD_CLASS, <class body function>, "Name", [base];  CALL → class
+//! <inner name> = class
+//! [<static initializer>(class)]               static fields and static blocks, in order
+//! ```
+//!
+//! The class body unit (namespace in slot 0) stores the methods (`OPTIMIZED | JS | METHOD`,
+//! `this` in slot 0), accessor pairs as `property(getter, setter)`, static methods wrapped
+//! in `classmethod` (when they use `this`, which is then the class) or `staticmethod`, and
+//! `__init__`: the constructor, or a synthesized one. A constructor runs the instance field
+//! initializers and parameter properties at entry (base class) or right after `super(…)`
+//! returns (derived class), and always returns `None`.
+//!
+//! `super(…)` and `super.m(…)` load `super`, the class (the inner name binding, captured
+//! as a cell) and `this` into a three-slot window for `LOAD_SUPER_METHOD`/`LOAD_SUPER_ATTR`
+//! in their two-argument form, so lookups follow the real MRO for `JavaScript` and Python
+//! base classes alike.
+
+use abi::Op;
+use compiler::build::{Count, Flags, Reg};
+use compiler::opflags::{JS_UNARY_TOSTRING, SUPER_TWO_ARGS};
+
+use super::expr::{Item, prop_name, static_key};
+use super::{Body, Callee, ClassRef, Cx};
+use crate::ast::{
+    CallArg, ClassExpr, ClassMember, Expr, MemberProp, MethodKind, Param, PropKey, Span, Stmt,
+};
+use crate::scope::{BindingId, BlockKey, FuncId};
+
+impl<'a> Cx<'a> {
+    /// A class expression into `dst`, named `name` when anonymous.
+    pub(crate) fn class_expr_to(&mut self, class: &'a ClassExpr, dst: Reg, name: &'a str) {
+        let class = ClassRef {
+            span: class.span,
+            name: class.name.as_deref().unwrap_or(name),
+            super_class: class.super_class.as_deref(),
+            members: &class.members,
+        };
+        self.class_to(class, dst);
+    }
+
+    /// Creates `class` into `dst` and binds its inner name.
+    pub(crate) fn class_to(&mut self, class: ClassRef<'a>, dst: Reg) {
+        let t = self.t;
+        let Some(info) = t.classes.get(&class.span.start).copied() else {
+            self.fail("internal error: unanalyzed class", class.span);
+            return;
+        };
+        let location = self.set_loc(class.span);
+        let base = class.super_class.map(|super_class| {
+            let reg = self.alloc();
+            self.expr_to(super_class, reg);
+            reg
+        });
+        self.enter_block(BlockKey::Class(class.span.start), &[]);
+        self.classes.push(info.binding);
+        let mut window = self.regs().open_call();
+        let callee = window.callee();
+        let site = self.e().global_site("__build_class__");
+        self.e().ad(Op::LOAD_BUILD_CLASS, callee, site);
+        let body = self.regs().call_arg(&mut window);
+        self.make_function(info.body, class.name, Body::ClassBody(class), body, class.span.line);
+        let name = self.regs().call_arg(&mut window);
+        self.load_str(name, class.name);
+        if let Some(base) = base {
+            let slot = self.regs().call_arg(&mut window);
+            self.e().ad(Op::MOVE, slot, base);
+        }
+        let site = self.e().call_site(None);
+        let start = window.base();
+        let count = Count(window.args());
+        self.e().abcx(Op::CALL, dst, start, count, site);
+        self.regs().close_call(window);
+        self.store_binding(info.binding, dst);
+        if let Some(static_init) = info.static_init {
+            let function = self.alloc();
+            self.make_function(
+                static_init,
+                "<static_initializer>",
+                Body::StaticInit(class),
+                function,
+                class.span.line,
+            );
+            let result = self.alloc();
+            self.call_with(Callee::Reg(function), &[dst], result);
+            self.free_reg(result);
+            self.free_reg(function);
+        }
+        self.classes.pop();
+        if let Some(base) = base {
+            self.free_reg(base);
+        }
+        self.e().set_location(location);
+    }
+
+    // ── class body ─────────────────────────────────────────────────────────────
+
+    /// The class body unit: methods, accessors, static methods and `__init__`.
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one arm per syntax form keeps each construct's lowering in one place"
+    )]
+    pub(crate) fn class_body(&mut self, class: ClassRef<'a>) {
+        let t = self.t;
+        let info = t.classes[&class.span.start];
+        let mut accessors_done: Vec<(bool, String)> = Vec::new();
+        for member in class.members {
+            let ClassMember::Method {
+                key,
+                kind,
+                is_static,
+                params,
+                body,
+                span,
+                ..
+            } = member
+            else {
+                continue;
+            };
+            self.set_loc(*span);
+            let name = static_key(key);
+            if *kind == MethodKind::Method {
+                let func = t.func_of[&span.start];
+                let value = self.alloc();
+                let label = name.as_deref().unwrap_or("<computed>");
+                self.make_function(func, label, Body::Function { params, body }, value, span.line);
+                if *is_static {
+                    self.wrap_static(func, value);
+                }
+                self.store_member(key, name.as_deref(), value);
+                self.free_reg(value);
+                continue;
+            }
+            if let Some(name) = &name {
+                let entry = (*is_static, name.clone());
+                if accessors_done.contains(&entry) {
+                    continue;
+                }
+                accessors_done.push(entry);
+            }
+            let (getter, setter) = match &name {
+                Some(name) => accessor_pair(class.members, name, *is_static),
+                None if *kind == MethodKind::Get => (Some(member), None),
+                None => (None, Some(member)),
+            };
+            let pair = self.regs().reserve(2);
+            for (slot, accessor) in [(pair, getter), (pair.offset(1), setter)] {
+                match accessor {
+                    Some(ClassMember::Method {
+                        params, body, span, ..
+                    }) => {
+                        let func = t.func_of[&span.start];
+                        let label = name.as_deref().unwrap_or("<computed>");
+                        self.make_function(func, label, Body::Function { params, body }, slot, span.line);
+                    }
+                    _ => {
+                        self.e().ad(Op::LOAD_NONE, slot, ());
+                    }
+                }
+            }
+            let property = self.alloc();
+            self.call_with(Callee::Global("property"), &[pair, pair.offset(1)], property);
+            self.store_member(key, name.as_deref(), property);
+            self.free_reg(property);
+            self.regs().release_to(pair);
+        }
+        let explicit = class.members.iter().find_map(|member| match member {
+            ClassMember::Constructor { params, body, span } => {
+                Some((&params[..], &body[..], *span))
+            }
+            _ => None,
+        });
+        let line = explicit.map_or(class.span.line, |(_, _, span)| span.line);
+        let init = self.alloc();
+        self.make_function(
+            info.ctor,
+            "__init__",
+            Body::Ctor {
+                class,
+                explicit: explicit.map(|(params, body, _)| (params, body)),
+            },
+            init,
+            line,
+        );
+        let name = self.e().name("__init__");
+        self.e().ad(Op::STORE_NAME, init, name);
+        self.free_reg(init);
+    }
+
+    /// Wraps the static method in `R[value]`: `classmethod` when it uses `this` (the class),
+    /// else `staticmethod`.
+    fn wrap_static(&mut self, func: FuncId, value: Reg) {
+        let wrapper = if self.t.funcs[func].this_binding.is_some() {
+            "classmethod"
+        } else {
+            "staticmethod"
+        };
+        self.call_with(Callee::Global(wrapper), &[value], value);
+    }
+
+    /// Stores `R[value]` in the class namespace under `key`.
+    fn store_member(&mut self, key: &'a PropKey, name: Option<&str>, value: Reg) {
+        match (key, name) {
+            (PropKey::Computed(key), _) => {
+                let raw = self.expr(key);
+                let text = self.alloc();
+                self.e()
+                    .abc(Op::JS_UNARY, text, raw.reg, Flags(JS_UNARY_TOSTRING));
+                let namespace = self.alloc();
+                self.e().ad(Op::LOAD_LOCALS, namespace, ());
+                let site = self.e().item_site();
+                self.e().abcx(Op::SET_ITEM, value, namespace, text, site);
+                self.free_reg(namespace);
+                self.free_reg(text);
+                self.free(raw);
+            }
+            (_, name) => {
+                let name = self.e().name(name.unwrap_or_default());
+                self.e().ad(Op::STORE_NAME, value, name);
+            }
+        }
+    }
+
+    // ── constructor and static initializer ─────────────────────────────────────
+
+    /// The constructor unit's body.
+    pub(crate) fn ctor_body(
+        &mut self,
+        func: FuncId,
+        class: ClassRef<'a>,
+        explicit: Option<(&'a [Param], &'a [Stmt])>,
+    ) {
+        let params = explicit.map_or(&[][..], |(params, _)| params);
+        self.function_entry(func, params);
+        if let Some((_, body)) = explicit {
+            self.hoist_functions(body);
+        }
+        if class.super_class.is_none() {
+            self.init_instance(class, params);
+        } else if explicit.is_some() {
+            self.u().ctor_class = Some((class, params));
+        } else if let Some(args) = self.t.funcs[func].rest {
+            self.super_init_rest(args);
+            self.init_instance(class, params);
+        }
+        if let Some((_, body)) = explicit {
+            self.stmts(body);
+        }
+    }
+
+    /// The instance field initializers, then the parameter properties.
+    fn init_instance(&mut self, class: ClassRef<'a>, params: &'a [Param]) {
+        let func = self.func();
+        let Some(this) = self.t.this_of(func) else {
+            return;
+        };
+        for member in class.members {
+            if let ClassMember::Field {
+                key,
+                is_static: false,
+                value,
+                span,
+            } = member
+            {
+                self.set_loc(*span);
+                self.init_field(this, key, value.as_ref());
+            }
+        }
+        let t = self.t;
+        for (param, &binding) in params.iter().zip(&t.funcs[func].params) {
+            if let Some(name) = &param.prop_assign {
+                self.set_loc(param.span);
+                let value = self.load_binding(binding);
+                let object = self.load_binding(this);
+                self.set_prop(value.reg, object.reg, name);
+                self.free(object);
+                self.free(value);
+            }
+        }
+    }
+
+    /// Defines field `key` on `this` from `value` (or `undefined`).
+    fn init_field(&mut self, this: BindingId, key: &'a PropKey, value: Option<&'a Expr>) {
+        let computed = match key {
+            PropKey::Computed(key) => Some(self.expr(key)),
+            _ => None,
+        };
+        let item = self.alloc();
+        match value {
+            Some(value) => self.expr_named(value, item, prop_name(key)),
+            None => self.load_undefined(item),
+        }
+        let object = self.load_binding(this);
+        match computed {
+            Some(key) => self.set_elem(item, object.reg, key.reg),
+            None => {
+                let name = static_key(key).unwrap_or_default();
+                self.set_prop(item, object.reg, &name);
+            }
+        }
+        self.free(object);
+        self.free_reg(item);
+        if let Some(key) = computed {
+            self.free(key);
+        }
+    }
+
+    /// The static initializer unit's body: static fields and blocks in source order.
+    pub(crate) fn static_init_body(&mut self, class: ClassRef<'a>) {
+        let func = self.func();
+        self.function_entry(func, &[]);
+        let Some(this) = self.t.this_of(func) else {
+            return;
+        };
+        for member in class.members {
+            match member {
+                ClassMember::Field {
+                    key,
+                    is_static: true,
+                    value,
+                    span,
+                } => {
+                    self.set_loc(*span);
+                    self.init_field(this, key, value.as_ref());
+                }
+                ClassMember::StaticBlock(body, span) => {
+                    self.set_loc(*span);
+                    self.scoped(BlockKey::Static(span.start), body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ── super ──────────────────────────────────────────────────────────────────
+
+    /// Stages `super`, the class and `this` in three temporaries above the watermark (then
+    /// released) and returns the first, for `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD`.
+    fn super_window(&mut self, span: Span) -> Reg {
+        let start = self.alloc();
+        self.load_global(start, "super");
+        let class = self.alloc();
+        match self.classes.last().copied() {
+            Some(binding) => self.load_binding_to(binding, class),
+            None => {
+                self.fail("'super' keyword unexpected here", span);
+                self.load_undefined(class);
+            }
+        }
+        let object = self.alloc();
+        match self.t.this_of(self.func()) {
+            Some(binding) => self.load_binding_to(binding, object),
+            None => self.load_undefined(object),
+        }
+        self.regs().release_to(start);
+        start
+    }
+
+    /// The attribute name of a `super` member.
+    fn super_name(&mut self, prop: &MemberProp, span: Span) -> Option<String> {
+        match prop {
+            MemberProp::Ident(name) => Some(name.to_string()),
+            MemberProp::Private(name) => Some(format!("#{name}")),
+            MemberProp::Computed(_) => {
+                self.fail("computed 'super' member access is not supported", span);
+                None
+            }
+        }
+    }
+
+    /// `R[dst]` = `super(class, this).name` (the method bound, for a spread call).
+    fn super_attr(&mut self, dst: Reg, name: &str, span: Span) {
+        let window = self.super_window(span);
+        let site = self.e().attr_site(name);
+        self.e()
+            .abcx(Op::LOAD_SUPER_ATTR, dst, window, site, Flags(SUPER_TWO_ARGS));
+    }
+
+    /// `super.name(items…)`.
+    fn super_call_items(&mut self, name: &str, items: &[Item<'a>], dst: Reg, span: Span) {
+        if items.iter().any(|item| matches!(item, Item::Spread(_))) {
+            let function = self.alloc();
+            self.super_attr(function, name, span);
+            let window = self.regs().open_call();
+            let callee = window.callee();
+            self.e().ad(Op::MOVE, callee, function);
+            self.finish_plain_call(window, items, dst);
+            self.free_reg(function);
+            return;
+        }
+        let mut window = self.regs().open_call();
+        let _ = self.regs().call_arg(&mut window);
+        let stage = self.super_window(span);
+        let site = self.e().attr_site(name);
+        let callee = window.callee();
+        self.e().abcx(
+            Op::LOAD_SUPER_METHOD,
+            callee,
+            stage,
+            site,
+            Flags(SUPER_TWO_ARGS),
+        );
+        window.set_method();
+        for item in items {
+            let slot = self.regs().call_arg(&mut window);
+            self.item_to(*item, slot);
+        }
+        let site = self.e().call_site(None);
+        let base = window.base();
+        self.e()
+            .abcx(Op::CALL_METHOD, dst, base, Count(items.len() as u32), site);
+        self.regs().close_call(window);
+    }
+
+    /// `super(args)` in a derived constructor: the base class's `__init__`, then this
+    /// class's fields and parameter properties.
+    pub(crate) fn super_call(&mut self, args: &'a [CallArg], dst: Reg, span: Span) {
+        let location = self.set_loc(span);
+        let items = Self::items_of(&[], args);
+        self.super_call_items("__init__", &items, dst, span);
+        if let Some((class, params)) = self.unit().ctor_class {
+            self.init_instance(class, params);
+        }
+        self.e().set_location(location);
+    }
+
+    /// `super(...args)` of a synthesized derived constructor, `args` its rest parameter.
+    fn super_init_rest(&mut self, args: BindingId) {
+        let result = self.alloc();
+        let function = self.alloc();
+        self.super_attr(function, "__init__", Span::default());
+        let mut window = self.regs().open_call();
+        let callee = window.callee();
+        self.e().ad(Op::MOVE, callee, function);
+        let list = self.regs().call_arg(&mut window);
+        self.load_binding_to(args, list);
+        let keywords = self.regs().call_arg(&mut window);
+        self.e().ad(Op::LOAD_NONE, keywords, ());
+        let site = self.e().call_site(None);
+        let base = window.base();
+        self.e().abcx(Op::CALL_EX, result, base, base, site);
+        self.regs().close_call(window);
+        self.free_reg(function);
+        self.free_reg(result);
+    }
+
+    /// `super.prop(items…)`.
+    pub(crate) fn super_method_call(
+        &mut self,
+        prop: &'a MemberProp,
+        items: &[Item<'a>],
+        dst: Reg,
+        span: Span,
+    ) {
+        let location = self.set_loc(span);
+        if let Some(name) = self.super_name(prop, span) {
+            self.super_call_items(&name, items, dst, span);
+        }
+        self.e().set_location(location);
+    }
+
+    /// `super.prop` as a value.
+    pub(crate) fn super_prop_to(&mut self, prop: &'a MemberProp, dst: Reg, span: Span) {
+        let location = self.set_loc(span);
+        match self.super_name(prop, span) {
+            Some(name) => self.super_attr(dst, &name, span),
+            None => self.load_undefined(dst),
+        }
+        self.e().set_location(location);
+    }
+}
+
+/// The getter and setter of a class's accessor pair named `name`.
+fn accessor_pair<'a>(
+    members: &'a [ClassMember],
+    name: &str,
+    is_static: bool,
+) -> (Option<&'a ClassMember>, Option<&'a ClassMember>) {
+    let mut getter = None;
+    let mut setter = None;
+    for member in members {
+        if let ClassMember::Method {
+            key,
+            kind,
+            is_static: member_static,
+            ..
+        } = member
+            && *member_static == is_static
+            && static_key(key).as_deref() == Some(name)
+        {
+            match kind {
+                MethodKind::Get => getter = Some(member),
+                MethodKind::Set => setter = Some(member),
+                MethodKind::Method => {}
+            }
+        }
+    }
+    (getter, setter)
+}

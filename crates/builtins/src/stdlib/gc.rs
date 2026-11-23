@@ -402,7 +402,8 @@ fn gc_type(rt: &Rt, value: Value) -> bool {
                     | BuiltinType::Code
                     | BuiltinType::NoneType
                     | BuiltinType::NotImplementedType
-                    | BuiltinType::Ellipsis,
+                    | BuiltinType::Ellipsis
+                    | BuiltinType::UndefinedType,
             )
         )
 }

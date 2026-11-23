@@ -27,7 +27,8 @@ pub enum Kind {
     Bool = 2,
     /// The `None` singleton.
     None = 3,
-    /// Internal sentinels plus `Ellipsis` and `NotImplemented`; see [`Value::UNBOUND`].
+    /// Internal sentinels plus `Ellipsis`, `NotImplemented` and `JavaScript`'s `undefined`; see
+    /// [`Value::UNBOUND`].
     Special = 4,
     /// Any heap object without a dedicated kind: instances, subclasses of builtins, types,
     /// modules and every other boxed object.
@@ -132,6 +133,8 @@ impl Value {
     /// A dead temporary the collector cleared under `--gc-verify` (in place of `None`); reading
     /// it as a Python value traps in debug builds (`Rt::type_of`). Never reaches Python code.
     pub const CLEARED: Self = Self::tagged(Kind::Special, 6);
+    /// `JavaScript`/`TypeScript` `undefined`; a first-class value of type `UndefinedType`.
+    pub const UNDEFINED: Self = Self::tagged(Kind::Special, 7);
 
     #[inline(always)]
     const fn tagged(kind: Kind, payload: u64) -> Self {
@@ -430,6 +433,12 @@ impl Value {
         self.0 == Self::CLEARED.0
     }
 
+    /// True for [`Self::UNDEFINED`].
+    #[inline(always)]
+    pub const fn is_undefined(self) -> bool {
+        self.0 == Self::UNDEFINED.0
+    }
+
     // ── heap values ────────────────────────────────────────────────────────────────
 
     /// Boxes a pointer to a heap object of the given heap `kind`, exposing its provenance
@@ -528,6 +537,7 @@ impl fmt::Debug for Value {
                 Self::ELLIPSIS => f.write_str("Value::ELLIPSIS"),
                 Self::NOT_IMPLEMENTED => f.write_str("Value::NOT_IMPLEMENTED"),
                 Self::CLEARED => f.write_str("Value::CLEARED"),
+                Self::UNDEFINED => f.write_str("Value::UNDEFINED"),
                 _ => write!(f, "Value(special {})", self.payload()),
             },
             kind => write!(f, "Value::heap({kind:?}, {:#x})", self.addr()),
@@ -551,13 +561,14 @@ mod tests {
         Value::heap(kind, with_exposed_provenance_mut::<u8>(addr))
     }
 
-    const SPECIALS: [Value; 6] = [
+    const SPECIALS: [Value; 7] = [
         Value::UNBOUND,
         Value::NO_SELF,
         Value::MISSING,
         Value::ERR,
         Value::ELLIPSIS,
         Value::NOT_IMPLEMENTED,
+        Value::UNDEFINED,
     ];
 
     const HEAP_KINDS: [Kind; 7] = [
@@ -843,13 +854,14 @@ mod tests {
 
     #[test]
     fn specials_are_distinct_and_each_has_one_predicate() {
-        let predicates: [fn(Value) -> bool; 6] = [
+        let predicates: [fn(Value) -> bool; 7] = [
             Value::is_unbound,
             Value::is_no_self,
             Value::is_missing,
             Value::is_err,
             Value::is_ellipsis,
             Value::is_not_implemented,
+            Value::is_undefined,
         ];
         for (i, v) in SPECIALS.into_iter().enumerate() {
             assert!(v.is_special() && !v.is_heap() && !v.is_none(), "{v:?}");
@@ -865,6 +877,20 @@ mod tests {
             heap(Kind::Obj, 0),
         ] {
             assert!(predicates.iter().all(|predicate| !predicate(v)), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn undefined_is_distinct_special() {
+        let v = Value::UNDEFINED;
+        assert_eq!(v.to_bits(), 0xfffa_0000_0000_0007);
+        assert_eq!(v.kind(), Kind::Special);
+        assert!(v.is_undefined() && v.is_special() && !v.is_heap());
+        assert!(!v.is_none() && !v.is_cleared() && !v.is_not_implemented());
+        assert_eq!(format!("{v:?}"), "Value::UNDEFINED");
+        for other in [Value::NONE, Value::CLEARED, Value::FALSE, int(0), int(7)] {
+            assert!(!other.is_undefined(), "{other:?}");
+            assert_ne!(other, v);
         }
     }
 

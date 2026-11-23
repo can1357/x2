@@ -1339,7 +1339,8 @@ fn gc_listed(rt: &Rt, value: Value) -> bool {
             | BuiltinType::Code
             | BuiltinType::NoneType
             | BuiltinType::NotImplementedType
-            | BuiltinType::Ellipsis,
+            | BuiltinType::Ellipsis
+            | BuiltinType::UndefinedType,
         ) => false,
         Some(BuiltinType::Type) => {
             Gc::<Type>::downcast(value).is_some_and(|ty| ty.has_flags(TypeFlags::HEAP_TYPE))

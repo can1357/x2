@@ -1,0 +1,1103 @@
+//! Recursive-descent parser from tokens to the [`ast`](crate::ast) tree.
+//!
+//! The parser walks the lexer's `Vec<Token>` by index: speculative parses (arrow
+//! heads, generic calls `f<T>(x)`, generic arrows `<T>(x: T) => x`) save the index
+//! and rewind it in O(1). Statements live in `stmt`, expressions in `expr`, and the
+//! `TypeScript` type grammar (parsed only to be erased) in `types`.
+//!
+//! Automatic semicolon insertion follows `ECMAScript`: a missing `;` is accepted
+//! before `}`, at end of input, or after a line break, and the restricted
+//! productions (`return`, `throw`, `break`, `continue`, postfix `++`/`--`, `=>`)
+//! never span a line break.
+
+mod expr;
+mod stmt;
+mod types;
+
+use crate::ast::{Program, Stmt};
+use crate::token::{self, Span, Token, TokenKind};
+use crate::{CompileError, Mode};
+
+/// The result of a parsing step.
+type PResult<T> = Result<T, CompileError>;
+
+/// Parses a whole source file into a [`Program`], erasing every `TypeScript` type
+/// construct.
+pub fn parse(source: &str, mode: Mode) -> Result<Program, CompileError> {
+    let tokens = crate::lexer::lex(source)?;
+    let mut parser = Parser::new(tokens, mode);
+    let body = parser.parse_program_body()?;
+    Ok(Program {
+        body,
+        is_module: mode == Mode::Module,
+    })
+}
+
+/// A label in scope, for validating `break label` / `continue label`.
+struct Label {
+    name: Box<str>,
+    /// Whether the label (possibly through further labels) names a loop.
+    is_loop: bool,
+}
+
+/// The flags that change when entering a function, class body, or namespace.
+#[derive(Clone, Copy)]
+struct Context {
+    in_async: bool,
+    in_generator: bool,
+    in_function: bool,
+    in_loop: bool,
+    in_switch: bool,
+    in_class: bool,
+    in_namespace: bool,
+    no_in: bool,
+}
+
+/// A saved parser position for speculative parsing.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    pos: usize,
+    cover_init: usize,
+    value_refs: usize,
+}
+
+/// The parser state.
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    mode: Mode,
+    /// `await` is an operator (async function or module top level).
+    in_async: bool,
+    /// `yield` is an operator.
+    in_generator: bool,
+    /// `return` is allowed.
+    in_function: bool,
+    /// Unlabeled `break`/`continue` target a loop.
+    in_loop: bool,
+    /// Unlabeled `break` targets a `switch`.
+    in_switch: bool,
+    /// Private names `#x` may be referenced.
+    in_class: bool,
+    /// `export` of declarations is allowed (namespace body).
+    in_namespace: bool,
+    /// Inside a `declare` declaration: bodies and initializers may be missing.
+    ambient: bool,
+    /// The `in` operator is excluded (the head of a `for` statement).
+    no_in: bool,
+    /// Whether the next arrow function may carry a return type annotation; cleared
+    /// for the consequent of `?:` (`a ? (b) : c => d`).
+    allow_arrow_return_type: bool,
+    /// The labels enclosing the current statement within the current function.
+    labels: Vec<Label>,
+    /// Shorthand properties with initializers (`{ a = 1 }`), valid only once the
+    /// enclosing literal turns out to be an assignment pattern.
+    cover_init: Vec<Span>,
+    /// Token indices of identifiers read in value positions, in source order; an
+    /// `import A = N.B` alias no value position names is erased like `tsc` does.
+    value_refs: Vec<usize>,
+    /// `span.start` of the `const` declarations lowered from non-exported
+    /// `import A = N.B;` aliases.
+    import_aliases: Vec<u32>,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>, mode: Mode) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            mode,
+            in_async: mode == Mode::Module,
+            in_generator: false,
+            in_function: false,
+            in_loop: false,
+            in_switch: false,
+            in_class: false,
+            in_namespace: false,
+            ambient: false,
+            no_in: false,
+            allow_arrow_return_type: true,
+            labels: Vec::new(),
+            cover_init: Vec::new(),
+            value_refs: Vec::new(),
+            import_aliases: Vec::new(),
+        }
+    }
+
+    fn parse_program_body(&mut self) -> PResult<Vec<Stmt>> {
+        let mut body = Vec::new();
+        while !self.at(&TokenKind::Eof) {
+            if let Some(stmt) = self.parse_stmt_list_item()? {
+                body.push(stmt);
+            }
+        }
+        self.check_cover_init(0)?;
+        self.elide_unused_import_aliases(&mut body, 0);
+        Ok(body)
+    }
+
+    // ── Token access ────────────────────────────────────────────────────────
+
+    /// The token `n` places ahead (the final `Eof` past the end).
+    fn nth(&self, n: usize) -> &Token {
+        &self.tokens[(self.pos + n).min(self.tokens.len() - 1)]
+    }
+
+    /// The current token.
+    fn current(&self) -> &Token {
+        self.nth(0)
+    }
+
+    /// The current token's kind.
+    fn peek(&self) -> &TokenKind {
+        &self.current().kind
+    }
+
+    /// The kind of the token `n` places ahead.
+    fn peek_nth(&self, n: usize) -> &TokenKind {
+        &self.nth(n).kind
+    }
+
+    /// The current token's span.
+    fn span(&self) -> Span {
+        self.current().span
+    }
+
+    /// Whether a line break precedes the current token.
+    fn newline_before(&self) -> bool {
+        self.current().has_newline_before
+    }
+
+    /// Whether a line break precedes the token `n` places ahead.
+    fn nth_newline(&self, n: usize) -> bool {
+        self.nth(n).has_newline_before
+    }
+
+    /// Moves to the next token (never past `Eof`).
+    const fn advance(&mut self) {
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+    }
+
+    fn advance_by(&mut self, count: usize) {
+        for _ in 0..count {
+            self.advance();
+        }
+    }
+
+    fn at(&self, kind: &TokenKind) -> bool {
+        self.peek() == kind
+    }
+
+    fn eat(&mut self, kind: &TokenKind) -> bool {
+        let found = self.at(kind);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn expect(&mut self, kind: &TokenKind) -> PResult<Span> {
+        if self.at(kind) {
+            let span = self.span();
+            self.advance();
+            Ok(span)
+        } else {
+            Err(self.error_here(format!("expected {kind}, found {}", self.peek())))
+        }
+    }
+
+    /// Whether the current token is the identifier `name`.
+    fn at_ident(&self, name: &str) -> bool {
+        self.peek().is_ident_named(name)
+    }
+
+    fn eat_ident(&mut self, name: &str) -> bool {
+        let found = self.at_ident(name);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn expect_ident(&mut self, name: &str) -> PResult<()> {
+        if self.eat_ident(name) {
+            Ok(())
+        } else {
+            Err(self.error_here(format!("expected `{name}`, found {}", self.peek())))
+        }
+    }
+
+    /// The span from `start` to the end of the last consumed token.
+    fn finish(&self, start: Span) -> Span {
+        match self.pos.checked_sub(1).map(|index| self.tokens[index].span) {
+            Some(last) if last.end >= start.start => start.to(last),
+            _ => start,
+        }
+    }
+
+    /// The compound `>` operator starting at the current token (see
+    /// [`token::glue_greater`]).
+    fn glue_greater(&self) -> Option<(TokenKind, usize)> {
+        token::glue_greater(&self.tokens[self.pos..])
+    }
+
+    // ── Errors ──────────────────────────────────────────────────────────────
+
+    fn error_here(&self, message: impl Into<Box<str>>) -> CompileError {
+        CompileError::at(message, self.span())
+    }
+
+    fn unexpected(&self) -> CompileError {
+        self.error_here(format!("unexpected {}", self.peek()))
+    }
+
+    /// Consumes a statement-terminating `;`, or accepts its automatic insertion.
+    fn expect_semi(&mut self) -> PResult<()> {
+        if self.eat(&TokenKind::Semi)
+            || matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
+            || self.newline_before()
+        {
+            Ok(())
+        } else {
+            Err(self.error_here(format!("expected `;`, found {}", self.peek())))
+        }
+    }
+
+    // ── Speculation & context ───────────────────────────────────────────────
+
+    const fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            pos: self.pos,
+            cover_init: self.cover_init.len(),
+            value_refs: self.value_refs.len(),
+        }
+    }
+
+    fn rewind(&mut self, checkpoint: Checkpoint) {
+        self.pos = checkpoint.pos;
+        self.cover_init.truncate(checkpoint.cover_init);
+        self.value_refs.truncate(checkpoint.value_refs);
+    }
+
+    const fn context(&self) -> Context {
+        Context {
+            in_async: self.in_async,
+            in_generator: self.in_generator,
+            in_function: self.in_function,
+            in_loop: self.in_loop,
+            in_switch: self.in_switch,
+            in_class: self.in_class,
+            in_namespace: self.in_namespace,
+            no_in: self.no_in,
+        }
+    }
+
+    const fn set_context(&mut self, context: Context) {
+        self.in_async = context.in_async;
+        self.in_generator = context.in_generator;
+        self.in_function = context.in_function;
+        self.in_loop = context.in_loop;
+        self.in_switch = context.in_switch;
+        self.in_class = context.in_class;
+        self.in_namespace = context.in_namespace;
+        self.no_in = context.no_in;
+    }
+
+    /// The context of a function body (or parameter list).
+    const fn function_context(&self, is_async: bool, is_generator: bool) -> Context {
+        Context {
+            in_async: is_async,
+            in_generator: is_generator,
+            in_function: true,
+            in_loop: false,
+            in_switch: false,
+            in_class: self.in_class,
+            in_namespace: false,
+            no_in: false,
+        }
+    }
+
+    /// Runs `f` in `context` with no enclosing labels, restoring the current
+    /// context and labels afterwards whether or not `f` succeeds.
+    fn with_context<T>(
+        &mut self,
+        context: Context,
+        f: impl FnOnce(&mut Self) -> PResult<T>,
+    ) -> PResult<T> {
+        let saved = self.context();
+        let labels = std::mem::take(&mut self.labels);
+        self.set_context(context);
+        let result = f(self);
+        self.set_context(saved);
+        self.labels = labels;
+        result
+    }
+
+    /// Runs `f` with the `in` operator allowed (`allowed == true`) or excluded.
+    fn with_in<T>(&mut self, allowed: bool, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        let saved = std::mem::replace(&mut self.no_in, !allowed);
+        let result = f(self);
+        self.no_in = saved;
+        result
+    }
+
+    // ── Names ───────────────────────────────────────────────────────────────
+
+    /// Whether `kind` can be a binding identifier here.
+    fn is_binding_ident(&self, kind: &TokenKind) -> bool {
+        match kind {
+            TokenKind::Ident(_) => true,
+            TokenKind::Await => !self.in_async && self.mode == Mode::Script,
+            _ => false,
+        }
+    }
+
+    /// Consumes a binding identifier.
+    fn binding_ident(&mut self) -> PResult<(Box<str>, Span)> {
+        let span = self.span();
+        let name: Box<str> = match self.peek() {
+            TokenKind::Ident(name) => name.clone(),
+            TokenKind::Await if !self.in_async && self.mode == Mode::Script => "await".into(),
+            TokenKind::Await | TokenKind::Yield => {
+                return Err(self.error_here(format!(
+                    "{} cannot be used as an identifier here",
+                    self.peek()
+                )));
+            }
+            kind if kind.keyword_str().is_some() => {
+                return Err(self.error_here(format!(
+                    "reserved word {kind} cannot be used as an identifier"
+                )));
+            }
+            _ => return Err(self.error_here(format!("expected identifier, found {}", self.peek()))),
+        };
+        self.advance();
+        Ok((name, span))
+    }
+
+    /// Consumes an `IdentifierName` (identifiers and reserved words alike).
+    fn identifier_name(&mut self) -> PResult<(Box<str>, Span)> {
+        let span = self.span();
+        let Some(name) = self.peek().identifier_name() else {
+            return Err(self.error_here(format!("expected identifier, found {}", self.peek())));
+        };
+        let name: Box<str> = name.into();
+        self.advance();
+        Ok((name, span))
+    }
+
+    /// Consumes a string literal used as a name (module specifier, export name,
+    /// enum member): it must be valid UTF-8.
+    fn string_name(&mut self) -> PResult<(Box<str>, Span)> {
+        let span = self.span();
+        let TokenKind::Str(value) = self.peek() else {
+            return Err(self.error_here(format!("expected string literal, found {}", self.peek())));
+        };
+        let Some(text) = value.as_py_str().as_str() else {
+            return Err(self.error_here("a string used as a name must not contain lone surrogates"));
+        };
+        let text: Box<str> = text.into();
+        self.advance();
+        Ok((text, span))
+    }
+
+    /// Consumes a module export name: an `IdentifierName` or a string literal.
+    fn module_export_name(&mut self) -> PResult<(Box<str>, Span, bool)> {
+        if matches!(self.peek(), TokenKind::Str(_)) {
+            let (name, span) = self.string_name()?;
+            Ok((name, span, true))
+        } else {
+            let (name, span) = self.identifier_name()?;
+            Ok((name, span, false))
+        }
+    }
+}
+
+/// The scan for the token closing the bracket at `tokens[open]`: returns the index
+/// just past it, or `None` when unbalanced.
+fn skip_balanced(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        match token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            TokenKind::Eof => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    use crate::Mode;
+    use crate::ast::*;
+
+    fn body(source: &str) -> Vec<Stmt> {
+        parse(source, Mode::Module)
+            .unwrap_or_else(|err| panic!("{source:?}: {err}"))
+            .body
+    }
+
+    fn expr(source: &str) -> Expr {
+        match body(source).into_iter().next() {
+            Some(Stmt::Expr(expr, _)) => expr,
+            other => panic!("{source:?}: expected an expression statement, got {other:?}"),
+        }
+    }
+
+    fn fails(source: &str) {
+        assert!(
+            parse(source, Mode::Module).is_err(),
+            "{source:?} should be rejected"
+        );
+    }
+
+    fn name(expr: &Expr) -> &str {
+        match expr {
+            Expr::Ident(name, _) => name,
+            other => panic!("expected an identifier, got {other:?}"),
+        }
+    }
+
+    fn var_init(stmt: &Stmt) -> &Expr {
+        match stmt {
+            Stmt::VarDecl { decls, .. } => decls[0].init.as_ref().expect("initializer"),
+            other => panic!("expected a declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn less_than_versus_type_arguments() {
+        let Expr::Logical {
+            op: LogicalOp::And,
+            left,
+            right,
+            ..
+        } = expr("a < b && c > d;")
+        else {
+            panic!("expected `&&`");
+        };
+        assert!(matches!(*left, Expr::Binary { op: BinaryOp::Lt, .. }));
+        assert!(matches!(*right, Expr::Binary { op: BinaryOp::Gt, .. }));
+
+        let Expr::Call { callee, args, .. } = expr("f<number>(1);") else {
+            panic!("expected a call");
+        };
+        assert_eq!(name(&callee), "f");
+        assert_eq!(args.len(), 1);
+
+        let Expr::Binary {
+            op: BinaryOp::Gt,
+            left,
+            ..
+        } = expr("a < b > c;")
+        else {
+            panic!("expected `>`");
+        };
+        assert!(matches!(*left, Expr::Binary { op: BinaryOp::Lt, .. }));
+        assert!(matches!(expr("a < b >= c;"), Expr::Binary { op: BinaryOp::Ge, .. }));
+        assert!(matches!(expr("a < (b > c);"), Expr::Binary { op: BinaryOp::Lt, .. }));
+
+        // Instantiation expressions erase their type arguments.
+        assert_eq!(name(var_init(&body("const f = id<string>;")[0])), "id");
+        assert!(matches!(
+            expr("new Map<string, Array<number>>();"),
+            Expr::New { .. }
+        ));
+        assert!(matches!(
+            expr("new Array<number>().length;"),
+            Expr::Member { .. }
+        ));
+        assert!(matches!(
+            expr("tag<number>`x${1}`;"),
+            Expr::Template { tag: Some(_), .. }
+        ));
+    }
+
+    #[test]
+    fn generic_arrows_and_type_assertions() {
+        assert!(matches!(expr("<T,>(x: T) => x;"), Expr::Arrow { .. }));
+        assert!(matches!(
+            expr("<T extends object = {}>(x: T): T => x;"),
+            Expr::Arrow { .. }
+        ));
+        assert!(matches!(
+            expr("async <const T extends readonly unknown[]>(x: T): Promise<T> => x;"),
+            Expr::Arrow { is_async: true, .. }
+        ));
+        assert_eq!(name(&expr("<number><unknown>x;")), "x");
+        let Expr::Arrow { params, .. } = expr("(a, b = 1, ...c: number[]): void => {};") else {
+            panic!("expected an arrow");
+        };
+        assert_eq!(params.len(), 3);
+        assert!(params[2].is_rest);
+        // `async(x)` without `=>` is a call of `async`.
+        assert!(matches!(expr("async(x);"), Expr::Call { .. }));
+    }
+
+    #[test]
+    fn greater_than_operators_are_glued() {
+        assert!(matches!(expr("a >> b;"), Expr::Binary { op: BinaryOp::Shr, .. }));
+        assert!(matches!(expr("a >>> b;"), Expr::Binary { op: BinaryOp::UShr, .. }));
+        assert!(matches!(expr("a >= b;"), Expr::Binary { op: BinaryOp::Ge, .. }));
+        assert!(matches!(expr("a >>= b;"), Expr::Assign { op: AssignOp::Shr, .. }));
+        assert!(matches!(expr("a >>>= b;"), Expr::Assign { op: AssignOp::UShr, .. }));
+        fails("a > > b;");
+        let stmts = body("let x: Array<Array<number>> = [];");
+        assert!(matches!(var_init(&stmts[0]), Expr::Array(..)));
+    }
+
+    #[test]
+    fn precedence_and_associativity() {
+        let Expr::Binary {
+            op: BinaryOp::Add,
+            right,
+            ..
+        } = expr("1 + 2 * 3 ** 2 ** 2;")
+        else {
+            panic!("expected `+`");
+        };
+        let Expr::Binary {
+            op: BinaryOp::Mul,
+            right,
+            ..
+        } = *right
+        else {
+            panic!("expected `*`");
+        };
+        let Expr::Binary {
+            op: BinaryOp::Pow,
+            right,
+            ..
+        } = *right
+        else {
+            panic!("expected `**`");
+        };
+        assert!(matches!(*right, Expr::Binary { op: BinaryOp::Pow, .. }));
+        assert!(matches!(
+            expr("a = b ??= c;"),
+            Expr::Assign { op: AssignOp::Assign, .. }
+        ));
+        assert!(matches!(expr("a ? b : c ? d : e;"), Expr::Conditional { .. }));
+        fails("a ?? b || c;");
+        fails("a || b ?? c;");
+        assert!(matches!(
+            expr("(a ?? b) || c;"),
+            Expr::Logical { op: LogicalOp::Or, .. }
+        ));
+        fails("-a ** b;");
+        assert!(matches!(expr("(-a) ** b;"), Expr::Binary { op: BinaryOp::Pow, .. }));
+        assert!(matches!(expr("x in y;"), Expr::Binary { op: BinaryOp::In, .. }));
+        assert!(matches!(expr("(a, b);"), Expr::Sequence(..)));
+    }
+
+    #[test]
+    fn typescript_expression_forms_are_erased() {
+        assert!(matches!(
+            expr("(x as number) = 2;"),
+            Expr::Assign { left: AssignTarget::Ident(..), .. }
+        ));
+        assert!(matches!(
+            expr("x! += 1;"),
+            Expr::Assign { op: AssignOp::Add, left: AssignTarget::Ident(..), .. }
+        ));
+        assert!(matches!(expr("(<number>x)++;"), Expr::Update { prefix: false, .. }));
+        assert!(matches!(expr("o.p!.q;"), Expr::Member { .. }));
+        assert!(matches!(expr("[1, 2] as const;"), Expr::Array(..)));
+        assert!(matches!(expr("({ port: 80 }) satisfies { port: number };"), Expr::Object(..)));
+        assert!(matches!(expr("a as number < b;"), Expr::Binary { op: BinaryOp::Lt, .. }));
+        let Expr::Binary {
+            op: BinaryOp::Pow,
+            left,
+            right,
+            ..
+        } = expr("b as number ** 3 ** 2;")
+        else {
+            panic!("expected `**`");
+        };
+        assert_eq!(name(&left), "b");
+        assert!(matches!(*right, Expr::Binary { op: BinaryOp::Pow, .. }));
+        assert!(matches!(
+            expr("1 + b satisfies number ** 2 - 1;"),
+            Expr::Binary { op: BinaryOp::Sub, .. }
+        ));
+        assert!(matches!(expr("undefined;"), Expr::Undefined(_)));
+        // `!` after a line break is a new statement.
+        let stmts = body("var n = a\n!b;");
+        assert_eq!(stmts.len(), 2);
+        assert!(matches!(&stmts[1], Stmt::Expr(Expr::Unary { op: UnaryOp::Not, .. }, _)));
+    }
+
+    #[test]
+    fn arrows_in_conditionals() {
+        let Expr::Conditional {
+            consequent,
+            alternate,
+            ..
+        } = expr("t ? (y) : z => z;")
+        else {
+            panic!("expected `?:`");
+        };
+        assert_eq!(name(&consequent), "y");
+        assert!(matches!(*alternate, Expr::Arrow { .. }));
+        let Expr::Conditional { consequent, .. } = expr("t ? (n: number): number => n * 2 : null;") else {
+            panic!("expected `?:`");
+        };
+        assert!(matches!(*consequent, Expr::Arrow { .. }));
+        let Expr::Conditional {
+            consequent,
+            alternate,
+            ..
+        } = expr("t ? (n): string => 'r' + n : (n) => n;")
+        else {
+            panic!("expected `?:`");
+        };
+        assert!(matches!(*consequent, Expr::Arrow { .. }));
+        assert!(matches!(*alternate, Expr::Arrow { .. }));
+        let Expr::Conditional { consequent, .. } = expr("t ? (a) : (b);") else {
+            panic!("expected `?:`");
+        };
+        assert_eq!(name(&consequent), "a");
+    }
+
+    #[test]
+    fn optional_chains() {
+        let Expr::OptionalChain(inner, _) = expr("a?.b.c(1)?.[0];") else {
+            panic!("expected an optional chain");
+        };
+        let Expr::Member {
+            object,
+            optional: true,
+            prop: MemberProp::Computed(_),
+            ..
+        } = *inner
+        else {
+            panic!("expected `?.[0]`");
+        };
+        let Expr::Call {
+            callee,
+            optional: false,
+            ..
+        } = *object
+        else {
+            panic!("expected a call");
+        };
+        let Expr::Member {
+            object,
+            optional: false,
+            ..
+        } = *callee
+        else {
+            panic!("expected `.c`");
+        };
+        assert!(matches!(*object, Expr::Member { optional: true, .. }));
+
+        let Expr::Member { object, .. } = expr("(a?.b).c;") else {
+            panic!("expected a member");
+        };
+        assert!(matches!(*object, Expr::OptionalChain(..)));
+        assert!(matches!(expr("f?.(x);"), Expr::OptionalChain(..)));
+        fails("a?.b = 1;");
+        fails("a?.b`t`;");
+        fails("new a?.b();");
+    }
+
+    #[test]
+    fn destructuring() {
+        let Expr::Assign {
+            left: AssignTarget::Pattern(Pattern::Array { elems, .. }),
+            ..
+        } = expr("[a, b] = [b, a];")
+        else {
+            panic!("expected an array pattern");
+        };
+        assert_eq!(elems.len(), 2);
+        let Expr::Assign {
+            left: AssignTarget::Pattern(Pattern::Object { props, rest, .. }),
+            ..
+        } = expr("({a, b: c = 1, ...rest} = obj);")
+        else {
+            panic!("expected an object pattern");
+        };
+        assert_eq!(props.len(), 2);
+        assert!(props[1].default.is_some());
+        assert!(rest.is_some());
+        assert!(matches!(expr("[{ a = 1 }, x.y] = [{}, 2];"), Expr::Assign { .. }));
+        fails("({a = 1});");
+        fails("x = {a = 1};");
+        fails("f({a = 1});");
+        fails("[...a, b] = c;");
+        fails("a + b = c;");
+
+        let stmts = body("let { p, q = 2, ...r } = o, [s, , ...t] = u;");
+        let Stmt::VarDecl { decls, .. } = &stmts[0] else {
+            panic!("expected a declaration");
+        };
+        assert!(matches!(&decls[0].pat, Pattern::Object { props, rest: Some(_), .. } if props.len() == 2));
+        assert!(matches!(&decls[1].pat, Pattern::Array { elems, .. } if elems.len() == 3));
+        fails("let [a];");
+        fails("const b;");
+    }
+
+    #[test]
+    fn asi_and_restricted_productions() {
+        let stmts = body("let a = 1\nlet b = 2\na\n++b\nfunction f() { return\n1 }");
+        assert_eq!(stmts.len(), 5);
+        let Stmt::FuncDecl(func) = &stmts[4] else {
+            panic!("expected a function");
+        };
+        assert!(matches!(func.body[0], Stmt::Return(None, _)));
+        fails("throw\nx;");
+        fails("let a = 1 let b = 2");
+        fails("x\n=> y;");
+        fails("a\n?.b;\n++");
+    }
+
+    #[test]
+    fn contextual_keywords_stay_identifiers() {
+        let stmts = body(
+            "var type = 1, declare = 2, abstract = 3, namespace = 4, module = 5;
+            type
+            Foo = 1;
+            declare
+            const fromDeclare = 2;
+            namespace
+            Bar = 3;
+            abstract
+            class AfterAbstract {}
+            let k = type as
+                number;
+            type: for (;;) { break type; }
+            declare: { r.push(1); }
+            var o = { async: 1, get: 2, set: 3, static: 4, type: 5, of: 6 };",
+        );
+        assert_eq!(stmts.len(), 13);
+        assert!(matches!(&stmts[1], Stmt::Expr(Expr::Ident(name, _), _) if &**name == "type"));
+        assert!(matches!(&stmts[8], Stmt::ClassDecl(_)));
+        assert!(matches!(&stmts[10], Stmt::Labeled { .. }));
+        assert!(matches!(&stmts[11], Stmt::Labeled { .. }));
+    }
+
+    #[test]
+    fn type_declarations_are_erased() {
+        let source = r#"
+            interface I<T> extends J { a?: T; readonly b: number; [k: string]: unknown; m?(): void; new (x: number): I<T>; <U>(u: U): U }
+            type A<in out T, const U = T> = T | U;
+            type M<T> = { +readonly [K in keyof T as `get${Capitalize<string & K>}`]+?: () => T[K] };
+            type C<T> = T extends (infer U extends string)[] ? U : T extends Promise<infer V> ? V : never;
+            declare var v: number;
+            declare let l1: string, l2: number;
+            declare const c: number;
+            declare function f(x: number): void;
+            declare class D<T> extends Object implements I<T> { m(): void; }
+            declare enum E { A }
+            declare const enum F { A }
+            declare namespace N { const x: number; }
+            declare module DeclaredModule { }
+            declare module 'm' { export function g(): void; export default g; }
+            declare global { interface G {} }
+            namespace Types { export interface I {} export type T = number; namespace Deep { export type U = string; } }
+            function over(x: string): string;
+            export type { I };
+            export type * from './t';
+            export interface Exported {}
+            export declare const dc: number;
+            import type { X } from './x';
+            import { type Y } from './y';
+            import type Z from './z';
+            export as namespace UMD;
+        "#;
+        assert_eq!(body(source), Vec::new());
+        fails("declare function f() {}");
+    }
+
+    #[test]
+    fn type_grammar() {
+        let source = r#"
+            type Prim = any | unknown | never | void | null | undefined | object | number | bigint | string | boolean | symbol;
+            type Lit = 1 | -1 | 1n | -2n | "s" | `t` | true | false;
+            type Tpl<T extends string> = `a${T}b${Uppercase<T>}c`;
+            type Fn = (a: number, b?: string, ...c: number[]) => void;
+            type GenFn = <T>(x: T) => T;
+            type Ctor = new <T>(x: T) => object;
+            type AbsCtor = abstract new () => object;
+            type Obj = { a: number; b?: string; readonly c: boolean; -readonly [K in "d"]-?: number };
+            type Indexed = Obj["a"] | Obj[keyof Obj] | string[][number];
+            type Tuple = [first: number, second?: string, ...rest: boolean[]] | readonly [number, string];
+            type Q = typeof globalThis.Math.PI | keyof typeof Math;
+            type Imp = typeof import("./assert.js") | import("./assert.js").Foo<number>;
+            type Pred = (x: unknown) => x is string;
+            type Asserts = (x: unknown) => asserts x is string;
+            type ThisPred = { isFoo(): this is Obj };
+            type Nested = Array<Array<Map<string, Set<number>>>>;
+            type Unique = { readonly k: unique symbol };
+            type Parens = (string | number)[] | (() => void) | ((x: number) => string)[];
+            type Leading = | "a" | "b";
+            type LeadingAnd = & { a: 1 } & { b: 2 };
+            type Accessors = { get x(): number; set x(v: number) };
+            let d: [x: number, y?: string, ...rest: boolean[]] = [1];
+            let ctor: abstract new (...args: unknown[]) => object;
+            let sym: unique symbol;
+            let b!: string;
+            let n: number = 1;
+        "#;
+        let stmts = body(source);
+        assert_eq!(stmts.len(), 5);
+        let Stmt::VarDecl { decls, .. } = &stmts[4] else {
+            panic!("expected a declaration");
+        };
+        assert_eq!(decls[0].type_hint, TypeHint::Number);
+        fails("let x: = 1;");
+        fails("function f(x: number: string) {}");
+    }
+
+    #[test]
+    fn functions_and_parameters() {
+        let stmts = body(
+            "function withThis(this: { k: number }, n: number): number { return this.k + n; }
+            function isString(x: unknown): x is string { return typeof x === 'string'; }
+            function assertNum(x: unknown): asserts x is number {}
+            function assertThis(this: object): asserts this {}
+            function defaults({ p, q }: { p: number; q?: number } = { p: 1 }, [r]: [number] = [2]): number { return p + r; }
+            async function* gen() { yield* other(); await x; }",
+        );
+        assert_eq!(stmts.len(), 6);
+        let Stmt::FuncDecl(with_this) = &stmts[0] else {
+            panic!("expected a function");
+        };
+        assert_eq!(with_this.params.len(), 1);
+        assert_eq!(with_this.params[0].type_hint, TypeHint::Number);
+        let Stmt::FuncDecl(generator) = &stmts[5] else {
+            panic!("expected a function");
+        };
+        assert!(generator.is_async && generator.is_generator);
+        fails("function f() { yield 1; }");
+        fails("function f() { await 1; }");
+        fails("return 1;");
+    }
+
+    #[test]
+    fn classes() {
+        let stmts = body(
+            "abstract class Shape {
+                abstract area(): number;
+                abstract readonly kind: string;
+                toString(): string { return this.kind + this.area(); }
+            }
+            class Square extends Shape implements Iterable<number> {
+                readonly kind = 'sq';
+                [key: string]: unknown;
+                declare extra: number;
+                static readonly count: number = 0;
+                private static secret?: string;
+                definite!: number;
+                #p = 1;
+                constructor(private side: number, public readonly y = 2) { super(); }
+                overload(x: string): string;
+                overload(x: unknown): unknown { return x; }
+                get area2() { return 1 }
+                set area2(v) {}
+                static { this.count; }
+                *[Symbol.iterator](): Iterator<number> { yield this.side; }
+                has(o) { return #p in o && o.#p === 1; }
+            }
+            class M { readonly = 1; declare() { return 2; } abstract?: number; static public = 3; get<T>(x: T) { return x; } set?: number; is = 4; }
+            class Pair<in out K, const V = unknown> extends Map<K, V> {}
+            const Box = class<T> { constructor(public v: T) {} };",
+        );
+        assert_eq!(stmts.len(), 5);
+        let Stmt::ClassDecl(shape) = &stmts[0] else {
+            panic!("expected a class");
+        };
+        assert_eq!(shape.members.len(), 1);
+        let Stmt::ClassDecl(square) = &stmts[1] else {
+            panic!("expected a class");
+        };
+        assert_eq!(square.members.len(), 12);
+        assert!(square.super_class.is_some());
+        let constructor = square
+            .members
+            .iter()
+            .find_map(|member| match member {
+                ClassMember::Constructor { params, .. } => Some(params),
+                _ => None,
+            })
+            .expect("constructor");
+        assert_eq!(constructor[0].prop_assign.as_deref(), Some("side"));
+        assert_eq!(constructor[1].prop_assign.as_deref(), Some("y"));
+        assert!(square
+            .members
+            .iter()
+            .any(|member| matches!(member, ClassMember::Field { key: PropKey::Private(name), .. } if &**name == "p")));
+        let Stmt::ClassDecl(modifiers) = &stmts[2] else {
+            panic!("expected a class");
+        };
+        assert_eq!(modifiers.members.len(), 7);
+        assert!(matches!(
+            &modifiers.members[3],
+            ClassMember::Field { key: PropKey::Ident(name), is_static: true, .. } if &**name == "public"
+        ));
+        fails("class C { m(@dec x) {} }");
+        fails("@dec class C {}");
+        fails("class C { constructor() {} constructor() {} }");
+        fails("function f() { return this.#x; }");
+    }
+
+    #[test]
+    fn enums_and_namespaces() {
+        let stmts = body(
+            "enum E { A, B = 5, 'c' = 1, D = B + 1, }
+            const enum F { X }
+            namespace A.B.C { export const v = 1; }
+            namespace Outer {
+                const secret = 10;
+                export namespace Inner { export const w = secret + 1; }
+                export import Alias = Inner.w;
+                export function f() {}
+            }
+            import Alias = Outer.Inner;
+            import TypeAlias = Types.T;
+            use(Alias);",
+        );
+        assert_eq!(stmts.len(), 6);
+        assert!(matches!(&stmts[0], Stmt::EnumDecl { members, is_const: false, .. } if members.len() == 4));
+        assert!(matches!(&stmts[1], Stmt::EnumDecl { is_const: true, .. }));
+        let Stmt::NamespaceDecl { name, body, .. } = &stmts[2] else {
+            panic!("expected a namespace");
+        };
+        assert_eq!(&**name, "A");
+        let [Stmt::Export(ExportDecl::Named { decl: Some(inner), .. }, _)] = body.as_slice() else {
+            panic!("expected `export namespace B`");
+        };
+        assert!(matches!(&**inner, Stmt::NamespaceDecl { name, .. } if &**name == "B"));
+        let Stmt::NamespaceDecl { body, .. } = &stmts[3] else {
+            panic!("expected a namespace");
+        };
+        assert_eq!(body.len(), 4);
+        assert!(matches!(
+            &body[2],
+            Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _)
+                if matches!(&**decl, Stmt::VarDecl { kind: VarKind::Const, .. })
+        ));
+        // `TypeAlias` is never read, so it is erased like a type.
+        assert!(matches!(&stmts[4], Stmt::VarDecl { kind: VarKind::Const, .. }));
+        assert!(matches!(&stmts[5], Stmt::Expr(..)));
+        fails("namespace N { return; }");
+        fails("namespace N { export default 1; }");
+    }
+
+    #[test]
+    fn modules() {
+        let stmts = body(
+            r#"import { type A, b } from "m";
+            import { type C } from "m2";
+            import "./side";
+            import d, * as ns from "x";
+            import def, { e as f, "str" as g, default as h } from "y" with { type: "json" };
+            import type T from "t";
+            import req = require("r");
+            export { b as default, d };
+            export * from "y";
+            export * as z from "z";
+            export default function () {}
+            export const q = 1;
+            export async function af() {}
+            export abstract class K {}
+            export enum En { A }
+            export type U = 1;"#,
+        );
+        assert_eq!(stmts.len(), 13);
+        assert!(matches!(&stmts[0], Stmt::Import(ImportDecl { specifiers, .. }) if specifiers.len() == 1));
+        assert!(matches!(&stmts[1], Stmt::Import(ImportDecl { specifiers, source, .. }) if specifiers.is_empty() && &**source == "./side"));
+        assert!(matches!(&stmts[2], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(specifiers.as_slice(), [ImportSpecifier::Default(_), ImportSpecifier::Namespace(_)])));
+        assert!(matches!(&stmts[3], Stmt::Import(ImportDecl { specifiers, .. }) if specifiers.len() == 4));
+        assert!(matches!(&stmts[4], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(specifiers.as_slice(), [ImportSpecifier::Namespace(_)])));
+        assert!(matches!(&stmts[5], Stmt::Export(ExportDecl::Named { specifiers, source: None, decl: None }, _) if specifiers.len() == 2));
+        assert!(matches!(&stmts[6], Stmt::Export(ExportDecl::All { alias: None, .. }, _)));
+        assert!(matches!(&stmts[7], Stmt::Export(ExportDecl::All { alias: Some(_), .. }, _)));
+        assert!(matches!(&stmts[8], Stmt::Export(ExportDecl::DefaultFunc(FuncExpr { name: None, .. }), _)));
+        assert!(matches!(&stmts[9], Stmt::Export(ExportDecl::Named { decl: Some(_), .. }, _)));
+        assert!(parse("import x from 'y';", Mode::Script).is_err());
+        assert!(parse("export const a = 1;", Mode::Script).is_err());
+        assert!(parse("import.meta;", Mode::Script).is_err());
+        assert!(parse("await x;", Mode::Module).is_ok());
+        assert!(parse("import('x');", Mode::Script).is_ok());
+        fails(r#"import x from "\uD800";"#);
+        fails(r#"export { "s" };"#);
+    }
+
+    #[test]
+    fn statements() {
+        let stmts = body(
+            "for (const [k, v] of m) {}
+            for (x in o) {}
+            for (let i: number = 0; i < 3; i++) sum += i;
+            for await (const x of xs) {}
+            for ([a, b] of pairs) {}
+            outer: for (;;) { inner: for (;;) { continue outer; } }
+            switch (x) { case 1: break; default: }
+            try {} catch {}
+            try {} catch (e: unknown) {} finally {}
+            do x++; while (x < 3) y();
+            if (a) b(); else c();
+            while (true) break;
+            lbl: { break lbl; }
+            debugger;
+            ;",
+        );
+        assert_eq!(stmts.len(), 16);
+        assert!(matches!(&stmts[0], Stmt::ForOf { left: ForEachLeft::VarDecl { kind: VarKind::Const, .. }, .. }));
+        assert!(matches!(&stmts[1], Stmt::ForIn { left: ForEachLeft::Pattern(Pattern::Ident(..)), .. }));
+        assert!(matches!(&stmts[2], Stmt::For { init: Some(ForInit::VarDecl { .. }), .. }));
+        assert!(matches!(&stmts[3], Stmt::ForOf { is_await: true, .. }));
+        assert!(matches!(&stmts[4], Stmt::ForOf { left: ForEachLeft::Pattern(Pattern::Array { .. }), .. }));
+        fails("continue;");
+        fails("break;");
+        fails("foo: { continue foo; }");
+        fails("for (var x = 0 in o) {}");
+        fails("for (let a, b of c) {}");
+        fails("with (o) {}");
+        fails("switch (x) { default: default: }");
+        fails("try {}");
+        fails("if (x) let y = 1;");
+        fails("delete x;");
+    }
+
+    #[test]
+    fn templates() {
+        let Expr::Template { quasis, exprs, tag: None, .. } = expr("`a${b}c${`d${e}`}`;") else {
+            panic!("expected a template");
+        };
+        assert_eq!(quasis.len(), 3);
+        assert_eq!(exprs.len(), 2);
+        assert!(matches!(&exprs[1], Expr::Template { .. }));
+        fails("`\\unicode`;");
+        let Expr::Template { quasis, tag: Some(_), .. } = expr("tag`\\unicode`;") else {
+            panic!("expected a tagged template");
+        };
+        assert!(quasis[0].cooked.is_none());
+    }
+
+    #[test]
+    fn object_literals() {
+        let Expr::Object(props, _) = expr(
+            "({ a, b: 1, [c]: 2, 'd-e': 3, 4: 5, 10n: 6, m() {}, get g() { return 1; }, set s(v) {}, async *ag() {}, m2<T>(x: T): T { return x; }, ...rest });",
+        ) else {
+            panic!("expected an object");
+        };
+        assert_eq!(props.len(), 12);
+        assert!(matches!(&props[5], ObjectProp::KeyValue { key: PropKey::Str(key), .. } if &**key == "10"));
+        assert!(matches!(&props[9], ObjectProp::Method { is_async: true, is_generator: true, .. }));
+        fails("({ get g(x) {} });");
+        fails("({ set s() {} });");
+    }
+}

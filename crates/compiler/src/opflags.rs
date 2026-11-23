@@ -51,3 +51,93 @@ pub const IMPORT_EAGER: u32 = 2;
 pub const IMPORT_MODE_MASK: u32 = 3;
 /// Shift of the relative-import level in `IMPORT_NAME` C (`C = level << 2 | mode`).
 pub const IMPORT_LEVEL_SHIFT: u32 = 2;
+
+/// `JS_BINOP`/`JS_BINOP_K` X: `+`.
+pub const JS_OP_ADD: u32 = 0;
+/// `JS_BINOP`/`JS_BINOP_K` X: `-`.
+pub const JS_OP_SUB: u32 = 1;
+/// `JS_BINOP`/`JS_BINOP_K` X: `*`.
+pub const JS_OP_MUL: u32 = 2;
+/// `JS_BINOP`/`JS_BINOP_K` X: `/`.
+pub const JS_OP_DIV: u32 = 3;
+/// `JS_BINOP`/`JS_BINOP_K` X: `%`.
+pub const JS_OP_MOD: u32 = 4;
+/// `JS_BINOP`/`JS_BINOP_K` X: `**`.
+pub const JS_OP_POW: u32 = 5;
+/// `JS_BINOP`/`JS_BINOP_K` X: `&`.
+pub const JS_OP_BITAND: u32 = 6;
+/// `JS_BINOP`/`JS_BINOP_K` X: `|`.
+pub const JS_OP_BITOR: u32 = 7;
+/// `JS_BINOP`/`JS_BINOP_K` X: `^`.
+pub const JS_OP_BITXOR: u32 = 8;
+/// `JS_BINOP`/`JS_BINOP_K` X: `<<`.
+pub const JS_OP_SHL: u32 = 9;
+/// `JS_BINOP`/`JS_BINOP_K` X: `>>`.
+pub const JS_OP_SHR: u32 = 10;
+/// `JS_BINOP`/`JS_BINOP_K` X: `>>>`.
+pub const JS_OP_USHR: u32 = 11;
+/// `JS_BINOP`/`JS_BINOP_K` X: `===`.
+pub const JS_OP_SEQ: u32 = 12;
+/// `JS_BINOP`/`JS_BINOP_K` X: `!==`.
+pub const JS_OP_SNE: u32 = 13;
+/// `JS_BINOP`/`JS_BINOP_K` X: `==`.
+pub const JS_OP_AEQ: u32 = 14;
+/// `JS_BINOP`/`JS_BINOP_K` X: `!=`.
+pub const JS_OP_ANE: u32 = 15;
+/// `JS_BINOP`/`JS_BINOP_K` X: `<`.
+pub const JS_OP_LT: u32 = 16;
+/// `JS_BINOP`/`JS_BINOP_K` X: `<=`.
+pub const JS_OP_LE: u32 = 17;
+/// `JS_BINOP`/`JS_BINOP_K` X: `>`.
+pub const JS_OP_GT: u32 = 18;
+/// `JS_BINOP`/`JS_BINOP_K` X: `>=`.
+pub const JS_OP_GE: u32 = 19;
+/// `JS_BINOP`/`JS_BINOP_K` X: `in`.
+pub const JS_OP_IN: u32 = 20;
+/// `JS_BINOP`/`JS_BINOP_K` X: `instanceof`.
+pub const JS_OP_INSTANCEOF: u32 = 21;
+/// Largest valid `JS_BINOP`/`JS_BINOP_K` X.
+pub const JS_OP_MAX: u32 = 21;
+
+/// `JS_UNARY` C: unary `+` (`ToNumber`).
+pub const JS_UNARY_POS: u32 = 0;
+/// `JS_UNARY` C: unary `-`.
+pub const JS_UNARY_NEG: u32 = 1;
+/// `JS_UNARY` C: `~`.
+pub const JS_UNARY_BITNOT: u32 = 2;
+/// `JS_UNARY` C: `!`.
+pub const JS_UNARY_NOT: u32 = 3;
+/// `JS_UNARY` C: `ToBoolean` (`!!`).
+pub const JS_UNARY_BOOL: u32 = 4;
+/// `JS_UNARY` C: `typeof`.
+pub const JS_UNARY_TYPEOF: u32 = 5;
+/// `JS_UNARY` C: `ToString` (template literal parts).
+pub const JS_UNARY_TOSTRING: u32 = 6;
+/// Largest valid `JS_UNARY` C.
+pub const JS_UNARY_MAX: u32 = 6;
+
+/// `JS_BR_TRUTHY` B: jump when `R[A]` is falsy.
+pub const JS_BR_IF_FALSE: u32 = 0;
+/// `JS_BR_TRUTHY` B: jump when `R[A]` is truthy.
+pub const JS_BR_IF_TRUE: u32 = 1;
+
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `===`.
+pub const JS_BR_CMP_SEQ: u32 = 0;
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `!==`.
+pub const JS_BR_CMP_SNE: u32 = 1;
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `==`.
+pub const JS_BR_CMP_AEQ: u32 = 2;
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `!=`.
+pub const JS_BR_CMP_ANE: u32 = 3;
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `<`.
+pub const JS_BR_CMP_LT: u32 = 4;
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `<=`.
+pub const JS_BR_CMP_LE: u32 = 5;
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `>`.
+pub const JS_BR_CMP_GT: u32 = 6;
+/// `JS_BR_CMP` comparison id (C bits 1–3, `C = id << 1 | sense`): `>=`.
+pub const JS_BR_CMP_GE: u32 = 7;
+/// `JS_BR_CMP` C bit 0: set to jump when the comparison holds, clear to jump when it fails.
+pub const JS_BR_CMP_SENSE_BIT: u32 = 1;
+/// Largest valid `JS_BR_CMP` C.
+pub const JS_BR_CMP_MAX: u32 = 15;

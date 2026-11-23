@@ -13,7 +13,7 @@ use crate::code::{CellSource, CodeFlags, CodeUnit, IterSite, PositionEntry};
 use crate::live::live_sets;
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_EAGER, IMPORT_LAZY, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK,
-    MAKE_CELL_KEEP, SUPER_TWO_ARGS, YIELD_DELEGATED,
+    JS_BR_CMP_SENSE_BIT, JS_BR_IF_TRUE, MAKE_CELL_KEEP, SUPER_TWO_ARGS, YIELD_DELEGATED,
 };
 use repr::ConstantRepr;
 pub use repr::Text;
@@ -255,6 +255,8 @@ impl fmt::Display for CodeFlags {
             (Self::FUTURE_ANNOTATIONS, "FUTURE_ANNOTATIONS"),
             (Self::HAS_DOCSTRING, "HAS_DOCSTRING"),
             (Self::METHOD, "METHOD"),
+            (Self::JS, "JS"),
+            (Self::JS_THIS, "JS_THIS"),
         ] {
             if self.contains(flag) {
                 if !first {
@@ -515,6 +517,31 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
             };
             write!(f, "level={}|{mode}", value >> IMPORT_LEVEL_SHIFT)
         }
+        Op::JS_BINOP | Op::JS_BINOP_K => f.write_str(
+            [
+                "ADD", "SUB", "MUL", "DIV", "MOD", "POW", "BITAND", "BITOR", "BITXOR", "SHL",
+                "SHR", "USHR", "SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE", "IN",
+                "INSTANCEOF",
+            ][value as usize],
+        ),
+        Op::JS_UNARY => f.write_str(
+            ["POS", "NEG", "BITNOT", "NOT", "BOOL", "TYPEOF", "TOSTRING"][value as usize],
+        ),
+        Op::JS_BR_TRUTHY => f.write_str(if value == JS_BR_IF_TRUE {
+            "IF_TRUE"
+        } else {
+            "IF_FALSE"
+        }),
+        Op::JS_BR_CMP => write!(
+            f,
+            "{}|{}",
+            ["SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE"][(value >> 1) as usize],
+            if value & JS_BR_CMP_SENSE_BIT == 0 {
+                "IfFalse"
+            } else {
+                "IfTrue"
+            }
+        ),
         _ => unreachable!("flag formatting covers every flag-bearing opcode"),
     }
 }

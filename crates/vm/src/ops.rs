@@ -120,6 +120,7 @@ mod exceptions;
 mod globals_cached;
 mod items_cached;
 mod iter_cached;
+mod js;
 mod moves;
 mod patterns;
 mod property_cached;
@@ -175,6 +176,10 @@ pub use items_cached::{
 pub use iter_cached::{
     ITER_NEXT_GEN, ITER_NEXT_LIST, ITER_NEXT_NATIVE, ITER_NEXT_RANGE, ITER_NEXT_STR,
     ITER_NEXT_TUPLE,
+};
+pub use js::{
+    JS_BINOP, JS_BINOP_K, JS_BR_CMP, JS_BR_TRUTHY, JS_GET_ELEM, JS_GET_PROP, JS_LOAD_METHOD,
+    JS_SET_ELEM, JS_SET_PROP, JS_UNARY,
 };
 pub use moves::{CLEAR, LOAD_BOOL, LOAD_CONST, LOAD_NONE, LOAD_SMALLINT, MOVE, NOP};
 pub use patterns::{

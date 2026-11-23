@@ -1,0 +1,15 @@
+[package]
+name = "ts"
+description = "TypeScript and JavaScript parser, scope analyzer, and x2 bytecode compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+abi.workspace = true
+compiler.workspace = true
+# String literal values are `frontend::ast::PyString`, the payload of `compiler::Constant::Str`.
+frontend.workspace = true

@@ -1,0 +1,922 @@
+//! Code generation: lowers a [`Program`] and its [`ScopeTable`] to verified `CodeUnit`s.
+//!
+//! Every function-like scope becomes one code unit built with `compiler::build::Emitter`.
+//! Frame layout of a unit:
+//!
+//! ```text
+//! [slot 0]          resumable code: the generator object; class bodies: the namespace
+//! [this]            methods, constructors, static initializers, `this`-using functions
+//! [parameters]      one slot per formal parameter (a hidden one per destructured parameter)
+//! [rest]            `...rest`: `CodeFlags::VARARGS` binds the excess arguments as a list
+//! [locals]          every other binding of the function, each block-scoped one in its own
+//!                   slot; captured ones hold cells
+//! [temporaries]     the register watermark, from `nlocals` up
+//! ```
+//!
+//! Modules compile with `OPTIMIZED | JS` like functions (so the tracing and baseline JITs
+//! run top-level loops too): exported bindings live in the module namespace through
+//! `STORE_GLOBAL`/`LOAD_GLOBAL`, everything else in frame slots.
+//!
+//! Every unit starts with `ENTER`, then `MAKE_CELL` for its captured parameters (keeping
+//! their value) and function-scope locals, then `RESUME` when resumable. Block-scoped
+//! captured bindings get a fresh cell each time their block is entered, so closures
+//! created in different iterations of a loop body see different bindings.
+
+mod class;
+mod expr;
+mod stmt;
+
+use std::collections::HashMap;
+
+use abi::Op;
+use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, Scratch, SlotSet, UnitMeta};
+use compiler::opflags::{MAKE_CELL_KEEP, RESUME_START};
+use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location};
+use frontend::ast::PyStr;
+
+use crate::ast::{ClassMember, Expr, Param, Program, Span, Stmt};
+use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ScopeTable};
+use crate::{CompileError, Mode};
+
+/// Compiles `program`, read from `filename`, to its module code unit.
+pub fn compile_program(
+    program: &Program,
+    filename: &str,
+    mode: Mode,
+) -> Result<CodeUnit, CompileError> {
+    let table = scope::analyze(program, mode)?;
+    let mut cx = Cx {
+        t: &table,
+        filename,
+        units: Vec::new(),
+        scratch: Vec::new(),
+        error: None,
+        classes: Vec::new(),
+    };
+    let unit = cx.compile_unit(scope::MODULE, "<module>", Body::Module(&program.body), 1);
+    match cx.error {
+        Some(error) => Err(error),
+        None => Ok(unit),
+    }
+}
+
+/// A value in a register: a temporary to release, or a fixed slot read in place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Val {
+    /// The register.
+    pub reg: Reg,
+    /// Whether it is a temporary owned by the caller.
+    pub temp: bool,
+}
+
+impl Val {
+    const fn temp(reg: Reg) -> Self {
+        Self { reg, temp: true }
+    }
+
+    const fn slot(reg: Reg) -> Self {
+        Self { reg, temp: false }
+    }
+}
+
+/// Where a binding lives, seen from the unit being compiled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Storage {
+    /// A fast local slot.
+    Slot(Reg),
+    /// A cell (owned or from the closure).
+    Cell(CellIdx),
+    /// A module global, by the binding's name.
+    Global,
+}
+
+/// A class being compiled, as the class's units see it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClassRef<'a> {
+    /// The class's span (its key in the scope table).
+    pub span: Span,
+    /// The class name (`""` for an anonymous class without a name hint).
+    pub name: &'a str,
+    /// The `extends` expression.
+    pub super_class: Option<&'a Expr>,
+    /// The members in source order.
+    pub members: &'a [ClassMember],
+}
+
+/// What a code unit's body is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Body<'a> {
+    /// A module body.
+    Module(&'a [Stmt]),
+    /// A function with a statement body.
+    Function {
+        /// The formal parameters.
+        params: &'a [Param],
+        /// The statements.
+        body: &'a [Stmt],
+    },
+    /// An arrow function with an expression body.
+    Arrow {
+        /// The formal parameters.
+        params: &'a [Param],
+        /// The returned expression.
+        body: &'a Expr,
+    },
+    /// A class constructor (`__init__`), explicit or synthesized.
+    Ctor {
+        /// The class.
+        class: ClassRef<'a>,
+        /// The explicit constructor's parameters and body.
+        explicit: Option<(&'a [Param], &'a [Stmt])>,
+    },
+    /// A class body run by `__build_class__`.
+    ClassBody(ClassRef<'a>),
+    /// A class's static field initializers and static blocks.
+    StaticInit(ClassRef<'a>),
+    /// A namespace body.
+    Namespace(&'a [Stmt]),
+}
+
+/// What leaving a structured statement with `break`, `continue` or `return` involves.
+#[derive(Clone, Debug)]
+pub(crate) enum BlockKind<'a> {
+    /// A loop.
+    Loop {
+        /// Where `continue` goes.
+        cont: Label,
+        /// Where `break` goes.
+        brk: Label,
+        /// The labels naming the loop.
+        labels: Vec<&'a str>,
+    },
+    /// A `switch` or a labelled non-loop statement.
+    Breakable {
+        /// Where `break` goes.
+        brk: Label,
+        /// The labels naming it.
+        labels: Vec<&'a str>,
+        /// Whether an unlabelled `break` leaves it (a `switch`).
+        switch: bool,
+    },
+    /// A `try` protected by a `finally`: leaving runs the clause.
+    Finally {
+        /// The `finally` statements.
+        body: &'a [Stmt],
+        /// The `try` statement's `span.start` (the clause's scope key).
+        key: u32,
+    },
+    /// An exception handler: leaving restores the previously handled exception.
+    Handler(Reg),
+}
+
+/// One entry of a unit's block stack.
+#[derive(Clone, Debug)]
+pub(crate) struct Block<'a> {
+    /// What the block is.
+    pub kind: BlockKind<'a>,
+    /// Exception regions active outside the block.
+    pub handlers: usize,
+}
+
+/// The enum whose member initializers are being compiled: earlier members are readable
+/// unqualified.
+#[derive(Clone, Debug)]
+pub(crate) struct EnumCtx {
+    /// The enum object.
+    pub object: Reg,
+    /// The members defined so far.
+    pub members: Vec<Box<str>>,
+}
+
+/// One code unit being built.
+pub(crate) struct Unit<'a> {
+    /// Its scope.
+    pub func: FuncId,
+    /// The emitter.
+    pub emit: Emitter,
+    /// The register allocator.
+    pub regs: Registers,
+    /// The cell index of every captured binding the unit can reach.
+    pub cells: HashMap<BindingId, CellIdx>,
+    /// The structured-statement stack.
+    pub blocks: Vec<Block<'a>>,
+    /// The short-circuit labels of the enclosing optional chains, innermost last.
+    pub chains: Vec<Label>,
+    /// The enum being defined, while its initializers compile.
+    pub enum_ctx: Option<EnumCtx>,
+    /// A derived constructor's class and parameters: its fields and parameter properties
+    /// initialize right after `super(…)` returns.
+    pub ctor_class: Option<(ClassRef<'a>, &'a [Param])>,
+    /// `co_qualname`.
+    pub qualname: Box<str>,
+}
+
+/// The code generator: a stack of units being built.
+pub(crate) struct Cx<'a> {
+    /// The scope analysis.
+    pub t: &'a ScopeTable,
+    /// `co_filename`.
+    pub filename: &'a str,
+    /// The units being built, innermost last.
+    pub units: Vec<Unit<'a>>,
+    /// Emitter buffers of finished units.
+    pub scratch: Vec<Scratch>,
+    /// The first error.
+    pub error: Option<CompileError>,
+    /// The inner name bindings of the classes being compiled, innermost last (the home
+    /// objects `super` uses).
+    pub classes: Vec<BindingId>,
+}
+
+/// The source location of `span` (0-based byte-ish columns, one line).
+pub(crate) fn location(span: Span) -> Location {
+    let col = span.col.saturating_sub(1);
+    Location {
+        line: span.line,
+        end_line: span.line,
+        col,
+        end_col: col + span.end.saturating_sub(span.start).min(240),
+    }
+}
+
+/// The largest magnitude an integer constant may have to stay a small `Value::INT`.
+const SMALL_INT: i64 = (1 << 46) - 1;
+
+/// A `JavaScript` number as a constant: an exact int when it is integral, in the small-int
+/// range and not `-0`, else a float.
+pub(crate) fn number_constant(value: f64) -> Constant {
+    if value.fract() == 0.0
+        && value.abs() <= SMALL_INT as f64
+        && !(value == 0.0 && value.is_sign_negative())
+    {
+        Constant::Int(Int::Small(value as i64))
+    } else {
+        Constant::float(value)
+    }
+}
+
+/// `Number::toString()` of a finite or special `f64`, as a property key.
+pub(crate) fn number_key(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if value == 0.0 {
+        return "0".into();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("`{:e}` always has an exponent");
+    let exponent: i32 = exponent.parse().expect("`{:e}` exponents are integers");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i32;
+    let n = exponent + 1;
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let exponent = n - 1;
+        let sign = if exponent < 0 { '-' } else { '+' };
+        let mantissa = if k == 1 {
+            digits
+        } else {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        };
+        format!("{mantissa}e{sign}{}", exponent.abs())
+    };
+    format!("{sign}{body}")
+}
+
+impl<'a> Cx<'a> {
+    // ── access ─────────────────────────────────────────────────────────────────
+
+    pub(crate) fn u(&mut self) -> &mut Unit<'a> {
+        self.units.last_mut().expect("a unit is being built")
+    }
+
+    pub(crate) fn unit(&self) -> &Unit<'a> {
+        self.units.last().expect("a unit is being built")
+    }
+
+    pub(crate) fn e(&mut self) -> &mut Emitter {
+        &mut self.u().emit
+    }
+
+    pub(crate) fn regs(&mut self) -> &mut Registers {
+        &mut self.u().regs
+    }
+
+    pub(crate) fn func(&self) -> FuncId {
+        self.unit().func
+    }
+
+    pub(crate) fn kind(&self) -> FuncKind {
+        self.t.funcs[self.func()].kind
+    }
+
+    pub(crate) fn alloc(&mut self) -> Reg {
+        self.regs().alloc()
+    }
+
+    pub(crate) fn free_reg(&mut self, reg: Reg) {
+        self.regs().free(reg);
+    }
+
+    pub(crate) fn free(&mut self, val: Val) {
+        if val.temp {
+            self.regs().free(val.reg);
+        }
+    }
+
+    pub(crate) fn label(&mut self) -> Label {
+        self.e().label()
+    }
+
+    pub(crate) fn bind(&mut self, label: Label) {
+        self.e().bind(label);
+    }
+
+    pub(crate) fn jump(&mut self, label: Label) {
+        self.e().jump(label);
+    }
+
+    pub(crate) fn is_reachable(&self) -> bool {
+        self.unit().emit.is_reachable()
+    }
+
+    pub(crate) fn fail(&mut self, message: impl Into<Box<str>>, span: Span) {
+        if self.error.is_none() {
+            self.error = Some(CompileError::at(message, span));
+        }
+    }
+
+    pub(crate) fn set_loc(&mut self, span: Span) -> Location {
+        self.e().set_location(location(span))
+    }
+
+    // ── constants ───────────────────────────────────────────────────────────────
+
+    pub(crate) fn load_const(&mut self, dst: Reg, constant: Constant) {
+        let index = self.e().constant(constant);
+        self.e().ad(Op::LOAD_CONST, dst, index);
+    }
+
+    pub(crate) fn load_undefined(&mut self, dst: Reg) {
+        self.load_const(dst, Constant::Undefined);
+    }
+
+    pub(crate) fn load_str(&mut self, dst: Reg, text: &str) {
+        self.load_const(dst, Constant::str(PyStr::new(text)));
+    }
+
+    pub(crate) fn str_const(&mut self, text: &str) -> compiler::ConstIdx {
+        self.e().constant(Constant::str(PyStr::new(text)))
+    }
+
+    /// `R[dst]` = the int `value`.
+    pub(crate) fn load_int(&mut self, dst: Reg, value: i64) {
+        match i32::try_from(value) {
+            Ok(small) => {
+                self.e()
+                    .ad(Op::LOAD_SMALLINT, dst, compiler::build::Imm(small));
+            }
+            Err(_) => self.load_const(dst, number_constant(value as f64)),
+        }
+    }
+
+    /// `R[dst]` = the global `name` (module namespace, then the `JavaScript` builtins).
+    pub(crate) fn load_global(&mut self, dst: Reg, name: &str) {
+        let site = self.e().global_site(name);
+        self.e().ad(Op::LOAD_GLOBAL, dst, site);
+    }
+
+    pub(crate) fn store_global(&mut self, value: Reg, name: &str) {
+        let site = self.e().global_site(name);
+        self.e().ad(Op::STORE_GLOBAL, value, site);
+    }
+
+    /// `R[dst] = R[object].name` (`JS_GET_PROP`).
+    pub(crate) fn get_prop(&mut self, dst: Reg, object: Reg, name: &str) {
+        let site = self.e().attr_site(name);
+        self.e().abc(Op::JS_GET_PROP, dst, object, site);
+    }
+
+    /// `R[object].name = R[value]` (`JS_SET_PROP`).
+    pub(crate) fn set_prop(&mut self, value: Reg, object: Reg, name: &str) {
+        let site = self.e().attr_site(name);
+        self.e().abc(Op::JS_SET_PROP, value, object, site);
+    }
+
+    /// `R[dst] = R[object][R[key]]` (`JS_GET_ELEM`).
+    pub(crate) fn get_elem(&mut self, dst: Reg, object: Reg, key: Reg) {
+        let site = self.e().item_site();
+        self.e().abcx(Op::JS_GET_ELEM, dst, object, key, site);
+    }
+
+    /// `R[object][R[key]] = R[value]` (`JS_SET_ELEM`).
+    pub(crate) fn set_elem(&mut self, value: Reg, object: Reg, key: Reg) {
+        let site = self.e().item_site();
+        self.e().abcx(Op::JS_SET_ELEM, value, object, key, site);
+    }
+
+    /// Jumps to `target` when `R[value]` is (`if_nullish`) or is not `null`/`undefined`.
+    pub(crate) fn branch_nullish(&mut self, value: Reg, if_nullish: bool, target: Label) {
+        let none = self.alloc();
+        self.e().ad(Op::LOAD_NONE, none, ());
+        let flags = (compiler::opflags::JS_BR_CMP_AEQ << 1) | u32::from(if_nullish);
+        self.e().abcx(Op::JS_BR_CMP, value, none, Flags(flags), target);
+        self.free_reg(none);
+    }
+
+    /// Jumps to `target` when `R[value]` is (`if_undefined`) or is not `undefined`.
+    pub(crate) fn branch_undefined(&mut self, value: Reg, if_undefined: bool, target: Label) {
+        let undefined = self.alloc();
+        self.load_undefined(undefined);
+        let flags = (compiler::opflags::JS_BR_CMP_SEQ << 1) | u32::from(if_undefined);
+        self.e()
+            .abcx(Op::JS_BR_CMP, value, undefined, Flags(flags), target);
+        self.free_reg(undefined);
+    }
+
+    // ── calls ─────────────────────────────────────────────────────────────────
+
+    /// `R[dst] = callee(args…)` with the callee loaded by `load` into the window.
+    pub(crate) fn call_with(&mut self, load: Callee<'_>, args: &[Reg], dst: Reg) {
+        let mut window = self.regs().open_call();
+        let callee = window.callee();
+        match load {
+            Callee::Intrinsic(intrinsic) => self.load_const(callee, Constant::Intrinsic(intrinsic)),
+            Callee::Global(name) => self.load_global(callee, name),
+            Callee::Reg(reg) => {
+                self.e().ad(Op::MOVE, callee, reg);
+            }
+        }
+        for &arg in args {
+            let slot = self.regs().call_arg(&mut window);
+            self.e().ad(Op::MOVE, slot, arg);
+        }
+        let site = self.e().call_site(None);
+        let base = window.base();
+        self.e()
+            .abcx(Op::CALL, dst, base, Count(args.len() as u32), site);
+        self.regs().close_call(window);
+    }
+
+    /// `R[dst] = R[receiver].name(args…)` (`JS_LOAD_METHOD` + `CALL_METHOD`).
+    pub(crate) fn call_method_regs(&mut self, receiver: Reg, name: &str, args: &[Reg], dst: Reg) {
+        let mut window = self.regs().open_call();
+        let _ = self.regs().call_arg(&mut window);
+        let site = self.e().attr_site(name);
+        let callee = window.callee();
+        self.e().abc(Op::JS_LOAD_METHOD, callee, receiver, site);
+        window.set_method();
+        for &arg in args {
+            let slot = self.regs().call_arg(&mut window);
+            self.e().ad(Op::MOVE, slot, arg);
+        }
+        let site = self.e().call_site(None);
+        let base = window.base();
+        self.e()
+            .abcx(Op::CALL_METHOD, dst, base, Count(args.len() as u32), site);
+        self.regs().close_call(window);
+    }
+
+    // ── bindings ───────────────────────────────────────────────────────────────
+
+    pub(crate) fn storage(&mut self, binding: BindingId) -> Storage {
+        let entry = &self.t.bindings[binding];
+        if entry.global {
+            return Storage::Global;
+        }
+        if let Some(&cell) = self.unit().cells.get(&binding) {
+            return Storage::Cell(cell);
+        }
+        if entry.owner == self.func() {
+            return Storage::Slot(Reg::new(entry.slot));
+        }
+        let name = entry.name.clone();
+        self.fail(
+            format!("internal error: `{name}` is not reachable from this function"),
+            Span::default(),
+        );
+        Storage::Global
+    }
+
+    /// The cell of a captured binding (owned or free) in the current unit.
+    pub(crate) fn cell_of(&self, binding: BindingId) -> Option<CellIdx> {
+        self.unit().cells.get(&binding).copied()
+    }
+
+    /// Reads `binding`: a bound local in place, anything else into a new temporary.
+    pub(crate) fn load_binding(&mut self, binding: BindingId) -> Val {
+        if let Storage::Slot(slot) = self.storage(binding)
+            && self.unit().emit.is_bound(slot)
+        {
+            return Val::slot(slot);
+        }
+        let dst = self.alloc();
+        self.load_binding_to(binding, dst);
+        Val::temp(dst)
+    }
+
+    /// `R[dst]` = `binding` (an unbound local raises, as the temporal dead zone does).
+    pub(crate) fn load_binding_to(&mut self, binding: BindingId, dst: Reg) {
+        match self.storage(binding) {
+            Storage::Slot(slot) => {
+                if self.unit().emit.is_bound(slot) {
+                    if slot != dst {
+                        self.e().ad(Op::MOVE, dst, slot);
+                    }
+                } else {
+                    self.e().ad(Op::LOAD_LOCAL, dst, slot);
+                }
+            }
+            Storage::Cell(cell) => {
+                self.e().ad(Op::LOAD_CELL, dst, cell);
+            }
+            Storage::Global => {
+                let name = self.t.bindings[binding].name.clone();
+                self.load_global(dst, &name);
+            }
+        }
+    }
+
+    /// Stores `R[value]` into `binding` and its export mirrors.
+    pub(crate) fn store_binding(&mut self, binding: BindingId, value: Reg) {
+        match self.storage(binding) {
+            Storage::Slot(slot) => {
+                if slot != value {
+                    self.e().ad(Op::MOVE, slot, value);
+                }
+            }
+            Storage::Cell(cell) => {
+                self.e().ad(Op::STORE_CELL, cell, value);
+            }
+            Storage::Global => {
+                let name = self.t.bindings[binding].name.clone();
+                self.store_global(value, &name);
+            }
+        }
+        self.store_mirrors(binding, value);
+    }
+
+    /// The extra stores of an exported binding: module globals and namespace properties.
+    pub(crate) fn store_mirrors(&mut self, binding: BindingId, value: Reg) {
+        let t = self.t;
+        let entry = &t.bindings[binding];
+        for name in &entry.mirrors {
+            self.store_global(value, name);
+        }
+        if let Some(ns) = entry.ns_mirror {
+            let object = self.load_binding(ns);
+            self.set_prop(value, object.reg, &entry.name);
+            self.free(object);
+        }
+    }
+
+    /// Evaluates `expr` into `binding` (straight into a local's slot when the last
+    /// instruction can write it).
+    pub(crate) fn assign_binding(&mut self, binding: BindingId, expr: &'a Expr, name: Option<&'a str>) {
+        let temp = self.alloc();
+        self.expr_named(expr, temp, name);
+        if let Storage::Slot(slot) = self.storage(binding) {
+            if !self.e().retarget(temp, slot) {
+                self.e().ad(Op::MOVE, slot, temp);
+            }
+            self.store_mirrors(binding, slot);
+        } else {
+            self.store_binding(binding, temp);
+        }
+        self.free_reg(temp);
+    }
+
+    /// Stores `undefined` into `binding`.
+    pub(crate) fn init_undefined(&mut self, binding: BindingId) {
+        if let Storage::Slot(slot) = self.storage(binding) {
+            self.load_undefined(slot);
+            self.store_mirrors(binding, slot);
+        } else {
+            let temp = self.alloc();
+            self.load_undefined(temp);
+            self.store_binding(binding, temp);
+            self.free_reg(temp);
+        }
+    }
+
+    /// Gives every captured binding of `bindings` owned here a fresh, empty cell.
+    pub(crate) fn fresh_cells(&mut self, bindings: &[BindingId]) {
+        for &binding in bindings {
+            let entry = &self.t.bindings[binding];
+            if entry.captured && !entry.global && entry.owner == self.func() {
+                let slot = Reg::new(entry.slot);
+                self.e().ad(Op::MAKE_CELL, slot, Flags(0));
+            }
+        }
+    }
+
+    // ── units ──────────────────────────────────────────────────────────────────
+
+    fn unit_flags(&self, func: FuncId) -> CodeFlags {
+        let scope = &self.t.funcs[func];
+        let mut flags = CodeFlags::JS;
+        match scope.kind {
+            FuncKind::ClassBody => return flags,
+            FuncKind::Module => {
+                flags |= CodeFlags::OPTIMIZED;
+                if scope.is_async {
+                    flags |= CodeFlags::COROUTINE;
+                }
+                return flags;
+            }
+            _ => {}
+        }
+        flags |= CodeFlags::OPTIMIZED | CodeFlags::NEWLOCALS;
+        if scope
+            .parent
+            .is_some_and(|parent| self.t.funcs[parent].kind != FuncKind::Module)
+        {
+            flags |= CodeFlags::NESTED;
+        }
+        if scope.is_generator {
+            flags |= if scope.is_async {
+                CodeFlags::ASYNC_GENERATOR
+            } else {
+                CodeFlags::GENERATOR
+            };
+        } else if scope.is_async {
+            flags |= CodeFlags::COROUTINE;
+        }
+        if scope.rest.is_some() {
+            flags |= CodeFlags::VARARGS;
+        }
+        if scope.this_binding.is_some() {
+            flags |= if matches!(scope.kind, FuncKind::Function) {
+                CodeFlags::JS_THIS
+            } else {
+                CodeFlags::METHOD
+            };
+        }
+        flags
+    }
+
+    fn qualname(&self, name: &str) -> Box<str> {
+        match self.units.last() {
+            None => name.into(),
+            Some(parent) => match self.t.funcs[parent.func].kind {
+                FuncKind::Module => name.into(),
+                FuncKind::ClassBody => format!("{}.{name}", parent.qualname).into(),
+                _ => format!("{}.<locals>.{name}", parent.qualname).into(),
+            },
+        }
+    }
+
+    /// Compiles scope `func` with `body` to a code unit named `name`, starting at
+    /// `first_line`.
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one arm per syntax form keeps each construct's lowering in one place"
+    )]
+    pub(crate) fn compile_unit(
+        &mut self,
+        func: FuncId,
+        name: &str,
+        body: Body<'a>,
+        first_line: u32,
+    ) -> CodeUnit {
+        let t = self.t;
+        let scope = &t.funcs[func];
+        let flags = self.unit_flags(func);
+        let base = scope.base();
+        let nlocals = scope.nlocals();
+        let argcount = scope.argcount();
+        let params = argcount + u32::from(scope.rest.is_some());
+        let mut bound = SlotSet::empty(nlocals);
+        bound.insert_range(0, base + params);
+        let stable = SlotSet::full(nlocals);
+        let scratch = self.scratch.pop().unwrap_or_default();
+        let mut emit = Emitter::new(bound, stable, scratch);
+        let mut slot_names = Vec::with_capacity(nlocals as usize);
+        if scope.kind == FuncKind::ClassBody {
+            slot_names.push(emit.name(".locals"));
+        } else if base == 1 {
+            slot_names.push(emit.name(".generator"));
+        }
+        for &binding in &scope.slots {
+            slot_names.push(emit.name(&t.bindings[binding].name));
+        }
+        let mut cells = HashMap::new();
+        for &binding in &scope.slots {
+            let entry = &t.bindings[binding];
+            if entry.captured {
+                let name = emit.name(&entry.name);
+                let cell = emit.add_cell(CellDesc {
+                    name,
+                    source: CellSource::Slot(entry.slot),
+                });
+                cells.insert(binding, cell);
+            }
+        }
+        for (index, &binding) in scope.free.iter().enumerate() {
+            let name = emit.name(&t.bindings[binding].name);
+            let cell = emit.add_cell(CellDesc {
+                name,
+                source: CellSource::Closure(index as u32),
+            });
+            cells.insert(binding, cell);
+        }
+        let qualname = self.qualname(name);
+        self.units.push(Unit {
+            func,
+            emit,
+            regs: Registers::new(nlocals),
+            cells,
+            blocks: Vec::new(),
+            chains: Vec::new(),
+            enum_ctx: None,
+            ctor_class: None,
+            qualname: qualname.clone(),
+        });
+        self.prologue(func, first_line, matches!(body, Body::Module(_)));
+        self.body(func, body);
+        if self.is_reachable() {
+            self.epilogue(func);
+        }
+        let unit = self.units.pop().expect("the unit pushed above");
+        let mut emit = unit.emit;
+        emit.note_framesize(unit.regs.framesize());
+        if let Some(limit) = emit.limit() {
+            self.fail(limit.to_string(), Span::new(0, 0, first_line, 1));
+        }
+        let meta = UnitMeta {
+            name: name.into(),
+            qualname,
+            filename: self.filename.into(),
+            first_line,
+            flags,
+            argcount,
+            posonly: 0,
+            kwonly: 0,
+            nlocals,
+            framesize: unit.regs.framesize(),
+            slot_names,
+            docstring: None,
+        };
+        let (code, scratch) = emit.finish(meta);
+        self.scratch.push(scratch);
+        code
+    }
+
+    /// `ENTER`, the function-scope cells, `RESUME`.
+    fn prologue(&mut self, func: FuncId, first_line: u32, module: bool) {
+        let t = self.t;
+        let scope = &t.funcs[func];
+        let location = if module {
+            Location::MODULE_PROLOGUE
+        } else {
+            Location::line(first_line)
+        };
+        self.e().set_location(location);
+        self.e().ad(Op::ENTER, (), ());
+        let keep = scope
+            .this_binding
+            .iter()
+            .chain(&scope.params)
+            .chain(&scope.rest);
+        for &binding in keep {
+            if t.bindings[binding].captured {
+                let slot = Reg::new(t.bindings[binding].slot);
+                self.e().ad(Op::MAKE_CELL, slot, Flags(MAKE_CELL_KEEP));
+            }
+        }
+        self.fresh_cells(&scope.body_bindings);
+        if scope.is_resumable() {
+            let sent = self.alloc();
+            self.e().ad(Op::RESUME, sent, Flags(RESUME_START));
+            self.free_reg(sent);
+        }
+    }
+
+    fn body(&mut self, func: FuncId, body: Body<'a>) {
+        match body {
+            Body::Module(stmts) => {
+                self.function_entry(func, &[]);
+                self.module_imports(stmts);
+                self.hoist_functions(stmts);
+                self.stmts(stmts);
+            }
+            Body::Function { params, body } => {
+                self.function_entry(func, params);
+                self.hoist_functions(body);
+                self.stmts(body);
+            }
+            Body::Namespace(body) => {
+                self.function_entry(func, &[]);
+                self.hoist_functions(body);
+                self.stmts(body);
+            }
+            Body::Arrow { params, body } => {
+                self.function_entry(func, params);
+                let value = self.expr(body);
+                self.e().ad(Op::RETURN, value.reg, ());
+                self.free(value);
+            }
+            Body::Ctor { class, explicit } => self.ctor_body(func, class, explicit),
+            Body::ClassBody(class) => self.class_body(class),
+            Body::StaticInit(class) => self.static_init_body(class),
+        }
+    }
+
+    /// The implicit return at the end of a body.
+    fn epilogue(&mut self, func: FuncId) {
+        match self.t.funcs[func].kind {
+            FuncKind::Module
+            | FuncKind::ClassBody
+            | FuncKind::Constructor
+            | FuncKind::StaticInit
+            | FuncKind::Namespace => {
+                self.e().implicit_return();
+            }
+            _ => {
+                let value = self.alloc();
+                self.load_undefined(value);
+                self.e().ad(Op::RETURN, value, ());
+                self.free_reg(value);
+            }
+        }
+    }
+
+    /// Parameter defaults and destructuring, `var` initialization, enum and namespace
+    /// bindings, in the function's top scope.
+    pub(crate) fn function_entry(&mut self, func: FuncId, params: &'a [Param]) {
+        let t = self.t;
+        let scope = &t.funcs[func];
+        let mut slots = scope.params.iter().chain(&scope.rest);
+        for param in params {
+            let Some(&binding) = slots.next() else { break };
+            if let Some(default) = &param.default {
+                self.set_loc(param.span);
+                let skip = self.label();
+                let value = self.load_binding(binding);
+                self.branch_undefined(value.reg, false, skip);
+                self.free(value);
+                let name = match &param.pat {
+                    crate::ast::Pattern::Ident(name, _) => Some(&**name),
+                    _ => None,
+                };
+                self.assign_binding(binding, default, name);
+                self.bind(skip);
+            }
+            if !matches!(param.pat, crate::ast::Pattern::Ident(..)) {
+                self.set_loc(param.span);
+                let value = self.load_binding(binding);
+                self.bind_pattern(&param.pat, value.reg, true);
+                self.free(value);
+            }
+        }
+        self.init_scope_bindings(&scope.body_bindings);
+    }
+
+    /// `undefined` for `var`s and the bindings an `enum` or `namespace` merges into.
+    pub(crate) fn init_scope_bindings(&mut self, bindings: &[BindingId]) {
+        for &binding in bindings {
+            if matches!(
+                self.t.bindings[binding].kind,
+                BindKind::Var | BindKind::Enum | BindKind::Namespace
+            ) {
+                self.init_undefined(binding);
+            }
+        }
+    }
+
+    /// Calls `Intrinsic::JsImport` for `specifier` into `dst`.
+    pub(crate) fn import_module(&mut self, specifier: &str, dst: Reg) {
+        let args = self.regs().reserve(2);
+        self.load_str(args, specifier);
+        let filename = self.filename;
+        self.load_str(args.offset(1), filename);
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsImport),
+            &[args, args.offset(1)],
+            dst,
+        );
+        self.regs().release_to(args);
+    }
+}
+
+/// How [`Cx::call_with`] loads the callee.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Callee<'s> {
+    /// A runtime intrinsic.
+    Intrinsic(Intrinsic),
+    /// A global (or `JavaScript` builtin) by name.
+    Global(&'s str),
+    /// A register.
+    Reg(Reg),
+}

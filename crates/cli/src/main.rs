@@ -3,6 +3,12 @@
 //! - `x2 --dump=tokens|ast|ast-pos|sym|bc|live FILE.py` prints a canonical dump of a file
 //!   (front-end dumps match CPython; `bc` prints register bytecode, `live` the bytecode with
 //!   its per-instruction live register sets).
+//!   `bc` and `live` also take `TypeScript`/`JavaScript` files (`.ts`, `.mts`, `.cts`, `.js`,
+//!   `.mjs`, `.cjs`), compiled by the `ts` crate.
+//! - `x2 --wasm-dump=asm FILE.wasm` prints the machine code a WebAssembly module compiles to.
+//! - `x2 FILE.wasm [args...]` runs a WebAssembly module with WASI preview1: its `_start`
+//!   (else `main`) export runs with the arguments from `FILE.wasm` on and the process
+//!   environment; `proc_exit(n)` ends `x2` with status `n`.
 //! - `x2 --parse-throughput FILE.py...` times decoding and parsing of the files in-process
 //!   and prints one `parse-throughput` line; Gate 1 reads it.
 //! - Everything else is a CPython-style command line (`x2 [options] FILE.py|-m MOD|-c CMD|-
@@ -26,10 +32,16 @@ use std::time::{Duration, Instant};
 use compiler::{compile, disassemble, dump_live};
 use frontend::ast::Mode;
 use frontend::dump::{DumpKind, dump};
-use frontend::{SyntaxError, lex, parse, symtable};
+use frontend::token::Span;
+use frontend::{SyntaxError, SyntaxErrorKind, lex, parse, symtable};
 use vm::{Interpreter, program};
 
 const USAGE: &str = "usage: x2 --dump=tokens|ast|ast-pos|sym|bc|live FILE.py\n       x2 --parse-throughput FILE.py...";
+
+const WASM_USAGE: &str = "usage: x2 --wasm-dump=asm FILE.wasm";
+
+/// The extensions of the files `--dump=bc|live` compiles as `TypeScript`/`JavaScript`.
+const TS_EXTENSIONS: [&str; 6] = ["ts", "mts", "cts", "js", "mjs", "cjs"];
 
 /// Timed passes over the file set; the fastest one is reported.
 const THROUGHPUT_ROUNDS: usize = 5;
@@ -147,7 +159,91 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args
+        .first()
+        .is_some_and(|first| first.starts_with("--wasm-dump="))
+    {
+        return match wasm_dump(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("x2: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if args.first().is_some_and(|first| is_wasm_file(first)) {
+        return run_wasm(&args);
+    }
     run_program(&args, &raw)
+}
+
+/// Whether the command-line argument `arg` names a WebAssembly module (`FILE.wasm`).
+fn is_wasm_file(arg: &str) -> bool {
+    !arg.starts_with('-')
+        && Path::new(arg)
+            .extension()
+            .is_some_and(|extension| extension == "wasm")
+}
+
+/// `x2 --wasm-dump=asm FILE.wasm`: prints the module's assembly listing.
+fn wasm_dump(args: &[String]) -> Result<(), String> {
+    let [option, path] = args else {
+        return Err(WASM_USAGE.to_owned());
+    };
+    if option != "--wasm-dump=asm" {
+        return Err(WASM_USAGE.to_owned());
+    }
+    let raw = read(path)?;
+    let module = wasm::Engine::new()
+        .compile(&raw)
+        .map_err(|err| format!("wasm error: {err}"))?;
+    io::stdout()
+        .write_all(module.dump_asm().as_bytes())
+        .map_err(|err| format!("cannot write to stdout: {err}"))
+}
+
+/// `x2 FILE.wasm [args...]`: runs the module with WASI preview1 and returns its exit status.
+fn run_wasm(args: &[String]) -> ExitCode {
+    match execute_wasm(args) {
+        Ok(status) => ExitCode::from(status),
+        Err(wasm::WasmError::Trap(trap)) if trap.code == wasm::TrapCode::ProcExit => {
+            let _ = io::stdout().flush();
+            // A process exit status is its low eight bits.
+            ExitCode::from(trap.detail.to_le_bytes()[0])
+        }
+        Err(err) => {
+            let _ = io::stdout().flush();
+            eprintln!("x2: wasm error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Compiles and instantiates `args[0]` with WASI arguments `args` and the inherited
+/// environment, then calls its `_start` export, or else `main`. The status is 0, or the low
+/// eight bits of `main`'s first `i32` result.
+fn execute_wasm(args: &[String]) -> Result<u8, wasm::WasmError> {
+    let raw = fs::read(&args[0]).map_err(wasm::WasmError::Io)?;
+    let module = wasm::Engine::new().compile(&raw)?;
+    let wasi = wasm::WasiCtx::inherit().with_args(args.to_vec());
+    let mut imports = wasm::Imports::new();
+    imports.define_wasi(&wasi);
+    let instance = wasm::Instance::new(&module, &imports)?;
+    let entry = ["_start", "main"]
+        .into_iter()
+        .find(|name| instance.exported_func(name).is_some())
+        .ok_or_else(|| {
+            wasm::WasmError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the module exports no `_start` or `main` function",
+            ))
+        })?;
+    let results = instance.call(entry, &[])?;
+    let _ = io::stdout().flush();
+    Ok(match results.first() {
+        Some(wasm::WasmVal::I32(status)) if entry == "main" => status.to_le_bytes()[0],
+        _ => 0,
+    })
 }
 
 /// Clears the OS name Rust's runtime gives the main thread on Apple targets ("main"): CPython's
@@ -287,18 +383,49 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 /// The register bytecode of a file (`--dump=bc`), or with `live` its live register sets
-/// (`--dump=live`).
+/// (`--dump=live`). A `TypeScript`/`JavaScript` file ([`TS_EXTENSIONS`]) is compiled by the
+/// `ts` crate; its errors keep their line.
 fn dump_bytecode(raw: &[u8], filename: &str, live: bool) -> Result<String, SyntaxError> {
-    let source = lex::decode(raw)?;
-    let mut ast = parse::parse(&source, Mode::Module)?;
-    let symbols = symtable::build(&mut ast)?;
-    compile(&ast, &symbols, filename).map(|code| {
-        if live {
-            dump_live(&code)
-        } else {
-            disassemble(&code)
-        }
+    let code = if is_ts_or_js(filename) {
+        let source = std::str::from_utf8(raw).map_err(|_| {
+            SyntaxError::new(
+                SyntaxErrorKind::Syntax,
+                "source is not valid UTF-8",
+                0,
+                Span::default(),
+            )
+        })?;
+        ts::compile_module(source, filename).map_err(|error| {
+            SyntaxError::new(
+                SyntaxErrorKind::Syntax,
+                error.message,
+                error.line,
+                Span::default(),
+            )
+        })?
+    } else {
+        let source = lex::decode(raw)?;
+        let mut ast = parse::parse(&source, Mode::Module)?;
+        let symbols = symtable::build(&mut ast)?;
+        compile(&ast, &symbols, filename)?
+    };
+    Ok(if live {
+        dump_live(&code)
+    } else {
+        disassemble(&code)
     })
+}
+
+/// Whether `filename` has one of [`TS_EXTENSIONS`], in any ASCII case.
+fn is_ts_or_js(filename: &str) -> bool {
+    Path::new(filename)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            TS_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
 }
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
@@ -365,5 +492,16 @@ mod tests {
             let error = dump_bytecode(raw, "error.py", false).expect_err("invalid source");
             assert_eq!(error.line, line);
         }
+    }
+
+    #[test]
+    fn typescript_files_dump_through_the_ts_compiler() {
+        let source = b"function f(n: number): number {\n  let s = 0;\n  while (n) {\n    s += n;\n    n -= 1;\n  }\n  return s;\n}\n";
+        let plain = dump_bytecode(source, "example.ts", false).expect("valid TypeScript");
+        assert!(plain.contains("file=example.ts"));
+        let live = dump_bytecode(source, "example.ts", true).expect("valid TypeScript");
+        assert_ne!(live, plain, "the live dump adds the register sets");
+        let error = dump_bytecode(b"let x = ;\n", "error.ts", false).expect_err("invalid source");
+        assert_eq!(error.line, 1);
     }
 }

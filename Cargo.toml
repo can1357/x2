@@ -2,7 +2,7 @@
 resolver = "3"
 # Crates join the workspace when they are first integrated; directories under `crates/`
 # that are still being written are left out so the rest keeps building.
-members = ["crates/abi", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/jit", "crates/objects", "crates/unicode", "crates/vm", "xtask"]
+members = ["crates/abi", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/jit", "crates/objects", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into
 # the lint policy below with `[lints] workspace = true`.
@@ -22,6 +22,8 @@ builtins = { path = "crates/builtins" }
 unicode = { path = "crates/unicode" }
 jit = { path = "crates/jit" }
 capi = { path = "crates/capi" }
+ts = { path = "crates/ts" }
+wasm = { path = "crates/wasm" }
 
 # Pre-approved external crates (PLAN.md §2.1). Anything else needs an ADR.
 libc = "0.2"

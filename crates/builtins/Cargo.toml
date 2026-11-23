@@ -17,7 +17,12 @@ num-bigint.workspace = true
 objects.workspace = true
 unicode.workspace = true
 vm.workspace = true
+wasm.workspace = true
 xutf.workspace = true
+
+[dev-dependencies]
+# `tests/stdlib_wasm.rs` builds its modules with `wasm::test_builder`.
+wasm = { workspace = true, features = ["test-builder"] }
 
 [build-dependencies]
 compiler.workspace = true

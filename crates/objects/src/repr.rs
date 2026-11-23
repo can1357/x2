@@ -1,7 +1,8 @@
 //! Text conversions: `repr`, `str`, `ascii` and `format`.
 //!
 //! **Fast dispatch:** exact `str`, the ints, `float`, `list`, `tuple` and `dict` go to their
-//! modules; `None`, `True`, `False`, `Ellipsis` and `NotImplemented` return interned names.
+//! modules; `None`, `True`, `False`, `Ellipsis`, `NotImplemented` and `undefined` return
+//! interned names.
 //! Everything else calls `__repr__` / `__str__` / `__format__` and checks that the result
 //! is a `str` (subclasses allowed, as in CPython).
 //!
@@ -119,7 +120,7 @@ pub fn format(rt: &mut Rt, value: Value, spec: Value) -> PyResult<Value> {
     ))
 }
 
-/// The canonical text of `None`, `True`, `False`, `Ellipsis` and `NotImplemented`.
+/// The canonical text of `None`, `True`, `False`, `Ellipsis`, `NotImplemented` and `undefined`.
 const fn immediate_text(rt: &Rt, value: Value) -> Option<Value> {
     let name = match value.kind() {
         Kind::None => Name::NoneText,
@@ -127,6 +128,7 @@ const fn immediate_text(rt: &Rt, value: Value) -> Option<Value> {
         Kind::Bool => Name::FalseText,
         Kind::Special if value.is_ellipsis() => Name::EllipsisText,
         Kind::Special if value.is_not_implemented() => Name::NotImplementedText,
+        Kind::Special if value.is_undefined() => Name::UndefinedText,
         _ => return None,
     };
     Some(rt.name(name))

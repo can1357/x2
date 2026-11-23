@@ -824,6 +824,11 @@ fn binds_positionally(function: Gc<Function>, given: usize) -> Option<(usize, us
         return None;
     }
     let arity = usize::from(arity);
+    if function.code().has_flags(CodeFlags::JS) && given != arity {
+        // `JavaScript` binds missing parameters to `undefined` and drops excess values, never
+        // Python defaults: [`bind_plan`] makes that binding.
+        return None;
+    }
     let available = Gc::<Tuple>::exact(function.defaults()).map_or(0, tuple::len);
     let fill = arity.checked_sub(given).filter(|&fill| fill <= available)?;
     Some((arity, fill))
@@ -1002,6 +1007,9 @@ fn bind_plan(
     {
         return None;
     }
+    if code.has_flags(CodeFlags::JS) {
+        return js_bind_plan(code, npos, names);
+    }
     let argcount = code.argcount();
     let total = argcount + code.kwonly();
     let varargs = code.has_flags(CodeFlags::VARARGS);
@@ -1065,6 +1073,39 @@ fn bind_plan(
     }
     let params = params.into_iter().collect::<Option<Vec<_>>>()?;
     Some(BindPlan { params, kwdefaults })
+}
+
+/// The binding of a positional call of `JavaScript` code (`CodeFlags::JS`) with `npos`
+/// inputs, as `vm::call::bind_js_params` makes it: the first inputs in order, `undefined` for
+/// every missing parameter (default-value expressions run in the prologue), excess inputs
+/// dropped. `None` (the call is refused, so it runs in the interpreter) for code whose slot 0
+/// is `this` (`JS_THIS`), a rest parameter (`VARARGS`), keyword parameters or keyword inputs.
+fn js_bind_plan(code: Gc<vm::code::Code>, npos: usize, names: &[Value]) -> Option<BindPlan> {
+    if code.has_flags(CodeFlags::JS_THIS)
+        || code.has_flags(CodeFlags::VARARGS)
+        || code.has_flags(CodeFlags::VARKEYWORDS)
+        || code.kwonly() != 0
+        || !names.is_empty()
+    {
+        return None;
+    }
+    let argcount = code.argcount();
+    if code.param_count() != argcount {
+        return None;
+    }
+    let params = (0..argcount)
+        .map(|index| {
+            if index < npos {
+                Param::Input(index)
+            } else {
+                Param::Default(Value::UNDEFINED)
+            }
+        })
+        .collect();
+    Some(BindPlan {
+        params,
+        kwdefaults: None,
+    })
 }
 
 /// Inlines the call of the exact Python function `callee` with `inputs` (`npos` positional
