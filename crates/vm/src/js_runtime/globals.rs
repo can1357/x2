@@ -63,6 +63,15 @@ pub fn is_array_ctor(rt: &Rt, ctor: Value) -> bool {
     type_rt(rt, &JS_ARRAY_CTOR).is_some_and(|ty| ty.value(rt) == ctor)
 }
 
+/// Whether calling this exact class still dispatches to the intrinsic String constructor.
+/// Traces using this predicate must guard the class and metaclass versions at runtime.
+pub fn builtin_string_conversion(rt: &Rt, class: Gc<Type>) -> bool {
+    type_rt(rt, &JS_STRING_CTOR) == Some(class)
+        && typeops::direct_construct(rt, class).is_some()
+        && class.slot(objects::Slot::New).and_then(objects::descr::native_def)
+            .is_some_and(|def| core::ptr::eq(def, &STRING_STATICS[0]))
+}
+
 /// Whether `ctor` is the JS `Object` class.
 pub fn is_object_ctor(rt: &Rt, ctor: Value) -> bool {
     type_rt(rt, &JS_OBJECT_CTOR).is_some_and(|ty| ty.value(rt) == ctor)

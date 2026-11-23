@@ -2448,6 +2448,25 @@ fn call_leaf(
     args: Range<usize>,
 ) -> RecResult<()> {
     let callee = rec.value(callee_slot);
+    // String(x) on a guarded primitive has the same conversion as a template field.
+    // Avoid an interpreter call barrier, so a later length-only template can be sunk.
+    if insn.op == Op::CALL && args.len() == 1
+        && let Some(class) = Gc::<Type>::downcast(callee)
+        && vm::js_runtime::builtin_string_conversion(runtime(rec), class)
+        && vm::js_runtime::js_leaf_primitive(rec.value(args.start))
+    {
+        let target = value_ref(rec, callee_slot)?;
+        guard_identity(rec, target, callee)?;
+        guard_constructor_class(rec, class)?;
+        let operand = rec.get(args.start)?;
+        let text = if rec.ty(operand).base() == IrType::STR { operand } else {
+            let boxed = rec.boxed(operand)?;
+            let text = helpers::call(rec, helpers::JS_TO_STRING, &[boxed])?;
+            rec.emit(IrOp::UNBOX, IrType::STR.guarded(), text.0, 0)?
+        };
+        rec.set(insn.a, text);
+        return Ok(());
+    }
     if let Some(class) = Gc::<Type>::downcast(callee)
         && record_class_call(rec, insn, callee_slot, class)?
     {

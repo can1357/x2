@@ -736,14 +736,19 @@ pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
 /// cannot set a digit limit below 640, but the runtime field may hold any value, so the
 /// limit is still checked.
 fn small_repr(rt: &mut Rt, value: i128) -> PyResult<Value> {
+    let limit = rt.shared().int_max_str_digits;
+    if limit != 0 && limit < 39 {
+        let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+        check_digit_limit(rt, digits, DigitDirection::Output)?;
+    }
+    decimal_string(rt, value)
+}
+
+/// Render a signed integer directly into a canonical Latin-1 string. Language-level
+/// output digit limits, when present, must already have been enforced by the caller.
+pub fn decimal_string(rt: &mut Rt, value: i128) -> PyResult<Value> {
     let mut buffer = [0_u8; 40];
-    let text = decimal_ascii_wide(value, &mut buffer);
-    check_digit_limit(
-        rt,
-        text.len() - usize::from(value < 0),
-        DigitDirection::Output,
-    )?;
-    string::from_ascii_fn(rt, text.len(), |units| units.copy_from_slice(text))
+    string::from_latin1(rt, decimal_ascii_wide(value, &mut buffer))
 }
 
 /// The decimal text of `value` (with a leading `-` when negative), written at the end of
