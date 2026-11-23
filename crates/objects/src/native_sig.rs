@@ -15,7 +15,7 @@
 //! ```ignore
 //! extern "C" fn imul(a: i32, b: i32) -> i32 { a.wrapping_mul(b) }
 //! static IMUL: NativeSig = NativeSig {
-//!     entry: imul as usize,
+//!     entry: imul as *const (),
 //!     thread: false,
 //!     args: &[SigArg::I32, SigArg::I32],
 //!     ret: SigRet::I32,
@@ -164,18 +164,25 @@ impl SigEffects {
 /// long as the process (like the symbol's [`MethodDef`](crate::MethodDef)).
 #[derive(Clone, Copy, Debug)]
 pub struct NativeSig {
-    /// Address of the `extern "C"` entry point.
-    pub entry: usize,
+    /// Address of the `extern "C"` entry point (`f as *const ()`, which a `static` can hold).
+    pub entry: *const (),
     /// Whether the first C argument is the running `*mut abi::Thread` (not listed in `args`).
     pub thread: bool,
-    /// The arguments after the thread, if any. For a [`MethodKind::Method`](crate::MethodKind)
-    /// the first one is the receiver.
+    /// The arguments after the thread, if any: the call's positional window as the boxed body
+    /// receives it. A method descriptor's receiver and a JS prototype method's `this` come
+    /// first; a builtin function's bound `self` is never passed.
     pub args: &'static [SigArg],
     /// The result.
     pub ret: SigRet,
     /// What the call may do besides returning its result.
     pub effects: SigEffects,
 }
+
+// SAFETY: `entry` is the address of immutable code; nothing is reached through it except by
+// calling it, which any thread may do.
+unsafe impl Send for NativeSig {}
+// SAFETY: as for `Send`: the struct is immutable plain data.
+unsafe impl Sync for NativeSig {}
 
 impl NativeSig {
     /// Whether a [`SigRet::Value`] result must be checked for `Value::ERR`.
