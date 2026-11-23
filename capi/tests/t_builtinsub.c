@@ -1,8 +1,20 @@
 /* C subclasses of builtin types with extra C fields: float (allocated with tp_alloc and filled
-   through PyFloatObject.ob_fval, as numpy's scalars do), tuple (a structseq-like record) and
-   dict (a counting dict overriding mp_ass_subscript). */
+   through PyFloatObject.ob_fval, as numpy's scalars do), tuple (a structseq-like record), dict
+   (a counting dict overriding mp_ass_subscript) and ValueError (its own tp_new calls
+   PyExc_ValueError->tp_new(subtype, ...), as PyO3's `#[pyclass(extends=PyValueError)]` does).
+
+   The base type's C slots run the base's own implementation on a subtype that overrides the
+   method: an Exception subclass whose tp_new/tp_init call PyExc_Exception's (psycopg2's
+   Error), a property subclass whose tp_descr_get calls PyProperty_Type's (pybind11's
+   static_property), and a datetime subclass whose tp_new calls the capsule's DateTimeType's
+   while a Python subclass overrides __new__ (pandas' _NaT/NaTType), and a spec type over
+   datetime whose own read-only `_year` must not hide the base's storage (pandas'
+   _Timestamp).  A spec type without
+   Py_tp_new inherits object's, so object.__new__(PythonSubclass) is safe (zope.interface's
+   _ImmutableDeclaration); one with its own tp_new is not. */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <datetime.h>
 #include <stddef.h>
 
 /* ---- float subclass ---- */
@@ -154,6 +166,272 @@ static PyTypeObject CountingDict_Type = {
     .tp_methods = counting_methods,
 };
 
+/* ---- ValueError subclass ---- */
+
+typedef struct {
+    PyBaseExceptionObject base;
+    int code;
+} FailureObject;
+
+static PyObject *
+failure_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    int code;
+    PyObject *message;
+    static char *kwlist[] = {"code", "message", NULL};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "iU:Failure", kwlist, &code, &message)) {
+        return NULL;
+    }
+    /* The base type's constructor for this subtype: it must not call Failure's own __new__
+       (this function) again. */
+    PyObject *base_args = PyTuple_Pack(1, message);
+    if (base_args == NULL) {
+        return NULL;
+    }
+    PyObject *self = ((PyTypeObject *)PyExc_ValueError)->tp_new(type, base_args, NULL);
+    Py_DECREF(base_args);
+    if (self == NULL) {
+        return NULL;
+    }
+    ((FailureObject *)self)->code = code;
+    return self;
+}
+
+static PyMemberDef failure_members[] = {
+    {"code", Py_T_INT, offsetof(FailureObject, code), Py_READONLY, NULL},
+    {NULL}
+};
+
+static PyTypeObject Failure_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "t_builtinsub.Failure",
+    .tp_basicsize = sizeof(FailureObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = failure_new,
+    .tp_members = failure_members,
+};
+
+/* ---- Exception subclass calling Exception's tp_new and tp_init ---- */
+
+typedef struct {
+    PyBaseExceptionObject base;
+    int inits;
+} ErrorObject;
+
+static PyObject *
+error_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    PyObject *self = ((PyTypeObject *)PyExc_Exception)->tp_new(type, args, kwargs);
+    if (self != NULL) {
+        ((ErrorObject *)self)->inits = 0;
+    }
+    return self;
+}
+
+static int
+error_init(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    if (((PyTypeObject *)PyExc_Exception)->tp_init(self, args, kwargs) < 0) {
+        return -1;
+    }
+    ((ErrorObject *)self)->inits++;
+    return 0;
+}
+
+static PyMemberDef error_members[] = {
+    {"inits", Py_T_INT, offsetof(ErrorObject, inits), Py_READONLY, NULL},
+    {NULL}
+};
+
+static PyTypeObject Error_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "t_builtinsub.Error",
+    .tp_basicsize = sizeof(ErrorObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = error_new,
+    .tp_init = error_init,
+    .tp_members = error_members,
+};
+
+/* ---- property subclass whose __get__ passes the owner class as the instance ---- */
+
+static PyObject *
+static_property_get(PyObject *self, PyObject *obj, PyObject *cls)
+{
+    PyObject *owner = cls != NULL ? cls : (PyObject *)Py_TYPE(obj);
+    return PyProperty_Type.tp_descr_get(self, owner, owner);
+}
+
+static PyTypeObject StaticProperty_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "t_builtinsub.static_property",
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_descr_get = static_property_get,
+};
+
+/* ---- datetime subclass whose tp_new calls the base's ---- */
+
+typedef struct {
+    PyDateTime_DateTime base;
+    int tag;
+} StampObject;
+
+static PyObject *
+stamp_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    int year, month, day;
+    if (!PyArg_ParseTuple(args, "iii:Stamp", &year, &month, &day)) {
+        return NULL;
+    }
+    PyObject *base_args = Py_BuildValue("(iii)", year, month, day);
+    if (base_args == NULL) {
+        return NULL;
+    }
+    PyObject *self = PyDateTimeAPI->DateTimeType->tp_new(type, base_args, NULL);
+    Py_DECREF(base_args);
+    if (self != NULL) {
+        ((StampObject *)self)->tag = year * 10000 + month * 100 + day;
+    }
+    return self;
+}
+
+static PyMemberDef stamp_members[] = {
+    {"tag", Py_T_INT, offsetof(StampObject, tag), Py_READONLY, NULL},
+    {NULL}
+};
+
+static PyTypeObject Stamp_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "t_builtinsub.Stamp",
+    .tp_basicsize = sizeof(StampObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    /* CPython's inherited datetime_alloc allocates a bare datetime, ignoring tp_basicsize. */
+    .tp_alloc = PyType_GenericAlloc,
+    .tp_new = stamp_new,
+    .tp_members = stamp_members,
+};
+
+/* ---- spec type over datetime with its own `_year` (pandas' Cython _Timestamp) ---- */
+
+typedef struct {
+    PyDateTime_DateTime base;
+    long long value;
+    int year;
+} TickObject;
+
+static PyObject *
+tick_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    long long value;
+    if (!PyArg_ParseTuple(args, "L:Tick", &value)) {
+        return NULL;
+    }
+    int year = 1970 + (int)(value / 1000);
+    PyObject *base_args = Py_BuildValue("(iii)", year, 1 + (int)(value % 12), 1);
+    if (base_args == NULL) {
+        return NULL;
+    }
+    PyObject *self = PyDateTimeAPI->DateTimeType->tp_new(type, base_args, NULL);
+    Py_DECREF(base_args);
+    if (self != NULL) {
+        ((TickObject *)self)->value = value;
+        ((TickObject *)self)->year = year;
+    }
+    return self;
+}
+
+static long tick_deallocs;
+
+/* Cython's shape: the subtype's deallocator ends in its base type's, then releases the
+   instance's reference to its heap type. */
+static void
+tick_dealloc(PyObject *self)
+{
+    PyTypeObject *type = Py_TYPE(self);
+    tick_deallocs++;
+    PyDateTimeAPI->DateTimeType->tp_dealloc(self);
+    Py_DECREF(type);
+}
+
+static PyObject *
+tick_get_deallocs(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    return PyLong_FromLong(tick_deallocs);
+}
+
+static PyObject *
+tick_get_year(PyObject *self, void *closure)
+{
+    return PyLong_FromLong(((TickObject *)self)->year);
+}
+
+static PyObject *
+tick_get_value(PyObject *self, void *closure)
+{
+    return PyLong_FromLongLong(((TickObject *)self)->value);
+}
+
+/* Read-only, as Cython's `cdef readonly` attributes: the name is one the base's own storage
+   must not depend on. */
+static PyGetSetDef tick_getset[] = {
+    {"_year", tick_get_year, NULL, NULL, NULL},
+    {"_value", tick_get_value, NULL, NULL, NULL},
+    {NULL}
+};
+
+static PyType_Slot tick_slots[] = {
+    {Py_tp_new, tick_new},
+    /* CPython's inherited datetime_alloc ignores the basic size. */
+    {Py_tp_alloc, PyType_GenericAlloc},
+    {Py_tp_getset, tick_getset},
+    {Py_tp_dealloc, tick_dealloc},
+    {0, NULL}
+};
+
+static PyType_Spec tick_spec = {
+    .name = "t_builtinsub.Tick",
+    .basicsize = sizeof(TickObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .slots = tick_slots,
+};
+
+/* ---- spec types over object: inherited tp_new (Plain) and their own (Owned) ---- */
+
+typedef struct {
+    PyObject_HEAD
+    int n;
+} PlainObject;
+
+static PyMemberDef plain_members[] = {
+    {"n", Py_T_INT, offsetof(PlainObject, n), 0, NULL},
+    {NULL}
+};
+
+static PyType_Slot plain_slots[] = {
+    {Py_tp_members, plain_members},
+    {0, NULL}
+};
+
+static PyType_Spec plain_spec = {
+    .name = "t_builtinsub.Plain",
+    .basicsize = sizeof(PlainObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .slots = plain_slots,
+};
+
+static PyType_Slot owned_slots[] = {
+    {Py_tp_members, plain_members},
+    {Py_tp_new, PyType_GenericNew},
+    {0, NULL}
+};
+
+static PyType_Spec owned_spec = {
+    .name = "t_builtinsub.Owned",
+    .basicsize = sizeof(PlainObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .slots = owned_slots,
+};
+
 static PyObject *
 inspect(PyObject *module, PyObject *obj)
 {
@@ -182,6 +460,7 @@ inspect(PyObject *module, PyObject *obj)
 
 static PyMethodDef module_methods[] = {
     {"inspect", inspect, METH_O, NULL},
+    {"tick_deallocs", tick_get_deallocs, METH_NOARGS, NULL},
     {NULL}
 };
 
@@ -195,8 +474,18 @@ PyInit_t_builtinsub(void)
     Measure_Type.tp_base = &PyFloat_Type;
     Pair_Type.tp_base = &PyTuple_Type;
     CountingDict_Type.tp_base = &PyDict_Type;
+    Failure_Type.tp_base = (PyTypeObject *)PyExc_ValueError;
+    Error_Type.tp_base = (PyTypeObject *)PyExc_Exception;
+    StaticProperty_Type.tp_base = &PyProperty_Type;
+    PyDateTime_IMPORT;
+    if (PyDateTimeAPI == NULL) {
+        return NULL;
+    }
+    Stamp_Type.tp_base = PyDateTimeAPI->DateTimeType;
     if (PyType_Ready(&Measure_Type) < 0 || PyType_Ready(&Pair_Type) < 0 ||
-        PyType_Ready(&CountingDict_Type) < 0) {
+        PyType_Ready(&CountingDict_Type) < 0 || PyType_Ready(&Failure_Type) < 0 ||
+        PyType_Ready(&Error_Type) < 0 || PyType_Ready(&StaticProperty_Type) < 0 ||
+        PyType_Ready(&Stamp_Type) < 0) {
         return NULL;
     }
     PyObject *module = PyModule_Create(&module_def);
@@ -205,7 +494,16 @@ PyInit_t_builtinsub(void)
     }
     if (PyModule_AddObjectRef(module, "Measure", (PyObject *)&Measure_Type) < 0 ||
         PyModule_AddObjectRef(module, "Pair", (PyObject *)&Pair_Type) < 0 ||
-        PyModule_AddObjectRef(module, "CountingDict", (PyObject *)&CountingDict_Type) < 0) {
+        PyModule_AddObjectRef(module, "CountingDict", (PyObject *)&CountingDict_Type) < 0 ||
+        PyModule_AddObjectRef(module, "Failure", (PyObject *)&Failure_Type) < 0 ||
+        PyModule_AddObjectRef(module, "Error", (PyObject *)&Error_Type) < 0 ||
+        PyModule_AddObjectRef(module, "static_property", (PyObject *)&StaticProperty_Type) < 0 ||
+        PyModule_AddObjectRef(module, "Stamp", (PyObject *)&Stamp_Type) < 0 ||
+        PyModule_Add(module, "Plain", PyType_FromSpec(&plain_spec)) < 0 ||
+        PyModule_Add(module, "Owned", PyType_FromSpec(&owned_spec)) < 0 ||
+        PyModule_Add(module, "Tick",
+                     PyType_FromSpecWithBases(&tick_spec,
+                                              (PyObject *)PyDateTimeAPI->DateTimeType)) < 0) {
         Py_DECREF(module);
         return NULL;
     }

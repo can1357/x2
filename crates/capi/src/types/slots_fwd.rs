@@ -151,6 +151,21 @@ pub unsafe fn add_operators(rt: &mut Rt, tp: *mut PyTypeObject, owner: Gc<Type>)
         if slotdef.wrapper == WrapperKind::None {
             continue;
         }
+        // The legacy `tp_getattr`/`tp_setattr` are reached only without `tp_getattro`/
+        // `tp_setattro` (`PyObject_GetAttr`'s fallback); their entries come first in the table.
+        if slotdef.wrapper.is_legacy_attr() {
+            // SAFETY: a valid type object (caller contract).
+            let modern = unsafe {
+                if slotdef.wrapper == WrapperKind::LegacyGetAttr {
+                    (*tp).tp_getattro.is_some()
+                } else {
+                    (*tp).tp_setattro.is_some()
+                }
+            };
+            if modern {
+                continue;
+            }
+        }
         // SAFETY: a valid type object (caller contract).
         let func = unsafe { slot_get(tp, slotdef) };
         if func.is_null() {
@@ -602,6 +617,8 @@ type HashFn = unsafe extern "C" fn(*mut PyObject) -> Py_hash_t;
 type DestructorFn = unsafe extern "C" fn(*mut PyObject);
 type NewFn = unsafe extern "C" fn(*mut PyTypeObject, *mut PyObject, *mut PyObject) -> *mut PyObject;
 type SetAttroFn = unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int;
+type GetAttrFn = unsafe extern "C" fn(*mut PyObject, *mut c_char) -> *mut PyObject;
+type SetAttrFn = unsafe extern "C" fn(*mut PyObject, *mut c_char, *mut PyObject) -> c_int;
 
 /// Reinterprets a slot's `*const c_void` as its C function type.
 ///
@@ -912,6 +929,48 @@ unsafe fn call_wrapped(
             };
             Ok(none_unless_error(status < 0))
         }
+        WrapperKind::LegacyGetAttr => {
+            check_num_args(rt, args, 1)?;
+            check_attr_name(rt, args[0])?;
+            let _scope = CallScope::enter(rt);
+            // SAFETY: as above; `func` is a getattrfunc; the UTF-8 text lives as long as `n`.
+            unsafe {
+                let s = Owned::new(rt, self_)?;
+                let n = Owned::new(rt, args[0])?;
+                let text = crate::unicode::PyUnicode_AsUTF8(n.0);
+                if text.is_null() {
+                    return Ok(Err(()));
+                }
+                let result = cast::<GetAttrFn>(func)(s.0, text.cast_mut());
+                Ok(raw_object(rt, result))
+            }
+        }
+        WrapperKind::LegacySetAttr | WrapperKind::LegacyDelAttr => {
+            let value = if kind == WrapperKind::LegacySetAttr {
+                unpack(rt, name, args, 2, 2)?;
+                Some(args[1])
+            } else {
+                check_num_args(rt, args, 1)?;
+                None
+            };
+            check_attr_name(rt, args[0])?;
+            let status = {
+                let _scope = CallScope::enter(rt);
+                // SAFETY: as above; `func` is a setattrfunc (NULL value deletes); the UTF-8
+                // text lives as long as `n`.
+                unsafe {
+                    let s = Owned::new(rt, self_)?;
+                    let n = Owned::new(rt, args[0])?;
+                    let v = Owned::new_or_null(rt, value)?;
+                    let text = crate::unicode::PyUnicode_AsUTF8(n.0);
+                    if text.is_null() {
+                        return Ok(Err(()));
+                    }
+                    cast::<SetAttrFn>(func)(s.0, text.cast_mut(), v.0)
+                }
+            };
+            Ok(none_unless_error(status < 0))
+        }
         WrapperKind::Next => {
             check_num_args(rt, args, 0)?;
             let result = {
@@ -989,6 +1048,21 @@ unsafe fn call_wrapped(
             Ok(buffer::dunder_release_buffer(rt, self_, args[0]).map_err(drop))
         }
     }
+}
+
+/// `PyObject_GetAttr`'s check of an attribute name before a legacy `tp_getattr`/`tp_setattr`
+/// call: a `str` (subclasses included).
+fn check_attr_name(rt: &mut Rt, name: Value) -> PyResult<()> {
+    if rt.type_of(name).flags().contains(TypeFlags::STR_SUBCLASS) {
+        return Ok(());
+    }
+    Err(rt.raise(
+        Exc::TypeError,
+        format_args!(
+            "attribute name must be string, not '{}'",
+            rt.type_name(name)
+        ),
+    ))
 }
 
 /// `None`, or the error return when `failed`.

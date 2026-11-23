@@ -11,7 +11,7 @@
 )]
 
 /// Addresses of every exported C API symbol.
-pub struct Keep(pub [*const (); 1346]);
+pub struct Keep(pub [*const (); 1350]);
 
 // SAFETY: the table only stores addresses; nothing is read or written through them.
 unsafe impl Sync for Keep {}
@@ -1243,6 +1243,8 @@ pub static KEEP: Keep = Keep([
     crate::dict::_PyDict_Pop as *const (),
     crate::errors::_PyErr_BadInternalCall as *const (),
     crate::errors::_PyErr_ChainExceptions1 as *const (),
+    crate::slice::_PyEval_SliceIndex as *const (),
+    crate::slice::_PyEval_SliceIndexNotNone as *const (),
     (&raw const crate::globals::_PyImport_FrozenBootstrap).cast::<()>(),
     (&raw const crate::globals::_PyImport_FrozenStdlib).cast::<()>(),
     (&raw const crate::globals::_PyImport_FrozenTest).cast::<()>(),
@@ -1348,6 +1350,8 @@ pub static KEEP: Keep = Keep([
     crate::float::_Py_HashDouble as *const (),
     crate::refcnt::_Py_IncRef as *const (),
     crate::refcnt::_Py_NegativeRefcount as *const (),
+    crate::alloc::_Py_NewReference as *const (),
+    crate::alloc::_Py_NewReferenceNoTotal as *const (),
     (&raw const crate::statics::_Py_NoneStruct).cast::<()>(),
     (&raw const crate::statics::_Py_NotImplementedStruct).cast::<()>(),
     crate::refcnt::_Py_SetRefcnt as *const (),

@@ -11,15 +11,22 @@
 //! fold detection, and timestamps that are not an int or float in range run `_pydatetime`'s
 //! `_fromtimestamp`), `datetime.timetuple`, `datetime.utctimetuple`, `timezone.fromutc` and
 //! `timezone.__eq__`. An exact `datetime` result is allocated directly; a subclass is called.
+//!
+//! The classes come from `_pydatetime`'s source with its private `__slots__` fields renamed
+//! (`_year` is stored as `_x2_year`, ...: `capi::datetime_fields`), compiled into a module of
+//! their own: CPython's C types keep that state in their struct, so subclasses may define
+//! attributes with `_pydatetime`'s field names (pandas' `_Timestamp._year`). `import
+//! _pydatetime` is the unchanged pure module, whose classes are not `datetime`'s, as in CPython.
 
 use std::sync::OnceLock;
 
 use abi::Value;
+use capi::datetime_fields;
 use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Type, TypeFlags, attribute, call, compare,
     descr, instance, int, intern, mro, number, repr, string, structseq, tuple, typeops,
 };
-use vm::{TypeKey, VmThread};
+use vm::{StateKey, TypeKey, VmThread};
 
 use super::clinic::{self, Signature};
 use super::time;
@@ -55,18 +62,143 @@ fn text(value: Value) -> String {
     Gc::<string::Str>::downcast(value).map_or_else(String::new, |text| text.to_string())
 }
 
+/// The renamed `_pydatetime` module of this interpreter ([`pure_module`]), kept so a re-import
+/// of `_datetime` finds the same classes, as CPython's static types.
+static PURE_MODULE: StateKey = StateKey::new("_datetime.pure");
+
+/// `_pydatetime` compiled with its private fields renamed ([`renamed_source`]), run as a module
+/// of its own, once per interpreter: the classes of `_datetime`. `import _pydatetime` stays the
+/// pure module, as in CPython.
 fn pure_module(rt: &mut Rt) -> PyResult<Value> {
     // SAFETY: native functions run on the runtime embedded in their VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let name = intern::intern_static(&mut vm.rt, "_pydatetime")?;
-    vm::import::import_name(
-        vm,
-        name,
-        Value::NONE,
-        Value::NONE,
-        Value::NONE,
-        Value::int(0).expect("zero"),
-    )
+    let cached = vm.state(&PURE_MODULE);
+    if !cached.is_unbound() {
+        return Ok(cached);
+    }
+    let path = vm::import::default_stdlib_path().join("_pydatetime.py");
+    let filename = path.to_string_lossy().into_owned();
+    let raw = std::fs::read(&path).map_err(|error| {
+        vm.rt
+            .raise(Exc::ImportError, format!("cannot read {filename}: {error}"))
+    })?;
+    let text = vm::source::decode(vm, &raw, &filename, frontend::lex::SourceKind::Bytes)?;
+    let renamed = match renamed_source(&text) {
+        Ok(Renamed {
+            text,
+            missing: None,
+        }) => text,
+        Ok(Renamed {
+            missing: Some(name),
+            ..
+        }) => {
+            return Err(vm.rt.raise(
+                Exc::SystemError,
+                format!("{filename} no longer declares the datetime field {name}"),
+            ));
+        }
+        Err(_) => {
+            return Err(vm
+                .rt
+                .raise(Exc::SystemError, format!("cannot tokenize {filename}")));
+        }
+    };
+    let options = vm::source::compile_options(vm);
+    let unit = vm::source::compile_text(vm, &renamed, &filename, &options)?;
+    let code = vm.load_code(&unit)?;
+    let module = crate::module::new(vm, "_pydatetime")?;
+    let file = string::from_str(&mut vm.rt, &filename)?;
+    crate::module::add(vm, module, "__file__", file)?;
+    let builtins = vm.builtins();
+    crate::module::add(vm, module, "__builtins__", builtins)?;
+    let namespace =
+        vm::module::namespace(Gc::<vm::module::Module>::downcast(module).expect("a module"))
+            .value(&vm.rt);
+    let function = vm::function::new(vm, code, namespace, builtins)?;
+    vm::call::run_with_locals(vm, function, namespace)?;
+    vm.set_state(&PURE_MODULE, module);
+    Ok(module)
+}
+
+/// `_pydatetime`'s source after [`renamed_source`].
+#[derive(Debug)]
+struct Renamed {
+    /// The source with the fields renamed.
+    text: String,
+    /// The first field of [`datetime_fields::RENAMES`] the source never stores, if any.
+    missing: Option<&'static str>,
+}
+
+/// `_pydatetime`'s source with its private `__slots__` fields renamed to the names of
+/// [`datetime_fields::RENAMES`], token by token: each attribute name after a `.` that is a
+/// field, and each string literal naming one in a `__slots__ = ...` statement. Comments,
+/// other strings and other identifiers are left alone; line numbers do not change.
+///
+/// CPython's C accelerator keeps these fields in its struct, so a subclass may use any
+/// attribute name (pandas' Cython `_Timestamp` has a read-only `_year`), which the Python
+/// fields would collide with.
+fn renamed_source(source: &str) -> Result<Renamed, frontend::SyntaxError> {
+    use frontend::token::TokenKind;
+    let tokens = frontend::lex::tokenize(source)?;
+    let renamed = |name: &str| {
+        datetime_fields::RENAMES
+            .iter()
+            .position(|&(old, _)| old == name)
+    };
+    let mut found = [false; datetime_fields::RENAMES.len()];
+    let mut text = String::with_capacity(source.len() + source.len() / 16);
+    let mut copied = 0;
+    let mut slots_statement = false;
+    let mut statement_start = true;
+    let mut previous = TokenKind::Newline;
+    for token in &tokens {
+        let spelling = token.span.text(source);
+        let replacement = match token.kind {
+            TokenKind::Name if previous == TokenKind::Dot => renamed(spelling),
+            TokenKind::String if slots_statement => {
+                let quote = spelling.chars().next().filter(|&c| c == '\'' || c == '"');
+                quote
+                    .and_then(|quote| spelling.strip_prefix(quote)?.strip_suffix(quote))
+                    .and_then(renamed)
+            }
+            _ => None,
+        };
+        if let Some(index) = replacement {
+            found[index] = true;
+            let (lo, hi) = (token.span.lo as usize, token.span.hi as usize);
+            text.push_str(&source[copied..lo]);
+            let new = datetime_fields::RENAMES[index].1;
+            if token.kind == TokenKind::String {
+                let quote = &spelling[..1];
+                text.push_str(quote);
+                text.push_str(new);
+                text.push_str(quote);
+            } else {
+                text.push_str(new);
+            }
+            copied = hi;
+        }
+        match token.kind {
+            TokenKind::Newline => {
+                slots_statement = false;
+                statement_start = true;
+            }
+            TokenKind::Indent | TokenKind::Dedent => {}
+            _ => {
+                if statement_start && token.kind == TokenKind::Name && spelling == "__slots__" {
+                    slots_statement = true;
+                }
+                statement_start = false;
+            }
+        }
+        previous = token.kind;
+    }
+    text.push_str(&source[copied..]);
+    let missing = found
+        .iter()
+        .position(|&seen| !seen)
+        .map(|index| datetime_fields::RENAMES[index].0);
+    Ok(Renamed { text, missing })
 }
 
 /// `datetime.__repr__` with the C accelerator's argument order.
@@ -94,11 +226,11 @@ fn datetime_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let qualname = attr(rt, class, "__qualname__")?;
     let arguments: Vec<String> = fields.iter().map(i64::to_string).collect();
     let mut result = format!("{}{}({}", prefix, text(qualname), arguments.join(", "));
-    let fold = attr(rt, this, "_fold")?;
+    let fold = attr(rt, this, datetime_fields::FOLD)?;
     if number::truthy(rt, fold)? {
         result.push_str(", fold=1");
     }
-    let tzinfo = attr(rt, this, "_tzinfo")?;
+    let tzinfo = attr(rt, this, datetime_fields::TZINFO)?;
     if !tzinfo.is_none() {
         let shown = repr::repr(rt, tzinfo)?;
         result.push_str(", tzinfo=");
@@ -631,7 +763,7 @@ fn datetime_fromisoformat(rt: &mut Rt, class: Value, value: Value) -> PyResult<V
     )
 }
 
-/// An integer slot (`_days`, `_seconds`, …) of a `_pydatetime` object, read as an attribute.
+/// An integer field (`datetime_fields::DAYS`, …) of a datetime object, read as an attribute.
 fn field(rt: &mut Rt, object: Value, name: &'static str) -> PyResult<i64> {
     let value = attr(rt, object, name)?;
     let value = number::index(rt, value)?;
@@ -640,13 +772,13 @@ fn field(rt: &mut Rt, object: Value, name: &'static str) -> PyResult<i64> {
 
 /// The names of `datetime`'s date and time slots, in constructor order.
 const FIELD_NAMES: [&str; 7] = [
-    "_year",
-    "_month",
-    "_day",
-    "_hour",
-    "_minute",
-    "_second",
-    "_microsecond",
+    datetime_fields::YEAR,
+    datetime_fields::MONTH,
+    datetime_fields::DAY,
+    datetime_fields::HOUR,
+    datetime_fields::MINUTE,
+    datetime_fields::SECOND,
+    datetime_fields::MICROSECOND,
 ];
 /// The proleptic Gregorian ordinal of 1970-01-01.
 const EPOCH_ORDINAL: i64 = 719_163;
@@ -700,16 +832,20 @@ fn find_slots(rt: &mut Rt, pure: Value) -> PyResult<Slots> {
         *index = member_index(rt, datetime, name)?;
     }
     let mut delta = [0; 3];
-    for (index, name) in delta.iter_mut().zip(["_days", "_seconds", "_microseconds"]) {
+    for (index, name) in delta.iter_mut().zip([
+        datetime_fields::DAYS,
+        datetime_fields::SECONDS,
+        datetime_fields::MICROSECONDS,
+    ]) {
         *index = member_index(rt, timedelta, name)?;
     }
     Ok(Slots {
         datetime: fields,
-        tzinfo: member_index(rt, datetime, "_tzinfo")?,
-        hashcode: member_index(rt, datetime, "_hashcode")?,
-        fold: member_index(rt, datetime, "_fold")?,
+        tzinfo: member_index(rt, datetime, datetime_fields::TZINFO)?,
+        hashcode: member_index(rt, datetime, datetime_fields::HASHCODE)?,
+        fold: member_index(rt, datetime, datetime_fields::FOLD)?,
         timedelta: delta,
-        offset: member_index(rt, timezone, "_offset")?,
+        offset: member_index(rt, timezone, datetime_fields::OFFSET)?,
     })
 }
 
@@ -837,7 +973,7 @@ fn datetime_state(rt: &mut Rt, dt: Value) -> PyResult<([i32; 7], Value)> {
     }
     let mut tzinfo = read(slots.tzinfo);
     if tzinfo.is_unbound() {
-        tzinfo = attr(rt, dt, "_tzinfo")?;
+        tzinfo = attr(rt, dt, datetime_fields::TZINFO)?;
     }
     Ok((check_fields(rt, values)?, tzinfo))
 }
@@ -885,15 +1021,15 @@ fn delta_parts(rt: &mut Rt, types: &Types, delta: Value) -> PyResult<[i64; 3]> {
         }
     }
     Ok([
-        field(rt, delta, "_days")?,
-        field(rt, delta, "_seconds")?,
-        field(rt, delta, "_microseconds")?,
+        field(rt, delta, datetime_fields::DAYS)?,
+        field(rt, delta, datetime_fields::SECONDS)?,
+        field(rt, delta, datetime_fields::MICROSECONDS)?,
     ])
 }
 
 /// The days, seconds and microseconds of the offset of `zone`, a `timezone`.
 fn zone_offset(rt: &mut Rt, types: &Types, zone: Value) -> PyResult<[i64; 3]> {
-    let offset = slot_value(rt, zone, slots().offset, "_offset")?;
+    let offset = slot_value(rt, zone, slots().offset, datetime_fields::OFFSET)?;
     delta_parts(rt, types, offset)
 }
 
@@ -1174,15 +1310,15 @@ fn datetime_utctimetuple(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn timezone_eq(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
     let types = types(rt);
     let theirs = if rt.type_of(other) == types.timezone {
-        slot_value(rt, other, slots().offset, "_offset")?
+        slot_value(rt, other, slots().offset, datetime_fields::OFFSET)?
     } else {
         let class = types.timezone.value(rt);
         if !typeops::isinstance(rt, other, class)? {
             return Ok(Value::NOT_IMPLEMENTED);
         }
-        attr(rt, other, "_offset")?
+        attr(rt, other, datetime_fields::OFFSET)?
     };
-    let mine = slot_value(rt, this, slots().offset, "_offset")?;
+    let mine = slot_value(rt, this, slots().offset, datetime_fields::OFFSET)?;
     if rt.type_of(mine) == types.timedelta && rt.type_of(theirs) == types.timedelta {
         let equal = delta_parts(rt, &types, mine)? == delta_parts(rt, &types, theirs)?;
         return Ok(Value::from_bool(equal));
@@ -1200,7 +1336,7 @@ fn timezone_fromutc(rt: &mut Rt, this: Value, dt: Value) -> PyResult<Value> {
     if !mro::is_subtype(class, types.datetime) {
         return Err(rt.raise(Exc::TypeError, "fromutc: argument must be a datetime"));
     }
-    let tzinfo = slot_value(rt, dt, slots().tzinfo, "_tzinfo")?;
+    let tzinfo = slot_value(rt, dt, slots().tzinfo, datetime_fields::TZINFO)?;
     if tzinfo != this {
         return Err(rt.raise(Exc::ValueError, "fromutc: dt.tzinfo is not self"));
     }
@@ -1313,4 +1449,45 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         }
     }
     Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use frontend::token::TokenKind;
+
+    use super::{datetime_fields, renamed_source};
+
+    /// The pinned `_pydatetime.py` still stores every field of the table, and no attribute or
+    /// string token of the old names survives the rename (an upgraded standard library that
+    /// renamed or added a field fails here).
+    #[test]
+    fn every_pydatetime_field_is_renamed() {
+        let path = vm::import::default_stdlib_path().join("_pydatetime.py");
+        let source = std::fs::read_to_string(&path).expect("the standard library's _pydatetime.py");
+        let renamed = renamed_source(&source).expect("_pydatetime.py tokenizes");
+        assert_eq!(
+            renamed.missing, None,
+            "a field of the table is not in _pydatetime.py"
+        );
+        assert_eq!(renamed.text.lines().count(), source.lines().count());
+        let tokens = frontend::lex::tokenize(&renamed.text).expect("the renamed source tokenizes");
+        let old = |text: &str| {
+            datetime_fields::RENAMES
+                .iter()
+                .any(|&(name, _)| name == text)
+        };
+        for token in tokens {
+            let spelling = token.span.text(&renamed.text);
+            match token.kind {
+                TokenKind::Name => assert!(!old(spelling), "{spelling} left in _pydatetime"),
+                TokenKind::String => {
+                    let inner = spelling
+                        .get(1..spelling.len().saturating_sub(1))
+                        .unwrap_or("");
+                    assert!(!old(inner), "{spelling} left in _pydatetime");
+                }
+                _ => {}
+            }
+        }
+    }
 }

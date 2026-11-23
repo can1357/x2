@@ -9,12 +9,13 @@ use core::ptr::null_mut;
 
 use abi::Value;
 use objects::slice::{self, Slice};
-use objects::{Exc, Gc, PyResult, Rt, TypeFlags, int};
+use objects::{Exc, Gc, PyResult, Rt, Slot, TypeFlags, int, number};
 
 use crate::ffi::{Py_ssize_t, PyObject};
+use crate::long::is_int;
 use crate::mirror::{self, KindOps, MirrorKind};
 use crate::object::bad_internal_call;
-use crate::refcnt;
+use crate::{refcnt, statics};
 
 /// `PySliceObject` (CPython 3.15 `Include/cpython/sliceobject.h`).
 #[repr(C)]
@@ -180,6 +181,69 @@ pub unsafe extern "C" fn _PySlice_FromIndices(
     let result = from_indices(rt, start, stop);
     // SAFETY: exported-function contract.
     unsafe { mirror::ret(rt, result) }
+}
+
+/// The `TypeError` of [`_PyEval_SliceIndex`] and [`_PyEval_SliceIndexNotNone`] for an object
+/// without `__index__` (CPython 3.15.2 uses this text for both).
+const SLICE_INDEX_MESSAGE: &str = "slice indices must be integers or have an __index__ method";
+
+/// CPython's `_PyEval_SliceIndexNotNone` body: `v.__index__()` clamped to `Py_ssize_t` into
+/// `*pi`; 1, or 0 with `TypeError` (no `__index__`) or the `__index__` error.
+///
+/// # Safety
+/// After init, on the interpreter thread; `v` a valid object, `pi` writable.
+unsafe fn slice_index(v: *mut PyObject, pi: *mut Py_ssize_t) -> c_int {
+    // SAFETY: caller contract.
+    let rt = unsafe { crate::rt() };
+    // SAFETY: valid object (caller contract).
+    let Ok(value) = (unsafe { mirror::value(rt, v) }) else {
+        return 0;
+    };
+    if !is_int(rt, value) && rt.type_of(value).slot(Slot::Index).is_none() {
+        let _ = rt.raise(Exc::TypeError, SLICE_INDEX_MESSAGE);
+        return 0;
+    }
+    let Ok(exact) = number::index(rt, value) else {
+        return 0;
+    };
+    let clamped = int::to_i64(exact).map_or_else(
+        || {
+            if int::is_negative(exact) {
+                Py_ssize_t::MIN
+            } else {
+                Py_ssize_t::MAX
+            }
+        },
+        |n| n as Py_ssize_t,
+    );
+    // SAFETY: writable (caller contract).
+    unsafe { *pi = clamped };
+    1
+}
+
+/// `_PyEval_SliceIndex` (`cpython/ceval.h`): a slice bound as a clamped `Py_ssize_t` in `*pi`
+/// (`None` leaves `*pi` unchanged); 1, or 0 with an exception.
+///
+/// # Safety
+/// Exported-function contract; `v` a valid object, `pi` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PyEval_SliceIndex(v: *mut PyObject, pi: *mut Py_ssize_t) -> c_int {
+    if v == statics::none() {
+        return 1;
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe { slice_index(v, pi) }
+}
+
+/// `_PyEval_SliceIndexNotNone` (`cpython/ceval.h`): as [`_PyEval_SliceIndex`], with `None`
+/// refused (`TypeError`).
+///
+/// # Safety
+/// Exported-function contract; `v` a valid object, `pi` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PyEval_SliceIndexNotNone(v: *mut PyObject, pi: *mut Py_ssize_t) -> c_int {
+    // SAFETY: forwarded caller contract.
+    unsafe { slice_index(v, pi) }
 }
 
 /// `PySlice_Unpack`: the slice's parts as clamped machine indices (`__index__` of each; `None`

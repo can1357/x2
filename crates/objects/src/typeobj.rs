@@ -291,8 +291,8 @@ pub struct Type {
     /// reader checks the exact type it read it from. Not traced (a static function).
     pub iternext: Cell<Option<IterNextFn>>,
     /// CPython's `[tp_basicsize, tp_itemsize, tp_dictoffset, tp_weaklistoffset]` of a type the
-    /// C API created ([`crate::typeops::ForeignTypeSpec::c_sizes`]); never inherited. Not
-    /// traced (plain numbers).
+    /// C API created ([`crate::typeops::ForeignTypeSpec::c_sizes`]) or presents as a CPython
+    /// static type (the datetime classes); never inherited. Not traced (plain numbers).
     pub c_sizes: Cell<Option<[i64; 4]>>,
     /// The C `tp_flags` of a type the C API created, which `__flags__` reports; never
     /// inherited. Not traced (a plain number).

@@ -542,6 +542,67 @@ pub unsafe extern "C" fn _PyObject_NewVar(
     }
 }
 
+/// CPython's `new_reference`: count 1 for a fresh or free-listed block, `ob_type` and its
+/// reference untouched (`docs/contracts/capi.md` §11).
+///
+/// A RAW block becomes a C-primary object of the `ob_type` the caller stored, as under
+/// [`PyObject_Init`]. An OBJECT block is one whose `tp_dealloc` kept the memory on a C free
+/// list: its `DEALLOC` (and `ORPHAN`) flag would make `_Py_Dealloc` ignore its next death, so
+/// both are cleared; the kind, `NATIVE`, GC tracking, `FINALIZED` (CPython keeps the finalized
+/// bit across untracking too) and the pins carry over. Memory without a head stays a static
+/// immortal object.
+///
+/// # Safety
+/// After init, on the interpreter thread; `op` is a `PyObject_Malloc` block (RAW with a valid
+/// `ob_type`, or an object whose deallocation kept it) or statically allocated object memory.
+unsafe fn new_reference(op: *mut PyObject) {
+    // SAFETY: caller contract; the head exists when the tag says so.
+    unsafe {
+        match tag_of(op.cast()) {
+            HEAD_TAG_RAW => {
+                let tp = (*op).ob_type;
+                if tp.is_null() {
+                    crate::fatal("_Py_NewReference of a PyObject_Malloc block without a type");
+                }
+                let (kind, native) = c_primary_shape(crate::rt(), tp);
+                let head = mirror::head(op);
+                (*head).kind = kind;
+                (*head).flags = if native { MirrorFlags::NATIVE } else { 0 };
+                (*head).tag = HEAD_TAG_OBJECT;
+                (*op).ob_refcnt = 1;
+            }
+            HEAD_TAG_OBJECT => {
+                (*mirror::head(op)).flags &= !(MirrorFlags::DEALLOC | MirrorFlags::ORPHAN);
+                refcnt::set_count(op, 1);
+            }
+            HEAD_TAG_FREED => crate::fatal("_Py_NewReference of a freed block"),
+            _ => (*op).ob_refcnt = _Py_STATIC_IMMORTAL_INITIAL_REFCNT,
+        }
+    }
+}
+
+/// `_Py_NewReference` (`cpython/object.h`): initialises the count of a freshly allocated or
+/// free-listed object to 1 ([`new_reference`]).
+///
+/// # Safety
+/// As for [`new_reference`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Py_NewReference(op: *mut PyObject) {
+    // SAFETY: forwarded caller contract.
+    unsafe { new_reference(op) };
+}
+
+/// `_Py_NewReferenceNoTotal`: [`_Py_NewReference`] without CPython's debug-build reference
+/// total, which x2 does not keep.
+///
+/// # Safety
+/// As for [`new_reference`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Py_NewReferenceNoTotal(op: *mut PyObject) {
+    // SAFETY: forwarded caller contract.
+    unsafe { new_reference(op) };
+}
+
 /// `gc_alloc`: a `PyObject_Malloc` block of `size` bytes, or NULL with `MemoryError`.
 unsafe fn gc_alloc(rt: &mut Rt, size: usize) -> *mut PyObject {
     if size > isize::MAX as usize {

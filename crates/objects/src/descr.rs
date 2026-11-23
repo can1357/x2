@@ -831,7 +831,10 @@ fn check_class_receiver(rt: &mut Rt, callee: &Callee, class: Value) -> PyResult<
 
 /// A type's `__new__` called through its builtin (CPython's `tp_new_wrapper`): the first
 /// argument is the class to instantiate, which must be a subtype of the owner whose nearest
-/// static base uses this same `__new__`.
+/// static base uses this same `__new__`. For `object.__new__`, a static base whose `__new__`
+/// is the C API's builtin bound to `object` (an inherited C `object_new`) runs that builtin,
+/// and the class a static type's C constructor is building
+/// ([`Rt::with_static_construction`]) skips the check.
 fn call_new(
     rt: &mut Rt,
     callee: &Callee,
@@ -883,6 +886,31 @@ fn call_new(
             return Err(typeops::cannot_create(rt, subtype));
         }
         if !native_new(base).is_some_and(|def| ptr::eq(def, callee.def)) {
+            let object = rt.ty(BuiltinType::Object);
+            if owner == object {
+                // A C type inheriting `object`'s C `tp_new` holds the C API's `__new__` builtin
+                // bound to `object` that runs it (instances are C blocks): CPython's
+                // `object.__new__` is that same `object_new`, so it runs here.
+                let inherited = base.slot(Slot::New).filter(|&new| {
+                    Gc::<NativeFunction>::downcast(new).is_some_and(|f| f.owner() == Some(object))
+                });
+                if let Some(inherited) = inherited {
+                    return crate::call::call(rt, inherited, args, kwnames);
+                }
+                // A static type's C `tp_new` running its Python-level `__new__` for `subtype`
+                // (`Rt::with_static_construction`): this call is CPython's `tp_alloc`.
+                if rt.in_static_construction(subtype) {
+                    return invoke::<false>(
+                        rt,
+                        callee,
+                        Style::Method,
+                        nf,
+                        args[0],
+                        &args[1..],
+                        kwnames,
+                    );
+                }
+            }
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!(

@@ -99,6 +99,10 @@ impl MirrorFlags {
     /// `Py_REFCNT(result) == 1` reuse checks). Released when the x2 object dies (`orphan`);
     /// never a root ([`c_count`]).
     pub const X2_REF: u16 = 0x2000;
+    /// One bit of per-object state owned by the kind's operations (`DateTime`: the `fold` its
+    /// mirror last filled or synced, `datetime::sync`), so it needs no bytes after the
+    /// CPython struct, where C subtypes keep their fields.
+    pub const KIND_BIT: u16 = 0x4000;
 }
 
 /// The references C code holds to `op`: its count without the binding's own
@@ -1391,13 +1395,8 @@ unsafe fn static_value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     if let Some(&index) = state.static_instances.get(&op.addr()) {
         return Ok(state.roots[index]);
     }
-    // SAFETY: valid type object.
-    let Some(ty) = (unsafe { type_of_c(ob_type) }) else {
-        return Err(rt.raise(
-            Exc::SystemError,
-            "the type of a static C object is not ready",
-        ));
-    };
+    // SAFETY: valid type object; readied first if needed, as for an extension block.
+    let ty = unsafe { crate::types::ensure_ready(rt, ob_type) }?;
     let companion = cobject::alloc(rt, ty, op.addr())?;
     let companion_value = companion.value(rt);
     // SAFETY: after init.
@@ -1410,13 +1409,16 @@ unsafe fn static_value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 }
 
 /// Creates the companion of an unbound extension block and binds it.
+///
+/// An instance of a static type C has not readied yet readies the type first: CPython lets
+/// `PyObject_New` run before `PyType_Ready` and readies the type when the object is first used
+/// (`PyObject_GenericGetAttr`); f2py's `PyFortran_Type` instances reach the module dict before
+/// its `PyInit_*` readies the type (scipy's `_fblas`).
 unsafe fn bind_native(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     // SAFETY: valid object (caller contract).
     let ob_type = unsafe { (*op).ob_type };
     // SAFETY: valid type object.
-    let Some(ty) = (unsafe { type_of_c(ob_type) }) else {
-        return Err(rt.raise(Exc::SystemError, "the type of a C object is not ready"));
-    };
+    let ty = unsafe { crate::types::ensure_ready(rt, ob_type) }?;
     let companion = cobject::alloc(rt, ty, op.addr())?;
     let companion_value = companion.value(rt);
     // SAFETY: the block has no value and the fresh companion no C object.

@@ -51,3 +51,102 @@ show("dict missing", lambda: d["nope"])
 show("del missing", lambda: d.__delitem__("nope"))
 show("dict repr", lambda: repr(m.CountingDict(k=1)))
 show("dict copy", lambda: type(d.copy()).__name__)
+
+failure = m.Failure(7, "bad thing")
+show("failure", lambda: (failure.code, failure.args, str(failure), isinstance(failure, ValueError)))
+show("failure type", lambda: (type(failure).__name__, type(failure).__mro__[1].__name__))
+show("failure bad", lambda: m.Failure())
+try:
+    raise m.Failure(3, "raised")
+except ValueError as error:
+    show("failure raised", lambda: (type(error).__name__, error.code, error.args))
+
+
+class PyError(m.Error):
+    def __init__(self, *args):
+        super().__init__(*args)
+
+
+error = m.Error("x", 1)
+show("error", lambda: (error.args, str(error), error.inits, isinstance(error, Exception)))
+show("error subclass", lambda: (lambda e: (type(e).__name__, e.args, e.inits))(PyError("y")))
+try:
+    raise m.Error("raised")
+except Exception as caught:
+    show("error raised", lambda: (type(caught).__name__, caught.args))
+
+
+class Holder:
+    label = m.static_property(lambda owner: "label of " + owner.__name__)
+
+
+show("static property", lambda: (Holder.label, Holder().label, type(Holder.__dict__["label"]).__name__))
+
+
+class PyStamp(m.Stamp):
+    def __new__(cls):
+        return m.Stamp.__new__(cls, 2001, 2, 3)
+
+
+stamp = m.Stamp(2000, 1, 2)
+show("stamp", lambda: (type(stamp).__name__, stamp.year, stamp.month, stamp.day, stamp.tag))
+py_stamp = PyStamp()
+show("py stamp", lambda: (type(py_stamp).__name__, py_stamp.year, py_stamp.day, py_stamp.tag,
+                         isinstance(py_stamp, __import__("datetime").datetime)))
+
+
+class PlainSub(m.Plain):
+    __slots__ = ()
+
+    def __new__(cls):
+        return object.__new__(cls)
+
+
+show("plain object.__new__", lambda: (type(object.__new__(m.Plain)).__name__, object.__new__(m.Plain).n))
+show("plain subclass", lambda: (lambda p: (type(p).__name__, p.n))(PlainSub()))
+
+
+class OwnedSub(m.Owned):
+    __slots__ = ()
+
+
+def refused(thunk):
+    try:
+        thunk()
+    except TypeError as error:
+        return "is not safe" in str(error)
+    return "accepted"
+
+
+show("owned object.__new__", lambda: (refused(lambda: object.__new__(m.Owned)),
+                                      refused(lambda: object.__new__(OwnedSub))))
+
+
+class Tick(m.Tick):
+    def __new__(cls, value):
+        return m.Tick.__new__(cls, value)
+
+
+show("tick", lambda: (lambda t: (type(t).__name__, t.year, t.month, t.day, t._year, t._value))(m.Tick(30005)))
+show("py tick", lambda: (lambda t: (type(t).__name__, t.year, t.month, t._year, t._value, t.isoformat()))(Tick(56007)))
+
+
+import gc
+import datetime as _dt
+
+ticks = [m.Tick(1000 * i + i % 12) for i in range(40)] + [Tick(2000 + i) for i in range(10)]
+gc.collect()
+noise = [_dt.datetime(2000 + i % 50, 1 + i % 12, 1, tzinfo=_dt.timezone.utc) for i in range(200)]
+noise += [m.Stamp(1990 + i % 30, 1, 1 + i % 28) for i in range(50)]
+del noise
+gc.collect()
+show("tick fields", lambda: (all(t._value == (1000 * i + i % 12 if i < 40 else 2000 + i - 40)
+                                 for i, t in enumerate(ticks)),
+                             all(t._year == t.year for t in ticks),
+                             sorted({type(t).__name__ for t in ticks}),
+                             ticks[7] == m.Tick(7007), hash(ticks[7]) == hash(m.Tick(7007))))
+before = m.tick_deallocs()
+del ticks
+gc.collect()
+gc.collect()
+show("tick deallocs", lambda: m.tick_deallocs() - before >= 50)

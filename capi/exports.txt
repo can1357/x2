@@ -1222,6 +1222,8 @@ function _PyDict_NewPresized
 function _PyDict_Pop
 function _PyErr_BadInternalCall
 function _PyErr_ChainExceptions1
+function _PyEval_SliceIndex
+function _PyEval_SliceIndexNotNone
 data _PyImport_FrozenBootstrap
 data _PyImport_FrozenStdlib
 data _PyImport_FrozenTest
@@ -1327,6 +1329,8 @@ function _Py_FatalErrorFunc
 function _Py_HashDouble
 function _Py_IncRef
 function _Py_NegativeRefcount
+function _Py_NewReference
+function _Py_NewReferenceNoTotal
 data _Py_NoneStruct
 data _Py_NotImplementedStruct
 function _Py_SetRefcnt

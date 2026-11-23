@@ -20,8 +20,9 @@ use core::ptr::null_mut;
 use abi::Value;
 use objects::{Gc, PyResult, Rt, Type, attribute, attrs, call, container, int, intern, mro, tuple};
 
+use crate::datetime_fields;
 use crate::ffi::{Py_hash_t, PyObject, PyTypeObject};
-use crate::mirror::{self, KindOps, MirrorKind};
+use crate::mirror::{self, KindOps, MirrorFlags, MirrorKind};
 use crate::refcnt;
 
 /// `PyDateTime_CAPI` (CPython 3.15 `Include/datetime.h`).
@@ -186,13 +187,6 @@ const _: () = {
     assert!(size_of::<DeltaObject>() == 40);
 };
 
-/// Offset of the private category byte after the largest CPython struct.
-const CATEGORY_OFFSET: usize = size_of::<DateTimeObject>();
-/// Offset of the private copy of the `fold` field as last filled or synced ([`sync`]).
-const SYNCED_FOLD_OFFSET: usize = CATEGORY_OFFSET + 1;
-/// Size of every datetime mirror: the largest struct plus the two private bytes, rounded.
-const MIRROR_SIZE: usize = CATEGORY_OFFSET + 8;
-
 /// Which CPython struct a datetime mirror has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -242,9 +236,41 @@ pub fn is_instance(ty: Gc<Type>) -> bool {
     category(ty).is_some()
 }
 
-/// Size of a datetime mirror.
-const fn datetime_size(_rt: &Rt, _value: Value) -> usize {
-    MIRROR_SIZE
+/// The struct of a datetime mirror, from its type: the mirror keeps nothing after the CPython
+/// struct, where a C subtype's fields start (pandas' `_Timestamp`).
+///
+/// # Safety
+/// `op` is a valid object.
+unsafe fn category_of(op: *mut PyObject) -> Option<Category> {
+    // SAFETY: a valid object has a valid type (caller contract).
+    unsafe { mirror::type_of_c((*op).ob_type) }.and_then(category)
+}
+
+/// Size of a datetime mirror: its CPython struct (a C subtype's own size is the larger one
+/// `mirror::create` takes).
+fn datetime_size(rt: &Rt, value: Value) -> usize {
+    match category(rt.type_of(value)) {
+        Some(Category::Date) => size_of::<DateObject>(),
+        Some(Category::Time) => size_of::<TimeObject>(),
+        Some(Category::Delta) => size_of::<DeltaObject>(),
+        Some(Category::DateTime) | None => size_of::<DateTimeObject>(),
+    }
+}
+
+/// Records `fold` as the value the mirror's `fold` field was last filled or synced with.
+///
+/// # Safety
+/// `op` is a headed mirror.
+unsafe fn set_synced_fold(op: *mut PyObject, fold: u8) {
+    // SAFETY: a headed mirror (caller contract).
+    unsafe {
+        let head = mirror::head(op);
+        if fold == 0 {
+            (*head).flags &= !MirrorFlags::KIND_BIT;
+        } else {
+            (*head).flags |= MirrorFlags::KIND_BIT;
+        }
+    }
 }
 
 /// Slot `name` of `value` as a C int (0 when unset or not an int).
@@ -254,12 +280,12 @@ fn int_slot(rt: &mut Rt, value: Value, name: &'static str) -> PyResult<i64> {
     Ok(int::to_i64(slot).unwrap_or(0))
 }
 
-/// Slot `_tzinfo` of `value` as an owned C reference, null for `None`.
+/// The `tzinfo` field of `value` as an owned C reference, null for `None`.
 ///
 /// # Safety
 /// After [`crate::init`].
 unsafe fn tzinfo_slot(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
-    let key = intern::intern_static(rt, "_tzinfo")?;
+    let key = intern::intern_static(rt, datetime_fields::TZINFO)?;
     let tzinfo = attrs::generic_getattr(rt, value, key)?.unwrap_or(Value::NONE);
     if tzinfo.is_none() {
         return Ok(null_mut());
@@ -276,19 +302,17 @@ const fn micro_bytes(us: i64) -> [u8; 3] {
 /// Fills the CPython fields of a fresh datetime mirror from the instance's slots.
 ///
 /// # Safety
-/// `op` is a fresh mirror of `value` of [`MIRROR_SIZE`] bytes (`KindOps` contract).
+/// `op` is a fresh mirror of `value` of at least [`datetime_size`] bytes (`KindOps` contract).
 unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
     let Some(kind) = category(rt.type_of(value)) else {
         return Ok(());
     };
-    // SAFETY: the mirror has room for the category byte.
-    unsafe { op.cast::<u8>().add(CATEGORY_OFFSET).write(kind as u8) };
     match kind {
         Category::Date | Category::DateTime => {
             let (year, month, day) = (
-                int_slot(rt, value, "_year")?,
-                int_slot(rt, value, "_month")?,
-                int_slot(rt, value, "_day")?,
+                int_slot(rt, value, datetime_fields::YEAR)?,
+                int_slot(rt, value, datetime_fields::MONTH)?,
+                int_slot(rt, value, datetime_fields::DAY)?,
             );
             let date = [(year >> 8) as u8, year as u8, month as u8, day as u8];
             if kind == Category::Date {
@@ -301,11 +325,11 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
                 return Ok(());
             }
             let (hour, minute, second, us, fold) = (
-                int_slot(rt, value, "_hour")?,
-                int_slot(rt, value, "_minute")?,
-                int_slot(rt, value, "_second")?,
-                int_slot(rt, value, "_microsecond")?,
-                int_slot(rt, value, "_fold")?,
+                int_slot(rt, value, datetime_fields::HOUR)?,
+                int_slot(rt, value, datetime_fields::MINUTE)?,
+                int_slot(rt, value, datetime_fields::SECOND)?,
+                int_slot(rt, value, datetime_fields::MICROSECOND)?,
+                int_slot(rt, value, datetime_fields::FOLD)?,
             );
             // SAFETY: after init.
             let tzinfo = unsafe { tzinfo_slot(rt, value) }?;
@@ -329,16 +353,16 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
                 ];
                 (*fields).fold = fold as u8;
                 (*fields).tzinfo = tzinfo;
-                op.cast::<u8>().add(SYNCED_FOLD_OFFSET).write(fold as u8);
+                set_synced_fold(op, fold as u8);
             }
         }
         Category::Time => {
             let (hour, minute, second, us, fold) = (
-                int_slot(rt, value, "_hour")?,
-                int_slot(rt, value, "_minute")?,
-                int_slot(rt, value, "_second")?,
-                int_slot(rt, value, "_microsecond")?,
-                int_slot(rt, value, "_fold")?,
+                int_slot(rt, value, datetime_fields::HOUR)?,
+                int_slot(rt, value, datetime_fields::MINUTE)?,
+                int_slot(rt, value, datetime_fields::SECOND)?,
+                int_slot(rt, value, datetime_fields::MICROSECOND)?,
+                int_slot(rt, value, datetime_fields::FOLD)?,
             );
             // SAFETY: after init.
             let tzinfo = unsafe { tzinfo_slot(rt, value) }?;
@@ -351,14 +375,14 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
                 (*fields).data = [hour as u8, minute as u8, second as u8, u0, u1, u2];
                 (*fields).fold = fold as u8;
                 (*fields).tzinfo = tzinfo;
-                op.cast::<u8>().add(SYNCED_FOLD_OFFSET).write(fold as u8);
+                set_synced_fold(op, fold as u8);
             }
         }
         Category::Delta => {
             let (days, seconds, us) = (
-                int_slot(rt, value, "_days")?,
-                int_slot(rt, value, "_seconds")?,
-                int_slot(rt, value, "_microseconds")?,
+                int_slot(rt, value, datetime_fields::DAYS)?,
+                int_slot(rt, value, datetime_fields::SECONDS)?,
+                int_slot(rt, value, datetime_fields::MICROSECONDS)?,
             );
             let fields = op.cast::<DeltaObject>();
             // SAFETY: a Delta mirror is at least a `PyDateTime_Delta`.
@@ -374,7 +398,7 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
 }
 
 /// Carries a C write to the `fold` field of a bound datetime or time mirror over to the
-/// instance (`_fold` set, the cached `_hashcode` reset), when the object crosses back into
+/// instance (its `fold` field set, the cached hash reset), when the object crosses back into
 /// Python (`mirror::value`).
 ///
 /// CPython's C code sets `fold` on a datetime it has just created (`_zoneinfo`'s `fromutc`
@@ -383,31 +407,25 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
 /// # Safety
 /// `op` is a bound mirror of kind [`MirrorKind::DateTime`] whose value is `value`.
 pub unsafe fn sync(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
-    let base = op.cast::<u8>();
-    // SAFETY: the category byte was written by `datetime_init` (0 when it filled nothing);
-    // the struct matches the category.
+    // SAFETY: the struct matches the category of the mirror's type (`datetime_init`).
     let fold = unsafe {
-        let kind = base.add(CATEGORY_OFFSET).read();
-        if kind == Category::DateTime as u8 {
-            (*op.cast::<DateTimeObject>()).fold
-        } else if kind == Category::Time as u8 {
-            (*op.cast::<TimeObject>()).fold
-        } else {
-            return Ok(());
+        match category_of(op) {
+            Some(Category::DateTime) => (*op.cast::<DateTimeObject>()).fold,
+            Some(Category::Time) => (*op.cast::<TimeObject>()).fold,
+            _ => return Ok(()),
         }
     };
-    // SAFETY: the private byte is inside the mirror.
-    let synced = unsafe { base.add(SYNCED_FOLD_OFFSET) };
-    // SAFETY: as above.
-    if unsafe { synced.read() } == fold {
+    // SAFETY: a bound mirror is headed.
+    let synced = u8::from(unsafe { mirror::flags_of(op) } & MirrorFlags::KIND_BIT != 0);
+    if synced == fold {
         return Ok(());
     }
     // SAFETY: as above.
-    unsafe { synced.write(fold) };
-    let fold_key = intern::intern_static(rt, "_fold")?;
+    unsafe { set_synced_fold(op, fold) };
+    let fold_key = intern::intern_static(rt, datetime_fields::FOLD)?;
     let fold_value = int::from_i64(rt, i64::from(fold))?;
     attrs::generic_setattr(rt, value, fold_key, Some(fold_value))?;
-    let hash_key = intern::intern_static(rt, "_hashcode")?;
+    let hash_key = intern::intern_static(rt, datetime_fields::HASHCODE)?;
     let unset = int::from_i64(rt, -1)?;
     attrs::generic_setattr(rt, value, hash_key, Some(unset))
 }
@@ -418,16 +436,13 @@ pub unsafe fn sync(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()>
 /// # Safety
 /// `op` is a `DateTime` mirror.
 pub unsafe fn visit_owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
-    // SAFETY: the category byte was written by `datetime_init` (0 when it filled nothing).
-    let kind = unsafe { op.cast::<u8>().add(CATEGORY_OFFSET).read() };
-    // SAFETY: the struct matches the category; the field is null or an owned reference.
+    // SAFETY: the struct matches the category of the mirror's type (`datetime_init`); the
+    // field is null or an owned reference.
     let tzinfo = unsafe {
-        if kind == Category::DateTime as u8 {
-            (*op.cast::<DateTimeObject>()).tzinfo
-        } else if kind == Category::Time as u8 {
-            (*op.cast::<TimeObject>()).tzinfo
-        } else {
-            return;
+        match category_of(op) {
+            Some(Category::DateTime) => (*op.cast::<DateTimeObject>()).tzinfo,
+            Some(Category::Time) => (*op.cast::<TimeObject>()).tzinfo,
+            _ => return,
         }
     };
     if !tzinfo.is_null() {
@@ -440,16 +455,13 @@ pub unsafe fn visit_owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
 /// # Safety
 /// `op` is a datetime mirror being released (`KindOps` contract).
 unsafe fn datetime_clear(_rt: &mut Rt, op: *mut PyObject) {
-    // SAFETY: the category byte was written by `datetime_init` (0 when it filled nothing).
-    let kind = unsafe { op.cast::<u8>().add(CATEGORY_OFFSET).read() };
-    // SAFETY: the struct matches the category; the field is null or an owned reference.
+    // SAFETY: the struct matches the category of the mirror's type (`datetime_init`); the
+    // field is null or an owned reference.
     unsafe {
-        let field = if kind == Category::DateTime as u8 {
-            &raw mut (*op.cast::<DateTimeObject>()).tzinfo
-        } else if kind == Category::Time as u8 {
-            &raw mut (*op.cast::<TimeObject>()).tzinfo
-        } else {
-            return;
+        let field = match category_of(op) {
+            Some(Category::DateTime) => &raw mut (*op.cast::<DateTimeObject>()).tzinfo,
+            Some(Category::Time) => &raw mut (*op.cast::<TimeObject>()).tzinfo,
+            _ => return,
         };
         let tzinfo = field.read();
         field.write(null_mut());
@@ -528,6 +540,20 @@ unsafe fn kept(rt: &mut Rt, owner: Value, name: &'static str) -> PyResult<*mut P
     }
 }
 
+/// CPython's `tp_basicsize` of the capsule's static types (`sizeof` their structs); their
+/// item sizes and dict and weakref offsets are 0.
+const STATIC_SIZES: [(&str, i64); 6] = [
+    ("date", size_of::<DateObject>() as i64),
+    ("datetime", size_of::<DateTimeObject>() as i64),
+    ("time", size_of::<TimeObject>() as i64),
+    ("timedelta", size_of::<DeltaObject>() as i64),
+    ("tzinfo", size_of::<PyObject>() as i64),
+    (
+        "timezone",
+        (size_of::<PyObject>() + 2 * size_of::<*mut PyObject>()) as i64,
+    ),
+];
+
 /// [`kept`] for the class `module.name`, whose type object takes the face of CPython's static
 /// type `datetime.<name>` (`types::mirror::present_as_static`): C types such as a static
 /// `tzinfo` subclass may derive from it.
@@ -540,8 +566,15 @@ unsafe fn kept_type(rt: &mut Rt, module: Value, name: &'static str) -> PyResult<
     // SAFETY: a kept, valid object.
     let value = unsafe { mirror::value(rt, op) }?;
     if let Some(ty) = Gc::<Type>::downcast(value) {
+        let basic = STATIC_SIZES
+            .iter()
+            .find_map(|&(class, basic)| (class == name).then_some(basic))
+            .expect("every class of the capsule has a CPython size");
+        let sizes = [basic, 0, 0, 0];
         // SAFETY: forwarded caller contract.
-        unsafe { crate::types::mirror::present_as_static(rt, ty, &format!("datetime.{name}")) }?;
+        unsafe {
+            crate::types::mirror::present_as_static(rt, ty, &format!("datetime.{name}"), sizes)
+        }?;
     }
     Ok(op)
 }

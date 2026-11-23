@@ -1009,20 +1009,31 @@ unsafe fn from_slots_or_spec(
         // SAFETY: a valid type object (caller contract).
         unsafe { super::ensure_ready(rt, metaclass) }?
     };
-    let meta = mro::calculate_metaclass(rt, meta_requested, bases)?;
+    let mut meta = mro::calculate_metaclass(rt, meta_requested, bases)?;
     // SAFETY: after init.
-    let meta_tp = unsafe { type_to_c(rt, meta) }?;
+    let mut meta_tp = unsafe { type_to_c(rt, meta) }?;
     // SAFETY: valid type objects.
-    unsafe {
+    let custom_new = unsafe {
         let type_new = (*type_type()).tp_new.map(|f| f as *const c_void);
-        if let Some(new) = (*meta_tp).tp_new
-            && Some(new as *const c_void) != type_new
-        {
+        (*meta_tp)
+            .tp_new
+            .is_some_and(|new| Some(new as *const c_void) != type_new)
+    };
+    if custom_new {
+        if !metaclass.is_null() {
             return Err(rt.raise(
                 Exc::TypeError,
                 "Metaclasses with custom tp_new are not supported.",
             ));
         }
+        // No metaclass requested, but a base's metaclass has its own `tp_new` (Cython's
+        // `cdef class KeyValueMetadata(_Metadata, Mapping)`, whose `Mapping` is an
+        // `abc.ABCMeta` class): CPython refuses, but x2's headers put Cython on this path
+        // where CPython builds have Cython make a static type, which `PyType_Ready` leaves an
+        // instance of `type`. The type is made an instance of `type` the same way (ADR 0178).
+        meta = rt.ty(BuiltinType::Type);
+        // SAFETY: after init.
+        meta_tp = unsafe { type_to_c(rt, meta) }?;
     }
 
     // Sizes and special offsets.

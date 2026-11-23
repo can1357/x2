@@ -55,6 +55,7 @@ pub mod cell;
 pub mod context;
 pub(crate) mod cycles;
 pub(crate) mod datetime;
+pub mod datetime_fields;
 pub mod dict;
 pub(crate) mod eval;
 pub mod fileobject;

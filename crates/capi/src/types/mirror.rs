@@ -129,7 +129,7 @@ unsafe fn kind_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()
             },
         )?;
         let result = fill_mirror(rt, tp, ty);
-        if let Some(record) = record(tp) {
+        if let Some(record) = super::record(tp) {
             record.busy = false;
             if result.is_ok() {
                 record.version = ty.version.get();
@@ -142,8 +142,11 @@ unsafe fn kind_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()
 /// The type object of `ty`, a Python class standing in for a CPython static type named
 /// `qualified` (`module.Name`; the classes of the datetime C API over `_pydatetime`), with
 /// the face of a static type: no `Py_TPFLAGS_HEAPTYPE` (so static C types may derive from
-/// it, and `PyType_GetModule` refuses it) and `qualified` as `tp_name` (`%T`, `_PyType_Name`).
-/// Borrowed, like [`type_to_c`]'s result.
+/// it, and `PyType_GetModule` refuses it), `qualified` as `tp_name` (`%T`, `_PyType_Name`),
+/// CPython's `sizes` (`[tp_basicsize, tp_itemsize, tp_dictoffset, tp_weaklistoffset]`, also
+/// `__basicsize__` and friends: C subtypes lay their fields out after the CPython struct), the
+/// static type's slot bridges (`slots_rev::NEAREST`) and deallocator chain ends
+/// ([`static_face_dealloc`]). Borrowed, like [`type_to_c`]'s result.
 ///
 /// # Safety
 /// After init.
@@ -151,6 +154,7 @@ pub(crate) unsafe fn present_as_static(
     rt: &mut Rt,
     ty: Gc<Type>,
     qualified: &str,
+    sizes: [i64; 4],
 ) -> PyResult<*mut PyTypeObject> {
     // SAFETY: after init (caller contract).
     let tp = unsafe { type_to_c(rt, ty) }?;
@@ -166,7 +170,14 @@ pub(crate) unsafe fn present_as_static(
         let name = CString::new(qualified).unwrap_or_default();
         (*tp).tp_name = name.as_ptr();
         record.name = Some(name);
-        (*tp).tp_flags &= !Py_TPFLAGS_HEAPTYPE;
+        ty.c_sizes.set(Some(sizes));
+        // The mirror was filled before the face: refill it as the static type.
+        record.busy = true;
+        let result = fill_mirror(rt, tp, ty);
+        if let Some(record) = super::record(tp) {
+            record.busy = false;
+        }
+        result?;
     }
     Ok(tp)
 }
@@ -219,6 +230,8 @@ pub(crate) unsafe fn fill_mirror(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type
     // SAFETY: after init.
     let layout_tp = unsafe { layout_base(rt, ty) };
     let heap_class = ty.has_flags(TypeFlags::HEAP_TYPE);
+    // SAFETY: a type mirror (caller contract); the record reference ends here.
+    let static_face = unsafe { record(tp) }.is_some_and(|record| record.static_face);
     // SAFETY: valid type objects (caller contract); owned fields are swapped through
     // `sync_field`.
     unsafe {
@@ -241,8 +254,14 @@ pub(crate) unsafe fn fill_mirror(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type
         } else {
             (*tp).tp_weaklistoffset = 0;
         }
-        if record(tp).is_some_and(|record| record.static_face) {
+        if static_face {
             flags &= !Py_TPFLAGS_HEAPTYPE;
+            // CPython's struct size (`present_as_static`), which C subtypes lay their fields
+            // after; the mirror of an instance is sized by its datetime kind.
+            if let Some([basic, item, _, _]) = ty.c_sizes.get() {
+                (*tp).tp_basicsize = basic as isize;
+                (*tp).tp_itemsize = item as isize;
+            }
         }
         (*tp).tp_flags = flags;
 
@@ -277,9 +296,17 @@ pub(crate) unsafe fn fill_mirror(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type
             (*layout_tp).tp_alloc.or(Some(PyType_GenericAlloc))
         };
         (*tp).tp_free = Some(PyObject_GC_Del);
-        (*tp).tp_dealloc = Some(subtype_dealloc);
-        (*tp).tp_traverse = Some(subtype_traverse);
-        (*tp).tp_clear = Some(subtype_clear);
+        // A static face ends the chains of its C subtypes' slots, which call it as their
+        // base's (Cython's `tp_dealloc` of `_Timestamp` calls `datetime`'s).
+        if static_face {
+            (*tp).tp_dealloc = Some(static_face_dealloc);
+            (*tp).tp_traverse = Some(static_face_traverse);
+            (*tp).tp_clear = Some(static_face_clear);
+        } else {
+            (*tp).tp_dealloc = Some(subtype_dealloc);
+            (*tp).tp_traverse = Some(subtype_traverse);
+            (*tp).tp_clear = Some(subtype_clear);
+        }
         (*tp).tp_is_gc = (*layout_tp).tp_is_gc;
         (*tp).tp_del = None;
         let keeps_call = (*layout_tp).tp_flags & Py_TPFLAGS_HAVE_VECTORCALL != 0
@@ -401,6 +428,74 @@ unsafe fn kind_clear(_rt: &mut Rt, op: *mut PyObject) {
     }
 }
 
+/// The base of `op`'s type whose C slot (`slot` of a type) a mirror's slot chains to.
+///
+/// From a mirror's own slot (`from_face` false: `op`'s type is a class), the first type of the
+/// base chain whose slot is neither `own` nor `face`. From a static face's slot (`from_face`:
+/// a C subtype's slot calls its base's, Cython's `tp_dealloc` the `datetime` face's), the same
+/// walk resumed after the nearest type whose slot is `face`, as CPython's `datetime_dealloc`
+/// is the end of that chain; restarting at `type(op)` would call the C subtype's slot again.
+///
+/// # Safety
+/// `op` is a valid object with a valid type.
+unsafe fn chained_base(
+    op: *mut PyObject,
+    slot: impl Fn(*mut PyTypeObject) -> *const c_void,
+    own: *const c_void,
+    face: *const c_void,
+    from_face: bool,
+) -> *mut PyTypeObject {
+    // SAFETY: valid type objects along the base chain (caller contract).
+    unsafe {
+        let mut base = (*op).ob_type;
+        if from_face {
+            while !base.is_null() && slot(base) != face {
+                base = (*base).tp_base;
+            }
+        }
+        while !base.is_null() && (slot(base) == own || slot(base) == face) {
+            base = (*base).tp_base;
+        }
+        base
+    }
+}
+
+/// `tp_dealloc` of `ty`.
+unsafe fn dealloc_of(tp: *mut PyTypeObject) -> *const c_void {
+    // SAFETY: a valid type object (caller contract).
+    unsafe { (*tp).tp_dealloc }.map_or(core::ptr::null(), |f| f as *const c_void)
+}
+
+/// `tp_traverse` of `ty`.
+unsafe fn traverse_of(tp: *mut PyTypeObject) -> *const c_void {
+    // SAFETY: a valid type object (caller contract).
+    unsafe { (*tp).tp_traverse }.map_or(core::ptr::null(), |f| f as *const c_void)
+}
+
+/// `tp_clear` of `ty`.
+unsafe fn clear_of(tp: *mut PyTypeObject) -> *const c_void {
+    // SAFETY: a valid type object (caller contract).
+    unsafe { (*tp).tp_clear }.map_or(core::ptr::null(), |f| f as *const c_void)
+}
+
+/// The deallocator [`chained_base`] finds, or `type(op)`'s `tp_free` (the builtin mirror
+/// release without one).
+///
+/// # Safety
+/// `op` is a dying object.
+unsafe fn chain_dealloc(op: *mut PyObject, base: *mut PyTypeObject) {
+    // SAFETY: a dying object with a valid type (caller contract).
+    unsafe {
+        match base.as_ref().and_then(|base| base.tp_dealloc) {
+            Some(dealloc) => dealloc(op),
+            None => match (*(*op).ob_type).tp_free {
+                Some(free) => free(op.cast()),
+                None => crate::mirror::builtin_dealloc(op),
+            },
+        }
+    }
+}
+
 /// `tp_dealloc` of mirrors (CPython's `subtype_dealloc`): chains to the deallocator of the
 /// nearest base that has its own, and releases the instance's reference to a heap type
 /// whose base is not one. Plain mirrors of x2 objects are freed as builtin mirrors.
@@ -411,13 +506,13 @@ pub(crate) unsafe extern "C" fn subtype_dealloc(op: *mut PyObject) {
     // SAFETY: a dying object with a valid type (caller contract).
     unsafe {
         let tp = (*op).ob_type;
-        let mut base = tp;
-        while !base.is_null()
-            && (*base).tp_dealloc.map(|f| f as *const c_void)
-                == Some(subtype_dealloc as *const c_void)
-        {
-            base = (*base).tp_base;
-        }
+        let base = chained_base(
+            op,
+            |tp| dealloc_of(tp),
+            subtype_dealloc as *const c_void,
+            static_face_dealloc as *const c_void,
+            false,
+        );
         let needs_decref = (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE != 0
             && (base.is_null() || (*base).tp_flags & Py_TPFLAGS_HEAPTYPE == 0)
             && crate::mirror::flags_of(op) & crate::mirror::MirrorFlags::NATIVE != 0;
@@ -425,18 +520,31 @@ pub(crate) unsafe extern "C" fn subtype_dealloc(op: *mut PyObject) {
         if needs_decref {
             refcnt::incref(owner);
         }
-        match base.as_ref().and_then(|base| base.tp_dealloc) {
-            Some(dealloc) => dealloc(op),
-            None => match (*tp).tp_free {
-                Some(free) => free(op.cast()),
-                None => crate::mirror::builtin_dealloc(op),
-            },
-        }
+        chain_dealloc(op, base);
         if needs_decref {
             // The instance's own reference (taken by its allocation) and ours.
             refcnt::decref(owner);
             refcnt::decref(owner);
         }
+    }
+}
+
+/// `tp_dealloc` of a static face (`present_as_static`): the end of a C subtype's
+/// deallocator chain, as CPython's `datetime_dealloc` is (see [`chained_base`]).
+///
+/// # Safety
+/// Called by `_Py_Dealloc`/deallocator chains with a dying object.
+unsafe extern "C" fn static_face_dealloc(op: *mut PyObject) {
+    // SAFETY: a dying object with a valid type (caller contract).
+    unsafe {
+        let base = chained_base(
+            op,
+            |tp| dealloc_of(tp),
+            subtype_dealloc as *const c_void,
+            static_face_dealloc as *const c_void,
+            true,
+        );
+        chain_dealloc(op, base);
     }
 }
 
@@ -452,13 +560,13 @@ unsafe extern "C" fn subtype_traverse(
     // SAFETY: a valid object with a valid type (caller contract).
     unsafe {
         let tp = (*op).ob_type;
-        let mut base = tp;
-        while !base.is_null()
-            && (*base).tp_traverse.map(|f| f as *const c_void)
-                == Some(subtype_traverse as *const c_void)
-        {
-            base = (*base).tp_base;
-        }
+        let base = chained_base(
+            op,
+            |tp| traverse_of(tp),
+            subtype_traverse as *const c_void,
+            static_face_traverse as *const c_void,
+            false,
+        );
         if (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE != 0
             && (base.is_null() || (*base).tp_flags & Py_TPFLAGS_HEAPTYPE == 0)
             && let Some(visit) = visit
@@ -475,19 +583,65 @@ unsafe extern "C" fn subtype_traverse(
     }
 }
 
+/// `tp_traverse` of a static face: the rest of a C subtype's traversal chain past the face
+/// (see [`chained_base`]).
+///
+/// # Safety
+/// Called by C traversal with a valid object.
+unsafe extern "C" fn static_face_traverse(
+    op: *mut PyObject,
+    visit: visitproc,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: a valid object with a valid type (caller contract).
+    unsafe {
+        let base = chained_base(
+            op,
+            |tp| traverse_of(tp),
+            subtype_traverse as *const c_void,
+            static_face_traverse as *const c_void,
+            true,
+        );
+        match base.as_ref().and_then(|base| base.tp_traverse) {
+            Some(traverse) => traverse(op, visit, arg),
+            None => 0,
+        }
+    }
+}
+
 /// `tp_clear` of mirrors (CPython's `subtype_clear`).
 ///
 /// # Safety
 /// Called by C code with a valid object.
 unsafe extern "C" fn subtype_clear(op: *mut PyObject) -> c_int {
     // SAFETY: a valid object with a valid type (caller contract).
+    unsafe { clear_chain(op, false) }
+}
+
+/// `tp_clear` of a static face: the rest of a C subtype's clear chain past the face (see
+/// [`chained_base`]).
+///
+/// # Safety
+/// Called by C code with a valid object.
+unsafe extern "C" fn static_face_clear(op: *mut PyObject) -> c_int {
+    // SAFETY: a valid object with a valid type (caller contract).
+    unsafe { clear_chain(op, true) }
+}
+
+/// The `tp_clear` [`chained_base`] finds, run on `op`.
+///
+/// # Safety
+/// `op` is a valid object.
+unsafe fn clear_chain(op: *mut PyObject, from_face: bool) -> c_int {
+    // SAFETY: a valid object with a valid type (caller contract).
     unsafe {
-        let mut base = (*op).ob_type;
-        while !base.is_null()
-            && (*base).tp_clear.map(|f| f as *const c_void) == Some(subtype_clear as *const c_void)
-        {
-            base = (*base).tp_base;
-        }
+        let base = chained_base(
+            op,
+            |tp| clear_of(tp),
+            subtype_clear as *const c_void,
+            static_face_clear as *const c_void,
+            from_face,
+        );
         match base.as_ref().and_then(|base| base.tp_clear) {
             Some(clear) => clear(op),
             None => 0,

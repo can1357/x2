@@ -5,20 +5,22 @@
 //! CPython's `update_one_slot` would: per C slot, the special methods the slot table maps to it
 //! are looked up in the type's MRO; when they all come from the same C slot of an extension type
 //! (a forward wrapper, [`super::slots_fwd`]) that C function is stored, when they come from a
-//! builtin type with dedicated bridges its bridge is stored (so `PyFloat_Type.tp_richcompare`
-//! and a Python subclass of `float` share the pointer and C code calling it on a subclass
-//! instance runs `float`'s comparison), otherwise the generic port of CPython's `slot_*`
-//! function, which looks the method up on `type(self)` at each call.
+//! builtin type its bridge is stored (so `PyFloat_Type.tp_richcompare` and a Python subclass of
+//! `float` share the pointer and C code calling it on a subclass instance runs `float`'s
+//! comparison), otherwise the generic port of CPython's `slot_*` function, which looks the
+//! method up on `type(self)` at each call.
 //!
-//! All bridges are one family of functions generic over `B`: a [`BuiltinType`] index (call
-//! that builtin's own special method, as its C slot would) or [`GENERIC`] (CPython's `slot_*`:
-//! dispatch on `type(self)`, with `SLOT1BINFULL`'s reflected-operand rules for binary
-//! operators).
+//! All bridges are one family of functions generic over `B`: a [`BuiltinType`] index with
+//! dedicated bridges (call that builtin's own special method, as its C slot would),
+//! [`NEAREST`] (the same for the static type nearest to the receiver, resolved at call time:
+//! every other builtin, and the Python classes presented as CPython static types), or
+//! [`GENERIC`] (CPython's `slot_*`: dispatch on `type(self)`, with `SLOT1BINFULL`'s
+//! reflected-operand rules for binary operators).
 
 use core::ffi::{c_int, c_void};
 use core::ptr::null;
 
-use abi::{Value, rooted};
+use abi::{ObjKind, Value, rooted};
 use objects::descr::NativeFunction;
 use objects::dict::{self, Dict};
 use objects::tuple::{self, Tuple};
@@ -44,9 +46,21 @@ use crate::object::{
 /// The `B` of the generic bridges: CPython's `slot_*` functions (dispatch on `type(self)`).
 pub const GENERIC: u8 = u8::MAX;
 
+/// The `B` of the bridges of static types without dedicated bridges: the special method of
+/// the receiver's nearest static type ([`static_owner`]: the first builtin or static-face
+/// class on the MRO of `type(self)`, or of the `subtype` argument of `tp_new`), as that
+/// type's C slot would run it. C code calls a base's slot on a subtype that overrides the
+/// method (`PyExc_Exception->tp_init(self, ...)` from an extension exception's own
+/// `tp_init`, `PyProperty_Type.tp_descr_get` from pybind11's `static_property`,
+/// `PyDateTime_DateTimeType->tp_new(NaTType, ...)` from pandas' `_NaT`), where the generic
+/// bridge would run the override again. One family serves all those types: a family per
+/// builtin would multiply the bridge code by the number of builtins.
+pub const NEAREST: u8 = u8::MAX - 1;
+
 /// The builtin types with dedicated bridges: C code calls their slots on explicit types
-/// (`PyFloat_Type.tp_richcompare(a, b)`, `PyBaseObject_Type.tp_new(t, args, kw)`). Slots of
-/// other builtin types get the generic bridges, which agree on exact instances.
+/// (`PyFloat_Type.tp_richcompare(a, b)`, `PyBaseObject_Type.tp_new(t, args, kw)`) often enough
+/// that resolving the owner at call time is not worth it. Slots of other builtin types get
+/// the [`NEAREST`] bridges.
 const DEDICATED: &[BuiltinType] = &[
     BuiltinType::Object,
     BuiltinType::Type,
@@ -69,14 +83,18 @@ const DEDICATED: &[BuiltinType] = &[
 ];
 
 /// Fills every slot of `tp` from the x2 type `ty` (CPython's `update_one_slot` for each C
-/// slot), writing only through `tp`'s suite pointers (null suites are skipped).
+/// slot), writing only through `tp`'s suite pointers (null suites are skipped). A static-face
+/// mirror (`mirror::present_as_static`) gets the [`NEAREST`] bridges where a class gets the
+/// generic ones: its Python methods are a CPython static type's C slots.
 ///
 /// # Safety
 /// After init; `tp` is a valid type object whose suite pointers are null or point to suites
 /// it owns, and whose x2 type is `ty`.
 pub unsafe fn fill(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>) -> PyResult<()> {
+    // SAFETY: a valid type object (caller contract); the record is read once here.
+    let static_face = unsafe { super::record(tp) }.is_some_and(|record| record.static_face);
     // SAFETY: forwarded caller contract.
-    unsafe { fill_slots(rt, tp, ty, false) }
+    unsafe { fill_slots(rt, tp, ty, false, static_face) }
 }
 
 unsafe fn fill_slots(
@@ -84,6 +102,7 @@ unsafe fn fill_slots(
     tp: *mut PyTypeObject,
     ty: Gc<Type>,
     builtin_slots: bool,
+    static_face: bool,
 ) -> PyResult<()> {
     for group in groups() {
         // SAFETY: a valid type object (caller contract).
@@ -91,7 +110,7 @@ unsafe fn fill_slots(
         if ptr.is_null() {
             continue;
         }
-        let function = resolve(rt, ty, group, builtin_slots)?;
+        let function = resolve(rt, ty, group, builtin_slots, static_face)?;
         // SAFETY: the slot's field inside `tp` or one of its suites.
         unsafe { *ptr = function };
     }
@@ -109,7 +128,7 @@ pub unsafe fn fill_builtin(
 ) -> PyResult<()> {
     let ty = rt.ty(builtin);
     // SAFETY: forwarded caller contract; the builtin's slot cache is ready.
-    unsafe { fill_slots(rt, tp, ty, true) }
+    unsafe { fill_slots(rt, tp, ty, true, false) }
 }
 
 /// The generic `tp_setattro` (CPython's `slot_tp_setattro`), which `hackcheck` recognizes.
@@ -127,14 +146,24 @@ fn lookup_slot(rt: &Rt, ty: Gc<Type>, name: Name, builtin_slots: bool) -> Option
     mro::lookup_name(rt, ty, name)
 }
 
-/// The function for one C slot group (CPython's `update_one_slot`).
+/// The function for one C slot group (CPython's `update_one_slot`); `static_face` types use
+/// the [`NEAREST`] bridges in place of the generic ones (where the generic family has one).
 fn resolve(
     rt: &mut Rt,
     ty: Gc<Type>,
     group: &'static [SlotDef],
     builtin_slots: bool,
+    static_face: bool,
 ) -> PyResult<*const c_void> {
     let first = &group[0];
+    let fallback = || {
+        let generic = slot_function::<GENERIC>(first.id);
+        if static_face && !generic.is_null() {
+            slot_function::<NEAREST>(first.id)
+        } else {
+            generic
+        }
+    };
     let mut specific: *const c_void = null();
     let mut generic: *const c_void = null();
     let mut use_generic = false;
@@ -163,10 +192,12 @@ fn resolve(
         match candidate(found, def, mapping_builtin) {
             Candidate::Specific { function, own_slot } => {
                 if own_slot {
-                    generic = slot_function::<GENERIC>(first.id);
+                    generic = fallback();
                 }
                 if specific.is_null() || specific == function {
                     specific = function;
+                } else if let Some(merged) = merge_with_object(first.id, specific, function) {
+                    specific = merged;
                 } else {
                     use_generic = true;
                 }
@@ -178,12 +209,12 @@ fn resolve(
                 // changed: Cython's `memoryview`) resolve the duplicate as CPython does.
                 let resolves = heap || ty.c_flags.get().is_some();
                 if resolves && slot_dups_allow_generic(rt, ty, def)? {
-                    generic = slot_function::<GENERIC>(first.id);
+                    generic = fallback();
                 }
             }
             Candidate::Python => {
                 use_generic = true;
-                generic = slot_function::<GENERIC>(first.id);
+                generic = fallback();
             }
         }
     }
@@ -192,6 +223,15 @@ fn resolve(
     } else {
         generic
     })
+}
+
+/// The [`NEAREST`] bridge when the two candidates of one slot are it and `object`'s bridge
+/// (`__eq__` of a builtin, `__lt__` inherited from `object`): the nearest static type's
+/// methods include the ones it inherits from `object`, so that bridge runs both.
+fn merge_with_object(id: c_int, a: *const c_void, b: *const c_void) -> Option<*const c_void> {
+    let nearest = slot_function::<NEAREST>(id);
+    let object = bridge(BuiltinType::Object, id)?;
+    ((a == nearest && b == object) || (a == object && b == nearest)).then_some(nearest)
 }
 
 /// CPython's `resolve_slotdups` test for a special method found as another slot's wrapper:
@@ -235,8 +275,7 @@ enum Candidate {
     /// A wrapper of another C slot with another signature under the same name
     /// (`sq_concat`'s `__add__` for `nb_add`, a builtin's sequence `__add__`): not usable.
     Mismatch,
-    /// Anything else (a Python function, another descriptor, `None`, a method of a builtin
-    /// without dedicated bridges): the generic bridge.
+    /// Anything else (a Python function, another descriptor, `None`): the generic bridge.
     Python,
 }
 
@@ -288,11 +327,12 @@ fn candidate(found: Value, def: &'static SlotDef, mapping_builtin: bool) -> Cand
     })
 }
 
-/// The dedicated bridge of `builtin` for slot `id` (`None` for builtins without dedicated
-/// bridges or slots without one).
+/// The bridge of `builtin` for slot `id`: its dedicated bridge, or the [`NEAREST`] one for
+/// builtins without dedicated bridges (`None` for slots without one).
 fn bridge(builtin: BuiltinType, id: c_int) -> Option<*const c_void> {
     if !DEDICATED.contains(&builtin) {
-        return None;
+        let function = slot_function::<NEAREST>(id);
+        return (!function.is_null()).then_some(function);
     }
     if builtin == BuiltinType::Object {
         match id {
@@ -406,23 +446,59 @@ fn slot_at(index: u8) -> Slot {
 
 /// The type whose special methods family `B` calls for `self_`.
 fn owner_of(rt: &Rt, b: u8, self_: Value) -> Gc<Type> {
-    if b == GENERIC {
-        rt.type_of(self_)
-    } else {
-        rt.ty(BuiltinType::ALL[usize::from(b)])
+    match b {
+        GENERIC => rt.type_of(self_),
+        NEAREST => static_owner(rt, rt.type_of(self_)),
+        _ => rt.ty(BuiltinType::ALL[usize::from(b)]),
     }
 }
 
-/// True when family `B` may call its builtin's method with receiver `value` (always for
-/// [`GENERIC`]).
+/// The [`NEAREST`] owner for `ty`: the first class of its MRO that is a builtin type or a
+/// static-face class (`ty` itself when none is, which the `object` at the end of every MRO
+/// rules out). Extension types are skipped: their C slots are what called the bridge.
+fn static_owner(rt: &Rt, ty: Gc<Type>) -> Gc<Type> {
+    mro::mro_types(ty)
+        .find(|&class| class.builtin.get().is_some() || is_static_face(rt, class))
+        .unwrap_or(ty)
+}
+
+/// True when `ty` is a Python class presented as a CPython static type
+/// (`mirror::present_as_static`).
+fn is_static_face(rt: &Rt, ty: Gc<Type>) -> bool {
+    if !ty.has_flags(TypeFlags::HEAP_TYPE) {
+        return false;
+    }
+    // SAFETY: bridges run after init; the record reference ends in this expression.
+    unsafe {
+        mirror::lookup(ty.value(rt))
+            .and_then(|op| super::record(op.cast()))
+            .is_some_and(|record| record.static_face)
+    }
+}
+
+/// True when family `B` may call its owner's method with receiver `value` (always for
+/// [`GENERIC`] and [`NEAREST`], whose owner comes from the receiver).
 fn fits(rt: &Rt, b: u8, value: Value) -> bool {
-    b == GENERIC || mro::is_subtype(rt.type_of(value), owner_of(rt, b, value))
+    b == GENERIC || b == NEAREST || mro::is_subtype(rt.type_of(value), owner_of(rt, b, value))
 }
 
 /// Calls the special method `slot` of family `B`'s owner on `self_`; `Ok(None)` when the
 /// owner does not define it.
 fn dunder(rt: &mut Rt, b: u8, self_: Value, slot: Slot, args: &[Value]) -> PyResult<Option<Value>> {
-    let Some(method) = owner_of(rt, b, self_).slot(slot) else {
+    let owner = owner_of(rt, b, self_);
+    method_of(rt, owner, self_, slot, args)
+}
+
+/// Calls `owner`'s special method `slot` on `self_`; `Ok(None)` when `owner` does not define
+/// it.
+fn method_of(
+    rt: &mut Rt,
+    owner: Gc<Type>,
+    self_: Value,
+    slot: Slot,
+    args: &[Value],
+) -> PyResult<Option<Value>> {
+    let Some(method) = owner.slot(slot) else {
         return Ok(None);
     };
     call::call_method_value(rt, method, self_, args, Value::NONE).map(Some)
@@ -589,7 +665,7 @@ unsafe extern "C" fn tp_call<const B: u8>(
 }
 
 /// CPython's `slot_tp_getattr_hook` (generic: the full attribute protocol of `type(self)`)
-/// or the builtin's `__getattribute__`.
+/// or the owner's `__getattribute__`, then its `__getattr__` on `AttributeError`.
 unsafe extern "C" fn tp_getattro<const B: u8>(
     object: *mut PyObject,
     name: *mut PyObject,
@@ -600,10 +676,17 @@ unsafe extern "C" fn tp_getattro<const B: u8>(
             let object = arg(rt, object)?;
             let name = arg(rt, name)?;
             if B == GENERIC {
-                attribute::getattr(rt, object, name)
-            } else {
-                required(rt, B, object, Slot::GetAttribute, &[name])
+                return attribute::getattr(rt, object, name);
             }
+            let found = required(rt, B, object, Slot::GetAttribute, &[name]);
+            if found.is_err() && rt.pending_matches(Exc::AttributeError) {
+                let owner = owner_of(rt, B, object);
+                if let Some(getattr) = owner.slot(Slot::GetAttr) {
+                    rt.clear_exception();
+                    return call::call_method_value(rt, getattr, object, &[name], Value::NONE);
+                }
+            }
+            found
         })
     }
 }
@@ -805,7 +888,7 @@ unsafe extern "C" fn tp_init<const B: u8>(
 }
 
 /// CPython's `slot_tp_new`: `type.__new__(type, *args, **kwargs)` (generic: the attribute of
-/// the type; a builtin bridge: the builtin's own `__new__`).
+/// the type; a builtin bridge: the builtin's own `__new__`; [`NEAREST`]: [`nearest_new`]).
 unsafe extern "C" fn tp_new<const B: u8>(
     subtype: *mut PyTypeObject,
     args: *mut PyObject,
@@ -841,6 +924,9 @@ unsafe extern "C" fn tp_new<const B: u8>(
             let subtype = arg(rt, subtype.cast())?;
             let args = arg(rt, args)?;
             let kwargs = arg_or_none(rt, kwargs)?;
+            if B == NEAREST {
+                return nearest_new(rt, subtype, args, kwargs);
+            }
             let new = if B == GENERIC {
                 let key = rt.name(objects::Name::New);
                 attribute::getattr(rt, subtype, key)?
@@ -860,6 +946,45 @@ unsafe extern "C" fn tp_new<const B: u8>(
             })
         })
     }
+}
+
+/// [`NEAREST`]'s `tp_new` (CPython's `BaseException_new`, `datetime_new`, ...): the `__new__`
+/// of `subtype`'s nearest static type, run with `cls = subtype`.
+///
+/// C calls it on an explicit base from an extension subtype's own `tp_new`
+/// (`PyExc_ValueError->tp_new(subtype, args, kwargs)`, a `PyO3`
+/// `#[pyclass(extends=PyValueError)]`, Cython's `cdef class _NaT(datetime)`); the generic
+/// `slot_tp_new` would look `__new__` up on `subtype` and run that subtype's constructor
+/// again. A builtin's native body runs directly ([`builtin_new`]); a static-face class's
+/// Python `__new__` runs with `subtype` marked as under construction
+/// (`Rt::with_static_construction`), so the `object.__new__(subtype)` it makes allocates as
+/// CPython's `tp_alloc` would, without the static-base safety check (an extension type with
+/// its own `tp_new` sits between them). Instances that are C blocks get no mark:
+/// `object.__new__` cannot build them.
+fn nearest_new(rt: &mut Rt, cls: Value, args: Value, kwargs: Value) -> PyResult<Value> {
+    let Some(subtype) = Gc::<Type>::downcast(cls) else {
+        return Err(rt.raise(Exc::SystemError, "bad argument to internal function"));
+    };
+    let owner = static_owner(rt, subtype);
+    if owner.builtin.get().is_some() {
+        let Some(new) = owner.slot(Slot::New) else {
+            return Err(rt.raise(Exc::AttributeError, "__new__"));
+        };
+        return with_call_args(rt, None, args, kwargs, |rt, values, kwnames| {
+            builtin_new(rt, new, cls, values, kwnames)
+        });
+    }
+    let key = rt.name(objects::Name::New);
+    let owner_value = owner.value(rt);
+    let new = attribute::getattr(rt, owner_value, key)?;
+    let marked = subtype.layout().kind != Some(ObjKind::CObject);
+    with_call_args(rt, Some(cls), args, kwargs, |rt, values, kwnames| {
+        if marked {
+            rt.with_static_construction(subtype, |rt| call::call(rt, new, values, kwnames))
+        } else {
+            call::call(rt, new, values, kwnames)
+        }
+    })
 }
 
 /// A builtin's `__new__` body run with `cls = subtype`, as C's `PyX_Type.tp_new(subtype, ...)`
@@ -1204,6 +1329,29 @@ fn builtin_binary(
     Ok(Value::NOT_IMPLEMENTED)
 }
 
+/// [`NEAREST`]'s binary operator: the operator of the static type nearest to `a` when that
+/// type's slot is this bridge (`test`), else the reflected operator of the one nearest to
+/// `other` when its slot is, else `NotImplemented` (CPython calls a type's binary slot with
+/// the operands in place, so either may be the instance of the type that owns it).
+fn nearest_binary(
+    rt: &mut Rt,
+    (op, rop, offset): (Slot, Slot, usize),
+    test: *const c_void,
+    a: Value,
+    other: Value,
+    extra: &[Value],
+) -> PyResult<Value> {
+    for (receiver, operand, method) in [(a, other, op), (other, a, rop)] {
+        let owner = static_owner(rt, rt.type_of(receiver));
+        if number_slot(rt, owner, offset)? == test {
+            let (args, count) = operands(receiver, operand, extra);
+            let result = method_of(rt, owner, receiver, method, &args[1..count])?;
+            return Ok(result.unwrap_or(Value::NOT_IMPLEMENTED));
+        }
+    }
+    Ok(Value::NOT_IMPLEMENTED)
+}
+
 /// The binary number slots (`nb_add`, ...): CPython's `slot_nb_*` or a builtin's operator.
 unsafe extern "C" fn nb_binary<const B: u8, const OP: usize>(
     a: *mut PyObject,
@@ -1215,17 +1363,11 @@ unsafe extern "C" fn nb_binary<const B: u8, const OP: usize>(
             let a = arg(rt, a)?;
             let b = arg(rt, b)?;
             let (op, rop, offset) = BINARY[OP];
-            if B == GENERIC {
-                binary_full(
-                    rt,
-                    (op, rop, offset),
-                    nb_binary::<B, OP> as *const c_void,
-                    a,
-                    b,
-                    &[],
-                )
-            } else {
-                builtin_binary(rt, B, (op, rop), a, b, &[])
+            let test = nb_binary::<B, OP> as *const c_void;
+            match B {
+                GENERIC => binary_full(rt, (op, rop, offset), test, a, b, &[]),
+                NEAREST => nearest_binary(rt, (op, rop, offset), test, a, b, &[]),
+                _ => builtin_binary(rt, B, (op, rop), a, b, &[]),
             }
         })
     }
@@ -1245,18 +1387,16 @@ unsafe extern "C" fn nb_power<const B: u8>(
             let b = arg(rt, b)?;
             let modulus = arg_or_none(rt, modulus)?;
             let extra: &[Value] = if modulus.is_none() { &[] } else { &[modulus] };
-            if B == GENERIC {
-                let offset = core::mem::offset_of!(PyNumberMethods, nb_power);
-                binary_full(
-                    rt,
-                    (Slot::Pow, Slot::RPow, offset),
-                    nb_power::<B> as *const c_void,
-                    a,
-                    b,
-                    extra,
-                )
-            } else {
-                builtin_binary(rt, B, (Slot::Pow, Slot::RPow), a, b, extra)
+            let operator = (
+                Slot::Pow,
+                Slot::RPow,
+                core::mem::offset_of!(PyNumberMethods, nb_power),
+            );
+            let test = nb_power::<B> as *const c_void;
+            match B {
+                GENERIC => binary_full(rt, operator, test, a, b, extra),
+                NEAREST => nearest_binary(rt, operator, test, a, b, extra),
+                _ => builtin_binary(rt, B, (Slot::Pow, Slot::RPow), a, b, extra),
             }
         })
     }

@@ -1223,6 +1223,8 @@
   _PyDict_Pop;
   _PyErr_BadInternalCall;
   _PyErr_ChainExceptions1;
+  _PyEval_SliceIndex;
+  _PyEval_SliceIndexNotNone;
   _PyImport_FrozenBootstrap;
   _PyImport_FrozenStdlib;
   _PyImport_FrozenTest;
@@ -1328,6 +1330,8 @@
   _Py_HashDouble;
   _Py_IncRef;
   _Py_NegativeRefcount;
+  _Py_NewReference;
+  _Py_NewReferenceNoTotal;
   _Py_NoneStruct;
   _Py_NotImplementedStruct;
   _Py_SetRefcnt;

@@ -800,8 +800,13 @@ pub(crate) const types::spec::MAX_ALIGN: isize;              // _Alignof(max_ali
 
   `types::mirror::present_as_static(rt, ty, "module.Name")` gives the mirror of a Python class
   that stands in for a CPython static type (the datetime capsule's types) the static face:
-  no `Py_TPFLAGS_HEAPTYPE` (kept across refills, `TypeRecord::static_face`) and the
-  module-qualified `tp_name` (ADR 0110).
+  no `Py_TPFLAGS_HEAPTYPE` (kept across refills, `TypeRecord::static_face`), the
+  module-qualified `tp_name` (ADR 0110), CPython's struct size as `tp_basicsize` and
+  `__basicsize__` (`Type::c_sizes`; C subtypes such as pandas' `_Timestamp` put their fields
+  right after it, and datetime mirrors keep nothing there: their struct follows from their
+  type, and `MirrorFlags::KIND_BIT` holds the synced `fold`), and `tp_dealloc`/`tp_traverse`/
+  `tp_clear` that end a C subtype's chain (a Cython deallocator calls its base's, the face's;
+  `subtype_dealloc` would restart at `type(op)` and loop).
   `adopt_static` makes a static another area defines (`PyCapsule_Type`, the context types,
   struct-sequence statics) the C face of an existing x2 type; fields already set are kept.
 - **Per-type record.** Every bound type object carries a W3 `TypeRecord` behind its
@@ -835,6 +840,16 @@ pub(crate) const types::spec::MAX_ALIGN: isize;              // _Alignof(max_ali
   filled (`__new__` wrapper, slot wrappers, methods, members, getsets) and the slot table
   refreshed once. A C type left with `tp_new == NULL` gets x2's `DISALLOW_INSTANTIATION`
   (not inherited, as CPython's heap subclasses find a `__new__`).
+  An instance of a static type C has not readied (`PyObject_New` before `PyType_Ready`, f2py's
+  `PyFortran_Type`) readies its type when it first crosses into x2 (`mirror::bind_native`,
+  statically allocated instances too), as CPython readies it on first attribute access. Test:
+  `capi/tests/t_lateready.c`.
+- **`PyType_FromSpec*`/`FromMetaclass`/`FromSlots`** derive the metaclass from the bases and
+  refuse a requested one whose `tp_new` is not `type`'s, as CPython 3.15. Without a requested
+  metaclass, a derived one with its own `tp_new` (an `abc.ABCMeta` base, Cython's
+  `cdef class KeyValueMetadata(_Metadata, Mapping)` in pyarrow) gives a type whose metaclass is
+  `type`, where CPython raises `TypeError` (ADR 0178). Tests: `capi/tests/t_specmeta.c`
+  (`run_t_specmeta.py`, shared; `run_t_specmeta_x2.py`, x2 only).
 - **Forward slots** (x2 → C, W4): `PyType_Ready` puts one wrapper per non-null C slot into the
   type dict, as CPython's `add_operators` over `slotdefs`. A wrapper is a native function of
   type `wrapper_descriptor` whose `MethodDef` (leaked, deduplicated by `(slotdef, C function)`
@@ -842,10 +857,39 @@ pub(crate) const types::spec::MAX_ALIGN: isize;              // _Alignof(max_ali
   `MethodDef::method(name, NativeFn::Foreign(wrapper)).with_data(addr_of ForeignSlot { slotdef, func })`.
   `tp_new` → `MethodKind::New(NativeFn::Foreign(tp_new_wrapper))`, deduplicated by function so
   objects' `__new__` safety check compares C function identity.
+  The legacy `tp_getattr`/`tp_setattr` (char* names; numpy f2py's `PyFortran_Type`) have no
+  CPython wrapper: `PyObject_GetAttr`/`SetAttr` call them when `tp_getattro`/`tp_setattro` is
+  NULL. x2's attribute access goes through the type's `__getattribute__`/`__setattr__`/
+  `__delattr__`, so a type with a legacy slot and no own `*o` slot gets x2 wrappers under
+  those names (`WrapperKind::Legacy*`: `str` check, `PyUnicode_AsUTF8`, `tp_setattr(obj, name,
+  NULL)` for deletion); unlike CPython they appear in the type's `__dict__`. Test:
+  `capi/tests/t_legacyattr.c`.
+- **`object.__new__` on C types** (`objects::descr::call_new`, CPython's `tp_new_wrapper`
+  check): a C type whose instances are C blocks and that inherits `object`'s `tp_new` holds
+  the wrapper of that C function bound to `object` (x2's own `object.__new__` cannot build C
+  blocks). When `object.__new__(Sub)` finds that wrapper as the static base's `__new__`, it
+  runs it with `Sub`, as CPython's `object_new` would (zope.interface's
+  `object.__new__(_ImmutableDeclaration)`); any other static base whose `__new__` differs is
+  still "not safe". The other exception: while a static type's C `tp_new` runs a static-face
+  class's Python `__new__` for `Sub` (`Rt::with_static_construction`, set and restored by the
+  `NEAREST` `tp_new` bridge, below), `object.__new__(Sub)` skips that check for exactly
+  `Sub`: it plays CPython's `type->tp_alloc` in `datetime_new` (pandas' `_NaT` has its own
+  `tp_new` between `NaTType` and `datetime`). Subtypes whose instances are C blocks get no
+  mark. Tests: `capi/tests/t_builtinsub.c` (`Plain`, `Owned`, `Stamp`).
 - **Reverse slots** (C → x2, W4): a type mirror's `tp_*`/`nb_*`/`sq_*`/`mp_*`/`am_*`/`bf_*` are
   non-null exactly when the dunder exists on the x2 type, pointing at Rust ports of CPython's
-  `slot_*` functions (lookup on `Py_TYPE(self)`); static builtin types get dedicated
-  per-(type, slot) functions (const generics) that call the builtin's own dunder.
+  `slot_*` functions (lookup on `Py_TYPE(self)`, `GENERIC`) where it comes from Python code.
+  Where it comes from a builtin, the slot runs that builtin's own dunder, as the builtin's C
+  slot does, even on a subtype that overrides it (C code calls `Base->tp_X(subtype_obj, ...)`
+  from the subtype's own slot): the builtins of `slots_rev::DEDICATED` (`object`, `int`,
+  `float`, `str`, `dict`, ...) have per-(type, slot) functions (const generics); every other
+  builtin, and every static-face class (`present_as_static`, whose Python dunders stand for
+  C slots), has the `NEAREST` family, which resolves its owner at call time as the first
+  builtin or static-face class on the MRO of the receiver's type (of the `subtype` argument
+  for `tp_new`; binary operators take the operand whose owner's slot is the called bridge),
+  skipping extension types. Python subclasses that do not override the dunder share the
+  bridge. `tp_new` runs a builtin's native body with `cls = subtype` and a static face's
+  Python `__new__` under `Rt::with_static_construction`.
 - **The slotdefs table** (`types/slotdefs.rs`, W4, CPython 3.15.2 `typeobject.c` order):
 
 ```rust
@@ -1067,7 +1111,13 @@ Reference cycles through C objects are collected at major collections, CPython's
   `PyObject_Realloc` (`_PyObject_GC_Resize`) of a bound object rebinds it and its companion.
   `PyObject_Init` on a RAW block: kind from the type's best builtin base (`Native`, `Type`,
   `Float`, `Complex`, `Tuple`, …), `NATIVE` when `tp_basicsize` exceeds the base's; on memory
-  without a head: static immortal object. `PyType_GenericAlloc` makes C-primary blocks for
+  without a head: static immortal object. `_Py_NewReference`/`_Py_NewReferenceNoTotal` set the
+  count to 1 without touching `ob_type` or its reference, as CPython: a RAW block (whose
+  `ob_type` the caller set) becomes an object as under `PyObject_Init`; an OBJECT block whose
+  `tp_dealloc` kept the memory (a C free list, asyncpg's `Record`) is revived, its `DEALLOC` and
+  `ORPHAN` flags cleared so that its next death deallocates it again (`NATIVE`, `TRACKED`,
+  `FINALIZED`, the kind and the pins stay); memory without a head stays static immortal; a
+  FREED block is `fatal`. Test: `capi/tests/t_newref.c`. `PyType_GenericAlloc` makes C-primary blocks for
   `Native`/`Type`/`Float`/`Complex`/`Tuple` kinds (zeroed, `ob_size = nitems`, TRACKED for GC
   types) and otherwise the x2 object through the builtin base's `__new__` (bytes: `nitems`
   zero bytes), returning its mirror. `PyObject_CallFinalizer` runs `tp_finalize` once per object

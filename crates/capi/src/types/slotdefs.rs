@@ -50,9 +50,19 @@ pub enum SlotSuite {
 /// result conversion).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WrapperKind {
-    /// No wrapper (`tp_getattr`, `tp_setattr`, `__getattr__`, `tp_new`): the entry only
-    /// matters for slot inheritance and the reverse direction.
+    /// No wrapper (`__getattr__`, `tp_new`): the entry only matters for slot inheritance and
+    /// the reverse direction.
     None,
+    /// x2's wrapper of the legacy `tp_getattr`: `f(self, name as UTF-8 char*)`. CPython has
+    /// no wrapper but `PyObject_GetAttr` calls `tp_getattr` when `tp_getattro` is NULL; x2's
+    /// attribute access goes through `__getattribute__`, so a type with only the legacy slot
+    /// gets this wrapper (installed only then, `add_operators`).
+    LegacyGetAttr,
+    /// x2's wrapper of the legacy `tp_setattr`: `f(self, name, value)` (`PyObject_SetAttr`'s
+    /// fallback when `tp_setattro` is NULL).
+    LegacySetAttr,
+    /// x2's wrapper of the legacy `tp_setattr` for deletion: `f(self, name, NULL)`.
+    LegacyDelAttr,
     /// `wrap_unaryfunc`: `f(self)`.
     Unary,
     /// `wrap_binaryfunc`: `f(self, other)`.
@@ -109,6 +119,16 @@ pub enum WrapperKind {
     Buffer,
     /// `wrap_releasebuffer`: releases a `memoryview` of the C buffer.
     ReleaseBuffer,
+}
+
+impl WrapperKind {
+    /// True for x2's wrappers of the legacy `tp_getattr`/`tp_setattr` slots.
+    pub const fn is_legacy_attr(self) -> bool {
+        matches!(
+            self,
+            Self::LegacyGetAttr | Self::LegacySetAttr | Self::LegacyDelAttr
+        )
+    }
 }
 
 /// One entry of the slot table (`docs/contracts/capi.md` §8).
@@ -309,8 +329,8 @@ pub static SLOTDEFS: &[SlotDef] = &[
         SlotSuite::Type,
         tp!(tp_getattr),
         Py_tp_getattr,
-        WrapperKind::None,
-        "",
+        WrapperKind::LegacyGetAttr,
+        "__getattribute__($self, name, /)\n--\n\nReturn getattr(self, name).",
     ),
     def(
         "__getattr__",
@@ -325,16 +345,16 @@ pub static SLOTDEFS: &[SlotDef] = &[
         SlotSuite::Type,
         tp!(tp_setattr),
         Py_tp_setattr,
-        WrapperKind::None,
-        "",
+        WrapperKind::LegacySetAttr,
+        "__setattr__($self, name, value, /)\n--\n\nImplement setattr(self, name, value).",
     ),
     def(
         "__delattr__",
         SlotSuite::Type,
         tp!(tp_setattr),
         Py_tp_setattr,
-        WrapperKind::None,
-        "",
+        WrapperKind::LegacyDelAttr,
+        "__delattr__($self, name, /)\n--\n\nImplement delattr(self, name).",
     ),
     def(
         "__repr__",
@@ -1238,11 +1258,13 @@ mod tests {
     ];
 
     /// The entries `add_operators` installs for a type with the given suites, first entry
-    /// per name winning.
+    /// per name winning (the legacy attribute wrappers are x2's own: CPython has none).
     fn installed(sequence: bool) -> Vec<(&'static str, &'static str)> {
         let mut seen = Vec::new();
         for slot in SLOTDEFS {
-            if slot.wrapper == WrapperKind::None || (slot.suite == SlotSuite::Sequence) != sequence
+            if slot.wrapper.is_legacy_attr()
+                || slot.wrapper == WrapperKind::None
+                || (slot.suite == SlotSuite::Sequence) != sequence
             {
                 continue;
             }

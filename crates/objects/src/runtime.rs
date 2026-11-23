@@ -301,6 +301,10 @@ pub struct RtLocal {
     /// The value-stack base of the frame the running collector finalizer interrupted, null
     /// when none runs ([`Rt::enter_finalizer`]).
     finalizer_base: *const Value,
+    /// Header address of the class a static type's C `tp_new` is constructing through a
+    /// Python-level `__new__` ([`Rt::with_static_construction`]), 0 when none. An address,
+    /// not a traced reference: the C caller holds the class while the mark is set.
+    static_construction: usize,
 }
 
 impl RtLocal {
@@ -315,6 +319,7 @@ impl RtLocal {
             native_stack_limit: anchor.saturating_sub(budget),
             repr_active: Vec::new(),
             finalizer_base: core::ptr::null(),
+            static_construction: 0,
         }
     }
 }
@@ -969,6 +974,29 @@ impl Rt {
         let previous = self.local.finalizer_base;
         self.local.finalizer_base = self.th.base.cast_const();
         previous
+    }
+
+    /// Runs `body` with `class` marked as the class a static type's C `tp_new` constructs:
+    /// the C API runs a static type's Python-level `__new__` (a builtin written in Python,
+    /// such as `datetime`'s) for `Base->tp_new(class, ...)`, and the `object.__new__(class)`
+    /// that body makes plays CPython's `type->tp_alloc`, which has no static-base safety
+    /// check (`descr::call_new`). The previous mark is restored afterwards (nested
+    /// constructions), whatever `body` returns.
+    pub fn with_static_construction<R>(
+        &mut self,
+        class: Gc<Type>,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let mark = class.header_ptr().as_ptr().addr();
+        let previous = core::mem::replace(&mut self.local.static_construction, mark);
+        let result = body(self);
+        self.local.static_construction = previous;
+        result
+    }
+
+    /// True while [`Rt::with_static_construction`] marks `class`.
+    pub fn in_static_construction(&self, class: Gc<Type>) -> bool {
+        self.local.static_construction == class.header_ptr().as_ptr().addr()
     }
 
     /// Marks the end of the finalizer [`Rt::enter_finalizer`] started.
