@@ -20,6 +20,7 @@ mod bigint;
 mod bun_test_native;
 pub(crate) mod call_errors;
 pub mod buffers;
+mod callback;
 mod collections;
 pub(crate) mod commonjs;
 mod control;

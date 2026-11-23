@@ -1,0 +1,236 @@
+//! The callbacks of the array builtins (`sort` and `toSorted` comparators, `reduce`, `map`,
+//! `filter`, `forEach`, `find`, `some`, `every`, `flatMap`, typed-array `sort`), classified
+//! once per builtin call instead of once per element.
+//!
+//! A complete function body `return x OP y` over its two parameters runs as the
+//! interpreter's own non-allocating operation while that needs no user code (numbers, strict
+//! equality); a comparator `a - b` or `b - a` over numbers sorts them natively. A callback
+//! called with an `undefined` receiver goes through [`RepeatedJsCall`], which reuses its
+//! validated entry frame; anything else (a `thisArg`) goes through [`call_this`] on every
+//! call.
+
+use core::cell::RefCell;
+
+use abi::{Op, Value};
+use compiler::opflags::JS_OP_SUB;
+use objects::list::{self, List, SortLess};
+use objects::{Gc, PyResult, Rt};
+
+use super::ops_helpers::number_of;
+use super::{call_this, js_compare_lt, js_to_number, js_to_string, vm_of};
+use crate::call::RepeatedJsCall;
+use crate::function::Function;
+
+/// A body `return x OP y`: the `JS_BINOP` kind and the parameter (0 or 1) of each operand.
+#[derive(Clone, Copy)]
+struct Binop {
+    kind: u32,
+    left: u8,
+    right: u8,
+}
+
+impl Binop {
+    /// The operation of `callback`'s whole body, if it is one `JS_BINOP` of its two explicit
+    /// parameters returned at once by a synchronous, non-generator JS function (a receiver,
+    /// which such a body never reads, is allowed).
+    fn of(callback: Value) -> Option<Self> {
+        use compiler::CodeFlags as F;
+        let function = Gc::<Function>::exact(callback)?;
+        let code = function.code();
+        let allowed = F::OPTIMIZED
+            | F::NEWLOCALS
+            | F::JS
+            | F::NESTED
+            | F::JS_FUNCTION_METADATA
+            | F::JS_THIS
+            | F::METHOD
+            | F::JS_CONSTRUCTABLE;
+        let first = usize::from(code.has_flags(F::JS_THIS) || code.has_flags(F::METHOD));
+        if !code.has_flags(F::JS | F::OPTIMIZED)
+            || code.flags() & !allowed.bits() != 0
+            || code.argcount() != first + 2
+            || code.kwonly() != 0
+        {
+            return None;
+        }
+        let [enter, op, kind, ret] = code.canon() else { return None };
+        if enter.op() != Some(Op::ENTER)
+            || op.op() != Some(Op::JS_BINOP)
+            || ret.op() != Some(Op::RETURN)
+            || ret.a() != op.a()
+        {
+            return None;
+        }
+        let (left, right) = (op.b().checked_sub(first)?, op.c().checked_sub(first)?);
+        if left > 1 || right > 1 {
+            return None;
+        }
+        Some(Self { kind: kind.bits(), left: left as u8, right: right as u8 })
+    }
+
+    /// The operands for the parameters `(a, b)`.
+    #[inline(always)]
+    fn operands(self, a: Value, b: Value) -> (Value, Value) {
+        let x = if self.left == 0 { a } else { b };
+        let y = if self.right == 0 { a } else { b };
+        (x, y)
+    }
+
+    /// The body's result for the parameters `(a, b)`, or `None` when the operation needs
+    /// the interpreter (coercion, strings, BigInt).
+    #[inline(always)]
+    fn apply(self, a: Value, b: Value) -> Option<Value> {
+        let (x, y) = self.operands(a, b);
+        crate::ops::js::fast_binop(self.kind, x, y)
+    }
+}
+
+/// A builtin's callback with its receiver (`thisArg`), classified once.
+pub(super) struct Callback {
+    value: Value,
+    this: Value,
+    binop: Option<Binop>,
+    /// The entry-frame cache for an `undefined` receiver. Only this builtin call reaches
+    /// it, and never from inside one of its own calls.
+    repeated: Option<RefCell<RepeatedJsCall>>,
+}
+
+impl Callback {
+    /// Classifies the callable `value`, called with receiver `this` the way a JS method
+    /// call binds it ([`call_this`]). `value` stays rooted by the builtin's arguments.
+    pub(super) fn new(value: Value, this: Value) -> Self {
+        let repeated = this.is_undefined().then(|| RefCell::new(RepeatedJsCall::new(value)));
+        Self { value, this, binop: None, repeated }
+    }
+
+    /// [`Self::new`] for a callback whose first two arguments are the operands of a
+    /// `return x OP y` body worth running inline: a comparator, a `reduce` function.
+    pub(super) fn binary(value: Value, this: Value) -> Self {
+        Self { binop: Binop::of(value), ..Self::new(value, this) }
+    }
+
+    /// `callback(...args)`.
+    ///
+    /// # Errors
+    /// What the callback raises.
+    #[inline]
+    pub(super) fn call(&self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+        match &self.repeated {
+            Some(repeated) => repeated.borrow_mut().call(rt, args),
+            None => call_this(rt, self.value, self.this, args),
+        }
+    }
+
+    /// The body's operation on `(a, b)` when it runs inline: never while a tracing function
+    /// (`sys.settrace`) must see the callback's lines.
+    #[inline(always)]
+    fn binop(&self, rt: &mut Rt) -> Option<Binop> {
+        self.binop.filter(|_| !vm_of(rt).local.trace.active())
+    }
+
+    /// `callback(acc, value, index, array)` for `reduce`/`reduceRight`.
+    ///
+    /// # Errors
+    /// What the callback raises.
+    #[inline]
+    pub(super) fn reduce(&self, rt: &mut Rt, acc: Value, value: Value, index: Value, array: Value) -> PyResult<Value> {
+        if let Some(binop) = self.binop(rt)
+            && let Some(result) = binop.apply(acc, value)
+        {
+            return Ok(result);
+        }
+        self.call(rt, &[acc, value, index, array])
+    }
+
+    /// `ToNumber(callback(x, y))`: a comparator's order.
+    ///
+    /// # Errors
+    /// What the callback or the conversion of its result raises.
+    #[inline]
+    pub(super) fn compare(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<f64> {
+        let result = match self.binop(rt).and_then(|binop| binop.apply(x, y)) {
+            Some(result) => result,
+            None => self.call(rt, &[x, y])?,
+        };
+        js_to_number(rt, result)
+    }
+
+    /// `ToNumber(callback(x, y)) < 0`: `x` sorts before `y` (`NaN` is `+0`).
+    ///
+    /// # Errors
+    /// What the callback or the conversion of its result raises.
+    #[inline]
+    fn negative(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
+        if let Some(binop) = self.binop(rt)
+            && binop.kind == JS_OP_SUB
+        {
+            // `a - b < 0` is `a < b` for any two numbers: a difference of distinct finite
+            // doubles is never zero, an infinite one keeps its sign, and NaN is neither.
+            let (a, b) = binop.operands(x, y);
+            if a.is_int() && b.is_int() {
+                return Ok(a.as_int() < b.as_int());
+            }
+            if let (Some(a), Some(b)) = (number_of(a), number_of(b)) {
+                return Ok(a < b);
+            }
+        }
+        Ok(self.compare(rt, x, y)? < 0.0)
+    }
+
+    /// Sorts the private list `values` natively when the comparator is `a - b` or `b - a`
+    /// and every value is a number other than NaN: that order is consistent and the body
+    /// observes nothing, so a stable sort gives exactly the permutation (and no visible
+    /// calls) of the general path. False, with `values` untouched, otherwise.
+    ///
+    /// # Errors
+    /// `MemoryError` writing the sorted values back.
+    pub(super) fn sort_numbers(&self, rt: &mut Rt, values: Gc<List>) -> PyResult<bool> {
+        let Some(binop) = self.binop(rt).filter(|binop| binop.kind == JS_OP_SUB && binop.left != binop.right)
+        else {
+            return Ok(false);
+        };
+        let len = list::len(values);
+        let read = |index: usize| list::item_at(values, index).unwrap_or(Value::UNDEFINED);
+        if !(0..len).all(|index| number_of(read(index)).is_some_and(|n| !n.is_nan())) {
+            return Ok(false);
+        }
+        // Every value stays in `values` until the sorted copy replaces it.
+        let mut sorted: Vec<Value> = (0..len).map(read).collect();
+        let descending = binop.left == 1;
+        sorted.sort_by(|a, b| {
+            let (Some(x), Some(y)) = (number_of(*a), number_of(*b)) else { unreachable!("numbers checked") };
+            let order = x.partial_cmp(&y).expect("NaN excluded");
+            if descending { order.reverse() } else { order }
+        });
+        list::replace_range_from_slice(rt, values, 0, len, &sorted)?;
+        Ok(true)
+    }
+}
+
+/// `Array.prototype.sort`'s strict order of present, non-`undefined` elements, as
+/// `objects::list::timsort_by` compares them, with V8's run and merge policy.
+pub(super) enum JsOrder<'a> {
+    /// No comparator: the string order of the keys, strings converted once before sorting
+    /// and objects converted at each comparison (their `toString` is observable).
+    Strings,
+    /// A comparator: `x` before `y` when `comparator(x, y) < 0`.
+    Compare(&'a Callback),
+}
+
+impl SortLess for JsOrder<'_> {
+    /// V8's timsort: with `NaN` read as `+0` (`SortCompare`) every decision is `order < 0`,
+    /// so an inconsistent comparator gives node's permutation too.
+    const CLASSIC: bool = true;
+
+    #[inline]
+    fn less(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
+        match self {
+            Self::Strings => {
+                let x = if x.is_str() { x } else { js_to_string(rt, x)? };
+                let y = if y.is_str() { y } else { js_to_string(rt, y)? };
+                Ok(js_compare_lt(rt, x, y)? == Some(true))
+            }
+            Self::Compare(callback) => callback.negative(rt, x, y),
+        }
+    }
+}

@@ -13,21 +13,21 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, call, descr, instance, typeops};
 
 use super::array_props;
+use super::callback::{Callback, JsOrder};
 use super::symbols::Matcher;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
     MAX_ARRAY_LENGTH, function_text, get_prop, is_js_space, is_primitive, lookup_array_index as indexed_item,
-    number_of, number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
+    number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
     to_text,
 };
 use super::{
     JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY, add_natives, arg, call_this, from_utf16, int_value,
-    is_callable, js_compare_lt, js_strict_eq, js_to_number, js_to_string, js_truthy, new_str,
+    is_callable, js_strict_eq, js_to_number, js_to_string, js_truthy, new_str,
     number_value, range_error, registered, rust_text, type_error, type_rt, utf16_units, vm_of,
     TypeKey,
 };
-use crate::call::RepeatedJsCall;
 use crate::state::VmThread;
 
 /// A prototype method `name` taking `this` plus any arguments.
@@ -254,15 +254,14 @@ pub fn list_snapshot(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<Tuple>> {
 }
 
 /// Calls `callback(value, index, array)`.
-fn visit(
-    rt: &mut Rt,
-    callback: Value,
-    this_arg: Value,
-    value: Value,
-    index: usize,
-    array: Value,
-) -> PyResult<Value> {
-    call_this(rt, callback, this_arg, &[value, index_value(index), array])
+fn visit(rt: &mut Rt, callback: &Callback, value: Value, index: usize, array: Value) -> PyResult<Value> {
+    callback.call(rt, &[value, index_value(index), array])
+}
+
+/// The callback argument (`args[1]`) of an iteration method with its `thisArg` (`args[2]`).
+fn iteration_callback(rt: &mut Rt, args: &[Value]) -> PyResult<Callback> {
+    let callback = callable(rt, arg(args, 1))?;
+    Ok(Callback::new(callback, arg(args, 2)))
 }
 
 /// Checks that `callback` is callable.
@@ -682,82 +681,6 @@ fn array_reverse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])
 }
 
-/// Recognizes a complete binary body and returns the two explicit argument indices and sub-op.
-fn binary_callback_op(rt: &mut Rt, callback: Value, allow_receiver: bool) -> Option<(usize, usize, u32)> {
-    use abi::Op;
-    use compiler::CodeFlags as F;
-    let function = Gc::<crate::function::Function>::exact(callback)?;
-    let code = function.code();
-    let mut allowed = F::OPTIMIZED | F::NEWLOCALS | F::JS | F::NESTED | F::JS_FUNCTION_METADATA;
-    if allow_receiver {
-        allowed |= F::JS_THIS | F::METHOD | F::JS_CONSTRUCTABLE;
-    }
-    let first = usize::from(code.has_flags(F::JS_THIS) || code.has_flags(F::METHOD));
-    if !code.has_flags(F::JS | F::OPTIMIZED) || code.flags() & !allowed.bits() != 0
-        || code.argcount() != first + 2 || code.kwonly() != 0
-    {
-        return None;
-    }
-    let [enter, op, kind, ret] = code.canon() else { return None };
-    if enter.op() != Some(Op::ENTER) || op.op() != Some(Op::JS_BINOP)
-        || ret.op() != Some(Op::RETURN) || ret.a() != op.a() || vm_of(rt).local.trace.active()
-    {
-        return None;
-    }
-    Some((op.b().checked_sub(first)?, op.c().checked_sub(first)?, kind.bits()))
-}
-
-fn binary_callback(rt: &mut Rt, callback: Value, a: Value, b: Value) -> Option<Value> {
-    let (lhs, rhs, op) = binary_callback_op(rt, callback, false)?;
-    let args = [a, b];
-    crate::ops::js::fast_binop(op, *args.get(lhs)?, *args.get(rhs)?)
-}
-
-/// Sorts the values directly when subtraction gives a consistent ordering. NaN compares
-/// equal to everything, so it needs the same merge order as the general path. Non-numbers
-/// can run coercion hooks or throw and must likewise keep the ordinary comparison path.
-fn sort_numeric(items: Gc<List>, len: usize) -> Option<Vec<Value>> {
-    let values = || (0..len).map(|index| item(items, index));
-    if !values().all(|value| value.is_undefined() || number_of(value).is_some_and(|n| !n.is_nan())) {
-        return None;
-    }
-    let mut values: Vec<_> = values().collect();
-    values.sort_by(|a, b| {
-        use core::cmp::Ordering;
-        match (number_of(*a), number_of(*b)) {
-            (Some(a), Some(b)) => a.partial_cmp(&b).expect("NaN excluded"),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        }
-    });
-    Some(values)
-}
-
-/// Compares two array elements for `sort`: `undefined` sorts last, then the comparator or
-/// the string order.
-fn sort_compare(rt: &mut Rt, callback: &mut RepeatedJsCall, a: Value, ka: Value, b: Value, kb: Value) -> PyResult<bool> {
-    let comparator = callback.callable();
-    match (a.is_undefined(), b.is_undefined()) {
-        (true, _) => return Ok(false),
-        (false, true) => return Ok(true),
-        _ => {}
-    }
-    if comparator.is_undefined() {
-        // Primitive keys can be cached. Object coercion is observable and occurs only
-        // when that comparison is made, in left-to-right order.
-        let ka = if ka.is_str() { ka } else { js_to_string(rt, ka)? };
-        let kb = if kb.is_str() { kb } else { js_to_string(rt, kb)? };
-        return Ok(js_compare_lt(rt, kb, ka)? != Some(true));
-    }
-    let result = match binary_callback(rt, comparator, a, b) {
-        Some(result) => result,
-        None => callback.call(rt, &[a, b])?,
-    };
-    let n = js_to_number(rt, result)?;
-    Ok(n <= 0.0 || n.is_nan())
-}
-
 fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     sort_array(rt, args, false)
 }
@@ -766,6 +689,14 @@ fn array_to_sorted(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     sort_array(rt, args, true)
 }
 
+/// `sort` and `toSorted` (`copy`): `SortIndexedProperties`, then the writes.
+///
+/// The present elements (every element, holes read as `undefined`, for `toSorted`) are
+/// collected into a private list; `undefined` sorts after everything and is never
+/// compared, so it is only counted. The rest is sorted by `objects::list::timsort_by`, the
+/// stable, adaptive timsort of `list.sort` (implementation-defined comparisons, as V8's
+/// timsort), with the comparator classified once ([`Callback`]); without one, by string
+/// keys converted once for primitives. Holes of `sort` end up after the `undefined`s.
 fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     let comparator = arg(args, 1);
     if !comparator.is_undefined() {
@@ -773,114 +704,76 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     }
     let items = this_array!(rt, args, if copy { "toSorted" } else { "sort" });
     let captured_len = list::len(items);
-    let dense = !list::has_holes(items) && !list::is_js_locked(items);
-    if dense && captured_len > 1
-        && binary_callback_op(rt, comparator, true) == Some((0, 1, compiler::opflags::JS_OP_SUB))
-        && let Some(sorted) = sort_numeric(items, captured_len)
-    {
-        if copy {
-            return list::from_slice(rt, &sorted);
+    let values = list::with_capacity(rt, captured_len)?;
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, values.value(rt));
+        let sparse = list::has_holes(items) || list::is_js_locked(items);
+        let mut undefined = 0;
+        for index in 0..captured_len {
+            let value = if sparse {
+                match indexed_item(rt, items, index)? {
+                    Some(value) => value,
+                    None if copy => Value::UNDEFINED,
+                    None => continue,
+                }
+            } else {
+                // A dense list stays dense here: nothing below runs JS.
+                item(items, index)
+            };
+            if value.is_undefined() {
+                undefined += 1;
+            } else {
+                list::append(rt, values, value)?;
+            }
         }
-        list::replace_range_from_slice(rt, items, 0, captured_len, &sorted)?;
-        return Ok(args[0]);
-    }
-    // Collect only present properties; holes sort after even present undefined values.
-    let values = if !dense {
-        let values = list::with_capacity(rt, captured_len)?;
-        abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
-            roots.set(0, values.value(rt));
-            for index in 0..captured_len {
-                let value = indexed_item(rt, items, index)?;
-                if let Some(value) = value.or_else(|| copy.then_some(Value::UNDEFINED)) {
-                    list::append(rt, values, value)?;
+        let len = list::len(values);
+        if len > 1 {
+            if comparator.is_undefined() {
+                let keys = list::with_capacity(rt, len)?;
+                roots.set(1, keys.value(rt));
+                for index in 0..len {
+                    let value = item(values, index);
+                    let key = if is_primitive(value) { js_to_string(rt, value)? } else { value };
+                    list::append(rt, keys, key)?;
+                }
+                list::timsort_by(rt, keys, Some(values), JsOrder::Strings)?;
+            } else {
+                let callback = Callback::binary(comparator, Value::UNDEFINED);
+                if !callback.sort_numbers(rt, values)? {
+                    list::timsort_by(rt, values, None, JsOrder::Compare(&callback))?;
                 }
             }
-            Ok(())
-        })?;
-        values
-    } else {
-        Gc::<List>::exact(list::copy_range(rt, items, 0, captured_len)?).expect("fresh list")
-    };
-    let len = list::len(values);
-    abi::rooted(rt, 2 + usize::from(copy), |rt, roots| {
-        roots.set(0, values.value(rt));
-        let keys = if comparator.is_undefined() && len > 1 {
-            let keys = list::with_capacity(rt, len)?;
-            roots.set(1, keys.value(rt));
-            for index in 0..len {
-                let value = item(values, index);
-                let key = if is_primitive(value) && !value.is_undefined() {
-                    js_to_string(rt, value)?
-                } else {
-                    value
-                };
-                list::append(rt, keys, key)?;
-            }
-            keys
-        } else {
-            values
-        };
+        }
         if copy {
             let target = list::with_capacity(rt, captured_len)?;
             roots.set(2, target.value(rt));
-            sort_present(rt, target, comparator, values, keys, captured_len)?;
+            write_sorted(rt, target, values, undefined, captured_len)?;
             Ok(roots[2])
         } else {
-            sort_present(rt, items, comparator, values, keys, captured_len)?;
+            write_sorted(rt, items, values, undefined, captured_len)?;
             Ok(args[0])
         }
     })
 }
 
-fn sort_present(rt: &mut Rt, items: Gc<List>, comparator: Value, values: Gc<List>, keys: Gc<List>, captured_len: usize) -> PyResult<()> {
+/// Writes the sorted `values`, then `undefined` times `undefined`, from index 0 of `items`,
+/// and deletes the rest of its first `captured_len` indices (the holes `sort` skipped).
+fn write_sorted(rt: &mut Rt, items: Gc<List>, values: Gc<List>, undefined: usize, captured_len: usize) -> PyResult<()> {
     let len = list::len(values);
-    let mut callback = RepeatedJsCall::new(comparator);
-    // A stable bottom-up merge sort on indices: never panics on inconsistent comparators.
-    let mut order: Vec<usize> = (0..len).collect();
-    let mut scratch = vec![0; len];
-    let mut width = 1;
-    while width < len {
-        let mut lo = 0;
-        while lo < len {
-            let mid = (lo + width).min(len);
-            let hi = (lo + 2 * width).min(len);
-            let (mut i, mut j, mut k) = (lo, mid, lo);
-            while i < mid && j < hi {
-                let (x, y) = (order[i], order[j]);
-                let keep_left = sort_compare(
-                    rt,
-                    &mut callback,
-                    item(values, x),
-                    item(keys, x),
-                    item(values, y),
-                    item(keys, y),
-                )?;
-                if keep_left {
-                    scratch[k] = x;
-                    i += 1;
-                } else {
-                    scratch[k] = y;
-                    j += 1;
-                }
-                k += 1;
-            }
-            scratch[k..k + mid - i].copy_from_slice(&order[i..mid]);
-            k += mid - i;
-            scratch[k..k + hi - j].copy_from_slice(&order[j..hi]);
-            lo = hi;
-        }
-        core::mem::swap(&mut order, &mut scratch);
-        width *= 2;
-    }
+    let count = len + undefined;
     if list::is_js_locked(items) {
-        let mut sorted: Vec<Option<Value>> = order.into_iter().map(|source| Some(item(values, source))).collect();
-        sorted.resize(captured_len.max(len), None);
+        let mut sorted: Vec<Option<Value>> = (0..len).map(|index| Some(item(values, index))).collect();
+        sorted.resize(count, Some(Value::UNDEFINED));
+        sorted.resize(captured_len.max(count), None);
         return array_props::locked_write(rt, items, 0, &sorted);
     }
-    for (index, source) in order.into_iter().enumerate() {
-        set_index(rt, items, index, item(values, source))?;
+    for index in 0..len {
+        set_index(rt, items, index, item(values, index))?;
     }
-    for index in len..captured_len.min(list::len(items)) {
+    for index in len..count {
+        set_index(rt, items, index, Value::UNDEFINED)?;
+    }
+    for index in count..captured_len.min(list::len(items)) {
         list::delete_js_index(rt, items, index)?;
     }
     Ok(())
@@ -890,14 +783,13 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "map");
     default_species_or!(rt, items, args, "map");
     let len = list::len(items);
-    let callback = callable(rt, arg(args, 1))?;
-    let this_arg = arg(args, 2);
+    let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, len)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
         for index in 0..len {
             if let Some(value) = indexed_item(rt, items, index)? {
-                let mapped = visit(rt, callback, this_arg, value, index, args[0])?;
+                let mapped = visit(rt, &callback, value, index, args[0])?;
                 set_index(rt, out, index, mapped)?;
             }
         }
@@ -910,8 +802,7 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "filter");
     default_species_or!(rt, items, args, "filter");
     let len = list::len(items);
-    let callback = callable(rt, arg(args, 1))?;
-    let this_arg = arg(args, 2);
+    let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, 0)?;
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(1, out.value(rt));
@@ -919,7 +810,7 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             if let Some(value) = indexed_item(rt, items, index)? {
                 // The callback can remove `value` from the input and trigger a GC.
                 roots.set(0, value);
-                if js_truthy(visit(rt, callback, this_arg, value, index, args[0])?) {
+                if js_truthy(visit(rt, &callback, value, index, args[0])?) {
                     list::append(rt, out, roots[0])?;
                 }
             }
@@ -935,7 +826,7 @@ fn reduce_over(
     items: Gc<List>,
     mut indices: impl Iterator<Item = usize>,
 ) -> PyResult<Value> {
-    let mut callback = RepeatedJsCall::new(callable(rt, arg(args, 1))?);
+    let callback = callable(rt, arg(args, 1))?;
     let acc = if args.len() > 2 {
         args[2]
     } else {
@@ -948,14 +839,12 @@ fn reduce_over(
             }
         }
     };
+    let callback = Callback::binary(callback, Value::UNDEFINED);
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, acc);
         for index in indices {
             if let Some(value) = indexed_item(rt, items, index)? {
-                let acc = match binary_callback(rt, callback.callable(), roots[0], value) {
-                    Some(result) => result,
-                    None => callback.call(rt, &[roots[0], value, index_value(index), args[0]])?,
-                };
+                let acc = callback.reduce(rt, roots[0], value, index_value(index), args[0])?;
                 roots.set(0, acc);
             }
         }
@@ -976,11 +865,10 @@ fn array_reduce_right(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "forEach");
     let len = list::len(items);
-    let callback = callable(rt, arg(args, 1))?;
-    let this_arg = arg(args, 2);
+    let callback = iteration_callback(rt, args)?;
     for index in 0..len {
         if let Some(value) = indexed_item(rt, items, index)? {
-            visit(rt, callback, this_arg, value, index, args[0])?;
+            visit(rt, &callback, value, index, args[0])?;
         }
     }
     Ok(Value::UNDEFINED)
@@ -999,15 +887,14 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
         return super::selfhosted::call(rt, export, args).map(Found::Generic);
     };
     let len = list::len(items);
-    let callback = callable(rt, arg(args, 1))?;
-    let this_arg = arg(args, 2);
+    let callback = iteration_callback(rt, args)?;
     abi::rooted(rt, 1, |rt, roots| {
         for offset in 0..len {
             let index = if REVERSE { len - 1 - offset } else { offset };
             // Unlike some/every, find-style methods visit absent indices.
             let value = indexed_item(rt, items, index)?.unwrap_or(Value::UNDEFINED);
             roots.set(0, value);
-            if js_truthy(visit(rt, callback, this_arg, value, index, args[0])?) {
+            if js_truthy(visit(rt, &callback, value, index, args[0])?) {
                 return Ok(Found::At(Some((index, roots[0]))));
             }
         }
@@ -1055,11 +942,10 @@ fn array_every(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Value> {
     let items = this_array!(rt, args, export);
     let len = list::len(items);
-    let callback = callable(rt, arg(args, 1))?;
-    let this_arg = arg(args, 2);
+    let callback = iteration_callback(rt, args)?;
     for index in 0..len {
         if let Some(value) = indexed_item(rt, items, index)?
-            && js_truthy(visit(rt, callback, this_arg, value, index, args[0])?) == MATCH
+            && js_truthy(visit(rt, &callback, value, index, args[0])?) == MATCH
         {
             return Ok(Value::from_bool(MATCH));
         }
@@ -1093,14 +979,13 @@ fn array_flat_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "flatMap");
     default_species_or!(rt, items, args, "flatMap");
     let len = list::len(items);
-    let callback = callable(rt, arg(args, 1))?;
-    let this_arg = arg(args, 2);
+    let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, 0)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
         for index in 0..len {
             if let Some(value) = indexed_item(rt, items, index)? {
-                let mapped = visit(rt, callback, this_arg, value, index, args[0])?;
+                let mapped = visit(rt, &callback, value, index, args[0])?;
                 if let Some(inner) = Gc::<List>::downcast(mapped) {
                     flatten_into(rt, out, inner, list::len(inner), 0.0)?;
                 } else {

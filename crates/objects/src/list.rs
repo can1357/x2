@@ -1613,7 +1613,7 @@ fn sort_saved(rt: &mut Rt, values: Gc<List>, key: Value, reverse: bool) -> PyRes
     }
     let order = sort_order(rt, keys);
     let values = (keys != values).then_some(values);
-    let mut merge = Merge::new(rt, order, keys, values)?;
+    let mut merge = Merge::new(rt, PyOrder(order), keys, values)?;
     // Reverse sorts stay stable by reversing, sorting forward and reversing back.
     if reverse {
         reverse_range(rt, keys, 0, count);
@@ -1698,6 +1698,63 @@ fn sort_order(rt: &Rt, keys: Gc<List>) -> SortOrder {
     }
 }
 
+/// The strict order a timsort ([`timsort_by`]) compares keys with.
+pub trait SortLess {
+    /// Find runs, size the minimum run and choose merges as CPython's original listsort
+    /// did and V8's `Array.prototype.sort` (a port of it) still does: strictly descending
+    /// runs, one minimum run length for the whole sort, `merge_collapse`'s run-length
+    /// invariants. Otherwise as the current listsort: descending runs that keep equal
+    /// items, a minimum length per run, powersort merges. A consistent order sorts the same
+    /// either way; an inconsistent one (a JS comparator answering `NaN` for some pairs)
+    /// gets the permutation of the chosen algorithm.
+    const CLASSIC: bool = false;
+
+    /// `x < y`. It may run user code and fail; an inconsistent answer leaves the keys in
+    /// some permutation, never out of bounds.
+    ///
+    /// # Errors
+    /// Whatever the comparison raises; the sort stops there.
+    fn less(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<bool>;
+}
+
+/// Python's `<` as `list.sort` compares keys: [`SortOrder`], chosen once before sorting.
+struct PyOrder(SortOrder);
+
+impl SortLess for PyOrder {
+    #[inline]
+    fn less(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
+        match self.0.tuples {
+            None => key_less(rt, self.0.keys, x, y),
+            Some(first) => tuple_less(rt, first, x, y),
+        }
+    }
+}
+
+/// Sorts the private lists `keys` (and `values`, permuted in lockstep) by `order`: the same
+/// stable, adaptive timsort as `list.sort` (natural runs, binary insertion up to the
+/// minimum run, powersort merging, galloping), so a sorted or reversed input costs `n - 1`
+/// comparisons.
+///
+/// The lists must be exact, hole-free lists of equal length that no other code can reach
+/// while the sort runs (`order` can run user code, which must not see or resize them); the
+/// caller keeps them reachable (rooted or conservatively scanned) for the whole call. On an
+/// error the lists hold some permutation of their items.
+///
+/// # Errors
+/// What `order` raises, or `MemoryError` for the merge scratch space.
+pub fn timsort_by(
+    rt: &mut Rt,
+    keys: Gc<List>,
+    values: Option<Gc<List>>,
+    order: impl SortLess,
+) -> PyResult<()> {
+    debug_assert!(values.is_none_or(|values| len(values) == len(keys)));
+    if len(keys) < 2 {
+        return Ok(());
+    }
+    Merge::new(rt, order, keys, values)?.sort(rt)
+}
+
 /// `x < y` under `order` for two keys.
 fn key_less(rt: &mut Rt, order: KeyOrder, x: Value, y: Value) -> PyResult<bool> {
     match order {
@@ -1768,10 +1825,10 @@ struct MergeCursor {
 }
 
 /// CPython's `MergeState`: the timsort of `keys` (and `values` in lockstep) over private,
-/// traced lists. The scratch lists are as long as their initialised storage, so the
-/// collector sees every item a merge holds only there.
-struct Merge {
-    order: SortOrder,
+/// traced lists, comparing by `order`. The scratch lists are as long as their initialised
+/// storage, so the collector sees every item a merge holds only there.
+struct Merge<L: SortLess> {
+    order: L,
     keys: Gc<List>,
     values: Option<Gc<List>>,
     temp_keys: Gc<List>,
@@ -1782,6 +1839,25 @@ struct Merge {
     minrun_current: usize,
     minrun_shift: u32,
     minrun_mask: usize,
+    /// The one minimum run length of a [`SortLess::CLASSIC`] sort.
+    minrun_fixed: usize,
+}
+
+/// `ptr::copy` of `count` items: the merge loops move one item per comparison, where a
+/// `memmove` call costs more than the move.
+///
+/// # Safety
+/// As `ptr::copy`.
+#[inline(always)]
+unsafe fn copy_items(src: *const Value, dst: *mut Value, count: usize) {
+    // SAFETY: caller contract.
+    unsafe {
+        if count == 1 {
+            dst.write(src.read());
+        } else {
+            ptr::copy(src, dst, count);
+        }
+    }
 }
 
 /// A merge position as an index; merge positions are never negative when used.
@@ -1791,10 +1867,10 @@ const fn at(index: isize) -> usize {
     index as usize
 }
 
-impl Merge {
+impl<L: SortLess> Merge<L> {
     fn new(
         rt: &mut Rt,
-        order: SortOrder,
+        order: L,
         keys: Gc<List>,
         values: Option<Gc<List>>,
     ) -> PyResult<Self> {
@@ -1808,6 +1884,9 @@ impl Merge {
         while count >> minrun_shift >= MAX_MINRUN {
             minrun_shift += 1;
         }
+        // The classic minimum run: the top six bits of the length, plus one if any bit
+        // below them is set (`merge_compute_minrun`, V8's `ComputeMinRunLength`).
+        let minrun_fixed = (count >> minrun_shift) + usize::from(count & ((1 << minrun_shift) - 1) != 0);
         Ok(Self {
             order,
             keys,
@@ -1820,6 +1899,7 @@ impl Merge {
             minrun_current: 0,
             minrun_shift,
             minrun_mask: (1 << minrun_shift) - 1,
+            minrun_fixed,
         })
     }
 
@@ -1828,19 +1908,28 @@ impl Merge {
         let mut lo = 0;
         let mut remaining = self.count;
         while remaining > 0 {
-            let mut n = self.count_run(rt, lo, remaining)?;
-            let minrun = self.minrun_next();
+            let mut n = if L::CLASSIC {
+                self.count_run_classic(rt, lo, remaining)?
+            } else {
+                self.count_run(rt, lo, remaining)?
+            };
+            let minrun = if L::CLASSIC { self.minrun_fixed } else { self.minrun_next() };
             if n < minrun {
                 let force = remaining.min(minrun);
                 self.binary_sort(rt, lo, force, n)?;
                 n = force;
             }
-            self.found_new_run(rt, n)?;
+            if !L::CLASSIC {
+                self.found_new_run(rt, n)?;
+            }
             self.pending.push(Run {
                 base: lo,
                 len: n,
                 power: 0,
             });
+            if L::CLASSIC {
+                self.merge_collapse(rt)?;
+            }
             lo += n;
             remaining -= n;
         }
@@ -1862,11 +1951,9 @@ impl Merge {
         unsafe { keys.items.get().add(index).read() }
     }
 
+    #[inline]
     fn less(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
-        match self.order.tuples {
-            None => key_less(rt, self.order.keys, x, y),
-            Some(first) => tuple_less(rt, first, x, y),
-        }
+        self.order.less(rt, x, y)
     }
 
     /// Copies `count` keys (and values) from `from` in `src` to `to` in `dst`; the ranges
@@ -1879,22 +1966,12 @@ impl Merge {
         let (src_keys, src_values) = self.lists(src);
         debug_assert!(to + count <= len(dst_keys) && from + count <= len(src_keys));
         // SAFETY: both ranges lie inside initialised storage of the private lists.
-        unsafe {
-            ptr::copy(
-                src_keys.items.get().add(from),
-                dst_keys.items.get().add(to),
-                count,
-            );
-        }
+        unsafe { copy_items(src_keys.items.get().add(from), dst_keys.items.get().add(to), count) };
         barrier_items(rt, dst_keys, to..to + count);
         if let (Some(dst_values), Some(src_values)) = (dst_values, src_values) {
             // SAFETY: the value lists are as long as the key lists.
             unsafe {
-                ptr::copy(
-                    src_values.items.get().add(from),
-                    dst_values.items.get().add(to),
-                    count,
-                );
+                copy_items(src_values.items.get().add(from), dst_values.items.get().add(to), count);
             }
             barrier_items(rt, dst_values, to..to + count);
         }
@@ -2016,6 +2093,25 @@ impl Merge {
                 break;
             }
             n += 1;
+        }
+        Ok(n)
+    }
+
+    /// The length of the run starting at main position `lo`, at most `remaining`, made
+    /// ascending in place: the classic `count_run` (V8's `CountAndMakeRun`), whose
+    /// descending runs are strictly descending.
+    fn count_run_classic(&self, rt: &mut Rt, lo: usize, remaining: usize) -> PyResult<usize> {
+        if remaining == 1 {
+            return Ok(1);
+        }
+        let key = |index: usize| self.key(Area::Main, lo + index);
+        let descending = self.less(rt, key(1), key(0))?;
+        let mut n = 2;
+        while n < remaining && self.less(rt, key(n), key(n - 1))? == descending {
+            n += 1;
+        }
+        if descending {
+            self.reverse(rt, lo, n);
         }
         Ok(n)
     }
@@ -2439,6 +2535,27 @@ impl Merge {
         }
         if let Some(last) = self.pending.last_mut() {
             last.power = power;
+        }
+        Ok(())
+    }
+
+    /// Merges pending runs until their lengths satisfy the classic invariants
+    /// (`merge_collapse` with its 2015 correction, V8's `MergeCollapse`): each run is longer
+    /// than the next, and longer than the next two together.
+    fn merge_collapse(&mut self, rt: &mut Rt) -> PyResult<()> {
+        // Whether the three runs ending at `n` keep the second invariant.
+        let established =
+            |runs: &[Run], n: usize| n < 2 || runs[n - 2].len > runs[n - 1].len + runs[n].len;
+        while self.pending.len() > 1 {
+            let mut n = self.pending.len() - 2;
+            if !established(&self.pending, n + 1) || !established(&self.pending, n) {
+                if self.pending[n - 1].len < self.pending[n + 1].len {
+                    n -= 1;
+                }
+            } else if self.pending[n].len > self.pending[n + 1].len {
+                break;
+            }
+            self.merge_at(rt, n)?;
         }
         Ok(())
     }

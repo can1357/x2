@@ -1,0 +1,156 @@
+//! `Array.prototype.sort`/`toSorted` on the shared timsort and the array builtins' classified
+//! callbacks (ADR 0191): node's comparator calls and permutations (V8's timsort, even for
+//! comparators answering `NaN`), adaptivity (`n - 1` calls on sorted input), `undefined` and
+//! holes, a throwing comparator, explicit collections from inside a comparator, the inline
+//! `return x OP y` bodies with their fallbacks, and typed arrays. Every expected value was
+//! printed by node v26. The script runs with the interpreter alone, with the tracing JIT and
+//! under `--gc-verify`, and prints `ok`.
+
+mod support;
+
+use std::path::PathBuf;
+use std::process::Command;
+
+const SCRIPT: &str = r#"
+import { collect } from "py:gc";
+
+function check(actual, expected, label) {
+    if (actual !== expected) throw new Error(label + ": " + actual + " !== " + expected);
+}
+
+function counted(array, compare) {
+    let calls = 0;
+    array.sort((a, b) => { calls++; return compare(a, b); });
+    return calls;
+}
+
+// V8's comparator calls, in order.
+const log = [];
+[5, 1, 4, 2, 3, 9, 8, 7, 6, 0, 11, 10].sort((a, b) => { log.push(a + ":" + b); return a - b; });
+check(log.join(" "), "1:5 4:1 4:5 4:1 2:4 2:1 3:4 3:2 9:3 9:5 8:4 8:9 8:5 7:4 7:8 7:5 6:5 6:8 6:7 0:5 0:3 0:2 0:1 11:5 11:8 11:9 10:5 10:8 10:11 10:9", "call order");
+const up = Array.from({ length: 1000 }, (_, i) => i);
+check(counted(up.slice(), (a, b) => a - b), 999, "sorted input");
+check(counted(up.slice().reverse(), (a, b) => a - b), 999, "reversed input");
+const scattered = [];
+for (let i = 0; i < 1000; i++) scattered.push((i * 7919) % 10007);
+check(counted(scattered.slice(), (a, b) => a - b), 8629, "scattered input");
+
+// Inconsistent comparators get node's permutation.
+check(["10", "9", "1", "x"].sort((a, b) => a - b).join(), "1,9,10,x", "NaN for some pairs");
+check([3, NaN, -0, 0, Infinity, -Infinity, 2.5, -1, 1e300, -1e300].sort((a, b) => a - b).map(String).join(),
+    "3,NaN,-Infinity,-1e+300,-1,0,0,2.5,1e+300,Infinity", "NaN elements");
+check([3, 1, 2].sort((a, b) => a < b).join(), "3,1,2", "boolean answers");
+check([3, 1, 2].sort(() => NaN).join(), "3,1,2", "always NaN");
+
+// Stability, descending order, comparators that are not one operation.
+const records = [];
+for (let i = 0; i < 300; i++) records.push({ k: (i * 37) % 7, i });
+const byKey = records.slice().sort((a, b) => a.k - b.k);
+check(byKey.every((r, i) => i === 0 || byKey[i - 1].k < r.k || (byKey[i - 1].k === r.k && byKey[i - 1].i < r.i)), true, "stable");
+check([5, 1, 4, 2, 3].sort((a, b) => b - a).join(), "5,4,3,2,1", "descending");
+check([3, 1, 2].sort(function (a, b) { return this.s * (a - b); }.bind({ s: -1 })).join(), "3,2,1", "bound");
+check([3, 1, 2].sort(new Proxy((a, b) => a - b, {})).join(), "1,2,3", "proxy");
+check([3, 1, 2].sort((a, b = 0) => a - b).join(), "1,2,3", "default parameter");
+check([3, 1, 2].sort((a, b) => ({ valueOf() { return a - b; } })).join(), "1,2,3", "object answers");
+const boxes = [3, 1, 2].map(v => ({ v, valueOf() { return this.v; } }));
+check(boxes.sort((a, b) => a - b).map(o => o.v).join(), "1,2,3", "valueOf operands");
+
+// The default order, undefined and holes.
+const mixed = [3, undefined, , 1, "10", 2, , undefined, null, "b", "a"];
+check(mixed.slice().sort().map(String).join(), "1,10,2,3,a,b,null,undefined,undefined,,", "default order");
+const holes = [3, , undefined, 1];
+holes.sort((a, b) => a - b);
+check([0 in holes, 1 in holes, 2 in holes, 3 in holes].join(), "true,true,true,false", "holes after undefined");
+check(String(holes[2]), "undefined", "undefined after the values");
+check([3, , 1].toSorted().map(String).join(), "1,3,undefined", "toSorted reads holes");
+const original = [3, 1, 2];
+check(original.toSorted((a, b) => b - a).join() + "/" + original.join(), "3,2,1/3,1,2", "toSorted copies");
+check([{ toString() { return "b"; } }, { toString() { return "a"; } }, "c"].sort().map(String).join(), "a,b,c", "toString keys");
+
+// A throwing comparator leaves the array as it was.
+const thrown = [3, 1, 2];
+try {
+    thrown.sort((a, b) => { if (a === 1 || b === 1) throw new RangeError("boom"); return a - b; });
+    throw new Error("no exception");
+} catch (error) {
+    check(error instanceof RangeError, true, "comparator exception");
+}
+check(thrown.join(), "3,1,2", "unchanged after an exception");
+
+// Collections from inside the comparator keep every element.
+const objects = [];
+for (let i = 0; i < 2000; i++) objects.push({ v: (i * 7919) % 10007, pad: [i] });
+let compared = 0;
+objects.sort((a, b) => { if (++compared % 500 === 0) collect(); return a.v - b.v; });
+check(objects.every((o, i) => i === 0 || objects[i - 1].v <= o.v) && objects[1999].pad.length === 1, true, "collected while sorting");
+
+// reduce: inline bodies, their fallbacks, four arguments.
+check([1, 2, 3, 4].reduce((a, b) => a + b), 10, "reduce sum");
+check(["a", "b", "c"].reduce((a, b) => a + b), "abc", "reduce strings");
+check([1, 2, 3].reduceRight((a, b) => a - b), 0, "reduceRight");
+check([1, 2, 3].reduce((acc, v, i, arr) => acc + v * i + arr.length, 0), 17, "reduce arguments");
+check([2 ** 46, 2 ** 46, 2 ** 46].reduce((a, b) => a + b), 211106232532992, "reduce past small ints");
+
+// The iteration methods.
+check([1, 2].map(function (x) { return x * this.m; }, { m: 3 }).join(), "3,6", "map thisArg");
+check([1, , 3].map(x => x * 2).length, 3, "map keeps holes");
+check([1, 2, 3, 4].filter((x, i) => i % 2 === 0).join(), "1,3", "filter");
+let visited = 0;
+[1, 2, 3].forEach((x, i, a) => { visited += x * i + a.length; });
+check(visited, 17, "forEach");
+check([1, 2, 3].findLast(x => x < 3) + [1, 2, 3].findIndex(x => x > 5), 1, "find");
+check([1, 2].some(x => x > 1) && ![1, 2].every(x => x > 1), true, "some/every");
+check([1, 2].flatMap(x => [x, x * 10]).join(), "1,10,2,20", "flatMap");
+function* one() { yield 1; }
+check([1, 2].map(one).map(it => it.next().value).join(), "1,1", "generator callbacks");
+const deep = n => n === 0 ? 0 : [n].map(x => deep(x - 1) + 1)[0];
+check(deep(200), 200, "nested callbacks");
+
+// Typed arrays.
+check(Array.from(new Float64Array([3, NaN, -0, 0, 1]).sort((a, b) => a - b)).map(String).join(), "0,0,1,3,NaN", "typed NaN comparator");
+check(Array.from(new Uint8Array([3, 1, 2]).sort((a, b) => b - a)).join(), "3,2,1", "typed descending");
+check(new Int16Array([1, 2, 3]).reduceRight((a, b) => a - b), 0, "typed reduceRight");
+check(Array.from(new Int8Array([1, 2, 3]).map(x => x * 2)).join(), "2,4,6", "typed map");
+
+console.log("ok");
+"#;
+
+/// A fresh directory holding the script, removed on drop.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn array_sort_and_callbacks_match_node() {
+    let dir = std::env::temp_dir().join(format!("x2_js_array_callbacks_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the scratch directory");
+    let scratch = Scratch(dir);
+    let script = scratch.0.join("callbacks.js");
+    std::fs::write(&script, SCRIPT).expect("write the script");
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--baseline=on", "--jit-hotloop=4"][..],
+        &["--jit=off", "--baseline=off", "--gc-verify"][..],
+    ] {
+        let output = Command::new(support::x2())
+            .args(flags)
+            .arg(&script)
+            .current_dir(&scratch.0)
+            .env("PYTHONHASHSEED", "0")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .expect("run x2");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.lines().last() == Some("ok"),
+            "x2 {flags:?} failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+}

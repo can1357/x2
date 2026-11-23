@@ -24,8 +24,9 @@ use super::{
     JS_TYPED_ARRAY_TYPE, JsTypedArray, ViewCore, ViewPlan, array_buffer, kind_class,
     kind_of_class, owned_array_buffer, typed_array,
 };
+use crate::js_runtime::callback::Callback;
 use crate::js_runtime::ops_helpers::{
-    get_elem, get_prop, is_primitive, js_to_number, js_truthy, lookup_array_index, number_of,
+    get_elem, get_prop, is_primitive, js_truthy, lookup_array_index, number_of,
     number_to_text, to_text,
 };
 use crate::js_runtime::{
@@ -651,13 +652,13 @@ fn scan(rt: &mut Rt, this: Value, args: &[Value], method: &str, mode: Scan) -> P
     let array = this_array(rt, &this)?;
     let (_, length) = live(rt, array, method)?;
     let callback = callback_arg(rt, args, 0)?;
-    let this_arg = arg(args, 1);
+    let callback = Callback::new(callback, arg(args, 1));
     let backwards = matches!(mode, Scan::FindLast | Scan::FindLastIndex);
     for step in 0..length {
         let index = if backwards { length - 1 - step } else { step };
         let value = array.get(rt, index)?;
         let key = int_value(index as i64);
-        let result = call_this(rt, callback, this_arg, &[value, key, this])?;
+        let result = callback.call(rt, &[value, key, this])?;
         let truthy = js_truthy(result);
         match mode {
             Scan::All if !truthy => return Ok(Value::FALSE),
@@ -737,12 +738,12 @@ fn filter(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let kind = array.kind();
     let (_, length) = live(rt, array, "filter")?;
     let callback = callback_arg(rt, args, 0)?;
-    let this_arg = arg(args, 1);
+    let callback = Callback::new(callback, arg(args, 1));
     let kept = list::with_capacity(rt, 0)?;
     for index in 0..length {
         let value = array.get(rt, index)?;
         let key = int_value(index as i64);
-        let result = call_this(rt, callback, this_arg, &[value, key, this])?;
+        let result = callback.call(rt, &[value, key, this])?;
         if js_truthy(result) {
             list::append(rt, kept, value)?;
         }
@@ -939,13 +940,13 @@ fn map(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let kind = array.kind();
     let (_, length) = live(rt, array, "map")?;
     let callback = callback_arg(rt, args, 0)?;
-    let this_arg = arg(args, 1);
+    let callback = Callback::new(callback, arg(args, 1));
     let created = species_create(rt, this, kind, Species::Length(length))?;
     let target = typed_array(&created).expect("validated typed array");
     for index in 0..length {
         let value = array.get(rt, index)?;
         let key = int_value(index as i64);
-        let mapped = call_this(rt, callback, this_arg, &[value, key, this])?;
+        let mapped = callback.call(rt, &[value, key, this])?;
         target.set(rt, index, mapped)?;
     }
     Ok(created)
@@ -956,6 +957,7 @@ fn fold(rt: &mut Rt, this: Value, args: &[Value], right: bool) -> PyResult<Value
     let array = this_array(rt, &this)?;
     let (_, length) = live(rt, array, if right { "reduceRight" } else { "reduce" })?;
     let callback = callback_arg(rt, args, 0)?;
+    let callback = Callback::binary(callback, Value::UNDEFINED);
     let at = |step: usize| if right { length - 1 - step } else { step };
     let mut step = 0;
     let mut accumulator = if args.len() > 1 {
@@ -971,7 +973,7 @@ fn fold(rt: &mut Rt, this: Value, args: &[Value], right: bool) -> PyResult<Value
         let index = at(step);
         let value = array.get(rt, index)?;
         let key = int_value(index as i64);
-        accumulator = call_this(rt, callback, Value::UNDEFINED, &[accumulator, value, key, this])?;
+        accumulator = callback.reduce(rt, accumulator, value, key, this)?;
         step += 1;
     }
     Ok(accumulator)
@@ -1151,11 +1153,11 @@ fn sort_bits(rt: &mut Rt, kind: ElemKind, bits: &mut Vec<u64>, comparator: Value
         bits.sort_by(|a, b| default_order(kind, *a, *b));
         return Ok(());
     }
+    let callback = Callback::binary(comparator, Value::UNDEFINED);
     merge_sort(bits, |a, b| {
         let x = element::decode(rt, kind, a)?;
         let y = element::decode(rt, kind, b)?;
-        let result = call_this(rt, comparator, Value::UNDEFINED, &[x, y])?;
-        js_to_number(rt, result)
+        callback.compare(rt, x, y)
     })
 }
 
