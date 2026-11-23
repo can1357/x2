@@ -5282,7 +5282,7 @@ fn percent_planned(
             PercentPart::Format(word) => PlanPart::Format(args.next().expect("plan arity"), word),
         });
     }
-    build_planned(rec, &plan).map(Some)
+    build_planned(rec, &plan, false).map(Some)
 }
 
 // ── generator frames (jit.md §11 "Generator frames: guards and fields") ─────────────────
