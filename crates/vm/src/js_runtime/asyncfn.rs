@@ -27,7 +27,8 @@ use objects::dict::Dict;
 use objects::list::{self, List};
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, TypeFlags, attribute,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Raised, Rt, SigArg, SigEffects,
+    SigRet, Slot, TypeFlags, attribute,
     call, container, descr, instance, mro, number, tuple, typeops,
 };
 
@@ -1057,10 +1058,34 @@ fn wrap_async_generator(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     Ok(wrapper)
 }
 
+/// The typed entry of an argumentless JS request (`g.next()`, `g.return()`, `g.throw()`):
+/// the receiver only, the request's value `undefined`. Serving the queue resumes the
+/// generator's body, which runs JavaScript.
+macro_rules! request_sig {
+    ($sig:ident, $entry:ident, $kind:expr) => {
+        static $sig: NativeSig = NativeSig {
+            entry: $entry as *const (),
+            thread: true,
+            args: &[SigArg::Value],
+            ret: SigRet::Value,
+            effects: SigEffects::CALLBACKS.union(SigEffects::THROWS),
+        };
+        extern "C" fn $entry(th: *mut abi::Thread, this: Value) -> Value {
+            // SAFETY: compiled code passes the running thread, with its state published.
+            let rt = unsafe { Rt::from_thread(th) };
+            enqueue(rt, this, $kind, Value::UNDEFINED).unwrap_or(Value::ERR)
+        }
+    };
+}
+request_sig!(NEXT_SIG, ag_next_typed, NEXT);
+request_sig!(RETURN_SIG, ag_return_typed, RETURN);
+request_sig!(THROW_SIG, ag_throw_typed, THROW);
+
 static ASYNC_GENERATOR_METHODS: &[MethodDef] = &[
-    MethodDef::method("next", NativeFn::Positional { min: 0, max: 1, f: ag_next }),
-    MethodDef::method("return", NativeFn::Positional { min: 0, max: 1, f: ag_return }),
-    MethodDef::method("throw", NativeFn::Positional { min: 0, max: 1, f: ag_throw }),
+    MethodDef::method("next", NativeFn::Positional { min: 0, max: 1, f: ag_next }).with_sig(&NEXT_SIG),
+    MethodDef::method("return", NativeFn::Positional { min: 0, max: 1, f: ag_return })
+        .with_sig(&RETURN_SIG),
+    MethodDef::method("throw", NativeFn::Positional { min: 0, max: 1, f: ag_throw }).with_sig(&THROW_SIG),
     MethodDef::method("__aiter__", NativeFn::NoArgs(identity)),
     MethodDef::method("__anext__", NativeFn::NoArgs(ag_anext)),
     MethodDef::method("asend", NativeFn::OneArg(ag_asend)),

@@ -711,14 +711,17 @@ pub(super) fn js_load_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> Re
     Ok(true)
 }
 
-/// Lowers a `JavaScript` method load (`JS_LOAD_METHOD`) of a non-container, non-callable heap
-/// object (e.g. a JS/TS class instance) through the Python method/wrapper/attribute probe.
+/// Lowers a `JavaScript` method load (`JS_LOAD_METHOD`) of an object whose lookup is Python's
+/// (`js_runtime::uses_python_methods`: a JS/TS class instance, an async generator, a
+/// collection, a Python object) or of a class's own wrapper, through the Python
+/// method/wrapper/attribute probe.
 ///
-/// Matches `js_load_method_slow` + `attribute::getattr_opt` + `CALL_METHOD` semantics:
+/// Matches `js_load_method_slow`'s Python tail + `CALL_METHOD` semantics:
 /// - `staticmethod`/`classmethod` wrappers stage `(callable, NO_SELF | cls)`;
-/// - class `METHOD_DESCRIPTOR` functions (e.g. `Counter.prototype.step`, which has
-///   `CodeFlags::METHOD` or is a Python method) stage `(function, receiver)`, avoiding bound
-///   method allocation exactly as Python `LOAD_METHOD` does;
+/// - class `METHOD_DESCRIPTOR`s (e.g. `Counter.prototype.step`, which has
+///   `CodeFlags::METHOD`, a Python method, or a native method such as an async generator's
+///   `next`) stage `(descriptor, receiver)` as the interpreter does
+///   (`attrs::unbound_method`), with no bound method;
 /// - shadowed instance attributes and plain class values are raw callables. The VM's
 ///   observed result fixes whether they bind the receiver, guarded after the instruction.
 ///

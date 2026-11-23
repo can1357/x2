@@ -1600,6 +1600,10 @@ no row is ever changed or removed, so ids stay valid across trace flushes for th
 more registers than the C ABI has (arm64 8 + 8, x86-64 6 + 8; the thread counts) or that
 declares `THROWS` without a `Value` result gets no row; its calls keep the generic paths.
 `--jit-dump=ir` names these calls (`call:131:atan2`); the asm listing names every call.
+Runtime natives declare sigs too: a JS async generator's argumentless `next()`, `return()`
+and `throw()` are `Value → Value` entries with `CALLBACKS | THROWS` (serving the request
+resumes the generator's body), so a trace calls them directly after the receiver's type
+guard that `JS_LOAD_METHOD` already recorded; a call with an argument keeps `CALLG`.
 
 **Arguments** (`ArgKind`). `Value` → `Val`; `F64` → `F64`; `F32` → `F32` (a `flt` ref, rounded
 by the backend into the single-precision argument register: `fcvt sN, dM` / `cvtsd2ss`);

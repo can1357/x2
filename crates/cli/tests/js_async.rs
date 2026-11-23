@@ -2,7 +2,8 @@
 //! `x2` binary, and their interplay with Python's `asyncio` in both directions: the job
 //! order the specification and Node fix, unhandled-rejection exits, the `internal:loop`
 //! host hooks, Python awaitables adopted once by JS, `import()` of modules with a pending
-//! top-level await, and Python's own async types left unchanged.
+//! top-level await, hot native method calls on async generators and collections, and Python's
+//! own async types left unchanged.
 
 mod support;
 
@@ -450,6 +451,65 @@ console.log(promises, generators, sum);
 "#,
     );
     expect(&["--jit=on", "--jit-hotloop=4"], &main, 0, "100000 20000 399980000\n");
+}
+
+/// Native methods of JS runtime objects at hot sites: async generator `next`/`return`/`throw`
+/// (the typed entries in traces and baseline code, with and without an argument, rejecting
+/// bodies included), a call site whose receiver is sometimes a class with its own `next`, and
+/// a `Map` site that later sees a subclass overriding `get`, all as Node gives them.
+#[test]
+fn hot_native_method_calls_match_node() {
+    let dir = Scratch::new("native_methods");
+    let script = dir.write("main.js", r#"
+async function* count(n) { for (let i = 0; i < n; i++) yield i; }
+async function* boom() { throw new Error("boom"); }
+const pending = [];
+for (let i = 0; i < 3000; i++) {
+    const g = count(3);
+    pending.push(g.next());
+    pending.push(g.return(7));
+    pending.push(count(2).return());
+    pending.push(boom().next());
+    pending.push(count(1).throw());
+}
+class Own { next() { return "own"; } }
+let own = 0;
+for (let i = 0; i < 3000; i++) {
+    const g = i % 1000 === 999 ? new Own() : count(1);
+    if (g.next() === "own") own++;
+}
+class Five extends Map { get(key) { return 5; } }
+const maps = [new Map([[1, 2]]), new Five([[1, 2]])];
+let found = 0;
+for (let i = 0; i < 3000; i++) {
+    const m = maps[i >= 2000 ? i & 1 : 0];
+    if (m.has(1) && m.get(1) === 2) found++;
+}
+Promise.allSettled(pending).then(all => {
+    const tally = {};
+    for (const r of all) {
+        const key = r.status === "fulfilled" ? `${r.value.value}/${r.value.done}` : `rejected:${r.reason && r.reason.message}`;
+        tally[key] = (tally[key] || 0) + 1;
+    }
+    console.log(JSON.stringify(tally), own, found);
+});
+"#);
+    let expected = "{\"0/false\":3000,\"7/true\":3000,\"undefined/true\":3000,\"rejected:boom\":3000,\"rejected:undefined\":3000} 3 2500\n";
+    match Command::new("node").arg(&script).output() {
+        Ok(node) => {
+            assert!(node.status.success(), "{}", String::from_utf8_lossy(&node.stderr));
+            assert_eq!(node.stdout, expected.as_bytes());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("run node: {error}"),
+    }
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--baseline=off", "--jit-hotloop=4"][..],
+        &["--baseline=always"][..],
+    ] {
+        expect(flags, &script, 0, expected);
+    }
 }
 
 /// T15: running async TypeScript changes nothing Python can observe of its own async types,

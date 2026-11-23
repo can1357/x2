@@ -332,13 +332,13 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
                 version: class.version.get(), wrapper, bind: rt.is_exact(wrapper, BuiltinType::ClassMethod),
             });
         }
-        let ty = rt.type_of(object);
-        if [&js_runtime::JS_MAP_TYPE, &js_runtime::JS_SET_TYPE].into_iter()
-            .any(|key| Some(ty) == js_runtime::type_rt(rt, key))
+        // The slow path's Python tail: any method descriptor (a native one included) the
+        // type's version pins, staged with the object as its receiver.
+        if js_runtime::uses_python_methods(rt, object)
             && let attrs::MethodPlan::Method { type_version: version, function, shadow } = attrs::probe_method(rt, object, name).ok()?
-            && matches!(descr::native_entry(function), Some(descr::NativeEntry::Unbound { owner, .. }) if owner == ty)
         {
-            return Some(Plan::Method { address: ty.as_ptr().addr(), version, function, shadow });
+            let address = rt.type_of(object).as_ptr().addr();
+            return Some(Plan::Method { address, version, function, shadow });
         }
     }
     let instance = Gc::<Instance>::downcast(object)?;

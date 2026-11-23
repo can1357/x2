@@ -1785,8 +1785,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a + 2, second);
         return Ok(());
     }
-    if js_uses_py_attr(rec, object)
-        && !js_checks_function_proto(rec, object)
+    if js_runtime::uses_python_methods(access::runtime(rec), object)
         && access::js_load_method(rec, insn, object)?
     {
         return Ok(());

@@ -18,8 +18,8 @@ use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::typeobj::{IterNextFn, Type};
 use objects::{
-    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attrs, container,
-    descr, instance, typeops,
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, container,
+    instance, typeops,
 };
 
 pub use table::Cursor;
@@ -151,27 +151,6 @@ fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let fresh = native::alloc(rt, ty, Table::default())?;
     instance::set_field(rt, this, STORAGE, fresh);
     Ok(fresh)
-}
-
-/// Returns the original method descriptor and lets the caller pass its receiver directly.
-/// Other classes, instance shadows and non-method attributes use normal attribute access.
-pub(super) fn load_method(rt: &mut Rt, this: Value, key: Value) -> PyResult<Option<Value>> {
-    if !this.is_obj() {
-        return Ok(None);
-    }
-    let ty = rt.type_of(this);
-    if Some(ty) != type_rt(rt, &JS_MAP_TYPE) && Some(ty) != type_rt(rt, &JS_SET_TYPE)
-        && !is_iterator(rt, this)
-    {
-        return Ok(None);
-    }
-    if let attrs::MethodPlan::Method { function, .. } = attrs::probe_method(rt, this, key)?
-        && let Some(descr::NativeEntry::Unbound { owner, .. }) = descr::native_entry(function)
-        && owner == ty
-    {
-        return Ok(Some(function));
-    }
-    Ok(None)
 }
 
 /// Iterates an iterable, feeding each item to `each`.

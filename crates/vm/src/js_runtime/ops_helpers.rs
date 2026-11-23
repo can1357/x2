@@ -1472,6 +1472,9 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         return Ok(if value.is_undefined() { (value, Value::NO_SELF) } else { with_receiver(Some(value)) });
     }
     let key = if name.is_str() { name } else { js_to_string(rt, name)? };
+    if uses_python_methods(rt, obj) {
+        return python_method(rt, obj, key);
+    }
     if let Some(value) = super::typed_array::get_property(rt, obj, key)? {
         return Ok(with_receiver(Some(value)));
     }
@@ -1531,19 +1534,44 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         let proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
         return Ok(with_receiver(chain_lookup(rt, proto, key)?));
     }
-    if let Some(method) = super::collections::load_method(rt, obj, key)? {
+    python_method(rt, obj, key)
+}
+
+/// Whether `JS_LOAD_METHOD` on `obj` is Python's `LOAD_METHOD` ([`python_method`]): a plain
+/// heap object or tuple outside every JS storage family, exotic and prototype protocol that
+/// [`js_load_method_slow`] handles first (dicts, proxies, promises, typed arrays and buffers,
+/// `BigInt` objects, generators, callables, classes and their prototypes). Async generators,
+/// collections, iterators, JS class instances and Python objects qualify.
+///
+/// Fixed by `type(obj)`, so a type-version guard keeps a cached answer valid.
+pub fn uses_python_methods(rt: &Rt, obj: Value) -> bool {
+    (obj.is_obj() || obj.is_kind(abi::Kind::Tuple))
+        && Gc::<Dict>::downcast(obj).is_none()
+        && super::buffers::typed_array(&obj).is_none()
+        && super::buffers::array_buffer(&obj).is_none()
+        && !super::proxy::is_proxy(rt, obj)
+        && !promise::is_promise(rt, obj)
+        && bigint::integer(obj).is_none()
+        && crate::generator::AnyGen::downcast(obj).is_none()
+        && !is_callable(rt, obj)
+        && !super::uses_class_prototype_protocol(rt, obj)
+}
+
+/// The Python tail of [`js_load_method_slow`]: a method descriptor found on the type with
+/// `obj` as its receiver and no bound method allocated ([`attrs::unbound_method`]), else
+/// `attribute::getattr_opt`'s value, else the JS property.
+fn python_method(rt: &mut Rt, obj: Value, key: Value) -> PyResult<(Value, Value)> {
+    let with_receiver = |method: Value| {
+        (method, if binds_receiver(method) { obj } else { Value::NO_SELF })
+    };
+    if let Some(method) = attrs::unbound_method(rt, obj, key)? {
         return Ok((method, obj));
     }
     if let Some(value) = attribute::getattr_opt(rt, obj, key)? {
-        Ok(with_receiver(Some(value)))
-    } else {
-        let value = get_prop(rt, obj, key)?;
-        Ok(if value.is_undefined() {
-            (value, Value::NO_SELF)
-        } else {
-            with_receiver(Some(value))
-        })
+        return Ok(with_receiver(value));
     }
+    let value = get_prop(rt, obj, key)?;
+    Ok(if value.is_undefined() { (value, Value::NO_SELF) } else { with_receiver(value) })
 }
 
 /// `(callable, receiver)` for a method found on a dict or a proxy: a callable proxy is bound

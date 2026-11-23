@@ -25,7 +25,7 @@ use objects::slice::Slice;
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, attribute, attrs, container, intern, mro,
+    BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, attribute, attrs, container, intern,
     slots, to_abi, unit_to_abi,
 };
 
@@ -1000,15 +1000,8 @@ rt_path!(dict_or_deref(mapping: Value, name: Value, cell_index: usize) rt => {
 });
 /// Returns the generic F6 callee/receiver pair, respecting inline and real-dict shadowing.
 pub fn method_lookup(rt: &mut Rt, object: Value, name: Value) -> PyResult<(Value, Value)> {
-    let ty = rt.type_of(object);
-    if attribute::uses_generic_getattribute(rt, ty) {
-        let found = mro::lookup_cached(rt, ty, Gc::<Str>::downcast(name).expect("name"));
-        if let Some(method) =
-            found.filter(|&value| rt.type_of(value).has_flags(TypeFlags::METHOD_DESCRIPTOR))
-            && attrs::instance_attribute(rt, object, name)?.is_none()
-        {
-            return Ok((method, object));
-        }
+    if let Some(method) = attrs::unbound_method(rt, object, name)? {
+        return Ok((method, object));
     }
     attribute::getattr(rt, object, name).map(|value| (value, Value::NO_SELF))
 }

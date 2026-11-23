@@ -175,6 +175,16 @@ subscript's `ItemCache.aux`, 0 unknown, 1 dead, 2 live): one `list::get_slice`/`
 call, no slice object, errors raised at the subscript. Nothing installs a form whose handler has not landed
 (a slice only installs its own forms; there is no registry).
 
+**JS method loads (`JS_LOAD_METHOD_CACHED`, `ops::js_cache`).** A receiver whose JS lookup is
+Python's (`js_runtime::uses_python_methods`: a plain heap object or tuple outside the dict,
+proxy, promise, typed array/buffer, `BigInt`, generator, callable and class-prototype
+protocols, all fixed by its type: async generators, collections, iterators, JS class
+instances, Python objects) takes `js_load_method_slow`'s Python tail, which stages a method
+descriptor found on the type, a native one included, as `(descriptor, receiver)` without a
+bound method (`attrs::unbound_method`, shared with Python's `LOAD_METHOD` slow path); the
+site caches the same `MethodPlan::Method` (`Plan::Method`, hit `attrs::method_hit`: type
+version and instance-shadow check).
+
 **Native next bodies (`ITER_NEXT_NATIVE` c2).** Installed for an iterator whose next body is
 native and that no type-check-only form covers: the sequence (bytes, bytearray, wide str,
 `__getitem__` sequences), range (outside the immediate range), dict (keys, values, items) and

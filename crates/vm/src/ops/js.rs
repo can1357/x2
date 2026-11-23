@@ -17,8 +17,11 @@
 //! - any other function stored as an own property (an arrow function, a function not using
 //!   `this`, a Python function in a dict) gets `NO_SELF`: `{ f: (x) => x + 1 }.f(5)` passes
 //!   `5` as `x`;
-//! - prototype and class methods use guarded entries when possible. On a miss
-//!   [`js_runtime::js_load_method_slow`] follows the full JS/Python lookup protocols.
+//! - a method descriptor (native ones included) found on the type of an object whose lookup
+//!   is Python's ([`js_runtime::uses_python_methods`]) gets the object as receiver, with no
+//!   bound method, as Python's `LOAD_METHOD` stages it;
+//! - prototype and class methods and those descriptors use guarded entries when possible. On
+//!   a miss [`js_runtime::js_load_method_slow`] follows the full JS/Python lookup protocols.
 #![expect(
     non_snake_case,
     reason = "handler bodies are named after their opcodes"

@@ -361,6 +361,28 @@ pub fn instance_attribute(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Opti
     }
 }
 
+/// The method `obj.name(…)` calls with `obj` as its first argument, skipping the bound method
+/// (CPython's `LOAD_METHOD`): a `METHOD_DESCRIPTOR` found on `type(obj)` under the generic
+/// `__getattribute__` that no instance attribute shadows. `None`: the caller binds through the
+/// ordinary attribute lookup. The `LOAD_METHOD` slow paths of Python and JS share it.
+///
+/// Never materialises or allocates; runs no Python code for `str` names.
+pub fn unbound_method(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
+    let ty = rt.type_of(obj);
+    let Some(key) = Gc::<Str>::downcast(name) else {
+        return Ok(None);
+    };
+    if !attribute::uses_generic_getattribute(rt, ty) {
+        return Ok(None);
+    }
+    let Some(method) = mro::lookup_cached(rt, ty, key)
+        .filter(|&value| rt.type_of(value).has_flags(TypeFlags::METHOD_DESCRIPTOR))
+    else {
+        return Ok(None);
+    };
+    Ok(instance_attribute(rt, obj, name)?.is_none().then_some(method))
+}
+
 /// Moves `obj`'s inline values into a real dict (if it still has inline values) before its
 /// class changes (`__class__` assignment): the new class has other shared keys.
 pub fn materialize_inline(rt: &mut Rt, obj: Value) -> PyResult<()> {
