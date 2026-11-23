@@ -1,0 +1,9 @@
+x2-expect 1
+source 6d7fc8be907334fb180cd395937237fd00bea9b60986caeecd292eb6df67b572
+exit 0
+exception -
+stdout 194
+[('a', 2997), ('b', 2998), ('c', 2999)]
+[1998, 1999, -1, -1] [2000, 2001] 1000
+2998 TypeError attribute name must be string, not 'int'
+2999 TypeError can't apply this __setattr__ to type object

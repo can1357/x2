@@ -878,7 +878,9 @@ fn data_descriptor_plan(rt: &Rt, ty: Gc<Type>, version: u32, descriptor: Value) 
     LoadPlan::Generic
 }
 
-/// The plan for `class.name`: a plain attribute of the class's MRO with no metaclass data
+/// The plan for `class.name`: an attribute of the class's MRO that class access returns as
+/// found (a plain value, or a native method or slot wrapper descriptor such as
+/// `object.__setattr__`, whose `__get__(None, class)` is itself), with no metaclass data
 /// descriptor of that name.
 fn type_attribute_plan(
     rt: &Rt,
@@ -898,7 +900,14 @@ fn type_attribute_plan(
         return LoadPlan::Generic;
     }
     match mro::lookup_cached(rt, class, key) {
-        Some(value) if !slots::is_descriptor(rt, value) && stable_kind(rt, value) => {
+        Some(value)
+            if stable_kind(rt, value)
+                && (!slots::is_descriptor(rt, value)
+                    || matches!(
+                        descr::native_entry(value),
+                        Some(descr::NativeEntry::Unbound { .. })
+                    )) =>
+        {
             LoadPlan::TypeAttribute {
                 type_version: version,
                 class_version,
@@ -911,10 +920,20 @@ fn type_attribute_plan(
 
 /// Describes how `obj.name = value` would store, without running Python (§15.3).
 pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> {
+    if rt.type_of(obj).has_flags(TypeFlags::CUSTOM_SETATTR) {
+        return Ok(StorePlan::Generic);
+    }
+    probe_generic_store(rt, obj, name)
+}
+
+/// Describes how `object.__setattr__(obj, name, value)` would store, without running Python
+/// (§15.3): [`probe_store`]'s plan without regard to the class's own `__setattr__`, which the
+/// call bypasses (a frozen dataclass's generated `__init__`).
+pub fn probe_generic_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> {
     let Some((ty, key, version)) = probe_subject(rt, obj, name) else {
         return Ok(StorePlan::Generic);
     };
-    if ty.has_flags(TypeFlags::CUSTOM_SETATTR) || Gc::<Type>::downcast(obj).is_some() {
+    if Gc::<Type>::downcast(obj).is_some() {
         return Ok(StorePlan::Generic);
     }
     let found = mro::lookup_cached(rt, ty, key);

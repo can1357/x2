@@ -678,6 +678,10 @@ pub enum Intrinsic {
     /// `generator.__next__`: a call of its bound form (`step = g.__next__; step()`) resumes
     /// the generator in the caller's driver, as `next(g)` does.
     GeneratorNext,
+    /// `object.__setattr__(obj, name, value)` called unbound: a trace stores as the generic
+    /// setattr plans it (`attrs::probe_generic_store`), bypassing the class's own
+    /// `__setattr__` as the call does (frozen dataclasses' generated `__init__`).
+    ObjectSetattr,
 }
 
 impl MethodDef {

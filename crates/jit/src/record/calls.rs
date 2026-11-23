@@ -1907,6 +1907,42 @@ fn sequence_index(
     Ok(true)
 }
 
+/// `object.__setattr__(obj, name, value)` called unbound with an exact `str` name (a frozen
+/// dataclass's generated `__init__`): the callee and the name guarded, the store lowered as
+/// [`access::object_setattr`] plans it (the class's own `__setattr__` bypassed), `None` to A.
+/// `false` (the call's ordinary path) when that store has no lowering.
+fn object_setattr(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    args: Range<usize>,
+) -> RecResult<bool> {
+    let setattr = matches!(
+        descr::native_entry(callee),
+        Some(NativeEntry::Unbound { def, .. })
+            if def.intrinsic == Some(objects::Intrinsic::ObjectSetattr)
+    );
+    if !setattr || args.len() != 3 {
+        return Ok(false);
+    }
+    let (receiver, name, value) = (args.start, args.start + 1, args.start + 2);
+    let attribute = rec.value(name);
+    if Gc::<Str>::exact(attribute).is_none() {
+        return Ok(false);
+    }
+    let callee_ref = value_ref(rec, callee_slot)?;
+    guard_identity(rec, callee_ref, callee)?;
+    let name_ref = value_ref(rec, name)?;
+    guard_identity(rec, name_ref, attribute)?;
+    if !access::object_setattr(rec, access::StoreAt { receiver, value }, attribute)? {
+        return Ok(false);
+    }
+    let none = kval(rec, Value::NONE)?;
+    rec.set(insn.a, none);
+    Ok(true)
+}
+
 /// Whether `callee(receiver, ...)` is `dict.get` on an exact dict.
 fn is_dict_get(rt: &Rt, callee: Value, receiver: Value) -> bool {
     receiver.is_kind(Kind::Dict)
@@ -2373,6 +2409,9 @@ fn call_leaf(
         return Ok(());
     }
     if sequence_index(rec, insn, callee_slot, callee, args.clone())? {
+        return Ok(());
+    }
+    if object_setattr(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(());
     }
     if insn.op == Op::CALL && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {

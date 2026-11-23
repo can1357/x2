@@ -773,41 +773,20 @@ pub(super) fn js_store_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> R
     let Some(site) = code.attr_sites().get(insn.c).copied() else {
         return Ok(false);
     };
+    let at = StoreAt::of(insn);
     if site.form == Op::STORE_ATTR_DICT as u8
         && site.type_version != 0
         && runtime(rec).type_of(object).version.get() == site.type_version
     {
-        store_inline(rec, insn, site.type_version, site.index)?;
-        return Ok(true);
+        return store_inline(rec, at, site.type_version, site.index);
     }
     let rt = runtime_mut(rec);
-    let plan = match objects::attrs::probe_store(rt, object, site.name) {
-        Ok(plan) => plan,
+    match objects::attrs::probe_store(rt, object, site.name) {
+        Ok(plan) => store_planned(rec, at, plan, site.name),
         Err(_) => {
             rt.clear_exception();
-            return Ok(false);
+            Ok(false)
         }
-    };
-    match plan {
-        objects::attrs::StorePlan::InlineValue {
-            type_version,
-            index,
-        } => {
-            store_inline(rec, insn, type_version, index)?;
-            Ok(true)
-        }
-        objects::attrs::StorePlan::Field {
-            type_version,
-            field,
-        } => {
-            store_field(rec, insn, type_version, field)?;
-            Ok(true)
-        }
-        objects::attrs::StorePlan::DictValue { type_version, .. } => {
-            store_namespace(rec, insn, type_version, site.name)?;
-            Ok(true)
-        }
-        _ => Ok(false),
     }
 }
 
@@ -1053,7 +1032,8 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let plan = plan_words(rec, insn, object)
         .and_then(|words| load_plan(runtime(rec), object, words).map(|plan| (words.version, plan)))
-        .or_else(|| probed_load(rec, insn, object, true));
+        .or_else(|| probed_load(rec, insn, object, true))
+        .or_else(|| class_attribute(rec, insn, object));
     let Some((version, plan)) = plan else {
         return generic::callg(rec, insn);
     };
@@ -1061,7 +1041,10 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let callee = emit_load(rec, receiver, object, version, plan)?;
-    let second = if matches!(plan, Load::Module { .. } | Load::Namespace(_)) {
+    let second = if matches!(
+        plan,
+        Load::Module { .. } | Load::Namespace(_) | Load::ClassConstant { .. }
+    ) {
         kval(rec, Value::NO_SELF)?
     } else {
         receiver
@@ -1069,6 +1052,33 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.set(insn.a, callee);
     rec.set(insn.a + 2, second);
     Ok(())
+}
+
+/// The plan of `LOAD_METHOD` on a class whose attribute class access returns as found
+/// (`objects::attrs::LoadPlan::TypeAttribute`: a plain value, or a native method descriptor
+/// such as `object.__setattr__`): the class's version behind its metatype's, then the value,
+/// called unbound (`NO_SELF`) as the interpreter's generic lookup leaves it.
+fn class_attribute(rec: &Recorder, insn: &Insn, object: Value) -> Option<(u32, Load)> {
+    let name = rec.code().attr_sites().get(insn.c)?.name;
+    let rt = runtime_mut(rec);
+    match objects::attrs::probe_load(rt, object, name) {
+        Ok(objects::attrs::LoadPlan::TypeAttribute {
+            type_version,
+            class_version,
+            value,
+        }) => Some((
+            type_version,
+            Load::ClassConstant {
+                class_version,
+                value,
+            },
+        )),
+        Ok(_) => None,
+        Err(_) => {
+            rt.clear_exception();
+            None
+        }
+    }
 }
 
 /// A `staticmethod`/`classmethod` class attribute reached by `LOAD_METHOD`, resolved at
@@ -1229,83 +1239,139 @@ pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some(site) = code.attr_sites().get(insn.c).copied() else {
         return generic::callg(rec, insn);
     };
+    let at = StoreAt::of(insn);
     if insn.form == Op::STORE_ATTR_POLY
         && let Some(words) = plan_words(rec, insn, rec.value(insn.b))
     {
         if words.form == Op::STORE_ATTR_DICT as u8 {
-            return store_inline(rec, insn, words.version, words.index);
+            let lowered = store_inline(rec, at, words.version, words.index)?;
+            return or_callg(rec, insn, lowered);
         }
         if words.form == Op::STORE_ATTR_SLOT as u8 {
-            return store_field(rec, insn, words.version, words.index);
+            let lowered = store_field(rec, at, words.version, words.index)?;
+            return or_callg(rec, insn, lowered);
         }
     }
-    match insn.form {
-        Op::STORE_ATTR_DICT => store_inline(rec, insn, site.type_version, site.index),
-        Op::STORE_ATTR_SLOT => store_field(rec, insn, site.type_version, site.index),
-        Op::STORE_ATTR_NAMESPACE => store_namespace(rec, insn, site.type_version, site.name),
-        _ => {
-            // A site the interpreter keeps generic: the plan resolved at recording (which
-            // may add the name to the class's shared keys, as the store that follows would).
-            let rt = runtime_mut(rec);
-            match objects::attrs::probe_store(rt, rec.value(insn.b), site.name) {
-                Ok(objects::attrs::StorePlan::InlineValue {
-                    type_version,
-                    index,
-                }) => store_inline(rec, insn, type_version, index),
-                Ok(objects::attrs::StorePlan::Field {
-                    type_version,
-                    field,
-                }) => store_field(rec, insn, type_version, field),
-                Ok(objects::attrs::StorePlan::DictValue { type_version, .. }) => {
-                    store_namespace(rec, insn, type_version, site.name)
-                }
-                Ok(_) => generic::callg(rec, insn),
-                Err(_) => {
-                    rt.clear_exception();
-                    generic::callg(rec, insn)
-                }
+    let lowered = match insn.form {
+        Op::STORE_ATTR_DICT => store_inline(rec, at, site.type_version, site.index)?,
+        Op::STORE_ATTR_SLOT => store_field(rec, at, site.type_version, site.index)?,
+        Op::STORE_ATTR_NAMESPACE => store_namespace(rec, at, site.type_version, site.name)?,
+        // A site the interpreter keeps generic: the plan resolved at recording (which may add
+        // the name to the class's shared keys, as the store that follows would).
+        _ => match objects::attrs::probe_store(runtime_mut(rec), rec.value(insn.b), site.name) {
+            Ok(plan) => store_planned(rec, at, plan, site.name)?,
+            Err(_) => {
+                runtime_mut(rec).clear_exception();
+                false
             }
+        },
+    };
+    or_callg(rec, insn, lowered)
+}
+
+/// `insn` through `CALLG` unless a store lowered it.
+fn or_callg(rec: &mut Recorder, insn: &Insn, lowered: bool) -> RecResult<()> {
+    if lowered {
+        Ok(())
+    } else {
+        generic::callg(rec, insn)
+    }
+}
+
+/// The registers of an attribute store: the receiver and the value stored.
+#[derive(Clone, Copy)]
+pub(super) struct StoreAt {
+    pub receiver: usize,
+    pub value: usize,
+}
+
+impl StoreAt {
+    /// `STORE_ATTR A, B, C`'s (and `JS_SET_PROP`'s): the value in A, the receiver in B.
+    const fn of(insn: &Insn) -> Self {
+        Self {
+            receiver: insn.b,
+            value: insn.a,
         }
     }
 }
 
-fn store_namespace(rec: &mut Recorder, insn: &Insn, version: u32, name: Value) -> RecResult<()> {
+/// The store of `name` by `plan`, one of `objects::attrs::probe_store`'s; `false` when the
+/// plan has no lowering here or no longer holds.
+fn store_planned(
+    rec: &mut Recorder,
+    at: StoreAt,
+    plan: objects::attrs::StorePlan,
+    name: Value,
+) -> RecResult<bool> {
+    match plan {
+        objects::attrs::StorePlan::InlineValue {
+            type_version,
+            index,
+        } => store_inline(rec, at, type_version, index),
+        objects::attrs::StorePlan::Field {
+            type_version,
+            field,
+        } => store_field(rec, at, type_version, field),
+        objects::attrs::StorePlan::DictValue { type_version, .. } => {
+            store_namespace(rec, at, type_version, name)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `object.__setattr__(obj, name, value)` with `obj` and `value` in `at`'s registers and
+/// `name` an exact `str` the caller guarded: the store `objects::attrs::probe_generic_store`
+/// plans, which bypasses the class's own `__setattr__` as the call does (a frozen dataclass's
+/// generated `__init__`). `false` when that store has no lowering (nothing emitted).
+pub(super) fn object_setattr(rec: &mut Recorder, at: StoreAt, name: Value) -> RecResult<bool> {
+    let rt = runtime_mut(rec);
+    match objects::attrs::probe_generic_store(rt, rec.value(at.receiver), name) {
+        Ok(plan) => store_planned(rec, at, plan, name),
+        Err(_) => {
+            rt.clear_exception();
+            Ok(false)
+        }
+    }
+}
+
+fn store_namespace(rec: &mut Recorder, at: StoreAt, version: u32, name: Value) -> RecResult<bool> {
     let rt = runtime(rec);
     if version == 0
-        || rt.type_of(rec.value(insn.b)).version.get() != version
-        || Gc::<Instance>::downcast(rec.value(insn.b)).is_some()
+        || rt.type_of(rec.value(at.receiver)).version.get() != version
+        || Gc::<Instance>::downcast(rec.value(at.receiver)).is_some()
     {
-        return generic::callg(rec, insn);
+        return Ok(false);
     }
-    let Some(receiver) = heap_ref(rec, insn.b)? else {
-        return generic::callg(rec, insn);
+    let Some(receiver) = heap_ref(rec, at.receiver)? else {
+        return Ok(false);
     };
     guard_type_version(rec, receiver, version)?;
     let name = rec.kobj(name)?;
-    let value = value_ref(rec, insn.a)?;
+    let value = value_ref(rec, at.value)?;
     let replaced = helpers::call(rec, helpers::ATTR_REPLACE, &[receiver, name, value])?;
     let success = kval(rec, Value::TRUE)?;
-    rec.guard(IrOp::EQ, replaced, success)
+    rec.guard(IrOp::EQ, replaced, success)?;
+    Ok(true)
 }
 
 /// A store into inline value `index` of an `Instance` whose type version is `version`
 /// (`STORE_ATTR_DICT`'s plan): overwriting a bound value (`ISTORE` + `OBAR`) or appending
 /// the next one within the instance's limit (`used == index`, then `ISTORE` and the `used`
 /// count raised in `hdr.aux`, + `OBAR`), as `instance::set_inline_value_unchecked` does;
-/// anything else through `CALLG`.
-fn store_inline(rec: &mut Recorder, insn: &Insn, version: u32, index: u32) -> RecResult<()> {
-    let object = rec.value(insn.b);
+/// `false` for anything else (nothing emitted).
+fn store_inline(rec: &mut Recorder, at: StoreAt, version: u32, index: u32) -> RecResult<bool> {
+    let object = rec.value(at.receiver);
     let planned = version != 0 && runtime(rec).type_of(object).version.get() == version;
     // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
     let bound = planned && unsafe { instance::inline_value_unchecked(object, index) }.is_some();
     let append = planned && !bound && appendable(object, index);
     if !bound && !append {
-        return generic::callg(rec, insn);
+        return Ok(false);
     }
-    let Some(receiver) = heap_ref(rec, insn.b)? else {
-        return generic::callg(rec, insn);
+    let Some(receiver) = heap_ref(rec, at.receiver)? else {
+        return Ok(false);
     };
-    let value = value_ref(rec, insn.a)?;
+    let value = value_ref(rec, at.value)?;
     guard_type_version(rec, receiver, version)?;
     if bound {
         let slot = inline_slot(rec, receiver, index)?;
@@ -1336,38 +1402,38 @@ fn store_inline(rec: &mut Recorder, insn: &Insn, version: u32, index: u32) -> Re
         rec.emit(IrOp::FSTORE, IrType::NIL, field.0, next.0)?;
     }
     rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
-    Ok(())
+    Ok(true)
 }
 
 /// A store into slot field `field` of an `Instance` whose type version is `version`: the
-/// version guard, the field's address ([`field_ref`]), `ISTORE` + `OBAR`. A receiver this trace allocated
-/// runs through `CALLG`: the sink pass replays `IREF` stores of an allocation as inline
-/// values, which a trailing field is not.
-fn store_field(rec: &mut Recorder, insn: &Insn, version: u32, field: u32) -> RecResult<()> {
-    let object = rec.value(insn.b);
+/// version guard, the field's address ([`field_ref`]), `ISTORE` + `OBAR`. `false` (nothing
+/// emitted) for a receiver this trace allocated: the sink pass replays `IREF` stores of an
+/// allocation as inline values, which a trailing field is not.
+fn store_field(rec: &mut Recorder, at: StoreAt, version: u32, field: u32) -> RecResult<bool> {
+    let object = rec.value(at.receiver);
     let rt = runtime(rec);
     let ty = rt.type_of(object);
     if version == 0 || ty.version.get() != version || field >= u32::from(ty.layout().fields) {
-        return generic::callg(rec, insn);
+        return Ok(false);
     }
     let capacity = instance_fields(rt, object, field);
-    let Some(receiver) = heap_ref(rec, insn.b)? else {
-        return generic::callg(rec, insn);
+    let Some(receiver) = heap_ref(rec, at.receiver)? else {
+        return Ok(false);
     };
     if !receiver.is_const() && rec.ir().op(receiver) == IrOp::NEWOBJ {
-        return generic::callg(rec, insn);
+        return Ok(false);
     }
-    let value = value_ref(rec, insn.a)?;
+    let value = value_ref(rec, at.value)?;
     guard_type_version(rec, receiver, version)?;
     let Some(capacity) = capacity else {
         let field = ki64(rec, i64::from(field))?;
         helpers::call(rec, helpers::ATTR_FIELD_SET, &[receiver, field, value])?;
-        return Ok(());
+        return Ok(true);
     };
-    let at = field_ref(rec, receiver, capacity, field)?;
-    rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
+    let address = field_ref(rec, receiver, capacity, field)?;
+    rec.emit(IrOp::ISTORE, IrType::NIL, address.0, value.0)?;
     rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
-    Ok(())
+    Ok(true)
 }
 
 /// The `limit` count of an instance's `hdr.aux` word, in place (bits 16..24).

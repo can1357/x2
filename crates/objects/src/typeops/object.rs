@@ -40,7 +40,8 @@ pub static OBJECT_METHODS: &[MethodDef] = &[
     MethodDef::method("__getattribute__", NativeFn::OneArg(object_getattribute))
         .with_doc("Return getattr(self, name)."),
     MethodDef::method("__setattr__", NativeFn::Positional { min: 2, max: 2, f: object_setattr })
-        .with_doc("Implement setattr(self, name, value)."),
+        .with_doc("Implement setattr(self, name, value).")
+        .as_intrinsic(crate::Intrinsic::ObjectSetattr),
     MethodDef::method("__delattr__", NativeFn::OneArg(object_delattr)).with_doc("Implement delattr(self, name)."),
     MethodDef::method("__dir__", NativeFn::NoArgs(object_dir)).with_doc("Default dir() implementation."),
     MethodDef::class_method("__init_subclass__", NativeFn::Keywords(object_init_subclass)).with_doc(

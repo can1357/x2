@@ -1,0 +1,8 @@
+x2-expect 1
+source c9b266ad9597ebcef2b39b53a4d06ea827160a757b6b8d79ef0a90b1dad3c630
+exit 0
+exception -
+stdout 137
+6747750.0 Point(x=1499.5, y=1.0, z=2.0, w=3.0, tag='t', n=2999)
+FrozenInstanceError cannot assign to field 'x'
+8997000 Slim(a=2999, b=2)
