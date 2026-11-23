@@ -213,6 +213,96 @@ pub fn call_python_with_this(
     vm.rt.from_abi(word)
 }
 
+/// Repeated calls of a rooted JavaScript callback with `undefined` as the receiver.
+/// Only plain, synchronous functions use the cached entry; everything else keeps the
+/// ordinary `call_this` dispatch and argument binder.
+pub(crate) struct RepeatedJsCall {
+    callable: Value,
+    entry: Option<JsEntry>,
+}
+
+struct JsEntry {
+    version: u32,
+    nargs: usize,
+    receiver: usize,
+    copied: usize,
+    params: usize,
+    frame: frame::EntryFrame,
+}
+
+impl RepeatedJsCall {
+    pub(crate) const fn new(callable: Value) -> Self {
+        Self { callable, entry: None }
+    }
+
+    pub(crate) const fn callable(&self) -> Value {
+        self.callable
+    }
+
+    pub(crate) fn call(&mut self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+        let vm = crate::js_runtime::vm_of(rt);
+        if let Some(function) = Gc::<Function>::exact(self.callable)
+            && !function.entry().is_null()
+            && !vm.local.trace.active()
+        {
+            let version = function.version();
+            if self.entry.as_ref().is_none_or(|entry| {
+                entry.version != version || entry.nargs != args.len() || !entry.frame.matches(vm)
+            }) {
+                self.entry = JsEntry::new(vm, function, version, args.len());
+            }
+            if let Some(entry) = &self.entry {
+                // SAFETY: the cache key guards the caller, function and argument layout.
+                return unsafe { entry.run(vm, function, args) };
+            }
+        }
+        crate::js_runtime::call_this(rt, self.callable, Value::UNDEFINED, args)
+    }
+}
+
+impl JsEntry {
+    fn new(vm: &VmThread, function: Gc<Function>, version: u32, nargs: usize) -> Option<Self> {
+        let code = function.code();
+        let complex = CodeFlags::VARARGS | CodeFlags::VARKEYWORDS | CodeFlags::JS_ARGUMENTS;
+        if version == 0 || !code.has_flags(CodeFlags::JS | CodeFlags::OPTIMIZED)
+            || code.flags() & complex.bits() != 0 || code.kwonly() != 0 || code.is_resumable()
+        {
+            return None;
+        }
+        let explicit_this = code.has_flags(CodeFlags::JS_THIS);
+        let receiver = usize::from(explicit_this || code.has_flags(CodeFlags::METHOD));
+        let params = code.argcount();
+        if params < receiver {
+            return None;
+        }
+        // Match the entry extent of call_python_with_this vs. a positional call.
+        let frame_nargs = if explicit_this { 0 } else { nargs + receiver };
+        let copied = if explicit_this { nargs.min(params - receiver) } else { nargs };
+        let frame = frame::EntryFrame::new(vm, function, frame_nargs)?;
+        Some(Self { version, nargs, receiver, copied, params, frame })
+    }
+
+    /// # Safety
+    /// The current caller, callee code and argument count match the prepared entry.
+    unsafe fn run(&self, vm: &mut VmThread, function: Gc<Function>, args: &[Value]) -> PyResult<Value> {
+        // SAFETY: caller contract; nothing can collect before the bound values are written.
+        let word = unsafe {
+            let base = self.frame.activate(vm)?;
+            if self.receiver != 0 {
+                base.write(Value::UNDEFINED);
+            }
+            base.add(self.receiver).copy_from_nonoverlapping(args.as_ptr(), self.copied);
+            for slot in self.receiver + self.copied..self.params {
+                base.add(slot).write(Value::UNDEFINED);
+            }
+            // Run ENTER and the ordinary return/unwind path on every invocation so locals,
+            // cells, frame objects and recursion accounting are fresh.
+            frame::run_nested(vm, Start::At(function.entry()), base)
+        };
+        vm.rt.from_abi(word)
+    }
+}
+
 /// Runs a function with a locals mapping.
 ///
 /// CPython's `_PyEval_Vector(func, locals, no arguments)`, the entry of `__build_class__`

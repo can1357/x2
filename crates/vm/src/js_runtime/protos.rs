@@ -16,7 +16,7 @@ use super::array_props;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
     function_text, get_prop, is_js_space, is_primitive, lookup_array_index as indexed_item,
-    number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
+    number_of, number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
     to_text,
 };
 use super::{
@@ -26,6 +26,7 @@ use super::{
     number_value, range_error, registered, rust_text, type_error, type_rt, utf16_units, vm_of,
     TypeKey,
 };
+use crate::call::RepeatedJsCall;
 use crate::state::VmThread;
 
 /// A prototype method `name` taking `this` plus any arguments.
@@ -558,16 +559,20 @@ fn array_reverse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])
 }
 
-/// Inline a complete, synchronous binary arrow body using the bytecode interpreter's
-/// own non-allocating operation. Coercion, proxies, hooks and more complex bodies
-/// still go through the ordinary call boundary.
-fn binary_callback(rt: &mut Rt, callback: Value, a: Value, b: Value) -> Option<Value> {
+/// Recognizes a complete binary body and returns the two explicit argument indices and sub-op.
+fn binary_callback_op(rt: &mut Rt, callback: Value, allow_receiver: bool) -> Option<(usize, usize, u32)> {
     use abi::Op;
     use compiler::CodeFlags as F;
     let function = Gc::<crate::function::Function>::exact(callback)?;
     let code = function.code();
-    let allowed = F::OPTIMIZED | F::NEWLOCALS | F::JS | F::NESTED | F::JS_FUNCTION_METADATA;
-    if !code.has_flags(F::JS) || code.flags() & !allowed.bits() != 0 || code.argcount() != 2 {
+    let mut allowed = F::OPTIMIZED | F::NEWLOCALS | F::JS | F::NESTED | F::JS_FUNCTION_METADATA;
+    if allow_receiver {
+        allowed |= F::JS_THIS | F::METHOD | F::JS_CONSTRUCTABLE;
+    }
+    let first = usize::from(code.has_flags(F::JS_THIS) || code.has_flags(F::METHOD));
+    if !code.has_flags(F::JS | F::OPTIMIZED) || code.flags() & !allowed.bits() != 0
+        || code.argcount() != first + 2 || code.kwonly() != 0
+    {
         return None;
     }
     let [enter, op, kind, ret] = code.canon() else { return None };
@@ -576,13 +581,40 @@ fn binary_callback(rt: &mut Rt, callback: Value, a: Value, b: Value) -> Option<V
     {
         return None;
     }
-    let arg = |slot| match slot { 0 => Some(a), 1 => Some(b), _ => None };
-    crate::ops::js::fast_binop(kind.bits(), arg(op.b())?, arg(op.c())?)
+    Some((op.b().checked_sub(first)?, op.c().checked_sub(first)?, kind.bits()))
+}
+
+fn binary_callback(rt: &mut Rt, callback: Value, a: Value, b: Value) -> Option<Value> {
+    let (lhs, rhs, op) = binary_callback_op(rt, callback, false)?;
+    let args = [a, b];
+    crate::ops::js::fast_binop(op, *args.get(lhs)?, *args.get(rhs)?)
+}
+
+/// Sorts the values directly when subtraction gives a consistent ordering. NaN compares
+/// equal to everything, so it needs the same merge order as the general path. Non-numbers
+/// can run coercion hooks or throw and must likewise keep the ordinary comparison path.
+fn sort_numeric(items: Gc<List>, len: usize) -> Option<Vec<Value>> {
+    let values = || (0..len).map(|index| item(items, index));
+    if !values().all(|value| value.is_undefined() || number_of(value).is_some_and(|n| !n.is_nan())) {
+        return None;
+    }
+    let mut values: Vec<_> = values().collect();
+    values.sort_by(|a, b| {
+        use core::cmp::Ordering;
+        match (number_of(*a), number_of(*b)) {
+            (Some(a), Some(b)) => a.partial_cmp(&b).expect("NaN excluded"),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    });
+    Some(values)
 }
 
 /// Compares two array elements for `sort`: `undefined` sorts last, then the comparator or
 /// the string order.
-fn sort_compare(rt: &mut Rt, comparator: Value, a: Value, ka: Value, b: Value, kb: Value) -> PyResult<bool> {
+fn sort_compare(rt: &mut Rt, callback: &mut RepeatedJsCall, a: Value, ka: Value, b: Value, kb: Value) -> PyResult<bool> {
+    let comparator = callback.callable();
     match (a.is_undefined(), b.is_undefined()) {
         (true, _) => return Ok(false),
         (false, true) => return Ok(true),
@@ -597,7 +629,7 @@ fn sort_compare(rt: &mut Rt, comparator: Value, a: Value, ka: Value, b: Value, k
     }
     let result = match binary_callback(rt, comparator, a, b) {
         Some(result) => result,
-        None => call_this(rt, comparator, Value::UNDEFINED, &[a, b])?,
+        None => callback.call(rt, &[a, b])?,
     };
     let n = js_to_number(rt, result)?;
     Ok(n <= 0.0 || n.is_nan())
@@ -618,8 +650,19 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
         callable(rt, comparator)?;
     }
     let captured_len = list::len(items);
+    let dense = !list::has_holes(items) && !list::is_js_locked(items);
+    if dense && captured_len > 1
+        && binary_callback_op(rt, comparator, true) == Some((0, 1, compiler::opflags::JS_OP_SUB))
+        && let Some(sorted) = sort_numeric(items, captured_len)
+    {
+        if copy {
+            return list::from_slice(rt, &sorted);
+        }
+        list::replace_range_from_slice(rt, items, 0, captured_len, &sorted)?;
+        return Ok(args[0]);
+    }
     // Collect only present properties; holes sort after even present undefined values.
-    let values = if list::has_holes(items) || list::is_js_locked(items) {
+    let values = if !dense {
         let values = list::with_capacity(rt, captured_len)?;
         abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
             roots.set(0, values.value(rt));
@@ -668,6 +711,7 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
 
 fn sort_present(rt: &mut Rt, items: Gc<List>, comparator: Value, values: Gc<List>, keys: Gc<List>, captured_len: usize) -> PyResult<()> {
     let len = list::len(values);
+    let mut callback = RepeatedJsCall::new(comparator);
     // A stable bottom-up merge sort on indices: never panics on inconsistent comparators.
     let mut order: Vec<usize> = (0..len).collect();
     let mut scratch = vec![0; len];
@@ -682,7 +726,7 @@ fn sort_present(rt: &mut Rt, items: Gc<List>, comparator: Value, values: Gc<List
                 let (x, y) = (order[i], order[j]);
                 let keep_left = sort_compare(
                     rt,
-                    comparator,
+                    &mut callback,
                     item(values, x),
                     item(keys, x),
                     item(values, y),
@@ -766,7 +810,7 @@ fn reduce_over(
     items: Gc<List>,
     mut indices: impl Iterator<Item = usize>,
 ) -> PyResult<Value> {
-    let callback = callable(rt, arg(args, 1))?;
+    let mut callback = RepeatedJsCall::new(callable(rt, arg(args, 1))?);
     let acc = if args.len() > 2 {
         args[2]
     } else {
@@ -783,9 +827,9 @@ fn reduce_over(
         roots.set(0, acc);
         for index in indices {
             if let Some(value) = indexed_item(rt, items, index)? {
-                let acc = match binary_callback(rt, callback, roots[0], value) {
+                let acc = match binary_callback(rt, callback.callable(), roots[0], value) {
                     Some(result) => result,
-                    None => call_this(rt, callback, Value::UNDEFINED, &[roots[0], value, index_value(index), args[0]])?,
+                    None => callback.call(rt, &[roots[0], value, index_value(index), args[0]])?,
                 };
                 roots.set(0, acc);
             }

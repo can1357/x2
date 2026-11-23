@@ -1013,6 +1013,92 @@ unsafe fn return_cont(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
     }
 }
 
+fn entry_base(th: &Thread, slots: usize) -> Option<*mut Value> {
+    // SAFETY: the published base is the innermost frame.
+    let base = unsafe { frame_top(th.base) }.wrapping_add(FRAME_HEADER_SLOTS);
+    let room = th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>();
+    (slots + FRAME_HEADER_SLOTS <= room).then_some(base)
+}
+
+fn entry_header(th: &Thread, function: Gc<Function>, nargs: usize) -> [Value; FRAME_HEADER_SLOTS] {
+    [
+        CallerBase::new(th.base).to_value(),
+        FrameRet::new(th.pc, FrameKind::Entry).to_value(),
+        Value::heap(Kind::Func, function.as_ptr()),
+        FrameInfo::new(0, 0, nargs as u32).to_value(),
+    ]
+}
+
+/// The stack window and header shared by repeated invocations from one native call site.
+/// Between invocations this window is not live: nested calls or GC can overwrite it.
+pub(crate) struct EntryFrame {
+    base: *mut Value,
+    slots: usize,
+    caller: *mut Value,
+    pc: *const Ins,
+    stack_end: *mut Value,
+    caller_version: Option<u32>,
+    words: [Value; FRAME_HEADER_SLOTS],
+}
+
+impl EntryFrame {
+    pub(crate) fn new(vm: &VmThread, function: Gc<Function>, nargs: usize) -> Option<Self> {
+        let th = &vm.rt.th;
+        let caller_version = Self::caller_version(th);
+        if caller_version == Some(0) {
+            return None;
+        }
+        let slots = function.code().framesize().max(nargs);
+        Some(Self {
+            base: entry_base(th, slots)?,
+            slots,
+            caller: th.base,
+            pc: th.pc,
+            stack_end: th.stack_end,
+            caller_version,
+            words: entry_header(th, function, nargs),
+        })
+    }
+
+    pub(crate) fn matches(&self, vm: &VmThread) -> bool {
+        let th = &vm.rt.th;
+        th.base == self.caller
+            && th.pc == self.pc
+            && th.stack_end == self.stack_end
+            && Self::caller_version(th) == self.caller_version
+    }
+
+    fn caller_version(th: &Thread) -> Option<u32> {
+        // SAFETY: the published base is the innermost frame (or the sentinel).
+        let caller = unsafe { header(th.base, FUNC_SLOT) };
+        Gc::<Function>::exact(caller).map(|function| function.version())
+    }
+
+    /// Publishes the window for this invocation; the caller must write the bound arguments
+    /// before any safepoint. `run_nested` pops it normally on both return and unwind.
+    ///
+    /// # Safety
+    /// The same caller and callee frame layouts are still live in `vm`.
+    pub(crate) unsafe fn activate(&self, vm: &mut VmThread) -> PyResult<*mut Value> {
+        vm.check_native_nesting()?;
+        let th = &mut vm.rt.th;
+        if !push_depth(th) {
+            return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+        }
+        // SAFETY: the caller layout is unchanged and this window fits above it. The value
+        // stack is zero-initialized, and only the live thread accesses its slots here.
+        unsafe {
+            let words = self.base.sub(FRAME_HEADER_SLOTS).cast::<[Value; FRAME_HEADER_SLOTS]>();
+            if words.read() != self.words {
+                words.write(self.words);
+            }
+            th.base = self.base;
+            note_top(th, self.base.add(self.slots));
+        }
+        Ok(self.base)
+    }
+}
+
 /// Pushes an entry frame.
 ///
 /// Pushes an `ENTRY` frame for `function` above the innermost frame's top and copies `args`
@@ -1032,24 +1118,18 @@ pub fn push_entry(
     vm.check_native_nesting()?;
     let slots = function.code().framesize().max(args.len());
     let th = &mut vm.rt.th;
-    let caller = th.base;
-    // SAFETY: the published base is the innermost frame; the new frame starts above its top.
-    let base = unsafe { frame_top(caller).add(FRAME_HEADER_SLOTS) };
-    let room = th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>();
-    if slots + FRAME_HEADER_SLOTS > room || !push_depth(th) {
+    let Some(base) = entry_base(th, slots) else {
+        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+    };
+    if !push_depth(th) {
         return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
     }
     // SAFETY: the frame and its header fit the stack (checked above).
     unsafe {
         base.copy_from_nonoverlapping(args.as_ptr(), args.len());
-        base.offset(CALLER_BASE_SLOT)
-            .write(CallerBase::new(caller).to_value());
-        base.offset(RET_SLOT)
-            .write(FrameRet::new(th.pc, FrameKind::Entry).to_value());
-        base.offset(FUNC_SLOT)
-            .write(Value::heap(Kind::Func, function.as_ptr()));
-        base.offset(INFO_SLOT)
-            .write(FrameInfo::new(0, 0, args.len() as u32).to_value());
+        base.sub(FRAME_HEADER_SLOTS)
+            .cast()
+            .write(entry_header(th, function, args.len()));
         th.base = base;
         note_top(th, base.add(slots));
     }
