@@ -3334,7 +3334,7 @@ fn keyword_typo_lines(vm: &mut VmThread, exception: Value) -> Option<String> {
 }
 
 /// `name in sys.stdlib_module_names` (false when anything fails).
-fn stdlib_module_name(vm: &mut VmThread, name: Value) -> bool {
+pub(crate) fn stdlib_module_name(vm: &mut VmThread, name: Value) -> bool {
     let sys = vm.sys_module();
     if sys.is_none() {
         return false;

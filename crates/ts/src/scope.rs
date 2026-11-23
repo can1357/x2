@@ -1086,7 +1086,13 @@ impl Analyzer {
             let mut names = Vec::new();
             pattern_names(pat, &mut names);
             for name in names {
-                self.declare(name, BindKind::Param, false);
+                // A destructured parameter's names are body bindings: the prologue creates the
+                // cells of captured ones before the parameter is destructured into them.
+                let binding = self.declare(name, BindKind::Param, false);
+                let body = &mut self.t.funcs[func].body_bindings;
+                if !body.contains(&binding) {
+                    body.push(binding);
+                }
             }
         }
         for param in params {

@@ -2305,7 +2305,12 @@ fn file_find_spec(
         }
     }
     let Some(location) = namespace else {
-        // Nothing Python matched: a `TypeScript`/`JavaScript` module of that name, if any.
+        // Nothing Python matched: a `TypeScript`/`JavaScript` module of that name, if any. A
+        // source file never shadows a standard library module (a `types.ts` beside a script
+        // is not `import types`, nor the bundled library's `py:types`).
+        if shadows_stdlib(vm, fullname)? {
+            return Ok(Value::NONE);
+        }
         return Ok(
             ts_file_spec(vm, fullname, cache, cache_module, tail, &mut candidate, root)?
                 .unwrap_or(Value::NONE),
@@ -2315,6 +2320,17 @@ fn file_find_spec(
     let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, locations)?;
     clear_initializing(&mut vm.rt, spec)?;
     Ok(spec)
+}
+
+/// Whether the top-level package of the module `fullname` is a standard library module
+/// (`sys.stdlib_module_names`), which no `TypeScript`/`JavaScript` file may stand in for.
+fn shadows_stdlib(vm: &mut VmThread, fullname: Value) -> PyResult<bool> {
+    let Some(name) = text(fullname) else {
+        return Ok(false);
+    };
+    let top = name.split('.').next().unwrap_or(&name);
+    let top = string::from_str(&mut vm.rt, top)?;
+    Ok(crate::traceback::stdlib_module_name(vm, top))
 }
 
 /// The spec of x2's own package or module `fullname` (ADR 0165) when the finder's `directory`
