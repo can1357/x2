@@ -543,11 +543,8 @@ pub const IMPORT_TRIP_WAITS: u8 = 4;
 /// costs; `X2_JIT_SHORT_NANOS` overrides it ([`Knobs::short_nanos`]).
 pub const SHORT_RUN_NANOS: u64 = 10;
 
-/// [`SHORT_RUN_NANOS`] for a trace in generator code, re-entered at every item (it leaves at
-/// each `YIELD`), so its runs must be longer to pay.
-///
-/// (A trace linking to its own start is
-/// judged by its cost against the interpreter's: its modelled run covers one pass.)
+/// [`SHORT_RUN_NANOS`] for a coroutine or async-generator fragment that does not link back
+/// to itself.
 pub const RECURSIVE_SHORT_NANOS: u64 = 25;
 
 /// The average modelled run time (nanoseconds) at or below which a loop trace counts as a
@@ -3931,20 +3928,18 @@ impl Engine {
             return;
         }
         let average = spent / runs / 1000;
-        // A loop is short by its modelled run (iterations counted, or a long run). Paths in
-        // generator code are fragments re-entered at every item (they leave at each `YIELD`):
-        // short below the longer limit, whatever the window's estimate of the work saved
-        // (nqueens' `solutions` loop "saved" 7.3 µs against 1.4 µs spent and ran 5% slower
-        // than the interpreter). Every other trace without `LOOP` (entry, stitch, recursive or
-        // linked: its modelled run covers its own pass only, not the passes or traces its tail
-        // links to) is short when its runs cost more than the interpreter would for that work.
+        // A loop is short by its modelled run (iterations counted, or a long run).
+        // Synchronous generators can yield after every item, so judge non-recursive
+        // fragments by the work saved rather than requiring a longer run. Keep the
+        // minimum for coroutine and async-generator fragments. For other non-loops,
+        // the model covers only the work before their tail links to another pass or trace.
         let looping = trace.tail.get().is_none();
         let short = if looping && !trace.code.is_resumable() {
             average < knobs.short_nanos.unwrap_or(SHORT_RUN_NANOS)
         } else if trace.code.is_resumable() && !trace.recursive.get() {
-            // (Slow exits make a run cost more, not longer: a fragment that leaves through
-            // one at every item, 100 ns each, averaged above the limit and stayed for good.)
-            average < RECURSIVE_SHORT_NANOS || spent > saved
+            spent > saved
+                || (!trace.code.has_flags(compiler::CodeFlags::GENERATOR)
+                    && average < RECURSIVE_SHORT_NANOS)
         } else {
             average < LONG_RUN_NANOS && spent > saved
         };

@@ -598,8 +598,21 @@ fn register_at_fork(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyRe
 }
 
 fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
-    let lists = callback_lists(rt);
-    let values = objects::typeops::sequence_tuple(rt, tuple::item(lists, phase))?;
+    let list = tuple::item(callback_lists(rt), phase);
+    let callbacks = Gc::<list::List>::exact(list).expect("callback list");
+    match list::len(callbacks) {
+        0 => return Ok(()),
+        1 => {
+            // SAFETY: copy the value before invoking Python; the registry only appends
+            // callbacks, so it keeps this value rooted throughout the call.
+            let callback = unsafe { list::items_slice(&callbacks)[0] };
+            run_fork_callback(rt, callback);
+            return Ok(());
+        }
+        _ => {}
+    }
+    // Hooks may register more hooks. Snapshot the original list for this phase.
+    let values = objects::typeops::sequence_tuple(rt, list)?;
     let values = Gc::<tuple::Tuple>::downcast(values).expect("callback snapshot");
     for offset in 0..tuple::len(values) {
         let index = if phase == 0 {
@@ -607,15 +620,18 @@ fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
         } else {
             offset
         };
-        let callback = tuple::item(values, index);
-        if call::call(rt, callback, &[], Value::NONE).is_err() {
-            // SAFETY: rt belongs to the current VmThread; unraisable reporting consumes
-            // this callback's error and does not replace the fork operation's result.
-            let vm = unsafe { VmThread::from_rt(rt) };
-            vm::traceback::write_unraisable(vm, callback);
-        }
+        run_fork_callback(rt, tuple::item(values, index));
     }
     Ok(())
+}
+
+fn run_fork_callback(rt: &mut Rt, callback: Value) {
+    if call::call(rt, callback, &[], Value::NONE).is_err() {
+        // SAFETY: rt belongs to the current VmThread; unraisable reporting consumes
+        // this callback's error and does not replace the fork operation's result.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        vm::traceback::write_unraisable(vm, callback);
+    }
 }
 
 /// Runtime state a forked child must reset before its `after_in_child` hooks run

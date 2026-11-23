@@ -1,8 +1,8 @@
 //! Small-object arenas: `256 KiB` chunks of one size class, carved from a single reservation
 //! below `2**47`, with side allocation, mark, age and freeze bitmaps.
 //!
-//! The reservation is mapped inaccessible once at heap creation; a chunk becomes readable
-//! and writable when it becomes an arena. An empty chunk may stay committed without a
+//! The reservation is mapped inaccessible once at heap creation; fresh chunks become
+//! readable and writable in batches on macOS. An empty chunk may stay committed without a
 //! descriptor for reuse. An active arena's descriptor sits in a table indexed by chunk
 //! number. Interior lookups check its allocation bitmaps and the class cursor's consumed
 //! prefix, which is published to the bitmaps before collection.
@@ -28,6 +28,10 @@ use crate::size_class::{CLASS_COUNT, SizeClass};
 
 /// Bytes per arena chunk; chunks are aligned to their size inside the reservation.
 pub const ARENA_SIZE: usize = 1 << ARENA_SHIFT;
+
+// Adjacent mprotect calls can leave separate VM map entries on macOS, each copied at fork.
+// Commit 2 MiB at a time there; untouched pages still need no physical backing.
+const COMMIT_CHUNKS: usize = if cfg!(target_os = "macos") { 8 } else { 1 };
 
 /// The fixed-point shift of [`Arena::slot_of`]'s reciprocal multiplication.
 const MAGIC_SHIFT: u32 = 40;
@@ -545,6 +549,9 @@ pub struct Arenas {
     region: Mapping,
     /// Chunks the reservation holds.
     chunk_capacity: usize,
+    /// Exclusive end of the last fresh commit; `[table.len(), committed_end)` is unused
+    /// and writable. Recycled chunks below `table.len()` are tracked separately.
+    committed_end: usize,
     /// Descriptor per chunk, indexed by chunk number; null for chunks that are not arenas.
     /// Descriptors come from `Box::into_raw` and are freed when their arena closes or on drop.
     table: Vec<*mut Arena>,
@@ -571,6 +578,7 @@ impl Arenas {
         Ok(Self {
             region,
             chunk_capacity: bytes / ARENA_SIZE,
+            committed_end: 0,
             table: Vec::new(),
             open: 0,
             free_chunks: Vec::new(),
@@ -823,11 +831,15 @@ impl Arenas {
                     });
                 }
             };
-            if let Err(error) = self.region.commit(chunk * ARENA_SIZE, ARENA_SIZE) {
-                if chunk < self.table.len() {
+            if chunk < self.table.len() {
+                if let Err(error) = self.region.commit(chunk * ARENA_SIZE, ARENA_SIZE) {
                     self.free_chunks.push(chunk);
+                    return Err(error);
                 }
-                return Err(error);
+            } else if chunk == self.committed_end {
+                let count = COMMIT_CHUNKS.min(self.chunk_capacity - chunk);
+                self.region.commit(chunk * ARENA_SIZE, count * ARENA_SIZE)?;
+                self.committed_end += count;
             }
             chunk
         };

@@ -41,7 +41,7 @@ pub const MAX_AREA: usize = 128 << 20;
 
 /// Bytes of a fresh area made usable at once; [`McodeArea::grow`] doubles that on demand.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const FIRST_CHUNK: usize = 256 << 10;
+pub const FIRST_CHUNK: usize = 64 << 10;
 /// Bytes of a fresh area made usable at once: all of it where mapping costs nothing at `fork`.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const FIRST_CHUNK: usize = MAX_AREA;
