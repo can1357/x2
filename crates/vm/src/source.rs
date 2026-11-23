@@ -14,7 +14,9 @@
 //! [`CACHE_TAG`], [`pyc_magic_number_token`]) beside the source, or in the per-user cache
 //! directory (ADR 0033, 0079); importlib, `py_compile` and `compileall` share the files.
 use std::borrow::Cow;
-use std::fs;
+use std::cell::RefCell;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,7 @@ use abi::Value;
 use compiler::cache::Blob;
 use compiler::{CodeUnit, Options};
 use frontend::ast::Mode;
+use frontend::hash::FastMap;
 use frontend::lex::{self, DecodeError, DecodeOptions, SourceKind};
 use frontend::{CompileWarning, SyntaxError, SyntaxErrorKind, parse};
 use objects::string::Str;
@@ -32,6 +35,7 @@ use objects::{
     repr, string, tuple,
 };
 
+use crate::code::{self, Code};
 use crate::{StateKey, VmThread, import};
 
 /// Decodes source using the interpreter's codec registry and the entry point's policy.
@@ -1219,9 +1223,8 @@ pub fn compile_module(
     filename: &str,
     module: Option<&str>,
     options: &Options,
-) -> PyResult<Blob> {
-    compile_cached(vm, path, filename, *options, None, |vm| {
-        let raw = fs::read(path).map_err(|error| import::os_error(&mut vm.rt, error, path))?;
+) -> PyResult<Gc<Code>> {
+    compile_cached(vm, path, filename, *options, None, None, |vm, raw| {
         // Compile-time warnings name the module, as `source_to_code(…, module=fullname)` does.
         let module = match module {
             Some(name) => string::from_str(&mut vm.rt, name)?,
@@ -1233,31 +1236,62 @@ pub fn compile_module(
 
 /// Caches a JS or TS unit separately from Python, invalidating it when TS lowering changes
 /// or `variant` (what else shapes the output, such as the JSX options) differs.
+///
+/// `source` is the file's contents when the caller already read them (a main script);
+/// otherwise the file is read only on a cache miss. `compile` turns the contents into a unit.
 pub(crate) fn compile_ts_module(
     vm: &mut VmThread,
     path: &Path,
     filename: &str,
     variant: &[u8],
-    compile: impl FnOnce(&mut VmThread) -> PyResult<CodeUnit>,
-) -> PyResult<Blob> {
+    source: Option<Vec<u8>>,
+    compile: impl FnOnce(&mut VmThread, Vec<u8>) -> PyResult<CodeUnit>,
+) -> PyResult<Gc<Code>> {
     const CODEGEN: [u8; 8] = *include_bytes!(concat!(env!("OUT_DIR"), "/ts-codegen.hash"));
     let mut fingerprint = Vec::with_capacity(CODEGEN.len() + 4 + variant.len());
     fingerprint.extend_from_slice(&CODEGEN);
     fingerprint.extend_from_slice(&u32::try_from(variant.len()).unwrap_or(u32::MAX).to_le_bytes());
     fingerprint.extend_from_slice(variant);
-    compile_cached(vm, path, filename, Options::default(), Some(&fingerprint), compile)
+    compile_cached(vm, path, filename, Options::default(), Some(&fingerprint), source, compile)
 }
 
+/// The source of a [`compile_cached`] module: open (read only on a miss), already read, or
+/// unopenable (an entry may still match its `stat`, as importlib's `get_code` allows).
+enum SourceFile {
+    Open(File),
+    Read(Vec<u8>),
+    Failed(std::io::Error),
+}
+
+/// The code of the module source file at `path` through the code cache ([`compile_module`]).
+///
+/// The source is opened once: its `fstat` keys the entry and a miss reads it from the same
+/// descriptor. A miss whose unit is not written loads the unit directly
+/// ([`code::load_owned`]) instead of encoding a blob only to decode it again; a written unit
+/// is verified (the only verification a fresh unit gets in release builds), encoded once
+/// and loaded from that blob, as a hit is.
 fn compile_cached(
     vm: &mut VmThread,
     path: &Path,
     filename: &str,
     options: Options,
     ts_codegen: Option<&[u8]>,
-    compile: impl FnOnce(&mut VmThread) -> PyResult<CodeUnit>,
-) -> PyResult<Blob> {
+    source: Option<Vec<u8>>,
+    compile: impl FnOnce(&mut VmThread, Vec<u8>) -> PyResult<CodeUnit>,
+) -> PyResult<Gc<Code>> {
+    let source = match source {
+        Some(raw) => SourceFile::Read(raw),
+        None => File::open(path).map_or_else(SourceFile::Failed, SourceFile::Open),
+    };
+    let metadata = match &source {
+        SourceFile::Open(file) => file.metadata().ok(),
+        SourceFile::Read(_) | SourceFile::Failed(_) if *CACHE_ENABLED => fs::metadata(path).ok(),
+        SourceFile::Read(_) | SourceFile::Failed(_) => None,
+    };
     let entry = if *CACHE_ENABLED {
-        CacheEntry::new(vm, path, filename, options, ts_codegen)
+        metadata
+            .as_ref()
+            .and_then(|metadata| CacheEntry::new(vm, path, metadata, filename, options, ts_codegen))
     } else {
         None
     };
@@ -1274,28 +1308,48 @@ fn compile_cached(
             if !trusted && entry.may_write(vm) && entry.write(&blob).is_some() {
                 bump(vm, &CACHE_WRITES);
             }
-            return Ok(blob);
+            return vm.load_blob(blob);
         }
         bump(vm, &CACHE_MISSES);
     }
-    let unit = compile(vm)?;
+    let raw = match source {
+        SourceFile::Read(raw) => raw,
+        SourceFile::Open(file) => read_open(&file, metadata.as_ref().map(fs::Metadata::len))
+            .map_err(|error| import::os_error(&mut vm.rt, error, path))?,
+        SourceFile::Failed(error) => return Err(import::os_error(&mut vm.rt, error, path)),
+    };
+    let unit = compile(vm, raw)?;
     if verbose {
         eprintln!("# code object from {}", path.display());
     }
+    // Only units that pass the verifier are written: a cached entry is loaded without it.
+    let Some(entry) = entry.filter(|entry| entry.may_write(vm) && compiler::verify(&unit).is_ok())
+    else {
+        return code::load_owned(vm, unit);
+    };
     let blob = Blob::new(compiler::cache::encode(&unit))
         .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
-    // Only units that pass the verifier are written: a cached entry is loaded without it.
-    if let Some(entry) = &entry
-        && entry.may_write(vm)
-        && compiler::verify(&unit).is_ok()
-        && let Some(location) = entry.write(&blob)
-    {
+    if let Some(location) = entry.write(&blob) {
         bump(vm, &CACHE_WRITES);
         if verbose {
             eprintln!("# created '{}'", location.display());
         }
     }
-    Ok(blob)
+    vm.load_blob(blob)
+}
+
+/// The contents of the open source `file`, `size` bytes by its `fstat` when known: no second
+/// `fstat` and seek as `fs::read` makes.
+fn read_open(file: &File, size: Option<u64>) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    if let Some(size) = size.and_then(|size| usize::try_from(size).ok()) {
+        // One byte more than the size, so reading to the end needs no regrowth.
+        raw.reserve_exact(size.saturating_add(1));
+    }
+    // `take` hides `File`'s own `read_to_end`, which would `fstat` and seek again for its size
+    // hint.
+    file.take(u64::MAX).read_to_end(&mut raw)?;
+    Ok(raw)
 }
 
 /// `X2_CODE_CACHE` is not `0`.
@@ -1419,24 +1473,67 @@ pub(crate) fn marshalled_code_kind(body: &[u8]) -> Option<u8> {
 
 /// Splits a marshalled compiled unit into its blob and any trailing data.
 pub(crate) fn marshalled_unit(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let length = marshalled_unit_len(body)?;
+    body.get(6..)?.split_at_checked(length)
+}
+
+/// The blob length a marshalled compiled unit's marker (`b'C'`, kind `0`, the `i32` length)
+/// declares; `body` may stop after the marker.
+fn marshalled_unit_len(body: &[u8]) -> Option<usize> {
     if marshalled_code_kind(body) != Some(0) {
         return None;
     }
-    let (length, rest) = body.get(2..)?.split_first_chunk::<4>()?;
-    rest.split_at_checked(usize::try_from(i32::from_le_bytes(*length)).ok()?)
+    let (length, _) = body.get(2..)?.split_first_chunk::<4>()?;
+    usize::try_from(i32::from_le_bytes(*length)).ok()
+}
+
+thread_local! {
+    /// Each source directory's canonical path ([`canonical_source_path`]), by its absolute
+    /// path as given.
+    static CANONICAL_DIRECTORIES: RefCell<FastMap<PathBuf, PathBuf>> =
+        RefCell::new(FastMap::default());
+}
+
+/// The canonical path of the source file `path` for a cache key: its directory canonicalized
+/// once per thread, then its own name.
+///
+/// `fs::canonicalize` resolves every component on each call (one `getattrlist` or `lstat`
+/// per component, the largest cost of a cached import). The file's own name is not resolved:
+/// a symbolic link to a source names its entry by the link, which only means another key and
+/// user-cache file than the target's; the key's size and modification time come from the
+/// opened file either way. A directory link retargeted while the process runs keeps its
+/// first resolution, which again only names entries.
+fn canonical_source_path(path: &Path) -> Option<PathBuf> {
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return fs::canonicalize(path).ok();
+    };
+    let directory = if directory.is_absolute() {
+        Cow::Borrowed(directory)
+    } else {
+        Cow::Owned(std::env::current_dir().ok()?.join(directory))
+    };
+    CANONICAL_DIRECTORIES.with_borrow_mut(|directories| {
+        if let Some(canonical) = directories.get(&*directory) {
+            return Some(canonical.join(name));
+        }
+        let canonical = fs::canonicalize(&*directory).ok()?;
+        let path = canonical.join(name);
+        directories.insert(directory.into_owned(), canonical);
+        Some(path)
+    })
 }
 
 impl CacheEntry {
-    /// The entry for `path`; `None` when the source cannot be stat'ed.
+    /// The entry for the source `path` whose `fstat` (or `stat`) is `metadata`.
     fn new(
         vm: &mut VmThread,
         path: &Path,
+        metadata: &fs::Metadata,
         filename: &str,
         options: Options,
         ts_codegen: Option<&[u8]>,
     ) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
-        let canonical = fs::canonicalize(path).ok()?;
+        let canonical = canonical_source_path(path)?;
         let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         let options_bits = u32::from(options.optimize)
             | (u32::from(options.future_annotations) << 8)
@@ -1527,37 +1624,61 @@ impl CacheEntry {
     /// cached import's allocations, are not rebuilt on every start-up). A file without it
     /// (`py_compile`, `compileall`, pip's install-time compilation) is used when its timestamp
     /// header matches the source, as importlib would, and then decoded with the verifier.
+    ///
+    /// The `.pyc` header, the marshal marker with the blob's length, and the trailer's key are
+    /// read before the blob: a stale entry costs those reads, not its body. Lookup stops at
+    /// the first usable entry; a stale one does not end it, since a later location holds the
+    /// entry a write could not put in the earlier one.
     fn read(&self) -> Option<(Blob, &Path, bool)> {
+        use std::os::unix::fs::FileExt;
+
+        /// The `.pyc` header, then `b'C'`, the code kind and the blob's `i32` length.
+        const PREFIX: usize = 16 + 6;
+        /// The trailer of a file x2 wrote: the key, then the blob's `u64` checksum.
+        const CHECKSUM: usize = 8;
         let header = self.pyc_header();
         self.locations.iter().find_map(|location| {
-            let mut bytes = fs::read(location).ok()?;
-            let (head, body) = bytes.split_first_chunk::<16>()?;
+            let file = File::open(location).ok()?;
+            let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            let mut prefix = [0_u8; PREFIX];
+            file.read_exact_at(&mut prefix, 0).ok()?;
+            let (head, marker) = prefix.split_first_chunk::<16>()?;
             if head[..4] != header[..4] {
                 return None;
             }
-            let (blob, trailer) = marshalled_unit(body)?;
-            let ours = trailer
-                .strip_prefix(self.key.as_slice())
-                .is_some_and(|sum| sum == compiler::cache::checksum(blob).to_le_bytes());
-            // An entry of another bytecode format or source state (its own trailer) is stale;
-            // only a file without a trailer is importlib's, checked with the verifier (its
+            let length = marshalled_unit_len(marker)?;
+            let end = PREFIX.checked_add(length)?;
+            let trailer = size.checked_sub(end)?;
+            let ours = if trailer == self.key.len() + CHECKSUM {
+                let mut stored = vec![0_u8; trailer];
+                file.read_exact_at(&mut stored, u64::try_from(end).ok()?).ok()?;
+                let (key, sum) = stored.split_at(self.key.len());
+                if key != self.key.as_slice() {
+                    return None;
+                }
+                Some(<[u8; CHECKSUM]>::try_from(sum).ok()?)
+            } else if trailer == 0 && *head == header && self.importlib_filename.is_some() {
+                None
+            } else {
+                // Another bytecode format's or source state's entry is stale.
+                return None;
+            };
+            let mut bytes = vec![0_u8; length];
+            file.read_exact_at(&mut bytes, PREFIX as u64).ok()?;
+            // Only a file without a trailer is importlib's, checked with the verifier (its
             // decoded unit is short-lived: its small allocations come from scratch chunks).
-            let usable = ours
-                || (trailer.is_empty()
-                    && *head == header
-                    && self.importlib_filename.as_deref().is_some_and(|filename| {
-                        gc::scratch(|| compiler::cache::decode(blob))
-                            .is_ok_and(|unit| &*unit.filename == filename)
-                    }));
+            let usable = match ours {
+                Some(sum) => sum == compiler::cache::checksum(&bytes).to_le_bytes(),
+                None => self.importlib_filename.as_deref().is_some_and(|filename| {
+                    gc::scratch(|| compiler::cache::decode(&bytes))
+                        .is_ok_and(|unit| &*unit.filename == filename)
+                }),
+            };
             if !usable {
                 return None;
             }
-            let length = blob.len();
-            let start = bytes.len() - length - trailer.len();
-            bytes.copy_within(start..start + length, 0);
-            bytes.truncate(length);
             let blob = Blob::new(bytes).ok()?;
-            Some((blob, location.as_path(), ours))
+            Some((blob, location.as_path(), ours.is_some()))
         })
     }
 

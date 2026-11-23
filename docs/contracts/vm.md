@@ -57,7 +57,7 @@ never both; with a `&mut VmThread` use `vm.rt` for the runtime.
 | `vm.set_dispatch(&mut self, table: &[Entry; 256])` | Replaces the threaded dispatch table (D6). |
 | `vm.refresh_dispatch()` (crate), `vm.set_tracing(on)` (crate) | Install the table and `match` key the thread's modes ask for: tracing, recording, then the configured mode ([jit.md](jit.md) §3). |
 | `vm.hot_trips(&self) -> (u64, u64)`, `vm.set_record_file(&mut self, path: &str) -> PyResult<()>`, `vm.take_recording(&mut self) -> String` | Hot-counter trips `(loop, entry)`; the `--record=FILE` output (created at once, `OSError` on failure); the `Record::Buffer` text so far ([jit.md](jit.md) §2, §5). |
-| `vm.load_code(&mut self, unit: &CodeUnit) -> PyResult<Gc<Code>>` | §11.1 (encodes the unit as a cache blob, then `load_blob`). |
+| `vm.load_code(&mut self, unit: &CodeUnit) -> PyResult<Gc<Code>>`; `code::load_owned(vm, unit: CodeUnit)` | §11.1: loads the root without a cache blob and defers child units (`load_code` copies them; `load_owned` keeps the caller's, the form for freshly compiled code). |
 | `vm.load_blob(&mut self, blob: compiler::cache::Blob) -> PyResult<Gc<Code>>` | §11.1: takes ownership of an indexed blob, loads its root and leaves child units deferred. |
 | `vm.install_methods(&mut self, builtin: BuiltinType, methods: &'static [MethodDef]) -> PyResult<()>` | Adds entries to a builtin type's namespace (via `descr::from_method_def`) and refreshes its slots and version. How packages give `function`, `code`, `cell`, `module`, `generator`, … their Python-visible attributes. |
 | `vm.builtins()` / `vm.set_builtins(dict: Value)` | The interpreter's `builtins` dict (`None` until G installs it). |
@@ -1282,14 +1282,16 @@ is followed by its `ascii()` form. Caret columns use 3.15's display width (`_wle
 fullwidth 2, combining and format characters 0, ANSI escapes 0); a `SyntaxError` caret line is
 spaces (tabs are no longer kept).
 
-Code cache (ADR 0033): `source::compile_module(vm, path, filename, &Options) ->
-PyResult<compiler::cache::Blob>` compiles every module the importer loads from a source file through
+Code cache (ADR 0033, 0186): `source::compile_module(vm, path, filename, &Options) ->
+PyResult<Gc<Code>>` compiles every module the importer loads from a source file through
 `compiler::cache::{encode, decode, Blob, magic}` blobs (loaded with `vm.load_blob`) stored in `.pyc` files named as `importlib.util.cache_from_source` names them (`__pycache__/<stem>.x2-315.pyc`, ADR 0033),
 under `sys.pycache_prefix`, or in the per-user cache (`$XDG_CACHE_HOME/x2/code`,
 `~/Library/Caches/x2/code`, `~/.cache/x2/code`, one subdirectory per bytecode format magic;
 always for the standard library); keyed by
-the bytecode format magic, the source's canonical path, size and mtime (ns), the code filename and the
-options; entries carry a checksum and only units that pass `compiler::verify` are written, so a matching entry is decoded strictly without re-verifying; writes only when
+the bytecode format magic, the source's canonical path (its directory canonicalized once per thread,
+then its name), size and mtime (ns) from the `fstat` of the source opened once (a miss reads it from
+that descriptor), the code filename and the
+options; a lookup reads an entry's header and trailer key before its blob; entries carry a checksum and only units that pass `compiler::verify` are written (the one verification a fresh unit gets in release builds), so a matching entry is decoded strictly without re-verifying; a miss that writes nothing loads its unit directly (`code::load_owned`), without a blob; writes only when
 `sys.dont_write_bytecode` is false (the command line sets it from `-B`/
 `PYTHONDONTWRITEBYTECODE`; embedded interpreters keep `True`), except standard-library entries
 in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables

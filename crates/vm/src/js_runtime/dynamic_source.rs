@@ -134,7 +134,7 @@ fn indirect_eval(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     };
     let code = ts::dynamic::compile_eval(&source, ts::dynamic::Scope::Global)
         .map_err(|error| compile_error(rt, &error))?;
-    run_global(rt, &code)
+    run_global(rt, code)
 }
 
 /// `Intrinsic::JsDirectEval(callee, env, …args)`.
@@ -165,7 +165,7 @@ fn direct_eval(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         .collect::<Option<_>>()
         .ok_or_else(|| rt.raise(Exc::SystemError, "direct eval environment mismatch"))?;
     let (globals, builtins) = caller_namespaces(rt);
-    run(rt, &code, globals, builtins, &cells)
+    run(rt, code.unit, globals, builtins, &cells)
 }
 
 /// The globals and builtins of the running JS frame (the JS globals for neither).
@@ -184,7 +184,7 @@ fn caller_namespaces(rt: &mut Rt) -> (Value, Value) {
 
 /// Runs global code `code`: its one environment cell holds the global object as `this`,
 /// and the global `var`/function names it declares exist before it runs.
-fn run_global(rt: &mut Rt, code: &ts::dynamic::EvalCode) -> PyResult<Value> {
+fn run_global(rt: &mut Rt, code: ts::dynamic::EvalCode) -> PyResult<Value> {
     let globals = state_rt(rt, &JS_BUILTINS_KEY);
     let Some(storage) = Gc::<Dict>::exact(globals) else {
         return Err(rt.raise(Exc::SystemError, "the JavaScript runtime is not installed"));
@@ -199,23 +199,21 @@ fn run_global(rt: &mut Rt, code: &ts::dynamic::EvalCode) -> PyResult<Value> {
     let this = crate::cell::new(rt, globals)?.value(rt);
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, this);
-        run(rt, code, globals, globals, &[this])
+        run(rt, code.unit, globals, globals, &[this])
     })
 }
 
-/// Creates the function of compiled `code` with `cells` (the environment cells its
+/// Creates the function of compiled `unit` with `cells` (the environment cells its
 /// closure takes, in order) and calls it.
 fn run(
     rt: &mut Rt,
-    code: &ts::dynamic::EvalCode,
+    unit: compiler::CodeUnit,
     globals: Value,
     builtins: Value,
     cells: &[Value],
 ) -> PyResult<Value> {
-    let blob = compiler::cache::Blob::new(compiler::cache::encode(&code.unit))
-        .map_err(|error| rt.raise(Exc::SystemError, format_args!("{error}")))?;
     crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
-        let unit = vm.load_blob(blob)?;
+        let unit = crate::code::load_owned(vm, unit)?;
         roots.set(0, unit.value(&vm.rt));
         let function = function::new(vm, unit, globals, builtins)?;
         roots.set(1, function.value(&vm.rt));
@@ -243,5 +241,5 @@ fn function_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let code =
         ts::dynamic::compile_function(&joined, &body).map_err(|error| compile_error(rt, &error))?;
-    run_global(rt, &code)
+    run_global(rt, code)
 }

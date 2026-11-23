@@ -831,7 +831,7 @@ pub fn compile_object(
         None => compiled,
     };
     let code = compiled.map_err(|error| source_error(&mut vm.rt, error, filename))?;
-    let code = vm.load_code(&code)?;
+    let code = vm::code::load_owned(vm, code)?;
     // The converted tree stays with the code for CPython bytecode twins once a consumer asked
     // for it (ADR 0181): an AST object has no source text to recompile.
     if let Some(table) = table

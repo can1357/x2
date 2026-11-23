@@ -1209,9 +1209,10 @@ fn load_frozen(vm: &mut VmThread, index: usize) -> PyResult<Value> {
             include_bytes!(concat!(env!("OUT_DIR"), "/_bootstrap_external.x2c")),
         ),
     };
-    let blob = if STDLIB.frozen_bootstrap && !vm.has_audit_callbacks() {
-        compiler::cache::Blob::from_static(bytes)
-            .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?
+    let code = if STDLIB.frozen_bootstrap && !vm.has_audit_callbacks() {
+        let blob = compiler::cache::Blob::from_static(bytes)
+            .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+        vm.load_blob(blob)?
     } else {
         // A standard library whose bootstrap may differ from the blob's sources is
         // authoritative. Keep the previous source/cache path when audit callbacks could
@@ -1226,7 +1227,6 @@ fn load_frozen(vm: &mut VmThread, index: usize) -> PyResult<Value> {
             &compiler::Options::default(),
         )?
     };
-    let code = vm.load_blob(blob)?;
     let name = intern::intern_static(&mut vm.rt, name)?;
     let module = module::new(&mut vm.rt, name)?.value(&vm.rt);
     execute_code(vm, module, code)?;
@@ -2892,8 +2892,7 @@ fn execute_source(vm: &mut VmThread, object: Value, path: &Path) -> PyResult<()>
     let name = attribute::getattr_opt(&mut vm.rt, object, name_key)?.and_then(text);
     let filename = module_code_filename(name.as_deref(), path);
     let options = source::compile_options(vm);
-    let blob = source::compile_module(vm, path, &filename, name.as_deref(), &options)?;
-    let code = vm.load_blob(blob)?;
+    let code = source::compile_module(vm, path, &filename, name.as_deref(), &options)?;
     execute_code(vm, object, code)
 }
 
@@ -2944,6 +2943,14 @@ static TS_LOADER_METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("get_source", NativeFn::OneArg(ts_loader_source)),
     MethodDef::method("get_code", NativeFn::OneArg(ts_loader_code)),
+    MethodDef::method(
+        "source_to_code",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: ts_loader_source_to_code,
+        },
+    ),
     MethodDef::method("is_package", NativeFn::OneArg(ts_loader_is_package)),
     MethodDef::method("create_module", NativeFn::OneArg(loader_create_module)),
     MethodDef::method("exec_module", NativeFn::OneArg(ts_loader_exec_module)),
@@ -2996,6 +3003,28 @@ fn ts_loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     // SAFETY: loader methods run in the VmThread whose runtime they receive.
     let vm = unsafe { VmThread::from_rt(rt) };
     Ok(compile_ts_file(vm, Path::new(&path), &path)?.value(&vm.rt))
+}
+
+/// `TsFileLoader.source_to_code(data, path)`, as `SourceLoader.source_to_code`: compiles the
+/// `TypeScript`/`JavaScript` source `data` (a str, or UTF-8 bytes) read from `path` (a str)
+/// as a module, without the code cache.
+fn ts_loader_source_to_code(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
+    let (data, path) = (args[0], args[1]);
+    let Some(filename) = text(path) else {
+        return Err(rt.raise(Exc::TypeError, "source_to_code() path must be a str"));
+    };
+    // SAFETY: loader methods run in the VmThread whose runtime they receive.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let source = if let Some(source) = text(data) {
+        source
+    } else if let Some(raw) = Gc::<objects::bytes::Bytes>::downcast(data) {
+        let raw = objects::bytes::as_bytes(&raw).to_vec();
+        ts_source_text(vm, raw, Path::new(&filename))?
+    } else {
+        return Err(vm.rt.raise(Exc::TypeError, "source_to_code() data must be str or bytes"));
+    };
+    let unit = compile_ts_text(vm, &source, &filename)?;
+    Ok(crate::code::load_owned(vm, unit)?.value(&vm.rt))
 }
 
 fn ts_loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
@@ -3074,6 +3103,11 @@ fn absolute_origin(rt: &mut Rt, path: &str, file: Value) -> PyResult<Value> {
 /// Reads the UTF-8 text of the `TypeScript`/`JavaScript` file at `path`.
 fn read_ts_source(vm: &mut VmThread, path: &Path) -> PyResult<String> {
     let raw = std::fs::read(path).map_err(|error| os_error(&mut vm.rt, error, path))?;
+    ts_source_text(vm, raw, path)
+}
+
+/// `raw`, the contents of the `TypeScript`/`JavaScript` file at `path`, as UTF-8 text.
+fn ts_source_text(vm: &mut VmThread, raw: Vec<u8>, path: &Path) -> PyResult<String> {
     String::from_utf8(raw).map_err(|error| {
         vm.rt.raise(
             Exc::SyntaxError,
@@ -3092,7 +3126,7 @@ pub(crate) fn compile_ts_file(
     path: &Path,
     filename: &str,
 ) -> PyResult<Gc<crate::code::Code>> {
-    compile_ts_input(vm, path, filename, |vm| read_ts_source(vm, path))
+    compile_ts_input(vm, path, filename, None)
 }
 
 /// Compiles a main script whose source was already read to detect a `.pyc` carrier.
@@ -3102,14 +3136,16 @@ pub(crate) fn compile_ts_main(
     filename: &str,
     source: String,
 ) -> PyResult<Gc<crate::code::Code>> {
-    compile_ts_input(vm, path, filename, |_| Ok(source))
+    compile_ts_input(vm, path, filename, Some(source.into_bytes()))
 }
 
+/// The code of the `TypeScript`/`JavaScript` file at `path` through the code cache; `source`
+/// is its contents when already read, else they are read on a cache miss.
 fn compile_ts_input(
     vm: &mut VmThread,
     path: &Path,
     filename: &str,
-    read: impl FnOnce(&mut VmThread) -> PyResult<String>,
+    source: Option<Vec<u8>>,
 ) -> PyResult<Gc<crate::code::Code>> {
     // JSX compiles as the working directory's tsconfig and `NODE_ENV` say, so they key the
     // cache entry of a file that may contain JSX.
@@ -3118,12 +3154,21 @@ fn compile_ts_input(
     } else {
         &[]
     };
-    let blob = crate::source::compile_ts_module(vm, path, filename, variant, |vm| {
-        let source = read(vm)?;
-        ts::compile_module(&source, filename, crate::js_runtime::tsconfig::jsx_options())
-            .map_err(|error| ts_syntax_error(vm, &error, &source, filename))
-    })?;
-    vm.load_blob(blob)
+    crate::source::compile_ts_module(vm, path, filename, variant, source, |vm, raw| {
+        let source = ts_source_text(vm, raw, path)?;
+        compile_ts_text(vm, &source, filename)
+    })
+}
+
+/// Compiles the `TypeScript`/`JavaScript` module `source`, read from `filename`, with the JSX
+/// options in effect; a rejected program raises `SyntaxError`.
+fn compile_ts_text(
+    vm: &mut VmThread,
+    source: &str,
+    filename: &str,
+) -> PyResult<compiler::CodeUnit> {
+    ts::compile_module(source, filename, crate::js_runtime::tsconfig::jsx_options())
+        .map_err(|error| ts_syntax_error(vm, &error, source, filename))
 }
 
 /// Raises the `SyntaxError(message, (filename, lineno, offset, text))` of a rejected
@@ -5067,14 +5112,14 @@ fn loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     // SAFETY: native methods receive the current interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
     let options = source::compile_options(vm);
-    let unit = source::compile_module(
+    let code = source::compile_module(
         vm,
         Path::new(&path),
         &filename,
         module_name.as_deref(),
         &options,
     )?;
-    Ok(vm.load_blob(unit)?.value(&vm.rt))
+    Ok(code.value(&vm.rt))
 }
 fn loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     if let Some(method) = inherited_loader_method(

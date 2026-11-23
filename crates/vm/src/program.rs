@@ -2375,7 +2375,7 @@ fn run_startup_file(vm: &mut VmThread, flags: &Flags) -> Option<u8> {
     let outcome = (|| {
         let options = source::compile_options(vm);
         let unit = source::compile_file(vm, &raw, &path, &options)?;
-        let code = vm.load_code(&unit)?;
+        let code = crate::code::load_owned(vm, unit)?;
         let namespace = main_namespace(vm)?;
         let globals = namespace.value(&vm.rt);
         let file_key = vm.rt.name(Name::File);
@@ -2602,7 +2602,7 @@ fn execute_statement(vm: &mut VmThread, source: &str, read: &str) -> PyResult<()
     let outcome = (|| {
         let options = source::compile_options(vm);
         let unit = source::compile_interactive(vm, source, "<stdin>", &options)?;
-        let code = vm.load_code(&unit)?;
+        let code = crate::code::load_owned(vm, unit)?;
         let code_value = code.value(&vm.rt);
         register_source(vm, code_value, read, "<stdin>")?;
         let namespace = main_namespace(vm)?;
@@ -2795,7 +2795,7 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         return fail(vm, inspect);
     };
     finish(vm, inspect, |vm| {
-        run_main(vm, &unit, MainSource::File(path), None)
+        run_main(vm, unit, MainSource::File(path), None)
     })
 }
 
@@ -2994,7 +2994,7 @@ fn run_command(vm: &mut VmThread, code: &str, inspect: bool) -> u8 {
         return fail(vm, inspect);
     };
     finish(vm, inspect, |vm| {
-        run_main(vm, &unit, MainSource::Command(code), Some((text, options)))
+        run_main(vm, unit, MainSource::Command(code), Some((text, options)))
     })
 }
 
@@ -3011,7 +3011,7 @@ fn run_stdin(vm: &mut VmThread, inspect: bool) -> u8 {
         return fail(vm, inspect);
     };
     finish(vm, inspect, |vm| {
-        run_main(vm, &unit, MainSource::Stdin, Some((text, options)))
+        run_main(vm, unit, MainSource::Stdin, Some((text, options)))
     })
 }
 
@@ -3279,11 +3279,11 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
 /// Creates `__main__` and runs `unit` in it, retaining source when there is no file.
 fn run_main(
     vm: &mut VmThread,
-    unit: &CodeUnit,
+    unit: CodeUnit,
     main_source: MainSource<'_>,
     retained: Option<(String, compiler::Options)>,
 ) -> PyResult<()> {
-    let code = vm.load_code(unit)?;
+    let code = crate::code::load_owned(vm, unit)?;
     if let Some((text, options)) = retained {
         crate::code::retain(
             code,
