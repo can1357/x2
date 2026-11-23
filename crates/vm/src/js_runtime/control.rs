@@ -1,4 +1,5 @@
-//! Iteration-based destructuring, `for … in` cursors and static switch lookup.
+//! Iteration-based destructuring, `for … in` cursors, static switch lookup and the async
+//! iteration steps of `for await` and `yield*` (`asyncfn`).
 
 use std::cmp::Ordering;
 
@@ -120,7 +121,7 @@ fn iterator_property_slot(rt: &Rt, proto: Value) -> Option<&'static StateKey> {
 /// dict layout. User object dictionaries store actual symbol keys.
 pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value>) -> PyResult<bool> {
     if let Some(items) = Gc::<List>::exact(obj) {
-        list::set_js_iterator(rt, items, value)?;
+        super::array_props::set_symbol_iterator(rt, items, value)?;
         return Ok(true);
     }
     if let Some(slot) = iterator_property_slot(rt, obj) {
@@ -157,7 +158,7 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
     let mut current = if Gc::<Dict>::downcast(obj).is_some() {
         obj
     } else if let Some(items) = Gc::<List>::exact(obj) {
-        if let Some(method) = list::js_iterator(items) {
+        if let Some(method) = super::array_props::get_own(rt, items, key, obj)? {
             return Ok(Some(method));
         }
         state_rt(rt, &JS_ARRAY_PROTO_KEY)
@@ -243,6 +244,18 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         (Some(JsControlOp::Switch), Some(keys)) if let Some(keys) = Gc::<Tuple>::exact(keys) => {
             Ok(switch_lookup(obj, keys))
         }
+        (Some(JsControlOp::TemplateObject), Some(raw))
+            if let (Some(cooked), Some(raw)) = (Gc::<Tuple>::exact(obj), Gc::<Tuple>::exact(raw)) =>
+        {
+            super::array_props::template_object(rt, cooked, raw)
+        }
+        (Some(JsControlOp::AsyncNext), received) => super::asyncfn::async_next(vm_of(rt), obj, received),
+        (Some(JsControlOp::AsyncDone), None) => super::asyncfn::async_done(rt, obj),
+        (Some(JsControlOp::AsyncAbrupt), Some(exception)) => {
+            super::asyncfn::async_abrupt(vm_of(rt), obj, exception)
+        }
+        (Some(JsControlOp::AsyncIsReturn), None) => Ok(Value::from_bool(super::asyncfn::is_async_return(rt, obj))),
+        (Some(JsControlOp::AsyncReturn), None) => Err(super::asyncfn::raise_return(rt, obj)),
         _ => Err(type_error(rt, "Invalid JS control operation or arguments")),
     }
 }

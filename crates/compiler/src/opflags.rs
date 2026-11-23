@@ -52,6 +52,21 @@ pub enum JsControlOp {
     ArraySpread,
     /// Acquire the live JavaScript iterator passed to the `for … of` step.
     LoopIter,
+    /// Call an async iterator's `next()` (`next(R)` when a second argument is given, for
+    /// `yield*`); the result is awaited by the caller.
+    AsyncNext,
+    /// `IteratorComplete` of an awaited async iterator result, which must be an object.
+    AsyncDone,
+    /// Forward the exception (the second argument) a `yield*` received at its `yield` to the
+    /// inner async iterator: `return(v)` for a return signal, else `throw(e)`; the result is
+    /// awaited by the caller.
+    AsyncAbrupt,
+    /// Whether the exception is an async generator's return signal.
+    AsyncIsReturn,
+    /// Raise the return signal that completes an async generator with the value.
+    AsyncReturn,
+    /// Builds the frozen cooked and raw arrays belonging to one tagged template site.
+    TemplateObject,
 }
 
 impl JsControlOp {
@@ -69,6 +84,51 @@ impl JsControlOp {
             9 => Self::ArrayElide,
             10 => Self::ArraySpread,
             11 => Self::LoopIter,
+            12 => Self::AsyncNext,
+            13 => Self::AsyncDone,
+            14 => Self::AsyncAbrupt,
+            15 => Self::AsyncIsReturn,
+            16 => Self::AsyncReturn,
+            17 => Self::TemplateObject,
+            _ => return None,
+        })
+    }
+}
+
+/// Operation selector for `Intrinsic::JsPrivate`, passed as its first call argument.
+#[derive(Clone, Copy)]
+#[repr(i64)]
+pub enum JsPrivateOp {
+    /// Creates the brand identified by the supplied diagnostic name.
+    Name,
+    /// Gets a branded field, method or accessor.
+    Get,
+    /// Assigns a branded field or calls its setter.
+    Set,
+    /// Tests for this brand on the receiver alone.
+    Has,
+    /// Defines a writable branded field on the receiver.
+    Field,
+    /// Defines a read-only branded method on the receiver.
+    Method,
+    /// Defines a getter, preserving the matching setter if already installed.
+    Getter,
+    /// Defines a setter, preserving the matching getter if already installed.
+    Setter,
+}
+
+impl JsPrivateOp {
+    /// Decodes a private-operation selector issued by the compiler.
+    pub const fn from_i64(op: i64) -> Option<Self> {
+        Some(match op {
+            0 => Self::Name,
+            1 => Self::Get,
+            2 => Self::Set,
+            3 => Self::Has,
+            4 => Self::Field,
+            5 => Self::Method,
+            6 => Self::Getter,
+            7 => Self::Setter,
             _ => return None,
         })
     }

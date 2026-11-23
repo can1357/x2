@@ -34,9 +34,10 @@ use objects::native::{self, NativeObject};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
+use objects::weakref::{self, WeakKind, WeakRef};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
-    attribute, call, descr, instance, mro, typeops,
+    attribute, call, descr, instance, mro, string, typeops,
 };
 
 use super::asyncfn::{self, StepInput};
@@ -60,6 +61,8 @@ static JS_HOST_TYPE: TypeKey = TypeKey::new("js.Host");
 pub static JS_TIMEOUT_TYPE: TypeKey = TypeKey::new("js.Timeout");
 /// `Immediate`: the handle `setImmediate`/`callSoon` return.
 pub static JS_IMMEDIATE_TYPE: TypeKey = TypeKey::new("js.Immediate");
+/// The weak reference keying a Python awaitable's adoption promise ([`adopted`]).
+static JS_AWAITABLE_REF_TYPE: TypeKey = TypeKey::new("js.AwaitableRef");
 
 /// The start of `now()`'s monotonic clock.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -139,7 +142,11 @@ const S_ATTACHED_LOOP: usize = 5;
 const S_UNCAUGHT: usize = 6;
 const S_REJECTION: usize = 7;
 const S_IDLE: usize = 8;
-const SLOTS: usize = 9;
+const S_EXIT: usize = 9;
+/// The evaluation promise of the module the innermost `import()` loads, once [`block_on`]
+/// left it pending ([`load_deferring_evaluation`]).
+const S_IMPORT_EVALUATION: usize = 10;
+const SLOTS: usize = 11;
 
 /// The per-thread host.
 pub(crate) struct JsHost {
@@ -151,6 +158,8 @@ pub(crate) struct JsHost {
     refs: Cell<u32>,
     /// Internal immediate resumes waiting (they keep the loop alive).
     resumes: Cell<u32>,
+    /// Submitted background operations waiting for settlement on this host.
+    external_work: Cell<u32>,
     /// Cleared or rescheduled entries still in `timers`.
     stale: Cell<usize>,
     next_id: Cell<i64>,
@@ -167,6 +176,15 @@ pub(crate) struct JsHost {
     unhandled: RefCell<VecDeque<Value>>,
     /// Settlements posted by other threads.
     inbox: RefCell<Vec<Job>>,
+    /// The promises Python awaitables were adopted into (`asyncfn::to_promise`), by the
+    /// awaitable's id: `(weak reference to it, promise)`.
+    adopted: RefCell<HashMap<u128, (Value, Value)>>,
+    /// The evaluation promises of modules loaded by `import()` with a top-level await that
+    /// did not fulfill (yet), by the module's id: `(module, promise)`.
+    evaluations: RefCell<HashMap<u128, (Value, Value)>>,
+    /// The frame base of the innermost `import()` loading a module (0 when none): the frame
+    /// [`block_on`] tells that module's evaluation by.
+    import_frame: Cell<usize>,
     slots: [Cell<Value>; SLOTS],
 }
 
@@ -179,6 +197,7 @@ impl JsHost {
             exit_code: Cell::new(0),
             refs: Cell::new(0),
             resumes: Cell::new(0),
+            external_work: Cell::new(0),
             stale: Cell::new(0),
             next_id: Cell::new(0),
             next_seq: Cell::new(0),
@@ -190,6 +209,9 @@ impl JsHost {
             ids: RefCell::new(HashMap::new()),
             unhandled: RefCell::new(VecDeque::new()),
             inbox: RefCell::new(Vec::new()),
+            adopted: RefCell::new(HashMap::new()),
+            evaluations: RefCell::new(HashMap::new()),
+            import_frame: Cell::new(0),
             slots: [const { Cell::new(Value::NONE) }; SLOTS],
         }
     }
@@ -206,8 +228,9 @@ impl JsHost {
 }
 
 // SAFETY: `trace` reports every value of the queues, timer entries, id map, unhandled list,
-// inbox and slots; every store into them runs the owner's barrier (`barrier`); dropping the
-// payload frees only Rust memory. No GC allocation happens while a `RefCell` borrow is held.
+// inbox, adoption and evaluation tables and slots; every store into them runs the owner's
+// barrier (`barrier`); dropping the payload frees only Rust memory. No GC allocation happens
+// while a `RefCell` borrow is held.
 unsafe impl NativeObject for JsHost {
     fn trace(&self, tracer: &mut gc::Tracer) {
         for queue in [&self.ticks, &self.microtasks, &self.immediates] {
@@ -226,6 +249,14 @@ unsafe impl NativeObject for JsHost {
         }
         for job in self.inbox.borrow().iter() {
             tracer.values(&job.v);
+        }
+        for (reference, p) in self.adopted.borrow().values() {
+            tracer.value(*reference);
+            tracer.value(*p);
+        }
+        for (module, p) in self.evaluations.borrow().values() {
+            tracer.value(*module);
+            tracer.value(*p);
         }
         for slot in &self.slots {
             tracer.value(slot.get());
@@ -354,7 +385,7 @@ pub(crate) fn exit_requested(vm: &VmThread) -> bool {
 pub(crate) fn is_idle(vm: &VmThread) -> bool {
     existing(vm).is_none_or(|hv| {
         let h = host_ref(&hv);
-        h.refs.get() == 0 && h.resumes.get() == 0 && !h.jobs_pending()
+        h.refs.get() == 0 && h.resumes.get() == 0 && h.external_work.get() == 0 && !h.jobs_pending()
     })
 }
 
@@ -476,6 +507,139 @@ fn take_inbox(rt: &Rt, hv: Value) {
     h.microtasks.borrow_mut().extend(inbox.drain(..));
     drop(inbox);
     barrier(rt, hv);
+}
+
+// ---------------------------------------------------------------------------------------
+// Adopted awaitables and `import()` evaluations.
+// ---------------------------------------------------------------------------------------
+
+/// The promise `asyncfn::to_promise` adopted the Python awaitable `awaitable` into on this
+/// thread, if it did ([`remember_adoption`]).
+pub(crate) fn adopted(vm: &VmThread, awaitable: Value) -> Option<Value> {
+    let hv = existing(vm)?;
+    let (reference, p) = host_ref(&hv).adopted.borrow().get(&awaitable.id()).copied()?;
+    let target = Gc::<WeakRef>::downcast(reference).and_then(|reference| reference.target());
+    (target == Some(awaitable)).then_some(p)
+}
+
+/// Remembers `p` as the promise `awaitable` was adopted into, so that every later conversion
+/// (another `.then`, an `await`) shares it instead of awaiting the awaitable again. The entry
+/// is weakly keyed and lasts while `awaitable` lives; an awaitable without weak reference
+/// support is not remembered. The entries of dead awaitables are dropped whenever the table
+/// size reaches a power of two.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn remember_adoption(vm: &mut VmThread, awaitable: Value, p: Value) -> PyResult<()> {
+    if !weakref::supports(&vm.rt, awaitable) {
+        return Ok(());
+    }
+    let hv = host_value(vm)?;
+    let ty = awaitable_ref_type(vm)?;
+    let reference = weakref::allocate(&mut vm.rt, ty, awaitable, Value::NONE, WeakKind::Other)?;
+    let reference = reference.value(&vm.rt);
+    let mut adopted = host_ref(&hv).adopted.borrow_mut();
+    let count = adopted.len();
+    if count >= 32 && count.is_power_of_two() {
+        adopted.retain(|_, (reference, _)| {
+            Gc::<WeakRef>::downcast(*reference).and_then(|weak| weak.target()).is_some()
+        });
+    }
+    adopted.insert(awaitable.id(), (reference, p));
+    drop(adopted);
+    barrier(&vm.rt, hv);
+    Ok(())
+}
+
+/// The weak reference type of the adoption table, created on first use.
+fn awaitable_ref_type(vm: &mut VmThread) -> PyResult<Gc<Type>> {
+    if let Some(ty) = vm.registered_type(&JS_AWAITABLE_REF_TYPE) {
+        return Ok(ty);
+    }
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "AwaitableRef",
+            module: "js",
+            doc: None,
+            layout: weakref::layout(),
+            flags: TypeFlags::DISALLOW_INSTANTIATION,
+            methods: &[],
+        },
+        &[],
+    )?;
+    vm.register_type(&JS_AWAITABLE_REF_TYPE, ty);
+    Ok(ty)
+}
+
+/// Runs `load`, the module load of an `import()` the running frame makes, with [`block_on`]
+/// leaving the top-level await of the module it loads pending instead of waiting for it: that
+/// evaluation is the `import()`'s to await, so `import()` never blocks (and works while an
+/// asyncio loop runs). The modules that module imports statically are still waited for, as
+/// every synchronous import is. Returns the module and its evaluation promise unless that
+/// fulfilled: pending, or rejected (every later `import()` of a module whose top-level await
+/// failed rejects with the same reason).
+///
+/// # Errors
+/// What `load` raises, and allocation failures.
+pub(crate) fn load_deferring_evaluation(
+    vm: &mut VmThread,
+    load: impl FnOnce(&mut VmThread) -> PyResult<Value>,
+) -> PyResult<(Value, Option<Value>)> {
+    let hv = host_value(vm)?;
+    let importer = vm.python_frames().next().map_or(0, |frame| frame.base as usize);
+    let saved_frame = host_ref(&hv).import_frame.replace(importer);
+    let saved_evaluation = host_ref(&hv).slot(S_IMPORT_EVALUATION);
+    set_slot(&vm.rt, hv, S_IMPORT_EVALUATION, Value::NONE);
+    let outcome = load(vm);
+    host_ref(&hv).import_frame.set(saved_frame);
+    let deferred = host_ref(&hv).slot(S_IMPORT_EVALUATION);
+    set_slot(&vm.rt, hv, S_IMPORT_EVALUATION, saved_evaluation);
+    let module = outcome?;
+    let mut evaluations = host_ref(&hv).evaluations.borrow_mut();
+    if !deferred.is_none() {
+        evaluations.insert(module.id(), (module, deferred));
+        drop(evaluations);
+        barrier(&vm.rt, hv);
+        return Ok((module, Some(deferred)));
+    }
+    let Some(&(_, evaluation)) = evaluations.get(&module.id()) else {
+        return Ok((module, None));
+    };
+    if promise::state(&vm.rt, evaluation) == PromiseState::Fulfilled {
+        evaluations.remove(&module.id());
+        return Ok((module, None));
+    }
+    Ok((module, Some(evaluation)))
+}
+
+/// Whether [`block_on`] leaves the pending evaluation `p` to the `import()` in progress
+/// ([`load_deferring_evaluation`]), recording it there: `p` is the evaluation of the module
+/// that `import()` loads when no module body runs between the importing frame and here. A
+/// module body in between (a TS module's static import, a Python module's `import`, possibly
+/// below importlib's frames) is a synchronous importer, which waits. A deferred evaluation
+/// counts as handled: its rejection rejects the `import()`.
+fn defer_to_import(vm: &VmThread, p: Value) -> bool {
+    let Some(hv) = existing(vm) else {
+        return false;
+    };
+    let h = host_ref(&hv);
+    let importer = h.import_frame.get();
+    if importer == 0 || !h.slot(S_IMPORT_EVALUATION).is_none() {
+        return false;
+    }
+    for frame in vm.python_frames() {
+        if frame.base as usize == importer {
+            promise::mark_handled(&vm.rt, p);
+            set_slot(&vm.rt, hv, S_IMPORT_EVALUATION, p);
+            return true;
+        }
+        let name = Gc::<Str>::exact(frame.function.code().name());
+        if name.is_some_and(|name| matches!(string::narrow_units(&name), Some(b"<module>"))) {
+            return false;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1094,18 +1258,33 @@ fn wake_native(rt: &mut Rt, _: Value) -> PyResult<Value> {
 // The TypeScript-hosted loop.
 // ---------------------------------------------------------------------------------------
 
-/// Runs a TypeScript/JavaScript main program: marks this thread TypeScript-hosted,
-/// registers the asyncio host hook, runs `body` (a module body; its `Err` is returned as
-/// is), then runs the event loop until idle. A promise returned by `body` is the main
-/// module's evaluation promise: its rejection is an uncaught error, and still pending at
-/// idle it is Node's unsettled top-level await (exit code 13). A nonzero exit code (1 for
-/// an uncaught error or unhandled rejection, else `setExitCode`) raises `SystemExit`.
+/// The recursion limit of a TypeScript-hosted program (raised to, never lowered): Node's
+/// default stack holds about ten thousand plain JS frames. Recursion through native callbacks
+/// (`sort` comparators, getters, async generator resumption) still stops earlier, at the
+/// native stack budget, with the same catchable `RecursionError`.
+pub const JS_RECURSION_LIMIT: u32 = 10_000;
+
+/// Runs a TypeScript/JavaScript main program: marks this thread TypeScript-hosted, raises
+/// the recursion limit to [`JS_RECURSION_LIMIT`], clears the host's exit status (a process
+/// may run several mains), registers the asyncio host hook, runs `body` (a module body; its
+/// `Err` is returned as is), then runs the event loop until idle. A promise returned by
+/// `body` is the main module's evaluation promise: its rejection is an uncaught error, and
+/// still pending at idle it is Node's unsettled top-level await (exit code 13). A nonzero
+/// exit code (1 for an uncaught error or unhandled rejection, else `setExitCode`) raises
+/// `SystemExit`.
 ///
 /// # Errors
 /// `body`'s errors, uncatchable exceptions, and `SystemExit` for a nonzero exit code.
 pub fn run_ts_main(vm: &mut VmThread, body: impl FnOnce(&mut VmThread) -> PyResult<Value>) -> PyResult<()> {
     super::ensure_installed(vm)?;
     set_ts_hosted(vm)?;
+    if vm.rt.thread().recursion_limit() < JS_RECURSION_LIMIT {
+        vm.set_recursion_limit(JS_RECURSION_LIMIT);
+    }
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    h.exit_requested.set(false);
+    h.exit_code.set(0);
     crate::coro::register_asyncio_host_hook(super::host_asyncio::host_hook);
     let evaluation = body(vm)?;
     let main = promise::is_promise(&vm.rt, evaluation).then_some(evaluation);
@@ -1123,10 +1302,32 @@ pub fn run_ts_main(vm: &mut VmThread, body: impl FnOnce(&mut VmThread) -> PyResu
         traceback::write_to_sys_stderr(vm, "Warning: Detected unsettled top-level await\n");
         code = 13;
     }
+    let code = fire_exit(vm, hv, code)?;
     if code == 0 {
         return Ok(());
     }
     Err(vm.rt.raise(Exc::SystemExit, ErrArg::Value(small(i64::from(code)))))
+}
+
+/// Calls the `onExit` hook (Node's `exit` event) with the exit code of a program that ran
+/// to its end; returns the code it chose (a hook that throws reports an uncaught error,
+/// exit code 1).
+fn fire_exit(vm: &mut VmThread, hv: Value, code: i32) -> PyResult<i32> {
+    let hook = host_ref(&hv).slot(S_EXIT);
+    if !is_callable(&vm.rt, hook) {
+        return Ok(code);
+    }
+    set_slot(&vm.rt, hv, S_EXIT, Value::NONE);
+    match call_this(&mut vm.rt, hook, Value::UNDEFINED, &[small(i64::from(code))]) {
+        Ok(chosen) => {
+            let chosen = js_to_number(&mut vm.rt, chosen)?;
+            Ok(if chosen.is_finite() { (chosen as i64 & 0xff) as i32 } else { code })
+        }
+        Err(_) => {
+            uncaught_pending(vm)?;
+            Ok(1)
+        }
+    }
 }
 
 /// Runs the host until idle or an exit request: checkpoints, due timers, immediates,
@@ -1196,11 +1397,16 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 /// timers (referenced or not).
 fn has_any_work(vm: &VmThread, hv: Value) -> bool {
     let h = host_ref(&hv);
-    h.jobs_pending() || h.resumes.get() > 0 || next_deadline_of(&vm.rt, h).is_some()
+    h.jobs_pending()
+        || h.resumes.get() > 0
+        || h.external_work.get() > 0
+        || next_deadline_of(&vm.rt, h).is_some()
 }
 
 /// Waits for `p` and returns its value or raises its reason, for a synchronous import of a
-/// module with a pending top-level await. A non-promise is returned as is.
+/// module with a pending top-level await. A non-promise is returned as is. The pending
+/// evaluation of the module an `import()` loads is not waited for: it is left to that
+/// `import()` ([`load_deferring_evaluation`]) and `undefined` is returned.
 ///
 /// Runs the upgraded asyncio loop when it is not running, else the host's own loop (with
 /// the running checkpoint's `draining` set aside). `ImportError` when an asyncio loop is
@@ -1214,6 +1420,9 @@ pub fn block_on(vm: &mut VmThread, p: Value) -> PyResult<Value> {
         return Ok(p);
     }
     if promise::state(&vm.rt, p) == PromiseState::Pending {
+        if defer_to_import(vm, p) {
+            return Ok(Value::UNDEFINED);
+        }
         let upgraded = super::host_asyncio::upgraded_loop(vm);
         let running = match upgraded {
             Some(lp) => js_truthy(call_named(&mut vm.rt, lp, "is_running", &[])?),
@@ -1325,12 +1534,40 @@ static LOOP_FUNCTIONS: &[MethodDef] = &[
     function("callSoon", set_immediate),
     function("callLater", call_later),
     function("now", now),
+    function("holdWork", hold_work),
+    function("releaseWork", release_work),
     function("runMicrotasks", run_microtasks),
     function("setUncaughtHandler", set_uncaught_handler),
     function("setUnhandledRejectionHandler", set_rejection_handler),
     function("onIdle", on_idle),
+    function("onExit", on_exit),
     function("setExitCode", set_exit_code),
 ];
+
+/// Keeps the submitting host alive until a worker posts completion to it.
+fn hold_work(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    let count = h.external_work.get().checked_add(1)
+        .ok_or_else(|| vm.rt.raise(Exc::OverflowError, "too many pending host operations"))?;
+    if let Some(loop_) = running_loop(vm) {
+        set_slot(&vm.rt, hv, S_ATTACHED_LOOP, loop_);
+    }
+    h.external_work.set(count);
+    Ok(Value::UNDEFINED)
+}
+
+/// Releases the host reference from the completion's owner-thread reaction.
+fn release_work(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    let count = h.external_work.get().checked_sub(1)
+        .ok_or_else(|| vm.rt.raise(Exc::SystemError, "unbalanced host work release"))?;
+    h.external_work.set(count);
+    Ok(Value::UNDEFINED)
+}
 
 static HANDLE_METHODS: &[MethodDef] = &[
     MethodDef::method("ref", NativeFn::NoArgs(handle_ref)),
@@ -1340,15 +1577,16 @@ static HANDLE_METHODS: &[MethodDef] = &[
     MethodDef::method("close", NativeFn::NoArgs(handle_close)),
     MethodDef::method("cancel", NativeFn::NoArgs(handle_cancel)),
     MethodDef::method("isActive", NativeFn::NoArgs(handle_is_active)),
-    MethodDef::method("valueOf", NativeFn::NoArgs(handle_value_of)),
+    MethodDef::method("valueOf", NativeFn::Positional { min: 0, max: 1, f: handle_value_of }),
     MethodDef::method("__repr__", NativeFn::NoArgs(handle_repr)),
 ];
 
 /// Creates the host and handle types and adds the timer and microtask functions to the JS
-/// globals.
+/// globals. As in Node, both handles' `[Symbol.dispose]()` clears them and a `Timeout`'s
+/// `[Symbol.toPrimitive]()` is its id (`valueOf`).
 ///
 /// # Errors
-/// Allocation and type-creation failures.
+/// Allocation and type-creation failures; `SystemError` before `Symbol` exists.
 pub(crate) fn install_globals(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     LazyLock::force(&EPOCH);
     host_type(vm)?;
@@ -1369,6 +1607,22 @@ pub(crate) fn install_globals(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<
             &[],
         )?;
         vm.register_type(key, ty);
+        let rt = &mut vm.rt;
+        let dispose = Some(super::symbols::dispose(rt, false));
+        let to_primitive =
+            core::ptr::eq(key, &JS_TIMEOUT_TYPE).then(|| super::symbols::to_primitive(rt));
+        let namespace = super::type_namespace(ty);
+        for (symbol, method) in [(dispose, "cancel"), (to_primitive, "valueOf")] {
+            let Some(symbol) = symbol else { continue };
+            if symbol.is_unbound() {
+                return Err(rt.raise(Exc::SystemError, "Symbol must exist before the timer handles"));
+            }
+            let method_name = name(rt, method)?;
+            let Some(method) = dict::lookup(rt, namespace, method_name)? else {
+                return Err(rt.raise(Exc::SystemError, "a timer handle lost a method"));
+            };
+            dict::setitem(rt, namespace, symbol, method)?;
+        }
     }
     add_natives(&mut vm.rt, globals, GLOBAL_FUNCTIONS)
 }
@@ -1516,6 +1770,12 @@ fn on_idle(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     set_hook(rt, args, S_IDLE)
 }
 
+/// `onExit(hook)`: `hook(code)` runs once when a TypeScript-hosted program ends without
+/// `SystemExit`; its result is the exit code.
+fn on_exit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    set_hook(rt, args, S_EXIT)
+}
+
 /// `setExitCode(n)`: the exit code of a TypeScript-hosted program that ends normally.
 fn set_exit_code(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let code = js_to_number(rt, arg(args, 0))?;
@@ -1592,7 +1852,8 @@ fn handle_is_active(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(flags(rt, this) & ACTIVE != 0))
 }
 
-fn handle_value_of(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// `valueOf()`, and `[Symbol.toPrimitive](hint)` whatever the hint: the id.
+fn handle_value_of(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
     Ok(instance::field(rt, this, H_ID))
 }
 

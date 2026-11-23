@@ -2569,7 +2569,6 @@ fn is_ts_or_js_file(path: &Path) -> bool {
 /// Runs a `TypeScript`/`JavaScript` main: `__main__` gets the script's file attributes and
 /// the JS globals as its builtins; a rejected program raises `SyntaxError`.
 fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResult<()> {
-    crate::js_runtime::register_ts_loader(import::load_ts_module);
     let source = String::from_utf8(raw).map_err(|error| {
         vm.rt.raise(
             Exc::SyntaxError,
@@ -2579,11 +2578,10 @@ fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResult<()> {
             ),
         )
     })?;
-    crate::js_runtime::run_ts_main(vm, |vm| {
-        let code = import::compile_ts(vm, &source, path)?;
-        let namespace = new_main(vm, MainSource::TypeScript(path))?;
-        import::exec_ts_code(vm, namespace, code)
-    })
+    crate::js_runtime::ensure_installed(vm)?;
+    let code = import::compile_ts_main(vm, Path::new(path), path, source)?;
+    let namespace = new_main(vm, MainSource::TypeScript(path))?;
+    crate::js_runtime::run_main(vm, namespace, code)
 }
 
 /// Runs a `.pyc` main without invoking its importlib loader.

@@ -30,6 +30,7 @@ pub fn parse(source: &str, mode: Mode, dialect: Dialect) -> Result<Program, Comp
     Ok(Program {
         body,
         is_module: mode == Mode::Module,
+        uses_import_meta: parser.import_meta,
     })
 }
 
@@ -102,6 +103,8 @@ struct Parser {
     /// `span.start` of the `const` declarations lowered from non-exported
     /// `import A = N.B;` aliases.
     import_aliases: Vec<u32>,
+    /// Whether an `import.meta` expression was parsed.
+    import_meta: bool,
 }
 
 impl Parser {
@@ -126,6 +129,7 @@ impl Parser {
             cover_init: Vec::new(),
             value_refs: Vec::new(),
             import_aliases: Vec::new(),
+            import_meta: false,
         }
     }
 

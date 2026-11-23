@@ -254,6 +254,152 @@ console.log(path.win32.join("C:\\", "one", "two"));
 }
 
 #[test]
+fn js_host_globals_and_python_keyword_calls_preserve_runtime_boundaries() {
+    let s = Scratch::new("ts_host_globals");
+    s.write(
+        "helper.py",
+        "def assemble(head, *, tail, flag=True):\n    return head + tail if flag else 'wrong'\n",
+    );
+    let main = s.write(
+        "main.ts",
+        r#"
+import { callKw } from "internal:py";
+import { assemble } from "./helper.py";
+import * as builtins from "py:builtins";
+import path from "path";
+import nodePath from "node:path";
+
+if (path !== nodePath) throw new Error("bare Node module resolves differently");
+if (callKw(assemble, ["a"], { tail: "b", flag: undefined }) !== "ab") {
+    throw new Error("keyword calls must leave omitted keywords to Python");
+}
+if (encodeURI("https://x/é#🙂") !== "https://x/%C3%A9#%F0%9F%99%82" ||
+    decodeURI("%2f%EF%AC%81") !== "%2fﬁ" || decodeURIComponent("%2f") !== "/") {
+    throw new Error("URI codecs mishandle reserved characters or Unicode");
+}
+let rejected = false;
+try { decodeURIComponent("%ED%A0%80"); } catch (e) { rejected = e instanceof URIError; }
+if (!rejected) throw new Error("URI decoder accepted an encoded surrogate");
+
+function privateFrame() {
+    const target = {};
+    Error.captureStackTrace(target, privateFrame);
+    return target;
+}
+const stack = privateFrame();
+if (!stack.stack.includes("main.ts:") || stack.stack.includes("at privateFrame") ||
+    Object.keys(stack).length !== 0) {
+    throw new Error("stack capture did not omit its helper or is enumerable");
+}
+if ("URIError" in builtins || "Buffer" in builtins) throw new Error("JS globals leaked into Python");
+console.log("host ok");
+"#,
+    );
+    assert_eq!(run_ok(&[], &main).0, "host ok\n");
+}
+
+#[test]
+fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
+    let scratch = Scratch::new("ts_file_cache");
+    let source = scratch.write("entry.ts", "console.log('first');");
+    let invoke = || {
+        Command::new(env!("CARGO_BIN_EXE_x2"))
+            .arg("-v")
+            .arg(&source)
+            .current_dir(&scratch.dir)
+            .env("X2_CODE_CACHE", "1")
+            .env_remove("PYTHONDONTWRITEBYTECODE")
+            .env_remove("PYTHONPYCACHEPREFIX")
+            .output()
+            .expect("run cached TS entry")
+    };
+
+    let first = invoke();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(first.stdout, b"first\n");
+
+    let second = invoke();
+    let trace = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{trace}");
+    assert_eq!(second.stdout, b"first\n");
+    assert!(
+        trace.lines().any(|line| line.starts_with("# code object from '")
+            && line.ends_with("/__pycache__/entry.ts.x2-315.pyc'")),
+        "{trace}"
+    );
+
+    scratch.write("entry.ts", "console.log('changed source');");
+    let changed = invoke();
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(changed.stdout, b"changed source\n");
+}
+
+#[test]
+fn node_fs_callbacks_and_promises_do_not_block_the_submitter() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let scratch = Scratch::new("fs_workers");
+    let script = scratch.write(
+        "fifo.mjs",
+        r#"
+import { mkfifo } from "py:os";
+import { readFile, writeFileSync } from "node:fs";
+import { readFile as readPromise } from "node:fs/promises";
+
+const path = "pipe";
+mkfifo(path);
+const write = value => setTimeout(() => writeFileSync(path, value), 10);
+
+const viaCallback = await new Promise((resolve, reject) => {
+    readFile(path, "utf8", (error, data) => error === null ? resolve(data) : reject(error));
+    write("callback");
+});
+if (viaCallback !== "callback") throw new Error("wrong callback result");
+
+const pending = readPromise(path, "utf8");
+write("promise");
+if (await pending !== "promise") throw new Error("wrong promise result");
+
+let pendingRead = false;
+try { await readPromise("missing"); } catch (error) { pendingRead = error.code === "ENOENT"; }
+if (!pendingRead) throw new Error("lost filesystem rejection");
+console.log("fs workers ok");
+"#,
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_x2"))
+        .arg(&script)
+        .current_dir(&scratch.dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start FIFO test");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let timed_out = loop {
+        if child.try_wait().expect("poll FIFO test").is_some() {
+            break false;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("stop blocked FIFO test");
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = child.wait_with_output().expect("collect FIFO test");
+    assert!(
+        !timed_out && output.status.success(),
+        "FIFO test {}: {}",
+        if timed_out { "blocked the event loop".into() } else { output.status.to_string() },
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"fs workers ok\n");
+}
+
+#[test]
 fn typed_arrays_and_python_memoryviews_share_storage() {
     let s = Scratch::new("ts_buffers");
     s.write(
@@ -3340,4 +3486,229 @@ fn typescript_wasm_python_triad() {
     let script = s.write("triad.ts", format!("{CHECK}{TRIAD_TS}"));
     let (stdout, _) = run_ok(&[], &script);
     assert_eq!(stdout, "triad ok 2\n");
+}
+
+#[test]
+fn javascript_async_iteration_matches_node_microtask_order() {
+    let s = Scratch::new("js_async_iteration");
+    let script = s.write(
+        "async_iteration.js",
+        r#"const out = [];
+let tick = 0;
+(function ticker(n) { if (n) Promise.resolve().then(() => { tick++; ticker(n - 1); }); })(12);
+const at = (label, p) => p.then(v => out.push(`${label}@${tick} ${JSON.stringify(v)}`), e => out.push(`${label}@${tick} E ${e && e.message || e}`));
+async function* g2() { try { yield 1; } finally { out.push('finally@' + tick); } }
+const i2 = g2(); at('next', i2.next()); at('return', i2.return(7)); at('after', i2.next());
+(async () => { for await (const x of [1, Promise.resolve(2)]) out.push(`sync ${x}@${tick}`); out.push('sync done@' + tick); })();
+const ai = { [Symbol.asyncIterator]() { let n = 0; return { next() { n++; return Promise.resolve({ value: n, done: n > 2 }); }, return() { out.push('ai return@' + tick); return Promise.resolve({ done: true }); } }; } };
+(async () => { for await (const x of ai) out.push(`ai ${x}@${tick}`); for await (const x of ai) { out.push(`brk ${x}@${tick}`); break; } })();
+const it = { i: 0, [Symbol.iterator]() { return this; }, next() { this.i++; return this.i === 1 ? { value: Promise.reject(new Error('r')), done: false } : { value: 2, done: this.i > 2 }; }, return() { out.push('sync return@' + tick); return {}; } };
+(async () => { try { for await (const x of it) out.push('x ' + x); } catch (e) { out.push(`caught ${e.message}@${tick}`); } })();
+async function* inner() { try { const a = yield 1; out.push('got ' + a); return 'inner-ret'; } finally { out.push('inner finally'); } }
+async function* outer() { const r = yield* inner(); out.push('result ' + r); }
+(async () => { const o = outer(); await o.next('x'); await o.next('A'); const o2 = outer(); await o2.next(); out.push(JSON.stringify(await o2.return('R'))); })();
+async function* catcher() { try { yield 1; } catch (e) { yield 'recovered ' + e; } }
+async function* outer2() { yield* catcher(); }
+(async () => { const o = outer2(); await o.next(); out.push(JSON.stringify(await o.throw('X'))); })();
+setTimeout(() => console.log(out.join('\n')), 5);
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, r#"ai 1@1
+sync return@1
+next@2 {"value":1,"done":false}
+finally@2
+sync 1@2
+ai 2@2
+caught r@2
+return@3 {"value":7,"done":true}
+after@3 {"done":true}
+got A
+sync 2@4
+brk 1@4
+ai return@4
+inner finally
+result inner-ret
+sync done@6
+{"value":"recovered X","done":false}
+inner finally
+{"value":"R","done":true}
+"#, "{flags:?}");
+    }
+}
+
+#[test]
+fn javascript_main_recursion_finalization_and_aggregate_error() {
+    let s = Scratch::new("js_async_main");
+    let script = s.write(
+        "async_main.js",
+        r#"function f(n) { return n === 0 ? 0 : 1 + f(n - 1); }
+console.log(f(5000));
+async function* numbers() { let i = 2; while (true) yield i++; }
+async function* sieve(src, p) { for await (const i of src) if (i % p) yield i; }
+async function primes(n) { let s = numbers(), t = 0; for (let k = 0; k < n; k++) { const p = (await s.next()).value; t += p; s = sieve(s, p); } return t; }
+primes(1100).then(t => console.log('primes', t));
+function* g() { try { yield 1; } finally { console.log('never'); } }
+const it = g(); it.next();
+async function a() { try { await new Promise(() => {}); } finally { console.log('never'); } }
+a();
+Promise.any([Promise.reject(1)]).catch(e => console.log(e instanceof AggregateError, e.constructor === AggregateError, e.name, e.errors));
+setTimeout(() => console.log('timer'), 1);
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "5000\ntrue true AggregateError [ 1 ]\nprimes 4522315\ntimer\n", "{flags:?}");
+    }
+}
+
+#[test]
+fn javascript_unhandled_rejection_exits_1_before_timers() {
+    let s = Scratch::new("js_unhandled_rejection");
+    let script = s.write(
+        "unhandled.js",
+        r#"console.log('before');
+setTimeout(() => console.log('not reached'), 0);
+Promise.reject(new Error('unhandled!'));
+"#,
+    );
+    let output = run(&[], &script, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "before\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Error: unhandled!"), "{stderr}");
+}
+
+/// The interpreter, the tracing JIT and the baseline tier.
+const JS_TIERS: [&[&str]; 3] = [
+    &["--jit=off", "--baseline=off"],
+    &["--jit=on", "--jit-hotloop=4"],
+    &["--jit=off", "--baseline=always"],
+];
+
+#[test]
+fn commonjs_process_argv_exit_code_and_stdout_order_match_node() {
+    let s = Scratch::new("cjs_process");
+    let main = s.write(
+        "main.js",
+        r#"const path = require("path");
+console.log(process.argv.length, path.basename(process.argv[1]), process.argv.slice(2).join(","));
+console.log(path.basename(__filename), __dirname === path.dirname(__filename), this === module.exports);
+console.log(require.main === module, module.id, typeof require.resolve, typeof process.env.PATH);
+const a = require("./a");
+console.log("a", JSON.stringify(a), require("./a") === a, require.cache[require.resolve("./a")].loaded);
+console.log("data", JSON.stringify(require("./data.json")));
+try { require("./missing"); } catch (e) { console.log(e.code, e.message.split("\n")[0]); }
+try { require("node:nope"); } catch (e) { console.log(e.code, e.message); }
+console.log(require("fs") === require("node:fs"), typeof require("events"), require("os").EOL === "\n");
+process.stdout.write("one ");
+console.log("two");
+process.stdout.write(Buffer.from("three\n"));
+process.stderr.write("err\n");
+process.on("exit", (code) => console.log("exit", code, process.exitCode));
+process.nextTick(() => console.log("tick"));
+Promise.resolve().then(() => console.log("promise"));
+console.log("sync end");
+process.exitCode = 3;
+"#,
+    );
+    s.write(
+        "a.js",
+        "exports.first = true;\nconst b = require(\"./b\");\nexports.fromB = b.value;\nexports.sawPartial = b.sawPartial;\n",
+    );
+    s.write(
+        "b.js",
+        "const a = require(\"./a\");\nmodule.exports = { value: 42, sawPartial: JSON.stringify(a) };\n",
+    );
+    s.write("data.json", "{\"k\": [1, 2]}\n");
+    for flags in JS_TIERS {
+        let output = run(flags, &main, &["x", "y"]);
+        assert_eq!(output.status.code(), Some(3), "{flags:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "4 main.js x,y\nmain.js true true\ntrue . function string\n\
+             a {\"first\":true,\"fromB\":42,\"sawPartial\":\"{\\\"first\\\":true}\"} true true\n\
+             data {\"k\":[1,2]}\nMODULE_NOT_FOUND Cannot find module './missing'\n\
+             ERR_UNKNOWN_BUILTIN_MODULE No such built-in module: node:nope\ntrue function true\n\
+             one two\nthree\nsync end\ntick\npromise\nexit 3 3\n",
+            "{flags:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("err\n"), "{flags:?}");
+    }
+}
+
+#[test]
+fn process_exit_emits_exit_and_skips_finally_handlers_and_timers() {
+    let s = Scratch::new("cjs_exit");
+    let script = s.write(
+        "exit.js",
+        r#"process.on("exit", (c) => console.log("exiting", c));
+console.log("before");
+setTimeout(() => console.log("never"), 1000);
+try { process.exit(5); } catch { console.log("caught"); }
+console.log("after");
+"#,
+    );
+    for flags in JS_TIERS {
+        let output = run(flags, &script, &[]);
+        assert_eq!(output.status.code(), Some(5), "{flags:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "before\nexiting 5\n", "{flags:?}");
+    }
+}
+
+#[test]
+fn es_module_imports_commonjs_through_the_require_cache() {
+    let s = Scratch::new("cjs_esm");
+    s.write("a.js", "exports.first = true;\nexports.fromB = 42;\n");
+    let main = s.write(
+        "esm.mjs",
+        r#"import cjs, { first, fromB } from "./a.js";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+console.log(cjs.first, first, fromB, require("./a.js") === cjs, typeof module);
+"#,
+    );
+    for flags in JS_TIERS {
+        let (stdout, _) = run_ok(flags, &main);
+        assert_eq!(stdout, "true true 42 true undefined\n", "{flags:?}");
+    }
+}
+
+#[test]
+fn node_fs_crypto_and_util_basics_match_node() {
+    let s = Scratch::new("cjs_fs");
+    let script = s.write(
+        "fsc.js",
+        r#"const fs = require("fs"), crypto = require("crypto");
+fs.writeFileSync("out.txt", "héllo\n");
+fs.appendFileSync("out.txt", Buffer.from([0x21, 0x0a]));
+console.log(JSON.stringify(fs.readFileSync("out.txt", "utf8")), fs.readFileSync("out.txt").length, fs.existsSync("out.txt"), fs.existsSync("nope"));
+console.log(fs.readdirSync(".").filter((n) => n.endsWith(".txt")));
+try { fs.readFileSync("nope.txt"); } catch (e) { console.log(e.code, e.syscall, e.message); }
+console.log(crypto.createHash("md5").update("abc").digest("hex"));
+console.log(crypto.createHash("sha256").update(Buffer.from("abc")).digest("base64"));
+console.log(crypto.createHmac("sha1", "key").update("data").digest("hex"));
+console.log(crypto.randomBytes(8).length, require("util").format("%s=%d %j", "x", 5, { a: 1 }));
+"#,
+    );
+    for flags in JS_TIERS {
+        let (stdout, _) = run_ok(flags, &script);
+        assert_eq!(
+            stdout,
+            "\"héllo\\n!\\n\" 9 true false\n[ 'out.txt' ]\n\
+             ENOENT open ENOENT: no such file or directory, open 'nope.txt'\n\
+             900150983cd24fb0d6963f7d28e17f72\nungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\n\
+             104152c5bfdca07bc633eebd46199f0255c9f49d\n8 x=5 {\"a\":1}\n",
+            "{flags:?}"
+        );
+    }
 }

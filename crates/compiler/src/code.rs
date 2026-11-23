@@ -128,12 +128,17 @@ bit_flags! {
         COROUTINE = 0x80,
         /// An `async def` with `yield`.
         ASYNC_GENERATOR = 0x200,
+        /// JS formal length and original source occupy the final internal constant record.
+        JS_FUNCTION_METADATA = 0x0080_0000,
         /// Compiled under `from __future__ import annotations`.
         FUTURE_ANNOTATIONS = 0x0100_0000,
         /// The body starts with a docstring.
         HAS_DOCSTRING = 0x0400_0000,
         /// A function defined directly in a class body.
         METHOD = 0x0800_0000,
+        /// `JavaScript` module code of a CommonJS module (set with [`Self::JS`] only): its
+        /// prologue binds Node's module wrapper names in its globals.
+        JS_COMMONJS = 0x0200_0000,
         /// `TypeScript`/`JavaScript` code: `JavaScript` semantics for the `JS_*` opcodes, arity
         /// and `undefined` for missing parameters.
         JS = 0x1000_0000,
@@ -434,6 +439,10 @@ pub enum Intrinsic {
     JsReadonly,
     /// Closes a JavaScript iterator when a loop finishes abruptly.
     JsCloseIterator,
+    /// Calls `eval`, using the captured scope only for the original JS evaluator.
+    JsDirectEval,
+    /// Creates and accesses lexical private class brands without ordinary property lookup.
+    JsPrivate,
 }
 
 impl Constant {

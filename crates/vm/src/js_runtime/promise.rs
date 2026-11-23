@@ -35,6 +35,7 @@ use objects::{
 use super::asyncfn::{self, StepInput};
 use super::host::{self, Job, JobKind};
 use super::ops_helpers::{chain_lookup, get_prop, is_primitive, to_text};
+use super::properties::{self, Attributes};
 use super::{
     JS_ERROR_TYPE, JS_THROWN_VALUE_TYPE, add_natives, arg, call_this, is_callable, is_js_instance,
     name, new_str, put, registered, rust_text, state_rt, type_error,
@@ -119,6 +120,9 @@ pub(crate) enum ReactionKind {
     Combinator = 6,
     /// `a` unused: a rejected main-module evaluation is an uncaught error.
     WatchMain = 7,
+    /// `a` the promise of an `import()`, `b` its module: resolved with the module once the
+    /// module's evaluation fulfills, rejected with the evaluation's reason.
+    Import = 8,
 }
 
 impl ReactionKind {
@@ -131,6 +135,7 @@ impl ReactionKind {
             5 => Self::FinallyPass,
             6 => Self::Combinator,
             7 => Self::WatchMain,
+            8 => Self::Import,
             _ => return None,
         })
     }
@@ -378,6 +383,16 @@ pub(crate) fn takes_this(def: &MethodDef) -> bool {
 pub(crate) fn watch_main(vm: &mut VmThread, p: Value) -> PyResult<()> {
     let u = Value::UNDEFINED;
     push(vm, p, ReactionKind::WatchMain, u, u, u)
+}
+
+/// Settles `target`, the promise of an `import()`, from `evaluation`, the evaluation promise
+/// of `module`: resolved with the module once it fulfills, rejected with its reason. The
+/// evaluation counts as handled; an unhandled rejection is reported for `target`.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn settle_import(vm: &mut VmThread, evaluation: Value, target: Value, module: Value) -> PyResult<()> {
+    push(vm, evaluation, ReactionKind::Import, target, module, Value::UNDEFINED)
 }
 
 /// For the host's unhandled-rejection report: true (once) when `p` was listed and is still
@@ -662,6 +677,8 @@ fn run_reaction(
         }
         ReactionKind::WatchMain if fulfilled => Ok(()),
         ReactionKind::WatchMain => host::report_main_rejection(vm, value),
+        ReactionKind::Import if fulfilled => resolve_unlocked(vm, a, b),
+        ReactionKind::Import => settle(vm, a, PromiseState::Rejected, value),
     }
 }
 
@@ -913,6 +930,21 @@ static PROTO_METHODS: &[MethodDef] = &[
     proto_method("finally", proto_finally),
 ];
 
+/// `AggregateError.prototype`'s `constructor`, `name` and `message`: writable, configurable,
+/// not enumerable.
+const HIDDEN: Attributes = Attributes {
+    writable: true,
+    enumerable: false,
+    configurable: true,
+};
+
+/// `Promise.prototype[Symbol.toStringTag]`: configurable only.
+const TAG: Attributes = Attributes {
+    writable: false,
+    enumerable: false,
+    configurable: true,
+};
+
 static AGGREGATE_ERROR_METHODS: &[MethodDef] = &[MethodDef::method(
     "__init__",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: aggregate_init },
@@ -946,6 +978,9 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     add_natives(rt, storage, PROTO_METHODS)?;
     let class = ty.value(rt);
     put(rt, storage, "constructor", class)?;
+    let tag_key = super::symbols::to_string_tag(rt);
+    let tag = new_str(rt, "Promise")?;
+    properties::install_data(rt, storage, tag_key, tag, TAG)?;
     let then_key = name(rt, "then")?;
     let then = dict::lookup(rt, storage, then_key)?.unwrap_or(Value::UNDEFINED);
     put(rt, type_namespace(ty), "prototype", proto)?;
@@ -967,8 +1002,22 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
         &[error],
     )?;
     vm.register_type(&JS_AGGREGATE_ERROR_TYPE, aggregate);
-    let class = aggregate.value(&vm.rt);
-    put(&mut vm.rt, globals, "AggregateError", class)?;
+    let rt = &mut vm.rt;
+    let class = aggregate.value(rt);
+    let prototype_key = name(rt, "prototype")?;
+    let Some(error_prototype) = dict::lookup(rt, type_namespace(error), prototype_key)? else {
+        return Err(rt.raise(Exc::SystemError, "Error.prototype must exist before AggregateError"));
+    };
+    let prototype = properties::create(rt, error_prototype)?;
+    let storage = Gc::<Dict>::downcast(prototype).expect("properties::create returns a dict");
+    let shown = new_str(rt, "AggregateError")?;
+    let empty = new_str(rt, "")?;
+    for (key, value) in [("constructor", class), ("name", shown), ("message", empty)] {
+        let key = name(rt, key)?;
+        properties::install_data(rt, storage, key, value, HIDDEN)?;
+    }
+    put(rt, type_namespace(aggregate), "prototype", prototype)?;
+    put(rt, globals, "AggregateError", class)?;
 
     coro::register_native_send(NativeSend {
         ty: &JS_PROMISE_TYPE,

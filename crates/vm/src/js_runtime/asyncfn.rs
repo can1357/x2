@@ -28,13 +28,14 @@ use objects::{
     call, container, descr, instance, mro, number, tuple, typeops,
 };
 
+use super::ops_helpers::{get_prop, js_truthy};
 use super::promise::{self, PromiseState};
 use super::{
-    JS_THROWN_VALUE_TYPE, arg, host, host_asyncio, is_js_instance, name, put, registered,
-    type_error, vm_of,
+    JS_THROWN_VALUE_TYPE, arg, call_this, host, host_asyncio, is_callable, is_js_instance, name,
+    put, registered, type_error, vm_of,
 };
 use crate::coro;
-use crate::generator::{self, AnyGen, GenKind, Sent};
+use crate::generator::{self, AnyGen, GenKind, GenState, Sent};
 use crate::registry::TypeKey;
 use crate::state::VmThread;
 use compiler::Intrinsic;
@@ -53,7 +54,7 @@ const AG: u32 = 0;
 const QUEUE: u32 = 1;
 /// The life-cycle state (`START` … `DONE`).
 const STATE: u32 = 2;
-/// The promise a completed generator's `return(v)` awaits (`AWAIT_RETURN`).
+/// The promise a `return(v)` awaits (`AWAIT_RETURN`, `AWAIT_YIELD_RETURN`).
 const AWAITING: u32 = 3;
 /// Number of `JsAsyncGenerator` fields.
 const AG_FIELDS: u16 = 4;
@@ -68,6 +69,9 @@ const EXEC: i64 = 2;
 const AWAIT_RETURN: i64 = 3;
 /// Completed.
 const DONE: i64 = 4;
+/// Suspended at a `yield` and awaiting the operand of a `return(v)` request before it
+/// returns from there (`AsyncGeneratorUnwrapYieldResumption`).
+const AWAIT_YIELD_RETURN: i64 = 5;
 
 /// Request kinds; [`PY_VIEW`] marks a request from the Python view.
 const NEXT: i64 = 0;
@@ -113,7 +117,7 @@ pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
             "AsyncFromSyncIterator",
             BuiltinType::Object,
             1,
-            ASYNC_FROM_SYNC_METHODS,
+            &[][..],
         ),
     ] {
         let base = vm.rt.ty(base);
@@ -345,6 +349,8 @@ const ITERABLE_COROUTINE: u32 = 0x100;
 /// 1. A promise: `Promise.resolve` (itself when `constructor === Promise`).
 /// 2. A Python awaitable:
 ///    - an asyncio future (native or future-like): settled from its outcome;
+///    - any other awaitable is adopted once: its promise is remembered while it lives
+///      (`host::adopted`), so `c.then(a); c.then(b); await c` runs a coroutine `c` once;
 ///    - with an asyncio loop in play: scheduled as a real `Task` on it, then as a future;
 ///    - otherwise driven by the JS driver, run synchronously to its first suspension (like
 ///      Python's `await`).
@@ -354,8 +360,8 @@ const ITERABLE_COROUTINE: u32 = 0x100;
 /// A Python awaitable that cannot be awaited (a reused coroutine) raises synchronously.
 pub(crate) fn to_promise(vm: &mut VmThread, value: Value) -> PyResult<Value> {
     if !is_python_awaitable(vm, value) {
-        // `AITER_NEXT` hands `for await` the await *iterator* of an `__anext__` result;
-        // a registered native one (asyncio's `FutureIter`) is driven like an awaitable.
+        // A bare await *iterator* (an `__anext__` or `__await__` result) that is a registered
+        // native one (asyncio's `FutureIter`) is driven like an awaitable.
         if !promise::is_promise(&vm.rt, value) && coro::native_send(vm, value).is_some() {
             return drive_iterator(vm, value);
         }
@@ -363,6 +369,9 @@ pub(crate) fn to_promise(vm: &mut VmThread, value: Value) -> PyResult<Value> {
     }
     if coro::is_native_awaitable(vm, value) || is_future_like(vm, value)? {
         return future_promise(vm, value);
+    }
+    if let Some(adopted) = host::adopted(vm, value) {
+        return Ok(adopted);
     }
     if let Some(event_loop) = host_asyncio::loop_for_python_awaitables(vm)? {
         let coroutine = AnyGen::downcast(value).is_some_and(|g| g.kind() == GenKind::Coroutine);
@@ -377,10 +386,16 @@ pub(crate) fn to_promise(vm: &mut VmThread, value: Value) -> PyResult<Value> {
             let kwnames = tuple::from_slice(&mut vm.rt, &[keyword])?;
             call::call(&mut vm.rt, ensure, &[value, event_loop], kwnames)?
         };
-        return future_promise(vm, task);
+        let adopted = future_promise(vm, task)?;
+        host::remember_adoption(vm, value, adopted)?;
+        return Ok(adopted);
     }
     let iterator = coro::await_iterator(vm, value)?;
-    drive_iterator(vm, iterator)
+    let driver = promise::new_promise(vm)?;
+    promise::set_driven(&vm.rt, driver, iterator);
+    host::remember_adoption(vm, value, driver)?;
+    step(vm, driver, StepInput::Send(Value::NONE))?;
+    Ok(driver)
 }
 
 /// A promise driving the await iterator `iterator`, run at once to its first suspension.
@@ -462,19 +477,35 @@ fn js_await(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(target)
 }
 
-/// `for await (… of x)`: the iterator `AITER_NEXT` steps. A JS async generator is its own;
-/// a Python async iterable gives its validated `__aiter__()`; any other iterable is adapted
-/// so each item is awaited.
+/// `GetIterator(x, async)` of `for await (… of x)` and `yield*`: the iterator their steps
+/// ([`async_next`]) drive. A JS async generator is its own; a Python async iterable gives its
+/// validated `__aiter__()`; an object's `[Symbol.asyncIterator]()` result is used as is; any
+/// other iterable is wrapped in a `JsAsyncFromSyncIterator` (`CreateAsyncFromSyncIterator`).
 fn js_get_async_iterator(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let vm = vm_of(rt);
     if is_js_instance(&vm.rt, value, &JS_ASYNC_GENERATOR_TYPE) {
         return Ok(value);
     }
+    if value.is_none() || value.is_undefined() {
+        return Err(type_error(&mut vm.rt, "value is not async iterable"));
+    }
     if value.is_heap() && vm.rt.type_of(value).slot(Slot::AIter).is_some() {
         return coro::aiter(vm, value);
     }
-    if value.is_none() || value.is_undefined() {
-        return Err(type_error(&mut vm.rt, "value is not async iterable"));
+    let key = super::symbols::iterator(&vm.rt, true);
+    let method = get_prop(&mut vm.rt, value, key)?;
+    if !method.is_undefined() && !method.is_none() {
+        if !is_callable(&vm.rt, method) {
+            return Err(type_error(&mut vm.rt, "Symbol.asyncIterator is not a function"));
+        }
+        let iterator = call_this(&mut vm.rt, method, value, &[])?;
+        if !super::is_js_object(iterator) {
+            return Err(type_error(
+                &mut vm.rt,
+                "Result of the Symbol.asyncIterator method is not an object",
+            ));
+        }
+        return Ok(iterator);
     }
     let iterator = super::iterators::get_iter(&mut vm.rt, value)?;
     let ty = registered(&mut vm.rt, &JS_ASYNC_FROM_SYNC_TYPE)?;
@@ -489,33 +520,368 @@ pub(super) fn from_sync_iterator(rt: &Rt, value: Value) -> Option<Value> {
         .then(|| instance::field(rt, value, SYNC_ITER))
 }
 
-static ASYNC_FROM_SYNC_METHODS: &[MethodDef] = &[
-    MethodDef::method("__aiter__", NativeFn::NoArgs(identity)),
-    MethodDef::method("__anext__", NativeFn::NoArgs(from_sync_anext)),
-];
-
 fn identity(_: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
 }
 
-/// The adapter's step: the promise of the next item (awaited, as the spec's
-/// CreateAsyncFromSyncIterator does); exhaustion raises `StopAsyncIteration` at once.
-fn from_sync_anext(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let iterator = instance::field(rt, this, SYNC_ITER);
-    match container::next(rt, iterator)? {
-        Some(item) => to_promise(vm_of(rt), item),
-        None => Err(rt.raise(Exc::StopAsyncIteration, objects::ErrArg::Empty)),
+// ---------------------------------------------------------------------------------------
+// The async iteration steps of `for await` and `yield*` (`JsControl`).
+// ---------------------------------------------------------------------------------------
+
+/// `JsControl(AsyncNext, iterator[, received])`: `iterator.next()` (`next(received)` in a
+/// `yield*`), the value the caller awaits. A JS async generator and the sync-iterator adapter
+/// are stepped natively; a Python async iterator's `__anext__()` becomes a promise of
+/// `{ value, done }` whose `StopAsyncIteration` is the end.
+///
+/// # Errors
+/// A `next` that is not callable (`TypeError`) and what the step throws.
+pub(super) fn async_next(
+    vm: &mut VmThread,
+    iterator: Value,
+    received: Option<Value>,
+) -> PyResult<Value> {
+    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
+        return enqueue(&mut vm.rt, iterator, NEXT, received.unwrap_or(Value::UNDEFINED));
+    }
+    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_FROM_SYNC_TYPE) {
+        return from_sync_next(vm, iterator, received);
+    }
+    if python_async_iterator(&vm.rt, iterator) {
+        let step = call_named(&mut vm.rt, iterator, "__anext__", &[])?;
+        let awaited = to_promise(vm, step)?;
+        return then_native(vm, awaited, &PYTHON_ITEM, Some(&PYTHON_END), Value::NONE);
+    }
+    let key = name(&mut vm.rt, "next")?;
+    let method = get_prop(&mut vm.rt, iterator, key)?;
+    if !is_callable(&vm.rt, method) {
+        return Err(type_error(&mut vm.rt, "iterator.next is not a function"));
+    }
+    call_this(&mut vm.rt, method, iterator, received.as_slice())
+}
+
+/// `JsControl(AsyncDone, result)`: `IteratorComplete` of an awaited `next()` result, which
+/// must be an object.
+///
+/// # Errors
+/// A result that is not an object (`TypeError`) and what reading `done` throws.
+pub(super) fn async_done(rt: &mut Rt, result: Value) -> PyResult<Value> {
+    check_result(rt, result)?;
+    let key = name(rt, "done")?;
+    Ok(Value::from_bool(js_truthy(get_prop(rt, result, key)?)))
+}
+
+/// `JsControl(AsyncAbrupt, iterator, exception)`: what a `yield*` does with the exception
+/// its `yield` received. A return signal (`return(v)` on the outer generator) calls the inner
+/// iterator's `return(v)`, anything else its `throw(e)`; the caller awaits the result. With no
+/// such method a return signal propagates as is, and a throw closes the inner iterator and
+/// raises a `TypeError`. Uncatchable host exceptions propagate, and a Python async iterator
+/// gets no forwarding.
+///
+/// # Errors
+/// As above, plus what the forwarded call throws.
+pub(super) fn async_abrupt(vm: &mut VmThread, iterator: Value, exception: Value) -> PyResult<Value> {
+    let returning = is_async_return(&vm.rt, exception);
+    if !returning && is_uncatchable(&vm.rt, exception) {
+        return Err(vm.raise_propagating(exception));
+    }
+    let value = if returning {
+        signal_value(&vm.rt, exception)
+    } else {
+        unwrap_reason(&mut vm.rt, exception)?
+    };
+    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
+        let kind = if returning { RETURN } else { THROW };
+        return enqueue(&mut vm.rt, iterator, kind, value);
+    }
+    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_FROM_SYNC_TYPE) {
+        return if returning {
+            from_sync_return(vm, iterator, value)
+        } else {
+            from_sync_throw(vm, iterator, value)
+        };
+    }
+    if python_async_iterator(&vm.rt, iterator) {
+        return Err(vm.raise_propagating(exception));
+    }
+    let key = name(&mut vm.rt, if returning { "return" } else { "throw" })?;
+    let method = get_prop(&mut vm.rt, iterator, key)?;
+    if method.is_undefined() || method.is_none() {
+        if returning {
+            return Err(vm.raise_propagating(exception));
+        }
+        super::iterators::close_sync(vm, iterator, false)?;
+        return Err(type_error(&mut vm.rt, "The iterator does not provide a 'throw' method"));
+    }
+    if !is_callable(&vm.rt, method) {
+        let shown = if returning { "iterator.return" } else { "iterator.throw" };
+        return Err(type_error(&mut vm.rt, format_args!("{shown} is not a function")));
+    }
+    call_this(&mut vm.rt, method, iterator, &[value])
+}
+
+/// Whether `exception` is a `JsReturnSignal` (an async generator's `return(v)`).
+pub(super) fn is_async_return(rt: &Rt, exception: Value) -> bool {
+    is_js_instance(rt, exception, &JS_RETURN_SIGNAL_TYPE)
+}
+
+/// Raises the `JsReturnSignal` carrying `value`: the async generator unwinds through its
+/// `finally` blocks and completes with `value` (`JsControl(AsyncReturn, value)`).
+pub(super) fn raise_return(rt: &mut Rt, value: Value) -> Raised {
+    match return_signal(rt, value) {
+        Ok(signal) => rt.raise_value(signal),
+        Err(raised) => raised,
     }
 }
 
-/// `import(specifier)`: a promise of the module; a load error rejects it (never a
-/// synchronous throw).
+/// Requires an iterator result to be an object (`TypeError` otherwise).
+fn check_result(rt: &mut Rt, result: Value) -> PyResult<()> {
+    if super::is_js_object(result) {
+        return Ok(());
+    }
+    let shown = super::ops_helpers::to_text(rt, result).unwrap_or_default();
+    Err(type_error(rt, format_args!("Iterator result {shown} is not an object")))
+}
+
+/// `(value, done)` of a sync iterator result object.
+fn result_parts(rt: &mut Rt, result: Value) -> PyResult<(Value, bool)> {
+    check_result(rt, result)?;
+    let key = name(rt, "done")?;
+    let done = js_truthy(get_prop(rt, result, key)?);
+    let key = name(rt, "value")?;
+    Ok((get_prop(rt, result, key)?, done))
+}
+
+/// Whether `value` is a Python async iterator (a native `__anext__`, never a JS object).
+fn python_async_iterator(rt: &Rt, value: Value) -> bool {
+    value.is_heap()
+        && Gc::<Dict>::downcast(value).is_none()
+        && rt
+            .type_of(value)
+            .slot(Slot::ANext)
+            .is_some_and(|method| !method.is_none())
+}
+
+/// `awaited.then(on_fulfilled, on_rejected)` through the original `Promise.prototype.then`,
+/// the handlers being native functions bound to `bound`; a missing `on_rejected` passes a
+/// rejection through.
+fn then_native(
+    vm: &mut VmThread,
+    awaited: Value,
+    on_fulfilled: &'static MethodDef,
+    on_rejected: Option<&'static MethodDef>,
+    bound: Value,
+) -> PyResult<Value> {
+    let on_fulfilled = descr::new_native_function(&mut vm.rt, on_fulfilled, bound)?;
+    let on_rejected = match on_rejected {
+        Some(def) => descr::new_native_function(&mut vm.rt, def, bound)?,
+        None => Value::UNDEFINED,
+    };
+    let then = vm.state(&super::resource::NATIVE_THEN_KEY);
+    call::call(&mut vm.rt, then, &[awaited, on_fulfilled, on_rejected], Value::NONE)
+}
+
+/// A promise rejected with the pending exception's JS reason.
+fn rejected_with(vm: &mut VmThread, raised: Raised) -> PyResult<Value> {
+    let reason = caught_reason(vm, raised)?;
+    let target = promise::new_promise(vm)?;
+    promise::reject(vm, target, reason)?;
+    Ok(target)
+}
+
+static PYTHON_ITEM: MethodDef = MethodDef::method("item", NativeFn::OneArg(python_item));
+static PYTHON_END: MethodDef = MethodDef::method("end", NativeFn::OneArg(python_end));
+
+/// A Python async iterator's item as `{ value, done: false }`.
+fn python_item(rt: &mut Rt, _: Value, item: Value) -> PyResult<Value> {
+    iter_result(rt, item, false)
+}
+
+/// A Python async iterator's `StopAsyncIteration` as `{ value: undefined, done: true }`; any
+/// other reason propagates.
+fn python_end(rt: &mut Rt, _: Value, reason: Value) -> PyResult<Value> {
+    let end = rt.ty(BuiltinType::StopAsyncIteration);
+    if reason.is_heap() && mro::is_subtype(rt.type_of(reason), end) {
+        return iter_result(rt, Value::UNDEFINED, true);
+    }
+    let exception = super::wrap_thrown_value(rt, reason)?;
+    Err(rt.raise_value(exception))
+}
+
+// ---------------------------------------------------------------------------------------
+// `%AsyncFromSyncIteratorPrototype%`.
+// ---------------------------------------------------------------------------------------
+
+/// `next(received?)` of the adapter over a sync iterator.
+fn from_sync_next(vm: &mut VmThread, adapter: Value, received: Option<Value>) -> PyResult<Value> {
+    let iterator = instance::field(&vm.rt, adapter, SYNC_ITER);
+    match sync_next(vm, iterator, received) {
+        Ok((value, done)) => continuation(vm, iterator, value, done, true),
+        Err(raised) => rejected_with(vm, raised),
+    }
+}
+
+/// `return(value)` of the adapter: the sync iterator's `return(value)`, else
+/// `{ value, done: true }`.
+fn from_sync_return(vm: &mut VmThread, adapter: Value, value: Value) -> PyResult<Value> {
+    let iterator = instance::field(&vm.rt, adapter, SYNC_ITER);
+    match sync_call(vm, iterator, "return", value) {
+        Ok(Some((value, done))) => continuation(vm, iterator, value, done, false),
+        Ok(None) => {
+            let result = iter_result(&mut vm.rt, value, true)?;
+            promise::resolved(vm, result)
+        }
+        Err(raised) => rejected_with(vm, raised),
+    }
+}
+
+/// `throw(value)` of the adapter: the sync iterator's `throw(value)`; without one the sync
+/// iterator is closed and the promise rejects with a `TypeError`.
+fn from_sync_throw(vm: &mut VmThread, adapter: Value, value: Value) -> PyResult<Value> {
+    let iterator = instance::field(&vm.rt, adapter, SYNC_ITER);
+    match sync_call(vm, iterator, "throw", value) {
+        Ok(Some((value, done))) => continuation(vm, iterator, value, done, true),
+        Ok(None) => {
+            let raised = match super::iterators::close_sync(vm, iterator, false) {
+                Ok(()) => type_error(&mut vm.rt, "The iterator does not provide a 'throw' method"),
+                Err(raised) => raised,
+            };
+            rejected_with(vm, raised)
+        }
+        Err(raised) => rejected_with(vm, raised),
+    }
+}
+
+/// One step of an adapter's sync iterator (from `iterators::get_iter`): `(value, done)`. A
+/// sync generator is sent `received` (`undefined` without one; nothing when fresh), an
+/// iterator record's `next` gets it as its argument, a native Python iterator ignores it.
+fn sync_next(vm: &mut VmThread, iterator: Value, received: Option<Value>) -> PyResult<(Value, bool)> {
+    if let Some(object) = AnyGen::downcast(iterator).filter(|g| g.kind() == GenKind::Generator) {
+        let sent = if object.state() == GenState::Created {
+            Value::NONE
+        } else {
+            received.unwrap_or(Value::UNDEFINED)
+        };
+        return Ok(match generator::send(vm, object, sent)? {
+            Sent::Yielded(item) => (item, false),
+            Sent::Returned(value) if value.is_none() && object.state() == GenState::Finished => {
+                (Value::UNDEFINED, true)
+            }
+            Sent::Returned(value) => (value, true),
+        });
+    }
+    if let Some((target, next)) = super::iterators::record_parts(&vm.rt, iterator) {
+        let step = if is_callable(&vm.rt, next) {
+            call_this(&mut vm.rt, next, target, received.as_slice())
+                .and_then(|result| result_parts(&mut vm.rt, result))
+        } else {
+            Err(type_error(&mut vm.rt, "iterator.next is not a function"))
+        };
+        if !matches!(step, Ok((_, false))) {
+            super::iterators::finish_record(&vm.rt, iterator);
+        }
+        return step;
+    }
+    Ok(match container::next(&mut vm.rt, iterator)? {
+        Some(item) => (item, false),
+        None => (Value::UNDEFINED, true),
+    })
+}
+
+/// `method(value)` (`"return"` or `"throw"`) of an adapter's sync iterator as `(value,
+/// done)`; `None` when it has no such method (a native Python iterator never has one).
+fn sync_call(
+    vm: &mut VmThread,
+    iterator: Value,
+    method: &'static str,
+    value: Value,
+) -> PyResult<Option<(Value, bool)>> {
+    let target = if AnyGen::downcast(iterator).is_some_and(|g| g.kind() == GenKind::Generator) {
+        iterator
+    } else if let Some((target, _)) = super::iterators::record_parts(&vm.rt, iterator) {
+        target
+    } else {
+        return Ok(None);
+    };
+    let key = name(&mut vm.rt, method)?;
+    let function = get_prop(&mut vm.rt, target, key)?;
+    if function.is_undefined() || function.is_none() {
+        return Ok(None);
+    }
+    if !is_callable(&vm.rt, function) {
+        return Err(type_error(&mut vm.rt, format_args!("iterator.{method} is not a function")));
+    }
+    let result = call_this(&mut vm.rt, function, target, &[value])?;
+    let (value, done) = result_parts(&mut vm.rt, result)?;
+    if done && method == "return" {
+        super::iterators::finish_record(&vm.rt, iterator);
+    }
+    Ok(Some((value, done)))
+}
+
+/// `AsyncFromSyncIteratorContinuation`: a promise of `{ value: await value, done }`, settled
+/// one job after `value`'s promise. When `close_on_rejection` and not `done`, a rejection of
+/// `value` closes the sync iterator before it propagates.
+fn continuation(
+    vm: &mut VmThread,
+    iterator: Value,
+    value: Value,
+    done: bool,
+    close_on_rejection: bool,
+) -> PyResult<Value> {
+    let closes = close_on_rejection && !done;
+    let wrapper = match to_promise(vm, value) {
+        Ok(wrapper) => wrapper,
+        Err(raised) => {
+            let reason = caught_reason(vm, raised)?;
+            if closes {
+                super::iterators::close_sync(vm, iterator, true)?;
+            }
+            let target = promise::new_promise(vm)?;
+            promise::reject(vm, target, reason)?;
+            return Ok(target);
+        }
+    };
+    let on_fulfilled = if done { &UNWRAP_DONE } else { &UNWRAP };
+    let on_rejected = closes.then_some(&CLOSE_ON_REJECTION);
+    then_native(vm, wrapper, on_fulfilled, on_rejected, iterator)
+}
+
+static UNWRAP: MethodDef = MethodDef::method("unwrap", NativeFn::OneArg(unwrap));
+static UNWRAP_DONE: MethodDef = MethodDef::method("unwrap", NativeFn::OneArg(unwrap_done));
+static CLOSE_ON_REJECTION: MethodDef =
+    MethodDef::method("closeIterator", NativeFn::OneArg(close_on_rejection));
+
+/// `{ value, done: false }` of an awaited item.
+fn unwrap(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    iter_result(rt, value, false)
+}
+
+/// `{ value, done: true }` of an awaited completion value.
+fn unwrap_done(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    iter_result(rt, value, true)
+}
+
+/// A rejected item: closes the sync iterator (bound), then rethrows `reason`.
+fn close_on_rejection(rt: &mut Rt, iterator: Value, reason: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    super::iterators::close_sync(vm, iterator, true)?;
+    let exception = super::wrap_thrown_value(&mut vm.rt, reason)?;
+    Err(vm.rt.raise_value(exception))
+}
+
+/// `import(specifier)`: a promise of the module, resolved once the module's top-level await
+/// (if any) fulfilled, which the load does not wait for; a load error or a failed top-level
+/// await rejects it (never a synchronous throw).
 fn js_import_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let target = promise::new_promise(vm)?;
     let specifier = [args[0], arg(args, 1)];
-    match super::js_import(&mut vm.rt, Value::NONE, &specifier) {
-        Ok(module) => promise::resolve(vm, target, module)?,
+    let loaded = host::load_deferring_evaluation(vm, |vm| {
+        super::js_import(&mut vm.rt, Value::NONE, &specifier)
+    });
+    match loaded {
+        Ok((module, Some(evaluation))) => promise::settle_import(vm, evaluation, target, module)?,
+        Ok((module, None)) => promise::resolve(vm, target, module)?,
         Err(raised) => {
             let reason = caught_reason(vm, raised)?;
             promise::reject(vm, target, reason)?;
@@ -585,7 +951,7 @@ fn enqueue(rt: &mut Rt, this: Value, kind: i64, value: Value) -> PyResult<Value>
     let queue = queue_of(&vm.rt, this);
     let kind_value = Value::int(kind).expect("small request kind");
     list::extend_from_slice(&mut vm.rt, queue, &[kind_value, value, target])?;
-    if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN) {
+    if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN | AWAIT_YIELD_RETURN) {
         drain(vm, this)?;
     }
     Ok(target)
@@ -667,6 +1033,25 @@ fn drain(vm: &mut VmThread, this: Value) -> PyResult<()> {
         if current != START && current != YIELDED {
             return Ok(());
         }
+        if current == YIELDED && kind & !PY_VIEW == RETURN {
+            // The operand is awaited at the `yield`; a failed await throws there instead.
+            match to_promise(vm, value) {
+                Ok(awaited) => {
+                    set_state(&vm.rt, this, AWAIT_YIELD_RETURN);
+                    instance::set_field(&vm.rt, this, AWAITING, awaited);
+                    return promise::resume_after(vm, awaited, this);
+                }
+                Err(raised) => {
+                    let reason = caught_reason(vm, raised)?;
+                    let exception = super::wrap_thrown_value(&mut vm.rt, reason)?;
+                    set_state(&vm.rt, this, EXEC);
+                    if !resume(vm, this, StepInput::Throw(exception))? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+        }
         let input = match kind & !PY_VIEW {
             NEXT if current == START => StepInput::Send(Value::NONE),
             NEXT => StepInput::Send(value),
@@ -708,6 +1093,21 @@ fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyR
                 }
             }
             drain(vm, this)
+        }
+        AWAIT_YIELD_RETURN => {
+            let awaited = instance::field(&vm.rt, this, AWAITING);
+            let settled = promise::result(&vm.rt, awaited);
+            let outcome = match promise::state(&vm.rt, awaited) {
+                PromiseState::Pending => return promise::resume_after(vm, awaited, this),
+                PromiseState::Fulfilled => return_signal(&mut vm.rt, settled)?,
+                PromiseState::Rejected => super::wrap_thrown_value(&mut vm.rt, settled)?,
+            };
+            instance::set_field(&vm.rt, this, AWAITING, Value::UNBOUND);
+            set_state(&vm.rt, this, EXEC);
+            if resume(vm, this, StepInput::Throw(outcome))? {
+                drain(vm, this)?;
+            }
+            Ok(())
         }
         _ => Ok(()),
     }

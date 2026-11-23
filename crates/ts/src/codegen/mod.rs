@@ -24,6 +24,7 @@
 //! created in different iterations of a loop body see different bindings.
 
 mod class;
+pub(crate) mod dynamic;
 mod expr;
 mod stmt;
 
@@ -39,22 +40,48 @@ use crate::ast::{ClassMember, Expr, Param, Program, Span, Stmt};
 use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ImportValue, ScopeTable};
 use crate::{CompileError, Mode};
 
-/// Compiles `program`, read from `filename`, to its module code unit.
+/// Compiles `program`, parsed from `source` read from `filename`, to its module code unit.
 pub fn compile_program(
     program: &Program,
+    source: &str,
     filename: &str,
     mode: Mode,
 ) -> Result<CodeUnit, CompileError> {
     let table = scope::analyze(program, mode)?;
+    compile_analyzed(program, &table, source, filename, false)
+}
+
+/// Compiles `program`, analyzed into `table` and read from `filename`, to its module code
+/// unit.
+///
+/// A `commonjs` module's unit has `CodeFlags::JS_COMMONJS` and starts by binding Node's
+/// module wrapper names (`exports`, `require`, `module`, `__filename`, `__dirname`) and its
+/// top-level `this` in its globals: it calls `Intrinsic::JsImport` with the specifier
+/// `"internal:commonjs"`, and its lexical top-level `this` reads the global named `this`
+/// that call bound.
+pub fn compile_analyzed(
+    program: &Program,
+    table: &ScopeTable,
+    source: &str,
+    filename: &str,
+    commonjs: bool,
+) -> Result<CodeUnit, CompileError> {
     let mut cx = Cx {
-        t: &table,
+        t: table,
+        source,
         filename,
+        commonjs,
         units: Vec::new(),
         scratch: ScratchStack::default(),
         error: None,
         classes: Vec::new(),
     };
-    let unit = cx.compile_unit(scope::MODULE, "<module>", Body::Module(&program.body), 1);
+    let unit = cx.compile_unit(
+        scope::MODULE,
+        "<module>",
+        Body::Module(&program.body),
+        Span::new(0, 0, 1, 1),
+    );
     match cx.error {
         Some(error) => Err(error),
         None => Ok(unit),
@@ -228,8 +255,12 @@ pub(crate) struct Unit<'a> {
 pub(crate) struct Cx<'a> {
     /// The scope analysis.
     pub t: &'a ScopeTable,
+    /// The source text the program was parsed from (function source for `toString`).
+    pub source: &'a str,
     /// `co_filename`.
     pub filename: &'a str,
+    /// Whether the module is a CommonJS module ([`compile_analyzed`]).
+    pub commonjs: bool,
     /// The units being built, innermost last.
     pub units: Vec<Unit<'a>>,
     /// Emitter buffers of finished units.
@@ -266,6 +297,27 @@ pub(crate) fn number_constant(value: f64) -> Constant {
     } else {
         Constant::float(value)
     }
+}
+
+/// The `length` of a function with `body`: its parameters before the first one with a
+/// default or the rest parameter.
+fn js_length(body: Body<'_>) -> u32 {
+    let params = match body {
+        Body::Function { params, .. } | Body::Arrow { params, .. } => params,
+        Body::Ctor {
+            explicit: Some((params, _)),
+            ..
+        } => params,
+        Body::Ctor { explicit: None, .. }
+        | Body::Module(_)
+        | Body::ClassBody(_)
+        | Body::StaticInit(_)
+        | Body::Namespace(_) => return 0,
+    };
+    params
+        .iter()
+        .take_while(|param| !param.is_rest && param.default.is_none())
+        .count() as u32
 }
 
 /// `Number::toString()` of a finite or special `f64`, as a property key.
@@ -701,6 +753,9 @@ impl<'a> Cx<'a> {
             FuncKind::ClassBody => return flags,
             FuncKind::Module => {
                 flags |= CodeFlags::OPTIMIZED;
+                if self.commonjs {
+                    flags |= CodeFlags::JS_COMMONJS;
+                }
                 if scope.is_async {
                     flags |= CodeFlags::COROUTINE;
                 }
@@ -753,8 +808,8 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Compiles scope `func` with `body` to a code unit named `name`, starting at
-    /// `first_line`.
+    /// Compiles scope `func` with `body` to a code unit named `name`, starting at the line
+    /// of `span`. A function's `span` is its source text (a constructor's that of its class).
     #[allow(
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
@@ -764,8 +819,9 @@ impl<'a> Cx<'a> {
         func: FuncId,
         name: &str,
         body: Body<'a>,
-        first_line: u32,
+        span: Span,
     ) -> CodeUnit {
+        let first_line = span.line;
         let t = self.t;
         let scope = &t.funcs[func];
         let flags = self.unit_flags(func);
@@ -848,10 +904,28 @@ impl<'a> Cx<'a> {
             framesize: unit.regs.framesize(),
             slot_names,
             docstring: None,
+            js_length: js_length(body),
+            js_source: self.js_source(body, span),
         };
         let (code, scratch) = emit.finish(meta);
         self.scratch.put(scratch);
         code
+    }
+
+    /// The source text `Function.prototype.toString` shows for a unit with `body` and
+    /// `span`: a function's or arrow's own text as parsed, a constructor's class text;
+    /// `None` for module, class body, static initializer and namespace code.
+    fn js_source(&self, body: Body<'a>, span: Span) -> Option<Box<str>> {
+        let span = match body {
+            Body::Function { .. } | Body::Arrow { .. } => span,
+            Body::Ctor { class, .. } => class.span,
+            Body::Module(_) | Body::ClassBody(_) | Body::StaticInit(_) | Body::Namespace(_) => {
+                return None;
+            }
+        };
+        self.source
+            .get(span.start as usize..span.end as usize)
+            .map(Into::into)
     }
 
     /// `ENTER`, the function-scope cells, `RESUME`.
@@ -889,6 +963,11 @@ impl<'a> Cx<'a> {
         match body {
             Body::Module(stmts) => {
                 self.function_entry(func, &[]);
+                if self.commonjs {
+                    let bound = self.alloc();
+                    self.import_module("internal:commonjs", bound);
+                    self.free_reg(bound);
+                }
                 self.module_imports(stmts);
                 self.hoist_functions(stmts);
                 self.stmts(stmts);

@@ -386,6 +386,20 @@ fn record_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     step
 }
 
+/// The iterator object and `next` method of an iterator record from [`get_iter`] that is not
+/// done yet; `None` for a finished record or any other iterator.
+pub(super) fn record_parts(rt: &Rt, value: Value) -> Option<(Value, Value)> {
+    (is_js_instance(rt, value, &JS_ITERATOR_RECORD_TYPE)
+        && instance::field(rt, value, DONE) != Value::TRUE)
+        .then(|| (instance::field(rt, value, ITERATOR), instance::field(rt, value, NEXT)))
+}
+
+/// Marks an iterator record finished (exhausted, failed or closed): closing it no longer
+/// calls `return()`.
+pub(super) fn finish_record(rt: &Rt, record: Value) {
+    instance::set_field(rt, record, DONE, Value::TRUE);
+}
+
 /// One `next()` call and the checks of its result.
 fn advance(rt: &mut Rt, iterator: Value, next: Value) -> PyResult<Option<Value>> {
     if !is_callable(rt, next) {
@@ -425,9 +439,18 @@ fn js_close_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if args[2] == Value::TRUE {
         return close_async(vm, iterator, pending);
     }
-    let outcome = close_now(vm, iterator, !pending);
-    absorb(vm, outcome, pending)?;
+    close_sync(vm, iterator, pending)?;
     Ok(Value::UNDEFINED)
+}
+
+/// `IteratorClose` of an iterator from [`get_iter`], as `JsCloseIterator(iterator, pending,
+/// false)`: under a `pending` throw the close errors are dropped unless uncatchable.
+///
+/// # Errors
+/// The close's errors (only uncatchable ones under a pending throw).
+pub(super) fn close_sync(vm: &mut VmThread, iterator: Value, pending: bool) -> PyResult<()> {
+    let outcome = close_now(vm, iterator, !pending);
+    absorb(vm, outcome, pending)
 }
 
 /// A close outcome under a pending throw: its error is dropped unless uncatchable

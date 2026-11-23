@@ -6,6 +6,8 @@
 //! the execution copy's (possibly quickened) opcode and its site's quickening state.
 //! Everything is built as Rust text first, so the only values held across allocations are
 //! the ones kept in rooted scratch slots. [`dis_view`] serves the stdlib `dis` module.
+//! `run_js_main` runs a JS main as `x2 FILE` does, for tools (the micro benchmark worker)
+//! that time compilation and execution separately.
 
 pub(crate) mod dis_view;
 
@@ -717,6 +719,33 @@ fn keep_compiled_sources(rt: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// `_x2.run_js_main(code, globals)`: runs a `JavaScript`/`TypeScript` main compiled by
+/// `TsFileLoader.get_code` in the dict `globals` as `x2 FILE` does, event loop included
+/// ([`vm::js_runtime::run_main`]); a nonzero exit code raises `SystemExit`.
+fn run_js_main(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (code, globals) = (args[0], args[1]);
+    let code = Gc::<Code>::downcast(code)
+        .filter(|code| code.has_flags(CodeFlags::JS))
+        .ok_or_else(|| {
+            let name = rt.type_name(code);
+            rt.raise(
+                Exc::TypeError,
+                format!("run_js_main() expected JavaScript code, not '{name}'"),
+            )
+        })?;
+    let globals = Gc::<dict::Dict>::downcast(globals).ok_or_else(|| {
+        let name = rt.type_name(globals);
+        rt.raise(
+            Exc::TypeError,
+            format!("run_js_main() globals must be a dict, not '{name}'"),
+        )
+    })?;
+    // SAFETY: native functions receive the runtime of the running interpreter.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm::js_runtime::run_main(vm, globals, code)?;
+    Ok(Value::NONE)
+}
+
 /// `_x2.code_cache_stats()`: this interpreter's code-cache counters (ADR 0033): modules
 /// loaded from the cache, compiled because no valid entry existed, and entries written.
 fn code_cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -790,6 +819,17 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("keep_compiled_sources", NativeFn::NoArgs(keep_compiled_sources)).with_doc(
         "keep_compiled_sources($module, /)\n--\n\nFrom now on, keep the string or AST input of compile(), exec() and eval(), so\ncpython_code() can make CPython bytecode twins of the functions they define.",
+    ),
+    MethodDef::method(
+        "run_js_main",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: run_js_main,
+        },
+    )
+    .with_doc(
+        "run_js_main($module, code, globals, /)\n--\n\nRun a JavaScript or TypeScript main compiled by TsFileLoader.get_code in the\ndict globals as `x2 FILE` does: the body, then the event loop until idle. A\nnonzero exit code (an uncaught error, an unhandled rejection) raises SystemExit.",
     ),
     MethodDef::method("code_cache_stats", NativeFn::NoArgs(code_cache_stats)).with_doc(
         "code_cache_stats($module, /)\n--\n\nReturn {'hits', 'misses', 'writes'}: modules loaded from x2's code cache,\ncompiled because no valid entry existed, and entries written.",

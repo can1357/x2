@@ -7,31 +7,42 @@
 //! `RegExp`) are registered under [`TypeKey`]s. No Python builtin type or the Python
 //! `builtins` module gains a single attribute.
 //!
-//! [`ensure_installed`] builds all of it lazily, on the first TS/JS script or import.
+//! [`ensure_installed`] builds all of it lazily, on the first TS/JS script or import, then
+//! runs the self-hosted `internal:bootstrap/node`, which adds Node's `process`, `Buffer` and
+//! `global`. CommonJS files bind `require` and the other wrapper names themselves
+//! (`commonjs`).
 
 mod class_prototype;
 mod arguments;
+mod array_props;
 pub(crate) mod asyncfn;
 mod bigint;
 pub mod buffers;
 mod collections;
+pub(crate) mod commonjs;
 mod control;
 mod date;
+mod dynamic_source;
 mod globals;
 mod host;
 mod host_asyncio;
 pub(crate) mod iterators;
 mod json;
 mod object_literal;
+pub(crate) mod lazy_globals;
 mod library;
 mod ops_helpers;
+mod private;
 mod promise;
 mod properties;
 mod protos;
 mod trace_leaf;
 pub mod typed_array;
 mod resource;
+mod structured_clone;
 mod symbols;
+mod uri;
+mod weak_collections;
 mod web;
 
 use std::path::{Path, PathBuf};
@@ -51,7 +62,7 @@ use objects::{
 };
 
 pub(crate) use arguments::original_arguments;
-pub(crate) use host::{on_thread_exit, run_ts_main};
+pub(crate) use host::on_thread_exit;
 pub use ops_helpers::{
     canonical_index, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
@@ -98,6 +109,10 @@ pub static JS_RANGE_ERROR_TYPE: TypeKey = TypeKey::new("RangeError");
 pub static JS_REFERENCE_ERROR_TYPE: TypeKey = TypeKey::new("ReferenceError");
 /// JS `SyntaxError`.
 pub static JS_SYNTAX_ERROR_TYPE: TypeKey = TypeKey::new("js.SyntaxError");
+/// Registry identity of the JavaScript `URIError`.
+pub static JS_URI_ERROR_TYPE: TypeKey = TypeKey::new("js.URIError");
+/// Registry identity of the JavaScript `EvalError`.
+pub static JS_EVAL_ERROR_TYPE: TypeKey = TypeKey::new("js.EvalError");
 /// Exact JavaScript `BigInt`, guarded separately from ordinary heap objects by the JIT.
 pub static JS_BIGINT_TYPE: TypeKey = TypeKey::new("js.BigInt");
 /// Exact JavaScript `Symbol`, guarded separately from ordinary heap objects by the JIT.
@@ -147,15 +162,20 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     bigint::install(&mut vm.rt, globals)?;
     buffers::install(&mut vm.rt, globals)?;
     symbols::install(&mut vm.rt, globals)?;
+    weak_collections::install(&mut vm.rt, globals)?;
     control::install_iterator_methods(&mut vm.rt)?;
     collections::install_symbols(&mut vm.rt)?;
     date::install(&mut vm.rt, globals)?;
     web::install(&mut vm.rt, globals)?;
+    structured_clone::install(&mut vm.rt, globals)?;
     promise::install(vm, globals)?;
     resource::install(vm, globals)?;
     host::install_globals(vm, globals)?;
     asyncfn::install(vm)?;
     iterators::install(vm, globals)?;
+    dynamic_source::install(vm, globals)?;
+    private::install(&mut vm.rt)?;
+    uri::install(&mut vm.rt, globals)?;
     for (id, def) in [
         (Intrinsic::JsNew, &JS_NEW),
         (Intrinsic::JsConstructorResult, &JS_CONSTRUCTOR_RESULT),
@@ -170,12 +190,29 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
         (Intrinsic::JsObjectWithProto, &object_literal::WITH_PROTO),
         (Intrinsic::JsImport, &JS_IMPORT),
         (Intrinsic::JsControl, &control::CONTROL),
+        (Intrinsic::JsDirectEval, &dynamic_source::DIRECT_EVAL),
+        (Intrinsic::JsPrivate, &private::PRIVATE),
     ] {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);
     }
     vm.set_state(&JS_BUILTINS_KEY, builtins);
+    // Node's globals (`process`, `Buffer`, `global`) are self-hosted; their modules run with
+    // the globals above.
+    library::load(vm, "internal:bootstrap/node")?;
     Ok(())
+}
+
+/// Runs compiled `TypeScript`/`JavaScript` main `code` with `namespace` as its globals the
+/// way `x2 FILE` does: TypeScript-hosted, the event loop run until idle after the body, and
+/// a nonzero exit code (an uncaught error, an unhandled rejection) raised as `SystemExit`
+/// ([`host::run_ts_main`]). `_x2.run_js_main` exposes it to Python (the benchmark worker).
+///
+/// # Errors
+/// The body's exception, uncatchable exceptions and `SystemExit`.
+pub fn run_main(vm: &mut VmThread, namespace: Gc<Dict>, code: Gc<crate::code::Code>) -> PyResult<()> {
+    register_ts_loader(crate::import::load_ts_module);
+    host::run_ts_main(vm, |vm| crate::import::exec_ts_code(vm, namespace, code))
 }
 
 /// Drives an imported module's top-level await before returning its namespace to a sync caller.
@@ -517,6 +554,9 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
                 }
                 Ok(())
             })?;
+            if !enumerable_only {
+                lazy_globals::append_names(rt, obj, out)?;
+            }
         } else if let Some(items) = Gc::<List>::exact(obj).or_else(|| arguments::items(rt, obj)) {
             for index in 0..list::len(items) {
                 if list::has_own_index(items, index) {
@@ -919,6 +959,7 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         properties::delete(rt, storage, key)?;
+        lazy_globals::delete(rt, obj, key);
         return Ok(Value::TRUE);
     }
     if symbols::is_symbol(rt, key) {
@@ -1105,6 +1146,7 @@ fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:buffer" {
         return library::buffer_codecs(vm_of(rt));
     }
+    }
     if spec.starts_with("node:") || spec.starts_with("internal:") {
         return library::load(vm_of(rt), &spec);
     }
@@ -1142,8 +1184,13 @@ fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let path = path.canonicalize().unwrap_or(path);
         return load_path(vm_of(rt), &path);
     }
-    let bare = spec.strip_prefix("py:").unwrap_or(&spec);
-    let module_name = new_str(rt, bare)?;
+    let bare = spec.strip_prefix("py:");
+    if bare.is_none()
+        && let Some(specifier) = library::bare_node_specifier(&spec)
+    {
+        return library::load(vm_of(rt), specifier);
+    }
+    let module_name = new_str(rt, bare.unwrap_or(&spec))?;
     crate::import::import_module(vm_of(rt), module_name)
 }
 

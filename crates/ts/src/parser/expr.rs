@@ -621,7 +621,11 @@ impl Parser {
             self.advance();
             let arg = self.parse_unary()?;
             if op == UnaryOp::Delete {
-                match &arg {
+                let target = match &arg {
+                    Expr::OptionalChain(inner, _) => &**inner,
+                    other => other,
+                };
+                match target {
                     Expr::Ident(..) => {
                         return Err(CompileError::at(
                             "deleting an unqualified identifier is not allowed in strict mode",
@@ -968,6 +972,7 @@ impl Parser {
             if self.mode != Mode::Module {
                 return Err(CompileError::at("`import.meta` is only valid in modules", start));
             }
+            self.import_meta = true;
             return Ok(Expr::ImportMeta(self.finish(start)));
         }
         self.expect(&TokenKind::LParen)?;

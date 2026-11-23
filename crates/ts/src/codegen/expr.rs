@@ -9,11 +9,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use abi::{CommonConst, Op};
-use compiler::opflags::JsControlOp;
+use compiler::opflags::{JsControlOp, JsPrivateOp};
 use compiler::build::{CallWindow, Count, Flags, Reg};
 use compiler::opflags::{
     JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_IF_FALSE, JS_BR_IF_TRUE,
-    JS_OP_IN, JS_OP_PREPARE_KEY, JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_TONUMERIC,
+    JS_OP_PREPARE_KEY, JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_TONUMERIC,
     JS_UNARY_TOSTRING, JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
 };
 use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite};
@@ -41,11 +41,13 @@ pub enum Item<'a> {
 
 /// The property part of a member access.
 #[derive(Clone, Debug)]
-enum Key<'a> {
+pub(crate) enum Key<'a> {
     /// A static name (`#x` for a private name).
     Name(Cow<'a, str>),
     /// A computed key in a register.
     Reg(Val),
+    /// A private name: the register holds the private name value it resolves to.
+    Private(Val),
 }
 
 /// The value evaluation order and storage order of a statically known literal prefix.
@@ -328,6 +330,7 @@ impl<'a> Cx<'a> {
             Expr::Ident(name, span) => self.ident_to(name, *span, dst),
             Expr::This(_) => match self.t.this_of(self.func()) {
                 Some(binding) => self.load_binding_to(binding, dst),
+                None if self.commonjs => self.load_global(dst, "this"),
                 None => self.load_undefined(dst),
             },
             Expr::Super(span) => {
@@ -459,14 +462,12 @@ impl<'a> Cx<'a> {
                 );
                 self.regs().release_to(args);
             }
-            Expr::PrivateIn { name, right, .. } => {
-                let key = self.alloc();
-                self.load_str(key, &format!("#{name}"));
+            Expr::PrivateIn { right, span, .. } => {
+                let name = self.private_name(span.start);
                 let object = self.expr(right);
-                self.e()
-                    .abcx(Op::JS_BINOP, dst, key, object.reg, Flags(JS_OP_IN));
+                self.private_op(JsPrivateOp::Has, &[object.reg, name.reg], dst);
                 self.free(object);
-                self.free_reg(key);
+                self.free(name);
             }
             Expr::Null(_)
             | Expr::Undefined(_)
@@ -577,15 +578,19 @@ impl<'a> Cx<'a> {
             }
             Expr::Member {
                 object,
-                prop: MemberProp::Ident(member),
+                prop,
                 optional: false,
                 ..
             } => {
-                let Expr::Ident(_, span) = &**object else {
-                    return None;
+                let member = match prop {
+                    MemberProp::Ident(member) => &**member,
+                    MemberProp::Computed(key) => match &**key {
+                        Expr::Str(key, _) => key.as_py_str().as_str()?,
+                        _ => return None,
+                    },
+                    MemberProp::Private(_) => return None,
                 };
-                let binding = self.t.refs.get(&span.start)?;
-                match self.t.const_enums.get(binding)?.get(member)? {
+                match self.t.const_enum_member(object, member)? {
                     crate::scope::EnumValue::Num(value) => number_constant(*value),
                     crate::scope::EnumValue::Str(value) => Constant::Str(value.clone()),
                 }
@@ -766,7 +771,7 @@ impl<'a> Cx<'a> {
             return;
         };
         if matches!(**object, Expr::Super(_)) {
-            self.fail("Unsupported reference to 'super'", span);
+            self.delete_super(prop, span);
             return;
         }
         let short = self.label();
@@ -782,7 +787,7 @@ impl<'a> Cx<'a> {
         }
         match prop {
             MemberProp::Ident(name) => self.load_str(args.offset(1), name),
-            MemberProp::Private(name) => self.load_str(args.offset(1), &format!("#{name}")),
+            MemberProp::Private(_) => self.fail("private fields cannot be deleted", span),
             MemberProp::Computed(key) => self.expr_to(key, args.offset(1)),
         }
         self.call_with(
@@ -834,14 +839,14 @@ impl<'a> Cx<'a> {
                 }
                 self.free_reg(work);
             }
-            Expr::Member { object, prop, .. } => {
-                let (object, key) = self.member_target(object, prop);
+            Expr::Member { object: target, prop, span, .. } => {
+                let (object, key) = self.member_target(target, prop, *span);
                 let work = if prefix && let Some(dst) = dst && self.regs().is_temp(dst) {
                     Val::slot(dst)
                 } else {
                     Val::temp(self.alloc())
                 };
-                self.get_member(work.reg, object.reg, &key);
+                self.get_target(work.reg, object.reg, &key, target);
                 self.step(op, work.reg, old);
                 self.set_member(work.reg, object.reg, &key);
                 if prefix && let Some(dst) = dst && dst != work.reg {
@@ -874,7 +879,7 @@ impl<'a> Cx<'a> {
 
     /// Evaluates the object and raw key of a member target (`super` stands for `this`).
     /// The property operations coerce the raw key independently on each read and write.
-    fn member_target(&mut self, object: &'a Expr, prop: &'a MemberProp) -> (Val, Key<'a>) {
+    fn member_target(&mut self, object: &'a Expr, prop: &'a MemberProp, span: Span) -> (Val, Key<'a>) {
         let object = if matches!(object, Expr::Super(_)) {
             match self.t.this_of(self.func()) {
                 Some(binding) => self.load_binding(binding),
@@ -889,20 +894,27 @@ impl<'a> Cx<'a> {
         } else {
             self.expr(object)
         };
-        let key = self.key_of(prop);
+        let key = self.key_of(prop, span);
         (object, key)
     }
 
-    fn key_of(&mut self, prop: &'a MemberProp) -> Key<'a> {
+    /// The key of the member expression at `span` with property `prop`.
+    fn key_of(&mut self, prop: &'a MemberProp, span: Span) -> Key<'a> {
         match prop {
             MemberProp::Ident(name) => Key::Name(Cow::Borrowed(name)),
-            MemberProp::Private(name) => Key::Name(Cow::Owned(format!("#{name}"))),
+            MemberProp::Private(_) => Key::Private(self.private_name(span.end)),
             MemberProp::Computed(key) => Key::Reg(self.expr(key)),
         }
     }
 
+    /// The private name value the private reference recorded under `key` resolves to.
+    fn private_name(&mut self, key: u32) -> Val {
+        let binding = self.t.private_refs[&key];
+        self.load_binding(binding)
+    }
+
     fn free_key(&mut self, key: Key<'_>) {
-        if let Key::Reg(value) = key {
+        if let Key::Reg(value) | Key::Private(value) = key {
             self.free(value);
         }
     }
@@ -911,6 +923,16 @@ impl<'a> Cx<'a> {
         match key {
             Key::Name(name) => self.get_prop(dst, object, name),
             Key::Reg(key) => self.get_elem(dst, object, key.reg),
+            Key::Private(name) => self.private_op(JsPrivateOp::Get, &[object, name.reg], dst),
+        }
+    }
+
+    /// Reads the member `key` of a target `member_target` evaluated from `target`: a
+    /// `super` member is read through `super` with the receiver `R[object]`.
+    fn get_target(&mut self, dst: Reg, object: Reg, key: &Key<'_>, target: &Expr) {
+        match target {
+            Expr::Super(span) => self.super_get(dst, object, key, *span),
+            _ => self.get_member(dst, object, key),
         }
     }
 
@@ -918,6 +940,11 @@ impl<'a> Cx<'a> {
         match key {
             Key::Name(name) => self.set_prop(value, object, name),
             Key::Reg(key) => self.set_elem(value, object, key.reg),
+            Key::Private(name) => {
+                let result = self.alloc();
+                self.private_op(JsPrivateOp::Set, &[object, name.reg, value], result);
+                self.free_reg(result);
+            }
         }
     }
 
@@ -948,7 +975,7 @@ impl<'a> Cx<'a> {
         if optional {
             self.optional_check(object.reg);
         }
-        let key = self.key_of(prop);
+        let key = self.key_of(prop, span);
         self.get_member(dst, object.reg, &key);
         self.free_key(key);
         self.free(object);
@@ -968,11 +995,11 @@ impl<'a> Cx<'a> {
         match left {
             AssignTarget::Ident(name, span) => self.assign_ident(op, name, *span, right, dst),
             AssignTarget::Member(member) => {
-                let Expr::Member { object, prop, .. } = &**member else {
+                let Expr::Member { object, prop, span, .. } = &**member else {
                     self.fail("Invalid assignment target", member.span());
                     return;
                 };
-                self.assign_member(op, object, prop, right, dst);
+                self.assign_member(op, object, prop, *span, right, dst);
             }
             AssignTarget::Pattern(pat) => {
                 let value = match dst {
@@ -1072,16 +1099,18 @@ impl<'a> Cx<'a> {
         op: AssignOp,
         object: &'a Expr,
         prop: &'a MemberProp,
+        span: Span,
         right: &'a Expr,
         dst: Option<Reg>,
     ) {
+        let target = object;
         let rhs_mutates = mutates_locals(right);
         let (object, key) = if rhs_mutates && !matches!(object, Expr::Super(_)) {
             let reg = self.alloc();
             self.expr_to(object, reg);
-            (Val::temp(reg), self.key_of(prop))
+            (Val::temp(reg), self.key_of(prop, span))
         } else {
-            self.member_target(object, prop)
+            self.member_target(object, prop, span)
         };
         let name = match prop {
             MemberProp::Ident(name) => Some(&**name),
@@ -1109,13 +1138,13 @@ impl<'a> Cx<'a> {
                 self.expr_named(right, work.reg, name);
                 self.set_member(work.reg, object.reg, &key);
             } else if let Some(binary) = op.binary() {
-                self.get_member(work.reg, object.reg, &key);
+                self.get_target(work.reg, object.reg, &key, target);
                 self.binop_into(work.reg, work.reg, binary, right);
                 self.set_member(work.reg, object.reg, &key);
             } else {
                 let logical = op.logical().expect("assignment operators are plain, compound or logical");
                 let end = self.label();
-                self.get_member(work.reg, object.reg, &key);
+                self.get_target(work.reg, object.reg, &key, target);
                 self.skip_logical(logical, work.reg, end);
                 self.expr_named(right, work.reg, name);
                 self.set_member(work.reg, object.reg, &key);
@@ -1138,11 +1167,11 @@ impl<'a> Cx<'a> {
         match pat {
             Pattern::Ident(name, span) => self.store_ident(name, *span, value, decl),
             Pattern::Member(member, span) => {
-                let Expr::Member { object, prop, .. } = &**member else {
+                let Expr::Member { object, prop, span, .. } = &**member else {
                     self.fail("Invalid destructuring assignment target", *span);
                     return;
                 };
-                let (object, key) = self.member_target(object, prop);
+                let (object, key) = self.member_target(object, prop, *span);
                 self.set_member(value, object.reg, &key);
                 self.free_key(key);
                 self.free(object);
@@ -1246,9 +1275,9 @@ impl<'a> Cx<'a> {
             // Destructuring assignment evaluates a member reference before the iterator
             // step. Keep it live across both the step and the default expression.
             let member = if let Some(Pattern::Member(member, _)) = pat
-                && let Expr::Member { object, prop, .. } = &**member
+                && let Expr::Member { object, prop, span, .. } = &**member
             {
-                let (object, key) = self.member_target(object, prop);
+                let (object, key) = self.member_target(object, prop, *span);
                 let object = self.keep_binding_ref(object);
                 // Keep the raw key: only PutValue coerces it, after next/default.
                 let key = match key {
@@ -1553,7 +1582,7 @@ impl<'a> Cx<'a> {
             unreachable!("object method has a function body");
         };
         let func = self.t.func_of[&span.start];
-        self.make_function(func, name, Body::Function { params, body }, dst, span.line);
+        self.make_function(func, name, Body::Function { params, body }, dst, *span);
     }
 
     /// Evaluates the computed key (including conversion) before evaluating the property value.
@@ -1573,7 +1602,8 @@ impl<'a> Cx<'a> {
             ObjectProp::KeyValue { value: expr, .. } => {
                 self.expr_named(expr, value, prop_name(key));
                 if computed.is_some() && (matches!(expr, Expr::Arrow { .. })
-                    || matches!(expr, Expr::FuncExpr(func) if func.name.is_none()))
+                    || matches!(expr, Expr::FuncExpr(func) if func.name.is_none())
+                    || matches!(expr, Expr::ClassExpr(class) if class.name.is_none()))
                 {
                     4
                 } else {
@@ -1683,25 +1713,34 @@ impl<'a> Cx<'a> {
         span: Span,
     ) {
         let location = self.set_loc(span);
-        let count = Count(quasis.len() as u32);
+        // The site's template object: made once (frozen, with its frozen `raw`) and cached
+        // in the site's module-scope binding.
+        let site = self.t.templates[&span.end];
         let strings = self.alloc();
-        let raw = self.alloc();
-        let block = self.regs().reserve(count.0);
-        for (index, chunk) in quasis.iter().enumerate() {
-            let slot = block.offset(index as u32);
-            match &chunk.cooked {
-                Some(cooked) => self.load_const(slot, Constant::Str(cooked.clone())),
-                None => self.load_undefined(slot),
-            }
-        }
-        self.e().abc(Op::BUILD_LIST, strings, block, count);
-        for (index, chunk) in quasis.iter().enumerate() {
-            self.load_str(block.offset(index as u32), &chunk.raw);
-        }
-        self.e().abc(Op::BUILD_LIST, raw, block, count);
-        self.regs().release_to(block);
-        self.set_prop(raw, strings, "raw");
-        self.free_reg(raw);
+        self.load_binding_to(site, strings);
+        let ready = self.label();
+        self.branch_undefined(strings, false, ready);
+        let cooked: Box<[_]> = quasis
+            .iter()
+            .map(|chunk| {
+                let cooked = chunk
+                    .cooked
+                    .clone()
+                    .map_or(Constant::Undefined, Constant::Str);
+                self.e().constant(cooked)
+            })
+            .collect();
+        let raw: Box<[_]> = quasis
+            .iter()
+            .map(|chunk| self.str_const(&chunk.raw))
+            .collect();
+        let tuples = self.regs().reserve(2);
+        self.load_const(tuples, Constant::Tuple(cooked));
+        self.load_const(tuples.offset(1), Constant::Tuple(raw));
+        self.control(JsControlOp::TemplateObject, &[tuples, tuples.offset(1)], strings);
+        self.regs().release_to(tuples);
+        self.store_binding(site, strings);
+        self.bind(ready);
         self.call_values(tag, strings, exprs, dst);
         self.free_reg(strings);
         self.e().set_location(location);
@@ -1785,56 +1824,34 @@ impl<'a> Cx<'a> {
             }
             Expr::Member {
                 object,
-                prop: MemberProp::Private(name),
-                optional: member_optional,
-                ..
-            } if !spread => {
-                let name = format!("#{name}");
-                self.method_call(object, &name, *member_optional, optional, &lead_items, args, dst);
-            }
-            Expr::Member {
-                object,
                 prop,
                 optional: member_optional,
-                ..
+                span,
             } => {
-                // `o[k](…)` is `o[k].call(o, …)`; a spread call `o.m(...a)` is
-                // `o.m.apply(o, [...a])`.
-                let mut window = self.regs().open_call();
-                let function = self.regs().call_arg(&mut window);
-                let receiver = self.regs().call_arg(&mut window);
-                self.expr_to(object, receiver);
-                if *member_optional {
-                    self.optional_check(receiver);
-                }
-                let key = self.key_of(prop);
-                self.get_member(function, receiver, &key);
-                self.free_key(key);
-                if optional {
-                    self.optional_check(function);
-                }
-                let callee_slot = window.callee();
-                let method = if spread { "apply" } else { "call" };
-                let site = self.e().attr_site(method);
-                self.e().abc(Op::JS_LOAD_METHOD, callee_slot, function, site);
-                window.set_method();
-                let count = if spread {
-                    let list = self.regs().call_arg(&mut window);
-                    self.build_list(&Self::items_of(&lead_items, args), list);
-                    2
-                } else {
-                    for item in &lead_items {
-                        let slot = self.regs().call_arg(&mut window);
-                        self.item_to(*item, slot);
-                    }
-                    self.stage_args(&mut window, args);
-                    1 + lead_items.len() as u32 + args.len() as u32
+                let items = Self::items_of(&lead_items, args);
+                let member = (&**object, prop, *span);
+                self.call_reference(member, *member_optional, false, optional, &items, dst);
+            }
+            // `(a?.b)(…)`: the parenthesized chain still yields a reference, so the call
+            // keeps `a` as its receiver (and calls `undefined` when the chain short-circuits).
+            Expr::OptionalChain(inner, _)
+                if matches!(&**inner, Expr::Member { object, .. } if !matches!(**object, Expr::Super(_))) =>
+            {
+                let Expr::Member {
+                    object,
+                    prop,
+                    optional: member_optional,
+                    span,
+                } = &**inner
+                else {
+                    unreachable!("guarded above")
                 };
-                let site = self.e().call_site(None);
-                let base = window.base();
-                self.e()
-                    .abcx(Op::CALL_METHOD, dst, base, Count(count), site);
-                self.regs().close_call(window);
+                let items = Self::items_of(&lead_items, args);
+                let member = (&**object, prop, *span);
+                self.call_reference(member, *member_optional, true, optional, &items, dst);
+            }
+            _ if lead.is_none() && !optional && self.is_direct_eval(callee) => {
+                self.direct_eval_call(callee, args, dst);
             }
             _ => {
                 let window = self.regs().open_call();
@@ -1846,6 +1863,68 @@ impl<'a> Cx<'a> {
                 self.finish_plain_call(window, &Self::items_of(&lead_items, args), dst);
             }
         }
+    }
+
+    /// A call of the member `(object, prop, span)` with `object` as `this`, for a computed
+    /// or private key, a spread argument or a parenthesized optional chain (`chained`):
+    /// `o[k](…)` is `o[k].call(o, …)` and `o.m(...a)` is `o.m.apply(o, [...a])`.
+    fn call_reference(
+        &mut self,
+        (object, prop, span): (&'a Expr, &'a MemberProp, Span),
+        member_optional: bool,
+        chained: bool,
+        optional: bool,
+        items: &[Item<'a>],
+        dst: Reg,
+    ) {
+        let spread = items.iter().any(|item| matches!(item, Item::Spread(_)));
+        let mut window = self.regs().open_call();
+        let function = self.regs().call_arg(&mut window);
+        let receiver = self.regs().call_arg(&mut window);
+        let chain = chained.then(|| {
+            let short = self.label();
+            self.u().chains.push(short);
+            short
+        });
+        self.expr_to(object, receiver);
+        if member_optional {
+            self.optional_check(receiver);
+        }
+        let key = self.key_of(prop, span);
+        self.get_member(function, receiver, &key);
+        self.free_key(key);
+        if let Some(short) = chain {
+            self.u().chains.pop();
+            let end = self.label();
+            self.jump(end);
+            self.bind(short);
+            self.load_undefined(function);
+            self.bind(end);
+        }
+        if optional {
+            self.optional_check(function);
+        }
+        let callee_slot = window.callee();
+        let method = if spread { "apply" } else { "call" };
+        let site = self.e().attr_site(method);
+        self.e().abc(Op::JS_LOAD_METHOD, callee_slot, function, site);
+        window.set_method();
+        let count = if spread {
+            let list = self.regs().call_arg(&mut window);
+            self.build_list(items, list);
+            2
+        } else {
+            for item in items {
+                let slot = self.regs().call_arg(&mut window);
+                self.item_to(*item, slot);
+            }
+            1 + items.len() as u32
+        };
+        let site = self.e().call_site(None);
+        let base = window.base();
+        self.e()
+            .abcx(Op::CALL_METHOD, dst, base, Count(count), site);
+        self.regs().close_call(window);
     }
 
     /// `object.name(args)` through `JS_LOAD_METHOD` and `CALL_METHOD`.
@@ -1926,6 +2005,25 @@ impl<'a> Cx<'a> {
                     .abcx(Op::CALL_METHOD, dst, base, Count(args.len() as u32), site);
                 self.regs().close_call(window);
             }
+            Expr::Member {
+                object, prop, span, ..
+            } if !matches!(**object, Expr::Super(_)) => {
+                self.call_reference((&**object, prop, *span), false, false, false, &args, dst);
+            }
+            Expr::OptionalChain(inner, _)
+                if matches!(&**inner, Expr::Member { object, .. } if !matches!(**object, Expr::Super(_))) =>
+            {
+                let Expr::Member {
+                    object,
+                    prop,
+                    optional,
+                    span,
+                } = &**inner
+                else {
+                    unreachable!("guarded above")
+                };
+                self.call_reference((&**object, prop, *span), *optional, true, false, &args, dst);
+            }
             _ => {
                 let window = self.regs().open_call();
                 let callee = window.callee();
@@ -1946,16 +2044,17 @@ impl<'a> Cx<'a> {
 
     // ── functions ──────────────────────────────────────────────────────────────
 
-    /// Compiles scope `func` and creates the function object in `dst` with its closure.
+    /// Compiles scope `func`, whose source is `span`, and creates the function object in
+    /// `dst` with its closure.
     pub(crate) fn make_function(
         &mut self,
         func: FuncId,
         name: &str,
         body: Body<'a>,
         dst: Reg,
-        first_line: u32,
+        span: Span,
     ) {
-        let code = self.compile_unit(func, name, body, first_line);
+        let code = self.compile_unit(func, name, body, span);
         let t = self.t;
         let base = self.regs().top();
         let mut cells = 0;
@@ -2005,7 +2104,7 @@ impl<'a> Cx<'a> {
                 body: &func.body,
             },
             dst,
-            func.span.line,
+            func.span,
         );
         if let Some(binding) = own {
             self.store_binding(binding, dst);
@@ -2024,21 +2123,20 @@ impl<'a> Cx<'a> {
             ArrowBody::Expr(expr) => Body::Arrow { params, body: expr },
             ArrowBody::Block(stmts) => Body::Function { params, body: stmts },
         };
-        self.make_function(id, name, body, dst, span.line);
+        self.make_function(id, name, body, dst, *span);
     }
 
     /// Creates the function declared by a hoisted declaration in `dst`.
     pub(crate) fn func_decl_value(
         &mut self,
-        start: u32,
+        span: Span,
         name: &str,
         params: &'a [Param],
         body: &'a [Stmt],
-        line: u32,
         dst: Reg,
     ) {
-        let id = self.t.func_of[&start];
-        self.make_function(id, name, Body::Function { params, body }, dst, line);
+        let id = self.t.func_of[&span.start];
+        self.make_function(id, name, Body::Function { params, body }, dst, span);
     }
 
     // ── suspension ─────────────────────────────────────────────────────────────
@@ -2101,8 +2199,11 @@ impl<'a> Cx<'a> {
         self.free_reg(delegate);
     }
 
-    /// `yield* arg` in an `async function*`: each item of the async iteration of `arg` is
-    /// yielded in turn; the expression gives `undefined`.
+    /// `yield* arg` in an `async function*`: each `{ value, done }` of the async iteration of
+    /// `arg` is awaited and its value yielded as is; what the `yield` receives is forwarded to
+    /// the inner iterator (`next(v)`, or through `JsControl(AsyncAbrupt)` its `throw(e)` /
+    /// `return(v)`). The expression gives the inner iterator's completion value; a forwarded
+    /// `return(v)` that completes the inner iterator returns from the generator.
     fn async_yield_star(&mut self, arg: &'a Expr, dst: Reg) {
         let mark = self.regs().top();
         let value = self.expr(arg);
@@ -2113,36 +2214,47 @@ impl<'a> Cx<'a> {
             &[value.reg],
             iterator,
         );
-        let site = self.e().iter_site(IterSite::AsyncFor);
+        let received = self.alloc();
+        let returning = self.alloc();
         let exception = self.alloc();
+        let result = self.alloc();
+        self.load_undefined(received);
         let top = self.e().loop_label();
-        let handler = self.label();
-        let exhausted = self.label();
+        let resumed = self.label();
+        let abrupt = self.label();
+        let returned = self.label();
+        let item = self.label();
+        let finished = self.label();
         self.bind(top);
-        let item = self.alloc();
-        self.e()
-            .abcx(Op::AITER_NEXT, item, iterator, site, exhausted);
-        let region = self.e().push_handler(handler, exception);
-        self.js_await(item, item);
+        self.e().ad(Op::LOAD_BOOL, returning, Flags(0));
+        self.control(JsControlOp::AsyncNext, &[iterator, received], result);
+        self.bind(resumed);
+        self.js_await(result, result);
+        let done = self.alloc();
+        self.control(JsControlOp::AsyncDone, &[result], done);
+        self.e().ad(Op::BR_FALSE, done, item);
+        self.free_reg(done);
+        self.get_prop(result, result, "value");
+        self.e().ad(Op::BR_TRUE, returning, returned);
+        self.jump(finished);
+        // A forwarded `return(v)` completed the inner iterator: the generator returns its
+        // awaited value.
+        self.bind(returned);
+        self.js_await(result, result);
+        self.control(JsControlOp::AsyncReturn, &[result], result);
+        self.bind(item);
+        self.get_prop(result, result, "value");
+        let region = self.e().push_handler(abrupt, exception);
+        self.e().abc(Op::YIELD, result, received, Flags(YIELD_VALUE));
         self.e().pop_handler(region);
-        let sent = self.alloc();
-        self.e().abc(Op::YIELD, item, sent, Flags(YIELD_VALUE));
-        self.free_reg(sent);
-        self.free_reg(item);
         self.jump(top);
-        self.bind(handler);
-        let class = self.alloc();
-        self.load_const(class, Constant::Intrinsic(Intrinsic::StopAsyncIteration));
-        self.e().abc(Op::EXC_MATCH, class, exception, class);
-        let unmatched = self.label();
-        self.e().ad(Op::BR_FALSE, class, unmatched);
-        self.jump(exhausted);
-        self.bind(unmatched);
-        self.e().ad(Op::RERAISE, exception, Flags(0));
-        self.free_reg(class);
-        self.bind(exhausted);
+        self.bind(abrupt);
+        self.control(JsControlOp::AsyncIsReturn, &[exception], returning);
+        self.control(JsControlOp::AsyncAbrupt, &[iterator, exception], result);
+        self.jump(resumed);
+        self.bind(finished);
+        self.e().ad(Op::MOVE, dst, result);
         self.regs().release_to(mark);
-        self.load_undefined(dst);
     }
 
     fn yield_to(&mut self, arg: Option<&'a Expr>, delegate: bool, dst: Reg) {

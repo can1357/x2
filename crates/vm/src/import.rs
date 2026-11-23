@@ -2975,8 +2975,7 @@ fn ts_loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     let path = ts_loader_path(rt, this, name)?;
     // SAFETY: loader methods run in the VmThread whose runtime they receive.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let source = read_ts_source(vm, Path::new(&path))?;
-    Ok(compile_ts(vm, &source, &path)?.value(&vm.rt))
+    Ok(compile_ts_file(vm, Path::new(&path), &path)?.value(&vm.rt))
 }
 
 fn ts_loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
@@ -2991,12 +2990,15 @@ fn ts_loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Va
     // SAFETY: loader methods run in the VmThread whose runtime they receive.
     let vm = unsafe { VmThread::from_rt(rt) };
     crate::js_runtime::ensure_installed(vm)?;
-    let source = read_ts_source(vm, Path::new(&path))?;
-    let code = compile_ts(vm, &source, &path)?;
+    let code = compile_ts_file(vm, Path::new(&path), &path)?;
     let dict_key = vm.rt.name(Name::Dict);
     let namespace = attribute::getattr(&mut vm.rt, module, dict_key)?;
     let namespace = Gc::<Dict>::downcast(namespace)
         .ok_or_else(|| vm.rt.raise(Exc::TypeError, "exec() globals must be a dict"))?;
+    if code.has_flags(compiler::CodeFlags::JS_COMMONJS) {
+        crate::js_runtime::commonjs::import_into(vm, namespace, &path)?;
+        return Ok(Value::NONE);
+    }
     let result = exec_ts_code(vm, namespace, code)?;
     crate::js_runtime::finish_module_evaluation(vm, result)?;
     Ok(Value::NONE)
@@ -3064,18 +3066,37 @@ fn read_ts_source(vm: &mut VmThread, path: &Path) -> PyResult<String> {
     })
 }
 
-/// Compiles `TypeScript`/`JavaScript` module `source`, read from `filename`, to a `Code`.
-///
-/// # Errors
-/// A rejected program raises `SyntaxError` at its line and column.
-pub(crate) fn compile_ts(
+/// Loads or compiles a `TypeScript`/`JavaScript` source file through the code cache.
+pub(crate) fn compile_ts_file(
     vm: &mut VmThread,
-    source: &str,
+    path: &Path,
     filename: &str,
 ) -> PyResult<Gc<crate::code::Code>> {
-    let unit = ts::compile_module(source, filename)
-        .map_err(|error| ts_syntax_error(vm, &error, source, filename))?;
-    crate::code::load_owned(vm, unit)
+    compile_ts_input(vm, path, filename, |vm| read_ts_source(vm, path))
+}
+
+/// Compiles a main script whose source was already read to detect a `.pyc` carrier.
+pub(crate) fn compile_ts_main(
+    vm: &mut VmThread,
+    path: &Path,
+    filename: &str,
+    source: String,
+) -> PyResult<Gc<crate::code::Code>> {
+    compile_ts_input(vm, path, filename, |_| Ok(source))
+}
+
+fn compile_ts_input(
+    vm: &mut VmThread,
+    path: &Path,
+    filename: &str,
+    read: impl FnOnce(&mut VmThread) -> PyResult<String>,
+) -> PyResult<Gc<crate::code::Code>> {
+    let blob = crate::source::compile_ts_module(vm, path, filename, |vm| {
+        let source = read(vm)?;
+        ts::compile_module(&source, filename)
+            .map_err(|error| ts_syntax_error(vm, &error, &source, filename))
+    })?;
+    vm.load_blob(blob)
 }
 
 /// Raises the `SyntaxError(message, (filename, lineno, offset, text))` of a rejected
@@ -3150,9 +3171,8 @@ pub(crate) fn exec_ts_code(
 /// body's exception.
 pub fn load_ts_module(vm: &mut VmThread, path: &Path, fullname: &str) -> PyResult<Value> {
     crate::js_runtime::ensure_installed(vm)?;
-    let source = read_ts_source(vm, path)?;
     let filename = path.to_string_lossy();
-    let code = compile_ts(vm, &source, &filename)?;
+    let code = compile_ts_file(vm, path, &filename)?;
     let name = string::from_str(&mut vm.rt, fullname)?;
     let file = string::from_str(&mut vm.rt, &filename)?;
     let module = module::new(&mut vm.rt, name)?;
@@ -3182,9 +3202,13 @@ pub fn load_ts_module(vm: &mut VmThread, path: &Path, fullname: &str) -> PyResul
     if let Some(modules) = modules {
         dict::setitem(&mut vm.rt, modules, name, module_value)?;
     }
-    if let Err(raised) = exec_ts_code(vm, namespace, code)
-        .and_then(|result| crate::js_runtime::finish_module_evaluation(vm, result))
-    {
+    let evaluated = if code.has_flags(compiler::CodeFlags::JS_COMMONJS) {
+        crate::js_runtime::commonjs::import_into(vm, namespace, &filename)
+    } else {
+        exec_ts_code(vm, namespace, code)
+            .and_then(|result| crate::js_runtime::finish_module_evaluation(vm, result))
+    };
+    if let Err(raised) = evaluated {
         if let Some(modules) = modules {
             let _ = dict::remove_fast(&mut vm.rt, modules, name);
         }

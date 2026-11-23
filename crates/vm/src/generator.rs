@@ -2475,9 +2475,12 @@ pub fn close(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
 /// `RuntimeWarning: coroutine '<qualname>' was never awaited` through [`VmThread::warn`]
 /// (a warning turned into an error is reported as `Exception ignored while finalizing
 /// coroutine <repr>`). Errors are reported as unraisable; a pending exception is preserved.
+///
+/// `JavaScript` generators, async functions and async generators have no finalization: an
+/// unreachable suspended one is dropped without running its `finally` blocks, as in JS.
 pub fn finalize(vm: &mut VmThread, object: AnyGen) {
     let state = object.state();
-    if state == GenState::Finished {
+    if state == GenState::Finished || object.func().code().has_flags(CodeFlags::JS) {
         return;
     }
     let saved = vm.rt.is_pending().then(|| vm.rt.take_exception());

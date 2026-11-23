@@ -1,7 +1,8 @@
 """Interpreter side of micro_worker: no benchmark data travels over stdin or stdout.
 
 x2 runs JavaScript and TypeScript programs here too, as ``x2 FILE`` does: compiled by its
-``TsFileLoader`` and executed with the JS globals as builtins.
+``TsFileLoader``, then executed with the JS globals as builtins by ``_x2.run_js_main``, which
+also runs the event loop until idle and raises ``SystemExit`` for a nonzero exit code.
 """
 
 import builtins
@@ -13,8 +14,10 @@ TS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 
 
 def ts_runtime():
-    """x2's ``TsFileLoader`` class and the JS globals, taken from importing an empty script."""
+    """x2's ``TsFileLoader`` class, the JS globals (taken from importing an empty script) and
+    ``_x2.run_js_main``."""
     import importlib.machinery
+    from _x2 import run_js_main
     import tempfile
     with tempfile.TemporaryDirectory() as directory:
         open(f"{directory}/_micro_globals.js", "w").close()
@@ -23,19 +26,20 @@ def ts_runtime():
             raise ImportError(f"{sys.implementation.name} cannot import JavaScript")
         module = type(sys)(spec.name)
         spec.loader.exec_module(module)
-    return type(spec.loader), module.__builtins__
+    return type(spec.loader), module.__builtins__, run_js_main
 
 
 def measure(source, path, clock, ts):
     """Time compilation and execution in a fresh script namespace using the requested clock.
 
     ``ts`` is ``ts_runtime()`` for a JavaScript or TypeScript program, whose loader compiles the
-    file at ``path`` (holding ``source``), else None.
+    file at ``path`` (holding ``source``), else None. A JS program's execution time includes its
+    event loop.
     """
     main = type(sys)("__main__")
     main.__file__ = path
     if ts:
-        loader, main.__builtins__ = ts
+        loader, main.__builtins__, run_js_main = ts
         main.__loader__ = loader("__main__", path)
     else:
         main.__loader__ = type(__loader__)("__main__", path)
@@ -51,7 +55,10 @@ def measure(source, path, clock, ts):
     compiled = clock()
     try:
         try:
-            exec(code, namespace)
+            if ts:
+                run_js_main(code, namespace)
+            else:
+                exec(code, namespace)
         finally:
             finished = clock()
     except SystemExit as exc:

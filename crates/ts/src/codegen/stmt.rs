@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use abi::{BranchSense, CmpFlags, CmpOp, Op};
 use compiler::build::{Count, Emitter, Flags, Label, Reg, Scratch, SlotSet, UnitMeta};
 use compiler::opflags::{
-    JS_BR_CMP_SEQ, JS_BR_IF_TRUE, JS_OP_ADD, JsControlOp, MAKE_CELL_LAZY_NEXT, RAISE_EXC, RAISE_JS,
+    JS_BR_CMP_SEQ, JS_BR_IF_TRUE, JS_OP_ADD, JsControlOp, JsPrivateOp, MAKE_CELL_LAZY_NEXT,
+    RAISE_EXC, RAISE_JS,
 };
 use compiler::{CodeFlags, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location};
 
@@ -292,13 +293,12 @@ impl<'a> Cx<'a> {
     /// Creates the functions declared directly in `stmts` (hoisted to the scope's start).
     pub(crate) fn hoist_functions(&mut self, stmts: &'a [Stmt]) {
         for stmt in stmts {
-            let (decl_start, name, params, body, line, default) = match stmt {
+            let (span, name, params, body, default) = match stmt {
                 Stmt::FuncDecl(decl) => (
-                    decl.span.start,
+                    decl.span,
                     &*decl.name,
                     &decl.params,
                     &decl.body,
-                    decl.span.line,
                     false,
                 ),
                 Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => {
@@ -306,28 +306,26 @@ impl<'a> Cx<'a> {
                         continue;
                     };
                     (
-                        decl.span.start,
+                        decl.span,
                         &*decl.name,
                         &decl.params,
                         &decl.body,
-                        decl.span.line,
                         false,
                     )
                 }
                 Stmt::Export(ExportDecl::DefaultFunc(func), _) => (
-                    func.span.start,
+                    func.span,
                     func.name.as_deref().unwrap_or("default"),
                     &func.params,
                     &func.body,
-                    func.span.line,
                     true,
                 ),
                 _ => continue,
             };
             self.set_loc(stmt.span());
             let value = self.alloc();
-            self.func_decl_value(decl_start, name, params, body, line, value);
-            if let Some(&binding) = self.t.decls.get(&decl_start) {
+            self.func_decl_value(span, name, params, body, value);
+            if let Some(&binding) = self.t.decls.get(&span.start) {
                 self.store_binding(binding, value);
             }
             if default {
@@ -1049,20 +1047,21 @@ impl<'a> Cx<'a> {
             &[iterable.reg],
             iterator,
         );
-        let site = self.e().iter_site(IterSite::AsyncFor);
-        let exception = self.alloc();
         let close = self.iterator_close(iterator, true);
         let top = self.e().loop_label();
-        let handler = self.label();
         let exhausted = self.label();
         let end = self.label();
         self.bind(top);
+        // `next()`, its result awaited, `done` then `value` read: the steps run outside the
+        // protected body, so their errors leave the iterator open.
         let delegate = self.alloc();
-        self.e()
-            .abcx(Op::AITER_NEXT, delegate, iterator, site, exhausted);
-        let region = self.e().push_handler(handler, exception);
+        self.control(JsControlOp::AsyncNext, &[iterator], delegate);
         self.js_await(delegate, delegate);
-        self.e().pop_handler(region);
+        let done = self.alloc();
+        self.control(JsControlOp::AsyncDone, &[delegate], done);
+        self.e().ad(Op::BR_TRUE, done, exhausted);
+        self.free_reg(done);
+        self.get_prop(delegate, delegate, "value");
         self.iteration(Some(&close), top, end, labels, |cx| {
             cx.enter_loop_head(BlockKey::ForEach(span.start), None);
             cx.for_each_body(left, delegate, false, body);
@@ -1070,17 +1069,6 @@ impl<'a> Cx<'a> {
         self.free_reg(delegate);
         self.e().set_location(Location::NONE);
         self.jump(top);
-        self.bind(handler);
-        self.set_loc(right.span());
-        let class = self.alloc();
-        self.load_const(class, Constant::Intrinsic(Intrinsic::StopAsyncIteration));
-        self.e().abc(Op::EXC_MATCH, class, exception, class);
-        let unmatched = self.label();
-        self.e().ad(Op::BR_FALSE, class, unmatched);
-        self.jump(exhausted);
-        self.bind(unmatched);
-        self.e().ad(Op::RERAISE, exception, Flags(0));
-        self.free_reg(class);
         self.iterator_exits(close, end, right.span());
         self.bind(exhausted);
         self.bind(end);
@@ -1089,10 +1077,21 @@ impl<'a> Cx<'a> {
 
     /// Supplies the typed operation directly in the intrinsic call window.
     pub(crate) fn control(&mut self, op: JsControlOp, args: &[Reg], dst: Reg) {
+        self.selector_call(Intrinsic::JsControl, op as i64, args, dst);
+    }
+
+    /// `R[dst]` = `JsPrivate(op, args…)`: a private name operation.
+    pub(crate) fn private_op(&mut self, op: JsPrivateOp, args: &[Reg], dst: Reg) {
+        self.selector_call(Intrinsic::JsPrivate, op as i64, args, dst);
+    }
+
+    /// `R[dst]` = `intrinsic(op, args…)` for a native helper selecting its operation by
+    /// its first argument.
+    fn selector_call(&mut self, intrinsic: Intrinsic, op: i64, args: &[Reg], dst: Reg) {
         let mut window = self.regs().open_call();
-        self.load_const(window.callee(), Constant::Intrinsic(Intrinsic::JsControl));
+        self.load_const(window.callee(), Constant::Intrinsic(intrinsic));
         let command = self.regs().call_arg(&mut window);
-        self.load_int(command, op as i64);
+        self.load_int(command, op);
         for &arg in args {
             let slot = self.regs().call_arg(&mut window);
             self.e().ad(Op::MOVE, slot, arg);
@@ -1375,7 +1374,7 @@ impl<'a> Cx<'a> {
         let object = self.alloc();
         self.merged_object(binding, object);
         let function = self.alloc();
-        self.make_function(func, name, super::Body::Namespace(body), function, span.line);
+        self.make_function(func, name, super::Body::Namespace(body), function, span);
         let result = self.alloc();
         self.call_with(Callee::Reg(function), &[object], result);
         self.free_reg(result);
@@ -1478,6 +1477,8 @@ impl<'a> Cx<'a> {
             framesize: 0,
             slot_names: Vec::new(),
             docstring: None,
+            js_length: 0,
+            js_source: None,
         });
         let code = self.e().code(probe);
         let base = self.regs().top();

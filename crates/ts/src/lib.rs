@@ -14,6 +14,7 @@
 
 pub mod ast;
 pub mod codegen;
+pub mod dynamic;
 pub mod lexer;
 pub mod parser;
 pub mod scope;
@@ -104,7 +105,12 @@ pub fn compile(
     dialect: Dialect,
 ) -> Result<compiler::CodeUnit, CompileError> {
     let program = parser::parse(source, mode, dialect)?;
-    let unit = codegen::compile_program(&program, filename, mode)?;
+    let unit = codegen::compile_program(&program, source, filename, mode)?;
+    verified(unit)
+}
+
+/// `unit` once it passes `compiler::verify`; a failure is a code generator bug.
+fn verified(unit: compiler::CodeUnit) -> Result<compiler::CodeUnit, CompileError> {
     compiler::verify(&unit).map_err(|error| CompileError {
         message: format!("internal compiler error: invalid bytecode: {error}").into(),
         line: 1,
@@ -113,8 +119,62 @@ pub fn compile(
     Ok(unit)
 }
 
-/// [`compile`] for an ES module or `TypeScript` file ([`Mode::Module`]) in the dialect
-/// of its `filename` ([`Dialect::of_filename`]).
+/// Compiles a source file read from `filename` as a module ([`Mode::Module`]) in the
+/// dialect of its name ([`Dialect::of_filename`]), as the module system Node gives it.
+///
+/// `.cjs` and `.cts` files are CommonJS, and ES module syntax in them is a syntax error;
+/// `.js` and `.ts` files are CommonJS unless they contain ES module syntax (an `import`
+/// or `export` declaration, `import.meta` or a top-level `await`), Node's module syntax
+/// detection for files without a `package.json` `"type"`; every other file (`.mjs`,
+/// `.mts`, built-in library modules) is an ES module. A CommonJS unit carries
+/// `CodeFlags::JS_COMMONJS` ([`codegen::compile_analyzed`]).
+///
+/// # Errors
+/// A rejected program.
 pub fn compile_module(source: &str, filename: &str) -> Result<compiler::CodeUnit, CompileError> {
-    compile(source, filename, Mode::Module, Dialect::of_filename(filename))
+    let mode = Mode::Module;
+    let program = parser::parse(source, mode, Dialect::of_filename(filename))?;
+    let table = scope::analyze(&program, mode)?;
+    let commonjs = is_commonjs(&program, &table, filename)?;
+    verified(codegen::compile_analyzed(&program, &table, source, filename, commonjs)?)
+}
+
+/// Whether `program`, read from `filename`, is a CommonJS module ([`compile_module`]).
+fn is_commonjs(
+    program: &ast::Program,
+    table: &scope::ScopeTable,
+    filename: &str,
+) -> Result<bool, CompileError> {
+    let extension = filename.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let is = |names: [&str; 2]| names.iter().any(|name| extension.eq_ignore_ascii_case(name));
+    let declaration = program
+        .body
+        .iter()
+        .find(|stmt| matches!(stmt, ast::Stmt::Import(_) | ast::Stmt::Export(..)));
+    let top_level_await = table.funcs[scope::MODULE].is_async;
+    if is(["cjs", "cts"]) {
+        if let Some(stmt) = declaration {
+            let message = if matches!(stmt, ast::Stmt::Import(_)) {
+                "Cannot use import statement outside a module"
+            } else {
+                "Unexpected token 'export'"
+            };
+            return Err(CompileError::at(message, stmt.span()));
+        }
+        if program.uses_import_meta {
+            return Err(CompileError::at(
+                "Cannot use 'import.meta' outside a module",
+                Span::new(0, 0, 1, 1),
+            ));
+        }
+        if top_level_await {
+            return Err(CompileError::at(
+                "await is only valid in async functions and the top level bodies of modules",
+                Span::new(0, 0, 1, 1),
+            ));
+        }
+        return Ok(true);
+    }
+    let module_syntax = declaration.is_some() || program.uses_import_meta || top_level_await;
+    Ok(is(["js", "ts"]) && !module_syntax)
 }

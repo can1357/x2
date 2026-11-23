@@ -1,0 +1,422 @@
+// node:process — the `process` object: argv and the environment, exit and exit codes, the
+// stdio streams, timing and resource usage, and the process events, over Python's `sys`,
+// `posix`, `time` and `resource` and the JS host (`internal:loop`).
+//
+// `process.argv` follows `sys.argv` (`[execPath, absolute script path, ...arguments]`),
+// rebuilt when `sys.argv` is replaced. `process.exit()` emits `exit` and raises
+// `SystemExit`, which JS code cannot catch; a program that runs to its end emits `exit`
+// through the host's `onExit` hook. `exit`, `beforeExit`, `uncaughtException` and
+// `unhandledRejection` listeners install their host hook when added. `process.env` is a
+// snapshot of the environment taken on first use. x2 has no separate JS heap:
+// `memoryUsage()` reports the resident set size for the heap figures.
+
+import * as builtins from "py:builtins";
+import * as operator from "py:_operator";
+import * as posix from "py:posix";
+import * as sys from "py:sys";
+import * as time from "py:time";
+import * as loop from "internal:loop";
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
+import { invalidArgType, uvException } from "internal:errors";
+import { validateInteger } from "internal:validators";
+
+/** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
+// biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
+type Dynamic = any;
+type Listener = (...args: Dynamic[]) => unknown;
+
+/** `path` made absolute against the working directory and normalized, like `path.resolve`. */
+function resolvePath(path: string): string {
+	const parts: string[] = [];
+	for (const part of (path.startsWith("/") ? path : `${posix.getcwd()}/${path}`).split("/")) {
+		if (part === "" || part === ".") continue;
+		if (part === "..") parts.pop();
+		else parts.push(part);
+	}
+	return `/${parts.join("/")}`;
+}
+
+/** Text of a Python `bytes` or `str` environment entry. */
+function envText(value: Dynamic): string {
+	return typeof value === "string" ? value : value.decode("utf-8", "surrogateescape");
+}
+
+/** Writes the bytes of `view` to the Python text stream `stream`, after its pending text. */
+function writeBytes(stream: Dynamic, view: Dynamic): void {
+	const data = builtins.bytes(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+	const binary = builtins.getattr(stream, "buffer", null);
+	if (binary === null) {
+		stream.write(data.decode("utf-8", "replace"));
+		return;
+	}
+	stream.flush();
+	binary.write(data);
+}
+
+/** `process.stdout` / `process.stderr`: writes go to Python's `sys.stdout` / `sys.stderr`. */
+class WriteStream extends EventEmitter {
+	fd: number;
+	isTTY: boolean | undefined;
+	_name: string;
+
+	constructor(fd: number, name: string) {
+		super();
+		this.fd = fd;
+		this._name = name;
+		if (posix.isatty(fd)) this.isTTY = true;
+	}
+
+	/** Writes a string (in `encoding`, default UTF-8) or the bytes of a Buffer or typed array. */
+	write(chunk: Dynamic, encoding?: Dynamic, callback?: Listener): boolean {
+		if (typeof encoding === "function") {
+			callback = encoding;
+			encoding = undefined;
+		}
+		const stream = sys[this._name];
+		if (typeof chunk === "string") {
+			if (encoding === undefined || encoding === null || encoding === "utf8" || encoding === "utf-8") stream.write(chunk);
+			else writeBytes(stream, Buffer.from(chunk, encoding));
+		} else if (ArrayBuffer.isView(chunk)) {
+			writeBytes(stream, chunk);
+		} else {
+			throw invalidArgType("chunk", ["string", "Buffer", "TypedArray", "DataView"], chunk);
+		}
+		if (typeof callback === "function") loop.nextTick(callback);
+		return true;
+	}
+
+	end(chunk?: Dynamic, encoding?: Dynamic, callback?: Listener): this {
+		if (typeof chunk === "function") callback = chunk;
+		else if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+		if (typeof encoding === "function") callback = encoding;
+		if (typeof callback === "function") loop.nextTick(callback);
+		return this;
+	}
+
+	get columns(): number | undefined {
+		return this.isTTY ? posix.get_terminal_size(this.fd).columns : undefined;
+	}
+
+	get rows(): number | undefined {
+		return this.isTTY ? posix.get_terminal_size(this.fd).lines : undefined;
+	}
+}
+
+/** `process.hrtime([previous])`: `[seconds, nanoseconds]` of a monotonic clock. */
+function hrtime(previous?: [number, number]): [number, number] {
+	const [seconds, nanos] = builtins.divmod(time.monotonic_ns(), 1000000000);
+	if (previous === undefined) return [seconds, nanos];
+	if (!Array.isArray(previous)) throw invalidArgType("time", "Array", previous);
+	let s = seconds - previous[0];
+	let n = nanos - previous[1];
+	if (n < 0) {
+		s -= 1;
+		n += 1000000000;
+	}
+	return [s, n];
+}
+
+/** `process.hrtime.bigint()`: the monotonic clock in nanoseconds. */
+hrtime.bigint = function bigint(): bigint {
+	return BigInt(time.monotonic_ns());
+};
+
+let resourceModule: Dynamic;
+
+function rusage(): Dynamic {
+	if (resourceModule === undefined) resourceModule = builtins.__import__("resource");
+	return resourceModule.getrusage(resourceModule.RUSAGE_SELF);
+}
+
+/** The resident set size in bytes: `/proc/self/statm` on Linux, else the peak RSS. */
+function residentSetSize(): number {
+	if (sys.platform.startsWith("linux")) {
+		try {
+			const statm = builtins.open("/proc/self/statm", "r");
+			try {
+				return Number(statm.read().split(" ")[1]) * posix.sysconf("SC_PAGE_SIZE");
+			} finally {
+				statm.close();
+			}
+		} catch {
+			// Fall back to the peak below.
+		}
+	}
+	const peak = rusage().ru_maxrss;
+	return sys.platform === "darwin" ? peak : peak * 1024;
+}
+
+function platformName(): string {
+	const name: string = sys.platform;
+	if (name.startsWith("linux")) return "linux";
+	if (name.startsWith("freebsd")) return "freebsd";
+	return name;
+}
+
+function archName(): string {
+	const machine = String(posix.uname().machine);
+	switch (machine) {
+		case "x86_64":
+		case "amd64":
+			return "x64";
+		case "aarch64":
+		case "arm64":
+			return "arm64";
+		case "i386":
+		case "i686":
+			return "ia32";
+		default:
+			return machine;
+	}
+}
+
+/** The exit code `code` (an integer, an integer string, `undefined` or `null`) as a number. */
+function exitStatus(code: Dynamic): number {
+	return code === undefined || code === null ? 0 : Number(code) | 0;
+}
+
+let argvCache: string[] | undefined;
+let argvSource: Dynamic;
+let envCache: Dynamic;
+let exitCode: Dynamic;
+let exiting = false;
+
+/** The host's `onExit` hook: emits `exit` for a program that ran to its end. */
+function onExit(code: number): number {
+	if (exiting) return code;
+	exiting = true;
+	if (code !== 0) exitCode = code;
+	try {
+		process.emit("exit", exitStatus(exitCode));
+	} finally {
+		exiting = false;
+	}
+	return exitStatus(exitCode);
+}
+
+function onUncaughtException(err: unknown): void {
+	if (process.listenerCount("uncaughtException") === 0) throw err;
+	process.emit("uncaughtException", err, "uncaughtException");
+}
+
+function onUnhandledRejection(reason: unknown, promise: unknown): boolean {
+	if (process.listenerCount("unhandledRejection") === 0) return false;
+	process.emit("unhandledRejection", reason, promise);
+	return true;
+}
+
+/** Connects the host hook behind process event `type`, once it has a listener. */
+function installHook(type: unknown): void {
+	switch (type) {
+		case "exit":
+			loop.onExit(onExit);
+			break;
+		case "beforeExit":
+			loop.onIdle(() => process.emit("beforeExit", exitStatus(exitCode)));
+			break;
+		case "uncaughtException":
+			loop.setUncaughtHandler(onUncaughtException);
+			break;
+		case "unhandledRejection":
+			loop.setUnhandledRejectionHandler(onUnhandledRejection);
+			break;
+	}
+}
+
+class Process extends EventEmitter {
+	platform: string;
+	arch: string;
+	pid: number;
+	execPath: string;
+	execArgv: string[];
+	stdout: WriteStream;
+	stderr: WriteStream;
+	nextTick: (callback: Listener, ...args: Dynamic[]) => void;
+	hrtime: Dynamic;
+	mainModule: Dynamic;
+
+	constructor() {
+		super();
+		this.platform = platformName();
+		this.arch = archName();
+		this.pid = posix.getpid();
+		this.execPath = sys.executable;
+		this.execArgv = [];
+		this.stdout = new WriteStream(1, "stdout");
+		this.stderr = new WriteStream(2, "stderr");
+		this.nextTick = loop.nextTick;
+		this.hrtime = hrtime;
+		this.mainModule = undefined;
+	}
+
+	/** `[execPath, absolute script path, ...arguments]`, following `sys.argv`. */
+	get argv(): string[] {
+		const source = sys.argv;
+		if (argvCache === undefined || argvSource !== source) {
+			argvSource = source;
+			const script: string = source.length > 0 ? source[0] : "";
+			const head = script === "" || script === "-c" || script === "-m" || script === "-" ? [] : [resolvePath(script)];
+			argvCache = [this.execPath, ...head, ...source.slice(1)];
+		}
+		return argvCache;
+	}
+
+	set argv(value: string[]) {
+		argvSource = sys.argv;
+		argvCache = value;
+	}
+
+	get argv0(): string {
+		const original = sys.orig_argv;
+		return original.length > 0 ? original[0] : this.execPath;
+	}
+
+	/** The environment as an object of strings (a snapshot taken on first use). */
+	get env(): Dynamic {
+		if (envCache === undefined) {
+			envCache = {};
+			const environ = posix.environ;
+			for (const key of builtins.list(environ)) {
+				envCache[envText(key)] = envText(operator.getitem(environ, key));
+			}
+		}
+		return envCache;
+	}
+
+	set env(value: Dynamic) {
+		envCache = value;
+	}
+
+	get ppid(): number {
+		return posix.getppid();
+	}
+
+	/** The exit code of a program that ends normally or calls `exit()` without one. */
+	get exitCode(): Dynamic {
+		return exitCode;
+	}
+
+	set exitCode(code: Dynamic) {
+		if (code !== undefined && code !== null) {
+			if (typeof code === "string" && /^-?\d+$/.test(code)) validateInteger(Number(code), "code");
+			else validateInteger(code, "code");
+		}
+		exitCode = code;
+		loop.setExitCode(exitStatus(code));
+	}
+
+	/** Emits `exit` and ends the program with `code` (default `process.exitCode`, else 0). */
+	exit(code?: Dynamic): never {
+		if (code !== undefined) this.exitCode = code;
+		if (!exiting) {
+			exiting = true;
+			try {
+				this.emit("exit", exitStatus(exitCode));
+			} finally {
+				exiting = false;
+			}
+		}
+		return sys.exit(exitStatus(exitCode));
+	}
+
+	abort(): never {
+		return posix.abort();
+	}
+
+	cwd(): string {
+		return posix.getcwd();
+	}
+
+	chdir(directory: string): void {
+		try {
+			posix.chdir(directory);
+		} catch (e) {
+			uvException(e, "chdir", posix.getcwd(), directory);
+		}
+	}
+
+	umask(mask?: number): number {
+		if (mask === undefined) {
+			const current = posix.umask(0);
+			posix.umask(current);
+			return current;
+		}
+		return posix.umask(mask);
+	}
+
+	/** Seconds since the runtime started. */
+	uptime(): number {
+		return loop.now() / 1000;
+	}
+
+	/** User and system CPU time in microseconds, since `previous` when given. */
+	cpuUsage(previous?: { user: number; system: number }): { user: number; system: number } {
+		const usage = rusage();
+		const user = Math.round(usage.ru_utime * 1e6);
+		const system = Math.round(usage.ru_stime * 1e6);
+		if (previous === undefined) return { user, system };
+		return { user: user - previous.user, system: system - previous.system };
+	}
+
+	memoryUsage(): { rss: number; heapTotal: number; heapUsed: number; external: number; arrayBuffers: number } {
+		const rss = residentSetSize();
+		return { rss, heapTotal: rss, heapUsed: rss, external: 0, arrayBuffers: 0 };
+	}
+
+	getuid(): number {
+		return posix.getuid();
+	}
+
+	geteuid(): number {
+		return posix.geteuid();
+	}
+
+	getgid(): number {
+		return posix.getgid();
+	}
+
+	getegid(): number {
+		return posix.getegid();
+	}
+
+	kill(pid: number, signal: number | string = "SIGTERM"): boolean {
+		const number = typeof signal === "number" ? signal : builtins.__import__("signal")[signal];
+		posix.kill(pid, number);
+		return true;
+	}
+
+	/** Emits `warning` and prints `(x2:PID) Name: message` on stderr. */
+	emitWarning(warning: Dynamic, type?: Dynamic, code?: string): void {
+		let w = warning;
+		if (typeof warning === "string") {
+			w = new Error(warning);
+			w.name = typeof type === "string" ? type : typeof type === "object" && type?.type ? type.type : "Warning";
+			if (code !== undefined) w.code = code;
+		}
+		this.emit("warning", w);
+		sys.stderr.write(`(x2:${this.pid}) ${w.code !== undefined ? `[${w.code}] ` : ""}${w.name}: ${w.message}\n`);
+	}
+
+	addListener(type: Dynamic, listener: Listener): this {
+		super.addListener(type, listener);
+		installHook(type);
+		return this;
+	}
+
+	on(type: Dynamic, listener: Listener): this {
+		super.on(type, listener);
+		installHook(type);
+		return this;
+	}
+
+	prependListener(type: Dynamic, listener: Listener): this {
+		super.prependListener(type, listener);
+		installHook(type);
+		return this;
+	}
+}
+
+const process = new Process();
+
+export default process;
