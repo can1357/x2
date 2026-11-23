@@ -23,6 +23,7 @@ pub(crate) mod commonjs;
 mod control;
 mod date;
 mod dynamic_source;
+mod fs_native;
 mod globals;
 mod host;
 mod host_asyncio;
@@ -132,6 +133,12 @@ pub static JS_PROTO_DICT_TYPE: TypeKey = TypeKey::new("JsProtoDict");
 pub const PROTO_FIELD: u32 = 0;
 /// The thrown-value field of a `JsThrownValue`.
 const THROWN_FIELD: u32 = 0;
+
+/// Whether a Linux filesystem syscall may still be blocked after interpreter shutdown.
+#[cfg(target_os = "linux")]
+pub fn filesystem_work_in_flight() -> bool {
+    fs_native::has_in_flight()
+}
 
 /// Loads a `TypeScript`/`JavaScript` source file as a module: `(vm, path, module key)`. The
 /// loader registers the module in `sys.modules` under the key before running its body.
@@ -1172,6 +1179,8 @@ fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:buffer" {
         return library::buffer_codecs(vm_of(rt));
     }
+    if spec == "internal:fs" {
+        return fs_native::module(vm_of(rt));
     }
     if spec == "internal:py" {
         return pyglue::module(vm_of(rt));

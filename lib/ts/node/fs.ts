@@ -5,10 +5,13 @@
 // 'x'`). Writes to file descriptors 1 and 2 flush Python's `sys.stdout` / `sys.stderr`
 // first, so they keep their order with `console.log` and `process.stdout.write`.
 //
-// The callback and promise functions run the synchronous call in a later turn of the
-// event loop (`setImmediate`), so they complete in order and never block other callbacks
-// between them; there is no thread pool. Not supported: watchers, streams, `fs.Dir`,
-// `FileHandle`.
+// The callback and promise functions check their arguments at once (an invalid argument
+// throws from a callback function and rejects a promise), then hand each system call to
+// the operating system's asynchronous dispatch (`internal:fs` `submit`) and continue when
+// its completion arrives on the event loop, which keeps running meanwhile; concurrent
+// operations complete in any order. Callbacks run in a `process.nextTick` after the
+// operation completes, so an error they throw is uncaught. Not supported: watchers,
+// streams, `fs.Dir`, `FileHandle`.
 
 import * as builtins from "py:builtins";
 import * as errno from "py:errno";
@@ -17,6 +20,8 @@ import * as posix from "py:posix";
 import * as sys from "py:sys";
 import { Buffer } from "node:buffer";
 import { codedError, invalidArgType, uvException } from "internal:errors";
+import { submit } from "internal:fs";
+import { nextTick } from "internal:loop";
 import { inspect } from "internal:util/inspect";
 import { validateFunction, validateInt32 } from "internal:validators";
 
@@ -213,11 +218,18 @@ export function closeSync(fd: number): void {
 	}
 }
 
-export function readFileSync(file: PathLike | number, options?: Dynamic): Dynamic {
-	const { encoding, flag } = optionsOf(options, { encoding: null, flag: "r" });
+/** `readFile` options: `encoding` (validated; `null` or `"buffer"` reads a Buffer) and `flag`. */
+function readFileOptions(options: Dynamic): Dynamic {
+	const resolved = optionsOf(options, { encoding: null, flag: "r" });
+	const encoding = resolved.encoding;
 	if (encoding !== null && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
 		throw codedError("ERR_INVALID_ARG_VALUE", `The argument 'encoding' is invalid encoding. Received ${inspect(encoding)}`, TypeError);
 	}
+	return resolved;
+}
+
+export function readFileSync(file: PathLike | number, options?: Dynamic): Dynamic {
+	const { encoding, flag } = readFileOptions(options);
 	const fd = isFd(file) ? (file as number) : openFd(toPath(file), flagsOf(flag, "r"), 0o666);
 	try {
 		return decode(readAll(fd), encoding);
@@ -229,9 +241,13 @@ export function readFileSync(file: PathLike | number, options?: Dynamic): Dynami
 }
 
 export function writeFileSync(file: PathLike | number, data: Dynamic, options?: Dynamic): void {
-	const { encoding, flag, mode } = optionsOf(options, { encoding: "utf8", flag: "w", mode: 0o666 });
+	writeFileWithFlag(file, data, options, "w");
+}
+
+function writeFileWithFlag(file: PathLike | number, data: Dynamic, options: Dynamic, fallback: "w" | "a"): void {
+	const { encoding, flag, mode } = optionsOf(options, { encoding: "utf8", flag: fallback, mode: 0o666 });
 	const bytes = bytesOf(data, encoding);
-	const fd = isFd(file) ? (file as number) : openFd(toPath(file), flagsOf(flag, "w"), mode);
+	const fd = isFd(file) ? (file as number) : openFd(toPath(file), flagsOf(flag, fallback), mode);
 	try {
 		writeAll(fd, bytes);
 	} catch (e) {
@@ -242,8 +258,7 @@ export function writeFileSync(file: PathLike | number, data: Dynamic, options?: 
 }
 
 export function appendFileSync(file: PathLike | number, data: Dynamic, options?: Dynamic): void {
-	const resolved = optionsOf(options, { encoding: "utf8", flag: "a", mode: 0o666 });
-	writeFileSync(file, data, resolved);
+	writeFileWithFlag(file, data, options, "a");
 }
 
 /** `writeSync(fd, buffer[, offset[, length[, position]]])` or `writeSync(fd, string[, position[, encoding]])`. */
@@ -441,8 +456,8 @@ export class Stats {
 		this.atimeMs = st.st_atime_ns / 1e6;
 		this.mtimeMs = st.st_mtime_ns / 1e6;
 		this.ctimeMs = st.st_ctime_ns / 1e6;
-		const birth = builtins.getattr(st, "st_birthtime", null);
-		this.birthtimeMs = birth === null ? this.ctimeMs : birth * 1000;
+		const birth = st.st_birthtime;
+		this.birthtimeMs = birth == null ? this.ctimeMs : birth * 1000;
 	}
 
 	get atime(): Date {
@@ -508,13 +523,18 @@ export function fstatSync(fd: number): Stats {
 	}
 }
 
-/** `mkdir`; with `recursive` it creates missing parents and returns the first directory it created. */
-export function mkdirSync(path: PathLike, options?: Dynamic): string | undefined {
+/** `mkdir` options (a mode number or octal string, or `{ recursive, mode }`): `recursive` and the numeric mode. */
+function mkdirOptions(options: Dynamic): { recursive: boolean; permissions: number } {
 	const { recursive, mode } = typeof options === "number" || typeof options === "string"
 		? { recursive: false, mode: options }
 		: optionsOf(options, { recursive: false, mode: 0o777 });
+	return { recursive, permissions: typeof mode === "string" ? Number.parseInt(mode, 8) : mode };
+}
+
+/** `mkdir`; with `recursive` it creates missing parents and returns the first directory it created. */
+export function mkdirSync(path: PathLike, options?: Dynamic): string | undefined {
+	const { recursive, permissions } = mkdirOptions(options);
 	const dir = toPath(path);
-	const permissions = typeof mode === "string" ? Number.parseInt(mode, 8) : mode;
 	if (!recursive) {
 		try {
 			posix.mkdir(dir, permissions);
@@ -558,6 +578,17 @@ export function rmdirSync(path: PathLike): void {
 	}
 }
 
+/** `rm`'s ERR_FS_EISDIR for a directory without `recursive`. */
+function rmDirectoryError(file: string): Error {
+	const err: Dynamic = new Error(`Path is a directory: rm returned EISDIR (is a directory) ${file}`);
+	err.name = "SystemError";
+	err.code = "ERR_FS_EISDIR";
+	err.errno = errno.EISDIR;
+	err.syscall = "rm";
+	err.path = file;
+	return err;
+}
+
 /** `rm`: a file, or with `recursive` a directory tree; `force` ignores a missing path. */
 export function rmSync(path: PathLike, options?: Dynamic): void {
 	const { recursive, force } = optionsOf(options, { recursive: false, force: false });
@@ -573,15 +604,7 @@ export function rmSync(path: PathLike, options?: Dynamic): void {
 		unlinkSync(file);
 		return;
 	}
-	if (!recursive) {
-		const err: Dynamic = new Error(`Path is a directory: rm returned EISDIR (is a directory) ${file}`);
-		err.name = "SystemError";
-		err.code = "ERR_FS_EISDIR";
-		err.errno = errno.EISDIR;
-		err.syscall = "rm";
-		err.path = file;
-		throw err;
-	}
+	if (!recursive) throw rmDirectoryError(file);
 	try {
 		builtins.__import__("shutil").rmtree(file);
 	} catch (e) {
@@ -660,78 +683,256 @@ export function truncateSync(path: PathLike, length = 0): void {
 	}
 }
 
-/** The callback form of `sync`: the result arrives as `callback(null, result)` or `callback(error)`. */
-function callbackForm(sync: (...args: Dynamic[]) => Dynamic): (...args: Dynamic[]) => void {
+// The asynchronous API. Each `…Async` function checks and normalizes its arguments before
+// it returns (so invalid arguments throw), then queues its system calls with `submit` and
+// continues when their completions arrive; the forms below share them.
+
+/** Opens `path`, runs `use(fd)`, then closes the descriptor, also when `use` fails. */
+async function withFile<T>(path: string, flags: number, mode: number, use: (fd: number) => Promise<T>): Promise<T> {
+	const fd: number = await submit("open", path, flags, mode).catch((e: unknown) => uvException(e, "open", path));
+	let result: T;
+	try {
+		result = await use(fd);
+	} catch (e) {
+		await submit("close", fd).catch(() => undefined);
+		throw e;
+	}
+	await submit("close", fd).catch((e: unknown) => uvException(e, "close"));
+	return result;
+}
+
+/** Reads `fd` to its end as Python `bytes`. */
+function readFd(fd: number): Promise<Dynamic> {
+	return submit("readAll", fd).catch((e: unknown) => uvException(e, "read"));
+}
+
+function readFileAsync(file: PathLike | number, options?: Dynamic): Promise<Dynamic> {
+	const { encoding, flag } = readFileOptions(options);
+	const read = isFd(file) ? readFd(file as number) : withFile(toPath(file), flagsOf(flag, "r"), 0o666, readFd);
+	return read.then((bytes: Dynamic) => decode(bytes, encoding));
+}
+
+function writeFileAsync(file: PathLike | number, data: Dynamic, options?: Dynamic, fallback: "w" | "a" = "w"): Promise<void> {
+	const { encoding, flag, mode } = optionsOf(options, { encoding: "utf8", flag: fallback, mode: 0o666 });
+	const bytes = bytesOf(data, encoding);
+	const write = (fd: number): Promise<void> => submit("writeAll", fd, bytes).catch((e: unknown) => uvException(e, "write"));
+	if (!isFd(file)) return withFile(toPath(file), flagsOf(flag, fallback), mode, write);
+	flushStdio(file as number);
+	return write(file as number);
+}
+
+function appendFileAsync(file: PathLike | number, data: Dynamic, options?: Dynamic): Promise<void> {
+	return writeFileAsync(file, data, options, "a");
+}
+
+function readdirAsync(path: PathLike, options?: Dynamic): Promise<Dynamic[]> {
+	const { encoding, withFileTypes, recursive } = optionsOf(options, { encoding: "utf8", withFileTypes: false, recursive: false });
+	return scanTree(toPath(path), encoding, withFileTypes, recursive);
+}
+
+/** The entries `readdirSync(root, …)` returns, in its order (breadth first when `recursive`). */
+async function scanTree(root: string, encoding: Dynamic, withFileTypes: boolean, recursive: boolean): Promise<Dynamic[]> {
+	const result: Dynamic[] = [];
+	const pending = [""];
+	for (let next = 0; next < pending.length; next++) {
+		const relative = pending[next];
+		const dir = relative === "" ? root : os.path.join(root, relative);
+		const entries: Dynamic = await submit("readdir", dir).catch((e: unknown) => uvException(e, "scandir", dir));
+		for (const [name, mode] of entries) {
+			const entry = relative === "" ? name : os.path.join(relative, name);
+			const type = withFileTypes || recursive ? direntType(mode) : UV_DIRENT_UNKNOWN;
+			if (recursive && type === UV_DIRENT_DIR) pending.push(entry);
+			const shown = encoding === "buffer" ? Buffer.from(withFileTypes ? name : entry) : withFileTypes ? name : entry;
+			result.push(withFileTypes ? new Dirent(shown, type, dir) : shown);
+		}
+	}
+	return result;
+}
+
+/** `stat` (`follow`) or `lstat` of `file`; unlike the sync forms, a missing entry always rejects. */
+function statFile(file: string, follow: boolean): Promise<Stats> {
+	return submit("stat", file, follow).then(
+		(st: Dynamic) => new Stats(st),
+		(e: unknown) => uvException(e, follow ? "stat" : "lstat", file),
+	);
+}
+
+function statAsync(path: PathLike): Promise<Stats> {
+	return statFile(toPath(path), true);
+}
+
+function lstatAsync(path: PathLike): Promise<Stats> {
+	return statFile(toPath(path), false);
+}
+
+function fstatAsync(fd: number): Promise<Stats> {
+	validateFd(fd);
+	return submit("stat", fd, true).then(
+		(st: Dynamic) => new Stats(st),
+		(e: unknown) => uvException(e, "fstat"),
+	);
+}
+
+function mkdirAsync(path: PathLike, options?: Dynamic): Promise<string | undefined> {
+	const { recursive, permissions } = mkdirOptions(options);
+	const dir = toPath(path);
+	if (!recursive) return submit("mkdir", dir, permissions).catch((e: unknown) => uvException(e, "mkdir", dir));
+	return makeTree(dir, os.path.abspath(dir), permissions);
+}
+
+/** `mkdirSync(dir, { recursive: true })` of `target`, `dir` made absolute: the first directory created. */
+async function makeTree(dir: string, target: string, permissions: number): Promise<string | undefined> {
+	// Like `os.path.lexists`, any failure to `lstat` an ancestor counts as missing.
+	const missing: string[] = [];
+	for (let current = target; !(await submit("stat", current, false).then(() => true, () => false)); current = os.path.dirname(current)) {
+		missing.push(current);
+	}
+	if (missing.length === 0) {
+		const isDirectory = await submit("stat", target, true).then((st: Dynamic) => (st.st_mode & S_IFMT) === S_IFDIR, () => false);
+		if (isDirectory) return undefined;
+		uvException(builtins.OSError(errno.EEXIST, "File exists"), "mkdir", dir);
+	}
+	for (let index = missing.length - 1; index >= 0; index--) {
+		await submit("mkdir", missing[index], permissions).catch((e: unknown) => uvException(e, "mkdir", dir));
+	}
+	return missing[missing.length - 1];
+}
+
+function unlinkAsync(path: PathLike): Promise<void> {
+	const file = toPath(path);
+	return submit("unlink", file).catch((e: unknown) => uvException(e, "unlink", file));
+}
+
+function rmdirAsync(path: PathLike): Promise<void> {
+	const dir = toPath(path);
+	return submit("rmdir", dir).catch((e: unknown) => uvException(e, "rmdir", dir));
+}
+
+function rmAsync(path: PathLike, options?: Dynamic): Promise<void> {
+	const { recursive, force } = optionsOf(options, { recursive: false, force: false });
+	const file = toPath(path);
+	return submit("stat", file, false).then(
+		(st: Dynamic) => {
+			if ((st.st_mode & S_IFMT) !== S_IFDIR) return unlinkAsync(file);
+			if (!recursive) throw rmDirectoryError(file);
+			return submit("rmtree", file).catch((e: unknown) => uvException(e, "rm", file));
+		},
+		(e: unknown) => {
+			if (force && e instanceof builtins.FileNotFoundError) return undefined;
+			return uvException(e, "rm", file);
+		},
+	);
+}
+
+function renameAsync(oldPath: PathLike, newPath: PathLike): Promise<void> {
+	const from = toPath(oldPath, "oldPath");
+	const to = toPath(newPath, "newPath");
+	return submit("rename", from, to).catch((e: unknown) => uvException(e, "rename", from, to));
+}
+
+function copyFileAsync(src: PathLike, dest: PathLike, mode = 0): Promise<void> {
+	const from = toPath(src, "src");
+	const to = toPath(dest, "dest");
+	const exclusive = (mode & constants.COPYFILE_EXCL) !== 0;
+	return submit("copyFile", from, to, exclusive).catch((e: unknown) => uvException(e, "copyfile", from, to));
+}
+
+function realpathAsync(path: PathLike): Promise<string> {
+	const absolute = os.path.abspath(toPath(path));
+	return submit("realpath", absolute).catch((e: unknown) => uvException(e, "lstat", absolute));
+}
+
+function accessAsync(path: PathLike, mode = F_OK): Promise<void> {
+	const file = toPath(path);
+	return submit("access", file, mode).catch((e: unknown) => uvException(e, "access", file));
+}
+
+function openAsync(path: PathLike, flags?: Dynamic, mode = 0o666): Promise<number> {
+	const file = toPath(path);
+	return submit("open", file, flagsOf(flags, "r"), mode).catch((e: unknown) => uvException(e, "open", file));
+}
+
+function closeAsync(fd: number): Promise<void> {
+	validateFd(fd);
+	return submit("close", fd).catch((e: unknown) => uvException(e, "close"));
+}
+
+/**
+ * The callback form of `op` (its last argument is the callback): `callback(error)`,
+ * `callback(null)`, or `callback(null, result)` from a tick after the operation completes,
+ * so an error the callback throws is uncaught.
+ */
+function callbackForm(op: (...args: Dynamic[]) => Promise<Dynamic>): (...args: Dynamic[]) => void {
 	return (...args: Dynamic[]): void => {
 		const callback = args.pop();
 		validateFunction(callback, "cb");
-		setImmediate(() => {
-			let result: Dynamic;
-			try {
-				result = sync(...args);
-			} catch (e) {
-				callback(e);
-				return;
-			}
-			callback(null, result);
-		});
+		op(...args).then(
+			(result: Dynamic) => (result === undefined ? nextTick(callback, null) : nextTick(callback, null, result)),
+			(error: unknown) => nextTick(callback, error),
+		);
 	};
 }
 
-/** The promise form of `sync`. */
-function promiseForm(sync: (...args: Dynamic[]) => Dynamic): (...args: Dynamic[]) => Promise<Dynamic> {
+/** The promise form of `op`: like Node's `fs/promises` async functions, an invalid argument rejects. */
+function promiseForm(op: (...args: Dynamic[]) => Promise<Dynamic>): (...args: Dynamic[]) => Promise<Dynamic> {
 	return (...args: Dynamic[]): Promise<Dynamic> => {
-		const { promise, resolve, reject } = Promise.withResolvers<Dynamic>();
-		setImmediate(() => {
-			try {
-				resolve(sync(...args));
-			} catch (e) {
-				reject(e);
-			}
-		});
-		return promise;
+		try {
+			return op(...args);
+		} catch (e) {
+			return Promise.reject(e);
+		}
 	};
 }
 
-export const readFile = callbackForm(readFileSync);
-export const writeFile = callbackForm(writeFileSync);
-export const appendFile = callbackForm(appendFileSync);
-export const readdir = callbackForm(readdirSync);
-export const stat = callbackForm(statSync);
-export const lstat = callbackForm(lstatSync);
-export const fstat = callbackForm(fstatSync);
-export const mkdir = callbackForm(mkdirSync);
-export const unlink = callbackForm(unlinkSync);
-export const rmdir = callbackForm(rmdirSync);
-export const rm = callbackForm(rmSync);
-export const rename = callbackForm(renameSync);
-export const copyFile = callbackForm(copyFileSync);
-export const realpath = callbackForm(realpathSync);
-export const access = callbackForm(accessSync);
-export const open = callbackForm(openSync);
-export const close = callbackForm(closeSync);
+export const readFile = callbackForm(readFileAsync);
+export const writeFile = callbackForm(writeFileAsync);
+export const appendFile = callbackForm(appendFileAsync);
+export const readdir = callbackForm(readdirAsync);
+export const stat = callbackForm(statAsync);
+export const lstat = callbackForm(lstatAsync);
+export const fstat = callbackForm(fstatAsync);
+export const mkdir = callbackForm(mkdirAsync);
+export const unlink = callbackForm(unlinkAsync);
+export const rmdir = callbackForm(rmdirAsync);
+export const rm = callbackForm(rmAsync);
+export const rename = callbackForm(renameAsync);
+export const copyFile = callbackForm(copyFileAsync);
+export const realpath = callbackForm(realpathAsync);
+export const access = callbackForm(accessAsync);
+export const open = callbackForm(openAsync);
+export const close = callbackForm(closeAsync);
 
-/** `exists(path, callback)`: `callback(boolean)`, without an error argument. */
+/** `exists(path, callback)`: `callback(boolean)`, without an error argument; an invalid path is `false` at once. */
 export function exists(path: PathLike, callback: (exists: boolean) => void): void {
 	validateFunction(callback, "cb");
-	setImmediate(() => callback(existsSync(path)));
+	let file: string;
+	try {
+		file = toPath(path);
+	} catch {
+		callback(false);
+		return;
+	}
+	submit("stat", file, true).then(
+		() => nextTick(callback, true),
+		() => nextTick(callback, false),
+	);
 }
 
 export const promises = {
-	readFile: promiseForm(readFileSync),
-	writeFile: promiseForm(writeFileSync),
-	appendFile: promiseForm(appendFileSync),
-	readdir: promiseForm(readdirSync),
-	stat: promiseForm(statSync),
-	lstat: promiseForm(lstatSync),
-	mkdir: promiseForm(mkdirSync),
-	unlink: promiseForm(unlinkSync),
-	rmdir: promiseForm(rmdirSync),
-	rm: promiseForm(rmSync),
-	rename: promiseForm(renameSync),
-	copyFile: promiseForm(copyFileSync),
-	realpath: promiseForm(realpathSync),
-	access: promiseForm(accessSync),
+	readFile: promiseForm(readFileAsync),
+	writeFile: promiseForm(writeFileAsync),
+	appendFile: promiseForm(appendFileAsync),
+	readdir: promiseForm(readdirAsync),
+	stat: promiseForm(statAsync),
+	lstat: promiseForm(lstatAsync),
+	mkdir: promiseForm(mkdirAsync),
+	unlink: promiseForm(unlinkAsync),
+	rmdir: promiseForm(rmdirAsync),
+	rm: promiseForm(rmAsync),
+	rename: promiseForm(renameAsync),
+	copyFile: promiseForm(copyFileAsync),
+	realpath: promiseForm(realpathAsync),
+	access: promiseForm(accessAsync),
 	constants,
 };
 

@@ -160,6 +160,8 @@ pub(crate) struct JsHost {
     resumes: Cell<u32>,
     /// Submitted background operations waiting for settlement on this host.
     external_work: Cell<u32>,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fs_completions: RefCell<Option<super::fs_native::CompletionSource>>,
     /// Cleared or rescheduled entries still in `timers`.
     stale: Cell<usize>,
     next_id: Cell<i64>,
@@ -198,6 +200,8 @@ impl JsHost {
             refs: Cell::new(0),
             resumes: Cell::new(0),
             external_work: Cell::new(0),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            fs_completions: RefCell::new(None),
             stale: Cell::new(0),
             next_id: Cell::new(0),
             next_seq: Cell::new(0),
@@ -233,6 +237,10 @@ impl JsHost {
 // while a `RefCell` borrow is held.
 unsafe impl NativeObject for JsHost {
     fn trace(&self, tracer: &mut gc::Tracer) {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if let Some(source) = self.fs_completions.borrow().as_ref() {
+            source.trace(tracer);
+        }
         for queue in [&self.ticks, &self.microtasks, &self.immediates] {
             for job in queue.borrow().iter() {
                 tracer.values(&job.v);
@@ -269,8 +277,8 @@ fn host_ref(value: &Value) -> &JsHost {
     native::get::<JsHost>(value).expect("a JS host")
 }
 
-/// The write barrier after storing into the host `hv`.
-fn barrier(rt: &Rt, hv: Value) {
+/// Records a new heap edge in the owner host.
+pub(super) fn barrier(rt: &Rt, hv: Value) {
     if let Some(object) = objects::object_of(hv) {
         rt.barrier_object(object);
     }
@@ -380,11 +388,21 @@ pub(crate) fn exit_requested(vm: &VmThread) -> bool {
     existing(vm).is_some_and(|hv| host_ref(&hv).exit_requested.get())
 }
 
+/// The native filesystem completion queue owned by this host.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) fn fs_completions(host: &Value) -> &RefCell<Option<super::fs_native::CompletionSource>> {
+    &host_ref(host).fs_completions
+}
+
 /// Nothing keeps the host alive: no referenced active timer or immediate, no pending resume
 /// and empty job queues.
 pub(crate) fn is_idle(vm: &VmThread) -> bool {
     existing(vm).is_none_or(|hv| {
         let h = host_ref(&hv);
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if super::fs_native::has_pending(&hv) {
+            return false;
+        }
         h.refs.get() == 0 && h.resumes.get() == 0 && h.external_work.get() == 0 && !h.jobs_pending()
     })
 }
@@ -487,6 +505,8 @@ pub(crate) fn post_to_owner(vm: &mut VmThread, owner: Value, p: Value, fulfil: b
     h.inbox.borrow_mut().push(Job { kind: JobKind::Settle(fulfil), v: [p, value, u, u] });
     barrier(&vm.rt, owner);
     vm.unpark_all(park_key());
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    super::fs_native::notify(&owner);
     let attached = h.slot(S_ATTACHED_LOOP);
     if !attached.is_none() {
         let drain = host_function(vm, owner, S_DRAIN_FN, &DRAIN_DEF)?;
@@ -610,7 +630,42 @@ pub(crate) fn load_deferring_evaluation(
         evaluations.remove(&module.id());
         return Ok((module, None));
     }
+    if evaluating_now(&vm.rt, evaluation) {
+        return Ok((module, None));
+    }
     Ok((module, Some(evaluation)))
+}
+
+/// For a synchronous importer of the cached `module`: waits for its top-level await when an
+/// `import()` or an asynchronous importer left it pending ([`block_on`]: its rejection is
+/// raised), unless the evaluation is running now, below on this stack (an import cycle, which
+/// gets the partial module, as every cyclic import does).
+///
+/// # Errors
+/// As [`block_on`].
+pub(crate) fn finish_cached_import(vm: &mut VmThread, module: Value) -> PyResult<()> {
+    let Some(hv) = existing(vm) else {
+        return Ok(());
+    };
+    let entry = host_ref(&hv).evaluations.borrow().get(&module.id()).copied();
+    let Some((_, evaluation)) = entry else {
+        return Ok(());
+    };
+    if promise::state(&vm.rt, evaluation) == PromiseState::Fulfilled {
+        host_ref(&hv).evaluations.borrow_mut().remove(&module.id());
+        return Ok(());
+    }
+    if evaluating_now(&vm.rt, evaluation) {
+        return Ok(());
+    }
+    block_on(vm, evaluation).map(drop)
+}
+
+/// Whether the module body driven by the evaluation promise `evaluation` is executing now (it
+/// is on this stack: the import is part of an import cycle).
+fn evaluating_now(rt: &Rt, evaluation: Value) -> bool {
+    crate::generator::AnyGen::downcast(promise::driven(rt, evaluation))
+        .is_some_and(|body| body.state() == crate::generator::GenState::Running)
 }
 
 /// Whether [`block_on`] leaves the pending evaluation `p` to the `import()` in progress
@@ -661,6 +716,9 @@ pub fn checkpoint(vm: &mut VmThread) -> PyResult<()> {
         return Ok(());
     }
     h.draining.set(true);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let outcome = super::fs_native::drain(vm, hv).and_then(|()| drain(vm, hv));
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let outcome = drain(vm, hv);
     host_ref(&hv).draining.set(false);
     outcome
@@ -1188,6 +1246,8 @@ fn schedule_drain(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
 pub(crate) fn attach(vm: &mut VmThread, lp: Value) -> PyResult<()> {
     let hv = host_value(vm)?;
     set_slot(&vm.rt, hv, S_ATTACHED_LOOP, lp);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    super::fs_native::attach(vm, hv, lp)?;
     let h = host_ref(&hv);
     if !h.draining.get() && h.jobs_pending() && h.slot(S_DRAIN_LOOP) != lp {
         schedule_drain(vm, hv, lp)?;
@@ -1387,6 +1447,43 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     if deadline.is_some_and(|due| due <= Instant::now()) {
         return Ok(());
     }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if let Some(fd) = super::fs_native::wait_handle(&hv) {
+        let timeout = deadline.map_or(-1, |deadline| {
+            let delay = deadline.saturating_duration_since(Instant::now());
+            let millis = delay.as_nanos().div_ceil(1_000_000);
+            i32::try_from(millis).unwrap_or(i32::MAX)
+        });
+        #[cfg(unix)]
+        let local = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        #[cfg(target_os = "linux")]
+        let mut descriptors = [
+            local,
+            libc::pollfd {
+                fd: super::fs_native::backend_fd().unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        #[cfg(target_os = "macos")]
+        let mut descriptors = [local];
+        #[cfg(windows)]
+        let result = vm.allow_threads(move || super::fs_native::wait(fd, timeout));
+        #[cfg(unix)]
+        let result = vm.allow_threads(move || {
+            // SAFETY: the live host and libuv own the descriptors across this wait.
+            if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as libc::nfds_t, timeout) } < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+        return match result {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => vm.service_poll(),
+            Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("filesystem completion poll: {error}"))),
+        };
+    }
     if vm.park(Some(park_key()), deadline) == Wait::Interrupted {
         vm.service_poll()?;
     }
@@ -1396,6 +1493,10 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 /// Whether anything at all could still settle a promise: queued jobs, immediates or live
 /// timers (referenced or not).
 fn has_any_work(vm: &VmThread, hv: Value) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    if super::fs_native::has_pending(&hv) {
+        return true;
+    }
     let h = host_ref(&hv);
     h.jobs_pending()
         || h.resumes.get() > 0

@@ -23,7 +23,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::hint::black_box;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -296,7 +295,7 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
         && let Some(script) = os_tail.first()
         && script.to_str().is_none()
     {
-        program::set_script_os_path(script.as_bytes().to_vec());
+        program::set_script_os_path(script.clone());
     }
     if let program::Target::Command(code) = &invocation.target
         && let Some(arg) = raw
@@ -307,7 +306,7 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     {
         // The argument is the command, or an ASCII option cluster ending in `c` before it.
         let prefix = arg.to_string_lossy().len() - code.len();
-        if let Some(message) = program::undecodable_command(&arg.as_bytes()[prefix..]) {
+        if let Some(message) = program::undecodable_command(&arg.as_encoded_bytes()[prefix..]) {
             eprint!("{message}");
             return ExitCode::FAILURE;
         }
@@ -349,6 +348,14 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     drop(interp);
     if program::unhandled_keyboard_interrupt() {
         return ExitCode::from(program::exit_via_sigint());
+    }
+    #[cfg(target_os = "linux")]
+    if vm::js_runtime::filesystem_work_in_flight() {
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        // SAFETY: the interpreter has finalized. libc exit would join libuv's workers and
+        // hang if a request was left blocked, for example opening an unread FIFO.
+        unsafe { pal::exit_immediately(status) };
     }
     ExitCode::from(status)
 }

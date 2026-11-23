@@ -19,6 +19,9 @@ ts.workspace = true
 unicode.workspace = true
 xutf.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libuv-sys2 = { version = "1.53.1", features = ["skip-pkg-config"] }
+
 [build-dependencies]
 compiler.workspace = true
 frontend.workspace = true

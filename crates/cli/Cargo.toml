@@ -19,6 +19,9 @@ ts.workspace = true
 vm.workspace = true
 wasm.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+pal.workspace = true
+
 [dev-dependencies]
 libc.workspace = true
 gc.workspace = true
