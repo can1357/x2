@@ -2323,12 +2323,14 @@ mod tests {
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
-    /// In a debug build a sweep fills every slot it frees with the poison, and `verify`
-    /// reports a free slot written after that: a read through a dangling reference sees the
-    /// poison, a write through one fails verification.
+    /// In a debug build or verify mode a sweep fills every slot it frees with the poison, and
+    /// `verify` reports a free slot written after that: a read through a dangling reference
+    /// sees the poison, a write through one fails verification.
     #[test]
     fn freed_slots_are_poisoned_and_writes_to_them_fail_verification() {
         let mut fixture = Fixture::small();
+        // Release builds poison only in verify mode.
+        fixture.heap.set_verify(true);
         // A survivor keeps the arena open, so the freed slot stays mapped.
         root_pair(&mut fixture, int(1));
         let garbage = garbage_pair(&mut fixture, size_of::<Pair>());

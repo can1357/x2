@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(read(kept.path), "# edited\n");
         assert_eq!(files(&directory).len(), SOURCES.len());
         // A package directory removed whole comes back too, and so does a module's file.
-        fs::remove_dir_all(directory.join(MODULES[0])).expect("remove the package");
+        fs::remove_dir_all(directory.join(split(MODULES[0]).0)).expect("remove the package");
         fs::remove_file(directory.join("linecache.py")).expect("remove the module");
         ensure(&directory).expect("rewrite the library");
         assert_eq!(read(kept.path), kept.text);

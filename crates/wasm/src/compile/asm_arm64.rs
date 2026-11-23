@@ -647,7 +647,7 @@ mod tests {
         assert_eq!(words.len(), 1 + 2 + 1 + 4);
         assert!(decode(words[0], 0).text.starts_with("movi d7"));
         assert_eq!(decode(words[2], 0).text, "fmov s8, w16");
-        assert_eq!(decode(words[3], 0).text, "mov x9, #-1");
+        assert_eq!(decode(words[3], 0).text, "mov x9, #18446744073709551615");
         let (code, _) = buf.finish_function().unwrap();
         assert_eq!(code.len(), 32);
     }

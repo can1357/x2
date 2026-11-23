@@ -295,6 +295,8 @@ fn del_added_to_a_class_later_is_honoured_for_live_instances_only() {
         );
         slots.set(0, Value::NONE);
     });
+    // As above: no stale word of the closure's frame may keep the dropped instance alive.
+    scrub_stack();
     collect(rt);
     service(rt);
     assert_eq!(calls(), 1, "the live instance is finalized once it dies");

@@ -488,8 +488,9 @@ def extension():
 record('extension', extension)
 record('unregistered ext', lambda: pickle.loads(b'\x82\x07.'))
 
-# Type surface.
-record('names', lambda: sorted(n for n in dir(_pickle) if not n.startswith('__')))
+# Type surface. The public names: x2's own private `_forking_dumps` (multiprocessing's
+# fast path) is not part of it.
+record('names', lambda: sorted(n for n in dir(_pickle) if not n.startswith('_')))
 record('exceptions', lambda: [(c.__module__, c.__name__, c.__mro__[1].__name__) for c in
                       (pickle.PickleError, pickle.PicklingError, pickle.UnpicklingError)])
 record('types', lambda: [(t.__module__, t.__qualname__) for t in (_pickle.Pickler, _pickle.Unpickler)])

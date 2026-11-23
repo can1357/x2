@@ -917,8 +917,9 @@ mod tests {
 
     #[test]
     fn table_has_every_opcode_of_the_plan() {
-        // Every byte below e0, six JS quickened forms, and the canonical CMP_K.
-        assert_eq!(Op::ALL.len(), 0xe0 + 6 + 1);
+        // Every byte below e0, six JS quickened forms, the canonical CMP_K, and the four
+        // quickened integer add/subtract forms at f7-fa.
+        assert_eq!(Op::ALL.len(), 0xe0 + 6 + 1 + 4);
         for (byte, op) in [
             (0x7d, Op::JS_BINOP),
             (0x7e, Op::JS_BINOP_K),
