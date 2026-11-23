@@ -32,6 +32,41 @@ fn units(root: &CodeUnit) -> Vec<&CodeUnit> {
 }
 
 #[test]
+fn duplicate_prototype_setters_in_unused_functions_are_early_errors() {
+    let source = "function unused() { return { __proto__: null,\n '__proto__': {} }; }";
+    let arena = ts::parser::ParseArena::new();
+    let program = ts::parser::parse(source, &arena, Mode::Module, ts::Dialect::JavaScript).unwrap();
+    let error = ts::scope::analyze(&program, Mode::Module).expect_err("scope must reject duplicate setters");
+    assert_eq!(error.line, 2);
+    assert_eq!(&*error.message, "Duplicate __proto__ fields are not allowed in object literals");
+    assert!(ts::compile_module(source, "unused.js", &ts::JsxOptions::default()).is_err());
+
+    // Computed names and shorthand do not set the prototype; the colon form in a
+    // destructuring pattern is an ordinary property selection, not a setter either.
+    compile_verified("prototype.js", r#"
+        function unused(__proto__, object) {
+            const value = { __proto__, ["__proto__"]: 1, __proto__: null };
+            const { __proto__: a, "__proto__": b } = object;
+            return [value, a, b];
+        }
+    "#);
+}
+
+#[test]
+fn unused_function_register_overflow_is_reported_without_a_call() {
+    // Neither parsing nor lexical analysis allocates a call window. The lowering of
+    // this method call alone needs more temporaries than a WIDE register can address.
+    let arguments = "null,".repeat(compiler::MAX_FRAMESIZE as usize);
+    let source = format!("function unused(receiver) {{ return receiver.call({arguments}); }}");
+    let arena = ts::parser::ParseArena::new();
+    let program = ts::parser::parse(&source, &arena, Mode::Module, ts::Dialect::JavaScript).unwrap();
+    ts::scope::analyze(&program, Mode::Module).expect("scope fits; only the call window overflows");
+    let error = ts::compile_module(&source, "unused.js", &ts::JsxOptions::default())
+        .expect_err("compilation rejects the oversized unused function");
+    assert_eq!(&*error.message, "too many registers in one code object");
+}
+
+#[test]
 fn static_object_prefix_shapes_survive_cache() {
     let code = ts::compile_module(
         r#"const a = {right: f(), "left": g(), 3: h()};

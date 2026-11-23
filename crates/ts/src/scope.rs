@@ -2186,7 +2186,13 @@ impl Analyzer {
                 }
             }
             Expr::Object(props, _) => {
+                let mut has_proto = false;
                 for prop in props.iter() {
+                    if let Some(span) = prop.proto_setter_span()
+                        && std::mem::replace(&mut has_proto, true)
+                    {
+                        self.fail("Duplicate __proto__ fields are not allowed in object literals", span);
+                    }
                     match prop {
                         ObjectProp::KeyValue { key, value, .. } => {
                             if let PropKey::Computed(key) = key {

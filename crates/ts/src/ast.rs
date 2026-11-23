@@ -1017,6 +1017,18 @@ pub enum ObjectProp<'a> {
     Spread(Expr<'a>, Span),
 }
 
+impl ObjectProp<'_> {
+    /// The colon form of the literal prototype setter, never a shorthand or method.
+    pub(crate) fn proto_setter_span(&self) -> Option<Span> {
+        match self {
+            Self::KeyValue {
+                key: PropKey::Ident(name) | PropKey::Str(name), value, span,
+            } if *name == "__proto__" && value.span().start != span.start => Some(*span),
+            _ => None,
+        }
+    }
+}
+
 /// The property of an [`Expr::Member`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MemberProp<'a> {

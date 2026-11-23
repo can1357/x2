@@ -105,13 +105,6 @@ fn always_string(expr: &Expr) -> bool {
     }
 }
 
-/// The special literal prototype setter is a colon property, never a shorthand or method.
-fn is_proto_property(prop: &ObjectProp) -> bool {
-    matches!(prop, ObjectProp::KeyValue {
-        key: PropKey::Ident(name) | PropKey::Str(name), value, span,
-    } if &**name == "__proto__" && value.span().start != span.start)
-}
-
 /// An object's keys that are canonical `u32` indices are ordered before its string keys.
 fn object_index(name: &str) -> u32 {
     if (name.len() > 1 && name.starts_with('0')) || !name.bytes().all(|c| c.is_ascii_digit()) {
@@ -1648,7 +1641,7 @@ impl<'a> Cx<'a> {
     fn static_object_prefix(&mut self, props: &'a [ObjectProp<'a>], out: &mut StaticObject<'a>) -> usize {
         for (index, prop) in props.iter().enumerate() {
             let key = match prop {
-                ObjectProp::KeyValue { key, .. } if !is_proto_property(prop) => key,
+                ObjectProp::KeyValue { key, .. } if prop.proto_setter_span().is_none() => key,
                 ObjectProp::Method { key, kind: MethodKind::Method, .. } => key,
                 ObjectProp::Spread(Expr::Object(props, _), _) => {
                     let mut source = StaticObject::default();
@@ -1696,12 +1689,6 @@ impl<'a> Cx<'a> {
     }
 
     fn object_to(&mut self, props: &'a [ObjectProp<'a>], dst: Reg) {
-        if let Some(ObjectProp::KeyValue { span, .. }) =
-            props.iter().filter(|prop| is_proto_property(prop)).nth(1)
-        {
-            self.fail("Duplicate __proto__ fields are not allowed in object literals", *span);
-            return;
-        }
         let mut plan = StaticObject::default();
         let leading = self.static_object_prefix(props, &mut plan);
         if leading == props.len() {
@@ -1715,7 +1702,7 @@ impl<'a> Cx<'a> {
         let mut exotic = false;
         for prop in &props[leading..] {
             match prop {
-                ObjectProp::KeyValue { value, .. } if is_proto_property(prop) => {
+                ObjectProp::KeyValue { value, .. } if prop.proto_setter_span().is_some() => {
                     let proto = self.expr(value);
                     self.call_with(Callee::Intrinsic(Intrinsic::JsObjectWithProto), &[object, proto.reg], object);
                     self.free(proto);
