@@ -2011,28 +2011,31 @@ fn compiled_element_stores_remember_physical_entries() {
 
 #[test]
 fn dict_get_and_update_share_the_guarded_entry() {
-    use jit::ir::IrOp;
+    use jit::ir::{IrOp, IrRef};
     let mut fixture = Fixture::new();
     assert_eq!(fixture.call("dict_update", 100), int(70));
     let finished = fixture.recorder().take_finished();
+    // The recording may hold a strip group of several iterations (jit.md §11): each one
+    // probes once and updates the entry its `get` loaded.
     let shared_probe = finished.iter().any(|trace| {
         let ir = &trace.plain;
-        let probes = ir.inst_refs().filter(|&r| ir.op(r) == IrOp::DPROBE);
-        let shared = ir.inst_refs().any(|store| {
-            ir.op(store) == IrOp::ASTORE
-                && ir.inst_refs().any(|load| {
-                    ir.op(load) == IrOp::ALOAD && ir.ins(load).ref1() == ir.ins(store).ref1()
-                })
+        let probes = ir.inst_refs().filter(|&r| ir.op(r) == IrOp::DPROBE).count();
+        let stores: Vec<IrRef> =
+            ir.inst_refs().filter(|&r| ir.op(r) == IrOp::ASTORE).collect();
+        let shared = stores.iter().all(|&store| {
+            ir.inst_refs().any(|load| {
+                ir.op(load) == IrOp::ALOAD && ir.ins(load).ref1() == ir.ins(store).ref1()
+            })
         });
         let generic = ir.inst_refs().any(|r| {
             ir.op(r) == IrOp::CALLG
                 || (ir.op(r) == IrOp::CALLL && ir.ins(r).op2 == jit::helpers::DICT_LOOKUP.0)
         });
-        probes.count() == 1 && shared && !generic
+        probes > 0 && probes == stores.len() && shared && !generic
     });
     assert!(
         shared_probe,
-        "expected one probe and a shared value address"
+        "expected one probe and a shared value address per iteration"
     );
 }
 
@@ -2044,6 +2047,8 @@ fn dict_collision_churn_inlines_hits_but_not_reinsertion() {
     let mut fixture = Fixture::new();
     assert_eq!(fixture.call("dict_collision_churn", 100), int(100));
     let finished = fixture.recorder().take_finished();
+    // Per iteration (a strip group records several, jit.md §11): the get's and the deletion's
+    // probes, the replacement's and the deletion's two stores, and one insertion call.
     let inline = finished.iter().any(|trace| {
         let ir = &trace.plain;
         let count = |op| ir.inst_refs().filter(|&r| ir.op(r) == op).count();
@@ -2052,15 +2057,16 @@ fn dict_collision_churn_inlines_hits_but_not_reinsertion() {
                 .filter(|&r| ir.op(r) == op && ir.ins(r).op2 == id)
                 .count()
         };
-        count(IrOp::DPROBE) == 2
-            && count(IrOp::ASTORE) == 3
+        let iterations = calls(IrOp::CALLS, DICT_SET.0);
+        iterations > 0
+            && count(IrOp::DPROBE) == 2 * iterations
+            && count(IrOp::ASTORE) == 3 * iterations
             && calls(IrOp::CALLL, DICT_GET.0) == 0
             && calls(IrOp::CALLS, DICT_DEL.0) == 0
-            && calls(IrOp::CALLS, DICT_SET.0) == 1
     });
     assert!(
         inline,
-        "expected inline get, replacement and deletion with one insertion call"
+        "expected inline get, replacement and deletion with one insertion call per iteration"
     );
 }
 

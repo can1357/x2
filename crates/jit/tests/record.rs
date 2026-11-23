@@ -212,7 +212,7 @@ def outer_calls(n):
     s = 0
     i = 0
     while i < n:
-        s += inner(3)
+        s += inner(20)
         i += 1
     return s
 
@@ -429,7 +429,8 @@ def joined(n):
 
 /// The plain dump of `count`'s trace (before the loop optimisation): header at word 4
 /// (`IADDVV r1, r1, r2`), latch at word 6 (`BR_CMP_VV r2, r0, LT -> 4`); slots r0 `n`, r1 `s`,
-/// r2 `i`.
+/// r2 `i`. The counted latch is far from its bound, so the recorder records a strip group of
+/// four iterations (jit.md §11), each latch still guarded, one poll for the group.
 const COUNT_PLAIN: &str = "trace 1 start 4
 k K001 none KPRI
 k K002 false KPRI
@@ -448,12 +449,31 @@ snap 2 ins 0006 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 snap 3 ins 0007 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0007 > nil GT 0006 0005
 snap 4 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
-0008 > nil POLL
+0008 > int ADDOV 0005 0004
+snap 5 ins 0009 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0005 ]
+0009 > int ADDOV 0005 K004
+snap 6 ins 0010 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
+0010 > nil LT 0009 0006
+snap 7 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
+0011 > int ADDOV 0009 0008
+snap 8 ins 0012 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0009 ]
+0012 > int ADDOV 0009 K004
+snap 9 ins 0013 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
+0013 > nil LT 0012 0006
+snap 10 ins 0014 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
+0014 > int ADDOV 0012 0011
+snap 11 ins 0015 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0012 ]
+0015 > int ADDOV 0012 K004
+snap 12 ins 0016 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
+0016 > nil LT 0015 0006
+snap 13 ins 0017 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
+0017 > nil POLL
 ";
 
-/// The dump of `count`'s trace: the recorded iteration as the pre-roll, `LOOP`, the body
-/// ending in the poll, the `PHI`s of `s` and `i`. Narrowing (`opt::narrow`) drops the body's
-/// overflow check of `i + 1`: `i < n` held, so `i + 1 <= n` stays in the int range.
+/// The dump of `count`'s trace: the four recorded iterations as the pre-roll, `LOOP`, the
+/// four-iteration body ending in the poll, the `PHI`s of `s` and `i`. Narrowing
+/// (`opt::narrow`) drops the overflow check of every `i + 1` after a latch: `i < n` held, so
+/// `i + 1 <= n` stays in the int range.
 const COUNT_IR: &str = "trace 1 start 4
 k K001 none KPRI
 k K002 false KPRI
@@ -464,24 +484,60 @@ k K004 int KINT 1
 snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
 0002 > int SLOAD #1 #0x1
 0003 > int SLOAD #2 #0x1
-0004 > + int ADDOV 0003 0002
+0004 > int ADDOV 0003 0002
 snap 1 ins 0005 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 ]
-0005 > + int ADDOV 0003 K004
+0005 > int ADDOV 0003 K004
 snap 2 ins 0006 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0006 > int SLOAD #0 #0x1
 snap 3 ins 0007 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0007 > nil GT 0006 0005
 snap 4 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
-0008 > nil LOOP
-0009 > + int ADDOV 0005 0004
-snap 5 ins 0010 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0005 ]
-0010 + int ADD 0005 K004
-snap 6 ins 0011 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
-0011 > nil LT 0010 0006
-snap 7 ins 0012 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
-0012 > nil POLL
-0013 int PHI 0004 0009
-0014 int PHI 0005 0010
+0008 > int ADDOV 0005 0004
+snap 5 ins 0009 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0005 ]
+0009 int ADD 0005 K004
+snap 6 ins 0010 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
+0010 > nil LT 0009 0006
+snap 7 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
+0011 > int ADDOV 0009 0008
+snap 8 ins 0012 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0009 ]
+0012 int ADD 0009 K004
+snap 9 ins 0013 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
+0013 > nil LT 0012 0006
+snap 10 ins 0014 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
+0014 > + int ADDOV 0012 0011
+snap 11 ins 0015 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0012 ]
+0015 + int ADD 0012 K004
+snap 12 ins 0016 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
+0016 > nil LT 0015 0006
+snap 13 ins 0017 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
+0017 > nil LOOP
+0018 > int ADDOV 0015 0014
+snap 14 ins 0019 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0018 2:0015 ]
+0019 int ADD 0015 K004
+snap 15 ins 0020 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0018 2:0019 ]
+0020 > nil LT 0019 0006
+snap 16 ins 0021 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0018 2:0019 ]
+0021 > int ADDOV 0019 0018
+snap 17 ins 0022 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0021 2:0019 ]
+0022 int ADD 0019 K004
+snap 18 ins 0023 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0021 2:0022 ]
+0023 > nil LT 0022 0006
+snap 19 ins 0024 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0021 2:0022 ]
+0024 > int ADDOV 0022 0021
+snap 20 ins 0025 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0024 2:0022 ]
+0025 int ADD 0022 K004
+snap 21 ins 0026 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0024 2:0025 ]
+0026 > nil LT 0025 0006
+snap 22 ins 0027 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0024 2:0025 ]
+0027 > + int ADDOV 0025 0024
+snap 23 ins 0028 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0027 2:0025 ]
+0028 + int ADD 0025 K004
+snap 24 ins 0029 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0027 2:0028 ]
+0029 > nil LT 0028 0006
+snap 25 ins 0030 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0027 2:0028 ]
+0030 > nil POLL
+0031 int PHI 0014 0027
+0032 int PHI 0015 0028
 ";
 
 /// The configuration: JIT on, loops hot after a few iterations.
@@ -919,12 +975,13 @@ fn a_python_call_in_the_loop_is_inlined() {
     assert_eq!(fixture.call("calls", &[int(57)]), int(57));
 }
 
-/// A callee with a loop cannot be inlined: the recording rolls back to the call and ends the
-/// trace before it (`LJ_TRLINK_STITCH`), whose tail exits to the interpreter to run the call.
+/// A callee whose loop runs past `LOOP_UNROLL` iterations cannot be inlined (a short counted
+/// one is unrolled, ADR 0161): the recording rolls back to the call and ends the trace before
+/// it (`LJ_TRLINK_STITCH`), whose tail exits to the interpreter to run the call.
 #[test]
 fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
     let mut fixture = Fixture::new(Driver::Threaded);
-    assert_eq!(fixture.call("outer_calls", &[int(200)]), int(600));
+    assert_eq!(fixture.call("outer_calls", &[int(200)]), int(200 * 190));
     let traces = fixture.recorder().take_finished();
     let stitched = traces
         .iter()
@@ -942,7 +999,7 @@ fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
         "the call is not run in the trace\n{}",
         dump::dump(ir)
     );
-    assert_eq!(fixture.call("outer_calls", &[int(7)]), int(21));
+    assert_eq!(fixture.call("outer_calls", &[int(7)]), int(7 * 190));
 }
 
 /// An exception raised and caught in the loop frame is recorded through its handler. The dict
