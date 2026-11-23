@@ -28,7 +28,7 @@
 //! driver, which goes on with the following such microtasks in the same activation
 //! ([`run_job_driver`]). Both finish exactly as [`step`], `resume` and `drain` do.
 
-use abi::{Ctl, FRAME_HEADER_SLOTS, St, Value};
+use abi::{Ctl, FRAME_HEADER_SLOTS, Ins, St, Value};
 use objects::dict::Dict;
 use objects::list::{self, List};
 use objects::typeobj::Type;
@@ -98,7 +98,7 @@ const DONE: i64 = 4;
 /// returns from there (`AsyncGeneratorUnwrapYieldResumption`).
 const AWAIT_YIELD_RETURN: i64 = 5;
 
-/// Request kinds ([`OP_MASK`]), with the flags [`PY_VIEW`] and [`DIRECT`].
+/// Request kinds ([`OP_MASK`]), with the flags [`PY_VIEW`], [`DIRECT`] and [`PROJECT_ITEM`].
 const NEXT: i64 = 0;
 /// `return(v)` / `aclose()`.
 const RETURN: i64 = 1;
@@ -112,6 +112,8 @@ const PY_VIEW: i64 = 4;
 /// awaiting frame, which gets the outcome from a job as if it awaited a promise settled with
 /// it (`promise::deliver_await`), with no promise made.
 const DIRECT: i64 = 8;
+/// An idle native `next()` whose only consumer can resume with the raw yielded item.
+const PROJECT_ITEM: i64 = 16;
 
 /// The carried value of a `JsReturnSignal`.
 const SIGNAL_VALUE: u32 = 0;
@@ -314,10 +316,26 @@ fn after_resumption(
         let awaited = abi::rooted(&mut vm.rt, 1, |rt, roots| {
             roots.set(0, value);
             let vm = vm_of(rt);
-            if flag == compiler::opflags::YIELD_JS_AWAIT_NEXT {
-                request_next(vm, value, driver)
-            } else {
-                promise::await_value(vm, value, driver).map(|()| None)
+            use compiler::opflags::{
+                YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT, YIELD_JS_AWAIT_NEXT_ITEM,
+            };
+            match flag {
+                YIELD_JS_AWAIT_NEXT => request_next(vm, value, driver, false),
+                YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM => {
+                    request_next(vm, value, driver, true)
+                }
+                _ => {
+                    if !super::is_primitive(value)
+                        && is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE)
+                        && let Some((kind, _, _)) = front(&vm.rt, driver)
+                        && kind & PROJECT_ITEM != 0
+                    {
+                        // A real promise/thenable await takes the ordinary result path.
+                        let ordinary = Value::int(kind & !PROJECT_ITEM).expect("small request kind");
+                        instance::set_field(&vm.rt, driver, FRONT_KIND, ordinary);
+                    }
+                    promise::await_value(vm, value, driver).map(|()| None)
+                }
             }
         });
         return match awaited {
@@ -332,17 +350,37 @@ fn after_resumption(
 /// JS async generator gets a request whose outcome goes straight to `driver` ([`DIRECT`]: no
 /// promise, the same job), and serving it is the returned tail call. Any other async
 /// iterator is stepped by [`async_next`] and the result awaited.
-fn request_next(vm: &mut VmThread, iterator: Value, driver: Value) -> PyResult<Tail> {
-    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
-        push_request(&mut vm.rt, iterator, NEXT | DIRECT, Value::UNDEFINED, driver)?;
+fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool) -> PyResult<Tail> {
+    let exact = exact_async_generator(&vm.rt, iterator);
+    let native = exact || is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE);
+    if exact || (native && !project) {
+        let mut kind = NEXT | DIRECT;
+        if project && idle_raw_generator(&vm.rt, iterator).is_some() && can_project_request(vm) {
+            kind |= PROJECT_ITEM;
+        }
+        push_request(&mut vm.rt, iterator, kind, Value::UNDEFINED, driver)?;
         return Ok(idle(&vm.rt, iterator).then_some(iterator));
     }
-    let result = async_next(vm, iterator, None)?;
+    let result = if native {
+        call_iterator_next(vm, iterator, None)?
+    } else {
+        async_next(vm, iterator, None)?
+    };
     abi::rooted(&mut vm.rt, 1, |rt, roots| {
         roots.set(0, result);
         promise::await_value(vm_of(rt), result, driver)
     })?;
     Ok(None)
+}
+
+/// The exact static wrapper has a read-only native `next` and no instance dictionary.
+fn exact_async_generator(rt: &Rt, value: Value) -> bool {
+    value.is_obj() && super::type_rt(rt, &JS_ASYNC_GENERATOR_TYPE) == Some(rt.type_of(value))
+}
+
+#[inline]
+fn can_project_request(vm: &VmThread) -> bool {
+    !vm.tracing_active() && vm.rt.th.pending_poll() == 0 && host::can_elide_await(vm)
 }
 
 /// Serves `tail` and every tail call that leaves, until none is left.
@@ -690,6 +728,10 @@ pub(super) fn async_next(
         let awaited = to_promise(vm, step)?;
         return then_native(vm, awaited, &PYTHON_ITEM, Some(&PYTHON_END), Value::NONE);
     }
+    call_iterator_next(vm, iterator, received)
+}
+
+fn call_iterator_next(vm: &mut VmThread, iterator: Value, received: Option<Value>) -> PyResult<Value> {
     let key = name(&mut vm.rt, "next")?;
     let method = get_prop(&mut vm.rt, iterator, key)?;
     if !is_callable(&vm.rt, method) {
@@ -1495,6 +1537,11 @@ fn settle_resumed(
         Ok(Sent::Yielded(item)) => {
             pop_front(&mut vm.rt, this)?;
             set_state(&vm.rt, this, YIELDED);
+            let kind = if kind & PROJECT_ITEM != 0 && front(&vm.rt, this).is_some() {
+                kind & !PROJECT_ITEM
+            } else {
+                kind
+            };
             settle_item(vm, target, kind, item)?;
             Ok(Served::Completed)
         }
@@ -1521,6 +1568,10 @@ fn settle_resumed(
 
 /// Settles a request answered by a yielded item.
 fn settle_item(vm: &mut VmThread, target: Value, kind: i64, item: Value) -> PyResult<()> {
+    if kind & PROJECT_ITEM != 0 && super::is_primitive(item) && can_project_request(vm) {
+        let u = Value::UNDEFINED;
+        return host::enqueue(vm, Job { kind: JobKind::AsyncIteratorItem, v: [target, u, u, item] });
+    }
     if kind & PY_VIEW == 0 {
         let result = super::iterator_result(&mut vm.rt, item, false)?;
         return fulfill_request(vm, target, kind, result);
@@ -1592,8 +1643,13 @@ pub(super) fn signal_value(rt: &Rt, signal: Value) -> Value {
 ///
 /// # Safety
 /// `st` is the generic variant of a `CALL_METHOD_NATIVE` handler, its X word fetched, with a
-/// receiver (not `NoSelf`) in `R[B]` followed by `o.c()` arguments.
-pub(crate) unsafe fn method_next_call<O: Operands>(st: &mut St, o: O) -> Option<Ctl> {
+/// receiver (not `NoSelf`) in `R[B]` followed by `o.c()` arguments. `projected` is the
+/// verified internal `YIELD JS_AWAIT_CALL_ITEM` start in a scheduler-owned frame, if any.
+pub(crate) unsafe fn method_next_call<O: Operands>(
+    st: &mut St,
+    o: O,
+    projected: Option<*const Ins>,
+) -> Option<Ctl> {
     if o.c() > 1 {
         return None;
     }
@@ -1606,8 +1662,46 @@ pub(crate) unsafe fn method_next_call<O: Operands>(st: &mut St, o: O) -> Option<
         };
         (st.r(o.b()), value)
     };
+    if let Some(target) = projected
+        && o.c() == 0
+        // SAFETY: caller contract; `target` is the verified internal YIELD.
+        && unsafe { enter_projected_next_call(st, o.a(), receiver, target) }
+    {
+        return Some(Ctl::Next);
+    }
     // SAFETY: caller contract; the window roots both values.
     unsafe { next_in_driver(st, o, receiver, value, o.b()) }
+}
+
+/// Fused call-site protocol: `CALL_METHOD` / `JMP ordinary_await_read` / internal
+/// `YIELD JS_AWAIT_CALL_ITEM`. Only the builtin `next` cache hit can enter the latter,
+/// replacing the private Promise operand with the receiver. The YIELD requests `next()`
+/// for its own driver at the same synchronous point, before any intervening JS runs.
+///
+/// # Safety
+/// `st` is a generic `CALL_METHOD_NATIVE` state with X fetched and a verified `dst`;
+/// `target` is the compiler's verified internal YIELD start in this same frame.
+#[inline]
+unsafe fn enter_projected_next_call(
+    st: &mut St,
+    dst: usize,
+    receiver: Value,
+    target: *const Ins,
+) -> bool {
+    // SAFETY: `st.th` is the running thread; only a shared inspection is performed.
+    let vm = unsafe { VmThread::from_thread_ref(st.th) };
+    // SAFETY: the generic handler's recording state may be inspected.
+    if unsafe { crate::record::recording(st) }
+        || !exact_async_generator(&vm.rt, receiver)
+        || idle_raw_generator(&vm.rt, receiver).is_none()
+        || !can_project_request(vm)
+    {
+        return false;
+    }
+    // SAFETY: `dst` is the verified destination, and `target` starts the internal YIELD.
+    unsafe { st.w(dst, receiver) };
+    st.pc = target;
+    true
 }
 
 /// Serves the JS request `next(value)` on the async generator wrapper `this` in the running
@@ -1672,7 +1766,13 @@ pub(crate) unsafe fn next_in_driver<O: Operands>(
 /// The raw generator of the wrapper `this` and the wrapper's state, when `this` is a JS async
 /// generator with no request pending that has not started or is suspended at a `yield`.
 fn idle_generator(rt: &Rt, this: Value) -> Option<(AnyGen, i64)> {
-    if !is_js_instance(rt, this, &JS_ASYNC_GENERATOR_TYPE) || front(rt, this).is_some() {
+    is_js_instance(rt, this, &JS_ASYNC_GENERATOR_TYPE)
+        .then(|| idle_raw_generator(rt, this))
+        .flatten()
+}
+
+fn idle_raw_generator(rt: &Rt, this: Value) -> Option<(AnyGen, i64)> {
+    if !instance::field(rt, this, FRONT_KIND).is_unbound() {
         return None;
     }
     let current = state(rt, this);
@@ -1762,6 +1862,8 @@ pub(crate) struct JobResumption {
     pub(crate) object: AnyGen,
     /// The value sent in.
     pub(crate) sent: Value,
+    /// Resume at the loop body rather than at the compiler-emitted jump to slow unpack.
+    pub(crate) skip_unpack: bool,
 }
 
 /// The resumption the microtask `job` makes when the persistent job driver can run it: an
@@ -1771,7 +1873,8 @@ pub(crate) struct JobResumption {
 pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
     let (driver, sent) = match job.kind {
         JobKind::Reaction(ReactionKind::Await, _) | JobKind::Resume => (job.v[0], Value::NONE),
-        JobKind::Reaction(ReactionKind::AwaitValue, PromiseState::Fulfilled) => {
+        JobKind::Reaction(ReactionKind::AwaitValue, PromiseState::Fulfilled)
+        | JobKind::AsyncIteratorItem => {
             (job.v[0], job.v[3])
         }
         _ => return None,
@@ -1787,11 +1890,10 @@ pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
     } else {
         return None;
     };
-    (object.state() == GenState::Suspended).then_some(JobResumption {
-        driver,
-        object,
-        sent,
-    })
+    let skip_unpack = job.kind == JobKind::AsyncIteratorItem;
+    (object.state() == GenState::Suspended
+        && (!skip_unpack || object.can_project_async_item()))
+        .then_some(JobResumption { driver, object, sent, skip_unpack })
 }
 
 /// Runs the microtask `first` in a persistent job driver ([`generator::run_job_driver`]),
@@ -1802,10 +1904,21 @@ pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
 /// What [`step`] raises for a job: uncatchable exceptions and failures of the promise
 /// machinery (the host reports a job's error as uncaught).
 pub(crate) fn run_job_driver(vm: &mut VmThread, first: JobResumption) -> PyResult<()> {
-    match generator::run_job_driver(vm, first.driver, first.object, first.sent) {
+    match generator::run_job_driver(vm, first) {
         Some(outcome) => outcome,
+        None if first.skip_unpack => resume_boxed_item(vm, first.driver, first.sent),
         None => step(vm, first.driver, StepInput::Send(first.sent)),
     }
+}
+
+pub(super) fn resume_boxed_item(vm: &mut VmThread, driver: Value, item: Value) -> PyResult<()> {
+    // No direct job frame was available (e.g. tracing or stack pressure). Keep the
+    // same job and resume through the bytecode's ordinary iterator-result path.
+    abi::rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, driver);
+        let result = super::iterator_result(rt, item, false)?;
+        step(vm_of(rt), roots[0], StepInput::Send(result))
+    })
 }
 
 /// Finishes the microtask whose frame, the raw object `object` of `driver`, left the

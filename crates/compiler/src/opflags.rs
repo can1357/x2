@@ -24,6 +24,12 @@ pub const YIELD_JS_AWAIT: u32 = 2;
 /// calls `next()` on the async iterator A (a JS async generator gets a request whose
 /// outcome goes straight to the driver), awaits the result and delivers it to B in a job.
 pub const YIELD_JS_AWAIT_NEXT: u32 = 3;
+/// `YIELD` C: a `for await` step with a one-word jump to ordinary result unpacking after
+/// the YIELD. The driver can skip the jump and send a native iterator's raw item to B.
+pub const YIELD_JS_AWAIT_NEXT_ITEM: u32 = 4;
+/// `YIELD` C: like [`YIELD_JS_AWAIT_NEXT_ITEM`], but entered only by the guarded native
+/// zero-argument `next()` call when its Promise is immediately awaited and `.value` read.
+pub const YIELD_JS_AWAIT_CALL_ITEM: u32 = 5;
 
 /// `RAISE` C bit: `R[A]` holds the exception (clear for a bare `raise`).
 pub const RAISE_EXC: u32 = 1;

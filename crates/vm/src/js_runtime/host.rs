@@ -94,6 +94,8 @@ pub(crate) enum JobKind {
     Settle(bool),
     /// Resume a driver (`asyncfn::step` with `Send(None)`): `[driver]`.
     Resume,
+    /// Resume a projected async-iterator step: `[driver, undefined, undefined, item]`.
+    AsyncIteratorItem,
     /// Call a function: `[function, arguments tuple or undefined]`; errors are uncaught.
     Callback,
     /// An immediate (`setImmediate`, `callSoon`): `[handle]`.
@@ -1018,6 +1020,7 @@ fn run_job(vm: &mut VmThread, job: Job, microtask: bool) -> PyResult<()> {
                 promise::run_job(vm, &job)
             }
             JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
+            JobKind::AsyncIteratorItem => asyncfn::resume_boxed_item(vm, job.v[0], job.v[3]),
             JobKind::Callback => call_with_args(vm, job.v[0], Value::UNDEFINED, job.v[1]),
             JobKind::Immediate => Ok(()),
         }

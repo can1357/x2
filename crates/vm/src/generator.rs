@@ -719,10 +719,20 @@ impl AnyGen {
     /// When suspended at a JS `await` (`YIELD … JS_AWAIT`) or `for await` step (`YIELD …
     /// JS_AWAIT_NEXT`), that `YIELD`'s C.
     pub(crate) fn js_await_flag(self) -> Option<u32> {
-        use compiler::opflags::{YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT};
+        use compiler::opflags::{
+            YIELD_JS_AWAIT, YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT, YIELD_JS_AWAIT_NEXT_ITEM,
+        };
         let (op, _, c) = self.suspension_instruction();
         let c = u32::try_from(c).ok()?;
-        (op == Op::YIELD as u8 && matches!(c, YIELD_JS_AWAIT | YIELD_JS_AWAIT_NEXT)).then_some(c)
+        (op == Op::YIELD as u8
+            && matches!(c, YIELD_JS_AWAIT | YIELD_JS_AWAIT_NEXT | YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM))
+            .then_some(c)
+    }
+
+    /// Whether the suspended frame has a compiler-proven raw-item continuation.
+    pub(crate) fn can_project_async_item(self) -> bool {
+        use compiler::opflags::{YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT_ITEM};
+        matches!(self.js_await_flag(), Some(YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM))
     }
 
     fn suspension_instruction(self) -> (u8, usize, usize) {
@@ -3087,10 +3097,9 @@ pub(crate) unsafe fn async_next_unwound(
 /// machinery, which the host reports as the job's error).
 pub(crate) fn run_job_driver(
     vm: &mut VmThread,
-    driver: Value,
-    object: AnyGen,
-    sent: Value,
+    first: crate::js_runtime::asyncfn::JobResumption,
 ) -> Option<PyResult<()>> {
+    let crate::js_runtime::asyncfn::JobResumption { driver, object, sent, skip_unpack } = first;
     if vm.check_native_nesting().is_err() {
         vm.rt.clear_exception();
         return None;
@@ -3123,7 +3132,11 @@ pub(crate) fn run_job_driver(
         push_frame(vm, object, base, caller, ret, info, Some(sent), false);
     }
     // SAFETY: the GEN frame at `base` is complete and its resume point is an instruction.
-    let word = unsafe { frame::run_nested(vm, Start::At(code.at(object.pc())), base) };
+    // A projected resumption has a verified one-word JMP after the YIELD; its
+    // fallthrough consumes the raw item we wrote to the ordinary send slot.
+    let word = unsafe {
+        frame::run_nested(vm, Start::At(code.at(object.pc() + u32::from(skip_unpack))), base)
+    };
     Some(if Value::from_bits(word).is_err() {
         Err(vm.rt.raised())
     } else {
@@ -3195,7 +3208,7 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd) -> Ctl {
         let function = frame_function(next.object.func.get());
         st.base = base;
         st.kbase = function.kbase();
-        st.pc = function.entry().add(next.object.pc() as usize);
+        st.pc = function.entry().add(next.object.pc() as usize + usize::from(next.skip_unpack));
     }
     Ctl::Next
 }
