@@ -268,12 +268,13 @@ fn live_sets_follow_a_for_loop_and_print_through_dump_live() {
     let (header_pc, header_row) = sets.loop_headers()[0];
     assert_eq!(header_pc, loop_pc);
     assert_eq!(sets.index_of(loop_pc), Some(header_row));
-    // Around the back edge only the iterator is live; the product temporary is written at
-    // the header and read by the add after it.
+    // Around the back edge only the iterator is live. The body snapshots `t` at the header
+    // (the product's `__mul__` could rebind it through `frame.f_locals`), then writes the
+    // product temporary; the add reads both.
     let iterator = find(code, Op::GET_ITER)[0].1.a() as u32;
     assert_eq!(temporaries(loop_pc), vec![iterator]);
     let (add_pc, add) = find(code, Op::ADDVV)[0];
-    let mut expected = vec![iterator, add.c() as u32];
+    let mut expected = vec![iterator, add.b() as u32, add.c() as u32];
     expected.sort_unstable();
     assert_eq!(temporaries(add_pc as u32), expected);
     let (return_pc, _) = find(code, Op::RETURN)[0];
@@ -286,6 +287,6 @@ fn live_sets_follow_a_for_loop_and_print_through_dump_live() {
     }
     let dump = compiler::dump_live(&module);
     assert!(dump.contains("code f name=f file=live.py line=1\n  nlocals=3 framesize=8\n"));
-    assert!(dump.contains(&format!("  {loop_pc:5}  {:<24} {{r{iterator}}}\n", "MULVK")));
+    assert!(dump.contains(&format!("  {loop_pc:5}  {:<24} {{r{iterator}}}\n", "MOVE")));
     assert!(dump.contains(&format!("  loops: {loop_pc} {{r{iterator}}}\n")));
 }
