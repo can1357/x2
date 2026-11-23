@@ -1,5 +1,6 @@
 //! `new.target` through `new`, `super(…)`, `Reflect.construct`, bound functions, arrows and
-//! direct `eval`, in every execution tier. The expected output is what Bun 1.4.4 prints for
+//! direct `eval` (`undefined` in class field initializers), and classes extending plain
+//! functions, in every execution tier. The expected output is what Bun 1.4.4 prints for
 //! `data/new_target/new_target.js` (`new_target.bun.out`).
 
 mod support;

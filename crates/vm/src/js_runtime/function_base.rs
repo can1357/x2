@@ -3,16 +3,18 @@
 //!
 //! JS classes are Python types, so `F` cannot be a base itself. The class gets a base type
 //! made for `F` (one per function, held in a weak map keyed by it): its namespace keeps `F`
-//! under [`CONSTRUCTOR`] and `F.prototype` as its `prototype`, and its `__init__`, which the
-//! derived constructor's `super(...)` reaches, constructs `F` with the new instance as
-//! `this` ([`super::construct_with_receiver`]). Instances inherit `F.prototype`'s members
-//! after their class's own ([`instance_proto`]).
+//! under [`CONSTRUCTOR`] and `F.prototype` as its `prototype`. Its `__new__` allocates a
+//! plain instance of the class being constructed (the type is static, so without one its
+//! subclasses could not be instantiated), and its `__init__`, which the derived
+//! constructor's `super(...)` reaches, constructs `F` with the new instance as `this` and the
+//! class as `new.target` ([`super::construct_with_receiver`]). Instances inherit
+//! `F.prototype`'s members after their class's own ([`instance_proto`]).
 
 use abi::Value;
 use objects::dict;
 use objects::string::Str;
 use objects::typeobj::Type;
-use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, mro, typeops};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, instance, mro, typeops};
 
 use super::ops_helpers::get_prop;
 use super::{is_js_object, name, state_rt, type_namespace, vm_of, weak_collections};
@@ -26,10 +28,13 @@ static CONSTRUCTOR_NAME: StateKey = StateKey::new("js.FunctionBase.constructor")
 /// The namespace key of a function base holding the function.
 const CONSTRUCTOR: &str = "__js_constructor__";
 
-/// A function base's `__init__`: `super(...args)` of the class extending the function. Runs
-/// the function, so no `NativeSig`.
-static METHODS: &[MethodDef] =
-    &[MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: init })];
+/// A function base's `__new__` (the allocation of `new X(...)`) and `__init__`
+/// (`super(...args)` of the class extending the function, which runs the function, so no
+/// `NativeSig`).
+static METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(allocate)),
+    MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: init }),
+];
 
 /// Whether `base` of a JS class is a function that needs a base type: callable, not a type.
 pub(crate) fn needs_base(rt: &Rt, base: Value) -> bool {
@@ -97,6 +102,15 @@ pub(crate) fn instance_proto(rt: &Rt, value: Value) -> Option<Value> {
         .filter(|&proto| is_js_object(proto))
 }
 
+/// `new X(...)` of a class `X` extending a function: a plain instance of `X`, which the
+/// function initializes when `X`'s constructor calls `super(...)` (the arguments are its).
+fn allocate(rt: &mut Rt, _: Value, args: &[Value], _: Value) -> PyResult<Value> {
+    let Some(class) = args.first().copied().and_then(Gc::<Type>::downcast) else {
+        return Err(super::type_error(rt, "FunctionBase.__new__ needs a class"));
+    };
+    instance::new(rt, class)
+}
+
 /// `super(...args)` reaching a function base: constructs the function with the instance
 /// as `this`; its object result (if any) replaces the instance.
 fn init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -108,8 +122,12 @@ fn init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if !is_js_object(result) || result == this {
         return Ok(Value::NONE);
     }
-    // The constructed object (a function from `Function(...)`, say) inherits the class's
+    // An object a JS function returns stays as it is. A native constructor (`Function`,
+    // a Node-API function) made its object for `new.target`: it inherits the class's
     // prototype, as `OrdinaryCreateFromConstructor(newTarget)` would have given it.
+    if super::function_props::js_function(function).is_some() {
+        return Ok(result);
+    }
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, result);
         let key = rt.name(objects::Name::Prototype);
