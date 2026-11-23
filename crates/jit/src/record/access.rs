@@ -2474,6 +2474,9 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     let receiver = guard_dict(rec, insn.b, dict)?;
     let value = value_ref(rec, insn.a)?;
+    if constant && store_named_entry(rec, dict, receiver, key, insn.a, value)? {
+        return Ok(());
+    }
     if constant && let Some(template) = dict::lookup_transition(runtime(rec), dict, key) {
         return add_dict_key(rec, receiver, template, value);
     }
@@ -2497,6 +2500,32 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)
+}
+
+/// A Python constant subscript or JS named write to an existing string-key entry.
+fn store_named_entry(
+    rec: &mut Recorder, dict: Gc<Dict>, receiver: IrRef, key: Value, slot: usize, value: IrRef,
+) -> RecResult<bool> {
+    if !runtime(rec).is_lazy_import(rec.value(slot))
+        && let Some(found) = guarded_str_entry(rec, dict, receiver, key)?
+    {
+        // A raw VAL input (e.g. a loop-carried float) must not silently become a
+        // lazy import. Specialize its tag first; generic OBJ needs the flag check too.
+        let typed = if rec.ty(value).base() == IrType::VAL { rec.get(slot)? } else { value };
+        if rec.ty(typed).base() == IrType::OBJ {
+            let class = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::HdrType as u16)?;
+            let flags = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeFlags as u16)?;
+            let mask = k32(rec, objects::TypeFlags::LAZY_IMPORT.bits())?;
+            let lazy = rec.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
+            let zero = k32(rec, 0)?;
+            rec.guard(IrOp::EQ, lazy, zero)?;
+        }
+        if rec.ty(typed).base() != IrType::VAL || typed.is_const() {
+            store_entry(rec, receiver, found, typed)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A shaped constant-key Python subscript can skip hashing entirely. For ordinary dicts
@@ -2736,23 +2765,8 @@ pub(super) fn dict_own_set(
         rec.get(key_slot)?;
     }
     let value = value_ref(rec, insn.a)?;
-    if key_slot.is_none() && !runtime(rec).is_lazy_import(rec.value(insn.a))
-        && let Some(found) = guarded_str_entry(rec, dict, receiver, key)?
-    {
-        // A raw VAL input (e.g. a loop-carried float) must not silently become a
-        // lazy import. Specialize its tag first; generic OBJ needs the flag check too.
-        let typed = if rec.ty(value).base() == IrType::VAL { rec.get(insn.a)? } else { value };
-        if rec.ty(typed).base() == IrType::OBJ {
-            let class = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::HdrType as u16)?;
-            let flags = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeFlags as u16)?;
-            let mask = k32(rec, objects::TypeFlags::LAZY_IMPORT.bits())?;
-            let lazy = rec.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
-            let zero = k32(rec, 0)?;
-            rec.guard(IrOp::EQ, lazy, zero)?;
-        }
-        if rec.ty(typed).base() != IrType::VAL || typed.is_const() {
-            return store_entry(rec, receiver, found, typed);
-        }
+    if key_slot.is_none() && store_named_entry(rec, dict, receiver, key, insn.a, value)? {
+        return Ok(());
     }
     if key_slot.is_none()
         && let Some(template) = dict::lookup_js_transition(runtime(rec), dict, key)
