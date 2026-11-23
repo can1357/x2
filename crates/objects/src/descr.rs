@@ -56,6 +56,10 @@ pub struct NativeFunction {
     /// `__module__` as assigned (CPython's writable `m_module` member): `UNBOUND` until
     /// assigned (the default comes from the bound module), `MISSING` once deleted.
     module: ValueCell,
+    /// The JavaScript own properties (`name`, `length` and expandos) once JS code read their
+    /// descriptors or stored one: a JS property dict, else `undefined`. Python's attribute
+    /// protocol never sees it.
+    js_properties: ValueCell,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (`None` cells, a `0.0`
@@ -70,6 +74,7 @@ unsafe impl HeapObject for NativeFunction {
         }
         tracer.value(self.bound.get());
         tracer.value(self.module.get());
+        tracer.value(self.js_properties.get());
     }
 }
 
@@ -221,7 +226,36 @@ fn alloc_native(
     rt.barrier(function);
     function.bound.set(rt, function, bound);
     function.module.set(rt, function, Value::UNBOUND);
+    function.js_properties.set(rt, function, Value::UNDEFINED);
     Ok(function.value(rt))
+}
+
+/// The JavaScript own-property dict of a native function (see `NativeFunction`), when JS
+/// code gave it one; `None` for other values.
+pub fn native_js_properties(function: Value) -> Option<Value> {
+    let function = Gc::<NativeFunction>::downcast(function)?;
+    let properties = function.js_properties.get();
+    (!properties.is_undefined()).then_some(properties)
+}
+
+/// Publishes the JavaScript own-property dict of a native function.
+///
+/// # Panics
+/// If `function` is not a native function.
+pub fn set_native_js_properties(rt: &Rt, function: Value, properties: Value) {
+    let function = Gc::<NativeFunction>::downcast(function).expect("a native function");
+    function.js_properties.set(rt, function, properties);
+}
+
+/// Replaces the definition a native function calls. Compiled code guards the definition
+/// word, so later calls (compiled ones included) run `def`. The old definition stays valid:
+/// definitions are `'static`.
+///
+/// # Panics
+/// If `function` is not a native function.
+pub fn set_native_def(function: Value, def: &'static MethodDef) {
+    let function = Gc::<NativeFunction>::downcast(function).expect("a native function");
+    function.def.set(Some(def));
 }
 
 /// Sets the `__module__` of a `builtin_function_or_method` (CPython's `m_module`, as

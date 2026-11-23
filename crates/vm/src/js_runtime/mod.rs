@@ -18,13 +18,18 @@ mod array_props;
 pub(crate) mod asyncfn;
 mod bigint;
 mod bun_test_native;
+pub(crate) mod call_errors;
 pub mod buffers;
 mod collections;
 pub(crate) mod commonjs;
 mod control;
 mod date;
 mod dynamic_source;
+#[cfg(unix)]
+mod ffi;
+pub(crate) mod function_base;
 mod fs_native;
+mod function_props;
 mod globals;
 pub use globals::{
     builtin_string_conversion, exact_error_constructor, trace_error_message, trace_new_error,
@@ -33,6 +38,7 @@ mod host;
 mod host_asyncio;
 pub(crate) mod iterators;
 mod json;
+mod layouts;
 mod jsc;
 mod object_literal;
 pub(crate) mod lazy_globals;
@@ -41,6 +47,7 @@ mod math_number;
 mod mock_module;
 pub mod napi_api;
 pub mod napi_hooks;
+mod native_props;
 mod pyglue;
 mod ops_helpers;
 mod private;
@@ -59,10 +66,12 @@ mod trace_leaf;
 mod tsconfig;
 pub mod typed_array;
 mod resource;
+mod selfhosted;
 mod structured_clone;
 mod symbols;
 mod uri;
 mod weak_collections;
+mod weak_refs;
 mod web;
 
 use std::path::{Path, PathBuf};
@@ -85,7 +94,7 @@ pub(crate) use arguments::original_arguments;
 pub use bigint::js_bigint_binary;
 pub(crate) use host::on_thread_exit;
 pub use ops_helpers::{
-    canonical_index, instance_of_function_fast, instance_of_type, set_index,
+    canonical_index, has_instance_override, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
     js_load_method_slow, js_set_elem_slow, js_set_prop_slow, js_strict_eq, js_to_int32,
     js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof,
@@ -95,6 +104,7 @@ pub use ops_helpers::{
 pub use bigint::js_bigint_compare;
 pub use class_prototype::class_method_wrapper;
 pub use class_prototype::uses_class_prototype_protocol;
+pub use properties::{plain_writable, raw_readable};
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
 pub(crate) use class_prototype::mark_class;
 
@@ -107,6 +117,8 @@ pub use control::{
 pub use protos::{
     ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type,
 };
+#[cfg(unix)]
+pub use ffi::{ffi_cc_disabled, set_ffi_cc_disabled};
 
 use crate::function::{Function, FunctionField};
 use crate::registry::{StateKey, TypeKey};
@@ -222,6 +234,7 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     buffers::install(&mut vm.rt, globals)?;
     symbols::install(&mut vm.rt, globals)?;
     weak_collections::install(&mut vm.rt, globals)?;
+    weak_refs::install(&mut vm.rt, globals)?;
     proxy::install(&mut vm.rt, globals)?;
     control::install_iterator_methods(&mut vm.rt)?;
     collections::install_symbols(&mut vm.rt)?;
@@ -236,6 +249,7 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     dynamic_source::install(vm, globals)?;
     private::install(&mut vm.rt)?;
     uri::install(&mut vm.rt, globals)?;
+    layouts::install(&mut vm.rt, globals)?;
     for (id, def) in [
         (Intrinsic::JsNew, &JS_NEW),
         (Intrinsic::JsConstructorResult, &JS_CONSTRUCTOR_RESULT),
@@ -332,10 +346,9 @@ pub fn exact_js_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
 /// The descriptor table of exact JS storage `storage` when it does not make `key` (if any)
 /// an accessor or read-only, so a present `key` is writable data, with the storage's
 /// `[[Prototype]]` override (`None` without one, `Some(Value::NONE)` for a null prototype).
-/// The table's and the dict's keys versions pin those facts and the override's identity
-/// (every metadata change, setting the prototype included, re-versions them); an accessor
-/// anywhere makes `storage` itself uncacheable. `None` without metadata or when a probe
-/// needs Python.
+/// The dict's keys version pins those facts and the override's identity (every metadata
+/// change, setting the prototype included, changes it); an accessor anywhere makes
+/// `storage` itself uncacheable. `None` without metadata or when a probe needs Python.
 pub fn descriptor_table(
     rt: &Rt,
     storage: Gc<Dict>,
@@ -436,6 +449,16 @@ pub(crate) fn is_js_instance(rt: &Rt, value: Value, key: &'static TypeKey) -> bo
     value.is_obj() && type_rt(rt, key).is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
 }
 
+/// The storage of the JS array `value`: an exact list, or an instance of a class extending
+/// `Array` (a list of that class).
+pub(crate) fn js_array(rt: &Rt, value: Value) -> Option<Gc<List>> {
+    if let Some(items) = Gc::<List>::exact(value) {
+        return Some(items);
+    }
+    let items = Gc::<List>::downcast(value)?;
+    globals::is_array_subclass_instance(rt, value).then_some(items)
+}
+
 /// Positional argument `index`, or `undefined` when missing.
 pub(crate) fn arg(args: &[Value], index: usize) -> Value {
     args.get(index).copied().unwrap_or(Value::UNDEFINED)
@@ -525,6 +548,8 @@ pub(crate) fn native_takes_this(value: Value) -> bool {
             || iterators::takes_this(def)
             || web::takes_this(def)
             || bigint::takes_this(def)
+            || class_prototype::takes_this(def)
+            || globals::takes_this(def)
     })
 }
 
@@ -631,6 +656,24 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
         if typed_array::append_own_keys(rt, obj, out)? {
             return Ok(out);
         }
+        let class_keys = match function_props::js_function(obj) {
+            Some(function) => Some(function_props::own_keys(rt, function)?),
+            None => class_prototype::own_keys(rt, obj)?,
+        };
+        if let Some(keys) = class_keys {
+            roots.set(1, keys.value(rt));
+            let out = list::with_capacity(rt, list::len(keys))?;
+            for index in 0..list::len(keys) {
+                let key = list::item_at(keys, index).expect("own key");
+                if key.is_str()
+                    && (!enumerable_only
+                        || properties::reflect_own(rt, obj, key)?.is_some_and(properties::Property::enumerable))
+                {
+                    list::append(rt, out, key)?;
+                }
+            }
+            return Ok(out);
+        }
         if let Some(storage) = Gc::<Dict>::downcast(obj) {
             let filter = enumerable_only && dict::metadata(storage).is_some();
             object_literal::visit_dict_keys(rt, storage, false, |rt, original, key| {
@@ -642,7 +685,7 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
             if !enumerable_only {
                 lazy_globals::append_names(rt, obj, out)?;
             }
-        } else if let Some(items) = Gc::<List>::exact(obj) {
+        } else if let Some(items) = js_array(rt, obj) {
             array_props::append_own_keys(rt, items, out, enumerable_only)?;
         } else if let Some(items) = arguments::items(rt, obj) {
             for index in 0..list::len(items) {
@@ -664,14 +707,32 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
                 let key = name(rt, "length")?;
                 list::append(rt, out, key)?;
             }
+        } else if descr::native_def(obj).is_some() {
+            native_props::append_own_keys(rt, obj, out, enumerable_only)?;
         } else if is_js_object(obj) {
             let dunder = name(rt, "__dict__")?;
             if let Some(namespace) = attribute::getattr_opt(rt, obj, dunder)?
                 && let Some(storage) = Gc::<Dict>::downcast(namespace)
             {
+                let filter = enumerable_only && dict::metadata(storage).is_some();
                 let mut cursor = 0;
                 while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-                    if key.is_str() {
+                    // An error's stack slot stands for its own non-enumerable `originalLine`,
+                    // …, `stack`, at the slot's place.
+                    if globals::is_stack_slot(key) {
+                        if !enumerable_only
+                            && let Some(keys) = globals::virtual_stack_keys(rt, storage)?
+                            && globals::is_stack_slot_primary(key)
+                        {
+                            for shown in keys {
+                                list::append(rt, out, shown)?;
+                            }
+                        }
+                        continue;
+                    }
+                    if key.is_str()
+                        && (!filter || properties::own(rt, storage, key)?.is_some_and(properties::Property::enumerable))
+                    {
                         list::append(rt, out, key)?;
                     }
                 }
@@ -934,6 +995,27 @@ fn js_initializer(class: Gc<Type>) -> Option<Gc<Function>> {
 }
 
 /// `new ctor(...args)`.
+/// `super(...args)` of a class extending the function `ctor`, with the instance `this`
+/// already allocated: a JS function runs with `this` bound (an object result replaces
+/// `this`); any other constructor (a native, the `Function` constructor, a bound function or
+/// proxy) constructs normally and its result replaces `this`.
+pub(crate) fn construct_with_receiver(rt: &mut Rt, ctor: Value, this: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(function) = Gc::<Function>::exact(ctor)
+        && function.code().has_flags(CodeFlags::JS)
+    {
+        return call_this(rt, ctor, this, args);
+    }
+    construct(rt, ctor, args)
+}
+
+/// `new ctor(...args)` from native code.
+pub(crate) fn construct(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    let mut all = Vec::with_capacity(args.len() + 1);
+    all.push(ctor);
+    all.extend_from_slice(args);
+    js_new(rt, Value::NONE, &all)
+}
+
 fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let ctor = args[0];
     let rest = &args[1..];
@@ -958,6 +1040,12 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(value) = typed_array::construct(rt, ctor, rest)? {
         return Ok(value);
     }
+    if let Some(value) = globals::construct(rt, ctor, rest)? {
+        return Ok(value);
+    }
+    if let Some(value) = weak_refs::construct(rt, ctor, rest)? {
+        return Ok(value);
+    }
     if let Some(ty) = Gc::<Type>::downcast(ctor) {
         if let Some(JsNewPlan::Class(_, init)) = js_class_new_plan(rt, ty) {
             return crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
@@ -973,7 +1061,7 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         if !typeops::uses_default_type_call(rt, ty) || typeops::instantiation_disallowed(rt, ty) {
             return call::call(rt, ctor, rest, Value::NONE);
         }
-        if ty.js_prototype.get().is_unbound() && js_initializer(ty).is_none() {
+        if !class_prototype::is_js_class(ty) && js_initializer(ty).is_none() {
             return call::call(rt, ctor, rest, Value::NONE);
         }
         // A custom __new__ or metaclass descriptor may return a different type,
@@ -1055,7 +1143,19 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         return Ok(Value::TRUE);
     }
+    if let Some(outcome) = class_prototype::delete_property(rt, obj, key)? {
+        properties::strict(rt, outcome)?;
+        return Ok(Value::TRUE);
+    }
+    if let Some(function) = function_props::js_function(obj) {
+        let outcome = function_props::delete(rt, function, key)?;
+        properties::strict(rt, outcome)?;
+        return Ok(Value::TRUE);
+    }
     if control::is_iterator_key(rt, key) && control::set_iterator_property(rt, obj, None)? {
+        return Ok(Value::TRUE);
+    }
+    if native_props::delete(rt, obj, key)?.is_some() {
         return Ok(Value::TRUE);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
@@ -1063,7 +1163,7 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         lazy_globals::delete(rt, obj, key);
         return Ok(Value::TRUE);
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
+    if let Some(items) = js_array(rt, obj) {
         return Ok(Value::from_bool(array_props::delete(rt, items, key)?));
     }
     if symbols::is_symbol(rt, key) {
@@ -1076,8 +1176,16 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     if obj.is_obj() {
         let key = js_to_string(rt, key)?;
-        if let Some(deleted) = class_prototype::delete_property(rt, obj, key)? {
-            return Ok(Value::from_bool(deleted));
+        if globals::is_stack_key(key) {
+            // An error's stack properties become ordinary own properties first.
+            globals::materialize_stack(rt, obj)?;
+            if let Some(storage) = objects::attrs::existing_dict(rt, obj)
+                && dict::lookup(rt, storage, key)?.is_some()
+            {
+                dict::delitem(rt, storage, key)?;
+                properties::forget(rt, storage, key)?;
+                return Ok(Value::TRUE);
+            }
         }
         if attribute::getattr_opt(rt, obj, key)?.is_some() {
             attribute::delattr(rt, obj, key)?;
@@ -1089,6 +1197,22 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// `for (k in obj)`: own then inherited enumerable string keys, without duplicates.
 fn js_enum_keys(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
     let out = own_keys(rt, obj)?;
+    if Gc::<Dict>::downcast(obj).is_none() && class_prototype::has_view(rt.type_of(obj)) {
+        return abi::rooted(rt, 3, |rt, roots| {
+            roots.set(0, obj);
+            roots.set(1, out.value(rt));
+            let seen = dict::new(rt)?;
+            roots.set(2, seen);
+            let seen = Gc::<Dict>::exact(seen).expect("fresh dict");
+            let all = string_keys(rt, obj, false)?;
+            for index in 0..list::len(all) {
+                let key = list::item_at(all, index).unwrap_or(Value::UNDEFINED);
+                dict::setitem(rt, seen, key, Value::TRUE)?;
+            }
+            class_prototype::append_inherited_keys(rt, obj, seen, out)?;
+            Ok(out.value(rt))
+        });
+    }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         let mut proto = properties::prototype_or_default(rt, storage);
         let seen = dict::new(rt)?;
@@ -1269,6 +1393,10 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:bun-test-native" {
         return bun_test_native::module(vm_of(rt));
+    }
+    #[cfg(unix)]
+    if spec == "internal:ffi" {
+        return ffi::module(vm_of(rt));
     }
     if spec == "internal:py" {
         return pyglue::module(vm_of(rt));

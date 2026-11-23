@@ -1,0 +1,35 @@
+CFunction,CString,FFIType,JSCallback,cc,default,dlopen,linkSymbols,native,ptr,read,suffix,toArrayBuffer,toBuffer,viewSource CFunction,CString,FFIType,JSCallback,dlopen,linkSymbols,native,ptr,read,suffix,toArrayBuffer,toBuffer,viewSource,cc
+dylib 14 5 12 21 61
+ptr 2
+toArrayBuffer 1
+toBuffer 1
+viewSource 2
+dlopen 2
+linkSymbols 1
+CFunction 1
+cc 1
+CString 3
+JSCallback 2
+u8 2
+i64 2
+dlopen 1
+callback 0
+f32,f64,i16,i32,i64,i8,intptr,ptr,u16,u32,u64,u8 dlopen,callback false
+Error Deprecated. Use new JSCallback(options, fn) instead
+close close close,symbols true
+[object FFI] Symbol(Symbol.toStringTag) {"get":"fn:get symbols/0","enumerable":true,"configurable":false} {"value":"fn:close/0","writable":true,"enumerable":true,"configurable":false} {"value":"fn:bound close/0","writable":true,"enumerable":true,"configurable":true}
+bound close 0 true add_i32,get_counter true {"value":"fn:add_i32/2","writable":true,"enumerable":true,"configurable":true}
+length,name,ptr,native add_i32 2 number true {"value":"address","writable":false,"enumerable":false,"configurable":false} {"value":"fn:add_i32/2","writable":false,"enumerable":false,"configurable":false} {"value":"add_i32","writable":false,"enumerable":false,"configurable":true} {"value":2,"writable":false,"enumerable":false,"configurable":true}
+function add_i32() { [native code] } function true
+close bad this: TypeError Expected this to be instanceof FFI, but received an instance of Object
+symbols bad this: TypeError The FFI.symbols getter can only be used on instances of FFI
+ptr,threadsafe true constructor,close Symbol(Symbol.toPrimitive),Symbol(Symbol.dispose) object
+{"value":"address","writable":false,"enumerable":false,"configurable":false} {"value":false,"writable":false,"enumerable":false,"configurable":false} true true true
+null 0 0
+TypeError JSCallback.prototype.close called on an incompatible receiver
+5 CFunction0 2 length,name,ptr,native,close true true closeJSCFFICFunction 0 {"value":"fn:closeJSCFFICFunction/0","writable":true,"enumerable":true,"configurable":true}
+9 CFunction1
+true  0,a a 2 4 0
+function length,name undefined string
+"AB" false string "" ""
+string 2 string

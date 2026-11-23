@@ -656,6 +656,9 @@ pub struct MethodDef {
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
+    /// The JavaScript `length` of the function, when it is not the arity the body's
+    /// [`NativeFn`] implies (`Math.max.length` is 2).
+    pub js_length: Option<u16>,
 }
 
 /// A builtin whose call the interpreter or trace recorder may answer inline for exact argument types,
@@ -708,6 +711,7 @@ impl MethodDef {
             probe: None,
             sig: None,
             data: 0,
+            js_length: None,
         }
     }
 
@@ -799,6 +803,12 @@ impl MethodDef {
     /// Supplies the typed entry compiled code calls directly ([`MethodDef::sig`]).
     pub const fn with_sig(mut self, sig: &'static crate::NativeSig) -> Self {
         self.sig = Some(sig);
+        self
+    }
+
+    /// The same entry with the JavaScript `length` `length` ([`MethodDef::js_length`]).
+    pub const fn with_js_length(mut self, length: u16) -> Self {
+        self.js_length = Some(length);
         self
     }
 

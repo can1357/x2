@@ -49,13 +49,12 @@ pub(super) fn load(vm: &mut VmThread, specifier: &str) -> PyResult<Value> {
     let index = LIBRARY
         .binary_search_by_key(&specifier, |&(name, _)| name)
         .map_err(|_| vm.rt.raise(Exc::ModuleNotFoundError, format_args!("Unknown builtin module '{specifier}'")))?;
-    let cache = match Gc::<Dict>::exact(vm.state(&LOADED)) {
-        Some(cache) => cache,
-        None => {
-            let value = dict::new(&mut vm.rt)?;
-            vm.set_state(&LOADED, value);
-            Gc::<Dict>::exact(value).expect("fresh dict")
-        }
+    let cache = if let Some(cache) = Gc::<Dict>::exact(vm.state(&LOADED)) {
+        cache
+    } else {
+        let value = dict::new(&mut vm.rt)?;
+        vm.set_state(&LOADED, value);
+        Gc::<Dict>::exact(value).expect("fresh dict")
     };
     let key = new_str(&mut vm.rt, specifier)?;
     if let Some(value) = dict::lookup(&mut vm.rt, cache, key)? {

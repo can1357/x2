@@ -57,7 +57,8 @@ static GLOBAL_FUNCTIONS: &[MethodDef] = &[MethodDef::method(
         max: NativeFn::VARARGS,
         f: indirect_eval,
     },
-)];
+)
+.with_js_length(1)];
 
 static FUNCTION_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Positional {
     min: 0,

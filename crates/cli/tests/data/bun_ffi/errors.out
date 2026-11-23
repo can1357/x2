@@ -1,0 +1,130 @@
+dlopen no lib !! Error "ERR_DLOPEN_FAILED" "Failed to open library \"libnonexistent12345.so\": <dlerror>" dlopen 0 false
+dlopen no opts !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object with symbol names"   true
+dlopen null opts !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object with symbol names"   true
+dlopen num opts !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object with symbol names"   true
+dlopen empty !! TypeError "ERR_INVALID_ARG_TYPE" "Expected at least one symbol"   true
+dlopen empty name !! TypeError "ERR_INVALID_ARG_TYPE" "Invalid library name"   true
+dlopen undefined name !! TypeError "ERR_INVALID_ARG_TYPE" "Expected string"   true
+dlopen missing sym !! TypeError "ERR_INVALID_ARG_TYPE" "Symbol \"nope_sym\" not found in \"/tmp/bunprobe/libfixture.dylib\""   true
+dlopen sym not obj !! TypeError "ERR_INVALID_ARG_VALUE" "Expected an object for key \"add_i32\""   true
+dlopen args not array !! Error undefined "Expected an object with \"args\" as an array"   false
+dlopen args obj !! Error undefined "Expected an object with \"args\" as an array"   false
+dlopen arg null !! Error undefined "param must be a string (type name) or number"   false
+dlopen arg bad int !! Error undefined "invalid ABI type"   false
+dlopen arg 18 !! TypeError "ERR_INVALID_ARG_TYPE" "napi_env / napi_value are only supported in bun:ffi cc() (compiled C source), not in dlopen/linkSymbols/CFunction/JSCallback"   true
+dlopen arg 19 !! TypeError "ERR_INVALID_ARG_TYPE" "napi_env / napi_value are only supported in bun:ffi cc() (compiled C source), not in dlopen/linkSymbols/CFunction/JSCallback"   true
+dlopen arg float !! Error undefined "param must be a string (type name) or number"   false
+dlopen arg bool !! Error undefined "param must be a string (type name) or number"   false
+dlopen arg bad str !! TypeError "ERR_INVALID_ARG_VALUE" "Unknown type wat"   true
+dlopen arg void !! TypeError undefined "bun:ffi: unsupported signature"   true
+dlopen 33 args !! TypeError undefined "bun:ffi: unsupported signature"   true
+dlopen ret bad !! TypeError "ERR_INVALID_ARG_VALUE" "Unknown return type wat"   true
+dlopen ret 99 !! Error undefined "invalid ABI type"   false
+dlopen ret buffer !! Error undefined "Cannot return a buffer to JavaScript (since byteLength and byteOffset are unknown)"   false
+dlopen ret buffer_length !! Error undefined "buffer_length is an argument-only type; it cannot be a return type"   false
+dlopen ret napi_env !! Error undefined "Cannot return napi_env to JavaScript: a napi_env is an in-parameter for cc()-compiled C, never a return value"   false
+dlopen ret napi_value !! TypeError "ERR_INVALID_ARG_TYPE" "napi_env / napi_value are only supported in bun:ffi cc() (compiled C source), not in dlopen/linkSymbols/CFunction/JSCallback"   true
+dlopen ret obj !! TypeError "ERR_INVALID_ARG_VALUE" "Unknown return type [object Object]"   true
+dlopen ret bool true !! TypeError "ERR_INVALID_ARG_VALUE" "Unknown return type true"   true
+linkSymbols no ptr !! TypeError "ERR_INVALID_ARG_TYPE" "Symbol \"myFunction\" is missing a \"ptr\" field. When using linkSymbols() or CFunction(), you must provide a \"ptr\" field with the memory address of the native function."   true
+linkSymbols non-obj !! TypeError "ERR_INVALID_ARG_VALUE" "Expected an object for key \"foo\""   true
+linkSymbols str ptr !! TypeError "ERR_INVALID_ARG_TYPE" "Symbol \"fn\" is missing a \"ptr\" field. When using linkSymbols() or CFunction(), you must provide a \"ptr\" field with the memory address of the native function."   true
+linkSymbols empty !! TypeError "ERR_INVALID_ARG_TYPE" "Expected at least one symbol"   true
+linkSymbols undefined !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object with symbol names"   true
+linkSymbols bigint ptr 0 !! TypeError "ERR_INVALID_ARG_TYPE" "ptr is out of range."   true
+linkSymbols bigint huge !! TypeError "ERR_INVALID_ARG_TYPE" "ptr is out of range."   true
+CFunction no ptr !! TypeError "ERR_INVALID_ARG_TYPE" "Symbol \"CFunction\" is missing a \"ptr\" field. When using linkSymbols() or CFunction(), you must provide a \"ptr\" field with the memory address of the native function."   true
+CFunction undefined !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object with a \"ptr\""   true
+CFunction napi !! TypeError "ERR_INVALID_ARG_TYPE" "napi_env / napi_value are only supported in bun:ffi cc() (compiled C source), not in dlopen/linkSymbols/CFunction/JSCallback"   true
+JSCallback no fn !! TypeError "ERR_INVALID_ARG_TYPE" "Expected callback function"   true
+JSCallback no opts !! TypeError "ERR_INVALID_ARG_TYPE" "Expected object"   true
+JSCallback fn obj !! TypeError "ERR_INVALID_ARG_TYPE" "Expected callback function"   true
+JSCallback napi !! TypeError "ERR_INVALID_ARG_TYPE" "napi_env / napi_value are only supported in bun:ffi cc() (compiled C source), not in dlopen/linkSymbols/CFunction/JSCallback"   true
+JSCallback buffer_length !! TypeError "ERR_INVALID_ARG_TYPE" "buffer_length is only supported for bun:ffi dlopen/linkSymbols/CFunction arguments (the engine reads the view's byteLength at call time), not in cc(), viewSource, or JSCallback"   true
+JSCallback void arg !! TypeError undefined "bun:ffi: unsupported callback signature"   true
+JSCallback call !! TypeError undefined "Cannot call a class constructor JSCallback without |new|"   true
+viewSource undefined !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object with symbol names"   true
+viewSource num !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object with symbol names"   true
+viewSource cb num !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an object"   true
+viewSource bl !! TypeError "ERR_INVALID_ARG_TYPE" "buffer_length is only supported for bun:ffi dlopen/linkSymbols/CFunction arguments (the engine reads the view's byteLength at call time), not in cc(), viewSource, or JSCallback"   true
+cc undefined !! Error undefined "Expected options to be an object"   false
+cc no source !! Error undefined "Expected source to be a string to a file path"   false
+cc no symbols !! TypeError "ERR_INVALID_ARG_TYPE" "The \"symbols\" argument must be of type object. Received undefined"   true
+cc symbols num !! TypeError "ERR_INVALID_ARG_TYPE" "The \"symbols\" argument must be of type object. Received type number (5)"   true
+cc empty symbols !! Error undefined "Expected at least one exported symbol"   false
+cc bad library !! TypeError "ERR_INVALID_ARG_TYPE" "The \"library\" argument must be of type array of strings. Received type number (5)"   true
+cc bad library item !! TypeError "ERR_INVALID_ARG_TYPE" "The \"library\" argument must be of type array of strings. Received type number (5)"   true
+cc bad flags !! TypeError "ERR_INVALID_ARG_TYPE" "The \"flags\" argument must be of type string. Received type number (5)"   true
+cc bad flags item !! TypeError "ERR_INVALID_ARG_TYPE" "The \"flags\" argument must be of type array of strings. Received null"   true
+cc bad include !! TypeError "ERR_INVALID_ARG_TYPE" "The \"include\" argument must be of type array of strings. Received an instance of Object"   true
+cc empty source list !! TypeError "ERR_INVALID_ARG_VALUE" "The \"source\" argument must have at least one file. Received an instance of Array"   true
+cc bad source !! TypeError "ERR_INVALID_ARG_TYPE" "The \"source\" argument must be of type string. Received type number (5)"   true
+cc bl !! TypeError "ERR_INVALID_ARG_TYPE" "buffer_length is only supported for bun:ffi dlopen/linkSymbols/CFunction arguments (the engine reads the view's byteLength at call time), not in cc(), viewSource, or JSCallback"   true
+ptr() -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(0)
+ptr(5) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(0)
+ptr(ab0) -> returned TypeError ERR_INVALID_ARG_TYPE ArrayBufferView must have a length > 0. A pointer to empty memory doesn't work
+ptr(u8 0) -> returned TypeError ERR_INVALID_ARG_TYPE ArrayBufferView must have a length > 0. A pointer to empty memory doesn't work
+ptr(off str) -> returned TypeError ERR_INVALID_ARG_TYPE Expected number for byteOffset
+ptr(off oob) -> returned TypeError ERR_INVALID_ARG_TYPE byteOffset out of bounds
+ptr(off end) -> number
+ptr(off neg huge) -> returned TypeError ERR_INVALID_ARG_TYPE Pointer must not be 0
+ptr({}) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(34)
+ptr(str) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(2)
+ptr(fn) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(36)
+ptr(sym) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(4)
+ptr(big) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(3)
+ptr(arr) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(46)
+ptr(err) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(41)
+ptr(map) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(88)
+ptr(date) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(73)
+ptr(re) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(72)
+ptr(promise) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(87)
+read.u8() !! TypeError "ERR_INVALID_ARG_TYPE" "Expected a pointer"   true
+read.u8(0) !! TypeError "ERR_INVALID_ARG_TYPE" "ptr cannot be zero, that would segfault Bun :("   true
+read.u8(str) !! TypeError "ERR_INVALID_ARG_TYPE" "Expected a pointer"   true
+read.u8(p, str) !! TypeError "ERR_INVALID_ARG_TYPE" "Expected number for byteOffset"   true
+read.u8(p, inf) !! TypeError "ERR_INVALID_ARG_TYPE" "byteOffset must be a finite number"   true
+read.u8(0n) !! TypeError "ERR_INVALID_ARG_TYPE" "Expected a pointer"   true
+read.u8(p, -p) !! TypeError "ERR_INVALID_ARG_TYPE" "ptr cannot be zero, that would segfault Bun :("   true
+CString(-1) !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a number."   true
+CString(str) !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a number."   true
+CString(p, str) !! TypeError "ERR_INVALID_ARG_TYPE" "Expected number for byteOffset"   true
+CString(p, 0, 0) !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toBuffer none !! TypeError "ERR_INVALID_ARG_TYPE" "Missing argument"   true
+toBuffer str !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a number."   true
+toBuffer neg !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a number."   true
+toBuffer zero !! TypeError "ERR_INVALID_ARG_TYPE" "ptr cannot be zero, that would segfault Bun :("   true
+toBuffer big !! TypeError "ERR_INVALID_ARG_TYPE" "ptr is out of range."   true
+toBuffer sentinel !! TypeError "ERR_INVALID_ARG_TYPE" "ptr to invalid memory, that would segfault Bun :("   true
+toBuffer off str !! TypeError "ERR_INVALID_ARG_TYPE" "Expected number for byteOffset"   true
+toBuffer off obj !! TypeError "ERR_INVALID_ARG_TYPE" "Expected number for byteOffset"   true
+toBuffer off inf !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a finite number."   true
+toBuffer len str !! TypeError "ERR_INVALID_ARG_TYPE" "length must be a number."   true
+toBuffer len 0 !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toBuffer len -1 !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toBuffer len NaN !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toBuffer len 0.5 !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toBuffer len huge !! TypeError "ERR_INVALID_ARG_TYPE" "length exceeds max addressable memory. This usually means a bug in your code."   true
+toBuffer len over 4G !! RangeError undefined "Out of memory"   false
+toBuffer cb str !! TypeError "ERR_INVALID_ARG_TYPE" "Expected callback to be a C pointer (number or BigInt)"   true
+toBuffer cb str after data !! TypeError "ERR_INVALID_ARG_TYPE" "Expected callback to be a C pointer (number or BigInt)"   true
+toBuffer data str !! TypeError "ERR_INVALID_ARG_TYPE" "Expected user data to be a C pointer (number or BigInt)"   true
+toArrayBuffer none !! TypeError "ERR_INVALID_ARG_TYPE" "Missing argument"   true
+toArrayBuffer str !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a number."   true
+toArrayBuffer neg !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a number."   true
+toArrayBuffer zero !! TypeError "ERR_INVALID_ARG_TYPE" "ptr cannot be zero, that would segfault Bun :("   true
+toArrayBuffer big !! TypeError "ERR_INVALID_ARG_TYPE" "ptr is out of range."   true
+toArrayBuffer sentinel !! TypeError "ERR_INVALID_ARG_TYPE" "ptr to invalid memory, that would segfault Bun :("   true
+toArrayBuffer off str !! TypeError "ERR_INVALID_ARG_TYPE" "Expected number for byteOffset"   true
+toArrayBuffer off obj !! TypeError "ERR_INVALID_ARG_TYPE" "Expected number for byteOffset"   true
+toArrayBuffer off inf !! TypeError "ERR_INVALID_ARG_TYPE" "ptr must be a finite number."   true
+toArrayBuffer len str !! TypeError "ERR_INVALID_ARG_TYPE" "length must be a number."   true
+toArrayBuffer len 0 !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toArrayBuffer len -1 !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toArrayBuffer len NaN !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toArrayBuffer len 0.5 !! TypeError "ERR_INVALID_ARG_TYPE" "length must be > 0. This usually means a bug in your code."   true
+toArrayBuffer len huge !! TypeError "ERR_INVALID_ARG_TYPE" "length exceeds max addressable memory. This usually means a bug in your code."   true
+toArrayBuffer len over 4G !! RangeError undefined "Out of memory"   false
+toArrayBuffer cb str !! TypeError "ERR_INVALID_ARG_TYPE" "Expected callback to be a C pointer (number or BigInt)"   true
+toArrayBuffer cb str after data !! TypeError "ERR_INVALID_ARG_TYPE" "Expected callback to be a C pointer (number or BigInt)"   true
+toArrayBuffer data str !! TypeError "ERR_INVALID_ARG_TYPE" "Expected user data to be a C pointer (number or BigInt)"   true

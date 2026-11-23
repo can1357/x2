@@ -111,7 +111,7 @@ static CONSTRUCTOR_METHODS: &[MethodDef] = &[
     ),
 ];
 static REVOKE: MethodDef = MethodDef::method(
-    "revoke",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: revoke },
 );
 static BOUND_CALL: MethodDef = MethodDef::method(
@@ -125,19 +125,19 @@ const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
 }
 
 static REFLECT_FUNCTIONS: &[MethodDef] = &[
-    function("apply", reflect_apply),
-    function("construct", reflect_construct),
-    function("defineProperty", reflect_define_property),
-    function("deleteProperty", reflect_delete_property),
-    function("get", reflect_get),
-    function("getOwnPropertyDescriptor", reflect_get_own_property_descriptor),
-    function("getPrototypeOf", reflect_get_prototype_of),
-    function("has", reflect_has),
-    function("isExtensible", reflect_is_extensible),
-    function("ownKeys", reflect_own_keys),
-    function("preventExtensions", reflect_prevent_extensions),
-    function("set", reflect_set),
-    function("setPrototypeOf", reflect_set_prototype_of),
+    function("apply", reflect_apply).with_js_length(3),
+    function("construct", reflect_construct).with_js_length(2),
+    function("defineProperty", reflect_define_property).with_js_length(3),
+    function("deleteProperty", reflect_delete_property).with_js_length(2),
+    function("get", reflect_get).with_js_length(2),
+    function("getOwnPropertyDescriptor", reflect_get_own_property_descriptor).with_js_length(2),
+    function("getPrototypeOf", reflect_get_prototype_of).with_js_length(1),
+    function("has", reflect_has).with_js_length(2),
+    function("isExtensible", reflect_is_extensible).with_js_length(1),
+    function("ownKeys", reflect_own_keys).with_js_length(1),
+    function("preventExtensions", reflect_prevent_extensions).with_js_length(1),
+    function("set", reflect_set).with_js_length(3),
+    function("setPrototypeOf", reflect_set_prototype_of).with_js_length(2),
 ];
 
 static TYPE_CHECKS: &[MethodDef] = &[

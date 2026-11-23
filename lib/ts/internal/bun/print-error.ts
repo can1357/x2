@@ -689,7 +689,7 @@ function formatErrorInner(value: Dynamic, colors: boolean, options: FormatErrorO
 }
 
 /** The own-property block of `print_error_instance_body`: `name: value,` lines padded to the
- * longest name (at most 10), then ` code: "…"`; error-valued properties and `cause` are
+ * longest printed (enumerable) name (at most 10), then ` code: "…"`; error-valued properties and `cause` are
  * collected into `nested`, printed after the stack. */
 function errorProperties(
     error: Dynamic,
@@ -699,25 +699,22 @@ function errorProperties(
     visited: Set<unknown>,
     nested: Dynamic[],
 ): string {
-    const keys = Reflect.ownKeys(error).filter(
-        key => key !== "__js_stack__" && (typeof key === "symbol" || !/^(0|[1-9]\d*)$/.test(key)),
-    );
-    const fields = keys.filter(
+    const fields = Reflect.ownKeys(error).filter(
         key =>
+            (typeof key === "symbol" || !/^(0|[1-9]\d*)$/.test(key)) &&
             key !== "message" &&
             key !== "name" &&
             key !== "stack" &&
-            // x2 keeps an error's captured stack text in this own slot; JS never sees it in Bun.
-            key !== "__js_stack__" &&
-            !(key === "code" && code !== undefined),
+            !(key === "code" && code !== undefined) &&
+            Object.getOwnPropertyDescriptor(error, key)?.enumerable !== false,
     );
-    const longest = Math.min(10, Math.max(0, ...keys.map(key => String(key).length)));
+    const longest = Math.min(10, Math.max(0, ...fields.map(key => String(key).length)));
     let out = "";
     let first = true;
     let sawCause = false;
     for (const key of fields) {
         const descriptor = Object.getOwnPropertyDescriptor(error, key);
-        if (descriptor === undefined || !("value" in descriptor) || descriptor.enumerable === false) continue;
+        if (descriptor === undefined || !("value" in descriptor)) continue;
         const value = descriptor.value;
         const circular = value instanceof Error && (value === error || visited.has(value));
         if (value instanceof Error && !circular) {

@@ -13,7 +13,6 @@ use objects::number::UnaryOp;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::tuple;
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Exc, Gc, Name, PyResult, Rt, Slot, attribute, attrs, call, container, float, int,
@@ -244,7 +243,7 @@ pub fn js_to_string(rt: &mut Rt, val: Value) -> PyResult<Value> {
         v if v.is_bigint() => new_str(rt, &int::decimal_text(v)),
         v if !v.is_heap() => repr::to_str(rt, v),
         v if let Some(n) = bigint::integer(v) => new_str(rt, &int::decimal_text(n)),
-        v if symbols::is_symbol(rt, v) => Err(type_error(rt, "Cannot convert a Symbol value to a string")),
+        v if symbols::is_symbol(rt, v) => Err(type_error(rt, "Cannot convert a symbol to a string")),
         v => {
             let primitive = to_primitive(rt, v, PrimitiveHint::String)?;
             js_to_string(rt, primitive)
@@ -274,6 +273,13 @@ impl PrimitiveHint {
             Self::String => "string",
         }
     }
+}
+
+/// The JS prototype a class instance inherits after its class members: the prototype dict
+/// of the `String`/`Number`/`Boolean` it wraps or extends, or of the function its class
+/// extends.
+fn inherited_proto(rt: &Rt, obj: Value) -> Option<Value> {
+    globals::wrapper_proto(rt, obj).or_else(|| super::function_base::instance_proto(rt, obj))
 }
 
 /// `ToPrimitive`, including an object's well-known `Symbol.toPrimitive` hook.
@@ -310,7 +316,10 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
         && !val.is_list()
         && Gc::<Dict>::downcast(val).is_none()
         && !super::proxy::is_proxy(rt, val)
-        && super::iterators::instance_proto(rt, val).is_none();
+        && super::iterators::instance_proto(rt, val).is_none()
+        && !super::class_prototype::has_view(rt.type_of(val))
+        && !super::class_prototype::uses_class_prototype_protocol(rt, val)
+        && inherited_proto(rt, val).is_none();
     for method in order {
         let key = name(rt, method)?;
         let found = if is_python_object {
@@ -343,6 +352,12 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
             return function_text(rt, val);
         }
         if super::collections::is_iterator(rt, val) {
+            return super::protos::object_to_string(rt, Value::NONE, &[val]);
+        }
+        // A JS builtin's instance (`Map`, `WeakRef`, …) has no `toString` of its own but a
+        // `Symbol.toStringTag`: `Object.prototype.toString` answers `[object Tag]`.
+        let tag = symbols::to_string_tag(rt);
+        if !tag.is_unbound() && symbols::get(rt, val, tag)?.is_some_and(|tag| tag.is_str()) {
             return super::protos::object_to_string(rt, Value::NONE, &[val]);
         }
         return repr::to_str(rt, val);
@@ -637,7 +652,7 @@ fn add(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
             let (Some(left), Some(right)) = (Gc::<Str>::exact(left), Gc::<Str>::exact(right)) else {
                 return Err(rt.raise(Exc::SystemError, "ToString returned a non-string"));
             };
-            return string::concat(rt, left, right);
+            return string::concat_utf16(rt, left, right);
         }
         let (a, b) = (bigint::integer(pa), bigint::integer(pb));
         if a.is_some() || b.is_some() {
@@ -796,7 +811,7 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         let key = properties::key(rt, key)?;
         return super::proxy::has(rt, obj, key);
     }
-    let array = Gc::<List>::exact(obj);
+    let array = super::js_array(rt, obj);
     if array.is_some() && super::control::is_iterator_key(rt, key) {
         return Ok(super::control::iterator_property(rt, obj)?.is_some());
     }
@@ -829,22 +844,68 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         if super::array_props::has_own(rt, items, text)? {
             return Ok(true);
         }
-        let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
+        if Gc::<List>::exact(obj).is_none() && globals::array_subclass_member(rt, obj, text)?.is_some() {
+            return Ok(true);
+        }
+        let proto = super::array_props::array_prototype(rt, items);
         return Ok(lookup_chain(rt, proto, obj, text, false)?.is_some());
     }
     let key = js_to_string(rt, key)?;
+    if let Some(function) = super::function_props::js_function(obj)
+        && let Some(found) = super::function_props::lookup(rt, function, obj, key, false)?
+    {
+        return Ok(found.is_some());
+    }
+    match super::native_props::own(rt, obj, key)? {
+        super::native_props::Own::Present(_) => return Ok(true),
+        super::native_props::Own::Absent => {
+            let proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
+            if lookup_chain(rt, proto, obj, key, false)?.is_some() {
+                return Ok(true);
+            }
+        }
+        super::native_props::Own::NotNative => {}
+    }
     if let Some(found) = super::class_prototype::has_property(rt, obj, key)? {
         return Ok(found);
     }
-    let default_constructor = Gc::<Str>::exact(key)
-        .and_then(|text| super::class_prototype::default_instance_constructor(rt, obj, text));
-    Ok(attribute::getattr_opt(rt, obj, key)?.is_some() || default_constructor.is_some())
+    if attribute::getattr_opt(rt, obj, key)?.is_some() || globals::virtual_stack_property(rt, obj, key)?.is_some() {
+        return Ok(true);
+    }
+    if super::class_prototype::instance_lookup(rt, obj, key, false)?.flatten().is_some() {
+        return Ok(true);
+    }
+    match inherited_proto(rt, obj) {
+        Some(proto) => Ok(lookup_chain(rt, proto, obj, key, false)?.is_some()),
+        None => Ok(false),
+    }
 }
 
-/// `value instanceof ctor`.
+/// `value instanceof ctor` (`InstanceofOperator`).
 fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
+    if is_primitive(ctor) || symbols::is_symbol(rt, ctor) {
+        return Err(type_error(rt, "Right hand side of instanceof is not an object"));
+    }
+    if let Some(result) = has_instance_hook(rt, value, ctor)? {
+        return Ok(result);
+    }
     if let Some(ty) = Gc::<Type>::downcast(ctor) {
-        return Ok(instance_of_type(rt, value, ty));
+        if instance_of_type(rt, value, ty) {
+            return Ok(true);
+        }
+        // An object whose `[[Prototype]]` `Object.setPrototypeOf` replaced answers by its
+        // JS prototype chain.
+        let overridden = super::typed_array::prototype_override(rt, value).is_some()
+            || Gc::<List>::exact(value).is_some_and(|items| super::array_props::storage(items).is_some())
+            || super::function_props::js_function(value).is_some();
+        if !overridden || !super::class_prototype::has_view(ty) {
+            return Ok(false);
+        }
+        let target = super::class_prototype::prototype_of_class(rt, ty)?;
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, target);
+            has_instance_prototype_slow(rt, value, target)
+        });
     }
     if !is_callable(rt, ctor) {
         return Err(type_error(rt, "Right-hand side of 'instanceof' is not callable"));
@@ -882,6 +943,40 @@ fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
             has_instance_prototype_slow(rt, value, target)
         }),
     }
+}
+
+/// `ctor[Symbol.hasInstance](value)` as a boolean when `ctor` has that method (none of the
+/// builtin constructors does: their answer is `OrdinaryHasInstance`).
+fn has_instance_hook(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<Option<bool>> {
+    let key = symbols::has_instance(rt);
+    let handler = get_prop(rt, ctor, key)?;
+    if handler.is_undefined() || handler.is_none() {
+        return Ok(None);
+    }
+    if !is_callable(rt, handler) {
+        return Err(type_error(rt, "Symbol.hasInstance is not a function, undefined, or null"));
+    }
+    let result = super::call_this(rt, handler, ctor, &[value])?;
+    Ok(Some(js_truthy(result)))
+}
+
+/// Whether `ctor` has a `Symbol.hasInstance` method of its own or on `Function.prototype`
+/// that `instanceof` must call, read without running code (an accessor counts as one). The
+/// fast `instanceof` paths decline such constructors.
+pub fn has_instance_override(rt: &Rt, ctor: Value) -> bool {
+    let key = symbols::has_instance(rt);
+    if key.is_unbound() {
+        return false;
+    }
+    if let Some(ty) = Gc::<Type>::downcast(ctor) {
+        return mro::mro_types(ty).any(|base| {
+            dict::lookup_fast(rt, super::type_namespace(base), key).is_some_and(|found| found.is_some())
+        });
+    }
+    let own = attrs::existing_dict(rt, ctor)
+        .is_some_and(|namespace| dict::lookup_fast(rt, namespace, key).is_some_and(|found| found.is_some()));
+    own || Gc::<Dict>::downcast(state_rt(rt, &JS_FUNCTION_PROTO_KEY))
+        .is_some_and(|proto| dict::lookup_fast(rt, proto, key).is_some_and(|found| found.is_some()))
 }
 
 /// `OrdinaryHasInstance`'s prototype walk through `[[GetPrototypeOf]]`, for a chain that
@@ -939,6 +1034,9 @@ pub fn instance_of_type(rt: &Rt, value: Value, ty: Gc<Type>) -> bool {
 /// invoke Python or another callback. `None` leaves the entire operation to the VM.
 pub fn instance_of_function_fast(rt: &Rt, value: Value, ctor: Value) -> Option<bool> {
     Gc::<crate::function::Function>::exact(ctor)?;
+    if has_instance_override(rt, ctor) {
+        return None;
+    }
     if is_primitive(value) {
         return Some(false);
     }
@@ -974,7 +1072,7 @@ fn instance_prototype(rt: &Rt, value: Value) -> Value {
         return properties::prototype_or_default(rt, storage);
     }
     if Gc::<List>::exact(value).is_some() {
-        return state_rt(rt, &JS_ARRAY_PROTO_KEY);
+        return super::array_props::array_prototype(rt, Gc::<List>::exact(value).expect("an array"));
     }
     if Gc::<crate::function::Function>::exact(value).is_some() {
         return state_rt(rt, &JS_FUNCTION_PROTO_KEY);
@@ -991,6 +1089,11 @@ fn has_instance_prototype(rt: &Rt, value: Value, target: Value) -> Option<bool> 
             return None;
         }
         let proto = instance_prototype(rt, current);
+        // A class instance's chain (class prototype views, an extended function's
+        // prototype) is the caller's `[[GetPrototypeOf]]` walk.
+        if proto.is_undefined() && current.is_obj() && !symbols::is_symbol_value(current) {
+            return None;
+        }
         if proto.is_none() || proto.is_undefined() || proto.is_unbound() {
             return Some(false);
         }
@@ -1064,7 +1167,7 @@ pub(crate) fn lookup_array_index(rt: &mut Rt, items: Gc<List>, index: usize) -> 
     if let Some(value) = super::array_props::get_own(rt, items, key, receiver)? {
         return Ok(Some(value));
     }
-    let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
+    let proto = super::array_props::array_prototype(rt, items);
     lookup_chain(rt, proto, receiver, key, true)
 }
 
@@ -1104,6 +1207,14 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
 /// The symbol-keyed property `key` of `obj`; `read` runs accessors (`Get`), else it only
 /// reports presence (`HasProperty`).
 fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
+    if let Some(found) = super::class_prototype::property(rt, obj, key, read)? {
+        return Ok(found);
+    }
+    if let Some(function) = super::function_props::js_function(obj)
+        && let Some(found) = super::function_props::lookup(rt, function, obj, key, read)?
+    {
+        return Ok(found);
+    }
     if let Some(proto) = super::iterators::instance_proto(rt, obj) {
         return lookup_chain(rt, proto, obj, key, read);
     }
@@ -1113,24 +1224,48 @@ fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<
     if promise::is_promise(rt, obj) {
         return promise::js_symbol_lookup(rt, obj, key, read);
     }
-    if let Some(items) = Gc::<List>::exact(obj)
+    if let Some(items) = super::js_array(rt, obj)
         && let Some(storage) = super::array_props::storage(items)
         && let Some(property) = properties::own(rt, storage, key)?
     {
         return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::UNDEFINED)) };
     }
-    let prototype = if obj.is_list() {
-        Some(&JS_ARRAY_PROTO_KEY)
+    // An instance of a class extending `Array`: its class's symbol members, then
+    // `Array.prototype`.
+    if Gc::<List>::exact(obj).is_none() && globals::is_array_subclass_instance(rt, obj) {
+        if let Some(found) = symbols::get(rt, obj, key)? {
+            return Ok(Some(found));
+        }
+        let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
+        return lookup_chain(rt, proto, obj, key, read);
+    }
+    let prototype = if let Some(items) = Gc::<List>::exact(obj) {
+        Some(super::array_props::array_prototype(rt, items))
     } else if obj.is_str() {
-        Some(&JS_STRING_PROTO_KEY)
+        Some(state_rt(rt, &JS_STRING_PROTO_KEY))
+    } else if obj.is_int() || obj.is_float() {
+        Some(state_rt(rt, &JS_NUMBER_PROTO_KEY))
+    } else if obj.is_bool() {
+        Some(state_rt(rt, &globals::JS_BOOLEAN_PROTO_KEY))
     } else {
         None
     };
-    if let Some(prototype) = prototype {
-        let proto = state_rt(rt, prototype);
+    if let Some(proto) = prototype {
         return lookup_chain(rt, proto, obj, key, read);
     }
-    symbols::get(rt, obj, key)
+    if let Some(proto) = super::typed_array::prototype_override(rt, obj) {
+        return lookup_chain(rt, proto, obj, key, read);
+    }
+    if let Some(value) = symbols::get(rt, obj, key)? {
+        return Ok(Some(value));
+    }
+    if let Some(found) = super::class_prototype::instance_lookup(rt, obj, key, read)?.flatten() {
+        return Ok(Some(found));
+    }
+    match inherited_proto(rt, obj) {
+        Some(proto) => lookup_chain(rt, proto, obj, key, read),
+        None => Ok(None),
+    }
 }
 
 /// `obj.name` for the property name string `key`.
@@ -1188,7 +1323,7 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
     {
         return Ok(list::item_at(items, index).unwrap_or(Value::UNDEFINED));
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
+    if let Some(items) = super::js_array(rt, obj) {
         if text.is_some_and(|t| str_is(t, "length")) {
             return Ok(int_value(i64::try_from(list::len(items)).unwrap_or(i64::MAX)));
         }
@@ -1200,7 +1335,13 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
         if let Some(value) = super::array_props::get_own(rt, items, key, obj)? {
             return Ok(value);
         }
-        let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
+        // An instance of a class extending `Array`: its class members, then `Array.prototype`.
+        if Gc::<List>::exact(obj).is_none()
+            && let Some(value) = globals::array_subclass_member(rt, obj, key)?
+        {
+            return Ok(value);
+        }
+        let proto = super::array_props::array_prototype(rt, items);
         return Ok(lookup_chain(rt, proto, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     if let Some(string_value) = Gc::<Str>::exact(obj) {
@@ -1216,6 +1357,23 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
     if obj.is_int() || obj.is_float() || obj.is_bigint() {
         let proto = state_rt(rt, &JS_NUMBER_PROTO_KEY);
         return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
+    }
+    if obj.is_bool() {
+        let proto = state_rt(rt, &globals::JS_BOOLEAN_PROTO_KEY);
+        return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
+    }
+    // A `String` object's own `length` and indices (String exotic objects, §10.4.3).
+    if let Some(data) = globals::string_object_data(rt, obj)
+        && let Some(t) = text
+    {
+        if str_is(t, "length") {
+            return Ok(int_value(i64::try_from(string::utf16_len(data)).unwrap_or(i64::MAX)));
+        }
+        if let Some(index) = index_text(t)
+            && let Some(unit) = string::utf16_char_at(rt, data, index)?
+        {
+            return Ok(unit);
+        }
     }
     if bigint::integer(obj).is_some() {
         let proto = bigint::prototype(rt);
@@ -1236,19 +1394,36 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
             return Ok(value);
         }
     }
-    let default_constructor =
-        text.and_then(|text| super::class_prototype::default_instance_constructor(rt, obj, text));
+    if let Some(function) = super::function_props::js_function(obj)
+        && let Some(found) = super::function_props::lookup(rt, function, obj, key, true)?
+    {
+        return Ok(found.unwrap_or(Value::UNDEFINED));
+    }
+    if let super::native_props::Own::Present(property) = super::native_props::own(rt, obj, key)? {
+        return property.read(rt, obj);
+    }
     let found = match super::class_prototype::get_property(rt, obj, key)? {
         Some(found) => found,
-        None => attribute::getattr_opt(rt, obj, key)?,
+        None => attribute::getattr_opt(rt, obj, key)?.map(|value| unbind_js_method(rt, obj, value)),
     };
-    if let Some(value) = found.or(default_constructor) {
+    if let Some(value) = found {
         return Ok(value);
+    }
+    if let Some(value) = globals::virtual_stack_property(rt, obj, key)? {
+        return Ok(value);
+    }
+    if let Some(found) = super::class_prototype::instance_lookup(rt, obj, key, true)? {
+        return Ok(found.unwrap_or(Value::UNDEFINED));
     }
     if let Some(proto) = super::iterators::instance_proto(rt, obj)
         && let Some(value) = lookup_chain(rt, proto, obj, key, true)?
     {
         return Ok(value);
+    }
+    // `String`/`Number`/`Boolean` objects, and instances of classes extending them or a
+    // function, inherit that prototype dict after their class members.
+    if let Some(proto) = inherited_proto(rt, obj) {
+        return Ok(lookup_chain(rt, proto, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     if let Some(method) = promise::awaitable_lookup(rt, obj, key)? {
         return Ok(method);
@@ -1283,44 +1458,6 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
                 attribute::setattr(rt, obj, key, object)?;
                 return Ok(object);
             }
-        }
-    }
-    if let Some(t) = text
-        && let Some(state) = super::protos::bound_parts(obj)
-    {
-        let saved = tuple::as_slice(&state);
-        let (target, bound) = (saved[0], saved.len().saturating_sub(2));
-        if str_is(t, "length") {
-            let key = name(rt, "length")?;
-            let length = get_prop(rt, target, key)?;
-            let Some(length) = number_of(length) else { return Ok(int_value(0)) };
-            let remaining = if length.is_nan() { 0.0 } else { (length.trunc() - bound as f64).max(0.0) };
-            return Ok(number_value(remaining));
-        }
-        if str_is(t, "name") {
-            let key = name(rt, "name")?;
-            let target_name = get_prop(rt, target, key)?;
-            let shown = Gc::<Str>::exact(target_name).map_or_else(String::new, rust_text);
-            return new_str(rt, &format!("bound {shown}"));
-        }
-    }
-    if let Some(t) = text
-        && str_is(t, "length")
-        && let Some(def) = objects::descr::native_def(obj)
-    {
-        let body = match def.kind {
-            objects::typeobj::MethodKind::Method(body)
-            | objects::typeobj::MethodKind::StaticMethod(body)
-            | objects::typeobj::MethodKind::ClassMethod(body) => Some(body),
-            _ => None,
-        };
-        if let Some(body) = body {
-            let arity = match body {
-                objects::NativeFn::OneArg(_) => 1,
-                objects::NativeFn::Positional { min, .. } => i64::from(min),
-                _ => 0,
-            };
-            return Ok(int_value(arity));
         }
     }
     if is_callable(rt, obj) {
@@ -1393,10 +1530,18 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         return properties::set(rt, storage, key, val);
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
+    if let Some(items) = super::js_array(rt, obj) {
         return super::array_props::set(rt, items, key, val);
     }
-    if is_primitive(obj) || symbols::is_symbol(rt, obj) {
+    if is_primitive(obj) || symbols::is_symbol(rt, obj) || super::native_props::set(rt, obj, key, val)? {
+        return Ok(());
+    }
+    if super::class_prototype::set_property(rt, obj, key, val)? {
+        return Ok(());
+    }
+    if let Some(function) = super::function_props::js_function(obj)
+        && super::function_props::set(rt, function, key, val)?
+    {
         return Ok(());
     }
     symbols::set(rt, obj, key, val)
@@ -1411,11 +1556,16 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
     }
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     let text = Gc::<Str>::exact(key);
-    if let Some(items) = Gc::<List>::exact(obj) {
+    if let Some(items) = super::js_array(rt, obj) {
         if let Some(index) = text.and_then(index_text)
             && !list::is_js_locked(items)
         {
             return set_index(rt, items, index, val);
+        }
+        // A member a class extending `Array` declares (an accessor, a method) is assigned
+        // through the class.
+        if Gc::<List>::exact(obj).is_none() && globals::array_subclass_declares(rt, obj, key)? {
+            return attribute::setattr(rt, obj, key, val);
         }
         return super::array_props::set(rt, items, key, val);
     }
@@ -1424,10 +1574,50 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
         let what = if obj.is_none() { "null" } else { "undefined" };
         return Err(type_error(rt, format_args!("Cannot set properties of {what} (setting '{shown}')")));
     }
-    if is_primitive(obj) || super::class_prototype::set_property(rt, obj, key, val)? {
+    if globals::is_stack_key(key) {
+        // An error's stack properties become ordinary own properties before a store.
+        globals::materialize_stack(rt, obj)?;
+    }
+    if let Some(function) = super::function_props::js_function(obj)
+        && super::function_props::set(rt, function, key, val)?
+    {
         return Ok(());
     }
-    attribute::setattr(rt, obj, key, val)
+    if is_primitive(obj)
+        || super::native_props::set(rt, obj, key, val)?
+        || super::class_prototype::set_property(rt, obj, key, val)?
+    {
+        return Ok(());
+    }
+    match attribute::setattr(rt, obj, key, val) {
+        Err(_) if getter_only(rt, obj, key) && rt.catch(objects::Exc::AttributeError) => {
+            Err(type_error(rt, "Attempted to assign to readonly property."))
+        }
+        result => result,
+    }
+}
+
+/// A JS method read as a property (`const f = obj.method`) is the function itself: Python's
+/// attribute protocol binds a class's functions to the instance, which JS does at the call.
+fn unbind_js_method(rt: &Rt, obj: Value, value: Value) -> Value {
+    if let Some(method) = Gc::<objects::descr::BoundMethod>::downcast(value)
+        && method.receiver() == obj
+        && super::function_props::js_function(method.function()).is_some()
+        && super::class_prototype::has_view(rt.type_of(obj))
+    {
+        return method.function();
+    }
+    value
+}
+
+/// Whether `obj`'s class resolves `key` to an accessor without a setter, whose refused
+/// store is a JS `TypeError`.
+fn getter_only(rt: &Rt, obj: Value, key: Value) -> bool {
+    let Some(text) = Gc::<Str>::exact(key) else { return false };
+    mro::lookup_cached(rt, rt.type_of(obj), text).is_some_and(|found| {
+        rt.is_exact(found, BuiltinType::Property)
+            && objects::descr::cached_setter(found).is_none_or(|setter| setter.is_none())
+    })
 }
 
 /// Changes the JS array length, leaving any newly exposed indices absent.
@@ -1435,7 +1625,11 @@ pub fn resize_list(rt: &mut Rt, items: Gc<List>, length: usize) -> PyResult<()> 
     list::resize_js(rt, items, length)
 }
 
-/// `items[index] = val`, leaving any skipped indices absent.
+/// The largest array length, 2^32 − 1; array indices are below it.
+pub(crate) const MAX_ARRAY_LENGTH: usize = 4_294_967_295;
+
+/// `items[index] = val`, leaving any skipped indices absent. An `index` of 2^32 − 1 or more
+/// is no array index and stores an ordinary property.
 pub fn set_index(rt: &mut Rt, items: Gc<List>, index: usize, val: Value) -> PyResult<()> {
     let length = list::len(items);
     if index < length {
@@ -1443,8 +1637,10 @@ pub fn set_index(rt: &mut Rt, items: Gc<List>, index: usize, val: Value) -> PyRe
         unsafe { list::set_item_unchecked(rt, items, index, val) };
         return Ok(());
     }
-    if index > 1 << 32 {
-        return Err(super::range_error(rt, "Invalid array length"));
+    if index >= MAX_ARRAY_LENGTH {
+        // Not an array index (ECMA-262 §6.1.7): an ordinary property, length unchanged.
+        let key = integer_to_string(rt, i64::try_from(index).unwrap_or(i64::MAX))?;
+        return super::array_props::set(rt, items, key, val);
     }
     if index == length {
         return list::append(rt, items, val);
@@ -1461,6 +1657,27 @@ pub fn set_index(rt: &mut Rt, items: Gc<List>, index: usize, val: Value) -> PyRe
 /// # Errors
 /// `TypeError` on `undefined`/`null`; propagates lookup errors.
 pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, Value)> {
+    let loaded = load_method(vm, obj, name);
+    // `o[k](...)` and `o.m(...a)` compile to `o[k].call(o, ...)` and `o.m.apply(o, a)`: a
+    // callee that is not a function is reported as the call it stands for.
+    let failed = match &loaded {
+        Ok((method, _)) => !is_callable(&vm.rt, *method) && !is_callable(&vm.rt, obj),
+        Err(_) => obj.is_undefined() || obj.is_none(),
+    };
+    if failed
+        && Gc::<Str>::exact(name).is_some_and(|text| str_is(text, "call") || str_is(text, "apply"))
+        && super::call_errors::lowered_call(vm)
+    {
+        if loaded.is_err() {
+            vm.rt.clear_exception();
+        }
+        return Err(super::call_errors::not_a_function(vm, obj));
+    }
+    loaded
+}
+
+/// [`js_load_method_slow`] before the lowered-call check.
+fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, Value)> {
     let rt = &mut vm.rt;
     let with_receiver = |found: Option<Value>| match found {
         Some(method) if binds_receiver(method) => (method, obj),
@@ -1492,7 +1709,7 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
     if promise::is_promise(rt, obj) {
         return Ok(with_receiver(promise::js_lookup(rt, obj, key)?));
     }
-    if Gc::<List>::exact(obj).is_some() || Gc::<Str>::exact(obj).is_some() {
+    if super::js_array(rt, obj).is_some() || Gc::<Str>::exact(obj).is_some() {
         return Ok(with_receiver(Some(get_ordinary_prop(rt, obj, key)?)));
     }
     let proto = if obj.is_int() || obj.is_float() || obj.is_bigint() {
@@ -1514,6 +1731,15 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         if let Some(method) = chain_lookup(rt, proto, key)? {
             return Ok(with_receiver(Some(method)));
         }
+    }
+    if let Some(function) = super::function_props::js_function(obj)
+        && let Some(found) = super::function_props::lookup(rt, function, obj, key, true)?
+    {
+        return Ok(with_receiver(Some(found.unwrap_or(Value::UNDEFINED))));
+    }
+    if let super::native_props::Own::Present(property) = super::native_props::own(rt, obj, key)? {
+        let value = property.read(rt, obj)?;
+        return Ok(with_receiver(Some(value)));
     }
     if is_callable(rt, obj) && Gc::<Type>::downcast(obj).is_none() {
         let proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
@@ -1602,7 +1828,7 @@ fn prepare_property_key(rt: &mut Rt, object: Value, key: Value) -> PyResult<Valu
         || object.is_undefined()
         || (!is_primitive(object)
             && Gc::<Dict>::downcast(object).is_none()
-            && Gc::<List>::exact(object).is_none()
+            && super::js_array(rt, object).is_none()
             && (has_slot(rt, object, Slot::GetItem) || has_slot(rt, object, Slot::SetItem)))
     {
         return Ok(key);
@@ -1632,7 +1858,7 @@ pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     if arguments::items(rt, obj).is_some() {
         return get_ordinary_prop(rt, obj, key);
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
+    if let Some(items) = super::js_array(rt, obj) {
         if !key.is_str() && let Some(index) = canonical_index(key) {
             return Ok(lookup_array_index(rt, items, index)?.unwrap_or(Value::UNDEFINED));
         }
@@ -1696,7 +1922,7 @@ pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()>
     {
         return set_index(rt, items, index, val);
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
+    if let Some(items) = super::js_array(rt, obj) {
         if let Some(index) = array_index(rt, key)? {
             if list::is_js_locked(items) {
                 let key = integer_to_string(rt, index as i64)?;

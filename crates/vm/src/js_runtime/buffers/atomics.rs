@@ -27,19 +27,19 @@ const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
 }
 
 static FUNCTIONS: &[MethodDef] = &[
-    function("add", add),
-    function("and", and),
-    function("compareExchange", compare_exchange),
-    function("exchange", exchange),
-    function("isLockFree", is_lock_free),
-    function("load", load).with_sig(&LOAD),
-    function("notify", notify),
-    function("or", or),
+    function("add", add).with_js_length(3),
+    function("and", and).with_js_length(3),
+    function("compareExchange", compare_exchange).with_js_length(4),
+    function("exchange", exchange).with_js_length(3),
+    function("isLockFree", is_lock_free).with_js_length(1),
+    function("load", load).with_sig(&LOAD).with_js_length(2),
+    function("notify", notify).with_js_length(3),
+    function("or", or).with_js_length(3),
     function("pause", pause),
-    function("store", store),
-    function("sub", sub),
-    function("wait", wait),
-    function("xor", xor),
+    function("store", store).with_js_length(3),
+    function("sub", sub).with_js_length(3),
+    function("wait", wait).with_js_length(4),
+    function("xor", xor).with_js_length(3),
 ];
 
 /// Adds the `Atomics` namespace to the globals.

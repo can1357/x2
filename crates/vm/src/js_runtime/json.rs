@@ -18,8 +18,8 @@ use super::{
 };
 
 static JSON_FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("parse", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: parse }),
-    MethodDef::method("stringify", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: stringify }),
+    MethodDef::method("parse", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: parse }).with_js_length(2),
+    MethodDef::method("stringify", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: stringify }).with_js_length(3),
 ];
 
 /// The `JSON` namespace dict.

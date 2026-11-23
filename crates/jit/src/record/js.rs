@@ -38,6 +38,7 @@ use compiler::opflags::{
     JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TONUMERIC,
     JS_UNARY_TOSTRING, JS_UNARY_TYPEOF,
 };
+use objects::descr::NativeFunction;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -1102,6 +1103,7 @@ fn is_length(name: Gc<Str>) -> bool {
 /// generic step looks it up.
 fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
     object.is_heap()
+        && !is_native_function(object)
         && !object.is_str()
         && !object.is_bigint()
         && !primitive_obj(rec, object, &BIGINT_OBJ)
@@ -1110,6 +1112,13 @@ fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
         && AnyGen::downcast(object).is_none()
         && !js_runtime::uses_class_prototype_protocol(access::runtime(rec), object)
         && vm::js_runtime::buffers::typed_array(&object).is_none()
+}
+
+/// Whether `object` is a native function. Its JS own properties (`length`, `name`,
+/// expandos) live in a property dict the generic step consults before Python attributes
+/// and `Function.prototype`, so the recorder leaves its property accesses generic.
+fn is_native_function(object: Value) -> bool {
+    Gc::<NativeFunction>::downcast(object).is_some()
 }
 
 /// Whether `object` is a JS callable (matches `js_runtime::is_callable`) that is not a class,
@@ -1197,11 +1206,12 @@ type Property = Option<(Value, IrRef)>;
 /// falling back are read-only.
 ///
 /// Rooted prototypes past the receiver may carry data-only descriptors (a default
-/// `prototype`'s hidden `constructor`) for constant keys: their own and descriptor-table keys
-/// versions are guarded ([`access::guard_descriptor_table`]), the table pinning the
-/// `[[Prototype]]` override a miss follows (Generator.prototype's %IteratorPrototype%, an
-/// `Object.setPrototypeOf` target) and, before an inherited hit can be shadowed, default
-/// (writable) attributes of the key.
+/// `prototype`'s hidden `constructor`, a builtin prototype's non-enumerable methods): their
+/// keys version is guarded ([`access::guard_descriptor_table`]), pinning the `[[Prototype]]`
+/// override a miss follows (Generator.prototype's %IteratorPrototype%, an
+/// `Object.setPrototypeOf` target) and, for a constant key, writable data. A dynamic key
+/// needs every property writable data, except at `Object.prototype`, the chain's end, where
+/// only an accessor would change a read.
 fn chain_property(
     rec: &mut Recorder,
     mut object: Value,
@@ -1247,27 +1257,27 @@ fn chain_property(
                 } else {
                     // Elsewhere a dynamic key needs every property of the table's dict to be
                     // writable data (a builtin prototype's non-enumerable methods); the
-                    // guarded keys versions pin that and any `[[Prototype]]` override.
+                    // guarded keys version pins that and any `[[Prototype]]` override.
                     if !js_runtime::plain_writable(rt, map) {
                         return Ok(None);
                     }
-                    let Some((table, proto)) = js_runtime::descriptor_table(rt, map, None) else {
+                    let Some((_, proto)) = js_runtime::descriptor_table(rt, map, None) else {
                         return Ok(None);
                     };
                     override_proto = proto;
                     let receiver = rec.kobj(object)?;
-                    if !access::guard_descriptor_table(rec, receiver, map, table)? {
+                    if !access::guard_descriptor_table(rec, receiver, map)? {
                         return Ok(None);
                     }
                 }
             } else {
                 let shadowed = (!read && found.is_some()).then_some(name);
-                let Some((table, proto)) = js_runtime::descriptor_table(rt, map, shadowed) else {
+                let Some((_, proto)) = js_runtime::descriptor_table(rt, map, shadowed) else {
                     return Ok(None);
                 };
                 override_proto = proto;
                 let receiver = rec.kobj(object)?;
-                if !access::guard_descriptor_table(rec, receiver, map, table)? {
+                if !access::guard_descriptor_table(rec, receiver, map)? {
                     return Ok(None);
                 }
                 if read && let Some(observed) = found {
@@ -1295,8 +1305,8 @@ fn chain_property(
             return Ok(Some(Some((observed, IrRef::NONE_OPERAND))));
         }
         if let Some(proto) = override_proto {
-            // The descriptor table's guarded keys version pins the override (setting the
-            // prototype re-versions the table), as the VM's walk takes it first.
+            // The storage's guarded keys version pins the override (setting the
+            // prototype re-versions it), as the VM's walk takes it first.
             object = proto;
         } else if object.is_obj() {
             let proto = js_runtime::proto_dict_proto(access::runtime(rec), object);
@@ -1340,6 +1350,9 @@ fn named_property(
         if object.is_list() || object.is_str() {
             if js_runtime::canonical_index(key.value(rec)).is_some() {
                 return indexed_read(rec, slot, object, key);
+            }
+            if !is_length(text) && !guard_no_array_properties(rec, slot, object)? {
+                return Ok(None);
             }
             guard_key_name(rec, key)?;
             key = Operand::name(key.value(rec));
@@ -1433,6 +1446,10 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
     let (value, ctor) = (lhs.value(rec), rhs.value(rec));
     if let Some(class) = Gc::<Type>::downcast(ctor) {
         let rt = access::runtime(rec);
+        // A class with a `Symbol.hasInstance` method answers by calling it.
+        if js_runtime::has_instance_override(rt, ctor) || class.version.get() == 0 {
+            return generic::callg(rec, insn);
+        }
         let observed = js_runtime::instance_of_type(rt, value, class);
         let actual_version = value.is_heap().then(|| rt.type_of(value).version.get());
         if actual_version == Some(0) {
@@ -1441,6 +1458,9 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
         let expected = rec.kobj(ctor)?;
         let callable = rhs.load(rec)?;
         guard_identity(rec, callable, expected)?;
+        // Defining `Symbol.hasInstance` on the class (or a base) later changes its version.
+        let version = class.version.get();
+        crate::deps::guard_version(rec, ctor, expected, Field::TypeVersion, version, version)?;
         let object = lhs.load(rec)?;
         if let Some(version) = actual_version {
             access::guard_type_version(rec, object, version)?;
@@ -1463,8 +1483,9 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
     generic::callg(rec, insn)
 }
 
-/// The VM caps growing indexed writes independently of its existing list length.
-const MAX_LIST_INDEX: usize = 1 << 32;
+/// The largest array index (2^32 − 2): a larger index is an ordinary property, which the
+/// VM stores without changing the length.
+const MAX_LIST_INDEX: usize = 4_294_967_294;
 
 fn list_len(rec: &mut Recorder, list: IrRef) -> RecResult<IrRef> {
     rec.emit(IrOp::FLOAD, IrType::I64, list.0, Field::ListLen as u16)
@@ -1737,6 +1758,75 @@ fn guard_method_callee(rec: &mut Recorder, callee: IrRef, observed: Value) -> Re
     Ok(expected)
 }
 
+/// An array's own named properties and `[[Prototype]]` override (its JS-properties slot)
+/// precede `Array.prototype`: guard that the array in `slot` has none. `true` for other
+/// receivers; `false`, emitting nothing, when the recorded array has them.
+fn guard_no_array_properties(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<bool> {
+    let Some(items) = Gc::<List>::exact(object) else { return Ok(true) };
+    if list::js_properties(items).is_some() {
+        return Ok(false);
+    }
+    let receiver = rec.get(slot)?;
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+    let mask = access::k32(rec, objects::list::JS_PROPERTIES)?;
+    let flag = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = access::k32(rec, 0)?;
+    rec.guard(IrOp::EQ, flag, zero)?;
+    Ok(true)
+}
+
+/// A compiled JS function's own properties and `[[Prototype]]` override precede
+/// `Function.prototype` (`js_runtime::function_props`): before a method load takes
+/// `Function.prototype`'s member, guard that the receiver `object` (`receiver`) has none of
+/// those for `name`: no `__dict__`, or one without descriptor metadata (which holds a
+/// `[[Prototype]]` override) and without the key. `false`, emitting nothing, when the
+/// fast path cannot apply (`length`, `name` and `prototype` are virtual own properties).
+fn guard_no_own_function_state(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    object: Value,
+    name: Value,
+    text: Gc<Str>,
+) -> RecResult<bool> {
+    let Some(function) = Gc::<Function>::exact(object) else { return Ok(true) };
+    if !function.code().has_flags(compiler::CodeFlags::JS) {
+        return Ok(true);
+    }
+    let virtual_key = string::narrow_units(&text)
+        .is_some_and(|text| matches!(text, b"length" | b"name" | b"prototype"));
+    let rt = access::runtime(rec);
+    let Some(fields) = rt.fields(object) else { return Ok(false) };
+    if virtual_key || fields.is_empty() {
+        return Ok(false);
+    }
+    let offset = objects::layout::fields_offset(rt.type_of(object).layout().basic_size as usize);
+    let Ok(word) = u16::try_from((offset - abi::GcHeader::SIZE) / 8) else { return Ok(false) };
+    let observed = fields.get(0);
+    let storage = Gc::<Dict>::exact(observed);
+    if let Some(map) = storage
+        && (dict::metadata(map).is_some() || dict::find_fast(access::runtime(rec), map, name).is_none_or(|found| found.is_some()))
+    {
+        return Ok(false);
+    }
+    let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, word)?;
+    let loaded = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    if storage.is_none() {
+        let expected = rec.kval(observed)?;
+        rec.guard(IrOp::EQ, loaded, expected)?;
+        return Ok(true);
+    }
+    let unbound = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, loaded, unbound)?;
+    let none = rec.kval(Value::NONE)?;
+    rec.guard(IrOp::NE, loaded, none)?;
+    access::guard_plain_js_dict(rec, loaded)?;
+    let key = rec.kobj(name)?;
+    let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[loaded, key])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::EQ, actual, missing)?;
+    Ok(true)
+}
+
 /// `JS_LOAD_METHOD`: `R[A] = R[B].name`, `R[A+2] = receiver | NO_SELF`.
 fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
@@ -1769,7 +1859,11 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let key = Operand::name(name);
     let result = if let Some(proto) = primitive_proto(rec, object) {
         rec.get(insn.b)?;
-        chain_property(rec, proto, None, key, true)?
+        if guard_no_array_properties(rec, insn.b, object)? {
+            chain_property(rec, proto, None, key, true)?
+        } else {
+            None
+        }
     } else if js_runtime::exact_property_dict(access::runtime(rec), object).is_some() {
         chain_property(rec, object, Some(insn.b), key, true)?
     } else if AnyGen::downcast(object).is_some() {
@@ -1777,7 +1871,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
         let proto = vm(rec).state(&js_runtime::JS_GENERATOR_PROTO_KEY);
         chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
-    } else if js_checks_function_proto(rec, object) {
+    } else if js_checks_function_proto(rec, object) && !is_native_function(object) {
         let proto = js_runtime::function_proto(vm(rec));
         // The lookup order (prototype before Python attributes) is itself type sensitive.
         let version = access::runtime(rec).type_of(object).version.get();
@@ -1786,7 +1880,11 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         } else {
             let receiver = rec.get(insn.b)?;
             access::guard_type_version(rec, receiver, version)?;
-            chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+            if guard_no_own_function_state(rec, receiver, object, name, text)? {
+                chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+            } else {
+                None
+            }
         }
     } else {
         None

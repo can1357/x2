@@ -1,0 +1,33 @@
+char -5 -5 -5 number
+int8_t -42 -42 -42 number
+uint8_t 200 200 200 number
+int16_t -1234 -1234 -1234 number
+uint16_t 60000 60000 60000 number
+int32_t -123456 -123456 -123456 number
+uint32_t 4000000000 4000000000 4000000000 number
+int64_t -1099511627776n -1099511627776n -1099511627776n bigint
+uint64_t 9223372036854775808n 9223372036854775808n 9223372036854775808n bigint
+i64_fast -12345 -12345 -12345 number
+u64_fast 12345 12345 12345 number
+float 1.5 1.5 1.5 number
+double -2.25 -2.25 -2.25 number
+bool true true true boolean
+ptr 4096 4096 4096 number
+cstring null null null object
+5 42 -2147483648
+1.5 -0.5
+void calls 2
+false true
+HELLO FFI 
+-2199023255552n 9223372036854775809n
+8 8
+46 328350
+caught boom
+caught RangeError first calls 1
+after exception 46
+caught TypeError bun:ffi cannot convert argument to 'i32'
+42
+TypeError bun:ffi: expected a callback (a JSCallback or an FFI function) but got undefined/null
+true
+after call, after thread, callback 1, callback 7
+done

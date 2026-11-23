@@ -11,10 +11,10 @@ const RESERVED: &[u8] = b";/?:@&=+$,#";
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 static FUNCTIONS: &[MethodDef] = &[
-    function("encodeURI", encode::<true>),
-    function("encodeURIComponent", encode::<false>),
-    function("decodeURI", decode::<true>),
-    function("decodeURIComponent", decode::<false>),
+    function("encodeURI", encode::<true>).with_js_length(1),
+    function("encodeURIComponent", encode::<false>).with_js_length(1),
+    function("decodeURI", decode::<true>).with_js_length(1),
+    function("decodeURIComponent", decode::<false>).with_js_length(1),
 ];
 
 const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {

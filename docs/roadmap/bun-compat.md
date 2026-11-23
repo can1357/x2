@@ -188,8 +188,9 @@ into existence on a small namespace with an exact oracle: the C function's resul
      floats, pointers, bool), so a trace calls the library function with no wrapper.
    - Other kinds (`cstring`, `buffer`, `function`, `napi_env`/`napi_value`, `i64_fast`/`u64_fast`)
      get a conversion stub.
-   - Interpreter and generic calls go through per-signature trampolines, built with x2's
-     assembler or the libffi layer `_ctypes` already uses (ADR 0048).
+   - Interpreter and generic calls go through the same per-symbol C wrappers over boxed
+     values, compiled with the embedded TinyCC (ADR 0184,
+     `crates/vm/src/js_runtime/ffi/codegen.rs`).
 3. **Pointers and memory.**
    - `ptr`, `read.*` (`u8` … `f64`, `ptr`, `intptr`), `toArrayBuffer`, `toBuffer` and `CString`
      are natives with signatures. In traces, `read.*` becomes an IR load and `ptr` a field read
@@ -198,9 +199,10 @@ into existence on a small namespace with an exact oracle: the C function's resul
    - C-to-JS entry trampolines per signature, `threadsafe` callbacks through the JS host,
      `close()`.
    - Callback functions can't take fast calls, because they run JS.
-5. **`cc`, `viewSource`, `FFIType`, `suffix`.** `cc` compiles C at runtime, which needs a
-   decision: embed TinyCC like Bun (LGPL-2.1) or drive the system C compiler. `viewSource` shows
-   x2's generated stubs.
+5. **`cc`, `viewSource`, `FFIType`, `suffix`.** `cc` compiles C at runtime with the embedded
+   TinyCC (`crates/tcc`, ADR 0184), as Bun does; its `napi_env`/`napi_value` arguments go
+   through Node-API's hooks (`js_runtime::napi_hooks`). `viewSource` shows x2's generated
+   wrappers.
 
 **Gate.** `test/js/bun/ffi` passes on all three tiers. A loop calling a `dlopen`ed `add(i32, i32)`
 shows the typed call in the trace listing, with nothing written back. On `cargo x micro`, FFI

@@ -368,9 +368,12 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
         return Ok(super::function_props::prototype(rt, function));
     }
     if let Some(ty) = Gc::<Type>::downcast(object) {
+        // `Array` is a `list` subtype (so classes extending it make lists); its prototype
+        // is `Function.prototype` all the same.
         if let Some(base) = ty.base.get()
             && base != rt.ty(BuiltinType::Object)
             && base != rt.ty(BuiltinType::Exception)
+            && base != rt.ty(BuiltinType::List)
         {
             return Ok(base.value(rt));
         }
@@ -378,6 +381,12 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
     }
     if super::bigint::integer(object).is_some() {
         return Ok(super::bigint::prototype(rt));
+    }
+    if object.is_bool() {
+        return Ok(state_rt(rt, &super::globals::JS_BOOLEAN_PROTO_KEY));
+    }
+    if let Some(proto) = super::globals::wrapper_proto(rt, object) {
+        return Ok(proto);
     }
     if let Some(items) = Gc::<List>::exact(object) {
         return Ok(super::array_props::array_prototype(rt, items));
@@ -436,10 +445,10 @@ pub(super) fn object_extensible(rt: &Rt, object: Value) -> bool {
     if let Some(function) = super::function_props::js_function(object) {
         return super::function_props::extensible(rt, function);
     }
-    if let Some(items) = Gc::<List>::exact(object) {
+    if let Some(items) = super::js_array(rt, object) {
         return super::array_props::is_extensible(rt, items);
     }
-    match Gc::<Dict>::downcast(object) {
+    match Gc::<Dict>::downcast(object).or_else(|| super::native_props::storage(object)) {
         Some(storage) => extensible(rt, storage),
         None => is_js_object(object),
     }
@@ -455,11 +464,13 @@ pub(super) fn object_prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<
         super::function_props::prevent_extensions(rt, function)?;
         return Ok(true);
     }
-    if let Some(items) = Gc::<List>::exact(object) {
+    if let Some(items) = super::js_array(rt, object) {
         super::array_props::prevent_extensions(rt, items)?;
         return Ok(true);
     }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
+        prevent_extensions(rt, storage)?;
+    } else if let Some(storage) = super::native_props::materialize(rt, object)? {
         prevent_extensions(rt, storage)?;
     }
     Ok(true)
@@ -557,6 +568,11 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         }
         return own(rt, storage, key);
     }
+    match super::native_props::own(rt, object, key)? {
+        super::native_props::Own::Present(property) => return Ok(Some(property)),
+        super::native_props::Own::Absent => return Ok(None),
+        super::native_props::Own::NotNative => {}
+    }
     if let Some(value) = super::resource::own_field(rt, object, key) {
         return Ok(Some(Property::data(value, true, false, true)));
     }
@@ -566,7 +582,7 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
     if let Some(function) = super::function_props::js_function(object) {
         return super::function_props::own(rt, function, key);
     }
-    if let Some(items) = Gc::<List>::exact(object) {
+    if let Some(items) = super::js_array(rt, object) {
         return super::array_props::reflect_own(rt, items, key);
     }
     let text = Gc::<Str>::exact(key);
@@ -613,14 +629,12 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         if let Some(property) = own(rt, storage, key)? {
             return Ok(Some(property));
         }
-        // An error's lazily formatted stack slot is its own `stack` data property.
-        if Gc::<Str>::exact(key).is_some_and(|text| super::str_is(text, "stack"))
-            && super::globals::has_stack_slot(storage)
-        {
-            let value = rooted(rt, 1, |rt, roots| {
-                roots.set(0, object);
-                super::ops_helpers::get_prop(rt, object, key)
-            })?;
+        // An error's stack slot shows as its own `stack`, `line`, … data properties.
+        if let Some(value) = rooted(rt, 2, |rt, roots| {
+            roots.set(0, object);
+            roots.set(1, key);
+            super::globals::virtual_stack_property(rt, object, key)
+        })? {
             return Ok(Some(Property::data(value, true, false, true)));
         }
         return Ok(None);
@@ -1000,7 +1014,7 @@ pub(super) fn define_own(rt: &mut Rt, object: Value, key: Value, requested: &Des
     if let Some(storage) = Gc::<Dict>::downcast(object) {
         return define_checked(rt, storage, key, requested);
     }
-    if let Some(items) = Gc::<List>::exact(object) {
+    if let Some(items) = super::js_array(rt, object) {
         return super::array_props::define_own(rt, items, key, requested);
     }
     if let Some(outcome) = super::class_prototype::define_own(rt, object, key, requested)? {
@@ -1008,6 +1022,9 @@ pub(super) fn define_own(rt: &mut Rt, object: Value, key: Value, requested: &Des
     }
     if let Some(function) = super::function_props::js_function(object) {
         return super::function_props::define_own(rt, function, key, requested);
+    }
+    if let Some(storage) = super::native_props::materialize(rt, object)? {
+        return define_checked(rt, storage, key, requested);
     }
     if requested.accessor() {
         return Ok(Err("accessor properties are not supported"));

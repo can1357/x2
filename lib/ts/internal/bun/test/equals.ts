@@ -332,8 +332,8 @@ function errorsEqual(strict: boolean, stack: Stack, left: Dynamic, right: Dynami
     if (strict && runtimeTypeForCause(left.cause) !== runtimeTypeForCause(right.cause)) return false;
     if (strict && "cause" in left !== "cause" in right) return false;
     if (!deepEqualsAt(strict, left.cause, right.cause, stack, true)) return false;
-    // `.stack` is not compared; `__js_stack__` is x2's own enumerable copy of it.
-    const skipped = (key: PropertyKey) => key === "stack" || key === "__js_stack__";
+    // `.stack` is not compared.
+    const skipped = (key: PropertyKey) => key === "stack";
     const a1 = enumerableKeys(left);
     const a2 = enumerableKeys(right);
     if (strict && a1.length !== a2.length) return false;

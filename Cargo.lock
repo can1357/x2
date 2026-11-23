@@ -527,6 +527,7 @@ dependencies = [
  "objects",
  "pal",
  "regex 0.1.0",
+ "tcc",
  "ts",
  "unicode",
  "xutf",

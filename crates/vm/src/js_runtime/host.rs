@@ -625,6 +625,10 @@ pub(crate) fn is_idle(vm: &VmThread) -> bool {
         if super::fs_native::has_pending(&hv) {
             return false;
         }
+        #[cfg(unix)]
+        if super::ffi::threadsafe_queued() {
+            return false;
+        }
         h.refs.get() == 0
             && h.resumes.get() == 0
             && h.external_work.get() == 0
@@ -1634,6 +1638,7 @@ fn fire_exit(vm: &mut VmThread, hv: Value, code: i32) -> PyResult<i32> {
 fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
     let hv = host_value(vm)?;
     loop {
+        super::weak_refs::schedule_cleanups(vm)?;
         checkpoint(vm)?;
         if exit_requested(vm) {
             return Ok(());
@@ -1650,9 +1655,13 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
         run_io(vm, hv)?;
         run_immediates(vm, hv)?;
         aggressive_collection(vm, hv)?;
+        #[cfg(unix)]
+        super::ffi::run_threadsafe(vm, uncaught_pending)?;
         if exit_requested(vm) {
             return Ok(());
         }
+        // Cleanups of collections during these callbacks run before the loop can go idle.
+        super::weak_refs::schedule_cleanups(vm)?;
         if is_idle(vm) {
             super::tsconfig::flush_diagnostics(vm);
             if fire_idle(vm, hv)? {
@@ -1706,7 +1715,7 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     }
     #[cfg(unix)]
     {
-        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(3);
+        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(4);
         let watch = |fd: i32| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(fd) = super::fs_native::wait_handle(&hv) {
@@ -1721,9 +1730,14 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
             }
             descriptors.push(watch(reactor.fd()));
         }
+        // `bun:ffi` threadsafe callbacks posted from other threads.
+        if let Some(fd) = super::ffi::threadsafe_wait_handle() {
+            descriptors.push(watch(fd));
+        }
         if !descriptors.is_empty() {
             let result = vm.allow_threads(move || {
-                // SAFETY: the live host, its reactor and libuv own the descriptors across this wait.
+                // SAFETY: the live host, its reactor, libuv and the callback queue own the
+                // descriptors across this wait.
                 if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as libc::nfds_t, timeout) } < 0 {
                     Err(std::io::Error::last_os_error())
                 } else {
@@ -1748,6 +1762,10 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 fn has_any_work(vm: &VmThread, hv: Value) -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if super::fs_native::has_pending(&hv) {
+        return true;
+    }
+    #[cfg(unix)]
+    if super::ffi::threadsafe_queued() {
         return true;
     }
     let h = host_ref(&hv);
@@ -1865,6 +1883,8 @@ fn native_turns(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
 /// created; the Python-hosted main thread calls it at finalization): finishes promise chains
 /// and reports unhandled rejections; never waits for timers.
 pub fn on_thread_exit(vm: &mut VmThread) {
+    #[cfg(unix)]
+    super::ffi::release_thread();
     if existing(vm).is_none() {
         return;
     }

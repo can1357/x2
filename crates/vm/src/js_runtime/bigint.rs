@@ -481,7 +481,7 @@ const fn proto_method(
 }
 
 static PROTO_METHODS: &[MethodDef] = &[
-    proto_method("toString", to_string),
-    proto_method("toLocaleString", to_locale_string),
-    proto_method("valueOf", value_of),
+    proto_method("toString", to_string).with_js_length(0),
+    proto_method("toLocaleString", to_locale_string).with_js_length(0),
+    proto_method("valueOf", value_of).with_js_length(0),
 ];

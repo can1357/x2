@@ -915,6 +915,18 @@ pub fn data_view(value: &Value) -> Option<&JsDataView> {
     native::get::<JsDataView>(value)
 }
 
+/// The bytes a typed array or `DataView` views, for native code (`bun:ffi`): the first byte
+/// and the byte length; length 0 (at the buffer's current data address) while the view is
+/// detached or out of bounds. `None` for other values.
+pub(crate) fn view_bytes(value: &Value) -> Option<(*mut u8, usize)> {
+    let (core, shift) = if let Some(array) = typed_array(value) {
+        (&array.core, array.kind().shift())
+    } else {
+        (&data_view(value)?.core, 0)
+    };
+    Some(core.bounds(shift).map_or_else(|| (core.cell.get().data(), 0), |(data, count)| (data, count << shift)))
+}
+
 /// The geometry of a typed array or `DataView`, for structured cloning.
 pub(crate) struct ViewParts {
     /// The viewed `ArrayBuffer`.

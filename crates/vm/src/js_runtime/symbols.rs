@@ -28,6 +28,13 @@ static TO_PRIMITIVE: StateKey = StateKey::new("js.Symbol.toPrimitive");
 static ITERATOR: StateKey = StateKey::new("js.Symbol.iterator");
 static ASYNC_ITERATOR: StateKey = StateKey::new("js.Symbol.asyncIterator");
 static SPECIES: StateKey = StateKey::new("js.Symbol.species");
+static HAS_INSTANCE: StateKey = StateKey::new("js.Symbol.hasInstance");
+static IS_CONCAT_SPREADABLE: StateKey = StateKey::new("js.Symbol.isConcatSpreadable");
+static MATCH: StateKey = StateKey::new("js.Symbol.match");
+static MATCH_ALL: StateKey = StateKey::new("js.Symbol.matchAll");
+static REPLACE: StateKey = StateKey::new("js.Symbol.replace");
+static SEARCH: StateKey = StateKey::new("js.Symbol.search");
+static SPLIT: StateKey = StateKey::new("js.Symbol.split");
 struct SymbolValue {
     description: Value,
     registry_key: Value,
@@ -112,6 +119,37 @@ pub(super) fn species(rt: &Rt) -> Value {
     state_rt(rt, &SPECIES)
 }
 
+/// `Symbol.hasInstance`, consulted by `instanceof`.
+pub(super) fn has_instance(rt: &Rt) -> Value {
+    state_rt(rt, &HAS_INSTANCE)
+}
+
+/// `Symbol.isConcatSpreadable`, consulted by `Array.prototype.concat`.
+pub(super) fn is_concat_spreadable(rt: &Rt) -> Value {
+    state_rt(rt, &IS_CONCAT_SPREADABLE)
+}
+
+/// The string-matching protocol keys `String.prototype` methods delegate to.
+#[derive(Clone, Copy)]
+pub(super) enum Matcher {
+    Match,
+    MatchAll,
+    Replace,
+    Search,
+    Split,
+}
+
+/// `Symbol.match`, `Symbol.matchAll`, `Symbol.replace`, `Symbol.search` or `Symbol.split`.
+pub(super) fn matcher(rt: &Rt, which: Matcher) -> Value {
+    state_rt(rt, match which {
+        Matcher::Match => &MATCH,
+        Matcher::MatchAll => &MATCH_ALL,
+        Matcher::Replace => &REPLACE,
+        Matcher::Search => &SEARCH,
+        Matcher::Split => &SPLIT,
+    })
+}
+
 pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     init_type(rt, &JS_SYMBOL_VALUE_TYPE, "symbol", native::layout(0), SYMBOL_METHODS)?;
     let layout = rt.ty(BuiltinType::Object).layout();
@@ -145,13 +183,53 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
             "iterator" => vm_of(rt).set_state(&ITERATOR, symbol),
             "asyncIterator" => vm_of(rt).set_state(&ASYNC_ITERATOR, symbol),
             "species" => vm_of(rt).set_state(&SPECIES, symbol),
+            "hasInstance" => vm_of(rt).set_state(&HAS_INSTANCE, symbol),
+            "isConcatSpreadable" => vm_of(rt).set_state(&IS_CONCAT_SPREADABLE, symbol),
+            "match" => vm_of(rt).set_state(&MATCH, symbol),
+            "matchAll" => vm_of(rt).set_state(&MATCH_ALL, symbol),
+            "replace" => vm_of(rt).set_state(&REPLACE, symbol),
+            "search" => vm_of(rt).set_state(&SEARCH, symbol),
+            "split" => vm_of(rt).set_state(&SPLIT, symbol),
             _ => {}
         }
     }
     let registry = dict::new(rt)?;
     vm_of(rt).set_state(&REGISTRY, registry);
+    // `Symbol.prototype` is the view of the symbol value type (`layouts::install_symbol`):
+    // its `@@toPrimitive` and `@@toStringTag` live in that type's namespace.
+    let values = registered(rt, &JS_SYMBOL_VALUE_TYPE)?;
+    let to_primitive_method = objects::descr::from_method_def(rt, values, &TO_PRIMITIVE_METHOD)?;
+    let key = to_primitive(rt);
+    dict::setitem(rt, type_namespace(values), key, to_primitive_method)?;
+    let tag = name(rt, "Symbol")?;
+    let key = to_string_tag(rt);
+    dict::setitem(rt, type_namespace(values), key, tag)?;
     put(rt, globals, "Symbol", constructor.value(rt))
 }
+
+/// `thisSymbolValue(this)` for `Symbol.prototype.<method>`.
+fn this_symbol(rt: &mut Rt, this: Value, method: &str) -> PyResult<Value> {
+    if is_symbol_value(this) {
+        return Ok(this);
+    }
+    Err(type_error(rt, format_args!("Symbol.prototype.{method} requires that |this| be a symbol or a symbol object")))
+}
+
+fn proto_to_string(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let symbol = this_symbol(rt, this, "toString")?;
+    descriptive_string(rt, symbol)
+}
+
+fn proto_value_of(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    this_symbol(rt, this, "valueOf")
+}
+
+fn proto_to_primitive(rt: &mut Rt, this: Value, _hint: Value) -> PyResult<Value> {
+    this_symbol(rt, this, "[Symbol.toPrimitive]")
+}
+
+/// `Symbol.prototype[Symbol.toPrimitive](hint)`: the symbol itself.
+static TO_PRIMITIVE_METHOD: MethodDef = MethodDef::method("[Symbol.toPrimitive]", NativeFn::JsOneArg(proto_to_primitive));
 
 fn init_type(
     rt: &mut Rt,
@@ -211,13 +289,14 @@ fn key_for(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 fn description(rt: &mut Rt, value: Value) -> PyResult<Value> {
     native::get::<SymbolValue>(&value)
         .map(|data| data.description)
-        .ok_or_else(|| type_error(rt, "Symbol method requires a Symbol receiver"))
+        .ok_or_else(|| type_error(rt, "Symbol.prototype.description requires that |this| be a symbol or a symbol object"))
 }
 
 /// Finds the storage shared with Python for an object's own symbol keys.
 pub(super) fn own_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
     Gc::<Dict>::downcast(obj)
         .or_else(|| Gc::<Type>::downcast(obj).map(type_namespace))
+        .or_else(|| super::native_props::storage(obj))
         .or_else(|| attrs::existing_dict(rt, obj))
 }
 
@@ -278,10 +357,6 @@ pub(super) fn descriptive_string(rt: &mut Rt, value: Value) -> PyResult<Value> {
     new_str(rt, &format!("Symbol({description})"))
 }
 
-fn symbol_value(_: &mut Rt, value: Value) -> PyResult<Value> {
-    Ok(value)
-}
-
 fn symbol_name(rt: &mut Rt, _: Value) -> PyResult<Value> {
     name(rt, "Symbol")
 }
@@ -289,8 +364,8 @@ fn symbol_name(rt: &mut Rt, _: Value) -> PyResult<Value> {
 static SYMBOL_METHODS: &[MethodDef] = &[
     MethodDef::getter("description", description),
     MethodDef::method("__repr__", NativeFn::NoArgs(descriptive_string)),
-    MethodDef::method("toString", NativeFn::NoArgs(descriptive_string)),
-    MethodDef::method("valueOf", NativeFn::NoArgs(symbol_value)),
+    MethodDef::method("toString", NativeFn::JsNoArgs(proto_to_string)),
+    MethodDef::method("valueOf", NativeFn::JsNoArgs(proto_value_of)),
 ];
 
 static CONSTRUCTOR_METHODS: &[MethodDef] = &[

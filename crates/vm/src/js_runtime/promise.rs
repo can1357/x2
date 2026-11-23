@@ -829,13 +829,13 @@ const R_ALREADY: usize = 1;
 const R_HOST: usize = 2;
 
 static RESOLVE_FN: MethodDef = MethodDef::method(
-    "resolve",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_resolve },
-);
+).with_js_length(1);
 static REJECT_FN: MethodDef = MethodDef::method(
-    "reject",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_reject },
-);
+).with_js_length(1);
 
 /// `CreateResolvingFunctions(p)`: `(resolve, reject, record)`. The record remembers the
 /// owner thread's host, so a call from another thread settles `p` on its owner.
@@ -887,9 +887,9 @@ fn resolving_reject(rt: &mut Rt, record: Value, args: &[Value]) -> PyResult<Valu
 }
 
 static CAPABILITY_EXECUTOR: MethodDef = MethodDef::method(
-    "executor",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: capability_executor },
-);
+).with_js_length(2);
 
 /// `GetCapabilitiesExecutor`: records the resolving functions a constructor hands it.
 fn capability_executor(rt: &mut Rt, record: Value, args: &[Value]) -> PyResult<Value> {
@@ -985,7 +985,7 @@ const fn proto_method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyR
 }
 
 static PROTO_METHODS: &[MethodDef] = &[
-    proto_method("then", proto_then),
+    proto_method("then", proto_then).with_js_length(2),
     proto_method("catch", proto_catch),
     proto_method("finally", proto_finally),
 ];
@@ -1290,13 +1290,13 @@ fn proto_catch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 static FINALLY_FULFILLED: MethodDef = MethodDef::method(
-    "thenFinally",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: finally_fulfilled },
-);
+).with_js_length(1);
 static FINALLY_REJECTED: MethodDef = MethodDef::method(
-    "catchFinally",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: finally_rejected },
-);
+).with_js_length(1);
 
 /// `finally(onFinally)`: `then(thenFinally, catchFinally)`, whose handlers call
 /// `onFinally()`, wait for its result and restore the original outcome.
@@ -1445,13 +1445,13 @@ const AGG_REMAINING: usize = 2;
 const E_CALLED: usize = 3;
 
 static ELEMENT_FULFILLED: MethodDef = MethodDef::method(
-    "resolveElement",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: element_fulfilled },
-);
+).with_js_length(1);
 static ELEMENT_REJECTED: MethodDef = MethodDef::method(
-    "rejectElement",
+    "",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: element_rejected },
-);
+).with_js_length(1);
 
 fn combinator(vm: &mut VmThread, ctor: Value, iterable: Value, mode: i64) -> PyResult<Value> {
     let derived = new_derived(vm, ctor)?;
