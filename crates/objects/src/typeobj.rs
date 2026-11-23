@@ -658,7 +658,9 @@ pub struct MethodDef {
     /// (ADR 0184, [`crate::NativeSig`]).
     pub sig: Option<&'static crate::NativeSig>,
     /// True for a JavaScript prototype method whose body takes the receiver (`this`) as its
-    /// first argument: a JS method call (`obj.m()`) binds `obj` to it.
+    /// first argument: a JS method call (`obj.m()`) binds `obj` to it. On a class method it
+    /// marks a JS static whose class is the call's `this` (`Uint8Array.from`), so JS reads it
+    /// unbound.
     pub js_receiver: bool,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.

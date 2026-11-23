@@ -970,9 +970,10 @@ fn derived_functions(vm: &mut VmThread, derived: Value, memo: &mut Option<(Value
 // The Python view: constructor, await protocol, repr, statics.
 // ---------------------------------------------------------------------------------------
 
-/// A JS function taking any number of arguments (`self_` the class for class methods).
+/// A JS static taking any number of arguments whose `self_` is the JS `this` it is called
+/// with (the constructor, possibly a subclass).
 const fn class_fn(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
-    MethodDef::class_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+    MethodDef::class_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f }).with_js_receiver()
 }
 
 static PROMISE_METHODS: &[MethodDef] = &[

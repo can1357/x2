@@ -578,7 +578,7 @@ pub(crate) fn int_value(i: i64) -> Value {
 }
 
 /// Whether a native function body takes the JS receiver as its first argument (the
-/// prototype methods, marked [`MethodDef::js_receiver`]).
+/// prototype methods and receiver-taking statics, marked [`MethodDef::js_receiver`]).
 #[inline]
 pub(crate) fn native_takes_this(value: Value) -> bool {
     descr::native_def(value).is_some_and(|def| def.js_receiver)

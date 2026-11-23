@@ -112,9 +112,10 @@ const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
 }
 
-/// A class method (the receiver is the class) taking any arguments.
+/// A class method taking any arguments whose receiver is the JS `this` it is called with
+/// (`Uint8Array.from`, `Sub.from`, `from.call(C, …)`).
 const fn class_fn(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
-    MethodDef::class_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+    MethodDef::class_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f }).with_js_receiver()
 }
 
 static METHODS: &[MethodDef] = &[

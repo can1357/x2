@@ -812,12 +812,15 @@ fn drop_static_value(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<()> {
 }
 
 /// The JS function a namespace static holds: a wrapper's callable, a builtin static
-/// method's function, or plain data as itself.
+/// method's function, or plain data as itself. A builtin class method marked
+/// [`MethodDef::js_receiver`] stays the unbound descriptor,
+/// so a call binds the class it was read from (`Uint8Array.from`, a subclass's `from`, or
+/// `from.call(C, …)`); other class methods bind `class`.
 fn unwrap_static(rt: &mut Rt, class: Gc<Type>, value: Value) -> PyResult<Value> {
     if let Some(function) = descr::wrapped_callable(rt, value) {
         return Ok(function);
     }
-    if rt.is_exact(value, BuiltinType::ClassMethodDescriptor) {
+    if rt.is_exact(value, BuiltinType::ClassMethodDescriptor) && !super::native_takes_this(value) {
         let owner = class.value(rt);
         return slots::descr_get(rt, value, None, owner);
     }
