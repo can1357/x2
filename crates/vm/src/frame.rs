@@ -195,21 +195,16 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
         } else {
             live_end.min(limit).max(base)
         };
-        // A call in progress: its window's two callee-written header words are dead. A frame
-        // suspended in a call (`ret - 1`) whose callee frame starts at `B` has them above
-        // `limit`, in the callee's header; one whose `NO_SELF` method callee starts at `B+1`
-        // keeps `B-4` below `limit`, unwritten since an earlier call used the slot.
-        let call = match (known, at_instruction) {
-            (None, _) => None,
-            (Some(_), true) => Some(pc),
-            (Some(_), false) => code.instruction_containing(pc),
-        };
-        // SAFETY: `call` is an instruction start inside this frame's verified code.
-        let gap = call
-            .and_then(|call| unsafe { call_header_gap(call) })
-            .filter(|&(start, _)| start >= code.nlocals())
-            .map(|(start, end)| (base.wrapping_add(start), base.wrapping_add(end)))
-            .filter(|&(start, _)| start < live_end);
+        // A call in progress: its window's two callee-written header words are dead.
+        let gap = if at_instruction && known.is_some() {
+            // SAFETY: `pc` is an instruction start inside this frame's verified code.
+            unsafe { call_header_gap(pc) }
+        } else {
+            None
+        }
+        .filter(|&(start, _)| start >= code.nlocals())
+        .map(|(start, end)| (base.wrapping_add(start), base.wrapping_add(end)))
+        .filter(|&(start, _)| start < live_end);
         let (scan_end, resume) = gap.map_or((live_end, live_end), |(start, end)| {
             (start, end.min(live_end))
         });
