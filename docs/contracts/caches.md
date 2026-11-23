@@ -347,13 +347,14 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
 ## 4. The protocol (`crate::quicken`)
 
 `SiteState::counter`: `0..=` a back-off count of canonical executions until the next attempt
-(records start at 0: the first execution attempts; `DISABLED` from the start under
-`--no-quicken`); `SPECIALISED = 0xFFFE` while the byte is quickened; `DISABLED = 0xFFFF` forever
-generic. `misses`: guard misses while specialised, failed attempts while generic. `respecs`:
-specialisations so far.
+(records start at `COLD = 2`: the third execution attempts, so one-shot code never specialises;
+`DISABLED` from the start under `--no-quicken`); `SPECIALISED = 0xFFFE` while the byte is
+quickened; `DISABLED = 0xFFFF` forever generic. `misses`: guard misses while specialised, failed
+attempts while generic. `respecs`: specialisations so far.
 
 ```rust
-pub const SPECIALISED: u16; pub const DISABLED: u16; pub const POISON: u32 = u32::MAX;
+pub const COLD: u16 = 2; pub const SPECIALISED: u16; pub const DISABLED: u16;
+pub const POISON: u32 = u32::MAX;
 pub const MISS_LIMIT: u8 = 8; pub const MAX_RESPECS: u8 = 4; pub const MAX_ATTEMPTS: u8 = 6;
 pub unsafe fn due(state: *mut SiteState) -> bool;                                   // inline
 pub unsafe fn install(th: *mut Thread, at: *const Ins, form: Op, state: *mut SiteState);

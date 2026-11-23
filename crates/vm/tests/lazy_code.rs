@@ -120,7 +120,7 @@ fn a_function_that_never_runs_has_no_cache_arrays() {
             unused
                 .site_state(abi::SiteKind::Attr, 0)
                 .map(|state| state.counter),
-            Some(0),
+            Some(vm::quicken::COLD),
             "an unmaterialised site reports cold"
         );
         let used = code_of(&mut vm, namespace, "used");

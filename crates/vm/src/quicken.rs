@@ -21,6 +21,9 @@ use abi::{Ins, JIT_OPCODES, Op, Thread};
 use crate::code::SiteState;
 use crate::state::{Quicken, VmThread};
 
+/// `SiteState::counter` of a cold site: the canonical executions before its first
+/// specialisation attempt, so that one-shot code never specialises.
+pub const COLD: u16 = 2;
 /// `SiteState::counter` while the site's byte is a quickened form.
 pub const SPECIALISED: u16 = 0xFFFE;
 /// `SiteState::counter` of a site that stays generic forever.

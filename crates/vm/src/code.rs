@@ -106,7 +106,7 @@ pub use wire::opaque_words;
 
 use crate::hot;
 use crate::jit_api::EntrySlot;
-use crate::quicken::DISABLED;
+use crate::quicken::{COLD, DISABLED};
 use crate::scratch::rooted;
 use crate::state::{Quicken, VmThread};
 
@@ -206,7 +206,7 @@ impl SiteState {
             counter: if matches!(mode, Quicken::Off) {
                 DISABLED
             } else {
-                2
+                COLD
             },
             misses: 0,
             respecs: 0,
@@ -614,8 +614,8 @@ pub struct Code {
     nconsts: Cell<u32>,
     /// The index mask of `jit_loops` (its length minus one).
     jit_loops_mask: Cell<u32>,
-    /// `SiteState::counter` of a cold site of this code (0, or `DISABLED` under
-    /// `--no-quicken`).
+    /// `SiteState::counter` of a cold site of this code ([`crate::quicken::COLD`], or
+    /// `DISABLED` under `--no-quicken`).
     cold_counter: Cell<u16>,
     param_base: Cell<u8>,
     locals_slot: Cell<u8>,

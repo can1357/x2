@@ -11,7 +11,7 @@ use objects::string;
 use objects::{Gc, intern};
 use support::{config, describe_pending, function_unit, int, invoke};
 use vm::function::{self, Function};
-use vm::quicken::SiteKind;
+use vm::quicken::{self, SiteKind};
 use vm::{Driver, Quicken, VmConfig, VmThread};
 
 /// `def f(): return g` as a hand-built unit: `ENTER; LOAD_GLOBAL r0, g; RETURN r0`.
@@ -78,11 +78,15 @@ fn a_global_load_specialises_and_reloads_the_live_value() {
         let builtins = dict::new(&mut vm.rt).expect("dict");
         set(&mut vm, globals, "g", int(5));
         let f = function_over(&mut vm, globals, builtins);
+        for _ in 0..quicken::COLD {
+            assert_eq!(call(&mut vm, f), int(5));
+            assert_eq!(executed_op(f), Some(Op::LOAD_GLOBAL), "cold runs stay canonical");
+        }
         assert_eq!(call(&mut vm, f), int(5));
         assert_eq!(
             executed_op(f),
             Some(Op::LOAD_GLOBAL_CACHED),
-            "specialised at first run"
+            "specialised at the first run after the cold ones"
         );
         assert_eq!(
             f.code().canon()[1].op(),
@@ -123,7 +127,9 @@ fn a_builtin_load_guards_both_dicts() {
     let builtins = dict::new(&mut vm.rt).expect("dict");
     set(&mut vm, builtins, "g", int(1));
     let f = function_over(&mut vm, globals, builtins);
-    assert_eq!(call(&mut vm, f), int(1));
+    for _ in 0..=quicken::COLD {
+        assert_eq!(call(&mut vm, f), int(1));
+    }
     assert_eq!(executed_op(f), Some(Op::LOAD_GLOBAL_CACHED));
     set(&mut vm, builtins, "g", int(2));
     assert_eq!(call(&mut vm, f), int(2));

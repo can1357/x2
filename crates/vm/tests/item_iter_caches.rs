@@ -181,10 +181,12 @@ fn exact_indexing_negative_bounds_and_dictionary_resizes_in_all_modes() {
         let callback_storage = Gc::<Dict>::exact(callback_dict).unwrap();
         dict::setitem(&mut vm.rt, callback_storage, int(0), int(5)).unwrap();
         let (callback_get, _) = get_item(&mut vm, Width::Narrow);
-        assert_eq!(
-            lookup(&mut vm, callback_get, callback_dict, int(0)),
-            Ok(int(5))
-        );
+        for _ in 0..=quicken::COLD {
+            assert_eq!(
+                lookup(&mut vm, callback_get, callback_dict, int(0)),
+                Ok(int(5))
+            );
+        }
         let custom = instance_with(&mut vm, BuiltinType::Object, CUSTOM_DICT_KEY);
         dict::setitem(&mut vm.rt, callback_storage, custom, int(91)).unwrap();
         // An exact dict can contain user keys: a primitive query colliding with
@@ -297,7 +299,9 @@ fn subclass_guards_and_permanently_polymorphic_sites_replay_the_canonical_operat
                 dict::setitem(&mut vm.rt, dict, int(0), int(1)).unwrap();
             }
             let (f, pc) = get_item(&mut vm, Width::Narrow);
-            assert_eq!(lookup(&mut vm, f, source, int(0)), Ok(int(1)));
+            for _ in 0..=quicken::COLD {
+                assert_eq!(lookup(&mut vm, f, source, int(0)), Ok(int(1)));
+            }
             let object = instance_with(&mut vm, base, core::slice::from_ref(&OVERRIDE));
             let before = stats(&vm, SiteKind::Item).misses;
             for _ in 0..16 {

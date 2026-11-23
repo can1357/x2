@@ -126,6 +126,14 @@ fn native_iterators_specialise_and_advance_like_the_canonical_form() {
             });
             let globals = run(&mut vm, ITERABLES);
             let function = next_item(&mut vm);
+            // The cold runs stay canonical: each takes the first key of a fresh iterator.
+            let warm = binding(&mut vm, globals, "dk");
+            for _ in 0..quicken::COLD {
+                let iterator = container::iter(&mut vm.rt, warm).expect("iterator");
+                let value = invoke(&mut vm, function, &[iterator], &[]).expect("cold run");
+                assert_eq!(support::repr_of(&mut vm, value), "'a'", "{mode:?}");
+                assert_eq!(opcode(function, 2), Op::ITER_NEXT, "{mode:?}");
+            }
             for (name, expected) in cases {
                 let iterable = binding(&mut vm, globals, name);
                 let iterator = container::iter(&mut vm.rt, iterable).expect("iterator");
@@ -183,6 +191,7 @@ fn dictionary_rows_fuse_across_unrelated_call_windows() {
 d = {0: 10, 1: 20, 2: 30, 3: 40}
 del d[0]
 del d[2]
+hot(d, lambda k: k * 2)
 answer = hot(d, lambda k: k * 2)
 ",
     );
@@ -270,7 +279,13 @@ fn dictionary_row_fusion_rejects_escaping_tuples() {
         let iterator = container::iter(&mut vm.rt, view).expect("items iterator");
         let mut args = vec![iterator];
         args.extend_from_slice(extra);
-        // First execution quickens; the second must not skip the UNPACK.
+        // The cold executions run canonically on fresh iterators, the next one quickens, and
+        // the first quickened one must not skip the UNPACK.
+        for _ in 0..quicken::COLD {
+            let mut cold = vec![container::iter(&mut vm.rt, view).expect("items iterator")];
+            cold.extend_from_slice(extra);
+            invoke(&mut vm, function, &cold, &[]).expect("cold");
+        }
         invoke(&mut vm, function, &args, &[]).expect("warm");
         let result = invoke(&mut vm, function, &args, &[]).expect("next row");
         assert_eq!(support::repr_of(&mut vm, result), expected);
