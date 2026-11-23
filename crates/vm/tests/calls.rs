@@ -780,7 +780,7 @@ fn opaque_bytecode_attributes_keep_code_identity() {
         let raw = objects::bytes::as_bytes(&bytes).to_vec();
         assert!(raw.len() % 2 == 0 && raw.iter().step_by(2).all(|&op| op == 25));
         let tag: Vec<u8> = raw.iter().skip(1).step_by(2).take(4).copied().collect();
-        assert_eq!(tag, b"x2\x01");
+        assert_eq!(tag, b"x2w\x02");
         for (code, name) in [(value, "_co_code_adaptive"), (other, "co_code")] {
             let same = attr(&mut vm, code, name);
             let same = Gc::<objects::bytes::Bytes>::downcast(same).expect("bytes");
