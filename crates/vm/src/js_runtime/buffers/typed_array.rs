@@ -1517,11 +1517,5 @@ fn iterator_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// JS `next()`: `{ value, done }`.
 fn iterator_next(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
     let item = iterator_step(rt, this)?;
-    let result = dict::new(rt)?;
-    let storage = Gc::<Dict>::exact(result).expect("fresh dict");
-    let value_key = name(rt, "value")?;
-    dict::setitem(rt, storage, value_key, item.unwrap_or(Value::UNDEFINED))?;
-    let done_key = name(rt, "done")?;
-    dict::setitem(rt, storage, done_key, Value::from_bool(item.is_none()))?;
-    Ok(result)
+    super::super::iterator_result(rt, item.unwrap_or(Value::UNDEFINED), item.is_none())
 }
