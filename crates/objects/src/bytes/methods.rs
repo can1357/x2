@@ -588,59 +588,53 @@ fn join_exact(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Option<Valu
     };
     let tuple = Gc::<Tuple>::exact(iterable);
     let list = Gc::<list::List>::exact(iterable);
-    let count = match (tuple, list) {
-        (Some(items), _) => tuple::len(items),
-        (None, Some(items)) => list::len(items),
+    let parts = match (&tuple, &list) {
+        (Some(items), _) => tuple::as_slice(items),
+        // SAFETY: sizing and copying do not run Python or mutate the list.
+        (None, Some(items)) => unsafe { list::items_slice(items) },
         (None, None) => return Ok(None),
     };
-    // The items are held by the rooted tuple or list too: nothing runs Python before the
-    // copy, and the result's allocation does not mutate either.
-    let mut chunks = Vec::with_capacity(count);
-    for index in 0..count {
-        let part = match (tuple, list) {
-            (Some(items), _) => tuple::item(items, index),
-            (None, Some(items)) => list::item_at(items, index).expect("unchanged list"),
-            (None, None) => unreachable!("checked above"),
-        };
-        if !rt.is_exact(part, BuiltinType::Bytes) {
+    let count = parts.len();
+    let separator = super::as_bytes(&separator);
+    let mut size = separator.len().checked_mul(count.saturating_sub(1));
+    for &value in parts {
+        if !rt.is_exact(value, BuiltinType::Bytes) {
             return Ok(None);
         }
-        chunks.push(Gc::<super::Bytes>::downcast(part).expect("exact bytes"));
+        if count == 1 {
+            // CPython returns a lone exact `bytes` item itself.
+            return Ok(Some(value));
+        }
+        let chunk = Gc::<super::Bytes>::downcast(value).expect("exact bytes");
+        size = size.and_then(|size| size.checked_add(super::as_bytes(&chunk).len()));
     }
-    if let [only] = chunks[..] {
-        // CPython returns a lone exact `bytes` item itself.
-        return Ok(Some(only.value(rt)));
-    }
-    let separator = super::as_bytes(&separator);
-    let size = chunks
-        .iter()
-        .try_fold(0_usize, |size, chunk| {
-            size.checked_add(super::as_bytes(chunk).len())
-        })
-        .and_then(|size| {
-            size.checked_add(
-                separator
-                    .len()
-                    .checked_mul(chunks.len().saturating_sub(1))?,
-            )
-        })
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long"))?;
-    // SAFETY: the separators and chunks written back to back fill exactly `size` bytes.
-    unsafe {
+    let size = size.ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long"))?;
+    // SAFETY: the rooted list or tuple cannot change between sizing and copying because
+    // nothing runs Python. The separators and chunks fill exactly `size` bytes.
+    let result = unsafe {
         super::from_fn_uninit(rt, size, |out| {
             let mut at = 0;
-            for (index, chunk) in chunks.iter().enumerate() {
-                if index > 0 {
-                    out[at..at + separator.len()].write_copy_of_slice(separator);
-                    at += separator.len();
+            let mut append = |data: &[u8]| {
+                out[at..at + data.len()].write_copy_of_slice(data);
+                at += data.len();
+            };
+            let chunk = |value| Gc::<super::Bytes>::downcast(value).expect("exact bytes");
+            if separator.is_empty() {
+                for &value in parts {
+                    append(super::as_bytes(&chunk(value)));
                 }
-                let chunk = super::as_bytes(chunk);
-                out[at..at + chunk.len()].write_copy_of_slice(chunk);
-                at += chunk.len();
+            } else if let Some((&first, rest)) = parts.split_first() {
+                append(super::as_bytes(&chunk(first)));
+                for &value in rest {
+                    append(separator);
+                    append(super::as_bytes(&chunk(value)));
+                }
             }
         })
-    }
-    .map(Some)
+    };
+    core::hint::black_box(iterable);
+    core::hint::black_box(this);
+    result.map(Some)
 }
 
 pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
