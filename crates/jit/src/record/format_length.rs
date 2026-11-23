@@ -4,11 +4,12 @@
 
 use abi::{Kind, Value};
 use objects::Gc;
-use objects::string::Str;
+use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 
-use super::RecResult;
+use super::{RecResult, Recorder};
 use crate::helpers;
+use crate::ir::ops::{XLOAD_VOLATILE, conv_mode};
 use crate::ir::{CallId, Effects, Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand};
 
 /// The plan tuple is a recorder-rooted constant. Reject unsupported words now, rather
@@ -75,6 +76,88 @@ pub(super) fn is_plan_string(ir: &IrBuf, text: IrRef) -> bool {
     plan_source(ir, text)
         .and_then(|call| sink_args(ir, call))
         .is_some()
+}
+
+/// The length of the `str_plan` text `text` computed inline, when its plan holds only text
+/// (constant strs and str fields): the constants' total plus each field's `str.length`, no
+/// call, so that `specialize` can sink the text if nothing else reads it. `utf16` counts
+/// JavaScript's UTF-16 units: then every constant must be in the BMP and the fields' width
+/// classes are guarded to be BMP ones (one guard on all their states; the caller asks only
+/// for a text recorded BMP-only). `None` for a plan with a format word, whose digits only the
+/// plan's length helper counts.
+///
+/// # Errors
+/// The trace or its guard snapshot is full.
+pub(super) fn inline_length(rec: &mut Recorder, text: IrRef, utf16: bool) -> RecResult<Option<IrRef>> {
+    let ir = rec.ir();
+    let Some(call) = plan_source(ir, text) else {
+        return Ok(None);
+    };
+    let chain = ir.ins(call).ref1();
+    let Some([plan, p0, p1, p2, p3]) = crate::ir::sunk::format_args(ir, chain) else {
+        return Ok(None);
+    };
+    let Some(items) = ir
+        .const_bits(plan)
+        .and_then(|bits| Gc::<Tuple>::exact(Value::from_bits(bits)))
+    else {
+        return Ok(None);
+    };
+    let mut args = [p0, p1, p2, p3].into_iter();
+    let mut constant = 0_usize;
+    let mut fields = Vec::with_capacity(4);
+    for &item in tuple::as_slice(&items) {
+        if item.is_none() {
+            let Some(field) = args.next() else {
+                return Ok(None);
+            };
+            fields.push(field);
+            continue;
+        }
+        let Some(part) = Gc::<Str>::exact(item) else {
+            return Ok(None);
+        };
+        if utf16 && string::unit_width(part) > 2 {
+            return Ok(None);
+        }
+        constant += string::len(part);
+    }
+    let Ok(constant) = i64::try_from(constant) else {
+        return Ok(None);
+    };
+    let fields: Vec<IrRef> = fields
+        .into_iter()
+        .map(|field| super::join::contents(rec, field))
+        .collect();
+    if utf16 && !fields.is_empty() {
+        // Width classes 1, 2 and 4 (`state & 7`): no field has the astral bit.
+        let mut states: Option<IrRef> = None;
+        for &field in &fields {
+            let state = rec.emit(IrOp::FLOAD, IrType::U32, field.0, Field::StrState as u16)?;
+            let state = rec.emit(
+                IrOp::CONV,
+                IrType::I64,
+                state.0,
+                conv_mode(IrType::U32, IrType::I64),
+            )?;
+            states = Some(match states {
+                Some(all) => rec.emit(IrOp::BOR, IrType::I64, all.0, state.0)?,
+                None => state,
+            });
+        }
+        if let Some(states) = states {
+            let astral = rec.ki64(4)?;
+            let bit = rec.emit(IrOp::BAND, IrType::I64, states.0, astral.0)?;
+            let zero = rec.ki64(0)?;
+            rec.guard(IrOp::EQ, bit, zero)?;
+        }
+    }
+    let mut length = rec.ki64(constant)?;
+    for field in fields {
+        let n = rec.emit(IrOp::FLOAD, IrType::I64, field.0, Field::StrLength as u16)?;
+        length = rec.emit(IrOp::ADD, IrType::I64, length.0, n.0)?;
+    }
+    Ok(Some(length))
 }
 
 /// Both backends can pass the thread, plan, two fields, callee and sink in integer registers.
@@ -158,6 +241,28 @@ fn candidate(ir: &IrBuf, text: IrRef, sink_use: Option<IrRef>) -> Option<Candida
 }
 
 impl Candidate {
+    /// A text read only by exits: the call becomes a load of the heap's allocation-observer
+    /// flag, which the refusal guard (its snapshot kept) requires clear; the text a `VSTR`.
+    fn lower_unmeasured(self, ir: &mut IrBuf, observed: u64) -> RecResult<()> {
+        let Self {
+            call,
+            text,
+            refused,
+            ..
+        } = self;
+        let address = helpers::ir_ok(ir.kptr(observed))?;
+        let clear = helpers::ir_ok(ir.k32(IrType::U8, 0))?;
+        let args = ir.ins(call).op1;
+        let mut put = |r, op, t, a, b| {
+            *ir.ins_mut(r).expect("recorded instruction") = IrIns::new(op, t, a, b);
+        };
+        put(call, IrOp::XLOAD, IrType::U8, address.0, XLOAD_VOLATILE);
+        put(IrRef(call.0 + 1), IrOp::NOP, IrType::NIL, 0, 0);
+        put(refused, IrOp::EQ, IrType::NIL.guarded(), call.0, clear.0);
+        put(text, IrOp::VSTR, IrType::STR, args, 0);
+        Ok(())
+    }
+
     fn lower(self, ir: &mut IrBuf) -> RecResult<()> {
         let Self {
             call,
@@ -208,6 +313,14 @@ impl Candidate {
         }
         Ok(())
     }
+}
+
+/// The typed text of the `str_plan` call `call`: the `UNBOX` after its error and refusal
+/// guards.
+fn plan_text(ir: &IrBuf, call: IrRef) -> Option<IrRef> {
+    (call.0 + 1..ir.nins().0.min(call.0 + 5))
+        .map(IrRef)
+        .find(|&r| plan_source(ir, r) == Some(call))
 }
 
 /// Fold a sole native use into the plan. Reuse its last two CARG cells to
@@ -266,7 +379,11 @@ fn lower_sink(ir: &mut IrBuf, call: IrRef) -> Option<()> {
 
 /// Every entry in these snapshots is a value (no inlined frames, image slots or delayed
 /// stores). The plain trace, saved by `close` before this pass, is never rewritten.
-pub(super) fn specialize(ir: &mut IrBuf) -> RecResult<bool> {
+///
+/// A text nothing reads but exits (its length computed inline by [`inline_length`]) keeps no
+/// call: an exit materialises it from its `VSTR`, and the refusal guard becomes one of no
+/// allocation observer at `observed` (the heap's flag, which tracemalloc sets).
+pub(super) fn specialize(ir: &mut IrBuf, observed: u64) -> RecResult<bool> {
     if !ir
         .inst_refs()
         .any(|r| ir.op(r) == IrOp::CALLA && ir.ins(r).op2 == helpers::STR_PLAN.0)
@@ -299,6 +416,14 @@ pub(super) fn specialize(ir: &mut IrBuf) -> RecResult<bool> {
             plan.lower(ir)?;
             changed = true;
         } else if lower_sink(ir, r).is_some() {
+            changed = true;
+        } else if ins.op() == IrOp::CALLA
+            && ins.op2 == helpers::STR_PLAN.0
+            && let Some(text) = plan_text(ir, r)
+            && let Some(plan) = candidate(ir, text, None)
+            && plan.lengths.is_empty()
+        {
+            plan.lower_unmeasured(ir, observed)?;
             changed = true;
         }
     }

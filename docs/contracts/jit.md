@@ -1404,6 +1404,15 @@ formatted string: an exit that exposes it must reconstruct its value from that i
 fields, not the length or the previous iteration's text. Unsupported formats use the normal
 formatting path.
 
+When the plan holds only text (constant strs and exact-str fields), builtin `len` and
+JavaScript's `length` of its result are computed in the trace (`format_length::inline_length`:
+the constants' total plus each field's `str.length`; for UTF-16 units the constants must be in
+the BMP and one guard requires that no field has the astral width class, asked only for a
+result recorded BMP-only), with no helper call. A plan result then read only by exits keeps
+no call either (`specialize`, `lower_unmeasured`): it becomes a `VSTR` the exits materialise,
+and its refusal guard requires the heap's allocation-observer flag clear (tracemalloc sets
+it), so `` `${a}:${b.padStart(8)}|${c}`.length `` allocates no template.
+
 When both arms of a forward branch load same-type constants into the same slot, an exact
 immediate-int test can select the original constant by index. The recorder removes the
 outcome guard only after the observed arm reaches the join; the condition's type guards

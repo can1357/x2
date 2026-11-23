@@ -5520,10 +5520,14 @@ impl Recorder {
         let mut plain = self.ir.clone();
         full(plain.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0))?;
         let loop_snap = u32::try_from(self.ir.snaps().len() - 1).ok();
+        // SAFETY: the recording's thread is paused at the loop header; its runtime (and its
+        // heap) stays at its final address for every trace compiled against it.
+        let observed =
+            unsafe { objects::Rt::from_thread_ref(self.st.th) }.heap().alloc_observed_addr() as u64;
         let virtual_strings = sink::ENABLED
             && !self.knobs.nosink
             && !vm::tracemalloc::is_tracing()
-            && format_length::specialize(&mut self.ir)?;
+            && format_length::specialize(&mut self.ir, observed)?;
         // (A ref a rollback dropped may name another instruction now: watching it too only
         // gives the speculation up sooner.)
         let nins = self.ir.nins();

@@ -1576,7 +1576,16 @@ fn str_len(rec: &mut Recorder, source: IrRef, text: Gc<Str>) -> RecResult<IrRef>
     if let Some(known) = join::known_text(rec, source) {
         return rec.ki64(string::utf16_len(known) as i64);
     }
-    if string::unit_width(text) > 2 || super::format_length::is_js_plan(rec.ir(), source) {
+    if super::format_length::is_js_plan(rec.ir(), source) {
+        // A template's length from its parts, so the template itself may be sunk.
+        if string::unit_width(text) <= 2
+            && let Some(length) = super::format_length::inline_length(rec, source, true)?
+        {
+            return Ok(length);
+        }
+        return helpers::call(rec, members::JS_UTF16_LEN, &[source]);
+    }
+    if string::unit_width(text) > 2 {
         return helpers::call(rec, members::JS_UTF16_LEN, &[source]);
     }
     // BMP-only width classes store one code point per UTF-16 code unit.

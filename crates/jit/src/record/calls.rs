@@ -2956,6 +2956,11 @@ fn emit_leaf(
             // A str's code-point count is a field; a `NEWSTR` reads it from its template.
             let len = if let Some(dict) = Gc::<Dict>::downcast(values[0]) {
                 access::dict_len(rec, x, dict)?
+            } else if base == IrType::STR
+                && let Some(length) = super::format_length::inline_length(rec, x, false)?
+            {
+                // An f-string's length from its parts, so the string itself may be sunk.
+                length
             } else {
                 let (x, field) = match base {
                     IrType::STR => (super::join::contents(rec, x), Field::StrLength),
