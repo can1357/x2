@@ -464,6 +464,7 @@ pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError
         ns_exports: FastMap::default(),
         enum_members: FastMap::default(),
         derived_ctors: Vec::new(),
+        field_initializers: None,
     };
     analyzer.module(program);
     if let Some(error) = analyzer.error {
@@ -543,6 +544,9 @@ struct Analyzer {
     enum_members: FastMap<BindingId, Vec<Box<str>>>,
     /// The enclosing derived class constructors, innermost last.
     derived_ctors: Vec<DerivedCtor>,
+    /// The class constructor whose instance field initializers are being analyzed: they run
+    /// in its frame but, as methods would, see `new.target` as `undefined`.
+    field_initializers: Option<FuncId>,
 }
 
 /// The body of a function being analyzed.
@@ -836,9 +840,13 @@ impl Analyzer {
 
     /// The `new.target` binding of the non-arrow function `func`: the one it has, else for a
     /// constructible function (not a generator or async function) or class constructor a new
-    /// one. The environment of `eval` code (scope [`MODULE`], whose kind stands for the
-    /// caller's) only has the binding its caller passed.
+    /// one; none for a constructor's instance field initializers. The environment of `eval`
+    /// code (scope [`MODULE`], whose kind stands for the caller's) only has the binding its
+    /// caller passed.
     fn new_target_of(&mut self, func: FuncId) -> Option<BindingId> {
+        if self.field_initializers == Some(func) {
+            return None;
+        }
         let scope = &self.t.funcs[func];
         if scope.new_target.is_some() {
             return scope.new_target;
@@ -1534,6 +1542,7 @@ impl Analyzer {
                 self.use_binding(private_fns[&span.start]);
             }
         }
+        let outer_fields = self.field_initializers.replace(func);
         for member in members.iter() {
             if let ClassMember::Field {
                 key,
@@ -1562,6 +1571,7 @@ impl Analyzer {
                 }
             }
         }
+        self.field_initializers = outer_fields;
         match explicit {
             Some((params, body, _)) => {
                 for name in params.iter().filter_map(|param| param.prop_assign.as_deref()) {

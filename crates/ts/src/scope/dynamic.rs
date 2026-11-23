@@ -255,6 +255,7 @@ pub fn analyze_eval(
         ns_exports: FastMap::default(),
         enum_members: FastMap::default(),
         derived_ctors: Vec::new(),
+        field_initializers: None,
     };
     let outer_kind = if outer.arguments.is_some() {
         FuncKind::Function
