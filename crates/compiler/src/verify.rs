@@ -465,7 +465,8 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
     let valid = match ins.op {
         Op::LOAD_BOOL | Op::ASSERT_FAIL => value <= 1,
         Op::YIELD => value <= 1 || (value == crate::opflags::YIELD_JS_AWAIT
-            && code.flags.contains(CodeFlags::JS) && code.flags.contains(CodeFlags::ASYNC_GENERATOR)),
+            && code.flags.contains(CodeFlags::JS)
+            && code.flags.intersects(CodeFlags::ASYNC_GENERATOR | CodeFlags::COROUTINE)),
         Op::MAKE_CELL if code.flags.contains(CodeFlags::JS) => {
             let lazy = code
                 .cells

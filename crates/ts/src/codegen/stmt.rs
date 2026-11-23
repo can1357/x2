@@ -1553,6 +1553,15 @@ mod tests {
             .any(|constant| matches!(constant, Constant::Intrinsic(own) if *own == intrinsic))
     }
 
+    /// Whether `unit` awaits: `YIELD … JS_AWAIT` in a function, `JsAwait` in a module.
+    fn awaits(unit: &CodeUnit) -> bool {
+        uses(unit, Intrinsic::JsAwait)
+            || compiler::decode(&unit.code).expect("decodable code").iter().any(|ins| {
+                ins.op == abi::Op::YIELD
+                    && ins.fields[2].value == i64::from(compiler::opflags::YIELD_JS_AWAIT)
+            })
+    }
+
     /// Every exit of a `using` scope (fallthrough, `return`, `break`, `continue`, `throw`,
     /// a failing initializer, generator and async suspension) compiles to verified code.
     #[test]
@@ -1631,10 +1640,10 @@ mod tests {
             assert!(!code.exceptions.is_empty(), "{name}: no exception region");
         }
         for name in ["asyncScopes", "asyncGen", "<module>"] {
-            assert!(uses(find(&unit, name), Intrinsic::JsAwait), "{name}: disposal not awaited");
+            assert!(awaits(find(&unit, name)), "{name}: disposal not awaited");
         }
         for name in ["exits", "gen", "C.__init__"] {
-            assert!(!uses(find(&unit, name), Intrinsic::JsAwait), "{name}: sync disposal awaited");
+            assert!(!awaits(find(&unit, name)), "{name}: sync disposal awaited");
         }
         assert!(!uses(find(&unit, "noUsing"), Intrinsic::JsDispose));
         assert!(unit.flags.contains(compiler::CodeFlags::COROUTINE));
@@ -1694,8 +1703,8 @@ mod tests {
             assert!(!code.exceptions.is_empty(), "{name}: no exception region");
         }
         assert!(!uses(find(&unit, "keysOnly"), Intrinsic::JsCloseIterator));
-        assert!(!uses(find(&unit, "exits"), Intrinsic::JsAwait), "sync close awaited");
-        assert!(uses(find(&unit, "asyncLoops"), Intrinsic::JsAwait));
+        assert!(!awaits(find(&unit, "exits")), "sync close awaited");
+        assert!(awaits(find(&unit, "asyncLoops")));
     }
 
     #[test]

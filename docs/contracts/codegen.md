@@ -597,7 +597,7 @@ verifier add the implicit edge `YIELD → SEND` (writing v) for a narrow delegat
 | `LOAD_BOOL` D | 0, 1 |
 | `MAKE_CELL` D | 0 empty, `MAKE_CELL_KEEP` 1; JavaScript lazy slots only: `MAKE_CELL_LAZY_EMPTY` 2 (reset to `UNBOUND`), `MAKE_CELL_LAZY_NEXT` 3 (detach from any old cell, keeping its contents) |
 | `RESUME` D | `RESUME_START` 0 |
-| `YIELD` C | `YIELD_VALUE` 0, `YIELD_DELEGATED` 1, `YIELD_JS_AWAIT` 2 (JS async generator only: await A in the driver; resume at the next instruction with the outcome in B, or throw at the suspension) |
+| `YIELD` C | `YIELD_VALUE` 0, `YIELD_DELEGATED` 1, `YIELD_JS_AWAIT` 2 (JS async function or async generator only, never a module's top-level `await`: await A in the driver; resume at the next instruction with the outcome in B, or throw at the suspension) |
 | `RAISE` C | 0, `RAISE_EXC` 1, `RAISE_EXC|RAISE_CAUSE` 3; JavaScript only: `RAISE_EXC|RAISE_JS` 5 (pass exception instances through; wrap other values without coercion) |
 | `RERAISE` D | 0 |
 | `ASSERT_FAIL` D | 0, `ASSERT_NO_MESSAGE` 1 |

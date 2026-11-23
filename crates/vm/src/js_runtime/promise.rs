@@ -275,7 +275,8 @@ pub(crate) fn resume_after(vm: &mut VmThread, p: Value, driver: Value) -> PyResu
     )
 }
 
-/// Await a value directly in the JS async-generator driver. Even a primitive
+/// Awaits `value` for the JS async function or async generator `driver` (a `YIELD … JS_AWAIT`
+/// suspension): its outcome is sent or thrown into the frame from a job. Even a primitive
 /// schedules one FIFO job, but doesn't need a fulfilled promise to hold it.
 pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
     let u = Value::UNDEFINED;

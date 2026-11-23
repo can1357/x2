@@ -17,7 +17,8 @@ pub const RESUME_START: u32 = 0;
 pub const YIELD_VALUE: u32 = 0;
 /// `YIELD` C: a value passed through from the delegate in `R[A-1]` (`await`, `yield from`).
 pub const YIELD_DELEGATED: u32 = 1;
-/// `YIELD` C: the JS async generator driver delivers the awaited operand to B in a job.
+/// `YIELD` C: the driver of a JS async function or async generator awaits the operand A and
+/// delivers its outcome to B in a job.
 pub const YIELD_JS_AWAIT: u32 = 2;
 
 /// `RAISE` C bit: `R[A]` holds the exception (clear for a bare `raise`).

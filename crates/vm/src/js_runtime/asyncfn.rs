@@ -6,12 +6,15 @@
 //! driver **promise**. Every later resumption is a promise job ([`step`]). Python
 //! `async def` never reaches this module: its call still returns an unstarted coroutine.
 //!
-//! An `await` in JS code is `JsAwait(x)` (the promise of `x`, [`to_promise`]) followed by the
-//! ordinary `SEND`/`YIELD_DELEGATED` loop whose first sent value is `undefined`; the
-//! `JsPromise` send step answers `undefined` by yielding itself, which suspends the frame for
-//! at least one job even on a settled promise, as JS requires. The driver subscribes to the
-//! yielded promise and resumes the frame with `None` once it settles; the promise's send step
-//! then returns the value or raises the reason at the `SEND`.
+//! An `await` in a JS async function or async generator is one `YIELD x, dst, JS_AWAIT`: the
+//! frame suspends on the operand itself and its driver awaits it ([`promise::await_value`]:
+//! a primitive takes one job, anything else subscribes to its promise, [`to_promise`]), then
+//! resumes the frame with the fulfillment value in `dst` or throws the reason in. The frame
+//! is suspended for at least one job even on a settled promise, as JS requires. A module's
+//! top-level `await` is `JsAwait(x)` (the promise of `x`) followed by the ordinary
+//! `SEND`/`YIELD_DELEGATED` loop whose first sent value is `undefined`; the `JsPromise` send
+//! step answers `undefined` by yielding itself, and the driver resumes the frame with `None`
+//! once it settles, when the send step returns the value or raises the reason at the `SEND`.
 //!
 //! A JS `async function*` is wrapped in a [`JS_ASYNC_GENERATOR_TYPE`] instance: its raw
 //! async generator is stepped only by this driver (never by Python's `asend` machinery), and
@@ -28,7 +31,7 @@ use objects::{
     call, container, descr, instance, mro, number, tuple, typeops,
 };
 
-use super::ops_helpers::{get_prop, js_truthy};
+use super::ops_helpers::{get_ordinary_prop, get_prop, js_truthy};
 use super::promise::{self, PromiseState};
 use super::{
     JS_THROWN_VALUE_TYPE, arg, call_this, host, host_asyncio, is_callable, is_js_instance, name,
@@ -50,14 +53,22 @@ pub static JS_ASYNC_FROM_SYNC_TYPE: TypeKey = TypeKey::new("js.AsyncFromSyncIter
 
 /// `JsAsyncGenerator` fields: the raw async generator.
 const AG: u32 = 0;
-/// The pending requests, flattened `[kind, value, promise, …]`, oldest first.
-const QUEUE: u32 = 1;
 /// The life-cycle state (`START` … `DONE`).
-const STATE: u32 = 2;
+const STATE: u32 = 1;
 /// The promise a `return(v)` awaits (`AWAIT_RETURN`, `AWAIT_YIELD_RETURN`).
-const AWAITING: u32 = 3;
+const AWAITING: u32 = 2;
+/// The oldest pending request, inline (almost every generator has at most one): its kind
+/// (`UNBOUND` when the queue is empty), its value and its promise.
+const FRONT_KIND: u32 = 3;
+const FRONT_VALUE: u32 = 4;
+const FRONT_PROMISE: u32 = 5;
+/// The requests behind the oldest, flattened `[kind, value, promise, …]` in a list read from
+/// index [`BACK_HEAD`] on; `UNBOUND` when there are none.
+const BACK: u32 = 6;
+/// The index in [`BACK`] of the next request.
+const BACK_HEAD: u32 = 7;
 /// Number of `JsAsyncGenerator` fields.
-const AG_FIELDS: u16 = 4;
+const AG_FIELDS: u16 = 8;
 
 /// Not started: no instruction ran.
 const START: i64 = 0;
@@ -191,9 +202,9 @@ pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResu
         return Ok(());
     }
     let result = match AnyGen::downcast(driven).filter(|g| g.kind() != GenKind::AsyncGenerator) {
-        Some(object) => match input {
-            StepInput::Send(value) => generator::send(vm, object, value),
-            StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
+        Some(object) => match resume_frame(vm, object, input, driver) {
+            Some(result) => result,
+            None => return Ok(()),
         },
         None => match input {
             StepInput::Send(value) => coro::send_iterator(vm, driven, value),
@@ -211,6 +222,40 @@ pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResu
             promise::clear_driven(&vm.rt, driver);
             promise::reject(vm, driver, reason)
         }
+    }
+}
+
+/// Resumes `object`, a native resumable, with `input`. Each time its frame suspends in a JS
+/// `await` (`YIELD … JS_AWAIT`), `driver` awaits the operand ([`promise::await_value`]); a
+/// failure to await it is thrown back in at once. `None` once the frame waits in an
+/// `await`, else the outcome of the resumption: another suspension, a return or a raise.
+fn resume_frame(
+    vm: &mut VmThread,
+    object: AnyGen,
+    mut input: StepInput,
+    driver: Value,
+) -> Option<PyResult<Sent>> {
+    loop {
+        let result = match input {
+            StepInput::Send(value) => generator::send(vm, object, value),
+            StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
+        };
+        if let Ok(Sent::Yielded(value)) = result
+            && object.is_js_await()
+        {
+            let awaited = abi::rooted(&mut vm.rt, 1, |rt, roots| {
+                roots.set(0, value);
+                promise::await_value(vm_of(rt), value, driver)
+            });
+            match awaited {
+                Ok(()) => return None,
+                Err(_) => {
+                    input = StepInput::Throw(vm.rt.take_exception());
+                    continue;
+                }
+            }
+        }
+        return Some(result);
     }
 }
 
@@ -567,7 +612,13 @@ pub(super) fn async_next(
 pub(super) fn async_done(rt: &mut Rt, result: Value) -> PyResult<Value> {
     check_result(rt, result)?;
     let key = name(rt, "done")?;
-    Ok(Value::from_bool(js_truthy(get_prop(rt, result, key)?)))
+    // A plain object (every native `{ value, done }`) has no exotic `[[Get]]` to consult.
+    let done = if Gc::<Dict>::downcast(result).is_some() {
+        get_ordinary_prop(rt, result, key)?
+    } else {
+        get_prop(rt, result, key)?
+    };
+    Ok(Value::from_bool(js_truthy(done)))
 }
 
 /// `JsControl(AsyncAbrupt, iterator, exception)`: what a `yield*` does with the exception
@@ -950,8 +1001,6 @@ fn wrap_async_generator(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     let ty = registered(&mut vm.rt, &JS_ASYNC_GENERATOR_TYPE)?;
     let wrapper = instance::new(&mut vm.rt, ty)?;
     instance::set_field(&vm.rt, wrapper, AG, object.value());
-    let queue = list::with_capacity(&mut vm.rt, 0)?;
-    instance::set_field(&vm.rt, wrapper, QUEUE, queue.value(&vm.rt));
     set_state(&vm.rt, wrapper, START);
     Ok(wrapper)
 }
@@ -999,9 +1048,7 @@ fn enqueue(rt: &mut Rt, this: Value, kind: i64, value: Value) -> PyResult<Value>
     }
     let vm = vm_of(rt);
     let target = promise::new_promise(vm)?;
-    let queue = queue_of(&vm.rt, this);
-    let kind_value = Value::int(kind).expect("small request kind");
-    list::extend_from_slice(&mut vm.rt, queue, &[kind_value, value, target])?;
+    push_request(&mut vm.rt, this, kind, value, target)?;
     if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN | AWAIT_YIELD_RETURN) {
         if vm.rt.native_stack_budget() < RESUME_STACK_RESERVE {
             let serve = descr::new_native_function(&mut vm.rt, &DEFERRED_DRAIN, this)?;
@@ -1033,11 +1080,6 @@ fn deferred_drain(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// The request queue of a wrapper.
-fn queue_of(rt: &Rt, this: Value) -> Gc<List> {
-    Gc::<List>::exact(instance::field(rt, this, QUEUE)).expect("async generator queue")
-}
-
 /// The wrapper's state.
 fn state(rt: &Rt, this: Value) -> i64 {
     match instance::field(rt, this, STATE) {
@@ -1051,22 +1093,71 @@ fn set_state(rt: &Rt, this: Value, value: i64) {
     instance::set_field(rt, this, STATE, Value::int(value).expect("small state"));
 }
 
-/// The oldest request: `(kind, value, promise)`.
-fn front(rt: &Rt, this: Value) -> Option<(i64, Value, Value)> {
-    let queue = queue_of(rt, this);
-    let kind = list::item_at(queue, 0).filter(|v| v.is_int())?.as_int();
-    let value = list::item_at(queue, 1)?;
-    let target = list::item_at(queue, 2)?;
-    Some((kind, value, target))
+/// Appends a request to the queue: inline when it is empty, else behind the others.
+fn push_request(rt: &mut Rt, this: Value, kind: i64, value: Value, target: Value) -> PyResult<()> {
+    let kind = Value::int(kind).expect("small request kind");
+    if instance::field(rt, this, FRONT_KIND).is_unbound() {
+        instance::set_field(rt, this, FRONT_VALUE, value);
+        instance::set_field(rt, this, FRONT_PROMISE, target);
+        instance::set_field(rt, this, FRONT_KIND, kind);
+        return Ok(());
+    }
+    let back = match Gc::<List>::exact(instance::field(rt, this, BACK)) {
+        Some(back) => back,
+        None => {
+            let back = list::with_capacity(rt, 3)?;
+            instance::set_field(rt, this, BACK, back.value(rt));
+            instance::set_field(rt, this, BACK_HEAD, Value::int(0).expect("zero"));
+            back
+        }
+    };
+    list::extend_from_slice(rt, back, &[kind, value, target])
 }
 
-/// Removes the oldest request.
-fn pop_front(rt: &mut Rt, this: Value) -> PyResult<()> {
-    let queue = queue_of(rt, this);
-    let zero = Value::int(0).expect("zero");
-    for _ in 0..3 {
-        list::delitem(rt, queue, zero)?;
+/// The oldest request: `(kind, value, promise)`.
+fn front(rt: &Rt, this: Value) -> Option<(i64, Value, Value)> {
+    let kind = instance::field(rt, this, FRONT_KIND);
+    if !kind.is_int() {
+        return None;
     }
+    Some((
+        kind.as_int(),
+        instance::field(rt, this, FRONT_VALUE),
+        instance::field(rt, this, FRONT_PROMISE),
+    ))
+}
+
+/// Requests consumed from the head of [`BACK`] before it is compacted.
+const BACK_COMPACT: usize = 3 * 32;
+
+/// Removes the oldest request: the next one behind it moves inline.
+fn pop_front(rt: &mut Rt, this: Value) -> PyResult<()> {
+    let Some(back) = Gc::<List>::exact(instance::field(rt, this, BACK)) else {
+        for index in [FRONT_KIND, FRONT_VALUE, FRONT_PROMISE] {
+            instance::set_field(rt, this, index, Value::UNBOUND);
+        }
+        return Ok(());
+    };
+    let head = usize::try_from(instance::field(rt, this, BACK_HEAD).as_int()).unwrap_or(0);
+    let item = |index| list::item_at(back, head + index).unwrap_or(Value::UNBOUND);
+    let (kind, value, target) = (item(0), item(1), item(2));
+    instance::set_field(rt, this, FRONT_VALUE, value);
+    instance::set_field(rt, this, FRONT_PROMISE, target);
+    instance::set_field(rt, this, FRONT_KIND, kind);
+    let head = head + 3;
+    if head >= list::len(back) {
+        instance::set_field(rt, this, BACK, Value::UNBOUND);
+        instance::set_field(rt, this, BACK_HEAD, Value::UNBOUND);
+        return Ok(());
+    }
+    let head = if head >= BACK_COMPACT && head * 2 >= list::len(back) {
+        list::replace_range_from_slice(rt, back, 0, head, &[])?;
+        0
+    } else {
+        head
+    };
+    let head = i64::try_from(head).expect("list index");
+    instance::set_field(rt, this, BACK_HEAD, Value::int(head).expect("list index"));
     Ok(())
 }
 
@@ -1193,22 +1284,8 @@ fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyR
 /// queue can go on), false when the frame suspended in an `await`.
 fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<bool> {
     let object = AnyGen::downcast(instance::field(&vm.rt, this, AG)).expect("raw async generator");
-    let mut input = input;
-    let result = loop {
-        let result = match input {
-            StepInput::Send(value) => generator::send(vm, object, value),
-            StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
-        };
-        if let Ok(Sent::Yielded(value)) = result && object.is_js_await() {
-            match abi::rooted(&mut vm.rt, 1, |rt, roots| {
-                roots.set(0, value);
-                promise::await_value(vm_of(rt), value, this)
-            }) {
-                Ok(()) => return Ok(false),
-                Err(_) => { input = StepInput::Throw(vm.rt.take_exception()); continue; }
-            }
-        }
-        break result;
+    let Some(result) = resume_frame(vm, object, input, this) else {
+        return Ok(false);
     };
     let Some((kind, _, target)) = front(&vm.rt, this) else {
         return Ok(true);

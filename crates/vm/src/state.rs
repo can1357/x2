@@ -1507,6 +1507,7 @@ impl VmThread {
 
     /// Ends a suspension of [`Self::suspend_jit_recording`]: the recording dispatch state is
     /// installed again if the recording is still active.
+    #[inline(never)]
     pub(crate) fn resume_jit_recording(&mut self) {
         self.local.recording_suspended = self.local.recording_suspended.saturating_sub(1);
         self.refresh_dispatch();
@@ -1520,7 +1521,12 @@ impl VmThread {
     /// a running `match` driver leaves at its next out-of-line step and re-enters with the
     /// new key.
     pub(crate) fn refresh_dispatch(&mut self) {
-        let config = self.shared.get_mut().config;
+        // The three switches, not a copy of the whole (large) configuration: this is inlined
+        // into drivers, whose native frame every nested activation pays for.
+        let (step_reenter, cache_stats, quicken) = {
+            let config = &self.shared.get_mut().config;
+            (config.step_reenter, config.cache_stats, config.quicken)
+        };
         let tracing = self.local.trace.active();
         let jit_records = self.local.recording_suspended == 0
             && self.shared.get_mut().jit.is_some_and(|engine| {
@@ -1533,22 +1539,22 @@ impl VmThread {
             TRACING
         } else if recording {
             RECORDING
-        } else if config.step_reenter {
+        } else if step_reenter {
             STEPPING
-        } else if config.cache_stats {
+        } else if cache_stats {
             COUNTING
-        } else if config.quicken == Quicken::DeoptStress {
+        } else if quicken == Quicken::DeoptStress {
             STRESS
         } else {
             THREADED
         };
-        let step = config.step_reenter || tracing;
+        let step = step_reenter || tracing;
         let mode = if recording {
             RECORD
-        } else if config.cache_stats {
+        } else if cache_stats {
             // Execution counts are not collected under step-reenter (caches.md §5).
             if step { PLAIN } else { COUNT }
-        } else if config.quicken == Quicken::DeoptStress {
+        } else if quicken == Quicken::DeoptStress {
             DEOPT
         } else {
             PLAIN

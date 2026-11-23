@@ -2170,9 +2170,13 @@ impl<'a> Cx<'a> {
         self.free_reg(value);
     }
 
-    /// `R[delegate] = await R[value]`, through the JS promise adapter.
+    /// `R[delegate] = await R[value]`. An async function or generator suspends on the value
+    /// itself (`YIELD … JS_AWAIT`): its driver awaits it and resumes the frame with the
+    /// fulfillment value or throws the reason in. A module's top-level `await` goes through
+    /// the JS promise adapter, since its evaluation has other drivers.
     pub(crate) fn js_await(&mut self, value: Reg, delegate: Reg) {
-        if self.in_async_generator() {
+        let scope = &self.t.funcs[self.func()];
+        if scope.is_async && scope.kind != crate::scope::FuncKind::Module {
             self.e().abc(Op::YIELD, value, delegate, Flags(compiler::opflags::YIELD_JS_AWAIT));
             return;
         }
