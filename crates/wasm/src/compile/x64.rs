@@ -32,7 +32,10 @@ use isa::x64::{
 use isa::x64::CpuFeatures;
 
 use super::asm_x64::{FP_SCRATCH, SCRATCH, X64Buf, patch_module_calls};
-use super::vstack::{ControlFrame, CtrlKind, FrameLayout, Label, Move, StackSlot, VStack, ValLoc};
+use super::vstack::{
+    ControlFrame, CtrlKind, FrameLayout, Label, LocalHome, LocalPlan, Move, StackSlot, VStack,
+    ValLoc,
+};
 use crate::runtime::vmctx::{
     IMPORT_FUNC_SIZE, OFF_GLOBALS, OFF_HELPER_CALL_HOST, OFF_HELPER_DATA_DROP,
     OFF_HELPER_ELEM_DROP, OFF_HELPER_F32_CEIL, OFF_HELPER_F32_FLOOR, OFF_HELPER_F32_NEAREST,
@@ -503,6 +506,42 @@ impl IntOp {
     }
 }
 
+/// Compile-time evaluation of an integer comparison on two constants.
+fn eval_int_cmp_x64(ty: ValType, cond: Cond, a: u64, b: u64) -> bool {
+    if is32(ty) {
+        let (ua, ub) = (a as u32, b as u32);
+        let (sa, sb) = (ua as i32, ub as i32);
+        match cond {
+            Cond::E => ua == ub,
+            Cond::Ne => ua != ub,
+            Cond::L => sa < sb,
+            Cond::Le => sa <= sb,
+            Cond::G => sa > sb,
+            Cond::Ge => sa >= sb,
+            Cond::B => ua < ub,
+            Cond::Be => ua <= ub,
+            Cond::A => ua > ub,
+            Cond::Ae => ua >= ub,
+            _ => unreachable!("unsupported integer comparison cond"),
+        }
+    } else {
+        let (sa, sb) = (a as i64, b as i64);
+        match cond {
+            Cond::E => a == b,
+            Cond::Ne => a != b,
+            Cond::L => sa < sb,
+            Cond::Le => sa <= sb,
+            Cond::G => sa > sb,
+            Cond::Ge => sa >= sb,
+            Cond::B => a < b,
+            Cond::Be => a <= b,
+            Cond::A => a > b,
+            Cond::Ae => a >= b,
+            _ => unreachable!("unsupported integer comparison cond"),
+        }
+    }
+}
+
 /// Compile-time evaluation of `a op b` on `ty` (`i32` or `i64`).
 fn fold_int(ty: ValType, op: IntOp, a: u64, b: u64) -> ValLoc {
     if ty == ValType::I32 {
@@ -670,8 +709,11 @@ struct FuncCompiler<'a> {
     cpu: CpuFeatures,
     buf: &'a mut X64Buf,
     vs: &'a mut VStack,
+    locals: LocalPlan,
     results: &'a [ValType],
     local_types: &'a [ValType],
+    ops: &'a [Op],
+    pc: usize,
     /// Reusable move list.
     moves: Vec<Move>,
     /// Lazily created trap stubs, by trap code.
@@ -704,12 +746,14 @@ impl<'a> FuncCompiler<'a> {
         let max_depth = vf
             .max_stack_depth
             .max(u32::try_from(ty.results.len()).map_err(|_| internal("too many results"))?);
-        let layout = FrameLayout::new(
+        let locals = LocalPlan::build(TargetArch::X64, &vf.local_types, ops);
+        let layout = FrameLayout::with_saved_area(
             vf.total_locals,
             max_depth,
             has_ret_buf,
             needs.stack_args,
             needs.buf_words + u32::from(needs.save_vmctx),
+            locals.saved_area_bytes(),
         )?;
         vs.reset(layout);
         let out_buf = layout.out_ret_buf_offset();
@@ -719,8 +763,11 @@ impl<'a> FuncCompiler<'a> {
             cpu,
             buf,
             vs,
+            locals,
             results: &ty.results,
             local_types: &vf.local_types,
+            ops,
+            pc: 0,
             moves: Vec::new(),
             traps: [None; NUM_TRAP_CODES],
             dead: Vec::new(),
@@ -741,10 +788,12 @@ impl<'a> FuncCompiler<'a> {
             unreachable: false,
         });
         c.dead.push(false);
-        for op in ops {
+        while c.pc < ops.len() {
             if c.vs.control_depth() == 0 {
                 break;
             }
+            let op = &ops[c.pc];
+            c.pc += 1;
             let control = matches!(op, Op::Block(_) | Op::Loop(_) | Op::If(_) | Op::Else | Op::End);
             if c.vs.is_unreachable() && !control {
                 continue;
@@ -756,6 +805,16 @@ impl<'a> FuncCompiler<'a> {
         }
         c.emit_trap_stubs();
         Ok(())
+    }
+
+    fn peek_next_op(&self) -> Option<&'a Op> {
+        self.ops.get(self.pc)
+    }
+
+    fn consume_next_op(&mut self) -> Option<&'a Op> {
+        let op = self.ops.get(self.pc)?;
+        self.pc += 1;
+        Some(op)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -775,29 +834,62 @@ impl<'a> FuncCompiler<'a> {
         let overflow = self.trap(TrapCode::StackOverflow);
         self.buf.jcc(Cond::B, overflow)?;
         self.buf.emit(|e| e.mov_rr(Width::W64, Gpr::RSP, SCRATCH));
+        // Save callee-saved GPRs used for pinned locals before modifying them.
+        for (k, &reg) in self.locals.saved_gprs().iter().enumerate() {
+            let slot = frame(FrameLayout::saved_reg_offset(k as u32));
+            self.buf.emit(|e| e.mov_mr(Width::W64, slot, g(reg)));
+        }
         if layout.has_ret_buf() {
             let slot = frame(layout.ret_buf_slot_offset());
             self.buf.emit(|e| e.mov_mr(Width::W64, slot, RET_BUF));
         }
         let (locs, _) = arg_locs(&ty.params);
         for (i, (&loc, &pty)) in locs.iter().zip(ty.params.iter()).enumerate() {
-            let local = frame(layout.local_offset(i as u32));
-            match loc {
-                ArgLoc::Gpr(r) => self.buf.emit(|e| e.mov_mr(Width::W64, local, r)),
-                ArgLoc::Xmm(x) => self.store(pty, ValLoc::Fpr(x.code()), local),
-                ArgLoc::Stack(k) => {
-                    let src = frame(FrameLayout::in_stack_arg_offset(k));
-                    self.buf.emit(|e| e.mov_rm(Width::W64, SCRATCH, src));
-                    self.buf.emit(|e| e.mov_mr(Width::W64, local, SCRATCH));
+            let idx = i as u32;
+            match self.locals.home(&layout, idx) {
+                LocalHome::Gpr(dst) => {
+                    let dst = g(dst);
+                    let w = width(pty);
+                    match loc {
+                        ArgLoc::Gpr(r) => self.buf.emit(|e| e.mov_rr(w, dst, r)),
+                        ArgLoc::Xmm(_) => return Err(internal("float parameter pinned to GPR")),
+                        ArgLoc::Stack(k) => {
+                            let src = frame(FrameLayout::in_stack_arg_offset(k));
+                            self.buf.emit(|e| e.mov_rm(w, dst, src));
+                        }
+                    }
+                }
+                LocalHome::Stack(off) => {
+                    let local = frame(off);
+                    match loc {
+                        ArgLoc::Gpr(r) => self.buf.emit(|e| e.mov_mr(Width::W64, local, r)),
+                        ArgLoc::Xmm(x) => self.store(pty, ValLoc::Fpr(x.code()), local),
+                        ArgLoc::Stack(k) => {
+                            let src = frame(FrameLayout::in_stack_arg_offset(k));
+                            self.buf.emit(|e| e.mov_rm(Width::W64, SCRATCH, src));
+                            self.buf.emit(|e| e.mov_mr(Width::W64, local, SCRATCH));
+                        }
+                    }
                 }
             }
         }
         let num_params = ty.params.len() as u32;
         if layout.num_locals() > num_params {
-            self.buf.emit(|e| e.alu_rr(Alu::Xor, Width::W32, SCRATCH, SCRATCH));
+            let mut zeroed_scratch = false;
             for i in num_params..layout.num_locals() {
-                let local = frame(layout.local_offset(i));
-                self.buf.emit(|e| e.mov_mr(Width::W64, local, SCRATCH));
+                match self.locals.home(&layout, i) {
+                    LocalHome::Gpr(dst) => {
+                        let dst = g(dst);
+                        self.buf.emit(|e| e.alu_rr(Alu::Xor, Width::W32, dst, dst));
+                    }
+                    LocalHome::Stack(off) => {
+                        if !zeroed_scratch {
+                            self.buf.emit(|e| e.alu_rr(Alu::Xor, Width::W32, SCRATCH, SCRATCH));
+                            zeroed_scratch = true;
+                        }
+                        self.buf.emit(|e| e.mov_mr(Width::W64, frame(off), SCRATCH));
+                    }
+                }
             }
         }
         Ok(())
@@ -827,6 +919,10 @@ impl<'a> FuncCompiler<'a> {
                     self.store(ty, src, at(Gpr::RAX, 8 * i as i32));
                 }
             }
+        }
+        for (k, &reg) in self.locals.saved_gprs().iter().enumerate() {
+            let slot = frame(FrameLayout::saved_reg_offset(k as u32));
+            self.buf.emit(|e| e.mov_rm(Width::W64, g(reg), slot));
         }
         epilogue(self.buf);
     }
@@ -867,6 +963,14 @@ impl<'a> FuncCompiler<'a> {
                     self.buf.emit(|e| e.mov_rr(w, dst, g(r)));
                 }
             }
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(r) => {
+                    if r != dst.code() {
+                        self.buf.emit(|e| e.mov_rr(w, dst, g(r)));
+                    }
+                }
+                LocalHome::Stack(off) => self.buf.emit(|e| e.mov_rm(w, dst, frame(off))),
+            },
             ValLoc::Fpr(r) => {
                 if is32(ty) {
                     self.buf.emit(|e| e.movd_rx(dst, xr(r)));
@@ -898,6 +1002,22 @@ impl<'a> FuncCompiler<'a> {
                     self.buf.emit(|e| e.movq_xr(dst, g(r)));
                 }
             }
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(r) => {
+                    if single {
+                        self.buf.emit(|e| e.movd_xr(dst, g(r)));
+                    } else {
+                        self.buf.emit(|e| e.movq_xr(dst, g(r)));
+                    }
+                }
+                LocalHome::Stack(off) => {
+                    if single {
+                        self.buf.emit(|e| e.movss_rm(dst, frame(off)));
+                    } else {
+                        self.buf.emit(|e| e.movsd_rm(dst, frame(off)));
+                    }
+                }
+            },
             ValLoc::Stack(off) => {
                 if single {
                     self.buf.emit(|e| e.movss_rm(dst, frame(off)));
@@ -923,6 +1043,15 @@ impl<'a> FuncCompiler<'a> {
     fn store(&mut self, ty: ValType, loc: ValLoc, mem: Mem) {
         match loc {
             ValLoc::Gpr(r) => self.buf.emit(|e| e.mov_mr(Width::W64, mem, g(r))),
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(r) => self.buf.emit(|e| e.mov_mr(Width::W64, mem, g(r))),
+                LocalHome::Stack(off) => {
+                    if frame(off) != mem {
+                        self.buf.emit(|e| e.mov_rm(width(ty), SCRATCH, frame(off)));
+                        self.buf.emit(|e| e.mov_mr(Width::W64, mem, SCRATCH));
+                    }
+                }
+            },
             ValLoc::Fpr(r) => {
                 if is32(ty) {
                     self.buf.emit(|e| e.movd_rx(SCRATCH, xr(r)));
@@ -955,6 +1084,10 @@ impl<'a> FuncCompiler<'a> {
             ValLoc::Gpr(r) => self.load_gpr(ty, from, g(r)),
             ValLoc::Fpr(r) => self.load_fpr(ty, from, xr(r)),
             ValLoc::Stack(off) => self.store(ty, from, frame(off)),
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(r) => self.load_gpr(ty, from, g(r)),
+                LocalHome::Stack(off) => self.store(ty, from, frame(off)),
+            },
             ValLoc::ConstI32(_) | ValLoc::ConstI64(_) | ValLoc::ConstF32(_) | ValLoc::ConstF64(_) => {}
         }
     }
@@ -1050,6 +1183,10 @@ impl<'a> FuncCompiler<'a> {
     fn int_rhs(&mut self, ty: ValType, slot: StackSlot) -> Rhs {
         match slot.loc {
             ValLoc::Gpr(r) => Rhs::Reg(g(r)),
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(r) => Rhs::Reg(g(r)),
+                LocalHome::Stack(off) => Rhs::Mem(frame(off)),
+            },
             ValLoc::Stack(off) => Rhs::Mem(frame(off)),
             ValLoc::Fpr(_) => {
                 self.load_gpr(ty, slot.loc, SCRATCH);
@@ -1082,10 +1219,29 @@ impl<'a> FuncCompiler<'a> {
     fn test_cond(&mut self, loc: ValLoc) -> CResult {
         match loc {
             ValLoc::Gpr(r) => self.buf.emit(|e| e.test_rr(Width::W32, g(r), g(r))),
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(r) => self.buf.emit(|e| e.test_rr(Width::W32, g(r), g(r))),
+                LocalHome::Stack(off) => self.buf.emit(|e| e.alu_mi(Alu::Cmp, Width::W32, frame(off), 0)),
+            },
             ValLoc::Stack(off) => self.buf.emit(|e| e.alu_mi(Alu::Cmp, Width::W32, frame(off), 0)),
             _ => return Err(internal("condition is not in a register or slot")),
         }
         Ok(())
+    }
+
+    /// Emits `br_if(depth)` assuming CPU flags are already set so `cond` means "branch taken".
+    fn emit_br_if_flags(&mut self, depth: u32, cond: Cond) -> CResult {
+        let label = self.branch_moves(depth)?;
+        if self.moves.is_empty() {
+            self.buf.jcc(cond, label)
+        } else {
+            let skip = self.buf.new_label();
+            self.buf.jcc(cond.invert(), skip)?;
+            self.flush_moves();
+            self.buf.jmp(label)?;
+            self.buf.bind_label(skip);
+            Ok(())
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1212,7 +1368,8 @@ impl FuncCompiler<'_> {
             .checked_sub(params.len())
             .ok_or_else(|| internal("block parameters underflow"))?;
         // With parameters to place, park a register condition in its own (free) spill slot so
-        // the placement cannot clobber it.
+        // the placement cannot clobber it. A pinned `ValLoc::Local` sits in a callee-saved GPR
+        // that `place_at_merge` never writes, so it stays valid directly.
         let cond_loc = match cond {
             Some(StackSlot { loc: ValLoc::Gpr(r), .. }) if !params.is_empty() => {
                 let off = self.vs.layout().stack_slot_offset(self.vs.len());
@@ -1610,11 +1767,37 @@ impl FuncCompiler<'_> {
             self.int_shift(ty, shift, lhs, rhs);
             return Ok(());
         }
+        let w = width(ty);
+        // Fast path: when the next op is `local.set(idx)` into a pinned GPR `dst` and `lhs`
+        // (or `rhs` for a commutative op) is that same pinned local, update `dst` in place.
+        if let Some(&Op::LocalSet(idx)) = self.peek_next_op()
+            && let Some(pinned) = self.locals.pinned_gpr(idx)
+            && !self.vs.slots().iter().any(|s| s.loc == ValLoc::Local(idx))
+        {
+            if op.commutative() && lhs.loc != ValLoc::Local(idx) && rhs.loc == ValLoc::Local(idx) {
+                core::mem::swap(&mut lhs, &mut rhs);
+            }
+            if lhs.loc == ValLoc::Local(idx) {
+                self.consume_next_op();
+                let d = g(pinned);
+                let rhs_op = self.int_rhs(ty, rhs);
+                if let Some(alu) = op.alu() {
+                    self.alu(alu, w, d, rhs_op);
+                } else {
+                    match rhs_op {
+                        Rhs::Imm(imm) => self.buf.emit(|e| e.imul_rri(w, d, d, imm)),
+                        Rhs::Reg(r) => self.buf.emit(|e| e.imul_rr(w, d, r)),
+                        Rhs::Mem(m) => self.buf.emit(|e| e.imul_rm(w, d, m)),
+                    }
+                }
+                self.vs.release_loc(rhs.loc);
+                return Ok(());
+            }
+        }
         // Keep a register operand as the destination when the operation commutes.
         if op.commutative() && !lhs.loc.is_reg() && rhs.loc.is_reg() {
             core::mem::swap(&mut lhs, &mut rhs);
         }
-        let w = width(ty);
         let dst = self.gpr_of(lhs);
         let rhs_op = self.int_rhs(ty, rhs);
         let d = g(dst);
@@ -1637,8 +1820,19 @@ impl FuncCompiler<'_> {
     fn int_shift(&mut self, ty: ValType, op: Shift, lhs: StackSlot, rhs: StackSlot) {
         let w = width(ty);
         if let Some(count) = rhs.loc.const_bits() {
-            let dst = self.gpr_of(lhs);
             let count = (count & if is32(ty) { 31 } else { 63 }) as u8;
+            if let Some(&Op::LocalSet(idx)) = self.peek_next_op()
+                && lhs.loc == ValLoc::Local(idx)
+                && let Some(pinned) = self.locals.pinned_gpr(idx)
+                && !self.vs.slots().iter().any(|s| s.loc == ValLoc::Local(idx))
+            {
+                self.consume_next_op();
+                if count != 0 {
+                    self.buf.emit(|e| e.shift_ri(op, w, g(pinned), count));
+                }
+                return;
+            }
+            let dst = self.gpr_of(lhs);
             if count != 0 {
                 self.buf.emit(|e| e.shift_ri(op, w, g(dst), count));
             }
@@ -1669,6 +1863,32 @@ impl FuncCompiler<'_> {
     fn int_cmp(&mut self, ty: ValType, cond: Cond) -> CResult {
         let rhs = self.pop()?;
         let lhs = self.pop()?;
+        if let Some(&Op::BrIf(depth)) = self.peek_next_op() {
+            self.consume_next_op();
+            if let (Some(a), Some(b)) = (lhs.loc.const_bits(), rhs.loc.const_bits()) {
+                if eval_int_cmp_x64(ty, cond, a, b) {
+                    return self.op_br(depth);
+                }
+                return Ok(());
+            }
+            let (lhs_reg, own_lhs) = match lhs.loc {
+                ValLoc::Gpr(r) => (g(r), Some(r)),
+                ValLoc::Local(idx) if self.locals.pinned_gpr(idx).is_some() => {
+                    (g(self.locals.pinned_gpr(idx).unwrap()), None)
+                }
+                _ => {
+                    let r = self.gpr_of(lhs);
+                    (g(r), Some(r))
+                }
+            };
+            let rhs_op = self.int_rhs(ty, rhs);
+            self.alu(Alu::Cmp, width(ty), lhs_reg, rhs_op);
+            self.vs.release_loc(rhs.loc);
+            if let Some(r) = own_lhs {
+                self.release_gpr(r);
+            }
+            return self.emit_br_if_flags(depth, cond);
+        }
         let dst = self.gpr_of(lhs);
         let rhs_op = self.int_rhs(ty, rhs);
         self.alu(Alu::Cmp, width(ty), g(dst), rhs_op);
@@ -1689,11 +1909,36 @@ impl FuncCompiler<'_> {
     fn eqz(&mut self, ty: ValType) -> CResult {
         let src = self.pop()?;
         if let Some(v) = src.loc.const_bits() {
-            self.vs.push(ValType::I32, ValLoc::ConstI32(i32::from(v == 0)));
+            let zero = if is32(ty) { v as u32 == 0 } else { v == 0 };
+            self.vs.push(ValType::I32, ValLoc::ConstI32(i32::from(zero)));
             return Ok(());
         }
-        let r = self.gpr_of(src);
         let w = width(ty);
+        if let Some(&Op::BrIf(depth)) = self.peek_next_op() {
+            self.consume_next_op();
+            match src.loc {
+                ValLoc::Gpr(r) => {
+                    self.buf.emit(|e| e.test_rr(w, g(r), g(r)));
+                    self.release_gpr(r);
+                }
+                ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                    LocalHome::Gpr(r) => self.buf.emit(|e| e.test_rr(w, g(r), g(r))),
+                    LocalHome::Stack(off) => {
+                        self.buf.emit(|e| e.alu_mi(Alu::Cmp, w, frame(off), 0));
+                    }
+                },
+                ValLoc::Stack(off) => {
+                    self.buf.emit(|e| e.alu_mi(Alu::Cmp, w, frame(off), 0));
+                }
+                _ => {
+                    let r = self.gpr_of(src);
+                    self.buf.emit(|e| e.test_rr(w, g(r), g(r)));
+                    self.release_gpr(r);
+                }
+            }
+            return self.emit_br_if_flags(depth, Cond::E);
+        }
+        let r = self.gpr_of(src);
         self.buf.emit(|e| e.test_rr(w, g(r), g(r)));
         self.set_bool(Cond::E, r);
         self.push_gpr(ValType::I32, r);
@@ -2250,6 +2495,10 @@ impl FuncCompiler<'_> {
     fn mem_addr(&mut self, addr: StackSlot, memarg: MemArg, size: u32) -> CResult<Mem> {
         match addr.loc {
             ValLoc::Gpr(r) => self.buf.emit(|e| e.mov_rr(Width::W32, SCRATCH, g(r))),
+            ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(r) => self.buf.emit(|e| e.mov_rr(Width::W32, SCRATCH, g(r))),
+                LocalHome::Stack(off) => self.buf.emit(|e| e.mov_rm(Width::W32, SCRATCH, frame(off))),
+            },
             ValLoc::Stack(off) => self.buf.emit(|e| e.mov_rm(Width::W32, SCRATCH, frame(off))),
             ValLoc::Fpr(_) => return Err(internal("address in a float register")),
             c => {
@@ -2365,6 +2614,10 @@ impl FuncCompiler<'_> {
 
     fn local_get(&mut self, idx: u32) -> CResult {
         let (ty, slot) = self.local_info(idx)?;
+        if self.locals.pinned_gpr(idx).is_some() {
+            self.vs.push(ty, ValLoc::Local(idx));
+            return Ok(());
+        }
         let (loc, spill) = self.vs.alloc_reg(ty, None);
         self.emit_move(spill);
         self.transfer(ty, ValLoc::Stack(slot.disp()), loc);
@@ -2374,15 +2627,43 @@ impl FuncCompiler<'_> {
 
     fn local_set(&mut self, idx: u32, tee: bool) -> CResult {
         let (ty, slot) = self.local_info(idx)?;
-        let val = if tee {
-            self.vs.peek(0).ok_or_else(|| internal("operand stack underflow"))?
-        } else {
-            self.pop()?
-        };
-        self.store(ty, val.loc, slot);
-        if !tee {
-            self.vs.release_loc(val.loc);
+        if tee {
+            let val = self.vs.peek(0).ok_or_else(|| internal("operand stack underflow"))?;
+            if val.loc == ValLoc::Local(idx) {
+                return Ok(());
+            }
+            if self.locals.pinned_gpr(idx).is_some() {
+                let top_idx = self.vs.len() - 1;
+                for s in 0..top_idx {
+                    if self.vs.slot(s).loc == ValLoc::Local(idx)
+                        && let Some(mv) = self.vs.spill_slot(s)
+                    {
+                        self.moves.push(mv);
+                    }
+                }
+                self.flush_moves();
+            }
+            let val = self.vs.peek(0).ok_or_else(|| internal("operand stack underflow"))?;
+            match self.locals.home(self.vs.layout(), idx) {
+                LocalHome::Gpr(dst) => self.load_gpr(ty, val.loc, g(dst)),
+                LocalHome::Stack(_) => self.store(ty, val.loc, slot),
+            }
+            return Ok(());
         }
+
+        let val = self.pop()?;
+        if val.loc == ValLoc::Local(idx) {
+            return Ok(());
+        }
+        if self.locals.pinned_gpr(idx).is_some() {
+            self.vs.spill_local_refs(idx, &mut self.moves);
+            self.flush_moves();
+        }
+        match self.locals.home(self.vs.layout(), idx) {
+            LocalHome::Gpr(dst) => self.load_gpr(ty, val.loc, g(dst)),
+            LocalHome::Stack(_) => self.store(ty, val.loc, slot),
+        }
+        self.vs.release_loc(val.loc);
         Ok(())
     }
 
@@ -2484,6 +2765,10 @@ impl FuncCompiler<'_> {
             let w = width(ty);
             let src = match b.loc {
                 ValLoc::Gpr(r) => Rhs::Reg(g(r)),
+                ValLoc::Local(idx) => match self.locals.home(self.vs.layout(), idx) {
+                    LocalHome::Gpr(r) => Rhs::Reg(g(r)),
+                    LocalHome::Stack(off) => Rhs::Mem(frame(off)),
+                },
                 ValLoc::Stack(off) => Rhs::Mem(frame(off)),
                 loc => {
                     self.load_gpr(ty, loc, SCRATCH);

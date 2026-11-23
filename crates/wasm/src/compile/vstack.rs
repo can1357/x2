@@ -22,7 +22,7 @@
 
 use core::ops::Range;
 
-use crate::types::{CompileError, TargetArch, ValType};
+use crate::types::{CompileError, Op, TargetArch, ValType};
 
 /// A code position in a forward assembler (`Arm64Buf` or `X64Buf`), bound once.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -52,12 +52,23 @@ pub enum ValLoc {
     ConstF64(u64),
     /// A frame slot at `[fp + disp]` (the displacement is negative, see [`FrameLayout`]).
     Stack(i32),
+    /// A lazily referenced local (either pinned in a callee-saved register or in its frame
+    /// slot). Must be materialised before that local is overwritten by `local.set`/`local.tee`.
+    Local(u32),
 }
 
 impl ValLoc {
     /// Whether the value is held in a register.
     pub const fn is_reg(self) -> bool {
         matches!(self, Self::Gpr(_) | Self::Fpr(_))
+    }
+
+    /// The local index if this value is a lazy local reference.
+    pub const fn local(self) -> Option<u32> {
+        match self {
+            Self::Local(idx) => Some(idx),
+            _ => None,
+        }
     }
 
     /// Whether the value is a lazily materialised constant.
@@ -173,6 +184,122 @@ pub const ARM64_ALLOCATABLE_FPRS: u32 = (1 << 30) - 1;
 pub const X64_ALLOCATABLE_GPRS: u32 = 0b0111_1100_0111;
 /// Allocatable x86-64 FPRs: `xmm0`-`xmm14` (`xmm15` scratch).
 pub const X64_ALLOCATABLE_FPRS: u32 = (1 << 15) - 1;
+
+/// Callee-saved GPRs available to pin hot integer/reference locals on arm64 (`x22`-`x28`).
+pub const ARM64_PINNED_LOCAL_GPRS: [u8; 7] = [22, 23, 24, 25, 26, 27, 28];
+/// Callee-saved GPRs available to pin hot integer/reference locals on x86-64 (`rbx`, `r15`).
+pub const X64_PINNED_LOCAL_GPRS: [u8; 2] = [3, 15];
+
+/// Where a function local permanently resides throughout the function body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LocalHome {
+    /// Pinned in a callee-saved general-purpose register (hardware register number).
+    Gpr(u8),
+    /// Stored in its dedicated frame slot at `[fp + disp]`.
+    Stack(i32),
+}
+
+/// Assignment of function locals to permanent callee-saved registers vs. frame slots,
+/// plus the ordered list of callee-saved GPRs the prologue/epilogue must preserve.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct LocalPlan {
+    pinned: Vec<Option<u8>>,
+    saved_gprs: Vec<u8>,
+}
+
+impl LocalPlan {
+    /// Assigns the hottest integer/reference locals (weighted by loop nesting depth) to
+    /// callee-saved GPRs for `arch`; all remaining locals live in their frame slots.
+    pub fn build(arch: TargetArch, local_types: &[ValType], ops: &[Op]) -> Self {
+        let num_locals = local_types.len();
+        let mut pinned = vec![None; num_locals];
+        let pool: &[u8] = match arch {
+            TargetArch::Arm64 => &ARM64_PINNED_LOCAL_GPRS,
+            TargetArch::X64 => &X64_PINNED_LOCAL_GPRS,
+        };
+        if num_locals == 0 || pool.is_empty() {
+            return Self {
+                pinned,
+                saved_gprs: Vec::new(),
+            };
+        }
+
+        // Score each local by access frequency weighted by loop nesting depth.
+        let mut scores = vec![0u64; num_locals];
+        let mut loop_depth = 0u32;
+        let mut frame_is_loop: Vec<bool> = Vec::new();
+        for op in ops {
+            match *op {
+                Op::Loop(_) => {
+                    frame_is_loop.push(true);
+                    loop_depth = loop_depth.saturating_add(1);
+                }
+                Op::Block(_) | Op::If(_) => {
+                    frame_is_loop.push(false);
+                }
+                Op::End => {
+                    if frame_is_loop.pop() == Some(true) {
+                        loop_depth = loop_depth.saturating_sub(1);
+                    }
+                }
+                Op::LocalGet(idx) | Op::LocalSet(idx) | Op::LocalTee(idx) => {
+                    if let Some(score) = scores.get_mut(idx as usize) {
+                        // Weight accesses inside loops strongly so loop-carried locals win.
+                        let shift = loop_depth.min(6) * 4;
+                        let weight = 1u64 << shift;
+                        *score = score.saturating_add(weight);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut candidates: Vec<(u32, u64)> = local_types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ty)| {
+                let score = scores[i];
+                if !ty.is_float() && score > 0 {
+                    Some((i as u32, score))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Deterministic ordering: highest score first, then lowest local index.
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut saved_gprs = Vec::new();
+        for (&(local_idx, _), &reg) in candidates.iter().zip(pool.iter()) {
+            pinned[local_idx as usize] = Some(reg);
+            saved_gprs.push(reg);
+        }
+        Self { pinned, saved_gprs }
+    }
+
+    /// Home location of local `idx` given `layout`.
+    pub fn home(&self, layout: &FrameLayout, idx: u32) -> LocalHome {
+        match self.pinned_gpr(idx) {
+            Some(r) => LocalHome::Gpr(r),
+            None => LocalHome::Stack(layout.local_offset(idx)),
+        }
+    }
+
+    /// The pinned callee-saved GPR of local `idx`, if any.
+    pub fn pinned_gpr(&self, idx: u32) -> Option<u8> {
+        self.pinned.get(idx as usize).copied().flatten()
+    }
+
+    /// Callee-saved GPRs that this function uses and must preserve across calls.
+    pub fn saved_gprs(&self) -> &[u8] {
+        &self.saved_gprs
+    }
+
+    /// Bytes reserved below `[fp]` for saved callee-saved registers (16-byte aligned).
+    pub fn saved_area_bytes(&self) -> u32 {
+        ((self.saved_gprs.len() as u32) * 8).next_multiple_of(16)
+    }
+}
 
 /// One register file's allocation state.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -435,6 +562,7 @@ pub struct FrameLayout {
     has_ret_buf: bool,
     max_out_stack_args: u32,
     max_out_ret_buf: u32,
+    saved_slots: u32,
     total: u32,
 }
 
@@ -475,6 +603,7 @@ impl FrameLayout {
             has_ret_buf,
             max_out_stack_args,
             max_out_ret_buf,
+            saved_slots: 0,
             total,
         })
     }
@@ -508,22 +637,22 @@ impl FrameLayout {
         -(Self::SLOT_SIZE * (index as i32 + 1))
     }
 
-    /// `fp`-relative offset of the saved return-buffer pointer (`-8`).
+    /// `fp`-relative offset of the saved return-buffer pointer.
     pub const fn ret_buf_slot_offset(&self) -> i32 {
         debug_assert!(self.has_ret_buf);
-        Self::slot(0)
+        Self::slot(self.saved_slots)
     }
 
     /// `fp`-relative offset of local `idx`.
     pub const fn local_offset(&self, idx: u32) -> i32 {
         debug_assert!(idx < self.num_locals);
-        Self::slot(self.has_ret_buf as u32 + idx)
+        Self::slot(self.saved_slots + self.has_ret_buf as u32 + idx)
     }
 
     /// `fp`-relative offset of the spill slot of operand-stack position `depth` (0 = bottom).
     pub const fn stack_slot_offset(&self, depth: usize) -> i32 {
         debug_assert!(depth < self.max_stack_depth as usize);
-        Self::slot(self.has_ret_buf as u32 + self.num_locals + depth as u32)
+        Self::slot(self.saved_slots + self.has_ret_buf as u32 + self.num_locals + depth as u32)
     }
 
     /// `fp`-relative offset of the outgoing return buffer (word `j` at `+ 8j`), directly above
@@ -545,6 +674,46 @@ impl FrameLayout {
     /// Bytes reserved below the saved `fp`/`lr` pair (a multiple of 16).
     pub const fn total_frame_size(&self) -> u32 {
         self.total
+    }
+
+    /// Creates an equivalent layout with `extra_top_bytes` (a multiple of 16) reserved
+    /// directly below `[fp]` for saved callee-saved registers; every local, stack-spill,
+    /// return-buffer-slot and outgoing-return-buffer offset shifts downward by
+    /// `extra_top_bytes`.
+    pub fn with_saved_area(
+        num_locals: u32,
+        max_stack_depth: u32,
+        has_ret_buf: bool,
+        max_out_stack_args: u32,
+        max_out_ret_buf: u32,
+        saved_area_bytes: u32,
+    ) -> Result<Self, CompileError> {
+        debug_assert!(saved_area_bytes.is_multiple_of(16));
+        let saved_slots = saved_area_bytes / 8;
+        let mut layout = Self::new(
+            num_locals.checked_add(saved_slots).ok_or_else(|| CompileError::Unsupported {
+                func: None,
+                message: "stack frame is too large".into(),
+            })?,
+            max_stack_depth,
+            has_ret_buf,
+            max_out_stack_args,
+            max_out_ret_buf,
+        )?;
+        layout.num_locals = num_locals;
+        layout.saved_slots = saved_slots;
+        Ok(layout)
+    }
+
+    /// Number of 8-byte slots reserved at the top of the frame (below `[fp]`) for saved
+    /// callee-saved registers.
+    pub const fn saved_slots(&self) -> u32 {
+        self.saved_slots
+    }
+
+    /// `fp`-relative offset of saved callee-saved slot `k` (`-8 * (k + 1)`).
+    pub const fn saved_reg_offset(k: u32) -> i32 {
+        Self::slot(k)
     }
 }
 
@@ -714,11 +883,12 @@ impl VStack {
     // ---------------------------------------------------------------------------------------
     // Register allocation with eviction.
 
-    /// Moves operand `idx` out of its register into its spill slot, returning the store to
-    /// emit (`None` if it is not in a register). The register is freed.
+    /// Moves operand `idx` out of its register (or lazy local reference) into its spill slot,
+    /// returning the store to emit (`None` if it is already a constant or stack slot). Any
+    /// register it held is freed.
     pub fn spill_slot(&mut self, idx: usize) -> Option<Move> {
         let slot = self.slots[idx];
-        if !slot.loc.is_reg() {
+        if !slot.loc.is_reg() && slot.loc.local().is_none() {
             return None;
         }
         let to = self.stack_slot_loc(idx);
@@ -730,6 +900,21 @@ impl VStack {
             from: slot.loc,
             to,
         })
+    }
+
+    /// Spills every lazy reference to `local_idx` currently on the virtual operand stack
+    /// into its operand spill slot (in ascending slot order) before `local_idx` is modified.
+    ///
+    /// Note: callers may also copy directly into a free register when desired, or call this
+    /// to preserve exact snapshot semantics without mutating the stack height.
+    pub fn spill_local_refs(&mut self, local_idx: u32, out: &mut Vec<Move>) {
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].loc == ValLoc::Local(local_idx)
+                && let Some(mv) = self.spill_slot(idx)
+            {
+                out.push(mv);
+            }
+        }
     }
 
     /// Spills every register-resident operand in `range` (constants and frame slots stay),
@@ -1198,6 +1383,56 @@ mod tests {
         assert_eq!(vs.len(), 2);
         assert_eq!(vs.pop_control().unwrap().kind, CtrlKind::Block);
         assert!(!vs.is_unreachable());
+    }
+
+    #[test]
+    fn local_plan_prioritizes_loop_locals_and_respects_float_exclusion() {
+        let ops = [
+            Op::LocalGet(0),
+            Op::Drop,
+            Op::LocalGet(0),
+            Op::Drop,
+            Op::Loop(crate::types::BlockType::Empty),
+            Op::LocalGet(1),
+            Op::LocalGet(2),
+            Op::Drop,
+            Op::Drop,
+            Op::LocalGet(3),
+            Op::Drop,
+            Op::End,
+        ];
+        let types = [ValType::I32, ValType::F64, ValType::I32, ValType::I64];
+        let x64_plan = LocalPlan::build(TargetArch::X64, &types, &ops);
+        // Loop locals 2 and 3 beat non-loop local 0; float local 1 stays on stack.
+        assert_eq!(x64_plan.pinned_gpr(1), None);
+        assert_eq!(x64_plan.pinned_gpr(2), Some(X64_PINNED_LOCAL_GPRS[0]));
+        assert_eq!(x64_plan.pinned_gpr(3), Some(X64_PINNED_LOCAL_GPRS[1]));
+        assert_eq!(x64_plan.pinned_gpr(0), None);
+        assert_eq!(x64_plan.saved_area_bytes(), 16);
+
+        let arm_plan = LocalPlan::build(TargetArch::Arm64, &types, &ops);
+        assert_eq!(arm_plan.pinned_gpr(2), Some(ARM64_PINNED_LOCAL_GPRS[0]));
+        assert_eq!(arm_plan.pinned_gpr(3), Some(ARM64_PINNED_LOCAL_GPRS[1]));
+        assert_eq!(arm_plan.pinned_gpr(0), Some(ARM64_PINNED_LOCAL_GPRS[2]));
+        assert_eq!(arm_plan.pinned_gpr(1), None);
+        assert_eq!(arm_plan.saved_area_bytes(), 32);
+    }
+
+    #[test]
+    fn spill_local_refs_only_spills_matching_local() {
+        let mut vs = VStack::new(TargetArch::Arm64, layout(3, 8, false));
+        vs.push(ValType::I32, ValLoc::Local(0));
+        vs.push(ValType::I32, ValLoc::Local(1));
+        vs.push(ValType::I32, ValLoc::Local(0));
+        let mut moves = Vec::new();
+        vs.spill_local_refs(0, &mut moves);
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0].slot, 0);
+        assert_eq!(moves[0].from, ValLoc::Local(0));
+        assert_eq!(moves[1].slot, 2);
+        assert_eq!(vs.slot(0).loc, ValLoc::Stack(vs.layout().stack_slot_offset(0)));
+        assert_eq!(vs.slot(1).loc, ValLoc::Local(1));
+        assert_eq!(vs.slot(2).loc, ValLoc::Stack(vs.layout().stack_slot_offset(2)));
     }
 
     #[test]

@@ -396,6 +396,39 @@ impl Arm64Buf {
             .ok_or_else(|| self.internal(&format!("label {} used but never bound", label.0)))
     }
 
+    /// Move a loop-header register test to the back edge when its exit is the back edge's
+    /// fallthrough. Initial entry still runs the original test.
+    fn rotate_register_tests(&mut self, fixups: &[Arm64Fixup]) -> Result<(), CompileError> {
+        const UNCONDITIONAL_BRANCH: u32 = 0x1400_0000;
+        const BRANCH_OPCODE_MASK: u32 = 0xfc00_0000;
+        const REGISTER_TEST_MASK: u32 = 0x7e00_0000;
+        const INVERT_REGISTER_TEST: u32 = 1 << 24;
+
+        for &fixup in fixups {
+            if !matches!(fixup.kind, FixupKind::Branch)
+                || self.words[fixup.at] & BRANCH_OPCODE_MASK != UNCONDITIONAL_BRANCH
+            {
+                continue;
+            }
+            let head = self.bound(fixup.label)?;
+            if head >= fixup.at {
+                continue;
+            }
+            let test = self.words[head];
+            // CBZ/CBNZ and TBZ/TBNZ read only the encoded register, not the flags.
+            if !matches!(test & REGISTER_TEST_MASK, 0x3400_0000 | 0x3600_0000)
+                || enc::branch_offset(test) != Some(((fixup.at + 1 - head) as i64) * 4)
+            {
+                continue;
+            }
+            let back = -(((fixup.at - head - 1) as i64) * 4);
+            if let Ok(word) = enc::with_branch_offset(test ^ INVERT_REGISTER_TEST, back) {
+                self.words[fixup.at] = word;
+            }
+        }
+        Ok(())
+    }
+
     /// Completes the function: appends the jump tables and the 8-byte aligned literal pool,
     /// resolves every label reference, pads with `nop` to a multiple of 16 bytes, and returns
     /// the bytes plus the calls to other defined functions (byte offsets relative to the
@@ -425,11 +458,13 @@ impl Arm64Buf {
             self.words.push(enc::NOP);
         }
 
-        for fixup in core::mem::take(&mut self.fixups) {
+        let fixups = core::mem::take(&mut self.fixups);
+        for &fixup in &fixups {
             let target = self.bound(fixup.label)?;
             let offset = (target as i64 - fixup.at as i64) * 4;
             self.words[fixup.at] = self.patched(fixup, offset)?;
         }
+        self.rotate_register_tests(&fixups)?;
         for (at, table, target) in table_words {
             let base = self.bound(table)?;
             let target = self.bound(target)?;
