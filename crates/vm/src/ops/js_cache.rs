@@ -792,7 +792,7 @@ mod tests {
             ..crate::VmConfig::default()
         }).unwrap();
         let vm = interpreter.main_context_mut();
-        js_runtime::ensure_installed(vm).unwrap();
+        js_runtime::install_language(vm).unwrap();
         let rt = &mut vm.rt;
         abi::rooted(rt, 8, |rt, roots| {
             let key = intern::intern_static(rt, "method").unwrap();
@@ -852,7 +852,7 @@ mod tests {
             ..crate::VmConfig::default()
         }).unwrap();
         let vm = interpreter.main_context_mut();
-        js_runtime::ensure_installed(vm).unwrap();
+        js_runtime::install_language(vm).unwrap();
         let rt = &mut vm.rt;
         abi::rooted(rt, 9, |rt, roots| {
             let key = intern::intern_static(rt, "cache_test").unwrap();
@@ -910,7 +910,7 @@ mod tests {
             ..crate::VmConfig::default()
         }).unwrap();
         let vm = interpreter.main_context_mut();
-        js_runtime::ensure_installed(vm).unwrap();
+        js_runtime::install_language(vm).unwrap();
         let rt = &mut vm.rt;
         abi::rooted(rt, 2, |rt, roots| {
             let ctor = js_runtime::type_rt(rt, &js_runtime::JS_MAP_TYPE).unwrap().value(rt);

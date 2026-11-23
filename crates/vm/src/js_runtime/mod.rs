@@ -236,11 +236,28 @@ pub fn register_ts_loader(hook: TsLoaderHook) {
 /// Installs the JS runtime into this interpreter once; later calls return at once.
 ///
 /// # Errors
-/// Propagates allocation and type-creation failures.
+/// Propagates allocation and type-creation failures, and the errors of Node's self-hosted
+/// globals.
 pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     if !vm.state(&JS_BUILTINS_KEY).is_unbound() {
         return Ok(());
     }
+    install_language(vm)?;
+    // Node's globals (`process`, `Buffer`, `global`) are self-hosted; their modules run with
+    // the globals above.
+    library::load(vm, "internal:bootstrap/node")?;
+    Ok(())
+}
+
+/// Installs the ECMAScript part of the runtime: the native types, prototypes, globals and
+/// intrinsics, without Node's self-hosted globals, which import the native standard library
+/// modules (`py:posix`, `py:_operator`) that only the `builtins` crate registers. Marks the
+/// runtime installed, so [`ensure_installed`] afterwards does nothing; the VM's own unit
+/// tests install this much.
+///
+/// # Errors
+/// Propagates allocation and type-creation failures.
+pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
     install_core_types(vm)?;
     class_prototype::install(vm)?;
     protos::install(vm)?;
@@ -291,9 +308,6 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
         vm.set_intrinsic(id, value);
     }
     vm.set_state(&JS_BUILTINS_KEY, builtins);
-    // Node's globals (`process`, `Buffer`, `global`) are self-hosted; their modules run with
-    // the globals above.
-    library::load(vm, "internal:bootstrap/node")?;
     Ok(())
 }
 
