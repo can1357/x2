@@ -20,6 +20,7 @@ use vm::code::AttrCache;
 use vm::function::frame_function;
 use vm::generator::GenState;
 use vm::jit_api::AnchorKind;
+use vm::js_runtime::JsLeaf;
 use vm::module::{self, Module};
 
 use super::{
@@ -2219,6 +2220,124 @@ pub(super) fn first_probe(
     let last = ki64(rec, 1 + i64::from(layout.general))?;
     let value_index = rec.emit(IrOp::ADD, IrType::I64, first.0, last.0)?;
     Ok(Some((aref(rec, entries, value_index)?, index, value)))
+}
+
+/// Inline a short SameValueZero probe for `Map.get`, `Map.has` or `Set.has`. The exact
+/// receiver and storage guards make the raw layout safe; the version and bucket guards
+/// specialize on the observed path. A failed guard resumes before the native call, and
+/// keys/probes that can't be decided by the inline comparisons keep the leaf helper.
+pub(super) fn js_collection_probe(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    (recv_slot, receiver): (Option<usize>, Value),
+    key_slot: Option<usize>,
+) -> RecResult<Option<IrRef>> {
+    let key_now = key_slot.map_or(Value::UNDEFINED, |slot| rec.value(slot));
+    let rt = runtime(rec);
+    let Some(probe) = leaf.collection_probe(rt, receiver, key_now) else {
+        return Ok(None);
+    };
+    let (field, storage_type) = probe.storage;
+    let Some(capacity) = instance_fields(rt, receiver, field) else {
+        return Ok(None);
+    };
+    let receiver_type = rt.type_of(receiver);
+
+    let object = match recv_slot {
+        Some(slot) => rec.get(slot)?,
+        None => rec.kobj(receiver)?,
+    };
+    guard_type_is(rec, object, receiver_type)?;
+    let field = field_ref(rec, object, capacity, field)?;
+    let storage = rec.emit(IrOp::ILOAD, IrType::OBJ.guarded(), field.0, 0)?;
+    guard_type_is(rec, storage, storage_type)?;
+    let storage = rec.emit(IrOp::FREF, IrType::PTR, storage.0, Field::HdrType as u16)?;
+    let [version, mask, slots, entries] = probe.table_layout;
+    let version = js_probe_load(rec, storage, version, IrType::I64, XLOAD_WORD)?;
+    let expected = ki64(rec, probe.version)?;
+    rec.guard(IrOp::EQ, version, expected)?;
+    let mask = js_probe_load(rec, storage, mask, IrType::I64, XLOAD_WORD)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::NE, mask, zero)?;
+    let slots = js_probe_load(rec, storage, slots, IrType::PTR, XLOAD_WORD)?;
+
+    let key = match key_slot {
+        Some(slot) => rec.get(slot)?,
+        None => kval(rec, key_now)?,
+    };
+    let boxed = rec.boxed(key)?;
+    let raw = if key_now.is_int() {
+        let bits = widen(rec, key)?;
+        let mask = ki64(rec, Value::PAYLOAD_MASK as i64)?;
+        let payload = rec.emit(IrOp::BAND, IrType::I64, bits.0, mask.0)?;
+        let tag = ki64(rec, Value::TAGGED_MIN as i64)?;
+        rec.emit(IrOp::BOR, IrType::I64, payload.0, tag.0)?
+    } else if key_now.is_str() {
+        let hash = rec.emit(IrOp::FLOAD, IrType::I64, key.0, Field::StrHash as u16)?;
+        let uncached = ki64(rec, -1)?;
+        rec.guard(IrOp::NE, hash, uncached)?;
+        hash
+    } else {
+        let expected = kval(rec, key_now)?;
+        rec.guard(IrOp::EQ, boxed, expected)?;
+        ki64(rec, key_now.to_bits() as i64)?
+    };
+    let (multiplier, shift) = probe.hash_mix;
+    let multiplier = ki64(rec, multiplier)?;
+    let shift = ki64(rec, shift)?;
+    let mixed = rec.emit(IrOp::MUL, IrType::I64, raw.0, multiplier.0)?;
+    let high = rec.emit(IrOp::BSHR, IrType::I64, mixed.0, shift.0)?;
+    let hash = rec.emit(IrOp::BXOR, IrType::I64, mixed.0, high.0)?;
+    let mut bucket = rec.emit(IrOp::BAND, IrType::I64, hash.0, mask.0)?;
+    let empty = k32(rec, probe.empty)?;
+    let [stride, key_offset, value_offset, hash_offset] = probe.entry_layout;
+
+    for step in 0..=probe.skipped {
+        let width = ki64(rec, size_of::<u32>() as i64)?;
+        let offset = rec.emit(IrOp::MUL, IrType::I64, bucket.0, width.0)?;
+        let at = rec.emit(IrOp::ADD, IrType::PTR, slots.0, offset.0)?;
+        let pos = rec.emit(IrOp::XLOAD, IrType::U32, at.0, 2)?;
+        let last = step == probe.skipped;
+        if last && !probe.hit {
+            rec.guard(IrOp::EQ, pos, empty)?;
+            break;
+        }
+        rec.guard(IrOp::NE, pos, empty)?;
+        let pos = rec.emit(IrOp::CONV, IrType::I64, pos.0, conv_mode(IrType::U32, IrType::I64))?;
+        let stride = ki64(rec, stride)?;
+        let offset = rec.emit(IrOp::MUL, IrType::I64, pos.0, stride.0)?;
+        let entries = js_probe_load(rec, storage, entries, IrType::PTR, XLOAD_WORD)?;
+        let entry = rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)?;
+        if last {
+            let word = XLOAD_VALUE | XLOAD_WORD;
+            let present = js_probe_load(rec, entry, key_offset, IrType::VAL, word)?;
+            rec.guard(IrOp::EQ, present, boxed)?;
+            if leaf == JsLeaf::MapGet {
+                return js_probe_load(rec, entry, value_offset, IrType::VAL, word).map(Some);
+            }
+        } else {
+            let stored = js_probe_load(rec, entry, hash_offset, IrType::I64, XLOAD_WORD)?;
+            rec.guard(IrOp::NE, stored, hash)?;
+            let one = ki64(rec, 1)?;
+            let next = rec.emit(IrOp::ADD, IrType::I64, bucket.0, one.0)?;
+            bucket = rec.emit(IrOp::BAND, IrType::I64, next.0, mask.0)?;
+        }
+    }
+
+    let result = if leaf == JsLeaf::MapGet { Value::UNDEFINED } else { Value::from_bool(probe.hit) };
+    rec.constant(result).map(Some)
+}
+
+fn js_probe_load(
+    rec: &mut Recorder,
+    ptr: IrRef,
+    offset: i64,
+    ty: IrType,
+    mode: u16,
+) -> RecResult<IrRef> {
+    let offset = ki64(rec, offset)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, ptr.0, offset.0)?;
+    rec.emit(IrOp::XLOAD, ty, at.0, mode)
 }
 
 struct DictHit {

@@ -13,7 +13,7 @@
 //! entries added during iteration are visited, deleted ones are not.
 
 use std::cell::{Cell, RefCell};
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 
 use abi::Value;
 use gc::Tracer;
@@ -25,7 +25,9 @@ use objects::{ErrArg, Exc, Gc, PyResult, Rt, int, numeric, object_of};
 use super::super::{bigint, number_value};
 
 /// An index slot holding no entry.
-const EMPTY: u32 = u32::MAX;
+pub(super) const EMPTY: u32 = u32::MAX;
+pub(super) const HASH_MULTIPLIER: i64 = 0x9e37_79b9_7f4a_7c15_u64 as i64;
+pub(super) const HASH_SHIFT: i64 = 29;
 /// Holes tolerated before a removal compacts the entries.
 const MIN_COMPACT_HOLES: usize = 16;
 
@@ -53,15 +55,18 @@ impl Key {
     /// [`Key::new`] through a shared runtime, `None` for an exact Python int beyond `i128`
     /// (whose conversion may overflow).
     pub(super) fn fast(rt: &Rt, value: Value) -> Option<Self> {
-        let value = if value.is_float() {
+        Some(Self::hashed(rt, Self::normalize_fast(value)?))
+    }
+
+    pub(super) fn normalize_fast(value: Value) -> Option<Value> {
+        Some(if value.is_float() {
             normalize_number(value.as_f64())
         } else if value.is_bigint() {
             // `as` rounds to nearest, ties to even, as the full conversion does.
             normalize_number(int::small(value)? as f64)
         } else {
             value
-        };
-        Some(Self::hashed(rt, value))
+        })
     }
 
     /// A normalized key with its hash.
@@ -73,8 +78,8 @@ impl Key {
         } else {
             value.to_bits()
         };
-        let mixed = raw.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        Self { value, hash: mixed ^ (mixed >> 29) }
+        let mixed = raw.wrapping_mul(HASH_MULTIPLIER as u64);
+        Self { value, hash: mixed ^ (mixed >> HASH_SHIFT) }
     }
 
     /// The normalized key, the one a `Map`/`Set` stores and reports.
@@ -209,6 +214,25 @@ impl LiveIndex {
     }
 }
 
+/// Stable fields for JIT readers; the `Vec` internals are not part of the JIT layout.
+/// A zero mask means there is no allocated slot buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TraceLayout {
+    version: u64,
+    mask: usize,
+    slots: *const u32,
+    entries: *const Entry,
+}
+
+/// Entry stride and offsets of the key, value and hash words.
+pub(super) const TRACE_ENTRY_LAYOUT: [i64; 4] = [
+    size_of::<Entry>() as i64,
+    offset_of!(Entry, key) as i64,
+    offset_of!(Entry, value) as i64,
+    offset_of!(Entry, hash) as i64,
+];
+
 /// The storage of one `Map` or `Set`.
 #[derive(Default)]
 pub(super) struct Table {
@@ -223,6 +247,7 @@ pub(super) struct Table {
     next_seq: Cell<u64>,
     /// Counts the times entry positions moved (compaction, `clear`).
     epoch: Cell<u64>,
+    trace_layout: Cell<TraceLayout>,
 }
 
 // SAFETY: `trace` reports every key and value of the entries; every store of a key or value
@@ -254,6 +279,50 @@ const fn home(hash: u64, mask: usize) -> usize {
 }
 
 impl Table {
+    /// Publishes the buffer addresses after growth, compaction or clear and before the
+    /// interpreter can reenter compiled code. In-place key and value changes need no update.
+    fn refresh_trace_layout(&self) {
+        let slots = self.slots.borrow();
+        self.trace_layout.set(TraceLayout {
+            version: self.trace_layout.get().version.wrapping_add(1),
+            mask: slots.len().saturating_sub(1),
+            slots: slots.as_ptr(),
+            entries: self.entries.borrow().as_ptr(),
+        });
+    }
+
+    /// The observed buffer version and offsets from the native storage object's header.
+    pub(super) fn trace_layout(&self, storage: Value) -> (i64, [i64; 4]) {
+        let base = (self.trace_layout.as_ptr().addr() - storage.addr()) as i64;
+        (self.trace_layout.get().version as i64, [
+            base + offset_of!(TraceLayout, version) as i64,
+            base + offset_of!(TraceLayout, mask) as i64,
+            base + offset_of!(TraceLayout, slots) as i64,
+            base + offset_of!(TraceLayout, entries) as i64,
+        ])
+    }
+
+    /// Number of unequal hashes before a bit-identical hit or an empty bucket. A long
+    /// probe or same-hash collision that would need content equality keeps the helper.
+    pub(super) fn trace_buckets(&self, key: Key) -> Option<(u8, bool)> {
+        let slots = self.slots.borrow();
+        let mask = slots.len().checked_sub(1)?;
+        let entries = self.entries.borrow();
+        let mut slot = home(key.hash, mask);
+        for skipped in 0..=3 {
+            let pos = slots[slot];
+            if pos == EMPTY {
+                return Some((skipped, false));
+            }
+            let entry = &entries[pos as usize];
+            if entry.hash == key.hash {
+                return (entry.key == key.value).then_some((skipped, true));
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+
     /// Number of live entries.
     pub(super) fn len(&self) -> usize {
         self.live.get()
@@ -305,17 +374,18 @@ impl Table {
         // `delete` compacts when holes cross the threshold. Appending can only lower
         // their fraction, so it never needs to check compaction again.
         let pos = self.entries.borrow().len();
-        let mut capacity_changed = pos == self.entries.borrow().capacity();
+        let mut layout_changed = pos == self.entries.borrow().capacity();
         let Some(index) = u32::try_from(pos).ok().filter(|&index| index != EMPTY) else {
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         };
         if (live + 1) * 2 > self.slots.borrow().len() {
             self.reindex(live + 1);
-            capacity_changed = true;
+            layout_changed = true;
         }
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
         self.entries.borrow_mut().push(Entry { key: key.value, value, hash: key.hash, seq });
+        let mut capacity_changed = layout_changed;
         if let Some(index) = self.live_index.borrow_mut().as_mut() {
             index.insert(pos);
             capacity_changed |= pos.is_multiple_of(64);
@@ -330,6 +400,9 @@ impl Table {
             slots[slot] = index;
         }
         self.live.set(live + 1);
+        if layout_changed {
+            self.refresh_trace_layout();
+        }
         if capacity_changed {
             native::sync_external::<Self>(rt, &owner);
         }
@@ -370,6 +443,7 @@ impl Table {
         *self.slots.borrow_mut() = Vec::new();
         self.live.set(0);
         self.epoch.set(self.epoch.get() + 1);
+        self.refresh_trace_layout();
         native::sync_external::<Self>(rt, &owner);
     }
 
@@ -433,6 +507,7 @@ impl Table {
         }
         self.epoch.set(self.epoch.get() + 1);
         self.reindex(self.live.get());
+        self.refresh_trace_layout();
     }
 
     /// Rebuilds the index with room for `count` live entries at most half full.

@@ -305,9 +305,8 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
     Ok(Some(result))
 }
 
-/// Receiver leaves with a native lowering: a one-argument push onto an exact array, a pop
-/// from a nonempty dense one and `charCodeAt` of an in-range int index into a BMP-only str
-/// with inline units.
+/// Receiver leaves with an inline lowering: exact Map/Set probes, dense array push/pop and
+/// `charCodeAt` of an in-range int index into a BMP-only str with inline units.
 fn inline_receiver(
     rec: &mut Recorder,
     leaf: JsLeaf,
@@ -315,6 +314,10 @@ fn inline_receiver(
     receiver: Value,
     args: Range<usize>,
 ) -> RecResult<Option<IrRef>> {
+    if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::SetHas) {
+        let key = (!args.is_empty()).then_some(args.start);
+        return access::js_collection_probe(rec, leaf, (recv_slot, receiver), key);
+    }
     let Some(slot) = recv_slot else {
         return Ok(None);
     };

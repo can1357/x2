@@ -15,6 +15,7 @@ use gc::Tracer;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::native::{self, NativeObject};
+use objects::string::{self, Str};
 use objects::typeobj::{IterNextFn, Type};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attrs, container,
@@ -493,6 +494,61 @@ pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     // SAFETY: the exact collection type has a trailing storage field.
     let storage = unsafe { instance::field_unchecked(this, STORAGE) };
     native::get::<Table>(&storage).is_some().then_some(storage)
+}
+
+/// The observed portion of a Map/Set probe and the offsets needed to replay it in IR.
+pub struct CollectionProbe {
+    /// Trailing instance field and exact native type of the table.
+    pub storage: (u32, Gc<Type>),
+    /// Version of the slot and entry buffers.
+    pub version: i64,
+    /// Offsets of the version, mask, slot pointer and entry pointer in the storage object.
+    pub table_layout: [i64; 4],
+    /// Entry stride and offsets of its key, value and hash.
+    pub entry_layout: [i64; 4],
+    /// Multiplier and right shift used to mix the hash.
+    pub hash_mix: (i64, i64),
+    /// Bucket index value reserved for empty slots.
+    pub empty: u32,
+    /// Number of occupied buckets with a different hash before the final bucket.
+    pub skipped: u8,
+    /// Whether the final bucket contains the identical key (otherwise it is empty).
+    pub hit: bool,
+}
+
+pub(super) fn trace_collection_probe(
+    rt: &Rt,
+    this: Value,
+    map: bool,
+    key: Value,
+) -> Option<CollectionProbe> {
+    if let Some(text) = Gc::<Str>::exact(key) {
+        // A fresh string is better served by the helper, which fills its hash cache.
+        string::cached_hash(text)?;
+    } else if !(key.is_int_or_bool() || key.is_none() || key.is_undefined()) {
+        return None;
+    }
+    let storage = trace_storage(rt, this, map)?;
+    let target = table::of(&storage);
+    let (skipped, hit) = target.trace_buckets(Key::fast(rt, key)?)?;
+    // `native::alloc` aligns the payload after the header. Its offset is the same in
+    // every table allocation because Table needs no greater alignment than Native.
+    const { assert!(align_of::<Table>() <= align_of::<native::Native>()) };
+    let (version, table_layout) = target.trace_layout(storage);
+    Some(CollectionProbe {
+        storage: (STORAGE, rt.type_of(storage)),
+        version,
+        table_layout,
+        entry_layout: table::TRACE_ENTRY_LAYOUT,
+        hash_mix: (table::HASH_MULTIPLIER, table::HASH_SHIFT),
+        empty: table::EMPTY,
+        skipped,
+        hit,
+    })
+}
+
+pub(super) fn trace_key_supported(key: Value) -> bool {
+    Key::normalize_fast(key).is_some()
 }
 
 pub(super) fn trace_size(storage: Value) -> Value {

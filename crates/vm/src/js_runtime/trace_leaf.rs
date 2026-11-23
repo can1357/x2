@@ -177,6 +177,19 @@ impl JsLeaf {
         self.map() || matches!(self, SetAdd | SetHas | SetDelete | SetKeys | SetEntries | SetSize)
     }
 
+    /// The short identity probe for a Map.get/has or Set.has that can run inline.
+    pub fn collection_probe(
+        self,
+        rt: &Rt,
+        receiver: Value,
+        key: Value,
+    ) -> Option<collections::CollectionProbe> {
+        if !matches!(self, Self::MapGet | Self::MapHas | Self::SetHas) {
+            return None;
+        }
+        collections::trace_collection_probe(rt, receiver, self.map(), key)
+    }
+
     /// Number of arguments examined (not including the receiver). `None` is truly variadic.
     pub const fn arg_limit(self) -> Option<usize> {
         use JsLeaf::*;
@@ -222,8 +235,8 @@ impl JsLeaf {
                 collections::trace_storage(rt, receiver, self.map()).is_some()
             }
             MapGet | MapHas | MapSet | MapDelete | SetAdd | SetHas | SetDelete => {
-                collections::trace_storage(rt, receiver, self.map())
-                    .is_some_and(|storage| collections::trace_probe(rt, storage, a0).is_some())
+                collections::trace_key_supported(a0)
+                    && collections::trace_storage(rt, receiver, self.map()).is_some()
             }
             Min | Max => false,
         }
