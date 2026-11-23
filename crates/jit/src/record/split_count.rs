@@ -20,6 +20,8 @@ pub(super) struct Candidate {
     group: Group,
     text: IrRef,
     upper: bool,
+    /// The literal-separator operand for JavaScript; Python splits on whitespace.
+    js_separator: Option<IrRef>,
     /// The exact straight-line consumer in the same recording, with no interpreter steps.
     at: u32,
     /// The recorder's instruction count at the consumer.
