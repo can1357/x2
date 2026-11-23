@@ -994,14 +994,19 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
   `Rt::alloc_unreleased`, so the sweep never calls `BigInt::release` for them. Larger
   results own a `num-bigint` value with an external digit buffer. For inline operands, `//`
   computes quotient digits directly and rounds down when the signs differ and a remainder
-  is left. For larger operands it can certify a short quotient from leading limbs; otherwise
-  it uses the backend divider. `%` can fold bounded products modulo
-  a word-aligned power of two minus a word. `divmod` obtains both signed results from one
-  division, and returns `x` itself (or `x + y`) when `|x| < |y|`, as `%` does. Above
-  num-bigint's Burnikel–Ziegler threshold (4096-bit divisors), `//`, `%` and `divmod` with a
-  quotient under a fifth of the divisor's length estimate it from the top bits and correct
-  it by one. Powers of word-sized bases square from the high exponent bit so
-  the other multiplications stay scalar.
+  is left. For larger operands it can certify a short quotient from leading limbs. `%` can
+  fold bounded products modulo a word-aligned power of two minus a word. `divmod` obtains
+  both signed results from one division, and returns `x` itself (or `x + y`) when
+  `|x| < |y|`, as `%` does. Wide operands run x2's kernels on limb slices (ADR 0188):
+  - products of two operands of at least 32 limbs: Karatsuba, Toom-3 from 160 limbs and a
+    number-theoretic transform from 1200, in one workspace per product;
+  - squares and powers;
+  - division by at least 64 limbs: schoolbook, a quotient estimated from leading limbs
+    when it is much shorter than the divisor, else Burnikel–Ziegler;
+  - decimal text, and decimal parsing from 1216 digits, by divide and conquer.
+
+  Smaller and linear operations stay in `num-bigint`. Powers of word-sized bases square from
+  the high exponent bit so the other multiplications stay scalar.
 - **Entry points:** §9 WP2.
 - **Vector operations to register:** `bit_length`, `int` (`int(a)` via `call_type`), `float`,
   `int_parse` (`int(a, b)`), `round` (`round(a)` → `call_slot(Slot::Round)` or the `round`

@@ -509,3 +509,100 @@ fn modular_field_arithmetic_on_256_bit_ints_never_leaves_exact_results() {
         }
     }
 }
+
+/// Long operands take x2's kernels (Karatsuba, Toom-3, the transform, Burnikel–Ziegler and
+/// the decimal splitting) in both languages' semantics: Python floors quotients and gives
+/// remainders the divisor's sign; JavaScript BigInt truncates and gives them the dividend's.
+#[test]
+fn kernel_sized_operands_agree_with_arbitrary_precision_in_both_languages() {
+    let mut rt = support::Runtime::new();
+    // The truncating kernel with an int-typed result stands in for the JS primitive.
+    let js = rt.ty(objects::BuiltinType::Int);
+    // Products around the Karatsuba, Toom-3 and transform thresholds, balanced and not.
+    let products = [
+        (17, 17),
+        (32, 31),
+        (33, 33),
+        (40, 100),
+        (160, 160),
+        (161, 300),
+        (200, 200),
+        (1200, 1200),
+        (1300, 2700),
+        (3000, 3000),
+    ];
+    let mut seed = 1000;
+    for (left, right) in products {
+        seed += 2;
+        let (x, y) = (patterned(left, seed), patterned(right, seed + 1));
+        for (sx, sy) in SIGNS {
+            let (x, y) = (&x * sx, &y * sy);
+            let (a, b) = (value(&mut rt, &x), value(&mut rt, &y));
+            let want = &x * &y;
+            assert_eq!(int::to_big(apply(&mut rt, BinOp::Mul, a, b)), want, "{left}x{right} limbs");
+            let result = numeric::truncating_integer_op(&mut rt, js, BinOp::Mul, a, b);
+            assert_eq!(int::to_big(rt.ok(result)), want, "js {left}x{right} limbs");
+            let square = apply(&mut rt, BinOp::Mul, a, a);
+            assert_eq!(int::to_big(square), &x * &x, "{left} limbs squared");
+        }
+    }
+    // Divisor limbs around the Burnikel–Ziegler threshold and its block sizing; quotients
+    // short (schoolbook), much shorter than the divisor (truncated estimate), balanced, and
+    // many divisor lengths long.
+    let divisions = [
+        (64, 1),
+        (64, 64),
+        (65, 200),
+        (100, 3),
+        (100, 100),
+        (130, 40),
+        (300, 1000),
+        (1300, 50),
+        (1300, 1300),
+        (2600, 2600),
+        (500, 4000),
+    ];
+    for (n, len) in divisions {
+        seed += 3;
+        let d = patterned(n, seed);
+        let q = patterned(len, seed + 1);
+        for offset in [Integer::ZERO, Integer::ONE, &d - 1_u32, patterned(n - 1, seed + 2)] {
+            let dividend = &d * &q + offset;
+            for (sx, sy) in SIGNS {
+                let (x, y) = (&dividend * sx, &d * sy);
+                let (a, b) = (value(&mut rt, &x), value(&mut rt, &y));
+                let (want_q, want_r) = num_integer::Integer::div_mod_floor(&x, &y);
+                let context = format!("{n}-limb divisor, {len}-limb quotient, signs {sx} {sy}");
+                assert_eq!(int::to_big(apply(&mut rt, BinOp::FloorDiv, a, b)), want_q, "// {context}");
+                assert_eq!(int::to_big(apply(&mut rt, BinOp::Mod, a, b)), want_r, "% {context}");
+                assert_eq!(numeric::floor_divmod(&x, &y), (want_q, want_r), "divmod {context}");
+                let result = numeric::truncating_integer_op(&mut rt, js, BinOp::FloorDiv, a, b);
+                assert_eq!(int::to_big(rt.ok(result)), &x / &y, "js / {context}");
+                let result = numeric::truncating_integer_op(&mut rt, js, BinOp::Mod, a, b);
+                assert_eq!(int::to_big(rt.ok(result)), &x % &y, "js % {context}");
+            }
+        }
+    }
+    // A wide base squares and multiplies through the kernels; a word base squares its limbs.
+    for (base, exponent) in [
+        (patterned(40, 7) * -1, 37_u32),
+        (patterned(3, 9), 1000),
+        (Integer::from(3), 50_000),
+        (Integer::from(-7), 23_457),
+    ] {
+        let b = value(&mut rt, &base);
+        let e = Value::int(i64::from(exponent)).expect("small int");
+        let want = base.pow(exponent);
+        assert_eq!(int::to_big(apply(&mut rt, BinOp::Pow, b, e)), want, "{exponent}th power");
+        let result = numeric::truncating_integer_op(&mut rt, js, BinOp::Pow, b, e);
+        assert_eq!(int::to_big(rt.ok(result)), want, "js {exponent}th power");
+    }
+    // Decimal text through the splitting conversion.
+    for limbs in [3, 17, 33, 200, 1000, 3000] {
+        for sign in [1_i32, -1] {
+            let x = patterned(limbs, limbs as u64) * sign;
+            let v = value(&mut rt, &x);
+            assert_eq!(int::decimal_text(v), x.to_string(), "{limbs}-limb decimal text");
+        }
+    }
+}

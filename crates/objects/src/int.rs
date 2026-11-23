@@ -15,8 +15,12 @@ use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::typeobj::{InstanceLayout, Type, TypeFlags};
 
+mod decimal;
+mod division;
 pub(crate) mod magnitude;
 mod methods;
+mod ntt;
+mod product;
 
 pub use methods::parse_new;
 pub(crate) use methods::{bind, keyword_len};
@@ -712,10 +716,25 @@ pub fn integer_i64(value: &Integer) -> Option<i64> {
 
 /// Decimal digits without applying the configurable integer conversion limit.
 pub fn decimal_text(value: Value) -> String {
-    match operand_small(value) {
-        Some(small) => small.to_string(),
-        None => with_big(value, |number| number.to_str_radix(10)),
+    if let Some(small) = operand_small(value) {
+        return small.to_string();
     }
+    let mut scratch = [0; 2];
+    if let Some((negative, words)) = limbs(&value, &mut scratch) {
+        let text = magnitude::decimal_text(negative, words);
+        // `words` borrows the payload, which only `value` keeps alive.
+        black_box(value);
+        return text;
+    }
+    with_big(value, |number| {
+        magnitude::decimal_text(number.sign() == Sign::Minus, &number.magnitude().to_u64_digits())
+    })
+}
+
+/// The exact product of two arbitrary-precision integers, through x2's multiplication
+/// kernels once both operands are long.
+pub fn multiply(x: &Integer, y: &Integer) -> Integer {
+    Integer::from_biguint(x.sign() * y.sign(), magnitude::multiply(x.magnitude(), y.magnitude()))
 }
 
 /// Lower-case, unsigned magnitude digits in radix 2, 8 or 16, without a prefix.
@@ -910,7 +929,7 @@ pub fn from_str_radix(rt: &mut Rt, digits: &str, radix: u32) -> PyResult<Value> 
             DigitDirection::Input,
         )?;
     }
-    let Some(integer) = Integer::parse_bytes(digits.as_bytes(), radix) else {
+    let Some(integer) = magnitude::parse_integer(digits.as_bytes(), radix) else {
         return Err(rt.raise(
             Exc::ValueError,
             format!("invalid literal for int() with base {radix}: {digits:?}"),
@@ -1059,7 +1078,7 @@ pub fn parse(rt: &mut Rt, text: &[u32], base: u32) -> PyResult<Value> {
             return from_i128(rt, value);
         }
     }
-    let Some(mut integer) = Integer::parse_bytes(digits, radix) else {
+    let Some(mut integer) = magnitude::parse_integer(digits, radix) else {
         return Err(rt.raise(Exc::ValueError, "invalid literal for int()"));
     };
     if negative {

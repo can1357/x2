@@ -156,7 +156,7 @@ fn product_range(first: u64, last: u64) -> BigInt {
         return result;
     }
     let middle = first + (last - first) / 2;
-    product_range(first, middle) * product_range(middle + 1, last)
+    int::multiply(&product_range(first, middle), &product_range(middle + 1, last))
 }
 
 fn factorial_value(rt: &mut Rt, value: Value) -> PyResult<Value> {

@@ -1,10 +1,11 @@
-//! Word arithmetic on inline magnitudes and fast paths for large-integer products and division.
+//! Word arithmetic on inline magnitudes, fast cases of large-integer division, and the bridge
+//! from `num-bigint` values to x2's multiplication, division, power and decimal kernels.
 
 use core::cmp::Ordering;
 
-use num_bigint::BigUint;
+use num_bigint::{BigInt as Integer, BigUint, Sign};
 
-use super::MEDIUM_LIMBS;
+use super::{MEDIUM_LIMBS, decimal, division, product};
 
 /// Compares normalized, little-endian magnitudes.
 pub fn order(a: &[u64], b: &[u64]) -> Ordering {
@@ -87,9 +88,6 @@ pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let &[factor] = b {
         return mul_word(a, factor, out);
     }
-    if let Some(len) = ntt_into(a, Some(b), out) {
-        return len;
-    }
     // Tile each row into a fixed number of limbs so LLVM can unroll the multiply-add
     // carry chain even when operand lengths are not compile-time constants.
     #[inline(always)]
@@ -117,14 +115,9 @@ pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     a.len() + b.len()
 }
 
-/// Computes a square into zeroed storage.
+/// Computes a square into zeroed storage. Each off-diagonal product is computed once;
+/// combine twice their sum with the diagonal squares in a single carry pass.
 pub fn square(a: &[u64], out: &mut [u64]) -> usize {
-    ntt_into(a, None, out).unwrap_or_else(|| square_schoolbook(a, out))
-}
-
-/// Compute each off-diagonal product once, then combine twice their sum with the
-/// diagonal squares in a single carry pass.
-fn square_schoolbook(a: &[u64], out: &mut [u64]) -> usize {
     let n = a.len();
     for (i, &x) in a.iter().enumerate() {
         let mut carry = 0;
@@ -150,13 +143,10 @@ fn square_schoolbook(a: &[u64], out: &mut [u64]) -> usize {
 // Goldilocks prime: 7 is a primitive root and p - 1 is divisible by 2^32.
 const NTT_MODULUS: u64 = 0xffff_ffff_0000_0001;
 const NTT_EPSILON: u64 = u32::MAX as u64;
-// Keep transform setup and padding out of the schoolbook/Karatsuba/Toom-Cook range.
-const NTT_MIN_LIMBS: usize = 8192;
 
+/// The transform length for operands of `a` and `b` limbs, `None` beyond the prime's
+/// `2^32` roots of unity. The caller ([`super::product`]) chooses when to transform.
 fn ntt_size(a: usize, b: usize) -> Option<usize> {
-    if a.min(b) < NTT_MIN_LIMBS {
-        return None;
-    }
     // Four base-2^16 digits per limb, with enough padding for linear convolution.
     // Each coefficient is at most (n/2) * (2^16 - 1)^2 < 2^63 < p, so
     // one residue recovers the exact coefficient even at the maximum transform size.
@@ -301,8 +291,9 @@ fn ntt_pack_word(digits: [u64; 4], scale: u64, carry: &mut u64) -> u64 {
     word
 }
 
-#[inline]
-fn ntt_into(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> Option<usize> {
+/// Writes `a·b` (or `a²` for `b = None`) with the Goldilocks transform into the first
+/// `a.len() + b.len()` limbs of `out`, returning that length; `None` when too long.
+pub(super) fn ntt_into(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> Option<usize> {
     let b_len = b.map_or(a.len(), |b| b.len());
     let n = ntt_size(a.len(), b_len)?;
     let len = a.len() + b_len;
@@ -316,93 +307,117 @@ fn ntt_into(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> Option<usize> {
     Some(len)
 }
 
-/// Transforms wide operands directly from their limb iterators. `None` for `b` squares `a`.
-pub(crate) fn wide_ntt(a: &BigUint, b: Option<&BigUint>) -> Option<BigUint> {
-    let a = a.iter_u64_digits();
-    let b = b.map(BigUint::iter_u64_digits);
-    let b_len = b.as_ref().map_or(a.len(), ExactSizeIterator::len);
-    let n = ntt_size(a.len(), b_len)?;
-    let len = a.len() + b_len;
-    let mut coefficients = ntt_convolution(a, b, n);
-    let mut carry = 0;
-    let scale = ntt_scale(n);
-    // All four input digits are read before overwriting an already consumed slot.
-    for i in 0..len {
-        coefficients[i] = ntt_pack_word(coefficients.as_chunks::<4>().0[i], scale, &mut carry);
-    }
-    debug_assert_eq!(carry, 0);
-    Some(big_from_limbs(&coefficients[..len]))
-}
-
-/// Karatsuba squaring: `(lo + B*hi)^2 = lo² + B*(lo² + hi² - (lo-hi)²) + B²*hi²`.
-/// All recursion shares one workspace; the outer squares land directly in the result.
-fn square_recursive(a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
-    if a.len() <= 32 {
-        square_schoolbook(a, out);
-        return;
-    }
-    let k = a.len().div_ceil(2);
-    let (lo, hi) = a.split_at(k);
-    let (z0, z2) = out.split_at_mut(2 * k);
-    square_recursive(lo, z0, scratch);
-    square_recursive(hi, z2, scratch);
-    let (diff, rest) = scratch.split_at_mut(k);
-    let (cross, rest) = rest.split_at_mut(2 * k + 1);
-    // Normalize the halves before comparing (interior limbs can be zero).
-    let normalized = |a: &[u64]| a.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
-    let (x, y) = (&lo[..normalized(lo)], &hi[..normalized(hi)]);
-    let (x, y) = if order(x, y).is_lt() { (y, x) } else { (x, y) };
-    sub(x, y, diff);
-    cross.fill(0);
-    square_recursive(&diff[..x.len()], &mut cross[..2 * x.len()], rest);
-    let (mut carry, mut borrow) = (false, false);
-    for (i, word) in cross.iter_mut().enumerate() {
-        let sum;
-        (sum, carry) = z0.get(i).copied().unwrap_or(0)
-            .carrying_add(z2.get(i).copied().unwrap_or(0), carry);
-        (*word, borrow) = sum.borrowing_sub(*word, borrow);
-    }
-    debug_assert!(!carry && !borrow);
-    let mut carry = false;
-    for (i, word) in out[k..].iter_mut().enumerate() {
-        if i >= cross.len() && !carry {
-            break;
-        }
-        (*word, carry) = word.carrying_add(cross.get(i).copied().unwrap_or(0), carry);
-    }
-    debug_assert!(!carry);
-}
 
 /// Dedicated 64-bit-limb squaring above the inline storage range.
 pub fn wide_square(n: &BigUint) -> BigUint {
-    if let Some(square) = wide_ntt(n, None) {
-        return square;
-    }
-    // `num_bigint` exposes a digit iterator, not a native word slice.
-    let len = n.iter_u64_digits().len();
-    let mut words = vec![0; 7 * len + 64];
-    let (input, rest) = words.split_at_mut(len);
-    let (out, scratch) = rest.split_at_mut(2 * len);
-    for (word, digit) in input.iter_mut().zip(n.iter_u64_digits()) {
-        *word = digit;
-    }
-    square_recursive(input, out, scratch);
-    big_from_limbs(out)
+    big_from_limbs(&product::square(&n.to_u64_digits()))
 }
 
-fn big_from_limbs(out: &[u64]) -> BigUint {
+/// A `num-bigint` magnitude from little-endian limbs, high zero limbs allowed.
+fn big_from_limbs(words: &[u64]) -> BigUint {
     #[cfg(target_endian = "little")]
     {
         // SAFETY: on little-endian targets each initialized u64 consists of its low then
-        // high u32. u64 alignment is sufficient; the resulting slice only borrows `out`.
+        // high u32. u64 alignment is sufficient; the resulting slice only borrows `words`.
         BigUint::from_slice(unsafe {
-            core::slice::from_raw_parts(out.as_ptr().cast::<u32>(), 2 * out.len())
+            core::slice::from_raw_parts(words.as_ptr().cast::<u32>(), 2 * words.len())
         })
     }
     #[cfg(target_endian = "big")]
     {
-        BigUint::new(out.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect())
+        BigUint::new(words.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect())
     }
+}
+
+/// `a·b`. Once both operands reach Karatsuba size this runs x2's kernels (Karatsuba, Toom-3,
+/// the number-theoretic transform), which beat num-bigint's heap-allocating Toom-3.
+pub fn multiply(a: &BigUint, b: &BigUint) -> BigUint {
+    if a.iter_u64_digits().len().min(b.iter_u64_digits().len()) < product::KARATSUBA {
+        return a * b;
+    }
+    big_from_limbs(&product::multiply(&a.to_u64_digits(), &b.to_u64_digits()))
+}
+
+/// `(⌊a/b⌋, a mod b)` for nonzero `b`. From the Burnikel–Ziegler divisor size this runs x2's
+/// division over its own multiplication: schoolbook for short quotients, a corrected estimate
+/// from leading limbs for quotients much shorter than the divisor, else Burnikel–Ziegler.
+pub fn div_rem(a: &BigUint, b: &BigUint) -> (BigUint, BigUint) {
+    if b.iter_u64_digits().len() < division::BURNIKEL_ZIEGLER || a < b {
+        return num_integer::Integer::div_rem(a, b);
+    }
+    let (q, r) = division::divide(&a.to_u64_digits(), &b.to_u64_digits());
+    (big_from_limbs(&q), big_from_limbs(&r))
+}
+
+/// `base^exponent` for a nonzero base, squaring from the high exponent bit.
+pub fn power(base: &BigUint, exponent: u64) -> BigUint {
+    let Some(top) = exponent.checked_ilog2() else {
+        return BigUint::ONE;
+    };
+    let base = base.to_u64_digits();
+    let mut result = base.clone();
+    for bit in (0..top).rev() {
+        result = product::square(&result);
+        product::trim(&mut result);
+        if (exponent >> bit) & 1 != 0 {
+            result = product::multiply(&result, &base);
+            product::trim(&mut result);
+        }
+    }
+    big_from_limbs(&result)
+}
+
+/// `word^exponent` for `word ≥ 2`, squaring from the high exponent bit so every other
+/// multiplication is by the word itself.
+pub fn word_power(word: u64, exponent: u64) -> BigUint {
+    let Some(top) = exponent.checked_ilog2() else {
+        return BigUint::ONE;
+    };
+    let mut result = vec![word];
+    for bit in (0..top).rev() {
+        result = product::square(&result);
+        product::trim(&mut result);
+        if (exponent >> bit) & 1 != 0 {
+            let mut carry = 0_u128;
+            for limb in &mut result {
+                let wide = u128::from(*limb) * u128::from(word) + carry;
+                *limb = wide as u64;
+                carry = wide >> 64;
+            }
+            if carry != 0 {
+                result.push(carry as u64);
+            }
+        }
+    }
+    big_from_limbs(&result)
+}
+
+/// Decimal text of `±words` (normalized and nonzero): divide and conquer over
+/// powers of `10^19`, where num-bigint splits with its slower division.
+pub fn decimal_text(negative: bool, words: &[u64]) -> String {
+    let digits = decimal::to_decimal(words);
+    let mut text = String::with_capacity(digits.len() + 1);
+    if negative {
+        text.push('-');
+    }
+    text.push_str(core::str::from_utf8(&digits).expect("decimal digits"));
+    text
+}
+
+/// `Integer::parse_bytes`, except that long decimal digit strings (with an optional sign)
+/// convert by divide and conquer instead of num-bigint's quadratic loop.
+pub fn parse_integer(text: &[u8], radix: u32) -> Option<Integer> {
+    if radix == 10 && text.len() >= decimal::PARSE_MIN_DIGITS {
+        let (sign, digits) = match text {
+            [b'-', digits @ ..] => (Sign::Minus, digits),
+            [b'+', digits @ ..] => (Sign::Plus, digits),
+            digits => (Sign::Plus, digits),
+        };
+        if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+            return Some(Integer::from_biguint(sign, big_from_limbs(&decimal::parse_decimal(digits))));
+        }
+    }
+    Integer::parse_bytes(text, radix)
 }
 
 /// Unsigned remainder of two inline magnitudes (`a > b > 0`) into divisor-width storage.
@@ -585,50 +600,6 @@ fn reduce_near_radix<I: ExactSizeIterator<Item = u64>>(
         return Some(1);
     }
     Some(k)
-}
-
-/// Divisor bits above which num-bigint divides with Burnikel–Ziegler (more than 64 64-bit
-/// digits; it also needs a dividend over 128 digits).
-const SHORT_QUOTIENT_MIN_DIVISOR_BITS: u64 = 64 * 64;
-
-/// Divisor bits kept beyond the quotient's length when estimating it from the top bits;
-/// bounds the estimate's error to one.
-const SHORT_QUOTIENT_GUARD_BITS: u64 = 128;
-
-/// Truncating `(a / b, a % b)` when the quotient is short next to a large divisor, else
-/// `None`.
-///
-/// num-bigint's Burnikel–Ziegler division pads the dividend to a power-of-two digit count
-/// and recurses as if the quotient were as long as the dividend, so a one-digit quotient of
-/// two 8k-bit operands costs several half-size multiplications, where CPython's schoolbook
-/// `x_divrem` costs O(n·(m-n+1)). Here the quotient comes from the top bits: dropping `s` low
-/// bits from both operands while the divisor keeps `k = qbits + 128` bits, the error of
-/// `⌊(a>>s)/(b>>s)⌋` is below `2^(2-128) + 2^(1-k)`, so it is within one of `⌊a/b⌋`. The
-/// exact remainder then costs one short-by-long multiplication and a subtraction.
-pub fn short_quotient_divrem(a: &BigUint, b: &BigUint) -> Option<(BigUint, BigUint)> {
-    let b_bits = b.bits();
-    let a_bits = a.bits();
-    if b_bits <= SHORT_QUOTIENT_MIN_DIVISOR_BITS || a_bits < b_bits {
-        return None;
-    }
-    let keep = a_bits - b_bits + 1 + SHORT_QUOTIENT_GUARD_BITS;
-    // Only while the truncated problem is much smaller than the original one.
-    if keep.saturating_mul(5) > b_bits {
-        return None;
-    }
-    let shift = (b_bits - keep) as usize;
-    let mut q = (a >> shift) / (b >> shift);
-    let mut product = &q * b;
-    while product > *a {
-        q -= 1_u32;
-        product -= b;
-    }
-    let mut r = a - product;
-    while r >= *b {
-        q += 1_u32;
-        r -= b;
-    }
-    Some((q, r))
 }
 
 #[cfg(test)]

@@ -347,10 +347,7 @@ fn integer_binary(
     match op {
         BinOp::Add => out.big(rt, x + y),
         BinOp::Sub => out.big(rt, x - y),
-        BinOp::Mul => {
-            let product = int::magnitude::wide_ntt(x.magnitude(), Some(y.magnitude()));
-            out.big(rt, product.map_or_else(|| x * y, |m| Integer::from_biguint(x.sign() * y.sign(), m)))
-        }
+        BinOp::Mul => out.big(rt, int::multiply(x, y)),
         BinOp::And => out.big(rt, x & y),
         BinOp::Or => out.big(rt, x | y),
         BinOp::Xor => out.big(rt, x ^ y),
@@ -363,9 +360,8 @@ fn integer_binary(
                 BinOp::FloorDiv => match short_quotient(x, y, truncate) {
                     Some(q) => out.word(rt, q),
                     None if truncate => {
-                        let q = int::magnitude::short_quotient_divrem(x.magnitude(), y.magnitude())
-                            .map_or_else(|| x / y, |(q, _)| Integer::from_biguint(x.sign() * y.sign(), q));
-                        out.big(rt, q)
+                        let (q, _) = int::magnitude::div_rem(x.magnitude(), y.magnitude());
+                        out.big(rt, Integer::from_biguint(x.sign() * y.sign(), q))
                     }
                     None => out.big(rt, floor_div(x, y)),
                 },
@@ -590,32 +586,17 @@ fn power_integer(rt: &mut Rt, out: int::Output, base: &Integer, exponent: &Integ
     if let Ok(word) = i64::try_from(base) {
         return word_power(rt, out, word, power as u64);
     }
-    // The backend's inherent pow accepts u32. Keep all intermediate digits there,
-    // not in Python heap objects. For larger exponents, peel only the excess bits.
-    fn pow(base: &Integer, exponent: u64) -> Integer {
-        if exponent == 2 {
-            return Integer::from(int::magnitude::wide_square(base.magnitude()));
-        }
-        if let Ok(exp) = u32::try_from(exponent) {
-            return base.pow(exp);
-        }
-        let half = pow(base, exponent >> 1);
-        let square = Integer::from(int::magnitude::wide_square(half.magnitude()));
-        if exponent & 1 == 0 {
-            square
-        } else {
-            square * base
-        }
-    }
-    out.big(rt, pow(base, power as u64))
+    // All intermediate digits stay in limb buffers, not in Python heap objects.
+    let sign = if base.sign() == Sign::Minus && power & 1 == 1 { Sign::Minus } else { Sign::Plus };
+    out.big(rt, Integer::from_biguint(sign, int::magnitude::power(base.magnitude(), power as u64)))
 }
 
 /// Square from the high exponent bit down so every non-square multiply uses the
 /// original machine-word base, not a second growing bigint.
 fn word_power(rt: &mut Rt, out: int::Output, base: i64, exponent: u64) -> PyResult<Value> {
-    let Some(top) = exponent.checked_ilog2() else {
+    if exponent == 0 {
         return out.word(rt, 1);
-    };
+    }
     let word = base.unsigned_abs();
     let sign = if base < 0 && !exponent.is_multiple_of(2) { Sign::Minus } else { Sign::Plus };
     if word.is_power_of_two()
@@ -625,19 +606,11 @@ fn word_power(rt: &mut Rt, out: int::Output, base: i64, exponent: u64) -> PyResu
     {
         return out.big(rt, Integer::from_biguint(sign, BigUint::ONE << shift));
     }
-    let mut magnitude = BigUint::from(word);
-    if word > 1 {
-        for bit in (0..top).rev() {
-            magnitude = if magnitude.bits() <= (int::MEDIUM_LIMBS * 64) as u64 {
-                &magnitude * &magnitude
-            } else {
-                int::magnitude::wide_square(&magnitude)
-            };
-            if exponent & (1 << bit) != 0 {
-                magnitude *= word;
-            }
-        }
-    }
+    let magnitude = if word > 1 {
+        int::magnitude::word_power(word, exponent)
+    } else {
+        BigUint::from(word)
+    };
     out.big(rt, Integer::from_biguint(sign, magnitude))
 }
 
@@ -696,8 +669,7 @@ fn short_quotient(a: &Integer, b: &Integer, truncate: bool) -> Option<i128> {
 fn modulo(a: &Integer, b: &Integer, truncate: bool) -> Integer {
     let (a_magnitude, b_magnitude) = (a.magnitude(), b.magnitude());
     let r = int::magnitude::near_radix_mod(a_magnitude, b_magnitude)
-        .or_else(|| int::magnitude::short_quotient_divrem(a_magnitude, b_magnitude).map(|(_, r)| r))
-        .unwrap_or_else(|| a_magnitude % b_magnitude);
+        .unwrap_or_else(|| int::magnitude::div_rem(a_magnitude, b_magnitude).1);
     signed_remainder(a, b, r, truncate)
 }
 
@@ -713,18 +685,13 @@ fn signed_remainder(a: &Integer, b: &Integer, mut r: BigUint, truncate: bool) ->
 
 /// Integer floor quotient and same-sign-as-divisor remainder, from a single division.
 pub fn floor_divmod(a: &Integer, b: &Integer) -> (Integer, Integer) {
-    match int::magnitude::short_quotient_divrem(a.magnitude(), b.magnitude()) {
-        Some((q, r)) => floor_adjust(a, b, q, r),
-        None => a.div_mod_floor(b),
-    }
+    let (q, r) = int::magnitude::div_rem(a.magnitude(), b.magnitude());
+    floor_adjust(a, b, q, r)
 }
 
 /// Floor quotient only.
 fn floor_div(a: &Integer, b: &Integer) -> Integer {
-    match int::magnitude::short_quotient_divrem(a.magnitude(), b.magnitude()) {
-        Some((q, r)) => floor_adjust(a, b, q, r).0,
-        None => a.div_floor(b),
-    }
+    floor_divmod(a, b).0
 }
 
 /// Signed floor quotient and remainder from the truncating division of the magnitudes.
