@@ -11,6 +11,12 @@
 //! compacts. Each entry carries an increasing sequence number, so a [`Cursor`] that saw
 //! compaction or `clear` resumes at the first entry at or after its next sequence number:
 //! entries added during iteration are visited, deleted ones are not.
+//!
+//! The slot and position of the last key found or appended are remembered: a second probe of
+//! the identical key (`m.set(k, m.get(k) + 1)`, `has` then `delete`) skips the probe. A head
+//! position bounds the leading holes an LRU eviction leaves, so a fresh iterator starts at the
+//! first live entry, and compaction keeps the entry and index allocations of a table that
+//! deletes as fast as it appends.
 
 use std::cell::{Cell, RefCell};
 use std::mem::{offset_of, size_of};
@@ -54,7 +60,12 @@ impl Key {
 
     /// [`Key::new`] through a shared runtime, `None` for an exact Python int beyond `i128`
     /// (whose conversion may overflow).
+    #[inline]
     pub(super) fn fast(rt: &Rt, value: Value) -> Option<Self> {
+        // The commonest key needs no normalization and hashes by its bits.
+        if value.is_int() {
+            return Some(Self::mix(value, value.to_bits()));
+        }
         Some(Self::hashed(rt, Self::normalize_fast(value)?))
     }
 
@@ -78,6 +89,12 @@ impl Key {
         } else {
             value.to_bits()
         };
+        Self::mix(value, raw)
+    }
+
+    /// The key `value` with its hash spread from `raw`.
+    #[inline(always)]
+    const fn mix(value: Value, raw: u64) -> Self {
         let mixed = raw.wrapping_mul(HASH_MULTIPLIER as u64);
         Self { value, hash: mixed ^ (mixed >> HASH_SHIFT) }
     }
@@ -106,8 +123,16 @@ fn same_key(a: Value, b: Value) -> bool {
     if let (Some(x), Some(y)) = (Gc::<Str>::exact(a), Gc::<Str>::exact(b)) {
         return string::eq(x, y);
     }
-    match (bigint::integer(a), bigint::integer(b)) {
-        (Some(x), Some(y)) => numeric::compare(x, y, RichOp::Eq),
+    let (Some(x), Some(y)) = (int::js_object(a), int::js_object(b)) else {
+        return false;
+    };
+    // A value that fits `i128` is always stored inline, so an inline and a wide BigInt differ.
+    match (x.inline(), y.inline()) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => match (bigint::integer(a), bigint::integer(b)) {
+            (Some(x), Some(y)) => numeric::compare(x, y, RichOp::Eq),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -244,6 +269,12 @@ pub(super) struct Table {
     /// Built only for tables with holes, then discarded by compaction.
     live_index: RefCell<Option<LiveIndex>>,
     live: Cell<usize>,
+    /// The `(slot, entry position)` the last lookup found or the last append filled: a probe
+    /// of the identical key (a `get` then `set`, a `has` then `delete`) checks it first.
+    /// Validated on use (the slot still holds the position, whose key has the same bits).
+    hint: Cell<(u32, u32)>,
+    /// No live entry precedes this position, so a fresh cursor starts here.
+    head: Cell<usize>,
     next_seq: Cell<u64>,
     /// Counts the times entry positions moved (compaction, `clear`).
     epoch: Cell<u64>,
@@ -335,6 +366,13 @@ impl Table {
             return None;
         }
         let entries = self.entries.borrow();
+        // Only a live entry's slot holds its position, and live keys are distinct.
+        let (slot, pos) = self.hint.get();
+        if slots.get(slot as usize) == Some(&pos)
+            && entries.get(pos as usize).is_some_and(|entry| entry.key.to_bits() == key.value.to_bits())
+        {
+            return Some((slot as usize, pos as usize));
+        }
         let mask = slots.len() - 1;
         let mut slot = home(key.hash, mask);
         loop {
@@ -344,6 +382,7 @@ impl Table {
             }
             let entry = &entries[pos as usize];
             if entry.hash == key.hash && same_key(entry.key, key.value) {
+                self.hint.set((slot as u32, pos));
                 return Some((slot, pos as usize));
             }
             slot = (slot + 1) & mask;
@@ -398,6 +437,7 @@ impl Table {
                 slot = (slot + 1) & mask;
             }
             slots[slot] = index;
+            self.hint.set((slot as u32, index));
         }
         self.live.set(live + 1);
         if layout_changed {
@@ -422,6 +462,15 @@ impl Table {
             let entry = &mut entries[pos];
             entry.key = Value::UNBOUND;
             entry.value = Value::UNBOUND;
+            // Deleting the oldest live entry (an LRU eviction) moves the head past the holes
+            // before the next live one; each hole is passed once between compactions.
+            let mut head = self.head.get();
+            if head == pos {
+                while entries.get(head).is_some_and(|entry| !entry.is_live()) {
+                    head += 1;
+                }
+                self.head.set(head);
+            }
         }
         let live = self.live.get() - 1;
         self.live.set(live);
@@ -442,6 +491,7 @@ impl Table {
         *self.live_index.borrow_mut() = None;
         *self.slots.borrow_mut() = Vec::new();
         self.live.set(0);
+        self.head.set(0);
         self.epoch.set(self.epoch.get() + 1);
         self.refresh_trace_layout();
         native::sync_external::<Self>(rt, &owner);
@@ -453,9 +503,14 @@ impl Table {
         let epoch = self.epoch.get();
         let pos = if cursor.epoch == epoch {
             cursor.pos
+        } else if cursor.seq == 0 {
+            // A fresh cursor: nothing visited yet.
+            0
         } else {
             entries.partition_point(|entry| entry.seq < cursor.seq)
         };
+        // Every entry before the head is a hole.
+        let pos = pos.max(self.head.get());
         cursor.epoch = epoch;
         if let Some(entry) = entries.get(pos) {
             let next = if entry.is_live() {
@@ -502,9 +557,14 @@ impl Table {
         {
             let mut entries = self.entries.borrow_mut();
             entries.retain(Entry::is_live);
-            let wanted = entries.len() * 2;
-            entries.shrink_to(wanted);
+            // A table that deletes as fast as it appends (an LRU cache) refills the same
+            // capacity before its next compaction: only a much smaller table gives memory back.
+            let wanted = (entries.len() * 2).max(8);
+            if entries.capacity() > wanted * 4 {
+                entries.shrink_to(wanted);
+            }
         }
+        self.head.set(0);
         self.epoch.set(self.epoch.get() + 1);
         self.reindex(self.live.get());
         self.refresh_trace_layout();
@@ -515,7 +575,13 @@ impl Table {
         let entries = self.entries.borrow();
         let size = (count * 2).max(8).next_power_of_two();
         let mask = size - 1;
-        let mut slots = vec![EMPTY; size];
+        let mut slots = self.slots.borrow_mut();
+        // A compaction keeps the size: reuse the allocation.
+        if slots.len() == size {
+            slots.fill(EMPTY);
+        } else {
+            *slots = vec![EMPTY; size];
+        }
         for (pos, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.is_live()) {
             let mut slot = home(entry.hash, mask);
             while slots[slot] != EMPTY {
@@ -523,7 +589,6 @@ impl Table {
             }
             slots[slot] = pos as u32;
         }
-        *self.slots.borrow_mut() = slots;
     }
 }
 
