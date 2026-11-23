@@ -183,10 +183,11 @@ class JunitReporter {
         if (isFile) this.currentFile = name;
     }
 
-    private endSuite(): void {
+    /** Closes the innermost suite; a file suite lasts `fileMs` when given, else until now. */
+    private endSuite(fileMs?: number): void {
         const suite = this.stack.pop();
         if (suite === undefined) return;
-        const seconds = suite.isFile ? (real.performanceNow() - suite.startedMs) / 1000 : suite.metrics.elapsed / 1000;
+        const seconds = suite.isFile ? (fileMs ?? real.performanceNow() - suite.startedMs) / 1000 : suite.metrics.elapsed / 1000;
         let host = "";
         try {
             host = escapeXml(hostname());
@@ -202,8 +203,10 @@ class JunitReporter {
         parent.skipped += m.skipped;
     }
 
-    private endFile(): void {
-        while (this.stack.length > 0) this.endSuite();
+    /** Closes the current file's suites; `fileMs` is the file's duration when it ran elsewhere
+     * (an `--isolate` worker), so the time until the next file reports is not charged to it. */
+    endFile(fileMs?: number): void {
+        while (this.stack.length > 0) this.endSuite(fileMs);
         this.currentFile = "";
     }
 
@@ -306,8 +309,17 @@ class JunitReporter {
     }
 }
 
-/** A JUnit reporter writing to `path` at the end of the run. */
-export function writeJunit(path: string): { record: (report: JunitCase) => void; write: () => void } {
+/** A JUnit reporter writing to `path` at the end of the run. `endFile` closes the current
+ * file's suite with the duration an `--isolate` worker measured. */
+export function writeJunit(path: string): {
+    record: (report: JunitCase) => void;
+    endFile: (elapsedMs: number) => void;
+    write: () => void;
+} {
     const reporter = new JunitReporter();
-    return { record: report => reporter.record(report), write: () => reporter.write(path) };
+    return {
+        record: report => reporter.record(report),
+        endFile: elapsedMs => reporter.endFile(elapsedMs),
+        write: () => reporter.write(path),
+    };
 }

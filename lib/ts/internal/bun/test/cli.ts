@@ -5,7 +5,10 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import * as builtins from "py:builtins";
+import * as operator from "py:_operator";
 import * as os from "py:os";
+import * as posix from "py:posix";
 import * as sys from "py:sys";
 import * as tomllib from "py:tomllib";
 import * as modules from "internal:modules";
@@ -615,7 +618,16 @@ function startEnd(colors: boolean): string {
 }
 
 /** Runs one test file: loads it (collecting its tests), then executes them. */
-async function runFile(path: string, first: boolean, last: boolean, concurrent: boolean, repeat: number, repeats: number, cwd: string): Promise<boolean> {
+async function runFile(
+    path: string,
+    first: boolean,
+    last: boolean,
+    concurrent: boolean,
+    repeat: number,
+    repeats: number,
+    cwd: string,
+    preloads: readonly string[],
+): Promise<boolean> {
     const title = relative(cwd, path);
     const colors = state.colors;
     // Under GitHub Actions each file's output is a collapsible group.
@@ -626,6 +638,8 @@ async function runFile(path: string, first: boolean, last: boolean, concurrent: 
             : prettyFmt(`<r>\n${prefix}${title}:\n`, colors);
     if (reporter.dots || reporter.onlyFailures) reporter.pendingHeader = header;
     else writeErr(header);
+    // An `--isolate` worker runs the preloads after the header, as Bun does for each file.
+    await runPreloads(preloads);
 
     const file = new FileRun(path, concurrent, first, last);
     const execution = new FileExecution(file);
@@ -674,14 +688,42 @@ function finishFile(): void {
     endMockFile();
 }
 
-/** `bun test`'s `exec`: `argv` are the arguments after `test`. Never returns. */
-/** Set in the environment of an `--isolate` worker: where to write its results, and whether
- * to record JUnit cases. */
+/** Loads the preloads from bunfig and the command line; a failure is reported and exits. */
+async function runPreloads(preloads: readonly string[]): Promise<void> {
+    if (preloads.length === 0) return;
+    runner.inPreload = true;
+    try {
+        // Preloads are chosen at run time.
+        for (const preload of preloads) await import(preload);
+    } catch (error) {
+        writeErr(formatError(error, state.colors, { hiddenRoot: reporter.hiddenRoot }));
+        exitNow(1);
+    } finally {
+        runner.inPreload = false;
+    }
+}
+
+/** Set in the environment of an `--isolate` worker: its `WorkerSpec` as JSON. */
 const WORKER_VARIABLE = "X2_BUN_TEST_WORKER";
 
+/** What an `--isolate` worker is told: the file it runs (taken as selected, without
+ * rediscovery), where to write its results, and whether to record JUnit cases. */
 interface WorkerSpec {
+    readonly file: string;
     readonly out: string;
     readonly junit: boolean;
+}
+
+/** Takes the worker spec out of the environment, the native one too, so a test that runs
+ * `x2 test` itself starts an ordinary run instead of reporting to this worker's runner. */
+function takeWorkerSpec(): WorkerSpec | undefined {
+    const text = process.env[WORKER_VARIABLE];
+    if (text === undefined) return undefined;
+    delete process.env[WORKER_VARIABLE];
+    const key = builtins.bytes(WORKER_VARIABLE, "ascii");
+    if (operator.contains(posix.environ, key)) operator.delitem(posix.environ, key);
+    posix.unsetenv(WORKER_VARIABLE);
+    return JSON.parse(text);
 }
 
 /** What an `--isolate` worker reports for its file. */
@@ -693,6 +735,8 @@ interface WorkerResult {
     readonly todos: string;
     readonly failures: string;
     readonly junit: readonly JunitCase[];
+    /** Milliseconds from the file's first JUnit case to the end of its run. */
+    readonly junitElapsedMs: number;
     readonly bailed: boolean;
 }
 
@@ -732,10 +776,9 @@ function workerArguments(argv: readonly string[]): string[] {
     return out;
 }
 
+/** `bun test`'s `exec`: `argv` are the arguments after `test`. Never returns. */
 export async function main(argv: readonly string[]): Promise<never> {
-    const workerText = process.env[WORKER_VARIABLE];
-    delete process.env[WORKER_VARIABLE];
-    const worker: WorkerSpec | undefined = workerText === undefined ? undefined : JSON.parse(workerText);
+    const worker = takeWorkerSpec();
     // `bun test` never reports tsconfig problems, and resolves `@jest/globals` and `vitest`
     // to `bun:test`.
     modules.setTsconfigDiagnostics(false);
@@ -798,15 +841,20 @@ export async function main(argv: readonly string[]): Promise<never> {
     runner.concurrent = options.concurrent;
     runner.maxConcurrency = options.maxConcurrency;
     runner.ci = state.ci;
-    state.active = true;
     state.updateSnapshots = options.updateSnapshots;
     reporter.dots = options.dots;
     reporter.onlyFailures = options.onlyFailures || state.agent;
     reporter.bail = options.bail;
     const junit = options.reporter === "junit" && worker === undefined ? writeJunit(options.reporterOutfile as string) : undefined;
     const junitCases: JunitCase[] = [];
+    let junitStartedMs: number | undefined;
     if (junit !== undefined) reporter.onTestCase = report => junit.record(junitCase(report, cwd));
-    else if (worker?.junit) reporter.onTestCase = report => junitCases.push(junitCase(report, cwd));
+    else if (worker?.junit) {
+        reporter.onTestCase = report => {
+            junitStartedMs ??= real.performanceNow();
+            junitCases.push(junitCase(report, cwd));
+        };
+    }
     runner.captureLines = junit !== undefined || worker?.junit === true;
     // When the library loads from source files (X2_TS_LIB), its frames carry file paths.
     const self = String(import.meta.url);
@@ -842,6 +890,7 @@ export async function main(argv: readonly string[]): Promise<never> {
             todos: reporter.todos,
             failures: reporter.failures,
             junit: junitCases,
+            junitElapsedMs: junitStartedMs === undefined ? 0 : real.performanceNow() - junitStartedMs,
             bailed,
         };
         writeFileSync(spec.out, JSON.stringify(result));
@@ -858,7 +907,10 @@ export async function main(argv: readonly string[]): Promise<never> {
     process.on("uncaughtException", (error: Dynamic) => onGlobalError(error, true));
     process.on("unhandledRejection", (reason: Dynamic) => onGlobalError(reason, false));
 
-    const { files: allFiles, searched, missingPath, missingRoot } = findTestFiles(options, cwd);
+    const { files: allFiles, searched, missingPath, missingRoot } =
+        worker !== undefined
+            ? { files: [worker.file], searched: 1, missingPath: undefined, missingRoot: undefined }
+            : findTestFiles(options, cwd);
     if (missingPath !== undefined) {
         writeErr(
             state.agent
@@ -902,18 +954,8 @@ export async function main(argv: readonly string[]): Promise<never> {
         }
     }
 
-    if (options.preloads.length > 0) {
-        runner.inPreload = true;
-        try {
-            // Preloads come from bunfig and the command line.
-            for (const preload of options.preloads) await import(preload);
-        } catch (error) {
-            writeErr(formatError(error, state.colors, { hiddenRoot: reporter.hiddenRoot }));
-            exitNow(1);
-        } finally {
-            runner.inPreload = false;
-        }
-    }
+    // Under `--isolate` the preloads run in each worker, not in the runner.
+    if (!options.isolate) await runPreloads(options.preloads);
 
     for (const name of INJECTED_GLOBALS) {
         if (!(name in globalThis)) {
@@ -930,6 +972,7 @@ export async function main(argv: readonly string[]): Promise<never> {
         mkdirSync(scratch, { recursive: true });
         const base = workerArguments(argv);
         if (options.randomize) base.push(`--seed=${seed}`);
+        let bailed = false;
         try {
             for (const path of files) {
                 const out = `${scratch}/result.json`;
@@ -937,12 +980,12 @@ export async function main(argv: readonly string[]): Promise<never> {
                 if (options.bail !== 0) args.push(`--bail=${options.bail - summary.fail}`);
                 if (reporter.dots) args.push("--dots");
                 if (options.onlyFailures) args.push("--only-failures");
-                args.push(path);
                 rmSync(out, { force: true });
                 beforePrint();
+                const spec: WorkerSpec = { file: path, out, junit: junit !== undefined };
                 spawnSync(process.execPath, args, {
                     stdio: "inherit",
-                    env: { ...process.env, [WORKER_VARIABLE]: JSON.stringify({ out, junit: junit !== undefined }) },
+                    env: { ...process.env, [WORKER_VARIABLE]: JSON.stringify(spec) },
                 });
                 let result: WorkerResult;
                 try {
@@ -951,7 +994,10 @@ export async function main(argv: readonly string[]): Promise<never> {
                     // The worker died before reporting: its file counts as failed to load.
                     summary.files++;
                     summary.fail++;
-                    if (reporter.bail !== 0 && summary.fail >= reporter.bail) reporter.onBail?.();
+                    if (reporter.bail !== 0 && summary.fail >= reporter.bail) {
+                        bailed = true;
+                        break;
+                    }
                     continue;
                 }
                 for (const key of Object.keys(summary) as (keyof typeof summary)[]) summary[key] += result.summary[key];
@@ -964,11 +1010,17 @@ export async function main(argv: readonly string[]): Promise<never> {
                 reporter.todos += result.todos;
                 reporter.failures += result.failures;
                 for (const record of result.junit) junit?.record(record);
-                if (result.bailed) reporter.onBail?.();
+                if (result.junit.length > 0) junit?.endFile(result.junitElapsedMs);
+                if (result.bailed) {
+                    bailed = true;
+                    break;
+                }
             }
         } finally {
             rmSync(scratch, { recursive: true, force: true });
         }
+        // `onBail` exits, so it runs once the scratch directory is gone.
+        if (bailed) reporter.onBail?.();
     }
 
     const concurrentGlobs = options.concurrentTestGlob?.map(globToRegExp);
@@ -982,7 +1034,8 @@ export async function main(argv: readonly string[]): Promise<never> {
                 delete sys.modules[path];
                 resetSnapshotCounts();
             }
-            const ok = await runFile(path, i === 0, i === files.length - 1, concurrent, repeat, repeats, cwd);
+            const preloads = worker !== undefined && repeat === 0 ? options.preloads : [];
+            const ok = await runFile(path, i === 0, i === files.length - 1, concurrent, repeat, repeats, cwd, preloads);
             if (!ok) break;
         }
         runner.timeoutOverride = -1;
