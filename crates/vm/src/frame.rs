@@ -162,6 +162,9 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
     let mut frames_top: *mut Value = ptr::null_mut();
     // Frames walked so far (0: the innermost).
     let mut depth = 0;
+    // The base of the frame walked last (the callee of the next one) when it is a plain
+    // Python frame keeping no saved words below its header.
+    let mut py_callee: Option<*mut Value> = None;
     loop {
         // SAFETY: `base` is the innermost frame or a caller reached through a complete header,
         // the sentinel included, and every frame has its four header words.
@@ -228,6 +231,25 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
             (Some(_), true) => code.collector_temporaries_at(pc),
             (Some(_), false) => code.collector_temporaries_within(pc),
         };
+        // A `NO_SELF` method callee's frame starts at `B+1`, its header at `B-3`, so the
+        // caller's `R[B-4]` lies below the cut at that header yet in the call's collector set,
+        // and holds what an earlier call left there. Only for a plain Python callee: a
+        // continuation keeps words below its header (`CONT_INIT` its instance in `R[B-3]`,
+        // with its frame at `B+2`).
+        if !at_instruction
+            && known.is_some()
+            && let Some(callee) = py_callee
+            && let Some(call) = code.instruction_containing(pc)
+            // SAFETY: `call` is an instruction start inside this frame's verified code.
+            && let Some((start, _)) = unsafe { call_header_gap(call) }
+            && start >= code.nlocals()
+            && callee == base.wrapping_add(start + FRAME_HEADER_SLOTS + 1)
+        {
+            let stale = base.wrapping_add(start);
+            // SAFETY: `stale` is `R[B-4]` of this frame, below its callee's header and inside
+            // the value stack; it holds no live value.
+            unsafe { clear_slots(stale, stale.wrapping_add(1).min(live_end)) };
+        }
         let fixed = base.wrapping_add(code.nlocals());
         // SAFETY: `[base, scan_end)` and `[resume, live_end)` are slots of this frame, inside
         // the value stack, and by the invariant above they hold values or `None`; `[scan_end,
@@ -251,6 +273,9 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
             describe_root(word, base, function, pc, at_instruction, depth, live)
         });
         depth += 1;
+        // SAFETY: `base` is a frame with complete header words.
+        let kind = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind();
+        py_callee = (saved == 0 && kind == FrameKind::Py).then_some(base);
         // The caller owns its slots up to this frame's header (and saved words).
         limit = base.wrapping_sub(FRAME_HEADER_SLOTS + saved);
         // SAFETY: as above.

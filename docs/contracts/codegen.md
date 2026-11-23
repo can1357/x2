@@ -195,7 +195,9 @@ root, for these reasons:
   for a call-family instruction its whole header `B-4 .. B` (the call-header clearing applies
   only to the running frame), so a `CONT_INIT` caller's kept instance in `R[B-3]` stays a
   root; the window from the callee's header up belongs to the callee frame (cut at its
-  header as before), and a continuation frame's saved words below that header stay roots;
+  header as before), and a continuation frame's saved words below that header stay roots.
+  One header word is cleared: a plain Python callee of a `NO_SELF` `CALL_METHOD` starts at
+  `B+1`, so `R[B-4]` stays below the cut, written by no push, holding an earlier call's word;
   a stale temporary of an earlier, finished callee (its locals left in the reused window) is
   cleared;
 - **frames whose pc is not inside their own code**, and code without sets: the live top
