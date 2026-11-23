@@ -2771,7 +2771,8 @@ enum MainSource<'a> {
     File(&'a str),
     /// A compiled (`.pyc`) script file at this absolute path.
     Compiled(&'a str),
-    /// A `TypeScript`/`JavaScript` script file at this absolute path.
+    /// A `TypeScript`/`JavaScript` script file at this absolute path (a command-line
+    /// script's real path, which `__file__` then is too).
     TypeScript(&'a str),
     /// The program text of `-c`.
     Command(&'a str),
@@ -2811,6 +2812,11 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         return finish(vm, inspect, |vm| run_compiled_main(vm, path, raw));
     }
     if is_ts_or_js_file(Path::new(path)) {
+        // Bun runs its entry point under its real path (`/var/…` is `/private/var/…` on
+        // macOS): the code's file name, so stack frames, `import.meta`, `__filename` and
+        // the module registry agree.
+        let real = fs::canonicalize(path).ok().and_then(|real| real.to_str().map(str::to_owned));
+        let path = real.as_deref().unwrap_or(path);
         return finish(vm, inspect, |vm| run_ts_main(vm, path, raw));
     }
     let raw = if flags(vm).skip_first_line {
@@ -3280,9 +3286,9 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let main = module::new(&mut vm.rt, name)?;
     let namespace = module::namespace(main);
     let script_file = match main_source {
-        MainSource::File(path) | MainSource::Compiled(path) | MainSource::TypeScript(path) => {
-            main_path_value(vm, path)?
-        }
+        MainSource::File(path) | MainSource::Compiled(path) => main_path_value(vm, path)?,
+        // A JS main runs under the path it was compiled for (its real path, as in Bun).
+        MainSource::TypeScript(path) => string::from_str(&mut vm.rt, path)?,
         _ => Value::NONE,
     };
     let loader = match main_source {
