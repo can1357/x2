@@ -81,7 +81,7 @@ fn compile_verified(name: &str, source: &str) -> CodeUnit {
 }
 
 /// The initializer of the first declarator of the `index`th top-level statement.
-fn first_init(body: &[Stmt], index: usize) -> &Expr {
+fn first_init<'a>(body: &'a [Stmt<'a>], index: usize) -> &'a Expr<'a> {
     match &body[index] {
         Stmt::VarDecl { decls, .. } => decls[0].init.as_ref().expect("initializer"),
         other => panic!("statement {index}: expected a declaration, got {other:?}"),
@@ -180,19 +180,20 @@ fn type_level_constructs_are_erased() {
         "#;
     compile_verified("types.ts", source);
     // Interfaces, type aliases, and `declare`s vanish; `this: Counter` is not a parameter.
-    let program = ts::parser::parse(source, Mode::Module, ts::Dialect::TypeScript).unwrap_or_else(|error| panic!("{error}"));
+    let arena = ts::parser::ParseArena::new();
+    let program = ts::parser::parse(source, &arena, Mode::Module, ts::Dialect::TypeScript).unwrap_or_else(|error| panic!("{error}"));
     assert!(
         !program
             .body
             .iter()
-            .any(|stmt| matches!(stmt, Stmt::FuncDecl(func) if &*func.name == "external")),
+            .any(|stmt| matches!(stmt, Stmt::FuncDecl(func) if func.name == "external")),
         "`declare function` is erased"
     );
     let advance = program
         .body
         .iter()
         .find_map(|stmt| match stmt {
-            Stmt::FuncDecl(func) if &*func.name == "advance" => Some(func),
+            Stmt::FuncDecl(func) if func.name == "advance" => Some(func),
             _ => None,
         })
         .expect("function `advance`");
@@ -492,11 +493,13 @@ fn expressions_compile() {
 
 #[test]
 fn regex_literals_versus_division() {
+    let arena = ts::parser::ParseArena::new();
     let program = ts::parser::parse(
         "declare const total: number, count: number;\n\
          const re = /ab+c\\/d[/]/gi;\n\
          const ratio = total / count / 2;\n\
          const avg = (total + count) / 2;",
+        &arena,
         Mode::Module,
         ts::Dialect::TypeScript,
     )
@@ -505,8 +508,8 @@ fn regex_literals_versus_division() {
     let Expr::Regex { pattern, flags, .. } = first_init(&program.body, 0) else {
         panic!("expected a regex literal");
     };
-    assert_eq!(&**pattern, "ab+c\\/d[/]");
-    assert_eq!(&**flags, "gi");
+    assert_eq!(*pattern, "ab+c\\/d[/]");
+    assert_eq!(*flags, "gi");
     let Expr::Binary {
         op: BinaryOp::Div,
         left,
@@ -695,7 +698,7 @@ enum Outcome {
 
 /// Runs one module through `ts::parser::parse`, `ts::compile_module`, and `compiler::verify`.
 fn check_module(filename: &str, source: &str) -> Outcome {
-    if let Err(error) = ts::parser::parse(source, Mode::Module, ts::Dialect::TypeScript) {
+    if let Err(error) = ts::parser::parse(source, &ts::parser::ParseArena::new(), Mode::Module, ts::Dialect::TypeScript) {
         return Outcome::ParseFailed(error);
     }
     match ts::compile_module(source, filename, &ts::JsxOptions::default()) {
@@ -788,12 +791,13 @@ fn dquickts_typescript_test_file() {
     let name = path.to_string_lossy();
     let source = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
     // The `assertSyntaxError(...)` sources are string literals: the file itself is valid.
-    let program = ts::parser::parse(&source, Mode::Module, ts::Dialect::TypeScript).unwrap_or_else(|error| panic!("{}", located(&name, &error)));
+    let arena = ts::parser::ParseArena::new();
+    let program = ts::parser::parse(&source, &arena, Mode::Module, ts::Dialect::TypeScript).unwrap_or_else(|error| panic!("{}", located(&name, &error)));
     let functions: BTreeSet<&str> = program
         .body
         .iter()
         .filter_map(|stmt| match stmt {
-            Stmt::FuncDecl(func) => Some(&*func.name),
+            Stmt::FuncDecl(func) => Some(func.name),
             _ => None,
         })
         .collect();

@@ -28,7 +28,6 @@
 //!   attribute strings ([`TokenKind::Str`]), `/`, `>`, [`TokenKind::JsxText`] children,
 //!   and the ordinary tokens of each `{…}` expression container between `{` and `}`.
 
-use std::borrow::Cow;
 use std::fmt;
 
 use frontend::ast::PyString;
@@ -73,8 +72,64 @@ impl Span {
     }
 }
 
+/// A UTF-8 string that can additionally contain encoded lone surrogate code points.
+/// Source strings and arena-stored literal values have the same representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Literal<'a>(&'a [u8]);
+
+impl<'a> Literal<'a> {
+    /// A literal borrowed directly from UTF-8 source.
+    pub const fn text(text: &'a str) -> Self {
+        Self(text.as_bytes())
+    }
+
+    /// `bytes` came from the lexer literal builder (UTF-8 with lone surrogates).
+    pub(crate) const fn decoded(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    /// The literal as UTF-8, unless it contains a lone surrogate.
+    pub fn as_str(self) -> Option<&'a str> {
+        std::str::from_utf8(self.0).ok()
+    }
+
+    /// Whether the literal has no code points.
+    pub const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Materializes an owned literal when emitting a code constant.
+    pub(crate) fn to_py_string(self) -> PyString {
+        if let Some(text) = self.as_str() {
+            return PyString::from_utf8(text.to_owned());
+        }
+        let mut out = PyString::new();
+        self.append_to(&mut out);
+        out
+    }
+
+    pub(crate) fn append_to(self, out: &mut PyString) {
+        let mut rest = self.0;
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => { out.push_str(text); break; }
+                Err(error) => {
+                    let (valid, next) = rest.split_at(error.valid_up_to());
+                    out.push_str(std::str::from_utf8(valid).expect("validated prefix"));
+                    // The lexer encodes lone surrogates in the usual three UTF-8 bytes.
+                    let value = u32::from(next[0] & 15) << 12
+                        | u32::from(next[1] & 63) << 6
+                        | u32::from(next[2] & 63);
+                    out.push_code_point(value);
+                    rest = &next[3..];
+                }
+            }
+        }
+    }
+}
+
 /// One lexed token.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Token<'a> {
     /// What the token is, with its decoded payload.
     pub kind: TokenKind<'a>,
@@ -87,20 +142,20 @@ pub struct Token<'a> {
 }
 
 /// One piece of a template literal between backticks, `${` and `}`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TemplateChunk {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TemplateChunk<'a> {
     /// The cooked value with escapes processed, or `None` when the chunk contains an
     /// escape that is invalid in a template (legal only in tagged templates, where the
     /// tag receives `undefined` for it). Surrogate escapes such as `\uD800` are kept as
     /// code points; an escaped surrogate pair becomes one astral code point.
-    pub cooked: Option<PyString>,
+    pub cooked: Option<Literal<'a>>,
     /// The raw source text between the delimiters, with `\r\n` and `\r` normalized
     /// to `\n` (what `String.raw` and `strings.raw` expose).
-    pub raw: Box<str>,
+    pub raw: &'a str,
 }
 
 /// The kind of a [`Token`] together with its decoded payload.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TokenKind<'a> {
     // ── Literals ────────────────────────────────────────────────────────────
     /// A numeric literal whose value is an integer in `0..=2^53 - 1`
@@ -113,31 +168,31 @@ pub enum TokenKind<'a> {
     Float(f64),
     /// A `BigInt` literal: its digits with numeric separators and the trailing `n`
     /// removed, keeping any radix prefix (`123n` → `"123"`, `0xFF_FFn` → `"0xFFFF"`).
-    BigInt(Box<str>),
+    BigInt(&'a str),
     /// A string literal's value with escapes processed (lone surrogates allowed,
     /// escaped surrogate pairs combined).
-    Str(PyString),
+    Str(Literal<'a>),
     /// A whole template literal without substitutions: `` `text` ``.
-    TemplateNoSub(TemplateChunk),
+    TemplateNoSub(TemplateChunk<'a>),
     /// The first piece of a template literal, from `` ` `` up to the first `${`.
-    TemplateHead(TemplateChunk),
+    TemplateHead(TemplateChunk<'a>),
     /// A piece between a substitution's `}` and the next `${`.
-    TemplateMiddle(TemplateChunk),
+    TemplateMiddle(TemplateChunk<'a>),
     /// The last piece, from a substitution's `}` to the closing `` ` ``.
-    TemplateTail(TemplateChunk),
+    TemplateTail(TemplateChunk<'a>),
     /// A regular expression literal `/pattern/flags`.
     Regex {
         /// The source text between the slashes, verbatim.
-        pattern: Box<str>,
+        pattern: &'a str,
         /// The flag letters after the closing slash, verbatim.
-        flags: Box<str>,
+        flags: &'a str,
     },
 
     // ── Names ───────────────────────────────────────────────────────────────
     /// An identifier, with `\u` escapes decoded. Also every contextual keyword.
-    Ident(Cow<'a, str>),
+    Ident(&'a str),
     /// A private name `#name`; the payload omits the `#`.
-    PrivateIdent(Cow<'a, str>),
+    PrivateIdent(&'a str),
 
     // ── Reserved words ──────────────────────────────────────────────────────
     /// `await`
@@ -340,10 +395,10 @@ pub enum TokenKind<'a> {
     JsxTagStart,
     /// A name inside a JSX tag: the tag name or one part of a member tag (`A.B`), or an
     /// attribute name. It may contain `-` and one `ns:` prefix (`data-x`, `xlink:href`).
-    JsxName(Cow<'a, str>),
+    JsxName(&'a str),
     /// The text between JSX tags and expression containers, with entities decoded and
     /// line breaks collapsed as Babel does; never empty.
-    JsxText(PyString),
+    JsxText(Literal<'a>),
 
     /// End of input; always the last token, exactly once.
     Eof,
@@ -390,7 +445,7 @@ pub fn is_contextual_keyword(name: &str) -> bool {
     CONTEXTUAL_KEYWORDS.contains(&name)
 }
 
-impl TokenKind<'_> {
+impl<'a> TokenKind<'a> {
     /// The reserved-word token spelled `text`, if `text` is a reserved word.
     ///
     /// Contextual keywords return `None`: they lex as [`TokenKind::Ident`].
@@ -549,7 +604,7 @@ impl TokenKind<'_> {
     }
 
     /// The name of an [`TokenKind::Ident`] token (contextual keywords included).
-    pub fn as_ident(&self) -> Option<&str> {
+    pub fn as_ident(&self) -> Option<&'a str> {
         match self {
             Self::Ident(name) => Some(name),
             _ => None,
@@ -565,7 +620,7 @@ impl TokenKind<'_> {
     /// The text of the token as an `IdentifierName`: identifiers and reserved words
     /// alike. Property names (`obj.default`, `{ class: 1 }`), import/export
     /// specifier names and class member names accept either.
-    pub fn identifier_name(&self) -> Option<&str> {
+    pub fn identifier_name(&self) -> Option<&'a str> {
         match self {
             Self::Ident(name) => Some(name),
             _ => self.keyword_str(),

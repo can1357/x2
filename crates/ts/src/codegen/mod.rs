@@ -140,43 +140,43 @@ pub(crate) struct ClassRef<'a> {
     /// The class name (`""` for an anonymous class without a name hint).
     pub name: &'a str,
     /// The `extends` expression.
-    pub super_class: Option<&'a Expr>,
+    pub super_class: Option<&'a Expr<'a>>,
     /// The members in source order.
-    pub members: &'a [ClassMember],
+    pub members: &'a [ClassMember<'a>],
 }
 
 /// What a code unit's body is.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Body<'a> {
     /// A module body.
-    Module(&'a [Stmt]),
+    Module(&'a [Stmt<'a>]),
     /// A function with a statement body.
     Function {
         /// The formal parameters.
-        params: &'a [Param],
+        params: &'a [Param<'a>],
         /// The statements.
-        body: &'a [Stmt],
+        body: &'a [Stmt<'a>],
     },
     /// An arrow function with an expression body.
     Arrow {
         /// The formal parameters.
-        params: &'a [Param],
+        params: &'a [Param<'a>],
         /// The returned expression.
-        body: &'a Expr,
+        body: &'a Expr<'a>,
     },
     /// A class constructor (`__init__`), explicit or synthesized.
     Ctor {
         /// The class.
         class: ClassRef<'a>,
         /// The explicit constructor's parameters and body.
-        explicit: Option<(&'a [Param], &'a [Stmt])>,
+        explicit: Option<(&'a [Param<'a>], &'a [Stmt<'a>])>,
     },
     /// A class body run by `__build_class__`.
     ClassBody(ClassRef<'a>),
     /// A class's static field initializers and static blocks.
     StaticInit(ClassRef<'a>),
     /// A namespace body.
-    Namespace(&'a [Stmt]),
+    Namespace(&'a [Stmt<'a>]),
 }
 
 /// What leaving a structured statement with `break`, `continue` or `return` involves.
@@ -203,7 +203,7 @@ pub(crate) enum BlockKind<'a> {
     /// A `try` protected by a `finally`: leaving runs the clause.
     Finally {
         /// The `finally` statements.
-        body: &'a [Stmt],
+        body: &'a [Stmt<'a>],
         /// The `try` statement's `span.start` (the clause's scope key).
         key: u32,
     },
@@ -252,7 +252,7 @@ pub(crate) struct Unit<'a> {
     pub chains: Vec<Label>,
     /// A derived constructor's class and parameters: its fields and parameter properties
     /// initialize right after `super(…)` returns.
-    pub ctor_class: Option<(ClassRef<'a>, &'a [Param])>,
+    pub ctor_class: Option<(ClassRef<'a>, &'a [Param<'a>])>,
     /// The derived instance allocated by `new` and whether `super()` has already bound `this`.
     pub ctor_initial: Option<(Reg, Reg)>,
     /// The cells a derived constructor shares with the arrows that call `super(…)`: the
@@ -685,7 +685,7 @@ impl<'a> Cx<'a> {
 
     /// Evaluates `expr` into `binding` (straight into a local's slot when the last
     /// instruction can write it).
-    pub(crate) fn assign_binding(&mut self, binding: BindingId, expr: &'a Expr, name: Option<&'a str>) {
+    pub(crate) fn assign_binding(&mut self, binding: BindingId, expr: &'a Expr<'a>, name: Option<&'a str>) {
         let temp = self.alloc();
         self.expr_named(expr, temp, name);
         if let Storage::Slot(slot) = self.storage(binding) {
@@ -1002,7 +1002,7 @@ impl<'a> Cx<'a> {
 
     /// Parameter defaults and destructuring, `var` initialization, enum and namespace
     /// bindings, in the function's top scope.
-    pub(crate) fn function_entry(&mut self, func: FuncId, params: &'a [Param]) {
+    pub(crate) fn function_entry(&mut self, func: FuncId, params: &'a [Param<'a>]) {
         let t = self.t;
         let scope = &t.funcs[func];
         let mut slots = scope.params.iter().chain(&scope.rest);

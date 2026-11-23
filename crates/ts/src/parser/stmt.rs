@@ -3,7 +3,7 @@
 //! (`enum`, `namespace`, parameter properties, `import x = …`).
 
 use super::expr::{expr_to_pattern, ident_expr};
-use super::{Context, Label, PResult, Parser};
+use super::{BumpVec, node, Context, Label, PResult, Parser};
 use crate::ast::*;
 use crate::token::{Span, TokenKind};
 use crate::{CompileError, Mode};
@@ -31,10 +31,10 @@ enum Item {
 }
 
 /// The parts shared by class declarations and class expressions.
-struct ClassParts {
-    name: Option<Box<str>>,
-    super_class: Option<Box<Expr>>,
-    members: Vec<ClassMember>,
+struct ClassParts<'a> {
+    name: Option<&'a str>,
+    super_class: Option<&'a Expr<'a>>,
+    members: &'a [ClassMember<'a>],
     span: Span,
 }
 
@@ -77,17 +77,17 @@ fn is_class_member_start(kind: &TokenKind) -> bool {
 }
 
 /// Whether `key` names the constructor.
-fn is_constructor_key(key: &PropKey) -> bool {
+fn is_constructor_key(key: &PropKey<'_>) -> bool {
     matches!(key, PropKey::Ident(name) | PropKey::Str(name) if &**name == "constructor")
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     // ── Statement lists ─────────────────────────────────────────────────────
 
     /// A `StatementListItem`; `None` when the item was erased (a type declaration,
     /// an overload signature, a `declare` declaration, a type-only import or
     /// export, a non-instantiated namespace).
-    pub(super) fn parse_stmt_list_item(&mut self) -> PResult<Option<Stmt>> {
+    pub(super) fn parse_stmt_list_item(&mut self) -> PResult<Option<Stmt<'a>>> {
         let start = self.span();
         match self.classify_item() {
             Item::Function => self.parse_function_decl(),
@@ -191,7 +191,7 @@ impl Parser<'_> {
     }
 
     /// `{ statements }`: a block or function body.
-    pub(super) fn parse_block_body(&mut self) -> PResult<Vec<Stmt>> {
+    pub(super) fn parse_block_body(&mut self) -> PResult<&'a [Stmt<'a>]> {
         self.expect(&TokenKind::LBrace)?;
         let saved = std::mem::replace(&mut self.using_allowed, true);
         let body = self.parse_block_items();
@@ -200,9 +200,9 @@ impl Parser<'_> {
     }
 
     /// The statements of a block through its `}`.
-    fn parse_block_items(&mut self) -> PResult<Vec<Stmt>> {
+    fn parse_block_items(&mut self) -> PResult<&'a [Stmt<'a>]> {
         let refs_start = self.value_refs.len();
-        let mut body = Vec::new();
+        let mut body = BumpVec::new_in(self.arena);
         while !self.at(&TokenKind::RBrace) {
             if self.at(&TokenKind::Eof) {
                 return Err(self.error_here("expected `}`, found end of input"));
@@ -213,12 +213,12 @@ impl Parser<'_> {
         }
         self.advance();
         self.elide_unused_import_aliases(&mut body, refs_start);
-        Ok(body)
+        Ok(body.into_bump_slice())
     }
 
     /// Drops `import A = N.B;` aliases of `body` that no value position since
     /// `refs_start` mentions (like `tsc`, which treats them as type-only).
-    pub(super) fn elide_unused_import_aliases(&self, body: &mut Vec<Stmt>, refs_start: usize) {
+    pub(super) fn elide_unused_import_aliases(&self, body: &mut BumpVec<'a, Stmt<'a>>, refs_start: usize) {
         if self.import_aliases.is_empty() {
             return;
         }
@@ -241,7 +241,7 @@ impl Parser<'_> {
     // ── Statements ──────────────────────────────────────────────────────────
 
     /// A `Statement` (the body of `if`, loops and labels: no declarations).
-    pub(super) fn parse_statement(&mut self) -> PResult<Stmt> {
+    pub(super) fn parse_statement(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         match self.peek() {
             TokenKind::LBrace => {
@@ -261,7 +261,7 @@ impl Parser<'_> {
                 let body = self.parse_loop_body()?;
                 Ok(Stmt::While {
                     test,
-                    body: Box::new(body),
+                    body: node(self.arena, body),
                     span: self.finish(start),
                 })
             }
@@ -272,7 +272,7 @@ impl Parser<'_> {
                 let test = self.parse_paren_expr()?;
                 self.eat(&TokenKind::Semi);
                 Ok(Stmt::DoWhile {
-                    body: Box::new(body),
+                    body: node(self.arena, body),
                     test,
                     span: self.finish(start),
                 })
@@ -322,39 +322,39 @@ impl Parser<'_> {
     }
 
     /// `(expression)`.
-    fn parse_paren_expr(&mut self) -> PResult<Expr> {
+    fn parse_paren_expr(&mut self) -> PResult<Expr<'a>> {
         self.expect(&TokenKind::LParen)?;
         let expr = self.with_in(true, Self::parse_expression)?;
         self.expect(&TokenKind::RParen)?;
         Ok(expr)
     }
 
-    fn parse_loop_body(&mut self) -> PResult<Stmt> {
+    fn parse_loop_body(&mut self) -> PResult<Stmt<'a>> {
         let saved = std::mem::replace(&mut self.in_loop, true);
         let result = self.parse_statement();
         self.in_loop = saved;
         result
     }
 
-    fn parse_if(&mut self) -> PResult<Stmt> {
+    fn parse_if(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         self.advance();
         let test = self.parse_paren_expr()?;
         let consequent = self.parse_statement()?;
         let alternate = if self.eat(&TokenKind::Else) {
-            Some(Box::new(self.parse_statement()?))
+            Some(node(self.arena, self.parse_statement()?))
         } else {
             None
         };
         Ok(Stmt::If {
             test,
-            consequent: Box::new(consequent),
+            consequent: node(self.arena, consequent),
             alternate,
             span: self.finish(start),
         })
     }
 
-    fn parse_for(&mut self) -> PResult<Stmt> {
+    fn parse_for(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         self.advance();
         let is_await = self.at(&TokenKind::Await);
@@ -384,7 +384,7 @@ impl Parser<'_> {
                 self.advance();
             }
             self.advance();
-            let mut decls = self.with_in(false, |p| p.parse_declarators(kind, true))?;
+            let decls = self.with_in(false, |p| p.parse_declarators(kind, true))?;
             let decl_span = self.finish(decl_start);
             if kind.is_using() {
                 Self::check_using_declarators(&decls)?;
@@ -393,7 +393,7 @@ impl Parser<'_> {
                 }
             }
             if self.at(&TokenKind::In) || self.at_ident("of") {
-                let Some(decl) = decls.pop().filter(|_| decls.is_empty()) else {
+                let [decl] = decls else {
                     return Err(CompileError::at(
                         "only one variable can be declared in the head of a for-in or for-of loop",
                         decl_span,
@@ -412,7 +412,7 @@ impl Parser<'_> {
                 };
                 return self.parse_for_each(start, is_await, left);
             }
-            for decl in &decls {
+            for decl in decls {
                 if decl.init.is_none() {
                     Self::check_declarator_init(kind, decl)?;
                 }
@@ -432,7 +432,7 @@ impl Parser<'_> {
                         optional: false, ..
                     }
                     | Expr::Object(..)
-                    | Expr::Array(..) => expr_to_pattern(expr)?,
+                    | Expr::Array(..) => expr_to_pattern(self.arena, expr)?,
                     other => {
                         return Err(CompileError::at(
                             "invalid left-hand side in a for-in or for-of loop",
@@ -467,14 +467,14 @@ impl Parser<'_> {
             init,
             test,
             update,
-            body: Box::new(body),
+            body: node(self.arena, body),
             span: self.finish(start),
         })
     }
 
     /// The rest of `for (left in right) body` / `for (left of right) body`, at
     /// `in` or `of`.
-    fn parse_for_each(&mut self, start: Span, is_await: bool, left: ForEachLeft) -> PResult<Stmt> {
+    fn parse_for_each(&mut self, start: Span, is_await: bool, left: ForEachLeft<'a>) -> PResult<Stmt<'a>> {
         if self.eat(&TokenKind::In) {
             if is_await {
                 return Err(CompileError::at("`for await` requires an `of` loop", start));
@@ -485,7 +485,7 @@ impl Parser<'_> {
             return Ok(Stmt::ForIn {
                 left,
                 right,
-                body: Box::new(body),
+                body: node(self.arena, body),
                 span: self.finish(start),
             });
         }
@@ -497,18 +497,18 @@ impl Parser<'_> {
             is_await,
             left,
             right,
-            body: Box::new(body),
+            body: node(self.arena, body),
             span: self.finish(start),
         })
     }
 
-    fn parse_break_continue(&mut self) -> PResult<Stmt> {
+    fn parse_break_continue(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         let is_break = self.at(&TokenKind::Break);
         self.advance();
         let label = match self.peek() {
             TokenKind::Ident(name) if !self.newline_before() => {
-                let name = Box::from(name.as_ref());
+                let name = *name;
                 self.advance();
                 Some(name)
             }
@@ -548,7 +548,7 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_return(&mut self) -> PResult<Stmt> {
+    fn parse_return(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         if !self.in_function {
             return Err(self.error_here("`return` is only valid inside a function"));
@@ -565,12 +565,12 @@ impl Parser<'_> {
         Ok(Stmt::Return(arg, self.finish(start)))
     }
 
-    fn parse_labeled(&mut self) -> PResult<Stmt> {
+    fn parse_labeled(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         let TokenKind::Ident(label) = self.peek() else {
             return Err(self.unexpected());
         };
-        let label = Box::from(label.as_ref());
+        let label = *label;
         if self.labels.iter().any(|outer| outer.name == label) {
             return Err(self.error_here(format!("duplicate label `{label}`")));
         }
@@ -587,19 +587,19 @@ impl Parser<'_> {
             TokenKind::For | TokenKind::While | TokenKind::Do
         );
         self.labels.push(Label {
-            name: label.clone(),
+            name: label,
             is_loop,
         });
         let body = self.parse_statement();
         self.labels.pop();
         Ok(Stmt::Labeled {
             label,
-            body: Box::new(body?),
+            body: node(self.arena, body?),
             span: self.finish(start),
         })
     }
 
-    fn parse_switch(&mut self) -> PResult<Stmt> {
+    fn parse_switch(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         self.advance();
         let discriminant = self.parse_paren_expr()?;
@@ -616,8 +616,8 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_switch_cases(&mut self) -> PResult<Vec<SwitchCase>> {
-        let mut cases = Vec::new();
+    fn parse_switch_cases(&mut self) -> PResult<&'a [SwitchCase<'a>]> {
+        let mut cases = BumpVec::new_in(self.arena);
         let mut has_default = false;
         while !self.at(&TokenKind::RBrace) {
             let case_start = self.span();
@@ -637,7 +637,7 @@ impl Parser<'_> {
                 )));
             };
             self.expect(&TokenKind::Colon)?;
-            let mut body = Vec::new();
+            let mut body = BumpVec::new_in(self.arena);
             while !matches!(
                 self.peek(),
                 TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
@@ -648,15 +648,15 @@ impl Parser<'_> {
             }
             cases.push(SwitchCase {
                 test,
-                body,
+                body: body.into_bump_slice(),
                 span: self.finish(case_start),
             });
         }
         self.advance();
-        Ok(cases)
+        Ok(cases.into_bump_slice())
     }
 
-    fn parse_try(&mut self) -> PResult<Stmt> {
+    fn parse_try(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         self.advance();
         let block = self.parse_block_body()?;
@@ -704,7 +704,7 @@ impl Parser<'_> {
     // ── Variables ───────────────────────────────────────────────────────────
 
     /// `var`/`let`/`const` declarations through the `;`.
-    fn parse_var_statement(&mut self, kind: VarKind) -> PResult<Stmt> {
+    fn parse_var_statement(&mut self, kind: VarKind) -> PResult<Stmt<'a>> {
         let start = self.span();
         self.advance();
         let decls = self.parse_declarators(kind, false)?;
@@ -718,7 +718,7 @@ impl Parser<'_> {
 
     /// `using x = r, y = s;` / `await using x = r;` through the `;` (at `using` or
     /// `await`).
-    fn parse_using_statement(&mut self, kind: VarKind) -> PResult<Stmt> {
+    fn parse_using_statement(&mut self, kind: VarKind) -> PResult<Stmt<'a>> {
         let start = self.span();
         if !self.using_allowed {
             return Err(self.error_here(
@@ -740,7 +740,7 @@ impl Parser<'_> {
     }
 
     /// Rejects the `using` declarators that do not bind a plain name (or bind `let`).
-    fn check_using_declarators(decls: &[VarDeclarator]) -> PResult<()> {
+    fn check_using_declarators(decls: &[VarDeclarator<'a>]) -> PResult<()> {
         for decl in decls {
             match &decl.pat {
                 Pattern::Ident(name, span) if &**name == "let" => {
@@ -760,8 +760,8 @@ impl Parser<'_> {
 
     /// `a: T = 1, [b, c] = d, e!: U`. In a `for` head (`in_for_head`) a missing
     /// initializer is checked by the caller.
-    fn parse_declarators(&mut self, kind: VarKind, in_for_head: bool) -> PResult<Vec<VarDeclarator>> {
-        let mut decls = Vec::new();
+    fn parse_declarators(&mut self, kind: VarKind, in_for_head: bool) -> PResult<&'a [VarDeclarator<'a>]> {
+        let mut decls = BumpVec::new_in(self.arena);
         loop {
             let start = self.span();
             let pat = self.parse_binding_target()?;
@@ -794,13 +794,13 @@ impl Parser<'_> {
             }
             decls.push(decl);
             if !self.eat(&TokenKind::Comma) {
-                return Ok(decls);
+                return Ok(decls.into_bump_slice());
             }
         }
     }
 
     /// Rejects a declarator without initializer that needs one.
-    fn check_declarator_init(kind: VarKind, decl: &VarDeclarator) -> PResult<()> {
+    fn check_declarator_init(kind: VarKind, decl: &VarDeclarator<'a>) -> PResult<()> {
         match kind {
             VarKind::Const => {
                 return Err(CompileError::at("`const` declarations must be initialized", decl.span));
@@ -822,7 +822,7 @@ impl Parser<'_> {
     // ── Functions & classes ─────────────────────────────────────────────────
 
     /// `[async] function[*] name(…) { … }`; `None` for an overload signature.
-    fn parse_function_decl(&mut self) -> PResult<Option<Stmt>> {
+    fn parse_function_decl(&mut self) -> PResult<Option<Stmt<'a>>> {
         let start = self.span();
         let is_async = self.eat_ident("async");
         self.expect(&TokenKind::Function)?;
@@ -849,7 +849,7 @@ impl Parser<'_> {
     }
 
     /// `class Name … { … }` (at `class`; `start` may be an earlier `abstract`).
-    fn parse_class_decl(&mut self, start: Span) -> PResult<Stmt> {
+    fn parse_class_decl(&mut self, start: Span) -> PResult<Stmt<'a>> {
         let parts = self.parse_class(start, true)?;
         let Some(name) = parts.name else {
             return Err(CompileError::at("a class declaration needs a name", start));
@@ -863,7 +863,7 @@ impl Parser<'_> {
     }
 
     /// A class expression (at `class`).
-    pub(super) fn parse_class_expr(&mut self) -> PResult<Expr> {
+    pub(super) fn parse_class_expr(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let parts = self.parse_class(start, false)?;
         Ok(Expr::ClassExpr(ClassExpr {
@@ -875,7 +875,7 @@ impl Parser<'_> {
     }
 
     /// `class [Name][<T>] [extends Base[<A>]] [implements I, J] { members }`.
-    fn parse_class(&mut self, start: Span, name_required: bool) -> PResult<ClassParts> {
+    fn parse_class(&mut self, start: Span, name_required: bool) -> PResult<ClassParts<'a>> {
         self.expect(&TokenKind::Class)?;
         let name = if self.is_binding_ident(self.peek()) && !self.at_ident("implements") {
             Some(self.binding_ident()?.0)
@@ -892,7 +892,7 @@ impl Parser<'_> {
             if self.at(&TokenKind::Lt) {
                 self.skip_type_args()?;
             }
-            Some(Box::new(base))
+            Some(node(self.arena, base))
         } else {
             None
         };
@@ -903,13 +903,13 @@ impl Parser<'_> {
         let mut context = self.context();
         context.in_class = true;
         let members = self.with_context(context, |p| {
-            let mut members = Vec::new();
+            let mut members = BumpVec::new_in(p.arena);
             loop {
                 if p.eat(&TokenKind::Semi) {
                     continue;
                 }
                 if p.eat(&TokenKind::RBrace) {
-                    return Ok(members);
+                    return Ok(members.into_bump_slice());
                 }
                 if p.at(&TokenKind::Eof) {
                     return Err(p.error_here("expected `}`, found end of input"));
@@ -936,7 +936,7 @@ impl Parser<'_> {
 
     /// One class member; `None` when erased (index signature, overload, abstract or
     /// `declare` member).
-    fn parse_class_member(&mut self) -> PResult<Option<ClassMember>> {
+    fn parse_class_member(&mut self) -> PResult<Option<ClassMember<'a>>> {
         let start = self.span();
         if self.at(&TokenKind::At) {
             return Err(self.error_here("decorators are not supported"));
@@ -1096,12 +1096,12 @@ impl Parser<'_> {
     // ── Enums & namespaces ──────────────────────────────────────────────────
 
     /// `enum E { A, B = 2, "c" = 3 }` (at `enum`; `start` may be an earlier `const`).
-    fn parse_enum(&mut self, start: Span, is_const: bool) -> PResult<Stmt> {
+    fn parse_enum(&mut self, start: Span, is_const: bool) -> PResult<Stmt<'a>> {
         self.typescript_only("enum declarations")?;
         self.expect(&TokenKind::Enum)?;
         let (name, _) = self.binding_ident()?;
         self.expect(&TokenKind::LBrace)?;
-        let mut members = Vec::new();
+        let mut members = BumpVec::new_in(self.arena);
         while !self.at(&TokenKind::RBrace) {
             let member_start = self.span();
             let member_name = if matches!(self.peek(), TokenKind::Str(_)) {
@@ -1132,14 +1132,14 @@ impl Parser<'_> {
         Ok(Stmt::EnumDecl {
             name,
             is_const,
-            members,
+            members: members.into_bump_slice(),
             span: self.finish(start),
         })
     }
 
     /// `namespace A.B.C { … }` (also `module A { … }`); `None` when the body is
     /// empty once types are erased.
-    fn parse_namespace(&mut self) -> PResult<Option<Stmt>> {
+    fn parse_namespace(&mut self) -> PResult<Option<Stmt<'a>>> {
         self.typescript_only("namespace declarations")?;
         let start = self.span();
         self.advance();
@@ -1160,15 +1160,15 @@ impl Parser<'_> {
                 None => innermost_body.take().unwrap_or_default(),
                 Some(inner) => {
                     let inner_span = inner.span();
-                    vec![Stmt::Export(
+                    self.arena.alloc_slice_copy(&[Stmt::Export(
                         ExportDecl::Named {
-                            decl: Some(Box::new(inner)),
-                            specifiers: Vec::new(),
+                            decl: Some(node(self.arena, inner)),
+                            specifiers: &[],
                             source: None,
                             with_type: None,
                         },
                         inner_span,
-                    )]
+                    )])
                 }
             };
             decl = Some(Stmt::NamespaceDecl {
@@ -1182,7 +1182,7 @@ impl Parser<'_> {
 
     /// `{ … }` of a namespace: its own function-like scope where declarations may be
     /// exported.
-    fn parse_namespace_body(&mut self) -> PResult<Vec<Stmt>> {
+    fn parse_namespace_body(&mut self) -> PResult<&'a [Stmt<'a>]> {
         let context = Context {
             in_async: false,
             in_generator: false,
@@ -1198,7 +1198,7 @@ impl Parser<'_> {
 
     /// `declare …` (at `declare`): parsed for syntax; the ambient statement it declares,
     /// if any, is never emitted itself (see [`Self::parse_namespace_declare`]).
-    fn parse_declare(&mut self) -> PResult<Option<Stmt>> {
+    fn parse_declare(&mut self) -> PResult<Option<Stmt<'a>>> {
         self.typescript_only("`declare` declarations")?;
         self.advance();
         let saved = std::mem::replace(&mut self.ambient, true);
@@ -1217,7 +1217,7 @@ impl Parser<'_> {
     /// `export declare …` (at `declare`) inside a namespace body: the value names it
     /// declares as an [`ExportDecl::Declare`], or `None` for a declaration that binds no
     /// value (a type, an interface, a non-instantiated namespace).
-    fn parse_namespace_declare(&mut self, start: Span) -> PResult<Option<Stmt>> {
+    fn parse_namespace_declare(&mut self, start: Span) -> PResult<Option<Stmt<'a>>> {
         // The name token of a function, class, enum or namespace: an ambient function
         // has no body, so it parses to no statement.
         let mut offset = 1;
@@ -1237,7 +1237,7 @@ impl Parser<'_> {
             offset += 1;
         }
         let name = match self.peek_nth(offset) {
-            TokenKind::Ident(name) if named => Some((Box::from(name.as_ref()), self.nth(offset).span)),
+            TokenKind::Ident(name) if named => Some((*name, self.nth(offset).span)),
             _ => None,
         };
         let names = match self.parse_declare()? {
@@ -1259,7 +1259,7 @@ impl Parser<'_> {
         if names.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Stmt::Export(ExportDecl::Declare(names), self.finish(start))))
+        Ok(Some(Stmt::Export(ExportDecl::Declare(self.arena.alloc_slice_copy(&names)), self.finish(start))))
     }
 
     /// `module "name" { … }` or `module "name";` (at `module`).
@@ -1292,13 +1292,13 @@ impl Parser<'_> {
     /// `with { type: "json" }` / `assert { … }` after a module specifier: the value of its
     /// `type` key, the only attribute Bun's loader reads. Keys are identifier names or
     /// strings, values strings; a repeated key is a syntax error.
-    fn parse_import_attributes(&mut self) -> PResult<Option<Box<str>>> {
+    fn parse_import_attributes(&mut self) -> PResult<Option<&'a str>> {
         let keyword = self.at(&TokenKind::With) || (self.at_ident("assert") && !self.newline_before());
         if !keyword || self.peek_nth(1) != &TokenKind::LBrace {
             return Ok(None);
         }
         self.advance_by(2);
-        let mut seen: Vec<Box<str>> = Vec::new();
+        let mut seen: Vec<&'a str> = Vec::new();
         let mut with_type = None;
         while !self.at(&TokenKind::RBrace) {
             let key_span = self.span();
@@ -1325,7 +1325,7 @@ impl Parser<'_> {
     }
 
     /// An `import` declaration (at `import`).
-    fn parse_import(&mut self) -> PResult<Option<Stmt>> {
+    fn parse_import(&mut self) -> PResult<Option<Stmt<'a>>> {
         let start = self.span();
         self.advance();
         let type_only = self.at_ident("type")
@@ -1346,7 +1346,7 @@ impl Parser<'_> {
         if self.mode != Mode::Module && !self.ambient {
             return Err(CompileError::at("`import` declarations are only valid in modules", start));
         }
-        let mut specifiers = Vec::new();
+        let mut specifiers = BumpVec::new_in(self.arena);
         let mut elided = false;
         if !matches!(self.peek(), TokenKind::Str(_)) {
             let mut needs_clause = true;
@@ -1375,7 +1375,7 @@ impl Parser<'_> {
             return Ok(None);
         }
         Ok(Some(Stmt::Import(ImportDecl {
-            specifiers,
+            specifiers: specifiers.into_bump_slice(),
             source,
             with_type,
             span: self.finish(start),
@@ -1384,7 +1384,7 @@ impl Parser<'_> {
 
     /// `{ a, b as c, type T, "s" as d }`; returns whether a `type` specifier was
     /// dropped.
-    fn parse_import_specifiers(&mut self, specifiers: &mut Vec<ImportSpecifier>) -> PResult<bool> {
+    fn parse_import_specifiers(&mut self, specifiers: &mut BumpVec<'a, ImportSpecifier<'a>>) -> PResult<bool> {
         self.advance();
         let mut elided = false;
         while !self.at(&TokenKind::RBrace) {
@@ -1402,7 +1402,7 @@ impl Parser<'_> {
                     imported_span,
                 ));
             } else {
-                imported.clone()
+                imported
             };
             if is_type {
                 elided = true;
@@ -1419,7 +1419,7 @@ impl Parser<'_> {
 
     /// `import A = N.B;` (a `const` alias) or `import A = require("m");` (a
     /// namespace import), at `A`.
-    fn parse_import_equals(&mut self, start: Span, type_only: bool, exported: bool) -> PResult<Option<Stmt>> {
+    fn parse_import_equals(&mut self, start: Span, type_only: bool, exported: bool) -> PResult<Option<Stmt<'a>>> {
         self.typescript_only("`import … =` declarations")?;
         let (name, name_span) = self.binding_ident()?;
         self.expect(&TokenKind::Eq)?;
@@ -1441,7 +1441,7 @@ impl Parser<'_> {
                 return Ok(None);
             }
             return Ok(Some(Stmt::Import(ImportDecl {
-                specifiers: vec![ImportSpecifier::Namespace(name)],
+                specifiers: self.arena.alloc_slice_copy(&[ImportSpecifier::Namespace(name)]),
                 source,
                 with_type: None,
                 span: self.finish(start),
@@ -1454,7 +1454,7 @@ impl Parser<'_> {
         while self.eat(&TokenKind::Dot) {
             let (prop, _) = self.identifier_name()?;
             value = Expr::Member {
-                object: Box::new(value),
+                object: node(self.arena, value),
                 prop: MemberProp::Ident(prop),
                 optional: false,
                 span: self.finish(value_start),
@@ -1471,18 +1471,18 @@ impl Parser<'_> {
         }
         Ok(Some(Stmt::VarDecl {
             kind: VarKind::Const,
-            decls: vec![VarDeclarator {
+            decls: self.arena.alloc_slice_copy(&[VarDeclarator {
                 pat: Pattern::Ident(name, name_span),
                 init: Some(value),
                 type_hint: TypeHint::Unknown,
                 span: decl_span,
-            }],
+            }]),
             span,
         }))
     }
 
     /// An `export` declaration (at `export`).
-    fn parse_export(&mut self) -> PResult<Option<Stmt>> {
+    fn parse_export(&mut self) -> PResult<Option<Stmt<'a>>> {
         let start = self.span();
         self.advance();
         if !self.in_namespace && self.mode != Mode::Module && !self.ambient {
@@ -1544,7 +1544,7 @@ impl Parser<'_> {
             let expr = self.with_in(true, Self::parse_assignment)?;
             self.expect_semi()?;
             return Ok(Some(Stmt::Export(
-                ExportDecl::DefaultExpr(Box::new(expr)),
+                ExportDecl::DefaultExpr(node(self.arena, expr)),
                 self.finish(start),
             )));
         }
@@ -1585,11 +1585,11 @@ impl Parser<'_> {
     }
 
     /// `export <decl>` as a [`Stmt::Export`].
-    fn wrap_export(&self, decl: Stmt, start: Span) -> Stmt {
+    fn wrap_export(&self, decl: Stmt<'a>, start: Span) -> Stmt<'a> {
         Stmt::Export(
             ExportDecl::Named {
-                decl: Some(Box::new(decl)),
-                specifiers: Vec::new(),
+                decl: Some(node(self.arena, decl)),
+                specifiers: &[],
                 source: None,
                 with_type: None,
             },
@@ -1598,7 +1598,7 @@ impl Parser<'_> {
     }
 
     /// `export * from "m";` / `export * as ns from "m";` (at `*`).
-    fn parse_export_star(&mut self, start: Span) -> PResult<Stmt> {
+    fn parse_export_star(&mut self, start: Span) -> PResult<Stmt<'a>> {
         self.expect(&TokenKind::Star)?;
         let alias = if self.eat_ident("as") {
             Some(self.module_export_name()?.0)
@@ -1614,9 +1614,9 @@ impl Parser<'_> {
 
     /// `export { a, b as c } [from "m"];` (at `{`); `None` when nothing remains
     /// once `type` specifiers are dropped.
-    fn parse_export_clause(&mut self, start: Span, type_only: bool) -> PResult<Option<Stmt>> {
+    fn parse_export_clause(&mut self, start: Span, type_only: bool) -> PResult<Option<Stmt<'a>>> {
         self.expect(&TokenKind::LBrace)?;
-        let mut specifiers = Vec::new();
+        let mut specifiers = BumpVec::new_in(self.arena);
         let mut local_refs = Vec::new();
         let mut string_local = None;
         while !self.at(&TokenKind::RBrace) {
@@ -1631,7 +1631,7 @@ impl Parser<'_> {
             let exported = if self.eat_ident("as") {
                 self.module_export_name()?.0
             } else {
-                local.clone()
+                local
             };
             if !is_type {
                 if is_string {
@@ -1673,7 +1673,7 @@ impl Parser<'_> {
         Ok(Some(Stmt::Export(
             ExportDecl::Named {
                 decl: None,
-                specifiers,
+                specifiers: specifiers.into_bump_slice(),
                 source,
                 with_type,
             },
@@ -1682,7 +1682,7 @@ impl Parser<'_> {
     }
 
     /// `export default …` (at `default`).
-    fn parse_export_default(&mut self, start: Span) -> PResult<Option<Stmt>> {
+    fn parse_export_default(&mut self, start: Span) -> PResult<Option<Stmt<'a>>> {
         if self.mode != Mode::Module && !self.ambient {
             return Err(self.error_here("`export default` is only valid in modules"));
         }
@@ -1740,7 +1740,7 @@ impl Parser<'_> {
         let expr = self.with_in(true, Self::parse_assignment)?;
         self.expect_semi()?;
         Ok(Some(Stmt::Export(
-            ExportDecl::DefaultExpr(Box::new(expr)),
+            ExportDecl::DefaultExpr(node(self.arena, expr)),
             self.finish(start),
         )))
     }

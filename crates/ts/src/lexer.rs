@@ -16,15 +16,15 @@
 //! `@jsx`, `@jsxFrag`, `@jsxRuntime` and `@jsxImportSource` pragmas of every comment are
 //! collected on the way ([`JsxPragmas`]).
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::IntErrorKind;
 
-use frontend::ast::PyString;
+use bumpalo::Bump;
+use bumpalo::collections::{String as BumpString, Vec as BumpVec};
 
 use crate::CompileError;
 use crate::jsx_entities;
-use crate::token::{Span, TemplateChunk, Token, TokenKind};
+use crate::token::{Literal, Span, TemplateChunk, Token, TokenKind};
 
 /// Bun's error for input ending inside a JSX element.
 const UNEXPECTED_END: &str = "Unexpected end of file";
@@ -36,7 +36,7 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 ///
 /// A leading byte order mark and a `#!` hashbang line are skipped. Spans are byte
 /// offsets into `source` with 1-based lines and `char` columns.
-pub fn lex(source: &str) -> Result<Vec<Token<'_>>, CompileError> {
+pub fn lex<'a>(source: &'a str, arena: &'a Bump) -> Result<Vec<Token<'a>>, CompileError> {
     if u32::try_from(source.len()).is_err() {
         return Err(CompileError {
             message: "source file is too large".into(),
@@ -44,7 +44,7 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, CompileError> {
             column: 1,
         });
     }
-    let mut lexer = Lexer::new(source, None);
+    let mut lexer = Lexer::new(source, arena, None);
     lexer.run()?;
     Ok(lexer.tokens)
 }
@@ -138,7 +138,7 @@ fn pragma_arg(text: &str, multi_line: bool) -> Option<&str> {
 /// that is the first failed element; in `TypeScript`, where a type parameter list in a
 /// type also fails (running into the end of the file), the first one that failed for
 /// another reason, else the last one.
-pub fn lex_jsx(source: &str, typescript: bool) -> Result<Lexed<'_>, CompileError> {
+pub fn lex_jsx<'a>(source: &'a str, typescript: bool, arena: &'a Bump) -> Result<Lexed<'a>, CompileError> {
     if u32::try_from(source.len()).is_err() {
         return Err(CompileError {
             message: "source file is too large".into(),
@@ -146,7 +146,7 @@ pub fn lex_jsx(source: &str, typescript: bool) -> Result<Lexed<'_>, CompileError
             column: 1,
         });
     }
-    let mut lexer = Lexer::new(source, Some(typescript));
+    let mut lexer = Lexer::new(source, arena, Some(typescript));
     match lexer.run() {
         Ok(()) => Ok(Lexed {
             tokens: lexer.tokens,
@@ -196,6 +196,7 @@ struct Saved {
 /// The scanner state.
 struct Lexer<'a> {
     src: &'a str,
+    arena: &'a Bump,
     pos: usize,
     line: u32,
     col: u32,
@@ -243,27 +244,35 @@ fn is_id_part(c: char) -> bool {
 }
 
 /// Builds a string value from code points, pairing escaped surrogates.
-#[derive(Default)]
-struct StrBuilder {
-    out: PyString,
+struct StrBuilder<'a> {
+    out: BumpVec<'a, u8>,
     /// A high surrogate waiting to see whether a low surrogate follows.
     high: Option<u32>,
 }
 
-impl StrBuilder {
+impl<'a> StrBuilder<'a> {
+    fn new(arena: &'a Bump) -> Self {
+        Self { out: BumpVec::new_in(arena), high: None }
+    }
+
+    fn with_prefix(arena: &'a Bump, prefix: &str) -> Self {
+        let mut out = BumpVec::with_capacity_in(prefix.len(), arena);
+        out.extend_from_slice(prefix.as_bytes());
+        Self { out, high: None }
+    }
+
     fn push_code_point(&mut self, cp: u32) {
         if let Some(high) = self.high.take() {
             if (0xdc00..=0xdfff).contains(&cp) {
-                self.out
-                    .push_code_point(0x1_0000 + ((high - 0xd800) << 10) + (cp - 0xdc00));
+                self.push_encoded(0x1_0000 + ((high - 0xd800) << 10) + (cp - 0xdc00));
                 return;
             }
-            self.out.push_code_point(high);
+            self.push_encoded(high);
         }
         if (0xd800..=0xdbff).contains(&cp) {
             self.high = Some(cp);
         } else {
-            self.out.push_code_point(cp);
+            self.push_encoded(cp);
         }
     }
 
@@ -271,11 +280,24 @@ impl StrBuilder {
         self.push_code_point(u32::from(c));
     }
 
-    fn finish(mut self) -> PyString {
-        if let Some(high) = self.high.take() {
-            self.out.push_code_point(high);
+    fn push_encoded(&mut self, cp: u32) {
+        if let Some(c) = char::from_u32(cp) {
+            self.out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            debug_assert!((0xd800..=0xdfff).contains(&cp));
+            self.out.extend_from_slice(&[
+                0xe0 | (cp >> 12) as u8,
+                0x80 | ((cp >> 6) as u8 & 63),
+                0x80 | (cp as u8 & 63),
+            ]);
         }
-        self.out
+    }
+
+    fn finish(mut self) -> Literal<'a> {
+        if let Some(high) = self.high.take() {
+            self.push_encoded(high);
+        }
+        Literal::decoded(self.out.into_bump_slice())
     }
 }
 
@@ -307,6 +329,13 @@ fn power_of_two_radix_value(digits: &[u8], radix: u32) -> f64 {
     (mantissa | u64::from(sticky)) as f64 * f64::from_bits((u64::from(extra_bits) + 1023) << 52)
 }
 
+/// Normalizes separated decimal digits without allocating a heap scratch string.
+fn without_separators<'a>(number: &str, arena: &'a Bump) -> &'a str {
+    let mut out = BumpString::with_capacity_in(number.len(), arena);
+    out.extend(number.bytes().filter(|&byte| byte != b'_').map(char::from));
+    out.into_bump_str()
+}
+
 /// The token kind of a numeric literal's value.
 fn number_kind(value: f64) -> TokenKind<'static> {
     if value.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&value) {
@@ -317,12 +346,18 @@ fn number_kind(value: f64) -> TokenKind<'static> {
 }
 
 /// Replaces `\r\n` and `\r` with `\n`, as template raw strings require.
-fn normalize_newlines(text: &str) -> Box<str> {
-    if text.contains('\r') {
-        text.replace("\r\n", "\n").replace('\r', "\n").into_boxed_str()
-    } else {
-        text.into()
+fn normalize_newlines<'a>(mut text: &'a str, arena: &'a Bump) -> &'a str {
+    let Some(first) = text.find('\r') else { return text };
+    let mut out = BumpString::with_capacity_in(text.len(), arena);
+    out.push_str(&text[..first]);
+    text = &text[first..];
+    while let Some((prefix, suffix)) = text.split_once('\r') {
+        out.push_str(prefix);
+        out.push('\n');
+        text = suffix.strip_prefix('\n').unwrap_or(suffix);
     }
+    out.push_str(text);
+    out.into_bump_str()
 }
 
 /// Bun's `is_whitespace`: `ECMAScript` `WhiteSpace` (tab, vertical tab, form feed, space,
@@ -388,8 +423,8 @@ fn identifier_at(src: &str, at: usize) -> Option<&str> {
 /// does: each line break and the white space around it collapse to one space, and lines
 /// of only white space vanish; the first line keeps its leading white space and the last
 /// line its trailing white space.
-fn decode_jsx_text(text: &str) -> Result<PyString, String> {
-    let mut out = StrBuilder::default();
+fn decode_jsx_text<'a>(text: &str, arena: &'a Bump) -> Result<Literal<'a>, String> {
+    let mut out = StrBuilder::new(arena);
     let mut written = false;
     let mut first_non_whitespace = Some(0);
     let mut after_last_non_whitespace = None;
@@ -466,9 +501,10 @@ fn entity_value(entity: &str) -> Result<Option<u32>, String> {
 
 impl<'a> Lexer<'a> {
     /// A lexer for `src`; `jsx` is `Some(typescript)` in a JSX file.
-    fn new(src: &'a str, jsx: Option<bool>) -> Self {
+    fn new(src: &'a str, arena: &'a Bump, jsx: Option<bool>) -> Self {
         Self {
             src,
+            arena,
             pos: 0,
             line: 1,
             col: 1,
@@ -831,7 +867,7 @@ impl<'a> Lexer<'a> {
 
     /// Scans an `IdentifierName` (with `\u` escapes decoded); returns it and whether
     /// it contained an escape.
-    fn scan_identifier_name(&mut self, start: Mark) -> Result<(Cow<'a, str>, bool), CompileError> {
+    fn scan_identifier_name(&mut self, start: Mark) -> Result<(&'a str, bool), CompileError> {
         let src = self.src;
         let begin = self.pos;
         if matches!(self.byte_at(0), b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_') {
@@ -841,14 +877,14 @@ impl<'a> Lexer<'a> {
             }
             self.col += (self.pos - begin) as u32;
             if self.byte_at(0).is_ascii() && self.byte_at(0) != b'\\' {
-                return Ok((Cow::Borrowed(&src[begin..self.pos]), false));
+                return Ok((&src[begin..self.pos], false));
             }
         }
-        let mut decoded: Option<String> = None;
+        let mut decoded: Option<BumpString<'a>> = None;
         let mut first = self.pos == begin;
         while let Some(c) = self.peek() {
             if c == '\\' {
-                let text = decoded.get_or_insert_with(|| src[begin..self.pos].to_owned());
+                let text = decoded.get_or_insert_with(|| BumpString::from_str_in(&src[begin..self.pos], self.arena));
                 let escape = self.mark();
                 self.bump();
                 if self.peek() != Some('u') {
@@ -878,8 +914,8 @@ impl<'a> Lexer<'a> {
             return Err(self.error("expected identifier", start));
         }
         Ok(match decoded {
-            Some(text) => (Cow::Owned(text), true),
-            None => (Cow::Borrowed(&src[begin..self.pos]), false),
+            Some(text) => (text.into_bump_str(), true),
+            None => (&src[begin..self.pos], false),
         })
     }
 
@@ -933,16 +969,10 @@ impl<'a> Lexer<'a> {
             }
             self.bump();
             self.check_after_number(start)?;
-            return Ok(TokenKind::BigInt(if separated { text.replace('_', "").into_boxed_str() } else { text.into() }));
+            return Ok(TokenKind::BigInt(if separated { without_separators(text, self.arena) } else { text }));
         }
         self.check_after_number(start)?;
-        let normalized;
-        let text = if separated {
-            normalized = text.replace('_', "");
-            &normalized
-        } else {
-            text
-        };
+        let text = if separated { without_separators(text, self.arena) } else { text };
         let value: f64 = text.parse().map_err(|_| self.error("invalid numeric literal", start))?;
         Ok(number_kind(value))
     }
@@ -1003,13 +1033,13 @@ impl<'a> Lexer<'a> {
             self.bump();
             self.check_after_number(start)?;
             if !separated && prefix.is_ascii_lowercase() {
-                return Ok(TokenKind::BigInt(text.into()));
+                return Ok(TokenKind::BigInt(text));
             }
-            let mut text = String::with_capacity(digits.len() + 2);
+            let mut text = BumpString::with_capacity_in(digits.len() + 2, self.arena);
             text.push('0');
             text.push(char::from(prefix.to_ascii_lowercase()));
             text.extend(digits.bytes().filter(|&byte| byte != b'_').map(char::from));
-            return Ok(TokenKind::BigInt(text.into_boxed_str()));
+            return Ok(TokenKind::BigInt(text.into_bump_str()));
         }
         self.check_after_number(start)?;
         Ok(number_kind(power_of_two_radix_value(digits.as_bytes(), radix)))
@@ -1030,26 +1060,31 @@ impl<'a> Lexer<'a> {
 
     fn scan_string(&mut self, quote: char, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         self.bump();
-        let mut value = StrBuilder::default();
+        let begin = self.pos;
+        let mut value = None;
         loop {
             match self.peek() {
                 None | Some('\n' | '\r') => {
                     return Err(self.error("unterminated string literal", start));
                 }
                 Some(c) if c == quote => {
+                    let raw = &self.src[begin..self.pos];
                     self.bump();
-                    return Ok(TokenKind::Str(value.finish()));
+                    return Ok(TokenKind::Str(value.map_or_else(|| Literal::text(raw), StrBuilder::finish)));
                 }
                 Some('\\') => {
                     let escape = self.mark();
+                    let out = value.get_or_insert_with(|| StrBuilder::with_prefix(self.arena, &self.src[begin..self.pos]));
                     self.bump();
-                    if let Err(message) = self.scan_escape(&mut value) {
+                    if let Err(message) = self.scan_escape(out) {
                         return Err(self.error(message, escape));
                     }
                 }
                 Some(c) => {
                     self.bump();
-                    value.push_char(c);
+                    if let Some(out) = &mut value {
+                        out.push_char(c);
+                    }
                 }
             }
         }
@@ -1060,7 +1095,7 @@ impl<'a> Lexer<'a> {
     fn scan_template(&mut self, start: Mark, first: bool) -> Result<TokenKind<'a>, CompileError> {
         self.bump();
         let raw_start = self.pos;
-        let mut cooked = StrBuilder::default();
+        let mut cooked = None;
         let mut valid = true;
         loop {
             match self.peek() {
@@ -1085,30 +1120,35 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 Some('\\') => {
+                    let out = cooked.get_or_insert_with(|| StrBuilder::with_prefix(self.arena, &self.src[raw_start..self.pos]));
                     self.bump();
-                    if self.scan_escape(&mut cooked).is_err() {
+                    if self.scan_escape(out).is_err() {
                         valid = false;
                     }
                 }
                 Some('\r') => {
+                    let out = cooked.get_or_insert_with(|| StrBuilder::with_prefix(self.arena, &self.src[raw_start..self.pos]));
                     self.bump();
                     if self.byte_at(0) == b'\n' {
                         self.bump();
                     }
-                    cooked.push_char('\n');
+                    out.push_char('\n');
                 }
                 Some(c) => {
                     self.bump();
-                    cooked.push_char(c);
+                    if let Some(out) = &mut cooked {
+                        out.push_char(c);
+                    }
                 }
             }
         }
     }
 
-    fn template_chunk(&self, raw_start: usize, cooked: StrBuilder, valid: bool) -> TemplateChunk {
+    fn template_chunk(&self, raw_start: usize, cooked: Option<StrBuilder<'a>>, valid: bool) -> TemplateChunk<'a> {
+        let raw = normalize_newlines(&self.src[raw_start..self.pos], self.arena);
         TemplateChunk {
-            cooked: valid.then(|| cooked.finish()),
-            raw: normalize_newlines(&self.src[raw_start..self.pos]),
+            cooked: valid.then(|| cooked.map_or_else(|| Literal::text(raw), StrBuilder::finish)),
+            raw,
         }
     }
 
@@ -1385,7 +1425,7 @@ impl<'a> Lexer<'a> {
             }
             self.skip_jsx_name_part();
         }
-        let name = Cow::Borrowed(&self.src[start.pos..self.pos]);
+        let name = &self.src[start.pos..self.pos];
         self.push(TokenKind::JsxName(name), start);
         Ok(())
     }
@@ -1474,11 +1514,11 @@ impl<'a> Lexer<'a> {
         let src = self.src;
         let text = &src[start.pos..self.pos];
         let value = if needs_fixing {
-            decode_jsx_text(text).map_err(|message| self.error(message, start))?
+            decode_jsx_text(text, self.arena).map_err(|message| self.error(message, start))?
         } else {
-            PyString::from_utf8(text.to_owned())
+            Literal::text(text)
         };
-        if !value.as_py_str().is_empty() {
+        if !value.is_empty() {
             self.push(TokenKind::JsxText(value), start);
         }
         Ok(())
@@ -1512,9 +1552,9 @@ impl<'a> Lexer<'a> {
         let text = &src[text_start..self.pos];
         self.bump();
         let value = if needs_decode {
-            decode_jsx_text(text).map_err(|message| self.error(message, start))?
+            decode_jsx_text(text, self.arena).map_err(|message| self.error(message, start))?
         } else {
-            PyString::from_utf8(text.to_owned())
+            Literal::text(text)
         };
         self.push(TokenKind::Str(value), start);
         Ok(())
@@ -1570,7 +1610,7 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        let pattern: Box<str> = self.src[pattern_start..self.pos].into();
+        let pattern = &self.src[pattern_start..self.pos];
         self.bump();
         let flags_start = self.pos;
         while self.peek().is_some_and(is_id_part) {
@@ -1579,7 +1619,7 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some('\\') {
             return Err(self.error("escape sequences are not allowed in regular expression flags", start));
         }
-        let flags: Box<str> = self.src[flags_start..self.pos].into();
+        let flags = &self.src[flags_start..self.pos];
         Ok(TokenKind::Regex { pattern, flags })
     }
 }
@@ -1589,25 +1629,23 @@ mod tests {
     use super::*;
     use TokenKind::*;
 
-    fn kinds(source: &str) -> Vec<TokenKind> {
-        lex(source)
+    fn kinds<'a>(source: &'a str, arena: &'a Bump) -> Vec<TokenKind<'a>> {
+        lex(source, arena)
             .unwrap_or_else(|err| panic!("lex {source:?}: {err}"))
             .into_iter()
             .map(|token| token.kind)
             .collect()
     }
 
-    fn py(text: &str) -> PyString {
-        let mut value = PyString::new();
-        value.push_str(text);
-        value
+    fn py(text: &str) -> Literal<'_> {
+        Literal::text(text)
     }
 
-    fn ident(name: &str) -> TokenKind {
+    fn ident(name: &str) -> TokenKind<'_> {
         Ident(name.into())
     }
 
-    fn chunk(cooked: &str, raw: &str) -> TemplateChunk {
+    fn chunk<'a>(cooked: &'a str, raw: &'a str) -> TemplateChunk<'a> {
         TemplateChunk {
             cooked: Some(py(cooked)),
             raw: raw.into(),
@@ -1615,11 +1653,13 @@ mod tests {
     }
 
     fn lex_err(source: &str) -> CompileError {
-        lex(source).expect_err(source)
+        lex(source, &Bump::new()).expect_err(source)
     }
 
     #[test]
     fn integers_in_every_spelling() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
         assert_eq!(
             kinds("42 0x2a 0X2A 0b101 0o17 1_000 1.0 1e3 0 0.0"),
             vec![
@@ -1641,6 +1681,8 @@ mod tests {
 
     #[test]
     fn floats() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
         assert_eq!(
             kinds("1.5 .5 9007199254740992 1e400 2.5e-3 0x20000000000001"),
             vec![
@@ -1660,6 +1702,9 @@ mod tests {
 
     #[test]
     fn bigints() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        let lex = |source| lex(source, &arena);
         assert_eq!(
             kinds("123n 0xFF_FFn 0n 0b1n"),
             vec![
@@ -1675,6 +1720,9 @@ mod tests {
 
     #[test]
     fn bad_numbers() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        let lex = |source| lex(source, &arena);
         for source in ["017", "08", "1__0", "1_", "0_1", "3in x", "0x", "1e", "0x_1"] {
             assert!(lex(source).is_err(), "{source}");
         }
@@ -1684,6 +1732,8 @@ mod tests {
 
     #[test]
     fn string_escapes() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
         assert_eq!(
             kinds(r#"'a\n\t\'b' "\x41\u0042\u{43}\0" "line\
 cont""#),
@@ -1699,18 +1749,33 @@ cont""#),
     }
 
     #[test]
+    fn identifiers_and_unescaped_literals_borrow_the_source() {
+        let arena = Bump::new();
+        let source = String::from("alpha 'beta' `gamma` \\u0064elta");
+        let tokens = lex(&source, &arena).unwrap();
+        let [Token { kind: Ident(alpha), .. }, Token { kind: Str(beta), .. },
+            Token { kind: TemplateNoSub(gamma), .. }, Token { kind: Ident(delta), .. }, ..] = &tokens[..] else {
+            panic!("unexpected tokens: {tokens:?}");
+        };
+        assert_eq!(alpha.as_ptr(), source.as_ptr());
+        assert_eq!(beta.as_str().unwrap().as_ptr(), source[7..].as_ptr());
+        assert_eq!(gamma.raw.as_ptr(), source[14..].as_ptr());
+        assert_eq!(gamma.cooked.and_then(Literal::as_str), Some("gamma"));
+        assert_eq!(*delta, "delta");
+    }
+
+    #[test]
     fn lone_surrogates_survive() {
-        let mut expected = PyString::new();
-        expected.push_code_point(0xd800);
-        expected.push_str("x");
-        assert_eq!(kinds(r#""\uD800x""#), vec![Str(expected), Eof]);
-        let mut low = PyString::new();
-        low.push_code_point(0xdc00);
-        assert_eq!(kinds(r#""\uDC00""#), vec![Str(low), Eof]);
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        assert_eq!(kinds(r#""\uD800x""#), vec![Str(Literal::decoded(b"\xed\xa0\x80x")), Eof]);
+        assert_eq!(kinds(r#""\uDC00""#), vec![Str(Literal::decoded(b"\xed\xb0\x80")), Eof]);
     }
 
     #[test]
     fn bad_strings() {
+        let arena = Bump::new();
+        let lex = |source| lex(source, &arena);
         for source in ["'abc", "'a\nb'", r"'\01'", r"'\8'", r"'\x4'", r"'\u{110000}'", r"'\u12'"] {
             assert!(lex(source).is_err(), "{source:?}");
         }
@@ -1718,6 +1783,8 @@ cont""#),
 
     #[test]
     fn templates_nest() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
         assert_eq!(
             kinds("`a${`b${c}`}d`"),
             vec![
@@ -1750,6 +1817,9 @@ cont""#),
 
     #[test]
     fn template_raw_and_cooked() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        let lex = |source| lex(source, &arena);
         assert_eq!(
             kinds("`a\\n\r\nb`"),
             vec![TemplateNoSub(chunk("a\n\nb", "a\\n\nb")), Eof]
@@ -1769,6 +1839,9 @@ cont""#),
 
     #[test]
     fn regex_versus_division() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        let lex = |source| lex(source, &arena);
         assert_eq!(
             kinds("a / b / c"),
             vec![ident("a"), Slash, ident("b"), Slash, ident("c"), Eof]
@@ -1806,6 +1879,8 @@ cont""#),
 
     #[test]
     fn newlines_drive_asi() {
+        let arena = Bump::new();
+        let lex = |source| lex(source, &arena);
         let tokens = lex("a\nb /* x\n */ c // d\n e /* f */ g").unwrap();
         let flags: Vec<bool> = tokens.iter().map(|token| token.has_newline_before).collect();
         assert_eq!(flags, vec![false, true, true, true, false, false]);
@@ -1814,6 +1889,9 @@ cont""#),
 
     #[test]
     fn greater_than_is_always_split() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        let lex = |source| lex(source, &arena);
         assert_eq!(
             kinds("Array<Array<number>>"),
             vec![
@@ -1841,6 +1919,8 @@ cont""#),
 
     #[test]
     fn punctuators() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
         assert_eq!(
             kinds("?. ?? ??= &&= ||= === !== **= <<= ... => ++ -- a?.5:b"),
             vec![
@@ -1869,6 +1949,9 @@ cont""#),
 
     #[test]
     fn identifiers_and_keywords() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        let lex = |source| lex(source, &arena);
         assert_eq!(
             kinds("let $x _y café \\u0061b #priv class of"),
             vec![
@@ -1889,6 +1972,8 @@ cont""#),
 
     #[test]
     fn bom_hashbang_and_positions() {
+        let arena = Bump::new();
+        let lex = |source| lex(source, &arena);
         let tokens = lex("\u{feff}#!/usr/bin/env node\nlet\n  x").unwrap();
         assert_eq!(tokens[0].kind, ident("let"));
         assert_eq!((tokens[0].span.line, tokens[0].span.col), (2, 1));
@@ -1900,13 +1985,16 @@ cont""#),
 
     #[test]
     fn html_comments_rejected() {
+        let arena = Bump::new();
+        let kinds = |source| kinds(source, &arena);
+        let lex = |source| lex(source, &arena);
         assert!(lex("a <!-- b").is_err());
         assert!(lex("a\n--> b").is_err());
         assert_eq!(kinds("x-->y"), vec![ident("x"), MinusMinus, Gt, ident("y"), Eof]);
     }
 
-    fn jsx_kinds(source: &str, typescript: bool) -> Vec<TokenKind> {
-        lex_jsx(source, typescript)
+    fn jsx_kinds<'a>(source: &'a str, typescript: bool, arena: &'a Bump) -> Vec<TokenKind<'a>> {
+        lex_jsx(source, typescript, arena)
             .unwrap_or_else(|err| panic!("lex {source:?}: {err}"))
             .tokens
             .into_iter()
@@ -1914,20 +2002,23 @@ cont""#),
             .collect()
     }
 
-    fn text(value: &str) -> TokenKind {
-        JsxText(PyString::from_utf8(value.to_owned()))
+    fn text(value: &str) -> TokenKind<'_> {
+        JsxText(Literal::text(value))
     }
 
-    fn string(value: &str) -> TokenKind {
-        Str(PyString::from_utf8(value.to_owned()))
+    fn string(value: &str) -> TokenKind<'_> {
+        Str(Literal::text(value))
     }
 
-    fn name(value: &str) -> TokenKind {
+    fn name(value: &str) -> TokenKind<'_> {
         JsxName(value.into())
     }
 
     #[test]
     fn jsx_elements() {
+        let arena = Bump::new();
+        let jsx_kinds = |source, typescript| jsx_kinds(source, typescript, &arena);
+        let lex_jsx = |source, typescript| lex_jsx(source, typescript, &arena);
         assert_eq!(
             jsx_kinds("x = <a-b c:d=\"q\" {...e}>it's {y}<br />\n </a-b> / 2", false),
             vec![
@@ -1973,14 +2064,14 @@ cont""#),
                 name("d"),
                 Eq,
                 LBrace,
-                TemplateHead(TemplateChunk { cooked: Some(PyString::new()), raw: "".into() }),
+                TemplateHead(TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
                 Int(1),
-                TemplateTail(TemplateChunk { cooked: Some(PyString::new()), raw: "".into() }),
+                TemplateTail(TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
                 RBrace,
                 Gt,
                 LBrace,
                 TemplateNoSub(TemplateChunk {
-                    cooked: Some(PyString::from_utf8("}".to_owned())),
+                    cooked: Some(Literal::text("}")),
                     raw: "}".into()
                 }),
                 RBrace,
@@ -2007,7 +2098,10 @@ cont""#),
 
     #[test]
     fn jsx_pragmas() {
-        let pragmas = |source: &str| lex_jsx(source, false).unwrap().pragmas;
+        let arena = Bump::new();
+        let lex = |source| lex(source, &arena);
+        let lex_jsx = |source, typescript| lex_jsx(source, typescript, &arena);
+        let pragmas = |source: &str| super::lex_jsx(source, false, &arena).unwrap().pragmas;
         assert_eq!(
             pragmas("/** @jsx h.c @jsxFrag F */\n// #jsxImportSource preact\n/* @jsxRuntime classic*/"),
             JsxPragmas {

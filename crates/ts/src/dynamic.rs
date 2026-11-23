@@ -17,6 +17,7 @@
 
 use std::rc::Rc;
 
+use bumpalo::collections::Vec as BumpVec;
 use compiler::CodeUnit;
 
 use crate::ast::{
@@ -24,6 +25,7 @@ use crate::ast::{
 };
 use crate::scope::{self, Outer};
 use crate::{CompileError, Dialect, Mode, codegen, parser};
+use parser::ParseArena;
 
 /// The file name of dynamically compiled code.
 pub const FILENAME: &str = "<eval>";
@@ -58,12 +60,13 @@ pub struct EvalCode {
 /// # Errors
 /// A syntax error in `source` (including `TypeScript` syntax), or a malformed environment.
 pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileError> {
-    let program = parser::parse(source, Mode::Script, Dialect::JavaScript)?;
+    let arena = ParseArena::new();
+    let program = parser::parse(source, &arena, Mode::Script, Dialect::JavaScript)?;
     let (environment, global) = match scope {
         Scope::Direct(environment) => (environment, false),
         Scope::Global => (GLOBAL_ENVIRONMENT, !has_use_strict(&program, source)),
     };
-    compile_program(program, source, environment, global)
+    compile_program(program, source, &arena, environment, global)
 }
 
 /// Compiles the function `CreateDynamicFunction` makes from the parameter text `params`
@@ -78,15 +81,19 @@ pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileE
 /// A syntax error in either part or in the whole function.
 pub fn compile_function(params: &str, body: &str) -> Result<EvalCode, CompileError> {
     let wrap = |params: &str, body: &str| format!("(function anonymous({params}\n) {{\n{body}\n}})");
-    function_expression(&wrap(params, ""))?;
-    function_expression(&wrap("", body))?;
+    let mut arena = ParseArena::new();
+    function_expression(&wrap(params, ""), &arena)?;
+    function_expression(&wrap("", body), &arena)?;
+    arena.reset();
     let source = wrap(params, body);
-    let mut program = function_expression(&source)?;
-    if let Some(Stmt::Expr(Expr::FuncExpr(func), _)) = program.body.first_mut() {
+    let mut program = function_expression(&source, &arena)?;
+    if let [Stmt::Expr(Expr::FuncExpr(func), span)] = program.body {
         // `anonymous` is the function's name, not a binding its body sees.
+        let mut func = *func;
         func.name = None;
+        program.body = arena.alloc_slice_copy(&[Stmt::Expr(Expr::FuncExpr(func), *span)]);
     }
-    let mut code = compile_program(program, &source, GLOBAL_ENVIRONMENT, false)?;
+    let mut code = compile_program(program, &source, &arena, GLOBAL_ENVIRONMENT, false)?;
     if let Some(function) = code.unit.children.first_mut() {
         function.name = "anonymous".into();
         function.qualname = "anonymous".into();
@@ -95,10 +102,10 @@ pub fn compile_function(params: &str, body: &str) -> Result<EvalCode, CompileErr
 }
 
 /// Parses `source`, which must be exactly one parenthesized function expression.
-fn function_expression(source: &str) -> Result<Program, CompileError> {
-    let program = parser::parse(source, Mode::Script, Dialect::JavaScript)?;
+fn function_expression<'a>(source: &'a str, arena: &'a ParseArena) -> Result<Program<'a>, CompileError> {
+    let program = parser::parse(source, arena, Mode::Script, Dialect::JavaScript)?;
     let end = source.len() as u32 - 1;
-    match program.body.as_slice() {
+    match program.body {
         [Stmt::Expr(Expr::FuncExpr(func), _)] if func.span.start == 1 && func.span.end == end => {
             Ok(program)
         }
@@ -112,7 +119,7 @@ fn function_expression(source: &str) -> Result<Program, CompileError> {
 
 /// Whether the directive prologue of `program` holds an exact `"use strict"` directive.
 fn has_use_strict(program: &Program, source: &str) -> bool {
-    for stmt in &program.body {
+    for stmt in program.body {
         let Stmt::Expr(Expr::Str(_, span), _) = stmt else {
             return false;
         };
@@ -124,9 +131,10 @@ fn has_use_strict(program: &Program, source: &str) -> bool {
     false
 }
 
-fn compile_program(
-    mut program: Program,
+fn compile_program<'a>(
+    mut program: Program<'a>,
     source: &str,
+    arena: &'a ParseArena,
     environment: &str,
     global_vars: bool,
 ) -> Result<EvalCode, CompileError> {
@@ -137,11 +145,12 @@ fn compile_program(
     })?;
     let mut completion = Completion {
         next: source.len() as u32 + 1,
+        arena,
     };
-    program.body = completion.body(std::mem::take(&mut program.body));
+    program.body = completion.body(program.body);
     let analysis = scope::analyze_eval(&program, &outer, global_vars)?;
     let unit = codegen::dynamic::compile_eval_unit(
-        &program.body,
+        program.body,
         &analysis.table,
         analysis.body,
         analysis.home,
@@ -165,11 +174,12 @@ const COMPLETION: &str = ".completion";
 /// so an empty result leaves `undefined` and a value its body produces replaces it. A
 /// `finally` block's normal completion is discarded, so it is left alone. Synthesized
 /// nodes get spans past the end of the source, unique among the tree's keys.
-struct Completion {
+struct Completion<'a> {
     next: u32,
+    arena: &'a ParseArena,
 }
 
-impl Completion {
+impl<'a> Completion<'a> {
     fn span(&mut self, at: Span) -> Span {
         let span = Span::new(self.next, self.next, at.line, at.col);
         self.next += 1;
@@ -177,57 +187,63 @@ impl Completion {
     }
 
     /// `var .completion;`, the rewritten statements, `return .completion;`.
-    fn body(&mut self, stmts: Vec<Stmt>) -> Vec<Stmt> {
+    fn body(&mut self, stmts: &[Stmt<'a>]) -> &'a [Stmt<'a>] {
         let start = Span::new(0, 0, 1, 1);
         let end = stmts.last().map_or(start, Stmt::span);
         let name = self.span(start);
         let decl = self.span(start);
-        let mut body = vec![Stmt::VarDecl {
+        let mut body = BumpVec::new_in(self.arena);
+        body.push(Stmt::VarDecl {
             kind: VarKind::Var,
-            decls: vec![VarDeclarator {
-                pat: Pattern::Ident(COMPLETION.into(), name),
+            decls: self.arena.alloc_slice_copy(&[VarDeclarator {
+                pat: Pattern::Ident(COMPLETION, name),
                 init: None,
                 type_hint: TypeHint::Unknown,
                 span: name,
-            }],
+            }]),
             span: decl,
-        }];
-        body.extend(self.list(stmts));
-        let value = Expr::Ident(COMPLETION.into(), self.span(end));
+        });
+        self.extend_list(&mut body, stmts);
+        let value = Expr::Ident(COMPLETION, self.span(end));
         let ret = self.span(end);
         body.push(Stmt::Return(Some(value), ret));
-        body
+        body.into_bump_slice()
     }
 
     /// `.completion = value`.
-    fn store(&mut self, value: Expr, at: Span) -> Expr {
+    fn store(&mut self, value: Expr<'a>, at: Span) -> Expr<'a> {
         // A store to a name would name an anonymous function or class after it.
         let value = match value {
             Expr::FuncExpr(_) | Expr::Arrow { .. } | Expr::ClassExpr(_) => {
                 let undefined = Expr::Undefined(self.span(at));
-                Expr::Sequence(vec![undefined, value], self.span(at))
+                Expr::Sequence(self.arena.alloc_slice_copy(&[undefined, value]), self.span(at))
             }
             value => value,
         };
         let target = self.span(at);
         Expr::Assign {
             op: AssignOp::Assign,
-            left: AssignTarget::Ident(COMPLETION.into(), target),
-            right: Box::new(value),
+            left: AssignTarget::Ident(COMPLETION, target),
+            right: self.arena.alloc(value),
             span: self.span(at),
         }
     }
 
     /// `.completion = undefined;`
-    fn reset(&mut self, at: Span) -> Stmt {
+    fn reset(&mut self, at: Span) -> Stmt<'a> {
         let undefined = Expr::Undefined(self.span(at));
         let store = self.store(undefined, at);
         Stmt::Expr(store, self.span(at))
     }
 
-    fn list(&mut self, stmts: Vec<Stmt>) -> Vec<Stmt> {
-        let mut out = Vec::with_capacity(stmts.len());
-        for stmt in stmts {
+    fn list(&mut self, stmts: &[Stmt<'a>]) -> &'a [Stmt<'a>] {
+        let mut out = BumpVec::with_capacity_in(stmts.len(), self.arena);
+        self.extend_list(&mut out, stmts);
+        out.into_bump_slice()
+    }
+
+    fn extend_list(&mut self, out: &mut BumpVec<'a, Stmt<'a>>, stmts: &[Stmt<'a>]) {
+        for &stmt in stmts {
             if resets(&stmt) {
                 out.push(self.reset(stmt.span()));
                 out.push(self.compound(stmt));
@@ -235,22 +251,21 @@ impl Completion {
                 out.push(self.simple(stmt));
             }
         }
-        out
     }
 
     /// A statement in a single-statement position (`if` branch, loop body).
-    fn child(&mut self, stmt: Box<Stmt>) -> Box<Stmt> {
+    fn child(&mut self, stmt: &'a Stmt<'a>) -> &'a Stmt<'a> {
         if resets(&stmt) {
             let at = stmt.span();
             let reset = self.reset(at);
             let compound = self.compound(*stmt);
-            Box::new(Stmt::Block(vec![reset, compound], self.span(at)))
+            self.arena.alloc(Stmt::Block(self.arena.alloc_slice_copy(&[reset, compound]), self.span(at)))
         } else {
-            Box::new(self.simple(*stmt))
+            self.arena.alloc(self.simple(*stmt))
         }
     }
 
-    fn simple(&mut self, stmt: Stmt) -> Stmt {
+    fn simple(&mut self, stmt: Stmt<'a>) -> Stmt<'a> {
         match stmt {
             Stmt::Expr(expr, span) => {
                 let store = self.store(expr, span);
@@ -267,11 +282,11 @@ impl Completion {
     }
 
     /// A statement [`resets`] holds, its parts rewritten (the reset itself is the caller's).
-    fn compound(&mut self, stmt: Stmt) -> Stmt {
+    fn compound(&mut self, stmt: Stmt<'a>) -> Stmt<'a> {
         match stmt {
             Stmt::Labeled { label, body, span } => Stmt::Labeled {
                 label,
-                body: Box::new(self.compound(*body)),
+                body: self.arena.alloc(self.compound(*body)),
                 span,
             },
             Stmt::If {
@@ -338,13 +353,10 @@ impl Completion {
                 span,
             } => Stmt::Switch {
                 discriminant,
-                cases: cases
-                    .into_iter()
-                    .map(|mut case| {
-                        case.body = self.list(std::mem::take(&mut case.body));
-                        case
-                    })
-                    .collect(),
+                cases: self.arena.alloc_slice_fill_iter(cases.iter().map(|case| crate::ast::SwitchCase {
+                    body: self.list(case.body),
+                    ..*case
+                })),
                 span,
             },
             Stmt::Try {
@@ -355,7 +367,7 @@ impl Completion {
             } => Stmt::Try {
                 block: self.list(block),
                 handler: handler.map(|mut handler| {
-                    handler.body = self.list(std::mem::take(&mut handler.body));
+                    handler.body = self.list(handler.body);
                     handler
                 }),
                 finalizer,
@@ -423,7 +435,8 @@ mod tests {
     #[test]
     fn direct_environment() {
         let source = "const k = 1; function f(a) { let b = 2; { let shadow = 3; return eval(a); } }";
-        let program = crate::parser::parse(source, Mode::Module, Dialect::JavaScript).expect("parses");
+        let arena = crate::parser::ParseArena::new();
+        let program = crate::parser::parse(source, &arena, Mode::Module, Dialect::JavaScript).expect("parses");
         let table = scope::analyze(&program, Mode::Module).expect("analyzes");
         assert_eq!(table.direct_evals.len(), 1);
         let site = table.direct_evals.values().next().expect("one site");

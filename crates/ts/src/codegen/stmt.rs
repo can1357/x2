@@ -39,7 +39,7 @@ pub(crate) struct ModuleRequest<'a> {
 }
 
 /// The left side of a `for…in`/`for…of`.
-type ForLeft<'a> = &'a ForEachLeft;
+type ForLeft<'a> = &'a ForEachLeft<'a>;
 
 /// This order is private to the switch table; it never coerces the discriminant.
 /// Keep it in sync with the VM helper's literal order.
@@ -93,7 +93,7 @@ impl<'a> Cx<'a> {
 
     /// The statement list of a scope. From its first `using` declaration on, the list runs
     /// as a [`Cx::using_scope`].
-    pub(crate) fn stmts(&mut self, stmts: &'a [Stmt]) {
+    pub(crate) fn stmts(&mut self, stmts: &'a [Stmt<'a>]) {
         let first = stmts.iter().position(|stmt| using_kind(stmt).is_some());
         let Some(first) = first else {
             for stmt in stmts {
@@ -268,7 +268,7 @@ impl<'a> Cx<'a> {
 
     /// `using x = r, …;` / `await using x = r, …;`: each value registered for disposal,
     /// then bound, in order.
-    fn using_decls(&mut self, kind: VarKind, decls: &'a [VarDeclarator]) {
+    fn using_decls(&mut self, kind: VarKind, decls: &'a [VarDeclarator<'a>]) {
         for decl in decls {
             self.set_loc(decl.span);
             let Pattern::Ident(name, span) = &decl.pat else {
@@ -291,7 +291,7 @@ impl<'a> Cx<'a> {
 
     /// Enters block scope `key` whose statements are `stmts`: fresh cells for its captured
     /// bindings, `undefined` for its enums and namespaces, its function declarations.
-    pub(crate) fn enter_block(&mut self, key: BlockKey, stmts: &'a [Stmt]) {
+    pub(crate) fn enter_block(&mut self, key: BlockKey, stmts: &'a [Stmt<'a>]) {
         if let Some(bindings) = self.t.blocks.get(&key) {
             self.fresh_cells(bindings);
             self.init_scope_bindings(bindings);
@@ -300,13 +300,13 @@ impl<'a> Cx<'a> {
     }
 
     /// `stmts` in block scope `key`.
-    pub(crate) fn scoped(&mut self, key: BlockKey, stmts: &'a [Stmt]) {
+    pub(crate) fn scoped(&mut self, key: BlockKey, stmts: &'a [Stmt<'a>]) {
         self.enter_block(key, stmts);
         self.stmts(stmts);
     }
 
     /// Creates the functions declared directly in `stmts` (hoisted to the scope's start).
-    pub(crate) fn hoist_functions(&mut self, stmts: &'a [Stmt]) {
+    pub(crate) fn hoist_functions(&mut self, stmts: &'a [Stmt<'a>]) {
         for stmt in stmts {
             let (span, name, params, body, default) = match stmt {
                 Stmt::FuncDecl(decl) => (
@@ -353,7 +353,7 @@ impl<'a> Cx<'a> {
     /// The module's requests in source order ([`ModuleRequest`]): each `import` declaration
     /// that runs (in `TypeScript`, one whose specifiers are all unused is elided, as `tsc`
     /// and Bun elide it) and each `export … from`.
-    pub(crate) fn module_requests(&self, stmts: &'a [Stmt]) -> Vec<ModuleRequest<'a>> {
+    pub(crate) fn module_requests(&self, stmts: &'a [Stmt<'a>]) -> Vec<ModuleRequest<'a>> {
         let t = self.t;
         let typescript = crate::Dialect::of_filename(self.filename) == crate::Dialect::TypeScript;
         let mut requests = Vec::new();
@@ -422,7 +422,7 @@ impl<'a> Cx<'a> {
     ///   names the link step checks exist;
     /// - `flags`: bit 0 when the module's code names an undeclared `require` or runs a direct
     ///   `eval` ([`scope::ScopeTable::names_require`]), which Bun gives an ES module.
-    pub(crate) fn module_prologue(&mut self, stmts: &'a [Stmt]) {
+    pub(crate) fn module_prologue(&mut self, stmts: &'a [Stmt<'a>]) {
         let t = self.t;
         let requests = self.module_requests(stmts);
         let request_of = |start: u32| requests.iter().position(|request| request.start == start);
@@ -438,11 +438,11 @@ impl<'a> Cx<'a> {
         for stmt in stmts {
             let Stmt::Import(decl) = stmt else { continue };
             let Some(request) = request_of(decl.span.start) else { continue };
-            for specifier in &decl.specifiers {
+            for specifier in decl.specifiers {
                 match specifier {
-                    ImportSpecifier::Default(local) => imported.push((&**local, request, Some("default"))),
-                    ImportSpecifier::Namespace(local) => imported.push((&**local, request, None)),
-                    ImportSpecifier::Named { imported: name, local } => imported.push((&**local, request, Some(&**name))),
+                    ImportSpecifier::Default(local) => imported.push((*local, request, Some("default"))),
+                    ImportSpecifier::Namespace(local) => imported.push((*local, request, None)),
+                    ImportSpecifier::Named { imported: name, local } => imported.push((*local, request, Some(*name))),
                 }
             }
         }
@@ -462,7 +462,7 @@ impl<'a> Cx<'a> {
                     }
                 }
                 ExportDecl::Named { decl: None, specifiers, source: None, .. } => {
-                    for specifier in specifiers {
+                    for specifier in specifiers.iter() {
                         if let Some(&(_, request, name)) =
                             imported.iter().find(|(name, _, _)| *name == &*specifier.local)
                         {
@@ -474,7 +474,7 @@ impl<'a> Cx<'a> {
                 }
                 ExportDecl::Named { decl: None, specifiers, source: Some(_), .. } => {
                     let Some(request) = request_of(span.start) else { continue };
-                    for specifier in specifiers {
+                    for specifier in specifiers.iter() {
                         indirect.push((&*specifier.exported, request, Some(&*specifier.local)));
                     }
                 }
@@ -549,7 +549,7 @@ impl<'a> Cx<'a> {
     /// index)`, which checks the names this module imports from it and records it for the
     /// re-exports and `export *` that go through it). A local import binding holds the
     /// imported namespace; its reads look the name up there, so they are live.
-    pub(crate) fn module_imports(&mut self, stmts: &'a [Stmt]) {
+    pub(crate) fn module_imports(&mut self, stmts: &'a [Stmt<'a>]) {
         let t = self.t;
         let requests = self.module_requests(stmts);
         for (index, request) in requests.iter().enumerate() {
@@ -571,7 +571,7 @@ impl<'a> Cx<'a> {
             self.regs().release_to(args);
             if let Stmt::Import(decl) = stmt {
                 let bindings = t.imports.get(&decl.span.start).map_or(&[][..], Vec::as_slice);
-                for (&binding, specifier) in bindings.iter().zip(&decl.specifiers) {
+                for (&binding, specifier) in bindings.iter().zip(decl.specifiers) {
                     if !t.bindings[binding].referenced {
                         continue;
                     }
@@ -579,7 +579,7 @@ impl<'a> Cx<'a> {
                     // now: each read performs the property lookup, so it stays live.
                     let imported = match specifier {
                         ImportSpecifier::Default(_) => Some("default"),
-                        ImportSpecifier::Named { imported, .. } => Some(&**imported),
+                        ImportSpecifier::Named { imported, .. } => Some(*imported),
                         ImportSpecifier::Namespace(_) => None,
                     };
                     let Some(imported) = imported else {
@@ -611,7 +611,7 @@ impl<'a> Cx<'a> {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    pub(crate) fn stmt(&mut self, stmt: &'a Stmt) {
+    pub(crate) fn stmt(&mut self, stmt: &'a Stmt<'a>) {
         if !matches!(stmt, Stmt::FuncDecl(_) | Stmt::Import(_) | Stmt::Block(..)) {
             self.set_loc(stmt.span());
         }
@@ -690,7 +690,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    pub(crate) fn var_decls(&mut self, kind: VarKind, decls: &'a [VarDeclarator]) {
+    pub(crate) fn var_decls(&mut self, kind: VarKind, decls: &'a [VarDeclarator<'a>]) {
         if kind.is_using() {
             self.using_decls(kind, decls);
             return;
@@ -823,7 +823,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn return_stmt(&mut self, value: Option<&'a Expr>, span: Span) {
+    fn return_stmt(&mut self, value: Option<&'a Expr<'a>>, span: Span) {
         let cleanups = self.unit().blocks.iter().any(|block| {
             matches!(
                 block.kind,
@@ -878,7 +878,7 @@ impl<'a> Cx<'a> {
         self.free(value);
     }
 
-    fn labeled(&mut self, stmt: &'a Stmt) {
+    fn labeled(&mut self, stmt: &'a Stmt<'a>) {
         let mut labels = Vec::new();
         let mut body = stmt;
         while let Stmt::Labeled { label, body: inner, .. } = body {
@@ -918,7 +918,7 @@ impl<'a> Cx<'a> {
 
     // ── loops ──────────────────────────────────────────────────────────────────
 
-    fn loop_stmt(&mut self, stmt: &'a Stmt, labels: Vec<&'a str>) {
+    fn loop_stmt(&mut self, stmt: &'a Stmt<'a>, labels: Vec<&'a str>) {
         match stmt {
             Stmt::While { test, body, .. } => self.while_loop(test, body, labels),
             Stmt::DoWhile { body, test, .. } => {
@@ -965,7 +965,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn while_loop(&mut self, test: &'a Expr, body: &'a Stmt, labels: Vec<&'a str>) {
+    fn while_loop(&mut self, test: &'a Expr<'a>, body: &'a Stmt<'a>, labels: Vec<&'a str>) {
         let forever = matches!(test, Expr::Bool(true, _));
         let end = self.label();
         let top = self.e().loop_label();
@@ -993,10 +993,10 @@ impl<'a> Cx<'a> {
 
     fn for_loop(
         &mut self,
-        init: Option<&'a ForInit>,
-        test: Option<&'a Expr>,
-        update: Option<&'a Expr>,
-        body: &'a Stmt,
+        init: Option<&'a ForInit<'a>>,
+        test: Option<&'a Expr<'a>>,
+        update: Option<&'a Expr<'a>>,
+        body: &'a Stmt<'a>,
         span: Span,
         labels: Vec<&'a str>,
     ) {
@@ -1024,9 +1024,9 @@ impl<'a> Cx<'a> {
     /// A `for (;;)` loop after its head's declarations.
     fn for_loop_rest(
         &mut self,
-        test: Option<&'a Expr>,
-        update: Option<&'a Expr>,
-        body: &'a Stmt,
+        test: Option<&'a Expr<'a>>,
+        update: Option<&'a Expr<'a>>,
+        body: &'a Stmt<'a>,
         span: Span,
         labels: Vec<&'a str>,
     ) {
@@ -1120,7 +1120,7 @@ impl<'a> Cx<'a> {
     /// delivered straight into the binding, `direct`), then `body`. A `using` left is
     /// registered for disposal in a [`Cx::using_scope`] of its own, left at the end of the
     /// iteration.
-    fn for_each_body(&mut self, left: ForLeft<'a>, item: Reg, direct: bool, body: &'a Stmt) {
+    fn for_each_body(&mut self, left: ForLeft<'a>, item: Reg, direct: bool, body: &'a Stmt<'a>) {
         match left {
             ForEachLeft::VarDecl { kind, pat, span } if kind.is_using() => {
                 let is_async = *kind == VarKind::AwaitUsing;
@@ -1144,8 +1144,8 @@ impl<'a> Cx<'a> {
     fn for_each(
         &mut self,
         left: ForLeft<'a>,
-        right: &'a Expr,
-        body: &'a Stmt,
+        right: &'a Expr<'a>,
+        body: &'a Stmt<'a>,
         span: Span,
         keys: bool,
         labels: Vec<&'a str>,
@@ -1271,8 +1271,8 @@ impl<'a> Cx<'a> {
     fn for_await(
         &mut self,
         left: ForLeft<'a>,
-        right: &'a Expr,
-        body: &'a Stmt,
+        right: &'a Expr<'a>,
+        body: &'a Stmt<'a>,
         span: Span,
         labels: Vec<&'a str>,
     ) {
@@ -1367,8 +1367,8 @@ impl<'a> Cx<'a> {
 
     fn switch(
         &mut self,
-        discriminant: &'a Expr,
-        cases: &'a [SwitchCase],
+        discriminant: &'a Expr<'a>,
+        cases: &'a [SwitchCase<'a>],
         span: Span,
         labels: Vec<&'a str>,
     ) {
@@ -1467,9 +1467,9 @@ impl<'a> Cx<'a> {
 
     fn try_stmt(
         &mut self,
-        block: &'a [Stmt],
-        handler: Option<&'a CatchClause>,
-        finalizer: Option<&'a [Stmt]>,
+        block: &'a [Stmt<'a>],
+        handler: Option<&'a CatchClause<'a>>,
+        finalizer: Option<&'a [Stmt<'a>]>,
         span: Span,
     ) {
         let Some(finalizer) = finalizer else {
@@ -1512,7 +1512,7 @@ impl<'a> Cx<'a> {
         self.bind(end);
     }
 
-    fn try_catch(&mut self, block: &'a [Stmt], handler: Option<&'a CatchClause>, span: Span) {
+    fn try_catch(&mut self, block: &'a [Stmt<'a>], handler: Option<&'a CatchClause<'a>>, span: Span) {
         let Some(handler) = handler else {
             self.scoped(BlockKey::Try(span.start), block);
             return;
@@ -1575,7 +1575,7 @@ impl<'a> Cx<'a> {
         self.bind(done);
     }
 
-    fn enum_decl(&mut self, members: &'a [EnumMember], span: Span) {
+    fn enum_decl(&mut self, members: &'a [EnumMember<'a>], span: Span) {
         let Some(&binding) = self.t.decls.get(&span.start) else {
             return;
         };
@@ -1626,7 +1626,7 @@ impl<'a> Cx<'a> {
         self.free_reg(object);
     }
 
-    fn namespace_decl(&mut self, name: &str, body: &'a [Stmt], span: Span) {
+    fn namespace_decl(&mut self, name: &str, body: &'a [Stmt<'a>], span: Span) {
         let (Some(&binding), Some(&func)) = (
             self.t.decls.get(&span.start),
             self.t.func_of.get(&span.start),
@@ -1650,7 +1650,7 @@ impl<'a> Cx<'a> {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    fn export(&mut self, decl: &'a ExportDecl) {
+    fn export(&mut self, decl: &'a ExportDecl<'a>) {
         match decl {
             ExportDecl::Named {
                 decl: Some(decl), ..

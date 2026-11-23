@@ -22,16 +22,12 @@
 
 use std::collections::HashMap;
 
-use std::borrow::Cow;
-
-use frontend::ast::PyString;
-
 use super::expr::ident_expr;
-use super::{PResult, Parser};
+use super::{BumpVec, PResult, ParseArena, Parser, node};
 use crate::ast::{
     ArrayElem, CallArg, Expr, ImportDecl, ImportSpecifier, MemberProp, ObjectProp, PropKey, Stmt,
 };
-use crate::token::{Span, TokenKind};
+use crate::token::{Literal, Span, TokenKind};
 use crate::{CompileError, JsxOptions, JsxRuntime};
 
 /// A function the automatic runtime imports.
@@ -72,7 +68,8 @@ impl Import {
 }
 
 /// The parser's JSX state in a JSX file.
-pub(super) struct JsxState {
+pub(super) struct JsxState<'a> {
+    arena: &'a ParseArena,
     /// The options, with the file's pragmas applied.
     options: JsxOptions,
     /// The lexer's [`crate::lexer::Lexed::jsx_failures`].
@@ -83,15 +80,17 @@ pub(super) struct JsxState {
     next_span: u32,
 }
 
-impl JsxState {
+impl<'a> JsxState<'a> {
     /// The state for a file with `options` (pragmas applied) whose source is
     /// `source_len` bytes long.
     pub(super) fn new(
+        arena: &'a ParseArena,
         options: JsxOptions,
         failures: HashMap<u32, CompileError>,
         source_len: u32,
     ) -> Self {
         Self {
+            arena,
             options,
             failures,
             used: [false; Import::ALL.len()],
@@ -107,24 +106,24 @@ impl JsxState {
     }
 
     /// The reference to `import`, recording its use.
-    fn import(&mut self, import: Import, at: Span) -> Expr {
+    fn import(&mut self, import: Import, at: Span) -> Expr<'a> {
         self.used[import as usize] = true;
-        Expr::Ident(import.local().into(), self.synthetic_span(at))
+        Expr::Ident(import.local(), self.synthetic_span(at))
     }
 
     /// The classic runtime's factory (`fragment` false) or fragment, at a fresh span.
-    fn classic(&mut self, fragment: bool, at: Span) -> Expr {
+    fn classic(&mut self, fragment: bool, at: Span) -> Expr<'a> {
         let span = self.synthetic_span(at);
         let parts = if fragment {
             &self.options.fragment
         } else {
             &self.options.factory
         };
-        member_expr(parts, span)
+        member_expr(self.arena, parts, span)
     }
 
     /// The call `element` compiles to.
-    fn lower(&mut self, element: Element) -> Expr {
+    fn lower(&mut self, element: Element<'a>) -> Expr<'a> {
         let Element {
             tag,
             mut props,
@@ -150,15 +149,15 @@ impl JsxState {
             let props = if props.is_empty() {
                 Expr::Null(span)
             } else {
-                Expr::Object(props, span)
+                Expr::Object(props.into_bump_slice(), span)
             };
-            let mut args = Vec::with_capacity(2 + children.len());
+            let mut args = BumpVec::with_capacity_in(2 + children.len(), self.arena);
             args.push(CallArg::Expr(tag));
             args.push(CallArg::Expr(props));
             args.append(&mut children);
             return Expr::Call {
-                callee: Box::new(callee),
-                args,
+                callee: node(self.arena, callee),
+                args: args.into_bump_slice(),
                 optional: false,
                 span,
             };
@@ -170,15 +169,17 @@ impl JsxState {
         // `{...{a: 1}}` alone passes the literal's properties.
         while matches!(props.as_slice(), [ObjectProp::Spread(Expr::Object(..), _)]) {
             if let Some(ObjectProp::Spread(Expr::Object(inner, _), _)) = props.pop() {
-                props = inner;
+                props.clear();
+                props.extend_from_slice(inner);
             }
         }
         let is_static = children.len() > 1 || matches!(children.as_slice(), [CallArg::Spread(_)]);
         if is_static {
-            let items = children.into_iter().map(array_elem).collect();
+            let mut items = BumpVec::with_capacity_in(children.len(), self.arena);
+            items.extend(children.into_iter().map(array_elem));
             props.push(ObjectProp::KeyValue {
                 key: PropKey::Str("children".into()),
-                value: Expr::Array(items, span),
+                value: Expr::Array(items.into_bump_slice(), span),
                 span,
             });
         } else if let Some(CallArg::Expr(child)) = children.pop() {
@@ -198,7 +199,9 @@ impl JsxState {
             },
             span,
         );
-        let mut args = vec![CallArg::Expr(tag), CallArg::Expr(Expr::Object(props, span))];
+        let mut args = BumpVec::new_in(self.arena);
+        args.push(CallArg::Expr(tag));
+        args.push(CallArg::Expr(Expr::Object(props.into_bump_slice(), span)));
         match key {
             Some(key) => args.push(CallArg::Expr(key)),
             None if development => args.push(CallArg::Expr(Expr::Undefined(span))),
@@ -210,8 +213,8 @@ impl JsxState {
             args.push(CallArg::Expr(Expr::This(span)));
         }
         Expr::Call {
-            callee: Box::new(callee),
-            args,
+            callee: node(self.arena, callee),
+            args: args.into_bump_slice(),
             optional: false,
             span,
         }
@@ -220,17 +223,15 @@ impl JsxState {
     /// The automatic runtime's imports of what the file's elements used: `jsx`, `jsxs`,
     /// `jsxDEV` and `Fragment` from `<source>/jsx-runtime` (`/jsx-dev-runtime` in
     /// development), then `createElement` from the import source.
-    pub(super) fn imports(&self) -> Vec<Stmt> {
+    pub(super) fn imports(&self) -> BumpVec<'a, Stmt<'a>> {
         let used = |import: Import| self.used[import as usize];
-        let named = |imports: &[Import]| -> Vec<ImportSpecifier> {
-            imports
-                .iter()
-                .filter(|&&import| used(import))
-                .map(|import| ImportSpecifier::Named {
-                    imported: import.name().into(),
-                    local: import.local().into(),
-                })
-                .collect()
+        let named = |imports: &[Import]| -> &'a [ImportSpecifier<'a>] {
+            let mut names = BumpVec::new_in(self.arena);
+            names.extend(imports.iter().filter(|&&import| used(import)).map(|import| ImportSpecifier::Named {
+                imported: import.name(),
+                local: import.local(),
+            }));
+            names.into_bump_slice()
         };
         let source = &self.options.import_source;
         let runtime = if self.options.development {
@@ -246,14 +247,14 @@ impl JsxState {
             (named(&[Import::CreateElement]), source.to_string()),
         ];
         let mut start = self.next_span;
-        let mut stmts = Vec::new();
+        let mut stmts = BumpVec::new_in(self.arena);
         for (specifiers, source) in groups {
             if specifiers.is_empty() {
                 continue;
             }
             stmts.push(Stmt::Import(ImportDecl {
                 specifiers,
-                source: source.into(),
+                source: self.arena.alloc_str(&source),
                 with_type: None,
                 span: Span::new(start, start, 1, 1),
             }));
@@ -264,19 +265,19 @@ impl JsxState {
 }
 
 /// A reference to the `.`-separated `parts` of a factory or fragment, all at `span`.
-fn member_expr(parts: &[Box<str>], span: Span) -> Expr {
+fn member_expr<'a>(arena: &'a ParseArena, parts: &[Box<str>], span: Span) -> Expr<'a> {
     let (root, members) = parts
         .split_first()
         .map_or(("React", &[][..]), |(root, rest)| (&**root, rest));
     let mut expr = if root == "this" {
         Expr::This(span)
     } else {
-        ident_expr(root.into(), span)
+        ident_expr(arena.alloc_str(root), span)
     };
     for member in members {
         expr = Expr::Member {
-            object: Box::new(expr),
-            prop: MemberProp::Ident(member.clone()),
+            object: node(arena, expr),
+            prop: MemberProp::Ident(arena.alloc_str(member)),
             optional: false,
             span,
         };
@@ -286,36 +287,36 @@ fn member_expr(parts: &[Box<str>], span: Span) -> Expr {
 
 /// The prop name Bun's `{expr}` shorthand gives `expr`: a name's, a member's, or a string
 /// index's (`{a["b"]}`).
-fn shorthand_key(expr: &Expr) -> Option<PropKey> {
+fn shorthand_key<'a>(arena: &'a ParseArena, expr: &Expr<'a>) -> Option<PropKey<'a>> {
     match expr {
-        Expr::Ident(name, _) => Some(PropKey::Str(name.clone())),
+        Expr::Ident(name, _) => Some(PropKey::Str(name)),
         Expr::Undefined(_) => Some(PropKey::Str("undefined".into())),
         Expr::Member {
             prop: MemberProp::Ident(name),
             ..
-        } => Some(PropKey::Str(name.clone())),
+        } => Some(PropKey::Str(name)),
         Expr::Member {
             prop: MemberProp::Computed(index),
             ..
         } => match &**index {
-            Expr::Str(value, span) => Some(string_key(value, *span)),
+            Expr::Str(value, span) => Some(string_key(arena, *value, *span)),
             _ => None,
         },
-        Expr::OptionalChain(inner, _) => shorthand_key(inner),
+        Expr::OptionalChain(inner, _) => shorthand_key(arena, inner),
         _ => None,
     }
 }
 
 /// The prop key for the string `value` (computed when it is not valid UTF-8).
-fn string_key(value: &PyString, span: Span) -> PropKey {
-    match value.as_py_str().as_str() {
-        Some(text) => PropKey::Str(text.into()),
-        None => PropKey::Computed(Box::new(Expr::Str(value.clone(), span))),
+fn string_key<'a>(arena: &'a ParseArena, value: Literal<'a>, span: Span) -> PropKey<'a> {
+    match value.as_str() {
+        Some(text) => PropKey::Str(text),
+        None => PropKey::Computed(node(arena, Expr::Str(value, span))),
     }
 }
 
 /// `value` as a call argument or array element.
-fn array_elem(child: CallArg) -> ArrayElem {
+fn array_elem<'a>(child: CallArg<'a>) -> ArrayElem<'a> {
     match child {
         CallArg::Expr(expr) => ArrayElem::Expr(expr),
         CallArg::Spread(expr) => ArrayElem::Spread(expr),
@@ -323,15 +324,15 @@ fn array_elem(child: CallArg) -> ArrayElem {
 }
 
 /// An element's parsed parts, before lowering.
-struct Element {
+struct Element<'a> {
     /// The tag; `None` for a fragment.
-    tag: Option<Expr>,
-    props: Vec<ObjectProp>,
+    tag: Option<Expr<'a>>,
+    props: BumpVec<'a, ObjectProp<'a>>,
     /// The index in `props` of the `key` prop.
     key: Option<usize>,
     /// The index in `props` of the first spread.
     first_spread: Option<usize>,
-    children: Vec<CallArg>,
+    children: BumpVec<'a, CallArg<'a>>,
     /// From the `<` to the last `>`.
     span: Span,
 }
@@ -344,7 +345,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the JSX element or fragment at its [`TokenKind::JsxTagStart`] and lowers it.
-    pub(super) fn parse_jsx_element(&mut self) -> PResult<Expr> {
+    pub(super) fn parse_jsx_element(&mut self) -> PResult<Expr<'a>> {
         let start = self.expect(&TokenKind::JsxTagStart)?;
         let tag = if self.at(&TokenKind::Gt) {
             None
@@ -353,10 +354,10 @@ impl<'a> Parser<'a> {
         };
         let mut element = Element {
             tag: None,
-            props: Vec::new(),
+            props: BumpVec::new_in(self.arena),
             key: None,
             first_spread: None,
-            children: Vec::new(),
+            children: BumpVec::new_in(self.arena),
             span: start,
         };
         if tag.is_some() {
@@ -378,7 +379,7 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 TokenKind::JsxText(text) => {
-                    let text = Expr::Str(text.clone(), self.span());
+                    let text = Expr::Str(*text, self.span());
                     element.children.push(CallArg::Expr(text));
                     self.advance();
                 }
@@ -424,7 +425,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The call `element` compiles to ([`JsxState::lower`]).
-    fn lower_jsx(&mut self, element: Element) -> PResult<Expr> {
+    fn lower_jsx(&mut self, element: Element<'a>) -> PResult<Expr<'a>> {
         if let Some(jsx) = self.jsx.as_mut() {
             return Ok(jsx.lower(element));
         }
@@ -433,9 +434,9 @@ impl<'a> Parser<'a> {
 
     /// Consumes a name in a tag: a [`TokenKind::JsxName`], or the identifier an earlier
     /// parse of the same tokens left in its place ([`Self::parse_jsx_tag`]).
-    fn jsx_name(&mut self) -> PResult<Cow<'a, str>> {
+    fn jsx_name(&mut self) -> PResult<&'a str> {
         let name = match self.peek() {
-            TokenKind::JsxName(name) | TokenKind::Ident(name) => name.clone(),
+            TokenKind::JsxName(name) | TokenKind::Ident(name) => *name,
             _ => return Err(self.unexpected()),
         };
         self.advance();
@@ -443,14 +444,14 @@ impl<'a> Parser<'a> {
     }
 
     /// An opening tag's name: its expression and its spelling (`A.B`).
-    fn parse_jsx_tag(&mut self) -> PResult<(Expr, String)> {
+    fn parse_jsx_tag(&mut self) -> PResult<(Expr<'a>, String)> {
         let start = self.span();
         let first = self.jsx_name()?;
         let intrinsic = first.contains(['-', ':'])
             || (!self.at(&TokenKind::Dot) && first.starts_with(|c: char| c.is_ascii_lowercase()));
         let mut name = String::from(&*first);
         if intrinsic {
-            let tag = Expr::Str(PyString::from_utf8(name.clone()), start);
+            let tag = Expr::Str(Literal::text(self.arena.alloc_str(&name)), start);
             return Ok((tag, name));
         }
         let mut tag = if &*first == "this" {
@@ -459,7 +460,7 @@ impl<'a> Parser<'a> {
             // A value read of the name, like any identifier: as an `Ident` token it keeps
             // an `import A = N.B` alias it names from being elided.
             let index = self.pos - 1;
-            let expr = ident_expr(first.as_ref().into(), start);
+            let expr = ident_expr(first, start);
             self.tokens[index].kind = TokenKind::Ident(first);
             self.value_refs.push(index);
             expr
@@ -473,8 +474,8 @@ impl<'a> Parser<'a> {
             name.push('.');
             name.push_str(&member);
             tag = Expr::Member {
-                object: Box::new(tag),
-                prop: MemberProp::Ident(member.into_owned().into_boxed_str()),
+                object: node(self.arena, tag),
+                prop: MemberProp::Ident(member),
                 optional: false,
                 span: self.finish(start),
             };
@@ -493,12 +494,12 @@ impl<'a> Parser<'a> {
     }
 
     /// The props of an opening tag, up to its `/` or `>`.
-    fn parse_jsx_props(&mut self, element: &mut Element) -> PResult<()> {
+    fn parse_jsx_props(&mut self, element: &mut Element<'a>) -> PResult<()> {
         loop {
             let span = self.span();
             match self.peek() {
                 TokenKind::JsxName(name) => {
-                    let name: Box<str> = name.as_ref().into();
+                    let name = *name;
                     self.advance();
                     let is_key = &*name == "key";
                     if !self.eat(&TokenKind::Eq) {
@@ -542,10 +543,10 @@ impl<'a> Parser<'a> {
     }
 
     /// The value after `name=`: a string or an expression container.
-    fn parse_jsx_prop_value(&mut self) -> PResult<Expr> {
+    fn parse_jsx_prop_value(&mut self) -> PResult<Expr<'a>> {
         match self.peek() {
             TokenKind::Str(value) => {
-                let value = Expr::Str(value.clone(), self.span());
+                let value = Expr::Str(*value, self.span());
                 self.advance();
                 Ok(value)
             }
@@ -561,12 +562,12 @@ impl<'a> Parser<'a> {
 
     /// Bun's prop shorthands inside `{…}`: `{name}`, `{a.name}`, `{a["name"]}` (the value
     /// under its last name) and `{"name"}` (the string under its own name).
-    fn parse_jsx_shorthand_prop(&mut self) -> PResult<ObjectProp> {
+    fn parse_jsx_shorthand_prop(&mut self) -> PResult<ObjectProp<'a>> {
         let span = self.span();
         match self.peek() {
             TokenKind::Ident(_) => {
                 let value = self.with_in(true, Self::parse_expression)?;
-                let Some(key) = shorthand_key(&value) else {
+                let Some(key) = shorthand_key(self.arena, &value) else {
                     return Err(CompileError::at(
                         "Invalid JSX prop shorthand, must be identifier, dot or string",
                         span,
@@ -575,8 +576,8 @@ impl<'a> Parser<'a> {
                 Ok(ObjectProp::KeyValue { key, value, span })
             }
             TokenKind::Str(value) => {
-                let key = string_key(value, span);
-                let value = Expr::Str(value.clone(), span);
+                let key = string_key(self.arena, *value, span);
+                let value = Expr::Str(*value, span);
                 self.advance();
                 Ok(ObjectProp::KeyValue { key, value, span })
             }
@@ -587,7 +588,7 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::parse_with_jsx;
+    use super::super::{ParseArena, parse_with_jsx};
     use crate::ast::*;
     use crate::{Dialect, JsxOptions, JsxRuntime, Mode};
 
@@ -604,7 +605,7 @@ mod tests {
             Expr::Undefined(_) => "undefined".into(),
             Expr::Bool(value, _) => value.to_string(),
             Expr::Int(value, _) => value.to_string(),
-            Expr::Str(value, _) => quote(value.as_py_str().as_str().unwrap_or("<surrogates>")),
+            Expr::Str(value, _) => quote(value.as_str().unwrap_or("<surrogates>")),
             Expr::Ident(name, _) => name.to_string(),
             Expr::This(_) => "this".into(),
             Expr::Member {
@@ -654,7 +655,8 @@ mod tests {
 
     /// The imports (`source: names`) and the last statement's expression of `source`.
     fn lower_in(source: &str, dialect: Dialect, options: &JsxOptions) -> (Vec<String>, String) {
-        let program = parse_with_jsx(source, Mode::Module, dialect, Some(options))
+        let arena = ParseArena::new();
+        let program = parse_with_jsx(source, &arena, Mode::Module, dialect, Some(options))
             .unwrap_or_else(|error| panic!("{source:?}: {error}"));
         let imports = program
             .body
@@ -694,7 +696,8 @@ mod tests {
     }
 
     fn error(source: &str, dialect: Dialect) -> String {
-        match parse_with_jsx(source, Mode::Module, dialect, Some(&JsxOptions::default())) {
+        let arena = ParseArena::new();
+        match parse_with_jsx(source, &arena, Mode::Module, dialect, Some(&JsxOptions::default())) {
             Ok(program) => panic!("{source:?} should be rejected, got {:?}", program.body),
             Err(error) => error.message.into(),
         }
@@ -829,15 +832,17 @@ mod tests {
             tsx("type F = <T>(x: T) => T;\nlet f: <U>(u: U) => void;\n<Foo<string> a=\"1\" />"),
             r#".jsxDEV(Foo, {"a": "1"}, undefined, false, undefined, this)"#
         );
+        let arena = ParseArena::new();
         let program = parse_with_jsx(
             "const id = <T,>(x: T) => x; const id2 = <T extends unknown>(x: T): T => x;",
+            &arena,
             Mode::Module,
             Dialect::TypeScript,
             Some(&JsxOptions::default()),
         )
         .unwrap();
         assert!(matches!(
-            program.body.as_slice(),
+            program.body,
             [Stmt::VarDecl { decls: first, .. }, Stmt::VarDecl { decls: second, .. }]
                 if matches!(first[0].init, Some(Expr::Arrow { .. }))
                     && matches!(second[0].init, Some(Expr::Arrow { .. }))

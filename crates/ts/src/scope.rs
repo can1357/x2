@@ -418,7 +418,7 @@ impl ScopeTable {
                 ..
             } => {
                 let namespace = self.static_binding(object)?;
-                self.ns_members.get(&namespace)?.get(name.as_ref()).copied()
+                self.ns_members.get(&namespace)?.get(*name).copied()
             }
             _ => None,
         }
@@ -540,8 +540,8 @@ struct Analyzer {
 /// The body of a function being analyzed.
 #[derive(Clone, Copy)]
 enum FnBody<'p> {
-    Stmts(&'p [Stmt]),
-    Expr(&'p Expr),
+    Stmts(&'p [Stmt<'p>]),
+    Expr(&'p Expr<'p>),
 }
 
 impl Analyzer {
@@ -884,7 +884,7 @@ impl Analyzer {
     fn hoist_var_pattern(&mut self, pat: &Pattern, exported: bool) {
         let mut names = Vec::new();
         pattern_names(pat, &mut names);
-        for name in names {
+        for name in names.iter() {
             self.declare_var(name, exported);
         }
     }
@@ -900,7 +900,7 @@ impl Analyzer {
                 decls,
                 ..
             } => {
-                for decl in decls {
+                for decl in decls.iter() {
                     self.hoist_var_pattern(&decl.pat, exported);
                 }
             }
@@ -926,7 +926,7 @@ impl Analyzer {
                     ..
                 }) = init
                 {
-                    for decl in decls {
+                    for decl in decls.iter() {
                         self.hoist_var_pattern(&decl.pat, false);
                     }
                 }
@@ -944,7 +944,7 @@ impl Analyzer {
                 self.hoist_vars_stmt(body, false);
             }
             Stmt::Switch { cases, .. } => {
-                for case in cases {
+                for case in cases.iter() {
                     self.hoist_vars(&case.body, false);
                 }
             }
@@ -988,10 +988,10 @@ impl Analyzer {
                 } else {
                     BindKind::Let
                 };
-                for decl in decls {
+                for decl in decls.iter() {
                     let mut names = Vec::new();
                     pattern_names(&decl.pat, &mut names);
-                    for name in names {
+                    for name in names.iter() {
                         self.declare(name, kind, exported);
                     }
                 }
@@ -1020,7 +1020,7 @@ impl Analyzer {
             Stmt::Export(ExportDecl::Declare(names), _) => {
                 let export = self.frames.last().expect("a frame").export;
                 if let ExportTarget::Namespace(object) = export {
-                    for (name, _) in names {
+                    for (name, _) in names.iter() {
                         self.declare_member(name, BindKind::Var, object);
                     }
                 }
@@ -1047,15 +1047,15 @@ impl Analyzer {
         match stmt {
             Stmt::EnumDecl { members, .. } => {
                 let names = self.enum_members.entry(binding).or_default();
-                for member in members {
-                    if !names.contains(&member.name) {
-                        names.push(member.name.clone());
+                for member in members.iter() {
+                    if !names.iter().any(|name| &**name == member.name) {
+                        names.push(member.name.into());
                     }
                 }
             }
             Stmt::NamespaceDecl { body, .. } => {
                 let mut exported = Vec::new();
-                for stmt in body {
+                for stmt in body.iter() {
                     match stmt {
                         Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => {
                             declared_names(decl, &mut exported);
@@ -1088,11 +1088,11 @@ impl Analyzer {
         };
         self.func = module;
         self.push_frame(FrameKey::Func(module), export);
-        for stmt in &program.body {
+        for stmt in program.body {
             if let Stmt::Import(decl) = stmt {
                 let mut bindings = Vec::with_capacity(decl.specifiers.len());
                 use crate::ast::ImportSpecifier;
-                for specifier in &decl.specifiers {
+                for specifier in decl.specifiers {
                     let (local, value) = match specifier {
                         ImportSpecifier::Namespace(local) => (local, None),
                         ImportSpecifier::Default(local) => (local, Some("default".into())),
@@ -1100,7 +1100,7 @@ impl Analyzer {
                     };
                     let binding = self.declare(local, BindKind::Import, false);
                     if let Some(value) = value {
-                        self.t.import_values.insert(binding, value);
+                        self.t.import_values.insert(binding, value.into());
                     }
                     bindings.push(binding);
                 }
@@ -1116,7 +1116,7 @@ impl Analyzer {
         }
         for stmt in program.body.iter().filter(|stmt| !module_hoisted(stmt)) {
             if !self.script && let Stmt::VarDecl { kind: VarKind::Const, decls, .. } = stmt {
-                for decl in decls {
+                for decl in decls.iter() {
                     self.var_decls(std::slice::from_ref(decl));
                     if let (Pattern::Ident(_, span), Some(init)) = (&decl.pat, &decl.init)
                         && let Some(&binding) = self.t.refs.get(&span.start)
@@ -1153,7 +1153,7 @@ impl Analyzer {
         for pat in &patterns {
             let mut names = Vec::new();
             pattern_names(pat, &mut names);
-            for name in names {
+            for name in names.iter() {
                 // A destructured parameter's names are body bindings: the prologue creates the
                 // cells of captured ones before the parameter is destructured into them.
                 let binding = self.declare(name, BindKind::Param, false);
@@ -1227,7 +1227,7 @@ impl Analyzer {
         let (privates, private_fns) = self.declare_privates(span_start, members);
         // Static private methods and accessors are installed on the class where it is
         // created.
-        for member in members {
+        for member in members.iter() {
             if let ClassMember::Method {
                 key: PropKey::Private(name),
                 is_static: true,
@@ -1242,7 +1242,7 @@ impl Analyzer {
 
         let body = self.new_func(FuncKind::ClassBody, false, false);
         let saved = self.enter_func(body, ExportTarget::None);
-        for member in members {
+        for member in members.iter() {
             if let ClassMember::Method {
                 key: PropKey::Computed(key),
                 ..
@@ -1252,7 +1252,7 @@ impl Analyzer {
             }
         }
         let ctor = self.constructor(members, derived, &private_fns);
-        for member in members {
+        for member in members.iter() {
             if let ClassMember::Method {
                 kind,
                 is_static,
@@ -1298,7 +1298,7 @@ impl Analyzer {
             let func = self.new_func(FuncKind::StaticInit, false, false);
             self.ensure_this(func);
             let saved = self.enter_func(func, ExportTarget::None);
-            for member in members {
+            for member in members.iter() {
                 match member {
                     ClassMember::Field {
                         key,
@@ -1360,7 +1360,7 @@ impl Analyzer {
         // or method, which never pairs).
         let mut declared: Vec<(Box<str>, bool, Option<MethodKind>, bool)> = Vec::new();
         let mut private_fns = FastMap::default();
-        for member in members {
+        for member in members.iter() {
             let (name, is_static, kind, span) = match member {
                 ClassMember::Field {
                     key: PropKey::Private(name),
@@ -1393,9 +1393,9 @@ impl Analyzer {
                     self.fail(&format!("Identifier '#{name}' has already been declared"), span);
                 }
                 None => {
-                    declared.push((name.clone(), is_static, accessor, false));
+                    declared.push(((*name).into(), is_static, accessor, false));
                     let brand = self.declare(&format!("#{name}"), BindKind::Hidden, false);
-                    privates.push((name.clone(), brand));
+                    privates.push(((*name).into(), brand));
                 }
             }
             if kind.is_some() {
@@ -1454,7 +1454,7 @@ impl Analyzer {
         let saved = self.enter_func(func, ExportTarget::None);
         let (uses, bindings) = (self.uses.len(), self.t.bindings.len());
         // Instance private methods and accessors are installed on each instance first.
-        for member in members {
+        for member in members.iter() {
             if let ClassMember::Method {
                 key: PropKey::Private(name),
                 is_static: false,
@@ -1466,7 +1466,7 @@ impl Analyzer {
                 self.use_binding(private_fns[&span.start]);
             }
         }
-        for member in members {
+        for member in members.iter() {
             if let ClassMember::Field {
                 key,
                 is_static: false,
@@ -1617,7 +1617,7 @@ impl Analyzer {
     }
 
     fn var_decls(&mut self, decls: &[crate::ast::VarDeclarator]) {
-        for decl in decls {
+        for decl in decls.iter() {
             if let Some(init) = &decl.init {
                 self.expr(init);
             }
@@ -1735,10 +1735,10 @@ impl Analyzer {
                             } else {
                                 BindKind::Let
                             };
-                            for decl in decls {
+                            for decl in decls.iter() {
                                 let mut names = Vec::new();
                                 pattern_names(&decl.pat, &mut names);
-                                for name in names {
+                                for name in names.iter() {
                                     self.declare(name, kind, false);
                                 }
                             }
@@ -1789,10 +1789,10 @@ impl Analyzer {
                     FrameKey::Block(BlockKey::Switch(span.start)),
                     ExportTarget::None,
                 );
-                for case in cases {
+                for case in cases.iter() {
                     self.hoist_lexical(&case.body);
                 }
-                for case in cases {
+                for case in cases.iter() {
                     if let Some(test) = &case.test {
                         self.expr(test);
                     }
@@ -1815,7 +1815,7 @@ impl Analyzer {
                     if let Some(param) = &handler.param {
                         let mut names = Vec::new();
                         pattern_names(param, &mut names);
-                        for name in names {
+                        for name in names.iter() {
                             self.declare(name, BindKind::Let, false);
                         }
                         self.pattern(param);
@@ -1844,7 +1844,7 @@ impl Analyzer {
             let kind = if kind.is_const() { BindKind::Const } else { BindKind::Let };
             let mut names = Vec::new();
             pattern_names(pat, &mut names);
-            for name in names {
+            for name in names.iter() {
                 let binding = self.declare(name, kind, false);
                 self.t.bindings[binding].lazy_cell = true;
             }
@@ -1868,7 +1868,7 @@ impl Analyzer {
                 source: None,
                 ..
             } => {
-                for specifier in specifiers {
+                for specifier in specifiers.iter() {
                     let Some(binding) = self.lookup_in(0, &specifier.local) else {
                         continue;
                     };
@@ -1880,9 +1880,9 @@ impl Analyzer {
                         continue;
                     }
                     if !(entry.global && *entry.name == *specifier.exported)
-                        && !entry.mirrors.contains(&specifier.exported)
+                        && !entry.mirrors.iter().any(|name| &**name == specifier.exported)
                     {
-                        entry.mirrors.push(specifier.exported.clone());
+                        entry.mirrors.push(specifier.exported.into());
                     }
                 }
             }
@@ -1953,7 +1953,7 @@ impl Analyzer {
                 self.declare_member(name, BindKind::Const, object);
             }
         }
-        for member in members {
+        for member in members.iter() {
             let value = match &member.init {
                 Some(init) => {
                     self.expr(init);
@@ -1973,7 +1973,7 @@ impl Analyzer {
                 _ => None,
             };
             if let Some(value) = &value {
-                known.insert(member.name.clone(), value.clone());
+                known.insert(member.name.into(), value.clone());
             }
             values.push(value);
         }
@@ -2013,7 +2013,7 @@ impl Analyzer {
                 }
             }
             Pattern::Object { props, rest, .. } => {
-                for prop in props {
+                for prop in props.iter() {
                     if let PropKey::Computed(key) = &prop.key {
                         self.expr(key);
                     }
@@ -2068,7 +2068,7 @@ impl Analyzer {
     }
 
     fn args(&mut self, args: &[CallArg]) {
-        for arg in args {
+        for arg in args.iter() {
             match arg {
                 CallArg::Expr(expr) | CallArg::Spread(expr) => self.expr(expr),
             }
@@ -2106,7 +2106,7 @@ impl Analyzer {
             Expr::This(_) => self.resolve_this(),
             Expr::Super(span) => self.resolve_super(*span, false),
             Expr::Array(elems, _) => {
-                for elem in elems {
+                for elem in elems.iter() {
                     match elem {
                         ArrayElem::Expr(expr) | ArrayElem::Spread(expr) => self.expr(expr),
                         ArrayElem::Hole => {}
@@ -2114,7 +2114,7 @@ impl Analyzer {
                 }
             }
             Expr::Object(props, _) => {
-                for prop in props {
+                for prop in props.iter() {
                     match prop {
                         ObjectProp::KeyValue { key, value, .. } => {
                             if let PropKey::Computed(key) = key {
@@ -2153,7 +2153,7 @@ impl Analyzer {
                     let site = self.template_site(span.end);
                     self.use_binding(site);
                 }
-                for expr in exprs {
+                for expr in exprs.iter() {
                     self.expr(expr);
                 }
             }
@@ -2252,7 +2252,7 @@ impl Analyzer {
                 &class.members,
             ),
             Expr::Sequence(exprs, _) => {
-                for expr in exprs {
+                for expr in exprs.iter() {
                     self.expr(expr);
                 }
             }
@@ -2374,7 +2374,7 @@ fn attribute_name(name: &str) -> PyString {
 /// A literal computed key is safe to include without evaluating anything early.
 fn literal_attribute_name(expr: &Expr) -> Option<PyString> {
     match expr {
-        Expr::Str(value, _) => Some(value.clone()),
+        Expr::Str(value, _) => Some(value.to_py_string()),
         Expr::Int(value, _) => Some(attribute_name(&number_key(*value as f64))),
         Expr::Float(value, _) => Some(attribute_name(&number_key(*value))),
         _ => None,
@@ -2400,7 +2400,7 @@ pub(crate) fn primitive_constant(expr: &Expr) -> Option<Constant> {
         Expr::Bool(value, _) => Constant::Bool(*value),
         Expr::Int(value, _) => number_constant(*value as f64),
         Expr::Float(value, _) => Constant::float(*value),
-        Expr::Str(value, _) => Constant::Str(value.clone()),
+        Expr::Str(value, _) => Constant::Str(value.to_py_string()),
         Expr::Unary { op: UnaryOp::Minus, arg, .. } => match &**arg {
             Expr::Int(value, _) => number_constant(-(*value as f64)),
             Expr::Float(value, _) => Constant::float(-value),
@@ -2411,7 +2411,7 @@ pub(crate) fn primitive_constant(expr: &Expr) -> Option<Constant> {
 }
 
 /// Appends the names a binding pattern declares.
-pub fn pattern_names<'p>(pat: &'p Pattern, names: &mut Vec<&'p str>) {
+pub fn pattern_names<'p>(pat: &'p Pattern<'p>, names: &mut Vec<&'p str>) {
     match pat {
         Pattern::Ident(name, _) => names.push(name),
         Pattern::Array { elems, .. } => {
@@ -2423,7 +2423,7 @@ pub fn pattern_names<'p>(pat: &'p Pattern, names: &mut Vec<&'p str>) {
             }
         }
         Pattern::Object { props, rest, .. } => {
-            for prop in props {
+            for prop in props.iter() {
                 pattern_names(&prop.value, names);
             }
             if let Some(rest) = rest {
@@ -2436,10 +2436,10 @@ pub fn pattern_names<'p>(pat: &'p Pattern, names: &mut Vec<&'p str>) {
 
 /// Appends the names a declaration statement binds (`var`/`let`/`const` patterns,
 /// function, class, enum and namespace names).
-pub(crate) fn declared_names<'p>(stmt: &'p Stmt, names: &mut Vec<&'p str>) {
+pub(crate) fn declared_names<'p>(stmt: &'p Stmt<'p>, names: &mut Vec<&'p str>) {
     match stmt {
         Stmt::VarDecl { decls, .. } => {
-            for decl in decls {
+            for decl in decls.iter() {
                 pattern_names(&decl.pat, names);
             }
         }
@@ -2484,24 +2484,24 @@ fn eval_enum(
     Some(match expr {
         Expr::Int(value, _) => EnumValue::Num(*value as f64),
         Expr::Float(value, _) => EnumValue::Num(*value),
-        Expr::Str(value, _) => EnumValue::Str(value.clone()),
+        Expr::Str(value, _) => EnumValue::Str(value.to_py_string()),
         Expr::Template {
             quasis,
             exprs,
             tag: None,
             ..
-        } if exprs.is_empty() => EnumValue::Str(quasis.first()?.cooked.clone()?),
-        Expr::Ident(member, _) => known.get(member)?.clone(),
+        } if exprs.is_empty() => EnumValue::Str(quasis.first()?.cooked?.to_py_string()),
+        Expr::Ident(member, _) => known.get(*member)?.clone(),
         Expr::Member {
             object,
             prop: MemberProp::Ident(member),
             optional: false,
             ..
         } => {
-            if let Expr::Ident(object, _) = object.as_ref()
-                && object.as_ref() == name
+            if let Expr::Ident(object, _) = *object
+                && *object == name
             {
-                known.get(member)?.clone()
+                known.get(*member)?.clone()
             } else {
                 table.const_enum_member(object, member)?.clone()
             }

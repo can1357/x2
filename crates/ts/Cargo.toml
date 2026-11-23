@@ -10,6 +10,6 @@ workspace = true
 
 [dependencies]
 abi.workspace = true
+bumpalo.workspace = true
 compiler.workspace = true
-# String literal values are `frontend::ast::PyString`, the payload of `compiler::Constant::Str`.
 frontend.workspace = true

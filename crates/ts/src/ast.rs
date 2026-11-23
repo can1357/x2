@@ -50,8 +50,8 @@
 //!
 //! # Strings
 //!
-//! Names (identifiers, property keys, labels, module specifiers) are `Box<str>`.
-//! String literal *values* are [`PyString`], the payload of `compiler::Constant::Str`,
+//! Names (identifiers, property keys, labels, module specifiers) borrow source or arena storage.
+//! String literal *values* are arena-backed [`Literal`]s, converted to the owned compiler value at code generation,
 //! because `JavaScript` strings may hold lone surrogates (`"\uD800"`); escaped
 //! surrogate pairs are combined into one astral code point by the lexer. A
 //! string literal used as a name (`{ "a-b": 1 }`, `import { "x" as y }`, enum member
@@ -59,19 +59,17 @@
 //! a lone surrogate.
 
 use compiler::opflags;
-use frontend::ast::PyString;
-
-pub use crate::token::{Span, TemplateChunk};
+pub use crate::token::{Literal, Span, TemplateChunk};
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Program & statements
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// A whole source file.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Program {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Program<'a> {
     /// The top-level statements in source order.
-    pub body: Vec<Stmt>,
+    pub body: &'a [Stmt<'a>],
     /// Whether the file is an ES module (`Mode::Module`): `import`/`export` and
     /// top-level `await` are allowed. Scripts reject both at parse time.
     pub is_module: bool,
@@ -130,14 +128,14 @@ impl VarKind {
 }
 
 /// One `pattern = init` in a variable declaration.
-#[derive(Clone, Debug, PartialEq)]
-pub struct VarDeclarator {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VarDeclarator<'a> {
     /// The binding: a name or a destructuring pattern (never [`Pattern::Member`]).
-    pub pat: Pattern,
+    pub pat: Pattern<'a>,
     /// The initializer. `None` leaves a `var`/`let` binding `undefined`; a `const`
     /// always has one, except as the left side of `for…in`/`for…of`
     /// (see [`ForEachLeft`]).
-    pub init: Option<Expr>,
+    pub init: Option<Expr<'a>>,
     /// The binding's simple annotation, when `pat` is a name.
     pub type_hint: TypeHint,
     /// From the start of `pat` to the end of `init`.
@@ -145,16 +143,16 @@ pub struct VarDeclarator {
 }
 
 /// A statement or declaration.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Stmt {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stmt<'a> {
     /// `{ … }`: a block with its own lexical scope.
-    Block(Vec<Stmt>, Span),
+    Block(&'a [Stmt<'a>], Span),
     /// `var`/`let`/`const` declarations (at least one declarator).
     VarDecl {
         /// The declaring keyword.
         kind: VarKind,
         /// The declarators, in source order.
-        decls: Vec<VarDeclarator>,
+        decls: &'a [VarDeclarator<'a>],
         /// The whole declaration including the `;`.
         span: Span,
     },
@@ -162,9 +160,9 @@ pub enum Stmt {
     ///
     /// Hoisted: the binding is initialized with the function on entry to the
     /// enclosing function body, module, or (strict block-level function) block.
-    FuncDecl(FuncDecl),
+    FuncDecl(FuncDecl<'a>),
     /// `class C {}`: a `let`-like binding initialized when the statement runs.
-    ClassDecl(ClassDecl),
+    ClassDecl(ClassDecl<'a>),
     /// `enum E { A, B = 5, C = "c" }` and `const enum E { … }`.
     ///
     /// A regular enum binds `E` (like `var`, merging with an earlier enum or namespace
@@ -176,11 +174,11 @@ pub enum Stmt {
     /// generator decides whether to also emit the object.
     EnumDecl {
         /// The enum's name.
-        name: Box<str>,
+        name: &'a str,
         /// Whether it was declared `const enum`.
         is_const: bool,
         /// The members in source order.
-        members: Vec<EnumMember>,
+        members: &'a [EnumMember<'a>],
         /// The whole declaration.
         span: Span,
     },
@@ -194,65 +192,65 @@ pub enum Stmt {
     /// default exports; only [`ExportDecl::Named`] with `decl: Some(_)`.
     NamespaceDecl {
         /// The (single, undotted) name.
-        name: Box<str>,
+        name: &'a str,
         /// The body, types erased; never empty (non-instantiated namespaces are
         /// dropped by the parser).
-        body: Vec<Stmt>,
+        body: &'a [Stmt<'a>],
         /// The whole declaration.
         span: Span,
     },
     /// `import …;` (modules only).
-    Import(ImportDecl),
+    Import(ImportDecl<'a>),
     /// `export …;` (modules only, plus member exports inside a namespace body).
-    Export(ExportDecl, Span),
+    Export(ExportDecl<'a>, Span),
     /// An expression statement. The span includes the `;` when present.
-    Expr(Expr, Span),
+    Expr(Expr<'a>, Span),
     /// `;` on its own.
     Empty(Span),
     /// `return;` / `return expr;` (function bodies only).
-    Return(Option<Expr>, Span),
+    Return(Option<Expr<'a>>, Span),
     /// `throw expr;`
-    Throw(Expr, Span),
+    Throw(Expr<'a>, Span),
     /// `break;` / `break label;`
-    Break(Option<Box<str>>, Span),
+    Break(Option<&'a str>, Span),
     /// `continue;` / `continue label;` (the label always names a loop).
-    Continue(Option<Box<str>>, Span),
+    Continue(Option<&'a str>, Span),
     /// `label: body`. `break label` leaves `body`; when `body` is a loop (possibly
     /// through further labels), `continue label` continues it.
     Labeled {
         /// The label name.
-        label: Box<str>,
+        label: &'a str,
         /// The labelled statement.
-        body: Box<Stmt>,
+        body: &'a Stmt<'a>,
         /// From the label to the end of `body`.
         span: Span,
     },
     /// `if (test) consequent else alternate`.
     If {
         /// The condition.
-        test: Expr,
+        test: Expr<'a>,
         /// Runs when `test` is truthy.
-        consequent: Box<Stmt>,
+        consequent: &'a Stmt<'a>,
         /// Runs otherwise, if present.
-        alternate: Option<Box<Stmt>>,
+        alternate: Option<&'a Stmt<'a>>,
         /// The whole statement.
         span: Span,
     },
     /// `while (test) body`.
     While {
         /// The loop condition, checked before each iteration.
-        test: Expr,
+        test: Expr<'a>,
         /// The loop body.
-        body: Box<Stmt>,
+        body: &'a Stmt<'a>,
         /// The whole statement.
         span: Span,
     },
     /// `do body while (test);`
     DoWhile {
         /// The loop body.
-        body: Box<Stmt>,
+        body: &'a Stmt<'a>,
         /// The loop condition, checked after each iteration.
-        test: Expr,
+        test: Expr<'a>,
         /// The whole statement.
         span: Span,
     },
@@ -262,13 +260,13 @@ pub enum Stmt {
     /// observable when a closure captures them).
     For {
         /// The initializer clause.
-        init: Option<ForInit>,
+        init: Option<ForInit<'a>>,
         /// The condition; `None` loops forever.
-        test: Option<Expr>,
+        test: Option<Expr<'a>>,
         /// The update expression, run after each iteration and `continue`.
-        update: Option<Expr>,
+        update: Option<Expr<'a>>,
         /// The loop body.
-        body: Box<Stmt>,
+        body: &'a Stmt<'a>,
         /// The whole statement.
         span: Span,
     },
@@ -276,11 +274,11 @@ pub enum Stmt {
     /// (own and inherited), skipping the loop when `right` is `null`/`undefined`.
     ForIn {
         /// The binding or target receiving each key.
-        left: ForEachLeft,
+        left: ForEachLeft<'a>,
         /// The object whose keys are enumerated.
-        right: Expr,
+        right: Expr<'a>,
         /// The loop body.
-        body: Box<Stmt>,
+        body: &'a Stmt<'a>,
         /// The whole statement.
         span: Span,
     },
@@ -289,11 +287,11 @@ pub enum Stmt {
         /// Whether this is `for await` (async functions and module top level only).
         is_await: bool,
         /// The binding or target receiving each value.
-        left: ForEachLeft,
+        left: ForEachLeft<'a>,
         /// The iterable.
-        right: Expr,
+        right: Expr<'a>,
         /// The loop body.
-        body: Box<Stmt>,
+        body: &'a Stmt<'a>,
         /// The whole statement.
         span: Span,
     },
@@ -301,9 +299,9 @@ pub enum Stmt {
     /// the whole case block is one lexical scope.
     Switch {
         /// The value compared against each case.
-        discriminant: Expr,
+        discriminant: Expr<'a>,
         /// The cases in source order (at most one `default`, anywhere).
-        cases: Vec<SwitchCase>,
+        cases: &'a [SwitchCase<'a>],
         /// The whole statement.
         span: Span,
     },
@@ -311,11 +309,11 @@ pub enum Stmt {
     /// and `finalizer` is present.
     Try {
         /// The protected block.
-        block: Vec<Stmt>,
+        block: &'a [Stmt<'a>],
         /// The `catch` clause.
-        handler: Option<CatchClause>,
+        handler: Option<CatchClause<'a>>,
         /// The `finally` block.
-        finalizer: Option<Vec<Stmt>>,
+        finalizer: Option<&'a [Stmt<'a>]>,
         /// The whole statement.
         span: Span,
     },
@@ -324,57 +322,57 @@ pub enum Stmt {
 }
 
 /// The first clause of a `for (;;)` loop.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ForInit {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ForInit<'a> {
     /// `for (let i = 0, j = 1; …)`.
     VarDecl {
         /// The declaring keyword.
         kind: VarKind,
         /// The declarators (at least one).
-        decls: Vec<VarDeclarator>,
+        decls: &'a [VarDeclarator<'a>],
         /// From the keyword to the last declarator.
         span: Span,
     },
     /// `for (i = 0; …)`: an expression evaluated once.
-    Expr(Expr),
+    Expr(Expr<'a>),
 }
 
 /// What receives each key or value in `for…in` / `for…of`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ForEachLeft {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ForEachLeft<'a> {
     /// `for (const [k, v] of …)`: a fresh binding per iteration (no initializer).
     VarDecl {
         /// The declaring keyword.
         kind: VarKind,
         /// The binding (never [`Pattern::Member`]).
-        pat: Pattern,
+        pat: Pattern<'a>,
         /// From the keyword to the end of `pat`.
         span: Span,
     },
     /// `for (x of …)`, `for (obj.prop in …)`, `for ([a, b] of …)`: an existing
     /// target assigned each iteration.
-    Pattern(Pattern),
+    Pattern(Pattern<'a>),
 }
 
 /// One `case test:` or `default:` clause.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SwitchCase {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwitchCase<'a> {
     /// The case value; `None` for `default`.
-    pub test: Option<Expr>,
+    pub test: Option<Expr<'a>>,
     /// The statements up to the next clause (falling through when it lacks `break`).
-    pub body: Vec<Stmt>,
+    pub body: &'a [Stmt<'a>],
     /// From `case`/`default` to the end of the last statement.
     pub span: Span,
 }
 
 /// The `catch (param) { body }` clause of a `try`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CatchClause {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CatchClause<'a> {
     /// The binding of the thrown value; `None` for `catch { … }`. Bound like `let` in
     /// a scope enclosing `body`.
-    pub param: Option<Pattern>,
+    pub param: Option<Pattern<'a>>,
     /// The handler body.
-    pub body: Vec<Stmt>,
+    pub body: &'a [Stmt<'a>],
     /// From `catch` to the closing brace.
     pub span: Span,
 }
@@ -384,14 +382,14 @@ pub struct CatchClause {
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// A function declaration statement.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FuncDecl {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FuncDecl<'a> {
     /// The function's name (bound in the enclosing scope; also its `.name`).
-    pub name: Box<str>,
+    pub name: &'a str,
     /// The formal parameters.
-    pub params: Vec<Param>,
+    pub params: &'a [Param<'a>],
     /// The body statements.
-    pub body: Vec<Stmt>,
+    pub body: &'a [Stmt<'a>],
     /// `async function`.
     pub is_async: bool,
     /// `function*`.
@@ -401,16 +399,16 @@ pub struct FuncDecl {
 }
 
 /// A function expression, or an `export default function` declaration.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FuncExpr {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FuncExpr<'a> {
     /// The optional name. In a function expression it is bound only inside the
     /// function itself (read-only, for recursion). In
     /// [`ExportDecl::DefaultFunc`] it is a hoisted module-scope binding.
-    pub name: Option<Box<str>>,
+    pub name: Option<&'a str>,
     /// The formal parameters.
-    pub params: Vec<Param>,
+    pub params: &'a [Param<'a>],
     /// The body statements.
-    pub body: Vec<Stmt>,
+    pub body: &'a [Stmt<'a>],
     /// `async function`.
     pub is_async: bool,
     /// `function*`.
@@ -420,13 +418,13 @@ pub struct FuncExpr {
 }
 
 /// One formal parameter of a function, method, constructor or arrow.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Param {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Param<'a> {
     /// The binding: a name or destructuring pattern (never [`Pattern::Member`]).
-    pub pat: Pattern,
+    pub pat: Pattern<'a>,
     /// The default value, evaluated when the argument is missing or `undefined`; it
     /// sees earlier parameters. Always `None` when `is_rest`.
-    pub default: Option<Expr>,
+    pub default: Option<Expr<'a>>,
     /// `...rest`: collects the remaining arguments into an array (last parameter only).
     pub is_rest: bool,
     /// The property a `TypeScript` parameter property assigns:
@@ -434,7 +432,7 @@ pub struct Param {
     /// the constructor stores `this.x = x` after field initializers have run and before
     /// its body (see [`ClassMember::Constructor`]). Only ever `Some` on constructor
     /// parameters that are plain names.
-    pub prop_assign: Option<Box<str>>,
+    pub prop_assign: Option<&'a str>,
     /// The parameter's simple annotation, when `pat` is a name.
     pub type_hint: TypeHint,
     /// The whole parameter including modifiers and default.
@@ -442,29 +440,29 @@ pub struct Param {
 }
 
 /// A class declaration statement.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClassDecl {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassDecl<'a> {
     /// The class name (bound like `let` in the enclosing scope, and read-only
     /// inside the class body).
-    pub name: Box<str>,
+    pub name: &'a str,
     /// The `extends` expression, evaluated once before the class is created.
-    pub super_class: Option<Box<Expr>>,
+    pub super_class: Option<&'a Expr<'a>>,
     /// The members in source order.
-    pub members: Vec<ClassMember>,
+    pub members: &'a [ClassMember<'a>],
     /// From `class` (or `abstract`) to the closing brace.
     pub span: Span,
 }
 
 /// A class expression, or an `export default class` declaration.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClassExpr {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassExpr<'a> {
     /// The optional name. In a class expression it is bound only inside the class
     /// body. In [`ExportDecl::DefaultClass`] it is a module-scope binding.
-    pub name: Option<Box<str>>,
+    pub name: Option<&'a str>,
     /// The `extends` expression, evaluated once before the class is created.
-    pub super_class: Option<Box<Expr>>,
+    pub super_class: Option<&'a Expr<'a>>,
     /// The members in source order.
-    pub members: Vec<ClassMember>,
+    pub members: &'a [ClassMember<'a>],
     /// From `class` to the closing brace.
     pub span: Span,
 }
@@ -475,8 +473,8 @@ pub struct ClassExpr {
 /// constructor entry for a base class and right after `super(…)` returns for a
 /// derived class; static fields and static blocks run in source order once the class
 /// object exists, with `this` bound to the class.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ClassMember {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClassMember<'a> {
     /// `constructor(params) { body }` (at most one per class; parsed from a
     /// non-static method whose key is the name or string `constructor`). A derived
     /// class without one behaves as `constructor(...args) { super(...args); }`.
@@ -485,16 +483,16 @@ pub enum ClassMember {
     /// ([`Param::prop_assign`]) in parameter order, then `body`.
     Constructor {
         /// The formal parameters.
-        params: Vec<Param>,
+        params: &'a [Param<'a>],
         /// The body statements.
-        body: Vec<Stmt>,
+        body: &'a [Stmt<'a>],
         /// From `constructor` to the closing brace.
         span: Span,
     },
     /// A method, getter or setter.
     Method {
         /// The member name (may be [`PropKey::Private`] or computed).
-        key: PropKey,
+        key: PropKey<'a>,
         /// Plain method, `get` or `set`.
         kind: MethodKind,
         /// `static`: defined on the class rather than the prototype.
@@ -504,9 +502,9 @@ pub enum ClassMember {
         /// `*`.
         is_generator: bool,
         /// The formal parameters.
-        params: Vec<Param>,
+        params: &'a [Param<'a>],
         /// The body statements.
-        body: Vec<Stmt>,
+        body: &'a [Stmt<'a>],
         /// From the first modifier to the closing brace.
         span: Span,
     },
@@ -514,17 +512,17 @@ pub enum ClassMember {
     Field {
         /// The field name (may be [`PropKey::Private`] or computed; a computed key is
         /// evaluated once, when the class is created).
-        key: PropKey,
+        key: PropKey<'a>,
         /// `static`: a property of the class itself.
         is_static: bool,
         /// The initializer, evaluated per instance (or once for static) with `this`
         /// bound to the instance (or class).
-        value: Option<Expr>,
+        value: Option<Expr<'a>>,
         /// From the first modifier to the `;`.
         span: Span,
     },
     /// `static { … }`: runs once when the class is created, `this` bound to the class.
-    StaticBlock(Vec<Stmt>, Span),
+    StaticBlock(&'a [Stmt<'a>], Span),
 }
 
 /// Whether an accessor-capable member is a plain method, a getter or a setter.
@@ -539,29 +537,29 @@ pub enum MethodKind {
 }
 
 /// The name of a property, class member, or destructured property.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PropKey {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PropKey<'a> {
     /// An `IdentifierName` (reserved words included): `{ class: 1 }`, `x() {}`.
-    Ident(Box<str>),
+    Ident(&'a str),
     /// A string literal key: `{ "a-b": 1 }`.
-    Str(Box<str>),
+    Str(&'a str),
     /// A numeric literal key: `{ 1: a, 1.5: b }`. The property name is the number's
     /// canonical `ToString` (`1` → `"1"`, `1.5` → `"1.5"`, `1e21` → `"1e+21"`). A
     /// decimal `BigInt` key is turned into [`PropKey::Str`] by the parser.
     Num(f64),
     /// `[expr]`: evaluated, then converted with `ToPropertyKey`.
-    Computed(Box<Expr>),
+    Computed(&'a Expr<'a>),
     /// A private name `#x` (class members only); the payload omits the `#`.
-    Private(Box<str>),
+    Private(&'a str),
 }
 
 /// One member of an `enum`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EnumMember {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnumMember<'a> {
     /// The member name (an identifier or a string literal's value).
-    pub name: Box<str>,
+    pub name: &'a str,
     /// The initializer; `None` auto-increments (see [`Stmt::EnumDecl`]).
-    pub init: Option<Expr>,
+    pub init: Option<Expr<'a>>,
     /// The whole member.
     pub span: Span,
 }
@@ -576,34 +574,34 @@ pub struct EnumMember {
 /// referenced outside erased type positions (the scope analyzer sees no runtime use
 /// of it), and drops the whole import when it had specifiers and all were elided.
 /// `import "mod";` (no specifiers) always runs for its side effects.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportDecl {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportDecl<'a> {
     /// What the import binds (empty for `import "mod";`). Each local name is bound
     /// read-only in module scope, hoisted.
-    pub specifiers: Vec<ImportSpecifier>,
+    pub specifiers: &'a [ImportSpecifier<'a>],
     /// The module specifier string (`"./util"`, `"math"`).
-    pub source: Box<str>,
+    pub source: &'a str,
     /// The `type` import attribute (`with { type: "json" }`): the loader Bun uses for the
     /// module, overriding its file extension.
-    pub with_type: Option<Box<str>>,
+    pub with_type: Option<&'a str>,
     /// The whole declaration.
     pub span: Span,
 }
 
 /// One binding created by an `import`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImportSpecifier {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportSpecifier<'a> {
     /// `import local from "m"`: the module's `default` export.
-    Default(Box<str>),
+    Default(&'a str),
     /// `import * as local from "m"`, and `TypeScript`'s
     /// `import local = require("m")`: the module object itself.
-    Namespace(Box<str>),
+    Namespace(&'a str),
     /// `import { imported as local } from "m"` (`local == imported` without `as`).
     Named {
         /// The export name in the source module (may come from a string literal).
-        imported: Box<str>,
+        imported: &'a str,
         /// The local binding.
-        local: Box<str>,
+        local: &'a str,
     },
 }
 
@@ -613,8 +611,8 @@ pub enum ImportSpecifier {
 /// binding. Like `tsc`, code generation skips an [`ExportSpecifier`] (without
 /// `source`) whose local name has no runtime binding in module scope, i.e. one that
 /// named an erased type.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ExportDecl {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportDecl<'a> {
     /// Either `export <declaration>` or `export { a, b as c } [from "m"]`.
     ///
     /// - `export const x = 1;`, `export function f() {}`, `export class C {}`,
@@ -629,50 +627,50 @@ pub enum ExportDecl {
     ///   binding them locally; `source` is `Some`.
     Named {
         /// The exported declaration.
-        decl: Option<Box<Stmt>>,
+        decl: Option<&'a Stmt<'a>>,
         /// The `{ … }` list.
-        specifiers: Vec<ExportSpecifier>,
+        specifiers: &'a [ExportSpecifier<'a>],
         /// The `from "m"` module specifier.
-        source: Option<Box<str>>,
+        source: Option<&'a str>,
         /// The `type` import attribute of `from "m"`.
-        with_type: Option<Box<str>>,
+        with_type: Option<&'a str>,
     },
     /// `export default expr;` (also `TypeScript`'s `export = expr;`): evaluates `expr`
     /// once, in source order, and exports it as `default`.
-    DefaultExpr(Box<Expr>),
+    DefaultExpr(&'a Expr<'a>),
     /// `export default function [name]() {}`: a hoisted declaration exported as
     /// `default`, also bound locally as `name` when named. Its `.name` is `name`, or
     /// `"default"` when anonymous.
-    DefaultFunc(FuncExpr),
+    DefaultFunc(FuncExpr<'a>),
     /// `export default class [Name] {}`: a declaration exported as `default`, also
     /// bound locally as `Name` when named. Its `.name` is `Name`, or `"default"` when
     /// anonymous.
-    DefaultClass(ClassExpr),
+    DefaultClass(ClassExpr<'a>),
     /// `export declare var|let|const|function|class|enum|namespace …` inside a namespace
     /// body: each name, with its identifier span, is an exported member with no runtime
     /// initialization; unqualified references read and write the namespace object's
     /// property. At module top level, and for type-only declarations, `export declare`
     /// is erased instead.
-    Declare(Vec<(Box<str>, Span)>),
+    Declare(&'a [(&'a str, Span)]),
     /// `export * from "m";` (re-exports every export of `m` except `default`) or
     /// `export * as ns from "m";` (exports `m`'s module object as `ns`).
     All {
         /// The `as ns` name.
-        alias: Option<Box<str>>,
+        alias: Option<&'a str>,
         /// The module specifier.
-        source: Box<str>,
+        source: &'a str,
         /// The `type` import attribute.
-        with_type: Option<Box<str>>,
+        with_type: Option<&'a str>,
     },
 }
 
 /// One `local as exported` entry of an `export { … }` list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportSpecifier {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportSpecifier<'a> {
     /// The local binding, or with a `source`, the name exported by that module.
-    pub local: Box<str>,
+    pub local: &'a str,
     /// The name this module exports it as (`local` without `as`; may be `default`).
-    pub exported: Box<str>,
+    pub exported: &'a str,
     /// The specifier's source text.
     pub span: Span,
 }
@@ -683,58 +681,58 @@ pub struct ExportSpecifier {
 
 /// A binding or assignment target: a name, destructuring, or (assignment only) a
 /// member expression.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Pattern {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pattern<'a> {
     /// A plain name.
-    Ident(Box<str>, Span),
+    Ident(&'a str, Span),
     /// `[a, , b = 1, ...rest]`: reads its source through the iterator protocol.
     Array {
         /// The elements; `None` is a hole that skips one value. A
         /// [`ArrayPatElem::Rest`] can only be last.
-        elems: Vec<Option<ArrayPatElem>>,
+        elems: &'a [Option<ArrayPatElem<'a>>],
         /// From `[` to `]`.
         span: Span,
     },
     /// `{ a, b: c, [k]: d = 1, ...rest }`: throws `TypeError` on `null`/`undefined`.
     Object {
         /// The properties in source order.
-        props: Vec<ObjectPatProp>,
+        props: &'a [ObjectPatProp<'a>],
         /// `...rest`: a new object with the remaining own enumerable properties
         /// (always a name in declarations; any target in assignments).
-        rest: Option<Box<Pattern>>,
+        rest: Option<&'a Pattern<'a>>,
         /// From `{` to `}`.
         span: Span,
     },
     /// A member-expression target, only in assignment destructuring and the
     /// [`ForEachLeft::Pattern`] of a `for…in`/`for…of`: `[a.x, b[0]] = …`. The
     /// expression is always an (unoptional) [`Expr::Member`].
-    Member(Box<Expr>, Span),
+    Member(&'a Expr<'a>, Span),
 }
 
 /// A non-hole element of an array pattern.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ArrayPatElem {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArrayPatElem<'a> {
     /// `pat` or `pat = default` (`default` applies when the value is `undefined`).
     Elem {
         /// The target.
-        pat: Pattern,
+        pat: Pattern<'a>,
         /// The default value.
-        default: Option<Expr>,
+        default: Option<Expr<'a>>,
     },
     /// `...pat`: an array of the remaining values.
-    Rest(Box<Pattern>),
+    Rest(&'a Pattern<'a>),
 }
 
 /// One `key: value = default` entry of an object pattern.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ObjectPatProp {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObjectPatProp<'a> {
     /// The property read from the source (never [`PropKey::Private`]).
-    pub key: PropKey,
+    pub key: PropKey<'a>,
     /// The target. Shorthand `{ a }` / `{ a = 1 }` has `key` [`PropKey::Ident`]`("a")`
     /// and `value` [`Pattern::Ident`]`("a")`.
-    pub value: Pattern,
+    pub value: Pattern<'a>,
     /// The default value, used when the property is `undefined`.
-    pub default: Option<Expr>,
+    pub default: Option<Expr<'a>>,
     /// The whole entry.
     pub span: Span,
 }
@@ -744,8 +742,8 @@ pub struct ObjectPatProp {
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// An expression.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Expr {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Expr<'a> {
     /// `null`.
     Null(Span),
     /// A read of the global `undefined`. The parser lowers every identifier
@@ -763,20 +761,20 @@ pub enum Expr {
     Float(f64, Span),
     /// A `BigInt` literal, spelled as [`crate::token::TokenKind::BigInt`] keeps it
     /// (digits without separators or `n`, radix prefix kept).
-    BigInt(Box<str>, Span),
+    BigInt(&'a str, Span),
     /// A string literal's value.
-    Str(PyString, Span),
+    Str(Literal<'a>, Span),
     /// A regular expression literal: a new `RegExp` object per evaluation.
     Regex {
         /// The pattern source between the slashes.
-        pattern: Box<str>,
+        pattern: &'a str,
         /// The flags after the closing slash.
-        flags: Box<str>,
+        flags: &'a str,
         /// The literal.
         span: Span,
     },
     /// A reference to a binding.
-    Ident(Box<str>, Span),
+    Ident(&'a str, Span),
     /// `this`. Inside an arrow function it is the enclosing function's (or class
     /// field initializer's / module's) `this`.
     This(Span),
@@ -784,9 +782,9 @@ pub enum Expr {
     /// or the `callee` of an [`Expr::Call`] (`super(…)` in a derived constructor).
     Super(Span),
     /// `[a, , ...b]`.
-    Array(Vec<ArrayElem>, Span),
+    Array(&'a [ArrayElem<'a>], Span),
     /// `{ a: 1, b, m() {}, get g() {}, ...o }`.
-    Object(Vec<ObjectProp>, Span),
+    Object(&'a [ObjectProp<'a>], Span),
     /// A template literal `` `a${x}b` ``, optionally tagged (`` tag`a${x}b` ``).
     ///
     /// Untagged, it concatenates `quasis[0]`, `ToString(exprs[0])`, `quasis[1]`, ….
@@ -796,11 +794,11 @@ pub enum Expr {
     Template {
         /// The literal pieces; always `exprs.len() + 1` of them. Untagged templates
         /// always have `cooked: Some(_)`.
-        quasis: Vec<TemplateChunk>,
+        quasis: &'a [TemplateChunk<'a>],
         /// The substitutions.
-        exprs: Vec<Expr>,
+        exprs: &'a [Expr<'a>],
         /// The tag function.
-        tag: Option<Box<Expr>>,
+        tag: Option<&'a Expr<'a>>,
         /// From the tag (or the opening backtick) to the closing backtick.
         span: Span,
     },
@@ -809,7 +807,7 @@ pub enum Expr {
         /// The operator.
         op: UnaryOp,
         /// The operand.
-        arg: Box<Expr>,
+        arg: &'a Expr<'a>,
         /// The whole expression.
         span: Span,
     },
@@ -821,7 +819,7 @@ pub enum Expr {
         /// converted with `ToNumeric`).
         prefix: bool,
         /// The target.
-        arg: Box<Expr>,
+        arg: &'a Expr<'a>,
         /// The whole expression.
         span: Span,
     },
@@ -830,9 +828,9 @@ pub enum Expr {
         /// The operator.
         op: BinaryOp,
         /// The left operand, evaluated first.
-        left: Box<Expr>,
+        left: &'a Expr<'a>,
         /// The right operand.
-        right: Box<Expr>,
+        right: &'a Expr<'a>,
         /// The whole expression.
         span: Span,
     },
@@ -842,20 +840,20 @@ pub enum Expr {
         /// The operator.
         op: LogicalOp,
         /// The left operand.
-        left: Box<Expr>,
+        left: &'a Expr<'a>,
         /// The right operand.
-        right: Box<Expr>,
+        right: &'a Expr<'a>,
         /// The whole expression.
         span: Span,
     },
     /// `test ? consequent : alternate`.
     Conditional {
         /// The condition.
-        test: Box<Expr>,
+        test: &'a Expr<'a>,
         /// The value when `test` is truthy.
-        consequent: Box<Expr>,
+        consequent: &'a Expr<'a>,
         /// The value otherwise.
-        alternate: Box<Expr>,
+        alternate: &'a Expr<'a>,
         /// The whole expression.
         span: Span,
     },
@@ -866,18 +864,18 @@ pub enum Expr {
         /// `right` and stores when `left`'s current value calls for it).
         op: AssignOp,
         /// The target. Only [`AssignOp::Assign`] allows [`AssignTarget::Pattern`].
-        left: AssignTarget,
+        left: AssignTarget<'a>,
         /// The value.
-        right: Box<Expr>,
+        right: &'a Expr<'a>,
         /// The whole expression.
         span: Span,
     },
     /// `object.prop`, `object[expr]`, `object.#priv`, and their `?.` forms.
     Member {
         /// The object (may be [`Expr::Super`]).
-        object: Box<Expr>,
+        object: &'a Expr<'a>,
         /// The property.
-        prop: MemberProp,
+        prop: MemberProp<'a>,
         /// Whether `?.` precedes this access (`a?.b`, `a?.[k]`); such a node always
         /// lies on the spine of an enclosing [`Expr::OptionalChain`].
         optional: bool,
@@ -892,9 +890,9 @@ pub enum Expr {
     /// is a [`Expr::Sequence`] callee, hence a plain call.
     Call {
         /// The function.
-        callee: Box<Expr>,
+        callee: &'a Expr<'a>,
         /// The arguments.
-        args: Vec<CallArg>,
+        args: &'a [CallArg<'a>],
         /// Whether this is `callee?.(args)`; such a node always lies on the spine of
         /// an enclosing [`Expr::OptionalChain`].
         optional: bool,
@@ -904,38 +902,38 @@ pub enum Expr {
     /// `new callee(args)` (`new C` without parentheses has no arguments).
     New {
         /// The constructor.
-        callee: Box<Expr>,
+        callee: &'a Expr<'a>,
         /// The arguments.
-        args: Vec<CallArg>,
+        args: &'a [CallArg<'a>],
         /// The whole expression.
         span: Span,
     },
     /// A function expression.
-    FuncExpr(FuncExpr),
+    FuncExpr(FuncExpr<'a>),
     /// `(params) => body` / `async (params) => body`.
     ///
     /// Arrows have no own `this`, `arguments`, `super` or `new.target`: they resolve
     /// those lexically, like any captured variable.
     Arrow {
         /// The formal parameters.
-        params: Vec<Param>,
+        params: &'a [Param<'a>],
         /// The body.
-        body: ArrowBody,
+        body: ArrowBody<'a>,
         /// `async`.
         is_async: bool,
         /// From the parameters (or `async`) to the end of the body.
         span: Span,
     },
     /// A class expression.
-    ClassExpr(ClassExpr),
+    ClassExpr(ClassExpr<'a>),
     /// `a, b, c` (at least two expressions): evaluates all, yields the last.
-    Sequence(Vec<Expr>, Span),
+    Sequence(&'a [Expr<'a>], Span),
     /// `await expr` (async functions and module top level).
-    Await(Box<Expr>, Span),
+    Await(&'a Expr<'a>, Span),
     /// `yield`, `yield expr`, `yield* expr` (generators).
     Yield {
         /// The yielded value; `None` yields `undefined`.
-        arg: Option<Box<Expr>>,
+        arg: Option<&'a Expr<'a>>,
         /// `yield*`: delegates to the iterable `arg` (always `Some`).
         delegate: bool,
         /// The whole expression.
@@ -952,47 +950,47 @@ pub enum Expr {
     /// `a?.b.c(d)` is one chain; `(a?.b).c` is a [`Expr::Member`] whose object is an
     /// `OptionalChain`. Only `delete`, a call, or a member access may take an
     /// `OptionalChain` as operand; it is never an assignment target.
-    OptionalChain(Box<Expr>, Span),
+    OptionalChain(&'a Expr<'a>, Span),
     /// `new.target` (non-arrow functions; arrows resolve it lexically).
     NewTarget(Span),
     /// `import.meta` (modules).
     ImportMeta(Span),
     /// `import(specifier)`: a promise of the module object.
-    ImportCall(Box<Expr>, Option<Box<Expr>>, Span),
+    ImportCall(&'a Expr<'a>, Option<&'a Expr<'a>>, Span),
     /// `#name in obj`: whether `obj` has the private member `#name` of the enclosing
     /// class (a `TypeError` when `obj` is not an object).
     PrivateIn {
         /// The private name without `#`.
-        name: Box<str>,
+        name: &'a str,
         /// The object tested.
-        right: Box<Expr>,
+        right: &'a Expr<'a>,
         /// The whole expression.
         span: Span,
     },
 }
 
 /// One element of an array literal.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ArrayElem {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArrayElem<'a> {
     /// An ordinary element.
-    Expr(Expr),
+    Expr(Expr<'a>),
     /// `...iterable`: every value the iterable produces.
-    Spread(Expr),
+    Spread(Expr<'a>),
     /// An elision `[a, , b]` (a missing index, not an `undefined` element).
     Hole,
 }
 
 /// One entry of an object literal.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ObjectProp {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ObjectProp<'a> {
     /// `key: value`, and shorthand `a` (key [`PropKey::Ident`]`("a")`, value
     /// [`Expr::Ident`]`("a")`). A non-computed `__proto__: value` (not shorthand)
     /// sets the new object's prototype instead of defining a property.
     KeyValue {
         /// The property name (never [`PropKey::Private`]).
-        key: PropKey,
+        key: PropKey<'a>,
         /// The property value.
-        value: Expr,
+        value: Expr<'a>,
         /// The whole entry.
         span: Span,
     },
@@ -1000,7 +998,7 @@ pub enum ObjectProp {
     /// to the object's prototype.
     Method {
         /// The property name (never [`PropKey::Private`]).
-        key: PropKey,
+        key: PropKey<'a>,
         /// Plain method, getter or setter.
         kind: MethodKind,
         /// `async`.
@@ -1008,58 +1006,58 @@ pub enum ObjectProp {
         /// `*`.
         is_generator: bool,
         /// The formal parameters.
-        params: Vec<Param>,
+        params: &'a [Param<'a>],
         /// The body statements.
-        body: Vec<Stmt>,
+        body: &'a [Stmt<'a>],
         /// The whole entry.
         span: Span,
     },
     /// `...obj`: copies `obj`'s own enumerable properties (nothing for
     /// `null`/`undefined`).
-    Spread(Expr, Span),
+    Spread(Expr<'a>, Span),
 }
 
 /// The property of an [`Expr::Member`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum MemberProp {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MemberProp<'a> {
     /// `.name` (any `IdentifierName`, reserved words included).
-    Ident(Box<str>),
+    Ident(&'a str),
     /// `.#name`; the payload omits the `#`.
-    Private(Box<str>),
+    Private(&'a str),
     /// `[expr]`, converted with `ToPropertyKey`.
-    Computed(Box<Expr>),
+    Computed(&'a Expr<'a>),
 }
 
 /// One argument of a call or `new`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CallArg {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CallArg<'a> {
     /// An ordinary argument.
-    Expr(Expr),
+    Expr(Expr<'a>),
     /// `...iterable`: every value the iterable produces.
-    Spread(Expr),
+    Spread(Expr<'a>),
 }
 
 /// The body of an arrow function.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ArrowBody {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArrowBody<'a> {
     /// `=> expr`: returns the expression's value.
-    Expr(Box<Expr>),
+    Expr(&'a Expr<'a>),
     /// `=> { … }`.
-    Block(Vec<Stmt>),
+    Block(&'a [Stmt<'a>]),
 }
 
 /// The left side of an [`Expr::Assign`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum AssignTarget {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AssignTarget<'a> {
     /// `x = …` (also every compound and logical assignment to a name).
-    Ident(Box<str>, Span),
+    Ident(&'a str, Span),
     /// `a.b = …`, `a[k] += …`, `this.#x ??= …`; always an (unoptional)
     /// [`Expr::Member`], possibly with a [`Expr::Super`] object.
-    Member(Box<Expr>),
+    Member(&'a Expr<'a>),
     /// Destructuring assignment `[a, b] = …` / `({ a, b } = …)`; always a
     /// [`Pattern::Array`] or [`Pattern::Object`] at the top. Only with
     /// [`AssignOp::Assign`]. The expression's value is the right-hand side.
-    Pattern(Pattern),
+    Pattern(Pattern<'a>),
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1291,7 +1289,7 @@ impl AssignOp {
 // Span accessors
 // ═════════════════════════════════════════════════════════════════════════════
 
-impl Stmt {
+impl Stmt<'_> {
     /// The statement's source span.
     pub const fn span(&self) -> Span {
         match self {
@@ -1323,7 +1321,7 @@ impl Stmt {
     }
 }
 
-impl Pattern {
+impl Pattern<'_> {
     /// The pattern's source span.
     pub const fn span(&self) -> Span {
         match self {
@@ -1335,7 +1333,7 @@ impl Pattern {
     }
 }
 
-impl AssignTarget {
+impl AssignTarget<'_> {
     /// The target's source span.
     pub fn span(&self) -> Span {
         match self {
@@ -1346,7 +1344,7 @@ impl AssignTarget {
     }
 }
 
-impl Expr {
+impl Expr<'_> {
     /// The expression's source span.
     pub const fn span(&self) -> Span {
         match self {

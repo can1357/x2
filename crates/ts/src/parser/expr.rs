@@ -8,7 +8,7 @@
 //! head (`<T>(params): R =>`) and rewinding when it is not one.
 
 use super::types::is_start_of_expression;
-use super::{PResult, Parser, skip_balanced};
+use super::{BumpVec, PResult, ParseArena, Parser, node, skip_balanced};
 use crate::ast::*;
 use crate::token::{Span, TokenKind};
 use crate::{CompileError, Mode};
@@ -31,8 +31,8 @@ enum BinOp {
 const PARAM_PROPERTY_MODIFIERS: [&str; 5] = ["public", "private", "protected", "readonly", "override"];
 
 /// An identifier reference, with `undefined` lowered to [`Expr::Undefined`].
-pub(super) fn ident_expr(name: Box<str>, span: Span) -> Expr {
-    if &*name == "undefined" {
+pub(super) fn ident_expr<'a>(name: &'a str, span: Span) -> Expr<'a> {
+    if name == "undefined" {
         Expr::Undefined(span)
     } else {
         Expr::Ident(name, span)
@@ -89,49 +89,49 @@ fn bigint_to_decimal(text: &str) -> String {
 }
 
 /// Whether `expr` starts exactly at `first`, i.e. is not wrapped in parentheses.
-const fn is_bare(expr: &Expr, first: Span) -> bool {
+const fn is_bare<'a>(expr: &Expr<'a>, first: Span) -> bool {
     expr.span().start == first.start
 }
 
 /// Converts an expression parsed with the cover grammar into an assignment
 /// pattern (`[a, b.c = 1, ...d]`, `{ a, b: [c] = [], ...e }`).
-pub(super) fn expr_to_pattern(expr: Expr) -> PResult<Pattern> {
+pub(super) fn expr_to_pattern<'a>(arena: &'a ParseArena, expr: Expr<'a>) -> PResult<Pattern<'a>> {
     match expr {
         Expr::Ident(name, span) => Ok(Pattern::Ident(name, span)),
         Expr::Member {
             optional: false, ..
         } => {
             let span = expr.span();
-            Ok(Pattern::Member(Box::new(expr), span))
+            Ok(Pattern::Member(node(arena, expr), span))
         }
         Expr::Array(elems, span) => {
             let count = elems.len();
-            let mut out = Vec::with_capacity(count);
-            for (index, elem) in elems.into_iter().enumerate() {
+            let mut out = BumpVec::with_capacity_in(count, arena);
+            for (index, elem) in elems.iter().copied().enumerate() {
                 out.push(match elem {
                     ArrayElem::Hole => None,
                     ArrayElem::Spread(inner) => {
                         if index + 1 != count {
                             return Err(CompileError::at("a rest element must be last", inner.span()));
                         }
-                        Some(ArrayPatElem::Rest(Box::new(expr_to_pattern(inner)?)))
+                        Some(ArrayPatElem::Rest(node(arena, expr_to_pattern(arena, inner)?)))
                     }
                     ArrayElem::Expr(inner) => {
-                        let (pat, default) = target_with_default(inner)?;
+                        let (pat, default) = target_with_default(arena, inner)?;
                         Some(ArrayPatElem::Elem { pat, default })
                     }
                 });
             }
-            Ok(Pattern::Array { elems: out, span })
+            Ok(Pattern::Array { elems: out.into_bump_slice(), span })
         }
         Expr::Object(props, span) => {
             let count = props.len();
-            let mut out = Vec::with_capacity(count);
+            let mut out = BumpVec::with_capacity_in(count, arena);
             let mut rest = None;
-            for (index, prop) in props.into_iter().enumerate() {
+            for (index, prop) in props.iter().copied().enumerate() {
                 match prop {
                     ObjectProp::KeyValue { key, value, span } => {
-                        let (value, default) = target_with_default(value)?;
+                        let (value, default) = target_with_default(arena, value)?;
                         out.push(ObjectPatProp {
                             key,
                             value,
@@ -143,14 +143,14 @@ pub(super) fn expr_to_pattern(expr: Expr) -> PResult<Pattern> {
                         if index + 1 != count {
                             return Err(CompileError::at("a rest element must be last", span));
                         }
-                        let target = expr_to_pattern(inner)?;
+                        let target = expr_to_pattern(arena, inner)?;
                         if matches!(target, Pattern::Array { .. } | Pattern::Object { .. }) {
                             return Err(CompileError::at(
                                 "an object rest element must be a name or a member expression",
                                 span,
                             ));
                         }
-                        rest = Some(Box::new(target));
+                        rest = Some(node(arena, target));
                     }
                     ObjectProp::Method { span, .. } => {
                         return Err(CompileError::at("invalid destructuring assignment target", span));
@@ -158,7 +158,7 @@ pub(super) fn expr_to_pattern(expr: Expr) -> PResult<Pattern> {
                 }
             }
             Ok(Pattern::Object {
-                props: out,
+                props: out.into_bump_slice(),
                 rest,
                 span,
             })
@@ -172,7 +172,7 @@ pub(super) fn expr_to_pattern(expr: Expr) -> PResult<Pattern> {
 }
 
 /// A pattern element `target` or `target = default`.
-fn target_with_default(expr: Expr) -> PResult<(Pattern, Option<Expr>)> {
+fn target_with_default<'a>(arena: &'a ParseArena, expr: Expr<'a>) -> PResult<(Pattern<'a>, Option<Expr<'a>>)> {
     match expr {
         Expr::Assign {
             op: AssignOp::Assign,
@@ -180,11 +180,11 @@ fn target_with_default(expr: Expr) -> PResult<(Pattern, Option<Expr>)> {
             right,
             ..
         } => Ok((assign_target_into_pattern(left), Some(*right))),
-        other => Ok((expr_to_pattern(other)?, None)),
+        other => Ok((expr_to_pattern(arena, other)?, None)),
     }
 }
 
-fn assign_target_into_pattern(target: AssignTarget) -> Pattern {
+fn assign_target_into_pattern<'a>(target: AssignTarget<'a>) -> Pattern<'a> {
     match target {
         AssignTarget::Ident(name, span) => Pattern::Ident(name, span),
         AssignTarget::Member(expr) => {
@@ -196,14 +196,14 @@ fn assign_target_into_pattern(target: AssignTarget) -> Pattern {
 }
 
 /// The target of `expr op= …`.
-fn to_assign_target(expr: Expr, op: AssignOp) -> PResult<AssignTarget> {
+fn to_assign_target<'a>(arena: &'a ParseArena, expr: Expr<'a>, op: AssignOp) -> PResult<AssignTarget<'a>> {
     match expr {
         Expr::Ident(name, span) => Ok(AssignTarget::Ident(name, span)),
         Expr::Member {
             optional: false, ..
-        } => Ok(AssignTarget::Member(Box::new(expr))),
+        } => Ok(AssignTarget::Member(node(arena, expr))),
         Expr::Object(..) | Expr::Array(..) if op == AssignOp::Assign => {
-            expr_to_pattern(expr).map(AssignTarget::Pattern)
+            expr_to_pattern(arena, expr).map(AssignTarget::Pattern)
         }
         Expr::Undefined(span) => Err(CompileError::at("cannot assign to `undefined`", span)),
         other => Err(CompileError::at("invalid assignment target", other.span())),
@@ -211,7 +211,7 @@ fn to_assign_target(expr: Expr, op: AssignOp) -> PResult<AssignTarget> {
 }
 
 /// Rejects an operand of `++`/`--` that is not a name or member.
-fn check_update_target(expr: &Expr) -> PResult<()> {
+fn check_update_target<'a>(expr: &Expr<'a>) -> PResult<()> {
     match expr {
         Expr::Ident(..)
         | Expr::Member {
@@ -224,25 +224,26 @@ fn check_update_target(expr: &Expr) -> PResult<()> {
     }
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     // ── Comma & assignment ──────────────────────────────────────────────────
 
     /// `Expression`: assignment expressions separated by commas.
-    pub(super) fn parse_expression(&mut self) -> PResult<Expr> {
+    pub(super) fn parse_expression(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let first = self.parse_assignment()?;
         if !self.at(&TokenKind::Comma) {
             return Ok(first);
         }
-        let mut exprs = vec![first];
+        let mut exprs = BumpVec::new_in(self.arena);
+        exprs.push(first);
         while self.eat(&TokenKind::Comma) {
             exprs.push(self.parse_assignment()?);
         }
-        Ok(Expr::Sequence(exprs, self.finish(start)))
+        Ok(Expr::Sequence(exprs.into_bump_slice(), self.finish(start)))
     }
 
     /// `AssignmentExpression`: arrows, `yield`, assignments, conditionals.
-    pub(super) fn parse_assignment(&mut self) -> PResult<Expr> {
+    pub(super) fn parse_assignment(&mut self) -> PResult<Expr<'a>> {
         let allow_return_type = std::mem::replace(&mut self.allow_arrow_return_type, true);
         if self.at(&TokenKind::Yield) && self.in_generator {
             return self.parse_yield();
@@ -255,7 +256,7 @@ impl Parser<'_> {
         let lhs = self.parse_conditional()?;
         if let Some((op, len)) = self.assign_op() {
             let is_pattern = matches!(lhs, Expr::Object(..) | Expr::Array(..));
-            let left = to_assign_target(lhs, op)?;
+            let left = to_assign_target(self.arena, lhs, op)?;
             if is_pattern {
                 self.cover_init.truncate(cover_len);
             }
@@ -265,7 +266,7 @@ impl Parser<'_> {
             return Ok(Expr::Assign {
                 op,
                 left,
-                right: Box::new(right),
+                right: node(self.arena, right),
                 span: self.finish(start),
             });
         }
@@ -315,12 +316,12 @@ impl Parser<'_> {
         Some((op, 1))
     }
 
-    fn parse_yield(&mut self) -> PResult<Expr> {
+    fn parse_yield(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         self.advance();
         let delegate = !self.newline_before() && self.eat(&TokenKind::Star);
         let arg = if delegate || (!self.newline_before() && is_start_of_expression(self.peek())) {
-            Some(Box::new(self.parse_assignment()?))
+            Some(node(self.arena, self.parse_assignment()?))
         } else {
             None
         };
@@ -334,7 +335,7 @@ impl Parser<'_> {
     // ── Arrow functions ─────────────────────────────────────────────────────
 
     /// Parses an arrow function if one starts here; otherwise consumes nothing.
-    fn try_parse_arrow(&mut self, allow_return_type: bool) -> PResult<Option<Expr>> {
+    fn try_parse_arrow(&mut self, allow_return_type: bool) -> PResult<Option<Expr<'a>>> {
         let start = self.span();
         let checkpoint = self.checkpoint();
         let mut is_async = false;
@@ -365,7 +366,7 @@ impl Parser<'_> {
             };
             let body = self.parse_arrow_body(is_async)?;
             return Ok(Some(Expr::Arrow {
-                params: vec![param],
+                params: self.arena.alloc_slice_copy(&[param]),
                 body,
                 is_async,
                 span: self.finish(start),
@@ -413,7 +414,7 @@ impl Parser<'_> {
 
     /// `<T>(params): R` up to (not including) `=>`; returns the parameters and
     /// whether a return type was present.
-    fn parse_arrow_head(&mut self) -> PResult<(Vec<Param>, bool)> {
+    fn parse_arrow_head(&mut self) -> PResult<(&'a [Param<'a>], bool)> {
         if self.at(&TokenKind::Lt) {
             self.skip_type_params()?;
         }
@@ -428,7 +429,7 @@ impl Parser<'_> {
         Ok((params, has_return_type))
     }
 
-    fn parse_arrow_body(&mut self, is_async: bool) -> PResult<ArrowBody> {
+    fn parse_arrow_body(&mut self, is_async: bool) -> PResult<ArrowBody<'a>> {
         let mut context = self.function_context(is_async, false);
         if self.at(&TokenKind::LBrace) {
             self.with_context(context, |p| p.parse_block_body().map(ArrowBody::Block))
@@ -436,14 +437,14 @@ impl Parser<'_> {
             context.no_in = self.no_in;
             self.with_context(context, |p| {
                 p.parse_assignment()
-                    .map(|body| ArrowBody::Expr(Box::new(body)))
+                    .map(|body| ArrowBody::Expr(node(self.arena, body)))
             })
         }
     }
 
     // ── Operators ───────────────────────────────────────────────────────────
 
-    fn parse_conditional(&mut self) -> PResult<Expr> {
+    fn parse_conditional(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let test = self.parse_binary(0)?;
         if !self.at(&TokenKind::Question) {
@@ -457,9 +458,9 @@ impl Parser<'_> {
         self.expect(&TokenKind::Colon)?;
         let alternate = self.parse_assignment()?;
         Ok(Expr::Conditional {
-            test: Box::new(test),
-            consequent: Box::new(consequent),
-            alternate: Box::new(alternate),
+            test: node(self.arena, test),
+            consequent: node(self.arena, consequent),
+            alternate: node(self.arena, alternate),
             span: self.finish(start),
         })
     }
@@ -506,7 +507,7 @@ impl Parser<'_> {
     }
 
     /// Binary operators binding at least as tightly as `min_prec`.
-    fn parse_binary(&mut self, min_prec: u8) -> PResult<Expr> {
+    fn parse_binary(&mut self, min_prec: u8) -> PResult<Expr<'a>> {
         let start = self.span();
         let mut left = if matches!(self.peek(), TokenKind::PrivateIdent(_))
             && self.peek_nth(1) == &TokenKind::In
@@ -555,8 +556,8 @@ impl Parser<'_> {
             left = match op {
                 BinOp::Binary(op) => Expr::Binary {
                     op,
-                    left: Box::new(left),
-                    right: Box::new(right),
+                    left: node(self.arena, left),
+                    right: node(self.arena, right),
                     span,
                 },
                 BinOp::Logical(op) => {
@@ -577,8 +578,8 @@ impl Parser<'_> {
                     }
                     Expr::Logical {
                         op,
-                        left: Box::new(left),
-                        right: Box::new(right),
+                        left: node(self.arena, left),
+                        right: node(self.arena, right),
                         span,
                     }
                 }
@@ -588,12 +589,12 @@ impl Parser<'_> {
     }
 
     /// `#x in obj`.
-    fn parse_private_in(&mut self) -> PResult<Expr> {
+    fn parse_private_in(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let TokenKind::PrivateIdent(name) = self.peek() else {
             return Err(self.unexpected());
         };
-        let name = Box::from(name.as_ref());
+        let name = *name;
         if !self.in_class {
             return Err(self.error_here("private names are only valid inside a class body"));
         }
@@ -601,12 +602,12 @@ impl Parser<'_> {
         let right = self.parse_binary(PREC_RELATIONAL + 1)?;
         Ok(Expr::PrivateIn {
             name,
-            right: Box::new(right),
+            right: node(self.arena, right),
             span: self.finish(start),
         })
     }
 
-    fn parse_unary(&mut self) -> PResult<Expr> {
+    fn parse_unary(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let op = match self.peek() {
             TokenKind::Plus => Some(UnaryOp::Plus),
@@ -644,7 +645,7 @@ impl Parser<'_> {
             }
             return Ok(Expr::Unary {
                 op,
-                arg: Box::new(arg),
+                arg: node(self.arena, arg),
                 span: self.finish(start),
             });
         }
@@ -661,14 +662,14 @@ impl Parser<'_> {
                 Ok(Expr::Update {
                     op,
                     prefix: true,
-                    arg: Box::new(arg),
+                    arg: node(self.arena, arg),
                     span: self.finish(start),
                 })
             }
             TokenKind::Await if self.in_async => {
                 self.advance();
                 let arg = self.parse_unary()?;
-                Ok(Expr::Await(Box::new(arg), self.finish(start)))
+                Ok(Expr::Await(node(self.arena, arg), self.finish(start)))
             }
             TokenKind::Lt => {
                 // A JSX file has no type assertions: this `<` failed to lex as JSX.
@@ -691,7 +692,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_postfix(&mut self) -> PResult<Expr> {
+    fn parse_postfix(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let expr = self.parse_lhs()?;
         let op = match self.peek() {
@@ -707,7 +708,7 @@ impl Parser<'_> {
         Ok(Expr::Update {
             op,
             prefix: false,
-            arg: Box::new(expr),
+            arg: node(self.arena, expr),
             span: self.finish(start),
         })
     }
@@ -716,7 +717,7 @@ impl Parser<'_> {
 
     /// `LeftHandSideExpression`: `new`, calls, member accesses, optional chains,
     /// tagged templates, non-null assertions, and erased type arguments.
-    pub(super) fn parse_lhs(&mut self) -> PResult<Expr> {
+    pub(super) fn parse_lhs(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let base = if self.at(&TokenKind::New) {
             self.parse_new()?
@@ -728,7 +729,7 @@ impl Parser<'_> {
 
     /// The member/call suffixes after `expr`; `allow_call` is false for the callee
     /// of `new`, which stops before its argument list.
-    fn parse_call_tail(&mut self, mut expr: Expr, start: Span, allow_call: bool) -> PResult<Expr> {
+    fn parse_call_tail(&mut self, mut expr: Expr<'a>, start: Span, allow_call: bool) -> PResult<Expr<'a>> {
         let mut in_chain = false;
         // The property name of a `.name` callee: a call through it is reported at the name,
         // as V8 and JSC place a method call in a stack trace.
@@ -741,7 +742,7 @@ impl Parser<'_> {
                     divot = Some(self.span());
                     let prop = self.parse_member_prop()?;
                     expr = Expr::Member {
-                        object: Box::new(expr),
+                        object: node(self.arena, expr),
                         prop,
                         optional: false,
                         span: self.finish(start),
@@ -760,7 +761,7 @@ impl Parser<'_> {
                         TokenKind::LParen => {
                             let args = self.parse_arguments()?;
                             Expr::Call {
-                                callee: Box::new(expr),
+                                callee: node(self.arena, expr),
                                 args,
                                 optional: true,
                                 span: call_span(self.finish(start), pending),
@@ -771,8 +772,8 @@ impl Parser<'_> {
                             let key = self.with_in(true, Self::parse_expression)?;
                             self.expect(&TokenKind::RBracket)?;
                             Expr::Member {
-                                object: Box::new(expr),
-                                prop: MemberProp::Computed(Box::new(key)),
+                                object: node(self.arena, expr),
+                                prop: MemberProp::Computed(node(self.arena, key)),
                                 optional: true,
                                 span: self.finish(start),
                             }
@@ -784,7 +785,7 @@ impl Parser<'_> {
                             divot = Some(self.span());
                             let prop = self.parse_member_prop()?;
                             Expr::Member {
-                                object: Box::new(expr),
+                                object: node(self.arena, expr),
                                 prop,
                                 optional: true,
                                 span: self.finish(start),
@@ -797,8 +798,8 @@ impl Parser<'_> {
                     let key = self.with_in(true, Self::parse_expression)?;
                     self.expect(&TokenKind::RBracket)?;
                     expr = Expr::Member {
-                        object: Box::new(expr),
-                        prop: MemberProp::Computed(Box::new(key)),
+                        object: node(self.arena, expr),
+                        prop: MemberProp::Computed(node(self.arena, key)),
                         optional: false,
                         span: self.finish(start),
                     };
@@ -806,7 +807,7 @@ impl Parser<'_> {
                 TokenKind::LParen if allow_call => {
                     let args = self.parse_arguments()?;
                     expr = Expr::Call {
-                        callee: Box::new(expr),
+                        callee: node(self.arena, expr),
                         args,
                         optional: false,
                         span: call_span(self.finish(start), pending),
@@ -816,7 +817,7 @@ impl Parser<'_> {
                     if in_chain {
                         return Err(self.error_here("a tagged template cannot be used in an optional chain"));
                     }
-                    expr = self.parse_template(Some(Box::new(expr)), start)?;
+                    expr = self.parse_template(Some(node(self.arena, expr)), start)?;
                 }
                 // `x!`: a non-null assertion, erased.
                 TokenKind::Bang if !self.newline_before() => {
@@ -834,15 +835,15 @@ impl Parser<'_> {
             }
         }
         if in_chain {
-            expr = Expr::OptionalChain(Box::new(expr), self.finish(start));
+            expr = Expr::OptionalChain(node(self.arena, expr), self.finish(start));
         }
         Ok(expr)
     }
 
     /// The name after `.` or `?.`.
-    fn parse_member_prop(&mut self) -> PResult<MemberProp> {
+    fn parse_member_prop(&mut self) -> PResult<MemberProp<'a>> {
         if let TokenKind::PrivateIdent(name) = self.peek() {
-            let name = Box::from(name.as_ref());
+            let name = *name;
             if !self.in_class {
                 return Err(self.error_here("private names are only valid inside a class body"));
             }
@@ -854,10 +855,10 @@ impl Parser<'_> {
     }
 
     /// `(a, ...b)`.
-    pub(super) fn parse_arguments(&mut self) -> PResult<Vec<CallArg>> {
+    pub(super) fn parse_arguments(&mut self) -> PResult<&'a [CallArg<'a>]> {
         self.expect(&TokenKind::LParen)?;
         self.with_in(true, |p| {
-            let mut args = Vec::new();
+            let mut args = BumpVec::new_in(p.arena);
             while !p.at(&TokenKind::RParen) {
                 if p.eat(&TokenKind::Ellipsis) {
                     args.push(CallArg::Spread(p.parse_assignment()?));
@@ -869,12 +870,12 @@ impl Parser<'_> {
                 }
             }
             p.advance();
-            Ok(args)
+            Ok(args.into_bump_slice())
         })
     }
 
     /// `new C(args)`, `new C`, `new.target`.
-    fn parse_new(&mut self) -> PResult<Expr> {
+    fn parse_new(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         self.advance();
         if self.eat(&TokenKind::Dot) {
@@ -891,10 +892,10 @@ impl Parser<'_> {
         let args = if self.at(&TokenKind::LParen) {
             self.parse_arguments()?
         } else {
-            Vec::new()
+            &[]
         };
         Ok(Expr::New {
-            callee: Box::new(callee),
+            callee: node(self.arena, callee),
             args,
             span: call_span(self.finish(start), Some(callee_start)),
         })
@@ -902,16 +903,16 @@ impl Parser<'_> {
 
     // ── Primary expressions ─────────────────────────────────────────────────
 
-    fn parse_primary(&mut self) -> PResult<Expr> {
+    fn parse_primary(&mut self) -> PResult<Expr<'a>> {
         let span = self.span();
         let expr = match self.peek() {
             TokenKind::Int(value) => Expr::Int(*value, span),
             TokenKind::Float(value) => Expr::Float(*value, span),
-            TokenKind::BigInt(digits) => Expr::BigInt(digits.clone(), span),
-            TokenKind::Str(value) => Expr::Str(value.clone(), span),
+            TokenKind::BigInt(digits) => Expr::BigInt(*digits, span),
+            TokenKind::Str(value) => Expr::Str(*value, span),
             TokenKind::Regex { pattern, flags } => Expr::Regex {
-                pattern: pattern.clone(),
-                flags: flags.clone(),
+                pattern: *pattern,
+                flags: *flags,
                 span,
             },
             TokenKind::True => Expr::Bool(true, span),
@@ -941,12 +942,12 @@ impl Parser<'_> {
                 {
                     return self.parse_function_expr();
                 }
-                let expr = ident_expr(Box::from(name.as_ref()), span);
+                let expr = ident_expr(*name, span);
                 self.value_refs.push(self.pos);
                 expr
             }
             TokenKind::Await if !self.in_async && self.mode == Mode::Script => {
-                Expr::Ident("await".into(), span)
+                Expr::Ident("await", span)
             }
             TokenKind::Await => {
                 return Err(self.error_here(
@@ -981,7 +982,7 @@ impl Parser<'_> {
     }
 
     /// `import(specifier)` or `import.meta`.
-    fn parse_import_expr(&mut self) -> PResult<Expr> {
+    fn parse_import_expr(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         self.advance();
         if self.eat(&TokenKind::Dot) {
@@ -995,34 +996,34 @@ impl Parser<'_> {
         let specifier = self.with_in(true, Self::parse_assignment)?;
         let mut options = None;
         if self.eat(&TokenKind::Comma) && !self.at(&TokenKind::RParen) {
-            options = Some(Box::new(self.with_in(true, Self::parse_assignment)?));
+            options = Some(node(self.arena, self.with_in(true, Self::parse_assignment)?));
             self.eat(&TokenKind::Comma);
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(Expr::ImportCall(Box::new(specifier), options, self.finish(start)))
+        Ok(Expr::ImportCall(node(self.arena, specifier), options, self.finish(start)))
     }
 
     /// A template literal starting at the current token, optionally tagged.
-    fn parse_template(&mut self, tag: Option<Box<Expr>>, start: Span) -> PResult<Expr> {
-        let mut quasis = Vec::new();
-        let mut exprs = Vec::new();
+    fn parse_template(&mut self, tag: Option<&'a Expr<'a>>, start: Span) -> PResult<Expr<'a>> {
+        let mut quasis = BumpVec::new_in(self.arena);
+        let mut exprs = BumpVec::new_in(self.arena);
         match self.peek() {
             TokenKind::TemplateNoSub(chunk) => {
-                quasis.push(chunk.clone());
+                quasis.push(*chunk);
                 self.advance();
             }
             TokenKind::TemplateHead(chunk) => {
-                quasis.push(chunk.clone());
+                quasis.push(*chunk);
                 self.advance();
                 loop {
                     exprs.push(self.with_in(true, Self::parse_expression)?);
                     match self.peek() {
                         TokenKind::TemplateMiddle(chunk) => {
-                            quasis.push(chunk.clone());
+                            quasis.push(*chunk);
                             self.advance();
                         }
                         TokenKind::TemplateTail(chunk) => {
-                            quasis.push(chunk.clone());
+                            quasis.push(*chunk);
                             self.advance();
                             break;
                         }
@@ -1044,18 +1045,18 @@ impl Parser<'_> {
             ));
         }
         Ok(Expr::Template {
-            quasis,
-            exprs,
+            quasis: quasis.into_bump_slice(),
+            exprs: exprs.into_bump_slice(),
             tag,
             span: self.finish(start),
         })
     }
 
-    fn parse_array_literal(&mut self) -> PResult<Expr> {
+    fn parse_array_literal(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         self.advance();
         let elems = self.with_in(true, |p| {
-            let mut elems = Vec::new();
+            let mut elems = BumpVec::new_in(p.arena);
             while !p.at(&TokenKind::RBracket) {
                 if p.eat(&TokenKind::Comma) {
                     elems.push(ArrayElem::Hole);
@@ -1071,16 +1072,16 @@ impl Parser<'_> {
                 }
             }
             p.advance();
-            Ok(elems)
+            Ok(elems.into_bump_slice())
         })?;
         Ok(Expr::Array(elems, self.finish(start)))
     }
 
-    fn parse_object_literal(&mut self) -> PResult<Expr> {
+    fn parse_object_literal(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         self.advance();
         let props = self.with_in(true, |p| {
-            let mut props = Vec::new();
+            let mut props = BumpVec::new_in(p.arena);
             while !p.at(&TokenKind::RBrace) {
                 props.push(p.parse_object_prop()?);
                 if !p.at(&TokenKind::RBrace) {
@@ -1088,12 +1089,12 @@ impl Parser<'_> {
                 }
             }
             p.advance();
-            Ok(props)
+            Ok(props.into_bump_slice())
         })?;
         Ok(Expr::Object(props, self.finish(start)))
     }
 
-    fn parse_object_prop(&mut self) -> PResult<ObjectProp> {
+    fn parse_object_prop(&mut self) -> PResult<ObjectProp<'a>> {
         let start = self.span();
         if self.eat(&TokenKind::Ellipsis) {
             let value = self.parse_assignment()?;
@@ -1124,7 +1125,7 @@ impl Parser<'_> {
         let key_span = self.span();
         let key_index = self.pos;
         let shorthand = match self.peek() {
-            TokenKind::Ident(name) => Some(Box::from(name.as_ref())),
+            TokenKind::Ident(name) => Some(*name),
             _ => None,
         };
         let key = self.parse_prop_key()?;
@@ -1170,7 +1171,7 @@ impl Parser<'_> {
             Expr::Assign {
                 op: AssignOp::Assign,
                 left: AssignTarget::Ident(name, key_span),
-                right: Box::new(default),
+                right: node(self.arena, default),
                 span: self.finish(key_span),
             }
         } else {
@@ -1185,26 +1186,26 @@ impl Parser<'_> {
 
     /// A property name: identifier name, string, number, `[computed]`, or `#private`
     /// (which callers outside classes reject).
-    pub(super) fn parse_prop_key(&mut self) -> PResult<PropKey> {
+    pub(super) fn parse_prop_key(&mut self) -> PResult<PropKey<'a>> {
         let key = match self.peek() {
             TokenKind::Str(_) => return self.string_name().map(|(name, _)| PropKey::Str(name)),
             TokenKind::Int(value) => PropKey::Num(*value as f64),
             TokenKind::Float(value) => PropKey::Num(*value),
-            TokenKind::BigInt(digits) => PropKey::Str(bigint_to_decimal(digits).into_boxed_str()),
+            TokenKind::BigInt(digits) => PropKey::Str(self.arena.alloc_str(&bigint_to_decimal(digits))),
             TokenKind::LBracket => {
                 self.advance();
                 let key = self.with_in(true, Self::parse_assignment)?;
                 self.expect(&TokenKind::RBracket)?;
-                return Ok(PropKey::Computed(Box::new(key)));
+                return Ok(PropKey::Computed(node(self.arena, key)));
             }
             TokenKind::PrivateIdent(name) => {
                 if !self.in_class {
                     return Err(self.error_here("private names are only valid inside a class body"));
                 }
-                PropKey::Private(Box::from(name.as_ref()))
+                PropKey::Private(*name)
             }
             kind => match kind.identifier_name() {
-                Some(name) => PropKey::Ident(name.into()),
+                Some(name) => PropKey::Ident(name),
                 None => {
                     return Err(self.error_here(format!("expected property name, found {kind}")));
                 }
@@ -1216,7 +1217,7 @@ impl Parser<'_> {
 
     // ── Functions ───────────────────────────────────────────────────────────
 
-    fn parse_function_expr(&mut self) -> PResult<Expr> {
+    fn parse_function_expr(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let is_async = self.eat_ident("async");
         self.expect(&TokenKind::Function)?;
@@ -1245,7 +1246,7 @@ impl Parser<'_> {
         &mut self,
         is_async: bool,
         is_generator: bool,
-    ) -> PResult<Option<(Vec<Param>, Vec<Stmt>)>> {
+    ) -> PResult<Option<(&'a [Param<'a>], &'a [Stmt<'a>])>> {
         self.parse_method(is_async, is_generator, MethodKind::Method, false)
     }
 
@@ -1257,7 +1258,7 @@ impl Parser<'_> {
         is_generator: bool,
         kind: MethodKind,
         param_properties: bool,
-    ) -> PResult<Option<(Vec<Param>, Vec<Stmt>)>> {
+    ) -> PResult<Option<(&'a [Param<'a>], &'a [Stmt<'a>])>> {
         let start = self.span();
         let context = self.function_context(is_async, is_generator);
         let (params, body) = self.with_context(context, |p| {
@@ -1289,10 +1290,10 @@ impl Parser<'_> {
     }
 
     /// `(a: T, b = 1, ...c)`; a leading `this: T` parameter is erased.
-    pub(super) fn parse_params(&mut self, param_properties: bool) -> PResult<Vec<Param>> {
+    pub(super) fn parse_params(&mut self, param_properties: bool) -> PResult<&'a [Param<'a>]> {
         self.expect(&TokenKind::LParen)?;
         self.with_in(true, |p| {
-            let mut params = Vec::new();
+            let mut params = BumpVec::new_in(p.arena);
             let mut first = true;
             while !p.at(&TokenKind::RParen) {
                 if first
@@ -1326,11 +1327,11 @@ impl Parser<'_> {
                 p.expect(&TokenKind::Comma)?;
             }
             p.advance();
-            Ok(params)
+            Ok(params.into_bump_slice())
         })
     }
 
-    fn parse_param(&mut self, param_properties: bool) -> PResult<Param> {
+    fn parse_param(&mut self, param_properties: bool) -> PResult<Param<'a>> {
         let start = self.span();
         if self.at(&TokenKind::At) {
             return Err(self.error_here("decorators are not supported"));
@@ -1371,7 +1372,7 @@ impl Parser<'_> {
         }
         let prop_assign = match &pat {
             _ if !is_property => None,
-            Pattern::Ident(name, _) if !is_rest => Some(name.clone()),
+            Pattern::Ident(name, _) if !is_rest => Some(*name),
             _ => {
                 return Err(CompileError::at(
                     "a parameter property must be a plain identifier",
@@ -1392,7 +1393,7 @@ impl Parser<'_> {
     // ── Binding patterns ────────────────────────────────────────────────────
 
     /// A binding name or destructuring pattern.
-    pub(super) fn parse_binding_target(&mut self) -> PResult<Pattern> {
+    pub(super) fn parse_binding_target(&mut self) -> PResult<Pattern<'a>> {
         match self.peek() {
             TokenKind::LBracket => self.parse_array_pattern(),
             TokenKind::LBrace => self.parse_object_pattern(),
@@ -1403,7 +1404,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_binding_default(&mut self) -> PResult<Option<Expr>> {
+    fn parse_binding_default(&mut self) -> PResult<Option<Expr<'a>>> {
         if self.eat(&TokenKind::Eq) {
             Ok(Some(self.with_in(true, Self::parse_assignment)?))
         } else {
@@ -1411,10 +1412,10 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_array_pattern(&mut self) -> PResult<Pattern> {
+    fn parse_array_pattern(&mut self) -> PResult<Pattern<'a>> {
         let start = self.span();
         self.advance();
-        let mut elems = Vec::new();
+        let mut elems = BumpVec::new_in(self.arena);
         while !self.at(&TokenKind::RBracket) {
             if self.eat(&TokenKind::Comma) {
                 elems.push(None);
@@ -1422,7 +1423,7 @@ impl Parser<'_> {
             }
             if self.eat(&TokenKind::Ellipsis) {
                 let target = self.parse_binding_target()?;
-                elems.push(Some(ArrayPatElem::Rest(Box::new(target))));
+                elems.push(Some(ArrayPatElem::Rest(node(self.arena, target))));
                 if !self.at(&TokenKind::RBracket) {
                     return Err(self.error_here("a rest element must be last"));
                 }
@@ -1437,21 +1438,21 @@ impl Parser<'_> {
         }
         self.expect(&TokenKind::RBracket)?;
         Ok(Pattern::Array {
-            elems,
+            elems: elems.into_bump_slice(),
             span: self.finish(start),
         })
     }
 
-    fn parse_object_pattern(&mut self) -> PResult<Pattern> {
+    fn parse_object_pattern(&mut self) -> PResult<Pattern<'a>> {
         let start = self.span();
         self.advance();
-        let mut props = Vec::new();
+        let mut props = BumpVec::new_in(self.arena);
         let mut rest = None;
         while !self.at(&TokenKind::RBrace) {
             let prop_start = self.span();
             if self.eat(&TokenKind::Ellipsis) {
                 let (name, span) = self.binding_ident()?;
-                rest = Some(Box::new(Pattern::Ident(name, span)));
+                rest = Some(node(self.arena, Pattern::Ident(name, span)));
                 if !self.at(&TokenKind::RBrace) {
                     return Err(self.error_here("a rest element must be last"));
                 }
@@ -1469,7 +1470,7 @@ impl Parser<'_> {
                 self.parse_binding_target()?
             } else {
                 match &key {
-                    PropKey::Ident(name) if shorthand => Pattern::Ident(name.clone(), prop_start),
+                    PropKey::Ident(name) if shorthand => Pattern::Ident(name, prop_start),
                     _ => return Err(self.error_here(format!("expected `:`, found {}", self.peek()))),
                 }
             };
@@ -1486,7 +1487,7 @@ impl Parser<'_> {
         }
         self.advance();
         Ok(Pattern::Object {
-            props,
+            props: props.into_bump_slice(),
             rest,
             span: self.finish(start),
         })

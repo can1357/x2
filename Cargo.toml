@@ -34,6 +34,8 @@ wasm = { path = "crates/wasm" }
 # Pre-approved external crates (PLAN.md §2.1). Anything else needs an ADR.
 libc = "0.2"
 memchr = "2.8"
+# Approved by ADR 0197, for the JS/TS parse tree only.
+bumpalo = { version = "3.20.3", features = ["collections"] }
 num-bigint = "0.5"
 # Approved by ADR 0112: access num-bigint's combined quotient/remainder operation.
 num-integer = "0.1"

@@ -30,9 +30,9 @@ use crate::scope::{BindKind, BindingId, FuncId};
 #[derive(Clone, Copy, Debug)]
 pub enum Item<'a> {
     /// A value.
-    Expr(&'a Expr),
+    Expr(&'a Expr<'a>),
     /// `...iterable`.
-    Spread(&'a Expr),
+    Spread(&'a Expr<'a>),
     /// An elision (`undefined`).
     Hole,
     /// A value already in a register.
@@ -55,7 +55,7 @@ pub(crate) enum Key<'a> {
 struct StaticObject<'a> {
     keys: Vec<(ConstIdx, u32)>,
     slots: FastMap<ConstIdx, usize>,
-    values: Vec<(&'a ObjectProp, usize)>,
+    values: Vec<(&'a ObjectProp<'a>, usize)>,
 }
 
 impl<'a> StaticObject<'a> {
@@ -227,7 +227,7 @@ impl<'a> Cx<'a> {
     // ── entry points ───────────────────────────────────────────────────────────
 
     /// Evaluates `expr`: a bound local in place, anything else into a new temporary.
-    pub(crate) fn expr(&mut self, expr: &'a Expr) -> Val {
+    pub(crate) fn expr(&mut self, expr: &'a Expr<'a>) -> Val {
         if let Some(binding) = self.expr_binding(expr) {
             return self.load_binding(binding);
         }
@@ -255,7 +255,7 @@ impl<'a> Cx<'a> {
 
     /// Evaluates `left` for an operation that evaluates `later` before using it: copied to a
     /// temporary when `later` may reassign it.
-    fn expr_before(&mut self, left: &'a Expr, later: &'a Expr) -> Val {
+    fn expr_before(&mut self, left: &'a Expr<'a>, later: &'a Expr<'a>) -> Val {
         if mutates_locals(later) {
             let dst = self.alloc();
             self.expr_to(left, dst);
@@ -266,7 +266,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Evaluates `expr` into `dst`, naming an anonymous function or class `name`.
-    pub(crate) fn expr_named(&mut self, expr: &'a Expr, dst: Reg, name: Option<&'a str>) {
+    pub(crate) fn expr_named(&mut self, expr: &'a Expr<'a>, dst: Reg, name: Option<&'a str>) {
         match expr {
             Expr::FuncExpr(func) if func.name.is_none() => {
                 self.func_expr_to(func, dst, name.unwrap_or(""));
@@ -280,7 +280,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Evaluates `expr` for its effects only.
-    pub(crate) fn expr_discard(&mut self, expr: &'a Expr) {
+    pub(crate) fn expr_discard(&mut self, expr: &'a Expr<'a>) {
         match expr {
             Expr::Assign {
                 op, left, right, ..
@@ -289,7 +289,7 @@ impl<'a> Cx<'a> {
                 op, prefix, arg, ..
             } => self.update(*op, *prefix, arg, None),
             Expr::Sequence(exprs, _) => {
-                for expr in exprs {
+                for expr in exprs.iter() {
                     self.expr_discard(expr);
                 }
             }
@@ -316,7 +316,7 @@ impl<'a> Cx<'a> {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    pub(crate) fn expr_to(&mut self, expr: &'a Expr, dst: Reg) {
+    pub(crate) fn expr_to(&mut self, expr: &'a Expr<'a>, dst: Reg) {
         if let Some(constant) = self.constant_of(expr) {
             match constant {
                 Constant::None => {
@@ -497,7 +497,7 @@ impl<'a> Cx<'a> {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    pub(crate) fn branch(&mut self, expr: &'a Expr, jump_if: bool, target: compiler::build::Label) {
+    pub(crate) fn branch(&mut self, expr: &'a Expr<'a>, jump_if: bool, target: compiler::build::Label) {
         match expr {
             Expr::Unary {
                 op: UnaryOp::Not,
@@ -599,7 +599,7 @@ impl<'a> Cx<'a> {
                 let member = match prop {
                     MemberProp::Ident(member) => &**member,
                     MemberProp::Computed(key) => match &**key {
-                        Expr::Str(key, _) => key.as_py_str().as_str()?,
+                        Expr::Str(key, _) => key.as_str()?,
                         _ => return None,
                     },
                     MemberProp::Private(_) => return None,
@@ -673,9 +673,9 @@ impl<'a> Cx<'a> {
     /// Finds a side-effect-free constant and leaves the other operand to be evaluated.
     fn binary_constant(
         &mut self,
-        left: &'a Expr,
-        right: &'a Expr,
-    ) -> Option<(compiler::ConstIdx, &'a Expr, bool)> {
+        left: &'a Expr<'a>,
+        right: &'a Expr<'a>,
+    ) -> Option<(compiler::ConstIdx, &'a Expr<'a>, bool)> {
         if let Some(constant) = self.constant_of(right) {
             Some((self.e().constant(constant), left, false))
         } else {
@@ -684,7 +684,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn binary_to(&mut self, op: BinaryOp, left: &'a Expr, right: &'a Expr, dst: Reg) {
+    fn binary_to(&mut self, op: BinaryOp, left: &'a Expr<'a>, right: &'a Expr<'a>, dst: Reg) {
         if let Some((k, variable, constant_left)) = self.binary_constant(left, right) {
             let value = self.expr(variable);
             let side = if constant_left { JS_BINOP_K_LEFT } else { 0 };
@@ -701,7 +701,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn logical_to(&mut self, op: LogicalOp, left: &'a Expr, right: &'a Expr, dst: Reg) {
+    fn logical_to(&mut self, op: LogicalOp, left: &'a Expr<'a>, right: &'a Expr<'a>, dst: Reg) {
         let end = self.label();
         self.expr_to(left, dst);
         self.skip_logical(op, dst, end);
@@ -724,7 +724,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn unary_to(&mut self, op: UnaryOp, arg: &'a Expr, dst: Reg, span: Span) {
+    fn unary_to(&mut self, op: UnaryOp, arg: &'a Expr<'a>, dst: Reg, span: Span) {
         match op {
             UnaryOp::Void => {
                 self.expr_discard(arg);
@@ -774,7 +774,7 @@ impl<'a> Cx<'a> {
         self.free_reg(exception);
     }
 
-    fn delete_to(&mut self, arg: &'a Expr, dst: Reg, span: Span) {
+    fn delete_to(&mut self, arg: &'a Expr<'a>, dst: Reg, span: Span) {
         let target = match arg {
             Expr::OptionalChain(inner, _) => &**inner,
             other => other,
@@ -824,7 +824,7 @@ impl<'a> Cx<'a> {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    pub(crate) fn update(&mut self, op: UpdateOp, prefix: bool, arg: &'a Expr, dst: Option<Reg>) {
+    pub(crate) fn update(&mut self, op: UpdateOp, prefix: bool, arg: &'a Expr<'a>, dst: Option<Reg>) {
         let old = if prefix { None } else { dst };
         match arg {
             Expr::Ident(name, span) => {
@@ -893,7 +893,7 @@ impl<'a> Cx<'a> {
 
     /// Evaluates the object and raw key of a member target (`super` stands for `this`).
     /// The property operations coerce the raw key independently on each read and write.
-    fn member_target(&mut self, object: &'a Expr, prop: &'a MemberProp, span: Span) -> (Val, Key<'a>) {
+    fn member_target(&mut self, object: &'a Expr<'a>, prop: &'a MemberProp<'a>, span: Span) -> (Val, Key<'a>) {
         let object = if matches!(object, Expr::Super(_)) {
             match self.t.this_of(self.func()) {
                 Some(binding) => self.load_binding(binding),
@@ -913,7 +913,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The key of the member expression at `span` with property `prop`.
-    fn key_of(&mut self, prop: &'a MemberProp, span: Span) -> Key<'a> {
+    fn key_of(&mut self, prop: &'a MemberProp<'a>, span: Span) -> Key<'a> {
         match prop {
             MemberProp::Ident(name) => Key::Name(Cow::Borrowed(name)),
             MemberProp::Private(_) => Key::Private(self.private_name(span.end)),
@@ -971,8 +971,8 @@ impl<'a> Cx<'a> {
 
     fn member_to(
         &mut self,
-        object: &'a Expr,
-        prop: &'a MemberProp,
+        object: &'a Expr<'a>,
+        prop: &'a MemberProp<'a>,
         optional: bool,
         dst: Reg,
         span: Span,
@@ -1006,7 +1006,7 @@ impl<'a> Cx<'a> {
     /// Lowers `(await receiver.next()).value` when the call and await are the property's
     /// sole input. Both paths keep their intermediates in a private temporary: even a
     /// handler reached from the call, await or getter must still see the old `dst`.
-    fn projected_next_value(&mut self, object: &'a Expr, dst: Reg) -> bool {
+    fn projected_next_value(&mut self, object: &'a Expr<'a>, dst: Reg) -> bool {
         let Expr::Await(arg, await_span) = object else { return false };
         let Expr::Call { callee, args, optional: false, span: call_span } = &**arg else {
             return false;
@@ -1053,8 +1053,8 @@ impl<'a> Cx<'a> {
     pub(crate) fn assign(
         &mut self,
         op: AssignOp,
-        left: &'a AssignTarget,
-        right: &'a Expr,
+        left: &'a AssignTarget<'a>,
+        right: &'a Expr<'a>,
         dst: Option<Reg>,
     ) {
         match left {
@@ -1091,7 +1091,7 @@ impl<'a> Cx<'a> {
         op: AssignOp,
         name: &'a str,
         span: Span,
-        right: &'a Expr,
+        right: &'a Expr<'a>,
         dst: Option<Reg>,
     ) {
         let binding = self.t.refs.get(&span.start).copied();
@@ -1147,7 +1147,7 @@ impl<'a> Cx<'a> {
     }
 
     /// `R[dst] = R[left] op right`.
-    fn binop_into(&mut self, dst: Reg, left: Reg, op: BinaryOp, right: &'a Expr) {
+    fn binop_into(&mut self, dst: Reg, left: Reg, op: BinaryOp, right: &'a Expr<'a>) {
         if let Some(constant) = self.constant_of(right) {
             let k = self.e().constant(constant);
             self.e()
@@ -1163,10 +1163,10 @@ impl<'a> Cx<'a> {
     fn assign_member(
         &mut self,
         op: AssignOp,
-        object: &'a Expr,
-        prop: &'a MemberProp,
+        object: &'a Expr<'a>,
+        prop: &'a MemberProp<'a>,
         span: Span,
-        right: &'a Expr,
+        right: &'a Expr<'a>,
         dst: Option<Reg>,
     ) {
         let target = object;
@@ -1229,7 +1229,7 @@ impl<'a> Cx<'a> {
     // ── destructuring ──────────────────────────────────────────────────────────
 
     /// Binds (`decl`) or assigns pattern `pat` from `R[value]`, which stays intact.
-    pub(crate) fn bind_pattern(&mut self, pat: &'a Pattern, value: Reg, decl: bool) {
+    pub(crate) fn bind_pattern(&mut self, pat: &'a Pattern<'a>, value: Reg, decl: bool) {
         match pat {
             Pattern::Ident(name, span) => self.store_ident(name, *span, value, decl),
             Pattern::Member(member, span) => {
@@ -1250,7 +1250,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Applies the default of a destructured element in `R[item]` when it is `undefined`.
-    fn apply_default(&mut self, item: Reg, default: Option<&'a Expr>, target: &'a Pattern) {
+    fn apply_default(&mut self, item: Reg, default: Option<&'a Expr<'a>>, target: &'a Pattern<'a>) {
         if let Some(default) = default {
             let skip = self.label();
             self.branch_undefined(item, false, skip);
@@ -1272,7 +1272,7 @@ impl<'a> Cx<'a> {
     /// iterator would read exactly these values and has no `return` to call. Otherwise the
     /// array is made from the registers and destructured as usual. False, with nothing
     /// emitted, for any other pattern or value.
-    pub(crate) fn bind_literal(&mut self, pat: &'a Pattern, init: &'a Expr, decl: bool) -> bool {
+    pub(crate) fn bind_literal(&mut self, pat: &'a Pattern<'a>, init: &'a Expr<'a>, decl: bool) -> bool {
         let (Pattern::Array { elems, span }, Expr::Array(items, _)) = (pat, init) else {
             return false;
         };
@@ -1298,7 +1298,7 @@ impl<'a> Cx<'a> {
             let element_mark = self.regs().top();
             let (pat, default) = match elem {
                 ArrayPatElem::Elem { pat, default } => (pat, default.as_ref()),
-                ArrayPatElem::Rest(pat) => (pat.as_ref(), None),
+                ArrayPatElem::Rest(pat) => (*pat, None),
             };
             // A member reference is evaluated before the element is read (as before the
             // iterator step) and kept across the default expression.
@@ -1365,7 +1365,7 @@ impl<'a> Cx<'a> {
         let fast = elems.iter().flatten().all(|elem| {
             let pat = match elem {
                 ArrayPatElem::Elem { pat, default: None } => pat,
-                ArrayPatElem::Rest(pat) => pat.as_ref(),
+                ArrayPatElem::Rest(pat) => *pat,
                 ArrayPatElem::Elem { default: Some(_), .. } => return false,
             };
             let Pattern::Ident(_, span) = pat else { return false };
@@ -1400,7 +1400,7 @@ impl<'a> Cx<'a> {
                     }
                     ArrayPatElem::Rest(pat) => {
                         self.control(JsControlOp::BindRest, &[iterator, index_reg], item);
-                        pat.as_ref()
+                        *pat
                     }
                 };
                 self.bind_pattern(pat, item, decl);
@@ -1422,7 +1422,7 @@ impl<'a> Cx<'a> {
                 Some(ArrayPatElem::Elem { pat, default }) => (Some(pat), default.as_ref(), JsControlOp::BindNext),
                 Some(ArrayPatElem::Rest(pat)) => {
                     has_rest = true;
-                    (Some(pat.as_ref()), None, JsControlOp::BindRest)
+                    (Some(*pat), None, JsControlOp::BindRest)
                 }
                 None => (None, None, JsControlOp::BindSkip),
             };
@@ -1493,7 +1493,7 @@ impl<'a> Cx<'a> {
     fn bind_object(
         &mut self,
         props: &'a [crate::ast::ObjectPatProp],
-        rest: Option<&'a Pattern>,
+        rest: Option<&'a Pattern<'a>>,
         value: Reg,
         decl: bool,
         span: Span,
@@ -1642,7 +1642,7 @@ impl<'a> Cx<'a> {
 
     /// Plan a value window for the longest plain prefix. A nested literal used solely as a
     /// spread source needs no intermediate allocation when all of its properties are data.
-    fn static_object_prefix(&mut self, props: &'a [ObjectProp], out: &mut StaticObject<'a>) -> usize {
+    fn static_object_prefix(&mut self, props: &'a [ObjectProp<'a>], out: &mut StaticObject<'a>) -> usize {
         for (index, prop) in props.iter().enumerate() {
             let key = match prop {
                 ObjectProp::KeyValue { key, .. } if !is_proto_property(prop) => key,
@@ -1692,7 +1692,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn object_to(&mut self, props: &'a [ObjectProp], dst: Reg) {
+    fn object_to(&mut self, props: &'a [ObjectProp<'a>], dst: Reg) {
         if let Some(ObjectProp::KeyValue { span, .. }) =
             props.iter().filter(|prop| is_proto_property(prop)).nth(1)
         {
@@ -1732,7 +1732,7 @@ impl<'a> Cx<'a> {
         self.free_reg(object);
     }
 
-    fn object_method_to(&mut self, prop: &'a ObjectProp, name: &str, dst: Reg) {
+    fn object_method_to(&mut self, prop: &'a ObjectProp<'a>, name: &str, dst: Reg) {
         let ObjectProp::Method { params, body, span, .. } = prop else {
             unreachable!("object method has a function body");
         };
@@ -1741,7 +1741,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Evaluates the computed key (including conversion) before evaluating the property value.
-    fn object_property(&mut self, object: Reg, key: &'a PropKey, prop: &'a ObjectProp, exotic: bool) -> bool {
+    fn object_property(&mut self, object: Reg, key: &'a PropKey<'a>, prop: &'a ObjectProp<'a>, exotic: bool) -> bool {
         let name = static_key(key);
         let computed = if let PropKey::Computed(expr) = key {
             let key = self.alloc();
@@ -1813,17 +1813,17 @@ impl<'a> Cx<'a> {
         exotic || kind & 3 != 0
     }
 
-    fn template_to(&mut self, quasis: &'a [TemplateChunk], exprs: &'a [Expr], dst: Reg) {
+    fn template_to(&mut self, quasis: &'a [TemplateChunk<'a>], exprs: &'a [Expr<'a>], dst: Reg) {
         enum Part<'p> {
-            Text(&'p frontend::ast::PyString),
-            Value(&'p Expr),
+            Text(crate::token::Literal<'p>),
+            Value(&'p Expr<'p>),
         }
         let mut parts = Vec::with_capacity(quasis.len() + exprs.len());
         for (index, chunk) in quasis.iter().enumerate() {
             if let Some(cooked) = &chunk.cooked
-                && cooked.as_py_str().code_points().next().is_some()
+                && !cooked.is_empty()
             {
-                parts.push(Part::Text(cooked));
+                parts.push(Part::Text(*cooked));
             }
             if let Some(expr) = exprs.get(index) {
                 parts.push(Part::Value(expr));
@@ -1831,7 +1831,7 @@ impl<'a> Cx<'a> {
         }
         match parts.as_slice() {
             [] => self.load_str(dst, ""),
-            [Part::Text(text)] => self.load_const(dst, Constant::Str((*text).clone())),
+            [Part::Text(text)] => self.load_const(dst, Constant::Str(text.to_py_string())),
             [Part::Value(expr)] if always_string(expr) => self.expr_to(expr, dst),
             [Part::Value(expr)] => {
                 let value = self.expr(expr);
@@ -1844,7 +1844,7 @@ impl<'a> Cx<'a> {
                 for (index, part) in parts.iter().enumerate() {
                     let slot = block.offset(index as u32);
                     match part {
-                        Part::Text(text) => self.load_const(slot, Constant::Str((*text).clone())),
+                        Part::Text(text) => self.load_const(slot, Constant::Str(text.to_py_string())),
                         Part::Value(expr) if always_string(expr) => self.expr_to(expr, slot),
                         Part::Value(expr) => {
                             let value = self.expr(expr);
@@ -1863,9 +1863,9 @@ impl<'a> Cx<'a> {
 
     fn tagged_template_to(
         &mut self,
-        tag: &'a Expr,
-        quasis: &'a [TemplateChunk],
-        exprs: &'a [Expr],
+        tag: &'a Expr<'a>,
+        quasis: &'a [TemplateChunk<'a>],
+        exprs: &'a [Expr<'a>],
         dst: Reg,
         span: Span,
     ) {
@@ -1883,7 +1883,7 @@ impl<'a> Cx<'a> {
                 let cooked = chunk
                     .cooked
                     .clone()
-                    .map_or(Constant::Undefined, Constant::Str);
+                    .map_or(Constant::Undefined, |text| Constant::Str(text.to_py_string()));
                 self.e().constant(cooked)
             })
             .collect();
@@ -1906,7 +1906,7 @@ impl<'a> Cx<'a> {
     // ── calls ──────────────────────────────────────────────────────────────────
 
     /// Stages `args` (no spreads) into `window`.
-    fn stage_args(&mut self, window: &mut CallWindow, args: &'a [CallArg]) {
+    fn stage_args(&mut self, window: &mut CallWindow, args: &'a [CallArg<'a>]) {
         for arg in args {
             let slot = self.regs().call_arg(window);
             match arg {
@@ -1915,7 +1915,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    pub(crate) fn items_of(lead: &[Item<'a>], args: &'a [CallArg]) -> Vec<Item<'a>> {
+    pub(crate) fn items_of(lead: &[Item<'a>], args: &'a [CallArg<'a>]) -> Vec<Item<'a>> {
         let mut items: Vec<Item<'a>> = lead.to_vec();
         items.extend(args.iter().map(|arg| match arg {
             CallArg::Expr(expr) => Item::Expr(expr),
@@ -1956,8 +1956,8 @@ impl<'a> Cx<'a> {
     )]
     pub(crate) fn call_to(
         &mut self,
-        callee: &'a Expr,
-        args: &'a [CallArg],
+        callee: &'a Expr<'a>,
+        args: &'a [CallArg<'a>],
         optional: bool,
         dst: Reg,
         lead: Option<Reg>,
@@ -2027,7 +2027,7 @@ impl<'a> Cx<'a> {
     /// `o[k](…)` is `o[k].call(o, …)` and `o.m(...a)` is `o.m.apply(o, [...a])`.
     fn call_reference(
         &mut self,
-        (object, prop, span): (&'a Expr, &'a MemberProp, Span),
+        (object, prop, span): (&'a Expr<'a>, &'a MemberProp<'a>, Span),
         member_optional: bool,
         chained: bool,
         optional: bool,
@@ -2087,12 +2087,12 @@ impl<'a> Cx<'a> {
     /// `object.name(args)` through `JS_LOAD_METHOD` and `CALL_METHOD`.
     fn method_call(
         &mut self,
-        object: &'a Expr,
+        object: &'a Expr<'a>,
         name: &str,
         member_optional: bool,
         optional: bool,
         lead: &[Item<'a>],
-        args: &'a [CallArg],
+        args: &'a [CallArg<'a>],
         dst: Reg,
     ) {
         let mut window = self.regs().open_call();
@@ -2118,7 +2118,7 @@ impl<'a> Cx<'a> {
     fn stage_method(
         &mut self,
         window: &mut CallWindow,
-        object: &'a Expr,
+        object: &'a Expr<'a>,
         name: &str,
         optional: bool,
     ) -> Reg {
@@ -2140,7 +2140,7 @@ impl<'a> Cx<'a> {
     }
 
     /// A tagged template call: `tag(strings, ...exprs)`, as a method call for a member tag.
-    fn call_values(&mut self, tag: &'a Expr, strings: Reg, exprs: &'a [Expr], dst: Reg) {
+    fn call_values(&mut self, tag: &'a Expr<'a>, strings: Reg, exprs: &'a [Expr<'a>], dst: Reg) {
         let args: Vec<Item<'a>> = std::iter::once(Item::Reg(strings))
             .chain(exprs.iter().map(Item::Expr))
             .collect();
@@ -2191,7 +2191,7 @@ impl<'a> Cx<'a> {
     }
 
     /// `new callee(args)`: `JsNew(callee, ...args)`.
-    fn new_to(&mut self, callee: &'a Expr, args: &'a [CallArg], dst: Reg) {
+    fn new_to(&mut self, callee: &'a Expr<'a>, args: &'a [CallArg<'a>], dst: Reg) {
         let window = self.regs().open_call();
         let slot = window.callee();
         self.load_const(slot, Constant::Intrinsic(Intrinsic::JsNew));
@@ -2242,7 +2242,7 @@ impl<'a> Cx<'a> {
     }
 
     /// A function expression; a named one sees itself through its own (fresh) cell.
-    pub(crate) fn func_expr_to(&mut self, func: &'a FuncExpr, dst: Reg, name: &str) {
+    pub(crate) fn func_expr_to(&mut self, func: &'a FuncExpr<'a>, dst: Reg, name: &str) {
         let id = self.t.func_of[&func.span.start];
         let own = self
             .t
@@ -2268,7 +2268,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    pub(crate) fn arrow_to(&mut self, arrow: &'a Expr, dst: Reg, name: &str) {
+    pub(crate) fn arrow_to(&mut self, arrow: &'a Expr<'a>, dst: Reg, name: &str) {
         let Expr::Arrow {
             params, body, span, ..
         } = arrow
@@ -2288,8 +2288,8 @@ impl<'a> Cx<'a> {
         &mut self,
         span: Span,
         name: &str,
-        params: &'a [Param],
-        body: &'a [Stmt],
+        params: &'a [Param<'a>],
+        body: &'a [Stmt<'a>],
         dst: Reg,
     ) {
         let id = self.t.func_of[&span.start];
@@ -2358,7 +2358,7 @@ impl<'a> Cx<'a> {
         scope.is_async && scope.is_generator
     }
 
-    fn await_to(&mut self, arg: &'a Expr, dst: Reg) {
+    fn await_to(&mut self, arg: &'a Expr<'a>, dst: Reg) {
         let value = self.expr(arg);
         self.free(value);
         let delegate = self.alloc();
@@ -2368,7 +2368,7 @@ impl<'a> Cx<'a> {
     }
 
     /// `yield* arg` forwards next, throw and return through JavaScript's iterator protocol.
-    fn yield_star(&mut self, arg: &'a Expr, dst: Reg) {
+    fn yield_star(&mut self, arg: &'a Expr<'a>, dst: Reg) {
         let asynchronous = self.in_async_generator();
         let mark = self.regs().top();
         let value = self.expr(arg);
@@ -2431,7 +2431,7 @@ impl<'a> Cx<'a> {
         self.regs().release_to(mark);
     }
 
-    fn yield_to(&mut self, arg: Option<&'a Expr>, delegate: bool, dst: Reg) {
+    fn yield_to(&mut self, arg: Option<&'a Expr<'a>>, delegate: bool, dst: Reg) {
         if delegate {
             let Some(arg) = arg else {
                 self.load_undefined(dst);
@@ -2468,7 +2468,7 @@ impl<'a> Cx<'a> {
 }
 
 /// The static name of `key` borrowed from the tree, for naming functions.
-pub const fn prop_name(key: &PropKey) -> Option<&str> {
+pub const fn prop_name<'a>(key: &PropKey<'a>) -> Option<&'a str> {
     match key {
         PropKey::Ident(name) | PropKey::Str(name) => Some(name),
         _ => None,

@@ -227,7 +227,8 @@ pub fn compile(
     mode: Mode,
     dialect: Dialect,
 ) -> Result<compiler::CodeUnit, CompileError> {
-    let program = parser::parse(source, mode, dialect)?;
+    let arena = parser::ParseArena::new();
+    let program = parser::parse(source, &arena, mode, dialect)?;
     let unit = codegen::compile_program(&program, source, filename, mode)?;
     verified(unit)
 }
@@ -271,7 +272,8 @@ pub fn compile_module(
 ) -> Result<compiler::CodeUnit, CompileError> {
     let mode = Mode::Module;
     let jsx = parses_jsx(filename).then_some(jsx);
-    let program = parser::parse_with_jsx(source, mode, Dialect::of_filename(filename), jsx)?;
+    let arena = parser::ParseArena::new();
+    let program = parser::parse_with_jsx(source, &arena, mode, Dialect::of_filename(filename), jsx)?;
     let table = scope::analyze(&program, mode)?;
     let commonjs = is_commonjs(&program, &table, filename)?;
     verified(codegen::compile_analyzed(&program, &table, source, filename, commonjs)?)

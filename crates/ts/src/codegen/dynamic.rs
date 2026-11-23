@@ -23,7 +23,7 @@ impl<'a> Cx<'a> {
     }
 
     /// `R[dst] = JsDirectEval(eval, env, …args)` for the direct eval call of `callee`.
-    pub(crate) fn direct_eval_call(&mut self, callee: &'a Expr, args: &'a [CallArg], dst: compiler::build::Reg) {
+    pub(crate) fn direct_eval_call(&mut self, callee: &'a Expr<'a>, args: &'a [CallArg<'a>], dst: compiler::build::Reg) {
         let t = self.t;
         let Expr::Ident(_, span) = callee else {
             unreachable!("a direct eval's callee is an identifier")

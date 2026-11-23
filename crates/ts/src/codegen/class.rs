@@ -35,7 +35,7 @@ use crate::scope::{BindingId, BlockKey, FuncId, FuncKind};
 
 impl<'a> Cx<'a> {
     /// A class expression into `dst`, named `name` when anonymous.
-    pub(crate) fn class_expr_to(&mut self, class: &'a ClassExpr, dst: Reg, name: &'a str) {
+    pub(crate) fn class_expr_to(&mut self, class: &'a ClassExpr<'a>, dst: Reg, name: &'a str) {
         let class = ClassRef {
             span: class.span,
             name: class.name.as_deref().unwrap_or(name),
@@ -276,7 +276,7 @@ impl<'a> Cx<'a> {
     /// Stores `R[value]` in the class namespace under `key`, or for a static member in the
     /// dict `statics` as an own data entry (`JsObjectDefine`, so no setter inherited from
     /// `Object.prototype` runs).
-    fn store_member(&mut self, key: &'a PropKey, name: Option<&str>, value: Reg, statics: Option<Reg>) {
+    fn store_member(&mut self, key: &'a PropKey<'a>, name: Option<&str>, value: Reg, statics: Option<Reg>) {
         if let Some(statics) = statics {
             let args = self.regs().reserve(2);
             match (key, name) {
@@ -318,7 +318,7 @@ impl<'a> Cx<'a> {
         &mut self,
         func: FuncId,
         class: ClassRef<'a>,
-        explicit: Option<(&'a [Param], &'a [Stmt])>,
+        explicit: Option<(&'a [Param<'a>], &'a [Stmt<'a>])>,
     ) {
         let params = explicit.map_or(&[][..], |(params, _)| params);
         if class.super_class.is_some()
@@ -404,7 +404,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Defines parameter property names before fields, then writes the constructor's arguments.
-    fn init_instance(&mut self, class: ClassRef<'a>, params: &'a [Param], ctor: FuncId) {
+    fn init_instance(&mut self, class: ClassRef<'a>, params: &'a [Param<'a>], ctor: FuncId) {
         let Some(this) = self.t.this_of(self.func()) else {
             return;
         };
@@ -509,8 +509,8 @@ impl<'a> Cx<'a> {
         &mut self,
         class: ClassRef<'a>,
         this: BindingId,
-        key: &'a PropKey,
-        value: Option<&'a Expr>,
+        key: &'a PropKey<'a>,
+        value: Option<&'a Expr<'a>>,
     ) {
         let computed = match key {
             PropKey::Computed(key) => Some(self.expr(key)),
@@ -606,7 +606,7 @@ impl<'a> Cx<'a> {
 
     /// `R[dst]` = `super[key]` (the method bound): stages the class and the receiver
     /// (`initial`, else `this`), evaluates `key`, then reads it from `super(class, this)`.
-    fn super_elem_to(&mut self, key: &'a Expr, dst: Reg, span: Span, initial: Option<Reg>) {
+    fn super_elem_to(&mut self, key: &'a Expr<'a>, dst: Reg, span: Span, initial: Option<Reg>) {
         let operands = self.regs().reserve(2);
         self.super_operands(operands, operands.offset(1), span, initial);
         let key = self.expr(key);
@@ -640,7 +640,7 @@ impl<'a> Cx<'a> {
 
     /// `delete super.prop`, `delete super[key]`: evaluates `this` and the key, then throws
     /// a `ReferenceError` (a super reference is never deletable).
-    pub(crate) fn delete_super(&mut self, prop: &'a MemberProp, span: Span) {
+    pub(crate) fn delete_super(&mut self, prop: &'a MemberProp<'a>, span: Span) {
         let location = self.set_loc(span);
         let error = self.alloc();
         if let Some(binding) = self.t.this_of(self.func()) {
@@ -712,7 +712,7 @@ impl<'a> Cx<'a> {
 
     /// `super(args)` in a derived constructor: the base class's `__init__`, then this
     /// class's fields and parameter properties.
-    pub(crate) fn super_call(&mut self, args: &'a [CallArg], dst: Reg, span: Span) {
+    pub(crate) fn super_call(&mut self, args: &'a [CallArg<'a>], dst: Reg, span: Span) {
         let location = self.set_loc(span);
         let items = Self::items_of(&[], args);
         let state = self.unit().ctor_initial;
@@ -758,7 +758,7 @@ impl<'a> Cx<'a> {
 
     /// The derived constructor whose `super(…)` the current unit compiles: the unit
     /// itself, or the constructor enclosing it through arrows.
-    fn derived_ctor(&self) -> Option<(ClassRef<'a>, &'a [Param], FuncId)> {
+    fn derived_ctor(&self) -> Option<(ClassRef<'a>, &'a [Param<'a>], FuncId)> {
         for unit in self.units.iter().rev() {
             if let Some((class, params)) = unit.ctor_class {
                 return Some((class, params, unit.func));
@@ -811,7 +811,7 @@ impl<'a> Cx<'a> {
     /// `super.prop(items…)`.
     pub(crate) fn super_method_call(
         &mut self,
-        prop: &'a MemberProp,
+        prop: &'a MemberProp<'a>,
         items: &[Item<'a>],
         dst: Reg,
         span: Span,
@@ -834,7 +834,7 @@ impl<'a> Cx<'a> {
     }
 
     /// `super.prop` as a value.
-    pub(crate) fn super_prop_to(&mut self, prop: &'a MemberProp, dst: Reg, span: Span) {
+    pub(crate) fn super_prop_to(&mut self, prop: &'a MemberProp<'a>, dst: Reg, span: Span) {
         let location = self.set_loc(span);
         match prop {
             MemberProp::Ident(name) => self.super_attr(dst, name, span, None),
@@ -847,10 +847,10 @@ impl<'a> Cx<'a> {
 
 /// The getter and setter of a class's accessor pair named `name`.
 fn accessor_pair<'a>(
-    members: &'a [ClassMember],
+    members: &'a [ClassMember<'a>],
     name: &str,
     is_static: bool,
-) -> (Option<&'a ClassMember>, Option<&'a ClassMember>) {
+) -> (Option<&'a ClassMember<'a>>, Option<&'a ClassMember<'a>>) {
     let mut getter = None;
     let mut setter = None;
     for member in members {

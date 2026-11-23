@@ -15,6 +15,11 @@ mod jsx;
 mod stmt;
 mod types;
 
+use bumpalo::collections::Vec as BumpVec;
+
+/// Storage for the source-borrowing syntax tree and synthesized token text of one parse.
+pub use bumpalo::Bump as ParseArena;
+
 use crate::ast::{Program, Stmt};
 use crate::token::{self, Span, Token, TokenKind};
 use crate::{CompileError, Dialect, JsxOptions, Mode};
@@ -22,26 +27,33 @@ use crate::{CompileError, Dialect, JsxOptions, Mode};
 /// The result of a parsing step.
 type PResult<T> = Result<T, CompileError>;
 
+// Only dropless values go into the tree; bumpalo need not visit them at teardown.
+fn node<T: Copy>(arena: &ParseArena, value: T) -> &T {
+    arena.alloc(value)
+}
+
 /// Parses a whole source file into a [`Program`]: every `TypeScript` type construct is
 /// erased in [`Dialect::TypeScript`] and rejected in [`Dialect::JavaScript`].
-pub fn parse(source: &str, mode: Mode, dialect: Dialect) -> Result<Program, CompileError> {
-    parse_with_jsx(source, mode, dialect, None)
+pub fn parse<'a>(source: &'a str, arena: &'a ParseArena, mode: Mode, dialect: Dialect) -> Result<Program<'a>, CompileError> {
+    parse_with_jsx(source, arena, mode, dialect, None)
 }
 
 /// [`parse`], with JSX lowered as `jsx` says (after the file's pragma comments) when it is
 /// `Some`; the automatic runtime's imports open the module body.
-pub fn parse_with_jsx(
-    source: &str,
+pub fn parse_with_jsx<'a>(
+    source: &'a str,
+    arena: &'a ParseArena,
     mode: Mode,
     dialect: Dialect,
     jsx: Option<&JsxOptions>,
-) -> Result<Program, CompileError> {
+) -> Result<Program<'a>, CompileError> {
     let mut parser = match jsx {
-        None => Parser::new(crate::lexer::lex(source)?, mode, dialect),
+        None => Parser::new(crate::lexer::lex(source, arena)?, arena, mode, dialect),
         Some(options) => {
-            let lexed = crate::lexer::lex_jsx(source, dialect == Dialect::TypeScript)?;
-            let mut parser = Parser::new(lexed.tokens, mode, dialect);
+            let lexed = crate::lexer::lex_jsx(source, dialect == Dialect::TypeScript, arena)?;
+            let mut parser = Parser::new(lexed.tokens, arena, mode, dialect);
             parser.jsx = Some(jsx::JsxState::new(
+                arena,
                 options.with_pragmas(&lexed.pragmas),
                 lexed.jsx_failures,
                 u32::try_from(source.len()).unwrap_or(u32::MAX),
@@ -53,20 +65,20 @@ pub fn parse_with_jsx(
     if let Some(state) = &parser.jsx {
         let mut imports = state.imports();
         if !imports.is_empty() {
-            imports.append(&mut body);
+            imports.extend(body);
             body = imports;
         }
     }
     Ok(Program {
-        body,
+        body: body.into_bump_slice(),
         is_module: mode == Mode::Module,
         has_export: parser.has_export,
     })
 }
 
 /// A label in scope, for validating `break label` / `continue label`.
-struct Label {
-    name: Box<str>,
+struct Label<'a> {
+    name: &'a str,
     /// Whether the label (possibly through further labels) names a loop.
     is_loop: bool,
 }
@@ -94,6 +106,7 @@ struct Checkpoint {
 
 /// The parser state.
 struct Parser<'a> {
+    arena: &'a ParseArena,
     tokens: Vec<Token<'a>>,
     pos: usize,
     mode: Mode,
@@ -123,7 +136,7 @@ struct Parser<'a> {
     /// for the consequent of `?:` (`a ? (b) : c => d`).
     allow_arrow_return_type: bool,
     /// The labels enclosing the current statement within the current function.
-    labels: Vec<Label>,
+    labels: Vec<Label<'a>>,
     /// Shorthand properties with initializers (`{ a = 1 }`), valid only once the
     /// enclosing literal turns out to be an assignment pattern.
     cover_init: Vec<Span>,
@@ -137,12 +150,13 @@ struct Parser<'a> {
     /// ([`Program::has_export`]).
     has_export: bool,
     /// How JSX lowers, in a JSX file.
-    jsx: Option<jsx::JsxState>,
+    jsx: Option<jsx::JsxState<'a>>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(tokens: Vec<Token<'a>>, mode: Mode, dialect: Dialect) -> Self {
+    fn new(tokens: Vec<Token<'a>>, arena: &'a ParseArena, mode: Mode, dialect: Dialect) -> Self {
         Self {
+            arena,
             tokens,
             pos: 0,
             mode,
@@ -167,8 +181,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_program_body(&mut self) -> PResult<Vec<Stmt>> {
-        let mut body = Vec::new();
+    fn parse_program_body(&mut self) -> PResult<BumpVec<'a, Stmt<'a>>> {
+        let mut body = BumpVec::new_in(self.arena);
         while !self.at(&TokenKind::Eof) {
             self.has_export |= self.at(&TokenKind::Export);
             if let Some(stmt) = self.parse_stmt_list_item()? {
@@ -413,11 +427,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes a binding identifier.
-    fn binding_ident(&mut self) -> PResult<(Box<str>, Span)> {
+    fn binding_ident(&mut self) -> PResult<(&'a str, Span)> {
         let span = self.span();
-        let name: Box<str> = match self.peek() {
-            TokenKind::Ident(name) => Box::from(name.as_ref()),
-            TokenKind::Await if !self.in_async && self.mode == Mode::Script => "await".into(),
+        let name = match self.peek() {
+            TokenKind::Ident(name) => *name,
+            TokenKind::Await if !self.in_async && self.mode == Mode::Script => "await",
             TokenKind::Await | TokenKind::Yield => {
                 return Err(self.error_here(format!(
                     "{} cannot be used as an identifier here",
@@ -436,33 +450,31 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes an `IdentifierName` (identifiers and reserved words alike).
-    fn identifier_name(&mut self) -> PResult<(Box<str>, Span)> {
+    fn identifier_name(&mut self) -> PResult<(&'a str, Span)> {
         let span = self.span();
         let Some(name) = self.peek().identifier_name() else {
             return Err(self.error_here(format!("expected identifier, found {}", self.peek())));
         };
-        let name: Box<str> = name.into();
         self.advance();
         Ok((name, span))
     }
 
     /// Consumes a string literal used as a name (module specifier, export name,
     /// enum member): it must be valid UTF-8.
-    fn string_name(&mut self) -> PResult<(Box<str>, Span)> {
+    fn string_name(&mut self) -> PResult<(&'a str, Span)> {
         let span = self.span();
         let TokenKind::Str(value) = self.peek() else {
             return Err(self.error_here(format!("expected string literal, found {}", self.peek())));
         };
-        let Some(text) = value.as_py_str().as_str() else {
+        let Some(text) = value.as_str() else {
             return Err(self.error_here("a string used as a name must not contain lone surrogates"));
         };
-        let text: Box<str> = text.into();
         self.advance();
         Ok((text, span))
     }
 
     /// Consumes a module export name: an `IdentifierName` or a string literal.
-    fn module_export_name(&mut self) -> PResult<(Box<str>, Span, bool)> {
+    fn module_export_name(&mut self) -> PResult<(&'a str, Span, bool)> {
         if matches!(self.peek(), TokenKind::Str(_)) {
             let (name, span) = self.string_name()?;
             Ok((name, span, true))
@@ -496,18 +508,18 @@ fn skip_balanced(tokens: &[Token], open: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{ParseArena, parse};
     use crate::{Dialect, Mode};
     use crate::ast::*;
 
-    fn body(source: &str) -> Vec<Stmt> {
-        parse(source, Mode::Module, Dialect::TypeScript)
+    fn body<'a>(arena: &'a ParseArena, source: &'a str) -> &'a [Stmt<'a>] {
+        parse(source, arena, Mode::Module, Dialect::TypeScript)
             .unwrap_or_else(|err| panic!("{source:?}: {err}"))
             .body
     }
 
-    fn expr(source: &str) -> Expr {
-        match body(source).into_iter().next() {
+    fn expr<'a>(arena: &'a ParseArena, source: &'a str) -> Expr<'a> {
+        match body(arena, source).first().copied() {
             Some(Stmt::Expr(expr, _)) => expr,
             other => panic!("{source:?}: expected an expression statement, got {other:?}"),
         }
@@ -515,19 +527,19 @@ mod tests {
 
     fn fails(source: &str) {
         assert!(
-            parse(source, Mode::Module, Dialect::TypeScript).is_err(),
+            parse(source, &ParseArena::new(), Mode::Module, Dialect::TypeScript).is_err(),
             "{source:?} should be rejected"
         );
     }
 
-    fn name(expr: &Expr) -> &str {
+    fn name<'a>(expr: &Expr<'a>) -> &'a str {
         match expr {
             Expr::Ident(name, _) => name,
             other => panic!("expected an identifier, got {other:?}"),
         }
     }
 
-    fn var_init(stmt: &Stmt) -> &Expr {
+    fn var_init<'a>(stmt: &'a Stmt<'a>) -> &'a Expr<'a> {
         match stmt {
             Stmt::VarDecl { decls, .. } => decls[0].init.as_ref().expect("initializer"),
             other => panic!("expected a declaration, got {other:?}"),
@@ -536,19 +548,20 @@ mod tests {
 
     #[test]
     fn less_than_versus_type_arguments() {
+        let arena = ParseArena::new();
         let Expr::Logical {
             op: LogicalOp::And,
             left,
             right,
             ..
-        } = expr("a < b && c > d;")
+        } = expr(&arena, "a < b && c > d;")
         else {
             panic!("expected `&&`");
         };
         assert!(matches!(*left, Expr::Binary { op: BinaryOp::Lt, .. }));
         assert!(matches!(*right, Expr::Binary { op: BinaryOp::Gt, .. }));
 
-        let Expr::Call { callee, args, .. } = expr("f<number>(1);") else {
+        let Expr::Call { callee, args, .. } = expr(&arena, "f<number>(1);") else {
             panic!("expected a call");
         };
         assert_eq!(name(&callee), "f");
@@ -558,70 +571,73 @@ mod tests {
             op: BinaryOp::Gt,
             left,
             ..
-        } = expr("a < b > c;")
+        } = expr(&arena, "a < b > c;")
         else {
             panic!("expected `>`");
         };
         assert!(matches!(*left, Expr::Binary { op: BinaryOp::Lt, .. }));
-        assert!(matches!(expr("a < b >= c;"), Expr::Binary { op: BinaryOp::Ge, .. }));
-        assert!(matches!(expr("a < (b > c);"), Expr::Binary { op: BinaryOp::Lt, .. }));
+        assert!(matches!(expr(&arena, "a < b >= c;"), Expr::Binary { op: BinaryOp::Ge, .. }));
+        assert!(matches!(expr(&arena, "a < (b > c);"), Expr::Binary { op: BinaryOp::Lt, .. }));
 
         // Instantiation expressions erase their type arguments.
-        assert_eq!(name(var_init(&body("const f = id<string>;")[0])), "id");
+        assert_eq!(name(var_init(&body(&arena, "const f = id<string>;")[0])), "id");
         assert!(matches!(
-            expr("new Map<string, Array<number>>();"),
+            expr(&arena, "new Map<string, Array<number>>();"),
             Expr::New { .. }
         ));
         assert!(matches!(
-            expr("new Array<number>().length;"),
+            expr(&arena, "new Array<number>().length;"),
             Expr::Member { .. }
         ));
         assert!(matches!(
-            expr("tag<number>`x${1}`;"),
+            expr(&arena, "tag<number>`x${1}`;"),
             Expr::Template { tag: Some(_), .. }
         ));
     }
 
     #[test]
     fn generic_arrows_and_type_assertions() {
-        assert!(matches!(expr("<T,>(x: T) => x;"), Expr::Arrow { .. }));
+        let arena = ParseArena::new();
+        assert!(matches!(expr(&arena, "<T,>(x: T) => x;"), Expr::Arrow { .. }));
         assert!(matches!(
-            expr("<T extends object = {}>(x: T): T => x;"),
+            expr(&arena, "<T extends object = {}>(x: T): T => x;"),
             Expr::Arrow { .. }
         ));
         assert!(matches!(
-            expr("async <const T extends readonly unknown[]>(x: T): Promise<T> => x;"),
+            expr(&arena, "async <const T extends readonly unknown[]>(x: T): Promise<T> => x;"),
             Expr::Arrow { is_async: true, .. }
         ));
-        assert_eq!(name(&expr("<number><unknown>x;")), "x");
-        let Expr::Arrow { params, .. } = expr("(a, b = 1, ...c: number[]): void => {};") else {
+        assert_eq!(name(&expr(&arena, "<number><unknown>x;")), "x");
+        let Expr::Arrow { params, .. } = expr(&arena, "(a, b = 1, ...c: number[]): void => {};") else {
             panic!("expected an arrow");
         };
         assert_eq!(params.len(), 3);
         assert!(params[2].is_rest);
         // `async(x)` without `=>` is a call of `async`.
-        assert!(matches!(expr("async(x);"), Expr::Call { .. }));
+        assert!(matches!(expr(&arena, "async(x);"), Expr::Call { .. }));
     }
 
     #[test]
     fn greater_than_operators_are_glued() {
-        assert!(matches!(expr("a >> b;"), Expr::Binary { op: BinaryOp::Shr, .. }));
-        assert!(matches!(expr("a >>> b;"), Expr::Binary { op: BinaryOp::UShr, .. }));
-        assert!(matches!(expr("a >= b;"), Expr::Binary { op: BinaryOp::Ge, .. }));
-        assert!(matches!(expr("a >>= b;"), Expr::Assign { op: AssignOp::Shr, .. }));
-        assert!(matches!(expr("a >>>= b;"), Expr::Assign { op: AssignOp::UShr, .. }));
+        let arena = ParseArena::new();
+        assert!(matches!(expr(&arena, "a >> b;"), Expr::Binary { op: BinaryOp::Shr, .. }));
+        assert!(matches!(expr(&arena, "a >>> b;"), Expr::Binary { op: BinaryOp::UShr, .. }));
+        assert!(matches!(expr(&arena, "a >= b;"), Expr::Binary { op: BinaryOp::Ge, .. }));
+        assert!(matches!(expr(&arena, "a >>= b;"), Expr::Assign { op: AssignOp::Shr, .. }));
+        assert!(matches!(expr(&arena, "a >>>= b;"), Expr::Assign { op: AssignOp::UShr, .. }));
         fails("a > > b;");
-        let stmts = body("let x: Array<Array<number>> = [];");
+        let stmts = body(&arena, "let x: Array<Array<number>> = [];");
         assert!(matches!(var_init(&stmts[0]), Expr::Array(..)));
     }
 
     #[test]
     fn precedence_and_associativity() {
+        let arena = ParseArena::new();
         let Expr::Binary {
             op: BinaryOp::Add,
             right,
             ..
-        } = expr("1 + 2 * 3 ** 2 ** 2;")
+        } = expr(&arena, "1 + 2 * 3 ** 2 ** 2;")
         else {
             panic!("expected `+`");
         };
@@ -643,72 +659,74 @@ mod tests {
         };
         assert!(matches!(*right, Expr::Binary { op: BinaryOp::Pow, .. }));
         assert!(matches!(
-            expr("a = b ??= c;"),
+            expr(&arena, "a = b ??= c;"),
             Expr::Assign { op: AssignOp::Assign, .. }
         ));
-        assert!(matches!(expr("a ? b : c ? d : e;"), Expr::Conditional { .. }));
+        assert!(matches!(expr(&arena, "a ? b : c ? d : e;"), Expr::Conditional { .. }));
         fails("a ?? b || c;");
         fails("a || b ?? c;");
         assert!(matches!(
-            expr("(a ?? b) || c;"),
+            expr(&arena, "(a ?? b) || c;"),
             Expr::Logical { op: LogicalOp::Or, .. }
         ));
         fails("-a ** b;");
-        assert!(matches!(expr("(-a) ** b;"), Expr::Binary { op: BinaryOp::Pow, .. }));
-        assert!(matches!(expr("x in y;"), Expr::Binary { op: BinaryOp::In, .. }));
-        assert!(matches!(expr("(a, b);"), Expr::Sequence(..)));
+        assert!(matches!(expr(&arena, "(-a) ** b;"), Expr::Binary { op: BinaryOp::Pow, .. }));
+        assert!(matches!(expr(&arena, "x in y;"), Expr::Binary { op: BinaryOp::In, .. }));
+        assert!(matches!(expr(&arena, "(a, b);"), Expr::Sequence(..)));
     }
 
     #[test]
     fn typescript_expression_forms_are_erased() {
+        let arena = ParseArena::new();
         assert!(matches!(
-            expr("(x as number) = 2;"),
+            expr(&arena, "(x as number) = 2;"),
             Expr::Assign { left: AssignTarget::Ident(..), .. }
         ));
         assert!(matches!(
-            expr("x! += 1;"),
+            expr(&arena, "x! += 1;"),
             Expr::Assign { op: AssignOp::Add, left: AssignTarget::Ident(..), .. }
         ));
-        assert!(matches!(expr("(<number>x)++;"), Expr::Update { prefix: false, .. }));
-        assert!(matches!(expr("o.p!.q;"), Expr::Member { .. }));
-        assert!(matches!(expr("[1, 2] as const;"), Expr::Array(..)));
-        assert!(matches!(expr("({ port: 80 }) satisfies { port: number };"), Expr::Object(..)));
-        assert!(matches!(expr("a as number < b;"), Expr::Binary { op: BinaryOp::Lt, .. }));
+        assert!(matches!(expr(&arena, "(<number>x)++;"), Expr::Update { prefix: false, .. }));
+        assert!(matches!(expr(&arena, "o.p!.q;"), Expr::Member { .. }));
+        assert!(matches!(expr(&arena, "[1, 2] as const;"), Expr::Array(..)));
+        assert!(matches!(expr(&arena, "({ port: 80 }) satisfies { port: number };"), Expr::Object(..)));
+        assert!(matches!(expr(&arena, "a as number < b;"), Expr::Binary { op: BinaryOp::Lt, .. }));
         let Expr::Binary {
             op: BinaryOp::Pow,
             left,
             right,
             ..
-        } = expr("b as number ** 3 ** 2;")
+        } = expr(&arena, "b as number ** 3 ** 2;")
         else {
             panic!("expected `**`");
         };
         assert_eq!(name(&left), "b");
         assert!(matches!(*right, Expr::Binary { op: BinaryOp::Pow, .. }));
         assert!(matches!(
-            expr("1 + b satisfies number ** 2 - 1;"),
+            expr(&arena, "1 + b satisfies number ** 2 - 1;"),
             Expr::Binary { op: BinaryOp::Sub, .. }
         ));
-        assert!(matches!(expr("undefined;"), Expr::Undefined(_)));
+        assert!(matches!(expr(&arena, "undefined;"), Expr::Undefined(_)));
         // `!` after a line break is a new statement.
-        let stmts = body("var n = a\n!b;");
+        let stmts = body(&arena, "var n = a\n!b;");
         assert_eq!(stmts.len(), 2);
         assert!(matches!(&stmts[1], Stmt::Expr(Expr::Unary { op: UnaryOp::Not, .. }, _)));
     }
 
     #[test]
     fn arrows_in_conditionals() {
+        let arena = ParseArena::new();
         let Expr::Conditional {
             consequent,
             alternate,
             ..
-        } = expr("t ? (y) : z => z;")
+        } = expr(&arena, "t ? (y) : z => z;")
         else {
             panic!("expected `?:`");
         };
         assert_eq!(name(&consequent), "y");
         assert!(matches!(*alternate, Expr::Arrow { .. }));
-        let Expr::Conditional { consequent, .. } = expr("t ? (n: number): number => n * 2 : null;") else {
+        let Expr::Conditional { consequent, .. } = expr(&arena, "t ? (n: number): number => n * 2 : null;") else {
             panic!("expected `?:`");
         };
         assert!(matches!(*consequent, Expr::Arrow { .. }));
@@ -716,13 +734,13 @@ mod tests {
             consequent,
             alternate,
             ..
-        } = expr("t ? (n): string => 'r' + n : (n) => n;")
+        } = expr(&arena, "t ? (n): string => 'r' + n : (n) => n;")
         else {
             panic!("expected `?:`");
         };
         assert!(matches!(*consequent, Expr::Arrow { .. }));
         assert!(matches!(*alternate, Expr::Arrow { .. }));
-        let Expr::Conditional { consequent, .. } = expr("t ? (a) : (b);") else {
+        let Expr::Conditional { consequent, .. } = expr(&arena, "t ? (a) : (b);") else {
             panic!("expected `?:`");
         };
         assert_eq!(name(&consequent), "a");
@@ -730,7 +748,8 @@ mod tests {
 
     #[test]
     fn optional_chains() {
-        let Expr::OptionalChain(inner, _) = expr("a?.b.c(1)?.[0];") else {
+        let arena = ParseArena::new();
+        let Expr::OptionalChain(inner, _) = expr(&arena, "a?.b.c(1)?.[0];") else {
             panic!("expected an optional chain");
         };
         let Expr::Member {
@@ -760,11 +779,11 @@ mod tests {
         };
         assert!(matches!(*object, Expr::Member { optional: true, .. }));
 
-        let Expr::Member { object, .. } = expr("(a?.b).c;") else {
+        let Expr::Member { object, .. } = expr(&arena, "(a?.b).c;") else {
             panic!("expected a member");
         };
         assert!(matches!(*object, Expr::OptionalChain(..)));
-        assert!(matches!(expr("f?.(x);"), Expr::OptionalChain(..)));
+        assert!(matches!(expr(&arena, "f?.(x);"), Expr::OptionalChain(..)));
         fails("a?.b = 1;");
         fails("a?.b`t`;");
         fails("new a?.b();");
@@ -772,10 +791,11 @@ mod tests {
 
     #[test]
     fn destructuring() {
+        let arena = ParseArena::new();
         let Expr::Assign {
             left: AssignTarget::Pattern(Pattern::Array { elems, .. }),
             ..
-        } = expr("[a, b] = [b, a];")
+        } = expr(&arena, "[a, b] = [b, a];")
         else {
             panic!("expected an array pattern");
         };
@@ -783,21 +803,21 @@ mod tests {
         let Expr::Assign {
             left: AssignTarget::Pattern(Pattern::Object { props, rest, .. }),
             ..
-        } = expr("({a, b: c = 1, ...rest} = obj);")
+        } = expr(&arena, "({a, b: c = 1, ...rest} = obj);")
         else {
             panic!("expected an object pattern");
         };
         assert_eq!(props.len(), 2);
         assert!(props[1].default.is_some());
         assert!(rest.is_some());
-        assert!(matches!(expr("[{ a = 1 }, x.y] = [{}, 2];"), Expr::Assign { .. }));
+        assert!(matches!(expr(&arena, "[{ a = 1 }, x.y] = [{}, 2];"), Expr::Assign { .. }));
         fails("({a = 1});");
         fails("x = {a = 1};");
         fails("f({a = 1});");
         fails("[...a, b] = c;");
         fails("a + b = c;");
 
-        let stmts = body("let { p, q = 2, ...r } = o, [s, , ...t] = u;");
+        let stmts = body(&arena, "let { p, q = 2, ...r } = o, [s, , ...t] = u;");
         let Stmt::VarDecl { decls, .. } = &stmts[0] else {
             panic!("expected a declaration");
         };
@@ -809,7 +829,8 @@ mod tests {
 
     #[test]
     fn asi_and_restricted_productions() {
-        let stmts = body("let a = 1\nlet b = 2\na\n++b\nfunction f() { return\n1 }");
+        let arena = ParseArena::new();
+        let stmts = body(&arena, "let a = 1\nlet b = 2\na\n++b\nfunction f() { return\n1 }");
         assert_eq!(stmts.len(), 5);
         let Stmt::FuncDecl(func) = &stmts[4] else {
             panic!("expected a function");
@@ -823,7 +844,8 @@ mod tests {
 
     #[test]
     fn contextual_keywords_stay_identifiers() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             "var type = 1, declare = 2, abstract = 3, namespace = 4, module = 5;
             type
             Foo = 1;
@@ -840,7 +862,7 @@ mod tests {
             var o = { async: 1, get: 2, set: 3, static: 4, type: 5, of: 6 };",
         );
         assert_eq!(stmts.len(), 13);
-        assert!(matches!(&stmts[1], Stmt::Expr(Expr::Ident(name, _), _) if &**name == "type"));
+        assert!(matches!(&stmts[1], Stmt::Expr(Expr::Ident(name, _), _) if *name == "type"));
         assert!(matches!(&stmts[8], Stmt::ClassDecl(_)));
         assert!(matches!(&stmts[10], Stmt::Labeled { .. }));
         assert!(matches!(&stmts[11], Stmt::Labeled { .. }));
@@ -848,6 +870,7 @@ mod tests {
 
     #[test]
     fn type_declarations_are_erased() {
+        let arena = ParseArena::new();
         let source = r#"
             interface I<T> extends J { a?: T; readonly b: number; [k: string]: unknown; m?(): void; new (x: number): I<T>; <U>(u: U): U }
             type A<in out T, const U = T> = T | U;
@@ -875,12 +898,13 @@ mod tests {
             import type Z from './z';
             export as namespace UMD;
         "#;
-        assert_eq!(body(source), Vec::new());
+        assert!(body(&arena, source).is_empty());
         fails("declare function f() {}");
     }
 
     #[test]
     fn type_grammar() {
+        let arena = ParseArena::new();
         let source = r#"
             type Prim = any | unknown | never | void | null | undefined | object | number | bigint | string | boolean | symbol;
             type Lit = 1 | -1 | 1n | -2n | "s" | `t` | true | false;
@@ -909,7 +933,7 @@ mod tests {
             let b!: string;
             let n: number = 1;
         "#;
-        let stmts = body(source);
+        let stmts = body(&arena, source);
         assert_eq!(stmts.len(), 5);
         let Stmt::VarDecl { decls, .. } = &stmts[4] else {
             panic!("expected a declaration");
@@ -921,7 +945,8 @@ mod tests {
 
     #[test]
     fn functions_and_parameters() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             "function withThis(this: { k: number }, n: number): number { return this.k + n; }
             function isString(x: unknown): x is string { return typeof x === 'string'; }
             function assertNum(x: unknown): asserts x is number {}
@@ -946,7 +971,8 @@ mod tests {
 
     #[test]
     fn classes() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             "abstract class Shape {
                 abstract area(): number;
                 abstract readonly kind: string;
@@ -996,14 +1022,14 @@ mod tests {
         assert!(square
             .members
             .iter()
-            .any(|member| matches!(member, ClassMember::Field { key: PropKey::Private(name), .. } if &**name == "p")));
+            .any(|member| matches!(member, ClassMember::Field { key: PropKey::Private(name), .. } if *name == "p")));
         let Stmt::ClassDecl(modifiers) = &stmts[2] else {
             panic!("expected a class");
         };
         assert_eq!(modifiers.members.len(), 7);
         assert!(matches!(
             &modifiers.members[3],
-            ClassMember::Field { key: PropKey::Ident(name), is_static: true, .. } if &**name == "public"
+            ClassMember::Field { key: PropKey::Ident(name), is_static: true, .. } if *name == "public"
         ));
         fails("class C { m(@dec x) {} }");
         fails("@dec class C {}");
@@ -1013,7 +1039,8 @@ mod tests {
 
     #[test]
     fn enums_and_namespaces() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             "enum E { A, B = 5, 'c' = 1, D = B + 1, }
             const enum F { X }
             namespace A.B.C { export const v = 1; }
@@ -1033,11 +1060,11 @@ mod tests {
         let Stmt::NamespaceDecl { name, body, .. } = &stmts[2] else {
             panic!("expected a namespace");
         };
-        assert_eq!(&**name, "A");
-        let [Stmt::Export(ExportDecl::Named { decl: Some(inner), .. }, _)] = body.as_slice() else {
+        assert_eq!(*name, "A");
+        let [Stmt::Export(ExportDecl::Named { decl: Some(inner), .. }, _)] = *body else {
             panic!("expected `export namespace B`");
         };
-        assert!(matches!(&**inner, Stmt::NamespaceDecl { name, .. } if &**name == "B"));
+        assert!(matches!(&**inner, Stmt::NamespaceDecl { name, .. } if *name == "B"));
         let Stmt::NamespaceDecl { body, .. } = &stmts[3] else {
             panic!("expected a namespace");
         };
@@ -1056,7 +1083,8 @@ mod tests {
 
     #[test]
     fn modules() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             r#"import { type A, b } from "m";
             import { type C } from "m2";
             import "./side";
@@ -1077,26 +1105,27 @@ mod tests {
         assert_eq!(stmts.len(), 13);
         assert!(matches!(&stmts[0], Stmt::Import(ImportDecl { specifiers, .. }) if specifiers.len() == 1));
         assert!(matches!(&stmts[1], Stmt::Import(ImportDecl { specifiers, source, .. }) if specifiers.is_empty() && &**source == "./side"));
-        assert!(matches!(&stmts[2], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(specifiers.as_slice(), [ImportSpecifier::Default(_), ImportSpecifier::Namespace(_)])));
+        assert!(matches!(&stmts[2], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(*specifiers, [ImportSpecifier::Default(_), ImportSpecifier::Namespace(_)])));
         assert!(matches!(&stmts[3], Stmt::Import(ImportDecl { specifiers, .. }) if specifiers.len() == 4));
-        assert!(matches!(&stmts[4], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(specifiers.as_slice(), [ImportSpecifier::Namespace(_)])));
+        assert!(matches!(&stmts[4], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(*specifiers, [ImportSpecifier::Namespace(_)])));
         assert!(matches!(&stmts[5], Stmt::Export(ExportDecl::Named { specifiers, source: None, decl: None, .. }, _) if specifiers.len() == 2));
         assert!(matches!(&stmts[6], Stmt::Export(ExportDecl::All { alias: None, .. }, _)));
         assert!(matches!(&stmts[7], Stmt::Export(ExportDecl::All { alias: Some(_), .. }, _)));
         assert!(matches!(&stmts[8], Stmt::Export(ExportDecl::DefaultFunc(FuncExpr { name: None, .. }), _)));
         assert!(matches!(&stmts[9], Stmt::Export(ExportDecl::Named { decl: Some(_), .. }, _)));
-        assert!(parse("import x from 'y';", Mode::Script, Dialect::TypeScript).is_err());
-        assert!(parse("export const a = 1;", Mode::Script, Dialect::TypeScript).is_err());
-        assert!(parse("import.meta;", Mode::Script, Dialect::TypeScript).is_err());
-        assert!(parse("await x;", Mode::Module, Dialect::TypeScript).is_ok());
-        assert!(parse("import('x');", Mode::Script, Dialect::TypeScript).is_ok());
+        assert!(parse("import x from 'y';", &arena, Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("export const a = 1;", &arena, Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("import.meta;", &arena, Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("await x;", &arena, Mode::Module, Dialect::TypeScript).is_ok());
+        assert!(parse("import('x');", &arena, Mode::Script, Dialect::TypeScript).is_ok());
         fails(r#"import x from "\uD800";"#);
         fails(r#"export { "s" };"#);
     }
 
     #[test]
     fn statements() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             "for (const [k, v] of m) {}
             for (x in o) {}
             for (let i: number = 0; i < 3; i++) sum += i;
@@ -1133,7 +1162,8 @@ mod tests {
 
     #[test]
     fn using_declarations() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             "using a: Disposable = r(), b = null;
             await using c = r();
             {
@@ -1175,12 +1205,12 @@ mod tests {
             panic!("expected a function");
         };
         assert!(matches!(&func.body[..], [Stmt::Expr(Expr::Await(..), _), Stmt::Expr(Expr::Ident(..), _)]));
-        assert!(parse("function f() { using x = r(); } { using y = r(); } for (using z of zs) {}", Mode::Script, Dialect::TypeScript).is_ok());
-        assert!(parse("let using = 1; using + 1;", Mode::Script, Dialect::TypeScript).is_ok());
-        assert!(parse("using x = null;", Mode::Script, Dialect::TypeScript).is_err());
-        assert!(parse("using x: Disposable = null;", Mode::Script, Dialect::TypeScript).is_err());
-        assert!(parse("(function () { await using x = null; })", Mode::Script, Dialect::TypeScript).is_err());
-        assert!(parse("(function () { using await = null; return 1; })", Mode::Script, Dialect::TypeScript).is_ok());
+        assert!(parse("function f() { using x = r(); } { using y = r(); } for (using z of zs) {}", &arena, Mode::Script, Dialect::TypeScript).is_ok());
+        assert!(parse("let using = 1; using + 1;", &arena, Mode::Script, Dialect::TypeScript).is_ok());
+        assert!(parse("using x = null;", &arena, Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("using x: Disposable = null;", &arena, Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("(function () { await using x = null; })", &arena, Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("(function () { using await = null; return 1; })", &arena, Mode::Script, Dialect::TypeScript).is_ok());
         fails("switch (1) { case 1: using x = null; }");
         fails("switch (1) { default: using x = null; }");
         fails("function f() { if (1) using x = null; }");
@@ -1209,14 +1239,15 @@ mod tests {
 
     #[test]
     fn templates() {
-        let Expr::Template { quasis, exprs, tag: None, .. } = expr("`a${b}c${`d${e}`}`;") else {
+        let arena = ParseArena::new();
+        let Expr::Template { quasis, exprs, tag: None, .. } = expr(&arena, "`a${b}c${`d${e}`}`;") else {
             panic!("expected a template");
         };
         assert_eq!(quasis.len(), 3);
         assert_eq!(exprs.len(), 2);
         assert!(matches!(&exprs[1], Expr::Template { .. }));
         fails("`\\unicode`;");
-        let Expr::Template { quasis, tag: Some(_), .. } = expr("tag`\\unicode`;") else {
+        let Expr::Template { quasis, tag: Some(_), .. } = expr(&arena, "tag`\\unicode`;") else {
             panic!("expected a tagged template");
         };
         assert!(quasis[0].cooked.is_none());
@@ -1224,7 +1255,8 @@ mod tests {
 
     #[test]
     fn object_literals() {
-        let Expr::Object(props, _) = expr(
+        let arena = ParseArena::new();
+        let Expr::Object(props, _) = expr(&arena, 
             "({ a, b: 1, [c]: 2, 'd-e': 3, 4: 5, 10n: 6, m() {}, get g() { return 1; }, set s(v) {}, async *ag() {}, m2<T>(x: T): T { return x; }, ...rest });",
         ) else {
             panic!("expected an object");
@@ -1238,32 +1270,34 @@ mod tests {
 
     #[test]
     fn namespace_declare_exports() {
-        let stmts = body(
+        let arena = ParseArena::new();
+        let stmts = body(&arena, 
             "namespace N { export declare let a: number, b; export declare function f(): void; \
              export declare class C {} export declare type T = 1; \
              export declare namespace M { let x: number; } }",
         );
-        let [Stmt::NamespaceDecl { body: members, .. }] = stmts.as_slice() else {
+        let [Stmt::NamespaceDecl { body: members, .. }] = stmts else {
             panic!("expected one namespace, got {stmts:?}");
         };
         let names: Vec<&str> = members
             .iter()
             .flat_map(|stmt| match stmt {
-                Stmt::Export(ExportDecl::Declare(names), _) => names.iter().map(|(name, _)| &**name),
+                Stmt::Export(ExportDecl::Declare(names), _) => names.iter().map(|(name, _)| *name),
                 other => panic!("expected `export declare`, got {other:?}"),
             })
             .collect();
         assert_eq!(names, ["a", "b", "f", "C", "M"]);
-        assert!(body("export declare let x: number;").is_empty());
+        assert!(body(&arena, "export declare let x: number;").is_empty());
         fails("namespace N { export declare let [a]: number[]; }");
     }
 
-    fn javascript(source: &str, mode: Mode) -> Result<Vec<Stmt>, crate::CompileError> {
-        parse(source, mode, Dialect::JavaScript).map(|program| program.body)
+    fn javascript<'a>(arena: &'a ParseArena, source: &'a str, mode: Mode) -> Result<&'a [Stmt<'a>], crate::CompileError> {
+        parse(source, arena, mode, Dialect::JavaScript).map(|program| program.body)
     }
 
     #[test]
     fn javascript_rejects_typescript_syntax() {
+        let arena = ParseArena::new();
         for source in [
             "let x: number = 1;",
             "let x!: number;",
@@ -1312,18 +1346,19 @@ mod tests {
             "export default abstract class {}",
             "export default interface I {}",
         ] {
-            assert!(javascript(source, Mode::Module).is_err(), "{source:?} should be rejected as JavaScript");
+            assert!(javascript(&arena, source, Mode::Module).is_err(), "{source:?} should be rejected as JavaScript");
             assert!(
-                parse(source, Mode::Module, Dialect::TypeScript).is_ok(),
+                parse(source, &arena, Mode::Module, Dialect::TypeScript).is_ok(),
                 "{source:?} should parse as TypeScript"
             );
         }
-        let error = javascript("let x: number = 1;", Mode::Script).unwrap_err();
+        let error = javascript(&arena, "let x: number = 1;", Mode::Script).unwrap_err();
         assert_eq!(&*error.message, "type annotations can only be used in TypeScript files");
     }
 
     #[test]
     fn javascript_keeps_contextual_words_and_operators() {
+        let arena = ParseArena::new();
         for source in [
             "let type = 1, as = 2, satisfies = 3, declare = 4, namespace = 5, module = 6;",
             "let abstract = 7, readonly = 8, override = 9, accessor = 10;",
@@ -1338,14 +1373,14 @@ mod tests {
             "import type from 'a'; import { type as t, as } from 'b'; export { type, t, as };",
             "label: for (const x of y) { continue label; }",
         ] {
-            let js = javascript(source, Mode::Module).unwrap_or_else(|error| panic!("{source:?}: {error}"));
-            let ts = parse(source, Mode::Module, Dialect::TypeScript)
+            let js = javascript(&arena, source, Mode::Module).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+            let ts = parse(source, &arena, Mode::Module, Dialect::TypeScript)
                 .unwrap_or_else(|error| panic!("{source:?}: {error}"))
                 .body;
             assert_eq!(js, ts, "{source:?} parses differently as JavaScript");
         }
         // Never type arguments in JavaScript: `(f < g) > (h)`.
-        let js = javascript("f < g > (h);", Mode::Module).expect("comparisons");
+        let js = javascript(&arena, "f < g > (h);", Mode::Module).expect("comparisons");
         assert!(matches!(
             &js[..],
             [Stmt::Expr(Expr::Binary { op: BinaryOp::Gt, left, .. }, _)]
