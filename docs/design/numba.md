@@ -73,6 +73,10 @@ numba's tolerance. The code generator is ported over x2's AST and symbol table.
     `test/` included, on 60,895 of 60,895.
   - The numba wheel in x2's index builds, and its smoke test (`@njit` over a NumPy array,
     `@vectorize`) prints what CPython prints.
+- **numba's suite (Nov 23).** Of 20 test modules, 13 give the same results as CPython,
+  about 5,600 tests among them. The open failures are listed in `TODO.md` §1 (numba): reflected-list
+  unboxing, cross-process dispatcher pickling, `frombuffer`, jitclass, withlifting and
+  parfors workers.
 - **Open.**
   - Code numba builds with `exec()`/`compile()` is twinned from kept sources
     (`_x2.keep_compiled_sources()`).
