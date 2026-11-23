@@ -100,6 +100,7 @@ pub mod weakref;
 pub mod bytes;
 pub mod format;
 pub mod intern;
+pub mod json;
 pub mod string;
 pub mod structseq;
 

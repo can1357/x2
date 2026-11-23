@@ -5,15 +5,16 @@ use std::fmt::Write as _;
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
-use objects::string::Str;
+use objects::string::{self, Str};
+use objects::json::{self, KEY_SLOTS};
 use objects::tuple::{self, Tuple};
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
 
 use super::collections::{is_map, is_set};
-use super::ops_helpers::{get_prop, lookup_array_index, number_to_text, set_index, to_text};
+use super::ops_helpers::{get_prop, lookup_array_index, number_text, set_index};
 use super::{
     add_natives, arg, int_value, is_callable, js_to_number, js_to_string, name, new_str,
-    number_value, own_keys, syntax_error, type_error, utf16_units,
+    number_value, own_keys, syntax_error, type_error,
 };
 
 static JSON_FUNCTIONS: &[MethodDef] = &[
@@ -45,49 +46,132 @@ struct Writer {
 }
 
 /// Appends `text` as a JSON string literal.
-fn quote_into(out: &mut String, units: &[u16]) {
-    out.push('"');
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        match unit {
-            0x22 => out.push_str("\\\""),
-            0x5C => out.push_str("\\\\"),
-            0x08 => out.push_str("\\b"),
-            0x0C => out.push_str("\\f"),
-            0x0A => out.push_str("\\n"),
-            0x0D => out.push_str("\\r"),
-            0x09 => out.push_str("\\t"),
-            u if u < 0x20 => {
-                let _ = write!(out, "\\u{u:04x}");
-            }
-            0xD800..=0xDBFF if units.get(index + 1).is_some_and(|l| (0xDC00..0xE000).contains(l)) => {
-                let cp = 0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(units[index + 1]) - 0xDC00);
-                out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
-                index += 1;
-            }
-            0xD800..=0xDFFF => {
-                let _ = write!(out, "\\u{unit:04x}");
-            }
-            u => out.push(char::from_u32(u32::from(u)).unwrap_or('\u{fffd}')),
+fn quote_into(out: &mut String, text: Gc<Str>) {
+    fn point(out: &mut String, c: u32) {
+        if let Some(escape) = json::short_escape(c) {
+            out.push('\\');
+            out.push(char::from(escape));
+        } else if c < 0x20 || (0xd800..=0xdfff).contains(&c) {
+            let _ = write!(out, "\\u{c:04x}");
+        } else {
+            out.push(char::from_u32(c).expect("Unicode scalar"));
         }
-        index += 1;
     }
     out.push('"');
+    if let Some(bytes) = string::narrow_units(&text) {
+        json::narrow_runs(bytes, |run, c| {
+            out.push_str(run);
+            if let Some(c) = c { point(out, u32::from(c)); }
+        });
+    } else {
+        let mut points = string::code_points(text).peekable();
+        while let Some(mut c) = points.next() {
+            if (0xd800..=0xdbff).contains(&c) && points.peek().is_some_and(|v| (0xdc00..=0xdfff).contains(v)) {
+                c = 0x10000 + ((c - 0xd800) << 10) + (points.next().unwrap() - 0xdc00);
+            }
+            point(out, c);
+        }
+    }
+    out.push('"');
+}
+
+/// These types cannot supply a toJSON hook. No JS execution or VM allocation.
+fn primitive(out: &mut String, value: Value) -> bool {
+    if value.is_int() {
+        let _ = write!(out, "{}", value.as_int());
+    } else if value.is_float() {
+        let f = value.as_f64();
+        if f.is_finite() { out.push_str(number_text(f, &mut [0; 64])); } else { out.push_str("null"); }
+    } else if let Some(text) = Gc::<Str>::exact(value) {
+        quote_into(out, text);
+    } else if value.is_none() {
+        out.push_str("null");
+    } else if value.is_bool() {
+        out.push_str(if value.as_bool() { "true" } else { "false" });
+    } else { return false; }
+    true
+}
+
+/// Compact encoding with no observable property accesses: ordinary dense arrays,
+/// ordinary data dictionaries, and primitive leaves. No VM safepoint or user code
+/// is allowed during this traversal, so prototype checks stay valid throughout.
+struct Compact {
+    hook: Value,
+    arrays: bool,
+    objects: bool,
+    stack: Vec<Value>,
+}
+
+impl Compact {
+    fn new(rt: &mut Rt) -> PyResult<Self> {
+        let hook = name(rt, "toJSON")?;
+        let object = super::state_rt(rt, &super::JS_OBJECT_PROTO_KEY);
+        let array = super::state_rt(rt, &super::JS_ARRAY_PROTO_KEY);
+        let absent = |d| dict::lookup_fast(rt, d, hook) == Some(None);
+        let objects = Gc::<Dict>::downcast(object).is_some_and(absent);
+        let arrays = Gc::<Dict>::downcast(array).is_some_and(|d| {
+            let parent = super::properties::prototype_or_default(rt, d);
+            absent(d) && (parent.is_none() || (parent == object && objects))
+        });
+        Ok(Self { hook, arrays, objects, stack: Vec::new() })
+    }
+
+    fn emit(&mut self, rt: &Rt, out: &mut String, value: Value) -> bool {
+        if primitive(out, value) { return true; }
+        if self.stack.len() >= 512 || self.stack.contains(&value) { return false; }
+        self.stack.push(value);
+        if let Some(list) = Gc::<List>::exact(value) {
+            if !self.arrays || list::js_properties(list).is_some() { return false; }
+            out.push('[');
+            for i in 0..list::len(list) {
+                if !list::has_own_index(list, i) { return false; }
+                if i != 0 { out.push(','); }
+                if !self.emit(rt, out, list::item_at(list, i).unwrap()) { return false; }
+            }
+            out.push(']');
+        } else if let Some(d) = Gc::<Dict>::exact(value) {
+            if !self.objects || dict::metadata(d).is_some() || dict::lookup_fast(rt, d, self.hook) != Some(None) {
+                return false;
+            }
+            out.push('{');
+            let mut cursor = 0;
+            let mut last = None;
+            let mut strings = false;
+            let mut wrote = false;
+            while let Some((key, item)) = dict::next_item(d, &mut cursor) {
+                let Some(text) = Gc::<Str>::exact(key) else { return false };
+                if let Some(i) = super::canonical_index(key).filter(|&i| i < u32::MAX as usize) {
+                    if strings || last.is_some_and(|prev| prev > i) { return false; }
+                    last = Some(i);
+                } else { strings = true; }
+                if wrote { out.push(','); }
+                wrote = true;
+                quote_into(out, text);
+                out.push(':');
+                if !self.emit(rt, out, item) { return false; }
+            }
+            out.push('}');
+        } else { return false; }
+        self.stack.pop();
+        true
+    }
 }
 
 impl Writer {
     /// Serializes `value` found under `key` of `holder`; `false` when it is omitted.
     fn value(&mut self, rt: &mut Rt, out: &mut String, holder: Value, key: Value, value: Value, indent: &str) -> PyResult<bool> {
+        if self.replacer.is_undefined() && primitive(out, value) { return Ok(true); }
         let mut value = value;
         if super::bigint::integer(value).is_some() || !super::ops_helpers::is_primitive(value) {
             let to_json = name(rt, "toJSON")?;
             let method = get_prop(rt, value, to_json)?;
             if is_callable(rt, method) {
+                let key = js_to_string(rt, key)?;
                 value = super::call_this(rt, method, value, &[key])?;
             }
         }
         if !self.replacer.is_undefined() {
+            let key = js_to_string(rt, key)?;
             value = super::call_this(rt, self.replacer, holder, &[key, value])?;
         }
         if value.is_undefined()
@@ -99,25 +183,10 @@ impl Writer {
         if super::bigint::integer(value).is_some() {
             return Err(type_error(rt, "Do not know how to serialize a BigInt"));
         }
-        if value.is_none() {
-            out.push_str("null");
-            return Ok(true);
-        }
-        if value.is_bool() {
-            out.push_str(if value.as_bool() { "true" } else { "false" });
-            return Ok(true);
-        }
-        if value.is_int() {
-            let _ = write!(out, "{}", value.as_int());
-            return Ok(true);
-        }
-        if value.is_float() || value.is_bigint() {
+        if primitive(out, value) { return Ok(true); }
+        if value.is_bigint() {
             let f = js_to_number(rt, value)?;
-            out.push_str(&if f.is_finite() { number_to_text(f) } else { "null".into() });
-            return Ok(true);
-        }
-        if let Some(text) = Gc::<Str>::exact(value) {
-            quote_into(out, &utf16_units(text));
+            if f.is_finite() { out.push_str(number_text(f, &mut [0; 64])); } else { out.push_str("null"); }
             return Ok(true);
         }
         if self.stack.contains(&value) {
@@ -155,7 +224,7 @@ impl Writer {
                 out.push('\n');
                 out.push_str(inner);
             }
-            let key = new_str(rt, &index.to_string())?;
+            let key = int_value(index as i64);
             // Length is fixed, but an earlier replacer or toJSON can alter the next property.
             let item = match items {
                 Some(list) => lookup_array_index(rt, list, index)?.unwrap_or(Value::UNDEFINED),
@@ -191,24 +260,16 @@ impl Writer {
         for index in 0..list::len(keys) {
             let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
             let item = get_prop(rt, value, key)?;
-            let mut piece = String::new();
-            if !self.gap.is_empty() {
-                piece.push('\n');
-                piece.push_str(inner);
-            }
+            let start = out.len();
+            if wrote { out.push(','); }
+            if !self.gap.is_empty() { out.push('\n'); out.push_str(inner); }
             let key_text = js_to_string(rt, key)?;
-            quote_into(&mut piece, &utf16_units(Gc::<Str>::exact(key_text).expect("ToString returns a string")));
-            piece.push(':');
-            if !self.gap.is_empty() {
-                piece.push(' ');
-            }
-            if self.value(rt, &mut piece, value, key, item, inner)? {
-                if wrote {
-                    out.push(',');
-                }
-                out.push_str(&piece);
+            quote_into(out, Gc::<Str>::exact(key_text).expect("ToString returns a string"));
+            out.push(':');
+            if !self.gap.is_empty() { out.push(' '); }
+            if self.value(rt, out, value, key, item, inner)? {
                 wrote = true;
-            }
+            } else { out.truncate(start); }
         }
         if wrote && !self.gap.is_empty() {
             out.push('\n');
@@ -255,22 +316,62 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             (Value::UNDEFINED, None)
         };
         let space = arg(args, 2);
+        let mut encoded_gap = false;
         let gap = if space.is_int() || space.is_float() {
             let n = js_to_number(rt, space)?.clamp(0.0, 10.0);
-            " ".repeat(n as usize)
+            let width = n as usize;
+            " ".repeat(width)
         } else if space.is_str() {
-            to_text(rt, space)?.chars().take(10).collect()
+            let text = Gc::<Str>::downcast(space).expect("string space");
+            let mut units = [0u16; 10];
+            let mut count = 0;
+            while count < units.len() {
+                let Some(u) = string::utf16_unit_at(text, count) else { break };
+                units[count] = u;
+                count += 1;
+            }
+            // ECMA-262 preserves embedded NUL; Node v26.2.0 truncates the gap there.
+            // Only indentation can put a raw NUL in serialized JSON. Use it as
+            // an internal escape for lone UTF-16 units (including a cut pair).
+            let mut gap = String::new();
+            for scalar in char::decode_utf16(units[..count].iter().copied()) {
+                match scalar {
+                    Ok('\0') => { encoded_gap = true; gap.push_str("\0\0"); }
+                    Ok(c) => gap.push(c),
+                    Err(e) => {
+                        encoded_gap = true;
+                        gap.push('\0');
+                        gap.push(char::from_u32(u32::from(e.unpaired_surrogate()) - 0xd800 + 1).unwrap());
+                    }
+                }
+            }
+            gap
         } else {
             String::new()
         };
+        let value = arg(args, 0);
+        let mut out = String::new();
+        if replacer.is_undefined() && allow.is_none() && gap.is_empty() {
+            if Compact::new(rt)?.emit(rt, &mut out, value) { return new_str(rt, &out); }
+            out.clear();
+        }
         let mut writer = Writer { stack: Vec::new(), gap, replacer, allow };
         let holder = dict::new(rt)?;
         roots.set(0, holder);
         let empty = new_str(rt, "")?;
-        let value = arg(args, 0);
         dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
-        let mut out = String::new();
         if writer.value(rt, &mut out, holder, empty, value, "")? {
+            if encoded_gap {
+                let mut chars = out.chars();
+                let mut points = Vec::new();
+                while let Some(c) = chars.next() {
+                    points.push(if c == '\0' {
+                        let code = u32::from(chars.next().expect("indent escape"));
+                        if code == 0 { 0 } else { 0xd800 + code - 1 }
+                    } else { u32::from(c) });
+                }
+                return string::from_code_points(rt, &points);
+            }
             return new_str(rt, &out);
         }
         Ok(Value::UNDEFINED)
@@ -281,34 +382,58 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // parse.
 // ---------------------------------------------------------------------------------------
 
-/// A recursive-descent JSON parser over code points.
-struct Parser {
-    /// The text.
-    chars: Vec<char>,
-    /// The cursor.
+/// Small objects are buffered in inline root slots before their final layout is known.
+const FIELDS: usize = 7;
+const SHAPES: usize = 8;
+const CACHE: usize = KEY_SLOTS + SHAPES * (FIELDS + 2);
+static PARSE_CACHE: crate::registry::StateKey = crate::registry::StateKey::new("js.JSON scanner cache");
+
+struct Parser<'a> {
+    text: Gc<Str>,
+    narrow: Option<&'a [u8]>,
     at: usize,
+    cache: Gc<List>,
 }
 
-impl Parser {
-    /// Skips JSON whitespace.
+impl Parser<'_> {
+    fn cached(&self, i: usize) -> Value { list::item_at(self.cache, i).unwrap() }
+
+    fn remember(&self, rt: &Rt, i: usize, value: Value) {
+        // SAFETY: the cache is private, permanently of length CACHE and every caller
+        // uses a key slot or a member of one of the fixed shape windows.
+        unsafe { list::set_item_unchecked(rt, self.cache, i, value) };
+    }
+
+    #[inline]
+    fn byte(&self, at: usize) -> Option<u8> {
+        match self.narrow {
+            Some(bytes) => bytes.get(at).copied(),
+            None => (at < string::len(self.text)).then(|| string::code_point_at(self.text, at).min(255) as u8),
+        }
+    }
+
     fn skip_space(&mut self) {
-        while self.at < self.chars.len() && matches!(self.chars[self.at], ' ' | '\t' | '\n' | '\r') {
-            self.at += 1;
+        if self.byte(self.at).is_some_and(|c| json::is_whitespace(u32::from(c))) {
+            if let Some(bytes) = self.narrow {
+                self.at = json::skip_whitespace_run(bytes, self.at + 1);
+            } else {
+                while self.byte(self.at).is_some_and(|c| json::is_whitespace(u32::from(c))) { self.at += 1; }
+            }
         }
     }
 
     /// A `SyntaxError` at the cursor.
     fn error(&self, rt: &mut Rt) -> objects::Raised {
-        match self.chars.get(self.at) {
-            Some(c) => syntax_error(rt, format_args!("Unexpected token '{c}', in JSON at position {}", self.at)),
+        match self.byte(self.at) {
+            Some(_) => syntax_error(rt, format_args!("Unexpected token '{}', in JSON at position {}", char::from_u32(string::code_point_at(self.text, self.at)).unwrap_or('\u{fffd}'), self.at)),
             None => syntax_error(rt, "Unexpected end of JSON input"),
         }
     }
 
     /// Consumes `literal` or fails.
     fn expect(&mut self, rt: &mut Rt, literal: &str) -> PyResult<()> {
-        for c in literal.chars() {
-            if self.chars.get(self.at) != Some(&c) {
+        for c in literal.bytes() {
+            if self.byte(self.at) != Some(c) {
                 return Err(self.error(rt));
             }
             self.at += 1;
@@ -322,14 +447,14 @@ impl Parser {
             return Err(syntax_error(rt, "JSON nesting too deep"));
         }
         self.skip_space();
-        match self.chars.get(self.at) {
-            Some('{') => self.object(rt, depth),
-            Some('[') => self.array(rt, depth),
-            Some('"') => self.string(rt),
-            Some('t') => self.expect(rt, "true").map(|()| Value::TRUE),
-            Some('f') => self.expect(rt, "false").map(|()| Value::FALSE),
-            Some('n') => self.expect(rt, "null").map(|()| Value::NONE),
-            Some(c) if *c == '-' || c.is_ascii_digit() => self.number(rt),
+        match self.byte(self.at) {
+            Some(b'{') => self.object(rt, depth),
+            Some(b'[') => self.array(rt, depth),
+            Some(b'"') => self.string(rt, false),
+            Some(b't') => self.expect(rt, "true").map(|()| Value::TRUE),
+            Some(b'f') => self.expect(rt, "false").map(|()| Value::FALSE),
+            Some(b'n') => self.expect(rt, "null").map(|()| Value::NONE),
+            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(rt),
             _ => Err(self.error(rt)),
         }
     }
@@ -337,49 +462,26 @@ impl Parser {
     /// Parses a number.
     fn number(&mut self, rt: &mut Rt) -> PyResult<Value> {
         let start = self.at;
-        let digits = |p: &mut Self| {
-            let begin = p.at;
-            while p.at < p.chars.len() && p.chars[p.at].is_ascii_digit() {
-                p.at += 1;
-            }
-            p.at - begin
+        let wide;
+        let bytes = if let Some(bytes) = self.narrow {
+            &bytes[start..]
+        } else {
+            wide = (start..string::len(self.text)).map_while(|i| self.byte(i).filter(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))).collect::<Vec<_>>();
+            &wide
         };
-        if self.chars.get(self.at) == Some(&'-') {
-            self.at += 1;
-        }
-        let int_start = self.at;
-        let int_digits = digits(self);
-        if int_digits == 0 || (int_digits > 1 && self.chars[int_start] == '0') {
-            return Err(self.error(rt));
-        }
-        let mut integral = true;
-        if self.chars.get(self.at) == Some(&'.') {
-            self.at += 1;
-            integral = false;
-            if digits(self) == 0 {
-                return Err(self.error(rt));
-            }
-        }
-        if matches!(self.chars.get(self.at), Some('e' | 'E')) {
-            self.at += 1;
-            integral = false;
-            if matches!(self.chars.get(self.at), Some('+' | '-')) {
-                self.at += 1;
-            }
-            if digits(self) == 0 {
-                return Err(self.error(rt));
-            }
-        }
-        let text: String = self.chars[start..self.at].iter().collect();
-        let f = text.parse::<f64>().unwrap_or(f64::NAN);
-        Ok(if integral { number_value(f) } else { Value::from_f64(f) })
+        let token = json::number::scan(bytes, 0).ok_or_else(|| self.error(rt))?;
+        self.at += token.end;
+        // SAFETY: scan consumes only ASCII number grammar characters.
+        let text = unsafe { std::str::from_utf8_unchecked(&bytes[..token.end]) };
+        let f = token.float(text);
+        Ok(if token.is_float { Value::from_f64(f) } else { number_value(f) })
     }
 
     /// Parses four hex digits.
     fn hex4(&mut self, rt: &mut Rt) -> PyResult<u32> {
         let mut value = 0;
         for _ in 0..4 {
-            let Some(d) = self.chars.get(self.at).and_then(|c| c.to_digit(16)) else {
+            let Some(d) = self.byte(self.at).and_then(|c| char::from(c).to_digit(16)) else {
                 return Err(self.error(rt));
             };
             value = value * 16 + d;
@@ -389,20 +491,34 @@ impl Parser {
     }
 
     /// Parses a string literal.
-    fn string(&mut self, rt: &mut Rt) -> PyResult<Value> {
+    fn string(&mut self, rt: &mut Rt, key: bool) -> PyResult<Value> {
         self.at += 1;
+        if let Some(body) = self.narrow.and_then(|b| json::plain_body(b, self.at, true)) {
+            self.at += body.len() + 1;
+            if key && body.len() <= json::KEY_CACHED {
+                let slot = json::key_slot(body);
+                for i in [slot, slot ^ 1] {
+                    let value = self.cached(i);
+                    if Gc::<Str>::exact(value).is_some_and(|s| string::narrow_units(&s) == Some(body)) { return Ok(value); }
+                }
+                let value = string::from_latin1(rt, body)?;
+                self.remember(rt, if self.cached(slot ^ 1).is_none() { slot ^ 1 } else { slot }, value);
+                return Ok(value);
+            }
+            return string::from_latin1(rt, body);
+        }
         let mut points: Vec<u32> = Vec::new();
         loop {
-            let Some(&c) = self.chars.get(self.at) else {
+            let Some(c) = self.byte(self.at) else {
                 return Err(syntax_error(rt, "Unterminated string in JSON"));
             };
             self.at += 1;
-            match c {
+            match char::from(c) {
                 '"' => break,
                 '\\' => {
-                    let Some(&escape) = self.chars.get(self.at) else { return Err(self.error(rt)) };
+                    let Some(escape) = self.byte(self.at) else { return Err(self.error(rt)) };
                     self.at += 1;
-                    let point = match escape {
+                    let point = match char::from(escape) {
                         '"' => 0x22,
                         '\\' => 0x5C,
                         '/' => 0x2F,
@@ -414,8 +530,8 @@ impl Parser {
                         'u' => {
                             let unit = self.hex4(rt)?;
                             if (0xD800..0xDC00).contains(&unit)
-                                && self.chars.get(self.at) == Some(&'\\')
-                                && self.chars.get(self.at + 1) == Some(&'u')
+                                && self.byte(self.at) == Some(b'\\')
+                                && self.byte(self.at + 1) == Some(b'u')
                             {
                                 let save = self.at;
                                 self.at += 2;
@@ -441,7 +557,7 @@ impl Parser {
                     self.at -= 1;
                     return Err(self.error(rt));
                 }
-                c => points.push(u32::from(c)),
+                _ => points.push(string::code_point_at(self.text, self.at - 1)),
             }
         }
         objects::string::from_code_points(rt, &points)
@@ -450,57 +566,92 @@ impl Parser {
     /// Parses an array.
     fn array(&mut self, rt: &mut Rt, depth: usize) -> PyResult<Value> {
         self.at += 1;
-        let out = list::with_capacity(rt, 0)?;
         self.skip_space();
-        if self.chars.get(self.at) == Some(&']') {
+        if self.byte(self.at) == Some(b']') {
             self.at += 1;
-            return Ok(out.value(rt));
+            return Ok(list::with_capacity(rt, 0)?.value(rt));
         }
-        loop {
-            let item = self.value(rt, depth + 1)?;
-            list::append(rt, out, item)?;
-            self.skip_space();
-            match self.chars.get(self.at) {
-                Some(',') => self.at += 1,
-                Some(']') => {
-                    self.at += 1;
-                    return Ok(out.value(rt));
-                }
-                _ => return Err(self.error(rt)),
+        let out = list::with_capacity(rt, 4)?;
+        abi::rooted(rt, 2, |rt, roots| {
+            roots.set(0, out.value(rt));
+            loop {
+                let item = self.value(rt, depth + 1)?;
+                roots.set(1, item);
+                list::append(rt, out, item)?;
+                self.skip_space();
+                if self.byte(self.at) != Some(b',') { break; }
+                self.at += 1;
             }
-        }
+            self.expect(rt, "]")?;
+            Ok(out.value(rt))
+        })
     }
 
-    /// Parses an object.
     fn object(&mut self, rt: &mut Rt, depth: usize) -> PyResult<Value> {
         self.at += 1;
-        let out = dict::new(rt)?;
-        let target = Gc::<Dict>::exact(out).expect("fresh dict");
         self.skip_space();
-        if self.chars.get(self.at) == Some(&'}') {
+        if self.byte(self.at) == Some(b'}') {
             self.at += 1;
-            return Ok(out);
+            return dict::new(rt);
         }
-        loop {
-            self.skip_space();
-            if self.chars.get(self.at) != Some(&'"') {
-                return Err(self.error(rt));
+        abi::rooted(rt, 2 * FIELDS + 2, |rt, fields| {
+            let mut count = 0;
+            let mut overflow = None;
+            loop {
+                self.skip_space();
+                if self.byte(self.at) != Some(b'"') { return Err(self.error(rt)); }
+                let key = self.string(rt, true)?;
+                fields.set(2 * FIELDS, key);
+                self.skip_space();
+                self.expect(rt, ":")?;
+                let item = self.value(rt, depth + 1)?;
+                fields.set(2 * FIELDS + 1, item);
+                if overflow.is_none() && count == FIELDS {
+                    let out = dict::new(rt)?;
+                    let d = Gc::<Dict>::exact(out).unwrap();
+                    abi::rooted(rt, 1, |rt, root| -> PyResult<()> {
+                        root.set(0, out);
+                        for i in 0..count { dict::setitem(rt, d, fields[i], fields[FIELDS + i])?; }
+                        Ok(())
+                    })?;
+                    overflow = Some(d);
+                    fields.set(0, out);
+                }
+                if let Some(d) = overflow {
+                    dict::setitem(rt, d, key, item)?;
+                } else {
+                    fields.set(count, key);
+                    fields.set(FIELDS + count, item);
+                    count += 1;
+                }
+                self.skip_space();
+                if self.byte(self.at) != Some(b',') { break; }
+                self.at += 1;
             }
-            let key = self.string(rt)?;
-            self.skip_space();
-            self.expect(rt, ":")?;
-            let item = self.value(rt, depth + 1)?;
-            dict::setitem(rt, target, key, item)?;
-            self.skip_space();
-            match self.chars.get(self.at) {
-                Some(',') => self.at += 1,
-                Some('}') => {
-                    self.at += 1;
+            self.expect(rt, "}")?;
+            if let Some(d) = overflow { return Ok(d.value(rt)); }
+            let shape = (depth + count) % SHAPES;
+            let slot = KEY_SLOTS + shape * (FIELDS + 2);
+            let keys = &fields[..count];
+            if self.cached(slot + FIELDS + 1) != int_value(count as i64) || !keys.iter().enumerate().all(|(i, k)| self.cached(slot + i) == *k) {
+                // A duplicate overwrites its first occurrence rather than adding a field.
+                if keys.iter().enumerate().any(|(i, k)| keys[..i].iter().any(|p| string::eq(Gc::exact(*p).unwrap(), Gc::exact(*k).unwrap()))) {
+                    let out = dict::new(rt)?;
+                    fields.set(2 * FIELDS + 1, out);
+                    for i in 0..count { dict::setitem(rt, Gc::exact(out).unwrap(), fields[i], fields[FIELDS + i])?; }
                     return Ok(out);
                 }
-                _ => return Err(self.error(rt)),
+                let template = dict::literal_template(rt, keys.iter().copied())?;
+                if keys.iter().any(|k| string::len(Gc::exact(*k).unwrap()) > json::KEY_CACHED) {
+                    fields.set(2 * FIELDS + 1, template);
+                    return dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &fields[FIELDS..FIELDS + count]);
+                }
+                for (i, &k) in keys.iter().enumerate() { self.remember(rt, slot + i, k); }
+                self.remember(rt, slot + FIELDS, template);
+                self.remember(rt, slot + FIELDS + 1, int_value(count as i64));
             }
-        }
+            dict::from_literal_template(rt, Gc::downcast(self.cached(slot + FIELDS)).unwrap(), &fields[FIELDS..FIELDS + count])
+        })
     }
 }
 
@@ -549,19 +700,34 @@ fn revive_value(rt: &mut Rt, reviver: Value, holder: Value, key: Value, value: V
 
 /// `JSON.parse(text, reviver?)`.
 fn parse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let text = to_text(rt, arg(args, 0))?;
-    let mut parser = Parser { chars: text.chars().collect(), at: 0 };
-    let value = parser.value(rt, 0)?;
-    parser.skip_space();
-    if parser.at < parser.chars.len() {
-        return Err(parser.error(rt));
-    }
+    let source = js_to_string(rt, arg(args, 0))?;
+    let text = Gc::<Str>::downcast(source).expect("ToString returns a string");
+    let value = abi::rooted(rt, 1, |rt, root| {
+        root.set(0, source);
+        let cache = match Gc::exact(super::state_rt(rt, &PARSE_CACHE)) {
+            Some(list) => list,
+            None => {
+                let cache = list::from_slice(rt, &[Value::NONE; CACHE])?;
+                super::vm_of(rt).set_state(&PARSE_CACHE, cache);
+                Gc::exact(cache).unwrap()
+            }
+        };
+        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, cache };
+        let value = parser.value(rt, 0)?;
+        parser.skip_space();
+        if parser.at != string::len(text) { return Err(parser.error(rt)); }
+        Ok(value)
+    })?;
     let reviver = arg(args, 1);
     if !is_callable(rt, reviver) {
         return Ok(value);
     }
-    let holder = dict::new(rt)?;
-    let empty = new_str(rt, "")?;
-    dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
-    revive(rt, reviver, holder, empty)
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, value);
+        let holder = dict::new(rt)?;
+        roots.set(1, holder);
+        let empty = new_str(rt, "")?;
+        dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
+        revive(rt, reviver, holder, empty)
+    })
 }

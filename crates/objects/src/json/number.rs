@@ -14,11 +14,11 @@ const MAX_DIGITS: usize = 19;
 
 /// One number token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Token {
+pub struct Token {
     /// The index after the token.
-    pub(super) end: usize,
+    pub end: usize,
     /// The token has a fraction or an exponent.
-    pub(super) is_float: bool,
+    pub is_float: bool,
     /// The token starts with `-`.
     negative: bool,
     /// The digits of the integer and the fraction as one number, unless `truncated`.
@@ -33,7 +33,7 @@ pub(super) struct Token {
 /// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?`, where a `.` or an exponent mark without a
 /// digit after it ends the token before it.
 #[inline]
-pub(super) fn scan(bytes: &[u8], start: usize) -> Option<Token> {
+pub fn scan(bytes: &[u8], start: usize) -> Option<Token> {
     let digit = |index: usize| match bytes.get(index) {
         Some(&byte) if byte.is_ascii_digit() => Some(u64::from(byte - b'0')),
         _ => None,
@@ -134,7 +134,7 @@ fn eight_digits(bytes: &[u8], index: usize) -> Option<u64> {
 impl Token {
     /// The token's value when it is an integer that fits `i64`.
     #[inline]
-    pub(super) fn small_int(self) -> Option<i64> {
+    pub fn small_int(self) -> Option<i64> {
         if self.is_float || self.truncated {
             return None;
         }
@@ -147,7 +147,7 @@ impl Token {
 
     /// The `f64` nearest to the token, whose text is `text`.
     #[inline]
-    pub(super) fn float(self, text: &str) -> f64 {
+    pub fn float(self, text: &str) -> f64 {
         let magnitude = if self.truncated {
             None
         } else {

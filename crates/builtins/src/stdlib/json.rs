@@ -6,13 +6,13 @@
 //! surrogate, and becomes a single `str` (in a one-item tuple, like `CPython`).
 
 use abi::Value;
+use objects::json::{plain, short_escape, narrow_runs};
 use objects::{Exc, Gc, PyResult, Raised, Rt, attribute, int, intern, string, tuple};
 use vm::VmThread;
 
 use super::clinic::{self, Signature};
 
 mod encoder;
-mod number;
 mod scanner;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -103,25 +103,6 @@ impl Output {
     }
 }
 
-/// `S_CHAR`: printable ASCII that needs no escape.
-const fn plain(c: u32) -> bool {
-    c >= 0x20 && c <= 0x7e && c != b'\\' as u32 && c != b'"' as u32
-}
-
-/// The two-character escape of `c`, if it has one.
-const fn short_escape(c: u32) -> Option<u8> {
-    match c {
-        0x5c => Some(b'\\'),
-        0x22 => Some(b'"'),
-        0x08 => Some(b'b'),
-        0x0c => Some(b'f'),
-        0x0a => Some(b'n'),
-        0x0d => Some(b'r'),
-        0x09 => Some(b't'),
-        _ => None,
-    }
-}
-
 fn push_u_escape(out: &mut Output, unit: u32) {
     out.ascii(&[
         b'\\',
@@ -136,17 +117,10 @@ fn push_u_escape(out: &mut Output, unit: u32) {
 fn quote_into(text: Gc<string::Str>, mode: FastEscape, out: &mut Output) {
     out.byte(b'"');
     if let Some(bytes) = string::narrow_units(&text) {
-        // Copy printable ASCII runs together rather than dispatching on the output width
-        // for each character. DEL is plain only in ensure_ascii=False mode.
-        let mut start = 0;
-        for (i, &byte) in bytes.iter().enumerate() {
-            if !plain(u32::from(byte)) {
-                out.ascii(&bytes[start..i]);
-                escape_point(u32::from(byte), mode, out);
-                start = i + 1;
-            }
-        }
-        out.ascii(&bytes[start..]);
+        narrow_runs(bytes, |run, special| {
+            out.ascii(run.as_bytes());
+            if let Some(byte) = special { escape_point(u32::from(byte), mode, out); }
+        });
     } else {
         for c in string::code_points(text) {
             if plain(c) {

@@ -20,7 +20,7 @@ use objects::{
 };
 use vm::VmThread;
 
-use super::number;
+use objects::json::{number, is_whitespace, skip_whitespace_run, key_slot, plain_body, KEY_SLOTS, KEY_CACHED};
 use super::{Bound, decode_error, decode_error_instance, missing, not_a_string, stop_iteration};
 
 const STRICT: usize = 0;
@@ -49,13 +49,6 @@ const STACK: usize = 8;
 /// Instance fields: [`ATTRIBUTES`], [`KEYS`] and [`STACK`].
 const FIELDS: usize = 9;
 
-/// Entries of a scanner's key cache: half as many pairs, a key being in either slot of its
-/// pair.
-const KEY_SLOTS: usize = 64;
-
-/// The longest key, in bytes, the key cache holds: the cache lives as long as its scanner.
-const KEY_CACHED: usize = 64;
-
 /// The largest capacity of a scratch list that is kept for the scanner's next call.
 const STACK_KEPT: usize = 1024;
 
@@ -64,81 +57,6 @@ struct ScannerObject;
 
 // SAFETY: a unit payload: no GC references, owned resources or destructor.
 unsafe impl NativeObject for ScannerObject {}
-
-const fn is_whitespace(c: u32) -> bool {
-    matches!(c, 0x20 | 0x09 | 0x0a | 0x0d)
-}
-
-/// Bit `i` is set when byte `i` of `block` is not JSON whitespace.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn non_whitespace(block: &[u8; 16]) -> u32 {
-    use core::arch::x86_64::{
-        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
-    // SAFETY: SSE2 is part of every x86-64 target, and `block` is sixteen readable bytes.
-    let whitespace = unsafe {
-        let bytes = _mm_loadu_si128(block.as_ptr().cast());
-        let equals = |byte: u8| _mm_cmpeq_epi8(bytes, _mm_set1_epi8(byte.cast_signed()));
-        _mm_movemask_epi8(_mm_or_si128(
-            _mm_or_si128(equals(b' '), equals(b'\n')),
-            _mm_or_si128(equals(b'\r'), equals(b'\t')),
-        ))
-    };
-    !whitespace.cast_unsigned() & 0xffff
-}
-
-/// Bits `4 * i .. 4 * i + 4` are set when byte `i` of `block` is not JSON whitespace.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-fn non_whitespace(block: &[u8; 16]) -> u64 {
-    use core::arch::aarch64::{
-        vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
-        vreinterpretq_u16_u8, vshrn_n_u16,
-    };
-    // SAFETY: NEON is part of every AArch64 target, and `block` is sixteen readable bytes.
-    let whitespace = unsafe {
-        let bytes = vld1q_u8(block.as_ptr());
-        let equals = |byte: u8| vceqq_u8(bytes, vdupq_n_u8(byte));
-        let found = vorrq_u8(
-            vorrq_u8(equals(b' '), equals(b'\n')),
-            vorrq_u8(equals(b'\r'), equals(b'\t')),
-        );
-        // Four bits per byte: the narrowing shift keeps the middle of each 16-bit lane.
-        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
-            found,
-        ))))
-    };
-    !whitespace
-}
-
-/// The index of the first non-whitespace byte of `bytes` at or after `index`, sixteen bytes
-/// at a time: indented documents put long runs of spaces between tokens.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn skip_whitespace_run(bytes: &[u8], mut index: usize) -> usize {
-    /// Mask bits [`non_whitespace`] reports per byte.
-    const BITS: u32 = if cfg!(target_arch = "x86_64") { 1 } else { 4 };
-    while let Some(block) = bytes.get(index..).and_then(<[u8]>::first_chunk::<16>) {
-        let other = non_whitespace(block);
-        if other != 0 {
-            return index + (other.trailing_zeros() / BITS) as usize;
-        }
-        index += 16;
-    }
-    while index < bytes.len() && is_whitespace(u32::from(bytes[index])) {
-        index += 1;
-    }
-    index
-}
-
-/// The index of the first non-whitespace byte of `bytes` at or after `index`.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn skip_whitespace_run(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() && is_whitespace(u32::from(bytes[index])) {
-        index += 1;
-    }
-    index
-}
 
 const fn hex_value(c: u32) -> Option<u32> {
     match c {
@@ -217,16 +135,7 @@ impl<'a> Units<'a> for Narrow<'a> {
 
     #[inline(always)]
     fn plain_body(self, start: usize, strict: bool) -> Option<&'a [u8]> {
-        let rest = self.0.get(start..)?;
-        for (length, &byte) in rest.iter().enumerate() {
-            if byte == b'"' {
-                return Some(&rest[..length]);
-            }
-            if byte == b'\\' || (byte < 0x20 && strict) {
-                return None;
-            }
-        }
-        None
+        plain_body(self.0, start, strict)
     }
 }
 
@@ -457,21 +366,6 @@ struct Scan<'a, U: Units<'a>> {
     /// during this call.
     memo: Cell<Option<Gc<dict::Dict>>>,
     marker: core::marker::PhantomData<&'a ()>,
-}
-
-/// The first slot of the key cache for the key whose bytes are `body`; the other one is
-/// `slot ^ 1`.
-fn key_slot(body: &[u8]) -> usize {
-    let word = |chunk: &[u8]| {
-        let mut bytes = [0; 8];
-        bytes[..chunk.len()].copy_from_slice(chunk);
-        u64::from_le_bytes(bytes)
-    };
-    let head = word(&body[..body.len().min(8)]);
-    let tail = word(&body[body.len().saturating_sub(8)..]);
-    let mixed =
-        (head ^ tail.rotate_left(29) ^ body.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (mixed >> (64 - KEY_SLOTS.trailing_zeros())) as usize
 }
 
 impl<'a, U: Units<'a>> Scan<'a, U> {

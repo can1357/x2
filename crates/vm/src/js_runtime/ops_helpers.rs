@@ -1,7 +1,5 @@
 //! `ECMAScript` conversions, comparisons and the slow paths of the JS opcodes.
 
-use std::io::Write as _;
-
 use abi::Value;
 use compiler::opflags::{
     JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV,
@@ -203,22 +201,7 @@ fn special_number_text(f: f64) -> Option<&'static str> {
 /// Formats a finite, nonzero double into stack storage. The shortest mantissa plus
 /// exponent, or fixed notation in [1e-6, 1e21), easily fits in 64 bytes.
 fn finite_number_text(f: f64, bytes: &mut [u8; 64]) -> &str {
-    let magnitude = f.abs();
-    let mut remaining = &mut bytes[..];
-    if (1e-6..1e21).contains(&magnitude) {
-        write!(remaining, "{f}").expect("64 bytes for a JS number");
-    } else {
-        write!(remaining, "{f:e}").expect("64 bytes for a JS number");
-    }
-    let mut len = 64 - remaining.len();
-    if magnitude >= 1e21 {
-        // Unlike Rust's LowerExp, ECMAScript spells positive exponents with '+'.
-        let exponent = bytes[..len].iter().position(|&b| b == b'e').expect("scientific notation") + 1;
-        bytes.copy_within(exponent..len, exponent + 1);
-        bytes[exponent] = b'+';
-        len += 1;
-    }
-    core::str::from_utf8(&bytes[..len]).expect("ASCII number")
+    objects::json::js_decimal(f, bytes)
 }
 
 /// `Number::toString(10)`, borrowing optional scratch storage.
