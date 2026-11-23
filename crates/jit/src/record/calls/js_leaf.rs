@@ -358,9 +358,11 @@ fn inline_receiver(
     receiver: Value,
     args: Range<usize>,
 ) -> RecResult<Option<IrRef>> {
-    if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::SetHas) {
-        let key = (!args.is_empty()).then_some(args.start);
-        return access::js_collection_probe(rec, leaf, (recv_slot, receiver), key);
+    if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::MapSet | JsLeaf::SetHas) {
+        let mut args = args;
+        let key = args.next();
+        let value = args.next();
+        return access::js_collection_probe(rec, leaf, (recv_slot, receiver), key, value);
     }
     let Some(slot) = recv_slot else {
         return Ok(None);

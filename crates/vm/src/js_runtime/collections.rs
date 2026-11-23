@@ -571,23 +571,15 @@ pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     native::get::<Table>(&storage).is_some().then_some(storage)
 }
 
-/// The observed portion of a Map/Set probe and the offsets needed to replay it in IR.
+/// The observed result of a Map/Set identity probe and the offsets needed to run it in IR.
 pub struct CollectionProbe {
-    /// Trailing instance field and exact native type of the table.
-    pub storage: (u32, Gc<Type>),
-    /// Version of the slot and entry buffers.
-    pub version: i64,
-    /// Offsets of the version, mask, slot pointer and entry pointer in the storage object.
-    pub table_layout: [i64; 4],
+    /// Offsets of the mask, slot pointer and entry pointer in the storage object.
+    pub table_layout: [i64; 3],
     /// Entry stride and offsets of its key, value and hash.
     pub entry_layout: [i64; 4],
     /// Multiplier and right shift used to mix the hash.
     pub hash_mix: (i64, i64),
-    /// Bucket index value reserved for empty slots.
-    pub empty: u32,
-    /// Number of occupied buckets with a different hash before the final bucket.
-    pub skipped: u8,
-    /// Whether the final bucket contains the identical key (otherwise it is empty).
+    /// Whether an identity probe finds the key, rather than an empty bucket.
     pub hit: bool,
 }
 
@@ -600,24 +592,19 @@ pub(super) fn trace_collection_probe(
     if let Some(text) = Gc::<Str>::exact(key) {
         // A fresh string is better served by the helper, which fills its hash cache.
         string::cached_hash(text)?;
-    } else if !(key.is_int_or_bool() || key.is_none() || key.is_undefined()) {
+    } else if !key.is_int() {
         return None;
     }
     let storage = trace_storage(rt, this, map)?;
     let target = table::of(&storage);
-    let (skipped, hit) = target.trace_buckets(Key::fast(rt, key)?)?;
+    let hit = target.trace_identity_hit(Key::fast(rt, key)?)?;
     // `native::alloc` aligns the payload after the header. Its offset is the same in
     // every table allocation because Table needs no greater alignment than Native.
     const { assert!(align_of::<Table>() <= align_of::<native::Native>()) };
-    let (version, table_layout) = target.trace_layout(storage);
     Some(CollectionProbe {
-        storage: (STORAGE, rt.type_of(storage)),
-        version,
-        table_layout,
+        table_layout: target.trace_layout(storage),
         entry_layout: table::TRACE_ENTRY_LAYOUT,
         hash_mix: (table::HASH_MULTIPLIER, table::HASH_SHIFT),
-        empty: table::EMPTY,
-        skipped,
         hit,
     })
 }

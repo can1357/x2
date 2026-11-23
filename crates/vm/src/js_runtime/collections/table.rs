@@ -31,7 +31,7 @@ use objects::{ErrArg, Exc, Gc, PyResult, Rt, int, numeric, object_of};
 use super::super::{bigint, number_value};
 
 /// An index slot holding no entry.
-pub(super) const EMPTY: u32 = u32::MAX;
+const EMPTY: u32 = u32::MAX;
 pub(super) const HASH_MULTIPLIER: i64 = 0x9e37_79b9_7f4a_7c15_u64 as i64;
 pub(super) const HASH_SHIFT: i64 = 29;
 /// Holes tolerated before a removal compacts the entries.
@@ -243,7 +243,6 @@ impl LiveIndex {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct TraceLayout {
-    version: u64,
     mask: usize,
     slots: *const u32,
     entries: *const Entry,
@@ -315,43 +314,40 @@ impl Table {
     fn refresh_trace_layout(&self) {
         let slots = self.slots.borrow();
         self.trace_layout.set(TraceLayout {
-            version: self.trace_layout.get().version.wrapping_add(1),
             mask: slots.len().saturating_sub(1),
             slots: slots.as_ptr(),
             entries: self.entries.borrow().as_ptr(),
         });
     }
 
-    /// The observed buffer version and offsets from the native storage object's header.
-    pub(super) fn trace_layout(&self, storage: Value) -> (i64, [i64; 4]) {
+    /// Buffer layout offsets from the native storage object's header.
+    pub(super) fn trace_layout(&self, storage: Value) -> [i64; 3] {
         let base = (self.trace_layout.as_ptr().addr() - storage.addr()) as i64;
-        (self.trace_layout.get().version as i64, [
-            base + offset_of!(TraceLayout, version) as i64,
+        [
             base + offset_of!(TraceLayout, mask) as i64,
             base + offset_of!(TraceLayout, slots) as i64,
             base + offset_of!(TraceLayout, entries) as i64,
-        ])
+        ]
     }
 
-    /// Number of unequal hashes before a bit-identical hit or an empty bucket. A long
-    /// probe or same-hash collision that would need content equality keeps the helper.
-    pub(super) fn trace_buckets(&self, key: Key) -> Option<(u8, bool)> {
+    /// A bit-identical hit or a definite miss, without filling the interpreter's hint.
+    /// An unallocated table or a same-hash collision requiring equality keeps the helper.
+    pub(super) fn trace_identity_hit(&self, key: Key) -> Option<bool> {
         let slots = self.slots.borrow();
-        let mask = slots.len().checked_sub(1)?;
+        let mask = slots.len().checked_sub(1).filter(|&mask| mask != 0)?;
         let entries = self.entries.borrow();
         let mut slot = home(key.hash, mask);
-        for skipped in 0..=3 {
+        loop {
             let pos = slots[slot];
             if pos == EMPTY {
-                return Some((skipped, false));
+                return Some(false);
             }
             let entry = &entries[pos as usize];
             if entry.hash == key.hash {
-                return (entry.key == key.value).then_some((skipped, true));
+                return (entry.key.to_bits() == key.value.to_bits()).then_some(true);
             }
             slot = (slot + 1) & mask;
         }
-        None
     }
 
     /// Number of live entries.

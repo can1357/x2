@@ -177,14 +177,14 @@ impl JsLeaf {
         self.map() || matches!(self, SetAdd | SetHas | SetDelete | SetKeys | SetEntries | SetSize)
     }
 
-    /// The short identity probe for a Map.get/has or Set.has that can run inline.
+    /// Metadata for an inline Map.get/has/set or Set.has identity probe.
     pub fn collection_probe(
         self,
         rt: &Rt,
         receiver: Value,
         key: Value,
     ) -> Option<collections::CollectionProbe> {
-        if !matches!(self, Self::MapGet | Self::MapHas | Self::SetHas) {
+        if !matches!(self, Self::MapGet | Self::MapHas | Self::MapSet | Self::SetHas) {
             return None;
         }
         collections::trace_collection_probe(rt, receiver, self.map(), key)

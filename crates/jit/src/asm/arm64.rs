@@ -2624,6 +2624,8 @@ fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     let (dst, key, hash, mask) = (gpr(dst), gpr(key), gpr(hash), gpr(mask));
     let (slot, slots, entries) = (gpr(slot), gpr(slots), gpr(entries));
 
+    // A same-hash, different boxed key exits to resolve equality in the runtime.
+    // An empty bucket instead returns -1 for the recorder's separate hit/miss guard.
     let exit = cx.be.stub_addr(cx.snapno);
     let done = cx.be.e.addr();
     cx.be.imm(dst, u64::MAX)?;
