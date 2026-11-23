@@ -1,0 +1,22 @@
+[object ReadableStream] true true
+3 hi
+ err
+
+big 5000000 0
+early
+blob in undefined
+response in
+true stream in
+sync blob
+sync response
+blob stdout ERR TypeError ERR_INVALID_ARG_TYPE "Blobs are immutable, and cannot be used for stdout/stderr"
+empty blob ok undefined
+stream sync ERR TypeError ERR_INVALID_ARG_TYPE "'stdin' ReadableStream cannot be used in sync mode"
+stream fd3 ERR TypeError ERR_INVALID_ARG_TYPE "ReadableStream cannot be used for stdio[3] yet"
+response sync stream ERR TypeError ERR_INVALID_ARG_TYPE "ReadableStream cannot be used in sync mode"
+response stdout ERR TypeError ERR_INVALID_ARG_TYPE "ReadableStream cannot be used for stdout yet. For now, do .stdout"
+used response ERR TypeError ERR_BODY_ALREADY_USED "Body already used"
+unread 0
+capped 143 SIGTERM
+lazy
+ 0

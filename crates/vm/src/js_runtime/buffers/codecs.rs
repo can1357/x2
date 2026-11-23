@@ -106,7 +106,7 @@ fn with_source_raw<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut Rt, *con
 }
 
 /// [`with_source_raw`] as a slice, for bodies that only read and allocate.
-fn with_source<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut Rt, &[u8]) -> PyResult<R>) -> PyResult<R> {
+pub(crate) fn with_source<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut Rt, &[u8]) -> PyResult<R>) -> PyResult<R> {
     with_source_raw(rt, value, |rt, data, length| {
         // SAFETY: the span is live and pinned for the body, which runs no guest code and
         // writes no buffer storage, so nothing mutates, moves or frees it meanwhile.
@@ -126,7 +126,7 @@ fn target(rt: &mut Rt, value: Value) -> PyResult<(Rc<BackingCell>, *mut u8, usiz
 }
 
 /// A `Uint8Array` that takes over `bytes`' allocation.
-fn uint8_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Value> {
+pub(crate) fn uint8_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Value> {
     let length = bytes.len();
     let (buffer, cell) = array_buffer_from_vec(rt, bytes)?;
     let class = kind_class(rt, ElemKind::U8)?;

@@ -38,6 +38,7 @@ use objects::{Gc, unit_to_abi};
 use crate::code::{Code, entry_counter_at, kblock_header, running_code_at};
 use crate::frame::kbase_of;
 use crate::record::Recorder;
+use crate::registry::StateKey;
 use crate::state::{Baseline, Record, VmConfig, VmThread};
 
 /// `--hot-loop` default: taken back edges of one loop header per trip.
@@ -100,6 +101,24 @@ pub const fn rearm(config: &VmConfig, loop_counter: bool) -> u16 {
             Baseline::Always => 1,
         }
     }
+}
+
+/// The factor hot thresholds are multiplied by (`Bun.unsafe.setJITPolicy`, JSC's startup
+/// JIT deferral scale): a float, or unbound for 1.
+static THRESHOLD_SCALE: StateKey = StateKey::new("hot.threshold_scale");
+
+/// Multiplies every threshold counters are armed with from now on by `scale` (at least 1).
+pub fn set_threshold_scale(vm: &mut VmThread, scale: f64) {
+    vm.set_state(&THRESHOLD_SCALE, Value::from_f64(scale.max(1.0)));
+}
+
+/// `threshold` scaled by [`set_threshold_scale`]'s factor, saturating.
+pub fn scaled(vm: &VmThread, threshold: u16) -> u16 {
+    let scale = vm.state(&THRESHOLD_SCALE);
+    if !scale.is_float() || threshold == u16::MAX {
+        return threshold;
+    }
+    (f64::from(threshold) * scale.as_f64()).min(f64::from(u16::MAX)) as u16
 }
 
 /// Counts one taken back edge into the loop header `header` of the running code; true when
@@ -231,14 +250,14 @@ pub unsafe extern "C" fn service(th: *mut Thread, pc: *const Ins) -> u64 {
     unsafe {
         let entry = entry_counter_at(kbase);
         if *entry == 0 {
-            *entry = rearm(&config, false);
+            *entry = scaled(vm, rearm(&config, false));
             if config.hot {
                 entry_trip(vm, code, base);
             }
         }
         let counter = slots.add((pc.addr() >> 2) & mask);
         if *counter == 0 {
-            *counter = rearm(&config, true);
+            *counter = scaled(vm, rearm(&config, true));
             if config.hot {
                 loop_trip(vm, code, pc, latch, base);
             }

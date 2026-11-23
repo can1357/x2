@@ -16,6 +16,7 @@ static DELETED: StateKey = StateKey::new("js.globals.deleted");
 /// Name, built-in module specifier, and export name.
 const EXPORTS: &[(&str, &str, &str)] = &[
     ("AbortController", "internal:event-target", "AbortController"),
+    ("Bun", "internal:bun/bun", "default"),
     ("AbortSignal", "internal:event-target", "AbortSignal"),
     ("Buffer", "node:buffer", "Buffer"),
     ("CustomEvent", "internal:event-target", "CustomEvent"),
@@ -114,10 +115,12 @@ pub(crate) fn resolve(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option
     if bits(rt, &DELETED) & flag != 0 {
         return Ok(None);
     }
+    // `Bun` is a read-only, enumerable, non-configurable global, as in Bun.
+    let host = binding != "Bun";
     properties::install_data(rt, target, key, value, properties::Attributes {
-        writable: true,
-        enumerable: false,
-        configurable: true,
+        writable: host,
+        enumerable: !host,
+        configurable: host,
     })?;
     Ok(Some(value))
 }

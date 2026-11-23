@@ -1,0 +1,53 @@
+exitCode,stdout,stderr,success,resourceUsage,pid 2 false undefined "out\n" "err\n" true number
+0 true [object ResourceUsage]
+exitCode,signalCode,stdout,stderr,success,resourceUsage,pid null SIGKILL false
+exitCode,signalCode,stdout,stderr,success,resourceUsage,exitedDueToTimeout,pid null SIGTERM true false
+SIGKILL true
+false
+null SIGTERM true true
+false hi
+
+buffer in
+bytes in
+0
+inherited
+undefined 0
+3000000
+foo-1
+/
+renamed
+
+contextSwitches,cpuTime,maxRSS,messages,ops,shmSize,signalCount,swapCount bigint number null voluntary,involuntary in,out sent,received
+number null null false false undefined undefined [ null, null, null ] undefined undefined
+3 3 null true [object ResourceUsage]
+3 false
+undefined false 143 null SIGTERM true
+SIGKILL false 137 null SIGKILL true
+2 false 130 null SIGINT true
+SIGUSR1 false 158 null SIGUSR1 true
+undefined null
+timeout 143 SIGTERM true
+timeout kill 137 SIGKILL
+abort 143 SIGTERM true
+exited 7 | onExit true 7 null undefined
+onExit null SIGTERM
+[object FileSink] number true
+3 1 2 6 12 0
+ERR_INVALID_ARG_TYPE write() expects a string, ArrayBufferView, or ArrayBuffer
+ERR_MISSING_ARGS write() expects a string, ArrayBufferView, or ArrayBuffer
+promise
+1048576
+0 0 true true
+0 1048588
+true undefined 0
+6 undefined
+Error This FileSink has already been closed. A "direct" ReadableStream terminates its underlying socket once `async pull()` returns.
+undefined 0 from a buffer
+
+4 [ null, null, null ] number
+child line
+after child
+189 true
+unref null
+function
+done

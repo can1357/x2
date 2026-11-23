@@ -1,0 +1,55 @@
+no args ERR TypeError ERR_INVALID_ARG_TYPE "cmd must be an array" undefined undefined undefined
+null ERR TypeError ERR_INVALID_ARG_TYPE "cmd must be an array" undefined undefined undefined
+empty ERR TypeError ERR_INVALID_ARG_TYPE "cmd must not be empty" undefined undefined undefined
+string ERR TypeError ERR_INVALID_ARG_TYPE "cmd must be an array" undefined undefined undefined
+object no cmd ERR TypeError ERR_INVALID_ARG_TYPE "cmd must be an array" undefined undefined undefined
+cmd string ERR Error ENOENT "Executable not found in $PATH: \"l\"" -2 undefined l
+cmd numbers ERR Error ENOENT "Executable not found in $PATH: \"5\"" -2 undefined 5
+not found ERR Error ENOENT "Executable not found in $PATH: \"definitely-not-here-xyz\"" -2 undefined definitely-not-here-xyz
+not found sync ERR Error ENOENT "Executable not found in $PATH: \"definitely-not-here-xyz\"" -2 undefined definitely-not-here-xyz
+missing abs ERR Error ENOENT "ENOENT: no such file or directory, posix_spawn '/nonexistent/x'" -2 posix_spawn /nonexistent/x
+dir ERR Error EACCES "EACCES: permission denied, posix_spawn '/etc'" -13 posix_spawn /etc
+not exec ERR Error EACCES "EACCES: permission denied, posix_spawn '/etc/passwd'" -13 posix_spawn /etc/passwd
+bad cwd ERR Error ENOENT "ENOENT: no such file or directory, posix_spawn 'ls'" -2 posix_spawn ls
+bad cwd sync ERR Error ENOENT "ENOENT: no such file or directory, posix_spawn 'ls'" -2 posix_spawn ls
+argv0 nul ERR TypeError ERR_INVALID_ARG_VALUE "The property 'options.argv0' must be a string without null bytes. Received \"a\\u0000\"" undefined undefined undefined
+cmd nul ERR TypeError ERR_INVALID_ARG_VALUE "The argument 'args[0]' must be a string without null bytes. Received \"ls\\u0000x\"" undefined undefined undefined
+arg nul ERR TypeError ERR_INVALID_ARG_VALUE "The argument 'args[1]' must be a string without null bytes. Received \"a\u0000b\"" undefined undefined undefined
+cwd nul ERR TypeError ERR_INVALID_ARG_VALUE "The property 'options.cwd' must be a string without null bytes. Received \"a\\u0000b\"" undefined undefined undefined
+env nul ERR TypeError ERR_INVALID_ARG_VALUE "The property 'options.env['A']' must be a string without null bytes. Received \"a\u0000b\"" undefined undefined undefined
+env 5 ERR TypeError ERR_INVALID_ARG_TYPE "env must be an object" undefined undefined undefined
+env no PATH ok [object Subprocess]
+stdio bogus ERR TypeError ERR_INVALID_ARG_TYPE "stdio must be an array of 'inherit', 'pipe', 'ignore', Bun.file(pathOrFd), number, or null" undefined undefined undefined
+stdout bogus ERR TypeError ERR_INVALID_ARG_TYPE "stdio must be an array of 'inherit', 'pipe', 'ignore', Bun.file(pathOrFd), number, or null" undefined undefined undefined
+stdio string ERR TypeError ERR_INVALID_ARG_TYPE "stdio must be an array" undefined undefined undefined
+stdio 5 ERR TypeError ERR_INVALID_ARG_TYPE "stdio must be an array" undefined undefined undefined
+stdout object ERR TypeError ERR_INVALID_ARG_TYPE "stdio must be an array of 'inherit', 'ignore', or null" undefined undefined undefined
+stdout -1 ERR TypeError ERR_INVALID_ARG_TYPE "file descriptor must be a positive integer" undefined undefined undefined
+stdout 0 ERR TypeError ERR_INVALID_ARG_TYPE "stdin cannot be used for stdout or stderr" undefined undefined undefined
+stdin 1 ERR TypeError ERR_INVALID_ARG_TYPE "stdout and stderr cannot be used for stdin" undefined undefined undefined
+stdout bytes ERR TypeError ERR_INVALID_ARG_TYPE "ArrayBufferView cannot be used for stdout/stderr yet" undefined undefined undefined
+socket-fd low ERR TypeError ERR_INVALID_ARG_TYPE "stdio: 'socket-fd' is only supported at indices >= 3" undefined undefined undefined
+socket-fd sync ERR TypeError ERR_INVALID_ARG_TYPE "stdio: 'socket-fd' cannot be used with spawnSync" undefined undefined undefined
+onExit 5 ERR TypeError ERR_INVALID_ARG_TYPE "onExit must be a function or undefined" undefined undefined undefined
+onDisconnect 5 ERR TypeError ERR_INVALID_ARG_TYPE "onDisconnect must be a function or undefined" undefined undefined undefined
+timeout -1 ERR RangeError ERR_OUT_OF_RANGE "The value of \"timeout\" is out of range. It must be >= 0 and <= 9007199254740991. Received -1" undefined undefined undefined
+timeout NaN ERR RangeError ERR_OUT_OF_RANGE "The value of \"timeout\" is out of range. It must be a non-negative integer. Received NaN" undefined undefined undefined
+timeout 1.5 ERR TypeError ERR_INVALID_ARG_TYPE "The \"timeout\" property must be of type integer. Received number" undefined undefined undefined
+timeout str ERR TypeError ERR_INVALID_ARG_TYPE "The \"timeout\" property must be of type number. Received string" undefined undefined undefined
+killSignal bogus ERR TypeError ERR_INVALID_ARG_TYPE "signal must be one of 'SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGILL', 'SIGTRAP', 'SIGABRT', 'SIGBUS', 'SIGFPE', 'SIGKILL', 'SIGUSR1', 'SIGSEGV', 'SIGUSR2', 'SIGPIPE', 'SIGALRM', 'SIGTERM', 'SIGCHLD', 'SIGCONT', 'SIGSTOP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU', 'SIGURG', 'SIGXCPU', 'SIGXFSZ', 'SIGVTALRM', 'SIGPROF', 'SIGWINCH', 'SIGIO' or 'SIGSYS'" undefined undefined undefined
+killSignal 0 ERR TypeError ERR_UNKNOWN_SIGNAL "Unknown signal: 0" undefined undefined undefined
+killSignal 99 ERR TypeError ERR_INVALID_ARG_TYPE "Invalid signal: must be < 32" undefined undefined undefined
+killSignal -1 ERR TypeError ERR_INVALID_ARG_TYPE "Invalid signal: must be >= 0" undefined undefined undefined
+killSignal 1.5 ERR TypeError ERR_INVALID_ARG_TYPE "Unknown signal" undefined undefined undefined
+killSignal obj ERR TypeError ERR_INVALID_ARG_TYPE "Invalid signal: must be a string or an integer" undefined undefined undefined
+uid str ERR TypeError ERR_INVALID_ARG_TYPE "The \"uid\" property must be of type number. Received string" undefined undefined undefined
+uid frac ERR TypeError ERR_INVALID_ARG_TYPE "The \"uid\" property must be of type integer. Received number" undefined undefined undefined
+gid big ERR RangeError ERR_OUT_OF_RANGE "The value of \"gid\" is out of range. It must be >= -2147483648 and <= 2147483647. Received 1099511627776" undefined undefined undefined
+signal 5 ERR TypeError ERR_INVALID_ARG_TYPE "The \"signal\" argument must be of type AbortSignal. Received type number (5)" undefined undefined undefined
+signal aborted ERR AbortError ABORT_ERR "The operation was aborted" undefined undefined undefined
+serialization bad ERR TypeError ERR_INVALID_ARG_TYPE "serialization must be \"json\" or \"advanced\"" undefined undefined undefined
+serialization 5 ERR TypeError ERR_INVALID_ARG_TYPE "Expected serialization to be a string for 'spawn'." undefined undefined undefined
+terminal sync ERR TypeError ERR_INVALID_ARG_TYPE "terminal option is only supported for Bun.spawn, not Bun.spawnSync" undefined undefined undefined
+terminal 5 ERR TypeError ERR_INVALID_ARG_TYPE "terminal must be a Terminal object or options object" undefined undefined undefined
+options 5 ok [object Subprocess]
+lazy detached junk ok [object Subprocess]

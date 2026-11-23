@@ -47,6 +47,7 @@ const builtinIds = new Set(builtinModules);
 export function isBuiltin(id: string): boolean {
 	if (typeof id !== "string") return false;
 	if (id.startsWith("bun:")) return natives.has(id);
+	if (id === "bun") return true;
 	if (id.startsWith("node:")) {
 		const bare = id.slice(5);
 		return builtinIds.has(bare) || builtinIds.has(id);
@@ -367,6 +368,8 @@ export class Module {
 		if (mocked !== undefined) return mocked;
 		if (request.startsWith("node:")) return loadBuiltin(request.slice(5));
 		if (request.startsWith("bun:") && natives.has(request)) return natives.builtin(request);
+		// `require("bun")` is the `Bun` global, as `import … from "bun"` is.
+		if (request === "bun") return (globalThis as Dynamic).Bun;
 		if (isBuiltin(request)) return loadBuiltin(request);
 		return loadFile(Module._resolveFilename(request, parent), parent);
 	}

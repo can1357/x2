@@ -2791,10 +2791,10 @@ struct Counters {
 
 impl Counters {
     /// The thresholds of `vm`'s configuration ([`hot::rearm`]).
-    const fn of(vm: &VmThread) -> Self {
+    fn of(vm: &VmThread) -> Self {
         Self {
-            loop_slots: hot::rearm(vm.config(), true),
-            entry: hot::rearm(vm.config(), false),
+            loop_slots: hot::scaled(vm, hot::rearm(vm.config(), true)),
+            entry: hot::scaled(vm, hot::rearm(vm.config(), false)),
         }
     }
 }

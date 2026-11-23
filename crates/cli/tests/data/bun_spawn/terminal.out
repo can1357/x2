@@ -1,0 +1,28 @@
+no options ERR Error "Terminal constructor requires an options object"
+number ERR Error "Terminal constructor requires an options object"
+long name ERR Error "Terminal name too long (max 128 characters)"
+[object Terminal] false 27394 3 1487 19200
+close,closed,constructor,controlFlags,inputFlags,localFlags,outputFlags,ref,resize,setRawMode,unref,write
+write 0 ok 0
+write str ok 3
+write bytes ok 2
+write none ERR Error "write() requires data argument"
+write num ERR Error "write() argument must be a string or ArrayBuffer"
+resize bad ERR Error "resize() requires valid cols argument"
+resize bad rows ERR Error "resize() requires valid rows argument"
+resize ok undefined
+raw ok undefined
+raw lflags true
+cooked ok undefined
+set lflags true
+true 0
+write closed ERR Error "Terminal is closed"
+resize closed ERR Error "Terminal is closed"
+raw closed ERR Error "Terminal is closed"
+close twice ok undefined
+null null null [object Terminal]
+0
+"33 77\r\nis-a-tty\r\na\r\nb\r\n" [true,0,null]
+reuse inline ERR TypeError "terminal was created inline by a previous spawn and cannot be reused"
+"one\r\ntwo\r\n"
+closed terminal ERR TypeError "terminal is closed"

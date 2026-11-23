@@ -63,6 +63,7 @@ pub use element::ElemKind;
 
 use super::{registered, type_rt};
 pub(crate) use typed_array::builtin_prototype;
+pub(crate) use codecs::{uint8_from_vec, with_source};
 use crate::registry::TypeKey;
 
 /// `ArrayBuffer`.

@@ -1,0 +1,74 @@
+spawn: value=function,writable=true,enumerable=true,configurable=false
+spawnSync: value=function,writable=true,enumerable=true,configurable=false
+which: value=function,writable=true,enumerable=true,configurable=false
+argv: value=object,writable=true,enumerable=true,configurable=false
+main: get=function,set=function,enumerable=true,configurable=false
+cwd: value=string,writable=true,enumerable=false,configurable=false
+env: value=object,writable=false,enumerable=true,configurable=false
+isMainThread: value=boolean,writable=false,enumerable=true,configurable=false
+gc: value=function,writable=true,enumerable=true,configurable=false
+sleepSync: value=function,writable=true,enumerable=true,configurable=false
+unsafe: value=object,writable=true,enumerable=true,configurable=false
+version: value=string,writable=false,enumerable=true,configurable=false
+revision: value=string,writable=false,enumerable=true,configurable=false
+version_with_sha: value=string,writable=false,enumerable=false,configurable=false
+Terminal: value=function,writable=true,enumerable=true,configurable=false
+Bun: value=object,writable=false,enumerable=true,configurable=false Symbol(Symbol.toStringTag): value=string,writable=false,enumerable=false,configurable=true
+[object Bun] true
+true true true true true true
+1.4.4 38afee6c84fcf48c0edb2466aa4b27d287a59c30 v1.4.4 (38afee6c8)
+true true true
+true true
+custom
+1 1 1 1 1
+spawn spawnSync which gc sleepSync
+gcAggressionLevel,arrayBufferToString,mimallocDump,memoryFootprint,setJITPolicy 0,1,0,0,1
+[object Object]
+which ls ok true
+which nope ok null
+which empty ok null
+which null ok null
+which 5 ok null
+which PATH ok /bin/sh
+which PATH empty ok null
+which PATH 5 ok null
+which abs ok /bin/sh
+which abs missing ok null
+which rel ok /bin/sh
+which dotrel ok /bin/sh
+which dir ok null
+which long ERR Error undefined "bin path is too long"
+which opts 5 ok true
+sleepSync str ERR TypeError ERR_INVALID_ARG_TYPE "milliseconds must be a number"
+sleepSync none ERR TypeError ERR_INVALID_ARG_TYPE "milliseconds must be a number"
+sleepSync neg ERR TypeError ERR_INVALID_ARG_TYPE "argument to sleepSync must not be negative, got -1"
+sleepSync neg frac ERR TypeError ERR_INVALID_ARG_TYPE "argument to sleepSync must not be negative, got -1"
+sleepSync frac ok undefined
+sleepSync NaN ok undefined
+sleepSync bigint ERR TypeError ERR_INVALID_ARG_TYPE "milliseconds must be a number"
+slept true
+gc ok number
+gc young ok number
+gc str ok number
+abts u8 ok hié
+abts ab ok éA
+abts u16 ok h☺
+abts i16 ok hi
+abts u16 empty ok 
+abts u32 ok DCBA
+abts dv ERR TypeError ERR_INVALID_ARG_TYPE "Expected an ArrayBuffer"
+abts 5 ERR TypeError ERR_INVALID_ARG_TYPE "Expected an ArrayBuffer"
+abts str ERR TypeError ERR_INVALID_ARG_TYPE "Expected an ArrayBuffer"
+gcal 2 ok 0
+gcal none ok 2
+gcal 0 ok 2
+gcal str ok 0
+gcal 7 ok 1
+gcal nan ok 1
+gcal after ok 0
+jit 0 ERR RangeError ERR_OUT_OF_RANGE "The value of \"scale\" is out of range. It must be a finite number >= 1. Received 0"
+jit inf ERR RangeError ERR_OUT_OF_RANGE "The value of \"scale\" is out of range. It must be a finite number >= 1. Received Infinity"
+jit 2 ok undefined
+jit str ERR TypeError ERR_INVALID_ARG_TYPE "scale must be a number"
+jit none ERR TypeError ERR_INVALID_ARG_TYPE "scale must be a number"
+footprint ok true

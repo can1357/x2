@@ -19,7 +19,8 @@ import * as loop from "internal:loop";
 import { mockClock, mockedHrtime, mockedHrtimeBigint, mockedPerformanceNow } from "internal:mock-clock";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { invalidArgType, uvException } from "internal:errors";
+import { codedError, invalidArgType, uvException } from "internal:errors";
+import * as natives from "internal:modules";
 import { validateInteger } from "internal:validators";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -420,5 +421,76 @@ class Process extends EventEmitter {
 }
 
 const process = new Process();
+
+/**
+ * The IPC channel of a child started with one (`Bun.spawn({ ipc })`, `child_process.fork`):
+ * `NODE_CHANNEL_FD` names the socket and `NODE_CHANNEL_SERIALIZATION_MODE` its format; both
+ * leave the environment. `process.send`, `connected`, `disconnect` and `channel` appear, and
+ * `message`/`disconnect` events arrive; the channel keeps the program alive while it has a
+ * `message` or `disconnect` listener.
+ */
+function setupChannel(): void {
+	const channelKey = builtins.bytes("NODE_CHANNEL_FD", "ascii");
+	if (!operator.contains(posix.environ, channelKey)) return;
+	const fd = Number.parseInt(envText(operator.getitem(posix.environ, channelKey)), 10);
+	const env = process.env;
+	const mode = env.NODE_CHANNEL_SERIALIZATION_MODE === "json" ? "json" : "advanced";
+	for (const name of ["NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"]) {
+		delete env[name];
+		const key = builtins.bytes(name, "ascii");
+		if (operator.contains(posix.environ, key)) operator.delitem(posix.environ, key);
+		posix.unsetenv(name);
+	}
+	if (!(fd >= 0)) return;
+	const { IpcChannel, channelClosed, sendArguments, validateMessage } = natives.builtin("internal:bun/ipc");
+	const target = process as Dynamic;
+	target.connected = true;
+	const channel = new IpcChannel(fd, mode, {
+		message: (message: unknown, internal: boolean) => {
+			if (!internal) process.emit("message", message, undefined);
+		},
+		close: () => {
+			target.connected = false;
+			loop.nextTick(() => process.emit("disconnect"));
+		},
+	});
+	const syncRef = () => {
+		if (process.listenerCount("message") + process.listenerCount("disconnect") > 0) channel.ref();
+		else channel.unref();
+	};
+	syncRef();
+	process.on("newListener", (type: unknown) => {
+		if (type === "message" || type === "disconnect") loop.nextTick(syncRef);
+	});
+	process.on("removeListener", (type: unknown) => {
+		if (type === "message" || type === "disconnect") syncRef();
+	});
+	target.send = function send(...args: Dynamic[]): boolean {
+		const [message, internal, callback]: [unknown, boolean, Dynamic] = sendArguments(args);
+		if (!channel.connected) {
+			const error = channelClosed("Channel closed");
+			if (callback !== null) loop.nextTick(callback, error);
+			else loop.nextTick(() => process.emit("error", error));
+			return false;
+		}
+		validateMessage(message);
+		return channel.send(message, internal, callback);
+	};
+	target.disconnect = function disconnect(): void {
+		if (!channel.connected) {
+			const error = codedError("ERR_IPC_DISCONNECTED", "IPC channel is already disconnected", Error);
+			loop.nextTick(() => process.emit("error", error));
+			return;
+		}
+		channel.disconnect();
+	};
+	target.channel = {
+		fd,
+		ref: () => channel.ref(),
+		unref: () => channel.unref(),
+		hasRef: () => channel.hasRef(),
+	};
+}
+setupChannel();
 
 export default process;

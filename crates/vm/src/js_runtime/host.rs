@@ -14,7 +14,9 @@
 //!
 //! Where it runs:
 //! - TypeScript-hosted ([`run_ts_main`]): the host's own loop fires due timers (by deadline,
-//!   then creation order), then immediates, and parks the thread until the next deadline;
+//!   then creation order), then the callbacks of ready descriptors and exited children (the
+//!   reactor, ADR 0185), then immediates, and parks the thread until the next deadline,
+//!   completion or readiness;
 //!   once the program used asyncio it hands over to the upgraded loop (`host_asyncio`).
 //! - Under a running asyncio loop (Python-hosted, or after the upgrade): a batch of jobs is
 //!   drained by one `loop.call_soon(drain)`, and one `loop.call_later(…, wake)` stands for the
@@ -26,6 +28,8 @@ use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::LazyLock;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use abi::Value;
@@ -162,6 +166,16 @@ pub(crate) struct JsHost {
     external_work: Cell<u32>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fs_completions: RefCell<Option<super::fs_native::CompletionSource>>,
+    /// Descriptor readiness and child exits (ADR 0185).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    reactor: RefCell<Option<super::reactor::Reactor>>,
+    /// The reactor's wake-up descriptor (-1 before the reactor exists), read by other threads.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    reactor_wake: AtomicI32,
+    /// `Bun.unsafe.gcAggressionLevel`: 0 none, 1 a young collection after every loop turn,
+    /// 2 a full collection after every loop turn.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    gc_aggression: Cell<i32>,
     /// Cleared or rescheduled entries still in `timers`.
     stale: Cell<usize>,
     next_id: Cell<i64>,
@@ -202,6 +216,12 @@ impl JsHost {
             external_work: Cell::new(0),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             fs_completions: RefCell::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            reactor: RefCell::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            reactor_wake: AtomicI32::new(-1),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            gc_aggression: Cell::new(0),
             stale: Cell::new(0),
             next_id: Cell::new(0),
             next_seq: Cell::new(0),
@@ -240,6 +260,10 @@ unsafe impl NativeObject for JsHost {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(source) = self.fs_completions.borrow().as_ref() {
             source.trace(tracer);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(reactor) = self.reactor.borrow().as_ref() {
+            reactor.trace(tracer);
         }
         for queue in [&self.ticks, &self.microtasks, &self.immediates] {
             for job in queue.borrow().iter() {
@@ -394,6 +418,98 @@ pub(super) fn fs_completions(host: &Value) -> &RefCell<Option<super::fs_native::
     &host_ref(host).fs_completions
 }
 
+/// The descriptor reactor owned by this host (ADR 0185).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn reactor(host: &Value) -> &RefCell<Option<super::reactor::Reactor>> {
+    &host_ref(host).reactor
+}
+
+/// Records the reactor's wake-up descriptor for other threads ([`reactor_wake`]).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn set_reactor_wake(host: &Value, fd: i32) {
+    host_ref(host).reactor_wake.store(fd, AtomicOrdering::Release);
+}
+
+/// The reactor's wake-up descriptor, -1 when the host has no reactor.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn reactor_wake(host: &Value) -> i32 {
+    host_ref(host).reactor_wake.load(AtomicOrdering::Acquire)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn reactor_referenced(hv: &Value) -> bool {
+    host_ref(hv).reactor.borrow().as_ref().is_some_and(super::reactor::Reactor::is_referenced)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn reactor_referenced(_: &Value) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn reactor_watching(hv: &Value) -> bool {
+    host_ref(hv).reactor.borrow().as_ref().is_some_and(super::reactor::Reactor::has_watches)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn reactor_watching(_: &Value) -> bool {
+    false
+}
+
+/// Runs the callbacks of ready descriptors and exited children (never waits).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    super::reactor::dispatch(vm, hv).map(drop)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn run_io(_: &mut VmThread, _: Value) -> PyResult<()> {
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Calls the I/O callback `callback(argument)` as a macrotask: an error it throws is
+/// uncaught, and a checkpoint follows.
+///
+/// # Errors
+/// Uncatchable exceptions.
+pub(super) fn run_io_callback(vm: &mut VmThread, callback: Value, argument: Value) -> PyResult<()> {
+    if call_this(&mut vm.rt, callback, Value::UNDEFINED, &[argument]).is_err() {
+        uncaught_pending(vm)?;
+    }
+    checkpoint(vm)
+}
+
+/// `Bun.unsafe.gcAggressionLevel(level)`: sets the level (0, 1 or 2; anything else keeps it)
+/// and returns the previous one.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+///
+/// # Errors
+/// Allocation failures.
+pub(super) fn gc_aggression(vm: &mut VmThread, level: Option<i32>) -> PyResult<i32> {
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    let previous = h.gc_aggression.get();
+    if let Some(level @ 0..=2) = level {
+        h.gc_aggression.set(level);
+    }
+    Ok(previous)
+}
+
+/// The collection `gcAggressionLevel` asks for after a loop turn.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn aggressive_collection(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    match host_ref(&hv).gc_aggression.get() {
+        0 => Ok(()),
+        level => super::spawn_native::collect_garbage(vm, level == 2).map(drop),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn aggressive_collection(_: &mut VmThread, _: Value) -> PyResult<()> {
+    Ok(())
+}
+
 /// Nothing keeps the host alive: no referenced active timer or immediate, no pending resume
 /// and empty job queues.
 pub(crate) fn is_idle(vm: &VmThread) -> bool {
@@ -403,7 +519,11 @@ pub(crate) fn is_idle(vm: &VmThread) -> bool {
         if super::fs_native::has_pending(&hv) {
             return false;
         }
-        h.refs.get() == 0 && h.resumes.get() == 0 && h.external_work.get() == 0 && !h.jobs_pending()
+        h.refs.get() == 0
+            && h.resumes.get() == 0
+            && h.external_work.get() == 0
+            && !h.jobs_pending()
+            && !reactor_referenced(&hv)
     })
 }
 
@@ -507,6 +627,8 @@ pub(crate) fn post_to_owner(vm: &mut VmThread, owner: Value, p: Value, fulfil: b
     vm.unpark_all(park_key());
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     super::fs_native::notify(&owner);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    super::reactor::notify(&owner);
     let attached = h.slot(S_ATTACHED_LOOP);
     if !attached.is_none() {
         let drain = host_function(vm, owner, S_DRAIN_FN, &DRAIN_DEF)?;
@@ -1188,6 +1310,7 @@ pub(crate) fn service(vm: &mut VmThread) -> PyResult<()> {
     let hv = host_value(vm)?;
     checkpoint(vm)?;
     run_due_timers(vm, hv)?;
+    run_io(vm, hv)?;
     run_immediates(vm, hv)?;
     checkpoint(vm)?;
     if let Some(lp) = running_loop(vm) {
@@ -1248,6 +1371,8 @@ pub(crate) fn attach(vm: &mut VmThread, lp: Value) -> PyResult<()> {
     set_slot(&vm.rt, hv, S_ATTACHED_LOOP, lp);
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     super::fs_native::attach(vm, hv, lp)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    super::reactor::attach(vm, hv, lp)?;
     let h = host_ref(&hv);
     if !h.draining.get() && h.jobs_pending() && h.slot(S_DRAIN_LOOP) != lp {
         schedule_drain(vm, hv, lp)?;
@@ -1408,7 +1533,9 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
             continue;
         }
         run_due_timers(vm, hv)?;
+        run_io(vm, hv)?;
         run_immediates(vm, hv)?;
+        aggressive_collection(vm, hv)?;
         if exit_requested(vm) {
             return Ok(());
         }
@@ -1436,8 +1563,9 @@ fn fire_idle(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
     Ok(!exit_requested(vm) && !is_idle(vm))
 }
 
-/// Parks the thread until the next deadline, a foreign-thread settlement or a signal (whose
-/// Python handler runs; `KeyboardInterrupt` propagates). Returns at once when work is due.
+/// Parks the thread until the next deadline, a foreign-thread settlement, a filesystem
+/// completion, a watched descriptor or child exit (ADR 0185) or a signal (whose Python
+/// handler runs; `KeyboardInterrupt` propagates). Returns at once when work is due.
 fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     vm.service_poll()?;
     let h = host_ref(&hv);
@@ -1448,42 +1576,52 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     if deadline.is_some_and(|due| due <= Instant::now()) {
         return Ok(());
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let timeout = deadline.map_or(-1, |deadline| {
+        let delay = deadline.saturating_duration_since(Instant::now());
+        let millis = delay.as_nanos().div_ceil(1_000_000);
+        i32::try_from(millis).unwrap_or(i32::MAX)
+    });
+    #[cfg(windows)]
     if let Some(fd) = super::fs_native::wait_handle(&hv) {
-        let timeout = deadline.map_or(-1, |deadline| {
-            let delay = deadline.saturating_duration_since(Instant::now());
-            let millis = delay.as_nanos().div_ceil(1_000_000);
-            i32::try_from(millis).unwrap_or(i32::MAX)
-        });
-        #[cfg(unix)]
-        let local = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        #[cfg(target_os = "linux")]
-        let mut descriptors = [
-            local,
-            libc::pollfd {
-                fd: super::fs_native::backend_fd().unwrap_or(-1),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        #[cfg(target_os = "macos")]
-        let mut descriptors = [local];
-        #[cfg(windows)]
         let result = vm.allow_threads(move || super::fs_native::wait(fd, timeout));
-        #[cfg(unix)]
-        let result = vm.allow_threads(move || {
-            // SAFETY: the live host and libuv own the descriptors across this wait.
-            if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as libc::nfds_t, timeout) } < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
         return match result {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => vm.service_poll(),
             Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("filesystem completion poll: {error}"))),
         };
+    }
+    #[cfg(unix)]
+    {
+        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(3);
+        let watch = |fd: i32| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(fd) = super::fs_native::wait_handle(&hv) {
+            descriptors.push(watch(fd));
+            #[cfg(target_os = "linux")]
+            descriptors.push(watch(super::fs_native::backend_fd().unwrap_or(-1)));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(reactor) = h.reactor.borrow().as_ref().filter(|reactor| reactor.has_watches()) {
+            if reactor.has_ready() {
+                return Ok(());
+            }
+            descriptors.push(watch(reactor.fd()));
+        }
+        if !descriptors.is_empty() {
+            let result = vm.allow_threads(move || {
+                // SAFETY: the live host, its reactor and libuv own the descriptors across this wait.
+                if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as libc::nfds_t, timeout) } < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+            return match result {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => vm.service_poll(),
+                Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("event loop poll: {error}"))),
+            };
+        }
     }
     if vm.park(Some(park_key()), deadline) == Wait::Interrupted {
         vm.service_poll()?;
@@ -1502,6 +1640,7 @@ fn has_any_work(vm: &VmThread, hv: Value) -> bool {
     h.jobs_pending()
         || h.resumes.get() > 0
         || h.external_work.get() > 0
+        || reactor_watching(&hv)
         || next_deadline_of(&vm.rt, h).is_some()
 }
 
@@ -1592,6 +1731,10 @@ fn native_turns(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
             return Ok(());
         }
         run_due_timers(vm, hv)?;
+        if settled(&*vm) {
+            return Ok(());
+        }
+        run_io(vm, hv)?;
         if settled(&*vm) {
             return Ok(());
         }

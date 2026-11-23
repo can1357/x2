@@ -249,6 +249,14 @@ fn watches_files(vm: &mut VmThread, lp: Value) -> PyResult<bool> {
             watched -= 1;
         }
     }
+    // The host reactor's queue (ADR 0185): its referenced watches count through `is_idle`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(fd) = super::reactor::attached_fd(&host::host_value(vm)?) {
+        let fd = super::int_value(i64::from(fd));
+        if container::contains(&mut vm.rt, map, fd)? {
+            watched -= 1;
+        }
+    }
     Ok(watched > 0)
 }
 

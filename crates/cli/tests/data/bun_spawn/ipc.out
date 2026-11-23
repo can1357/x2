@@ -1,0 +1,17 @@
+json true
+send true
+child function true undefined undefined
+child disconnect false
+json exit 0 connected false disconnected true callback null
+json received [{"kind":"object","keys":["text","list","nested"]},"second","bye"]
+ERR_IPC_CHANNEL_CLOSED Subprocess.send() cannot be used after the process has exited.
+late callback ERR_IPC_CHANNEL_CLOSED
+advanced true
+send true
+child function true undefined undefined
+child disconnect false
+advanced exit 0 connected false disconnected true callback null
+advanced received [{"kind":"object","keys":["text","list","nested","date","map","big","buffer"],"date":0,"map":1,"big":"bigint","buffer":"buf"},"second","bye"]
+ERR_IPC_CHANNEL_CLOSED Subprocess.send() cannot be used after the process has exited.
+late callback ERR_IPC_CHANNEL_CLOSED
+ERR_IPC_CHANNEL_CLOSED Subprocess.send() can only be used if an IPC channel is open.

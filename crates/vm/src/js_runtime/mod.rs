@@ -46,6 +46,10 @@ mod properties;
 pub(crate) mod proxy;
 mod regexp;
 mod protos;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod reactor;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod spawn_native;
 mod trace_leaf;
 mod tsconfig;
 pub mod typed_array;
@@ -1253,6 +1257,18 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:modules" {
         return commonjs::natives(vm_of(rt));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if spec == "internal:spawn" {
+        return spawn_native::spawn_module(vm_of(rt));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if spec == "internal:runtime" {
+        return spawn_native::runtime_module(vm_of(rt));
+    }
+    // `bun` is always Bun's own module, never a package.
+    if spec == "bun" {
+        return library::load(vm_of(rt), "internal:bun/bun");
     }
     if spec.starts_with("node:") || spec.starts_with("bun:") || spec.starts_with("internal:") {
         return library::load(vm_of(rt), &spec);

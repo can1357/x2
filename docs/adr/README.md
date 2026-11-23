@@ -145,3 +145,4 @@ The oracle observations, measurements or other evidence supporting it.
 | 0182 | The JIT and Wasm use allocation-free machine instruction codecs from `isa` | [0182](0182-native-instruction-codecs.md) |
 | 0183 | Deliver native `node:fs` results through the JS host's event loop; use system dispatch on Darwin and bundled libuv on Linux | [0183](0183-filesystem-completion-on-the-js-host.md) |
 | 0184 | Let compiled code call natives through a declared typed signature (`NativeSig`) instead of `CALLG`; `bun:ffi` and an embedded TinyCC are the first users | [0184](0184-typed-native-calls.md) |
+| 0185 | Each JS host owns a reactor (kqueue/epoll) waking the loop for descriptor readiness and child exit (pidfd / `NOTE_EXIT`), run as macrotasks in the poll phase; `Bun.spawn`, `Bun.Terminal`, `FileSink` and IPC build on it | [0185](0185-descriptor-readiness-on-the-js-host.md) |
