@@ -1015,6 +1015,31 @@ inlines instead).
 Entry traces are measured like loop traces: the short-run rule (§10.5) retires those whose
 modelled runs do not pay for entering.
 
+### 10.8 Projected async-generator results
+
+The async driver can deliver a native generator's yielded item without creating an
+iterator-result object. The compiler emits a `YIELD JS_AWAIT_NEXT_ITEM A, B` followed
+by a one-word `JMP slow_unpack`. The ordinary job sends the full iterator result
+to `B` and executes that jump; a projected-item job sends the raw item to `B` and
+resumes after the jump. Completion and bailouts still use the ordinary unpacking
+path, and the consumer's resumption still occupies its normal FIFO job.
+
+For an exclusive `(await iterator.next()).value` temporary, the call protocol is
+`CALL_METHOD dst …`, one-word `JMP ordinary_await_read`, then internal
+`YIELD JS_AWAIT_CALL_ITEM A=dst, B=item` with its own one-word unpack jump. The
+ordinary jump must branch forward past the internal yield and unpack jump to a
+normal `YIELD JS_AWAIT A=dst`. It exists so a generic call or cache miss always
+awaits the real return value, never treating it as an async-generator receiver.
+
+Only a guarded native `next()` cache hit can skip the ordinary jump. The marker
+certifies that the call result has no other reader, including on exceptional
+paths. The VM checks the encoded sequence again, matches `A` to the call
+destination, and checks that the current frame is scheduler-owned. Adjacency and
+an idle host alone are insufficient: callbacks may run inside the same drain
+without owning the scheduler continuation. A marked call admitted by these
+checks becomes an internal direct request, so its child can use the same
+scheduler-owned primitive-yield path as a direct `for await` request.
+
 ## 11. The trace recorder (`jit::record`, ADR 0061)
 
 `record::TraceRecorder` is the engine's `TraceCompiler` and the recording dispatch state's

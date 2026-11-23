@@ -54,6 +54,8 @@ pub static JS_AGGREGATE_ERROR_TYPE: TypeKey = TypeKey::new("js.AggregateError");
 pub static JS_PROMISE_PROTO_KEY: StateKey = StateKey::new("js.Promise.prototype");
 /// The original `Promise.prototype.then`, to tell a patched `then` from the native one.
 static JS_PROMISE_THEN_KEY: StateKey = StateKey::new("js.Promise.prototype.then");
+/// Packed keys version and entry index of the installed native `then`.
+static JS_PROMISE_THEN_ENTRY: StateKey = StateKey::new("js.Promise.prototype.then.entry");
 /// The types whose exact instances' `__await__` is native: the promise itself.
 static PROMISE_TYPES: [&TypeKey; 1] = [&JS_PROMISE_TYPE];
 
@@ -631,6 +633,24 @@ fn fast_then(vm: &mut VmThread, value: Value) -> PyResult<bool> {
     Ok(dict::lookup(&mut vm.rt, proto, key)? == Some(original))
 }
 
+/// Checks the original `then` entry without hashing, calling accessors, or allocating.
+#[inline]
+pub(super) fn pristine_then(vm: &VmThread) -> bool {
+    let entry = vm.state(&JS_PROMISE_THEN_ENTRY);
+    if !entry.is_int() {
+        return false;
+    }
+    let entry = entry.as_int() as u64;
+    let Some(proto) = Gc::<Dict>::exact(vm.state(&JS_PROMISE_PROTO_KEY)) else {
+        return false;
+    };
+    if proto.keys_version.get() != (entry >> 32) as u32 {
+        return false;
+    }
+    // SAFETY: the recorded version is nonzero and still matches, so the entry is live.
+    unsafe { dict::value_at(proto, entry as u32) == vm.state(&JS_PROMISE_THEN_KEY) }
+}
+
 /// `Get(value, "then")`.
 fn lookup_then(vm: &mut VmThread, value: Value) -> PyResult<Value> {
     let key = name(&mut vm.rt, "then")?;
@@ -1038,10 +1058,21 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     properties::install_data(rt, storage, tag_key, tag, TAG)?;
     let then_key = name(rt, "then")?;
     let then = dict::lookup(rt, storage, then_key)?.unwrap_or(Value::UNDEFINED);
+    let entry = Gc::exact(then_key)
+        .and_then(|key| dict::str_entry_index(storage, key))
+        .and_then(|index| {
+            let version = dict::keys_version(rt, storage);
+            if version == 0 {
+                return None;
+            }
+            Value::int((i64::from(version) << 32) | i64::from(index))
+        })
+        .unwrap_or(Value::UNBOUND);
     put(rt, type_namespace(ty), "prototype", proto)?;
     put(rt, globals, "Promise", class)?;
     vm.set_state(&JS_PROMISE_PROTO_KEY, proto);
     vm.set_state(&JS_PROMISE_THEN_KEY, then);
+    vm.set_state(&JS_PROMISE_THEN_ENTRY, entry);
 
     let error = registered(&mut vm.rt, &JS_ERROR_TYPE)?;
     let aggregate = typeops::new_static_type(

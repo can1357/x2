@@ -145,7 +145,7 @@ use abi::{
     branch_barrier,
 };
 use compiler::CodeFlags;
-use compiler::opflags::YIELD_DELEGATED;
+use compiler::opflags::{YIELD_DELEGATED, YIELD_JS_AWAIT, YIELD_VALUE};
 use gc::{Heap, Tracer};
 use objects::container::{Consumed, GeneratorSink, SinkStep};
 use objects::list::{self, List};
@@ -1746,6 +1746,17 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
         // published generic handler.
         generic!(st, o);
     }
+    if o.c() == YIELD_JS_AWAIT as usize
+        && info.flags() & (INFO_JOB_RESUMER | INFO_JS_DIRECT_JOB) != 0
+        && crate::js_runtime::is_primitive(value)
+    {
+        generic!(st, o);
+        // SAFETY: the header identifies a scheduler-owned resumption and `st.pc` is
+        // the verified successor of the current YIELD.
+        if unsafe { resume_primitive_yield(st, vm, info, value, send_slot) } {
+            return Ctl::Next;
+        }
+    }
     if info.flags() & INFO_AITER_RESUMER != 0 && o.c() == YIELD_DELEGATED as usize {
         // The caller will itself suspend at the delegated YIELD, so its delegate
         // must now be real. Allocate with the child frame still published and live.
@@ -1870,6 +1881,44 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
         Some(latch) if matches!(ctl, Ctl::Next) => unsafe { count_consumer_loop(st, o, latch) },
         _ => ctl,
     }
+}
+
+/// Writes the result of an async generator's implicit await into the next value yield's
+/// input slot. No bytecode can run between the two yields; the ordinary value delivery
+/// still enqueues the consumer. The skipped job would have run next, with no JS caller
+/// left to queue other work first.
+unsafe fn resume_primitive_yield(
+    st: &mut St,
+    vm: &VmThread,
+    info: FrameInfo,
+    value: Value,
+    send_slot: usize,
+) -> bool {
+    // SAFETY: the caller supplies a verified successor PC; a WIDE prefix has a core word.
+    let first = unsafe { *st.pc };
+    let (op, a, c) = if first.op_byte() == Op::WIDE as u8 {
+        let wide = Wide::new(first, unsafe { *st.pc.add(1) });
+        (wide.core().op_byte(), wide.a(), wide.c())
+    } else {
+        (first.op_byte(), first.a(), first.c())
+    };
+    if op != Op::YIELD as u8
+        || a != send_slot
+        || c != YIELD_VALUE as usize
+        || vm.rt.th.pending_poll() != 0
+        || unsafe { crate::record::recording(st) }
+    {
+        return false;
+    }
+    // SAFETY: the persistent job driver's header includes this saved word.
+    let driver = (info.flags() & INFO_JOB_RESUMER != 0)
+        .then(|| unsafe { st.base.sub(JOB_DRIVER_SLOT).read() });
+    if !crate::js_runtime::asyncfn::can_elide_primitive_yield(vm, driver) {
+        return false;
+    }
+    // SAFETY: the verifier checked the original await's B as a destination register.
+    unsafe { st.w(send_slot, value) };
+    true
 }
 
 /// The D5 safepoint of an `ITER_NEXT_GEN` consumer's loop, after a yield delivered its item
@@ -2280,6 +2329,15 @@ fn reused_coroutine(vm: &mut VmThread) -> Raised {
 /// A finished generator or async generator reports `Returned(None)`; a finished coroutine
 /// raises `RuntimeError`.
 pub fn send(vm: &mut VmThread, object: AnyGen, value: Value) -> PyResult<Sent> {
+    send_with_flags(vm, object, value, frame::INFO_NATIVE_RESUMER)
+}
+
+/// Like [`send`], for a DIRECT async-generator request reached as a host job's tail.
+pub(crate) fn send_from_direct_job(vm: &mut VmThread, object: AnyGen, value: Value) -> PyResult<Sent> {
+    send_with_flags(vm, object, value, frame::INFO_NATIVE_RESUMER | INFO_JS_DIRECT_JOB)
+}
+
+fn send_with_flags(vm: &mut VmThread, object: AnyGen, value: Value, flags: u16) -> PyResult<Sent> {
     match object.state() {
         GenState::Running => Err(already_executing(vm, object)),
         GenState::Finished if object.kind() == GenKind::Coroutine => Err(reused_coroutine(vm)),
@@ -2292,7 +2350,7 @@ pub fn send(vm: &mut VmThread, object: AnyGen, value: Value) -> PyResult<Sent> {
             ))
         }
         GenState::Created | GenState::Suspended => {
-            let word = resume_native(vm, object, Resume::Send(value));
+            let word = resume_native_as(vm, object, Resume::Send(value), flags);
             outcome(vm, object, word)
         }
     }
@@ -2944,6 +3002,26 @@ pub const INFO_JS_ASYNC_RESUMER: u16 = 1 << 9;
 /// (`js_runtime::asyncfn::job_left`), and the frame of the next microtask that only resumes a
 /// frame takes its place in the same activation (`leave_job`).
 pub const INFO_JOB_RESUMER: u16 = 1 << 10;
+
+/// A native resumption of a DIRECT request during a scheduler-owned tail call, not a
+/// synchronous `.next()` or `for await` from JS that could enqueue work before returning.
+const INFO_JS_DIRECT_JOB: u16 = 1 << 11;
+
+/// Whether the current frame belongs to the scheduler, not an ordinary JS call
+/// or a user callback running inside a checkpoint.
+///
+/// # Safety
+/// `base` is the live frame of a running handler, with an initialized header.
+#[inline]
+pub(crate) unsafe fn is_scheduler_owned_async_frame(base: *mut Value) -> bool {
+    // SAFETY: the caller supplies the live frame. Test the current frame only.
+    let ret = unsafe { FrameRet::from_value(frame::header(base, RET_SLOT)) };
+    if ret.kind() != FrameKind::Gen {
+        return false;
+    }
+    let info = unsafe { FrameInfo::from_value(frame::header(base, INFO_SLOT)) };
+    info.flags() & (INFO_JOB_RESUMER | INFO_JS_DIRECT_JOB) != 0
+}
 
 /// The words a job driver's frame keeps below its header: the driver (a promise or an async
 /// generator wrapper) whose microtask resumed it.

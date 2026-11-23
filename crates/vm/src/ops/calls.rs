@@ -1729,6 +1729,53 @@ unsafe fn construct_cached(
     to_abi(construct(rt, class, args))
 }
 
+/// The marked YIELD for an exclusive await operand in a scheduler-owned async frame.
+#[inline]
+unsafe fn linear_async_next(st: &St, dst: usize) -> Option<*const Ins> {
+    // SAFETY: the CALL_METHOD_NATIVE handler fetched X; `pc` is the verified successor.
+    let jump = unsafe { *st.pc };
+    if jump.op_byte() != Op::JMP as u8 || jump.sd() <= 0 {
+        return None;
+    }
+    // SAFETY: the call handler's frame and execution copy are live.
+    let code = unsafe { running_code(st) };
+    let read_yield = |at: *const Ins| {
+        code.offset_of(at)?;
+        // SAFETY: `at` was checked against the execution copy.
+        let first = unsafe { *at };
+        if first.op_byte() == Op::WIDE as u8 {
+            let core = at.wrapping_add(1);
+            code.offset_of(core)?;
+            // SAFETY: the WIDE core word is inside the same execution copy.
+            let wide = abi::Wide::new(first, unsafe { *core });
+            (wide.core().op_byte() == Op::YIELD as u8).then_some((wide.a(), wide.c(), 2))
+        } else {
+            (first.op_byte() == Op::YIELD as u8).then_some((first.a(), first.c(), 1))
+        }
+    };
+    let marked = st.pc.wrapping_add(1);
+    let (a, c, width) = read_yield(marked)?;
+    if a != dst
+        || c != compiler::opflags::YIELD_JS_AWAIT_CALL_ITEM as usize
+        || jump.sd() <= width
+        // SAFETY: the handler runs in the live caller frame.
+        || !unsafe { generator::is_scheduler_owned_async_frame(st.base) }
+    {
+        return None;
+    }
+    let unpack = marked.wrapping_offset(width);
+    code.offset_of(unpack)?;
+    // SAFETY: the instruction word is in the execution copy.
+    if unsafe { *unpack }.op_byte() != Op::JMP as u8 {
+        return None;
+    }
+    // The ordinary path must jump past the internal YIELD and its unpack jump to await
+    // the real return value. It must never interpret a generic call result as a receiver.
+    let ordinary = marked.wrapping_offset(jump.sd());
+    let (a, c, _) = read_yield(ordinary)?;
+    (a == dst && c == compiler::opflags::YIELD_JS_AWAIT as usize).then_some(marked)
+}
+
 /// `CALL_METHOD_NATIVE`: a method descriptor (`list.append`, `str.join`, `dict.get`, …) called
 /// on a receiver whose exact type has the recorded version. Leaf operations can use the
 /// live window directly; other hits publish the frame before calling the cached body.
@@ -1836,7 +1883,15 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             // the call gives the request's promise once the frame leaves (ADR 0196).
             if aux & AUX_ASYNC_NEXT != 0 {
                 generic!(st, o);
+                // Only a compiler-marked, immediately awaited result can carry scheduling
+                // permission. Read the current frame's provenance, not host.draining:
+                // user callbacks can also run with the host draining its queue.
+                // SAFETY: the call's X word was fetched, leaving a verified successor.
+                let projected = (o.c() == 0)
+                    .then(|| unsafe { linear_async_next(st, o.a()) })
+                    .flatten();
                 // SAFETY: only the generic variant reaches this point; X fetched, window verified.
+                if let Some(ctl) = unsafe { js_runtime::method_next_call(st, o, projected) } {
                     quicken::plans::taken(Op::CALL_METHOD_NATIVE, "async_next");
                     return ctl;
                 }

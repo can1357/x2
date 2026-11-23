@@ -350,6 +350,20 @@ fn existing(vm: &VmThread) -> Option<Value> {
     native::get::<JsHost>(&value).is_some().then_some(value)
 }
 
+/// Whether a known scheduler-owned continuation can skip a primitive await job.
+/// Sample at the await itself, after any user code in the running frame.
+#[inline]
+pub(super) fn can_elide_await(vm: &VmThread) -> bool {
+    let hv = vm.state(&JS_HOST_KEY);
+    let Some(host) = native::get::<JsHost>(&hv) else {
+        return false;
+    };
+    host.draining.get()
+        && !host.exit_requested.get()
+        && !host.jobs_pending()
+        && promise::pristine_then(vm)
+}
+
 /// This thread's host, created on first use (registering the thread-exit checkpoint).
 ///
 /// # Errors

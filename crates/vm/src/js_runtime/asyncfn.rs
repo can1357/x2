@@ -222,16 +222,16 @@ fn start_async_function(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
 pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResult<()> {
     if is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
         let tail = async_generator_step(vm, driver, input)?;
-        return serve_tail(vm, tail);
+        return serve_tail(vm, tail, false);
     }
     let driven = promise::driven(&vm.rt, driver);
     if driven.is_unbound() {
         return Ok(());
     }
     let result = match AnyGen::downcast(driven).filter(|g| g.kind() != GenKind::AsyncGenerator) {
-        Some(object) => match resume_frame(vm, object, input, driver) {
+        Some(object) => match resume_frame(vm, object, input, driver, false) {
             Stop::Outcome(result) => result,
-            Stop::Awaiting(tail) => return serve_tail(vm, tail),
+            Stop::Awaiting(tail) => return serve_tail(vm, tail, false),
         },
         None => match input {
             StepInput::Send(value) => coro::send_iterator(vm, driven, value),
@@ -287,9 +287,16 @@ enum Stop {
 /// `await` (`YIELD … JS_AWAIT`), `driver` awaits the operand ([`promise::await_value`]);
 /// in a `for await` step (`YIELD … JS_AWAIT_NEXT`), it requests the next item
 /// ([`request_next`]). A failure to do either is thrown back in at once.
-fn resume_frame(vm: &mut VmThread, object: AnyGen, mut input: StepInput, driver: Value) -> Stop {
+fn resume_frame(
+    vm: &mut VmThread,
+    object: AnyGen,
+    mut input: StepInput,
+    driver: Value,
+    direct_job: bool,
+) -> Stop {
     loop {
         let result = match input {
+            StepInput::Send(value) if direct_job => generator::send_from_direct_job(vm, object, value),
             StepInput::Send(value) => generator::send(vm, object, value),
             StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
         };
@@ -384,9 +391,10 @@ fn can_project_request(vm: &VmThread) -> bool {
 }
 
 /// Serves `tail` and every tail call that leaves, until none is left.
-fn serve_tail(vm: &mut VmThread, mut tail: Tail) -> PyResult<()> {
+/// `from_job` is set only when the host has already finished running the JS job's frame.
+fn serve_tail(vm: &mut VmThread, mut tail: Tail, from_job: bool) -> PyResult<()> {
     while let Some(this) = tail {
-        tail = if idle(&vm.rt, this) { drain(vm, this)? } else { None };
+        tail = if idle(&vm.rt, this) { drain(vm, this, from_job)? } else { None };
     }
     Ok(())
 }
@@ -1263,8 +1271,8 @@ fn enqueue(rt: &mut Rt, this: Value, kind: i64, value: Value) -> PyResult<Value>
             let serve = descr::new_native_function(&mut vm.rt, &DEFERRED_DRAIN, this)?;
             host::queue_microtask(vm, serve)?;
         } else {
-            let tail = drain(vm, this)?;
-            serve_tail(vm, tail)?;
+            let tail = drain(vm, this, false)?;
+            serve_tail(vm, tail, false)?;
         }
     }
     Ok(target)
@@ -1284,7 +1292,7 @@ static DEFERRED_DRAIN: MethodDef =
 /// progress (a later request may have started serving meanwhile).
 fn deferred_drain(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let vm = vm_of(rt);
-    serve_tail(vm, Some(this))?;
+    serve_tail(vm, Some(this), false)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -1378,7 +1386,7 @@ fn pop_front(rt: &mut Rt, this: Value) -> PyResult<()> {
 /// Serves requests until one must wait (the frame suspends in an `await`, or a `return(v)`
 /// awaits its operand) or the queue is empty; returns the tail call the frame's suspension
 /// left.
-fn drain(vm: &mut VmThread, this: Value) -> PyResult<Tail> {
+fn drain(vm: &mut VmThread, this: Value, from_job: bool) -> PyResult<Tail> {
     while let Some((kind, value, target)) = front(&vm.rt, this) {
         let mut current = state(&vm.rt, this);
         if current == START && kind & OP_MASK != NEXT {
@@ -1429,7 +1437,7 @@ fn drain(vm: &mut VmThread, this: Value) -> PyResult<Tail> {
                     let reason = caught_reason(vm, raised)?;
                     let exception = super::wrap_thrown_value(&mut vm.rt, reason)?;
                     set_state(&vm.rt, this, EXEC);
-                    match resume(vm, this, StepInput::Throw(exception))? {
+                    match resume(vm, this, StepInput::Throw(exception), false)? {
                         Served::Completed => continue,
                         Served::Waiting(tail) => return Ok(tail),
                     }
@@ -1443,7 +1451,7 @@ fn drain(vm: &mut VmThread, this: Value) -> PyResult<Tail> {
             _ => StepInput::Throw(return_signal(&mut vm.rt, value)?),
         };
         set_state(&vm.rt, this, EXEC);
-        if let Served::Waiting(tail) = resume(vm, this, input)? {
+        if let Served::Waiting(tail) = resume(vm, this, input, from_job && kind & DIRECT != 0)? {
             return Ok(tail);
         }
     }
@@ -1454,8 +1462,8 @@ fn drain(vm: &mut VmThread, this: Value) -> PyResult<Tail> {
 /// `return(v)` on a completed generator did. Returns the tail call left.
 fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<Tail> {
     match state(&vm.rt, this) {
-        EXEC => match resume(vm, this, input)? {
-            Served::Completed => drain(vm, this),
+        EXEC => match resume(vm, this, input, false)? {
+            Served::Completed => drain(vm, this, false),
             Served::Waiting(tail) => Ok(tail),
         },
         AWAIT_RETURN => {
@@ -1475,7 +1483,7 @@ fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyR
                     reject_request(vm, target, kind, outcome)?;
                 }
             }
-            drain(vm, this)
+            drain(vm, this, false)
         }
         AWAIT_YIELD_RETURN => {
             let awaited = instance::field(&vm.rt, this, AWAITING);
@@ -1490,8 +1498,8 @@ fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyR
             };
             instance::set_field(&vm.rt, this, AWAITING, Value::UNBOUND);
             set_state(&vm.rt, this, EXEC);
-            match resume(vm, this, StepInput::Throw(outcome))? {
-                Served::Completed => drain(vm, this),
+            match resume(vm, this, StepInput::Throw(outcome), false)? {
+                Served::Completed => drain(vm, this, false),
                 Served::Waiting(tail) => Ok(tail),
             }
         }
@@ -1509,9 +1517,9 @@ enum Served {
 }
 
 /// Resumes the raw generator for the oldest request.
-fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<Served> {
+fn resume(vm: &mut VmThread, this: Value, input: StepInput, direct_job: bool) -> PyResult<Served> {
     let object = AnyGen::downcast(instance::field(&vm.rt, this, AG)).expect("raw async generator");
-    let result = match resume_frame(vm, object, input, this) {
+    let result = match resume_frame(vm, object, input, this, direct_job) {
         Stop::Outcome(result) => result,
         Stop::Awaiting(tail) => return Ok(Served::Waiting(tail)),
     };
@@ -1800,7 +1808,7 @@ pub(crate) fn finish_next_in_driver(
 ) -> PyResult<Value> {
     let target = front(&vm.rt, this).map_or(Value::UNDEFINED, |(_, _, target)| target);
     let result = sent_of(vm, end);
-    finish_resumed(vm, this, object, result)?;
+    finish_resumed(vm, this, object, result, false)?;
     Ok(target)
 }
 
@@ -1823,17 +1831,18 @@ fn finish_resumed(
     this: Value,
     object: AnyGen,
     result: PyResult<Sent>,
+    from_job: bool,
 ) -> PyResult<()> {
     let served = match after_resumption(vm, object, result, this) {
         Ok(Stop::Awaiting(tail)) => Served::Waiting(tail),
         Ok(Stop::Outcome(result)) => settle_resumed(vm, this, object, result)?,
-        Err(exception) => resume(vm, this, StepInput::Throw(exception))?,
+        Err(exception) => resume(vm, this, StepInput::Throw(exception), false)?,
     };
     let tail = match served {
-        Served::Completed => drain(vm, this)?,
+        Served::Completed => drain(vm, this, from_job)?,
         Served::Waiting(tail) => tail,
     };
-    serve_tail(vm, tail)
+    serve_tail(vm, tail, from_job)
 }
 
 /// What remains of a resumption of the coroutine `object` of the driver promise `driver` that
@@ -1845,7 +1854,7 @@ fn finish_stepped(
     result: PyResult<Sent>,
 ) -> PyResult<()> {
     match after_resumption(vm, object, result, driver) {
-        Ok(Stop::Awaiting(tail)) => serve_tail(vm, tail),
+        Ok(Stop::Awaiting(tail)) => serve_tail(vm, tail, true),
         Ok(Stop::Outcome(result)) => settle_step(vm, driver, result),
         Err(exception) => step(vm, driver, StepInput::Throw(exception)),
     }
@@ -1921,6 +1930,21 @@ pub(super) fn resume_boxed_item(vm: &mut VmThread, driver: Value, item: Value) -
     })
 }
 
+/// The host is idle, and the persistent job's request (when given) has no exposed promise.
+#[inline]
+pub(crate) fn can_elide_primitive_yield(vm: &VmThread, job_driver: Option<Value>) -> bool {
+    if let Some(driver) = job_driver {
+        if !is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
+            return false;
+        }
+        let kind = instance::field(&vm.rt, driver, FRONT_KIND);
+        if !kind.is_int() || kind.as_int() & DIRECT == 0 {
+            return false;
+        }
+    }
+    !vm.tracing_active() && host::can_elide_await(vm)
+}
+
 /// Finishes the microtask whose frame, the raw object `object` of `driver`, left the
 /// persistent job driver as `end` (the exception pending for [`StepEnd::Raised`]), as
 /// [`step`] does; then, given the `room` (value-stack slots above the frame's base) to go on
@@ -1938,7 +1962,7 @@ pub(crate) fn job_left(
 ) -> PyResult<Option<JobResumption>> {
     let result = sent_of(vm, end);
     if is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
-        finish_resumed(vm, driver, object, result)?;
+        finish_resumed(vm, driver, object, result, true)?;
     } else {
         finish_stepped(vm, driver, object, result)?;
     }
