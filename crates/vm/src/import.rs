@@ -1108,11 +1108,7 @@ fn native_in_place(
 
 /// True when `loader` is the native `BuiltinImporter` and its `name` is still the native
 /// method, which a path may then run directly.
-fn native_builtin_importer(
-    vm: &mut VmThread,
-    loader: Value,
-    name: &'static str,
-) -> PyResult<bool> {
+fn native_builtin_importer(vm: &mut VmThread, loader: Value, name: &'static str) -> PyResult<bool> {
     let Some(ty) = vm.registered_type(&BUILTIN_IMPORTER_TYPE) else {
         return Ok(false);
     };
@@ -3633,8 +3629,7 @@ fn native_registry(vm: &mut VmThread, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
     let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
     let key = intern::intern_static(&mut vm.rt, "_modules")?;
     // The class is mutable: whatever replaced the registry is replaced in turn.
-    if let Some(registry) = dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<Dict>::exact)
-    {
+    if let Some(registry) = dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<Dict>::exact) {
         return Ok(registry);
     }
     let registry = dict::new(&mut vm.rt)?;
