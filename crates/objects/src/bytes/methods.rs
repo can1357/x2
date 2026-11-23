@@ -975,6 +975,28 @@ pub(super) fn translate(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> 
             deleted[usize::from(b)] = true;
         }
     }
+    if delete.is_some() && Gc::<ByteArray>::downcast(this).is_some() {
+        let out = rt.alloc::<ByteArray>(rt.ty(BuiltinType::ByteArray), size_of::<ByteArray>())?;
+        let input = view.data();
+        reserve(rt, out, input.len())?;
+        let data = out.data.get();
+        let mut len = 0;
+        for &b in input {
+            let i = usize::from(b);
+            if !deleted[i] {
+                // SAFETY: each input byte writes at most one byte into fresh storage.
+                unsafe { data.add(len).write(map[i]) };
+                len += 1;
+            }
+        }
+        if len == 0 {
+            out.discard(rt);
+        } else {
+            out.set_len(len);
+        }
+        core::hint::black_box(this);
+        return Ok(out.value(rt));
+    }
     let len = if delete.is_some() {
         view.data()
             .iter()

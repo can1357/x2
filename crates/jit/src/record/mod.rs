@@ -739,6 +739,8 @@ pub struct Recorder {
     nested: u32,
     /// Where a `BUILD_SLICE` being recorded goes on (after its fused subscript, or its next).
     slice_next: u32,
+    /// The add, store and successor PCs of a dict increment emitted at its GET_ITEM.
+    dict_increment: Option<(u32, u32, u32)>,
     /// The instructions recorded as `CALLG` steps (opcode, and the callee for calls), kept
     /// for `--jit-dump=trace` only.
     callg_ops: Option<Vec<String>>,
@@ -954,6 +956,7 @@ impl Recorder {
             resumed: Vec::new(),
             nested: 0,
             slice_next: 0,
+            dict_increment: None,
             callg_ops: describe.then(Vec::new),
             callee: None,
             last: None,
@@ -3096,6 +3099,22 @@ impl Recorder {
                 return Step::Stop(End::Abort(abort));
             }
         }
+        if let Some((add, store, _)) = self.dict_increment {
+            // Do not close or link a trace between the bytecodes of the fused operation.
+            let pc = st.pc.wrapping_sub(1);
+            if st.base == self.cur_base
+                && !is_anchor(st.ins.op_byte())
+                && let Some(offset) = self.code.offset_of(pc)
+                && (offset == add || offset == store)
+                && let Some(insn) = decode(self.code, offset)
+            {
+                self.insn = Some(insn);
+                self.last = Some(offset);
+                self.count += 1;
+                return Step::Record;
+            }
+            return Step::Stop(End::Abort(Abort("dict increment path changed")));
+        }
         // SAFETY: caller contract; only plain fields are read.
         let vm = unsafe { VmThread::from_thread_ref(st.th) };
         if vm.driver_native_sp() != self.native_sp {
@@ -4035,6 +4054,21 @@ impl Recorder {
         let Some(insn) = self.insn else {
             return Step::Skip;
         };
+        if let Some((add, store, end)) = self.dict_increment {
+            self.insn = None;
+            let next = match insn.pc {
+                pc if pc == store => end,
+                pc if pc == add => store,
+                _ => add,
+            };
+            if ctl != Ctl::Next || st.base != self.cur_base || st.pc != self.code.at(next) {
+                return Step::Stop(End::Abort(Abort("dict increment path changed")));
+            }
+            if insn.pc == store {
+                self.dict_increment = None;
+            }
+            return Step::Record;
+        }
         if ctl == Ctl::Next
             && self.consumer.as_ref().is_some_and(consume::Consumer::is_join)
             && self.frames.last().is_some_and(|frame| st.base != frame.caller_base)

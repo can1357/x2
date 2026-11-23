@@ -487,6 +487,9 @@ pub const RANGE_ITER: CallId = CallId(94);
 pub const CONSUMER_BUILD: CallId = CallId(95);
 /// A native definition's non-reentrant implementation, or `MISSING` before any effect.
 pub const TRACE_NATIVE: CallId = CallId(96);
+/// `UNBOUND` is never valid keyword names (a tuple or `None`). Reuse that argument to
+/// select the typed dict increment callback rather than an ordinary native trace body.
+pub const TRACE_NATIVE_DICT_INCREMENT: Value = Value::UNBOUND;
 /// Equality of two exact byte sequences, or `MISSING` for other operands.
 pub const BYTES_EQ: CallId = CallId(97);
 /// Exact byte sequence addition (in-place when flagged), or `MISSING` before an effect.
@@ -2323,6 +2326,15 @@ unsafe extern "C" fn trace_native(
     if tool_active(rt) {
         // As in `trace_foreign`: the call's events need the interpreter.
         return Value::MISSING.to_bits();
+    }
+    if names == TRACE_NATIVE_DICT_INCREMENT {
+        let result = match descr::native_entry(callee) {
+            Some(NativeEntry::Unbound { def, owner }) if rt.type_of(a0) == owner => {
+                def.dict_increment.and_then(|increment| (increment.run)(rt, a0, a1))
+            }
+            _ => None,
+        };
+        return result.map_or(Value::MISSING.to_bits(), to_abi);
     }
     let args = [a0, a1, a2];
     let count = args

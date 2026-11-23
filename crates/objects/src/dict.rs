@@ -2115,6 +2115,34 @@ fn setdefault_at(
     Ok(default)
 }
 
+/// Adds one to an immediate int value, starting from zero when absent. Refuses watched
+/// tables, non-immediate operands, overflow and any comparison that may call Python.
+pub fn increment_int_from_zero(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+) -> Option<PyResult<Value>> {
+    if !key.is_int() || dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
+        return None;
+    }
+    let hash = fast_key_hash(rt, key)?;
+    Some(match locate_fast(rt, dict, key, hash)? {
+        Location::Found { entry, .. } => {
+            let old = entry_value(dict, entry);
+            if !old.is_int() {
+                return None;
+            }
+            let new = Value::int(old.as_int() + 1)?;
+            set_entry_value(rt, dict, entry, new);
+            Ok(new)
+        }
+        vacant => {
+            let one = Value::int(1).expect("one fits");
+            insert_absent(rt, dict, key, one, hash, vacant).map(|()| one)
+        }
+    })
+}
+
 /// Replaces a known-safe existing key without running a comparison or watcher in Python.
 pub fn replace_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
     if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {

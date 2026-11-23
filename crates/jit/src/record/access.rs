@@ -1964,6 +1964,9 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         return generic::callg(rec, insn);
     };
+    if increment_item(rec, insn, dict, key, constant, found)? {
+        return Ok(());
+    }
     if found.is_none() {
         if missing_hook(rec, insn, dict, key, constant)? {
             return Ok(());
@@ -1989,6 +1992,82 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.guard(IrOp::NE, value, missing)?;
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// Fuse `GET_ITEM; IADDVK 1; SET_ITEM` when the dict's native hook supplies the whole
+/// operation. All guard failures resume before the subscription, with the dict unchanged.
+fn increment_item(
+    rec: &mut Recorder,
+    get: &Insn,
+    dict: Gc<Dict>,
+    key: Value,
+    constant: bool,
+    found: Option<Value>,
+) -> RecResult<bool> {
+    if !key.is_int()
+        || !rec.frames.is_empty()
+        || rec.elided.is_some()
+        || rec.snap_override.is_some()
+        || rec.uprec
+        || dict::watchers(dict) != 0
+        || found.is_some_and(|v| !v.is_int() || Value::int(v.as_int() + 1).is_none())
+    {
+        return Ok(false);
+    }
+    let Some(add) = super::decode(rec.code, get.next) else {
+        return Ok(false);
+    };
+    if add.op != Op::IADDVK
+        || add.b != get.a
+        || rec.code.consts().get(add.c).copied() != Value::int(1)
+    {
+        return Ok(false);
+    }
+    let Some(store) = super::decode(rec.code, add.next) else {
+        return Ok(false);
+    };
+    let store_op = if constant { Op::SET_ITEM_K } else { Op::SET_ITEM };
+    if store.op != store_op || store.a != add.a || store.b != get.b || store.c != get.c {
+        return Ok(false);
+    }
+    let aliases_operand = |slot| slot == get.b || (!constant && slot == get.c);
+    if aliases_operand(get.a)
+        || aliases_operand(add.a)
+        || (add.a != get.a
+            && rec.live.index_of(store.next).is_none_or(|row| {
+                rec.live.contains(row, get.a as u32)
+            }))
+    {
+        return Ok(false);
+    }
+    let rt = runtime(rec);
+    let object = rec.value(get.b);
+    let Some(hook) = dict.ty().slot(Slot::Missing) else {
+        return Ok(false);
+    };
+    let Some(objects::descr::NativeEntry::Unbound { def, owner }) =
+        objects::descr::native_entry(hook)
+    else {
+        return Ok(false);
+    };
+    if dict.ty() != owner
+        || !def.dict_increment.is_some_and(|inc| (inc.accepts)(rt, object))
+        || dict_slot(rt, object, Slot::SetItem) != Some(dict)
+        || !calls::may_trace_native(rec, hook)
+    {
+        return Ok(false);
+    }
+    let receiver = guard_dict(rec, get.b, dict)?;
+    let key = key_operand(rec, get, key, constant)?;
+    let hook = rec.kobj(hook)?;
+    let mode = kval(rec, helpers::TRACE_NATIVE_DICT_INCREMENT)?;
+    let missing = kval(rec, Value::MISSING)?;
+    let value = helpers::call(rec, helpers::TRACE_NATIVE, &[hook, mode, receiver, key, missing])?;
+    rec.guard(IrOp::NE, value, missing)?;
+    let value = rec.emit(IrOp::UNBOX, IrType::INT.guarded(), value.0, 0)?;
+    rec.set(add.a, value);
+    rec.dict_increment = Some((add.pc, store.pc, store.next));
+    Ok(true)
 }
 
 /// `R[B][key]` of a dict subclass instance (`dict`, its storage) without the key, decided

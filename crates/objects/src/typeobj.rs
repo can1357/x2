@@ -541,6 +541,16 @@ pub type ForeignFn = fn(&mut Rt, &'static MethodDef, Value, &[Value], Value) -> 
 /// before any observable effect if the arguments require the interpreter.
 pub type TraceFn = fn(&mut Rt, Value, &[Value], Value) -> Option<PyResult<Value>>;
 
+/// Fused dict subscription, integer `+= 1` and assignment, selected from `__missing__`.
+#[derive(Clone, Copy, Debug)]
+pub struct DictIncrement {
+    /// Whether this receiver has the builtin zero default and inherited dict slots.
+    pub accepts: fn(&Rt, Value) -> bool,
+    /// Returns the new immediate int; `None` means fallback with no effect.
+    /// Like a trace body, it must not run Python or inspect the calling frame.
+    pub run: fn(&mut Rt, Value, Value) -> Option<PyResult<Value>>,
+}
+
 /// Whether a [`TraceFn`] would take this receiver, these arguments and keyword names now.
 ///
 /// It only reads. A recorder asks it once, so that a call its trace body would decline at
@@ -607,6 +617,8 @@ pub struct MethodDef {
     pub intrinsic: Option<Intrinsic>,
     /// A non-reentrant implementation for calls from compiled traces.
     pub trace: Option<TraceFn>,
+    /// A typed fast path for the dict increment idiom, not for direct native calls.
+    pub dict_increment: Option<DictIncrement>,
     /// The probe of [`MethodDef::trace`] ([`ProbeFn`]); without one the body is always tried.
     pub probe: Option<ProbeFn>,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
@@ -650,6 +662,7 @@ impl MethodDef {
             method_descriptor: false,
             member: false,
             intrinsic: None,
+            dict_increment: None,
             trace: None,
             probe: None,
             data: 0,
@@ -720,6 +733,12 @@ impl MethodDef {
     /// Supplies the implementation to use when calling this native from a trace.
     pub const fn with_trace(mut self, trace: TraceFn) -> Self {
         self.trace = Some(trace);
+        self
+    }
+
+    /// Offers a fused increment for `__missing__` with a builtin zero default.
+    pub const fn with_dict_increment(mut self, increment: DictIncrement) -> Self {
+        self.dict_increment = Some(increment);
         self
     }
 

@@ -97,8 +97,22 @@ fn trace_missing(
     if dict::watchers(storage) != 0 {
         return None;
     }
+    if class == rt.ty(BuiltinType::Int) {
+        return dict::setdefault_fast(rt, storage, key, Value::int(0).expect("zero fits"));
+    }
     dict::lookup_fast(rt, storage, key)?;
     Some(construct(rt, class, &[]).and_then(|value| dict::setdefault(rt, storage, key, value)))
+}
+
+fn accepts_increment(rt: &Rt, this: Value) -> bool {
+    Gc::<Type>::downcast(factory_value(rt, this)) == Some(rt.ty(BuiltinType::Int))
+}
+
+fn trace_increment(rt: &mut Rt, this: Value, key: Value) -> Option<PyResult<Value>> {
+    if !accepts_increment(rt, this) {
+        return None;
+    }
+    dict::increment_int_from_zero(rt, Gc::<dict::Dict>::downcast(this)?, key)
 }
 /// The factory's direct constructor when it is a class the interpreter's `CALL_BUILTIN_TYPE`
 /// step constructs without the generic call protocol (`typeops::direct_construct`).
@@ -182,7 +196,12 @@ fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
 static METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(init)),
     MethodDef::getset("default_factory", factory, set_factory),
-    MethodDef::method("__missing__", NativeFn::OneArg(missing)).with_trace(trace_missing),
+    MethodDef::method("__missing__", NativeFn::OneArg(missing))
+        .with_trace(trace_missing)
+        .with_dict_increment(objects::typeobj::DictIncrement {
+            accepts: accepts_increment,
+            run: trace_increment,
+        }),
     MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
     MethodDef::method("copy", NativeFn::NoArgs(copy)),
     MethodDef::method("__copy__", NativeFn::NoArgs(copy)),

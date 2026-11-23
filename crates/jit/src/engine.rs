@@ -3518,7 +3518,8 @@ impl Engine {
             // exit resumes) divides in every later recording.
             crate::record::refuse_divisor(resume.addr());
         }
-        if hot && self.nest_left(&trace, snapshot) {
+        // SAFETY: restore published this exit's live frame and its slots above.
+        if hot && unsafe { self.nest_left(&trace, snapshot, vm, state.base(), recordable) } {
             // A guard inside an unrolled loop of a flattened nest turned hot: the nest is
             // not one straight path, and side traces would multiply it. Its loops get their
             // own traces instead (ADR 0161).
@@ -4054,13 +4055,57 @@ impl Engine {
     /// frame below it. Its trip count or a branch in its body varies, and side traces there
     /// would each repeat the rest of the unrolled nest. A guard of the root loop's own body
     /// grows a side trace like any trace's.
-    fn nest_left(&self, trace: &Trace, snapshot: &crate::trace::ExitSnapshot) -> bool {
+    ///
+    /// # Safety
+    /// For an exit with no inlined frames, `base` is the live restored trace frame.
+    unsafe fn nest_left(
+        &self,
+        trace: &Trace,
+        snapshot: &crate::trace::ExitSnapshot,
+        vm: &VmThread,
+        base: *mut Value,
+        recordable: bool,
+    ) -> bool {
         if trace.kind != AnchorKind::Loop || trace.parent.is_some() {
             return false;
         }
         let state = self.state.borrow();
         if !state.nests.contains(&trace.code.at(trace.anchor).addr()) {
             return false;
+        }
+        // Dict layouts change as tables grow, independent of the inner loop's trip count.
+        // Keep the unrolled sites separate and let the normal, bounded side-trace policy
+        // handle a changed layout rather than combining all sites in a standalone loop.
+        if recordable && !self.options.knobs.noside {
+            if snapshot.dict_get_miss {
+                return false;
+            }
+            if snapshot.frames.is_empty() && snapshot.generators.is_empty() {
+                let dict_item = || {
+                    let words = trace.code.canon();
+                    let pc = snapshot.pc as usize;
+                    let first = *words.get(pc)?;
+                    let (core, receiver) = if first.op() == Some(Op::WIDE) {
+                        let core = *words.get(pc + 1)?;
+                        (core, abi::Wide::new(first, core).b())
+                    } else {
+                        (first, first.b())
+                    };
+                    let slot = match core.op()? {
+                        Op::GET_ITEM | Op::GET_ITEM_K => objects::Slot::GetItem,
+                        Op::SET_ITEM | Op::SET_ITEM_K => objects::Slot::SetItem,
+                        _ => return None,
+                    };
+                    // SAFETY: the verified instruction's receiver is live in the restored
+                    // frame at its resume pc.
+                    let value = unsafe { base.add(receiver).read() };
+                    Gc::<objects::dict::Dict>::exact(value)
+                        .or_else(|| objects::dict::base_slot(&vm.rt, value, slot))
+                };
+                if dict_item().is_some() {
+                    return false;
+                }
+            }
         }
         // True when word `pc` of `code` is inside a loop that handed its trip on (the
         // root's own loop apart).
