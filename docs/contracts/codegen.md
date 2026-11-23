@@ -2309,7 +2309,7 @@ impl fmt::Display for VerifyError;  // "<qualname> pc <pc>: <rule>: <detail>"
 Also owns one line in `driver::compile`: under `cfg(debug_assertions)`, `verify` the module
 unit and panic with the error (a compiler bug); the `ts` compilers (`ts::verified`) verify
 under the same condition, returning a `CompileError`. The runtime calls `verify` on code loaded
-from disk, on a fresh unit before the code cache writes it (ADR 0186), and, in debug builds, on
+from disk, on a fresh unit before the code cache writes it (ADR 0195), and, in debug builds, on
 every code object.
 
 Rules (each failure names its rule id):

@@ -1282,7 +1282,7 @@ is followed by its `ascii()` form. Caret columns use 3.15's display width (`_wle
 fullwidth 2, combining and format characters 0, ANSI escapes 0); a `SyntaxError` caret line is
 spaces (tabs are no longer kept).
 
-Code cache (ADR 0033, 0186): `source::compile_module(vm, path, filename, &Options) ->
+Code cache (ADR 0033, 0195): `source::compile_module(vm, path, filename, &Options) ->
 PyResult<Gc<Code>>` compiles every module the importer loads from a source file through
 `compiler::cache::{encode, decode, Blob, magic}` blobs (loaded with `vm.load_blob`) stored in `.pyc` files named as `importlib.util.cache_from_source` names them (`__pycache__/<stem>.x2-315.pyc`, ADR 0033),
 under `sys.pycache_prefix`, or in the per-user cache (`$XDG_CACHE_HOME/x2/code`,
