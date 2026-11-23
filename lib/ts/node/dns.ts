@@ -11,6 +11,7 @@
 import * as native from "internal:net";
 import { callSoon, nextTick } from "internal:loop";
 import { invalidArgType, invalidArgValue } from "internal:errors";
+import { isIP } from "internal:ip";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -73,18 +74,6 @@ export function getDefaultResultOrder(): string {
 export function setDefaultResultOrder(order: string): void {
 	if (order !== "verbatim" && order !== "ipv4first" && order !== "ipv6first") throw invalidArgValue("dnsOrder", order);
 	defaultResultOrder = order;
-}
-
-function isIPv4(text: string): boolean {
-	const parts = text.split(".");
-	return parts.length === 4 && parts.every(part => /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(part));
-}
-
-/** 4, 6 or 0 for a hostname that is (not) a literal IP address. */
-function literalFamily(text: string): number {
-	if (isIPv4(text)) return 4;
-	if (text.includes(":") && /^[0-9a-fA-F:.]+(%.+)?$/.test(text)) return 6;
-	return 0;
 }
 
 function dnsException(code: string, syscall: string, hostname: string): Dynamic {
@@ -175,7 +164,7 @@ export function lookup(hostname: string, options: Dynamic, callback?: Dynamic): 
 		else nextTick(callback, null, null, parsed.family === 6 ? 6 : 4);
 		return {};
 	}
-	const literal = literalFamily(hostname);
+	const literal = isIP(hostname);
 	if (literal !== 0) {
 		if (parsed.all) nextTick(callback, null, [{ address: hostname, family: literal }]);
 		else nextTick(callback, null, hostname, literal);

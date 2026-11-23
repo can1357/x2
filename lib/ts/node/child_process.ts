@@ -39,6 +39,8 @@ type StdioEntry = string | number | null | undefined | { fd?: number };
 
 const MAX_BUFFER = 1024 * 1024;
 const CHUNK = 65536;
+/** How often `spawnSync` checks a pipeless child for exit while a timeout runs. */
+const EXIT_POLL_MS = 5;
 
 const signals: { [name: string]: number } = osConstants.signals;
 /** Signal number → canonical name (the first name of a number, as libuv's `signo_string`). */
@@ -792,7 +794,23 @@ function runSync(spec: NormalizedSpawn): SpawnSyncResult {
 			}
 		}
 	}
-	const [status, signal] = exitStatus(posix.waitpid(pid, 0)[1]);
+	// The pipes may close (or never exist, with `"ignore"`/`"inherit"`) while the child runs on:
+	// the deadline still applies until it exits.
+	let waitStatus: number | null = null;
+	while (failure === null && deadline !== null) {
+		const [reaped, statusValue] = posix.waitpid(pid, posix.WNOHANG);
+		if (reaped !== 0) {
+			waitStatus = statusValue;
+			break;
+		}
+		const left = deadline - Date.now();
+		if (left <= 0) {
+			stop(errno.ETIMEDOUT);
+			break;
+		}
+		select.select([], [], [], Math.min(left, EXIT_POLL_MS) / 1000);
+	}
+	const [status, signal] = exitStatus(waitStatus ?? posix.waitpid(pid, 0)[1]);
 	const output: (Buffer | string | null)[] = plumbing.parent.map((fd, i) => {
 		if (fd === null || fd === undefined || i === 0) return null;
 		const bytes = Buffer.concat(chunks[i]);

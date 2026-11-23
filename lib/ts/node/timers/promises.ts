@@ -98,6 +98,8 @@ export async function* setInterval<T = void>(delay?: number, value?: T, options:
 	}, delay);
 	if (!ref) timer.unref();
 	const onAbort = () => {
+		// An iterator abandoned at a `yield` never reaches `finally`; stop ticking now.
+		nativeClearTimeout(timer);
 		aborted = true;
 		const w = wake;
 		wake = null;

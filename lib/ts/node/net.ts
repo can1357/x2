@@ -25,9 +25,10 @@ import * as errnoCodes from "py:errno";
 import { callSoon, nextTick } from "internal:loop";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { Duplex } from "node:stream";
+import { Duplex, addAbortSignal } from "node:stream";
 import { lookup as dnsLookup } from "node:dns";
 import { codedError, invalidArgType, invalidArgValue, uvErrmapGet } from "internal:errors";
+import { isIP, isIPv4, isIPv6 } from "internal:ip";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -76,74 +77,6 @@ export function setDefaultAutoSelectFamilyAttemptTimeout(value: number): void {
 // ---------------------------------------------------------------------------------------
 // Addresses.
 // ---------------------------------------------------------------------------------------
-
-function isIPv4Text(input: string): boolean {
-	const parts = input.split(".");
-	if (parts.length !== 4) return false;
-	for (const part of parts) {
-		if (part.length === 0 || part.length > 3) return false;
-		for (let i = 0; i < part.length; i++) {
-			const c = part.charCodeAt(i);
-			if (c < 48 || c > 57) return false;
-		}
-		if (part.length > 1 && part[0] === "0") return false;
-		if (Number(part) > 255) return false;
-	}
-	return true;
-}
-
-function isIPv6Text(input: string): boolean {
-	let text = input;
-	const zone = text.indexOf("%");
-	if (zone !== -1) {
-		if (zone === text.length - 1) return false;
-		text = text.slice(0, zone);
-	}
-	if (text.length < 2) return false;
-	let groups = text.split(":");
-	let words = 0;
-	const last = groups[groups.length - 1];
-	if (last.includes(".")) {
-		if (!isIPv4Text(last)) return false;
-		groups = groups.slice(0, -1);
-		groups.push("0", "0");
-	}
-	const doubleColon = text.indexOf("::");
-	if (doubleColon !== -1 && text.indexOf("::", doubleColon + 1) !== -1) return false;
-	for (let i = 0; i < groups.length; i++) {
-		const group = groups[i];
-		if (group.length === 0) {
-			if (doubleColon === -1) return false;
-			continue;
-		}
-		if (group.length > 4) return false;
-		for (let j = 0; j < group.length; j++) {
-			const c = group.charCodeAt(j) | 0x20;
-			if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
-		}
-		words++;
-	}
-	if (doubleColon === -1) return words === 8 && groups.length === 8;
-	if (text.startsWith(":") && !text.startsWith("::")) return false;
-	if (text.endsWith(":") && !text.endsWith("::")) return false;
-	return words < 8;
-}
-
-export function isIPv4(input: unknown): boolean {
-	return isIPv4Text(String(input));
-}
-
-export function isIPv6(input: unknown): boolean {
-	return isIPv6Text(String(input));
-}
-
-/** 4, 6 or 0 (not an IP address). */
-export function isIP(input: unknown): number {
-	const text = String(input);
-	if (isIPv4Text(text)) return 4;
-	if (isIPv6Text(text)) return 6;
-	return 0;
-}
 
 function isPipeName(s: unknown): boolean {
 	return typeof s === "string" && toNumber(s) === false;
@@ -309,6 +242,10 @@ export class Socket extends Duplex {
 		options.emitClose = false;
 		options.autoDestroy = true;
 		options.decodeStrings = false;
+		// The socket, not `Duplex`, owns the abort listener: an already-aborted signal destroys the
+		// stream at once, which must wait until the socket's own fields exist.
+		const signal = options.signal;
+		delete options.signal;
 		super(options);
 		if (options.noDelay) this[kSetNoDelay] = true;
 		if (options.keepAlive) {
@@ -323,12 +260,7 @@ export class Socket extends Duplex {
 				else if (!options.manualStart) this.read(0);
 			}
 		}
-		if (options.signal) {
-			const signal = options.signal;
-			const onAbort = () => this.destroy(Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" }));
-			if (signal.aborted) nextTick(onAbort);
-			else signal.addEventListener("abort", onAbort, { once: true });
-		}
+		if (signal) addAbortSignal(signal, this);
 	}
 
 	// --- the descriptor and its watch ---------------------------------------------------
@@ -519,7 +451,7 @@ export class Socket extends Duplex {
 	}
 
 	_final(cb: Callback): void {
-		if (this.pending) {
+		if (this.connecting) {
 			this.once("connect", () => this._final(cb));
 			return;
 		}
@@ -544,7 +476,10 @@ export class Socket extends Duplex {
 		}
 		this.#clearConnectTimer();
 		this.connecting = false;
+		const pending = this.#pending;
 		this.#pending = null;
+		// Settle the partially sent write so the writable state releases its queue.
+		if (pending !== null) pending.cb(errSocketClosed());
 		if (this.#closeHandle()) {
 			const isException = !!exception;
 			cb(exception);
@@ -582,7 +517,6 @@ export class Socket extends Duplex {
 		}
 		if (cb !== null) this.once("connect", cb);
 		if (this.#fd >= 0 || this.connecting) throw codedError("ERR_SOCKET_CONNECTION_IN_PROGRESS", "Socket connection already in progress");
-		if (options.timeout) this.setTimeout(options.timeout);
 		if (options.noDelay) this[kSetNoDelay] = true;
 		if (options.keepAlive) {
 			this[kSetKeepAlive] = true;
@@ -1109,7 +1043,7 @@ export function connect(...args: Dynamic[]): Socket {
 	return socket.connect(normalized);
 }
 
-export { connect as createConnection, Socket as Stream };
+export { connect as createConnection, isIP, isIPv4, isIPv6, Socket as Stream };
 
 export default {
 	Server,

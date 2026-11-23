@@ -220,7 +220,7 @@ function willEmitClose(stream: Dynamic): boolean | null {
 }
 
 export function isErrored(stream: Dynamic): boolean {
-	return !!(stream && (stream.readableErrored ?? stream.writableErrored ?? stream._readableState?.errorEmitted ?? stream._writableState?.errorEmitted ?? stream._readableState?.errored ?? stream._writableState?.errored));
+	return !!(stream && (stream[kIsErrored] ?? stream.readableErrored ?? stream.writableErrored ?? stream._readableState?.errorEmitted ?? stream._writableState?.errorEmitted ?? stream._readableState?.errored ?? stream._writableState?.errored));
 }
 
 export function isDisturbed(stream: Dynamic): boolean {
@@ -228,8 +228,10 @@ export function isDisturbed(stream: Dynamic): boolean {
 }
 
 const kIsDestroyed = Symbol.for("nodejs.stream.destroyed");
-const kIsReadable = Symbol("kIsReadable");
-const kIsDisturbed = Symbol("kIsDisturbed");
+/** Registry keys `internal:webstreams/readable` publishes for a web stream's state. */
+const kIsReadable = Symbol.for("nodejs.stream.readable");
+const kIsErrored = Symbol.for("nodejs.stream.errored");
+const kIsDisturbed = Symbol.for("nodejs.stream.disturbed");
 const kOnFinished = Symbol("kOnFinished");
 const kPaused = Symbol("kPaused");
 const kDestroy = Symbol("kDestroy");
@@ -793,7 +795,7 @@ function pipeOnDrain(src: Dynamic, dest: Dynamic): () => void {
 		const state: ReadableState = src._readableState;
 		if (state.awaitDrainWriters === dest) state.awaitDrainWriters = null;
 		else if (state.multiAwaitDrain) state.awaitDrainWriters.delete(dest);
-		if ((!state.awaitDrainWriters || state.awaitDrainWriters.size === 0) && src.listenerCount("data")) flow(src);
+		if ((!state.awaitDrainWriters || state.awaitDrainWriters.size === 0) && src.listenerCount("data")) src.resume();
 	};
 }
 
@@ -2370,17 +2372,19 @@ function pipeStreams(src: Dynamic, dst: Dynamic, finish: Callback, end: boolean)
 		};
 		if (isReadableFinished(src)) nextTick(endFn);
 		else src.once("end", endFn);
-		eos(src, { readable: true, writable: false }, (err: Dynamic) => {
-			const rState = src._readableState;
-			if (err && err.code === "ERR_STREAM_PREMATURE_CLOSE" && rState && rState.ended && !rState.errored && !rState.errorEmitted) {
-				src.once("end", finish).once("error", finish);
-			} else {
-				finish(err);
-			}
-		});
 	} else {
+		// The caller keeps `dst` open: count this in place of its finish, so the pipe completes
+		// once the source does.
 		finish();
 	}
+	eos(src, { readable: true, writable: false }, (err: Dynamic) => {
+		const rState = src._readableState;
+		if (err && err.code === "ERR_STREAM_PREMATURE_CLOSE" && rState && rState.ended && !rState.errored && !rState.errorEmitted) {
+			src.once("end", finish).once("error", finish);
+		} else {
+			finish(err);
+		}
+	});
 	return eos(dst, { readable: false, writable: true }, finish);
 }
 

@@ -1,5 +1,5 @@
-// internal:fd-stream — event-emitting readers and writers over raw file descriptors, for
-// `child_process` pipes (and `process.stdin`) until `node:stream` exists.
+// internal:fd-stream — event-emitting readers and writers over raw file descriptors: the
+// `node:child_process` pipes (a child's stdin, stdout, stderr and extra stdio descriptors).
 //
 // Blocking `read(2)`/`write(2)` calls run on one dedicated helper thread per stream
 // (BlockingWorker), one call at a time; each call settles a promise from the helper thread
@@ -14,9 +14,9 @@
 import * as builtins from "py:builtins";
 import * as posix from "py:posix";
 import * as thread from "py:_thread";
-import * as codec from "internal:buffer";
 import { holdWork, nextTick, releaseWork } from "internal:loop";
 import { Buffer } from "node:buffer";
+import { StringDecoder } from "node:string_decoder";
 import { EventEmitter } from "node:events";
 import { codedError, invalidArgType, unknownEncoding, uvErrmapGet } from "internal:errors";
 import { OSError } from "py:builtins";
@@ -69,45 +69,6 @@ export function errnoException(e: unknown, syscall: string): unknown {
 	err.code = code;
 	err.syscall = syscall;
 	return err;
-}
-
-/** Decodes a byte stream chunk by chunk, carrying incomplete characters to the next chunk. */
-export class ChunkDecoder {
-	encoding: string;
-	#rest: Buffer | null = null;
-
-	constructor(encoding: string) {
-		this.encoding = encoding;
-	}
-
-	write(chunk: Buffer): string {
-		let bytes = chunk;
-		if (this.#rest !== null) {
-			bytes = Buffer.concat([this.#rest, chunk]);
-			this.#rest = null;
-		}
-		let complete = bytes.length;
-		switch (this.encoding) {
-			case "utf8":
-				complete = codec.utf8CompleteLength(bytes, 0, bytes.length);
-				break;
-			case "utf16le":
-				complete = bytes.length - (bytes.length % 2);
-				break;
-			case "base64":
-			case "base64url":
-				complete = bytes.length - (bytes.length % 3);
-				break;
-		}
-		if (complete < bytes.length) this.#rest = Buffer.from(bytes.subarray(complete));
-		return bytes.toString(this.encoding, 0, complete);
-	}
-
-	end(): string {
-		const rest = this.#rest;
-		this.#rest = null;
-		return rest === null ? "" : rest.toString(this.encoding);
-	}
 }
 
 /** Bytes of a `write()` chunk. */
@@ -244,7 +205,7 @@ export class FdReadable extends EventEmitter {
 	closed = false;
 	readableFlowing: boolean | null = null;
 	#autoClose: boolean;
-	#decoder: ChunkDecoder | null = null;
+	#decoder: StringDecoder | null = null;
 	#queue: Dynamic[] = [];
 	#eof = false;
 	#endEmitted = false;
@@ -282,7 +243,7 @@ export class FdReadable extends EventEmitter {
 	setEncoding(encoding: string): this {
 		const enc = normalizeEncoding(encoding);
 		if (enc === undefined || enc === "buffer") throw unknownEncoding(encoding);
-		this.#decoder = new ChunkDecoder(enc);
+		this.#decoder = new StringDecoder(enc);
 		const pending = this.#queue;
 		this.#queue = [];
 		for (const chunk of pending) {
@@ -326,12 +287,15 @@ export class FdReadable extends EventEmitter {
 		let result: Dynamic;
 		if (typeof this.#queue[0] === "string") result = this.#queue.join("");
 		else result = Buffer.concat(this.#queue);
+		if (size !== undefined && size > result.length && !this.#eof) {
+			// Too little buffered: keep it and wait for `size` (or the end), as `Readable.read(n)`.
+			this.#queue = [result];
+			this.#needReadable = true;
+			this.#request();
+			return null;
+		}
 		this.#queue = [];
 		if (size !== undefined && size < result.length) {
-			if (!this.#eof && size > 0 && result.length < size) {
-				this.#queue = [result];
-				return null;
-			}
 			this.#queue = [result.slice(size)];
 			result = result.slice(0, size);
 		}
@@ -704,4 +668,4 @@ export class FdWritable extends EventEmitter {
 	}
 }
 
-export default { LoopHold, BlockingWorker, FdReadable, FdWritable, ChunkDecoder, normalizeEncoding, chunkBytes, writeAll, closeQuietly, errnoException };
+export default { LoopHold, BlockingWorker, FdReadable, FdWritable, normalizeEncoding, chunkBytes, writeAll, closeQuietly, errnoException };
