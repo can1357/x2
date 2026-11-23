@@ -1,0 +1,627 @@
+//! `structuredClone(value, { transfer })`: the HTML structured clone algorithm.
+//!
+//! As in the specification, cloning is `StructuredSerializeWithTransfer` followed by
+//! `StructuredDeserializeWithTransfer`:
+//! 1. the transfer list is validated (only non-shared `ArrayBuffer`s, no duplicates);
+//! 2. `value` is serialized into *records*, the only place getters and other guest code run;
+//! 3. every listed buffer is checked once more, then detached into a new buffer (also those
+//!    `value` does not reach); a failure anywhere before this step detaches nothing;
+//! 4. the records are deserialized into the clone graph, running no guest code.
+//!
+//! A record is a GC list `[tag, clone, ...payload]` whose payload holds primitives and other
+//! records. `clone` is the object the record deserializes to: filled in before the payload is
+//! read, so cycles and aliases come out with the same shape, and set at serialization for
+//! values copied there (`ArrayBuffer` bytes, a `Date`'s time, a `RegExp`'s source and flags,
+//! a `DOMException`). The serialization memory, from each original object to its record, is
+//! the table of a native `Map` (identity keys, traced), rooted for the whole call; every
+//! record is reachable from it, and every clone from its record.
+//!
+//! Cloneable values: primitives other than symbols; ordinary objects (dicts, `JsProtoDict`s
+//! and instances of JS classes, whose prototypes are not cloned: own enumerable string-keyed
+//! properties are read with `[[Get]]` and become plain data properties of a new object);
+//! arrays (holes kept); `Map`, `Set`, `Date`, `RegExp`, `ArrayBuffer`, the typed arrays and
+//! `DataView` (as the builtin classes, sharing the clone of their buffer); the `Error` family
+//! and `DOMException`. Anything else (functions, symbols, `SharedArrayBuffer`s, promises,
+//! weak collections, proxies, Python objects, …) throws a `DataCloneError` `DOMException`.
+
+use abi::Value;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, attribute, attrs, call, instance, mro};
+
+use super::buffers::{self, ElemKind, JS_DATA_VIEW_TYPE, JS_TYPED_ARRAY_KINDS};
+use super::collections::{self, Cursor};
+use super::ops_helpers::{get_prop, is_primitive, resize_list, set_index};
+use super::{
+    JS_ERROR_TYPE, JS_EVAL_ERROR_TYPE, JS_MAP_TYPE, JS_PROTO_DICT_TYPE, JS_RANGE_ERROR_TYPE,
+    JS_REFERENCE_ERROR_TYPE, JS_SET_TYPE, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE,
+    JS_URI_ERROR_TYPE, arg, bigint, control, date, int_value, is_callable, is_js_instance,
+    js_to_string, name, number_value, own_keys, properties, registered, rust_text, str_is,
+    symbols, type_error, type_rt, web,
+};
+use crate::registry::TypeKey;
+
+static GLOBAL_FUNCTIONS: &[MethodDef] = &[MethodDef::method(
+    "structuredClone",
+    NativeFn::Positional {
+        min: 1,
+        max: NativeFn::VARARGS,
+        f: structured_clone,
+    },
+)];
+
+/// Adds `structuredClone` to the JS globals. Runs after the collections, buffers, `Date`
+/// and `DOMException` exist.
+///
+/// # Errors
+/// Allocation failures.
+pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    super::add_natives(rt, globals, GLOBAL_FUNCTIONS)
+}
+
+// ---------------------------------------------------------------------------------------
+// Records.
+// ---------------------------------------------------------------------------------------
+
+/// Record slot of the tag.
+const TAG: usize = 0;
+/// Record slot of the deserialized object (`undefined` until made).
+const CLONE: usize = 1;
+/// First payload slot.
+const PAYLOAD: usize = 2;
+
+/// A value copied at serialization: the record's clone is the result.
+const LEAF: i64 = 0;
+/// An ordinary object: `key, value` pairs.
+const OBJECT: i64 = 1;
+/// An array: its length, then `index, value` pairs of the present elements.
+const ARRAY: i64 = 2;
+/// A `Map`: `key, value` pairs.
+const MAP: i64 = 3;
+/// A `Set`: its members.
+const SET: i64 = 4;
+/// A typed array or `DataView`: buffer record, kind (`-1` for a `DataView`), byte offset,
+/// length (`undefined` when tracking a resizable buffer's length).
+const VIEW: i64 = 5;
+/// An `Error`: kind ([`ERROR_KINDS`] index), flags ([`HAS_MESSAGE`], [`HAS_CAUSE`]), message,
+/// cause.
+const ERROR: i64 = 6;
+
+/// The `Error` record has an own `message`.
+const HAS_MESSAGE: i64 = 1;
+/// The `Error` record has an own `cause`.
+const HAS_CAUSE: i64 = 2;
+
+/// The error constructors a cloned error can have, by `name`; any other name is `Error`.
+static ERROR_KINDS: [(&TypeKey, &str); 7] = [
+    (&JS_ERROR_TYPE, "Error"),
+    (&JS_EVAL_ERROR_TYPE, "EvalError"),
+    (&JS_RANGE_ERROR_TYPE, "RangeError"),
+    (&JS_REFERENCE_ERROR_TYPE, "ReferenceError"),
+    (&JS_SYNTAX_ERROR_TYPE, "SyntaxError"),
+    (&JS_TYPE_ERROR_TYPE, "TypeError"),
+    (&JS_URI_ERROR_TYPE, "URIError"),
+];
+
+/// Slot `index` of a record.
+fn slot(record: Gc<List>, index: usize) -> Value {
+    list::item_at(record, index).unwrap_or(Value::UNDEFINED)
+}
+
+/// An int slot of a record.
+fn int_slot(record: Gc<List>, index: usize) -> i64 {
+    let value = slot(record, index);
+    if value.is_int() { value.as_int() } else { 0 }
+}
+
+/// Appends `values` to `record`, keeping them alive across its growth.
+fn push(rt: &mut Rt, record: Gc<List>, values: &[Value]) -> PyResult<()> {
+    abi::rooted(rt, values.len(), |rt, roots| {
+        roots.copy_from_slice(0, values);
+        for index in 0..values.len() {
+            list::append(rt, record, roots[index])?;
+        }
+        Ok(())
+    })
+}
+
+/// Raises a `DataCloneError` `DOMException`.
+fn data_clone_error(rt: &mut Rt, message: &str) -> Raised {
+    match web::new_dom_exception(rt, message, "DataCloneError") {
+        Ok(exception) => rt.raise_value(exception),
+        Err(raised) => raised,
+    }
+}
+
+/// The `DataCloneError` of a value that is not serializable.
+fn uncloneable(rt: &mut Rt, value: Value) -> Raised {
+    let shown = if symbols::is_symbol_value(value) {
+        match symbols::descriptive_string(rt, value) {
+            Ok(text) => Gc::<Str>::exact(text).map_or_else(|| "Symbol()".to_owned(), rust_text),
+            Err(raised) => return raised,
+        }
+    } else {
+        format!("#<{}>", rt.type_of(value).display_name())
+    };
+    data_clone_error(rt, &format!("{shown} could not be cloned."))
+}
+
+/// The detached-buffer `DataCloneError`.
+fn detached(rt: &mut Rt) -> Raised {
+    data_clone_error(rt, "An ArrayBuffer is detached and could not be cloned.")
+}
+
+/// Whether `value` is an ordinary JS dictionary: an exact dict or `JsProtoDict`.
+fn is_ordinary_dict(rt: &Rt, value: Value) -> bool {
+    Gc::<Dict>::exact(value).is_some()
+        || (value.is_obj() && type_rt(rt, &JS_PROTO_DICT_TYPE) == Some(rt.type_of(value)))
+}
+
+/// Whether `value` is an instance of a JS class deriving from nothing but JS classes: an
+/// ordinary object whose only internal slots are its prototype and private elements.
+fn is_class_instance(rt: &Rt, value: Value) -> bool {
+    if !value.is_obj() {
+        return false;
+    }
+    let ty = rt.type_of(value);
+    let object = rt.ty(BuiltinType::Object);
+    !ty.js_prototype.get().is_unbound()
+        && mro::mro_types(ty).all(|base| base == object || !base.js_prototype.get().is_unbound())
+}
+
+/// Whether `key` names a private element (`#name`), stored beside the properties of a
+/// class instance.
+fn is_private_name(key: Value) -> bool {
+    Gc::<Str>::exact(key).is_some_and(|text| string::code_points(text).next() == Some(u32::from(b'#')))
+}
+
+/// Serialization and deserialization state.
+struct Cloner {
+    /// The table of the memory `Map` (original object → record), rooted by the caller.
+    memory: Value,
+}
+
+impl Cloner {
+    /// The record of an already serialized object.
+    fn recall(&self, rt: &Rt, original: Value) -> Option<Value> {
+        collections::trace_probe(rt, self.memory, original).flatten()
+    }
+
+    /// A new record `[tag, clone, ...payload]` for `original` (rooted by the caller),
+    /// entered in the memory.
+    fn record(&self, rt: &mut Rt, original: Value, tag: i64, clone: Value, payload: &[Value]) -> PyResult<Gc<List>> {
+        abi::rooted(rt, payload.len() + 2, |rt, roots| {
+            roots.set(0, clone);
+            roots.copy_from_slice(1, payload);
+            let mut items = Vec::with_capacity(payload.len() + 2);
+            items.push(int_value(tag));
+            items.push(clone);
+            items.extend_from_slice(payload);
+            let record = list::from_slice(rt, &items)?;
+            roots.set(payload.len() + 1, record);
+            match collections::trace_store(rt, self.memory, original, Some(record)) {
+                Some(stored) => stored?,
+                None => return Err(rt.raise(Exc::SystemError, "structuredClone memory refused an object key")),
+            }
+            Ok(Gc::<List>::exact(record).expect("fresh list"))
+        })
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Serialization.
+    // -----------------------------------------------------------------------------------
+
+    /// `StructuredSerializeInternal`: a primitive itself, else the object's record.
+    fn serialize(&self, rt: &mut Rt, value: Value) -> PyResult<Value> {
+        if is_primitive(value) {
+            return Ok(value);
+        }
+        if let Some(record) = self.recall(rt, value) {
+            return Ok(record);
+        }
+        if symbols::is_symbol_value(value) {
+            return Err(uncloneable(rt, value));
+        }
+        rt.check_native_stack(" while cloning a value")?;
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, value);
+            self.serialize_object(rt, value).map(|record| record.value(rt))
+        })
+    }
+
+    fn serialize_object(&self, rt: &mut Rt, value: Value) -> PyResult<Gc<List>> {
+        if let Some(buffer) = buffers::array_buffer(&value) {
+            if buffer.is_shared() {
+                return Err(uncloneable(rt, value));
+            }
+            let Some(copy) = buffers::clone_array_buffer(rt, value)? else {
+                return Err(detached(rt));
+            };
+            return self.record(rt, value, LEAF, copy, &[]);
+        }
+        if let Some(parts) = buffers::view_parts(&value) {
+            let Some(parts) = parts else {
+                return Err(data_clone_error(rt, "An ArrayBuffer view is out of bounds and could not be cloned."));
+            };
+            let buffer = self.serialize(rt, parts.buffer)?;
+            let kind = parts.kind.map_or(-1, |kind| i64::from(kind as u8));
+            let length = parts.length.map_or(Value::UNDEFINED, |length| int_value(length as i64));
+            let offset = int_value(parts.byte_offset as i64);
+            return self.record(rt, value, VIEW, Value::UNDEFINED, &[buffer, int_value(kind), offset, length]);
+        }
+        if date::is_date(rt, value) {
+            let ctor = registered(rt, &date::JS_DATE_TYPE)?.value(rt);
+            let Some(copy) = date::construct(rt, ctor, &[value])? else {
+                return Err(rt.raise(Exc::SystemError, "Date construction declined"));
+            };
+            return self.record(rt, value, LEAF, copy, &[]);
+        }
+        if super::regexp::is_regexp(rt, value) {
+            // The constructor copies the source and flags of a `RegExp` argument, not its
+            // `lastIndex`.
+            let class = super::regexp::regexp_type(rt)?.value(rt);
+            let copy = call::call(rt, class, &[value], Value::NONE)?;
+            return self.record(rt, value, LEAF, copy, &[]);
+        }
+        if collections::is_map(rt, value) || collections::is_set(rt, value) {
+            return self.serialize_collection(rt, value);
+        }
+        if let Some(items) = Gc::<List>::exact(value) {
+            return self.serialize_array(rt, value, items);
+        }
+        if web::is_dom_exception(rt, value) {
+            let key = name(rt, "message")?;
+            let message = get_prop(rt, value, key)?;
+            let key = name(rt, "name")?;
+            let error_name = get_prop(rt, value, key)?;
+            let ctor = registered(rt, &web::JS_DOM_EXCEPTION_TYPE)?.value(rt);
+            let Some(copy) = web::construct(rt, ctor, &[message, error_name])? else {
+                return Err(rt.raise(Exc::SystemError, "DOMException construction declined"));
+            };
+            return self.record(rt, value, LEAF, copy, &[]);
+        }
+        if is_js_instance(rt, value, &JS_ERROR_TYPE) {
+            return self.serialize_error(rt, value);
+        }
+        if is_ordinary_dict(rt, value) || (!is_callable(rt, value) && is_class_instance(rt, value)) {
+            return self.serialize_ordinary(rt, value);
+        }
+        Err(uncloneable(rt, value))
+    }
+
+    /// An ordinary object: its own enumerable string-keyed properties, read with `[[Get]]`
+    /// when still present.
+    fn serialize_ordinary(&self, rt: &mut Rt, value: Value) -> PyResult<Gc<List>> {
+        let record = self.record(rt, value, OBJECT, Value::UNDEFINED, &[])?;
+        let keys = own_keys(rt, value)?;
+        let storage = Gc::<Dict>::downcast(value).filter(|_| is_ordinary_dict(rt, value));
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, keys.value(rt));
+            for index in 0..list::len(keys) {
+                let key = slot(keys, index);
+                let present = match storage {
+                    Some(storage) => properties::has_own(rt, storage, key)?,
+                    None => {
+                        !is_private_name(key)
+                            && match attrs::existing_dict(rt, value) {
+                                Some(own) => dict::lookup(rt, own, key)?.is_some(),
+                                None => false,
+                            }
+                    }
+                };
+                if !present {
+                    continue;
+                }
+                let item = get_prop(rt, value, key)?;
+                let serialized = self.serialize(rt, item)?;
+                push(rt, record, &[key, serialized])?;
+            }
+            Ok(record)
+        })
+    }
+
+    /// An array: its length and present elements.
+    fn serialize_array(&self, rt: &mut Rt, value: Value, items: Gc<List>) -> PyResult<Gc<List>> {
+        let length = list::len(items);
+        let record = self.record(rt, value, ARRAY, Value::UNDEFINED, &[int_value(length as i64)])?;
+        for index in 0..length {
+            // A getter of an earlier element's object may shrink the array or delete this one.
+            if index >= list::len(items) || !list::has_own_index(items, index) {
+                continue;
+            }
+            let item = slot(items, index);
+            let serialized = self.serialize(rt, item)?;
+            push(rt, record, &[int_value(index as i64), serialized])?;
+        }
+        Ok(record)
+    }
+
+    /// A `Map` or `Set`: a snapshot of its entries, then each serialized.
+    fn serialize_collection(&self, rt: &mut Rt, value: Value) -> PyResult<Gc<List>> {
+        let is_map = collections::is_map(rt, value);
+        let record = self.record(rt, value, if is_map { MAP } else { SET }, Value::UNDEFINED, &[])?;
+        let entries = list::with_capacity(rt, 0)?;
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, entries.value(rt));
+            let mut cursor = Cursor::default();
+            while let Some((key, item)) = collections::next_entry(rt, value, &mut cursor)? {
+                if is_map {
+                    push(rt, entries, &[key, item])?;
+                } else {
+                    push(rt, entries, &[key])?;
+                }
+            }
+            for index in 0..list::len(entries) {
+                let serialized = self.serialize(rt, slot(entries, index))?;
+                push(rt, record, &[serialized])?;
+            }
+            Ok(record)
+        })
+    }
+
+    /// An error: its kind by `name`, its own data `message` as a string and its own data
+    /// `cause`.
+    fn serialize_error(&self, rt: &mut Rt, value: Value) -> PyResult<Gc<List>> {
+        let key = name(rt, "name")?;
+        let error_name = get_prop(rt, value, key)?;
+        let kind = Gc::<Str>::exact(error_name)
+            .and_then(|text| ERROR_KINDS.iter().position(|(_, shown)| str_is(text, shown)))
+            .unwrap_or(0);
+        let message_key = name(rt, "message")?;
+        let cause_key = name(rt, "cause")?;
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, Value::UNDEFINED);
+            let mut flags = 0;
+            if let Some(own) = attrs::existing_dict(rt, value)
+                && let Some(raw) = dict::lookup(rt, own, message_key)?
+            {
+                roots.set(0, js_to_string(rt, raw)?);
+                flags |= HAS_MESSAGE;
+            }
+            // `ToString` of the message may have changed the error's own properties.
+            let cause = match attrs::existing_dict(rt, value) {
+                Some(own) => dict::lookup(rt, own, cause_key)?,
+                None => None,
+            };
+            if cause.is_some() {
+                flags |= HAS_CAUSE;
+            }
+            let payload = [int_value(kind as i64), int_value(flags), roots[0]];
+            let record = self.record(rt, value, ERROR, Value::UNDEFINED, &payload)?;
+            let cause = match cause {
+                Some(cause) => self.serialize(rt, cause)?,
+                None => Value::UNDEFINED,
+            };
+            push(rt, record, &[cause])?;
+            Ok(record)
+        })
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Deserialization (no guest code runs).
+    // -----------------------------------------------------------------------------------
+
+    /// The clone of a serialized value.
+    fn deserialize(&self, rt: &mut Rt, serialized: Value) -> PyResult<Value> {
+        if is_primitive(serialized) {
+            return Ok(serialized);
+        }
+        let Some(record) = Gc::<List>::exact(serialized) else {
+            return Err(rt.raise(Exc::SystemError, "structuredClone record expected"));
+        };
+        let existing = slot(record, CLONE);
+        if !existing.is_undefined() {
+            return Ok(existing);
+        }
+        rt.check_native_stack(" while cloning a value")?;
+        match int_slot(record, TAG) {
+            OBJECT => {
+                let object = dict::new(rt)?;
+                set_index(rt, record, CLONE, object)?;
+                let storage = Gc::<Dict>::exact(object).expect("fresh dict");
+                let mut index = PAYLOAD;
+                while index + 1 < list::len(record) {
+                    let item = self.deserialize(rt, slot(record, index + 1))?;
+                    properties::define_data(rt, storage, slot(record, index), item)?;
+                    index += 2;
+                }
+                Ok(object)
+            }
+            ARRAY => {
+                let items = list::with_capacity(rt, 0)?;
+                let array = items.value(rt);
+                set_index(rt, record, CLONE, array)?;
+                resize_list(rt, items, usize::try_from(int_slot(record, PAYLOAD)).unwrap_or(0))?;
+                let mut index = PAYLOAD + 1;
+                while index + 1 < list::len(record) {
+                    let item = self.deserialize(rt, slot(record, index + 1))?;
+                    set_index(rt, items, usize::try_from(int_slot(record, index)).unwrap_or(0), item)?;
+                    index += 2;
+                }
+                Ok(array)
+            }
+            tag @ (MAP | SET) => self.deserialize_collection(rt, record, tag == MAP),
+            VIEW => self.deserialize_view(rt, record),
+            ERROR => self.deserialize_error(rt, record),
+            _ => Err(rt.raise(Exc::SystemError, "structuredClone record has no clone")),
+        }
+    }
+
+    fn deserialize_collection(&self, rt: &mut Rt, record: Gc<List>, is_map: bool) -> PyResult<Value> {
+        let ty = registered(rt, if is_map { &JS_MAP_TYPE } else { &JS_SET_TYPE })?;
+        let collection = instance::new(rt, ty)?;
+        set_index(rt, record, CLONE, collection)?;
+        let storage = new_table(rt, collection, is_map)?;
+        let step = if is_map { 2 } else { 1 };
+        let mut index = PAYLOAD;
+        while index + step <= list::len(record) {
+            let key = self.deserialize(rt, slot(record, index))?;
+            let item = if is_map { Some(self.deserialize(rt, slot(record, index + 1))?) } else { None };
+            insert(rt, storage, key, item)?;
+            index += step;
+        }
+        Ok(collection)
+    }
+
+    fn deserialize_view(&self, rt: &mut Rt, record: Gc<List>) -> PyResult<Value> {
+        let buffer = self.deserialize(rt, slot(record, PAYLOAD))?;
+        let kind = int_slot(record, PAYLOAD + 1);
+        let offset = slot(record, PAYLOAD + 2);
+        let length = slot(record, PAYLOAD + 3);
+        let args = [buffer, offset, length];
+        let args = if length.is_undefined() { &args[..2] } else { &args[..] };
+        let view = match u8::try_from(kind).ok().and_then(ElemKind::from_tag) {
+            Some(kind) => {
+                let class = registered(rt, &JS_TYPED_ARRAY_KINDS[kind as usize])?;
+                buffers::construct_builtin(rt, class, args)?
+                    .ok_or_else(|| rt.raise(Exc::SystemError, "typed array construction declined"))?
+            }
+            None => {
+                let class = registered(rt, &JS_DATA_VIEW_TYPE)?.value(rt);
+                call::call(rt, class, args, Value::NONE)?
+            }
+        };
+        set_index(rt, record, CLONE, view)?;
+        Ok(view)
+    }
+
+    fn deserialize_error(&self, rt: &mut Rt, record: Gc<List>) -> PyResult<Value> {
+        let kind = usize::try_from(int_slot(record, PAYLOAD)).unwrap_or(0).min(ERROR_KINDS.len() - 1);
+        let flags = int_slot(record, PAYLOAD + 1);
+        let message = slot(record, PAYLOAD + 2);
+        let class = registered(rt, ERROR_KINDS[kind].0)?.value(rt);
+        let error = call::call(rt, class, &[message], Value::NONE)?;
+        set_index(rt, record, CLONE, error)?;
+        if flags & HAS_MESSAGE == 0 {
+            // The constructor always gives an own `message`; the original inherited it.
+            let key = name(rt, "message")?;
+            attribute::delattr(rt, error, key)?;
+        }
+        if flags & HAS_CAUSE != 0 {
+            let cause = self.deserialize(rt, slot(record, PAYLOAD + 3))?;
+            let key = name(rt, "cause")?;
+            attribute::setattr(rt, error, key, cause)?;
+        }
+        Ok(error)
+    }
+}
+
+/// The table of a fresh `Map`/`Set` `collection`.
+fn new_table(rt: &mut Rt, collection: Value, is_map: bool) -> PyResult<Value> {
+    // Asking for the size creates the table of a fresh collection.
+    collections::len(rt, collection)?;
+    collections::trace_storage(rt, collection, is_map)
+        .ok_or_else(|| rt.raise(Exc::SystemError, "a fresh collection has no table"))
+}
+
+/// Adds `key` (with `item` for a `Map`) to a collection table, as `set`/`add` do.
+fn insert(rt: &mut Rt, storage: Value, key: Value, item: Option<Value>) -> PyResult<()> {
+    if let Some(stored) = collections::trace_store(rt, storage, key, item) {
+        return stored;
+    }
+    // Only an exact Python int beyond `i128` (a JS number) declines the fast key: store the
+    // number it converts to, as the collection methods do.
+    let number = number_value(bigint::to_f64(rt, key));
+    let item = item.or(Some(number));
+    collections::trace_store(rt, storage, number, item)
+        .unwrap_or_else(|| Err(rt.raise(Exc::SystemError, "a collection refused a number key")))
+}
+
+// ---------------------------------------------------------------------------------------
+// structuredClone.
+// ---------------------------------------------------------------------------------------
+
+/// `structuredClone(value, options)`.
+fn structured_clone(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    let options = arg(args, 1);
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, value);
+        let transfer = list::with_capacity(rt, 0)?;
+        roots.set(1, transfer.value(rt));
+        transfer_list(rt, options, transfer)?;
+        let map_type = registered(rt, &JS_MAP_TYPE)?;
+        let memory_map = instance::new(rt, map_type)?;
+        roots.set(2, memory_map);
+        let cloner = Cloner { memory: new_table(rt, memory_map, true)? };
+
+        for index in 0..list::len(transfer) {
+            let item = slot(transfer, index);
+            if !buffers::array_buffer(&item).is_some_and(|buffer| !buffer.is_shared()) {
+                return Err(data_clone_error(rt, &format!("Value at index {index} does not have a transferable type.")));
+            }
+            if cloner.recall(rt, item).is_some() {
+                return Err(data_clone_error(
+                    rt,
+                    &format!(
+                        "ArrayBuffer at index {index} is a duplicate of an earlier ArrayBuffer. \
+                         Duplicate entries are not allowed when transferring."
+                    ),
+                ));
+            }
+            // The clone is the transferred buffer, made once serialization succeeded.
+            cloner.record(rt, item, LEAF, item, &[])?;
+        }
+
+        let serialized = cloner.serialize(rt, value)?;
+
+        for index in 0..list::len(transfer) {
+            let item = slot(transfer, index);
+            if buffers::array_buffer(&item).is_some_and(|buffer| buffer.cell().is_detached()) {
+                return Err(detached(rt));
+            }
+            if let Some(reason) = buffers::transfer_refusal(rt, &item) {
+                return Err(data_clone_error(rt, &format!("ArrayBuffer at index {index} could not be transferred: {reason}.")));
+            }
+        }
+        for index in 0..list::len(transfer) {
+            let item = slot(transfer, index);
+            let moved = buffers::transfer_array_buffer(rt, item)?;
+            let record = cloner
+                .recall(rt, item)
+                .and_then(Gc::<List>::exact)
+                .ok_or_else(|| rt.raise(Exc::SystemError, "a transferred buffer lost its record"))?;
+            set_index(rt, record, CLONE, moved)?;
+        }
+
+        cloner.deserialize(rt, serialized)
+    })
+}
+
+/// The `transfer` member of the `StructuredSerializeOptions` dictionary `options`, as a
+/// `sequence<object>` appended to `out`.
+fn transfer_list(rt: &mut Rt, options: Value, out: Gc<List>) -> PyResult<()> {
+    if options.is_undefined() || options.is_none() {
+        return Ok(());
+    }
+    if is_primitive(options) || symbols::is_symbol_value(options) {
+        return Err(type_error(
+            rt,
+            "Failed to execute 'structuredClone': The provided value is not of type 'StructuredSerializeOptions'.",
+        ));
+    }
+    let key = name(rt, "transfer")?;
+    let transfer = get_prop(rt, options, key)?;
+    if transfer.is_undefined() {
+        return Ok(());
+    }
+    let not_sequence = "Failed to execute 'structuredClone': Failed to read the 'transfer' property from \
+                        'StructuredSerializeOptions': The provided value cannot be converted to a sequence.";
+    if is_primitive(transfer) || symbols::is_symbol_value(transfer) {
+        return Err(type_error(rt, not_sequence));
+    }
+    let Some(method) = control::iterator_property(rt, transfer)? else {
+        return Err(type_error(rt, not_sequence));
+    };
+    control::for_each_value(rt, transfer, Some(method), |rt, item| {
+        if is_primitive(item) || symbols::is_symbol_value(item) {
+            return Err(type_error(
+                rt,
+                "Failed to execute 'structuredClone': Failed to read the 'transfer' property from \
+                 'StructuredSerializeOptions': Iterator value is not an object.",
+            ));
+        }
+        list::append(rt, out, item)
+    })
+}
