@@ -245,6 +245,10 @@ _default_decoder = JSONDecoder()
 
 
 def detect_encoding(b):
+    # Ordinary UTF-8 JSON cannot have a UTF BOM or a UTF-16/32 zero
+    # prefix when it starts with ASCII followed by a nonzero byte.
+    if type(b) is bytes and len(b) >= 2 and 0 < b[0] < 0x80 and b[1]:
+        return 'utf-8'
     bstartswith = b.startswith
     if bstartswith((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)):
         return 'utf-32'

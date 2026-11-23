@@ -489,8 +489,8 @@ const NEST_WAITS: u8 = 4;
 pub const SIDE_MAX_ABORTS: u8 = 4;
 
 /// Abort reasons that give an anchor up at their second occurrence in a row instead of
-/// climbing the penalty ladder: such recordings run long and never get better.
-const QUICK_GIVE_UP: [&str; 2] = ["mostly fallback", "exception"];
+/// climbing the penalty ladder: retrying fallback, raising, or blocking paths rarely helps.
+const QUICK_GIVE_UP: [&str; 3] = ["mostly fallback", "exception", "GIL released"];
 
 /// Recordings given up in one code object without any installed trace before it records no
 /// more.
@@ -2459,9 +2459,9 @@ impl Engine {
         if let Some(trace) = &trace
             && let Some(aborts) = trace.side_aborts.get(parent.exit as usize)
         {
-            // A fragment is what the path from this exit is (it runs to the generator's next
-            // `YIELD` or step): one seeded and one restored recording find out, not two each.
-            let weight = if reason.0 == "generator fragment" {
+            // Two tries are enough for a generator fragment (seeded and restored) or a
+            // path that repeatedly gives up at a blocking call.
+            let weight = if matches!(reason.0, "generator fragment" | "GIL released") {
                 2
             } else {
                 1
