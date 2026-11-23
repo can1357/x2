@@ -31,7 +31,7 @@
 //!
 //! A load's value stays valid until an aliasing store or a call that may write it
 //! ([`Life`]): mutable memory dies at `CALLS` and `CALLG`; version fields (`type.version`,
-//! `dict.keys_version`, the function's fields) and `XLOAD_READONLY` memory die at the same
+//! `dict.keys_version`, `dict.shape`, the function's fields) and `XLOAD_READONLY` memory die at the same
 //! calls, since helpers that store (a dict insertion, an attribute assignment) change versions
 //! without running Python; the immutable tuple fields and items and `rangeit.step` never die;
 //! the thread's fields die at every call and allocation (the trace publishes `th.pc`/`th.base`
@@ -251,6 +251,7 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             // never change).
             Field::TypeVersion
             | Field::DictKeysVersion
+            | Field::DictShape
             | Field::StrHash
             | Field::StrState
             | Field::FuncKbase

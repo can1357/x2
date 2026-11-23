@@ -2265,16 +2265,11 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.guard(IrOp::NE, result, missing)
 }
 
-/// Locates the live value word `(at, entry_index, current_value)` of constant str key `key`
-/// in exact dict `dict` (ref `receiver`) by guarding `dict.keys_version` instead of probing
-/// on every iteration.
-///
-/// Equal nonzero `keys_version` guarantees the exact same dict with the exact same keys at
-/// the exact same physical entry indices, unwatched (`KEYS_UNCACHEABLE` yields 0) and without
-/// lazy-import entries. Overwriting an entry value preserves `keys_version`, so the guard is
-/// loop-invariant (`Life::Version`) and `dict.entries` + constant offset enables `opt::mem`
-/// store-to-load forwarding and hoisting.
-fn versioned_str_entry(
+/// Resolves a named access to the live value word and its physical entry index (for the
+/// write barrier). A nonzero shape proves layout, **not** object identity: always load the
+/// entries pointer from the current receiver. Unshaped dicts retain their per-dict guard.
+/// Neither guard admits watched dicts or dicts with lazy-import entries.
+fn guarded_str_entry(
     rec: &mut Recorder,
     dict: Gc<Dict>,
     receiver: IrRef,
@@ -2283,38 +2278,23 @@ fn versioned_str_entry(
     let Some(text) = Gc::<Str>::exact(key) else {
         return Ok(None);
     };
-    let Some(entry_index) = dict::str_entry_index(dict, text) else {
+    let Some((entry_index, word_offset, previous)) = dict::str_entry_slot(dict, text) else {
         return Ok(None);
     };
-    let version = dict::keys_version(runtime_mut(rec), dict);
-    if version == 0 || version == u32::MAX {
-        return Ok(None);
-    }
-    // SAFETY: `entry_index` came from `str_entry_index` on this live dict.
-    let previous = unsafe { dict::value_at(dict, entry_index) };
-    let slot = unsafe { dict::value_slot(dict, entry_index) };
-    // SAFETY: `dict` is a live exact dict; `dict.entries` is its entry buffer.
-    let entries_ptr = unsafe {
-        dict.as_ptr()
-            .cast::<u8>()
-            .add(Field::DictEntries.offset() as usize)
-            .cast::<*const Value>()
-            .read()
-    };
-    let Some(word_offset) = (slot as usize)
-        .checked_sub(entries_ptr as usize)
-        .filter(|bytes| bytes.is_multiple_of(size_of::<Value>()))
-        .and_then(|bytes| i64::try_from(bytes / size_of::<Value>()).ok())
-    else {
+    let Ok(word_offset) = i64::try_from(word_offset) else {
         return Ok(None);
     };
-    let loaded = rec.emit(
-        IrOp::FLOAD,
-        IrType::U32,
-        receiver.0,
-        Field::DictKeysVersion as u16,
-    )?;
-    let expected = k32(rec, version)?;
+    let shape = dict.shape.get();
+    let (field, expected) = if shape != 0 {
+        (Field::DictShape, ir_ok(rec.ir().k32(IrType::U16, u32::from(shape)))?)
+    } else {
+        let version = dict::keys_version(runtime_mut(rec), dict);
+        if version == 0 || version == u32::MAX {
+            return Ok(None);
+        }
+        (Field::DictKeysVersion, k32(rec, version)?)
+    };
+    let loaded = rec.emit(IrOp::FLOAD, field.kind().ir_type(), receiver.0, field as u16)?;
     rec.guard(IrOp::EQ, loaded, expected)?;
     let storage = rec.emit(
         IrOp::FLOAD,
@@ -2344,7 +2324,7 @@ fn dict_entry_load(rec: &mut Recorder, at: IrRef, observed: Value) -> RecResult<
 /// A `JavaScript` own-property read of the exact dict in slot `slot` (`dict`) at the key `key`
 /// (an exact `str`, present at recording): the constant `key`, or slot `key_slot` guarded
 /// `str` (a key of another type would be converted to a string by the runtime). Constant-key
-/// reads guard `dict.keys_version` to read the entry directly without probing; dynamic keys
+/// reads guard the shape or keys version to read the entry directly without probing; dynamic keys
 /// probe inline (`DPROBE` + `ALOAD`), else the `dict_get` helper guarded not `MISSING`.
 pub(super) fn dict_own_get(
     rec: &mut Recorder,
@@ -2356,7 +2336,7 @@ pub(super) fn dict_own_get(
     let receiver = guard_dict(rec, slot, dict)?;
     if let Some(key_slot) = key_slot {
         rec.get(key_slot)?;
-    } else if let Some((at, _, observed)) = versioned_str_entry(rec, dict, receiver, key)? {
+    } else if let Some((at, _, observed)) = guarded_str_entry(rec, dict, receiver, key)? {
         return dict_entry_load(rec, at, observed);
     }
     if let Some((at, _, observed)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
@@ -2374,7 +2354,7 @@ pub(super) fn dict_own_get(
 
 /// A `JavaScript` own-property store of register A of `insn` into the exact dict in slot
 /// `slot` (`dict`) at the key `key` (an exact `str`): the constant `key`, or slot `key_slot`
-/// guarded `str`. An existing entry is overwritten inline (via `dict.keys_version` for
+/// guarded `str`. An existing entry is overwritten inline (via shape or keys version for
 /// constant keys, or `DPROBE` for dynamic keys, plus `ASTORE` and the barrier); otherwise
 /// the `dict_set` helper, guarded not `MISSING`.
 pub(super) fn dict_own_set(
@@ -2394,7 +2374,7 @@ pub(super) fn dict_own_set(
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
     if plain {
         if key_slot.is_none()
-            && let Some(found) = versioned_str_entry(rec, dict, receiver, key)?
+            && let Some(found) = guarded_str_entry(rec, dict, receiver, key)?
         {
             return store_entry(rec, receiver, found, value);
         }
@@ -2774,6 +2754,8 @@ pub(super) fn del_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         adjust_dict_field(rec, receiver, Field::DictUsed, -1)?;
         let unversioned = k32(rec, 0)?;
         store_dict_field(rec, receiver, Field::DictKeysVersion, unversioned)?;
+        let unshaped = ir_ok(rec.ir().k32(IrType::U16, 0))?;
+        store_dict_field(rec, receiver, Field::DictShape, unshaped)?;
         return adjust_dict_field(rec, receiver, Field::DictMutations, 1);
     }
     let key = value_ref(rec, insn.b)?;

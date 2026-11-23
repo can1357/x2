@@ -2492,8 +2492,7 @@ fn slot_mem(slot: u16) -> Mem {
 /// registers).
 fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, AsmError> {
     let ins = cx.ir.ins(at);
-    if !at.is_const()
-        && !has_reg(cx.reg(at))
+    if cx.can_fold_address(at)
         && ins.op() == IrOp::ADD
         && ins.t.base() == IrType::PTR
         && !ins.ref1().is_const()
@@ -2503,7 +2502,7 @@ fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, Asm
         let base = cx.alloc1(ins.ref1(), allow)?;
         return Ok(Mem::base(gpr(base), disp));
     }
-    if !at.is_const() && !has_reg(cx.reg(at)) {
+    if cx.can_fold_address(at) {
         match ins.op() {
             IrOp::FREF => {
                 let field = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
@@ -2518,8 +2517,7 @@ fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, Asm
                 let (mut base_ref, mut disp) = (ins.ref1(), 0_i32);
                 let inner = cx.ir.ins(base_ref);
                 if inner.op() == IrOp::FREF
-                    && !base_ref.is_const()
-                    && !has_reg(cx.reg(base_ref))
+                    && cx.can_fold_address(base_ref)
                     && let Some(field) = Field::from_u16(inner.op2)
                 {
                     disp = field.offset() as i32;

@@ -2323,9 +2323,9 @@ fn mem_operand_avoiding(
 ) -> Result<Addr, AsmError> {
     let allow = GPRS.minus(avoid);
     let ins = cx.ir.ins(at);
-    // A constant offset fuses even across the loop: the base register replaces the address
-    // register. An indexed address fuses only within the loop (it needs two registers).
-    if !at.is_const() && !has_reg(cx.reg(at)) {
+    // An invariant constant offset can fuse across the loop; an indexed address needs
+    // both registers and only fuses within it.
+    if cx.can_fold_address(at) {
         let offset = match ins.op() {
             IrOp::FREF => Field::from_u16(ins.op2).map(|field| i64::from(field.offset())),
             IrOp::IREF => Some(iref_offset(ins.op2)),

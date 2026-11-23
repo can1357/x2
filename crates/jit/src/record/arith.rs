@@ -910,6 +910,7 @@ mod tests {
             Op::JS_UNARY,
             Op::JS_BR_TRUTHY,
             Op::JS_BR_CMP,
+            Op::JS_BUILD_OBJECT,
             Op::JS_GET_PROP,
             Op::JS_SET_PROP,
             Op::JS_LOAD_METHOD,

@@ -149,6 +149,7 @@ const GENERIC_FIRST: [bool; 256] = {
         Op::BUILD_TUPLE,
         Op::BUILD_SET,
         Op::BUILD_DICT,
+        Op::JS_BUILD_OBJECT,
         Op::BUILD_SLICE,
         Op::MAKE_FUNCTION,
         Op::GET_ITER,

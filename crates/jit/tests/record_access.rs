@@ -1605,6 +1605,26 @@ const fn int(value: i64) -> Value {
 }
 
 #[test]
+fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/literal_shapes.js");
+    for backend in [false, true] {
+        let mut fixture = Fixture::start(backend);
+        let vm = fixture.interpreter.main_context_mut();
+        let module = vm::import::load_ts_module(vm, &path, "literal_shapes")
+            .unwrap_or_else(|_| panic!("load literal_shapes: {}", pending(vm)));
+        let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+        fixture.globals = vm::module::namespace(module).value(&vm.rt);
+        if backend {
+            assert_eq!(fixture.call("literalShapes", 100), int(5050));
+        } else {
+            let traces = fixture.traces("literalShapes", 100, int(5050));
+            let build = format!("call:{}", jit::helpers::JS_BUILD_OBJECT.0);
+            assert_lowered("JS literals", &traces, &[&build, "dict.shape", "dict.entries"]);
+        }
+    }
+}
+
+#[test]
 fn globals_attributes_items_and_cells_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("globals_loop", 100, int(300));

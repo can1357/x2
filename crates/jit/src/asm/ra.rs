@@ -124,6 +124,11 @@ impl RegSet {
 }
 
 impl<B: Backend> Asm<'_, B> {
+    /// A carried address names this iteration's pointer, not its preheader expression.
+    pub(super) fn can_fold_address(&self, r: IrRef) -> bool {
+        !r.is_const() && !has_reg(self.reg(r)) && !self.ir.ty(r).is_phi()
+    }
+
     // ── register and spill fields of the IR ─────────────────────────────────────────
 
     /// The register of `r` (`RID_NONE` when it has none); `BASE` and `TH` answer their

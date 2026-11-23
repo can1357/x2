@@ -8,7 +8,8 @@
 //! - entries whose value alone is ambiguous get their kind from their users: the `C` operand
 //!   of `MAKE_FUNCTION` is a [`Constant::Function`] (a private immediate int), the `X` word
 //!   of `MATCH_CLASS` a [`Constant::ClassPattern`], that of `BUILD_TEMPLATE` a
-//!   [`Constant::Template`], and a call site's keyword names a [`Constant::KwNames`];
+//!   [`Constant::Template`], that of `JS_BUILD_OBJECT` a [`Constant::JsShape`], and a call
+//!   site's keyword names a [`Constant::KwNames`];
 //! - every other entry is a [`Constant`] by its exact type; a tuple, frozenset or slice
 //!   names the earlier entries holding its items (by identity, as [`super::load`] built it
 //!   from them), a nested code object becomes a child unit, and an intrinsic's object
@@ -25,7 +26,7 @@ use compiler::{
 use frontend::ast::PyString;
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, bytes, complex, int, set, slice};
+use objects::{BuiltinType, Gc, bytes, complex, dict, int, set, slice};
 
 use super::{Code, NO_DOCSTRING, NO_KWNAMES, class_pattern, function_spec};
 use crate::state::VmThread;
@@ -41,6 +42,8 @@ enum Role {
     KwNames,
     /// A `MATCH_CLASS` spec.
     ClassPattern,
+    /// A `JS_BUILD_OBJECT`'s ordered property names.
+    JsShape,
     /// A `BUILD_TEMPLATE`'s string parts.
     Template,
 }
@@ -140,6 +143,7 @@ fn roles(code: Gc<Code>) -> Option<Vec<Role>> {
             Op::MAKE_FUNCTION => Some((c, Role::Function)),
             Op::MATCH_CLASS => Some((x?, Role::ClassPattern)),
             Op::BUILD_TEMPLATE => Some((x?, Role::Template)),
+            Op::JS_BUILD_OBJECT => Some((x?, Role::JsShape)),
             _ => None,
         };
         if let Some((index, role)) = used {
@@ -174,6 +178,17 @@ impl Builder<'_> {
                 .is_int()
                 .then(|| Constant::Function(function_spec(value))),
             Role::KwNames => Some(Constant::KwNames(self.name_tuple(value)?)),
+            Role::JsShape => {
+                if !self.vm.rt.is_exact(value, BuiltinType::FrozenDict) {
+                    return None;
+                }
+                let table = dict::frozen_storage(value)?;
+                let mut cursor = 0;
+                let keys = core::iter::from_fn(|| dict::next_item(table, &mut cursor))
+                    .map(|(key, _)| self.name(key))
+                    .collect::<Option<_>>()?;
+                Some(Constant::JsShape(keys))
+            }
             Role::ClassPattern => {
                 let pair = Gc::<Tuple>::exact(value).filter(|pair| tuple::len(*pair) == 2)?;
                 if !tuple::item(pair, 0).is_int() {

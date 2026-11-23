@@ -1,10 +1,10 @@
 //! `JavaScript` / `TypeScript` handler bodies: `JS_BINOP`, `JS_BINOP_K`, `JS_UNARY`,
 //! `JS_BR_TRUTHY`, `JS_BR_CMP`, `JS_GET_PROP`, `JS_SET_PROP`, `JS_LOAD_METHOD`,
-//! `JS_GET_ELEM` and `JS_SET_ELEM`.
+//! `JS_GET_ELEM`, `JS_SET_ELEM` and `JS_BUILD_OBJECT`.
 //!
-//! Every body tries an inline fast path on immediates and exact containers (numbers as
+//! Operators and lookups try inline fast paths on immediates and exact containers (numbers as
 //! immediate ints or floats, exact `dict` objects, exact `list` arrays, exact `str`
-//! strings) and otherwise calls [`crate::js_runtime`] through `slow!`. Nothing here touches
+//! strings) and otherwise call [`crate::js_runtime`] through `slow!`. Nothing here touches
 //! the Python opcodes or the Python types' behaviour.
 //!
 //! # Method receivers (`JS_LOAD_METHOD`)
@@ -41,11 +41,11 @@ use compiler::opflags::{
     JS_UNARY_NOT, JS_UNARY_POS,
 };
 use objects::attrs::{LoadPlan, MethodPlan, ShadowCheck, StorePlan};
-use objects::dict::{self, Dict};
+use objects::dict::{self, Dict, FrozenDict};
 use objects::instance::Instance;
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Gc, Rt, Slot, Type, attrs, instance, to_abi, unit_to_abi};
+use objects::{Exc, Gc, Rt, Slot, Type, attrs, instance, to_abi, unit_to_abi};
 
 use super::items_cached::watched_store;
 use crate::code::{AttrCache, Code, attr_site, running_code};
@@ -239,13 +239,35 @@ fn own_method_receiver(object: Value, value: Value) -> Value {
     }
 }
 
+/// Reads the current receiver's value, caching the entry index (never its address or value).
+#[inline]
+fn own_property(map: Gc<Dict>, key: Gc<Str>, site: &mut AttrCache) -> Option<Value> {
+    let shape = u32::from(map.shape.get());
+    if shape == 0 {
+        return dict::get_str(map, key);
+    }
+    let index = if site.form == Op::JS_GET_PROP as u8 && site.aux_version == shape {
+        site.index
+    } else {
+        let index = dict::str_entry_index(map, key)?;
+        site.type_version = 0;
+        site.cached = Value::NONE;
+        site.form = Op::JS_GET_PROP as u8;
+        site.aux_version = shape;
+        site.index = index;
+        index
+    };
+    // SAFETY: site.name is immutable; a nonzero shape pins its entry index across receivers.
+    Some(unsafe { dict::value_at(map, index) })
+}
+
 /// `object.name` decided without running anything: an own key of an exact `dict`, the
 /// `length` of an exact `list` or `str`.
 #[inline(always)]
-fn fast_get_prop(object: Value, name: Value) -> Option<Value> {
-    let name = Gc::<Str>::exact(name)?;
+fn fast_get_prop(object: Value, site: &mut AttrCache) -> Option<Value> {
+    let name = Gc::<Str>::exact(site.name)?;
     if let Some(map) = Gc::<Dict>::exact(object) {
-        return dict::get_str(map, name);
+        return own_property(map, name, site);
     }
     if string::narrow_units(&name) != Some(b"length".as_slice()) {
         return None;
@@ -528,6 +550,40 @@ unsafe extern "C" fn set_elem_slow(
 
 // ── bodies ──────────────────────────────────────────────────────────────────────────
 
+/// `JS_BUILD_OBJECT A, B, C + X:K`: instantiate the literal layout with C fresh field values.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JS_BUILD_OBJECT(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: X indexes the verified constant pool.
+    let template = unsafe {
+        let index = st.fetch().bits() as usize;
+        st.k(index)
+    };
+    let items = st.base.wrapping_add(o.b());
+    let result = slow!(st, o, build_object(st.th, template, items, o.c()));
+    // SAFETY: A is a verified destination, written only after construction succeeds.
+    unsafe { st.w(o.a(), result) };
+    Ctl::Next
+}
+
+/// # Safety
+/// The published frame roots `template` and the `count` readable slots at `items`.
+unsafe extern "C" fn build_object(
+    th: *mut Thread,
+    template: Value,
+    items: *const Value,
+    count: usize,
+) -> u64 {
+    // SAFETY: slow! published the thread; the verified window stays live through allocation.
+    let (rt, values) = unsafe { (Rt::from_thread(th), core::slice::from_raw_parts(items, count)) };
+    let Some(shape) = Gc::<FrozenDict>::downcast(template) else {
+        return to_abi(Err(rt.raise(Exc::SystemError, "invalid object literal template")));
+    };
+    to_abi(dict::from_literal_template(rt, shape, values))
+}
+
 /// `R[A] = binop(x, y, op)`: the fast path, else [`binop_slow`].
 ///
 /// # Safety
@@ -648,7 +704,8 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
     }
-    let value = if let Some(value) = fast_get_prop(object, name) {
+    // SAFETY: the site belongs to this instruction; the probe cannot run Python or collect.
+    let value = if let Some(value) = fast_get_prop(object, unsafe { &mut *site }) {
         value
     } else {
         slow!(st, o, get_prop_slow(st.th, site, object, name))
@@ -741,7 +798,8 @@ pub unsafe fn JS_LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
         }
     }
     let own = match (Gc::<Dict>::exact(object), Gc::<Str>::exact(name)) {
-        (Some(map), Some(key)) => dict::get_str(map, key),
+        // SAFETY: `site` is live and the probe makes no calls into Python.
+        (Some(map), Some(key)) => own_property(map, key, unsafe { &mut *site }),
         _ => None,
     };
     if let Some(callable) = own {

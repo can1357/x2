@@ -1282,7 +1282,7 @@ options; entries carry a checksum and only units that pass `compiler::verify` ar
 in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables
 it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
 
-Blob format 4 (`compiler::cache`, `FORMAT_VERSION = 4`): `b"X2CO"`, the 64-bit magic,
+Blob format 6 (`compiler::cache`): `b"X2CO"`, the 64-bit magic,
 a string table (count; one kind byte per string: `0` ASCII, `1` UTF-8, `2` generalised UTF-8
 with a lone surrogate, bit `0x80` interned by the runtime: names and identifier-like
 constants; `u32` end offsets; the bytes), then the root unit: string indices of `co_name`,
@@ -1293,6 +1293,8 @@ attribute and global site names, call-site keyword-name constants with `NO_INDEX
 positions (one width flag followed by a table of seven-byte relative or twenty-byte
 full-width records), loop headers, the docstring constant, live tops as `u16`); the child
 count; the constants (tag byte and payload; a str constant is a string index); the children.
+A `JsShape` constant records ordered property-name indices, not a process-local shape ID.
+The loader builds its immutable literal template in the receiving runtime.
 `Blob::new(bytes)` is the strict parse (every count against the bytes left, nesting at most
 256, strings valid for their kind, every string, earlier-constant, name, child, keyword-name
 and docstring index in range, no trailing bytes) and indexes each unit by two `u32`

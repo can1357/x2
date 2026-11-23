@@ -337,6 +337,42 @@ fn dict_backed_objects_bidirectional_calls_and_no_python_poisoning() {
     assert_eq!(stdout, "interop ok\n");
 }
 
+#[test]
+fn js_literal_reads_follow_the_receiver_after_python_reorders_keys() {
+    let s = Scratch::new("js_shapes");
+    s.write(
+        "mutate.py",
+        "def reorder(d):\n    del d['left']\n    d['extra'] = 1000\n    d['left'] = -7\n",
+    );
+    let script = s.write(
+        "tree.js",
+        r#"
+import { reorder } from "./mutate";
+function node(left, right) { return { left, right }; }
+function total(nodes) {
+    let sum = 0;
+    for (let i = 0; i < 600; i++) sum += nodes[i % 3].left;
+    return sum;
+}
+const a = node(1, 2);
+const b = node(4, 8);
+const c = { right: 16, left: 32 };
+const nodes = [a, b, c];
+console.log(total(nodes));
+b.left = 10;
+reorder(a);
+console.log(total(nodes));
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--jit-hotloop=2"][..],
+    ] {
+        let (stdout, stderr) = run_ok(flags, &script);
+        assert_eq!(stdout, "7400\n7000\n", "{flags:?}: {stderr}");
+    }
+}
+
 const HOT_LOOPS: &str = r#"
 class Particle {
     constructor(public x: number, public v: number) {}

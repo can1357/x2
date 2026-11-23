@@ -16,7 +16,8 @@
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
 //! - Truth tests follow `JavaScript`: objects are always true, `NaN` and `-0` false, a str by
 //!   its length, `undefined` and `null` false.
-//! - Properties and methods: own keys of exact dicts inline (`keys_version` / `DPROBE`),
+//! - Small object literals: a fresh exact dict from its frozen template and SSA values.
+//! - Properties and methods: own keys of exact dicts inline (shape, keys version, or `DPROBE`),
 //!   `.length` of exact lists and of exact strs without astral characters, class-instance
 //!   attributes/methods through the Python attribute/method probe (guarded by type version and
 //!   shadow check); elements of exact lists at non-negative int indices (`undefined` past the
@@ -207,6 +208,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 None => generic::callg(rec, insn),
             }
         }
+        Op::JS_BUILD_OBJECT => build_object(rec, insn),
         Op::JS_GET_PROP => get_prop(rec, insn),
         Op::JS_SET_PROP => set_prop(rec, insn),
         Op::JS_LOAD_METHOD => load_method(rec, insn),
@@ -706,6 +708,37 @@ fn guard_typeof(rec: &mut Recorder, slot: usize, value: Value) -> RecResult<bool
 }
 
 // ── properties and elements ─────────────────────────────────────────────────────────
+
+/// Pass values from the current (possibly inlined) frame's slot map, never the interpreter
+/// register window: recursive calls may have returned values that exist only in SSA.
+fn build_object(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if insn.c > helpers::JS_LITERAL_WINDOW || vm::tracemalloc::is_tracing() {
+        return generic::callg(rec, insn);
+    }
+    let template = *rec
+        .code()
+        .consts()
+        .get(insn.x as usize)
+        .ok_or(Abort("literal template out of range"))?;
+    if !access::runtime(rec).is_exact(template, objects::BuiltinType::FrozenDict)
+        || !dict::frozen_storage(template).is_some_and(|table| dict::len(table) == insn.c)
+    {
+        return Err(Abort("invalid literal template"));
+    }
+    helpers::guard_unobserved_allocs(rec)?;
+    let template = rec.kobj(template)?;
+    let mut args = [rec.kval(Value::NONE)?; 1 + helpers::JS_LITERAL_WINDOW];
+    args[0] = rec.boxed(template)?;
+    for (index, arg) in args[1..].iter_mut().take(insn.c).enumerate() {
+        let value = access::value_ref(rec, insn.b + index)?;
+        *arg = rec.boxed(value)?;
+    }
+    let mapping = helpers::call(rec, helpers::JS_BUILD_OBJECT, &args)?;
+    // MISSING on allocation failure: exit before the literal so the interpreter raises.
+    let dict = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), mapping.0, 0)?;
+    rec.set(insn.a, dict);
+    Ok(())
+}
 
 /// The attribute name of `insn` (an `I_ATTR` operand in C), when it is an exact `str`.
 fn attr_name(rec: &Recorder, insn: &Insn) -> Option<(Value, Gc<Str>)> {

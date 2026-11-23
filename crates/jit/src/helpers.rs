@@ -537,6 +537,10 @@ pub const NEW_METHOD: CallId = CallId(121);
 pub const MAP_SUM: CallId = CallId(122);
 /// Construct an exact dict from a native-stack window of ordered exact-str keys and values.
 pub const ALLOC_DICT_FIELDS: CallId = CallId(123);
+/// Fresh JS literal dict using a rooted immutable template and up to four SSA values.
+pub const JS_BUILD_OBJECT: CallId = CallId(124);
+/// The value registers of [`JS_BUILD_OBJECT`], besides its template and thread.
+pub(crate) const JS_LITERAL_WINDOW: usize = 4;
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -653,7 +657,7 @@ unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 124]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 125]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1532,6 +1536,13 @@ static TABLE: LazyLock<[CallInfo; 124]> = LazyLock::new(|| {
             "alloc_dict_fields",
             alloc_dict_fields as *const () as usize,
             &[TH, ArgKind::Ptr, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "js_build_object",
+            js_build_object as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
             IrType::VAL,
             Effects::ALLOC,
         ),
@@ -3334,6 +3345,29 @@ unsafe extern "C" fn new_method(th: *mut Thread, function: Value, receiver: Valu
     allocated(rt, result)
 }
 
+/// [`JS_BUILD_OBJECT`]. The template fixes the number of live words in the window.
+/// The slice is on the conservatively scanned native stack throughout construction.
+///
+/// # Safety
+/// `th` is published. The recorder rooted an exact literal template whose length fits
+/// in the window, and every argument is a live `Value`.
+unsafe extern "C" fn js_build_object(
+    th: *mut Thread,
+    template: Value,
+    a: Value,
+    b: Value,
+    c: Value,
+    d: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let table = dict::frozen_storage(template).expect("literal template");
+    let frozen = Gc::<dict::FrozenDict>::downcast(template).expect("literal template");
+    let values: [Value; JS_LITERAL_WINDOW] = [a, b, c, d];
+    let result = dict::from_literal_template(rt, frozen, &values[..dict::len(table)]);
+    allocated(rt, result)
+}
+
 /// [`ALLOC_DICT_FIELDS`].
 ///
 /// # Safety
@@ -4070,6 +4104,7 @@ mod tests {
             (NEW_METHOD, "new_method"),
             (MAP_SUM, "map_sum"),
             (ALLOC_DICT_FIELDS, "alloc_dict_fields"),
+            (JS_BUILD_OBJECT, "js_build_object"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {
