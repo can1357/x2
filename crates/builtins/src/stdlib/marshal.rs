@@ -7,8 +7,9 @@
 //! Code objects hold x2 bytecode, so they use a type code CPython does not know (ADR 0079):
 //! [`CODE`], then [`CODE_UNIT`] and the `i32` length and bytes of the code's unit as
 //! `compiler::cache` encodes it (its own magic rejects another build's opcodes; loading
-//! verifies it), or [`CODE_STAND_IN`] and the tuple of `types.CodeType` fields a stand-in was
-//! built from. CPython's own code objects (`c`) are refused.
+//! verifies it); [`CODE_STAND_IN`] and a tuple of `types.CodeType` fields; or [`CODE_TWIN`]
+//! and those fields followed by the twin's original code object. CPython's own code
+//! objects (`c`) are refused.
 
 mod reader;
 mod writer;
@@ -29,6 +30,8 @@ const CODE: u8 = b'C';
 const CODE_UNIT: u8 = 0;
 /// [`CODE`] payload: the `types.CodeType` fields of a stand-in code object.
 const CODE_STAND_IN: u8 = 1;
+/// [`CODE`] payload: a twin's `types.CodeType` fields followed by its original code object.
+const CODE_TWIN: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodePermission {

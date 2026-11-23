@@ -144,3 +144,33 @@ all eight remaining x2 failures are the timing checks above:
 | `test_generators` | 45 | 1 unexpected success | 1 expected failure | 1 expected failure |
 | `test_nrt` | 26 | 5 failures | 4 failures | no failures |
 | `test_nrt_refct` | 4 | 1 failure | 1 failure | no failures |
+
+## Code round trips
+
+- `test_withlifting` matches CPython after the vendored cloudpickle started using x2's
+  marshal format for code, including twins (ADR 0181).
+- The same change fixes all three dispatcher spawn tests; the child has no handed-out
+  bytecode registry from the parent. `TestDispatcher.test_serialization` still expects
+  `Dispatcher._memo` (a `WeakValueDictionary`) to evict an entry immediately after its
+  last strong reference is removed by `Dispatcher._recent.clear()`. The unmodified test
+  fails at that assertion; inserting `gc.collect()` immediately after the clear makes
+  the whole test pass. CPython deallocates at the last reference; tracing GC only clears
+  the weak reference at collection. No numba test or x2 lifetime rule is changed.
+- `test_parfors` uses two different mutations to exercise `prange`. A `co_names`-only
+  substitution (all `range` references) now twins and compiles the replaced function.
+  The selective helper writes a new `LOAD_GLOBAL` operand byte into CPython `co_code`.
+  x2 does not execute CPython instructions, and the opaque x2 `co_code` layout holds
+  different instructions and offsets; `code.replace()` cannot apply that mutation
+  (ADR 0011). The two workers went from 56 errors to seven, all at that byte patch.
+  As a check, deriving the selected `range` spans from the original CPython
+  `LOAD_GLOBAL` instructions and recompiling the same source with only those names
+  changed makes all 61 worker tests match CPython (three skips, no failures; the test
+  assertions are unchanged). The adapter is not shipped: this is a limitation of
+  the test's construction, not the `prange` API.
+- **List typing.** numba interns bound methods with weak references. When it refines a
+  receiver type, its copied bound method can survive until x2's tracing GC runs. A later
+  lookup can reuse that copy, whose method template captured the old receiver; using it
+  can omit an integer-to-float cast before native list storage. CPython usually frees the
+  copy immediately, but explicitly retaining it reproduces the bug on CPython too. The
+  wheel patch makes both bound-method template factories use the active template's
+  receiver. No C API or collection semantics change.

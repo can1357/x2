@@ -12,7 +12,7 @@ use objects::{
 use vm::VmThread;
 use vm::code::Code;
 
-use super::{CODE, CODE_STAND_IN, CODE_UNIT, CodePermission, FLAG_REF, MAX_DEPTH, Options};
+use super::{CODE, CODE_STAND_IN, CODE_TWIN, CODE_UNIT, CodePermission, FLAG_REF, MAX_DEPTH, Options};
 
 struct Reference {
     index: u32,
@@ -430,11 +430,16 @@ impl Writer {
         Ok(())
     }
 
-    /// A code object (ADR 0079): its unit's `compiler::cache` blob, or for a stand-in the
-    /// `types.CodeType` fields it was built from (referenceable once rebuilt, like a slice).
+    /// A code object (ADR 0079): its unit's `compiler::cache` blob, or the reported fields
+    /// of a stand-in or twin (the latter also records its original code object).
     fn code(&mut self, rt: &mut Rt, code: Gc<Code>, depth: usize, flag: u8) -> PyResult<()> {
         if let Some(fields) = code.stand_in() {
-            self.data.extend_from_slice(&[CODE | flag, CODE_STAND_IN]);
+            let kind = if code.twin_original().is_some() {
+                CODE_TWIN
+            } else {
+                CODE_STAND_IN
+            };
+            self.data.extend_from_slice(&[CODE | flag, kind]);
             self.tasks.push(Task::Complete(code.value(rt)));
             self.tasks.push(Task::Object(fields.value(rt), depth + 1));
             return Ok(());

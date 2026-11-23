@@ -1,0 +1,6 @@
+x2-expect 1
+source db1512b0cd2ce32a65dfcb9085b1d0d6648108a5157c9afe9bf12d1bb0ae34da
+exit 0
+exception -
+stdout 21
+name replacement: -3

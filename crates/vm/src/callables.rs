@@ -795,18 +795,22 @@ fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
-/// `co_code` (and `_co_code_adaptive`): a stand-in's given bytes; for compiled code x2's
-/// opaque bytecode ([`opaque_co_code`], ADR 0011), remembered so `types.CodeType(...)` can map
-/// it back to this code object.
+/// `co_code` (and `_co_code_adaptive`): the given bytes of a stand-in or twin, or x2's
+/// opaque bytecode ([`opaque_co_code`], ADR 0011). Remember executable code for field round trips.
 fn co_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = prepared_code(rt, this)?;
     if let Some(value) = stand_in_field(code, 6) {
+        if code.twin_original().is_some() {
+            // Heap addresses are 16-byte aligned; the remaining bits fit in a small int.
+            let key = Value::int((this.addr() >> 4) as i64).expect("aligned code identity");
+            remember_handed_out(rt, &HANDED_OUT_TWINS, key, code)?;
+        }
         return Ok(value);
     }
     let opaque = opaque_co_code(code);
     rooted(rt, 1, |rt, slots| {
         slots.set(0, objects::bytes::from_bytes(rt, &opaque)?);
-        remember_handed_out(rt, code, slots[0])?;
+        remember_handed_out(rt, &HANDED_OUT, slots[0], code)?;
         Ok(slots[0])
     })
 }
@@ -825,6 +829,10 @@ const HANDED_OUT_LIMIT: usize = 64;
 /// The per-interpreter dict from opaque `co_code` bytes to the code object that handed them
 /// out, oldest first, at most [`HANDED_OUT_LIMIT`] entries.
 static HANDED_OUT: StateKey = StateKey::new("code.handed_out");
+
+/// A separate bounded registry keyed by twin identity: distinct twins can report identical
+/// CPython bytecode, so recovering the native body requires examining the other fields too.
+static HANDED_OUT_TWINS: StateKey = StateKey::new("code.handed_out_twins");
 
 /// x2's opaque `co_code` for compiled code (ADR 0011): each payload byte as the argument of
 /// a CPython `NOP` unit. The payload is a tag, the canonical code words (little-endian) and a
@@ -900,21 +908,26 @@ fn execution_digest(code: Gc<Code>) -> u64 {
     hasher.finish()
 }
 
-/// Records that `code` handed out the opaque `co_code` `bytes` (most recent last, the oldest
-/// entry dropped past [`HANDED_OUT_LIMIT`]).
-fn remember_handed_out(rt: &mut Rt, code: Gc<Code>, bytes: Value) -> PyResult<()> {
+/// Records that `code` handed out its bytecode (most recent last, the oldest entry dropped
+/// past [`HANDED_OUT_LIMIT`]).
+fn remember_handed_out(
+    rt: &mut Rt,
+    state: &'static StateKey,
+    key: Value,
+    code: Gc<Code>,
+) -> PyResult<()> {
     // SAFETY: native methods execute on the VM's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let mut registry = vm.state(&HANDED_OUT);
+    let mut registry = vm.state(state);
     if registry.is_unbound() {
         registry = dict::new(&mut vm.rt)?;
-        vm.set_state(&HANDED_OUT, registry);
+        vm.set_state(state, registry);
     }
     let registry = Gc::<Dict>::exact(registry).expect("the handed-out registry is a dict");
     let rt = &mut vm.rt;
     let value = code.value(rt);
-    dict::setitem(rt, registry, bytes, value)?;
-    dict::move_to_end(rt, registry, bytes, true)?;
+    dict::setitem(rt, registry, key, value)?;
+    dict::move_to_end(rt, registry, key, true)?;
     if dict::len(registry) > HANDED_OUT_LIMIT {
         let mut cursor = 0;
         if let Some((oldest, _)) = dict::next_item(registry, &mut cursor) {
@@ -934,6 +947,53 @@ fn handed_out(rt: &mut Rt, bytes: Value) -> PyResult<Option<Gc<Code>>> {
     }
     let registry = Gc::<Dict>::exact(registry).expect("the handed-out registry is a dict");
     Ok(dict::lookup(&mut vm.rt, registry, bytes)?.and_then(Gc::<Code>::downcast))
+}
+
+/// Whether these constructor fields round-trip a twin, including fields code equality ignores.
+fn same_twin_fields(rt: &mut Rt, twin: Gc<Code>, fields: &[Value; 18]) -> PyResult<bool> {
+    let given = twin.stand_in().expect("twin has reported fields");
+    // Compare the bytecode first, then the metadata, then (possibly recursive) constants.
+    for index in [6, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 7] {
+        if !constant_equal(rt, tuple::item(given, index), fields[index])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Copies a recently handed-out twin whose complete field set was passed to `types.CodeType`.
+fn handed_out_twin(rt: &mut Rt, fields: &[Value; 18]) -> PyResult<Option<Value>> {
+    // SAFETY: native methods execute on the VM's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let registry = vm.state(&HANDED_OUT_TWINS);
+    let Some(registry) = Gc::<Dict>::exact(registry) else {
+        return Ok(None);
+    };
+    let mut cursor = 0;
+    let rt = &mut vm.rt;
+    while let Some((_, value)) = dict::next_item(registry, &mut cursor) {
+        let twin = Gc::<Code>::downcast(value).expect("handed-out twin");
+        let copy = rooted(rt, 1, |rt, roots| {
+            roots.set(0, value);
+            if same_twin_fields(rt, twin, fields)? {
+                copy_twin(rt, twin).map(Some)
+            } else {
+                Ok(None)
+            }
+        })?;
+        if copy.is_some() {
+            return Ok(copy);
+        }
+    }
+    Ok(None)
+}
+
+/// Copies a twin's native body and all its reported fields, without updating any cache.
+fn copy_twin(rt: &mut Rt, twin: Gc<Code>) -> PyResult<Value> {
+    // SAFETY: native methods execute on the VM's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let code = code::replace(vm, twin, &CodeReplace::default())?;
+    Ok(code.value(&vm.rt))
 }
 
 /// A variable of a code object in CPython's fast-locals-plus order ([`locals_plus`]).
@@ -1763,7 +1823,7 @@ fn replace_code(
     }
     let code = prepared_code(rt, this)?;
     if let Some(fields) = code.stand_in() {
-        return replace_stand_in(rt, method, fields, args, kwnames);
+        return replace_stand_in(rt, method, code, fields, args, kwnames);
     }
     let mut replacement = Replacement::default();
     for (index, &value) in args.iter().enumerate() {
@@ -1832,7 +1892,24 @@ fn finish_replace(rt: &mut Rt, code: Gc<Code>, mut replacement: Replacement) -> 
     }
     // SAFETY: native methods execute on the VM's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let copy = code::replace(vm, code, &replacement.changes)?;
+    let changes = &replacement.changes;
+    let copy = code::replace(vm, code, changes)?;
+    // A name-only copy can still use the source's CPython instructions: both
+    // instruction streams only need the corresponding name operands rebound.
+    let source = code.name_source();
+    if (replacement.names.is_some() || source.is_some())
+        && replacement.varnames.is_none()
+        && replacement.freevars.is_none()
+        && replacement.cellvars.is_none()
+        && changes.consts.is_none()
+        && changes.name.is_none()
+        && changes.qualname.is_none()
+        && changes.filename.is_none()
+        && changes.first_line.is_none()
+        && changes.flags.is_none()
+    {
+        Code::set_name_source(copy, &vm.rt, source.unwrap_or(code));
+    }
     Ok(copy.value(&vm.rt))
 }
 
@@ -1908,11 +1985,9 @@ const CODE_FIELD_KINDS: [CodeField; 18] = [
 /// CPython's message for an invalid combination `_PyCode_Validate` rejects.
 const CODE_BAD_CALL: &str = "Objects/codeobject.c:465: bad argument to internal function";
 
-/// Builds a code object from the 18 `types.CodeType` fields (`code_new_impl` and
-/// `_PyCode_Validate`'s checks with CPython's messages): a stand-in
-/// ([`code::new_stand_in`]) for empty or all-zero bytecode, the refusal of ADR 0011
-/// otherwise.
-fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
+/// Checks the 18 `types.CodeType` fields with `code_new_impl` and `_PyCode_Validate`'s
+/// messages, canonicalising integer arguments through `__index__`.
+fn validate_code_fields(rt: &mut Rt, fields: &mut [Value; 18]) -> PyResult<[i64; 18]> {
     let mut ints = [0_i64; 18];
     for (index, kind) in CODE_FIELD_KINDS.iter().enumerate() {
         let value = fields[index];
@@ -1962,7 +2037,7 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
         Gc::<Tuple>::downcast(fields[index]).expect("checked above")
     };
     for index in [8, 9, 16, 17] {
-        let names = tuple_at(&fields, index);
+        let names = tuple_at(fields, index);
         for item in tuple::as_slice(&names) {
             if Gc::<Str>::downcast(*item).is_none() {
                 let actual = rt.type_name(*item);
@@ -1973,8 +2048,7 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
             }
         }
     }
-    let (argcount, posonly, kwonly, nlocals, stacksize, flags) =
-        (ints[0], ints[1], ints[2], ints[3], ints[4], ints[5]);
+    let [argcount, posonly, kwonly, nlocals, stacksize, flags, ..] = ints;
     if argcount < posonly || stacksize < 0 || flags < 0 {
         return Err(rt.raise(Exc::SystemError, CODE_BAD_CALL));
     }
@@ -1982,13 +2056,29 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
     if code_length % 2 != 0 {
         return Err(rt.raise(Exc::ValueError, "code: co_code is malformed"));
     }
-    let varnames = i64::try_from(tuple::len(tuple_at(&fields, 9))).unwrap_or(i64::MAX);
+    let varnames = i64::try_from(tuple::len(tuple_at(fields, 9))).unwrap_or(i64::MAX);
     let total = argcount + kwonly + i64::from(flags & 0x4 != 0) + i64::from(flags & 0x8 != 0);
     if varnames < total {
         return Err(rt.raise(Exc::ValueError, "code: co_varnames is too small"));
     }
     if nlocals != varnames {
         return Err(rt.raise(Exc::ValueError, "code: co_nlocals != len(co_varnames)"));
+    }
+    Ok(ints)
+}
+
+/// Constructs an executable copy for known bytecode; otherwise only empty or all-zero
+/// CPython bytecode can construct a stand-in (ADR 0011).
+fn code_from_fields(
+    rt: &mut Rt,
+    mut fields: [Value; 18],
+    source_twin: Option<Gc<Code>>,
+) -> PyResult<Value> {
+    let ints = validate_code_fields(rt, &mut fields)?;
+    if let Some(twin) = source_twin
+        && same_twin_fields(rt, twin, &fields)?
+    {
+        return copy_twin(rt, twin);
     }
     // x2's opaque bytecode, read from a code object: the fields applied to that code object
     // as `replace` applies them (`types.CodeType(*[getattr(c, name) for name in ...])`).
@@ -1998,6 +2088,9 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
             replace_argument(rt, "code", original, key, value, &mut replacement)?;
         }
         return finish_replace(rt, original, replacement);
+    }
+    if let Some(twin) = handed_out_twin(rt, &fields)? {
+        return Ok(twin);
     }
     // Empty or all-zero bytecode (CPython `CACHE` entries: Cython's carrier for its line
     // table) builds a stand-in; real CPython bytecode is refused (ADR 0011).
@@ -2009,16 +2102,20 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
     if !carrier {
         return Err(bytecode_unavailable(rt));
     }
-    if stacksize == 0 {
+    new_stand_in(rt, fields, ints)
+}
+
+fn new_stand_in(rt: &mut Rt, mut fields: [Value; 18], ints: [i64; 18]) -> PyResult<Value> {
+    if ints[4] == 0 {
         fields[4] = Value::int(1).expect("small int");
     }
     let names = tuple::from_slice(rt, &fields)?;
     let unsigned = |value: i64| u32::try_from(value).unwrap_or(0);
     let spec = code::StandIn {
-        argcount: unsigned(argcount),
-        posonly: unsigned(posonly),
-        kwonly: unsigned(kwonly),
-        flags: unsigned(flags),
+        argcount: unsigned(ints[0]),
+        posonly: unsigned(ints[1]),
+        kwonly: unsigned(ints[2]),
+        flags: unsigned(ints[5]),
         first_line: ints[13],
         filename: fields[10],
         name: fields[11],
@@ -2031,11 +2128,39 @@ fn code_from_fields(rt: &mut Rt, mut fields: [Value; 18]) -> PyResult<Value> {
     Ok(code.value(&vm.rt))
 }
 
-/// `code.replace(**kwargs)` of a stand-in: a new stand-in from its fields with the given ones
-/// replaced (CPython validates the result as it validates `types.CodeType`).
+/// Restores reported code fields from `marshal`, independently of the handed-out registry.
+///
+/// Without a native body these bytes are display-only; with one they describe a twin of
+/// that already decoded code object. The reporting fields never supply native instructions.
+pub fn unmarshal_code_fields(rt: &mut Rt, tuple: Gc<Tuple>, twin: bool) -> PyResult<Value> {
+    if tuple::len(tuple) != CODE_FIELDS.len() + usize::from(twin) {
+        return Err(rt.raise(Exc::ValueError, "bad marshal data (invalid code object fields)"));
+    }
+    let mut fields = core::array::from_fn(|index| tuple::item(tuple, index));
+    let ints = validate_code_fields(rt, &mut fields)?;
+    if !twin {
+        return new_stand_in(rt, fields, ints);
+    }
+    let original = tuple::item(tuple, code::TWIN_ORIGINAL);
+    let Some(original) = Gc::<Code>::downcast(original) else {
+        return Err(rt.raise(Exc::ValueError, "bad marshal data (invalid twin body)"));
+    };
+    code::prepare_rt(rt, original)?;
+    if original.twin_original().is_some() {
+        return Err(rt.raise(Exc::ValueError, "bad marshal data (invalid twin body)"));
+    }
+    // SAFETY: marshal reads code fields on the VM's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let twin = code::build_twin(vm, original, &fields)?;
+    Ok(twin.value(&vm.rt))
+}
+
+/// `code.replace(**kwargs)` of a stand-in or a twin (CPython validates the result as it
+/// validates `types.CodeType`). An unchanged twin keeps its executable body.
 fn replace_stand_in(
     rt: &mut Rt,
     method: &str,
+    code: Gc<Code>,
     fields: Gc<Tuple>,
     args: &[Value],
     kwnames: Value,
@@ -2056,11 +2181,11 @@ fn replace_stand_in(
         };
         values[position] = value;
     }
-    code_from_fields(rt, values)
+    code_from_fields(rt, values, code.twin_original().map(|_| code))
 }
 
-/// `types.CodeType(...)`: CPython's argument checks; a stand-in for empty bytecode (what
-/// Cython builds to carry names and lines), the refusal ADR 0011 gives otherwise.
+/// `types.CodeType(...)`: CPython's argument checks and the applicable round trip or
+/// stand-in from ADRs 0011 and 0181.
 fn code_new(rt: &mut Rt, _class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     if Gc::<Tuple>::downcast(kwnames).is_some_and(|names| tuple::len(names) != 0) {
         return Err(rt.raise(Exc::TypeError, "code() takes no keyword arguments"));
@@ -2081,7 +2206,7 @@ fn code_new(rt: &mut Rt, _class: Value, args: &[Value], kwnames: Value) -> PyRes
     let empty = tuple::from_slice(rt, &[])?;
     let mut fields = [empty; 18];
     fields[..count].copy_from_slice(args);
-    code_from_fields(rt, fields)
+    code_from_fields(rt, fields, None)
 }
 
 static CODE_METHODS: &[MethodDef] = &[

@@ -580,6 +580,8 @@ struct Analyses {
     live: OnceCell<Option<LiveSets>>,
     /// The twin [`new_twin`] made of this code (ADR 0181), or `None`; traced with the code.
     twin: ValueCell,
+    /// The compiled source of a copy with only `co_names` changed (ADR 0181).
+    name_source: ValueCell,
     /// The string or AST this code was compiled from, when kept for twins
     /// ([`twin::retain`]); shared by every code object of one compilation.
     source: OnceCell<Arc<twin::Retained>>,
@@ -591,6 +593,7 @@ impl Default for Analyses {
             collector: OnceCell::new(),
             live: OnceCell::new(),
             twin: ValueCell::new(Value::NONE),
+            name_source: ValueCell::new(Value::NONE),
             source: OnceCell::new(),
         }
     }
@@ -624,6 +627,7 @@ unsafe impl HeapObject for Code {
         // SAFETY: a non-null `analyses` is this code's live box.
         if let Some(analyses) = unsafe { self.analyses.get().as_ref() } {
             tracer.value(analyses.twin.get());
+            tracer.value(analyses.name_source.get());
         }
         for site in self.sites_table(&self.attr) {
             tracer.value(site.name);
@@ -750,6 +754,18 @@ impl Code {
         (tuple::len(fields) > TWIN_ORIGINAL)
             .then(|| Gc::<Self>::downcast(tuple::item(fields, TWIN_ORIGINAL)))
             .flatten()
+    }
+
+    /// The unchanged code to twin from after a name-only `replace` (ADR 0181).
+    pub(crate) fn name_source(&self) -> Option<Gc<Self>> {
+        // SAFETY: a non-null `analyses` is this code's live box.
+        let analyses = unsafe { self.analyses.get().as_ref() }?;
+        Gc::<Self>::downcast(analyses.name_source.get())
+    }
+
+    /// Keeps the source of a name-only copy. Later replacements share the same source.
+    pub(crate) fn set_name_source(code: Gc<Self>, rt: &Rt, source: Gc<Self>) {
+        code.analyses().name_source.set(rt, code, source.value(rt));
     }
 
     /// The input this code object was compiled from, when kept ([`twin::retain`]).
@@ -2899,16 +2915,25 @@ pub const TWIN_ORIGINAL: usize = 18;
 /// # Errors
 /// Allocation failure.
 pub fn new_twin(vm: &mut VmThread, code: Gc<Code>, fields: &[Value; 18]) -> PyResult<Gc<Code>> {
-    rooted(vm, 2, |vm, roots| {
+    let copy = build_twin(vm, code, fields)?;
+    code.analyses().twin.set(&vm.rt, code, copy.value(&vm.rt));
+    Ok(copy)
+}
+
+/// Restores a twin reporting `fields` without changing the original's source-derived cache.
+pub(crate) fn build_twin(
+    vm: &mut VmThread,
+    code: Gc<Code>,
+    fields: &[Value; 18],
+) -> PyResult<Gc<Code>> {
+    rooted(vm, 1, |vm, roots| {
         let mut items = [Value::NONE; TWIN_ORIGINAL + 1];
         items[..TWIN_ORIGINAL].copy_from_slice(fields);
         items[TWIN_ORIGINAL] = code.value(&vm.rt);
         // `fields` are the caller's roots; the tuple is ours while the copy allocates.
         roots.set(0, tuple::from_slice(&mut vm.rt, &items)?);
         let copy = replace(vm, code, &CodeReplace::default())?;
-        roots.set(1, copy.value(&vm.rt));
         copy.stand_in.set(&vm.rt, copy, roots[0]);
-        code.analyses().twin.set(&vm.rt, code, roots[1]);
         Ok(copy)
     })
 }

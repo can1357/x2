@@ -1,5 +1,8 @@
 # 0079 — `marshal` writes x2 code objects; `sys.implementation.cache_tag` is `x2-315`
 
+> Amended for ADR 0181: `marshal` records both the reporting fields and the original code
+> object of a CPython bytecode twin.
+
 ## Context
 
 ADR 0028 set `sys.implementation.cache_tag = None` because `marshal` could not write code
@@ -27,9 +30,15 @@ and on marshalled code:
     `vm::code::load`; any rejection is `ValueError: bad marshal data (invalid x2 code
     object)`.
   - `1`: a stand-in code object (`types.CodeType(...)` without x2 bytecode, ADR 0071): the
-    tuple of the 18 `types.CodeType` fields it was built from, as an ordinary marshal object;
-    loading calls `types.CodeType(*fields)`. Like a slice, the code is referenceable only once
-    rebuilt.
+    tuple of the 18 `types.CodeType` fields it was built from, as an ordinary marshal object.
+    Loading checks the fields and builds a new stand-in; its reported bytes are inert.
+  - `2`: a CPython bytecode twin (ADR 0181): the same tuple, followed by the original code
+    object as its last item. A compiled original is verified as kind `0`; an original with
+    no x2 body is kind `1`. Loading checks the fields and copies that body, not the
+    CPython bytes. It needs neither source nor a local `co_code` registry entry and does
+    not populate the original's source-derived twin cache.
+
+  Like slices, kinds `1` and `2` become referenceable once rebuilt.
 
   A code object is registered for `FLAG_REF` like any other value (version 3 and later), so
   `(code, code)` loads as one object, as on CPython. Every version writes code objects; code

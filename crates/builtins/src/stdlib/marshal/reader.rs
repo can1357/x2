@@ -12,7 +12,8 @@ use objects::{
 use vm::VmThread;
 
 use super::{
-    CODE, CODE_STAND_IN, CODE_UNIT, CodePermission, FLAG_REF, MAX_DEPTH, bad_data, named_call,
+    CODE, CODE_STAND_IN, CODE_TWIN, CODE_UNIT, CodePermission, FLAG_REF, MAX_DEPTH, bad_data,
+    named_call,
 };
 
 /// A pinned immutable input, a retained buffer export, or a binary file protocol.
@@ -104,8 +105,11 @@ enum Frame {
         next: usize,
         reference: Option<usize>,
     },
-    /// A stand-in code object, awaiting its `types.CodeType` fields.
-    StandIn { reference: Option<usize> },
+    /// A stand-in or twin, awaiting its fields tuple.
+    CodeFields {
+        reference: Option<usize>,
+        twin: bool,
+    },
 }
 
 enum Frozen {
@@ -446,9 +450,12 @@ impl Reader {
                         let vm = unsafe { VmThread::from_rt(rt) };
                         vm::code::load(vm, &unit)?.value(&vm.rt)
                     }
-                    CODE_STAND_IN => {
+                    kind @ (CODE_STAND_IN | CODE_TWIN) => {
                         let reference = self.reserve_pending(rt, flag)?;
-                        return Ok(Item::Open(Frame::StandIn { reference }));
+                        return Ok(Item::Open(Frame::CodeFields {
+                            reference,
+                            twin: kind == CODE_TWIN,
+                        }));
                     }
                     _ => return Err(bad_data(rt, "unknown code object kind")),
                 }
@@ -587,16 +594,12 @@ impl Reader {
                     }))
                 }
             }
-            Frame::StandIn { reference } => {
+            Frame::CodeFields { reference, twin } => {
                 let fields = value.ok_or_else(|| null_object(rt, "code"))?;
                 let Some(fields) = Gc::<Tuple>::exact(fields) else {
                     return Err(bad_data(rt, "invalid code object fields"));
                 };
-                let arguments: Vec<Value> = (0..tuple::len(fields))
-                    .map(|index| tuple::item(fields, index))
-                    .collect();
-                let ty = rt.ty(BuiltinType::Code);
-                let value = typeops::call_type(rt, ty, &arguments, Value::NONE)?;
+                let value = vm::callables::unmarshal_code_fields(rt, fields, twin)?;
                 black_box(fields);
                 self.complete_reference(rt, reference, value)?;
                 Ok(Feed::Complete(Item::Value(value)))

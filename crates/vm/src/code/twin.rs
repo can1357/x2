@@ -5,7 +5,8 @@
 //! [`compiler::cpython`]. The source is the code's file: it is recompiled with this
 //! interpreter's options, and the function's recompiled unit must equal the live code
 //! ([`super::to_unit`]), so stale or modified code gets an error rather than bytecode for
-//! other code. Constant folding runs on this runtime's arithmetic ([`RuntimeFold`]).
+//! other code. A name-only replacement twins the original and rebinds the emitted names.
+//! Constant folding runs on this runtime's arithmetic ([`RuntimeFold`]).
 
 use core::fmt::Write as _;
 use std::sync::Arc;
@@ -87,14 +88,17 @@ pub fn retain(code: Gc<Code>, input: Retained) {
 ///
 /// # Errors
 /// `NotImplementedError` when no twin can be made: the source file cannot be read or no
-/// longer matches the code, the code object was changed after compilation or compiled from
-/// a string, or the function uses a construct the emitter does not cover.
+/// longer matches the code, the code object was changed beyond name substitutions after
+/// compilation, the source of string code was not kept, or the emitter cannot cover it.
 pub fn cpython_code(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Gc<Code>> {
     if code.twin_original().is_some() {
         return Ok(code);
     }
     if let Some(twin) = code.cached_twin() {
         return Ok(twin);
+    }
+    if let Some(source) = code.name_source() {
+        return renamed_twin(vm, code, source);
     }
     let emitted = emit(vm, code)?;
     build(vm, &emitted, Some(code), code.filename())
@@ -366,6 +370,39 @@ fn build(
             new_stand_in(vm, &spec)?
         };
         new_twin(vm, live, &fields)
+    })
+}
+
+/// The emitted CPython name table, with native `co_names` substitutions applied by name.
+fn renamed_twin(vm: &mut VmThread, code: Gc<Code>, source: Gc<Code>) -> PyResult<Gc<Code>> {
+    let original = cpython_code(vm, source)?;
+    let reported = original.stand_in().expect("twin fields");
+    let mut fields = core::array::from_fn(|index| tuple::item(reported, index));
+    let names = Gc::<Tuple>::exact(fields[8]).expect("twin name tuple");
+    let before = Gc::<Tuple>::exact(source.names()).expect("source names");
+    let after = Gc::<Tuple>::exact(code.names()).expect("replacement names");
+    let changes = tuple::as_slice(&before)
+        .iter()
+        .copied()
+        .zip(tuple::as_slice(&after).iter().copied())
+        .filter(|(old, new)| old != new);
+    let len = tuple::len(names);
+    rooted(vm, len + 1, |vm, roots| {
+        for (index, &name) in tuple::as_slice(&names).iter().enumerate() {
+            let text = Gc::<Str>::exact(name).expect("reported name is a string");
+            let value = changes
+                .clone()
+                .find_map(|(old, new)| {
+                    let old = Gc::<Str>::exact(old).expect("native name is a string");
+                    (old == text || string::code_points(old).eq(string::code_points(text)))
+                        .then_some(new)
+                })
+                .unwrap_or(name);
+            roots.set(index, value);
+        }
+        fields[8] = tuple::from_slice(&mut vm.rt, &roots[..len])?;
+        roots.set(len, fields[8]);
+        new_twin(vm, code, &fields)
     })
 }
 

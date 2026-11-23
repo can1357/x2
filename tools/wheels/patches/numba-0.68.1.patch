@@ -36,6 +36,23 @@ diff -r a/numba/_typeof.cpp b/numba/_typeof.cpp
      #ifndef Py_BUILD_CORE
          #define Py_BUILD_CORE 1
      #endif
+diff -r a/numba/cloudpickle/cloudpickle.py b/numba/cloudpickle/cloudpickle.py
+--- a/numba/cloudpickle/cloudpickle.py	2026-11-23 15:51:59.844325000 +0100
++++ b/numba/cloudpickle/cloudpickle.py	2026-11-23 18:13:22.316274110 +0100
+@@ -834,6 +834,13 @@
+ 
+ def _code_reduce(obj):
+     """code object reducer."""
++    if sys.implementation.name == "x2":
++        import marshal
++
++        # CodeType only round-trips x2's code fields in the sending process.
++        # Marshal carries the native instructions, including for bytecode twins.
++        return marshal.loads, (marshal.dumps(obj),)
++
+     # If you are not sure about the order of arguments, take a look at help
+     # of the specific type from types, for example:
+     # >>> from types import CodeType
 diff -r a/numba/core/base.py b/numba/core/base.py
 --- a/numba/core/base.py	2026-11-23 15:51:59.842555000 +0100
 +++ b/numba/core/base.py	2026-11-23 17:27:34.426038400 +0100
@@ -121,6 +138,31 @@ diff -r a/numba/core/pythonapi.py b/numba/core/pythonapi.py
                  )
              # Incref the dispatcher and cache it
              self.pyapi.incref(callee)
+diff -r a/numba/core/typing/templates.py b/numba/core/typing/templates.py
+--- a/numba/core/typing/templates.py	2026-11-23 15:51:59.835962000 +0100
++++ b/numba/core/typing/templates.py	2026-11-23 18:07:17.280934753 +0100
+@@ -1134,7 +1134,10 @@
+             _inline_overloads = self._inline_overloads
+             prefer_literal = self.prefer_literal
+ 
+-            def generic(_, args, kws):
++            def generic(template, args, kws):
++                # A refined, interned BoundFunction can keep this template's
++                # closure, but its receiver is the current template's `this`.
++                typ = template.this
+                 args = (typ,) + tuple(args)
+                 fnty = self._get_function_type(self.context, typ)
+                 sig = self._get_signature(self.context, fnty, args, kws)
+@@ -1221,7 +1224,8 @@
+             class MethodTemplate(AbstractTemplate):
+                 key = template_key
+ 
+-                def generic(_, args, kws):
++                def generic(template, args, kws):
++                    ty = template.this
+                     sig = method_resolver(self, ty, args, kws)
+                     if sig is not None and sig.recvr is None:
+                         sig = sig.replace(recvr=ty)
 diff -r a/numba/core/utils.py b/numba/core/utils.py
 --- a/numba/core/utils.py	2026-11-23 15:51:59.838140000 +0100
 +++ b/numba/core/utils.py	2026-11-23 17:27:34.425518773 +0100

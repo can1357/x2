@@ -850,6 +850,13 @@ print(f(np.arange(10.0)), f.nopython_signatures)
 def g(x, y):
     return x * 2 + y
 print(g(np.arange(3.0), 1.0))
+@numba.njit
+def h():
+    out = [42.0]
+    out.append(1)
+    out.extend((2, 3))
+    return out
+print(h())
 '''
 
 [[package]]

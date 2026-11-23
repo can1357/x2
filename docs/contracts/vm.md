@@ -882,13 +882,17 @@ co_flags co_argcount co_posonlyargcount co_kwonlyargcount co_nlocals co_varnames
 co_cellvars co_freevars co_names co_consts co_stacksize co_code co_linetable co_lines()
 co_positions() replace() __repr__` with the derivations in the `code` module docs.
 
-**Bytecode attributes.** CPython bytecode is unavailable for x2 code objects (ADR 0011): `co_code` and
+**Bytecode attributes.** CPython bytecode is unavailable for ordinary x2 code objects (ADR 0011): `co_code` and
 `_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying the canonical words and a layout digest;
 equal exactly for code that executes the same way). `co_linetable` encodes the same locations as `co_positions()`
 in CPython's location format, one code unit per x2 word, not per opaque `NOP`. `co_exceptiontable` is `b""`
 and `co_lnotab` is gone. `replace()` accepts the opaque bytecode and the code object's own location table;
 `types.CodeType(...)` maps opaque bytecode back to the code object that recently handed it out. Stand-ins
-report the table bytes they were given. Remote inspection reports the frame's names but no location or
+report the table bytes they were given. A CPython twin (ADR 0181) reports emitted CPython fields,
+but still runs the original x2 body. When a twin recently handed out its `co_code`, passing the full
+field set to `types.CodeType(...)` copies that twin. `twin.replace()` with unchanged fields copies it
+without relying on the registry. `marshal` carries the fields and body across processes (ADR 0079).
+Remote inspection reports the frame's names but no location or
 opcode if its location table exceeds 64 KiB. One code word is one two-byte code unit: `co_lines()` ranges,
 `f_lasti`, `tb_lasti` and monitoring offsets are `2 * pc`. `_varname_from_oparg(i)` is entry `i` of CPython's
 fast-locals-plus order (`callables::locals_plus`: `co_varnames`, the non-parameter cells, `co_freevars`); stand-ins raise
@@ -901,7 +905,9 @@ opaque_words}` give it the `co_consts`/`co_names` positions and the words inside
 cold sites and hot counters, the original's tables, the K block copied then patched; `CodeReplace`
 carries `name`, `qualname`, `filename`, `first_line`, `flags`, `consts` (`(tuple, K indices)`),
 `names` (a names tuple indexed like the original's, possibly longer; sites follow it by position),
-`slot_names`, `cells`. `callables` does the argument checks.
+`slot_names`, `cells`. `callables` does the argument checks. A name-only replacement can still be
+twinned: use the original verified twin and apply the corresponding substitutions to its
+CPython name table by spelling (ADR 0181).
 
 ### 11.2 `function` (`function::Function`, tag `Kind::Func`, one `__dict__` field)
 

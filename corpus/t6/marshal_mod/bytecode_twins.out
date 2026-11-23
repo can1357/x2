@@ -1,0 +1,6 @@
+x2-expect 1
+source 996f20c3429ac05197184e67132ed929a306a2e8318b7648b965adec2ef0a16a
+exit 0
+exception -
+stdout 20
+fresh process: 6 10

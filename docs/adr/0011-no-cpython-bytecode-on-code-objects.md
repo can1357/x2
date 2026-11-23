@@ -1,6 +1,6 @@
 # 0011 — Code objects expose no CPython bytecode
 
-> Amended by ADR 0094: `_varname_from_oparg`, the `co_lines()` unit (two bytes per word) and `dis`/`modulefinder` on x2 code. Amended by ADR 0181: `_x2.cpython_code` twins report CPython bytecode.
+> Amended by ADR 0094: `_varname_from_oparg`, the `co_lines()` unit (two bytes per word) and `dis`/`modulefinder` on x2 code. Amended by ADR 0181: `_x2.cpython_code` twins report CPython bytecode and round-trip their fields in-process.
 
 ## Context
 
@@ -37,6 +37,9 @@ Bytecode round trips:
   `co_code` was read most recently handed out builds that code object with the given fields,
   exactly as `replace` would (the `types.CodeType(*[getattr(c, name) for name in ...])` idiom).
   The registry holds those 64 code objects strongly, oldest dropped first.
+- Twins have a separate bounded registry (ADR 0181). Neither registry travels across
+  processes. Serializers sending x2 code by value should use `marshal` (ADR 0079), not
+  treat `co_code` as a self-contained executable payload.
 
 ## Evidence
 
