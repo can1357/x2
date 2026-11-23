@@ -260,6 +260,17 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         return other_call(rec, insn, callee);
     }
+    if insn.form == Op::CALL_METHOD && insn.c == 0 && vm::js_runtime::is_generator_next(callee)
+        && let Some(object) = iter::inlinable_generator(rec, receiver)
+        && object.kind() == GenKind::Generator && object.func().code().has_flags(CodeFlags::JS)
+        && object.func().code().exceptions().is_empty()
+        && let Some(g) = heap_ref(rec, insn.b)?
+    {
+        let target = value_ref(rec, callee_slot)?;
+        guard_identity(rec, target, callee)?;
+        access::gen_frame_guards(rec, g, object.func().code(), object.pc(), object.state())?;
+        return rec.push_gen_frame(g, receiver);
+    }
     // Keep the replayable, object-free lowering for simple generator expressions. A
     // non-virtual join feeds an actual generator frame, whose own traces collect its parts.
     let consumer = ConsumerKind::of(runtime(rec), insn, callee, receiver);

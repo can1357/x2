@@ -124,6 +124,8 @@ pub(crate) enum ReactionKind {
     /// module's evaluation fulfills (resolved, adopting a `then` export, for `import()`, `c`
     /// true; fulfilled for a static import), rejected with the evaluation's reason.
     Import = 8,
+    /// Direct JS await: send the fulfillment value or throw the rejection into driver `a`.
+    AwaitValue = 9,
 }
 
 impl ReactionKind {
@@ -137,6 +139,7 @@ impl ReactionKind {
             6 => Self::Combinator,
             7 => Self::WatchMain,
             8 => Self::Import,
+            9 => Self::AwaitValue,
             _ => return None,
         })
     }
@@ -270,6 +273,20 @@ pub(crate) fn resume_after(vm: &mut VmThread, p: Value, driver: Value) -> PyResu
         Value::UNDEFINED,
         Value::UNDEFINED,
     )
+}
+
+/// Await a value directly in the JS async-generator driver. Even a primitive
+/// schedules one FIFO job, but doesn't need a fulfilled promise to hold it.
+pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    if super::is_primitive(value) {
+        return host::enqueue(vm, Job {
+            kind: JobKind::Reaction(ReactionKind::AwaitValue, PromiseState::Fulfilled),
+            v: [driver, u, u, value],
+        });
+    }
+    let awaited = asyncfn::to_promise(vm, value)?;
+    push(vm, awaited, ReactionKind::AwaitValue, driver, u, u)
 }
 
 /// Records the coroutine or iterator driver promise `p` drives (`UNBOUND` clears it).
@@ -680,6 +697,11 @@ fn run_reaction(
                     settle_derived(vm, a, false, reason)
                 }
             }
+        }
+        ReactionKind::AwaitValue if fulfilled => asyncfn::step(vm, a, StepInput::Send(value)),
+        ReactionKind::AwaitValue => {
+            let exc = wrap_thrown(&mut vm.rt, value)?;
+            asyncfn::step(vm, a, StepInput::Throw(exc))
         }
         ReactionKind::Await => asyncfn::step(vm, a, StepInput::Send(Value::NONE)),
         ReactionKind::Adopt if fulfilled => resolve_unlocked(vm, a, value),

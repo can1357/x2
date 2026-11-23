@@ -67,6 +67,64 @@ fn expect(flags: &[&str], script: &Path, code: i32, stdout: &str) -> String {
     err
 }
 
+/// Compare missing send values, exhausted iterator results, and observable await
+/// ordering with Node. Exercise both the cold and hot paths at the same sites.
+#[test]
+fn generator_iteration_and_await_match_node() {
+    let dir = Scratch::new("generator_resume");
+    let script = dir.write("main.js", r#"
+function* values() {
+    for (let i = 0; i < 500; i++) {
+        const sent = yield i;
+        if (sent !== undefined) throw Error("wrong implicit send");
+    }
+}
+function* empty() {}
+let total = 0;
+for (const value of values()) total += value;
+const g = values();
+for (let i = 0; i < 500; i++) total += g.next().value;
+const end = g.next();
+const [a, b] = empty();
+console.log(total, end.done, end.value === undefined, a === undefined, b === undefined);
+async function* pieces() {
+    yield 1;
+    yield {then(resolve) { resolve(2); }};
+    yield* [3];
+    try { yield Promise.reject("bad"); } catch (e) { yield e; }
+}
+const events = [];
+const iter = pieces();
+const first = iter.next().then(x => events.push(x.value));
+queueMicrotask(() => events.push("tick"));
+first.then(async () => {
+    for await (const x of iter) events.push(x);
+    console.log(events.join(","));
+});
+"#);
+    let expected = "249500 true true true true\ntick,1,2,3,bad\n";
+    match Command::new("node").arg(&script).output() {
+        Ok(node) => {
+            assert!(node.status.success(), "{}", String::from_utf8_lossy(&node.stderr));
+            assert_eq!(node.stdout, expected.as_bytes());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("run node: {error}"),
+    }
+    let python = dir.write("main.py", r#"
+def values():
+    for i in range(500):
+        sent = yield i
+        assert sent is None
+it = values()
+print(sum(it), next(it, None) is None)
+"#);
+    for flags in [["--jit=off", "--baseline=off"], ["--jit=on", "--baseline=off"], ["--jit=on", "--baseline=on"]] {
+        expect(&flags, &script, 0, expected);
+        expect(&flags, &python, 0, "124750 True\n");
+    }
+}
+
 /// T1–T3: an async function runs eagerly up to its first `await`; every promise job runs in
 /// one checkpoint before any timer; thenable adoption takes V8's extra ticks.
 #[test]

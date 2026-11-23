@@ -608,6 +608,12 @@ pub(super) fn fused_row(
     .then(|| (unpack.a(), unpack.c()))
 }
 
+/// Whether the inline `ITER_NEXT_GEN` frame builder may use Python's implicit
+/// send value. JS callers dispatch to the VM to select the operand by language.
+pub(super) fn python_iter_resume(input: &super::Input<'_>) -> bool {
+    !input.code.has_flags(compiler::CodeFlags::JS)
+}
+
 /// How a `YIELD` template suspends its generator (`generator::suspend`'s fast variant).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct YieldPlan {

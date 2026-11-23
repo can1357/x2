@@ -2043,9 +2043,17 @@ impl Recorder {
                 self.put(base_slot + slot, value);
             }
         }
-        // The resume stores `None` (the value sent by `__next__`) in the send slot.
+        // A bare JS iterator step and Python __next__ have distinct missing values.
         if send != vm::generator::NO_SEND_SLOT {
-            self.put(base_slot + send as usize, IrRef::NONE);
+            let received = if (insn.op == Op::CALL_METHOD || (insn.op == Op::ITER_NEXT
+                && self.frames.last().is_some_and(|frame| frame.caller_code.has_flags(CodeFlags::JS))))
+                && code.has_flags(CodeFlags::JS) && object.state() == GenState::Suspended
+            {
+                self.kval(Value::UNDEFINED)?
+            } else {
+                IrRef::NONE
+            };
+            self.put(base_slot + send as usize, received);
         }
         Ok(())
     }
@@ -2066,6 +2074,15 @@ impl Recorder {
         let entry = self.emit(IrOp::FLOAD, IrType::VAL, g.0, Field::GenExc as u16)?;
         let none = self.kval(Value::NONE)?;
         self.guard(IrOp::EQ, entry, none)
+    }
+
+    fn js_iter_result(&mut self, item: IrRef, done: bool) -> RecResult<IrRef> {
+        let rt = access::runtime_mut(self);
+        let mut key = |text| objects::intern::intern_static(rt, text)
+            .map_err(|_| { rt.clear_exception(); Abort("iterator result key") });
+        let (value_key, done_key) = (key("value")?, key("done")?);
+        let done = self.constant(Value::from_bool(done))?;
+        fixed_dict::new(self, &[(value_key, item), (done_key, done)])
     }
 
     /// `YIELD` in an inlined generator body: the object is suspended as `suspend` leaves it
@@ -2115,6 +2132,11 @@ impl Recorder {
             }
         }
         let item = self.get_val(insn.a)?;
+        // A guard while building the virtual result must exit to the YIELD,
+        // before committing suspension, not to an already-completed next call.
+        let js_result = if self.frames.last().is_some_and(|f| {
+            decode(f.caller_code, f.ret_pc).is_some_and(|i| i.op == Op::CALL_METHOD)
+        }) { Some(self.js_iter_result(item, false)?) } else { None };
         // An int, float, bool or `None` holds no reference: keeping it in the image is
         // unobservable, and storing the register is cheaper than a constant.
         let immediate = matches!(
@@ -2184,7 +2206,7 @@ impl Recorder {
         if frame.task {
             return self.finish_task_step(frame.ret_pc, frame.ret_dst, item, 0);
         }
-        self.set(usize::from(frame.ret_dst), item);
+        self.set(usize::from(frame.ret_dst), js_result.unwrap_or(item));
         if let Some(asend) = asend {
             coro::asend_yielded(self, asend, g, registered)?;
         }
@@ -2225,6 +2247,9 @@ impl Recorder {
         } else {
             IrRef::NONE
         };
+        let js_result = if resumer.op == Op::CALL_METHOD {
+            Some(self.js_iter_result(value, true)?)
+        } else { None };
         for (field, t, bits) in [
             (Field::GenImageTop, IrType::U32, 0),
             (Field::GenState, IrType::U8, GenState::Finished as u32),
@@ -2261,7 +2286,9 @@ impl Recorder {
         if frame.task {
             return self.finish_task_step(frame.ret_pc, frame.ret_dst, value, 1);
         }
-        if resumer.op == Op::SEND {
+        if let Some(result) = js_result {
+            self.set(usize::from(frame.ret_dst), result);
+        } else if resumer.op == Op::SEND {
             self.set(usize::from(frame.ret_dst), value);
         }
         Ok(())
@@ -5709,6 +5736,7 @@ fn consumer_flags(code: Gc<Code>, pc: u32) -> u16 {
     match op {
         Some(Op::SEND) => 0,
         Some(Op::CALL) => vm::generator::INFO_CALL_RESUMER | wide,
+        Some(Op::CALL_METHOD) => vm::generator::INFO_JS_NEXT | vm::generator::INFO_CALL_RESUMER | wide,
         Some(Op::CALL_EX) => vm::generator::INFO_TASK_RESUMER | wide,
         _ => vm::generator::INFO_ITER_RESUMER | wide,
     }

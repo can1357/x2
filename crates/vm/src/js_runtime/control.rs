@@ -15,7 +15,7 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, att
 use super::ops_helpers::{get_prop, number_of};
 use super::{JS_ARRAY_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY,
     StateKey, TypeKey, call_this, int_value, is_callable, is_js_object, js_truthy,
-    name, new_str, put, registered, state_rt, type_error, vm_of};
+    name, new_str, registered, state_rt, type_error, vm_of};
 use crate::generator::AnyGen;
 use crate::state::VmThread;
 
@@ -560,7 +560,20 @@ fn js_step(rt: &mut Rt, iterator: Value, next: Value, read: bool) -> PyResult<Op
 fn loop_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
     // The iterator, not just its initial source, remains JS-aware: the array can
     // grow holes or inherit keys while the body is running.
-    bind_start(rt, value, None)
+    let method = iterator_property(rt, value)?;
+    if method == Some(state_rt(rt, &DEFAULT_ITERATOR))
+        && AnyGen::downcast(value).is_some_and(is_js_generator)
+    {
+        let key = name(rt, "next")?;
+        let next = get_prop(rt, value, key)?;
+        if super::is_generator_next(next) && AnyGen::downcast(value)
+            .is_some_and(|g| g.func().code().exceptions().is_empty()) {
+            return Ok(value);
+        }
+        // Cache the actual next once, including a getter's non-builtin result.
+        return binder(rt, value, next, JS);
+    }
+    bind_start_method(rt, value, None, method)
 }
 
 fn bind_next_native(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
@@ -569,15 +582,7 @@ fn bind_next_native(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
 
 fn bind_next_object(rt: &mut Rt, state: Value) -> PyResult<Value> {
     let item = bind_step(rt, state, 0, true)?;
-    abi::rooted(rt, 2, |rt, roots| {
-        let value = item.unwrap_or(Value::UNDEFINED);
-        roots.set(0, value);
-        let result = dict::with_capacity(rt, 2)?;
-        roots.set(1, result.value(rt));
-        put(rt, result, "value", value)?;
-        put(rt, result, "done", Value::from_bool(item.is_none()))?;
-        Ok(result.value(rt))
-    })
+    super::iterator_result(rt, item.unwrap_or(Value::UNDEFINED), item.is_none())
 }
 
 fn bind_rest(rt: &mut Rt, state: Value, index: usize) -> PyResult<Value> {
@@ -597,12 +602,13 @@ fn bind_rest(rt: &mut Rt, state: Value, index: usize) -> PyResult<Value> {
 
 /// A native `for…of` loop iterator which the scoped cleanup can close.
 pub(super) fn is_loop_iterator(rt: &Rt, value: Value) -> bool {
-    super::protos::is_array_iterator(rt, value)
+    AnyGen::downcast(value).is_some_and(is_js_generator)
+        || super::protos::is_array_iterator(rt, value)
         || (value.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(value)))
 }
 
 pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
-    if super::protos::is_array_iterator(rt, state) {
+    if AnyGen::downcast(state).is_some_and(is_js_generator) || super::protos::is_array_iterator(rt, state) {
         return iterator_close_source(rt, state);
     }
     if state.is_list() || instance::field(rt, state, BIND_KIND).as_int() != JS {

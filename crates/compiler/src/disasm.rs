@@ -486,10 +486,10 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
             _ => "0",
         }),
         Op::RESUME => f.write_str("START"),
-        Op::YIELD => f.write_str(if value == YIELD_DELEGATED {
-            "DELEGATED"
-        } else {
-            "VALUE"
+        Op::YIELD => f.write_str(match value {
+            YIELD_DELEGATED => "DELEGATED",
+            crate::opflags::YIELD_JS_AWAIT => "JS_AWAIT",
+            _ => "VALUE",
         }),
         Op::RAISE => f.write_str(match value {
             0 => "0",

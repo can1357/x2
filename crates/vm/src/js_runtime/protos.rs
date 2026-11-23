@@ -23,7 +23,7 @@ use super::{
     JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY, add_natives, arg, call_this, from_utf16, int_value,
     is_callable, js_compare_lt, js_strict_eq, js_to_number, js_to_string, js_truthy, new_str,
-    number_value, put, range_error, registered, rust_text, type_error, type_rt, utf16_units, vm_of,
+    number_value, range_error, registered, rust_text, type_error, type_rt, utf16_units, vm_of,
     TypeKey,
 };
 use crate::state::VmThread;
@@ -994,7 +994,7 @@ fn array_iter_next(rt: &mut Rt, iter: Value) -> PyResult<Option<Value>> {
 
 fn array_next_object(rt: &mut Rt, iter: Value) -> PyResult<Value> {
     let value = array_iter_next(rt, iter)?;
-    iter_result(rt, value.unwrap_or(Value::UNDEFINED), value.is_none())
+    super::iterator_result(rt, value.unwrap_or(Value::UNDEFINED), value.is_none())
 }
 
 fn array_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -2031,13 +2031,9 @@ static GENERATOR_METHODS: &[MethodDef] = &[
     method("throw", generator_throw),
 ];
 
-/// Builds a JS `{ value, done }` iterator-result dict.
-fn iter_result(rt: &mut Rt, value: Value, done: bool) -> PyResult<Value> {
-    let result = dict::new(rt)?;
-    let storage = Gc::<Dict>::exact(result).expect("fresh dict");
-    put(rt, storage, "value", value)?;
-    put(rt, storage, "done", Value::from_bool(done))?;
-    Ok(result)
+/// Identity of the pristine generator `next`, independent of prototype mutations.
+pub(super) fn is_generator_next(value: Value) -> bool {
+    matches!(descr::native_entry(value), Some(descr::NativeEntry::Bound { def, bound }) if bound.is_none() && core::ptr::eq(def, &GENERATOR_METHODS[0]))
 }
 
 fn generator_next(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -2053,7 +2049,7 @@ fn generator_next(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         arg(args, 1)
     };
     if generator.state() == crate::generator::GenState::Finished {
-        return iter_result(rt, Value::UNDEFINED, true);
+        return super::iterator_result(rt, Value::UNDEFINED, true);
     }
     let result = crate::generator::send(vm_of(rt), generator, send_val);
     generator_result(rt, result)
@@ -2071,7 +2067,7 @@ fn generator_return(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 1);
     if matches!(generator.state(), GenState::Created | GenState::Finished) {
         close(vm_of(rt), generator)?;
-        return iter_result(rt, value, true);
+        return super::iterator_result(rt, value, true);
     }
     let signal = super::asyncfn::return_signal(rt, value)?;
     let result = throw_args(vm_of(rt), generator, &[signal]);
@@ -2094,8 +2090,8 @@ fn generator_result(rt: &mut Rt, result: PyResult<crate::generator::Sent>) -> Py
     use crate::generator::Sent;
 
     match result {
-        Ok(Sent::Yielded(value)) => iter_result(rt, value, false),
-        Ok(Sent::Returned(value)) => iter_result(rt, value, true),
+        Ok(Sent::Yielded(value)) => super::iterator_result(rt, value, false),
+        Ok(Sent::Returned(value)) => super::iterator_result(rt, value, true),
         Err(raised) => {
             let exception = rt.exception_value();
             if !super::asyncfn::is_async_return(rt, exception) {
@@ -2103,7 +2099,7 @@ fn generator_result(rt: &mut Rt, result: PyResult<crate::generator::Sent>) -> Py
             }
             let value = super::asyncfn::signal_value(rt, exception);
             rt.clear_exception();
-            iter_result(rt, value, true)
+            super::iterator_result(rt, value, true)
         }
     }
 }

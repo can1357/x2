@@ -90,6 +90,28 @@ use crate::state::VmThread;
 
 /// The JS globals dict (`console`, `Math`, `undefined`, …) given to TS/JS modules as builtins.
 pub static JS_BUILTINS_KEY: StateKey = StateKey::new("js.builtins");
+/// Frozen keys shared by all native `{ value, done }` results in this interpreter.
+static ITERATOR_RESULT_TEMPLATE: StateKey = StateKey::new("js.IteratorResult.template");
+
+pub(super) fn iterator_result(rt: &mut Rt, value: Value, done: bool) -> PyResult<Value> {
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, value);
+        let mut template = state_rt(rt, &ITERATOR_RESULT_TEMPLATE);
+        if template.is_unbound() {
+            let keys = [name(rt, "value")?, name(rt, "done")?];
+            template = dict::literal_template(rt, keys.into_iter())?;
+            vm_of(rt).set_state(&ITERATOR_RESULT_TEMPLATE, template);
+        }
+        let template = Gc::<dict::FrozenDict>::downcast(template).expect("iterator result template");
+        dict::from_literal_template(rt, template, &[roots[0], Value::from_bool(done)])
+    })
+}
+
+/// Whether this is the native unmodified Generator.prototype.next function.
+pub fn is_generator_next(value: Value) -> bool {
+    protos::is_generator_next(value)
+}
+
 /// `Array.prototype`: methods dispatched for exact lists.
 pub static JS_ARRAY_PROTO_KEY: StateKey = StateKey::new("js.Array.prototype");
 /// `String.prototype`: methods dispatched for exact strings.

@@ -1660,7 +1660,12 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         chain_property(rec, proto, None, key, true)?
     } else if js_runtime::exact_property_dict(access::runtime(rec), object).is_some() {
         chain_property(rec, object, Some(insn.b), key, true)?
-    } else if js_checks_function_proto(rec, object) && AnyGen::downcast(object).is_none() {
+    } else if AnyGen::downcast(object).is_some() {
+        let receiver = rec.get(insn.b)?;
+        access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
+        let proto = vm(rec).state(&js_runtime::JS_GENERATOR_PROTO_KEY);
+        chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+    } else if js_checks_function_proto(rec, object) {
         let proto = js_runtime::function_proto(vm(rec));
         // The lookup order (prototype before Python attributes) is itself type sensitive.
         let version = access::runtime(rec).type_of(object).version.get();

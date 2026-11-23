@@ -2177,6 +2177,10 @@ impl<'a> Cx<'a> {
 
     /// `R[delegate] = await R[value]`, through the JS promise adapter.
     pub(crate) fn js_await(&mut self, value: Reg, delegate: Reg) {
+        if self.in_async_generator() {
+            self.e().abc(Op::YIELD, value, delegate, Flags(compiler::opflags::YIELD_JS_AWAIT));
+            return;
+        }
         self.call_with(Callee::Intrinsic(Intrinsic::JsAwait), &[value], delegate);
         self.delegate_js(delegate);
     }

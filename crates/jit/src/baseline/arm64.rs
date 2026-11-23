@@ -3473,6 +3473,7 @@ impl Compiler<'_, '_> {
     /// handled-exception entry linked), and the transfer continues at its resume point; a
     /// finished one exhausts the loop; anything else takes the generic step.
     fn iter_gen(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if !super::plan::python_iter_resume(&self.input) { return false; }
         if self.iter_target(pc, len, ins).is_none() {
             return false;
         }

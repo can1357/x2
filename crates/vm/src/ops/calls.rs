@@ -189,6 +189,14 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
             receiver_type,
         )
     };
+    if o.c() == 0 && js_runtime::is_generator_next(callee)
+        && let Some(object) = AnyGen::downcast(unsafe { st.r(o.b()) })
+        && object.kind() == GenKind::Generator && object.func().code().has_flags(CodeFlags::JS)
+        && object.func().code().exceptions().is_empty()
+        && matches!(object.state(), GenState::Created | GenState::Suspended)
+    {
+        return unsafe { generator::resume_js_next(st, o, object) };
+    }
     // SAFETY: the method window was prepared by LOAD_METHOD.
     let result = if let Some(result) = unsafe { join_generator(st, o, callee) } {
         result

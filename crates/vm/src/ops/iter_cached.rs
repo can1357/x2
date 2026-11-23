@@ -555,7 +555,19 @@ unsafe fn next_into(
 pub unsafe extern "C" fn iter_next(th: *mut Thread, iterator: Value, site: *mut IterCache) -> u64 {
     // SAFETY: slow! published the running thread and no other mutable Rt borrow exists.
     let rt = unsafe { Rt::from_thread(th) };
-    let result = container::next(rt, iterator);
+    let result = if let Some(object) = AnyGen::downcast(iterator)
+        && object.kind() == GenKind::Generator && object.func().code().has_flags(compiler::CodeFlags::JS)
+    {
+        // Same protocol as ITER_NEXT_GEN even before the site quickens.
+        let vm = unsafe { crate::state::VmThread::from_rt(rt) };
+        let js = unsafe { crate::function::frame_function(crate::frame::header((*th).base, abi::FUNC_SLOT)) }.code().has_flags(compiler::CodeFlags::JS);
+        generator::send(vm, object, generator::iter_send_value(object, js)).map(|step| match step {
+            generator::Sent::Yielded(item) => Some(item),
+            generator::Sent::Returned(_) => None,
+        })
+    } else {
+        container::next(rt, iterator)
+    };
     if result.is_ok() {
         // SAFETY: the active frame's function roots this fixed-size site array.
         unsafe { specialize(th, iterator, site) };

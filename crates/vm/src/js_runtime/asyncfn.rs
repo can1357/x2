@@ -20,7 +20,7 @@
 //! it. Frames compiled from JS are therefore only ever resumed by this driver.
 
 use abi::Value;
-use objects::dict::{self, Dict};
+use objects::dict::Dict;
 use objects::list::{self, List};
 use objects::typeobj::Type;
 use objects::{
@@ -32,7 +32,7 @@ use super::ops_helpers::{get_prop, js_truthy};
 use super::promise::{self, PromiseState};
 use super::{
     JS_THROWN_VALUE_TYPE, arg, call_this, host, host_asyncio, is_callable, is_js_instance, name,
-    put, registered, type_error, vm_of,
+    registered, type_error, vm_of,
 };
 use crate::coro;
 use crate::generator::{self, AnyGen, GenKind, GenState, Sent};
@@ -625,7 +625,7 @@ pub(super) fn yield_next(vm: &mut VmThread, iterator: Value, received: Value) ->
         return call_this(&mut vm.rt, next, target, &[received]);
     }
     let (value, done) = sync_next(vm, iterator, Some(received))?;
-    iter_result(&mut vm.rt, value, done)
+    super::iterator_result(&mut vm.rt, value, done)
 }
 
 /// Forwards a synchronous delegating generator's `throw` or `return`.
@@ -640,7 +640,7 @@ pub(super) fn yield_abrupt(vm: &mut VmThread, iterator: Value, exception: Value)
         ("throw", unwrap_reason(&mut vm.rt, exception)?)
     };
     if let Some((value, done)) = sync_call(vm, iterator, method, value)? {
-        return iter_result(&mut vm.rt, value, done);
+        return super::iterator_result(&mut vm.rt, value, done);
     }
     if returning {
         return Err(vm.raise_propagating(exception));
@@ -723,7 +723,7 @@ static PYTHON_END: MethodDef = MethodDef::method("end", NativeFn::OneArg(python_
 
 /// A Python async iterator's item as `{ value, done: false }`.
 fn python_item(rt: &mut Rt, _: Value, item: Value) -> PyResult<Value> {
-    iter_result(rt, item, false)
+    super::iterator_result(rt, item, false)
 }
 
 /// A Python async iterator's `StopAsyncIteration` as `{ value: undefined, done: true }`; any
@@ -731,7 +731,7 @@ fn python_item(rt: &mut Rt, _: Value, item: Value) -> PyResult<Value> {
 fn python_end(rt: &mut Rt, _: Value, reason: Value) -> PyResult<Value> {
     let end = rt.ty(BuiltinType::StopAsyncIteration);
     if reason.is_heap() && mro::is_subtype(rt.type_of(reason), end) {
-        return iter_result(rt, Value::UNDEFINED, true);
+        return super::iterator_result(rt, Value::UNDEFINED, true);
     }
     let exception = super::wrap_thrown_value(rt, reason)?;
     Err(rt.raise_value(exception))
@@ -757,7 +757,7 @@ fn from_sync_return(vm: &mut VmThread, adapter: Value, value: Value) -> PyResult
     match sync_call(vm, iterator, "return", value) {
         Ok(Some((value, done))) => continuation(vm, iterator, value, done, false),
         Ok(None) => {
-            let result = iter_result(&mut vm.rt, value, true)?;
+            let result = super::iterator_result(&mut vm.rt, value, true)?;
             promise::resolved(vm, result)
         }
         Err(raised) => rejected_with(vm, raised),
@@ -883,12 +883,12 @@ static CLOSE_ON_REJECTION: MethodDef =
 
 /// `{ value, done: false }` of an awaited item.
 fn unwrap(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    iter_result(rt, value, false)
+    super::iterator_result(rt, value, false)
 }
 
 /// `{ value, done: true }` of an awaited completion value.
 fn unwrap_done(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    iter_result(rt, value, true)
+    super::iterator_result(rt, value, true)
 }
 
 /// A rejected item: closes the sync iterator (bound), then rethrows `reason`.
@@ -1193,9 +1193,22 @@ fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyR
 /// queue can go on), false when the frame suspended in an `await`.
 fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<bool> {
     let object = AnyGen::downcast(instance::field(&vm.rt, this, AG)).expect("raw async generator");
-    let result = match input {
-        StepInput::Send(value) => generator::send(vm, object, value),
-        StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
+    let mut input = input;
+    let result = loop {
+        let result = match input {
+            StepInput::Send(value) => generator::send(vm, object, value),
+            StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
+        };
+        if let Ok(Sent::Yielded(value)) = result && object.is_js_await() {
+            match abi::rooted(&mut vm.rt, 1, |rt, roots| {
+                roots.set(0, value);
+                promise::await_value(vm_of(rt), value, this)
+            }) {
+                Ok(()) => return Ok(false),
+                Err(_) => { input = StepInput::Throw(vm.rt.take_exception()); continue; }
+            }
+        }
+        break result;
     };
     let Some((kind, _, target)) = front(&vm.rt, this) else {
         return Ok(true);
@@ -1235,7 +1248,7 @@ fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<bool> {
 /// Settles a request answered by a yielded item.
 fn settle_item(vm: &mut VmThread, target: Value, kind: i64, item: Value) -> PyResult<()> {
     if kind & PY_VIEW == 0 {
-        let result = iter_result(&mut vm.rt, item, false)?;
+        let result = super::iterator_result(&mut vm.rt, item, false)?;
         return promise::fulfill(vm, target, result);
     }
     if kind & !PY_VIEW == RETURN {
@@ -1249,7 +1262,7 @@ fn settle_item(vm: &mut VmThread, target: Value, kind: i64, item: Value) -> PyRe
 /// Settles a request answered by completion with `value`.
 fn settle_done(vm: &mut VmThread, target: Value, kind: i64, value: Value) -> PyResult<()> {
     if kind & PY_VIEW == 0 {
-        let result = iter_result(&mut vm.rt, value, true)?;
+        let result = super::iterator_result(&mut vm.rt, value, true)?;
         return promise::fulfill(vm, target, result);
     }
     if kind & !PY_VIEW == RETURN {
@@ -1258,15 +1271,6 @@ fn settle_done(vm: &mut VmThread, target: Value, kind: i64, value: Value) -> PyR
     let _ = vm.rt.raise(Exc::StopAsyncIteration, objects::ErrArg::Empty);
     let exception = vm.rt.take_exception();
     promise::reject(vm, target, exception)
-}
-
-/// `{ value, done }`.
-fn iter_result(rt: &mut Rt, value: Value, done: bool) -> PyResult<Value> {
-    let result = dict::new(rt)?;
-    let target = Gc::<Dict>::exact(result).expect("fresh dict");
-    put(rt, target, "value", value)?;
-    put(rt, target, "done", Value::from_bool(done))?;
-    Ok(result)
 }
 
 /// A new `JsReturnSignal` carrying `value`.

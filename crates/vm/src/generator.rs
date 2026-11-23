@@ -703,11 +703,21 @@ impl AnyGen {
         if self.state() != GenState::Suspended {
             return None;
         }
+        let (op, a, c) = self.suspension_instruction();
+        (op == Op::YIELD as u8 && c == YIELD_DELEGATED as usize && a != 0).then_some(a)
+    }
+
+    pub(crate) fn is_js_await(self) -> bool {
+        let (op, _, c) = self.suspension_instruction();
+        op == Op::YIELD as u8 && c == compiler::opflags::YIELD_JS_AWAIT as usize
+    }
+
+    fn suspension_instruction(self) -> (u8, usize, usize) {
         let at = self.func().code().at(self.yield_pc());
         // SAFETY: `yield_pc` is an instruction start in this code (a `YIELD`, or the
         // instruction of a synthetic suspension, `GenCore::suspend_at`), possibly
         // WIDE-prefixed, and the verifier guarantees the core word follows a prefix.
-        let (op, a, c) = unsafe {
+        unsafe {
             let first = *at;
             if first.op_byte() == Op::WIDE as u8 {
                 let wide = Wide::new(first, *at.add(1));
@@ -715,8 +725,7 @@ impl AnyGen {
             } else {
                 (first.op_byte(), first.a(), first.c())
             }
-        };
-        (op == Op::YIELD as u8 && c == YIELD_DELEGATED as usize && a != 0).then_some(a)
+        }
     }
 }
 
@@ -1277,6 +1286,17 @@ pub unsafe fn resume_from_send(
     unsafe { resume_in_driver(st, o, object, sent, ret_dst, 0) }
 }
 
+/// No argument to a suspended JS generator's `next` denotes undefined. New
+/// frames take the internal initial None sentinel, and Python iterators send None.
+#[inline]
+pub(crate) fn iter_send_value(object: AnyGen, js_caller: bool) -> Value {
+    if js_caller && object.state() == GenState::Suspended && object.func().code().has_flags(CodeFlags::JS) {
+        Value::UNDEFINED
+    } else {
+        Value::NONE
+    }
+}
+
 /// Resumes a generator from `ITER_NEXT_GEN`.
 ///
 /// The `for`-loop resume of an exact generator (`next()` without a native call): pushes its
@@ -1297,7 +1317,10 @@ pub unsafe fn resume_from_iter<O: Operands>(
 ) -> Ctl {
     let flags = INFO_ITER_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
     // SAFETY: caller contract.
-    unsafe { resume_in_driver(st, o, object, Value::NONE, ret_dst, flags) }
+    unsafe {
+        let sent = iter_send_value(object, running_code(st).has_flags(CodeFlags::JS));
+        resume_in_driver(st, o, object, sent, ret_dst, flags)
+    }
 }
 
 /// `FrameInfo` flag of a `GEN` frame resumed by `ITER_NEXT_GEN`: a yield jumps to the loop
@@ -1329,6 +1352,18 @@ pub unsafe fn resume_from_call<O: Operands>(
 /// `FrameInfo` flag of a `GEN` frame resumed by `next(g)` ([`resume_from_call`]): a yield
 /// falls through after the call, a return raises `StopIteration` there.
 pub const INFO_CALL_RESUMER: u16 = 32;
+
+/// JS `.next()` resumes with undefined and boxes both yield and return as iterator results.
+pub const INFO_JS_NEXT: u16 = 1 << 13;
+
+/// # Safety
+/// `CALL_METHOD` has consumed X; object is a resumable synchronous JS generator.
+#[inline(always)]
+pub(crate) unsafe fn resume_js_next<O: Operands>(st: &mut St, o: O, object: AnyGen) -> Ctl {
+    let flags = INFO_JS_NEXT | INFO_CALL_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
+    let sent = iter_send_value(object, true);
+    unsafe { resume_in_driver(st, o, object, sent, o.a(), flags) }
+}
 
 /// A `GEN` frame fed by an exact `str.join` call in the same driver.
 pub const INFO_JOIN_RESUMER: u16 = 64;
@@ -1668,6 +1703,10 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     };
     // SAFETY: the header words of a GEN frame were written by `push_frame`.
     let info = unsafe { FrameInfo::from_value(frame::header(st.base, INFO_SLOT)) };
+    if info.flags() & INFO_JS_NEXT != 0 {
+        // Iterator-result allocation belongs to the published generic handler.
+        generic!(st, o);
+    }
     if info.flags() & INFO_AITER_RESUMER != 0 && o.c() == YIELD_DELEGATED as usize {
         // The caller will itself suspend at the delegated YIELD, so its delegate
         // must now be real. Allocate with the child frame still published and live.
@@ -1962,6 +2001,9 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         if info.flags() & frame::INFO_NATIVE_RESUMER != 0 {
             return Ctl::Exit(value.to_bits());
         }
+        if info.flags() & INFO_JS_NEXT != 0 {
+            return deliver_js_next(st, info, value, matches!(completion, Completion::Returned));
+        }
         // One test for the asyncio task step and join resumers, out of line.
         if info.flags() & (INFO_TASK_RESUMER | INFO_JOIN_RESUMER) != 0 {
             return deliver_special(st, value, completion, info);
@@ -2025,6 +2067,23 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         };
     }
     Ctl::Next
+}
+
+/// Restore the caller and publish its call site before allocating the result.
+#[inline(never)]
+unsafe fn deliver_js_next(st: &mut St, info: FrameInfo, value: Value, done: bool) -> Ctl {
+    unsafe {
+        let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
+        let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
+        st.base = caller;
+        st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
+        (*st.th).pc = resume.sub(if info.flags() & INFO_ITER_WIDE != 0 { 3 } else { 2 });
+        (*st.th).base = caller;
+        match crate::js_runtime::iterator_result(&mut VmThread::from_thread(st.th).rt, value, done) {
+            Ok(result) => { caller.add(info.ret_dst()).write(result); st.pc = resume; Ctl::Next }
+            Err(_) => Ctl::Raise,
+        }
+    }
 }
 
 /// [`deliver`] for an asyncio task step ([`INFO_TASK_RESUMER`]) or a join
