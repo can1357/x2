@@ -8,6 +8,7 @@
 // `revision`, `version_with_sha`). Property attributes and order follow Bun's object.
 
 import * as runtime from "internal:runtime";
+import * as workers from "internal:worker";
 import * as pyos from "py:os";
 import * as sys from "py:sys";
 import * as threading from "py:threading";
@@ -28,7 +29,7 @@ export const version_with_sha = `v${version} (${revision.slice(0, 9)})`;
 export const argv: string[] = process.argv;
 export const env = process.env;
 export const cwd: string = topLevelDir;
-export const isMainThread: boolean = threading.get_ident() === threading.main_thread().ident;
+export const isMainThread: boolean = workers.context() === null && threading.get_ident() === threading.main_thread().ident;
 
 /** `Bun.which(command, { PATH, cwd })`: the executable's path, or null. */
 export function which(command?: unknown, options: unknown = undefined): string | null {

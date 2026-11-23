@@ -21,7 +21,7 @@
 //! properties are read with `[[Get]]` and become plain data properties of a new object);
 //! arrays (holes kept); `Map`, `Set`, `Date`, `RegExp`, `ArrayBuffer`, the typed arrays and
 //! `DataView` (as the builtin classes, sharing the clone of their buffer); a
-//! `SharedArrayBuffer`, whose clone shares its bytes (ADR 0190); the `Error` family and
+//! `SharedArrayBuffer`, whose clone shares its bytes (ADR 0194); the `Error` family and
 //! `DOMException`. Anything else (functions, symbols, promises, weak collections, proxies,
 //! Python objects, …) throws a `DataCloneError` `DOMException`.
 //!

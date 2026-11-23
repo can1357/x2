@@ -386,17 +386,21 @@ Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpatter
 | Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
 |---|---|---|---|---|---|
 | `node:child_process` | 51 | 15 | 81 | 10 / 106 | partial |
-| `node:worker_threads` | 146 | 5 | 70 | 9 / 112 | — |
+| `node:worker_threads` | 146 | 5 | 70 | 9 / 112 | partial |
 | `node:async_hooks` | 169 | 4 | 96 | 5 / 25 | — |
 | `node:vm` | 83 | 14 | 186 | 7 / 100 | — |
 | `node:v8` | 65 | 1 | 1 | 4 / 13 | — |
 | `node:perf_hooks` | 195 | 1 | 2 | 1 / 15 | partial |
 | `node:inspector` + `inspector/promises` | 165 + 163 | 7 | 11 | 2 / 8 | — |
 
-- **`node:worker_threads`** needs a JS environment per thread, shared-memory `ArrayBuffer`
-  storage (today a single-threaded `Rc`), multi-agent `Atomics.wait`/`notify`, and transfer
-  lists. The globals `Worker`, `MessageChannel`, `MessagePort`, `BroadcastChannel` and
-  `structuredClone` with transfer come with it. Web tests: `js/web/{workers 15, broadcastchannel 4}`.
+- **`node:worker_threads`** (ADR 0194): workers are subinterpreters with their own GIL;
+  `Worker` (messages, transfer lists, `online`/`message`/`error`/`exit`, `terminate`,
+  `ref`/`unref`), `parentPort`, `workerData`, `threadId`, `isMainThread`, `SHARE_ENV` and the
+  environment data exist, with `SharedArrayBuffer` memory and `Atomics.wait`/`notify` shared
+  across workers and worker output relayed through the parent. Still missing: `MessageChannel`,
+  `BroadcastChannel`, transferring `MessagePort`s, `receiveMessageOnPort`, `eval` workers, the
+  worker stdio streams, the web `Worker` global and `structuredClone`'s transfer of ports. Web
+  tests: `js/web/{workers 15, broadcastchannel 4}`.
 - **`node:async_hooks`** means `AsyncLocalStorage` context carried across promise jobs, timers,
   I/O callbacks and workers.
 - **`node:vm`** means separate realms: each context gets its own global object and copies of

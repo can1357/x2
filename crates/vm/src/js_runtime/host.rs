@@ -150,7 +150,11 @@ const S_EXIT: usize = 9;
 /// The evaluation promise of the module the innermost `import()` loads, once [`block_on`]
 /// left it pending ([`load_deferring_evaluation`]).
 const S_IMPORT_EVALUATION: usize = 10;
-const SLOTS: usize = 11;
+/// `internal:loop`'s fatal-error hook (a `node:worker_threads` worker's report to its
+/// parent): what a TS-hosted program does with an error nothing handled instead of printing
+/// it; the program still stops with exit code 1.
+const S_FATAL: usize = 11;
+const SLOTS: usize = 12;
 
 /// The per-thread host.
 pub(crate) struct JsHost {
@@ -1056,8 +1060,7 @@ fn report_uncaught(vm: &mut VmThread, exception: Value) -> PyResult<()> {
 fn default_uncaught(vm: &mut VmThread, hv: Value, exception: Value) -> PyResult<()> {
     if host_ref(&hv).ts_hosted.get() {
         let reason = promise::unwrap_thrown(&vm.rt, exception);
-        let text = format!("Uncaught {}\n", format_reason(vm, reason));
-        traceback::write_to_sys_stderr(vm, &text);
+        report_fatal_reason(vm, hv, reason, "Uncaught")?;
         request_exit(hv, 1);
         return Ok(());
     }
@@ -1071,10 +1074,40 @@ fn default_uncaught(vm: &mut VmThread, hv: Value, exception: Value) -> PyResult<
 /// Allocation failures.
 pub(crate) fn report_main_rejection(vm: &mut VmThread, reason: Value) -> PyResult<()> {
     let hv = host_value(vm)?;
-    let text = format!("Uncaught {}\n", format_reason(vm, reason));
-    traceback::write_to_sys_stderr(vm, &text);
+    report_fatal_reason(vm, hv, reason, "Uncaught")?;
     request_exit(hv, 1);
     Ok(())
+}
+
+/// An error that stops a TS-hosted program, `reason` being the thrown value: the fatal hook
+/// when one is set (a worker posts it to its parent), else `<prefix> <reason>` on stderr.
+/// A hook that throws falls back to printing.
+///
+/// # Errors
+/// Uncatchable exceptions of the hook.
+fn report_fatal_reason(vm: &mut VmThread, hv: Value, reason: Value, prefix: &str) -> PyResult<()> {
+    let hook = host_ref(&hv).slot(S_FATAL);
+    if is_callable(&vm.rt, hook) {
+        if call_this(&mut vm.rt, hook, Value::UNDEFINED, &[reason]).is_ok() {
+            return Ok(());
+        }
+        ignore_catchable(vm)?;
+    }
+    let text = format!("{prefix} {}\n", format_reason(vm, reason));
+    traceback::write_to_sys_stderr(vm, &text);
+    Ok(())
+}
+
+/// The exception a TS-hosted main ended with (its body threw, or the runtime failed):
+/// reported as [`report_fatal_reason`] reports an uncaught error. For a worker's main,
+/// which has no CLI to print it.
+///
+/// # Errors
+/// Uncatchable exceptions of the fatal hook; allocation failures.
+pub(crate) fn report_fatal(vm: &mut VmThread, exception: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let reason = promise::unwrap_thrown(&vm.rt, exception);
+    report_fatal_reason(vm, hv, reason, "Uncaught")
 }
 
 /// Reports the promises rejected in this checkpoint that are still unhandled, once each.
@@ -1113,8 +1146,7 @@ fn report_rejection(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
         }
     }
     if host_ref(&hv).ts_hosted.get() {
-        let text = format!("Uncaught (in promise) {}\n", format_reason(vm, reason));
-        traceback::write_to_sys_stderr(vm, &text);
+        report_fatal_reason(vm, hv, reason, "Uncaught (in promise)")?;
         request_exit(hv, 1);
         return Ok(());
     }
@@ -1933,6 +1965,7 @@ static LOOP_FUNCTIONS: &[MethodDef] = &[
     function("releaseWork", release_work),
     function("runMicrotasks", run_microtasks),
     function("setUncaughtHandler", set_uncaught_handler),
+    function("setFatalHandler", set_fatal_handler),
     function("setUnhandledRejectionHandler", set_rejection_handler),
     function("onIdle", on_idle),
     function("onExit", on_exit),
@@ -2159,6 +2192,13 @@ fn set_uncaught_handler(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 
 fn set_rejection_handler(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     set_hook(rt, args, S_REJECTION)
+}
+
+/// `setFatalHandler(hook)`: `hook(reason)` receives what would print as `Uncaught …` (an
+/// uncaught error, an unhandled rejection, a throwing main) instead; the program still stops
+/// with exit code 1.
+fn set_fatal_handler(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    set_hook(rt, args, S_FATAL)
 }
 
 fn on_idle(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

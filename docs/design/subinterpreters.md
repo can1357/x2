@@ -325,6 +325,13 @@ releases the new GIL and restores the caller's TLS. Destroying attaches, runs
 shared between x2 heaps anyway); its permissive flags (`allow_fork`, `allow_exec`,
 `allow_daemon_threads`, no extension check) are honoured.
 
+`node:worker_threads` (ADR 0194) builds on this unchanged: a `Worker` is an isolated
+subinterpreter its parent's thread creates, enters with `_interpreters.exec` (running
+`_x2.run_js_worker`) and destroys. What crosses between the heaps is interpreter-neutral Rust
+data on an `internal:worker` channel (serialized bytes, `Arc` stores of `SharedArrayBuffer`s,
+transferred buffer storage), not `XiData`; `terminate()` uses the target thread's stop request
+(`VmThread::set_stop_request`).
+
 ## 9. Batches
 
 Each batch compiles on both targets and keeps the corpus green.

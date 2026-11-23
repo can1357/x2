@@ -747,6 +747,20 @@ fn run_js_main(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// `_x2.run_js_worker(channel)`: runs a `node:worker_threads` worker in this (sub)interpreter
+/// ([`vm::js_runtime::run_worker`], ADR 0194); the parent's worker thread calls it through
+/// `_interpreters.exec`.
+fn run_js_worker(rt: &mut Rt, _: Value, channel: Value) -> PyResult<Value> {
+    let id = if channel.is_int() { u64::try_from(channel.as_int()).ok() } else { None };
+    let Some(id) = id else {
+        return Err(rt.raise(Exc::TypeError, "run_js_worker() expects a channel id"));
+    };
+    // SAFETY: native functions receive the runtime of the running interpreter.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm::js_runtime::run_worker(vm, id)?;
+    Ok(Value::NONE)
+}
+
 /// `_x2.code_cache_stats()`: this interpreter's code-cache counters (ADR 0033): modules
 /// loaded from the cache, compiled because no valid entry existed, and entries written.
 fn code_cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -834,6 +848,9 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("code_cache_stats", NativeFn::NoArgs(code_cache_stats)).with_doc(
         "code_cache_stats($module, /)\n--\n\nReturn {'hits', 'misses', 'writes'}: modules loaded from x2's code cache,\ncompiled because no valid entry existed, and entries written.",
+    ),
+    MethodDef::method("run_js_worker", NativeFn::OneArg(run_js_worker)).with_doc(
+        "run_js_worker($module, channel, /)\n--\n\nRun the node:worker_threads worker of the given channel in this interpreter: its\nfile as the main program, event loop included. Its exit code and unhandled error go\nto the parent; only an unknown channel raises.",
     ),
 ];
 

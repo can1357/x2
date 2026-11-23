@@ -2824,8 +2824,9 @@ fn is_ts_or_js_file(path: &Path) -> bool {
 }
 
 /// Runs a `TypeScript`/`JavaScript` main: `__main__` gets the script's file attributes and
-/// the JS globals as its builtins; a rejected program raises `SyntaxError`.
-fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResult<()> {
+/// the JS globals as its builtins; a rejected program raises `SyntaxError`. A
+/// `node:worker_threads` worker runs its file through here too (`js_runtime::worker`).
+pub(crate) fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResult<()> {
     let source = String::from_utf8(raw).map_err(|error| {
         vm.rt.raise(
             Exc::SyntaxError,
@@ -3428,6 +3429,16 @@ fn print_exception(vm: &mut VmThread, exception: Value) -> Option<u8> {
     );
     traceback::write_to_sys_stderr(vm, &text);
     None
+}
+
+/// The exit status a `SystemExit` `exception` carries, as the process would exit with it (a
+/// non-integer code counts as 1, without printing it); `None` for any other exception. For a
+/// `node:worker_threads` worker, whose exit code goes to its parent.
+pub(crate) fn system_exit_status(vm: &mut VmThread, exception: Value) -> Option<u8> {
+    if !is_system_exit(&vm.rt, exception) {
+        return None;
+    }
+    Some(exit_code(vm, exception).0.unwrap_or(1))
 }
 
 /// True when `exception` is a `SystemExit`.

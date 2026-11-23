@@ -1,0 +1,8 @@
+throw error RangeError RangeError: thrown in the worker extra=42 | exit 1
+callback error TypeError TypeError: thrown from a timer | exit 1
+reject error Error Error: rejected in the worker | exit 1
+worker exit event 7
+exit exit 7
+spin message spinning | exit 1 | terminated 1
+missing 2 exit 1
+parent still running

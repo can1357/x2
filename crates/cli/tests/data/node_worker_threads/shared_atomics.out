@@ -1,0 +1,9 @@
+exit codes [ 0, 0, 0, 0 ]
+add 20000 sub -40000 own [ 5000, 5000, 5000, 5000 ]
+notified true
+parent wait true 2
+ping exit 0 doubled 42
+clone shares true true 77
+timed out timed-out
+not equal not-equal
+nobody 0

@@ -6,7 +6,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::mem::replace;
 use core::ptr::{self, NonNull, null, null_mut};
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 #[cfg(unix)]
@@ -80,6 +80,9 @@ pub struct VmLocal {
     /// True while this thread's `gc.collect()` runs: its collections are not reported to the
     /// collection hook and keep the JIT's trace constants alive.
     pub(crate) collections_suppressed: bool,
+    /// A stop request another OS thread may raise (`Worker.terminate`, ADR 0194): once set,
+    /// the next `POLL_ASYNC_EXC` service raises `SystemExit(1)`.
+    pub(crate) stop: Option<Arc<AtomicBool>>,
 }
 
 impl VmLocal {
@@ -98,6 +101,7 @@ impl VmLocal {
             deopt_rng: deopt_seed | 1,
             trace: TraceState::new(),
             collections_suppressed: false,
+            stop: None,
         }
     }
 

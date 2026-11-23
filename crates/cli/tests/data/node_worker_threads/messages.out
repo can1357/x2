@@ -1,0 +1,21 @@
+main true 0 null null
+online
+message number 1 true false
+message string "two" true false
+message object [3,{"four":4}] true false
+message object [["five",5]] true false
+message object [6] true false
+message object "1970-01-01T00:00:00.007Z" true false
+message object {} true false
+message bigint "9n" true false
+message object null true false
+message undefined undefined true false
+exit 0
+worker sent 0 true
+sent 0 true
+online
+reply ArrayBuffer 36,9,8,7
+exit 0
+quiet worker ran with {"mode":"quiet","list":[1,2]} a,2
+online
+exit 0

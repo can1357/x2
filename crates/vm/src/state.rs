@@ -1779,6 +1779,14 @@ impl VmThread {
         }
     }
 
+    /// Installs (or with `None` removes) this thread's stop request: once another OS thread
+    /// sets `flag` and raises `POLL_ASYNC_EXC` on this thread's poll word, the next poll
+    /// raises `SystemExit(1)` here (`Worker.terminate`, ADR 0194). Blocking waits that
+    /// service polls (`Atomics.wait`, the JS host's parked loop) end there too.
+    pub fn set_stop_request(&mut self, flag: Option<std::sync::Arc<core::sync::atomic::AtomicBool>>) {
+        self.local.stop = flag;
+    }
+
     /// Delivers `exception` (an instance) to be raised at this thread's next poll.
     pub fn request_async_exception(&mut self, exception: Value) {
         self.local.async_exc = exception;
@@ -2692,6 +2700,15 @@ impl VmThread {
             }
             if !exception.is_none() {
                 return Err(self.rt.raise_value(exception));
+            }
+            if self
+                .local
+                .stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(core::sync::atomic::Ordering::Acquire))
+            {
+                let code = Value::int(1).expect("small int");
+                return Err(self.rt.raise(Exc::SystemExit, objects::ErrArg::Value(code)));
             }
         }
         Ok(())

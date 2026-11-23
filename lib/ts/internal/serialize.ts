@@ -13,6 +13,7 @@
 //   RegExp     18 <source:StringData> <flags:StringData>
 //   reference  19 <object pool index>            (an object written before: aliases, cycles)
 //   ArrayBuffer 21 <byteLength:u64> <bytes>; resizable 54 <byteLength:u64> <max:u64> <bytes>
+//   transferred ArrayBuffer 23 <index:u32>, SharedArrayBuffer 34 <index:u32>  (with Transfers)
 //   view       22 <subtag:u8> <byteOffset:u64> <byteLength:u64> (ArrayBuffer | reference)
 //   boxed      true 24, false 25, String 26 StringData, "" 27, Number 28 <f64>, BigInt 48
 //   Set        29 value* 32 (name value)* 0xFFFFFFFF
@@ -26,10 +27,16 @@
 // are u8, u16 or u32 by the pool's size at that point. Objects enter the object pool in the
 // order they start (a view after its buffer).
 //
+// With `Transfers` (`node:worker_threads` messages, ADR 0194), a SharedArrayBuffer is written
+// as an index into `shared` (the receiver gets a buffer over the same store) and an
+// ArrayBuffer listed in `transfer` as an index into that list (the receiver gets the moved
+// storage); the bytes alone cannot rebuild either.
+//
 // Serializable: primitives other than symbols, plain objects (ordinary objects and instances
 // of JS classes: own enumerable string-keyed properties, read with [[Get]]), arrays (holes
 // and extra named properties kept), Map, Set, Date, RegExp, ArrayBuffer (a SharedArrayBuffer
-// is copied as one), typed arrays, DataView, the Error family and DOMException. Anything else
+// is copied as one without Transfers), typed arrays, DataView, the Error family and
+// DOMException. Anything else
 // throws a `DataCloneError` DOMException. Nesting deeper than 40000 objects throws a
 // RangeError; malformed bytes throw `TypeError: Unable to deserialize data.`.
 
@@ -59,6 +66,7 @@ const REGEXP = 18;
 const OBJECT_REFERENCE = 19;
 const ARRAY_BUFFER = 21;
 const ARRAY_BUFFER_VIEW = 22;
+const ARRAY_BUFFER_TRANSFER = 23;
 const TRUE_OBJECT = 24;
 const FALSE_OBJECT = 25;
 const STRING_OBJECT = 26;
@@ -68,6 +76,7 @@ const SET = 29;
 const MAP = 30;
 const NON_MAP_PROPERTIES = 31;
 const NON_SET_PROPERTIES = 32;
+const SHARED_ARRAY_BUFFER = 34;
 const BIGINT = 47;
 const BIGINT_OBJECT = 48;
 const DOM_EXCEPTION = 51;
@@ -106,6 +115,14 @@ function cloneError(): Error {
   return new DOMException("The object can not be cloned.", "DataCloneError");
 }
 
+/** The buffers a message carries beside its bytes: filled while writing, given to the reader. */
+export interface Transfers {
+  /** The SharedArrayBuffers the value reaches, by index. */
+  shared: Dynamic[];
+  /** The ArrayBuffers moved with the value, by index (the transfer list). */
+  transfer: Dynamic[];
+}
+
 /** Bytes written so far, grown by doubling. */
 class Writer {
   bytes = new Uint8Array(64);
@@ -113,6 +130,7 @@ class Writer {
   length = 0;
   strings = new Map<string, number>();
   objects = new Map<object, number>();
+  transfers: Transfers | null = null;
 
   reserve(extra: number): void {
     const needed = this.length + extra;
@@ -335,7 +353,7 @@ function writeTerminal(w: Writer, value: Dynamic): boolean {
     w.u8(ARRAY_BUFFER_VIEW);
     w.u8(subtag);
     w.u64(value.byteOffset);
-    const tracking = buffer.resizable === true && (value as Dynamic).length === undefined;
+    const tracking = (buffer.resizable === true || buffer.growable === true) && (value as Dynamic).length === undefined;
     w.u64(tracking ? AUTO_LENGTH : value.byteLength);
     writeBuffer(w, buffer);
     w.objects.set(value, w.objects.size);
@@ -349,6 +367,20 @@ function writeTerminal(w: Writer, value: Dynamic): boolean {
 function writeBuffer(w: Writer, buffer: Dynamic): void {
   if (buffer.detached === true) throw cloneError();
   if (w.seen(buffer)) return;
+  const transfers = w.transfers;
+  if (transfers !== null) {
+    if (buffer instanceof SharedArrayBuffer) {
+      w.u8(SHARED_ARRAY_BUFFER);
+      w.u32(transfers.shared.push(buffer) - 1);
+      return;
+    }
+    const moved = transfers.transfer.indexOf(buffer);
+    if (moved >= 0) {
+      w.u8(ARRAY_BUFFER_TRANSFER);
+      w.u32(moved);
+      return;
+    }
+  }
   const bytes = new Uint8Array(buffer, 0, buffer.byteLength);
   if (buffer.resizable === true || buffer.growable === true) {
     w.u8(RESIZABLE_ARRAY_BUFFER);
@@ -478,9 +510,11 @@ function writeValue(w: Writer, root: unknown): void {
   }
 }
 
-/** `value` as structured-clone bytes (the version header first). */
-export function serialize(value: unknown): Uint8Array {
+/** `value` as structured-clone bytes (the version header first); with `transfers`, shared
+ * and listed buffers go by index ([`Transfers`]). */
+export function serialize(value: unknown, transfers?: Transfers): Uint8Array {
   const w = new Writer();
+  w.transfers = transfers ?? null;
   w.u32(VERSION);
   writeValue(w, value);
   return w.bytes.slice(0, w.length);
@@ -503,9 +537,11 @@ class Reader {
   at = 0;
   strings: string[] = [];
   objects: Dynamic[] = [];
+  transfers: Transfers | null;
 
-  constructor(bytes: Uint8Array) {
+  constructor(bytes: Uint8Array, transfers: Transfers | null) {
     this.bytes = bytes;
+    this.transfers = transfers;
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
 
@@ -642,7 +678,17 @@ interface ReadFrame {
 /** Marks that `readOne` opened a container rather than producing a value. */
 const OPENED = Symbol("opened");
 
+/** A buffer that came beside the bytes: shared or transferred, by index. */
+function readCarried(r: Reader, tag: number): Dynamic {
+  if (r.transfers === null) malformed();
+  const list = tag === SHARED_ARRAY_BUFFER ? r.transfers.shared : r.transfers.transfer;
+  const index = r.u32();
+  if (index >= list.length) malformed();
+  return r.pool(list[index]);
+}
+
 function readBuffer(r: Reader, tag: number): Dynamic {
+  if (tag === SHARED_ARRAY_BUFFER || tag === ARRAY_BUFFER_TRANSFER) return readCarried(r, tag);
   if (tag === ARRAY_BUFFER) {
     const length = r.size();
     r.need(length);
@@ -669,13 +715,14 @@ function readView(r: Reader): Dynamic {
   const rawLength = r.u64();
   const tag = r.u8();
   let buffer: Dynamic;
-  if (tag === ARRAY_BUFFER || tag === RESIZABLE_ARRAY_BUFFER) buffer = readBuffer(r, tag);
-  else if (tag === OBJECT_REFERENCE) {
+  if (tag === ARRAY_BUFFER || tag === RESIZABLE_ARRAY_BUFFER || tag === SHARED_ARRAY_BUFFER || tag === ARRAY_BUFFER_TRANSFER) {
+    buffer = readBuffer(r, tag);
+  } else if (tag === OBJECT_REFERENCE) {
     buffer = r.object();
-    if (!(buffer instanceof ArrayBuffer)) malformed();
+    if (!(buffer instanceof ArrayBuffer) && !(buffer instanceof SharedArrayBuffer)) malformed();
   } else malformed();
   const tracking = rawLength === AUTO_LENGTH;
-  if (tracking && buffer.resizable !== true) malformed();
+  if (tracking && buffer.resizable !== true && buffer.growable !== true) malformed();
   if (!tracking && rawLength > BigInt(Number.MAX_SAFE_INTEGER)) malformed();
   const byteLength = tracking ? 0 : Number(rawLength);
   if (offset > buffer.byteLength || (!tracking && offset + byteLength > buffer.byteLength)) malformed();
@@ -766,6 +813,8 @@ function readOne(r: Reader, stack: ReadFrame[]): Dynamic {
       return r.object();
     case ARRAY_BUFFER:
     case RESIZABLE_ARRAY_BUFFER:
+    case SHARED_ARRAY_BUFFER:
+    case ARRAY_BUFFER_TRANSFER:
       return readBuffer(r, tag);
     case ARRAY_BUFFER_VIEW:
       return readView(r);
@@ -877,9 +926,10 @@ export function bytesOf(data: unknown): Uint8Array {
   throw new TypeError("First argument must be an ArrayBuffer");
 }
 
-/** The value `bytes` hold; `TypeError: Unable to deserialize data.` when they are malformed. */
-export function deserialize(data: unknown): unknown {
-  const r = new Reader(bytesOf(data));
+/** The value `bytes` hold, with the buffers that came beside them (`transfers`);
+ * `TypeError: Unable to deserialize data.` when they are malformed. */
+export function deserialize(data: unknown, transfers?: Transfers): unknown {
+  const r = new Reader(bytesOf(data), transfers ?? null);
   try {
     const version = r.u32();
     if (version > VERSION) malformed();

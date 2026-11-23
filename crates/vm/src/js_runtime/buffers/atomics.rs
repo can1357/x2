@@ -2,7 +2,7 @@
 //! `ArrayBuffer` and `SharedArrayBuffer` storage alike.
 //!
 //! A `SharedArrayBuffer`'s bytes are shared by the agents of every interpreter holding its
-//! store (`node:worker_threads` workers, ADR 0190). Every operation is a sequentially
+//! store (`node:worker_threads` workers, ADR 0194). Every operation is a sequentially
 //! consistent hardware atomic on the element (stores are 16-byte aligned, so every typed
 //! array element over one is aligned); an element of an unaligned owned `ArrayBuffer`,
 //! which no other agent can reach, is accessed plainly.

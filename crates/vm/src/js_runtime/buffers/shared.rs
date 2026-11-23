@@ -1,4 +1,4 @@
-//! The storage of a `SharedArrayBuffer` (ADR 0190): one zeroed allocation, owned by an `Arc`
+//! The storage of a `SharedArrayBuffer` (ADR 0194): one zeroed allocation, owned by an `Arc`
 //! so that every interpreter of the process can hold it. Each `SharedArrayBuffer` object, in
 //! whichever interpreter, wraps its own [`super::BackingCell`] over the store's bytes; the
 //! cell keeps the store alive, and so do messages carrying it between workers.

@@ -14,7 +14,7 @@
 //!   `memoryview` the buffer traces: no copy, writes are visible on both sides;
 //! - a cell supplied by another owner ([`array_buffer_from_cell`], e.g. a `wasm.Memory`),
 //!   kept valid by the cell's pin and the traced owner;
-//! - a [`SharedStore`] (`SharedArrayBuffer`, ADR 0190): bytes owned by an `Arc` that cells
+//! - a [`SharedStore`] (`SharedArrayBuffer`, ADR 0194): bytes owned by an `Arc` that cells
 //!   in several interpreters hold at once, so workers share them.
 //!
 //! Python sees all three types as PEP 3118 exporters (`memoryview(u8)`, `bytes(ab)`,

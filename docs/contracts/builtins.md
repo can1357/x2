@@ -21,6 +21,7 @@ Supporting research: `reports/06-calls-control.md` §3–4; `reports/03-tables-d
 | `live_sets(code)` | `{'rows': {pc: (reg, ...)}, 'loops': {pc: (reg, ...)}}`, registers live on entry (codegen.md §1.3.2). |
 | `cache_stats()` | `{'enabled': False}`, or under `--cache-stats` also one dict per site kind (`attr`, `global`, `call`, `item`, `iter`) with `specialised`, `failed`, `hits`, `misses`, `despecialised`, `disabled`. |
 | `gc_stats()` | the collector's counters: `collections`, `minor`, `major`, `slices`, `promoted`, `objects_allocated`, `bytes_allocated`, `objects_collected`, `bytes_collected`, `live_objects`, `live_bytes`, `peak_committed_bytes`, `max_pause_us`, `total_pause_us`, `pause_histogram` (list). |
+| `run_js_worker(channel)` | Runs the `node:worker_threads` worker of `internal:worker` channel `channel` in the calling (sub)interpreter (ADR 0194): `sys.argv` `[file, *argv]`, `node:worker_threads`' worker side, then the file as the main program with its event loop. The exit code (0, `process.exit`'s, 1 for an unhandled error or `terminate()`) and the unhandled error go to the parent; only an unknown channel raises. The worker's thread calls it through `_interpreters.exec`. |
 
 `code_info` and `live_sets` accept anything `dis` resolves to one code object (`TypeError:
 NAME() expected a code object or a function, not 'T'` otherwise).
