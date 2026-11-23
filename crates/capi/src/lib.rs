@@ -62,6 +62,7 @@ pub mod fileobject;
 pub mod list;
 pub mod x2exec;
 pub mod mem;
+pub mod monitoring;
 pub mod pyos;
 pub(crate) mod runtime;
 pub mod set;

@@ -5,7 +5,9 @@
 //! the per-tool registrations and the native functions of the `sys.monitoring` namespace.
 //! Tools 0-5 are open to Python code; tools 6 and 7 are the `sys.setprofile` and
 //! `sys.settrace` adapters ([`crate::trace`]), as in CPython, and are invisible here except
-//! in `_all_events()`.
+//! in `_all_events()`. The C API's monitoring functions (`capi::monitoring`) read the tools'
+//! global event sets and fire events through [`scope_version`], [`scope_tools`] and
+//! [`fire_from_c`].
 //!
 //! Registrations are per thread (x2 runs one mutator per interpreter). Callbacks, tool names
 //! and the two sentinels are kept in the rooted [`crate::trace`] root list, so no `Value`
@@ -422,12 +424,7 @@ pub(crate) fn fire(
     offset: u32,
     args: &[Value],
 ) -> PyResult<()> {
-    let mut slot = Slot::Callback(tool, event as usize);
-    let mut callback = trace::root(vm, slot);
-    if callback.is_none() && matches!(event, Event::BranchLeft | Event::BranchRight) {
-        slot = Slot::Callback(tool, Event::Branch as usize);
-        callback = trace::root(vm, slot);
-    }
+    let (slot, callback) = callback_of(vm, tool, event);
     if callback.is_none() {
         return Ok(());
     }
@@ -444,4 +441,89 @@ pub(crate) fn fire(
         Exc::ValueError,
         format!("Cannot disable {} events. Callback removed.", event.name()),
     ))
+}
+
+/// Tool `tool`'s callback for `event` (`None` if none) and its slot: a branch direction
+/// without its own callback uses the one registered for `BRANCH`.
+fn callback_of(vm: &VmThread, tool: usize, event: Event) -> (Slot, Value) {
+    let slot = Slot::Callback(tool, event as usize);
+    let callback = trace::root(vm, slot);
+    if callback.is_none() && matches!(event, Event::BranchLeft | Event::BranchRight) {
+        let slot = Slot::Callback(tool, Event::Branch as usize);
+        return (slot, trace::root(vm, slot));
+    }
+    (slot, callback)
+}
+
+// ---------------------------------------------------------------------------------------
+// The C API (`cpython/monitoring.h`, CPython's `Python/instrumentation.c`)
+// ---------------------------------------------------------------------------------------
+
+/// The interpreter's monitoring version.
+///
+/// `PyMonitoring_EnterScope` refreshes the caller's `PyMonitoringState`s only when it differs
+/// from the version the caller saw last. It moves when a tool's global event set changes, a
+/// tool is cleared or freed, and at `restart_events()`.
+pub const fn scope_version(vm: &VmThread) -> u64 {
+    trace::monitoring_version(vm)
+}
+
+/// `PyMonitoringState.active` for event number `event`.
+///
+/// The tools (bit per tool) with the event in their global event set. `C_RETURN`/`C_RAISE`
+/// follow `CALL` and `BRANCH` stands for either direction (CPython keeps no entry for these
+/// three). The `sys.setprofile` and `sys.settrace` adapters take no events fired from C.
+/// `None` for a number past `BRANCH`.
+pub fn scope_tools(vm: &VmThread, event: u8) -> Option<u8> {
+    let bits = if event == Event::CReturn as u8 || event == Event::CRaise as u8 {
+        Event::Call.bit()
+    } else if event == Event::Branch as u8 {
+        BRANCH_BOTH
+    } else if usize::from(event) < EVENT_COUNT {
+        1 << event
+    } else {
+        return None;
+    };
+    Some(trace::global_tools(vm, bits))
+}
+
+/// Delivers an event C code fires (`_PyMonitoring_Fire*Event`).
+///
+/// Calls the callback of every tool in `*active`, highest tool first, with `args` (the
+/// code-like object, then the offset or, for `LINE`, the line, then the event's argument). A
+/// `DISABLE` result drops the tool from `*active` for an event up to `STOP_ITERATION`; for any
+/// other event it unregisters the callback and raises `ValueError`, as CPython's
+/// `capi_call_instrumentation`. The first error stops delivery.
+pub fn fire_from_c(
+    vm: &mut VmThread,
+    active: &mut u8,
+    event: Event,
+    args: &[Value],
+) -> PyResult<()> {
+    let mut tools = *active;
+    while tools != 0 {
+        let tool = (u8::BITS - 1 - tools.leading_zeros()) as usize;
+        tools ^= 1 << tool;
+        if tool >= PUBLIC_TOOLS {
+            // The legacy adapters register no callbacks (see `scope_tools`).
+            continue;
+        }
+        let (_, callback) = callback_of(vm, tool, event);
+        if callback.is_none() {
+            continue;
+        }
+        if trace::call_hook(vm, callback, args)? != trace::root(vm, Slot::Disable) {
+            continue;
+        }
+        if event as u8 <= Event::StopIteration as u8 {
+            *active &= !(1 << tool);
+            continue;
+        }
+        trace::set_root(vm, Slot::Callback(tool, event as usize), Value::NONE);
+        return Err(vm.rt.raise(
+            Exc::ValueError,
+            format!("Cannot disable {} events. Callback removed.", event.name()),
+        ));
+    }
+    Ok(())
 }

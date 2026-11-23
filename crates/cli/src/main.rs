@@ -320,6 +320,7 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
         }
     };
     let vm = interp.main_context_mut();
+    capi::pyos::publish_hash_secret(&vm.rt);
     let options = builtins::InstallOptions {
         argv: invocation.argv.clone(),
         path: Some(invocation.path.clone()),

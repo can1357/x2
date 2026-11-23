@@ -1,0 +1,38 @@
+diff -r a/numba/_helperlib.c b/numba/_helperlib.c
+--- a/numba/_helperlib.c	2026-11-23 15:51:59.822782000 +0100
++++ b/numba/_helperlib.c	2026-11-23 15:52:06.332166498 +0100
+@@ -1147,6 +1147,10 @@
+         *kind = PyUnicode_KIND(obj);
+         /* could also use PyUnicode_IS_ASCII but it is not publicly advertised in https://docs.python.org/3/c-api/unicode.html */
+         *ascii = (unsigned int)(PyUnicode_MAX_CHAR_VALUE(obj) == (0x7f));
++#ifdef X2_CAPI
++        /* x2: the str fields are private; read the cached hash through the runtime. */
++        *hash = _PyX2_UnicodeCachedHash(obj);
++#else
+         /* this is here as a crude check for safe casting of all unicode string
+          * structs to a PyASCIIObject */
+         if (MEMBER_SIZE(PyCompactUnicodeObject, _base) == sizeof(PyASCIIObject)             &&
+@@ -1163,6 +1167,7 @@
+             /* cast is not safe, fail */
+             return NULL;
+         }
++#endif
+         return PyUnicode_DATA(obj);
+     } else {
+         return NULL;
+diff -r a/numba/_typeof.cpp b/numba/_typeof.cpp
+--- a/numba/_typeof.cpp	2026-11-23 15:51:59.843853000 +0100
++++ b/numba/_typeof.cpp	2026-11-23 15:52:06.331756539 +0100
+@@ -16,7 +16,11 @@
+     #include <numpy/npy_2_compat.h>
+ #endif
+ 
+-#if (PY_MAJOR_VERSION >= 3) && ((PY_MINOR_VERSION == 13) || (PY_MINOR_VERSION == 14) || (PY_MINOR_VERSION == 15))
++#if defined(X2_CAPI)
++    /* x2 ships no internal headers; it exports _PySet_NextEntry. */
++    extern "C" PyAPI_FUNC(int) _PySet_NextEntry(PyObject *set, Py_ssize_t *pos,
++                                                PyObject **key, Py_hash_t *hash);
++#elif (PY_MAJOR_VERSION >= 3) && ((PY_MINOR_VERSION == 13) || (PY_MINOR_VERSION == 14) || (PY_MINOR_VERSION == 15))
+     #ifndef Py_BUILD_CORE
+         #define Py_BUILD_CORE 1
+     #endif

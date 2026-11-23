@@ -261,6 +261,9 @@ pub struct MonitoringSets {
     /// Bumped by every change of `global` or `local`, so a parked thread knows at its
     /// switch-in whether to recompute whether it steps.
     generation: u64,
+    /// CPython's global monitoring version, which C code passes to `PyMonitoring_EnterScope`:
+    /// bumped when a public tool's global event set changes and by `restart_events()`.
+    version: u64,
 }
 
 impl MonitoringSets {
@@ -271,6 +274,7 @@ impl MonitoringSets {
             local: BTreeMap::new(),
             disabled: BTreeSet::new(),
             generation: 0,
+            version: 0,
         }
     }
 
@@ -437,8 +441,12 @@ pub(crate) const fn global_events(vm: &VmThread, tool: usize) -> u32 {
 /// follow at their next switch-in when `tool` is public).
 pub(crate) fn set_global_events(vm: &mut VmThread, tool: usize, events: u32) {
     if tool < PUBLIC_TOOLS {
-        vm.shared_mut().monitoring.global[tool] = events;
-        vm.shared_mut().monitoring.generation += 1;
+        let sets = &mut vm.shared_mut().monitoring;
+        if sets.global[tool] != events {
+            sets.version += 1;
+        }
+        sets.global[tool] = events;
+        sets.generation += 1;
     } else {
         vm.local.trace.adapters[tool - PUBLIC_TOOLS] = events;
     }
@@ -480,18 +488,41 @@ pub(crate) fn set_local_events(
     Ok(())
 }
 
-/// Drops every local event of public tool `tool`.
+/// Drops every local event of public tool `tool` (part of clearing the tool, which also
+/// moves to a new [`monitoring_version`], as CPython's `_PyMonitoring_ClearToolId`).
 pub(crate) fn clear_local_events(vm: &mut VmThread, tool: usize) {
-    for sets in vm.shared_mut().monitoring.local.values_mut() {
-        sets[tool] = 0;
+    let sets = &mut vm.shared_mut().monitoring;
+    for events in sets.local.values_mut() {
+        events[tool] = 0;
     }
-    vm.shared_mut().monitoring.generation += 1;
+    sets.generation += 1;
+    sets.version += 1;
     refresh(vm);
 }
 
-/// `sys.monitoring.restart_events()`: re-enables every `DISABLE`d location.
+/// `sys.monitoring.restart_events()`: re-enables every `DISABLE`d location (and, through a
+/// new [`monitoring_version`], every tool C code dropped from its `PyMonitoringState`s).
 pub(crate) fn restart_events(vm: &mut VmThread) {
-    vm.shared_mut().monitoring.disabled.clear();
+    let sets = &mut vm.shared_mut().monitoring;
+    sets.disabled.clear();
+    sets.version += 1;
+}
+
+/// The interpreter's monitoring version (CPython's `global_version`): C code refreshes the
+/// `PyMonitoringState`s it keeps when this changes (`PyMonitoring_EnterScope`).
+pub(crate) const fn monitoring_version(vm: &VmThread) -> u64 {
+    vm.interpreter().monitoring.version
+}
+
+/// The public tools (bit per tool) whose global event set has any of `bits`.
+pub(crate) fn global_tools(vm: &VmThread, bits: u32) -> u8 {
+    let mut tools = 0;
+    for (tool, &events) in vm.interpreter().monitoring.global.iter().enumerate() {
+        if events & bits != 0 {
+            tools |= 1 << tool;
+        }
+    }
+    tools
 }
 
 /// Switches `event` off at word `offset` of `code` for `tool`.

@@ -14,9 +14,9 @@ numba never executes `co_code`, but it reads it:
 x2's code objects carry no CPython bytecode (ADR 0011). `co_code` is an opaque blob encoded as `NOP`s, so numba sees an empty program. x2's `dis` patch (ADR 0094) only patches listing; it doesn't touch `_unpack_opargs`, and its view drops the register operands, so it cannot stand in for `co_code`.
 
 After bytecode, numba also needs:
-1. **The monitoring C API.** `PyMonitoring_EnterScope`, `PyMonitoring_ExitScope` and `_PyMonitoring_Fire*`, used by `_dispatcher.cpp`'s 3.13+ path. x2 declares them but does not implement them.
-2. **`_PySet_NextEntry` through `internal/pycore_setobject.h`** (`_typeof.cpp`). x2 exports the function but ships no `internal/` headers.
-3. **The cached unicode hash.** `_helperlib.c` reads `PyASCIIObject.hash` directly; under x2's headers it must use `_PyX2_UnicodeCachedHash`.
+1. **The monitoring C API.** `PyMonitoring_EnterScope`, `PyMonitoring_ExitScope` and `_PyMonitoring_Fire*`, used by `_dispatcher.cpp`'s 3.13+ path. Done (stage 0): `crates/capi/src/monitoring.rs`, ADR 0180. These were the only C API symbols numba's extensions import that x2 did not export.
+2. **`_PySet_NextEntry` through `internal/pycore_setobject.h`** (`_typeof.cpp`). x2 exports the function but ships no `internal/` headers. Done (stage 0): `tools/wheels/patches/numba-0.68.1.patch` declares the prototype under `X2_CAPI`.
+3. **The cached unicode hash.** `_helperlib.c` reads `PyASCIIObject.hash` directly; under x2's headers it must use `_PyX2_UnicodeCachedHash`. Done (stage 0): the same patch.
 4. **Every C API symbol numba's generated LLVM code calls**, exported and resolvable by llvmlite. Reference counting goes through `Py_IncRef`/`Py_DecRef` calls, never through inline `ob_refcnt` writes, so x2's object heads suffice.
 5. **numpy's C ABI and numba's NRT array model.** numpy already builds and runs on x2.
 

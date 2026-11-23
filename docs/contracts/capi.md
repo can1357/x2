@@ -60,7 +60,7 @@ crates/capi/src/
   number.rs long.rs float.rs complex.rs boolobject.rs    W10
   tuple.rs list.rs dict.rs set.rs cell.rs                W11
   unicode.rs codecs.rs bytes.rs bytearray.rs buffer.rs memoryview.rs capsule.rs   W12
-  runtime.rs context.rs eval.rs pyos.rs                  W13
+  runtime.rs context.rs eval.rs pyos.rs monitoring.rs    W13
 capi/include/**, capi/PATCHES, capi/README.md, capi/tests/**   Tools (capi/tests/layout_probe.* : Core)
 crates/capi/tests/*.rs   each owner adds `<area>.rs`; layout.rs is Core
 ```
@@ -554,6 +554,26 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
   `call_c_method`, the `METH_VARARGS` paths) record their `self` and argument-tuple references
   with the running context (`VmThread::hold_while_running`), so freeing a greenlet suspended in
   such a call releases them.
+- **Monitoring** (`monitoring.rs`, `cpython/monitoring.h`, ADR 0180): the C side of
+  `sys.monitoring` over `vm::monitoring`. `PyMonitoring_EnterScope(states, &version, events,
+  n)` returns at once when `version` equals the interpreter's monitoring version
+  (`vm::monitoring::scope_version`: moves when a tool's global event set changes, when a tool
+  is cleared or freed, and at `restart_events()`); otherwise it sets each `states[i].active` to
+  the tools whose global event set has `events[i]` (`C_RETURN`/`C_RAISE` follow `CALL`,
+  `BRANCH` either direction; past `BRANCH`: `ValueError`, -1) and stores the version.
+  `PyMonitoring_ExitScope` is 0. `_PyMonitoring_Fire*Event` follow CPython's
+  `capi_call_instrumentation` (`vm::monitoring::fire_from_c`): `ValueError` for a negative
+  offset; the callbacks of the tools in `active`, highest first, run with events off and get
+  `(codelike, offset[, arg…])` (`LINE`: `(codelike, lineno)`; `codelike` may be any object;
+  `BRANCH_LEFT`/`RIGHT` fall back to a `BRANCH` callback); the first error stops delivery;
+  `DISABLE` clears the tool's bit in that state for events up to `STOP_ITERATION`, and for the
+  others unregisters the callback with `ValueError: Cannot disable … events. Callback
+  removed.`. The exception events take the pending exception (`ValueError: Firing event N with
+  no exception set`) and leave it pending again on success; `STOP_ITERATION` builds
+  `StopIteration(value)` as `PyErr_SetObject` and leaves nothing pending on success.
+  `_PyMonitoring_FireBranchEvent` fires `BRANCH_RIGHT`. Tools 6 and 7 (the
+  `sys.setprofile`/`sys.settrace` adapters) never appear in `active` and take no events
+  from C.
 - **OS helpers** (`pyos.rs`): `PyOS_InterruptOccurred`, `PySignal_SetWakeupFd` and
   `PyOS_BeforeFork`/`AfterFork_*` forward to the `_signal`/`posix` hooks
   (`pyos::set_os_hooks`); without hooks they return 0/-1 or do nothing.
@@ -561,7 +581,11 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
   published in `_PyOS_ReadlineTState`, the function pointer only on terminals, a
   `PyMem_Malloc` copy). `pyos::line_editor_installed`/`pyos::read_terminal_line` let
   `input()` and the basic REPL read terminals through it once `readline` installed its
-  reader (ADR 0084).
+  reader (ADR 0084). `_Py_HashSecret` (CPython's internal `_Py_HashSecret_t`, exported data that
+  numba reads through ctypes) holds the main runtime's 24 secret bytes as CPython derives them
+  from `PYTHONHASHSEED` (`RtShared::hash_key` = `siphash.k0`/`k1`, `RtShared::hash_salt` = the
+  `djbx33a` suffix / expat `hashsalt`); the executable fills it at start-up, before any Python
+  code (`pyos::publish_hash_secret`). Checked by `corpus/t6/py315_ctypes/hash_secret.py`.
 - **Files** (`fileobject.rs`): `Py_fopen` follows `Python/fileutils.c` (audit event `open`,
   `PyUnicode_FSConverter`, `fopen` retried on `EINTR` with `PyErr_CheckSignals`,
   `OSError` naming the path, the descriptor made non-inheritable); `Py_fclose` is `fclose`.
@@ -1274,6 +1298,7 @@ GIL with; "the current thread state").
 | `Py_FinalizeEx` does not finalize; `PyCode_NewEmpty`/`PyUnstable_Code_New*` make stand-ins that report the given fields and raise `SystemError` when run; `PyFrame_New` frames start at `f_lasti` 0; `PyRun_AnyFile*` never runs an interactive loop | 0071 |
 | Stable-ABI binaries (`.abi3*.so` and, since ADR 0123, `.abi3t*.so`): modules whose `Py_mod_abi` lacks `PyABIInfo_STABLE` are refused, as are CPython's version-specific `.cpython-315{,t}-*.so`; inline `Py_SIZE` (limited API < 3.15) of a list/bytearray reads the length of its last hand-out or C API change; `PyModuleDef_Init` gives pre-3.14 definitions the static immortal header | 0078, 0123 |
 | C method errors name the descriptor for bound calls; x2 builtins show a synthesized `PyMethodDef` (`METH_VARARGS\|METH_KEYWORDS`, raising entry); C writes to the synthesized definitions of x2 builtins are not reflected; `PyFunction_SetVectorcall` ignored, function watchers never fire; `PyWrapper_New` checks the receiver | 0059 |
+| `PyMonitoring_EnterScope` never sets the bits of the `sys.setprofile`/`sys.settrace` adapters (tools 6, 7) and events fired from C do not reach them; `C_RETURN`/`C_RAISE` states follow `CALL` and `BRANCH` either branch direction (CPython reads past its table); event numbers past `BRANCH` raise `ValueError` | 0180 |
 | A C function's result whose C object was made during the call, and a `PyLong_From*`/`PyFloat_FromDouble` number x2 never read, are freed when C no longer counts them, though Python may still hold the value: an uncounted C pointer kept to such an object dangles (§5.2, §5.3) | 0125 |
 
 ## 16. Wave-1 areas
@@ -1322,6 +1347,7 @@ Core (Wave 0) owns `Py_SIZE`, `Py_SET_SIZE`, `Py_TYPE`, `Py_IS_TYPE`, `Py_Is*`, 
 | `_imp.create_dynamic/exec_dynamic/extension_suffixes`, `sys.abi_info`, `_sysconfigdata` | builtins (Main) | Tools | Tools sends lines |
 | `capi_context_enter/exit` (contextvars), `capi_interrupt_occurred`, `capi_set_wakeup_fd` (signal), `capi_before_fork`, `capi_after_fork_parent/child` (posix); registration through `context::set_context_hooks`/`pyos::set_os_hooks` | builtins `stdlib`, cli `main.rs` | W13 | functions done (VmMisc); registration lines for Main |
 | `vm::traceback::detached_frame` | vm `traceback.rs` | W13 | done (VmMisc) |
+| `vm::monitoring::{scope_version, scope_tools, fire_from_c}` | vm `monitoring.rs`, `trace.rs` | W13 (`monitoring.rs`) | done (NumbaStage0) |
 
 ## 18. Tests
 
@@ -1336,6 +1362,9 @@ Core (Wave 0) owns `Py_SIZE`, `Py_SET_SIZE`, `Py_TYPE`, `Py_IS_TYPE`, `Py_Is*`, 
   `--mode jit` and `--jit-stress` too. `t_percall.c` covers the objects of ADR 0125 §12–§17
   (C-made bound methods and argument tuples kept by C, borrowed list items across a mutation,
   an overridden `tp_alloc`, memoryview buffers held across `release()`).
+  `t_monitoring.c` fires every `PyMonitoring_Fire*Event` at Python tools and checks
+  `PyMonitoring_EnterScope`'s `active` masks, the version-gated refresh, `DISABLE`, failing
+  callbacks and the pending exception of the exception events.
 - `crates/capi/tests/layout.rs` (Core) compares every `ffi` struct and constant with
   `capi/tests/layout_probe.expected`, generated by compiling `capi/tests/layout_probe.c` against
   the oracle's headers.

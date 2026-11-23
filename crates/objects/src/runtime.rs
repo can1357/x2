@@ -197,6 +197,11 @@ pub struct RtShared {
     pub interned: Interned,
     /// The `SipHash-1-3` key for `str` and `bytes` hashes; fixed for the runtime's lifetime.
     pub hash_key: [u64; 2],
+    /// The third word of CPython's `_Py_HashSecret` (the `djbx33a` suffix, expat's `hashsalt`).
+    ///
+    /// Derived with [`Self::hash_key`] from the same seed. x2's hashes do not use it
+    /// (`sys.hash_info.cutoff` is 0); the C API publishes it.
+    pub hash_salt: u64,
     /// `sys.get_int_max_str_digits()`: the int↔decimal-string conversion limit.
     pub int_max_str_digits: usize,
     /// The configured CPU count, or `-1` to use the operating system’s counts.
@@ -337,10 +342,12 @@ impl RtShared {
 
     /// Initializes the shared state with an empty heap and no registered types yet.
     pub fn new(config: RtConfig, hooks: Hooks) -> Result<Self, HeapError> {
+        let secret = hash_secret(config.hash_seed);
         Ok(Self {
             consts: Singletons::EMPTY,
             interned: Interned::new(),
-            hash_key: hash_key(config.hash_seed),
+            hash_key: [secret[0], secret[1]],
+            hash_salt: secret[2],
             int_max_str_digits: Rt::DEFAULT_INT_MAX_STR_DIGITS,
             cpu_count: -1,
             heap: Heap::new(config.heap)?,
@@ -869,28 +876,31 @@ fn native_stack_position() -> usize {
     black_box(&raw const marker).addr()
 }
 
-/// The SipHash key as CPython's `_Py_HashRandomization_Init` derives it: all zero for
-/// `PYTHONHASHSEED=0`, the bytes of `lcg_urandom(seed)` (read as two little-endian words) for
-/// another seed, random otherwise; `hash()` of str and bytes then matches CPython's.
-fn hash_key(seed: Option<u64>) -> [u64; 2] {
+/// The 24 bytes of CPython's `_Py_HashSecret`, as `_Py_HashRandomization_Init` derives them.
+///
+/// All zero for `PYTHONHASHSEED=0`, the bytes of `lcg_urandom(seed)` (read as three
+/// little-endian words) for another seed, random otherwise. The first two words are the
+/// SipHash key, so `hash()` of str and bytes matches CPython's; the third is the `djbx33a`
+/// suffix and expat salt word.
+fn hash_secret(seed: Option<u64>) -> [u64; 3] {
     match seed {
-        Some(0) => [0, 0],
+        Some(0) => [0; 3],
         Some(seed) => {
             let mut state = seed as u32;
-            let mut bytes = [0_u8; 16];
-            for byte in &mut bytes {
-                state = state.wrapping_mul(214_013).wrapping_add(2_531_011);
-                *byte = (state >> 16) as u8;
+            let mut words = [0_u64; 3];
+            for word in &mut words {
+                let mut bytes = [0_u8; 8];
+                for byte in &mut bytes {
+                    state = state.wrapping_mul(214_013).wrapping_add(2_531_011);
+                    *byte = (state >> 16) as u8;
+                }
+                *word = u64::from_le_bytes(bytes);
             }
-            let (low, high) = bytes.split_at(8);
-            [
-                u64::from_le_bytes(low.try_into().expect("8 bytes")),
-                u64::from_le_bytes(high.try_into().expect("8 bytes")),
-            ]
+            words
         }
         None => {
             let random = RandomState::new();
-            [random.hash_one(0_u64), random.hash_one(1_u64)]
+            [random.hash_one(0_u64), random.hash_one(1_u64), random.hash_one(2_u64)]
         }
     }
 }

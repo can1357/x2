@@ -836,6 +836,7 @@ name = "numba"
 version = "0.68.1"
 needs = ["numpy", "llvmlite"]
 notes = "Requires numpy < 2.6 and llvmlite 0.50 (both from the wheelhouse)."
+patches = ["numba-0.68.1.patch"]
 smoke = '''
 import numpy as np, numba
 @numba.njit

@@ -665,6 +665,26 @@ pub extern "C" fn PyHash_GetFuncDef() -> *const PyHash_FuncDef {
     &raw const HASH_FUNC_DEF
 }
 
+/// `_Py_HashSecret`: CPython's internal `_Py_HashSecret_t`, a 24-byte union.
+///
+/// The words are `siphash.k0` and `siphash.k1` (the main runtime's str/bytes hash key), then
+/// the `djbx33a` suffix, which is also expat's `hashsalt`. Code that reimplements CPython's
+/// hashes reads it (numba, through ctypes). The executable fills it at start-up
+/// ([`publish_hash_secret`]), as CPython's `_Py_HashRandomization_Init`.
+#[unsafe(no_mangle)]
+pub static mut _Py_HashSecret: [u64; 3] = [0; 3];
+
+/// Copies the main runtime's hash secret (`RtShared::hash_key`, `hash_salt`) into
+/// `_Py_HashSecret`; the executable calls it once, before any Python code runs.
+#[expect(clippy::used_underscore_items, reason = "CPython's exported name")]
+pub fn publish_hash_secret(rt: &Rt) {
+    let shared = rt.shared();
+    let [k0, k1] = shared.hash_key;
+    let secret = [k0, k1, shared.hash_salt];
+    // SAFETY: written once at start-up, before any extension or ctypes code can read it.
+    unsafe { (&raw mut _Py_HashSecret).write(secret) };
+}
+
 /// `Py_HashPointer`: the address rotated right by 4 bits (-1 becomes -2).
 #[unsafe(no_mangle)]
 pub extern "C" fn Py_HashPointer(ptr: *const c_void) -> Py_hash_t {

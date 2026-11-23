@@ -11,7 +11,7 @@
 )]
 
 /// Addresses of every exported C API symbol.
-pub struct Keep(pub [*const (); 1357]);
+pub struct Keep(pub [*const (); 1378]);
 
 // SAFETY: the table only stores addresses; nothing is read or written through them.
 unsafe impl Sync for Keep {}
@@ -629,6 +629,8 @@ pub static KEEP: Keep = Keep([
     crate::module::PyModule_NewObject as *const (),
     crate::module::PyModule_SetDocString as *const (),
     (&raw const crate::types::builtin::PyModule_Type).cast::<()>(),
+    crate::monitoring::PyMonitoring_EnterScope as *const (),
+    crate::monitoring::PyMonitoring_ExitScope as *const (),
     crate::runtime::PyMutex_IsLocked as *const (),
     crate::runtime::PyMutex_Lock as *const (),
     crate::runtime::PyMutex_Unlock as *const (),
@@ -1281,6 +1283,24 @@ pub static KEEP: Keep = Keep([
     crate::unicode::_PyX2_UnicodeIsAscii as *const (),
     crate::unicode::_PyX2_UnicodeIsCompact as *const (),
     crate::module::_PyModule_CreateInitialized as *const (),
+    crate::monitoring::_PyMonitoring_FireBranchEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireBranchLeftEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireBranchRightEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireCRaiseEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireCReturnEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireCallEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireExceptionHandledEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireJumpEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireLineEvent as *const (),
+    crate::monitoring::_PyMonitoring_FirePyResumeEvent as *const (),
+    crate::monitoring::_PyMonitoring_FirePyReturnEvent as *const (),
+    crate::monitoring::_PyMonitoring_FirePyStartEvent as *const (),
+    crate::monitoring::_PyMonitoring_FirePyThrowEvent as *const (),
+    crate::monitoring::_PyMonitoring_FirePyUnwindEvent as *const (),
+    crate::monitoring::_PyMonitoring_FirePyYieldEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireRaiseEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireReraiseEvent as *const (),
+    crate::monitoring::_PyMonitoring_FireStopIterationEvent as *const (),
     (&raw const crate::types::builtin::_PyNone_Type).cast::<()>(),
     (&raw const crate::types::builtin::_PyNotImplemented_Type).cast::<()>(),
     (&raw const crate::pyos::_PyOS_ReadlineTState).cast::<()>(),
@@ -1355,6 +1375,7 @@ pub static KEEP: Keep = Keep([
     (&raw const crate::statics::_Py_FalseStruct).cast::<()>(),
     crate::runtime::_Py_FatalErrorFunc as *const (),
     crate::float::_Py_HashDouble as *const (),
+    (&raw const crate::pyos::_Py_HashSecret).cast::<()>(),
     crate::refcnt::_Py_IncRef as *const (),
     crate::refcnt::_Py_NegativeRefcount as *const (),
     crate::alloc::_Py_NewReference as *const (),
