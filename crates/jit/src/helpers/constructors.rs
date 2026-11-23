@@ -5,6 +5,8 @@ use super::{Effects, IrType, TH, Thread, VL, Value, allocated, runtime};
 super::js_helpers!(constructors;
     /// Allocates a receiver using the function's live object-valued prototype, or declines.
     JS_NEW_RECEIVER => ("js_new_receiver", new_receiver, &[TH, VL], IrType::VAL, Effects::ALLOC),
+    /// Constructs an exact JS Error with an explicit virtual-frame stack prefix.
+    JS_NEW_ERROR => ("js_new_error", new_error, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
     /// An object constructor result replaces the allocated receiver; any primitive does not.
     JS_NEW_RESULT => ("js_new_result", new_result, &[VL, VL], IrType::VAL, Effects::PURE),
 );
@@ -25,4 +27,13 @@ unsafe extern "C" fn new_receiver(th: *mut Thread, ctor: Value) -> u64 {
 
 extern "C" fn new_result(receiver: Value, result: Value) -> u64 {
     vm::js_runtime::js_new_result(receiver, result).to_bits()
+}
+
+/// # Safety
+/// The recorder pinned a registered Error class; arguments and metadata are trace roots.
+unsafe extern "C" fn new_error(th: *mut Thread, ctor: Value, message: Value, inline: Value) -> u64 {
+    // SAFETY: the allocating helper publishes the trace's physical root frame.
+    let rt = unsafe { runtime(th) };
+    let result = vm::js_runtime::trace_new_error(rt, ctor, message, inline);
+    allocated(rt, result)
 }

@@ -4654,6 +4654,23 @@ impl Recorder {
         Ok(())
     }
 
+    /// Constant code/offset pairs for the virtual prefix of an allocation-site stack.
+    /// `published_pc` already identifies the outermost call in the physical loop frame.
+    fn inline_stack_locations(&mut self, pc: u32) -> RecResult<IrRef> {
+        let mut locations = Vec::with_capacity(2 * self.frames.len());
+        let (mut code, mut pc) = (self.code, pc);
+        for frame in self.frames.iter().rev() {
+            locations.push(code.value(access::runtime(self)));
+            locations.push(Value::int(i64::from(pc)).ok_or(Abort("pc out of range"))?);
+            code = frame.caller_code;
+            pc = frame.ret_pc - 1;
+        }
+        // SAFETY: the recording is stopped and each code is rooted by its live frame.
+        let rt = unsafe { &mut VmThread::from_thread(self.st.th).rt };
+        let tuple = objects::tuple::from_slice(rt, &locations).map_err(|_| Abort("stack locations"))?;
+        self.kobj(tuple)
+    }
+
     fn native_raise(insn: &Insn, instance: bool, class: bool) -> bool {
         match insn.c as u32 {
             RAISE_EXC => instance || class,
@@ -4695,7 +4712,7 @@ impl Recorder {
                 && frame.plain_return()
         });
         if !Self::native_raise(insn, instance, class.is_some()) || !plain {
-            return Err(Abort("exception"));
+            return Err(Abort("unsupported raised value or continuation"));
         }
         // A caller's pc is the one the unwinder publishes for it: the call's last word.
         let call_pc = |frame: &InlineFrame| frame.ret_pc - 1;
@@ -4707,7 +4724,7 @@ impl Recorder {
                 .iter()
                 .all(|frame| frame.caller_code.handler_at(call_pc(frame)).is_none());
         let Some(entry) = outer_code.handler_at(outer_pc).filter(|_| caught) else {
-            return Err(Abort("exception"));
+            return Err(Abort("no enclosing loop-frame handler"));
         };
         if let Some(saved) = self.elidable(outer_code, &entry) {
             let snap = if let Some(new) = self.raised_new(insn) {
@@ -4775,13 +4792,15 @@ impl Recorder {
         let mut shape = Vec::with_capacity(levels.len() * 2 + 2);
         let mut values = Vec::new();
         for &(function, pc, code, base) in &levels {
-            if !code.cells().is_empty() || code.locals_slot().is_some() {
-                return Err(Abort("exception"));
+            // Free cells are reached through the function’s closure, already retained
+            // in the traceback shape. Only frame-owned cells need extra slot handling.
+            if code.cells().iter().any(|cell| cell.source.local_slot().is_some()) || code.locals_slot().is_some() {
+                return Err(Abort("unwind frame owns cells or a locals mapping"));
             }
             for slot in base..base + code.nlocals() {
                 let r = self.slots.get(slot).copied().unwrap_or(IrRef::NONE_OPERAND);
                 if r == IrRef::NONE_OPERAND {
-                    return Err(Abort("exception"));
+                    return Err(Abort("missing traceback local"));
                 }
                 values.push(r);
             }

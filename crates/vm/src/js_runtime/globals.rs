@@ -1413,6 +1413,7 @@ fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn with_stack_snapshot(
     rt: &mut Rt,
     skip_through: Value,
+    inline: &[Value],
     finish: impl FnOnce(&mut Rt, &[Value]) -> PyResult<Value>,
 ) -> PyResult<Value> {
     let key = name(rt, "stackTraceLimit")?;
@@ -1426,9 +1427,10 @@ fn with_stack_snapshot(
     if !skip_through.is_undefined() {
         frames.find(|frame| frame.function.value(&vm.rt) == skip_through);
     }
-    let mut pairs = frames.take(limit).map(|frame| {
+    let physical = frames.map(|frame| {
         [frame.function.code().value(&vm.rt), int_value(i64::from(frame.offset()))]
     });
+    let mut pairs = inline.chunks_exact(2).map(|pair| [pair[0], pair[1]]).chain(physical).take(limit);
     let mut slots = [Value::NONE; 20];
     let mut used = 0;
     for pair in pairs.by_ref().take(slots.len() / 2) {
@@ -1473,10 +1475,10 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     let error = registered(rt, &JS_ERROR_TYPE)?;
     let is_error = mro::is_subtype(rt.type_of(target), error);
     let stack = if is_error {
-        with_stack_snapshot(rt, skip_through, tuple::from_slice)?
+        with_stack_snapshot(rt, skip_through, &[], tuple::from_slice)?
     } else {
         let heading = name(rt, "Error")?;
-        with_stack_snapshot(rt, skip_through, |rt, frames| format_stack(rt, heading, frames))?
+        with_stack_snapshot(rt, skip_through, &[], |rt, frames| format_stack(rt, heading, frames))?
     };
     if is_error {
         let key = name(rt, "__js_stack__")?;
@@ -1495,6 +1497,10 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
 
 /// `new Error(message?, options?)`: sets `message`, `name` and `cause`.
 fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    init_error(rt, this, args, &[])
+}
+
+fn init_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) -> PyResult<Value> {
     let message = match arg(args, 0) {
         v if v.is_undefined() => new_str(rt, "")?,
         v => js_to_string(rt, v)?,
@@ -1522,9 +1528,39 @@ fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let args_key = name(rt, "args")?;
     attribute::setattr(rt, this, args_key, args_tuple)?;
     let captured = name(rt, "__js_stack__")?;
-    let stack = with_stack_snapshot(rt, Value::UNDEFINED, tuple::from_slice)?;
+    let stack = with_stack_snapshot(rt, Value::UNDEFINED, inline, tuple::from_slice)?;
     attribute::setattr(rt, this, captured, stack)?;
     Ok(Value::NONE)
+}
+
+/// Whether `ctor` is an immutable, registered Error constructor (not a user subclass).
+pub fn exact_error_constructor(rt: &Rt, ctor: Value) -> bool {
+    Gc::<Type>::downcast(ctor).is_some_and(|class| {
+        ERROR_CLASSES.iter().any(|(key, _)| type_rt(rt, key) == Some(class))
+    })
+}
+
+/// A message whose JS string conversion cannot call user code.
+pub fn trace_error_message(message: Value) -> bool {
+    message.is_int() || message.is_float() || message.is_bool() || message.is_none()
+        || message.is_undefined() || Gc::<Str>::exact(message).is_some()
+}
+
+/// Trace leaf for `new Error(message?)`. An object message can invoke JS during coercion:
+/// decline it before allocation. `inline` holds only virtual frames, innermost first;
+/// the publishing helper snapshot supplies the physical caller and the rest of its stack.
+pub fn trace_new_error(rt: &mut Rt, ctor: Value, message: Value, inline: Value) -> PyResult<Value> {
+    if !trace_error_message(message) {
+        return Ok(Value::MISSING);
+    }
+    let new = rt.ty(BuiltinType::BaseException).slot(objects::Slot::New).expect("exception allocator");
+    let inline = Gc::<Tuple>::exact(inline).expect("recorded virtual frame locations");
+    abi::rooted(rt, 1, |rt, roots| {
+        let instance = call::call_with_self(rt, new, ctor, &[], Value::NONE)?;
+        roots.set(0, instance);
+        init_error(rt, instance, &[message], tuple::as_slice(&inline))?;
+        Ok(instance)
+    })
 }
 
 /// The `message` of an error, or `str(exc)` for Python exceptions.

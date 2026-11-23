@@ -189,13 +189,27 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.c != 0 && rec.code().has_flags(CodeFlags::JS) {
         let rt = runtime(rec);
         // SAFETY: this is the active recording's live runtime.
-        let (new, result) = unsafe {
+        let (new, result, unwrap) = unsafe {
             let vm = vm::VmThread::from_rt_ref(rt);
             (
                 vm.intrinsic(compiler::Intrinsic::JsNew),
                 vm.intrinsic(compiler::Intrinsic::JsConstructorResult),
+                vm.intrinsic(compiler::Intrinsic::JsUnwrapExc),
             )
         };
+        if callee == unwrap && insn.c == 1 {
+            let class = rt.type_of(rec.value(insn.b));
+            if vm::js_runtime::exact_error_constructor(rt, class.value(rt)) {
+                // The catch intrinsic only unwraps JsThrownValue or propagates an
+                // uncatchable exception. Neither is an exact standard Error instance.
+                let callee_ref = value_ref(rec, callee_slot)?;
+                guard_identity(rec, callee_ref, callee)?;
+                let object = rec.get(insn.b)?;
+                guard_type_is(rec, object, class)?;
+                rec.set(insn.a, object);
+                return Ok(());
+            }
+        }
         if callee == new && js_new(rec, insn, callee_slot, callee)? {
             return Ok(());
         }
@@ -1649,6 +1663,26 @@ fn js_new(
     use vm::js_runtime::{self, JsNewPlan};
     let ctor = rec.value(insn.b);
     let rt = runtime(rec);
+    if insn.c <= 2 && js_runtime::exact_error_constructor(rt, ctor)
+        && (insn.c == 1 || js_runtime::trace_error_message(rec.value(insn.b + 1)))
+    {
+        let intrinsic_ref = value_ref(rec, callee_slot)?;
+        guard_identity(rec, intrinsic_ref, intrinsic)?;
+        let ctor_ref = value_ref(rec, insn.b)?;
+        guard_identity(rec, ctor_ref, ctor)?;
+        let message = if insn.c == 2 {
+            let value = value_ref(rec, insn.b + 1)?;
+            rec.boxed(value)?
+        } else {
+            kval(rec, Value::UNDEFINED)?
+        };
+        let inline = rec.inline_stack_locations(insn.pc)?;
+        let error = helpers::call(rec, helpers::constructors::JS_NEW_ERROR, &[ctor_ref, message, inline])?;
+        let missing = kval(rec, Value::MISSING)?;
+        rec.guard(IrOp::NE, error, missing)?;
+        rec.set(insn.a, error);
+        return Ok(true);
+    }
     let Some((plan, arity)) = js_runtime::js_new_plan(rt, ctor) else {
         return Ok(false);
     };
