@@ -1085,6 +1085,9 @@ pub unsafe extern "C" fn call_slow(
     // SAFETY: the callee slot is part of the window.
     let callee = unsafe { window.offset(FUNC_SLOT).read() };
     let Some((function, receiver)) = python_callee(&vm.rt, callee) else {
+        if crate::js_runtime::call_errors::js_call_of_non_callable(vm, callee) {
+            return to_abi(Err(crate::js_runtime::call_errors::not_a_function(vm, callee)));
+        }
         // SAFETY: the published frame roots the call window; the names are a code constant.
         return to_abi(unsafe {
             let args = slice::from_raw_parts(window, nargs);

@@ -638,6 +638,10 @@ pub const STR_PLAN_ITEMS: usize = 16;
 /// The [`STR_BUILD`] flag for `BUILD_STR`'s identity rule.
 pub const STR_BUILD_JOIN: i64 = 0x100;
 
+/// The [`STR_BUILD`] flag for JavaScript's UTF-16 concatenation: a lone high surrogate
+/// ending one part and a lone low surrogate starting the next form one code point.
+pub const STR_BUILD_JS: i64 = 0x200;
+
 /// The [`NEW_DIRECT`] flag for an exception class whose call only allocates.
 pub const NEW_DIRECT_ALLOCATES: i64 = 0x100;
 
@@ -2722,6 +2726,9 @@ unsafe extern "C" fn str_build(
     let parts = &parts[..count];
     if count < 2 || !parts.iter().all(|&part| Gc::<Str>::exact(part).is_some()) {
         return Value::UNBOUND.to_bits();
+    }
+    if n & STR_BUILD_JS != 0 && string::parts_join_surrogates(parts) {
+        return to_abi(string::concat_utf16_parts(rt, parts));
     }
     if n & STR_BUILD_JOIN != 0 {
         return to_abi(format::build_str(rt, parts));

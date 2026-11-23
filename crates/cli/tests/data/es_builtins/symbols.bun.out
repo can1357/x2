@@ -1,0 +1,16 @@
+hasInstance true
+hasInstance object true
+toPrimitive stringdefault5
+toStringTag [object Foo]
+proto toString Symbol(q)
+proto toString bad THROW TypeError Symbol.prototype.toString requires that |this| be a symbol or a symbol object
+proto valueOf bad THROW TypeError Symbol.prototype.valueOf requires that |this| be a symbol or a symbol object
+description bad THROW TypeError Symbol.prototype.description requires that |this| be a symbol or a symbol object
+toPrimitive method Symbol(a)
+getPrototypeOf true
+tag Symbol
+object toString [object Symbol]
+inherit 3
+description ||x
+keyFor k
+hot 301

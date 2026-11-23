@@ -1619,6 +1619,14 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         vm.rt.shared_mut().int_max_str_digits = limit;
     }
     vm.rt.shared_mut().cpu_count = invocation.cpu_count;
+    if invocation.no_addons {
+        crate::js_runtime::set_addons_disabled(vm);
+    }
+    // Bun's `--no-addons` disables `cc` too.
+    #[cfg(unix)]
+    if invocation.no_ffi_cc || invocation.no_addons {
+        crate::js_runtime::set_ffi_cc_disabled(vm);
+    }
     crate::interpreters::record_startup(vm, invocation);
     Ok(())
 }

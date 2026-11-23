@@ -1451,6 +1451,110 @@ pub fn compare(left: Gc<Str>, right: Gc<Str>) -> Ordering {
     code_points(left).cmp(code_points(right))
 }
 
+/// Whether `point` is a high (leading) surrogate.
+const fn is_high_surrogate(point: u32) -> bool {
+    matches!(point, 0xD800..=0xDBFF)
+}
+
+/// Whether `point` is a low (trailing) surrogate.
+const fn is_low_surrogate(point: u32) -> bool {
+    matches!(point, 0xDC00..=0xDFFF)
+}
+
+/// Whether JavaScript's concatenation of `left` then `right` forms a surrogate pair across
+/// the boundary: `left` ends with a lone high surrogate and `right` starts with a lone low
+/// one. JS strings are UTF-16, so that pair is one astral code point; Python keeps both
+/// code points. O(1); Latin-1 text never holds a surrogate.
+#[inline]
+pub fn joins_surrogates(left: Gc<Str>, right: Gc<Str>) -> bool {
+    if left.width() == 1 || right.width() == 1 {
+        return false;
+    }
+    let (l, r) = (len(left), len(right));
+    l != 0 && r != 0 && is_high_surrogate(left.point(l - 1)) && is_low_surrogate(right.point(0))
+}
+
+/// Whether concatenating the strs `parts` in order joins a surrogate pair at any boundary
+/// ([`joins_surrogates`]); empty parts are transparent. Non-strs are skipped.
+pub fn parts_join_surrogates(parts: &[Value]) -> bool {
+    sequence_joins_surrogates(parts.iter().filter_map(|&part| Gc::<Str>::downcast(part)))
+}
+
+/// [`parts_join_surrogates`] over a sequence of strs.
+fn sequence_joins_surrogates(parts: impl Iterator<Item = Gc<Str>>) -> bool {
+    let mut previous: Option<Gc<Str>> = None;
+    for text in parts {
+        if len(text) == 0 {
+            continue;
+        }
+        if previous.is_some_and(|left| joins_surrogates(left, text)) {
+            return true;
+        }
+        previous = Some(text);
+    }
+    false
+}
+
+/// The JavaScript string of the strs `parts` concatenated: their code points in order with
+/// every high surrogate directly followed by a low surrogate combined into one astral code
+/// point, as UTF-16 concatenation reads them. Non-strs are skipped.
+///
+/// # Errors
+/// Allocation failures.
+pub fn concat_utf16_parts(rt: &mut Rt, parts: &[Value]) -> PyResult<Value> {
+    concat_utf16_sequence(rt, parts.iter().filter_map(|&part| Gc::<Str>::downcast(part)))
+}
+
+/// [`concat_utf16_parts`] over a sequence of strs.
+fn concat_utf16_sequence(rt: &mut Rt, parts: impl Iterator<Item = Gc<Str>>) -> PyResult<Value> {
+    let mut points = Vec::new();
+    for text in parts {
+        for point in code_points(text) {
+            if is_low_surrogate(point)
+                && let Some(last) = points.last_mut()
+                && is_high_surrogate(*last)
+            {
+                *last = 0x1_0000 + ((*last - 0xD800) << 10) + (point - 0xDC00);
+            } else {
+                points.push(point);
+            }
+        }
+    }
+    from_code_points(rt, &points)
+}
+
+/// JavaScript's `parts.join(separator)` of strs: [`join_parts`], except that surrogate pairs
+/// split across a part and a separator (or two parts) combine as in [`concat_utf16`].
+///
+/// # Errors
+/// As [`join_parts`].
+pub fn join_utf16(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<Value> {
+    let sequence = || {
+        parts.iter().enumerate().flat_map(move |(index, &part)| {
+            let separator = (index != 0).then_some(separator);
+            separator.into_iter().chain(Gc::<Str>::downcast(part))
+        })
+    };
+    if parts.iter().all(|&part| Gc::<Str>::downcast(part).is_some()) && sequence_joins_surrogates(sequence()) {
+        // The parts and separator stay reachable from the caller's roots.
+        return concat_utf16_sequence(rt, sequence());
+    }
+    join_parts(rt, separator, parts)
+}
+
+/// JavaScript's `left + right`: [`concat`], except that a lone high surrogate ending `left`
+/// and a lone low surrogate starting `right` become one astral code point.
+///
+/// # Errors
+/// As [`concat`].
+pub fn concat_utf16(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
+    if !joins_surrogates(left, right) {
+        return concat(rt, left, right);
+    }
+    let parts = [left.value(rt), right.value(rt)];
+    concat_utf16_parts(rt, &parts)
+}
+
 /// Concatenate into a new exact string with known canonical width.
 pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
     if len(left) == 0 {

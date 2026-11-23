@@ -48,7 +48,8 @@ pub fn build_class(vm: &mut VmThread, args: &[Value], kwnames: Value) -> PyResul
             .raise(Exc::TypeError, "__build_class__: name is not a string"));
     }
     let original = tuple::from_slice(&mut vm.rt, &args[2..positional])?;
-    let bases = resolve_bases(vm, original, &args[2..positional])?;
+    let js = function.code().has_flags(CodeFlags::JS);
+    let bases = resolve_bases(vm, original, &args[2..positional], js)?;
     // Base resolution precedes processing metaclass keywords, including their hashing.
     let mut meta = None;
     let kwdict = if let Some(names) = names {
@@ -110,12 +111,17 @@ pub fn build_class(vm: &mut VmThread, args: &[Value], kwnames: Value) -> PyResul
 }
 
 /// Resolve each original non-type base exactly once, always passing the original tuple.
-fn resolve_bases(vm: &mut VmThread, original: Value, original_items: &[Value]) -> PyResult<Value> {
+/// A JS class (`js`) extending a function rather than a class gets the function's base type
+/// (`js_runtime::function_base`).
+fn resolve_bases(vm: &mut VmThread, original: Value, original_items: &[Value], js: bool) -> PyResult<Value> {
     let bases = Gc::<Tuple>::downcast(original).expect("original bases are a tuple");
     let mut resolved: Option<Gc<List>> = None;
     for index in 0..tuple::len(bases) {
         let base = tuple::item(bases, index);
-        let replacement = if Gc::<Type>::downcast(base).is_some() {
+        let replacement = if js && crate::js_runtime::function_base::needs_base(&vm.rt, base) {
+            let base = crate::js_runtime::function_base::base_for(&mut vm.rt, base)?;
+            Some(tuple::from_slice(&mut vm.rt, &[base])?)
+        } else if Gc::<Type>::downcast(base).is_some() {
             None
         } else {
             let key = vm.rt.name(Name::MroEntries);

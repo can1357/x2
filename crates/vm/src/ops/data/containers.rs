@@ -494,10 +494,14 @@ pub unsafe fn BUILD_STR(st: &mut St, o: impl Operands) -> Ctl {
         if value.is_str() {
             value
         } else {
-            slow!(st, o, build_str(st.th, st.base.wrapping_add(o.b()), count))
+            // SAFETY: the running frame's K block names its code.
+            let js = unsafe { running_code(st) }.has_flags(CodeFlags::JS);
+            slow!(st, o, build_str(st.th, st.base.wrapping_add(o.b()), count, js))
         }
     } else {
-        slow!(st, o, build_str(st.th, st.base.wrapping_add(o.b()), count))
+        // SAFETY: the running frame's K block names its code.
+        let js = unsafe { running_code(st) }.has_flags(CodeFlags::JS);
+        slow!(st, o, build_str(st.th, st.base.wrapping_add(o.b()), count, js))
     };
     // SAFETY: A is verified and every input has been read.
     unsafe { st.w(o.a(), result) };
@@ -673,14 +677,19 @@ pub unsafe extern "C" fn build_slice(th: *mut Thread, items: *const Value, count
 }
 
 /// Bulk-concatenates a rooted register window through the sole formatting implementation.
+/// In JS code (`js`, a template literal) a lone high surrogate ending one part and a lone
+/// low surrogate starting the next form one code point, as UTF-16 concatenation does.
 ///
 /// # Safety
 /// As `build_list`.
 #[cold]
 #[inline(never)]
-pub unsafe extern "C" fn build_str(th: *mut Thread, items: *const Value, count: usize) -> u64 {
+pub unsafe extern "C" fn build_str(th: *mut Thread, items: *const Value, count: usize, js: bool) -> u64 {
     // SAFETY: caller contract.
     let (rt, items) = unsafe { (Rt::from_thread(th), values(items, count)) };
+    if js && objects::string::parts_join_surrogates(items) {
+        return to_abi(objects::string::concat_utf16_parts(rt, items));
+    }
     to_abi(format::build_str(rt, items))
 }
 

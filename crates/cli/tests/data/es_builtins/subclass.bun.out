@@ -1,0 +1,22 @@
+object true true /tmp/x /tmp/x 6 t /TMP/X /tmp/x
+dispose /tmp/u
+object 2 abc true false "ab"
+string Symbol(z)
+42 21.0 22 object 4
+false true false false
+1 true true
+true
+3 3 3 true true true [1,2,3]
+true true [2,4,6] 6
+true 2
+true 3 1,2,3 1-2-3
+7 0,1,2,foo
+2 b 2 1,2
+true true
+it 7
+it 8
+1 2 h1 h12 true true function
+5 h5
+{"replaced":true}
+got 42
+hot 90300

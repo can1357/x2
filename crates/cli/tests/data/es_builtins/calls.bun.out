@@ -1,0 +1,17 @@
+RefErr | notDefined is not defined
+RefErr | notDefined4 is not defined
+TypeErr | x is not a function. (In 'x()', 'x' is undefined)
+TypeErr | o.foo is not a function. (In 'o.foo(1, 2)', 'o.foo' is undefined)
+TypeErr | o.a.b is not a function. (In 'o.a.b()', 'o.a.b' is undefined)
+TypeErr | n is not a function. (In 'n()', 'n' is null)
+TypeErr | s is not a function. (In 's()', 's' is "str")
+TypeErr | o is not a function. (In 'o()', 'o' is an instance of Object)
+TypeErr | n is not a function. (In 'n()', 'n' is 5)
+TypeErr | Math.foo is not a function. (In 'Math.foo()', 'Math.foo' is undefined)
+TypeErr | o.f is not a function. (In 'o.f()', 'o.f' is 1)
+TypeErr | a[0].x is not a function. (In 'a[0].x()', 'a[0].x' is undefined)
+TypeErr | o?.foo is not a function. (In 'o?.foo()', 'o?.foo' is undefined)
+TypeErr | o[k] is not a function. (In 'o[k](1)', 'o[k]' is undefined)
+TypeErr | o.m is not a function. (In 'o.m(...a)', 'o.m' is undefined)
+TypeErr | f is not a function. (In 'f(...a)', 'f' is undefined)
+TypeErr | o.call is not a function. (In 'o.call()', 'o.call' is undefined)

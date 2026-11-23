@@ -1,0 +1,10 @@
+function 2 function 2 10 function 2
+string Error
+Error
+Error: boom true
+TypeError First & second argument must be an Error object
+undefined Error: b
+Error: m
+TypeError First argument must be an Error object
+[object Error] RangeError: r 5
+2 m AggregateError

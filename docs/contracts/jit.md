@@ -1152,7 +1152,7 @@ prototypes that carry descriptor metadata (builtin prototypes, `Object.definePro
 targets) behind the keys versions of their storage and descriptor table
 (`access::guard_descriptor_table`). The table pins a `[[Prototype]]` override too
 (Generator.prototype's %IteratorPrototype%, an exact dict given one by
-`Object.setPrototypeOf`): setting the prototype re-versions the table, so the walk follows
+`Object.setPrototypeOf`): setting the prototype re-versions the storage, so the walk follows
 the recorded override with no guard of its own. Anything else (an accessor, a dynamic key
 on descriptor storage) is the generic step.
 

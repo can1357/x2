@@ -1,0 +1,23 @@
+anchor "<a name=\"&quot;x&quot;\">a</a><big>b</big><blink>c</blink><b>d</b><tt>e</tt><font color=\"red\">f</font><font size=\"7\">g</font><i>h</i><a href=\"u\">i</a><small>j</small><strike>k</strike><sub>l</sub><sup>m</sup>"
+anchor null THROW TypeError String.prototype.anchor requires that |this| not be null or undefined
+trimLeft [true,true,"a |"]
+normalize [1,2,"fi"]
+normalize bad THROW RangeError argument does not match any normalization form
+isWellFormed [false,true]
+toWellFormed 65533
+match "mx"
+matchAll "max"
+replace "abcZ"
+replaceAll "Zabc"
+split ["abc",3]
+search 42
+startsWith regexp-like THROW TypeError Argument to String.prototype.startsWith cannot be a RegExp
+startsWith not regexp false
+replaceAll non-global THROW TypeError String.prototype.replaceAll argument must not be a non-global regular expression
+toString non-string THROW TypeError Type error
+wrapper ["object",2,"b","abc",true,false,"[object String]"]
+String(sym) "Symbol(z)"
+new String(sym) THROW TypeError Cannot convert a symbol to a string
+Boolean ["true",false,"false","object","[object Boolean]"]
+Number ["object",4,"ff"]
+hot 6790

@@ -2788,7 +2788,11 @@ pub(super) fn dict_own_get_at(
     } else if let Some((at, _, observed)) = guarded_str_entry(rec, dict, receiver, key)? {
         return dict_entry_load(rec, at, observed);
     }
-    guard_plain_js_dict(rec, receiver)?;
+    // A constant prototype with descriptor metadata reaches here only once the caller
+    // guarded that it has no accessor (`chain_property`).
+    if dict::metadata(dict).is_none() {
+        guard_plain_js_dict(rec, receiver)?;
+    }
     if let Some((at, _, observed)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
         return dict_entry_load(rec, at, observed);
     }
@@ -2814,26 +2818,19 @@ pub(super) fn guard_plain_js_dict(rec: &mut Recorder, receiver: IrRef) -> RecRes
     rec.guard(IrOp::EQ, metadata, zero)
 }
 
-/// Pins constant JS storage `dict` (`receiver`) that carries the descriptor table `table`
-/// (`js_runtime::descriptor_table` proved its recorded absences): both keys versions
-/// are guarded. A cacheable `dict` holds no accessor (installing one makes it permanently
-/// uncacheable), any new attribute entry adds a table key, and setting the `[[Prototype]]`
-/// re-versions the table, so the override recorded is the one in force.
-/// `false`, emitting nothing, when either is uncacheable.
-pub(super) fn guard_descriptor_table(
-    rec: &mut Recorder,
-    receiver: IrRef,
-    dict: Gc<Dict>,
-    table: Gc<Dict>,
-) -> RecResult<bool> {
+/// Pins constant JS storage `dict` (`receiver`) whose descriptor metadata
+/// (`js_runtime::descriptor_table`) proved the recorded facts: an explicit guard of its
+/// keys version, which every metadata change changes (attributes, a `[[Prototype]]`
+/// override, non-extensibility; installing an accessor makes it permanently uncacheable),
+/// so the override recorded is the one in force.
+/// The guard exits rather than invalidating the trace, as a plain prototype's does.
+/// `false`, emitting nothing, when `dict` is uncacheable.
+pub(super) fn guard_descriptor_table(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict>) -> RecResult<bool> {
     let version = dict::keys_version(runtime_mut(rec), dict);
-    let table_version = dict::keys_version(runtime_mut(rec), table);
-    if version == 0 || table_version == 0 {
+    if version == 0 {
         return Ok(false);
     }
-    guard_keys_version(rec, receiver, Some(dict), version)?;
-    let table_ref = rec.kobj(table.value(runtime(rec)))?;
-    guard_keys_version(rec, table_ref, Some(table), table_version)?;
+    guard_keys_version(rec, receiver, None, version)?;
     Ok(true)
 }
 
@@ -2856,7 +2853,11 @@ pub(super) fn dict_versioned_get(
 /// its properties are then writable data, so none can intercept adding an own property.
 /// Attaching metadata changes its keys version. `false` when the prototype is not cacheable.
 fn guard_plain_proto(rec: &mut Recorder, proto: Value) -> RecResult<bool> {
-    let Some(map) = Gc::<Dict>::exact(proto).filter(|&map| dict::metadata(map).is_none()) else {
+    let rt = runtime(rec);
+    // Attributes that leave every property writable data (a builtin prototype's
+    // non-enumerable methods) intercept no store; any metadata change changes the guarded
+    // keys version.
+    let Some(map) = Gc::<Dict>::exact(proto).filter(|&map| vm::js_runtime::plain_writable(rt, map)) else {
         return Ok(false);
     };
     let version = dict::keys_version(runtime_mut(rec), map);
@@ -3589,7 +3590,9 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let plan = plan_parts(rec, insn, &parts)?;
     let formats = plan.iter().any(|part| matches!(part, PlanPart::Format(..)));
-    if formats || (parts.len() > 4 && parts.iter().any(|part| part.is_const())) {
+    // A JS template literal joins surrogate pairs across parts, which only `str_build` does.
+    let js = rec.code().has_flags(CodeFlags::JS);
+    if formats || (!js && parts.len() > 4 && parts.iter().any(|part| part.is_const())) {
         let text = build_planned(rec, &plan)?;
         rec.set(insn.a, text);
         return Ok(());
@@ -3761,7 +3764,10 @@ fn str_build(rec: &mut Recorder, parts: &[IrRef], join: bool) -> RecResult<IrRef
     for (target, &part) in refs.iter_mut().zip(parts) {
         *target = part;
     }
-    let flag = if join { helpers::STR_BUILD_JOIN } else { 0 };
+    let mut flag = if join { helpers::STR_BUILD_JOIN } else { 0 };
+    if rec.code().has_flags(CodeFlags::JS) {
+        flag |= helpers::STR_BUILD_JS;
+    }
     let count = ki64(rec, i64::try_from(parts.len()).unwrap_or(0) | flag)?;
     let [p0, p1, p2, p3] = refs;
     let built = helpers::call(rec, helpers::STR_BUILD, &[count, p0, p1, p2, p3])?;
@@ -3882,8 +3888,13 @@ pub(super) fn str_concat_at(
         Some(value) => rec.constant(value)?,
         None => rec.get(b.1)?,
     };
-    let joined = helpers::call(rec, helpers::STR_CONCAT, &[x, y])?;
-    let value = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?;
+    // JS `+` joins a surrogate pair split across the operands: `str_build` with its JS flag.
+    let value = if rec.code().has_flags(CodeFlags::JS) {
+        str_build(rec, &[x, y], false)?
+    } else {
+        let joined = helpers::call(rec, helpers::STR_CONCAT, &[x, y])?;
+        rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?
+    };
     let part = |(constant, slot): (Option<Value>, usize), r: IrRef| {
         if constant.is_some() {
             ConcatPart::Ref(r)

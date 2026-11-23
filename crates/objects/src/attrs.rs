@@ -837,7 +837,9 @@ pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
         && let Some(index) = dict::str_entry_index(namespace, key)
     {
         let keys_version = dict::keys_version(rt, namespace);
-        if keys_version == 0 {
+        // JavaScript descriptor metadata (an accessor, a read-only entry) decides the
+        // entry's meaning; attaching it changes the keys version.
+        if keys_version == 0 || dict::metadata(namespace).is_some() {
             return Ok(LoadPlan::Generic);
         }
         return Ok(LoadPlan::DictValue {
@@ -1006,7 +1008,7 @@ pub fn probe_generic_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Sto
         && let Some(index) = dict::str_entry_index(namespace, key)
     {
         let keys_version = dict::keys_version(rt, namespace);
-        if keys_version != 0 {
+        if keys_version != 0 && dict::metadata(namespace).is_none() {
             return Ok(StorePlan::DictValue {
                 type_version: version,
                 keys_version,

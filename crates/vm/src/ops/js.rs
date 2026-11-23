@@ -261,7 +261,7 @@ fn fast_own(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value> {
     // Dict subtypes and dicts with descriptor metadata may have JS accessors or attributes
     // independent of their raw entry values.
     let dict = Gc::<Dict>::exact(object)?;
-    if dict::metadata(dict).is_some() {
+    if !crate::js_runtime::raw_readable(rt, dict) {
         return None;
     }
     if leaf {

@@ -231,8 +231,10 @@ fn plain_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value) -> Option<
 }
 
 fn js_dict_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
-    // Only JS treats descriptor metadata as an override of raw dictionary access.
-    if dict::metadata(map).is_some() {
+    // Only JS treats descriptor metadata as an override of raw dictionary access. Mere
+    // attributes (a builtin prototype's non-enumerable methods) override no read, and any
+    // metadata change changes the keys version this guard checks.
+    if !js_runtime::raw_readable(rt, map) {
         return None;
     }
     DictGuard::new(rt, map)
@@ -482,7 +484,12 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
         }
         Plan::Prototype { start, prior, owner } => {
             match start {
-                ProtoStart::Array if !object.is_list() => return None,
+                // An array's own properties or `[[Prototype]]` override precede the prototype.
+                ProtoStart::Array
+                    if !Gc::<List>::exact(object).is_some_and(|items| list::js_properties(items).is_none()) =>
+                {
+                    return None;
+                }
                 ProtoStart::String if !object.is_str() => return None,
                 ProtoStart::Object(guard) if !Gc::<Dict>::exact(object).is_some_and(|map| guard.matches(map)) => return None,
                 _ => {}

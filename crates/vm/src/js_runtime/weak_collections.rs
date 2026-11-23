@@ -206,7 +206,7 @@ pub(super) fn is_weak_set(rt: &Rt, value: Value) -> bool {
 }
 
 /// Whether `value` can be a weak key: an object or a symbol not made by `Symbol.for`.
-fn can_be_held_weakly(value: Value) -> bool {
+pub(super) fn can_be_held_weakly(value: Value) -> bool {
     if symbols::is_symbol_value(value) {
         return !symbols::is_registered(value);
     }

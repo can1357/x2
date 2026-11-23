@@ -1,0 +1,17 @@
+sync undefined
+kept true
+unreg true false
+sync log 0
+later log held0,held1,held2,held3,held4
+First argument to FinalizationRegistry should be a function
+First argument to WeakRef should be an object or a non-registered symbol
+calling WeakRef constructor without new is invalid
+calling FinalizationRegistry constructor without new is invalid
+register requires an object or a non-registered symbol as the target
+register expects the target object and the holdings parameter are not the same. Otherwise, the target can never be collected
+register requires an object or a non-registered symbol as the unregistration token
+unregister requires an object or a non-registered symbol as the unregistration token
+undefined false [object WeakRef] [object FinalizationRegistry]
+Symbol(x)
+First argument to WeakRef should be an object or a non-registered symbol
+true 1 true

@@ -69,6 +69,19 @@ fn missing_name(rt: &mut Rt, name: Value) -> objects::Raised {
         Err(raised) => raised,
     }
 }
+/// The error for reading the undeclared global `name` from `function`: JS code's
+/// `ReferenceError: name is not defined`, Python's `NameError` otherwise.
+fn missing_global(rt: &mut Rt, function: &Function, name: Value) -> objects::Raised {
+    if !function.code().has_flags(CodeFlags::JS) {
+        return missing_name(rt, name);
+    }
+    crate::js_runtime::throw(
+        rt,
+        &crate::js_runtime::JS_REFERENCE_ERROR_TYPE,
+        Exc::NameError,
+        format_args!("{} is not defined", *Gc::<Str>::downcast(name).expect("name")),
+    )
+}
 /// `value`, found under `name` in `namespace`; a PEP 810 lazy-import placeholder is reified
 /// (imported and replaced in `namespace`).
 fn resolved(rt: &mut Rt, value: Value, name: Value, namespace: Value) -> PyResult<Value> {
@@ -99,7 +112,7 @@ fn global_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Valu
     {
         return Ok(value);
     }
-    Err(missing_name(rt, name))
+    Err(missing_global(rt, function, name))
 }
 
 fn name_fallback(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
@@ -120,7 +133,7 @@ fn globals_table(globals: Value) -> Gc<Dict> {
 
 fn builtin_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
     let value =
-        mapping_lookup(rt, function.builtins(), name)?.ok_or_else(|| missing_name(rt, name))?;
+        mapping_lookup(rt, function.builtins(), name)?.ok_or_else(|| missing_global(rt, function, name))?;
     resolved(rt, value, name, function.builtins())
 }
 
