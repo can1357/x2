@@ -38,6 +38,10 @@ super::js_helpers!(natives;
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
     /// ToNumber of a checked primitive, or an exception (an overflowing Python bigint).
     JS_PRIMITIVE_NUMBER => ("js_primitive_number", primitive_number, &[TH, VL], IrType::VAL, ALLOC_RAISE),
+    /// Literal JS split count on a narrow subject, or -1 to replay the ordinary call.
+    JS_SPLIT_LENGTH => ("js_split_length", split_length, &[VL, VL], IrType::I64, Effects::PURE),
+    /// UTF-16 length of a plain concatenation plan, refusing allocation observers.
+    JS_PLAN_LENGTH => ("js_plan_length", plan_length, &[TH, VL, VL, VL, VL, VL], IrType::I64, Effects::LOAD),
 );
 
 /// The trace holds the native arguments live and publishes its state for allocating entries.
@@ -109,4 +113,30 @@ unsafe extern "C" fn packed(th: *mut Thread, leaf: JsLeaf, receiver: Value, args
     let rt = unsafe { runtime(th) };
     let args = Gc::<Tuple>::exact(args).expect("JS leaf argument pack");
     to_abi(leaf.run_variadic(rt, receiver, tuple::as_slice(&args)))
+}
+
+extern "C" fn split_length(receiver: Value, separator: Value) -> i64 {
+    use objects::string::{self, Str};
+    let Some(text) = Gc::<Str>::exact(receiver) else { return -1 };
+    if separator.is_undefined() { return 1; }
+    let Some(pattern) = Gc::<Str>::exact(separator) else { return -1 };
+    if string::len(pattern) == 0 { return string::utf16_len(text) as i64; }
+    if string::unit_width(text) != 1 { return -1; }
+    string::literal_count(text, pattern) as i64 + 1
+}
+
+unsafe extern "C" fn plan_length(th: *mut Thread, plan: Value, p0: Value, p1: Value, p2: Value, p3: Value) -> i64 {
+    use objects::string::{self, Str};
+    // SAFETY: the trace owns the running thread.
+    if unsafe { runtime(th) }.heap().alloc_observed() || vm::tracemalloc::is_tracing() { return -1; }
+    let Some(plan) = Gc::<Tuple>::exact(plan) else { return -1 };
+    let mut args = [p0, p1, p2, p3].into_iter();
+    let mut length = 0i64;
+    for &item in tuple::as_slice(&plan) {
+        let value = if item.is_none() { let Some(value) = args.next() else { return -1 }; value } else { item };
+        let Some(text) = Gc::<Str>::exact(value) else { return -1 };
+        let Some(next) = length.checked_add(string::utf16_len(text) as i64) else { return -1 };
+        length = next;
+    }
+    length
 }

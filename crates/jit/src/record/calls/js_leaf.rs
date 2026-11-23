@@ -90,7 +90,9 @@ pub(super) fn record(
                 JsLeaf::SetDelete => natives::JS_COLLECTION_DELETE,
                 _ => natives::JS_LEAF,
             };
+            let can_count = leaf == JsLeaf::StringSplit && args.len() <= 1;
             let [a0, a1] = operands(rec, args)?;
+            if can_count { crate::record::split_count::js_producer(rec, insn, this, a0); }
             helpers::call(rec, id, &[selector, this, a0, a1])?
         };
         if rec.ty(result) == IrType::VAL {

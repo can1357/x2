@@ -1438,7 +1438,7 @@ fn str_len(rec: &mut Recorder, source: IrRef, text: Gc<Str>) -> RecResult<IrRef>
     if let Some(known) = join::known_text(rec, source) {
         return rec.ki64(string::utf16_len(known) as i64);
     }
-    if string::unit_width(text) > 2 {
+    if string::unit_width(text) > 2 || super::format_length::is_js_plan(rec.ir(), source) {
         return helpers::call(rec, members::JS_UTF16_LEN, &[source]);
     }
     // BMP-only width classes store one code point per UTF-16 code unit.
@@ -1547,6 +1547,7 @@ fn typed_receiver(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<I
 
 /// `JS_GET_PROP`: `R[A] = R[B].name`.
 fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if super::split_count::js_consume(rec, insn)? { return Ok(()); }
     let object = rec.value(insn.b);
     let Some((name, text)) = attr_name(rec, insn) else {
         return generic::callg(rec, insn);

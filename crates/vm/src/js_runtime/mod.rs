@@ -1325,3 +1325,11 @@ fn load_python_file(vm: &mut VmThread, path: &Path, key: Value) -> PyResult<Valu
     }
     Ok(module)
 }
+
+/// Borrow ASCII (including NUL) directly; materialize lossy Rust text only for Unicode.
+pub(crate) fn borrowed_rust_text(text: &Gc<Str>) -> std::borrow::Cow<'_, str> {
+    if string::is_ascii(*text) && let Some(bytes) = string::narrow_units(text) {
+        // SAFETY: the immutable string has the ASCII flag set.
+        std::borrow::Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(bytes) })
+    } else { std::borrow::Cow::Owned(rust_text(*text)) }
+}

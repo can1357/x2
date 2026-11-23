@@ -104,6 +104,19 @@ function strings(n, text) {
 check(strings(100, "a😀b") === 100, "UTF-16 string leaves");
 check("😀".charCodeAt(9) !== "😀".charCodeAt(9), "character lookup NaN");
 check("😀".slice(1, 2).charCodeAt(0) === 0xde00, "split surrogate");
+function splitLengths(text, separator) {
+    let sum = 0;
+    for (let i = 0; i < 100; i++) {
+        sum += text.split(separator).length + text.toUpperCase().split(separator).length;
+        sum += `${text}:${text}`.length;
+    }
+    return sum;
+}
+check(splitLengths("aßa", "a") === 1100, "literal split and case growth");
+check(splitLengths("😀ß", "") === 1400, "astral code units and expanded case");
+check(splitLengths("", "") === 100, "empty subject and empty separator");
+check(splitLengths("", undefined) === 300, "absent separator");
+check(splitLengths("a-a", /(-)/) === 1300, "regexp captures are split pieces");
 const charCodeAt = String.prototype.charCodeAt;
 String.prototype.charCodeAt = () => 7;
 check(strings(20, "a😀b") === 0, "string prototype mutation");

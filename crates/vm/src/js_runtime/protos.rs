@@ -444,11 +444,27 @@ pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
     let items = this_list(rt, args)?;
     let len = list::len(items);
     let separator = match arg(args, 1) {
-        v if v.is_undefined() => ",".to_owned(),
-        v => to_text(rt, v)?,
+        v if v.is_undefined() => super::name(rt, ",")?,
+        v => js_to_string(rt, v)?,
     };
-    let text = join_range(rt, items, len, &separator)?;
-    new_str(rt, &text)
+    let separator = Gc::<Str>::exact(separator).expect("ToString returns a string");
+    if list::len(items) == len && !list::has_holes(items) {
+        // SAFETY: the fast path only reads exact strings and allocates, never invoking JS.
+        let parts = unsafe { list::items_slice(&items) };
+        if parts.iter().all(|&part| Gc::<Str>::exact(part).is_some()) {
+            return string::join_parts(rt, separator, parts);
+        }
+    }
+    // Keep coerced strings alive across later indexed getters and ToString hooks.
+    abi::rooted(rt, len + 1, |rt, roots| {
+        roots.set(len, separator.value(rt));
+        for index in 0..len {
+            let value = get_item(rt, items, index)?;
+            let part = if value.is_none() || value.is_undefined() { new_str(rt, "")? } else { js_to_string(rt, value)? };
+            roots.set(index, part);
+        }
+        string::join_parts(rt, separator, &roots[..len])
+    })
 }
 
 fn array_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1018,11 +1034,6 @@ fn this_str(rt: &mut Rt, args: &[Value]) -> PyResult<Gc<Str>> {
     Ok(Gc::<Str>::exact(text).expect("ToString returns a string"))
 }
 
-/// The UTF-16 units of `this`.
-fn this_units(rt: &mut Rt, args: &[Value]) -> PyResult<Vec<u16>> {
-    Ok(utf16_units(this_str(rt, args)?))
-}
-
 /// The UTF-16 units of `ToString(value)`.
 fn units_of(rt: &mut Rt, value: Value) -> PyResult<Vec<u16>> {
     let text = js_to_string(rt, value)?;
@@ -1041,7 +1052,7 @@ fn find_units(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
 }
 
 /// The last index `<= from` where `needle` occurs in `haystack`.
-fn rfind_units(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+fn rfind_units<T: PartialEq>(haystack: &[T], needle: &[T], from: usize) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
     }
@@ -1050,10 +1061,12 @@ fn rfind_units(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
 }
 
 fn string_char_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
+    let text = this_str(rt, args)?;
     let at = to_integer(rt, arg(args, 1))?;
-    let slice = if at >= 0.0 && (at as usize) < units.len() { &units[at as usize..=at as usize] } else { &[][..] };
-    from_utf16(rt, slice)
+    if at >= 0.0 && let Some(unit) = string::utf16_char_at(rt, text, at as usize)? {
+        return Ok(unit);
+    }
+    new_str(rt, "")
 }
 
 pub(super) fn string_char_code_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1070,31 +1083,33 @@ pub(super) fn string_code_point_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyR
     Ok(point.map_or(Value::UNDEFINED, |point| int_value(i64::from(point))))
 }
 
+fn slice_units(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResult<Value> {
+    if string::unit_width(text) <= 2 { return string::substring(rt, text, start, end); }
+    from_utf16(rt, &utf16_units(text)[start..end])
+}
+
 pub(super) fn string_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
-    if let Some(units) = string::narrow_units(&text) {
-        let start = relative(rt, arg(args, 1), units.len(), 0)?;
-        let end = relative(rt, arg(args, 2), units.len(), units.len())?;
-        return string::from_latin1(rt, &units[start..end.max(start)]);
-    }
-    let units = utf16_units(text);
-    let start = relative(rt, arg(args, 1), units.len(), 0)?;
-    let end = relative(rt, arg(args, 2), units.len(), units.len())?;
-    from_utf16(rt, &units[start..end.max(start)])
+    let len = string::utf16_len(text);
+    let start = relative(rt, arg(args, 1), len, 0)?;
+    let end = relative(rt, arg(args, 2), len, len)?;
+    slice_units(rt, text, start, end.max(start))
 }
 
 fn string_substring(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let a = clamped(rt, arg(args, 1), units.len(), 0)?;
-    let b = clamped(rt, arg(args, 2), units.len(), units.len())?;
-    from_utf16(rt, &units[a.min(b)..a.max(b)])
+    let text = this_str(rt, args)?;
+    let len = string::utf16_len(text);
+    let a = clamped(rt, arg(args, 1), len, 0)?;
+    let b = clamped(rt, arg(args, 2), len, len)?;
+    slice_units(rt, text, a.min(b), a.max(b))
 }
 
 fn string_substr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let start = relative(rt, arg(args, 1), units.len(), 0)?;
-    let count = clamped(rt, arg(args, 2), units.len() - start, units.len() - start)?;
-    from_utf16(rt, &units[start..start + count])
+    let text = this_str(rt, args)?;
+    let len = string::utf16_len(text);
+    let start = relative(rt, arg(args, 1), len, 0)?;
+    let count = clamped(rt, arg(args, 2), len - start, len - start)?;
+    slice_units(rt, text, start, start + count)
 }
 
 pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1115,42 +1130,48 @@ pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult
 }
 
 fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let needle = units_of(rt, arg(args, 1))?;
+    let text = this_str(rt, args)?;
+    let needle = Gc::<Str>::exact(js_to_string(rt, arg(args, 1))?).expect("ToString returns a string");
     let position = js_to_number(rt, arg(args, 2))?;
-    let from = if position.is_nan() {
-        units.len()
+    let len = string::utf16_len(text);
+    let from = if position.is_nan() { len } else { (position as usize).min(len) };
+    let found = if let Some(bytes) = string::narrow_units(&text) {
+        string::narrow_units(&needle).and_then(|pattern| rfind_units(bytes, pattern, from))
+    } else { rfind_units(&utf16_units(text), &utf16_units(needle), from) };
+    Ok(found.map_or_else(|| int_value(-1), index_value))
+}
+
+enum Search { Includes, Starts, Ends }
+
+fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
+    if is_regexp(rt, arg(args, 1)) { return Err(type_error(rt, "First argument must not be a regular expression")); }
+    let needle = Gc::<Str>::exact(js_to_string(rt, arg(args, 1))?).expect("ToString returns a string");
+    let len = string::utf16_len(text);
+    let pos = clamped(rt, arg(args, 2), len, if matches!(mode, Search::Ends) { len } else { 0 })?;
+    let result = if let Some(bytes) = string::narrow_units(&text) {
+        string::narrow_units(&needle).is_some_and(|pattern| match mode {
+            Search::Includes => string::find_str_from(text, needle, pos).is_some(),
+            Search::Starts => bytes[pos..].starts_with(pattern),
+            Search::Ends => bytes[..pos].ends_with(pattern),
+        })
     } else {
-        clamped(rt, arg(args, 2), units.len(), units.len())?
+        let units = utf16_units(text);
+        let pattern = utf16_units(needle);
+        match mode {
+            Search::Includes => find_units(&units, &pattern, pos).is_some(),
+            Search::Starts => units[pos..].starts_with(&pattern),
+            Search::Ends => units[..pos].ends_with(&pattern),
+        }
     };
-    Ok(rfind_units(&units, &needle, from).map_or_else(|| int_value(-1), index_value))
+    Ok(Value::from_bool(result))
 }
 
-fn string_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    if is_regexp(rt, arg(args, 1)) {
-        return Err(type_error(rt, "First argument to String.prototype.includes must not be a regular expression"));
-    }
-    let needle = units_of(rt, arg(args, 1))?;
-    let from = clamped(rt, arg(args, 2), units.len(), 0)?;
-    Ok(Value::from_bool(find_units(&units, &needle, from).is_some()))
-}
+fn string_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Includes) }
+fn string_starts_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Starts) }
+fn string_ends_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Ends) }
 
-fn string_starts_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let needle = units_of(rt, arg(args, 1))?;
-    let from = clamped(rt, arg(args, 2), units.len(), 0)?;
-    Ok(Value::from_bool(units[from..].starts_with(&needle)))
-}
-
-fn string_ends_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let needle = units_of(rt, arg(args, 1))?;
-    let end = clamped(rt, arg(args, 2), units.len(), units.len())?;
-    Ok(Value::from_bool(units[..end].ends_with(&needle)))
-}
-
-fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let this = this_str(rt, args)?;
     let separator = arg(args, 1);
     let limit = if arg(args, 2).is_undefined() {
@@ -1166,7 +1187,6 @@ fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         return Ok(parts);
     }
-    let units = utf16_units(this);
     let out = list::with_capacity(rt, 0)?;
     if limit == 0 {
         return Ok(out.value(rt));
@@ -1176,7 +1196,29 @@ fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         list::append(rt, out, whole)?;
         return Ok(out.value(rt));
     }
-    let needle = units_of(rt, separator)?;
+    let separator = js_to_string(rt, separator)?;
+    let needle = Gc::<Str>::exact(separator).expect("ToString returns a string");
+    if let (Some(units), Some(bytes)) = (string::narrow_units(&this), string::narrow_units(&needle)) {
+        if bytes.is_empty() {
+            for unit in units.iter().take(limit) {
+                let piece = string::from_latin1(rt, core::slice::from_ref(unit))?;
+                list::append(rt, out, piece)?;
+            }
+        } else {
+            let mut start = 0;
+            while let Some(found) = string::find_str_from(this, needle, start) {
+                let piece = string::from_latin1(rt, &units[start..found])?;
+                list::append(rt, out, piece)?;
+                if list::len(out) == limit { return Ok(out.value(rt)); }
+                start = found + bytes.len();
+            }
+            let piece = string::from_latin1(rt, &units[start..])?;
+            list::append(rt, out, piece)?;
+        }
+        return Ok(out.value(rt));
+    }
+    let units = utf16_units(this);
+    let needle = utf16_units(needle);
     if needle.is_empty() {
         for unit in units.iter().take(limit) {
             let piece = from_utf16(rt, core::slice::from_ref(unit))?;
@@ -1205,7 +1247,16 @@ fn unit_is_space(unit: u16) -> bool {
 
 /// Trims `this` at the start and/or end.
 fn trim(rt: &mut Rt, args: &[Value], start: bool, end: bool) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
+    let text = this_str(rt, args)?;
+    if let Some(bytes) = string::narrow_units(&text) {
+        let mut trimmed = bytes;
+        // JS also strips NBSP, VT and FF; handle all Latin-1 whitespace including mixed runs.
+        if start { trimmed = &trimmed[trimmed.iter().take_while(|&&b| unit_is_space(u16::from(b))).count()..]; }
+        if end { trimmed = &trimmed[..trimmed.len() - trimmed.iter().rev().take_while(|&&b| unit_is_space(u16::from(b))).count()]; }
+        if trimmed.len() == bytes.len() { return Ok(text.value(rt)); }
+        return string::from_latin1(rt, trimmed);
+    }
+    let units = utf16_units(text);
     let mut lo = 0;
     let mut hi = units.len();
     if start {
@@ -1236,6 +1287,13 @@ fn string_trim_end(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// Maps every code point through a case conversion (lone surrogates pass through).
 fn change_case(rt: &mut Rt, args: &[Value], upper: bool) -> PyResult<Value> {
     let this = this_str(rt, args)?;
+    if string::is_ascii(this) {
+        let bytes = string::narrow_units(&this).expect("ASCII is narrow");
+        return string::from_ascii_fn(rt, bytes.len(), |out| {
+            out.copy_from_slice(bytes);
+            if upper { out.make_ascii_uppercase(); } else { out.make_ascii_lowercase(); }
+        });
+    }
     let mut points = Vec::with_capacity(string::len(this));
     for cp in string::code_points(this) {
         match char::from_u32(cp) {
@@ -1247,24 +1305,23 @@ fn change_case(rt: &mut Rt, args: &[Value], upper: bool) -> PyResult<Value> {
     string::from_code_points(rt, &points)
 }
 
-fn string_upper(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_upper(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     change_case(rt, args, true)
 }
 
-fn string_lower(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_lower(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     change_case(rt, args, false)
 }
 
 /// Expands a JS replacement template (`$$`, `$&`, `` $` ``, `$'`) for a string match.
-fn expand_template(template: &[u16], subject: &[u16], at: usize, matched: usize) -> Vec<u16> {
-    let mut out = Vec::with_capacity(template.len());
+fn expand_template<T: Copy + Into<u16>>(out: &mut Vec<T>, template: &[T], subject: &[T], at: usize, matched: usize) {
     let mut index = 0;
     while index < template.len() {
         let unit = template[index];
-        if unit == u16::from(b'$') && index + 1 < template.len() {
+        if unit.into() == u16::from(b'$') && index + 1 < template.len() {
             let next = template[index + 1];
-            match u8::try_from(next).unwrap_or(0) {
-                b'$' => out.push(u16::from(b'$')),
+            match u8::try_from(Into::<u16>::into(next)).unwrap_or(0) {
+                b'$' => out.push(unit),
                 b'&' => out.extend_from_slice(&subject[at..at + matched]),
                 b'`' => out.extend_from_slice(&subject[..at]),
                 b'\'' => out.extend_from_slice(&subject[at + matched..]),
@@ -1280,7 +1337,6 @@ fn expand_template(template: &[u16], subject: &[u16], at: usize, matched: usize)
         out.push(unit);
         index += 1;
     }
-    out
 }
 
 /// `replace`/`replaceAll` with a string pattern.
@@ -1292,22 +1348,45 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
         let subject = this.value(rt);
         return regexp_replace(rt, pattern, subject, replacement, all);
     }
-    let units = utf16_units(this);
-    let needle = units_of(rt, pattern)?;
+    let needle = Gc::<Str>::exact(js_to_string(rt, pattern)?).expect("ToString returns a string");
     let functional = is_callable(rt, replacement);
-    let template = if functional { Vec::new() } else { units_of(rt, replacement)? };
+    let template = if functional { None } else {
+        Some(Gc::<Str>::exact(js_to_string(rt, replacement)?).expect("ToString returns a string"))
+    };
+    if let Some(text) = template && let (Some(bytes), Some(pattern), Some(repl)) = (
+        string::narrow_units(&this), string::narrow_units(&needle), string::narrow_units(&text),
+    ) {
+        let Some(mut found) = string::find_str_from(this, needle, 0) else { return Ok(this.value(rt)); };
+        let literal = !repl.contains(&b'$');
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut start = 0;
+        loop {
+            out.extend_from_slice(&bytes[start..found]);
+            if literal { out.extend_from_slice(repl); } else { expand_template(&mut out, repl, bytes, found, pattern.len()); }
+            start = found + pattern.len();
+            let search = start + usize::from(pattern.is_empty());
+            if !all || search > bytes.len() { break; }
+            let Some(next) = string::find_str_from(this, needle, search) else { break; };
+            found = next;
+        }
+        out.extend_from_slice(&bytes[start..]);
+        return string::from_latin1(rt, &out);
+    }
+    let units = utf16_units(this);
+    let matched = needle.value(rt);
+    let needle = utf16_units(needle);
+    let template = template.map(utf16_units).unwrap_or_default();
     let mut out: Vec<u16> = Vec::with_capacity(units.len());
     let mut start = 0;
     let mut search = 0;
     while let Some(found) = find_units(&units, &needle, search) {
         out.extend_from_slice(&units[start..found]);
         if functional {
-            let matched = from_utf16(rt, &needle)?;
             let subject = this.value(rt);
             let result = call::call(rt, replacement, &[matched, index_value(found), subject], Value::NONE)?;
             out.extend(units_of(rt, result)?);
         } else {
-            out.extend(expand_template(&template, &units, found, needle.len()));
+            expand_template(&mut out, &template, &units, found, needle.len());
         }
         start = found + needle.len();
         search = if needle.is_empty() { found + 1 } else { start };
@@ -1328,58 +1407,74 @@ fn string_replace_all(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 }
 
 fn string_repeat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
+    let text = this_str(rt, args)?;
+    let len = string::utf16_len(text);
     let count = to_integer(rt, arg(args, 1))?;
     if count < 0.0 || count.is_infinite() {
         return Err(range_error(rt, format_args!("Invalid count value: {}", number_to_text(count))));
     }
     let count = count as usize;
-    if units.len().saturating_mul(count) > 1 << 29 {
+    if len.saturating_mul(count) > 1 << 29 {
         return Err(range_error(rt, "Invalid string length"));
     }
-    from_utf16(rt, &units.repeat(count))
+    if count == 1 || len == 0 { return Ok(text.value(rt)); }
+    if count == 0 { return new_str(rt, ""); }
+    if let Some(bytes) = string::narrow_units(&text) {
+        return string::padded_latin1(rt, bytes, bytes, len * (count - 1), false);
+    }
+    from_utf16(rt, &utf16_units(text).repeat(count))
 }
 
 /// `padStart`/`padEnd`.
 fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let target = to_integer(rt, arg(args, 1))?;
-    let filler = if arg(args, 2).is_undefined() { vec![u16::from(b' ')] } else { units_of(rt, args[2])? };
-    let current = units.len() as f64;
-    if target <= current || filler.is_empty() {
-        return from_utf16(rt, &units);
+    let text = this_str(rt, args)?;
+    let current = string::utf16_len(text);
+    let target = to_integer(rt, arg(args, 1))? as usize;
+    if target <= current { return Ok(text.value(rt)); }
+    let fill = if arg(args, 2).is_undefined() { super::name(rt, " ")? } else { js_to_string(rt, args[2])? };
+    let fill = Gc::<Str>::exact(fill).expect("ToString returns a string");
+    if string::len(fill) == 0 { return Ok(text.value(rt)); }
+    if target > 1 << 29 { return Err(range_error(rt, "Invalid string length")); }
+    let missing = target - current;
+    if let (Some(bytes), Some(pattern)) = (string::narrow_units(&text), string::narrow_units(&fill)) {
+        return string::padded_latin1(rt, bytes, pattern, missing, at_start);
     }
-    let missing = (target as usize) - units.len();
-    let padding: Vec<u16> = filler.iter().copied().cycle().take(missing).collect();
-    let joined = if at_start { [padding, units].concat() } else { [units, padding].concat() };
+    let units = utf16_units(text);
+    let filler = utf16_units(fill);
+    let mut joined = Vec::with_capacity(target);
+    if !at_start { joined.extend_from_slice(&units); }
+    joined.extend(filler.iter().copied().cycle().take(missing));
+    if at_start { joined.extend_from_slice(&units); }
     from_utf16(rt, &joined)
 }
 
-fn string_pad_start(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_pad_start(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     pad(rt, args, true)
 }
 
-fn string_pad_end(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_pad_end(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     pad(rt, args, false)
 }
 
 fn string_concat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let mut units = this_units(rt, args)?;
-    for &value in &args[1..] {
-        units.extend(units_of(rt, value)?);
-    }
-    from_utf16(rt, &units)
+    abi::rooted(rt, args.len() + 1, |rt, roots| {
+        let this = this_str(rt, args)?;
+        roots.set(0, this.value(rt));
+        for (index, &value) in args.iter().enumerate().skip(1) {
+            roots.set(index, js_to_string(rt, value)?);
+        }
+        let sep = new_str(rt, "")?;
+        roots.set(args.len(), sep);
+        string::join_parts(rt, Gc::<Str>::exact(sep).expect("empty string"), &roots[..args.len()])
+    })
 }
 
 fn string_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
+    let text = this_str(rt, args)?;
     let n = to_integer(rt, arg(args, 1))?;
-    let at = if n < 0.0 { units.len() as f64 + n } else { n };
-    let index = at as usize;
-    if at < 0.0 || index >= units.len() {
-        return Ok(Value::UNDEFINED);
-    }
-    from_utf16(rt, &units[index..=index])
+    let at = if n < 0.0 { string::utf16_len(text) as f64 + n } else { n };
+    if at < 0.0 { return Ok(Value::UNDEFINED); }
+    Ok(string::utf16_char_at(rt, text, at as usize)?.unwrap_or(Value::UNDEFINED))
 }
 
 fn string_match(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1398,9 +1493,13 @@ fn string_search(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn string_locale_compare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let other = units_of(rt, arg(args, 1))?;
-    Ok(int_value(match units.cmp(&other) {
+    let text = this_str(rt, args)?;
+    let other = Gc::<Str>::exact(js_to_string(rt, arg(args, 1))?).expect("ToString returns a string");
+    let order = match (string::narrow_units(&text), string::narrow_units(&other)) {
+        (Some(a), Some(b)) => a.cmp(b),
+        _ => utf16_units(text).cmp(&utf16_units(other)),
+    };
+    Ok(int_value(match order {
         core::cmp::Ordering::Less => -1,
         core::cmp::Ordering::Equal => 0,
         core::cmp::Ordering::Greater => 1,

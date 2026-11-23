@@ -28,7 +28,7 @@ use super::ops_helpers::{get_prop, js_to_number, set_prop};
 use super::properties::{self, Attributes};
 use super::{
     JS_REGEXP_TYPE, arg, call_this, from_utf16, int_value, is_callable, is_js_instance, js_to_string, name,
-    new_str, registered, rust_text, syntax_error, type_error, utf16_units,
+    new_str, registered, borrowed_rust_text, syntax_error, type_error, utf16_units,
 };
 use crate::registry::TypeKey;
 use crate::state::VmThread;
@@ -415,7 +415,8 @@ fn regexp_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     rooted(rt, 2, |rt, roots| {
         roots.set(0, source);
         roots.set(1, flags);
-        let flags_text = rust_text(Gc::<Str>::exact(flags).expect("a string"));
+        let flags = Gc::<Str>::exact(flags).expect("a string");
+        let flags_text = borrowed_rust_text(&flags);
         let Some(parsed) = Flags::parse(&flags_text) else {
             return Err(syntax_error(rt, format_args!("Invalid regular expression flags '{flags_text}'")));
         };
@@ -423,7 +424,8 @@ fn regexp_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         let program = match compile(&units, &flags_text, parsed) {
             Ok(program) => program,
             Err(detail) => {
-                let shown = rust_text(Gc::<Str>::exact(source).expect("a string"));
+                let source = Gc::<Str>::exact(source).expect("a string");
+                let shown = borrowed_rust_text(&source);
                 return Err(syntax_error(rt, format_args!("Invalid regular expression: /{shown}/{flags_text}: {detail}")));
             }
         };
@@ -874,13 +876,13 @@ fn append_input(out: &mut Vec<u16>, input: Input<'_>, start: usize, end: usize) 
 /// `GetSubstitution`: expands `$$`, `$&`, `` $` ``, `$'`, `$n`, `$nn` and `$<name>`.
 fn substitution(
     rt: &mut Rt,
+    out: &mut Vec<u16>,
     template: &[u16],
     units: Input<'_>,
     found: &Found,
     captures: usize,
     groups: Value,
-) -> PyResult<Vec<u16>> {
-    let mut out = Vec::with_capacity(template.len());
+) -> PyResult<()> {
     let mut index = 0;
     let digit = |u: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&u).then(|| usize::from(u - u16::from(b'0')));
     while index < template.len() {
@@ -897,15 +899,15 @@ fn substitution(
                 index += 2;
             }
             0x26 => {
-                append_input(&mut out, units, found.start(), found.end());
+                append_input(out, units, found.start(), found.end());
                 index += 2;
             }
             0x60 => {
-                append_input(&mut out, units, 0, found.start());
+                append_input(out, units, 0, found.start());
                 index += 2;
             }
             0x27 => {
-                append_input(&mut out, units, found.end().min(units.len()), units.len());
+                append_input(out, units, found.end().min(units.len()), units.len());
                 index += 2;
             }
             0x3C if !groups.is_undefined() => {
@@ -938,13 +940,13 @@ fn substitution(
                     }
                 };
                 if let Some((start, end)) = found.group(group) {
-                    append_input(&mut out, units, start, end);
+                    append_input(out, units, start, end);
                 }
                 index += 1 + width;
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `subject.replace(re, replacement)` / `replaceAll`.
@@ -962,7 +964,38 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
         roots.set(2, replacement);
         with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
             let functional = is_callable(rt, replacement);
-            let template = if functional { Vec::new() } else { units_of(rt, replacement)? };
+            let template = if functional { Vec::new() } else {
+                let value = js_to_string(rt, replacement)?;
+                roots.set(2, value);
+                let text = Gc::<Str>::exact(value).expect("ToString returns a string");
+                if let (Some(bytes), Some(literal)) = (units.as_bytes(), string::narrow_units(&text))
+                    && !literal.contains(&b'$')
+                {
+                    let mut out = Vec::new();
+                    let mut next = 0;
+                    let mut append = |found: &Found| {
+                        out.extend_from_slice(&bytes[next..found.start()]);
+                        out.extend_from_slice(literal);
+                        next = found.end();
+                    };
+                    if flags.global {
+                        set_last_index(rt, re, 0)?;
+                        let mut pos = 0;
+                        while pos <= bytes.len() {
+                            let Some(slots) = matcher::exec(&program, units, pos, flags.sticky) else { break };
+                            let found = Found { slots };
+                            append(&found);
+                            pos = if found.start() == found.end() { found.end() + 1 } else { found.end() };
+                        }
+                    } else if let Some(found) = builtin_exec(rt, re, units)? {
+                        append(&found);
+                    }
+                    if out.is_empty() && next == 0 { return Ok(subject); }
+                    out.extend_from_slice(&bytes[next..]);
+                    return string::from_latin1(rt, &out);
+                }
+                utf16_units(text)
+            };
             let results = if flags.global {
                 all_matches(rt, re, units)?
             } else {
@@ -974,7 +1007,8 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                 let position = found.start().min(units.len());
                 let groups = groups_object(rt, &program, units, found)?;
                 roots.set(3, groups);
-                let replaced = if functional {
+                if position >= next { append_input(&mut out, units, next, position); }
+                if functional {
                     let call_args = list::with_capacity(rt, program.captures + 4)?;
                     roots.set(4, call_args.value(rt));
                     for group in 0..=program.captures {
@@ -988,13 +1022,11 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                     }
                     let snapshot = super::protos::list_snapshot(rt, call_args)?;
                     let result = call_this(rt, roots[2], Value::UNDEFINED, objects::tuple::as_slice(&snapshot))?;
-                    units_of(rt, result)?
-                } else {
-                    substitution(rt, &template, units, found, program.captures, roots[3])?
-                };
+                    if position >= next { out.extend(units_of(rt, result)?); }
+                } else if position >= next {
+                    substitution(rt, &mut out, &template, units, found, program.captures, roots[3])?;
+                }
                 if position >= next {
-                    append_input(&mut out, units, next, position);
-                    out.extend_from_slice(&replaced);
                     next = found.end().max(position);
                 }
             }

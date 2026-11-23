@@ -132,6 +132,7 @@ pub(super) fn producer(
         },
         text,
         upper,
+        js_separator: None,
         at: len.pc,
         count: step,
         callgs: rec.callgs,
@@ -191,6 +192,51 @@ pub(super) fn consume(
             conv_mode(IrType::I64, IrType::INT),
         )?
     };
+    rec.pc = insn.pc;
+    rec.needsnap = true;
+    rec.set(insn.a, count);
+    Ok(true)
+}
+
+/// Retain the ordinary split until the following bytecode actually reads its length.
+/// The caller already guarded the immutable native definition and materialized operands.
+pub(super) fn js_producer(rec: &mut Recorder, insn: &Insn, text: IrRef, separator: IrRef) {
+    if !rec.frames.is_empty() || rec.elided.is_some() || rec.snap_override.is_some()
+        || runtime(rec).heap().alloc_observed() { return; }
+    let code = rec.code();
+    let Some(len) = decode(code, insn.next) else { return };
+    if len.op != Op::JS_GET_PROP || len.b != insn.a || insn.a < code.nlocals() { return; }
+    let Some(name) = code.attr_sites().get(len.c).and_then(|site| Gc::<Str>::exact(site.name)) else { return };
+    if string::narrow_units(&name) != Some(b"length".as_slice()) { return; }
+    let Some(after) = rec.live.index_of(len.next) else { return };
+    if insn.a != len.a && rec.live.contains(after, insn.a as u32) { return; }
+    rec.split_count = Some(Candidate {
+        group: Group { start: rec.ir.nins(), slots: rec.slots.clone(), pc: insn.pc },
+        text, upper: false, js_separator: Some(separator), at: len.pc,
+        count: rec.count + 1, callgs: rec.callgs,
+    });
+}
+
+/// Replace an adjacent literal split and its sole observable use with a count.
+pub(super) fn js_consume(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let Some(plan) = rec.split_count.as_ref() else { return Ok(false) };
+    let Some(separator) = plan.js_separator else { return Ok(false) };
+    if plan.at != insn.pc || plan.count != rec.count || plan.callgs != rec.callgs
+        || !rec.frames.is_empty() || !rec.value(insn.b).is_kind(Kind::List) { return Ok(false); }
+    let plan = rec.split_count.take().expect("checked split");
+    rec.ir.rollback(plan.group.start);
+    rec.slots.clone_from(&plan.group.slots);
+    rec.insn_slots.clone_from(&plan.group.slots);
+    rec.insn_start = plan.group.start;
+    rec.pc = plan.group.pc;
+    rec.fused = Some(plan.group);
+    rec.fresh = None;
+    rec.needsnap = true;
+    helpers::guard_unobserved_allocs(rec)?;
+    let count = helpers::call(rec, helpers::natives::JS_SPLIT_LENGTH, &[plan.text, separator])?;
+    let zero = rec.ki64(0)?;
+    rec.guard(IrOp::GE, count, zero)?;
+    let count = rec.emit(IrOp::CONV, IrType::INT.guarded(), count.0, conv_mode(IrType::I64, IrType::INT))?;
     rec.pc = insn.pc;
     rec.needsnap = true;
     rec.set(insn.a, count);

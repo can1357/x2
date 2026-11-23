@@ -839,6 +839,24 @@ pub fn from_latin1(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
     Ok(text.value(rt))
 }
 
+/// Pad Latin-1 text with a possibly truncated repetition of a nonempty pattern.
+pub fn padded_latin1(rt: &mut Rt, bytes: &[u8], pattern: &[u8], missing: usize, at_start: bool) -> PyResult<Value> {
+    assert!(!pattern.is_empty());
+    let length = bytes.len().checked_add(missing).ok_or_else(|| rt.raise(Exc::MemoryError, "string too long"))?;
+    let maximum = if bytes.is_ascii() && pattern[..pattern.len().min(missing)].is_ascii() { 127 } else { 255 };
+    let result = unfilled_allocation(rt, length, maximum)?;
+    write_latin1(result, if at_start { missing } else { 0 }, bytes);
+    let start = if at_start { 0 } else { bytes.len() };
+    if pattern.len() == 1 {
+        fill_latin1(result, start, pattern[0], missing);
+    } else {
+        for offset in (0..missing).step_by(pattern.len()) {
+            write_latin1(result, start + offset, &pattern[..pattern.len().min(missing - offset)]);
+        }
+    }
+    Ok(result.value(rt))
+}
+
 fn receiver(value: Value) -> Gc<Str> {
     Gc::downcast(value).expect("str descriptor validated receiver")
 }
@@ -1530,6 +1548,11 @@ pub fn contains_str(text: Gc<Str>, needle: Gc<Str>) -> bool {
 /// No allocation, coercion or callbacks.
 pub fn find_str_from(text: Gc<Str>, needle: Gc<Str>, start: usize) -> Option<usize> {
     search::find_range(text, needle, start, len(text), search::Direction::Forward)
+}
+
+/// Count non-overlapping occurrences of `needle` in the exact string's code points.
+pub fn literal_count(text: Gc<Str>, needle: Gc<Str>) -> usize {
+    search::count_range(text, needle, 0, len(text))
 }
 
 /// Construct the appropriate ASCII or Unicode string iterator.

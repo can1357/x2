@@ -44,6 +44,18 @@ fn is_length(ins: IrIns) -> bool {
     ins.op() == IrOp::FLOAD && ins.op2 == Field::StrLength as u16
 }
 
+fn is_js_length(ins: IrIns) -> bool {
+    ins.op() == IrOp::CALLN && ins.op2 == helpers::members::JS_UTF16_LEN.0
+}
+
+/// Only literal text and identity string fields (no Python conversion or format spec).
+pub(super) fn is_js_plan(ir: &IrBuf, text: IrRef) -> bool {
+    let Some(call) = plan_source(ir, text) else { return false };
+    let Some([plan, ..]) = crate::ir::sunk::format_args(ir, ir.ins(call).ref1()) else { return false };
+    ir.const_bits(plan).and_then(|bits| Gc::<Tuple>::exact(Value::from_bits(bits)))
+        .is_some_and(|items| tuple::as_slice(&items).iter().all(|&v| v.is_none() || Gc::<Str>::exact(v).is_some()))
+}
+
 fn uses(ins: IrIns, r: IrRef) -> bool {
     let info = ins.op().info();
     (info.op1 == Operand::Ref && ins.ref1() == r) || (info.op2 == Operand::Ref && ins.ref2() == r)
@@ -95,6 +107,7 @@ fn candidate(ir: &IrBuf, text: IrRef, sink_use: Option<IrRef>) -> Option<Candida
     }
     let mut refused = None;
     let mut lengths = Vec::new();
+    let mut js = None;
     for r in (call.0 + 1..ir.nins().0).map(IrRef) {
         let ins = ir.ins(r);
         if uses(ins, call) && r != err && r != text {
@@ -111,9 +124,10 @@ fn candidate(ir: &IrBuf, text: IrRef, sink_use: Option<IrRef>) -> Option<Candida
             }
         }
         if uses(ins, text) && Some(r) != sink_use {
-            if sink_use.is_some() || !is_length(ins) {
+            if sink_use.is_some() || !(is_length(ins) || is_js_length(ins)) {
                 return None;
             }
+            if js.replace(is_js_length(ins)).is_some_and(|previous| previous != is_js_length(ins)) { return None; }
             lengths.push(r);
         }
     }
@@ -152,6 +166,9 @@ impl Candidate {
             lengths,
         } = self;
         let zero = helpers::ir_ok(ir.ki64(0))?;
+        let length_helper = if lengths.first().is_some_and(|&r| is_js_length(ir.ins(r))) {
+            helpers::natives::JS_PLAN_LENGTH
+        } else { helpers::STR_PLAN_LEN };
         let args = ir.ins(call).op1;
         let mut put = |r, op, t, a, b| {
             *ir.ins_mut(r).expect("recorded instruction") = IrIns::new(op, t, a, b);
@@ -161,7 +178,7 @@ impl Candidate {
             IrOp::CALLL,
             IrType::I64,
             args,
-            helpers::STR_PLAN_LEN.0,
+            length_helper.0,
         );
         put(IrRef(call.0 + 1), IrOp::NOP, IrType::NIL, 0, 0);
         // The original refusal's snapshot, not the later len call: an observer or
@@ -276,7 +293,7 @@ pub(super) fn specialize(ir: &mut IrBuf) -> RecResult<bool> {
     let mut changed = false;
     for r in ir.inst_refs() {
         let ins = ir.ins(r);
-        if is_length(ins)
+        if (is_length(ins) || is_js_length(ins) && is_js_plan(ir, ins.ref1()))
             && let Some(plan) = candidate(ir, ins.ref1(), None)
         {
             plan.lower(ir)?;

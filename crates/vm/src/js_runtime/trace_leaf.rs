@@ -43,6 +43,11 @@ pub enum JsLeaf {
     SetAdd,
     SetHas,
     SetDelete,
+    StringSplit,
+    StringUpper,
+    StringLower,
+    StringPadStart,
+    StringPadEnd,
 }
 
 impl JsLeaf {
@@ -88,6 +93,11 @@ impl JsLeaf {
             }
         } else if in_table(protos::STRING_METHODS) {
             match def.name {
+                "split" => StringSplit,
+                "toUpperCase" => StringUpper,
+                "toLowerCase" => StringLower,
+                "padStart" => StringPadStart,
+                "padEnd" => StringPadEnd,
                 "charCodeAt" => StringCharCodeAt,
                 "codePointAt" => StringCodePointAt,
                 "indexOf" => StringIndexOf,
@@ -120,7 +130,7 @@ impl JsLeaf {
         use JsLeaf::*;
         matches!(self, ArrayPush | ArrayPop | ArrayJoin | ArraySlice | ArrayIndexOf
             | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
-            | ObjectHasOwnProperty)
+            | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty)
     }
 
     /// Whether the operation uses an exact Map or Set receiver's storage.
@@ -134,9 +144,9 @@ impl JsLeaf {
         use JsLeaf::*;
         match self {
             Min | Max | ArrayPush => None,
-            ArrayPop => Some(0),
+            ArrayPop | StringUpper | StringLower => Some(0),
             Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringSlice | ObjectHasOwn
-            | MapSet => Some(2),
+            | StringSplit | StringPadStart | StringPadEnd | MapSet => Some(2),
             _ => Some(1),
         }
     }
@@ -154,6 +164,9 @@ impl JsLeaf {
             ArrayJoin => plain(a0) && dense_list(receiver).is_some_and(|items| {
                 (0..list::len(items)).all(|i| plain(list::item_at(items, i).expect("in bounds")))
             }),
+            StringSplit => receiver.is_str() && (a0.is_str() || a0.is_undefined()) && plain(a1),
+            StringUpper | StringLower => receiver.is_str(),
+            StringPadStart | StringPadEnd => receiver.is_str() && plain(a0) && plain(a1),
             StringCharCodeAt | StringCodePointAt => receiver.is_str() && plain(a0),
             StringIndexOf | StringSlice => receiver.is_str() && plain(a0) && plain(a1),
             ObjectKeys => own_keys_supported(a0),
@@ -215,6 +228,11 @@ impl JsLeaf {
             ArrayJoin => protos::array_join(rt, Value::NONE, &method),
             ArraySlice => protos::array_slice(rt, Value::NONE, &method),
             ArrayIndexOf => protos::array_index_of(rt, Value::NONE, &method),
+            StringSplit => protos::string_split(rt, Value::NONE, &method),
+            StringUpper => protos::string_upper(rt, Value::NONE, &method),
+            StringLower => protos::string_lower(rt, Value::NONE, &method),
+            StringPadStart => protos::string_pad_start(rt, Value::NONE, &method),
+            StringPadEnd => protos::string_pad_end(rt, Value::NONE, &method),
             StringCharCodeAt => protos::string_char_code_at(rt, Value::NONE, &method),
             StringCodePointAt => protos::string_code_point_at(rt, Value::NONE, &method),
             StringIndexOf => protos::string_index_of(rt, Value::NONE, &method),
