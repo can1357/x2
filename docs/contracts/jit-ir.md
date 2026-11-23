@@ -270,6 +270,8 @@ set), **M** guard bit mandatory.
 | 85 | `FHI` | ref | — | N | flt | the second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which must be the instruction right before it (its register still holds both lanes; nothing else ever does: a spill, a snapshot and every other instruction see only the scalar results). x86-64: `pshufd d, p, 0xee` (SSE2; copies the high double without reading the old destination); AArch64: `mov dd, vp.d[1]` |
 | 86 | `LREV` | ref | ref | S | nil | reverse the boxed list items in `[ptr a, ptr b)` with an integer swap loop; an empty or inverted range is a no-op. The recorder guards both bounds and emits the owner's write barrier. |
 | 87 | `UMULH` | ref | ref | N C | i64 | high half of the 128-bit product of the two unsigned operand bit patterns |
+| 88 | `NEWDICT` | ref | lit | A M | dict | exact dict from op2 ordered constant-string key/value pairs in the op1 argument chain; sinkable |
+| 89 | `NEWMETHOD` | ref | ref | A M | obj | exact Python method binding function constant op1 to receiver op2; exits can materialise the wrapper and restore its receiver |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads

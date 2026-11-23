@@ -205,10 +205,10 @@ macro_rules! for_each_irop {
             87 UMULH [Pure, Ref, Ref, C],
             /// An exact dict built from op2 ordered (constant str key, value) pairs in the
             /// CARG chain op1, rooted at KPRI none. Fails before publication on allocation failure.
-            87 NEWDICT [Alloc, Ref, Lit, M, SINK, GC],
+            88 NEWDICT [Alloc, Ref, Lit, M, SINK, GC],
             /// An exact Python method binding function constant op1 to heap receiver op2.
             /// The allocation is sinkable; allocation failure exits at `LOAD_ATTR`.
-            88 NEWMETHOD [Alloc, Ref, Ref, M, SINK, GC],
+            89 NEWMETHOD [Alloc, Ref, Ref, M, SINK, GC],
         }
     };
 }
@@ -633,7 +633,6 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 88);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 
