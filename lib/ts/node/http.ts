@@ -76,6 +76,7 @@ const kRejectNonStandardBodyWrites = Symbol("kRejectNonStandardBodyWrites");
 const kBytesWritten = Symbol("kBytesWritten");
 const kHeaders = Symbol("kHeaders");
 const kHeadersDistinct = Symbol("kHeadersDistinct");
+const kHeadersCount = Symbol("kHeadersCount");
 const kTrailers = Symbol("kTrailers");
 const kTrailersDistinct = Symbol("kTrailersDistinct");
 const kError = Symbol("kError");
@@ -178,6 +179,8 @@ interface Head {
 	statusCode: number;
 	statusMessage: string;
 	rawHeaders: string[];
+	/** How many `rawHeaders` entries `headers` exposes (the parser's `maxHeaderPairs`). */
+	headersCount: number;
 	upgrade: boolean;
 	shouldKeepAlive: boolean;
 	hasHost: boolean;
@@ -185,6 +188,8 @@ interface Head {
 }
 
 interface ParserHooks {
+	/** The first byte of a message arrived. */
+	onMessageBegin?(): void;
 	onHeadersComplete(head: Head): number;
 	onBody(chunk: Buffer): void;
 	onMessageComplete(rawTrailers: string[]): void;
@@ -212,6 +217,8 @@ export class HTTPParser {
 	socket: Dynamic = null;
 	outgoing: Dynamic = null;
 	maxHeaderPairs = 2000;
+	/** A message has begun and not completed yet. */
+	#inMessage = false;
 
 	constructor(kind: number, maxSize: number, hooks: ParserHooks) {
 		this.response = kind === HTTPParser.RESPONSE;
@@ -231,6 +238,13 @@ export class HTTPParser {
 		while (at < length) {
 			switch (this.state) {
 				case HEAD: {
+					if (!this.#inMessage) {
+						// Blank lines between messages are not part of one.
+						while (at < length && (data[at] === 13 || data[at] === 10)) at++;
+						if (at === length) break;
+						this.#inMessage = true;
+						if (this.hooks.onMessageBegin) this.hooks.onMessageBegin();
+					}
 					const head = native.parseHead(data, at, length, this.response, this.maxHeaderSize);
 					if (head === 0) {
 						this.pending = data.subarray(at);
@@ -405,6 +419,7 @@ export class HTTPParser {
 
 	#complete(): void {
 		this.state = this.shouldKeepAlive || !this.response ? HEAD : DEAD;
+		this.#inMessage = false;
 		const trailers = this.trailers;
 		this.trailers = [];
 		this.hooks.onMessageComplete(trailers);
@@ -415,7 +430,6 @@ export class HTTPParser {
 		const versionMinor = parsed[2];
 		const response = this.response;
 		const raw = parsed.slice(5);
-		if (raw.length > this.maxHeaderPairs) raw.length = this.maxHeaderPairs;
 		let chunked = false;
 		let hasTE = false;
 		let contentLength = -1;
@@ -474,37 +488,37 @@ export class HTTPParser {
 			method = parsed[3];
 			if (knownMethods[method as string] !== true) return parseError("HPE_INVALID_METHOD", "Invalid method encountered");
 		}
-		let shouldKeepAlive = versionMajor > 1 || (versionMajor === 1 && versionMinor >= 1) ? !close : keepAlive && !close;
-		const upgrade = (upgradeHeader && connectionUpgrade) || method === "CONNECT";
-		const head: Head = {
+		const status: number = response ? parsed[3] : 0;
+		const bodiless = response && (status === 204 || status === 304 || (status >= 100 && status < 200));
+		// A response with a body but no framing is read until close (llhttp's `message_needs_eof`;
+		// like llhttp, decided before the hook can skip the body of a HEAD response).
+		const eofBody = response && !bodiless && !chunked && contentLength === -1;
+		const shouldKeepAlive = !eofBody && (versionMajor > 1 || (versionMajor === 1 && versionMinor >= 1) ? !close : keepAlive && !close);
+		this.shouldKeepAlive = shouldKeepAlive;
+		const action = this.hooks.onHeadersComplete({
 			versionMajor,
 			versionMinor,
 			method,
 			url: response ? "" : parsed[4],
-			statusCode: response ? parsed[3] : 0,
+			statusCode: status,
 			statusMessage: response ? parsed[4] : "",
 			rawHeaders: raw,
-			upgrade,
+			headersCount: Math.min(raw.length, this.maxHeaderPairs),
+			upgrade: (upgradeHeader && connectionUpgrade) || method === "CONNECT",
 			shouldKeepAlive,
 			hasHost,
 			expect,
-		};
-		// Read until close: a response with no framing.
-		const eofBody = response && !chunked && contentLength === -1;
-		if (eofBody) shouldKeepAlive = false;
-		this.shouldKeepAlive = shouldKeepAlive;
-		head.shouldKeepAlive = shouldKeepAlive;
-		const action = this.hooks.onHeadersComplete(head);
+		});
 		if (action === UPGRADE) {
 			this.state = DEAD;
 			this.upgraded = true;
 			return undefined;
 		}
-		const status = head.statusCode;
-		if (action === SKIP_BODY || (response && (status === 204 || status === 304 || (status >= 100 && status < 200)))) {
+		if (action === SKIP_BODY || bodiless) {
 			if (response && status >= 100 && status < 200 && status !== 101) {
 				// An interim response: the final one follows on the same connection.
 				this.state = HEAD;
+				this.#inMessage = false;
 				return undefined;
 			}
 			this.#complete();
@@ -549,9 +563,10 @@ function addHeaderLine(field: string, value: string, dest: Dynamic, joinDuplicat
 	else dest[key] = `${existing}, ${value}`;
 }
 
-function distinctHeaders(raw: string[]): Dynamic {
+/** The first `count` entries of `raw` as `headersDistinct`/`trailersDistinct`. */
+function distinctHeaders(raw: string[], count: number): Dynamic {
 	const out: Dynamic = {};
-	for (let i = 0; i < raw.length; i += 2) {
+	for (let i = 0; i < count; i += 2) {
 		const key = raw[i].toLowerCase();
 		if (out[key] === undefined) out[key] = [raw[i + 1]];
 		else out[key].push(raw[i + 1]);
@@ -588,6 +603,8 @@ export class IncomingMessage extends Readable {
 	_dumped = false;
 	[kHeaders]: Dynamic = null;
 	[kHeadersDistinct]: Dynamic = null;
+	/** How many `rawHeaders` entries `headers` and `headersDistinct` read (the head's `maxHeaderPairs` cap). */
+	[kHeadersCount] = 0;
 	[kTrailers]: Dynamic = null;
 	[kTrailersDistinct]: Dynamic = null;
 
@@ -610,7 +627,7 @@ export class IncomingMessage extends Readable {
 		if (this[kHeaders] === null) {
 			const dest: Dynamic = {};
 			const raw = this.rawHeaders;
-			for (let i = 0; i < raw.length; i += 2) addHeaderLine(raw[i], raw[i + 1], dest, this.joinDuplicateHeaders);
+			for (let i = 0; i < this[kHeadersCount]; i += 2) addHeaderLine(raw[i], raw[i + 1], dest, this.joinDuplicateHeaders);
 			this[kHeaders] = dest;
 		}
 		return this[kHeaders];
@@ -621,7 +638,7 @@ export class IncomingMessage extends Readable {
 	}
 
 	get headersDistinct(): Dynamic {
-		if (this[kHeadersDistinct] === null) this[kHeadersDistinct] = distinctHeaders(this.rawHeaders);
+		if (this[kHeadersDistinct] === null) this[kHeadersDistinct] = distinctHeaders(this.rawHeaders, this[kHeadersCount]);
 		return this[kHeadersDistinct];
 	}
 
@@ -644,7 +661,7 @@ export class IncomingMessage extends Readable {
 	}
 
 	get trailersDistinct(): Dynamic {
-		if (this[kTrailersDistinct] === null) this[kTrailersDistinct] = distinctHeaders(this.rawTrailers);
+		if (this[kTrailersDistinct] === null) this[kTrailersDistinct] = distinctHeaders(this.rawTrailers, this.rawTrailers.length);
 		return this[kTrailersDistinct];
 	}
 
@@ -1556,7 +1573,8 @@ function socketOnError(this: Dynamic, e: Dynamic): void {
 	this.removeListener("error", socketOnError);
 	if (this.listenerCount("error") === 0) this.on("error", nop);
 	if (!this.server.emit("clientError", e, this)) {
-		if (this.writable && this.bytesWritten === 0) {
+		// Reply only when no in-flight response has put bytes on the wire.
+		if (this.writable && (!this._httpMessage || !this._httpMessage._headerSent)) {
 			const response = e.code === "HPE_HEADER_OVERFLOW" ? requestHeaderFieldsTooLargeResponse : e.code === "ERR_HTTP_REQUEST_TIMEOUT" ? requestTimeoutResponse : badRequestResponse;
 			this.write(response);
 		}
@@ -1589,6 +1607,10 @@ function connectionListener(this: Server, socket: Dynamic): void {
 	};
 	socket[kState] = state;
 	const parser = new HTTPParser(HTTPParser.REQUEST, server.maxHeaderSize || maxHeaderSize, {
+		onMessageBegin: () => {
+			state.requestStart = now();
+			state.headersDone = false;
+		},
 		onHeadersComplete: head => onServerHeaders(server, socket, state, head),
 		onBody: chunk => {
 			const req = state.current;
@@ -1599,7 +1621,6 @@ function connectionListener(this: Server, socket: Dynamic): void {
 			const req = state.current;
 			state.current = null;
 			state.requestStart = -1;
-			state.headersDone = false;
 			if (req === null) return;
 			req.complete = true;
 			if (trailers.length) req.rawTrailers = trailers;
@@ -1614,7 +1635,6 @@ function connectionListener(this: Server, socket: Dynamic): void {
 	socket.on("data", function onData(this: Dynamic, d: Buffer): void {
 		const p = state.parser;
 		if (p === null) return;
-		if (state.requestStart === -1) state.requestStart = now();
 		const ret = p.execute(d);
 		if (ret instanceof Error) {
 			ret.bytesParsed = d.length;
@@ -1670,6 +1690,7 @@ function onServerHeaders(server: Server, socket: Dynamic, state: ConnectionState
 	req.httpVersionMinor = head.versionMinor;
 	req.httpVersion = `${head.versionMajor}.${head.versionMinor}`;
 	req.rawHeaders = head.rawHeaders;
+	req[kHeadersCount] = head.headersCount;
 	req.method = head.method;
 	req.url = head.url;
 	req.upgrade = head.upgrade;
@@ -2443,6 +2464,7 @@ function parserOnIncomingClient(parser: HTTPParser, socket: Dynamic, head: Head)
 	res.httpVersionMinor = head.versionMinor;
 	res.httpVersion = `${head.versionMajor}.${head.versionMinor}`;
 	res.rawHeaders = head.rawHeaders;
+	res[kHeadersCount] = head.headersCount;
 	res.statusCode = head.statusCode;
 	res.statusMessage = head.statusMessage;
 	res.joinDuplicateHeaders = !!req.joinDuplicateHeaders;
