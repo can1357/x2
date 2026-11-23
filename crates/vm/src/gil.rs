@@ -131,6 +131,9 @@ impl WaitWord {
             }
             None => None,
         };
+        if self.get() != expected {
+            return Wait::Woken;
+        }
         match platform_wait(&self.0, expected, timeout) {
             Waited::Interrupted => Wait::Interrupted,
             Waited::TimedOut if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
@@ -276,6 +279,8 @@ struct GilState {
     switches: u64,
     /// Threads waiting to take it.
     waiting: u32,
+    /// Previous holders waiting for a forced handover to finish.
+    switching: u32,
     /// Interpreter shutdown began: threads other than the main one never take it again.
     finalizing: bool,
     /// The main thread's state (its address).
@@ -320,6 +325,7 @@ impl Gil {
                 holder: main.addr(),
                 switches: 0,
                 waiting: 0,
+                switching: 0,
                 finalizing: false,
                 main: main.addr(),
             }),
@@ -340,6 +346,7 @@ impl Gil {
                 holder: 0,
                 switches: 0,
                 waiting: 0,
+                switching: 0,
                 finalizing: false,
                 main: 0,
             }),
@@ -490,8 +497,7 @@ impl Gil {
                     .0;
                 if guard.finalizing {
                     guard.waiting -= 1;
-                    // A forced release may be waiting for this thread to take over.
-                    self.switched.notify_all();
+                    self.notify_switched(&guard);
                     return None;
                 }
                 if !guard.locked {
@@ -503,7 +509,7 @@ impl Gil {
         guard.locked = true;
         guard.holder = me;
         guard.switches += 1;
-        self.switched.notify_all();
+        self.notify_switched(&guard);
         drop(guard);
         let result = inspect(holder);
         let mut guard = self.lock();
@@ -550,8 +556,7 @@ impl Gil {
                 guard = next;
                 if guard.finalizing && me != guard.main {
                     guard.waiting -= 1;
-                    // A forced release may be waiting for this thread to take over.
-                    self.switched.notify_all();
+                    self.notify_switched(&guard);
                     return false;
                 }
                 if !guard.locked {
@@ -567,13 +572,7 @@ impl Gil {
         if guard.holder != me {
             guard.holder = me;
             guard.switches += 1;
-            // `switched` has one kind of waiter: a forced `release` by the previous holder,
-            // waiting under this mutex while `waiting > 0 && holder == its state && !locked`.
-            // A take by that same state cannot happen while it waits (its thread is the one
-            // blocked in `release`), so its condition changes only here, where the holder
-            // changes, or in the finalizing exit above, which notifies itself. A take that
-            // keeps the holder has no one to wake, and skips the futex wake.
-            self.switched.notify_all();
+            self.notify_switched(&guard);
         }
         true
     }
@@ -610,13 +609,22 @@ impl Gil {
         if guard.waiting > 0 {
             self.released.notify_one();
         }
-        if forced {
+        if forced && guard.waiting > 0 && guard.holder == me {
+            guard.switching += 1;
             while guard.waiting > 0 && guard.holder == me && !guard.locked {
                 guard = self
                     .switched
                     .wait(guard)
                     .unwrap_or_else(PoisonError::into_inner);
             }
+            guard.switching -= 1;
+        }
+    }
+
+    /// A holder changed or a contender gave up during finalization.
+    fn notify_switched(&self, guard: &GilState) {
+        if guard.switching > 0 {
+            self.switched.notify_all();
         }
     }
 

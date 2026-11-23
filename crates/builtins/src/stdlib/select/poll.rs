@@ -171,7 +171,7 @@ fn timeout(rt: &mut Rt, args: &[Value]) -> PyResult<Option<i64>> {
     Ok(Some(nanoseconds))
 }
 
-/// `poll([timeout])`: waits with the GIL released; `running` makes a concurrent call from
+/// `poll([timeout])`: releases the GIL when waiting; `running` makes a concurrent call from
 /// another thread raise `RuntimeError`, as in CPython.
 fn poll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let poll = state(rt, &this)?;
@@ -179,26 +179,45 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if poll.running.get() {
         return Err(rt.raise(Exc::RuntimeError, "concurrent poll() invocation"));
     }
-    let mut entries: Vec<libc::pollfd> = poll
-        .registrations
-        .borrow()
-        .iter()
-        .map(|&(fd, events)| libc::pollfd {
+    let mut inline = [libc::pollfd {
+        fd: 0,
+        events: 0,
+        revents: 0,
+    }; 8];
+    let mut heap;
+    let entries = {
+        let registrations = poll.registrations.borrow();
+        let to_entry = |&(fd, events)| libc::pollfd {
             fd,
             events,
             revents: 0,
-        })
-        .collect();
+        };
+        if registrations.len() <= inline.len() {
+            let entries = &mut inline[..registrations.len()];
+            for (entry, registration) in entries.iter_mut().zip(registrations.iter()) {
+                *entry = to_entry(registration);
+            }
+            entries
+        } else {
+            heap = registrations.iter().map(to_entry).collect::<Vec<_>>();
+            heap.as_mut_slice()
+        }
+    };
     let deadline = timeout.and_then(deadline_after);
     let mut wait = timeout.map_or(-1, milliseconds);
     poll.running.set(true);
     let outcome = loop {
-        let result = release::released(rt, || {
+        let mut syscall = || {
             // SAFETY: entries is a writable array of entries.len() pollfd records.
             release::check(unsafe {
                 libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, wait)
             })
-        });
+        };
+        let result = if wait == 0 {
+            syscall()
+        } else {
+            release::released(rt, syscall)
+        };
         let Err(code) = result else {
             break Ok(());
         };
@@ -213,7 +232,7 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             if let Some(left) = remaining(deadline) {
                 wait = milliseconds(left);
             } else {
-                for entry in &mut entries {
+                for entry in entries.iter_mut() {
                     entry.revents = 0;
                 }
                 break Ok(());

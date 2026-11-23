@@ -939,6 +939,12 @@ impl SumState {
             self.sum.total = add_ints(rt, total, item)?;
             return Ok(true);
         }
+        if number(total) && item.is_float() {
+            // Use the normal exact int + float operation, including its rounding and overflow,
+            // without suspending a fed generator at the transition to a float accumulator.
+            self.sum.total = number::binary_op(rt, BinOp::Add, total, item)?;
+            return Ok(true);
+        }
         Ok(false)
     }
 
