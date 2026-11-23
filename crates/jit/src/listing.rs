@@ -341,7 +341,7 @@ impl Listing {
         (0..stubs.count)
             .filter_map(|exit| {
                 let at = stubs.offset + exit * EXIT_STUB_BYTES;
-                let target = isa::decode(code.get(at..)?, origin + at as u64).target?;
+                let target = isa::relative_target(code.get(at..)?, origin.wrapping_add(at as u64))?;
                 let offset = usize::try_from(target.checked_sub(origin)?).ok()?;
                 (offset < self.entry).then_some((offset, exit))
             })

@@ -40,6 +40,16 @@ impl Decoded {
     }
 }
 
+/// Resolves the first instruction's PC-relative target on the host ISA, without formatting.
+pub fn relative_target(code: &[u8], pc: u64) -> Option<u64> {
+    cfg_select! {
+        target_arch = "aarch64" => {
+            arm64::instruction(u32::from_le_bytes(*code.first_chunk()?), pc).label_target()
+        }
+        _ => x64::relative_target(&x64::instruction(code)?, pc),
+    }
+}
+
 /// Decodes the host instruction set's instruction at the start of `code`, which executes at
 /// `pc`; `code` must not be empty.
 pub fn decode(code: &[u8], pc: u64) -> Decoded {

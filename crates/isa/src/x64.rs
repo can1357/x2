@@ -34,7 +34,7 @@ mod oracle;
 
 mod decode;
 mod features;
-pub use decode::decode;
+pub use decode::{Instruction, decode, instruction, relative_target};
 pub use features::{Avx, Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, Sse41};
 
 /// A general-purpose register, numbered by its hardware encoding.
@@ -661,14 +661,16 @@ impl Insn {
         self.len += 1;
     }
 
+    // Prefix, opcode and immediate lengths are constants at the generated form callsite.
+    // Inlining makes a 32-bit displacement a single unaligned word store.
+    #[inline(always)]
     const fn bytes(&mut self, bytes: &[u8]) {
-        let mut index = 0;
-        while index < bytes.len() {
-            self.byte(bytes[index]);
-            index += 1;
-        }
+        let tail = self.bytes.split_at_mut(self.len).1;
+        tail.split_at_mut(bytes.len()).0.copy_from_slice(bytes);
+        self.len += bytes.len();
     }
 
+    #[inline(always)]
     const fn i32(&mut self, value: i32) {
         self.bytes(&value.to_le_bytes());
     }
@@ -759,16 +761,29 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline(always)]
     const fn put(&mut self, insn: &Insn) {
         if self.full || insn.len > self.pos {
             self.full = true;
             return;
         }
         let start = self.pos - insn.len;
-        let mut index = 0;
-        while index < insn.len {
-            self.buf[start + index] = insn.bytes[index];
-            index += 1;
+        let dst = self.buf.split_at_mut(self.pos).0.split_at_mut(start).1;
+        let src = insn.bytes.split_at(insn.len).0;
+        // An instruction fits in 15 bytes. Two possibly overlapping, unaligned stores
+        // copy it exactly, without writing beyond the cursor or calling variable-size
+        // memcpy for every ModRM displacement or optional REX prefix.
+        if src.len() >= 8 {
+            *dst.first_chunk_mut::<8>().unwrap() = *src.first_chunk::<8>().unwrap();
+            *dst.last_chunk_mut::<8>().unwrap() = *src.last_chunk::<8>().unwrap();
+        } else if src.len() >= 4 {
+            *dst.first_chunk_mut::<4>().unwrap() = *src.first_chunk::<4>().unwrap();
+            *dst.last_chunk_mut::<4>().unwrap() = *src.last_chunk::<4>().unwrap();
+        } else if src.len() >= 2 {
+            *dst.first_chunk_mut::<2>().unwrap() = *src.first_chunk::<2>().unwrap();
+            *dst.last_chunk_mut::<2>().unwrap() = *src.last_chunk::<2>().unwrap();
+        } else if !src.is_empty() {
+            dst[0] = src[0];
         }
         self.pos = start;
     }
@@ -824,6 +839,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn alu_store(&mut self, op: Alu, w: Width, rm: RegMem<Gpr>, src: Gpr) {
         match op {
             Alu::Add => width!(self, w, add_rm32_r32, add_rm64_r64, rm, src),
@@ -837,6 +853,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn alu_load(&mut self, op: Alu, w: Width, dst: Gpr, rm: RegMem<Gpr>) {
         match op {
             Alu::Add => width!(self, w, add_r32_rm32, add_r64_rm64, dst, rm),
@@ -850,6 +867,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn alu_small(&mut self, op: Alu, w: Width, rm: RegMem<Gpr>, imm: i8) {
         match op {
             Alu::Add => width!(self, w, add_rm32_imm8, add_rm64_imm8, rm, imm),
@@ -863,6 +881,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn alu_large(&mut self, op: Alu, w: Width, rm: RegMem<Gpr>, imm: i32) {
         match op {
             Alu::Add => width!(self, w, add_rm32_imm32, add_rm64_imm32, rm, imm as _),
@@ -876,6 +895,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn alu_acc(&mut self, op: Alu, w: Width, imm: i32) {
         match op {
             Alu::Add => width!(self, w, add_eax_imm32, add_rax_imm32, imm as _),
@@ -889,6 +909,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn cmov(&mut self, cc: Cond, w: Width, dst: Gpr, rm: RegMem<Gpr>) {
         match cc {
             Cond::O => width!(self, w, cmovo_r32_rm32, cmovo_r64_rm64, dst, rm),
@@ -911,6 +932,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Emit a fixed-size short conditional branch with this signed displacement.
+    #[inline]
     pub const fn jcc_rel8(&mut self, cc: Cond, rel: i8) {
         match cc {
             Cond::O => forms::jo_rel8_64(self, rel),
@@ -933,6 +955,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Emit a fixed-size near conditional branch with this signed displacement.
+    #[inline]
     pub const fn jcc_rel32(&mut self, cc: Cond, rel: i32) {
         match cc {
             Cond::O => forms::jo_rel32_64(self, rel),
@@ -954,6 +977,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn sse_op(&mut self, op: SseOp, dst: Xmm, rm: RegMem<Xmm>) {
         match op {
             SseOp::Sqrt => forms::sqrtsd_xmm_xmmm64(self, dst, rm),
@@ -966,6 +990,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn ss_op(&mut self, op: SseOp, dst: Xmm, rm: RegMem<Xmm>) {
         match op {
             SseOp::Sqrt => forms::sqrtss_xmm_xmmm32(self, dst, rm),
@@ -978,6 +1003,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn pd_op(&mut self, op: PdOp, dst: Xmm, rm: RegMem<Xmm>) {
         match op {
             PdOp::Unpckl => forms::unpcklpd_xmm_xmmm128(self, dst, rm),
@@ -991,6 +1017,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    #[inline]
     const fn ps_op(&mut self, op: PsOp, dst: Xmm, rm: RegMem<Xmm>) {
         match op {
             PsOp::And => forms::andps_xmm_xmmm128(self, dst, rm),
@@ -1004,21 +1031,25 @@ impl<'a> Emitter<'a> {
     // Moves and constant loads.
 
     /// `mov dst, src`.
+    #[inline]
     pub const fn mov_rr(&mut self, w: Width, dst: Gpr, src: Gpr) {
         width!(self, w, mov_rm32_r32, mov_rm64_r64, RegMem::Reg(dst), src)
     }
 
     /// `mov dst, [mem]`.
+    #[inline]
     pub const fn mov_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
         width!(self, w, mov_r32_rm32, mov_r64_rm64, dst, RegMem::Mem(mem))
     }
 
     /// `mov [mem], src`.
+    #[inline]
     pub const fn mov_mr(&mut self, w: Width, mem: Mem, src: Gpr) {
         width!(self, w, mov_rm32_r32, mov_rm64_r64, RegMem::Mem(mem), src)
     }
 
     /// `mov [mem], imm32` (sign-extended for 64-bit stores).
+    #[inline]
     pub const fn mov_mi(&mut self, w: Width, mem: Mem, imm: i32) {
         width!(
             self,
@@ -1031,36 +1062,43 @@ impl<'a> Emitter<'a> {
     }
 
     /// `mov byte [mem], src8`.
+    #[inline]
     pub const fn mov_mr8(&mut self, mem: Mem, src: Gpr) {
         let _ = forms::mov_rm8_r8(self, RegMem::Mem(mem), ByteReg::low(src));
     }
 
     /// `mov word [mem], src16`.
+    #[inline]
     pub const fn mov_mr16(&mut self, mem: Mem, src: Gpr) {
         forms::mov_rm16_r16(self, RegMem::Mem(mem), src)
     }
 
     /// `mov byte [mem], imm8`.
+    #[inline]
     pub const fn mov_mi8(&mut self, mem: Mem, imm: u8) {
         let _ = forms::mov_rm8_imm8(self, RegMem::Mem(mem), imm);
     }
 
     /// `mov word [mem], imm16`.
+    #[inline]
     pub const fn mov_mi16(&mut self, mem: Mem, imm: u16) {
         forms::mov_rm16_imm16(self, RegMem::Mem(mem), imm)
     }
 
     /// `mov dst32, imm32` (`B8+r`), zero-extending into the 64-bit register.
+    #[inline]
     pub const fn mov_ri32(&mut self, dst: Gpr, imm: u32) {
         forms::mov_r32_imm32(self, dst, imm)
     }
 
     /// `mov dst64, simm32` (`REX.W C7 /0`), sign-extending a 32-bit immediate.
+    #[inline]
     pub const fn mov_ri_sx(&mut self, dst: Gpr, imm: i32) {
         forms::mov_rm64_imm32(self, RegMem::Reg(dst), imm)
     }
 
     /// `movabs dst, imm64` (`REX.W B8+r`, 10 bytes).
+    #[inline]
     pub const fn mov_ri64(&mut self, dst: Gpr, imm: u64) {
         forms::mov_r64_imm64(self, dst, imm)
     }
@@ -1071,6 +1109,7 @@ impl<'a> Emitter<'a> {
     /// following `jcc` or `cmov` may still need); values up to `u32::MAX` use the
     /// zero-extending `mov r32, imm32`; values that are sign-extended 32-bit integers use
     /// `mov r64, simm32`; everything else uses `movabs`.
+    #[inline]
     pub const fn load_imm(&mut self, dst: Gpr, value: u64, keep_flags: bool) {
         if value == 0 && !keep_flags {
             self.alu_rr(Alu::Xor, Width::W32, dst, dst);
@@ -1084,6 +1123,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `movzx dst, src8/src16`.
+    #[inline]
     pub const fn movzx_rr(&mut self, w: Width, dst: Gpr, ext: Ext, src: Gpr) {
         match ext {
             Ext::Byte => {
@@ -1108,6 +1148,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `movzx dst, byte/word [mem]`.
+    #[inline]
     pub const fn movzx_rm(&mut self, w: Width, dst: Gpr, ext: Ext, mem: Mem) {
         match ext {
             Ext::Byte => {
@@ -1125,6 +1166,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `movsx dst, src8/src16`.
+    #[inline]
     pub const fn movsx_rr(&mut self, w: Width, dst: Gpr, ext: Ext, src: Gpr) {
         match ext {
             Ext::Byte => {
@@ -1149,6 +1191,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `movsx dst, byte/word [mem]`.
+    #[inline]
     pub const fn movsx_rm(&mut self, w: Width, dst: Gpr, ext: Ext, mem: Mem) {
         match ext {
             Ext::Byte => {
@@ -1166,16 +1209,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// `movsxd dst64, src32`.
+    #[inline]
     pub const fn movsxd_rr(&mut self, dst: Gpr, src: Gpr) {
         forms::movsxd_r64_rm32(self, dst, RegMem::Reg(src))
     }
 
     /// `movsxd dst64, dword [mem]`.
+    #[inline]
     pub const fn movsxd_rm(&mut self, dst: Gpr, mem: Mem) {
         forms::movsxd_r64_rm32(self, dst, RegMem::Mem(mem))
     }
 
     /// `lea dst, [mem]`.
+    #[inline]
     pub const fn lea(&mut self, w: Width, dst: Gpr, mem: Mem) {
         width!(self, w, lea_r32_m, lea_r64_m, dst, mem)
     }
@@ -1184,6 +1230,7 @@ impl<'a> Emitter<'a> {
     ///
     /// `xchg rax, rax` is the one-byte `nop`; `xchg eax, eax` must use `87 /r` because it
     /// zero-extends `rax`.
+    #[inline]
     pub const fn xchg_rr(&mut self, w: Width, a: Gpr, b: Gpr) {
         let a_acc = a.same(Gpr::RAX);
         let b_acc = b.same(Gpr::RAX);
@@ -1198,16 +1245,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// `push src` (64-bit).
+    #[inline]
     pub const fn push_r(&mut self, src: Gpr) {
         forms::push_r64(self, src)
     }
 
     /// `pop dst` (64-bit).
+    #[inline]
     pub const fn pop_r(&mut self, dst: Gpr) {
         forms::pop_r64(self, dst)
     }
 
     /// `push simm` with the shortest encoding (`6A ib` or `68 id`).
+    #[inline]
     pub const fn push_imm(&mut self, imm: i32) {
         if fits_i8(imm as i64) {
             forms::pushq_imm8(self, imm as i8);
@@ -1217,6 +1267,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `push simm32` always in the 5-byte `68 id` form (fixed-size exit stubs).
+    #[inline]
     pub const fn push_i32(&mut self, imm: i32) {
         forms::pushq_imm32(self, imm)
     }
@@ -1225,22 +1276,26 @@ impl<'a> Emitter<'a> {
     // Integer arithmetic and logic.
 
     /// `op dst, src` for the ALU group (`add`, `or`, `adc`, `sbb`, `and`, `sub`, `xor`, `cmp`).
+    #[inline]
     pub const fn alu_rr(&mut self, op: Alu, w: Width, dst: Gpr, src: Gpr) {
         self.alu_store(op, w, RegMem::Reg(dst), src)
     }
 
     /// `op dst, [mem]`.
+    #[inline]
     pub const fn alu_rm(&mut self, op: Alu, w: Width, dst: Gpr, mem: Mem) {
         self.alu_load(op, w, dst, RegMem::Mem(mem))
     }
 
     /// `op [mem], src`.
+    #[inline]
     pub const fn alu_mr(&mut self, op: Alu, w: Width, mem: Mem, src: Gpr) {
         self.alu_store(op, w, RegMem::Mem(mem), src)
     }
 
     /// `op dst, simm32` with the shortest encoding (`83 /n ib`, the accumulator form, or
     /// `81 /n id`).
+    #[inline]
     pub const fn alu_ri(&mut self, op: Alu, w: Width, dst: Gpr, imm: i32) {
         if fits_i8(imm as i64) {
             self.alu_small(op, w, RegMem::Reg(dst), imm as i8);
@@ -1252,6 +1307,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `op [mem], simm32` with the shortest encoding (`83 /n ib` or `81 /n id`).
+    #[inline]
     pub const fn alu_mi(&mut self, op: Alu, w: Width, mem: Mem, imm: i32) {
         if fits_i8(imm as i64) {
             self.alu_small(op, w, RegMem::Mem(mem), imm as i8);
@@ -1261,6 +1317,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `op byte [mem], imm8` (`80 /n ib`).
+    #[inline]
     pub const fn alu_mi8(&mut self, op: Alu, mem: Mem, imm: u8) {
         match op {
             Alu::Add => {
@@ -1291,16 +1348,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// `test a, b`.
+    #[inline]
     pub const fn test_rr(&mut self, w: Width, a: Gpr, b: Gpr) {
         width!(self, w, test_rm32_r32, test_rm64_r64, RegMem::Reg(a), b)
     }
 
     /// `test [mem], src`.
+    #[inline]
     pub const fn test_mr(&mut self, w: Width, mem: Mem, src: Gpr) {
         width!(self, w, test_rm32_r32, test_rm64_r64, RegMem::Mem(mem), src)
     }
 
     /// `test reg, simm32` (`A9 id` for the accumulator, else `F7 /0 id`).
+    #[inline]
     pub const fn test_ri(&mut self, w: Width, reg: Gpr, imm: i32) {
         if reg.same(Gpr::RAX) {
             width!(self, w, test_eax_imm32, test_rax_imm32, imm as _);
@@ -1317,6 +1377,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `test [mem], simm32` (`F7 /0 id`).
+    #[inline]
     pub const fn test_mi(&mut self, w: Width, mem: Mem, imm: i32) {
         width!(
             self,
@@ -1329,65 +1390,78 @@ impl<'a> Emitter<'a> {
     }
 
     /// `test byte [mem], imm8` (`F6 /0 ib`).
+    #[inline]
     pub const fn test_mi8(&mut self, mem: Mem, imm: u8) {
         let _ = forms::test_rm8_imm8(self, RegMem::Mem(mem), imm);
     }
 
     /// `not reg`.
+    #[inline]
     pub const fn not_r(&mut self, w: Width, reg: Gpr) {
         width!(self, w, not_rm32, not_rm64, RegMem::Reg(reg))
     }
 
     /// `neg reg`.
+    #[inline]
     pub const fn neg_r(&mut self, w: Width, reg: Gpr) {
         width!(self, w, neg_rm32, neg_rm64, RegMem::Reg(reg))
     }
 
     /// `mul src`: unsigned `rdx:rax = rax * src`.
+    #[inline]
     pub const fn mul_r(&mut self, w: Width, src: Gpr) {
         width!(self, w, mul_rm32, mul_rm64, RegMem::Reg(src))
     }
 
     /// `div src`: unsigned `rax = rdx:rax / src`, `rdx = remainder`.
+    #[inline]
     pub const fn div_r(&mut self, w: Width, src: Gpr) {
         width!(self, w, div_rm32, div_rm64, RegMem::Reg(src))
     }
 
     /// `idiv src`: signed `rax = rdx:rax / src` (truncating), `rdx = remainder`.
+    #[inline]
     pub const fn idiv_r(&mut self, w: Width, src: Gpr) {
         width!(self, w, idiv_rm32, idiv_rm64, RegMem::Reg(src))
     }
 
     /// `cqo`: sign-extends `rax` into `rdx:rax`.
+    #[inline]
     pub const fn cqo(&mut self) {
         forms::cqo(self)
     }
 
     /// `cdq`: sign-extends `eax` into `edx:eax`.
+    #[inline]
     pub const fn cdq(&mut self) {
         forms::cdq(self)
     }
 
     /// `imul dst, src` (two-operand, truncating; `OF` reports overflow).
+    #[inline]
     pub const fn imul_rr(&mut self, w: Width, dst: Gpr, src: Gpr) {
         width!(self, w, imul_r32_rm32, imul_r64_rm64, dst, RegMem::Reg(src))
     }
 
     /// `imul dst, [mem]`.
+    #[inline]
     pub const fn imul_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
         width!(self, w, imul_r32_rm32, imul_r64_rm64, dst, RegMem::Mem(mem))
     }
 
     /// `imul dst, src, simm32` (`6B /r ib` or `69 /r id`).
+    #[inline]
     pub const fn imul_rri(&mut self, w: Width, dst: Gpr, src: Gpr, imm: i32) {
         self.imul_imm(w, dst, RegMem::Reg(src), imm)
     }
 
     /// `imul dst, [mem], simm32`.
+    #[inline]
     pub const fn imul_rmi(&mut self, w: Width, dst: Gpr, mem: Mem, imm: i32) {
         self.imul_imm(w, dst, RegMem::Mem(mem), imm)
     }
 
+    #[inline]
     const fn imul_imm(&mut self, w: Width, dst: Gpr, rm: RegMem<Gpr>, imm: i32) {
         if fits_i8(imm as i64) {
             width!(
@@ -1413,6 +1487,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `op reg, 1` (`D1 /n`).
+    #[inline]
     pub const fn shift_r1(&mut self, op: Shift, w: Width, reg: Gpr) {
         match op {
             Shift::Rol => width!(self, w, rol_rm32_1, rol_rm64_1, RegMem::Reg(reg)),
@@ -1424,6 +1499,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `op reg, imm8` (`C1 /n ib`; a count of 1 uses the shorter `D1 /n`).
+    #[inline]
     pub const fn shift_ri(&mut self, op: Shift, w: Width, reg: Gpr, count: u8) {
         if count == 1 {
             self.shift_r1(op, w, reg);
@@ -1474,6 +1550,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `op reg, cl` (`D3 /n`).
+    #[inline]
     pub const fn shift_cl(&mut self, op: Shift, w: Width, reg: Gpr) {
         match op {
             Shift::Rol => width!(self, w, rol_rm32_cl, rol_rm64_cl, RegMem::Reg(reg)),
@@ -1485,6 +1562,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `blsr dst, src` (BMI1): clears the lowest set bit (`src & (src - 1)`).
+    #[inline]
     pub const fn blsr(&mut self, cap: Bmi1, w: Width, dst: Gpr, src: Gpr) {
         width!(
             self,
@@ -1499,6 +1577,7 @@ impl<'a> Emitter<'a> {
 
     /// `shlx`/`shrx`/`sarx dst, value, count` (BMI2): like a raw shift by `cl`, but
     /// accepts any count register and does not write flags.
+    #[inline]
     pub const fn shiftx_rrr(
         &mut self,
         cap: Bmi2,
@@ -1543,26 +1622,31 @@ impl<'a> Emitter<'a> {
     }
 
     /// `bt reg, imm8`: `CF` = bit `bit` of `reg`.
+    #[inline]
     pub const fn bt_ri(&mut self, w: Width, reg: Gpr, bit: u8) {
         width!(self, w, bt_rm32_imm8, bt_rm64_imm8, RegMem::Reg(reg), bit)
     }
 
     /// `bt reg, bit`: `CF` = bit `bit mod width` of `reg`.
+    #[inline]
     pub const fn bt_rr(&mut self, w: Width, reg: Gpr, bit: Gpr) {
         width!(self, w, bt_rm32_r32, bt_rm64_r64, RegMem::Reg(reg), bit)
     }
 
     /// `bsf dst, src`: index of the lowest set bit (`ZF` when `src` is 0, `dst` undefined).
+    #[inline]
     pub const fn bsf(&mut self, w: Width, dst: Gpr, src: Gpr) {
         width!(self, w, bsf_r32_rm32, bsf_r64_rm64, dst, RegMem::Reg(src))
     }
 
     /// `bsr dst, src`: index of the highest set bit (`ZF` when `src` is 0, `dst` undefined).
+    #[inline]
     pub const fn bsr(&mut self, w: Width, dst: Gpr, src: Gpr) {
         width!(self, w, bsr_r32_rm32, bsr_r64_rm64, dst, RegMem::Reg(src))
     }
 
     /// `popcnt dst, src`: the number of set bits.
+    #[inline]
     pub const fn popcnt_rr(&mut self, cap: Popcnt, w: Width, dst: Gpr, src: Gpr) {
         width!(
             self,
@@ -1576,6 +1660,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `lzcnt dst, src`: the number of leading zero bits (the width when `src` is 0).
+    #[inline]
     pub const fn lzcnt_rr(&mut self, cap: Lzcnt, w: Width, dst: Gpr, src: Gpr) {
         width!(
             self,
@@ -1589,6 +1674,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `tzcnt dst, src` (BMI1): the number of trailing zero bits (the width when `src` is 0).
+    #[inline]
     pub const fn tzcnt_rr(&mut self, cap: Bmi1, w: Width, dst: Gpr, src: Gpr) {
         width!(
             self,
@@ -1602,6 +1688,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `setcc dst8`: the low byte of `dst` becomes 1 when `cc` holds, else 0.
+    #[inline]
     pub const fn setcc(&mut self, cc: Cond, dst: Gpr) {
         match cc {
             Cond::O => {
@@ -1656,11 +1743,13 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cmovcc dst, src`.
+    #[inline]
     pub const fn cmov_rr(&mut self, cc: Cond, w: Width, dst: Gpr, src: Gpr) {
         self.cmov(cc, w, dst, RegMem::Reg(src))
     }
 
     /// `cmovcc dst, [mem]` (the load happens even when `cc` is false).
+    #[inline]
     pub const fn cmov_rm(&mut self, cc: Cond, w: Width, dst: Gpr, mem: Mem) {
         self.cmov(cc, w, dst, RegMem::Mem(mem))
     }
@@ -1668,11 +1757,13 @@ impl<'a> Emitter<'a> {
     // ---------------------------------------------------------------------------------------
     // Control flow.
 
+    #[inline]
     const fn rel(&self, target: u64) -> i64 {
         distance(self.addr(), target)
     }
 
     /// `jmp target` with the shortest encoding (`EB rel8` or `E9 rel32`).
+    #[inline]
     pub const fn jmp(&mut self, target: u64) -> Result<(), EmitError> {
         let rel = self.rel(target);
         if fits_i8(rel) {
@@ -1684,6 +1775,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `jmp target` always as `E9 rel32` (patchable).
+    #[inline]
     pub const fn jmp32(&mut self, target: u64) -> Result<(), EmitError> {
         let rel = self.rel(target);
         if !fits_i32(rel) {
@@ -1694,6 +1786,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `jcc target` with the shortest encoding (`7x rel8` or `0F 8x rel32`).
+    #[inline]
     pub const fn jcc(&mut self, cc: Cond, target: u64) -> Result<(), EmitError> {
         let rel = self.rel(target);
         if fits_i8(rel) {
@@ -1705,6 +1798,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `jcc target` always as `0F 8x rel32` (patchable).
+    #[inline]
     pub const fn jcc32(&mut self, cc: Cond, target: u64) -> Result<(), EmitError> {
         let rel = self.rel(target);
         if !fits_i32(rel) {
@@ -1715,6 +1809,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `call target` (`E8 rel32`); out of range callers use `mov r11, imm64; call r11`.
+    #[inline]
     pub const fn call(&mut self, target: u64) -> Result<(), EmitError> {
         let rel = self.rel(target);
         if !fits_i32(rel) {
@@ -1725,6 +1820,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `jmp rel32` to a target that is not emitted yet; resolve it with [`Emitter::fix`].
+    #[inline]
     pub const fn jmp32_fixup(&mut self) -> Fixup {
         let end = self.pos;
         forms::jmp_rel32_64(self, 0);
@@ -1734,6 +1830,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `jcc rel32` to a target that is not emitted yet; resolve it with [`Emitter::fix`].
+    #[inline]
     pub const fn jcc32_fixup(&mut self, cc: Cond) -> Fixup {
         let end = self.pos;
         self.jcc_rel32(cc, 0);
@@ -1743,6 +1840,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `call rel32` to a target that is not known yet; resolve it with [`Emitter::fix`].
+    #[inline]
     pub const fn call_fixup(&mut self) -> Fixup {
         let end = self.pos;
         forms::call_rel32_64(self, 0);
@@ -1752,6 +1850,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Points the `rel32` branch at `fixup` to `target`.
+    #[inline]
     pub const fn fix(&mut self, fixup: Fixup, target: u64) -> Result<(), EmitError> {
         if self.full {
             return Err(EmitError::Full);
@@ -1771,42 +1870,50 @@ impl<'a> Emitter<'a> {
     }
 
     /// `jmp reg`.
+    #[inline]
     pub const fn jmp_r(&mut self, reg: Gpr) {
         forms::jmp_rm64(self, RegMem::Reg(reg))
     }
 
     /// `jmp qword [mem]`.
+    #[inline]
     pub const fn jmp_m(&mut self, mem: Mem) {
         forms::jmp_rm64(self, RegMem::Mem(mem))
     }
 
     /// `call reg`.
+    #[inline]
     pub const fn call_r(&mut self, reg: Gpr) {
         forms::call_rm64(self, RegMem::Reg(reg))
     }
 
     /// `call qword [mem]`.
+    #[inline]
     pub const fn call_m(&mut self, mem: Mem) {
         forms::call_rm64(self, RegMem::Mem(mem))
     }
 
     /// `ret`.
+    #[inline]
     pub const fn ret(&mut self) {
         forms::retnq(self)
     }
 
     /// `int3`.
+    #[inline]
     pub const fn int3(&mut self) {
         forms::int3(self)
     }
 
     /// `ud2` (guaranteed invalid opcode).
+    #[inline]
     pub const fn ud2(&mut self) {
         forms::ud2(self)
     }
 
     /// `len` bytes of padding as multi-byte NOPs, in the system assembler's `.nops` layout:
     /// 10-byte NOPs first, then one NOP for the remainder (`len % 10`).
+    #[inline]
     pub const fn nop(&mut self, len: usize) {
         const NOPS: [&[u8]; 11] = [
             &[],
@@ -1837,97 +1944,116 @@ impl<'a> Emitter<'a> {
     // SSE2 scalar double.
 
     /// `movsd dst, src` (merges into the low lane; see [`Emitter::movaps_rr`] for a full copy).
+    #[inline]
     pub const fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {
         forms::movsd_xmm_xmmm64(self, dst, RegMem::Reg(src))
     }
 
     /// `movsd dst, qword [mem]` (zeroes the upper lane).
+    #[inline]
     pub const fn movsd_rm(&mut self, dst: Xmm, mem: Mem) {
         forms::movsd_xmm_xmmm64(self, dst, RegMem::Mem(mem))
     }
 
     /// `movsd qword [mem], src`.
+    #[inline]
     pub const fn movsd_mr(&mut self, mem: Mem, src: Xmm) {
         forms::movsd_xmmm64_xmm(self, RegMem::Mem(mem), src)
     }
 
     /// `movaps dst, src`: a full register copy without a dependency on `dst`.
+    #[inline]
     pub const fn movaps_rr(&mut self, dst: Xmm, src: Xmm) {
         forms::movaps_xmm_xmmm128(self, dst, RegMem::Reg(src))
     }
 
     /// `movq dst, src64` (GPR to XMM bits).
+    #[inline]
     pub const fn movq_xr(&mut self, dst: Xmm, src: Gpr) {
         forms::movq_xmm_rm64(self, dst, RegMem::Reg(src))
     }
 
     /// `movq dst64, src` (XMM bits to GPR).
+    #[inline]
     pub const fn movq_rx(&mut self, dst: Gpr, src: Xmm) {
         forms::movq_rm64_xmm(self, RegMem::Reg(dst), src)
     }
 
     /// `movd dst, src32`.
+    #[inline]
     pub const fn movd_xr(&mut self, dst: Xmm, src: Gpr) {
         forms::movd_xmm_rm32(self, dst, RegMem::Reg(src))
     }
 
     /// `movd dst32, src`.
+    #[inline]
     pub const fn movd_rx(&mut self, dst: Gpr, src: Xmm) {
         forms::movd_rm32_xmm(self, RegMem::Reg(dst), src)
     }
 
     /// `opsd dst, src` (`addsd`, `subsd`, `mulsd`, `divsd`, `sqrtsd`, `minsd`, `maxsd`).
+    #[inline]
     pub const fn sse_rr(&mut self, op: SseOp, dst: Xmm, src: Xmm) {
         self.sse_op(op, dst, RegMem::Reg(src))
     }
 
     /// `opsd dst, qword [mem]`.
+    #[inline]
     pub const fn sse_rm(&mut self, op: SseOp, dst: Xmm, mem: Mem) {
         self.sse_op(op, dst, RegMem::Mem(mem))
     }
 
     /// `oppd dst, src` (`andpd`, `andnpd`, `orpd`, `xorpd`, `unpcklpd`, `unpckhpd`, `sqrtpd`,
     /// `divpd`).
+    #[inline]
     pub const fn pd_rr(&mut self, op: PdOp, dst: Xmm, src: Xmm) {
         self.pd_op(op, dst, RegMem::Reg(src))
     }
 
     /// `oppd dst, xmmword [mem]` (the memory operand must be 16-byte aligned).
+    #[inline]
     pub const fn pd_rm(&mut self, op: PdOp, dst: Xmm, mem: Mem) {
         self.pd_op(op, dst, RegMem::Mem(mem))
     }
 
     /// `pshufd dst, src, imm8` (SSE2): each two-bit selector picks a dword from `src`.
+    #[inline]
     pub const fn pshufd_rr(&mut self, dst: Xmm, src: Xmm, lanes: u8) {
         forms::pshufd_xmm_xmmm128_imm8(self, dst, RegMem::Reg(src), lanes)
     }
 
     /// `xorps dst, src` (the shortest way to zero an XMM register).
+    #[inline]
     pub const fn xorps_rr(&mut self, dst: Xmm, src: Xmm) {
         forms::xorps_xmm_xmmm128(self, dst, RegMem::Reg(src))
     }
 
     /// `ucomisd a, b` (quiet compare; see [`fp_branch`]).
+    #[inline]
     pub const fn ucomisd_rr(&mut self, a: Xmm, b: Xmm) {
         forms::ucomisd_xmm_xmmm64(self, a, RegMem::Reg(b))
     }
 
     /// `ucomisd a, qword [mem]`.
+    #[inline]
     pub const fn ucomisd_rm(&mut self, a: Xmm, mem: Mem) {
         forms::ucomisd_xmm_xmmm64(self, a, RegMem::Mem(mem))
     }
 
     /// `comisd a, b` (signalling compare).
+    #[inline]
     pub const fn comisd_rr(&mut self, a: Xmm, b: Xmm) {
         forms::comisd_xmm_xmmm64(self, a, RegMem::Reg(b))
     }
 
     /// `comisd a, qword [mem]`.
+    #[inline]
     pub const fn comisd_rm(&mut self, a: Xmm, mem: Mem) {
         forms::comisd_xmm_xmmm64(self, a, RegMem::Mem(mem))
     }
 
     /// `cvtsi2sd dst, src32/src64`.
+    #[inline]
     pub const fn cvtsi2sd_rr(&mut self, w: Width, dst: Xmm, src: Gpr) {
         width!(
             self,
@@ -1940,6 +2066,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvtsi2sd dst, dword/qword [mem]`.
+    #[inline]
     pub const fn cvtsi2sd_rm(&mut self, w: Width, dst: Xmm, mem: Mem) {
         width!(
             self,
@@ -1952,6 +2079,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvttsd2si dst, src` (truncating; out of range gives the "integer indefinite" value).
+    #[inline]
     pub const fn cvttsd2si_rr(&mut self, w: Width, dst: Gpr, src: Xmm) {
         width!(
             self,
@@ -1964,6 +2092,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvttsd2si dst, qword [mem]`.
+    #[inline]
     pub const fn cvttsd2si_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
         width!(
             self,
@@ -1976,6 +2105,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvtsd2si dst, src` (rounding by `MXCSR`, round-to-nearest-even by default).
+    #[inline]
     pub const fn cvtsd2si_rr(&mut self, w: Width, dst: Gpr, src: Xmm) {
         width!(
             self,
@@ -1988,6 +2118,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvtsd2si dst, qword [mem]`.
+    #[inline]
     pub const fn cvtsd2si_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
         width!(
             self,
@@ -2000,16 +2131,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// `roundsd dst, src, imm8` (SSE4.1; `imm` is a [`Round`] value or any raw immediate).
+    #[inline]
     pub const fn roundsd_rr(&mut self, cap: Sse41, dst: Xmm, src: Xmm, imm: u8) {
         forms::roundsd_xmm_xmmm64_imm8(self, cap, dst, RegMem::Reg(src), imm)
     }
 
     /// `vfmsub231sd dst, a, b` (FMA3): `dst = a * b - dst`, rounded once.
+    #[inline]
     pub const fn vfmsub231sd_rrr(&mut self, cap: Fma, dst: Xmm, a: Xmm, b: Xmm) {
         forms::vfmsub231sd_xmm_xmm_xmmm64(self, cap, dst, a, RegMem::Reg(b))
     }
 
     /// `roundsd dst, qword [mem], imm8` (SSE4.1).
+    #[inline]
     pub const fn roundsd_rm(&mut self, cap: Sse41, dst: Xmm, mem: Mem, imm: u8) {
         forms::roundsd_xmm_xmmm64_imm8(self, cap, dst, RegMem::Mem(mem), imm)
     }
@@ -2018,66 +2152,79 @@ impl<'a> Emitter<'a> {
     // SSE scalar single.
 
     /// `movss dst, src` (merges into the low lane; see [`Emitter::movaps_rr`] for a full copy).
+    #[inline]
     pub const fn movss_rr(&mut self, dst: Xmm, src: Xmm) {
         forms::movss_xmm_xmmm32(self, dst, RegMem::Reg(src))
     }
 
     /// `movss dst, dword [mem]` (zeroes the upper lanes).
+    #[inline]
     pub const fn movss_rm(&mut self, dst: Xmm, mem: Mem) {
         forms::movss_xmm_xmmm32(self, dst, RegMem::Mem(mem))
     }
 
     /// `movss dword [mem], src`.
+    #[inline]
     pub const fn movss_mr(&mut self, mem: Mem, src: Xmm) {
         forms::movss_xmmm32_xmm(self, RegMem::Mem(mem), src)
     }
 
     /// `opss dst, src` (`addss`, `subss`, `mulss`, `divss`, `sqrtss`, `minss`, `maxss`).
+    #[inline]
     pub const fn ss_rr(&mut self, op: SseOp, dst: Xmm, src: Xmm) {
         self.ss_op(op, dst, RegMem::Reg(src))
     }
 
     /// `opss dst, dword [mem]`.
+    #[inline]
     pub const fn ss_rm(&mut self, op: SseOp, dst: Xmm, mem: Mem) {
         self.ss_op(op, dst, RegMem::Mem(mem))
     }
 
     /// `opps dst, src` (`andps`, `andnps`, `orps`, `xorps`).
+    #[inline]
     pub const fn ps_rr(&mut self, op: PsOp, dst: Xmm, src: Xmm) {
         self.ps_op(op, dst, RegMem::Reg(src))
     }
 
     /// `opps dst, xmmword [mem]` (the memory operand must be 16-byte aligned).
+    #[inline]
     pub const fn ps_rm(&mut self, op: PsOp, dst: Xmm, mem: Mem) {
         self.ps_op(op, dst, RegMem::Mem(mem))
     }
 
     /// `ucomiss a, b` (quiet compare; see [`fp_branch`]).
+    #[inline]
     pub const fn ucomiss_rr(&mut self, a: Xmm, b: Xmm) {
         forms::ucomiss_xmm_xmmm32(self, a, RegMem::Reg(b))
     }
 
     /// `ucomiss a, dword [mem]`.
+    #[inline]
     pub const fn ucomiss_rm(&mut self, a: Xmm, mem: Mem) {
         forms::ucomiss_xmm_xmmm32(self, a, RegMem::Mem(mem))
     }
 
     /// `comiss a, b` (signalling compare).
+    #[inline]
     pub const fn comiss_rr(&mut self, a: Xmm, b: Xmm) {
         forms::comiss_xmm_xmmm32(self, a, RegMem::Reg(b))
     }
 
     /// `cvtss2sd dst, src` (widening; exact).
+    #[inline]
     pub const fn cvtss2sd_rr(&mut self, dst: Xmm, src: Xmm) {
         forms::cvtss2sd_xmm_xmmm32(self, dst, RegMem::Reg(src))
     }
 
     /// `cvtsd2ss dst, src` (narrowing; rounding by `MXCSR`).
+    #[inline]
     pub const fn cvtsd2ss_rr(&mut self, dst: Xmm, src: Xmm) {
         forms::cvtsd2ss_xmm_xmmm64(self, dst, RegMem::Reg(src))
     }
 
     /// `cvtsi2ss dst, src32/src64`.
+    #[inline]
     pub const fn cvtsi2ss_rr(&mut self, w: Width, dst: Xmm, src: Gpr) {
         width!(
             self,
@@ -2090,6 +2237,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvtsi2ss dst, dword/qword [mem]`.
+    #[inline]
     pub const fn cvtsi2ss_rm(&mut self, w: Width, dst: Xmm, mem: Mem) {
         width!(
             self,
@@ -2102,6 +2250,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvttss2si dst, src` (truncating; out of range gives the "integer indefinite" value).
+    #[inline]
     pub const fn cvttss2si_rr(&mut self, w: Width, dst: Gpr, src: Xmm) {
         width!(
             self,
@@ -2114,6 +2263,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvttss2si dst, dword [mem]`.
+    #[inline]
     pub const fn cvttss2si_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
         width!(
             self,
@@ -2126,6 +2276,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvtss2si dst, src` (rounding by `MXCSR`, round-to-nearest-even by default).
+    #[inline]
     pub const fn cvtss2si_rr(&mut self, w: Width, dst: Gpr, src: Xmm) {
         width!(
             self,
@@ -2138,6 +2289,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `cvtss2si dst, dword [mem]`.
+    #[inline]
     pub const fn cvtss2si_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
         width!(
             self,
@@ -2150,11 +2302,13 @@ impl<'a> Emitter<'a> {
     }
 
     /// `roundss dst, src, imm8` (SSE4.1; `imm` is a [`Round`] value or any raw immediate).
+    #[inline]
     pub const fn roundss_rr(&mut self, cap: Sse41, dst: Xmm, src: Xmm, imm: u8) {
         forms::roundss_xmm_xmmm32_imm8(self, cap, dst, RegMem::Reg(src), imm)
     }
 
     /// `roundss dst, dword [mem], imm8` (SSE4.1).
+    #[inline]
     pub const fn roundss_rm(&mut self, cap: Sse41, dst: Xmm, mem: Mem, imm: u8) {
         forms::roundss_xmm_xmmm32_imm8(self, cap, dst, RegMem::Mem(mem), imm)
     }

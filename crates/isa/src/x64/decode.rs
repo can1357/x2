@@ -6,14 +6,15 @@ use std::sync::LazyLock;
 
 use zydis::ffi::{DecodedOperand, DecodedOperandKind, MemoryInfo, RawInfoKindSpecific};
 use zydis::{
-    Decoder, DecoderMode, Formatter, Instruction, InstructionAttributes as Attr,
-    InstructionCategory, InstructionEncoding, Mnemonic, OpcodeMap, OperandEncoding, OutputBuffer,
-    Register, RegisterClass, VisibleOperands,
+    Decoder, DecoderMode, Formatter, InstructionAttributes as Attr, InstructionCategory,
+    InstructionEncoding, Mnemonic, OpcodeMap, OperandEncoding, OutputBuffer, Register,
+    RegisterClass, VisibleOperands,
 };
 
 use crate::{Decoded, Text};
 
-type Insn = Instruction<VisibleOperands>;
+/// A decoded x86 instruction with its visible operands stored inline.
+pub type Instruction = zydis::Instruction<VisibleOperands>;
 static DECODER: LazyLock<Decoder> = LazyLock::new(|| {
     let mut decoder = Decoder::new64();
     // This ISA profile has no Intel MPX: 0F 1A/1B are the architected reserved NOPs,
@@ -24,19 +25,37 @@ static DECODER: LazyLock<Decoder> = LazyLock::new(|| {
     decoder
 });
 
+/// Decodes one instruction and its operands without formatting. Invalid or truncated input returns `None`.
+pub fn instruction(code: &[u8]) -> Option<Instruction> {
+    DECODER.decode_first::<VisibleOperands>(code).ok().flatten()
+}
+
 /// Decodes the first instruction of the nonempty `code` slice at `pc`.
 pub fn decode(code: &[u8], pc: u64) -> Decoded {
-    let Ok(Some(insn)) = DECODER.decode_first::<VisibleOperands>(code) else {
+    let Some(insn) = instruction(code) else {
         return Decoded::byte(code[0]);
     };
-    let next = pc.wrapping_add(u64::from(insn.length));
     let mut result = Decoded {
         len: usize::from(insn.length),
         text: Text::new(),
-        target: None,
+        target: relative_target(&insn, pc),
     };
-    format_instruction(&insn, code, next, &mut result).expect("bounded x86 instruction text");
+    format_instruction(&insn, code, &mut result.text).expect("bounded x86 instruction text");
     result
+}
+
+/// Resolves a direct branch or IP-relative memory operand at `pc` without rendering it.
+pub fn relative_target(insn: &Instruction, pc: u64) -> Option<u64> {
+    let next = pc.wrapping_add(u64::from(insn.length));
+    insn.operands()
+        .iter()
+        .find_map(|operand| match &operand.kind {
+            DecodedOperandKind::Mem(mem) => ip_target(mem, next),
+            DecodedOperandKind::Imm(imm) if imm.is_relative => {
+                Some(next.wrapping_add_signed(imm.value.cast_signed()))
+            }
+            _ => None,
+        })
 }
 
 fn ip_target(mem: &MemoryInfo, next: u64) -> Option<u64> {
@@ -50,7 +69,7 @@ fn ip_target(mem: &MemoryInfo, next: u64) -> Option<u64> {
 }
 
 /// Zydis uses the negated condition-code spelling in its ISA tables.
-fn mnemonic(insn: &Insn) -> &'static str {
+fn mnemonic(insn: &Instruction) -> &'static str {
     use Mnemonic as M;
     match insn.mnemonic {
         M::JZ => "je",
@@ -98,7 +117,7 @@ fn mnemonic(insn: &Insn) -> &'static str {
     }
 }
 
-fn prefixes(out: &mut Text, insn: &Insn) -> fmt::Result {
+fn prefixes(out: &mut Text, insn: &Instruction) -> fmt::Result {
     let flags = insn.attributes;
     // String instructions have no visible operands; retain qualifiers that change their
     // implicit address registers or source segment.
@@ -145,19 +164,13 @@ fn prefixes(out: &mut Text, insn: &Insn) -> fmt::Result {
     Ok(())
 }
 
-fn format_instruction(insn: &Insn, code: &[u8], next: u64, result: &mut Decoded) -> fmt::Result {
+fn format_instruction(insn: &Instruction, code: &[u8], out: &mut Text) -> fmt::Result {
     let operands = insn.operands();
-    let out = &mut result.text;
     if matches!(
         insn.encoding,
         InstructionEncoding::EVEX | InstructionEncoding::MVEX
     ) {
         // The native formatter owns AVX-512 mask, broadcast, swizzle and rounding decorations.
-        for operand in operands {
-            if let DecodedOperandKind::Mem(mem) = &operand.kind {
-                result.target = ip_target(mem, next);
-            }
-        }
         let mut bytes = [0; 256];
         let mut buf = OutputBuffer::new(&mut bytes);
         Formatter::intel()
@@ -218,12 +231,10 @@ fn format_instruction(insn: &Insn, code: &[u8], next: u64, result: &mut Decoded)
                 out.write_str(reg.static_string().expect("decoded register"))?;
             }
             DecodedOperandKind::Mem(mem) => {
-                result.target = ip_target(mem, next);
                 memory(out, insn, operand, mem)?;
             }
             DecodedOperandKind::Imm(imm) if imm.is_relative => {
                 let disp = imm.value.cast_signed();
-                result.target = Some(next.wrapping_add_signed(disp));
                 write!(out, "{disp}")?;
             }
             DecodedOperandKind::Imm(imm) => immediate(out, insn, imm.value, operand.size)?,
@@ -240,7 +251,7 @@ fn format_instruction(insn: &Insn, code: &[u8], next: u64, result: &mut Decoded)
     Ok(())
 }
 
-fn immediate(out: &mut Text, insn: &Insn, value: u64, bits: u16) -> fmt::Result {
+fn immediate(out: &mut Text, insn: &Instruction, value: u64, bits: u16) -> fmt::Result {
     // LLVM listings use decimal unsigned byte/word literals (including shuffle controls), but
     // signed imm32 and sign-extended push, multiply and ALU literals. A MOV register immediate
     // carries its full unsigned value.
@@ -261,7 +272,12 @@ fn immediate(out: &mut Text, insn: &Insn, value: u64, bits: u16) -> fmt::Result 
     }
 }
 
-fn memory(out: &mut Text, insn: &Insn, operand: &DecodedOperand, mem: &MemoryInfo) -> fmt::Result {
+fn memory(
+    out: &mut Text,
+    insn: &Instruction,
+    operand: &DecodedOperand,
+    mem: &MemoryInfo,
+) -> fmt::Result {
     if insn.mnemonic != Mnemonic::LEA {
         // CLFLUSH invalidates a cache line, but its encoded memory operand is m8.
         let bits = if insn.mnemonic == Mnemonic::CLFLUSH {

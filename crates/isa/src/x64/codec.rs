@@ -196,7 +196,7 @@ impl Rm {
 }
 
 impl Insn {
-    #[inline]
+    #[inline(always)]
     pub(super) const fn address(&mut self, address: Address) {
         if let Some(seg) = address.segment {
             self.byte([0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65][seg.0 as usize]);
@@ -206,7 +206,7 @@ impl Insn {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) const fn legacy(
         &mut self,
         prefix: &[u8],
@@ -234,7 +234,7 @@ impl Insn {
         true
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) const fn vex(&mut self, map: u8, wlp: u8, opcode: u8, reg: u8, rm: Rm, v: u8) {
         if let Rm::Mem(m) = rm {
             self.address(m.address);
@@ -254,7 +254,7 @@ impl Insn {
         self.modrm(reg, rm);
     }
 
-    #[inline]
+    #[inline(always)]
     const fn modrm(&mut self, reg: u8, rm: Rm) {
         let reg = (reg & 7) << 3;
         match rm {

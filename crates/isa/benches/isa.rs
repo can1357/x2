@@ -72,6 +72,13 @@ fn main() {
     let arm64 = support::corpus("arm64");
     let (words, rest) = arm64.as_chunks::<4>();
     assert!(rest.is_empty());
+    measure("arm64 decode operands", || {
+        for (i, &word) in words.iter().enumerate() {
+            let insn = a::instruction(u32::from_le_bytes(word), (i * 4) as u64);
+            black_box(insn.operands());
+        }
+        words.len()
+    });
     measure("arm64 decode + format", || {
         for (i, &word) in words.iter().enumerate() {
             let d = a::decode(u32::from_le_bytes(word), (i * 4) as u64);
@@ -80,6 +87,17 @@ fn main() {
         words.len()
     });
     let x64 = support::corpus("x64");
+    measure("x64 decode operands", || {
+        let mut at = 0;
+        let mut count = 0;
+        while at < x64.len() {
+            let insn = x::instruction(&x64[at..]).expect("golden instruction");
+            black_box(insn.operands());
+            at += usize::from(insn.length);
+            count += 1;
+        }
+        count
+    });
     measure("x64 decode + format", || {
         let mut at = 0;
         let mut count = 0;

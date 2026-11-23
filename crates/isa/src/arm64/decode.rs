@@ -45,9 +45,14 @@ fn overlaps_move_wide(mask: u64, register_mask: u64) -> bool {
     single_halfword(mask) || single_halfword(!mask & register_mask)
 }
 
+/// Decodes the operands at `pc` without formatting. Reserved words have [`Code::Invalid`].
+pub fn instruction(word: u32, pc: u64) -> decoderant_a64::Instruction {
+    decode_word(word, pc, &DecoderOptions::default())
+}
+
 /// Decodes `word` at address `pc`. Reserved encodings remain visible as data.
 pub fn decode(word: u32, pc: u64) -> Decoded {
-    let instruction = decode_word(word, pc, &DecoderOptions::default());
+    let instruction = instruction(word, pc);
     let mut text = Text::new();
     let target = if instruction.is_invalid() {
         write!(text, ".word 0x{word:08x}").expect("word fits in disassembly text");

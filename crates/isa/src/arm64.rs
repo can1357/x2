@@ -28,7 +28,8 @@
 
 mod decode;
 mod features;
-pub use decode::decode;
+pub use decode::{decode, instruction};
+pub use decoderant_a64::Instruction;
 pub use features::{CpuFeatures, Cssc};
 
 /// Arm's complete A64 encoding forms, grouped by instruction class and family.
