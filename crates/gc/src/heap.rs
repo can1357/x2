@@ -810,7 +810,7 @@ impl Heap {
     /// native stack, before Rust can reuse them or spill them in allocator frames.
     #[unsafe(naked)]
     #[cold]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
     unsafe extern "C-unwind" fn alloc_slow_entry(
         _heap: *mut c_void,
         _ty: *mut OpaqueType,
@@ -849,7 +849,7 @@ impl Heap {
 
     #[unsafe(naked)]
     #[cold]
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(windows)))]
     unsafe extern "C-unwind" fn alloc_slow_entry(
         _heap: *mut c_void,
         _ty: *mut OpaqueType,
@@ -883,6 +883,104 @@ impl Heap {
             ".cfi_def_cfa_offset 0",
             "ret",
             ".cfi_endproc",
+            slow = sym Self::alloc_slow_at,
+        )
+    }
+
+    #[unsafe(naked)]
+    #[cold]
+    #[cfg(all(target_arch = "x86_64", windows))]
+    unsafe extern "C-unwind" fn alloc_slow_entry(
+        _heap: *mut c_void,
+        _ty: *mut OpaqueType,
+        _size: usize,
+        _flags: AllocationFlags,
+        _out: *mut c_void,
+    ) {
+        // SAFETY: rcx, rdx, r8 and r9 (the flags, or the address of the caller's copy) are
+        // forwarded unchanged; the fifth argument moves from the caller's stack to this
+        // frame's outgoing area and the snapshot address becomes the sixth. The frame is the
+        // callee's 32-byte home area, those two stack arguments, the 28-word spill of every
+        // Win64 callee-saved register, and 8 bytes of padding that align the call. Only rax
+        // is modified; the Rust callee preserves the saved registers. SEH codes describe the
+        // single stack allocation for the unwinder.
+        naked_asm!(
+            ".seh_proc {this}",
+            "sub rsp, 280",
+            ".seh_stackalloc 280",
+            ".seh_endprologue",
+            "mov [rsp + 48], rbx",
+            "mov [rsp + 56], rbp",
+            "mov [rsp + 64], rdi",
+            "mov [rsp + 72], rsi",
+            "mov [rsp + 80], r12",
+            "mov [rsp + 88], r13",
+            "mov [rsp + 96], r14",
+            "mov [rsp + 104], r15",
+            "movaps [rsp + 112], xmm6",
+            "movaps [rsp + 128], xmm7",
+            "movaps [rsp + 144], xmm8",
+            "movaps [rsp + 160], xmm9",
+            "movaps [rsp + 176], xmm10",
+            "movaps [rsp + 192], xmm11",
+            "movaps [rsp + 208], xmm12",
+            "movaps [rsp + 224], xmm13",
+            "movaps [rsp + 240], xmm14",
+            "movaps [rsp + 256], xmm15",
+            "mov rax, [rsp + 320]",
+            "mov [rsp + 32], rax",
+            "lea rax, [rsp + 48]",
+            "mov [rsp + 40], rax",
+            "call {slow}",
+            "add rsp, 280",
+            "ret",
+            ".seh_endproc",
+            this = sym Self::alloc_slow_entry,
+            slow = sym Self::alloc_slow_at,
+        )
+    }
+
+    #[unsafe(naked)]
+    #[cold]
+    #[cfg(all(target_arch = "aarch64", windows))]
+    unsafe extern "C-unwind" fn alloc_slow_entry(
+        _heap: *mut c_void,
+        _ty: *mut OpaqueType,
+        _size: usize,
+        _flags: AllocationFlags,
+        _out: *mut c_void,
+    ) {
+        // SAFETY: as the AAPCS64 shim above (the Windows ARM64 callee-saved set is the same;
+        // x18 holds the TEB, not values), with SEH codes instead of CFI. Each prologue and
+        // epilogue instruction has exactly one unwind code, so the frame record pair is
+        // stored there and the other registers in the body.
+        naked_asm!(
+            ".seh_proc {this}",
+            "sub sp, sp, #160",
+            ".seh_stackalloc 160",
+            "stp x29, x30, [sp, #80]",
+            ".seh_save_fplr 80",
+            ".seh_endprologue",
+            "stp x19, x20, [sp]",
+            "stp x21, x22, [sp, #16]",
+            "stp x23, x24, [sp, #32]",
+            "stp x25, x26, [sp, #48]",
+            "stp x27, x28, [sp, #64]",
+            "stp d8, d9, [sp, #96]",
+            "stp d10, d11, [sp, #112]",
+            "stp d12, d13, [sp, #128]",
+            "stp d14, d15, [sp, #144]",
+            "mov x5, sp",
+            "bl {slow}",
+            ".seh_startepilogue",
+            "ldp x29, x30, [sp, #80]",
+            ".seh_save_fplr 80",
+            "add sp, sp, #160",
+            ".seh_stackalloc 160",
+            ".seh_endepilogue",
+            "ret",
+            ".seh_endproc",
+            this = sym Self::alloc_slow_entry,
             slow = sym Self::alloc_slow_at,
         )
     }

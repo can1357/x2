@@ -5,6 +5,8 @@ use core::ptr::NonNull;
 
 use abi::{GcHeader, Value};
 
+use crate::heap::Liveness;
+
 /// What a [`Tracer`] is collecting edges for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TraceMode {
@@ -19,6 +21,28 @@ pub enum TraceMode {
     Verify,
 }
 
+/// How a weak-key table (a JavaScript `WeakMap`) takes part in a collection. Each of its
+/// values is reachable through the table only while the value's key is live by some other
+/// path (an ephemeron); the table never keeps a key alive.
+///
+/// A trace function reports such a table with [`Tracer::ephemerons`] and leaves its keys
+/// and values out. Once marking has drained, the collector calls `trace` on every table
+/// reported in this collection and marks what it reports, repeating until a round reports
+/// nothing, so chains of keys reached only through other entries' values settle. Before
+/// anything is freed it calls `sweep`, and every entry whose key died must go: the slot of
+/// a dead key can hold a new object afterwards.
+///
+/// Both run during collection with the restrictions of a [`TraceFn`](crate::TraceFn): no
+/// allocation, no Python, no heap writes other than the table's own entries. The owner is
+/// a live (marked or, in a minor collection, old) object of the kind that reported it.
+pub struct EphemeronOps {
+    /// Reports to the tracer the value of every entry whose key `liveness` reports live and
+    /// whose value it does not report live yet.
+    pub trace: unsafe fn(NonNull<GcHeader>, &Liveness<'_>, &mut Tracer),
+    /// Drops every entry whose key `liveness` reports dead.
+    pub sweep: unsafe fn(NonNull<GcHeader>, &Liveness<'_>),
+}
+
 /// Collects the outgoing references a [`TraceFn`](crate::TraceFn) reports.
 ///
 /// The collector drains it as its gray stack. Tests of trace functions can drain it with
@@ -30,6 +54,8 @@ pub struct Tracer {
     mode: TraceMode,
     /// Logical entries to visit. Only a remembered card narrows the full range.
     items: Range<usize>,
+    /// The weak-key tables reported while marking, settled once it drains.
+    ephemerons: Vec<(NonNull<GcHeader>, &'static EphemeronOps)>,
 }
 
 impl Default for Tracer {
@@ -63,6 +89,7 @@ impl Tracer {
             pending: Vec::new(),
             mode,
             items: 0..usize::MAX,
+            ephemerons: Vec::new(),
         }
     }
 
@@ -145,6 +172,27 @@ impl Tracer {
         }
     }
 
+    /// Reports `owner`, the object being traced, as a weak-key table whose entries the
+    /// collector settles with `ops` after marking (see [`EphemeronOps`]). Only marking
+    /// records it: the census and the verifier, like every other walk, see none of the
+    /// table's entries.
+    #[inline]
+    pub fn ephemerons(&mut self, owner: NonNull<GcHeader>, ops: &'static EphemeronOps) {
+        if self.mode == TraceMode::Mark {
+            self.ephemerons.push((owner, ops));
+        }
+    }
+
+    /// The weak-key table reported `index`th in this collection, if any.
+    pub(crate) fn ephemeron_table(&self, index: usize) -> Option<(NonNull<GcHeader>, &'static EphemeronOps)> {
+        self.ephemerons.get(index).copied()
+    }
+
+    /// Takes every weak-key table reported in this collection, leaving none.
+    pub(crate) fn take_ephemeron_tables(&mut self) -> Vec<(NonNull<GcHeader>, &'static EphemeronOps)> {
+        core::mem::take(&mut self.ephemerons)
+    }
+
     /// Takes the most recently reported reference that has not been taken yet.
     pub fn pop(&mut self) -> Option<NonNull<GcHeader>> {
         self.pending.pop()
@@ -155,9 +203,10 @@ impl Tracer {
         self.pending.is_empty()
     }
 
-    /// Drops every reported reference not taken yet.
+    /// Drops every reported reference not taken yet, and every weak-key table reported.
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
+        self.ephemerons.clear();
     }
 
     /// Removes every pending reference to `object` before its address is reused.

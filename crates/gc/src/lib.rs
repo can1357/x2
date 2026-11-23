@@ -55,7 +55,7 @@ pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
 pub use native_stack::{NativeFloor, current_stack_base, current_stack_limit};
 pub use scratch::{ScratchAlloc, scratch};
 pub use size_class::SizeClass;
-pub use trace::{TraceMode, Tracer};
+pub use trace::{EphemeronOps, TraceMode, Tracer};
 
 /// The process's global allocator: the system allocator, with [`scratch`] scopes.
 #[global_allocator]

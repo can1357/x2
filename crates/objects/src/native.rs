@@ -4,10 +4,10 @@ use core::any::TypeId;
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use abi::{GcHeader, ObjKind, RootRange, Value};
-use gc::Tracer;
+use gc::{EphemeronOps, Liveness, Tracer};
 
 use crate::{ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
 
@@ -23,6 +23,20 @@ pub unsafe trait NativeObject: 'static {
     /// Reports the payload's outgoing GC edges.
     fn trace(&self, _tracer: &mut Tracer) {}
 
+    /// Whether the payload holds weak-key entries (a JS `WeakMap`): `trace` leaves their
+    /// keys and values out, and the collector settles them with
+    /// [`Self::trace_live_entries`] and [`Self::sweep_dead_entries`] once marking drains
+    /// (see [`gc::EphemeronOps`]). Every store of an entry runs the owner's barrier.
+    const WEAK_KEYS: bool = false;
+
+    /// For a [`Self::WEAK_KEYS`] payload: reports the value of every entry whose key
+    /// `liveness` reports live and whose value it does not report live yet.
+    fn trace_live_entries(&self, _liveness: &Liveness<'_>, _tracer: &mut Tracer) {}
+
+    /// For a [`Self::WEAK_KEYS`] payload: drops every entry whose key `liveness` reports
+    /// dead, without reading the dead key's object.
+    fn sweep_dead_entries(&self, _liveness: &Liveness<'_>) {}
+
     /// Rust-owned bytes to charge to the heap; excludes this inline payload itself.
     ///
     /// This query must not allocate, collect, or run Python. Call `sync_external` after
@@ -36,16 +50,48 @@ struct Operations {
     type_id: TypeId,
     trace: unsafe fn(*const u8, &mut Tracer),
     release: unsafe fn(*mut u8),
+    /// The collector's weak-key operations of a [`NativeObject::WEAK_KEYS`] payload.
+    weak_keys: Option<&'static EphemeronOps>,
 }
 
 struct For<T>(PhantomData<T>);
 
 impl<T: NativeObject> For<T> {
+    const EPHEMERONS: EphemeronOps = EphemeronOps {
+        trace: trace_live_entries::<T>,
+        sweep: sweep_dead_entries::<T>,
+    };
+
     const OPERATIONS: Operations = Operations {
         type_id: TypeId::of::<T>(),
         trace: trace_payload::<T>,
         release: release_payload::<T>,
+        weak_keys: if T::WEAK_KEYS { Some(&Self::EPHEMERONS) } else { None },
     };
+}
+
+/// The payload of the native object `object`.
+///
+/// # Safety
+/// `object` is a live `Native` whose published operations belong to its payload type.
+unsafe fn payload_of<T>(object: NonNull<GcHeader>) -> *const T {
+    // SAFETY: caller contract; the header is the first field of `Native`.
+    unsafe { object.cast::<Native>().as_ref() }.payload().cast::<T>()
+}
+
+unsafe fn trace_live_entries<T: NativeObject>(
+    object: NonNull<GcHeader>,
+    liveness: &Liveness<'_>,
+    tracer: &mut Tracer,
+) {
+    // SAFETY: the collector passes back the owner `Native::trace` reported with these
+    // operations, so its payload is an initialized T.
+    unsafe { &*payload_of::<T>(object) }.trace_live_entries(liveness, tracer);
+}
+
+unsafe fn sweep_dead_entries<T: NativeObject>(object: NonNull<GcHeader>, liveness: &Liveness<'_>) {
+    // SAFETY: as in `trace_live_entries`.
+    unsafe { &*payload_of::<T>(object) }.sweep_dead_entries(liveness);
 }
 
 unsafe fn trace_payload<T: NativeObject>(payload: *const u8, tracer: &mut Tracer) {
@@ -88,6 +134,10 @@ unsafe impl HeapObject for Native {
         if !operations.is_null() {
             // SAFETY: a non-null operations table identifies an initialized inline payload.
             unsafe { ((*operations).trace)(self.payload(), tracer) };
+            // SAFETY: as above; the table is static.
+            if let Some(ops) = unsafe { (*operations).weak_keys } {
+                tracer.ephemerons(NonNull::from(&self.header), ops);
+            }
         }
     }
 

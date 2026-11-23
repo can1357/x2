@@ -1433,6 +1433,13 @@ owned Rust/native resources: no Python, allocation, or dereferencing another GC 
 sweep. Constructor rooting includes edges stored inside Rust containers; it allocates nothing
 for up to 8 edges (a per-thread tracer and a stack buffer).
 
+A payload with `const WEAK_KEYS: bool = true` is a weak-key (ephemeron) table, such as a
+JavaScript `WeakMap`. Its `trace` leaves the entries out, and the collector settles them
+through `trace_live_entries` (report each value whose key is live and whose value is not yet
+live) and `sweep_dead_entries` (drop each entry whose key died, before the key's slot is
+freed). See [gc.md "Ephemeron tables"](gc.md#ephemeron-tables-weak-keys). Every store of an
+entry runs the owner's barrier, like any other edge.
+
 `native::sync_external<T: NativeObject>(rt: &mut Rt, owner: &Value) -> bool` re-reads the
 payload's `external_bytes()`, charges growth with `Heap::note_external_alloc`, removes
 shrinkage with `note_external_free`, and records the new total for eventual destruction.

@@ -31,7 +31,7 @@ use super::log::{Collection, perf_counter_ns};
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
 use crate::arena::{ARENA_SIZE, Census, Mark, Scope};
 use crate::native_stack;
-use crate::trace::Tracer;
+use crate::trace::{EphemeronOps, Tracer};
 
 /// Objects a stress-mode marking slice traces.
 const STRESS_SLICE: usize = 16;
@@ -622,7 +622,7 @@ impl Heap {
 
     /// Spills the caller's registers before Rust can move any grant pointers through them.
     #[unsafe(naked)]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
     unsafe extern "C-unwind" fn collect_entry(_heap: *mut c_void, _op: ExplicitCollection) {
         // SAFETY: rdi and rsi are forwarded; rdx points to the contiguous mutator spill.
         // Keep the SysV call aligned and describe the frame to the unwinder.
@@ -653,7 +653,7 @@ impl Heap {
     }
 
     #[unsafe(naked)]
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(windows)))]
     unsafe extern "C-unwind" fn collect_entry(_heap: *mut c_void, _op: ExplicitCollection) {
         // SAFETY: x0 and x1 are forwarded; x2 points to the contiguous mutator spill.
         // SP stays aligned and x30 is saved for the return address and the unwinder.
@@ -680,6 +680,85 @@ impl Heap {
             ".cfi_def_cfa_offset 0",
             "ret",
             ".cfi_endproc",
+            collect = sym Self::collect_at_entry,
+        )
+    }
+
+    #[unsafe(naked)]
+    #[cfg(all(target_arch = "x86_64", windows))]
+    unsafe extern "C-unwind" fn collect_entry(_heap: *mut c_void, _op: ExplicitCollection) {
+        // SAFETY: rcx and rdx are forwarded; r8 points to the contiguous mutator spill. The
+        // frame is the callee's 32-byte home area, the 28-word spill of every Win64
+        // callee-saved register, and 8 bytes of padding that align the call. Only r8 is
+        // modified; the Rust callee preserves the saved registers. SEH codes describe the
+        // single stack allocation for the unwinder.
+        naked_asm!(
+            ".seh_proc {this}",
+            "sub rsp, 264",
+            ".seh_stackalloc 264",
+            ".seh_endprologue",
+            "mov [rsp + 32], rbx",
+            "mov [rsp + 40], rbp",
+            "mov [rsp + 48], rdi",
+            "mov [rsp + 56], rsi",
+            "mov [rsp + 64], r12",
+            "mov [rsp + 72], r13",
+            "mov [rsp + 80], r14",
+            "mov [rsp + 88], r15",
+            "movaps [rsp + 96], xmm6",
+            "movaps [rsp + 112], xmm7",
+            "movaps [rsp + 128], xmm8",
+            "movaps [rsp + 144], xmm9",
+            "movaps [rsp + 160], xmm10",
+            "movaps [rsp + 176], xmm11",
+            "movaps [rsp + 192], xmm12",
+            "movaps [rsp + 208], xmm13",
+            "movaps [rsp + 224], xmm14",
+            "movaps [rsp + 240], xmm15",
+            "lea r8, [rsp + 32]",
+            "call {collect}",
+            "add rsp, 264",
+            "ret",
+            ".seh_endproc",
+            this = sym Self::collect_entry,
+            collect = sym Self::collect_at_entry,
+        )
+    }
+
+    #[unsafe(naked)]
+    #[cfg(all(target_arch = "aarch64", windows))]
+    unsafe extern "C-unwind" fn collect_entry(_heap: *mut c_void, _op: ExplicitCollection) {
+        // SAFETY: as the AAPCS64 shim above (the Windows ARM64 callee-saved set is the same;
+        // x18 holds the TEB, not values), with SEH codes instead of CFI. Each prologue and
+        // epilogue instruction has exactly one unwind code, so the frame record pair is
+        // stored there and the other registers in the body.
+        naked_asm!(
+            ".seh_proc {this}",
+            "sub sp, sp, #160",
+            ".seh_stackalloc 160",
+            "stp x29, x30, [sp, #80]",
+            ".seh_save_fplr 80",
+            ".seh_endprologue",
+            "stp x19, x20, [sp]",
+            "stp x21, x22, [sp, #16]",
+            "stp x23, x24, [sp, #32]",
+            "stp x25, x26, [sp, #48]",
+            "stp x27, x28, [sp, #64]",
+            "stp d8, d9, [sp, #96]",
+            "stp d10, d11, [sp, #112]",
+            "stp d12, d13, [sp, #128]",
+            "stp d14, d15, [sp, #144]",
+            "mov x2, sp",
+            "bl {collect}",
+            ".seh_startepilogue",
+            "ldp x29, x30, [sp, #80]",
+            ".seh_save_fplr 80",
+            "add sp, sp, #160",
+            ".seh_stackalloc 160",
+            ".seh_endepilogue",
+            "ret",
+            ".seh_endproc",
+            this = sym Self::collect_entry,
             collect = sym Self::collect_at_entry,
         )
     }
@@ -779,10 +858,14 @@ impl Heap {
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
         self.mark(&mut tracer, Mark::Minor, usize::MAX);
+        self.settle_ephemerons(&mut tracer, Mark::Minor, Scope::Young);
         self.sweep_weak(Scope::Young);
         self.queue_dead_finalizers(Scope::Young, &mut tracer);
+        let rescued = !tracer.is_empty();
         self.mark(&mut tracer, Mark::Rescue, usize::MAX);
+        self.settle_ephemerons(&mut tracer, Mark::Rescue, Scope::Young);
         self.sweep_after_finalizers(Scope::Young);
+        let tables = self.sweep_ephemerons(&mut tracer, Scope::Young);
         self.tracer = tracer;
         for &owner in &remembered {
             // SAFETY: remembered owners are old, so a minor never frees them.
@@ -792,6 +875,13 @@ impl Heap {
         }
         remembered.clear();
         *self.remembered.get_mut() = remembered;
+        if rescued {
+            // The rescue walk leaves what it marks young, so an old weak-key table can now
+            // hold a young key or value: remember it, so the next minor settles and sweeps it.
+            for (owner, _) in tables {
+                self.barrier(owner);
+            }
+        }
         let census = self.sweep(Scope::Young);
         if sample {
             let before = self.nursery.bytes;
@@ -872,6 +962,7 @@ impl Heap {
             self.trace_children(object, &mut tracer);
         }
         self.mark(&mut tracer, Mark::Major, usize::MAX);
+        self.settle_ephemerons(&mut tracer, Mark::Major, Scope::Full);
         if self.save_garbage
             && let Some(found) = self.cyclic_census
         {
@@ -888,6 +979,7 @@ impl Heap {
             (self.cyclic_census.is_some() && !self.save_garbage).then(|| self.cyclic_garbage());
         self.queue_dead_finalizers(Scope::Full, &mut tracer);
         self.mark(&mut tracer, Mark::Major, usize::MAX);
+        self.settle_ephemerons(&mut tracer, Mark::Major, Scope::Full);
         if let Some(garbage) = garbage
             && let Some(found) = self.cyclic_census
         {
@@ -905,6 +997,7 @@ impl Heap {
             self.cyclic_census = Some(found + counted);
         }
         self.sweep_after_finalizers(Scope::Full);
+        self.sweep_ephemerons(&mut tracer, Scope::Full);
         tracer.trim(MARK_STACK_KEPT);
         self.tracer = tracer;
         for &owner in &remembered {
@@ -960,6 +1053,7 @@ impl Heap {
             tracer.object(object.as_ptr());
         }
         self.mark(tracer, Mark::Major, usize::MAX);
+        self.settle_ephemerons(tracer, Mark::Major, Scope::Full);
         self.saved.extend(garbage);
     }
 
@@ -1187,6 +1281,45 @@ impl Heap {
         tracer.is_empty()
     }
 
+    /// Settles the weak-key tables marking reported ([`EphemeronOps`]) once `tracer` has
+    /// drained: each reports the values of its entries whose keys are live, and `walk` marks
+    /// what they reach, until a round reports nothing. Marking can report more tables, which
+    /// the next round includes. Each round marks at least one new object, so this ends.
+    fn settle_ephemerons(&mut self, tracer: &mut Tracer, walk: Mark, scope: Scope) {
+        loop {
+            let liveness = Liveness { heap: self, scope };
+            let mut index = 0;
+            while let Some((owner, ops)) = tracer.ephemeron_table(index) {
+                // SAFETY: a reported table was traced in this collection, so it is marked
+                // (or old, in a minor) and stays allocated until the sweep; `ops` is the
+                // operations its kind reported it with.
+                unsafe { (ops.trace)(owner, &liveness, tracer) };
+                index += 1;
+            }
+            if tracer.is_empty() {
+                return;
+            }
+            self.mark(tracer, walk, usize::MAX);
+        }
+    }
+
+    /// Lets every weak-key table reported in this collection drop the entries of dead keys,
+    /// before the sweep frees them (and their slots can hold new objects), and forgets the
+    /// tables, returning them.
+    fn sweep_ephemerons(
+        &self,
+        tracer: &mut Tracer,
+        scope: Scope,
+    ) -> Vec<(NonNull<GcHeader>, &'static EphemeronOps)> {
+        let tables = tracer.take_ephemeron_tables();
+        let liveness = Liveness { heap: self, scope };
+        for &(owner, ops) in &tables {
+            // SAFETY: as in `settle_ephemerons`; marking is complete, so `liveness` is final.
+            unsafe { (ops.sweep)(owner, &liveness) };
+        }
+        tables
+    }
+
     /// Whether the object starting at `addr` is marked; addresses outside the heap count as
     /// marked because they are never collected.
     pub(super) fn is_marked(&self, addr: usize) -> bool {
@@ -1259,6 +1392,10 @@ pub struct ConservativeHit {
     /// The object it resolved to.
     pub object: usize,
 }
+
+#[cfg(test)]
+#[path = "ephemeron_tests.rs"]
+mod ephemeron_tests;
 
 #[cfg(test)]
 mod tests {
