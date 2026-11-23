@@ -890,6 +890,41 @@ pub unsafe fn from_ascii_unchecked(rt: &mut Rt, units: &[u8]) -> PyResult<Value>
     Ok(text.value(rt))
 }
 
+/// The decimal spelling of `value` as a new exact str: its digits are counted, then written
+/// straight into the allocation two per division (no scratch buffer, no copy); `0` to `9`
+/// are the shared one-character strs. Language-level digit limits are the caller's.
+pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
+    let magnitude = value.unsigned_abs();
+    if value >= 0 && magnitude < 10 {
+        let unit = u32::from(b'0' + magnitude as u8);
+        return from_known(rt, &[unit], unit);
+    }
+    let digits = magnitude.checked_ilog10().map_or(1, |log| log as usize + 1);
+    let length = digits + usize::from(value < 0);
+    let text = unfilled_allocation(rt, length, 127)?;
+    // SAFETY: the fresh, unpublished width-1 payload holds `length` units.
+    let units = unsafe { slice::from_raw_parts_mut(text.payload().cast_mut(), length) };
+    let pairs = &crate::int::DIGIT_PAIRS;
+    let mut at = length;
+    let mut rest = magnitude;
+    while rest >= 100 {
+        let pair = (rest % 100) as usize * 2;
+        rest /= 100;
+        at -= 2;
+        units[at..at + 2].copy_from_slice(&pairs[pair..pair + 2]);
+    }
+    if rest >= 10 {
+        let pair = rest as usize * 2;
+        units[at - 2..at].copy_from_slice(&pairs[pair..pair + 2]);
+    } else {
+        units[at - 1] = b'0' + rest as u8;
+    }
+    if value < 0 {
+        units[0] = b'-';
+    }
+    Ok(text.value(rt))
+}
+
 /// Pad Latin-1 text with a possibly truncated repetition of a nonempty pattern.
 pub fn padded_latin1(rt: &mut Rt, bytes: &[u8], pattern: &[u8], missing: usize, at_start: bool) -> PyResult<Value> {
     assert!(!pattern.is_empty());

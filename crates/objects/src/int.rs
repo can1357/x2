@@ -788,6 +788,9 @@ fn small_repr(rt: &mut Rt, value: i128) -> PyResult<Value> {
 /// Render a signed integer directly into a canonical Latin-1 string. Language-level
 /// output digit limits, when present, must already have been enforced by the caller.
 pub fn decimal_string(rt: &mut Rt, value: i128) -> PyResult<Value> {
+    if let Ok(small) = i64::try_from(value) {
+        return string::from_i64(rt, small);
+    }
     let mut buffer = [0_u8; 40];
     string::from_latin1(rt, decimal_ascii_wide(value, &mut buffer))
 }
@@ -851,7 +854,7 @@ fn decimal_ascii_wide(value: i128, buffer: &mut [u8; 40]) -> &[u8] {
 }
 
 /// `"00"`, `"01"`, …, `"99"`: the two decimal digits of every value below 100.
-const DIGIT_PAIRS: [u8; 200] = {
+pub(crate) const DIGIT_PAIRS: [u8; 200] = {
     let mut table = [0_u8; 200];
     let mut value = 0;
     while value < 100 {

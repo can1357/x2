@@ -225,7 +225,7 @@ pub(super) fn integer_to_string(rt: &mut Rt, n: i64) -> PyResult<Value> {
     if n == 0 {
         return name(rt, "0");
     }
-    int::decimal_string(rt, i128::from(n))
+    string::from_i64(rt, n)
 }
 
 /// `ToString`, as a string value.

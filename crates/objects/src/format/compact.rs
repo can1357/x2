@@ -15,6 +15,7 @@ use crate::error::{ErrArg, Exc, PyResult};
 use crate::layout::{Gc, copy_bytes};
 use crate::runtime::Rt;
 use crate::string::{self, Str};
+use crate::int::DIGIT_PAIRS;
 use crate::{int, repr};
 
 /// Bits 0–1: the conversion applied first (0 none, 1 `!s`, 2 `!r`, 3 `!a`).
@@ -67,18 +68,6 @@ const PLAIN_INT: u64 = (CLASS_INT << CLASS_SHIFT) | (1 << KIND_SHIFT) | (32 << F
 const INLINE_TEXT: usize = 96;
 /// The largest digit buffer [`float`] keeps for the next call.
 const KEPT_FLOAT_TEXT: usize = 1 << 12;
-
-/// `"00"` to `"99"`, for two decimal digits per division.
-const DIGIT_PAIRS: [u8; 200] = {
-    let mut table = [0_u8; 200];
-    let mut pair = 0;
-    while pair < 100 {
-        table[2 * pair] = b'0' + (pair / 10) as u8;
-        table[2 * pair + 1] = b'0' + (pair % 10) as u8;
-        pair += 1;
-    }
-    table
-};
 
 thread_local! {
     /// The digit text [`float`] reuses between calls.
@@ -249,31 +238,11 @@ pub fn format_compact(rt: &mut Rt, value: Value, word: u64) -> PyResult<Value> {
 /// The decimal text of the immediate int `value`, written straight into its new string.
 pub(super) fn decimal(rt: &mut Rt, value: Value) -> PyResult<Value> {
     let number = value.as_int();
-    let mut buffer = [0_u8; 20];
-    let length = magnitude_ascii(number.unsigned_abs(), &mut buffer).len();
     let limit = rt.shared.get_mut().int_max_str_digits;
-    if limit != 0 && length > limit {
+    if limit != 0 && number.unsigned_abs().checked_ilog10().map_or(1, |log| log as usize + 1) > limit {
         return int::repr(rt, value);
     }
-    let mut start = buffer.len() - length;
-    if number < 0 {
-        start -= 1;
-        buffer[start] = b'-';
-    }
-    ascii_string(rt, &buffer[start..])
-}
-
-/// An exact str of the ASCII `units` (at least one): the shared string for one character.
-#[inline]
-fn ascii_string(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
-    if let [unit] = units
-        && let Some(shared) = shared_char(rt, u32::from(*unit))
-    {
-        return Ok(shared);
-    }
-    let text = string::unfilled_allocation(rt, units.len(), 127)?;
-    string::write_latin1(text, 0, units);
-    Ok(text.value(rt))
+    string::from_i64(rt, number)
 }
 
 /// The shared one-character string of `cp`, when it exists.
