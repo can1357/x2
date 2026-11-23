@@ -84,6 +84,20 @@ pub(crate) struct Job {
     pub(crate) v: [Value; 4],
 }
 
+/// A job and the async context of its subscriber (not necessarily its producer).
+#[derive(Clone, Copy)]
+struct ScheduledJob {
+    job: Job,
+    frame: Value,
+}
+
+impl ScheduledJob {
+    fn trace(self, tracer: &mut gc::Tracer) {
+        tracer.values(&self.job.v);
+        tracer.value(self.frame);
+    }
+}
+
 /// The kinds of [`Job`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum JobKind {
@@ -157,7 +171,11 @@ const S_IMPORT_EVALUATION: usize = 10;
 /// parent): what a TS-hosted program does with an error nothing handled instead of printing
 /// it; the program still stops with exit code 1.
 const S_FATAL: usize = 11;
-const SLOTS: usize = 12;
+/// The current `node:async_hooks` frame, `undefined` outside a context.
+const S_ASYNC_FRAME: usize = 12;
+/// Builds a callback for a TickObject observed by `createHook({init})`.
+const S_TICK_INIT: usize = 13;
+const SLOTS: usize = 14;
 
 /// The per-thread host.
 pub(crate) struct JsHost {
@@ -199,16 +217,16 @@ pub(crate) struct JsHost {
     next_seq: Cell<u64>,
     /// When the wake-up of `S_WAKE_LOOP` fires.
     wake_deadline: Cell<Option<Instant>>,
-    ticks: RefCell<VecDeque<Job>>,
-    microtasks: RefCell<VecDeque<Job>>,
-    immediates: RefCell<VecDeque<Job>>,
+    ticks: RefCell<VecDeque<ScheduledJob>>,
+    microtasks: RefCell<VecDeque<ScheduledJob>>,
+    immediates: RefCell<VecDeque<ScheduledJob>>,
     timers: RefCell<BinaryHeap<TimerEntry>>,
     /// Active timeouts by id (numeric `clearTimeout`).
     ids: RefCell<HashMap<i64, Value>>,
     /// Promises rejected without a handler, reported at the end of the checkpoint.
     unhandled: RefCell<VecDeque<Value>>,
     /// Settlements posted by other threads.
-    inbox: RefCell<Vec<Job>>,
+    inbox: RefCell<Vec<ScheduledJob>>,
     /// The promises Python awaitables were adopted into (`asyncfn::to_promise`), by the
     /// awaitable's id: `(weak reference to it, promise)`.
     adopted: RefCell<HashMap<u128, (Value, Value)>>,
@@ -223,6 +241,8 @@ pub(crate) struct JsHost {
 
 impl JsHost {
     fn new() -> Self {
+        let slots = [const { Cell::new(Value::NONE) }; SLOTS];
+        slots[S_ASYNC_FRAME].set(Value::UNDEFINED);
         Self {
             ts_hosted: Cell::new(false),
             draining: Cell::new(false),
@@ -259,7 +279,7 @@ impl JsHost {
             adopted: RefCell::new(HashMap::new()),
             evaluations: RefCell::new(HashMap::new()),
             import_frame: Cell::new(0),
-            slots: [const { Cell::new(Value::NONE) }; SLOTS],
+            slots,
         }
     }
 
@@ -299,7 +319,7 @@ unsafe impl NativeObject for JsHost {
         }
         for queue in [&self.ticks, &self.microtasks, &self.immediates] {
             for job in queue.borrow().iter() {
-                tracer.values(&job.v);
+                job.trace(tracer);
             }
         }
         for entry in self.timers.borrow().iter() {
@@ -312,7 +332,7 @@ unsafe impl NativeObject for JsHost {
             tracer.value(*p);
         }
         for job in self.inbox.borrow().iter() {
-            tracer.values(&job.v);
+            job.trace(tracer);
         }
         for (reference, p) in self.adopted.borrow().values() {
             tracer.value(*reference);
@@ -349,6 +369,38 @@ fn set_slot(rt: &Rt, hv: Value, index: usize, value: Value) {
 fn existing(vm: &VmThread) -> Option<Value> {
     let value = vm.state(&JS_HOST_KEY);
     native::get::<JsHost>(&value).is_some().then_some(value)
+}
+
+/// Capturing a context before the first job or `enterWith` does not create a host.
+pub(super) fn async_frame(vm: &VmThread) -> Value {
+    existing(vm).map_or(Value::UNDEFINED, |hv| host_ref(&hv).slot(S_ASYNC_FRAME))
+}
+
+fn set_frame(rt: &Rt, hv: Value, frame: Value) {
+    let slot = &host_ref(&hv).slots[S_ASYNC_FRAME];
+    if slot.replace(frame) != frame && frame.is_heap() {
+        barrier(rt, hv);
+    }
+}
+
+/// A callback may install a different context even if it started in the current one.
+/// Keep a displaced managed frame alive until the callback (including error handling) exits.
+fn in_frame<R>(vm: &mut VmThread, hv: Value, frame: Value, f: impl FnOnce(&mut VmThread) -> R) -> R {
+    let prior = host_ref(&hv).slot(S_ASYNC_FRAME);
+    let run = |vm: &mut VmThread| {
+        set_frame(&vm.rt, hv, frame);
+        let result = f(vm);
+        set_frame(&vm.rt, hv, prior);
+        result
+    };
+    if prior.is_heap() {
+        abi::rooted(vm, 1, |vm, roots| {
+            roots.set(0, prior);
+            run(vm)
+        })
+    } else {
+        run(vm)
+    }
 }
 
 /// Whether a known scheduler-owned continuation can skip a primitive await job.
@@ -600,10 +652,12 @@ fn run_io(_: &mut VmThread, _: Value) -> PyResult<()> {
 ///
 /// # Errors
 /// Uncatchable exceptions.
-pub(super) fn run_io_callback(vm: &mut VmThread, callback: Value, argument: Value) -> PyResult<()> {
-    if call_this(&mut vm.rt, callback, Value::UNDEFINED, &[argument]).is_err() {
-        uncaught_pending(vm)?;
-    }
+pub(super) fn run_io_callback(vm: &mut VmThread, hv: Value, frame: Value, callback: Value, argument: Value) -> PyResult<()> {
+    in_frame(vm, hv, frame, |vm| {
+        call_this(&mut vm.rt, callback, Value::UNDEFINED, &[argument])
+            .map(drop)
+            .or_else(|_| uncaught_pending(vm))
+    })?;
     checkpoint(vm)
 }
 
@@ -677,7 +731,18 @@ fn request_exit(hv: Value, code: i32) {
 /// Allocation failures and uncatchable exceptions of scheduling a drain.
 pub(crate) fn enqueue(vm: &mut VmThread, job: Job) -> PyResult<()> {
     let hv = host_value(vm)?;
-    host_ref(&hv).microtasks.borrow_mut().push_back(job);
+    let frame = host_ref(&hv).slot(S_ASYNC_FRAME);
+    enqueue_in_frame(vm, hv, job, frame)
+}
+
+/// Schedules a promise reaction in the context captured at registration.
+pub(super) fn enqueue_reaction(vm: &mut VmThread, job: Job, frame: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    enqueue_in_frame(vm, hv, job, frame)
+}
+
+fn enqueue_in_frame(vm: &mut VmThread, hv: Value, job: Job, frame: Value) -> PyResult<()> {
+    host_ref(&hv).microtasks.borrow_mut().push_back(ScheduledJob { job, frame });
     barrier(&vm.rt, hv);
     request_drain(vm, hv)
 }
@@ -709,7 +774,8 @@ pub(crate) fn enqueue_immediate_resume(vm: &mut VmThread, driver: Value) -> PyRe
     let hv = host_value(vm)?;
     let h = host_ref(&hv);
     let u = Value::UNDEFINED;
-    h.immediates.borrow_mut().push_back(Job { kind: JobKind::Resume, v: [driver, u, u, u] });
+    let job = Job { kind: JobKind::Resume, v: [driver, u, u, u] };
+    h.immediates.borrow_mut().push_back(ScheduledJob { job, frame: h.slot(S_ASYNC_FRAME) });
     h.resumes.set(h.resumes.get() + 1);
     barrier(&vm.rt, hv);
     arm_if_running(vm, hv)
@@ -719,10 +785,9 @@ pub(crate) fn enqueue_immediate_resume(vm: &mut VmThread, driver: Value) -> PyRe
 fn enqueue_tick(vm: &mut VmThread, function: Value, args: Value) -> PyResult<()> {
     let hv = host_value(vm)?;
     let u = Value::UNDEFINED;
-    host_ref(&hv)
-        .ticks
-        .borrow_mut()
-        .push_back(Job { kind: JobKind::Callback, v: [function, args, u, u] });
+    let h = host_ref(&hv);
+    let job = Job { kind: JobKind::Callback, v: [function, args, u, u] };
+    h.ticks.borrow_mut().push_back(ScheduledJob { job, frame: h.slot(S_ASYNC_FRAME) });
     barrier(&vm.rt, hv);
     request_drain(vm, hv)
 }
@@ -750,7 +815,8 @@ pub(crate) fn post_to_owner(vm: &mut VmThread, owner: Value, p: Value, fulfil: b
     }
     let h = host_ref(&owner);
     let u = Value::UNDEFINED;
-    h.inbox.borrow_mut().push(Job { kind: JobKind::Settle(fulfil), v: [p, value, u, u] });
+    let job = Job { kind: JobKind::Settle(fulfil), v: [p, value, u, u] };
+    h.inbox.borrow_mut().push(ScheduledJob { job, frame: Value::UNDEFINED });
     barrier(&vm.rt, owner);
     vm.unpark_all(park_key());
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -991,7 +1057,9 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 }
                 let job = h.ticks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
-                run_job(vm, job, false)?;
+                in_frame(vm, hv, job.frame, |vm| {
+                    run_job(vm, job.job, false).or_else(|_| uncaught_pending(vm))
+                })?;
             }
             if h.microtasks.borrow().is_empty() {
                 break;
@@ -1002,7 +1070,8 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 }
                 let job = h.microtasks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
-                run_job(vm, job, true)?;
+                in_frame(vm, hv, job.frame, |vm| run_job(vm, job.job, true))
+                    .or_else(|_| uncaught_pending(vm))?;
             }
         }
         report_unhandled(vm, hv)?;
@@ -1012,7 +1081,7 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     }
 }
 
-/// Runs one job; a catchable error that escapes it is an uncaught error.
+/// Runs one job; the caller reports an escaping catchable error as uncaught.
 ///
 /// A `microtask` of the microtask phase that resumes a JS-driven frame starts the persistent
 /// job driver (`asyncfn::run_job_driver`, ADR 0196), which runs the following microtasks of
@@ -1023,7 +1092,7 @@ fn run_job(vm: &mut VmThread, job: Job, microtask: bool) -> PyResult<()> {
     } else {
         None
     };
-    let outcome = if let Some(resumption) = resumption {
+    if let Some(resumption) = resumption {
         asyncfn::run_job_driver(vm, resumption)
     } else {
         match job.kind {
@@ -1035,10 +1104,6 @@ fn run_job(vm: &mut VmThread, job: Job, microtask: bool) -> PyResult<()> {
             JobKind::Callback => call_with_args(vm, job.v[0], Value::UNDEFINED, job.v[1]),
             JobKind::Immediate => Ok(()),
         }
-    };
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(_) => uncaught_pending(vm),
     }
 }
 
@@ -1054,13 +1119,14 @@ pub(crate) fn pop_job_resumption(vm: &mut VmThread, room: usize) -> Option<async
         return None;
     }
     let job = *h.microtasks.borrow().front()?;
-    let resumption = asyncfn::job_resumption(&vm.rt, &job)?;
+    let resumption = asyncfn::job_resumption(&vm.rt, &job.job)?;
     if resumption.object.nslots() + FRAME_HEADER_SLOTS > room
         || vm.rt.th.depth >= vm.rt.th.recursion_limit()
     {
         return None;
     }
     h.microtasks.borrow_mut().pop_front();
+    set_frame(&vm.rt, hv, job.frame);
     Some(resumption)
 }
 
@@ -1239,8 +1305,9 @@ const H_DELAY: u32 = 3;
 const H_FLAGS: u32 = 4;
 const H_SEQ: u32 = 5;
 const H_HOST: u32 = 6;
-const H_DICT: u16 = 7;
-const HANDLE_FIELDS: u16 = 8;
+const H_FRAME: u32 = 7;
+const H_DICT: u16 = 8;
+const HANDLE_FIELDS: u16 = 9;
 
 /// Handle flags.
 const REPEAT: i64 = 1;
@@ -1379,6 +1446,9 @@ fn new_handle(vm: &mut VmThread, key: &'static TypeKey, callback: Value, args: &
     instance::set_field(rt, handle, H_DELAY, Value::from_f64(delay));
     instance::set_field(rt, handle, H_SEQ, small(0));
     instance::set_field(rt, handle, H_HOST, hv);
+    if f & IMMEDIATE == 0 {
+        instance::set_field(rt, handle, H_FRAME, h.slot(S_ASYNC_FRAME));
+    }
     set_flags(rt, handle, f | REFED);
     Ok((hv, handle))
 }
@@ -1396,10 +1466,9 @@ fn new_immediate(vm: &mut VmThread, callback: Value, args: &[Value]) -> PyResult
     let (hv, handle) = new_handle(vm, &JS_IMMEDIATE_TYPE, callback, args, 0.0, IMMEDIATE)?;
     activate(&vm.rt, hv, handle);
     let u = Value::UNDEFINED;
-    host_ref(&hv)
-        .immediates
-        .borrow_mut()
-        .push_back(Job { kind: JobKind::Immediate, v: [handle, u, u, u] });
+    let h = host_ref(&hv);
+    let job = Job { kind: JobKind::Immediate, v: [handle, u, u, u] };
+    h.immediates.borrow_mut().push_back(ScheduledJob { job, frame: h.slot(S_ASYNC_FRAME) });
     barrier(&vm.rt, hv);
     arm_if_running(vm, hv)?;
     Ok(handle)
@@ -1451,9 +1520,10 @@ fn fire_timer(vm: &mut VmThread, hv: Value, handle: Value) -> PyResult<()> {
     }
     let callback = instance::field(&vm.rt, handle, H_CALLBACK);
     let args = instance::field(&vm.rt, handle, H_ARGS);
-    if call_with_args(vm, callback, handle, args).is_err() {
-        uncaught_pending(vm)?;
-    }
+    let frame = instance::field(&vm.rt, handle, H_FRAME);
+    in_frame(vm, hv, frame, |vm| {
+        call_with_args(vm, callback, handle, args).or_else(|_| uncaught_pending(vm))
+    })?;
     if f & REPEAT != 0
         && flags(&vm.rt, handle) & ACTIVE != 0
         && instance::field(&vm.rt, handle, H_SEQ) == seq
@@ -1474,26 +1544,27 @@ fn run_immediates(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         }
         let job = h.immediates.borrow_mut().pop_front();
         let Some(job) = job else { break };
-        let outcome = match job.kind {
-            JobKind::Resume => {
-                h.resumes.set(h.resumes.get().saturating_sub(1));
-                asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE))
-            }
-            JobKind::Immediate => {
-                let handle = job.v[0];
-                if flags(&vm.rt, handle) & ACTIVE == 0 {
-                    continue;
-                }
-                deactivate(&vm.rt, hv, handle);
-                let callback = instance::field(&vm.rt, handle, H_CALLBACK);
-                let args = instance::field(&vm.rt, handle, H_ARGS);
-                call_with_args(vm, callback, handle, args)
-            }
-            _ => Ok(()),
-        };
-        if outcome.is_err() {
-            uncaught_pending(vm)?;
+        let ScheduledJob { job, frame } = job;
+        if job.kind == JobKind::Immediate && flags(&vm.rt, job.v[0]) & ACTIVE == 0 {
+            continue;
         }
+        in_frame(vm, hv, frame, |vm| {
+            match job.kind {
+                JobKind::Resume => {
+                    h.resumes.set(h.resumes.get().saturating_sub(1));
+                    asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE))
+                }
+                JobKind::Immediate => {
+                    let handle = job.v[0];
+                    deactivate(&vm.rt, hv, handle);
+                    let callback = instance::field(&vm.rt, handle, H_CALLBACK);
+                    let args = instance::field(&vm.rt, handle, H_ARGS);
+                    call_with_args(vm, callback, handle, args)
+                }
+                _ => unreachable!("only immediates and resumptions enter this queue"),
+            }
+            .or_else(|_| uncaught_pending(vm))
+        })?;
         checkpoint(vm)?;
     }
     Ok(())
@@ -2008,6 +2079,9 @@ pub(super) fn promisified_timer(def: &MethodDef) -> Option<&'static str> {
 static LOOP_FUNCTIONS: &[MethodDef] = &[
     QUEUE_MICROTASK,
     function("nextTick", next_tick),
+    function("getAsyncFrame", get_async_frame),
+    function("setAsyncFrame", set_async_frame),
+    function("setTickInitHook", set_tick_init_hook),
     function("callSoon", set_immediate),
     function("callLater", call_later),
     function("now", now),
@@ -2207,9 +2281,32 @@ fn queue_microtask_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 fn next_tick(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let callback = arg(args, 0);
     check_callback(rt, callback)?;
-    let rest = tuple::from_slice(rt, args.get(1..).unwrap_or(&[]))?;
-    enqueue_tick(vm_of(rt), callback, rest)?;
+    let vm = vm_of(rt);
+    let hv = host_value(vm)?;
+    let init = host_ref(&hv).slot(S_TICK_INIT);
+    if init.is_none() {
+        let rest = tuple::from_slice(&mut vm.rt, &args[1..])?;
+        enqueue_tick(vm, callback, rest)?;
+    } else {
+        let observed = call_this(&mut vm.rt, init, Value::UNDEFINED, args)?;
+        enqueue_tick(vm, observed, Value::UNDEFINED)?;
+    }
     Ok(Value::UNDEFINED)
+}
+
+fn get_async_frame(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    Ok(async_frame(vm_of(rt)))
+}
+
+fn set_async_frame(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let hv = host_value(vm)?;
+    set_frame(&vm.rt, hv, arg(args, 0));
+    Ok(Value::UNDEFINED)
+}
+
+fn set_tick_init_hook(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    set_hook(rt, args, S_TICK_INIT)
 }
 
 /// `now()`: monotonic milliseconds since the runtime started.

@@ -36,13 +36,17 @@
 //! `jsxFactory`, `jsxFragmentFactory` and `jsxImportSource` are each inherited along
 //! `extends` unless a config sets them (`merge_jsx`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use abi::Value;
+use abi::{Value, rooted};
+use objects::dict::{self, Dict};
+use objects::list;
+use objects::Gc;
 use objects::{NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
 
 use crate::state::VmThread;
@@ -929,12 +933,14 @@ impl Diag {
 // JSONC, as Bun's tsconfig parser reads it
 // ---------------------------------------------------------------------------------------------
 
-/// A parsed JSONC value; only what config resolution reads is kept.
+/// A JSONC value with source locations for config diagnostics.
 enum Json {
     Object(Vec<Property>),
     Array(Vec<Item>),
     Str(String),
-    Other,
+    Number { start: usize, end: usize, negative: bool },
+    Bool(bool),
+    Null,
 }
 
 struct Property {
@@ -974,7 +980,7 @@ struct Failure {
 fn parse_jsonc(text: &str, warn_duplicates: bool, diags: &mut Vec<Diag>) -> Option<Json> {
     let index_error = scan_index_error(text.as_bytes());
     let limit = index_error.map_or(text.len(), |(pos, _)| pos);
-    let mut parser = Parser { src: text.as_bytes(), text, pos: 0, limit, warn_duplicates, diags };
+    let mut parser = Parser { src: text.as_bytes(), text, pos: 0, depth: 0, limit, warn_duplicates, diags };
     let parsed = parser.value().map(|(_, value)| value);
     match (parsed, index_error) {
         (Err(failure), Some((pos, _))) if failure.offset + failure.len.max(1) <= pos => {
@@ -994,6 +1000,56 @@ fn parse_jsonc(text: &str, warn_duplicates: bool, diags: &mut Vec<Diag>) -> Opti
             None
         }
         (Ok(value), None) => Some(value),
+    }
+}
+
+/// Materializes a Bun JSONC document with the same grammar used for tsconfig files.
+pub(super) fn decode_jsonc(rt: &mut Rt, text: &str) -> PyResult<Value> {
+    let mut diagnostics = Vec::new();
+    let value = parse_jsonc(text, false, &mut diagnostics).ok_or_else(|| {
+        let message = diagnostics.last().map_or("Unexpected end of input", |diag| diag.message.as_str());
+        let message = if message == "Unexpected end of file" { "Unexpected end of input" } else { message };
+        super::syntax_error(rt, format_args!("JSONC Parse error: {message}"))
+    })?;
+    materialize(rt, text, &value)
+}
+
+fn materialize(rt: &mut Rt, text: &str, value: &Json) -> PyResult<Value> {
+    match value {
+        Json::Null => Ok(Value::NONE),
+        Json::Bool(b) => Ok(Value::from_bool(*b)),
+        Json::Str(s) => super::new_str(rt, s),
+        Json::Number { start, end, negative } => {
+            let token = &text[*start..*end];
+            let token = if token.contains('_') { Cow::Owned(token.replace('_', "")) } else { Cow::Borrowed(token) };
+            let n = if token.len() > 1 && token.starts_with('0') && token.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                token.bytes().fold(0.0, |n, b| n * 8.0 + f64::from(b - b'0'))
+            } else {
+                super::ops_helpers::string_to_number(&token)
+            };
+            Ok(super::number_value(if *negative { -n } else { n }))
+        }
+        Json::Array(items) => rooted(rt, 1, |rt, roots| {
+            let out = list::with_capacity(rt, items.len())?;
+            roots.set(0, out.value(rt));
+            for item in items {
+                let v = materialize(rt, text, &item.value)?;
+                list::append(rt, out, v)?;
+            }
+            Ok(roots[0])
+        }),
+        Json::Object(props) => rooted(rt, 2, |rt, roots| {
+            let out = dict::new(rt)?;
+            roots.set(0, out);
+            let target = Gc::<Dict>::exact(out).expect("fresh dict");
+            for prop in props {
+                let key = super::new_str(rt, &prop.key)?;
+                roots.set(1, key);
+                let v = materialize(rt, text, &prop.value)?;
+                super::properties::define_data(rt, target, key, v)?;
+            }
+            Ok(out)
+        }),
     }
 }
 
@@ -1077,6 +1133,7 @@ struct Parser<'a, 'd> {
     src: &'a [u8],
     text: &'a str,
     pos: usize,
+    depth: usize,
     /// Where the index error (if any) cut the text: the parse sees the end of the file there.
     limit: usize,
     warn_duplicates: bool,
@@ -1180,28 +1237,36 @@ impl Parser<'_, '_> {
             return Err(self.unexpected(p));
         }
         let value = match self.src[p] {
-            b'{' => self.object()?,
-            b'[' => self.array()?,
+            b'{' | b'[' => {
+                if self.depth >= 256 {
+                    return Err(Failure { offset: p, len: 1, message: "JSON nesting too deep".into() });
+                }
+                self.depth += 1;
+                let value = if self.src[p] == b'{' { self.object()? } else { self.array()? };
+                self.depth -= 1;
+                value
+            }
             b'"' | b'\'' => Json::Str(self.string()?),
             b'-' => {
-                if self.token_end(p) == p + 1 {
+                let start = if self.token_end(p) == p + 1 {
                     self.pos = p + 1;
                     self.skip_space();
                     let q = self.pos;
                     if self.at_end() || !(self.src[q].is_ascii_digit() || self.src[q] == b'.') {
                         return Err(self.expected(q, "number"));
                     }
-                    self.number(q)?;
+                    q
                 } else if self.src[p + 1].is_ascii_digit() || self.src[p + 1] == b'.' {
-                    self.number(p + 1)?;
+                    p + 1
                 } else {
                     return Err(self.expected(p, "number"));
-                }
-                Json::Other
+                };
+                self.number(start)?;
+                Json::Number { start, end: self.pos, negative: true }
             }
             b'0'..=b'9' | b'.' => {
                 self.number(p)?;
-                Json::Other
+                Json::Number { start: p, end: self.pos, negative: false }
             }
             c => {
                 if let Some(message) = punctuator_message(c) {
@@ -1214,7 +1279,11 @@ impl Parser<'_, '_> {
                 let end = self.token_end(p);
                 if !is_structural(c) && matches!(&self.text[p..end], "true" | "false" | "null") {
                     self.pos = end;
-                    Json::Other
+                    match &self.text[p..end] {
+                        "true" => Json::Bool(true),
+                        "false" => Json::Bool(false),
+                        _ => Json::Null,
+                    }
                 } else {
                     return Err(self.unexpected(p));
                 }

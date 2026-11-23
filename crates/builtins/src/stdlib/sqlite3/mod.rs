@@ -578,7 +578,10 @@ fn adapt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     microprotocols::adapt(rt, args[0], protocol, alternative)
 }
 
-static FUNCTIONS: [MethodDef; 6] = [
+static FUNCTIONS: [MethodDef; 9] = [
+    MethodDef::method("_bun_prepare", NativeFn::Positional { min: 2, max: 2, f: statement::bun_prepare }),
+    MethodDef::method("_bun_execute", NativeFn::Positional { min: 3, max: 3, f: cursor::bun_execute }),
+    MethodDef::method("_bun_finalize", NativeFn::OneArg(statement::bun_finalize)),
     MethodDef::method(
         "adapt",
         NativeFn::Positional {

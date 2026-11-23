@@ -1421,6 +1421,63 @@ fn js_semantics_not_python_semantics() {
 }
 
 #[test]
+fn js_regexp_unicode_scripts_and_escape() {
+    let s = Scratch::new("regexp_scripts_escape");
+    let source = r##"
+const eastAsian = [
+    [/^\p{Script=Han}$/u, "汉", "𠀀"],
+    [/^\p{Script=Hiragana}$/u, "あ", "ゐ"],
+    [/^\p{Script=Katakana}$/u, "ア", "ｱ"],
+    [/^\p{Script=Hangul}$/u, "한", "ᄀ"],
+];
+for (const [re, first, second] of eastAsian) {
+    check(re.test(first) && re.test(second) && !re.test("z"), re.source);
+    for (const [other, char] of eastAsian) check(re.test(char) === (other === re), char);
+}
+check(!/\p{sc=Kana}/u.test("ー") && /\p{sc=Zyyy}/u.test("ー"), "primary script");
+check(/[\p{Script_Extensions=Hira}&&\p{scx=Katakana}]/v.test("ー"), "shared script extensions");
+check(/\P{scx=Hira}/u.test("A") && !/\P{scx=Hira}/u.test("ー"), "negation");
+check(/\p{sc=Qaac}/u.test("Ϣ") && /\p{sc=Qaai}/u.test("\u0300"), "historical aliases");
+for (const invalid of ["sc=han", "SC=Han", "Han", "sc=Jpan", "sc=OldItalic", "sc=Not_A_Script"]) {
+    let error;
+    try { new RegExp("\\p{" + invalid + "}", "u"); } catch (e) { error = e; }
+    check(error instanceof SyntaxError, invalid);
+}
+check(/\p{Emoji}/u.test("1") && !/\p{Emoji}/u.test("a"), "Emoji");
+check(/[\p{Emoji_Modifier}&&\p{EMod}]/v.test("🏿") && !/\p{EMod}/u.test("👋"), "Emoji_Modifier");
+check(/[\p{Extended_Pictographic}&&\p{ExtPict}]/v.test("🚀") && !/\p{ExtPict}/u.test("1"), "Extended_Pictographic");
+check(/[\p{Regional_Indicator}&&\p{RI}]/v.test("🇺") && !/\p{RI}/u.test("U"), "Regional_Indicator");
+const family = "\u{1f469}\u200d\u{1f469}\u200d\u{1f466}";
+check(/^\p{RGI_Emoji}/v.exec(family + "!")[0] === family, "longest RGI sequence before a single emoji");
+check(/^[\p{RGI_Emoji_Flag_Sequence}]$/v.test("🇬🇷") && !/^\p{RGI_Emoji}$/v.test("x"), "string-valued property");
+
+const escape = RegExp.escape;
+check(escape.length === 1 && escape.name === "escape", "native function metadata");
+for (const [text, expected] of [
+    ["", ""], ["a9", "\\x619"], ["Az", "\\x41z"], ["0a", "\\x30a"], ["_a", "_a"],
+    ["^$\\.*+?()[]{}|/", "\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\/"],
+    [",- =<>#&!%:;@~'`\"", "\\x2c\\x2d\\x20\\x3d\\x3c\\x3e\\x23\\x26\\x21\\x25\\x3a\\x3b\\x40\\x7e\\x27\\x60\\x22"],
+    ["\t\n\v\f\r\u00a0\u1680\u2002\u2028\u2029\u3000\ufeff", "\\t\\n\\v\\f\\r\\xa0\\u1680\\u2002\\u2028\\u2029\\u3000\\ufeff"],
+    ["\0\b\u0085", "\0\b\u0085"], ["🍕é", "🍕é"],
+    ["\ud800x\udfff", "\\ud800x\\udfff"], ["\ud83c" + "\udf55", "🍕"],
+]) {
+    const pattern = escape(text);
+    check(pattern === expected, "escaped text: " + expected);
+    check(new RegExp("^(?:" + pattern + ")$", "u").test(text), "roundtrip: " + expected);
+}
+for (const invalid of [undefined, null, 12, new String("x"), {toString() { throw new Error("coerced"); }}]) {
+    let error;
+    try { escape(invalid); } catch (e) { error = e; }
+    check(error instanceof TypeError, "primitive strings only");
+}
+console.log("regexp ok");
+"##;
+    let script = s.write("regexp.js", format!("{CHECK}{source}"));
+    let (out, _) = run_ok(&[], &script);
+    assert_eq!(out, "regexp ok\n");
+}
+
+#[test]
 fn js_regexp_streams() {
     let s = Scratch::new("regexp_stream");
     let script = s.write("stream.ts", r#"

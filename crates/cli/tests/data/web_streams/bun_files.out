@@ -1,0 +1,15 @@
+missing true application/json;charset=utf-8 true false ENOENT:open
+exists false 0 ENOENT:open
+nested write 7
+json 3 7 true true
+stat true 7 false EISDIR:read
+slice 5 true application/json;charset=utf-8 "n":3 n
+lazy bound 7 3} 3}
+replace 2 AB AB
+copy 2 AB
+borrowed undefined application/octet-stream 10 34 56789
+fd write 1 0123456789x
+bad fd EBADF:fstat
+sink 1 1 1 1 XY23456789x
+stdio true true application/octet-stream undefined false
+reopen false ENOENT:open

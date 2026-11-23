@@ -158,8 +158,12 @@ impl ClassContents {
 
     fn union(&mut self, other: Self) {
         self.set = self.set.union(&other.set);
-        for string in other.strings {
-            self.add_string(string);
+        if self.strings.is_empty() {
+            self.strings = other.strings;
+        } else {
+            for string in other.strings {
+                self.add_string(string);
+            }
         }
     }
 
@@ -540,8 +544,8 @@ impl Parser<'_> {
 
     fn atom_escape(&mut self) -> Result<Node> {
         let c = self.next()?;
-        if let Some(set) = self.class_escape_set(c)? {
-            return Ok(Node::Class { set, invert: false });
+        if let Some(contents) = self.class_escape_set(c)? {
+            return Ok(self.class_node(contents));
         }
         if c == ch(b'k') && (self.unicode || self.named) {
             if !self.eat(b'<') {
@@ -582,24 +586,34 @@ impl Parser<'_> {
 
     /// `\d \D \s \S \w \W \p{…} \P{…}` (after the backslash): the class, case-folded and
     /// then complemented in `v` mode ignoring case.
-    fn class_escape_set(&mut self, c: u32) -> Result<Option<CharSet>> {
-        let fold = self.sets && self.mode.ignore_case;
-        let (set, negated) = match char::from_u32(c) {
-            Some('d') => (charset::digits(), false),
-            Some('D') => (charset::digits(), true),
-            Some('s') => (charset::space(), false),
-            Some('S') => (charset::space(), true),
-            Some('w') => (charset::word(self.unicode && self.mode.ignore_case), false),
-            Some('W') => (charset::word(self.unicode && self.mode.ignore_case), true),
-            Some(p @ ('p' | 'P')) if self.unicode => (self.property()?, p == 'P'),
+    fn class_escape_set(&mut self, c: u32) -> Result<Option<ClassContents>> {
+        let mut set = match char::from_u32(c) {
+            Some('d' | 'D') => charset::digits(),
+            Some('s' | 'S') => charset::space(),
+            Some('w' | 'W') => charset::word(self.unicode && self.mode.ignore_case),
+            Some('p' | 'P') if self.unicode => {
+                let (name, value) = self.property_name()?;
+                if self.sets && c == ch(b'p') && value.is_none()
+                    && let Some((set, strings)) = charset::string_property(&name)
+                {
+                    // Emoji property strings contain no cased characters.
+                    return Ok(Some(ClassContents { set, strings }));
+                }
+                charset::property(&name, value.as_deref()).ok_or("Invalid property name")?
+            }
             _ => return Ok(None),
         };
-        let set = if fold { set.fold() } else { set };
-        Ok(Some(if negated { set.complement() } else { set }))
+        if self.sets && self.mode.ignore_case {
+            set = set.fold();
+        }
+        if matches!(char::from_u32(c), Some('D' | 'S' | 'W' | 'P')) {
+            set = set.complement();
+        }
+        Ok(Some(ClassContents { set, strings: Vec::new() }))
     }
 
     /// `{Name}` or `{Name=Value}` after `\p`.
-    fn property(&mut self) -> Result<CharSet> {
+    fn property_name(&mut self) -> Result<(String, Option<String>)> {
         if !self.eat(b'{') {
             return Err("Invalid property name");
         }
@@ -620,7 +634,7 @@ impl Parser<'_> {
                 (None, c) => name.push(c),
             }
         }
-        charset::property(&name, value.as_deref()).ok_or("Invalid property name")
+        Ok((name, value))
     }
 
     /// Annex B `LegacyOctalEscapeSequence`, from its first digit.
@@ -752,7 +766,7 @@ impl Parser<'_> {
         let Some(c) = self.peek() else { return Err("\\ at end of pattern") };
         self.pos += 1;
         if let Some(set) = self.class_escape_set(c)? {
-            return Ok(ClassAtom::Set(set));
+            return Ok(ClassAtom::Set(set.set));
         }
         if c == ch(b'b') {
             return Ok(ClassAtom::Char(8));
@@ -880,7 +894,7 @@ impl Parser<'_> {
         let raw = if c == ch(b'\\') {
             let e = self.next()?;
             if let Some(set) = self.class_escape_set(e)? {
-                return Ok((ClassContents { set, strings: Vec::new() }, None));
+                return Ok((set, None));
             }
             if e == ch(b'q') {
                 if !self.eat(b'{') {

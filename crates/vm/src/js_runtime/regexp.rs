@@ -204,8 +204,90 @@ fn escape_source(source: &[u16]) -> Vec<u16> {
     out
 }
 
+/// `EncodeForRegExpEscape`: a literal, a two-character escape, or a numeric escape.
+#[derive(Clone, Copy)]
+enum LiteralEscape {
+    Literal(u32),
+    Backslash(u8),
+    Hex(u32),
+}
+
+impl LiteralEscape {
+    fn classify(point: u32, first: bool) -> Self {
+        let Some(c) = char::from_u32(point) else {
+            return Self::Hex(point); // lone surrogate
+        };
+        let after_slash = match c {
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => c as u8,
+            '\t' => b't',
+            '\n' => b'n',
+            '\u{b}' => b'v',
+            '\u{c}' => b'f',
+            '\r' => b'r',
+            _ if (first && c.is_ascii_alphanumeric()) || (c.is_ascii_punctuation() && c != '_')
+                || super::ops_helpers::is_js_space(c) => return Self::Hex(point),
+            _ => return Self::Literal(point),
+        };
+        Self::Backslash(after_slash)
+    }
+
+    fn length(self) -> usize {
+        match self {
+            Self::Literal(_) => 1,
+            Self::Backslash(_) => 2,
+            Self::Hex(c) if c <= 0xff => 4,
+            Self::Hex(_) => 6,
+        }
+    }
+
+    fn points(self) -> impl Iterator<Item = u32> {
+        let slash = u32::from(b'\\');
+        let hex = |n: u32| u32::from(b"0123456789abcdef"[(n & 15) as usize]);
+        let units = match self {
+            Self::Literal(c) => [c, 0, 0, 0, 0, 0],
+            Self::Backslash(c) => [slash, u32::from(c), 0, 0, 0, 0],
+            Self::Hex(c) if c <= 0xff => [slash, u32::from(b'x'), hex(c >> 4), hex(c), 0, 0],
+            Self::Hex(c) => [slash, u32::from(b'u'), hex(c >> 12), hex(c >> 8), hex(c >> 4), hex(c)],
+        };
+        units.into_iter().take(self.length())
+    }
+}
+
+/// `RegExp.escape` requires a primitive string; it never calls `ToString`.
+fn regexp_escape(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let text = Gc::<Str>::exact(value).ok_or_else(|| type_error(rt, "RegExp.escape requires a string"))?;
+    let mut input = string::code_points(text).peekable();
+    let mut first = true;
+    let escapes = std::iter::from_fn(move || {
+        let mut c = input.next()?;
+        // A JS string can also contain a pair assembled from two separate lone surrogates.
+        if (0xd800..=0xdbff).contains(&c)
+            && let Some(low) = input.next_if(|lo| (0xdc00..=0xdfff).contains(lo))
+        {
+            c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+        }
+        Some(LiteralEscape::classify(c, core::mem::take(&mut first)))
+    });
+    let (mut length, mut maximum, mut unchanged) = (0usize, 0, true);
+    for escape in escapes.clone() {
+        length = length.checked_add(escape.length()).ok_or_else(|| super::range_error(rt, "Invalid string length"))?;
+        match escape {
+            LiteralEscape::Literal(c) => maximum = maximum.max(c),
+            _ => {
+                maximum = maximum.max(127); // all escape sequences are ASCII
+                unchanged = false;
+            }
+        }
+    }
+    if unchanged && length == string::len(text) {
+        return Ok(value);
+    }
+    string::from_sized_code_points(rt, length, maximum, escapes.flat_map(LiteralEscape::points))
+}
+
 static REGEXP_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(regexp_new)),
+    MethodDef::static_method("escape", NativeFn::JsOneArg(regexp_escape)),
     method("__init__", regexp_init),
     method("exec", regexp_exec),
     method("test", regexp_test),

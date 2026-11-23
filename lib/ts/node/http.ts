@@ -22,6 +22,7 @@
 // Not here: `http.WebSocket`/`CloseEvent`/`MessageEvent`, proxies from the environment
 // (`setGlobalProxyFromEnv`), `writeEarlyHints`, `insecureHTTPParser` leniency.
 
+import { HTTP_METHODS } from "internal:http-methods";
 import { nextTick, now } from "internal:loop";
 import * as native from "internal:net";
 import { Buffer } from "node:buffer";
@@ -38,12 +39,7 @@ type Callback = (err?: Dynamic) => void;
 
 const nop = (): void => {};
 
-export const METHODS: string[] = [
-	"ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD", "LINK", "LOCK", "M-SEARCH", "MERGE",
-	"MKACTIVITY", "MKCALENDAR", "MKCOL", "MOVE", "NOTIFY", "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH",
-	"PURGE", "PUT", "QUERY", "REBIND", "REPORT", "SEARCH", "SOURCE", "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK",
-	"UNLOCK", "UNSUBSCRIBE",
-];
+export const METHODS: string[] = [...HTTP_METHODS];
 const knownMethods: Record<string, true> = {};
 for (const method of METHODS) knownMethods[method] = true;
 
@@ -1544,100 +1540,98 @@ interface ConnectionState {
 	current: IncomingMessage | null;
 }
 
-export class Server extends net.Server {
-	timeout = 0;
-	maxHeadersCount: number | null = null;
-	maxRequestsPerSocket = 0;
-	keepAliveTimeout = 5000;
-	headersTimeout: number;
-	requestTimeout: number;
-	connectionsCheckingInterval: number;
-	requireHostHeader: boolean;
-	joinDuplicateHeaders: boolean;
-	rejectNonStandardBodyWrites: boolean;
-	maxHeaderSize: number | undefined;
-	insecureHTTPParser: boolean | undefined;
-	httpAllowHalfOpen = false;
-	IncomingMessage: Dynamic;
-	ServerResponse: Dynamic;
-	[kConnections] = new Set<ConnectionState>();
-	[kConnectionsCheckingInterval]: Dynamic = null;
+export function _httpServer(Base: typeof net.Server, connectionEvent: string) {
+	return class extends Base {
+		timeout = 0;
+		maxHeadersCount: number | null = null;
+		maxRequestsPerSocket = 0;
+		keepAliveTimeout = 5000;
+		headersTimeout: number;
+		requestTimeout: number;
+		connectionsCheckingInterval: number;
+		requireHostHeader: boolean;
+		joinDuplicateHeaders: boolean;
+		rejectNonStandardBodyWrites: boolean;
+		maxHeaderSize: number | undefined;
+		insecureHTTPParser: boolean | undefined;
+		httpAllowHalfOpen = false;
+		IncomingMessage: Dynamic;
+		ServerResponse: Dynamic;
+		[kConnections] = new Set<ConnectionState>();
+		[kConnectionsCheckingInterval]: Dynamic = null;
 
-	constructor(options?: Dynamic, requestListener?: Dynamic) {
-		if (typeof options === "function") {
-			requestListener = options;
-			options = {};
-		} else if (options == null) {
-			options = {};
-		} else if (typeof options !== "object") {
-			throw invalidArgType("options", "object", options);
-		}
-		super({
-			allowHalfOpen: true,
-			noDelay: options.noDelay ?? true,
-			keepAlive: options.keepAlive,
-			keepAliveInitialDelay: options.keepAliveInitialDelay,
-			highWaterMark: options.highWaterMark,
-		});
-		this.IncomingMessage = options.IncomingMessage || IncomingMessage;
-		this.ServerResponse = options.ServerResponse || ServerResponse;
-		this.maxHeaderSize = options.maxHeaderSize;
-		this.insecureHTTPParser = options.insecureHTTPParser;
-		this.requestTimeout = options.requestTimeout ?? 300000;
-		this.headersTimeout = options.headersTimeout ?? 60000;
-		this.connectionsCheckingInterval = options.connectionsCheckingInterval ?? 30000;
-		this.requireHostHeader = options.requireHostHeader ?? true;
-		this.joinDuplicateHeaders = !!options.joinDuplicateHeaders;
-		this.rejectNonStandardBodyWrites = !!options.rejectNonStandardBodyWrites;
-		if (this.requestTimeout > 0 && this.headersTimeout > 0 && this.headersTimeout > this.requestTimeout) {
-			throw invalidArgValue("headersTimeout", this.headersTimeout, "should be less than or equal to requestTimeout");
-		}
-		if (requestListener) this.on("request", requestListener);
-		this.on("connection", connectionListener);
-		this.on("listening", setupConnectionsTracking);
-	}
-
-	close(cb?: Callback): this {
-		this.closeIdleConnections();
-		if (this[kConnectionsCheckingInterval] !== null) {
-			clearInterval(this[kConnectionsCheckingInterval]);
-			this[kConnectionsCheckingInterval] = null;
-		}
-		super.close(cb);
-		return this;
-	}
-
-	closeAllConnections(): void {
-		for (const connection of [...this[kConnections]]) connection.socket.destroy();
-	}
-
-	closeIdleConnections(): void {
-		for (const connection of [...this[kConnections]]) {
-			if (connection.incoming.length === 0 && connection.requestStart === -1 && !connection.socket._httpMessage) connection.socket.destroy();
-		}
-	}
-
-	setTimeout(msecs: number, callback?: Callback): this {
-		this.timeout = msecs;
-		if (callback) this.on("timeout", callback);
-		return this;
-	}
-
-	[EventEmitter.captureRejectionSymbol](err: Dynamic, event: string, ...args: Dynamic[]): void {
-		if (event === "request") {
-			const res = args[1];
-			if (!res.headersSent && !res.writableEnded) {
-				for (const name of res.getHeaderNames()) res.removeHeader(name);
-				res.statusCode = 500;
-				res.end(STATUS_CODES[500]);
-			} else {
-				res.destroy();
+		constructor(options?: Dynamic, requestListener?: Dynamic) {
+			if (typeof options === "function") {
+				requestListener = options;
+				options = {};
+			} else if (options == null) {
+				options = {};
+			} else if (typeof options !== "object") {
+				throw invalidArgType("options", "object", options);
 			}
-		} else {
-			net.Server.prototype[EventEmitter.captureRejectionSymbol].call(this, err, event, ...args);
+			super({ ...options, allowHalfOpen: true, noDelay: options.noDelay ?? true });
+			this.IncomingMessage = options.IncomingMessage || IncomingMessage;
+			this.ServerResponse = options.ServerResponse || ServerResponse;
+			this.maxHeaderSize = options.maxHeaderSize;
+			this.insecureHTTPParser = options.insecureHTTPParser;
+			this.requestTimeout = options.requestTimeout ?? 300000;
+			this.headersTimeout = options.headersTimeout ?? 60000;
+			this.connectionsCheckingInterval = options.connectionsCheckingInterval ?? 30000;
+			this.requireHostHeader = options.requireHostHeader ?? true;
+			this.joinDuplicateHeaders = !!options.joinDuplicateHeaders;
+			this.rejectNonStandardBodyWrites = !!options.rejectNonStandardBodyWrites;
+			if (this.requestTimeout > 0 && this.headersTimeout > 0 && this.headersTimeout > this.requestTimeout) {
+				throw invalidArgValue("headersTimeout", this.headersTimeout, "should be less than or equal to requestTimeout");
+			}
+			if (requestListener) this.on("request", requestListener);
+			this.on(connectionEvent, connectionListener);
+			this.on("listening", setupConnectionsTracking);
 		}
-	}
+
+		close(cb?: Callback): this {
+			this.closeIdleConnections();
+			if (this[kConnectionsCheckingInterval] !== null) {
+				clearInterval(this[kConnectionsCheckingInterval]);
+				this[kConnectionsCheckingInterval] = null;
+			}
+			super.close(cb);
+			return this;
+		}
+
+		closeAllConnections(): void {
+			for (const connection of [...this[kConnections]]) connection.socket.destroy();
+		}
+
+		closeIdleConnections(): void {
+			for (const connection of [...this[kConnections]]) {
+				if (connection.incoming.length === 0 && connection.requestStart === -1 && !connection.socket._httpMessage) connection.socket.destroy();
+			}
+		}
+
+		setTimeout(msecs: number, callback?: Callback): this {
+			this.timeout = msecs;
+			if (callback) this.on("timeout", callback);
+			return this;
+		}
+
+		[EventEmitter.captureRejectionSymbol](err: Dynamic, event: string, ...args: Dynamic[]): void {
+			if (event === "request") {
+				const res = args[1];
+				if (!res.headersSent && !res.writableEnded) {
+					for (const name of res.getHeaderNames()) res.removeHeader(name);
+					res.statusCode = 500;
+					res.end(STATUS_CODES[500]);
+				} else {
+					res.destroy();
+				}
+			} else {
+				net.Server.prototype[EventEmitter.captureRejectionSymbol].call(this, err, event, ...args);
+			}
+		}
+	};
 }
+
+export class Server extends _httpServer(net.Server, "connection") {}
 
 function setupConnectionsTracking(this: Server): void {
 	if (this[kConnectionsCheckingInterval] !== null) clearInterval(this[kConnectionsCheckingInterval]);
@@ -2043,6 +2037,18 @@ export class Agent extends EventEmitter {
 		if (typeof options === "string") options = { __proto__: null, host: options, port, localAddress };
 		options = { __proto__: null, ...options, ...this.options };
 		if (options.socketPath) options.path = options.socketPath;
+		if (this.protocol === "https:" && options.servername == null) {
+			let host = req.getHeader("host") || options.host;
+			if (typeof host !== "string") throw invalidArgType("options.headers.host", "string", host);
+			if (host.startsWith("[")) {
+				const end = host.indexOf("]");
+				if (end !== -1) host = host.slice(1, end);
+			} else {
+				const portSeparator = host.indexOf(":");
+				if (portSeparator !== -1 && portSeparator === host.lastIndexOf(":")) host = host.slice(0, portSeparator);
+			}
+			options.servername = net.isIP(host) ? "" : host;
+		}
 		const name = this.getName(options);
 		if (!this.sockets[name]) this.sockets[name] = [];
 		const freeSockets = this.freeSockets[name];
@@ -2230,7 +2236,7 @@ export class ClientRequest extends OutgoingMessage {
 	reusedSocket = false;
 	_ended = false;
 
-	constructor(input: Dynamic, options?: Dynamic, cb?: Dynamic) {
+	constructor(input: Dynamic, options?: Dynamic, cb?: Dynamic, transportAgent?: Agent) {
 		super();
 		if (typeof input === "string") {
 			input = urlToHttpOptions(new URL(input));
@@ -2248,7 +2254,7 @@ export class ClientRequest extends OutgoingMessage {
 			options = Object.assign(input || {}, options);
 		}
 		let agent = options.agent;
-		const defaultAgent = options._defaultAgent || globalAgent;
+		const defaultAgent = transportAgent || options._defaultAgent || globalAgent;
 		if (agent === false) {
 			agent = new defaultAgent.constructor();
 		} else if (agent === null || agent === undefined) {
@@ -2265,7 +2271,7 @@ export class ClientRequest extends OutgoingMessage {
 			if (hasInvalidPathChar(path)) throw codedError("ERR_UNESCAPED_CHARACTERS", "Request path contains unescaped characters", TypeError);
 		}
 		if (protocol !== expectedProtocol) throw codedError("ERR_INVALID_PROTOCOL", `Protocol "${protocol}" not supported. Expected "${expectedProtocol}"`, TypeError);
-		const defaultPort = options.defaultPort || this.agent?.defaultPort;
+		const defaultPort = options.defaultPort || this.agent?.defaultPort || defaultAgent.defaultPort;
 		const optsWithoutSignal: Dynamic = { __proto__: null, ...options };
 		const port = (optsWithoutSignal.port = options.port || defaultPort || 80);
 		const host = (optsWithoutSignal.host = validateHost(options.hostname, "hostname") || validateHost(options.host, "host") || "localhost");

@@ -654,7 +654,7 @@ fn bind_one(rt: &mut Rt, st: *mut Stmt, pos: c_int, parameter: Value) -> PyResul
 }
 
 /// `bind_parameters`.
-fn bind_parameters(rt: &mut Rt, st: *mut Stmt, parameters: Value) -> PyResult<()> {
+fn bind_parameters(rt: &mut Rt, st: *mut Stmt, parameters: Value, indexed: bool) -> PyResult<()> {
     // SAFETY: a prepared statement (null counts zero).
     let needed = unsafe { ffi::sqlite3_bind_parameter_count(st) };
     let exact_tuple = Gc::<tuple::Tuple>::exact(parameters);
@@ -681,7 +681,8 @@ fn bind_parameters(rt: &mut Rt, st: *mut Stmt, parameters: Value) -> PyResult<()
         for index in 0..count {
             let pos = index as c_int + 1;
             // SAFETY: as above; the name stays valid while the statement lives.
-            if let Some(name) = unsafe { c_bytes(ffi::sqlite3_bind_parameter_name(st, pos)) }
+            if !indexed
+                && let Some(name) = unsafe { c_bytes(ffi::sqlite3_bind_parameter_name(st, pos)) }
                 && name.first() != Some(&b'?')
             {
                 return Err(raise(
@@ -804,9 +805,19 @@ fn execute_locked(
     if !previous.is_none() && statement::reset(previous) != ffi::SQLITE_OK {
         return Err(Failure::Reset);
     }
-    conn.release_abandoned_statements(rt);
-    let cache = conn.statement_cache();
-    let mut stmt = call::call(rt, cache, &[operation], Value::NONE)?;
+    let indexed = statement::statement(&operation).is_some();
+    let mut stmt = if indexed {
+        let st = handle_of(&operation);
+        // SAFETY: a non-null handle belongs to a live, registered statement. A
+        // cursor may not borrow a statement held by another cursor or connection.
+        if st.is_null() || unsafe { ffi::sqlite3_db_handle(st) != conn.db() || ffi::sqlite3_stmt_busy(st) != 0 } {
+            return Err(raise(rt, DbError::ProgrammingError, "SQLite statement is unavailable").into());
+        }
+        operation
+    } else {
+        conn.release_abandoned_statements(rt);
+        call::call(rt, conn.statement_cache(), &[operation], Value::NONE)?
+    };
     set_statement(rt, this, stmt);
     if statement::statement(&stmt).is_none() {
         return Err(rt
@@ -858,7 +869,7 @@ fn execute_locked(
             }
         };
         roots.set(1, parameters);
-        bind_parameters(rt, st, parameters)?;
+        bind_parameters(rt, st, parameters, indexed)?;
         // SAFETY: a prepared statement with its parameters bound.
         let code = with_rt(rt, || unsafe { ffi::sqlite3_step(st) });
         if code != ffi::SQLITE_DONE && code != ffi::SQLITE_ROW {
@@ -908,7 +919,8 @@ fn execute_locked(
                 return Err(Failure::Reset);
             }
         } else if !multiple && writes(st) {
-            return save_rows(rt, cur, conn, stmt, st);
+            save_rows(rt, cur, conn, stmt, st)?;
+            break;
         }
     }
     if !multiple {
@@ -1056,6 +1068,18 @@ pub(super) fn query_execute(
             Err(cannot_reset(rt, false))
         }
     }
+}
+
+/// Execute a prepared Bun statement with one value per SQLite bind index. DB-API's
+/// ordinary execute path takes SQL text and rejects positional binds for named slots.
+pub(super) fn bun_execute(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if !instance_of(rt, args[0], &super::CURSOR_TYPE)
+        || statement::statement(&args[1]).is_none()
+        || Gc::<list::List>::exact(args[2]).is_none()
+    {
+        return Err(rt.raise(Exc::TypeError, "expected a cursor, prepared statement and parameter list"));
+    }
+    query_execute(rt, args[0], false, args[1], Some(args[2]))
 }
 
 /// Checks the `sql: unicode` argument of `execute`/`executemany`.

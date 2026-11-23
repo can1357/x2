@@ -1,0 +1,18 @@
+git some hooks
+ps 0 true
+missing 1 0 0
+literal true
+quoted "<a b'\"\\$HOME; $(printf BAD) `pwd` *\nnext><a b'\"\\$HOME; $(printf BAD) `pwd` *\nnext>"
+array <prea b><><*><okpost>
+quoted array <a b c>
+raw HI
+substitution true
+env false
+cwd /
+json 42
+lines ["a","","b",""]
+pipeline 0
+stderr err
+ShellError Failed with exit code 7 7 out err
+not found 1 "bun: command not found: x2-no-such-shell-command\n"
+no eval 1 0

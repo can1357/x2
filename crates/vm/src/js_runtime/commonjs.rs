@@ -56,6 +56,8 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     // No `NativeSig`: parses data files, running JavaScript (`JSON.parse`) or Python
     // (`tomllib`).
     MethodDef::method("loadData", NativeFn::Positional { min: 2, max: 2, f: loader::native_load_data }),
+    // ToString may call an object's JavaScript conversion hooks.
+    MethodDef::method("parseJSONC", NativeFn::JsOneArg(parse_jsonc)),
     // No `NativeSig`: builds a fresh array (called once per process).
     MethodDef::method("builtinModules", NativeFn::Positional { min: 0, max: 0, f: loader::native_builtin_modules }),
     // No `NativeSig`: takes any value and answers from static tables; kept boxed because its
@@ -64,6 +66,15 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("setTsconfigDiagnostics", NativeFn::JsOneArg(tsconfig::set_diagnostics))
         .with_sig(&tsconfig::SET_DIAGNOSTICS_SIG),
 ];
+
+/// `Bun.JSONC.parse(input)` uses the config reader, including its loose number grammar.
+fn parse_jsonc(rt: &mut Rt, _: Value, input: Value) -> PyResult<Value> {
+    if input.is_none() || input.is_undefined() {
+        return Err(type_error(rt, "input must be a string"));
+    }
+    let text = super::js_to_string(rt, input)?;
+    tsconfig::decode_jsonc(rt, &rust_text(Gc::<Str>::exact(text).expect("ToString returned a string")))
+}
 
 /// A function exported by the `internal:cjs` library module.
 fn cjs_export(vm: &mut VmThread, export: &'static str) -> PyResult<Value> {

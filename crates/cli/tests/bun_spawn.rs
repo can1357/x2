@@ -78,6 +78,26 @@ fn bun_object_members_and_utilities() {
 }
 
 #[test]
+fn semver_order_and_ranges() {
+    check("semver");
+}
+
+#[test]
+fn bun_color_formats_and_palette() {
+    check("color");
+}
+
+#[test]
+fn terminal_display_columns_and_ansi() {
+    check("display");
+}
+
+#[test]
+fn glob_match_and_document_discovery() {
+    check("glob");
+}
+
+#[test]
 fn harness_imports_resolve() {
     check("harness_imports");
 }
@@ -105,4 +125,9 @@ fn terminals() {
 #[test]
 fn output_streams_and_web_bodies() {
     check("streams");
+}
+
+#[test]
+fn shell_commands_and_interpolations() {
+    check("shell");
 }

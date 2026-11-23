@@ -1,0 +1,4 @@
+post [true,true,false,"POST /write?q=1 hello"]
+get [true,true,true,"GET /read "]
+untrusted rejected
+wrong host ERR_TLS_CERT_ALTNAME_INVALID

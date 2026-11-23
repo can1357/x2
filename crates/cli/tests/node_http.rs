@@ -47,6 +47,11 @@ fn server_and_client_round_trips() {
 }
 
 #[test]
+fn https_roundtrip_and_certificate_verification() {
+    check("https_roundtrip");
+}
+
+#[test]
 fn agents_keep_connections_alive() {
     check("http_keepalive");
 }
@@ -59,6 +64,11 @@ fn chunked_and_large_bodies_with_backpressure() {
 #[test]
 fn http_error_paths() {
     check("http_errors");
+}
+
+#[test]
+fn tls_verifies_peers_and_wraps_existing_sockets() {
+    check("tls_roundtrip");
 }
 
 #[test]

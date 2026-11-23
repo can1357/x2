@@ -1,7 +1,7 @@
 // node:zlib — deflate/inflate, raw, gzip/gunzip and unzip (auto-detect) one-shot and
 // callback APIs, `crc32`, `constants` and `codes`, over Python's native `zlib`
-// (`compressobj`/`decompressobj`). Stream classes, Brotli and Zstandard are not
-// provided; their constants are exported as data, as Node does.
+// (`compressobj`/`decompressobj`). Zstandard additionally exposes incremental
+// Transform streams over the native `_zstd` codec.
 //
 // Ported from Node.js lib/zlib.js; the engine behaviours Node implements in C++
 // (src/node_zlib.cc: unzip header detection, concatenated gzip members, error
@@ -32,6 +32,7 @@ import * as operator from "py:_operator";
 import * as builtins from "py:builtins";
 import * as zlibpy from "py:zlib";
 import { Buffer } from "node:buffer";
+import { Transform } from "node:stream";
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { nextTick } from "internal:loop";
 import { callKw } from "internal:pyutil";
@@ -300,8 +301,35 @@ interface ZlibParams {
 	maxOutputLength: number;
 }
 
-/** Validates options exactly as Node's Zlib and ZlibBase constructors do, in the same order. */
-function zlibParams(opts: Dynamic, mode: number): ZlibParams {
+interface ZstdParams {
+	mode: number;
+	maxOutputLength: number;
+	zstdOptions: Dynamic;
+	chunkSize: number;
+}
+
+function zstdParams(opts: Dynamic, mode: number): ZstdParams {
+	const maxOutputLength = checkRangesOrGetDefault(opts?.maxOutputLength, "options.maxOutputLength", 1, 2 ** 32, 2 ** 32);
+	const chunkSize = checkRangesOrGetDefault(opts?.chunkSize, "options.chunkSize", Z_MIN_CHUNK, kMaxLength, 16384);
+	const zstdOptions = builtins.dict();
+	const params = opts?.params;
+	for (const key in params) {
+		if (!Object.hasOwn(params, key)) continue;
+		const id = Number(key);
+		const valid = mode === constants.ZSTD_COMPRESS
+			? (id >= 100 && id <= 107) || (id >= 160 && id <= 164) || (id >= 200 && id <= 202) || (id >= 400 && id <= 402)
+			: id === constants.ZSTD_d_windowLogMax;
+		if (!Number.isInteger(id) || !valid) throw codedError("ERR_ZSTD_INVALID_PARAM", `${key} is not a valid zstd parameter`, RangeError);
+		const value = params[key];
+		if (typeof value !== "number" && typeof value !== "boolean") throw invalidArgType("options.params[key]", "number", value);
+		operator.setitem(zstdOptions, id, Number(value) | 0);
+	}
+	return { mode, maxOutputLength, chunkSize, zstdOptions };
+}
+
+/** Validates options in the same order as Node's Zlib and ZlibBase constructors. */
+function zlibParams(opts: Dynamic, mode: number): ZlibParams | ZstdParams {
+	if (mode === constants.ZSTD_COMPRESS || mode === constants.ZSTD_DECOMPRESS) return zstdParams(opts, mode);
 	let windowBits = Z_DEFAULT_WINDOWBITS;
 	let level = Z_DEFAULT_COMPRESSION;
 	let memLevel = Z_DEFAULT_MEMLEVEL;
@@ -422,8 +450,83 @@ function decompress(params: ZlibParams, input: Uint8Array): Buffer | Error {
 	return Buffer.from(parts.length === 1 ? parts[0] : builtins.bytes().join(parts));
 }
 
-function zlibRun(params: ZlibParams, input: Uint8Array): Buffer | Error {
+/** A native zstd context. A decoder may receive several frames split across writes. */
+class ZstdCodec {
+	readonly #zstd = builtins.__import__("_zstd");
+	#engine: Dynamic;
+	#remaining: number;
+
+	constructor(readonly params: ZstdParams) {
+		this.#remaining = params.maxOutputLength;
+		this.#engine = this.#create();
+	}
+
+	#create(): Dynamic {
+		const ctor = this.params.mode === constants.ZSTD_COMPRESS ? this.#zstd.ZstdCompressor : this.#zstd.ZstdDecompressor;
+		return callKw(ctor, [], { options: this.params.zstdOptions });
+	}
+
+	push(input: Uint8Array, final: boolean, emit: (chunk: Buffer) => void): void {
+		const output = (bytes: Dynamic) => {
+			const n = builtins.len(bytes);
+			if (n > this.#remaining) throw bufferTooLarge(this.params.maxOutputLength);
+			this.#remaining -= n;
+			if (n) emit(Buffer.from(bytes));
+		};
+		if (this.params.mode === constants.ZSTD_COMPRESS) {
+			output(this.#engine.compress(input, final ? this.#zstd.ZstdCompressor.FLUSH_FRAME : this.#zstd.ZstdCompressor.CONTINUE));
+			return;
+		}
+		let data: Dynamic = input;
+		while (builtins.len(data) || (!this.#engine.eof && !this.#engine.needs_input)) {
+			if (this.#engine.eof) this.#engine = this.#create();
+			const bytes = this.#engine.decompress(data, Math.min(this.params.chunkSize, this.#remaining + 1));
+			output(bytes);
+			data = this.#engine.eof ? this.#engine.unused_data : EMPTY;
+		}
+	}
+}
+
+const EMPTY = new Uint8Array(0);
+
+class ZstdTransform extends Transform {
+	readonly #codec: ZstdCodec;
+	constructor(mode: number, options?: unknown) {
+		super(options);
+		this.#codec = new ZstdCodec(zstdParams(options, mode));
+	}
+	_transform(chunk: Buffer, _encoding: string, callback: (error?: unknown) => void): void {
+		try { this.#codec.push(chunk, false, bytes => this.push(bytes)); }
+		catch (error) { callback(error); return; }
+		callback();
+	}
+	_flush(callback: (error?: unknown) => void): void {
+		try { this.#codec.push(EMPTY, true, bytes => this.push(bytes)); }
+		catch (error) { callback(error); return; }
+		callback();
+	}
+}
+
+/** Incremental Zstandard frame compressor. */
+export class ZstdCompress extends ZstdTransform {
+	constructor(options?: unknown) { super(constants.ZSTD_COMPRESS, options); }
+}
+/** Incremental Zstandard frame decompressor, including concatenated frames. */
+export class ZstdDecompress extends ZstdTransform {
+	constructor(options?: unknown) { super(constants.ZSTD_DECOMPRESS, options); }
+}
+
+export function createZstdCompress(options?: unknown): ZstdCompress { return new ZstdCompress(options); }
+export function createZstdDecompress(options?: unknown): ZstdDecompress { return new ZstdDecompress(options); }
+
+function zlibRun(params: ZlibParams | ZstdParams, input: Uint8Array): Buffer | Error {
 	const { mode } = params;
+	if ("zstdOptions" in params) {
+		const chunks: Buffer[] = [];
+		try { new ZstdCodec(params).push(input, true, bytes => chunks.push(bytes)); }
+		catch (error) { return error instanceof Error ? error : new Error(String(error)); }
+		return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+	}
 	return mode === DEFLATE || mode === DEFLATERAW || mode === GZIP ? compress(params, input) : decompress(params, input);
 }
 
@@ -456,6 +559,11 @@ function zlibBuffer(mode: number, buffer: unknown, opts: unknown, callback: unkn
 	if (result instanceof Error) nextTick(callback as Callback, result);
 	else nextTick(callback as Callback, null, result);
 }
+
+export function zstdCompressSync(buffer: unknown, opts?: unknown): Buffer { return zlibBufferSync(constants.ZSTD_COMPRESS, buffer, opts); }
+export function zstdDecompressSync(buffer: unknown, opts?: unknown): Buffer { return zlibBufferSync(constants.ZSTD_DECOMPRESS, buffer, opts); }
+export function zstdCompress(buffer: unknown, opts: unknown, callback?: unknown): void { zlibBuffer(constants.ZSTD_COMPRESS, buffer, opts, callback); }
+export function zstdDecompress(buffer: unknown, opts: unknown, callback?: unknown): void { zlibBuffer(constants.ZSTD_DECOMPRESS, buffer, opts, callback); }
 
 export function deflateSync(buffer: unknown, opts?: unknown): Buffer {
 	return zlibBufferSync(DEFLATE, buffer, opts);
@@ -511,6 +619,8 @@ export function crc32(data: unknown, value: unknown = 0): number {
 }
 
 const zlib = {
+	ZstdCompress, ZstdDecompress, createZstdCompress, createZstdDecompress,
+	zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
 	crc32,
 	deflate,
 	deflateSync,

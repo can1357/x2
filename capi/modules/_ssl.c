@@ -3393,7 +3393,22 @@ _ssl__SSLSocket_session_reused_get_impl(PySSLSocket *self)
     return res ? Py_True : Py_False;
 }
 
+/* node:tls reports the chain verification result even when the client elects
+ * to continue an untrusted connection (SSL_VERIFY_NONE). */
+static PyObject *
+x2_ssl_verify_result(PyObject *socket, void *closure)
+{
+    PySSLSocket *self = (PySSLSocket *)socket;
+    long result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = SSL_get_verify_result(self->ssl);
+    Py_END_CRITICAL_SECTION();
+    return PyLong_FromLong(result);
+}
+
 static PyGetSetDef ssl_getsetlist[] = {
+    {"_x2_verify_result", x2_ssl_verify_result, NULL, NULL, NULL},
+#line 3354  /* x2: CPython's line numbering */
     _SSL__SSLSOCKET_CONTEXT_GETSETDEF
     _SSL__SSLSOCKET_SERVER_SIDE_GETSETDEF
     _SSL__SSLSOCKET_SERVER_HOSTNAME_GETSETDEF

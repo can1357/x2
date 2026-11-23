@@ -73,6 +73,8 @@ export class ReadableStreamInternal {
 	reader: DefaultReaderInternal | BYOBReaderInternal | undefined = undefined;
 	storedError: unknown = undefined;
 	disturbed = false;
+	/** Bun's Request bodies backed by memory are spent once their byte stream has had a reader. */
+	everLocked = false;
 	controller!: DefaultControllerInternal | ByteControllerInternal;
 	object!: ReadableStream;
 	/** Bun's `type: "direct"` source, when the stream has one. */
@@ -503,6 +505,7 @@ function readableStreamHasBYOBReader(stream: ReadableStreamInternal): boolean {
 function readerGenericInitialize(reader: ReaderBase, stream: ReadableStreamInternal): void {
 	reader.stream = stream;
 	stream.reader = reader as DefaultReaderInternal | BYOBReaderInternal;
+	stream.everLocked = true;
 	if (stream.state === "readable") {
 		reader.closed = deferred();
 	} else if (stream.state === "closed") {

@@ -29,7 +29,8 @@ import { formatThrown } from "internal:bun/inspect";
 import { prettyFmt } from "internal:bun/pretty-fmt";
 import { type RunningTest, state } from "internal:bun/test/state";
 import { real } from "internal:bun/test/timers";
-import { Prng, shuffleWithIndex, wyhash } from "internal:bun/test/random";
+import { wyhashBytes } from "internal:bun/hash";
+import { Prng, shuffleWithIndex } from "internal:bun/test/random";
 import { basename } from "node:path";
 import { resetCounts as resetSnapshotCounts } from "internal:bun/test/snapshot";
 
@@ -592,7 +593,7 @@ export class FileExecution {
             const prng =
                 seed === undefined
                     ? undefined
-                    : new Prng(wyhash(new TextEncoder().encode(basename(this.file.path))) + BigInt(seed));
+                    : new Prng(wyhashBytes(new TextEncoder().encode(basename(this.file.path))) + BigInt(seed));
             const order = new Order(this.file.root.only === ONLY_NO && runner.filter === undefined, this.file.path, prng);
             const beforeAll: [number, number] = this.file.first ? order.allOrder(runner.hookScope.beforeAll) : [0, 0];
             order.describe(this.file.root);

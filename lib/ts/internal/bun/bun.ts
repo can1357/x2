@@ -9,15 +9,26 @@
 
 import * as runtime from "internal:runtime";
 import * as workers from "internal:worker";
+import { parseJSONC, resolveSync } from "internal:modules";
 import * as pyos from "py:os";
 import * as sys from "py:sys";
 import * as threading from "py:threading";
 import { Buffer } from "node:buffer";
+import { randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
+import { stringWidth, stripANSI } from "internal:bun/display";
+import { file, stderr, stdin, stdout, write } from "internal:bun/files";
+import { Glob } from "internal:bun/glob";
+import { hash } from "internal:bun/hash";
+import { YAML } from "internal:bun/yaml";
+import { semver } from "internal:bun/semver";
+import { $ } from "internal:bun/shell";
 import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
 import { Terminal } from "internal:bun/terminal";
+import { TOML } from "internal:bun/toml";
+import { Transpiler } from "internal:bun/transpiler";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -27,6 +38,8 @@ type Dynamic = any;
 export const version = "1.4.4";
 export const revision = "38afee6c84fcf48c0edb2466aa4b27d287a59c30";
 export const version_with_sha = `v${version} (${revision.slice(0, 9)})`;
+/** Parses configuration documents with Bun's JSON-with-comments grammar. */
+export const JSONC = { parse(input: unknown) { return parseJSONC(input); } };
 export const argv: string[] = process.argv;
 export const env = process.env;
 /** The working directory when `Bun` was first read (Bun's lazily cached `top_level_dir`, which `process.chdir` moves). */
@@ -41,6 +54,11 @@ export function which(command?: unknown, options: unknown = undefined): string |
 	const path = opts.PATH !== undefined ? String(opts.PATH) : startupEnv("PATH");
 	const dir = opts.cwd !== undefined ? String(opts.cwd) : process.cwd();
 	return findExecutable(path, dir, bin);
+}
+
+/** Convert a CSS color or RGB value to a color string, terminal escape, or channel tuple. */
+export function color(input: unknown, format?: string): unknown {
+	return runtime.color(input, format);
 }
 
 /** `Bun.gc(force)`: a full collection when `force`, else a young one; the heap size after it. */
@@ -64,6 +82,15 @@ Object.defineProperties(inspect, {
 		configurable: true,
 	},
 });
+
+/** Wait without blocking the event loop, for a duration or until an absolute date. */
+export function sleep(duration: number | Date): Promise<void> {
+	const ms = duration instanceof Date ? duration.getTime() - Date.now() : duration;
+	if (typeof ms !== "number") throw new TypeError("sleep expects a number (milliseconds)");
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setTimeout(resolve, ms);
+	return promise;
+}
 
 /** `Bun.sleepSync(ms)`: blocks the thread. */
 export function sleepSync(milliseconds?: unknown): void {
@@ -129,18 +156,24 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { spawn, spawnSync, Terminal };
+export { $, file, Glob, hash, randomUUIDv7, resolveSync, semver, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
 const value = (writable: boolean, enumerable: boolean, v: unknown) => ({ value: v, writable, enumerable, configurable: false });
 const members: [PropertyKey, PropertyDescriptor][] = [
+	["$", value(true, true, $)],
 	["argv", value(true, true, argv)],
+	["color", value(true, true, color)],
 	["cwd", value(true, false, cwd)],
 	["env", value(false, true, env)],
+	["file", value(true, true, file)],
 	["gc", value(true, true, gc)],
+	["Glob", value(true, true, Glob)],
+	["hash", value(true, true, hash)],
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
+	["JSONC", value(true, true, JSONC)],
 	[
 		"main",
 		{
@@ -154,14 +187,27 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 		},
 	],
 	["version_with_sha", value(false, false, version_with_sha)],
+	["randomUUIDv7", value(true, true, randomUUIDv7)],
+	["resolveSync", value(true, true, resolveSync)],
 	["revision", value(false, true, revision)],
+	["semver", value(false, true, semver)],
+	["sleep", value(true, true, sleep)],
 	["sleepSync", value(true, true, sleepSync)],
 	["spawn", value(true, true, spawn)],
 	["spawnSync", value(true, true, spawnSync)],
+	["stderr", value(true, true, stderr)],
+	["stdin", value(true, true, stdin)],
+	["stdout", value(true, true, stdout)],
+	["stringWidth", value(true, true, stringWidth)],
+	["stripANSI", value(true, true, stripANSI)],
 	["Terminal", value(true, true, Terminal)],
+	["TOML", value(true, true, TOML)],
+	["Transpiler", value(true, true, Transpiler)],
 	["unsafe", value(true, true, unsafe)],
 	["version", value(false, true, version)],
 	["which", value(true, true, which)],
+	["write", value(true, true, write)],
+	["YAML", value(true, true, YAML)],
 	[Symbol.toStringTag, { value: "Bun", writable: false, enumerable: false, configurable: true }],
 ];
 for (const [key, descriptor] of members) Object.defineProperty(Bun, key, descriptor);

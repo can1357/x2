@@ -305,6 +305,11 @@ milestones below are ordered by omp's use. The namespace is done only after the 
 | f. Clients | `SQL`/`sql`/`postgres`, `RedisClient`/`redis`, `S3Client`/`s3` | ~80 | `js/sql` 89, `js/valkey` 15, `js/bun/s3` 22 |
 | g. Toolchain | `Transpiler`, `build` (bundler: JS, CSS, HTML, `--compile`, plugins, `ModuleGraph`, `embeddedFiles`, `isStandaloneExecutable`), `plugin`, `registerMacro`, `FileSystemRouter`, `resolve`/`resolveSync`, `WebView`, `FFI` | ~330 | `js/bun/{transpiler 11, css 20, module-graph 8, sourcemap 5, compile 2, plugin 2, webview 5}`, `bundler/*` (~100 files) |
 
+The CLI version gate uses `Bun.semver.order`; both `order` and `satisfies` are available
+through `Bun.semver` and the named `bun` export. Configuration readers also have `JSONC`,
+`YAML` and `TOML`. TOML date/time values use Python's date/time types, not JS Temporal.
+These exports do not mark the `bun` namespace complete.
+
 Milestones e and f depend on P7's socket reactor; g is a bundler implementation and the single
 largest work item in this roadmap.
 
@@ -366,9 +371,9 @@ TypeScript; probes in crates/cli/tests/node_http.rs match Node's output). Left i
 |---|---|---|---|---|---|
 | `node:net` | 296 | 37 | 1,331 | 10 / 152 | partial |
 | `node:dns` (+ `dns/promises`) | 261 | 0 | 0 | 5 / 25 | partial (`lookup`) |
-| `node:tls` | 345 | 25 | 60 | 28 / 191 | — |
+| `node:tls` | 345 | 25 | 60 | 28 / 191 | partial (OpenSSL client/server, socket upgrade and certificate verification) |
 | `node:http` | 701 | 14 | 43 | 38 / 434 | partial |
-| `node:https` | 118 | 2 | 2 | 0 / 79 | — |
+| `node:https` | 118 | 2 | 2 | 0 / 79 | partial (TLS over the HTTP parser and Agent pool) |
 | `node:http2` | 730 | 31 | 225 | 10 / 261 | — |
 
 The fetch globals are finished class-complete in this phase:
@@ -385,7 +390,7 @@ Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpatter
 |---|---|---|---|---|---|
 | `node:child_process` | 51 | 15 | 81 | 10 / 106 | partial |
 | `node:worker_threads` | 146 | 5 | 70 | 9 / 112 | partial |
-| `node:async_hooks` | 169 | 4 | 96 | 5 / 25 | — |
+| `node:async_hooks` | 169 | 4 | 96 | 5 / 25 | partial |
 | `node:vm` | 83 | 14 | 186 | 7 / 100 | — |
 | `node:v8` | 65 | 1 | 1 | 4 / 13 | — |
 | `node:perf_hooks` | 195 | 1 | 2 | 1 / 15 | partial |
@@ -399,8 +404,10 @@ Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpatter
   `BroadcastChannel`, transferring `MessagePort`s, `receiveMessageOnPort`, `eval` workers, the
   worker stdio streams, the web `Worker` global and `structuredClone`'s transfer of ports. Web
   tests: `js/web/{workers 15, broadcastchannel 4}`.
-- **`node:async_hooks`** means `AsyncLocalStorage` context carried across promise jobs, timers,
-  I/O callbacks and workers.
+- **`node:async_hooks`**: `AsyncLocalStorage` and `AsyncResource` capture a per-thread context.
+  Promise reactions and `await` capture it at subscription, timers and I/O watches at creation.
+  Microtasks, immediates and `nextTick` callbacks also restore their scheduler's context. Like
+  Bun 1.4.4, `createHook` delivers `init` for `TickObject`, not for every promise or resource.
 - **`node:vm`** means separate realms: each context gets its own global object and copies of
   the built-ins.
 - **`node:inspector`** means the Chrome DevTools Protocol: debugger, profiler and heap

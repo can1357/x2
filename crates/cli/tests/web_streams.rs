@@ -69,6 +69,11 @@ fn blob_and_file_like_bun() {
 }
 
 #[test]
+fn disk_backed_blobs_and_file_sinks_like_bun() {
+    check("bun_files");
+}
+
+#[test]
 fn headers_and_form_data_like_bun() {
     check("headers_formdata");
 }

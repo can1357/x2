@@ -25,6 +25,7 @@ import { codedError, invalidArgType, uvException } from "internal:errors";
 import * as natives from "internal:modules";
 import { validateInteger } from "internal:validators";
 import { dlopen } from "internal:napi";
+import type { stdin } from "internal:stdin";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -104,7 +105,23 @@ class WriteStream extends EventEmitter {
 		super();
 		this.fd = fd;
 		this._name = name;
-		if (posix.isatty(fd)) this.isTTY = true;
+		if (posix.isatty(fd)) {
+			this.isTTY = true;
+			let columns = this.columns;
+			let rows = this.rows;
+			const resize = () => {
+				if (this.columns === columns && this.rows === rows) return;
+				columns = this.columns;
+				rows = this.rows;
+				this.emit("resize");
+			};
+			this.on("newListener", (event: unknown) => {
+				if (event === "resize" && this.listenerCount(event) === 0) process.on("SIGWINCH", resize);
+			});
+			this.on("removeListener", (event: unknown) => {
+				if (event === "resize" && this.listenerCount(event) === 0) process.removeListener("SIGWINCH", resize);
+			});
+		}
 	}
 
 	/** Writes a string (in `encoding`, default UTF-8) or the bytes of a Buffer or typed array. */
@@ -122,6 +139,7 @@ class WriteStream extends EventEmitter {
 		} else {
 			throw invalidArgType("chunk", ["string", "Buffer", "TypedArray", "DataView"], chunk);
 		}
+		if (this.isTTY) stream.flush();
 		if (typeof callback === "function") loop.nextTick(callback);
 		return true;
 	}
@@ -219,6 +237,7 @@ function exitStatus(code: Dynamic): number {
 
 let argvCache: string[] | undefined;
 let argvSource: Dynamic;
+let stdinCache: typeof stdin | undefined;
 let envCache: Dynamic;
 /** `process.versions`, built on first use. */
 let versionsCache: Dynamic;
@@ -249,6 +268,28 @@ function onUnhandledRejection(reason: unknown, promise: unknown): boolean {
 	return true;
 }
 
+// Python's signal bridge wakes the VM and runs this handler at a safe point, not in
+// the POSIX signal handler. Dispatch on the next loop turn, outside the interrupted frame.
+const signalHandlers = new Map<string, { number: number; previous: unknown }>();
+let signalModule: Dynamic;
+function subscribeSignal(event: string): void {
+	if (signalHandlers.has(event)) return;
+	const signal = signalModule ??= builtins.__import__("_signal");
+	const number = builtins.getattr(signal, event, null);
+	if (typeof number !== "number" || event === "SIGKILL" || event === "SIGSTOP") return;
+	const threading = natives.builtin("py:threading");
+	if (threading.current_thread() !== threading.main_thread()) return;
+	const previous = signal.signal(number, () => loop.callSoon(() => process.emit(event, event, number)));
+	signalHandlers.set(event, { number, previous });
+}
+
+function unsubscribeSignal(event: string): void {
+	const saved = signalHandlers.get(event);
+	if (!saved || process.listenerCount(event) !== 0) return;
+	signalModule.signal(saved.number, saved.previous);
+	signalHandlers.delete(event);
+}
+
 /** Connects the host hook behind process event `type`, once it has a listener. */
 function installHook(type: unknown): void {
 	switch (type) {
@@ -264,6 +305,8 @@ function installHook(type: unknown): void {
 		case "unhandledRejection":
 			loop.setUnhandledRejectionHandler(onUnhandledRejection);
 			break;
+		default:
+			if (typeof type === "string" && /^SIG[A-Z0-9]+$/.test(type)) subscribeSignal(type);
 	}
 }
 
@@ -291,6 +334,11 @@ class Process extends EventEmitter {
 		this.nextTick = loop.nextTick;
 		this.hrtime = hrtime;
 		this.mainModule = undefined;
+	}
+
+	/** The input stream is opened lazily, after process and the stream library are initialized. */
+	get stdin(): typeof stdin {
+		return stdinCache ??= natives.builtin("internal:stdin").stdin;
 	}
 
 	/** `[execPath, absolute script path, ...arguments]`, following `sys.argv`. */
@@ -465,6 +513,20 @@ class Process extends EventEmitter {
 	on(type: Dynamic, listener: Listener): this {
 		super.on(type, listener);
 		installHook(type);
+		return this;
+	}
+
+	removeListener(type: Dynamic, listener: Listener): this {
+		super.removeListener(type, listener);
+		if (typeof type === "string" && signalHandlers.has(type)) unsubscribeSignal(type);
+		return this;
+	}
+
+	removeAllListeners(...types: (string | symbol)[]): this {
+		super.removeAllListeners(...types);
+		if (types.length === 0) {
+			for (const event of signalHandlers.keys()) unsubscribeSignal(event);
+		} else if (typeof types[0] === "string") unsubscribeSignal(types[0]);
 		return this;
 	}
 

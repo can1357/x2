@@ -1,0 +1,44 @@
+identity true true satisfies,order
+methods order 2 satisfies 2
+descriptor false false true
+order 0
+order -1
+order 1
+order 1
+order -1
+order -1
+order -1
+order 0
+order 0
+order 1
+order 1
+order -1
+order 0
+satisfies true
+satisfies false
+satisfies true
+satisfies true
+satisfies false
+satisfies false
+satisfies true
+satisfies false
+satisfies true
+satisfies false
+satisfies true
+satisfies false
+satisfies false
+satisfies true
+satisfies false
+satisfies false
+satisfies false
+satisfies false
+satisfies true
+satisfies false
+satisfies true
+satisfies false
+error Error "Invalid SemVer: undefined\n"
+error Error "Invalid SemVer: nope\n"
+error Error "Invalid SemVer: 1.2.3x\n"
+error Error "Invalid SemVer: 18446744073709551616\n"
+error TypeError "Cannot convert a symbol to a string"
+coercion true left,right

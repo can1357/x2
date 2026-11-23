@@ -43,8 +43,10 @@ pub(super) enum Request {
     Open { path: CString, flags: c_int, mode: c_int },
     /// `close(fd)`: closes (and so takes) the descriptor.
     Close(c_int),
-    /// `readAll(fd)`: the borrowed descriptor read to its end.
-    ReadAll(c_int),
+    /// Full descriptor, bounded range, or one stream pull. A zero offset uses the current position.
+    Read { fd: c_int, offset: i64, limit: usize, once: bool },
+    /// `copyBytes(source, target, limit)`: bounded transfer between borrowed descriptors.
+    CopyBytes { source: c_int, target: c_int, limit: usize },
     /// `writeAll(fd, data)`: all of `data` written to the borrowed descriptor.
     WriteAll { fd: c_int, data: Vec<u8> },
     /// `stat(path | fd, follow)`: `stat`, `lstat` (`follow` false) or `fstat`.
@@ -84,6 +86,8 @@ pub(super) enum Output {
     Unit,
     /// `open`'s descriptor, closed if the output is dropped before [`materialize`].
     Fd(Descriptor),
+    /// `copyBytes`'s transferred byte count.
+    Count(usize),
     /// `readAll`'s bytes.
     Bytes(Vec<u8>),
     /// `stat`'s fields.
@@ -155,7 +159,23 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
             mode: int32_arg(rt, at(3), "mode")?,
         },
         "close" => Request::Close(int32_arg(rt, at(1), "fd")?),
-        "readAll" => Request::ReadAll(int32_arg(rt, at(1), "fd")?),
+        "readAll" => Request::Read { fd: int32_arg(rt, at(1), "fd")?, offset: 0, limit: usize::MAX, once: false },
+        "readRange" | "readSome" => {
+            let nonnegative = |value| integer(value).filter(|n| *n >= 0);
+            Request::Read {
+                fd: int32_arg(rt, at(1), "fd")?,
+                offset: nonnegative(at(2)).ok_or_else(|| type_error(rt, "internal:fs: invalid read offset"))?,
+                limit: usize::try_from(nonnegative(at(3)).ok_or_else(|| type_error(rt, "internal:fs: invalid read length"))?)
+                    .unwrap_or(usize::MAX),
+                once: op == "readSome",
+            }
+        }
+        "copyBytes" => Request::CopyBytes {
+            source: int32_arg(rt, at(1), "source")?,
+            target: int32_arg(rt, at(2), "target")?,
+            limit: usize::try_from(integer(at(3)).filter(|n| *n >= 0).ok_or_else(|| type_error(rt, "internal:fs: invalid copy length"))?)
+                .unwrap_or(usize::MAX),
+        },
         "writeAll" => Request::WriteAll {
             fd: int32_arg(rt, at(1), "fd")?,
             data: bytes_arg(rt, at(2))?,
@@ -206,6 +226,7 @@ pub(super) fn materialize(rt: &mut Rt, out: Output) -> PyResult<Value> {
     match out {
         Output::Unit => Ok(Value::UNDEFINED),
         Output::Fd(fd) => Ok(Value::int(i64::from(fd.into_raw())).expect("a descriptor is a small int")),
+        Output::Count(count) => int::from_i128(rt, count as i128),
         Output::Bytes(data) => bytes::from_bytes(rt, &data),
         Output::Stat(st) => stat_object(rt, &st),
         Output::Entries(entries) => {
@@ -400,6 +421,65 @@ pub(super) fn dispatch_error(error: io::Error) -> io::Error {
 // Native side (POSIX): the system calls. Nothing below touches the VM.
 // ---------------------------------------------------------------------------------------
 
+/// Copies a bounded number of bytes in chunks, without bringing file contents into the VM.
+fn copy_buffer(
+    limit: usize,
+    chunk: usize,
+    mut read: impl FnMut(*mut u8, usize) -> io::Result<usize>,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut buffer = vec![core::mem::MaybeUninit::<u8>::uninit(); chunk.min(limit)];
+    let mut copied = 0;
+    while copied < limit {
+        let count = read(buffer.as_mut_ptr().cast(), buffer.len().min(limit - copied))?;
+        if count == 0 {
+            break;
+        }
+        // SAFETY: the OS initialized the first `count` bytes.
+        write(unsafe { core::slice::from_raw_parts(buffer.as_ptr().cast(), count) })?;
+        copied += count;
+    }
+    Ok(copied)
+}
+
+/// Reads up to `limit` bytes, using the file size to allocate once in the usual case.
+fn read_buffer(
+    size: i64,
+    limit: usize,
+    once: bool,
+    mut read: impl FnMut(*mut u8, usize) -> io::Result<usize>,
+) -> io::Result<Vec<u8>> {
+    let chunk = if size > 0 { usize::try_from(size).unwrap_or(usize::MAX).min(c_int::MAX as usize) } else { 65536 };
+    let mut data: Vec<u8> = Vec::new();
+    let reserve = |data: &mut Vec<u8>, n| data.try_reserve(n).map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM));
+    reserve(&mut data, chunk.min(limit))?;
+    while data.len() < limit {
+        let remaining = limit - data.len();
+        if data.len() == data.capacity() {
+            // Probe for EOF without growing the buffer if the size hint was accurate.
+            let mut probe = [0u8; 32];
+            let count = read(probe.as_mut_ptr(), probe.len().min(remaining))?;
+            if count == 0 {
+                break;
+            }
+            reserve(&mut data, chunk.max(count).min(remaining))?;
+            data.extend_from_slice(&probe[..count]);
+        } else {
+            let spare = (data.capacity() - data.len()).min(remaining);
+            let count = read(data.spare_capacity_mut().as_mut_ptr().cast(), spare)?;
+            if count == 0 {
+                break;
+            }
+            // SAFETY: the OS initialized `count <= spare` bytes after `len`.
+            unsafe { data.set_len(data.len() + count) };
+        }
+        if once {
+            break;
+        }
+    }
+    Ok(data)
+}
+
 #[cfg(unix)]
 mod unix {
     use std::collections::HashMap;
@@ -418,9 +498,6 @@ mod unix {
     /// on Darwin; Linux caps transfers below it anyway).
     const IO_MAX: usize = c_int::MAX as usize;
 
-    /// `readAll`'s read size when `fstat` reports no size (the synchronous `readAll`'s).
-    const READ_CHUNK: usize = 65536;
-
     /// `shutil.COPY_BUFSIZE` on POSIX: the read/write fallback's buffer.
     const COPY_BUFSIZE: usize = 256 * 1024;
 
@@ -431,7 +508,19 @@ mod unix {
                 open_at(libc::AT_FDCWD, &path, flags, mode).map(|fd| Output::Fd(Descriptor(fd.into_raw_fd())))
             }
             Request::Close(fd) => close_raw(fd).map(unit),
-            Request::ReadAll(fd) => read_all(fd).map(Output::Bytes),
+            Request::Read { fd, offset, limit, once } => {
+                let size = stat_fd(fd)?.st_size;
+                if offset != 0 {
+                    // SAFETY: seeking a borrowed descriptor has no memory-safety preconditions.
+                    retry(|| unsafe { libc::lseek(fd, offset, libc::SEEK_SET) })?;
+                }
+                super::read_buffer(size.saturating_sub(offset), limit, once, |ptr, len| read_into(fd, ptr, len))
+                    .map(Output::Bytes)
+            }
+            Request::CopyBytes { source, target, limit } => {
+                super::copy_buffer(limit, COPY_BUFSIZE, |ptr, len| read_into(source, ptr, len), |data| write_all(target, data))
+                    .map(Output::Count)
+            }
             Request::WriteAll { fd, data } => write_all(fd, &data).map(unit),
             Request::Stat { target: StatTarget::Fd(fd), .. } => stat_fd(fd).map(|st| Output::Stat(fields(&st))),
             Request::Stat { target: StatTarget::Path(path), follow } => {
@@ -588,39 +677,6 @@ mod unix {
         retry(|| unsafe { libc::write(fd, data.as_ptr().cast(), data.len().min(IO_MAX)) }).map(|n| n as usize)
     }
 
-    fn reserve(data: &mut Vec<u8>, additional: usize) -> io::Result<()> {
-        data.try_reserve(additional).map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))
-    }
-
-    /// The synchronous `readAll`: `fd` read from its position to end of file, `fstat`'s size per
-    /// read (64 KiB when it reports none). A full buffer is followed by a small probe read, so a
-    /// file of the reported size is read without growing past it.
-    fn read_all(fd: RawFd) -> io::Result<Vec<u8>> {
-        let size = stat_fd(fd)?.st_size;
-        let chunk = if size > 0 { usize::try_from(size).unwrap_or(IO_MAX).min(IO_MAX) } else { READ_CHUNK };
-        let mut data = Vec::new();
-        reserve(&mut data, chunk)?;
-        loop {
-            if data.len() == data.capacity() {
-                let mut probe = [0u8; 32];
-                let count = read_into(fd, probe.as_mut_ptr(), probe.len())?;
-                if count == 0 {
-                    return Ok(data);
-                }
-                reserve(&mut data, chunk.max(count))?;
-                data.extend_from_slice(&probe[..count]);
-                continue;
-            }
-            let spare = data.capacity() - data.len();
-            // SAFETY: the spare capacity starts at `len` and is `spare` bytes long.
-            let count = read_into(fd, unsafe { data.as_mut_ptr().add(data.len()) }, spare)?;
-            if count == 0 {
-                return Ok(data);
-            }
-            // SAFETY: `read` initialized `count <= spare` bytes past `len`.
-            unsafe { data.set_len(data.len() + count) };
-        }
-    }
 
     /// The synchronous `writeAll`: writes until all of `data` is written.
     fn write_all(fd: RawFd, data: &[u8]) -> io::Result<()> {
@@ -966,14 +1022,7 @@ mod unix {
 
     /// `shutil.copyfileobj`: `COPY_BUFSIZE` reads, each written in full.
     fn copy_loop(source: RawFd, target: RawFd) -> io::Result<()> {
-        let mut buffer = vec![0u8; COPY_BUFSIZE];
-        loop {
-            let count = read_into(source, buffer.as_mut_ptr(), buffer.len())?;
-            if count == 0 {
-                return Ok(());
-            }
-            write_all(target, &buffer[..count])?;
-        }
+        super::copy_buffer(usize::MAX, COPY_BUFSIZE, |ptr, len| read_into(source, ptr, len), |data| write_all(target, data)).map(|_| ())
     }
 
     /// `posixpath.realpath(os.path.abspath(path))` once `os.stat` of the absolute path succeeds

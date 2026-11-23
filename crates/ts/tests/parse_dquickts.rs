@@ -532,7 +532,7 @@ fn regex_literals_versus_division() {
     let program = ts::parser::parse(
         "declare const total: number, count: number;\n\
          const re = /ab+c\\/d[/]/gi;\n\
-         const ratio = total / count / 2;\n\
+         const ratio = total! / [count][0]! / 2;\n\
          const avg = (total + count) / 2;",
         &arena,
         Mode::Module,

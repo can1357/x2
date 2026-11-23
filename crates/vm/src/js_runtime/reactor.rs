@@ -461,6 +461,7 @@ enum Target {
 struct Watch {
     target: Target,
     callback: Value,
+    frame: Value,
     refed: bool,
 }
 
@@ -494,6 +495,7 @@ impl Reactor {
         tracer.value(self.attached.get());
         for watch in self.watches.values() {
             tracer.value(watch.callback);
+            tracer.value(watch.frame);
         }
     }
 
@@ -522,10 +524,10 @@ impl Reactor {
         self.poller.wake_fd()
     }
 
-    fn insert(&mut self, target: Target, callback: Value) -> u64 {
+    fn insert(&mut self, target: Target, callback: Value, frame: Value) -> u64 {
         let token = self.next;
         self.next += 1;
-        self.watches.insert(token, Watch { target, callback, refed: true });
+        self.watches.insert(token, Watch { target, callback, frame, refed: true });
         self.refs += 1;
         token
     }
@@ -570,8 +572,9 @@ fn with_reactor<R>(vm: &mut VmThread, body: impl FnOnce(&mut Reactor) -> io::Res
 /// # Errors
 /// The kernel's refusal as a JS system error; allocation failures.
 pub(super) fn watch_fd(vm: &mut VmThread, fd: RawFd, events: i32, callback: Value) -> PyResult<u64> {
+    let frame = host::async_frame(vm);
     let token = with_reactor(vm, |reactor| {
-        let token = reactor.insert(Target::Fd { fd, events: 0 }, callback);
+        let token = reactor.insert(Target::Fd { fd, events: 0 }, callback, frame);
         if let Err(error) = reactor.poller.set_interest(fd, token, 0, events) {
             reactor.remove(token);
             return Err(error);
@@ -592,7 +595,7 @@ pub(super) fn watch_fd(vm: &mut VmThread, fd: RawFd, events: i32, callback: Valu
 /// As [`watch_fd`].
 pub(in crate::js_runtime) fn watch_native(vm: &mut VmThread, fd: RawFd) -> PyResult<u64> {
     let token = with_reactor(vm, |reactor| {
-        let token = reactor.insert(Target::Native { fd }, Value::UNDEFINED);
+        let token = reactor.insert(Target::Native { fd }, Value::UNDEFINED, Value::UNDEFINED);
         if let Err(error) = reactor.poller.set_interest(fd, token, 0, READABLE) {
             reactor.remove(token);
             return Err(error);
@@ -613,8 +616,9 @@ pub(in crate::js_runtime) fn watch_native(vm: &mut VmThread, fd: RawFd) -> PyRes
 /// # Errors
 /// As [`watch_fd`].
 pub(super) fn watch_exit(vm: &mut VmThread, pid: libc::pid_t, callback: Value) -> PyResult<u64> {
+    let frame = host::async_frame(vm);
     let token = with_reactor(vm, |reactor| {
-        let token = reactor.insert(Target::Exit { pid }, callback);
+        let token = reactor.insert(Target::Exit { pid }, callback, frame);
         match reactor.poller.add_exit(pid, token) {
             Ok(ExitWatch::Registered) => {}
             Ok(ExitWatch::AlreadyExited) => reactor.ready.push_back(token),
@@ -713,20 +717,20 @@ pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<
             let mut borrow = cell.borrow_mut();
             let reactor = borrow.as_mut().expect("reactor");
             let watched = reactor.watches.get(&token).and_then(|watch| match watch.target {
-                Target::Fd { events, .. } => Some((watch.callback, Some(events), 0)),
-                Target::Exit { pid } => Some((watch.callback, None, pid)),
+                Target::Fd { events, .. } => Some((watch.callback, watch.frame, Some(events), 0)),
+                Target::Exit { pid } => Some((watch.callback, watch.frame, None, pid)),
                 Target::Native { .. } => None,
             });
             match watched {
                 None => None,
-                Some((callback, Some(events), _)) => {
+                Some((callback, frame, Some(events), _)) => {
                     let wanted = bits & (events | HANGUP | ERROR);
-                    (wanted != 0 && bits & EXITED == 0).then_some((callback, Report::Io(wanted)))
+                    (wanted != 0 && bits & EXITED == 0).then_some((callback, frame, Report::Io(wanted)))
                 }
-                Some((callback, None, pid)) => match reap(pid, false) {
+                Some((callback, frame, None, pid)) => match reap(pid, false) {
                     Some(status) => {
                         reactor.remove(token);
-                        Some((callback, Report::Exit(status)))
+                        Some((callback, frame, Report::Exit(status)))
                     }
                     None => {
                         match reactor.poller.rearm_exit(pid, token) {
@@ -738,16 +742,17 @@ pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<
                 },
             }
         };
-        let Some((callback, report)) = picked else { continue };
+        let Some((callback, frame, report)) = picked else { continue };
         ran = true;
-        abi::rooted(vm, 2, |vm, roots| {
+        abi::rooted(vm, 3, |vm, roots| {
             roots.set(0, callback);
+            roots.set(2, frame);
             let argument = match &report {
                 Report::Io(bits) => int_value(i64::from(*bits)),
                 Report::Exit(status) => exit_value(&mut vm.rt, status)?,
             };
             roots.set(1, argument);
-            host::run_io_callback(vm, callback, argument)
+            host::run_io_callback(vm, hv, frame, callback, argument)
         })?;
     }
     sync_attachment(vm, hv)?;

@@ -16,6 +16,7 @@
 mod case_mapping;
 mod collator;
 mod date_time_format;
+mod display;
 mod display_names;
 mod duration_format;
 mod list_format;
@@ -108,6 +109,7 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
             time_zone::FUNCTIONS,
             collator::FUNCTIONS,
             segmenter::FUNCTIONS,
+            display::FUNCTIONS,
             number_format::FUNCTIONS,
             plural_rules::FUNCTIONS,
             duration_format::FUNCTIONS,

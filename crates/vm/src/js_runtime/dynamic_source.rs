@@ -21,6 +21,7 @@
 
 use abi::{FUNC_SLOT, Value};
 use objects::dict::{self, Dict};
+use objects::list;
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, typeops};
@@ -31,6 +32,7 @@ use super::{
     JS_BUILTINS_KEY, JS_FUNCTION_PROTO_KEY, add_natives, lazy_globals, name, put, rust_text,
     state_rt, syntax_error, type_namespace, type_rt, vm_of,
 };
+use crate::code::Code;
 use crate::function::{self, FunctionField};
 use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
@@ -185,6 +187,24 @@ fn caller_namespaces(rt: &mut Rt) -> (Value, Value) {
 /// Runs global code `code`: its one environment cell holds the global object as `this`,
 /// and the global `var`/function names it declares exist before it runs.
 fn run_global(rt: &mut Rt, code: ts::dynamic::EvalCode) -> PyResult<Value> {
+    // Indirect eval and Function called by a vm.Script see that Script's global
+    // environment, not the module that installed the shared native constructors.
+    // Script frames carry the name-resolution proxy as globals and the actual
+    // global object (independent of its writable `globalThis` property) as builtins.
+    let (environment, object) = caller_namespaces(rt);
+    if super::proxy::is_proxy(rt, environment) {
+        for declared in &code.global_vars {
+            let key = super::new_str(rt, declared)?;
+            if !super::proxy::has(rt, object, key)? {
+                super::proxy::set(rt, object, key, Value::UNDEFINED, object)?;
+            }
+        }
+        let this = crate::cell::new(rt, object)?.value(rt);
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, this);
+            run(rt, code.unit, environment, object, &[this])
+        });
+    }
     let globals = state_rt(rt, &JS_BUILTINS_KEY);
     let Some(storage) = Gc::<Dict>::exact(globals) else {
         return Err(rt.raise(Exc::SystemError, "the JavaScript runtime is not installed"));
@@ -212,8 +232,12 @@ fn run(
     builtins: Value,
     cells: &[Value],
 ) -> PyResult<Value> {
+    let unit = crate::code::load_owned(vm_of(rt), unit)?;
+    run_loaded(rt, unit, globals, builtins, cells)
+}
+
+fn run_loaded(rt: &mut Rt, unit: Gc<Code>, globals: Value, builtins: Value, cells: &[Value]) -> PyResult<Value> {
     crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
-        let unit = crate::code::load_owned(vm, unit)?;
         roots.set(0, unit.value(&vm.rt));
         let function = function::new(vm, unit, globals, builtins)?;
         roots.set(1, function.value(&vm.rt));
@@ -223,6 +247,87 @@ fn run(
         }
         let function = function.value(&vm.rt);
         call::call(&mut vm.rt, function, &[], Value::NONE)
+    })
+}
+
+static SCRIPT_MODULE: StateKey = StateKey::new("js.vm.module");
+static SCRIPT_UNITS: StateKey = StateKey::new("js.vm.compiled");
+static SCRIPT_FUNCTIONS: &[MethodDef] = &[
+    MethodDef::method("compileScript", NativeFn::JsTwoArgs(compile_script)),
+    MethodDef::method("executeScript", NativeFn::Positional { min: 3, max: 3, f: execute_script }),
+];
+
+/// The JS facade owns context and declaration bookkeeping; the native side compiles
+/// once and retains the executable unit for as long as its declaration record is live.
+pub(super) fn script_module(vm: &mut VmThread) -> PyResult<Value> {
+    let cached = vm.state(&SCRIPT_MODULE);
+    if !cached.is_unbound() {
+        return Ok(cached);
+    }
+    let units = super::weak_collections::new_map(&mut vm.rt)?;
+    vm.set_state(&SCRIPT_UNITS, units);
+    crate::scratch::rooted(vm, 1, |vm, roots| {
+        let module = dict::new(&mut vm.rt)?;
+        roots.set(0, module);
+        add_natives(&mut vm.rt, Gc::<Dict>::exact(module).expect("fresh dict"), SCRIPT_FUNCTIONS)?;
+        vm.set_state(&SCRIPT_MODULE, module);
+        Ok(module)
+    })
+}
+
+fn compile_script(rt: &mut Rt, _: Value, source: Value, filename: Value) -> PyResult<Value> {
+    let (Some(source), Some(filename)) = (Gc::<Str>::exact(source), Gc::<Str>::exact(filename)) else {
+        return Err(super::type_error(rt, "script source and filename must be strings"));
+    };
+    let (script, strict) = ts::dynamic::compile_script(
+        &super::borrowed_rust_text(&source), &super::borrowed_rust_text(&filename),
+    ).map_err(|error| compile_error(rt, &error))?;
+    abi::rooted(rt, 2, |rt, roots| {
+        let record = dict::new(rt)?;
+        roots.set(0, record);
+        let storage = Gc::<Dict>::exact(record).expect("fresh dict");
+        let unit = crate::code::load_owned(vm_of(rt), script.unit)?.value(rt);
+        let units = state_rt(rt, &SCRIPT_UNITS);
+        super::weak_collections::put(rt, units, record, unit)?;
+        put(rt, storage, "strict", Value::from_bool(strict))?;
+        let vars = list::with_capacity(rt, script.global_vars.len())?;
+        roots.set(1, vars.value(rt));
+        put(rt, storage, "vars", vars.value(rt))?;
+        for name in &script.global_vars {
+            let name = super::new_str(rt, name)?;
+            list::append(rt, vars, name)?;
+        }
+        let lexicals = list::with_capacity(rt, script.global_lexicals.len() * 2)?;
+        roots.set(1, lexicals.value(rt));
+        put(rt, storage, "lexicals", lexicals.value(rt))?;
+        for (name, immutable) in &script.global_lexicals {
+            let name = super::new_str(rt, name)?;
+            list::append(rt, lexicals, name)?;
+            list::append(rt, lexicals, Value::from_bool(*immutable))?;
+        }
+        Ok(record)
+    })
+}
+
+fn execute_script(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let units = state_rt(rt, &SCRIPT_UNITS);
+    let code = super::weak_collections::get(rt, units, args[0])?
+        .and_then(Gc::<Code>::downcast)
+        .ok_or_else(|| super::type_error(rt, "invalid compiled script"))?;
+    let globals = args[1];
+    if !super::proxy::is_proxy(rt, globals) {
+        return Err(super::type_error(rt, "invalid script environment"));
+    }
+    if !super::is_js_object(args[2]) {
+        return Err(super::type_error(rt, "invalid script global"));
+    }
+    if code.free_count() == 0 {
+        return run_loaded(rt, code, globals, args[2], &[]);
+    }
+    let this = crate::cell::new(rt, args[2])?.value(rt);
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, this);
+        run_loaded(rt, code, globals, args[2], &[this])
     })
 }
 

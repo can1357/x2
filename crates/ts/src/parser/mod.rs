@@ -47,6 +47,18 @@ pub fn parse_with_jsx<'a>(
     dialect: Dialect,
     jsx: Option<&JsxOptions>,
 ) -> Result<Program<'a>, CompileError> {
+    parse_source(source, arena, mode, dialect, jsx, None)
+}
+
+/// Transpiled files can have CommonJS top-level returns (including eval cell fragments).
+pub(crate) fn parse_source<'a>(
+    source: &'a str,
+    arena: &'a ParseArena,
+    mode: Mode,
+    dialect: Dialect,
+    jsx: Option<&JsxOptions>,
+    output_attributes: Option<&mut Vec<Span>>,
+) -> Result<Program<'a>, CompileError> {
     let mut parser = match jsx {
         None => Parser::new(crate::lexer::lex(source, arena)?, arena, mode, dialect),
         Some(options) => {
@@ -61,6 +73,10 @@ pub fn parse_with_jsx<'a>(
             parser
         }
     };
+    // The bytecode backend needs only the loader's `type` attribute. Source output
+    // must also preserve attributes it doesn't interpret for downstream resolvers.
+    parser.in_function = output_attributes.is_some();
+    parser.output_attributes = output_attributes.as_ref().map(|_| Vec::new());
     let mut body = parser.parse_program_body()?;
     if let Some(state) = &parser.jsx {
         let mut imports = state.imports();
@@ -68,6 +84,9 @@ pub fn parse_with_jsx<'a>(
             imports.extend(body);
             body = imports;
         }
+    }
+    if let Some(attributes) = output_attributes {
+        *attributes = parser.output_attributes.take().unwrap_or_default();
     }
     Ok(Program {
         body: body.into_bump_slice(),
@@ -151,6 +170,7 @@ struct Parser<'a> {
     has_export: bool,
     /// How JSX lowers, in a JSX file.
     jsx: Option<jsx::JsxState<'a>>,
+    output_attributes: Option<Vec<Span>>,
 }
 
 impl<'a> Parser<'a> {
@@ -177,6 +197,7 @@ impl<'a> Parser<'a> {
             value_refs: Vec::new(),
             import_aliases: Vec::new(),
             has_export: false,
+            output_attributes: None,
             jsx: None,
         }
     }

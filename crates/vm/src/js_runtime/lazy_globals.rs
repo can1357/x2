@@ -37,6 +37,7 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("ReadableStreamBYOBRequest", "internal:web", "ReadableStreamBYOBRequest"),
     ("ReadableStreamDefaultController", "internal:web", "ReadableStreamDefaultController"),
     ("ReadableStreamDefaultReader", "internal:web", "ReadableStreamDefaultReader"),
+    ("Request", "internal:fetch/request", "Request"),
     ("ResolveMessage", "internal:resolve-message", "ResolveMessage"),
     ("Response", "internal:web", "Response"),
     ("TextDecoder", "internal:encoding", "TextDecoder"),
@@ -52,6 +53,7 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("WritableStreamDefaultController", "internal:web", "WritableStreamDefaultController"),
     ("WritableStreamDefaultWriter", "internal:web", "WritableStreamDefaultWriter"),
     ("crypto", "node:crypto", "webcrypto"),
+    ("fetch", "internal:fetch/transport", "fetch"),
     ("performance", "node:perf_hooks", "performance"),
     ("process", "node:process", "default"),
 ];

@@ -1,0 +1,51 @@
+["#f5e0ac","\u001b[38;2;245;224;172m","\u001b[38;5;223m","\u001b[91m"]
+["#6c8df4","\u001b[38;2;108;141;244m","\u001b[38;5;69m","\u001b[94m"]
+["#aabbcc","\u001b[38;2;170;187;204m","\u001b[38;5;146m","\u001b[94m"]
+["#020101","\u001b[38;2;2;1;1m","\u001b[38;5;16m","\u001b[30m"]
+["#080808","\u001b[38;2;8;8;8m","\u001b[38;5;232m","\u001b[30m"]
+["#808080","\u001b[38;2;128;128;128m","\u001b[38;5;244m","\u001b[37m"]
+["#5f8700","\u001b[38;2;95;135;0m","\u001b[38;5;64m","\u001b[32m"]
+css "#aabbcc80"
+hex "#aabbcc"
+HEX "#AABBCC"
+rgb "rgb(170, 187, 204)"
+rgba "rgba(170, 187, 204, 0.5019608)"
+hsl "hsl(210, 25%, 73.333336%)"
+lab "lab(74.96889% -3.3985972 -10.696638)"
+number 11189196
+[rgb] [170,187,204]
+[rgba] [170,187,204,128]
+[r,g,b,a] [170,187,204,128]
+{rgb} {"r":170,"g":187,"b":204}
+{r,g,b} {"r":170,"g":187,"b":204}
+{rgba} {"r":170,"g":187,"b":204,"a":0.501960813999176}
+ansi_256 "\u001b[38;5;146m"
+ansi256 "\u001b[38;5;146m"
+ansi_16 "\u001b[94m"
+ansi_16m "\u001b[38;2;170;187;204m"
+ansi-24bit "\u001b[38;2;170;187;204m"
+ansi-truecolor "\u001b[38;2;170;187;204m"
+["#2341","#223344",[34,51,68,17]]
+["#000123","#000123",[0,1,35,255]]
+["#fff","#ffffff",[255,255,255,255]]
+["#001234","#001234",[0,18,52,255]]
+["#ff000750","#ff0007",[255,0,7,80]]
+["#0203047f","#020304",[2,3,4,127]]
+["#01050a","#01050a",[1,5,10,255]]
+["red","#ff0000",[255,0,0,255]]
+["#0000","#000000",[0,0,0,0]]
+["#00f","#0000ff",[0,0,255,255]]
+["currentColor","currentColor","currentColor"]
+["light-dark(red, #00f)","light-dark(red, #00f)","light-dark(red, #00f)"]
+["color(display-p3 .5 0 1)","color(display-p3 .5 0 1)","color(display-p3 .5 0 1)"]
+["lab(29.5683% 68.2874 -112.03)","#0000ff",[0,0,255,255]]
+["oklab(45.2% -.032 -.312)","#0200ff",[2,0,255,255]]
+[null,null,null]
+[null,null,null]
+[null,null,null]
+TypeError ERR_INVALID_ARG_TYPE Expected input to be a string, number, or object for 'color'.
+TypeError ERR_INVALID_ARG_TYPE Expected format to be a string for 'color'.
+TypeError ERR_INVALID_ARG_TYPE format must be one of '[r,g,b,a]', '[rgb]', '[rgba]', '{r,g,b}', '{rgb}', '{rgba}', 'ansi_256', 'ansi-256', 'ansi_16', 'ansi-16', 'ansi_16m', 'ansi-16m', 'ansi-24bit', 'ansi-truecolor', 'ansi', 'ansi256', 'css', 'hex', 'HEX', 'hsl', 'lab', 'number', 'rgb' or 'rgba'
+Error - Expected array length 3 or 4
+TypeError ERR_INVALID_ARG_TYPE Expected b to be a integer for 'color'.
+TypeError ERR_INVALID_ARG_TYPE Expected [1] to be a integer for 'color'.

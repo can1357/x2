@@ -54,6 +54,8 @@ pub struct EvalCode {
     /// The global object properties the code declares with `var` or `function`: those it
     /// lacks are defined as `undefined` before the body runs.
     pub global_vars: Vec<Rc<str>>,
+    /// Persistent top-level lexical declarations of a Script, with `true` for `const`.
+    pub global_lexicals: Vec<(Rc<str>, bool)>,
 }
 
 /// Compiles eval code `source` for `scope`.
@@ -67,7 +69,18 @@ pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileE
         Scope::Direct(environment) => (environment, false),
         Scope::Global => (GLOBAL_ENVIRONMENT, !has_use_strict(&program, source)),
     };
-    compile_program(program, source, &arena, environment, global)
+    compile_program(program, source, &arena, environment, global, None)
+}
+
+/// Compiles a `node:vm` Script without running it. Unlike indirect eval, a Script
+/// introduces global declarations even in strict mode and keeps lexical declarations
+/// in the context's declarative environment.
+pub fn compile_script(source: &str, filename: &str) -> Result<(EvalCode, bool), CompileError> {
+    let arena = crate::ParseScratch::new();
+    let program = parser::parse(source, &arena, Mode::Script, Dialect::JavaScript)?;
+    let strict = has_use_strict(&program, source);
+    let code = compile_program(program, source, &arena, GLOBAL_ENVIRONMENT, true, Some(filename))?;
+    Ok((code, strict))
 }
 
 /// Compiles the function `CreateDynamicFunction` makes from the parameter text `params`
@@ -94,7 +107,7 @@ pub fn compile_function(params: &str, body: &str) -> Result<EvalCode, CompileErr
         func.name = None;
         program.body = arena.alloc_slice_copy(&[Stmt::Expr(Expr::FuncExpr(func), *span)]);
     }
-    let mut code = compile_program(program, &source, &arena, GLOBAL_ENVIRONMENT, false)?;
+    let mut code = compile_program(program, &source, &arena, GLOBAL_ENVIRONMENT, false, None)?;
     if let Some(function) = code.unit.children.first_mut() {
         function.name = "anonymous".into();
         function.qualname = "anonymous".into();
@@ -138,6 +151,7 @@ fn compile_program<'a>(
     arena: &'a ParseArena,
     environment: &str,
     global_vars: bool,
+    script_filename: Option<&str>,
 ) -> Result<EvalCode, CompileError> {
     let outer: Outer = scope::parse_outer(environment).ok_or_else(|| CompileError {
         message: "internal compiler error: malformed eval environment".into(),
@@ -149,20 +163,21 @@ fn compile_program<'a>(
         arena,
     };
     program.body = completion.body(program.body);
-    let analysis = scope::analyze_eval(&program, &outer, global_vars)?;
+    let analysis = scope::analyze_eval(&program, &outer, global_vars, script_filename.is_some())?;
     let unit = codegen::dynamic::compile_eval_unit(
         program.body,
         &analysis.table,
         analysis.body,
         analysis.home,
         source,
-        FILENAME,
+        script_filename.unwrap_or(FILENAME),
     )?;
     let unit = crate::verified(unit)?;
     Ok(EvalCode {
         unit,
         cells: analysis.cells,
         global_vars: analysis.global_vars,
+        global_lexicals: analysis.global_lexicals,
     })
 }
 

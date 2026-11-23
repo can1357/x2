@@ -205,6 +205,39 @@ export function randomUUID(options?: unknown): string {
 	return serializeUUID(uuidData, uuidBatch * 16);
 }
 
+let lastTimestamp = -1;
+let sequence = 0;
+let logicalMs = 0;
+
+/** RFC 9562 UUIDv7: a 48-bit millisecond timestamp and a monotonic sub-millisecond counter. */
+export function randomUUIDv7(encodingOrTime?: unknown, timestamp?: unknown): string | Buffer {
+	const encoding = typeof encodingOrTime === "string" ? encodingOrTime.toLowerCase() : "hex";
+	const time = timestamp !== undefined || typeof encodingOrTime === "string" ? timestamp : encodingOrTime;
+	const ms = time === undefined ? Date.now() : time instanceof Date ? time.getTime() : time;
+	if (typeof ms !== "number") throw new TypeError(`The "timestamp" property must be of type number. Received ${typeof ms}`);
+	if (!(ms >= 0 && ms <= 0xffffffffffff)) throw new RangeError(`The value of "timestamp" is out of range. It must be >= 0 and <= 281474976710655. Received ${ms}`);
+	if (!Number.isInteger(ms)) throw new TypeError('The "timestamp" property must be of type integer. Received number');
+	const bytes = Buffer.allocUnsafe(16);
+	fillRandom(bytes, 0, bytes.length);
+	if (ms !== lastTimestamp || ++sequence > 0xfff) {
+		logicalMs = ms !== lastTimestamp ? ms : logicalMs + 1;
+		sequence = ((bytes[6] & 7) << 8) | bytes[7];
+		lastTimestamp = ms;
+	}
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	view.setUint16(0, Math.floor(logicalMs / 0x100000000));
+	view.setUint32(2, logicalMs);
+	view.setUint16(6, 0x7000 | sequence);
+	bytes[8] = 0x80 | (bytes[8] & 0x3f);
+	if (encoding === "buffer") return bytes;
+	if (encoding !== "hex") {
+		if (!Buffer.isEncoding(encoding)) throw new TypeError("Encoding must be one of base64, base64url, hex, or buffer");
+		return bytes.toString(encoding);
+	}
+	const hex = bytes.toString("hex");
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 /** Web Crypto `getRandomValues`: integer typed arrays of at most 65536 bytes, filled in place. */
 export function getRandomValues<T>(data: T): T {
 	if (

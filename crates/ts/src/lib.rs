@@ -20,6 +20,7 @@
 pub mod ast;
 pub mod codegen;
 pub mod dynamic;
+pub mod emit_js;
 mod jsx_entities;
 pub mod lexer;
 pub mod parser;

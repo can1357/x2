@@ -19,6 +19,7 @@ pub(crate) mod asyncfn;
 mod bigint;
 mod brotli;
 mod bun_test_native;
+mod transpiler;
 pub(crate) mod call_errors;
 pub mod buffers;
 mod callback;
@@ -71,6 +72,8 @@ mod reactor;
 mod net_native;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spawn_native;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod color;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod worker;
 mod trace_leaf;
@@ -1441,6 +1444,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:fs" {
         return fs_native::module(vm_of(rt));
     }
+    if spec == "internal:transpiler" {
+        return transpiler::module(vm_of(rt));
+    }
     if spec == "internal:bun-test-native" {
         return bun_test_native::module(vm_of(rt));
     }
@@ -1459,6 +1465,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:types" {
         return proxy::types_module(vm_of(rt));
+    }
+    if spec == "internal:vm" {
+        return dynamic_source::script_module(vm_of(rt));
     }
     if spec == "internal:jsc" {
         return jsc::module(vm_of(rt));

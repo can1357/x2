@@ -94,6 +94,13 @@ fn resolved(rt: &mut Rt, value: Value, name: Value, namespace: Value) -> PyResul
 }
 
 fn global_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
+    // A node:vm Script carries its context's environment Proxy instead of a module
+    // dictionary. Its get trap resolves lexical bindings and global object properties
+    // (or raises ReferenceError); it must not fall back to the host's builtins.
+    let globals = function.globals();
+    if function.code().has_flags(CodeFlags::JS) && crate::js_runtime::proxy::is_proxy(rt, globals) {
+        return crate::js_runtime::proxy::get(rt, globals, name, globals);
+    }
     for namespace in [function.globals(), function.builtins()] {
         let found = if let Some(map) = Gc::<Dict>::exact(namespace)
             && dict::has_accessors(map)
@@ -899,6 +906,9 @@ rt_path!(store_global(name: Value, value: Value) rt => {
     // SAFETY: the published base has a live function header.
     let globals = unsafe { function_at(rt.th.base) }.globals();
     let Some(globals) = Gc::<Dict>::downcast(globals) else {
+        if crate::js_runtime::proxy::is_proxy(rt, globals) {
+            return unit_to_abi(crate::js_runtime::proxy::set(rt, globals, name, value, globals).map(|_| ()));
+        }
         return unit_to_abi(Err(read_only_globals(rt, "assignment")));
     };
     unit_to_abi(dict::setitem(rt, globals, name, value))

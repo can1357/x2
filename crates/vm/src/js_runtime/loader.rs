@@ -28,7 +28,7 @@ use objects::string::Str;
 use objects::{Gc, PyResult, Raised, Rt};
 
 use super::resolve::{self, Failure, Kind, Resolved};
-use super::{JS_BUILTINS_KEY, call_this, library, load_path, modules, name, new_str, number_value, rust_text, vm_of};
+use super::{JS_BUILTINS_KEY, call_this, library, load_path, modules, name, new_str, rust_text, tsconfig, vm_of};
 use crate::registry::StateKey;
 use crate::state::VmThread;
 
@@ -382,10 +382,7 @@ pub(crate) fn data_value(vm: &mut VmThread, path: &str, loader: Loader) -> PyRes
             let source = new_str(&mut vm.rt, text)?;
             call_this(&mut vm.rt, parse, json, &[source])
         }
-        Loader::Jsonc => match resolve::Json::parse(text) {
-            Some(json) => json_value(&mut vm.rt, &json),
-            None => Err(super::syntax_error(&mut vm.rt, format_args!("Invalid JSONC in {path}"))),
-        },
+        Loader::Jsonc => tsconfig::decode_jsonc(&mut vm.rt, text),
         Loader::Toml => {
             let tomllib = new_str(&mut vm.rt, "tomllib")?;
             let tomllib = crate::import::import_module(vm, tomllib)?;
@@ -398,39 +395,6 @@ pub(crate) fn data_value(vm: &mut VmThread, path: &str, loader: Loader) -> PyRes
     }
 }
 
-/// A JS value for a parsed JSON value.
-fn json_value(rt: &mut Rt, json: &resolve::Json) -> PyResult<Value> {
-    Ok(match json {
-        resolve::Json::Null => Value::NONE,
-        resolve::Json::Bool(value) => Value::from_bool(*value),
-        resolve::Json::Number(value) => number_value(*value),
-        resolve::Json::String(text) => new_str(rt, text)?,
-        resolve::Json::Array(items) => {
-            let out = list::with_capacity(rt, items.len())?;
-            rooted(rt, 1, |rt, roots| {
-                roots.set(0, out.value(rt));
-                for item in items {
-                    let value = json_value(rt, item)?;
-                    list::append(rt, out, value)?;
-                }
-                Ok(roots[0])
-            })?
-        }
-        resolve::Json::Object(entries) => {
-            let out = dict::new(rt)?;
-            rooted(rt, 1, |rt, roots| {
-                roots.set(0, out);
-                let target = Gc::<Dict>::exact(out).expect("fresh dict");
-                for (key, value) in entries {
-                    let key = new_str(rt, key)?;
-                    let value = json_value(rt, value)?;
-                    super::properties::define_data(rt, target, key, value)?;
-                }
-                Ok(roots[0])
-            })?
-        }
-    })
-}
 
 /// Bun's `ResolveMessage` for `specifier`, imported from `referrer`, that failed with
 /// `failure`, raised as a thrown JS value.

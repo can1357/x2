@@ -1,0 +1,33 @@
+// Oracle: `bun tests/ts/node/console.test.ts` and `x2 tests/ts/node/console.test.ts` print the same stdout.
+import globalConsole, { Console } from "node:console";
+import { Writable } from "node:stream";
+
+let out = "";
+let err = "";
+const stdout = new Writable({ write(chunk, _encoding, cb) { out += chunk.toString("utf8"); cb(); } });
+const stderr = new Writable({ write(chunk, _encoding, cb) { err += chunk.toString("utf8"); cb(); } });
+const c = new Console({ stdout, stderr, colorMode: false, groupIndentation: 3 });
+const other = new Console(stderr);
+const { log } = c;
+log("%s %d %i %f %j %%", "ok", "7", "2x", "3.5!", { yes: true });
+c.group("group %d", 1);
+other.log("separate");
+c.info("first\nsecond");
+c.groupCollapsed();
+c.warn("%s", "warning");
+c.groupEnd();
+c.error("failure", 2);
+c.groupEnd();
+c.assert(false, "problem %d", 3);
+c.count("x");
+c.countReset("x");
+c.count("x");
+c.table([{ name: "Ada", points: 12 }, { name: "界", active: true }, null]);
+c.table({ a: { x: "first" }, z: { y: "last" } }, ["y", "x", "never"]);
+c.table(new Map([["tag", 3]]));
+c.table(new Set(["red", "blue"]));
+c.table([]);
+c.table("literal");
+console.log(globalConsole === console, globalConsole.Console === Console);
+console.log(out);
+console.log(err);

@@ -236,6 +236,9 @@ pub struct EvalScope<'p> {
     /// The `var` and function names that are properties of the global object (global
     /// code that is not strict), for the caller to define before the body runs.
     pub global_vars: Vec<Rc<str>>,
+    /// Script lexical bindings (name and immutability); these live across executions but
+    /// are not properties of the context's global object.
+    pub global_lexicals: Vec<(Rc<str>, bool)>,
 }
 
 /// Analyzes the `eval` code `program` in the environment `outer`. With `global_vars`, the
@@ -244,6 +247,7 @@ pub fn analyze_eval<'p>(
     program: &Program<'p>,
     outer: &'p Outer,
     global_vars: bool,
+    script_lexicals: bool,
 ) -> Result<EvalScope<'p>, CompileError> {
     let mut analyzer = Analyzer {
         t: ScopeTable::default(),
@@ -301,6 +305,7 @@ pub fn analyze_eval<'p>(
     analyzer.pop_frame();
 
     let mut names = Vec::new();
+    let mut lexicals = Vec::new();
     if global_vars {
         let declared = std::mem::take(&mut analyzer.t.funcs[body].body_bindings);
         for binding in declared {
@@ -312,6 +317,9 @@ pub fn analyze_eval<'p>(
                 if entry.kind == BindKind::Function {
                     analyzer.t.funcs[body].body_bindings.push(binding);
                 }
+            } else if script_lexicals && matches!(entry.kind, BindKind::Let | BindKind::Const | BindKind::Class) {
+                entry.global = true;
+                lexicals.push((Rc::from(&*entry.name), entry.kind == BindKind::Const));
             } else {
                 analyzer.t.funcs[body].body_bindings.push(binding);
             }
@@ -352,6 +360,7 @@ pub fn analyze_eval<'p>(
         cells,
         home,
         global_vars: names,
+        global_lexicals: lexicals,
     })
 }
 

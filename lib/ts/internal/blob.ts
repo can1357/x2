@@ -43,10 +43,13 @@ export interface BlobStore {
 	readonly kind: string;
 	/** The store's size in bytes. */
 	readonly size: number;
+	readonly lastModified?: number;
+	readonly reference?: { path: string } | { fd: number };
 	/** The bytes `[offset, offset + length)`, or `null` when they can only be read asynchronously. */
 	readSync(offset: number, length: number): Uint8Array | null;
 	/** The bytes `[offset, offset + length)`. */
 	read(offset: number, length: number): Promise<Uint8Array>;
+	stream?(offset: number, length: number): ReadableStreamInternal;
 	/** BunFile operations; absent on a bytes store. */
 	exists?(): Promise<boolean>;
 	stat?(): Dynamic;
@@ -82,9 +85,12 @@ type Part = { store: BlobStore; offset: number; length: number };
 /** `lastModified` of a blob that is not a file (2^52 - 1, as Bun reports). */
 const NOT_A_FILE_TIME = 4503599627370495;
 
+/** Bun's unresolved file length. Slicing uses this bound until size or exists() resolves it. */
+export const UNKNOWN_FILE_SIZE = 4503599627370495;
+
 export class BlobInternal {
 	parts: Part[];
-	size: number;
+	rawSize: number;
 	type: string;
 	/** Whether `type` is one of Bun's interned names (a slice without a type of its own keeps it). */
 	typeKnown: boolean;
@@ -97,9 +103,20 @@ export class BlobInternal {
 
 	constructor(parts: Part[], size: number, type: string, typeKnown = type !== "" && (isKnownMimeType(type) || isCanonicalMimeType(type))) {
 		this.parts = parts;
-		this.size = size;
+		this.rawSize = size;
 		this.type = type;
 		this.typeKnown = typeKnown;
+	}
+
+	get size(): number {
+		if (this.rawSize === UNKNOWN_FILE_SIZE) {
+			const part = this.parts[0];
+			if (part?.store.kind === "file") {
+				this.rawSize = part.store.size;
+				this.parts = [{ store: part.store, offset: part.offset, length: this.rawSize }];
+			}
+		}
+		return this.rawSize;
 	}
 }
 
@@ -120,6 +137,12 @@ export function isBlob(value: unknown): value is Blob {
 }
 
 const CREATE = Symbol("create");
+const FILE_REFERENCE = Symbol.for("x2.bun.file.reference");
+
+function attachFileReference(object: Blob, internal: BlobInternal): void {
+	const reference = internal.parts.length === 1 ? internal.parts[0].store.reference : undefined;
+	if (reference !== undefined) Object.defineProperty(object, FILE_REFERENCE, { value: reference });
+}
 
 /**
  * Bun's normalization of a `type` option: printable ASCII only (anything else is ""), a known
@@ -161,9 +184,11 @@ function collectParts(sequence: Dynamic): { parts: Part[]; size: number } {
 		if (element === undefined || element === null) continue;
 		const blob = blobOf(element);
 		if (blob !== undefined) {
+			// Bun preserves a lone disk store, but only in-memory bytes participate in joins.
+			if (blob.parts.length === 1 && blob.parts[0].store.kind === "file" && sequence.length !== 1) continue;
 			flush();
 			for (const part of blob.parts) parts.push(part);
-			size += blob.size;
+			size += blob.rawSize;
 		} else if (typeof element === "string") {
 			addBytes(utf8(element));
 		} else if (ArrayBuffer.isView(element) || isAnyArrayBuffer(element)) {
@@ -219,7 +244,11 @@ export function blobBytesSync(blob: BlobInternal): Uint8Array | null {
 export function blobBytes(blob: BlobInternal): Promise<Uint8Array> {
 	const bytes = blobBytesSync(blob);
 	if (bytes !== null) return Promise.resolve(bytes);
-	return Promise.all(blob.parts.map((part) => part.store.read(part.offset, part.length))).then((chunks) => concatBytes(chunks, blob.size));
+	if (blob.parts.length === 1) {
+		const part = blob.parts[0];
+		return part.store.read(part.offset, part.length);
+	}
+	return Promise.all(blob.parts.map((part) => part.store.read(part.offset, part.length))).then((chunks) => concatBytes(chunks));
 }
 
 /** A copy of the blob's bytes the caller owns. */
@@ -249,7 +278,7 @@ export function createFile(bytes: Uint8Array, name: string | undefined, type: st
 
 /** A copy of `blob` sharing its stores, named `name` (FormData entries). */
 export function renamedBlob(blob: BlobInternal, name: string | undefined): Blob {
-	const copy = new BlobInternal(blob.parts, blob.size, blob.type, blob.typeKnown);
+	const copy = new BlobInternal(blob.parts, blob.rawSize, blob.type, blob.typeKnown);
 	copy.name = name;
 	copy.lastModified = blob.isFile ? blob.lastModified : 0;
 	copy.isFile = true;
@@ -258,6 +287,8 @@ export function renamedBlob(blob: BlobInternal, name: string | undefined): Blob 
 
 /** A stream over the blob's contents: one `Uint8Array` chunk (a default stream, as in Bun). */
 export function blobStream(blob: BlobInternal): ReadableStreamInternal {
+	const part = blob.parts.length === 1 ? blob.parts[0] : undefined;
+	if (part?.store.stream !== undefined) return part.store.stream(part.offset, part.length);
 	let stream!: ReadableStreamInternal;
 	let started = false;
 	stream = createReadableStream(
@@ -319,6 +350,7 @@ export class Blob {
 	constructor(blobParts: Dynamic = undefined, options: Dynamic = undefined) {
 		if (blobParts === CREATE) {
 			this.#b = options as BlobInternal;
+			attachFileReference(this, this.#b);
 			this.#b.object = this;
 			return;
 		}
@@ -335,9 +367,12 @@ export class Blob {
 			}
 			type = blobTypeOf(options.type);
 		}
-		const internal = new BlobInternal(parts, size, type.type, type.known);
+		const disk = parts.length === 1 && parts[0].store.kind === "file" ? blobOf(blobParts[0]) : undefined;
+		const internal = new BlobInternal(parts, size, type.type || disk?.type || "", type.known || (!type.type && disk?.typeKnown === true));
+		internal.name = disk?.name;
 		internal.object = this;
 		this.#b = internal;
+		if (disk !== undefined) attachFileReference(this, internal);
 	}
 
 	get size(): number {
@@ -367,13 +402,13 @@ export class Blob {
 	get lastModified(): number {
 		const blob = blobOf(this);
 		if (blob === undefined) throw receiverError("lastModified");
-		return blob.lastModified;
+		return blob.parts.length === 1 ? blob.parts[0].store.lastModified ?? blob.lastModified : blob.lastModified;
 	}
 
 	slice(start: unknown = undefined, end: unknown = undefined, contentType: unknown = undefined): Blob {
 		const blob = blobOf(this);
 		if (blob === undefined) throw receiverError("slice");
-		if (blob.size === 0) return new Blob(CREATE, new BlobInternal([], 0, ""));
+		if (blob.rawSize === 0) return new Blob(CREATE, new BlobInternal([], 0, ""));
 		// Bun takes a string in the first or second position as the content type.
 		let first = start;
 		let second = end;
@@ -386,7 +421,7 @@ export class Blob {
 			typeArgument = second;
 			second = undefined;
 		}
-		const size = blob.size;
+		const size = blob.rawSize === Infinity ? UNKNOWN_FILE_SIZE : blob.rawSize;
 		const from = relativeIndex(first, size, 0);
 		const to = relativeIndex(second, size, size);
 		const length = Math.max(to - from, 0);
@@ -397,7 +432,11 @@ export class Blob {
 			type = blob.type;
 			known = true;
 		}
-		const sliced = new BlobInternal(sliceParts(blob.parts, from, from + length), length, type, known);
+		const part = blob.parts.length === 1 ? blob.parts[0] : undefined;
+		const parts = part?.store.kind === "file"
+			? [{ store: part.store, offset: part.offset + from, length }]
+			: sliceParts(blob.parts, from, from + length);
+		const sliced = new BlobInternal(parts, length, type, known);
 		sliced.name = blob.name;
 		sliced.lastModified = blob.lastModified;
 		sliced.isFile = blob.isFile;
@@ -454,7 +493,13 @@ export class Blob {
 		const blob = blobOf(this);
 		if (blob === undefined) return Promise.reject(receiverError("exists"));
 		const store = fileStore(blob, "exists");
-		return store === undefined ? Promise.resolve(true) : (store.exists as () => Promise<boolean>)();
+		if (store === undefined) return Promise.resolve(true);
+		// Like size, exists resolves the unbounded range even for a nonexistent file.
+		const result = (store.exists as () => Promise<boolean>)();
+		return result.then((present) => {
+			if (blob.rawSize === UNKNOWN_FILE_SIZE) void blob.size;
+			return present;
+		});
 	}
 
 	stat(): unknown {
@@ -518,7 +563,8 @@ export const File = function File(this: unknown, fileBits: Dynamic, fileName: Dy
 			lastModified = Number.isNaN(time) ? 0 : time;
 		}
 	}
-	const internal = new BlobInternal(parts, size, type.type, type.known);
+	const disk = parts.length === 1 && parts[0].store.kind === "file" ? blobOf(fileBits[0]) : undefined;
+	const internal = new BlobInternal(parts, size, type.type || disk?.type || "", type.known || (!type.type && disk?.typeKnown === true));
 	internal.name = String(fileName);
 	internal.lastModified = lastModified;
 	internal.isFile = true;
@@ -559,7 +605,7 @@ setLength(File, 2);
 registerHostCloner((value: unknown) => {
 	const blob = blobOf(value);
 	if (blob === undefined) return undefined;
-	const copy = new BlobInternal(blob.parts, blob.size, blob.type, blob.typeKnown);
+	const copy = new BlobInternal(blob.parts, blob.rawSize, blob.type, blob.typeKnown);
 	copy.name = blob.name;
 	copy.lastModified = blob.lastModified;
 	copy.isFile = blob.isFile;

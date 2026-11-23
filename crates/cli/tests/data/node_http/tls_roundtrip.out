@@ -1,0 +1,4 @@
+trusted upgrade: true h2 reply:ping
+no CA: rejected
+wrong name: wrong hostname
+verification disabled: false h2 reply:ping

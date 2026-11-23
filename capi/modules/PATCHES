@@ -526,7 +526,30 @@
      return NULL;
  }
  
-@@ -5074,10 +5117,19 @@
+@@ -3350,7 +3393,22 @@
+     return res ? Py_True : Py_False;
+ }
+ 
++/* node:tls reports the chain verification result even when the client elects
++ * to continue an untrusted connection (SSL_VERIFY_NONE). */
++static PyObject *
++x2_ssl_verify_result(PyObject *socket, void *closure)
++{
++    PySSLSocket *self = (PySSLSocket *)socket;
++    long result;
++    Py_BEGIN_CRITICAL_SECTION(self);
++    result = SSL_get_verify_result(self->ssl);
++    Py_END_CRITICAL_SECTION();
++    return PyLong_FromLong(result);
++}
++
+ static PyGetSetDef ssl_getsetlist[] = {
++    {"_x2_verify_result", x2_ssl_verify_result, NULL, NULL, NULL},
++#line 3354  /* x2: CPython's line numbering */
+     _SSL__SSLSOCKET_CONTEXT_GETSETDEF
+     _SSL__SSLSOCKET_SERVER_SIDE_GETSETDEF
+     _SSL__SSLSOCKET_SERVER_HOSTNAME_GETSETDEF
+@@ -5074,10 +5132,19 @@
              return NULL;
      }
  
@@ -547,7 +570,7 @@
      if (hostname != NULL)
          PyMem_Free(hostname);
      return res;
-@@ -6496,7 +6548,15 @@
+@@ -6496,7 +6563,15 @@
      }
  
      OPENSSL_free((void *)sigalgs);
@@ -564,7 +587,7 @@
      Py_DECREF(sigalgs_str);
      return sigalgs_list;
  #else
-@@ -7286,57 +7346,85 @@
+@@ -7286,57 +7361,85 @@
      return 0;
  }
  
@@ -691,7 +714,7 @@
  }
  
  static void
-@@ -7478,7 +7566,7 @@
+@@ -7478,7 +7581,7 @@
      {Py_mod_exec, sslmodule_init_types},
      {Py_mod_exec, sslmodule_init_exceptions},
      {Py_mod_exec, sslmodule_init_socketapi},

@@ -68,13 +68,15 @@ const P_R0_KIND: u32 = 2;
 const P_R0_A: u32 = 3;
 const P_R0_B: u32 = 4;
 const P_R0_C: u32 = 5;
-/// Further reactions, flattened in a list `[kind, a, b, c, …]`; `UNBOUND` when none.
-const P_REACTIONS: u32 = 6;
+/// A reaction runs in its subscriber's context, even if a different context settles `p`.
+const P_R0_FRAME: u32 = 6;
+/// Further reactions, flattened in a list `[kind, a, b, c, frame, …]`; `UNBOUND` when none.
+const P_REACTIONS: u32 = 7;
 /// The coroutine or iterator a driver promise drives (`asyncfn`); `UNBOUND` otherwise.
-const P_CORO: u32 = 7;
+const P_CORO: u32 = 8;
 /// `__dict__`: JS expandos and subclass fields.
-const P_DICT: u16 = 8;
-const PROMISE_FIELDS: u16 = 9;
+const P_DICT: u16 = 9;
+const PROMISE_FIELDS: u16 = 10;
 
 const STATE_MASK: i64 = 0b11;
 /// A reaction or an await was ever attached.
@@ -484,11 +486,9 @@ fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResu
         instance::field(rt, p, P_R0_A),
         instance::field(rt, p, P_R0_B),
         instance::field(rt, p, P_R0_C),
+        instance::field(rt, p, P_R0_FRAME),
     ];
     let more = instance::field(rt, p, P_REACTIONS);
-    for index in [P_R0_KIND, P_R0_A, P_R0_B, P_R0_C, P_REACTIONS] {
-        instance::set_field(rt, p, index, Value::UNBOUND);
-    }
     instance::set_field(rt, p, P_RESULT, value);
     let mut word = (b & !(STATE_MASK | LOCKED)) | to as i64;
     let untracked = to == PromiseState::Rejected && b & HANDLED == 0;
@@ -504,32 +504,37 @@ fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResu
     }
     if let Some(items) = Gc::<List>::exact(more) {
         let mut index = 0;
-        while index + 3 < list::len(items) {
+        while index + 4 < list::len(items) {
             let entry = [
                 item(items, index),
                 item(items, index + 1),
                 item(items, index + 2),
                 item(items, index + 3),
+                item(items, index + 4),
             ];
             enqueue_reaction(vm, entry, to, value)?;
-            index += 4;
+            index += 5;
         }
+    }
+    for index in [P_R0_KIND, P_R0_A, P_R0_B, P_R0_C, P_R0_FRAME, P_REACTIONS] {
+        instance::set_field(&vm.rt, p, index, Value::UNBOUND);
     }
     Ok(())
 }
 
-/// Enqueues the job of one stored reaction `[kind, a, b, c]`.
-fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 4], to: PromiseState, value: Value) -> PyResult<()> {
+/// Enqueues the job of one stored reaction `[kind, a, b, c, frame]`.
+fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 5], to: PromiseState, value: Value) -> PyResult<()> {
     let Some(kind) = (entry[0].is_int()).then(|| entry[0].as_int()).and_then(ReactionKind::from_int)
     else {
         return Ok(());
     };
-    host::enqueue(
+    host::enqueue_reaction(
         vm,
         Job {
             kind: JobKind::Reaction(kind, to),
             v: [entry[1], entry[2], entry[3], value],
         },
+        entry[4],
     )
 }
 
@@ -537,29 +542,31 @@ fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 4], to: PromiseState, valu
 fn push(vm: &mut VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, c: Value) -> PyResult<()> {
     let word = bits(&vm.rt, p);
     set_bits(&vm.rt, p, word | HANDLED);
+    let frame = host::async_frame(vm);
     let to = PromiseState::of(word);
     if to != PromiseState::Pending {
         let value = result(&vm.rt, p);
-        return enqueue_reaction(vm, [small(kind as i64), a, b, c], to, value);
+        return enqueue_reaction(vm, [small(kind as i64), a, b, c, frame], to, value);
     }
     let rt = &mut vm.rt;
     if instance::field(rt, p, P_R0_KIND).is_unbound() {
         instance::set_field(rt, p, P_R0_A, a);
         instance::set_field(rt, p, P_R0_B, b);
         instance::set_field(rt, p, P_R0_C, c);
+        instance::set_field(rt, p, P_R0_FRAME, frame);
         instance::set_field(rt, p, P_R0_KIND, small(kind as i64));
         return Ok(());
     }
     let items = match Gc::<List>::exact(instance::field(rt, p, P_REACTIONS)) {
         Some(items) => items,
         None => {
-            let items = list::with_capacity(rt, 4)?;
+            let items = list::with_capacity(rt, 5)?;
             let value = items.value(rt);
             instance::set_field(rt, p, P_REACTIONS, value);
             items
         }
     };
-    for value in [small(kind as i64), a, b, c] {
+    for value in [small(kind as i64), a, b, c, frame] {
         list::append(rt, items, value)?;
     }
     Ok(())

@@ -1297,6 +1297,7 @@ impl<'a> Parser<'a> {
         if !keyword || self.peek_nth(1) != &TokenKind::LBrace {
             return Ok(None);
         }
+        let brace = self.nth(1).span;
         self.advance_by(2);
         let mut seen: Vec<&'a str> = Vec::new();
         let mut with_type = None;
@@ -1319,6 +1320,10 @@ impl<'a> Parser<'a> {
             if !self.at(&TokenKind::RBrace) {
                 self.expect(&TokenKind::Comma)?;
             }
+        }
+        let end = self.span();
+        if let Some(spans) = &mut self.output_attributes {
+            spans.push(brace.to(end));
         }
         self.advance();
         Ok(with_type)

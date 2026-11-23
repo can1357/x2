@@ -71,8 +71,6 @@ const W_OK: c_int = 2;
 
 /// The largest count one CRT `_read`/`_write` asks for.
 const IO_MAX: usize = c_int::MAX as usize;
-/// `readAll`'s read size when the size is unknown (the synchronous `readAll`'s).
-const READ_CHUNK: usize = 65536;
 /// `shutil.COPY_BUFSIZE` on Windows.
 const COPY_BUFSIZE: usize = 1024 * 1024;
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
@@ -163,6 +161,7 @@ unsafe extern "system" {
 unsafe extern "C" {
     /// The UCRT's per-thread `errno` slot.
     fn _errno() -> *mut c_int;
+    fn _lseeki64(fd: c_int, offset: i64, whence: c_int) -> i64;
 }
 
 pub(super) fn execute(request: Request) -> io::Result<Output> {
@@ -174,7 +173,19 @@ pub(super) fn execute(request: Request) -> io::Result<Output> {
             unsafe { libc::close(fd) },
         )
         .map(|_| Output::Unit),
-        Request::ReadAll(fd) => read_all(fd).map(Output::Bytes),
+        Request::Read { fd, offset, limit, once } => {
+            let size = stat_fd(fd)?.size;
+            // SAFETY: seeking a borrowed descriptor has no memory-safety preconditions.
+            if offset != 0 && unsafe { _lseeki64(fd, offset, libc::SEEK_SET) } < 0 {
+                return Err(io::Error::from_raw_os_error(unsafe { *_errno() }));
+            }
+            super::read_buffer(size.saturating_sub(offset), limit, once, |ptr, len| read_into(fd, ptr, len))
+                .map(Output::Bytes)
+        }
+        Request::CopyBytes { source, target, limit } => {
+            super::copy_buffer(limit, COPY_BUFSIZE, |ptr, len| read_into(source, ptr, len), |data| write_all(target, data))
+                .map(Output::Count)
+        }
         Request::WriteAll { fd, data } => write_all(fd, &data).map(unit),
         Request::Stat { target: StatTarget::Fd(fd), .. } => stat_fd(fd).map(Output::Stat),
         Request::Stat { target: StatTarget::Path(path), follow } => stat_path(&wide(&path), follow).map(Output::Stat),
@@ -407,38 +418,6 @@ fn write_all(fd: c_int, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn reserve(data: &mut Vec<u8>, additional: usize) -> io::Result<()> {
-    data.try_reserve(additional).map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))
-}
-
-/// The synchronous `readAll`: reads of the `fstat` size (64 KiB when none) to end of file,
-/// a small probe read after a full buffer.
-fn read_all(fd: c_int) -> io::Result<Vec<u8>> {
-    let size = stat_fd(fd)?.size;
-    let chunk = if size > 0 { usize::try_from(size).unwrap_or(IO_MAX).min(IO_MAX) } else { READ_CHUNK };
-    let mut data = Vec::new();
-    reserve(&mut data, chunk)?;
-    loop {
-        if data.len() == data.capacity() {
-            let mut probe = [0u8; 32];
-            let count = read_into(fd, probe.as_mut_ptr(), probe.len())?;
-            if count == 0 {
-                return Ok(data);
-            }
-            reserve(&mut data, chunk.max(count))?;
-            data.extend_from_slice(&probe[..count]);
-            continue;
-        }
-        let spare = data.capacity() - data.len();
-        // SAFETY: the spare capacity starts at `len` and is `spare` bytes long.
-        let count = read_into(fd, unsafe { data.as_mut_ptr().add(data.len()) }, spare)?;
-        if count == 0 {
-            return Ok(data);
-        }
-        // SAFETY: `_read` initialized `count <= spare` bytes past `len`.
-        unsafe { data.set_len(data.len() + count) };
-    }
-}
 
 // ---------------------------------------------------------------------------------------
 // stat.
@@ -843,14 +822,7 @@ fn copy_file(from: &[u16], to: &[u16], exclusive: bool) -> io::Result<()> {
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | if exclusive { libc::O_EXCL } else { 0 };
     let copied = open(to, flags, 0o666).and_then(|target| {
         let target = CrtFd(target);
-        let mut buffer = vec![0u8; length];
-        loop {
-            let count = read_into(source.0, buffer.as_mut_ptr(), buffer.len())?;
-            if count == 0 {
-                break;
-            }
-            write_all(target.0, &buffer[..count])?;
-        }
+        super::copy_buffer(usize::MAX, length, |ptr, len| read_into(source.0, ptr, len), |data| write_all(target.0, data))?;
         target.close()
     });
     if let Err(error) = copied {

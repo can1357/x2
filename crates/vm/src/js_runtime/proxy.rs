@@ -754,7 +754,7 @@ pub(super) fn has(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
 ///
 /// # Errors
 /// Whatever a trap or getter throws; `TypeError` for a broken invariant.
-pub(super) fn get(rt: &mut Rt, object: Value, key: Value, receiver: Value) -> PyResult<Value> {
+pub(crate) fn get(rt: &mut Rt, object: Value, key: Value, receiver: Value) -> PyResult<Value> {
     if modules::is_exotic(object) {
         return modules::get(rt, object, key);
     }
@@ -815,7 +815,7 @@ pub(super) fn get(rt: &mut Rt, object: Value, key: Value, receiver: Value) -> Py
 ///
 /// # Errors
 /// Whatever a trap or setter throws; `TypeError` for a broken invariant.
-pub(super) fn set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: Value) -> PyResult<bool> {
+pub(crate) fn set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: Value) -> PyResult<bool> {
     if modules::is_exotic(object) {
         return modules::set_property(rt, object, key, value);
     }

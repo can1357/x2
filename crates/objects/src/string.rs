@@ -573,6 +573,31 @@ pub fn from_code_points(rt: &mut Rt, points: &[u32]) -> PyResult<Value> {
     from_known(rt, points, maximum)
 }
 
+/// Construct a string from a stream whose size and largest code point are already known,
+/// writing directly into its compact storage. The caller must yield exactly `length` code
+/// points with the stated maximum (including for strings containing lone surrogates).
+pub fn from_sized_code_points(
+    rt: &mut Rt,
+    length: usize,
+    maximum: u32,
+    mut points: impl Iterator<Item = u32>,
+) -> PyResult<Value> {
+    assert!(maximum <= 0x10_ffff);
+    if length == 0 {
+        return from_known(rt, &[], 0);
+    }
+    if length == 1 {
+        return from_known(rt, &[maximum], maximum);
+    }
+    let text = unfilled_allocation(rt, length, maximum)?;
+    for index in 0..length {
+        let cp = points.next().expect("short code-point stream");
+        assert!(cp <= maximum);
+        write_point(text, index, cp);
+    }
+    Ok(text.value(rt))
+}
+
 /// Construct an ASCII string by filling unpublished, initially zeroed code units in place.
 ///
 /// The closure receives no runtime access and must fill only ASCII bytes; a non-ASCII

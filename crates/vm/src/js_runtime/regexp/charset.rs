@@ -362,26 +362,120 @@ fn categories(group: &[Category]) -> CharSet {
         .fold(CharSet::new(), |set, &category| set.union(&tables[category as usize]))
 }
 
+/// ICU's script data, converted directly to matcher ranges without scanning every scalar.
+fn script_property(property: i32, value: &str) -> Option<CharSet> {
+    use std::ffi::{CStr, CString};
+
+    let alias = CString::new(value).ok()?;
+    // SAFETY: `alias` is NUL-terminated; ICU returns static names and owns no Rust memory.
+    let script = unsafe { icu::u_getPropertyValueEnum(icu::UCHAR_SCRIPT, alias.as_ptr()) };
+    if script < 0 {
+        return None;
+    }
+    // ICU looks up aliases loosely. ECMAScript accepts only their exact Unicode spellings,
+    // including historical aliases after the short and long forms (e.g. Qaai and Qaac).
+    for choice in 0.. {
+        // SAFETY: returns a static NUL-terminated alias or null for an out-of-range choice.
+        let name = unsafe { icu::u_getPropertyValueName(icu::UCHAR_SCRIPT, script, choice) };
+        if name.is_null() {
+            return None;
+        }
+        if unsafe { CStr::from_ptr(name) } == alias.as_c_str() {
+            break;
+        }
+    }
+
+    icu_property(property, script)
+}
+
+fn icu_property(property: i32, value: i32) -> Option<CharSet> {
+    icu_contents(property, value).map(|(set, _)| set)
+}
+
+/// The seven binary Unicode properties of strings allowed by ES `v` patterns.
+/// Property numbers are UProperty values from ICU's unicode/uchar.h.
+pub(super) fn string_property(name: &str) -> Option<(CharSet, Vec<Vec<u32>>)> {
+    let property = match name {
+        "Basic_Emoji" => 65,
+        "Emoji_Keycap_Sequence" => 66,
+        "RGI_Emoji_Modifier_Sequence" => 67,
+        "RGI_Emoji_Flag_Sequence" => 68,
+        "RGI_Emoji_Tag_Sequence" => 69,
+        "RGI_Emoji_ZWJ_Sequence" => 70,
+        "RGI_Emoji" => 71,
+        _ => return None,
+    };
+    icu_contents(property, 1)
+}
+
+fn icu_contents(property: i32, value: i32) -> Option<(CharSet, Vec<Vec<u32>>)> {
+    // SAFETY: the USet is owned for the whole enumeration; ICU writes at most the supplied
+    // capacity. A too-small string buffer is resized to the required length and retried.
+    unsafe {
+        let set = icu::Owned::new(icu::uset_openEmpty(), icu::uset_close);
+        if set.is_null() {
+            return None;
+        }
+        let mut status = icu::U_ZERO_ERROR;
+        icu::uset_applyIntPropertyValue(set.get(), property, value, &mut status);
+        let count = icu::uset_getItemCount(set.get());
+        // ICU also names ISO 15924 codes not used as Unicode scripts (e.g. Hans and Jpan).
+        if icu::failure(status) || count == 0 {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        let mut strings = Vec::new();
+        let mut buf = Vec::<u16>::new();
+        for index in 0..count {
+            let (mut lo, mut hi) = (0, 0);
+            let mut get = |buf: &mut [u16], status: &mut _| {
+                icu::uset_getItem(set.get(), index, &mut lo, &mut hi, buf.as_mut_ptr(), buf.len() as i32, status)
+            };
+            let mut len = get(&mut buf, &mut status);
+            if status == icu::U_BUFFER_OVERFLOW_ERROR {
+                buf.resize(len as usize, 0);
+                status = icu::U_ZERO_ERROR;
+                len = get(&mut buf, &mut status);
+            }
+            if icu::failure(status) || len < 0 {
+                return None;
+            }
+            if len == 0 {
+                ranges.push((lo as u32, hi as u32));
+            } else {
+                strings.push(char::decode_utf16(buf[..len as usize].iter().copied())
+                    .map(|c| u32::from(c.expect("Unicode property string is valid UTF-16"))).collect());
+            }
+        }
+        Some((CharSet { ranges }, strings))
+    }
+}
+
 /// The code points of `\p{name}` / `\p{name=value}`, or `None` for an unknown property.
 pub(super) fn property(name: &str, value: Option<&str>) -> Option<CharSet> {
     if let Some(value) = value {
         return match name {
             "General_Category" | "gc" => category_group(value).map(categories),
+            "Script" | "sc" => script_property(icu::UCHAR_SCRIPT, value),
+            "Script_Extensions" | "scx" => script_property(icu::UCHAR_SCRIPT_EXTENSIONS, value),
             _ => None,
         };
     }
     if let Some(group) = category_group(name) {
         return Some(categories(group));
     }
-    let tables = properties();
     Some(match name {
+        "Emoji" => return icu_property(icu::UCHAR_EMOJI, 1),
+        "Emoji_Modifier" | "EMod" => return icu_property(icu::UCHAR_EMOJI_MODIFIER, 1),
+        "Extended_Pictographic" | "ExtPict" => return icu_property(icu::UCHAR_EXTENDED_PICTOGRAPHIC, 1),
+        "Regional_Indicator" | "RI" => return icu_property(icu::UCHAR_REGIONAL_INDICATOR, 1),
         "Any" => CharSet::from_ranges(vec![(0, MAX)]),
         "ASCII" => CharSet::from_ranges(vec![(0, 0x7F)]),
         "Assigned" => categories(&[Category::Unassigned]).complement(),
-        "Lowercase" | "Lower" => tables.lowercase.clone(),
-        "Uppercase" | "Upper" => tables.uppercase.clone(),
-        "Cased" => tables.cased.clone(),
-        "Case_Ignorable" | "CI" => tables.case_ignorable.clone(),
+        "Lowercase" | "Lower" => properties().lowercase.clone(),
+        "Uppercase" | "Upper" => properties().uppercase.clone(),
+        "Cased" => properties().cased.clone(),
+        "Case_Ignorable" | "CI" => properties().case_ignorable.clone(),
         "ASCII_Hex_Digit" | "AHex" => CharSet::from_ranges(vec![(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)]),
         "Hex_Digit" | "Hex" => CharSet::from_ranges(vec![
             (0x30, 0x39),

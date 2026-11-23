@@ -1,0 +1,20 @@
+identity true true
+match **/*.md 111010
+match {src,test}/[a-z]?*.{ts,js} 01100
+match !**/*.tmp 011
+match file{09..13..2} 01101
+match @(a|b)\* 1100
+match ? 1001
+scan **/*.md guide/api.md,guide/deep/example.md,readme.md true
+scan **/*.md .drafts/draft.md,.notes.md,guide/api.md,guide/deep/example.md,readme.md true
+scan **/*.md guide/api.md,guide/deep/example.md,linked.md,manual/api.md,manual/deep/example.md,readme.md true
+scan {guide,manual}/*.{ts,md} guide/api.md,guide/index.ts true
+scan {guide,manual}/*.{ts,md} guide/api.md,guide/index.ts,manual/api.md,manual/index.ts true
+scan ./* ./broken,./guide,./linked.md,./manual,./readme.md true
+scan guide/** guide/api.md,guide/deep,guide/deep/example.md,guide/index.ts true
+scan .* .notes.md true
+scan manual/*.md manual/api.md true
+scan linked.md linked.md true
+scan **/*.md <cwd>/guide/api.md,<cwd>/guide/deep/example.md,<cwd>/readme.md true
+string cwd readme.md
+broken ENOENT broken

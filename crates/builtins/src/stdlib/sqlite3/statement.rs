@@ -144,7 +144,7 @@ fn is_dml(sql: &[u8]) -> bool {
 }
 
 /// `pysqlite_statement_create`: prepares the `str` `sql` on the connection `owner`.
-pub(super) fn create(rt: &mut Rt, owner: Value, sql: Value) -> PyResult<Value> {
+fn compile(rt: &mut Rt, owner: Value, sql: Value) -> PyResult<(*mut Stmt, Vec<u8>, usize)> {
     let mut text = utf8(rt, sql)?;
     let db = connection::connection(&owner).db();
     // SAFETY: an open connection; a negative limit only queries.
@@ -179,6 +179,11 @@ pub(super) fn create(rt: &mut Rt, owner: Value, sql: Value) -> PyResult<Value> {
     }
     // SAFETY: `tail` points into `text`, at or before its NUL.
     let consumed = unsafe { tail.cast::<u8>().offset_from(text.as_ptr()) } as usize;
+    Ok((st, text, consumed))
+}
+
+pub(super) fn create(rt: &mut Rt, owner: Value, sql: Value) -> PyResult<Value> {
+    let (st, text, consumed) = compile(rt, owner, sql)?;
     if lstrip_sql(&text[consumed..]).is_some() {
         let _ = raise(
             rt,
@@ -187,11 +192,15 @@ pub(super) fn create(rt: &mut Rt, owner: Value, sql: Value) -> PyResult<Value> {
         );
         return Err(finalize_failed(rt, st));
     }
+    allocate(rt, owner, st, &text)
+}
+
+fn allocate(rt: &mut Rt, owner: Value, st: *mut Stmt, text: &[u8]) -> PyResult<Value> {
     let prepared = Rc::new(Prepared(Cell::new(st)));
     connection::connection(&owner).register_statement(&prepared);
     let payload = Statement {
         prepared,
-        is_dml: is_dml(&text),
+        is_dml: is_dml(text),
     };
     let ty = registered(rt, &STATEMENT_TYPE);
     native::alloc(rt, ty, payload)
@@ -207,6 +216,58 @@ fn finalize_failed(rt: &mut Rt, st: *mut Stmt) -> objects::Raised {
         chain(rt, earlier);
     }
     pending(rt)
+}
+
+/// The JS SQLite API prepares one statement at a time even for a script. SQLite itself
+/// identifies the tail (including trigger bodies) and assigns the bind indexes.
+pub(super) fn bun_prepare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (owner, sql) = (args[0], args[1]);
+    if !super::instance_of(rt, owner, &super::CONNECTION_TYPE) {
+        return Err(rt.raise(objects::Exc::TypeError, "expected a SQLite connection"));
+    }
+    if objects::Gc::<objects::string::Str>::downcast(sql).is_none() {
+        return Err(rt.raise(objects::Exc::TypeError, "expected a SQL string"));
+    }
+    connection::check_thread_connection(rt, &owner)?;
+    let (st, text, consumed) = compile(rt, owner, sql)?;
+    if st.is_null() {
+        return Ok(Value::NONE);
+    }
+    abi::rooted(rt, 5, |rt, fields| {
+        fields.set(0, allocate(rt, owner, st, &text[..consumed])?);
+        fields.set(1, super::str_from_utf8(rt, &text[consumed..text.len() - 1])?);
+        // SAFETY: the rooted statement owns `st`; names live until it changes.
+        unsafe {
+            let count = ffi::sqlite3_bind_parameter_count(st);
+            fields.set(2, abi::rooted(rt, count as usize, |rt, names| {
+                for i in 0..count {
+                    names.set(i as usize, super::str_or_none(rt, ffi::sqlite3_bind_parameter_name(st, i + 1))?);
+                }
+                objects::list::from_slice(rt, names)
+            })?);
+            let count = ffi::sqlite3_column_count(st);
+            fields.set(3, abi::rooted(rt, count as usize, |rt, names| {
+                for i in 0..count {
+                    names.set(i as usize, super::str_or_none(rt, ffi::sqlite3_column_name(st, i))?);
+                }
+                objects::list::from_slice(rt, names)
+            })?);
+            fields.set(4, Value::from_bool(ffi::sqlite3_stmt_readonly(st) != 0));
+        }
+        objects::list::from_slice(rt, fields)
+    })
+}
+
+/// Finalize a statement not currently owned by a cursor.
+pub(super) fn bun_finalize(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let Some(stmt) = statement(&value) else {
+        return Err(rt.raise(objects::Exc::TypeError, "expected a SQLite statement"));
+    };
+    if Rc::strong_count(&stmt.prepared) != 1 {
+        return Err(raise(rt, DbError::ProgrammingError, "statement is in use"));
+    }
+    stmt.prepared.finalize();
+    Ok(Value::NONE)
 }
 
 /// `Statement` has no Python-visible methods.

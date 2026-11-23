@@ -68,6 +68,22 @@ fn expect(flags: &[&str], script: &Path, code: i32, stdout: &str) -> String {
     err
 }
 
+/// Async context belongs to the subscriber, even for concurrent awaits and several
+/// reactions on the same pending promise. The oracle is Bun 1.4.4's `node:async_hooks`.
+#[test]
+fn async_hooks_context_matches_bun() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/node_async_hooks.ts");
+    let expected = concat!(
+        "throw inner outer kept\n",
+        "resource outer,scope,true fn:arg:outer 0 17 root request\n",
+        "tasks A/A/A/A/A/A/A/A/A B/B/B/B/B/B/B/B/B root C root\n",
+        "disable old true\nsame new\n",
+        "hooks 2:TickObject:0:41:tick 42:tick 0 0 26\n",
+    );
+    let err = expect(&[], &script, 0, expected);
+    assert!(err.is_empty(), "{err}");
+}
+
 /// Compare missing send values, exhausted iterator results, and observable await
 /// ordering with Node. Exercise both the cold and hot paths at the same sites.
 #[test]

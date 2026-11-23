@@ -755,9 +755,34 @@ impl<'a> Lexer<'a> {
             return false;
         }
         let mut previous = self.tokens.iter().rev();
-        let Some(last) = previous.next() else {
-            return true;
-        };
+        let Some(mut last) = previous.next() else { return true };
+        // Postfix TS assertions do not change whether the expression can be divided.
+        // A newline before `!` instead makes it a prefix operator in a new statement.
+        let after_bang = matches!(last.kind, TokenKind::Bang);
+        while matches!(last.kind, TokenKind::Bang) && !last.has_newline_before {
+            let Some(before) = previous.next() else { return true };
+            last = before;
+        }
+        if after_bang && matches!(last.kind, TokenKind::RParen) {
+            // At the end of a control head, `!` starts the body (`if (x) !/re/.test(y)`).
+            let mut depth = 1;
+            let mut head = previous.clone();
+            while let Some(token) = head.next() {
+                match token.kind {
+                    TokenKind::RParen => depth += 1,
+                    TokenKind::LParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if head.next().is_some_and(|t| matches!(t.kind, TokenKind::If | TokenKind::While | TokenKind::For | TokenKind::With)) {
+                                return true;
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         // A reserved word right after `.` is a property name (`a.default / 2`).
         let property_name = last.kind.keyword_str().is_some()
             && previous

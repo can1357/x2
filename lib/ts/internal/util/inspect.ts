@@ -37,6 +37,7 @@
 //   absent, custom inspection is unavailable and objects have no symbol keys.
 
 import * as builtins from "py:builtins";
+import * as icu from "internal:icu";
 import { isModuleNamespaceObject } from "internal:types";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -934,59 +935,9 @@ function removeColors(str: string): string {
 	return str.replace(colorRegExp, "");
 }
 
-function isFullWidthCodePoint(code: number): boolean {
-	return (
-		code >= 0x1100 &&
-		(code <= 0x115f ||
-			code === 0x2329 ||
-			code === 0x232a ||
-			(code >= 0x2e80 && code <= 0x3247 && code !== 0x303f) ||
-			(code >= 0x3250 && code <= 0x4dbf) ||
-			(code >= 0x4e00 && code <= 0xa4c6) ||
-			(code >= 0xa960 && code <= 0xa97c) ||
-			(code >= 0xac00 && code <= 0xd7a3) ||
-			(code >= 0xf900 && code <= 0xfaff) ||
-			(code >= 0xfe10 && code <= 0xfe19) ||
-			(code >= 0xfe30 && code <= 0xfe6b) ||
-			(code >= 0xff01 && code <= 0xff60) ||
-			(code >= 0xffe0 && code <= 0xffe6) ||
-			(code >= 0x1b000 && code <= 0x1b001) ||
-			(code >= 0x1f200 && code <= 0x1f251) ||
-			(code >= 0x1f300 && code <= 0x1f64f) ||
-			(code >= 0x20000 && code <= 0x3fffd))
-	);
-}
-
-function isZeroWidthCodePoint(code: number): boolean {
-	return (
-		code <= 0x1f ||
-		(code >= 0x7f && code <= 0x9f) ||
-		(code >= 0x300 && code <= 0x36f) ||
-		(code >= 0x200b && code <= 0x200f) ||
-		(code >= 0x20d0 && code <= 0x20ff) ||
-		(code >= 0xfe00 && code <= 0xfe0f) ||
-		(code >= 0xfe20 && code <= 0xfe2f) ||
-		(code >= 0xe0100 && code <= 0xe01ef)
-	);
-}
-
 /** Monospace display width (East Asian wide = 2, combining/control = 0). */
-export function getStringWidth(str: string, removeControlChars = true): string | number {
-	let width = 0;
-	if (removeControlChars) str = removeColors(str);
-	for (let i = 0; i < str.length; i++) {
-		let code = str.charCodeAt(i);
-		if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
-			const low = str.charCodeAt(i + 1);
-			if (low >= 0xdc00 && low <= 0xdfff) {
-				code = (code - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
-				i++;
-			}
-		}
-		if (isFullWidthCodePoint(code)) width += 2;
-		else if (!isZeroWidthCodePoint(code)) width++;
-	}
-	return width;
+export function getStringWidth(str: string, removeControlChars = true): number {
+	return icu.displayWidth(str.normalize("NFC"), !removeControlChars, false, true);
 }
 
 function groupArrayElements(ctx: Context, output: string[], value: Dynamic): string[] {

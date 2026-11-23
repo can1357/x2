@@ -696,6 +696,19 @@ pub const U_MEMORY_ALLOCATION_ERROR: UErrorCode = 7;
 pub const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
 /// `U_USING_DEFAULT_WARNING`.
 pub const U_USING_DEFAULT_WARNING: UErrorCode = -127;
+/// The Emoji binary property (`UProperty` in `unicode/uchar.h`).
+pub const UCHAR_EMOJI: i32 = 57;
+/// The Emoji_Modifier binary property.
+pub const UCHAR_EMOJI_MODIFIER: i32 = 59;
+/// The Regional_Indicator binary property.
+pub const UCHAR_REGIONAL_INDICATOR: i32 = 62;
+/// The Extended_Pictographic binary property.
+pub const UCHAR_EXTENDED_PICTOGRAPHIC: i32 = 64;
+/// The primary script of a character.
+pub const UCHAR_SCRIPT: i32 = 0x100A;
+/// The set of scripts with which a character is used.
+pub const UCHAR_SCRIPT_EXTENSIONS: i32 = 0x7000;
+
 /// `U_ZERO_ERROR`.
 pub const U_ZERO_ERROR: UErrorCode = 0;
 
@@ -1089,10 +1102,16 @@ unsafe extern "C" {
     pub fn ures_getStringByKey(res_b: *const UResourceBundle, key: *const c_char, len: *mut i32, status: *mut UErrorCode) -> *const u16;
     pub fn ures_open(package_name: *const c_char, locale: *const c_char, status: *mut UErrorCode) -> *mut UResourceBundle;
     // Unicode sets. (`unicode/uset.h`)
+    pub fn uset_applyIntPropertyValue(set: *mut USet, prop: i32, value: i32, ec: *mut UErrorCode);
     pub fn uset_close(set: *mut USet);
     pub fn uset_getItem(set: *const USet, item_index: i32, start: *mut i32, end: *mut i32, str: *mut u16, str_capacity: i32, ec: *mut UErrorCode) -> i32;
     pub fn uset_getItemCount(set: *const USet) -> i32;
     pub fn uset_openEmpty() -> *mut USet;
+    // Unicode character properties. (`unicode/uchar.h`)
+    pub fn u_hasBinaryProperty(c: i32, which: i32) -> UBool;
+    pub fn u_getIntPropertyValue(c: i32, which: i32) -> i32;
+    pub fn u_getPropertyValueEnum(property: i32, alias: *const c_char) -> i32;
+    pub fn u_getPropertyValueName(property: i32, value: i32, name_choice: i32) -> *const c_char;
     // String case mapping. (`unicode/ustring.h`)
     pub fn u_strToLower(dest: *mut u16, dest_capacity: i32, src: *const u16, src_length: i32, locale: *const c_char, p_error_code: *mut UErrorCode) -> i32;
     pub fn u_strToUpper(dest: *mut u16, dest_capacity: i32, src: *const u16, src_length: i32, locale: *const c_char, p_error_code: *mut UErrorCode) -> i32;
