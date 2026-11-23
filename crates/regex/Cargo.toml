@@ -1,0 +1,15 @@
+[package]
+name = "regex"
+description = "JIT-compiled regular expression engine (AArch64 and x86-64) for Rust, Python _sre, and JS RegExp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+isa.workspace = true
+memchr.workspace = true
+pal.workspace = true
+unicode.workspace = true
+
+[lints]
+workspace = true

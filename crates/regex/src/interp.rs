@@ -115,13 +115,30 @@ enum Op {
     Open(usize),
     Close(usize, bool),
     Clear(usize, usize),
-    Call { entry: Pc, scope: Scope },
+    Call {
+        entry: Pc,
+        scope: Scope,
+    },
     Ref(Box<[usize]>, CaseFold, bool),
     Exists(usize, Pc),
     Init(usize),
-    Repeat { count: usize, min: u32, max: u32, exit: Pc, greedy: bool },
-    Iter { count: usize, saturation: usize, mark: Option<usize>, min: usize },
-    EndIter { mark: usize, exit: Pc },
+    Repeat {
+        count: usize,
+        min: u32,
+        max: u32,
+        exit: Pc,
+        greedy: bool,
+    },
+    Iter {
+        count: usize,
+        saturation: usize,
+        mark: Option<usize>,
+        min: usize,
+    },
+    EndIter {
+        mark: usize,
+        exit: Pc,
+    },
 }
 
 struct Compiler {
@@ -135,7 +152,12 @@ struct Compiler {
 impl Compiler {
     fn emit(&mut self, op: Op, next: Pc) -> Pc {
         let pc = self.code.len();
-        self.code.push(Inst { op, next, memo: false, context: self.live });
+        self.code.push(Inst {
+            op,
+            next,
+            memo: false,
+            context: self.live,
+        });
         pc
     }
 
@@ -156,23 +178,33 @@ impl Compiler {
             Expr::Literal(chars) => {
                 let mut tail = next;
                 if rev {
-                    for &c in chars { tail = self.emit(Op::Atom(Atom::Char(c), true), tail); }
+                    for &c in chars {
+                        tail = self.emit(Op::Atom(Atom::Char(c), true), tail);
+                    }
                 } else {
-                    for &c in chars.iter().rev() { tail = self.emit(Op::Atom(Atom::Char(c), false), tail); }
+                    for &c in chars.iter().rev() {
+                        tail = self.emit(Op::Atom(Atom::Char(c), false), tail);
+                    }
                 }
                 tail
             }
             Expr::Concat(items) => {
                 let mut tail = next;
                 if rev {
-                    for e in items { tail = self.expr(e, true, tail); }
+                    for e in items {
+                        tail = self.expr(e, true, tail);
+                    }
                 } else {
-                    for e in items.iter().rev() { tail = self.expr(e, false, tail); }
+                    for e in items.iter().rev() {
+                        tail = self.expr(e, false, tail);
+                    }
                 }
                 tail
             }
             Expr::Alt(items) => {
-                let Some((last, rest)) = items.split_last() else { return self.emit(Op::Fail, 0) };
+                let Some((last, rest)) = items.split_last() else {
+                    return self.emit(Op::Fail, 0);
+                };
                 let mut tail = self.expr(last, rev, next);
                 for e in rest.iter().rev() {
                     let first = self.expr(e, rev, next);
@@ -185,20 +217,65 @@ impl Compiler {
                 let body = self.expr(body, rev, close);
                 self.emit(Op::Open(*index), body)
             }
-            Expr::RepeatAtom { atom, min, max, greedy, possessive } => {
-                self.repeat(&Expr::Atom(atom.clone()), *min, *max, *greedy, *possessive, 0, 0, rev, next)
-            }
-            Expr::Repeat { body, min, max, greedy, possessive, clear_first, clear_end } => {
-                self.repeat(body, *min, *max, *greedy, *possessive, *clear_first, *clear_end, rev, next)
-            }
+            Expr::RepeatAtom {
+                atom,
+                min,
+                max,
+                greedy,
+                possessive,
+            } => self.repeat(
+                &Expr::Atom(atom.clone()),
+                *min,
+                *max,
+                *greedy,
+                *possessive,
+                0,
+                0,
+                rev,
+                next,
+            ),
+            Expr::Repeat {
+                body,
+                min,
+                max,
+                greedy,
+                possessive,
+                clear_first,
+                clear_end,
+            } => self.repeat(
+                body,
+                *min,
+                *max,
+                *greedy,
+                *possessive,
+                *clear_first,
+                *clear_end,
+                rev,
+                next,
+            ),
             Expr::Atomic(body) => self.call(body, rev, Scope::Atomic, next),
-            Expr::Look { body, behind, negative, fixed_back } => {
+            Expr::Look {
+                body,
+                behind,
+                negative,
+                fixed_back,
+            } => {
                 // JS always matches lookbehind right-to-left, including when its width is known.
                 let rtl = *behind && (fixed_back.is_none() || self.dialect == Dialect::JavaScript);
                 let back = if *behind && !rtl { *fixed_back } else { None };
-                self.call(body, rtl, Scope::Look { negative: *negative, back }, next)
+                self.call(
+                    body,
+                    rtl,
+                    Scope::Look {
+                        negative: *negative,
+                        back,
+                    },
+                    next,
+                )
             }
-            Expr::BackRef { groups, fold } => self.emit(Op::Ref(groups.clone().into(), *fold, rev), next),
+            Expr::BackRef { groups, fold } => {
+                self.emit(Op::Ref(groups.clone().into(), *fold, rev), next)
+            }
             Expr::GroupExists { group, yes, no } => {
                 let yes = self.expr(yes, rev, next);
                 let no = self.expr(no, rev, next);
@@ -207,43 +284,110 @@ impl Compiler {
         }
     }
 
-    fn repeat(&mut self, body: &Expr, min: u32, max: u32, greedy: bool, possessive: bool,
-              clear_first: usize, clear_end: usize, rev: bool, next: Pc) -> Pc {
-        if max < min { return self.emit(Op::Fail, 0); }
-        if max == 0 { return next; }
+    fn repeat(
+        &mut self,
+        body: &Expr,
+        min: u32,
+        max: u32,
+        greedy: bool,
+        possessive: bool,
+        clear_first: usize,
+        clear_end: usize,
+        rev: bool,
+        next: Pc,
+    ) -> Pc {
+        if max < min {
+            return self.emit(Op::Fail, 0);
+        }
+        if max == 0 {
+            return next;
+        }
         let outer = possessive.then(|| core::mem::replace(&mut self.live, UNSET));
-        let exit = if possessive { self.emit(Op::Match, 0) } else { next };
+        let exit = if possessive {
+            self.emit(Op::Match, 0)
+        } else {
+            next
+        };
         let nullable = may_be_empty(body);
         let count = self.registers;
         self.registers += 1;
-        let mark = (nullable && min != max).then(|| { let r = self.registers; self.registers += 1; r });
+        let mark = (nullable && min != max).then(|| {
+            let r = self.registers;
+            self.registers += 1;
+            r
+        });
         // Beyond min, the count of an unbounded repeat cannot affect acceptance. Saturating
         // it makes each regular join a finite-state configuration independent of input length.
-        let saturation = if max == u32::MAX { min as usize } else { max as usize };
+        let saturation = if max == u32::MAX {
+            min as usize
+        } else {
+            max as usize
+        };
         let parent = self.live;
-        let loop_ctx = LiveLoop { count, normal: saturation, empty: None };
+        let loop_ctx = LiveLoop {
+            count,
+            normal: saturation,
+            empty: None,
+        };
         self.live = self.contexts.len();
         self.contexts.push((parent, loop_ctx));
         let head_ctx = self.live;
-        let head = self.emit(Op::Repeat { count, min, max, exit, greedy: greedy || possessive }, 0);
+        let head = self.emit(
+            Op::Repeat {
+                count,
+                min,
+                max,
+                exit,
+                greedy: greedy || possessive,
+            },
+            0,
+        );
         if mark.is_some() {
             self.live = self.contexts.len();
-            self.contexts.push((parent, LiveLoop { empty: mark, ..loop_ctx }));
+            self.contexts.push((
+                parent,
+                LiveLoop {
+                    empty: mark,
+                    ..loop_ctx
+                },
+            ));
         }
         let end = mark.map_or(head, |m| self.emit(Op::EndIter { mark: m, exit }, head));
         let body_pc = if possessive && !matches!(body, Expr::Atom(_)) {
             self.call(body, rev, Scope::Atomic, end)
-        } else { self.expr(body, rev, end) };
-        let clear = if clear_first < clear_end { self.emit(Op::Clear(clear_first, clear_end), body_pc) } else { body_pc };
+        } else {
+            self.expr(body, rev, end)
+        };
+        let clear = if clear_first < clear_end {
+            self.emit(Op::Clear(clear_first, clear_end), body_pc)
+        } else {
+            body_pc
+        };
         self.live = head_ctx;
-        let iter = self.emit(Op::Iter { count, saturation, mark, min: min as usize }, clear);
+        let iter = self.emit(
+            Op::Iter {
+                count,
+                saturation,
+                mark,
+                min: min as usize,
+            },
+            clear,
+        );
         self.code[head].next = iter;
         self.live = parent;
         let entry = self.emit(Op::Init(count), head);
         if let Some(outer) = outer {
             self.live = outer;
-            self.emit(Op::Call { entry, scope: Scope::Atomic }, next)
-        } else { entry }
+            self.emit(
+                Op::Call {
+                    entry,
+                    scope: Scope::Atomic,
+                },
+                next,
+            )
+        } else {
+            entry
+        }
     }
 }
 
@@ -263,42 +407,78 @@ fn may_be_empty(expr: &Expr) -> bool {
 
 impl Program {
     /// Compiles `hir` to ordered bytecode with one entry for each alternation or repeat join.
-    pub fn compile(hir: &Hir) -> Self { Self::with_analysis(hir, &analysis::analyze(hir)) }
+    pub fn compile(hir: &Hir) -> Self {
+        Self::with_analysis(hir, &analysis::analyze(hir))
+    }
 
     pub(crate) fn with_analysis(hir: &Hir, info: &Analysis) -> Self {
         let groups = hir.captures.checked_add(1).expect("capture group count");
-        let mut c = Compiler { code: Vec::new(), registers: groups.checked_mul(3).and_then(|n| n.checked_add(1)).expect("capture register count"), live: UNSET, contexts: Vec::new(), dialect: hir.dialect };
+        let mut c = Compiler {
+            code: Vec::new(),
+            registers: groups
+                .checked_mul(3)
+                .and_then(|n| n.checked_add(1))
+                .expect("capture register count"),
+            live: UNSET,
+            contexts: Vec::new(),
+            dialect: hir.dialect,
+        };
         let done = c.emit(Op::Match, 0);
         let entry = c.expr(&hir.root, false, done);
         let mut preds = vec![Vec::new(); c.code.len()];
         let mut sensitive = vec![false; c.code.len()];
         let mut work = Vec::new();
         for (pc, inst) in c.code.iter().enumerate() {
-            if matches!(inst.op, Op::Match | Op::Fail) { continue; }
+            if matches!(inst.op, Op::Match | Op::Fail) {
+                continue;
+            }
             preds[inst.next].push(pc);
             match &inst.op {
-                Op::Split(to) | Op::Repeat { exit: to, .. } | Op::EndIter { exit: to, .. }
-                    | Op::Call { entry: to, .. } | Op::Exists(_, to) => preds[*to].push(pc),
-                _ => {},
+                Op::Split(to)
+                | Op::Repeat { exit: to, .. }
+                | Op::EndIter { exit: to, .. }
+                | Op::Call { entry: to, .. }
+                | Op::Exists(_, to) => preds[*to].push(pc),
+                _ => {}
             }
             match &inst.op {
-                Op::Exists(g, _) | Op::Open(g) | Op::Close(g, _) => assert!(*g > 0 && *g < groups, "capture group out of bounds"),
-                Op::Ref(gs, ..) => assert!(gs.iter().all(|&g| g > 0 && g < groups), "invalid capture reference"),
+                Op::Exists(g, _) | Op::Open(g) | Op::Close(g, _) => {
+                    assert!(*g > 0 && *g < groups, "capture group out of bounds");
+                }
+                Op::Ref(gs, ..) => assert!(
+                    gs.iter().all(|&g| g > 0 && g < groups),
+                    "invalid capture reference"
+                ),
                 Op::Clear(lo, hi) => assert!(*lo > 0 && *hi <= groups, "invalid capture reset"),
-                _ => {},
+                _ => {}
             }
-            if matches!(inst.op, Op::Exists(..) | Op::Ref(..)) { sensitive[pc] = true; work.push(pc); }
+            if matches!(inst.op, Op::Exists(..) | Op::Ref(..)) {
+                sensitive[pc] = true;
+                work.push(pc);
+            }
         }
         while let Some(pc) = work.pop() {
             for &p in &preds[pc] {
-                if !sensitive[p] { sensitive[p] = true; work.push(p); }
+                if !sensitive[p] {
+                    sensitive[p] = true;
+                    work.push(p);
+                }
             }
         }
         for (pc, inst) in c.code.iter_mut().enumerate() {
             inst.memo = !sensitive[pc] && (preds[pc].len() >= 2 || pc == entry);
         }
-        Self { code: c.code, contexts: c.contexts, entry, groups, registers: c.registers, dialect: hir.dialect,
-            track_lastindex: hir.track_lastindex, anchored_start: info.anchored_start, min_len: info.min_len }
+        Self {
+            code: c.code,
+            contexts: c.contexts,
+            entry,
+            groups,
+            registers: c.registers,
+            dialect: hir.dialect,
+            track_lastindex: hir.track_lastindex,
+            anchored_start: info.anchored_start,
+            min_len: info.min_len,
+        }
     }
     /// Number of capturing groups (excluding group 0).
     #[inline]
@@ -357,12 +537,31 @@ impl Program {
         F: FnMut() -> Result<(), E>,
     {
         let end = end.min(input.len());
-        let Some(start) = search_start(input, start, end, opts.anchored, self.dialect) else { return ExecStop::NoMatch };
-        if self.anchored_start && start != 0 { return ExecStop::NoMatch; }
-        let mut timer = Timer { budget: opts.budget, period: poll_interval, left: poll_interval, poll: &mut poll };
-        let mut vm = Vm { prog: self, input, end, regs: vec![UNSET; self.registers],
-            undo: Vec::new(), choices: Vec::new(), calls: Vec::new(), path: Vec::new(),
-            failures: HashMap::new(), contexts: HashMap::new(), key_buf: Vec::new() };
+        let Some(start) = search_start(input, start, end, opts.anchored, self.dialect) else {
+            return ExecStop::NoMatch;
+        };
+        if self.anchored_start && start != 0 {
+            return ExecStop::NoMatch;
+        }
+        let mut timer = Timer {
+            budget: opts.budget,
+            period: poll_interval,
+            left: poll_interval,
+            poll: &mut poll,
+        };
+        let mut vm = Vm {
+            prog: self,
+            input,
+            end,
+            regs: vec![UNSET; self.registers],
+            undo: Vec::new(),
+            choices: Vec::new(),
+            calls: Vec::new(),
+            path: Vec::new(),
+            failures: HashMap::new(),
+            contexts: HashMap::new(),
+            key_buf: Vec::new(),
+        };
         let mut at = start;
         while at <= end && end - at >= self.min_len {
             match vm.run(at, start, opts, &mut timer) {
@@ -371,13 +570,20 @@ impl Program {
                     vm.regs[1] = to;
                     let last = vm.regs[3 * self.groups];
                     vm.regs.truncate(2 * self.groups);
-                    return ExecStop::Matched(MatchResult { start: at, end: to, captures: vm.regs, lastindex: (last != UNSET).then_some(last) });
+                    return ExecStop::Matched(MatchResult {
+                        start: at,
+                        end: to,
+                        captures: vm.regs,
+                        lastindex: (last != UNSET).then_some(last),
+                    });
                 }
-                Ok(None) => {},
+                Ok(None) => {}
                 Err(Stopped::Budget) => return ExecStop::Budget { resume_pos: at },
                 Err(Stopped::Poll(e)) => return ExecStop::PollError(e),
             }
-            if opts.anchored || self.anchored_start || at == end { break; }
+            if at == end || self.anchored_start || opts.anchored {
+                break;
+            }
             at = input.advance_one(at, end);
             vm.regs.fill(UNSET);
         }
@@ -385,46 +591,91 @@ impl Program {
     }
 }
 
-pub(crate) fn search_start(input: Input<'_>, mut start: usize, end: usize, anchored: bool, dialect: Dialect) -> Option<usize> {
-    if start > end { return None; }
+pub(crate) fn search_start(
+    input: Input<'_>,
+    mut start: usize,
+    end: usize,
+    anchored: bool,
+    dialect: Dialect,
+) -> Option<usize> {
+    if start > end {
+        return None;
+    }
     match input {
         Input::Utf8(s) => {
-            if !s.is_char_boundary(end) || (anchored && !s.is_char_boundary(start)) { return None; }
-            while !s.is_char_boundary(start) { start += 1; }
+            if !s.is_char_boundary(end) || (anchored && !s.is_char_boundary(start)) {
+                return None;
+            }
+            while !s.is_char_boundary(start) {
+                start += 1;
+            }
         }
-        Input::Utf16(units) if dialect == Dialect::JavaScript && start > 0 && start < end
-            && (0xdc00..0xe000).contains(&units[start]) && (0xd800..0xdc00).contains(&units[start-1]) => { start -= 1; }
-        _ => {},
+        Input::Utf16(units)
+            if dialect == Dialect::JavaScript
+                && start > 0
+                && start < end
+                && (0xdc00..0xe000).contains(&units[start])
+                && (0xd800..0xdc00).contains(&units[start - 1]) =>
+        {
+            start -= 1;
+        }
+        _ => {}
     }
     Some(start)
 }
 
-enum Stopped<E> { Budget, Poll(E) }
+enum Stopped<E> {
+    Budget,
+    Poll(E),
+}
 
-struct Timer<'a, F> { budget: Option<i64>, period: u32, left: u32, poll: &'a mut F }
+struct Timer<'a, F> {
+    budget: Option<i64>,
+    period: u32,
+    left: u32,
+    poll: &'a mut F,
+}
 
 impl<E, F: FnMut() -> Result<(), E>> Timer<'_, F> {
     #[inline]
     fn tick(&mut self) -> Result<(), Stopped<E>> {
         if let Some(rem) = &mut self.budget {
-            if *rem <= 0 { return Err(Stopped::Budget); }
+            if *rem <= 0 {
+                return Err(Stopped::Budget);
+            }
             *rem -= 1;
         }
         if self.period != 0 {
             self.left -= 1;
-            if self.left == 0 { self.left = self.period; (self.poll)().map_err(Stopped::Poll)?; }
+            if self.left == 0 {
+                self.left = self.period;
+                (self.poll)().map_err(Stopped::Poll)?;
+            }
         }
         Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
-struct Choice { pc: Pc, pos: usize, undo: usize, path: usize }
+struct Choice {
+    pc: Pc,
+    pos: usize,
+    undo: usize,
+    path: usize,
+}
 
-struct Call { scope: Scope, resume: Choice, choices: usize }
+struct Call {
+    scope: Scope,
+    resume: Choice,
+    choices: usize,
+}
 
 #[derive(Clone, Copy)]
-struct Key { pc: Pc, state: usize, pos: usize }
+struct Key {
+    pc: Pc,
+    state: usize,
+    pos: usize,
+}
 
 struct Vm<'a> {
     prog: &'a Program,
@@ -432,92 +683,151 @@ struct Vm<'a> {
     end: usize,
     // Start/end pairs, pending opens, lastindex, then repeat counters and progress marks.
     regs: Vec<usize>,
-    undo: Vec<(usize,usize)>,
+    undo: Vec<(usize, usize)>,
     choices: Vec<Choice>,
     calls: Vec<Call>,
     path: Vec<Key>,
     // Each page covers 1024 positions; only pages with proven failures are allocated. Never
     // evict a failure during an execution: doing so would void the work bound on long inputs.
-    failures: HashMap<(Pc,usize,usize), Box<[u64;16]>>,
-    contexts: HashMap<Vec<usize>,usize>,
+    failures: HashMap<(Pc, usize, usize), Box<[u64; 16]>>,
+    contexts: HashMap<Vec<usize>, usize>,
     key_buf: Vec<usize>,
 }
 
 impl Vm<'_> {
     fn set(&mut self, slot: usize, value: usize) {
         if value != self.regs[slot] {
-            if !self.choices.is_empty() || !self.calls.is_empty() { self.undo.push((slot, self.regs[slot])); }
+            if !self.choices.is_empty() || !self.calls.is_empty() {
+                self.undo.push((slot, self.regs[slot]));
+            }
             self.regs[slot] = value;
         }
     }
 
     fn restore(&mut self, len: usize) {
-        for (r,v) in self.undo.drain(len..).rev() { self.regs[r] = v; }
+        for (r, v) in self.undo.drain(len..).rev() {
+            self.regs[r] = v;
+        }
     }
 
     fn confirm(&mut self, len: usize) {
         for Key { pc, state, pos } in self.path.drain(len..) {
-            self.failures.entry((pc,state,pos >> 10)).or_default()[(pos >> 6) & 15] |= 1 << (pos & 63);
+            self.failures.entry((pc, state, pos >> 10)).or_default()[(pos >> 6) & 15] |=
+                1 << (pos & 63);
         }
     }
 
     fn visited(&mut self, pc: Pc, pos: usize) -> bool {
         let scopes = &self.prog.contexts;
         let context = self.prog.code[pc].context;
-        let live = || std::iter::successors((context != UNSET).then_some(context), |&id| {
-            let parent = scopes[id].0;
-            (parent != UNSET).then_some(parent)
-        }).map(|id| scopes[id].1);
+        let live = || {
+            std::iter::successors((context != UNSET).then_some(context), |&id| {
+                let parent = scopes[id].0;
+                (parent != UNSET).then_some(parent)
+            })
+            .map(|id| scopes[id].1)
+        };
         // The common state of an unbounded loop beyond its minimum is context zero. Its
         // counters and progress guards need neither a heap tuple nor a hash lookup.
-        let normal = live().all(|v| self.regs[v.count] == v.normal
-            && v.empty.is_none_or(|i| self.regs[i] != pos));
-        let state = if normal { 0 } else {
+        let normal = live()
+            .all(|v| self.regs[v.count] == v.normal && v.empty.is_none_or(|i| self.regs[i] != pos));
+        let state = if normal {
+            0
+        } else {
             self.key_buf.clear();
             for v in live() {
                 self.key_buf.push(self.regs[v.count]);
-                self.key_buf.push(usize::from(v.empty.is_some_and(|i| self.regs[i] == pos)));
+                self.key_buf
+                    .push(usize::from(v.empty.is_some_and(|i| self.regs[i] == pos)));
             }
-            if let Some(&id) = self.contexts.get(&self.key_buf) { id } else {
+            if let Some(&id) = self.contexts.get(&self.key_buf) {
+                id
+            } else {
                 let id = self.contexts.len() + 1;
-                self.contexts.insert(self.key_buf.clone(),id); id
+                self.contexts.insert(self.key_buf.clone(), id);
+                id
             }
         };
-        if self.failures.get(&(pc,state,pos >> 10)).is_some_and(|p| p[(pos >> 6) & 15] & (1 << (pos & 63)) != 0) { return true; }
-        self.path.push(Key { pc, pos, state }); false
+        if self
+            .failures
+            .get(&(pc, state, pos >> 10))
+            .is_some_and(|p| p[(pos >> 6) & 15] & (1 << (pos & 63)) != 0)
+        {
+            return true;
+        }
+        self.path.push(Key { pc, pos, state });
+        false
     }
 
-    fn checkpoint(&self, pc: Pc, pos: usize) -> Choice { Choice { pc, pos, undo: self.undo.len(), path: self.path.len() } }
+    const fn checkpoint(&self, pc: Pc, pos: usize) -> Choice {
+        Choice {
+            pc,
+            pos,
+            undo: self.undo.len(),
+            path: self.path.len(),
+        }
+    }
 
     fn span(&self, group: usize) -> Option<(usize, usize)> {
-        let lo = self.regs[2 * group]; let hi = self.regs[2 * group + 1];
+        let lo = self.regs[2 * group];
+        let hi = self.regs[2 * group + 1];
         (lo <= hi && hi != UNSET).then_some((lo, hi))
     }
 
-    fn read_char(&self, pos: usize, reverse: bool) -> Option<(u32,usize)> {
-        if reverse { self.input.decode_backward(pos, 0) } else { self.input.decode_forward(pos, self.end) }
+    fn read_char(&self, pos: usize, reverse: bool) -> Option<(u32, usize)> {
+        if reverse {
+            self.input.decode_backward(pos, 0)
+        } else {
+            self.input.decode_forward(pos, self.end)
+        }
     }
 
-    fn backref<E, F: FnMut() -> Result<(), E>>(&self, groups: &[usize], fold: CaseFold, mut pos: usize, rev: bool, timer: &mut Timer<'_,F>) -> Result<Option<usize>,Stopped<E>> {
+    fn backref<E, F: FnMut() -> Result<(), E>>(
+        &self,
+        groups: &[usize],
+        fold: CaseFold,
+        mut pos: usize,
+        rev: bool,
+        timer: &mut Timer<'_, F>,
+    ) -> Result<Option<usize>, Stopped<E>> {
         let Some((lo, hi)) = groups.iter().find_map(|&g| self.span(g)) else {
             return Ok((self.prog.dialect == Dialect::JavaScript).then_some(pos));
         };
-        let (mut from, limit) = if rev { (hi,lo) } else { (lo,hi) };
+        let (mut from, limit) = if rev { (hi, lo) } else { (lo, hi) };
         while from != limit {
             timer.tick()?;
-            let captured = if rev { self.input.decode_backward(from, lo) } else { self.input.decode_forward(from,hi) };
-            let Some(((a, next_from),(b,next_pos))) = captured.zip(self.read_char(pos,rev)) else { return Ok(None); };
-            if a != b && fold_char(a,fold) != fold_char(b,fold) { return Ok(None); }
-            from = next_from; pos = next_pos;
+            let captured = if rev {
+                self.input.decode_backward(from, lo)
+            } else {
+                self.input.decode_forward(from, hi)
+            };
+            let Some(((a, next_from), (b, next_pos))) = captured.zip(self.read_char(pos, rev))
+            else {
+                return Ok(None);
+            };
+            if a != b && fold_char(a, fold) != fold_char(b, fold) {
+                return Ok(None);
+            }
+            from = next_from;
+            pos = next_pos;
         }
         Ok(Some(pos))
     }
 
-    fn step_back<E, F: FnMut() -> Result<(), E>>(&self, mut pos: usize, chars: usize, timer: &mut Timer<'_,F>) -> Result<Option<usize>,Stopped<E>> {
-        if self.input.encoding().is_fixed_width() { return Ok(pos.checked_sub(chars)); }
+    fn step_back<E, F: FnMut() -> Result<(), E>>(
+        &self,
+        mut pos: usize,
+        chars: usize,
+        timer: &mut Timer<'_, F>,
+    ) -> Result<Option<usize>, Stopped<E>> {
+        if self.input.encoding().is_fixed_width() {
+            return Ok(pos.checked_sub(chars));
+        }
         for _ in 0..chars {
             timer.tick()?;
-            let Some((_,prev)) = self.input.decode_backward(pos,0) else { return Ok(None); };
+            let Some((_, prev)) = self.input.decode_backward(pos, 0) else {
+                return Ok(None);
+            };
             pos = prev;
         }
         Ok(Some(pos))
@@ -596,15 +906,20 @@ impl Vm<'_> {
         }
     }
 
-
-    fn run<E, F: FnMut() -> Result<(), E>>(&mut self, at: usize, initial: usize, opts: MatchOptions, timer: &mut Timer<'_,F>) -> Result<Option<usize>,Stopped<E>> {
+    fn run<E, F: FnMut() -> Result<(), E>>(
+        &mut self,
+        at: usize,
+        initial: usize,
+        opts: MatchOptions,
+        timer: &mut Timer<'_, F>,
+    ) -> Result<Option<usize>, Stopped<E>> {
         let prog = self.prog;
         let mut pc = prog.entry;
         let mut pos = at;
         'dispatch: loop {
             timer.tick()?;
             let inst = &prog.code[pc];
-            if !inst.memo || !self.visited(pc,pos) {
+            if !inst.memo || !self.visited(pc, pos) {
                 let mut next = inst.next;
                 let ok = match &inst.op {
                     Op::Match => {
@@ -618,79 +933,168 @@ impl Vm<'_> {
                                 Scope::Atomic => true,
                                 Scope::Look { negative, .. } => {
                                     pos = frame.resume.pos;
-                                    if negative { self.restore(frame.resume.undo); }
+                                    if negative {
+                                        self.restore(frame.resume.undo);
+                                    }
                                     !negative
                                 }
                             }
-                        } else if (!opts.fullmatch || pos == self.end) && (!opts.must_advance || pos != initial) {
+                        } else if (!opts.fullmatch || pos == self.end)
+                            && (!opts.must_advance || pos != initial)
+                        {
                             return Ok(Some(pos));
-                        } else { false }
+                        } else {
+                            false
+                        }
                     }
                     Op::Fail => false,
-                    Op::Atom(a,rev) => if let Some((_,to)) = self.read_char(pos,*rev).filter(|(ch,_)| a.matches(*ch)) { pos = to; true } else { false },
-                    Op::Assert(a) => self.eval_assertion(*a,pos),
-                    Op::Split(alt) => { self.choices.push(self.checkpoint(*alt,pos)); true }
-                    Op::Open(g) => {
-                        self.set(2 * prog.groups + g, pos);
-                        if prog.dialect != Dialect::JavaScript { self.set(2*g, pos); }
+                    Op::Atom(a, rev) => {
+                        if let Some((_, to)) =
+                            self.read_char(pos, *rev).filter(|(ch, _)| a.matches(*ch))
+                        {
+                            pos = to;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Assert(a) => self.eval_assertion(*a, pos),
+                    Op::Split(alt) => {
+                        self.choices.push(self.checkpoint(*alt, pos));
                         true
                     }
-                    Op::Close(g,rev) => {
-                        let start = self.regs[2*prog.groups+g];
-                        let (lo,hi) = if *rev { (pos,start) } else { (start,pos) };
-                        self.set(2*g, lo); self.set(2*g+1, hi);
-                        if prog.track_lastindex { self.set(3*prog.groups, *g); } true
-                    }
-                    Op::Clear(lo,hi) => { for slot in 2*lo..2*hi { self.set(slot,UNSET); } true }
-                    Op::Exists(g,no) => { if self.span(*g).is_none() { next = *no; } true }
-                    Op::Ref(groups,fold,rev) => {
-                        if let Some(to) = self.backref(groups,*fold,pos,*rev,timer)? { pos = to; true } else { false }
-                    }
-                    Op::Call { entry,scope } => {
-                        let from = match scope {
-                            Scope::Look { back: Some(chars), .. } => self.step_back(pos,*chars,timer)?,
-                            _ => Some(pos),
-                        };
-                        if let Some(from) = from {
-                            self.calls.push(Call { scope: *scope, resume: self.checkpoint(next,pos), choices: self.choices.len() });
-                            next = *entry; pos = from; true
-                        } else { matches!(scope, Scope::Look { negative: true, .. }) }
-                    }
-                    Op::Init(r) => { self.set(*r, 0); true }
-                    Op::Repeat { count,min,max,exit,greedy } => {
-                        let n = self.regs[*count];
-                        if *max != u32::MAX && n >= *max as usize { next = *exit; }
-                        else if n >= *min as usize {
-                            let (first,second) = if *greedy { (next,*exit) } else { (*exit,next) };
-                            self.choices.push(self.checkpoint(second,pos)); next = first;
+                    Op::Open(g) => {
+                        self.set(2 * prog.groups + g, pos);
+                        if prog.dialect != Dialect::JavaScript {
+                            self.set(2 * g, pos);
                         }
                         true
                     }
-                    Op::Iter { count,saturation,mark,min } => {
-                        let n = self.regs[*count];
-                        if let Some(m) = mark { self.set(*m, if n >= *min { pos } else { UNSET }); }
-                        if n < *saturation { self.set(*count, n+1); }
+                    Op::Close(g, rev) => {
+                        let start = self.regs[2 * prog.groups + g];
+                        let (lo, hi) = if *rev { (pos, start) } else { (start, pos) };
+                        self.set(2 * g, lo);
+                        self.set(2 * g + 1, hi);
+                        if prog.track_lastindex {
+                            self.set(3 * prog.groups, *g);
+                        }
                         true
                     }
-                    Op::EndIter { mark,exit } => {
-                        if self.regs[*mark] == pos { next = *exit; prog.dialect != Dialect::JavaScript } else { true }
+                    Op::Clear(lo, hi) => {
+                        for slot in 2 * lo..2 * hi {
+                            self.set(slot, UNSET);
+                        }
+                        true
+                    }
+                    Op::Exists(g, no) => {
+                        if self.span(*g).is_none() {
+                            next = *no;
+                        }
+                        true
+                    }
+                    Op::Ref(groups, fold, rev) => {
+                        if let Some(to) = self.backref(groups, *fold, pos, *rev, timer)? {
+                            pos = to;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Call { entry, scope } => {
+                        let from = match scope {
+                            Scope::Look {
+                                back: Some(chars), ..
+                            } => self.step_back(pos, *chars, timer)?,
+                            _ => Some(pos),
+                        };
+                        if let Some(from) = from {
+                            self.calls.push(Call {
+                                scope: *scope,
+                                resume: self.checkpoint(next, pos),
+                                choices: self.choices.len(),
+                            });
+                            next = *entry;
+                            pos = from;
+                            true
+                        } else {
+                            matches!(scope, Scope::Look { negative: true, .. })
+                        }
+                    }
+                    Op::Init(r) => {
+                        self.set(*r, 0);
+                        true
+                    }
+                    Op::Repeat {
+                        count,
+                        min,
+                        max,
+                        exit,
+                        greedy,
+                    } => {
+                        let n = self.regs[*count];
+                        if *max != u32::MAX && n >= *max as usize {
+                            next = *exit;
+                        } else if n >= *min as usize {
+                            let (first, second) = if *greedy {
+                                (next, *exit)
+                            } else {
+                                (*exit, next)
+                            };
+                            self.choices.push(self.checkpoint(second, pos));
+                            next = first;
+                        }
+                        true
+                    }
+                    Op::Iter {
+                        count,
+                        saturation,
+                        mark,
+                        min,
+                    } => {
+                        let n = self.regs[*count];
+                        if let Some(m) = mark {
+                            self.set(*m, if n >= *min { pos } else { UNSET });
+                        }
+                        if n < *saturation {
+                            self.set(*count, n + 1);
+                        }
+                        true
+                    }
+                    Op::EndIter { mark, exit } => {
+                        if self.regs[*mark] == pos {
+                            next = *exit;
+                            prog.dialect != Dialect::JavaScript
+                        } else {
+                            true
+                        }
                     }
                 };
-                if ok { pc = next; continue; }
+                if ok {
+                    pc = next;
+                    continue;
+                }
             }
             loop {
                 timer.tick()?;
                 if self.choices.len() > self.calls.last().map_or(0, |f| f.choices) {
                     let choice = self.choices.pop().expect("choice in current scope");
-                    self.confirm(choice.path); self.restore(choice.undo);
-                    pc = choice.pc; pos = choice.pos; continue 'dispatch;
+                    self.confirm(choice.path);
+                    self.restore(choice.undo);
+                    pc = choice.pc;
+                    pos = choice.pos;
+                    continue 'dispatch;
                 }
                 let Some(frame) = self.calls.pop() else {
-                    self.confirm(0); self.undo.clear(); return Ok(None);
+                    self.confirm(0);
+                    self.undo.clear();
+                    return Ok(None);
                 };
-                self.confirm(frame.resume.path); self.restore(frame.resume.undo);
+                self.confirm(frame.resume.path);
+                self.restore(frame.resume.undo);
                 if matches!(frame.scope, Scope::Look { negative: true, .. }) {
-                    pc = frame.resume.pc; pos = frame.resume.pos; continue 'dispatch;
+                    pc = frame.resume.pc;
+                    pos = frame.resume.pos;
+                    continue 'dispatch;
                 }
             }
         }
@@ -709,15 +1113,23 @@ mod tests {
         let text = "a".repeat(4096);
         // Deterministic work bound rather than a wall-clock threshold; run the VM directly
         // so neither a prefilter nor a one-byte DFA can hide repeated exploration.
-        let opts = MatchOptions { budget: Some(256 * text.len() as i64), ..MatchOptions::default() };
-        assert_eq!(p.exec_with_budget(Input::Utf8(&text), 0, text.len(), opts), ExecStop::NoMatch);
+        let opts = MatchOptions {
+            budget: Some(256 * text.len() as i64),
+            ..MatchOptions::default()
+        };
+        assert_eq!(
+            p.exec_with_budget(Input::Utf8(&text), 0, text.len(), opts),
+            ExecStop::NoMatch
+        );
     }
 
     #[test]
     fn folded_backreference_consumes_actual_utf8_width() {
         let h = parse(r"(?i)(k)\1", ParseFlags::new()).unwrap();
-        let text = "kK";
-        let m = Program::compile(&h).exec(Input::Utf8(text), 0, text.len(), MatchOptions::default()).unwrap();
+        let text = "k\u{212a}";
+        let m = Program::compile(&h)
+            .exec(Input::Utf8(text), 0, text.len(), MatchOptions::default())
+            .unwrap();
         assert_eq!(m.captures, [0, 4, 0, 1]);
     }
 
@@ -726,7 +1138,14 @@ mod tests {
         let mut h = parse("(?<=([a😀]+)([😀c]+))$", ParseFlags::new()).unwrap();
         h.dialect = Dialect::JavaScript;
         let units: Vec<_> = "a😀c".encode_utf16().collect();
-        let m = Program::compile(&h).exec(Input::Utf16(&units), 0, units.len(), MatchOptions::default()).unwrap();
+        let m = Program::compile(&h)
+            .exec(
+                Input::Utf16(&units),
+                0,
+                units.len(),
+                MatchOptions::default(),
+            )
+            .unwrap();
         assert_eq!(m.captures, [4, 4, 0, 1, 1, 4]);
     }
 
@@ -734,7 +1153,14 @@ mod tests {
     fn long_counted_repeat_can_be_interrupted_without_finishing() {
         let h = parse("(a?){4000000000}", ParseFlags::new()).unwrap();
         let p = Program::compile(&h);
-        let result = p.exec_with_poll(Input::Latin1(b""), 0, 0, MatchOptions::default(), 100, || Err("signal"));
+        let result = p.exec_with_poll(
+            Input::Latin1(b""),
+            0,
+            0,
+            MatchOptions::default(),
+            100,
+            || Err("signal"),
+        );
         assert_eq!(result, ExecStop::PollError("signal"));
     }
 }

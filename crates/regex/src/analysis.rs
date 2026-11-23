@@ -1,0 +1,1013 @@
+//! Pattern analysis, prefix prefilters, and SIMD nibble sieves.
+//!
+//! Combines ideas from V8 Irregexp's `BoyerMooreLookahead`, JSC YARR's prefix matching,
+//! and `pi`'s `scanner-prefix.ts` / `sre/sieve.rs`.
+
+use crate::charset::CharSet;
+use crate::hir::{Assertion, Atom, Expr, Hir};
+
+/// Static properties computed once per compiled regex.
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    /// Minimum number of code units any match must consume.
+    pub min_len: usize,
+    /// Exact code-unit length if every match has the same width.
+    pub fixed_len: Option<usize>,
+    /// Whether every match must start at offset 0 (`^` without multiline or `\A`).
+    pub anchored_start: bool,
+    /// Whether the pattern contains any backreference.
+    pub has_backref: bool,
+    /// Whether the pattern contains any lookaround.
+    pub has_lookaround: bool,
+    /// Whether the pattern contains any Python `GroupExists` conditional.
+    pub has_conditional: bool,
+    /// Whether the pattern is pure regular (no backrefs, lookarounds, conditionals, or
+    /// possessive/atomic constructs that change regular-language match existence).
+    pub is_regular: bool,
+    /// Whether the pattern can be matched purely by a DFA for existence / uncaptured find
+    /// (regular, no captures needed when finding whole match).
+    pub dfa_eligible: bool,
+    /// Optional fast prefilter for 1-byte subjects (Latin1 / ASCII UTF-8).
+    pub prefilter: Option<Prefilter>,
+    /// Mandatory single-byte mask at offset 0 (if every match starts with a byte in this set).
+    pub start_bytes: Option<[u64; 4]>,
+    /// Mandatory literal needle at a known fixed offset (even mid-pattern, for `memmem` skip).
+    pub required_literal: Option<RequiredLiteral>,
+}
+
+/// A mandatory literal substring at a fixed offset from the start of a match.
+#[derive(Clone, Debug)]
+pub struct RequiredLiteral {
+    /// Byte sequence that must appear at `match_start + offset` (for 1-byte inputs).
+    pub bytes: Vec<u8>,
+    /// Code-unit offset from the match start.
+    pub offset: usize,
+    /// Whether matching this literal alone (at `offset == 0`) proves the whole match
+    /// (no captures, no trailing assertions or atoms).
+    pub exact: bool,
+}
+
+/// Fast 1-byte prefilter used before invoking the JIT / DFA / backtracker at each start.
+#[derive(Clone, Debug)]
+pub enum Prefilter {
+    /// Exact single byte at match start (`memchr`).
+    SingleByte {
+        /// The byte to search for.
+        byte: u8,
+        /// If true, finding this byte IS the complete match of width 1.
+        exact: bool,
+    },
+    /// Exact literal bytes at `match_start + offset` (2+ bytes; uses `memchr` + verify or Boyer-Moore).
+    Literal {
+        /// Literal byte sequence.
+        bytes: Vec<u8>,
+        /// Offset from match start.
+        offset: usize,
+        /// If true (`offset == 0`), finding `bytes` IS the complete match.
+        exact: bool,
+    },
+    /// Two or three possible starting bytes (`memchr2` / `memchr3`).
+    Bytes23 {
+        /// Up to 3 possible first bytes.
+        bytes: [u8; 3],
+        /// Number of valid entries in `bytes` (2 or 3).
+        count: u8,
+        /// If true, finding one of these bytes IS the complete match of width 1.
+        exact: bool,
+    },
+    /// Fixed-width multi-alternative prefix with SIMD nibble sieve + Shift-And confirmation.
+    ///
+    /// Handles alternation benchmarks like `agggtaaa|tttaccct`, `[cgt]gggtaaa|tttaccc[acg]`,
+    /// `aND|caN|Ha[DS]|WaS`, etc. at multi-GB/s throughput.
+    Teddy {
+        /// SIMD nibble sieve filtering 16 candidate starts per vector step.
+        sieve: Option<NibbleSieve>,
+        /// Shift-And bitmasks per byte: bit `arm * width + offset` is set if `byte` matches.
+        mask: Box<[u64; 256]>,
+        /// Bitmask with bit 0 of each arm lane set.
+        first: u64,
+        /// Bitmask with the final bit of each arm lane set.
+        last: u64,
+        /// Common prefix width across all arms (1..=64).
+        width: usize,
+        /// If true, completing any arm IS the entire match of `width` bytes (no captures).
+        exact: bool,
+    },
+    /// Single-byte character class set with optional SIMD nibble sieve.
+    ByteSet {
+        /// 256-bit membership mask.
+        mask: [u64; 4],
+        /// Optional SIMD nibble sieve when selective enough.
+        sieve: Option<NibbleSieve>,
+        /// If true, matching this single byte IS the complete match of width 1.
+        exact: bool,
+    },
+}
+
+/// 16-byte SIMD nibble lookup sieve (SSSE3 `pshufb` / `AArch64` NEON `vqtbl1q_u8`).
+///
+/// Up to 4 prefix byte offsets are tested per 16-byte block; each offset uses two 16-byte
+/// nibble LUTs mapping low/high nibbles to an 8-bit bucket mask of viable arms.
+#[derive(Clone, Debug)]
+pub struct NibbleSieve {
+    /// Per-offset nibble tests.
+    tests: [SieveTest; 4],
+    /// Number of active tests (`1..=4`).
+    count: usize,
+}
+
+/// One offset test of a [`NibbleSieve`].
+#[derive(Clone, Copy, Debug)]
+struct SieveTest {
+    /// Byte offset from candidate match start.
+    pub offset: usize,
+    /// Bucket bitmask for each low nibble `0..16`.
+    pub low: [u8; 16],
+    /// Bucket bitmask for each high nibble `0..16`.
+    pub high: [u8; 16],
+}
+
+const SIEVE_BLOCK: usize = 16;
+const SIEVE_MAX_TESTS: usize = 4;
+const SIEVE_LEAD: usize = 16;
+const SIEVE_BITS: u32 = if cfg!(target_arch = "aarch64") { 4 } else { 1 };
+
+impl NibbleSieve {
+    /// Builds a SIMD nibble sieve for `arms` alternatives of `width` bytes each.
+    /// `lanes(b)` returns a bitmask where bit `arm * width + offset` is set iff byte `b`
+    /// is accepted at `offset` in `arm`. Returns `None` if no SIMD nibble lookup is
+    /// available on this CPU or if the sieve is not selective enough to pay off.
+    pub fn build(arms: usize, width: usize, lanes: impl Fn(u8) -> u64) -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        let has_simd = std::arch::is_x86_feature_detected!("ssse3");
+        #[cfg(target_arch = "aarch64")]
+        let has_simd = std::arch::is_aarch64_feature_detected!("neon");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let has_simd = false;
+        if !has_simd || arms == 0 || width == 0 || arms > 64 / width {
+            return None;
+        }
+        let mut low = [0u16; 64];
+        let mut high = [0u16; 64];
+        for byte in 0..=u8::MAX {
+            let mut bits = lanes(byte);
+            while bits != 0 {
+                let unit = bits.trailing_zeros() as usize;
+                low[unit] |= 1 << (byte & 15);
+                high[unit] |= 1 << (byte >> 4);
+                bits &= bits - 1;
+            }
+        }
+        let passing = |unit: usize| u64::from(low[unit].count_ones() * high[unit].count_ones());
+        let mut sieve = Self {
+            tests: [SieveTest {
+                offset: 0,
+                low: [0; 16],
+                high: [0; 16],
+            }; SIEVE_MAX_TESTS],
+            count: 0,
+        };
+        let mut tuples = [1u64; 64];
+        while sieve.count < SIEVE_MAX_TESTS.min(width) {
+            let chosen = &sieve.tests[..sieve.count];
+            let cost = |offset: &usize| -> u64 {
+                (0..arms)
+                    .map(|arm| tuples[arm] * passing(arm * width + offset))
+                    .sum()
+            };
+            let offset = (0..width)
+                .filter(|&offset| chosen.iter().all(|t| t.offset != offset))
+                .min_by_key(cost)?;
+            if cost(&offset) == tuples[..arms].iter().sum::<u64>() * 256 {
+                break;
+            }
+            let test = &mut sieve.tests[sieve.count];
+            test.offset = offset;
+            for (arm, tuple) in tuples.iter_mut().enumerate().take(arms) {
+                let unit = arm * width + offset;
+                let bucket = 1u8 << (arm % 8);
+                for nibble in 0..16 {
+                    if (low[unit] >> nibble) & 1 != 0 {
+                        test.low[nibble] |= bucket;
+                    }
+                    if (high[unit] >> nibble) & 1 != 0 {
+                        test.high[nibble] |= bucket;
+                    }
+                }
+                *tuple *= passing(unit);
+            }
+            sieve.count += 1;
+        }
+        if sieve.count == 0 {
+            return None;
+        }
+        let candidates = tuples[..arms].iter().sum::<u64>() * SIEVE_BLOCK as u64;
+        (candidates <= 256u64.pow(sieve.count as u32)).then_some(sieve)
+    }
+
+    /// Advances `*at` past 16-byte blocks containing no candidate prefix starts; returns the
+    /// byte span covering candidates in the first non-empty block.
+    #[inline]
+    pub fn next_span(
+        &self,
+        haystack: &[u8],
+        at: &mut usize,
+        width: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        // SAFETY: `NibbleSieve::build` verified the required SIMD target feature at runtime.
+        unsafe { self.advance(haystack, at, width) }
+    }
+
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    unsafe fn advance(
+        &self,
+        haystack: &[u8],
+        at: &mut usize,
+        width: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        while let Some(span) = haystack.get(*at..*at + SIEVE_BLOCK + width - 1) {
+            let found = self.candidates(span);
+            let block = *at;
+            *at += SIEVE_BLOCK;
+            if found != 0 {
+                let first = (found.trailing_zeros() / SIEVE_BITS) as usize;
+                let last = (found.ilog2() / SIEVE_BITS) as usize;
+                return Some(block + first..block + last + width);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    fn candidates(&self, span: &[u8]) -> u64 {
+        use core::arch::x86_64::{
+            _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+            _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+        };
+        // SAFETY: caller passes at least 16 bytes at every test offset.
+        let load = |block: &[u8; 16]| unsafe { _mm_loadu_si128(block.as_ptr().cast()) };
+        let nibble = _mm_set1_epi8(0x0f);
+        let mut live = _mm_set1_epi8(-1);
+        for test in &self.tests[..self.count] {
+            let bytes = load(span[test.offset..].first_chunk().expect("16-byte block"));
+            let low = _mm_shuffle_epi8(load(&test.low), _mm_and_si128(bytes, nibble));
+            let high = _mm_shuffle_epi8(
+                load(&test.high),
+                _mm_and_si128(_mm_srli_epi16::<4>(bytes), nibble),
+            );
+            live = _mm_and_si128(live, _mm_and_si128(low, high));
+        }
+        let dead = _mm_movemask_epi8(_mm_cmpeq_epi8(live, _mm_setzero_si128()));
+        u64::from(!dead.cast_unsigned() & 0xffff)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    fn candidates(&self, span: &[u8]) -> u64 {
+        use core::arch::aarch64::{
+            vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+        };
+        // SAFETY: caller passes at least 16 bytes at every test offset.
+        let load = |block: &[u8; 16]| unsafe { vld1q_u8(block.as_ptr()) };
+        let mut live = vdupq_n_u8(u8::MAX);
+        for test in &self.tests[..self.count] {
+            let bytes = load(span[test.offset..].first_chunk().expect("16-byte block"));
+            let low = vqtbl1q_u8(load(&test.low), vandq_u8(bytes, vdupq_n_u8(0x0f)));
+            let high = vqtbl1q_u8(load(&test.high), vshrq_n_u8::<4>(bytes));
+            live = vandq_u8(live, vandq_u8(low, high));
+        }
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+            vtstq_u8(live, live),
+        ))))
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn candidates(&self, _span: &[u8]) -> u64 {
+        unreachable!("sieve is not constructed without SIMD support")
+    }
+}
+
+impl Prefilter {
+    /// Finds the earliest candidate match start at or after `start` within `haystack[..end]`.
+    /// Returns `Some((candidate_start, Some(exact_width)))` if the prefilter proved a complete
+    /// match with no captures, `Some((candidate_start, None))` if the full engine must verify
+    /// starting at `candidate_start`, or `None` if no match can exist in `[start, end)`.
+    #[inline]
+    pub fn find(
+        &self,
+        haystack: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, Option<usize>)> {
+        if start >= end {
+            return None;
+        }
+        let slice = &haystack[start..end];
+        match self {
+            Self::SingleByte { byte, exact } => {
+                let off = memchr::memchr(*byte, slice)?;
+                Some((start + off, exact.then_some(1)))
+            }
+            Self::Literal {
+                bytes,
+                offset,
+                exact,
+            } => {
+                let search_from = start.checked_add(*offset)?;
+                if search_from + bytes.len() > end {
+                    return None;
+                }
+                let off = memchr::memmem::find(&haystack[search_from..end], bytes)?;
+                Some((start + off, exact.then_some(bytes.len())))
+            }
+            Self::Bytes23 {
+                bytes,
+                count,
+                exact,
+            } => {
+                let off = if *count == 2 {
+                    memchr::memchr2(bytes[0], bytes[1], slice)?
+                } else {
+                    memchr::memchr3(bytes[0], bytes[1], bytes[2], slice)?
+                };
+                Some((start + off, exact.then_some(1)))
+            }
+            Self::ByteSet { mask, sieve, exact } => {
+                let off = scan_byteset(slice, mask, sieve.as_ref())?;
+                Some((start + off, exact.then_some(1)))
+            }
+            Self::Teddy {
+                sieve,
+                mask,
+                first,
+                last,
+                width,
+                exact,
+            } => {
+                if slice.len() < *width {
+                    return None;
+                }
+                let off = scan_teddy(slice, sieve.as_ref(), mask, *first, *last, *width)?;
+                Some((start + off, exact.then_some(*width)))
+            }
+        }
+    }
+
+    /// Whether this prefilter is an exact whole-match solver (only valid on 1-byte inputs).
+    #[inline]
+    pub const fn is_exact(&self) -> bool {
+        match self {
+            Self::SingleByte { exact, .. }
+            | Self::Literal { exact, .. }
+            | Self::Bytes23 { exact, .. }
+            | Self::ByteSet { exact, .. }
+            | Self::Teddy { exact, .. } => *exact,
+        }
+    }
+}
+
+#[inline]
+fn scan_byteset(window: &[u8], mask: &[u64; 4], sieve: Option<&NibbleSieve>) -> Option<usize> {
+    let mut done = 0;
+    if let Some(sieve) = sieve {
+        done = window.len().min(SIEVE_LEAD);
+        if let Some(pos) = window[..done]
+            .iter()
+            .position(|&b| (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0)
+        {
+            return Some(pos);
+        }
+        let mut at = done;
+        while let Some(span) = sieve.next_span(window, &mut at, 1) {
+            if let Some(pos) = window[span.clone()]
+                .iter()
+                .position(|&b| (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0)
+            {
+                return Some(span.start + pos);
+            }
+            done = span.end;
+        }
+        if done < at {
+            done = at;
+        }
+    }
+    let pos = window[done..]
+        .iter()
+        .position(|&b| (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0)?;
+    Some(done + pos)
+}
+
+#[inline]
+fn shift_and_resume(
+    active: &mut u64,
+    bytes: &[u8],
+    mask: &[u64; 256],
+    first: u64,
+    last: u64,
+) -> Option<usize> {
+    let mut state = *active;
+    for (idx, &b) in bytes.iter().enumerate() {
+        state = ((state << 1) | first) & mask[usize::from(b)];
+        if state & last != 0 {
+            *active = state;
+            return Some(idx);
+        }
+    }
+    *active = state;
+    None
+}
+
+#[inline]
+fn scan_teddy(
+    window: &[u8],
+    sieve: Option<&NibbleSieve>,
+    mask: &[u64; 256],
+    first: u64,
+    last: u64,
+    width: usize,
+) -> Option<usize> {
+    let mut done = 0;
+    let mut active = 0u64;
+    if let Some(sieve) = sieve {
+        done = window.len().min(SIEVE_LEAD + width - 1);
+        if let Some(pos) = shift_and_resume(&mut active, &window[..done], mask, first, last) {
+            return Some(pos + 1 - width);
+        }
+        let mut at = (done + 1).saturating_sub(width);
+        while let Some(span) = sieve.next_span(window, &mut at, width) {
+            if done < span.start {
+                done = span.start;
+                active = 0;
+            }
+            if let Some(pos) =
+                shift_and_resume(&mut active, &window[done..span.end], mask, first, last)
+            {
+                return Some(done + pos + 1 - width);
+            }
+            done = span.end;
+        }
+        if done < at {
+            done = at;
+            active = 0;
+        }
+    }
+    let pos = shift_and_resume(&mut active, &window[done..], mask, first, last)?;
+    Some(done + pos + 1 - width)
+}
+
+/// Computes static properties and prefilters for `hir`.
+pub fn analyze(hir: &Hir) -> Analysis {
+    let min_len = compute_min_len(&hir.root);
+    let fixed_len = compute_fixed_len(&hir.root);
+    let anchored_start = is_anchored_start(&hir.root);
+    let mut flags = FeatureFlags::default();
+    scan_features(&hir.root, &mut flags);
+    let is_regular =
+        !flags.has_backref && !flags.has_lookaround && !flags.has_conditional && !flags.has_atomic;
+    let dfa_eligible = is_regular && !flags.has_large_repeat;
+    let start_bytes = compute_start_bytes(&hir.root);
+    let required_literal = extract_required_literal(&hir.root, hir.captures == 0);
+    let prefilter = if anchored_start {
+        None
+    } else {
+        extract_prefilter(
+            &hir.root,
+            hir.captures == 0,
+            required_literal.as_ref(),
+            start_bytes,
+        )
+    };
+    Analysis {
+        min_len,
+        fixed_len,
+        anchored_start,
+        has_backref: flags.has_backref,
+        has_lookaround: flags.has_lookaround,
+        has_conditional: flags.has_conditional,
+        is_regular,
+        dfa_eligible,
+        prefilter,
+        start_bytes,
+        required_literal,
+    }
+}
+
+#[derive(Default)]
+struct FeatureFlags {
+    has_backref: bool,
+    has_lookaround: bool,
+    has_conditional: bool,
+    has_atomic: bool,
+    has_large_repeat: bool,
+}
+
+fn scan_features(expr: &Expr, f: &mut FeatureFlags) {
+    match expr {
+        Expr::Empty | Expr::Fail | Expr::Atom(_) | Expr::Literal(_) | Expr::Assert(_) => {}
+        Expr::Concat(items) | Expr::Alt(items) => {
+            for item in items {
+                scan_features(item, f);
+            }
+        }
+        Expr::Capture { body, .. } => scan_features(body, f),
+        Expr::RepeatAtom {
+            min,
+            max,
+            possessive,
+            ..
+        } => {
+            if *possessive {
+                f.has_atomic = true;
+            }
+            if *min > 128 || (*max != u32::MAX && *max > 128) {
+                f.has_large_repeat = true;
+            }
+        }
+        Expr::Repeat {
+            body,
+            min,
+            max,
+            possessive,
+            ..
+        } => {
+            if *possessive {
+                f.has_atomic = true;
+            }
+            if *min > 64 || (*max != u32::MAX && *max > 64) {
+                f.has_large_repeat = true;
+            }
+            scan_features(body, f);
+        }
+        Expr::Atomic(body) => {
+            f.has_atomic = true;
+            scan_features(body, f);
+        }
+        Expr::Look { body, .. } => {
+            f.has_lookaround = true;
+            scan_features(body, f);
+        }
+        Expr::BackRef { .. } => f.has_backref = true,
+        Expr::GroupExists { yes, no, .. } => {
+            f.has_conditional = true;
+            scan_features(yes, f);
+            scan_features(no, f);
+        }
+    }
+}
+
+fn compute_min_len(expr: &Expr) -> usize {
+    match expr {
+        Expr::Empty | Expr::Assert(_) | Expr::Look { .. } | Expr::BackRef { .. } => 0,
+        Expr::Fail => usize::MAX / 2,
+        Expr::Atom(_) => 1,
+        Expr::Literal(v) => v.len(),
+        Expr::Concat(items) => items
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(compute_min_len(e))),
+        Expr::Alt(items) => items.iter().map(compute_min_len).min().unwrap_or(0),
+        Expr::Capture { body, .. } | Expr::Atomic(body) => compute_min_len(body),
+        Expr::RepeatAtom { min, .. } => *min as usize,
+        Expr::Repeat { body, min, .. } => compute_min_len(body).saturating_mul(*min as usize),
+        Expr::GroupExists { yes, no, .. } => compute_min_len(yes).min(compute_min_len(no)),
+    }
+}
+
+fn compute_fixed_len(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::Empty | Expr::Assert(_) | Expr::Look { .. } => Some(0),
+        Expr::Fail | Expr::BackRef { .. } => None,
+        Expr::Atom(_) => Some(1),
+        Expr::Literal(v) => Some(v.len()),
+        Expr::Concat(items) => {
+            let mut total = 0usize;
+            for item in items {
+                total = total.checked_add(compute_fixed_len(item)?)?;
+            }
+            Some(total)
+        }
+        Expr::Alt(items) => {
+            let first = compute_fixed_len(items.first()?)?;
+            for item in &items[1..] {
+                if compute_fixed_len(item)? != first {
+                    return None;
+                }
+            }
+            Some(first)
+        }
+        Expr::Capture { body, .. } | Expr::Atomic(body) => compute_fixed_len(body),
+        Expr::RepeatAtom { min, max, .. } => (*min == *max).then_some(*min as usize),
+        Expr::Repeat { body, min, max, .. } => {
+            if *min != *max {
+                return None;
+            }
+            compute_fixed_len(body)?.checked_mul(*min as usize)
+        }
+        Expr::GroupExists { yes, no, .. } => {
+            let a = compute_fixed_len(yes)?;
+            let b = compute_fixed_len(no)?;
+            (a == b).then_some(a)
+        }
+    }
+}
+
+fn is_anchored_start(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assert(Assertion::StartText) => true,
+        Expr::Capture { body, .. } | Expr::Atomic(body) => is_anchored_start(body),
+        Expr::Concat(items) => {
+            for item in items {
+                match item {
+                    Expr::Empty => {}
+                    Expr::Assert(Assertion::StartText) => return true,
+                    Expr::Assert(_) | Expr::Look { .. } => {}
+                    other => return is_anchored_start(other),
+                }
+            }
+            false
+        }
+        Expr::Alt(items) => !items.is_empty() && items.iter().all(is_anchored_start),
+        _ => false,
+    }
+}
+
+/// Computes a conservative 256-bit mask of bytes that can start a match on 1-byte inputs,
+/// or `None` if the pattern is nullable or can start with any byte.
+fn compute_start_bytes(expr: &Expr) -> Option<[u64; 4]> {
+    let mut mask = [0u64; 4];
+    if collect_start_bytes(expr, &mut mask) {
+        return None;
+    }
+    if mask == [u64::MAX; 4] {
+        return None;
+    }
+    Some(mask)
+}
+
+/// Adds possible leading bytes to `out`; returns `true` if `expr` may match without consuming
+/// a byte (or cannot be bounded).
+fn collect_start_bytes(expr: &Expr, out: &mut [u64; 4]) -> bool {
+    match expr {
+        Expr::Empty | Expr::Assert(_) | Expr::Look { .. } => true,
+        Expr::BackRef { .. } => {
+            *out = [u64::MAX; 4];
+            true
+        }
+        Expr::Fail => false,
+        Expr::Atom(atom) => {
+            let m = atom.byte_mask();
+            for i in 0..4 {
+                out[i] |= m[i];
+            }
+            false
+        }
+        Expr::Literal(v) => {
+            if let Some(&first) = v.first() {
+                if let Ok(b) = u8::try_from(first) {
+                    out[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                false
+            } else {
+                true
+            }
+        }
+        Expr::Concat(items) => {
+            for item in items {
+                if !collect_start_bytes(item, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Expr::Alt(items) => {
+            let mut nullable = false;
+            for item in items {
+                nullable |= collect_start_bytes(item, out);
+            }
+            nullable
+        }
+        Expr::Capture { body, .. } | Expr::Atomic(body) => collect_start_bytes(body, out),
+        Expr::RepeatAtom { atom, min, .. } => {
+            let m = atom.byte_mask();
+            for i in 0..4 {
+                out[i] |= m[i];
+            }
+            *min == 0
+        }
+        Expr::Repeat { body, min, .. } => {
+            let body_null = collect_start_bytes(body, out);
+            *min == 0 || body_null
+        }
+        Expr::GroupExists { yes, no, .. } => {
+            collect_start_bytes(yes, out) | collect_start_bytes(no, out)
+        }
+    }
+}
+
+/// Extracts the longest 1-byte literal at a known fixed offset from match start.
+fn extract_required_literal(expr: &Expr, no_captures: bool) -> Option<RequiredLiteral> {
+    let mut best: Option<RequiredLiteral> = None;
+    let mut offset = 0usize;
+    let mut items = Vec::new();
+    flatten_seq(expr, &mut items);
+    let whole_literal = items.len() == 1
+        && no_captures
+        && matches!(items[0], Expr::Literal(_) | Expr::Atom(Atom::Char(_)));
+    for item in items {
+        match item {
+            Expr::Literal(v) => {
+                if let Some(bytes) = v
+                    .iter()
+                    .map(|&c| u8::try_from(c).ok())
+                    .collect::<Option<Vec<u8>>>()
+                    && !bytes.is_empty()
+                    && best.as_ref().is_none_or(|b| bytes.len() > b.bytes.len())
+                {
+                    best = Some(RequiredLiteral {
+                        bytes,
+                        offset,
+                        exact: whole_literal && offset == 0,
+                    });
+                }
+                offset = offset.saturating_add(v.len());
+            }
+            Expr::Atom(Atom::Char(c)) => {
+                if let Ok(b) = u8::try_from(*c)
+                    && best.is_none()
+                {
+                    best = Some(RequiredLiteral {
+                        bytes: vec![b],
+                        offset,
+                        exact: whole_literal && offset == 0,
+                    });
+                }
+                offset = offset.saturating_add(1);
+            }
+            other => {
+                let Some(w) = compute_fixed_len(other) else {
+                    break;
+                };
+                offset = offset.saturating_add(w);
+            }
+        }
+    }
+    best
+}
+
+fn flatten_seq<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Concat(items) => {
+            for item in items {
+                flatten_seq(item, out);
+            }
+        }
+        Expr::Capture { body, .. } | Expr::Atomic(body) => flatten_seq(body, out),
+        Expr::Empty => {}
+        other => out.push(other),
+    }
+}
+
+/// Extracts a prefix sequence of single-byte masks for one alternation arm.
+/// Returns `(masks, complete_arm)` where `complete_arm` is true if the arm has nothing else.
+fn arm_prefix_masks(expr: &Expr, cap: usize) -> (Vec<[u64; 4]>, bool) {
+    let mut items = Vec::new();
+    flatten_seq(expr, &mut items);
+    let mut masks = Vec::new();
+    let mut complete = true;
+    for item in items {
+        if masks.len() >= cap {
+            complete = false;
+            break;
+        }
+        match item {
+            Expr::Literal(v) => {
+                for &c in v {
+                    if masks.len() >= cap {
+                        complete = false;
+                        break;
+                    }
+                    let mut m = [0u64; 4];
+                    if let Ok(b) = u8::try_from(c) {
+                        m[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
+                    masks.push(m);
+                }
+            }
+            Expr::Atom(atom) => {
+                masks.push(atom.byte_mask());
+            }
+            Expr::RepeatAtom { atom, min, .. } if *min > 0 => {
+                masks.push(atom.byte_mask());
+                complete = false;
+                break;
+            }
+            _ => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    (masks, complete)
+}
+
+fn extract_prefilter(
+    root: &Expr,
+    no_captures: bool,
+    required_literal: Option<&RequiredLiteral>,
+    start_bytes: Option<[u64; 4]>,
+) -> Option<Prefilter> {
+    // A whole literal needs no candidate verification. For a literal followed by a
+    // class, prefer a scanner that can prove the entire match (e.g. `tHa[Nt]`).
+    let literal = required_literal.filter(|req| req.bytes.len() >= 2);
+    let literal_filter = |req: &RequiredLiteral| Prefilter::Literal {
+        bytes: req.bytes.clone(),
+        offset: req.offset,
+        exact: req.exact,
+    };
+    if let Some(req) = literal.filter(|req| req.exact) {
+        return Some(literal_filter(req));
+    }
+
+    // 2. Check top-level alternation or single sequence for multi-byte Teddy / Shift-And.
+    let mut unwrapped = root;
+    while let Expr::Capture { body, .. } | Expr::Atomic(body) = unwrapped {
+        unwrapped = body;
+    }
+    let arms: &[Expr] = match unwrapped {
+        Expr::Alt(v) if !v.is_empty() => v.as_slice(),
+        other => core::slice::from_ref(other),
+    };
+    if arms.len() <= 64 {
+        let cap = 64 / arms.len();
+        let mut arm_prefixes = Vec::with_capacity(arms.len());
+        let mut min_width = cap;
+        let mut max_width = 0usize;
+        let mut all_complete = no_captures;
+        let mut ok = true;
+        for arm in arms {
+            let (masks, complete) = arm_prefix_masks(arm, cap);
+            if masks.is_empty() {
+                ok = false;
+                break;
+            }
+            min_width = min_width.min(masks.len());
+            max_width = max_width.max(masks.len());
+            all_complete &= complete;
+            arm_prefixes.push(masks);
+        }
+        let exact = all_complete && min_width == max_width;
+        if !exact && let Some(req) = literal {
+            return Some(literal_filter(req));
+        }
+        if ok && min_width >= 2 {
+            // Check single-arm pure literal first (could occur inside Capture).
+            if arms.len() == 1
+                && let Some(lit) = arm_prefixes[0]
+                    .iter()
+                    .take(min_width)
+                    .map(single_byte_of_mask)
+                    .collect::<Option<Vec<u8>>>()
+            {
+                return Some(Prefilter::Literal {
+                    bytes: lit,
+                    offset: 0,
+                    exact,
+                });
+            }
+            let mut mask = Box::new([0u64; 256]);
+            let mut first = 0u64;
+            let mut last = 0u64;
+            for (arm_idx, prefixes) in arm_prefixes.iter().enumerate() {
+                first |= 1u64 << (arm_idx * min_width);
+                last |= 1u64 << ((arm_idx + 1) * min_width - 1);
+                for (offset, byte_mask) in prefixes.iter().take(min_width).enumerate() {
+                    let bit = 1u64 << (arm_idx * min_width + offset);
+                    for byte in 0u8..=255 {
+                        if (byte_mask[(byte >> 6) as usize] >> (byte & 63)) & 1 != 0 {
+                            mask[usize::from(byte)] |= bit;
+                        }
+                    }
+                }
+            }
+            let sieve = NibbleSieve::build(arms.len(), min_width, |b| mask[usize::from(b)]);
+            return Some(Prefilter::Teddy {
+                sieve,
+                mask,
+                first,
+                last,
+                width: min_width,
+                exact,
+            });
+        }
+        // Width-1 exact or non-exact starting byte set.
+        if ok && min_width == 1 {
+            let mut union = [0u64; 4];
+            for p in &arm_prefixes {
+                for i in 0..4 {
+                    union[i] |= p[0][i];
+                }
+            }
+            if let Some(pf) = prefilter_from_mask(union, exact) {
+                return Some(pf);
+            }
+        }
+    }
+
+    // 3. Single-byte required literal at an offset > 0 (if no better start set).
+    if let Some(req) = required_literal
+        && req.bytes.len() == 1
+    {
+        if req.offset == 0 {
+            return Some(Prefilter::SingleByte {
+                byte: req.bytes[0],
+                exact: req.exact,
+            });
+        }
+        // Only prefer mid-pattern single byte over start_bytes if start_bytes is absent or wide.
+        let start_pop = start_bytes.map_or(256, popcount_mask);
+        if start_pop > 3 {
+            return Some(Prefilter::Literal {
+                bytes: req.bytes.clone(),
+                offset: req.offset,
+                exact: false,
+            });
+        }
+    }
+
+    // 4. Fallback to start_bytes set prefilter.
+    if let Some(mask) = start_bytes {
+        return prefilter_from_mask(mask, false);
+    }
+
+    None
+}
+
+const fn popcount_mask(mask: [u64; 4]) -> u32 {
+    mask[0].count_ones() + mask[1].count_ones() + mask[2].count_ones() + mask[3].count_ones()
+}
+
+fn single_byte_of_mask(mask: &[u64; 4]) -> Option<u8> {
+    if popcount_mask(*mask) != 1 {
+        return None;
+    }
+    for (word_idx, &w) in mask.iter().enumerate() {
+        if w != 0 {
+            return Some((word_idx * 64 + w.trailing_zeros() as usize) as u8);
+        }
+    }
+    None
+}
+
+fn prefilter_from_mask(mask: [u64; 4], exact: bool) -> Option<Prefilter> {
+    let pop = popcount_mask(mask);
+    if pop == 0 || pop == 256 {
+        return None;
+    }
+    if pop == 1 {
+        return Some(Prefilter::SingleByte {
+            byte: single_byte_of_mask(&mask)?,
+            exact,
+        });
+    }
+    if pop <= 3 {
+        let mut bytes = [0u8; 3];
+        let mut idx = 0usize;
+        for b in 0u8..=255 {
+            if (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0 {
+                bytes[idx] = b;
+                idx += 1;
+            }
+        }
+        return Some(Prefilter::Bytes23 {
+            bytes,
+            count: pop as u8,
+            exact,
+        });
+    }
+    let sieve = NibbleSieve::build(1, 1, |b| (mask[(b >> 6) as usize] >> (b & 63)) & 1);
+    // Only use a ByteSet prefilter when it is reasonably selective (< ~192/256) or exact.
+    if exact || sieve.is_some() || pop <= 128 {
+        return Some(Prefilter::ByteSet { mask, sieve, exact });
+    }
+    None
+}
+
+/// Helper: computes the union of all 1-byte `CharSet`s accepted by a list of atoms.
+pub fn charset_for_byte_mask(mask: &[u64; 4]) -> CharSet {
+    let mut ranges = Vec::new();
+    let mut b = 0u32;
+    while b <= 255 {
+        if (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0 {
+            let start = b;
+            while b <= 255 && (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0 {
+                b += 1;
+            }
+            ranges.push((start, b - 1));
+        } else {
+            b += 1;
+        }
+    }
+    CharSet::from_ranges(ranges)
+}

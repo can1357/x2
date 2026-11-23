@@ -34,14 +34,16 @@
 //!
 //! ## Backtracking Stack Frame Protocol
 //!
-//! Identical self-describing tagged protocol to AArch64:
+//! Identical self-describing tagged protocol to `AArch64`:
 //! - Choice point: `[payload_0, ..., payload_{k-1}, k, code_addr]` where every resume label
 //!   is 2-byte aligned before binding so `code_addr & 1 == 0`.
 //! - Capture undo: `[old_val, (slot << 2) | 1]`.
 //! - Lastindex undo: `[(old_lastindex << 3) | 3]`.
 //! - Frame slot undo: `[old_val, (frame_off << 3) | 7]`.
 
-use isa::x64::{Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, RegMem, Scale, Shift, Width, forms};
+use isa::x64::{
+    Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, RegMem, Scale, Shift, Width, forms,
+};
 
 use crate::analysis;
 use crate::charset::CaseFold;
@@ -208,7 +210,12 @@ impl X64Buf {
         self.emit(|e| e.lea(Width::W64, dst, Mem::rip(0)));
         // LEA has no trailing immediate: its disp32 is the last four bytes.
         let end = self.bytes.len();
-        self.fixups.push(X64Fixup { field: end - 4, end, label, must_align2 });
+        self.fixups.push(X64Fixup {
+            field: end - 4,
+            end,
+            label,
+            must_align2,
+        });
     }
 
     fn cmp_imm_u32(&mut self, reg: Gpr, imm: u32) {
@@ -230,7 +237,13 @@ impl X64Buf {
         if lo == 0 {
             self.cmp_imm_u32(ch, hi);
         } else {
-            self.emit(|e| e.lea(Width::W32, scratch, Mem::base(ch, (lo as i32).wrapping_neg())));
+            self.emit(|e| {
+                e.lea(
+                    Width::W32,
+                    scratch,
+                    Mem::base(ch, (lo as i32).wrapping_neg()),
+                );
+            });
             self.cmp_imm_u32(scratch, hi - lo);
         }
         self.jcc(Cond::Be, hit)
@@ -269,20 +282,6 @@ impl X64Buf {
         }
     }
 
-    fn append_jump_table(&mut self, label: Label, targets: &[Label]) -> Result<(), JitCompileError> {
-        let base = self.bytes.len().next_multiple_of(4);
-        self.bytes.resize(base, 0xcc);
-        self.bind(label);
-        for &target in targets {
-            let pos = self.label_pos(target)
-                .ok_or_else(|| JitCompileError::Encode("unbound x64 jump target".into()))?;
-            let rel = i32::try_from(pos as i64 - base as i64)
-                .map_err(|_| JitCompileError::CodeTooLarge)?;
-            self.bytes.extend_from_slice(&rel.to_le_bytes());
-        }
-        Ok(())
-    }
-
     fn finish(mut self) -> Result<Vec<u8>, JitCompileError> {
         for fixup in self.fixups {
             let Some(target) = self.labels[fixup.label.0] else {
@@ -306,29 +305,13 @@ impl X64Buf {
 // Part 1: Backtracking Regex Matcher JIT Compiler (x86-64)
 // ============================================================================
 
-/// Counts how many 8-byte local frame slots are needed for `Repeat`, `Atomic`, and `Look` nodes.
-fn count_frame_slots(expr: &Expr) -> usize {
-    match expr {
-        Expr::Empty
-        | Expr::Fail
-        | Expr::Atom(_)
-        | Expr::Literal(_)
-        | Expr::Assert(_)
-        | Expr::BackRef { .. }
-        | Expr::RepeatAtom { .. } => 0,
-        Expr::Concat(items) | Expr::Alt(items) => items.iter().map(count_frame_slots).sum(),
-        Expr::Capture { body, .. } => count_frame_slots(body),
-        Expr::Repeat { body, .. } => 3 + count_frame_slots(body),
-        Expr::Atomic(body) => 1 + count_frame_slots(body),
-        Expr::Look { body, .. } => 2 + count_frame_slots(body),
-        Expr::GroupExists { yes, no, .. } => count_frame_slots(yes) + count_frame_slots(no),
-    }
-}
-
 /// Compiles `hir` into an x86-64 native backtracking matcher for `width`.
-pub fn compile_matcher(hir: &Hir, width: CharWidth) -> Result<CompiledMatchArtifact, JitCompileError> {
+pub fn compile_matcher(
+    hir: &Hir,
+    width: CharWidth,
+) -> Result<CompiledMatchArtifact, JitCompileError> {
     let info = analysis::analyze(hir);
-    let local_slots = count_frame_slots(&hir.root);
+    let local_slots = super::count_frame_slots(&hir.root);
     // 8 bytes at [rsp + 0] for `lastindex`, followed by `local_slots * 8` frame slots.
     // Prologue pushes 6 callee-saved regs (48 bytes) onto an entry RSP ≡ 8 (mod 16), so
     // subtracting `frame_bytes ≡ 8 (mod 16)` aligns RSP to 16 bytes.
@@ -361,7 +344,8 @@ pub fn compile_matcher(hir: &Hir, width: CharWidth) -> Result<CompiledMatchArtif
     // The first undo for each slot is copied into caller-owned storage. Initialize the
     // slots once so that these records never expose stale words from the native stack.
     if local_slots != 0 {
-        c.buf.emit(|e| e.load_imm(Gpr::RAX, local_slots as u64, false));
+        c.buf
+            .emit(|e| e.load_imm(Gpr::RAX, local_slots as u64, false));
         let clear = c.buf.label();
         c.buf.bind(clear);
         let slot = Mem::indexed(Gpr::RSP, Gpr::RAX, Scale::S8, 0).expect("rax is a valid index");
@@ -374,18 +358,38 @@ pub fn compile_matcher(hir: &Hir, width: CharWidth) -> Result<CompiledMatchArtif
     let nomatch_exit = c.buf.label();
 
     // Load initial context fields into dedicated registers.
-    c.buf
-        .emit(|e| e.mov_rm(Width::W64, R_SUBJ, Mem::base(R_CTX, JitContext::OFF_SUBJECT)));
+    c.buf.emit(|e| {
+        e.mov_rm(
+            Width::W64,
+            R_SUBJ,
+            Mem::base(R_CTX, JitContext::OFF_SUBJECT),
+        );
+    });
     c.buf
         .emit(|e| e.mov_rm(Width::W64, R_START, Mem::base(R_CTX, JitContext::OFF_START)));
     c.buf
         .emit(|e| e.mov_rm(Width::W64, R_END, Mem::base(R_CTX, JitContext::OFF_END)));
-    c.buf
-        .emit(|e| e.mov_rm(Width::W64, R_CAPS, Mem::base(R_CTX, JitContext::OFF_CAPTURES)));
-    c.buf
-        .emit(|e| e.mov_rm(Width::W64, R_BUDGET, Mem::base(R_CTX, JitContext::OFF_BUDGET)));
-    c.buf
-        .emit(|e| e.mov_rm(Width::W64, R_TABLES, Mem::base(R_CTX, JitContext::OFF_TABLES)));
+    c.buf.emit(|e| {
+        e.mov_rm(
+            Width::W64,
+            R_CAPS,
+            Mem::base(R_CTX, JitContext::OFF_CAPTURES),
+        );
+    });
+    c.buf.emit(|e| {
+        e.mov_rm(
+            Width::W64,
+            R_BUDGET,
+            Mem::base(R_CTX, JitContext::OFF_BUDGET),
+        );
+    });
+    c.buf.emit(|e| {
+        e.mov_rm(
+            Width::W64,
+            R_TABLES,
+            Mem::base(R_CTX, JitContext::OFF_TABLES),
+        );
+    });
 
     c.buf.emit(|e| e.test_rr(Width::W64, R_BUDGET, R_BUDGET));
     c.buf.jcc(Cond::Le, c.bail_label)?;
@@ -397,11 +401,13 @@ pub fn compile_matcher(hir: &Hir, width: CharWidth) -> Result<CompiledMatchArtif
     }
 
     c.buf.bind(search_loop);
-    c.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_START, R_END));
+    c.buf
+        .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_START, R_END));
     c.buf.jcc(Cond::A, nomatch_exit)?;
     if info.min_len != 0 {
         c.buf.emit(|e| e.mov_rr(Width::W64, Gpr::RAX, R_END));
-        c.buf.emit(|e| e.alu_rr(Alu::Sub, Width::W64, Gpr::RAX, R_START));
+        c.buf
+            .emit(|e| e.alu_rr(Alu::Sub, Width::W64, Gpr::RAX, R_START));
         c.buf.cmp_imm_u64(Gpr::RAX, info.min_len as u64, Gpr::R11);
         c.buf.jcc(Cond::B, nomatch_exit)?;
     }
@@ -433,8 +439,13 @@ pub fn compile_matcher(hir: &Hir, width: CharWidth) -> Result<CompiledMatchArtif
     c.emit_expr(&hir.root, body_fail)?;
 
     // Pattern matched! Check `fullmatch` and `must_advance` flags.
-    c.buf
-        .emit(|e| e.mov_rm(Width::W32, Gpr::RAX, Mem::base(R_CTX, JitContext::OFF_FLAGS)));
+    c.buf.emit(|e| {
+        e.mov_rm(
+            Width::W32,
+            Gpr::RAX,
+            Mem::base(R_CTX, JitContext::OFF_FLAGS),
+        );
+    });
     // FullMatch (bit 1): if set and `R_POS != R_END`, backtrack.
     let after_fullmatch = c.buf.label();
     c.buf
@@ -447,14 +458,11 @@ pub fn compile_matcher(hir: &Hir, width: CharWidth) -> Result<CompiledMatchArtif
     // MustAdvance (bit 2): if set and `R_START == ctx.start && R_POS == R_START`, backtrack.
     let after_must_adv = c.buf.label();
     c.buf.emit(|e| {
-        e.test_ri(
-            Width::W32,
-            Gpr::RAX,
-            JitContext::FLAG_MUST_ADVANCE as i32,
-        );
+        e.test_ri(Width::W32, Gpr::RAX, JitContext::FLAG_MUST_ADVANCE as i32);
     });
     c.buf.jcc(Cond::E, after_must_adv)?;
-    c.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_START));
+    c.buf
+        .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_START));
     c.buf.jcc(Cond::Ne, after_must_adv)?;
     c.buf.emit(|e| {
         e.alu_rm(
@@ -556,6 +564,8 @@ pub fn compile_matcher(hir: &Hir, width: CharWidth) -> Result<CompiledMatchArtif
         code,
         tables: c.tables,
         captures: hir.captures,
+        // Six callee-saved pushes in `emit_prologue`, then `frame_bytes`.
+        stack_bytes: 6 * 8 + c.frame_bytes,
     })
 }
 
@@ -633,9 +643,9 @@ impl MatcherCompiler {
             let mem = Mem::indexed(R_CAPS, Gpr::RCX, Scale::S8, 0)
                 .expect("rcx is a valid index register");
             self.buf.emit(|e| e.mov_mr(Width::W64, mem, Gpr::RAX));
-            self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RCX, 1));
             self.buf
-                .cmp_imm_u64(Gpr::RCX, (slots + 2) as u64, Gpr::R11);
+                .emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RCX, 1));
+            self.buf.cmp_imm_u64(Gpr::RCX, (slots + 2) as u64, Gpr::R11);
             self.buf.jcc(Cond::B, lp)?;
         }
         Ok(())
@@ -650,7 +660,7 @@ impl MatcherCompiler {
         if info.min_len == 0 {
             return Ok(());
         }
-        let lead_char = leading_exact_char(&hir.root).filter(|&c| c <= self.width.max_val());
+        let lead_char = super::leading_exact_char(&hir.root).filter(|&c| c <= self.width.max_val());
         let start_mask = if matches!(self.width, CharWidth::One) && lead_char.is_none() {
             info.start_bytes
         } else {
@@ -677,12 +687,15 @@ impl MatcherCompiler {
         if let Some(ch) = lead_char {
             let lp = self.buf.label();
             self.buf.bind(lp);
-            self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_START, Gpr::RDI));
+            self.buf
+                .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_START, Gpr::RDI));
             self.buf.jcc(Cond::A, nomatch_exit)?;
             self.emit_load_unit(Gpr::RAX, R_START);
             self.buf.cmp_imm_u32(Gpr::RAX, ch);
             self.buf.jcc(Cond::E, skip_done)?;
-            self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, R_START, 1));
+            self.charge()?;
+            self.buf
+                .emit(|e| e.alu_ri(Alu::Add, Width::W64, R_START, 1));
             self.buf.jmp(lp)?;
         } else if let Some(mask) = start_mask {
             let table_idx = super::intern_table(&mut self.tables, mask);
@@ -691,16 +704,27 @@ impl MatcherCompiler {
                 .add_imm_u64(Gpr::RCX, (table_idx * 32) as u64, Gpr::R11);
             let lp = self.buf.label();
             self.buf.bind(lp);
-            self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_START, Gpr::RDI));
+            self.buf
+                .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_START, Gpr::RDI));
             self.buf.jcc(Cond::A, nomatch_exit)?;
             self.emit_load_unit(Gpr::RAX, R_START);
-            self.buf.emit(|e| forms::bt_rm64_r64(e, RegMem::Mem(Mem::base(Gpr::RCX, 0)), Gpr::RAX));
+            self.buf
+                .emit(|e| forms::bt_rm64_r64(e, RegMem::Mem(Mem::base(Gpr::RCX, 0)), Gpr::RAX));
             self.buf.jcc(Cond::B, skip_done)?;
-            self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, R_START, 1));
+            self.charge()?;
+            self.buf
+                .emit(|e| e.alu_ri(Alu::Add, Width::W64, R_START, 1));
             self.buf.jmp(lp)?;
         }
         self.buf.bind(skip_done);
         Ok(())
+    }
+
+    /// Bounds native loops that would otherwise consume unbounded input between polls.
+    fn charge(&mut self) -> Result<(), JitCompileError> {
+        self.buf
+            .emit(|e| e.alu_ri(Alu::Sub, Width::W64, R_BUDGET, 1));
+        self.buf.jcc(Cond::Le, self.bail_label)
     }
 
     fn emit_backtrack_dispatcher(&mut self) -> Result<(), JitCompileError> {
@@ -711,7 +735,8 @@ impl MatcherCompiler {
 
         self.buf.bind(self.backtrack_label);
         // Step budget check on every backtrack event.
-        self.buf.emit(|e| e.alu_ri(Alu::Sub, Width::W64, R_BUDGET, 1));
+        self.buf
+            .emit(|e| e.alu_ri(Alu::Sub, Width::W64, R_BUDGET, 1));
         self.buf.jcc(Cond::Le, self.bail_label)?;
 
         self.buf.bind(loop_lbl);
@@ -738,8 +763,8 @@ impl MatcherCompiler {
         self.buf
             .emit(|e| e.shift_ri(Shift::Shr, Width::W64, Gpr::RAX, 2));
         self.emit_bt_pop(Gpr::RCX);
-        let cap_mem = Mem::indexed(R_CAPS, Gpr::RAX, Scale::S8, 0)
-            .expect("rax is a valid index register");
+        let cap_mem =
+            Mem::indexed(R_CAPS, Gpr::RAX, Scale::S8, 0).expect("rax is a valid index register");
         self.buf.emit(|e| e.mov_mr(Width::W64, cap_mem, Gpr::RCX));
         self.buf.jmp(loop_lbl)?;
 
@@ -750,11 +775,7 @@ impl MatcherCompiler {
         self.buf
             .emit(|e| e.shift_ri(Shift::Shr, Width::W64, Gpr::RAX, 3));
         self.buf.emit(|e| {
-            e.mov_mr(
-                Width::W32,
-                Mem::base(Gpr::RSP, SLOT_LASTIDX),
-                Gpr::RAX,
-            );
+            e.mov_mr(Width::W32, Mem::base(Gpr::RSP, SLOT_LASTIDX), Gpr::RAX);
         });
         self.buf.jmp(loop_lbl)?;
 
@@ -763,8 +784,8 @@ impl MatcherCompiler {
         self.buf
             .emit(|e| e.shift_ri(Shift::Shr, Width::W64, Gpr::RAX, 3));
         self.emit_bt_pop(Gpr::RCX);
-        let slot_mem = Mem::indexed(Gpr::RSP, Gpr::RAX, Scale::S1, 0)
-            .expect("rax is a valid index register");
+        let slot_mem =
+            Mem::indexed(Gpr::RSP, Gpr::RAX, Scale::S1, 0).expect("rax is a valid index register");
         self.buf.emit(|e| e.mov_mr(Width::W64, slot_mem, Gpr::RCX));
         self.buf.jmp(loop_lbl)?;
 
@@ -910,8 +931,8 @@ impl MatcherCompiler {
         self.buf
             .emit(|e| e.shift_ri(Shift::Shr, Width::W64, Gpr::RAX, 2));
         self.emit_bt_pop(Gpr::RCX);
-        let cap_mem = Mem::indexed(R_CAPS, Gpr::RAX, Scale::S8, 0)
-            .expect("rax is a valid index register");
+        let cap_mem =
+            Mem::indexed(R_CAPS, Gpr::RAX, Scale::S8, 0).expect("rax is a valid index register");
         self.buf.emit(|e| e.mov_mr(Width::W64, cap_mem, Gpr::RCX));
         self.buf.jmp(lp)?;
 
@@ -922,11 +943,7 @@ impl MatcherCompiler {
         self.buf
             .emit(|e| e.shift_ri(Shift::Shr, Width::W64, Gpr::RAX, 3));
         self.buf.emit(|e| {
-            e.mov_mr(
-                Width::W32,
-                Mem::base(Gpr::RSP, SLOT_LASTIDX),
-                Gpr::RAX,
-            );
+            e.mov_mr(Width::W32, Mem::base(Gpr::RSP, SLOT_LASTIDX), Gpr::RAX);
         });
         self.buf.jmp(lp)?;
 
@@ -935,8 +952,8 @@ impl MatcherCompiler {
         self.buf
             .emit(|e| e.shift_ri(Shift::Shr, Width::W64, Gpr::RAX, 3));
         self.emit_bt_pop(Gpr::RCX);
-        let slot_mem = Mem::indexed(Gpr::RSP, Gpr::RAX, Scale::S1, 0)
-            .expect("rax is a valid index register");
+        let slot_mem =
+            Mem::indexed(Gpr::RSP, Gpr::RAX, Scale::S1, 0).expect("rax is a valid index register");
         self.buf.emit(|e| e.mov_mr(Width::W64, slot_mem, Gpr::RCX));
         self.buf.jmp(lp)?;
 
@@ -1062,7 +1079,8 @@ impl MatcherCompiler {
     /// For a zero-extended byte, BT indexes exactly one of the table's four aligned qwords.
     fn emit_bitmap_test(&mut self, table: usize, ch: Gpr) {
         let mem = self.mem_at_base(R_TABLES, table * 32);
-        self.buf.emit(|e| forms::bt_rm64_r64(e, RegMem::Mem(mem), ch));
+        self.buf
+            .emit(|e| forms::bt_rm64_r64(e, RegMem::Mem(mem), ch));
     }
 
     fn unicode_word_table_index(&mut self) -> usize {
@@ -1103,7 +1121,8 @@ impl MatcherCompiler {
             Expr::Fail => self.buf.jmp(fail),
             Expr::Atom(atom) => {
                 let compiled = lower_atom(atom, self.width, &mut self.tables)?;
-                self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
+                self.buf
+                    .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
                 self.buf.jcc(Cond::Ae, fail)?;
                 self.emit_load_unit(Gpr::RAX, R_POS);
                 self.emit_test_atom(Gpr::RAX, &compiled, fail)?;
@@ -1139,11 +1158,7 @@ impl MatcherCompiler {
                         .emit(|e| e.alu_ri(Alu::Or, Width::W64, Gpr::RAX, 3));
                     self.emit_bt_push(Gpr::RAX);
                     self.buf.emit(|e| {
-                        e.mov_mi(
-                            Width::W32,
-                            Mem::base(Gpr::RSP, SLOT_LASTIDX),
-                            *index as i32,
-                        );
+                        e.mov_mi(Width::W32, Mem::base(Gpr::RSP, SLOT_LASTIDX), *index as i32);
                     });
                     self.buf.bind(same);
                 }
@@ -1172,7 +1187,6 @@ impl MatcherCompiler {
                 *possessive,
                 *clear_first,
                 *clear_end,
-                fail,
             ),
             Expr::Atomic(body) => self.emit_atomic(body, fail),
             Expr::Look {
@@ -1196,7 +1210,8 @@ impl MatcherCompiler {
         }
         let len = chars.len() as u64;
         self.buf.emit(|e| e.mov_rr(Width::W64, Gpr::RAX, R_END));
-        self.buf.emit(|e| e.alu_rr(Alu::Sub, Width::W64, Gpr::RAX, R_POS));
+        self.buf
+            .emit(|e| e.alu_rr(Alu::Sub, Width::W64, Gpr::RAX, R_POS));
         self.buf.cmp_imm_u64(Gpr::RAX, len, Gpr::R11);
         self.buf.jcc(Cond::B, fail)?;
 
@@ -1208,17 +1223,23 @@ impl MatcherCompiler {
         while off < chars.len() {
             let remaining = &chars[off..];
             let units = 1 << remaining.len().min(8 / unit).ilog2();
-            let bits = remaining[..units].iter().rev().fold(0_u64, |bits, &ch| {
-                (bits << (unit * 8)) | u64::from(ch)
-            });
+            let bits = remaining[..units]
+                .iter()
+                .rev()
+                .fold(0_u64, |bits, &ch| (bits << (unit * 8)) | u64::from(ch));
             let mem = self.mem_at_base(Gpr::RDI, off * unit);
             match units * unit {
                 8 => {
                     self.buf.emit(|e| e.load_imm(Gpr::RAX, bits, false));
-                    self.buf.emit(|e| e.alu_rm(Alu::Cmp, Width::W64, Gpr::RAX, mem));
+                    self.buf
+                        .emit(|e| e.alu_rm(Alu::Cmp, Width::W64, Gpr::RAX, mem));
                 }
-                4 => self.buf.emit(|e| e.alu_mi(Alu::Cmp, Width::W32, mem, bits as i32)),
-                2 => self.buf.emit(|e| forms::cmp_rm16_imm16(e, RegMem::Mem(mem), bits as u16)),
+                4 => self
+                    .buf
+                    .emit(|e| e.alu_mi(Alu::Cmp, Width::W32, mem, bits as i32)),
+                2 => self
+                    .buf
+                    .emit(|e| forms::cmp_rm16_imm16(e, RegMem::Mem(mem), bits as u16)),
                 1 => self.buf.emit(|e| e.alu_mi8(Alu::Cmp, mem, bits as u8)),
                 _ => unreachable!("packed widths are powers of two up to eight"),
             }
@@ -1271,16 +1292,19 @@ impl MatcherCompiler {
                 self.buf.jcc(Cond::Ne, fail)
             }
             Assertion::EndText => {
-                self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
+                self.buf
+                    .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
                 self.buf.jcc(Cond::Ne, fail)
             }
             Assertion::EndTextOrBeforeFinalNewline => {
                 let ok = self.buf.label();
-                self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
+                self.buf
+                    .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
                 self.buf.jcc(Cond::E, ok)?;
                 self.buf
                     .emit(|e| e.lea(Width::W64, Gpr::RAX, Mem::base(R_POS, 1)));
-                self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, Gpr::RAX, R_END));
+                self.buf
+                    .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, Gpr::RAX, R_END));
                 self.buf.jcc(Cond::Ne, fail)?;
                 self.emit_load_unit(Gpr::RAX, R_POS);
                 self.buf.cmp_imm_u32(Gpr::RAX, 0x0A);
@@ -1302,7 +1326,8 @@ impl MatcherCompiler {
             }
             Assertion::EndLineLf => {
                 let ok = self.buf.label();
-                self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
+                self.buf
+                    .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
                 self.buf.jcc(Cond::Ae, ok)?;
                 self.emit_load_unit(Gpr::RAX, R_POS);
                 self.buf.cmp_imm_u32(Gpr::RAX, 0x0A);
@@ -1324,7 +1349,8 @@ impl MatcherCompiler {
             }
             Assertion::EndLineJs => {
                 let ok = self.buf.label();
-                self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
+                self.buf
+                    .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
                 self.buf.jcc(Cond::Ae, ok)?;
                 self.emit_load_unit(Gpr::RAX, R_POS);
                 self.emit_branch_if_js_line_terminator(Gpr::RAX, ok)?;
@@ -1354,7 +1380,9 @@ impl MatcherCompiler {
                 );
 
                 if unicode_latin1 && self.width != CharWidth::One {
-                    return Err(JitCompileError::Unsupported("unicode word boundary on wide input"));
+                    return Err(JitCompileError::Unsupported(
+                        "unicode word boundary on wide input",
+                    ));
                 }
                 // `rcx` = before_is_word (0 or 1), `rdi` = after_is_word (0 or 1).
                 let after_before = self.buf.label();
@@ -1371,7 +1399,8 @@ impl MatcherCompiler {
                 let after_after = self.buf.label();
                 self.buf
                     .emit(|e| e.alu_rr(Alu::Xor, Width::W32, Gpr::RDI, Gpr::RDI));
-                self.buf.emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
+                self.buf
+                    .emit(|e| e.alu_rr(Alu::Cmp, Width::W64, R_POS, R_END));
                 self.buf.jcc(Cond::Ae, after_after)?;
                 self.emit_load_unit(Gpr::RAX, R_POS);
                 self.emit_is_word_into(Gpr::RDI, Gpr::RAX, unicode_latin1, js_ext)?;
@@ -1379,8 +1408,7 @@ impl MatcherCompiler {
 
                 self.buf
                     .emit(|e| e.alu_rr(Alu::Cmp, Width::W32, Gpr::RCX, Gpr::RDI));
-                self.buf
-                    .jcc(if negated { Cond::Ne } else { Cond::E }, fail)
+                self.buf.jcc(if negated { Cond::Ne } else { Cond::E }, fail)
             }
         }
     }
@@ -1412,9 +1440,7 @@ impl MatcherCompiler {
         unicode_latin1: bool,
         js_ext: bool,
     ) -> Result<(), JitCompileError> {
-        debug_assert!(
-            dst != Gpr::RDX && dst != Gpr::RSI && dst != Gpr::R11 && dst != ch
-        );
+        debug_assert!(dst != Gpr::RDX && dst != Gpr::RSI && dst != Gpr::R11 && dst != ch);
         self.buf.emit(|e| e.alu_rr(Alu::Xor, Width::W32, dst, dst));
         if unicode_latin1 {
             let table_idx = self.unicode_word_table_index();
@@ -1497,6 +1523,7 @@ impl MatcherCompiler {
                 self.buf.jcc(Cond::Ae, scan_done)?;
                 self.emit_load_unit(Gpr::RAX, R_POS);
                 self.emit_test_atom(Gpr::RAX, &compiled, scan_done)?;
+                self.charge()?;
                 self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, R_POS, 1));
                 self.buf.jmp(scan_loop)?;
                 self.buf.bind(scan_done);
@@ -1534,7 +1561,6 @@ impl MatcherCompiler {
 
                 self.buf.bind(cont);
             }
-            Ok(())
         } else {
             // Lazy `RepeatAtom`: consume `min` mandatory chars first.
             if min > 0 {
@@ -1554,6 +1580,7 @@ impl MatcherCompiler {
                     self.buf.jcc(Cond::Ae, min_done)?;
                     self.emit_load_unit(Gpr::RAX, R_POS);
                     self.emit_test_atom(Gpr::RAX, &compiled, fail)?;
+                    self.charge()?;
                     self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, R_POS, 1));
                     self.buf.jmp(min_loop)?;
                     self.buf.bind(min_done);
@@ -1602,8 +1629,8 @@ impl MatcherCompiler {
 
                 self.buf.bind(cont);
             }
-            Ok(())
         }
+        Ok(())
     }
 
     fn emit_repeat(
@@ -1615,7 +1642,6 @@ impl MatcherCompiler {
         possessive: bool,
         clear_first: usize,
         clear_end: usize,
-        fail: Label,
     ) -> Result<(), JitCompileError> {
         let count_slot = self.alloc_slot();
         let start_slot = self.alloc_slot();
@@ -1636,7 +1662,8 @@ impl MatcherCompiler {
 
         self.buf.bind(head);
         // Step budget check on every repeat loop iteration.
-        self.buf.emit(|e| e.alu_ri(Alu::Sub, Width::W64, R_BUDGET, 1));
+        self.buf
+            .emit(|e| e.alu_ri(Alu::Sub, Width::W64, R_BUDGET, 1));
         self.buf.jcc(Cond::Le, self.bail_label)?;
 
         self.emit_load_slot(Gpr::RCX, count_slot);
@@ -1712,7 +1739,8 @@ impl MatcherCompiler {
             self.emit_load_slot(Gpr::RCX, count_slot);
         }
 
-        self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RCX, 1));
+        self.buf
+            .emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RCX, 1));
         self.emit_store_slot_undo(Gpr::RCX, count_slot)?;
         self.buf.jmp(head)?;
 
@@ -1720,7 +1748,6 @@ impl MatcherCompiler {
         self.emit_bt_pop(R_POS);
 
         self.buf.bind(exit);
-        let _ = fail;
         Ok(())
     }
 
@@ -1746,8 +1773,8 @@ impl MatcherCompiler {
         let done = self.buf.label();
 
         if behind {
-            let back = fixed_back
-                .ok_or(JitCompileError::Unsupported("variable-width lookbehind"))?;
+            let back =
+                fixed_back.ok_or(JitCompileError::Unsupported("variable-width lookbehind"))?;
             if back > 0 {
                 self.buf.cmp_imm_u64(R_POS, back as u64, Gpr::R11);
                 if negative {
@@ -1801,7 +1828,9 @@ impl MatcherCompiler {
         fail: Label,
     ) -> Result<(), JitCompileError> {
         if !matches!(fold, CaseFold::Ascii | CaseFold::None) {
-            return Err(JitCompileError::Unsupported("unicode case-folded backreference"));
+            return Err(JitCompileError::Unsupported(
+                "unicode case-folded backreference",
+            ));
         }
         let found = self.buf.label();
         let done = self.buf.label();
@@ -1848,9 +1877,9 @@ impl MatcherCompiler {
         let cmp_ok = self.buf.label();
         self.buf.emit(|e| e.mov_rr(Width::W64, Gpr::RSI, R_POS));
         self.buf.bind(cmp_loop);
-        self.buf
-            .emit(|e| e.test_rr(Width::W64, Gpr::RCX, Gpr::RCX));
+        self.buf.emit(|e| e.test_rr(Width::W64, Gpr::RCX, Gpr::RCX));
         self.buf.jcc(Cond::E, cmp_ok)?;
+        self.charge()?;
         self.emit_load_unit(Gpr::RAX, Gpr::RDI);
         self.emit_load_unit(Gpr::RDX, Gpr::RSI);
         if matches!(fold, CaseFold::Ascii) {
@@ -1867,9 +1896,12 @@ impl MatcherCompiler {
         self.buf
             .emit(|e| e.alu_rr(Alu::Cmp, Width::W32, Gpr::RAX, Gpr::RDX));
         self.buf.jcc(Cond::Ne, fail)?;
-        self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RDI, 1));
-        self.buf.emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RSI, 1));
-        self.buf.emit(|e| e.alu_ri(Alu::Sub, Width::W64, Gpr::RCX, 1));
+        self.buf
+            .emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RDI, 1));
+        self.buf
+            .emit(|e| e.alu_ri(Alu::Add, Width::W64, Gpr::RSI, 1));
+        self.buf
+            .emit(|e| e.alu_ri(Alu::Sub, Width::W64, Gpr::RCX, 1));
         self.buf.jmp(cmp_loop)?;
 
         self.buf.bind(cmp_ok);
@@ -1909,35 +1941,12 @@ impl MatcherCompiler {
     }
 }
 
-fn leading_exact_char(expr: &Expr) -> Option<u32> {
-    match expr {
-        Expr::Atom(crate::hir::Atom::Char(c)) => Some(*c),
-        Expr::Literal(v) => v.first().copied(),
-        Expr::Concat(items) => {
-            for item in items {
-                match item {
-                    Expr::Empty => {}
-                    other => return leading_exact_char(other),
-                }
-            }
-            None
-        }
-        Expr::Capture { body, .. } | Expr::Atomic(body) => leading_exact_char(body),
-        Expr::RepeatAtom {
-            atom: crate::hir::Atom::Char(c),
-            min,
-            ..
-        } if *min > 0 => Some(*c),
-        _ => None,
-    }
-}
-
 // ============================================================================
 // Part 2: Native Lazy-DFA Scan Kernel Compiler (x86-64)
 // ============================================================================
 
 /// Compiles a [`DfaSnapshot`] into a standalone x86-64 scan function with System V AMD64 ABI:
-/// `extern "C" fn(ptr: *const u8, end: *const u8, state: i32, out_state: *mut i32) -> isize`.
+/// `extern "sysv64" fn(ptr: *const u8, end: *const u8, state: i32, out_state: *mut i32) -> isize`.
 ///
 /// Register assignment (all caller-saved — zero prologue/epilogue stack spills):
 /// - `rdi`: `cur: *const u8` (current byte pointer)
@@ -1970,12 +1979,25 @@ pub fn compile_dfa_kernel(snapshot: &DfaSnapshot) -> Result<Vec<u8>, JitCompileE
     buf.cmp_imm_u32(Gpr::RDX, n as u32);
     buf.jcc(Cond::Ae, yield_exit)?;
 
+    // Fixed-width 8-byte jump-table slots (`jmp rel32` = 5 bytes + 3-byte NOP = 8 bytes):
+    // every byte of the DFA kernel is valid executable x86-64 code (cleanly disassemblable!).
     let table = buf.label();
-    let entry = Mem::indexed(Gpr::R9, Gpr::RDX, Scale::S4, 0).expect("rdx is a valid index");
     buf.lea_rip_label(Gpr::R9, table, false);
-    buf.emit(|e| e.movsxd_rm(Gpr::R10, entry));
-    buf.emit(|e| e.alu_rr(Alu::Add, Width::W64, Gpr::R9, Gpr::R10));
+    buf.emit(|e| {
+        e.lea(
+            Width::W64,
+            Gpr::R9,
+            Mem::indexed(Gpr::R9, Gpr::RDX, Scale::S8, 0).expect("rdx valid"),
+        );
+    });
     buf.emit(|e| e.jmp_r(Gpr::R9));
+
+    buf.bind(table);
+    for &lbl in &state_labels {
+        // 5-byte `jmp rel32` + 3-byte NOP = exactly 8 bytes per state.
+        buf.emit_rel32(lbl, |e| e.jmp32_fixup());
+        buf.emit(|e| e.nop(3));
+    }
 
     // Emit each state's tight loop.
     for (state_idx, groups) in snapshot.rows.iter().enumerate() {
@@ -1985,13 +2007,15 @@ pub fn compile_dfa_kernel(snapshot: &DfaSnapshot) -> Result<Vec<u8>, JitCompileE
         // Pick the group with the most ranges as the implicit fallthrough default.
         let mut fallback_idx = 0usize;
         let mut max_ranges = 0usize;
-        for (i, &(_, ref ranges)) in groups.iter().enumerate() {
+        for (i, (_, ranges)) in groups.iter().enumerate() {
             if ranges.len() >= max_ranges {
                 max_ranges = ranges.len();
                 fallback_idx = i;
             }
         }
-        let fallback_action = groups.get(fallback_idx).map_or(TRANS_UNCOMPUTED, |&(a, _)| a);
+        let fallback_action = groups
+            .get(fallback_idx)
+            .map_or(TRANS_UNCOMPUTED, |&(a, _)| a);
 
         // Bounds check: if `cur >= end`, yield with `state = state_idx`.
         let eof_lbl = buf.label();
@@ -2062,7 +2086,6 @@ pub fn compile_dfa_kernel(snapshot: &DfaSnapshot) -> Result<Vec<u8>, JitCompileE
     buf.emit(|e| e.not_r(Width::W64, Gpr::RAX));
     buf.emit(|e| e.ret());
 
-    buf.append_jump_table(table, &state_labels)?;
     buf.finish()
 }
 

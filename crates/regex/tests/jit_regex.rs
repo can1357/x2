@@ -1,0 +1,361 @@
+//! Comprehensive tests for `crates/regex`:
+//! - Rust regex API (literals, classes, quantifiers, captures, named groups, alternations,
+//!   backrefs, lookarounds, atomic groups, possessive quantifiers, Unicode, bytes).
+//! - Differential testing: native JIT vs memoized interpreter across 1-byte, 2-byte, and
+//!   4-byte encodings, plus Python and JavaScript dialect edge cases.
+//! - Native Lazy-DFA + JIT DFA kernel testing.
+//! - `ReDoS` / catastrophic backtracking immunity tests (guaranteed linear/polynomial time).
+//! - Cross-architecture disassembly verification for BOTH `AArch64` (`arm64`) and x86-64 (`x64`).
+//! - Multi-threaded execution of shared `CompiledRegex` / `Regex`.
+
+#![allow(
+    clippy::invalid_regex,
+    reason = "Clippy checks the crates.io regex grammar, which does not support this engine's backreferences or lookaround"
+)]
+use std::sync::Arc;
+use std::thread;
+
+use regex::hir::{Dialect, Hir};
+use regex::input::Input;
+use regex::jit::{
+    CharWidth, JitStatus, TargetArch, compile_dfa_kernel, compile_matcher, disassemble,
+};
+use regex::{BytesRegex, CompiledRegex, MatchOptions, Regex, RegexBuilder};
+
+fn compile_with_dialect(pattern: &str, dialect: Dialect) -> CompiledRegex {
+    let mut hir = regex::parser::parse(pattern, regex::parser::ParseFlags::new()).expect("parse");
+    hir.dialect = dialect;
+    hir.track_lastindex = matches!(dialect, Dialect::Python);
+    CompiledRegex::from_hir(hir)
+}
+
+#[test]
+fn rust_api_basics() {
+    let re = Regex::new(r"(\w+)=(\d+)").unwrap();
+    assert!(re.is_match("foo=42"));
+    assert!(!re.is_match("foo=bar"));
+
+    let m = re.find("  alpha=123 beta=456 ").unwrap();
+    assert_eq!(m.as_str(), "alpha=123");
+    assert_eq!(m.start(), 2);
+    assert_eq!(m.end(), 11);
+
+    let caps = re.captures("  alpha=123 beta=456 ").unwrap();
+    assert_eq!(caps.get(0).unwrap().as_str(), "alpha=123");
+    assert_eq!(caps.get(1).unwrap().as_str(), "alpha");
+    assert_eq!(caps.get(2).unwrap().as_str(), "123");
+
+    let all: Vec<&str> = re.find_iter("a=1 b=22 c=333").map(|m| m.as_str()).collect();
+    assert_eq!(all, vec!["a=1", "b=22", "c=333"]);
+}
+
+#[test]
+fn named_captures_and_replace() {
+    let re = Regex::new(r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})").unwrap();
+    let caps = re.captures("date: 2026-11-23!").unwrap();
+    assert_eq!(caps.name("year").unwrap().as_str(), "2026");
+    assert_eq!(caps.name("month").unwrap().as_str(), "11");
+    assert_eq!(caps.name("day").unwrap().as_str(), "23");
+
+    assert_eq!(
+        re.replace_all("2026-11-23 and 2025-01-02", "DATE"),
+        "DATE and DATE"
+    );
+    assert_eq!(
+        re.replace("2026-11-23 and 2025-01-02", "DATE"),
+        "DATE and 2025-01-02"
+    );
+}
+
+#[test]
+fn bytes_regex_and_alternations() {
+    let dna = BytesRegex::new(r"agggtaaa|tttaccct").unwrap();
+    let hay = b"xxxxagggtaaayyyytttaccctzzzz";
+    let matches: Vec<(usize, usize)> = dna.find_iter(hay).map(|m| (m.start(), m.end())).collect();
+    assert_eq!(matches, vec![(4, 12), (16, 24)]);
+
+    let variant = BytesRegex::new(r"[cgt]gggtaaa|tttaccc[acg]").unwrap();
+    let hay2 = b"aaacgggtaaabbbtttacccgccc";
+    let m2: Vec<&[u8]> = variant.find_iter(hay2).map(|m| m.as_bytes()).collect();
+    assert_eq!(m2, vec![&b"cgggtaaa"[..], &b"tttacccg"[..]]);
+}
+
+#[test]
+fn quantifiers_greedy_lazy_possessive_and_atomic() {
+    let greedy = Regex::new(r"<.*>").unwrap();
+    assert_eq!(greedy.find("<a><b>").unwrap().as_str(), "<a><b>");
+
+    let lazy = Regex::new(r"<.*?>").unwrap();
+    assert_eq!(lazy.find("<a><b>").unwrap().as_str(), "<a>");
+
+    let negated = Regex::new(r"<[^>]*>").unwrap();
+    let all: Vec<&str> = negated.find_iter("<a><b><c>").map(|m| m.as_str()).collect();
+    assert_eq!(all, vec!["<a>", "<b>", "<c>"]);
+
+    // Possessive quantifier fails instead of giving back 'a'.
+    let poss = Regex::new(r"a++a").unwrap();
+    assert!(!poss.is_match("aaaa"));
+    let non_poss = Regex::new(r"a+a").unwrap();
+    assert!(non_poss.is_match("aaaa"));
+
+    // Atomic group commits first matching alternative.
+    let atomic = Regex::new(r"(?>a|ab)c").unwrap();
+    assert!(atomic.is_match("ac"));
+    assert!(!atomic.is_match("abc"));
+}
+
+#[test]
+fn lookarounds_and_backreferences() {
+    let la = Regex::new(r"foo(?=bar)").unwrap();
+    assert_eq!(la.find("foobar").unwrap().as_str(), "foo");
+    assert!(la.find("foobaz").is_none());
+
+    let nla = Regex::new(r"foo(?!bar)").unwrap();
+    assert!(nla.find("foobar").is_none());
+    assert_eq!(nla.find("foobaz").unwrap().as_str(), "foo");
+
+    let lb = Regex::new(r"(?<=foo)bar").unwrap();
+    assert_eq!(lb.find("foobar").unwrap().as_str(), "bar");
+    assert!(lb.find("bazbar").is_none());
+
+    let nlb = Regex::new(r"(?<!foo)bar").unwrap();
+    assert!(nlb.find("foobar").is_none());
+    assert_eq!(nlb.find("bazbar").unwrap().as_str(), "bar");
+
+    let backref = Regex::new(r"(\w+)\s+\1").unwrap();
+    assert_eq!(
+        backref.find("the quick quick fox").unwrap().as_str(),
+        "quick quick"
+    );
+    assert!(backref.find("the quick brown fox").is_none());
+
+    // Lookahead capturing group survives on positive lookahead, undone on negative lookahead.
+    let la_cap = Regex::new(r"(?=(a+))a+b").unwrap();
+    let caps = la_cap.captures("aaab").unwrap();
+    assert_eq!(caps.get(1).unwrap().as_str(), "aaa");
+}
+
+#[test]
+fn flags_multiline_dotall_case_insensitive() {
+    let ci = RegexBuilder::new(r"hello\s+world")
+        .case_insensitive(true)
+        .build()
+        .unwrap();
+    assert!(ci.is_match("HeLLo   WoRlD"));
+
+    let ml = RegexBuilder::new(r"^\w+$")
+        .multi_line(true)
+        .build()
+        .unwrap();
+    let lines: Vec<&str> = ml
+        .find_iter("one\ntwo\nthree")
+        .map(|m| m.as_str())
+        .collect();
+    assert_eq!(lines, vec!["one", "two", "three"]);
+
+    let dotall = RegexBuilder::new(r"a.b")
+        .dot_matches_new_line(true)
+        .build()
+        .unwrap();
+    assert!(dotall.is_match("a\nb"));
+}
+
+#[test]
+fn differential_jit_vs_interpreter_all_widths() {
+    let patterns = [
+        r"abc",
+        r"a+b+c+",
+        r"a*?b",
+        r"(a|ab)c",
+        r"(a|ab)+c",
+        r"(foo|bar|baz)\d{1,3}",
+        r"^start.*end$",
+        r"\bword\b",
+        r"(?i)aBc[x-z]+",
+        r"<[^>]*>",
+        r"(?>a|ab)c",
+        r"([a-z]+)=\1",
+        r"foo(?=bar)bar",
+        r"foo(?!baz)bar",
+        r"(a?){3}a{3}",
+        r"(z)((a+)?(b+)?(c))*",
+    ];
+    let inputs = [
+        "",
+        "abc",
+        "aaabbbccc",
+        "ab",
+        "ac",
+        "aabc",
+        "foo12 bar345 baz7",
+        "start middle end",
+        "a word here",
+        "notaword",
+        "AbCxYz",
+        "<a><b><c>",
+        "key=key other=nope",
+        "foobar foobaz",
+        "aaa",
+        "zaacbbbcac",
+    ];
+
+    for pat in patterns {
+        let compiled = compile_with_dialect(pat, Dialect::Rust);
+        for &text in &inputs {
+            let opts = MatchOptions::default();
+
+            // 1-byte Latin1: JIT vs interpreter
+            let interp_res =
+                compiled.exec_interp(Input::Latin1(text.as_bytes()), 0, text.len(), opts);
+            let jit_res = compiled.exec(Input::Latin1(text.as_bytes()), 0, text.len(), opts);
+            assert_eq!(
+                jit_res.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                interp_res.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                "1-byte mismatch for /{pat}/ on {text:?}"
+            );
+
+            // 2-byte UCS-2: JIT vs interpreter
+            let u16s: Vec<u16> = text.encode_utf16().collect();
+            let interp_2 = compiled.exec_interp(Input::Ucs2(&u16s), 0, u16s.len(), opts);
+            let jit_2 = compiled.exec(Input::Ucs2(&u16s), 0, u16s.len(), opts);
+            assert_eq!(
+                jit_2.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                interp_2.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                "2-byte mismatch for /{pat}/ on {text:?}"
+            );
+
+            // 4-byte UCS-4: JIT vs interpreter
+            let u32s: Vec<u32> = text.chars().map(u32::from).collect();
+            let interp_4 = compiled.exec_interp(Input::Ucs4(&u32s), 0, u32s.len(), opts);
+            let jit_4 = compiled.exec(Input::Ucs4(&u32s), 0, u32s.len(), opts);
+            assert_eq!(
+                jit_4.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                interp_4.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                "4-byte mismatch for /{pat}/ on {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn redos_immunity_catastrophic_patterns() {
+    // Classic exponential backtracking patterns must finish in milliseconds, never hang!
+    let evil = Regex::new(r"^(a+)+b$").unwrap();
+    let bad_input = format!("{}c", "a".repeat(500));
+    assert!(!evil.is_match(&bad_input));
+    assert!(evil.find(&bad_input).is_none());
+
+    let evil2 = Regex::new(r"(a|aa)+b").unwrap();
+    assert!(evil2.captures(&bad_input).is_none());
+
+    // Matching case still finds exact captures!
+    let good_input = format!("{}b", "a".repeat(40));
+    let caps = evil.captures(&good_input).unwrap();
+    assert_eq!(caps.get(0).unwrap().as_str(), good_input);
+    assert_eq!(caps.get(1).unwrap().as_str(), "a".repeat(40));
+}
+
+#[test]
+fn lazy_dfa_and_native_dfa_kernel() {
+    let hir = regex::parser::parse(r"[a-z]+_[0-9]+", regex::parser::ParseFlags::new()).unwrap();
+    let dfa = regex::dfa::LazyDfa::compile(&hir, false).expect("DFA eligible");
+    assert!(dfa.compile_jit_now(), "host DFA JIT kernel compiled");
+
+    let text = b"--- hello_42 world_99 ---";
+    // Earliest match end of `[a-z]+_[0-9]+` is right after `"hello_4"` (index 11)!
+    assert_eq!(dfa.first_match_end(text, 0, text.len()), Some(11));
+    assert_eq!(dfa.first_match_end(b"no match here!", 0, 14), None);
+
+    // Cross-compile DFA kernel for BOTH Arm64 and X64 and verify clean disassembly!
+    let snap = dfa.build_snapshot(32);
+    for arch in [TargetArch::Arm64, TargetArch::X64] {
+        let code = compile_dfa_kernel(&snap, arch).expect("compile DFA kernel");
+        assert!(!code.is_empty());
+        let asm = disassemble(&code, arch);
+        assert!(
+            !asm.contains(".byte"),
+            "undecodable bytes in {arch:?} DFA asm:\n{asm}"
+        );
+        assert!(
+            !asm.contains(".word"),
+            "undecodable words in {arch:?} DFA asm:\n{asm}"
+        );
+    }
+}
+
+#[test]
+fn cross_arch_matcher_codegen_and_disassembly() {
+    let patterns = [
+        r"agggtaaa|tttaccct",
+        r"([a-zA-Z0-9_]+)=([0-9]+)",
+        r"(?i)hello[0-9]+",
+        r"(a|ab)+c",
+        r"(?>a|ab)c",
+        r"foo(?=bar)",
+        r"([a-z]+)\1",
+    ];
+    for pat in patterns {
+        let hir: Hir = regex::parser::parse(pat, regex::parser::ParseFlags::new()).unwrap();
+        for width in [CharWidth::One, CharWidth::Two, CharWidth::Four] {
+            for arch in [TargetArch::Arm64, TargetArch::X64] {
+                let artifact = compile_matcher(&hir, width, arch)
+                    .unwrap_or_else(|e| panic!("failed {pat} {width:?} {arch:?}: {e:?}"));
+                assert!(!artifact.code.is_empty());
+                let asm = disassemble(&artifact.code, arch);
+                assert!(
+                    !asm.contains(".byte") && !asm.contains(".word"),
+                    "undecodable instruction in {pat} {width:?} {arch:?}:\n{asm}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn multithreaded_shared_regex() {
+    let re = Arc::new(Regex::new(r"(?P<k>[a-z]+):(?P<v>\d+)").unwrap());
+    let handles: Vec<_> = (0..4)
+        .map(|tid| {
+            let re = Arc::clone(&re);
+            thread::spawn(move || {
+                let text = format!("item{tid} key:{val} end", val = tid * 100 + 7);
+                for _ in 0..200 {
+                    let caps = re.captures(&text).unwrap();
+                    assert_eq!(caps.name("k").unwrap().as_str(), "key");
+                    assert_eq!(
+                        caps.name("v").unwrap().as_str(),
+                        format!("{}", tid * 100 + 7)
+                    );
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn jit_budget_bail_and_resume() {
+    let compiled = compile_with_dialect(r"(a|b)*c", Dialect::Rust);
+    let hay = "a".repeat(200);
+    let opts = MatchOptions {
+        anchored: false,
+        fullmatch: false,
+        must_advance: false,
+        budget: Some(10),
+    };
+    let slice = compiled.try_exec_jit_slice(Input::Latin1(hay.as_bytes()), 0, hay.len(), opts);
+    assert!(matches!(slice, Some((JitStatus::Bail, None, _))));
+    // Full exec still completes cleanly via fallback.
+    assert!(
+        compiled
+            .exec(
+                Input::Latin1(hay.as_bytes()),
+                0,
+                hay.len(),
+                MatchOptions::default()
+            )
+            .is_none()
+    );
+}

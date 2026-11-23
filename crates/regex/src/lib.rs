@@ -1,4 +1,4 @@
-//! JIT-compiled regular expression engine (AArch64 and x86-64) for Rust, Python `_sre`,
+//! JIT-compiled regular expression engine (`AArch64` and x86-64) for Rust, Python `_sre`,
 //! and ECMAScript `RegExp`.
 //!
 //! ## Tiered Execution Architecture
@@ -9,10 +9,10 @@
 //!    UTF-8), accelerates unanchored searches via `memchr`, `memmem`, or a 16-byte SIMD nibble
 //!    sieve (`NibbleSieve` + Shift-And Teddy). Exact prefilters return matches directly.
 //! 2. **Lazy DFA with Native JIT Scan Kernels** ([`dfa::LazyDfa`]): Guarantees $O(n)$
-//!    existence checks (`is_match`) and ReDoS rejection gating on regular 1-byte patterns,
-//!    compiling hot state tables to native AArch64 / x86-64 machine code.
+//!    existence checks (`is_match`) and `ReDoS` rejection gating on regular 1-byte patterns,
+//!    compiling hot state tables to native `AArch64` / x86-64 machine code.
 //! 3. **Native Backtracking JIT** ([`jit::JitMatcher`]): Compiles patterns directly to
-//!    AArch64 or x86-64 machine code specialized per code-unit width (`CharWidth::One`,
+//!    `AArch64` or x86-64 machine code specialized per code-unit width (`CharWidth::One`,
 //!    `CharWidth::Two`, `CharWidth::Four`), using a thread-local backtracking stack and bounded
 //!    step budget.
 //! 4. **Selective-Memoization Bytecode Interpreter** ([`interp::Program`]): Full reference
@@ -31,6 +31,8 @@ pub mod interp;
 pub mod jit;
 pub mod mcode;
 pub mod parser;
+mod stream;
+pub use stream::RegexStream;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -87,10 +89,17 @@ impl CompiledRegex {
     pub fn from_hir(mut hir: Hir) -> Self {
         hir.optimize();
         let analysis = analysis::analyze(&hir);
-        let program = Program::with_analysis(&hir,&analysis);
+        let program = Program::with_analysis(&hir, &analysis);
         let utf8_prefix = utf8_prefix(&hir.root);
-        let utf8_exact = hir.captures == 0 && matches!(hir.root,hir::Expr::Literal(_) | hir::Expr::Atom(hir::Atom::Char(_)))
-            && match &hir.root { hir::Expr::Literal(v) => v.iter().all(|&c| char::from_u32(c).is_some()), _ => true };
+        let utf8_exact = hir.captures == 0
+            && matches!(
+                hir.root,
+                hir::Expr::Literal(_) | hir::Expr::Atom(hir::Atom::Char(_))
+            )
+            && match &hir.root {
+                hir::Expr::Literal(v) => v.iter().all(|&c| char::from_u32(c).is_some()),
+                _ => true,
+            };
         let mut name_map = HashMap::with_capacity(hir.names.len());
         for (name, indices) in &hir.names {
             name_map.insert(name.clone(), indices.clone());
@@ -108,6 +117,12 @@ impl CompiledRegex {
             jit_4: OnceLock::new(),
             name_map: Arc::new(name_map),
         }
+    }
+
+    /// Starts an independent exact search at offset zero. Returns `None` for patterns
+    /// needing backreferences, lookarounds, or more than the streaming automaton's state budget.
+    pub fn stream(&self, anchored: bool) -> Option<RegexStream> {
+        RegexStream::new(&self.hir, anchored)
     }
 
     /// Underlying [`Hir`] representation.
@@ -148,8 +163,7 @@ impl CompiledRegex {
 
     /// Eagerly builds and JIT-compiles the Lazy-DFA scan kernel (if the pattern is DFA-eligible).
     pub fn compile_dfa_jit(&self, anchored: bool) -> bool {
-        self.dfa(anchored)
-            .is_some_and(LazyDfa::compile_jit_now)
+        self.dfa(anchored).is_some_and(LazyDfa::compile_jit_now)
     }
 
     /// Compiles and disassembles the backtracking JIT matcher for `width` and `arch`.
@@ -172,7 +186,6 @@ impl CompiledRegex {
 
     #[inline]
     fn jit_for_width(&self, width: CharWidth) -> Option<&JitMatcher> {
-        if !cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", not(target_os = "windows")))) { return None; }
         let cell = match width {
             CharWidth::One => &self.jit_1,
             CharWidth::Two => &self.jit_2,
@@ -184,7 +197,7 @@ impl CompiledRegex {
 
     #[inline]
     fn dfa(&self, anchored: bool) -> Option<&LazyDfa> {
-        if !self.analysis.dfa_eligible || !cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", not(target_os = "windows")))) {
+        if !self.analysis.dfa_eligible {
             return None;
         }
         let cell = if anchored {
@@ -198,45 +211,88 @@ impl CompiledRegex {
 
     /// Returns whether a match exists. For regular fixed-byte patterns that only need an
     /// existence result, the DFA stops at the first accepting end without computing captures.
-    pub fn is_match_in(&self, input: Input<'_>, start: usize, end: usize, opts: MatchOptions) -> bool {
+    pub fn is_match_in(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+    ) -> bool {
         let end = end.min(input.len());
-        let Some(start) = interp::search_start(input, start, end, opts.anchored, self.hir.dialect) else { return false };
-        if opts.budget.is_some() || opts.fullmatch || opts.must_advance { return self.exec(input,start,end,opts).is_some(); }
-        if self.analysis.anchored_start && start != 0 || self.analysis.min_len > end-start { return false; }
-        let input = classify(input,end);
+        let Some(start) = interp::search_start(input, start, end, opts.anchored, self.hir.dialect)
+        else {
+            return false;
+        };
+        if opts.budget.is_some() || opts.fullmatch || opts.must_advance {
+            return self.exec(input, start, end, opts).is_some();
+        }
+        if self.analysis.anchored_start && start != 0 || self.analysis.min_len > end - start {
+            return false;
+        }
+        let input = classify(input, end);
         let mut from = start;
         if let Input::Latin1(bytes) = input {
-            if !opts.anchored && let Some(pf) = &self.analysis.prefilter {
-                let Some((candidate, exact)) = pf.find(bytes,from,end) else { return false };
-                if exact.is_some() { return true; }
+            if !opts.anchored
+                && let Some(pf) = &self.analysis.prefilter
+            {
+                let Some((candidate, exact)) = pf.find(bytes, from, end) else {
+                    return false;
+                };
+                if exact.is_some() {
+                    return true;
+                }
                 from = candidate;
             }
             if let Some(dfa) = self.dfa(opts.anchored || self.analysis.anchored_start) {
-                return dfa.first_match_end(bytes,from,end).is_some();
+                return dfa.first_match_end(bytes, from, end).is_some();
             }
         }
-        self.exec_classified(input,from,end,opts,false).is_some()
+        self.exec_classified(input, from, end, opts, false)
+            .is_some()
     }
 
     /// Runs only the portable bytecode interpreter, without a prefilter or JIT.
-    pub fn exec_interp(&self,input: Input<'_>,start: usize,end: usize,opts: MatchOptions) -> Option<MatchResult> {
-        self.program.exec(input,start,end,opts)
+    pub fn exec_interp(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+    ) -> Option<MatchResult> {
+        self.program.exec(input, start, end, opts)
     }
 
     /// Searches `[start,end)` and returns the first leftmost-first match. An exhausted
     /// caller-provided budget returns `None`; use [`Self::exec_with_budget`] to distinguish it.
-    pub fn exec(&self,input: Input<'_>, start: usize,end: usize, opts: MatchOptions) -> Option<MatchResult> {
-        if opts.budget.is_some() { return self.exec_interp(input,start,end,opts); }
+    pub fn exec(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+    ) -> Option<MatchResult> {
+        if opts.budget.is_some() {
+            return self.exec_interp(input, start, end, opts);
+        }
         let end = end.min(input.len());
-        let start = interp::search_start(input,start,end,opts.anchored,self.hir.dialect)?;
-        self.exec_classified(classify(input,end),start,end,opts,true)
+        let start = interp::search_start(input, start, end, opts.anchored, self.hir.dialect)?;
+        self.exec_classified(classify(input, end), start, end, opts, true)
     }
 
     /// Performs a search with a hard interpreter instruction budget. Without a budget,
     /// this uses the same prefilter, DFA, and JIT tiers as [`Self::exec`].
-    pub fn exec_with_budget(&self,input: Input<'_>,start: usize,end: usize,opts: MatchOptions) -> ExecStop {
-        if opts.budget.is_some() { return self.program.exec_with_budget(input,start,end,opts); }
-        self.exec(input,start,end,opts).map_or(ExecStop::NoMatch,ExecStop::Matched)
+    pub fn exec_with_budget(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+    ) -> ExecStop {
+        if opts.budget.is_some() {
+            return self.program.exec_with_budget(input, start, end, opts);
+        }
+        self.exec(input, start, end, opts)
+            .map_or(ExecStop::NoMatch, ExecStop::Matched)
     }
 
     /// Executes with periodic polls and an optional instruction budget. With no hard
@@ -252,87 +308,186 @@ impl CompiledRegex {
         mut poll: impl FnMut() -> Result<(), E>,
     ) -> ExecStop<E> {
         let end = end.min(input.len());
-        let Some(start) = interp::search_start(input, start, end, opts.anchored, self.hir.dialect) else {
+        let Some(start) = interp::search_start(input, start, end, opts.anchored, self.hir.dialect)
+        else {
             return ExecStop::NoMatch;
         };
+        if opts.budget.is_some() {
+            return self
+                .program
+                .exec_with_poll(input, start, end, opts, poll_interval, poll);
+        }
+        if self.analysis.anchored_start && start != 0 || self.analysis.min_len > end - start {
+            return ExecStop::NoMatch;
+        }
+        // Use fixed-width inputs directly. Classifying a long UTF-8 or UTF-16 subject would
+        // itself be an uninterruptible pass; the polling VM decodes those incrementally.
         let mut from = start;
-        if opts.budget.is_none() {
-            let mut slice = opts;
-            slice.budget = (poll_interval != 0).then_some(i64::from(poll_interval));
-            if let Some((status, matched, resume)) = self.jit_slice(classify(input, end), start, end, slice) {
-                match status {
-                    JitStatus::Matched => return ExecStop::Matched(matched.expect("JIT match has captures")),
-                    JitStatus::NoMatch => return ExecStop::NoMatch,
-                    JitStatus::Bail => {
-                        if poll_interval != 0 && let Err(e) = poll() { return ExecStop::PollError(e); }
-                        from = resume;
-                        if from != start { opts.must_advance = false; }
+        if !opts.anchored
+            && !opts.fullmatch
+            && !opts.must_advance
+            && let Input::Latin1(bytes) = input
+            && let Some(filter) = &self.analysis.prefilter
+        {
+            let stride = if poll_interval == 0 {
+                usize::MAX
+            } else {
+                poll_interval as usize
+            };
+            let overlap = match filter {
+                analysis::Prefilter::Literal { bytes, offset, .. } => {
+                    offset.saturating_add(bytes.len()).saturating_sub(1)
+                }
+                analysis::Prefilter::Teddy { width, .. } => width.saturating_sub(1),
+                _ => 0,
+            };
+            loop {
+                let stop = from.saturating_add(stride).min(end);
+                if let Some((at, exact)) =
+                    filter.find(bytes, from, stop.saturating_add(overlap).min(end))
+                {
+                    if let Some(width) = exact {
+                        return ExecStop::Matched(exact_match(at, width));
                     }
+                    from = at;
+                    break;
+                }
+                if stop == end {
+                    return ExecStop::NoMatch;
+                }
+                if let Err(error) = poll() {
+                    return ExecStop::PollError(error);
+                }
+                from = stop;
+            }
+        }
+        let slice = MatchOptions {
+            budget: (poll_interval != 0).then_some(i64::from(poll_interval)),
+            ..opts
+        };
+        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice) {
+            match status {
+                JitStatus::Matched => return ExecStop::Matched(matched.expect("JIT capture zero")),
+                JitStatus::NoMatch => return ExecStop::NoMatch,
+                JitStatus::Bail => {
+                    if poll_interval != 0
+                        && let Err(error) = poll()
+                    {
+                        return ExecStop::PollError(error);
+                    }
+                    from = resume;
+                    opts.must_advance &= from == start;
                 }
             }
         }
-        self.program.exec_with_poll(input, from, end, opts, poll_interval, poll)
+        self.program
+            .exec_with_poll(input, from, end, opts, poll_interval, poll)
     }
 
     /// Runs one bounded host JIT invocation, without fallback or polling. Returns `None` for
     /// unsupported patterns/encodings. On `Bail`, the third tuple element is the first search
     /// start not yet exhausted; it belongs to this invocation, not to a shared cache.
-    pub fn try_exec_jit_slice(&self,input: Input<'_>, start: usize,end: usize, opts: MatchOptions)
-        -> Option<(JitStatus,Option<MatchResult>,usize)> {
+    pub fn try_exec_jit_slice(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+    ) -> Option<(JitStatus, Option<MatchResult>, usize)> {
         let end = end.min(input.len());
-        let Some(start) = interp::search_start(input,start,end,opts.anchored,self.hir.dialect) else {
-            return Some((JitStatus::NoMatch,None,start));
+        let Some(start) = interp::search_start(input, start, end, opts.anchored, self.hir.dialect)
+        else {
+            return Some((JitStatus::NoMatch, None, start));
         };
-        self.jit_slice(classify(input,end),start,end,opts)
+        self.jit_slice(classify(input, end), start, end, opts)
     }
 
-    fn jit_slice(&self,input: Input<'_>,start: usize,end: usize,opts: MatchOptions) -> Option<(JitStatus,Option<MatchResult>,usize)> {
+    fn jit_slice(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        opts: MatchOptions,
+    ) -> Option<(JitStatus, Option<MatchResult>, usize)> {
         let width = match input {
-            Input::Latin1(_) => CharWidth::One, Input::Ucs2(_) => CharWidth::Two, Input::Ucs4(_) => CharWidth::Four,
+            Input::Latin1(_) => CharWidth::One,
+            Input::Ucs2(_) => CharWidth::Two,
+            Input::Ucs4(_) => CharWidth::Four,
             _ => return None,
         };
         let jit = self.jit_for_width(width)?;
-        let budget = opts.budget.unwrap_or(JIT_DEFAULT_BUDGET).min(JIT_DEFAULT_BUDGET);
-        if budget <= 0 { return Some((JitStatus::Bail,None,start)); }
-        Some(self.run_jit(jit,input.as_ptr(),start,end,opts,budget))
+        let budget = opts
+            .budget
+            .unwrap_or(JIT_DEFAULT_BUDGET)
+            .min(JIT_DEFAULT_BUDGET);
+        if budget <= 0 {
+            return Some((JitStatus::Bail, None, start));
+        }
+        Some(self.run_jit(jit, input.as_ptr(), start, end, opts, budget))
     }
 
-    fn exec_classified(&self,input: Input<'_>,start: usize,end: usize,mut opts: MatchOptions, prefilter: bool) -> Option<MatchResult> {
-        if start > end || (self.analysis.anchored_start && start != 0) || self.analysis.min_len > end-start { return None; }
+    fn exec_classified(
+        &self,
+        input: Input<'_>,
+        start: usize,
+        end: usize,
+        mut opts: MatchOptions,
+        prefilter: bool,
+    ) -> Option<MatchResult> {
+        if start > end
+            || (self.analysis.anchored_start && start != 0)
+            || self.analysis.min_len > end - start
+        {
+            return None;
+        }
         let mut from = start;
         if prefilter && !opts.anchored && !opts.fullmatch && !opts.must_advance {
             match input {
-                Input::Latin1(bytes) => if let Some(pf) = &self.analysis.prefilter {
-                    let (candidate, exact) = pf.find(bytes,from,end)?;
-                    from = candidate;
-                    if let Some(width) = exact { return Some(exact_match(from,width)); }
-                },
-                Input::Utf8(s) => if let Some(prefix) = &self.utf8_prefix {
-                    // This is the UTF-8 encoding of actual mandatory leading literals, not
-                    // the byte projection of a Unicode class or an offset measured in scalars.
-                    from += memchr::memmem::find(&s.as_bytes()[from..end],prefix)?;
-                    debug_assert!(s.is_char_boundary(from));
-                    if self.utf8_exact { return Some(exact_match(from,prefix.len())); }
-                },
-                _ => {},
+                Input::Latin1(bytes) => {
+                    if let Some(pf) = &self.analysis.prefilter {
+                        let (candidate, exact) = pf.find(bytes, from, end)?;
+                        from = candidate;
+                        if let Some(width) = exact {
+                            return Some(exact_match(from, width));
+                        }
+                    }
+                }
+                Input::Utf8(s) => {
+                    if let Some(prefix) = &self.utf8_prefix {
+                        // This is the UTF-8 encoding of actual mandatory leading literals, not
+                        // the byte projection of a Unicode class or an offset measured in scalars.
+                        from += memchr::memmem::find(&s.as_bytes()[from..end], prefix)?;
+                        debug_assert!(s.is_char_boundary(from));
+                        if self.utf8_exact {
+                            return Some(exact_match(from, prefix.len()));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        if let Some((status,matched,resume)) = self.jit_slice(input,from,end,opts) {
+        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts) {
             match status {
                 JitStatus::Matched | JitStatus::NoMatch => return matched,
                 JitStatus::Bail => {
-                    if resume > end { return None; }
+                    if resume > end {
+                        return None;
+                    }
                     from = resume;
-                    if from != start { opts.must_advance = false; }
+                    if from != start {
+                        opts.must_advance = false;
+                    }
                     // Absence in ordinary matching also proves absence under stricter
                     // fullmatch/must_advance constraints; presence alone does not prove either.
-                    if let Input::Latin1(bytes) = input && let Some(dfa) = self.dfa(opts.anchored || self.analysis.anchored_start) {
-                        dfa.first_match_end(bytes,from,end)?;
+                    if let Input::Latin1(bytes) = input
+                        && let Some(dfa) = self.dfa(opts.anchored || self.analysis.anchored_start)
+                    {
+                        dfa.first_match_end(bytes, from, end)?;
                     }
                 }
             }
         }
-        self.program.exec(input,from,end,opts)
+        self.program.exec(input, from, end, opts)
     }
 
     fn run_jit(
@@ -400,31 +555,47 @@ impl CompiledRegex {
 }
 
 fn exact_match(start: usize, width: usize) -> MatchResult {
-    MatchResult { start, end: start+width, captures: vec![start,start+width], lastindex: None }
+    MatchResult {
+        start,
+        end: start + width,
+        captures: vec![start, start + width],
+        lastindex: None,
+    }
 }
 
 // Check the whole subject prefix: a lookbehind or boundary may read before `start`.
 fn classify(input: Input<'_>, end: usize) -> Input<'_> {
     match input {
         Input::Utf8(s) if s.as_bytes()[..end].is_ascii() => Input::Latin1(s.as_bytes()),
-        Input::Utf16(u) if !u[..end].iter().any(|&c| (0xd800..0xe000).contains(&c)) => Input::Ucs2(u),
+        Input::Utf16(u) if !u[..end].iter().any(|&c| (0xd800..0xe000).contains(&c)) => {
+            Input::Ucs2(u)
+        }
         other => other,
     }
 }
 
 fn utf8_prefix(expr: &hir::Expr) -> Option<Box<[u8]>> {
-    use hir::{Atom,Expr};
-    fn append(e: &Expr,out: &mut String) -> bool {
+    use hir::{Atom, Expr};
+    fn append(e: &Expr, out: &mut String) -> bool {
         match e {
             Expr::Empty | Expr::Assert(_) | Expr::Look { .. } => true,
-            Expr::Capture { body, .. } | Expr::Atomic(body) => append(body,out),
-            Expr::Concat(items) => items.iter().all(|e| append(e,out)),
-            Expr::Atom(Atom::Char(c)) => char::from_u32(*c).is_some_and(|c| { out.push(c); true }),
-            Expr::Literal(chars) => chars.iter().all(|&c| char::from_u32(c).is_some_and(|c| { out.push(c); true })),
+            Expr::Capture { body, .. } | Expr::Atomic(body) => append(body, out),
+            Expr::Concat(items) => items.iter().all(|e| append(e, out)),
+            Expr::Atom(Atom::Char(c)) => char::from_u32(*c).is_some_and(|c| {
+                out.push(c);
+                true
+            }),
+            Expr::Literal(chars) => chars.iter().all(|&c| {
+                char::from_u32(c).is_some_and(|c| {
+                    out.push(c);
+                    true
+                })
+            }),
             _ => false,
         }
     }
-    let mut prefix = String::new(); append(expr,&mut prefix);
+    let mut prefix = String::new();
+    append(expr, &mut prefix);
     (!prefix.is_empty()).then(|| prefix.into_bytes().into_boxed_slice())
 }
 
@@ -474,6 +645,23 @@ impl Regex {
         }
     }
 
+    /// Matches successive chunks as one string without retaining them. An end anchor can
+    /// change the answer on the next push.
+    ///
+    /// ```
+    /// let mut s = regex::Regex::new(r"error:\s+\d+$")?.stream().unwrap();
+    /// s.push_str("error: ");
+    /// assert!(!s.matched());
+    /// s.push_str("42");
+    /// assert!(s.matched());
+    /// s.push_str("x");
+    /// assert!(!s.matched());
+    /// # Ok::<(), regex::ParseError>(())
+    /// ```
+    pub fn stream(&self) -> Option<RegexStream> {
+        self.engine.stream(false)
+    }
+
     /// Returns `true` if there is a match anywhere in `text`.
     #[inline]
     pub fn is_match(&self, text: &str) -> bool {
@@ -490,9 +678,12 @@ impl Regex {
     /// Searches for the first match in `text` starting at byte offset `start`.
     #[inline]
     pub fn find_at<'t>(&self, text: &'t str, start: usize) -> Option<Match<'t>> {
-        let m = self
-            .engine
-            .exec(Input::Utf8(text), start, text.len(), MatchOptions::default())?;
+        let m = self.engine.exec(
+            Input::Utf8(text),
+            start,
+            text.len(),
+            MatchOptions::default(),
+        )?;
         Some(Match {
             text,
             start: m.start,
@@ -519,12 +710,15 @@ impl Regex {
     /// Returns the capture groups for the first match in `text` starting at byte offset `start`.
     #[inline]
     pub fn captures_at<'t>(&self, text: &'t str, start: usize) -> Option<Captures<'t>> {
-        let m = self
-            .engine
-            .exec(Input::Utf8(text), start, text.len(), MatchOptions::default())?;
+        let m = self.engine.exec(
+            Input::Utf8(text),
+            start,
+            text.len(),
+            MatchOptions::default(),
+        )?;
         Some(Captures {
             text,
-            captures: m.captures,
+            slots: m.captures,
             name_map: Arc::clone(&self.engine.name_map),
         })
     }
@@ -712,6 +906,11 @@ impl BytesRegex {
         &self.engine
     }
 
+    /// Starts an exact incremental search over byte chunks; see [`Regex::stream`].
+    pub fn stream(&self) -> Option<RegexStream> {
+        self.engine.stream(false)
+    }
+
     /// Returns `true` if there is a match anywhere in `haystack`.
     #[inline]
     pub fn is_match(&self, haystack: &[u8]) -> bool {
@@ -741,7 +940,7 @@ impl BytesRegex {
 
     /// Returns an iterator over all non-overlapping matches in `haystack`.
     #[inline]
-    pub fn find_iter<'r, 't>(&'r self, haystack: &'t [u8]) -> BytesMatches<'r, 't> {
+    pub const fn find_iter<'r, 't>(&'r self, haystack: &'t [u8]) -> BytesMatches<'r, 't> {
         BytesMatches {
             re: self,
             haystack,
@@ -760,7 +959,7 @@ impl BytesRegex {
         )?;
         Some(BytesCaptures {
             haystack,
-            captures: m.captures,
+            slots: m.captures,
             name_map: Arc::clone(&self.engine.name_map),
         })
     }
@@ -862,7 +1061,7 @@ impl<'t> BytesMatch<'t> {
 #[derive(Clone, Debug)]
 pub struct Captures<'t> {
     text: &'t str,
-    captures: Vec<usize>,
+    slots: Vec<usize>,
     name_map: Arc<HashMap<String, Vec<usize>>>,
 }
 
@@ -871,8 +1070,8 @@ impl<'t> Captures<'t> {
     #[inline]
     pub fn get(&self, i: usize) -> Option<Match<'t>> {
         let slot = i.checked_mul(2)?;
-        let s = *self.captures.get(slot)?;
-        let e = *self.captures.get(slot + 1)?;
+        let s = *self.slots.get(slot)?;
+        let e = *self.slots.get(slot + 1)?;
         if s == UNSET || e == UNSET || s > e {
             return None;
         }
@@ -897,23 +1096,20 @@ impl<'t> Captures<'t> {
 
     /// Total number of capture slots (including group 0).
     #[inline]
-    pub fn len(&self) -> usize {
-        self.captures.len() / 2
+    pub const fn len(&self) -> usize {
+        self.slots.len() / 2
     }
 
     /// Whether there are zero capture slots (always `false` for a valid match).
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.captures.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 
     /// Iterates over all capture groups `0..self.len()`.
     #[inline]
-    pub fn iter(&self) -> SubCaptureMatches<'_, 't> {
-        SubCaptureMatches {
-            caps: self,
-            idx: 0,
-        }
+    pub const fn iter(&self) -> SubCaptureMatches<'_, 't> {
+        SubCaptureMatches { caps: self, idx: 0 }
     }
 
     /// Returns the full match and all participating groups in capture-number order.
@@ -923,9 +1119,26 @@ impl<'t> Captures<'t> {
     pub fn extract<const N: usize>(&self) -> (&'t str, [&'t str; N]) {
         let full = self.get(0).expect("a match includes group zero").as_str();
         let mut participating = self.iter().skip(1).flatten();
-        let groups = core::array::from_fn(|_| participating.next().expect("too few participating groups").as_str());
-        assert!(participating.next().is_none(), "too many participating groups");
+        let groups = core::array::from_fn(|_| {
+            participating
+                .next()
+                .expect("too few participating groups")
+                .as_str()
+        });
+        assert!(
+            participating.next().is_none(),
+            "too many participating groups"
+        );
         (full, groups)
+    }
+}
+
+impl<'a, 't> IntoIterator for &'a Captures<'t> {
+    type Item = Option<Match<'t>>;
+    type IntoIter = SubCaptureMatches<'a, 't>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -933,7 +1146,7 @@ impl<'t> Captures<'t> {
 #[derive(Clone, Debug)]
 pub struct BytesCaptures<'t> {
     haystack: &'t [u8],
-    captures: Vec<usize>,
+    slots: Vec<usize>,
     name_map: Arc<HashMap<String, Vec<usize>>>,
 }
 
@@ -942,8 +1155,8 @@ impl<'t> BytesCaptures<'t> {
     #[inline]
     pub fn get(&self, i: usize) -> Option<BytesMatch<'t>> {
         let slot = i.checked_mul(2)?;
-        let s = *self.captures.get(slot)?;
-        let e = *self.captures.get(slot + 1)?;
+        let s = *self.slots.get(slot)?;
+        let e = *self.slots.get(slot + 1)?;
         if s == UNSET || e == UNSET || s > e {
             return None;
         }
@@ -968,14 +1181,14 @@ impl<'t> BytesCaptures<'t> {
 
     /// Total number of capture slots (including group 0).
     #[inline]
-    pub fn len(&self) -> usize {
-        self.captures.len() / 2
+    pub const fn len(&self) -> usize {
+        self.slots.len() / 2
     }
 
     /// Whether there are zero capture slots.
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.captures.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 }
 
@@ -1040,7 +1253,13 @@ struct Scan<'t> {
 }
 
 impl<'t> Scan<'t> {
-    const fn new(input: Input<'t>) -> Self { Self { input, at: Some(0), last_end: None } }
+    const fn new(input: Input<'t>) -> Self {
+        Self {
+            input,
+            at: Some(0),
+            last_end: None,
+        }
+    }
 
     fn next(&mut self, engine: &CompiledRegex) -> Option<MatchResult> {
         let end = self.input.len();
@@ -1049,8 +1268,12 @@ impl<'t> Scan<'t> {
             let m = engine.exec_classified(self.input, from, end, MatchOptions::default(), true)?;
             if m.start == m.end {
                 self.at = (m.end != end).then(|| self.input.advance_one(m.end, end));
-                if self.last_end == Some(m.end) { continue; }
-            } else { self.at = Some(m.end); }
+                if self.last_end == Some(m.end) {
+                    continue;
+                }
+            } else {
+                self.at = Some(m.end);
+            }
             self.last_end = Some(m.end);
             return Some(m);
         }
@@ -1093,7 +1316,7 @@ impl<'t> Iterator for CaptureMatches<'_, 't> {
         let m = self.cursor.next(&self.re.engine)?;
         Some(Captures {
             text: self.text,
-            captures: m.captures,
+            slots: m.captures,
             name_map: Arc::clone(&self.re.engine.name_map),
         })
     }
@@ -1115,16 +1338,13 @@ impl<'t> Iterator for Split<'_, 't> {
         if self.done {
             return None;
         }
-        match self.matches.next() {
-            Some(m) => {
-                let piece = &self.text[self.last..m.start()];
-                self.last = m.end();
-                Some(piece)
-            }
-            None => {
-                self.done = true;
-                Some(&self.text[self.last..])
-            }
+        if let Some(m) = self.matches.next() {
+            let piece = &self.text[self.last..m.start()];
+            self.last = m.end();
+            Some(piece)
+        } else {
+            self.done = true;
+            Some(&self.text[self.last..])
         }
     }
 }
