@@ -59,7 +59,7 @@ use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
     FrameRet, INFO_SLOT, Ins, Kind, Op, Operands, RET_SLOT, Role, St, Thread, Value, Wide,
 };
-use compiler::opflags::{RAISE_EXC, YIELD_DELEGATED};
+use compiler::opflags::{RAISE_EXC, RAISE_JS, YIELD_DELEGATED};
 use compiler::{CodeFlags, ExceptionEntry, LiveSets};
 use gc::Roots;
 use objects::Gc;
@@ -4654,6 +4654,15 @@ impl Recorder {
         Ok(())
     }
 
+    fn native_raise(insn: &Insn, instance: bool, class: bool) -> bool {
+        match insn.c as u32 {
+            RAISE_EXC => instance || class,
+            // JS wraps non-exceptions, including classes, instead of instantiating them.
+            flags if flags == (RAISE_EXC | RAISE_JS) => instance,
+            _ => false,
+        }
+    }
+
     /// `RAISE A` of an exception instance or of a class [`Self::raised_class`] accepts (no
     /// cause) in inlined frames whose call in the loop frame a handler covers, no inlined
     /// frame having one.
@@ -4685,7 +4694,7 @@ impl Recorder {
                 && frame.instance.is_none()
                 && frame.plain_return()
         });
-        if insn.c as u32 != RAISE_EXC || !(instance || class.is_some()) || !plain {
+        if !Self::native_raise(insn, instance, class.is_some()) || !plain {
             return Err(Abort("exception"));
         }
         // A caller's pc is the one the unwinder publishes for it: the call's last word.
@@ -4835,7 +4844,7 @@ impl Recorder {
         let class = self.raised_class(exception);
         let instance = rt.has_type_flags(exception, objects::TypeFlags::BASE_EXC_SUBCLASS)
             && Gc::<objects::Type>::downcast(exception).is_none();
-        if insn.c as u32 != RAISE_EXC || !(instance || class.is_some()) {
+        if !Self::native_raise(insn, instance, class.is_some()) {
             return generic::callg(self, insn);
         }
         let exc_dst = entry.exc_dst as usize;

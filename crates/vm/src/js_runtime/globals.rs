@@ -1385,6 +1385,16 @@ fn error_is_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let captured = name(rt, "__js_stack__")?;
     if let Some(value) = attribute::getattr_opt(rt, this, captured)? {
+        if let Some(frames) = Gc::<Tuple>::downcast(value) {
+            return abi::rooted(rt, 1, |rt, roots| {
+                roots.set(0, value);
+                let heading = error_text(rt, this)?;
+                let stack = format_stack(rt, heading, tuple::as_slice(&frames))?;
+                roots.set(0, stack);
+                attribute::setattr(rt, this, captured, stack)?;
+                Ok(stack)
+            });
+        }
         return Ok(value);
     }
     let key = name(rt, "__traceback__")?;
@@ -1398,27 +1408,49 @@ fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
     new_str(rt, &format!("{message}\n{frames}"))
 }
 
-fn stack_snapshot(rt: &mut Rt, heading: Value, skip_through: Value) -> PyResult<Value> {
+/// Capture only code/offset pairs, not frames or locals. The default ten frames fit
+/// on the native stack; an explicitly larger limit may require scratch storage.
+fn with_stack_snapshot(
+    rt: &mut Rt,
+    skip_through: Value,
+    finish: impl FnOnce(&mut Rt, &[Value]) -> PyResult<Value>,
+) -> PyResult<Value> {
     let key = name(rt, "stackTraceLimit")?;
     let constructor = registered(rt, &JS_ERROR_TYPE)?.value(rt);
     let limit = attribute::getattr_opt(rt, constructor, key)?
         .and_then(number_of)
         .unwrap_or_default()
         .max(0.0) as usize;
-    let mut text = Gc::<Str>::exact(heading).map_or_default(rust_text);
     let vm = super::vm_of(rt);
-    let mut skipping = !skip_through.is_undefined();
-    let mut remaining = limit;
-    for frame in vm.python_frames() {
-        if skipping {
-            skipping = frame.function.value(&vm.rt) != skip_through;
-            continue;
-        }
-        if remaining == 0 {
-            break;
-        }
-        let code = frame.function.code();
-        let location = code.location(frame.offset());
+    let mut frames = vm.python_frames();
+    if !skip_through.is_undefined() {
+        frames.find(|frame| frame.function.value(&vm.rt) == skip_through);
+    }
+    let mut pairs = frames.take(limit).map(|frame| {
+        [frame.function.code().value(&vm.rt), int_value(i64::from(frame.offset()))]
+    });
+    let mut slots = [Value::NONE; 20];
+    let mut used = 0;
+    for pair in pairs.by_ref().take(slots.len() / 2) {
+        slots[used..used + 2].copy_from_slice(&pair);
+        used += 2;
+    }
+    if let Some(extra) = pairs.next() {
+        let mut all = slots.to_vec();
+        all.extend(extra);
+        all.extend(pairs.flatten());
+        return finish(rt, &all);
+    }
+    finish(rt, &slots[..used])
+}
+
+fn format_stack(rt: &mut Rt, heading: Value, frames: &[Value]) -> PyResult<Value> {
+    let mut text = Gc::<Str>::exact(heading).map_or_default(rust_text);
+    for pair in frames.chunks_exact(2) {
+        let Some(code) = Gc::<crate::code::Code>::downcast(pair[0]) else { continue };
+        if !pair[1].is_int() { continue; }
+        let Ok(pc) = u32::try_from(pair[1].as_int()) else { continue };
+        let location = code.location(pc);
         let filename = Gc::<Str>::exact(code.filename()).map_or_default(rust_text);
         let function = Gc::<Str>::exact(code.name()).map_or_default(rust_text);
         let column = location.col + 1;
@@ -1427,7 +1459,6 @@ fn stack_snapshot(rt: &mut Rt, heading: Value, skip_through: Value) -> PyResult<
         } else {
             let _ = write!(text, "\n    at {function} ({filename}:{}:{column})", location.line);
         }
-        remaining -= 1;
     }
     new_str(rt, &text)
 }
@@ -1441,8 +1472,12 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     let skip_through = if is_callable(rt, constructor) { constructor } else { Value::UNDEFINED };
     let error = registered(rt, &JS_ERROR_TYPE)?;
     let is_error = mro::is_subtype(rt.type_of(target), error);
-    let heading = if is_error { error_text(rt, target)? } else { new_str(rt, "Error")? };
-    let stack = stack_snapshot(rt, heading, skip_through)?;
+    let stack = if is_error {
+        with_stack_snapshot(rt, skip_through, tuple::from_slice)?
+    } else {
+        let heading = name(rt, "Error")?;
+        with_stack_snapshot(rt, skip_through, |rt, frames| format_stack(rt, heading, frames))?
+    };
     if is_error {
         let key = name(rt, "__js_stack__")?;
         attribute::setattr(rt, target, key, stack)?;
@@ -1471,7 +1506,7 @@ fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         .iter()
         .find(|(key, _)| type_rt(rt, key).is_some_and(|ty| mro::is_subtype(actual, ty)))
         .map_or("Error", |(_, n)| *n);
-    let name_value = new_str(rt, class_name)?;
+    let name_value = name(rt, class_name)?;
     let name_key = name(rt, "name")?;
     attribute::setattr(rt, this, name_key, name_value)?;
     let options = arg(args, 1);
@@ -1486,9 +1521,8 @@ fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let args_tuple = tuple::from_slice(rt, &[message])?;
     let args_key = name(rt, "args")?;
     attribute::setattr(rt, this, args_key, args_tuple)?;
-    let heading = error_text(rt, this)?;
-    let stack = stack_snapshot(rt, heading, Value::UNDEFINED)?;
     let captured = name(rt, "__js_stack__")?;
+    let stack = with_stack_snapshot(rt, Value::UNDEFINED, tuple::from_slice)?;
     attribute::setattr(rt, this, captured, stack)?;
     Ok(Value::NONE)
 }
