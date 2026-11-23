@@ -90,7 +90,7 @@ use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, ValueCell, bytes, call,
-    complex, int, intern, release_buffer, slice as slice_object, string, unit_to_abi,
+    complex, dict, int, intern, release_buffer, slice as slice_object, string, unit_to_abi,
 };
 
 pub mod listing;
@@ -245,7 +245,9 @@ pub struct AttrCache {
     /// index, by form.
     pub index: u32,
     /// A second version: a user descriptor class's, a class's (`LOAD_ATTR_CLASS`), or a
-    /// module namespace's `keys_version`. Field plans (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`):
+    /// module namespace's `keys_version`. A `JS_GET_PROP` plan holds a shared literal shape
+    /// and `index` is the own property's entry in every dict with that shape.
+    /// Field plans (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`):
     /// 1 for an `Instance`-family receiver (unchecked field access), 0 otherwise.
     pub aux_version: u32,
     /// The method function or class attribute value; `None` when empty. Untraced while
@@ -2606,6 +2608,9 @@ fn constant_value(
         }
         ConstView::Function(spec) => function_spec_value(rt, spec),
         ConstView::KwNames(items) => name_tuple(rt, names, items),
+        ConstView::JsShape(items) => {
+            dict::literal_template(rt, items.map(|item| tuple::item(names, item.index())))
+        }
         ConstView::ClassPattern {
             positional,
             keywords,

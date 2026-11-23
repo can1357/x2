@@ -57,16 +57,25 @@ CPython byte for byte.
      which marks it as a twin. Field-based behaviour shared with stand-ins (equality,
      hashing, `marshal`, `dis` routing to CPython's own decoders) therefore applies to
      twins unchanged.
-4. **Source.** The twin is compiled from the code's source file (`co_filename`, decoded as
-   the importer decodes it).
-   - **Freshness check.** x2 recompiles the file with the options of the running
-     interpreter. The recompiled unit for the function must equal the live code object
-     (`code::to_unit`).
+4. **Source.** The twin is compiled from what the code was compiled from.
+   - **Files.** Code read from a file is recompiled from `co_filename`, decoded as the
+     importer decodes it, with the options of the running interpreter.
+   - **Strings and AST objects.** Once a consumer calls `_x2.keep_compiled_sources()`,
+     `compile()`, `exec()` and `eval()` keep their input with the code. Text is kept with
+     its mode and options; an AST object is kept as its converted arena and symbol table.
+     Every code object of the compilation shares the record (`vm::code::retain`), and
+     nested code objects receive it as they load. Before that call nothing is kept, so
+     programs that never twin pay nothing.
+   - **Freshness check.** In every case the recompiled unit for the function must equal
+     the live code object (`code::to_unit`, with frozenset items compared as sets).
    - **Explicit failure.** A file edited since import, a code object changed with
-     `replace()`, or one compiled from a string or an AST object fails with an explicit
-     error. numba is never handed bytecode for different code.
-5. **numba.** The wheel index's numba patch has `numba.core.bytecode.get_code_object` return
-   `_x2.cpython_code(...)` under x2. Nothing else in numba's front end changes.
+     `replace()`, or string or AST code compiled before sources were kept fails with an
+     explicit error. numba is never handed bytecode for different code.
+   - **Missing nested code.** A code object CPython makes and x2 does not (a class's
+     `__annotate__`) is twinned over a stand-in.
+5. **numba.** The wheel index's numba patch hands `FunctionIdentity.from_function`
+   `_x2.cpython_code(...)` under x2, and calls `_x2.keep_compiled_sources()` when numba is
+   imported. Nothing else in numba's front end changes.
 
 ## Consequences
 
@@ -78,11 +87,9 @@ CPython byte for byte.
   never runs twins. Mapping x2 offsets to the CPython instruction with the same position is
   open.
 - **Replacing a twin.** `twin.replace(...)` gives a stand-in (no x2 body for new bytecode).
-- **Code without a file.** Code compiled from a string or an AST object has no twin yet.
-  numba builds some functions that way (parfors gufuncs, jitclass constructors,
-  structref, stencils, `literal_unroll`, array expressions). They need `compile()` to retain
-  its input for code that may later be twinned. This is the next stage of
-  `docs/design/numba.md`.
+- **Memory once sources are kept.** After `_x2.keep_compiled_sources()`, each string
+  compilation keeps its text and each AST compilation its arena, for as long as its code
+  objects live. This is about what CPython keeps as bytecode.
 - **Cost.** The first twin of a function reads, parses and compiles its file, then emits.
   Later calls return the cached twin.
 - **Maintenance.** The emitter follows x2's CPython pin. A new pin regenerates

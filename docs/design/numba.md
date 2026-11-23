@@ -74,8 +74,9 @@ numba's tolerance. The code generator is ported over x2's AST and symbol table.
   - The numba wheel in x2's index builds, and its smoke test (`@njit` over a NumPy array,
     `@vectorize`) prints what CPython prints.
 - **Open.**
-  - Code compiled from strings or AST objects has no twin yet. numba's parfors, jitclass,
-    structref, stencils, `literal_unroll` and array expressions build such code, so
-    `compile()` must retain its input.
+  - Code numba builds with `exec()`/`compile()` is twinned from kept sources
+    (`_x2.keep_compiled_sources()`; `literal_unroll` verified). Array expressions segfault
+    in generated code: `capi::mirror::value` gets an x2 value where numba embeds an object
+    address (stage 4).
   - `f_lasti` of frames running a twin is not mapped.
   - The rest is stages 4 and 5 below.
