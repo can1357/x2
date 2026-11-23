@@ -52,9 +52,14 @@ pub struct List {
     inline: Cell<u32>,
 }
 
-/// Type-local header flags. No pointer bits live in this word.
+/// Type-local header flags. No pointer bits live in this word. Any set bit makes compiled
+/// dense-array paths (which require a zero word) take the generic route.
 const JS_HOLES: u32 = 1;
-const JS_ITERATOR: u32 = 2;
+/// The backing holds the JS own-properties slot after the items.
+const JS_PROPERTIES: u32 = 2;
+/// Some JS element or the length is not writable, or the array is not extensible: element
+/// stores and appends must take the attribute-checking path.
+pub const JS_LOCKED: u32 = 4;
 
 /// The largest inline item area: small enough that lists stay small heap objects.
 const INLINE_MAX: usize = 32;
@@ -64,7 +69,7 @@ const INLINE_MAX: usize = 32;
 unsafe impl HeapObject for List {
     const KIND: ObjKind = ObjKind::List;
     fn trace(&self, tracer: &mut Tracer) {
-        if let Some(slot) = self.iterator_slot() {
+        if let Some(slot) = self.properties_slot() {
             // SAFETY: the optional backing contains an initialized property at this slot.
             tracer.value(unsafe { slot.read() });
         }
@@ -88,8 +93,8 @@ unsafe impl HeapObject for List {
 impl List {
     /// An optional extra Value immediately after `cap` item words. It is never exposed
     /// in the list's item range and is traced independently of item cards.
-    fn iterator_slot(&self) -> Option<*mut Value> {
-        (self.header.aux() & JS_ITERATOR != 0)
+    fn properties_slot(&self) -> Option<*mut Value> {
+        (self.header.aux() & JS_PROPERTIES != 0)
             .then(|| self.items.get().wrapping_add(self.cap.get()))
     }
 
@@ -118,32 +123,47 @@ const fn inline_items(list: Gc<List>) -> *mut Value {
     list.as_ptr().wrapping_add(1).cast::<Value>()
 }
 
-/// The array's own `Symbol.iterator` property, if set. A present JS `undefined` is
-/// distinct from no own property (which falls through to the prototype).
-pub fn js_iterator(list: Gc<List>) -> Option<Value> {
+/// The JS array's own-properties object (named properties and attribute overrides, which
+/// the JS runtime manages), if set.
+pub fn js_properties(list: Gc<List>) -> Option<Value> {
     // SAFETY: a non-null property buffer always holds one initialized value.
-    list.iterator_slot().map(|slot| unsafe { slot.read() })
+    list.properties_slot().map(|slot| unsafe { slot.read() })
 }
 
-/// Assigns or deletes the array's own `Symbol.iterator` property without changing any
-/// element. Ordinary lists pay no allocation or layout overhead for this JS property.
-pub fn set_js_iterator(rt: &mut Rt, list: Gc<List>, value: Option<Value>) -> PyResult<()> {
+/// Assigns or removes the JS array's own-properties object without changing any element.
+/// Ordinary lists pay no allocation or layout overhead for it.
+pub fn set_js_properties(rt: &mut Rt, list: Gc<List>, value: Option<Value>) -> PyResult<()> {
     if let Some(value) = value {
-        if list.iterator_slot().is_none() && !list.bitmap.get() {
+        if list.properties_slot().is_none() && !list.bitmap.get() {
             holes::reserve_backing(rt, list, list.cap.get(), false)?;
         }
         // SAFETY: the backing allocation includes one Value after the capacity. Initialize
         // it before publishing the trace flag; there is no intervening safepoint.
         unsafe {
             list.items.get().add(list.cap.get()).write(value);
-            (*list.header_ptr().as_ptr()).set_aux(list.header().aux() | JS_ITERATOR);
+            (*list.header_ptr().as_ptr()).set_aux(list.header().aux() | JS_PROPERTIES);
         }
         rt.barrier(list);
     } else {
         // SAFETY: clear only the type-local flag; the dead slot is no longer traced.
-        unsafe { (*list.header_ptr().as_ptr()).set_aux(list.header().aux() & !JS_ITERATOR) };
+        unsafe { (*list.header_ptr().as_ptr()).set_aux(list.header().aux() & !JS_PROPERTIES) };
     }
     Ok(())
+}
+
+/// Whether JS element stores and appends must check attributes (see [`set_js_locked`]).
+#[inline(always)]
+pub fn is_js_locked(list: Gc<List>) -> bool {
+    list.header().aux() & JS_LOCKED != 0
+}
+
+/// Marks or clears that some JS element or the length is read-only or the array is not
+/// extensible. Only the JS runtime's attribute-checking paths may then store elements.
+pub fn set_js_locked(list: Gc<List>, locked: bool) {
+    let aux = list.header().aux();
+    let aux = if locked { aux | JS_LOCKED } else { aux & !JS_LOCKED };
+    // SAFETY: just this type-local header word, under the GIL (no outstanding borrow).
+    unsafe { (*list.header_ptr().as_ptr()).set_aux(aux) };
 }
 
 /// Registers list storage and its Python namespace.
@@ -543,7 +563,7 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
     if required <= list.cap.get() {
         return Ok(());
     }
-    if has_holes(list) || list.iterator_slot().is_some() {
+    if has_holes(list) || list.properties_slot().is_some() {
         return holes::reserve_backing(rt, list, required, has_holes(list));
     }
     if list.items.get().is_null() && required <= list.inline.get() as usize {
@@ -1299,10 +1319,10 @@ fn copy_into(rt: &mut Rt, output: Gc<List>, source: Gc<List>) -> PyResult<()> {
     Ok(())
 }
 
-/// Empty backing for an array that retains an own iterator property, or null. Allocate
+/// Empty backing for an array that retains its JS properties slot, or null. Allocate
 /// before replacing anything, so failure preserves the array and its property.
 fn empty_backing(rt: &mut Rt, list: Gc<List>) -> PyResult<*mut Value> {
-    let Some(property) = js_iterator(list) else { return Ok(ptr::null_mut()) };
+    let Some(property) = js_properties(list) else { return Ok(ptr::null_mut()) };
     if list.cap.get() == 0 {
         return Ok(list.items.get());
     }
@@ -1331,15 +1351,15 @@ fn clear(rt: &mut Rt, list: Gc<List>) -> PyResult<()> {
 fn detach_for_sort(rt: &mut Rt, list: Gc<List>) -> PyResult<usize> {
     let cap = list.cap.get();
     if !list.uses_inline() {
-        if list.bitmap.get() || list.iterator_slot().is_some() {
+        if list.bitmap.get() || list.properties_slot().is_some() {
             return Ok(cap); // metadata already reserves an extra word after capacity
         }
         if len(list) < cap {
-            return Ok(cap - 1); // spare word, if an iterator property is installed by a callback
+            return Ok(cap - 1); // spare word, if JS properties are installed by a callback
         }
     }
     // Reserve one word beyond the items even on a full buffer: a comparison/key callback
-    // may install an iterator property on the temporarily empty array. Restoring its
+    // may install JS properties on the temporarily empty array. Restoring its
     // contents and its *latest* property must not need a fallible allocation afterward.
     let buffer = rt.heap_buffer::<Value>(cap + 1)?;
     // SAFETY: distinct buffer, enough for every initialized source item.
@@ -1408,7 +1428,7 @@ pub fn sort(rt: &mut Rt, list: Gc<List>, key: Value, reverse: bool) -> PyResult<
     let property_cap = detach_for_sort(rt, list)?;
     let backing = empty_backing(rt, list)?;
     // Transfer the items so comparisons see an empty list, but keep any existing own
-    // Symbol.iterator on the original array. Python sorts actual values; every resulting
+    // JS properties on the original array. Python sorts actual values; every resulting
     // slot is present, including any `undefined` read from a former JavaScript hole.
     holes::discard(list);
     values.items.set(list.items.replace(backing));
@@ -1422,7 +1442,7 @@ pub fn sort(rt: &mut Rt, list: Gc<List>, key: Value, reverse: bool) -> PyResult<
     let prior_modified = list.modified.replace(false);
     let result = sort_saved(rt, values, key, reverse);
     let modified = list.modified.get();
-    let property = js_iterator(list);
+    let property = js_properties(list);
     holes::discard(list);
     let items = values.items.replace(ptr::null_mut());
     let cap = values.cap.replace(0);

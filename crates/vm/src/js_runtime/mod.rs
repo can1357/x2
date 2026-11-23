@@ -566,7 +566,9 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
             if !enumerable_only {
                 lazy_globals::append_names(rt, obj, out)?;
             }
-        } else if let Some(items) = Gc::<List>::exact(obj).or_else(|| arguments::items(rt, obj)) {
+        } else if let Some(items) = Gc::<List>::exact(obj) {
+            array_props::append_own_keys(rt, items, out, enumerable_only)?;
+        } else if let Some(items) = arguments::items(rt, obj) {
             for index in 0..list::len(items) {
                 if list::has_own_index(items, index) {
                     let key = ops_helpers::integer_to_string(rt, index as i64)?;
@@ -979,6 +981,9 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         properties::delete(rt, storage, key)?;
         lazy_globals::delete(rt, obj, key);
         return Ok(Value::TRUE);
+    }
+    if let Some(items) = Gc::<List>::exact(obj) {
+        return Ok(Value::from_bool(array_props::delete(rt, items, key)?));
     }
     if symbols::is_symbol(rt, key) {
         if let Some(storage) = symbols::own_dict(rt, obj)

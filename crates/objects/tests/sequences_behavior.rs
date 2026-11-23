@@ -103,7 +103,7 @@ fn js_holes_survive_python_tail_moves_and_become_present_on_writes() {
     let value = list::from_slice(rt, &[Value::UNDEFINED]).unwrap();
     let list = Gc::<List>::exact(value).unwrap();
     let override_value = string::from_str(rt, "iterator property").unwrap();
-    list::set_js_iterator(rt, list, Some(override_value)).unwrap();
+    list::set_js_properties(rt, list, Some(override_value)).unwrap();
     assert!(!list::has_holes(list), "an override alone isn't sparse");
     list::resize_js(rt, list, 135).unwrap();
     let mut expected = vec![None; 135];
@@ -141,9 +141,9 @@ fn js_holes_survive_python_tail_moves_and_become_present_on_writes() {
     assert!(!list::has_holes(list));
     method(rt, value, "clear", &[]).unwrap();
     rt.collect();
-    assert_eq!(list::js_iterator(list), Some(override_value));
-    list::set_js_iterator(rt, list, None).unwrap();
-    assert_eq!(list::js_iterator(list), None);
+    assert_eq!(list::js_properties(list), Some(override_value));
+    list::set_js_properties(rt, list, None).unwrap();
+    assert_eq!(list::js_properties(list), None);
     runtime.verify_heap();
 }
 
@@ -420,7 +420,7 @@ fn equality_can_clear_its_container_without_invalidating_searches() {
 fn mutating_key(rt: &mut Rt, target: Value, item: Value) -> PyResult<Value> {
     let target = Gc::<List>::downcast(target).expect("bound list");
     list::append(rt, target, integer(99))?;
-    list::set_js_iterator(rt, target, Some(item))?;
+    list::set_js_properties(rt, target, Some(item))?;
     Ok(item)
 }
 static MUTATING_KEY: MethodDef = MethodDef::method("key", NativeFn::OneArg(mutating_key));
@@ -443,7 +443,7 @@ fn sorting_detects_callback_mutation_and_preserves_a_valid_permutation_on_error(
     );
     rt.clear_exception();
     assert_eq!(repr_text(rt, value), "[1, 2, 3]");
-    assert_eq!(list::js_iterator(list), Some(integer(2)));
+    assert_eq!(list::js_properties(list), Some(integer(2)));
     let callback = descr::new_native_function(rt, &FAILING_LT, Value::NONE).expect("callback");
     let object = object_with_method(rt, "__lt__", callback).expect("object");
     let other = object_with_method(rt, "__lt__", callback).expect("other");

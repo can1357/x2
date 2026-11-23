@@ -42,7 +42,7 @@ impl Map {
     #[inline]
     fn of(list: Gc<List>) -> Self {
         debug_assert!(list.bitmap.get());
-        // SAFETY: after `cap` item words, the backing stores the optional iterator Value,
+        // SAFETY: after `cap` item words, the backing stores the optional JS properties Value,
         // then this initialized count and bitmap.
         unsafe {
             let header = list.items.get().add(list.cap.get() + 1).cast::<usize>();
@@ -118,7 +118,7 @@ pub(super) fn reserve_backing(
     bitmap: bool,
 ) -> PyResult<()> {
     let old_cap = list.cap.get();
-    if required <= old_cap && (list.bitmap.get() || !bitmap && list.iterator_slot().is_some()) {
+    if required <= old_cap && (list.bitmap.get() || !bitmap && list.properties_slot().is_some()) {
         return Ok(());
     }
     let cap = if required <= old_cap { old_cap } else { grown_capacity(rt, required)? };
@@ -126,13 +126,13 @@ pub(super) fn reserve_backing(
     let extra = if bitmap { 2 + words } else { 1 };
     let total = cap.checked_add(extra).ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     let buffer = rt.heap_buffer::<Value>(total)?.as_ptr();
-    // SAFETY: the fresh allocation has cap Value words, one iterator property word, and
+    // SAFETY: the fresh allocation has cap Value words, one JS properties word, and
     // optionally a count and `words` bitmap words. Copy only the initialized items.
     unsafe {
         if len(list) != 0 {
             ptr::copy_nonoverlapping(list.items.get(), buffer, len(list));
         }
-        buffer.add(cap).write(super::js_iterator(list).unwrap_or(Value::MISSING));
+        buffer.add(cap).write(super::js_properties(list).unwrap_or(Value::MISSING));
         if bitmap {
             let header = buffer.add(cap + 1).cast::<usize>();
             if list.bitmap.get() {

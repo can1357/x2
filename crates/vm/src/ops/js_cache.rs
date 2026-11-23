@@ -558,6 +558,9 @@ pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, val
 #[inline(always)]
 pub(crate) fn list_store(rt: &Rt, object: Value, key: Value, value: Value, leaf: bool) -> bool {
     let Some(list) = Gc::<List>::exact(object) else { return false };
+    if list::is_js_locked(list) {
+        return false;
+    }
     let Some(index) = array_index(key) else { return false };
     if index >= list::len(list) {
         return false;

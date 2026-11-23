@@ -831,6 +831,9 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
             }
             text
         };
+        if super::array_props::has_own(rt, items, text)? {
+            return Ok(true);
+        }
         let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
         return Ok(lookup_chain(rt, proto, obj, text, false)?.is_some());
     }
@@ -1050,6 +1053,10 @@ pub(crate) fn lookup_array_index(rt: &mut Rt, items: Gc<List>, index: usize) -> 
         return Ok(list::item_at(items, index));
     }
     let key = integer_to_string(rt, index as i64)?;
+    let receiver = items.value(rt);
+    if let Some(value) = super::array_props::get_own(rt, items, key, receiver)? {
+        return Ok(Some(value));
+    }
     let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
     lookup_chain(rt, proto, items.value(rt), key, true)
 }
@@ -1095,6 +1102,15 @@ fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<
     }
     if Gc::<Dict>::downcast(obj).is_some() {
         return lookup_chain(rt, obj, obj, key, read);
+    }
+    if promise::is_promise(rt, obj) {
+        return promise::js_symbol_lookup(rt, obj, key, read);
+    }
+    if let Some(items) = Gc::<List>::exact(obj)
+        && let Some(storage) = super::array_props::storage(items)
+        && let Some(property) = properties::own(rt, storage, key)?
+    {
+        return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::UNDEFINED)) };
     }
     let prototype = if obj.is_list() {
         Some(&JS_ARRAY_PROTO_KEY)
@@ -1170,6 +1186,9 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
             && list::has_own_index(items, index)
         {
             return Ok(list::item_at(items, index).expect("own array index"));
+        }
+        if let Some(value) = super::array_props::get_own(rt, items, key, obj)? {
+            return Ok(value);
         }
         let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
         return Ok(lookup_chain(rt, proto, obj, key, true)?.unwrap_or(Value::UNDEFINED));
@@ -1337,6 +1356,9 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         return properties::set(rt, storage, key, val);
     }
+    if let Some(items) = Gc::<List>::exact(obj) {
+        return super::array_props::set(rt, items, key, val);
+    }
     if is_primitive(obj) || symbols::is_symbol(rt, obj) {
         return Ok(());
     }
@@ -1353,18 +1375,12 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     let text = Gc::<Str>::exact(key);
     if let Some(items) = Gc::<List>::exact(obj) {
-        if text.is_some_and(|t| str_is(t, "length")) {
-            let length = js_to_number(rt, val)?;
-            if !(length >= 0.0 && length.fract() == 0.0 && length < 4_294_967_296.0) {
-                return Err(super::range_error(rt, "Invalid array length"));
-            }
-            let length = length as usize;
-            return resize_list(rt, items, length);
-        }
-        if let Some(index) = text.and_then(index_text) {
+        if let Some(index) = text.and_then(index_text)
+            && !list::is_js_locked(items)
+        {
             return set_index(rt, items, index, val);
         }
-        return Ok(());
+        return super::array_props::set(rt, items, key, val);
     }
     if obj.is_none() || obj.is_undefined() {
         let shown = text.map_or_else(String::new, rust_text);
@@ -1613,6 +1629,10 @@ pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()>
     }
     if let Some(items) = Gc::<List>::exact(obj) {
         if let Some(index) = array_index(rt, key)? {
+            if list::is_js_locked(items) {
+                let key = integer_to_string(rt, index as i64)?;
+                return super::array_props::set(rt, items, key, val);
+            }
             return set_index(rt, items, index, val);
         }
         if key.is_int() {

@@ -795,6 +795,10 @@ fn object_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return proxy::symbol_keys(rt, obj);
     }
     let out = list::with_capacity(rt, 0)?;
+    if let Some(items) = Gc::<List>::exact(obj) {
+        super::array_props::append_own_symbols(rt, items, out)?;
+        return Ok(out.value(rt));
+    }
     if let Some(storage) = super::symbols::own_dict(rt, obj) {
         let mut cursor = 0;
         while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
@@ -929,6 +933,15 @@ fn set_integrity(rt: &mut Rt, value: Value, freeze: bool) -> PyResult<Value> {
             return Err(type_error(rt, "Cannot freeze or seal the proxy"));
         }
         return Ok(value);
+    }
+    if let Some(items) = Gc::<List>::exact(value) {
+        super::array_props::integrity(rt, items, freeze)?;
+    } else if let Some(result) = super::typed_array::integrity(rt, value, freeze)? {
+        if !result {
+            return Err(type_error(rt, "Cannot change integrity of this array buffer view"));
+        }
+    } else if let Some(storage) = Gc::<Dict>::downcast(value) {
+        properties::seal(rt, storage, freeze)?;
     }
     Ok(value)
 }

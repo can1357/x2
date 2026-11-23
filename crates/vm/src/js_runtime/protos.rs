@@ -12,7 +12,8 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, descr, instance, typeops};
 
-use super::collections::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
+use super::array_props;
+use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
     function_text, get_prop, is_js_space, is_primitive, lookup_array_index as indexed_item,
     number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
@@ -212,6 +213,7 @@ pub(super) static ARRAY_METHODS: &[MethodDef] = &[
     method("includes", array_includes),
     method("reverse", array_reverse),
     method("sort", array_sort),
+    method("toSorted", array_to_sorted),
     method("map", array_map),
     method("filter", array_filter),
     method("reduce", array_reduce),
@@ -239,6 +241,9 @@ fn array_push(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 pub(super) fn array_push_items(rt: &mut Rt, items: Gc<List>, args: &[Value]) -> PyResult<Value> {
+    if list::is_js_locked(items) {
+        return array_props::locked_push(rt, items, args).map(index_value);
+    }
     match args {
         [] => {}
         [value] => list::append(rt, items, *value)?,
@@ -249,6 +254,9 @@ pub(super) fn array_push_items(rt: &mut Rt, items: Gc<List>, args: &[Value]) -> 
 
 pub(super) fn array_pop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
+    if list::is_js_locked(items) {
+        return array_props::locked_pop(rt, items);
+    }
     let len = list::len(items);
     if len == 0 {
         return Ok(Value::UNDEFINED);
@@ -260,6 +268,9 @@ pub(super) fn array_pop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 
 fn array_shift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
+    if list::is_js_locked(items) {
+        return array_props::locked_shift(rt, items);
+    }
     let len = list::len(items);
     if len == 0 || !list::has_holes(items) {
         return Ok(list::pop_front(rt, items).unwrap_or(Value::UNDEFINED));
@@ -274,6 +285,9 @@ fn array_shift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn array_unshift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
+    if list::is_js_locked(items) {
+        return array_props::locked_unshift(rt, items, &args[1..]).map(index_value);
+    }
     if list::has_holes(items) {
         splice_indexed(rt, items, list::len(items), 0, 0, &args[1..])?;
     } else {
@@ -298,6 +312,14 @@ fn array_copy_within(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let from = relative(rt, arg(args, 2), len, 0)?;
     let end = relative(rt, arg(args, 3), len, len)?;
     let count = end.saturating_sub(from).min(len - to);
+    if list::is_js_locked(items) {
+        let mut values = Vec::with_capacity(count);
+        for offset in 0..count {
+            values.push(array_props::locked_element(rt, items, from + offset)?);
+        }
+        array_props::locked_write(rt, items, to, &values)?;
+        return Ok(args[0]);
+    }
     move_properties(rt, items, from, to, count, from < to && to < from + count)?;
     Ok(args[0])
 }
@@ -318,6 +340,13 @@ fn array_splice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Err(range_error(rt, "Invalid array length"));
     }
     let removed = copy_indexed_range(rt, items, start, delete)?;
+    if list::is_js_locked(items) {
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, removed);
+            array_props::locked_splice(rt, items, start, delete, inserted)?;
+            Ok(roots[0])
+        });
+    }
     if list::len(items) == len && !list::has_holes(items) {
         list::replace_range_from_slice(rt, items, start, start + delete, inserted)?;
     } else {
@@ -485,6 +514,15 @@ fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn array_reverse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
     let len = list::len(items);
+    if list::is_js_locked(items) {
+        let mut values = Vec::with_capacity(len);
+        for index in 0..len {
+            values.push(array_props::locked_element(rt, items, index)?);
+        }
+        values.reverse();
+        array_props::locked_write(rt, items, 0, &values)?;
+        return Ok(args[0]);
+    }
     if list::has_holes(items) {
         abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
             for lo in 0..len / 2 {
@@ -524,6 +562,14 @@ fn sort_compare(rt: &mut Rt, comparator: Value, a: Value, ka: Value, b: Value, k
 }
 
 fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    sort_array(rt, args, false)
+}
+
+fn array_to_sorted(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    sort_array(rt, args, true)
+}
+
+fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     let items = this_list(rt, args)?;
     let comparator = arg(args, 1);
     if !comparator.is_undefined() {
@@ -531,12 +577,13 @@ fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let captured_len = list::len(items);
     // Collect only present properties; holes sort after even present undefined values.
-    let values = if list::has_holes(items) {
+    let values = if list::has_holes(items) || list::is_js_locked(items) {
         let values = list::with_capacity(rt, captured_len)?;
         abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
             roots.set(0, values.value(rt));
             for index in 0..captured_len {
-                if let Some(value) = indexed_item(rt, items, index)? {
+                let value = indexed_item(rt, items, index)?;
+                if let Some(value) = value.or_else(|| copy.then_some(Value::UNDEFINED)) {
                     list::append(rt, values, value)?;
                 }
             }
@@ -547,7 +594,7 @@ fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         Gc::<List>::exact(list::copy_range(rt, items, 0, captured_len)?).expect("fresh list")
     };
     let len = list::len(values);
-    abi::rooted(rt, 2, |rt, roots| {
+    abi::rooted(rt, 2 + usize::from(copy), |rt, roots| {
         roots.set(0, values.value(rt));
         let keys = if comparator.is_undefined() && len > 1 {
             let keys = list::with_capacity(rt, len)?;
@@ -565,9 +612,16 @@ fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         } else {
             values
         };
-        sort_present(rt, items, comparator, values, keys, captured_len)
-    })?;
-    Ok(args[0])
+        if copy {
+            let target = list::with_capacity(rt, captured_len)?;
+            roots.set(2, target.value(rt));
+            sort_present(rt, target, comparator, values, keys, captured_len)?;
+            Ok(roots[2])
+        } else {
+            sort_present(rt, items, comparator, values, keys, captured_len)?;
+            Ok(args[0])
+        }
+    })
 }
 
 fn sort_present(rt: &mut Rt, items: Gc<List>, comparator: Value, values: Gc<List>, keys: Gc<List>, captured_len: usize) -> PyResult<()> {
@@ -608,6 +662,11 @@ fn sort_present(rt: &mut Rt, items: Gc<List>, comparator: Value, values: Gc<List
         }
         core::mem::swap(&mut order, &mut scratch);
         width *= 2;
+    }
+    if list::is_js_locked(items) {
+        let mut sorted: Vec<Option<Value>> = order.into_iter().map(|source| Some(item(values, source))).collect();
+        sorted.resize(captured_len.max(len), None);
+        return array_props::locked_write(rt, items, 0, &sorted);
     }
     for (index, source) in order.into_iter().enumerate() {
         set_index(rt, items, index, item(values, source))?;
@@ -821,6 +880,11 @@ fn array_fill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let len = list::len(items);
     let start = relative(rt, arg(args, 2), len, 0)?;
     let end = relative(rt, arg(args, 3), len, len)?;
+    if list::is_js_locked(items) {
+        let values = vec![Some(arg(args, 1)); end.saturating_sub(start)];
+        array_props::locked_write(rt, items, start, &values)?;
+        return Ok(args[0]);
+    }
     for index in start..end {
         set_index(rt, items, index, arg(args, 1))?;
     }
@@ -936,6 +1000,7 @@ pub(super) static STRING_METHODS: &[MethodDef] = &[
     method("concat", string_concat),
     method("at", string_at),
     method("match", string_match),
+    method("matchAll", string_match_all),
     method("search", string_search),
     method("localeCompare", string_locale_compare),
     method("normalize", string_value_of),
@@ -1322,6 +1387,11 @@ fn string_match(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     regexp_match(rt, arg(args, 1), this)
 }
 
+fn string_match_all(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let this = this_str(rt, args)?.value(rt);
+    super::regexp::regexp_match_all(rt, arg(args, 1), this)
+}
+
 fn string_search(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let this = this_str(rt, args)?.value(rt);
     regexp_search(rt, arg(args, 1), this)
@@ -1356,6 +1426,10 @@ pub(super) static OBJECT_METHODS: &[MethodDef] = &[
 
 /// Whether `obj` has the own property `key`.
 pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
+    if let Some(items) = Gc::<List>::exact(obj) {
+        let key = super::properties::key(rt, key)?;
+        return Ok(super::array_props::reflect_own(rt, items, key)?.is_some());
+    }
     if super::symbols::is_symbol(rt, key) {
         return match super::symbols::own_dict(rt, obj) {
             Some(storage) => Ok(dict::lookup(rt, storage, key)?.is_some()),
@@ -1369,9 +1443,6 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         let key = super::properties::key(rt, key)?;
         return super::properties::has_own(rt, storage, key);
     }
-    if let Some(items) = Gc::<List>::downcast(obj) {
-        return has_array_own(rt, items, key, true);
-    }
     let text = js_to_string(rt, key)?;
     if super::resource::own_field(rt, obj, text).is_some() {
         return Ok(true);
@@ -1380,27 +1451,11 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     Ok((0..list::len(keys)).any(|i| js_strict_eq(item(keys, i), text)))
 }
 
-fn has_array_own(rt: &mut Rt, items: Gc<List>, key: Value, include_length: bool) -> PyResult<bool> {
-    if let Some(index) = super::ops_helpers::canonical_index(key) {
-        return Ok(list::has_own_index(items, index));
-    }
-    if super::control::is_iterator_key(rt, key) {
-        return Ok(false);
-    }
-    let key = js_to_string(rt, key)?;
-    Ok(super::ops_helpers::canonical_index(key).is_some_and(|index| list::has_own_index(items, index))
-        || (include_length && Gc::<Str>::exact(key).is_some_and(|k| super::str_is(k, "length"))))
-}
-
 fn object_has_own_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::from_bool(has_own(rt, args[0], arg(args, 1))?))
 }
 
 fn object_property_is_enumerable(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    // Array holes and `length` are not enumerable own properties.
-    if let Some(items) = Gc::<List>::downcast(args[0]) {
-        return Ok(Value::from_bool(has_array_own(rt, items, arg(args, 1), false)?));
-    }
     let key = super::properties::key(rt, arg(args, 1))?;
     let own = super::properties::reflect_own(rt, args[0], key)?;
     Ok(Value::from_bool(own.is_some_and(super::properties::Property::enumerable)))
@@ -1418,7 +1473,8 @@ fn object_is_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     Ok(Value::FALSE)
 }
 
-fn object_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+/// Formats the JavaScript built-in tag, honoring `Symbol.toStringTag`.
+pub(super) fn object_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let this = args[0];
     if !this.is_none() && !this.is_undefined() {
         let key = super::symbols::to_string_tag(rt);
@@ -1813,6 +1869,17 @@ fn function_bind(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     descr::new_native_function(rt, &BOUND_CALL, state)
 }
 
+/// The `(target, this, *bound_args)` state of a function `bind` made; `None` for any other
+/// value.
+pub(super) fn bound_parts(value: Value) -> Option<Gc<Tuple>> {
+    match descr::native_entry(value)? {
+        descr::NativeEntry::Bound { def, bound } if core::ptr::eq(def, &BOUND_CALL) => {
+            Gc::<Tuple>::downcast(bound)
+        }
+        _ => None,
+    }
+}
+
 fn bound_call(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Value> {
     let state = Gc::<Tuple>::downcast(state).expect("bind state tuple");
     let saved = tuple::as_slice(&state);
@@ -1858,18 +1925,11 @@ fn generator_next(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         arg(args, 1)
     };
-    match crate::generator::send(vm_of(rt), generator, send_val)? {
-        crate::generator::Sent::Yielded(v) => iter_result(rt, v, false),
-        crate::generator::Sent::Returned(v) => iter_result(
-            rt,
-            if v.is_none() && generator.state() == crate::generator::GenState::Finished {
-                Value::UNDEFINED
-            } else {
-                v
-            },
-            true,
-        ),
+    if generator.state() == crate::generator::GenState::Finished {
+        return iter_result(rt, Value::UNDEFINED, true);
     }
+    let result = crate::generator::send(vm_of(rt), generator, send_val);
+    generator_result(rt, result)
 }
 
 fn generator_return(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1879,9 +1939,16 @@ fn generator_return(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             "Generator.prototype.return called on non-generator",
         ));
     };
+    use crate::generator::{GenState, close, throw_args};
+
     let value = arg(args, 1);
-    crate::generator::close(vm_of(rt), generator)?;
-    iter_result(rt, value, true)
+    if matches!(generator.state(), GenState::Created | GenState::Finished) {
+        close(vm_of(rt), generator)?;
+        return iter_result(rt, value, true);
+    }
+    let signal = super::asyncfn::return_signal(rt, value)?;
+    let result = throw_args(vm_of(rt), generator, &[signal]);
+    generator_result(rt, result)
 }
 
 fn generator_throw(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1892,8 +1959,24 @@ fn generator_throw(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         ));
     };
     let exc = super::wrap_thrown_value(rt, arg(args, 1))?;
-    match crate::generator::throw_args(vm_of(rt), generator, &[exc])? {
-        crate::generator::Sent::Yielded(v) => iter_result(rt, v, false),
-        crate::generator::Sent::Returned(v) => iter_result(rt, v, true),
+    let result = crate::generator::throw_args(vm_of(rt), generator, &[exc]);
+    generator_result(rt, result)
+}
+
+fn generator_result(rt: &mut Rt, result: PyResult<crate::generator::Sent>) -> PyResult<Value> {
+    use crate::generator::Sent;
+
+    match result {
+        Ok(Sent::Yielded(value)) => iter_result(rt, value, false),
+        Ok(Sent::Returned(value)) => iter_result(rt, value, true),
+        Err(raised) => {
+            let exception = rt.exception_value();
+            if !super::asyncfn::is_async_return(rt, exception) {
+                return Err(raised);
+            }
+            let value = super::asyncfn::signal_value(rt, exception);
+            rt.clear_exception();
+            iter_result(rt, value, true)
+        }
     }
 }
