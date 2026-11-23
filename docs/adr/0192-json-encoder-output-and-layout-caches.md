@@ -1,0 +1,59 @@
+# 0192 — JSON encoders share one output writer; strings remember that they need no escape; decoders cache object layouts by key identity
+
+## Context
+
+`JSON.stringify` of the json_roundtrip documents took 5.1 ms against node's 2.9 ms (best
+of 9, in process), and `json.dumps` of the same data 4.6 ms. Profiles of a scaled-up run
+(`target/profile/JsonSort/jsonbig/`) put the time in number spelling (`js_decimal`: a
+`trim_end_matches(".0")` searcher, `split_once`, `io::Write` and a checked `from_utf8`, 22 %),
+in checked `from_utf8` on every hit of the direct-mapped spelling cache (8.7 %), in small
+`memcpy` calls and `reserve` checks of the `String` output (12 %), in rescanning every
+property name byte by byte to find escapes, and in the per-object `toJSON` probe and
+per-key `canonical_index` of the compact JavaScript encoder. The finished `String` was then
+scanned again by `string::from_str`.
+
+On the decoding side, `JSON.parse` chose its layout cache window as `(depth + count) % 8`,
+so GeoJSON's `Feature` (depth 2, 3 keys) and `geometry` (depth 3, 2 keys) evicted each other
+and every document rebuilt both templates through `ShapeIds::intern`. Python's `json.loads`
+built every object with `dict::with_capacity` and one `setitem` (hash and probe) per key.
+
+## Decision
+
+- `objects::json::Text` is the output of both encoders (the JavaScript `JSON.stringify` paths
+  and Python's `_json` encoder `Output::Utf8`). Each append tests the spare capacity once and
+  copies short pieces with overlapping word loads instead of a `memcpy` call. It records
+  whether anything outside ASCII was written, so the finished text becomes a `str` through
+  `string::from_ascii_unchecked` without a scan; non-ASCII text still goes through
+  `string::from_str`.
+- `json::write_js_number` writes `Number::toString(10)` straight into the output: zmij's
+  digits are copied once and repositioned only for exponents -6 and 16 to 20. Python's
+  `float::adjust_repr` writes bytes directly as well, without `fmt`.
+- `NumberSpellings` is four-way set associative (32 sets, round-robin replacement, sets
+  initialized on first use) and returns the cached spelling as bytes, unchecked. The
+  churn bypass of 6c551946 is unchanged.
+- `string::json_plain` computes once per string whether it is printable ASCII without `"`
+  or `\` and remembers it in two `Str::state` bits (128, 256). The content of a published
+  `str` never changes, and compiled code only ever masks the width and prefix bits, so the
+  bits need no invalidation. Both encoders copy such a string between quotes as is.
+- The compact `JSON.stringify` encoder remembers, per traversal, the key owners of inline
+  literals it has vetted (string keys in property order, no `toJSON`). A dict whose owner is
+  vetted skips the `toJSON` probe and the index checks: an inline dict's keys are exactly
+  its owner's.
+- `JSON.parse` and Python's scanner keep object layouts in pairs of windows chosen by a hash
+  of the key identities (the key cache hands out one string per spelling; the heap never
+  moves objects), newest first. Python's scanner now builds objects of up to 8 members whose
+  keys the key cache holds from a cached literal template (`dict::from_literal_template`),
+  as compiled dict displays are built; repeated keys, wider objects and keys outside the key
+  cache keep the `setitem` path with its first-position, last-value rule.
+- md5 stays the in-tree implementation: measured at 845 MB/s against CommonCrypto's 820 and
+  node's (OpenSSL) 875, and json-serde's md5 phase takes 3.77 ms in both x2 and node.
+
+## Evidence
+
+In-process phase timings before the change (`/work/x2/target/release/x2`, best of 9):
+json_roundtrip stringify 5.11 ms (node 2.86), parse 6.26 ms (node 10.40); json-serde
+stringify 4.20 ms (node 3.42), md5 3.77 ms (node 3.77); Python json_roundtrip `json.dumps`
+4.56 ms, `json.loads` 10.13 ms (CPython 33.6 and 33.7). With 28 distinct coordinates, the
+old direct-mapped cache put up to 3 values in one slot; the four-way cache holds at most 3
+per set for this data and the cache test of `objects::json` checks that every repeated value
+hits.

@@ -40,9 +40,16 @@ const ATTRIBUTES: [&str; 7] = [
     "parse_int",
     "parse_constant",
 ];
-/// The field of the key cache: a list of [`KEY_SLOTS`] strings or `None`s, made by the
-/// scanner's first call.
+/// The field of the key cache, a list made by the scanner's first call: [`KEY_SLOTS`]
+/// strings or `None`s, then [`LAYOUTS`] windows of object layouts ([`Scan::layout`]).
 const KEYS: usize = 7;
+/// Object layouts the key cache list holds after its keys: pairs of windows, each the keys,
+/// their literal template and their count.
+const LAYOUTS: usize = 16;
+/// The most members of an object built from a cached layout.
+const LAYOUT_KEYS: usize = 8;
+/// The length of the key cache list.
+const KEY_CACHE: usize = KEY_SLOTS + LAYOUTS * (LAYOUT_KEYS + 2);
 /// The field of the scratch list the last call left for the next: `None` during a call, and
 /// after one that grew the list past [`STACK_KEPT`] items.
 const STACK: usize = 8;
@@ -531,14 +538,23 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         // The members in document order, so a repeated key keeps its first position and
         // its last value.
         let count = (list::len(stack) - base) / 2;
-        let object = dict::with_capacity(rt, count)?;
-        for member in 0..count {
-            let key = list::item_at(stack, base + 2 * member).expect("member key");
-            let value = list::item_at(stack, base + 2 * member + 1).expect("member value");
-            dict::setitem(rt, object, key, value)?;
-        }
+        let result = if let Some(template) = self.layout(rt, base, count)? {
+            let mut values = [Value::NONE; LAYOUT_KEYS];
+            for (member, value) in values[..count].iter_mut().enumerate() {
+                *value = list::item_at(stack, base + 2 * member + 1).expect("member value");
+            }
+            // The stack keeps the values alive until it is truncated below.
+            dict::from_literal_template(rt, template, &values[..count])?
+        } else {
+            let object = dict::with_capacity(rt, count)?;
+            for member in 0..count {
+                let key = list::item_at(stack, base + 2 * member).expect("member key");
+                let value = list::item_at(stack, base + 2 * member + 1).expect("member value");
+                dict::setitem(rt, object, key, value)?;
+            }
+            object.value(rt)
+        };
         list::truncate(stack, base);
-        let result = object.value(rt);
         if !self.config.object_hook.is_none() {
             return Ok((rt.call(self.config.object_hook, &[result])?, next));
         }
@@ -590,6 +606,67 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
             return Ok((rt.call(self.config.array_hook, &[result])?, index + 1));
         }
         Ok((result, index + 1))
+    }
+
+    /// The literal template of the object whose `count` members are on the stack from
+    /// `base`, so the dict is built at once without hashing a key. The key cache gives one
+    /// string per spelling, so key identities name a layout: one of a pair of windows holds
+    /// it, the newest layout first. `None` (an ordinary dict) for an empty or larger
+    /// object, a repeated key (it keeps its first position and its last value), or a key
+    /// the key cache does not hold, whose identity changes from document to document.
+    fn layout(&self, rt: &mut Rt, base: usize, count: usize) -> PyResult<Option<Gc<dict::FrozenDict>>> {
+        if count == 0 || count > LAYOUT_KEYS {
+            return Ok(None);
+        }
+        let stack = self.config.stack;
+        let cache = self.config.keys;
+        let mut keys = [Value::NONE; LAYOUT_KEYS];
+        for (member, key) in keys[..count].iter_mut().enumerate() {
+            *key = list::item_at(stack, base + 2 * member).expect("member key");
+        }
+        let keys = &keys[..count];
+        let held = |at: usize| list::item_at(cache, at).expect("a key cache slot");
+        let tally = Value::int(count as i64).expect("a small count");
+        let window = |layout: usize| KEY_SLOTS + layout * (LAYOUT_KEYS + 2);
+        let hash = keys.iter().fold(count as u64, |hash, key| {
+            (hash ^ key.addr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
+        let pair = (hash >> (64 - LAYOUTS.trailing_zeros())) as usize & !1;
+        for slot in [window(pair), window(pair | 1)] {
+            if held(slot + LAYOUT_KEYS + 1) == tally
+                && keys.iter().enumerate().all(|(i, &key)| held(slot + i) == key)
+            {
+                return Ok(Gc::<dict::FrozenDict>::downcast(held(slot + LAYOUT_KEYS)));
+            }
+        }
+        let text = |key: Value| Gc::<string::Str>::exact(key).expect("a str key");
+        let resident = |key: Value| {
+            string::narrow_units(&text(key)).is_some_and(|body| {
+                let slot = key_slot(body);
+                body.len() <= KEY_CACHED && (held(slot) == key || held(slot ^ 1) == key)
+            })
+        };
+        if !keys.iter().all(|&key| resident(key))
+            || keys.iter().enumerate().any(|(i, &key)| {
+                keys[..i].iter().any(|&prior| prior == key || string::eq(text(prior), text(key)))
+            })
+        {
+            return Ok(None);
+        }
+        let template = dict::literal_template(rt, keys.iter().copied())?;
+        let (slot, older) = (window(pair), window(pair | 1));
+        let store = |rt: &mut Rt, at: usize, value: Value| {
+            list::setitem(rt, cache, Value::int(at as i64).expect("a small index"), value)
+        };
+        for i in 0..LAYOUT_KEYS + 2 {
+            store(rt, older + i, held(slot + i))?;
+        }
+        for (i, &key) in keys.iter().enumerate() {
+            store(rt, slot + i, key)?;
+        }
+        store(rt, slot + LAYOUT_KEYS, template)?;
+        store(rt, slot + LAYOUT_KEYS + 1, tally)?;
+        Ok(Gc::<dict::FrozenDict>::downcast(template))
     }
 
     /// The key whose body starts at `start`, and the index after its closing quote: from the
@@ -721,7 +798,7 @@ fn scan_at(
     let keys = if let Some(keys) = Gc::<list::List>::downcast(field(rt, this, KEYS)) {
         keys
     } else {
-        let keys = list::from_slice(rt, &[Value::NONE; KEY_SLOTS])?;
+        let keys = list::from_slice(rt, &[Value::NONE; KEY_CACHE])?;
         set_field(rt, this, KEYS, keys);
         Gc::<list::List>::downcast(keys).expect("new list")
     };

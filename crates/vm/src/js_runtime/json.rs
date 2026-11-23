@@ -428,7 +428,7 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// Small objects are buffered in inline root slots before their final layout is known.
 const FIELDS: usize = 7;
-const SHAPES: usize = 8;
+const SHAPES: usize = 16;
 const CACHE: usize = KEY_SLOTS + SHAPES * (FIELDS + 2);
 static PARSE_CACHE: crate::registry::StateKey = crate::registry::StateKey::new("js.JSON scanner cache");
 
@@ -692,10 +692,16 @@ impl Parser<'_> {
             }
             self.expect(rt, "}")?;
             if let Some(d) = overflow { return Ok(d.value(rt)); }
-            let shape = (depth + count) % SHAPES;
-            let slot = KEY_SLOTS + shape * (FIELDS + 2);
             let keys = &fields[..count];
-            if self.cached(slot + FIELDS + 1) != int_value(count as i64) || !keys.iter().enumerate().all(|(i, k)| self.cached(slot + i) == *k) {
+            // The key cache hands out one string per spelling, so the key identities name
+            // the layout. A pair of windows holds it: its newest layout first.
+            let hash = keys.iter().fold(count as u64, |h, k| (h ^ k.addr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let pair = (hash >> (64 - SHAPES.trailing_zeros())) as usize & !1;
+            let window = |shape: usize| KEY_SLOTS + shape * (FIELDS + 2);
+            let holds = |slot: usize| self.cached(slot + FIELDS + 1) == int_value(count as i64) && keys.iter().enumerate().all(|(i, k)| self.cached(slot + i) == *k);
+            let slot = if let Some(slot) = [window(pair), window(pair | 1)].into_iter().find(|&slot| holds(slot)) {
+                slot
+            } else {
                 // A duplicate overwrites its first occurrence rather than adding a field.
                 if keys.iter().enumerate().any(|(i, k)| keys[..i].iter().any(|p| string::eq(Gc::exact(*p).unwrap(), Gc::exact(*k).unwrap()))) {
                     let out = dict::new(rt)?;
@@ -708,10 +714,13 @@ impl Parser<'_> {
                     fields.set(2 * FIELDS + 1, template);
                     return dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &fields[FIELDS..FIELDS + count]);
                 }
+                let (slot, older) = (window(pair), window(pair | 1));
+                for i in 0..FIELDS + 2 { self.remember(rt, older + i, self.cached(slot + i)); }
                 for (i, &k) in keys.iter().enumerate() { self.remember(rt, slot + i, k); }
                 self.remember(rt, slot + FIELDS, template);
                 self.remember(rt, slot + FIELDS + 1, int_value(count as i64));
-            }
+                slot
+            };
             dict::from_literal_template(rt, Gc::downcast(self.cached(slot + FIELDS)).unwrap(), &fields[FIELDS..FIELDS + count])
         })
     }
