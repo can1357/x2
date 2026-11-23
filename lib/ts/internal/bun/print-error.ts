@@ -5,6 +5,7 @@
 // `QuickAndDirtyJavaScriptSyntaxHighlighter`).
 
 import { readFileSync } from "node:fs";
+import { relative } from "node:path";
 import { prettyFmt } from "internal:bun/pretty-fmt";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -389,9 +390,15 @@ function nameFormatter(frame: StackFrame, colors: boolean): string {
     return colors ? `${prettyFmt("<r><d>", true)}${name}${prettyFmt("<r>", true)}` : name;
 }
 
+/** `SourceURLFormatter`: colored, a file under the run's directory has that directory dimmed. */
 function sourceUrlFormatter(frame: StackFrame, colors: boolean): string {
     let out = colors ? prettyFmt("<r><cyan>", true) : "";
-    out += frame.file;
+    const root = colors && frame.file.startsWith("/") ? process.cwd() : "/";
+    if (root.length > 1 && frame.file.startsWith(`${root}/`)) {
+        out += `${prettyFmt("<d>", true)}${root}/${prettyFmt("<r><cyan>", true)}${frame.file.slice(root.length + 1)}`;
+    } else {
+        out += frame.file;
+    }
     if (frame.file !== "" && frame.line > 0) out += colors ? prettyFmt("<r><d>:", true) : ":";
     if (colors) out += prettyFmt("<r>", true);
     if (frame.line > 0 && frame.column > 0) {
@@ -560,6 +567,64 @@ export interface FormatErrorOptions {
      * everything but a test callback's synchronous throw.
      */
     readonly dumpValue?: (value: unknown) => string;
+    /**
+     * Under GitHub Actions (`GITHUB_ACTIONS`, not an AI agent): the workspace directory
+     * (`GITHUB_WORKSPACE`, else the run's directory). When given, each printed error is followed
+     * by its `::error` workflow command, as Bun's `print_github_annotation` writes it.
+     */
+    readonly githubWorkspace?: string;
+}
+
+/** `github_action_property`: a workflow-command property value (`%`, CR, LF, `:`, `,` escaped,
+ * ANSI color sequences dropped). */
+function githubProperty(text: string): string {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI escape sequences
+    return text.replace(/\x1b\[[^m]{0,3}m?|[%\r\n:,]/g, c =>
+        c.startsWith("\x1b") ? "" : ({ "%": "%25", "\r": "%0D", "\n": "%0A", ":": "%3A", ",": "%2C" })[c] as string,
+    );
+}
+
+/** `github_action`: a workflow-command message (newlines as `%0A`, a lone CR and ANSI color
+ * sequences dropped). */
+function githubMessage(text: string): string {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI escape sequences
+    return text.replace(/\r\n|\n|\r|\x1b\[[^m]{0,3}m?/g, c => (c === "\n" || c === "\r\n" ? "%0A" : ""));
+}
+
+/** `print_github_annotation`. */
+function githubAnnotation(thrown: Thrown, frames: readonly StackFrame[], workspace: string): string {
+    const relativeUrl = (file: string) => (file.startsWith("/") ? relative(workspace, file) : file);
+    const top = frames[0];
+    let out =
+        top !== undefined && top.line > 0
+            ? `\n::error file=${githubProperty(relativeUrl(top.file))},line=${top.line},col=${top.column},title=`
+            : "\n::error title=";
+    out += thrown.name === "" || thrown.name === "Error" ? "error" : githubProperty(thrown.name);
+    const message = thrown.message;
+    if (message !== "") {
+        const newline = message.indexOf("\n");
+        let cursor = 0;
+        if (newline >= 0) {
+            cursor = newline + 1;
+            out += `: ${githubProperty(message.slice(0, newline))}::`;
+        } else {
+            out += `: ${githubProperty(message)}::`;
+        }
+        const next = message.indexOf("\n", cursor);
+        if (next >= 0) cursor = next + 1;
+        if (cursor > 0) out += githubMessage(message.slice(cursor));
+    } else {
+        out += "::";
+    }
+    for (const frame of frames) {
+        const name = nameFormatter(frame, false);
+        if (frame.file === "" && name === "") continue;
+        // Bun hands the relative path to the formatter as its root, which only a dev-server
+        // origin uses: frames name the full source URL.
+        const location = sourceUrlFormatter(frame, false);
+        out += name !== "" ? `%0A      at ${githubMessage(name)} (${githubMessage(location)})` : `%0A      at ${githubMessage(location)}`;
+    }
+    return `${out}\n`;
 }
 
 function formatErrorInner(value: Dynamic, colors: boolean, options: FormatErrorOptions, visited: Set<unknown>): string {
@@ -619,6 +684,7 @@ function formatErrorInner(value: Dynamic, colors: boolean, options: FormatErrorO
     }
     out += formatStackTrace(frames, colors);
     for (const error of nested) out += `\n${formatErrorInner(error, colors, options, visited)}`;
+    if (options.githubWorkspace !== undefined) out += githubAnnotation(thrown, frames, options.githubWorkspace);
     return out;
 }
 

@@ -28,6 +28,8 @@ import {
 import { formatThrown, prettyFmt } from "internal:bun/test/format";
 import { type RunningTest, state } from "internal:bun/test/state";
 import { real } from "internal:bun/test/timers";
+import { Prng, shuffleWithIndex, wyhash } from "internal:bun/test/random";
+import { basename } from "node:path";
 import { resetCounts as resetSnapshotCounts } from "internal:bun/test/snapshot";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -158,6 +160,8 @@ class Order {
     constructor(
         readonly alwaysUseHooks: boolean,
         readonly file: string,
+        /** `--randomize`: shuffles each describe scope's entries in place. */
+        readonly prng: Prng | undefined,
     ) {}
 
     allOrder(entries: readonly Entry[]): [number, number] {
@@ -182,6 +186,7 @@ class Order {
         if (scope.failed) return;
         const useHooks = this.alwaysUseHooks || scope.hasCallback;
         const beforeAll: [number, number] = useHooks ? this.allOrder(scope.beforeAll) : [0, 0];
+        if (this.prng !== undefined) shuffleWithIndex(this.prng, scope.entries);
         for (const child of scope.entries) {
             if (scope.only === ONLY_CONTAINS && child.only === ONLY_NO) continue;
             if (child instanceof Entry) this.test(child);
@@ -345,7 +350,7 @@ function testLine(result: Result, sequence: Sequence, entry: Entry, elapsedNs: n
         const actual = sequence.info.expectCalls;
         writeErr(
             prettyFmt(
-                `<r><red>AssertionError<r><d>:<r> expected <green>${expected} assertion${plural(expected)}<r>, but test ended with <red>${actual} assertion${plural(actual)}<r>\n`,
+                `<red>AssertionError<r><d>:<r> expected <green>${expected} assertion${plural(expected)}<r>, but test ended with <red>${actual} assertion${plural(actual)}<r>\n`,
                 colors,
             ),
         );
@@ -356,6 +361,18 @@ function testLine(result: Result, sequence: Sequence, entry: Entry, elapsedNs: n
                 colors,
             ),
         );
+    }
+    if (
+        state.githubWorkspace !== undefined &&
+        (result === "fail_timeout" ||
+            result === "fail_hook_timeout" ||
+            result === "fail_timeout_done" ||
+            result === "fail_hook_timeout_done")
+    ) {
+        const label = (entry.name ?? "(unnamed)").replace(/\x1b\[[^m]{0,3}m?|[%\r\n:,]/g, c =>
+            c.startsWith("\x1b") ? "" : ({ "%": "%25", "\r": "%0D", "\n": "%0A", ":": "%3A", ",": "%2C" })[c] as string,
+        );
+        writeErr(`::error title=error: Test "${label}" timed out after ${entry.timeout}ms::\n`);
     }
     for (let scope = entry.parent, names: string[] = []; ; scope = scope.parent) {
         if (scope === undefined) {
@@ -577,7 +594,14 @@ export class FileExecution {
     private advance(): boolean {
         if (this.file.phase === "collection") {
             this.file.phase = "execution";
-            const order = new Order(this.file.root.only === ONLY_NO && runner.filter === undefined, this.file.path);
+            // A per-file generator from the seed and the file's base name, so a file's order
+            // depends only on them (Bun's `--randomize`).
+            const seed = runner.randomizeSeed;
+            const prng =
+                seed === undefined
+                    ? undefined
+                    : new Prng(wyhash(new TextEncoder().encode(basename(this.file.path))) + BigInt(seed));
+            const order = new Order(this.file.root.only === ONLY_NO && runner.filter === undefined, this.file.path, prng);
             const beforeAll: [number, number] = this.file.first ? order.allOrder(runner.hookScope.beforeAll) : [0, 0];
             order.describe(this.file.root);
             order.setFailureSkipTo(beforeAll);
@@ -979,9 +1003,8 @@ export function setCurrentExecution(execution: FileExecution | undefined): void 
 export function printUncaught(error: Dynamic, between: boolean, execution: FileExecution | undefined, sync = false): void {
     beforePrint();
     const colors = state.colors;
-    const text = sync
-        ? formatError(error, colors, { hiddenRoot: reporter.hiddenRoot })
-        : formatThrown(error, colors, reporter.hiddenRoot);
+    const options = { hiddenRoot: reporter.hiddenRoot, githubWorkspace: state.githubWorkspace };
+    const text = sync ? formatError(error, colors, options) : formatThrown(error, colors, options);
     if (between) {
         summary.unhandledErrors++;
         writeErr(

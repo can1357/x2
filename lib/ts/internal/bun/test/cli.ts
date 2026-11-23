@@ -3,7 +3,7 @@
 // Scanner.rs): reads bunfig.toml, finds the test files, loads preloads, runs each file's
 // collection and execution, prints Bun's report and summary, and exits with Bun's status.
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import * as os from "py:os";
 import * as sys from "py:sys";
@@ -27,7 +27,10 @@ import {
 import { flush as flushSnapshots, resetCounts as resetSnapshotCounts, snapshotCounts } from "internal:bun/test/snapshot";
 import { state } from "internal:bun/test/state";
 import { real } from "internal:bun/test/timers";
-import { writeJunit } from "internal:bun/test/junit";
+import { type JunitCase, junitCase, writeJunit } from "internal:bun/test/junit";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { Prng } from "internal:bun/test/random";
 import * as testModule from "bun:test";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -86,6 +89,7 @@ interface Options {
     pathIgnorePatterns: string[];
     shard: { index: number; count: number } | undefined;
     concurrentTestGlob: string[] | undefined;
+    isolate: boolean;
 }
 
 function fail(message: string): never {
@@ -136,6 +140,8 @@ const ALIASES: Record<string, string> = {
 };
 
 const BOOLEAN_FLAGS = new Set([
+    "--isolate",
+    "--no-isolate",
     "--update-snapshots",
     "--todo",
     "--only",
@@ -146,15 +152,13 @@ const BOOLEAN_FLAGS = new Set([
     "--only-failures",
 ]);
 
-/** Flags of `bun test` this runner does not provide: they need a code-coverage profiler,
- * git, or worker processes. */
+/** Flags of `bun test` this runner does not provide: they need a code-coverage profiler, git,
+ * or a pool of concurrent workers. */
 const UNSUPPORTED_FLAGS = new Set([
     "--coverage",
     "--coverage-reporter",
     "--coverage-dir",
     "--changed",
-    "--isolate",
-    "--no-isolate",
     "--parallel",
     "--parallel-delay",
     "--timings",
@@ -187,6 +191,7 @@ Flags:
       --max-concurrency=<val>         Maximum number of concurrent tests to execute at once. Default is 20.
       --path-ignore-patterns=<val>    Glob patterns for test file paths to ignore.
       --shard=<val>                   Run the index/count shard of the test files (e.g. 1/3).
+      --isolate                       Run each test file in a fresh global object. Leaked handles from one file cannot affect another.
   -r, --preload=<val>                 Import a module before other modules are loaded
   -c, --config=<val>                  Specify path to Bun config file
       --cwd=<val>                     Absolute path to resolve files & entry points from.
@@ -407,6 +412,7 @@ function applyFlags(options: Options, flags: Map<string, string[]>, cwd: string)
     if (flags.has("--pass-with-no-tests")) options.passWithNoTests = true;
     if (flags.has("--concurrent")) options.concurrent = true;
     if (flags.has("--randomize")) options.randomize = true;
+    options.isolate = flags.has("--isolate") && !flags.has("--no-isolate");
     const seed = one("--seed");
     if (seed !== undefined) {
         options.randomize = true;
@@ -596,39 +602,6 @@ function findTestFiles(
     return { files, searched, missingPath: undefined, missingRoot: undefined };
 }
 
-/** xoshiro256** seeded by splitmix64, Bun's `DefaultPrng` for `--randomize`. */
-class Prng {
-    private readonly s: bigint[];
-
-    constructor(seed: number) {
-        let x = BigInt(seed) & 0xffffffffffffffffn;
-        const mask = 0xffffffffffffffffn;
-        const next = () => {
-            x = (x + 0x9e3779b97f4a7c15n) & mask;
-            let z = x;
-            z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & mask;
-            z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & mask;
-            return z ^ (z >> 31n);
-        };
-        this.s = [next(), next(), next(), next()];
-    }
-
-    nextU64(): bigint {
-        const mask = 0xffffffffffffffffn;
-        const s = this.s;
-        const rotl = (v: bigint, k: bigint) => ((v << k) | (v >> (64n - k))) & mask;
-        const result = (rotl((s[0] + s[3]) & mask, 23n) + s[0]) & mask;
-        const t = (s[1] << 17n) & mask;
-        s[2] ^= s[0];
-        s[3] ^= s[1];
-        s[1] ^= s[2];
-        s[0] ^= s[3];
-        s[2] ^= t;
-        s[3] = rotl(s[3], 45n);
-        return result;
-    }
-}
-
 /** Escapes a test name pattern the way Bun prints it in "matched 0 tests". */
 function quoted(text: string): string {
     return JSON.stringify(text);
@@ -645,10 +618,12 @@ function startEnd(colors: boolean): string {
 async function runFile(path: string, first: boolean, last: boolean, concurrent: boolean, repeat: number, repeats: number, cwd: string): Promise<boolean> {
     const title = relative(cwd, path);
     const colors = state.colors;
+    // Under GitHub Actions each file's output is a collapsible group.
+    const prefix = state.githubWorkspace !== undefined ? "::group::" : "";
     const header =
         repeats > 1
-            ? prettyFmt(`<r>\n${title}: <d>(run #${repeat + 1})<r>\n`, colors)
-            : prettyFmt(`<r>\n${title}:\n`, colors);
+            ? prettyFmt(`<r>\n${prefix}${title}: <d>(run #${repeat + 1})<r>\n`, colors)
+            : prettyFmt(`<r>\n${prefix}${title}:\n`, colors);
     if (reporter.dots || reporter.onlyFailures) reporter.pendingHeader = header;
     else writeErr(header);
 
@@ -686,6 +661,7 @@ async function runFile(path: string, first: boolean, last: boolean, concurrent: 
     // cannot do from inside this async function's own microtask.
     real.setImmediate(() => execution.run());
     await execution.done;
+    if (state.githubWorkspace !== undefined) writeErr(prettyFmt("<r>\n::endgroup::\n", colors));
     finishFile();
     return true;
 }
@@ -699,7 +675,67 @@ function finishFile(): void {
 }
 
 /** `bun test`'s `exec`: `argv` are the arguments after `test`. Never returns. */
+/** Set in the environment of an `--isolate` worker: where to write its results, and whether
+ * to record JUnit cases. */
+const WORKER_VARIABLE = "X2_BUN_TEST_WORKER";
+
+interface WorkerSpec {
+    readonly out: string;
+    readonly junit: boolean;
+}
+
+/** What an `--isolate` worker reports for its file. */
+interface WorkerResult {
+    readonly summary: typeof summary;
+    readonly snapshots: { total: number; passed: number; failed: number; added: number };
+    readonly snapshotsWritten: boolean;
+    readonly skips: string;
+    readonly todos: string;
+    readonly failures: string;
+    readonly junit: readonly JunitCase[];
+    readonly bailed: boolean;
+}
+
+/** The arguments an `--isolate` worker gets: this run's flags without the ones the runner
+ * itself acts on (file selection, ordering, reporters, `--bail`, `--isolate`). */
+function workerArguments(argv: readonly string[]): string[] {
+    const dropped = new Set([
+        "--isolate",
+        "--no-isolate",
+        "--bail",
+        "--reporter",
+        "--reporter-outfile",
+        "--randomize",
+        "--seed",
+        "--shard",
+        "--path-ignore-patterns",
+        "--cwd",
+        "--dots",
+        "--only-failures",
+    ]);
+    const out: string[] = [];
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg === "--") break;
+        if (!arg.startsWith("-") || arg === "-") continue;
+        const eq = arg.indexOf("=");
+        const name = ALIASES[eq >= 0 ? arg.slice(0, eq) : arg] ?? (eq >= 0 ? arg.slice(0, eq) : arg);
+        const kind = VALUE_FLAGS[name];
+        const takesNext = eq < 0 && (kind === "required" || kind === "multiple" || (kind === "optional" && /^\d+$/.test(argv[i + 1] ?? "")));
+        if (dropped.has(name)) {
+            if (takesNext) i++;
+            continue;
+        }
+        out.push(arg);
+        if (takesNext && i + 1 < argv.length) out.push(argv[++i]);
+    }
+    return out;
+}
+
 export async function main(argv: readonly string[]): Promise<never> {
+    const workerText = process.env[WORKER_VARIABLE];
+    delete process.env[WORKER_VARIABLE];
+    const worker: WorkerSpec | undefined = workerText === undefined ? undefined : JSON.parse(workerText);
     // `bun test` never reports tsconfig problems, and resolves `@jest/globals` and `vitest`
     // to `bun:test`.
     modules.setTsconfigDiagnostics(false);
@@ -713,9 +749,12 @@ export async function main(argv: readonly string[]): Promise<never> {
     state.colors = colorsFor(2, env);
     state.agent = isAiAgent(env);
     state.ci = isCi(env);
+    if (envFlag(env.GITHUB_ACTIONS) && !state.agent) state.githubWorkspace = env.GITHUB_WORKSPACE ?? cwd;
     const stdoutColors = colorsFor(1, env);
 
-    process.stdout.write(prettyFmt(`<r><b>bun test <r><d>v${VERSION_WITH_SHA}<r>\n`, stdoutColors));
+    if (worker === undefined) {
+        process.stdout.write(prettyFmt(`<r><b>bun test <r><d>v${VERSION_WITH_SHA}<r>\n`, stdoutColors));
+    }
 
     const options: Options = {
         positionals,
@@ -742,6 +781,7 @@ export async function main(argv: readonly string[]): Promise<never> {
         pathIgnorePatterns: [],
         shard: undefined,
         concurrentTestGlob: undefined,
+        isolate: false,
     };
     readBunfig(options, cwd);
     applyFlags(options, flags, cwd);
@@ -763,9 +803,11 @@ export async function main(argv: readonly string[]): Promise<never> {
     reporter.dots = options.dots;
     reporter.onlyFailures = options.onlyFailures || state.agent;
     reporter.bail = options.bail;
-    const junit = options.reporter === "junit" ? writeJunit(options.reporterOutfile as string, cwd) : undefined;
-    if (junit !== undefined) reporter.onTestCase = junit.record;
-    runner.captureLines = junit !== undefined;
+    const junit = options.reporter === "junit" && worker === undefined ? writeJunit(options.reporterOutfile as string) : undefined;
+    const junitCases: JunitCase[] = [];
+    if (junit !== undefined) reporter.onTestCase = report => junit.record(junitCase(report, cwd));
+    else if (worker?.junit) reporter.onTestCase = report => junitCases.push(junitCase(report, cwd));
+    runner.captureLines = junit !== undefined || worker?.junit === true;
     // When the library loads from source files (X2_TS_LIB), its frames carry file paths.
     const self = String(import.meta.url);
     const suffix = "/internal/bun/test/cli.ts";
@@ -775,6 +817,7 @@ export async function main(argv: readonly string[]): Promise<never> {
     }
 
     const seed = options.randomize ? (options.seed ?? Math.floor(Math.random() * 4294967296)) : 0;
+    runner.randomizeSeed = options.randomize ? seed : undefined;
 
     const printSummaryLine = () => {
         const tests = summary.fail + summary.pass + summary.skip + summary.todo;
@@ -786,7 +829,26 @@ export async function main(argv: readonly string[]): Promise<never> {
         );
         writeErr(startEnd(state.colors));
     };
+    const finishWorker = (bailed: boolean): never => {
+        const spec = worker as WorkerSpec;
+        summary.expectations += state.expectCalls;
+        state.expectCalls = 0;
+        const snapshotsWritten = bailed || flushSnapshots();
+        const result: WorkerResult = {
+            summary,
+            snapshots: snapshotCounts(),
+            snapshotsWritten,
+            skips: reporter.skips,
+            todos: reporter.todos,
+            failures: reporter.failures,
+            junit: junitCases,
+            bailed,
+        };
+        writeFileSync(spec.out, JSON.stringify(result));
+        exitNow(0);
+    };
     reporter.onBail = () => {
+        if (worker !== undefined) finishWorker(true);
         printSummaryLine();
         writeErr(prettyFmt(`\nBailed out after ${options.bail} failure${options.bail === 1 ? "" : "s"}<r>\n`, state.colors));
         junit?.write();
@@ -833,7 +895,7 @@ export async function main(argv: readonly string[]): Promise<never> {
         files = selected;
     }
     if (options.randomize && files.length > 1) {
-        const prng = new Prng(seed);
+        const prng = new Prng(BigInt(seed));
         for (let i = files.length - 1; i > 0; i--) {
             const j = Number((prng.nextU64() * BigInt(i + 1)) >> 64n);
             [files[i], files[j]] = [files[j], files[i]];
@@ -859,9 +921,59 @@ export async function main(argv: readonly string[]): Promise<never> {
         }
     }
 
+    const snapshots = { total: 0, passed: 0, failed: 0, added: 0 };
+    let snapshotsWritten = true;
+    if (options.isolate && worker === undefined) {
+        // `--isolate`: each file runs in a process of its own, so no global, module or handle
+        // of one file reaches the next; the workers' results are summed here.
+        const scratch = `${tmpdir()}/x2-test-isolate-${process.pid}-${Date.now()}`;
+        mkdirSync(scratch, { recursive: true });
+        const base = workerArguments(argv);
+        if (options.randomize) base.push(`--seed=${seed}`);
+        try {
+            for (const path of files) {
+                const out = `${scratch}/result.json`;
+                const args = ["test", ...base];
+                if (options.bail !== 0) args.push(`--bail=${options.bail - summary.fail}`);
+                if (reporter.dots) args.push("--dots");
+                if (options.onlyFailures) args.push("--only-failures");
+                args.push(path);
+                rmSync(out, { force: true });
+                beforePrint();
+                spawnSync(process.execPath, args, {
+                    stdio: "inherit",
+                    env: { ...process.env, [WORKER_VARIABLE]: JSON.stringify({ out, junit: junit !== undefined }) },
+                });
+                let result: WorkerResult;
+                try {
+                    result = JSON.parse(readFileSync(out, "utf8"));
+                } catch {
+                    // The worker died before reporting: its file counts as failed to load.
+                    summary.files++;
+                    summary.fail++;
+                    if (reporter.bail !== 0 && summary.fail >= reporter.bail) reporter.onBail?.();
+                    continue;
+                }
+                for (const key of Object.keys(summary) as (keyof typeof summary)[]) summary[key] += result.summary[key];
+                snapshots.total += result.snapshots.total;
+                snapshots.passed += result.snapshots.passed;
+                snapshots.failed += result.snapshots.failed;
+                snapshots.added += result.snapshots.added;
+                snapshotsWritten &&= result.snapshotsWritten;
+                reporter.skips += result.skips;
+                reporter.todos += result.todos;
+                reporter.failures += result.failures;
+                for (const record of result.junit) junit?.record(record);
+                if (result.bailed) reporter.onBail?.();
+            }
+        } finally {
+            rmSync(scratch, { recursive: true, force: true });
+        }
+    }
+
     const concurrentGlobs = options.concurrentTestGlob?.map(globToRegExp);
     const repeats = Math.max(1, options.rerunEach);
-    for (let i = 0; i < files.length; i++) {
+    for (let i = 0; i < (options.isolate && worker === undefined ? 0 : files.length); i++) {
         const path = files[i];
         const rel = relative(cwd, path);
         const concurrent = concurrentGlobs?.some(glob => glob.test(rel) || glob.test(path)) ?? false;
@@ -876,8 +988,16 @@ export async function main(argv: readonly string[]): Promise<never> {
         runner.timeoutOverride = -1;
     }
 
+    if (worker !== undefined) finishWorker(false);
     summary.expectations += state.expectCalls;
-    const snapshotsWritten = flushSnapshots();
+    snapshotsWritten &&= flushSnapshots();
+    {
+        const own = snapshotCounts();
+        snapshots.total += own.total;
+        snapshots.passed += own.passed;
+        snapshots.failed += own.failed;
+        snapshots.added += own.added;
+    }
     if (summary.pass > 20 && !state.agent && !reporter.dots && !reporter.onlyFailures) {
         if (summary.skip > 0) {
             writeErr(prettyFmt(`\n<r><d>${summary.skip} tests skipped:<r>\n`, state.colors));
@@ -974,7 +1094,6 @@ export async function main(argv: readonly string[]): Promise<never> {
                 );
             }
             let printExpectCalls = summary.expectations > 0;
-            const snapshots = snapshotCounts();
             if (snapshots.total > 0) {
                 if (printExpectCalls && snapshots.added === 0 && snapshots.failed === 0) {
                     printExpectCalls = false;
@@ -1018,6 +1137,5 @@ export async function main(argv: readonly string[]): Promise<never> {
         summary.pass + summary.skip + summary.todo + summary.fail + summary.expectations === 0;
     const failOnNoTests = !options.passWithNoTests && (failedToFindTests || labelFilteredAll);
     const code = failOnNoTests || summary.fail > 0 || !snapshotsWritten || summary.unhandledErrors > 0 ? 1 : 0;
-    beforePrint();
     exitNow(code);
 }

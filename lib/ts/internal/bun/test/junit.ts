@@ -49,8 +49,43 @@ function trimmedPrecision(value: number): string {
     return value.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
 }
 
+/** A finished test as the JUnit report needs it: plain data, which an `--isolate` worker sends
+ * to the runner. */
+export interface JunitCase {
+    /** Relative to the run's directory when inside it. */
+    readonly file: string;
+    readonly scopes: readonly { readonly name: string; readonly line: number }[];
+    readonly name: string;
+    readonly line: number;
+    readonly status: Result;
+    readonly assertions: number;
+    readonly elapsedNs: number;
+    readonly failure: JunitFailure | undefined;
+}
+
+/** `TestFailure`: the first error's name and message, and every error's text. */
+interface JunitFailure {
+    readonly name: string;
+    readonly message: string;
+    readonly body: string;
+}
+
+/** The JUnit record of a finished test. */
+export function junitCase(report: TestCaseReport, cwd: string): JunitCase {
+    return {
+        file: report.file.startsWith(cwd) ? relative(cwd, report.file) : report.file,
+        scopes: report.scopes,
+        name: report.name,
+        line: report.line,
+        status: report.status,
+        assertions: report.assertions,
+        elapsedNs: report.elapsedNs,
+        failure: failureOf(report.failure, cwd),
+    };
+}
+
 /** `TestFailure::record` over the values a test threw. */
-function failureOf(thrown: readonly Dynamic[], cwd: string): { name: string; message: string; body: string } | undefined {
+function failureOf(thrown: readonly Dynamic[], cwd: string): JunitFailure | undefined {
     if (thrown.length === 0) return undefined;
     let name = "";
     let message = "";
@@ -94,8 +129,6 @@ class JunitReporter {
     readonly stack: Suite[] = [];
     currentFile = "";
     properties: string | undefined;
-
-    constructor(readonly cwd: string) {}
 
     private indent(depth: number): string {
         return " ".repeat(Math.min(80, (depth + 1) * 2));
@@ -174,8 +207,8 @@ class JunitReporter {
         this.currentFile = "";
     }
 
-    record(t: TestCaseReport): void {
-        const file = t.file.startsWith(this.cwd) ? relative(this.cwd, t.file) : t.file;
+    record(t: JunitCase): void {
+        const file = t.file;
         if (this.currentFile !== file) {
             this.endFile();
             this.beginSuite(file, 0, true);
@@ -197,7 +230,7 @@ class JunitReporter {
         if (suite !== undefined) suite.metrics[key]++;
     }
 
-    private writeCase(t: TestCaseReport, file: string, className: string): void {
+    private writeCase(t: JunitCase, file: string, className: string): void {
         const elapsedMs = t.elapsedNs / 1e6;
         const suite = this.stack.at(-1);
         if (suite !== undefined) {
@@ -218,7 +251,7 @@ class JunitReporter {
                 break;
             case "fail": {
                 this.bump("failures");
-                const failure = failureOf(t.failure, this.cwd);
+                const failure = t.failure;
                 let element = `  <failure type="${escapeXml(failure?.name || "Error")}"`;
                 if (failure !== undefined && failure.message !== "") element += ` message="${escapeXml(failure.message)}"`;
                 element += failure !== undefined && failure.body !== "" ? `>${escapeXml(failure.body)}</failure>` : " />";
@@ -273,8 +306,8 @@ class JunitReporter {
     }
 }
 
-/** A JUnit reporter writing to `path` (relative to `cwd`) at the end of the run. */
-export function writeJunit(path: string, cwd: string): { record: (report: TestCaseReport) => void; write: () => void } {
-    const reporter = new JunitReporter(cwd);
+/** A JUnit reporter writing to `path` at the end of the run. */
+export function writeJunit(path: string): { record: (report: JunitCase) => void; write: () => void } {
+    const reporter = new JunitReporter();
     return { record: report => reporter.record(report), write: () => reporter.write(path) };
 }

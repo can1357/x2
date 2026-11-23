@@ -2488,9 +2488,10 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
 
     /** Bun's `print_errorlike_object` for any thrown value: an error with its own properties and
      * nested errors, any other value after its message line. */
-    thrown(value: Dynamic, hiddenRoot: string | undefined): string {
+    thrown(value: Dynamic, options: { readonly hiddenRoot?: string; readonly githubWorkspace?: string }): string {
         return formatError(value, this.colors, {
-            hiddenRoot,
+            hiddenRoot: options.hiddenRoot,
+            githubWorkspace: options.githubWorkspace,
             inspectProperty: (property: unknown) => this.errorProperty(property),
             dumpValue: (other: unknown) => inspect(other, { colors: this.colors }),
         });
@@ -3330,8 +3331,12 @@ function isValidUtf8(bytes: Uint8Array): boolean {
  * uncaught errors, a file that fails to load): [`formatError`] with the error's own properties,
  * or the value itself for a non-error.
  */
-export function formatThrown(value: unknown, colors: boolean, hiddenRoot?: string): string {
-    return new ConsoleFormatter(colors).thrown(value, hiddenRoot);
+export function formatThrown(
+    value: unknown,
+    colors: boolean,
+    options: { readonly hiddenRoot?: string; readonly githubWorkspace?: string } = {},
+): string {
+    return new ConsoleFormatter(colors).thrown(value, options);
 }
 
 export function inspect(value: unknown, options: InspectOptions = {}): string {

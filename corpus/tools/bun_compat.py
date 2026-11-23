@@ -24,6 +24,7 @@ an xfail entry passes; else 0.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -77,13 +78,26 @@ def x2_paths(x2: Path, namespace: str, timeout: float) -> tuple[set[str], str | 
     return set(), f"bun_enum.mjs exit status {done.returncode}: {' '.join(tail)}"
 
 
-def child_env() -> dict[str, str]:
-    """The environment of a test run: the caller's, with the agent and CI switches that change
-    Bun's reporter and `.only` handling removed, so results do not depend on who runs them."""
+def child_env(tmp: str | None = None) -> dict[str, str]:
+    """The environment of a test run, as Bun's CI gives one (scripts/runner.node.ts
+    `spawnBun`/`spawnBunTest`): forced colors, GitHub Actions annotations, `CI`, Bun's testing
+    feature flag and a temporary directory of its own; the switches that would change Bun's
+    reporter for an AI agent removed."""
     env = oracle.child_env()
-    for name in ("AGENT", "CLAUDECODE", "REPL_ID", "CI", "GITHUB_ACTIONS", "BUILDKITE", "FORCE_COLOR"):
+    for name in ("AGENT", "CLAUDECODE", "REPL_ID", "NO_COLOR", "BUILDKITE"):
         env.pop(name, None)
-    env["NO_COLOR"] = "1"
+    env.update(
+        FORCE_COLOR="1",
+        GITHUB_ACTIONS="true",
+        CI="true",
+        BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING="1",
+        BUN_DEBUG_QUIET_LOGS="1",
+        BUN_GARBAGE_COLLECTOR_LEVEL="1",
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH="0",
+        BUN_DISABLE_SLOW_FILESYSTEM_WARNING="1",
+    )
+    if tmp is not None:
+        env.update(TMPDIR=tmp, BUN_TMPDIR=tmp, TEST_TMPDIR=tmp)
     return env
 
 
@@ -91,21 +105,22 @@ def run_file(x2: Path, path: str, timeout: float, log: Path) -> tuple[bool, str]
     """Runs one test file; ``(passed, one-line summary)``."""
     command = [str(x2), "test", f"--timeout={PER_TEST_TIMEOUT_MS}", str(bun_suite.CACHE / path)]
     start = time.perf_counter()
-    try:
-        done = subprocess.run(command, cwd=bun_suite.CACHE, env=child_env(), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, check=False)
-        output = done.stdout
-        status = done.returncode
-    except subprocess.TimeoutExpired as expired:
-        output = expired.stdout or b""
-        status = None
+    with tempfile.TemporaryDirectory(prefix="buntmp-") as tmp:
+        try:
+            done = subprocess.run(command, cwd=bun_suite.CACHE, env=child_env(tmp), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, check=False)
+            output = done.stdout
+            status = done.returncode
+        except subprocess.TimeoutExpired as expired:
+            output = expired.stdout or b""
+            status = None
     seconds = time.perf_counter() - start
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_bytes(output)
     if status is None:
         return False, f"timed out after {timeout:g} s"
-    text = output.decode("utf-8", "replace").splitlines()
-    counts = " ".join(line.strip() for line in text if line.strip().endswith((" pass", " fail", " skip", " todo", " error", " errors")))
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output.decode("utf-8", "replace")).splitlines()
+    counts = " ".join(line.strip() for line in text if re.fullmatch(r" ?\d+ (pass|fail|skip|todo|errors?)", line))
     return status == 0, f"exit {status}, {seconds:.1f} s{', ' + counts if counts else ''}"
 
 

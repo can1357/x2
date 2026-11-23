@@ -237,6 +237,8 @@ export const runner = {
     concurrent: false,
     /** `--max-concurrency`. */
     maxConcurrency: 20,
+    /** `--randomize`'s seed; tests within each file are shuffled when set. */
+    randomizeSeed: undefined as number | undefined,
     /** Whether CI is detected (`.only` is refused). */
     ci: false,
     /** Whether registrations record their caller's line (the JUnit reporter's `line`). */

@@ -36,6 +36,9 @@ export interface RunnerState {
     expectCalls: number;
     /** Whether the process runs under `x2 test` (tests are registered and run by the runner). */
     active: boolean;
+    /** Under GitHub Actions (`GITHUB_ACTIONS`, not an agent): the workspace directory that
+     * `::error` annotations name files relative to; `undefined` otherwise. */
+    githubWorkspace: string | undefined;
 }
 
 export const state: RunnerState = {
@@ -47,4 +50,5 @@ export const state: RunnerState = {
     test: undefined,
     expectCalls: 0,
     active: false,
+    githubWorkspace: undefined,
 };

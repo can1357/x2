@@ -153,12 +153,16 @@ CODE` behave as Bun's, and `x2 FILE.js` runs a file (crates/cli/src/main.rs). `b
 `lib/ts/bun/test.ts` over `lib/ts/internal/bun/test/*` (the runner is `cli.ts`, `collect.ts`
 and `run.ts`); the error printer is `lib/ts/internal/bun/print-error.ts`. Test files see
 `describe`, `test`, `expect` and Bun's other injected names as non-enumerable globals, where
-Bun's transpiler binds only the names a test file uses. `x2 test` does not provide
-`--coverage`, `--changed`, `--isolate`, `--parallel` or `--timings` (they need a coverage
-profiler, git and worker processes) and refuses them. `bun_suite.py` takes Bun's test-file
-rule literally, which finds 80 files in `test/js/bun/test`. An xfail file is named after its
-namespace with `:` written as `-` (`corpus/bun/bun-test.xfail`); each entry ends with
-`# <reason>: <detail>`, `<reason>` being `jsc-internals`, `windows` or `bun-cli`.
+Bun's transpiler binds only the names a test file uses. `--isolate` runs each file in a worker
+`x2 test` process and sums their results; `--randomize` reproduces Bun's order for a seed
+(`internal/bun/test/random.ts`); under `GITHUB_ACTIONS` the reporter writes Bun's `::group::`
+and `::error` workflow commands. `x2 test` does not provide `--coverage`, `--changed`,
+`--parallel` or `--timings` (they need a coverage profiler, git and a worker pool) and refuses
+them. `cargo x bun-compat` runs each file with the environment Bun's CI gives it (forced
+colors, `GITHUB_ACTIONS`, `CI`, a temporary directory of its own). `bun_suite.py` takes Bun's
+test-file rule literally, which finds 80 files in `test/js/bun/test`. An xfail file is named
+after its namespace with `:` written as `-` (`corpus/bun/bun-test.xfail`); each entry ends
+with `# <reason>: <detail>`, `<reason>` being `jsc-internals`, `windows` or `bun-cli`.
 5. **omp's dependency closure.** Extend `target/bun-api/pi-usage.ts` to the npm packages omp
    loads at runtime (OpenTelemetry, zod, …). New namespaces found there join their phase.
 
@@ -276,6 +280,13 @@ The web streams globals (`ReadableStream`, `WritableStream`, `TransformStream`, 
 writer and controller classes, the queuing strategies, `CompressionStream`,
 `TextEncoderStream`) are finished class-complete here. They share their implementation with
 `node:stream/web`.
+
+Done ahead of P4 with the Fetch body classes they need (ADR 0185): the streams, `TextEncoderStream`/
+`TextDecoderStream`, `CompressionStream`/`DecompressionStream` (gzip, deflate, deflate-raw, brotli,
+zstd), `Blob`, `File`, `Headers`, `FormData` and `Response` live in `lib/ts/internal`
+(`webstreams/`, `blob.ts`, `fetch/`), re-exported by `internal:web`. `crates/cli/tests/web_streams.rs`
+compares them with recorded Bun output on all three tiers. `Request`/`fetch` reuse
+`internal:fetch/body` unchanged; `Bun.file` adds a file-backed `BlobStore`.
 
 ## P5 — The `bun` namespace (the `Bun` global and `import … from "bun"`)
 
