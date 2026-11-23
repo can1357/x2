@@ -17,6 +17,9 @@
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
 //! - Truth tests follow `JavaScript`: objects are always true, `NaN` and `-0` false, a str by
 //!   its length, `undefined` and `null` false.
+//! - `BigInt` arithmetic, bitwise and shift operators, `-`, `~`, `++`, `--`, comparisons and
+//!   truth tests ([`bigint`]): word-sized values unboxed to guarded `i64` operations whose
+//!   results are sinkable `NEWBIGINT`s; larger ones through the `js_bigint_*` helpers.
 //! - Plain dict properties guard their own keys and each link of the prototype chain.
 //!   Methods also guard the callee and stage `this` according to the VM. Lists use checked
 //!   native indices and have a growth path; strings index and count UTF-16 units. Typed arrays
@@ -52,6 +55,7 @@ use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, ac
 use crate::record::{generic, join};
 
 pub(super) mod control;
+mod bigint;
 mod typed;
 
 /// An operand: a constant (`K` operand) or a register.
@@ -131,15 +135,20 @@ enum JsType {
     Null,
     /// A bool.
     Boolean,
+    /// A `BigInt` (a native `obj` of the registered `BigInt` type).
+    BigInt,
     /// An exact dict, list, tuple or function, or another object. The JS primitives that
     /// are native `obj`s ([`PRIMITIVE_OBJS`]) are not objects.
     Object,
 }
 
 impl JsType {
-    /// The type of `value`; `None` for values left to the runtime (big ints, BigInts,
+    /// The type of `value`; `None` for values left to the runtime (Python big ints,
     /// Symbols, other specials, str subclasses).
     fn of(rec: &Recorder, value: Value) -> Option<Self> {
+        if bigint::classify(rec, value).is_some() {
+            return Some(Self::BigInt);
+        }
         Some(match value.kind() {
             Kind::Int | Kind::Float => Self::Number,
             Kind::Str if Gc::<Str>::exact(value).is_some() => Self::String,
@@ -391,6 +400,9 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         (x, y)
     };
     let (vx, vy) = (x.value(rec), y.value(rec));
+    if bigint::binary(rec, op, x, y, insn.a)? {
+        return Ok(());
+    }
     match op {
         JS_OP_ADD if exact_str(vx) && exact_str(vy) => {
             let left = x.load(rec)?;
@@ -687,6 +699,13 @@ fn guard_type(rec: &mut Recorder, operand: Operand, t: JsType) -> RecResult<Opti
         JsType::String => rec.ty(r) == IrType::STR,
         JsType::Boolean => matches!(rec.ty(r), IrType::TRUE | IrType::FALSE),
         JsType::Null => rec.ty(r) == IrType::NONE,
+        JsType::BigInt if rec.ty(r) == IrType::OBJ => {
+            if !r.is_const() {
+                bigint::guard_class(rec, r)?;
+            }
+            true
+        }
+        JsType::BigInt => false,
         JsType::Object if rec.ty(r) == IrType::OBJ => {
             guard_not_primitive(rec, r, &PRIMITIVE_OBJS)?
         }
@@ -713,6 +732,9 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
             y: ry,
             mode: Mode::Numeric { flt },
         }));
+    }
+    if let Some(scratch) = bigint::compare(rec, op, x, y)? {
+        return Ok(Some(scratch));
     }
     if !matches!(op, JS_OP_SEQ | JS_OP_SNE | JS_OP_AEQ | JS_OP_ANE) {
         return Ok(None);
@@ -755,7 +777,7 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
             y: rec.boxed(ry)?,
             mode: Mode::Identity,
         },
-        JsType::Number | JsType::Undefined | JsType::Null => return Ok(None),
+        JsType::Number | JsType::Undefined | JsType::Null | JsType::BigInt => return Ok(None),
     }))
 }
 
@@ -868,6 +890,7 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         {
             return Ok(Some(known(true)));
         }
+        IrType::OBJ => return bigint::truth(rec, slot),
         IrType::INT => (r, rec.kint(0)?),
         IrType::FLT => {
             return Ok(Some(Scratch {
@@ -956,6 +979,9 @@ fn unary(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // `typeof` and `ToString` retain their previous generic handling of Python wide ints.
     if source.wide(rec) && matches!(op, JS_UNARY_TYPEOF | JS_UNARY_TOSTRING) {
         return generic::callg(rec, insn);
+    }
+    if bigint::unary(rec, op, source, insn.a)? {
+        return Ok(());
     }
     let r = match op {
         JS_UNARY_POS | JS_UNARY_TONUMERIC | JS_UNARY_NEG | JS_UNARY_BITNOT | JS_UNARY_INC
@@ -1147,7 +1173,10 @@ fn guard_dict_presence(
     if key.constant.is_some() && access::guard_dict_keys(rec, receiver, map)? {
         return Ok(());
     }
-    access::guard_plain_js_dict(rec, receiver)?;
+    // A constant prototype with metadata was pinned by `guard_descriptor_table`.
+    if dict::metadata(map).is_none() {
+        access::guard_plain_js_dict(rec, receiver)?;
+    }
     let key = key.load(rec)?;
     let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
     let missing = rec.kval(Value::MISSING)?;
@@ -1200,21 +1229,33 @@ fn chain_property(
         if slot.is_some() && object.is_obj() && map.ty().version.get() == 0 {
             return Ok(None);
         }
-        if dict::metadata(map).is_some() {
+        if let Some(table) = dict::metadata(map) {
             if key.constant.is_none() {
-                return Ok(None);
-            }
-            let shadowed = (!read && found.is_some()).then_some(name);
-            let Some(table) = js_runtime::plain_descriptor_table(rt, map, shadowed) else {
-                return Ok(None);
-            };
-            let receiver = rec.kobj(object)?;
-            if !access::guard_descriptor_table(rec, receiver, map, table)? {
-                return Ok(None);
-            }
-            if read && let Some(observed) = found {
-                let value = access::dict_versioned_get(rec, receiver, map, name)?;
-                return Ok(value.map(|value| Some((observed, value))));
+                // A dynamic key needs every property of the table's dict to be writable data
+                // (a builtin prototype's non-enumerable methods): then no key's attributes
+                // matter, and the guarded keys versions pin that.
+                if !js_runtime::plain_writable(rt, map)
+                    || js_runtime::plain_descriptor_table(rt, map, None).is_none()
+                {
+                    return Ok(None);
+                }
+                let receiver = rec.kobj(object)?;
+                if !access::guard_descriptor_table(rec, receiver, map, table)? {
+                    return Ok(None);
+                }
+            } else {
+                let shadowed = (!read && found.is_some()).then_some(name);
+                let Some(table) = js_runtime::plain_descriptor_table(rt, map, shadowed) else {
+                    return Ok(None);
+                };
+                let receiver = rec.kobj(object)?;
+                if !access::guard_descriptor_table(rec, receiver, map, table)? {
+                    return Ok(None);
+                }
+                if read && let Some(observed) = found {
+                    let value = access::dict_versioned_get(rec, receiver, map, name)?;
+                    return Ok(value.map(|value| Some((observed, value))));
+                }
             }
         }
         if read && let Some(observed) = found {

@@ -92,6 +92,7 @@ pub use ops_helpers::{
     js_unary_slow,
 };
 
+pub use bigint::js_bigint_compare;
 pub use class_prototype::class_method_wrapper;
 pub use class_prototype::uses_class_prototype_protocol;
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};

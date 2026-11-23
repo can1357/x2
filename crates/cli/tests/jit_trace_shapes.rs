@@ -269,4 +269,28 @@ fn python_starred_unpacking_traces() {
     same_everywhere(program, "2039997\n");
     let listing = ir_listing(program);
     assert!(!listing.contains("CALLG"), "a generic step:\n{listing}");
+/// Word arithmetic inside a callee, exits across the word boundary, and wide comparisons.
+#[test]
+fn javascript_bigint_words_stay_in_traces() {
+    let program = data!("jit_shape_bigint_words.js");
+    same_everywhere(program, "63 599 true false\n9223372036854776157 349 1\n300 true -721\n");
+    let (listing, log) = run(
+        &["--jit=on", "--baseline=off", "--jit-dump=ir,trace"],
+        program,
+    );
+    for operation in [" MULOV ", " NEWBIGINT ", "js_bigint_binary", "js_bigint_compare"] {
+        assert!(listing.contains(operation), "missing {operation}:\n{listing}\n{log}");
+    }
+    for refusal in ["generic instruction in an inlined frame", "mostly fallback"] {
+        assert!(!log.contains(refusal), "{log}");
+    }
+}
+
+/// Integer powers and true division on non-immediate ints use the exact numeric kernels.
+#[test]
+fn python_wide_integer_division_and_power_stay_in_traces() {
+    let program = data!("jit_shape_wide_arith.py");
+    same_everywhere(program, "(893.75, 1950)\n");
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
+    assert!(listing.contains("call:num_arith") && !listing.contains(" CALLG "), "{listing}");
 }

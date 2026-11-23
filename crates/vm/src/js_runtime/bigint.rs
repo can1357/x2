@@ -256,6 +256,37 @@ fn eq(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
     ))
 }
 
+/// Exact JavaScript comparisons between BigInts, or a BigInt and a Number or boolean.
+/// Returns `None` for operands that need coercion or when neither operand is a BigInt.
+pub fn js_bigint_compare(op: u32, a: Value, b: Value) -> Option<bool> {
+    let (x, y) = (integer(a), integer(b));
+    let primitive_number = |v: Value| v.is_int_or_bool() || v.is_float();
+    match (x, y) {
+        (Some(_), Some(_)) => {}
+        (Some(_), None) if primitive_number(b) => {
+            if matches!(op, JS_OP_SEQ | JS_OP_SNE) {
+                return Some(op == JS_OP_SNE);
+            }
+        }
+        (None, Some(_)) if primitive_number(a) => {
+            if matches!(op, JS_OP_SEQ | JS_OP_SNE) {
+                return Some(op == JS_OP_SNE);
+            }
+        }
+        _ => return None,
+    }
+    let cmp = match op {
+        JS_OP_SEQ | JS_OP_AEQ => RichOp::Eq,
+        JS_OP_SNE | JS_OP_ANE => RichOp::Ne,
+        JS_OP_LT => RichOp::Lt,
+        JS_OP_LE => RichOp::Le,
+        JS_OP_GT => RichOp::Gt,
+        JS_OP_GE => RichOp::Ge,
+        _ => return None,
+    };
+    Some(numeric::compare(x.unwrap_or(a), y.unwrap_or(b), cmp))
+}
+
 pub(super) fn is_zero(n: Value) -> bool {
     n.is_int() && n.as_int() == 0
 }

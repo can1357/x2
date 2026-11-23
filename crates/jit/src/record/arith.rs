@@ -12,8 +12,8 @@
 //! - `float` or mixed: `CONV int→flt`, then `ADD SUB MUL`, `/` as `NE b, 0.0` + `DIV`, `//` and
 //!   `%` as the guard plus the `FLT_FLOORDIV`/`FLT_MOD` helpers, `**` through `FLT_POW` and an
 //!   unbox of its result (a complex result exits).
-//! - Constant operands give a constant result. `@`, `int ** int` and anything else go through
-//!   `CALLG`.
+//! - Constant operands give a constant result. Integer `**` and true division of wide
+//!   integers use the exact numeric helper; `@` uses generic dispatch.
 //! - `list + list` of exact lists: the `list_concat` helper.
 //! - `str + str` of exact strs: both guarded `str`, then the `str_concat` helper; `str % args`
 //!   that needs no Python ([`helpers::percent_leaf`]): a constant `str_plan` or `str_mod`.
@@ -693,7 +693,12 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let big = |v: Value| !v.is_int() && rt.is_exact(v, BuiltinType::Int);
             let integral = |v: Value| v.is_int() || v.is_bool() || big(v);
             let boxed_big = (big(vx) && !wide_x) || (big(vy) && !wide_y);
-            if integral(vx) && integral(vy) && boxed_big && binary != BinOp::TrueDiv {
+            if integral(vx)
+                && integral(vy)
+                && binary != BinOp::MatMul
+                && (boxed_big || binary == BinOp::Pow
+                    || (binary == BinOp::TrueDiv && (wide_x || wide_y)))
+            {
                 // An exact int beyond the immediate range: the boxed operands, read untyped
                 // (the helper checks their kinds), go to the big-int lowering once the result
                 // is known.
@@ -963,10 +968,12 @@ fn binary(
 
 /// A binary operator on ints whose operands or result `result` are beyond the immediate
 /// range: the boxed operands `x` and `y` (`val`) through the big-int lowering
-/// (`access::int_binary`, which emits its guards), its `val` result to A; a result that is no
-/// exact int (true division, a float operand) through `CALLG`.
+/// (`access::int_binary`, which emits its guards), its `val` result to A. Exact integer
+/// true division and powers with a negative exponent can also produce floats.
 fn big_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value) -> RecResult<()> {
-    if !access::runtime(rec).is_exact(result, BuiltinType::Int) {
+    if !access::runtime(rec).is_exact(result, BuiltinType::Int)
+        && !(result.is_float() && matches!(binop(insn.op), Some(BinOp::TrueDiv | BinOp::Pow)))
+    {
         return rec.generic_after(insn);
     }
     let value = access::int_binary(rec, insn, x, y)?;

@@ -56,7 +56,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = JS_BIGINT_BINARY.0 as usize + 1;
+const CORE_COUNT: usize = JS_BIGINT_COMPARE.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -577,8 +577,8 @@ pub const JS_POW: CallId = CallId(119);
 /// `JavaScript` `ToString` of a primitive (`vm::js_runtime::js_to_string`).
 ///
 /// Returns an exact `str`, or `Value::ERR` with the exception pending. Allocates and may
-/// raise; the recorder calls it only for numbers, bools, `null` and `undefined`, whose
-/// conversion runs no user code.
+/// raise; the recorder calls it only for numbers, `BigInt`s, bools, `null` and `undefined`,
+/// whose conversion runs no user code.
 pub const JS_TO_STRING: CallId = CallId(120);
 /// Allocate an exact Python bound method, or return `MISSING` to retry `LOAD_ATTR`.
 pub const NEW_METHOD: CallId = CallId(121);
@@ -603,6 +603,14 @@ pub const STR_PLAN_WRITE: CallId = CallId(128);
 pub const EXC_PENDING: CallId = CallId(129);
 /// Exact JS BigInt arithmetic or bitwise operation on two guarded BigInts.
 pub const JS_BIGINT_BINARY: CallId = CallId(130);
+/// Unsunk `NEWBIGINT`: a heap integer of type `class` (an address) holding 0 inline, whose
+/// payload the trace stores next; `MISSING` (exception cleared) on failure.
+pub const ALLOC_BIGINT: CallId = CallId(131);
+/// `op a` (`op` a `JS_UNARY_*` selector: `-`, `~`, `++`, `--`) of a guarded JS BigInt: the
+/// result, or `ERR` with the exception pending.
+pub const JS_BIGINT_UNARY: CallId = CallId(132);
+/// `a op b` (`op` is a JS comparison selector) of a BigInt and another BigInt, Number or boolean. Pure.
+pub const JS_BIGINT_COMPARE: CallId = CallId(133);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -710,8 +718,8 @@ extern "C" fn js_pow(a: f64, b: f64) -> f64 {
 /// [`JS_TO_STRING`].
 ///
 /// # Safety
-/// `th` is the running thread with the trace's state published; `v` is a number, a bool,
-/// `None` or `undefined` (the trace guards its type), so no user code runs.
+/// `th` is the running thread with the trace's state published; `v` is a number, a `BigInt`,
+/// a bool, `None` or `undefined` (the trace guards its type), so no user code runs.
 unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
@@ -727,6 +735,24 @@ unsafe extern "C" fn js_bigint_binary(th: *mut Thread, a: Value, b: Value, op: u
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     to_abi(vm::js_runtime::js_bigint_binary(rt, op, a, b))
+}
+
+/// [`JS_BIGINT_UNARY`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `a` is a live JS BigInt and
+/// `op` a `JS_UNARY_*` selector the BigInt lowering emits (no user code runs).
+unsafe extern "C" fn js_bigint_unary(th: *mut Thread, a: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    to_abi(vm::js_runtime::js_unary_slow(vm, op, a))
+}
+
+/// [`JS_BIGINT_COMPARE`].
+extern "C" fn js_bigint_compare(a: Value, b: Value, op: u32) -> u64 {
+    vm::js_runtime::js_bigint_compare(op, a, b)
+        .map_or(Value::UNBOUND, Value::from_bool)
+        .to_bits()
 }
 
 /// The common Python and VM helpers in ABI order.
@@ -1660,6 +1686,27 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             &[TH, VL, VL, ArgKind::I32],
             IrType::VAL,
             ALLOC_RAISE,
+        ),
+        entry(
+            "alloc_bigint",
+            alloc_bigint as *const () as usize,
+            &[TH, ArgKind::Ptr],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "js_bigint_unary",
+            js_bigint_unary as *const () as usize,
+            &[TH, VL, ArgKind::I32],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "js_bigint_compare",
+            js_bigint_compare as *const () as usize,
+            &[VL, VL, ArgKind::I32],
+            IrType::VAL,
+            Effects::PURE,
         ),
     ]
 }
@@ -3592,6 +3639,22 @@ fn allocated(rt: &mut Rt, result: PyResult<Value>) -> u64 {
     }
 }
 
+/// [`ALLOC_BIGINT`].
+///
+/// # Safety
+/// As [`alloc_tuple`]; `class` is the address of a live integer-layout type.
+unsafe extern "C" fn alloc_bigint(th: *mut Thread, class: *mut GcHeader) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(class) = NonNull::new(class) else {
+        return Value::MISSING.to_bits();
+    };
+    // SAFETY: caller contract: the address of a live type object.
+    let class = unsafe { Gc::<Type>::from_header(class) };
+    let result = objects::int::Output::Js(class).word(rt, 0);
+    allocated(rt, result)
+}
+
 /// [`NEW_METHOD`].
 ///
 /// # Safety
@@ -4415,6 +4478,9 @@ mod tests {
             (STR_PLAN_WRITE, "str_plan_write"),
             (EXC_PENDING, "exc_pending"),
             (JS_BIGINT_BINARY, "js_bigint_binary"),
+            (ALLOC_BIGINT, "alloc_bigint"),
+            (JS_BIGINT_UNARY, "js_bigint_unary"),
+            (JS_BIGINT_COMPARE, "js_bigint_compare"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {
