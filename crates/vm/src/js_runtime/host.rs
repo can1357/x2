@@ -629,7 +629,7 @@ pub(crate) fn is_idle(vm: &VmThread) -> bool {
         if super::fs_native::has_pending(&hv) {
             return false;
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "emscripten")))]
         if super::ffi::threadsafe_queued() {
             return false;
         }
@@ -1722,7 +1722,7 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
         run_io(vm, hv)?;
         run_immediates(vm, hv)?;
         aggressive_collection(vm, hv)?;
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "emscripten")))]
         super::ffi::run_threadsafe(vm, uncaught_pending)?;
         if exit_requested(vm) {
             return Ok(());
@@ -1835,7 +1835,7 @@ fn has_any_work(vm: &VmThread, hv: Value) -> bool {
     if super::fs_native::has_pending(&hv) {
         return true;
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     if super::ffi::threadsafe_queued() {
         return true;
     }
@@ -1954,7 +1954,7 @@ fn native_turns(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
 /// created; the Python-hosted main thread calls it at finalization): finishes promise chains
 /// and reports unhandled rejections; never waits for timers.
 pub fn on_thread_exit(vm: &mut VmThread) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     super::ffi::release_thread();
     if existing(vm).is_none() {
         return;

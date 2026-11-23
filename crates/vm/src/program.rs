@@ -1826,7 +1826,7 @@ fn run_target(vm: &mut VmThread, target: &Target, inspect: bool) -> u8 {
                 {
                     // The virtual filesystem can outlive a browser run. The module name
                     // is synthetic, so never consult a file's cache for the editor text.
-                    let unit = import::compile_ts_source(vm, source, filename)?;
+                    let unit = import::compile_js_snippet(vm, source, filename)?;
                     crate::code::load_owned(vm, unit)
                 }
                 #[cfg(not(target_os = "emscripten"))]

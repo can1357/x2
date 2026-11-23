@@ -30,6 +30,7 @@ fn main() {
         "-sEXPORT_ES6",
         "-sFORCE_FILESYSTEM",
         "-sUSE_ZLIB=1",
+        "-sDEFAULT_TO_CXX=1", // ICU needs Emscripten's libc++ and libc++abi.
         "-sEXPORTED_FUNCTIONS=[_x2_browser_run,_x2_browser_compile,_x2_browser_free_compile_text,_malloc,_free]",
         "-sEXPORTED_RUNTIME_METHODS=[ccall,HEAPU8,FS]",
     ] {

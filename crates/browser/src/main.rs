@@ -6,7 +6,7 @@ mod emscripten {
 
     use vm::{Driver, Interpreter, VmConfig, import, program, traceback};
 
-    // The extension selects the JavaScript dialect and ES module semantics.
+    // Synthetic filename for the JavaScript editor's diagnostics and bytecode listing.
     const JS_FILENAME: &str = "playground.mjs";
 
     enum Language {
@@ -106,7 +106,7 @@ mod emscripten {
         let vm = interpreter.main_context_mut();
         let result = match language {
             Language::Python => program::compile_command(vm, source),
-            Language::JavaScript => import::compile_ts_source(vm, source, JS_FILENAME),
+            Language::JavaScript => import::compile_js_snippet(vm, source, JS_FILENAME),
         };
         let output = match result {
             Ok(unit) => (0, compiler::disassemble(&unit)),

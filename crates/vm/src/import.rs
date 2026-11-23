@@ -3176,13 +3176,13 @@ fn compile_ts_input(
     };
     crate::source::compile_ts_module(vm, path, filename, variant, source, |vm, raw| {
         let source = ts_source_text(vm, raw, path)?;
-        compile_ts_source(vm, &source, filename)
+        compile_ts_text(vm, &source, filename)
     })
 }
 
 /// Compiles the `TypeScript`/`JavaScript` module `source`, read from `filename`, with the JSX
 /// options in effect; a rejected program raises `SyntaxError`.
-pub fn compile_ts_source(
+fn compile_ts_text(
     vm: &mut VmThread,
     source: &str,
     filename: &str,
@@ -3191,6 +3191,19 @@ pub fn compile_ts_source(
         .map_err(|error| ts_syntax_error(vm, &error, source, filename))
 }
 
+/// Compiles editor JavaScript as an ES module, regardless of Bun's file classification.
+///
+/// # Errors
+/// `SyntaxError` if the source is rejected.
+#[cfg(target_os = "emscripten")]
+pub fn compile_js_snippet(
+    vm: &mut VmThread,
+    source: &str,
+    filename: &str,
+) -> PyResult<compiler::CodeUnit> {
+    ts::compile(source, filename, ts::Mode::Module, ts::Dialect::JavaScript)
+        .map_err(|error| ts_syntax_error(vm, &error, source, filename))
+}
 
 /// Raises the `SyntaxError(message, (filename, lineno, offset, text))` of a rejected
 /// `TypeScript`/`JavaScript` `source` read from `filename`.
