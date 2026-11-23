@@ -159,6 +159,13 @@ pub fn is_generator_next(value: Value) -> bool {
     protos::is_generator_next(value)
 }
 
+/// Whether `def` is the JS async generator's `next` method (`AUX_ASYNC_NEXT` plans).
+pub(crate) fn is_async_generator_next(def: &MethodDef) -> bool {
+    asyncfn::is_next_def(def)
+}
+
+pub(crate) use asyncfn::method_next_call;
+
 /// `Array.prototype`: methods dispatched for exact lists.
 pub static JS_ARRAY_PROTO_KEY: StateKey = StateKey::new("js.Array.prototype");
 /// `String.prototype`: methods dispatched for exact strings.

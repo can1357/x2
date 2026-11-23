@@ -1361,7 +1361,7 @@ const YIELD_HORIZON: usize = 8;
 /// [`YIELD_HORIZON`] instructions (the header of a loop around an `await`, or the return
 /// point of a call just before one). Entering there costs two transitions for a few
 /// instructions, so such loop headers and re-entry points get no anchor and stay interpreted
-/// (ADR 0186).
+/// (ADR 0196).
 fn yields_at_once(code: Gc<Code>, offset: usize) -> bool {
     if !code.is_resumable() || code.has_flags(compiler::CodeFlags::GENERATOR) {
         return false;

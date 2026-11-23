@@ -21,8 +21,14 @@
 //! both the JS view (`next`/`return`/`throw`, promises of `{ value, done }`) and the Python
 //! view (`__anext__`/`asend`/`athrow`/`aclose`, promises Python can await) queue requests on
 //! it. Frames compiled from JS are therefore only ever resumed by this driver.
+//!
+//! Two resumptions avoid a nested interpreter activation (ADR 0196): a JS `next(v)` call on an
+//! idle async generator pushes the raw generator's frame in the caller's driver
+//! ([`next_in_driver`]), and a microtask that only resumes a frame runs in the persistent job
+//! driver, which goes on with the following such microtasks in the same activation
+//! ([`run_job_driver`]). Both finish exactly as [`step`], `resume` and `drain` do.
 
-use abi::Value;
+use abi::{Ctl, FRAME_HEADER_SLOTS, St, Value};
 use objects::dict::Dict;
 use objects::list::{self, List};
 use objects::typeobj::Type;
@@ -32,15 +38,17 @@ use objects::{
     call, container, descr, instance, mro, number, tuple, typeops,
 };
 
+use super::host::{Job, JobKind};
 use super::ops_helpers::{get_ordinary_prop, get_prop, js_truthy};
-use super::promise::{self, PromiseState};
+use super::promise::{self, PromiseState, ReactionKind};
 use super::{
     JS_THROWN_VALUE_TYPE, arg, call_this, host, host_asyncio, is_callable, is_js_instance, name,
-    registered, type_error, vm_of,
+    registered, state_rt, type_error, vm_of,
 };
 use crate::coro;
-use crate::generator::{self, AnyGen, GenKind, GenState, Sent};
-use crate::registry::TypeKey;
+use crate::generator::{self, AnyGen, GenKind, GenState, Sent, StepEnd};
+use crate::operand::Operands;
+use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
 use compiler::Intrinsic;
 
@@ -51,6 +59,11 @@ pub static JS_ASYNC_GENERATOR_TYPE: TypeKey = TypeKey::new("js.AsyncGenerator");
 pub static JS_RETURN_SIGNAL_TYPE: TypeKey = TypeKey::new("js.ReturnSignal");
 /// The `for await` adapter over a synchronous iterator.
 pub static JS_ASYNC_FROM_SYNC_TYPE: TypeKey = TypeKey::new("js.AsyncFromSyncIterator");
+
+/// The interned `"done"` and `"value"`, read by every `for await` step.
+static DONE_NAME: StateKey = StateKey::new("js.asyncfn.done");
+/// See [`DONE_NAME`].
+static VALUE_NAME: StateKey = StateKey::new("js.asyncfn.value");
 
 /// `JsAsyncGenerator` fields: the raw async generator.
 const AG: u32 = 0;
@@ -163,6 +176,10 @@ pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);
     }
+    let done = name(&mut vm.rt, "done")?;
+    vm.set_state(&DONE_NAME, done);
+    let value = name(&mut vm.rt, "value")?;
+    vm.set_state(&VALUE_NAME, value);
     Ok(())
 }
 
@@ -219,6 +236,17 @@ pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResu
             StepInput::Throw(exception) => throw_into_iterator(vm, driven, exception),
         },
     };
+    settle_step(vm, driver, result)
+}
+
+/// What a resumption of the frame (or await iterator) of the driver promise `driver` that
+/// ended with `result` (not in an `await` or `for await` step) does: a return resolves the
+/// promise, a raise rejects it, and another suspension subscribes the driver to what the frame
+/// suspended on ([`on_yield`]).
+///
+/// # Errors
+/// Only uncatchable exceptions and failures of the promise machinery itself.
+fn settle_step(vm: &mut VmThread, driver: Value, result: PyResult<Sent>) -> PyResult<()> {
     match result {
         Ok(Sent::Returned(value)) => {
             promise::clear_driven(&vm.rt, driver);
@@ -263,28 +291,41 @@ fn resume_frame(vm: &mut VmThread, object: AnyGen, mut input: StepInput, driver:
             StepInput::Send(value) => generator::send(vm, object, value),
             StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
         };
-        if let Ok(Sent::Yielded(value)) = result
-            && let Some(flag) = object.js_await_flag()
-        {
-            let awaited = abi::rooted(&mut vm.rt, 1, |rt, roots| {
-                roots.set(0, value);
-                let vm = vm_of(rt);
-                if flag == compiler::opflags::YIELD_JS_AWAIT_NEXT {
-                    request_next(vm, value, driver)
-                } else {
-                    promise::await_value(vm, value, driver).map(|()| None)
-                }
-            });
-            match awaited {
-                Ok(tail) => return Stop::Awaiting(tail),
-                Err(_) => {
-                    input = StepInput::Throw(vm.rt.take_exception());
-                    continue;
-                }
-            }
+        match after_resumption(vm, object, result, driver) {
+            Ok(stop) => return stop,
+            Err(exception) => input = StepInput::Throw(exception),
         }
-        return Stop::Outcome(result);
     }
+}
+
+/// What `driver` does once a resumption of `object` ended with `result`: in a JS `await`
+/// (`YIELD … JS_AWAIT`) it awaits the operand ([`promise::await_value`]), in a `for await`
+/// step (`YIELD … JS_AWAIT_NEXT`) it requests the next item ([`request_next`]); `Err` with
+/// the exception to throw in when that failed. Any other outcome is returned as is.
+fn after_resumption(
+    vm: &mut VmThread,
+    object: AnyGen,
+    result: PyResult<Sent>,
+    driver: Value,
+) -> Result<Stop, Value> {
+    if let Ok(Sent::Yielded(value)) = result
+        && let Some(flag) = object.js_await_flag()
+    {
+        let awaited = abi::rooted(&mut vm.rt, 1, |rt, roots| {
+            roots.set(0, value);
+            let vm = vm_of(rt);
+            if flag == compiler::opflags::YIELD_JS_AWAIT_NEXT {
+                request_next(vm, value, driver)
+            } else {
+                promise::await_value(vm, value, driver).map(|()| None)
+            }
+        });
+        return match awaited {
+            Ok(tail) => Ok(Stop::Awaiting(tail)),
+            Err(_) => Err(vm.rt.take_exception()),
+        };
+    }
+    Ok(Stop::Outcome(result))
 }
 
 /// The `next()` of a `for await` step of the frame `driver` drives, awaited by `driver`. A
@@ -664,7 +705,7 @@ pub(super) fn async_next(
 /// A result that is not an object (`TypeError`) and what reading `done` throws.
 pub(super) fn async_done(rt: &mut Rt, result: Value) -> PyResult<Value> {
     check_result(rt, result)?;
-    let key = name(rt, "done")?;
+    let key = interned(rt, &DONE_NAME, "done")?;
     // A plain object (every native `{ value, done }`) has no exotic `[[Get]]` to consult.
     let done = if Gc::<Dict>::downcast(result).is_some() {
         get_ordinary_prop(rt, result, key)?
@@ -672,6 +713,14 @@ pub(super) fn async_done(rt: &mut Rt, result: Value) -> PyResult<Value> {
         get_prop(rt, result, key)?
     };
     Ok(Value::from_bool(js_truthy(done)))
+}
+
+/// The interned name `install` keeps under `key` (`text` itself, interned now, before then).
+fn interned(rt: &mut Rt, key: &'static StateKey, text: &'static str) -> PyResult<Value> {
+    match state_rt(rt, key) {
+        known if known.is_unbound() => name(rt, text),
+        known => Ok(known),
+    }
 }
 
 /// `JsControl(AsyncAbrupt, iterator, exception)`: what a `yield*` does with the exception
@@ -779,9 +828,9 @@ fn check_result(rt: &mut Rt, result: Value) -> PyResult<()> {
 /// `(value, done)` of a sync iterator result object.
 fn result_parts(rt: &mut Rt, result: Value) -> PyResult<(Value, bool)> {
     check_result(rt, result)?;
-    let key = name(rt, "done")?;
+    let key = interned(rt, &DONE_NAME, "done")?;
     let done = js_truthy(get_prop(rt, result, key)?);
-    let key = name(rt, "value")?;
+    let key = interned(rt, &VALUE_NAME, "value")?;
     Ok((get_prop(rt, result, key)?, done))
 }
 
@@ -1128,6 +1177,12 @@ static ASYNC_GENERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("aclose", NativeFn::NoArgs(ag_aclose)),
 ];
 
+/// Whether `def` is the wrapper's `next` method, whose calls from JS code may be served in
+/// the caller's driver ([`method_next_call`]).
+pub(super) fn is_next_def(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &ASYNC_GENERATOR_METHODS[0])
+}
+
 fn ag_next(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     enqueue(rt, this, NEXT, arg(args, 0))
 }
@@ -1418,6 +1473,17 @@ fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<Served> 
         Stop::Outcome(result) => result,
         Stop::Awaiting(tail) => return Ok(Served::Waiting(tail)),
     };
+    settle_resumed(vm, this, object, result)
+}
+
+/// Answers the oldest request of `this` from a resumption of its raw generator `object` that
+/// ended with `result` (not in an `await` or `for await` step).
+fn settle_resumed(
+    vm: &mut VmThread,
+    this: Value,
+    object: AnyGen,
+    result: PyResult<Sent>,
+) -> PyResult<Served> {
     let Some((kind, _, target)) = front(&vm.rt, this) else {
         return Ok(Served::Completed);
     };
@@ -1514,4 +1580,254 @@ pub(super) fn signal_value(rt: &Rt, signal: Value) -> Value {
         v if v.is_unbound() => Value::UNDEFINED,
         v => v,
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Resumptions in the running driver (ADR 0196).
+// ---------------------------------------------------------------------------------------
+
+/// `wrapper.next(value?)` at a `CALL_METHOD_NATIVE` hit of an `AUX_ASYNC_NEXT` plan: a `next`
+/// request on a JS async generator served in this driver ([`next_in_driver`]), the receiver
+/// in `R[B]`; `None`, with nothing done, for any other receiver or state.
+///
+/// # Safety
+/// `st` is the generic variant of a `CALL_METHOD_NATIVE` handler, its X word fetched, with a
+/// receiver (not `NoSelf`) in `R[B]` followed by `o.c()` arguments.
+pub(crate) unsafe fn method_next_call<O: Operands>(st: &mut St, o: O) -> Option<Ctl> {
+    if o.c() > 1 {
+        return None;
+    }
+    // SAFETY: caller contract.
+    let (receiver, value) = unsafe {
+        let value = if o.c() == 1 {
+            st.r(o.b() + 1)
+        } else {
+            Value::UNDEFINED
+        };
+        (st.r(o.b()), value)
+    };
+    // SAFETY: caller contract; the window roots both values.
+    unsafe { next_in_driver(st, o, receiver, value, o.b()) }
+}
+
+/// Serves the JS request `next(value)` on the async generator wrapper `this` in the running
+/// driver, as `enqueue` and `drain` do with no request pending: the request's promise is made
+/// and queued, and the raw generator's frame is pushed above the running frame
+/// ([`generator::resume_for_async_next`]); leaving that frame completes the request
+/// ([`finish_next_in_driver`]) and the call gives the promise.
+///
+/// `None`, with nothing done but perhaps an allocated promise, unless the generator is idle
+/// (not started, or suspended at a `yield`, with no request pending), no recording or
+/// `sys.settrace`/`sys.monitoring` is active (they see the native call) and the frame fits:
+/// the native call serves the request then.
+///
+/// # Safety
+/// `st` is a generic-variant call handler, its X word fetched; `window` is the call's verified
+/// window, whose values root `this` and `value`.
+pub(crate) unsafe fn next_in_driver<O: Operands>(
+    st: &mut St,
+    o: O,
+    this: Value,
+    value: Value,
+    window: usize,
+) -> Option<Ctl> {
+    // SAFETY: caller contract: `st.th` is the running thread.
+    if window < FRAME_HEADER_SLOTS || unsafe { crate::record::recording(st) } {
+        return None;
+    }
+    {
+        // SAFETY: as above; the shared borrow ends with this block.
+        let vm = unsafe { VmThread::from_thread_ref(st.th) };
+        if vm.tracing_active() || idle_generator(&vm.rt, this).is_none() {
+            return None;
+        }
+    }
+    // SAFETY: as above.
+    unsafe { crate::slow::publish(st, o) };
+    // SAFETY: as above; this borrow ends before the push.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    let Ok(target) = promise::new_promise(vm) else {
+        return Some(Ctl::Raise);
+    };
+    // The allocation may have collected and run finalizers.
+    let (object, current) = idle_generator(&vm.rt, this)?;
+    // With no request pending the request goes inline: nothing allocates.
+    if push_request(&mut vm.rt, this, NEXT, value, target).is_err() {
+        return Some(Ctl::Raise);
+    }
+    let sent = if current == START { Value::NONE } else { value };
+    set_state(&vm.rt, this, EXEC);
+    // SAFETY: caller contract; the object is `Created` (sending `None`) or `Suspended`.
+    if unsafe { generator::resume_for_async_next(st, o, object, sent, this, window) } {
+        return Some(Ctl::Next);
+    }
+    // SAFETY: as above; the refused push changed nothing.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    // The only request: its removal clears the inline fields and allocates nothing.
+    let _ = pop_front(&mut vm.rt, this);
+    set_state(&vm.rt, this, current);
+    None
+}
+
+/// The raw generator of the wrapper `this` and the wrapper's state, when `this` is a JS async
+/// generator with no request pending that has not started or is suspended at a `yield`.
+fn idle_generator(rt: &Rt, this: Value) -> Option<(AnyGen, i64)> {
+    if !is_js_instance(rt, this, &JS_ASYNC_GENERATOR_TYPE) || front(rt, this).is_some() {
+        return None;
+    }
+    let current = state(rt, this);
+    let object = AnyGen::downcast(instance::field(rt, this, AG))?;
+    let idle = match current {
+        START => object.state() == GenState::Created,
+        YIELDED => object.state() == GenState::Suspended,
+        _ => false,
+    };
+    idle.then_some((object, current))
+}
+
+/// Completes the in-driver `next` request of `this` whose raw async generator `object` left
+/// its frame as `end` (the exception pending for [`StepEnd::Raised`]), as `resume`, `drain`
+/// and [`serve_tail`] finish a native resumption; returns the request's promise, the call's
+/// result.
+///
+/// # Errors
+/// Uncatchable exceptions and failures of the promise machinery, which the call raises.
+pub(crate) fn finish_next_in_driver(
+    vm: &mut VmThread,
+    this: Value,
+    object: AnyGen,
+    end: StepEnd,
+) -> PyResult<Value> {
+    let target = front(&vm.rt, this).map_or(Value::UNDEFINED, |(_, _, target)| target);
+    let result = sent_of(vm, end);
+    finish_resumed(vm, this, object, result)?;
+    Ok(target)
+}
+
+/// `end` as the outcome of a resumption from Rust.
+fn sent_of(vm: &VmThread, end: StepEnd) -> PyResult<Sent> {
+    match end {
+        StepEnd::Yielded(value) => Ok(Sent::Yielded(value)),
+        StepEnd::Returned(value) => Ok(Sent::Returned(value)),
+        StepEnd::Raised => Err(vm.rt.raised()),
+    }
+}
+
+/// What remains of a resumption of the raw generator `object` for the oldest request of
+/// `this` that ended with `result`, as the `EXEC` arm of `async_generator_step` and
+/// [`step`]'s [`serve_tail`] do it: an `await` or `for await` step subscribes `this` (a failed
+/// subscription is thrown in there, natively), anything else answers the request, and a
+/// completed request lets the queue go on.
+fn finish_resumed(
+    vm: &mut VmThread,
+    this: Value,
+    object: AnyGen,
+    result: PyResult<Sent>,
+) -> PyResult<()> {
+    let served = match after_resumption(vm, object, result, this) {
+        Ok(Stop::Awaiting(tail)) => Served::Waiting(tail),
+        Ok(Stop::Outcome(result)) => settle_resumed(vm, this, object, result)?,
+        Err(exception) => resume(vm, this, StepInput::Throw(exception))?,
+    };
+    let tail = match served {
+        Served::Completed => drain(vm, this)?,
+        Served::Waiting(tail) => tail,
+    };
+    serve_tail(vm, tail)
+}
+
+/// What remains of a resumption of the coroutine `object` of the driver promise `driver` that
+/// ended with `result`, as [`step`] does it.
+fn finish_stepped(
+    vm: &mut VmThread,
+    driver: Value,
+    object: AnyGen,
+    result: PyResult<Sent>,
+) -> PyResult<()> {
+    match after_resumption(vm, object, result, driver) {
+        Ok(Stop::Awaiting(tail)) => serve_tail(vm, tail),
+        Ok(Stop::Outcome(result)) => settle_step(vm, driver, result),
+        Err(exception) => step(vm, driver, StepInput::Throw(exception)),
+    }
+}
+
+/// A microtask that only resumes a JS-driven frame with a value, and that frame: what the
+/// persistent job driver runs ([`run_job_driver`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JobResumption {
+    /// The driver promise or async generator wrapper the microtask steps.
+    pub(crate) driver: Value,
+    /// The suspended object whose frame runs: the driver promise's coroutine, or the
+    /// wrapper's raw async generator serving a request.
+    pub(crate) object: AnyGen,
+    /// The value sent in.
+    pub(crate) sent: Value,
+}
+
+/// The resumption the microtask `job` makes when the persistent job driver can run it: an
+/// `Await` or fulfilled `AwaitValue` reaction, or a `Resume` job, whose driver's frame is
+/// suspended (a driver promise's coroutine, or the raw generator of an async generator
+/// serving a request). Any other job runs through `promise::run_job` and [`step`].
+pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
+    let (driver, sent) = match job.kind {
+        JobKind::Reaction(ReactionKind::Await, _) | JobKind::Resume => (job.v[0], Value::NONE),
+        JobKind::Reaction(ReactionKind::AwaitValue, PromiseState::Fulfilled) => {
+            (job.v[0], job.v[3])
+        }
+        _ => return None,
+    };
+    let object = if is_js_instance(rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
+        if state(rt, driver) != EXEC {
+            return None;
+        }
+        AnyGen::downcast(instance::field(rt, driver, AG))?
+    } else if promise::is_promise(rt, driver) {
+        AnyGen::downcast(promise::driven(rt, driver))
+            .filter(|object| object.kind() != GenKind::AsyncGenerator)?
+    } else {
+        return None;
+    };
+    (object.state() == GenState::Suspended).then_some(JobResumption {
+        driver,
+        object,
+        sent,
+    })
+}
+
+/// Runs the microtask `first` in a persistent job driver ([`generator::run_job_driver`]),
+/// which goes on with every directly following microtask it can run; through [`step`] when
+/// the frame does not fit.
+///
+/// # Errors
+/// What [`step`] raises for a job: uncatchable exceptions and failures of the promise
+/// machinery (the host reports a job's error as uncaught).
+pub(crate) fn run_job_driver(vm: &mut VmThread, first: JobResumption) -> PyResult<()> {
+    match generator::run_job_driver(vm, first.driver, first.object, first.sent) {
+        Some(outcome) => outcome,
+        None => step(vm, first.driver, StepInput::Send(first.sent)),
+    }
+}
+
+/// Finishes the microtask whose frame, the raw object `object` of `driver`, left the
+/// persistent job driver as `end` (the exception pending for [`StepEnd::Raised`]), as
+/// [`step`] does; then, given the `room` (value-stack slots above the frame's base) to go on
+/// in place, pops and returns the next microtask when the driver can run it
+/// (`host::pop_job_resumption`).
+///
+/// # Errors
+/// As [`step`].
+pub(crate) fn job_left(
+    vm: &mut VmThread,
+    driver: Value,
+    object: AnyGen,
+    end: StepEnd,
+    room: Option<usize>,
+) -> PyResult<Option<JobResumption>> {
+    let result = sent_of(vm, end);
+    if is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
+        finish_resumed(vm, driver, object, result)?;
+    } else {
+        finish_stepped(vm, driver, object, result)?;
+    }
+    Ok(room.and_then(|room| host::pop_job_resumption(vm, room)))
 }

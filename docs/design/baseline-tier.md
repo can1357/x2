@@ -634,7 +634,7 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   no template, so a loop header or re-entry point whose straight-line path reaches one within
   eight instructions (the header of a loop around an `await`, the return point of the call
   before one; in JS a `SEND` counts, its promise always suspends) gets no OSR slot
-  (`yields_at_once`, ADR 0186): entering there paid two transitions per resumption for a few
+  (`yields_at_once`, ADR 0196): entering there paid two transitions per resumption for a few
   instructions (async_generator: 1 M entries and exits). Such loops stay interpreted (not under `--baseline=always`); a sync
   generator's `YIELD` keeps its template, so its anchors are unaffected.
 - **Hot counters without tracing.** With `--jit=off` the engine parks (`u16::MAX`) the entry

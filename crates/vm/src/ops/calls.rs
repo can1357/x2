@@ -248,6 +248,12 @@ const AUX_STR_JOIN: u32 = 1 << 11;
 /// resume a Python generator in the caller's driver ([`generator_step`]) as `next(g)` does.
 const AUX_GENERATOR_STEP: u32 = 1 << 12;
 
+/// `CALL_METHOD_NATIVE` `aux` flag beside the window: the descriptor is a JS async
+/// generator's `next(v?)`, whose request an idle generator serves in this driver
+/// (`js_runtime::method_next_call`, ADR 0196). The baseline tier leaves such a site to the
+/// interpreter.
+pub const AUX_ASYNC_NEXT: u32 = 1 << 13;
+
 /// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
 /// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
 #[cold]
@@ -553,6 +559,8 @@ fn variant(plan: &Plan) -> &'static str {
                 "list_append"
             } else if plan.aux & AUX_GENERATOR_STEP != 0 {
                 "generator_step"
+            } else if plan.aux & AUX_ASYNC_NEXT != 0 {
+                "async_next"
             } else if plan.aux == AUX_NO_SELF {
                 "no_self"
             } else {
@@ -648,6 +656,8 @@ fn plan_call(
                 (Some(Intrinsic::GeneratorNext), 1) | (Some(Intrinsic::GeneratorSend), 2)
             ) {
                 AUX_GENERATOR_STEP
+            } else if nargs <= 2 && js_runtime::is_async_generator_next(def) {
+                AUX_ASYNC_NEXT
             } else {
                 0
             };
@@ -1714,6 +1724,16 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 && let Some(result) = unsafe { join_generator(st, o, callee) }
             {
                 return result;
+            }
+            // `ag.next(v?)` on an idle JS async generator: its frame runs in this driver and
+            // the call gives the request's promise once the frame leaves (ADR 0196).
+            if cache.aux & AUX_ASYNC_NEXT != 0
+                && !no_self
+                // SAFETY: the generic variant (bailed above); X fetched, window verified.
+                && let Some(ctl) = unsafe { js_runtime::method_next_call(st, o) }
+            {
+                quicken::plans::taken(Op::CALL_METHOD_NATIVE, "async_next");
+                return ctl;
             }
             // A NO_SELF window's arguments start after the empty receiver slot.
             let (args, nargs) = if no_self {

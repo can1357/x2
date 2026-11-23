@@ -324,7 +324,8 @@ unsafe fn describe_root(
     )
 }
 
-/// How many words the frame at `base` keeps below its header (`CONT` and join-fed `GEN`).
+/// How many words the frame at `base` keeps below its header (`CONT`, and join-fed and
+/// job-driver `GEN`).
 ///
 /// # Safety
 /// `base` is a frame with complete header words.
@@ -336,6 +337,9 @@ const unsafe fn saved_slots(base: *mut Value) -> usize {
         FrameKind::Cont => cont_saved_slots(flags),
         FrameKind::Gen if flags & crate::generator::INFO_JOIN_RESUMER != 0 => {
             crate::generator::JOIN_SAVED_SLOTS
+        }
+        FrameKind::Gen if flags & crate::generator::INFO_JOB_RESUMER != 0 => {
+            crate::generator::JOB_SAVED_SLOTS
         }
         _ => 0,
     }

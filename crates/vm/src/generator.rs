@@ -34,6 +34,15 @@
 //!   awaitable's protocol to the awaitable in `SEND`'s B (a plain yield completes the step and
 //!   jumps with the value, a delegated yield falls through, a return raises
 //!   `StopAsyncIteration` at the `SEND`, an exception completes the step: [`asend_unwound`]).
+//! - **A JS `next(v)` request** (`resume_for_async_next`, from the `CALL_METHOD_NATIVE` of
+//!   `wrapper.next(v)`, ADR 0196): the raw
+//!   async generator of an idle JS async generator, with [`INFO_JS_ASYNC_RESUMER`]; its yield,
+//!   `await`, return or escaping exception completes the request
+//!   (`js_runtime::asyncfn::finish_next_in_driver`) and the call gives the request's promise.
+//! - **The persistent job driver** (`run_job_driver`, ADR 0196): a frame resumed by a
+//!   microtask (an `await`'s continuation) is resumed from Rust with [`INFO_JOB_RESUMER`] and
+//!   its driver below the header; leaving it finishes the microtask and, when the next one also
+//!   only resumes a frame, pushes that frame in its place in the same nested driver.
 //!
 //! [`suspend`] (the `YIELD` handler) and [`finish`] (`RETURN`/`RETURN_NONE` in a `GEN` frame)
 //! are the two ways out besides an exception, which the unwinder handles: it finishes the
@@ -1722,8 +1731,9 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     };
     // SAFETY: the header words of a GEN frame were written by `push_frame`.
     let info = unsafe { FrameInfo::from_value(frame::header(st.base, INFO_SLOT)) };
-    if info.flags() & INFO_JS_NEXT != 0 {
-        // Iterator-result allocation belongs to the published generic handler.
+    if info.flags() & (INFO_JS_NEXT | INFO_JS_ASYNC_RESUMER | INFO_JOB_RESUMER) != 0 {
+        // Iterator-result allocation and a JS request's or job's completion belong to the
+        // published generic handler.
         generic!(st, o);
     }
     if info.flags() & INFO_AITER_RESUMER != 0 && o.c() == YIELD_DELEGATED as usize {
@@ -2005,6 +2015,16 @@ enum Completion {
     Returned,
 }
 
+impl Completion {
+    /// This completion with the value delivered.
+    const fn end(self, value: Value) -> StepEnd {
+        match self {
+            Self::Yielded { .. } => StepEnd::Yielded(value),
+            Self::Returned => StepEnd::Returned(value),
+        }
+    }
+}
+
 /// Pops `object`'s `GEN` frame (uncounting it) and hands `value` to its resumer (see the
 /// module docs). A yield, including one driven by an asend, needs no Python calls.
 ///
@@ -2018,14 +2038,17 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         frame::pop_depth(&mut *st.th);
         let info = FrameInfo::from_value(frame::header(st.base, INFO_SLOT));
         if info.flags() & frame::INFO_NATIVE_RESUMER != 0 {
+            if info.flags() & INFO_JOB_RESUMER != 0 {
+                return leave_job(st, object, completion.end(value));
+            }
             return Ctl::Exit(value.to_bits());
         }
         if info.flags() & INFO_JS_NEXT != 0 {
             return deliver_js_next(st, info, value, matches!(completion, Completion::Returned));
         }
-        // One test for the asyncio task step and join resumers, out of line.
-        if info.flags() & (INFO_TASK_RESUMER | INFO_JOIN_RESUMER) != 0 {
-            return deliver_special(st, value, completion, info);
+        // One test for the asyncio task step, join and JS async request resumers, out of line.
+        if info.flags() & (INFO_TASK_RESUMER | INFO_JOIN_RESUMER | INFO_JS_ASYNC_RESUMER) != 0 {
+            return deliver_special(st, object, value, completion, info);
         }
         if matches!(completion, Completion::Returned) && info.flags() & INFO_CALL_RESUMER != 0 {
             return deliver_call_return(st, value, info);
@@ -2105,8 +2128,9 @@ unsafe fn deliver_js_next(st: &mut St, info: FrameInfo, value: Value, done: bool
     }
 }
 
-/// [`deliver`] for an asyncio task step ([`INFO_TASK_RESUMER`]) or a join
-/// ([`INFO_JOIN_RESUMER`]); the frame's depth is already uncounted.
+/// [`deliver`] for an asyncio task step ([`INFO_TASK_RESUMER`]), a join
+/// ([`INFO_JOIN_RESUMER`]) or a JS async request ([`INFO_JS_ASYNC_RESUMER`]); the frame's
+/// depth is already uncounted.
 ///
 /// # Safety
 /// As [`deliver`], whose header reads gave `info`.
@@ -2114,6 +2138,7 @@ unsafe fn deliver_js_next(st: &mut St, info: FrameInfo, value: Value, done: bool
 #[inline(never)]
 unsafe fn deliver_special(
     st: &mut St,
+    object: AnyGen,
     value: Value,
     completion: Completion,
     info: FrameInfo,
@@ -2121,6 +2146,10 @@ unsafe fn deliver_special(
     if info.flags() & INFO_TASK_RESUMER != 0 {
         // SAFETY: caller contract.
         return unsafe { deliver_task(st, value, completion, info) };
+    }
+    if info.flags() & INFO_JS_ASYNC_RESUMER != 0 {
+        // SAFETY: caller contract.
+        return unsafe { end_async_next(st, object, info, completion.end(value)) };
     }
     // SAFETY: caller contract.
     unsafe { deliver_join(st, info, completion) }
@@ -2884,4 +2913,300 @@ pub(crate) unsafe fn task_unwound(st: &mut St, info: FrameInfo) -> Option<Ctl> {
     };
     // SAFETY: caller contract.
     Some(unsafe { end_task_step(st, caller, resume, info, StepEnd::Raised) })
+}
+
+// ── JS async generators and promise jobs in the running driver (ADR 0196) ───────────────
+
+/// `FrameInfo` flag of a JS async generator's raw `GEN` frame resumed in the caller's driver
+/// for a JS `next(v)` request: `wrapper.next(v)` (`CALL_METHOD_NATIVE`),
+/// `resume_for_async_next`.
+///
+/// Its yield, return or escaping exception completes the request
+/// (`js_runtime::asyncfn::finish_next_in_driver`), after which the call gives the request's
+/// promise. The call's window keeps the wrapper in the spare header word [`task_saved_slot`]
+/// names; with [`INFO_ITER_WIDE`] the call has a `WIDE` prefix.
+pub const INFO_JS_ASYNC_RESUMER: u16 = 1 << 9;
+
+/// `FrameInfo` flag, with [`frame::INFO_NATIVE_RESUMER`], of the bottom `GEN` frame of the
+/// persistent job driver (`run_job_driver`).
+///
+/// Its yield, return or escaping exception finishes the microtask that resumed it
+/// (`js_runtime::asyncfn::job_left`), and the frame of the next microtask that only resumes a
+/// frame takes its place in the same activation (`leave_job`).
+pub const INFO_JOB_RESUMER: u16 = 1 << 10;
+
+/// The words a job driver's frame keeps below its header: the driver (a promise or an async
+/// generator wrapper) whose microtask resumed it.
+pub const JOB_SAVED_SLOTS: usize = 1;
+
+/// Where a job driver's frame keeps its driver: the word below its header.
+const JOB_DRIVER_SLOT: usize = FRAME_HEADER_SLOTS + 1;
+
+/// Pushes the JS async generator `object` as the `GEN` frame of the running call (a
+/// `CALL_METHOD_NATIVE` with its X word fetched, window `window`, result to
+/// `o.a()`) with [`INFO_JS_ASYNC_RESUMER`], resuming it with `sent`, keeps `wrapper` in the
+/// window's spare header word ([`task_saved_slot`]) and continues there. False, with nothing
+/// done, when the frame does not fit above the running frame or the recursion limit is
+/// reached.
+///
+/// # Safety
+/// `st` is a running handler's state at such a call; `object` is `Created` (with `sent`
+/// `None`) or `Suspended`; `window` is at least [`FRAME_HEADER_SLOTS`].
+pub(crate) unsafe fn resume_for_async_next<O: Operands>(
+    st: &mut St,
+    o: O,
+    object: AnyGen,
+    sent: Value,
+    wrapper: Value,
+    window: usize,
+) -> bool {
+    let nslots = object.nslots();
+    // SAFETY: the running frame's code is at `kbase[-6]`; its top is inside the stack.
+    let (caller, base, fits) = unsafe {
+        let caller = st.base;
+        let base = caller.add(running_code(st).framesize() + FRAME_HEADER_SLOTS);
+        (
+            caller,
+            base,
+            base.wrapping_add(nslots + FRAME_HEADER_SLOTS) <= (*st.th).stack_end,
+        )
+    };
+    // SAFETY: `st.th` is the running thread.
+    if !fits || !frame::push_depth(unsafe { &mut *st.th }) {
+        return false;
+    }
+    // SAFETY: as above; nothing else borrows the thread's state during the push.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    // SAFETY: a generator's function is an exact function (`alloc`), kept alive by it.
+    let function = unsafe { frame_function(object.func.get()) };
+    let flags = INFO_JS_ASYNC_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
+    // SAFETY: the frame fits; the caller checked the state; the saved register is one of the
+    // window's spare header words, not the result; `st.pc` is an instruction word of the
+    // execution copy (4-aligned, below 2**47).
+    unsafe {
+        st.w(task_saved_slot(window, o.a()), wrapper);
+        let info = FrameInfo::new_unchecked(o.a() as u16, flags, 0);
+        push_frame(
+            vm,
+            object,
+            base,
+            caller,
+            FrameRet::new_unchecked(st.pc, FrameKind::Gen),
+            info,
+            Some(sent),
+            false,
+        );
+    }
+    st.base = base;
+    st.kbase = function.kbase();
+    // SAFETY: `pc` is a word offset inside the execution copy (the start or a resume point).
+    st.pc = unsafe { function.entry().add(object.pc() as usize) };
+    true
+}
+
+/// Ends the JS `next` request of an [`INFO_JS_ASYNC_RESUMER`] frame at `st.base` (popped and
+/// uncounted) whose raw generator `object` left as `end`: the caller is published at its
+/// call, the request completes (`js_runtime::asyncfn::finish_next_in_driver`), and the call
+/// gives the request's promise and continues after itself, or raises there.
+///
+/// # Safety
+/// `st` is a running handler's (or the unwinder's) state in such a frame, its header intact,
+/// whose `FrameInfo` is `info`.
+unsafe fn end_async_next(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd) -> Ctl {
+    // SAFETY: caller contract: the header is intact; the caller is live, and its call (core
+    // word and X word, like a task step's `CALL_EX`) kept the wrapper in the saved register,
+    // which the collector reports while the call is suspended.
+    let (caller, resume, wrapper) = unsafe {
+        let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
+        let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
+        let (start, window) = task_resumer_call(resume, info);
+        let wrapper = caller.add(task_saved_slot(window, info.ret_dst())).read();
+        st.base = caller;
+        st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
+        (*st.th).pc = start;
+        (*st.th).base = caller;
+        (caller, resume, wrapper)
+    };
+    // SAFETY: `st.th` is the running thread, published at the call.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    let value = match end {
+        StepEnd::Yielded(value) | StepEnd::Returned(value) => value,
+        StepEnd::Raised => Value::NONE,
+    };
+    // The caller now executes its call, whose header words (the saved register among them) a
+    // collection clears: the wrapper and the value stay rooted here (rule G1).
+    let finished = rooted(vm, 2, |vm, slots| {
+        slots.set(0, wrapper);
+        slots.set(1, value);
+        crate::js_runtime::asyncfn::finish_next_in_driver(vm, wrapper, object, end)
+    });
+    match finished {
+        Ok(promise) => {
+            // SAFETY: `ret_dst` is the call's destination in the live caller.
+            unsafe { caller.add(info.ret_dst()).write(promise) };
+            st.pc = resume;
+            Ctl::Next
+        }
+        Err(_) => Ctl::Raise,
+    }
+}
+
+/// Ends the JS `next` request of an [`INFO_JS_ASYNC_RESUMER`] frame at `st.base` that the
+/// pending exception is leaving (the unwinder calls this after finishing the object): `Some`
+/// with the control flow (the call goes on with the request's promise, or `Ctl::Raise` with an
+/// uncatchable exception or a failure published at the call), `None` for any other `GEN`
+/// frame. The frame's depth is already uncounted.
+///
+/// # Safety
+/// `st.base` is the `GEN` frame of `object`, its header intact, whose `FrameInfo` is `info`.
+pub(crate) unsafe fn async_next_unwound(
+    st: &mut St,
+    object: AnyGen,
+    info: FrameInfo,
+) -> Option<Ctl> {
+    if info.flags() & INFO_JS_ASYNC_RESUMER == 0 {
+        return None;
+    }
+    // SAFETY: caller contract.
+    Some(unsafe { end_async_next(st, object, info, StepEnd::Raised) })
+}
+
+/// Runs the microtask that resumes `object` (the suspended coroutine of the driver promise
+/// `driver`, or the suspended raw generator of the async generator wrapper `driver`) with
+/// `sent` in a persistent job driver.
+///
+/// That is a nested driver whose bottom frame is the object's `GEN` frame with
+/// [`frame::INFO_NATIVE_RESUMER`] and [`INFO_JOB_RESUMER`], the driver in its saved word.
+/// Leaving that frame finishes the microtask (`js_runtime::asyncfn::job_left`, as
+/// `asyncfn::step` would) and, while the next microtask is another such resumption, pushes
+/// its frame in the same place instead of leaving the driver ([`leave_job`]).
+///
+/// `None`, with nothing done, when the native stack or the frame does not fit (the caller
+/// steps the job natively, which raises there); else `Err`, the exception pending, when a
+/// microtask's completion raised (uncatchable exceptions and failures of the promise
+/// machinery, which the host reports as the job's error).
+pub(crate) fn run_job_driver(
+    vm: &mut VmThread,
+    driver: Value,
+    object: AnyGen,
+    sent: Value,
+) -> Option<PyResult<()>> {
+    if vm.check_native_nesting().is_err() {
+        vm.rt.clear_exception();
+        return None;
+    }
+    let th = vm.thread_ptr();
+    let nslots = object.nslots();
+    // SAFETY: `th` is this state's thread; its published base is the innermost frame, and the
+    // driver's frame starts above its top and the saved word.
+    let (caller, base, fits) = unsafe {
+        let caller = (*th).base;
+        let base = frame::frame_top(caller).add(JOB_SAVED_SLOTS + FRAME_HEADER_SLOTS);
+        (
+            caller,
+            base,
+            base.add(nslots + FRAME_HEADER_SLOTS) <= (*th).stack_end,
+        )
+    };
+    if !fits || !frame::push_depth(&mut vm.rt.th) {
+        return None;
+    }
+    let code = object.func().code();
+    // SAFETY: as above; the published PC is an instruction word (4-aligned, below 2**47) or
+    // null.
+    let ret = unsafe { FrameRet::new_unchecked((*th).pc, FrameKind::Gen) };
+    let info = FrameInfo::new_unchecked(0, frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER, 0);
+    // SAFETY: the frame and its saved word fit (checked above); the caller checked that the
+    // object is suspended.
+    unsafe {
+        base.sub(JOB_DRIVER_SLOT).write(driver);
+        push_frame(vm, object, base, caller, ret, info, Some(sent), false);
+    }
+    // SAFETY: the GEN frame at `base` is complete and its resume point is an instruction.
+    let word = unsafe { frame::run_nested(vm, Start::At(code.at(object.pc())), base) };
+    Some(if Value::from_bits(word).is_err() {
+        Err(vm.rt.raised())
+    } else {
+        Ok(())
+    })
+}
+
+/// [`deliver`] (and, through [`job_unwound`], the unwinder) for the job driver's frame at
+/// `st.base`, already popped and uncounted, whose object left as `end`.
+///
+/// Finishes its microtask with the native caller's state published, then pushes the frame of
+/// the next microtask the driver runs in its place and continues there (`Ctl::Next`), or
+/// leaves the driver (`Ctl::Exit`, with `ERR` when the completion raised). A recording or a
+/// tracing function ends the chain: the host's loop runs the next microtask.
+///
+/// # Safety
+/// `st` is a running handler's (or the unwinder's) state in a job driver's frame, its header
+/// and saved word intact.
+#[cold]
+#[inline(never)]
+unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd) -> Ctl {
+    let base = st.base;
+    // SAFETY: caller contract: `st.th` is the running thread.
+    let chain = !unsafe { crate::record::recording(st) };
+    // SAFETY: caller contract: the header words and the saved word are intact.
+    let (driver, caller, ret) = unsafe {
+        (
+            base.sub(JOB_DRIVER_SLOT).read(),
+            CallerBase::from_value(frame::header(base, CALLER_BASE_SLOT)).base(),
+            FrameRet::from_value(frame::header(base, RET_SLOT)),
+        )
+    };
+    // SAFETY: as above: the native caller's frame is the innermost one again, at the
+    // instruction it published.
+    unsafe {
+        (*st.th).base = caller;
+        (*st.th).pc = ret.pc();
+    }
+    // SAFETY: as above.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    let room = (chain && !vm.tracing_active())
+        .then(|| vm.rt.th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>());
+    let value = match end {
+        StepEnd::Yielded(value) | StepEnd::Returned(value) => value,
+        StepEnd::Raised => Value::NONE,
+    };
+    // The popped frame's slots and saved word are dead to a collection: the driver and the
+    // value stay rooted here (rule G1).
+    let next = rooted(vm, 2, |vm, slots| {
+        slots.set(0, driver);
+        slots.set(1, value);
+        crate::js_runtime::asyncfn::job_left(vm, driver, object, end, room)
+    });
+    let next = match next {
+        Ok(Some(next)) => next,
+        Ok(None) => return Ctl::Exit(Value::NONE.to_bits()),
+        Err(_) => return Ctl::Exit(Value::ERR.to_bits()),
+    };
+    // SAFETY: `job_left` checked that the frame fits `room` above `base` and the recursion
+    // limit, and nothing ran since; the object is suspended; `ret` and `caller` are the
+    // driver's native caller, as for every frame of this activation.
+    unsafe {
+        let counted = frame::push_depth(&mut *st.th);
+        debug_assert!(counted, "the job driver checked the recursion depth");
+        let vm = VmThread::from_thread(st.th);
+        base.sub(JOB_DRIVER_SLOT).write(next.driver);
+        let info = FrameInfo::new_unchecked(0, frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER, 0);
+        push_frame(vm, next.object, base, caller, ret, info, Some(next.sent), false);
+        let function = frame_function(next.object.func.get());
+        st.base = base;
+        st.kbase = function.kbase();
+        st.pc = function.entry().add(next.object.pc() as usize);
+    }
+    Ctl::Next
+}
+
+/// [`leave_job`] for the job driver's frame at `st.base` that the pending exception is
+/// leaving (the unwinder calls this after finishing `object`; the frame's depth is already
+/// uncounted).
+///
+/// # Safety
+/// As [`leave_job`].
+pub(crate) unsafe fn job_unwound(st: &mut St, object: AnyGen) -> Ctl {
+    // SAFETY: caller contract.
+    unsafe { leave_job(st, object, StepEnd::Raised) }
 }

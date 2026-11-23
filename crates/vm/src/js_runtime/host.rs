@@ -32,7 +32,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
-use abi::Value;
+use abi::{FRAME_HEADER_SLOTS, Value};
 use objects::dict::{self, Dict};
 use objects::native::{self, NativeObject};
 use objects::string::Str;
@@ -978,7 +978,7 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 }
                 let job = h.ticks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
-                run_job(vm, job)?;
+                run_job(vm, job, false)?;
             }
             if h.microtasks.borrow().is_empty() {
                 break;
@@ -989,7 +989,7 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 }
                 let job = h.microtasks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
-                run_job(vm, job)?;
+                run_job(vm, job, true)?;
             }
         }
         report_unhandled(vm, hv)?;
@@ -1000,19 +1000,54 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 }
 
 /// Runs one job; a catchable error that escapes it is an uncaught error.
-fn run_job(vm: &mut VmThread, job: Job) -> PyResult<()> {
-    let outcome = match job.kind {
-        JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) => {
-            promise::run_job(vm, &job)
+///
+/// A `microtask` of the microtask phase that resumes a JS-driven frame starts the persistent
+/// job driver (`asyncfn::run_job_driver`, ADR 0196), which runs the following microtasks of
+/// that kind in the same interpreter activation ([`pop_job_resumption`]), as this loop would.
+fn run_job(vm: &mut VmThread, job: Job, microtask: bool) -> PyResult<()> {
+    let resumption = if microtask && !vm.tracing_active() {
+        asyncfn::job_resumption(&vm.rt, &job)
+    } else {
+        None
+    };
+    let outcome = if let Some(resumption) = resumption {
+        asyncfn::run_job_driver(vm, resumption)
+    } else {
+        match job.kind {
+            JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) => {
+                promise::run_job(vm, &job)
+            }
+            JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
+            JobKind::Callback => call_with_args(vm, job.v[0], Value::UNDEFINED, job.v[1]),
+            JobKind::Immediate => Ok(()),
         }
-        JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
-        JobKind::Callback => call_with_args(vm, job.v[0], Value::UNDEFINED, job.v[1]),
-        JobKind::Immediate => Ok(()),
     };
     match outcome {
         Ok(()) => Ok(()),
         Err(_) => uncaught_pending(vm),
     }
+}
+
+/// Pops the next microtask when the persistent job driver can run it in place of the frame it
+/// just finished (`asyncfn::job_resumption`), its frame fitting `room` value-stack slots and
+/// the recursion limit; `None`, leaving the queue alone, otherwise or once an exit is
+/// requested. Only the job driver calls this, between two microtasks of the microtask phase
+/// of [`drain`] (whose loop would run that microtask next).
+pub(crate) fn pop_job_resumption(vm: &mut VmThread, room: usize) -> Option<asyncfn::JobResumption> {
+    let hv = existing(vm)?;
+    let h = host_ref(&hv);
+    if h.exit_requested.get() {
+        return None;
+    }
+    let job = *h.microtasks.borrow().front()?;
+    let resumption = asyncfn::job_resumption(&vm.rt, &job)?;
+    if resumption.object.nslots() + FRAME_HEADER_SLOTS > room
+        || vm.rt.th.depth >= vm.rt.th.recursion_limit()
+    {
+        return None;
+    }
+    h.microtasks.borrow_mut().pop_front();
+    Some(resumption)
 }
 
 /// Calls `function` with `this` and the arguments tuple `args` (`undefined`: none).

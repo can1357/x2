@@ -53,6 +53,8 @@ pub use crate::ops::{
     native_method_cached,
 };
 
+pub use crate::ops::AUX_ASYNC_NEXT;
+
 /// The quick-run dispatch table (`dispatch::QUICK_RUN`, the baseline tier's generic runs).
 ///
 /// Each handler runs its instruction (the fast variant first, the generic one on a bail) and

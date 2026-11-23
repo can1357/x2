@@ -4198,7 +4198,8 @@ impl Compiler<'_, '_> {
         };
         let (aux, cached) = (site.aux, site.cached);
         let append = aux & vm::jit_api::AUX_LIST_APPEND != 0;
-        if append && count != 1 {
+        // A JS async generator's `next` runs in the interpreter's driver (ADR 0196).
+        if (append && count != 1) || aux & vm::jit_api::AUX_ASYNC_NEXT != 0 {
             return false;
         }
         let site = core::ptr::from_ref(site).addr() as u64;

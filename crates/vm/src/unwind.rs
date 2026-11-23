@@ -393,12 +393,39 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                 // SAFETY: as above; an `asend` step's awaitable completes (`async_result`).
                 unsafe { generator::asend_unwound(vm, object, st.base, info) };
                 if info.flags() & INFO_NATIVE_RESUMER != 0 {
+                    if info.flags() & generator::INFO_JOB_RESUMER != 0 {
+                        // The persistent job driver (ADR 0196): the microtask takes the
+                        // exception, and the next one's frame may run in this one's place.
+                        // SAFETY: `st.base` is the popped job frame, header and saved word
+                        // intact.
+                        let ctl = unsafe { generator::job_unwound(st, object) };
+                        if ctl != Ctl::Exit(Value::ERR.to_bits()) {
+                            vm.set_last_annotated(Value::NONE);
+                        }
+                        return ctl;
+                    }
                     return Ctl::Exit(Value::ERR.to_bits());
                 }
                 // An asyncio task step's coroutine (ADR 0121): the task takes the exception
                 // and its `CALL_EX` goes on, or the step's bookkeeping raised at the call.
                 // SAFETY: `st.base` is the popped `GEN` frame, its header intact.
                 match unsafe { generator::task_unwound(st, info) } {
+                    Some(Ctl::Raise) => {
+                        record = Record::Here;
+                        callee = None;
+                        continue;
+                    }
+                    Some(ctl) => {
+                        vm.set_last_annotated(Value::NONE);
+                        return ctl;
+                    }
+                    None => {}
+                }
+                // A JS async generator serving a `next` in its caller's driver (ADR 0196): the
+                // request takes the exception and the call gives its promise, or an
+                // uncatchable exception raises at the call.
+                // SAFETY: `st.base` is the popped `GEN` frame of `object`, its header intact.
+                match unsafe { generator::async_next_unwound(st, object, info) } {
                     Some(Ctl::Raise) => {
                         record = Record::Here;
                         callee = None;

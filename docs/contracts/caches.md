@@ -335,6 +335,14 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   list with spare capacity appends inline (`list::append_unwatched`, a leaf); a full or
   watched list grows through `list::append` in the generic variant, without the descriptor's
   entry decoding. Other descriptors bail at once (their hits call the body).
+- `CALL_METHOD_NATIVE` with the `ASYNC_NEXT` flag (a JS async generator's `next(v?)`, ADR
+  0196), in the generic variant: on an idle wrapper (no request pending, not started or
+  suspended at a `yield`) and with no recording, tracing or monitoring active, the request's
+  promise is made and the raw generator's frame pushed in the caller's driver with
+  `INFO_JS_ASYNC_RESUMER`; when the frame leaves (a yield, an `await` or `for await` step, a
+  return or an exception) the request completes as the native `next` would and the call gives
+  the promise. Anything else runs the body. The baseline tier leaves such a site to the
+  interpreter.
 
 ## 4. The protocol (`crate::quicken`)
 
