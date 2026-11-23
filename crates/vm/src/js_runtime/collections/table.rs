@@ -132,6 +132,83 @@ pub struct Cursor {
     epoch: u64,
 }
 
+/// One bit per live entry; higher levels mark nonempty words in the level below.
+struct LiveIndex(Vec<Vec<u64>>);
+
+impl LiveIndex {
+    fn full(mut count: usize) -> Self {
+        debug_assert_ne!(count, 0);
+        let mut levels = Vec::new();
+        loop {
+            let len = count.div_ceil(64);
+            let mut words = vec![u64::MAX; len];
+            if !count.is_multiple_of(64) {
+                words[len - 1] = (1 << (count % 64)) - 1;
+            }
+            levels.push(words);
+            if len == 1 {
+                return Self(levels);
+            }
+            count = len;
+        }
+    }
+
+    fn insert(&mut self, mut pos: usize) {
+        let mut level = 0;
+        loop {
+            let word = pos / 64;
+            if level == self.0.len() {
+                // A new root above a filled lower level also covers its original word 0.
+                let first = self.0.last().is_some_and(|children| children[0] != 0);
+                self.0.push(vec![u64::from(first)]);
+            }
+            let words = &mut self.0[level];
+            if word == words.len() {
+                words.push(0);
+            }
+            let old = words[word];
+            words[word] |= 1 << (pos % 64);
+            if old != 0 || (level + 1 == self.0.len() && word == 0) {
+                break;
+            }
+            level += 1;
+            pos = word;
+        }
+    }
+
+    fn remove(&mut self, mut pos: usize) {
+        for words in &mut self.0 {
+            let word = &mut words[pos / 64];
+            *word &= !(1 << (pos % 64));
+            if *word != 0 {
+                break;
+            }
+            pos /= 64;
+        }
+    }
+
+    fn successor(&self, mut pos: usize) -> Option<usize> {
+        for (level, words) in self.0.iter().enumerate() {
+            let word = pos / 64;
+            let bits = words.get(word)? & (u64::MAX << (pos % 64));
+            if bits != 0 {
+                pos = word * 64 + bits.trailing_zeros() as usize;
+                for children in self.0[..level].iter().rev() {
+                    pos = pos * 64 + children[pos].trailing_zeros() as usize;
+                }
+                return Some(pos);
+            }
+            pos = word + 1;
+        }
+        None
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.capacity() * size_of::<Vec<u64>>()
+            + self.0.iter().map(|words| words.capacity() * size_of::<u64>()).sum::<usize>()
+    }
+}
+
 /// The storage of one `Map` or `Set`.
 #[derive(Default)]
 pub(super) struct Table {
@@ -140,6 +217,8 @@ pub(super) struct Table {
     /// Linear-probing index of the live entries' positions; a power of two, at most half
     /// full, or empty.
     slots: RefCell<Vec<u32>>,
+    /// Built only for tables with holes, then discarded by compaction.
+    live_index: RefCell<Option<LiveIndex>>,
     live: Cell<usize>,
     next_seq: Cell<u64>,
     /// Counts the times entry positions moved (compaction, `clear`).
@@ -160,6 +239,7 @@ unsafe impl NativeObject for Table {
     fn external_bytes(&self) -> usize {
         self.entries.borrow().capacity() * size_of::<Entry>()
             + self.slots.borrow().capacity() * size_of::<u32>()
+            + self.live_index.borrow().as_ref().map_or(0, LiveIndex::bytes)
     }
 }
 
@@ -222,20 +302,24 @@ impl Table {
 
     fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
         let live = self.live.get();
-        let len = self.entries.borrow().len();
-        if len - live >= MIN_COMPACT_HOLES && len - live > len / 2 {
-            self.compact();
-        }
+        // `delete` compacts when holes cross the threshold. Appending can only lower
+        // their fraction, so it never needs to check compaction again.
         let pos = self.entries.borrow().len();
+        let mut capacity_changed = pos == self.entries.borrow().capacity();
         let Some(index) = u32::try_from(pos).ok().filter(|&index| index != EMPTY) else {
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         };
         if (live + 1) * 2 > self.slots.borrow().len() {
             self.reindex(live + 1);
+            capacity_changed = true;
         }
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
         self.entries.borrow_mut().push(Entry { key: key.value, value, hash: key.hash, seq });
+        if let Some(index) = self.live_index.borrow_mut().as_mut() {
+            index.insert(pos);
+            capacity_changed |= pos.is_multiple_of(64);
+        }
         {
             let mut slots = self.slots.borrow_mut();
             let mask = slots.len() - 1;
@@ -246,7 +330,9 @@ impl Table {
             slots[slot] = index;
         }
         self.live.set(live + 1);
-        native::sync_external::<Self>(rt, &owner);
+        if capacity_changed {
+            native::sync_external::<Self>(rt, &owner);
+        }
         Ok(())
     }
 
@@ -255,9 +341,11 @@ impl Table {
         let Some((slot, pos)) = self.find(key) else {
             return false;
         };
+        let mut capacity_changed = self.live_index.borrow().is_none();
         {
             let mut entries = self.entries.borrow_mut();
             self.unlink(&entries, slot);
+            self.live_index.borrow_mut().get_or_insert_with(|| LiveIndex::full(entries.len())).remove(pos);
             let entry = &mut entries[pos];
             entry.key = Value::UNBOUND;
             entry.value = Value::UNBOUND;
@@ -267,6 +355,9 @@ impl Table {
         let len = self.entries.borrow().len();
         if len - live >= MIN_COMPACT_HOLES && len - live > live {
             self.compact();
+            capacity_changed = true;
+        }
+        if capacity_changed {
             native::sync_external::<Self>(rt, &owner);
         }
         true
@@ -275,6 +366,7 @@ impl Table {
     /// Empties the table; cursors continue with entries added afterwards.
     pub(super) fn clear(&self, rt: &mut Rt, owner: Value) {
         *self.entries.borrow_mut() = Vec::new();
+        *self.live_index.borrow_mut() = None;
         *self.slots.borrow_mut() = Vec::new();
         self.live.set(0);
         self.epoch.set(self.epoch.get() + 1);
@@ -285,21 +377,26 @@ impl Table {
     pub(super) fn next(&self, cursor: &mut Cursor) -> Option<(Value, Value)> {
         let entries = self.entries.borrow();
         let epoch = self.epoch.get();
-        let mut pos = if cursor.epoch == epoch {
+        let pos = if cursor.epoch == epoch {
             cursor.pos
         } else {
             entries.partition_point(|entry| entry.seq < cursor.seq)
         };
         cursor.epoch = epoch;
-        while let Some(entry) = entries.get(pos) {
-            pos += 1;
-            if entry.is_live() {
-                cursor.pos = pos;
+        if let Some(entry) = entries.get(pos) {
+            let next = if entry.is_live() {
+                Some(pos)
+            } else {
+                self.live_index.borrow().as_ref().and_then(|index| index.successor(pos))
+            };
+            if let Some(pos) = next {
+                let entry = &entries[pos];
+                cursor.pos = pos + 1;
                 cursor.seq = entry.seq + 1;
                 return Some((entry.key, entry.value));
             }
         }
-        cursor.pos = pos;
+        cursor.pos = entries.len();
         cursor.seq = self.next_seq.get();
         None
     }
@@ -327,6 +424,7 @@ impl Table {
 
     /// Drops the holes, moving entry positions (cursors re-find theirs by sequence number).
     fn compact(&self) {
+        *self.live_index.borrow_mut() = None;
         {
             let mut entries = self.entries.borrow_mut();
             entries.retain(Entry::is_live);
@@ -351,6 +449,25 @@ impl Table {
             slots[slot] = pos as u32;
         }
         *self.slots.borrow_mut() = slots;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LiveIndex;
+
+    #[test]
+    fn successors_survive_empty_words_and_root_growth() {
+        let mut index = LiveIndex::full(4096);
+        for pos in 1..4096 {
+            index.remove(pos);
+        }
+        index.insert(4096);
+        assert_eq!(index.successor(0), Some(0));
+        assert_eq!(index.successor(1), Some(4096));
+        index.remove(0);
+        assert_eq!(index.successor(0), Some(4096));
+        assert_eq!(index.successor(4097), None);
     }
 }
 

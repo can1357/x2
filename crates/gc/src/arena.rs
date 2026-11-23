@@ -561,8 +561,10 @@ pub struct Arenas {
     open: usize,
     /// Decommitted chunks below `table.len()`, reusable by any class.
     free_chunks: Vec<usize>,
-    /// Empty committed chunks, with no descriptor or published slots.
-    cached_chunks: Vec<usize>,
+    /// Empty committed chunks. Keeping the unpublished descriptor across an empty/reuse
+    /// cycle lets a same-class refill reuse both it and its bitmap allocation.
+    #[expect(clippy::vec_box, reason = "recycle the descriptor allocation as well as its bitmaps")]
+    cached_chunks: Vec<Box<Arena>>,
     /// Per class, the arenas a sweep left with free slots, not yet given to a cursor.
     available: [Vec<usize>; CLASS_COUNT],
     /// Arenas that may hold young objects, from allocation or finalizer rescue.
@@ -821,8 +823,15 @@ impl Arenas {
 
     /// Reuses a committed empty chunk, or commits one, as an arena of `class`.
     fn open_arena(&mut self, class: SizeClass) -> Result<NonNull<Arena>, HeapError> {
-        let chunk = if let Some(chunk) = self.cached_chunks.pop() {
-            chunk
+        let arena = if let Some(mut arena) = self.cached_chunks.pop() {
+            if arena.class == class {
+                arena.bits.fill(0);
+                arena.young = false;
+                arena.available = None;
+            } else {
+                *arena = Arena::new(arena.base, arena.chunk, class);
+            }
+            arena
         } else {
             let chunk = match self.free_chunks.pop() {
                 Some(chunk) => chunk,
@@ -843,12 +852,12 @@ impl Arenas {
                 self.region.commit(chunk * ARENA_SIZE, count * ARENA_SIZE)?;
                 self.committed_end += count;
             }
-            chunk
+            // SAFETY: chunk < chunk_capacity, inside the reservation.
+            let base = unsafe { self.region.base().add(chunk * ARENA_SIZE) };
+            Box::new(Arena::new(base, chunk, class))
         };
-        let offset = chunk * ARENA_SIZE;
-        // SAFETY: chunk < chunk_capacity, so the chunk lies inside the reservation.
-        let base = unsafe { self.region.base().add(offset) };
-        let arena = Box::into_raw(Box::new(Arena::new(base, chunk, class)));
+        let chunk = arena.chunk;
+        let arena = Box::into_raw(arena);
         if chunk == self.table.len() {
             self.table.push(arena);
         } else {
@@ -859,7 +868,7 @@ impl Arenas {
         Ok(unsafe { NonNull::new_unchecked(arena) })
     }
 
-    /// Frees the empty arena's descriptor, then caches the chunk or decommits it.
+    /// Caches the empty arena or returns its descriptor and committed pages.
     fn close_arena(&mut self, chunk: usize, cache_chunks: usize, poison: bool) {
         let arena = self.table[chunk];
         // A minor may empty a retained arena before a cursor reuses its free slots.
@@ -875,7 +884,7 @@ impl Arenas {
         }
         self.table[chunk] = ptr::null_mut();
         // SAFETY: the entry came from `Box::into_raw`, and it was just removed from the table.
-        drop(unsafe { Box::from_raw(arena) });
+        let descriptor = unsafe { Box::from_raw(arena) };
         self.open -= 1;
         if self.cached_chunks.len() < cache_chunks {
             if poison {
@@ -890,7 +899,7 @@ impl Arenas {
                         .write_bytes(POISON, ARENA_SIZE);
                 }
             }
-            self.cached_chunks.push(chunk);
+            self.cached_chunks.push(descriptor);
         } else {
             self.decommit_chunk(chunk);
         }
@@ -899,8 +908,8 @@ impl Arenas {
     /// Returns committed empty chunks beyond `keep` to the system.
     pub fn trim_cache(&mut self, keep: usize) {
         while self.cached_chunks.len() > keep {
-            let chunk = self.cached_chunks.pop().expect("an excess chunk");
-            self.decommit_chunk(chunk);
+            let arena = self.cached_chunks.pop().expect("an excess chunk");
+            self.decommit_chunk(arena.chunk);
         }
     }
 
@@ -936,6 +945,7 @@ impl Arenas {
     pub fn side_bytes(&self) -> usize {
         let descriptors: usize = self
             .arenas()
+            .chain(self.cached_chunks.iter().map(Box::as_ref))
             .map(|arena| size_of::<Arena>() + arena.bits.len() * size_of::<u64>())
             .sum();
         let lists: usize = self.available.iter().map(Vec::capacity).sum::<usize>()

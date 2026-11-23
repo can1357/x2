@@ -1787,6 +1787,22 @@ let conversions = 0;
 check(String({ toString() { conversions++; return "verbatim"; } }) === "verbatim" && conversions === 1,
       "observable object conversion");
 
+// The same size-read site observes a mutating table, then a guest accessor. Neither
+// the result nor the receiver's getset descriptor can be treated as a constant.
+const measured = new Map();
+let reads = 0;
+const other = { get size() { return ++reads; } };
+function sizes(n) {
+    let sum = 0;
+    for (let i = 0; i < n; ++i) {
+        measured.set(i, true);
+        const receiver = i < 96 ? measured : other;
+        sum += receiver.size;
+    }
+    return sum;
+}
+check(sizes(128) === (96 * 97 + 32 * 33) / 2 && reads === 32, "guarded collection size");
+
 check(hot(160) === 12752, "hot collection sum");
 console.log("collection natives ok");
 "#

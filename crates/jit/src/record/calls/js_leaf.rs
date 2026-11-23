@@ -86,8 +86,8 @@ pub(super) fn record(
         } else {
             let id = match leaf {
                 JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::SetHas => natives::JS_COLLECTION_READ,
-                JsLeaf::MapSet | JsLeaf::SetAdd => natives::JS_COLLECTION_STORE,
-                JsLeaf::SetDelete => natives::JS_COLLECTION_DELETE,
+                JsLeaf::MapSet | JsLeaf::SetAdd | JsLeaf::IteratorNext => natives::JS_COLLECTION_STORE,
+                JsLeaf::MapDelete | JsLeaf::SetDelete => natives::JS_COLLECTION_DELETE,
                 _ => natives::JS_LEAF,
             };
             let can_count = leaf == JsLeaf::StringSplit && args.len() <= 1;
@@ -319,7 +319,8 @@ fn inline_receiver(
         return Ok(None);
     };
     match leaf {
-        JsLeaf::ArrayPush if args.len() == 1 && Gc::<List>::exact(receiver).is_some() => {
+        JsLeaf::ArrayPush if args.len() == 1 && Gc::<List>::exact(receiver)
+            .is_some_and(|items| list::len(items) < list::capacity(items)) => {
             let items = rec.get(slot)?;
             access::guard_dense_list(rec, items)?;
             let item = value_ref(rec, args.start)?;

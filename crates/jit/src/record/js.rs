@@ -1583,6 +1583,27 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, value);
         return Ok(());
     }
+    // Only a native data descriptor on the exact collection wins over every instance
+    // property. A replacement descriptor invalidates the guarded type version.
+    if string::narrow_units(&text) == Some(b"size")
+        && js_uses_py_attr(rec, object)
+        && let Ok(objects::attrs::LoadPlan::NativeGetter { type_version, descriptor }) =
+            objects::attrs::probe_load(access::runtime_mut(rec), object, name)
+        && type_version != 0
+        && let Some(leaf) = js_runtime::JsLeaf::size_getter(descriptor)
+        && leaf.accepts(access::runtime(rec), object, Value::UNDEFINED, Value::UNDEFINED)
+    {
+        let receiver = rec.get(insn.b)?;
+        access::guard_type_version(rec, receiver, type_version)?;
+        let receiver = rec.boxed(receiver)?;
+        let selector = rec.ki64(leaf as i64)?;
+        let undef = rec.kval(Value::UNDEFINED)?;
+        let value = helpers::call(rec, helpers::natives::JS_COLLECTION_READ, &[selector, receiver, undef, undef])?;
+        let unbound = rec.kval(Value::UNBOUND)?;
+        rec.guard(IrOp::NE, value, unbound)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
     if js_uses_py_attr(rec, object) && access::js_load_attr(rec, insn, object)? {
         return Ok(());
     }

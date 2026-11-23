@@ -562,12 +562,8 @@ pub(crate) fn syntax_error(rt: &mut Rt, message: impl core::fmt::Display) -> obj
 /// Fills a namespace dict with native functions created from `defs` (receiver `None`).
 pub(crate) fn add_natives(rt: &mut Rt, target: Gc<Dict>, defs: &'static [MethodDef]) -> PyResult<()> {
     for def in defs {
+        let key = name(rt, def.name)?;
         let function = descr::new_native_function(rt, def, Value::NONE)?;
-        let key = new_str(rt, def.name)?;
-        let key = match Gc::<Str>::exact(key) {
-            Some(text) => intern::intern(rt, text)?,
-            None => key,
-        };
         dict::setitem(rt, target, key, function)?;
     }
     Ok(())

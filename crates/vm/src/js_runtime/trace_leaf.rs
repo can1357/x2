@@ -40,6 +40,15 @@ pub enum JsLeaf {
     MapGet,
     MapSet,
     MapHas,
+    MapDelete,
+    MapKeys,
+    MapValues,
+    MapEntries,
+    MapSize,
+    SetKeys,
+    SetEntries,
+    SetSize,
+    IteratorNext,
     SetAdd,
     SetHas,
     SetDelete,
@@ -111,6 +120,10 @@ impl JsLeaf {
                 "get" => MapGet,
                 "set" => MapSet,
                 "has" => MapHas,
+                "delete" => MapDelete,
+                "keys" => MapKeys,
+                "values" => MapValues,
+                "entries" | "__iter__" => MapEntries,
                 _ => return None,
             }
         } else if in_table(collections::SET_METHODS) {
@@ -118,11 +131,36 @@ impl JsLeaf {
                 "add" => SetAdd,
                 "has" => SetHas,
                 "delete" => SetDelete,
+                "keys" | "values" | "__iter__" => SetKeys,
+                "entries" => SetEntries,
                 _ => return None,
             }
+        } else if in_table(collections::ITERATOR_METHODS) && def.name == "next" {
+            IteratorNext
         } else {
             return None;
         })
+    }
+
+    /// The exact Map/Set getset descriptor selected by the attribute lookup plan.
+    pub fn size_getter(descriptor: Value) -> Option<Self> {
+        let def = objects::descr::native_def(descriptor)?;
+        if def.name != "size" {
+            return None;
+        }
+        let ptr = core::ptr::from_ref(def);
+        if collections::MAP_METHODS.as_ptr_range().contains(&ptr) {
+            Some(Self::MapSize)
+        } else if collections::SET_METHODS.as_ptr_range().contains(&ptr) {
+            Some(Self::SetSize)
+        } else {
+            None
+        }
+    }
+
+    const fn map(self) -> bool {
+        use JsLeaf::*;
+        matches!(self, MapGet | MapSet | MapHas | MapDelete | MapKeys | MapValues | MapEntries | MapSize)
     }
 
     /// The builtin's ordinary positional receiver (unlike bound collection descriptors).
@@ -136,7 +174,7 @@ impl JsLeaf {
     /// Whether the operation uses an exact Map or Set receiver's storage.
     pub const fn collection(self) -> bool {
         use JsLeaf::*;
-        matches!(self, MapGet | MapSet | MapHas | SetAdd | SetHas | SetDelete)
+        self.map() || matches!(self, SetAdd | SetHas | SetDelete | SetKeys | SetEntries | SetSize)
     }
 
     /// Number of arguments examined (not including the receiver). `None` is truly variadic.
@@ -144,7 +182,8 @@ impl JsLeaf {
         use JsLeaf::*;
         match self {
             Min | Max | ArrayPush => None,
-            ArrayPop | StringUpper | StringLower => Some(0),
+            ArrayPop | StringUpper | StringLower | MapKeys | MapValues | MapEntries | MapSize
+            | SetKeys | SetEntries | SetSize | IteratorNext => Some(0),
             Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringSlice | ObjectHasOwn
             | StringSplit | StringPadStart | StringPadEnd | MapSet => Some(2),
             _ => Some(1),
@@ -178,9 +217,12 @@ impl JsLeaf {
                         && !(self == ObjectHasOwn && (object.is_none() || object.is_undefined())),
                 }
             }
-            MapGet | MapHas | MapSet | SetAdd | SetHas | SetDelete => {
-                let map = matches!(self, MapGet | MapHas | MapSet);
-                collections::trace_storage(rt, receiver, map)
+            IteratorNext => collections::is_iterator(rt, receiver),
+            MapKeys | MapValues | MapEntries | MapSize | SetKeys | SetEntries | SetSize => {
+                collections::trace_storage(rt, receiver, self.map()).is_some()
+            }
+            MapGet | MapHas | MapSet | MapDelete | SetAdd | SetHas | SetDelete => {
+                collections::trace_storage(rt, receiver, self.map())
                     .is_some_and(|storage| collections::trace_probe(rt, storage, a0).is_some())
             }
             Min | Max => false,
@@ -238,6 +280,7 @@ impl JsLeaf {
             StringIndexOf => protos::string_index_of(rt, Value::NONE, &method),
             StringSlice => protos::string_slice(rt, Value::NONE, &method),
             ObjectKeys => globals::object_keys(rt, Value::NONE, &args),
+            IteratorNext => collections::iterator_next(rt, receiver),
             _ => unreachable!("fixed JS leaf"),
         }
     }
@@ -283,8 +326,7 @@ impl JsLeaf {
 
     fn run_collection(self, rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value> {
         use JsLeaf::*;
-        let map = matches!(self, MapGet | MapHas | MapSet);
-        let Some(storage) = collections::trace_storage(rt, this, map) else {
+        let Some(storage) = collections::trace_storage(rt, this, self.map()) else {
             return Ok(Value::UNBOUND);
         };
         Ok(match self {
@@ -300,7 +342,11 @@ impl JsLeaf {
                 result?;
                 this
             }
-            SetDelete => collections::trace_delete(rt, storage, key)
+            MapKeys | SetKeys => return collections::new_iterator(rt, this, collections::Pick::Keys),
+            MapValues => return collections::new_iterator(rt, this, collections::Pick::Values),
+            MapEntries | SetEntries => return collections::new_iterator(rt, this, collections::Pick::Entries),
+            MapSize | SetSize => collections::trace_size(storage),
+            MapDelete | SetDelete => collections::trace_delete(rt, storage, key)
                 .map_or(Value::UNBOUND, Value::from_bool),
             _ => unreachable!("collection JS leaf"),
         })

@@ -27,7 +27,7 @@ use table::{Key, Table};
 use super::ops_helpers::{get_elem, lookup_array_index};
 use super::{
     JS_MAP_TYPE, JS_SET_TYPE, call_this, int_value, is_callable, is_js_instance, name, new_str,
-    put, registered, type_error, type_rt,
+    registered, type_error, type_rt,
 };
 use crate::registry::TypeKey;
 use crate::state::VmThread;
@@ -42,7 +42,7 @@ static MAP_ITERATOR_TYPE: TypeKey = TypeKey::new("js.MapIterator");
 /// `Set.prototype.values()` and friends.
 static SET_ITERATOR_TYPE: TypeKey = TypeKey::new("js.SetIterator");
 
-/// Creates `Map`, `Set` and their iterators.
+/// Creates the public `Map` and `Set` classes; private namespaces are built on first use.
 pub fn install(vm: &mut VmThread) -> PyResult<()> {
     for (key, name, fields, methods) in [
         (&JS_MAP_TYPE, "Map", 1, MAP_METHODS),
@@ -65,36 +65,46 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         )?;
         vm.register_type(key, ty);
     }
-    for (key, name, methods) in [
-        (&TABLE_TYPE, "CollectionTable", &[] as &[MethodDef]),
-        (&MAP_ITERATOR_TYPE, "MapIterator", ITERATOR_METHODS),
-        (&SET_ITERATOR_TYPE, "SetIterator", ITERATOR_METHODS),
-    ] {
-        let base = vm.rt.ty(BuiltinType::Object);
-        let ty = typeops::new_static_type(
-            &mut vm.rt,
-            &typeops::StaticTypeSpec {
-                name,
-                module: "js",
-                doc: None,
-                layout: native::layout(0),
-                flags: TypeFlags::NONE,
-                methods,
-            },
-            &[base],
-        )?;
-        if !methods.is_empty() {
-            ty.iternext.set(Some(iterator_step as IterNextFn));
-        }
-        vm.register_type(key, ty);
-    }
     Ok(())
 }
 
-/// Gives `Map`, `Set` and their iterators their symbol-keyed members once the well-known
+/// The private table and iterator types aren't reachable from the globals. Publish a type
+/// only after its namespace is complete, so a failed allocation can be retried.
+#[cold]
+fn make_private_type(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Gc<Type>> {
+    let (name, tag) = if core::ptr::eq(key, &TABLE_TYPE) {
+        ("CollectionTable", None)
+    } else if core::ptr::eq(key, &MAP_ITERATOR_TYPE) {
+        ("MapIterator", Some("Map Iterator"))
+    } else {
+        debug_assert!(core::ptr::eq(key, &SET_ITERATOR_TYPE));
+        ("SetIterator", Some("Set Iterator"))
+    };
+    let base = rt.ty(BuiltinType::Object);
+    let ty = typeops::new_static_type(rt, &typeops::StaticTypeSpec {
+        name,
+        module: "js",
+        doc: None,
+        layout: native::layout(0),
+        flags: TypeFlags::NONE,
+        methods: if tag.is_some() { ITERATOR_METHODS } else { &[] },
+    }, &[base])?;
+    if let Some(tag) = tag {
+        ty.iternext.set(Some(iterator_step as IterNextFn));
+        super::iterators::install_iterator_symbols(rt, ty, tag)?;
+    }
+    super::vm_of(rt).register_type(key, ty);
+    Ok(ty)
+}
+
+fn private_type(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Gc<Type>> {
+    type_rt(rt, key).map_or_else(|| make_private_type(rt, key), Ok)
+}
+
+/// Gives `Map` and `Set` their symbol-keyed members once the well-known
 /// symbols exist. Like the other native classes, each class is its own prototype: its
 /// namespace stores `Symbol.toStringTag` and `Symbol.iterator`, the very `entries`
-/// (`Map`) or `values` (`Set`) descriptor, and for an iterator its `__iter__` (itself).
+/// (`Map`) or `values` (`Set`) descriptor.
 ///
 /// # Errors
 /// Raises when a type or method is missing; propagates allocation failures.
@@ -109,10 +119,6 @@ pub(super) fn install_symbols(rt: &mut Rt) -> PyResult<()> {
         dict::setitem(rt, namespace, iterator_key, method)?;
         let tag = new_str(rt, tag)?;
         dict::setitem(rt, namespace, tag_key, tag)?;
-    }
-    for (key, tag) in [(&MAP_ITERATOR_TYPE, "Map Iterator"), (&SET_ITERATOR_TYPE, "Set Iterator")] {
-        let ty = registered(rt, key)?;
-        super::iterators::install_iterator_symbols(rt, ty, tag)?;
     }
     Ok(())
 }
@@ -140,7 +146,7 @@ fn storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 #[cold]
 fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let ty = registered(rt, &TABLE_TYPE)?;
+    let ty = private_type(rt, &TABLE_TYPE)?;
     let fresh = native::alloc(rt, ty, Table::default())?;
     instance::set_field(rt, this, STORAGE, fresh);
     Ok(fresh)
@@ -153,7 +159,9 @@ pub(super) fn load_method(rt: &mut Rt, this: Value, key: Value) -> PyResult<Opti
         return Ok(None);
     }
     let ty = rt.type_of(this);
-    if Some(ty) != type_rt(rt, &JS_MAP_TYPE) && Some(ty) != type_rt(rt, &JS_SET_TYPE) {
+    if Some(ty) != type_rt(rt, &JS_MAP_TYPE) && Some(ty) != type_rt(rt, &JS_SET_TYPE)
+        && !is_iterator(rt, this)
+    {
         return Ok(None);
     }
     if let attrs::MethodPlan::Method { function, .. } = attrs::probe_method(rt, this, key)?
@@ -367,7 +375,7 @@ fn set_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> P
 
 /// What an iterator yields per entry.
 #[derive(Clone, Copy)]
-enum Pick {
+pub(super) enum Pick {
     Keys,
     Values,
     Entries,
@@ -390,16 +398,16 @@ unsafe impl NativeObject for Iter {
     }
 }
 
-static ITERATOR_METHODS: &[MethodDef] = &[
+pub(super) static ITERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("__iter__", NativeFn::NoArgs(iterator_iter)),
     MethodDef::method("__next__", NativeFn::NoArgs(iterator_dunder_next)),
     MethodDef::method("next", NativeFn::JsNoArgs(iterator_next)),
 ];
 
-fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Value> {
+pub(super) fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Value> {
     let target = storage(rt, this)?;
     let key = if is_map(rt, this) { &MAP_ITERATOR_TYPE } else { &SET_ITERATOR_TYPE };
-    let ty = registered(rt, key)?;
+    let ty = private_type(rt, key)?;
     let iterator = Iter { table: target, pick, cursor: Cell::new(Cursor::default()), done: Cell::new(false) };
     native::alloc(rt, ty, iterator)
 }
@@ -441,13 +449,9 @@ fn iterator_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// JS `next()`: a `{ value, done }` result.
-fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(super) fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let item = iterator_step(rt, this)?;
-    let result = dict::new(rt)?;
-    let storage = Gc::<Dict>::exact(result).expect("fresh dict");
-    put(rt, storage, "value", item.unwrap_or(Value::UNDEFINED))?;
-    put(rt, storage, "done", Value::from_bool(item.is_none()))?;
-    Ok(result)
+    super::iterator_result(rt, item.unwrap_or(Value::UNDEFINED), item.is_none())
 }
 
 /// Whether `value` is a JS `Map`.
@@ -489,6 +493,10 @@ pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     // SAFETY: the exact collection type has a trailing storage field.
     let storage = unsafe { instance::field_unchecked(this, STORAGE) };
     native::get::<Table>(&storage).is_some().then_some(storage)
+}
+
+pub(super) fn trace_size(storage: Value) -> Value {
+    int_value(table::of(&storage).len() as i64)
 }
 
 pub(super) fn trace_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {

@@ -244,6 +244,7 @@ pub(super) fn array_push_items(rt: &mut Rt, items: Gc<List>, args: &[Value]) -> 
     if list::is_js_locked(items) {
         return array_props::locked_push(rt, items, args).map(index_value);
     }
+    list::reserve_js_push(rt, items, args.len())?;
     match args {
         [] => {}
         [value] => list::append(rt, items, *value)?,

@@ -595,6 +595,21 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
     Ok(())
 }
 
+/// Reserves for a JavaScript push. Grow from the old capacity rather than from the
+/// requested length, so a bulk push does not reserve another half of its argument range.
+#[inline]
+pub fn reserve_js_push(rt: &mut Rt, list: Gc<List>, count: usize) -> PyResult<()> {
+    let capacity = list.cap.get();
+    if count > capacity - len(list) {
+        let required = len(list).checked_add(count)
+            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+        let target = capacity.saturating_add(capacity / 2);
+        let max = isize::MAX as usize / size_of::<Value>();
+        reserve(rt, list, required.max(if target <= max { target } else { 0 }))?;
+    }
+    Ok(())
+}
+
 /// Appends one value, growing storage geometrically.
 ///
 /// The common case, a free slot in the current storage, is a capacity compare and a store
