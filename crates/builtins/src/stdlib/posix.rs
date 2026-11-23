@@ -15,17 +15,25 @@ pub(crate) mod fd;
 mod filesystem;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(not(target_os = "emscripten"))]
 mod metadata;
 mod paths;
 mod platform;
+#[cfg(not(target_os = "emscripten"))]
 mod process;
 mod records;
+#[cfg(not(target_os = "emscripten"))]
 mod spawn;
+#[cfg(not(target_os = "emscripten"))]
 mod terminal;
+#[cfg(not(target_os = "emscripten"))]
 mod vectored;
 
+#[cfg(not(target_os = "emscripten"))]
 pub use descriptors::ATFORK_STATE;
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) use descriptors::after_fork_child;
+#[cfg(not(target_os = "emscripten"))]
 pub use descriptors::{capi_after_fork_child, capi_after_fork_parent, capi_before_fork};
 pub use directories::{DIR_ENTRY, SCANDIR_ITERATOR};
 pub use records::{
@@ -57,10 +65,15 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     records::install(vm, module)?;
     filesystem::install(vm, module)?;
     directories::install(vm, module)?;
+    #[cfg(not(target_os = "emscripten"))]
     spawn::install(vm, module)?;
+    #[cfg(not(target_os = "emscripten"))]
     process::install(vm, module)?;
+    #[cfg(not(target_os = "emscripten"))]
     vectored::install(vm, module)?;
+    #[cfg(not(target_os = "emscripten"))]
     metadata::install(vm, module)?;
+    #[cfg(not(target_os = "emscripten"))]
     terminal::install(vm, module)?;
     paths::install(vm, module)?;
     #[cfg(target_os = "linux")]

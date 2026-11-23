@@ -25,6 +25,9 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+# Browser playground dependencies
+/crates/browser/playground/node_modules/
+
 # C build artifacts
 *.o
 *.a

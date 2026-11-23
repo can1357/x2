@@ -21,6 +21,7 @@ mod verify;
 
 pub use log::{CollectionLog, CollectionRecord};
 
+#[cfg(not(target_os = "emscripten"))]
 use core::arch::naked_asm;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
@@ -79,6 +80,7 @@ pub const PAUSE_BUCKETS: usize = 32;
 /// How many times its pages a large buffer that replaces an outgrown one reserves: a buffer
 /// that keeps growing (a list being filled) then grows in place up to eight times its size,
 /// leaving no dead copy behind on the way. Untouched pages are address space only.
+#[cfg(not(target_os = "emscripten"))]
 const GROWN_RESERVE: usize = 8;
 
 /// Maximum size of one contiguous refill grant, in slots.
@@ -108,7 +110,10 @@ impl Default for HeapConfig {
     fn default() -> Self {
         let fixed = fixed_budget_bytes();
         Self {
+            #[cfg(not(target_os = "emscripten"))]
             reserve_bytes: 64 << 30,
+            #[cfg(target_os = "emscripten")]
+            reserve_bytes: 64 << 20,
             budget_bytes: fixed.unwrap_or(DEFAULT_BUDGET),
             max_budget_bytes: fixed.unwrap_or(DEFAULT_MAX_BUDGET),
             major_growth_percent: 50,
@@ -333,6 +338,7 @@ impl Heap {
     /// Creates an empty heap, reserving its arena address space below `2**47`. The first
     /// heap of the process also fixes glibc's mmap threshold (`scratch::fix_mmap_threshold`).
     pub fn new(config: HeapConfig) -> Result<Self, HeapError> {
+        #[cfg(not(target_os = "emscripten"))]
         crate::scratch::fix_mmap_threshold();
         let mut heap = Self {
             cursors: [[Cursor::EMPTY; CLASS_COUNT]; 2],
@@ -992,6 +998,22 @@ impl Heap {
         )
     }
 
+    #[cfg(target_os = "emscripten")]
+    #[cold]
+    #[inline(never)]
+    unsafe extern "C-unwind" fn alloc_slow_entry(
+        heap: *mut c_void,
+        ty: *mut OpaqueType,
+        size: usize,
+        flags: AllocationFlags,
+        out: *mut c_void,
+    ) {
+        let floor = NativeFloor::capture();
+        // SAFETY: caller supplies the heap and result slot; the stack anchor lives through
+        // the slow allocation and any Asyncify scans it performs.
+        unsafe { Self::alloc_slow_at(heap, ty, size, flags, out, floor.address().cast()) };
+    }
+
     #[cold]
     unsafe extern "C-unwind" fn alloc_slow_at(
         heap: *mut c_void,
@@ -1060,11 +1082,14 @@ impl Heap {
                 // instead of leaving a dead copy behind; one that already outgrew a
                 // reservation is growing for real and reserves `GROWN_RESERVE` times. Untouched
                 // pages cost no memory.
+                #[cfg(not(target_os = "emscripten"))]
                 let reserve = match kind {
                     ObjKind::Buffer if self.regrowing => bytes.saturating_mul(GROWN_RESERVE),
                     ObjKind::Buffer => bytes.saturating_mul(2),
                     _ => bytes,
                 };
+                #[cfg(target_os = "emscripten")]
+                let reserve = bytes;
                 // Byte strings, strs and big ints hold no references in their content
                 // (at most a subclass instance's few trailing fields): marking costs nothing.
                 let leaf = matches!(kind, ObjKind::Str | ObjKind::Bytes | ObjKind::BigInt);

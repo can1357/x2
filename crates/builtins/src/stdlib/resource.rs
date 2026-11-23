@@ -210,7 +210,7 @@ fn limit_arg(rt: &mut Rt, value: Value) -> PyResult<libc::rlim_t> {
 fn limits_arg(rt: &mut Rt, limits: Value) -> PyResult<libc::rlimit> {
     let items = objects::typeops::sequence_tuple(rt, limits)?;
     let items = objects::Gc::<objects::tuple::Tuple>::downcast(items)
-        .ok_or_else(|| super::posixsubprocess::internal(rt, "limits tuple"))?;
+        .ok_or_else(|| super::clinic::internal(rt, "limits tuple"))?;
     if objects::tuple::len(items) != 2 {
         return Err(rt.raise(Exc::ValueError, "expected a tuple of 2 integers"));
     }
@@ -273,7 +273,7 @@ pub(crate) fn rusage_value(rt: &mut Rt, usage: &libc::rusage) -> PyResult<Value>
     let vm = unsafe { VmThread::from_rt(rt) };
     let ty = vm
         .registered_type(&STRUCT_RUSAGE)
-        .ok_or_else(|| super::posixsubprocess::internal(&mut vm.rt, "struct_rusage"))?;
+        .ok_or_else(|| super::clinic::internal(&mut vm.rt, "struct_rusage"))?;
     structseq::new(&mut vm.rt, ty, &values)
 }
 

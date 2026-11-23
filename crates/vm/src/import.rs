@@ -80,7 +80,8 @@ static STDLIB: LazyLock<Stdlib> = LazyLock::new(|| {
 /// The standard library directory, resolved once per process (ADR 0176).
 ///
 /// `X2_STDLIB` when set, else the `lib/python3.15` of the installation the binary belongs
-/// to ([`crate::program::install`]), else the build-time pin of the oracle's standard library.
+/// to ([`crate::program::install`]), else the build-time pin of the oracle's standard library
+/// (the virtual `/lib/python3.15` directory in the browser).
 pub fn default_stdlib_path() -> &'static Path {
     &STDLIB.path
 }
@@ -769,6 +770,13 @@ fn acquire_module_lock(vm: &mut VmThread, name: &str) -> PyResult<bool> {
             locks::Take::Wait(key) => {
                 let waited = vm.park(Some(key), None);
                 vm.module_locks_mut().end_wait(name, me);
+                #[cfg(target_os = "emscripten")]
+                if waited == Wait::Unavailable {
+                    return Err(vm.rt.raise(
+                        Exc::RuntimeError,
+                        "cannot wait for a module lock in the browser",
+                    ));
+                }
                 if waited == Wait::Interrupted {
                     vm.service_poll()?;
                 }
@@ -2892,6 +2900,18 @@ fn execute_source(vm: &mut VmThread, object: Value, path: &Path) -> PyResult<()>
     let name = attribute::getattr_opt(&mut vm.rt, object, name_key)?.and_then(text);
     let filename = module_code_filename(name.as_deref(), path);
     let options = source::compile_options(vm);
+    #[cfg(target_os = "emscripten")]
+    if name.as_deref() == Some("linecache")
+        && owned::is_module_file("linecache", path)
+        && options == compiler::Options::default()
+        && !vm.has_audit_callbacks()
+    {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/linecache.x2c"));
+        let blob = compiler::cache::Blob::from_static(bytes)
+            .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+        let code = vm.load_blob(blob)?;
+        return execute_code(vm, object, code);
+    }
     let code = source::compile_module(vm, path, &filename, name.as_deref(), &options)?;
     execute_code(vm, object, code)
 }
@@ -3156,13 +3176,13 @@ fn compile_ts_input(
     };
     crate::source::compile_ts_module(vm, path, filename, variant, source, |vm, raw| {
         let source = ts_source_text(vm, raw, path)?;
-        compile_ts_text(vm, &source, filename)
+        compile_ts_source(vm, &source, filename)
     })
 }
 
 /// Compiles the `TypeScript`/`JavaScript` module `source`, read from `filename`, with the JSX
 /// options in effect; a rejected program raises `SyntaxError`.
-fn compile_ts_text(
+pub fn compile_ts_source(
     vm: &mut VmThread,
     source: &str,
     filename: &str,
@@ -3170,6 +3190,7 @@ fn compile_ts_text(
     ts::compile_module(source, filename, crate::js_runtime::tsconfig::jsx_options())
         .map_err(|error| ts_syntax_error(vm, &error, source, filename))
 }
+
 
 /// Raises the `SyntaxError(message, (filename, lineno, offset, text))` of a rejected
 /// `TypeScript`/`JavaScript` `source` read from `filename`.

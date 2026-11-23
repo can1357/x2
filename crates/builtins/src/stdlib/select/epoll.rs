@@ -9,7 +9,8 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::super::socket::{bind, c_int as c_int_arg, errno, time_ns, u32_mask};
+use super::super::clinic::{bind_keywords as bind, required_c_int as c_int_arg};
+use super::super::socket::{errno, time_ns, u32_mask};
 use super::{check_signals, deadline_after, file_descriptor, milliseconds, os_error, remaining};
 use crate::stdlib::release;
 

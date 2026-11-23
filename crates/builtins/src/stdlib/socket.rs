@@ -19,6 +19,8 @@ use vm::{StateKey, TypeKey, VmThread};
 
 use crate::stdlib::release;
 
+use super::clinic::{bind_keywords as bind, bounded_unsigned as unsigned, required_c_int as c_int};
+
 mod address;
 mod constants;
 mod message;
@@ -244,27 +246,6 @@ fn timeout_value(nanoseconds: i64) -> Value {
     }
 }
 
-/// Converts an argument like the `PyArg` `i` format (`int` via `__index__`).
-pub(super) fn c_int(rt: &mut Rt, value: Value) -> PyResult<i32> {
-    let integer = number::index(rt, value)?;
-    let Some(number) = int::to_i64(integer) else {
-        return Err(rt.raise(
-            Exc::OverflowError,
-            "Python int too large to convert to C long",
-        ));
-    };
-    i32::try_from(number).map_err(|_| {
-        rt.raise(
-            Exc::OverflowError,
-            if number > 0 {
-                "signed integer is greater than maximum"
-            } else {
-                "signed integer is less than minimum"
-            },
-        )
-    })
-}
-
 /// Converts an argument like the `PyArg` `n` format (`Py_ssize_t`).
 fn ssize(rt: &mut Rt, value: Value) -> PyResult<isize> {
     let integer = number::index(rt, value)?;
@@ -295,23 +276,6 @@ pub(super) fn u32_mask(rt: &mut Rt, value: Value) -> PyResult<u32> {
     })
 }
 
-/// Converts a non-negative integer no larger than `limit` (CPython's unsigned converters).
-pub(super) fn unsigned(rt: &mut Rt, value: Value, limit: u64, target: &str) -> PyResult<u64> {
-    let integer = number::index(rt, value)?;
-    if int::is_negative(integer) {
-        return Err(rt.raise(Exc::ValueError, "Cannot convert negative int"));
-    }
-    int::to_i64(integer)
-        .map(|number| number as u64)
-        .filter(|&number| number <= limit)
-        .ok_or_else(|| {
-            rt.raise(
-                Exc::OverflowError,
-                format!("Python int too large for C {target}"),
-            )
-        })
-}
-
 /// Encodes a `str` with the filesystem encoding (`surrogateescape`), or `None` for others.
 fn fs_encode(rt: &mut Rt, value: Value) -> PyResult<Option<Vec<u8>>> {
     let Some(text) = Gc::<string::Str>::downcast(value) else {
@@ -325,69 +289,6 @@ fn fs_encode(rt: &mut Rt, value: Value) -> PyResult<Option<Vec<u8>>> {
 fn fs_decode(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
     let errors = intern::intern_static(rt, "surrogateescape")?;
     objects::bytes::decode(rt, data, Value::MISSING, errors)
-}
-
-/// Binds vectorcall arguments to `parameters`, as `PyArg_ParseTupleAndKeywords` does.
-///
-/// Missing optional parameters stay `Value::MISSING`.
-pub(super) fn bind<const N: usize>(
-    rt: &mut Rt,
-    function: &str,
-    args: &[Value],
-    names: Value,
-    parameters: [&str; N],
-    required: usize,
-) -> PyResult<[Value; N]> {
-    let keywords = Gc::<tuple::Tuple>::downcast(names);
-    let count = keywords.map_or(0, tuple::len);
-    let positional = args.len() - count;
-    if args.len() > N {
-        let quantity = if required == N { "exactly" } else { "at most" };
-        let plural = if N == 1 { "" } else { "s" };
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "{function}() takes {quantity} {N} argument{plural} ({} given)",
-                args.len()
-            ),
-        ));
-    }
-    let mut values = Value::padded::<N>(&args[..positional]);
-    for index in 0..count {
-        let key = tuple::item(keywords.expect("keyword tuple"), index);
-        let Some(slot) = parameters
-            .iter()
-            .position(|parameter| crate::module::name_is(key, parameter))
-        else {
-            let key = Gc::<string::Str>::downcast(key).expect("keyword str");
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!("{function}() got an unexpected keyword argument '{}'", *key),
-            ));
-        };
-        if !values[slot].is_missing() {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "argument for {function}() given by name ('{}') and position ({})",
-                    parameters[slot],
-                    slot + 1
-                ),
-            ));
-        }
-        values[slot] = args[positional + index];
-    }
-    if let Some(index) = (0..required).find(|&index| values[index].is_missing()) {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "{function}() missing required argument '{}' (pos {})",
-                parameters[index],
-                index + 1
-            ),
-        ));
-    }
-    Ok(values)
 }
 
 /// Marks a new descriptor close-on-exec where the kernel call could not do it atomically.

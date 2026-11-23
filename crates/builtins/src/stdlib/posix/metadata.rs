@@ -18,7 +18,7 @@ pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     ] {
         let value = dict::new(&mut vm.rt)?;
         let mapping = Gc::<dict::Dict>::exact(value)
-            .ok_or_else(|| crate::stdlib::posixsubprocess::internal(&mut vm.rt, name))?;
+            .ok_or_else(|| crate::stdlib::clinic::internal(&mut vm.rt, name))?;
         for &(key, number) in table {
             let key = string::from_str(&mut vm.rt, key)?;
             let number = int::from_i64(&mut vm.rt, i64::from(number))?;
@@ -263,7 +263,7 @@ fn flags_arg(rt: &mut Rt, value: Value, function: &str) -> PyResult<u32> {
             Exc::TypeError,
             format!(
                 "{function}() argument 'flags' must be int, not {}",
-                crate::stdlib::posixsubprocess::argument_type(rt, value)
+                crate::stdlib::clinic::argument_type(rt, value)
             ),
         ));
     }
@@ -583,7 +583,7 @@ static FPATHCONF: Signature = Signature {
 
 fn fpathconf(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor, name] = clinic::bind(rt, &FPATHCONF, args, names)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     let name = configuration_name(rt, name, PATHCONF_NAMES)?;
     super::descriptors::clear_errno();
     // SAFETY: scalar arguments.

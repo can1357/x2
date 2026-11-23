@@ -35,8 +35,10 @@
 //! ([`enter_py`], [`push_entry`], generator resumes); every pop uncounts its frame
 //! (`RETURN`, the unwinder, `YIELD`, generator completion, [`pop_entry`]). The failing frame
 //! never exists, so it is not in the traceback (as in CPython). `ENTER` only checks stack
-//! space, the backstop for frames whose `framesize` does not fit the value stack. Native
-//! nesting (F5) is limited separately, by the native stack budget.
+//! space, the backstop for frames whose `framesize` does not fit the value stack. On the
+//! browser, without guard pages, the push verifies the full frame too, so an overflow
+//! cannot publish an incomplete frame to the collector or unwinder. Native nesting (F5)
+//! is limited separately, by the native stack budget.
 //!
 //! **Tops.** A frame's top is `BASE + max(framesize, nargs)`: a call may pass more arguments
 //! than the callee has slots (`*args`), and they stay live until the binder has packed them.
@@ -420,6 +422,19 @@ unsafe fn clear_slots(from: *mut Value, to: *mut Value) {
     }
 }
 
+/// Whether the browser can publish the whole frame, including space for the next header.
+///
+/// # Safety
+/// `th` is the current thread. `base` is a prospective frame's base in its value stack.
+#[cfg(target_os = "emscripten")]
+#[inline(always)]
+pub(crate) unsafe fn entry_fits(th: *const Thread, base: *mut Value, slots: usize) -> bool {
+    // SAFETY: caller contract.
+    let end = unsafe { (*th).stack_end }.addr();
+    let room = end.saturating_sub(base.addr()) / size_of::<Value>();
+    slots + FRAME_HEADER_SLOTS <= room
+}
+
 /// Pushes a Python frame.
 ///
 /// Pushes a `PY` frame for a call handler (F2): the callee's window starts at `window` in
@@ -444,6 +459,15 @@ pub unsafe fn enter_py(
     nargs: usize,
     func: Value,
 ) -> Ctl {
+    #[cfg(target_os = "emscripten")]
+    // SAFETY: caller contract: a complete call window and an exact function.
+    if !unsafe {
+        let function = frame_function(func);
+        entry_fits(st.th, st.base.add(window), function.code().framesize().max(nargs))
+    } {
+        let _ = slow!(st, o, recursion_error(st.th));
+        return Ctl::Raise;
+    }
     // SAFETY: `st.th` is the running thread.
     if !unsafe { push_depth(&mut *st.th) } {
         let _ = slow!(st, o, recursion_error(st.th));
@@ -692,6 +716,11 @@ unsafe fn push_above(
     let base = top.wrapping_add(saved.len() + FRAME_HEADER_SLOTS);
     // The callee's ENTER checks its whole frame; the words written here are checked first.
     let fits = base.wrapping_add(args.len()).addr() <= stack_end.addr();
+    #[cfg(target_os = "emscripten")]
+    // SAFETY: `st.th` is the running thread, and the base is at the checked window.
+    let fits = fits && unsafe {
+        entry_fits(st.th, base, function.code().framesize().max(args.len()))
+    };
     if function.entry().is_null() {
         generic!(st, o);
         // SAFETY: the handler owns the running thread.
@@ -780,6 +809,15 @@ pub(crate) unsafe fn enter_cont_construct(
     instance: Value,
     flags: u16,
 ) -> Ctl {
+    #[cfg(target_os = "emscripten")]
+    // SAFETY: caller contract: a complete call window and an exact function.
+    if !unsafe {
+        let function = frame_function(init);
+        entry_fits(st.th, st.base.add(window + 2), function.code().framesize().max(nargs))
+    } {
+        let _ = slow!(st, o, recursion_error(st.th));
+        return Ctl::Raise;
+    }
     // SAFETY: `st.th` is the running thread.
     if !unsafe { push_depth(&mut *st.th) } {
         let _ = slow!(st, o, recursion_error(st.th));

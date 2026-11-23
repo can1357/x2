@@ -537,6 +537,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_family = "wasm"))]
     fn dfa_snapshot_never_invalidates_a_row_during_prefill() {
         let dfa = crate::dfa::LazyDfa::compile(&parse_hir("a[ab]{9}c"), false).unwrap();
         let snapshot = dfa.build_snapshot(usize::MAX);

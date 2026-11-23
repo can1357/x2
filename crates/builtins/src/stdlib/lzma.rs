@@ -16,8 +16,9 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::bz2::{self, Output};
+use super::bz2;
 use super::clinic::{self, Signature};
+use super::compression::{self, Output};
 use super::release::{self, Detached, HeldBytes, NativeMutex};
 
 /// Registry identity of `_lzma.LZMACompressor`.
@@ -1054,7 +1055,7 @@ static DECOMPRESS: Signature = Signature {
 /// `LZMADecompressor.decompress(data, max_length=-1)`.
 fn decompress_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [data, max] = clinic::bind(rt, &DECOMPRESS, args, names)?;
-    let max = bz2::max_length(rt, max)?;
+    let max = compression::max_length(rt, max)?;
     let held = HeldBytes::new(rt, data)?;
     let object = decompressor(&this);
     let guard = object.lock.lock(rt);

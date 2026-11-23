@@ -919,7 +919,7 @@ fn external_parser(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
 
 fn set_param_entity_parsing(rt: &mut Rt, this: Value, flag: Value) -> PyResult<Value> {
     let parser = state(rt, &this)?;
-    let flag = super::super::socket::c_int(rt, flag)?;
+    let flag = super::super::clinic::required_c_int(rt, flag)?;
     let mut core = parser.core.borrow_mut();
     if core.started {
         return Ok(small(0));
@@ -960,7 +960,7 @@ fn set_reparse(rt: &mut Rt, this: Value, flag: Value) -> PyResult<Value> {
 }
 
 fn threshold(rt: &mut Rt, value: Value) -> PyResult<u64> {
-    super::super::socket::unsigned(rt, value, u64::MAX >> 1, "unsigned long long")
+    super::super::clinic::bounded_unsigned(rt, value, u64::MAX >> 1, "unsigned long long")
 }
 
 fn amplification(rt: &mut Rt, value: Value) -> PyResult<f32> {

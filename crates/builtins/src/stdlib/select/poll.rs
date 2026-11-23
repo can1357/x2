@@ -81,7 +81,7 @@ fn state<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a Poll> {
 }
 
 fn event_mask(rt: &mut Rt, value: Value) -> PyResult<i16> {
-    let mask = super::super::socket::unsigned(rt, value, u64::from(u16::MAX), "unsigned short")?;
+    let mask = super::super::clinic::bounded_unsigned(rt, value, u64::from(u16::MAX), "unsigned short")?;
     Ok(mask as u16 as i16)
 }
 

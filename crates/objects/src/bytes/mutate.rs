@@ -68,8 +68,8 @@ pub(super) fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
             }
         });
     }
-    let index = if key.is_int_or_bool() {
-        key.as_int() as isize
+    let index = if key.is_int_or_bool() && let Ok(index) = isize::try_from(key.as_int()) {
+        index
     } else {
         index_arg(rt, this, key)?
     };
@@ -622,8 +622,8 @@ pub(super) fn take_bytes(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<V
         None => size,
         Some(n) if n.is_none() => size,
         Some(n) => {
-            let n = if n.is_int() {
-                n.as_int() as isize
+            let n = if n.is_int() && let Ok(index) = isize::try_from(n.as_int()) {
+                index
             } else {
                 if rt.type_of(n).slot(Slot::Index).is_none() {
                     return Err(rt.raise(Exc::TypeError, "n must be an integer or None"));

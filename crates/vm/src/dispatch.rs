@@ -1,31 +1,32 @@
-//! The drivers (PLAN.md §2.7, D1, D6): every handler body in [`crate::ops`] wrapped three
-//! ways, all generated from `abi::for_each_op!`:
+//! The drivers (PLAN.md §2.7, D1, D6): every handler body in [`crate::ops`] is wrapped by
+//! drivers generated from `abi::for_each_op!`. Wasm uses only [`run_match`], so it does not
+//! need the tail calls that chain the native handlers.
 //!
-//! - [`THREADED`]: one `extern "rust-preserve-none"` handler per opcode taking
+//! - `THREADED` (native): one `extern "rust-preserve-none"` handler per opcode taking
 //!   `(pc, base, kbase, dispatch, th, ins)`. It runs the body's **fast variant** (D8,
 //!   [`crate::operand::Fast`]) and `become`s the next instruction's handler through `dispatch`
 //!   (the thread's copy of the table, so hooks can rewrite entries in place, D6). Every other
 //!   outcome leaves by tail call to an out-of-line continuation: a bail (`slow::BAIL`) to the
 //!   opcode's **generic variant** (`generic::NAME`: the same body with [`Narrow`] operands,
 //!   slow paths called inline, the unwinder run in place), which re-runs the instruction from
-//!   its first word; a raise to [`raised`]; a completed instruction with a poll pending
-//!   (`slow::POLL_AFTER`) to [`poll_then_next`]. The fast handler therefore has no call and no
+//!   its first word; a raise to `raised`; a completed instruction with a poll pending
+//!   (`slow::POLL_AFTER`) to `poll_then_next`. The fast handler therefore has no call and no
 //!   stack frame on its paths, so it saves none of the pinned state registers.
-//! - [`STEPPING`]: the same bodies, but after every instruction the handler publishes
+//! - `STEPPING`: the same bodies, but after every instruction the handler publishes
 //!   `th.pc`/`th.base` and leaves the driver with [`STEP_EXIT`]; [`execute`] rebuilds `KBASE`
 //!   from the frame's function and re-enters. Used by `--step-reenter` (§2.10 item 2).
-//! - [`COUNTING`] (`--cache-stats`): every entry counts the executed opcode byte, then
-//!   `become`s the [`THREADED`] handler, which continues through the counting table.
-//! - [`STRESS`] (`--deopt-stress`): the quickened bytes' entries flip the thread's seeded coin
+//! - `COUNTING` (`--cache-stats`): every entry counts the executed opcode byte, then
+//!   `become`s the `THREADED` handler, which continues through the counting table.
+//! - `STRESS` (`--deopt-stress`): the quickened bytes' entries flip the thread's seeded coin
 //!   and run either the quickened handler or its canonical opcode's handler (same operands),
 //!   so every quickened instruction's canonical fallback is exercised mid-stream.
-//! - [`RECORDING`] (`--record`, installed while one hot loop is recorded): every entry logs
+//! - `RECORDING` (`--record`, installed while one hot loop is recorded): every entry logs
 //!   the instruction ([`crate::record::before`]), runs its generic variant, logs the outcome
 //!   ([`crate::record::after`]), settles and continues through `dispatch`. When the recording
 //!   ends the thread's table is restored and the entry re-dispatches the instruction.
-//! - [`TRACING`] (while `sys.settrace` & co. are active): every entry publishes the
+//! - `TRACING` (while `sys.settrace` & co. are active): every entry publishes the
 //!   instruction and leaves with [`STEP_EXIT`] without running it; [`execute`] calls
-//!   `trace::before_instruction` and runs that one instruction through its [`STEPPING`]
+//!   `trace::before_instruction` and runs that one instruction through its `STEPPING`
 //!   handler.
 //! - [`run_match`]: the `loop { match }` driver, instantiated for the step-reenter exit and for
 //!   the plain, counting, stress and record modes ([`PLAIN`], [`COUNT`], [`DEOPT`],
@@ -54,33 +55,38 @@
 //! and runs the core opcode's body with [`WideOps`] operands: the same bodies, instantiated
 //! for wide operands in this one cold function.
 //!
-//! **JIT anchors** ([`crate::jit_api`]). The anchor bytes `JLOOP`/`JENTER` a compiled trace
-//! patches over its start instruction have entries of their own: [`anchor`] with
-//! [`ANCHOR_ENTER`] in [`THREADED`] (and so in [`COUNTING`], which forwards to it), with
-//! [`ANCHOR_STRESS`] in [`STRESS`] (enters unless the `--deopt-stress` coin says no), with
-//! [`ANCHOR_SAVED`] in [`STEPPING`] and [`RECORDING`] (never enters; runs the instruction the
-//! anchor replaced). [`TRACING`] keeps its `traced` entry, and `trace_step` runs the anchor
-//! through [`STEPPING`]. In the `match` driver the bytes reach [`reserved`], which bails to the
+//! **Native JIT anchors** ([`crate::jit_api`]). The anchor bytes `JLOOP`/`JENTER` a compiled
+//! trace patches over its start instruction have entries of their own: `anchor` with
+//! `ANCHOR_ENTER` in `THREADED` (and so in `COUNTING`, which forwards to it), with
+//! `ANCHOR_STRESS` in `STRESS` (enters unless the `--deopt-stress` coin says no), with
+//! `ANCHOR_SAVED` in `STEPPING` and `RECORDING` (never enters; runs the instruction the
+//! anchor replaced). `TRACING` keeps its `traced` entry, and `trace_step` runs the anchor
+//! through `STEPPING`. In the `match` driver the bytes reach [`reserved`], which bails to the
 //! generic variant and then decides from the thread's `run_match` key the same way. Entering
-//! calls the engine out of line ([`anchor_step`]); the handlers of all other bytes are
+//! calls the engine out of line (`anchor_step`); the handlers of all other bytes are
 //! unchanged, so a thread without an engine pays nothing.
 #![allow(
     clippy::needless_pass_by_ref_mut,
     reason = "handler bodies share one signature whether or not they move control"
 )]
 
-use abi::{Ctl, Entry, Ins, Op, St, Thread, Value, Wide, for_each_op};
+#[cfg(not(target_family = "wasm"))]
+use abi::Entry;
+use abi::{Ctl, Ins, Op, St, Thread, Value, Wide, for_each_op};
 
 use crate::code;
 use crate::frame::kbase_of;
 use crate::hot;
+#[cfg(not(target_family = "wasm"))]
 use crate::jit_api::{
     self, EXIT_CONTINUE, EXIT_RAISE, JENTER, JLOOP, JSTITCH, NOT_ENTERED, RESTART,
 };
 use crate::operand::{Fast, Narrow, Operands, WideOps};
 use crate::ops;
 use crate::record;
-use crate::slow::{BAIL, POLL_AFTER, generic, invalid_opcode, slow};
+#[cfg(not(target_family = "wasm"))]
+use crate::slow::generic;
+use crate::slow::{BAIL, POLL_AFTER, invalid_opcode, slow};
 use crate::state::{Driver, VmThread};
 use crate::trace::{self, Step};
 use crate::unwind::unwind;
@@ -94,6 +100,7 @@ pub const STEP_EXIT: u64 = u64::MAX;
 /// The run reached its stop word in the same
 /// frame with the baseline tier still allowed; nothing is published (the tier's code goes on
 /// at the stop and publishes before anything that can collect). No `Value` has these bits.
+#[cfg(not(target_family = "wasm"))]
 pub const RUN_STOP: u64 = u64::MAX - 6;
 
 /// `run_match` mode: plain dispatch.
@@ -206,6 +213,7 @@ unsafe fn stress_byte(th: *mut Thread, byte: u8) -> u8 {
 }
 
 /// The [`COUNTING`] entry of every byte.
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "rust-preserve-none" fn counting(
     pc: *const Ins,
     base: *mut Value,
@@ -222,6 +230,7 @@ unsafe extern "rust-preserve-none" fn counting(
 }
 
 /// The [`STRESS`] entry of the quickened bytes.
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "rust-preserve-none" fn stressed(
     pc: *const Ins,
     base: *mut Value,
@@ -239,15 +248,19 @@ unsafe extern "rust-preserve-none" fn stressed(
 
 /// [`anchor`] mode: enter the trace (the `THREADED` and `COUNTING` tables, the `match`
 /// driver's plain and counting modes).
+#[cfg(not(target_family = "wasm"))]
 pub const ANCHOR_ENTER: u8 = 0;
 /// [`anchor`] mode: enter the trace unless the `--deopt-stress` coin says no (the `STRESS`
 /// table, the `match` driver's stress mode).
+#[cfg(not(target_family = "wasm"))]
 pub const ANCHOR_STRESS: u8 = 1;
 /// [`anchor`] mode: never enter; run the instruction the anchor replaced (the `STEPPING` and
 /// `RECORDING` tables, the `match` driver's step and record modes).
+#[cfg(not(target_family = "wasm"))]
 pub const ANCHOR_SAVED: u8 = 2;
 
 /// What an anchor byte does next ([`anchor_step`]).
+#[cfg(not(target_family = "wasm"))]
 enum Anchor {
     /// Run the instruction the anchor replaced: its opcode byte.
     Run(u8),
@@ -270,6 +283,7 @@ enum Anchor {
 /// # Safety
 /// `th` is the running thread; `start` is the anchor instruction's first word in the frame at
 /// `base`, at an instruction boundary.
+#[cfg(not(target_family = "wasm"))]
 #[cold]
 #[inline(never)]
 unsafe fn anchor_step(th: *mut Thread, start: *const Ins, base: *mut Value, mode: u8) -> Anchor {
@@ -310,6 +324,7 @@ unsafe fn anchor_step(th: *mut Thread, start: *const Ins, base: *mut Value, mode
 
 /// What an anchor does after its trace ran and returned the exit word `word` (not
 /// [`NOT_ENTERED`]).
+#[cfg(not(target_family = "wasm"))]
 #[inline(always)]
 const fn entered(word: u64) -> Anchor {
     match word {
@@ -325,6 +340,7 @@ const fn entered(word: u64) -> Anchor {
 ///
 /// # Safety
 /// As [`anchor_step`], with `kbase` the frame's KBASE.
+#[cfg(not(target_family = "wasm"))]
 #[inline(always)]
 unsafe fn anchor_enter(
     th: *mut Thread,
@@ -345,6 +361,7 @@ unsafe fn anchor_enter(
 }
 
 /// `ins` with its opcode byte replaced by `byte` (operands unchanged).
+#[cfg(not(target_family = "wasm"))]
 #[inline(always)]
 const fn with_byte(ins: Ins, byte: u8) -> Ins {
     Ins::from_bits((ins.bits() & !0xff) | byte as u32)
@@ -353,6 +370,7 @@ const fn with_byte(ins: Ins, byte: u8) -> Ins {
 /// The threaded entry of an anchor byte in mode `MODE` ([`ANCHOR_ENTER`], [`ANCHOR_STRESS`],
 /// [`ANCHOR_SAVED`]): runs the saved instruction through `dispatch`, or the trace, after which
 /// it continues at the boundary the trace published (a raise unwinds from there).
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "rust-preserve-none" fn anchor<const MODE: u8>(
     pc: *const Ins,
     base: *mut Value,
@@ -431,6 +449,7 @@ unsafe extern "rust-preserve-none" fn anchor<const MODE: u8>(
 ///
 /// # Safety
 /// `th` is the running thread whose trace just left with `word`; `dispatch` is its table.
+#[cfg(not(target_family = "wasm"))]
 pub unsafe extern "rust-preserve-none" fn jit_resume(
     word: *const Ins,
     _base: *mut Value,
@@ -474,6 +493,7 @@ pub unsafe extern "rust-preserve-none" fn jit_resume(
 /// when the recording ended, its saved instruction unrecorded while it goes on). An armed
 /// stitch anchor (no trace yet, docs/contracts/jit.md §15) is recorded like any instruction:
 /// its saved instruction's generic variant, then the recorder's outcome step.
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "rust-preserve-none" fn recording_anchor(
     pc: *const Ins,
     base: *mut Value,
@@ -524,6 +544,7 @@ unsafe extern "rust-preserve-none" fn recording_anchor(
 ///
 /// # Safety
 /// Handler-body contract, with `st.ins` an anchor byte.
+#[cfg(not(target_family = "wasm"))]
 unsafe fn anchor_body(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler bodies receive the running thread.
     let vm = unsafe { VmThread::from_thread(st.th) };
@@ -579,10 +600,10 @@ unsafe fn settle(st: &mut St, mut ctl: Ctl) -> Ctl {
     ctl
 }
 
-/// The body of every byte without an opcode, and of a `WIDE` prefix on `WIDE`: a JIT anchor
-/// byte runs [`anchor_body`] (the `match` driver's way to anchors); the entry of code that
-/// has not run yet ([`code::LAZY_ENTRY`] at word 0 of its execution copy) is materialised
-/// ([`code::materialise`]) and runs from its restored `ENTER`; anything else raises
+/// The body of every byte without an opcode, and of a `WIDE` prefix on `WIDE`. On native
+/// targets, a JIT anchor byte runs `anchor_body`. An entry that has not run yet
+/// ([`code::LAZY_ENTRY`] at word 0 of its execution copy) is materialised
+/// ([`code::materialise`]) and runs from its restored `ENTER`. Anything else raises
 /// `SystemError` (the verifier rejects it, so only corrupt code gets here). The fast variant
 /// bails first (D8), so every dispatch table reaches these through the generic variant,
 /// before any effect of the instruction.
@@ -591,6 +612,7 @@ unsafe fn settle(st: &mut St, mut ctl: Ctl) -> Ctl {
 /// `st` is a running handler's state.
 pub unsafe fn reserved(st: &mut St, o: impl Operands) -> Ctl {
     let byte = st.ins.op_byte();
+    #[cfg(not(target_family = "wasm"))]
     if jit_api::is_anchor(byte) {
         generic!(st, o);
         // SAFETY: handler-body contract; the byte is an anchor.
@@ -608,6 +630,7 @@ pub unsafe fn reserved(st: &mut St, o: impl Operands) -> Ctl {
 
 // Fuse a narrow compare into its producer only when the active dispatch entry is
 // ordinary: counting, tracing and step drivers must still see both boundaries.
+#[cfg(not(target_family = "wasm"))]
 macro_rules! fuse_loop_compare {
     (@emit $cmp:ident, $st:ident, $next:ident, $dispatch:ident) => {
         if $next.op_byte() == Op::$cmp as u8
@@ -645,6 +668,7 @@ macro_rules! fuse_loop_compare {
 
 /// One fast threaded handler (D8): the body's fast variant, then `become` the next handler;
 /// bails, raises and pending polls leave by tail call to their out-of-line continuations.
+#[cfg(not(target_family = "wasm"))]
 macro_rules! threaded_handler {
     ($name:ident, $body:path) => {
         pub unsafe extern "rust-preserve-none" fn $name(
@@ -691,6 +715,7 @@ macro_rules! threaded_handler {
 /// One generic threaded handler (D8): the body with generic operands, slow paths inline, the
 /// unwinder in place, then `become` the next handler. Reached only from the fast handler's
 /// bail, so it may have a stack frame.
+#[cfg(not(target_family = "wasm"))]
 macro_rules! generic_handler {
     ($name:ident, $body:path) => {
         #[cold]
@@ -729,6 +754,7 @@ macro_rules! generic_handler {
 
 /// The continuation of a fast handler that left with `Ctl::Raise`: the unwinder, then the
 /// next instruction (a handler in this driver) or the driver's exit word.
+#[cfg(not(target_family = "wasm"))]
 #[cold]
 unsafe extern "rust-preserve-none" fn raised(
     pc: *const Ins,
@@ -763,6 +789,7 @@ unsafe extern "rust-preserve-none" fn raised(
 /// counter trip pending (`slow::POLL_AFTER`; the instruction's `pc`/`base` are published):
 /// [`hot::service`], the unwinder if it raised, then the next instruction (through the table
 /// a trip may have just replaced).
+#[cfg(not(target_family = "wasm"))]
 #[cold]
 unsafe extern "rust-preserve-none" fn poll_then_next(
     pc: *const Ins,
@@ -852,6 +879,7 @@ unsafe fn recheck(st: &St, ctl: Ctl, key: u8) -> Ctl {
 
 /// The [`TRACING`] entry of every byte: publishes the instruction (not run) and leaves the
 /// driver, so [`execute`] runs the tracing hook first.
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "rust-preserve-none" fn traced(
     pc: *const Ins,
     base: *mut Value,
@@ -874,6 +902,7 @@ unsafe extern "rust-preserve-none" fn traced(
 /// `--step-reenter`). An instruction the recorder skips runs through its plain handler. When
 /// no recording is active any more the instruction is re-dispatched through the (restored)
 /// table without running here.
+#[cfg(not(target_family = "wasm"))]
 macro_rules! recording_handler {
     ($name:ident, $body:path) => {
         pub unsafe extern "rust-preserve-none" fn $name(
@@ -944,6 +973,7 @@ macro_rules! recording_handler {
 }
 
 /// One step-reenter handler: body, unwinder, then leave the driver at the boundary.
+#[cfg(not(target_family = "wasm"))]
 macro_rules! stepping_handler {
     ($name:ident, $body:path) => {
         pub unsafe extern "rust-preserve-none" fn $name(
@@ -985,6 +1015,7 @@ macro_rules! stepping_handler {
 /// `stop` (carried in the `dispatch` argument), with the tier still allowed. At `stop` in the
 /// same frame with the tier allowed it returns [`RUN_STOP`]; otherwise it publishes the
 /// boundary and returns [`STEP_EXIT`], or the driver's exit word.
+#[cfg(not(target_family = "wasm"))]
 macro_rules! quick_run_handler {
     ($name:ident, $body:path) => {
         pub unsafe extern "rust-preserve-none" fn $name(
@@ -1054,6 +1085,7 @@ macro_rules! quick_run_handler {
 
 /// The [`QUICK_RUN`] entry of an anchor byte: runs the instruction the anchor replaced (never
 /// a trace: the baseline tier enters traces at its back edges) and keeps `stop`.
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "rust-preserve-none" fn run_anchor(
     pc: *const Ins,
     base: *mut Value,
@@ -1103,6 +1135,7 @@ unsafe extern "rust-preserve-none" fn run_anchor(
 macro_rules! drivers {
     ($( $(#[$attr:meta])* $num:literal $name:ident [ $($layout:tt)* ] ),* $(,)?) => {
         /// Fast handlers of the normal threaded table (D8).
+        #[cfg(not(target_family = "wasm"))]
         #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
         mod threaded {
             use super::*;
@@ -1112,6 +1145,7 @@ macro_rules! drivers {
         }
 
         /// Generic variants of the threaded handlers, reached by bails (D8).
+        #[cfg(not(target_family = "wasm"))]
         #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
         mod generic {
             use super::*;
@@ -1123,15 +1157,17 @@ macro_rules! drivers {
         /// The fast bodies the `match` driver dispatches to. Inlined into the loop in optimised
         /// builds; separate functions in debug builds, where every inlined body would keep its
         /// own stack slots in the loop's frame (no slot sharing at `-O0`) and each nested
-        /// interpreter entry would cost the frames of all 195 bodies.
+        /// interpreter entry would cost the frames of all 195 bodies. Also out of line on
+        /// Wasm: Asyncify introduces locals for each inlined body, bloating the engine's
+        /// call stack even for instructions that do not use those locals.
         #[expect(non_snake_case, reason = "bodies are named after their opcodes")]
         mod fast_body {
             use super::*;
 
             $(
                 #[doc = concat!("The fast variant of `", stringify!($name), "`.")]
-                #[cfg_attr(debug_assertions, inline(never))]
-                #[cfg_attr(not(debug_assertions), inline(always))]
+                #[cfg_attr(any(debug_assertions, target_family = "wasm"), inline(never))]
+                #[cfg_attr(all(not(debug_assertions), not(target_family = "wasm")), inline(always))]
                 pub unsafe fn $name(st: &mut St, o: Fast) -> Ctl {
                     // SAFETY: as for the threaded handlers.
                     unsafe { ops::$name(st, o) }
@@ -1139,8 +1175,8 @@ macro_rules! drivers {
             )*
 
             /// The fast variant of a reserved byte.
-            #[cfg_attr(debug_assertions, inline(never))]
-            #[cfg_attr(not(debug_assertions), inline(always))]
+            #[cfg_attr(any(debug_assertions, target_family = "wasm"), inline(never))]
+            #[cfg_attr(all(not(debug_assertions), not(target_family = "wasm")), inline(always))]
             pub unsafe fn RESERVED(st: &mut St, o: Fast) -> Ctl {
                 // SAFETY: as above.
                 unsafe { reserved(st, o) }
@@ -1201,6 +1237,7 @@ macro_rules! drivers {
         }
 
         /// Handlers of the step-reenter table.
+        #[cfg(not(target_family = "wasm"))]
         #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
         mod stepping {
             use super::*;
@@ -1210,6 +1247,7 @@ macro_rules! drivers {
         }
 
         /// Handlers of the quick-run table.
+        #[cfg(not(target_family = "wasm"))]
         #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
         mod quick_run {
             use super::*;
@@ -1219,6 +1257,7 @@ macro_rules! drivers {
         }
 
         /// Handlers of the recording table.
+        #[cfg(not(target_family = "wasm"))]
         #[expect(non_snake_case, reason = "handlers are named after their opcodes")]
         mod recording {
             use super::*;
@@ -1230,6 +1269,7 @@ macro_rules! drivers {
         /// The recording table (`--record`, while one hot loop is recorded): every byte is
         /// logged, then runs its generic variant ([`crate::record`]); anchors are shown to
         /// the recorder and then run as the dispatch state says ([`recording_anchor`]).
+        #[cfg(not(target_family = "wasm"))]
         pub static RECORDING: [Entry; 256] = {
             let mut table = [Entry(recording::RESERVED); 256];
             $( table[$num] = Entry(recording::$name); )*
@@ -1241,10 +1281,12 @@ macro_rules! drivers {
 
         /// The tracing table (`sys.settrace` & co. active): every byte leaves the driver
         /// before running, so [`execute`] runs the tracing hook first.
+        #[cfg(not(target_family = "wasm"))]
         pub static TRACING: [Entry; 256] = [Entry(traced); 256];
 
         /// The threaded dispatch table: one handler per opcode byte, JIT anchors enter their
         /// trace, other reserved bytes raise.
+        #[cfg(not(target_family = "wasm"))]
         pub static THREADED: [Entry; 256] = {
             let mut table = [Entry(threaded::RESERVED); 256];
             $( table[$num] = Entry(threaded::$name); )*
@@ -1256,6 +1298,7 @@ macro_rules! drivers {
 
         /// The step-reenter dispatch table (`--step-reenter` with the threaded driver);
         /// anchors run the instruction they replaced.
+        #[cfg(not(target_family = "wasm"))]
         pub static STEPPING: [Entry; 256] = {
             let mut table = [Entry(stepping::RESERVED); 256];
             $( table[$num] = Entry(stepping::$name); )*
@@ -1269,6 +1312,7 @@ macro_rules! drivers {
         /// each handler runs its instruction's fast variant first (the generic one on a bail)
         /// and continues with the next instruction while it is inside the run whose end the
         /// `dispatch` argument carries; anchors run the instruction they replaced.
+        #[cfg(not(target_family = "wasm"))]
         pub static QUICK_RUN: [Entry; 256] = {
             let mut table = [Entry(quick_run::RESERVED); 256];
             $( table[$num] = Entry(quick_run::$name); )*
@@ -1279,10 +1323,12 @@ macro_rules! drivers {
         };
 
         /// The `--cache-stats` table: every byte counts, then runs its threaded handler.
+        #[cfg(not(target_family = "wasm"))]
         pub static COUNTING: [Entry; 256] = [Entry(counting); 256];
 
         /// The `--deopt-stress` table: quickened bytes run their canonical opcode at random,
         /// and JIT anchors enter their trace on the other side of the same coin.
+        #[cfg(not(target_family = "wasm"))]
         pub static STRESS: [Entry; 256] = {
             let mut table = [Entry(threaded::RESERVED); 256];
             $( table[$num] = Entry(if is_quickened($num) { stressed } else { threaded::$name }); )*
@@ -1557,6 +1603,7 @@ unsafe fn run_from(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
         let vm = VmThread::from_thread(th);
         let kbase = kbase_of(base);
         match vm.config().driver {
+            #[cfg(not(target_family = "wasm"))]
             Driver::Threaded => {
                 let table = vm.dispatch_table();
                 let ins = pc.read();
@@ -1585,7 +1632,7 @@ unsafe fn run_from(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
 }
 
 /// One traced instruction: publishes it, calls `trace::before_instruction`, then runs the
-/// instruction it names alone (its [`STEPPING`] handler, or the step `match` driver), or
+/// instruction it names alone (its `STEPPING` handler, or the step `match` driver), or
 /// unwinds the exception the hook raised there.
 ///
 /// # Safety
@@ -1611,6 +1658,7 @@ unsafe fn trace_step(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
                 let vm = VmThread::from_thread(th);
                 let kbase = kbase_of(base);
                 match vm.config().driver {
+                    #[cfg(not(target_family = "wasm"))]
                     Driver::Threaded => {
                         let ins = at.read();
                         let table = STEPPING.as_ptr();
@@ -1670,6 +1718,7 @@ unsafe fn trace_step(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
 /// # Safety
 /// `th` is the running thread; the frame at `base` is complete, its slots hold the state at
 /// the instruction boundary `pc` (an instruction start of its function's code).
+#[cfg(not(target_family = "wasm"))]
 pub unsafe extern "C" fn x2_jit_step(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
     // SAFETY: caller contract.
     unsafe {

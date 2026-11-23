@@ -250,10 +250,12 @@ impl ObjKind {
 /// `kind` and `layout` are fixed at allocation. `ty` changes only through `__class__`
 /// assignment, which the `objects` crate performs behind a write barrier. `aux` never hides
 /// a pointer from the tracer.
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Debug)]
 pub struct GcHeader {
     ty: *mut OpaqueType,
+    #[cfg(target_pointer_width = "32")]
+    _pointer_padding: u32,
     gc: GcFlags,
     kind: ObjKind,
     layout: u16,
@@ -281,6 +283,8 @@ impl GcHeader {
     pub const fn new(ty: *mut OpaqueType, kind: ObjKind, layout: u16, aux: u32) -> Self {
         Self {
             ty,
+            #[cfg(target_pointer_width = "32")]
+            _pointer_padding: 0,
             gc: GcFlags::EMPTY,
             kind,
             layout,

@@ -7,11 +7,11 @@
 //! - the frame header words [`FrameRet`], [`FrameInfo`] and [`CallerBase`] (PLAN.md §2.5);
 //! - the instruction words [`Ins`], the opcode table [`Op`] and the `BR_CMP_*` comparison
 //!   flags [`CmpFlags`] (PLAN.md §2.6);
-//! - the dispatch ABI [`St`], [`Ctl`], [`Handler`], [`Entry`] and [`Thread`] (PLAN.md §2.7).
+//! - the dispatch ABI [`St`], [`Ctl`] and [`Thread`] (PLAN.md §2.7).
 //!
 //! Rule V8 makes this crate the only place that shifts or masks a `Value`; everything else
 //! goes through the accessors exported here.
-#![feature(rust_preserve_none_cc)]
+#![cfg_attr(not(target_family = "wasm"), feature(rust_preserve_none_cc))]
 
 mod compare;
 mod dispatch;
@@ -23,7 +23,9 @@ mod thread;
 mod value;
 
 pub use compare::{BranchSense, CmpFlags, CmpOp, CmpOrdering};
-pub use dispatch::{Ctl, Entry, Handler, St, branch_barrier};
+#[cfg(not(target_family = "wasm"))]
+pub use dispatch::{Entry, Handler};
+pub use dispatch::{Ctl, St, branch_barrier};
 pub use frame::{
     CALLER_BASE_SLOT, CallerBase, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind, FrameRet,
     INFO_SLOT, RET_SLOT,

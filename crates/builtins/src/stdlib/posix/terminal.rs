@@ -73,7 +73,7 @@ fn posix_openpt(rt: &mut Rt, _: Value, flags: Value) -> PyResult<Value> {
 }
 
 fn grantpt(rt: &mut Rt, _: Value, descriptor: Value) -> PyResult<Value> {
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     // grantpt may run a helper; CPython restores SIGCHLD's default around it.
     // SAFETY: setting and restoring a signal disposition.
     let saved = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
@@ -91,14 +91,14 @@ fn grantpt(rt: &mut Rt, _: Value, descriptor: Value) -> PyResult<Value> {
 }
 
 fn unlockpt(rt: &mut Rt, _: Value, descriptor: Value) -> PyResult<Value> {
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     // SAFETY: scalar argument.
     let result = unsafe { libc::unlockpt(descriptor) };
     status(rt, result, Value::NONE, Value::NONE)
 }
 
 fn ptsname(rt: &mut Rt, _: Value, descriptor: Value) -> PyResult<Value> {
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     #[cfg(target_os = "linux")]
     let name = {
         let mut buffer = [0 as libc::c_char; 128];
@@ -126,7 +126,7 @@ fn ptsname(rt: &mut Rt, _: Value, descriptor: Value) -> PyResult<Value> {
 }
 
 fn login_tty(rt: &mut Rt, _: Value, descriptor: Value) -> PyResult<Value> {
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     // SAFETY: scalar argument.
     let result = unsafe { libc::login_tty(descriptor) };
     status(rt, result, Value::NONE, Value::NONE)

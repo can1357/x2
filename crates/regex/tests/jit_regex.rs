@@ -12,15 +12,16 @@
     clippy::invalid_regex,
     reason = "Clippy checks the crates.io regex grammar, which does not support this engine's backreferences or lookaround"
 )]
-use std::sync::Arc;
-use std::thread;
+#[cfg(not(target_family = "wasm"))]
+use std::{sync::Arc, thread};
 
-use regex::hir::{Dialect, Hir};
+use regex::hir::Dialect;
 use regex::input::Input;
+#[cfg(not(target_family = "wasm"))]
 use regex::jit::{
     CharWidth, JitStatus, TargetArch, compile_dfa_kernel, compile_matcher, disassemble,
 };
-use regex::{BytesRegex, CompiledRegex, MatchOptions, Regex, RegexBuilder};
+use regex::{BytesRegex, CompiledRegex, ExecStop, MatchOptions, Regex, RegexBuilder};
 
 fn compile_with_dialect(pattern: &str, dialect: Dialect) -> CompiledRegex {
     let mut hir = regex::parser::parse(pattern, regex::parser::ParseFlags::new()).expect("parse");
@@ -161,7 +162,7 @@ fn flags_multiline_dotall_case_insensitive() {
 }
 
 #[test]
-fn differential_jit_vs_interpreter_all_widths() {
+fn differential_tiered_vs_interpreter_all_widths() {
     let patterns = [
         r"abc",
         r"a+b+c+",
@@ -204,37 +205,65 @@ fn differential_jit_vs_interpreter_all_widths() {
         for &text in &inputs {
             let opts = MatchOptions::default();
 
-            // 1-byte Latin1: JIT vs interpreter
+            // 1-byte Latin1.
             let interp_res =
                 compiled.exec_interp(Input::Latin1(text.as_bytes()), 0, text.len(), opts);
-            let jit_res = compiled.exec(Input::Latin1(text.as_bytes()), 0, text.len(), opts);
+            let tiered_res = compiled.exec(Input::Latin1(text.as_bytes()), 0, text.len(), opts);
             assert_eq!(
-                jit_res.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                tiered_res.as_ref().map(|r| (r.start, r.end, &r.captures)),
                 interp_res.as_ref().map(|r| (r.start, r.end, &r.captures)),
                 "1-byte mismatch for /{pat}/ on {text:?}"
             );
 
-            // 2-byte UCS-2: JIT vs interpreter
+            // 2-byte UCS-2.
             let u16s: Vec<u16> = text.encode_utf16().collect();
             let interp_2 = compiled.exec_interp(Input::Ucs2(&u16s), 0, u16s.len(), opts);
-            let jit_2 = compiled.exec(Input::Ucs2(&u16s), 0, u16s.len(), opts);
+            let tiered_2 = compiled.exec(Input::Ucs2(&u16s), 0, u16s.len(), opts);
             assert_eq!(
-                jit_2.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                tiered_2.as_ref().map(|r| (r.start, r.end, &r.captures)),
                 interp_2.as_ref().map(|r| (r.start, r.end, &r.captures)),
                 "2-byte mismatch for /{pat}/ on {text:?}"
             );
 
-            // 4-byte UCS-4: JIT vs interpreter
+            // 4-byte UCS-4.
             let u32s: Vec<u32> = text.chars().map(u32::from).collect();
             let interp_4 = compiled.exec_interp(Input::Ucs4(&u32s), 0, u32s.len(), opts);
-            let jit_4 = compiled.exec(Input::Ucs4(&u32s), 0, u32s.len(), opts);
+            let tiered_4 = compiled.exec(Input::Ucs4(&u32s), 0, u32s.len(), opts);
             assert_eq!(
-                jit_4.as_ref().map(|r| (r.start, r.end, &r.captures)),
+                tiered_4.as_ref().map(|r| (r.start, r.end, &r.captures)),
                 interp_4.as_ref().map(|r| (r.start, r.end, &r.captures)),
                 "4-byte mismatch for /{pat}/ on {text:?}"
             );
         }
     }
+}
+
+#[test]
+fn polling_and_budgeted_execution() {
+    let compiled = compile_with_dialect(r"^(a+)\1$", Dialect::Python);
+    let subject = [u32::from(b'a'); 128];
+    let input = Input::Ucs4(&subject);
+    let opts = MatchOptions::default();
+    let bounded = MatchOptions {
+        budget: Some(10),
+        ..opts
+    };
+
+    assert_eq!(
+        compiled.exec_with_budget(input, 0, subject.len(), bounded),
+        ExecStop::Budget { resume_pos: 0 },
+    );
+    assert_eq!(
+        compiled.exec_with_poll(input, 0, subject.len(), opts, 10, || Err("interrupt")),
+        ExecStop::PollError("interrupt"),
+    );
+    let ExecStop::Matched(result) =
+        compiled.exec_with_poll::<()>(input, 0, subject.len(), opts, 10, || Ok(()))
+    else {
+        panic!("expected a match after continuing past polls");
+    };
+    assert_eq!(result.captures, [0, 128, 0, 64]);
+    assert_eq!(result.lastindex, Some(1));
 }
 
 #[test]
@@ -256,17 +285,29 @@ fn redos_immunity_catastrophic_patterns() {
 }
 
 #[test]
-fn lazy_dfa_and_native_dfa_kernel() {
+fn lazy_dfa() {
     let hir = regex::parser::parse(r"[a-z]+_[0-9]+", regex::parser::ParseFlags::new()).unwrap();
     let dfa = regex::dfa::LazyDfa::compile(&hir, false).expect("DFA eligible");
-    assert!(dfa.compile_jit_now(), "host DFA JIT kernel compiled");
+    let check_search = || {
+        let text = b"--- hello_42 world_99 ---";
+        // Earliest match end is right after `"hello_4"` (index 11).
+        assert_eq!(dfa.first_match_end(text, 0, text.len()), Some(11));
+        assert_eq!(dfa.first_match_end(b"no match here!", 0, 14), None);
+    };
+    check_search();
 
-    let text = b"--- hello_42 world_99 ---";
-    // Earliest match end of `[a-z]+_[0-9]+` is right after `"hello_4"` (index 11)!
-    assert_eq!(dfa.first_match_end(text, 0, text.len()), Some(11));
-    assert_eq!(dfa.first_match_end(b"no match here!", 0, 14), None);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        assert!(dfa.compile_jit_now(), "host DFA JIT kernel compiled");
+        check_search();
+    }
+}
 
-    // Cross-compile DFA kernel for BOTH Arm64 and X64 and verify clean disassembly!
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn cross_arch_dfa_codegen_and_disassembly() {
+    let hir = regex::parser::parse(r"[a-z]+_[0-9]+", regex::parser::ParseFlags::new()).unwrap();
+    let dfa = regex::dfa::LazyDfa::compile(&hir, false).expect("DFA eligible");
     let snap = dfa.build_snapshot(32);
     for arch in [TargetArch::Arm64, TargetArch::X64] {
         let code = compile_dfa_kernel(&snap, arch).expect("compile DFA kernel");
@@ -284,6 +325,7 @@ fn lazy_dfa_and_native_dfa_kernel() {
 }
 
 #[test]
+#[cfg(not(target_family = "wasm"))]
 fn cross_arch_matcher_codegen_and_disassembly() {
     let patterns = [
         r"agggtaaa|tttaccct",
@@ -295,7 +337,7 @@ fn cross_arch_matcher_codegen_and_disassembly() {
         r"([a-z]+)\1",
     ];
     for pat in patterns {
-        let hir: Hir = regex::parser::parse(pat, regex::parser::ParseFlags::new()).unwrap();
+        let hir = regex::parser::parse(pat, regex::parser::ParseFlags::new()).unwrap();
         for width in [CharWidth::One, CharWidth::Two, CharWidth::Four] {
             for arch in [TargetArch::Arm64, TargetArch::X64] {
                 let artifact = compile_matcher(&hir, width, arch)
@@ -312,6 +354,7 @@ fn cross_arch_matcher_codegen_and_disassembly() {
 }
 
 #[test]
+#[cfg(not(target_family = "wasm"))]
 fn multithreaded_shared_regex() {
     let re = Arc::new(Regex::new(r"(?P<k>[a-z]+):(?P<v>\d+)").unwrap());
     let handles: Vec<_> = (0..4)
@@ -336,6 +379,7 @@ fn multithreaded_shared_regex() {
 }
 
 #[test]
+#[cfg(not(target_family = "wasm"))]
 fn jit_budget_bail_and_resume() {
     let compiled = compile_with_dialect(r"(a|b)*c", Dialect::Rust);
     let hay = "a".repeat(200);

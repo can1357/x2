@@ -60,15 +60,20 @@ use crate::traceback;
 /// per-thread key whose value [`switch`] exchanges with each execution.
 pub static CURRENT_CONTEXT: StateKey = StateKey::new("contextvars.context");
 
-/// Usable bytes of an execution context's value stack: 8 MiB of address space, of which a
-/// context touches only the pages its frames reach.
+/// Usable bytes of an execution context's value stack. Only pages its frames reach become
+/// resident on native hosts; browser linear memory is allocated eagerly.
 pub const EXEC_STACK_BYTES: usize = 8 << 20;
 
 /// The most free execution-context value stacks the process keeps for reuse.
 ///
-/// That is 8 GiB of address space, each keeping at most `stack::POOL_RESIDENT_BYTES`
-/// resident. A context freed while that many wait unmaps its stack.
+/// Native hosts keep up to 8 GiB of address space, each region keeping at most
+/// `stack::POOL_RESIDENT_BYTES` resident.
+#[cfg(not(target_os = "emscripten"))]
 pub const EXEC_STACK_POOL_REGIONS: usize = 1024;
+
+/// Browser linear memory cannot decommit unused pages, so retain only one free stack.
+#[cfg(target_os = "emscripten")]
+pub const EXEC_STACK_POOL_REGIONS: usize = 1;
 
 /// The free execution-context value stacks of the process (ADR 0179 "Stack regions").
 static EXEC_STACKS: StackPool = StackPool::new(EXEC_STACK_BYTES, EXEC_STACK_POOL_REGIONS);

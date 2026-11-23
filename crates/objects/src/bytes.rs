@@ -909,7 +909,7 @@ fn hash_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn ssize(rt: &mut Rt, value: Value) -> PyResult<isize> {
     let value = number::index(rt, value)?;
-    int::to_i64(value).map(|n| n as isize).ok_or_else(|| {
+    int::to_isize(value).ok_or_else(|| {
         rt.raise(
             Exc::OverflowError,
             "Python int too large to convert to C ssize_t",

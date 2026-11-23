@@ -11,7 +11,8 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::posixsubprocess::{id_converter, id_value, internal};
+use super::clinic::internal;
+use super::posixsubprocess::{id_converter, id_value};
 
 /// Registry identity of `pwd.struct_passwd`.
 pub static STRUCT_PASSWD: TypeKey = TypeKey::new("pwd.struct_passwd");
@@ -204,7 +205,7 @@ fn getpwnam(rt: &mut Rt, _: Value, name: Value) -> PyResult<Value> {
             Exc::TypeError,
             format!(
                 "getpwnam() argument must be str, not {}",
-                crate::stdlib::posixsubprocess::argument_type(rt, name)
+                crate::stdlib::clinic::argument_type(rt, name)
             ),
         ));
     }

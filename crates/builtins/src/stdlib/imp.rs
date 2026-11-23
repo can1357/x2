@@ -1,7 +1,6 @@
 //! Low-level importlib support backed by the interpreter's native-module table.
 //!
-//! This build loads its standard library from source: it has no frozen table and
-//! no CPython extension ABI, just like CPython built without dynamic loading.
+//! Browser builds load source and builtin modules, without a C extension loader.
 
 use abi::Value;
 use objects::string::{self, Str};
@@ -84,8 +83,13 @@ fn acquire_lock(rt: &mut Rt, _module: Value) -> PyResult<Value> {
             return Ok(Value::NONE);
         }
         // Another thread holds it: wait with the GIL released until it is free.
-        if vm.park(Some(lock_key()), None) == Wait::Interrupted {
-            vm.service_poll()?;
+        match vm.park(Some(lock_key()), None) {
+            Wait::Interrupted => vm.service_poll()?,
+            #[cfg(target_os = "emscripten")]
+            Wait::Unavailable => {
+                return Err(vm.rt.raise(Exc::RuntimeError, "cannot wait for the import lock"));
+            }
+            _ => {}
         }
     }
 }
@@ -110,12 +114,14 @@ fn release_lock(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 /// `PyOS_BeforeFork`'s `_PyImport_AcquireLock`: takes the import lock (waiting, with the GIL
 /// released, for another thread's import to finish) so the child never sees a half-imported
 /// module.
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) fn acquire_for_fork(vm: &mut VmThread) -> PyResult<()> {
     acquire_lock(&mut vm.rt, Value::NONE).map(drop)
 }
 
 /// Releases the import lock [`acquire_for_fork`] took, in the parent and in the child (where
 /// the forking thread keeps its serial, so it still owns the lock).
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) fn release_after_fork(vm: &mut VmThread) {
     if release_lock(&mut vm.rt, Value::NONE).is_err() {
         vm.rt.clear_exception();
@@ -270,12 +276,14 @@ const fn exec_builtin(rt: &mut Rt, _module: Value, module: Value) -> PyResult<Va
 
 /// `_imp.create_dynamic(spec, file=None)`: loads the extension module `spec` names (the
 /// second argument is accepted and ignored, as in CPython).
+#[cfg(not(target_os = "emscripten"))]
 fn create_dynamic(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     // SAFETY: native module functions run on the Rt prefix of their VmThread.
     capi::dynload::create_dynamic(unsafe { VmThread::from_rt(rt) }, args[0])
 }
 
 /// `_imp.exec_dynamic(mod)`: runs a multi-phase extension module's exec slots.
+#[cfg(not(target_os = "emscripten"))]
 fn exec_dynamic(rt: &mut Rt, _module: Value, module: Value) -> PyResult<Value> {
     // SAFETY: native module functions run on the Rt prefix of their VmThread.
     capi::dynload::exec_dynamic(unsafe { VmThread::from_rt(rt) }, module)
@@ -283,7 +291,14 @@ fn exec_dynamic(rt: &mut Rt, _module: Value, module: Value) -> PyResult<Value> {
 
 /// `_imp.extension_suffixes()`: the suffixes of loadable extension modules.
 fn extension_suffixes(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    capi::dynload::extension_suffixes(rt)
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        capi::dynload::extension_suffixes(rt)
+    }
+    #[cfg(target_os = "emscripten")]
+    {
+        list::from_slice(rt, &[])
+    }
 }
 
 fn c_integer(rt: &mut Rt, value: Value, width: &str) -> PyResult<i64> {
@@ -424,6 +439,7 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("_frozen_module_names", NativeFn::NoArgs(empty_names)),
     MethodDef::method("extension_suffixes", NativeFn::NoArgs(extension_suffixes)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "create_dynamic",
         NativeFn::Positional {
@@ -432,6 +448,7 @@ static METHODS: &[MethodDef] = &[
             f: create_dynamic,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("exec_dynamic", NativeFn::OneArg(exec_dynamic)),
     MethodDef::method(
         "_override_frozen_modules_for_tests",

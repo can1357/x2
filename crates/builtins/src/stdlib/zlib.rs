@@ -8,11 +8,12 @@
 //! CPython linked against the same libz.
 
 use core::cell::RefCell;
-use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use core::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use core::{mem, ptr};
 
 use abi::Value;
 use gc::Tracer;
+use libc::off_t;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, buffer,
@@ -20,7 +21,7 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::bz2::Output;
+use super::compression::Output;
 use super::clinic::{self, Signature};
 use super::release::{self, Detached, HeldBytes, NativeMutex};
 
@@ -146,9 +147,9 @@ crate::stdlib::system_library::system_functions! {
     fn inflateSetDictionary(strm: *mut ZStream, dictionary: *const u8, length: c_uint) -> c_int;
     fn inflateCopy(dest: *mut ZStream, source: *mut ZStream) -> c_int;
     fn adler32(adler: c_ulong, buf: *const u8, len: c_uint) -> c_ulong;
-    fn adler32_combine(adler1: c_ulong, adler2: c_ulong, len2: c_long) -> c_ulong;
+    fn adler32_combine(adler1: c_ulong, adler2: c_ulong, len2: off_t) -> c_ulong;
     fn crc32(crc: c_ulong, buf: *const u8, len: c_uint) -> c_ulong;
-    fn crc32_combine(crc1: c_ulong, crc2: c_ulong, len2: c_long) -> c_ulong;
+    fn crc32_combine(crc1: c_ulong, crc2: c_ulong, len2: off_t) -> c_ulong;
 }
 
 /// The version of the libz in use (`zlibVersion()`).
@@ -434,7 +435,7 @@ fn crc32_function(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
 
 /// The `len2` argument of the `*_combine` functions: an exact `int`, a C `ssize_t`, not
 /// negative.
-fn combine_length(rt: &mut Rt, function: &str, value: Value) -> PyResult<c_long> {
+fn combine_length(rt: &mut Rt, function: &str, value: Value) -> PyResult<off_t> {
     if !(value.is_int_or_bool() || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)) {
         return Err(rt.raise(
             Exc::TypeError,
@@ -448,7 +449,7 @@ fn combine_length(rt: &mut Rt, function: &str, value: Value) -> PyResult<c_long>
     if length < 0 {
         return Err(rt.raise(Exc::ValueError, "len2 must be non-negative"));
     }
-    Ok(length as c_long)
+    Ok(length as off_t)
 }
 
 static ADLER32_COMBINE: Signature = Signature {

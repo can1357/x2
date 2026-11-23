@@ -15,9 +15,11 @@ pub fn perf_counter_ns() -> i64 {
     // SAFETY: `now` is a valid `timespec` to write; the clock exists on every supported
     // target, so the call cannot fail.
     unsafe { libc::clock_gettime(CLOCK, &raw mut now) };
-    now.tv_sec
-        .saturating_mul(1_000_000_000)
-        .saturating_add(now.tv_nsec)
+    #[cfg(target_os = "emscripten")]
+    let nanos = i64::from(now.tv_nsec);
+    #[cfg(not(target_os = "emscripten"))]
+    let nanos = now.tv_nsec;
+    now.tv_sec.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 /// The perf-counter clock in nanoseconds, the one `time.perf_counter_ns()` reads: the

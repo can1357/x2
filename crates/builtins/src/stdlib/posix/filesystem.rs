@@ -76,7 +76,7 @@ fn chdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
 
 fn fchdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "fchdir", args, names, ["fd"], 1, 1)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, value)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, value)?;
     audit(
         rt,
         "os.chdir",

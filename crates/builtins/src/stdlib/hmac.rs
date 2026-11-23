@@ -78,7 +78,7 @@ fn compute(rt: &mut Rt, algorithm: Algorithm, key: Value, msg: Value) -> PyResul
 
 fn new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [key, msg, digestmod] =
-        super::socket::bind(rt, "new", args, names, ["key", "msg", "digestmod"], 1)?;
+        super::clinic::bind_keywords(rt, "new", args, names, ["key", "msg", "digestmod"], 1)?;
     if digestmod.is_missing() {
         return Err(rt.raise(
             Exc::TypeError,
@@ -93,7 +93,7 @@ fn new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
 }
 
 fn compute_digest(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [key, msg, digest] = super::socket::bind(
+    let [key, msg, digest] = super::clinic::bind_keywords(
         rt,
         "compute_digest",
         args,

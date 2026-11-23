@@ -959,6 +959,11 @@ unsafe fn enter_exact(
     let extra = receiver != Receiver::Absent || fill != 0;
     // SAFETY: `st.th` is the running thread. The existing plain window fits by construction.
     let fits = !extra || base.wrapping_add(total).addr() <= unsafe { (*st.th).stack_end }.addr();
+    #[cfg(target_os = "emscripten")]
+    // SAFETY: caller contract: an exact function and a complete call window.
+    let fits = fits && unsafe {
+        frame::entry_fits(st.th, base, frame_function(func).code().framesize().max(total))
+    };
     // SAFETY: as above; the depth is counted only when the words fit.
     if !(fits && frame::push_depth(unsafe { &mut *st.th })) {
         let _ = slow!(st, o, recursion_error(st.th));
@@ -1281,6 +1286,11 @@ unsafe fn enter_keywords(
     // SAFETY: `st.th` is the running thread.
     let stack_end = unsafe { (*st.th).stack_end };
     let fits = base.wrapping_add(arity).addr() <= stack_end.addr();
+    #[cfg(target_os = "emscripten")]
+    // SAFETY: `st.th` is the running thread, and the base is at the checked window.
+    let fits = fits && unsafe {
+        frame::entry_fits(st.th, base, function.code().framesize().max(arity))
+    };
     // SAFETY: as above; the depth is counted only when the parameters fit.
     if !(fits && frame::push_depth(unsafe { &mut *st.th })) {
         let _ = slow!(st, o, recursion_error(st.th));

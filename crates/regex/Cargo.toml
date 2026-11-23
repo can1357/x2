@@ -1,15 +1,17 @@
 [package]
 name = "regex"
-description = "JIT-compiled regular expression engine (AArch64 and x86-64) for Rust, Python _sre, and JS RegExp"
+description = "Regular expression engine for Rust, Python _sre, and JS RegExp with native JIT on AArch64 and x86-64"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-isa.workspace = true
 memchr.workspace = true
-pal.workspace = true
 unicode.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+isa.workspace = true
+pal.workspace = true
 
 [lints]
 workspace = true

@@ -16,6 +16,7 @@
 //! Both end with the weak sweep, finalizer discovery and the sweep proper. Collection runs
 //! only from the allocation slow path or an explicit [`Heap::collect`] (rule G4).
 
+#[cfg(not(target_os = "emscripten"))]
 use core::arch::naked_asm;
 use core::ffi::c_void;
 use core::mem;
@@ -761,6 +762,14 @@ impl Heap {
             this = sym Self::collect_entry,
             collect = sym Self::collect_at_entry,
         )
+    }
+
+    #[cfg(target_os = "emscripten")]
+    #[inline(never)]
+    unsafe extern "C-unwind" fn collect_entry(heap: *mut c_void, operation: ExplicitCollection) {
+        let floor = crate::NativeFloor::capture();
+        // SAFETY: the caller owns the heap; the C stack anchor lives through the collection.
+        unsafe { Self::collect_at_entry(heap, operation, floor.address().cast()) };
     }
 
     unsafe extern "C-unwind" fn collect_at_entry(

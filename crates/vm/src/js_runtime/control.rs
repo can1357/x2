@@ -322,7 +322,8 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         (Some(JsControlOp::ArrayElide), Some(n)) if n.is_int() && n.as_int() >= 0
             && let Some(target) = Gc::<List>::exact(obj) =>
         {
-            let length = list::len(target).checked_add(n.as_int() as usize)
+            let length = usize::try_from(n.as_int()).ok()
+                .and_then(|n| list::len(target).checked_add(n))
                 .filter(|&len| len <= u32::MAX as usize)
                 .ok_or_else(|| super::range_error(rt, "Invalid array length"))?;
             list::resize_js(rt, target, length)?;
@@ -338,7 +339,8 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         (Some(JsControlOp::BindNext | JsControlOp::BindSkip | JsControlOp::BindRest), Some(index))
             if index.is_int() && index.as_int() >= 0 && is_binding(rt, obj) =>
         {
-            let index = index.as_int() as usize;
+            let index = usize::try_from(index.as_int())
+                .map_err(|_| super::range_error(rt, "Invalid binding index"))?;
             match op {
                 Some(JsControlOp::BindRest) => bind_rest(rt, obj, index),
                 Some(JsControlOp::BindSkip) => Ok(bind_step(rt, obj, index, false)?.unwrap_or(Value::UNDEFINED)),

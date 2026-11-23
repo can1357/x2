@@ -1,7 +1,7 @@
 //! The interface between the interpreter and a JIT engine (PLAN-2 J1; docs/contracts/jit.md §10).
 //!
 //! `vm` cannot depend on the `jit` crate, so the interpreter talks to it through
-//! [`JitEngine`], a trait object the interpreter owns ([`VmThread::set_jit_engine`]). Nothing on an
+//! [`JitEngine`], a trait object the interpreter owns (`VmThread::set_jit_engine`). Nothing on an
 //! interpreter hot path reads it: the engine is consulted only out of line, by hot-counter
 //! trips ([`crate::hot`]), by the `J*` anchor bytes ([`JLOOP`], [`JENTER`]) a compiled trace
 //! patches into the execution copy, by quickening when it rewrites a patched instruction, by
@@ -31,15 +31,22 @@
 use core::any::Any;
 use core::cell::{Cell, RefCell};
 
-use abi::{Handler, Ins, JIT_OPCODES, Op, Thread, Value};
+#[cfg(not(target_family = "wasm"))]
+use abi::Handler;
+use abi::{Ins, JIT_OPCODES, Op, Thread, Value};
 use gc::{Liveness, Roots};
 use objects::Gc;
 
-use crate::code::{Code, running_code_at};
+use crate::code::Code;
+#[cfg(not(target_family = "wasm"))]
+use crate::code::running_code_at;
+#[cfg(not(target_family = "wasm"))]
 use crate::frame::note_top;
 use crate::state::VmThread;
 
-pub use crate::dispatch::{RUN_STOP, STEP_EXIT, jit_resume, x2_jit_step};
+pub use crate::dispatch::STEP_EXIT;
+#[cfg(not(target_family = "wasm"))]
+pub use crate::dispatch::{RUN_STOP, jit_resume, x2_jit_step};
 /// Guarded JavaScript site actions used by the interpreter and baseline tier.
 pub mod js_cache {
     pub use crate::ops::js_cache::{
@@ -61,6 +68,7 @@ pub use crate::ops::AUX_ASYNC_NEXT;
 /// continues with the next one while control stays in the same frame between the instruction
 /// and the end word the caller passes as `dispatch`; then it publishes the boundary and leaves
 /// with [`STEP_EXIT`] or a driver exit word.
+#[cfg(not(target_family = "wasm"))]
 pub fn quick_run_table() -> *const abi::Entry {
     crate::dispatch::QUICK_RUN.as_ptr()
 }
@@ -362,6 +370,7 @@ pub struct EntrySlot {
     /// The direct entry the threaded anchor tail-calls with its own arguments, the slot in
     /// place of `pc` (`jit::entry::x2_jit_enter_direct`, docs/contracts/jit.md §10.7); `None`
     /// enters through [`Self::enter`].
+    #[cfg(not(target_family = "wasm"))]
     pub direct: Option<Handler>,
 }
 
@@ -374,6 +383,7 @@ pub struct EntrySlot {
 /// `th` is the running thread; `start` is an anchor byte of the frame at `base`, whose KBASE
 /// is `kbase`, at an instruction boundary of a driver whose handlers may continue from any
 /// published boundary.
+#[cfg(not(target_family = "wasm"))]
 #[inline]
 pub unsafe fn fast_enter(
     th: *mut Thread,
@@ -397,6 +407,7 @@ pub unsafe fn fast_enter(
 ///
 /// # Safety
 /// As [`fast_enter`]; a non-null result must be entered at once.
+#[cfg(not(target_family = "wasm"))]
 #[inline]
 pub unsafe fn claim(
     th: *mut Thread,
@@ -446,6 +457,7 @@ pub unsafe fn claim(
 /// # Safety
 /// `slot` was just claimed ([`claim`]) for the frame at `base` (KBASE `kbase`) on the running
 /// thread `th`.
+#[cfg(not(target_family = "wasm"))]
 pub unsafe fn run_claimed(
     th: *mut Thread,
     slot: &EntrySlot,
@@ -475,6 +487,7 @@ pub unsafe fn run_claimed(
 ///
 /// # Safety
 /// `th` is the running thread; `base + framesize` lies inside the value stack.
+#[cfg(not(target_family = "wasm"))]
 pub unsafe fn enter_frame(th: *mut Thread, code: Gc<Code>, base: *mut Value) {
     // SAFETY: caller contract.
     unsafe {

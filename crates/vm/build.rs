@@ -65,16 +65,34 @@ fn main() {
         !directory.is_empty(),
         "pinned CPython returned an empty stdlib directory"
     );
-    println!("cargo:rustc-env=X2_BUILD_STDLIB={directory}");
-    build_frozen_bootstrap(Path::new(directory));
+    let emscripten = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("emscripten");
+    let runtime_stdlib = if emscripten {
+        "/lib/python3.15"
+    } else {
+        directory
+    };
+    println!("cargo:rustc-env=X2_BUILD_STDLIB={runtime_stdlib}");
+    let root = Path::new(&manifest).join(ROOT);
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+    build_frozen_bootstrap(Path::new(directory), &out);
+    if emscripten {
+        // Starting a command imports linecache. Compiling this bundled module inside a
+        // browser worker otherwise consumes the engine's much smaller Wasm call stack.
+        build_frozen(
+            &root.join("lib/linecache.py"),
+            "<frozen linecache>",
+            &out.join("linecache.x2c"),
+        );
+    }
     let digest = bootstrap_digest::bootstrap_digest(Path::new(directory))
         .unwrap_or_else(|error| panic!("digest of the importlib bootstrap: {error}"));
     println!("cargo:rustc-env=X2_BOOTSTRAP_DIGEST={digest}");
-    let root = Path::new(&manifest).join(ROOT);
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
     println!("cargo:rerun-if-changed={ROOT}/lib/ts");
     build_tslib::build(&root, &out).unwrap_or_else(|error| panic!("TypeScript library: {error}"));
-    build_cext::build(&root);
+    let family = env::var("CARGO_CFG_TARGET_FAMILY").expect("Cargo supplies the target family");
+    if !family.split(',').any(|family| family == "wasm") {
+        build_cext::build(&root);
+    }
     link_brotli();
 }
 
@@ -83,6 +101,9 @@ fn link_brotli() {
     println!("cargo:rustc-check-cfg=cfg(x2_brotli)");
     println!("cargo:rerun-if-env-changed=X2_BROTLI_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        return;
+    }
     let Some((directory, kind)) = find_brotli() else {
         return;
     };
@@ -149,38 +170,43 @@ fn has_target_architecture(path: &Path) -> bool {
 }
 
 /// Compiles the pinned importlib bootstrap to verified, target-independent code cache blobs.
-fn build_frozen_bootstrap(stdlib: &Path) {
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+fn build_frozen_bootstrap(stdlib: &Path, out: &Path) {
     for name in bootstrap_digest::BOOTSTRAP_MODULES {
         let path = stdlib.join("importlib").join(format!("{name}.py"));
-        println!("cargo:rerun-if-changed={}", path.display());
-        let filename = format!("<frozen importlib.{name}>");
-        let source = std::fs::read(&path).unwrap_or_else(|error| panic!("{filename}: {error}"));
-        let text = frontend::lex::decode_with_options(
-            &source,
-            frontend::lex::DecodeOptions {
-                source: frontend::lex::SourceKind::Unicode,
-                ..frontend::lex::DecodeOptions::default()
-            },
-        )
-        .unwrap_or_else(|error| panic!("{filename}: {error}"));
-        let (unit, warnings) = frontend::with_int_max_str_digits(640, || {
-            compiler::compile_source(
-                &text,
-                frontend::ast::Mode::Module,
-                &filename,
-                compiler::Options::default(),
-            )
-        });
-        let unit = unit.unwrap_or_else(|error| panic!("{filename}: {error}"));
-        assert!(warnings.is_empty(), "{filename}: {warnings:?}");
-        assert!(
-            frontend::parse::take_named_escape().is_none(),
-            "{filename}: named Unicode escapes require a run-time import"
+        build_frozen(
+            &path,
+            &format!("<frozen importlib.{name}>"),
+            &out.join(format!("{name}.x2c")),
         );
-        let bytes = compiler::cache::encode(&unit);
-        compiler::cache::decode(&bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
-        std::fs::write(out.join(format!("{name}.x2c")), bytes)
-            .unwrap_or_else(|error| panic!("{filename}: {error}"));
     }
+}
+
+fn build_frozen(path: &Path, filename: &str, output: &Path) {
+    println!("cargo:rerun-if-changed={}", path.display());
+    let source = std::fs::read(path).unwrap_or_else(|error| panic!("{filename}: {error}"));
+    let text = frontend::lex::decode_with_options(
+        &source,
+        frontend::lex::DecodeOptions {
+            source: frontend::lex::SourceKind::Unicode,
+            ..frontend::lex::DecodeOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("{filename}: {error}"));
+    let (unit, warnings) = frontend::with_int_max_str_digits(640, || {
+        compiler::compile_source(
+            &text,
+            frontend::ast::Mode::Module,
+            filename,
+            compiler::Options::default(),
+        )
+    });
+    let unit = unit.unwrap_or_else(|error| panic!("{filename}: {error}"));
+    assert!(warnings.is_empty(), "{filename}: {warnings:?}");
+    assert!(
+        frontend::parse::take_named_escape().is_none(),
+        "{filename}: named Unicode escapes require a run-time import"
+    );
+    let bytes = compiler::cache::encode(&unit);
+    compiler::cache::decode(&bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
+    std::fs::write(output, bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
 }

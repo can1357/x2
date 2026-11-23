@@ -209,7 +209,7 @@ impl NativeMutex {
 
     /// Takes the lock, waiting with the GIL released while another thread holds it.
     pub fn lock(&self, rt: &mut Rt) -> NativeGuard<'_> {
-        self.acquire(rt, None);
+        assert!(self.acquire(rt, None), "unbounded native lock must be available");
         NativeGuard { mutex: self }
     }
 
@@ -232,7 +232,7 @@ impl NativeMutex {
         }
         self.unlock();
         let result = body(rt);
-        self.acquire(rt, None);
+        assert!(self.acquire(rt, None), "unbounded native lock must be available");
         result
     }
 
@@ -252,10 +252,11 @@ impl NativeMutex {
         // between dropping the GIL and sleeping is not missed.
         while word.get() != FREE {
             word.set(CONTENDED);
-            if released(rt, || word.wait(CONTENDED, deadline)) == Wait::TimedOut
-                && word.get() != FREE
-            {
-                return false;
+            match released(rt, || word.wait(CONTENDED, deadline)) {
+                Wait::TimedOut if word.get() != FREE => return false,
+                #[cfg(target_os = "emscripten")]
+                Wait::Unavailable => return false,
+                _ => {}
             }
         }
         // Waiters woken with this one find the word held and mark it contended again.

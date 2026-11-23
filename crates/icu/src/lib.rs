@@ -34,7 +34,7 @@ core::arch::global_asm!(
     concat!(".incbin \"", env!("X2_ICU_DATA"), "\""),
     ".text",
 );
-#[cfg(all(icu_static, not(target_os = "macos"), not(windows)))]
+#[cfg(all(icu_static, not(any(target_os = "macos", windows, target_family = "wasm"))))]
 core::arch::global_asm!(
     ".section .rodata.icudt78_dat,\"a\",%progbits",
     ".globl icudt78_dat",
@@ -45,6 +45,17 @@ core::arch::global_asm!(
     ".size icudt78_dat, . - icudt78_dat",
     ".text",
 );
+
+#[cfg(all(icu_static, target_family = "wasm"))]
+const ICU_DATA_LEN: usize = include_bytes!(env!("X2_ICU_DATA")).len();
+
+#[cfg(all(icu_static, target_family = "wasm"))]
+#[repr(C, align(16))]
+struct IcuData([u8; ICU_DATA_LEN]);
+
+#[cfg(all(icu_static, target_family = "wasm"))]
+#[unsafe(export_name = "icudt78_dat")]
+static ICU_DATA: IcuData = IcuData(*include_bytes!(env!("X2_ICU_DATA")));
 
 /// ICU's boolean: one byte, 0 or 1.
 pub type UBool = u8;

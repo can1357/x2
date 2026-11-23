@@ -164,14 +164,25 @@ impl LargeObjects {
             .cache
             .iter()
             .enumerate()
-            .filter(|(_, (mapping, _))| mapping.size() >= wanted)
+            .filter(|(_, (mapping, _))| {
+                if cfg!(target_os = "emscripten") {
+                    mapping.size() == wanted
+                } else {
+                    mapping.size() >= wanted
+                }
+            })
             .min_by_key(|(_, (mapping, _))| mapping.size())
             .map(|(index, _)| index)?;
-        let (mut mapping, touched) = self.cache.remove(index);
+        let (mapping, touched) = self.cache.remove(index);
         self.cached -= touched;
-        if mapping.size() > wanted {
-            mapping.truncate(wanted);
-        }
+        #[cfg(not(target_os = "emscripten"))]
+        let mapping = {
+            let mut mapping = mapping;
+            if mapping.size() > wanted {
+                mapping.truncate(wanted);
+            }
+            mapping
+        };
         Some((mapping, touched.min(wanted)))
     }
 

@@ -127,9 +127,9 @@ pub(crate) fn codec_natives(rt: &mut Rt) -> PyResult<Value> {
 /// leases of its Python exports, and by the owner of external storage (a `wasm.Memory`'s
 /// current buffer).
 ///
-/// `data` and `byte_len` sit at offsets 0 and 8: compiled traces load them directly and
-/// reload them after every call. Detaching sets `byte_len` to 0 (and `data` dangling) once,
-/// and every view reads as out of bounds from then on.
+/// On 64-bit hosts `data` and `byte_len` sit at offsets 0 and 8, where compiled traces
+/// reload them after every call. Detaching sets `byte_len` to 0 (and `data` dangling), so
+/// every view reads as out of bounds from then on.
 #[repr(C)]
 pub struct BackingCell {
     data: Cell<*mut u8>,
@@ -819,12 +819,16 @@ pub struct JsTypedArray {
 }
 
 const _: () = assert!(align_of::<JsTypedArray>() <= 8);
-const _: () = assert!(offset_of!(ViewCore, byte_offset) == 8);
-const _: () = assert!(offset_of!(ViewCore, length) == 16);
-const _: () = assert!(offset_of!(ViewCore, byte_end) == 24);
-const _: () = assert!(offset_of!(ViewCore, kind) == 32);
-const _: () = assert!(offset_of!(ViewCore, flags) == 33);
-const _: () = assert!(offset_of!(ViewCore, buffer) == 40);
+// Compiled traces on 64-bit targets use these offsets directly.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(offset_of!(ViewCore, byte_offset) == 8);
+    assert!(offset_of!(ViewCore, length) == 16);
+    assert!(offset_of!(ViewCore, byte_end) == 24);
+    assert!(offset_of!(ViewCore, kind) == 32);
+    assert!(offset_of!(ViewCore, flags) == 33);
+    assert!(offset_of!(ViewCore, buffer) == 40);
+};
 
 // SAFETY: both GC edges (`buffer`, `expandos`) are traced and stored under a barrier once
 // published; dropping releases only the Rust cell reference.

@@ -237,7 +237,7 @@ fn fileno(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// `control(changelist, maxevents[, timeout])`: `kevent` with the GIL released.
 fn control(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     open_descriptor(rt, this)?;
-    let maximum = super::super::socket::c_int(rt, args[1])?;
+    let maximum = super::super::clinic::required_c_int(rt, args[1])?;
     if maximum < 0 {
         return Err(rt.raise(
             Exc::ValueError,
@@ -378,7 +378,7 @@ fn masked(rt: &mut Rt, value: Value) -> PyResult<u64> {
 }
 
 fn short(rt: &mut Rt, value: Value) -> PyResult<i16> {
-    let number = super::super::socket::c_int(rt, value)?;
+    let number = super::super::clinic::required_c_int(rt, value)?;
     i16::try_from(number).map_err(|_| {
         rt.raise(
             Exc::OverflowError,
@@ -421,7 +421,7 @@ fn identifier(rt: &mut Rt, value: Value) -> PyResult<u64> {
 
 fn kevent_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     event(rt, &this)?;
-    let [ident, filter, flags, fflags, data, udata] = super::super::socket::bind(
+    let [ident, filter, flags, fflags, data, udata] = super::super::clinic::bind_keywords(
         rt,
         "kevent",
         args,

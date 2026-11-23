@@ -31,7 +31,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use abi::{CommonConst, Entry, GcHeader, Kind, Thread, Value};
+#[cfg(not(target_family = "wasm"))]
+use abi::Entry;
+use abi::{CommonConst, GcHeader, Kind, Thread, Value};
 use compiler::{CodeUnit, Intrinsic};
 use gc::{HeapConfig, HeapError, HeapStats, Liveness, NativeFloor, RootSource, Roots};
 use objects::dict::{self, Dict};
@@ -46,10 +48,9 @@ use objects::{
 
 use crate::call::call_python;
 use crate::code::{self, Code};
-use crate::dispatch::{
-    COUNT, COUNTING, DEOPT, PLAIN, RECORD, RECORDING, STEPPING, STRESS, THREADED, TRACING,
-    match_key,
-};
+#[cfg(not(target_family = "wasm"))]
+use crate::dispatch::{COUNTING, RECORDING, STEPPING, STRESS, THREADED, TRACING};
+use crate::dispatch::{COUNT, DEOPT, PLAIN, RECORD, match_key};
 use crate::frame;
 use crate::gil::{self, Gil, Wait, WaitWord};
 use crate::hot::{DEFAULT_HOT_FUNC, DEFAULT_HOT_LOOP, HotState};
@@ -65,9 +66,11 @@ use crate::{cell, function, generator, import, module, traceback};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Driver {
     /// One `extern "rust-preserve-none"` handler per opcode, chained with `become`.
+    #[cfg(not(target_family = "wasm"))]
     #[default]
     Threaded,
     /// The `loop { match }` driver: the oracle and the debugger-friendly one.
+    #[cfg_attr(target_family = "wasm", default)]
     Match,
 }
 
@@ -520,10 +523,10 @@ pub struct VmThread {
     pub rt: Rt,
     /// The table threaded handlers dispatch through. A copy, so hooks rewrite it in place
     /// (D6, LuaJIT's `lj_dispatch_update`).
+    #[cfg(not(target_family = "wasm"))]
     table: [Entry; 256],
     /// The `run_match` instantiation the `match` driver should run
-    /// ([`crate::dispatch::match_key`]), kept in step with `table` by
-    /// [`Self::refresh_dispatch`].
+    /// ([`crate::dispatch::match_key`]), kept up to date by [`Self::refresh_dispatch`].
     match_key: u8,
     pub(crate) local: VmLocal,
     /// Whether baseline-tier code may run now: false while tracing, monitoring or a
@@ -821,6 +824,7 @@ impl VmThread {
         Self {
             // SAFETY: the caller keeps the interpreter live until the context has ended.
             rt: unsafe { Rt::new(th, rt, 0) },
+            #[cfg(not(target_family = "wasm"))]
             table: THREADED,
             match_key: match_key(false, PLAIN),
             local: VmLocal::new(deopt_seed),
@@ -1035,6 +1039,7 @@ impl VmThread {
 
     /// Whether the baseline tier may run: configured on and not excluded by a mode that
     /// steps, records or counts every interpreted instruction.
+    #[cfg(not(target_family = "wasm"))]
     pub const fn baseline_enabled(&self) -> bool {
         !matches!(self.shared.get().config.baseline, Baseline::Off)
             && !self.shared.get().config.step_reenter
@@ -1044,6 +1049,7 @@ impl VmThread {
 
     /// The dispatch table threaded handlers jump through.
     #[inline(always)]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) const fn dispatch_table(&self) -> *const Entry {
         self.table.as_ptr()
     }
@@ -1346,8 +1352,11 @@ impl VmThread {
                 if main && poll.load(Ordering::Relaxed) & Thread::POLL_SIGNAL != 0 {
                     return Wait::Interrupted;
                 }
-                if word.wait(seen, deadline) == Wait::TimedOut {
-                    return Wait::TimedOut;
+                match word.wait(seen, deadline) {
+                    Wait::TimedOut => return Wait::TimedOut,
+                    #[cfg(target_os = "emscripten")]
+                    Wait::Unavailable => return Wait::Unavailable,
+                    _ => {}
                 }
             }
         });
@@ -1462,6 +1471,7 @@ impl VmThread {
 
     /// Replaces the dispatch table (D6): tracing hooks, profilers and the step-reenter mode
     /// install whole tables; running handlers pick the new entries at their next dispatch.
+    #[cfg(not(target_family = "wasm"))]
     pub const fn set_dispatch(&mut self, table: &[Entry; 256]) {
         self.table = *table;
     }
@@ -1535,19 +1545,22 @@ impl VmThread {
             });
         let recording = !tracing && (self.shared.get_mut().hot.recording() || jit_records);
         self.baseline_allowed = !tracing && !recording;
-        self.table = if tracing {
-            TRACING
-        } else if recording {
-            RECORDING
-        } else if step_reenter {
-            STEPPING
-        } else if cache_stats {
-            COUNTING
-        } else if quicken == Quicken::DeoptStress {
-            STRESS
-        } else {
-            THREADED
-        };
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.table = if tracing {
+                TRACING
+            } else if recording {
+                RECORDING
+            } else if step_reenter {
+                STEPPING
+            } else if cache_stats {
+                COUNTING
+            } else if quicken == Quicken::DeoptStress {
+                STRESS
+            } else {
+                THREADED
+            };
+        }
         let step = step_reenter || tracing;
         let mode = if recording {
             RECORD
@@ -1564,7 +1577,7 @@ impl VmThread {
 
     /// Switches every driver of this thread into or out of tracing (`sys.settrace` & co.,
     /// [`crate::trace`]); the caller has updated `trace` first. With tracing on, the threaded
-    /// table becomes [`TRACING`] (every handler leaves at the instruction boundary before
+    /// table becomes `TRACING` (every handler leaves at the instruction boundary before
     /// running anything) and the `match` driver steps, so `dispatch::execute` calls
     /// `trace::before_instruction` before each instruction; switching on also aborts an
     /// active `--record` recording. Off restores the configured table.
@@ -1587,6 +1600,7 @@ impl VmThread {
 
     /// Registers `engine` as this thread's JIT ([`crate::jit_api`]); a previously registered
     /// engine is flushed (its anchors unpatched) and dropped.
+    #[cfg(not(target_family = "wasm"))]
     pub fn set_jit_engine(&mut self, engine: Box<dyn JitEngine>) {
         self.drop_jit_engine();
         // The thread owns the allocation from here on; `drop_jit_engine` turns it back into the

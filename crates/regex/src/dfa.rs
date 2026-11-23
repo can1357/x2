@@ -3,10 +3,9 @@
 //!
 //! For regular 1-byte patterns, the Lazy DFA guarantees $O(n)$ worst-case existence /
 //! match-end detection regardless of catastrophic backtracking structure (e.g., `(a+)+b`).
-//! Once hot (or eagerly for small DFAs), the cached transition rows are compiled into
-//! native `AArch64` or x86-64 machine code with tight per-state dispatch loops and inline
-//! self-loop skipping. Uncached transitions yield back to the table builder, and the
-//! kernel can be recompiled on demand.
+//! On `AArch64` or x86-64, hot transition rows can be compiled into native machine code
+//! with tight per-state dispatch loops and inline self-loop skipping. Uncached transitions
+//! yield back to the table builder, and the kernel can be recompiled on demand.
 //!
 //! The DFA supports both:
 //! - Forward `first_match_end(bytes, from, end)` — finds the earliest position where a match
@@ -18,7 +17,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::hir::{Assertion, Atom, Expr, Hir};
+#[cfg(not(target_family = "wasm"))]
 use crate::jit::{TargetArch, compile_dfa_kernel};
+#[cfg(not(target_family = "wasm"))]
 use crate::mcode::CodeBlock;
 
 /// Maximum NFA nodes allowed for DFA compilation.
@@ -26,6 +27,7 @@ const MAX_NFA_NODES: usize = 2048;
 /// Maximum cached DFA states before cache reset.
 const MAX_DFA_STATES: usize = 256;
 /// Maximum states compiled into a native DFA scan kernel.
+#[cfg(not(target_family = "wasm"))]
 const MAX_JIT_STATES: usize = 128;
 
 /// Position flags encoded into DFA state keys (preceding byte classification).
@@ -84,6 +86,7 @@ pub struct ByteAlphabet {
     /// Number of distinct classes (`<= 256`).
     pub num_classes: usize,
     /// Inclusive byte runs `[lo, hi]` per class id.
+    #[cfg(not(target_family = "wasm"))]
     pub runs: Vec<Vec<(u8, u8)>>,
 }
 
@@ -113,7 +116,8 @@ impl ByteAlphabet {
         let mut class_map: HashMap<Vec<u64>, u8> = HashMap::new();
         let mut byte_to_class = [0u8; 256];
         let mut class_repr = Vec::new();
-        let mut class_bytes: Vec<Vec<u8>> = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        let mut runs: Vec<Vec<(u8, u8)>> = Vec::new();
         for (sig, b) in sigs {
             let id = if let Some(&existing) = class_map.get(&sig) {
                 existing
@@ -121,28 +125,28 @@ impl ByteAlphabet {
                 let id = class_repr.len() as u8;
                 class_map.insert(sig, id);
                 class_repr.push(b);
-                class_bytes.push(Vec::new());
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    runs.push(Vec::new());
+                }
                 id
             };
             byte_to_class[usize::from(b)] = id;
-            class_bytes[usize::from(id)].push(b);
-        }
-        let mut runs = Vec::with_capacity(class_bytes.len());
-        for bytes in class_bytes {
-            let mut r: Vec<(u8, u8)> = Vec::new();
-            for b in bytes {
-                match r.last_mut() {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let ranges = &mut runs[usize::from(id)];
+                match ranges.last_mut() {
                     Some((_, hi)) if *hi + 1 == b => *hi = b,
-                    _ => r.push((b, b)),
+                    _ => ranges.push((b, b)),
                 }
             }
-            runs.push(r);
         }
         let num_classes = class_repr.len();
         Self {
             byte_to_class,
             class_repr,
             num_classes,
+            #[cfg(not(target_family = "wasm"))]
             runs,
         }
     }
@@ -395,10 +399,11 @@ impl<B: NfaAlphabet> NfaBuilder<'_, B> {
 #[cfg(target_arch = "x86_64")]
 pub type DfaKernelFn = unsafe extern "sysv64" fn(*const u8, *const u8, i32, *mut i32) -> isize;
 /// Native DFA scan kernel entry point; see the x86-64 definition for the contract.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_family = "wasm")))]
 pub type DfaKernelFn = unsafe extern "C" fn(*const u8, *const u8, i32, *mut i32) -> isize;
 
 /// Compiled native DFA scan kernel for a snapshot of cached DFA states.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 pub struct DfaKernel {
     /// Executable machine-code block.
@@ -408,9 +413,11 @@ pub struct DfaKernel {
 }
 
 /// One state's transition groups: `(action_code, sorted_inclusive_byte_runs)`.
+#[cfg(not(target_family = "wasm"))]
 pub type DfaRow = Vec<(i32, Vec<(u8, u8)>)>;
 
 /// Snapshot of DFA transition rows exported to the native DFA JIT compiler.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug)]
 pub struct DfaSnapshot {
     /// Number of states in the snapshot (`0..num_states`).
@@ -425,9 +432,10 @@ pub struct DfaSnapshot {
 }
 
 /// Action code for an immediate match inside [`DfaSnapshot`].
+#[cfg(not(target_family = "wasm"))]
 pub const DFA_HIT: i32 = -3;
 
-/// Thread-safe Lazy DFA with on-demand native JIT kernel compilation.
+/// Thread-safe Lazy DFA with on-demand native JIT kernel compilation where supported.
 #[derive(Debug)]
 pub struct LazyDfa {
     nfa: ByteNfa,
@@ -450,10 +458,13 @@ struct DfaState {
     /// Cached initial state ID per `pos_flags` (`0..8`), `-1` if not interned.
     initial: [i32; 8],
     /// Bytes interpreted since last JIT kernel compilation.
+    #[cfg(not(target_family = "wasm"))]
     interpreted_bytes: usize,
     /// Threshold before next kernel compilation (doubles on recompilation).
+    #[cfg(not(target_family = "wasm"))]
     jit_threshold: usize,
     /// Compiled native scan kernel, if any.
+    #[cfg(not(target_family = "wasm"))]
     kernel: Option<DfaKernel>,
 }
 
@@ -472,8 +483,11 @@ impl LazyDfa {
                 transitions: Vec::new(),
                 at_end: Vec::new(),
                 initial: [-1; 8],
+                #[cfg(not(target_family = "wasm"))]
                 interpreted_bytes: 0,
+                #[cfg(not(target_family = "wasm"))]
                 jit_threshold: 512,
+                #[cfg(not(target_family = "wasm"))]
                 kernel: None,
             }),
         })
@@ -509,6 +523,7 @@ impl LazyDfa {
 
         while pos < end {
             // Try the native JIT DFA kernel when available and state is inside its snapshot.
+            #[cfg(not(target_family = "wasm"))]
             if let Some(kernel) = st.kernel.as_ref()
                 && state >= 0
                 && (state as usize) < kernel.num_states
@@ -547,7 +562,10 @@ impl LazyDfa {
             if trans == TRANS_UNCOMPUTED {
                 trans = self.compute_transition(&mut st, state, class);
             }
-            st.interpreted_bytes += 1;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                st.interpreted_bytes += 1;
+            }
             if trans == TRANS_DEAD {
                 return None;
             }
@@ -558,6 +576,7 @@ impl LazyDfa {
             pos += 1;
 
             // Trigger JIT kernel compilation once enough bytes have been interpreted.
+            #[cfg(not(target_family = "wasm"))]
             if st.interpreted_bytes >= st.jit_threshold && st.cores.len() <= MAX_JIT_STATES {
                 self.try_compile_kernel(&mut st);
             }
@@ -572,6 +591,7 @@ impl LazyDfa {
 
     /// Eagerly prefills small DFAs (up to 32 states) and compiles a native scan kernel,
     /// returning a snapshot suitable for cross-arch disassembly / testing.
+    #[cfg(not(target_family = "wasm"))]
     pub fn build_snapshot(&self, max_states: usize) -> DfaSnapshot {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.initial_state(&mut st, POS_START);
@@ -594,6 +614,7 @@ impl LazyDfa {
     }
 
     /// Compiles and installs the native JIT DFA scan kernel for the current cached states.
+    #[cfg(not(target_family = "wasm"))]
     pub fn compile_jit_now(&self) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.initial_state(&mut st, POS_START);
@@ -614,6 +635,7 @@ impl LazyDfa {
         st.kernel.is_some()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn try_compile_kernel(&self, st: &mut DfaState) {
         st.interpreted_bytes = 0;
         st.jit_threshold = st.jit_threshold.saturating_mul(2).min(1 << 20);
@@ -634,6 +656,7 @@ impl LazyDfa {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn snapshot_from_state(&self, st: &DfaState) -> DfaSnapshot {
         let num_states = st.cores.len().min(MAX_JIT_STATES);
         let width = self.nfa.alphabet.num_classes;
@@ -721,7 +744,10 @@ impl LazyDfa {
             st.transitions.clear();
             st.at_end.clear();
             st.initial = [-1; 8];
-            st.kernel = None;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                st.kernel = None;
+            }
         }
         let id = st.cores.len() as i32;
         st.ids.insert((core.clone(), flags), id);

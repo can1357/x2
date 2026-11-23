@@ -1070,7 +1070,20 @@ fn x2_option(
     let invalid = || CliError::Usage(format!("Invalid value for option: {arg}"));
     match long {
         "driver=match" => config.driver = Driver::Match,
+        #[cfg(not(target_family = "wasm"))]
         "driver=threaded" => config.driver = Driver::Threaded,
+        #[cfg(target_family = "wasm")]
+        "driver=threaded" => {
+            return Err(CliError::Usage(
+                "threaded dispatch is unavailable on WebAssembly".into(),
+            ));
+        }
+        #[cfg(target_family = "wasm")]
+        "jit=on" | "jit-stress" | "baseline=on" | "baseline=always" | "baseline-stress" => {
+            return Err(CliError::Usage(
+                "JIT compilation is unavailable on WebAssembly".into(),
+            ));
+        }
         "gc-stress" => config.gc_stress = true,
         "gc-verify" => config.gc_verify = true,
         "gc-stats" => config.gc_stats = true,
@@ -1083,15 +1096,20 @@ fn x2_option(
             config.record = Record::Stderr;
             *record_file = None;
         }
+        #[cfg(not(target_family = "wasm"))]
         "jit=on" => config.jit = true,
         "jit=off" => {
             config.jit = false;
             config.jit_stress = false;
         }
         "baseline=off" => config.baseline = Baseline::Off,
+        #[cfg(not(target_family = "wasm"))]
         "baseline=on" => config.baseline = Baseline::On,
+        #[cfg(not(target_family = "wasm"))]
         "baseline=always" => config.baseline = Baseline::Always,
+        #[cfg(not(target_family = "wasm"))]
         "baseline-stress" => config.baseline_stress = true,
+        #[cfg(not(target_family = "wasm"))]
         "jit-stress" => {
             config.jit = true;
             config.jit_stress = true;
@@ -1386,8 +1404,11 @@ fn search_path(
         entries.push(library.join("python315.zip").to_string_lossy().into_owned());
     }
     entries.push(stdlib.to_string_lossy().into_owned());
-    entries.extend(dynload_directory().map(|directory| directory.to_string_lossy().into_owned()));
-    entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        entries.extend(dynload_directory().map(|directory| directory.to_string_lossy().into_owned()));
+        entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
+    }
     let first = (!flags.safe_path).then(|| match target {
         Target::Script(script) => script_directory(script),
         Target::Module(_) => cwd.map_or_else(String::new, |cwd| cwd.display().to_string()),
@@ -1460,9 +1481,9 @@ pub fn unhandled_keyboard_interrupt() -> bool {
 /// interrupt.
 ///
 /// CPython's `exit_sigint`, bpo-1054041. Returns the status 130 to exit with
-/// should the process survive. Call it after the interpreter is gone.
+/// should the process survive or not support OS signals. Call it after the interpreter is gone.
 pub fn exit_via_sigint() -> u8 {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     // SAFETY: restoring a default disposition and signalling this process touch no memory.
     unsafe {
         if libc::signal(libc::SIGINT, libc::SIG_DFL) != libc::SIG_ERR {
@@ -1623,7 +1644,7 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         crate::js_runtime::set_addons_disabled(vm);
     }
     // Bun's `--no-addons` disables `cc` too.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     if invocation.no_ffi_cc || invocation.no_addons {
         crate::js_runtime::set_ffi_cc_disabled(vm);
     }
@@ -1799,9 +1820,21 @@ fn run_target(vm: &mut VmThread, target: &Target, inspect: bool) -> u8 {
         Target::Command(code) => run_command(vm, code, inspect),
         Target::Stdin => run_stdin(vm, inspect),
         Target::Module(name) => run_module(vm, name, inspect),
-        Target::JsSource { filename, source } => {
-            finish(vm, inspect, |vm| run_ts_source(vm, filename, source.clone()))
-        }
+        Target::JsSource { filename, source } => finish(vm, inspect, |vm| {
+            run_ts_main_code(vm, filename, |vm| {
+                #[cfg(target_os = "emscripten")]
+                {
+                    // The virtual filesystem can outlive a browser run. The module name
+                    // is synthetic, so never consult a file's cache for the editor text.
+                    let unit = import::compile_ts_source(vm, source, filename)?;
+                    crate::code::load_owned(vm, unit)
+                }
+                #[cfg(not(target_os = "emscripten"))]
+                {
+                    import::compile_ts_main(vm, Path::new(filename), filename, source.clone())
+                }
+            })
+        }),
     }
 }
 
@@ -2160,6 +2193,7 @@ impl BuildTree {
     /// (`<profile>/build/vm/<hash>/out`, or `build/vm-<hash>/out` in Cargo's older layout).
     /// Publishing is a side effect: a build cache that replays the script's output (kache)
     /// restores only `OUT_DIR`, and Cargo does not rerun the script to replace a deleted copy.
+    #[cfg(not(target_os = "emscripten"))]
     fn dynload(&self) -> Option<PathBuf> {
         let published = self.profile.join("lib-dynload");
         if published.is_dir() {
@@ -2211,6 +2245,7 @@ pub fn build_tree() -> Option<&'static BuildTree> {
 /// Candidates, in order, for each of the [`executable_bases`]: `<base>/lib-dynload`,
 /// `<base>/../lib/x2/lib-dynload` (an [`Install`]'s); else the [`build_tree`]'s
 /// ([`BuildTree::dynload`]).
+#[cfg(not(target_os = "emscripten"))]
 pub fn dynload_directory() -> Option<PathBuf> {
     executable_bases()
         .iter()
@@ -2223,6 +2258,12 @@ pub fn dynload_directory() -> Option<PathBuf> {
         .flatten()
         .find(|candidate| candidate.is_dir())
         .or_else(|| build_tree().and_then(BuildTree::dynload))
+}
+
+/// Browser builds do not load native extension modules.
+#[cfg(target_os = "emscripten")]
+pub fn dynload_directory() -> Option<PathBuf> {
+    None
 }
 
 /// The directories x2 looks for its run-time files relative to, computed once: the running
@@ -2301,6 +2342,7 @@ impl Install {
     }
 
     /// x2's C standard-library modules below `prefix`: `<prefix>/lib/x2/lib-dynload`.
+    #[cfg(not(target_os = "emscripten"))]
     fn dynload_in(prefix: &Path) -> PathBuf {
         prefix.join("lib").join("x2").join("lib-dynload")
     }
@@ -2836,13 +2878,19 @@ pub(crate) fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResu
             ),
         )
     })?;
-    run_ts_source(vm, path, source)
+    run_ts_main_code(vm, path, |vm| {
+        import::compile_ts_main(vm, Path::new(path), path, source)
+    })
 }
 
-/// Runs the `TypeScript`/`JavaScript` module text `source` as the main program named `path`.
-fn run_ts_source(vm: &mut VmThread, path: &str, source: String) -> PyResult<()> {
+/// Loads and runs a `TypeScript`/`JavaScript` main program.
+fn run_ts_main_code(
+    vm: &mut VmThread,
+    path: &str,
+    load: impl FnOnce(&mut VmThread) -> PyResult<Gc<crate::code::Code>>,
+) -> PyResult<()> {
     crate::js_runtime::ensure_installed(vm)?;
-    let code = import::compile_ts_main(vm, Path::new(path), path, source)?;
+    let code = load(vm)?;
     let namespace = new_main(vm, MainSource::TypeScript(path))?;
     crate::js_runtime::run_main(vm, namespace, code)
 }
@@ -2980,16 +3028,32 @@ fn dedent_command(code: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Compiles a Python command as [`Target::Command`] does, without running it.
+///
+/// # Errors
+/// The same source decoding or compilation exceptions as `-c`.
+#[cfg(target_os = "emscripten")]
+pub fn compile_command(vm: &mut VmThread, code: &str) -> PyResult<CodeUnit> {
+    let options = source::compile_options(vm);
+    compile_dedented_command(vm, &dedent_command(code), &options).map(|(unit, _)| unit)
+}
+
+fn compile_dedented_command(
+    vm: &mut VmThread,
+    code: &str,
+    options: &compiler::Options,
+) -> PyResult<(CodeUnit, String)> {
+    let text = source::decode(vm, code.as_bytes(), "<string>", SourceKind::Unicode)?;
+    let unit = source::compile_text(vm, &text, "<string>", options)?;
+    Ok((unit, text))
+}
+
 /// [`run`] for `-c cmd`: the text, dedented, is compiled as `<string>` without a coding cookie.
 fn run_command(vm: &mut VmThread, code: &str, inspect: bool) -> u8 {
     let dedented = dedent_command(code);
     let code: &str = &dedented;
     let options = source::compile_options(vm);
-    let compiled =
-        source::decode(vm, code.as_bytes(), "<string>", SourceKind::Unicode).and_then(|text| {
-            let unit = source::compile_text(vm, &text, "<string>", &options)?;
-            Ok((unit, text))
-        });
+    let compiled = compile_dedented_command(vm, code, &options);
     let Ok((unit, text)) = compiled else {
         return fail(vm, inspect);
     };

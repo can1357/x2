@@ -7,6 +7,7 @@
 //! explicit stack of choice points and undo records, so deep inputs do not recurse.
 
 use regex::input::Input;
+#[cfg(not(target_family = "wasm"))]
 use regex::jit::JitStatus;
 use regex::{CompiledRegex, MatchOptions, RegexStream};
 
@@ -73,7 +74,11 @@ enum Engine {
     Regular(CompiledRegex),
     // For extended syntax the native JIT is optional; the original JS matcher handles
     // unsupported patterns, variable-width input and native bailouts.
-    Extended { native: Option<CompiledRegex>, fallback: Backtracking },
+    Extended {
+        #[cfg(not(target_family = "wasm"))]
+        native: Option<CompiledRegex>,
+        fallback: Backtracking,
+    },
 }
 
 struct Backtracking {
@@ -88,11 +93,12 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
     let native = super::jit::compile_js(&pattern, mode, unicode, sets);
     let engine = match native {
         Some(compiled) if compiled.analysis().is_regular => Engine::Regular(compiled),
-        native => {
+        _ => {
             let mut compiler = Compiler { insts: Vec::new(), sets: Vec::new(), registers: 0, unicode, class_sets: sets };
             compiler.emit(&pattern.node, mode, false);
             compiler.insts.push(Inst::Match);
             Engine::Extended {
+                #[cfg(not(target_family = "wasm"))]
                 native,
                 fallback: Backtracking {
                     insts: compiler.insts, sets: compiler.sets, registers: compiler.registers, unicode,
@@ -281,6 +287,9 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
             };
             return res.map(|m| m.captures);
         }
+        #[cfg(target_family = "wasm")]
+        Engine::Extended { fallback } => (fallback, start),
+        #[cfg(not(target_family = "wasm"))]
         Engine::Extended { native, fallback } => {
             let mut from = start;
             if let Some(native) = native

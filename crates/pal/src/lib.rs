@@ -1,6 +1,7 @@
 //! Host platform primitives shared by the interpreter and native code engines.
 
 pub mod clock;
+#[cfg_attr(target_os = "emscripten", path = "memory/emscripten.rs")]
 pub mod memory;
 
 /// Ends a Unix process without invoking native exit handlers.

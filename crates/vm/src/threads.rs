@@ -9,11 +9,12 @@ use core::ptr::{self, NonNull, null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 use std::os::unix::thread::JoinHandleExt;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::sync::Arc;
+#[cfg(not(target_os = "emscripten"))]
 use std::thread;
 
 use abi::{FRAME_HEADER_SLOTS, Thread, Value};
@@ -249,6 +250,14 @@ impl ThreadState {
         let ident = current_ident();
         self.native_id = current_native_id();
         self.stack_base = gc::current_stack_base();
+        #[cfg(target_os = "emscripten")]
+        let native_stack_bytes = {
+            let here = core::hint::black_box(&raw const ident).addr();
+            recursion_budget(
+                here.saturating_sub(gc::current_stack_limit()),
+                native_stack_bytes,
+            )
+        };
         self.context
             .get_mut()
             .rt
@@ -459,6 +468,7 @@ impl ParkingLot {
 pub type ThreadMain = fn(&mut VmThread, [Value; 4]);
 
 /// What a new OS thread starts with.
+#[cfg(not(target_os = "emscripten"))]
 struct Start {
     /// The thread's registered state.
     state: NonNull<ThreadState>,
@@ -473,13 +483,14 @@ struct Start {
 // SAFETY: the new thread uses the pointers only while it holds the GIL, which orders every
 // access to the interpreter and the thread state, and the interpreter outlives every thread
 // that can still take its GIL (they hang once it finalizes, `Gil::take`).
+#[cfg(not(target_os = "emscripten"))]
 unsafe impl Send for Start {}
 
 /// Starts an OS thread with `stack_size` bytes of native stack that runs `main` with `boot`
 /// once it holds the GIL, then ends ([`finish`]); returns its ident ([`current_ident`]).
 ///
-/// The new
-/// state is registered before this returns, so a collection scans its boot values.
+/// The new state is registered before this returns, so a collection scans its boot values.
+#[cfg(not(target_os = "emscripten"))]
 pub fn spawn(
     vm: &mut VmThread,
     main: ThreadMain,
@@ -511,7 +522,17 @@ pub fn spawn(
     }
 }
 
+/// Browser builds do not support spawning OS threads.
+#[cfg(target_os = "emscripten")]
+pub fn spawn(_: &mut VmThread, _: ThreadMain, _: [Value; 4], _: usize) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "OS threads are unavailable in the browser",
+    ))
+}
+
 /// The body of a thread started by [`spawn`].
+#[cfg(not(target_os = "emscripten"))]
 fn run(start: Start) {
     let Start {
         state,
@@ -627,7 +648,7 @@ pub fn current_ident() -> u64 {
 }
 
 /// `_thread.get_ident()` of the thread `handle` runs.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn spawned_ident(handle: &thread::JoinHandle<()>) -> u64 {
     raw_ident(handle.as_pthread_t())
 }
@@ -664,6 +685,22 @@ const fn raw_ident(thread: libc::pthread_t) -> u64 {
 #[cfg(target_os = "linux")]
 const fn raw_ident(thread: libc::pthread_t) -> u64 {
     thread
+}
+
+/// `_thread.get_ident()` of an Emscripten pthread: its `pthread_t` as an integer.
+#[cfg(target_os = "emscripten")]
+fn raw_ident(thread: libc::pthread_t) -> u64 {
+    u64::from(thread)
+}
+
+/// `threading.get_native_id()` of the calling thread: its Emscripten libc thread ID.
+#[cfg(target_os = "emscripten")]
+pub fn current_native_id() -> u64 {
+    unsafe extern "C" {
+        fn gettid() -> libc::pid_t;
+    }
+    // SAFETY: Emscripten's gettid reads the calling pthread's ID and has no preconditions.
+    u64::from(unsafe { gettid() }.unsigned_abs())
 }
 
 /// `threading.get_native_id()` of the calling OS thread: its Mach thread id.

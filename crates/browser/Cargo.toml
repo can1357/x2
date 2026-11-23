@@ -1,0 +1,20 @@
+[package]
+name = "x2-browser"
+description = "Emscripten host for the x2 interpreter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "x2-browser"
+path = "src/main.rs"
+test = false
+bench = false
+
+[target.'cfg(target_os = "emscripten")'.dependencies]
+builtins.workspace = true
+compiler.workspace = true
+vm.workspace = true
+
+[lints]
+workspace = true

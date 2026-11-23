@@ -65,7 +65,6 @@ fn main() {
     // SQLite's ABI soname is independent of the release number in the real filename.
     const SQLITE_SONAME: &str = "libsqlite3.so.0";
 
-    build_interp_glue();
     println!("cargo:rustc-check-cfg=cfg(x2_zstd)");
     println!("cargo:rustc-check-cfg=cfg(x2_ndbm_bdb)");
     println!("cargo:rustc-check-cfg=cfg(x2_uuid)");
@@ -78,6 +77,11 @@ fn main() {
     ] {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
+    // Browser builds use Emscripten libc and its zlib port, never host libraries.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("emscripten") {
+        return;
+    }
+    build_interp_glue();
     // The compression libraries and SQLite open on first use on Linux
     // (`stdlib/system_library.rs`); `#[link]` links them where this finds none.
     for (stem, cfg, variable) in [

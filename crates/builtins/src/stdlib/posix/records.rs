@@ -212,7 +212,7 @@ fn stat_result(rt: &mut Rt, stat: &libc::stat) -> PyResult<Value> {
     )]
     let block_size = i64::from(stat.st_blksize);
     values[16] = int::from_i64(rt, block_size)?;
-    values[17] = int::from_i64(rt, stat.st_blocks)?;
+    values[17] = int::from_i64(rt, stat.st_blocks as i64)?;
     values[18] = int::from_i128(rt, i128::from(stat.st_rdev))?;
     #[cfg(target_os = "macos")]
     {

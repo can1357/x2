@@ -98,7 +98,7 @@ pub(super) const fn width(slots: usize) -> usize {
         1
     } else if slots <= 65_536 {
         2
-    } else if slots <= 4_294_967_296 {
+    } else if slots as u64 <= 1_u64 << 32 {
         4
     } else {
         8
@@ -190,8 +190,11 @@ mod tests {
         assert_eq!(width(512), 2);
         assert_eq!(width(65_536), 2);
         assert_eq!(width(131_072), 4);
-        assert_eq!(width(4_294_967_296), 4);
-        assert_eq!(width(8_589_934_592), 8);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(width(1 << 32), 4);
+            assert_eq!(width(1 << 33), 8);
+        }
         for bytes in [1, 2, 4, 8] {
             let mut buffer = [0xa5_u8; 40];
             let values = [EMPTY, 0, (maximum(bytes) - 2) as usize, DUMMY];

@@ -35,7 +35,9 @@ mod heap;
 mod kind;
 mod large;
 mod mapping;
+#[cfg_attr(target_os = "emscripten", path = "wasm_stack.rs")]
 mod native_stack;
+#[cfg(not(target_os = "emscripten"))]
 mod scratch;
 mod size_class;
 #[cfg(test)]
@@ -53,10 +55,19 @@ pub use heap::{
 };
 pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};
 pub use native_stack::{NativeFloor, current_stack_base, current_stack_limit};
+#[cfg(not(target_os = "emscripten"))]
 pub use scratch::{ScratchAlloc, scratch};
 pub use size_class::SizeClass;
 pub use trace::{EphemeronOps, TraceMode, Tracer};
 
 /// The process's global allocator: the system allocator, with [`scratch`] scopes.
+#[cfg(not(target_os = "emscripten"))]
 #[global_allocator]
 static ALLOCATOR: ScratchAlloc = ScratchAlloc;
+
+/// Runs work using the system allocator. Linear memory cannot decommit scratch chunks.
+#[cfg(target_os = "emscripten")]
+#[inline]
+pub fn scratch<R>(work: impl FnOnce() -> R) -> R {
+    work()
+}

@@ -461,7 +461,7 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     // SAFETY: native entry points receive the executing thread's linked runtime.
     let vm = unsafe { vm::VmThread::from_rt(rt) };
     crate::sys::audit(vm, "sqlite3.connect", &[database])?;
-    let path = crate::stdlib::posixsubprocess::fs_path(rt, database)?;
+    let path = crate::stdlib::posix::fd::fs_path(rt, database)?;
     let conn = connection(&this);
     if conn.initialized.get() {
         conn.initialized.set(false);

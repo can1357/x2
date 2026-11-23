@@ -97,8 +97,9 @@ fn store(rt: &mut Rt, this: Value, index: usize, value: Value) -> PyResult<()> {
 
 fn changed(rt: &Rt, this: Value) {
     // Epochs are non-allocating immediates, including after an impractically long run.
-    let next = (unsigned(rt, this, EPOCH) + 1) & ((1_usize << 40) - 1);
-    set(rt, this, EPOCH, small(next));
+    let epoch = field(rt, this, EPOCH).as_int();
+    let next = (epoch + 1) & ((1_i64 << 40) - 1);
+    set(rt, this, EPOCH, Value::int(next).expect("deque epoch fits an immediate"));
 }
 
 fn check_epoch(rt: &mut Rt, this: Value, epoch: Value) -> PyResult<()> {
@@ -115,7 +116,7 @@ fn reserve(rt: &mut Rt, this: Value) -> PyResult<()> {
         return Ok(());
     }
     let cap = count.saturating_mul(2).max(16);
-    if cap > isize::MAX as usize / size_of::<Value>() || cap >= (1_usize << 46) {
+    if cap > isize::MAX as usize / size_of::<Value>() || cap as u64 >= (1_u64 << 46) {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
     let values = list::from_slice(rt, &[])?;

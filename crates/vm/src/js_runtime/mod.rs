@@ -27,7 +27,7 @@ pub(crate) mod commonjs;
 mod control;
 mod date;
 mod dynamic_source;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 mod ffi;
 pub(crate) mod function_base;
 mod fs_native;
@@ -129,7 +129,7 @@ pub use control::{
 pub use protos::{
     ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type,
 };
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 pub use ffi::{ffi_cc_disabled, set_ffi_cc_disabled};
 
 use crate::function::{Function, FunctionField};
@@ -1441,7 +1441,7 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:clone" {
         return structured_clone::clone_module(vm_of(rt));
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     if spec == "internal:ffi" {
         return ffi::module(vm_of(rt));
     }
@@ -1478,6 +1478,16 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:runtime" {
         return spawn_native::runtime_module(vm_of(rt));
+    }
+    #[cfg(target_os = "emscripten")]
+    if matches!(
+        spec.as_str(),
+        "internal:spawn" | "internal:runtime" | "internal:net" | "internal:worker" | "internal:ffi"
+    ) {
+        return Err(rt.raise(
+            Exc::NotImplementedError,
+            "native process, networking, worker and FFI services are unavailable in the browser",
+        ));
     }
     if spec == "internal:module" {
         return modules::prologue(vm_of(rt), arg(args, 1));

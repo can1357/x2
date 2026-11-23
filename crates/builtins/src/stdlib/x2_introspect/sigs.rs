@@ -130,23 +130,22 @@ fn sig_unot(rt: &mut Rt, _: Value, x: Value) -> PyResult<Value> {
     Ok(unsigned(!(x as u64)))
 }
 
-/// `x + 2**47` of a `Ptr`.
-static SIG_PTR: NativeSig = {
-    extern "C" fn entry(x: usize) -> usize {
-        x.wrapping_add(1 << 47)
-    }
-    NativeSig {
-        entry: entry as *const (),
-        thread: false,
-        args: &[SigArg::Ptr],
-        ret: SigRet::Ptr,
-        effects: SigEffects::PURE,
-    }
+/// Adds `2**47` with wrapping at the platform's pointer width.
+extern "C" fn add_ptr(x: usize) -> usize {
+    (x as u64).wrapping_add(1 << 47) as usize
+}
+
+static SIG_PTR: NativeSig = NativeSig {
+    entry: add_ptr as *const (),
+    thread: false,
+    args: &[SigArg::Ptr],
+    ret: SigRet::Ptr,
+    effects: SigEffects::PURE,
 };
 
 fn sig_ptr(rt: &mut Rt, _: Value, x: Value) -> PyResult<Value> {
-    let x = integer(rt, x, 0, i128::from(u64::MAX))?;
-    Ok(unsigned((x as u64).wrapping_add(1 << 47)))
+    let x = integer(rt, x, 0, usize::MAX as i128)?;
+    Ok(unsigned(add_ptr(x as usize) as u64))
 }
 
 /// `not b` of a `Bool`.

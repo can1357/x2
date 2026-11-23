@@ -6,6 +6,8 @@
 //! Budget: one interpreter per test (the small one under GC stress); no binary is loaded (the extension files are placeholders, found
 //! but never `dlopen`ed except the refused ones, which fail before `dlopen`).
 
+#![cfg(not(target_os = "emscripten"))]
+
 mod support;
 
 use objects::dict::{self, Dict};

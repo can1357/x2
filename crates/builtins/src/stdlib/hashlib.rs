@@ -337,7 +337,7 @@ fn initial(rt: &mut Rt, data: Value, string_arg: Value) -> PyResult<Option<HeldB
 }
 
 fn hash_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [name, data, _security, string_arg] = super::socket::bind(
+    let [name, data, _security, string_arg] = super::clinic::bind_keywords(
         rt,
         "new",
         args,
@@ -365,7 +365,7 @@ fn hash_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
 macro_rules! constructor {
     ($function:ident, $name:literal, $algorithm:expr) => {
         fn $function(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-            let [data, _security, string_arg] = super::socket::bind(
+            let [data, _security, string_arg] = super::clinic::bind_keywords(
                 rt,
                 $name,
                 args,
@@ -441,7 +441,7 @@ fn hash_hexdigest(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn xof_length(rt: &mut Rt, args: &[Value], names: Value, function: &str) -> PyResult<usize> {
-    let [length] = super::socket::bind(rt, function, args, names, ["length"], 1)?;
+    let [length] = super::clinic::bind_keywords(rt, function, args, names, ["length"], 1)?;
     let length = number::index(rt, length)?;
     let Some(length) = int::to_i64(length) else {
         return Err(rt.raise(
@@ -595,7 +595,7 @@ pub(crate) fn initial_message(rt: &mut Rt, hmac: &mut Hmac, msg: Value) -> PyRes
 
 fn hmac_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [key, msg, digestmod] =
-        super::socket::bind(rt, "hmac_new", args, names, ["key", "msg", "digestmod"], 1)?;
+        super::clinic::bind_keywords(rt, "hmac_new", args, names, ["key", "msg", "digestmod"], 1)?;
     let key = buffer_bytes(rt, key)?;
     let algorithm = hmac_algorithm(rt, digestmod)?;
     let mut hmac = Hmac::new(algorithm, &key);
@@ -605,7 +605,7 @@ fn hmac_new(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
 
 fn hmac_digest_fn(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [key, msg, digest] =
-        super::socket::bind(rt, "hmac_digest", args, names, ["key", "msg", "digest"], 3)?;
+        super::clinic::bind_keywords(rt, "hmac_digest", args, names, ["key", "msg", "digest"], 3)?;
     let key = buffer_bytes(rt, key)?;
     let msg = HeldBytes::new(rt, msg)?;
     let algorithm = match hmac_algorithm(rt, digest) {
@@ -635,7 +635,7 @@ fn mac_state(rt: &mut Rt, this: Value) -> PyResult<Hmac> {
 }
 
 fn mac_update(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [msg] = super::socket::bind(rt, "update", args, names, ["msg"], 1)?;
+    let [msg] = super::clinic::bind_keywords(rt, "update", args, names, ["msg"], 1)?;
     let data = held_data(rt, msg)?;
     let Some(mac) = native::get::<Mac>(&this) else {
         data.release(rt);
@@ -750,7 +750,7 @@ fn pbkdf2(
 }
 
 fn pbkdf2_hmac(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [hash_name, password, salt, iterations, dklen] = super::socket::bind(
+    let [hash_name, password, salt, iterations, dklen] = super::clinic::bind_keywords(
         rt,
         "pbkdf2_hmac",
         args,
@@ -905,7 +905,7 @@ fn ro_mix(block: &mut [u8], n: usize, r: usize) {
 }
 
 fn scrypt(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [password, salt, n, r, p, maxmem, dklen] = super::socket::bind(
+    let [password, salt, n, r, p, maxmem, dklen] = super::clinic::bind_keywords(
         rt,
         "scrypt",
         args,

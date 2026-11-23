@@ -273,8 +273,9 @@ pub fn binary_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> 
     if op == BinOp::Mul
         && b.is_int()
         && let Some(list) = Gc::<List>::exact(a)
+        && let Ok(repeats) = isize::try_from(b.as_int())
     {
-        return list::repeat(rt, list, b.as_int() as isize);
+        return list::repeat(rt, list, repeats);
     }
     // `str % x` runs `str.__mod__` unless x's type is a proper str subclass, whose
     // `__rmod__` would get priority.
@@ -662,11 +663,8 @@ pub fn index(rt: &mut Rt, value: Value) -> PyResult<Value> {
 /// `overflow` is `None` (slice bounds).
 pub fn index_isize(rt: &mut Rt, value: Value, overflow: Option<Exc>) -> PyResult<isize> {
     let exact = index(rt, value)?;
-    if exact.is_int() {
-        return Ok(exact.as_int() as isize);
-    }
-    if let Some(fits) = int::to_i64(exact) {
-        return Ok(fits as isize);
+    if let Some(fits) = int::to_isize(exact) {
+        return Ok(fits);
     }
     match overflow {
         Some(exc) => Err(rt.raise(

@@ -1,10 +1,11 @@
 //! The interpreter dispatch ABI (PLAN.md §2.7): handler state, handler results, the
-//! threaded-handler signature and its table slot.
+//! native threaded-handler signature and its table slot.
 //!
 //! Each opcode body is written once as `unsafe fn(st: &mut St) -> Ctl`. The `vm` crate wraps
-//! every body twice: in a threaded handler of type [`Handler`] that ends in `become` through
+//! every body twice: in a threaded handler that ends in `become` through
 //! the dispatch table, and in an arm of the `loop { match }` driver.
 
+#[cfg(not(target_family = "wasm"))]
 use core::arch::asm;
 
 use crate::ins::Ins;
@@ -16,6 +17,7 @@ use crate::value::Value;
 /// `pc` points after the core word of `ins`. The preserve-none convention keeps all six in
 /// callee-saved registers (x20–x25 on arm64), so they survive calls to ordinary functions.
 /// Returns the driver's exit word.
+#[cfg(not(target_family = "wasm"))]
 pub type Handler = unsafe extern "rust-preserve-none" fn(
     *const Ins,
     *mut Value,
@@ -26,6 +28,7 @@ pub type Handler = unsafe extern "rust-preserve-none" fn(
 ) -> u64;
 
 /// One dispatch-table slot. A struct because a type alias cannot name itself.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Entry(pub Handler);
@@ -152,6 +155,7 @@ impl St {
 /// loop: measured 5.1 → 2.4 ns/iteration on the prototype loop. Call it on the taken side.
 #[inline(always)]
 pub fn branch_barrier() {
+    #[cfg(not(target_family = "wasm"))]
     // SAFETY: an empty asm block that touches no memory, stack or flags has no effect.
     unsafe { asm!("", options(nomem, nostack, preserves_flags)) }
 }

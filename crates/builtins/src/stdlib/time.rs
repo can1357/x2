@@ -18,7 +18,7 @@ pub static STRUCT_TIME: TypeKey = TypeKey::new("time.struct_time");
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Timespec {
-    sec: c_long,
+    sec: libc::time_t,
     nsec: c_long,
 }
 
@@ -44,19 +44,22 @@ unsafe extern "C" {
     fn c_clock_gettime(clock: c_int, result: *mut Timespec) -> c_int;
     #[link_name = "clock_getres"]
     fn c_clock_getres(clock: c_int, result: *mut Timespec) -> c_int;
+    #[cfg(not(target_os = "emscripten"))]
     #[link_name = "clock_settime"]
     fn c_clock_settime(clock: c_int, result: *const Timespec) -> c_int;
     #[link_name = "gmtime_r"]
-    fn c_gmtime(seconds: *const c_long, result: *mut Tm) -> *mut Tm;
+    fn c_gmtime(seconds: *const libc::time_t, result: *mut Tm) -> *mut Tm;
     #[link_name = "localtime_r"]
-    fn c_localtime(seconds: *const c_long, result: *mut Tm) -> *mut Tm;
+    fn c_localtime(seconds: *const libc::time_t, result: *mut Tm) -> *mut Tm;
     #[link_name = "mktime"]
-    fn c_mktime(value: *mut Tm) -> c_long;
+    fn c_mktime(value: *mut Tm) -> libc::time_t;
     #[link_name = "strftime"]
     fn c_strftime(buffer: *mut c_char, size: usize, format: *const c_char, tm: *const Tm) -> usize;
     #[link_name = "tzset"]
     fn c_tzset();
     static tzname: [*const c_char; 2];
+    #[cfg(target_os = "emscripten")]
+    fn emscripten_sleep(milliseconds: u32);
     #[cfg(target_os = "macos")]
     fn mach_absolute_time() -> u64;
     #[cfg(target_os = "macos")]
@@ -346,12 +349,28 @@ pub(crate) fn sleep_seconds(rt: &mut Rt, seconds: f64) -> PyResult<()> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             if seconds == 0.0 {
+                #[cfg(not(target_os = "emscripten"))]
                 vm.allow_threads(std::thread::yield_now);
+                #[cfg(target_os = "emscripten")]
+                browser_sleep(0);
             }
             return Ok(());
         }
+        #[cfg(not(target_os = "emscripten"))]
         vm.park(None, Some(deadline));
+        #[cfg(target_os = "emscripten")]
+        {
+            // JS timers accept at most a signed 32-bit millisecond delay.
+            let millis = remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+            browser_sleep(millis as u32);
+        }
     }
+}
+
+#[cfg(target_os = "emscripten")]
+fn browser_sleep(milliseconds: u32) {
+    // SAFETY: the browser uses Asyncify, and its host serializes calls into the VM.
+    unsafe { emscripten_sleep(milliseconds) };
 }
 
 fn sleep(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
@@ -365,7 +384,7 @@ const fn blank_tm() -> Tm {
     unsafe { std::mem::zeroed() }
 }
 
-fn calendar(rt: &mut Rt, timestamp: c_long, local: Calendar) -> PyResult<Tm> {
+fn calendar(rt: &mut Rt, timestamp: libc::time_t, local: Calendar) -> PyResult<Tm> {
     let mut result = blank_tm();
     // SAFETY: the two pointers address live records with the host time_t/tm ABI.
     let pointer = unsafe {
@@ -389,11 +408,11 @@ enum Calendar {
     Utc,
 }
 
-fn optional_timestamp(rt: &mut Rt, args: &[Value]) -> PyResult<c_long> {
+fn optional_timestamp(rt: &mut Rt, args: &[Value]) -> PyResult<libc::time_t> {
     if args.is_empty() || args[0].is_none() {
         return Ok(read_clock(rt, clock_id("CLOCK_REALTIME"))?.sec);
     }
-    Ok(object_to_time_t(rt, args[0], Round::Floor)? as c_long)
+    Ok(object_to_time_t(rt, args[0], Round::Floor)? as libc::time_t)
 }
 
 fn new_record(
@@ -430,7 +449,7 @@ fn record(rt: &mut Rt, tm: Tm) -> PyResult<Value> {
         let zone = unsafe { CStr::from_ptr(tm.zone) }.to_string_lossy();
         string::from_str(rt, &zone)?
     };
-    let offset = int::from_i64(rt, tm.gmtoff)?;
+    let offset = int::from_i64(rt, tm.gmtoff as i64)?;
     // SAFETY: the runtime is embedded at offset zero of VmThread.
     let ty = unsafe { VmThread::from_rt(rt) }
         .registered_type(&STRUCT_TIME)
@@ -502,12 +521,14 @@ fn time_tuple(rt: &mut Rt, value: Value, name: &str) -> PyResult<Tm> {
             0
         } else {
             let offset = number::index(rt, offset)?;
-            int::to_i64(offset).ok_or_else(|| {
-                rt.raise(
-                    Exc::OverflowError,
-                    "Python int too large to convert to C long",
-                )
-            })?
+            int::to_i64(offset)
+                .and_then(|offset| c_long::try_from(offset).ok())
+                .ok_or_else(|| {
+                    rt.raise(
+                        Exc::OverflowError,
+                        "Python int too large to convert to C long",
+                    )
+                })?
         };
     }
     Ok(result)
@@ -729,6 +750,7 @@ fn clock_getres(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(Value::from_f64(ts.sec as f64 + ts.nsec as f64 * 1e-9))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn set_clock(rt: &mut Rt, id: Value, ts: Timespec) -> PyResult<Value> {
     let id = clock_argument(rt, id)?;
     // SAFETY: ts has the host ABI and is readable for the call.
@@ -738,6 +760,7 @@ fn set_clock(rt: &mut Rt, id: Value, ts: Timespec) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn clock_settime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = object_to_ns(rt, args[1], 1_000_000_000, Round::Floor)?;
     set_clock(
@@ -750,6 +773,7 @@ fn clock_settime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     )
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn clock_settime_ns(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = number::index(rt, args[1])?;
     let value = int::to_i64(value).ok_or_else(|| {
@@ -866,8 +890,8 @@ fn timezone_values(rt: &mut Rt, module: Value) -> PyResult<()> {
     let summer = january.gmtoff.max(july.gmtoff);
     let daylight = january.isdst != july.isdst;
     for (name, value) in [
-        ("timezone", -standard),
-        ("altzone", -summer),
+        ("timezone", -(standard as i64)),
+        ("altzone", -(summer as i64)),
         ("daylight", i64::from(daylight)),
     ] {
         let value = int::from_i64(rt, value)?;
@@ -1020,7 +1044,7 @@ fn pthread_getcpuclockid(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
             Exc::TypeError,
             format!(
                 "pthread_getcpuclockid() argument 1 must be int, not {}",
-                crate::stdlib::posixsubprocess::argument_type(rt, value)
+                crate::stdlib::clinic::argument_type(rt, value)
             ),
         ));
     }
@@ -1125,6 +1149,7 @@ varargs_function!(
     (1, 1),
     Arity::ParseTuple
 );
+#[cfg(not(target_os = "emscripten"))]
 varargs_function!(
     clock_settime_varargs,
     clock_settime,
@@ -1133,6 +1158,7 @@ varargs_function!(
     (2, 2),
     Arity::ParseTuple
 );
+#[cfg(not(target_os = "emscripten"))]
 varargs_function!(
     clock_settime_ns_varargs,
     clock_settime_ns,
@@ -1165,7 +1191,9 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("clock_gettime", NativeFn::OneArg(clock_gettime)),
     MethodDef::method("clock_gettime_ns", NativeFn::OneArg(clock_gettime_ns)),
     MethodDef::method("clock_getres", NativeFn::Keywords(clock_getres_varargs)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("clock_settime", NativeFn::Keywords(clock_settime_varargs)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "clock_settime_ns",
         NativeFn::Keywords(clock_settime_ns_varargs),

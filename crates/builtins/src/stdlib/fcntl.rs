@@ -6,12 +6,13 @@ use core::ffi::{c_int, c_ulong};
 use abi::Value;
 use objects::buffer::{self, BufferFlags};
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, TypeFlags, attribute, bytes, call,
-    int, intern, number, string,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, TypeFlags, bytes, int, number,
+    string,
 };
 use vm::VmThread;
 
 use super::clinic::{self, Signature};
+use super::posix::fd::file_descriptor;
 use super::release;
 
 const MODULE_DOC: &str = "This module performs file control and I/O control on file\ndescriptors.  It is an interface to the fcntl() and ioctl() Unix\nroutines.  File descriptors can be obtained with the fileno() method of\na file or socket object.";
@@ -204,64 +205,9 @@ fn audit(rt: &mut Rt, event: &str, args: &[Value]) -> PyResult<()> {
     crate::sys::audit(vm, event, args)
 }
 
-/// True for `int` and its subclasses (`PyLong_Check`).
-fn is_int(rt: &Rt, value: Value) -> bool {
-    value.is_int_or_bool() || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
-}
-
 /// True when `value` has `__index__` (`PyIndex_Check`).
 fn has_index(rt: &Rt, value: Value) -> bool {
     value.is_int_or_bool() || rt.type_of(value).slot(Slot::Index).is_some()
-}
-
-fn too_large_for_int(rt: &mut Rt) -> Raised {
-    rt.raise(
-        Exc::OverflowError,
-        "Python int too large to convert to C int",
-    )
-}
-
-/// `PyObject_AsFileDescriptor`: an int, or the int an object's `fileno()` returns.
-pub(crate) fn file_descriptor(rt: &mut Rt, value: Value) -> PyResult<c_int> {
-    let number = if is_int(rt, value) {
-        if value.is_bool() {
-            // SAFETY: native functions run on the runtime embedded in a `VmThread`.
-            let vm = unsafe { VmThread::from_rt(rt) };
-            let category = vm.rt.ty(objects::BuiltinType::RuntimeWarning).value(&vm.rt);
-            vm.warn(category, "bool is used as a file descriptor", 1)?;
-        }
-        value
-    } else {
-        let name = intern::intern_static(rt, "fileno")?;
-        let Some(method) = attribute::getattr_opt(rt, value, name)? else {
-            return Err(rt.raise(
-                Exc::TypeError,
-                "argument must be an int, or have a fileno() method.",
-            ));
-        };
-        let result = call::call(rt, method, &[], Value::NONE)?;
-        if !is_int(rt, result) {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "{}.fileno() must return an int, not {}",
-                    rt.type_name(value),
-                    rt.type_name(result)
-                ),
-            ));
-        }
-        result
-    };
-    let fd = int::to_i64(number)
-        .and_then(|fd| c_int::try_from(fd).ok())
-        .ok_or_else(|| too_large_for_int(rt))?;
-    if fd < 0 {
-        return Err(rt.raise(
-            Exc::ValueError,
-            format!("file descriptor cannot be a negative integer ({fd})"),
-        ));
-    }
-    Ok(fd)
 }
 
 /// A positional-only signature of this module.
@@ -372,12 +318,12 @@ fn fcntl(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
 fn ioctl(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [fd, request, arg, mutate] = clinic::bind(rt, &IOCTL_SIGNATURE, args, names)?;
     let fd = file_descriptor(rt, fd)?;
-    if !is_int(rt, request) {
+    if !request.is_int_or_bool() && !rt.has_type_flags(request, TypeFlags::INT_SUBCLASS) {
         return Err(rt.raise(
             Exc::TypeError,
             format!(
                 "ioctl() argument 2 must be int, not {}",
-                crate::stdlib::posixsubprocess::argument_type(rt, request)
+                crate::stdlib::clinic::argument_type(rt, request)
             ),
         ));
     }

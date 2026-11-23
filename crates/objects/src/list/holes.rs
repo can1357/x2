@@ -9,8 +9,12 @@ use super::{List, changed, grown_capacity, len};
 use crate::{ErrArg, Exc, Gc, PyResult, Rt};
 use abi::Value;
 
-const BITS: usize = usize::BITS as usize;
-const _: () = assert!(size_of::<usize>() == size_of::<Value>());
+// The count and bitmap occupy Value-sized slots, independent of pointer width.
+const BITS: usize = u64::BITS as usize;
+const _: () = {
+    assert!(size_of::<u64>() == size_of::<Value>());
+    assert!(align_of::<u64>() <= align_of::<Value>());
+};
 
 /// Whether JS indexed reads need to distinguish holes from own `undefined` values.
 #[inline(always)]
@@ -34,7 +38,7 @@ fn set_sparse(list: Gc<List>, sparse: bool) {
 /// The bitmap lives in the same nonmoving GC buffer as the values. No map view survives
 /// a collection or list mutation other than the bit operations within `edit`.
 struct Map {
-    header: *mut usize,
+    header: *mut u64,
     count: usize,
 }
 
@@ -45,13 +49,13 @@ impl Map {
         // SAFETY: after `cap` item words, the backing stores the optional JS properties Value,
         // then this initialized count and bitmap.
         unsafe {
-            let header = list.items.get().add(list.cap.get() + 1).cast::<usize>();
-            Self { header, count: header.read() }
+            let header = list.items.get().add(list.cap.get() + 1).cast::<u64>();
+            Self { header, count: header.read() as usize }
         }
     }
 
     #[inline]
-    fn word(&self, i: usize) -> *mut usize {
+    fn word(&self, i: usize) -> *mut u64 {
         // SAFETY: callers only access indices below the buffer's capacity.
         unsafe { self.header.add(1 + i / BITS) }
     }
@@ -61,7 +65,7 @@ impl Map {
         unsafe { self.word(i).read() & (1 << (i % BITS)) != 0 }
     }
 
-    fn mask(&mut self, i: usize, mask: usize, hole: bool) {
+    fn mask(&mut self, i: usize, mask: u64, hole: bool) {
         let word = self.word(i);
         // SAFETY: `word` is live and exclusively modified under the GIL.
         unsafe {
@@ -84,7 +88,7 @@ impl Map {
         while start < end {
             let offset = start % BITS;
             let n = (end - start).min(BITS - offset);
-            self.mask(start, (usize::MAX >> (BITS - n)) << offset, hole);
+            self.mask(start, (u64::MAX >> (BITS - n)) << offset, hole);
             start += n;
         }
     }
@@ -103,7 +107,7 @@ impl Map {
 
     fn finish(self, list: Gc<List>) {
         // SAFETY: this view refers to list's current buffer; there were no safepoints.
-        unsafe { self.header.write(self.count) };
+        unsafe { self.header.write(self.count as u64) };
         set_sparse(list, self.count != 0);
     }
 }
@@ -134,7 +138,7 @@ pub(super) fn reserve_backing(
         }
         buffer.add(cap).write(super::js_properties(list).unwrap_or(Value::MISSING));
         if bitmap {
-            let header = buffer.add(cap + 1).cast::<usize>();
+            let header = buffer.add(cap + 1).cast::<u64>();
             if list.bitmap.get() {
                 let map = Map::of(list);
                 let old_words = old_cap.div_ceil(BITS);

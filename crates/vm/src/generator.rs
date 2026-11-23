@@ -1008,11 +1008,11 @@ fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u1
     // SAFETY: `th` is this state's thread; its published base is the innermost frame.
     let (caller, base, fits) = unsafe {
         let caller = (*th).base;
-        let base = frame::frame_top(caller).add(FRAME_HEADER_SLOTS);
+        let base = frame::frame_top(caller).wrapping_add(FRAME_HEADER_SLOTS);
         (
             caller,
             base,
-            base.add(nslots + FRAME_HEADER_SLOTS) <= (*th).stack_end,
+            base.wrapping_add(nslots + FRAME_HEADER_SLOTS) <= (*th).stack_end,
         )
     };
     if !fits || !frame::push_depth(&mut vm.rt.th) {
@@ -1497,11 +1497,11 @@ pub unsafe fn resume_from_asend<O: Operands>(
     // SAFETY: the running frame's code is at `kbase[-6]`; its top is inside the stack.
     let (caller, base, fits) = unsafe {
         let caller = st.base;
-        let base = caller.add(running_code(st).framesize() + FRAME_HEADER_SLOTS);
+        let base = caller.wrapping_add(running_code(st).framesize() + FRAME_HEADER_SLOTS);
         (
             caller,
             base,
-            base.add(nslots + FRAME_HEADER_SLOTS) <= (*st.th).stack_end,
+            base.wrapping_add(nslots + FRAME_HEADER_SLOTS) <= (*st.th).stack_end,
         )
     };
     // SAFETY: `st.th` is the running thread.

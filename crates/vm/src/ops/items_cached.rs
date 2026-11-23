@@ -146,12 +146,17 @@ struct TupleInt;
 struct StrInt;
 struct DictKey;
 
-// Normalizing a negative immediate index adds the current length; a negative
-// result becomes a large usize and fails the probe's single bounds check.
+// Normalize a negative index before converting it. On 64-bit hosts the cast turns
+// a negative result into a large usize; on 32-bit hosts reject truncation too.
 #[inline(always)]
 const fn index(key: Value, length: usize) -> usize {
     let index = key.as_int();
-    index.wrapping_add((length as i64) & (index >> 63)) as usize
+    let index = index.wrapping_add((length as i64) & (index >> 63)) as u64;
+    if index > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        index as usize
+    }
 }
 
 impl Form for ListInt {

@@ -7,11 +7,17 @@
 pub(super) static CONSTANTS: &[(&str, i64)] = &[
     #[cfg(target_os = "linux")]
     ("AT_NO_AUTOMOUNT", libc::AT_NO_AUTOMOUNT as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("CLD_CONTINUED", libc::CLD_CONTINUED as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("CLD_DUMPED", libc::CLD_DUMPED as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("CLD_EXITED", libc::CLD_EXITED as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("CLD_KILLED", libc::CLD_KILLED as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("CLD_STOPPED", libc::CLD_STOPPED as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("CLD_TRAPPED", libc::CLD_TRAPPED as i64),
     #[cfg(target_os = "linux")]
     ("CLONE_FILES", libc::CLONE_FILES as i64),
@@ -133,6 +139,7 @@ pub(super) static CONSTANTS: &[(&str, i64)] = &[
     ("O_EXEC", libc::O_EXEC as i64),
     #[cfg(target_os = "macos")]
     ("O_EXLOCK", libc::O_EXLOCK as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("O_FSYNC", libc::O_FSYNC as i64),
     #[cfg(target_os = "linux")]
     ("O_LARGEFILE", libc::O_LARGEFILE as i64),
@@ -175,10 +182,13 @@ pub(super) static CONSTANTS: &[(&str, i64)] = &[
     ("POSIX_FADV_SEQUENTIAL", libc::POSIX_FADV_SEQUENTIAL as i64),
     #[cfg(target_os = "linux")]
     ("POSIX_FADV_WILLNEED", libc::POSIX_FADV_WILLNEED as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("POSIX_SPAWN_CLOSE", 1),
     #[cfg(target_os = "linux")]
     ("POSIX_SPAWN_CLOSEFROM", 3),
+    #[cfg(not(target_os = "emscripten"))]
     ("POSIX_SPAWN_DUP2", 2),
+    #[cfg(not(target_os = "emscripten"))]
     ("POSIX_SPAWN_OPEN", 0),
     #[cfg(target_os = "macos")]
     ("PRIO_DARWIN_BG", libc::PRIO_DARWIN_BG as i64),
@@ -188,21 +198,33 @@ pub(super) static CONSTANTS: &[(&str, i64)] = &[
     ("PRIO_DARWIN_PROCESS", libc::PRIO_DARWIN_PROCESS as i64),
     #[cfg(target_os = "macos")]
     ("PRIO_DARWIN_THREAD", libc::PRIO_DARWIN_THREAD as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("PRIO_PGRP", libc::PRIO_PGRP as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("PRIO_PROCESS", libc::PRIO_PROCESS as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("PRIO_USER", libc::PRIO_USER as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("P_ALL", libc::P_ALL as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("P_PGID", libc::P_PGID as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("P_PID", libc::P_PID as i64),
     #[cfg(target_os = "linux")]
     ("P_PIDFD", libc::P_PIDFD as i64),
     #[cfg(target_os = "linux")]
     ("RTLD_DEEPBIND", libc::RTLD_DEEPBIND as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("RTLD_GLOBAL", libc::RTLD_GLOBAL as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("RTLD_LAZY", libc::RTLD_LAZY as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("RTLD_LOCAL", libc::RTLD_LOCAL as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("RTLD_NODELETE", libc::RTLD_NODELETE as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("RTLD_NOLOAD", libc::RTLD_NOLOAD as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("RTLD_NOW", libc::RTLD_NOW as i64),
     #[cfg(target_os = "linux")]
     ("RWF_APPEND", libc::RWF_APPEND as i64),
@@ -219,6 +241,7 @@ pub(super) static CONSTANTS: &[(&str, i64)] = &[
     ("SCHED_BATCH", libc::SCHED_BATCH as i64),
     #[cfg(target_os = "linux")]
     ("SCHED_DEADLINE", libc::SCHED_DEADLINE as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("SCHED_FIFO", libc::SCHED_FIFO as i64),
     #[cfg(target_os = "linux")]
     ("SCHED_IDLE", libc::SCHED_IDLE as i64),
@@ -227,8 +250,11 @@ pub(super) static CONSTANTS: &[(&str, i64)] = &[
     ("SCHED_OTHER", libc::SCHED_OTHER as i64),
     #[cfg(target_os = "linux")]
     ("SCHED_RESET_ON_FORK", libc::SCHED_RESET_ON_FORK as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("SCHED_RR", libc::SCHED_RR as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("SEEK_DATA", libc::SEEK_DATA as i64),
+    #[cfg(not(target_os = "emscripten"))]
     ("SEEK_HOLE", libc::SEEK_HOLE as i64),
     #[cfg(target_os = "linux")]
     ("SPLICE_F_MORE", libc::SPLICE_F_MORE as i64),
@@ -303,13 +329,17 @@ pub(super) static HAVE_FUNCTIONS: &[&str] = &[
     "HAVE_FCHDIR",
     "HAVE_FCHMOD",
     "HAVE_FCHMODAT",
+    #[cfg(not(target_os = "emscripten"))]
     "HAVE_FCHOWN",
+    #[cfg(not(target_os = "emscripten"))]
     "HAVE_FCHOWNAT",
     #[cfg(target_os = "linux")]
     "HAVE_FEXECVE",
     "HAVE_FDOPENDIR",
+    #[cfg(not(target_os = "emscripten"))]
     "HAVE_FPATHCONF",
     "HAVE_FSTATAT",
+    #[cfg(not(target_os = "emscripten"))]
     "HAVE_FSTATVFS",
     "HAVE_FTRUNCATE",
     "HAVE_FUTIMENS",
@@ -321,13 +351,16 @@ pub(super) static HAVE_FUNCTIONS: &[&str] = &[
     "HAVE_LCHFLAGS",
     #[cfg(target_os = "macos")]
     "HAVE_LCHMOD",
+    #[cfg(not(target_os = "emscripten"))]
     "HAVE_LCHOWN",
     "HAVE_LSTAT",
     "HAVE_LUTIMES",
     #[cfg(target_os = "linux")]
     "HAVE_MEMFD_CREATE",
     "HAVE_MKDIRAT",
+    #[cfg(not(target_os = "emscripten"))]
     "HAVE_MKFIFOAT",
+    #[cfg(not(target_os = "emscripten"))]
     "HAVE_MKNODAT",
     "HAVE_OPENAT",
     "HAVE_READLINKAT",

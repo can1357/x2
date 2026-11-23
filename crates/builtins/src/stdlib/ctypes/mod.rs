@@ -550,7 +550,7 @@ fn dlopen(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let path = if name.is_none() {
         None
     } else {
-        Some(super::posixsubprocess::fs_path(rt, name)?)
+        Some(super::posix::fd::fs_path(rt, name)?)
     };
     audit(rt, "ctypes.dlopen", &[name])?;
     let pointer = path.as_ref().map_or(ptr::null(), |path| path.as_ptr());
@@ -637,7 +637,7 @@ fn dyld_shared_cache_contains_path(rt: &mut Rt, _: Value, name: Value) -> PyResu
     if name.is_none() {
         return Ok(Value::from_bool(false));
     }
-    let path = super::posixsubprocess::fs_path(rt, name)?;
+    let path = super::posix::fd::fs_path(rt, name)?;
     // SAFETY: a NUL-terminated path; the function only reads it.
     Ok(Value::from_bool(unsafe {
         _dyld_shared_cache_contains_path(path.as_ptr())

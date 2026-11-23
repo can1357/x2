@@ -4,6 +4,7 @@
 //! `init(vm) -> PyResult<Value>`, which builds the module object. [`register`] enters every
 //! initialiser in the interpreter's native-module table; a module is created the first time
 //! Python code imports it, so none of them costs anything at start-up.
+//! Emscripten omits modules requiring host processes, native extensions, or host libraries.
 
 use vm::VmThread;
 use vm::import::register_native;
@@ -16,31 +17,41 @@ pub mod atexit;
 pub mod binascii;
 pub mod bisect;
 pub mod blake2;
+#[cfg(not(target_os = "emscripten"))]
 pub mod bz2;
 pub mod cjk;
 pub mod clinic;
 pub mod cmath;
 pub mod codecs;
 pub mod collections;
+mod compression;
 pub mod contextvars;
 pub mod csv;
+#[cfg(not(target_os = "emscripten"))]
 pub mod ctypes;
+#[cfg(not(target_os = "emscripten"))]
 pub mod datetime;
 #[cfg(any(target_os = "macos", x2_ndbm_bdb))]
 pub mod dbm;
 pub mod errno;
+#[cfg(not(target_os = "emscripten"))]
 pub mod faulthandler;
+#[cfg(not(target_os = "emscripten"))]
 pub mod fcntl;
 pub mod functools;
 pub mod gc;
+#[cfg(not(target_os = "emscripten"))]
 pub mod grp;
 pub mod hash;
 pub mod hashlib;
 pub mod heapq;
 pub mod hmac;
 pub mod imp;
+#[cfg(not(target_os = "emscripten"))]
 pub mod interpchannels;
+#[cfg(not(target_os = "emscripten"))]
 pub mod interpqueues;
+#[cfg(not(target_os = "emscripten"))]
 pub mod interpreters;
 pub mod io;
 pub mod itertools;
@@ -48,34 +59,45 @@ pub mod json;
 pub mod locale;
 pub mod x2_introspect;
 pub mod lsprof;
+#[cfg(not(target_os = "emscripten"))]
 pub mod lzma;
 pub mod marshal;
 pub mod math;
 pub mod math_integer;
 pub mod md5;
+#[cfg(not(target_os = "emscripten"))]
 pub mod mmap;
+#[cfg(not(target_os = "emscripten"))]
 pub mod multiprocessing;
 pub mod opcode;
 pub mod operator;
 pub mod pickle;
 pub mod posix;
+#[cfg(not(target_os = "emscripten"))]
 pub mod posixshmem;
+#[cfg(not(target_os = "emscripten"))]
 pub mod posixsubprocess;
+#[cfg(not(target_os = "emscripten"))]
 pub mod pwd;
 pub mod pyexpat;
 pub mod queue;
 pub mod random;
 pub mod release;
+#[cfg(not(target_os = "emscripten"))]
 pub mod remote_debugging;
+#[cfg(not(target_os = "emscripten"))]
 pub mod resource;
 #[cfg(target_os = "macos")]
 pub mod scproxy;
+#[cfg(not(target_os = "emscripten"))]
 pub mod select;
 pub mod sha1;
 pub mod sha2;
 pub mod sha3;
 pub mod signal;
+#[cfg(not(target_os = "emscripten"))]
 pub mod socket;
+#[cfg(not(target_os = "emscripten"))]
 pub mod sqlite3;
 pub mod sre;
 pub mod stat;
@@ -85,8 +107,10 @@ pub mod r#struct;
 pub mod suggestions;
 pub mod symtable;
 pub mod sysconfig;
+#[cfg(not(target_os = "emscripten"))]
 pub mod syslog;
 pub mod system_library;
+#[cfg(not(target_os = "emscripten"))]
 pub mod termios;
 pub mod thread;
 pub mod time;
@@ -96,6 +120,7 @@ pub mod unicodedata;
 #[cfg(any(target_os = "macos", x2_uuid))]
 pub mod uuid;
 pub mod warnings;
+#[cfg(not(target_os = "emscripten"))]
 pub mod wasm;
 pub mod weakref;
 pub mod zlib;
@@ -130,41 +155,60 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_hashlib", hashlib::init);
     #[cfg(any(target_os = "macos", x2_uuid))]
     register_native(vm, "_uuid", uuid::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "syslog", syslog::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_multiprocessing", multiprocessing::init);
     register_native(vm, "pyexpat", pyexpat::init);
     #[cfg(target_os = "macos")]
     register_native(vm, "_scproxy", scproxy::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_posixshmem", posixshmem::init);
     register_native(vm, "_statistics", statistics::init);
     register_native(vm, "_queue", queue::init);
     register_native(vm, "zlib", zlib::init);
     register_native(vm, "unicodedata", unicodedata::init);
     register_native(vm, "_tracemalloc", tracemalloc::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "termios", termios::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_remote_debugging", remote_debugging::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "resource", resource::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "pwd", pwd::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_posixsubprocess", posixsubprocess::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "mmap", mmap::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "wasm", wasm::init);
     register_native(vm, "_json", json::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "grp", grp::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "fcntl", fcntl::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "faulthandler", faulthandler::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_bz2", bz2::init);
     #[cfg(any(target_os = "macos", x2_ndbm_bdb))]
     register_native(vm, "_dbm", dbm::init);
     #[cfg(x2_zstd)]
     register_native(vm, "_zstd", zstd::init);
     register_native(vm, "_csv", csv::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_sqlite3", sqlite3::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_lzma", lzma::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_ctypes", ctypes::init);
     register_native(vm, "cmath", cmath::init);
     register_native(vm, "binascii", binascii::init);
     register_native(vm, "array", array::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "select", select::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_socket", socket::init);
     register_native(vm, "_x2", x2_introspect::init);
     register_native(vm, "_collections", collections::init);
@@ -172,8 +216,11 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_functools", functools::init);
     register_native(vm, "_heapq", heapq::init);
     register_native(vm, "_imp", imp::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_interpreters", interpreters::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_interpqueues", interpqueues::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_interpchannels", interpchannels::init);
     register_native(vm, "_md5", md5::init);
     register_native(vm, "_io", io::init);
@@ -198,7 +245,9 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "itertools", itertools::init);
     register_native(vm, "marshal", marshal::init);
     register_native(vm, "math", math::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, capi::sysconfig::MODULE_NAME, capi::sysconfig::init);
+    #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_datetime", datetime::init);
     register_native(vm, "_math_integer", math_integer::init);
     register_native(vm, "posix", posix::init);

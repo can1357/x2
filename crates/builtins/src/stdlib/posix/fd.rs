@@ -3,6 +3,8 @@
 use super::*;
 use crate::stdlib::release;
 use core::mem::MaybeUninit;
+use objects::attribute;
+use std::ffi::c_int;
 
 /// Resolves the filesystem protocol without opening a descriptor.
 pub fn path_value(rt: &mut Rt, value: Value) -> PyResult<Value> {
@@ -185,4 +187,72 @@ fn errno() -> i32 {
     std::io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO)
+}
+
+/// True for `int` and its subclasses (`PyLong_Check`).
+fn is_int(rt: &Rt, value: Value) -> bool {
+    value.is_int_or_bool() || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
+}
+
+fn too_large_for_int(rt: &mut Rt) -> Raised {
+    rt.raise(
+        Exc::OverflowError,
+        "Python int too large to convert to C int",
+    )
+}
+
+/// `PyObject_AsFileDescriptor`: an int, or the int an object's `fileno()` returns.
+pub(crate) fn file_descriptor(rt: &mut Rt, value: Value) -> PyResult<c_int> {
+    let number = if is_int(rt, value) {
+        if value.is_bool() {
+            // SAFETY: native functions run on the runtime embedded in a `VmThread`.
+            let vm = unsafe { VmThread::from_rt(rt) };
+            let category = vm.rt.ty(objects::BuiltinType::RuntimeWarning).value(&vm.rt);
+            vm.warn(category, "bool is used as a file descriptor", 1)?;
+        }
+        value
+    } else {
+        let name = intern::intern_static(rt, "fileno")?;
+        let Some(method) = attribute::getattr_opt(rt, value, name)? else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                "argument must be an int, or have a fileno() method.",
+            ));
+        };
+        let result = call::call(rt, method, &[], Value::NONE)?;
+        if !is_int(rt, result) {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{}.fileno() must return an int, not {}",
+                    rt.type_name(value),
+                    rt.type_name(result)
+                ),
+            ));
+        }
+        result
+    };
+    let fd = int::to_i64(number)
+        .and_then(|fd| c_int::try_from(fd).ok())
+        .ok_or_else(|| too_large_for_int(rt))?;
+    if fd < 0 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("file descriptor cannot be a negative integer ({fd})"),
+        ));
+    }
+    Ok(fd)
+}
+
+/// `PyUnicode_FSConverter`: str (filesystem encoding), bytes or `os.PathLike` to a C string.
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn fs_path(rt: &mut Rt, value: Value) -> PyResult<CString> {
+    let path = path_value(rt, value)?;
+    let data = if let Some(text) = Gc::<string::Str>::downcast(path) {
+        let errors = intern::intern_static(rt, "surrogateescape")?;
+        string::encode(rt, text, Value::MISSING, errors)?
+    } else {
+        bytes::as_vec(path).ok_or_else(|| crate::stdlib::clinic::internal(rt, "fspath result"))?
+    };
+    CString::new(data).map_err(|_| rt.raise(Exc::ValueError, "embedded null byte"))
 }

@@ -106,7 +106,7 @@ fn errno_slot() -> *mut libc::c_int {
         // SAFETY: __error returns this native thread's writable errno slot.
         unsafe { libc::__error() }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "emscripten"))]
     {
         // SAFETY: __errno_location returns this native thread's writable errno slot.
         unsafe { libc::__errno_location() }

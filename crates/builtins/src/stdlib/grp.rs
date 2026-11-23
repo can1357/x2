@@ -7,7 +7,8 @@ use objects::structseq::{self, StructSeqField, StructSeqSpec};
 use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, list, repr, string, tuple};
 use vm::{TypeKey, VmThread};
 
-use super::posixsubprocess::{id_converter, id_value, internal};
+use super::clinic::internal;
+use super::posixsubprocess::{id_converter, id_value};
 use super::pwd::{fs_name, fs_string, lookup, name_not_found, not_found};
 
 /// Registry identity of `grp.struct_group`.
@@ -154,7 +155,7 @@ fn getgrnam(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
             Exc::TypeError,
             format!(
                 "getgrnam() argument 'name' must be str, not {}",
-                crate::stdlib::posixsubprocess::argument_type(rt, name)
+                crate::stdlib::clinic::argument_type(rt, name)
             ),
         ));
     }

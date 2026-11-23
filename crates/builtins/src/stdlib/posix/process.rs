@@ -169,7 +169,7 @@ fn getgrouplist(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
             Exc::TypeError,
             format!(
                 "getgrouplist() argument 1 must be str, not {}",
-                crate::stdlib::posixsubprocess::argument_type(rt, user)
+                crate::stdlib::clinic::argument_type(rt, user)
             ),
         ));
     }
@@ -213,7 +213,7 @@ static INITGROUPS: Signature = positional("initgroups", "posix.initgroups", &["u
 
 fn initgroups(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [user, group] = clinic::bind(rt, &INITGROUPS, args, names)?;
-    let user = crate::stdlib::posixsubprocess::fs_path(rt, user)?;
+    let user = crate::stdlib::posix::fd::fs_path(rt, user)?;
     #[cfg(target_os = "macos")]
     let base = clinic::c_int(rt, group, 0)?;
     #[cfg(not(target_os = "macos"))]
@@ -536,7 +536,7 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
 
 fn system(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [command] = bind(rt, "system", args, names, ["command"], 1, 1)?;
-    let encoded = crate::stdlib::posixsubprocess::fs_path(rt, command)?;
+    let encoded = crate::stdlib::posix::fd::fs_path(rt, command)?;
     audit(rt, "os.system", &[command])?;
     let command: &CStr = &encoded;
     // CPython releases the GIL around `system` (it waits for the shell).

@@ -6,7 +6,7 @@
 //! - [`state`]: [`VmThread`], the per-thread state (`Rt` first, so `*mut Thread`, `*mut Rt`
 //!   and `*mut VmThread` are linked explicitly), start-up ([`Interpreter::new`], objects-api §2.2),
 //!   the GC root source, the handled-exception stack, the call hook, recursion accounting.
-//! - `stack`: the reserved value-stack mapping with its guard page.
+//! - `stack`: the reserved value-stack region, with a guard page on native hosts.
 //! - Runtime objects, each a heap family registered through the `objects` layout API:
 //!   [`code`] (materialised from a compiler `CodeUnit`: canonical words, execution copy, K
 //!   block with the inline-cache arrays at negative slots, tables, hot counters),
@@ -51,7 +51,8 @@
 //! builtins::install(&mut vm)?;            // builtins dict, method tables, intrinsics
 //! let status = vm::program::run_file(&mut vm, "main.py");
 //! ```
-#![feature(explicit_tail_calls, rust_preserve_none_cc)]
+#![feature(explicit_tail_calls)]
+#![cfg_attr(not(target_family = "wasm"), feature(rust_preserve_none_cc))]
 #![expect(
     clippy::unnecessary_wraps,
     reason = "native functions and slow paths share fallible signatures, so many bodies wrap an infallible result"

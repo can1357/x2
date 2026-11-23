@@ -749,7 +749,7 @@ fn reset_errno() {
         *libc::__error() = 0;
     }
     // SAFETY: the Linux/Android errno location is thread-local writable storage.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
     unsafe {
         *libc::__errno_location() = 0;
     }

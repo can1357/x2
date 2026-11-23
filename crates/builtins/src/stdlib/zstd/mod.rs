@@ -21,7 +21,7 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::bz2::Output;
+use super::compression::Output;
 use super::clinic::{self, Signature};
 use super::release;
 

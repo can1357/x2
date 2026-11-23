@@ -10,8 +10,8 @@ use objects::{
 use vm::{TypeKey, VmThread};
 
 use super::clinic::{self, Signature};
-use super::fcntl::file_descriptor;
-use super::posixsubprocess::internal;
+use super::posix::fd::file_descriptor;
+use super::clinic::internal;
 use super::release;
 
 /// Registry identity of `termios.error`.

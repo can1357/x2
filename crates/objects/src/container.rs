@@ -116,7 +116,7 @@ pub fn length_hint(rt: &mut Rt, obj: Value, default: isize) -> PyResult<isize> {
         ));
     }
     let exact = int::to_exact(rt, result)?;
-    let Some(length) = int::to_i64(exact).and_then(|length| isize::try_from(length).ok()) else {
+    let Some(length) = int::to_isize(exact) else {
         return Err(rt.raise(
             Exc::OverflowError,
             "Python int too large to convert to C ssize_t",

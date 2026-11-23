@@ -685,6 +685,12 @@ pub fn to_i64(value: Value) -> Option<i64> {
     }
 }
 
+/// The signed machine-sized value, or `None` when the integer is outside that range.
+#[inline]
+pub(crate) fn to_isize(value: Value) -> Option<isize> {
+    isize::try_from(to_i64(value)?).ok()
+}
+
 /// True if an integer is strictly negative.
 pub fn is_negative(value: Value) -> bool {
     if value.is_int_or_bool() {

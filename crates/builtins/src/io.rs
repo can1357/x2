@@ -27,6 +27,7 @@ pub fn register_stdio_flush(vm: &mut VmThread) {
 /// the real `_io` process streams and the print/input/open builtins.
 pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
     crate::stdlib::locale::startup_locale(vm);
+    #[cfg(not(target_os = "emscripten"))]
     let _ = vm::program::LINE_EDITOR.set(interactive_line);
     let file_keyword = intern::intern_static(&mut vm.rt, "file")?;
     vm.rt.shared_mut().consts.print_file_keyword = file_keyword;
@@ -239,6 +240,7 @@ fn terminal_io_error(rt: &mut Rt, error: std::io::Error) -> objects::Raised {
 
 /// The interactive loop's [`vm::program::LineEditor`]: the `readline` module's line editor,
 /// once it is installed and both standard streams are terminals (CPython's `PyOS_Readline`).
+#[cfg(not(target_os = "emscripten"))]
 fn interactive_line(vm: &mut VmThread, prompt: &str) -> Option<PyResult<Vec<u8>>> {
     use std::io::IsTerminal;
 
@@ -294,6 +296,7 @@ fn terminal_readline(
             ));
         }
     }
+    #[cfg(not(target_os = "emscripten"))]
     if capi::pyos::line_editor_installed() && capi::is_bound(rt) {
         let prompt = std::ffi::CString::new(encoded).expect("the prompt has no NUL byte");
         let mut data = capi::pyos::read_terminal_line(rt, &prompt)?;

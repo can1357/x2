@@ -1,4 +1,4 @@
-//! Native `_signal` on macOS/Linux and the VM's deferred POSIX signal delivery.
+//! Native `_signal` and the VM's deferred libc signal delivery.
 //!
 //! Only the atomic OS bridge is process-global (`bridge`); Python handlers, original
 //! dispositions and timer/mask snapshots are rooted in a registered per-VM object.
@@ -6,6 +6,7 @@
 //! inspect signals but cannot replace handlers, matching main-interpreter restrictions.
 
 mod bridge;
+#[cfg(not(target_os = "emscripten"))]
 mod fault;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -18,10 +19,12 @@ use std::ffi::CStr;
 use std::mem;
 
 use abi::{Thread, Value};
+#[cfg(not(target_os = "emscripten"))]
+use objects::container;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, TypeFlags,
-    call, container, instance, int, number, set, string, tuple,
+    call, instance, int, number, set, string, tuple,
 };
 use vm::{StateKey, TypeKey, VmThread, traceback};
 
@@ -34,12 +37,17 @@ pub static ITIMER_ERROR: TypeKey = TypeKey::new("signal.ItimerError");
 
 #[cfg(target_os = "macos")]
 const NSIG: i32 = 32;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "emscripten"))]
 const NSIG: i32 = 65;
 const SAVED: usize = NSIG as usize;
+#[cfg(not(target_os = "emscripten"))]
 const SAVED_MASK: usize = SAVED * 2;
+#[cfg(not(target_os = "emscripten"))]
 const SAVED_TIMERS: usize = SAVED_MASK + 1;
+#[cfg(not(target_os = "emscripten"))]
 const STATE_FIELDS: usize = SAVED_TIMERS + 3;
+#[cfg(target_os = "emscripten")]
+const STATE_FIELDS: usize = SAVED * 2;
 
 /// The `_signal` part of `PyOS_AfterFork_Child`: forgets the signals tripped in the parent.
 ///
@@ -166,7 +174,7 @@ fn save_action(vm: &mut VmThread, number: i32, old: &libc::sigaction) -> PyResul
         Some(function) => int::from_i128(&mut vm.rt, function as *const () as usize as i128)?,
         None => Value::NONE,
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     let restorer = Value::NONE;
     let saved = tuple::from_slice(&mut vm.rt, &[handler, mask, flags, restorer])?;
     store(vm, slot, saved);
@@ -238,6 +246,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     vm.at_exit(finalize);
     // A sent SIGSEGV/SIGBUS takes the default action, as without Rust's handler: the
     // disposition Python code sees is `SIG_DFL`.
+    #[cfg(not(target_os = "emscripten"))]
     fault::install();
     for number in [libc::SIGSEGV, libc::SIGBUS] {
         if field(vm, number as usize).is_none() {
@@ -302,6 +311,7 @@ fn cleanup(vm: &mut VmThread) {
     }
     // Stop/restore timers before restoring dispositions, so a timer installed by
     // Python cannot fire with the embedding process's default terminating action.
+    #[cfg(not(target_os = "emscripten"))]
     for which in 0..3 {
         if let Some(saved) = Gc::<tuple::Tuple>::exact(field(vm, SAVED_TIMERS + which)) {
             let timer = restore_timer(saved);
@@ -333,8 +343,10 @@ fn cleanup(vm: &mut VmThread) {
         // SAFETY: old is the original disposition for this valid number.
         unsafe { libc::sigaction(number, &raw const old, std::ptr::null_mut()) };
     }
-    let saved_mask = field(vm, SAVED_MASK);
-    if !saved_mask.is_none() {
+    #[cfg(not(target_os = "emscripten"))]
+    if let saved_mask = field(vm, SAVED_MASK)
+        && !saved_mask.is_none()
+    {
         let mask = restore_mask(saved_mask);
         // SAFETY: restore this native thread's original valid signal mask.
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const mask, std::ptr::null_mut()) };
@@ -601,6 +613,7 @@ fn set_wakeup_fd(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> P
     int::from_i64(&mut vm.rt, i64::from(old))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn alarm(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let seconds = c_int(rt, value)?;
     // SAFETY: native entry points receive the executing thread's linked runtime.
@@ -610,6 +623,7 @@ fn alarm(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     int::from_i64(rt, i64::from(old))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn pause(rt: &mut Rt, _module: Value) -> PyResult<Value> {
     // SAFETY: native entry points receive the executing thread's linked runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
@@ -621,10 +635,12 @@ fn pause(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 }
 
 /// `_PyTime_FromSecondsObject(value, _PyTime_ROUND_CEILING)` as nanoseconds.
+#[cfg(not(target_os = "emscripten"))]
 fn seconds_nanos(rt: &mut Rt, value: Value) -> PyResult<i64> {
     super::time::object_to_ns(rt, value, 1_000_000_000, super::time::Round::Ceiling)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn timeval(rt: &mut Rt, value: Value) -> PyResult<libc::timeval> {
     let nanoseconds = seconds_nanos(rt, value)?;
     // Ceiling division must retain the sign of tiny negative delays: -0.1 ns -> 0.
@@ -635,6 +651,7 @@ fn timeval(rt: &mut Rt, value: Value) -> PyResult<libc::timeval> {
     })
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn timer_result(rt: &mut Rt, timer: &libc::itimerval) -> PyResult<Value> {
     let seconds = |time: &libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0;
     tuple::from_slice(
@@ -646,6 +663,7 @@ fn timer_result(rt: &mut Rt, timer: &libc::itimerval) -> PyResult<Value> {
     )
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn timer_error(vm: &mut VmThread, code: i32) -> Raised {
     let class = vm
         .registered_type(&ITIMER_ERROR)
@@ -653,6 +671,7 @@ fn timer_error(vm: &mut VmThread, code: i32) -> Raised {
     error(&mut vm.rt, code, Some(class))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn prepare_timer(vm: &mut VmThread, which: i32) -> PyResult<()> {
     if !(0..3).contains(&which)
         || !bridge::owns(vm.interpreter_ptr())
@@ -683,6 +702,7 @@ fn prepare_timer(vm: &mut VmThread, which: i32) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn restore_timer(saved: Gc<tuple::Tuple>) -> libc::itimerval {
     libc::itimerval {
         it_value: libc::timeval {
@@ -698,6 +718,7 @@ fn restore_timer(saved: Gc<tuple::Tuple>) -> libc::itimerval {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn setitimer(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let which = c_int(rt, args[0])?;
     let delay = timeval(rt, args[1])?;
@@ -724,6 +745,7 @@ fn setitimer(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     timer_result(&mut vm.rt, &old)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn getitimer(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let which = c_int(rt, value)?;
     // SAFETY: getitimer fills this plain C structure on success.
@@ -757,6 +779,7 @@ fn siginterrupt(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
 }
 
 /// Converts a Python signal iterable with CPython's range errors and glibc-reserved warnings.
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) fn convert_mask(rt: &mut Rt, value: Value) -> PyResult<libc::sigset_t> {
     let mut mask = empty_mask();
     let iterator = container::iter(rt, value)?;
@@ -791,6 +814,7 @@ pub(crate) fn convert_mask(rt: &mut Rt, value: Value) -> PyResult<libc::sigset_t
     Ok(mask)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn pthread_sigmask(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let how = c_int(rt, args[0])?;
     let mask = convert_mask(rt, args[1])?;
@@ -817,6 +841,7 @@ fn pthread_sigmask(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Valu
     signal_set(&mut vm.rt, previous)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn sigpending(rt: &mut Rt, _module: Value) -> PyResult<Value> {
     let mut pending = empty_mask();
     // SAFETY: pending is a writable sigset_t.
@@ -826,6 +851,7 @@ fn sigpending(rt: &mut Rt, _module: Value) -> PyResult<Value> {
     signal_set(rt, pending)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn sigwait(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let mask = convert_mask(rt, value)?;
     // SAFETY: native entry points receive the executing thread's linked runtime.
@@ -842,6 +868,7 @@ fn sigwait(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     int::from_i64(rt, i64::from(number))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn pthread_kill(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let id = number::index(rt, args[0])?;
     let id = if let Some(value) = int::to_i64(id) {
@@ -883,7 +910,11 @@ fn pthread_kill(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     install(vm)?;
     let module = crate::module::new(vm, "_signal")?;
-    for &(name, number) in CONSTANTS.iter().chain(PLATFORM_CONSTANTS) {
+    #[cfg(not(target_os = "emscripten"))]
+    let constants = CONSTANTS.iter().chain(PLATFORM_CONSTANTS);
+    #[cfg(target_os = "emscripten")]
+    let constants = CONSTANTS;
+    for &(name, number) in constants {
         crate::module::add(
             vm,
             module,
@@ -901,27 +932,30 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     }
     #[cfg(target_os = "linux")]
     linux::install(vm, module)?;
-    let error_type = if let Some(ty) = vm.registered_type(&ITIMER_ERROR) {
-        ty
-    } else {
-        let base = vm.rt.ty(BuiltinType::OSError);
-        let ty = typeops::new_static_type(
-            &mut vm.rt,
-            &StaticTypeSpec {
-                name: "ItimerError",
-                module: "signal",
-                doc: None,
-                layout: base.layout(),
-                flags: TypeFlags::BASE_TYPE,
-                methods: &[],
-            },
-            &[base],
-        )?;
-        vm.register_type(&ITIMER_ERROR, ty);
-        ty
-    };
-    let error_value = error_type.value(&vm.rt);
-    crate::module::add(vm, module, "ItimerError", error_value)?;
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let error_type = if let Some(ty) = vm.registered_type(&ITIMER_ERROR) {
+            ty
+        } else {
+            let base = vm.rt.ty(BuiltinType::OSError);
+            let ty = typeops::new_static_type(
+                &mut vm.rt,
+                &StaticTypeSpec {
+                    name: "ItimerError",
+                    module: "signal",
+                    doc: None,
+                    layout: base.layout(),
+                    flags: TypeFlags::BASE_TYPE,
+                    methods: &[],
+                },
+                &[base],
+            )?;
+            vm.register_type(&ITIMER_ERROR, ty);
+            ty
+        };
+        let error_value = error_type.value(&vm.rt);
+        crate::module::add(vm, module, "ItimerError", error_value)?;
+    }
     let doc = string::from_str(&mut vm.rt, MODULE_DOC)?;
     crate::module::add(vm, module, "__doc__", doc)?;
     Ok(module)
@@ -949,8 +983,11 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("strsignal", NativeFn::OneArg(strsignal)),
     MethodDef::method("valid_signals", NativeFn::NoArgs(valid_signals)),
     MethodDef::method("set_wakeup_fd", NativeFn::Keywords(set_wakeup_fd)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("alarm", NativeFn::OneArg(alarm)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("pause", NativeFn::NoArgs(pause)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "setitimer",
         NativeFn::Positional {
@@ -959,6 +996,7 @@ static METHODS: &[MethodDef] = &[
             f: setitimer,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("getitimer", NativeFn::OneArg(getitimer)),
     MethodDef::method(
         "siginterrupt",
@@ -968,6 +1006,7 @@ static METHODS: &[MethodDef] = &[
             f: siginterrupt,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "pthread_kill",
         NativeFn::Positional {
@@ -976,6 +1015,7 @@ static METHODS: &[MethodDef] = &[
             f: pthread_kill,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "pthread_sigmask",
         NativeFn::Positional {
@@ -984,7 +1024,9 @@ static METHODS: &[MethodDef] = &[
             f: pthread_sigmask,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("sigpending", NativeFn::NoArgs(sigpending)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("sigwait", NativeFn::OneArg(sigwait)),
 ];
 
@@ -1022,11 +1064,17 @@ static CONSTANTS: &[(&str, i32)] = &[
     ("SIGWINCH", libc::SIGWINCH),
     ("SIGUSR1", libc::SIGUSR1),
     ("SIGUSR2", libc::SIGUSR2),
+    #[cfg(not(target_os = "emscripten"))]
     ("SIG_BLOCK", libc::SIG_BLOCK),
+    #[cfg(not(target_os = "emscripten"))]
     ("SIG_UNBLOCK", libc::SIG_UNBLOCK),
+    #[cfg(not(target_os = "emscripten"))]
     ("SIG_SETMASK", libc::SIG_SETMASK),
+    #[cfg(not(target_os = "emscripten"))]
     ("ITIMER_REAL", libc::ITIMER_REAL),
+    #[cfg(not(target_os = "emscripten"))]
     ("ITIMER_VIRTUAL", libc::ITIMER_VIRTUAL),
+    #[cfg(not(target_os = "emscripten"))]
     ("ITIMER_PROF", libc::ITIMER_PROF),
 ];
 

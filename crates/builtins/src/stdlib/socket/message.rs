@@ -183,7 +183,7 @@ static SENDMSG_AFALG: crate::stdlib::clinic::Signature = crate::stdlib::clinic::
 #[cfg(target_os = "linux")]
 fn afalg_int(rt: &mut Rt, value: Value, name: &str) -> PyResult<c_int> {
     if !value.is_int_or_bool() && !rt.has_type_flags(value, objects::TypeFlags::INT_SUBCLASS) {
-        let found = crate::stdlib::posixsubprocess::argument_type(rt, value);
+        let found = crate::stdlib::clinic::argument_type(rt, value);
         return Err(rt.raise(
             Exc::TypeError,
             format!("sendmsg_afalg() argument '{name}' must be int, not {found}"),

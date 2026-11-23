@@ -2,13 +2,16 @@
 
 use super::*;
 use crate::stdlib::release;
+#[cfg(not(target_os = "emscripten"))]
 use vm::StateKey;
 
 /// Root of the private per-interpreter POSIX at-fork callback lists.
+#[cfg(not(target_os = "emscripten"))]
 pub static ATFORK_STATE: StateKey = StateKey::new("posix.atfork");
 
 /// Installs descriptor and process services and private at-fork state.
 pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
+    #[cfg(not(target_os = "emscripten"))]
     if vm.state(&ATFORK_STATE).is_unbound() {
         let mut callbacks = [Value::NONE; 3];
         for value in &mut callbacks {
@@ -99,7 +102,7 @@ fn lseek(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn fsync(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "fsync", args, names, ["fd"], 1, 1)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, value)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, value)?;
     super::fd::sync(rt, descriptor)?;
     Ok(Value::NONE)
 }
@@ -223,6 +226,7 @@ fn close_pair(descriptors: [i32; 2]) {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn openpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let mut descriptors = [-1; 2];
     let (master, slave) = descriptors.split_at_mut(1);
@@ -338,6 +342,7 @@ macro_rules! identity {
     };
 }
 identity!(getpid);
+#[cfg(not(target_os = "emscripten"))]
 identity!(getppid);
 
 fn trace_getpid(
@@ -349,6 +354,7 @@ fn trace_getpid(
     (args.is_empty() && names.is_none()).then(|| getpid(rt, bound))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn trace_getppid(
     rt: &mut Rt,
     bound: Value,
@@ -361,6 +367,7 @@ identity!(getuid);
 identity!(geteuid);
 identity!(getgid);
 identity!(getegid);
+#[cfg(not(target_os = "emscripten"))]
 identity!(getpgrp);
 
 fn urandom(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
@@ -430,6 +437,7 @@ fn cpu_count(rt: &mut Rt, _: Value) -> PyResult<Value> {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn kill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let pid = fd(rt, args[0])? as libc::pid_t;
     let signal = fd(rt, args[1])?;
@@ -446,6 +454,7 @@ fn kill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn exit(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [code] = bind(rt, "_exit", args, names, ["status"], 1, 1)?;
     let code = fd(rt, code)?;
@@ -532,6 +541,7 @@ fn waitstatus_to_exitcode(rt: &mut Rt, _: Value, args: &[Value], names: Value) -
     Err(rt.raise(Exc::ValueError, message))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn waitpid(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let pid = fd(rt, args[0])? as libc::pid_t;
     let options = fd(rt, args[1])?;
@@ -553,12 +563,14 @@ fn waitpid(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     tuple::from_slice(rt, &[child, child_status])
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn callback_lists(rt: &mut Rt) -> Gc<tuple::Tuple> {
     // SAFETY: all native calls receive a VmThread runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
     Gc::<tuple::Tuple>::downcast(vm.state(&ATFORK_STATE)).expect("callback lists installed")
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn register_at_fork(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let callbacks = bind(
         rt,
@@ -597,6 +609,7 @@ fn register_at_fork(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyRe
     Ok(Value::NONE)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
     let list = tuple::item(callback_lists(rt), phase);
     let callbacks = Gc::<list::List>::exact(list).expect("callback list");
@@ -625,6 +638,7 @@ fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn run_fork_callback(rt: &mut Rt, callback: Value) {
     if call::call(rt, callback, &[], Value::NONE).is_err() {
         // SAFETY: rt belongs to the current VmThread; unraisable reporting consumes
@@ -642,6 +656,7 @@ fn run_fork_callback(rt: &mut Rt, callback: Value) {
 /// and open `select.kqueue` objects become closed (`select::after_fork_child`; kqueues are
 /// not inherited). Python-level state (threading, logging, random) resets through
 /// `register_at_fork`.
+#[cfg(not(target_os = "emscripten"))]
 pub fn after_fork_child(rt: &mut Rt) {
     // SAFETY: native calls run on their VmThread's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
@@ -655,6 +670,7 @@ pub fn after_fork_child(rt: &mut Rt) {
 
 /// `PyOS_BeforeFork`: the `os.register_at_fork(before=...)` callbacks, last registered
 /// first (a failing callback is reported as unraisable), then the import lock.
+#[cfg(not(target_os = "emscripten"))]
 fn before_fork(rt: &mut Rt) -> PyResult<()> {
     run_callbacks(rt, 0)?;
     // SAFETY: native calls run on their VmThread's runtime.
@@ -662,12 +678,14 @@ fn before_fork(rt: &mut Rt) -> PyResult<()> {
 }
 
 /// `PyOS_BeforeFork` for C extensions ([`before_fork`]).
+#[cfg(not(target_os = "emscripten"))]
 pub fn capi_before_fork(vm: &mut VmThread) -> PyResult<()> {
     before_fork(&mut vm.rt)
 }
 
 /// `PyOS_AfterFork_Parent`: releases the import lock, then the `after_in_parent` callbacks
 /// in registration order.
+#[cfg(not(target_os = "emscripten"))]
 pub fn capi_after_fork_parent(vm: &mut VmThread) -> PyResult<()> {
     crate::stdlib::imp::release_after_fork(vm);
     run_callbacks(&mut vm.rt, 2)
@@ -675,6 +693,7 @@ pub fn capi_after_fork_parent(vm: &mut VmThread) -> PyResult<()> {
 
 /// `PyOS_AfterFork_Child`: the child's runtime reset ([`after_fork_child`]) and the import
 /// lock, then the `after_in_child` callbacks in registration order.
+#[cfg(not(target_os = "emscripten"))]
 pub fn capi_after_fork_child(vm: &mut VmThread) -> PyResult<()> {
     after_fork_child(&mut vm.rt);
     crate::stdlib::remote_debugging::after_fork_child(vm);
@@ -684,6 +703,7 @@ pub fn capi_after_fork_child(vm: &mut VmThread) -> PyResult<()> {
 
 /// CPython's `warn_about_fork_with_threads`: in the parent of a fork from a process running
 /// several Python threads, a `DeprecationWarning` naming the parent's pid.
+#[cfg(not(target_os = "emscripten"))]
 fn warn_about_fork_with_threads(rt: &mut Rt, name: &str) -> PyResult<()> {
     // SAFETY: native calls run on their VmThread's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
@@ -707,12 +727,14 @@ fn warn_about_fork_with_threads(rt: &mut Rt, name: &str) -> PyResult<()> {
 
 /// The running interpreter's configuration: isolated subinterpreters forbid fork and exec
 /// (ADR 0089).
+#[cfg(not(target_os = "emscripten"))]
 fn interpreter_config(rt: &mut Rt) -> vm::interpreters::Config {
     // SAFETY: native module functions receive the `Rt` prefix of their `VmThread`.
     vm::interpreters::config_of(unsafe { vm::VmThread::from_rt(rt) })
 }
 
 /// Raises CPython's `RuntimeError` unless the running interpreter may `exec`.
+#[cfg(not(target_os = "emscripten"))]
 fn check_exec_allowed(rt: &mut Rt) -> PyResult<()> {
     if interpreter_config(rt).allow_exec {
         Ok(())
@@ -724,6 +746,7 @@ fn check_exec_allowed(rt: &mut Rt) -> PyResult<()> {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: native calls run on their VmThread's runtime.
     if unsafe { VmThread::from_rt(rt) }.is_finalizing() {
@@ -766,6 +789,7 @@ fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn forkpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: native calls run on their VmThread's runtime.
     if unsafe { VmThread::from_rt(rt) }.is_finalizing() {
@@ -814,6 +838,7 @@ fn forkpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 /// Converts an execution argument sequence while retaining every native C string.
+#[cfg(not(target_os = "emscripten"))]
 pub(super) fn argv(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<CString>> {
     if Gc::<tuple::Tuple>::downcast(value).is_none() && Gc::<list::List>::downcast(value).is_none()
     {
@@ -837,7 +862,7 @@ pub(super) fn argv(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<CS
     let mut result = Vec::with_capacity(tuple::len(sequence));
     for index in 0..tuple::len(sequence) {
         // `PyUnicode_FSConverter`, whose NUL check says "embedded null byte" for str too.
-        let value = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(sequence, index))?;
+        let value = crate::stdlib::posix::fd::fs_path(rt, tuple::item(sequence, index))?;
         if index == 0 && value.as_bytes().is_empty() {
             return Err(rt.raise(
                 Exc::ValueError,
@@ -849,6 +874,7 @@ pub(super) fn argv(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<CS
     Ok(result)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn execv(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = path(rt, args[0], "execv", PathKind::Plain)?;
     check_exec_allowed(rt)?;
@@ -863,6 +889,7 @@ fn execv(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Err(last_error(rt, Value::NONE, Value::NONE))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value, arguments, environment] =
         bind(rt, "execve", args, names, ["path", "argv", "env"], 3, 3)?;
@@ -910,6 +937,7 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
 }
 
 /// Converts an execution environment into owned, validated `key=value` strings.
+#[cfg(not(target_os = "emscripten"))]
 pub(super) fn environment_argv(
     rt: &mut Rt,
     environment: Value,
@@ -932,8 +960,8 @@ pub(super) fn environment_argv(
             return Err(rt.raise(Exc::IndexError, "list index out of range"));
         };
         // `PyUnicode_FSConverter` for both.
-        let key = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(keys, index))?;
-        let content = crate::stdlib::posixsubprocess::fs_path(rt, value)?;
+        let key = crate::stdlib::posix::fd::fs_path(rt, tuple::item(keys, index))?;
+        let content = crate::stdlib::posix::fd::fs_path(rt, value)?;
         // A leading '=' is part of the name (`strchr(key + 1, '=')`).
         if key.as_bytes().is_empty() || key.as_bytes()[1..].contains(&b'=') {
             return Err(rt.raise(Exc::ValueError, "illegal environment variable name"));
@@ -947,6 +975,7 @@ pub(super) fn environment_argv(
 }
 
 /// `list(mapping.<method>())` as a tuple (`PyMapping_Keys`/`PyMapping_Values`).
+#[cfg(not(target_os = "emscripten"))]
 fn mapping_view(rt: &mut Rt, mapping: Value, method: &'static str) -> PyResult<Gc<tuple::Tuple>> {
     let name = intern::intern_static(rt, method)?;
     let bound = objects::attribute::getattr(rt, mapping, name)?;
@@ -1014,6 +1043,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("dup", NativeFn::OneArg(dup)),
     MethodDef::method("dup2", NativeFn::Keywords(dup2)),
     MethodDef::method("pipe", NativeFn::NoArgs(pipe)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("openpty", NativeFn::NoArgs(openpty)),
     MethodDef::method("isatty", NativeFn::OneArg(isatty)),
     MethodDef::method(
@@ -1044,15 +1074,18 @@ static METHODS: &[MethodDef] = &[
         },
     ),
     MethodDef::method("getpid", NativeFn::NoArgs(getpid)).with_trace(trace_getpid),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("getppid", NativeFn::NoArgs(getppid)).with_trace(trace_getppid),
     MethodDef::method("getuid", NativeFn::NoArgs(getuid)),
     MethodDef::method("geteuid", NativeFn::NoArgs(geteuid)),
     MethodDef::method("getgid", NativeFn::NoArgs(getgid)),
     MethodDef::method("getegid", NativeFn::NoArgs(getegid)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("getpgrp", NativeFn::NoArgs(getpgrp)),
     MethodDef::method("urandom", NativeFn::OneArg(urandom)),
     MethodDef::method("strerror", NativeFn::OneArg(strerror)),
     MethodDef::method("cpu_count", NativeFn::NoArgs(cpu_count)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "kill",
         NativeFn::Positional {
@@ -1061,6 +1094,7 @@ static METHODS: &[MethodDef] = &[
             f: kill,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("_exit", NativeFn::Keywords(exit)),
     MethodDef::method("umask", NativeFn::OneArg(umask)),
     MethodDef::method("sysconf", NativeFn::OneArg(sysconf)),
@@ -1068,6 +1102,7 @@ static METHODS: &[MethodDef] = &[
         "waitstatus_to_exitcode",
         NativeFn::Keywords(waitstatus_to_exitcode),
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "waitpid",
         NativeFn::Positional {
@@ -1076,9 +1111,13 @@ static METHODS: &[MethodDef] = &[
             f: waitpid,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("fork", NativeFn::NoArgs(fork)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("forkpty", NativeFn::NoArgs(forkpty)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("register_at_fork", NativeFn::Keywords(register_at_fork)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "execv",
         NativeFn::Positional {
@@ -1087,6 +1126,7 @@ static METHODS: &[MethodDef] = &[
             f: execv,
         },
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("execve", NativeFn::Keywords(execve)),
     MethodDef::method("WIFEXITED", NativeFn::Keywords(wifexited)),
     MethodDef::method("WIFSIGNALED", NativeFn::Keywords(wifsignaled)),

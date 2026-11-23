@@ -1766,6 +1766,7 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     if deadline.is_some_and(|due| due <= Instant::now()) {
         return Ok(());
     }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let timeout = deadline.map_or(-1, |deadline| {
         let delay = deadline.saturating_duration_since(Instant::now());
         let millis = delay.as_nanos().div_ceil(1_000_000);
@@ -1780,17 +1781,15 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
             Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("filesystem completion poll: {error}"))),
         };
     }
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(4);
         let watch = |fd: i32| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(fd) = super::fs_native::wait_handle(&hv) {
             descriptors.push(watch(fd));
             #[cfg(target_os = "linux")]
             descriptors.push(watch(super::fs_native::backend_fd().unwrap_or(-1)));
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(reactor) = h.reactor.borrow().as_ref().filter(|reactor| reactor.has_watches()) {
             if reactor.has_ready() {
                 return Ok(());
@@ -1818,10 +1817,15 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
             };
         }
     }
-    if vm.park(Some(park_key()), deadline) == Wait::Interrupted {
-        vm.service_poll()?;
+    match vm.park(Some(park_key()), deadline) {
+        Wait::Interrupted => vm.service_poll(),
+        #[cfg(target_os = "emscripten")]
+        Wait::Unavailable => Err(vm.rt.raise(
+            Exc::NotImplementedError,
+            "blocking JS event loop waits are unavailable in the browser",
+        )),
+        Wait::Woken | Wait::TimedOut => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether anything at all could still settle a promise: queued jobs, immediates or live

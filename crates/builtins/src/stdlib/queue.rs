@@ -230,7 +230,12 @@ fn take(rt: &mut Rt, this: Value, block: bool, timeout: Value) -> PyResult<Value
         }
         // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
         let vm = unsafe { VmThread::from_rt(rt) };
-        if vm.park(Some(this.addr()), deadline) == Wait::Interrupted
+        let outcome = vm.park(Some(this.addr()), deadline);
+        #[cfg(target_os = "emscripten")]
+        if outcome == Wait::Unavailable {
+            return Err(vm.rt.raise(Exc::RuntimeError, "cannot block on an empty queue"));
+        }
+        if outcome == Wait::Interrupted
             && let Err(raised) = vm.service_poll()
         {
             // The wake-up this getter may have consumed goes to the next one.

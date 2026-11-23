@@ -12,6 +12,7 @@
 //! list's lock, so no `notify` is lost, then sleeps with its GIL released, waking every
 //! 100 ms to service its thread's polls (signals, `Worker.terminate`). `notify` wakes
 //! waiters of that address in FIFO order.
+//! The single-threaded browser rejects blocking waits.
 //!
 //! Write operations refuse a typed array over an immutable buffer before reading any other
 //! argument. Arguments are converted first; the span is looked up afterwards (a conversion
@@ -389,6 +390,17 @@ fn wait(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let timeout = if timeout.is_undefined() { f64::INFINITY } else { js_to_number(rt, timeout)? };
     let timeout = if timeout.is_nan() { f64::INFINITY } else { timeout.max(0.0) };
     let at = element_at(rt, array, index)?;
+    if cfg!(target_os = "emscripten") {
+        // SAFETY: as in the native wait below; no other agent shares browser storage.
+        let current = (unsafe { atomic_load(at, kind.width()) }) & mask(kind);
+        return if current != expected {
+            new_str(rt, "not-equal")
+        } else if timeout == 0.0 {
+            new_str(rt, "timed-out")
+        } else {
+            Err(type_error(rt, "Atomics.wait: blocking waits are unavailable in the browser"))
+        };
+    }
     let deadline = if timeout.is_infinite() {
         None
     } else {

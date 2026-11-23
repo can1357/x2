@@ -15,14 +15,20 @@
 //! CPython interrupts main-thread waits. Windows runs signal handlers on a thread of their own,
 //! so no wait there ends as [`Wait::Interrupted`] by itself: the handler's wake changes the word,
 //! the wait returns [`Wait::Woken`], and the waiter's own signal check takes over.
+//! Browser builds run on a single thread: a wait word can be checked, but it cannot be
+//! used to block for another thread.
 
 use core::cell::Cell;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+#[cfg(not(target_os = "emscripten"))]
 use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(not(target_os = "emscripten"))]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(not(target_os = "emscripten"))]
 use abi::Thread;
 
 use crate::threads::ThreadState;
@@ -94,6 +100,9 @@ pub enum Wait {
     /// A signal handler ran on this thread (or woke it): the main thread runs the Python
     /// handlers before waiting again.
     Interrupted,
+    /// Blocking this wait would require a second thread, which this browser VM does not have.
+    #[cfg(target_os = "emscripten")]
+    Unavailable,
 }
 
 /// A 32-bit word threads wait on until another thread changes it and wakes them.
@@ -123,20 +132,18 @@ impl WaitWord {
 
     /// Sleeps while the word holds `expected`, at most until `deadline` (`None`: no limit).
     /// Returns after a wake, a changed word, a timeout or a signal handler, or spuriously.
+    /// In the single-threaded browser, returns immediately if it would have to block.
     pub fn wait(&self, expected: u32, deadline: Option<Instant>) -> Wait {
-        let timeout = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Wait::TimedOut;
-                }
-                Some(remaining)
-            }
-            None => None,
-        };
+        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if timeout.is_some_and(|remaining| remaining.is_zero()) {
+            return Wait::TimedOut;
+        }
         if self.get() != expected {
             return Wait::Woken;
         }
+        #[cfg(target_os = "emscripten")]
+        return Wait::Unavailable;
+        #[cfg(not(target_os = "emscripten"))]
         match platform_wait(&self.0, expected, timeout) {
             Waited::Interrupted => Wait::Interrupted,
             Waited::TimedOut if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
@@ -160,6 +167,7 @@ impl WaitWord {
 }
 
 /// What the platform wait reported.
+#[cfg(not(target_os = "emscripten"))]
 enum Waited {
     /// Woken, the word differed, or an error that the caller treats as spurious.
     Returned,
@@ -340,6 +348,11 @@ fn wake(word: &AtomicU32, all: bool) {
             WakeByAddressSingle(address);
         }
     }
+}
+
+#[cfg(target_os = "emscripten")]
+fn wake(_: &AtomicU32, _: bool) {
+    // No other thread can be waiting. The caller already updated the word.
 }
 
 /// The lock's state, behind its mutex.
@@ -548,8 +561,9 @@ impl Gil {
     /// remote-debugging inspector, ADR 0122), runs `inspect` while holding it and releases it.
     /// A holder is asked at once to drop the GIL at its next safe point. `inspect` receives
     /// the address of the thread state that held the GIL when the call began, 0 when nobody
-    /// did. `None`, without running `inspect`, once the interpreter finalizes. The joined lock
-    /// (ADR 0113) is not taken: the inspector touches no C API state.
+    /// did. `None`, without running `inspect`, once the interpreter finalizes or when the
+    /// single-threaded browser cannot wait for the GIL. The joined lock (ADR 0113) is not
+    /// taken: the inspector touches no C API state.
     pub fn inspect<R>(&self, inspect: impl FnOnce(usize) -> R) -> Option<R> {
         // Any address no thread state has while this frame lives.
         let token = 0_u8;
@@ -559,6 +573,11 @@ impl Gil {
             return None;
         }
         let holder = if guard.locked { guard.holder } else { 0 };
+        #[cfg(target_os = "emscripten")]
+        if guard.locked {
+            return None;
+        }
+        #[cfg(not(target_os = "emscripten"))]
         if guard.locked {
             guard.waiting += 1;
             loop {
@@ -618,6 +637,9 @@ impl Gil {
         if guard.finalizing && me != guard.main {
             return false;
         }
+        #[cfg(target_os = "emscripten")]
+        assert!(!guard.locked, "recursive GIL acquisition on the browser thread");
+        #[cfg(not(target_os = "emscripten"))]
         if guard.locked {
             guard.waiting += 1;
             loop {
@@ -703,6 +725,7 @@ impl Gil {
     }
 
     /// Asks the holder to drop the GIL at its next safepoint.
+    #[cfg(not(target_os = "emscripten"))]
     fn request_drop(&self) {
         let poll = self.eval_breaker.load(Ordering::Acquire);
         if !poll.is_null() {
@@ -748,6 +771,9 @@ impl Drop for Gil {
 /// Never returns: a thread that may no longer run Python waits forever, touching nothing of
 /// the interpreter.
 fn hang() -> ! {
+    #[cfg(target_os = "emscripten")]
+    panic!("attempted to attach a thread to a finalizing interpreter in the browser");
+    #[cfg(not(target_os = "emscripten"))]
     loop {
         thread::park();
     }
@@ -779,7 +805,9 @@ fn synchronize_instructions() {
 mod join_tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    #[cfg(not(target_os = "emscripten"))]
     use std::thread;
+    #[cfg(not(target_os = "emscripten"))]
     use std::time::Duration;
 
     use super::{Gil, ThreadState};
@@ -831,6 +859,7 @@ mod join_tests {
         assert!(gil.leave().is_none());
     }
 
+    #[cfg(not(target_os = "emscripten"))]
     #[test]
     fn join_from_waits_for_the_holder() {
         let (first, maker) = (state(0x10), state(0x20));

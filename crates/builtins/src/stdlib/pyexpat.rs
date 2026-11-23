@@ -168,7 +168,7 @@ fn optional_text(rt: &mut Rt, value: Value, name: &str) -> PyResult<Option<Strin
 }
 
 fn parser_create(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [encoding, separator, intern_dict] = super::socket::bind(
+    let [encoding, separator, intern_dict] = super::clinic::bind_keywords(
         rt,
         "ParserCreate",
         args,
@@ -206,7 +206,7 @@ fn parser_create(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResul
 }
 
 fn error_string(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    let number = super::socket::c_int(rt, value)?;
+    let number = super::clinic::required_c_int(rt, value)?;
     match u8::try_from(number).ok().and_then(errors::message) {
         Some(message) => string::from_str(rt, message),
         None => Ok(Value::NONE),

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use abi::Value;
 use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, buffer, bytes, native};
 
-use super::super::bz2::{Output, max_length};
+use super::super::compression::{Output, max_length};
 use super::super::clinic::{self, Signature};
 use super::super::release::{self, Detached, HeldBytes, NativeMutex};
 use super::dict::DictData;

@@ -7,6 +7,7 @@
 //! lock, puts the item or ends wakes it. Waits of the main thread return when a signal arrives,
 //! run the Python handlers and continue, as CPython's.
 
+#[cfg(not(target_os = "emscripten"))]
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::time::{Duration, Instant};
 
@@ -74,10 +75,11 @@ unsafe extern "C" {
     fn pthread_threadid_np(thread: *mut std::ffi::c_void, id: *mut u64) -> c_int;
     #[cfg(target_os = "macos")]
     fn pthread_setname_np(name: *const c_char) -> c_int;
+    #[cfg(not(target_os = "emscripten"))]
     fn pthread_getname_np(thread: usize, name: *mut c_char, len: usize) -> c_int;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "emscripten")))]
     fn gettid() -> c_int;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "emscripten")))]
     fn pthread_setname_np(thread: usize, name: *const c_char) -> c_int;
 }
 
@@ -288,7 +290,12 @@ fn wait_free(rt: &mut Rt, this: Value, deadline: Option<Instant>) -> PyResult<()
             "cannot acquire lock at interpreter finalization",
         ));
     }
-    if vm.park(Some(key(this)), deadline) == Wait::Interrupted
+    let outcome = vm.park(Some(key(this)), deadline);
+    #[cfg(target_os = "emscripten")]
+    if outcome == Wait::Unavailable {
+        return Err(vm.rt.raise(Exc::RuntimeError, "cannot block waiting for a lock"));
+    }
+    if outcome == Wait::Interrupted
         && let Err(raised) = vm.service_poll()
     {
         pass_on(rt, this);
@@ -691,6 +698,7 @@ fn get_main_thread_ident(rt: &mut Rt, _: Value) -> PyResult<Value> {
     int::from_i64(rt, main as i64)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn get_native_id(rt: &mut Rt, _: Value) -> PyResult<Value> {
     #[cfg(target_os = "macos")]
     let id = {
@@ -699,7 +707,7 @@ fn get_native_id(rt: &mut Rt, _: Value) -> PyResult<Value> {
         unsafe { pthread_threadid_np(std::ptr::null_mut(), &raw mut id) };
         id as i64
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "emscripten")))]
     // SAFETY: gettid has no arguments and reports the current kernel thread id.
     let id = unsafe { gettid() as i64 };
     int::from_i64(rt, id)
@@ -725,8 +733,8 @@ fn add_running(vm: &mut VmThread, delta: i64) {
 /// `_thread.daemon_threads_allowed()`: the running interpreter's `allow_daemon_threads`.
 fn daemon_threads_allowed(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    let allowed =
-        vm::interpreters::config_of(unsafe { VmThread::from_rt(rt) }).allow_daemon_threads;
+    let allowed = cfg!(not(target_os = "emscripten"))
+        && vm::interpreters::config_of(unsafe { VmThread::from_rt(rt) }).allow_daemon_threads;
     Ok(if allowed { Value::TRUE } else { Value::FALSE })
 }
 
@@ -777,11 +785,16 @@ fn stack_size(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if cfg!(target_os = "macos") && size % 4096 != 0 {
         return Err(rt.raise(Exc::ValueError, format!("size not valid: {size} bytes")));
     }
+    #[cfg(target_os = "emscripten")]
+    if size != 0 {
+        return Err(rt.raise(Exc::RuntimeError, "can't set a thread stack size on this platform"));
+    }
     // SAFETY: native entry points receive the executing thread's linked runtime.
     unsafe { VmThread::from_rt(rt) }.set_state(&THREAD_STATE, value);
     Ok(old)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn set_name(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let Some(name) = Gc::<string::Str>::downcast(value) else {
         return Err(rt.raise(
@@ -807,7 +820,7 @@ fn set_name(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     #[cfg(target_os = "macos")]
     let result = unsafe { pthread_setname_np(c_name.as_ptr()) };
     // SAFETY: pthread_self returns a live thread, and c_name is null-terminated.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "emscripten")))]
     let result = unsafe { pthread_setname_np(pthread_self(), c_name.as_ptr()) };
     if result != 0 {
         return Err(rt.raise(
@@ -818,6 +831,7 @@ fn set_name(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn get_name(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let mut name = [0_u8; 64];
     // SAFETY: pthread_self returns a live thread; name is writable for its full length.
@@ -1153,8 +1167,13 @@ fn join_until(rt: &mut Rt, this: Value, deadline: Option<Instant>) -> PyResult<(
         }
         // SAFETY: native entry points receive the executing thread's linked runtime.
         let vm = unsafe { VmThread::from_rt(rt) };
-        if vm.park(Some(key(this)), deadline) == Wait::Interrupted {
-            vm.service_poll()?;
+        match vm.park(Some(key(this)), deadline) {
+            Wait::Interrupted => vm.service_poll()?,
+            #[cfg(target_os = "emscripten")]
+            Wait::Unavailable => {
+                return Err(vm.rt.raise(Exc::RuntimeError, "cannot block joining a thread"));
+            }
+            _ => {}
         }
         waited = true;
     }
@@ -1366,6 +1385,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("allocate_lock", NativeFn::NoArgs(allocate_lock)),
     MethodDef::method("allocate", NativeFn::NoArgs(allocate_lock)),
     MethodDef::method("get_ident", NativeFn::NoArgs(get_ident)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("get_native_id", NativeFn::NoArgs(get_native_id)),
     MethodDef::method(
         "_get_main_thread_ident",
@@ -1421,7 +1441,9 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("_make_thread_handle", NativeFn::OneArg(make_thread_handle)),
     MethodDef::method("_excepthook", NativeFn::OneArg(excepthook)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("set_name", NativeFn::OneArg(set_name)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("_get_name", NativeFn::NoArgs(get_name)),
 ];
 

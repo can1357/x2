@@ -5,6 +5,8 @@
 //! frames), zero-copy linear memory, imported memories and globals, `externref`s, and the
 //! collector under stress (host callbacks and `externref`s rooted only through instances).
 
+#![cfg(not(target_os = "emscripten"))]
+
 mod support;
 
 use objects::{Gc, dict, intern};

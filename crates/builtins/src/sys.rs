@@ -115,10 +115,12 @@ static METHODS: &[MethodDef] = &[
         "is_stack_trampoline_active",
         NativeFn::NoArgs(inactive_facility),
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "is_remote_debug_enabled",
         NativeFn::NoArgs(crate::stdlib::remote_debugging::sys_is_remote_debug_enabled),
     ),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method(
         "remote_exec",
         NativeFn::Keywords(crate::stdlib::remote_debugging::sys_remote_exec),
@@ -145,7 +147,9 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("_current_exceptions", NativeFn::NoArgs(current_exceptions)),
     MethodDef::method("_debugmallocstats", NativeFn::NoArgs(debugmallocstats)),
     MethodDef::method("_dump_tracelets", NativeFn::Keywords(dump_tracelets)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("getdlopenflags", NativeFn::NoArgs(getdlopenflags)),
+    #[cfg(not(target_os = "emscripten"))]
     MethodDef::method("setdlopenflags", NativeFn::OneArg(setdlopenflags)),
     MethodDef::method("set_lazy_imports", NativeFn::Keywords(set_lazy_imports)),
     MethodDef::method("get_lazy_imports", NativeFn::NoArgs(get_lazy_imports)),
@@ -204,6 +208,7 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
     // The file finder tries the C API's extension suffixes (x2's own and the stable ABI's)
     // before `.py`, and CPython's version-specific and free-threaded stable-ABI binaries after
     // it (to refuse them by name; ADRs 0056, 0078).
+    #[cfg(not(target_os = "emscripten"))]
     vm::import::set_extension_suffixes(
         capi::dynload::EXTENSION_SUFFIXES,
         capi::dynload::foreign_extension_suffixes(),
@@ -807,11 +812,13 @@ fn install_jit(vm: &mut VmThread, sys: Value) -> PyResult<()> {
 }
 
 /// `sys.getdlopenflags()`: the `dlopen` flags extension modules are loaded with.
+#[cfg(not(target_os = "emscripten"))]
 fn getdlopenflags(_: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(Value::int(i64::from(capi::dynload::dlopen_flags())).expect("a C int"))
 }
 
 /// `sys.setdlopenflags(flags)`: a C int.
+#[cfg(not(target_os = "emscripten"))]
 fn setdlopenflags(rt: &mut Rt, _: Value, flags: Value) -> PyResult<Value> {
     let flags = number::index(rt, flags)?;
     let flags = int::to_i64(flags)
@@ -1580,9 +1587,14 @@ fn install_environment(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     modules::add(vm, sys, "platlibdir", library_dir)?;
     let stdlib = os_string(&mut vm.rt, stdlib.as_os_str())?;
     modules::add(vm, sys, "_stdlib_dir", stdlib)?;
-    let executable =
-        std::env::current_exe().map_err(|error| vm.rt.raise(Exc::OSError, error.to_string()))?;
-    let executable = os_string(&mut vm.rt, executable.as_os_str())?;
+    #[cfg(target_os = "emscripten")]
+    let executable = vm.rt.shared().consts.empty_str;
+    #[cfg(not(target_os = "emscripten"))]
+    let executable = {
+        let path = std::env::current_exe()
+            .map_err(|error| vm.rt.raise(Exc::OSError, error.to_string()))?;
+        os_string(&mut vm.rt, path.as_os_str())?
+    };
     modules::add(vm, sys, "executable", executable)?;
     modules::add(vm, sys, "_base_executable", executable)?;
     let arguments = list::from_slice(&mut vm.rt, &[])?;
@@ -1935,13 +1947,13 @@ fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     let cache_key = intern::intern_static(&mut vm.rt, "cache_tag")?;
     let cache_tag = string::from_str(&mut vm.rt, vm::source::CACHE_TAG)?;
     attribute::setattr(&mut vm.rt, implementation, cache_key, cache_tag)?;
-    {
-        // The C API's multiarch triple (`darwin`, `x86_64-linux-gnu`, `aarch64-linux-gnu`),
-        // which `EXT_SUFFIX` and `SOABI` also use.
-        let text = string::from_str(&mut vm.rt, capi::dynload::MULTIARCH)?;
-        let key = intern::intern_static(&mut vm.rt, "_multiarch")?;
-        attribute::setattr(&mut vm.rt, implementation, key, text)?;
-    }
+    #[cfg(not(target_os = "emscripten"))]
+    let multiarch = capi::dynload::MULTIARCH;
+    #[cfg(target_os = "emscripten")]
+    let multiarch = "wasm32-emscripten";
+    let key = intern::intern_static(&mut vm.rt, "_multiarch")?;
+    let text = string::from_str(&mut vm.rt, multiarch)?;
+    attribute::setattr(&mut vm.rt, implementation, key, text)?;
     for (name, value) in [
         ("version", version),
         ("hexversion", n(0x030f02f0)),

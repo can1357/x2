@@ -221,7 +221,7 @@ pub(super) fn os_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) 
                 && rt.has_type_flags(filename, TypeFlags::INT_SUBCLASS)
             {
                 let written = int::to_exact(rt, filename)?;
-                if int::to_i64(written).is_none() {
+                if int::to_isize(written).is_none() {
                     return Err(rt.raise(
                         Exc::OverflowError,
                         "Python int too large to convert to C ssize_t",
@@ -243,6 +243,30 @@ pub(super) fn os_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) 
     Ok(instance.value(rt))
 }
 
+// Emscripten's errno ABI differs even for common filesystem errors.
+#[cfg(target_os = "emscripten")]
+fn errno_type(errno: i64) -> Option<BuiltinType> {
+    use BuiltinType::*;
+    match errno {
+        6 | 7 | 26 => Some(BlockingIOError),
+        64 | 140 => Some(BrokenPipeError),
+        13 => Some(ConnectionAbortedError),
+        14 => Some(ConnectionRefusedError),
+        15 => Some(ConnectionResetError),
+        73 => Some(TimeoutError),
+        12 => Some(ChildProcessError),
+        20 => Some(FileExistsError),
+        44 => Some(FileNotFoundError),
+        27 => Some(InterruptedError),
+        31 => Some(IsADirectoryError),
+        54 => Some(NotADirectoryError),
+        2 | 63 => Some(PermissionError),
+        71 => Some(ProcessLookupError),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
 fn errno_type(errno: i64) -> Option<BuiltinType> {
     use BuiltinType::*;
     // The reference platform is Darwin; Linux uses different network errno numbers.
@@ -330,7 +354,7 @@ fn set_written(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
         return Ok(());
     }
     let value = number::index(rt, value.expect("deletion handled above"))?;
-    if int::to_i64(value).is_none() {
+    if int::to_isize(value).is_none() {
         return Err(rt.raise(
             Exc::OverflowError,
             "Python int too large to convert to C ssize_t",
@@ -492,7 +516,7 @@ fn unicode_init(
 
 fn unicode_index(rt: &mut Rt, value: Value) -> PyResult<Value> {
     let value = number::index(rt, value)?;
-    if int::to_i64(value).is_none() {
+    if int::to_isize(value).is_none() {
         return Err(rt.raise(
             Exc::OverflowError,
             "Python int too large to convert to C ssize_t",

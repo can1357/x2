@@ -320,7 +320,7 @@ fn readinto(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
         let _ = rt.take_exception();
         let message = format!(
             "readinto() argument 2 must be read-write bytes-like object, not {}",
-            crate::stdlib::posixsubprocess::argument_type(rt, target)
+            crate::stdlib::clinic::argument_type(rt, target)
         );
         return Err(rt.raise(Exc::TypeError, message));
     };

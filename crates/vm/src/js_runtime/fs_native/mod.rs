@@ -14,7 +14,9 @@ use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
 use crate::VmThread;
 use crate::registry::StateKey;
 
-use super::{add_natives, vm_of};
+use super::add_natives;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use super::vm_of;
 
 static MODULE: StateKey = StateKey::new("js.library.fs");
 static METHODS: &[MethodDef] = &[MethodDef::method(

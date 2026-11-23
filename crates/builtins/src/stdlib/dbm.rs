@@ -806,7 +806,7 @@ fn open(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
         "n" => libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
         _ => return Err(error(rt, "arg 2 to open should be 'r', 'w', 'c', or 'n'")),
     };
-    let path = super::posixsubprocess::fs_path(rt, filename)?;
+    let path = super::posix::fd::fs_path(rt, filename)?;
     // SAFETY: the path is NUL-terminated.
     let db = unsafe { dbm_open(path.as_ptr(), flags, mode as libc::mode_t) };
     if db.is_null() {

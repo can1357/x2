@@ -4,8 +4,8 @@
 //! One mapping per value stack, reserved once and never moved, so `BASE` pointers stay valid
 //! for the life of a frame and the collector can scan `[start, top)` linearly. The usable part
 //! is readable and writable and starts zeroed (zero bits are the float `0.0`, a valid `Value`,
-//! and the bottom sentinel frame is four zero words); one inaccessible guard page follows it,
-//! so a frame that overruns the `ENTER` check faults instead of corrupting memory.
+//! and the bottom sentinel frame is four zero words). On native targets an inaccessible guard
+//! page follows it; Emscripten's linear memory instead relies on explicit frame bounds checks.
 //!
 //! The guard page is a guard marker on Linux 6.13 and later (`madvise(MADV_GUARD_INSTALL)`):
 //! the mapping stays one map entry, and merges with neighbouring anonymous mappings, so value
@@ -26,19 +26,25 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use abi::Value;
 use pal::memory::{self, page_size};
 
-/// Usable bytes of every thread's value stack.
+/// Default usable bytes of the main thread's value stack.
+#[cfg(not(target_os = "emscripten"))]
 pub const STACK_BYTES: usize = 64 << 20;
+
+/// Default usable bytes of the main thread's value stack in eagerly allocated linear memory.
+#[cfg(target_os = "emscripten")]
+pub const STACK_BYTES: usize = 8 << 20;
 
 /// The written prefix up to which a returned region is zeroed in place, its pages staying
 /// resident for the next user; a region written further has all its pages released instead.
+#[cfg(not(target_os = "emscripten"))]
 pub const POOL_RESIDENT_BYTES: usize = 64 << 10;
 
-/// A reserved value-stack mapping: `[start, end)` usable, then one guard page.
+/// A reserved value-stack region: `[start, end)` usable, then one guard page on native hosts.
 #[derive(Debug)]
 pub struct StackRegion {
     /// First byte of the mapping.
     base: NonNull<u8>,
-    /// Bytes mapped, guard page included.
+    /// Bytes allocated, including the guard page when present.
     mapped: usize,
     /// Bytes usable for slots.
     usable: usize,
@@ -51,12 +57,25 @@ unsafe impl Send for StackRegion {}
 impl StackRegion {
     /// Maps `usable` bytes (rounded up to whole pages) of zeroed slots followed by a guard page
     /// (a guard marker where the kernel has them, module docs).
+    #[cfg(not(target_os = "emscripten"))]
     pub fn reserve(usable: usize) -> io::Result<Self> {
         Self::reserve_guarded(usable, true)
     }
 
+    /// Allocates zeroed slots in linear memory, rounded up to the allocation granularity.
+    #[cfg(target_os = "emscripten")]
+    pub fn reserve(usable: usize) -> io::Result<Self> {
+        let usable = usable
+            .checked_next_multiple_of(page_size())
+            .filter(|&bytes| bytes != 0 && bytes <= isize::MAX as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid value stack size"))?;
+        let base = memory::allocate(usable, memory::Access::ReadWrite)?;
+        Ok(Self { base, usable, mapped: usable })
+    }
+
     /// [`Self::reserve`], with the guard page always a `PROT_NONE` page when `markers` is
     /// false (tests of the fallback).
+    #[cfg(not(target_os = "emscripten"))]
     fn reserve_guarded(usable: usize, markers: bool) -> io::Result<Self> {
         let page = page_size();
         let usable = usable.next_multiple_of(page);
@@ -69,15 +88,14 @@ impl StackRegion {
         self.base.as_ptr().cast()
     }
 
-    /// One past the last usable slot; the guard page starts here.
+    /// One past the last usable slot; the guard page starts here if present.
     pub const fn end(&self) -> *mut Value {
         // SAFETY: `usable` bytes from `base` lie inside the mapping.
         unsafe { self.base.as_ptr().add(self.usable).cast() }
     }
 
-    /// Zeroes `[start, dirty_end)` (clamped to the usable part): in place when it is at most
-    /// [`POOL_RESIDENT_BYTES`], otherwise by releasing every usable page, which reads as zero
-    /// again on its next touch. The guard page stays inaccessible.
+    /// Zeroes the dirty prefix in place. Native stacks with large dirty prefixes instead
+    /// release all usable pages, which read as zero the next time they are touched.
     ///
     /// # Safety
     /// Nothing else reads or writes the region during the call.
@@ -86,13 +104,14 @@ impl StackRegion {
             .addr()
             .saturating_sub(self.base.addr().get())
             .min(self.usable);
-        if dirty <= POOL_RESIDENT_BYTES {
-            // SAFETY: `dirty` bytes from `base` lie in the usable part, which the caller owns.
-            unsafe { self.base.as_ptr().write_bytes(0, dirty) };
-            return Ok(());
+        #[cfg(not(target_os = "emscripten"))]
+        if dirty > POOL_RESIDENT_BYTES {
+            // SAFETY: the usable part of the mapping belongs exclusively to the caller.
+            return unsafe { memory::reset_read_write(self.base, self.usable) };
         }
-        // SAFETY: as above; the whole usable part is released.
-        unsafe { memory::reset_read_write(self.base, self.usable) }
+        // SAFETY: `dirty` bytes from `base` lie in the usable part, which the caller owns.
+        unsafe { self.base.as_ptr().write_bytes(0, dirty) };
+        Ok(())
     }
 }
 
@@ -168,7 +187,7 @@ mod tests {
     use abi::Value;
 
     use super::StackRegion;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     use super::{POOL_RESIDENT_BYTES, StackPool, page_size};
 
     #[test]
@@ -187,7 +206,7 @@ mod tests {
     }
 
     /// Whether the page holding `slot` is resident.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     fn resident(slot: *mut Value) -> bool {
         let page = page_size();
         let start = slot
@@ -202,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     fn pool_reuses_zeroed_regions_and_respects_its_bound() {
         let pool = StackPool::new(1 << 20, 2);
         let shallow = pool.take().expect("take");
@@ -274,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     fn guard_page_faults() {
         for markers in [true, false] {
             let region = StackRegion::reserve_guarded(1 << 16, markers).expect("reserve");
@@ -295,7 +314,7 @@ mod tests {
     }
 
     /// Asserts that writing the first byte past `region`'s usable part kills a forked child.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     fn assert_guard_faults(region: &StackRegion, what: &str) {
         // SAFETY: the child only writes into the guard page (which must kill it) and exits
         // without touching any state shared with the parent's other threads.

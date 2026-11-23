@@ -947,7 +947,7 @@ fn copy_live_entries(
 
 struct Probe {
     slot: usize,
-    perturb: usize,
+    perturb: u64,
     mask: usize,
 }
 
@@ -955,7 +955,7 @@ impl Probe {
     const fn new(hash: i64, slots: usize) -> Self {
         Self {
             slot: hash as usize & (slots - 1),
-            perturb: hash as usize,
+            perturb: hash as u64,
             mask: slots - 1,
         }
     }
@@ -965,7 +965,7 @@ impl Probe {
         self.slot = self
             .slot
             .wrapping_mul(5)
-            .wrapping_add(self.perturb)
+            .wrapping_add(self.perturb as usize)
             .wrapping_add(1)
             & self.mask;
     }

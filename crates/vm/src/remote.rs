@@ -647,7 +647,7 @@ fn os_running(view: &ThreadView) -> Option<bool> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn os_running(_: &ThreadView) -> Option<bool> {
     None
 }

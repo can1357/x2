@@ -14,7 +14,7 @@ use objects::{
 };
 use vm::VmThread;
 
-use super::fcntl::file_descriptor;
+use super::posix::fd::file_descriptor;
 use super::socket::{check_signals, last_error, os_error, remaining, time_ns};
 use crate::stdlib::release;
 

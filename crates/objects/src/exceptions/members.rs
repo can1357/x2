@@ -51,13 +51,13 @@ pub(super) fn set_numeric<const INDEX: usize>(
         return Err(rt.raise(Exc::TypeError, "an integer is required"));
     }
     let value = int::to_exact(rt, value)?;
-    let Some(value) = int::to_i64(value) else {
+    let Some(value) = int::to_isize(value) else {
         return Err(rt.raise(
             Exc::OverflowError,
             "Python int too large to convert to C ssize_t",
         ));
     };
-    let value = int::from_i64(rt, value)?;
+    let value = int::from_i64(rt, value as i64)?;
     let instance = receiver(this);
     instance.detail(INDEX).set(rt, instance, value);
     Ok(())

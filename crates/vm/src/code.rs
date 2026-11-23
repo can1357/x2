@@ -140,12 +140,15 @@ pub const NO_DOCSTRING: u32 = u32::MAX;
 const NO_LOCALS_SLOT: u8 = u8::MAX;
 
 /// Words of [`KBlockHeader`], below `K[0]`.
-pub const KBLOCK_HEADER_WORDS: usize = 10;
+pub const KBLOCK_HEADER_WORDS: usize = size_of::<KBlockHeader>() / size_of::<Value>();
 
 /// The K-block slot of the baseline tier's code record, relative to `KBASE`.
 pub const KBASE_BASELINE_SLOT: isize = -9;
 
-/// The fixed negative slots of the K block (PLAN.md §2.6): `kbase[-10] .. kbase[-1]`.
+/// The fixed header below the K block's constants (PLAN.md §2.6).
+///
+/// The numbered negative slots below describe the 64-bit native JIT ABI; the interpreter
+/// accesses these fields by name and stores native pointers at the host pointer width.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KBlockHeader {
@@ -178,7 +181,9 @@ pub struct KBlockHeader {
     pub iter: *mut IterCache,
 }
 
-const _: () = assert!(size_of::<KBlockHeader>() == KBLOCK_HEADER_WORDS * size_of::<Value>());
+const _: () = assert!(size_of::<KBlockHeader>().is_multiple_of(size_of::<Value>()));
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(KBLOCK_HEADER_WORDS == 10);
 
 /// Quickening state of one site (docs/contracts/caches.md §4), shared by every record kind.
 #[repr(C)]

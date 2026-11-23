@@ -237,6 +237,9 @@ pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
 /// The number of 8-byte words of a list's struct after its header.
 pub const LIST_WORDS: usize = (size_of::<List>() - GcHeader::SIZE) / size_of::<u64>();
 
+const ITEMS_WORD: usize = (List::ITEMS_OFFSET - GcHeader::SIZE) / size_of::<u64>();
+const _: () = assert!((List::ITEMS_OFFSET - GcHeader::SIZE).is_multiple_of(size_of::<u64>()));
+
 /// What a new exact list of `count` `None` items holds ([`from_slice`] of `count` `None`s),
 /// for compiled code that inlines the allocation (docs/contracts/gc.md "Inline allocation in
 /// compiled code").
@@ -259,11 +262,12 @@ pub fn fresh_layout(count: usize) -> Option<FreshList> {
         return None;
     }
     let inline = if count == 0 { 0 } else { size_of::<List>() };
-    let mut image = core::mem::MaybeUninit::<List>::zeroed();
+    let mut image = core::mem::MaybeUninit::<List>::uninit();
     let fields = image.as_mut_ptr();
-    // SAFETY: fields of a local, zeroed image are written in place (all-zero is valid for
-    // every one of them, `sorting` and `modified` stay `false`).
+    // SAFETY: initialize the whole local image in place, including padding, then write
+    // its fields (`sorting` and `modified` stay zero).
     unsafe {
+        fields.cast::<u8>().write_bytes(0, size_of::<List>());
         (&raw mut (*fields).len).write(Cell::new(count));
         (&raw mut (*fields).cap).write(Cell::new(count));
         (&raw mut (*fields).items).write(Cell::new(ptr::without_provenance_mut(inline)));
@@ -281,10 +285,7 @@ pub fn fresh_layout(count: usize) -> Option<FreshList> {
                 .read_unaligned()
         };
     }
-    let items_word = (GcHeader::SIZE..size_of::<List>())
-        .step_by(size_of::<u64>())
-        .position(|offset| offset == core::mem::offset_of!(List, items))
-        .filter(|_| count != 0);
+    let items_word = (count != 0).then_some(ITEMS_WORD);
     Some(FreshList {
         size: size_of::<List>() + count * size_of::<Value>(),
         words,
@@ -423,7 +424,7 @@ pub fn unit_bounds(start: Value, stop: Value, len: usize) -> (usize, usize) {
         } else {
             index
         };
-        usize::try_from(index).map_or(0, |index| index.min(len))
+        index.clamp(0, signed_len) as usize
     };
     let (lo, hi) = (bound(start, 0), bound(stop, len));
     (lo, hi.saturating_sub(lo))
@@ -1141,23 +1142,27 @@ pub fn fill_slice(
     {
         return false;
     }
-    let step = if step.is_none() { 1 } else { step.as_int() as isize };
+    let step = if step.is_none() {
+        1
+    } else {
+        slice::clamp_immediate(step).max(-isize::MAX)
+    };
     if step == 0 {
         return false;
     }
     let start = if start.is_none() {
         if step < 0 { isize::MAX } else { 0 }
     } else {
-        start.as_int() as isize
+        slice::clamp_immediate(start)
     };
     let stop = if stop.is_none() {
         if step < 0 { isize::MIN } else { isize::MAX }
     } else {
-        stop.as_int() as isize
+        slice::clamp_immediate(stop)
     };
     let old = len(list);
     let (mut index, _, step, count) = slice::normalize(start, stop, step, old);
-    if repeats.as_int().max(0) as usize != count {
+    if !isize::try_from(repeats.as_int()).is_ok_and(|repeats| repeats.max(0) as usize == count) {
         return false;
     }
     if count == 0 {

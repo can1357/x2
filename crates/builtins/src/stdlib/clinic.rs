@@ -3,7 +3,7 @@
 
 use abi::Value;
 use objects::string::{self, Str};
-use objects::{Exc, Gc, PyResult, Rt, number, tuple};
+use objects::{Exc, Gc, PyResult, Rt, int, number, tuple};
 
 /// A clinic signature: `params[..positional_only]` are positional-only,
 /// `params[positional_only..positional]` positional-or-keyword, the rest keyword-only; the
@@ -223,4 +223,122 @@ pub fn u32_mask(rt: &mut Rt, value: Value, default: u32) -> PyResult<u32> {
             low
         }
     }))
+}
+
+/// The type name `_PyArg_BadArgument` reports: `None` for `None`, else the type's name.
+pub(crate) fn argument_type(rt: &Rt, value: Value) -> String {
+    if value.is_none() {
+        "None".to_owned()
+    } else {
+        rt.type_name(value).to_string()
+    }
+}
+
+/// A `SystemError` for a broken internal invariant (natives never panic).
+pub(crate) fn internal(rt: &mut Rt, what: &str) -> objects::Raised {
+    rt.raise(
+        Exc::SystemError,
+        format!("internal error in a native module: {what}"),
+    )
+}
+
+/// Converts an argument like the `PyArg` `i` format (`int` via `__index__`).
+pub(super) fn required_c_int(rt: &mut Rt, value: Value) -> PyResult<i32> {
+    let integer = number::index(rt, value)?;
+    let Some(number) = int::to_i64(integer) else {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C long",
+        ));
+    };
+    i32::try_from(number).map_err(|_| {
+        rt.raise(
+            Exc::OverflowError,
+            if number > 0 {
+                "signed integer is greater than maximum"
+            } else {
+                "signed integer is less than minimum"
+            },
+        )
+    })
+}
+
+/// Converts a non-negative integer no larger than `limit` (CPython's unsigned converters).
+pub(super) fn bounded_unsigned(rt: &mut Rt, value: Value, limit: u64, target: &str) -> PyResult<u64> {
+    let integer = number::index(rt, value)?;
+    if int::is_negative(integer) {
+        return Err(rt.raise(Exc::ValueError, "Cannot convert negative int"));
+    }
+    int::to_i64(integer)
+        .map(|number| number as u64)
+        .filter(|&number| number <= limit)
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                format!("Python int too large for C {target}"),
+            )
+        })
+}
+
+/// Binds vectorcall arguments to `parameters`, as `PyArg_ParseTupleAndKeywords` does.
+///
+/// Missing optional parameters stay `Value::MISSING`.
+pub(super) fn bind_keywords<const N: usize>(
+    rt: &mut Rt,
+    function: &str,
+    args: &[Value],
+    names: Value,
+    parameters: [&str; N],
+    required: usize,
+) -> PyResult<[Value; N]> {
+    let keywords = Gc::<tuple::Tuple>::downcast(names);
+    let count = keywords.map_or(0, tuple::len);
+    let positional = args.len() - count;
+    if args.len() > N {
+        let quantity = if required == N { "exactly" } else { "at most" };
+        let plural = if N == 1 { "" } else { "s" };
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{function}() takes {quantity} {N} argument{plural} ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let mut values = Value::padded::<N>(&args[..positional]);
+    for index in 0..count {
+        let key = tuple::item(keywords.expect("keyword tuple"), index);
+        let Some(slot) = parameters
+            .iter()
+            .position(|parameter| crate::module::name_is(key, parameter))
+        else {
+            let key = Gc::<string::Str>::downcast(key).expect("keyword str");
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("{function}() got an unexpected keyword argument '{}'", *key),
+            ));
+        };
+        if !values[slot].is_missing() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "argument for {function}() given by name ('{}') and position ({})",
+                    parameters[slot],
+                    slot + 1
+                ),
+            ));
+        }
+        values[slot] = args[positional + index];
+    }
+    if let Some(index) = (0..required).find(|&index| values[index].is_missing()) {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "{function}() missing required argument '{}' (pos {})",
+                parameters[index],
+                index + 1
+            ),
+        ));
+    }
+    Ok(values)
 }

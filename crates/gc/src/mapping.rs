@@ -15,10 +15,10 @@
 //! Each mapping exposes its provenance once when created, so `Value::as_ptr` (which rebuilds
 //! pointers with `with_exposed_provenance_mut`) is sound for every address inside it.
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 use core::iter;
 use core::ptr::{self, NonNull};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io;
 
@@ -31,11 +31,12 @@ use crate::error::HeapError;
 pub use pal::memory::page_size;
 
 /// Exclusive upper bound for every heap address.
+#[cfg(not(target_os = "emscripten"))]
 pub const ADDRESS_LIMIT: usize = 1 << 47;
 
 /// Fixed hints tried when the moving hint fails, spread through the low `128 TiB`; zero at the
 /// end means "no hint", which already lands low on most systems.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 const HINTS: [usize; 7] = [
     0x1000_0000_0000,
     0x2000_0000_0000,
@@ -48,7 +49,7 @@ const HINTS: [usize; 7] = [
 
 /// Where the next mapping is tried first: just past the latest successful one. Only a hint
 /// shared by every heap in the process; correctness never depends on it.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 static NEXT_HINT: AtomicUsize = AtomicUsize::new(HINTS[0]);
 
 /// Initial protection of a new mapping.
@@ -60,6 +61,7 @@ pub enum Access {
     ReadWrite,
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl Access {
     /// The platform layer's equivalent.
     const fn pal(self) -> memory::Access {
@@ -116,6 +118,7 @@ impl Mapping {
     /// Gives the tail past the first `size` bytes back to the system; `size` is a nonzero
     /// multiple of the page size no larger than the mapping. On Windows the tail's address
     /// space stays reserved, inaccessible, until the mapping is dropped.
+    #[cfg(not(target_os = "emscripten"))]
     pub fn truncate(&mut self, size: usize) {
         self.assert_inside(0, size);
         debug_assert!(
@@ -142,9 +145,12 @@ impl Mapping {
 
     /// Makes `len` bytes at `offset` readable and writable; both are multiples of the page
     /// size. Never-touched pages read as zero; on Windows, pages already committed keep their
-    /// contents.
+    /// contents. In Emscripten the allocation is already writable; commit validates the range.
     pub fn commit(&self, offset: usize, len: usize) -> Result<(), HeapError> {
         self.assert_inside(offset, len);
+        #[cfg(target_os = "emscripten")]
+        return Ok(());
+        #[cfg(not(target_os = "emscripten"))]
         // SAFETY: the page-aligned range lies inside this mapping, which this value owns.
         unsafe { memory::commit(self.at(offset), len) }.map_err(|error| HeapError::Os {
             bytes: len,
@@ -152,20 +158,18 @@ impl Mapping {
         })
     }
 
-    /// Gives `len` bytes at `offset` back to the system and makes them inaccessible; both are
-    /// multiples of the page size. A later [`Self::commit`] sees zero bytes again.
+    /// Discards the contents of a range. A later [`Self::commit`] sees zero bytes again.
+    /// Emscripten clears the range in place because linear memory cannot decommit pages.
     pub fn decommit(&self, offset: usize, len: usize) {
         self.assert_inside(offset, len);
         let start = self.at(offset);
-        // SAFETY: the range lies inside this mapping, which this value owns and whose contents
-        // nothing refers to any more.
-        if unsafe { memory::discard(start, len) }.is_err() {
-            // The pages stay committed; restore the all-zero state by hand instead.
-            // SAFETY: the failed call left the committed range mapped and writable.
-            unsafe {
-                ptr::write_bytes(start.as_ptr(), 0, len);
-            }
+        #[cfg(not(target_os = "emscripten"))]
+        // SAFETY: the relinquished range lies inside this owned mapping.
+        if unsafe { memory::discard(start, len) }.is_ok() {
+            return;
         }
+        // SAFETY: the range is writable after a failed discard, or always on Emscripten.
+        unsafe { ptr::write_bytes(start.as_ptr(), 0, len) };
     }
 
     /// The byte `offset` bytes into the mapping; `offset` is at most its size.
@@ -196,7 +200,7 @@ impl Drop for Mapping {
 
 /// Maps `size` bytes (whole pages) aligned to `align` (a power of two) and ending at or below
 /// [`ADDRESS_LIMIT`], exposing their provenance.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn place(size: usize, align: usize, access: Access) -> Result<NonNull<u8>, HeapError> {
     let page = page_size();
     let align = align.max(page);
@@ -276,6 +280,17 @@ fn place(size: usize, align: usize, access: Access) -> Result<NonNull<u8>, HeapE
         base.addr().get().is_multiple_of(align),
         "reservation misaligned for {align}"
     );
+    let _ = base.as_ptr().expose_provenance();
+    Ok(base)
+}
+
+/// Allocates the whole arena or large object in linear memory. Every Wasm32 address fits.
+#[cfg(target_os = "emscripten")]
+fn place(size: usize, align: usize, _access: Access) -> Result<NonNull<u8>, HeapError> {
+    let base = memory::allocate_aligned(size, align).map_err(|error| HeapError::Os {
+        bytes: size,
+        errno: errno(&error),
+    })?;
     let _ = base.as_ptr().expose_provenance();
     Ok(base)
 }

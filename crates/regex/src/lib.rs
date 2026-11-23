@@ -1,5 +1,5 @@
-//! JIT-compiled regular expression engine (`AArch64` and x86-64) for Rust, Python `_sre`,
-//! and ECMAScript `RegExp`.
+//! Regular expression engine for Rust, Python `_sre`, and ECMAScript `RegExp`.
+//! WebAssembly uses the portable tiers without the native JIT.
 //!
 //! ## Tiered Execution Architecture
 //!
@@ -11,7 +11,7 @@
 //! 2. **Lazy DFA with Native JIT Scan Kernels** ([`dfa::LazyDfa`]): Guarantees $O(n)$
 //!    existence checks (`is_match`) and `ReDoS` rejection gating on regular 1-byte patterns,
 //!    compiling hot state tables to native `AArch64` / x86-64 machine code.
-//! 3. **Native Backtracking JIT** ([`jit::JitMatcher`]): Compiles patterns directly to
+//! 3. **Native Backtracking JIT** (on `AArch64` and x86-64): Compiles patterns directly to
 //!    `AArch64` or x86-64 machine code specialized per code-unit width (`CharWidth::One`,
 //!    `CharWidth::Two`, `CharWidth::Four`), using a thread-local backtracking stack and bounded
 //!    step budget.
@@ -28,13 +28,16 @@ pub mod dfa;
 pub mod hir;
 pub mod input;
 pub mod interp;
+#[cfg(not(target_family = "wasm"))]
 pub mod jit;
+#[cfg(not(target_family = "wasm"))]
 pub mod mcode;
 pub mod parser;
 mod stream;
 pub use stream::RegexStream;
 
 use std::borrow::Cow;
+#[cfg(not(target_family = "wasm"))]
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -45,6 +48,7 @@ use crate::dfa::LazyDfa;
 use crate::hir::{Hir, UNSET};
 use crate::input::Input;
 use crate::interp::Program;
+#[cfg(not(target_family = "wasm"))]
 use crate::jit::{
     CharWidth, JitCompileError, JitContext, JitMatcher, JitStatus, TargetArch, compile_dfa_kernel,
     compile_matcher, disassemble,
@@ -55,10 +59,13 @@ use crate::parser::{ParseFlags, parse};
 pub use crate::interp::{ExecStop, MatchOptions, MatchResult};
 
 /// Default thread-local backtracking stack capacity (in `u64` words = 32 KiB).
+#[cfg(not(target_family = "wasm"))]
 const JIT_BT_STACK_WORDS: usize = 4096;
 /// Default bounded step budget per JIT invocation before falling back to the memoized engine.
+#[cfg(not(target_family = "wasm"))]
 const JIT_DEFAULT_BUDGET: i64 = 16_384;
 
+#[cfg(not(target_family = "wasm"))]
 thread_local! {
     static JIT_BT_STACK: RefCell<Vec<u64>> = RefCell::new(vec![0u64; JIT_BT_STACK_WORDS]);
 }
@@ -77,8 +84,11 @@ pub struct CompiledRegex {
     utf8_exact: bool,
     dfa_unanchored: OnceLock<Option<LazyDfa>>,
     dfa_anchored: OnceLock<Option<LazyDfa>>,
+    #[cfg(not(target_family = "wasm"))]
     jit_1: OnceLock<Option<JitMatcher>>,
+    #[cfg(not(target_family = "wasm"))]
     jit_2: OnceLock<Option<JitMatcher>>,
+    #[cfg(not(target_family = "wasm"))]
     jit_4: OnceLock<Option<JitMatcher>>,
     /// Name -> list of 1-based capture indices (shared with [`Captures`] / [`BytesCaptures`]).
     name_map: Arc<HashMap<String, Vec<usize>>>,
@@ -112,8 +122,11 @@ impl CompiledRegex {
             utf8_exact,
             dfa_unanchored: OnceLock::new(),
             dfa_anchored: OnceLock::new(),
+            #[cfg(not(target_family = "wasm"))]
             jit_1: OnceLock::new(),
+            #[cfg(not(target_family = "wasm"))]
             jit_2: OnceLock::new(),
+            #[cfg(not(target_family = "wasm"))]
             jit_4: OnceLock::new(),
             name_map: Arc::new(name_map),
         }
@@ -157,16 +170,19 @@ impl CompiledRegex {
 
     /// Eagerly compiles and caches the native backtracking JIT matcher for `width`, returning
     /// `true` if JIT compilation succeeded.
+    #[cfg(not(target_family = "wasm"))]
     pub fn compile_jit(&self, width: CharWidth) -> bool {
         self.jit_for_width(width).is_some()
     }
 
     /// Eagerly builds and JIT-compiles the Lazy-DFA scan kernel (if the pattern is DFA-eligible).
+    #[cfg(not(target_family = "wasm"))]
     pub fn compile_dfa_jit(&self, anchored: bool) -> bool {
         self.dfa(anchored).is_some_and(LazyDfa::compile_jit_now)
     }
 
     /// Compiles and disassembles the backtracking JIT matcher for `width` and `arch`.
+    #[cfg(not(target_family = "wasm"))]
     pub fn disassemble_jit(
         &self,
         width: CharWidth,
@@ -178,12 +194,14 @@ impl CompiledRegex {
 
     /// Builds a Lazy-DFA snapshot and disassembles its native scan kernel for `arch`,
     /// returning `None` if this pattern is not eligible for byte-level Lazy DFA compilation.
+    #[cfg(not(target_family = "wasm"))]
     pub fn disassemble_dfa(&self, arch: TargetArch) -> Option<Result<String, JitCompileError>> {
         let dfa = self.dfa(self.analysis.anchored_start)?;
         let snapshot = dfa.build_snapshot(32);
         Some(compile_dfa_kernel(&snapshot, arch).map(|code| disassemble(&code, arch)))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[inline]
     fn jit_for_width(&self, width: CharWidth) -> Option<&JitMatcher> {
         let cell = match width {
@@ -295,15 +313,16 @@ impl CompiledRegex {
             .map_or(ExecStop::NoMatch, ExecStop::Matched)
     }
 
-    /// Executes with periodic polls and an optional instruction budget. With no hard
-    /// budget, a bounded native attempt handles the common case. A native bailout polls
-    /// before transferring to the VM, which also polls inside backreference comparisons.
+    /// Executes with periodic polls and an optional instruction budget. Where available,
+    /// a bounded native attempt handles the common case with no hard budget. On bailout,
+    /// it polls before transferring to the interpreter, which also polls inside
+    /// backreference comparisons.
     pub fn exec_with_poll<E>(
         &self,
         input: Input<'_>,
         start: usize,
         end: usize,
-        mut opts: MatchOptions,
+        opts: MatchOptions,
         poll_interval: u32,
         mut poll: impl FnMut() -> Result<(), E>,
     ) -> ExecStop<E> {
@@ -361,10 +380,14 @@ impl CompiledRegex {
                 from = stop;
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        let mut opts = opts;
+        #[cfg(not(target_family = "wasm"))]
         let slice = MatchOptions {
             budget: (poll_interval != 0).then_some(i64::from(poll_interval)),
             ..opts
         };
+        #[cfg(not(target_family = "wasm"))]
         if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice) {
             match status {
                 JitStatus::Matched => return ExecStop::Matched(matched.expect("JIT capture zero")),
@@ -387,6 +410,7 @@ impl CompiledRegex {
     /// Runs one bounded host JIT invocation, without fallback or polling. Returns `None` for
     /// unsupported patterns/encodings. On `Bail`, the third tuple element is the first search
     /// start not yet exhausted; it belongs to this invocation, not to a shared cache.
+    #[cfg(not(target_family = "wasm"))]
     pub fn try_exec_jit_slice(
         &self,
         input: Input<'_>,
@@ -402,6 +426,7 @@ impl CompiledRegex {
         self.jit_slice(classify(input, end), start, end, opts)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn jit_slice(
         &self,
         input: Input<'_>,
@@ -431,7 +456,7 @@ impl CompiledRegex {
         input: Input<'_>,
         start: usize,
         end: usize,
-        mut opts: MatchOptions,
+        opts: MatchOptions,
         prefilter: bool,
     ) -> Option<MatchResult> {
         if start > end
@@ -466,6 +491,9 @@ impl CompiledRegex {
                 _ => {}
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        let mut opts = opts;
+        #[cfg(not(target_family = "wasm"))]
         if let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts) {
             match status {
                 JitStatus::Matched | JitStatus::NoMatch => return matched,
@@ -490,6 +518,7 @@ impl CompiledRegex {
         self.program.exec(input, from, end, opts)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn run_jit(
         &self,
         jit: &JitMatcher,
@@ -567,6 +596,7 @@ fn exact_match(start: usize, width: usize) -> MatchResult {
 fn classify(input: Input<'_>, end: usize) -> Input<'_> {
     match input {
         Input::Utf8(s) if s.as_bytes()[..end].is_ascii() => Input::Latin1(s.as_bytes()),
+        #[cfg(not(target_family = "wasm"))]
         Input::Utf16(u) if !u[..end].iter().any(|&c| (0xd800..0xe000).contains(&c)) => {
             Input::Ucs2(u)
         }
@@ -776,6 +806,7 @@ impl Regex {
     }
 
     /// Disassembles the native backtracking JIT code for `width` and `arch`.
+    #[cfg(not(target_family = "wasm"))]
     pub fn disassemble_jit(
         &self,
         width: CharWidth,
@@ -785,6 +816,7 @@ impl Regex {
     }
 
     /// Disassembles the native Lazy-DFA scan kernel for `arch`, if DFA-eligible.
+    #[cfg(not(target_family = "wasm"))]
     pub fn disassemble_dfa(&self, arch: TargetArch) -> Option<Result<String, JitCompileError>> {
         self.engine.disassemble_dfa(arch)
     }
@@ -795,6 +827,7 @@ impl Regex {
 pub struct RegexBuilder {
     pattern: String,
     flags: ParseFlags,
+    #[cfg(not(target_family = "wasm"))]
     eager_jit: bool,
 }
 
@@ -804,6 +837,7 @@ impl RegexBuilder {
         Self {
             pattern: pattern.to_owned(),
             flags: ParseFlags::new(),
+            #[cfg(not(target_family = "wasm"))]
             eager_jit: false,
         }
     }
@@ -845,6 +879,7 @@ impl RegexBuilder {
     }
 
     /// If `true`, compiles the host 1-byte JIT (and DFA JIT if eligible) eagerly during [`build`](Self::build).
+    #[cfg(not(target_family = "wasm"))]
     pub const fn eager_jit(&mut self, yes: bool) -> &mut Self {
         self.eager_jit = yes;
         self
@@ -854,6 +889,7 @@ impl RegexBuilder {
     pub fn build(&self) -> Result<Regex, ParseError> {
         let hir = parse(&self.pattern, self.flags)?;
         let engine = CompiledRegex::from_hir(hir);
+        #[cfg(not(target_family = "wasm"))]
         if self.eager_jit {
             let _ = engine.compile_jit(CharWidth::One);
             let _ = engine.compile_dfa_jit(engine.analysis.anchored_start);
@@ -870,6 +906,7 @@ impl RegexBuilder {
         flags.unicode = false;
         let hir = parse(&self.pattern, flags)?;
         let engine = CompiledRegex::from_hir(hir);
+        #[cfg(not(target_family = "wasm"))]
         if self.eager_jit {
             let _ = engine.compile_jit(CharWidth::One);
             let _ = engine.compile_dfa_jit(engine.analysis.anchored_start);

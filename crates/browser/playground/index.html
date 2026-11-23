@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>x2 Playground</title>
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span>
+        <div>
+          <h1>x2 playground</h1>
+          <p>Python and JavaScript, interpreted in WebAssembly</p>
+        </div>
+      </div>
+      <div class="transport">
+        <span class="shortcut" aria-hidden="true">Run shortcut: Ctrl/⌘ + Enter</span>
+        <button type="button" id="stop" disabled>Stop</button>
+        <button type="button" id="run" class="primary" aria-keyshortcuts="Control+Enter Meta+Enter">Run</button>
+      </div>
+    </header>
+
+    <main class="workbench" aria-label="x2 workbench">
+      <section class="panel" aria-labelledby="source-title">
+        <header class="panel-bar">
+          <h2 id="source-title">Source</h2>
+          <label for="language" class="visually-hidden">Source language</label>
+          <select id="language">
+            <option value="py">Python</option>
+            <option value="js">JavaScript</option>
+          </select>
+        </header>
+        <div id="editor" class="editor"></div>
+      </section>
+
+      <section class="panel" aria-label="Inspector">
+        <div class="panel-bar tabs" role="tablist" aria-label="Inspector views">
+          <button type="button" id="bytecode-tab" role="tab" aria-selected="true" aria-controls="bytecode-panel">Bytecode</button>
+          <button type="button" id="wat-tab" role="tab" aria-selected="false" aria-controls="wat-panel" tabindex="-1">Runtime WAT</button>
+        </div>
+        <div id="bytecode-panel" class="inspection" role="tabpanel" aria-labelledby="bytecode-tab">
+          <div class="inspection-info">
+            <p>Canonical x2 compiler disassembly for the current source. Compiling does not run it.</p>
+            <p id="compile-status" class="status" role="status">Loading editor…</p>
+          </div>
+          <pre id="bytecode" class="listing" aria-label="Bytecode disassembly" tabindex="0"></pre>
+        </div>
+        <div id="wat-panel" class="inspection" role="tabpanel" aria-labelledby="wat-tab" hidden>
+          <div class="inspection-info">
+            <p>WebAssembly text disassembly of the running interpreter, not Wasm generated from your source.</p>
+            <div class="wat-controls">
+              <label for="wat-function">Function</label>
+              <select id="wat-function" disabled></select>
+              <a href="/runtime.wat" target="_blank" rel="noopener">Full runtime WAT <span aria-hidden="true">↗</span></a>
+            </div>
+            <p id="wat-status" class="status" role="status"></p>
+          </div>
+          <pre id="wat" class="listing" aria-label="Runtime WAT disassembly" tabindex="0"></pre>
+        </div>
+      </section>
+
+      <section class="panel console" aria-labelledby="console-title">
+        <header class="panel-bar">
+          <h2 id="console-title">Console</h2>
+          <span id="run-status" class="status" role="status">Ready to run</span>
+        </header>
+        <pre id="console-output" class="listing console-output" aria-label="Program output" role="log" tabindex="0"></pre>
+      </section>
+    </main>
+    <noscript>The x2 playground requires JavaScript for its editor and WebAssembly interpreter.</noscript>
+  </body>
+</html>

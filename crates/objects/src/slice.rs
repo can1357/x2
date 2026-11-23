@@ -104,22 +104,25 @@ fn bound(rt: &mut Rt, value: Value, message: &'static str) -> PyResult<Value> {
 /// immediate int.
 fn part(rt: &mut Rt, value: Value) -> PyResult<isize> {
     if value.is_int() {
-        return Ok(value.as_int() as isize);
+        return Ok(clamp_immediate(value));
     }
     Ok(clamped(bound(rt, value, SUBSCRIPT_MESSAGE)?))
 }
 
+/// Clamps an immediate integer without running any Python.
+#[inline]
+pub(crate) fn clamp_immediate(value: Value) -> isize {
+    value.as_int().clamp(isize::MIN as i64, isize::MAX as i64) as isize
+}
+
 fn clamped(value: Value) -> isize {
-    int::to_i64(value).map_or_else(
-        || {
-            if int::is_negative(value) {
-                isize::MIN
-            } else {
-                isize::MAX
-            }
-        },
-        |n| n as isize,
-    )
+    int::to_isize(value).unwrap_or_else(|| {
+        if int::is_negative(value) {
+            isize::MIN
+        } else {
+            isize::MAX
+        }
+    })
 }
 
 /// Converts slice parts to machine bounds, before consulting a mutable sequence length.
@@ -365,4 +368,20 @@ static METHODS: &[MethodDef] = &[
 /// The `start`, `stop` and `step` of a slice, unconverted.
 pub fn parts(slice: Gc<Slice>) -> (Value, Value, Value) {
     (slice.start.get(), slice.stop.get(), slice.step.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, clamp_immediate};
+
+    #[test]
+    fn wide_immediate_slice_bounds_do_not_wrap() {
+        let wide = 1_i64 << 32;
+        let positive = Value::int(wide).unwrap();
+        let negative = Value::int(-wide).unwrap();
+        assert_eq!(clamp_immediate(positive), wide.min(isize::MAX as i64) as isize);
+        assert_eq!(clamp_immediate(negative), (-wide).max(isize::MIN as i64) as isize);
+        assert_eq!(crate::list::unit_bounds(negative, positive, 3), (0, 3));
+        assert_eq!(crate::list::unit_bounds(positive, Value::NONE, 3), (3, 0));
+    }
 }

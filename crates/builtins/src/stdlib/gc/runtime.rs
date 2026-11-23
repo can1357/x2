@@ -188,15 +188,20 @@ fn save(rt: &mut Rt, garbage: Option<Gc<List>>, report: bool) -> PyResult<()> {
     let Some(garbage) = garbage else {
         return Ok(());
     };
-    let mut saved: Vec<Value> = rt
+    let saved: Vec<Value> = rt
         .heap_mut()
         .take_saved_garbage()
         .into_iter()
         // SAFETY: the heap kept each saved object alive until this hand-over.
         .map(|object| unsafe { rt.box_object(object) })
         .collect();
-    // The C-only members of the garbage, as the C API kept them (rooted until this call).
-    saved.extend(capi::take_saved_garbage(rt));
+    #[cfg(not(target_os = "emscripten"))]
+    let saved = {
+        // The C-only members of the garbage, rooted by the C API until this hand-over.
+        let mut saved = saved;
+        saved.extend(capi::take_saved_garbage(rt));
+        saved
+    };
     // The heap no longer roots them: root the copies while the list grows (G1).
     let mut roots = RootRange::new(saved.as_ptr(), saved.len());
     // SAFETY: `roots` stays on this frame until unlinked, and `saved` is not resized.

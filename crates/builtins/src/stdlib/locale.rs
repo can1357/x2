@@ -51,7 +51,7 @@ fn errno_location() -> *mut c_int {
 }
 
 /// The calling thread's `errno` slot.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "emscripten"))]
 fn errno_location() -> *mut c_int {
     // SAFETY: `__errno_location` has no preconditions.
     unsafe { libc::__errno_location() }
@@ -576,7 +576,7 @@ fn text_argument(
     let Some(text) = Gc::<string::Str>::downcast(value) else {
         let argument = position.map_or_else(|| "argument".to_owned(), |n| format!("argument {n}"));
         let wanted = if none { "str or None" } else { "str" };
-        let found = crate::stdlib::posixsubprocess::argument_type(rt, value);
+        let found = crate::stdlib::clinic::argument_type(rt, value);
         return Err(rt.raise(
             Exc::TypeError,
             format!("{function}() {argument} must be {wanted}, not {found}"),
@@ -661,7 +661,7 @@ fn bindtextdomain_function(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     let directory = if args[1].is_none() {
         None
     } else {
-        Some(crate::stdlib::posixsubprocess::fs_path(rt, args[1])?)
+        Some(crate::stdlib::posix::fd::fs_path(rt, args[1])?)
     };
     // SAFETY: NUL-terminated strings or a null directory (a query).
     let result = unsafe { bindtextdomain(domain.as_ptr(), optional_pointer(directory.as_ref())) };

@@ -119,7 +119,7 @@ fn eventfd(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
 
 fn eventfd_read(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor] = bind(rt, "eventfd_read", args, names, ["fd"], 1, 1)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     let mut value: libc::eventfd_t = 0;
     // Blocks until another thread or process writes the counter.
     // SAFETY: `value` is writable.
@@ -131,7 +131,7 @@ fn eventfd_read(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
 
 fn eventfd_write(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor, value] = bind(rt, "eventfd_write", args, names, ["fd", "value"], 2, 2)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     let value = number::index(rt, value)?;
     let value = u64::try_from(int::to_big(value)).map_err(|_| {
         rt.raise(
@@ -237,7 +237,7 @@ fn settime(
     nanoseconds: bool,
 ) -> PyResult<Value> {
     let [descriptor, flags, initial, interval] = clinic::bind(rt, signature, args, names)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     let flags = clinic::c_int(rt, flags, 0)?;
     let new = libc::itimerspec {
         it_value: timer_spec(rt, initial, nanoseconds, "initial")?,
@@ -261,7 +261,7 @@ fn timerfd_settime_ns(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Py
 }
 
 fn gettime(rt: &mut Rt, descriptor: Value, nanoseconds: bool) -> PyResult<Value> {
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     // SAFETY: an all-zero itimerspec is valid output storage.
     let mut current: libc::itimerspec = unsafe { core::mem::zeroed() };
     // SAFETY: `current` is writable.
@@ -281,7 +281,7 @@ fn timerfd_gettime_ns(rt: &mut Rt, _: Value, descriptor: Value) -> PyResult<Valu
 
 fn memfd_create(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [name, flags] = bind(rt, "memfd_create", args, names, ["name", "flags"], 1, 2)?;
-    let name = crate::stdlib::posixsubprocess::fs_path(rt, name)?;
+    let name = crate::stdlib::posix::fd::fs_path(rt, name)?;
     let flags = clinic::u32_mask(rt, flags, libc::MFD_CLOEXEC)?;
     // SAFETY: the name is NUL-terminated.
     let descriptor = unsafe { libc::memfd_create(name.as_ptr(), flags) };
@@ -378,7 +378,7 @@ fn copy_file_range(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyRes
 
 fn fdatasync(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor] = bind(rt, "fdatasync", args, names, ["fd"], 1, 1)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     // SAFETY: scalar argument.
     released_retry(rt, || unsafe { libc::fdatasync(descriptor) })?;
     Ok(Value::NONE)
@@ -651,7 +651,7 @@ fn listxattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
     };
     let result = list::from_slice(rt, &[])?;
     let Some(items) = Gc::<list::List>::exact(result) else {
-        return Err(crate::stdlib::posixsubprocess::internal(rt, "list"));
+        return Err(crate::stdlib::clinic::internal(rt, "list"));
     };
     for name in data
         .split(|&byte| byte == 0)
@@ -683,7 +683,7 @@ fn sched_getaffinity(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyR
     }
     let result = objects::set::new(rt)?;
     let Some(cpus) = Gc::<objects::set::Set>::downcast(result) else {
-        return Err(crate::stdlib::posixsubprocess::internal(rt, "set"));
+        return Err(crate::stdlib::clinic::internal(rt, "set"));
     };
     for cpu in 0..libc::CPU_SETSIZE as usize {
         // SAFETY: `cpu` is below `CPU_SETSIZE` and `set` is an initialised cpu set.
@@ -880,7 +880,7 @@ fn unshare(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
 
 fn setns(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor, kind] = bind(rt, "setns", args, names, ["fd", "nstype"], 1, 2)?;
-    let descriptor = crate::stdlib::fcntl::file_descriptor(rt, descriptor)?;
+    let descriptor = crate::stdlib::posix::fd::file_descriptor(rt, descriptor)?;
     let kind = clinic::c_int(rt, kind, 0)?;
     // SAFETY: scalar arguments.
     let result = unsafe { libc::setns(descriptor, kind) };

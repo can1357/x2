@@ -19,7 +19,8 @@ use objects::{
 };
 use vm::VmThread;
 
-use super::clinic;
+use super::clinic::{self, argument_type, internal};
+use super::posix::fd::fs_path;
 
 const MODULE_DOC: &str = "A POSIX helper for the subprocess module.";
 
@@ -86,35 +87,6 @@ pub(crate) fn id_value(rt: &mut Rt, id: u32) -> PyResult<Value> {
     } else {
         int::from_i64(rt, i64::from(id))
     }
-}
-
-/// The type name `_PyArg_BadArgument` reports: `None` for `None`, else the type's name.
-pub(crate) fn argument_type(rt: &Rt, value: Value) -> String {
-    if value.is_none() {
-        "None".to_owned()
-    } else {
-        rt.type_name(value).to_string()
-    }
-}
-
-/// A `SystemError` for a broken internal invariant (natives never panic).
-pub(crate) fn internal(rt: &mut Rt, what: &str) -> objects::Raised {
-    rt.raise(
-        Exc::SystemError,
-        format!("internal error in a native module: {what}"),
-    )
-}
-
-/// `PyUnicode_FSConverter`: str (filesystem encoding), bytes or `os.PathLike` to a C string.
-pub(crate) fn fs_path(rt: &mut Rt, value: Value) -> PyResult<CString> {
-    let path = crate::stdlib::posix::fd::path_value(rt, value)?;
-    let data = if let Some(text) = Gc::<string::Str>::downcast(path) {
-        let errors = intern::intern_static(rt, "surrogateescape")?;
-        string::encode(rt, text, Value::MISSING, errors)?
-    } else {
-        bytes::as_vec(path).ok_or_else(|| internal(rt, "fspath result"))?
-    };
-    CString::new(data).map_err(|_| rt.raise(Exc::ValueError, "embedded null byte"))
 }
 
 /// CPython's `_PySequence_BytesToCharpArray`: a sized sequence of `bytes`.

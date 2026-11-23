@@ -97,6 +97,7 @@ impl Set {
 
 const _: () = {
     assert!(core::mem::offset_of!(Set, table) == core::mem::offset_of!(FrozenSet, table));
+    // The bucket layout uses a fixed-width hash and NaN-boxed key even on wasm32.
     assert!(size_of::<Entry>() == 16);
     assert!(core::mem::offset_of!(Entry, hash) == 0);
     assert!(core::mem::offset_of!(Entry, key) == 8);
@@ -173,7 +174,7 @@ pub const PROBE_MULTIPLIER: usize = 5;
 struct Probe {
     slot: usize,
     base: usize,
-    perturb: usize,
+    perturb: u64,
     mask: usize,
     linear: usize,
 }
@@ -185,7 +186,7 @@ impl Probe {
         Self {
             slot,
             base: slot,
-            perturb: hash as usize,
+            perturb: hash as u64,
             mask,
             linear: if slot + PROBE_LINEAR <= mask {
                 PROBE_LINEAR
@@ -207,7 +208,7 @@ impl Probe {
             .base
             .wrapping_mul(PROBE_MULTIPLIER)
             .wrapping_add(1)
-            .wrapping_add(self.perturb)
+            .wrapping_add(self.perturb as usize)
             & self.mask;
         self.base = self.slot;
         self.linear = if self.slot + PROBE_LINEAR <= self.mask {
