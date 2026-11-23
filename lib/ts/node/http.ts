@@ -88,15 +88,74 @@ const kState = Symbol("kState");
 // Validation (lib/_http_common.js, lib/_http_outgoing.js).
 // ---------------------------------------------------------------------------------------
 
-const tokenRegExp = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
-const headerCharRegex = /[^\t\x20-\x7e\x80-\xff]/;
+// Valid RFC 7230 tchar table (ASCII 0..127): ^_`a-zA-Z-0-9!#$%&'*+.|~
+const tokenChars = new Uint8Array(128);
+for (let c = 0; c < 128; c++) {
+	if (
+		(c >= 97 && c <= 122) ||
+		(c >= 65 && c <= 90) ||
+		(c >= 48 && c <= 57) ||
+		c === 33 || c === 35 || c === 36 || c === 37 || c === 38 || c === 39 || c === 42 ||
+		c === 43 || c === 45 || c === 46 || c === 94 || c === 95 || c === 96 || c === 124 || c === 126
+	) {
+		tokenChars[c] = 1;
+	}
+}
 
 function checkIsHttpToken(value: string): boolean {
-	return tokenRegExp.test(value);
+	const len = value.length;
+	if (len === 0) return false;
+	for (let i = 0; i < len; i++) {
+		const c = value.charCodeAt(i);
+		if (c >= 128 || tokenChars[c] === 0) return false;
+	}
+	return true;
 }
 
 function checkInvalidHeaderChar(value: string): boolean {
-	return headerCharRegex.test(value);
+	const len = value.length;
+	for (let i = 0; i < len; i++) {
+		const c = value.charCodeAt(i);
+		if (c > 255 || (c < 32 && c !== 9) || c === 127) return true;
+	}
+	return false;
+}
+
+function hasInvalidPathChar(value: string): boolean {
+	const len = value.length;
+	for (let i = 0; i < len; i++) {
+		const c = value.charCodeAt(i);
+		if (c < 0x21 || c > 0xff) return true;
+	}
+	return false;
+}
+
+function parseContentLength(value: string): number {
+	const len = value.length;
+	let i = 0;
+	while (i < len) {
+		const c = value.charCodeAt(i);
+		if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) i++;
+		else break;
+	}
+	const start = i;
+	let n = 0;
+	while (i < len) {
+		const c = value.charCodeAt(i);
+		if (c >= 48 && c <= 57) {
+			n = n * 10 + (c - 48);
+			i++;
+		} else {
+			break;
+		}
+	}
+	if (i === start) return -1;
+	while (i < len) {
+		const c = value.charCodeAt(i);
+		if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) i++;
+		else return -1;
+	}
+	return n;
 }
 
 export function validateHeaderName(name: unknown, label = "Header name"): void {
@@ -218,12 +277,30 @@ export class HTTPParser {
 	outgoing: Dynamic = null;
 	maxHeaderPairs = 2000;
 	/** A message has begun and not completed yet. */
-	#inMessage = false;
+	_inMessage = false;
 
 	constructor(kind: number, maxSize: number, hooks: ParserHooks) {
 		this.response = kind === HTTPParser.RESPONSE;
 		this.maxHeaderSize = maxSize;
 		this.hooks = hooks;
+	}
+
+	reinitialize(kind: number, maxSize: number, hooks: ParserHooks): void {
+		(this as Dynamic).response = kind === HTTPParser.RESPONSE;
+		this.maxHeaderSize = maxSize;
+		this.hooks = hooks;
+		this.state = HEAD;
+		this.remaining = 0;
+		this.pending = null;
+		this.trailers = [];
+		this.shouldKeepAlive = true;
+		this.upgraded = false;
+		this.upgradeHead = undefined;
+		this.incoming = null;
+		this.socket = null;
+		this.outgoing = null;
+		this.maxHeaderPairs = 2000;
+		this._inMessage = false;
 	}
 
 	/** Parses `chunk`; an Error for malformed input. */
@@ -238,11 +315,11 @@ export class HTTPParser {
 		while (at < length) {
 			switch (this.state) {
 				case HEAD: {
-					if (!this.#inMessage) {
+					if (!this._inMessage) {
 						// Blank lines between messages are not part of one.
 						while (at < length && (data[at] === 13 || data[at] === 10)) at++;
 						if (at === length) break;
-						this.#inMessage = true;
+						this._inMessage = true;
 						if (this.hooks.onMessageBegin) this.hooks.onMessageBegin();
 					}
 					const head = native.parseHead(data, at, length, this.response, this.maxHeaderSize);
@@ -256,7 +333,7 @@ export class HTTPParser {
 						return parseError(code, reason);
 					}
 					at = head[0];
-					const error = this.#headersComplete(head);
+					const error = parserHeadersComplete(this, head);
 					if (error !== undefined) {
 						this.state = DEAD;
 						return error;
@@ -273,7 +350,7 @@ export class HTTPParser {
 					at += take;
 					this.remaining -= take;
 					this.hooks.onBody(piece);
-					if (this.remaining === 0) this.#complete();
+					if (this.remaining === 0) parserComplete(this);
 					break;
 				}
 				case CHUNK_SIZE: {
@@ -285,7 +362,7 @@ export class HTTPParser {
 						}
 					}
 					if (lf === -1) {
-						if (length - at > 4096) return this.#fail("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
+						if (length - at > 4096) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
 						this.pending = data.subarray(at);
 						return undefined;
 					}
@@ -301,21 +378,21 @@ export class HTTPParser {
 						else break;
 						size = size * 16 + v;
 						digits++;
-						if (size > Number.MAX_SAFE_INTEGER) return this.#fail("HPE_INVALID_CHUNK_SIZE", "Chunk size overflow");
+						if (size > Number.MAX_SAFE_INTEGER) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Chunk size overflow");
 					}
-					if (digits === 0) return this.#fail("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
+					if (digits === 0) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
 					// The rest of the line: optional whitespace and `;extensions`, then CR.
 					let end = lf;
 					if (end > i && data[end - 1] === 13) end--;
 					while (i < end && (data[i] === 32 || data[i] === 9)) i++;
-					if (i < end && data[i] !== 59) return this.#fail("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
+					if (i < end && data[i] !== 59) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
 					for (let j = i; j < end; j++) {
-						if (data[j] === 13) return this.#fail("HPE_STRICT", "Expected LF after chunk size");
+						if (data[j] === 13) return parserFail(this, "HPE_STRICT", "Expected LF after chunk size");
 					}
 					at = lf + 1;
 					if (size === 0) {
 						this.state = TRAILERS;
-						this.trailers = [];
+						if (this.trailers.length) this.trailers = [];
 					} else {
 						this.state = CHUNK_DATA;
 						this.remaining = size;
@@ -337,12 +414,12 @@ export class HTTPParser {
 							this.pending = data.subarray(at);
 							return undefined;
 						}
-						if (data[at + 1] !== 10) return this.#fail("HPE_STRICT", "Expected LF after chunk data");
+						if (data[at + 1] !== 10) return parserFail(this, "HPE_STRICT", "Expected LF after chunk data");
 						at += 2;
 					} else if (data[at] === 10) {
 						at += 1;
 					} else {
-						return this.#fail("HPE_STRICT", "Expected LF after chunk data");
+						return parserFail(this, "HPE_STRICT", "Expected LF after chunk data");
 					}
 					this.state = CHUNK_SIZE;
 					break;
@@ -356,7 +433,7 @@ export class HTTPParser {
 						}
 					}
 					if (lf === -1) {
-						if (length - at > this.maxHeaderSize) return this.#fail("HPE_HEADER_OVERFLOW", "Header overflow");
+						if (length - at > this.maxHeaderSize) return parserFail(this, "HPE_HEADER_OVERFLOW", "Header overflow");
 						this.pending = data.subarray(at);
 						return undefined;
 					}
@@ -364,12 +441,12 @@ export class HTTPParser {
 					if (end > at && data[end - 1] === 13) end--;
 					if (end === at) {
 						at = lf + 1;
-						this.#complete();
+						parserComplete(this);
 						break;
 					}
 					const line = data.toString("latin1", at, end);
 					const colon = line.indexOf(":");
-					if (colon <= 0 || !checkIsHttpToken(line.slice(0, colon))) return this.#fail("HPE_INVALID_HEADER_TOKEN", "Invalid header field char");
+					if (colon <= 0 || !checkIsHttpToken(line.slice(0, colon))) return parserFail(this, "HPE_INVALID_HEADER_TOKEN", "Invalid header field char");
 					this.trailers.push(line.slice(0, colon), line.slice(colon + 1).trim());
 					at = lf + 1;
 					break;
@@ -391,7 +468,7 @@ export class HTTPParser {
 	finish(): Dynamic {
 		const state = this.state;
 		if (state === BODY_EOF) {
-			this.#complete();
+			parserComplete(this);
 			this.state = DEAD;
 			return undefined;
 		}
@@ -411,131 +488,143 @@ export class HTTPParser {
 		this.state = DEAD;
 		this.pending = null;
 	}
+}
 
-	#fail(code: string, reason: string): Dynamic {
-		this.state = DEAD;
-		return parseError(code, reason);
-	}
+const emptyTrailers: string[] = [];
 
-	#complete(): void {
-		this.state = this.shouldKeepAlive || !this.response ? HEAD : DEAD;
-		this.#inMessage = false;
-		const trailers = this.trailers;
-		this.trailers = [];
-		this.hooks.onMessageComplete(trailers);
-	}
+function parserFail(parser: HTTPParser, code: string, reason: string): Dynamic {
+	parser.state = DEAD;
+	return parseError(code, reason);
+}
 
-	#headersComplete(parsed: Dynamic[]): Dynamic {
-		const versionMajor = parsed[1];
-		const versionMinor = parsed[2];
-		const response = this.response;
-		const raw = parsed.slice(5);
-		let chunked = false;
-		let hasTE = false;
-		let contentLength = -1;
-		let close = false;
-		let keepAlive = false;
-		let connectionUpgrade = false;
-		let upgradeHeader = false;
-		let hasHost = false;
-		let expect = false;
-		for (let i = 0; i < raw.length; i += 2) {
-			const name: string = raw[i];
-			const length = name.length;
-			if (length !== 4 && length !== 6 && length !== 7 && length !== 10 && length !== 14 && length !== 17) continue;
-			const lower = name.toLowerCase();
-			const value: string = raw[i + 1];
-			switch (lower) {
-				case "host":
-					hasHost = true;
-					break;
-				case "expect":
-					expect = true;
-					break;
-				case "upgrade":
-					upgradeHeader = true;
-					break;
-				case "connection": {
+function parserComplete(parser: HTTPParser): void {
+	parser.state = parser.shouldKeepAlive || !parser.response ? HEAD : DEAD;
+	parser._inMessage = false;
+	const trailers = parser.trailers.length ? parser.trailers : emptyTrailers;
+	if (parser.trailers.length) parser.trailers = [];
+	parser.hooks.onMessageComplete(trailers);
+}
+
+function parserHeadersComplete(parser: HTTPParser, parsed: Dynamic[]): Dynamic {
+	const versionMajor = parsed[1];
+	const versionMinor = parsed[2];
+	const response = parser.response;
+	const raw = parsed.slice(5);
+	let chunked = false;
+	let hasTE = false;
+	let contentLength = -1;
+	let close = false;
+	let keepAlive = false;
+	let connectionUpgrade = false;
+	let upgradeHeader = false;
+	let hasHost = false;
+	let expect = false;
+	for (let i = 0; i < raw.length; i += 2) {
+		const name: string = raw[i];
+		const length = name.length;
+		if (length !== 4 && length !== 6 && length !== 7 && length !== 10 && length !== 14 && length !== 17) continue;
+		const lower = name.toLowerCase();
+		const value: string = raw[i + 1];
+		switch (lower) {
+			case "host":
+				hasHost = true;
+				break;
+			case "expect":
+				expect = true;
+				break;
+			case "upgrade":
+				upgradeHeader = true;
+				break;
+			case "connection": {
+				if (value === "keep-alive" || value === "Keep-Alive") {
+					keepAlive = true;
+				} else if (value === "close" || value === "Close") {
+					close = true;
+				} else {
 					for (const token of value.split(",")) {
 						const t = token.trim().toLowerCase();
 						if (t === "close") close = true;
 						else if (t === "keep-alive") keepAlive = true;
 						else if (t === "upgrade") connectionUpgrade = true;
 					}
-					break;
 				}
-				case "content-length": {
-					if (!/^\s*\d+\s*$/.test(value)) return parseError("HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
-					const n = Number(value);
-					if (contentLength !== -1 && contentLength !== n) return parseError("HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length");
-					contentLength = n;
-					break;
-				}
-				case "transfer-encoding": {
-					hasTE = true;
+				break;
+			}
+			case "content-length": {
+				const n = parseContentLength(value);
+				if (n < 0) return parseError("HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
+				if (contentLength !== -1 && contentLength !== n) return parseError("HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length");
+				contentLength = n;
+				break;
+			}
+			case "transfer-encoding": {
+				hasTE = true;
+				if (value === "chunked") {
+					chunked = true;
+				} else {
 					const tokens = value.split(",");
 					chunked = tokens[tokens.length - 1].trim().toLowerCase() === "chunked";
-					break;
 				}
+				break;
 			}
 		}
-		if (hasTE && contentLength !== -1 && !response) {
-			return parseError("HPE_UNEXPECTED_CONTENT_LENGTH", "Transfer-Encoding can't be present with Content-Length");
-		}
-		if (hasTE && !chunked && !response) return parseError("HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`");
-		let method: string | null = null;
-		if (!response) {
-			method = parsed[3];
-			if (knownMethods[method as string] !== true) return parseError("HPE_INVALID_METHOD", "Invalid method encountered");
-		}
-		const status: number = response ? parsed[3] : 0;
-		const bodiless = response && (status === 204 || status === 304 || (status >= 100 && status < 200));
-		// A response with a body but no framing is read until close (llhttp's `message_needs_eof`;
-		// like llhttp, decided before the hook can skip the body of a HEAD response).
-		const eofBody = response && !bodiless && !chunked && contentLength === -1;
-		const shouldKeepAlive = !eofBody && (versionMajor > 1 || (versionMajor === 1 && versionMinor >= 1) ? !close : keepAlive && !close);
-		this.shouldKeepAlive = shouldKeepAlive;
-		const action = this.hooks.onHeadersComplete({
-			versionMajor,
-			versionMinor,
-			method,
-			url: response ? "" : parsed[4],
-			statusCode: status,
-			statusMessage: response ? parsed[4] : "",
-			rawHeaders: raw,
-			headersCount: Math.min(raw.length, this.maxHeaderPairs),
-			upgrade: (upgradeHeader && connectionUpgrade) || method === "CONNECT",
-			shouldKeepAlive,
-			hasHost,
-			expect,
-		});
-		if (action === UPGRADE) {
-			this.state = DEAD;
-			this.upgraded = true;
-			return undefined;
-		}
-		if (action === SKIP_BODY || bodiless) {
-			if (response && status >= 100 && status < 200 && status !== 101) {
-				// An interim response: the final one follows on the same connection.
-				this.state = HEAD;
-				this.#inMessage = false;
-				return undefined;
-			}
-			this.#complete();
-			return undefined;
-		}
-		if (chunked) {
-			this.state = CHUNK_SIZE;
-		} else if (contentLength > 0) {
-			this.state = BODY_LENGTH;
-			this.remaining = contentLength;
-		} else if (contentLength === 0 || !response) {
-			this.#complete();
-		} else {
-			this.state = BODY_EOF;
-		}
+	}
+	if (hasTE && contentLength !== -1 && !response) {
+		return parseError("HPE_UNEXPECTED_CONTENT_LENGTH", "Transfer-Encoding can't be present with Content-Length");
+	}
+	if (hasTE && !chunked && !response) return parseError("HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`");
+	let method: string | null = null;
+	if (!response) {
+		method = parsed[3];
+		if (knownMethods[method as string] !== true) return parseError("HPE_INVALID_METHOD", "Invalid method encountered");
+	}
+	const status: number = response ? parsed[3] : 0;
+	const bodiless = response && (status === 204 || status === 304 || (status >= 100 && status < 200));
+	// A response with a body but no framing is read until close (llhttp's `message_needs_eof`;
+	// like llhttp, decided before the hook can skip the body of a HEAD response).
+	const eofBody = response && !bodiless && !chunked && contentLength === -1;
+	const shouldKeepAlive = !eofBody && (versionMajor > 1 || (versionMajor === 1 && versionMinor >= 1) ? !close : keepAlive && !close);
+	parser.shouldKeepAlive = shouldKeepAlive;
+	const action = parser.hooks.onHeadersComplete({
+		versionMajor,
+		versionMinor,
+		method,
+		url: response ? "" : parsed[4],
+		statusCode: status,
+		statusMessage: response ? parsed[4] : "",
+		rawHeaders: raw,
+		headersCount: Math.min(raw.length, parser.maxHeaderPairs),
+		upgrade: (upgradeHeader && connectionUpgrade) || method === "CONNECT",
+		shouldKeepAlive,
+		hasHost,
+		expect,
+	});
+	if (action === UPGRADE) {
+		parser.state = DEAD;
+		parser.upgraded = true;
 		return undefined;
 	}
+	if (action === SKIP_BODY || bodiless) {
+		if (response && status >= 100 && status < 200 && status !== 101) {
+			// An interim response: the final one follows on the same connection.
+			parser.state = HEAD;
+			parser._inMessage = false;
+			return undefined;
+		}
+		parserComplete(parser);
+		return undefined;
+	}
+	if (chunked) {
+		parser.state = CHUNK_SIZE;
+	} else if (contentLength > 0) {
+		parser.state = BODY_LENGTH;
+		parser.remaining = contentLength;
+	} else if (contentLength === 0 || !response) {
+		parserComplete(parser);
+	} else {
+		parser.state = BODY_EOF;
+	}
+	return undefined;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1019,8 +1108,15 @@ export class OutgoingMessage extends Stream {
 	}
 
 	_storeHeader(firstLine: string, headers: Dynamic): void {
-		const state: HeaderState = { connection: false, contLen: false, te: false, date: false, expect: false, trailer: false, header: firstLine };
+		let header = firstLine;
+		let hasConnection = false;
+		let hasContLen = false;
+		let hasTE = false;
+		let hasDate = false;
+		let hasExpect = false;
+		let hasTrailer = false;
 		if (headers) {
+			const state: HeaderState = { connection: false, contLen: false, te: false, date: false, expect: false, trailer: false, header: firstLine };
 			if (headers === this[kOutHeaders]) {
 				for (const key in headers) {
 					const entry = headers[key];
@@ -1038,9 +1134,15 @@ export class OutgoingMessage extends Stream {
 					if (Object.hasOwn(headers, key)) processHeader(this, state, key, headers[key], true);
 				}
 			}
+			header = state.header;
+			hasConnection = state.connection;
+			hasContLen = state.contLen;
+			hasTE = state.te;
+			hasDate = state.date;
+			hasExpect = state.expect;
+			hasTrailer = state.trailer;
 		}
-		let { header } = state;
-		if (this.sendDate && !state.date) header += `Date: ${utcDate()}\r\n`;
+		if (this.sendDate && !hasDate) header += `Date: ${utcDate()}\r\n`;
 		const statusCode = (this as Dynamic).statusCode;
 		if (this.chunkedEncoding && (statusCode === 204 || statusCode === 304)) {
 			this.chunkedEncoding = false;
@@ -1048,8 +1150,8 @@ export class OutgoingMessage extends Stream {
 		}
 		if (this._removedConnection) {
 			this._last = !this.shouldKeepAlive;
-		} else if (!state.connection) {
-			const shouldSendKeepAlive = this.shouldKeepAlive && (state.contLen || this.useChunkedEncodingByDefault || this.agent);
+		} else if (!hasConnection) {
+			const shouldSendKeepAlive = this.shouldKeepAlive && (hasContLen || this.useChunkedEncodingByDefault || this.agent);
 			if (shouldSendKeepAlive && this.maxRequestsOnConnectionReached) {
 				header += "Connection: close\r\n";
 			} else if (shouldSendKeepAlive) {
@@ -1065,12 +1167,12 @@ export class OutgoingMessage extends Stream {
 				header += "Connection: close\r\n";
 			}
 		}
-		if (!state.contLen && !state.te) {
+		if (!hasContLen && !hasTE) {
 			if (!this._hasBody) {
 				this.chunkedEncoding = false;
 			} else if (!this.useChunkedEncodingByDefault) {
 				this._last = true;
-			} else if (!state.trailer && !this._removedContLen && typeof this._contentLength === "number") {
+			} else if (!hasTrailer && !this._removedContLen && typeof this._contentLength === "number") {
 				header += `Content-Length: ${this._contentLength}\r\n`;
 			} else if (!this._removedTE) {
 				header += "Transfer-Encoding: chunked\r\n";
@@ -1079,10 +1181,10 @@ export class OutgoingMessage extends Stream {
 				this._last = true;
 			}
 		}
-		if (this.chunkedEncoding !== true && state.trailer) throw codedError("ERR_HTTP_TRAILER_INVALID", "Trailers are invalid with this transfer encoding");
+		if (this.chunkedEncoding !== true && hasTrailer) throw codedError("ERR_HTTP_TRAILER_INVALID", "Trailers are invalid with this transfer encoding");
 		this._header = `${header}\r\n`;
 		this._headerSent = false;
-		if (state.expect) this._send("", "latin1", null);
+		if (hasExpect) this._send("", "latin1", null);
 	}
 
 	setHeader(name: string, value: Dynamic): this {
@@ -1589,6 +1691,120 @@ function abortIncoming(incoming: IncomingMessage[]): void {
 	}
 }
 
+const idleServerParsers: HTTPParser[] = [];
+
+function createServerParser(maxSize: number): HTTPParser {
+	let parser: HTTPParser;
+	const hooks: ParserHooks = {
+		onMessageBegin: () => {
+			const state: ConnectionState = parser.socket[kState];
+			state.requestStart = now();
+			state.headersDone = false;
+		},
+		onHeadersComplete: head => {
+			const sock = parser.socket;
+			return onServerHeaders(sock.server, sock, sock[kState], head);
+		},
+		onBody: chunk => {
+			const sock = parser.socket;
+			const req = sock[kState].current;
+			if (req === null || req._dumped) return;
+			if (!req.push(chunk)) readStop(sock);
+		},
+		onMessageComplete: trailers => {
+			const state: ConnectionState = parser.socket[kState];
+			const req = state.current;
+			state.current = null;
+			state.requestStart = -1;
+			if (req === null) return;
+			req.complete = true;
+			if (trailers.length) req.rawTrailers = trailers;
+			req.push(null);
+		},
+		onUpgrade: rest => {
+			const sock = parser.socket;
+			onServerUpgrade(sock.server, sock, sock[kState], rest);
+		},
+	};
+	parser = new HTTPParser(HTTPParser.REQUEST, maxSize, hooks);
+	return parser;
+}
+
+function allocServerParser(maxSize: number): HTTPParser {
+	const reused = idleServerParsers.pop();
+	if (reused !== undefined) {
+		reused.reinitialize(HTTPParser.REQUEST, maxSize, reused.hooks);
+		return reused;
+	}
+	return createServerParser(maxSize);
+}
+
+function releaseServerParser(state: ConnectionState): void {
+	const parser = state.parser;
+	if (parser !== null) {
+		state.parser = null;
+		const recycle = parser.socket !== null && idleServerParsers.length < maxIdleHTTPParsers;
+		parser.close();
+		parser.incoming = null;
+		parser.socket = null;
+		parser.outgoing = null;
+		if (recycle) idleServerParsers.push(parser);
+	}
+}
+
+function serverSocketOnData(this: Dynamic, d: Buffer): void {
+	const p: HTTPParser | null = this[kState].parser;
+	if (p === null) return;
+	const ret = p.execute(d);
+	if (ret instanceof Error) {
+		ret.bytesParsed = d.length;
+		ret.rawPacket = d;
+		socketOnError.call(this, ret);
+	}
+}
+
+function serverSocketOnEnd(this: Dynamic): void {
+	const state: ConnectionState = this[kState];
+	const server: Server = this.server;
+	const p = state.parser;
+	if (p !== null) {
+		const ret = p.finish();
+		if (ret instanceof Error) {
+			socketOnError.call(this, ret);
+			return;
+		}
+	}
+	if (!server.httpAllowHalfOpen) {
+		abortIncoming(state.incoming);
+		if (this.writable) this.end();
+	} else if (state.outgoing.length) {
+		state.outgoing[state.outgoing.length - 1]._last = true;
+	} else if (this._httpMessage) {
+		this._httpMessage._last = true;
+	} else if (this.writable) {
+		this.end();
+	}
+}
+
+function serverSocketOnClose(this: Dynamic): void {
+	const state: ConnectionState = this[kState];
+	this.server[kConnections].delete(state);
+	releaseServerParser(state);
+	abortIncoming(state.incoming);
+}
+
+function serverSocketOnDrain(this: Dynamic): void {
+	const msg = this._httpMessage;
+	if (msg && !msg.finished && msg[kNeedDrain]) {
+		msg[kNeedDrain] = false;
+		msg.emit("drain");
+	}
+}
+
+function serverSocketOnResume(this: Dynamic): void {
+	this._paused = false;
+}
+
 function connectionListener(this: Server, socket: Dynamic): void {
 	const server = this;
 	socket.server = server;
@@ -1606,81 +1822,18 @@ function connectionListener(this: Server, socket: Dynamic): void {
 		current: null,
 	};
 	socket[kState] = state;
-	const parser = new HTTPParser(HTTPParser.REQUEST, server.maxHeaderSize || maxHeaderSize, {
-		onMessageBegin: () => {
-			state.requestStart = now();
-			state.headersDone = false;
-		},
-		onHeadersComplete: head => onServerHeaders(server, socket, state, head),
-		onBody: chunk => {
-			const req = state.current;
-			if (req === null || req._dumped) return;
-			if (!req.push(chunk)) readStop(socket);
-		},
-		onMessageComplete: trailers => {
-			const req = state.current;
-			state.current = null;
-			state.requestStart = -1;
-			if (req === null) return;
-			req.complete = true;
-			if (trailers.length) req.rawTrailers = trailers;
-			req.push(null);
-		},
-		onUpgrade: rest => onServerUpgrade(server, socket, state, rest),
-	});
+	const parser = allocServerParser(server.maxHeaderSize || maxHeaderSize);
+	parser.socket = socket;
 	if (typeof server.maxHeadersCount === "number" && server.maxHeadersCount > 0) parser.maxHeaderPairs = server.maxHeadersCount << 1;
 	state.parser = parser;
 	socket.parser = parser;
 	server[kConnections].add(state);
-	socket.on("data", function onData(this: Dynamic, d: Buffer): void {
-		const p = state.parser;
-		if (p === null) return;
-		const ret = p.execute(d);
-		if (ret instanceof Error) {
-			ret.bytesParsed = d.length;
-			ret.rawPacket = d;
-			socketOnError.call(socket, ret);
-		}
-	});
-	socket.on("end", function onEnd(): void {
-		const p = state.parser;
-		if (p !== null) {
-			const ret = p.finish();
-			if (ret instanceof Error) {
-				socketOnError.call(socket, ret);
-				return;
-			}
-		}
-		if (!server.httpAllowHalfOpen) {
-			abortIncoming(state.incoming);
-			if (socket.writable) socket.end();
-		} else if (state.outgoing.length) {
-			state.outgoing[state.outgoing.length - 1]._last = true;
-		} else if (socket._httpMessage) {
-			socket._httpMessage._last = true;
-		} else if (socket.writable) {
-			socket.end();
-		}
-	});
-	socket.on("close", function onClose(): void {
-		server[kConnections].delete(state);
-		if (state.parser !== null) {
-			state.parser.close();
-			state.parser = null;
-		}
-		abortIncoming(state.incoming);
-	});
-	socket.on("drain", function onDrain(): void {
-		const msg = socket._httpMessage;
-		if (msg && !msg.finished && msg[kNeedDrain]) {
-			msg[kNeedDrain] = false;
-			msg.emit("drain");
-		}
-	});
+	socket.on("data", serverSocketOnData);
+	socket.on("end", serverSocketOnEnd);
+	socket.on("close", serverSocketOnClose);
+	socket.on("drain", serverSocketOnDrain);
 	socket.on("error", socketOnError);
-	socket.on("resume", () => {
-		socket._paused = false;
-	});
+	socket.on("resume", serverSocketOnResume);
 }
 
 function onServerHeaders(server: Server, socket: Dynamic, state: ConnectionState, head: Head): number {
@@ -1719,7 +1872,7 @@ function onServerHeaders(server: Server, socket: Dynamic, state: ConnectionState
 	}
 	if (socket._httpMessage) state.outgoing.push(res);
 	else res.assignSocket(socket);
-	res.on("finish", () => resOnFinish(req, res, socket, state, server));
+	res.on("finish", serverResOnFinish);
 	if (server.maxRequestsPerSocket > 0 && state.requestsCount > server.maxRequestsPerSocket) {
 		res.writeHead(503);
 		res.end();
@@ -1760,10 +1913,7 @@ function onServerUpgrade(server: Server, socket: Dynamic, state: ConnectionState
 	socket.removeAllListeners("end");
 	socket.removeAllListeners("timeout");
 	socket.removeListener("error", socketOnError);
-	if (state.parser !== null) {
-		state.parser.close();
-		state.parser = null;
-	}
+	releaseServerParser(state);
 	socket.parser = null;
 	server[kConnections].delete(state);
 	socket.readableFlowing = null;
@@ -1771,13 +1921,18 @@ function onServerUpgrade(server: Server, socket: Dynamic, state: ConnectionState
 	server.emit(eventName, req, socket, Buffer.from(rest));
 }
 
-function resOnFinish(req: IncomingMessage, res: ServerResponse, socket: Dynamic, state: ConnectionState, server: Server): void {
+function serverResOnFinish(this: ServerResponse): void {
+	const socket = this.socket;
+	if (!socket) return;
+	const state: ConnectionState = socket[kState];
+	const server: Server = socket.server;
+	const req = this.req;
 	const index = state.incoming.indexOf(req);
 	if (index !== -1) state.incoming.splice(index, 1);
 	if (!req._consuming && !req._readableState.resumeScheduled) req._dump();
-	res.detachSocket(socket);
-	nextTick(emitCloseNT, res);
-	if (res._last) {
+	this.detachSocket(socket);
+	nextTick(emitCloseNT, this);
+	if (this._last) {
 		if (typeof socket.destroySoon === "function") socket.destroySoon();
 		else socket.end();
 	} else if (state.outgoing.length === 0) {
@@ -1866,39 +2021,7 @@ export class Agent extends EventEmitter {
 		this.scheduling = this.options.scheduling || "lifo";
 		this.maxTotalSockets = this.options.maxTotalSockets ?? Number.POSITIVE_INFINITY;
 		if (this.scheduling !== "fifo" && this.scheduling !== "lifo") throw invalidArgValue("scheduling", this.scheduling, "must be one of: 'fifo', 'lifo'");
-		this.on("free", (socket: Dynamic, opts: Dynamic) => this.#onFree(socket, opts));
-	}
-
-	#onFree(socket: Dynamic, options: Dynamic): void {
-		const name = this.getName(options);
-		if (!socket.writable) {
-			socket.destroy();
-			return;
-		}
-		const requests = this.requests[name];
-		if (requests?.length) {
-			const req = requests.shift();
-			setRequestSocket(this, req, socket);
-			if (requests.length === 0) delete this.requests[name];
-			return;
-		}
-		const req = socket._httpMessage;
-		if (!req || !req.shouldKeepAlive || !this.keepAlive) {
-			socket.destroy();
-			return;
-		}
-		const freeSockets = this.freeSockets[name] || [];
-		const freeLen = freeSockets.length;
-		let count = freeLen;
-		if (this.sockets[name]) count += this.sockets[name].length;
-		if (this.totalSocketCount > this.maxTotalSockets || count > this.maxSockets || freeLen >= this.maxFreeSockets || !this.keepSocketAlive(socket)) {
-			socket.destroy();
-			return;
-		}
-		this.freeSockets[name] = freeSockets;
-		socket._httpMessage = null;
-		this.removeSocket(socket, options);
-		freeSockets.push(socket);
+		this.on("free", agentOnFree);
 	}
 
 	createConnection(...args: Dynamic[]): Dynamic {
@@ -2041,13 +2164,43 @@ export class Agent extends EventEmitter {
 	}
 }
 
+function agentOnFree(this: Agent, socket: Dynamic, options: Dynamic): void {
+	const name = this.getName(options);
+	if (!socket.writable) {
+		socket.destroy();
+		return;
+	}
+	const requests = this.requests[name];
+	if (requests?.length) {
+		const req = requests.shift();
+		setRequestSocket(this, req, socket);
+		if (requests.length === 0) delete this.requests[name];
+		return;
+	}
+	const req = socket._httpMessage;
+	if (!req || !req.shouldKeepAlive || !this.keepAlive) {
+		socket.destroy();
+		return;
+	}
+	const freeSockets = this.freeSockets[name] || [];
+	const freeLen = freeSockets.length;
+	let count = freeLen;
+	if (this.sockets[name]) count += this.sockets[name].length;
+	if (this.totalSocketCount > this.maxTotalSockets || count > this.maxSockets || freeLen >= this.maxFreeSockets || !this.keepSocketAlive(socket)) {
+		socket.destroy();
+		return;
+	}
+	this.freeSockets[name] = freeSockets;
+	socket._httpMessage = null;
+	this.removeSocket(socket, options);
+	freeSockets.push(socket);
+}
+
 export let globalAgent = new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 });
 
 // ---------------------------------------------------------------------------------------
 // ClientRequest (lib/_http_client.js).
 // ---------------------------------------------------------------------------------------
-
-const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 
 function validateHost(host: unknown, name: string): string | undefined {
 	if (host !== null && host !== undefined && typeof host !== "string") throw invalidArgType(`options.${name}`, ["string", "undefined", "null"], host);
@@ -2109,7 +2262,7 @@ export class ClientRequest extends OutgoingMessage {
 		if (this.agent?.protocol) expectedProtocol = this.agent.protocol;
 		if (options.path) {
 			const path = String(options.path);
-			if (INVALID_PATH_REGEX.test(path)) throw codedError("ERR_UNESCAPED_CHARACTERS", "Request path contains unescaped characters", TypeError);
+			if (hasInvalidPathChar(path)) throw codedError("ERR_UNESCAPED_CHARACTERS", "Request path contains unescaped characters", TypeError);
 		}
 		if (protocol !== expectedProtocol) throw codedError("ERR_INVALID_PROTOCOL", `Protocol "${protocol}" not supported. Expected "${expectedProtocol}"`, TypeError);
 		const defaultPort = options.defaultPort || this.agent?.defaultPort;
@@ -2287,14 +2440,17 @@ function onSocketNT(req: ClientRequest, socket: Dynamic, err: Dynamic): void {
 	req._flush();
 }
 
-function tickOnSocket(req: ClientRequest, socket: Dynamic): void {
-	req.socket = socket;
-	const parser = new HTTPParser(HTTPParser.RESPONSE, req.maxHeaderSize || maxHeaderSize, {
-		onHeadersComplete: head => parserOnIncomingClient(parser, socket, head),
+let maxIdleHTTPParsers = 1000;
+const idleClientParsers: HTTPParser[] = [];
+
+function createClientParser(maxSize: number): HTTPParser {
+	let parser: HTTPParser;
+	const hooks: ParserHooks = {
+		onHeadersComplete: head => parserOnIncomingClient(parser, parser.socket, head),
 		onBody: chunk => {
 			const res = parser.incoming;
 			if (res === null || res._dumped) return;
-			if (!res.push(chunk)) readStop(socket);
+			if (!res.push(chunk)) readStop(parser.socket);
 		},
 		onMessageComplete: trailers => {
 			const res: IncomingMessage | null = parser.incoming;
@@ -2306,7 +2462,23 @@ function tickOnSocket(req: ClientRequest, socket: Dynamic): void {
 		onUpgrade: rest => {
 			parser.upgradeHead = rest;
 		},
-	});
+	};
+	parser = new HTTPParser(HTTPParser.RESPONSE, maxSize, hooks);
+	return parser;
+}
+
+function allocClientParser(maxSize: number): HTTPParser {
+	const reused = idleClientParsers.pop();
+	if (reused !== undefined) {
+		reused.reinitialize(HTTPParser.RESPONSE, maxSize, reused.hooks);
+		return reused;
+	}
+	return createClientParser(maxSize);
+}
+
+function tickOnSocket(req: ClientRequest, socket: Dynamic): void {
+	req.socket = socket;
+	const parser = allocClientParser(req.maxHeaderSize || maxHeaderSize);
 	parser.socket = socket;
 	parser.outgoing = req;
 	req.parser = parser;
@@ -2323,14 +2495,16 @@ function tickOnSocket(req: ClientRequest, socket: Dynamic): void {
 	req.emit("socket", socket);
 }
 
+function clientSocketTimeout(this: Dynamic): void {
+	const req: ClientRequest | null | undefined = this._httpMessage;
+	if (req) req.emit("timeout");
+}
+
 function listenSocketTimeout(req: ClientRequest): void {
 	if (req.timeoutCb) return;
-	req.timeoutCb = () => req.emit("timeout");
-	if (req.socket) req.socket.once("timeout", req.timeoutCb);
+	req.timeoutCb = clientSocketTimeout;
+	if (req.socket) req.socket.once("timeout", clientSocketTimeout);
 	if (req.timeout !== undefined) req.socket.setTimeout(req.timeout);
-	req.once("response", (res: IncomingMessage) => {
-		res.once("end", () => req.socket?.removeListener("timeout", req.timeoutCb));
-	});
 }
 
 function ondrain(this: Dynamic): void {
@@ -2341,13 +2515,16 @@ function ondrain(this: Dynamic): void {
 	}
 }
 
-function freeParser(parser: HTTPParser | null, _req: ClientRequest | null, socket: Dynamic): void {
+function freeParser(parser: HTTPParser | null, req: ClientRequest | null, socket: Dynamic): void {
 	if (parser) {
+		const recycle = parser.response && parser.socket !== null && idleClientParsers.length < maxIdleHTTPParsers;
 		parser.close();
 		parser.incoming = null;
 		parser.socket = null;
 		parser.outgoing = null;
+		if (recycle) idleClientParsers.push(parser);
 	}
+	if (req && req.parser === parser) req.parser = null;
 	if (socket) socket.parser = null;
 }
 
@@ -2565,6 +2742,9 @@ export function get(url: Dynamic, options?: Dynamic, cb?: Dynamic): ClientReques
 
 export function setMaxIdleHTTPParsers(max: number): void {
 	if (typeof max !== "number" || !Number.isInteger(max) || max < 1) throw invalidArgValue("max", max);
+	maxIdleHTTPParsers = max;
+	if (idleClientParsers.length > max) idleClientParsers.length = max;
+	if (idleServerParsers.length > max) idleServerParsers.length = max;
 }
 
 export function _connectionListener(this: Server, socket: Dynamic): void {
