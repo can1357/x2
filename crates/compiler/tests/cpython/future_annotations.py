@@ -20,3 +20,9 @@ def class_annotations():
         def m(self) -> C:
             return self
     return C
+
+
+def unprintable_annotations():
+    def f(a: "é\u200b\u0378", b: "tab\there\x7f\x85", c: "'quote\"" = 1) -> "\U0001f600\ue000\U000e0001\u00a0":
+        pass
+    return f

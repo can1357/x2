@@ -65,24 +65,6 @@ impl Codegen<'_> {
     }
 }
 
-/// Whether Python's `str.isprintable` holds for `cp`, approximated without the Unicode
-/// database: control, format, surrogate, private-use and separator characters are not.
-fn is_printable(cp: u32) -> bool {
-    if cp == 0x20 {
-        return true;
-    }
-    let Some(ch) = char::from_u32(cp) else {
-        return false;
-    };
-    !(ch.is_control()
-        || ch.is_whitespace()
-        || matches!(cp,
-            0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x200b..=0x200f | 0x202a..=0x202e
-            | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0xe000..=0xf8ff | 0xe0001
-            | 0xe0020..=0xe007f | 0xf0000..)
-        || cp & 0xfffe == 0xfffe)
-}
-
 /// Python's `float.__repr__` (`'r'` format, shortest round-trip digits); `add_dot_0` adds
 /// `.0` to integral values written without an exponent, as `repr(float)` does and
 /// `repr(complex)` does not.
@@ -159,7 +141,7 @@ impl Writer<'_> {
                 0x0d => self.s("\\r"),
                 0..0x20 | 0x7f => self.s(&format!("\\x{cp:02x}")),
                 0x20..0x7f => self.out.push(cp),
-                _ if is_printable(cp) => self.out.push(cp),
+                _ if unicode::isprintable(cp) => self.out.push(cp),
                 0x80..=0xff => self.s(&format!("\\x{cp:02x}")),
                 0x100..=0xffff => self.s(&format!("\\u{cp:04x}")),
                 _ => self.s(&format!("\\U{cp:08x}")),
