@@ -1,0 +1,25 @@
+http://127.0.0.1/request#hash POST no-cors manual reload include application/x-www-form-urlencoded;charset=UTF-8
+a a true stopped
+a=b a=b a=b true
+used clone TypeError ERR_BODY_ALREADY_USED Body is disturbed or locked
+used body TypeError ERR_BODY_ALREADY_USED Body already used
+relative TypeError ERR_INVALID_URL Failed to construct 'Request': Invalid URL "/bad"
+bad headers TypeError  Invalid header name: 'not a token'
+bad signal TypeError  Failed to construct 'Request': signal is not of type AbortSignal.
+bad redirect TypeError ERR_INVALID_ARG_TYPE redirect must be one of 'follow', 'manual' or 'error'
+GET dispatch TypeError ERR_INVALID_ARG_VALUE fetch() request with GET/HEAD method cannot have body.
+GET x
+HEAD dispatch TypeError ERR_INVALID_ARG_VALUE fetch() request with GET/HEAD method cannot have body.
+HEAD x
+GET PATCH
+after release memory true
+after release text memory TypeError ERR_BODY_ALREADY_USED Body already used
+after release stream false
+after release text stream "ab"
+teed memory true false tee
+tee ab ab ab
+locked init TypeError  Body object should not be disturbed or locked
+locked clone TypeError ERR_BODY_ALREADY_USED Body is disturbed or locked
+locked copy TypeError ERR_INVALID_STATE Invalid state: ReadableStream is locked
+disturbed true true
+disturbed init TypeError  Body object should not be disturbed or locked

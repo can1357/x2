@@ -1,4 +1,5 @@
 // Fetch over the same HTTP parser, socket reactor and verified TLS client as node:http(s).
+import { codedError } from "internal:errors";
 import { extractBody } from "internal:fetch/body";
 import { requestBodyKind, requestBodyLength, requestBodyReplay, requestForFetch } from "internal:fetch/request";
 import { Response, responseInternal } from "internal:fetch/response";
@@ -17,7 +18,6 @@ function httpURL(input: string, base?: URL): URL {
 	const url = new URL(input, base);
 	if (url.protocol !== "http:" && url.protocol !== "https:") throw new TypeError(`Unsupported fetch protocol: ${url.protocol}`);
 	if (url.username || url.password) throw new TypeError("Request URLs must not contain credentials");
-	url.hash = "";
 	return url;
 }
 
@@ -102,7 +102,6 @@ function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, re
 		record.statusText = incoming.statusMessage ?? "";
 		record.url = url.href;
 		record.redirected = redirected;
-		record.type = "basic";
 		const raw = incoming.rawHeaders;
 		for (let i = 0; i < raw.length; i += 2) record.headerList.append(raw[i].toLowerCase(), raw[i + 1]);
 		if (options.method === "HEAD" || status === 204 || status === 205 || status === 304) {
@@ -148,6 +147,8 @@ function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, re
 				}
 			}
 			if (!stopped && !out.destroyed) out.end();
+		} catch (error) {
+			stop(error);
 		} finally {
 			reader.releaseLock();
 			reader = undefined;
@@ -174,25 +175,37 @@ function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, re
 }
 
 
-export async function fetch(input: Dynamic, init?: Dynamic): Promise<Response> {
-	if (init?.proxy != null && init.proxy !== "") throw new TypeError("fetch proxy routing is not supported");
-	if (init?.dispatcher != null || init?.agent != null || init?.unix != null) throw new TypeError("Unsupported custom fetch transport");
+// Bun also accepts an options object with a `url` as the first argument.
+function option(input: Dynamic, init: Dynamic, key: string): Dynamic {
+	const value = init?.[key];
+	return value === undefined ? input?.[key] : value;
+}
+
+export async function fetch(input: Dynamic, init: Dynamic = undefined): Promise<Response> {
+	const proxy = option(input, init, "proxy");
+	if (proxy != null && proxy !== "") throw new TypeError("fetch proxy routing is not supported");
+	if (option(input, init, "dispatcher") != null || option(input, init, "agent") != null || option(input, init, "unix") != null) {
+		throw new TypeError("Unsupported custom fetch transport");
+	}
 	const request = requestForFetch(input, init);
 	const signal = request.signal;
 	if (signal.aborted) throw signal.reason;
 	let url = httpURL(request.url);
 	let method = request.method;
 	let kind = requestBodyKind(request);
-	if (kind !== "none" && (method === "GET" || method === "HEAD")) throw new TypeError(`Request with ${method} method cannot have body`);
+	const length = requestBodyLength(request);
+	if (kind !== "none" && length !== 0 && (method === "GET" || method === "HEAD")) {
+		throw codedError("ERR_INVALID_ARG_VALUE", "fetch() request with GET/HEAD method cannot have body.", TypeError);
+	}
 	if (request.bodyUsed) throw new TypeError("Request body has already been used");
-	const tls = tlsOptions(init?.tls);
+	const tls = tlsOptions(option(input, init, "tls"));
 	const headers = Object.create(null);
 	request.headers.forEach((value: string, name: string) => { headers[name] = value; });
 	if (request.headers.has("set-cookie")) headers["set-cookie"] = request.headers.getSetCookie();
-	const decompress = init?.decompress !== false;
+	const decompress = option(input, init, "decompress") !== false;
 	headers.accept ??= "*/*";
+	headers["user-agent"] ??= `Bun/${Bun.version}`;
 	headers["accept-encoding"] ??= decompress ? "gzip, deflate, br, zstd" : "identity";
-	const length = requestBodyLength(request);
 	if (headers["transfer-encoding"] !== undefined) {
 		if (headers["transfer-encoding"].toLowerCase() !== "chunked" || headers["content-length"] !== undefined) throw new TypeError("Invalid request framing");
 	} else if (headers["content-length"] !== undefined) {

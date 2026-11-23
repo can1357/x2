@@ -1,4 +1,4 @@
-//! The web streams, `Blob`/`File`, `Headers`, `FormData` and `Response` globals against Bun:
+//! The web streams, `Blob`/`File`, `Headers`, `FormData`, `Request` and `Response` globals against Bun:
 //! each script in `data/web_streams/` runs on the interpreter, the tracing JIT and the baseline
 //! tier, and must print exactly what Bun 1.4.4 printed for it (the `.out` file beside it,
 //! recorded with `bun <script>`).
@@ -81,4 +81,9 @@ fn headers_and_form_data_like_bun() {
 #[test]
 fn response_like_bun() {
     check("response");
+}
+
+#[test]
+fn request_like_bun() {
+    check("request");
 }

@@ -51,6 +51,13 @@ fn https_roundtrip_and_certificate_verification() {
     check("https_roundtrip");
 }
 
+// Unlike the Node compatibility probes, this one asserts Bun/fetch semantics (notably
+// fetch's custom TLS trust roots). All traffic, including redirects, stays on loopback.
+#[test]
+fn fetch_streams_redirects_aborts_and_verifies_tls() {
+    check("fetch_transport");
+}
+
 #[test]
 fn agents_keep_connections_alive() {
     check("http_keepalive");
