@@ -205,28 +205,68 @@ fn short_name(rgb: u32) -> Option<&'static str> {
     })
 }
 
+fn css_skip(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+        let Some(comment) = s.strip_prefix("/*") else { return s };
+        s = comment.split_once("*/").map_or("", |(_, tail)| tail);
+    }
+}
+
+/// Locate the comma outside the two color arguments; skip parentheses in CSS comments.
+fn light_dark_parts(mut s: &str) -> Option<(&str, &str)> {
+    let whole = s;
+    let mut nesting = 0;
+    let mut split = None;
+    while !s.is_empty() {
+        let i = whole.len() - s.len();
+        if let Some(comment) = s.strip_prefix("/*") {
+            s = comment.split_once("*/").map_or("", |(_, tail)| tail);
+            continue;
+        }
+        let ch = s.chars().next()?;
+        match ch {
+            '(' => nesting += 1,
+            ')' if nesting == 0 => return split.map(|j:usize| (&whole[..j], &whole[j+1..i])),
+            ')' => nesting -= 1,
+            ',' if nesting == 0 && split.replace(i).is_some() => return None,
+            _ => {}
+        }
+        s = &s[ch.len_utf8()..];
+    }
+    split.map(|j| (&whole[..j], &whole[j+1..]))
+}
+
+/// Nested light-dark functions flatten by selecting their corresponding light/dark arms.
+fn arm(rt: &mut Rt, input: &str, light: bool, depth: u8) -> PyResult<Value> {
+    if depth >= 32 { return Ok(Value::NONE); }
+    let s = css_skip(input);
+    if let Some((fun, body)) = s.split_once('(')
+        && fun.eq_ignore_ascii_case("light-dark")
+        && let Some((a,b)) = light_dark_parts(body)
+    {
+        // Both alternatives must parse, even though only one is serialized.
+        let unused = arm(rt, if light { b } else { a }, !light, depth+1)?;
+        if unused.is_none() { return Ok(Value::NONE); }
+        return arm(rt, if light { a } else { b }, light, depth+1);
+    }
+    if let Some(v) = css::parse_css(s) { css_bytes(rt,v) } else { special(rt,s,Format::Css,depth+1) }
+}
+
 fn special(rt: &mut Rt, input: &str, format: Format, depth: u8) -> PyResult<Value> {
-    let s = input.trim_start();
+    let s = css_skip(input);
     if let Some((space, channels)) = css::parse_space(s) {
         return space::render(rt, space, channels, format);
     }
-    let n = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_').count();
+    let n = s.bytes().take_while(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_').count();
     let (identifier, rest) = s.split_at(n);
     if identifier.eq_ignore_ascii_case("light-dark") && depth < 32 && let Some(rest) = rest.strip_prefix('(') {
-        let mut nesting = 0u32;
-        let mut comma = None;
-        let mut end = rest.len();
-        for (i,b) in rest.bytes().enumerate() {
-            match b { b'(' => nesting += 1, b')' if nesting == 0 => {end=i; break}, b')' => nesting-=1,
-                b',' if nesting == 0 => {if comma.replace(i).is_some() { return Ok(Value::NONE); }}, _ => {} }
-        }
-        let Some(split) = comma else {return Ok(Value::NONE)};
-        let child = |rt: &mut Rt, s: &str| match css::parse_css(s) {Some(v) => css_bytes(rt,v),None=>special(rt,s,Format::Css,depth+1)};
-        let light = child(rt,&rest[..split])?;
+        let Some((light_arm, dark_arm)) = light_dark_parts(rest) else { return Ok(Value::NONE) };
+        let light = arm(rt, light_arm, true, depth+1)?;
         let Some(light_text) = Gc::<Str>::downcast(light) else {return Ok(Value::NONE)};
         return abi::rooted(rt,1,|rt,roots| {
             roots.set(0,light);
-            let dark = child(rt,&rest[split+1..end])?;
+            let dark = arm(rt, dark_arm, false, depth+1)?;
             let Some(dark_text) = Gc::<Str>::downcast(dark) else {return Ok(Value::NONE)};
             if format == Format::Empty { return string::from_latin1(rt,b""); }
             super::new_str(rt,&format!("light-dark({}, {})",borrowed_rust_text(&light_text),borrowed_rust_text(&dark_text)))
