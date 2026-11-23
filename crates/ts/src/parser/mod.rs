@@ -239,7 +239,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Moves to the next token (never past `Eof`).
-    const fn advance(&mut self) {
+    fn advance(&mut self) {
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
