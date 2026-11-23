@@ -38,8 +38,8 @@ fn any_int(value: Value) -> bool {
         && !(float == 0.0 && float.is_sign_negative())
 }
 
-/// An own property, read through its getter.
-fn get_own(rt: &mut Rt, object: Value, key: &'static str) -> PyResult<Option<Value>> {
+/// An own property, read through its getter; `None` when absent.
+pub(super) fn get_own(rt: &mut Rt, object: Value, key: &'static str) -> PyResult<Option<Value>> {
     let key = name(rt, key)?;
     match properties::reflect_own(rt, object, key)? {
         Some(property) => property.read(rt, object).map(Some),

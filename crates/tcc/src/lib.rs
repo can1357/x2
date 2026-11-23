@@ -21,8 +21,10 @@
 //!   the code pages read+execute (and flushes the instruction cache on arm64), so no page is
 //!   ever writable and executable at once, as macOS on arm64 requires.
 //! - **Undefined symbols** of the compiled code resolve, at [`Compiler::relocate`], to symbols
-//!   added with [`Compiler::add_symbol`], then to symbols of added libraries and of the process
-//!   (`dlsym`).
+//!   added with [`Compiler::add_symbol`], then to symbols of the process (`dlsym`, skipped
+//!   under `-nostdlib`) and of added libraries. Code TinyCC generates may call `memset` and
+//!   `memmove` by itself (initializers, structure copies), so `-nostdlib` code needs them
+//!   added.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;

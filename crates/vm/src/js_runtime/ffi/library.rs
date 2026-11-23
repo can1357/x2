@@ -10,7 +10,9 @@
 //!   is the C symbol itself: for exactly the values compiled
 //!   code passes (numbers in the type's range, booleans), the boxed body converts them the
 //!   same way, and the C result boxes the same way. Pointer arguments are declared `I64`, the
-//!   range where the boxed body's CPU truncation and the typed path agree.
+//!   range where the boxed body's CPU truncation and the typed path agree (`U64` for `cc()`
+//!   functions, whose wrappers turn negative pointers into 0; their `u32` arguments, which
+//!   those wrappers pass as JavaScriptCore encodes them, always take the wrapper).
 //! - **Otherwise** the entry is the symbol's generated wrapper over boxed values
 //!   (`codegen.rs`), which throws.
 //!
@@ -23,12 +25,17 @@
 //!
 //! The boxed body calls the wrapper's argv entry. Wrapper code is never freed: compiled code
 //! that still holds the entry address cannot reach it once the definition is replaced, but a
-//! call running while `close()` happens returns into it. `close()` replaces each function's
-//! definition with [`CLOSED`], whose body throws, and unloads the library.
+//! call running while `close()` happens returns into it. A `cc()` image is shared by the
+//! bound receivers of its functions ([`SymbolTarget`]), so it is freed only once no function
+//! can call into it. `close()` replaces each function's definition with [`CLOSED`], whose
+//! body throws, and unloads the library; while a `JSCallback` runs, a C frame of the library
+//! may be on the stack below it, so the `dlclose` then waits for a host task that runs with
+//! no callback on the stack ([`retire_closed`]).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use abi::{Thread, Value};
 use gc::Tracer;
@@ -38,8 +45,8 @@ use objects::native::{self, NativeObject};
 use objects::string::Str;
 use objects::typeobj::Type;
 use objects::{
-    Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet, TypeFlags, descr, int,
-    to_abi, typeops,
+    Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet, TypeFlags, descr, to_abi,
+    typeops,
 };
 
 use super::super::ops_helpers::js_to_string;
@@ -47,6 +54,7 @@ use super::super::properties::{self, Property};
 use super::super::{
     int_value, is_js_object, name, native_props, new_str, rust_text, type_error, vm_of,
 };
+use super::callback;
 use super::codegen::{self, Flavor, Target};
 use super::convert::{self, Arena, pointer_value};
 use super::signature::{self, Declaration};
@@ -56,14 +64,27 @@ use crate::registry::TypeKey;
 
 /// The native type of library handles.
 static JS_FFI_LIBRARY_TYPE: TypeKey = TypeKey::new("js.FFI");
+/// The native type of the bound receivers of symbol functions.
+static JS_FFI_SYMBOL_TYPE: TypeKey = TypeKey::new("js.FFISymbol");
 
 /// A wrapper's argv entry: `(thread, argv, argc) -> Value`.
 type ArgvFn = unsafe extern "C" fn(*mut Thread, *const Value, u64) -> u64;
 
-/// What the boxed body of one symbol needs; leaked, like its definition.
-struct SymbolRecord {
+/// The bound receiver of one symbol function: what its boxed body calls, and the `cc()`
+/// image its code lives in, kept alive as long as the function is.
+struct SymbolTarget {
     name: &'static str,
     argv: ArgvFn,
+    image: Option<Rc<tcc::Image>>,
+}
+
+// SAFETY: no GC edges; dropping frees only the Rust-owned image reference.
+unsafe impl NativeObject for SymbolTarget {}
+
+thread_local! {
+    /// Libraries [`close`] unloaded while a `JSCallback` ran on this thread, waiting for
+    /// [`retire_closed`].
+    static RETIRING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One compiled wrapper: its typed entry and its argv entry.
@@ -72,17 +93,15 @@ pub(super) struct Wrapper {
     argv: ArgvFn,
 }
 
-/// A library handle: the loaded library, its functions (for `close()`), and the image of a
-/// `cc()` compilation.
+/// A library handle: the loaded library and its functions (for `close()`).
 pub(super) struct Library {
     dylib: Cell<*mut c_void>,
     functions: RefCell<Vec<Value>>,
-    image: RefCell<Option<tcc::Image>>,
     closed: Cell<bool>,
 }
 
 // SAFETY: `functions` is reported to the tracer and only ever emptied after allocation; the
-// raw library handle and the image are Rust-owned.
+// raw library handle is Rust-owned.
 unsafe impl NativeObject for Library {
     fn trace(&self, tracer: &mut Tracer) {
         for &function in self.functions.borrow().iter() {
@@ -91,14 +110,25 @@ unsafe impl NativeObject for Library {
     }
 }
 
-/// How a function exposes its address (Bun has two kinds of FFI functions).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Style {
+/// How a function exposes its address and converts its arguments (Bun has two kinds of FFI
+/// functions).
+#[derive(Clone, Copy)]
+pub(super) enum Style<'a> {
     /// `dlopen`, `linkSymbols`, `CFunction`: `ptr` (a pointer value) and `native` (the
-    /// function), both read-only, hidden and permanent.
+    /// function), both read-only, hidden and permanent; the engine's conversions.
     Engine,
-    /// `cc()`: `ptr` as a number, read-only but enumerable and configurable.
-    Compiled,
+    /// `cc()` code in this image: `ptr` as a number, read-only but enumerable and
+    /// configurable; the conversions of Bun's generated C.
+    Compiled(&'a Rc<tcc::Image>),
+}
+
+impl Style<'_> {
+    const fn flavor(self) -> Flavor {
+        match self {
+            Self::Engine => Flavor::Engine,
+            Self::Compiled(_) => Flavor::Compiled,
+        }
+    }
 }
 
 /// The definition a function of a closed library runs.
@@ -107,53 +137,74 @@ static CLOSED: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: call_closed },
 );
 
-fn record_of(bound: Value) -> &'static SymbolRecord {
-    let address = int::to_i64(bound).expect("a symbol record address") as usize;
-    // SAFETY: the bound receiver of a symbol function is the address of its leaked record.
-    unsafe { &*(address as *const SymbolRecord) }
+fn target_of(bound: &Value) -> &SymbolTarget {
+    native::get::<SymbolTarget>(bound).expect("the bound receiver of a symbol function")
 }
 
 /// The boxed body of every symbol: the wrapper's argv entry.
 fn call_symbol(rt: &mut Rt, bound: Value, args: &[Value]) -> PyResult<Value> {
-    let record = record_of(bound);
+    let argv = target_of(&bound).argv;
     let th: *mut Thread = &raw mut rt.th;
     // SAFETY: `argv` is compiled for this symbol and takes the running thread; `args` is a
-    // live window of `args.len()` values.
-    let bits = unsafe { (record.argv)(th, args.as_ptr(), args.len() as u64) };
+    // live window of `args.len()` values. The function being called keeps `bound`, and with
+    // it a `cc()` image, alive.
+    let bits = unsafe { argv(th, args.as_ptr(), args.len() as u64) };
     rt.from_abi(bits)
 }
 
 fn call_closed(rt: &mut Rt, bound: Value, _: &[Value]) -> PyResult<Value> {
-    let record = record_of(bound);
-    Err(type_error(rt, format_args!("bun:ffi: cannot call '{}' because its library was closed", record.name)))
+    let name = target_of(&bound).name;
+    Err(type_error(rt, format_args!("bun:ffi: cannot call '{name}' because its library was closed")))
 }
 
 // ---------------------------------------------------------------------------------------
 // Runtime entry points of generated code.
 // ---------------------------------------------------------------------------------------
 
-/// `x2_ffi_to_slot`: [`convert::write_slot`] for generated code; sets `*threw` on an
-/// exception (left pending).
-unsafe extern "C" fn x2_ffi_to_slot(th: *mut Thread, tag: u32, value: u64, arena: *mut *mut c_void, threw: *mut bool) -> u64 {
+/// The arena of a wrapper call, made by its first conversion that needs one.
+fn call_arena(arena: &mut *mut c_void) -> &mut Arena {
+    if arena.is_null() {
+        *arena = Box::into_raw(Box::<Arena>::default()).cast();
+    }
+    // SAFETY: the arena was made just above or by an earlier conversion of this call, and
+    // only this call's conversions use it.
+    unsafe { &mut *arena.cast::<Arena>() }
+}
+
+/// `x2_ffi_to_slot`: [`convert::write_slot`] for generated code into `*slot`; sets
+/// `*threw` on an exception (left pending). A slot read from a view or `ArrayBuffer` is
+/// tracked in the call's arena, which [`x2_ffi_arena_settle`] reads again once every
+/// argument is converted.
+unsafe extern "C" fn x2_ffi_to_slot(
+    th: *mut Thread,
+    tag: u32,
+    value: u64,
+    slot: *mut u64,
+    arena: *mut *mut c_void,
+    threw: *mut bool,
+) {
     // SAFETY: generated code passes the running thread and its own locals.
     let (rt, arena, threw) = unsafe { (Rt::from_thread(th), &mut *arena, &mut *threw) };
     let ty = FfiType::from_tag(tag as u8);
-    let strings = if ty == FfiType::CString {
-        if arena.is_null() {
-            *arena = Box::into_raw(Box::<Arena>::default()).cast();
+    let value = Value::from_bits(value);
+    let strings = if ty == FfiType::CString { Some(call_arena(arena)) } else { None };
+    match convert::write_slot(rt, ty, value, strings) {
+        Ok(converted) => {
+            // SAFETY: `slot` is the caller's local for this argument.
+            unsafe { slot.write(converted) };
+            if convert::span_slot(ty, value).is_some() {
+                call_arena(arena).track(slot, ty, value);
+            }
         }
-        // SAFETY: the arena was made just above or by an earlier conversion of this call.
-        Some(unsafe { &mut *arena.cast::<Arena>() })
-    } else {
-        None
-    };
-    match convert::write_slot(rt, ty, Value::from_bits(value), strings) {
-        Ok(slot) => slot,
-        Err(_) => {
-            *threw = true;
-            0
-        }
+        Err(_) => *threw = true,
     }
+}
+
+/// `x2_ffi_arena_settle`: rereads the tracked view-backed slots of a call ([`Arena::settle`])
+/// after its last conversion, which may have run JavaScript that detached or resized them.
+unsafe extern "C" fn x2_ffi_arena_settle(arena: *mut c_void) {
+    // SAFETY: `arena` is the live arena of the calling wrapper's call.
+    unsafe { &*arena.cast::<Arena>() }.settle();
 }
 
 /// `x2_ffi_cc_to_slot`: a `cc()` wrapper's slow conversion (Bun's
@@ -200,18 +251,38 @@ pub(super) fn compile(source: &str) -> Result<tcc::Image, tcc::Error> {
     compiler.relocate()
 }
 
-/// Makes the runtime's entry points resolvable by generated code.
-pub(super) fn add_runtime_symbols(compiler: &mut tcc::Compiler) {
-    let entries: [(&str, *const c_void); 5] = [
+/// Makes the runtime's entry points and the C library functions TinyCC calls on its own
+/// resolvable by generated code.
+fn add_runtime_symbols(compiler: &mut tcc::Compiler) {
+    add_libc_symbols(compiler);
+    let entries: [(&str, *const c_void); 6] = [
         ("x2_ffi_to_slot", x2_ffi_to_slot as *const c_void),
+        ("x2_ffi_arena_settle", x2_ffi_arena_settle as *const c_void),
         ("x2_ffi_cc_to_slot", x2_ffi_cc_to_slot as *const c_void),
         ("x2_ffi_box", x2_ffi_box as *const c_void),
         ("x2_ffi_arena_free", x2_ffi_arena_free as *const c_void),
-        ("x2_ffi_callback_dispatch", super::callback::dispatch_address()),
+        ("x2_ffi_callback_dispatch", callback::dispatch_address()),
     ];
     for (symbol, address) in entries.into_iter().chain(super::cc::napi_entries()) {
         // SAFETY: each address is an `extern "C"` function with the signature the header
         // declares, valid for the process's life.
+        unsafe { compiler.add_symbol(symbol, address) };
+    }
+}
+
+/// Makes the C library functions TinyCC's code generator emits calls to by itself
+/// (`memset` to zero an initialized aggregate, `memmove` to copy a structure) resolvable
+/// without a C library to link, as Bun's `CompilerRT.inject` does: `-nostdlib` code
+/// resolves nothing from the process.
+pub(super) fn add_libc_symbols(compiler: &mut tcc::Compiler) {
+    let functions: [(&str, *const c_void); 3] = [
+        ("memset", libc::memset as *const c_void),
+        ("memcpy", libc::memcpy as *const c_void),
+        ("memmove", libc::memmove as *const c_void),
+    ];
+    for (symbol, address) in functions {
+        // SAFETY: the C library's own functions, with their standard signatures, valid for
+        // the process's life.
         unsafe { compiler.add_symbol(symbol, address) };
     }
 }
@@ -238,15 +309,22 @@ pub(super) fn compile_wrappers(units: &[(&Signature, usize)], flavor: Flavor) ->
         .collect())
 }
 
-/// The sig kind of an ABI-direct argument, `None` when the type needs the wrapper.
-const fn direct_argument(ty: FfiType) -> Option<SigArg> {
+/// The sig kind of an ABI-direct argument, `None` when the type needs the wrapper: a kind
+/// whose accepted values the wrapper of `flavor` converts to exactly the same C argument.
+/// A `cc()` wrapper passes a `u32` as the low bits of JavaScriptCore's encoding of it (not
+/// the value past 2^31 − 1) and a pointer below −2^31 as 0, so it takes `u32` through the
+/// wrapper, and pointers directly only when non-negative.
+const fn direct_argument(ty: FfiType, flavor: Flavor) -> Option<SigArg> {
+    let compiled = matches!(flavor, Flavor::Compiled);
     Some(match ty {
         FfiType::Char | FfiType::I8 => SigArg::I8,
         FfiType::U8 => SigArg::U8,
         FfiType::I16 => SigArg::I16,
         FfiType::U16 => SigArg::U16,
         FfiType::I32 => SigArg::I32,
+        FfiType::U32 if compiled => return None,
         FfiType::U32 => SigArg::U32,
+        FfiType::Ptr | FfiType::CString | FfiType::Function if compiled => SigArg::U64,
         FfiType::I64 | FfiType::I64Fast | FfiType::Ptr | FfiType::CString | FfiType::Function => SigArg::I64,
         FfiType::U64 | FfiType::U64Fast => SigArg::U64,
         FfiType::F32 => SigArg::F32,
@@ -273,8 +351,8 @@ const fn direct_result(ty: FfiType) -> Option<SigRet> {
     })
 }
 
-/// The leaked typed entry of a symbol.
-fn native_sig(signature: &Signature, target: usize, wrapper: &Wrapper) -> &'static NativeSig {
+/// The leaked typed entry of a symbol whose wrapper converts as `flavor` does.
+fn native_sig(signature: &Signature, target: usize, wrapper: &Wrapper, flavor: Flavor) -> &'static NativeSig {
     let effects = SigEffects::READS
         .union(SigEffects::WRITES)
         .union(SigEffects::ALLOCATES)
@@ -285,7 +363,7 @@ fn native_sig(signature: &Signature, target: usize, wrapper: &Wrapper) -> &'stat
     let floats = signature.args.iter().filter(|&&ty| matches!(ty, FfiType::F32 | FfiType::F64)).count();
     let in_registers = floats <= 8 && signature.args.len() - floats <= general_registers;
     let direct: Option<Vec<SigArg>> = if in_registers {
-        signature.args.iter().map(|&ty| direct_argument(ty)).collect()
+        signature.args.iter().map(|&ty| direct_argument(ty, flavor)).collect()
     } else {
         None
     };
@@ -319,18 +397,25 @@ pub(super) fn make_function(
     signature: &Signature,
     target: usize,
     wrapper: &Wrapper,
-    style: Style,
+    style: Style<'_>,
 ) -> PyResult<Value> {
     let leaked_name: &'static str = Box::leak(function_name.to_owned().into_boxed_str());
-    let record: &'static SymbolRecord = Box::leak(Box::new(SymbolRecord { name: leaked_name, argv: wrapper.argv }));
     let length = u16::try_from(signature.args.len()).expect("at most 32 arguments");
     let def: &'static MethodDef = Box::leak(Box::new(
         MethodDef::method(leaked_name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: call_symbol })
-            .with_sig(native_sig(signature, target, wrapper))
+            .with_sig(native_sig(signature, target, wrapper, style.flavor()))
             .with_js_length(length),
     ));
-    let bound = int::from_i64(rt, core::ptr::from_ref(record) as i64)?;
-    let function = descr::new_native_function(rt, def, bound)?;
+    let image = match style {
+        Style::Engine => None,
+        Style::Compiled(image) => Some(Rc::clone(image)),
+    };
+    let ty = native_type(rt, &JS_FFI_SYMBOL_TYPE, "FFISymbol", "The bound receiver of a bun:ffi symbol function.")?;
+    let bound = native::alloc(rt, ty, SymbolTarget { name: leaked_name, argv: wrapper.argv, image })?;
+    let function = abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, bound);
+        descr::new_native_function(rt, def, bound)
+    })?;
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, function);
         let text = new_str(rt, function_name)?;
@@ -344,7 +429,7 @@ pub(super) fn make_function(
                 let key = name(rt, "native")?;
                 properties::save(rt, storage, key, Property::data(function, false, false, false))?;
             }
-            Style::Compiled => {
+            Style::Compiled(_) => {
                 let address = super::super::number_value(target as f64);
                 properties::save(rt, storage, key, Property::data(address, false, true, true))?;
             }
@@ -362,15 +447,11 @@ pub(super) fn make_function(
 pub(super) fn build_symbols(
     rt: &mut Rt,
     symbols: &[(String, Signature, usize)],
-    style: Style,
+    style: Style<'_>,
     library: Option<&str>,
 ) -> PyResult<(Value, Vec<Value>)> {
     let units: Vec<(&Signature, usize)> = symbols.iter().map(|(_, signature, target)| (signature, *target)).collect();
-    let flavor = match style {
-        Style::Engine => Flavor::Engine,
-        Style::Compiled => Flavor::Compiled,
-    };
-    let wrappers = match compile_wrappers(&units, flavor) {
+    let wrappers = match compile_wrappers(&units, style.flavor()) {
         Ok(wrappers) => wrappers,
         Err(error) => {
             let first = symbols.first().map_or("", |(symbol, _, _)| symbol.as_str());
@@ -396,37 +477,38 @@ pub(super) fn build_symbols(
     })
 }
 
-/// A library handle over `functions` (and `dylib`, `image` when given).
+/// A library handle over `functions` (and `dylib` when not null).
 ///
 /// # Errors
 /// Allocation failures.
-pub(super) fn new_library(rt: &mut Rt, dylib: *mut c_void, functions: Vec<Value>, image: Option<tcc::Image>) -> PyResult<Value> {
-    let ty = library_type(rt)?;
+pub(super) fn new_library(rt: &mut Rt, dylib: *mut c_void, functions: Vec<Value>) -> PyResult<Value> {
+    let ty = native_type(rt, &JS_FFI_LIBRARY_TYPE, "FFI", "A bun:ffi library: its symbol functions and loaded library.")?;
     native::alloc(
         rt,
         ty,
-        Library { dylib: Cell::new(dylib), functions: RefCell::new(functions), image: RefCell::new(image), closed: Cell::new(false) },
+        Library { dylib: Cell::new(dylib), functions: RefCell::new(functions), closed: Cell::new(false) },
     )
 }
 
-fn library_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
+/// The native type `key` registers, named `js.<type_name>`, made on first use.
+fn native_type(rt: &mut Rt, key: &'static TypeKey, type_name: &'static str, doc: &'static str) -> PyResult<Gc<Type>> {
     let vm = vm_of(rt);
-    if let Some(ty) = vm.registered_type(&JS_FFI_LIBRARY_TYPE) {
+    if let Some(ty) = vm.registered_type(key) {
         return Ok(ty);
     }
     let ty = typeops::new_static_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
-            name: "FFI",
+            name: type_name,
             module: "js",
-            doc: Some("A bun:ffi library: its symbol functions, loaded library and compiled code."),
+            doc: Some(doc),
             layout: native::layout(0),
             flags: TypeFlags::DISALLOW_INSTANTIATION,
             methods: &[],
         },
         &[],
     )?;
-    vm.register_type(&JS_FFI_LIBRARY_TYPE, ty);
+    vm.register_type(key, ty);
     Ok(ty)
 }
 
@@ -562,7 +644,7 @@ pub(super) fn dlopen(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     };
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, object);
-        let library = new_library(rt, handle, functions, None)?;
+        let library = new_library(rt, handle, functions)?;
         pair(rt, library, object)
     })
 }
@@ -600,7 +682,7 @@ pub(super) fn link_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     let (object, functions) = build_symbols(rt, &resolved, Style::Engine, None)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, object);
-        let library = new_library(rt, core::ptr::null_mut(), functions, None)?;
+        let library = new_library(rt, core::ptr::null_mut(), functions)?;
         pair(rt, library, object)
     })
 }
@@ -633,12 +715,31 @@ pub(super) fn close(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     for function in functions {
         descr::set_native_def(function, &CLOSED);
     }
-    dl_close(library.dylib.replace(core::ptr::null_mut()));
-    // A call into this code may still be running (close() from a callback); the code stays.
-    if let Some(image) = library.image.borrow_mut().take() {
-        core::mem::forget(image);
+    let dylib = library.dylib.replace(core::ptr::null_mut());
+    if !dylib.is_null() && callback::in_callback() {
+        // The C code that called the running callback may be this library's.
+        RETIRING.with_borrow_mut(|retiring| retiring.push(dylib as usize));
+    } else {
+        dl_close(dylib);
     }
     Ok(Value::UNDEFINED)
+}
+
+/// Whether libraries closed during a callback wait for [`retire_closed`].
+pub(super) fn retiring() -> bool {
+    RETIRING.with_borrow(|retiring| !retiring.is_empty())
+}
+
+/// Unloads the libraries closed during callbacks once no callback runs on this thread. The
+/// last `JSCallback` call to return posts it as a host task while [`retiring`]: when a
+/// nested event loop inside another callback runs that task too early, that callback's
+/// return posts it again.
+pub(super) fn retire_closed() {
+    if !callback::in_callback() {
+        for handle in RETIRING.take() {
+            dl_close(handle as *mut c_void);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------

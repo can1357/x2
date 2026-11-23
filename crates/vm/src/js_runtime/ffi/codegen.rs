@@ -53,7 +53,8 @@ typedef _Bool bool;
 /* Byte offset of the pending exception in abi::Thread (Value::NONE when none). */
 #define X2_THREAD_EXC {exc}
 
-uint64_t x2_ffi_to_slot(void *th, uint32_t type, uint64_t value, void **arena, bool *threw);
+void x2_ffi_to_slot(void *th, uint32_t type, uint64_t value, uint64_t *slot, void **arena, bool *threw);
+void x2_ffi_arena_settle(void *arena);
 uint64_t x2_ffi_cc_to_slot(void *th, uint32_t type, uint64_t value, bool *threw);
 uint64_t x2_ffi_box(void *th, uint32_t type, uint64_t slot);
 void x2_ffi_arena_free(void *arena);
@@ -305,6 +306,12 @@ pub(super) fn function_wrapper(out: &mut String, index: usize, signature: &Signa
             }
         }
     }
+    // An engine conversion can run JavaScript that detaches or resizes a view an earlier
+    // argument came from; those slots are read again once all are converted. (A `cc()`
+    // wrapper reads views and own data properties only, and keeps no arena.)
+    if flavor == Flavor::Engine {
+        out.push_str("  if (arena) x2_ffi_arena_settle(arena);\n");
+    }
     if napi {
         out.push_str("  env = x2_ffi_napi_env(th);\n  void *scope = x2_ffi_napi_open(env);\n");
         for (i, &ty) in args.iter().enumerate() {
@@ -375,9 +382,10 @@ pub(super) fn function_wrapper(out: &mut String, index: usize, signature: &Signa
     out.push_str(");\n}\n");
 }
 
-/// The slow path: the runtime converts `a{i}` as `code`, jumping to `fail` on a throw.
+/// The slow path: the runtime converts `a{i}` as `code` into `slot`, jumping to `fail` on a
+/// throw.
 fn slow(i: usize, code: u8, slot: &str) -> String {
-    format!("{{ {slot} = x2_ffi_to_slot(th, {code}, a{i}, &arena, &threw); if (threw) goto fail; }}")
+    format!("{{ x2_ffi_to_slot(th, {code}, a{i}, &{slot}, &arena, &threw); if (threw) goto fail; }}")
 }
 
 fn convert_argument(out: &mut String, i: usize, ty: FfiType) {

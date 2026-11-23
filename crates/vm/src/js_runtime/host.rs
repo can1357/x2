@@ -645,10 +645,6 @@ pub(crate) fn is_idle(vm: &VmThread) -> bool {
         if super::fs_native::has_pending(&hv) {
             return false;
         }
-        #[cfg(all(unix, not(target_os = "emscripten")))]
-        if super::ffi::threadsafe_queued() {
-            return false;
-        }
         h.refs.get() == 0
             && h.resumes.get() == 0
             && h.external_work.get() == 0
@@ -1739,8 +1735,6 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
         run_io(vm, hv)?;
         run_immediates(vm, hv)?;
         aggressive_collection(vm, hv)?;
-        #[cfg(all(unix, not(target_os = "emscripten")))]
-        super::ffi::run_threadsafe(vm, uncaught_pending)?;
         if exit_requested(vm) {
             return Ok(());
         }
@@ -1813,10 +1807,6 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
             }
             descriptors.push(watch(reactor.fd()));
         }
-        // `bun:ffi` threadsafe callbacks posted from other threads.
-        if let Some(fd) = super::ffi::threadsafe_wait_handle() {
-            descriptors.push(watch(fd));
-        }
         if !descriptors.is_empty() {
             let result = vm.allow_threads(move || {
                 // SAFETY: the live host, its reactor, libuv and the callback queue own the
@@ -1850,10 +1840,6 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
 fn has_any_work(vm: &VmThread, hv: Value) -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if super::fs_native::has_pending(&hv) {
-        return true;
-    }
-    #[cfg(all(unix, not(target_os = "emscripten")))]
-    if super::ffi::threadsafe_queued() {
         return true;
     }
     let h = host_ref(&hv);
@@ -1971,8 +1957,6 @@ fn native_turns(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
 /// created; the Python-hosted main thread calls it at finalization): finishes promise chains
 /// and reports unhandled rejections; never waits for timers.
 pub fn on_thread_exit(vm: &mut VmThread) {
-    #[cfg(all(unix, not(target_os = "emscripten")))]
-    super::ffi::release_thread();
     if existing(vm).is_none() {
         return;
     }

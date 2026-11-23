@@ -10,24 +10,20 @@
 //! - an exception the function throws stays pending, the C caller gets 0, and the exception
 //!   leaves the native call that led to the callback when it returns; while one is pending,
 //!   callbacks return 0 without running;
-//! - a `threadsafe` callback, and any callback called from a thread other than the one that
-//!   made it, is queued to its thread's event loop and returns 0 at once. The host runs the
-//!   queue as a macrotask ([`run_threadsafe`]) and waits on its wake-up descriptor
-//!   ([`threadsafe_wait_handle`]) while callbacks are open; an exception there is uncaught.
+//! - a `threadsafe` callback, and any callback called where the thread state that made it
+//!   is not running (another OS thread, or another interpreter on this one), is queued to
+//!   that thread's JS host as a remote task (`remote.rs`), with copies of its `cstring`
+//!   arguments, and returns 0 at once. The host runs it at a checkpoint, in every loop mode
+//!   (an asyncio loop included); an exception there is uncaught.
 //!
 //! Trampolines and their records stay valid for the process's life: C code may keep a
 //! callback's address after `close()`, and a closed callback then returns 0 without running.
 //! The function itself is released at `close()`.
 
-use std::cell::OnceCell;
-use std::collections::VecDeque;
-use std::ffi::{CString, c_void};
-use std::io::{self, Read as _};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, ThreadId};
 
 use abi::{Thread, Value};
 use objects::dict::{self, Dict};
@@ -35,6 +31,7 @@ use objects::string::Str;
 use objects::{Gc, PyResult, Rt, attrs, int};
 
 use super::super::properties::{self, Property};
+use super::super::remote::{self, Remote};
 use super::super::{call_this, is_callable, is_js_object, name, rust_text, type_error, vm_of};
 use super::codegen;
 use super::convert::{self, pointer_value};
@@ -43,75 +40,20 @@ use super::signature;
 use super::types::{FfiType, Signature};
 use super::{argument, invalid_arguments};
 use crate::VmThread;
+use crate::gil;
 use crate::registry::StateKey;
 
 /// Callback id → function, for the open callbacks of this interpreter (their GC roots).
 static TARGETS: StateKey = StateKey::new("js.ffi.callbacks");
 
-/// A queued call of a callback.
-struct Invocation {
-    record: &'static CallbackRecord,
-    slots: Vec<u64>,
-}
-
-/// The queue of one JavaScript thread's callbacks called from elsewhere.
-struct Inbox {
-    queue: Mutex<VecDeque<Invocation>>,
-    /// Written (one byte) on every post; the host polls the reader.
-    writer: UnixStream,
-    reader: UnixStream,
-    /// Open callbacks of the thread: while any is, the host waits on the reader.
-    open: AtomicUsize,
-    /// False once the thread's host has shut down: later posts are dropped.
-    alive: AtomicBool,
-}
-
-impl Inbox {
-    fn new() -> io::Result<Self> {
-        let (reader, writer) = UnixStream::pair()?;
-        reader.set_nonblocking(true)?;
-        writer.set_nonblocking(true)?;
-        Ok(Self {
-            queue: Mutex::new(VecDeque::new()),
-            writer,
-            reader,
-            open: AtomicUsize::new(0),
-            alive: AtomicBool::new(true),
-        })
-    }
-
-    fn post(&self, invocation: Invocation) {
-        if !self.alive.load(Ordering::Acquire) {
-            return;
-        }
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner).push_back(invocation);
-        // A full socket is already readable, and the reader drains the queue, not the bytes.
-        // SAFETY: the socket and its one-byte payload are live.
-        unsafe { libc::send(self.writer.as_raw_fd(), b"\x01".as_ptr().cast(), 1, libc::MSG_NOSIGNAL) };
-    }
-
-    fn consume_wake(&self) {
-        let mut reader = &self.reader;
-        let mut buffer = [0; 256];
-        while matches!(reader.read(&mut buffer), Ok(n) if n > 0) {}
-    }
-
-    fn pop(&self) -> Option<Invocation> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner).pop_front()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
-    }
-}
-
 thread_local! {
-    /// This thread's inbox, made by its first callback.
-    static INBOX: OnceCell<Arc<Inbox>> = const { OnceCell::new() };
+    /// The `JSCallback` calls running on this OS thread, each above the C code that called it.
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-fn current_inbox() -> Option<Arc<Inbox>> {
-    INBOX.with(|inbox| inbox.get().cloned())
+/// Whether a `JSCallback` call is running on this OS thread, so C code is on the stack below.
+pub(super) fn in_callback() -> bool {
+    DEPTH.get() > 0
 }
 
 /// One callback: its signature, its owner, and the buffer of its last `cstring` result.
@@ -119,16 +61,18 @@ pub(super) struct CallbackRecord {
     id: i64,
     signature: Signature,
     threadsafe: bool,
-    owner: ThreadId,
+    /// The address of the thread state that made the callback, which runs it.
+    owner: usize,
     th: *mut Thread,
-    inbox: Arc<Inbox>,
+    /// The owner's host queue, which calls from elsewhere go to.
+    remote: Arc<Remote>,
     closed: AtomicBool,
     returned: Mutex<CString>,
 }
 
 // SAFETY: the record is shared with the threads C code calls it from. They only read the
-// immutable fields and post to the inbox (a mutex); `th` is dereferenced only on the owner
-// thread.
+// immutable fields and post to the owner's queue (a mutex); `th` is dereferenced only by the
+// owner thread state.
 unsafe impl Sync for CallbackRecord {}
 // SAFETY: as above.
 unsafe impl Send for CallbackRecord {}
@@ -149,19 +93,56 @@ unsafe extern "C" fn x2_ffi_callback_dispatch(record: *const c_void, slots: *mut
     if record.closed.load(Ordering::Acquire) {
         return;
     }
-    if record.threadsafe || thread::current().id() != record.owner {
-        record.inbox.post(Invocation { record, slots: slots[..count].to_vec() });
+    if record.threadsafe || gil::current_thread_state() as usize != record.owner {
+        queue(record, &slots[..count]);
         return;
     }
-    // SAFETY: on the owner thread the runtime is live; the native call that led here holds
-    // no Rust borrow across the C call.
+    // SAFETY: the owner thread state is running; the native call that led here holds no
+    // Rust borrow across the C call.
     let rt = unsafe { Rt::from_thread(record.th) };
     if rt.is_pending() {
         return;
     }
-    if let Ok(result) = invoke(rt, record, &slots[..count]) {
+    DEPTH.set(DEPTH.get() + 1);
+    let outcome = invoke(rt, record, &slots[..count]);
+    let depth = DEPTH.get() - 1;
+    DEPTH.set(depth);
+    if let Ok(result) = outcome {
         slots[count] = result;
     }
+    if depth == 0 && library::retiring() {
+        // The C code below this callback returns before the host runs a task.
+        record.remote.post(Box::new(|_: &mut VmThread| {
+            library::retire_closed();
+            Ok(())
+        }));
+    }
+}
+
+/// Queues a call of `record` with `arguments` to its owner's host, with copies of the
+/// strings its `cstring` arguments point at, which the C caller may free once it returns.
+fn queue(record: &'static CallbackRecord, arguments: &[u64]) {
+    let mut slots = arguments.to_vec();
+    let mut strings = Vec::new();
+    for (slot, &ty) in slots.iter_mut().zip(&record.signature.args) {
+        if ty == FfiType::CString && *slot != 0 {
+            // SAFETY: a non-null `cstring` argument points at a NUL-terminated string for the
+            // duration of the call, as the declaration states.
+            let copy = unsafe { CStr::from_ptr(*slot as usize as *const c_char) }.to_owned();
+            *slot = copy.as_ptr() as u64;
+            strings.push(copy);
+        }
+    }
+    record.remote.post(Box::new(move |vm: &mut VmThread| {
+        let outcome = if record.closed.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            invoke(&mut vm.rt, record, &slots).map(|_| ())
+        };
+        // The slots point into the copies until the call is done.
+        drop(strings);
+        outcome
+    }));
 }
 
 /// Converts the arguments, calls the function, and converts its result into a slot. An
@@ -230,15 +211,8 @@ pub(super) fn create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if !signature.engine_valid() {
         return Err(type_error(rt, "bun:ffi: unsupported callback signature"));
     }
-    let inbox = match current_inbox() {
-        Some(inbox) => inbox,
-        None => {
-            let inbox = Inbox::new()
-                .map(Arc::new)
-                .map_err(|error| type_error(rt, format_args!("bun:ffi: cannot create the callback queue: {error}")))?;
-            INBOX.with(|cell| cell.get_or_init(|| inbox).clone())
-        }
-    };
+    let owner = vm_of(rt).thread_state() as usize;
+    let remote = remote::remote(vm_of(rt))?;
     static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) as i64;
     let threadsafe = signature.threadsafe;
@@ -247,9 +221,9 @@ pub(super) fn create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         id,
         signature,
         threadsafe,
-        owner: thread::current().id(),
+        owner,
         th: &raw mut rt.th,
-        inbox: Arc::clone(&inbox),
+        remote,
         closed: AtomicBool::new(false),
         returned: Mutex::new(CString::default()),
     }));
@@ -270,7 +244,6 @@ pub(super) fn create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     };
     let key = int::from_i64(rt, id)?;
     dict::setitem(rt, targets, key, function)?;
-    inbox.open.fetch_add(1, Ordering::AcqRel);
     let handle = int::from_i64(rt, core::ptr::from_ref(record) as i64)?;
     let address = pointer_value(rt, entry as u64)?;
     define_hidden(rt, cell, "ptr", address)?;
@@ -304,7 +277,6 @@ pub(super) fn close(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if record.closed.swap(true, Ordering::AcqRel) {
         return Ok(Value::UNDEFINED);
     }
-    record.inbox.open.fetch_sub(1, Ordering::AcqRel);
     if let Some(targets) = Gc::<Dict>::exact(vm_of(rt).state(&TARGETS)) {
         let key = int::from_i64(rt, record.id)?;
         if dict::lookup(rt, targets, key)?.is_some() {
@@ -313,49 +285,4 @@ pub(super) fn close(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     define_hidden(rt, cell, "ptr", Value::NONE)?;
     Ok(Value::UNDEFINED)
-}
-
-// ---------------------------------------------------------------------------------------
-// The host's side.
-// ---------------------------------------------------------------------------------------
-
-/// Whether this thread has queued callback calls (the host is not idle while it has).
-pub(crate) fn threadsafe_queued() -> bool {
-    current_inbox().is_some_and(|inbox| !inbox.is_empty())
-}
-
-/// The descriptor that becomes readable when a callback call is queued for this thread,
-/// while it has open callbacks.
-pub(crate) fn threadsafe_wait_handle() -> Option<RawFd> {
-    current_inbox().filter(|inbox| inbox.open.load(Ordering::Acquire) > 0).map(|inbox| inbox.reader.as_raw_fd())
-}
-
-/// Runs this thread's queued callback calls, in order. `report` handles an exception one
-/// of them throws (the host reports it as uncaught).
-///
-/// # Errors
-/// What `report` returns.
-pub(crate) fn run_threadsafe(vm: &mut VmThread, report: fn(&mut VmThread) -> PyResult<()>) -> PyResult<()> {
-    let Some(inbox) = current_inbox() else {
-        return Ok(());
-    };
-    inbox.consume_wake();
-    while let Some(Invocation { record, slots }) = inbox.pop() {
-        if record.closed.load(Ordering::Acquire) {
-            continue;
-        }
-        if invoke(&mut vm.rt, record, &slots).is_err() {
-            report(vm)?;
-        }
-    }
-    Ok(())
-}
-
-/// Shuts this thread's queue down at thread exit: queued calls are dropped and later posts
-/// ignored.
-pub(crate) fn release_thread() {
-    if let Some(inbox) = current_inbox() {
-        inbox.alive.store(false, Ordering::Release);
-        while inbox.pop().is_some() {}
-    }
 }

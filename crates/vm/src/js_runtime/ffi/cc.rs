@@ -17,6 +17,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use abi::{Thread, Value};
@@ -25,10 +26,9 @@ use objects::string::Str;
 use objects::{Gc, PyResult, Rt};
 
 use super::super::ops_helpers::js_truthy;
-use super::super::properties;
 use super::super::{is_callable, is_js_object, name, napi_hooks, own_keys, rust_text, vm_of};
 use super::library::{self, Style, reject_buffer_length};
-use super::signature::{self, array_items, get_present};
+use super::signature::{self, array_items, get_own, get_present};
 use super::types::Signature;
 use super::{ErrorKind, argument, invalid_arguments, throw};
 use crate::VmThread;
@@ -166,16 +166,30 @@ fn owned_directory(temporary: &Path) -> Option<PathBuf> {
     (metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0).then_some(directory)
 }
 
-/// Writes `contents` to `path` without following a link there.
+/// Publishes `contents` at `path` unless it already holds them: written to a fresh private
+/// file beside it, then renamed over it, so another process compiling meanwhile reads the
+/// old or the new file whole. No link at either path is followed.
 fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
+    let regular = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    if regular && fs::read(path).is_ok_and(|current| current == contents) {
+        return Ok(());
+    }
+    let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let temporary = path.with_file_name(format!(".{file_name}.{}", std::process::id()));
+    // A leftover of a process with the same id is ours to replace.
+    let _ = fs::remove_file(&temporary);
+    let written = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o644)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    file.write_all(contents)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(contents))
+        .and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 fn populate(directory: &Path) -> io::Result<(PathBuf, PathBuf)> {
@@ -264,15 +278,6 @@ fn string_array(rt: &mut Rt, value: Value, property: &str) -> PyResult<Vec<Strin
     Ok(if text.is_empty() { Vec::new() } else { vec![text] })
 }
 
-/// An own property's value, `None` when absent.
-fn own(rt: &mut Rt, object: Value, key: &'static str) -> PyResult<Option<Value>> {
-    let key = name(rt, key)?;
-    match properties::reflect_own(rt, object, key)? {
-        Some(property) => property.read(rt, object).map(Some),
-        None => Ok(None),
-    }
-}
-
 /// What `cc()` compiles.
 struct Job {
     symbols: Vec<(String, Signature)>,
@@ -284,7 +289,7 @@ struct Job {
 }
 
 fn read_options(rt: &mut Rt, options: Value) -> PyResult<Job> {
-    let table = own(rt, options, "symbols")?.unwrap_or(Value::UNDEFINED);
+    let table = get_own(rt, options, "symbols")?.unwrap_or(Value::UNDEFINED);
     if !is_js_object(table) {
         return Err(invalid_type(rt, "symbols", "object", table));
     }
@@ -297,7 +302,7 @@ fn read_options(rt: &mut Rt, options: Value) -> PyResult<Job> {
     }
     let symbols: Vec<(String, Signature)> =
         declared.into_iter().map(|symbol| (symbol.name, symbol.declaration.signature)).collect();
-    let libraries = match own(rt, options, "library")? {
+    let libraries = match get_own(rt, options, "library")? {
         Some(value) => string_array(rt, value, "library")?,
         None => Vec::new(),
     };
@@ -352,7 +357,7 @@ fn read_options(rt: &mut Rt, options: Value) -> PyResult<Job> {
         _ => Vec::new(),
     };
     let mut sources = vec![String::new()];
-    if let Some(value) = own(rt, options, "source")? {
+    if let Some(value) = get_own(rt, options, "source")? {
         if let Some(items) = Gc::<List>::exact(value) {
             let mut files = Vec::new();
             for item in array_items(items) {
@@ -387,7 +392,7 @@ fn read_options(rt: &mut Rt, options: Value) -> PyResult<Job> {
 /// TinyCC's runtime library, which x86-64 code needs for some conversions and which the
 /// embedded TinyCC does not link by itself (Bun compiles it into every `cc()` state too).
 #[cfg(target_arch = "x86_64")]
-const LIBTCC1: &str = include_str!("../../../../../tcc/tinycc/lib/libtcc1.c");
+const LIBTCC1: &str = include_str!("../../../../tcc/tinycc/lib/libtcc1.c");
 
 /// A failed compilation: Bun's `<n> errors while compiling <file>` and the diagnostics.
 fn compile_failure(rt: &mut Rt, file: &str, error: &tcc::Error) -> objects::Raised {
@@ -448,6 +453,7 @@ fn compile(rt: &mut Rt, job: &Job) -> PyResult<(tcc::Image, Vec<usize>)> {
     for include in &job.includes {
         compiler.add_sysinclude_path(Path::new(include));
     }
+    library::add_libc_symbols(&mut compiler);
     #[cfg(target_arch = "x86_64")]
     {
         compiler.define("NEEDS_COMPILER_RT_FUNCTIONS", Some("1"));
@@ -530,10 +536,11 @@ pub(super) fn cc(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         .zip(addresses)
         .map(|((symbol, signature), address)| (symbol, signature, address))
         .collect();
-    let (object, functions) = library::build_symbols(rt, &resolved, Style::Compiled, None)?;
+    let image = Rc::new(image);
+    let (object, functions) = library::build_symbols(rt, &resolved, Style::Compiled(&image), None)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, object);
-        let handle = library::new_library(rt, core::ptr::null_mut(), functions, Some(image))?;
+        let handle = library::new_library(rt, core::ptr::null_mut(), functions)?;
         library::pair(rt, handle, object)
     })
 }

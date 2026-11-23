@@ -36,7 +36,6 @@ use super::{
 use crate::VmThread;
 use crate::registry::StateKey;
 
-pub(super) use callback::{release_thread, run_threadsafe, threadsafe_queued, threadsafe_wait_handle};
 pub use cc::{ffi_cc_disabled, set_ffi_cc_disabled};
 
 /// The natives dict, built once per interpreter.

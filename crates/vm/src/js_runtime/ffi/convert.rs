@@ -27,10 +27,16 @@ use super::types::FfiType;
 /// `2^53 − 1`, the largest integer every double represents exactly.
 pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// The C strings a call made from JavaScript strings (`cstring` arguments); they live until
-/// the call returns.
+/// What a call's conversions keep until it returns: the C strings made from JavaScript
+/// strings (`cstring` arguments), and the argument slots read from views and
+/// `ArrayBuffer`s, which a later argument's conversion (a `valueOf`, a `ptr` getter) may
+/// detach, transfer or resize before the call.
 #[derive(Default)]
-pub(super) struct Arena(Vec<CString>);
+pub(super) struct Arena {
+    strings: Vec<CString>,
+    /// The caller's slot, the argument's type and its value (rooted by the caller).
+    spans: Vec<(*mut u64, FfiType, Value)>,
+}
 
 impl Arena {
     /// Copies `text` as a NUL-terminated string the arena owns; its address.
@@ -39,8 +45,24 @@ impl Arena {
         let bytes = text.split('\0').next().unwrap_or_default();
         let owned = CString::new(bytes).expect("no interior NUL");
         let address = owned.as_ptr() as u64;
-        self.0.push(owned);
+        self.strings.push(owned);
         address
+    }
+
+    /// Records that `*slot` holds the [`span_slot`] of `value` as a `ty` argument.
+    pub(super) fn track(&mut self, slot: *mut u64, ty: FfiType, value: Value) {
+        self.spans.push((slot, ty, value));
+    }
+
+    /// Rewrites every tracked slot from its value's current span, once the last argument
+    /// is converted.
+    pub(super) fn settle(&self) {
+        for &(slot, ty, value) in &self.spans {
+            if let Some(current) = span_slot(ty, value) {
+                // SAFETY: `track` received the caller's slot, live until its call returns.
+                unsafe { slot.write(current) };
+            }
+        }
     }
 }
 
@@ -127,6 +149,20 @@ fn view(value: Value) -> Option<(*mut u8, usize)> {
     buffers::view_bytes(&value)
 }
 
+/// The slot a view or an `ArrayBuffer` gives as an argument of type `ty`, read without
+/// running JavaScript: its data address for a `buffer` (views only) or a pointer, its byte
+/// length for a `buffer_length` (views only); `None` for any other value or type.
+pub(super) fn span_slot(ty: FfiType, value: Value) -> Option<u64> {
+    match ty {
+        FfiType::Buffer => view(value).map(|(data, _)| data as u64),
+        FfiType::BufferLength => view(value).map(|(_, length)| length as u64),
+        FfiType::Ptr | FfiType::CString | FfiType::Function => view(value)
+            .map(|(data, _)| data as u64)
+            .or_else(|| array_buffer(&value).map(|buffer| buffer.cell().data() as u64)),
+        _ => None,
+    }
+}
+
 fn is_string(value: Value) -> bool {
     Gc::<Str>::exact(value).is_some()
 }
@@ -186,10 +222,8 @@ pub(super) fn write_slot(rt: &mut Rt, ty: FfiType, value: Value, arena: Option<&
         FfiType::Ptr | FfiType::CString | FfiType::Function | FfiType::Buffer => {
             write_pointer(rt, ty, value, arena)
         }
-        FfiType::BufferLength => match view(value) {
-            Some((_, length)) => Ok(length as u64),
-            None => Err(type_error(rt, "bun:ffi 'buffer_length' argument must be a TypedArray or DataView")),
-        },
+        FfiType::BufferLength => span_slot(ty, value)
+            .ok_or_else(|| type_error(rt, "bun:ffi 'buffer_length' argument must be a TypedArray or DataView")),
         FfiType::NapiValue => Ok(value.to_bits()),
         FfiType::Void | FfiType::NapiEnv => Ok(0),
     }
@@ -238,10 +272,8 @@ fn narrow(ty: FfiType, bits: u64) -> u64 {
 
 fn write_pointer(rt: &mut Rt, ty: FfiType, value: Value, arena: Option<&mut Arena>) -> PyResult<u64> {
     if ty == FfiType::Buffer {
-        return match view(value) {
-            Some((data, _)) => Ok(data as u64),
-            None => Err(type_error(rt, "bun:ffi 'buffer' argument must be a TypedArray or DataView")),
-        };
+        return span_slot(ty, value)
+            .ok_or_else(|| type_error(rt, "bun:ffi 'buffer' argument must be a TypedArray or DataView"));
     }
     if value.is_none() || value.is_undefined() {
         if ty == FfiType::Function {
@@ -264,11 +296,8 @@ fn write_pointer(rt: &mut Rt, ty: FfiType, value: Value, arena: Option<&mut Aren
     if !value.is_heap() || symbols::is_symbol(rt, value) {
         return Err(cannot_convert(rt, ty));
     }
-    if let Some((data, _)) = view(value) {
-        return Ok(data as u64);
-    }
-    if let Some(buffer) = array_buffer(&value) {
-        return Ok(buffer.cell().data() as u64);
+    if let Some(slot) = span_slot(ty, value) {
+        return Ok(slot);
     }
     if let Some(text) = Gc::<Str>::exact(value) {
         if ty != FfiType::CString {
