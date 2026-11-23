@@ -2427,6 +2427,9 @@ impl Recorder {
         }
         let below_generators = self.frames.iter().any(|frame| frame.generator.is_some());
         let callee = Gc::<Function>::exact(function).ok_or(Abort("callee is not a function"))?;
+        if callee.code().jit_policy().contains(vm::code::JitPolicy::NO_INLINE) {
+            return Err(Abort("callee is not inlined (noInline)"));
+        }
         if callee.entry().is_null() {
             return Err(Abort("callee code is deferred"));
         }
@@ -6027,7 +6030,15 @@ impl TraceRecorder {
             link,
         };
         if let Some(backend) = self.backend.get() {
-            backend.install(engine, trace).map(drop)
+            let code = trace.start.code;
+            let began = std::time::Instant::now();
+            let installed = backend.install(engine, trace).map(drop);
+            let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            engine.tally(code, |counters| {
+                counters.compile_nanos = counters.compile_nanos.saturating_add(nanos);
+                counters.installed += u64::from(installed.is_ok());
+            });
+            installed
         } else {
             if self.dump & JIT_DUMP_IR != 0 {
                 let text = crate::listing::name_native_calls(&dump::dump(&trace.ir));

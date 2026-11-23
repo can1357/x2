@@ -748,7 +748,8 @@ impl Tier {
             words: code.at(0).addr(),
             exec,
             counters: vm::hot::COUNTERS,
-            deopt: self.deopt,
+            deopt: self.deopt
+                && !code.jit_policy().contains(vm::code::JitPolicy::NO_DEOPT_STRESS),
             list_iterator: self.list_iterator,
             numbers: self.numbers,
             range_iterator: self.range_iterator,

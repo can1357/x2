@@ -52,21 +52,22 @@
 use core::any::Any;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::hash::{BuildHasherDefault, Hasher};
+use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use abi::{
-    CALLER_BASE_SLOT, CallerBase, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, Handler, INFO_SLOT,
-    Ins, Op, RET_SLOT, Thread, Value,
+    CALLER_BASE_SLOT, CallerBase, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, GcHeader, Handler,
+    INFO_SLOT, Ins, Op, RET_SLOT, Thread, Value,
 };
 use gc::{CollectionKind, Liveness, Roots};
 use objects::string::Str;
 use objects::{Exc, Gc};
-use vm::code::Code;
+use vm::code::{Code, JitPolicy};
 use vm::frame::kbase_of;
 use vm::function::Function;
 use vm::jit_api::{
-    AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, NOT_ENTERED, PatchError, RESTART,
+    AnchorKind, CodeCounters, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, NOT_ENTERED, PatchError, RESTART,
     RecordSink, patch_anchor, unpatch_anchor,
 };
 use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC, JIT_DUMP_TRACE};
@@ -845,6 +846,9 @@ pub struct Engine {
     recording_began: Cell<u64>,
     /// Flushes because an object a trace held died ([`WEAK_FLUSH_MAX`]).
     weak_flushes: Cell<u32>,
+    /// Installs, aborts and compile time by code object address
+    /// ([`JitEngine::code_counters`]); entries of dead code objects go in `sweep_weak`.
+    code_counters: RefCell<WordMap<usize, CodeCounters>>,
     /// The objects each trace depends on and the traces' validity cells (`crate::deps`).
     deps: crate::deps::Deps,
     /// The baseline tier (`--baseline`, docs/design/baseline-tier.md); its function-entry
@@ -999,6 +1003,7 @@ impl Engine {
             recording: Cell::new(None),
             recording_began: Cell::new(0),
             weak_flushes: Cell::new(0),
+            code_counters: RefCell::new(WordMap::default()),
             deps: crate::deps::Deps::new(!options.knobs.nodeps),
             baseline: None,
         }
@@ -2384,6 +2389,11 @@ impl Engine {
         }
     }
 
+    /// Updates the [`CodeCounters`] of `code`.
+    pub(crate) fn tally(&self, code: Gc<Code>, update: impl FnOnce(&mut CodeCounters)) {
+        update(self.code_counters.borrow_mut().entry(code.header_ptr().addr().get()).or_default());
+    }
+
     /// Gives up the trace start `start` for `reason`: re-arms the anchor's hot counter with
     /// its penalty, or blacklists the anchor (LuaJIT `penalty_pc`).
     pub fn abort(&self, start: &TraceStart, reason: Abort) {
@@ -2417,6 +2427,7 @@ impl Engine {
             self.dump_trace(format_args!("loop nest at pc {} given up", start.anchor));
             self.nest_failed(start.pc.addr());
         }
+        self.tally(start.code, |counters| counters.aborts += 1);
         let random = self.random();
         let penalty = {
             let mut state = self.state.borrow_mut();
@@ -2487,6 +2498,9 @@ impl Engine {
                 counter.set(0);
             }
             self.rearm_exit(parent.trace, parent.exit, self.options.hotexit.max(1));
+        }
+        if let Some(trace) = &trace {
+            self.tally(trace.code, |counters| counters.aborts += 1);
         }
         {
             let mut state = self.state.borrow_mut();
@@ -4578,8 +4592,10 @@ impl JitEngine for Engine {
         }
         // The interpreter passes a loop header of `code`'s execution copy.
         let anchor = ((header.addr() - code.at(0).addr()) / size_of::<Ins>()) as u32;
-        if !code.has_flags(compiler::CodeFlags::OPTIMIZED) {
-            // Module and class bodies never trace (the recorder refuses them): no recording
+        if !code.has_flags(compiler::CodeFlags::OPTIMIZED)
+            || code.jit_policy().contains(JitPolicy::NO_TRACE)
+        {
+            // Module and class bodies (and code under `JitPolicy::NO_TRACE`) never trace (the recorder refuses them): no recording
             // start (each cost an attempt at import). The tier takes a loop that keeps
             // tripping; without the tier the counter parks.
             let Some(tier) = &self.baseline else {
@@ -4648,7 +4664,8 @@ impl JitEngine for Engine {
         // frame; its entry trace ends at a `YIELD`, the recorder's stitch.)
         let traces = ENTRY_TRACES
             && !self.options.knobs.noentry
-            && code.has_flags(compiler::CodeFlags::OPTIMIZED);
+            && code.has_flags(compiler::CodeFlags::OPTIMIZED)
+            && !code.jit_policy().contains(JitPolicy::NO_TRACE);
         // With the JIT on, a function's entry records a trace first; the baseline tier takes
         // the functions entry traces do not apply to and those the JIT gave up (a
         // blacklisted entry, see `park`), as with the JIT off.
@@ -4908,6 +4925,13 @@ impl JitEngine for Engine {
     }
 
     fn sweep_weak(&self, liveness: &Liveness<'_>) {
+        if let Ok(mut counters) = self.code_counters.try_borrow_mut() {
+            // The keys are headers of code objects, which never move.
+            counters.retain(|&addr, _| {
+                NonNull::new(addr as *mut GcHeader)
+                    .is_some_and(|object| liveness.is_object_live(object))
+            });
+        }
         if liveness.kind() != CollectionKind::Major {
             return;
         }
@@ -5037,6 +5061,14 @@ impl JitEngine for Engine {
     fn set_recording_allowed(&self, allowed: bool) {
         // `--jit-stress` records start-up code too: its coverage is the point.
         self.recording_allowed.set(allowed || self.options.stress);
+    }
+
+    fn code_counters(&self, code: Gc<Code>) -> CodeCounters {
+        self.code_counters
+            .borrow()
+            .get(&code.header_ptr().addr().get())
+            .copied()
+            .unwrap_or_default()
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -367,6 +367,12 @@ pub(crate) fn ascii_name(text: &Gc<Str>) -> Option<&str> {
     core::str::from_utf8(units).ok()
 }
 
+/// Return whether the string is the result of a concatenation (later appends may extend its
+/// buffer in place) rather than flat text from a literal, a slice or a conversion.
+pub fn is_concatenation(text: Gc<Str>) -> bool {
+    text.state.get() & (CONCAT | Str::PREFIX_FLAG) != 0
+}
+
 /// Return whether the string is an entry in the runtime's weak intern table.
 pub fn is_interned(text: Gc<Str>) -> bool {
     text.state.get() & INTERNED != 0

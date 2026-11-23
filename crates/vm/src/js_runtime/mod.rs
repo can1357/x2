@@ -33,6 +33,7 @@ mod host;
 mod host_asyncio;
 pub(crate) mod iterators;
 mod json;
+mod jsc;
 mod object_literal;
 pub(crate) mod lazy_globals;
 mod library;
@@ -1251,6 +1252,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:types" {
         return proxy::types_module(vm_of(rt));
+    }
+    if spec == "internal:jsc" {
+        return jsc::module(vm_of(rt));
     }
     if spec == "internal:commonjs" {
         return commonjs::bind(vm_of(rt), arg(args, 1));

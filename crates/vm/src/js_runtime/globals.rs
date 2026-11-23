@@ -2,7 +2,7 @@
 //! constructors, the `Error` family, `parseInt`/`parseFloat`/`isNaN`/`isFinite`.
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::Value;
 use objects::dict::{self, Dict};
@@ -781,15 +781,44 @@ fn math_hypot(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// The `Math.random` generator state (xorshift64*), seeded from the clock on first use.
 static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
+/// The seed `RANDOM_STATE` started from (`bun:jsc`'s `getRandomSeed`/`setRandomSeed`).
+static RANDOM_SEED: AtomicU32 = AtomicU32::new(0);
+
+/// The xorshift state a 32-bit seed starts: its SplitMix64 mix, never zero.
+fn seeded_state(seed: u32) -> u64 {
+    let mut z = u64::from(seed).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) | 1
+}
+
+/// The current `Math.random` state, seeding it from the clock on first use.
+fn random_state() -> u64 {
+    let state = RANDOM_STATE.load(Ordering::Relaxed);
+    if state != 0 {
+        return state;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x7F4A_7C15, |d| d.subsec_nanos() ^ (d.as_secs() as u32));
+    set_random_seed(nanos);
+    RANDOM_STATE.load(Ordering::Relaxed)
+}
+
+/// The seed of `Math.random`'s current sequence.
+pub(super) fn random_seed() -> u32 {
+    random_state();
+    RANDOM_SEED.load(Ordering::Relaxed)
+}
+
+/// Restarts `Math.random` from `seed`: the same seed gives the same sequence.
+pub(super) fn set_random_seed(seed: u32) {
+    RANDOM_SEED.store(seed, Ordering::Relaxed);
+    RANDOM_STATE.store(seeded_state(seed), Ordering::Relaxed);
+}
 
 fn math_random(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
-    let mut state = RANDOM_STATE.load(Ordering::Relaxed);
-    if state == 0 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0x9E37_79B9_7F4A_7C15, |d| u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or(1));
-        state = nanos | 1;
-    }
+    let mut state = random_state();
     state ^= state >> 12;
     state ^= state << 25;
     state ^= state >> 27;
@@ -1353,7 +1382,7 @@ static ERROR_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: error_init }),
     MethodDef::method("toString", NativeFn::NoArgs(error_text)),
     MethodDef::method("__str__", NativeFn::NoArgs(error_message)),
-    MethodDef::getter("stack", error_stack),
+    MethodDef::getset("stack", error_stack, error_set_stack),
     static_fn("isError", error_is_error),
     static_fn("captureStackTrace", error_capture_stack_trace),
 ];
@@ -1456,6 +1485,13 @@ fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let frames = crate::traceback::format_traceback_plain(super::vm_of(rt), traceback);
     let message = Gc::<Str>::exact(message).map_or_default(rust_text);
     new_str(rt, &format!("{message}\n{frames}"))
+}
+
+/// `error.stack = value` (a writable data property in V8 and JSC); `delete error.stack`
+/// leaves it `undefined`.
+fn error_set_stack(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
+    let captured = name(rt, "__js_stack__")?;
+    attribute::setattr(rt, this, captured, value.unwrap_or(Value::UNDEFINED))
 }
 
 /// Capture only code/offset pairs, not frames or locals. The default ten frames fit

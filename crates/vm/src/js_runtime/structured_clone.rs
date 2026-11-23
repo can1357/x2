@@ -153,14 +153,14 @@ fn detached(rt: &mut Rt) -> Raised {
 }
 
 /// Whether `value` is an ordinary JS dictionary: an exact dict or `JsProtoDict`.
-fn is_ordinary_dict(rt: &Rt, value: Value) -> bool {
+pub(super) fn is_ordinary_dict(rt: &Rt, value: Value) -> bool {
     Gc::<Dict>::exact(value).is_some()
         || (value.is_obj() && type_rt(rt, &JS_PROTO_DICT_TYPE) == Some(rt.type_of(value)))
 }
 
 /// Whether `value` is an instance of a JS class deriving from nothing but JS classes: an
 /// ordinary object whose only internal slots are its prototype and private elements.
-fn is_class_instance(rt: &Rt, value: Value) -> bool {
+pub(super) fn is_class_instance(rt: &Rt, value: Value) -> bool {
     if !value.is_obj() {
         return false;
     }

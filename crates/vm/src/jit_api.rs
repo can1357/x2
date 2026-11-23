@@ -271,8 +271,32 @@ pub trait JitEngine {
     /// Engines that always record keep the default, which does nothing.
     fn set_recording_allowed(&self, _allowed: bool) {}
 
+    /// The engine's tallies for traces anchored in `code` (`bun:jsc`'s compile counters).
+    fn code_counters(&self, _code: Gc<Code>) -> CodeCounters {
+        CodeCounters::default()
+    }
+
     /// The engine as `Any`, for its own crate to reach its concrete type.
     fn as_any(&self) -> &dyn Any;
+}
+
+/// What a JIT engine did for traces anchored in one code object ([`JitEngine::code_counters`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CodeCounters {
+    /// Traces installed (root and side traces).
+    pub installed: u64,
+    /// Recordings and installs given up.
+    pub aborts: u64,
+    /// Nanoseconds spent optimising, assembling and installing finished recordings.
+    pub compile_nanos: u64,
+}
+
+/// [`JitEngine::code_counters`] of `vm`'s engine; zeros without one.
+pub fn code_counters(vm: &VmThread, code: Gc<Code>) -> CodeCounters {
+    vm.jit_engine_ptr().map_or_else(CodeCounters::default, |engine| {
+        // SAFETY: a registered engine is a live box owned by `vm`'s interpreter.
+        unsafe { engine.as_ref() }.code_counters(code)
+    })
 }
 
 /// [`JitEngine::set_recording_allowed`] of `vm`'s engine, if one is registered.

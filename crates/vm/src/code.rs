@@ -113,6 +113,26 @@ use crate::state::{Quicken, VmThread};
 /// `co_flags` bit `types.coroutine` sets at run time (CPython's `CO_ITERABLE_COROUTINE`).
 pub const CO_ITERABLE_COROUTINE: u32 = 0x100;
 
+/// Tier controls a program sets on one code object (`bun:jsc`'s `noFTL`, `noInline` and
+/// `noOSRExitFuzzing`); the JIT engine and the baseline tier read them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct JitPolicy(pub u8);
+
+impl JitPolicy {
+    /// No trace is anchored in this code: it runs in the interpreter and the baseline tier.
+    pub const NO_TRACE: Self = Self(1);
+    /// Recordings do not inline calls of this code into another code's trace.
+    pub const NO_INLINE: Self = Self(2);
+    /// `--deopt-stress` leaves this code's baseline call sites alone.
+    pub const NO_DEOPT_STRESS: Self = Self(4);
+
+    /// Whether every bit of `other` is set.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
 /// [`Code::docstring_index`] of code without a docstring.
 pub const NO_DOCSTRING: u32 = u32::MAX;
 
@@ -596,6 +616,9 @@ pub struct Code {
     locals_slot: Cell<u8>,
     canon_words: Cell<u32>,
     blob_unit: Cell<u32>,
+    /// [`JitPolicy`] bits a program set on this code (`bun:jsc`'s tier controls); zero
+    /// from allocation.
+    jit_policy: Cell<u8>,
     /// The name of each attribute site (immutable descriptors the cache arrays are built from).
     attr_names: Table<NameIdx>,
     /// The name of each global site.
@@ -1865,6 +1888,28 @@ impl Code {
         let mask = self.hot.len() - 1;
         let slot = (self.at(header).addr() >> 2) & mask;
         self.block_table_ptr(&self.hot).wrapping_add(slot)
+    }
+
+    /// The tier controls a program set on this code ([`JitPolicy`]).
+    #[inline]
+    pub fn jit_policy(&self) -> JitPolicy {
+        JitPolicy(self.jit_policy.get())
+    }
+
+    /// Makes the next `ENTER` of this code trip its entry counter, so the JIT (or the
+    /// baseline tier) considers it at its next call (`bun:jsc`'s `optimizeNextInvocation`).
+    /// Code whose block is not built yet trips on its own schedule.
+    pub fn trip_next_entry(&self) {
+        if !self.block.get().is_null() {
+            // SAFETY: a built block starts with its K block header, which lives as long as
+            // the code object.
+            unsafe { *self.entry_counter() = 1 };
+        }
+    }
+
+    /// Adds `policy` to the tier controls of this code.
+    pub fn add_jit_policy(&self, policy: JitPolicy) {
+        self.jit_policy.set(self.jit_policy.get() | policy.0);
     }
 
     /// The function-entry hot counter, in the K block header ([`crate::hot`]).

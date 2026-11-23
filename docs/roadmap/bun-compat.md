@@ -304,6 +304,43 @@ largest work item in this roadmap.
 | `bun:sqlite` | 131 | 22 / 4,657 | `js/bun/sqlite` 3 | Built on the SQLite engine behind x2's `_sqlite3` |
 | `bun:jsc` | 75 | 21 / 38 | `js/bun/jsc` 18, `jsc-stress` 3 | `serialize`/`deserialize` (structured clone), `heapStats`, `memoryUsage`, `setTimeZone`, `drainMicrotasks`, `profile`, … Each JSC concept gets a defined x2 meaning; only internals with no counterpart are xfailed |
 
+**`bun:jsc` in x2** (lib/ts/bun/jsc.ts, natives in `internal:jsc`, crates/vm/src/js_runtime/jsc.rs;
+tests in crates/cli/tests/bun_jsc.rs). The module doc defines each export; in short:
+
+- **GC and heap.** `gcAndSweep`/`fullGC` run a full collection of crates/gc, `edenGC` a minor
+  one; all return `heapSize()`, the live heap bytes. `heapStats()` comes from
+  `_x2.heap_census()` (objects by x2 type name, slot and buffer bytes) and the collector's
+  committed and external bytes. Protected objects are x2's permanent roots: the global object
+  and `sys.modules`. `memoryUsage()` is RSS now and at peak, the collector's committed bytes now
+  and at peak, and major page faults. JSC's `mimalloc` statistics have no counterpart.
+- **Tiers.** Traces of the tracing JIT stand for DFG/FTL compiles: `numberOfDFGCompiles` counts
+  installed traces of a function's code, `reoptimizationRetryCount` its recording/install aborts,
+  `totalCompileTime` the milliseconds spent optimizing and assembling them (the engine's per-code
+  `CodeCounters`). `noFTL` = no traces in that code (`JitPolicy::NO_TRACE`), `noInline` = never
+  inlined into another trace, `noOSRExitFuzzing` = exempt from `--deopt-stress`,
+  `optimizeNextInvocation` = the next call trips the entry hot counter.
+- **Values.** `serialize`/`deserialize` (internal:serialize) write and read JSC's
+  SerializedScriptValue v14 wire format, byte-identical to Bun's for the shared types.
+  `isRope` = a string built by concatenation. `jscDescribe`/`jscDescribeArray` describe the x2
+  object (type, address, size). `setTimeZone` validates the zone, sets `TZ` and runs `tzset`.
+  `drainMicrotasks` is a microtask checkpoint. `get`/`setRandomSeed` restart `Math.random`.
+- **Sampling profiler.** A Python thread samples the JS thread's frames (`sys._current_frames`);
+  reports keep JSC's layout without its tier breakdown, frames have category `x2`.
+- **Absent facilities, as in a JSC build without them:** `startRemoteDebugger` throws (no remote
+  inspector), `codeCoverageForFile` throws "No source for file", `bytecodeOrderStats` and
+  `percentAvailableMemoryInUse` return null, `releaseWeakRefs` has no kept WeakRef targets.
+
+xfail candidates, reason "JSC internals": `heapStats-mimalloc.test.ts` (mimalloc statistics and
+dumps), `bun-jsc.test.ts` › "JsRef::Weak liveness" (`bun:internal-for-testing` cell addresses),
+› "sampling profiler report at exit" › `BUN_JSC_samplingProfilerPath` (a JSC option read at
+start-up; the `startSamplingProfiler(dir)` case passes), `common-strings.test.ts` (JSC's common
+string table), `exception-checks.test.ts` (JSC debug-build exception-check validation);
+`native-constructor-identity.test.ts` needs Windows. Not xfail, owned elsewhere:
+`bun-jsc.test.ts` › "setTimeZone" reads `Intl.DateTimeFormat` (x2 has no `Intl` yet); the
+CryptoKey serialize/deserialize cases need CryptoKey records (`CryptoKeyTag`) from the WebCrypto
+implementation; the RegExp case also runs `node:v8`, whose `serialize`/`deserialize` should wrap
+internal:serialize.
+
 ## P7 — Networking
 
 **Prerequisite:** the JS host loop waits on sockets. JsNodeHost found the host loop waits only on
