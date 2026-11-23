@@ -379,9 +379,13 @@ fn is_base_init(init: Value) -> bool {
 /// ordinary builtin exception `__new__` of a base of `ty` and `init` is
 /// `BaseException.__init__`, whose call `typeops::call_type` skips ([`init_is_redundant`]).
 pub(crate) fn constructs_directly(rt: &Rt, ty: Gc<Type>, new: Value, init: Value) -> bool {
-    if !is_base_init(init) {
-        return false;
-    }
+    is_base_init(init) && ordinary_new(rt, ty, new)
+}
+
+/// True when `new` is an ordinary builtin exception `__new__` (not `OSError`'s or an
+/// exception group's) of a base of `ty`: calling it with `ty` only allocates an instance
+/// holding the positional arguments.
+fn ordinary_new(rt: &Rt, ty: Gc<Type>, new: Value) -> bool {
     let Some(owner) = Gc::<descr::NativeFunction>::downcast(new).and_then(|new| new.owner()) else {
         return false;
     };
@@ -395,6 +399,15 @@ pub(crate) fn constructs_directly(rt: &Rt, ty: Gc<Type>, new: Value, init: Value
         && mro::is_subtype(ty, owner)
         && !is_subtype(rt, ty, BuiltinType::OSError)
         && !is_subtype(rt, ty, BuiltinType::BaseExceptionGroup)
+}
+
+/// True when `ty.__new__(ty, *args)` only allocates an exception instance holding `args`,
+/// whatever its `__init__` does afterwards (a class with its own initializer, such as the
+/// JS `Error` classes). Never runs Python or raises.
+#[inline]
+pub fn new_allocates(rt: &Rt, ty: Gc<Type>) -> bool {
+    ty.slot(crate::names::Slot::New)
+        .is_some_and(|new| ordinary_new(rt, ty, new))
 }
 
 /// True when calling the exception class `ty` only allocates an instance holding the
@@ -414,6 +427,8 @@ pub fn allocates_only(rt: &Rt, ty: Gc<Type>) -> bool {
 
 /// `C(*args)` for an exception class [`allocates_only`] accepted, unchanged since (its version
 /// guarded): the instance whose `args` is the tuple of `args`, without checking the class again.
+/// For a class only [`new_allocates`] accepted it is `C.__new__(C, *args)`: the caller runs
+/// the initializer.
 pub fn construct_allocating(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {
     construct_direct(rt, ty, args)
 }

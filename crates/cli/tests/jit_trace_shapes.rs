@@ -6,6 +6,8 @@
 //! the divisor varies; a `yield` boxes no dead 64-bit temporary; JS array destructuring,
 //! spread and `for … of` and Python starred unpacking record without a generic step; JS
 //! `g.next()` and Python `g.__next__()`/`g.send(x)` method calls inline the generator's body.
+//! The `jit_shape_js_error*.js` programs (outputs from node) construct built-in JS errors in
+//! the trace, without hot exits or start chains at the `new`.
 
 use std::process::Command;
 
@@ -342,4 +344,67 @@ fn python_generator_method_calls_inline_the_body() {
     for trace in steps {
         assert!(!trace.contains("CALLG"), "a generic step:\n{trace}");
     }
+}
+
+/// The `[jit] start side trace …` lines of `log` that start a side trace of a side trace at
+/// the pc that side trace started at: a guard failing at every start (a start chain).
+fn start_chains(log: &str) -> Vec<&str> {
+    let mut started = std::collections::HashMap::new();
+    let mut chains = Vec::new();
+    for line in log.lines() {
+        // `[jit] install side trace N of trace P exit E at pc C, …`
+        if let Some(rest) = line.strip_prefix("[jit] install side trace ")
+            && let Some((id, rest)) = rest.split_once(' ')
+            && let Some((_, pc)) = rest.split_once(" at pc ")
+        {
+            started.insert(id.to_owned(), pc.split(',').next().unwrap_or("").to_owned());
+        }
+        // `[jit] start side trace of trace P exit E at pc C`
+        if let Some(rest) = line.strip_prefix("[jit] start side trace of trace ")
+            && let Some((parent, rest)) = rest.split_once(' ')
+            && let Some((_, pc)) = rest.split_once(" at pc ")
+            && started.get(parent).is_some_and(|start| start == pc)
+        {
+            chains.push(line);
+        }
+    }
+    chains
+}
+
+/// `new RangeError(i)` thrown on every pass of a hot loop: the trace constructs each error
+/// itself (`js_new_error`, through the class's own `__new__`), so no guard after the `new`
+/// fails and no exit of the loop turns hot.
+#[test]
+fn a_hot_loop_constructs_builtin_errors_in_the_trace() {
+    let program = data!("jit_shape_js_error.js");
+    same_everywhere(program, "88890\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert!(
+        !log.contains("[jit] hot exit"),
+        "an exit of the loop turned hot:\n{log}"
+    );
+}
+
+/// The same error thrown from a function inlined two calls deep: the inlined frames' stack
+/// locations reach the error, and no side trace starts again where its parent started (the
+/// chain a helper declining at every pass grew).
+#[test]
+fn errors_constructed_in_inlined_frames_keep_their_stack() {
+    let program = data!("jit_shape_js_error_frames.js");
+    same_everywhere(program, "88890 d>c>main\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    let chains = start_chains(&log);
+    assert!(chains.is_empty(), "side traces chained at their start {chains:?}:\n{log}");
+}
+
+/// Every built-in Error class, constructed in a hot loop with each kind of primitive message
+/// and none, and an `Error` with a `cause`: the same names, messages, strings, classes and
+/// stack headings (node's) under every tier.
+#[test]
+fn builtin_errors_have_the_same_fields_under_every_tier() {
+    same_everywhere(
+        data!("jit_shape_js_error_fields.js"),
+        "35 224291674\nError|\"7\"|Error: 7|true|true|Error: 7\n\
+         Error|\"outer\"|Error: outer|true|true|Error: outer 5\n",
+    );
 }

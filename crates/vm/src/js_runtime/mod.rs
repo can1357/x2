@@ -33,7 +33,8 @@ mod fs_native;
 mod function_props;
 mod globals;
 pub use globals::{
-    builtin_string_conversion, exact_error_constructor, trace_error_message, trace_new_error,
+    builtin_string_conversion, exact_error_constructor, trace_error_constructor, trace_error_message,
+    trace_new_error,
 };
 mod host;
 mod host_asyncio;

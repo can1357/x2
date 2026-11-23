@@ -1700,7 +1700,7 @@ fn js_new(
     use vm::js_runtime::{self, JsNewPlan};
     let ctor = rec.value(insn.b);
     let rt = runtime(rec);
-    if insn.c <= 2 && js_runtime::exact_error_constructor(rt, ctor)
+    if insn.c <= 2 && js_runtime::trace_error_constructor(rt, ctor)
         && (insn.c == 1 || js_runtime::trace_error_message(rec.value(insn.b + 1)))
     {
         let intrinsic_ref = value_ref(rec, callee_slot)?;

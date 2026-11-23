@@ -2300,6 +2300,26 @@ pub fn exact_error_constructor(rt: &Rt, ctor: Value) -> bool {
     })
 }
 
+/// Whether the trace leaf [`trace_new_error`] constructs instances of `ctor`: an exact Error
+/// constructor whose `__new__` only allocates. Never runs Python or raises.
+pub fn trace_error_constructor(rt: &Rt, ctor: Value) -> bool {
+    exact_error_constructor(rt, ctor)
+        && Gc::<Type>::downcast(ctor).is_some_and(|class| objects::exceptions::new_allocates(rt, class))
+}
+
+/// True when reading `Error.stackTraceLimit` (each stack snapshot does) runs no code: it is a
+/// number in the class's own namespace, not an accessor a program defined.
+fn plain_stack_limit(rt: &mut Rt) -> PyResult<bool> {
+    let Some(error) = type_rt(rt, &JS_ERROR_TYPE) else {
+        return Ok(false);
+    };
+    let key = name(rt, "stackTraceLimit")?;
+    let Some(key) = Gc::<Str>::exact(key) else {
+        return Ok(false);
+    };
+    Ok(dict::get_str(type_namespace(error), key).is_some_and(|limit| number_of(limit).is_some()))
+}
+
 /// A message whose JS string conversion cannot call user code.
 pub fn trace_error_message(message: Value) -> bool {
     message.is_int() || message.is_float() || message.is_bool() || message.is_none()
@@ -2313,13 +2333,21 @@ pub fn trace_new_error(rt: &mut Rt, ctor: Value, message: Value, inline: Value) 
     if !trace_error_message(message) {
         return Ok(Value::MISSING);
     }
-    let new = rt.ty(BuiltinType::BaseException).slot(objects::Slot::New).expect("exception allocator");
+    // The class's own `__new__` (`Exception.__new__` for the JS classes), as `new` calls it:
+    // a base's `__new__` refuses a class whose nearest native `__new__` is another one.
+    let Some(class) = Gc::<Type>::downcast(ctor).filter(|&class| objects::exceptions::new_allocates(rt, class))
+    else {
+        return Ok(Value::MISSING);
+    };
+    if !plain_stack_limit(rt)? {
+        return Ok(Value::MISSING);
+    }
     let inline = Gc::<Tuple>::exact(inline).expect("recorded virtual frame locations");
     abi::rooted(rt, 1, |rt, roots| {
-        let instance = call::call_with_self(rt, new, ctor, &[], Value::NONE)?;
+        let instance = objects::exceptions::construct_allocating(rt, class, &[])?;
         roots.set(0, instance);
         init_error(rt, instance, &[message], tuple::as_slice(&inline))?;
-        Ok(instance)
+        Ok(roots[0])
     })
 }
 
