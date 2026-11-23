@@ -3,7 +3,8 @@
 use crate::arena::Census;
 
 pub(super) const DEFAULT_BUDGET: usize = 2 << 20;
-pub(super) const DEFAULT_MAX_BUDGET: usize = 8 << 20;
+// Only churn-driven adaptation reaches this ceiling; the starting budget stays small.
+pub(super) const DEFAULT_MAX_BUDGET: usize = 16 << 20;
 pub(super) const MAJOR_FLOOR: usize = 32 << 20;
 
 pub(super) struct Nursery {
@@ -44,7 +45,7 @@ impl Nursery {
         }
         self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
         let eighth = young.div_ceil(8);
-        if promoted >= young.div_ceil(4) && freed >= eighth {
+        if promoted >= eighth && freed >= eighth {
             // A mix of enough survivors to make promotion costly and enough garbage that
             // waiting longer might help. Near-total survival alone is not that evidence.
             self.streak = self.streak.max(0) + 1;
@@ -53,7 +54,7 @@ impl Nursery {
             }
         } else if surviving < eighth {
             self.streak = self.streak.min(0) - 1;
-            if self.streak == -8 {
+            if self.streak == -16 {
                 self.bytes = (self.bytes / 2).max(self.minimum);
                 self.streak = 0;
             }
@@ -126,22 +127,38 @@ mod tests {
     }
 
     #[test]
+    fn mixed_churn_grows_but_near_total_survival_alone_does_not() {
+        let mut nursery = adaptive();
+        for _ in 0..4 {
+            sample(&mut nursery, 100, 0, 0);
+        }
+        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
+        sample(&mut nursery, 12, 0, 88);
+        sample(&mut nursery, 12, 0, 88);
+        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
+        sample(&mut nursery, 13, 0, 87);
+        sample(&mut nursery, 13, 0, 87);
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
+    }
+
+    #[test]
     fn only_sustained_low_survival_shrinks_and_never_below_the_start() {
         let mut nursery = adaptive();
         nursery.grow();
         nursery.grow();
-        for _ in 0..7 {
+        nursery.grow();
+        for _ in 0..15 {
             sample(&mut nursery, 0, 0, 80);
         }
         assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET);
         sample(&mut nursery, 0, 10, 70);
         sample(&mut nursery, 0, 0, 80);
         assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET, "rescued bytes survived");
-        for _ in 0..7 {
+        for _ in 0..15 {
             sample(&mut nursery, 0, 0, 80);
         }
-        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
-        for _ in 0..16 {
+        assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET / 2);
+        for _ in 0..32 {
             sample(&mut nursery, 0, 0, 80);
         }
         assert_eq!(nursery.bytes, DEFAULT_BUDGET);

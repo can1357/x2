@@ -275,7 +275,7 @@ Dropping a `Heap` runs the release function of every object still allocated, exa
 | Item | Meaning |
 |---|---|
 | `struct HeapConfig { reserve_bytes: usize, budget_bytes: usize, max_budget_bytes: usize, major_growth_percent: u32, stress: bool, collect_at: Option<NonZeroU64>, verify: bool }` | `reserve_bytes`: address space for small-object arenas, which costs nothing until used (the small-object heap cannot outgrow it). `budget_bytes`: starting and minimum nursery size. `max_budget_bytes`: maximum nursery size; no greater than `budget_bytes` makes it fixed. `major_growth_percent`: how far the old generation may grow past its size after the last major before the next major cycle starts. `stress`: start in stress mode. `collect_at`: replace automatic pacing with one collection at an absolute allocation ordinal (see [Collection triggers](#collection-triggers)). `verify`: start in verify mode. |
-| `impl Default for HeapConfig` | `reserve_bytes` = 64 GiB, `budget_bytes` = 2 MiB, `max_budget_bytes` = 8 MiB. A positive `X2_NURSERY_KB` sets both budgets to that size in KiB. `major_growth_percent` = 50, `stress` = false, `collect_at` = `None`, `verify` = false. |
+| `impl Default for HeapConfig` | `reserve_bytes` = 64 GiB, `budget_bytes` = 2 MiB, `max_budget_bytes` = 16 MiB. A positive `X2_NURSERY_KB` sets both budgets to that size in KiB. `major_growth_percent` = 50, `stress` = false, `collect_at` = `None`, `verify` = false. |
 | `enum Stress { Off, On }` | Argument of `set_stress`. `On` runs a collection step at every allocation: a minor, or a 16-object marking slice during a major cycle; every eighth minor starts a major cycle. |
 | `struct HeapStats` | Counters; all fields are `pub` and the struct is `Copy`. |
 | `HeapStats::bytes_allocated: u64` | Bytes handed out since creation: slot sizes for small objects, whole pages for large ones. |
@@ -307,6 +307,7 @@ Dropping a `Heap` runs the release function of every object still allocated, exa
 | `struct Tracer` (`Default`) | Sink for references. |
 | `const fn Tracer::new() -> Tracer` | An empty tracer. |
 | `Tracer::value(&mut self, value: Value)` | Reports `value` if it is a heap value; immediates are ignored. |
+| `Tracer::shared_owner(&mut self, value: Value)` | Reports an immutable shared owner, such as a compact dict's key template. Repeated reports of the same owner can share one work item within a mark walk; other walks see every edge. |
 | `Tracer::values(&mut self, values: &[Value])` | Reports every heap value in the slice. |
 | `Tracer::object<T>(&mut self, object: *mut T)` | Reports an object pointer; null is ignored. |
 | `Tracer::buffer<T>(&mut self, buffer: *const T)` | Reports a heap buffer by the pointer `alloc_buffer`/`resize_buffer` returned, keeping it alive; null is ignored. The values kept in it are reported separately (`values`). |
@@ -350,15 +351,15 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 **Adaptive nursery.** Only an automatic minor whose pending allocation would exceed the
 budget in heap allocations alone contributes a sample, and only if at least half the
 budget was already allocated and the pending allocation is smaller than the budget.
-The budget doubles after two consecutive samples with at least a quarter of young bytes
+The budget doubles after two consecutive samples with at least an eighth of young bytes
 promoted and an eighth freed. Near-total survival alone does not grow it: the higher major
-floor already helps a heap that mainly retains objects. Eight consecutive samples with
+floor already helps a heap that mainly retains objects. Sixteen consecutive samples with
 less than an eighth surviving (including finalizer rescue) halve the budget. An automatic
 major also doubles the budget when those minors promoted at least one current nursery
 since the last major and the sweep frees at least half that many bytes of old objects.
 Old deaths are a proxy for premature promotion, not a per-object record of when they were
 promoted. Forced majors discard the accumulated promotion sample without resizing.
-The default bounds are 2–8 MiB. `X2_NURSERY_KB` fixes the budget and disables adaptation.
+The default bounds are 2–16 MiB. `X2_NURSERY_KB` fixes the budget and disables adaptation.
 `--gc-stress`, `--gc-at`, explicit collections, and the object cap keep their own triggers.
 
 `import gc` reports CPython's default thresholds `(2000, 10, 10)` without changing heap

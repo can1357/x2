@@ -117,7 +117,7 @@ unsafe impl HeapObject for Dict {
     fn trace(&self, tracer: &mut Tracer) {
         if self.inline() {
             // The template owns all key words, flags, count and indices.
-            tracer.value(self.literal_owner());
+            tracer.shared_owner(self.literal_owner());
             let count = self.key_table().embedded().used.get();
             for index in tracer.item_range(count) {
                 // SAFETY: every inline value is initialized before publishing MODE_INLINE.

@@ -56,6 +56,9 @@ pub struct Tracer {
     items: Range<usize>,
     /// The weak-key tables reported while marking, settled once it drains.
     ephemerons: Vec<(NonNull<GcHeader>, &'static EphemeronOps)>,
+    /// Last immutable shared owner reported during one uninterrupted mark walk.
+    shared_owner: Option<NonNull<GcHeader>>,
+    dedup_shared_owners: bool,
 }
 
 impl Default for Tracer {
@@ -90,6 +93,8 @@ impl Tracer {
             mode,
             items: 0..usize::MAX,
             ephemerons: Vec::new(),
+            shared_owner: None,
+            dedup_shared_owners: false,
         }
     }
 
@@ -143,6 +148,32 @@ impl Tracer {
         if value.is_heap() {
             self.object(value.as_ptr::<GcHeader>());
         }
+    }
+
+    /// Reports an immutable shared owner. During a collector mark walk, repeated
+    /// consecutive reports can share one pending or already processed reference. Other
+    /// graph walks must see every edge, including census and verifier walks.
+    #[inline]
+    pub fn shared_owner(&mut self, value: Value) {
+        if !self.dedup_shared_owners || !value.is_heap() {
+            self.value(value);
+            return;
+        }
+        let owner = NonNull::new(value.as_ptr::<GcHeader>()).expect("heap value is non-null");
+        if self.shared_owner != Some(owner) {
+            self.shared_owner = Some(owner);
+            self.pending.push(owner);
+        }
+    }
+
+    pub(crate) fn begin_shared_owner_dedup(&mut self) {
+        self.shared_owner = None;
+        self.dedup_shared_owners = true;
+    }
+
+    pub(crate) fn end_shared_owner_dedup(&mut self) {
+        self.dedup_shared_owners = false;
+        self.shared_owner = None;
     }
 
     /// Reports every heap value in `values`.
@@ -255,6 +286,35 @@ mod tests {
         }
         assert_eq!(reported, [0x3000, 0x2000, 0x1000]);
         assert!(tracer.pop().is_none());
+    }
+
+    #[test]
+    fn shared_owner_dedup_is_limited_to_one_mark_walk() {
+        let owner = ptr::without_provenance_mut::<GcHeader>(0x1000);
+        let value = Value::heap(Kind::Obj, owner);
+        for mut tracer in [Tracer::new(), Tracer::for_census(), Tracer::for_verifier()] {
+            tracer.shared_owner(value);
+            tracer.shared_owner(value);
+            assert_eq!(tracer.pending().len(), 2);
+        }
+
+        let mut tracer = Tracer::new();
+        tracer.begin_shared_owner_dedup();
+        tracer.shared_owner(value);
+        tracer.shared_owner(value);
+        assert_eq!(tracer.pending().len(), 1);
+        assert!(tracer.pop().is_some());
+        // Once popped, the collector has processed the owner in this same walk.
+        tracer.shared_owner(value);
+        assert!(tracer.pop().is_none());
+        tracer.end_shared_owner_dedup();
+        // The next slice or non-mark walk must report the edge again.
+        tracer.shared_owner(value);
+        assert!(tracer.pop().is_some());
+        tracer.begin_shared_owner_dedup();
+        tracer.shared_owner(value);
+        assert!(tracer.pop().is_some());
+        tracer.end_shared_owner_dedup();
     }
 
     #[test]

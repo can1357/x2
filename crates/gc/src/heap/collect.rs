@@ -1259,9 +1259,10 @@ impl Heap {
     fn mark(&mut self, tracer: &mut Tracer, walk: Mark, budget: usize) -> bool {
         let mut marked = 0;
         let mut last_type = ptr::null_mut();
+        tracer.begin_shared_owner_dedup();
         while marked < budget {
             let Some(object) = tracer.pop() else {
-                return true;
+                break;
             };
             let addr = object.addr().get();
             let (old, fresh) = self
@@ -1287,6 +1288,7 @@ impl Heap {
             }
             self.trace_fields(object, tracer);
         }
+        tracer.end_shared_owner_dedup();
         tracer.is_empty()
     }
 
