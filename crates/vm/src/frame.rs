@@ -905,26 +905,44 @@ unsafe fn return_py(st: &mut St, ret: FrameRet, value: Value) {
 
 /// The frame kinds that do not return into Python code in the same driver.
 ///
+/// An `ENTRY` frame's return (every call from Rust, a builtin's callback among them) is
+/// hot and needs no stack frame here; the generator and continuation returns, which do,
+/// run out of line.
+///
 /// # Safety
 /// As [`return_from`].
-#[cold]
 #[inline(never)]
 unsafe fn leave(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
     match ret.kind() {
-        FrameKind::Py => {
-            // SAFETY: caller contract.
-            unsafe { return_py(st, ret, value) };
-            Ctl::Next
-        }
         FrameKind::Entry => {
             // SAFETY: `st.th` is the running thread.
             pop_depth(unsafe { &mut *st.th });
             Ctl::Exit(value.to_bits())
         }
+        FrameKind::Py => {
+            // SAFETY: caller contract.
+            unsafe { return_py(st, ret, value) };
+            Ctl::Next
+        }
+        // SAFETY: caller contract.
+        _ => unsafe { leave_slow(st, ret, value) },
+    }
+}
+
+/// [`leave`] for a `GEN` or `CONT` frame.
+///
+/// # Safety
+/// As [`return_from`], for a `GEN` or `CONT` frame.
+#[cold]
+#[inline(never)]
+unsafe fn leave_slow(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
+    match ret.kind() {
         // SAFETY: caller contract; a GEN frame runs resumable code.
         FrameKind::Gen => unsafe { generator::finish(st, value) },
         // SAFETY: caller contract; a CONT frame's caller is a live frame.
         FrameKind::Cont => unsafe { return_cont(st, ret, value) },
+        // SAFETY: caller contract (the hot kinds return through `leave`).
+        FrameKind::Entry | FrameKind::Py => unsafe { leave(st, ret, value) },
     }
 }
 
@@ -1099,6 +1117,38 @@ impl EntryFrame {
     }
 }
 
+/// Copies a call's arguments into the first slots of a new frame at `base`. Callbacks pass
+/// a few arguments, where a `memcpy` call costs more than the stores.
+///
+/// # Safety
+/// `base` has room for `args.len()` slots that do not overlap `args`.
+#[inline(always)]
+pub(crate) unsafe fn write_args(base: *mut Value, args: &[Value]) {
+    // SAFETY: caller contract.
+    unsafe {
+        match *args {
+            [] => {}
+            [a] => base.write(a),
+            [a, b] => {
+                base.write(a);
+                base.add(1).write(b);
+            }
+            [a, b, c] => {
+                base.write(a);
+                base.add(1).write(b);
+                base.add(2).write(c);
+            }
+            [a, b, c, d] => {
+                base.write(a);
+                base.add(1).write(b);
+                base.add(2).write(c);
+                base.add(3).write(d);
+            }
+            _ => base.copy_from_nonoverlapping(args.as_ptr(), args.len()),
+        }
+    }
+}
+
 /// Pushes an entry frame.
 ///
 /// Pushes an `ENTRY` frame for `function` above the innermost frame's top and copies `args`
@@ -1126,7 +1176,7 @@ pub fn push_entry(
     }
     // SAFETY: the frame and its header fit the stack (checked above).
     unsafe {
-        base.copy_from_nonoverlapping(args.as_ptr(), args.len());
+        write_args(base, args);
         base.sub(FRAME_HEADER_SLOTS)
             .cast::<[Value; FRAME_HEADER_SLOTS]>()
             .write(entry_header(th, function, args.len()));

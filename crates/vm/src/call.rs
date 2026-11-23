@@ -291,7 +291,7 @@ impl JsEntry {
             if self.receiver != 0 {
                 base.write(Value::UNDEFINED);
             }
-            base.add(self.receiver).copy_from_nonoverlapping(args.as_ptr(), self.copied);
+            frame::write_args(base.add(self.receiver), &args[..self.copied]);
             for slot in self.receiver + self.copied..self.params {
                 base.add(slot).write(Value::UNDEFINED);
             }

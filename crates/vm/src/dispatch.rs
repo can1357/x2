@@ -1298,8 +1298,13 @@ macro_rules! drivers {
         /// leaves with [`STEP_EXIT`] when the thread wants another instantiation
         /// ([`recheck`]).
         ///
+        /// Never inlined: [`execute`] runs for every call from Rust (callbacks of
+        /// builtins), and an inlined instantiation would give it this driver's large stack
+        /// frame and register saves even when the threaded driver runs.
+        ///
         /// # Safety
         /// As [`execute`].
+        #[inline(never)]
         pub unsafe fn run_match<const STEP: bool, const MODE: u8>(initial: St) -> u64 {
             // A local copy: the parameter lives behind a pointer, the copy can live in
             // registers. Only spill copies of it are passed to out-of-line code.
