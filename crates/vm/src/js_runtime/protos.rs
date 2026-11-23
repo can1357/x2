@@ -13,9 +13,10 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, call, descr, instance, typeops};
 
 use super::array_props;
+use super::symbols::Matcher;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
-    function_text, get_prop, is_js_space, is_primitive, lookup_array_index as indexed_item,
+    MAX_ARRAY_LENGTH, function_text, get_prop, is_js_space, is_primitive, lookup_array_index as indexed_item,
     number_of, number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
     to_text,
 };
@@ -66,6 +67,21 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         let storage = Gc::<Dict>::exact(proto).expect("fresh dict");
         add_natives(&mut vm.rt, storage, defs)?;
         vm.set_state(key, proto);
+    }
+    // `Function.prototype` is itself a function named "" of length 0 (ECMA-262 §20.2.3);
+    // functions that delete their own `name` or `length` inherit these.
+    let function_proto = Gc::<Dict>::exact(vm.state(&JS_FUNCTION_PROTO_KEY)).expect("installed above");
+    for (text, value) in [("length", super::int_value(0)), ("name", super::name(&mut vm.rt, "")?)] {
+        let key = super::name(&mut vm.rt, text)?;
+        super::properties::save(&mut vm.rt, function_proto, key, super::properties::Property::data(value, false, false, true))?;
+    }
+    // Annex B: `trimLeft`/`trimRight` are the same functions as `trimStart`/`trimEnd`.
+    let strings = Gc::<Dict>::exact(vm.state(&JS_STRING_PROTO_KEY)).expect("installed String.prototype");
+    for (alias, original) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let original = super::name(&mut vm.rt, original)?;
+        let function = dict::lookup(&mut vm.rt, strings, original)?.expect("installed trim method");
+        let alias = super::name(&mut vm.rt, alias)?;
+        dict::setitem(&mut vm.rt, strings, alias, function)?;
     }
     let base = vm.rt.ty(BuiltinType::Object);
     let ty = typeops::new_static_type(&mut vm.rt, &typeops::StaticTypeSpec {
@@ -119,9 +135,72 @@ fn index_value(index: usize) -> Value {
     int_value(i64::try_from(index).unwrap_or(i64::MAX))
 }
 
-/// `this` as an exact list.
-fn this_list(rt: &mut Rt, args: &[Value]) -> PyResult<Gc<List>> {
-    Gc::<List>::downcast(args[0]).ok_or_else(|| type_error(rt, "Array.prototype method called on a non-array"))
+/// `LengthOfArrayLike(value)`: `ToLength(Get(value, "length"))`.
+fn length_of_array_like(rt: &mut Rt, value: Value) -> PyResult<f64> {
+    let key = super::name(rt, "length")?;
+    let length = get_prop(rt, value, key)?;
+    Ok(to_integer(rt, length)?.clamp(0.0, MAX_SAFE_INTEGER))
+}
+
+/// 2^53 − 1, the largest length of an array-like.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Whether `ArraySpeciesCreate(items, n)` is `ArrayCreate(n)`: `items` has no own
+/// `constructor`, the inherited one is `Array` (or, absent from `Array.prototype`, an
+/// `Object` without `@@species`), and `Array[Symbol.species]` is `Array` or absent. Only
+/// data properties are read; any accessor answers false, so the generic algorithm (which
+/// performs the observable reads) takes over.
+fn default_species(rt: &mut Rt, items: Gc<List>) -> PyResult<bool> {
+    // An instance of a class extending `Array` creates instances of its class.
+    if Gc::<List>::exact(items.value(rt)).is_none() {
+        return Ok(false);
+    }
+    let key = super::name(rt, "constructor")?;
+    if array_props::has_own(rt, items, key)? {
+        return Ok(false);
+    }
+    let mut constructor = Value::UNDEFINED;
+    for proto in [&JS_ARRAY_PROTO_KEY, &JS_OBJECT_PROTO_KEY] {
+        let Some(storage) = Gc::<Dict>::downcast(super::state_rt(rt, proto)) else { return Ok(false) };
+        match super::properties::own(rt, storage, key)? {
+            Some(property) if property.accessor() => return Ok(false),
+            Some(property) => {
+                constructor = property.value();
+                break;
+            }
+            None => {}
+        }
+    }
+    if constructor.is_undefined() || super::globals::is_object_ctor(rt, constructor) {
+        return Ok(true);
+    }
+    if !super::globals::is_array_ctor(rt, constructor) {
+        return Ok(false);
+    }
+    let species = super::symbols::species(rt);
+    let created = get_prop(rt, constructor, species)?;
+    Ok(created.is_undefined() || created.is_none() || created == constructor)
+}
+
+/// [`default_species`] for the receiver `args[0]` of a method that creates its result with
+/// `ArraySpeciesCreate`: the generic algorithm's result when the species is not `Array`.
+macro_rules! default_species_or {
+    ($rt:expr, $items:expr, $args:expr, $export:literal) => {
+        if !default_species($rt, $items)? {
+            return super::selfhosted::call($rt, $export, $args);
+        }
+    };
+}
+
+/// `this` (`args[0]`) as an array, or else the result of the method's generic algorithm
+/// (`internal:es-builtins` export `$export`, given the same arguments) for any other receiver.
+macro_rules! this_array {
+    ($rt:expr, $args:expr, $export:expr) => {
+        match Gc::<List>::downcast($args[0]) {
+            Some(items) => items,
+            None => return super::selfhosted::call($rt, $export, $args),
+        }
+    };
 }
 
 /// The item at `index`, or `undefined`.
@@ -201,20 +280,23 @@ fn callable(rt: &mut Rt, callback: Value) -> PyResult<Value> {
 
 pub(super) static ARRAY_METHODS: &[MethodDef] = &[
     method("push", array_push),
-    method("pop", array_pop),
-    method("shift", array_shift),
+    method("pop", array_pop).with_js_length(0),
+    method("shift", array_shift).with_js_length(0),
     method("unshift", array_unshift),
-    method("slice", array_slice),
-    method("copyWithin", array_copy_within),
-    method("splice", array_splice),
+    method("slice", array_slice).with_js_length(2),
+    method("copyWithin", array_copy_within).with_js_length(2),
+    method("splice", array_splice).with_js_length(2),
     method("concat", array_concat),
     method("join", array_join),
     method("indexOf", array_index_of),
     method("lastIndexOf", array_last_index_of),
     method("includes", array_includes),
-    method("reverse", array_reverse),
+    method("reverse", array_reverse).with_js_length(0),
     method("sort", array_sort),
     method("toSorted", array_to_sorted),
+    method("toReversed", array_to_reversed).with_js_length(0),
+    method("toSpliced", array_to_spliced).with_js_length(2),
+    method("with", array_with).with_js_length(2),
     method("map", array_map),
     method("filter", array_filter),
     method("reduce", array_reduce),
@@ -226,22 +308,23 @@ pub(super) static ARRAY_METHODS: &[MethodDef] = &[
     method("findLastIndex", array_find_last_index),
     method("some", array_some),
     method("every", array_every),
-    method("flat", array_flat),
+    method("flat", array_flat).with_js_length(0),
     method("flatMap", array_flat_map),
     method("fill", array_fill),
     method("at", array_at),
-    method("keys", array_keys),
-    method("values", array_values),
-    method("entries", array_entries),
-    method("toString", array_to_string),
+    method("keys", array_keys).with_js_length(0),
+    method("values", array_values).with_js_length(0),
+    method("entries", array_entries).with_js_length(0),
+    method("toString", array_to_string).with_js_length(0),
 ];
 
 fn array_push(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "push");
     array_push_items(rt, items, &args[1..])
 }
 
 pub(super) fn array_push_items(rt: &mut Rt, items: Gc<List>, args: &[Value]) -> PyResult<Value> {
+    check_growth(rt, items, args.len())?;
     if list::is_js_locked(items) {
         return array_props::locked_push(rt, items, args).map(index_value);
     }
@@ -254,8 +337,17 @@ pub(super) fn array_push_items(rt: &mut Rt, items: Gc<List>, args: &[Value]) -> 
     Ok(index_value(list::len(items)))
 }
 
+/// The `RangeError` of `push`/`unshift` growing an array past 2^32 − 1 elements, raised
+/// before any element moves.
+fn check_growth(rt: &mut Rt, items: Gc<List>, added: usize) -> PyResult<()> {
+    if list::len(items).saturating_add(added) > MAX_ARRAY_LENGTH {
+        return Err(range_error(rt, "Length exceeded the maximum array length"));
+    }
+    Ok(())
+}
+
 pub(super) fn array_pop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "pop");
     if list::is_js_locked(items) {
         return array_props::locked_pop(rt, items);
     }
@@ -269,7 +361,7 @@ pub(super) fn array_pop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 }
 
 fn array_shift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "shift");
     if list::is_js_locked(items) {
         return array_props::locked_shift(rt, items);
     }
@@ -286,7 +378,8 @@ fn array_shift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_unshift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "unshift");
+    check_growth(rt, items, args.len() - 1)?;
     if list::is_js_locked(items) {
         return array_props::locked_unshift(rt, items, &args[1..]).map(index_value);
     }
@@ -299,7 +392,8 @@ fn array_unshift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 pub(super) fn array_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "slice");
+    default_species_or!(rt, items, args, "slice");
     let len = list::len(items);
     let start = relative(rt, arg(args, 1), len, 0)?;
     let end = relative(rt, arg(args, 2), len, len)?;
@@ -308,7 +402,7 @@ pub(super) fn array_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 }
 
 fn array_copy_within(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "copyWithin");
     let len = list::len(items);
     let to = relative(rt, arg(args, 1), len, 0)?;
     let from = relative(rt, arg(args, 2), len, 0)?;
@@ -327,7 +421,8 @@ fn array_copy_within(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_splice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "splice");
+    default_species_or!(rt, items, args, "splice");
     let len = list::len(items);
     let start = relative(rt, arg(args, 1), len, 0)?;
     let delete = if args.len() < 2 {
@@ -338,8 +433,8 @@ fn array_splice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         clamped(rt, args[2], len - start, 0)?
     };
     let inserted = args.get(3..).unwrap_or_default();
-    if (len - delete).checked_add(inserted.len()).is_none_or(|n| n >= 1_usize << 32) {
-        return Err(range_error(rt, "Invalid array length"));
+    if (len - delete).checked_add(inserted.len()).is_none_or(|n| n > MAX_ARRAY_LENGTH) {
+        return Err(range_error(rt, "Length exceeded the maximum array length"));
     }
     let removed = copy_indexed_range(rt, items, start, delete)?;
     if list::is_js_locked(items) {
@@ -406,44 +501,73 @@ fn write_or_delete(rt: &mut Rt, items: Gc<List>, index: usize, value: Option<Val
 }
 
 fn array_concat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
-    let out = copy_indexed_range(rt, items, 0, list::len(items))?;
-    let target = Gc::<List>::exact(out).expect("fresh list");
-    for &value in &args[1..] {
-        if let Some(source) = Gc::<List>::downcast(value) {
-            if list::has_holes(source) {
-                append_indexed_range(rt, target, source, 0, list::len(source))?;
-            } else {
-                list::extend(rt, target, value)?;
+    let items = this_array!(rt, args, "concat");
+    default_species_or!(rt, items, args, "concat");
+    let spreadable = super::symbols::is_concat_spreadable(rt);
+    let out = list::with_capacity(rt, list::len(items))?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out.value(rt));
+        // `n`: the result's length so far, holes included.
+        let mut n = 0_usize;
+        for &value in args {
+            if !concat_spreadable(rt, value, spreadable)? {
+                if n >= MAX_ARRAY_LENGTH {
+                    return Err(range_error(rt, "Invalid array length"));
+                }
+                set_index(rt, out, n, value)?;
+                n += 1;
+                continue;
             }
-        } else {
-            list::append(rt, target, value)?;
+            if let Some(source) = Gc::<List>::downcast(value) {
+                let len = list::len(source);
+                if n + len > MAX_ARRAY_LENGTH {
+                    return Err(range_error(rt, "Invalid array length"));
+                }
+                if list::len(out) == n && !list::has_holes(source) && !list::is_js_locked(source) {
+                    list::extend(rt, out, value)?;
+                } else {
+                    resize_list(rt, out, n)?;
+                    append_indexed_range(rt, out, source, 0, len)?;
+                }
+                n += len;
+                continue;
+            }
+            let len = length_of_array_like(rt, value)?;
+            if n as f64 + len > MAX_ARRAY_LENGTH as f64 {
+                return Err(range_error(rt, "Invalid array length"));
+            }
+            for k in 0..len as usize {
+                let key = index_value(k);
+                if super::ops_helpers::has_property(rt, value, key)? {
+                    let element = super::ops_helpers::get_elem(rt, value, key)?;
+                    set_index(rt, out, n + k, element)?;
+                }
+            }
+            n += len as usize;
         }
-    }
-    Ok(out)
+        resize_list(rt, out, n)?;
+        Ok(roots[0])
+    })
 }
 
-/// `Array.prototype.join` as Rust text.
-pub fn join_text(rt: &mut Rt, items: Gc<List>, separator: &str) -> PyResult<String> {
-    join_range(rt, items, list::len(items), separator)
-}
-
-fn join_range(rt: &mut Rt, items: Gc<List>, len: usize, separator: &str) -> PyResult<String> {
-    let mut out = String::new();
-    for index in 0..len {
-        if index > 0 {
-            out.push_str(separator);
-        }
-        let value = get_item(rt, items, index)?;
-        if !value.is_none() && !value.is_undefined() {
-            out.push_str(&to_text(rt, value)?);
-        }
+/// `IsConcatSpreadable(value)`: its `Symbol.isConcatSpreadable` when defined, else whether
+/// it is an array.
+fn concat_spreadable(rt: &mut Rt, value: Value, key: Value) -> PyResult<bool> {
+    if is_primitive(value) || super::symbols::is_symbol(rt, value) {
+        return Ok(false);
     }
-    Ok(out)
+    let flag = get_prop(rt, value, key)?;
+    if !flag.is_undefined() {
+        return Ok(js_truthy(flag));
+    }
+    if super::proxy::is_proxy(rt, value) {
+        return super::proxy::is_array(rt, value);
+    }
+    Ok(super::arguments::is_array(rt, value))
 }
 
 pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "join");
     let len = list::len(items);
     let separator = match arg(args, 1) {
         v if v.is_undefined() => super::name(rt, ",")?,
@@ -454,7 +578,7 @@ pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
         // SAFETY: the fast path only reads exact strings and allocates, never invoking JS.
         let parts = unsafe { list::items_slice(&items) };
         if parts.iter().all(|&part| Gc::<Str>::exact(part).is_some()) {
-            return string::join_parts(rt, separator, parts);
+            return string::join_utf16(rt, separator, parts);
         }
     }
     // Keep coerced strings alive across later indexed getters and ToString hooks.
@@ -465,18 +589,17 @@ pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
             let part = if value.is_none() || value.is_undefined() { new_str(rt, "")? } else { js_to_string(rt, value)? };
             roots.set(index, part);
         }
-        string::join_parts(rt, separator, &roots[..len])
+        string::join_utf16(rt, separator, &roots[..len])
     })
 }
 
 fn array_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
-    let text = join_text(rt, items, ",")?;
-    new_str(rt, &text)
+    let _array = this_array!(rt, args, "toString");
+    array_join(rt, Value::NONE, &args[..1])
 }
 
 pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "indexOf");
     let len = list::len(items);
     if len == 0 {
         return Ok(int_value(-1));
@@ -486,7 +609,7 @@ pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
 }
 
 fn array_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "lastIndexOf");
     let len = list::len(items);
     if len == 0 {
         return Ok(int_value(-1));
@@ -514,7 +637,7 @@ fn index_of(rt: &mut Rt, items: Gc<List>, target: Value, indices: impl Iterator<
 }
 
 fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "includes");
     let len = list::len(items);
     if len == 0 {
         return Ok(Value::FALSE);
@@ -530,7 +653,7 @@ fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_reverse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "reverse");
     let len = list::len(items);
     if list::is_js_locked(items) {
         let mut values = Vec::with_capacity(len);
@@ -644,11 +767,11 @@ fn array_to_sorted(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
     let comparator = arg(args, 1);
     if !comparator.is_undefined() {
         callable(rt, comparator)?;
     }
+    let items = this_array!(rt, args, if copy { "toSorted" } else { "sort" });
     let captured_len = list::len(items);
     let dense = !list::has_holes(items) && !list::is_js_locked(items);
     if dense && captured_len > 1
@@ -764,7 +887,8 @@ fn sort_present(rt: &mut Rt, items: Gc<List>, comparator: Value, values: Gc<List
 }
 
 fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "map");
+    default_species_or!(rt, items, args, "map");
     let len = list::len(items);
     let callback = callable(rt, arg(args, 1))?;
     let this_arg = arg(args, 2);
@@ -783,7 +907,8 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "filter");
+    default_species_or!(rt, items, args, "filter");
     let len = list::len(items);
     let callback = callable(rt, arg(args, 1))?;
     let this_arg = arg(args, 2);
@@ -839,17 +964,17 @@ fn reduce_over(
 }
 
 fn array_reduce(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "reduce");
     reduce_over(rt, args, items, 0..list::len(items))
 }
 
 fn array_reduce_right(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "reduceRight");
     reduce_over(rt, args, items, (0..list::len(items)).rev())
 }
 
 fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "forEach");
     let len = list::len(items);
     let callback = callable(rt, arg(args, 1))?;
     let this_arg = arg(args, 2);
@@ -862,8 +987,17 @@ fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 /// The first index (in `indices` order) whose element satisfies the callback.
-fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value]) -> PyResult<Option<(usize, Value)>> {
-    let items = this_list(rt, args)?;
+/// [`find_position`]'s outcome: the generic algorithm's result for a receiver that is not
+/// an array, else the first matching index and element.
+enum Found {
+    Generic(Value),
+    At(Option<(usize, Value)>),
+}
+
+fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Found> {
+    let Some(items) = Gc::<List>::downcast(args[0]) else {
+        return super::selfhosted::call(rt, export, args).map(Found::Generic);
+    };
     let len = list::len(items);
     let callback = callable(rt, arg(args, 1))?;
     let this_arg = arg(args, 2);
@@ -874,40 +1008,52 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value]) -> PyResult<O
             let value = indexed_item(rt, items, index)?.unwrap_or(Value::UNDEFINED);
             roots.set(0, value);
             if js_truthy(visit(rt, callback, this_arg, value, index, args[0])?) {
-                return Ok(Some((index, roots[0])));
+                return Ok(Found::At(Some((index, roots[0]))));
             }
         }
-        Ok(None)
+        Ok(Found::At(None))
     })
 }
 
 fn array_find(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position::<false>(rt, args)?.map_or(Value::UNDEFINED, |(_, v)| v))
+    Ok(match find_position::<false>(rt, args, "find")? {
+        Found::Generic(result) => result,
+        Found::At(found) => found.map_or(Value::UNDEFINED, |(_, v)| v),
+    })
 }
 
 fn array_find_index(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position::<false>(rt, args)?.map_or_else(|| int_value(-1), |(i, _)| index_value(i)))
+    Ok(match find_position::<false>(rt, args, "findIndex")? {
+        Found::Generic(result) => result,
+        Found::At(found) => found.map_or_else(|| int_value(-1), |(i, _)| index_value(i)),
+    })
 }
 
 fn array_find_last(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position::<true>(rt, args)?.map_or(Value::UNDEFINED, |(_, v)| v))
+    Ok(match find_position::<true>(rt, args, "findLast")? {
+        Found::Generic(result) => result,
+        Found::At(found) => found.map_or(Value::UNDEFINED, |(_, v)| v),
+    })
 }
 
 fn array_find_last_index(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position::<true>(rt, args)?.map_or_else(|| int_value(-1), |(i, _)| index_value(i)))
+    Ok(match find_position::<true>(rt, args, "findLastIndex")? {
+        Found::Generic(result) => result,
+        Found::At(found) => found.map_or_else(|| int_value(-1), |(i, _)| index_value(i)),
+    })
 }
 
 fn array_some(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    array_test::<true>(rt, args)
+    array_test::<true>(rt, args, "some")
 }
 
 fn array_every(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    array_test::<false>(rt, args)
+    array_test::<false>(rt, args, "every")
 }
 
 /// Finds a present index whose predicate has the requested truth value.
-fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Value> {
+    let items = this_array!(rt, args, export);
     let len = list::len(items);
     let callback = callable(rt, arg(args, 1))?;
     let this_arg = arg(args, 2);
@@ -934,7 +1080,8 @@ fn flatten_into(rt: &mut Rt, out: Gc<List>, source: Gc<List>, len: usize, depth:
 }
 
 fn array_flat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "flat");
+    default_species_or!(rt, items, args, "flat");
     let len = list::len(items);
     let depth = if arg(args, 1).is_undefined() { 1.0 } else { to_integer(rt, args[1])? };
     let out = list::with_capacity(rt, 0)?;
@@ -943,7 +1090,8 @@ fn array_flat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_flat_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "flatMap");
+    default_species_or!(rt, items, args, "flatMap");
     let len = list::len(items);
     let callback = callable(rt, arg(args, 1))?;
     let this_arg = arg(args, 2);
@@ -965,7 +1113,7 @@ fn array_flat_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_fill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "fill");
     let len = list::len(items);
     let start = relative(rt, arg(args, 2), len, 0)?;
     let end = relative(rt, arg(args, 3), len, len)?;
@@ -981,7 +1129,7 @@ fn array_fill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
+    let items = this_array!(rt, args, "at");
     let len = list::len(items) as f64;
     let n = to_integer(rt, arg(args, 1))?;
     let at = if n < 0.0 { len + n } else { n };
@@ -989,6 +1137,80 @@ fn array_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(Value::UNDEFINED);
     }
     get_item(rt, items, at as usize)
+}
+
+/// `ArrayCreate(length)` for the copying methods: a `RangeError` past 2^32 − 1.
+fn array_create(rt: &mut Rt, length: f64) -> PyResult<Gc<List>> {
+    if length > MAX_ARRAY_LENGTH as f64 {
+        return Err(range_error(rt, "Array length must be a positive integer of safe magnitude."));
+    }
+    list::with_capacity(rt, length as usize)
+}
+
+/// Appends `Get(items, k)` for each `k` of `indices` to `out` (holes read as `undefined`).
+fn append_gets(rt: &mut Rt, out: Gc<List>, items: Gc<List>, indices: impl Iterator<Item = usize>) -> PyResult<()> {
+    for index in indices {
+        let value = get_item(rt, items, index)?;
+        list::append(rt, out, value)?;
+    }
+    Ok(())
+}
+
+fn array_to_reversed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let items = this_array!(rt, args, "toReversed");
+    let len = list::len(items);
+    let out = array_create(rt, len as f64)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out.value(rt));
+        append_gets(rt, out, items, (0..len).rev())?;
+        Ok(roots[0])
+    })
+}
+
+fn array_to_spliced(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let items = this_array!(rt, args, "toSpliced");
+    let len = list::len(items);
+    let start = relative(rt, arg(args, 1), len, 0)?;
+    let skip = if args.len() < 2 {
+        0
+    } else if args.len() < 3 {
+        len - start
+    } else {
+        clamped(rt, args[2], len - start, 0)?
+    };
+    let inserted = args.get(3..).unwrap_or_default();
+    let new_len = (len - skip) as f64 + inserted.len() as f64;
+    if new_len > MAX_SAFE_INTEGER {
+        return Err(type_error(rt, "Array too large"));
+    }
+    let out = array_create(rt, new_len)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out.value(rt));
+        append_gets(rt, out, items, 0..start)?;
+        list::extend_from_slice(rt, out, inserted)?;
+        append_gets(rt, out, items, start + skip..len)?;
+        Ok(roots[0])
+    })
+}
+
+fn array_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let items = this_array!(rt, args, "withAt");
+    let len = list::len(items);
+    let relative = to_integer(rt, arg(args, 1))?;
+    let actual = if relative >= 0.0 { relative } else { len as f64 + relative };
+    if actual < 0.0 || actual >= len as f64 {
+        return Err(range_error(rt, "Array index out of range"));
+    }
+    let actual = actual as usize;
+    let value = arg(args, 2);
+    let out = array_create(rt, len as f64)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out.value(rt));
+        append_gets(rt, out, items, 0..actual)?;
+        list::append(rt, out, value)?;
+        append_gets(rt, out, items, actual + 1..len)?;
+        Ok(roots[0])
+    })
 }
 
 /// `Array.prototype.values()` and friends.
@@ -1007,10 +1229,15 @@ pub const ARRAY_ITER_VALUES: i64 = ArrayIteration::Value as i64;
 #[repr(i64)]
 enum ArrayIteration { Key, Value, Entry }
 
-fn array_iterator(rt: &mut Rt, items: Gc<List>, kind: ArrayIteration) -> PyResult<Value> {
+/// An Array Iterator over `source`: an array, or any other object read through `length`
+/// and its indices (`CreateArrayIterator`).
+fn array_iterator(rt: &mut Rt, source: Value, kind: ArrayIteration) -> PyResult<Value> {
     let ty = registered(rt, &ARRAY_ITER_TYPE)?;
-    let iter = instance::new(rt, ty)?;
-    instance::set_field(rt, iter, ARRAY_ITER_SOURCE, items.value(rt));
+    let iter = abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, source);
+        instance::new(rt, ty)
+    })?;
+    instance::set_field(rt, iter, ARRAY_ITER_SOURCE, source);
     instance::set_field(rt, iter, ARRAY_ITER_INDEX, int_value(0));
     instance::set_field(rt, iter, ARRAY_ITER_KIND, int_value(kind as i64));
     Ok(iter)
@@ -1028,13 +1255,21 @@ pub fn array_iterator_type(rt: &Rt) -> Option<Gc<Type>> {
 }
 
 pub(super) fn array_value_iterator(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
-    array_iterator(rt, items, ArrayIteration::Value)
+    let source = items.value(rt);
+    array_iterator(rt, source, ArrayIteration::Value)
 }
 
 fn array_iter_next(rt: &mut Rt, iter: Value) -> PyResult<Option<Value>> {
-    let Some(items) = Gc::<List>::downcast(instance::field(rt, iter, ARRAY_ITER_SOURCE)) else { return Ok(None) };
+    let source = instance::field(rt, iter, ARRAY_ITER_SOURCE);
+    if source.is_none() || source.is_unbound() {
+        return Ok(None);
+    }
     let index = instance::field(rt, iter, ARRAY_ITER_INDEX).as_int() as usize;
-    if index >= list::len(items) {
+    let len = match Gc::<List>::downcast(source) {
+        Some(items) => list::len(items),
+        None => length_of_array_like(rt, source)? as usize,
+    };
+    if index >= len {
         instance::set_field(rt, iter, ARRAY_ITER_SOURCE, Value::NONE);
         return Ok(None);
     }
@@ -1043,7 +1278,10 @@ fn array_iter_next(rt: &mut Rt, iter: Value) -> PyResult<Option<Value>> {
     if kind == ArrayIteration::Key as i64 {
         return Ok(Some(index_value(index)));
     }
-    let value = get_item(rt, items, index)?;
+    let value = match Gc::<List>::downcast(source) {
+        Some(items) => get_item(rt, items, index)?,
+        None => super::ops_helpers::get_elem(rt, source, index_value(index))?,
+    };
     if kind == ArrayIteration::Entry as i64 {
         return list::from_slice(rt, &[index_value(index), value]).map(Some);
     }
@@ -1055,19 +1293,28 @@ fn array_next_object(rt: &mut Rt, iter: Value) -> PyResult<Value> {
     super::iterator_result(rt, value.unwrap_or(Value::UNDEFINED), value.is_none())
 }
 
+/// `this` for `keys`/`values`/`entries`: `RequireObjectCoercible`.
+fn iteration_source(rt: &mut Rt, args: &[Value], method: &str) -> PyResult<Value> {
+    let this = args[0];
+    if this.is_none() || this.is_undefined() {
+        return Err(type_error(rt, format_args!("Array.prototype.{method} requires that |this| not be null or undefined")));
+    }
+    Ok(this)
+}
+
 fn array_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
-    array_iterator(rt, items, ArrayIteration::Key)
+    let source = iteration_source(rt, args, "keys")?;
+    array_iterator(rt, source, ArrayIteration::Key)
 }
 
 fn array_values(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
-    array_value_iterator(rt, items)
+    let source = iteration_source(rt, args, "values")?;
+    array_iterator(rt, source, ArrayIteration::Value)
 }
 
 fn array_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let items = this_list(rt, args)?;
-    array_iterator(rt, items, ArrayIteration::Entry)
+    let source = iteration_source(rt, args, "entries")?;
+    array_iterator(rt, source, ArrayIteration::Entry)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1078,24 +1325,39 @@ pub(super) static STRING_METHODS: &[MethodDef] = &[
     method("charAt", string_char_at),
     method("charCodeAt", string_char_code_at),
     method("codePointAt", string_code_point_at),
-    method("slice", string_slice),
-    method("substring", string_substring),
-    method("substr", string_substr),
+    method("slice", string_slice).with_js_length(2),
+    method("substring", string_substring).with_js_length(2),
+    method("substr", string_substr).with_js_length(2),
     method("indexOf", string_index_of),
     method("lastIndexOf", string_last_index_of),
     method("includes", string_includes),
     method("startsWith", string_starts_with),
     method("endsWith", string_ends_with),
-    method("split", string_split),
-    method("trim", string_trim),
-    method("trimStart", string_trim_start),
-    method("trimEnd", string_trim_end),
-    method("toUpperCase", string_upper),
-    method("toLowerCase", string_lower),
-    method("toLocaleUpperCase", string_upper),
-    method("toLocaleLowerCase", string_lower),
-    method("replace", string_replace),
-    method("replaceAll", string_replace_all),
+    method("split", string_split).with_js_length(2),
+    method("trim", string_trim).with_js_length(0),
+    method("trimStart", string_trim_start).with_js_length(0),
+    method("trimEnd", string_trim_end).with_js_length(0),
+    method("isWellFormed", string_is_well_formed).with_js_length(0),
+    method("toWellFormed", string_to_well_formed).with_js_length(0),
+    method("anchor", string_anchor),
+    method("big", string_big).with_js_length(0),
+    method("blink", string_blink).with_js_length(0),
+    method("bold", string_bold).with_js_length(0),
+    method("fixed", string_fixed).with_js_length(0),
+    method("fontcolor", string_fontcolor),
+    method("fontsize", string_fontsize),
+    method("italics", string_italics).with_js_length(0),
+    method("link", string_link),
+    method("small", string_small).with_js_length(0),
+    method("strike", string_strike).with_js_length(0),
+    method("sub", string_sub).with_js_length(0),
+    method("sup", string_sup).with_js_length(0),
+    method("toUpperCase", string_upper).with_js_length(0),
+    method("toLowerCase", string_lower).with_js_length(0),
+    method("toLocaleUpperCase", string_upper).with_js_length(0),
+    method("toLocaleLowerCase", string_lower).with_js_length(0),
+    method("replace", string_replace).with_js_length(2),
+    method("replaceAll", string_replace_all).with_js_length(2),
     method("repeat", string_repeat),
     method("padStart", string_pad_start),
     method("padEnd", string_pad_end),
@@ -1105,9 +1367,9 @@ pub(super) static STRING_METHODS: &[MethodDef] = &[
     method("matchAll", string_match_all),
     method("search", string_search),
     method("localeCompare", string_locale_compare),
-    method("normalize", string_value_of),
-    method("toString", string_value_of),
-    method("valueOf", string_value_of),
+    method("normalize", string_normalize).with_js_length(0),
+    method("toString", string_value_of).with_js_length(0),
+    method("valueOf", string_value_of).with_js_length(0),
 ];
 
 /// `this` coerced to a string value.
@@ -1231,7 +1493,10 @@ enum Search { Includes, Starts, Ends }
 
 fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value> {
     let text = this_str(rt, args)?;
-    if is_regexp(rt, arg(args, 1)) { return Err(type_error(rt, "First argument must not be a regular expression")); }
+    if is_regexp_like(rt, arg(args, 1))? {
+        let method = match mode { Search::Includes => "includes", Search::Starts => "startsWith", Search::Ends => "endsWith" };
+        return Err(type_error(rt, format_args!("Argument to String.prototype.{method} cannot be a RegExp")));
+    }
     let needle = Gc::<Str>::exact(js_to_string(rt, arg(args, 1))?).expect("ToString returns a string");
     let len = string::utf16_len(text);
     let pos = clamped(rt, arg(args, 2), len, if matches!(mode, Search::Ends) { len } else { 0 })?;
@@ -1258,6 +1523,9 @@ fn string_starts_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 fn string_ends_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Ends) }
 
 pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = delegate_to_matcher(rt, args, Matcher::Split, "split", &[arg(args, 2)])? {
+        return Ok(result);
+    }
     let this = this_str(rt, args)?;
     let separator = arg(args, 1);
     let limit = if arg(args, 2).is_undefined() {
@@ -1494,10 +1762,28 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
 }
 
 fn string_replace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = delegate_to_matcher(rt, args, Matcher::Replace, "replace", &[arg(args, 2)])? {
+        return Ok(result);
+    }
     replace_string(rt, args, false)
 }
 
 fn string_replace_all(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let pattern = arg(args, 1);
+    if !is_regexp(rt, pattern) && is_regexp_like(rt, pattern)? {
+        let key = super::name(rt, "flags")?;
+        let flags = get_prop(rt, pattern, key)?;
+        if flags.is_none() || flags.is_undefined() {
+            return Err(type_error(rt, "String.prototype.replaceAll argument must not be a non-global regular expression"));
+        }
+        let flags = to_text(rt, flags)?;
+        if !flags.contains('g') {
+            return Err(type_error(rt, "String.prototype.replaceAll argument must not be a non-global regular expression"));
+        }
+    }
+    if let Some(result) = delegate_to_matcher(rt, args, Matcher::Replace, "replaceAll", &[arg(args, 2)])? {
+        return Ok(result);
+    }
     replace_string(rt, args, true)
 }
 
@@ -1560,7 +1846,7 @@ fn string_concat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         let sep = new_str(rt, "")?;
         roots.set(args.len(), sep);
-        string::join_parts(rt, Gc::<Str>::exact(sep).expect("empty string"), &roots[..args.len()])
+        string::join_utf16(rt, Gc::<Str>::exact(sep).expect("empty string"), &roots[..args.len()])
     })
 }
 
@@ -1573,18 +1859,218 @@ fn string_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn string_match(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = delegate_to_matcher(rt, args, Matcher::Match, "match", &[])? {
+        return Ok(result);
+    }
     let this = this_str(rt, args)?.value(rt);
     regexp_match(rt, arg(args, 1), this)
 }
 
 fn string_match_all(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = delegate_to_matcher(rt, args, Matcher::MatchAll, "matchAll", &[])? {
+        return Ok(result);
+    }
     let this = this_str(rt, args)?.value(rt);
     super::regexp::regexp_match_all(rt, arg(args, 1), this)
 }
 
 fn string_search(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = delegate_to_matcher(rt, args, Matcher::Search, "search", &[])? {
+        return Ok(result);
+    }
     let this = this_str(rt, args)?.value(rt);
     regexp_search(rt, arg(args, 1), this)
+}
+
+/// `RequireObjectCoercible(this)` of `String.prototype.<method>`.
+fn require_coercible(rt: &mut Rt, this: Value, method: &str) -> PyResult<()> {
+    if this.is_none() || this.is_undefined() {
+        return Err(type_error(rt, format_args!("String.prototype.{method} requires that |this| not be null or undefined")));
+    }
+    Ok(())
+}
+
+/// The protocol step of `match`/`matchAll`/`replace`/`replaceAll`/`search`/`split`: an
+/// object argument (`args[1]`, not a native RegExp, whose own methods the RegExp engine
+/// runs) with a `Symbol.<which>` method answers with `method.call(argument, this, ...rest)`;
+/// the receiver is not converted to a string.
+fn delegate_to_matcher(rt: &mut Rt, args: &[Value], which: Matcher, method: &str, rest: &[Value]) -> PyResult<Option<Value>> {
+    require_coercible(rt, args[0], method)?;
+    let target = arg(args, 1);
+    if is_primitive(target) || super::symbols::is_symbol(rt, target) || is_regexp(rt, target) {
+        return Ok(None);
+    }
+    let key = super::symbols::matcher(rt, which);
+    let matcher = get_prop(rt, target, key)?;
+    if matcher.is_undefined() || matcher.is_none() {
+        return Ok(None);
+    }
+    callable(rt, matcher)?;
+    let mut call_args = Vec::with_capacity(1 + rest.len());
+    call_args.push(args[0]);
+    call_args.extend_from_slice(rest);
+    call_this(rt, matcher, target, &call_args).map(Some)
+}
+
+/// `IsRegExp(value)`: a `Symbol.match` property decides when defined, else whether it is a
+/// native RegExp.
+fn is_regexp_like(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    if is_primitive(value) || super::symbols::is_symbol(rt, value) {
+        return Ok(false);
+    }
+    let key = super::symbols::matcher(rt, Matcher::Match);
+    let matcher = get_prop(rt, value, key)?;
+    if !matcher.is_undefined() {
+        return Ok(js_truthy(matcher));
+    }
+    Ok(is_regexp(rt, value))
+}
+
+/// Whether `units` holds no lone surrogate.
+fn well_formed(units: &[u16]) -> bool {
+    char::decode_utf16(units.iter().copied()).all(|unit| unit.is_ok())
+}
+
+fn string_is_well_formed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
+    if string::unit_width(text) == 1 {
+        return Ok(Value::TRUE);
+    }
+    Ok(Value::from_bool(well_formed(&utf16_units(text))))
+}
+
+fn string_to_well_formed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
+    if string::unit_width(text) == 1 {
+        return Ok(text.value(rt));
+    }
+    let units = utf16_units(text);
+    if well_formed(&units) {
+        return Ok(text.value(rt));
+    }
+    let fixed: Vec<u16> = char::decode_utf16(units.iter().copied())
+        .flat_map(|unit| {
+            let mut buffer = [0_u16; 2];
+            let encoded = unit.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf16(&mut buffer);
+            let mut pair = [None, None];
+            for (slot, &unit) in pair.iter_mut().zip(encoded.iter()) {
+                *slot = Some(unit);
+            }
+            pair.into_iter().flatten()
+        })
+        .collect();
+    from_utf16(rt, &fixed)
+}
+
+/// `CreateHTML(this, tag, attribute, value)` (Annex B.2.2.2.1): `<tag attribute="value">S</tag>`
+/// with `"` in the value escaped as `&quot;`.
+fn create_html(rt: &mut Rt, args: &[Value], method: &str, tag: &str, attribute: Option<&str>) -> PyResult<Value> {
+    require_coercible(rt, args[0], method)?;
+    let text = this_str(rt, args)?;
+    let mut out: Vec<u16> = Vec::with_capacity(string::len(text) + 2 * tag.len() + 5);
+    out.push(u16::from(b'<'));
+    out.extend(tag.encode_utf16());
+    if let Some(attribute) = attribute {
+        let value = units_of(rt, arg(args, 1))?;
+        out.push(u16::from(b' '));
+        out.extend(attribute.encode_utf16());
+        out.extend("=\"".encode_utf16());
+        for unit in value {
+            if unit == u16::from(b'"') {
+                out.extend("&quot;".encode_utf16());
+            } else {
+                out.push(unit);
+            }
+        }
+        out.push(u16::from(b'"'));
+    }
+    out.push(u16::from(b'>'));
+    out.extend(utf16_units(text));
+    out.extend("</".encode_utf16());
+    out.extend(tag.encode_utf16());
+    out.push(u16::from(b'>'));
+    from_utf16(rt, &out)
+}
+
+fn string_anchor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "anchor", "a", Some("name"))
+}
+
+fn string_big(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "big", "big", None)
+}
+
+fn string_blink(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "blink", "blink", None)
+}
+
+fn string_bold(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "bold", "b", None)
+}
+
+fn string_fixed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "fixed", "tt", None)
+}
+
+fn string_fontcolor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "fontcolor", "font", Some("color"))
+}
+
+fn string_fontsize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "fontsize", "font", Some("size"))
+}
+
+fn string_italics(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "italics", "i", None)
+}
+
+fn string_link(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "link", "a", Some("href"))
+}
+
+fn string_small(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "small", "small", None)
+}
+
+fn string_strike(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "strike", "strike", None)
+}
+
+fn string_sub(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "sub", "sub", None)
+}
+
+fn string_sup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    create_html(rt, args, "sup", "sup", None)
+}
+
+/// `String.prototype.normalize(form = "NFC")` over the string's code points (lone
+/// surrogates pass through unchanged).
+fn string_normalize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
+    let form = match arg(args, 1) {
+        v if v.is_undefined() => unicode::normalization::Form::Nfc,
+        v => {
+            let name = to_text(rt, v)?;
+            match name.as_str() {
+                "NFC" => unicode::normalization::Form::Nfc,
+                "NFD" => unicode::normalization::Form::Nfd,
+                "NFKC" => unicode::normalization::Form::Nfkc,
+                "NFKD" => unicode::normalization::Form::Nfkd,
+                _ => return Err(range_error(rt, "argument does not match any normalization form")),
+            }
+        }
+    };
+    if string::is_ascii(text) {
+        return Ok(text.value(rt));
+    }
+    let points: Vec<u32> = string::code_points(text).collect();
+    if unicode::normalization::quick_check(form, &points, true) == unicode::normalization::QuickCheck::Yes {
+        return Ok(text.value(rt));
+    }
+    let mut out = Vec::with_capacity(points.len());
+    unicode::normalization::normalize(form, unicode::normalization::Version::Current, &points, &mut out);
+    string::from_code_points(rt, &out)
 }
 
 fn string_locale_compare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1601,8 +2087,10 @@ fn string_locale_compare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
     }))
 }
 
+/// `String.prototype.toString`/`valueOf`: `thisStringValue(this)`.
 fn string_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(this_str(rt, args)?.value(rt))
+    super::globals::string_value(rt, args[0])
+        .ok_or_else(|| type_error(rt, "Type error"))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1613,9 +2101,9 @@ pub(super) static OBJECT_METHODS: &[MethodDef] = &[
     method("hasOwnProperty", object_has_own_property),
     method("isPrototypeOf", object_is_prototype_of),
     method("propertyIsEnumerable", object_property_is_enumerable),
-    method("toString", object_to_string),
-    method("toLocaleString", object_to_string),
-    method("valueOf", object_value_of),
+    method("toString", object_to_string).with_js_length(0),
+    method("toLocaleString", object_to_string).with_js_length(0),
+    method("valueOf", object_value_of).with_js_length(0),
 ];
 
 /// Whether `obj` has the own property `key`.
@@ -1640,6 +2128,10 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         let key = super::properties::key(rt, key)?;
         return super::properties::has_own(rt, storage, key);
+    }
+    if descr::native_def(obj).is_some() {
+        let key = super::properties::key(rt, key)?;
+        return Ok(super::properties::reflect_own(rt, obj, key)?.is_some());
     }
     let text = js_to_string(rt, key)?;
     if super::resource::own_field(rt, obj, text).is_some() {
@@ -1699,12 +2191,16 @@ pub(super) fn object_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResul
         "Date"
     } else if super::symbols::is_symbol(rt, this) {
         "Symbol"
-    } else if this.is_str() {
+    } else if this.is_str() || super::globals::string_object_data(rt, this).is_some() {
         "String"
-    } else if this.is_int() || this.is_float() {
+    } else if this.is_int() || this.is_float() || super::globals::number_value_of(rt, this).is_some() {
         "Number"
-    } else if this.is_bool() {
+    } else if this.is_bool() || super::globals::is_boolean_object(rt, this) {
         "Boolean"
+    } else if super::proxy::is_proxy(rt, this) && super::proxy::is_array(rt, this)? {
+        "Array"
+    } else if super::globals::is_error(rt, this) {
+        "Error"
     } else if is_callable(rt, this) {
         "Function"
     } else {
@@ -1724,17 +2220,19 @@ const fn object_value_of(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 static NUMBER_METHODS: &[MethodDef] = &[
     method("toFixed", number_to_fixed),
     method("toString", number_to_string),
-    method("toLocaleString", number_to_string),
+    method("toLocaleString", number_to_string).with_js_length(0),
     method("toPrecision", number_to_precision),
     method("toExponential", number_to_exponential),
-    method("valueOf", number_value_of),
+    method("valueOf", number_value_of).with_js_length(0),
 ];
 
 /// `this` as a double.
 fn this_number(rt: &mut Rt, args: &[Value]) -> PyResult<f64> {
-    let this = args[0];
+    let this = super::globals::number_value_of(rt, args[0]).unwrap_or(args[0]);
     if !(this.is_int() || this.is_float() || this.is_bigint()) {
-        return Err(type_error(rt, "Number.prototype method called on a non-number"));
+        let kind = super::ops_helpers::js_typeof(rt, this)?;
+        let kind = to_text(rt, kind)?;
+        return Err(type_error(rt, format_args!("thisNumberValue called on incompatible {kind}")));
     }
     js_to_number(rt, this)
 }
@@ -1997,7 +2495,7 @@ fn number_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let radix = radix as u32;
     if radix == 10 {
-        return js_to_string(rt, args[0]);
+        return decimal_number_string(rt, x);
     }
     if !x.is_finite() || x == 0.0 {
         return decimal_number_string(rt, x);
@@ -2007,7 +2505,8 @@ fn number_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn number_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = this_number(rt, args)?;
-    Ok(if args[0].is_bigint() { number_value(x) } else { args[0] })
+    let this = super::globals::number_value_of(rt, args[0]).unwrap_or(args[0]);
+    Ok(if this.is_bigint() { number_value(x) } else { this })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2016,9 +2515,9 @@ fn number_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 static FUNCTION_METHODS: &[MethodDef] = &[
     method("call", function_call),
-    method("apply", function_apply),
+    method("apply", function_apply).with_js_length(2),
     method("bind", function_bind),
-    method("toString", function_to_string),
+    method("toString", function_to_string).with_js_length(0),
 ];
 
 /// The bound function `bind` returns; its receiver is `(target, this, *bound_args)`.
@@ -2069,7 +2568,36 @@ fn function_bind(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         state.extend_from_slice(&args[2..]);
     }
     let state = tuple::from_slice(rt, &state)?;
-    descr::new_native_function(rt, &BOUND_CALL, state)
+    let bound = descr::new_native_function(rt, &BOUND_CALL, state)?;
+    let bound_count = args.len().saturating_sub(2);
+    // `length` and `name` are own properties fixed now, from the target's at bind time.
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, bound);
+        roots.set(1, target);
+        let key = super::name(rt, "length")?;
+        let has_length = Gc::<crate::function::Function>::exact(target).is_some()
+            || super::properties::reflect_own(rt, roots[1], key)?.is_some();
+        roots.set(2, super::int_value(0));
+        if has_length {
+            let target_length = get_prop(rt, roots[1], key)?;
+            if let Some(length) = super::ops_helpers::number_of(target_length) {
+                let bound_length = if length == f64::INFINITY {
+                    Value::from_f64(length)
+                } else if length.is_nan() || length == f64::NEG_INFINITY {
+                    super::int_value(0)
+                } else {
+                    number_value((length.trunc() - bound_count as f64).max(0.0))
+                };
+                roots.set(2, bound_length);
+            }
+        }
+        let key = super::name(rt, "name")?;
+        let target_name = get_prop(rt, roots[1], key)?;
+        let shown = Gc::<Str>::exact(target_name).map_or_else(String::new, rust_text);
+        let bound_name = new_str(rt, &format!("bound {shown}"))?;
+        super::native_props::install(rt, roots[0], bound_name, roots[2])?;
+        Ok(roots[0])
+    })
 }
 
 /// The `(target, this, *bound_args)` state of a function `bind` made; `None` for any other

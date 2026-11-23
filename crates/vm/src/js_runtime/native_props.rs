@@ -71,12 +71,30 @@ pub(super) fn materialize(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>
     if let Some(existing) = storage(value) {
         return Ok(Some(existing));
     }
+    if let Some(target) = super::proxy::bound_target(value) {
+        return bound_storage(rt, value, target).map(Some);
+    }
     let length = int_value(default_length(def));
     let function_name = rooted(rt, 1, |rt, roots| {
         roots.set(0, value);
         new_str(rt, def.name)
     })?;
     install(rt, value, function_name, length).map(Some)
+}
+
+/// The property dict of a callable proxy bound to a receiver for a method call
+/// (`proxy::bind_method`): the proxy's own `name` and `length`, read through it.
+fn bound_storage(rt: &mut Rt, bound: Value, target: Value) -> PyResult<Gc<Dict>> {
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, bound);
+        roots.set(1, target);
+        let key = name(rt, "length")?;
+        let length = super::ops_helpers::get_prop(rt, target, key)?;
+        roots.set(2, length);
+        let key = name(rt, "name")?;
+        let function_name = super::ops_helpers::get_prop(rt, target, key)?;
+        install(rt, roots[0], function_name, roots[2])
+    })
 }
 
 /// The answer of [`own`].
@@ -96,6 +114,9 @@ pub(super) fn own(rt: &mut Rt, value: Value, key: Value) -> PyResult<Own> {
         return Ok(Own::NotNative);
     };
     let found = if let Some(storage) = storage(value) {
+        properties::own(rt, storage, key)?
+    } else if let Some(target) = super::proxy::bound_target(value) {
+        let storage = bound_storage(rt, value, target)?;
         properties::own(rt, storage, key)?
     } else if let Some(text) = Gc::<Str>::exact(key) {
         if str_is(text, "length") {

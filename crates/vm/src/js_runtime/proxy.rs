@@ -300,6 +300,16 @@ pub(super) fn bind_method(rt: &mut Rt, callable: Value, receiver: Value) -> PyRe
     })
 }
 
+/// The callable a [`bind_method`] function calls, when `value` is one.
+pub(super) fn bound_target(value: Value) -> Option<Value> {
+    if !descr::native_def(value).is_some_and(|def| core::ptr::eq(def, &BOUND_CALL)) {
+        return None;
+    }
+    let descr::NativeEntry::Bound { bound, .. } = descr::native_entry(value)? else { return None };
+    let state = Gc::<Tuple>::downcast(bound)?;
+    tuple::as_slice(&state).first().copied()
+}
+
 fn bound_call(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Value> {
     let state = Gc::<Tuple>::downcast(state).expect("bound proxy state");
     let [callable, receiver] = *tuple::as_slice(&state) else { unreachable!("bound proxy state") };

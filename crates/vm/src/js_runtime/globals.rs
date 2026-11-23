@@ -174,7 +174,7 @@ fn constructor_class(
             module: "js",
             doc: None,
             layout,
-            flags: if matches!(instances, Instances::Sealed) { TypeFlags::NONE } else { TypeFlags::BASE_TYPE },
+            flags: TypeFlags::BASE_TYPE,
             methods,
         },
         &[base],
