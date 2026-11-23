@@ -661,8 +661,78 @@ export class Socket extends Duplex {
 			cb(errSocketClosed());
 			return;
 		}
+		if (st.timeout !== null) st.timeout.refresh();
 		let bytes: Uint8Array;
-		if (writev) {
+		if (!writev && typeof data === "string") {
+			if (data.length === 0) {
+				cb();
+				return;
+			}
+			const enc = encoding || "utf8";
+			if (enc === "utf8" || enc === "utf-8" || enc === "latin1" || enc === "binary") {
+				const written = native.sendStr(st.fd, data, enc === "latin1" || enc === "binary");
+				if (typeof written === "number") {
+					if (written === data.length) {
+						st.bytesWritten += written;
+						cb();
+						return;
+					}
+					if (written < 0 && -written !== EAGAIN && -written !== EWOULDBLOCK) {
+						cb(errnoException(-written, "write"));
+						return;
+					}
+					bytes = Buffer.from(data, enc);
+					const offset = written > 0 ? written : 0;
+					st.bytesWritten += offset;
+					st.pending = { bytes, offset, cb };
+					socketSetEvents(this, st, socketInterest(this, st));
+					return;
+				}
+			}
+			bytes = Buffer.from(data, encoding);
+		} else if (writev) {
+			let allStrings = true;
+			let allLatin1 = true;
+			for (let i = 0; i < data.length; i++) {
+				const entry = data[i];
+				if (typeof entry.chunk !== "string") {
+					allStrings = false;
+					break;
+				}
+				const e = entry.encoding || "utf8";
+				if (e === "utf8" || e === "utf-8") {
+					allLatin1 = false;
+				} else if (e !== "latin1" && e !== "binary") {
+					allStrings = false;
+					break;
+				}
+			}
+			if (allStrings) {
+				let joined = "";
+				for (let i = 0; i < data.length; i++) joined += data[i].chunk;
+				if (joined.length === 0) {
+					cb();
+					return;
+				}
+				const written = native.sendStr(st.fd, joined, allLatin1);
+				if (typeof written === "number") {
+					if (written === joined.length) {
+						st.bytesWritten += written;
+						cb();
+						return;
+					}
+					if (written < 0 && -written !== EAGAIN && -written !== EWOULDBLOCK) {
+						cb(errnoException(-written, "write"));
+						return;
+					}
+					bytes = Buffer.from(joined, allLatin1 ? "latin1" : "utf8");
+					const offset = written > 0 ? written : 0;
+					st.bytesWritten += offset;
+					st.pending = { bytes, offset, cb };
+					socketSetEvents(this, st, socketInterest(this, st));
+					return;
+				}
+			}
 			const parts: Uint8Array[] = [];
 			let total = 0;
 			for (let i = 0; i < data.length; i++) {
@@ -673,9 +743,8 @@ export class Socket extends Duplex {
 			}
 			bytes = Buffer.concat(parts, total);
 		} else {
-			bytes = typeof data === "string" ? Buffer.from(data, encoding) : data;
+			bytes = data;
 		}
-		if (st.timeout !== null) st.timeout.refresh();
 		const written = bytes.length === 0 ? 0 : native.send(st.fd, bytes, 0);
 		if (written === bytes.length) {
 			st.bytesWritten += written;

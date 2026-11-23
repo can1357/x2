@@ -17,6 +17,7 @@
 //! | `setNoDelay(fd, on)` / `setKeepAlive(fd, on, seconds)` | `0` or `-errno` |
 //! | `readInto(fd, buffer, offset, max)` | bytes read into `buffer` at `offset` (`0`: end of file) |
 //! | `send(fd, bytes, offset)` | bytes written from `offset` on (without `SIGPIPE`) |
+//! | `sendStr(fd, text, latin1)` | zero-copy send for ASCII (or Latin-1) strings; `None` when JS encoding is required |
 //! | `lookup(host, family, flags)` | `getaddrinfo`: `[[address, family], …]` in resolver order, or an error code (`ENOTFOUND`, `EAI_AGAIN`, …) |
 //! | `aiFlags()` | `[AI_ADDRCONFIG, AI_V4MAPPED, AI_ALL]` |
 //! | `parseHead(bytes, start, end, response, maxSize)` | an HTTP/1 message head (below) |
@@ -492,41 +493,65 @@ fn read_into(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 value_entry!(read_into_entry, read_into, a, b, c, d);
 static READ_INTO_SIG: NativeSig = value_sig(read_into_entry as *const (), V4);
 
+fn send_bytes(fd: c_int, rest: &[u8]) -> i64 {
+    if rest.is_empty() {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_NOSIGNAL;
+    #[cfg(target_os = "macos")]
+    let flags = 0;
+    let mut plain = false;
+    loop {
+        // SAFETY: writes from a live, pinned span.
+        let done = unsafe {
+            if plain { libc::write(fd, rest.as_ptr().cast(), rest.len()) } else { libc::send(fd, rest.as_ptr().cast(), rest.len(), flags) }
+        };
+        if done >= 0 {
+            return done as i64;
+        }
+        match errno() {
+            libc::EINTR => {}
+            // A pipe or terminal wrapped in a socket (`new net.Socket({ fd })`).
+            libc::ENOTSOCK if !plain => plain = true,
+            error => return -i64::from(error),
+        }
+    }
+}
+
 /// `send(fd, bytes, offset)`.
 fn send(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let fd = int_arg(rt, arg(args, 0), "fd")?;
     let offset = usize::try_from(int_arg(rt, arg(args, 2), "offset")?).unwrap_or(0);
     let written = buffers::with_source(rt, arg(args, 1), |_, bytes| {
-        let rest = bytes.get(offset..).unwrap_or(&[]);
-        if rest.is_empty() {
-            return Ok(0);
-        }
-        #[cfg(target_os = "linux")]
-        let flags = libc::MSG_NOSIGNAL;
-        #[cfg(target_os = "macos")]
-        let flags = 0;
-        let mut plain = false;
-        loop {
-            // SAFETY: writes from a live, pinned span.
-            let done = unsafe {
-                if plain { libc::write(fd, rest.as_ptr().cast(), rest.len()) } else { libc::send(fd, rest.as_ptr().cast(), rest.len(), flags) }
-            };
-            if done >= 0 {
-                return Ok(done as i64);
-            }
-            match errno() {
-                libc::EINTR => {}
-                // A pipe or terminal wrapped in a socket (`new net.Socket({ fd })`).
-                libc::ENOTSOCK if !plain => plain = true,
-                error => return Ok(-i64::from(error)),
-            }
-        }
+        Ok(send_bytes(fd, bytes.get(offset..).unwrap_or(&[])))
     })?;
     Ok(int_value(written))
 }
 
 value_entry!(send_entry, send, a, b, c);
 static SEND_SIG: NativeSig = value_sig(send_entry as *const (), V3);
+
+/// `sendStr(fd, text, latin1)`: zero-copy send for ASCII strings (and Latin-1 when `latin1` is
+/// true). Returns `>= 0` bytes sent, `-errno` on OS error, or `None` when the string needs
+/// JS-side encoding (`Buffer.from`).
+fn send_str(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let fd = int_arg(rt, arg(args, 0), "fd")?;
+    let Some(text) = Gc::<Str>::downcast(arg(args, 1)) else {
+        return Ok(Value::NONE);
+    };
+    let latin1 = arg(args, 2) == Value::TRUE;
+    let Some(bytes) = string::narrow_units(&text) else {
+        return Ok(Value::NONE);
+    };
+    if !latin1 && !string::is_ascii(text) {
+        return Ok(Value::NONE);
+    }
+    Ok(int_value(send_bytes(fd, bytes)))
+}
+
+value_entry!(send_str_entry, send_str, a, b, c);
+static SEND_STR_SIG: NativeSig = value_sig(send_str_entry as *const (), V3);
 
 // ---------------------------------------------------------------------------------------
 // Name resolution.
@@ -882,6 +907,7 @@ static NET_FUNCTIONS: &[MethodDef] = &[
     positional("setKeepAlive", 3, set_keep_alive).with_sig(&KEEP_ALIVE_SIG),
     positional("readInto", 4, read_into).with_sig(&READ_INTO_SIG),
     positional("send", 3, send).with_sig(&SEND_SIG),
+    positional("sendStr", 3, send_str).with_sig(&SEND_STR_SIG),
     positional("lookup", 3, lookup).with_sig(&LOOKUP_SIG),
     positional("aiFlags", 0, ai_flags).with_sig(&AI_FLAGS_SIG),
     positional("parseHead", 5, parse_head_native).with_sig(&PARSE_HEAD_SIG),
