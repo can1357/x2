@@ -13,7 +13,7 @@ use abi::Value;
 use objects::list;
 use objects::{MethodDef, PyResult, Rt};
 
-use super::{arg, c_string, filled, natives, object, rust, string, text, wrap};
+use super::{arg, c_string, filled, natives, number, object, rust, string, text, wrap};
 
 pub(super) static FUNCTIONS: &[MethodDef] = natives! {
     "numberFormatOpen" => open(skeleton, locale);
@@ -37,12 +37,13 @@ pub(super) enum Operand {
 }
 
 impl Operand {
-    /// The operand in `value`: decimal text for a string, else the number.
+    /// The operand in `value`: decimal text for a string, else the number (callers convert
+    /// first, so no guest conversion runs here).
     pub(super) fn from_value(rt: &mut Rt, value: Value) -> PyResult<Self> {
         if value.is_str() {
             return Ok(Self::Decimal(rust(rt, value)?));
         }
-        Ok(Self::Double(crate::js_runtime::js_to_number(rt, value)?))
+        Ok(Self::Double(number(rt, value)?))
     }
 }
 

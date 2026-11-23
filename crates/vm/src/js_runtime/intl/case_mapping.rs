@@ -7,12 +7,10 @@
 use std::ffi::CStr;
 
 use abi::Value;
-use objects::{MethodDef, PyResult, Rt};
+use objects::{PyResult, Rt};
 
-use super::{c_string, natives, string, text};
+use super::{c_string, string, text};
 use crate::js_runtime::type_error;
-
-pub(super) static FUNCTIONS: &[MethodDef] = natives! {};
 
 /// `toLocaleCase` after its `ToString` step, for a `locales` argument that is not
 /// `undefined` (without one the locale is the default, `en-US`, which takes the root

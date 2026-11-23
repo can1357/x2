@@ -35,7 +35,7 @@ use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::{BuiltinType, Gc, PyResult, Rt, TypeFlags, list, typeops};
 
-use super::{add_natives, from_utf16, new_str, type_error, type_rt, utf16_units, vm_of};
+use super::{add_natives, arg, from_utf16, new_str, type_error, type_rt, utf16_units, vm_of};
 use crate::VmThread;
 use crate::registry::{StateKey, TypeKey};
 
@@ -106,7 +106,6 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
             locale::FUNCTIONS,
             locale_object::FUNCTIONS,
             time_zone::FUNCTIONS,
-            case_mapping::FUNCTIONS,
             collator::FUNCTIONS,
             segmenter::FUNCTIONS,
             number_format::FUNCTIONS,
@@ -247,11 +246,6 @@ kinds! {
 // ---------------------------------------------------------------------------------------
 // Arguments.
 // ---------------------------------------------------------------------------------------
-
-/// Positional argument `index`, or `undefined`.
-pub(super) fn arg(args: &[Value], index: usize) -> Value {
-    args.get(index).copied().unwrap_or(Value::UNDEFINED)
-}
 
 /// A string argument as UTF-16.
 pub(super) fn text(rt: &mut Rt, value: Value) -> PyResult<Vec<u16>> {

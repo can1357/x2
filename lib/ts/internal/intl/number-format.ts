@@ -623,63 +623,18 @@ const currencyMinorUnits: Record<string, number> = {
 	XPF: 0,
 };
 
-/** ECMA-402's sanctioned simple unit identifiers. */
-const simpleUnits = [
-	"acre",
-	"bit",
-	"byte",
-	"celsius",
-	"centimeter",
-	"day",
-	"degree",
-	"fahrenheit",
-	"fluid-ounce",
-	"foot",
-	"gallon",
-	"gigabit",
-	"gigabyte",
-	"gram",
-	"hectare",
-	"hour",
-	"inch",
-	"kilobit",
-	"kilobyte",
-	"kilogram",
-	"kilometer",
-	"liter",
-	"megabit",
-	"megabyte",
-	"meter",
-	"microsecond",
-	"mile",
-	"mile-scandinavian",
-	"milliliter",
-	"millimeter",
-	"millisecond",
-	"minute",
-	"month",
-	"nanosecond",
-	"ounce",
-	"percent",
-	"petabyte",
-	"pound",
-	"second",
-	"stone",
-	"terabit",
-	"terabyte",
-	"week",
-	"yard",
-	"year",
-];
+/** ECMA-402's sanctioned simple unit identifiers (`Intl.supportedValuesOf("unit")`), read on first use. */
+let simpleUnits: Set<string> | undefined;
 
 /** `wellFormedUnitIdentifier`: the skeleton's unit (`unit/…`), or `undefined`. */
 function wellFormedUnit(unit: string): string | undefined {
-	if (simpleUnits.includes(unit)) return unit;
+	simpleUnits ??= new Set(icu.supportedValues("unit") as string[]);
+	if (simpleUnits.has(unit)) return unit;
 	const position = unit.indexOf("-per-");
 	if (position < 0 || unit.indexOf("-per-", position + 5) >= 0) return undefined;
 	const numerator = unit.slice(0, position);
 	const denominator = unit.slice(position + 5);
-	if (!simpleUnits.includes(numerator) || !simpleUnits.includes(denominator)) return undefined;
+	if (!simpleUnits.has(numerator) || !simpleUnits.has(denominator)) return undefined;
 	return `${numerator}-per-${denominator}`;
 }
 

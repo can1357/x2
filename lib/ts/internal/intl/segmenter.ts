@@ -141,14 +141,15 @@ class SegmentsImpl {
 	}
 }
 
-/** `%SegmentIterator%` (`IntlSegmentIterator`). */
-class SegmentIteratorImpl {
+/** `%SegmentIterator%` (`IntlSegmentIterator`), inheriting from %IteratorPrototype%. */
+class SegmentIteratorImpl extends Iterator<Dynamic> {
 	/** The iterator's own break iterator, sharing the input's UTF-16 text. */
 	#iterator: unknown;
 	#input: string;
 	#granularity: Granularity;
 
 	constructor(iterator: unknown, input: string, granularity: Granularity) {
+		super();
 		this.#iterator = iterator;
 		this.#input = input;
 		this.#granularity = granularity;
@@ -166,10 +167,9 @@ class SegmentIteratorImpl {
 }
 
 // %SegmentsPrototype% has only `containing` and @@iterator; %SegmentIteratorPrototype% has
-// `next` and its tag, and inherits from %IteratorPrototype%. Neither exposes a constructor.
+// `next` and its tag. Neither exposes a constructor.
 delete (SegmentsImpl.prototype as Dynamic).constructor;
 delete (SegmentIteratorImpl.prototype as Dynamic).constructor;
-Object.setPrototypeOf(SegmentIteratorImpl.prototype, Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
 Object.defineProperty(SegmentIteratorImpl.prototype, Symbol.toStringTag, {
 	value: "Segment String Iterator",
 	writable: false,
