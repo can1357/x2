@@ -19,7 +19,7 @@ use objects::string::{self, Str};
 use objects::typeobj::{IterNextFn, Type};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, container,
-    instance, typeops,
+    instance, object_of, typeops,
 };
 
 pub use table::Cursor;
@@ -223,6 +223,71 @@ pub(super) static MAP_METHODS: &[MethodDef] = &[
     MethodDef::method("__len__", NativeFn::NoArgs(size)),
     MethodDef::getter("size", size),
 ];
+
+/// An exact Map method with an allocation-free interpreter path.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub(crate) enum MapMethod {
+    Get = 1,
+    Set,
+    Has,
+    Delete,
+}
+
+impl MapMethod {
+    pub(crate) fn plan(rt: &Rt, receiver: Gc<Type>, def: &'static MethodDef) -> Option<Self> {
+        if Some(receiver) != type_rt(rt, &JS_MAP_TYPE)
+            || !MAP_METHODS.iter().any(|entry| core::ptr::eq(entry, def))
+        {
+            return None;
+        }
+        match def.name {
+            "get" => Some(Self::Get),
+            "set" => Some(Self::Set),
+            "has" => Some(Self::Has),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    /// Runs without allocating or calling Python; `None` leaves the operation for the
+    /// native body (lazy storage, key conversion, watched store, insertion or compaction).
+    ///
+    /// # Safety
+    /// The receiver's exact type is the Map class checked by [`Self::plan`].
+    #[inline(always)]
+    pub(crate) unsafe fn run(
+        self,
+        rt: &Rt,
+        receiver: Value,
+        key: Value,
+        value: Value,
+    ) -> Option<Value> {
+        // SAFETY: the exact Map has this private field. Only `new_storage` populates it.
+        let storage = unsafe { instance::field_unchecked(receiver, STORAGE) };
+        if storage.is_unbound() {
+            return None;
+        }
+        let key = Key::fast(rt, key)?;
+        // SAFETY: non-UNBOUND storage in an exact Map was made by `new_storage`.
+        let table = unsafe { guarded(&storage) };
+        match self {
+            Self::Get => Some(table.get(key).unwrap_or(Value::UNDEFINED)),
+            Self::Set => {
+                if value.is_heap() {
+                    let owner = object_of(storage)?;
+                    // SAFETY: the initialized table is rooted by the live receiver.
+                    if unsafe { gc::Heap::needs_barrier(owner) } {
+                        return None;
+                    }
+                }
+                table.set_existing(rt, storage, key, value).then_some(receiver)
+            }
+            Self::Has => Some(Value::from_bool(table.has(key))),
+            Self::Delete => table.delete_existing_noalloc(key).map(Value::from_bool),
+        }
+    }
+}
 
 fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;

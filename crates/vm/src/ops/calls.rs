@@ -18,8 +18,8 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeops::DirectConstruct;
 use objects::{
-    BuiltinType, Exc, Gc, Intrinsic, Name, PyResult, Rt, Slot, Type, attribute, container, repr,
-    to_abi, typeops, unit_to_abi,
+    BuiltinType, Exc, Gc, Intrinsic, MethodDef, MethodKind, Name, NativeFn, PyResult, Rt, Slot,
+    Type, attribute, container, repr, to_abi, typeops, unit_to_abi,
 };
 
 use super::items_cached::watched_store;
@@ -30,7 +30,7 @@ use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
 use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::generator::{self, AnyGen, GenKind, GenState};
-use crate::js_runtime::{self, JsNewPlan};
+use crate::js_runtime::{self, JsNewPlan, MapMethod};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{branch, generic, recursion_error, slow};
@@ -254,6 +254,14 @@ const AUX_GENERATOR_STEP: u32 = 1 << 12;
 /// interpreter.
 pub const AUX_ASYNC_NEXT: u32 = 1 << 13;
 
+/// `CALL_METHOD_NATIVE` stores the exact Map operation above the other leaf flags.
+const MAP_METHOD_SHIFT: u32 = 14;
+const AUX_MAP_GET: u32 = (MapMethod::Get as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_SET: u32 = (MapMethod::Set as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_HAS: u32 = (MapMethod::Has as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_DELETE: u32 = (MapMethod::Delete as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_MASK: u32 = 7 << MAP_METHOD_SHIFT;
+
 /// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
 /// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
 #[cold]
@@ -413,6 +421,64 @@ impl Plan {
     }
 }
 
+// On a CALL_METHOD_NATIVE site, the constructor pointer slot carries the native entry
+// and the first keyword-permutation byte carries its ABI. Neither slot is otherwise
+// used by this opcode. `init` roots the bound receiver (NO_SELF marks an unbound entry).
+const METHOD_NO_ARGS: u8 = 1;
+const METHOD_ONE_ARG: u8 = 2;
+const METHOD_ONE_ARG_FRAME: u8 = 3;
+const METHOD_TWO_ARGS: u8 = 4;
+const METHOD_POSITIONAL: u8 = 5;
+const METHOD_KEYWORDS: u8 = 6;
+
+fn native_method_plan(
+    version: u32,
+    aux: u32,
+    callee: Value,
+    def: &'static MethodDef,
+    bound: Value,
+    nargs: usize,
+) -> Plan {
+    let mut plan = Plan::new(Op::CALL_METHOD_NATIVE, version, aux, callee);
+    let (MethodKind::Method(native) | MethodKind::ClassMethod(native) | MethodKind::StaticMethod(native)) =
+        def.kind
+    else {
+        return plan;
+    };
+    // SAFETY: only function-pointer representations are converted here. The handler
+    // converts the pointer back to the exact original signature before calling it.
+    let (entry, abi) = unsafe {
+        match native {
+            NativeFn::JsNoArgs(f) => (core::mem::transmute::<_, DirectConstruct>(f), METHOD_NO_ARGS),
+            NativeFn::NoArgs(f) if nargs == 0 => {
+                (core::mem::transmute::<_, DirectConstruct>(f), METHOD_NO_ARGS)
+            }
+            NativeFn::JsOneArg(f) => (core::mem::transmute::<_, DirectConstruct>(f), METHOD_ONE_ARG),
+            NativeFn::OneArg(f) if nargs == 1 => {
+                (core::mem::transmute::<_, DirectConstruct>(f), METHOD_ONE_ARG)
+            }
+            NativeFn::OneArgWithFrameOrigin(f) if nargs == 1 => {
+                (core::mem::transmute::<_, DirectConstruct>(f), METHOD_ONE_ARG_FRAME)
+            }
+            NativeFn::JsTwoArgs(f) => (core::mem::transmute::<_, DirectConstruct>(f), METHOD_TWO_ARGS),
+            NativeFn::Positional { min, max, f }
+                if nargs >= usize::from(min)
+                    && (max == NativeFn::VARARGS || nargs <= usize::from(max)) =>
+            {
+                (core::mem::transmute::<_, DirectConstruct>(f), METHOD_POSITIONAL)
+            }
+            NativeFn::Keywords(f) => (core::mem::transmute::<_, DirectConstruct>(f), METHOD_KEYWORDS),
+            // Foreign entries take their definition as an additional argument. Arity
+            // mismatches also need the existing dispatch to build the right exception.
+            _ => return plan,
+        }
+    };
+    plan.construct = Some(entry);
+    plan.perm[0] = abi;
+    plan.init = bound;
+    plan
+}
+
 /// Only canonical, still-adaptive sites pay for the cold specialisation attempt.
 /// `receiver_type` is the type of a method call's receiver (`Window::SelfArg`).
 ///
@@ -561,6 +627,8 @@ fn variant(plan: &Plan) -> &'static str {
                 "generator_step"
             } else if plan.aux & AUX_ASYNC_NEXT != 0 {
                 "async_next"
+            } else if plan.aux & AUX_MAP_MASK != 0 {
+                "map_leaf"
             } else if plan.aux == AUX_NO_SELF {
                 "no_self"
             } else {
@@ -620,8 +688,8 @@ fn plan_call(
         Window::NoSelf => match descr::native_entry(callee) {
             // A builtin function reached through a module or class attribute (`math.sin(x)`):
             // the entry is fixed for the callable, so its identity is the whole guard.
-            Some(NativeEntry::Bound { bound, .. }) if long_lived_receiver(bound) => {
-                Some(Plan::new(Op::CALL_METHOD_NATIVE, 1, window as u32, callee))
+            Some(NativeEntry::Bound { def, bound }) if long_lived_receiver(bound) => {
+                Some(native_method_plan(1, window as u32, callee, def, bound, nargs))
             }
             _ => None,
         },
@@ -634,17 +702,18 @@ fn plan_call(
                 // takes the receiver as its first argument and converts it itself. Its
                 // identity and the receiver's exact type are the guards; the hit calls its
                 // body directly with the window, receiver first.
-                Some(NativeEntry::Bound { bound, .. })
-                    if long_lived_receiver(bound) && js_runtime::native_takes_this(callee) =>
+                Some(NativeEntry::Bound { def, bound })
+                    if long_lived_receiver(bound) && def.js_receiver =>
                 {
-                    return (version != 0)
-                        .then(|| Plan::new(Op::CALL_METHOD_NATIVE, version, window as u32, callee));
+                    return (version != 0).then(|| {
+                        native_method_plan(version, window as u32, callee, def, bound, nargs)
+                    });
                 }
                 _ => return None,
             };
             // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there); a
             // `SelfArg` window's `nargs` counts the receiver.
-            let append = if list::is_append(def, defining) && nargs == 2 {
+            let leaf = if list::is_append(def, defining) && nargs == 2 {
                 AUX_LIST_APPEND
             } else if nargs == 2
                 && def.name == "join"
@@ -658,18 +727,17 @@ fn plan_call(
                 AUX_GENERATOR_STEP
             } else if nargs <= 2 && js_runtime::is_async_generator_next(def) {
                 AUX_ASYNC_NEXT
+            } else if receiver_type == defining
+                && let Some(method) = MapMethod::plan(rt, receiver_type, def)
+            {
+                (method as u32) << MAP_METHOD_SHIFT
             } else {
                 0
             };
             // A method descriptor on a receiver of this exact type (its version is unique to
             // it): the hit calls the definition's body without receiver checks.
             (descr::receiver_fits(receiver_type, defining) && version != 0).then(|| {
-                Plan::new(
-                    Op::CALL_METHOD_NATIVE,
-                    version,
-                    window as u32 | append,
-                    callee,
-                )
+                native_method_plan(version, window as u32 | leaf, callee, def, Value::NO_SELF, nargs - 1)
             })
         }
     }
@@ -1662,8 +1730,8 @@ unsafe fn construct_cached(
 }
 
 /// `CALL_METHOD_NATIVE`: a method descriptor (`list.append`, `str.join`, `dict.get`, …) called
-/// on a receiver whose exact type has the recorded version, through the definition's body
-/// (`descr::call_def`, objects-api.md §16.5).
+/// on a receiver whose exact type has the recorded version. Leaf operations can use the
+/// live window directly; other hits publish the frame before calling the cached body.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -1676,15 +1744,10 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: the live code owns the record.
     let cache = unsafe { *site };
-    // Only `list.append` and the generator steps have a hit without a native call; every
-    // other hit calls the native body, so the fast variant bails at once rather than testing
-    // the guards twice (D8).
-    if cache.aux & (AUX_LIST_APPEND | AUX_GENERATOR_STEP) == 0 {
-        generic!(st, o);
-    }
+    let aux = cache.aux;
     if callee == cache.cached {
         let no_self = receiver.is_no_self();
-        let fits = if cache.aux == Window::NoSelf as u32 {
+        let fits = if aux == AUX_NO_SELF {
             no_self && cache.version != quicken::POISON
         } else if no_self {
             false
@@ -1694,6 +1757,40 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             rt.type_of(receiver).version.get() == cache.version
         };
         if fits {
+            let map = match aux & AUX_MAP_MASK {
+                AUX_MAP_GET => Some(MapMethod::Get),
+                AUX_MAP_SET => Some(MapMethod::Set),
+                AUX_MAP_HAS => Some(MapMethod::Has),
+                AUX_MAP_DELETE => Some(MapMethod::Delete),
+                _ => None,
+            };
+            if o.fast()
+                && let Some(method) = map
+            {
+                // SAFETY: the call window is verified, and the receiver version pins
+                // exact Map for each of these plans. Missing JS arguments are undefined.
+                let value = unsafe {
+                    method.run(
+                        Rt::from_thread_ref(st.th),
+                        receiver,
+                        method_arg(st, o, 1),
+                        if matches!(method, MapMethod::Set) {
+                            method_arg(st, o, 2)
+                        } else {
+                            Value::UNDEFINED
+                        },
+                    )
+                };
+                if let Some(value) = value {
+                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "map_leaf");
+                    // SAFETY: A is a verified register.
+                    unsafe { st.w(o.a(), value) };
+                    return Ctl::Next;
+                }
+                // A leaf decline has no visible effects. The generic variant invokes
+                // the ordinary native body, with the frame published.
+                generic!(st, o);
+            }
             if cache.aux & AUX_GENERATOR_STEP != 0 {
                 // SAFETY: the verified method window holds the receiver and any argument.
                 if let Some((object, sent)) = unsafe { generator_step(st, o, receiver) } {
@@ -1737,13 +1834,44 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             }
             // `ag.next(v?)` on an idle JS async generator: its frame runs in this driver and
             // the call gives the request's promise once the frame leaves (ADR 0196).
-            if cache.aux & AUX_ASYNC_NEXT != 0
-                && !no_self
-                // SAFETY: the generic variant (bailed above); X fetched, window verified.
-                && let Some(ctl) = unsafe { js_runtime::method_next_call(st, o) }
-            {
-                quicken::plans::taken(Op::CALL_METHOD_NATIVE, "async_next");
-                return ctl;
+            if aux & AUX_ASYNC_NEXT != 0 {
+                generic!(st, o);
+                // SAFETY: only the generic variant reaches this point; X fetched, window verified.
+                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "async_next");
+                    return ctl;
+                }
+            }
+            if let Some(entry) = cache.construct {
+                let unbound = cache.init.is_no_self();
+                let (receiver, first, count) = if unbound {
+                    (receiver, o.b() + 1, o.c())
+                } else if no_self {
+                    (cache.init, o.b() + 1, o.c())
+                } else {
+                    (cache.init, o.b(), o.c() + 1)
+                };
+                quicken::plans::taken(Op::CALL_METHOD_NATIVE, "native_direct");
+                // SAFETY: the code that installed `entry` and `perm[0]` paired the
+                // pointer with its ABI. The current guards pin callee and receiver;
+                // publish the live window before any native body may allocate or reenter.
+                let result = unsafe {
+                    crate::slow::publish(st, o);
+                    direct_method(
+                        Rt::from_thread(st.th),
+                        entry,
+                        cache.perm[0],
+                        receiver,
+                        slice::from_raw_parts(st.base.add(first), count),
+                    )
+                };
+                return match result {
+                    Ok(value) => {
+                        // SAFETY: A is a verified register.
+                        unsafe { st.w(o.a(), value) };
+                        Ctl::Next
+                    }
+                    Err(_) => Ctl::Raise,
+                };
             }
             // A NO_SELF window's arguments start after the empty receiver slot.
             let (args, nargs) = if no_self {
@@ -1758,6 +1886,52 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         }
     }
     call_miss!(st, o, site, miss_call_method)
+}
+
+/// Reads the Map method's argument `offset`, or uses the JS default if omitted.
+///
+/// # Safety
+/// `o` describes a verified method call window; `offset` is one-based.
+#[inline(always)]
+unsafe fn method_arg(st: &St, o: impl Operands, offset: usize) -> Value {
+    if o.c() >= offset {
+        // SAFETY: the argument is in the verified window.
+        unsafe { st.r(o.b() + offset) }
+    } else {
+        Value::UNDEFINED
+    }
+}
+
+/// # Safety
+/// `entry` was stored by `native_method_plan` for `abi` and this arity. The published
+/// frame precisely roots the callee, receiver and arguments.
+#[inline(always)]
+unsafe fn direct_method(
+    rt: &mut Rt,
+    entry: DirectConstruct,
+    abi: u8,
+    receiver: Value,
+    args: &[Value],
+) -> PyResult<Value> {
+    let arg = |index: usize| args.get(index).copied().unwrap_or(Value::UNDEFINED);
+    // SAFETY: caller contract; each conversion restores the original function type.
+    unsafe {
+        match abi {
+            METHOD_NO_ARGS => core::mem::transmute::<_, fn(_, _) -> _>(entry)(rt, receiver),
+            METHOD_ONE_ARG => core::mem::transmute::<_, fn(_, _, _) -> _>(entry)(rt, receiver, arg(0)),
+            METHOD_ONE_ARG_FRAME => {
+                core::mem::transmute::<_, fn(_, _, _, bool) -> _>(entry)(rt, receiver, arg(0), true)
+            }
+            METHOD_TWO_ARGS => {
+                core::mem::transmute::<_, fn(_, _, _, Value) -> _>(entry)(rt, receiver, arg(0), arg(1))
+            }
+            METHOD_POSITIONAL => core::mem::transmute::<_, fn(_, _, &[_]) -> _>(entry)(rt, receiver, args),
+            METHOD_KEYWORDS => {
+                core::mem::transmute::<_, fn(_, _, &[_], _) -> _>(entry)(rt, receiver, args, Value::NONE)
+            }
+            _ => unreachable!("invalid cached method ABI"),
+        }
+    }
 }
 
 /// The Python generator `receiver` of a [`AUX_GENERATOR_STEP`] hit and the value its resume
