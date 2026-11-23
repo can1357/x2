@@ -334,29 +334,21 @@ const SCRIPT_BUILTINS: &str = r####"// Members x2 does not implement yet (other 
 const missing = new Set([
   "RegExp.prototype.stream", "ArrayBuffer.fromBuffer", "ArrayBuffer.prototype.immutable",
   "ArrayBuffer.prototype.sliceToImmutable", "ArrayBuffer.prototype.transferToImmutable",
-  "Object.groupBy", "Object.prototype.__defineGetter__", "Object.prototype.__defineSetter__",
+  "Object.prototype.__defineGetter__", "Object.prototype.__defineSetter__",
   "Object.prototype.__lookupGetter__", "Object.prototype.__lookupSetter__", "Object.prototype.__proto__",
-  "Function.prototype.length", "Function.prototype.name", "Function.prototype.arguments",
-  "Function.prototype.caller", "Function.prototype.@hasInstance",
-  "Array.fromAsync", "Array.prototype.toLocaleString", "Array.prototype.toReversed", "Array.prototype.toSpliced",
-  "Array.prototype.with", "Map.groupBy", "Map.prototype.getOrInsert", "Map.prototype.getOrInsertComputed",
-  "Set.prototype.union", "Set.prototype.intersection", "Set.prototype.difference",
-  "Set.prototype.symmetricDifference", "Set.prototype.isSubsetOf", "Set.prototype.isSupersetOf",
-  "Set.prototype.isDisjointFrom", "WeakMap.prototype.getOrInsert", "WeakMap.prototype.getOrInsertComputed",
+  "Function.prototype.arguments", "Function.prototype.caller", "Function.prototype.@hasInstance",
+  "Map.groupBy", "Map.prototype.getOrInsert", "Map.prototype.getOrInsertComputed", "Set.prototype.union",
+  "Set.prototype.intersection", "Set.prototype.difference", "Set.prototype.symmetricDifference",
+  "Set.prototype.isSubsetOf", "Set.prototype.isSupersetOf", "Set.prototype.isDisjointFrom",
+  "WeakMap.prototype.getOrInsert", "WeakMap.prototype.getOrInsertComputed",
   "Date.prototype.toTemporalInstant", "RegExp.input", "RegExp.$_", "RegExp.multiline", "RegExp.$*",
   "RegExp.lastMatch", "RegExp.$&", "RegExp.lastParen", "RegExp.$+", "RegExp.leftContext", "RegExp.$`",
   "RegExp.rightContext", "RegExp.$'", "RegExp.$1", "RegExp.$2", "RegExp.$3", "RegExp.$4", "RegExp.$5",
   "RegExp.$6", "RegExp.$7", "RegExp.$8", "RegExp.$9", "RegExp.escape", "RegExp.prototype.compile",
   "RegExp.prototype.@match", "RegExp.prototype.@matchAll", "RegExp.prototype.@replace",
-  "RegExp.prototype.@search", "RegExp.prototype.@split", "Error.appendStackTrace", "Error.prepareStackTrace",
-  "DataView.BYTES_PER_ELEMENT", "Uint8Array.fromBase64", "Uint8Array.fromHex",
+  "RegExp.prototype.@search", "RegExp.prototype.@split", "DataView.BYTES_PER_ELEMENT",
   "Uint8Array.prototype.setFromBase64", "Uint8Array.prototype.setFromHex", "Uint8Array.prototype.toBase64",
-  "Uint8Array.prototype.toHex", "String.prototype.anchor", "String.prototype.big", "String.prototype.bold",
-  "String.prototype.blink", "String.prototype.fixed", "String.prototype.fontcolor", "String.prototype.fontsize",
-  "String.prototype.italics", "String.prototype.link", "String.prototype.small", "String.prototype.strike",
-  "String.prototype.sub", "String.prototype.sup", "String.prototype.trimLeft", "String.prototype.trimRight",
-  "String.prototype.isWellFormed", "String.prototype.toWellFormed", "Boolean.prototype.toString",
-  "Boolean.prototype.valueOf", "Symbol.prototype.@toPrimitive",
+  "Uint8Array.prototype.toHex",
 ]);
 const names = ["Object","Function","Array","Map","Set","WeakMap","WeakSet","Promise","Date","RegExp","Error","TypeError","RangeError","SyntaxError","ReferenceError","EvalError","URIError","AggregateError","ArrayBuffer","SharedArrayBuffer","DataView","Int8Array","Uint8Array","Float64Array","BigInt64Array","String","Number","Boolean","Symbol","BigInt","Proxy"];
 const flags = (d) => d ? (d.get || d.set ? "A" : "D") + (d.writable ? "W" : "") + (d.enumerable ? "E" : "") + (d.configurable ? "C" : "") : "-";
@@ -385,16 +377,16 @@ let n = 0; for (const k in []) n++; for (const k in new Map()) n++; console.log(
 "####;
 
 const EXPECTED_BUILTINS: &str = r####"Object function Object 1 Function.prototype
-  statics getPrototypeOf:DWC setPrototypeOf:DWC getOwnPropertyDescriptor:DWC getOwnPropertyDescriptors:DWC getOwnPropertyNames:DWC getOwnPropertySymbols:DWC keys:DWC defineProperty:DWC defineProperties:DWC create:DWC seal:DWC freeze:DWC preventExtensions:DWC isSealed:DWC isFrozen:DWC isExtensible:DWC is:DWC assign:DWC values:DWC entries:DWC fromEntries:DWC length:DC name:DC prototype:D hasOwn:DWC
+  statics getPrototypeOf:DWC setPrototypeOf:DWC getOwnPropertyDescriptor:DWC getOwnPropertyDescriptors:DWC getOwnPropertyNames:DWC getOwnPropertySymbols:DWC keys:DWC defineProperty:DWC defineProperties:DWC create:DWC seal:DWC freeze:DWC preventExtensions:DWC isSealed:DWC isFrozen:DWC isExtensible:DWC is:DWC assign:DWC values:DWC entries:DWC fromEntries:DWC length:DC name:DC prototype:D hasOwn:DWC groupBy:DWC
   proto toString:DWC toLocaleString:DWC valueOf:DWC hasOwnProperty:DWC propertyIsEnumerable:DWC isPrototypeOf:DWC constructor:DWC
   proto.constructor true 0
 Function function Function 1 Function.prototype
   statics length:DC name:DC prototype:D
-  proto toString:DWC apply:DWC call:DWC bind:DWC constructor:DWC
+  proto length:DC name:DC toString:DWC apply:DWC call:DWC bind:DWC constructor:DWC
   proto.constructor true 0
 Array function Array 1 Function.prototype
-  statics from:DWC length:DC name:DC prototype:D of:DWC isArray:DWC @species:AC
-  proto length:DW toString:DWC values:DWC concat:DWC fill:DWC join:DWC pop:DWC push:DWC reverse:DWC shift:DWC slice:DWC sort:DWC splice:DWC unshift:DWC every:DWC forEach:DWC some:DWC indexOf:DWC lastIndexOf:DWC filter:DWC flat:DWC flatMap:DWC reduce:DWC reduceRight:DWC map:DWC keys:DWC entries:DWC find:DWC findLast:DWC findIndex:DWC findLastIndex:DWC includes:DWC copyWithin:DWC at:DWC toSorted:DWC constructor:DWC @iterator:DWC @unscopables:DC
+  statics from:DWC length:DC name:DC prototype:D of:DWC isArray:DWC fromAsync:DWC @species:AC
+  proto length:DW toString:DWC values:DWC toLocaleString:DWC concat:DWC fill:DWC join:DWC pop:DWC push:DWC reverse:DWC shift:DWC slice:DWC sort:DWC splice:DWC unshift:DWC every:DWC forEach:DWC some:DWC indexOf:DWC lastIndexOf:DWC filter:DWC flat:DWC flatMap:DWC reduce:DWC reduceRight:DWC map:DWC keys:DWC entries:DWC find:DWC findLast:DWC findIndex:DWC findLastIndex:DWC includes:DWC copyWithin:DWC at:DWC toReversed:DWC toSorted:DWC toSpliced:DWC with:DWC constructor:DWC @iterator:DWC @unscopables:DC
   proto.constructor true 0
 Map function Map 0 Function.prototype
   statics length:DC name:DC prototype:D @species:AC
@@ -425,7 +417,7 @@ RegExp function RegExp 2 Function.prototype
   proto exec:DWC toString:DWC global:AC dotAll:AC hasIndices:AC ignoreCase:AC multiline:AC sticky:AC unicode:AC unicodeSets:AC source:AC flags:AC test:DWC constructor:DWC
   proto.constructor true 0
 Error function Error 1 Function.prototype
-  statics length:DC name:DC prototype:D stackTraceLimit:DWEC captureStackTrace:DWC isError:DWC
+  statics length:DC name:DC prototype:D stackTraceLimit:DWEC captureStackTrace:DWC isError:DWC appendStackTrace:DWC prepareStackTrace:DWC
   proto toString:DWC name:DWC message:DWC constructor:DWC
   proto.constructor true 0
 TypeError function TypeError 1 Error
@@ -473,7 +465,7 @@ Int8Array function Int8Array 3 TypedArray
   proto BYTES_PER_ELEMENT:D constructor:DWC
   proto.constructor true 0
 Uint8Array function Uint8Array 3 TypedArray
-  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D fromBase64:DWC fromHex:DWC
   proto BYTES_PER_ELEMENT:D constructor:DWC
   proto.constructor true 0
 Float64Array function Float64Array 3 TypedArray
@@ -486,7 +478,7 @@ BigInt64Array function BigInt64Array 3 TypedArray
   proto.constructor true 0
 String function String 1 Function.prototype
   statics length:DC name:DC fromCharCode:DWC fromCodePoint:DWC raw:DWC prototype:D
-  proto length:D toString:DWC valueOf:DWC charAt:DWC charCodeAt:DWC codePointAt:DWC concat:DWC indexOf:DWC lastIndexOf:DWC replace:DWC replaceAll:DWC repeat:DWC padStart:DWC padEnd:DWC slice:DWC substr:DWC at:DWC substring:DWC toLowerCase:DWC toUpperCase:DWC localeCompare:DWC toLocaleLowerCase:DWC toLocaleUpperCase:DWC trim:DWC startsWith:DWC endsWith:DWC includes:DWC match:DWC search:DWC matchAll:DWC split:DWC normalize:DWC trimStart:DWC trimEnd:DWC constructor:DWC @iterator:DWC
+  proto length:D anchor:DWC big:DWC bold:DWC blink:DWC fixed:DWC fontcolor:DWC fontsize:DWC italics:DWC link:DWC small:DWC strike:DWC sub:DWC sup:DWC toString:DWC valueOf:DWC charAt:DWC charCodeAt:DWC codePointAt:DWC concat:DWC indexOf:DWC lastIndexOf:DWC replace:DWC replaceAll:DWC repeat:DWC padStart:DWC padEnd:DWC slice:DWC substr:DWC at:DWC substring:DWC toLowerCase:DWC toUpperCase:DWC localeCompare:DWC toLocaleLowerCase:DWC toLocaleUpperCase:DWC trim:DWC startsWith:DWC endsWith:DWC includes:DWC match:DWC search:DWC matchAll:DWC split:DWC normalize:DWC trimStart:DWC trimLeft:DWC trimEnd:DWC trimRight:DWC isWellFormed:DWC toWellFormed:DWC constructor:DWC @iterator:DWC
   proto.constructor true 0
 Number function Number 1 Function.prototype
   statics length:DC name:DC isFinite:DWC isNaN:DWC isSafeInteger:DWC prototype:D EPSILON:D MAX_VALUE:D MIN_VALUE:D MAX_SAFE_INTEGER:D MIN_SAFE_INTEGER:D NEGATIVE_INFINITY:D POSITIVE_INFINITY:D NaN:D parseInt:DWC parseFloat:DWC isInteger:DWC
@@ -494,11 +486,11 @@ Number function Number 1 Function.prototype
   proto.constructor true 0
 Boolean function Boolean 1 Function.prototype
   statics length:DC name:DC prototype:D
-  proto constructor:DWC
+  proto toString:DWC valueOf:DWC constructor:DWC
   proto.constructor true 0
 Symbol function Symbol 0 Function.prototype
   statics for:DWC keyFor:DWC length:DC name:DC prototype:D hasInstance:D isConcatSpreadable:D asyncIterator:D iterator:D match:D matchAll:D replace:D search:D species:D split:D toPrimitive:D toStringTag:D unscopables:D dispose:D asyncDispose:D
-  proto description:AC toString:DWC valueOf:DWC constructor:DWC @toStringTag:DC
+  proto description:AC toString:DWC valueOf:DWC constructor:DWC @toPrimitive:DC @toStringTag:DC
   proto.constructor true 0
 BigInt function BigInt 1 Function.prototype
   statics asUintN:DWC asIntN:DWC length:DC name:DC prototype:D
