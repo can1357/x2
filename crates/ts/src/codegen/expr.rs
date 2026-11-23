@@ -6,7 +6,6 @@
 //! comparisons can read a constant operand directly, on either side of the operator.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use abi::{CommonConst, Op};
 use compiler::opflags::{JsControlOp, JsPrivateOp};
@@ -17,6 +16,7 @@ use compiler::opflags::{
     JS_UNARY_TOSTRING, JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
 };
 use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic};
+use frontend::hash::FastMap;
 
 use super::{Body, Callee, Cx, Storage, Val, number_constant, number_key};
 use crate::ast::{
@@ -54,7 +54,7 @@ pub(crate) enum Key<'a> {
 #[derive(Default)]
 struct StaticObject<'a> {
     keys: Vec<(ConstIdx, u32)>,
-    slots: HashMap<ConstIdx, usize>,
+    slots: FastMap<ConstIdx, usize>,
     values: Vec<(&'a ObjectProp, usize)>,
 }
 

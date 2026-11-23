@@ -485,6 +485,9 @@ impl<'a> Lexer<'a> {
 
     /// Lexes the whole source into `tokens`, ending with [`TokenKind::Eof`].
     fn run(&mut self) -> Result<(), CompileError> {
+        // About one token per eight source bytes in typical code: most of the vector without
+        // regrowing it, without reserving much more than it needs for sparse sources.
+        self.tokens.reserve(self.src.len() / 8 + 1);
         if self.src.starts_with('\u{feff}') {
             self.pos = '\u{feff}'.len_utf8();
         }

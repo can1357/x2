@@ -33,10 +33,9 @@
 //! ([`ScopeTable::refs`]); declarations without an identifier span (functions, classes,
 //! enums, namespaces) by the `span.start` of the declaration ([`ScopeTable::decls`]).
 
-use std::collections::HashMap;
-
 use compiler::Constant;
 use frontend::ast::PyString;
+use frontend::hash::FastMap;
 
 use crate::ast::{
     ArrayElem, ArrayPatElem, ArrowBody, AssignTarget, BinaryOp, CallArg, ClassMember, ExportDecl,
@@ -328,7 +327,7 @@ pub struct ClassInfo {
     pub privates: Vec<(Box<str>, BindingId)>,
     /// The hidden binding holding each private method or accessor function, by the
     /// member's `span.start`.
-    pub private_fns: HashMap<u32, BindingId>,
+    pub private_fns: FastMap<u32, BindingId>,
 }
 
 /// The compile-time value of an enum member.
@@ -358,46 +357,46 @@ pub struct ScopeTable {
     pub bindings: Vec<Binding>,
     /// The binding each identifier (reference, declaration name, parameter) resolves to,
     /// by the identifier's `span.start`. Absent: a global.
-    pub refs: HashMap<u32, BindingId>,
+    pub refs: FastMap<u32, BindingId>,
     /// The scope of each function-like node, by its `span.start`.
-    pub func_of: HashMap<u32, FuncId>,
+    pub func_of: FastMap<u32, FuncId>,
     /// The binding a function, class, enum or namespace declaration (or a named function
     /// expression, for its own name) initializes, by the node's `span.start`.
-    pub decls: HashMap<u32, BindingId>,
+    pub decls: FastMap<u32, BindingId>,
     /// The bindings each block-like scope declares.
-    pub blocks: HashMap<BlockKey, Vec<BindingId>>,
+    pub blocks: FastMap<BlockKey, Vec<BindingId>>,
     /// The scopes of each class, by the class's `span.start`.
-    pub classes: HashMap<u32, ClassInfo>,
+    pub classes: FastMap<u32, ClassInfo>,
     /// The bindings of each `import`'s specifiers, in order, by the declaration's
     /// `span.start`.
-    pub imports: HashMap<u32, Vec<BindingId>>,
+    pub imports: FastMap<u32, Vec<BindingId>>,
     /// Property lookups for named/default imports. Namespace imports just read their slot.
-    pub import_values: HashMap<BindingId, ImportValue>,
+    pub import_values: FastMap<BindingId, ImportValue>,
     /// Private module primitive constants eligible for propagation.
-    pub module_constants: HashMap<BindingId, Constant>,
+    pub module_constants: FastMap<BindingId, Constant>,
     /// Identifier read positions eligible for primitive constant propagation.
-    pub constant_reads: HashMap<u32, BindingId>,
+    pub constant_reads: FastMap<u32, BindingId>,
     /// Statically named instance attributes, keyed by the class body function.
-    pub static_attributes: HashMap<FuncId, Vec<PyString>>,
+    pub static_attributes: FastMap<FuncId, Vec<PyString>>,
     /// The captured `let`/`const` head bindings of each `for (;;)` loop that needs a fresh
     /// cell per iteration, by the statement's `span.start`.
-    pub per_iter: HashMap<u32, Vec<BindingId>>,
+    pub per_iter: FastMap<u32, Vec<BindingId>>,
     /// Member values of each `enum` declaration (`None` when computed at run time), by
     /// the declaration's `span.start`.
-    pub enum_values: HashMap<u32, Vec<Option<EnumValue>>>,
+    pub enum_values: FastMap<u32, Vec<Option<EnumValue>>>,
     /// The constant members of each `const enum` binding, for inlining `E.A`.
-    pub const_enums: HashMap<BindingId, HashMap<Box<str>, EnumValue>>,
+    pub const_enums: FastMap<BindingId, FastMap<Box<str>, EnumValue>>,
     /// The private name binding each private reference resolves to: `o.#x` by the
     /// member expression's `span.end`, `#x in o` by its `span.start`.
-    pub private_refs: HashMap<u32, BindingId>,
+    pub private_refs: FastMap<u32, BindingId>,
     /// The hidden module-scope binding caching each tagged template site's template
     /// object (`undefined` until the site first runs), by the template's `span.end`.
-    pub templates: HashMap<u32, BindingId>,
+    pub templates: FastMap<u32, BindingId>,
     /// The exported enum and namespace declarations of each namespace binding (the outer
     /// declaration and the block's own parameter), for inlining `NS.E.A`.
-    pub ns_members: HashMap<BindingId, HashMap<Box<str>, BindingId>>,
+    pub ns_members: FastMap<BindingId, FastMap<Box<str>, BindingId>>,
     /// Each direct `eval(…)` call, by the `span.start` of its `eval` identifier.
-    pub direct_evals: HashMap<u32, EvalSite>,
+    pub direct_evals: FastMap<u32, EvalSite>,
 }
 
 impl ScopeTable {
@@ -453,8 +452,8 @@ pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError
         script: mode == Mode::Script || !program.is_module,
         deferred_const_uses: Vec::new(),
         error: None,
-        ns_exports: HashMap::new(),
-        enum_members: HashMap::new(),
+        ns_exports: FastMap::default(),
+        enum_members: FastMap::default(),
         derived_ctors: Vec::new(),
     };
     analyzer.module(program);
@@ -490,7 +489,7 @@ enum FrameKey {
 struct Frame {
     func: FuncId,
     key: FrameKey,
-    names: HashMap<Box<str>, BindingId>,
+    names: FastMap<Box<str>, BindingId>,
     class: Option<BindingId>,
     export: ExportTarget,
 }
@@ -519,10 +518,10 @@ struct Analyzer {
     error: Option<CompileError>,
     /// The exported member names of every block of each namespace binding: a block reads
     /// and writes the other blocks' exports as properties of the namespace object.
-    ns_exports: HashMap<BindingId, Vec<Box<str>>>,
+    ns_exports: FastMap<BindingId, Vec<Box<str>>>,
     /// The member names of every declaration of each enum binding, in scope (as
     /// properties of the enum object) in member initializers.
-    enum_members: HashMap<BindingId, Vec<Box<str>>>,
+    enum_members: FastMap<BindingId, Vec<Box<str>>>,
     /// The enclosing derived class constructors, innermost last.
     derived_ctors: Vec<DerivedCtor>,
 }
@@ -560,7 +559,7 @@ impl Analyzer {
         self.frames.push(Frame {
             func: self.func,
             key,
-            names: HashMap::new(),
+            names: FastMap::default(),
             class: None,
             export,
         });
@@ -1286,12 +1285,12 @@ impl Analyzer {
         &mut self,
         span_start: u32,
         members: &[ClassMember],
-    ) -> (Vec<(Box<str>, BindingId)>, HashMap<u32, BindingId>) {
+    ) -> (Vec<(Box<str>, BindingId)>, FastMap<u32, BindingId>) {
         let mut privates: Vec<(Box<str>, BindingId)> = Vec::new();
         // Each name's placement and the accessor halves declared so far (`None`: a field
         // or method, which never pairs).
         let mut declared: Vec<(Box<str>, bool, Option<MethodKind>, bool)> = Vec::new();
-        let mut private_fns = HashMap::new();
+        let mut private_fns = FastMap::default();
         for member in members {
             let (name, is_static, kind, span) = match member {
                 ClassMember::Field {
@@ -1372,7 +1371,7 @@ impl Analyzer {
         &mut self,
         members: &[ClassMember],
         derived: bool,
-        private_fns: &HashMap<u32, BindingId>,
+        private_fns: &FastMap<u32, BindingId>,
     ) -> FuncId {
         let explicit = members.iter().find_map(|member| match member {
             ClassMember::Constructor { params, body, span } => Some((params, body, span)),
@@ -1874,7 +1873,7 @@ impl Analyzer {
         members: &[crate::ast::EnumMember],
         start: u32,
     ) {
-        let mut known: HashMap<Box<str>, EnumValue> = HashMap::new();
+        let mut known: FastMap<Box<str>, EnumValue> = FastMap::default();
         let mut values = Vec::with_capacity(members.len());
         let mut next = Some(0.0_f64);
         // Initializers see every member of the merged enum, closer bindings first, as a
@@ -2405,7 +2404,7 @@ pub fn to_uint32(value: f64) -> u32 {
 )]
 fn eval_enum(
     expr: &Expr,
-    known: &HashMap<Box<str>, EnumValue>,
+    known: &FastMap<Box<str>, EnumValue>,
     name: &str,
     table: &ScopeTable,
 ) -> Option<EnumValue> {

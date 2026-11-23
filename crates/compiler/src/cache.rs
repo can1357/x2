@@ -31,7 +31,6 @@
 //! [`decode_unverified`] turns that index into a [`CodeUnit`].
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::marker::PhantomData;
@@ -39,6 +38,7 @@ use std::sync::LazyLock;
 
 use abi::{Ins, Op};
 use frontend::ast::PyString;
+use frontend::hash::FastMap;
 
 use crate::code::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,
@@ -1286,7 +1286,7 @@ pub fn checksum(bytes: &[u8]) -> u64 {
 #[derive(Default)]
 struct StringTable<'u> {
     /// Each string's index.
-    indices: HashMap<&'u [u8], u32>,
+    indices: FastMap<&'u [u8], u32>,
     /// Each string and its kind byte.
     entries: Vec<(&'u [u8], u8)>,
 }

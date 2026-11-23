@@ -3,9 +3,10 @@
 //! of `Python/codegen.c`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use frontend::ast::{Expr, ExprContext, List, Name, Stmt, StmtId};
+use frontend::hash::FastMap;
 use frontend::scope::{ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolScope};
 
 use super::{Codegen, Dict, R, oparg, unsupported};
@@ -158,7 +159,7 @@ pub(super) struct Unit {
     pub(super) in_conditional_block: u32,
     /// Entries of `u_ste->ste_symbols` that `_PyCompile_TweakInlinedComprehensionScopes`
     /// replaced (and its revert restored); they shadow the symbol table.
-    pub(super) overrides: HashMap<Name, Sym>,
+    pub(super) overrides: FastMap<Name, Sym>,
     /// `u_static_attributes`: for a class, the attributes its methods assign on `self`.
     pub(super) static_attributes: Option<BTreeSet<Box<str>>>,
     /// `u_deferred_annotations` with `u_conditional_annotation_indices`: the simple annotated
@@ -453,7 +454,7 @@ impl Codegen<'_> {
             fblocks: Vec::new(),
             in_inlined_comp: 0,
             in_conditional_block: 0,
-            overrides: HashMap::new(),
+            overrides: FastMap::default(),
             static_attributes: (info.scope_type == ScopeType::Class).then(BTreeSet::new),
             deferred_annotations: Vec::new(),
             next_conditional_annotation_index: 0,

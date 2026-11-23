@@ -14,8 +14,9 @@
 //! is an arrow-like function nested in it (lexical `this`, `arguments`, `super`), whose own
 //! `free` list selects the environment cells its closure receives.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
+
+use frontend::hash::FastMap;
 
 use super::{
     Analyzer, BindKind, BindingId, ExportTarget, FnBody, FrameKey, FuncId, FuncKind, ImportValue,
@@ -246,8 +247,8 @@ pub fn analyze_eval(
         script: false,
         deferred_const_uses: Vec::new(),
         error: None,
-        ns_exports: HashMap::new(),
-        enum_members: HashMap::new(),
+        ns_exports: FastMap::default(),
+        enum_members: FastMap::default(),
         derived_ctors: Vec::new(),
     };
     let outer_kind = if outer.arguments.is_some() {
@@ -360,7 +361,7 @@ impl Analyzer {
         if &**name != "eval" || self.t.refs.contains_key(&span.start) {
             return;
         }
-        let mut visible: HashMap<Box<str>, BindingId> = HashMap::new();
+        let mut visible: FastMap<Box<str>, BindingId> = FastMap::default();
         for frame in &self.frames {
             for (name, &binding) in &frame.names {
                 visible.insert(name.clone(), binding);

@@ -28,13 +28,12 @@ pub(crate) mod dynamic;
 mod expr;
 mod stmt;
 
-use std::collections::HashMap;
-
 use abi::Op;
 use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, ScratchStack, SlotSet, UnitMeta};
 use compiler::opflags::{MAKE_CELL_KEEP, MAKE_CELL_LAZY_EMPTY, RESUME_START};
 use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location};
 use frontend::ast::PyStr;
+use frontend::hash::FastMap;
 
 use crate::ast::{ClassMember, Expr, Param, Program, Span, Stmt};
 use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ImportValue, ScopeTable};
@@ -246,7 +245,7 @@ pub(crate) struct Unit<'a> {
     /// The register allocator.
     pub regs: Registers,
     /// The cell index of every captured binding the unit can reach.
-    pub cells: HashMap<BindingId, CellIdx>,
+    pub cells: FastMap<BindingId, CellIdx>,
     /// The structured-statement stack.
     pub blocks: Vec<Block<'a>>,
     /// The short-circuit labels of the enclosing optional chains, innermost last.
@@ -840,7 +839,7 @@ impl<'a> Cx<'a> {
         for &binding in &scope.slots {
             slot_names.push(emit.name(&t.bindings[binding].name));
         }
-        let mut cells = HashMap::new();
+        let mut cells = FastMap::default();
         for &binding in &scope.slots {
             let entry = &t.bindings[binding];
             if entry.captured {

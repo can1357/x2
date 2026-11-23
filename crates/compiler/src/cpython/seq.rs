@@ -2,7 +2,7 @@
 //! CPython pipeline stages hand each other (`Python/instruction_sequence.c`,
 //! `pycore_instruction_sequence.h`, `_PyCompile_CodeUnitMetadata`).
 
-use std::collections::HashMap;
+use frontend::hash::FastMap;
 
 use super::Const;
 use super::opcode::{Opcode, flag};
@@ -219,7 +219,7 @@ impl Sequence {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameMap {
     names: Vec<Box<str>>,
-    index: HashMap<Box<str>, u32>,
+    index: FastMap<Box<str>, u32>,
 }
 
 impl NameMap {
@@ -270,7 +270,7 @@ pub struct UnitMetadata {
     pub freevars: NameMap,
     /// `u_fasthidden`: names that are fast locals only while an inlined comprehension runs,
     /// with whether they currently are.
-    pub fasthidden: HashMap<Box<str>, bool>,
+    pub fasthidden: FastMap<Box<str>, bool>,
     /// `u_argcount`.
     pub argcount: u32,
     /// `u_posonlyargcount`.
