@@ -20,7 +20,7 @@ use vm::code::AttrCache;
 use vm::function::frame_function;
 use vm::generator::GenState;
 use vm::jit_api::AnchorKind;
-use vm::js_runtime::JsLeaf;
+use JsLeaf;
 use vm::module::{self, Module};
 
 use super::{
@@ -650,6 +650,66 @@ fn field_ref(rec: &mut Recorder, object: IrRef, capacity: u32, field: u32) -> Re
     rec.guard(IrOp::EQ, loaded, expected)?;
     let word = u16::try_from(capacity + field).map_err(|_| Abort("field out of range"))?;
     rec.emit(IrOp::IREF, IrType::PTR, object.0, word)
+}
+
+/// The `obj` ref of slot `slot` when its value is a `Kind::Obj` object: its typed ref, or a
+/// `val` (an attribute load's or helper's result) `UNBOX`ed with a guard. `None` for another
+/// kind.
+pub(super) fn object_ref(rec: &mut Recorder, slot: usize) -> RecResult<Option<IrRef>> {
+    if !rec.value(slot).is_obj() {
+        return Ok(None);
+    }
+    let r = rec.get(slot)?;
+    match rec.ir().ty(r).base() {
+        IrType::OBJ => Ok(Some(r)),
+        IrType::VAL => rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), r.0, 0).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// The `obj` ref of a call's receiver: its slot's ([`object_ref`]) or, for a bound receiver,
+/// the rooted constant.
+pub(super) fn receiver_object(rec: &mut Recorder, (slot, receiver): (Option<usize>, Value)) -> RecResult<IrRef> {
+    match slot {
+        Some(slot) => object_ref(rec, slot)?.ok_or(Abort("receiver is not an object")),
+        None => rec.kobj(receiver),
+    }
+}
+
+/// Whether the collection leaf `leaf` on `receiver` runs on the receiver itself: an exact
+/// `Map`/`Set` object whose table exists in its table field ([`js_table`]), or for
+/// `IteratorNext` an exact Map/Set iterator.
+pub(super) fn js_table_fits(rec: &Recorder, leaf: JsLeaf, receiver: Value) -> bool {
+    if !receiver.is_obj() {
+        return false;
+    }
+    if leaf == JsLeaf::IteratorNext {
+        return JsLeaf::iterator_class(runtime(rec), receiver).is_some();
+    }
+    leaf.table_classes(runtime(rec), receiver).is_some()
+        && instance_fields(runtime(rec), receiver, JsLeaf::TABLE_FIELD).is_some()
+}
+
+/// The table (an `obj` ref) of the exact `Map`/`Set` `receiver` (in slot `slot`, or bound) for
+/// the collection leaf `leaf`, which [`js_table_fits`] accepted, so the leaf's helper works on
+/// the table directly: guards the receiver's exact class, its inline capacity (where its
+/// fields start) and the class of the table its table field holds.
+pub(super) fn js_table(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    (slot, receiver): (Option<usize>, Value),
+) -> RecResult<IrRef> {
+    let field = JsLeaf::TABLE_FIELD;
+    let (class, table_class) =
+        leaf.table_classes(runtime(rec), receiver).ok_or(Abort("not an exact Map/Set with a table"))?;
+    let capacity = instance_fields(runtime(rec), receiver, field).ok_or(Abort("no collection table field"))?;
+    let object = receiver_object(rec, (slot, receiver))?;
+    guard_type_is(rec, object, class)?;
+    let at = field_ref(rec, object, capacity, field)?;
+    let table = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let table = rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), table.0, 0)?;
+    guard_type_is(rec, table, table_class)?;
+    Ok(table)
 }
 
 /// The address of inline value `index` of the instance `object`, after guarding that the

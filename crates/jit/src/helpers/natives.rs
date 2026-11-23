@@ -20,14 +20,20 @@ super::js_helpers!(natives;
         IrType::FLT, Effects::PURE),
     /// Exact array pop, including an empty array's `undefined` result.
     JS_ARRAY_POP => ("js_array_pop", pop, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
-    /// Map.get/has and Set.has, probing the private SameValueZero table without callbacks.
-    JS_COLLECTION_READ => ("js_collection_read", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
-    /// Map.set and Set.add, mutating only the private collection table.
-    JS_COLLECTION_STORE => ("js_collection_store", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
+    /// Map.get/has, Set.has and the size getters on a receiver table the trace guarded,
+    /// probing the private SameValueZero table without callbacks.
+    JS_TABLE_READ => ("js_table_read", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
+    /// Map.set and Set.add on a guarded receiver table.
+    JS_TABLE_STORE => ("js_table_store", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
-    /// Set.delete, without an allocation even when the key is missing.
-    JS_COLLECTION_DELETE => ("js_collection_delete", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
+    /// Map.delete and Set.delete on a guarded receiver table.
+    JS_TABLE_DELETE => ("js_table_delete", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
         Effects::STORE.with(Effects::STORE_DICT)),
+    /// Map/Set keys, values and entries: a fresh iterator over a guarded receiver table.
+    JS_TABLE_ITER => ("js_table_iter", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+    /// `next()` of a Map/Set iterator whose exact class the trace guarded.
+    JS_TABLE_ITER_NEXT => ("js_table_iter_next", table_iter_next, &[TH, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
     /// Array.push of zero to three explicit arguments.
     JS_ARRAY_PUSH => ("js_array_push", push, &[TH, ArgKind::I64, VL, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
@@ -55,6 +61,28 @@ unsafe extern "C" fn fixed(
     // SAFETY: the running trace owns `th`; it emitted a valid `JsLeaf`.
     let rt = unsafe { runtime(th) };
     to_abi(leaf.run(rt, receiver, a0, a1))
+}
+
+/// A collection leaf on its receiver's table.
+///
+/// # Safety
+/// As [`fixed`]; the trace guarded the receiver's exact class and `storage`'s table class as
+/// [`JsLeaf::table_classes`] gave them, `storage` being the receiver's table field.
+unsafe extern "C" fn table_leaf(th: *mut Thread, leaf: JsLeaf, storage: Value, key: Value, value: Value) -> u64 {
+    // SAFETY: the running trace owns `th`.
+    let rt = unsafe { runtime(th) };
+    // SAFETY: caller contract.
+    to_abi(unsafe { leaf.run_on_table(rt, storage, key, value) })
+}
+
+/// `next()` of a Map/Set iterator.
+///
+/// # Safety
+/// As [`fixed`]; the trace guarded the iterator's exact class ([`JsLeaf::iterator_class`]).
+unsafe extern "C" fn table_iter_next(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: the running trace owns `th`.
+    let rt = unsafe { runtime(th) };
+    to_abi(JsLeaf::step_iterator(rt, iterator))
 }
 
 extern "C" fn numeric(leaf: JsLeaf, a0: f64) -> u64 {

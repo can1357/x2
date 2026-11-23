@@ -1545,6 +1545,20 @@ not a Python string's **identity**. A mutable input sequence needs a contents gu
 identity and length cannot detect replacement of an item. A fresh result that escapes or
 is exposed by deoptimization must still be distinguishable from earlier join results.
 
+**JS `Map`/`Set` leaves** (`record/calls/js_leaf.rs` `on_table`, `access::js_table`,
+`helpers::natives`). A recorded `get`/`has`/`set`/`delete`/`add`, `keys`/`values`/`entries`
+or `size` on an exact `Map` or `Set` whose table exists guards the receiver's `hdr.type`, its
+inline capacity (`hdr.aux`, where its trailing fields start), `ILOAD`s the table from
+`JsLeaf::TABLE_FIELD`, `UNBOX`es it to `obj` and guards its `hdr.type` to be the private table
+class (only the table allocation instantiates it). The `JS_TABLE_READ` (LOAD),
+`JS_TABLE_STORE` (ALLOC RAISE STORE STORE_DICT), `JS_TABLE_DELETE` (STORE STORE_DICT) and
+`JS_TABLE_ITER` (ALLOC RAISE) rows then take `(th, leaf, table, key, value)` and only
+normalize the key and touch the table (`JsLeaf::run_on_table`): `UNBOUND` (before any
+effect, guarded `NE`) declines a key beyond `i128`; a set or add returns `None` and the
+instruction's result is the receiver. `next()` of an exact Map/Set iterator guards its class
+and calls `JS_TABLE_ITER_NEXT`. Any other receiver of a collection method (a subclass
+instance, a collection without its table) takes the generic call.
+
 ### 6.2 Allocations in traces and the GC
 
 `NEWTUPLE`/`NEWLIST`/`NEWOBJ` always carry the guard bit (verifier). Each one's snapshot

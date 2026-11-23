@@ -161,6 +161,36 @@ check(collections(100, m, s, NaN) === 100, "Map/Set NaN leaves");
 m.set(-0, 7);
 check(m.get(0) === 7 && !m.has(999), "Map key normalization");
 check(!s.has(12) && m.get(999) === undefined, "Map/Set misses");
+function evict(n, m) {
+    let good = 0;
+    for (let i = 0; i < n; i++) {
+        m.delete(m.keys().next().value);
+        m.set(i + 1000, i);
+        if (m.size === 3 && m.get(i + 1000) === i) good++;
+    }
+    return good;
+}
+const lru = new Map([[1, 1], [2, 2], [3, 3]]);
+check(evict(100, lru) === 100 && [...lru.keys()].join() === "1097,1098,1099", "Map iterator leaves");
+function cursors(round) {
+    const m = new Map();
+    for (let i = 0; i < 40; i++) m.set(i, i);
+    const it = m.keys();
+    const seen = [it.next().value];
+    for (let i = 0; i < 30; i++) m.delete(i);
+    seen.push(it.next().value, m.keys().next().value);
+    m.delete(31);
+    seen.push(it.next().value);
+    m.set(30, round);
+    seen.push(m.get(30), m.size, m.keys().next().value);
+    m.clear();
+    m.set(5, 5);
+    seen.push(it.next().value, m.keys().next().value, it.next().done);
+    return seen.join();
+}
+for (let r = 0; r < 20; r++) {
+    check(cursors(r) === `0,30,30,32,${r},9,30,5,5,true`, "Map cursors across holes, compaction and clear");
+}
 const replacement = {
     get() { return -1; },
     set() { return this; },

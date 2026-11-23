@@ -217,6 +217,29 @@ pub fn alloc<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<V
     result
 }
 
+/// [`alloc`] for a payload whose every edge is a `Value` held inline in `value`: the
+/// conservative native-stack scan sees those edges while `value` lives, so no edge buffer is
+/// linked (a short-lived iterator over a collection allocates at the rate it is stepped).
+///
+/// # Safety
+/// `value.trace` reports only `Value`s stored directly in `value`, none held in Rust-owned
+/// containers (heap memory the collector does not scan).
+pub unsafe fn alloc_direct<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
+    alloc_payload(rt, ty, value)
+}
+
+/// The payload of `value`, an object already known to hold an initialized `T`, without
+/// [`get`]'s family and payload-type checks (a compiled trace guarded the object's type).
+///
+/// # Safety
+/// `value` is a live `Native` whose published payload is a `T`, for example an object of a
+/// type that only [`alloc`] of `T` instantiates. The borrow cannot outlive the rooted `value`.
+#[inline(always)]
+pub unsafe fn get_unchecked<T: NativeObject>(value: &Value) -> &T {
+    // SAFETY: caller contract; a heap value's address is its header, never null.
+    unsafe { &*payload_of::<T>(NonNull::new_unchecked(value.as_ptr::<GcHeader>())) }
+}
+
 /// The allocation and publication step of [`alloc`], called only while `value`'s edges are
 /// rooted there.
 #[inline]

@@ -4,7 +4,7 @@ use abi::Value;
 use objects::descr::{NativeEntry, native_entry};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
-use objects::{Gc, MethodDef, PyResult, Rt};
+use objects::{Gc, MethodDef, PyResult, Rt, Type};
 
 use super::{collections, globals, protos};
 
@@ -243,11 +243,10 @@ impl JsLeaf {
     }
 
     /// Calls an eligible fixed leaf directly. `UNBOUND` declines before the first effect.
+    /// Collection leaves and iterator steps run through [`Self::run_on_table`] and
+    /// [`Self::step_iterator`] instead.
     pub fn run(self, rt: &mut Rt, receiver: Value, a0: Value, a1: Value) -> PyResult<Value> {
         use JsLeaf::*;
-        if self.collection() {
-            return self.run_collection(rt, receiver, a0, a1);
-        }
         if matches!(self, ObjectHasOwn | ObjectHasOwnProperty) {
             let (object, key) = if self == ObjectHasOwn { (a0, a1) } else { (receiver, a0) };
             if let Some(storage) = Gc::<Dict>::exact(object) {
@@ -293,7 +292,6 @@ impl JsLeaf {
             StringIndexOf => protos::string_index_of(rt, Value::NONE, &method),
             StringSlice => protos::string_slice(rt, Value::NONE, &method),
             ObjectKeys => globals::object_keys(rt, Value::NONE, &args),
-            IteratorNext => collections::iterator_next(rt, receiver),
             _ => unreachable!("fixed JS leaf"),
         }
     }
@@ -337,32 +335,70 @@ impl JsLeaf {
         }
     }
 
-    fn run_collection(self, rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value> {
+    /// The trailing field of an exact `Map`/`Set` that holds its table.
+    pub const TABLE_FIELD: u32 = collections::STORAGE;
+
+    /// For a collection leaf on `receiver`, the classes a trace guards so that the leaf runs
+    /// on the receiver's table directly ([`Self::run_on_table`]): the receiver's exact class
+    /// and the private class of the table in its [`Self::TABLE_FIELD`]. `None` for another
+    /// leaf, a subclass instance or a collection without a table yet.
+    pub fn table_classes(self, rt: &Rt, receiver: Value) -> Option<(Gc<Type>, Gc<Type>)> {
+        if !self.collection() {
+            return None;
+        }
+        collections::trace_classes(rt, receiver, self.map())
+    }
+
+    /// Runs the collection leaf on `storage`, the table of its receiver: the value, `undefined`
+    /// or a bool as the method returns it, `None` after a set or add (the method returns its
+    /// receiver, which the trace holds), a fresh iterator, or `UNBOUND` before any effect for a
+    /// key the table declines (a Python int beyond `i128`).
+    ///
+    /// # Safety
+    /// `storage` is the [`Self::TABLE_FIELD`] of a receiver of the exact class
+    /// [`Self::table_classes`] gave, and has that function's table class (the trace guarded
+    /// both).
+    pub unsafe fn run_on_table(self, rt: &mut Rt, storage: Value, key: Value, value: Value) -> PyResult<Value> {
+        use collections::Pick;
         use JsLeaf::*;
-        let Some(storage) = collections::trace_storage(rt, this, self.map()) else {
-            return Ok(Value::UNBOUND);
-        };
+        // SAFETY (each guarded call): caller contract.
         Ok(match self {
-            MapGet => collections::trace_probe(rt, storage, key)
-                .map_or(Value::UNBOUND, |value| value.unwrap_or(Value::UNDEFINED)),
-            MapHas | SetHas => collections::trace_probe(rt, storage, key)
-                .map_or(Value::UNBOUND, |value| Value::from_bool(value.is_some())),
+            MapGet => unsafe { collections::guarded_probe(rt, storage, key) }
+                .map_or(Value::UNBOUND, |found| found.unwrap_or(Value::UNDEFINED)),
+            MapHas | SetHas => unsafe { collections::guarded_probe(rt, storage, key) }
+                .map_or(Value::UNBOUND, |found| Value::from_bool(found.is_some())),
             MapSet | SetAdd => {
                 let value = (self == MapSet).then_some(value);
-                let Some(result) = collections::trace_store(rt, storage, key, value) else {
-                    return Ok(Value::UNBOUND);
-                };
-                result?;
-                this
+                match unsafe { collections::guarded_store(rt, storage, key, value) } {
+                    Some(stored) => {
+                        stored?;
+                        Value::NONE
+                    }
+                    None => Value::UNBOUND,
+                }
             }
-            MapKeys | SetKeys => return collections::new_iterator(rt, this, collections::Pick::Keys),
-            MapValues => return collections::new_iterator(rt, this, collections::Pick::Values),
-            MapEntries | SetEntries => return collections::new_iterator(rt, this, collections::Pick::Entries),
-            MapSize | SetSize => collections::trace_size(storage),
-            MapDelete | SetDelete => collections::trace_delete(rt, storage, key)
+            MapDelete | SetDelete => unsafe { collections::guarded_delete(rt, storage, key) }
                 .map_or(Value::UNBOUND, Value::from_bool),
+            MapSize | SetSize => unsafe { collections::guarded_size(storage) },
+            MapKeys | SetKeys => return collections::trace_iterator(rt, storage, self.map(), Pick::Keys),
+            MapValues => return collections::trace_iterator(rt, storage, true, Pick::Values),
+            MapEntries | SetEntries => {
+                return collections::trace_iterator(rt, storage, self.map(), Pick::Entries);
+            }
             _ => unreachable!("collection JS leaf"),
         })
+    }
+
+    /// The exact class of `receiver` when it is a `Map`/`Set` iterator, which a trace guards
+    /// before [`Self::step_iterator`] steps it.
+    pub fn iterator_class(rt: &Rt, receiver: Value) -> Option<Gc<Type>> {
+        collections::trace_iterator_class(rt, receiver)
+    }
+
+    /// [`JsLeaf::IteratorNext`] on a receiver whose exact iterator class the trace guarded:
+    /// the `{ value, done }` result.
+    pub fn step_iterator(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
+        collections::iterator_next(rt, iterator)
     }
 }
 

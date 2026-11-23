@@ -11,7 +11,7 @@ use objects::string::{self, Str};
 use objects::Gc;
 use vm::js_runtime::{JsLeaf, js_leaf_primitive};
 
-use super::{Insn, RecResult, Recorder, as_float, guard_identity, helpers, runtime, value_ref};
+use super::{Abort, Insn, RecResult, Recorder, as_float, guard_identity, helpers, runtime, value_ref};
 use crate::helpers::natives;
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, XLOAD_READONLY, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
@@ -63,6 +63,12 @@ pub(super) fn record(
     if !accepts {
         return Ok(false);
     }
+    // Collection leaves run on the receiver's table, an iterator step on the exact iterator;
+    // a receiver that cannot be guarded that way takes the generic call.
+    let on_receiver = leaf.collection() || leaf == JsLeaf::IteratorNext;
+    if on_receiver && !access::js_table_fits(rec, leaf, receiver) {
+        return Ok(false);
+    }
 
     // A same-named native from another module does not qualify, and this guard fixes both
     // the operation and any bound receiver. All helper refusals happen before any effect.
@@ -83,17 +89,13 @@ pub(super) fn record(
             variadic(rec, leaf, selector, this, recv_slot, args)?
         } else if leaf == JsLeaf::ArrayPop {
             helpers::call(rec, natives::JS_ARRAY_POP, &[this])?
+        } else if on_receiver {
+            on_table(rec, leaf, (recv_slot, receiver), this, selector, args)?
         } else {
-            let id = match leaf {
-                JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::SetHas => natives::JS_COLLECTION_READ,
-                JsLeaf::MapSet | JsLeaf::SetAdd | JsLeaf::IteratorNext => natives::JS_COLLECTION_STORE,
-                JsLeaf::MapDelete | JsLeaf::SetDelete => natives::JS_COLLECTION_DELETE,
-                _ => natives::JS_LEAF,
-            };
             let can_count = leaf == JsLeaf::StringSplit && args.len() <= 1;
             let [a0, a1] = operands(rec, args)?;
             if can_count { crate::record::split_count::js_producer(rec, insn, this, a0); }
-            helpers::call(rec, id, &[selector, this, a0, a1])?
+            helpers::call(rec, natives::JS_LEAF, &[selector, this, a0, a1])?
         };
         if rec.ty(result) == IrType::VAL {
             let unbound = rec.kval(Value::UNBOUND)?;
@@ -103,6 +105,44 @@ pub(super) fn record(
     };
     rec.set(insn.a, result);
     Ok(true)
+}
+
+/// A collection leaf on the exact `Map`/`Set` `receiver` (in slot `recv_slot`, or bound), run
+/// on the receiver's table: the receiver's exact class and its table's class are guarded here
+/// ([`access::js_table`]), so the helper only normalizes the key and touches the table.
+/// `next()` of an exact Map/Set iterator likewise guards the iterator's class. A set or add evaluates to the
+/// receiver `this`; the caller guards the other results' `UNBOUND` (a declined key).
+fn on_table(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    receiver: (Option<usize>, Value),
+    this: IrRef,
+    selector: IrRef,
+    args: Range<usize>,
+) -> RecResult<IrRef> {
+    use JsLeaf::*;
+    if leaf == IteratorNext {
+        let class = JsLeaf::iterator_class(runtime(rec), receiver.1).ok_or(Abort("not a Map/Set iterator"))?;
+        let iterator = access::receiver_object(rec, receiver)?;
+        access::guard_type_is(rec, iterator, class)?;
+        return helpers::call(rec, natives::JS_TABLE_ITER_NEXT, &[iterator]);
+    }
+    let id = match leaf {
+        MapGet | MapHas | SetHas => natives::JS_TABLE_READ,
+        MapSet | SetAdd => natives::JS_TABLE_STORE,
+        MapDelete | SetDelete => natives::JS_TABLE_DELETE,
+        MapKeys | MapValues | MapEntries | SetKeys | SetEntries => natives::JS_TABLE_ITER,
+        _ => return Err(Abort("collection leaf without a table call")),
+    };
+    let table = access::js_table(rec, leaf, receiver)?;
+    let [a0, a1] = operands(rec, args)?;
+    let result = helpers::call(rec, id, &[selector, table, a0, a1])?;
+    if !matches!(leaf, MapSet | SetAdd) {
+        return Ok(result);
+    }
+    let unbound = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, result, unbound)?;
+    Ok(this)
 }
 
 fn operands<const N: usize>(rec: &mut Recorder, args: Range<usize>) -> RecResult<[IrRef; N]> {

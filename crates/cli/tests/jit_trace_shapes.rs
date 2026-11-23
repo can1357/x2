@@ -134,9 +134,11 @@ fn javascript_native_leaves_trace() {
         "js_array_push",
         "js_array_push_packed",
         "js_array_pop",
-        "js_collection_read",
-        "js_collection_store",
-        "js_collection_delete",
+        "js_table_read",
+        "js_table_store",
+        "js_table_delete",
+        "js_table_iter",
+        "js_table_iter_next",
     ] {
         assert!(listing.contains(&format!("call:{helper}")), "missing {helper}");
     }

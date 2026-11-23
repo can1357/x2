@@ -34,7 +34,7 @@ use crate::registry::TypeKey;
 use crate::state::VmThread;
 
 /// The storage field of `Map`/`Set`.
-const STORAGE: u32 = 0;
+pub(super) const STORAGE: u32 = 0;
 
 /// The internal type of a `Map`/`Set`'s table.
 static TABLE_TYPE: TypeKey = TypeKey::new("js.CollectionTable");
@@ -135,6 +135,31 @@ pub(super) fn is_iterator(rt: &Rt, value: Value) -> bool {
 /// The table of a `Map`/`Set`, created on first use.
 #[inline]
 fn storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    // An exact collection needs no subtype walk.
+    if let Some(existing) = exact_storage(rt, this) {
+        return Ok(existing);
+    }
+    storage_slow(rt, this)
+}
+
+/// The existing table of an exact `Map` or `Set`.
+#[inline]
+fn exact_storage(rt: &Rt, this: Value) -> Option<Value> {
+    if !this.is_obj() {
+        return None;
+    }
+    let ty = Some(rt.type_of(this));
+    if ty != type_rt(rt, &JS_MAP_TYPE) && ty != type_rt(rt, &JS_SET_TYPE) {
+        return None;
+    }
+    // SAFETY: the exact collection types have a trailing storage field.
+    let storage = unsafe { instance::field_unchecked(this, STORAGE) };
+    native::get::<Table>(&storage).is_some().then_some(storage)
+}
+
+/// [`storage`] of a subclass instance, or of a collection whose table is not made yet.
+#[cold]
+fn storage_slow(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if !is_map(rt, this) && !is_set(rt, this) {
         return Err(type_error(rt, "Map/Set method called on an incompatible receiver"));
     }
@@ -386,10 +411,15 @@ pub(super) static ITERATOR_METHODS: &[MethodDef] = &[
 
 pub(super) fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = if is_map(rt, this) { &MAP_ITERATOR_TYPE } else { &SET_ITERATOR_TYPE };
-    let ty = private_type(rt, key)?;
-    let iterator = Iter { table: target, pick, cursor: Cell::new(Cursor::default()), done: Cell::new(false) };
-    native::alloc(rt, ty, iterator)
+    alloc_iterator(rt, target, is_map(rt, this), pick)
+}
+
+/// A fresh iterator over the table `table` of a `Map` (`map`) or `Set`.
+fn alloc_iterator(rt: &mut Rt, table: Value, map: bool, pick: Pick) -> PyResult<Value> {
+    let ty = private_type(rt, if map { &MAP_ITERATOR_TYPE } else { &SET_ITERATOR_TYPE })?;
+    let iterator = Iter { table, pick, cursor: Cell::new(Cursor::default()), done: Cell::new(false) };
+    // SAFETY: the iterator's only edge, `table`, is a `Value` held inline in the payload.
+    unsafe { native::alloc_direct(rt, ty, iterator) }
 }
 
 /// The iterator payload of `this`.
@@ -530,10 +560,6 @@ pub(super) fn trace_key_supported(key: Value) -> bool {
     Key::normalize_fast(key).is_some()
 }
 
-pub(super) fn trace_size(storage: Value) -> Value {
-    int_value(table::of(&storage).len() as i64)
-}
-
 pub(super) fn trace_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
     Key::fast(rt, key).map(|key| table::of(&storage).get(key))
 }
@@ -549,7 +575,80 @@ pub(super) fn trace_store(
     Some(table::of(&storage).set(rt, storage, key, value))
 }
 
-pub(super) fn trace_delete(rt: &mut Rt, storage: Value, key: Value) -> Option<bool> {
+// The guarded trace operations: the trace proved the receiver's exact class and its storage's
+// table class ([`trace_classes`]), so they only normalize the key and touch the table.
+
+/// The exact class of `this` and the private table class of its storage, the two classes a
+/// trace guards before it runs a collection operation on the table directly; `None` unless
+/// `this` is an exact `Map` (`map`) or `Set` whose table exists.
+pub(super) fn trace_classes(rt: &Rt, this: Value, map: bool) -> Option<(Gc<Type>, Gc<Type>)> {
+    trace_storage(rt, this, map)?;
+    Some((rt.type_of(this), type_rt(rt, &TABLE_TYPE)?))
+}
+
+/// The exact class of the `Map`/`Set` iterator `this`, which a trace guards before stepping it
+/// directly.
+pub(super) fn trace_iterator_class(rt: &Rt, this: Value) -> Option<Gc<Type>> {
+    is_iterator(rt, this).then(|| rt.type_of(this))
+}
+
+/// The table of `storage`.
+///
+/// # Safety
+/// `storage` is an object of the private table class, which only [`new_storage`]
+/// instantiates.
+unsafe fn guarded(storage: &Value) -> &Table {
+    // SAFETY: caller contract.
+    unsafe { native::get_unchecked::<Table>(storage) }
+}
+
+/// [`trace_probe`] of a guarded table.
+///
+/// # Safety
+/// As [`guarded`].
+pub(super) unsafe fn guarded_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
     let key = Key::fast(rt, key)?;
-    Some(table::of(&storage).delete(rt, storage, key))
+    // SAFETY: caller contract.
+    Some(unsafe { guarded(&storage) }.get(key))
+}
+
+/// [`trace_store`] into a guarded table.
+///
+/// # Safety
+/// As [`guarded`].
+pub(super) unsafe fn guarded_store(
+    rt: &mut Rt,
+    storage: Value,
+    key: Value,
+    value: Option<Value>,
+) -> Option<PyResult<()>> {
+    let key = Key::fast(rt, key)?;
+    let value = value.unwrap_or(key.value());
+    // SAFETY: caller contract.
+    Some(unsafe { guarded(&storage) }.set(rt, storage, key, value))
+}
+
+/// Deletes `key` from a guarded table: whether it was present.
+///
+/// # Safety
+/// As [`guarded`].
+pub(super) unsafe fn guarded_delete(rt: &mut Rt, storage: Value, key: Value) -> Option<bool> {
+    let key = Key::fast(rt, key)?;
+    // SAFETY: caller contract.
+    Some(unsafe { guarded(&storage) }.delete(rt, storage, key))
+}
+
+/// The entry count of a guarded table.
+///
+/// # Safety
+/// As [`guarded`].
+pub(super) unsafe fn guarded_size(storage: Value) -> Value {
+    // SAFETY: caller contract.
+    int_value(unsafe { guarded(&storage) }.len() as i64)
+}
+
+/// A fresh iterator over the table `storage` (of a trace's guarded receiver) of a `Map`
+/// (`map`) or `Set`.
+pub(super) fn trace_iterator(rt: &mut Rt, storage: Value, map: bool, pick: Pick) -> PyResult<Value> {
+    alloc_iterator(rt, storage, map, pick)
 }

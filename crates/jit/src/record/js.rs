@@ -1704,13 +1704,14 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         && type_version != 0
         && let Some(leaf) = js_runtime::JsLeaf::size_getter(descriptor)
         && leaf.accepts(access::runtime(rec), object, Value::UNDEFINED, Value::UNDEFINED)
+        && access::js_table_fits(rec, leaf, object)
     {
         let receiver = rec.get(insn.b)?;
         access::guard_type_version(rec, receiver, type_version)?;
-        let receiver = rec.boxed(receiver)?;
         let selector = rec.ki64(leaf as i64)?;
         let undef = rec.kval(Value::UNDEFINED)?;
-        let value = helpers::call(rec, helpers::natives::JS_COLLECTION_READ, &[selector, receiver, undef, undef])?;
+        let table = access::js_table(rec, leaf, (Some(insn.b), object))?;
+        let value = helpers::call(rec, helpers::natives::JS_TABLE_READ, &[selector, table, undef, undef])?;
         let unbound = rec.kval(Value::UNBOUND)?;
         rec.guard(IrOp::NE, value, unbound)?;
         rec.set(insn.a, value);
