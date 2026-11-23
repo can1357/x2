@@ -324,6 +324,13 @@ pub(crate) fn async_for_asend(vm: &mut VmThread, object: AnyGen) -> PyResult<Val
     }
     Ok(value)
 }
+/// Materializes the adapter for a direct async-for step when it first awaits.
+pub(crate) fn active_async_for_asend(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
+    let value = async_for_asend(vm, object)?;
+    set_asend_state(value, ACTIVE);
+    Ok(value)
+}
+
 fn athrow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     // CPython 3.15 order: the signature warning, the first-iteration hook, then arity.
@@ -616,10 +623,24 @@ pub(crate) fn asend_returned(vm: &mut VmThread, asend: Value, object: AnyGen) ->
 /// (`async_result`'s error, after PEP 479): a `StopAsyncIteration` or `GeneratorExit` closes
 /// it, and the step completes.
 pub(crate) fn asend_raised(vm: &VmThread, asend: Value, object: AnyGen) {
+    finish_asend_error(vm, object);
+    complete_step(&vm.rt, asend, object, Protocol::Send);
+}
+
+pub(crate) fn direct_asend_returned(vm: &mut VmThread, object: AnyGen) {
+    object.set_flags((object.flags() | ASYNC_CLOSED) & !ASYNC_RUNNING);
+    let _ = vm.rt.raise(Exc::StopAsyncIteration, ErrArg::Empty);
+}
+
+pub(crate) fn direct_asend_raised(vm: &VmThread, object: AnyGen) {
+    finish_asend_error(vm, object);
+    object.set_flags(object.flags() & !ASYNC_RUNNING);
+}
+
+fn finish_asend_error(vm: &VmThread, object: AnyGen) {
     if vm.rt.pending_matches(Exc::StopAsyncIteration) || vm.rt.pending_matches(Exc::GeneratorExit) {
         object.set_flags(object.flags() | ASYNC_CLOSED);
     }
-    complete_step(&vm.rt, asend, object, Protocol::Send);
 }
 fn async_del(rt: &mut Rt, this: Value) -> PyResult<Value> {
     // Finalizers can see an allocation whose constructor did not finish.
@@ -757,9 +778,13 @@ fn athrow_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
         acquire(&mut vm.rt, this, object, protocol.operation())?;
         if protocol == Protocol::Close {
             object.set_flags(object.flags() | ASYNC_CLOSED);
-            let _ = vm.rt.raise(Exc::GeneratorExit, ErrArg::Empty);
-            let exception = vm.rt.take_exception();
-            generator::throw_args(vm, object, &[exception])
+            if let Some(result) = generator::close_async_without_cleanup(vm, object) {
+                result
+            } else {
+                let _ = vm.rt.raise(Exc::GeneratorExit, ErrArg::Empty);
+                let exception = vm.rt.take_exception();
+                generator::throw_args(vm, object, &[exception])
+            }
         } else {
             let args =
                 Gc::<Tuple>::downcast(field(&vm.rt, this, PAYLOAD)).expect("athrow arguments");

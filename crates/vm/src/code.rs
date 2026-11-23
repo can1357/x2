@@ -442,8 +442,8 @@ pub struct IterCache {
     /// What the site iterates for (`for`, `async for`, `yield from`; immutable).
     pub site: IterSite,
     /// For an `ITER_NEXT_NATIVE` site: whether its item register is a dead temporary after
-    /// the `UNPACK` at the loop body (memoised by `ops::iter_cached`; 0 until decided, 1 dead,
-    /// 2 live).
+    /// the `UNPACK` at the loop body. For `AITER_NEXT`, whether its delegation sequence
+    /// can be fused. In either case: 0 until decided, 1 eligible, 2 ineligible.
     pub fusion: u8,
     /// Quickening state.
     pub state: SiteState,

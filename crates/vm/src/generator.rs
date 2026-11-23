@@ -890,6 +890,8 @@ pub enum Resume {
     /// Raise this exception instance where the object is suspended (at its `YIELD`, or at
     /// its first instruction when it never ran).
     Throw(Value),
+    /// Close an async generator proven to have no cleanup or observable frame.
+    CloseAsyncWithoutCleanup,
 }
 
 impl GenKind {
@@ -1027,6 +1029,11 @@ fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u1
                 crate::unwind::chain_thrown(&mut vm.rt, handled, pending);
             }
             Start::RaiseAt(at)
+        }
+        Resume::CloseAsyncWithoutCleanup => {
+            frame::pop_depth(&mut vm.rt.th);
+            retire(&mut vm.rt, object);
+            return Value::NONE.to_bits();
         }
     };
     // SAFETY: the GEN frame at `base` is complete and `start` is its resume point.
@@ -1382,6 +1389,19 @@ pub const INFO_ITER_WIDE: u16 = 8;
 /// the `SEND`'s B.
 pub const INFO_ASEND_RESUMER: u16 = 16;
 
+/// A narrow async-for SEND entered directly, without allocating its asend.
+const INFO_AITER_RESUMER: u16 = 1 << 12;
+
+/// Resumes an exact async generator through a validated narrow async-for delegation.
+///
+/// # Safety
+/// `st.pc` follows the SEND; the object is resumable, hooks initialized and not busy.
+#[inline(always)]
+pub unsafe fn resume_from_aiter(st: &mut St, o: impl Operands, object: AnyGen) -> Ctl {
+    let ret_dst = o.a() + 1;
+    unsafe { resume_in_driver(st, o, object, Value::NONE, ret_dst, INFO_AITER_RESUMER) }
+}
+
 /// The `SEND` handler's step of an `async_generator_asend` awaitable without a nested driver.
 ///
 /// That is `async for` or `await ag.asend(v)`. When [`crate::coro::asend_step`] finds a plain
@@ -1484,6 +1504,10 @@ const unsafe fn asend_resumer(resume: *const Ins, info: FrameInfo) -> (*const In
 /// # Safety
 /// `base` is the `GEN` frame of `object`, its header intact, whose `FrameInfo` is `info`.
 pub unsafe fn asend_unwound(vm: &VmThread, object: AnyGen, base: *mut Value, info: FrameInfo) {
+    if info.flags() & INFO_AITER_RESUMER != 0 {
+        crate::coro::direct_asend_raised(vm, object);
+        return;
+    }
     if info.flags() & INFO_ASEND_RESUMER == 0 {
         return;
     }
@@ -1543,6 +1567,12 @@ unsafe fn resume_in_driver(
     // SAFETY: the frame fits; the caller checked the state; `st.pc` is an instruction word
     // of the execution copy (4-aligned, below 2**47).
     unsafe {
+        if flags & INFO_AITER_RESUMER != 0 {
+            // The caller's GC live range includes the delegation temporaries at SEND.
+            st.w(o.a(), Value::NONE);
+            st.w(ret_dst, Value::NONE);
+            object.set_flags(object.flags() | ASYNC_RUNNING);
+        }
         let info = FrameInfo::new_unchecked(ret_dst as u16, flags, 0);
         push_frame(
             vm,
@@ -1638,6 +1668,21 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     };
     // SAFETY: the header words of a GEN frame were written by `push_frame`.
     let info = unsafe { FrameInfo::from_value(frame::header(st.base, INFO_SLOT)) };
+    if info.flags() & INFO_AITER_RESUMER != 0 && o.c() == YIELD_DELEGATED as usize {
+        // The caller will itself suspend at the delegated YIELD, so its delegate
+        // must now be real. Allocate with the child frame still published and live.
+        generic!(st, o);
+        unsafe { crate::slow::publish(st, o) };
+        let Ok(asend) = crate::coro::active_async_for_asend(vm, object) else {
+            return Ctl::Raise;
+        };
+        unsafe {
+            let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
+            let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
+            let (_, slot) = asend_resumer(resume, info);
+            caller.add(slot).write(asend);
+        }
+    }
     let mut value = value;
     if info.flags() & INFO_FEED_RESUMER != 0 {
         // The sink may allocate (D8).
@@ -1932,7 +1977,21 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         // loop body, a return (exhaustion) falls through without a value.
         let iterating = info.flags() & INFO_ITER_RESUMER != 0;
         let yielded = matches!(completion, Completion::Yielded { .. });
-        let jumps = if info.flags() & INFO_ASEND_RESUMER != 0 {
+        let jumps = if info.flags() & INFO_AITER_RESUMER != 0 {
+            match completion {
+                Completion::Yielded { delegated: true } => false,
+                Completion::Yielded { delegated: false } => {
+                    object.set_flags(object.flags() & !ASYNC_RUNNING);
+                    true
+                }
+                Completion::Returned => {
+                    (*st.th).pc = resume.sub(2);
+                    (*st.th).base = caller;
+                    crate::coro::direct_asend_returned(VmThread::from_thread(st.th), object);
+                    return Ctl::Raise;
+                }
+            }
+        } else if info.flags() & INFO_ASEND_RESUMER != 0 {
             match completion {
                 // An inner await suspends the consumer too; keep the asend active.
                 Completion::Yielded { delegated: true } => false,
@@ -2336,6 +2395,25 @@ fn close_iter(vm: &mut VmThread, delegate: Value) -> PyResult<()> {
             Ok(())
         }
     }
+}
+
+/// Completes an async close without allocating/injecting `GeneratorExit` when
+/// nothing can handle or observe it. Otherwise the awaitable must throw normally.
+pub(crate) fn close_async_without_cleanup(
+    vm: &mut VmThread,
+    object: AnyGen,
+) -> Option<PyResult<Sent>> {
+    if object.state() != GenState::Suspended
+        || !vm.baseline_allowed
+        || !object.frame().is_none()
+        || object.delegating_yield().is_some()
+        || object.func().code().handler_at(object.yield_pc()).is_some()
+    {
+        return None;
+    }
+    // Enter the normal native resumer up to its stack and recursion checks.
+    let word = resume_native(vm, object, Resume::CloseAsyncWithoutCleanup);
+    Some(outcome(vm, object, word))
 }
 
 /// Closes a generator.

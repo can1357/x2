@@ -4,11 +4,11 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
-use abi::{Ctl, St, Thread, Value};
+use abi::{Ctl, Op, St, Thread, Value};
 use objects::{BuiltinType, Exc, Name, PyResult, Rt, Slot, call, to_abi, unit_to_abi};
 
 use crate::coro;
-use crate::generator::{self, AnyGen, GenKind, GenState, Sent};
+use crate::generator::{self, ASYNC_HOOKS_INITED, ASYNC_RUNNING, AnyGen, GenKind, GenState, Sent};
 use crate::operand::Operands;
 use crate::slow::{branch, generic, poll, slow, slow_opt};
 use crate::state::VmThread;
@@ -130,9 +130,32 @@ pub unsafe fn GET_AITER(st: &mut St, o: impl Operands) -> Ctl {
 /// # Safety
 /// The handler-body contract applies.
 #[inline(always)]
-pub unsafe fn AITER_NEXT(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified X word and input register.
-    let (jump, iterator) = unsafe { (st.fetch().x_displacement(), st.r(o.b())) };
+pub unsafe fn AITER_NEXT<O: Operands>(st: &mut St, o: O) -> Ctl {
+    // There is no free opcode byte for an AITER_NEXT form. Cache the verified
+    // delegation layout in the iterator site instead; a guard miss keeps the
+    // original AITER_NEXT / LOAD_NONE / SEND sequence.
+    let iterator = unsafe { st.r(o.b()) };
+    let site = unsafe { crate::code::iter_site(st, o.c()) };
+    let vm = unsafe { VmThread::from_thread_ref(st.th) };
+    if !O::WIDE
+        && vm.baseline_allowed
+        && unsafe { (*st.th).pending_poll() } == 0
+        && let Some(object) = AnyGen::downcast(iterator)
+        && object.kind() == GenKind::AsyncGenerator
+        && matches!(object.state(), GenState::Created | GenState::Suspended)
+        && object.flags() & (ASYNC_HOOKS_INITED | ASYNC_RUNNING) == ASYNC_HOOKS_INITED
+    {
+        if unsafe { (*site).fusion } == 0 {
+            generic!(st, o);
+            unsafe { cache_async_delegation(st, o, site) };
+        }
+        if unsafe { (*site).fusion } == 1 {
+            // The validated narrow LOAD_NONE and SEND consume three words after X.
+            st.pc = st.pc.wrapping_add(4);
+            return unsafe { generator::resume_from_aiter(st, o, object) };
+        }
+    }
+    let jump = unsafe { st.fetch().x_displacement() };
     if let Some(awaitable) = slow_opt!(st, o, anext_slow(st.th, iterator)) {
         // SAFETY: A is verified; awaiting is a separate delegation loop.
         unsafe { st.w(o.a(), awaitable) };
@@ -140,6 +163,36 @@ pub unsafe fn AITER_NEXT(st: &mut St, o: impl Operands) -> Ctl {
         branch!(st, o, jump);
     }
     Ctl::Next
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn cache_async_delegation(
+    st: &St,
+    o: impl Operands,
+    site: *mut crate::code::IterCache,
+) {
+    let vm = unsafe { VmThread::from_thread_ref(st.th) };
+    let code = unsafe { crate::code::running_code(st) };
+    let pc = unsafe { code.pc_of(o.start()) } as usize;
+    let eligible = vm.config().quicken == crate::state::Quicken::On
+        && o.a() != o.b()
+        && matches!(
+            code.canon().get(pc + 2..pc + 6),
+            Some([none, send, _, yield_])
+                if none.op_byte() == Op::LOAD_NONE as u8
+                    && send.op_byte() == Op::SEND as u8
+                    && yield_.op_byte() == Op::YIELD as u8
+                    && send.b() == o.a()
+                    && none.a() == send.a()
+                    && send.c() == send.a()
+                    && send.a() == send.b() + 1
+                    && send.a() != o.b()
+                    && yield_.a() == send.a()
+                    && yield_.b() == send.a()
+                    && yield_.c() == compiler::opflags::YIELD_DELEGATED as usize
+        );
+    unsafe { (*site).fusion = if eligible { 1 } else { 2 } };
 }
 
 /// Looks up async context methods and produces the enter await iterator atomically.
