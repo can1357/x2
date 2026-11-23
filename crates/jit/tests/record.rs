@@ -831,7 +831,7 @@ fn branches_on_constants_and_python_division_replay_exactly() {
         for trace in &traces {
             check(trace);
             let text = dump::dump(&trace.ir);
-            assert!(text.contains("MOD"), "Python modulo in\n{text}");
+            assert!(text.contains("UMULH"), "reciprocal modulo in\n{text}");
         }
     }
 }

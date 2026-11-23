@@ -445,8 +445,7 @@ impl Backend for Arm64<'_> {
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
             IrOp::ADD | IrOp::ADDOV => int_arith(cx, r, ins, false),
             IrOp::SUB | IrOp::SUBOV => int_arith(cx, r, ins, true),
-            IrOp::MUL => int_mul(cx, r, ins),
-            IrOp::MULOV => int_mulov(cx, r, ins),
+            IrOp::MUL | IrOp::MULOV | IrOp::UMULH => int_mul(cx, r, ins),
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
             IrOp::FPMATH => fpmath(cx, r, ins),
@@ -926,35 +925,35 @@ fn two_regs(
     Ok((left, right))
 }
 
-/// `mul` of raw i64.
+/// Multiply raw i64 words or `x * (y >> 17)` for shifted ints. An overflow exit is only
+/// needed for `MULOV`, when the signed high half does not match the sign of the low half.
 fn int_mul(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let checked = ins.op() == IrOp::MULOV;
     let dst = cx.dest(r, GPRS)?;
-    let (left, right) = two_regs(cx, ins, dst, GPRS)?;
-    cx.be
-        .emit(enc::mul(Width::X, gpr(dst), gpr(left), gpr(right)))
-}
-
-/// Int `a * b` with an overflow exit: `x * (y >> 17)`, overflow when the high half of the
-/// 128-bit product is not the sign of the low half.
-fn int_mulov(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
-    let wide = ins.t.base() == IrType::I64;
-    let dst = cx.dest(r, GPRS)?;
-    let left = cx.alloc1(ins.ref1(), GPRS)?;
-    let right = cx.alloc1(ins.ref2(), GPRS.without(left))?;
-    // An int multiplies its shifted payload by the other's plain value; a wide int (jit-ir.md
-    // §2.1) multiplies the raw words. Either way the product must fit 64 bits.
-    let factor = if wide { gpr(right) } else { TMP };
-    guard(cx, Cond::Ne)?;
-    cx.be
-        .emit(enc::cmp(Width::X, TMP2, gpr(dst), Shift::Asr, 63))?;
-    cx.be
-        .emit(enc::mul(Width::X, gpr(dst), gpr(left), factor))?;
-    cx.be.emit(enc::mulh(true, TMP2, gpr(left), factor))?;
-    if wide {
-        return Ok(());
+    let (left, right) = if checked {
+        let left = cx.alloc1(ins.ref1(), GPRS)?;
+        (left, cx.alloc1(ins.ref2(), GPRS.without(left))?)
+    } else {
+        two_regs(cx, ins, dst, GPRS)?
+    };
+    let (dst, left, right) = (gpr(dst), gpr(left), gpr(right));
+    if ins.op() == IrOp::UMULH {
+        return cx.be.emit(enc::mulh(false, dst, left, right));
     }
-    cx.be
-        .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(right), 17))
+    let shifted = ins.t.base() == IrType::INT;
+    let factor = if shifted { TMP } else { right };
+    if checked {
+        guard(cx, Cond::Ne)?;
+        cx.be.emit(enc::cmp(Width::X, TMP2, dst, Shift::Asr, 63))?;
+    }
+    cx.be.emit(enc::mul(Width::X, dst, left, factor))?;
+    if checked {
+        cx.be.emit(enc::mulh(true, TMP2, left, factor))?;
+    }
+    if shifted {
+        cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, right, 17))?;
+    }
+    Ok(())
 }
 
 /// Floating-point `+ - * /`.

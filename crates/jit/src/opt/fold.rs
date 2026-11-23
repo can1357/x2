@@ -156,12 +156,12 @@ static RULES_BY_OP: LazyLock<Vec<Vec<&'static Rule>>> = LazyLock::new(|| {
 
 fold_rules! {
     // ── constant folding ────────────────────────────────────────────────────────────
-    (ADDOV | SUBOV | MULOV | FLOORDIV | MOD | ADD | SUB | BAND | BOR | BXOR | MIN | MAX, KINT, KINT) => kfold;
+    (ADDOV | SUBOV | MULOV | FLOORDIV | MOD | ADD | SUB | MUL | BAND | BOR | BXOR | MIN | MAX, KINT, KINT) => kfold;
     (NEG | ABS | BNOT | CONV | BOX, KINT, any) => kfold;
     (PSHL | PSAR, KINT, KI64) => kfold;
     (ADD | SUB | MUL | DIV | MIN | MAX | MULERR, KFLT, KFLT) => kfold;
     (NEG | ABS | FPMATH | CONV | BOX, KFLT, any) => kfold;
-    (ADD | SUB | MUL | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
+    (ADD | SUB | MUL | UMULH | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
     (NEG | ABS | BNOT | CONV, KI64, any) => kfold;
     (ADD | SUB | BAND | BOR | BXOR, K32, K32) => kfold;
     (CONV, K32, any) => kfold;
@@ -190,6 +190,7 @@ fold_rules! {
     // ── identity compares of boxed values, int compares of converted ints ───────────
     (EQ | NE, BOX, BOX) => eq_box_box;
     (EQ | NE, BOX, KVAL) => eq_box_k;
+    (EQ | NE, NEWLIST, NEWLIST) => eq_newlist;
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, CONV, CONV) => cmp_conv;
 
     // ── zero tests of a clamp or an exclusive or (one-character str compares) ──────────
@@ -252,8 +253,9 @@ fold_rules! {
     // ── compares and commutative operand order ──────────────────────────────────────
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, any, any) => kfold_cmp;
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT, any, any) => comm_comp;
+    (LT | GE | LE | GT, any, any) => implied_signed_guard;
     (EQ | NE, any, any) => comm_equal;
-    (ADD | MUL | ADDOV | MULOV, any, any) => comm_swap;
+    (ADD | MUL | UMULH | ADDOV | MULOV, any, any) => comm_swap;
     (BAND | BOR, any, any) => comm_dup;
     (BXOR, any, any) => comm_bxor;
     (MIN | MAX, any, any) => comm_dup_minmax;
@@ -268,7 +270,7 @@ pub struct Fold<'a> {
     flags: OptFlags,
     /// The instruction (`prev` is 0); rules rewrite it before returning [`Fx::Retry`].
     ins: IrIns,
-    /// The first error a rule met while interning a constant (the buffer is full).
+    /// The first error a rule met while interning a constant or expanding an instruction.
     error: Option<IrError>,
 }
 
@@ -368,6 +370,14 @@ impl Fold<'_> {
         self.ins.op1 = op1;
         self.ins.op2 = op2;
         Fx::Retry
+    }
+
+    /// Emits a primitive of a pure expansion through the same FOLD and CSE passes.
+    fn emit_pure(&mut self, op: IrOp, t: IrType, a: IrRef, b: u16) -> Result<IrRef, IrError> {
+        match fold(self.buf, self.flags, None, IrIns::new(op, t, a.0, b))? {
+            Folded::Ref(r) => Ok(r),
+            _ => unreachable!("unguarded arithmetic must yield a value"),
+        }
     }
 
     /// The rule key of the instruction: the opcodes behind its reference operands, the
@@ -706,7 +716,9 @@ fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
         IrOp::MULERR => Eval::Val(fr(f(a).mul_add(f(b), -(f(a) * f(b))))),
         IrOp::ADD => Eval::Val(normalize(base, a.wrapping_add(b))),
         IrOp::SUB => Eval::Val(normalize(base, a.wrapping_sub(b))),
+        IrOp::MUL if int => Eval::Val(a.wrapping_mul(int_payload(b) as u64)),
         IrOp::MUL => Eval::Val(normalize(base, a.wrapping_mul(b))),
+        IrOp::UMULH => Eval::Val(crate::ir::types::umulh(a, b)),
         IrOp::NEG if flt => Eval::Val(fr(-f(a))),
         IrOp::NEG if int => wide((a as i64).checked_neg()),
         IrOp::NEG => Eval::Val(normalize(base, a.wrapping_neg())),
@@ -973,6 +985,20 @@ fn eq_box_box(cx: &mut Fold<'_>) -> Fx {
     cx.set(cx.op(), left.op1, right.op1)
 }
 
+/// Like [`super::mem::obj_alias`], distinct fresh allocations cannot alias. Only look
+/// through allocations in this iteration, never a loop-carried reference.
+fn eq_newlist(cx: &mut Fold<'_>) -> Fx {
+    let (a, b) = (cx.a(), cx.b());
+    if a == b || a.min(b) <= cx.buf.chain(IrOp::LOOP) || cx.is_phi(a) || cx.is_phi(b) {
+        return Fx::Next;
+    }
+    if cx.op() == IrOp::NE {
+        Fx::Drop
+    } else {
+        Fx::Fail
+    }
+}
+
 /// `EQ/NE (BOX a) K ==> EQ/NE a K'` when the constant is of `a`'s type; a fixed outcome when
 /// it is of another type.
 fn eq_box_k(cx: &mut Fold<'_>) -> Fx {
@@ -1162,7 +1188,8 @@ const fn power_of_two(k: i64) -> Option<u32> {
 
 /// `x // 0` always fails, `x // 1 ==> x`, `x // -1 ==> -x` on `int` (failing on the same
 /// overflow), `x // 2^n ==> x >> n`: Python's shift rounds toward minus infinity like its
-/// floor division, and its count guard never fails for a constant `n >= 1`.
+/// floor division, and its count guard never fails for a constant `n >= 1`. Other positive
+/// divisors use a reciprocal multiply.
 fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
     let Some(k) = divisor_k(cx) else {
         return Fx::Next;
@@ -1171,19 +1198,22 @@ fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
         0 => Fx::Fail,
         1 => Fx::Ref(cx.a()),
         -1 if cx.t() == IrType::INT => cx.set(IrOp::NEG, cx.ins.op1, 0),
-        _ => {
-            let Some(count) = power_of_two(k).and_then(|n| cx.ki64(i64::from(n))) else {
-                return Fx::Next;
+        2.. => {
+            let Some(shift) = power_of_two(k) else {
+                return lower_divmod(cx, k);
             };
-            cx.set(IrOp::PSAR, cx.ins.op1, count.0)
+            let a = cx.ins.op1;
+            cx.ki64(i64::from(shift))
+                .map_or(Fx::Next, |count| cx.set(IrOp::PSAR, a, count.0))
         }
+        _ => Fx::Next,
     }
 }
 
 /// `x % 0` always fails, `x % 1` and `x % -1` are 0, `x % 2^n ==> x & (2^n - 1)`: in two's
 /// complement the low bits are the remainder of the floor division for either sign of `x`
 /// (on a shifted `int` the mask is shifted too, so the tag bits stay clear). The mask cannot
-/// fail, so the guard bit goes.
+/// fail, so the guard bit goes. Other positive divisors share the floor-divided quotient.
 fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
     let Some(k) = divisor_k(cx) else {
         return Fx::Next;
@@ -1192,9 +1222,9 @@ fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
     match k {
         0 => Fx::Fail,
         1 | -1 => cx.konst(t, 0),
-        _ => {
+        2.. => {
             if power_of_two(k).is_none() {
-                return Fx::Next;
+                return lower_divmod(cx, k);
             }
             let mask = if t == IrType::I64 {
                 Some((k - 1).cast_unsigned())
@@ -1207,7 +1237,58 @@ fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
             cx.ins.t = cx.ins.t.without(IrType::GUARD);
             cx.set(IrOp::BAND, cx.ins.op1, mask.0)
         }
+        _ => Fx::Next,
     }
+}
+
+/// Lowers division by a positive, non-power-of-two constant. An expansion that runs out of
+/// space fails the enclosing fold, rather than falling back after emitting a partial result.
+fn lower_divmod(cx: &mut Fold<'_>, d: i64) -> Fx {
+    match emit_divmod(cx, d) {
+        Ok(r) => Fx::Ref(r),
+        Err(error) => {
+            cx.error = Some(error);
+            Fx::Next
+        }
+    }
+}
+
+/// For `s = floor(log2(d))` and `m = ceil(2**(64+s) / d)`, the reciprocal error at any
+/// `0 <= n < 2**63` is strictly less than `1/d`: `n * (m*d - 2**(64+s)) < 2**(64+s)`.
+/// Therefore `(n*m) >> (64+s)` is exactly `n // d`. For a negative `x`, use `n = ~x` and
+/// complement the quotient to round down. Both operations use the same unboxed quotient so
+/// CSE can share it, independent of their order.
+fn emit_divmod(cx: &mut Fold<'_>, d: i64) -> Result<IrRef, IrError> {
+    use IrOp::{BSAR, BSHR, BXOR, CONV, MUL, SUB, UMULH};
+    let (wide, shifted) = (IrType::I64, IrType::INT);
+
+    let s = d.ilog2();
+    let magic = (1_u128 << (64 + s)).div_ceil(d as u128) as u64;
+    let sign_shift = cx.buf.ki64(63)?;
+    let shift = cx.buf.ki64(i64::from(s))?;
+    let magic = cx.buf.ki64(magic.cast_signed())?;
+    let int = cx.t() == shifted;
+    let mut x = cx.a();
+    if int {
+        x = cx.emit_pure(CONV, wide, x, conv_mode(shifted, wide))?;
+    }
+    let sign = cx.emit_pure(BSAR, wide, x, sign_shift.0)?;
+    let n = cx.emit_pure(BXOR, wide, x, sign.0)?;
+    let hi = cx.emit_pure(UMULH, wide, n, magic.0)?;
+    let abs_q = cx.emit_pure(BSHR, wide, hi, shift.0)?;
+    let mut result = cx.emit_pure(BXOR, wide, abs_q, sign.0)?;
+    if cx.op() == IrOp::MOD {
+        // The product may be below i64::MIN; wrapping both operations yields the
+        // representable remainder in [0, d).
+        let divisor = cx.buf.ki64(d)?;
+        let product = cx.emit_pure(MUL, wide, result, divisor.0)?;
+        result = cx.emit_pure(SUB, wide, x, product.0)?;
+    }
+    if int {
+        // The quotient lies between x and zero; the remainder is less than the int divisor.
+        result = cx.emit_pure(CONV, shifted, result, conv_mode(wide, shifted))?;
+    }
+    Ok(result)
 }
 
 /// Python shifts by a constant: a negative count always fails, a zero count is the identity.
@@ -1773,6 +1854,52 @@ fn comm_comp(cx: &mut Fold<'_>) -> Fx {
         && let Some(swapped) = cx.op().swapped()
     {
         return cx.set(swapped, b.0, a.0);
+    }
+    Fx::Next
+}
+
+/// A signed bound on the same SSA value is redundant if an earlier guard in this trace
+/// section enforces an equal or tighter bound. Neither the earlier guard nor its exit moves.
+fn implied_signed_guard(cx: &mut Fold<'_>) -> Fx {
+    let (x, k) = (cx.a(), cx.b());
+    let t = cx.ty_of(k);
+    if !matches!(t, IrType::INT | IrType::I64 | IrType::I32) || t != cx.ty_of(x) {
+        return Fx::Next;
+    }
+    let Some(raw) = cx.raw(k) else {
+        return Fx::Next;
+    };
+    let upper = matches!(cx.op(), IrOp::LT | IrOp::LE);
+    let (strict, inclusive) = if upper {
+        (IrOp::LT, IrOp::LE)
+    } else {
+        (IrOp::GT, IrOp::GE)
+    };
+    // Express each guard as a lower bound on x (or -x for an upper bound).
+    let cutoff = |raw: u64, op| {
+        let k = i128::from(if t == IrType::INT {
+            int_payload(raw)
+        } else {
+            raw.cast_signed()
+        });
+        (if upper { -k } else { k }) + i128::from(op == strict)
+    };
+    let wanted = cutoff(raw, cx.op());
+    let floor = x.max(cx.buf.chain(IrOp::LOOP)).0;
+    for op in [strict, inclusive] {
+        let mut r = cx.buf.chain(op).0;
+        while r > floor {
+            let old = cx.buf.ins(IrRef(r));
+            if old.ref1() == x
+                && old.t.is_guard()
+                && cx.ty_of(old.ref2()) == t
+                && let Some(raw) = cx.raw(old.ref2())
+                && cutoff(raw, op) >= wanted
+            {
+                return Fx::Drop;
+            }
+            r = old.prev;
+        }
     }
     Fx::Next
 }

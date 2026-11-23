@@ -723,7 +723,8 @@ impl Checker<'_> {
                 })
             }
             IrOp::ADD | IrOp::SUB => same(matches!(t.0, 5 | 6 | 16 | 17)),
-            IrOp::MUL => same(t == IrType::FLT || t == IrType::I64),
+            IrOp::MUL => same(matches!(t, IrType::FLT | IrType::I64 | IrType::INT)),
+            IrOp::UMULH => same(t == IrType::I64),
             IrOp::DIV | IrOp::MULERR | IrOp::FSQRT2 => same(t == IrType::FLT),
             IrOp::FDIV2 => {
                 let pair = |arg: IrRef| {

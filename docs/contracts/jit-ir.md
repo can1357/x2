@@ -214,7 +214,7 @@ set), **M** guard bit mandatory.
 | 27 | `KI64` | — | — | K (2) | i64 | payload: raw i64 |
 | 28 | `ADD` | ref | ref | N C | int (proven no overflow), flt, i64, ptr | `a + b` (ptr + i64 bytes) |
 | 29 | `SUB` | ref | ref | N | as ADD | `a - b` |
-| 30 | `MUL` | ref | ref | N C | flt, i64 | `a * b` |
+| 30 | `MUL` | ref | ref | N C | int (proven no overflow), flt, i64 | `a * b`; on `int`, multiply one shifted operand by the other's unshifted payload |
 | 31 | `DIV` | ref | ref | N | flt | IEEE `a / b` (the recorder guards `b != 0.0` first) |
 | 32 | `NEG` | ref | — | N W | flt, i64; int (M) | `-a`; int fails on `-INT_MIN` |
 | 33 | `ABS` | ref | — | N W | flt; int (M) | `abs(a)`; int fails on `INT_MIN` |
@@ -269,6 +269,7 @@ set), **M** guard bit mandatory.
 | 84 | `FDIV2` | ref | ref | N | flt | the quotients of two pairs of `flt` values in one packed operation (§5.11): op1 `CARG n1 n2` the dividends, op2 `CARG d1 d2` the divisors (the `CARG`s emit no code). The result is `n1 / d1`; `n2 / d2` is the result of the `FHI` right after it. x86-64: the dividends packed into the destination, the divisors into the scratch `xmm15`, `divpd`; AArch64: the divisors in a scratch register, `fdiv vd.2d, vd.2d, vt.2d` |
 | 85 | `FHI` | ref | — | N | flt | the second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which must be the instruction right before it (its register still holds both lanes; nothing else ever does: a spill, a snapshot and every other instruction see only the scalar results). x86-64: `pshufd d, p, 0xee` (SSE2; copies the high double without reading the old destination); AArch64: `mov dd, vp.d[1]` |
 | 86 | `LREV` | ref | ref | S | nil | reverse the boxed list items in `[ptr a, ptr b)` with an integer swap loop; an empty or inverted range is a no-op. The recorder guards both bounds and emits the owner's write barrier. |
+| 87 | `UMULH` | ref | ref | N C | i64 | high half of the 128-bit product of the two unsigned operand bit patterns |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -280,8 +281,9 @@ ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UG
 `op2 = src | dst << 5` with IR type numbers. Allowed pairs: `int→flt` (exact), `bool→int`,
 `flt→int` (GUARD mandatory: fails unless the value is integral and in the int range; the
 recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64` (payload,
-`x >> 17`), `i64→int` (GUARD mandatory: fails outside the int range), `i64→flt`, `u8/u16/u32→i64`
-(zero-extend), `i32→i64` (sign-extend), `i64→i32/u32/u16/u8` (truncate).
+`x >> 17`), `i64→int` (guard fails outside the int range; unguarded when proven in range),
+`i64→flt`, `u8/u16/u32→i64` (zero-extend), `i32→i64` (sign-extend), `i64→i32/u32/u16/u8`
+(truncate).
 
 ### 3.3 Semantics the reference interpreter fixes
 
@@ -354,10 +356,10 @@ other operand's tag fixes an exact builtin, or its versioned type inherits `obje
 (and `object.__ne__` for `!=`). A guard miss resumes at the comparison, so an override can
 return any object, raise, or run reflected comparison. Unversioned classes use rich dispatch.
 
-**Modular sums.** When an immediate-int sum includes a residue of the same positive constant
-modulus, both native backends try one conditional subtraction. An unsigned range check
-accepts the candidate only in `[0, modulus)`; all other sums take signed remainder. This
-does not assume loop-entry values are already reduced.
+**Modular sums.** If FOLD has not lowered the constant `MOD` (§10) and its immediate-int
+dividend sums a residue of the same positive modulus with another term, the backends try a
+conditional subtraction. An unsigned range check accepts the candidate only in
+`[0, modulus)`; all other sums take signed remainder. Loop-entry values need not be reduced.
 
 **Unit slices.** Exact lists and tuples with `None` or immediate-int bounds and a step of
 `None` or `1` can copy up to twelve items with `NEWLIST`/`NEWTUPLE` and item loads and
@@ -1848,12 +1850,21 @@ rows, tried from `(op, l, r)` to `(op, any, any)`. It does the following:
 - Constant folding with the reference interpreter's semantics (§3.3).
 - Python-valid algebra:
   - ints: `x+0`, `x*1`, `x*0`, `x*-1 → NEG`, `x*2 → x+x`, `x-x`, `x//1`, `x//-1 → NEG`, `x%±1`, `x-k → x+(-k)`;
+  - `//` and `%` by a positive power of two become a shift and a mask. Other positive constants
+    use a precomputed reciprocal and `UMULH`. For a negative dividend, the quotient of its
+    bitwise complement is complemented to round down. `//` and `%` share the quotient through
+    CSE; the remainder is `x - q*d`.
   - floats: `x*1.0`, `x*2.0 → x+x`, `x-0.0`, `x+-0.0`, `x/2^k → x*2^-k`, `x-k → x+(-k)`; never `x+0.0` or `x-x`;
   - bit and shift identities, double `NEG`/`BNOT`, `ABS` of `NEG`/`ABS`.
 - Reassociation of wrapping raw `ADD` and of the bit operations and raw shifts with constants (never across an overflow check).
 - `CONV` chains.
 - Compare canonicalisation: lower ref on the right, `op ^ 3` swap; `x op x` folded for non-floats and non-NaN floats; float compares of two `CONV int→flt` become int compares.
 - `BOX`/`UNBOX` pairs, identity compares of boxed values, and `UNBOX` against an earlier `UNBOX` of the same value (reuse, or `Fail` when the types are disjoint).
+- A signed constant bound on an SSA value is dropped when an earlier guard in the same trace
+  section establishes an equal or tighter bound. The earlier guard and its exit stay in place.
+- Distinct `NEWLIST` references defined in the current trace section cannot denote the same
+  object. The identity guard folds without looking through loop-carried refs; either allocation
+  can then sink if it has no other escaping uses.
 - Zero tests (`EQ`/`NE` against an integer 0): `MIN(v, c)` with a constant `c >= 1` tests `v`
   (below 0 the minimum is `v`, from 1 on at least 1), `a ^ b` tests `a == b`. A Latin-1 table
   char compared with a one-character constant, `MIN(unit ^ point, 1)` in a loop body, becomes
@@ -1889,7 +1900,7 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (a stored `BOX x` read through the typed view is `x`, a stored `UNBOX y` read boxed is `y`, unless the stored value carries the `PHI` flag; otherwise it appends a `BOX`/`UNBOX` between the views; in loop optimisation the pre-roll `x` then becomes a typed loop-carried `PHI`), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. A store that only may write the loaded location does not end the search when the store found before it does write the location and both wrote the same value (two generators of one function suspended at the same `YIELD`). A store of the value an earlier store wrote is dropped across a `CALLS` of a `STORE_DICT` helper when its memory is no dict memory (a generator's resume state across `dict_set`). Kill rules: aliasing stores (two objects a guard `NE a b` before the access proved different never alias, `alias_at`, §11.1; raw memory of a known region, a frame slot at `BASE` plus a constant or a summing sink's native state, never aliases a field, an inline value, an item of a known heap array or the other region, §11.1; a dict's storage buffer, a raw address derived from `FLOAD d dict.entries` or `dict.indices` by `AREF` or `ADD` at any offset as the inline `del d[k]` writes its tombstone and hash word, is such a region too, except that the items of dict entries live in it, and it counts as dict memory for `STORE_DICT`); `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Indexed `ABAR` writes cover only their physical entries; they do not subsume whole-owner barriers. Neither the generational nor the incremental collector needs the overwritten value: logging the destination of a new heap edge suffices (gc.md §(b)–(c)) |
 | DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | first points plain snapshot entries holding `BOX x` of an `int`/`flt`/`bool` `x` (no `PHI` flag on either) at `x` (exits box typed entries; a box kept only for snapshots dies); marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
 | loop optimisation (VmDunder) | `opt::loop_` | after DCE |
-| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: an `ADDOV`/`SUBOV x, k` with a `KINT k` becomes `ADD`/`SUB` (guard flag cleared, chains rebuilt) when an int compare guard on `x` proves the result in range at that point: `x < n` for `k = 1` (`x > n` for subtracting 1), or `<`/`<=`/`>`/`>=` against a constant `n` with room for `k`. The guard must come earlier in the same part of the trace, or in the pre-roll on loop-invariant `x` and `n`; for a loop-carried `x` (`PHI x, y`) in the body, guards on `x` in the pre-roll and on `y` in the body against the same loop-invariant `n`. Off in register mode |
+| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: `ADDOV`/`SUBOV`/`MULOV` on shifted `int` lose their overflow guard when result endpoints fit the payload range. A literal has an exact bound, and `BAND x, k` with a nonnegative literal has bounds `[0, k]`; a loop-carried ref does not inherit the bounds of its pre-roll definition. Constant-delta `ADDOV`/`SUBOV` also use earlier compare guards and induction bounds (§11.5). Off in register mode |
 | pairing (`opt::pair`) | `pair(&mut buf) -> usize` | after narrowing, before sinking (chain mode): two `FPMATH sqrt` or two `flt` `DIV` become one packed operation; rebuilds the buffer through `IrBuf::reorder` (§5.11) |
 | sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after pairing, before assembly, when `opt::sink::ENABLED` (§5.6) |
 | store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |

@@ -1,17 +1,16 @@
 //! Overflow-check narrowing (after LuaJIT's induction-variable narrowing, jit-study.md §1.6).
 //!
-//! An `ADDOV x, k` or `SUBOV x, k` with a constant `k` whose result provably stays in
-//! the immediate int range becomes a plain `ADD`/`SUB` (one overflow branch less per loop
-//! iteration, e.g. `i += 1` under `while i < n`).
+//! An `ADDOV`/`SUBOV`/`MULOV` whose result provably stays in the immediate int range becomes a
+//! plain `ADD`/`SUB`/`MUL`. Local operand bounds come from literals and nonnegative bit masks.
 //!
-//! The proof is a guard on `x` against an int bound `n` that holds whenever the instruction
-//! runs: `x < n` gives `x + 1 <= n <= INT_MAX` (and `x + k` for a constant `n` with
-//! `n - 1 + k <= INT_MAX`); `x <= n` needs a constant `n`; `x > n` and `x >= n` bound
-//! subtractions the same way. A guard holds at the instruction when it comes earlier in the
-//! same part of the trace (pre-roll or loop body), or in the pre-roll on values the loop does
-//! not change; for a loop-carried `x` (`PHI x, y`) used in the body it must hold for `x` in the
-//! pre-roll and for `y` in the body, against the same loop-invariant bound, since `x` at the
-//! start of each iteration is one of those two.
+//! For a constant delta, a guard on `x` against an int bound `n` can also prove safety if it
+//! holds whenever the instruction runs: `x < n` gives `x + 1 <= n <= INT_MAX` (and `x + k` for
+//! a constant `n` with `n - 1 + k <= INT_MAX`); `x <= n` needs a constant `n`; `x > n` and
+//! `x >= n` bound subtractions the same way. A guard holds at the instruction when it comes
+//! earlier in the same part of the trace (pre-roll or loop body), or in the pre-roll on values
+//! the loop does not change. For a loop-carried `x` (`PHI x, y`) used in the body, it must hold
+//! for `x` in the pre-roll and for `y` in the body, against the same loop-invariant bound,
+//! since `x` at the start of each iteration is one of those two.
 //!
 //! A counter without a guard of its own (`s += 1` beside `i += 1` under `while i < n`) is
 //! bounded through the guarded one ([`bound_counters`], jit-ir.md §11.5).
@@ -264,8 +263,50 @@ pub fn bound_counters(buf: &mut IrBuf, invar: IrRef, loopmap: &[SnapEntry]) -> R
     Ok(())
 }
 
-/// Narrows every provably safe `ADDOV`/`SUBOV` with a constant operand to `ADD`/`SUB` (before
-/// sinking and assembly; in register mode it does nothing). Returns how many were narrowed.
+/// Bounds of an `int` operand at `at`. A body use of a pre-roll PHI left operand sees the
+/// carried value, not necessarily the result of its defining instruction.
+fn int_bounds(
+    buf: &IrBuf,
+    phis: &[(IrRef, IrRef)],
+    loop_ref: Option<IrRef>,
+    at: IrRef,
+    r: IrRef,
+) -> [i64; 2] {
+    if let Some(k) = kint(buf, r) {
+        return [k, k];
+    }
+    let ins = buf.ins(r);
+    if ins.op() == IrOp::BAND
+        && !loop_ref.is_some_and(|l| r < l && at > l && phis.iter().any(|&(left, _)| left == r))
+    {
+        for mask in [ins.ref1(), ins.ref2()] {
+            if let Some(k) = kint(buf, mask).filter(|&k| k >= 0) {
+                return [0, k];
+            }
+        }
+    }
+    [Value::INT_MIN, Value::INT_MAX]
+}
+
+fn bounds_fit(op: IrOp, [a_min, a_max]: [i64; 2], [b_min, b_max]: [i64; 2]) -> bool {
+    // Int payload bounds leave room for sums and differences in i64, but not products.
+    match op {
+        IrOp::ADDOV => a_min + b_min >= Value::INT_MIN && a_max + b_max <= Value::INT_MAX,
+        IrOp::SUBOV => a_min - b_max >= Value::INT_MIN && a_max - b_min <= Value::INT_MAX,
+        IrOp::MULOV => {
+            let range = i128::from(Value::INT_MIN)..=i128::from(Value::INT_MAX);
+            [a_min, a_max].into_iter().all(|a| {
+                [b_min, b_max]
+                    .into_iter()
+                    .all(|b| range.contains(&(i128::from(a) * i128::from(b))))
+            })
+        }
+        _ => unreachable!("expected overflow-checking arithmetic"),
+    }
+}
+
+/// Narrows provably safe `int` arithmetic and conversions before sinking and assembly;
+/// in register mode it does nothing. Returns how many instructions were narrowed.
 pub fn narrow(buf: &mut IrBuf) -> usize {
     if buf.regsp_mode() {
         return 0;
@@ -286,23 +327,32 @@ pub fn narrow(buf: &mut IrBuf) -> usize {
     let mut narrowed = Vec::new();
     for &r in &refs {
         let ins = buf.ins(r);
-        let (plain, sign) = match ins.op() {
-            IrOp::ADDOV => (IrOp::ADD, 1),
-            IrOp::SUBOV => (IrOp::SUB, -1),
+        if ins.t.base() != IrType::INT {
+            continue;
+        }
+        let op = ins.op();
+        let plain = match op {
+            IrOp::ADDOV => IrOp::ADD,
+            IrOp::SUBOV => IrOp::SUB,
+            IrOp::MULOV => IrOp::MUL,
             _ => continue,
         };
-        let (x, k) = if let Some(k) = kint(buf, ins.ref2()) {
-            (ins.ref1(), k)
-        } else if let (IrOp::ADDOV, Some(k)) = (ins.op(), kint(buf, ins.ref1())) {
-            (ins.ref2(), k)
-        } else {
-            continue;
+        let (a, b) = (ins.ref1(), ins.ref2());
+        let operand_bounds = |x| int_bounds(buf, &phis, loop_ref, r, x);
+        let delta_proof = || {
+            let step = match op {
+                IrOp::ADDOV => kint(buf, b)
+                    .map(|k| (a, k))
+                    .or_else(|| kint(buf, a).map(|k| (b, k))),
+                IrOp::SUBOV => kint(buf, b).map(|k| (a, -k)),
+                _ => None,
+            };
+            step.is_some_and(|(x, delta)| {
+                proven(buf, &bounds, &phis, loop_ref, r, x, delta)
+                    || counted(buf, loop_ref, r, x, delta)
+            })
         };
-        let delta = sign * k;
-        if delta == 0
-            || proven(buf, &bounds, &phis, loop_ref, r, x, delta)
-            || counted(buf, loop_ref, r, x, delta)
-        {
+        if bounds_fit(op, operand_bounds(a), operand_bounds(b)) || delta_proof() {
             narrowed.push((r, plain));
         }
     }
@@ -870,6 +920,84 @@ snap 1 ins 0008 pc 1 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0006 1:0007 ]
         assert_eq!(buf.op(IrRef(REF_BIAS + 4)), IrOp::ADD);
         assert_eq!(buf.op(IrRef(REF_BIAS + 6)), IrOp::SUB);
         assert_eq!(buf.op(IrRef(REF_BIAS + 7)), IrOp::ADDOV);
+    }
+
+    #[test]
+    fn masked_arithmetic_narrows_only_when_both_result_bounds_fit() {
+        let text = format!(
+            "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 8388608
+k K006 int KINT 8388607
+k K008 int KINT -8388608
+k K010 int KINT -8388609
+k K012 int KINT {}
+k K014 int KINT {}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 int BAND 0002 K004
+0004 int BAND K006 0002
+0005 > int ADDOV 0003 0004
+0006 > int SUBOV 0003 0004
+0007 > int MULOV 0003 0004
+0008 > int MULOV 0003 K008
+0009 > int MULOV 0003 0003
+0010 > int MULOV 0003 K010
+0011 > int ADDOV 0003 K012
+0012 > int SUBOV K014 0003
+",
+            Value::INT_MAX,
+            Value::INT_MIN
+        );
+        let mut buf = parsed(&text);
+        assert_eq!(narrow(&mut buf), 4);
+        verify(&buf, None).expect("narrowed verifies");
+        for (i, expected, guarded) in [
+            (5, IrOp::ADD, false),
+            (6, IrOp::SUB, false),
+            (7, IrOp::MUL, false),
+            (8, IrOp::MUL, false), // Lower product endpoint is exactly INT_MIN.
+            (9, IrOp::MULOV, true), // Upper product endpoint is INT_MAX + 1.
+            (10, IrOp::MULOV, true),
+            (11, IrOp::ADDOV, true),
+            (12, IrOp::SUBOV, true),
+        ] {
+            let ins = buf.ins(IrRef(REF_BIAS + i));
+            assert_eq!(ins.op(), expected, "instruction {i}");
+            assert_eq!(ins.t.is_guard(), guarded, "instruction {i}");
+        }
+    }
+
+    #[test]
+    fn a_pre_roll_mask_does_not_bound_the_carried_value() {
+        let text = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 255
+k K006 int KINT 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 + int BAND 0002 K004
+0004 > int ADDOV 0003 K006
+snap 1 ins 0005 pc 0 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 1:0004 ]
+0005 > nil LOOP
+0006 > int ADDOV 0003 K006
+0007 + int BOR 0003 0002
+0008 int PHI 0003 0007
+";
+        let mut buf = parsed(text);
+        assert_eq!(narrow(&mut buf), 1);
+        assert_eq!(buf.op(IrRef(REF_BIAS + 4)), IrOp::ADD);
+        let body = buf.ins(IrRef(REF_BIAS + 6));
+        assert_eq!(body.op(), IrOp::ADDOV);
+        assert!(body.t.is_guard());
     }
 
     /// Memory as aligned words.

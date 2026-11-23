@@ -387,8 +387,8 @@ impl Backend for X64<'_> {
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
             IrOp::ADD | IrOp::SUB | IrOp::ADDOV | IrOp::SUBOV => int_arith(cx, r, ins),
-            IrOp::MUL => int_mul(cx, r, ins),
-            IrOp::MULOV => int_mulov(cx, r, ins),
+            IrOp::MUL | IrOp::MULOV => int_mul(cx, r, ins),
+            IrOp::UMULH => umulh(cx, r, ins),
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
             IrOp::FPMATH => fpmath(cx, r, ins),
@@ -1439,63 +1439,64 @@ fn island_entry(
     Ok(cx.be.e.addr_of(first))
 }
 
-/// `imul` of raw i64.
+/// Multiply raw i64 words or `x * (y >> 17)` for shifted ints. `MULOV` exits if the
+/// signed product does not fit in the 64-bit result register.
 fn int_mul(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (mut a, mut b) = (ins.ref1(), ins.ref2());
     if swap_ops(cx, a, b) {
         core::mem::swap(&mut a, &mut b);
     }
+    let checked = ins.op() == IrOp::MULOV;
+    let shifted = ins.t.base() == IrType::INT;
     let dst = cx.dest(r, GPRS)?;
-    if let Some(k) = konst(cx.ir, b).and_then(imm32) {
+    let k = konst(cx.ir, b).and_then(|k| {
+        imm32(if shifted {
+            crate::ir::types::int_payload(k) as u64
+        } else {
+            k
+        })
+    });
+    if let Some(k) = k {
         let left = cx.alloc1(a, GPRS)?;
+        if checked {
+            guard(cx, Cond::O)?;
+        }
         cx.be.e.imul_rri(Width::W64, gpr(dst), gpr(left), k);
         return Ok(());
     }
-    match gpr_src(cx, b, GPRS.without(dst), false)? {
-        Src::Mem(mem) => cx.be.e.imul_rm(Width::W64, gpr(dst), mem),
-        Src::Reg(reg) => cx.be.e.imul_rr(Width::W64, gpr(dst), gpr(reg)),
-        Src::Imm(_) => {}
-    }
-    cx.left(dst, a)
-}
-
-/// Int `a * b` with an overflow exit: `x * (y >> 17)`; `imul` sets OF exactly when the 64-bit
-/// product (the 47-bit payload product, shifted) overflows. A wide (`i64`) product is a plain
-/// `imul` whose overflow exits.
-fn int_mulov(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
-    let (mut a, mut b) = (ins.ref1(), ins.ref2());
-    if swap_ops(cx, a, b) {
-        core::mem::swap(&mut a, &mut b);
-    }
-    if ins.t.base() == IrType::I64 {
-        let dst = cx.dest(r, GPRS)?;
-        if let Some(k) = konst(cx.ir, b).and_then(imm32) {
-            let left = cx.alloc1(a, GPRS)?;
+    let allow = GPRS.without(dst);
+    if shifted {
+        let right = cx.alloc1(b, allow)?;
+        if checked {
             guard(cx, Cond::O)?;
-            cx.be.e.imul_rri(Width::W64, gpr(dst), gpr(left), k);
-            return Ok(());
         }
-        guard(cx, Cond::O)?;
-        match gpr_src(cx, b, GPRS.without(dst), false)? {
+        cx.be.e.imul_rr(Width::W64, gpr(dst), TMP);
+        cx.be.e.shift_ri(Shift::Sar, Width::W64, TMP, 17);
+        cx.be.e.mov_rr(Width::W64, TMP, gpr(right));
+    } else {
+        if checked {
+            guard(cx, Cond::O)?;
+        }
+        match gpr_src(cx, b, allow, false)? {
             Src::Mem(mem) => cx.be.e.imul_rm(Width::W64, gpr(dst), mem),
             Src::Reg(reg) => cx.be.e.imul_rr(Width::W64, gpr(dst), gpr(reg)),
             Src::Imm(_) => {}
         }
-        return cx.left(dst, a);
     }
-    let dst = cx.dest(r, GPRS)?;
-    if let Some(k) = konst(cx.ir, b).and_then(|k| imm32(((k as i64) >> 17) as u64)) {
-        let left = cx.alloc1(a, GPRS)?;
-        guard(cx, Cond::O)?;
-        cx.be.e.imul_rri(Width::W64, gpr(dst), gpr(left), k);
-        return Ok(());
-    }
-    let right = cx.alloc1(b, GPRS.without(dst))?;
-    guard(cx, Cond::O)?;
-    cx.be.e.imul_rr(Width::W64, gpr(dst), TMP);
-    cx.be.e.shift_ri(Shift::Sar, Width::W64, TMP, 17);
-    cx.be.e.mov_rr(Width::W64, TMP, gpr(right));
     cx.left(dst, a)
+}
+
+/// Unsigned `mul` takes its first operand in rax and leaves the high half in rdx.
+fn umulh(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    cx.scratch(RegSet::single(RAX))?;
+    cx.scratch(RegSet::single(RDX))?;
+    let right = cx.alloc1(ins.ref2(), GPRS.without(RAX).without(RDX))?;
+    if dst != RDX {
+        cx.be.e.mov_rr(Width::W64, gpr(dst), gpr(RDX));
+    }
+    cx.be.e.mul_r(Width::W64, gpr(right));
+    cx.left(RAX, ins.ref1())
 }
 
 /// Floating-point `+ - * /`.

@@ -2141,10 +2141,10 @@ fn modular_sum_handles_unreduced_loop_entries() {
 #[test]
 fn big_ints_stay_in_the_trace() {
     let mut fixture = Fixture::new();
-    // The product leaves the immediate range: wide `i64` operations or the `num_arith`
-    // helper, but no `CALLG` step.
+    // The product leaves the immediate range, and the constant remainder lowers without
+    // a `CALLG` step.
     let traces = fixture.traces("big_lcg", 100, int(321_533_577));
-    assert_lowered("big-int LCG", &traces, &["MOD"]);
+    assert_lowered("big-int LCG", &traces, &["UMULH"]);
     let mut fixture = Fixture::start(true);
     let cases: [(&str, i64, i64); 17] = [
         ("big_remainder_order", 100, 250),

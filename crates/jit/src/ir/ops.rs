@@ -71,7 +71,7 @@ macro_rules! for_each_irop {
             28 ADD [Pure, Ref, Ref, C],
             /// `a - b`.
             29 SUB [Pure, Ref, Ref],
-            /// `a * b` (flt, i64).
+            /// `a * b` (flt, wrapping i64, or wrapping shifted int).
             30 MUL [Pure, Ref, Ref, C],
             /// IEEE `a / b` (flt).
             31 DIV [Pure, Ref, Ref],
@@ -199,6 +199,8 @@ macro_rules! for_each_irop {
             /// Reverse the boxed list items between pointers op1 (inclusive) and op2
             /// (exclusive). The recorder supplies in-bounds addresses and a write barrier.
             86 LREV [Store, Ref, Ref],
+            /// High 64 bits of the unsigned 128-bit product of two i64 words.
+            87 UMULH [Pure, Ref, Ref, C],
         }
     };
 }
@@ -599,7 +601,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 87);
+        assert_eq!(IrOp::COUNT, 88);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

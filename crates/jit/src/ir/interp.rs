@@ -1045,7 +1045,9 @@ impl Machine<'_> {
             IrOp::MULERR => Some(fr(f(a).mul_add(f(b), -(f(a) * f(b))))),
             IrOp::ADD => Some(normalize(t, a.wrapping_add(b))),
             IrOp::SUB => Some(normalize(t, a.wrapping_sub(b))),
+            IrOp::MUL if int => Some(a.wrapping_mul(int_payload(b) as u64)),
             IrOp::MUL => Some(normalize(t, a.wrapping_mul(b))),
+            IrOp::UMULH => Some(crate::ir::types::umulh(a, b)),
             IrOp::NEG if flt => Some(fr(-f(a))),
             IrOp::NEG if int => wide((a as i64).checked_neg()),
             IrOp::NEG => Some(normalize(t, a.wrapping_neg())),
@@ -1517,6 +1519,8 @@ G:K008/12/6/4/2 1:0002 3:0003 ]
         assert_eq!(int_op(IrOp::FLOORDIV, 7, 0), None);
         assert_eq!(int_op(IrOp::MOD, 7, 0), None);
         assert_eq!(int_op(IrOp::FLOORDIV, Value::INT_MIN, -1), None);
+        assert_eq!(int_op(IrOp::MUL, -7, -3), Some(21));
+        assert_eq!(int_op(IrOp::MUL, 1 << 23, 1 << 23), Some(Value::INT_MIN));
         assert_eq!(int_op(IrOp::MULOV, 1 << 23, 1 << 22), Some(1 << 45));
         assert_eq!(int_op(IrOp::MULOV, 1 << 23, 1 << 23), None);
         assert_eq!(

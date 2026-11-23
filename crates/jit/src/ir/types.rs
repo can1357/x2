@@ -307,6 +307,11 @@ pub const fn int_payload(raw: u64) -> i64 {
     (raw as i64) >> INT_SHIFT
 }
 
+/// High half of an unsigned 128-bit product of two register words.
+pub(crate) const fn umulh(a: u64, b: u64) -> u64 {
+    ((a as u128 * b as u128) >> 64) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -243,7 +243,6 @@ k K012 i64 KI64 0
 fn power_of_two_divisors_become_masks_and_shifts() {
     let consts = "k K004 int KINT 8
 k K006 i64 KI64 2147483648
-k K008 int KINT 6
 ";
     let input = trace(
         consts,
@@ -253,29 +252,144 @@ k K008 int KINT 6
 0005 i64 CONV 0002 int.i64
 0006 > i64 MOD 0005 K006
 0007 > i64 FLOORDIV 0005 K006
-0008 > int MOD 0002 K008
-0009 > int FLOORDIV 0002 K008
 ",
     );
     let expected = trace(
         &format!(
-            "{consts}k K010 int KINT 7
-k K012 i64 KI64 3
-k K014 i64 KI64 2147483647
-k K016 i64 KI64 31
+            "{consts}k K008 int KINT 7
+k K010 i64 KI64 3
+k K012 i64 KI64 2147483647
+k K014 i64 KI64 31
 "
         ),
         "0002 > int SLOAD #0 #0x1
-0003 int BAND 0002 K010
-0004 > int PSAR 0002 K012
+0003 int BAND 0002 K008
+0004 > int PSAR 0002 K010
 0005 i64 CONV 0002 int.i64
-0006 i64 BAND 0005 K014
-0007 > i64 PSAR 0005 K016
-0008 > int MOD 0002 K008
-0009 > int FLOORDIV 0002 K008
+0006 i64 BAND 0005 K012
+0007 > i64 PSAR 0005 K014
 ",
     );
     check(&input, &expected);
+}
+
+#[test]
+fn reciprocal_divisors_share_the_floor_quotient() {
+    for (t, min, max) in [
+        (IrType::INT, Value::INT_MIN, Value::INT_MAX),
+        (IrType::I64, i64::MIN, i64::MAX),
+    ] {
+        let divisors = [
+            3,
+            6,
+            7,
+            (1 << 31) - 1,
+            (1 << 32) + 1,
+            max / 2,
+            max / 2 + 2,
+            max - 1,
+            max,
+        ];
+        for d in divisors {
+            let mut buf = IrBuf::new(1, 0, 0, 0);
+            buf.snapshot(1, 16, 0, 0, &[]).expect("room");
+            let (x, k) = if t == IrType::INT {
+                (
+                    buf.emit(IrOp::SLOAD, t.guarded(), 0, SLOAD_TYPECHECK)
+                        .expect("room"),
+                    buf.kint(d).expect("room"),
+                )
+            } else {
+                let addr = buf.kptr(FRAME).expect("room");
+                (
+                    buf.emit(IrOp::XLOAD, t, addr.0, crate::ir::ops::XLOAD_WIDTH)
+                        .expect("room"),
+                    buf.ki64(d).expect("room"),
+                )
+            };
+            // Exercise both emission orders: the quotient can be used by either result first.
+            let ops = if d % 2 == 0 {
+                [IrOp::MOD, IrOp::FLOORDIV]
+            } else {
+                [IrOp::FLOORDIV, IrOp::MOD]
+            };
+            let results = ops.map(|op| buf.emit(op, t.guarded(), x.0, k.0).expect("room"));
+            let entries = [
+                SnapEntry::new(LOADED_SLOTS, results[0], 0),
+                SnapEntry::new(LOADED_SLOTS + 1, results[1], 0),
+            ];
+            buf.snapshot(9999, 16, 0, 0, &entries).expect("room");
+            let (folded, mapped) = replay_mapped(&buf, OptFlags::ALL);
+            crate::ir::verify::verify(&folded, None).expect("expanded IR verifies");
+            assert_eq!(
+                folded
+                    .inst_refs()
+                    .filter(|&r| folded.op(r) == IrOp::UMULH)
+                    .count(),
+                1,
+                "divisor {d}: one multiply-high for // and %",
+            );
+            assert!(
+                !folded
+                    .inst_refs()
+                    .any(|r| matches!(folded.op(r), IrOp::FLOORDIV | IrOp::MOD))
+            );
+            for result in results {
+                assert_eq!(folded.ty(IrRef(mapped[&result.0])), t);
+            }
+
+            // Check both signed bounds, the first and last interior multiples, and each
+            // side of the origin. `min / d` can round past the signed range when multiplied.
+            let lo = (min.div_euclid(d) + 1) * d;
+            let hi = max.div_euclid(d) * d;
+            let dividends = [
+                min,
+                min + 1,
+                lo - 1,
+                lo,
+                lo + 1,
+                -d - 1,
+                -d,
+                -d + 1,
+                -1,
+                0,
+                1,
+                d - 1,
+                d,
+                d.saturating_add(1),
+                hi - 1,
+                hi,
+                hi.saturating_add(1),
+                max - 1,
+                max,
+            ];
+            for x in dividends.into_iter().filter(|x| (min..=max).contains(x)) {
+                let frame = [if t == IrType::INT {
+                    Value::int(x).expect("immediate").to_bits()
+                } else {
+                    x as u64
+                }];
+                let Outcome::Exit(exit) = run(&folded, &frame) else {
+                    panic!("straight-line program exits");
+                };
+                assert_eq!(exit.pc, 9999, "{x} divided by {d} must not exit early");
+                assert_eq!(exit.slots.len(), ops.len());
+                for (slot, op) in exit.slots.iter().zip(ops) {
+                    let actual = if slot.big {
+                        slot.bits as i64
+                    } else {
+                        Value::from_bits(slot.bits).as_int()
+                    };
+                    let expected = if op == IrOp::FLOORDIV {
+                        x.div_euclid(d)
+                    } else {
+                        x.rem_euclid(d)
+                    };
+                    assert_eq!(actual, expected, "{t:?}: {x} {op:?} {d}");
+                }
+            }
+        }
+    }
 }
 
 /// `%` and `//` by every power of two against the unfolded instructions, for both signs of
@@ -463,6 +577,44 @@ fn compares_are_canonical_and_conversions_chain() {
 0007 flt CONV 0003 int.flt
 0008 > nil GT 0003 0002
 0009 i64 CONV 0002 int.i64
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn signed_guards_imply_only_weaker_checks_in_the_same_loop_section() {
+    let consts = "k K004 int KINT 10
+k K006 int KINT 11
+k K008 int KINT -2
+k K010 int KINT -1
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > nil LT K004 0002
+0005 > nil GE 0002 K006
+0006 > nil GT 0002 K006
+0007 > nil GE 0003 K006
+0008 > nil LOOP
+0009 > nil GE 0002 K004
+0010 > nil LT 0003 K010
+0011 > nil LE 0003 K008
+0012 > nil LT 0003 K008
+",
+    );
+    let expected = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > nil GT 0002 K004
+0005 > nil GT 0002 K006
+0006 > nil GE 0003 K006
+0007 > nil LOOP
+0008 > nil GE 0002 K004
+0009 > nil LT 0003 K010
+0010 > nil LT 0003 K008
 ",
     );
     check(&input, &expected);
