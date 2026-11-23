@@ -324,6 +324,12 @@ pub const IDENTITY_GUARDS: usize = 128;
 /// invariant: the engine records it without them at its next trip.
 pub const VARYING_IDENTITY: &str = "identity guard varies in the loop";
 
+/// The abort of a loop root recorded from the `UNPACK` at its header whose own `ITER_NEXT`
+/// then fused the row past that `UNPACK` (the site quickened during the recording): the
+/// interpreter no longer reaches the header, so the engine re-arms the word after it, where
+/// fused loops are anchored, to trip at the next back edge (no penalty).
+pub const FUSED_HEADER: &str = "loop header fused into its ITER_NEXT";
+
 /// `FrameData` flag bit 15 (jit-ir.md §5.2) marking an inlined `CONT` frame.
 ///
 /// Its return word has `FrameKind::Cont` and the other flag bits are its `FrameInfo` flags.
@@ -4172,6 +4178,8 @@ impl Recorder {
                     Err(abort) => Step::Stop(End::Abort(abort)),
                 }
             }
+            // Nothing recorded so far serves: the loop restarts after the fused `UNPACK`.
+            Err(abort) if abort.0 == FUSED_HEADER => Step::Stop(End::Abort(abort)),
             Err(abort) => self.fall_back(abort),
         }
     }
@@ -4197,9 +4205,20 @@ impl Recorder {
             Pending::Control => control::after(self, insn, next),
             Pending::Arith => arith::after(self, insn),
             Pending::Js => js::after(self, insn, next),
-            Pending::IterNext if next == insn.target() || self.skips_fused_unpack(insn, next) => {
-                Ok(())
+            Pending::IterNext if next == insn.target() => Ok(()),
+            // A root loop recorded from the `UNPACK` at its header, whose own latch (this
+            // instruction, in the loop frame, jumping to that header) now fuses the row past
+            // it: a trace anchored at that header would never be entered.
+            Pending::IterNext
+                if self.frames.is_empty()
+                    && self.is_loop_root()
+                    && insn.pc == self.latch
+                    && insn.target() == self.header
+                    && self.skips_fused_unpack(insn, next) =>
+            {
+                Err(Abort(FUSED_HEADER))
             }
+            Pending::IterNext if self.skips_fused_unpack(insn, next) => Ok(()),
             // A root loop trace whose own loop's iterator ran out (the `ITER_NEXT` jumps back
             // over the header) leaves the loop; an exhausted inner loop is passed through.
             Pending::IterEnd

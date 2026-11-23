@@ -219,47 +219,57 @@ impl Writer {
     }
 }
 
-/// `JSON.stringify(value, replacer?, space?)`.
-fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let replacer_arg = arg(args, 1);
-    let (replacer, allow) = if is_callable(rt, replacer_arg) && Gc::<Dict>::downcast(replacer_arg).is_none() {
-        (replacer_arg, None)
-    } else if let Some(items) = Gc::<List>::downcast(replacer_arg) {
-        let allow = list::with_capacity(rt, list::len(items))?;
-        for index in 0..list::len(items) {
+/// Keeps the first occurrence of each replacer key, in input order.
+fn replacer_keys(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
+    let count = list::len(items);
+    abi::rooted(rt, 2, |rt, roots| {
+        let allow = list::with_capacity(rt, count)?;
+        roots.set(0, allow.value(rt));
+        let seen = dict::with_capacity(rt, count)?;
+        roots.set(1, seen.value(rt));
+        for index in 0..count {
             let Some(value) = lookup_array_index(rt, items, index)? else { continue };
             if value.is_str() || value.is_int() || value.is_bigint() || value.is_float() {
                 let key = js_to_string(rt, value)?;
-                if !list::contains(rt, allow, key)? {
+                let first = int_value(index as i64);
+                if dict::setdefault(rt, seen, key, first)? == first {
                     list::append(rt, allow, key)?;
                 }
             }
         }
-        (Value::UNDEFINED, Some(allow))
-    } else {
-        (Value::UNDEFINED, None)
-    };
-    let space = arg(args, 2);
-    let gap = if space.is_int() || space.is_float() {
-        let n = js_to_number(rt, space)?.clamp(0.0, 10.0);
-        let width = n as usize;
-        " ".repeat(width)
-    } else if space.is_str() {
-        to_text(rt, space)?.chars().take(10).collect()
-    } else {
-        String::new()
-    };
-    let mut writer = Writer { stack: Vec::new(), gap, replacer, allow };
-    let holder = dict::new(rt)?;
-    let empty = new_str(rt, "")?;
-    let value = arg(args, 0);
-    dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
-    let mut out = String::new();
+        Ok(allow)
+    })
+}
+
+/// `JSON.stringify(value, replacer?, space?)`.
+fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     abi::rooted(rt, 2, |rt, roots| {
+        let replacer_arg = arg(args, 1);
+        let (replacer, allow) = if is_callable(rt, replacer_arg) && Gc::<Dict>::downcast(replacer_arg).is_none() {
+            (replacer_arg, None)
+        } else if let Some(items) = Gc::<List>::downcast(replacer_arg) {
+            let allow = replacer_keys(rt, items)?;
+            roots.set(1, allow.value(rt));
+            (Value::UNDEFINED, Some(allow))
+        } else {
+            (Value::UNDEFINED, None)
+        };
+        let space = arg(args, 2);
+        let gap = if space.is_int() || space.is_float() {
+            let n = js_to_number(rt, space)?.clamp(0.0, 10.0);
+            " ".repeat(n as usize)
+        } else if space.is_str() {
+            to_text(rt, space)?.chars().take(10).collect()
+        } else {
+            String::new()
+        };
+        let mut writer = Writer { stack: Vec::new(), gap, replacer, allow };
+        let holder = dict::new(rt)?;
         roots.set(0, holder);
-        if let Some(keys) = allow {
-            roots.set(1, keys.value(rt));
-        }
+        let empty = new_str(rt, "")?;
+        let value = arg(args, 0);
+        dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
+        let mut out = String::new();
         if writer.value(rt, &mut out, holder, empty, value, "")? {
             return new_str(rt, &out);
         }

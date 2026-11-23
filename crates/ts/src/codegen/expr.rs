@@ -2145,9 +2145,22 @@ impl<'a> Cx<'a> {
     /// `JsAwait`. Sending `undefined` guarantees at least one job even when settled.
     /// The delegated `YIELD` also tells an async generator's `await` from its `yield`.
     pub(crate) fn delegate_js(&mut self, delegate: Reg) {
+        self.delegate_promise(delegate, true);
+    }
+
+    /// Awaits a module evaluation, proceeding immediately if it is already fulfilled.
+    pub(crate) fn delegate(&mut self, delegate: Reg) {
+        self.delegate_promise(delegate, false);
+    }
+
+    fn delegate_promise(&mut self, delegate: Reg, always_suspend: bool) {
         let value = self.alloc();
         debug_assert_eq!(value.index(), delegate.index() + 1);
-        self.load_undefined(value);
+        if always_suspend {
+            self.load_undefined(value);
+        } else {
+            self.e().ad(Op::LOAD_NONE, value, ());
+        }
         let send = self.e().loop_label();
         let done = self.label();
         self.bind(send);

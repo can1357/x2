@@ -2392,6 +2392,21 @@ impl Engine {
             self.abort_side(parent, reason);
             return;
         }
+        if reason.0 == crate::record::FUSED_HEADER && start.kind == AnchorKind::Loop {
+            // The loop's `ITER_NEXT` quickened while the recording ran and now writes its rows
+            // past the `UNPACK` at the header: its back edges land on the next word, where a
+            // fused loop is anchored. That word trips at the next back edge; no penalty.
+            self.state.borrow_mut().stats.aborts += 1;
+            self.park(start.code, start.kind, start.anchor + 1, 1);
+            self.mark_recording(|| format!("abort at pc {}: {}", start.anchor, reason.0));
+            self.dump_trace(format_args!(
+                "abort at pc {}: {} (retry at pc {})",
+                start.anchor,
+                reason.0,
+                start.anchor + 1
+            ));
+            return;
+        }
         if reason.0 == crate::record::VARYING_IDENTITY {
             // The loop is recorded without identity guards from now on (as a nest still).
             self.state.borrow_mut().no_apart.insert(start.pc.addr());

@@ -1103,7 +1103,11 @@ outer loop.
 
 **Fused `for a, b in ...` loops** start at header+1 (§7): the fused `ITER_NEXT` continues
 past the `UNPACK` at its target, at the start pc, which closes the loop as usual. `after`
-accepts that `next` as the loop's continuation.
+accepts that `next` as the loop's continuation. A root recording that started at the
+`UNPACK` header itself (the loop tripped while its `ITER_NEXT` was still unquickened, which
+never fuses) and whose own latch then fuses past that header stops with `FUSED_HEADER`: no
+trace anchored at the header would be entered. The engine charges no penalty and arms
+header+1 to trip at the next back edge, where the fused loop records.
 
 **Calls that cannot be recorded through.** If a loop-frame call cannot be recorded through,
 the trace ends before it (`Link::Stitch(next)`, §15). This covers a callee that cannot be
