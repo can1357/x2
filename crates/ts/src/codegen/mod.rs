@@ -549,25 +549,6 @@ impl<'a> Cx<'a> {
         self.regs().close_call(window);
     }
 
-    /// `R[dst] = R[receiver].name(args…)` (`JS_LOAD_METHOD` + `CALL_METHOD`).
-    pub(crate) fn call_method_regs(&mut self, receiver: Reg, name: &str, args: &[Reg], dst: Reg) {
-        let mut window = self.regs().open_call();
-        let _ = self.regs().call_arg(&mut window);
-        let site = self.e().attr_site(name);
-        let callee = window.callee();
-        self.e().abc(Op::JS_LOAD_METHOD, callee, receiver, site);
-        window.set_method();
-        for &arg in args {
-            let slot = self.regs().call_arg(&mut window);
-            self.e().ad(Op::MOVE, slot, arg);
-        }
-        let site = self.e().call_site(None);
-        let base = window.base();
-        self.e()
-            .abcx(Op::CALL_METHOD, dst, base, Count(args.len() as u32), site);
-        self.regs().close_call(window);
-    }
-
     // ── bindings ───────────────────────────────────────────────────────────────
 
     pub(crate) fn storage(&mut self, binding: BindingId) -> Storage {

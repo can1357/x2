@@ -23,7 +23,7 @@ use super::ops_helpers::{
 };
 use super::{properties, protos::has_own};
 use super::{
-    JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_FUNCTION_PROTO_KEY, JS_MAP_TYPE, JS_NUMBER_PROTO_KEY,
+    JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_MAP_TYPE, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE, JS_SET_TYPE,
     JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, TypeKey, add_natives, arg,
     from_utf16, int_value, is_callable, js_strict_eq, js_to_number, js_to_string, js_to_uint32,
@@ -1541,15 +1541,11 @@ fn string_of(rt: &mut Rt, args: &[Value], construct: bool) -> PyResult<Value> {
     js_to_string(rt, args[0])
 }
 
-static BOOLEAN_METHODS: &[MethodDef] = &[
+/// `Boolean.prototype`'s methods: they take `this` first.
+static BOOLEAN_METHODS: &[MethodDef] = &super::js_receivers([
     MethodDef::method("toString", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: boolean_to_string }),
     MethodDef::method("valueOf", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: boolean_value }),
-];
-
-/// Whether `def` is a `Boolean.prototype` method (they take `this` first).
-pub(super) fn takes_this(def: &MethodDef) -> bool {
-    BOOLEAN_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
-}
+]);
 
 fn this_boolean(rt: &mut Rt, args: &[Value]) -> PyResult<bool> {
     boolean_value_of(rt, args[0])
@@ -1944,7 +1940,7 @@ pub(super) fn virtual_stack_keys(rt: &mut Rt, storage: Gc<Dict>) -> PyResult<Opt
 
 /// The construct site of `frames` (code/offset pairs, innermost first): 1-based line and
 /// column and the file, or `undefined` for each without a frame.
-fn frames_site(rt: &mut Rt, frames: &[Value]) -> PyResult<[Value; 3]> {
+fn frames_site(frames: &[Value]) -> [Value; 3] {
     for pair in frames.chunks_exact(2) {
         let Some(code) = Gc::<crate::code::Code>::downcast(pair[0]) else { continue };
         if !pair[1].is_int() {
@@ -1953,9 +1949,9 @@ fn frames_site(rt: &mut Rt, frames: &[Value]) -> PyResult<[Value; 3]> {
         let Ok(pc) = u32::try_from(pair[1].as_int()) else { continue };
         let location = code.location(pc);
         let file = code.filename();
-        return Ok([int_value(i64::from(location.line)), int_value(i64::from(location.col) + 1), file]);
+        return [int_value(i64::from(location.line)), int_value(i64::from(location.col) + 1), file];
     }
-    Ok([Value::UNDEFINED; 3])
+    [Value::UNDEFINED; 3]
 }
 
 /// The construct site of the error with instance dict `storage`, recording it in
@@ -1971,7 +1967,7 @@ fn error_site(rt: &mut Rt, storage: Gc<Dict>) -> PyResult<[Value; 3]> {
     };
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, frames.value(rt));
-        let site = frames_site(rt, tuple::as_slice(&frames))?;
+        let site = frames_site(tuple::as_slice(&frames));
         let record = tuple::from_slice(rt, &site)?;
         let key = name(rt, SITE_SLOT)?;
         dict::setitem(rt, storage, key, record)?;
@@ -2203,7 +2199,7 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
             {
                 // Its stack is already ordinary properties: refresh them.
                 let frames_tuple = Gc::<Tuple>::exact(frames).expect("frames");
-                let [line, column, file] = frames_site(rt, tuple::as_slice(&frames_tuple))?;
+                let [line, column, file] = frames_site(tuple::as_slice(&frames_tuple));
                 let heading = error_text(rt, target)?;
                 let stack = format_stack(rt, heading, tuple::as_slice(&frames_tuple))?;
                 for (text, value) in STACK_KEYS.iter().zip([line, column, line, column, file, stack]) {
@@ -2222,7 +2218,7 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     }
     let heading = name(rt, "Error")?;
     let (site, stack) = with_stack_snapshot(rt, skip_through, &[], |rt, frames| {
-        let [line, column, _] = frames_site(rt, frames)?;
+        let [line, column, _] = frames_site(frames);
         let stack = render_stack(rt, target, heading, frames)?;
         abi::rooted(rt, 1, |rt, roots| {
             roots.set(0, stack);

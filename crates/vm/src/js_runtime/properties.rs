@@ -16,7 +16,7 @@ use objects::{BuiltinType, Gc, PyResult, Rt, instance};
 
 use super::ops_helpers::{MAX_CHAIN, get_prop, has_property, js_truthy, property_index};
 use super::{
-    JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY,
+    JS_FUNCTION_PROTO_KEY, JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY,
     JS_STRING_PROTO_KEY, PROTO_FIELD, call_this, int_value, is_callable, is_js_object,
     is_proto_dict, js_strict_eq, js_to_string, name, new_proto_dict_rt, proto_dict_proto, put,
     state_rt, symbols, type_error,

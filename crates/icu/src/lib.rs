@@ -902,6 +902,7 @@ pub const UNUM_MINIMUM_GROUPING_DIGITS_AUTO: i32 = -2;
 pub const UNUM_MINIMUM_GROUPING_DIGITS_MIN2: i32 = -3;
 
 #[cfg_attr(all(target_os = "macos", not(icu_static)), link(name = "icucore"))]
+#[allow(missing_docs, reason = "ICU's C API, one to one; documented in the named unicode/*.h headers")]
 unsafe extern "C" {
     // Break iteration (`Intl.Segmenter`). (`unicode/ubrk.h`)
     pub fn ubrk_clone(bi: *const UBreakIterator, status: *mut UErrorCode) -> *mut UBreakIterator;

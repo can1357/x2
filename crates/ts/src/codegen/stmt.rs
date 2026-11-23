@@ -487,7 +487,7 @@ impl<'a> Cx<'a> {
                 ExportDecl::DefaultExpr(_) | ExportDecl::DefaultFunc(_) | ExportDecl::DefaultClass(_) => {
                     local.push("default");
                 }
-                ExportDecl::Named { .. } | ExportDecl::Declare(_) => {}
+                ExportDecl::Declare(_) => {}
             }
         }
         local.sort_unstable();

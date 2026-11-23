@@ -202,7 +202,7 @@ fn apple_stack_layout(args: &[FfiType]) -> Option<StackLayout> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return None;
     }
-    let (mut general, mut float, mut stack) = (0, 0, 0);
+    let (mut general, mut float, mut stack) = (0, 0, 0_usize);
     let mut offsets = Vec::with_capacity(args.len());
     for &ty in args {
         let in_register = if matches!(ty, FfiType::F32 | FfiType::F64) {

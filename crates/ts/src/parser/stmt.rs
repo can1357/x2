@@ -3,7 +3,7 @@
 //! (`enum`, `namespace`, parameter properties, `import x = …`).
 
 use super::expr::{expr_to_pattern, ident_expr};
-use super::{Context, Label, PResult, Parser, skip_balanced};
+use super::{Context, Label, PResult, Parser};
 use crate::ast::*;
 use crate::token::{Span, TokenKind};
 use crate::{CompileError, Mode};
