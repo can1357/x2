@@ -44,6 +44,7 @@ use vm::js_runtime::NapiHooks;
 pub use env::{Env, napi_env, napi_status, napi_value};
 
 /// The `napi_status` codes (`js_native_api_types.h`).
+#[allow(missing_docs, reason = "the codes of `napi_status`, one to one with js_native_api_types.h")]
 pub mod status {
     use super::napi_status;
     pub const OK: napi_status = 0;

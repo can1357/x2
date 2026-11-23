@@ -718,7 +718,8 @@ pub(crate) fn throw_pending(vm: &mut VmThread, env: napi_env) -> bool {
     let env = unsafe { &mut *env };
     match env.take_pending() {
         Some(exception) => {
-            napi_api::throw(&mut vm.rt, exception);
+            // Left pending on purpose: `true` tells the caller to raise it.
+            let _ = napi_api::throw(&mut vm.rt, exception);
             true
         }
         None => false,
