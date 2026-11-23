@@ -1,7 +1,7 @@
 // internal:bun/terminal — `Bun.Terminal`: a pseudo-terminal whose slave a child process can use
 // as its controlling terminal (src/runtime/api/bun/Terminal.rs at bun-v1.4.4).
 //
-// The master is read through the host reactor (ADR 0185): every chunk goes to the `data`
+// The master is read and written through the host reactor (ADR 0185) under one watch: every chunk goes to the `data`
 // callback as a Buffer; end of file (or the master's EIO once every slave is closed) ends the
 // reader and calls `exit(terminal, 0, null)` (1 after a read error). Writes are buffered
 // like a FileSink's and `drain(terminal)` runs once a backlog drained. The reader keeps the
@@ -21,6 +21,8 @@ type Callback = (...args: Dynamic[]) => unknown;
 
 const READABLE = 1;
 const WRITABLE = 2;
+const HANGUP = 4;
+const ERROR = 8;
 const EAGAIN: number = errno.EAGAIN;
 const MAX_TERM_NAME_LEN = 128;
 
@@ -72,8 +74,8 @@ export class Terminal {
 	#master: number;
 	#slave: number;
 	#options: TerminalOptions;
-	#readToken = 0;
-	#writeToken = 0;
+	#token = 0;
+	#events = 0;
 	#chunks: Uint8Array[] = [];
 	#offset = 0;
 	#closed = false;
@@ -93,7 +95,7 @@ export class Terminal {
 		this.#slave = opened[1];
 		this.#options = parsed;
 		io.setNonblocking(this.#master, true);
-		this.#readToken = io.watch(this.#master, READABLE, () => this.#onReadable());
+		this.#setEvents(READABLE);
 	}
 
 	/** A terminal for `Bun.spawn({ terminal: options })`. */
@@ -169,12 +171,12 @@ export class Terminal {
 
 	ref(): void {
 		this.#refed = true;
-		for (const token of [this.#readToken, this.#writeToken]) if (token !== 0) io.setRef(token, true);
+		if (this.#token !== 0) io.setRef(this.#token, true);
 	}
 
 	unref(): void {
 		this.#refed = false;
-		for (const token of [this.#readToken, this.#writeToken]) if (token !== 0) io.setRef(token, false);
+		if (this.#token !== 0) io.setRef(this.#token, false);
 	}
 
 	close(): void {
@@ -225,6 +227,27 @@ export class Terminal {
 		io.setTermios(this.#master, which, Number(value) >>> 0);
 	}
 
+	/**
+	 * Sets the master's watch to `events`: `READABLE` while the reader runs, `WRITABLE` while
+	 * a write backlog waits; the watch goes away with the last of them.
+	 */
+	#setEvents(events: number): void {
+		if (events === this.#events) return;
+		this.#events = events;
+		if (events === 0) {
+			io.unwatch(this.#token);
+			this.#token = 0;
+		} else if (this.#token === 0) {
+			this.#token = io.watch(this.#master, events, (bits: number) => this.#onReady(bits));
+			if (!this.#refed) io.setRef(this.#token, false);
+		} else io.setEvents(this.#token, events);
+	}
+
+	#onReady(bits: number): void {
+		if (bits & (READABLE | HANGUP | ERROR)) this.#onReadable();
+		if (this.#chunks.length > 0 && bits & (WRITABLE | HANGUP | ERROR)) this.#flush(true);
+	}
+
 	#onReadable(): void {
 		while (!this.#readerDone && !this.#closed) {
 			const chunk = io.read(this.#master, 65536);
@@ -245,10 +268,6 @@ export class Terminal {
 	#finishReader(code: number): void {
 		if (this.#readerDone) return;
 		this.#readerDone = true;
-		if (this.#readToken !== 0) {
-			io.unwatch(this.#readToken);
-			this.#readToken = 0;
-		}
 		this.#endWriter();
 		const exit = this.#options.exit;
 		if (exit !== null) exit(this, code, null);
@@ -261,10 +280,7 @@ export class Terminal {
 			const written: number = io.write(this.#master, chunk, this.#offset);
 			if (written < 0) {
 				if (-written === EAGAIN) {
-					if (this.#writeToken === 0) {
-						this.#writeToken = io.watch(this.#master, WRITABLE, () => this.#flush(true));
-						if (!this.#refed) io.setRef(this.#writeToken, false);
-					}
+					this.#setEvents(READABLE | WRITABLE);
 					return;
 				}
 				this.#chunks = [];
@@ -277,10 +293,7 @@ export class Terminal {
 				this.#offset = 0;
 			}
 		}
-		if (this.#writeToken !== 0) {
-			io.unwatch(this.#writeToken);
-			this.#writeToken = 0;
-		}
+		this.#setEvents(READABLE);
 		const drain = this.#options.drain;
 		if (fromBacklog && drain !== null) drain(this);
 	}
@@ -288,10 +301,7 @@ export class Terminal {
 	#endWriter(): void {
 		this.#writerDone = true;
 		this.#chunks = [];
-		if (this.#writeToken !== 0) {
-			io.unwatch(this.#writeToken);
-			this.#writeToken = 0;
-		}
+		this.#setEvents(0);
 	}
 
 	#close(): void {
@@ -299,10 +309,6 @@ export class Terminal {
 		this.#closed = true;
 		this.#endWriter();
 		this.#readerDone = true;
-		if (this.#readToken !== 0) {
-			io.unwatch(this.#readToken);
-			this.#readToken = 0;
-		}
 		io.forgetTty(this.#master);
 		io.close(this.#master);
 		if (this.#slave >= 0) io.close(this.#slave);

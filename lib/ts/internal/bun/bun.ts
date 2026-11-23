@@ -15,7 +15,7 @@ import * as threading from "py:threading";
 import { Buffer } from "node:buffer";
 import { codedError } from "internal:errors";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
-import { spawn, spawnSync, startupEnv, topLevelDir } from "internal:bun/spawn";
+import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
 import { Terminal } from "internal:bun/terminal";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
 
@@ -28,7 +28,8 @@ export const revision = "38afee6c84fcf48c0edb2466aa4b27d287a59c30";
 export const version_with_sha = `v${version} (${revision.slice(0, 9)})`;
 export const argv: string[] = process.argv;
 export const env = process.env;
-export const cwd: string = topLevelDir;
+/** The working directory when `Bun` was first read (Bun's lazily cached `top_level_dir`, which `process.chdir` moves). */
+export const cwd: string = process.cwd();
 export const isMainThread: boolean = workers.context() === null && threading.get_ident() === threading.main_thread().ident;
 
 /** `Bun.which(command, { PATH, cwd })`: the executable's path, or null. */
@@ -37,7 +38,7 @@ export function which(command?: unknown, options: unknown = undefined): string |
 	const opts: Dynamic = options !== null && typeof options === "object" ? options : {};
 	if (Buffer.byteLength(bin) >= MAX_PATH_BYTES) throw new Error("bin path is too long");
 	const path = opts.PATH !== undefined ? String(opts.PATH) : startupEnv("PATH");
-	const dir = opts.cwd !== undefined ? String(opts.cwd) : topLevelDir;
+	const dir = opts.cwd !== undefined ? String(opts.cwd) : process.cwd();
 	return findExecutable(path, dir, bin);
 }
 

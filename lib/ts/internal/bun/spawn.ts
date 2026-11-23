@@ -212,6 +212,8 @@ function extractStdio(value: unknown, i: number, sync: boolean): Stdio | undefin
 			: new Uint8Array(object as ArrayBuffer);
 		if (bytes.length === 0) return { kind: "ignore" };
 		if (i === 1 || i === 2) throw invalidArguments("ArrayBufferView cannot be used for stdout/stderr yet");
+		// Past stdin Bun opens a socket pair as for "pipe" and never writes the bytes.
+		if (i > 2) return { kind: "pipe" };
 		return { kind: "bytes", bytes: bytes.slice() };
 	}
 	throw invalidArguments("stdio must be an array of 'inherit', 'ignore', or null");
@@ -367,7 +369,7 @@ function readOptions(sync: boolean, first: unknown, second: unknown): Spawn {
 		cgroup: undefined,
 	};
 	let path = startupEnv("PATH");
-	let cwd: string = topLevelDir;
+	let cwd: string = process.cwd();
 	let argv0: string | undefined;
 	let overrideEnv = false;
 	const isObject = options !== null && (typeof options === "object" || typeof options === "function");
@@ -731,10 +733,6 @@ class PipeReader {
 		if (!lazy) this.#watch();
 	}
 
-	get done(): boolean {
-		return this.#done;
-	}
-
 	#watch(): void {
 		if (this.#token !== 0 || this.#done) return;
 		this.#token = io.watch(this.#fd, READABLE, () => this.read());
@@ -779,13 +777,6 @@ class PipeReader {
 	unref(): void {
 		this.#refed = false;
 		if (this.#token !== 0) io.setRef(this.#token, false);
-	}
-
-	/** Everything read, as one Buffer (`to_buffered_value`). */
-	buffer(): Buffer {
-		const out = Buffer.concat(this.#chunks, this.#size);
-		this.#chunks = [];
-		return out;
 	}
 
 	/** The output as a `ReadableStream`: what was buffered, then the rest as it arrives. */
@@ -885,6 +876,7 @@ class ResourceUsage {
 		return "ResourceUsage";
 	}
 }
+delete (ResourceUsage.prototype as Dynamic).constructor;
 
 const kInternal = Symbol("bun.spawn.internal");
 
@@ -1167,7 +1159,19 @@ export class Subprocess {
 		if (this.#signal !== null && this.#onAbort !== null) this.#signal.removeEventListener("abort", this.#onAbort);
 		this.#signal = null;
 		this.#onAbort = null;
-		if (this.#ownsTerminal) this.#terminal?.[kChildExited]();
+		try {
+			// The terminal's `data` and `exit` callbacks may run (and throw) here.
+			if (this.#ownsTerminal) this.#terminal?.[kChildExited]();
+		} finally {
+			this.#settle(info);
+		}
+	}
+
+	/**
+	 * Ends stdin, drains the outputs, settles `exited` and schedules the IPC disconnect before
+	 * `onExit` runs, so a throwing callback leaves nothing pending.
+	 */
+	#settle(info: ExitInfo): void {
 		if ("sink" in this.#stdin && !this.#stdin.closed) this.#stdin.sink[kProcessExited]();
 		for (const output of [this.#stdout, this.#stderr]) {
 			if (output.kind !== "pipe") continue;
@@ -1181,15 +1185,15 @@ export class Subprocess {
 			else exited.resolve(exitNumber(info));
 			loop.runMicrotasks();
 		}
+		if (this.#ipc !== null) {
+			const ipc = this.#ipc;
+			loop.nextTick(() => ipc.disconnect());
+		}
 		const onExit = this.#onExit;
 		this.#onExit = null;
 		if (onExit !== null) {
 			const error = info[2] !== 0 ? systemError(info[2], "waitpid") : undefined;
 			onExit.call(this, this, this.exitCode, this.signalCode, error);
-		}
-		if (this.#ipc !== null) {
-			const ipc = this.#ipc;
-			loop.nextTick(() => ipc.disconnect());
 		}
 	}
 }
@@ -1234,9 +1238,6 @@ async function pumpStream(stream: Dynamic, sink: FileSink): Promise<void> {
 // Entry points.
 // ---------------------------------------------------------------------------------------
 
-/** The directory the program started in (`FileSystem.top_level_dir`). */
-export const topLevelDir: string = process.cwd();
-
 export function spawn(cmd?: unknown, options: unknown = undefined): Subprocess {
 	const spec = readOptions(false, cmd, options);
 	const started = start(spec);
@@ -1259,6 +1260,9 @@ export function spawnSync(cmd?: unknown, options: unknown = undefined): Dynamic 
 		spec.maxBuffer ?? -1,
 		spec.killSignal,
 	) as [ExitInfo, Uint8Array | undefined, Uint8Array | undefined, boolean, number];
+	// As in Bun, the parent's ends of extra pipes stay open while the child runs and are
+	// neither read nor returned.
+	for (const fd of started.extra) if (fd !== null) io.close(fd);
 	if (status[2] !== 0) throw systemError(status[2], "waitpid");
 	const exitCode = status[0];
 	const result: Dynamic = {};

@@ -9,8 +9,10 @@
 //   2 a message, 3 an internal message, 4 a message whose Buffers are restored on receipt
 //   (`[message, buffers]` envelope, `internal/serialization_buffers`). The sender opens with
 //   the version packet. The serializer loads on the first advanced message.
-// The socket is read and written through the host reactor (ADR 0185); a send the socket
-// cannot take now stays queued (`send` returns false) and goes out when it drains.
+// The socket is read and written through the host reactor (ADR 0185) under one watch, whose
+// writable interest is on only while a backlog waits; a send the socket cannot take now
+// stays queued (`send` returns false) and goes out when it drains. When the peer goes away
+// the sends still queued fail with `EPIPE`, as Node's do.
 
 import * as io from "internal:spawn";
 import * as errno from "py:errno";
@@ -28,7 +30,10 @@ export type Mode = "json" | "advanced";
 
 const READABLE = 1;
 const WRITABLE = 2;
+const HANGUP = 4;
+const ERROR = 8;
 const EAGAIN: number = errno.EAGAIN;
+const EPIPE: number = errno.EPIPE;
 const VERSION = 2;
 const T_VERSION = 1;
 const T_MESSAGE = 2;
@@ -134,8 +139,8 @@ export class IpcChannel {
 	#fd: number;
 	#mode: Mode;
 	#hooks: ChannelHooks;
-	#readToken = 0;
-	#writeToken = 0;
+	#token = 0;
+	#events = READABLE;
 	#input: Uint8Array = new Uint8Array(0);
 	#output: Outgoing[] = [];
 	#offset = 0;
@@ -148,7 +153,7 @@ export class IpcChannel {
 		this.#mode = mode;
 		this.#hooks = hooks;
 		io.setNonblocking(fd, true);
-		this.#readToken = io.watch(fd, READABLE, () => this.#onReadable());
+		this.#token = io.watch(fd, READABLE, (bits: number) => this.#onReady(bits));
 		if (mode === "advanced") this.#queue({ bytes: header(T_VERSION, VERSION), callback: null });
 	}
 
@@ -175,12 +180,12 @@ export class IpcChannel {
 
 	ref(): void {
 		this.#refed = true;
-		if (this.#readToken !== 0) io.setRef(this.#readToken, true);
+		if (this.#token !== 0) io.setRef(this.#token, true);
 	}
 
 	unref(): void {
 		this.#refed = false;
-		if (this.#readToken !== 0) io.setRef(this.#readToken, false);
+		if (this.#token !== 0) io.setRef(this.#token, false);
 	}
 
 	hasRef(): boolean {
@@ -200,10 +205,7 @@ export class IpcChannel {
 			const written: number = io.write(this.#fd, item.bytes, this.#offset);
 			if (written < 0) {
 				if (-written === EAGAIN) {
-					if (this.#writeToken === 0) {
-						this.#writeToken = io.watch(this.#fd, WRITABLE, () => this.#flush());
-						io.setRef(this.#writeToken, this.#refed);
-					}
+					this.#setEvents(READABLE | WRITABLE);
 					return;
 				}
 				this.#fail(systemError(-written, "write"));
@@ -216,11 +218,21 @@ export class IpcChannel {
 			const callback = item.callback;
 			if (callback !== null) nextTick(callback, null);
 		}
-		if (this.#writeToken !== 0) {
-			io.unwatch(this.#writeToken);
-			this.#writeToken = 0;
-		}
+		if (!this.#connected) return;
+		this.#setEvents(READABLE);
 		if (this.#closing) this.#close();
+	}
+
+	/** Changes the watch's interest: `WRITABLE` joins `READABLE` while a backlog waits. */
+	#setEvents(events: number): void {
+		if (events === this.#events) return;
+		this.#events = events;
+		io.setEvents(this.#token, events);
+	}
+
+	#onReady(bits: number): void {
+		if (bits & (READABLE | HANGUP | ERROR)) this.#onReadable();
+		if (this.#connected && this.#output.length > 0 && bits & (WRITABLE | HANGUP | ERROR)) this.#flush();
 	}
 
 	#onReadable(): void {
@@ -228,12 +240,12 @@ export class IpcChannel {
 			const chunk = io.read(this.#fd, 65536);
 			if (typeof chunk === "number") {
 				if (-chunk === EAGAIN) break;
-				this.#close();
+				this.#peerClosed();
 				return;
 			}
 			if (chunk === null) {
 				this.#decode();
-				this.#close();
+				this.#peerClosed();
 				return;
 			}
 			const joined = new Uint8Array(this.#input.length + chunk.length);
@@ -290,6 +302,14 @@ export class IpcChannel {
 		this.#input = start === 0 ? data : data.slice(start);
 	}
 
+	/**
+	 * The peer went away: the sends still queued can never go out and fail as Node's do
+	 * once their write meets the closed socket (`EPIPE`), whichever readiness is seen first.
+	 */
+	#peerClosed(): void {
+		this.#fail(systemError(EPIPE, "write"));
+	}
+
 	#fail(error: Error): void {
 		const pending = this.#output;
 		this.#output = [];
@@ -302,9 +322,8 @@ export class IpcChannel {
 	#close(): void {
 		if (!this.#connected) return;
 		this.#connected = false;
-		for (const token of [this.#readToken, this.#writeToken]) if (token !== 0) io.unwatch(token);
-		this.#readToken = 0;
-		this.#writeToken = 0;
+		io.unwatch(this.#token);
+		this.#token = 0;
 		io.close(this.#fd);
 		this.#hooks.close();
 	}
@@ -317,8 +336,8 @@ export function channelClosed(message: string): Error {
 
 /**
  * Validates `send(message, handle, options, callback)`'s arguments as Bun's `do_send`:
- * `[message, internal, callback]`. A handle is never transferable here (x2 has no
- * `node:net` sockets): `ERR_INVALID_HANDLE_TYPE`.
+ * `[message, internal, callback]`. This transport does not pass descriptors (no
+ * `SCM_RIGHTS`), so any handle is refused: `ERR_INVALID_HANDLE_TYPE`.
  */
 export function sendArguments(args: Dynamic[]): [unknown, boolean, ((error: Error | null) => void) | null] {
 	let [message, handle, options, callback] = args;
