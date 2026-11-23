@@ -1,6 +1,8 @@
-//! `ArrayBuffer`: construction (fixed and resizable), `resize`, `slice`, `transfer`,
-//! `ArrayBuffer.isView`, the zero-copy `ArrayBuffer.fromBuffer` over a Python exporter, and
-//! the buffer's own Python buffer export.
+//! `ArrayBuffer`: construction (fixed and resizable), `resize`, `slice` (through the species
+//! constructor), `transfer`, the immutable buffers of `transferToImmutable` and
+//! `sliceToImmutable`, `ArrayBuffer.isView`, the zero-copy `ArrayBuffer.fromBuffer` over a
+//! Python exporter, and the buffer's own Python buffer export; and `SharedArrayBuffer`
+//! (`grow`, `slice`), the same payload under another class, never detached.
 
 use core::fmt::Write as _;
 use core::ptr;
@@ -9,35 +11,37 @@ use abi::Value;
 use objects::buffer::{self, BufferAccess, BufferExport, BufferFlags, BufferProcs};
 use objects::dict::Dict;
 use objects::typeobj::Type;
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, native, typeops};
+use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, native, typeops};
 
 use super::element::{relative_index, to_index};
 use super::{
-    BUFFER_FOREIGN, BUFFER_PENDING, BUFFER_READONLY, BUFFER_RESIZABLE, BackingCell, CellLease,
-    JS_ARRAY_BUFFER_TYPE, JsArrayBuffer, alloc_zeroed, array_buffer, array_buffer_from_python,
-    data_view, new_array_buffer, owned_array_buffer, realloc_storage, typed_array,
+    BUFFER_FOREIGN, BUFFER_PENDING, BUFFER_READONLY, BUFFER_RESIZABLE, BUFFER_SHARED, BackingCell,
+    CellLease, JS_ARRAY_BUFFER_TYPE, JS_SHARED_ARRAY_BUFFER_TYPE, JsArrayBuffer, alloc_zeroed,
+    array_buffer, array_buffer_from_python, data_view, new_array_buffer, owned_buffer,
+    realloc_storage, typed_array,
 };
 use crate::js_runtime::ops_helpers::{get_prop, is_primitive};
-use crate::js_runtime::{arg, int_value, name, new_str, put, range_error, registered, type_error, vm_of};
+use crate::js_runtime::{
+    arg, int_value, is_callable, name, new_str, put, range_error, registered, type_error, vm_of,
+};
 
 /// Creates `ArrayBuffer` and adds it to the globals.
 pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
-    let ty = typeops::new_static_type(
-        rt,
-        &typeops::StaticTypeSpec {
-            name: "ArrayBuffer",
-            module: "js",
-            doc: Some("A fixed-length or resizable raw binary data buffer."),
-            layout: native::layout(0),
-            flags: TypeFlags::BASE_TYPE,
-            methods: METHODS,
-        },
-        &[],
-    )?;
-    ty.buffer.set(Some(&PROCS));
-    vm_of(rt).register_type(&JS_ARRAY_BUFFER_TYPE, ty);
-    let class = ty.value(rt);
-    put(rt, globals, "ArrayBuffer", class)
+    for (key, name, doc, methods) in [
+        (&JS_ARRAY_BUFFER_TYPE, "ArrayBuffer", "A fixed-length or resizable raw binary data buffer.", METHODS),
+        (&JS_SHARED_ARRAY_BUFFER_TYPE, "SharedArrayBuffer", "A fixed-length or growable raw binary data buffer that is never detached.", SHARED_METHODS),
+    ] {
+        let ty = typeops::new_static_type(
+            rt,
+            &typeops::StaticTypeSpec { name, module: "js", doc: Some(doc), layout: native::layout(0), flags: TypeFlags::BASE_TYPE, methods },
+            &[],
+        )?;
+        ty.buffer.set(Some(&PROCS));
+        vm_of(rt).register_type(key, ty);
+        let class = ty.value(rt);
+        put(rt, globals, name, class)?;
+    }
+    Ok(())
 }
 
 /// A method taking `this` and any arguments.
@@ -57,10 +61,13 @@ static METHODS: &[MethodDef] = &[
     MethodDef::getter("maxByteLength", max_byte_length),
     MethodDef::getter("resizable", resizable),
     MethodDef::getter("detached", detached),
+    MethodDef::getter("immutable", immutable),
     method("resize", resize),
     method("slice", slice),
+    method("sliceToImmutable", slice_to_immutable),
     method("transfer", transfer),
     method("transferToFixedLength", transfer_to_fixed_length),
+    method("transferToImmutable", transfer_to_immutable),
     static_fn("isView", is_view),
     static_fn("fromBuffer", from_buffer),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr)),
@@ -68,11 +75,33 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__release_buffer__", NativeFn::OneArg(buffer::dunder_release_buffer)),
 ];
 
-/// The `ArrayBuffer` receiver of `method`.
+static SHARED_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: shared_new }),
+    method("__init__", shared_init),
+    MethodDef::getter("byteLength", shared_byte_length),
+    MethodDef::getter("maxByteLength", shared_max_byte_length),
+    MethodDef::getter("growable", growable),
+    method("grow", grow),
+    method("slice", shared_slice),
+    MethodDef::method("__repr__", NativeFn::NoArgs(repr)),
+    MethodDef::method("__buffer__", NativeFn::OneArg(buffer::dunder_buffer)),
+    MethodDef::method("__release_buffer__", NativeFn::OneArg(buffer::dunder_release_buffer)),
+];
+
+/// The `ArrayBuffer` (not shared) receiver of `method`.
 fn receiver<'a>(rt: &mut Rt, this: &'a Value, method: &str) -> PyResult<&'a JsArrayBuffer> {
-    array_buffer(this).ok_or_else(|| {
-        type_error(rt, format_args!("Method ArrayBuffer.prototype.{method} called on incompatible receiver"))
-    })
+    match array_buffer(this) {
+        Some(buffer) if !buffer.is_shared() => Ok(buffer),
+        _ => Err(type_error(rt, format_args!("Method ArrayBuffer.prototype.{method} called on incompatible receiver"))),
+    }
+}
+
+/// The `SharedArrayBuffer` receiver of `method`.
+fn shared_receiver<'a>(rt: &mut Rt, this: &'a Value, method: &str) -> PyResult<&'a JsArrayBuffer> {
+    match array_buffer(this) {
+        Some(buffer) if buffer.is_shared() => Ok(buffer),
+        _ => Err(type_error(rt, format_args!("Method SharedArrayBuffer.prototype.{method} called on incompatible receiver"))),
+    }
 }
 
 /// `(byteLength, maxByteLength)` of `new ArrayBuffer(length, options)`.
@@ -96,12 +125,27 @@ fn constructor_args(rt: &mut Rt, args: &[Value]) -> PyResult<(usize, Option<usiz
 /// `ArrayBuffer.__new__`: the whole construction for the builtin class; a pending payload
 /// for a subclass, whose constructor's `super(…)` call reaches [`buffer_init`].
 fn buffer_new(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
+    construct_new(rt, class, args, false)
+}
+
+/// `SharedArrayBuffer.__new__`, as [`buffer_new`].
+fn shared_new(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
+    construct_new(rt, class, args, true)
+}
+
+/// The base flags of a fresh owned buffer.
+fn family_flags(shared: bool, resizable: bool) -> u8 {
+    (if shared { BUFFER_SHARED } else { 0 }) | if resizable { BUFFER_RESIZABLE } else { 0 }
+}
+
+fn construct_new(rt: &mut Rt, class: Value, args: &[Value], shared: bool) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).ok_or_else(|| type_error(rt, "ArrayBuffer.__new__ expects a class"))?;
-    if registered(rt, &JS_ARRAY_BUFFER_TYPE)? != class {
-        return new_array_buffer(rt, class, BackingCell::empty(), 0, BUFFER_PENDING, Value::UNDEFINED);
+    let key = if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE };
+    if registered(rt, key)? != class {
+        return new_array_buffer(rt, class, BackingCell::empty(), 0, BUFFER_PENDING | family_flags(shared, false), Value::UNDEFINED);
     }
     let (length, max) = constructor_args(rt, args)?;
-    owned_array_buffer(rt, length, max).map(|(value, _)| value)
+    owned_buffer(rt, shared, length, max).map(|(value, _)| value)
 }
 
 /// `ArrayBuffer.__init__`: allocates the storage of a pending subclass instance once;
@@ -118,9 +162,14 @@ fn buffer_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let storage = alloc_zeroed(capacity).ok_or_else(|| range_error(rt, "Array buffer allocation failed"))?;
     buffer.cell.replace(BackingCell::owning(storage, length));
     buffer.max_byte_length.set(capacity);
-    buffer.flags.set(if max.is_some() { BUFFER_RESIZABLE } else { 0 });
+    buffer.flags.set(family_flags(buffer.is_shared(), max.is_some()));
     native::sync_external::<JsArrayBuffer>(rt, &this);
     Ok(Value::NONE)
+}
+
+/// `SharedArrayBuffer.__init__`, as [`buffer_init`].
+fn shared_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    buffer_init(rt, this, args)
 }
 
 fn byte_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -151,6 +200,48 @@ fn detached(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(buffer.cell.get().is_detached()))
 }
 
+fn immutable(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = receiver(rt, &this, "immutable")?;
+    Ok(Value::from_bool(buffer.is_readonly()))
+}
+
+fn shared_byte_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = shared_receiver(rt, &this, "byteLength")?;
+    Ok(int_value(buffer.byte_len() as i64))
+}
+
+fn shared_max_byte_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = shared_receiver(rt, &this, "maxByteLength")?;
+    let max = if buffer.has(BUFFER_RESIZABLE) { buffer.max_byte_length.get() } else { buffer.byte_len() };
+    Ok(int_value(max as i64))
+}
+
+fn growable(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let buffer = shared_receiver(rt, &this, "growable")?;
+    Ok(Value::from_bool(buffer.has(BUFFER_RESIZABLE)))
+}
+
+/// `grow(newLength)`: within the reserved capacity, never shrinking; grown bytes read as
+/// zero and the storage never moves.
+fn grow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let buffer = shared_receiver(rt, &this, "grow")?;
+    if !buffer.has(BUFFER_RESIZABLE) {
+        return Err(type_error(rt, "Method SharedArrayBuffer.prototype.grow called on incompatible receiver #<SharedArrayBuffer>"));
+    }
+    let length = to_index(rt, arg(args, 0), "length")?;
+    let cell = buffer.cell.get();
+    let old = cell.byte_len();
+    if length < old || length > buffer.max_byte_length.get() || length > cell.capacity() {
+        return Err(range_error(rt, "SharedArrayBuffer.prototype.grow: Invalid length parameter"));
+    }
+    // SAFETY: the owned capacity covers `length`; no Rust borrow of these bytes exists.
+    unsafe {
+        cell.data().add(old).write_bytes(0, length - old);
+        cell.set_byte_len(length);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 /// `resize(newLength)`: within the capacity reserved at construction, so the storage never
 /// moves and every export and view stays valid; grown bytes read as zero.
 fn resize(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -179,39 +270,159 @@ fn resize(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 /// `slice(start, end)`: a copy into a fresh fixed-length buffer.
 fn slice(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let buffer = receiver(rt, &this, "slice")?;
+    slice_impl(rt, this, buffer, args, "ArrayBuffer")
+}
+
+/// `SharedArrayBuffer.prototype.slice(start, end)`.
+fn shared_slice(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let buffer = shared_receiver(rt, &this, "slice")?;
+    slice_impl(rt, this, buffer, args, "SharedArrayBuffer")
+}
+
+/// `slice(start, end)`: a copy into a buffer made by the species constructor (a fresh
+/// fixed-length buffer of the receiver's family by default).
+fn slice_impl(rt: &mut Rt, this: Value, buffer: &JsArrayBuffer, args: &[Value], family: &str) -> PyResult<Value> {
+    let shared = buffer.is_shared();
     if buffer.cell.get().is_detached() {
-        return Err(type_error(rt, "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer"));
+        return Err(type_error(rt, format_args!("Cannot perform {family}.prototype.slice on a detached ArrayBuffer")));
     }
     let length = buffer.byte_len();
     let first = relative_index(rt, arg(args, 0), length, 0)?;
     let end = relative_index(rt, arg(args, 1), length, length)?;
     let count = end.saturating_sub(first);
-    let (result, fresh) = owned_array_buffer(rt, count, None)?;
-    let Some((data, available)) = buffer.cell.get().live_span() else {
-        return Err(type_error(rt, "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer"));
+    let result = match species_constructor(rt, this, shared)? {
+        None => owned_buffer(rt, shared, count, None)?.0,
+        Some(constructor) => {
+            let created = call::call(rt, constructor, &[int_value(count as i64)], Value::NONE)?;
+            let Some(target) = array_buffer(&created).filter(|target| target.is_shared() == shared) else {
+                return Err(type_error(rt, format_args!("{family} subclass returned this from species constructor")));
+            };
+            if target.cell.get().is_detached() {
+                return Err(type_error(rt, format_args!("Cannot perform {family}.prototype.slice on a detached ArrayBuffer")));
+            }
+            if target.is_readonly() {
+                return Err(type_error(rt, format_args!("{family}.prototype.slice: the species constructor returned an immutable ArrayBuffer")));
+            }
+            if created == this {
+                return Err(type_error(rt, format_args!("{family} subclass returned this from species constructor")));
+            }
+            if target.byte_len() < count {
+                return Err(type_error(rt, format_args!("{family}.prototype.slice: the species constructor returned a buffer too small")));
+            }
+            created
+        }
     };
-    if first < available {
+    let Some((data, available)) = buffer.cell.get().live_span() else {
+        return Err(type_error(rt, format_args!("Cannot perform {family}.prototype.slice on a detached ArrayBuffer")));
+    };
+    let target = array_buffer(&result).expect("validated buffer");
+    if first < available
+        && let Some((fresh, _)) = target.cell.get().live_span()
+    {
         let copied = count.min(available - first);
-        // SAFETY: the source range is inside the live span and the fresh allocation holds
-        // `count` bytes; the two allocations are distinct.
-        unsafe { ptr::copy_nonoverlapping(data.add(first), fresh.data(), copied) };
+        // SAFETY: the source range is inside the live span and the target holds at least
+        // `count` bytes; `copy` allows a target aliasing the source's storage.
+        unsafe { ptr::copy(data.add(first), fresh, copied) };
     }
     Ok(result)
 }
 
+/// `SpeciesConstructor(this, %ArrayBuffer%)` (or `%SharedArrayBuffer%`): `None` for the
+/// default constructor. A builtin buffer class (or subclass) whose `Symbol.species` is not
+/// overridden answers itself, as the inherited `get [Symbol.species]() { return this; }`.
+fn species_constructor(rt: &mut Rt, this: Value, shared: bool) -> PyResult<Option<Value>> {
+    let key = name(rt, "constructor")?;
+    let constructor = get_prop(rt, this, key)?;
+    if constructor.is_undefined() {
+        return Ok(None);
+    }
+    if is_primitive(constructor) {
+        return Err(type_error(rt, "object.constructor is not an object"));
+    }
+    let species = crate::js_runtime::symbols::species(rt);
+    let found = get_prop(rt, constructor, species)?;
+    let family = registered(rt, if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE })?;
+    let chosen = if found.is_undefined() || found.is_none() {
+        match Gc::<Type>::downcast(constructor) {
+            Some(class) if objects::mro::is_subtype(class, family) => constructor,
+            _ => return Ok(None),
+        }
+    } else {
+        found
+    };
+    if chosen == family.value(rt) {
+        return Ok(None);
+    }
+    if !is_callable(rt, chosen) {
+        return Err(type_error(rt, "object.constructor[Symbol.species] is not a constructor"));
+    }
+    Ok(Some(chosen))
+}
+
+/// `sliceToImmutable(start, end)`: a copy into a fresh immutable buffer; the species
+/// constructor is not consulted.
+fn slice_to_immutable(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let buffer = receiver(rt, &this, "sliceToImmutable")?;
+    if buffer.cell.get().is_detached() {
+        return Err(type_error(rt, "Cannot perform ArrayBuffer.prototype.sliceToImmutable on a detached ArrayBuffer"));
+    }
+    let length = buffer.byte_len();
+    let first = relative_index(rt, arg(args, 0), length, 0)?;
+    let end = relative_index(rt, arg(args, 1), length, length)?;
+    let count = end.saturating_sub(first);
+    let Some((data, available)) = buffer.cell.get().live_span() else {
+        return Err(type_error(rt, "Cannot perform ArrayBuffer.prototype.sliceToImmutable on a detached ArrayBuffer"));
+    };
+    if first + count > available {
+        return Err(range_error(rt, "ArrayBuffer.prototype.sliceToImmutable: the buffer shrank below the end of the slice"));
+    }
+    let Some(storage) = alloc_zeroed(count) else {
+        return Err(range_error(rt, "Array buffer allocation failed"));
+    };
+    // SAFETY: the source range is inside the live span; the fresh allocation holds `count`
+    // bytes and is distinct from it.
+    unsafe { ptr::copy_nonoverlapping(data.add(first), storage.cast::<u8>(), count) };
+    let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
+    new_array_buffer(rt, class, BackingCell::owning(storage, count), count, BUFFER_READONLY, Value::UNDEFINED)
+}
+
+/// What a transfer makes of the new buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    /// `transfer`: keeps resizability.
+    Preserve,
+    /// `transferToFixedLength`.
+    Fixed,
+    /// `transferToImmutable`: fixed length and immutable.
+    Immutable,
+}
+
 fn transfer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    transfer_buffer(rt, this, arg(args, 0), true, "transfer")
+    transfer_buffer(rt, this, arg(args, 0), Transfer::Preserve, "transfer")
 }
 
 fn transfer_to_fixed_length(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    transfer_buffer(rt, this, arg(args, 0), false, "transferToFixedLength")
+    transfer_buffer(rt, this, arg(args, 0), Transfer::Fixed, "transferToFixedLength")
 }
 
-/// `transfer`/`transferToFixedLength`: moves owned storage into a new buffer without a copy
-/// (reallocating only when the capacity changes) and detaches this one; external storage
-/// is copied out and its Python exporter unpinned. Refused while Python exports the bytes.
-fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, preserve: bool, method: &str) -> PyResult<Value> {
+/// `buffer.transfer()` with no argument, for structured cloning.
+pub(super) fn transfer_whole(rt: &mut Rt, buffer: Value) -> PyResult<Value> {
+    transfer_buffer(rt, buffer, Value::UNDEFINED, Transfer::Preserve, "transfer")
+}
+
+fn transfer_to_immutable(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    transfer_buffer(rt, this, arg(args, 0), Transfer::Immutable, "transferToImmutable")
+}
+
+/// `transfer`/`transferToFixedLength`/`transferToImmutable`: moves owned storage into a new
+/// buffer without a copy (reallocating only when the capacity changes) and detaches this
+/// one; external storage is copied out and its Python exporter unpinned. Refused while
+/// Python exports the bytes, and for immutable buffers before any argument is read.
+fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, mode: Transfer, method: &str) -> PyResult<Value> {
     let buffer = receiver(rt, &this, method)?;
+    if buffer.has(BUFFER_READONLY) {
+        return Err(type_error(rt, format_args!("Cannot perform ArrayBuffer.prototype.{method} on an immutable ArrayBuffer")));
+    }
     let requested = if length.is_undefined() { None } else { Some(to_index(rt, length, "array buffer length")?) };
     let cell = buffer.cell.rc();
     if cell.is_detached() {
@@ -220,12 +431,9 @@ fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, preserve: bool, meth
     if buffer.has(BUFFER_FOREIGN) {
         return Err(type_error(rt, "Cannot transfer an ArrayBuffer whose memory is owned by its host"));
     }
-    if buffer.has(BUFFER_READONLY) {
-        return Err(type_error(rt, "Cannot transfer a read-only ArrayBuffer"));
-    }
     let old_length = cell.byte_len();
     let new_length = requested.unwrap_or(old_length);
-    let resizable = preserve && buffer.has(BUFFER_RESIZABLE);
+    let resizable = mode == Transfer::Preserve && buffer.has(BUFFER_RESIZABLE);
     let capacity = if resizable { buffer.max_byte_length.get() } else { new_length };
     if new_length > capacity {
         return Err(range_error(rt, "Invalid array buffer length"));
@@ -259,7 +467,11 @@ fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, preserve: bool, meth
     buffer.owner.set(Value::UNDEFINED);
     native::sync_external::<JsArrayBuffer>(rt, &this);
     let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
-    let flags = if resizable { BUFFER_RESIZABLE } else { 0 };
+    let flags = match mode {
+        Transfer::Immutable => BUFFER_READONLY,
+        _ if resizable => BUFFER_RESIZABLE,
+        _ => 0,
+    };
     new_array_buffer(rt, class, BackingCell::owning(storage, new_length), capacity, flags, Value::UNDEFINED)
 }
 
@@ -276,9 +488,11 @@ fn from_buffer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// `ArrayBuffer { [Uint8Contents]: <00 01>, byteLength: 2 }`, as Node shows it.
 fn repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let buffer = receiver(rt, &this, "toString")?;
+    let Some(buffer) = array_buffer(&this) else {
+        return Err(type_error(rt, "Method ArrayBuffer.prototype.toString called on incompatible receiver"));
+    };
     let cell = buffer.cell.get();
-    let mut text = String::from("ArrayBuffer {");
+    let mut text = String::from(if buffer.is_shared() { "SharedArrayBuffer {" } else { "ArrayBuffer {" });
     match cell.live_span() {
         None => text.push_str(" (detached), byteLength: 0 }"),
         Some((data, length)) => {

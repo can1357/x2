@@ -34,6 +34,7 @@
 //! JS globals only.
 
 mod array_buffer;
+mod atomics;
 mod codecs;
 mod data_view;
 mod element;
@@ -66,6 +67,8 @@ use crate::registry::TypeKey;
 
 /// `ArrayBuffer`.
 pub static JS_ARRAY_BUFFER_TYPE: TypeKey = TypeKey::new("ArrayBuffer");
+/// `SharedArrayBuffer`: the same payload as `ArrayBuffer`, flagged [`BUFFER_SHARED`].
+pub static JS_SHARED_ARRAY_BUFFER_TYPE: TypeKey = TypeKey::new("SharedArrayBuffer");
 /// `%TypedArray%`, the abstract base of the typed array constructors.
 pub static JS_TYPED_ARRAY_TYPE: TypeKey = TypeKey::new("TypedArray");
 /// `DataView`.
@@ -88,15 +91,16 @@ pub static JS_TYPED_ARRAY_KINDS: [TypeKey; 12] = [
     TypeKey::new("Float16Array"),
 ];
 
-/// Creates the buffer types and adds `ArrayBuffer`, the typed array constructors and
-/// `DataView` to the JS globals.
+/// Creates the buffer types and adds `ArrayBuffer`, `SharedArrayBuffer`, the typed array
+/// constructors, `DataView` and `Atomics` to the JS globals.
 ///
 /// # Errors
 /// Propagates type-creation and allocation failures.
 pub(crate) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     array_buffer::install(rt, globals)?;
     typed_array::install(rt, globals)?;
-    data_view::install(rt, globals)
+    data_view::install(rt, globals)?;
+    atomics::install(rt, globals)
 }
 
 /// A dict of the native byte codecs (`encodeUtf8`, `decodeBase64`, `compare`, …) for the
@@ -372,13 +376,16 @@ impl Drop for CellRc {
 
 /// `JsArrayBuffer` flag: `resize` is allowed up to `max_byte_length`.
 const BUFFER_RESIZABLE: u8 = 1;
-/// `JsArrayBuffer` flag: the storage is a readonly Python export; JS writes raise.
+/// `JsArrayBuffer` flag: immutable to JS (`transferToImmutable`, `sliceToImmutable`, or a
+/// readonly Python export): views refuse writes, and the buffer cannot detach or resize.
 const BUFFER_READONLY: u8 = 2;
 /// `JsArrayBuffer` flag: the cell belongs to another owner (a `wasm.Memory`); JS cannot
 /// detach or transfer it.
 const BUFFER_FOREIGN: u8 = 4;
 /// `JsArrayBuffer` flag: a subclass instance whose base constructor has not run yet.
 const BUFFER_PENDING: u8 = 8;
+/// `JsArrayBuffer` flag: a `SharedArrayBuffer` (never detached; `grow` instead of `resize`).
+const BUFFER_SHARED: u8 = 16;
 
 /// The payload of a JS `ArrayBuffer`.
 pub struct JsArrayBuffer {
@@ -389,13 +396,18 @@ pub struct JsArrayBuffer {
     /// What keeps external storage alive: the private `memoryview` of a Python exporter, or
     /// the owner given to [`array_buffer_from_cell`]; `undefined` for owned storage.
     owner: Cell<Value>,
+    /// The ordinary own properties of an exact builtin buffer (a JS dict, or `undefined`
+    /// until the first one is stored): those instances have no `__dict__`.
+    expandos: Cell<Value>,
 }
 
-// SAFETY: the one GC edge (`owner`) is traced; it is replaced only by the immediate
-// `undefined` or under a write barrier. Dropping releases only the Rust cell reference.
+// SAFETY: both GC edges (`owner`, `expandos`) are traced; they are replaced only by the
+// immediate `undefined` or under a write barrier. Dropping releases only the Rust cell
+// reference.
 unsafe impl NativeObject for JsArrayBuffer {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.value(self.owner.get());
+        tracer.value(self.expandos.get());
     }
 
     fn external_bytes(&self) -> usize {
@@ -414,9 +426,27 @@ impl JsArrayBuffer {
         self.cell.get().byte_len()
     }
 
-    /// Whether JS writes through views are refused.
+    /// Whether the buffer is immutable to JS: views refuse writes.
     pub fn is_readonly(&self) -> bool {
         self.flags.get() & BUFFER_READONLY != 0
+    }
+
+    /// Whether this is a `SharedArrayBuffer`.
+    pub fn is_shared(&self) -> bool {
+        self.flags.get() & BUFFER_SHARED != 0
+    }
+
+    /// The expando dict of an exact builtin buffer, if any property was stored.
+    pub(crate) fn expandos(&self) -> Option<Gc<Dict>> {
+        Gc::<Dict>::exact(self.expandos.get())
+    }
+
+    /// Publishes the expando dict of the published buffer `owner` (this payload).
+    pub(crate) fn set_expandos(&self, rt: &Rt, owner: Value, storage: Gc<Dict>) {
+        if let Some(object) = object_of(owner) {
+            rt.barrier_object(object);
+        }
+        self.expandos.set(storage.value(rt));
     }
 
     fn has(&self, flag: u8) -> bool {
@@ -424,9 +454,17 @@ impl JsArrayBuffer {
     }
 }
 
-/// The `ArrayBuffer` payload of `value`, if it is one.
+/// The `ArrayBuffer` payload of `value`, if it is one (a `SharedArrayBuffer` included).
 pub fn array_buffer(value: &Value) -> Option<&JsArrayBuffer> {
     native::get::<JsArrayBuffer>(value)
+}
+
+/// The payload of `value` when it is an instance of exactly `ArrayBuffer` or
+/// `SharedArrayBuffer` (no subclass, so no `__dict__`: its own properties are expandos).
+pub fn builtin_array_buffer<'a>(rt: &Rt, value: &'a Value) -> Option<&'a JsArrayBuffer> {
+    let buffer = array_buffer(value)?;
+    let key = if buffer.is_shared() { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE };
+    (type_rt(rt, key) == Some(rt.type_of(*value))).then_some(buffer)
 }
 
 /// Allocates an `ArrayBuffer` of class `class` over `cell`.
@@ -434,19 +472,31 @@ fn new_array_buffer(rt: &mut Rt, class: Gc<Type>, cell: Rc<BackingCell>, max: us
     native::alloc(
         rt,
         class,
-        JsArrayBuffer { cell: CellRc::new(cell), max_byte_length: Cell::new(max), flags: Cell::new(flags), owner: Cell::new(owner) },
+        JsArrayBuffer {
+            cell: CellRc::new(cell),
+            max_byte_length: Cell::new(max),
+            flags: Cell::new(flags),
+            owner: Cell::new(owner),
+            expandos: Cell::new(Value::UNDEFINED),
+        },
     )
 }
 
 /// A fresh zeroed owned `ArrayBuffer` of `len` bytes (resizable up to `max` when given).
 fn owned_array_buffer(rt: &mut Rt, len: usize, max: Option<usize>) -> PyResult<(Value, Rc<BackingCell>)> {
+    owned_buffer(rt, false, len, max)
+}
+
+/// A fresh zeroed owned `ArrayBuffer`, or `SharedArrayBuffer` when `shared`, of `len` bytes
+/// (resizable or growable up to `max` when given).
+fn owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<(Value, Rc<BackingCell>)> {
     let capacity = max.unwrap_or(len);
     let Some(storage) = alloc_zeroed(capacity) else {
         return Err(super::range_error(rt, "Array buffer allocation failed"));
     };
     let cell = BackingCell::owning(storage, len);
-    let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
-    let flags = if max.is_some() { BUFFER_RESIZABLE } else { 0 };
+    let class = registered(rt, if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE })?;
+    let flags = (if max.is_some() { BUFFER_RESIZABLE } else { 0 }) | if shared { BUFFER_SHARED } else { 0 };
     let value = new_array_buffer(rt, class, Rc::clone(&cell), capacity, flags, Value::UNDEFINED)?;
     Ok((value, cell))
 }
@@ -703,8 +753,11 @@ impl JsTypedArray {
     /// converts).
     ///
     /// # Errors
-    /// Conversion errors; `TypeError` for a readonly buffer and a valid index.
+    /// Conversion errors; `TypeError`, before any conversion, for an immutable buffer.
     pub fn set_key(&self, rt: &mut Rt, index: Option<usize>, value: Value) -> PyResult<()> {
+        if self.core.is_readonly() {
+            return Err(super::type_error(rt, "Cannot assign to an element of an immutable ArrayBuffer"));
+        }
         match index {
             Some(index) => self.set(rt, index, value),
             None => element::encode(rt, self.kind(), value).map(drop),
@@ -728,6 +781,16 @@ impl JsTypedArray {
     #[inline(always)]
     pub fn kind(&self) -> ElemKind {
         ElemKind::from_tag(self.core.kind).expect("valid typed array kind")
+    }
+
+    /// `IsTypedArrayFixedLength`: neither length-tracking nor over a resizable (non-shared)
+    /// buffer. Only such arrays (or immutable ones) can be made non-extensible.
+    pub fn is_fixed_length(&self) -> bool {
+        if self.core.is_tracking() {
+            return false;
+        }
+        let buffer = self.core.buffer.get();
+        array_buffer(&buffer).is_none_or(|buffer| buffer.is_shared() || !buffer.has(BUFFER_RESIZABLE))
     }
 
     /// The view flags ([`VIEW_LENGTH_TRACKING`], [`VIEW_READONLY`], [`VIEW_PENDING`]).
@@ -778,9 +841,12 @@ impl JsTypedArray {
     /// still in bounds; out-of-bounds stores are no-ops, as in `ECMAScript`.
     ///
     /// # Errors
-    /// Conversion errors; `TypeError` for a readonly buffer.
+    /// Conversion errors; `TypeError`, before any conversion, for an immutable buffer.
     #[inline]
     pub fn set(&self, rt: &mut Rt, index: usize, value: Value) -> PyResult<()> {
+        if self.core.is_readonly() {
+            return Err(super::type_error(rt, "Cannot assign to an element of an immutable ArrayBuffer"));
+        }
         let kind = self.kind();
         let bits = element::encode(rt, kind, value)?;
         self.store(rt, index, bits)
@@ -825,6 +891,97 @@ unsafe impl NativeObject for JsDataView {
 /// The `DataView` payload of `value`, if it is one.
 pub fn data_view(value: &Value) -> Option<&JsDataView> {
     native::get::<JsDataView>(value)
+}
+
+/// The geometry of a typed array or `DataView`, for structured cloning.
+pub(crate) struct ViewParts {
+    /// The viewed `ArrayBuffer`.
+    pub buffer: Value,
+    /// The element kind; `None` for a `DataView`.
+    pub kind: Option<ElemKind>,
+    pub byte_offset: usize,
+    /// Elements (bytes for a `DataView`); `None` for a length-tracking view.
+    pub length: Option<usize>,
+}
+
+/// The parts of a view: `None` when `value` is no typed array or `DataView`, `Some(None)`
+/// when it is out of bounds (detached or shrunk) or not yet constructed.
+pub(crate) fn view_parts(value: &Value) -> Option<Option<ViewParts>> {
+    let (core, kind) = if let Some(array) = typed_array(value) {
+        (&array.core, Some(array.kind()))
+    } else {
+        (&data_view(value)?.core, None)
+    };
+    if core.is_pending() || core.bounds(kind.map_or(0, ElemKind::shift)).is_none() {
+        return Some(None);
+    }
+    Some(Some(ViewParts {
+        buffer: core.buffer.get(),
+        kind,
+        byte_offset: core.byte_offset.get(),
+        length: (!core.is_tracking()).then(|| core.length.get()),
+    }))
+}
+
+/// A fresh owned copy of the `ArrayBuffer` (or `SharedArrayBuffer`) `value` with the same
+/// byte length, `maxByteLength`/resizability and immutability; `None` when it is detached.
+///
+/// # Errors
+/// `TypeError` for other values; allocation failures.
+pub(crate) fn clone_array_buffer(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
+    let Some(source) = array_buffer(&value) else {
+        return Err(super::type_error(rt, "not an ArrayBuffer"));
+    };
+    let Some((_, length)) = source.cell.get().live_span() else {
+        return Ok(None);
+    };
+    let max = source.has(BUFFER_RESIZABLE).then(|| source.max_byte_length.get());
+    let readonly = source.is_readonly();
+    let (copy, cell) = owned_buffer(rt, source.is_shared(), length, max)?;
+    let source = array_buffer(&value).expect("checked ArrayBuffer");
+    if let (Some((src, available)), Some((dst, _))) = (source.cell.get().live_span(), cell.live_span()) {
+        // SAFETY: both spans are live; the fresh allocation holds `length` bytes and is
+        // distinct from the source; nothing ran guest code since the lookup.
+        unsafe { ptr::copy_nonoverlapping(src, dst, length.min(available)) };
+    }
+    if readonly {
+        let buffer = array_buffer(&copy).expect("fresh buffer");
+        buffer.flags.set(buffer.flags.get() | BUFFER_READONLY);
+    }
+    Ok(Some(copy))
+}
+
+/// Why `value.transfer()` (no argument) would fail, without running guest code; `None` when
+/// it succeeds.
+pub(crate) fn transfer_refusal(_rt: &Rt, value: &Value) -> Option<&'static str> {
+    let Some(buffer) = array_buffer(value) else {
+        return Some("not an ArrayBuffer");
+    };
+    let cell = buffer.cell.get();
+    if buffer.is_shared() {
+        Some("a SharedArrayBuffer cannot be transferred")
+    } else if buffer.has(BUFFER_PENDING) {
+        Some("the ArrayBuffer is not constructed")
+    } else if buffer.is_readonly() {
+        Some("an immutable ArrayBuffer cannot be transferred")
+    } else if cell.is_detached() {
+        Some("the ArrayBuffer is detached")
+    } else if buffer.has(BUFFER_FOREIGN) {
+        Some("the ArrayBuffer's memory is owned by its host")
+    } else if cell.exports.active() > 0 {
+        Some("the ArrayBuffer is exported to Python")
+    } else {
+        None
+    }
+}
+
+/// `value.transfer()`: a new buffer taking the storage (no copy for owned storage), and
+/// `value` detached.
+///
+/// # Errors
+/// As `ArrayBuffer.prototype.transfer`.
+pub(crate) fn transfer_array_buffer(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    array_buffer::transfer_whole(rt, value)
 }
 
 /// The live bytes of any JS buffer object (an `ArrayBuffer`, typed array or `DataView`):

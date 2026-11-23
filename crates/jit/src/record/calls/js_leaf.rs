@@ -6,12 +6,15 @@ use core::ops::Range;
 use abi::Value;
 use compiler::CodeFlags;
 use objects::descr::{self, NativeEntry};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::Gc;
 use vm::js_runtime::{JsLeaf, js_leaf_primitive};
 
 use super::{Insn, RecResult, Recorder, as_float, guard_identity, helpers, runtime, value_ref};
 use crate::helpers::natives;
-use crate::ir::ops::FPM_SQRT;
-use crate::ir::{IrOp, IrRef, IrType};
+use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, XLOAD_READONLY, conv_mode};
+use crate::ir::{Field, IrOp, IrRef, IrType};
 use crate::record::{access, js};
 
 /// Try an exact native leaf with the interpreter's effective positional call window.
@@ -66,6 +69,8 @@ pub(super) fn record(
     let target = value_ref(rec, callee_slot)?;
     guard_identity(rec, target, callee)?;
     let result = if let Some(result) = inline_math(rec, leaf, args.clone())? {
+        result
+    } else if let Some(result) = inline_receiver(rec, leaf, recv_slot, receiver, args.clone())? {
         result
     } else {
         let this = if let Some(slot) = recv_slot {
@@ -178,6 +183,32 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
         }
         if args.clone().all(|slot| is_number(rec.value(slot))) {
             // Python's MIN/MAX IR is first-wins; JS propagates NaN and orders signed zeros.
+            // Without a NaN and with a nonzero result the two agree: inline that case.
+            let number = |value: Value| if value.is_int() { value.as_int() as f64 } else { value.as_f64() };
+            let mut recorded = inf;
+            let mut nan = false;
+            for slot in args.clone() {
+                let x = number(rec.value(slot));
+                nan |= x.is_nan();
+                recorded = leaf.extreme_step(recorded, x);
+            }
+            if !nan && recorded != 0.0 {
+                let op = if leaf == Min { IrOp::MIN } else { IrOp::MAX };
+                let mut best: Option<IrRef> = None;
+                for slot in args {
+                    let x = rec.get(slot)?;
+                    let x = as_float(rec, x)?;
+                    rec.guard(IrOp::EQ, x, x)?;
+                    best = Some(match best {
+                        Some(best) => rec.emit(op, IrType::FLT, best.0, x.0)?,
+                        None => x,
+                    });
+                }
+                let best = best.expect("nonempty extrema");
+                let zero = rec.kflt(0.0)?;
+                rec.guard(IrOp::NE, best, zero)?;
+                return Ok(Some(best));
+            }
             // Fuse the variadic numeric case without allocating an argument pack.
             let selector = rec.ki64(leaf as i64)?;
             let mut best = rec.kflt(inf)?;
@@ -206,8 +237,40 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
                 _ => unreachable!(),
             }
         }
-        Floor | Trunc if value.is_int() => rec.get(first)?,
-        Floor | Trunc | Fround if is_number(value) => {
+        Floor | Ceil | Trunc if value.is_int() => rec.get(first)?,
+        Floor | Ceil | Trunc
+            if value.is_float() && leaf.run_numeric(value.as_f64()).is_int() =>
+        {
+            // The interpreter's `number_value` makes an int of an integral result unless it
+            // is -0 or -2^46 (the immediate range itself bounds the guarded conversion).
+            let x = rec.get(first)?;
+            let function = match leaf {
+                Floor => FPM_FLOOR,
+                Ceil => FPM_CEIL,
+                _ => FPM_TRUNC,
+            };
+            let rounded = rec.emit(IrOp::FPMATH, IrType::FLT, x.0, function)?;
+            let int = rec.emit(
+                IrOp::CONV,
+                IrType::INT.guarded(),
+                rounded.0,
+                conv_mode(IrType::FLT, IrType::INT),
+            )?;
+            if leaf.run_numeric(value.as_f64()).as_int() == 0 {
+                // `1 / -0` is -Infinity.
+                let one = rec.kflt(1.0)?;
+                let reciprocal = rec.emit(IrOp::DIV, IrType::FLT, one.0, rounded.0)?;
+                let zero = rec.kflt(0.0)?;
+                rec.guard(IrOp::GT, reciprocal, zero)?;
+            } else {
+                let zero = rec.kint(0)?;
+                rec.guard(IrOp::NE, int, zero)?;
+            }
+            let lowest = rec.kint(-(1 << 46))?;
+            rec.guard(IrOp::NE, int, lowest)?;
+            int
+        }
+        Floor | Ceil | Trunc | Fround if is_number(value) => {
             let x = rec.get(first)?;
             let x = as_float(rec, x)?;
             let selector = rec.ki64(leaf as i64)?;
@@ -238,4 +301,84 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
         _ => return Ok(None),
     };
     Ok(Some(result))
+}
+
+/// Receiver leaves with a native lowering: a one-argument push onto an exact array, a pop
+/// from a nonempty dense one and `charCodeAt` of an in-range int index into a BMP-only str
+/// with inline units.
+fn inline_receiver(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    recv_slot: Option<usize>,
+    receiver: Value,
+    args: Range<usize>,
+) -> RecResult<Option<IrRef>> {
+    let Some(slot) = recv_slot else {
+        return Ok(None);
+    };
+    match leaf {
+        JsLeaf::ArrayPush if args.len() == 1 && Gc::<List>::exact(receiver).is_some() => {
+            let items = rec.get(slot)?;
+            access::guard_dense_list(rec, items)?;
+            let item = value_ref(rec, args.start)?;
+            access::append(rec, receiver, items, item)?;
+            let len = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
+            access::narrow(rec, len).map(Some)
+        }
+        JsLeaf::ArrayPop if Gc::<List>::exact(receiver).is_some_and(|items| list::len(items) > 0) => {
+            let items = rec.get(slot)?;
+            access::guard_dense_list(rec, items)?;
+            access::pop_last(rec, items).map(Some)
+        }
+        JsLeaf::StringCharCodeAt => char_code_at(rec, slot, receiver, args),
+        _ => Ok(None),
+    }
+}
+
+/// `text.charCodeAt(i)`: the UTF-16 unit, which for width 1 and 2 strs is the stored unit.
+/// Other widths, prefix strs, non-int and out-of-range (NaN) indices keep the helper.
+fn char_code_at(
+    rec: &mut Recorder,
+    slot: usize,
+    receiver: Value,
+    args: Range<usize>,
+) -> RecResult<Option<IrRef>> {
+    let Some(text) = Gc::<Str>::exact(receiver) else {
+        return Ok(None);
+    };
+    let Some(arg) = args.clone().next() else {
+        return Ok(None);
+    };
+    let width = string::unit_width(text);
+    let at = rec.value(arg);
+    if width > 2
+        || !text.has_inline_units()
+        || !at.is_int()
+        || !usize::try_from(at.as_int()).is_ok_and(|index| index < string::len(text))
+    {
+        return Ok(None);
+    }
+    let source = rec.get(slot)?;
+    let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
+    let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+    // Width bits 0 read as 1; the prefix flag would move the units out of line.
+    let (mask, expected) = if width == 1 { (6, 0) } else { (7, 2) };
+    let mask = rec.ki64(i64::from(mask | Str::PREFIX_FLAG))?;
+    let kind = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
+    let expected = rec.ki64(expected)?;
+    rec.guard(IrOp::EQ, kind, expected)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
+    let index = rec.get(arg)?;
+    let index = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::INT, IrType::I64))?;
+    rec.guard(IrOp::ABC, len, index)?;
+    let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
+    let (offset, ty, code) = if width == 1 {
+        (index, IrType::U8, 0)
+    } else {
+        let one = rec.ki64(1)?;
+        (rec.emit(IrOp::BSHL, IrType::I64, index.0, one.0)?, IrType::U16, 1)
+    };
+    let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
+    let unit = rec.emit(IrOp::XLOAD, ty, at.0, code | XLOAD_READONLY)?;
+    rec.emit(IrOp::CONV, IrType::INT, unit.0, conv_mode(ty, IrType::INT)).map(Some)
 }

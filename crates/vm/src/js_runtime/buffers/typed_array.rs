@@ -59,7 +59,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
                 doc: None,
                 layout: native::layout(0),
                 flags: TypeFlags::BASE_TYPE,
-                methods: &[],
+                methods: if kind == ElemKind::U8 { super::codecs::UINT8_METHODS } else { &[] },
             },
             &[base],
         )?;
@@ -181,10 +181,11 @@ fn live(rt: &mut Rt, array: &JsTypedArray, method: &str) -> PyResult<(*mut u8, u
     })
 }
 
-/// Refuses writes into a readonly buffer (a readonly Python export).
+/// Refuses writes into an immutable buffer (`transferToImmutable`, or a readonly Python
+/// export). Mutating methods call it before reading any argument.
 fn writable(rt: &mut Rt, array: &JsTypedArray, method: &str) -> PyResult<()> {
     if array.core.is_readonly() {
-        return Err(type_error(rt, format_args!("Cannot perform %TypedArray%.prototype.{method} on a read-only buffer")));
+        return Err(type_error(rt, format_args!("Cannot perform %TypedArray%.prototype.{method} on an immutable ArrayBuffer")));
     }
     Ok(())
 }
@@ -537,10 +538,14 @@ fn species_create(rt: &mut Rt, this: Value, kind: ElemKind, species: Species) ->
 }
 
 /// Checks a constructed result: a live typed array of the right content type and length.
+/// A result of a length construction is written by the caller, so it must be mutable.
 fn validate_created(rt: &mut Rt, created: Value, kind: ElemKind, minimum: Option<usize>) -> PyResult<Value> {
     let Some(array) = typed_array(&created) else {
         return Err(type_error(rt, "the constructor did not return a TypedArray"));
     };
+    if minimum.is_some() && array.core.is_readonly() {
+        return Err(type_error(rt, "the constructor returned a TypedArray over an immutable ArrayBuffer"));
+    }
     let Some((_, count)) = array.span() else {
         return Err(type_error(rt, "Cannot perform Construct on a detached ArrayBuffer"));
     };
@@ -612,13 +617,13 @@ fn copy_within(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let array = this_array(rt, &this)?;
     let kind = array.kind();
     let (_, length) = live(rt, array, "copyWithin")?;
+    writable(rt, array, "copyWithin")?;
     let target = relative_index(rt, arg(args, 0), length, 0)?;
     let start = relative_index(rt, arg(args, 1), length, 0)?;
     let end = relative_index(rt, arg(args, 2), length, length)?;
     let count = end.saturating_sub(start).min(length - target);
     if count > 0 {
         let (data, current) = live(rt, array, "copyWithin")?;
-        writable(rt, array, "copyWithin")?;
         let count = count.min(current.saturating_sub(start)).min(current.saturating_sub(target));
         if count > 0 {
             let shift = kind.shift();
@@ -718,11 +723,11 @@ fn fill(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let array = this_array(rt, &this)?;
     let kind = array.kind();
     let (_, length) = live(rt, array, "fill")?;
+    writable(rt, array, "fill")?;
     let bits = element::encode(rt, kind, arg(args, 0))?;
     let start = relative_index(rt, arg(args, 1), length, 0)?;
     let end = relative_index(rt, arg(args, 2), length, length)?;
     let (data, current) = live(rt, array, "fill")?;
-    writable(rt, array, "fill")?;
     fill_bits(data, kind, start, end.min(current), bits);
     Ok(this)
 }
@@ -995,8 +1000,8 @@ fn reverse_in_place(data: *mut u8, kind: ElemKind, length: usize) {
 fn reverse(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
     let array = this_array(rt, &this)?;
     let kind = array.kind();
-    let (data, length) = live(rt, array, "reverse")?;
     writable(rt, array, "reverse")?;
+    let (data, length) = live(rt, array, "reverse")?;
     reverse_in_place(data, kind, length);
     Ok(this)
 }
@@ -1004,6 +1009,7 @@ fn reverse(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
 /// `set(source, offset)`.
 fn set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let array = this_array(rt, &this)?;
+    writable(rt, array, "set")?;
     let kind = array.kind();
     let source = arg(args, 0);
     let offset = to_integer_or_infinity(rt, arg(args, 1))?;
@@ -1024,13 +1030,11 @@ fn set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         if source_kind.is_bigint() != kind.is_bigint() {
             return Err(type_error(rt, "Cannot mix BigInt and other types, use explicit conversions"));
         }
-        writable(rt, array, "set")?;
         let dst = dst.wrapping_add((offset as usize) << kind.shift());
         copy_converted(source_kind, src, kind, dst, source_length);
         return Ok(Value::UNDEFINED);
     }
     let (_, target_length) = live(rt, array, "set")?;
-    writable(rt, array, "set")?;
     if is_python_bytes(rt, source) {
         let count = objects::bytes::len(source).unwrap_or(0);
         if offset + count as f64 > target_length as f64 {
@@ -1191,9 +1195,9 @@ fn write_back(array: &JsTypedArray, bits: &[u64]) {
 fn sort(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let comparator = comparator_arg(rt, args)?;
     let array = this_array(rt, &this)?;
+    writable(rt, array, "sort")?;
     let kind = array.kind();
     let (_, length) = live(rt, array, "sort")?;
-    writable(rt, array, "sort")?;
     let mut bits = snapshot(array, length);
     sort_bits(rt, kind, &mut bits, comparator)?;
     write_back(array, &bits);

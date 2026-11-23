@@ -24,13 +24,13 @@ super::js_helpers!(members;
     JS_PROTO_LINK => ("js_proto_link", proto_link, &[TH, VL], IrType::VAL, Effects::LOAD),
     /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
     JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
-    /// Current length of an exact TypedArray; its buffer may detach or resize.
+    /// Current length of a TypedArray; its buffer may detach or resize.
     JS_TYPED_LEN => ("js_typed_len", typed_len, &[VL], IrType::I64, Effects::LOAD),
-    /// Whether an exact TypedArray's backing buffer permits native writes.
-    JS_TYPED_WRITABLE => ("js_typed_writable", typed_writable, &[VL], IrType::I64, Effects::PURE),
-    /// Numeric indexed read of an exact TypedArray; `undefined` for invalid or out-of-range indices.
+    /// Numeric indexed read of a TypedArray of any class; `undefined` for invalid or
+    /// out-of-range indices.
     JS_TYPED_GET => ("js_typed_get", typed_get, &[VL, VL], IrType::VAL, Effects::LOAD),
-    /// Numeric indexed write of an exact TypedArray with a non-coercive primitive operand.
+    /// Numeric indexed write of a writable TypedArray of any class with a non-coercive
+    /// primitive operand.
     JS_TYPED_SET => ("js_typed_set", typed_set, &[VL, VL, VL], IrType::NIL, Effects::STORE),
 );
 
@@ -83,16 +83,11 @@ unsafe extern "C" fn function_instanceof(th: *mut Thread, value: Value, ctor: Va
 }
 
 extern "C" fn typed_len(array: Value) -> i64 {
-    typed_array::storage_view(&array).expect("exact TypedArray guard").len() as i64
-}
-
-extern "C" fn typed_writable(array: Value) -> i64 {
-    let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
-    i64::from(!array.is_readonly())
+    typed_array::storage_view(&array).expect("TypedArray class guard").len() as i64
 }
 
 extern "C" fn typed_get(array: Value, key: Value) -> u64 {
-    let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
+    let array = typed_array::storage_view(&array).expect("TypedArray class guard");
     typed_array::numeric_index(key)
         .flatten()
         .map_or(Value::UNDEFINED, |index| array.load(index))
@@ -100,7 +95,7 @@ extern "C" fn typed_get(array: Value, key: Value) -> u64 {
 }
 
 extern "C" fn typed_set(array: Value, key: Value, value: Value) {
-    let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
+    let array = typed_array::storage_view(&array).expect("TypedArray class guard");
     if let Some(index) = typed_array::numeric_index(key).flatten() {
         let number = typed_array::number_no_callback(value).expect("primitive value guard");
         let stored = array.store_number(index, number);

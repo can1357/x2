@@ -256,6 +256,22 @@ fields! {
     70 TypeFlags "type.flags" 20 U32 false,
     /// First value in a compact dict's trailing array (`FREF` only, under a layout guard).
     71 DictInlineValues "dict.inline_values" 32 Val true,
+    /// A typed array's `BackingCell` (`ViewCore.cell`, the first word of the native payload,
+    /// which follows the 48-byte `Native` header). Fixed once the base constructor ran.
+    72 JsTaCell "jsta.cell" 48 Ptr true,
+    /// The view's byte offset into its buffer.
+    73 JsTaByteOffset "jsta.byte_offset" 56 U64 true,
+    /// The element count of a fixed-length view.
+    74 JsTaLength "jsta.length" 64 U64 true,
+    /// `byte_offset + length * width` of a fixed-length view.
+    75 JsTaByteEnd "jsta.byte_end" 72 U64 true,
+    /// `VIEW_LENGTH_TRACKING`, `VIEW_READONLY` and `VIEW_PENDING`.
+    76 JsTaFlags "jsta.flags" 81 U8 true,
+    /// The first visible byte of a `BackingCell` (a raw pointer operand): moved or dangling
+    /// only by a resize, transfer or detach, all of them calls.
+    77 BackingData "backing.data" 0 Ptr false,
+    /// The visible byte length of a `BackingCell` (0 once detached).
+    78 BackingByteLen "backing.byte_len" 8 U64 false,
 }
 
 const _: () = {
@@ -283,6 +299,19 @@ const _: () = {
         Field::GenExc.offset() as usize
             == vm::generator::GenCore::EXC_OFFSET + vm::state::ExcEntry::VALUE_OFFSET
     );
+    // A typed array's payload follows the `Native` header without padding; `ViewCore` is its
+    // first member and `vm` asserts that core's field offsets (cell 0, byte_offset 8,
+    // length 16, byte_end 24, flags 33) and the `BackingCell` offsets (data 0, byte_len 8).
+    {
+        use vm::js_runtime::buffers::JsTypedArray;
+        let payload = core::mem::size_of::<objects::native::Native>();
+        assert!(core::mem::align_of::<JsTypedArray>() <= 8 && payload % 8 == 0);
+        assert!(Field::JsTaCell.offset() as usize == payload);
+        assert!(Field::JsTaByteOffset.offset() as usize == payload + 8);
+        assert!(Field::JsTaLength.offset() as usize == payload + 16);
+        assert!(Field::JsTaByteEnd.offset() as usize == payload + 24);
+        assert!(Field::JsTaFlags.offset() as usize == payload + 33);
+    }
 };
 
 impl Field {

@@ -17,6 +17,7 @@ pub enum JsLeaf {
     Sin,
     Cos,
     Floor,
+    Ceil,
     Abs,
     Min,
     Max,
@@ -60,6 +61,7 @@ impl JsLeaf {
                 "sin" => Sin,
                 "cos" => Cos,
                 "floor" => Floor,
+                "ceil" => Ceil,
                 "abs" => Abs,
                 "min" => Min,
                 "max" => Max,
@@ -143,7 +145,7 @@ impl JsLeaf {
     pub fn accepts(self, rt: &Rt, receiver: Value, a0: Value, a1: Value) -> bool {
         use JsLeaf::*;
         match self {
-            Sqrt | Sin | Cos | Floor | Abs | Clz32 | Trunc | Fround => plain(a0),
+            Sqrt | Sin | Cos | Floor | Ceil | Abs | Clz32 | Trunc | Fround => plain(a0),
             Imul => plain(a0) && plain(a1),
             ArrayPush => receiver.is_list(),
             ArrayPop => dense_list(receiver).is_some(),
@@ -203,6 +205,7 @@ impl JsLeaf {
             Sin => globals::math_sin(rt, Value::NONE, &args),
             Cos => globals::math_cos(rt, Value::NONE, &args),
             Floor => globals::math_floor(rt, Value::NONE, &args),
+            Ceil => globals::math_ceil(rt, Value::NONE, &args),
             Abs => globals::math_abs(rt, Value::NONE, &args),
             Imul => globals::math_imul(rt, Value::NONE, &args),
             Clz32 => globals::math_clz32(rt, Value::NONE, &args),
@@ -224,11 +227,12 @@ impl JsLeaf {
     /// Executes a typed numeric leaf without a runtime borrow or allocation.
     ///
     /// The recorder uses this only for operations whose immediate int inputs can first go
-    /// through `f64` exactly (except floor/trunc of an int, which are kept in integer IR).
+    /// through `f64` exactly (except floor/ceil/trunc of an int, which are kept in integer IR).
     pub fn run_numeric(self, a0: f64) -> Value {
         use JsLeaf::*;
         match self {
             Floor => super::number_value(a0.floor()),
+            Ceil => super::number_value(a0.ceil()),
             Trunc => super::number_value(a0.trunc()),
             Fround => Value::from_f64(f64::from(a0 as f32)),
             _ => unreachable!("typed numeric JS leaf"),

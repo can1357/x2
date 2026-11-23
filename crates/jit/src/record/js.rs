@@ -17,8 +17,9 @@
 //!   its length, `undefined` and `null` false.
 //! - Plain dict properties guard their own keys and each link of the prototype chain.
 //!   Methods also guard the callee and stage `this` according to the VM. Lists use checked
-//!   native indices and have a growth path; strings index and count UTF-16 units. Exact typed
-//!   arrays use non-coercive indexed helpers; Python interop keeps the Python attribute probe.
+//!   native indices and have a growth path; strings index and count UTF-16 units. Typed arrays
+//!   of every class load and store elements natively ([`typed`]); Python interop keeps the
+//!   Python attribute probe.
 //!
 //! Everything else runs through `CALLG`.
 
@@ -47,6 +48,8 @@ use crate::ir::ops::conv_mode;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
 use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, arith};
 use crate::record::{generic, join};
+
+mod typed;
 
 /// An operand: a constant (`K` operand) or a register.
 #[derive(Clone, Copy)]
@@ -1109,6 +1112,12 @@ type Property = Option<(Value, IrRef)>;
 /// Returns `None` for paths that may run user code or need a longer prototype walk,
 /// `Some(None)` for a guarded miss, or a live value on a guarded hit. All checks before
 /// falling back are read-only.
+///
+/// Rooted prototypes past the receiver may carry data-only descriptors (a default
+/// `prototype`'s hidden `constructor`) for constant keys: their own and descriptor-table keys
+/// versions are guarded ([`access::guard_descriptor_table`]), the table proving no
+/// `[[Prototype]]` override and, before an inherited hit can be shadowed, default (writable)
+/// attributes of the key.
 fn chain_property(
     rec: &mut Recorder,
     mut object: Value,
@@ -1123,7 +1132,12 @@ fn chain_property(
             return Ok(Some(None));
         }
         let rt = access::runtime(rec);
-        let Some(map) = js_runtime::exact_property_dict(rt, object) else {
+        let storage = if slot.is_some() {
+            js_runtime::exact_property_dict(rt, object)
+        } else {
+            js_runtime::exact_js_dict(rt, object)
+        };
+        let Some(map) = storage else {
             return Ok(None);
         };
         let Some(found) = dict::lookup_fast(rt, map, name) else {
@@ -1131,6 +1145,23 @@ fn chain_property(
         };
         if slot.is_some() && object.is_obj() && map.ty().version.get() == 0 {
             return Ok(None);
+        }
+        if dict::metadata(map).is_some() {
+            if key.constant.is_none() {
+                return Ok(None);
+            }
+            let shadowed = (!read && found.is_some()).then_some(name);
+            let Some(table) = js_runtime::plain_descriptor_table(rt, map, shadowed) else {
+                return Ok(None);
+            };
+            let receiver = rec.kobj(object)?;
+            if !access::guard_descriptor_table(rec, receiver, map, table)? {
+                return Ok(None);
+            }
+            if read && let Some(observed) = found {
+                let value = access::dict_versioned_get(rec, receiver, map, name)?;
+                return Ok(value.map(|value| Some((observed, value))));
+            }
         }
         if read && let Some(observed) = found {
             let value = if let Some(slot) = slot {
@@ -1179,11 +1210,12 @@ fn named_property(
     text: Gc<Str>,
 ) -> RecResult<Option<IrRef>> {
     let object = rec.value(slot);
-    if typed_array::exact(access::runtime(rec), &object).is_some() && is_length(text) {
+    if typed_array::exact(access::runtime(rec), &object).is_some()
+        && let Some(name) = string::narrow_units(&text)
+        && let Some(value) = typed::metadata(rec, slot, object, name)?
+    {
         guard_key_name(rec, key)?;
-        let array = typed_receiver(rec, slot, object)?;
-        let len = helpers::call(rec, members::JS_TYPED_LEN, &[array])?;
-        return i64_to_int(rec, len).map(Some);
+        return Ok(Some(value));
     }
     let property = if js_runtime::exact_property_dict(access::runtime(rec), object).is_some() {
         chain_property(rec, object, Some(slot), key, true)?
@@ -1632,10 +1664,8 @@ fn get_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if key.wide(rec) {
         return generic::callg(rec, insn);
     }
-    let result = if typed_array::exact(access::runtime(rec), &object).is_some() && number(seen) {
-        let receiver = typed_receiver(rec, insn.b, object)?;
-        let key = key.load(rec)?;
-        Some(helpers::call(rec, members::JS_TYPED_GET, &[receiver, key])?)
+    let result = if number(seen) && typed::number_array(&object).is_some() {
+        Some(typed::get_elem(rec, insn.b, object, key)?)
     } else if let Some(text) = Gc::<Str>::exact(seen) {
         named_property(rec, insn.b, key, text)?
     } else {
@@ -1690,24 +1720,7 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if exact_str(seen) && dict_set(rec, insn, key)? {
         return Ok(());
     }
-    let value = Operand::reg(insn.a);
-    if number(seen)
-        && !value.wide(rec)
-        && typed_array::exact(access::runtime(rec), &object).is_some_and(|array| !array.is_readonly())
-        && typed_array::number_no_callback(value.value(rec)).is_some()
-    {
-        let receiver = typed_receiver(rec, insn.b, object)?;
-        let key = key.load(rec)?;
-        let seen = value.value(rec);
-        let value = if seen.is_undefined() {
-            guard_type(rec, value, JsType::Undefined)?.ok_or(Abort("undefined store value"))?
-        } else {
-            value.load(rec)?
-        };
-        let writable = helpers::call(rec, members::JS_TYPED_WRITABLE, &[receiver])?;
-        let one = rec.ki64(1)?;
-        rec.guard(IrOp::EQ, writable, one)?;
-        helpers::call(rec, members::JS_TYPED_SET, &[receiver, key, value])?;
+    if number(seen) && typed::set_elem(rec, insn.b, object, key, Operand::reg(insn.a))? {
         return Ok(());
     }
     generic::callg(rec, insn)

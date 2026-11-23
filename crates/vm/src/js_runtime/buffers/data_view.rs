@@ -229,18 +229,20 @@ fn view_get(rt: &mut Rt, this: Value, args: &[Value], kind: ElemKind, body: &str
     element::decode(rt, kind, bits)
 }
 
-/// `set<Kind>(byteOffset, value, littleEndian = false)`: converts the value before
-/// locating the bytes (the conversion may run guest code).
+/// `set<Kind>(byteOffset, value, littleEndian = false)`: refuses an immutable buffer before
+/// reading any argument, then converts the value before locating the bytes (the conversion
+/// may run guest code).
 fn view_set(rt: &mut Rt, this: Value, args: &[Value], kind: ElemKind, body: &str) -> PyResult<Value> {
     let view = this_view(rt, &this)?;
+    if view.core.is_readonly() {
+        let shown = method_name(body);
+        return Err(type_error(rt, format_args!("Cannot perform DataView.prototype.{shown} on an immutable ArrayBuffer")));
+    }
     let index = to_index(rt, arg(args, 0), "offset")?;
     let bits = element::encode(rt, kind, arg(args, 1))?;
     let little = js_truthy(arg(args, 2));
     let width = kind.width();
     let at = locate(rt, view, index, width, body)?;
-    if view.core.is_readonly() {
-        return Err(type_error(rt, "Cannot modify a read-only DataView"));
-    }
     let raw = if little { bits.to_le_bytes() } else { bits.to_be_bytes() };
     let start = if little { 0 } else { 8 - width };
     // SAFETY: `locate` checked `width` writable bytes at `at` inside the live span.

@@ -15,7 +15,8 @@
 //! plus a constant, or a summing sink's state on the native stack; neither overlaps a field,
 //! an inline value, an item of a known heap array or the other region; a dict's storage
 //! buffer, addressed from `dict.entries` or `dict.indices`, likewise, except that it holds
-//! the items of dict entries). Two raw addresses
+//! the items of dict entries; an `ArrayBuffer`'s bytes, addressed from `backing.data`, lie
+//! outside the collected heap and overlap only raw memory). Two raw addresses
 //! that are one base plus different constants are disjoint when their bytes do not overlap.
 //! Fields alias only with the same field id (objects never have two layouts), inline values
 //! only with the same index; then the objects decide ([`obj_alias`]): the same
@@ -33,7 +34,8 @@
 //! ([`Life`]): mutable memory dies at `CALLS` and `CALLG`; version fields (`type.version`,
 //! `dict.keys_version`, `dict.shape`, the function's fields) and `XLOAD_READONLY` memory die at the same
 //! calls, since helpers that store (a dict insertion, an attribute assignment) change versions
-//! without running Python; the immutable tuple fields and items and `rangeit.step` never die;
+//! without running Python; the immutable tuple fields and items, `rangeit.step` and a typed
+//! array's view fields (`jsta.*`, fixed once its base constructor ran) never die;
 //! the thread's fields die at every call and allocation (the trace publishes `th.pc`/`th.base`
 //! there); `th.poll`, `hdr.gc` and volatile `XLOAD`s are never forwarded. `CALLN`, `CALLL`,
 //! `CALLA` and allocations write no memory a trace can read.
@@ -248,7 +250,12 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::SliceStep
             | Field::GenFunc
             | Field::StrLength
-            | Field::StrData => Life::Immutable,
+            | Field::StrData
+            | Field::JsTaCell
+            | Field::JsTaByteOffset
+            | Field::JsTaLength
+            | Field::JsTaByteEnd
+            | Field::JsTaFlags => Life::Immutable,
             // `str.hash` is cached lazily by hashing helpers: a load before caching sees -1;
             // `str.state` gains its interned bit when the str is interned (the width bits
             // never change).
@@ -672,6 +679,13 @@ enum Region {
     /// inline value, no item of a known array but a dict's entries, no frame slot, no sink's
     /// state and no str bytes.
     DictBuffer,
+    /// The bytes of an `ArrayBuffer` (a typed array's elements): an address derived from
+    /// `FLOAD c backing.data` through `ADD`s at any offsets. The storage lies outside the
+    /// collected heap (an owned Rust allocation, a Python export's buffer, wasm pages), so no
+    /// field, inline value, item of a known array, frame slot, sink state, str byte, dict
+    /// buffer or set table. Views of one buffer may overlap each other, and raw memory of
+    /// unknown region may overlap them.
+    ByteBuffer,
     /// Anything else, including the heap.
     Unknown,
 }
@@ -710,9 +724,29 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
     {
         // A variable offset is a bucket or an entry word the probe found inside the table.
         Region::DictBuffer
+    } else if byte_buffer(buf, base) {
+        // Variable offsets are a view's byte offset and a checked element index.
+        Region::ByteBuffer
     } else {
         Region::Unknown
     }
+}
+
+/// Whether `base` is `FLOAD c backing.data`, or `ADD`s of it at any offsets.
+fn byte_buffer(buf: &IrBuf, mut base: IrRef) -> bool {
+    // A view's element address is at most `data + byte_offset + scaled index`.
+    for _ in 0..4 {
+        if base.is_const() {
+            return false;
+        }
+        let ins = buf.ins(base);
+        match ins.op() {
+            IrOp::FLOAD => return ins.op2 == Field::BackingData as u16,
+            IrOp::ADD if ins.t.base() == IrType::PTR => base = ins.ref1(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether raw address `ptr` lies in a dict's buffer ([`Region::DictBuffer`]) and `other` is an

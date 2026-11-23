@@ -11,7 +11,7 @@ use super::{ALLOC_RAISE, ArgKind, Effects, IrType, TH, VL, runtime};
 super::js_helpers!(natives;
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
-    /// Floor, truncation and fround on checked number arguments.
+    /// Floor, ceiling, truncation and fround on checked number arguments.
     JS_NUMERIC_LEAF => ("js_numeric_leaf", numeric, &[ArgKind::I64, ArgKind::F64], IrType::VAL, Effects::PURE),
     /// Count the leading zeroes of the low 32 bits.
     JS_CLZ32 => ("js_clz32", clz32, &[ArgKind::I64], IrType::I64, Effects::PURE),

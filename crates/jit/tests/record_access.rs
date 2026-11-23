@@ -1902,6 +1902,75 @@ fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
     }
 }
 
+/// Asserts that one of `traces` holds every one of `needles` and neither `CALLG` nor a call
+/// of any helper named in `helpers`.
+fn assert_native(name: &str, traces: &[String], needles: &[&str], helpers: &[&str]) {
+    let calls: Vec<String> = helpers
+        .iter()
+        .map(|helper| {
+            let id = jit::helpers::table()
+                .iter()
+                .position(|call| call.name == *helper)
+                .unwrap_or_else(|| panic!("no helper {helper}"));
+            format!("call:{id}")
+        })
+        .collect();
+    let found = traces.iter().any(|text| {
+        needles.iter().all(|needle| text.contains(needle))
+            && !text.contains("CALLG")
+            && !text
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .any(|word| calls.iter().any(|call| call == word))
+    });
+    assert!(
+        found,
+        "{name}: no trace holds {needles:?} without CALLG or {helpers:?}:\n{}",
+        traces.join("\n")
+    );
+}
+
+/// Typed array elements (8/16/32-bit integer kinds, `Float64Array`, a subclass, an aliasing
+/// view, out-of-range reads and writes, `length`/`byteLength`/`byteOffset`), and the
+/// `Math`/array/string leaves load and store natively; compiled, they agree with the
+/// interpreter, also across a detach inside the loop and NaN element bytes.
+#[test]
+fn js_typed_arrays_and_leaves_lower_natively() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/js_natives.js");
+    for backend in [false, true] {
+        let mut fixture = Fixture::start(backend);
+        let vm = fixture.interpreter.main_context_mut();
+        let module = vm::import::load_ts_module(vm, &path, "js_natives")
+            .unwrap_or_else(|_| panic!("load js_natives: {}", pending(vm)));
+        let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+        fixture.globals = vm::module::namespace(module).value(&vm.rt);
+        if backend {
+            assert_eq!(fixture.call("elements", 300), int(300));
+            assert_eq!(fixture.call("detaching", 100), int(50050));
+            assert_eq!(fixture.call("nans", 100), int(50050));
+            assert_eq!(fixture.call("leaves", 300), int(300));
+            fixture.interpreter.main_context_mut().rt.heap().verify().expect("valid heap");
+            continue;
+        }
+        let traces = fixture.traces("elements", 100, int(100));
+        assert_native(
+            "typed elements",
+            &traces,
+            &["jsta.length", "jsta.byte_end", "backing.byte_len", "backing.data", "XLOAD", "XSTORE", "ABC"],
+            &["js_typed_get", "js_typed_set", "js_typed_len"],
+        );
+        fixture.traces("detaching", 100, int(50050));
+        let traces = fixture.traces("nans", 100, int(50050));
+        assert!(traces.iter().all(|text| !text.contains("CALLG")), "nans:\n{}", traces.join("\n"));
+        let traces = fixture.traces("leaves", 100, int(100));
+        assert_native(
+            "JS leaves",
+            &traces,
+            &["FPMATH", "str.data", "list.len"],
+            &["js_leaf", "js_numeric_leaf", "js_array_push", "js_array_pop", "js_extreme_step"],
+        );
+    }
+}
+
 #[test]
 fn globals_attributes_items_and_cells_record_inline() {
     let mut fixture = Fixture::new();

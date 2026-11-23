@@ -1,0 +1,269 @@
+//! Typed arrays (`ECMAScript` integer-indexed exotic objects) of every class, subclasses such
+//! as Node's `Buffer` included: numeric keys never consult the class or its prototypes.
+//!
+//! Fixed-length views of the 8-, 16- and 32-bit integer kinds and `Float64Array` read and write
+//! their elements in native code: a class guard fixes the payload layout and the element kind,
+//! a flags guard excludes length-tracking, pending and (for writes) readonly views, and
+//! `byte_end <= backing.byte_len` proves the view lies inside its buffer (a detach sets the
+//! length to 0), before `ABC` checks the index against the element count. The backing cell's
+//! fields are reloaded after every call (a resize, transfer or detach is a call), the view's
+//! own fields never change. `Float32Array`, `Float16Array`, `Uint8ClampedArray` float stores,
+//! length-tracking views and non-number stored values keep the non-coercive helpers.
+
+use abi::Value;
+use vm::js_runtime::buffers::{self, ElemKind, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING};
+use vm::js_runtime::typed_array;
+
+use super::{JsType, Operand, conv, guard_type, i64_to_int, int32_input, typed_receiver};
+use crate::helpers::{self, ir_ok, members};
+use crate::ir::field::Field;
+use crate::ir::ops::{XLOAD_VALUE, conv_mode};
+use crate::ir::{IrOp, IrRef, IrType};
+use crate::record::{Abort, RecResult, Recorder};
+
+/// The Number-kind payload of a typed array of any class.
+pub(super) fn number_array(object: &Value) -> Option<&JsTypedArray> {
+    buffers::typed_array(object).filter(|array| !array.kind().is_bigint())
+}
+
+/// The raw element type of a kind with native access; `None` for the helper kinds.
+fn element_type(kind: ElemKind) -> Option<IrType> {
+    Some(match kind {
+        ElemKind::I8 | ElemKind::U8 | ElemKind::U8Clamped => IrType::U8,
+        ElemKind::I16 | ElemKind::U16 => IrType::U16,
+        ElemKind::I32 => IrType::I32,
+        ElemKind::U32 => IrType::U32,
+        ElemKind::F64 => IrType::FLT,
+        ElemKind::F16 | ElemKind::F32 | ElemKind::BigI64 | ElemKind::BigU64 => return None,
+    })
+}
+
+/// Whether a view with `flags` has a fixed length in an initialized object.
+const fn fixed_length(flags: u8) -> bool {
+    flags & (VIEW_LENGTH_TRACKING | VIEW_PENDING) == 0
+}
+
+/// Guards the view's flags to their recorded value.
+fn guard_flags(rec: &mut Recorder, receiver: IrRef, flags: u8) -> RecResult<()> {
+    let loaded = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::JsTaFlags as u16)?;
+    let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(flags)))?;
+    rec.guard(IrOp::EQ, loaded, expected)
+}
+
+/// The view's backing cell, after guarding that the whole view lies inside the buffer's
+/// visible bytes (false once the buffer is detached or shrank below the view).
+fn guard_live(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
+    let cell = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::JsTaCell as u16)?;
+    let available = rec.emit(IrOp::FLOAD, IrType::I64, cell.0, Field::BackingByteLen as u16)?;
+    let end = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteEnd as u16)?;
+    rec.guard(IrOp::ULE, end, available)?;
+    Ok(cell)
+}
+
+/// The fixed element count.
+fn length(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
+    rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaLength as u16)
+}
+
+/// The key as an `i64` index (unchecked) with its recorded value: an int, or a float holding
+/// an immediate-range integer (`-0` is index 0); `None` for every other key.
+fn index(rec: &mut Recorder, key: Operand) -> RecResult<Option<(IrRef, i64)>> {
+    let seen = key.value(rec);
+    let recorded = if seen.is_int() {
+        seen.as_int()
+    } else if seen.is_float() && seen.as_f64().trunc() == seen.as_f64()
+        && let Some(int) = Value::int(seen.as_f64() as i64)
+    {
+        int.as_int()
+    } else {
+        return Ok(None);
+    };
+    let mut r = key.load(rec)?;
+    if rec.ty(r) == IrType::FLT {
+        r = rec.emit(IrOp::CONV, IrType::INT.guarded(), r.0, conv_mode(IrType::FLT, IrType::INT))?;
+    }
+    Ok(Some((conv(rec, r, IrType::INT, IrType::I64)?, recorded)))
+}
+
+/// The address of element `index` (checked) of the live view `receiver` of `kind`.
+fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) -> RecResult<IrRef> {
+    let cell = guard_live(rec, receiver)?;
+    let count = length(rec, receiver)?;
+    rec.guard(IrOp::ABC, count, index)?;
+    let data = rec.emit(IrOp::FLOAD, IrType::PTR, cell.0, Field::BackingData as u16)?;
+    let offset = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteOffset as u16)?;
+    let first = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
+    let bytes = match kind.shift() {
+        0 => index,
+        shift => {
+            let shift = rec.ki64(i64::from(shift))?;
+            rec.emit(IrOp::BSHL, IrType::I64, index.0, shift.0)?
+        }
+    };
+    rec.emit(IrOp::ADD, IrType::PTR, first.0, bytes.0)
+}
+
+/// Reads the element at `at` as the interpreter's Number: an immediate int for the integer
+/// kinds, a float for `Float64Array`. A NaN exits (`Value::from_f64` canonicalizes the
+/// payload; raw bits must never become a tagged value).
+fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<IrRef> {
+    if ty == IrType::FLT {
+        let value = rec.emit(IrOp::XLOAD, IrType::FLT.guarded(), at.0, XLOAD_VALUE | 3)?;
+        rec.guard(IrOp::EQ, value, value)?;
+        return Ok(value);
+    }
+    let raw = rec.emit(IrOp::XLOAD, ty, at.0, ty.width().trailing_zeros() as u16)?;
+    let bias = match kind {
+        ElemKind::I8 => 0x80,
+        ElemKind::I16 => 0x8000,
+        _ => return conv(rec, raw, ty, IrType::INT),
+    };
+    // Sign-extend: `(x ^ bias) - bias`, then the unguarded narrowing through `i32`.
+    let wide = conv(rec, raw, ty, IrType::I64)?;
+    let bias = rec.ki64(bias)?;
+    let flipped = rec.emit(IrOp::BXOR, IrType::I64, wide.0, bias.0)?;
+    let signed = rec.emit(IrOp::SUB, IrType::I64, flipped.0, bias.0)?;
+    let low = conv(rec, signed, IrType::I64, IrType::I32)?;
+    conv(rec, low, IrType::I32, IrType::INT)
+}
+
+/// Writes the Number `value` (`int` or `flt`) at `at` with the element conversion: `ToInt32`
+/// wrapped to the width, clamping of an int for `Uint8ClampedArray`, binary64 for floats.
+fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef) -> RecResult<()> {
+    let bits = if ty == IrType::FLT {
+        if rec.ty(value) == IrType::INT {
+            conv(rec, value, IrType::INT, IrType::FLT)?
+        } else {
+            value
+        }
+    } else {
+        let wide = if kind == ElemKind::U8Clamped {
+            debug_assert_eq!(rec.ty(value), IrType::INT);
+            let low = rec.kint(0)?;
+            let high = rec.kint(255)?;
+            let clamped = rec.emit(IrOp::MAX, IrType::INT, value.0, low.0)?;
+            let clamped = rec.emit(IrOp::MIN, IrType::INT, clamped.0, high.0)?;
+            conv(rec, clamped, IrType::INT, IrType::I64)?
+        } else {
+            int32_input(rec, value)?
+        };
+        conv(rec, wide, IrType::I64, ty)?
+    };
+    rec.emit(IrOp::XSTORE, IrType::NIL, at.0, bits.0)?;
+    Ok(())
+}
+
+/// `R[A] = R[B][key]` for a typed array `object` and a Number key.
+pub(super) fn get_elem(rec: &mut Recorder, slot: usize, object: Value, key: Operand) -> RecResult<IrRef> {
+    let array = number_array(&object).ok_or(Abort("typed array receiver"))?;
+    let (kind, flags, count) = (array.kind(), array.flags(), array.length());
+    let receiver = typed_receiver(rec, slot, object)?;
+    if fixed_length(flags)
+        && let Some(ty) = element_type(kind)
+        && let Some((index, recorded)) = index(rec, key)?
+    {
+        guard_flags(rec, receiver, flags)?;
+        if let Ok(at) = usize::try_from(recorded)
+            && at < count
+        {
+            // A NaN element exits the native load, so record its helper read instead.
+            if ty != IrType::FLT || !array.number_at(at).as_f64().is_nan() {
+                let at = element(rec, receiver, kind, index)?;
+                return load(rec, kind, ty, at);
+            }
+        } else if count > 0 {
+            // The view is in bounds, so its fixed count is the live one: any index at or past
+            // it (negative ones included, unsigned) reads `undefined` whatever the buffer does.
+            let count = length(rec, receiver)?;
+            rec.guard(IrOp::UGE, index, count)?;
+            return rec.kval(Value::UNDEFINED);
+        }
+    }
+    let key = key.load(rec)?;
+    helpers::call(rec, members::JS_TYPED_GET, &[receiver, key])
+}
+
+/// `R[B][key] = value` for a typed array `object`, a Number key and a callback-free primitive;
+/// false (nothing recorded) for other stores.
+pub(super) fn set_elem(
+    rec: &mut Recorder,
+    slot: usize,
+    object: Value,
+    key: Operand,
+    value: Operand,
+) -> RecResult<bool> {
+    let Some(array) = number_array(&object) else {
+        return Ok(false);
+    };
+    let seen = value.value(rec);
+    if value.wide(rec) || array.is_readonly() || typed_array::number_no_callback(seen).is_none() {
+        return Ok(false);
+    }
+    let (kind, flags, count) = (array.kind(), array.flags(), array.length());
+    let receiver = typed_receiver(rec, slot, object)?;
+    let native = seen.is_int() || (seen.is_float() && kind != ElemKind::U8Clamped);
+    if flags == 0
+        && native
+        && let Some(ty) = element_type(kind)
+        && let Some((index, recorded)) = index(rec, key)?
+    {
+        guard_flags(rec, receiver, flags)?;
+        let item = value.load(rec)?;
+        if usize::try_from(recorded).is_ok_and(|at| at < count) {
+            let at = element(rec, receiver, kind, index)?;
+            store(rec, kind, ty, at, item)?;
+            return Ok(true);
+        }
+        if count > 0 {
+            // A store past the fixed count of an in-bounds view converts a primitive (no
+            // effect) and writes nothing.
+            let count = length(rec, receiver)?;
+            rec.guard(IrOp::UGE, index, count)?;
+            return Ok(true);
+        }
+    }
+    // A readonly view's stores raise: the flags guard keeps that view off this path.
+    guard_flags(rec, receiver, flags)?;
+    let key = key.load(rec)?;
+    let item = if seen.is_undefined() {
+        guard_type(rec, value, JsType::Undefined)?.ok_or(Abort("undefined store value"))?
+    } else {
+        value.load(rec)?
+    };
+    helpers::call(rec, members::JS_TYPED_SET, &[receiver, key, item])?;
+    Ok(true)
+}
+
+/// The exact builtin instance's `length`, `byteLength` or `byteOffset` (no subclass, whose
+/// prototype may redefine them); `None` for other names.
+pub(super) fn metadata(rec: &mut Recorder, slot: usize, object: Value, name: &[u8]) -> RecResult<Option<IrRef>> {
+    let Some(array) = number_array(&object) else {
+        return Ok(None);
+    };
+    let (kind, flags, count) = (array.kind(), array.flags(), array.length());
+    if name != b"length" && name != b"byteLength" && name != b"byteOffset" {
+        return Ok(None);
+    }
+    let receiver = typed_receiver(rec, slot, object)?;
+    // A nonempty fixed-length view was in bounds at recording; others take the helper (an
+    // empty or detached one is rare in a loop).
+    if !fixed_length(flags) || count == 0 {
+        if name != b"length" {
+            return Ok(None);
+        }
+        let len = helpers::call(rec, members::JS_TYPED_LEN, &[receiver])?;
+        return i64_to_int(rec, len).map(Some);
+    }
+    guard_flags(rec, receiver, flags)?;
+    guard_live(rec, receiver)?;
+    let result = match name {
+        b"length" => length(rec, receiver)?,
+        b"byteOffset" => rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteOffset as u16)?,
+        _ => {
+            let count = length(rec, receiver)?;
+            let shift = rec.ki64(i64::from(kind.shift()))?;
+            rec.emit(IrOp::BSHL, IrType::I64, count.0, shift.0)?
+        }
+    };
+    i64_to_int(rec, result).map(Some)
+}

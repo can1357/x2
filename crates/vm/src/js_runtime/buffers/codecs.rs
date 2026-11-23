@@ -40,9 +40,14 @@ use objects::string::{self, Str};
 use objects::{ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, buffer, list, native};
 
 use super::element::{ElemKind, to_index, to_integer_or_infinity};
-use super::{BackingCell, JsTypedArray, ViewCore, ViewPlan, array_buffer_from_vec, js_bytes, kind_class};
-use crate::js_runtime::ops_helpers::js_truthy;
-use crate::js_runtime::{add_natives, arg, from_utf16, int_value, type_error};
+use super::{
+    BackingCell, JsTypedArray, ViewCore, ViewPlan, array_buffer_from_vec, js_bytes, kind_class,
+    typed_array,
+};
+use crate::js_runtime::ops_helpers::{get_prop, is_primitive, js_truthy};
+use crate::js_runtime::{
+    add_natives, arg, from_utf16, int_value, name, put, rust_text, syntax_error, type_error,
+};
 
 /// A native codec function (receiver `None`).
 const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
@@ -411,6 +416,11 @@ const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 
 /// Base64 of `bytes`: padded standard, or unpadded URL-safe.
 pub(in crate::js_runtime) fn base64_encode(bytes: &[u8], url: bool) -> String {
+    encode_base64_alphabet(bytes, url, !url)
+}
+
+/// Base64 of `bytes` in the standard or URL-safe alphabet, with or without `=` padding.
+fn encode_base64_alphabet(bytes: &[u8], url: bool, pad: bool) -> String {
     let alphabet = if url { BASE64_URL } else { BASE64 };
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -421,7 +431,7 @@ pub(in crate::js_runtime) fn base64_encode(bytes: &[u8], url: bool) -> String {
         for position in 0..4 {
             if position < digits {
                 out.push(char::from(alphabet[((group >> (18 - 6 * position)) & 63) as usize]));
-            } else if !url {
+            } else if pad {
                 out.push('=');
             }
         }
@@ -657,4 +667,324 @@ fn copy_bytes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         drop(cell);
         Ok(int_value(count as i64))
     })
+}
+
+// ---------------------------------------------------------------------------------------
+// `Uint8Array` base64 and hex (`toBase64`, `toHex`, `setFromBase64`, `setFromHex`,
+// `Uint8Array.fromBase64`, `Uint8Array.fromHex`).
+// ---------------------------------------------------------------------------------------
+
+/// A static method of `Uint8Array` (receiver ignored).
+const fn static_fn(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::static_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+/// The own methods of `Uint8Array` and `Uint8Array.prototype`.
+pub(super) static UINT8_METHODS: &[MethodDef] = &[
+    function("toBase64", to_base64),
+    function("toHex", to_hex),
+    function("setFromBase64", set_from_base64),
+    function("setFromHex", set_from_hex),
+    static_fn("fromBase64", from_base64),
+    static_fn("fromHex", from_hex),
+];
+
+/// `ValidateUint8Array`: a `Uint8Array` (or subclass) receiver.
+fn this_uint8<'a>(rt: &mut Rt, this: &'a Value, method: &str) -> PyResult<&'a JsTypedArray> {
+    match typed_array(this) {
+        Some(array) if array.kind() == ElemKind::U8 => Ok(array),
+        _ => Err(type_error(rt, format_args!("Uint8Array.prototype.{method} called on incompatible receiver"))),
+    }
+}
+
+/// `GetOptionsObject`: `undefined`, or an object.
+fn options_object(rt: &mut Rt, options: Value) -> PyResult<Value> {
+    if !options.is_undefined() && is_primitive(options) {
+        return Err(type_error(rt, "The options argument must be an object"));
+    }
+    Ok(options)
+}
+
+/// A string option of `options` (`None` when absent).
+fn text_option(rt: &mut Rt, options: Value, key: &'static str) -> PyResult<Option<String>> {
+    if options.is_undefined() {
+        return Ok(None);
+    }
+    let key_value = name(rt, key)?;
+    let raw = get_prop(rt, options, key_value)?;
+    if raw.is_undefined() {
+        return Ok(None);
+    }
+    match Gc::<Str>::downcast(raw) {
+        Some(text) => Ok(Some(rust_text(text))),
+        None => Err(type_error(rt, format_args!("The {key} option must be a string"))),
+    }
+}
+
+/// The `alphabet` option: `true` for `"base64url"`.
+fn url_alphabet(rt: &mut Rt, options: Value) -> PyResult<bool> {
+    match text_option(rt, options, "alphabet")?.as_deref() {
+        None | Some("base64") => Ok(false),
+        Some("base64url") => Ok(true),
+        Some(_) => Err(type_error(rt, "The alphabet option must be \"base64\" or \"base64url\"")),
+    }
+}
+
+/// The `lastChunkHandling` option of base64 decoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastChunk {
+    Loose,
+    Strict,
+    StopBeforePartial,
+}
+
+fn last_chunk_option(rt: &mut Rt, options: Value) -> PyResult<LastChunk> {
+    match text_option(rt, options, "lastChunkHandling")?.as_deref() {
+        None | Some("loose") => Ok(LastChunk::Loose),
+        Some("strict") => Ok(LastChunk::Strict),
+        Some("stop-before-partial") => Ok(LastChunk::StopBeforePartial),
+        Some(_) => Err(type_error(rt, "The lastChunkHandling option must be \"loose\", \"strict\" or \"stop-before-partial\"")),
+    }
+}
+
+/// What a decode produced: the input consumed, the bytes, and whether it stopped on an
+/// error (the bytes before it stay valid).
+struct Decoded {
+    read: usize,
+    bytes: Vec<u8>,
+    error: bool,
+}
+
+const fn is_ascii_whitespace(point: u32) -> bool {
+    matches!(point, 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+/// `DecodeFinalBase64Chunk` of 2 or 3 sextets; `false` when `strict` and padding bits are set.
+fn decode_final_chunk(chunk: &[u32], strict: bool, out: &mut Vec<u8>) -> bool {
+    let group = chunk.iter().enumerate().fold(0_u32, |group, (index, &value)| group | (value << (18 - 6 * index)));
+    let bytes = group.to_be_bytes();
+    let kept = chunk.len() - 1;
+    if strict && bytes[1 + kept] != 0 {
+        return false;
+    }
+    out.extend_from_slice(&bytes[1..=kept]);
+    true
+}
+
+/// `FromBase64`: decodes at most `max` bytes of `input` (code points).
+fn base64_decode(input: &[u32], url: bool, last: LastChunk, max: usize) -> Decoded {
+    let mut out = Decoded { read: 0, bytes: Vec::with_capacity((input.len() / 4 * 3).min(max)), error: false };
+    if max == 0 {
+        return out;
+    }
+    let length = input.len();
+    let skip = |mut index: usize| {
+        while index < length && is_ascii_whitespace(input[index]) {
+            index += 1;
+        }
+        index
+    };
+    let (mut chunk, mut chunk_length, mut index) = ([0_u32; 4], 0, 0);
+    loop {
+        index = skip(index);
+        if index == length {
+            if chunk_length > 0 {
+                match last {
+                    LastChunk::StopBeforePartial => return out,
+                    LastChunk::Loose if chunk_length > 1 => {
+                        decode_final_chunk(&chunk[..chunk_length], false, &mut out.bytes);
+                    }
+                    _ => {
+                        out.error = true;
+                        return out;
+                    }
+                }
+            }
+            out.read = length;
+            return out;
+        }
+        let mut point = input[index];
+        index += 1;
+        if point == u32::from(b'=') {
+            if chunk_length < 2 {
+                out.error = true;
+                return out;
+            }
+            index = skip(index);
+            if chunk_length == 2 {
+                if index == length {
+                    out.error = last != LastChunk::StopBeforePartial;
+                    return out;
+                }
+                if input[index] == u32::from(b'=') {
+                    index = skip(index + 1);
+                }
+            }
+            if index < length || !decode_final_chunk(&chunk[..chunk_length], last == LastChunk::Strict, &mut out.bytes) {
+                out.error = true;
+                return out;
+            }
+            out.read = length;
+            return out;
+        }
+        if url {
+            point = match char::from_u32(point) {
+                Some('+' | '/') => u32::MAX,
+                Some('-') => u32::from(b'+'),
+                Some('_') => u32::from(b'/'),
+                _ => point,
+            };
+        }
+        let Some(value) = sextet(point, false) else {
+            out.error = true;
+            return out;
+        };
+        let remaining = max - out.bytes.len();
+        if (remaining == 1 && chunk_length == 2) || (remaining == 2 && chunk_length == 3) {
+            return out;
+        }
+        chunk[chunk_length] = value;
+        chunk_length += 1;
+        if chunk_length == 4 {
+            let group = (chunk[0] << 18) | (chunk[1] << 12) | (chunk[2] << 6) | chunk[3];
+            out.bytes.extend_from_slice(&group.to_be_bytes()[1..]);
+            chunk_length = 0;
+            out.read = index;
+            if out.bytes.len() == max {
+                return out;
+            }
+        }
+    }
+}
+
+/// `FromHex`: decodes at most `max` bytes of `input` (code points).
+fn hex_decode(input: &[u32], max: usize) -> Decoded {
+    let mut out = Decoded { read: 0, bytes: Vec::with_capacity((input.len() / 2).min(max)), error: false };
+    if input.len() % 2 != 0 {
+        out.error = true;
+        return out;
+    }
+    let digit = |point: u32| char::from_u32(point).and_then(|c| c.to_digit(16));
+    while out.read < input.len() && out.bytes.len() < max {
+        let (Some(high), Some(low)) = (digit(input[out.read]), digit(input[out.read + 1])) else {
+            out.error = true;
+            return out;
+        };
+        out.bytes.push(((high << 4) | low) as u8);
+        out.read += 2;
+    }
+    out
+}
+
+/// `{ read, written }`.
+fn read_written(rt: &mut Rt, read: usize, written: usize) -> PyResult<Value> {
+    let result = dict::new(rt)?;
+    let target = Gc::<Dict>::exact(result).expect("fresh dict");
+    put(rt, target, "read", int_value(read as i64))?;
+    put(rt, target, "written", int_value(written as i64))?;
+    Ok(result)
+}
+
+/// Writes decoded bytes into the receiver's live span (refusing a detached one), then raises
+/// the `SyntaxError` of a failed decode or returns `{ read, written }`.
+fn write_decoded(rt: &mut Rt, array: &JsTypedArray, decoded: &Decoded, what: &str) -> PyResult<Value> {
+    let Some((data, length)) = array.span() else {
+        return Err(type_error(rt, "Cannot write into a detached ArrayBuffer"));
+    };
+    let written = decoded.bytes.len().min(length);
+    // SAFETY: `written` bytes fit the live, writable span; `bytes` is a distinct Rust buffer.
+    unsafe { ptr::copy_nonoverlapping(decoded.bytes.as_ptr(), data, written) };
+    if decoded.error {
+        return Err(syntax_error(rt, format_args!("The input is not valid {what}")));
+    }
+    read_written(rt, decoded.read, written)
+}
+
+/// The string argument at `index` as code points.
+fn code_point_arg(rt: &mut Rt, args: &[Value], index: usize) -> PyResult<Vec<u32>> {
+    let text = text_arg(rt, args, index)?;
+    Ok(string::code_points(text).collect())
+}
+
+fn to_base64(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    this_uint8(rt, &this, "toBase64")?;
+    let options = options_object(rt, arg(args, 0))?;
+    let url = url_alphabet(rt, options)?;
+    let omit_padding = if options.is_undefined() {
+        false
+    } else {
+        let key = name(rt, "omitPadding")?;
+        js_truthy(get_prop(rt, options, key)?)
+    };
+    let array = this_uint8(rt, &this, "toBase64")?;
+    let Some((data, length)) = array.span() else {
+        return Err(type_error(rt, "Cannot perform Uint8Array.prototype.toBase64 on a detached ArrayBuffer"));
+    };
+    // SAFETY: the live span; no guest code runs while the slice exists.
+    let text = encode_base64_alphabet(unsafe { slice::from_raw_parts(data, length) }, url, !omit_padding);
+    string::from_latin1(rt, text.as_bytes())
+}
+
+fn to_hex(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    let array = this_uint8(rt, &this, "toHex")?;
+    let Some((data, length)) = array.span() else {
+        return Err(type_error(rt, "Cannot perform Uint8Array.prototype.toHex on a detached ArrayBuffer"));
+    };
+    let mut text = String::with_capacity(length * 2);
+    // SAFETY: the live span; no guest code runs while the slice exists.
+    for byte in unsafe { slice::from_raw_parts(data, length) } {
+        let _ = write!(text, "{byte:02x}");
+    }
+    string::from_latin1(rt, text.as_bytes())
+}
+
+fn set_from_base64(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_uint8(rt, &this, "setFromBase64")?;
+    if array.is_readonly() {
+        return Err(type_error(rt, "Cannot perform Uint8Array.prototype.setFromBase64 on an immutable ArrayBuffer"));
+    }
+    let input = code_point_arg(rt, args, 0)?;
+    let options = options_object(rt, arg(args, 1))?;
+    let url = url_alphabet(rt, options)?;
+    let last = last_chunk_option(rt, options)?;
+    let array = this_uint8(rt, &this, "setFromBase64")?;
+    let Some((_, length)) = array.span() else {
+        return Err(type_error(rt, "Cannot perform Uint8Array.prototype.setFromBase64 on a detached ArrayBuffer"));
+    };
+    let decoded = base64_decode(&input, url, last, length);
+    write_decoded(rt, array, &decoded, "base64")
+}
+
+fn set_from_hex(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_uint8(rt, &this, "setFromHex")?;
+    if array.is_readonly() {
+        return Err(type_error(rt, "Cannot perform Uint8Array.prototype.setFromHex on an immutable ArrayBuffer"));
+    }
+    let input = code_point_arg(rt, args, 0)?;
+    let Some((_, length)) = array.span() else {
+        return Err(type_error(rt, "Cannot perform Uint8Array.prototype.setFromHex on a detached ArrayBuffer"));
+    };
+    let decoded = hex_decode(&input, length);
+    write_decoded(rt, array, &decoded, "hex")
+}
+
+fn from_base64(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let input = code_point_arg(rt, args, 0)?;
+    let options = options_object(rt, arg(args, 1))?;
+    let url = url_alphabet(rt, options)?;
+    let last = last_chunk_option(rt, options)?;
+    let decoded = base64_decode(&input, url, last, usize::MAX);
+    if decoded.error {
+        return Err(syntax_error(rt, "The input is not valid base64"));
+    }
+    uint8_from_vec(rt, decoded.bytes)
+}
+
+fn from_hex(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let input = code_point_arg(rt, args, 0)?;
+    let decoded = hex_decode(&input, usize::MAX);
+    if decoded.error {
+        return Err(syntax_error(rt, "The input is not valid hex"));
+    }
+    uint8_from_vec(rt, decoded.bytes)
 }

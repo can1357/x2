@@ -2663,6 +2663,43 @@ pub(super) fn guard_plain_js_dict(rec: &mut Recorder, receiver: IrRef) -> RecRes
     rec.guard(IrOp::EQ, metadata, zero)
 }
 
+/// Pins constant JS storage `dict` (`receiver`) that carries the descriptor table `table`
+/// (`js_runtime::plain_descriptor_table` proved its recorded absences): both keys versions
+/// are guarded. A cacheable `dict` holds no accessor (installing one makes it permanently
+/// uncacheable), and any new attribute entry or `[[Prototype]]` override adds a table key.
+/// `false`, emitting nothing, when either is uncacheable.
+pub(super) fn guard_descriptor_table(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    dict: Gc<Dict>,
+    table: Gc<Dict>,
+) -> RecResult<bool> {
+    let version = dict::keys_version(runtime_mut(rec), dict);
+    let table_version = dict::keys_version(runtime_mut(rec), table);
+    if version == 0 || table_version == 0 {
+        return Ok(false);
+    }
+    guard_keys_version(rec, receiver, Some(dict), version)?;
+    let table_ref = rec.kobj(table.value(runtime(rec)))?;
+    guard_keys_version(rec, table_ref, Some(table), table_version)?;
+    Ok(true)
+}
+
+/// A constant-key read of descriptor-bearing storage pinned by
+/// [`guard_descriptor_table`]: its keys version fixes the entry and excludes accessors, so
+/// no metadata-free guard applies. `None`, emitting nothing, without a fixed entry slot.
+pub(super) fn dict_versioned_get(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    dict: Gc<Dict>,
+    key: Value,
+) -> RecResult<Option<IrRef>> {
+    let Some((at, _, observed)) = guarded_str_entry(rec, dict, receiver, key)? else {
+        return Ok(None);
+    };
+    dict_entry_load(rec, at, observed).map(Some)
+}
+
 /// Pins the prototype `proto` of a descriptor-free receiver as descriptor-free itself: all of
 /// its properties are then writable data, so none can intercept adding an own property.
 /// Attaching metadata changes its keys version. `false` when the prototype is not cacheable.
