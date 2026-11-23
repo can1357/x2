@@ -83,6 +83,7 @@ def serve():
     base_path = sys.path.copy()
     environ = os.environ
     base_env = environ.copy()
+    base_digit_limit = sys.get_int_max_str_digits()
     base_start_method = multiprocessing.get_start_method(allow_none=True)
     orig_argv_prefix = sys.orig_argv[:-len(sys.argv)]
     stdio = sys.stdin, sys.stdout, sys.stderr
@@ -123,6 +124,9 @@ def serve():
                 environ.clear()
                 environ.update(base_env)
                 environ.update(metadata["env"])
+                # The interpreter reads this environment setting only at startup.
+                digit_limit = environ.get("PYTHONINTMAXSTRDIGITS")
+                sys.set_int_max_str_digits(base_digit_limit if digit_limit is None else int(digit_limit))
                 posix.chdir(metadata["cwd"])
                 multiprocessing.set_start_method(
                     "fork" if metadata["fork_workers"] else base_start_method, force=True

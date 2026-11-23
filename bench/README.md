@@ -93,6 +93,7 @@ How it measures:
 1. Each persistent worker receives the same source bytes for each program. Its first run
    is a check, not a sample. Every check and timed run must succeed and match the checking
    CPython (or node) worker's stdout byte for byte.
+   If a worker fails, the row keeps the failure and the next program gets a replacement worker.
 2. Workers take turns for `--runs` rounds (default 7; 1 with `--fast`). Each sample times
    `compile(source, …, "exec")` and `exec(code, …)` separately (JavaScript: x2's `TsFileLoader`
    compiling the file, node's `vm.compileFunction`; node's run lasts until its event loop
@@ -103,8 +104,9 @@ How it measures:
    PLB's HTTP server runs in a forked child each time to stop the previous listener.
 3. Each program row shows its best **eval** time. The single **frontend** row sums each program's
    best parse+compile time per runtime. It updates as programs finish; `×` on that row compares
-   the CPython total to the x2 total over the same programs. A missing sample makes that runtime's
-   total unavailable. The geometric mean gives each benchmark equal weight when combining its
+   the CPython total to the x2 total over the same programs. `N failed` instead of a total means
+   N finished rows failed or were skipped in that column, not that compilation itself failed.
+   The geometric mean gives each benchmark equal weight when combining its
    eval speedup: a 2× speedup and a 0.5× slowdown cancel. It excludes failed or zero-time evals
    and the frontend row. Neither phase includes startup, source transfer or collecting results.
 

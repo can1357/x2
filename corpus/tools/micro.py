@@ -236,7 +236,7 @@ class Board:
         """Title, legend, top border, column titles and the rule below them."""
         s = self.style
         when = self.built.strftime("%H:%M" if self.built.date() == datetime.now().date() else "%Y-%m-%d %H:%M")
-        metric = "CPU time (user + system)" if self.metric == "cpu" else "wall time"
+        metric = "process CPU time (excludes child processes)" if self.metric == "cpu" else "wall time"
         title = s(f" x2 vs {self.versus}", BOLD) + s(
             f" · {metric}, best of {self.runs} · {oracle.rel(self.x2)} built {when}", DIM)
         references = "/".join(self.references)
@@ -337,13 +337,19 @@ class Board:
         """Best compilation times of the finished ``rows``, summed per implementation."""
         s = self.style
         finished = [row for row in rows if row.done]
-        totals = [frontend_total(finished, i) for i in range(len(self.impls))]
         lang = rows[0].program.lang
-        times = []
-        for i, ns in enumerate(totals):
-            missing = finished and self.applies(lang, i)
-            times.append(duration(ns).rjust(TIME_WIDTH) if ns is not None else
-                         s(("✗ missing" if missing else "·").rjust(TIME_WIDTH), RED if missing else DIM))
+        times, totals = [], []
+        for i in range(len(self.impls)):
+            total = None
+            if not finished or not self.applies(lang, i):
+                text = s("·".rjust(TIME_WIDTH), DIM)
+            elif failed := sum(bool(row.cells[i].error) or row.cells[i].parse_ns is None for row in finished):
+                text = s(f"{failed} failed".rjust(TIME_WIDTH), RED)
+            else:
+                total = sum(row.cells[i].parse_ns for row in finished)
+                text = duration(total).rjust(TIME_WIDTH)
+            times.append(text)
+            totals.append(total)
         ratios = []
         for i in range(self.first_x2, len(totals)):
             base, ns = totals[self.reference_column(lang, i)], totals[i]
@@ -372,9 +378,7 @@ class Board:
         text = s(f" {finished}/{len(self.rows)} programs · {clock(time.monotonic() - self.started)}"
                  f" · load {load:.1f} on {cpus} CPUs", DIM)
         if load > cpus / 2:
-            advice = ("CPU time keeps the multipliers steady" if self.metric == "cpu"
-                      else "wall times are inflated; --metric=cpu is steadier")
-            text += s(f"  busy machine: {advice}", YELLOW)
+            text += s("  busy machine: repeat before comparing close results", YELLOW)
         return text
 
     def lines(self, frame: int, height: int | None = None) -> list[str]:
@@ -476,16 +480,6 @@ def reference_version(reference: str) -> str:
 
 
 
-def frontend_total(rows: list[Row], column: int) -> int | None:
-    """Sum per-program best compilation times; never compare totals over different inputs."""
-    total = 0
-    for row in rows:
-        cell = row.cells[column]
-        if cell.error or cell.parse_ns is None:
-            return None
-        total += cell.parse_ns
-    return total if rows else None
-
 
 def duration(ns: int) -> str:
     """Choose a unit that preserves sub-millisecond samples and exact clock zeros."""
@@ -577,7 +571,11 @@ def measure_row(board: Board, row: Row, workers: dict[tuple[int, str], Worker | 
                 worker = workers[key]
                 if isinstance(worker, WorkerError):
                     raise worker
-                got = worker.sample(program, source, timeout)
+                try:
+                    got = worker.sample(program, source, timeout)
+                except (WorkerError, OSError):
+                    del workers[key]
+                    raise
             except (WorkerError, OSError) as error:
                 short = error.short if isinstance(error, WorkerError) else "worker"
                 with board.lock:
@@ -603,7 +601,7 @@ def measure_row(board: Board, row: Row, workers: dict[tuple[int, str], Worker | 
 
 
 def run(board: Board, display: Display, timeout: float) -> None:
-    """Start each interpreter once, then run all programs through those workers."""
+    """Reuse interpreter workers across rows, replacing any that failed during sampling."""
     workers: dict[tuple[int, str], Worker | WorkerError] = {}
     with ExitStack() as stack:
         for row in board.rows:
@@ -622,7 +620,6 @@ def run(board: Board, display: Display, timeout: float) -> None:
                 except (WorkerError, OSError) as error:
                     workers[key] = (error if isinstance(error, WorkerError)
                                     else WorkerError("worker error", str(error)))
-        for row in board.rows:
             measure_row(board, row, workers, timeout)
             with board.lock:
                 row.active, row.done = None, True
