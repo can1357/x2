@@ -1,0 +1,457 @@
+"""Profile x2 on programs: a samply CPU profile, the JIT's listings and its event stream for each
+program and implementation, and a short report of where the time went.
+
+Usage: profile.py [NAME|PATH ...] [--lang py,js,ts] [--plb] [--impls oracle,x2] [--x2 PATH]
+                  [--out DIR] [--what samply,asm,bc,ir,trace] [--rate HZ] [--iterations N]
+                  [--top N] [--timeout S]
+
+Programs are chosen as ``micro.py`` chooses them (snippet or kernel names, paths, ``--lang``,
+``--plb``), and each runs as a fresh process with its arguments, directory and environment. For
+every x2 implementation in ``--impls`` (default ``oracle,x2``: x2's default tiers) the tool runs:
+
+* ``samply record --save-only --unstable-presymbolicate -- x2 <impl flags> --jit-perf FILE ARGS``
+  into ``<program>.<impl>.json.gz`` and its ``.json.syms.json`` symbol sidecar; the program's own
+  output and samply's messages go to ``<program>.<impl>.out.txt``. ``--jit-perf`` names trace and
+  baseline frames by their listing titles (``/tmp/jit-<pid>.dump``, kept for the assembly view);
+* ``x2 <impl flags> --jit-dump=asm,bc,ir,trace FILE ARGS`` once more, stdout (listings and the
+  program's output) into ``<program>.<impl>.listing.txt`` and stderr (``[jit]`` events) into
+  ``<program>.<impl>.trace.txt``. Trace numbers match the profile's frames: recording decisions
+  are deterministic. Implementations without a JIT tier (``nojit``, ``match``, ``threaded``) skip
+  this run.
+
+The ``oracle`` implementation profiles the reference instead, CPython with ``-X perf`` or node with
+``--perf-basic-prof``, so that their profiles name Python functions and JavaScript functions.
+
+The report gives, per program and implementation, the CPU time each part of x2 took (JIT trace
+code, baseline code, helpers called from JIT code, garbage collection, the JIT compiler, the
+frontend, the interpreter), the hottest frames by self CPU time, the JIT frames with the helpers
+they call, the JIT's events (recordings, installs, aborts and fall backs by reason, retirements,
+flushes, the busiest exits), the artifacts and the ``samply load`` command that opens the profile.
+``--what`` limits the runs to the listed outputs. Files go to ``--out`` (default
+``target/profile/<time>/``). On macOS, samply records the commands it launches without setup
+(``samply setup`` only matters for attaching with ``--pid``).
+"""
+
+import argparse
+import gzip
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import bench
+import micro
+import micro_plb
+import oracle
+from micro_worker import NODE, REFERENCE, Program
+
+WHAT = ("samply", "asm", "bc", "ir", "trace")
+DUMPS = ("asm", "bc", "ir", "trace")
+# How the reference interpreters describe their own JIT or trampoline frames to samply.
+REFERENCE_FLAGS = {"cpython": ["-X", "perf"], "node": ["--perf-basic-prof"]}
+# Where a sample's CPU time went, in report order. A sample in JIT code is trace or baseline code;
+# below a JIT frame it is a helper unless it collects garbage or compiles; elsewhere the crates
+# on its stack decide.
+BUCKETS = ("trace code", "baseline code", "jit code", "helpers", "gc", "jit compiler", "frontend",
+           "interpreter", "other")
+X2_CRATES = frozenset({"abi", "builtins", "capi", "compiler", "frontend", "gc", "isa", "jit", "x2",
+                        "objects", "ts", "unicode", "vm", "wasm"})
+FRONTEND_CRATES = frozenset({"compiler", "frontend", "ts"})
+COMPILER_PREFIXES = ("isa::", "jit::record", "jit::opt", "jit::ir", "jit::asm", "jit::compile",
+                     "jit::listing", "jit::target", "jit::mcode", "jit::perf", "jit::baseline::plan",
+                     "jit::baseline::arm64", "jit::baseline::x64")
+# Categories of frames samply names from what an interpreter's JIT or trampolines describe.
+CODE_FRAMES = frozenset({"JIT", "Python"})
+# Bits of the per-stack summaries below.
+GC, COMPILER, FRONTEND, X2 = 1, 2, 4, 8
+NUMBER = re.compile(r"\d+")
+
+
+def samply_binary() -> str:
+    """samply from PATH or cargo's bin directory; dies with the install command when missing."""
+    found = shutil.which("samply") or shutil.which("samply", path=str(Path.home() / ".cargo" / "bin"))
+    if found is None:
+        oracle.die("samply is not installed; install it with `cargo install --locked samply`")
+    return found
+
+
+def short(text: str) -> str:
+    """``text`` with the PLB cache shortened to ``plb/`` and the repository root's absolute path removed."""
+    return text.replace(f"{micro_plb.CACHE}/", "plb/").replace(f"{oracle.ROOT}/", "")
+
+
+@dataclass
+class Run:
+    """One program under one implementation: the files it wrote and what failed."""
+
+    program: Program
+    impl: bench.Impl
+    stem: Path
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def profile(self) -> Path:
+        return self.stem.with_name(f"{self.stem.name}.json.gz")
+
+    @property
+    def symbols(self) -> Path:
+        return self.stem.with_name(f"{self.stem.name}.json.syms.json")
+
+    @property
+    def output(self) -> Path:
+        return self.stem.with_name(f"{self.stem.name}.out.txt")
+
+    @property
+    def listing(self) -> Path:
+        return self.stem.with_name(f"{self.stem.name}.listing.txt")
+
+    @property
+    def trace(self) -> Path:
+        return self.stem.with_name(f"{self.stem.name}.trace.txt")
+
+    @property
+    def jitted(self) -> bool:
+        """Whether the implementation has a JIT tier whose listings and events mean something."""
+        return not self.impl.is_oracle and not {"--jit=off", "--baseline=off"} <= set(self.impl.flags)
+
+    def interpreter(self) -> list[str]:
+        """The command before the program's own arguments: x2 with the implementation's flags, or
+        the reference interpreter with its profiler flags."""
+        if not self.impl.is_oracle:
+            return list(self.impl.cmd)
+        reference = REFERENCE[self.program.lang]
+        if reference == "node":
+            if NODE is None:
+                oracle.die("node is not on PATH")
+            return [NODE, *REFERENCE_FLAGS[reference]]
+        return [*self.impl.cmd, *REFERENCE_FLAGS[reference]]
+
+
+def execute(label: str, cmd: list[str], run: Run, stdout: Path, stderr: Path | None, timeout: float) -> None:
+    """Run ``cmd`` as ``run``'s program would run, its output in ``stdout`` and ``stderr`` (both in
+    ``stdout`` when that is None); a failure or timeout becomes one of ``run``'s problems, named
+    by ``label``."""
+    argv, extra = run.program.fresh_process(run.impl)
+    env = {**bench.bench_env(run.impl), **extra}
+    with open(stdout, "wb") as out, open(stderr or os.devnull, "wb") as err:
+        proc = subprocess.Popen([*cmd, *argv], cwd=run.program.cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=err if stderr else subprocess.STDOUT,
+                                start_new_session=True)
+        try:
+            status = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            run.problems.append(f"{label}: timed out after {timeout:g}s")
+            return
+        except BaseException:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
+    if status:
+        lines = (stderr or stdout).read_text(errors="replace").splitlines()
+        tail = "\n".join(line for line in lines[-200:] if not line.startswith("[jit] "))[-600:].strip()
+        run.problems.append(f"{label}: exit {status}: {tail}")
+
+
+@dataclass
+class Profile:
+    """CPU time of a saved samply profile by bucket, leaf frame and nearest JIT frame."""
+
+    total: float = 0.0
+    samples: int = 0
+    buckets: Counter = field(default_factory=Counter)
+    leaves: Counter = field(default_factory=Counter)  # (bucket, name)
+    code_self: Counter = field(default_factory=Counter)  # by innermost JIT or Python frame
+    code_total: Counter = field(default_factory=Counter)
+
+
+def symbol_tables(path: Path) -> dict[tuple[str, str], dict[int, str]]:
+    """The ``--unstable-presymbolicate`` sidecar: per library (debug name, code id), the symbol of
+    each sampled address."""
+    try:
+        sidecar = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    strings = sidecar["string_table"]
+    tables = {}
+    for lib in sidecar["data"]:
+        entries = lib["symbol_table"]
+        tables[(lib["debug_name"], lib["code_id"])] = {
+            address: strings[entries[index]["symbol"]] for address, index in lib["known_addresses"]}
+    return tables
+
+
+def crate_flags(symbol: str) -> int:
+    """The bucket bits a native frame contributes, from the crate and module of its symbol."""
+    path = symbol.lstrip("<&*")
+    crate = path.partition("::")[0] if "::" in path else ""
+    flags = X2 if crate in X2_CRATES else 0
+    if crate == "gc":
+        flags |= GC
+    elif crate in FRONTEND_CRATES:
+        flags |= FRONTEND
+    if path.startswith(COMPILER_PREFIXES):
+        flags |= COMPILER
+    return flags
+
+
+def analyze(run: Run) -> Profile:
+    """Attribute every sample's CPU time (samply's per-thread CPU delta, so idle threads count
+    nothing) of every thread and process in ``run``'s profile."""
+    with gzip.open(run.profile) as stream:
+        data = json.load(stream)
+    tables = symbol_tables(run.symbols)
+    categories = [category["name"] for category in data["meta"]["categories"]]
+    libs = data["libs"]
+    result = Profile()
+    for thread in data["threads"]:
+        strings = thread["stringArray"]
+        frames, funcs, stacks = thread["frameTable"], thread["funcTable"], thread["stackTable"]
+        resources = thread["resourceTable"]
+        names, kinds, bits = [], [], []
+        for index in range(frames["length"]):
+            func = frames["func"][index]
+            name = strings[funcs["name"][func]]
+            kind = categories[frames["category"][index]]
+            resource = funcs["resource"][func]
+            if name.startswith("0x") and resource is not None and resource >= 0:
+                lib = libs[resources["lib"][resource]]
+                symbol = tables.get((lib["debugName"], lib["codeId"]), {}).get(frames["address"][index])
+                name = symbol or f"{lib['debugName']} {name}"
+            names.append(short(name))
+            kinds.append(kind)
+            bits.append(0 if kind in ("JIT", "Trampoline") else crate_flags(name))
+        # Per stack: its leaf frame, the bits of the frames below the innermost JIT frame (all of
+        # them without one), and its innermost JIT or Python frame. A prefix always precedes its
+        # stacks.
+        leaf, region, nearest = [], [], []
+        for index in range(stacks["length"]):
+            frame, prefix = stacks["frame"][index], stacks["prefix"][index]
+            jit = kinds[frame] in ("JIT", "Trampoline")
+            leaf.append(frame)
+            region.append(0 if jit else bits[frame] | (region[prefix] if prefix is not None else 0))
+            nearest.append(frame if kinds[frame] in CODE_FRAMES else nearest[prefix] if prefix is not None else None)
+        samples = thread["samples"]
+        weights = samples.get("threadCPUDelta") or [1] * samples["length"]
+        for stack, weight in zip(samples["stack"], weights, strict=True):
+            if stack is None or not weight:
+                continue
+            frame, code = leaf[stack], nearest[stack]
+            name, kind, flags = names[frame], kinds[frame], region[stack]
+            if kind == "JIT":
+                bucket = ("trace code" if name.startswith("trace ") else
+                          "baseline code" if name.startswith("baseline ") else "jit code")
+            elif flags & GC:
+                bucket = "gc"
+            elif flags & COMPILER:
+                bucket = "jit compiler"
+            elif kind == "Trampoline" or code is not None:
+                bucket = "helpers"
+            elif flags & FRONTEND:
+                bucket = "frontend"
+            elif flags & X2:
+                bucket = "interpreter"
+            else:
+                bucket = "other"
+            result.total += weight
+            result.samples += 1
+            result.buckets[bucket] += weight
+            result.leaves[(bucket, name)] += weight
+            if code is not None:
+                result.code_total[names[code]] += weight
+                if frame == code:
+                    result.code_self[names[code]] += weight
+    return result
+
+
+@dataclass
+class JitEvents:
+    """The ``--jit-dump=trace`` stream, counted."""
+
+    starts: Counter = field(default_factory=Counter)
+    installs: int = 0
+    code_bytes: int = 0
+    aborts: Counter = field(default_factory=Counter)
+    fall_backs: Counter = field(default_factory=Counter)
+    retires: Counter = field(default_factory=Counter)
+    flushes: Counter = field(default_factory=Counter)
+    hot_exits: int = 0
+    traces: dict[str, str] = field(default_factory=dict)  # id → "Loop at advance pc 22"
+    exits: dict[tuple[str, str], int] = field(default_factory=dict)  # (trace, exit) → slow exits
+    other: Counter = field(default_factory=Counter)
+
+
+SUMMARY_TRACE = re.compile(r"summary trace (\d+) (.*?): .*\[(.*)\]$")
+
+
+def jit_events(path: Path) -> JitEvents:
+    """Count the ``[jit]`` lines of ``path``. The last summary of a trace (one is printed before
+    each flush) gives its counted slow exits."""
+    events = JitEvents()
+    for line in path.read_text(errors="replace").splitlines():
+        if not line.startswith("[jit] "):
+            continue
+        event = line.removeprefix("[jit] ")
+        head, _, reason = event.partition(": ")
+        if event.startswith("start side trace "):
+            events.starts["side"] += 1
+        elif event.startswith("start "):
+            events.starts[event.split()[1]] += 1
+        elif event.startswith("install "):
+            events.installs += 1
+            events.code_bytes += int(event.rsplit(", ", 1)[1].split()[0])
+        elif event.startswith("abort "):
+            events.aborts[reason] += 1
+        elif event.startswith("fall back "):
+            events.fall_backs[reason] += 1
+        elif event.startswith("retire "):
+            events.retires[reason] += 1
+        elif event.startswith("flush ("):
+            events.flushes[event.removeprefix("flush").strip(" ()")] += 1
+        elif event.startswith("hot exit "):
+            events.hot_exits += 1
+        elif match := SUMMARY_TRACE.match(event):
+            trace, where, busiest = match.groups()
+            events.traces[trace] = where
+            for item in busiest.split():
+                exit_, _, count = item.partition(":")
+                events.exits[(trace, exit_)] = int(count)
+        elif not event.startswith("summary ") and event != "flush":  # the engine's teardown
+            events.other[NUMBER.sub("N", head)] += 1
+    return events
+
+
+def percent(part: float, whole: float) -> str:
+    return f"{100 * part / whole:5.1f}%" if whole else "    -"
+
+
+def tally(counts: Counter, limit: int) -> str:
+    """``3× reason · 1× other`` for the ``limit`` commonest entries."""
+    shown = [f"{count}× {what or '(none)'}" for what, count in counts.most_common(limit)]
+    rest = len(counts) - len(shown)
+    return " · ".join(shown) + (f" · {rest} more" if rest > 0 else "")
+
+
+def report(run: Run, what: set[str], top: int) -> None:
+    """Print ``run``'s summary: problems, CPU split, hottest frames, JIT events, artifacts."""
+    label = run.impl.label if not run.impl.is_oracle else REFERENCE[run.program.lang]
+    print(f"\n== {run.program.name} [{run.impl.name}: {label}]")
+    for problem in run.problems:
+        print("  error    " + problem.replace("\n", "\n           "))
+    if "samply" in what and run.profile.is_file():
+        profile = analyze(run)
+        print(f"  cpu      {profile.total / 1e6:.3f} s in {profile.samples} samples")
+        if not run.impl.is_oracle:
+            split = [(bucket, profile.buckets[bucket]) for bucket in BUCKETS if profile.buckets[bucket]]
+            print("  split    " + " · ".join(f"{bucket} {percent(time, profile.total).strip()}"
+                                             for bucket, time in split))
+        # x2's buckets only: the reference's leaves are merged across them.
+        leaves = profile.leaves
+        if run.impl.is_oracle:
+            leaves = Counter()
+            for (_, name), time in profile.leaves.items():
+                leaves[("", name)] += time
+        print("  self     (CPU share, " + ("" if run.impl.is_oracle else "bucket, ") + "frame)")
+        for (bucket, name), time in leaves.most_common(top):
+            print(f"  {percent(time, profile.total)}  {f'{bucket:<13} ' if bucket else ''}{name[:140]}")
+        if profile.code_total:
+            print("  code     (self, with the native code it calls, innermost JIT or Python frame)")
+            for name, time in profile.code_total.most_common(min(top, 8)):
+                print(f"  {percent(profile.code_self[name], profile.total)} {percent(time, profile.total)}"
+                      f"  {name[:140]}")
+    if run.jitted and "trace" in what and run.trace.is_file():
+        events = jit_events(run.trace)
+        starts = sum(events.starts.values())
+        if not starts and not events.installs and not events.other:
+            print("  events   none: nothing was recorded")
+        else:
+            kinds = ", ".join(f"{count} {kind}" for kind, count in events.starts.most_common())
+            print(f"  events   {starts} starts ({kinds}), {events.installs} installs "
+                  f"({events.code_bytes / 1024:.1f} KiB), {sum(events.aborts.values())} aborts, "
+                  f"{sum(events.fall_backs.values())} fall backs, {sum(events.retires.values())} retired, "
+                  f"{events.hot_exits} hot exits, {sum(events.flushes.values())} flushes")
+        for title, counts in (("aborts", events.aborts), ("fallback", events.fall_backs),
+                              ("retired", events.retires), ("flushes", events.flushes),
+                              ("other", events.other)):
+            if counts:
+                print(f"  {title:<8} {tally(counts, 6)}")
+        if events.exits:
+            busiest = sorted(events.exits.items(), key=lambda item: -item[1])[:6]
+            print("  exits    " + " · ".join(f"trace {trace} ({events.traces[trace]}) exit {exit_}: {count}"
+                                             for (trace, exit_), count in busiest))
+    files = [path for path in (run.profile, run.symbols, run.output, run.listing, run.trace) if path.is_file()]
+    print("  files    " + "\n           ".join(oracle.rel(path) for path in files))
+    if run.profile.is_file():
+        print(f"  view     samply load {oracle.rel(run.profile)}")
+
+
+def profile_run(run: Run, samply: str, what: set[str], rate: int, iterations: int, timeout: float) -> None:
+    """Record ``run``'s profile, then its listings and JIT events, as ``what`` asks."""
+    if "samply" in what:
+        perf = [] if run.impl.is_oracle else ["--jit-perf"]
+        cmd = [samply, "record", "--save-only", "--no-open", "--unstable-presymbolicate",
+               "--rate", str(rate), "--iteration-count", str(iterations), "-o", str(run.profile), "--",
+               *run.interpreter(), *perf]
+        execute("profile run", cmd, run, run.output, None, timeout * iterations)
+    dumps = [kind for kind in DUMPS if kind in what]
+    if run.jitted and dumps:
+        cmd = [*run.interpreter(), f"--jit-dump={','.join(dumps)}"]
+        execute("listing run", cmd, run, run.listing, run.trace if "trace" in dumps else None, timeout)
+
+
+def main() -> int:
+    """Command-line entry point."""
+    oracle.ensure()
+    parser = argparse.ArgumentParser(description="Profile x2 on programs with samply and the JIT's listings.")
+    micro.add_program_arguments(parser)
+    parser.add_argument("--impls", default="oracle,x2",
+                        help=f"comma list of {', '.join(bench.IMPLS)} (default oracle,x2: the reference "
+                             "and x2's default tiers)")
+    parser.add_argument("--x2", default="target/release/x2")
+    parser.add_argument("--out", type=Path, help="output directory (default target/profile/<time>)")
+    parser.add_argument("--what", default=",".join(WHAT),
+                        help=f"comma list of outputs, from {', '.join(WHAT)} (default all)")
+    parser.add_argument("--rate", type=int, default=4000, help="samples per second (default 4000)")
+    parser.add_argument("--iterations", type=int, default=1,
+                        help="profile this many runs of each program into one profile (default 1)")
+    parser.add_argument("--top", type=int, default=12, help="hottest frames shown (default 12)")
+    parser.add_argument("--timeout", type=float, default=300.0, help="seconds allowed per run")
+    args = parser.parse_args()
+    what = {item.strip() for item in args.what.split(",") if item.strip()}
+    if not what or not what <= set(WHAT):
+        parser.error(f"--what wants a comma list of {', '.join(WHAT)}, got {args.what!r}")
+    if args.rate <= 0 or args.iterations <= 0 or args.top <= 0:
+        parser.error("--rate, --iterations and --top must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
+    programs = micro.selected_programs(parser, args)
+    impls = bench.make_impls(args.impls, args.x2)
+    samply = samply_binary() if "samply" in what else ""
+    out = args.out or oracle.ROOT / "target" / "profile" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+
+    failed = False
+    try:
+        for program in programs:
+            for impl in impls:
+                run = Run(program, impl, out.resolve() / f"{program.name.replace('/', '-')}.{impl.name}")
+                print(f"profiling {program.name} [{impl.name}] …", file=sys.stderr, flush=True)
+                profile_run(run, samply, what, args.rate, args.iterations, args.timeout)
+                report(run, what, args.top)
+                failed |= bool(run.problems)
+    except KeyboardInterrupt:
+        return 130
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

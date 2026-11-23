@@ -37,13 +37,6 @@ from micro_worker import Program
 
 SITE = "https://programming-language-benchmarks.vercel.app/problem/"
 RIVALS = {"V8": ("node", "deno"), "LuaJIT": ("luajit",)}
-# The upstream multiprocessing programs rely on children inheriting the parent's state (fork).
-# On Linux CPython 3.13 forks by default; x2 keeps 3.15's forkserver default, and its PLB entry
-# selects fork with this variable (ADR 0169). macOS's default spawn breaks the programs, so there
-# every interpreter is told to fork.
-X2_FORK = {"X2_MP_START_METHOD": "fork"}
-FORK = ("import multiprocessing,runpy,sys;multiprocessing.set_start_method('fork');"
-        "sys.argv={argv!r};runpy.run_path(sys.argv[0],run_name='__main__')")
 TIME = re.compile(r"([\d.]+)\s*(µs|us|ms|s)")
 SCALE = {"µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1e3}
 
@@ -152,17 +145,12 @@ def end_to_end(program: Program, impls: list[bench.Impl], runs: int,
                timeout: float) -> tuple[list[float], str | None]:
     """Best wall seconds per implementation over ``runs`` fresh processes after an unscored check
     run, or a problem when a run fails or prints something other than the first run's stdout."""
-    argv = [str(program.path), *program.args]
-    if program.fork_workers and sys.platform == "darwin":
-        argv = ["-c", FORK.format(argv=argv)]
     best = [math.inf] * len(impls)
-    x2_env = X2_FORK if program.fork_workers else {}
     expected: bytes | None = None
     for lap in range(1 + runs):
         for column, impl in enumerate(impls):
-            extra = {} if impl.is_oracle else x2_env
-            got = bench.measure([*impl.cmd, *argv], timeout,
-                                {**bench.bench_env(impl), **program.env, **extra}, cwd=program.cwd)
+            argv, env = program.fresh_process(impl)
+            got = bench.measure([*impl.cmd, *argv], timeout, {**bench.bench_env(impl), **env}, cwd=program.cwd)
             where = f"{program.name} [{impl.cmd[0]}]"
             if got.timed_out or got.exit:
                 status = "timed out" if got.timed_out else f"exit {got.exit}"

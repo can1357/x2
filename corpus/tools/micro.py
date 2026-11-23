@@ -603,17 +603,41 @@ def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, m
     return board
 
 
-def main() -> int:
-    """Command-line entry point."""
-    oracle.ensure()
-    parser = argparse.ArgumentParser(description="Live table of x2 against CPython and node on micro-benchmarks.")
+def add_program_arguments(parser: argparse.ArgumentParser) -> None:
+    """The program selection options ``selected_programs`` reads: names or paths, ``--lang`` and ``--plb``."""
     parser.add_argument("programs", nargs="*",
                         help="snippet names, kernel names or paths; with --plb, upstream problems or variants")
     parser.add_argument("--lang", default="py",
                         help=f"comma list of languages to run, from {', '.join(LANGS)} (default py); "
-                             "js and ts are checked and timed against node")
+                             "js and ts are compared with node")
     parser.add_argument("--plb", action="store_true",
                         help="run the pinned Programming Language Benchmarks suites instead of local snippets")
+
+
+def selected_programs(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[Program]:
+    """The programs the ``add_program_arguments`` options select, grouped by language in ``--lang``
+    order and named with their language's suffix when several languages appear. A malformed
+    ``--lang`` is a ``parser`` error."""
+    langs = list(dict.fromkeys(lang.strip() for lang in args.lang.split(",") if lang.strip()))
+    if not langs or any(lang not in LANGS for lang in langs):
+        parser.error(f"--lang wants a comma list of {', '.join(LANGS)}, got {args.lang!r}")
+    if args.plb:
+        import micro_plb
+        programs = micro_plb.programs(args.programs, langs)
+    else:
+        programs = local_programs(args.programs, langs)
+    order = [*langs, *LANGS]
+    programs.sort(key=lambda program: order.index(program.lang))
+    if len({program.lang for program in programs}) > 1:
+        programs = [replace(program, name=f"{program.name}.{program.lang}") for program in programs]
+    return programs
+
+
+def main() -> int:
+    """Command-line entry point."""
+    oracle.ensure()
+    parser = argparse.ArgumentParser(description="Live table of x2 against CPython and node on micro-benchmarks.")
+    add_program_arguments(parser)
     parser.add_argument("--impls", default="oracle,match,threaded",
                         help=f"comma list of {', '.join(bench.IMPLS)}; oracle and one x2 at least")
     parser.add_argument("--x2", default="target/release/x2")
@@ -627,22 +651,10 @@ def main() -> int:
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
-    langs = list(dict.fromkeys(lang.strip() for lang in args.lang.split(",") if lang.strip()))
-    if not langs or any(lang not in LANGS for lang in langs):
-        parser.error(f"--lang wants a comma list of {', '.join(LANGS)}, got {args.lang!r}")
-
+    programs = selected_programs(parser, args)
     impls = sorted(bench.make_impls(args.impls, args.x2), key=lambda impl: not impl.is_oracle)
     if not impls[0].is_oracle or impls[-1].is_oracle:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")
-    if args.plb:
-        import micro_plb
-        programs = micro_plb.programs(args.programs, langs)
-    else:
-        programs = local_programs(args.programs, langs)
-    order = [*langs, *LANGS]
-    programs.sort(key=lambda program: order.index(program.lang))
-    if len({program.lang for program in programs}) > 1:
-        programs = [replace(program, name=f"{program.name}.{program.lang}") for program in programs]
     try:
         board = measure_table(impls, programs, 1 if args.fast else args.runs, args.metric, args.timeout)
     except KeyboardInterrupt:

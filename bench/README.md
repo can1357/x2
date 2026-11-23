@@ -154,6 +154,33 @@ shows per-instruction counts, the source view shows counts per line of the trace
 (this needs a samply built from git; 0.13.1 serves no lines for jitdump code), and the
 timeline shows each recording and flush as a marker.
 
+`cargo x profile` (`corpus/tools/profile.py`) does all of this in one go for programs chosen as
+`cargo x micro` chooses them (names, paths, `--lang`, `--plb`):
+
+```sh
+cargo x profile call                          # bench/micro/call.py: the reference, then x2
+cargo x profile method_call.js --lang=js --impls=oracle,jit,baseline
+cargo x profile --plb nbody --what=samply     # profiles only, no listing run
+```
+
+For each program and implementation of `--impls` (default `oracle,x2`) it records
+`samply record --save-only --unstable-presymbolicate -- x2 <flags> --jit-perf FILE` into
+`<program>.<impl>.json.gz` (plus its `.json.syms.json` symbol sidecar and `.out.txt`, the run's
+output), then runs the program again with `--jit-dump=asm,bc,ir,trace` into `.listing.txt`
+(stdout) and `.trace.txt` (the `[jit]` events); the profile's trace numbers name the same traces
+as that listing. `oracle` profiles the reference instead, CPython with `-X perf` or node with
+`--perf-basic-prof`, so their Python or JavaScript functions show as frames (node's profile then
+includes writing its map). Files go to
+`target/profile/<time>/` (`--out DIR`). The report then lists, per run, the CPU time split into
+trace code, baseline code, helpers (native code below a JIT frame), GC (`gc` crate frames),
+the JIT compiler (recorder, optimizer, assembler, the `--jit-perf` files it writes), frontend and
+interpreter; the hottest frames by self CPU time; JIT frames with the native code they call; the
+event counts (starts by kind, installs, aborts, fall backs and retirements by reason, flushes,
+the busiest counted exits); and the `samply load` command that opens the profile. Samples are
+weighted by thread CPU time, so idle threads count nothing. Micro snippets run for milliseconds:
+raise `--rate` (default 4000 Hz) or `--iterations` for more samples. On macOS samply records the
+commands it launches without `samply setup` (which only matters for attaching with `--pid`).
+
 ## On the x86-64 box
 
 Run performance comparisons through `tools/remote.py`, for example

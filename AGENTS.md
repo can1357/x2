@@ -14,6 +14,7 @@ made".
 | `--trace-opt --trace-deopt` | `--jit-dump=trace` | stderr: `[jit]` events (start, abort, install, exits, retire, flush, summary) |
 | `--perf-prof` | `--jit-perf` (`=jitdump`) | `/tmp/jit-<pid>.dump`, `/tmp/x2-jit-<pid>/*.txt`, `/tmp/marker-<pid>.txt` |
 | `--perf-basic-prof` | `--jit-perf=map` | `/tmp/perf-<pid>.map` |
+| `--prof` + `--prof-process` | `cargo x profile PROG --impls=jit` (`corpus/tools/profile.py`) | `target/profile/<time>/`: samply profile, listing and `[jit]` events per implementation; stdout: hottest frames, JIT/helper/GC split, event counts |
 
 Kinds combine: `--jit-dump=asm,bc,ir,trace`. The trace stream stays on stderr because
 `corpus/tools/jitfuzz.py`, `xtask` gates and the `jit_*` CLI tests parse it; never move it.
@@ -38,7 +39,7 @@ check the machine encoding against the system assembler (`crates/isa/tests/golde
 
 ```sh
 samply record target/release/x2 --jit=on --jit-perf bench/nbody.py
-samply record -s -n --presymbolicate -o p.json.gz -- target/release/x2 --jit=on --jit-perf --jit-dump=asm bench/nbody.py > listing.txt
+samply record -s -n --unstable-presymbolicate -o p.json.gz -- target/release/x2 --jit=on --jit-perf --jit-dump=asm bench/nbody.py > listing.txt
 ```
 
 Trace and baseline frames are named by their listing title (category "JIT"), the assembly view

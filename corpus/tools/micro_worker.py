@@ -6,6 +6,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import ExitStack
@@ -24,6 +25,13 @@ LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs"), "ts": (".ts", ".mts", ".
 # The interpreter that checks and times each language in the oracle column.
 REFERENCE = {"py": "cpython", "js": "node", "ts": "node"}
 NODE = shutil.which("node")
+# The upstream multiprocessing programs rely on children inheriting the parent's state (fork).
+# On Linux CPython 3.13 forks by default; x2 keeps 3.15's forkserver default, and its PLB entry
+# selects fork with this variable (ADR 0169). macOS's default spawn breaks the programs, so there
+# every interpreter is told to fork.
+X2_FORK = {"X2_MP_START_METHOD": "fork"}
+FORK = ("import multiprocessing,runpy,sys;multiprocessing.set_start_method('fork');"
+        "sys.argv={argv!r};runpy.run_path(sys.argv[0],run_name='__main__')")
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,15 @@ class Program:
         """The language x2 runs this program as, chosen by its suffix like ``x2 FILE`` does."""
         suffix = self.path.suffix.lower()
         return next((lang for lang, suffixes in LANGS.items() if suffix in suffixes), "py")
+
+    def fresh_process(self, impl: bench.Impl) -> tuple[list[str], dict[str, str]]:
+        """The arguments after ``impl``'s interpreter and the environment entries that run this
+        program as a fresh process: ``FILE ARGS``, told to fork its workers when it needs fork."""
+        argv = [str(self.path), *self.args]
+        if self.fork_workers and sys.platform == "darwin":
+            argv = ["-c", FORK.format(argv=argv)]
+        fork = X2_FORK if self.fork_workers and not impl.is_oracle else {}
+        return argv, {**self.env, **fork}
 
 
 @dataclass(frozen=True)

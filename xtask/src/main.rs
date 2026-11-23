@@ -43,13 +43,16 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   programs) with start-up-corrected multipliers; records nothing
   plb [problem[/variant] ...] [flags]  estimated Programming Language Benchmarks standing of x2
                                   against V8 and LuaJIT, from published results; records nothing
+  profile [name|path ...] [flags] samply profile, JIT listings and `[jit]` events of programs chosen
+                                  as micro chooses them, with a hottest-frames report; files in
+                                  target/profile/<time>/
   asm <crate> <symbol-substring> [--target TRIPLE]
                                   release assembly of the matching functions
   dist [--out DIR]                relocatable installation x2-<version>-<os>-<arch>/ and its .tar.gz
                                   (default target/dist; ADR 0176)
 
-`cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb, fuzz
-and import-probe.";
+`cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb,
+profile, fuzz and import-probe.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -74,6 +77,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "bench" => interpreter_tool("bench.py", rest),
         "micro" => interpreter_tool("micro.py", rest),
         "plb" => interpreter_tool("plb_standing.py", rest),
+        "profile" => interpreter_tool("profile.py", rest),
         "import-probe" => interpreter_tool("import_probe.py", rest),
         "capi-test" => capi::test_command(rest),
         "capi-sync" => capi::sync_command(rest),
