@@ -11,10 +11,12 @@
 //! `"__main__"`) or a module of its own. So `x2 FILE`, `exec` of a module's code and the
 //! import system run CommonJS code alike.
 //!
-//! `internal:cjs` keeps Node's module cache and resolution in JavaScript; it reaches the VM
-//! through the natives of `internal:modules` ([`natives`]). An `import` of a CommonJS file
-//! ([`import_into`]) goes through the same cache: the namespace holds `default`
-//! (`module.exports`) and the own enumerable string-keyed properties of `module.exports`.
+//! `internal:cjs` keeps Node's module cache in JavaScript and resolves through the shared
+//! resolver ([`super::resolve`]); it reaches the VM through the natives of
+//! `internal:modules` ([`natives`]). An `import` of a CommonJS file ([`import_into`]) goes
+//! through the same cache, and its namespace is Bun's: `default` is `module.exports` (or
+//! `exports.default` when `exports.__esModule` is set) and every own enumerable string-keyed
+//! property of `module.exports` but `default` and `__esModule` is a named export.
 
 use std::path::Path;
 
@@ -23,11 +25,11 @@ use compiler::CodeFlags;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::Str;
-use objects::{Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, attribute};
+use objects::{Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt};
 
 use super::{
-    add_natives, arg, call_this, library, load_path, name, rust_text, str_is, tsconfig, type_error,
-    vm_of,
+    add_natives, arg, call_this, library, load_path, loader, modules, name, rust_text, str_is, tsconfig,
+    type_error, vm_of,
 };
 use crate::registry::StateKey;
 use crate::{VmThread, frame, import};
@@ -42,8 +44,23 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("run", NativeFn::Positional { min: 1, max: 1, f: run }),
     MethodDef::method("builtin", NativeFn::Positional { min: 1, max: 1, f: builtin }),
     MethodDef::method("has", NativeFn::Positional { min: 1, max: 1, f: has }),
-    MethodDef::method("tsconfig", NativeFn::JsTwoArgs(tsconfig::require_resolve))
-        .with_sig(&tsconfig::REQUIRE_RESOLVE_SIG),
+    // No `NativeSig`: reads the file system and raises a `ResolveMessage` built by running
+    // JavaScript (`internal:resolve-message`).
+    MethodDef::method("resolve", NativeFn::Positional { min: 2, max: 3, f: loader::native_resolve }),
+    // No `NativeSig`: as `resolve`.
+    MethodDef::method("resolveSync", NativeFn::Positional { min: 0, max: 2, f: loader::native_resolve_sync }),
+    // No `NativeSig`: throws a `ResolveMessage` built by running JavaScript.
+    MethodDef::method("notFound", NativeFn::Positional { min: 3, max: 3, f: loader::native_not_found }),
+    // No `NativeSig`: reads `bunfig.toml` once (a file system read with an allocating parse).
+    MethodDef::method("loader", NativeFn::Positional { min: 1, max: 1, f: loader::native_loader }),
+    // No `NativeSig`: parses data files, running JavaScript (`JSON.parse`) or Python
+    // (`tomllib`).
+    MethodDef::method("loadData", NativeFn::Positional { min: 2, max: 2, f: loader::native_load_data }),
+    // No `NativeSig`: builds a fresh array (called once per process).
+    MethodDef::method("builtinModules", NativeFn::Positional { min: 0, max: 0, f: loader::native_builtin_modules }),
+    // No `NativeSig`: takes any value and answers from static tables; kept boxed because its
+    // only caller is the once-per-request `isBuiltin` check.
+    MethodDef::method("isBuiltin", NativeFn::Positional { min: 1, max: 1, f: loader::native_is_builtin }),
     MethodDef::method("setTsconfigDiagnostics", NativeFn::JsOneArg(tsconfig::set_diagnostics))
         .with_sig(&tsconfig::SET_DIAGNOSTICS_SIG),
 ];
@@ -51,8 +68,7 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
 /// A function exported by the `internal:cjs` library module.
 fn cjs_export(vm: &mut VmThread, export: &'static str) -> PyResult<Value> {
     let module = library::load(vm, "internal:cjs")?;
-    let key = name(&mut vm.rt, export)?;
-    attribute::getattr(&mut vm.rt, module, key)
+    modules::export_of(&mut vm.rt, module, export)
 }
 
 /// `JsImport("internal:commonjs", filename)`, the prologue of a CommonJS module's code:
@@ -128,7 +144,11 @@ fn run(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     tsconfig::visit_file(path);
     let code = import::compile_ts_file(vm, path, &filename)?;
     if !code.has_flags(CodeFlags::JS_COMMONJS) {
-        return load_path(vm, path);
+        // `require` of an ES module returns its namespace, whose `__esModule` then reads `true`.
+        let module = load_path(vm, path)?;
+        let namespace = modules::exported(&mut vm.rt, module)?;
+        modules::mark_required(namespace);
+        return Ok(namespace);
     }
     let scope = dict::new(&mut vm.rt)?;
     let scope = Gc::<Dict>::exact(scope).expect("fresh dict");
@@ -148,9 +168,11 @@ fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "builtin() needs a module specifier"));
     };
     let vm = vm_of(rt);
-    let module = library::load(vm, &specifier)?;
-    let key = name(&mut vm.rt, "default")?;
-    Ok(attribute::getattr_opt(&mut vm.rt, module, key)?.unwrap_or(module))
+    let library_name = super::resolve::library_specifier(&specifier).unwrap_or(&specifier).to_owned();
+    let module = library::load(vm, &library_name)?;
+    let namespace = modules::exported(&mut vm.rt, module)?;
+    let default = modules::export_of(&mut vm.rt, module, "default")?;
+    Ok(if default.is_undefined() { namespace } else { default })
 }
 
 /// `has(specifier)`: whether the library has the built-in module `specifier`.
@@ -162,10 +184,12 @@ fn has(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 /// Fills `namespace`, a module importing the CommonJS file at `filename`, from that file's
-/// `module.exports` (loaded through `internal:cjs`'s cache by `importCommonJS`): `default`
-/// is `module.exports` and every own enumerable string-keyed property is also a named
-/// export. Like a module's code, names resolve in the JS globals, the namespace's
-/// `__builtins__`.
+/// `module.exports` (loaded through `internal:cjs`'s cache by `importCommonJS`) and gives it
+/// the namespace record Bun's interop describes: `default` is `module.exports`, or
+/// `exports.default` when `exports.__esModule` is truthy, and every own enumerable
+/// string-keyed property but `default` and `__esModule` is also a named export (read once,
+/// after the module ran, as Bun does). Like a module's code, names resolve in the JS globals,
+/// the namespace's `__builtins__`.
 ///
 /// # Errors
 /// The module's failures.
@@ -176,15 +200,30 @@ pub(crate) fn import_into(vm: &mut VmThread, namespace: Gc<Dict>, filename: &str
     let load = cjs_export(vm, "importCommonJS")?;
     let file = super::new_str(&mut vm.rt, filename)?;
     let exports = call_this(&mut vm.rt, load, Value::UNDEFINED, &[file])?;
-    if exports.is_heap() {
-        super::copy_enumerable(&mut vm.rt, exports, |rt, key, property| {
-            if Gc::<Str>::exact(key).is_none_or(|text| str_is(text, "default")) {
-                return Ok(());
+    abi::rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, exports);
+        let mut keys = Vec::new();
+        let default_key = name(rt, "default")?;
+        let es_module_key = name(rt, "__esModule")?;
+        let mut default = exports;
+        if exports.is_heap() {
+            let es_module = super::ops_helpers::get_prop(rt, exports, es_module_key)?;
+            if super::js_truthy(es_module) {
+                default = super::ops_helpers::get_prop(rt, exports, default_key)?;
             }
-            let value = property.read(rt, exports)?;
-            dict::setitem(rt, namespace, key, value)
-        })?;
-    }
-    let default_key = name(&mut vm.rt, "default")?;
-    dict::setitem(&mut vm.rt, namespace, default_key, exports)
+            super::copy_enumerable(rt, exports, |rt, key, property| {
+                if Gc::<Str>::exact(key).is_none_or(|text| str_is(text, "default") || str_is(text, "__esModule")) {
+                    return Ok(());
+                }
+                let value = property.read(rt, exports)?;
+                dict::setitem(rt, namespace, key, value)?;
+                keys.push(key);
+                Ok(())
+            })?;
+        }
+        dict::setitem(rt, namespace, default_key, default)?;
+        keys.push(default_key);
+        modules::synthetic(rt, namespace, filename, &keys)?;
+        Ok(())
+    })
 }

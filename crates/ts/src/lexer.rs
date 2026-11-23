@@ -6,11 +6,27 @@
 //! regular expressions are told apart from division by the previous token, and
 //! template literals are split at their substitutions (tracked with a stack of
 //! brace depths, so substitutions nest arbitrarily).
+//!
+//! In a JSX file ([`lex_jsx`]) a `<` where a regular expression could start begins a JSX
+//! element, lexed whole as Bun's lexer does inside elements: names with `-` and `ns:`,
+//! attribute strings without escapes, text with entities decoded and line breaks
+//! collapsed, and the ordinary tokens of `{…}` expression containers. A `<` that does not
+//! lex as an element (a type parameter list in a type, say) stays a plain `<`, and why it
+//! failed is kept for the parser to report should that `<` begin an expression. The
+//! `@jsx`, `@jsxFrag`, `@jsxRuntime` and `@jsxImportSource` pragmas of every comment are
+//! collected on the way ([`JsxPragmas`]).
+
+use std::collections::HashMap;
+use std::num::IntErrorKind;
 
 use frontend::ast::PyString;
 
 use crate::CompileError;
+use crate::jsx_entities;
 use crate::token::{Span, TemplateChunk, Token, TokenKind};
+
+/// Bun's error for input ending inside a JSX element.
+const UNEXPECTED_END: &str = "Unexpected end of file";
 
 /// `Number.MAX_SAFE_INTEGER` (`2^53 - 1`).
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -27,7 +43,117 @@ pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
             column: 1,
         });
     }
-    Lexer::new(source).run()
+    let mut lexer = Lexer::new(source, None);
+    lexer.run()?;
+    Ok(lexer.tokens)
+}
+
+/// The tokens of a JSX file and what the lexer learned about its JSX on the way.
+#[derive(Debug)]
+pub struct Lexed {
+    /// The tokens, ending with exactly one [`TokenKind::Eof`].
+    pub tokens: Vec<Token>,
+    /// For each `<` (by byte offset) where an expression could start that did not lex as
+    /// a JSX element, why not.
+    pub jsx_failures: HashMap<u32, CompileError>,
+    /// The JSX pragmas of the file's comments.
+    pub pragmas: JsxPragmas,
+}
+
+/// The arguments of the JSX pragmas in a file's comments, as Bun's lexer collects them:
+/// in any comment anywhere in the file, the last one of each kind wins.
+///
+/// A pragma is `@` or `#`, the name, at least one white space character, then the argument
+/// up to the next white space character (or line break in a `//` comment; a `/* */`
+/// argument runs on across line breaks, as in Bun).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JsxPragmas {
+    /// `@jsx React.createElement`: the classic runtime's factory.
+    pub factory: Option<Box<str>>,
+    /// `@jsxFrag React.Fragment`: the classic runtime's fragment.
+    pub fragment: Option<Box<str>>,
+    /// `@jsxRuntime classic|automatic`.
+    pub runtime: Option<Box<str>>,
+    /// `@jsxImportSource preact`: the package the automatic runtime imports from.
+    pub import_source: Option<Box<str>>,
+}
+
+impl JsxPragmas {
+    /// Records the pragma `chunk` (the comment text after an `@` or `#`) names, if any;
+    /// returns how many bytes of `chunk` it spans (0 when it is no pragma).
+    fn scan(&mut self, chunk: &str, multi_line: bool) -> usize {
+        let has_word = |word: &str| {
+            chunk.starts_with(word) && chunk[word.len()..].chars().next().is_none_or(|c| !is_id_part(c))
+        };
+        let (word, slot) = if has_word("jsx") {
+            ("jsx", &mut self.factory)
+        } else if has_word("jsxFrag") {
+            ("jsxFrag", &mut self.fragment)
+        } else if has_word("jsxRuntime") {
+            ("jsxRuntime", &mut self.runtime)
+        } else if has_word("jsxImportSource") {
+            ("jsxImportSource", &mut self.import_source)
+        } else {
+            return 0;
+        };
+        let Some(arg) = pragma_arg(&chunk[word.len()..], multi_line) else {
+            return 0;
+        };
+        // An empty argument still replaces an earlier one, leaving the pragma unset.
+        *slot = (!arg.is_empty()).then(|| arg.into());
+        word.len() + arg.len()
+    }
+}
+
+/// The argument of a pragma from the text after its name: `None` unless white space
+/// follows the name.
+fn pragma_arg(text: &str, multi_line: bool) -> Option<&str> {
+    if !text.chars().next().is_some_and(is_jsx_whitespace) {
+        return None;
+    }
+    let start = text
+        .char_indices()
+        .find(|&(_, c)| !is_jsx_whitespace(c))
+        .map_or(text.len(), |(index, _)| index);
+    let arg = &text[start..];
+    let end = arg
+        .char_indices()
+        .find(|&(_, c)| is_jsx_whitespace(c) || (!multi_line && is_line_terminator(c)))
+        .map_or(arg.len(), |(index, _)| index);
+    Some(&arg[..end])
+}
+
+/// Splits the source of a JSX file (`.tsx` when `typescript`, else `.jsx` or `.js`) into
+/// tokens like [`lex`], lexing JSX elements where an expression may start.
+///
+/// In `TypeScript` a `<` that starts a generic arrow function (`<T,>(x) => x`,
+/// `<T extends U>(x) => x`, by Bun's lookahead) is a plain `<`, and type arguments after a
+/// tag name (`<Select<Item> />`) are skipped.
+///
+/// # Errors
+/// A source that does not lex. When a `<` failed to lex as a JSX element before the
+/// error, the element's error is reported instead: the rest of the file was lexed as if
+/// it were no element, so the later error is most likely a consequence. In `JavaScript`
+/// that is the first failed element; in `TypeScript`, where a type parameter list in a
+/// type also fails (running into the end of the file), the first one that failed for
+/// another reason, else the last one.
+pub fn lex_jsx(source: &str, typescript: bool) -> Result<Lexed, CompileError> {
+    if u32::try_from(source.len()).is_err() {
+        return Err(CompileError {
+            message: "source file is too large".into(),
+            line: 1,
+            column: 1,
+        });
+    }
+    let mut lexer = Lexer::new(source, Some(typescript));
+    match lexer.run() {
+        Ok(()) => Ok(Lexed {
+            tokens: lexer.tokens,
+            jsx_failures: lexer.jsx_failures,
+            pragmas: lexer.pragmas,
+        }),
+        Err(error) => Err(lexer.jsx_blame.map_or(error, |(blame, _)| blame)),
+    }
 }
 
 /// A position in the source: byte offset plus 1-based line and column.
@@ -38,6 +164,34 @@ struct Mark {
     col: u32,
 }
 
+/// An open template substitution `${` or JSX expression container `{`, with how many `{`
+/// inside it are still unclosed. A `}` at depth zero resumes the template, or ends the
+/// container.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BraceScope {
+    /// A template substitution.
+    Template(u32),
+    /// A JSX expression container (attribute value, spread, or child).
+    JsxContainer(u32),
+}
+
+impl BraceScope {
+    const fn depth_mut(&mut self) -> &mut u32 {
+        match self {
+            Self::Template(depth) | Self::JsxContainer(depth) => depth,
+        }
+    }
+}
+
+/// The lexer state a failed JSX element rewinds to.
+struct Saved {
+    mark: Mark,
+    newline_before: bool,
+    brace_scopes: Vec<BraceScope>,
+    tokens: usize,
+    jsx_element_end: Option<usize>,
+}
+
 /// The scanner state.
 struct Lexer<'a> {
     src: &'a str,
@@ -46,10 +200,24 @@ struct Lexer<'a> {
     col: u32,
     /// Whether a line terminator was skipped since the last token.
     newline_before: bool,
-    /// One entry per open template substitution `${`: how many `{` inside it are
-    /// still unclosed. A `}` at depth zero resumes the template.
-    template_brace_depths: Vec<u32>,
+    /// The open template substitutions and JSX expression containers, innermost last.
+    brace_scopes: Vec<BraceScope>,
     tokens: Vec<Token>,
+    /// Whether `<` may start a JSX element ([`lex_jsx`]).
+    jsx: bool,
+    /// Whether the JSX file is `TypeScript` (`.tsx`).
+    typescript: bool,
+    /// The index in `tokens` of the `>` ending the last JSX element lexed where an
+    /// expression could start: neither a regular expression nor JSX may follow it.
+    jsx_element_end: Option<usize>,
+    /// Why each `<` (by byte offset) that was tried as a JSX element failed; a failed
+    /// offset is never tried again.
+    jsx_failures: HashMap<u32, CompileError>,
+    /// The failed element a fatal error is blamed on ([`lex_jsx`]), and whether it ran
+    /// into the end of the file.
+    jsx_blame: Option<(CompileError, bool)>,
+    /// The JSX pragmas seen so far.
+    pragmas: JsxPragmas,
 }
 
 /// Whether `c` ends a line in `ECMAScript`.
@@ -156,20 +324,167 @@ fn normalize_newlines(text: &str) -> Box<str> {
     }
 }
 
+/// Bun's `is_whitespace`: `ECMAScript` `WhiteSpace` (tab, vertical tab, form feed, space,
+/// U+FEFF and the Unicode space separators), without line terminators. It trims JSX text
+/// and delimits pragma arguments.
+const fn is_jsx_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\u{b}'
+            | '\u{c}'
+            | ' '
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+/// The byte offset of the first character at or after `at` in `src` that is not white
+/// space, a line terminator or part of a comment (the end of `src` if none is).
+fn skip_trivia_at(src: &str, mut at: usize) -> usize {
+    loop {
+        let Some(rest) = src.get(at..) else {
+            return src.len();
+        };
+        let Some(c) = rest.chars().next() else {
+            return src.len();
+        };
+        if c.is_whitespace() || c == '\u{feff}' {
+            at += c.len_utf8();
+        } else if rest.starts_with("//") {
+            at += rest.find(is_line_terminator).unwrap_or(rest.len());
+        } else if rest.starts_with("/*") {
+            match rest[2..].find("*/") {
+                Some(end) => at += end + 4,
+                None => return src.len(),
+            }
+        } else {
+            return at;
+        }
+    }
+}
+
+/// The identifier (without escapes) starting at byte `at` of `src`, if one does.
+fn identifier_at(src: &str, at: usize) -> Option<&str> {
+    let rest = src.get(at..)?;
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_id_start(first) {
+        return None;
+    }
+    let end = chars
+        .find(|&(_, c)| !is_id_part(c))
+        .map_or(rest.len(), |(index, _)| index);
+    Some(&rest[..end])
+}
+
+/// JSX text (or an attribute string that needs decoding) with its lines trimmed and joined
+/// and its character references decoded, as Bun's `fix_whitespace_and_decode_jsx_entities`
+/// does: each line break and the white space around it collapse to one space, and lines
+/// of only white space vanish; the first line keeps its leading white space and the last
+/// line its trailing white space.
+fn decode_jsx_text(text: &str) -> Result<PyString, String> {
+    let mut out = StrBuilder::default();
+    let mut written = false;
+    let mut first_non_whitespace = Some(0);
+    let mut after_last_non_whitespace = None;
+    for (index, c) in text.char_indices() {
+        if is_line_terminator(c) {
+            if let (Some(start), Some(end)) = (first_non_whitespace, after_last_non_whitespace) {
+                if written {
+                    out.push_char(' ');
+                }
+                decode_jsx_entities(&text[start..end], &mut out)?;
+                written = true;
+            }
+            first_non_whitespace = None;
+        } else if !is_jsx_whitespace(c) {
+            after_last_non_whitespace = Some(index + c.len_utf8());
+            if first_non_whitespace.is_none() {
+                first_non_whitespace = Some(index);
+            }
+        }
+    }
+    if let Some(start) = first_non_whitespace {
+        if written {
+            out.push_char(' ');
+        }
+        decode_jsx_entities(&text[start..], &mut out)?;
+    }
+    Ok(out.finish())
+}
+
+/// Appends `text` to `out` with its character references (`&amp;`, `&#65;`, `&#x41;`)
+/// decoded; an `&` that starts no known reference stays as written.
+fn decode_jsx_entities(text: &str, out: &mut StrBuilder) -> Result<(), String> {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c == '&'
+            && let Some(length) = rest.find(';')
+            && let Some(code_point) = entity_value(&rest[..length])?
+        {
+            out.push_code_point(code_point);
+            rest = &rest[length + 1..];
+            continue;
+        }
+        out.push_char(c);
+    }
+    Ok(())
+}
+
+/// The code point the character reference `entity` (between `&` and `;`) stands for:
+/// `#` and decimal digits, `#x` and hexadecimal digits, or a name of
+/// [`jsx_entities`]. `None` for an unknown name; a malformed or out-of-range number is
+/// Bun's error.
+fn entity_value(entity: &str) -> Result<Option<u32>, String> {
+    let Some(number) = entity.strip_prefix('#') else {
+        return Ok(jsx_entities::lookup(entity));
+    };
+    let (digits, radix) = match number.strip_prefix('x') {
+        Some(hex) if !hex.is_empty() => (hex, 16),
+        _ => (number, 10),
+    };
+    let too_big = || format!("JSX entity escape is too big: {entity}");
+    match i32::from_str_radix(digits, radix) {
+        Ok(value) => u32::try_from(value)
+            .ok()
+            .filter(|&code_point| code_point <= 0x10_ffff)
+            .map(Some)
+            .ok_or_else(too_big),
+        Err(error) if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) => {
+            Err(too_big())
+        }
+        Err(_) => Err(format!("Invalid JSX entity escape: {entity}")),
+    }
+}
+
 impl<'a> Lexer<'a> {
-    const fn new(src: &'a str) -> Self {
+    /// A lexer for `src`; `jsx` is `Some(typescript)` in a JSX file.
+    fn new(src: &'a str, jsx: Option<bool>) -> Self {
         Self {
             src,
             pos: 0,
             line: 1,
             col: 1,
             newline_before: false,
-            template_brace_depths: Vec::new(),
+            brace_scopes: Vec::new(),
             tokens: Vec::new(),
+            jsx: jsx.is_some(),
+            typescript: jsx == Some(true),
+            jsx_element_end: None,
+            jsx_failures: HashMap::new(),
+            jsx_blame: None,
+            pragmas: JsxPragmas::default(),
         }
     }
 
-    fn run(mut self) -> Result<Vec<Token>, CompileError> {
+    /// Lexes the whole source into `tokens`, ending with [`TokenKind::Eof`].
+    fn run(&mut self) -> Result<(), CompileError> {
         if self.src.starts_with('\u{feff}') {
             self.pos = '\u{feff}'.len_utf8();
         }
@@ -183,11 +498,21 @@ impl<'a> Lexer<'a> {
             let start = self.mark();
             let Some(c) = self.peek() else {
                 self.push(TokenKind::Eof, start);
-                return Ok(self.tokens);
+                return Ok(());
             };
-            let kind = self.scan_token(c, start)?;
-            self.push(kind, start);
+            self.scan_next(c, start)?;
         }
+    }
+
+    /// Lexes the token starting with `c` at `start`, or the whole JSX element starting
+    /// there.
+    fn scan_next(&mut self, c: char, start: Mark) -> Result<(), CompileError> {
+        if c == '<' && self.jsx && self.regex_allowed() && !self.rest().starts_with("<!--") {
+            return self.scan_jsx_or_less_than(start);
+        }
+        let kind = self.scan_token(c, start)?;
+        self.push(kind, start);
+        Ok(())
     }
 
     // ── Cursor ──────────────────────────────────────────────────────────────
@@ -261,17 +586,22 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 '/' if self.byte_at(1) == b'/' => {
+                    self.bump_n(2);
+                    let text_start = self.pos;
                     while self.peek().is_some_and(|c| !is_line_terminator(c)) {
                         self.bump();
                     }
+                    self.scan_pragmas(text_start, false);
                 }
                 '/' if self.byte_at(1) == b'*' => {
                     let start = self.mark();
                     self.bump_n(2);
+                    let text_start = self.pos;
                     loop {
                         match self.peek() {
                             None => return Err(self.error("unterminated comment", start)),
                             Some('*') if self.byte_at(1) == b'/' => {
+                                self.scan_pragmas(text_start, true);
                                 self.bump_n(2);
                                 break;
                             }
@@ -296,6 +626,26 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// In a JSX file, records the pragmas of the comment text from `text_start` to the
+    /// current position (without the comment delimiters).
+    fn scan_pragmas(&mut self, text_start: usize, multi_line: bool) {
+        if !self.jsx {
+            return;
+        }
+        let src = self.src;
+        let mut rest = &src[text_start..self.pos];
+        while let Some(index) = rest.find(['@', '#']) {
+            rest = &rest[index + 1..];
+            // Bun skips the name plus the argument's length, which may stop short of the
+            // argument's end; only the next `@`/`#` after that point matters.
+            let mut consumed = self.pragmas.scan(rest, multi_line).min(rest.len());
+            while !rest.is_char_boundary(consumed) {
+                consumed += 1;
+            }
+            rest = &rest[consumed..];
+        }
+    }
+
     // ── Tokens ──────────────────────────────────────────────────────────────
 
     fn scan_token(&mut self, c: char, start: Mark) -> Result<TokenKind, CompileError> {
@@ -304,8 +654,8 @@ impl<'a> Lexer<'a> {
             '.' if self.byte_at(1).is_ascii_digit() => self.scan_number(start),
             '"' | '\'' => self.scan_string(c, start),
             '`' => self.scan_template(start, true),
-            '}' if self.template_brace_depths.last() == Some(&0) => {
-                self.template_brace_depths.pop();
+            '}' if self.brace_scopes.last() == Some(&BraceScope::Template(0)) => {
+                self.brace_scopes.pop();
                 self.scan_template(start, false)
             }
             '#' => {
@@ -335,8 +685,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Whether a `/` here starts a regular expression rather than a division.
+    /// Whether a `/` here starts a regular expression rather than a division (and, in a
+    /// JSX file, whether a `<` may start a JSX element).
     fn regex_allowed(&self) -> bool {
+        if self.jsx_element_end.is_some_and(|end| end + 1 == self.tokens.len()) {
+            return false;
+        }
         let mut previous = self.tokens.iter().rev();
         let Some(last) = previous.next() else {
             return true;
@@ -359,14 +713,14 @@ impl<'a> Lexer<'a> {
             b'[' => (LBracket, 1),
             b']' => (RBracket, 1),
             b'{' => {
-                if let Some(depth) = self.template_brace_depths.last_mut() {
-                    *depth += 1;
+                if let Some(scope) = self.brace_scopes.last_mut() {
+                    *scope.depth_mut() += 1;
                 }
                 (LBrace, 1)
             }
             b'}' => {
-                if let Some(depth) = self.template_brace_depths.last_mut() {
-                    *depth -= 1;
+                if let Some(scope) = self.brace_scopes.last_mut() {
+                    *scope.depth_mut() -= 1;
                 }
                 (RBrace, 1)
             }
@@ -682,7 +1036,7 @@ impl<'a> Lexer<'a> {
                 Some('$') if self.byte_at(1) == b'{' => {
                     let chunk = self.template_chunk(raw_start, cooked, valid);
                     self.bump_n(2);
-                    self.template_brace_depths.push(0);
+                    self.brace_scopes.push(BraceScope::Template(0));
                     return Ok(if first {
                         TokenKind::TemplateHead(chunk)
                     } else {
@@ -786,6 +1140,361 @@ impl<'a> Lexer<'a> {
             return Err("Unicode escape sequence out of range");
         }
         Ok(value)
+    }
+
+    // ── JSX ─────────────────────────────────────────────────────────────────
+
+    fn save(&self) -> Saved {
+        Saved {
+            mark: self.mark(),
+            newline_before: self.newline_before,
+            brace_scopes: self.brace_scopes.clone(),
+            tokens: self.tokens.len(),
+            jsx_element_end: self.jsx_element_end,
+        }
+    }
+
+    fn restore(&mut self, saved: Saved) {
+        self.pos = saved.mark.pos;
+        self.line = saved.mark.line;
+        self.col = saved.mark.col;
+        self.newline_before = saved.newline_before;
+        self.brace_scopes = saved.brace_scopes;
+        self.tokens.truncate(saved.tokens);
+        self.jsx_element_end = saved.jsx_element_end;
+    }
+
+    /// At a `<` where an expression may start: lexes the JSX element starting there, or a
+    /// plain `<` for a `TypeScript` generic arrow function or when no element lexes there
+    /// (remembering why, see [`Lexed::jsx_failures`]).
+    fn scan_jsx_or_less_than(&mut self, start: Mark) -> Result<(), CompileError> {
+        let offset = start.pos as u32;
+        if !(self.typescript && self.is_ts_arrow_fn_jsx()) && !self.jsx_failures.contains_key(&offset) {
+            let saved = self.save();
+            match self.scan_jsx_element(start) {
+                Ok(()) => {
+                    self.jsx_element_end = Some(self.tokens.len() - 1);
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.restore(saved);
+                    let at_end = &*error.message == UNEXPECTED_END;
+                    let blame = match &self.jsx_blame {
+                        None => true,
+                        Some((_, blamed_at_end)) => self.typescript && *blamed_at_end,
+                    };
+                    if blame {
+                        self.jsx_blame = Some((error.clone(), at_end));
+                    }
+                    self.jsx_failures.insert(offset, error);
+                }
+            }
+        }
+        let kind = self.scan_punctuator(b'<', start)?;
+        self.push(kind, start);
+        Ok(())
+    }
+
+    /// Bun's `isTSArrowFnJSX` at a `<` in a `.tsx` file: whether `<T,`, `<T =` or
+    /// `<T extends X` (optionally `<const T…`, `X` not `=`, `>` or `/`) begins the type
+    /// parameters of a generic arrow function rather than a JSX element.
+    fn is_ts_arrow_fn_jsx(&self) -> bool {
+        let src = self.src;
+        let bytes = src.as_bytes();
+        let mut at = skip_trivia_at(src, self.pos + 1);
+        let mut word = identifier_at(src, at);
+        if word == Some("const") {
+            at = skip_trivia_at(src, at + "const".len());
+            word = identifier_at(src, at);
+        }
+        let Some(name) = word else {
+            return false;
+        };
+        if TokenKind::keyword_from_str(name).is_some() {
+            return false;
+        }
+        at = skip_trivia_at(src, at + name.len());
+        match bytes.get(at) {
+            Some(b',') => true,
+            Some(b'=') => !matches!(bytes.get(at + 1), Some(b'=' | b'>')),
+            _ if identifier_at(src, at) == Some("extends") => {
+                let after = skip_trivia_at(src, at + "extends".len());
+                match bytes.get(after) {
+                    Some(b'=' | b'>') => matches!(bytes.get(after + 1), Some(b'=' | b'>')),
+                    Some(b'/') => bytes.get(after + 1) == Some(&b'='),
+                    _ => true,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Pushes the one-character token `kind` at the current position.
+    fn push_char(&mut self, kind: TokenKind) {
+        let start = self.mark();
+        self.bump();
+        self.push(kind, start);
+    }
+
+    /// Bun's error for a JSX tag missing `what` at the current position.
+    fn jsx_expected(&self, what: &str) -> CompileError {
+        let start = self.mark();
+        match self.peek() {
+            None => self.error(UNEXPECTED_END, start),
+            Some(c) => self.error(format!("Expected {what} but found \"{c}\""), start),
+        }
+    }
+
+    /// Lexes the JSX element or fragment whose `<` is at `start`, through its last `>`.
+    fn scan_jsx_element(&mut self, start: Mark) -> Result<(), CompileError> {
+        self.bump();
+        self.push(TokenKind::JsxTagStart, start);
+        self.scan_jsx_element_rest()
+    }
+
+    /// Lexes a JSX element or fragment after its `<`.
+    fn scan_jsx_element_rest(&mut self) -> Result<(), CompileError> {
+        self.skip_trivia()?;
+        if self.peek() == Some('>') {
+            self.push_char(TokenKind::Gt);
+            return self.scan_jsx_children();
+        }
+        self.scan_jsx_tag_name()?;
+        if self.typescript && self.peek() == Some('<') {
+            self.skip_jsx_type_args()?;
+        }
+        let mut seen_string = false;
+        loop {
+            self.skip_trivia()?;
+            match self.peek() {
+                Some('/') => {
+                    self.push_char(TokenKind::Slash);
+                    self.skip_trivia()?;
+                    return self.expect_jsx_gt();
+                }
+                Some('>') => {
+                    self.push_char(TokenKind::Gt);
+                    return self.scan_jsx_children();
+                }
+                Some('{') => {
+                    self.push_char(TokenKind::LBrace);
+                    self.scan_jsx_expression_container()?;
+                }
+                Some(c) if is_id_start(c) => {
+                    self.scan_jsx_name("identifier")?;
+                    self.skip_trivia()?;
+                    if self.peek() != Some('=') {
+                        continue;
+                    }
+                    self.push_char(TokenKind::Eq);
+                    self.skip_trivia()?;
+                    match self.peek() {
+                        Some(quote @ ('"' | '\'')) => {
+                            self.scan_jsx_string(quote)?;
+                            seen_string = true;
+                        }
+                        Some('{') => {
+                            self.push_char(TokenKind::LBrace);
+                            self.scan_jsx_expression_container()?;
+                        }
+                        _ => return Err(self.jsx_expected("\"{\"")),
+                    }
+                }
+                // `content="say \"hi\""`: the string ended at the escaped quote.
+                Some('\\') if seen_string => {
+                    return Err(self.error(
+                        "Invalid JSX escape - use XML entity codes quotes or pass a JavaScript string instead",
+                        self.mark(),
+                    ));
+                }
+                _ => return Err(self.jsx_expected("\">\"")),
+            }
+        }
+    }
+
+    /// Lexes a tag name (`div`, `A.B.C`, `ns:tag`) and the trivia after it.
+    fn scan_jsx_tag_name(&mut self) -> Result<(), CompileError> {
+        self.scan_jsx_name("JSX element name")?;
+        loop {
+            self.skip_trivia()?;
+            if self.peek() != Some('.') {
+                return Ok(());
+            }
+            self.push_char(TokenKind::Dot);
+            self.skip_trivia()?;
+            self.scan_jsx_name("identifier")?;
+        }
+    }
+
+    /// Lexes a JSX name: an identifier that may contain `-`, optionally `ns:` before it.
+    fn scan_jsx_name(&mut self, what: &str) -> Result<(), CompileError> {
+        let start = self.mark();
+        if !self.peek().is_some_and(is_id_start) {
+            return Err(self.jsx_expected(what));
+        }
+        self.skip_jsx_name_part();
+        if self.peek() == Some(':') {
+            self.bump();
+            if !self.peek().is_some_and(is_id_start) {
+                let raw = &self.src[start.pos..self.pos];
+                return Err(self.error(
+                    format!("Expected identifier after \"{raw}\" in namespaced JSX name"),
+                    start,
+                ));
+            }
+            self.skip_jsx_name_part();
+        }
+        let name = self.src[start.pos..self.pos].into();
+        self.push(TokenKind::JsxName(name), start);
+        Ok(())
+    }
+
+    fn skip_jsx_name_part(&mut self) {
+        while self.peek().is_some_and(|c| is_id_part(c) || c == '-') {
+            self.bump();
+        }
+    }
+
+    fn expect_jsx_gt(&mut self) -> Result<(), CompileError> {
+        if self.peek() != Some('>') {
+            return Err(self.jsx_expected("\">\""));
+        }
+        self.push_char(TokenKind::Gt);
+        Ok(())
+    }
+
+    /// Skips the type arguments after a tag name in `TypeScript` (`<Select<Item> />`).
+    fn skip_jsx_type_args(&mut self) -> Result<(), CompileError> {
+        let mut depth = 0usize;
+        loop {
+            self.skip_trivia()?;
+            let start = self.mark();
+            let Some(c) = self.peek() else {
+                return Err(self.error(UNEXPECTED_END, start));
+            };
+            match self.scan_token(c, start)? {
+                TokenKind::Lt => depth += 1,
+                TokenKind::Shl => depth += 2,
+                TokenKind::Gt => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Lexes the children of an element after its opening tag's `>`, through its closing
+    /// tag's `>`.
+    fn scan_jsx_children(&mut self) -> Result<(), CompileError> {
+        loop {
+            let start = self.mark();
+            match self.peek() {
+                None => return Err(self.error(UNEXPECTED_END, start)),
+                Some('{') => {
+                    self.push_char(TokenKind::LBrace);
+                    self.scan_jsx_expression_container()?;
+                }
+                Some('<') => {
+                    self.push_char(TokenKind::JsxTagStart);
+                    self.skip_trivia()?;
+                    if self.peek() != Some('/') {
+                        self.scan_jsx_element_rest()?;
+                        continue;
+                    }
+                    self.push_char(TokenKind::Slash);
+                    self.skip_trivia()?;
+                    if self.peek() != Some('>') {
+                        self.scan_jsx_tag_name()?;
+                    }
+                    return self.expect_jsx_gt();
+                }
+                Some(_) => self.scan_jsx_text(start)?,
+            }
+        }
+    }
+
+    /// Lexes the text of a child up to the next `{` or `<`. Text that collapses to
+    /// nothing (white space with a line break) yields no token.
+    fn scan_jsx_text(&mut self, start: Mark) -> Result<(), CompileError> {
+        let mut needs_fixing = false;
+        loop {
+            match self.peek() {
+                None => return Err(self.error(UNEXPECTED_END, start)),
+                Some('{' | '<') => break,
+                Some(c) => {
+                    needs_fixing |= c == '&' || c == '\r' || c == '\n' || !c.is_ascii();
+                    self.bump();
+                }
+            }
+        }
+        let src = self.src;
+        let text = &src[start.pos..self.pos];
+        let value = if needs_fixing {
+            decode_jsx_text(text).map_err(|message| self.error(message, start))?
+        } else {
+            PyString::from_utf8(text.to_owned())
+        };
+        if !value.as_py_str().is_empty() {
+            self.push(TokenKind::JsxText(value), start);
+        }
+        Ok(())
+    }
+
+    /// Lexes a JSX attribute string at its opening `quote`. Backslashes escape nothing;
+    /// entities are decoded (and line breaks collapsed) only when the string holds `&`, a
+    /// non-ASCII character, or a backslash before `u`, a tab, form feed, vertical tab,
+    /// backspace or NUL, as in Bun.
+    fn scan_jsx_string(&mut self, quote: char) -> Result<(), CompileError> {
+        let start = self.mark();
+        self.bump();
+        let text_start = self.pos;
+        let mut needs_decode = false;
+        let mut after_backslash = false;
+        loop {
+            match self.peek() {
+                None => return Err(self.error("unterminated string literal", start)),
+                Some(c) if c == quote => break,
+                Some(c) => {
+                    needs_decode |= c == '&'
+                        || !c.is_ascii()
+                        || (after_backslash
+                            && matches!(c, 'u' | '\t' | '\u{b}' | '\u{c}' | '\u{8}' | '\0'));
+                    after_backslash = c == '\\';
+                    self.bump();
+                }
+            }
+        }
+        let src = self.src;
+        let text = &src[text_start..self.pos];
+        self.bump();
+        let value = if needs_decode {
+            decode_jsx_text(text).map_err(|message| self.error(message, start))?
+        } else {
+            PyString::from_utf8(text.to_owned())
+        };
+        self.push(TokenKind::Str(value), start);
+        Ok(())
+    }
+
+    /// Lexes the tokens of a JSX expression container after its `{`, through its `}`.
+    fn scan_jsx_expression_container(&mut self) -> Result<(), CompileError> {
+        self.brace_scopes.push(BraceScope::JsxContainer(0));
+        loop {
+            self.skip_trivia()?;
+            let start = self.mark();
+            match self.peek() {
+                None => return Err(self.error(UNEXPECTED_END, start)),
+                Some('}') if self.brace_scopes.last() == Some(&BraceScope::JsxContainer(0)) => {
+                    self.brace_scopes.pop();
+                    self.push_char(TokenKind::RBrace);
+                    return Ok(());
+                }
+                Some(c) => self.scan_next(c, start)?,
+            }
+        }
     }
 
     // ── Regular expressions ─────────────────────────────────────────────────
@@ -1153,5 +1862,128 @@ cont""#),
         assert!(lex("a <!-- b").is_err());
         assert!(lex("a\n--> b").is_err());
         assert_eq!(kinds("x-->y"), vec![ident("x"), MinusMinus, Gt, ident("y"), Eof]);
+    }
+
+    fn jsx_kinds(source: &str, typescript: bool) -> Vec<TokenKind> {
+        lex_jsx(source, typescript)
+            .unwrap_or_else(|err| panic!("lex {source:?}: {err}"))
+            .tokens
+            .into_iter()
+            .map(|token| token.kind)
+            .collect()
+    }
+
+    fn text(value: &str) -> TokenKind {
+        JsxText(PyString::from_utf8(value.to_owned()))
+    }
+
+    fn string(value: &str) -> TokenKind {
+        Str(PyString::from_utf8(value.to_owned()))
+    }
+
+    fn name(value: &str) -> TokenKind {
+        JsxName(value.into())
+    }
+
+    #[test]
+    fn jsx_elements() {
+        assert_eq!(
+            jsx_kinds("x = <a-b c:d=\"q\" {...e}>it's {y}<br />\n </a-b> / 2", false),
+            vec![
+                ident("x"),
+                Eq,
+                JsxTagStart,
+                name("a-b"),
+                name("c:d"),
+                Eq,
+                string("q"),
+                LBrace,
+                Ellipsis,
+                ident("e"),
+                RBrace,
+                Gt,
+                text("it's "),
+                LBrace,
+                ident("y"),
+                RBrace,
+                JsxTagStart,
+                name("br"),
+                Slash,
+                Gt,
+                JsxTagStart,
+                Slash,
+                name("a-b"),
+                Gt,
+                // After an element, `/` divides.
+                Slash,
+                Int(2),
+                Eof,
+            ]
+        );
+        // Attribute strings have no escapes; templates nest inside containers.
+        assert_eq!(
+            jsx_kinds("<a b='c\\' d={`${1}`}>{`}`}</a>", false),
+            vec![
+                JsxTagStart,
+                name("a"),
+                name("b"),
+                Eq,
+                string("c\\"),
+                name("d"),
+                Eq,
+                LBrace,
+                TemplateHead(TemplateChunk { cooked: Some(PyString::new()), raw: "".into() }),
+                Int(1),
+                TemplateTail(TemplateChunk { cooked: Some(PyString::new()), raw: "".into() }),
+                RBrace,
+                Gt,
+                LBrace,
+                TemplateNoSub(TemplateChunk {
+                    cooked: Some(PyString::from_utf8("}".to_owned())),
+                    raw: "}".into()
+                }),
+                RBrace,
+                JsxTagStart,
+                Slash,
+                name("a"),
+                Gt,
+                Eof,
+            ]
+        );
+        // `<` after an operand compares; in a `.tsx` file `<T,>` starts a generic arrow.
+        assert_eq!(jsx_kinds("a <b", false), vec![ident("a"), Lt, ident("b"), Eof]);
+        assert_eq!(
+            jsx_kinds("<T,>(x) => x", true),
+            vec![Lt, ident("T"), Comma, Gt, LParen, ident("x"), RParen, Arrow, ident("x"), Eof]
+        );
+        assert_eq!(jsx_kinds("<T extends U>(x) => x", true)[0], Lt);
+        assert_eq!(jsx_kinds("<T extends>x</T>", true)[0], JsxTagStart);
+        // A `<` that is no element stays a plain `<`, remembering why.
+        let lexed = lex_jsx("type F = <T>(x: T) => T;", true).unwrap();
+        assert_eq!(lexed.tokens[3].kind, Lt);
+        assert_eq!(&*lexed.jsx_failures[&9].message, UNEXPECTED_END);
+    }
+
+    #[test]
+    fn jsx_pragmas() {
+        let pragmas = |source: &str| lex_jsx(source, false).unwrap().pragmas;
+        assert_eq!(
+            pragmas("/** @jsx h.c @jsxFrag F */\n// #jsxImportSource preact\n/* @jsxRuntime classic*/"),
+            JsxPragmas {
+                factory: Some("h.c".into()),
+                fragment: Some("F".into()),
+                runtime: Some("classic".into()),
+                import_source: Some("preact".into()),
+            }
+        );
+        // An argument needs white space before it, and a block comment's runs on.
+        assert_eq!(pragmas("// @jsx\n// @jsxRuntimeX y").factory, None);
+        assert_eq!(pragmas("/* @jsxRuntime classic\n */").runtime, Some("classic\n".into()));
+        // A later pragma without white space after its name is none; with white space but
+        // no argument it unsets the earlier one.
+        assert_eq!(pragmas("// @jsx h\n// @jsx").factory, Some("h".into()));
+        assert_eq!(pragmas("// @jsx h\n// @jsx ").factory, None);
+        assert_eq!(lex_jsx("x // @jsx h", false).map(|lexed| lexed.pragmas.factory), Ok(Some("h".into())));
+        assert_eq!(lex("// @jsx h").map(|tokens| tokens.len()), Ok(1));
     }
 }

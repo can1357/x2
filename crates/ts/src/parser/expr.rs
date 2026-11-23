@@ -375,7 +375,8 @@ impl Parser {
             TokenKind::LParen => skip_balanced(&self.tokens, self.pos).is_some_and(|end| {
                 matches!(self.tokens[end].kind, TokenKind::Arrow | TokenKind::Colon)
             }),
-            TokenKind::Lt => true,
+            // A `<` that failed to lex as JSX is reported as such, not tried as an arrow.
+            TokenKind::Lt => self.jsx_failure_here().is_none(),
             _ => false,
         };
         if !may_be_arrow {
@@ -670,6 +671,13 @@ impl Parser {
                 Ok(Expr::Await(Box::new(arg), self.finish(start)))
             }
             TokenKind::Lt => {
+                // A JSX file has no type assertions: this `<` failed to lex as JSX.
+                if let Some(error) = self.jsx_failure_here() {
+                    return Err(error);
+                }
+                if self.jsx.is_some() {
+                    return Err(self.unexpected());
+                }
                 // `<T>expr`: a type assertion, erased.
                 self.typescript_only("type assertions")?;
                 self.advance();
@@ -959,6 +967,7 @@ impl Parser {
                 return Ok(expr);
             }
             TokenKind::Import => return self.parse_import_expr(),
+            TokenKind::JsxTagStart => return self.parse_jsx_element(),
             TokenKind::PrivateIdent(_) => {
                 return Err(self.error_here(
                     "a private name is only valid in a member access or `#x in obj`",
@@ -985,11 +994,13 @@ impl Parser {
         }
         self.expect(&TokenKind::LParen)?;
         let specifier = self.with_in(true, Self::parse_assignment)?;
+        let mut options = None;
         if self.eat(&TokenKind::Comma) && !self.at(&TokenKind::RParen) {
-            return Err(self.error_here("import options are not supported"));
+            options = Some(Box::new(self.with_in(true, Self::parse_assignment)?));
+            self.eat(&TokenKind::Comma);
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(Expr::ImportCall(Box::new(specifier), self.finish(start)))
+        Ok(Expr::ImportCall(Box::new(specifier), options, self.finish(start)))
     }
 
     /// A template literal starting at the current token, optionally tagged.

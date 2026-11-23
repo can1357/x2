@@ -23,6 +23,10 @@
 //! - **Template literals** are split at `${`/`}` into [`TokenKind::TemplateHead`],
 //!   [`TokenKind::TemplateMiddle`] and [`TokenKind::TemplateTail`] pieces (or one
 //!   [`TokenKind::TemplateNoSub`]), with the substitution expressions' tokens in between.
+//! - **JSX** (`.tsx`, `.jsx` and `.js` files) is lexed whole where an expression may start:
+//!   an element arrives as [`TokenKind::JsxTagStart`], [`TokenKind::JsxName`]s, `.`, `=`,
+//!   attribute strings ([`TokenKind::Str`]), `/`, `>`, [`TokenKind::JsxText`] children,
+//!   and the ordinary tokens of each `{…}` expression container between `{` and `}`.
 
 use std::fmt;
 
@@ -330,6 +334,16 @@ pub enum TokenKind {
     /// `@`
     At,
 
+    // ── JSX ─────────────────────────────────────────────────────────────────
+    /// The `<` opening a JSX element, fragment or closing tag (`<div`, `<>`, `</div>`).
+    JsxTagStart,
+    /// A name inside a JSX tag: the tag name or one part of a member tag (`A.B`), or an
+    /// attribute name. It may contain `-` and one `ns:` prefix (`data-x`, `xlink:href`).
+    JsxName(Box<str>),
+    /// The text between JSX tags and expression containers, with entities decoded and
+    /// line breaks collapsed as Babel does; never empty.
+    JsxText(PyString),
+
     /// End of input; always the last token, exactly once.
     Eof,
 }
@@ -587,6 +601,8 @@ impl TokenKind {
                 | Self::RBracket
                 | Self::PlusPlus
                 | Self::MinusMinus
+                | Self::JsxName(_)
+                | Self::JsxText(_)
         )
     }
 }
@@ -643,6 +659,9 @@ impl fmt::Display for TokenKind {
             | Self::TemplateMiddle(_)
             | Self::TemplateTail(_) => f.write_str("template literal"),
             Self::Regex { .. } => f.write_str("regular expression"),
+            Self::JsxTagStart => f.write_str("`<`"),
+            Self::JsxName(name) => write!(f, "JSX name `{name}`"),
+            Self::JsxText(_) => f.write_str("JSX text"),
             Self::Eof => f.write_str("end of input"),
             _ => unreachable!("keywords and punctuators are spelled above"),
         }

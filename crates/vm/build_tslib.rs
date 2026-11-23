@@ -62,7 +62,7 @@ fn write_table(out: &Path, modules: &[(String, PathBuf)]) -> Result<(), Box<dyn 
     let mut table = String::from("&[\n");
     for (index, (name, path)) in modules.iter().enumerate() {
         let source = fs::read_to_string(path)?;
-        let unit = ts::compile_module(&source, name)
+        let unit = ts::compile_module(&source, name, &ts::JsxOptions::default())
             .map_err(|error| format!("{}:{}:{}: {}", path.display(), error.line, error.column, error.message))?;
         let file = format!("tslib-{index}.x2c");
         fs::write(out.join(&file), compiler::cache::encode(&unit))?;

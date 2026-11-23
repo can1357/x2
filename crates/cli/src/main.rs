@@ -49,7 +49,7 @@ const USAGE: &str = "usage: x2 --dump=tokens|ast|ast-pos|sym|bc|live FILE.py\n  
 const WASM_USAGE: &str = "usage: x2 --wasm-dump=asm FILE.wasm";
 
 /// The extensions of the files `--dump=bc|live` compiles as `TypeScript`/`JavaScript`.
-const TS_EXTENSIONS: [&str; 6] = ["ts", "mts", "cts", "js", "mjs", "cjs"];
+const TS_EXTENSIONS: [&str; 8] = ["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx"];
 
 /// Timed passes over the file set; the fastest one is reported.
 const THROUGHPUT_ROUNDS: usize = 5;
@@ -415,7 +415,7 @@ fn dump_bytecode(raw: &[u8], filename: &str, live: bool) -> Result<String, Synta
                 Span::default(),
             )
         })?;
-        ts::compile_module(source, filename).map_err(|error| {
+        ts::compile_module(source, filename, &ts::JsxOptions::default()).map_err(|error| {
             SyntaxError::new(
                 SyntaxErrorKind::Syntax,
                 error.message,

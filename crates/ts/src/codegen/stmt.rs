@@ -9,19 +9,34 @@
 use std::cmp::Ordering;
 
 use abi::{BranchSense, CmpFlags, CmpOp, Op};
-use compiler::build::{Count, Emitter, Flags, Label, Reg, Scratch, SlotSet, UnitMeta};
+use compiler::build::{Count, Flags, Label, Reg};
 use compiler::opflags::{
-    JS_BR_CMP_SEQ, JS_BR_IF_TRUE, JS_OP_ADD, JsControlOp, JsPrivateOp, MAKE_CELL_LAZY_NEXT,
+    JS_BR_CMP_SEQ, JS_OP_ADD, JsControlOp, JsPrivateOp, MAKE_CELL_LAZY_NEXT,
     RAISE_EXC, RAISE_JS,
 };
-use compiler::{CodeFlags, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location};
+use compiler::{Constant, Int, Intrinsic, IterSite, Location};
 
 use super::{Block, BlockKind, Callee, ClassRef, Cx, Storage, Val, number_constant};
 use crate::ast::{
     CatchClause, EnumMember, ExportDecl, Expr, ForEachLeft, ForInit, Pattern,
     Span, Stmt, SwitchCase, VarDeclarator, VarKind,
 };
-use crate::scope::{BlockKey, EnumValue};
+use crate::ast::ImportSpecifier;
+use crate::scope::{self, BlockKey, EnumValue};
+
+/// One module request ([`Cx::module_requests`]): an `import` or `export … from` statement.
+pub(crate) struct ModuleRequest<'a> {
+    /// The statement's `span.start`.
+    pub start: u32,
+    /// The module specifier.
+    pub source: &'a str,
+    /// The `type` import attribute.
+    pub with_type: Option<&'a str>,
+    /// The names this module imports from it (`default` for a default import).
+    pub import_checks: Vec<&'a str>,
+    /// The names this module re-exports from it with `export { … } from`.
+    pub reexport_checks: Vec<&'a str>,
+}
 
 /// The left side of a `for…in`/`for…of`.
 type ForLeft<'a> = &'a ForEachLeft;
@@ -335,31 +350,254 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Runs the module's imports before evaluating its body. A local named/default read
-    /// follows the source module; re-export mirrors still snapshot at initialization.
-    pub(crate) fn module_imports(&mut self, stmts: &'a [Stmt]) {
+    /// The module's requests in source order ([`ModuleRequest`]): each `import` declaration
+    /// that runs (in `TypeScript`, one whose specifiers are all unused is elided, as `tsc`
+    /// and Bun elide it) and each `export … from`.
+    pub(crate) fn module_requests(&self, stmts: &'a [Stmt]) -> Vec<ModuleRequest<'a>> {
         let t = self.t;
+        let typescript = crate::Dialect::of_filename(self.filename) == crate::Dialect::TypeScript;
+        let mut requests = Vec::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Import(decl) => {
+                    let bindings = t.imports.get(&decl.span.start).map_or(&[][..], Vec::as_slice);
+                    let used = |binding: usize| t.bindings[binding].referenced;
+                    if typescript && !decl.specifiers.is_empty() && !bindings.iter().any(|&binding| used(binding)) {
+                        continue;
+                    }
+                    let mut checks = Vec::new();
+                    for (index, specifier) in decl.specifiers.iter().enumerate() {
+                        if typescript && bindings.get(index).is_some_and(|&binding| !used(binding)) {
+                            continue;
+                        }
+                        match specifier {
+                            ImportSpecifier::Default(_) => checks.push("default"),
+                            ImportSpecifier::Named { imported, .. } => checks.push(&**imported),
+                            ImportSpecifier::Namespace(_) => {}
+                        }
+                    }
+                    requests.push(ModuleRequest {
+                        start: decl.span.start,
+                        source: &*decl.source,
+                        with_type: decl.with_type.as_deref(),
+                        import_checks: checks,
+                        reexport_checks: Vec::new(),
+                    });
+                }
+                Stmt::Export(
+                    ExportDecl::Named { decl: None, specifiers, source: Some(source), with_type },
+                    span,
+                ) => requests.push(ModuleRequest {
+                    start: span.start,
+                    source: &**source,
+                    with_type: with_type.as_deref(),
+                    import_checks: Vec::new(),
+                    reexport_checks: specifiers.iter().map(|specifier| &*specifier.local).collect(),
+                }),
+                Stmt::Export(ExportDecl::All { source, with_type, .. }, span) => requests.push(ModuleRequest {
+                    start: span.start,
+                    source: &**source,
+                    with_type: with_type.as_deref(),
+                    import_checks: Vec::new(),
+                    reexport_checks: Vec::new(),
+                }),
+                _ => {}
+            }
+        }
+        requests
+    }
+
+    /// The module record's prologue: `JsImport("internal:module", meta)` registers the
+    /// module's export table before any of its imports runs, so a cyclic importer already
+    /// sees every export name. `meta` is the constant tuple
+    /// `(local, indirect, stars, requests, flags)`:
+    ///
+    /// - `local`: the exported names stored as module globals (declarations, `export { a as
+    ///   b }` mirrors, `default`);
+    /// - `indirect`: `(exported, request, imported)` for `export { a as b } from`, `export *
+    ///   as ns from` (`imported` is `None`: the namespace) and `export { x }` of an imported
+    ///   binding;
+    /// - `stars`: the requests of `export * from`;
+    /// - `requests`: `(specifier, type, imported names, re-exported names)` per request, the
+    ///   names the link step checks exist;
+    /// - `flags`: bit 0 when the source names `require`, which Bun gives an ES module.
+    pub(crate) fn module_prologue(&mut self, stmts: &'a [Stmt]) {
+        let t = self.t;
+        let requests = self.module_requests(stmts);
+        let request_of = |start: u32| requests.iter().position(|request| request.start == start);
+        let module_binding = |name: &str| {
+            t.funcs[scope::MODULE]
+                .body_bindings
+                .iter()
+                .copied()
+                .find(|&binding| *t.bindings[binding].name == *name && t.bindings[binding].owner == scope::MODULE)
+        };
+        // Local names imported, with their request and imported name (`None`: namespace).
+        let mut imported: Vec<(&'a str, usize, Option<&'a str>)> = Vec::new();
         for stmt in stmts {
             let Stmt::Import(decl) = stmt else { continue };
-            let bindings = t.imports.get(&decl.span.start).map_or(&[][..], Vec::as_slice);
-            let used = |binding: usize| t.bindings[binding].referenced;
-            if !decl.specifiers.is_empty() && !bindings.iter().any(|&binding| used(binding)) {
-                continue;
-            }
-            self.set_loc(decl.span);
-            let module = self.alloc();
-            self.import_module(&decl.source, module);
-            for &binding in bindings {
-                if !used(binding) {
-                    continue;
+            let Some(request) = request_of(decl.span.start) else { continue };
+            for specifier in &decl.specifiers {
+                match specifier {
+                    ImportSpecifier::Default(local) => imported.push((&**local, request, Some("default"))),
+                    ImportSpecifier::Namespace(local) => imported.push((&**local, request, None)),
+                    ImportSpecifier::Named { imported: name, local } => imported.push((&**local, request, Some(&**name))),
                 }
-                // A local named import binds the source module, not the value it happens
-                // to export now. The read performs the property lookup.
-                self.store_binding_storage(binding, module);
-                if !t.bindings[binding].mirrors.is_empty() {
-                    let value = self.load_binding(binding);
-                    self.store_mirrors(binding, value.reg);
-                    self.free(value);
+            }
+        }
+        let mut local: Vec<&'a str> = Vec::new();
+        let mut indirect: Vec<(&'a str, usize, Option<&'a str>)> = Vec::new();
+        let mut stars: Vec<usize> = Vec::new();
+        for stmt in stmts {
+            let Stmt::Export(decl, span) = stmt else { continue };
+            match decl {
+                ExportDecl::Named { decl: Some(decl), .. } => {
+                    let mut names = Vec::new();
+                    scope::declared_names(decl, &mut names);
+                    for name in names {
+                        if module_binding(name).is_some_and(|binding| t.bindings[binding].global) {
+                            local.push(name);
+                        }
+                    }
+                }
+                ExportDecl::Named { decl: None, specifiers, source: None, .. } => {
+                    for specifier in specifiers {
+                        if let Some(&(_, request, name)) =
+                            imported.iter().find(|(name, _, _)| *name == &*specifier.local)
+                        {
+                            indirect.push((&*specifier.exported, request, name));
+                        } else if module_binding(&specifier.local).is_some() {
+                            local.push(&*specifier.exported);
+                        }
+                    }
+                }
+                ExportDecl::Named { decl: None, specifiers, source: Some(_), .. } => {
+                    let Some(request) = request_of(span.start) else { continue };
+                    for specifier in specifiers {
+                        indirect.push((&*specifier.exported, request, Some(&*specifier.local)));
+                    }
+                }
+                ExportDecl::All { alias, .. } => {
+                    let Some(request) = request_of(span.start) else { continue };
+                    match alias {
+                        Some(alias) => indirect.push((&**alias, request, None)),
+                        None => stars.push(request),
+                    }
+                }
+                ExportDecl::DefaultExpr(_) | ExportDecl::DefaultFunc(_) | ExportDecl::DefaultClass(_) => {
+                    local.push("default");
+                }
+                ExportDecl::Named { .. } | ExportDecl::Declare(_) => {}
+            }
+        }
+        local.sort_unstable();
+        local.dedup();
+        let local = local.into_iter().map(|name| self.str_const(name)).collect();
+        let local = self.e().constant(Constant::Tuple(local));
+        let indirect = indirect
+            .into_iter()
+            .map(|(exported, request, name)| {
+                let fields = [
+                    self.str_const(exported),
+                    self.e().constant(Constant::Int(Int::Small(request as i64))),
+                    match name {
+                        Some(name) => self.str_const(name),
+                        None => self.e().constant(Constant::None),
+                    },
+                ];
+                self.e().constant(Constant::Tuple(fields.into()))
+            })
+            .collect();
+        let indirect = self.e().constant(Constant::Tuple(indirect));
+        let stars = stars.into_iter().map(|request| self.e().constant(Constant::Int(Int::Small(request as i64)))).collect();
+        let stars = self.e().constant(Constant::Tuple(stars));
+        let requests = requests
+            .iter()
+            .map(|request| {
+                let names = |cx: &mut Self, names: &[&str]| {
+                    let names = names.iter().map(|name| cx.str_const(name)).collect();
+                    cx.e().constant(Constant::Tuple(names))
+                };
+                let fields = [
+                    self.str_const(request.source),
+                    match request.with_type {
+                        Some(kind) => self.str_const(kind),
+                        None => self.e().constant(Constant::None),
+                    },
+                    names(self, &request.import_checks),
+                    names(self, &request.reexport_checks),
+                ];
+                self.e().constant(Constant::Tuple(fields.into()))
+            })
+            .collect();
+        let requests = self.e().constant(Constant::Tuple(requests));
+        let flags = i64::from(self.source.contains("require"));
+        let flags = self.e().constant(Constant::Int(Int::Small(flags)));
+        let meta = self.e().constant(Constant::Tuple([local, indirect, stars, requests, flags].into()));
+        let args = self.regs().reserve(2);
+        self.load_str(args, "internal:module");
+        self.e().ad(Op::LOAD_CONST, args.offset(1), meta);
+        let result = self.alloc();
+        self.call_with(Callee::Intrinsic(Intrinsic::JsImport), &[args, args.offset(1)], result);
+        self.free_reg(result);
+        self.regs().release_to(args);
+    }
+
+    /// Runs the module's requests in source order before evaluating its body: each module is
+    /// imported, then linked into this module's record (`JsImport("internal:link", module,
+    /// index)`, which checks the names this module imports from it and records it for the
+    /// re-exports and `export *` that go through it). A local import binding holds the
+    /// imported namespace; its reads look the name up there, so they are live.
+    pub(crate) fn module_imports(&mut self, stmts: &'a [Stmt]) {
+        let t = self.t;
+        let requests = self.module_requests(stmts);
+        for (index, request) in requests.iter().enumerate() {
+            let stmt = stmts.iter().find(|stmt| stmt.span().start == request.start).expect("request statement");
+            self.set_loc(stmt.span());
+            let module = self.alloc();
+            self.import_module_with(request.source, request.with_type, module);
+            let args = self.regs().reserve(3);
+            self.load_str(args, "internal:link");
+            self.e().ad(Op::MOVE, args.offset(1), module);
+            self.load_int(args.offset(2), index as i64);
+            let linked = self.alloc();
+            self.call_with(
+                Callee::Intrinsic(Intrinsic::JsImport),
+                &[args, args.offset(1), args.offset(2)],
+                linked,
+            );
+            self.free_reg(linked);
+            self.regs().release_to(args);
+            if let Stmt::Import(decl) = stmt {
+                let bindings = t.imports.get(&decl.span.start).map_or(&[][..], Vec::as_slice);
+                for (&binding, specifier) in bindings.iter().zip(&decl.specifiers) {
+                    if !t.bindings[binding].referenced {
+                        continue;
+                    }
+                    // A local import binds where the export lives, not the value it holds
+                    // now: each read performs the property lookup, so it stays live.
+                    let imported = match specifier {
+                        ImportSpecifier::Default(_) => Some("default"),
+                        ImportSpecifier::Named { imported, .. } => Some(&**imported),
+                        ImportSpecifier::Namespace(_) => None,
+                    };
+                    let Some(imported) = imported else {
+                        self.store_binding_storage(binding, module);
+                        continue;
+                    };
+                    let args = self.regs().reserve(3);
+                    self.load_str(args, "internal:binding");
+                    self.e().ad(Op::MOVE, args.offset(1), module);
+                    self.load_str(args.offset(2), imported);
+                    let holder = self.alloc();
+                    self.call_with(
+                        Callee::Intrinsic(Intrinsic::JsImport),
+                        &[args, args.offset(1), args.offset(2)],
+                        holder,
+                    );
+                    self.store_binding_storage(binding, holder);
+                    self.free_reg(holder);
+                    self.regs().release_to(args);
                 }
             }
             self.free_reg(module);
@@ -399,7 +637,7 @@ impl<'a> Cx<'a> {
             }
             Stmt::EnumDecl { members, span, .. } => self.enum_decl(members, *span),
             Stmt::NamespaceDecl { name, body, span } => self.namespace_decl(name, body, *span),
-            Stmt::Export(decl, span) => self.export(decl, *span),
+            Stmt::Export(decl, _) => self.export(decl),
             Stmt::Expr(expr, _) => self.expr_discard(expr),
             Stmt::Return(value, span) => self.return_stmt(value.as_ref(), *span),
             Stmt::Throw(value, _) => {
@@ -1394,27 +1632,16 @@ impl<'a> Cx<'a> {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    fn export(&mut self, decl: &'a ExportDecl, span: Span) {
+    fn export(&mut self, decl: &'a ExportDecl) {
         match decl {
             ExportDecl::Named {
                 decl: Some(decl), ..
             } => self.stmt(decl),
-            ExportDecl::Named {
-                decl: None,
-                specifiers,
-                source: Some(source),
-            } => {
-                let module = self.alloc();
-                self.import_module(source, module);
-                for specifier in specifiers {
-                    let value = self.alloc();
-                    self.get_prop(value, module, &specifier.local);
-                    self.store_global(value, &specifier.exported);
-                    self.free_reg(value);
-                }
-                self.free_reg(module);
-            }
-            ExportDecl::Named { .. } | ExportDecl::DefaultFunc(_) | ExportDecl::Declare(_) => {}
+            // Re-exports are linked by the module prologue and `module_imports`.
+            ExportDecl::Named { .. }
+            | ExportDecl::All { .. }
+            | ExportDecl::DefaultFunc(_)
+            | ExportDecl::Declare(_) => {}
             ExportDecl::DefaultExpr(expr) => {
                 let value = self.alloc();
                 self.expr_named(expr, value, Some("default"));
@@ -1439,91 +1666,7 @@ impl<'a> Cx<'a> {
                 self.store_global(value, "default");
                 self.free_reg(value);
             }
-            ExportDecl::All {
-                alias: Some(alias),
-                source,
-            } => {
-                let module = self.alloc();
-                self.import_module(source, module);
-                self.store_global(module, alias);
-                self.free_reg(module);
-            }
-            ExportDecl::All {
-                alias: None,
-                source,
-            } => self.export_star(source, span),
         }
-    }
-
-    /// `export * from "m"`: copies every export of `m` but `default` (and dunder names)
-    /// into this module's namespace, found through a function's `__globals__`.
-    #[allow(
-        clippy::cognitive_complexity,
-        reason = "one arm per syntax form keeps each construct's lowering in one place"
-    )]
-    fn export_star(&mut self, source: &str, span: Span) {
-        let mark = self.regs().top();
-        let module = self.alloc();
-        self.import_module(source, module);
-        let globals = self.alloc();
-        let mut emit = Emitter::new(SlotSet::empty(0), SlotSet::empty(0), Scratch::default());
-        emit.set_location(Location::line(span.line));
-        emit.ad(Op::ENTER, (), ());
-        emit.ad(Op::RETURN_NONE, (), ());
-        let (probe, _) = emit.finish(UnitMeta {
-            name: "<export*>".into(),
-            qualname: "<export*>".into(),
-            filename: self.filename.into(),
-            first_line: span.line,
-            flags: CodeFlags::OPTIMIZED | CodeFlags::NEWLOCALS | CodeFlags::JS,
-            argcount: 0,
-            posonly: 0,
-            kwonly: 0,
-            nlocals: 0,
-            framesize: 0,
-            slot_names: Vec::new(),
-            docstring: None,
-            js_length: 0,
-            js_source: None,
-        });
-        let code = self.e().code(probe);
-        let base = self.regs().top();
-        let spec = self.e().constant(Constant::Function(FunctionSpec {
-            inputs: FunctionInputs::empty(),
-            base: base.index(),
-            cells: 0,
-        }));
-        self.e().abc(Op::MAKE_FUNCTION, globals, code, spec);
-        self.get_prop(globals, globals, "__globals__");
-        let keys = self.alloc();
-        self.call_with(Callee::Intrinsic(Intrinsic::JsEnumKeys), &[module], keys);
-        self.free_reg(keys);
-        let iterator = self.alloc();
-        let site = self.e().iter_site(IterSite::For);
-        self.e().adx(Op::GET_ITER, iterator, keys, site);
-        let key = self.alloc();
-        let body = self.e().loop_label();
-        let next = self.label();
-        self.e().jump_hidden(next);
-        self.bind(body);
-        let skip = self.alloc();
-        self.load_str(skip, "default");
-        let flags = (JS_BR_CMP_SEQ << 1) | 1;
-        self.e().abcx(Op::JS_BR_CMP, key, skip, Flags(flags), next);
-        self.load_str(skip, "__");
-        let dunder = self.alloc();
-        self.call_method_regs(key, "startsWith", &[skip], dunder);
-        self.e()
-            .abcx(Op::JS_BR_TRUTHY, dunder, Flags(JS_BR_IF_TRUE), (), next);
-        self.free_reg(dunder);
-        self.free_reg(skip);
-        let value = self.alloc();
-        self.get_elem(value, module, key);
-        self.set_elem(value, globals, key);
-        self.free_reg(value);
-        self.bind(next);
-        self.e().abcx(Op::ITER_NEXT, key, iterator, site, body);
-        self.regs().release_to(mark);
     }
 }
 

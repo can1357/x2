@@ -154,7 +154,7 @@ pub fn mutates_locals(expr: &Expr) -> bool {
         Expr::Unary { arg, .. } | Expr::Await(arg, _) | Expr::OptionalChain(arg, _) => {
             mutates_locals(arg)
         }
-        Expr::ImportCall(arg, _) => mutates_locals(arg),
+        Expr::ImportCall(arg, options, _) => mutates_locals(arg) || options.as_deref().is_some_and(mutates_locals),
         Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
             mutates_locals(left) || mutates_locals(right)
         }
@@ -438,23 +438,23 @@ impl<'a> Cx<'a> {
             }
             Expr::NewTarget(_) => self.load_undefined(dst),
             Expr::ImportMeta(_) => {
-                let pair = self.regs().reserve(2);
-                self.load_str(pair, "url");
-                let filename = self.filename;
-                self.load_str(pair.offset(1), filename);
-                self.e().abc(Op::BUILD_DICT, dst, pair, Count(1));
-                self.regs().release_to(pair);
+                // The module's `ImportMeta` object, created once per module by the runtime.
+                let spec = self.alloc();
+                self.load_str(spec, "internal:meta");
+                self.call_with(Callee::Intrinsic(Intrinsic::JsImport), &[spec], dst);
+                self.free_reg(spec);
             }
-            Expr::ImportCall(arg, _) => {
-                let args = self.regs().reserve(2);
+            Expr::ImportCall(arg, options, _) => {
+                let count = if options.is_some() { 3 } else { 2 };
+                let args = self.regs().reserve(count);
                 self.expr_to(arg, args);
                 let filename = self.filename;
                 self.load_str(args.offset(1), filename);
-                self.call_with(
-                    Callee::Intrinsic(Intrinsic::JsImportAsync),
-                    &[args, args.offset(1)],
-                    dst,
-                );
+                if let Some(options) = options {
+                    self.expr_to(options, args.offset(2));
+                }
+                let regs = [args, args.offset(1), args.offset(2)];
+                self.call_with(Callee::Intrinsic(Intrinsic::JsImportAsync), &regs[..count as usize], dst);
                 self.regs().release_to(args);
             }
             Expr::PrivateIn { right, span, .. } => {

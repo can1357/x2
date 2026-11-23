@@ -1231,15 +1231,21 @@ pub fn compile_module(
     })
 }
 
-/// Caches a JS or TS unit separately from Python, invalidating it when TS lowering changes.
+/// Caches a JS or TS unit separately from Python, invalidating it when TS lowering changes
+/// or `variant` (what else shapes the output, such as the JSX options) differs.
 pub(crate) fn compile_ts_module(
     vm: &mut VmThread,
     path: &Path,
     filename: &str,
+    variant: &[u8],
     compile: impl FnOnce(&mut VmThread) -> PyResult<CodeUnit>,
 ) -> PyResult<Blob> {
     const CODEGEN: [u8; 8] = *include_bytes!(concat!(env!("OUT_DIR"), "/ts-codegen.hash"));
-    compile_cached(vm, path, filename, Options::default(), Some(CODEGEN), compile)
+    let mut fingerprint = Vec::with_capacity(CODEGEN.len() + 4 + variant.len());
+    fingerprint.extend_from_slice(&CODEGEN);
+    fingerprint.extend_from_slice(&u32::try_from(variant.len()).unwrap_or(u32::MAX).to_le_bytes());
+    fingerprint.extend_from_slice(variant);
+    compile_cached(vm, path, filename, Options::default(), Some(&fingerprint), compile)
 }
 
 fn compile_cached(
@@ -1247,7 +1253,7 @@ fn compile_cached(
     path: &Path,
     filename: &str,
     options: Options,
-    ts_codegen: Option<[u8; 8]>,
+    ts_codegen: Option<&[u8]>,
     compile: impl FnOnce(&mut VmThread) -> PyResult<CodeUnit>,
 ) -> PyResult<Blob> {
     let entry = if *CACHE_ENABLED {
@@ -1427,7 +1433,7 @@ impl CacheEntry {
         path: &Path,
         filename: &str,
         options: Options,
-        ts_codegen: Option<[u8; 8]>,
+        ts_codegen: Option<&[u8]>,
     ) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
         let canonical = fs::canonicalize(path).ok()?;
@@ -1443,7 +1449,7 @@ impl CacheEntry {
         key.extend_from_slice(&modified.as_nanos().to_le_bytes());
         key.extend_from_slice(&options_bits.to_le_bytes());
         if let Some(fingerprint) = ts_codegen {
-            key.extend_from_slice(&fingerprint);
+            key.extend_from_slice(fingerprint);
         }
         for text in [canonical.as_os_str().as_encoded_bytes(), filename.as_bytes()] {
             key.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());

@@ -37,6 +37,7 @@
 //   absent, custom inspection is unavailable and objects have no symbol keys.
 
 import * as builtins from "py:builtins";
+import { isModuleNamespaceObject } from "internal:types";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -591,6 +592,32 @@ function formatError(err: Dynamic, constructor: string | null, tag: string, ctx:
 	return stack;
 }
 
+/** A module namespace object, as Node shows it: `[Module: null prototype] { a: 1 }`, with
+ * `<uninitialized>` for a binding whose declaration has not run. */
+function formatNamespace(ctx: Context, value: Dynamic, recurseTimes: number): string {
+	const prefix = "[Module: null prototype]";
+	if (recurseTimes > ctx.depth) return ctx.stylize(prefix, "special");
+	const names = Reflect.ownKeys(value).filter((key): key is string => typeof key === "string");
+	if (names.length === 0) return `${prefix} {}`;
+	ctx.seen.push(value);
+	const output: string[] = [];
+	for (const name of names) {
+		let shown: string;
+		ctx.indentationLvl += 2;
+		try {
+			shown = formatValue(ctx, value[name], recurseTimes + 1);
+		} catch {
+			shown = ctx.stylize("<uninitialized>", "special");
+		} finally {
+			ctx.indentationLvl -= 2;
+		}
+		const key = keyStrRegExp.test(name) ? ctx.stylize(name, "name") : ctx.stylize(strEscape(name), "string");
+		output.push(`${key}: ${shown}`);
+	}
+	ctx.seen.pop();
+	return reduceToSingleString(ctx, output, "", [`${prefix} {`, "}"], kObjectType, recurseTimes + 1, value);
+}
+
 function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArray?: boolean): string {
 	let keys: string[] = [];
 	const tag = "";
@@ -598,6 +625,8 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 	let formatter: (ctx: Context, value: Dynamic, recurseTimes: number) => string[] = getEmptyFormatArray;
 	let braces: string[] = ["{", "}"];
 	let extrasType = kObjectType;
+
+	if (isModuleNamespaceObject(value)) return formatNamespace(ctx, value, recurseTimes);
 
 	if (typeof value !== "function" && isForeignPythonLike(value)) {
 		const type = builtins.isinstance(value, ModuleType) ? "module" : pyTypeName(value);

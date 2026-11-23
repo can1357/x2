@@ -49,3 +49,6 @@ const bus = new Bus(); bus.on("m", (v) => console.log("got", v)); bus.send(42);
 let total = 0;
 for (let i = 0; i < 300; i++) { const h = new Stack(); h.push(i); total += h.peek() + new X(i).a + new String("ab").length; }
 console.log("hot", total);
+class Fn extends Function { twice(x) { return this(x) * 2; } }
+const fx = new Fn("a", "return a + 1");
+console.log(fx(20), fx instanceof Fn, fx instanceof Function, fx.twice(1));

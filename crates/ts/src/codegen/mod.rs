@@ -48,7 +48,7 @@ pub fn compile_program(
     mode: Mode,
 ) -> Result<CodeUnit, CompileError> {
     let table = scope::analyze(program, mode)?;
-    compile_analyzed(program, &table, source, filename, false)
+    compile_with(program, &table, source, filename, false, mode == Mode::Module)
 }
 
 /// Compiles `program`, analyzed into `table` and read from `filename`, to its module code
@@ -66,11 +66,24 @@ pub fn compile_analyzed(
     filename: &str,
     commonjs: bool,
 ) -> Result<CodeUnit, CompileError> {
+    compile_with(program, table, source, filename, commonjs, !commonjs)
+}
+
+/// [`compile_analyzed`], with `esm` saying whether the unit gets the ES module prologue.
+fn compile_with(
+    program: &Program,
+    table: &ScopeTable,
+    source: &str,
+    filename: &str,
+    commonjs: bool,
+    esm: bool,
+) -> Result<CodeUnit, CompileError> {
     let mut cx = Cx {
         t: table,
         source,
         filename,
         commonjs,
+        esm,
         units: Vec::new(),
         scratch: ScratchStack::default(),
         error: None,
@@ -261,6 +274,9 @@ pub(crate) struct Cx<'a> {
     pub filename: &'a str,
     /// Whether the module is a CommonJS module ([`compile_analyzed`]).
     pub commonjs: bool,
+    /// Whether the unit is an ES module, whose body starts with the module record's prologue
+    /// ([`Cx::module_prologue`]); scripts and CommonJS modules have none.
+    pub esm: bool,
     /// The units being built, innermost last.
     pub units: Vec<Unit<'a>>,
     /// Emitter buffers of finished units.
@@ -969,9 +985,13 @@ impl<'a> Cx<'a> {
                     let bound = self.alloc();
                     self.import_module("internal:commonjs", bound);
                     self.free_reg(bound);
+                } else if self.esm {
+                    self.module_prologue(stmts);
                 }
-                self.module_imports(stmts);
+                // Function declarations exist before any import runs, so a module in an
+                // import cycle can call them (they are initialized at instantiation).
                 self.hoist_functions(stmts);
+                self.module_imports(stmts);
                 self.stmts(stmts);
             }
             Body::Function { params, body } => {
@@ -1068,20 +1088,28 @@ impl<'a> Cx<'a> {
     /// evaluation is pending, so a dependency without a pending top-level await costs no
     /// job.
     pub(crate) fn import_module(&mut self, specifier: &str, dst: Reg) {
+        self.import_module_with(specifier, None, dst);
+    }
+
+    /// [`Cx::import_module`] with the `type` import attribute, passed as the fourth argument.
+    pub(crate) fn import_module_with(&mut self, specifier: &str, with_type: Option<&str>, dst: Reg) {
         let scope = &self.t.funcs[self.func()];
         let awaits = scope.kind == FuncKind::Module && scope.is_async;
         let target = if awaits { self.alloc() } else { dst };
-        let args = self.regs().reserve(if awaits { 3 } else { 2 });
+        let args = self.regs().reserve(4);
         self.load_str(args, specifier);
         let filename = self.filename;
         self.load_str(args.offset(1), filename);
-        let regs = [args, args.offset(1), args.offset(2)];
-        let count = if awaits {
-            self.e().ad(Op::LOAD_BOOL, args.offset(2), Flags(1));
-            3
-        } else {
-            2
-        };
+        let regs = [args, args.offset(1), args.offset(2), args.offset(3)];
+        let mut count = 2;
+        if awaits || with_type.is_some() {
+            self.e().ad(Op::LOAD_BOOL, args.offset(2), Flags(u32::from(awaits)));
+            count = 3;
+        }
+        if let Some(with_type) = with_type {
+            self.load_str(args.offset(3), with_type);
+            count = 4;
+        }
         self.call_with(Callee::Intrinsic(Intrinsic::JsImport), &regs[..count], target);
         self.regs().release_to(args);
         if awaits {

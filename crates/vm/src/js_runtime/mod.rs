@@ -33,8 +33,7 @@ mod fs_native;
 mod function_props;
 mod globals;
 pub use globals::{
-    builtin_string_conversion, exact_error_constructor, trace_error_constructor, trace_error_message,
-    trace_new_error,
+    builtin_string_conversion, exact_error_constructor, trace_error_message, trace_new_error,
 };
 mod host;
 mod host_asyncio;
@@ -46,7 +45,9 @@ mod object_literal;
 pub(crate) mod lazy_globals;
 mod library;
 mod math_number;
+mod loader;
 mod mock_module;
+pub(crate) mod modules;
 pub mod napi_api;
 pub mod napi_hooks;
 mod native_props;
@@ -67,7 +68,8 @@ mod net_native;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spawn_native;
 mod trace_leaf;
-mod tsconfig;
+mod resolve;
+pub(crate) mod tsconfig;
 pub mod typed_array;
 mod resource;
 mod selfhosted;
@@ -78,7 +80,7 @@ mod weak_collections;
 mod weak_refs;
 mod web;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use abi::Value;
@@ -240,6 +242,7 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     weak_collections::install(&mut vm.rt, globals)?;
     weak_refs::install(&mut vm.rt, globals)?;
     proxy::install(&mut vm.rt, globals)?;
+    modules::install(&mut vm.rt)?;
     control::install_iterator_methods(&mut vm.rt)?;
     collections::install_symbols(&mut vm.rt)?;
     date::install(&mut vm.rt, globals)?;
@@ -829,7 +832,7 @@ static JS_OBJECT_REST: MethodDef = MethodDef::method(
 );
 static JS_IMPORT: MethodDef = MethodDef::method(
     "_js_import",
-    NativeFn::Positional { min: 1, max: 3, f: js_import },
+    NativeFn::Positional { min: 1, max: 4, f: js_import },
 );
 
 /// Installs the default `prototype` of an ordinary JS function after an attribute miss.
@@ -1353,13 +1356,9 @@ pub(crate) fn spread_object(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyR
     })
 }
 
-/// The suffixes tried, in order, for a relative import specifier.
-const RELATIVE_CANDIDATES: [&str; 9] = [
-    ".ts", ".mts", ".js", ".mjs", ".py", "/index.ts", "/index.js", "/__init__.py", "/index.mjs",
-];
-
-/// `JsImport(specifier, from_file, async_importer = false)`: `import … from specifier` in
-/// the file `from_file`.
+/// `JsImport(specifier, from_file, async_importer = false, type = undefined)`: `import … from
+/// specifier [with { type }]` in the file `from_file`; the module record's own requests
+/// (`internal:module`, `internal:link`, `internal:meta`, [`modules`]) come through here too.
 ///
 /// A synchronous importer gets the module once its evaluation is complete: a fresh module's
 /// top-level await is waited for by its loader (`finish_module_evaluation`), a cached one's
@@ -1370,15 +1369,16 @@ const RELATIVE_CANDIDATES: [&str; 9] = [
 fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     if arg(args, 2) == Value::TRUE {
-        return asyncfn::import_awaitable(vm, [args[0], arg(args, 1)]);
+        return asyncfn::import_awaitable(vm, [args[0], arg(args, 1), arg(args, 3)]);
     }
     let module = import_specifier(&mut vm.rt, args)?;
     host::finish_cached_import(vm, module)?;
     Ok(module)
 }
 
-/// Resolves and loads `specifier` (`args[0]`) imported from the file `args[1]`; a module
-/// found in `sys.modules` is returned as is.
+/// Resolves and loads `specifier` (`args[0]`) imported from the file `args[1]` with the
+/// `type` attribute `args[3]` ([`loader::import`]): a JS module's namespace object, or a
+/// Python module.
 fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let Some(spec) = Gc::<Str>::exact(args[0]).map(rust_text) else {
         return Err(type_error(rt, "module specifier must be a string"));
@@ -1432,62 +1432,21 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:runtime" {
         return spawn_native::runtime_module(vm_of(rt));
     }
-    // `bun` is always Bun's own module, never a package.
-    if spec == "bun" {
-        return library::load(vm_of(rt), "internal:bun/bun");
+    if spec == "internal:module" {
+        return modules::prologue(vm_of(rt), arg(args, 1));
     }
-    if spec.starts_with("node:") || spec.starts_with("bun:") || spec.starts_with("internal:") {
-        return library::load(vm_of(rt), &spec);
+    if spec == "internal:link" {
+        return modules::link(vm_of(rt), arg(args, 1), arg(args, 2));
     }
-    // `bun test`'s aliases (Bun's `BUN_TEST_EXTRA_ALIAS_KVS`).
-    if bun_test_native::bun_test_aliases() && (spec == "@jest/globals" || spec == "vitest") {
-        return library::load(vm_of(rt), "bun:test");
+    if spec == "internal:meta" {
+        return modules::import_meta(vm_of(rt));
+    }
+    if spec == "internal:binding" {
+        return modules::binding(vm_of(rt), arg(args, 1), arg(args, 2));
     }
     let from = Gc::<Str>::exact(arg(args, 1)).map_or_default(rust_text);
-    if let Some(path) = tsconfig::resolve(&from, &spec, tsconfig::Kind::Import) {
-        return load_path(vm_of(rt), Path::new(&path));
-    }
-    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
-        let base = Path::new(&from).parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let joined = base.join(&spec);
-        let found = if joined.is_file() {
-            Some(joined)
-        } else {
-            let ts_ext = match joined.extension().and_then(|ext| ext.to_str()) {
-                Some("js") => Some("ts"),
-                Some("mjs") => Some("mts"),
-                Some("cjs") => Some("cts"),
-                _ => None,
-            };
-            ts_ext
-                .map(|ext| joined.with_extension(ext))
-                .filter(|path| path.is_file())
-                .or_else(|| {
-                    RELATIVE_CANDIDATES.iter().find_map(|suffix| {
-                        let mut text = joined.as_os_str().to_os_string();
-                        text.push(suffix);
-                        let path = PathBuf::from(text);
-                        path.is_file().then_some(path)
-                    })
-                })
-        };
-        let Some(path) = found else {
-            return Err(rt.raise(
-                Exc::ModuleNotFoundError,
-                format_args!("Cannot find module '{spec}' imported from '{from}'"),
-            ));
-        };
-        let path = path.canonicalize().unwrap_or(path);
-        return load_path(vm_of(rt), &path);
-    }
-    let bare = spec.strip_prefix("py:");
-    if bare.is_none()
-        && let Some(specifier) = library::bare_node_specifier(&spec)
-    {
-        return library::load(vm_of(rt), specifier);
-    }
-    let module_name = new_str(rt, bare.unwrap_or(&spec))?;
-    crate::import::import_module(vm_of(rt), module_name)
+    let with_type = Gc::<Str>::exact(arg(args, 3)).map(rust_text);
+    loader::import(vm_of(rt), &spec, &from, with_type.as_deref())
 }
 
 /// Loads (or finds in `sys.modules`) the module at `path`, keyed by its path text.

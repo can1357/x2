@@ -140,6 +140,7 @@ fn links(body: &[Stmt]) -> Vec<(&str, &str, &str)> {
                 decl: None,
                 specifiers,
                 source: Some(source),
+                ..
             } => {
                 for specifier in specifiers {
                     links.push((&*specifier.exported, &**source, &*specifier.local));
@@ -149,6 +150,7 @@ fn links(body: &[Stmt]) -> Vec<(&str, &str, &str)> {
                 decl: None,
                 specifiers,
                 source: None,
+                ..
             } => {
                 for specifier in specifiers {
                     let local = &*specifier.local;
@@ -157,7 +159,7 @@ fn links(body: &[Stmt]) -> Vec<(&str, &str, &str)> {
                     }
                 }
             }
-            ExportDecl::All { alias: None, source } => links.push(("*", &**source, "*")),
+            ExportDecl::All { alias: None, source, .. } => links.push(("*", &**source, "*")),
             _ => {}
         }
     }

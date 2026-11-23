@@ -26,13 +26,6 @@ pub(super) fn contains(specifier: &str) -> bool {
     LIBRARY.binary_search_by_key(&specifier, |&(name, _)| name).is_ok()
 }
 
-/// Canonical `node:` name for an installed bare Node module.
-pub(super) fn bare_node_specifier(specifier: &str) -> Option<&'static str> {
-    LIBRARY.iter().find_map(|&(name, _)| {
-        (name.strip_prefix("node:") == Some(specifier)).then_some(name)
-    })
-}
-
 /// Returns the native codec dictionary shared by self-hosted buffer modules.
 pub(super) fn buffer_codecs(vm: &mut VmThread) -> PyResult<Value> {
     let value = vm.state(&BUFFER_CODECS);

@@ -8,7 +8,7 @@ use objects::{Exc, Gc, PyResult, Rt};
 
 use crate::registry::StateKey;
 
-use super::{JS_BUILTINS_KEY, attribute, library, name, properties, str_is, vm_of};
+use super::{JS_BUILTINS_KEY, library, properties, str_is, vm_of};
 
 static RESOLVING: StateKey = StateKey::new("js.globals.resolving");
 static DELETED: StateKey = StateKey::new("js.globals.deleted");
@@ -36,6 +36,7 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("ReadableStreamBYOBRequest", "internal:web", "ReadableStreamBYOBRequest"),
     ("ReadableStreamDefaultController", "internal:web", "ReadableStreamDefaultController"),
     ("ReadableStreamDefaultReader", "internal:web", "ReadableStreamDefaultReader"),
+    ("ResolveMessage", "internal:resolve-message", "ResolveMessage"),
     ("Response", "internal:web", "Response"),
     ("TextDecoder", "internal:encoding", "TextDecoder"),
     ("TextDecoderStream", "internal:web", "TextDecoderStream"),
@@ -128,8 +129,7 @@ pub(crate) fn resolve(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option
     let loaded = library::load(vm_of(rt), specifier);
     vm_of(rt).set_state(&RESOLVING, Value::int(resolving).expect("host global bitset"));
     let module = loaded?;
-    let export = name(rt, export)?;
-    let value = attribute::getattr(rt, module, export)?;
+    let value = super::modules::export_of(rt, module, export)?;
     let target = Gc::<Dict>::exact(object).expect("JS globals dict");
     if let Some(current) = super::global_property(rt, target, key)? {
         return Ok(Some(current));

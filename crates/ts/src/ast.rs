@@ -583,6 +583,9 @@ pub struct ImportDecl {
     pub specifiers: Vec<ImportSpecifier>,
     /// The module specifier string (`"./util"`, `"math"`).
     pub source: Box<str>,
+    /// The `type` import attribute (`with { type: "json" }`): the loader Bun uses for the
+    /// module, overriding its file extension.
+    pub with_type: Option<Box<str>>,
     /// The whole declaration.
     pub span: Span,
 }
@@ -631,6 +634,8 @@ pub enum ExportDecl {
         specifiers: Vec<ExportSpecifier>,
         /// The `from "m"` module specifier.
         source: Option<Box<str>>,
+        /// The `type` import attribute of `from "m"`.
+        with_type: Option<Box<str>>,
     },
     /// `export default expr;` (also `TypeScript`'s `export = expr;`): evaluates `expr`
     /// once, in source order, and exports it as `default`.
@@ -656,6 +661,8 @@ pub enum ExportDecl {
         alias: Option<Box<str>>,
         /// The module specifier.
         source: Box<str>,
+        /// The `type` import attribute.
+        with_type: Option<Box<str>>,
     },
 }
 
@@ -951,7 +958,7 @@ pub enum Expr {
     /// `import.meta` (modules).
     ImportMeta(Span),
     /// `import(specifier)`: a promise of the module object.
-    ImportCall(Box<Expr>, Span),
+    ImportCall(Box<Expr>, Option<Box<Expr>>, Span),
     /// `#name in obj`: whether `obj` has the private member `#name` of the enclosing
     /// class (a `TypeError` when `obj` is not an object).
     PrivateIn {
@@ -1360,7 +1367,7 @@ impl Expr {
             | Self::OptionalChain(_, span)
             | Self::NewTarget(span)
             | Self::ImportMeta(span)
-            | Self::ImportCall(_, span)
+            | Self::ImportCall(_, _, span)
             | Self::Regex { span, .. }
             | Self::Template { span, .. }
             | Self::Unary { span, .. }

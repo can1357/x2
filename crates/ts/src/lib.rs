@@ -11,10 +11,16 @@
 //!    opcodes and `CodeFlags::JS`.
 //!
 //! Every stage reports a rejected program as a [`CompileError`].
+//!
+//! JSX (`.tsx`, `.jsx` and `.js` files, see [`parses_jsx`]) never reaches the later stages:
+//! the lexer lexes elements whole and the parser lowers each one to the call Bun's runtime
+//! transpiler emits for it ([`JsxOptions`]), importing the runtime's functions under
+//! hidden names.
 
 pub mod ast;
 pub mod codegen;
 pub mod dynamic;
+mod jsx_entities;
 pub mod lexer;
 pub mod parser;
 pub mod scope;
@@ -69,11 +75,11 @@ pub enum Mode {
 /// Which language a source file is written in, independent of its [`Mode`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Dialect {
-    /// `TypeScript` (`.ts`, `.mts`, `.cts`): `JavaScript` plus type syntax, which the
+    /// `TypeScript` (`.ts`, `.mts`, `.cts`, `.tsx`): `JavaScript` plus type syntax, which the
     /// parser erases or lowers.
     #[default]
     TypeScript,
-    /// `JavaScript` (`.js`, `.mjs`, `.cjs`): every `TypeScript`-only construct (type
+    /// `JavaScript` (`.js`, `.mjs`, `.cjs`, `.jsx`): every `TypeScript`-only construct (type
     /// annotations, type parameters and arguments, type assertions, `enum`, `namespace`,
     /// `declare`, type-only imports and exports, …) is a syntax error.
     JavaScript,
@@ -81,15 +87,131 @@ pub enum Dialect {
 
 impl Dialect {
     /// The dialect of a file named `filename`: [`Dialect::JavaScript`] for a `.js`,
-    /// `.mjs` or `.cjs` extension in any ASCII case, else [`Dialect::TypeScript`].
+    /// `.mjs`, `.cjs` or `.jsx` extension in any ASCII case, else [`Dialect::TypeScript`].
     #[must_use]
     pub fn of_filename(filename: &str) -> Self {
         let extension = filename.rsplit_once('.').map_or("", |(_, extension)| extension);
-        if ["js", "mjs", "cjs"].iter().any(|js| extension.eq_ignore_ascii_case(js)) {
+        if ["js", "mjs", "cjs", "jsx"].iter().any(|js| extension.eq_ignore_ascii_case(js)) {
             Self::JavaScript
         } else {
             Self::TypeScript
         }
+    }
+}
+
+/// Whether a file named `filename` may contain JSX: a `.tsx`, `.jsx` or `.js` extension in
+/// any ASCII case, the files Bun's `tsx`, `jsx` and `js` loaders take. Elsewhere (`.ts`,
+/// `.mts`, `.cts`, `.mjs`, `.cjs`) `<` keeps its `TypeScript`/`JavaScript` meaning.
+#[must_use]
+pub fn parses_jsx(filename: &str) -> bool {
+    let extension = filename.rsplit_once('.').map_or("", |(_, extension)| extension);
+    ["tsx", "jsx", "js"].iter().any(|jsx| extension.eq_ignore_ascii_case(jsx))
+}
+
+/// The functions JSX elements compile to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum JsxRuntime {
+    /// React 17's automatic runtime: `jsx`/`jsxs` (production) or `jsxDEV` (development)
+    /// and `Fragment`, imported from `<import source>/jsx-runtime` or
+    /// `<import source>/jsx-dev-runtime`; `createElement` from the import source itself for
+    /// an element with a `key` after a spread.
+    #[default]
+    Automatic,
+    /// `React.createElement(type, props, ...children)` and `React.Fragment` (the
+    /// [`JsxOptions::factory`] and [`JsxOptions::fragment`]), whatever they name in scope.
+    Classic,
+}
+
+/// How a file's JSX compiles, before its pragma comments
+/// ([`lexer::JsxPragmas`]) adjust it; [`Default`] is Bun's runtime default (the automatic
+/// runtime in development, importing from `react`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct JsxOptions {
+    /// Automatic or classic.
+    pub runtime: JsxRuntime,
+    /// Whether the automatic runtime calls `jsxDEV` (from `jsx-dev-runtime`) rather than
+    /// `jsx`/`jsxs` (from `jsx-runtime`).
+    pub development: bool,
+    /// The classic runtime's element factory, as its `.`-separated parts (never empty).
+    pub factory: Vec<Box<str>>,
+    /// The classic runtime's fragment, as its `.`-separated parts (never empty).
+    pub fragment: Vec<Box<str>>,
+    /// The package the automatic runtime imports from (`jsxImportSource`).
+    pub import_source: Box<str>,
+}
+
+impl Default for JsxOptions {
+    fn default() -> Self {
+        Self {
+            runtime: JsxRuntime::Automatic,
+            development: true,
+            factory: vec!["React".into(), "createElement".into()],
+            fragment: vec!["React".into(), "Fragment".into()],
+            import_source: "react".into(),
+        }
+    }
+}
+
+impl JsxOptions {
+    /// The `.`-separated parts of a factory or fragment such as `"React.createElement"`,
+    /// empty parts dropped; `None` when none is left (`""`, `"."`).
+    #[must_use]
+    pub fn member_parts(text: &str) -> Option<Vec<Box<str>>> {
+        let parts: Vec<Box<str>> = text.split('.').filter(|part| !part.is_empty()).map(Into::into).collect();
+        (!parts.is_empty()).then_some(parts)
+    }
+
+    /// Bun's `RUNTIME_MAP`: the runtime a `jsx` compiler option or `@jsxRuntime` pragma
+    /// names (`classic`, `react`, `automatic`, `react-jsx`, `react-jsxdev`), with the
+    /// development mode it implies, if any.
+    #[must_use]
+    pub fn runtime_named(name: &str) -> Option<(JsxRuntime, Option<bool>)> {
+        Some(match name {
+            "classic" | "react" => (JsxRuntime::Classic, None),
+            "automatic" => (JsxRuntime::Automatic, None),
+            "react-jsx" => (JsxRuntime::Automatic, Some(false)),
+            "react-jsxdev" => (JsxRuntime::Automatic, Some(true)),
+            _ => return None,
+        })
+    }
+
+    /// The options with the file's pragmas applied, as Bun applies them after parsing:
+    /// `@jsx`, `@jsxFrag`, `@jsxImportSource`, then `@jsxRuntime` (which may also set
+    /// the development mode). An unusable argument leaves its option alone.
+    #[must_use]
+    pub fn with_pragmas(&self, pragmas: &lexer::JsxPragmas) -> Self {
+        let mut options = self.clone();
+        if let Some(parts) = pragmas.factory.as_deref().and_then(Self::member_parts) {
+            options.factory = parts;
+        }
+        if let Some(parts) = pragmas.fragment.as_deref().and_then(Self::member_parts) {
+            options.fragment = parts;
+        }
+        if let Some(source) = &pragmas.import_source {
+            options.import_source.clone_from(source);
+        }
+        if let Some((runtime, development)) = pragmas.runtime.as_deref().and_then(Self::runtime_named) {
+            options.runtime = runtime;
+            if let Some(development) = development {
+                options.development = development;
+            }
+        }
+        options
+    }
+
+    /// Bytes that differ between options compiling JSX differently, for code cache keys.
+    #[must_use]
+    pub fn fingerprint(&self) -> Vec<u8> {
+        let mut bytes = vec![u8::from(self.runtime == JsxRuntime::Classic), u8::from(self.development)];
+        for parts in [&self.factory, &self.fragment] {
+            for part in parts {
+                bytes.extend_from_slice(part.as_bytes());
+                bytes.push(b'.');
+            }
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(self.import_source.as_bytes());
+        bytes
     }
 }
 
@@ -129,11 +251,19 @@ fn verified(unit: compiler::CodeUnit) -> Result<compiler::CodeUnit, CompileError
 /// `.mts`, built-in library modules) is an ES module. A CommonJS unit carries
 /// `CodeFlags::JS_COMMONJS` ([`codegen::compile_analyzed`]).
 ///
+/// JSX in a file [`parses_jsx`] admits compiles as `jsx` says (after the file's pragmas);
+/// the automatic runtime's imports count as ES module syntax.
+///
 /// # Errors
 /// A rejected program.
-pub fn compile_module(source: &str, filename: &str) -> Result<compiler::CodeUnit, CompileError> {
+pub fn compile_module(
+    source: &str,
+    filename: &str,
+    jsx: &JsxOptions,
+) -> Result<compiler::CodeUnit, CompileError> {
     let mode = Mode::Module;
-    let program = parser::parse(source, mode, Dialect::of_filename(filename))?;
+    let jsx = parses_jsx(filename).then_some(jsx);
+    let program = parser::parse_with_jsx(source, mode, Dialect::of_filename(filename), jsx)?;
     let table = scope::analyze(&program, mode)?;
     let commonjs = is_commonjs(&program, &table, filename)?;
     verified(codegen::compile_analyzed(&program, &table, source, filename, commonjs)?)
@@ -161,12 +291,6 @@ fn is_commonjs(
             };
             return Err(CompileError::at(message, stmt.span()));
         }
-        if program.uses_import_meta {
-            return Err(CompileError::at(
-                "Cannot use 'import.meta' outside a module",
-                Span::new(0, 0, 1, 1),
-            ));
-        }
         if top_level_await {
             return Err(CompileError::at(
                 "await is only valid in async functions and the top level bodies of modules",
@@ -175,6 +299,8 @@ fn is_commonjs(
         }
         return Ok(true);
     }
-    let module_syntax = declaration.is_some() || program.uses_import_meta || top_level_await;
-    Ok(is(["js", "ts"]) && !module_syntax)
+    // Bun's module type: a file is an ES module only when it has `import`/`export`
+    // declarations or a top-level `await`, whatever its extension or `package.json` `type`;
+    // `import.meta` is available in CommonJS files too.
+    Ok(declaration.is_none() && !top_level_await)
 }

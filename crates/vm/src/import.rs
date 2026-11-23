@@ -3111,9 +3111,16 @@ fn compile_ts_input(
     filename: &str,
     read: impl FnOnce(&mut VmThread) -> PyResult<String>,
 ) -> PyResult<Gc<crate::code::Code>> {
-    let blob = crate::source::compile_ts_module(vm, path, filename, |vm| {
+    // JSX compiles as the working directory's tsconfig and `NODE_ENV` say, so they key the
+    // cache entry of a file that may contain JSX.
+    let variant = if ts::parses_jsx(filename) {
+        crate::js_runtime::tsconfig::jsx_fingerprint()
+    } else {
+        &[]
+    };
+    let blob = crate::source::compile_ts_module(vm, path, filename, variant, |vm| {
         let source = read(vm)?;
-        ts::compile_module(&source, filename)
+        ts::compile_module(&source, filename, crate::js_runtime::tsconfig::jsx_options())
             .map_err(|error| ts_syntax_error(vm, &error, &source, filename))
     })?;
     vm.load_blob(blob)

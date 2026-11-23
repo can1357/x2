@@ -564,7 +564,7 @@ static JS_GET_ASYNC_ITERATOR: MethodDef =
     MethodDef::method("_js_get_async_iterator", NativeFn::OneArg(js_get_async_iterator));
 static JS_IMPORT_ASYNC: MethodDef = MethodDef::method(
     "_js_import_async",
-    NativeFn::Positional { min: 1, max: 2, f: js_import_async },
+    NativeFn::Positional { min: 1, max: 3, f: js_import_async },
 );
 
 /// `await x`: the promise the `await` loop delegates to, marked handled.
@@ -1010,9 +1010,11 @@ fn close_on_rejection(rt: &mut Rt, iterator: Value, reason: Value) -> PyResult<V
 ///
 /// # Errors
 /// What loading the module raises, and allocation failures.
-pub(super) fn import_awaitable(vm: &mut VmThread, specifier: [Value; 2]) -> PyResult<Value> {
+pub(super) fn import_awaitable(vm: &mut VmThread, request: [Value; 3]) -> PyResult<Value> {
+    let [specifier, from, with_type] = request;
+    let args = [specifier, from, Value::UNDEFINED, with_type];
     let (module, evaluation) = host::load_deferring_evaluation(vm, |vm| {
-        super::import_specifier(&mut vm.rt, &specifier)
+        super::import_specifier(&mut vm.rt, &args)
     })?;
     let target = promise::new_promise(vm)?;
     match evaluation {
@@ -1028,9 +1030,10 @@ pub(super) fn import_awaitable(vm: &mut VmThread, specifier: [Value; 2]) -> PyRe
 fn js_import_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let target = promise::new_promise(vm)?;
-    let specifier = [args[0], arg(args, 1)];
-    let loaded = host::load_deferring_evaluation(vm, |vm| {
-        super::import_specifier(&mut vm.rt, &specifier)
+    let loaded = import_options_type(vm, arg(args, 2)).and_then(|with_type| {
+        let specifier = super::js_to_string(&mut vm.rt, args[0])?;
+        let request = [specifier, arg(args, 1), Value::UNDEFINED, with_type];
+        host::load_deferring_evaluation(vm, |vm| super::import_specifier(&mut vm.rt, &request))
     });
     match loaded {
         Ok((module, Some(evaluation))) => {
@@ -1043,6 +1046,38 @@ fn js_import_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
     }
     Ok(target)
+}
+
+/// The `type` import attribute of `import(specifier, options)`'s options: `options.with.type`
+/// (or the older `options.assert.type`), `undefined` without one. A non-object options or
+/// `with` value is a `TypeError`, as the specification has it.
+fn import_options_type(vm: &mut VmThread, options: Value) -> PyResult<Value> {
+    if options.is_undefined() {
+        return Ok(Value::UNDEFINED);
+    }
+    if !super::is_js_object(options) {
+        return Err(super::type_error(&mut vm.rt, "The second argument to import() must be an object"));
+    }
+    for key in ["with", "assert"] {
+        let key = super::new_str(&mut vm.rt, key)?;
+        let attributes = super::ops_helpers::get_prop(&mut vm.rt, options, key)?;
+        if attributes.is_undefined() {
+            continue;
+        }
+        if !super::is_js_object(attributes) {
+            return Err(super::type_error(&mut vm.rt, "The 'with' option to import() must be an object"));
+        }
+        let type_key = super::new_str(&mut vm.rt, "type")?;
+        let kind = super::ops_helpers::get_prop(&mut vm.rt, attributes, type_key)?;
+        if kind.is_undefined() {
+            return Ok(Value::UNDEFINED);
+        }
+        if !kind.is_str() {
+            return Err(super::type_error(&mut vm.rt, "Import attribute values must be strings"));
+        }
+        return Ok(kind);
+    }
+    Ok(Value::UNDEFINED)
 }
 
 // ---------------------------------------------------------------------------------------

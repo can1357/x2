@@ -11,12 +11,13 @@
 //! never span a line break.
 
 mod expr;
+mod jsx;
 mod stmt;
 mod types;
 
 use crate::ast::{Program, Stmt};
 use crate::token::{self, Span, Token, TokenKind};
-use crate::{CompileError, Dialect, Mode};
+use crate::{CompileError, Dialect, JsxOptions, Mode};
 
 /// The result of a parsing step.
 type PResult<T> = Result<T, CompileError>;
@@ -24,9 +25,38 @@ type PResult<T> = Result<T, CompileError>;
 /// Parses a whole source file into a [`Program`]: every `TypeScript` type construct is
 /// erased in [`Dialect::TypeScript`] and rejected in [`Dialect::JavaScript`].
 pub fn parse(source: &str, mode: Mode, dialect: Dialect) -> Result<Program, CompileError> {
-    let tokens = crate::lexer::lex(source)?;
-    let mut parser = Parser::new(tokens, mode, dialect);
-    let body = parser.parse_program_body()?;
+    parse_with_jsx(source, mode, dialect, None)
+}
+
+/// [`parse`], with JSX lowered as `jsx` says (after the file's pragma comments) when it is
+/// `Some`; the automatic runtime's imports open the module body.
+pub fn parse_with_jsx(
+    source: &str,
+    mode: Mode,
+    dialect: Dialect,
+    jsx: Option<&JsxOptions>,
+) -> Result<Program, CompileError> {
+    let mut parser = match jsx {
+        None => Parser::new(crate::lexer::lex(source)?, mode, dialect),
+        Some(options) => {
+            let lexed = crate::lexer::lex_jsx(source, dialect == Dialect::TypeScript)?;
+            let mut parser = Parser::new(lexed.tokens, mode, dialect);
+            parser.jsx = Some(jsx::JsxState::new(
+                options.with_pragmas(&lexed.pragmas),
+                lexed.jsx_failures,
+                u32::try_from(source.len()).unwrap_or(u32::MAX),
+            ));
+            parser
+        }
+    };
+    let mut body = parser.parse_program_body()?;
+    if let Some(state) = &parser.jsx {
+        let mut imports = state.imports();
+        if !imports.is_empty() {
+            imports.append(&mut body);
+            body = imports;
+        }
+    }
     Ok(Program {
         body,
         is_module: mode == Mode::Module,
@@ -105,6 +135,8 @@ struct Parser {
     import_aliases: Vec<u32>,
     /// Whether an `import.meta` expression was parsed.
     import_meta: bool,
+    /// How JSX lowers, in a JSX file.
+    jsx: Option<jsx::JsxState>,
 }
 
 impl Parser {
@@ -130,6 +162,7 @@ impl Parser {
             value_refs: Vec::new(),
             import_aliases: Vec::new(),
             import_meta: false,
+            jsx: None,
         }
     }
 
@@ -1045,7 +1078,7 @@ mod tests {
         assert!(matches!(&stmts[2], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(specifiers.as_slice(), [ImportSpecifier::Default(_), ImportSpecifier::Namespace(_)])));
         assert!(matches!(&stmts[3], Stmt::Import(ImportDecl { specifiers, .. }) if specifiers.len() == 4));
         assert!(matches!(&stmts[4], Stmt::Import(ImportDecl { specifiers, .. }) if matches!(specifiers.as_slice(), [ImportSpecifier::Namespace(_)])));
-        assert!(matches!(&stmts[5], Stmt::Export(ExportDecl::Named { specifiers, source: None, decl: None }, _) if specifiers.len() == 2));
+        assert!(matches!(&stmts[5], Stmt::Export(ExportDecl::Named { specifiers, source: None, decl: None, .. }, _) if specifiers.len() == 2));
         assert!(matches!(&stmts[6], Stmt::Export(ExportDecl::All { alias: None, .. }, _)));
         assert!(matches!(&stmts[7], Stmt::Export(ExportDecl::All { alias: Some(_), .. }, _)));
         assert!(matches!(&stmts[8], Stmt::Export(ExportDecl::DefaultFunc(FuncExpr { name: None, .. }), _)));
@@ -1320,10 +1353,10 @@ mod tests {
 
     #[test]
     fn dialect_follows_the_extension() {
-        for name in ["a.js", "dir/b.MJS", "c.cjs"] {
+        for name in ["a.js", "dir/b.MJS", "c.cjs", "e.jsx"] {
             assert_eq!(Dialect::of_filename(name), Dialect::JavaScript, "{name}");
         }
-        for name in ["a.ts", "b.mts", "c.cts", "node:fs", "d.json", "js"] {
+        for name in ["a.ts", "b.mts", "c.cts", "f.tsx", "node:fs", "d.json", "js"] {
             assert_eq!(Dialect::of_filename(name), Dialect::TypeScript, "{name}");
         }
     }

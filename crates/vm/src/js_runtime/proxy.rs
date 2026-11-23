@@ -25,6 +25,7 @@ use objects::typeobj::Type;
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, descr, mro, typeops};
 
 use super::ops_helpers::{get_prop, has_property, js_to_number, js_truthy};
+use super::modules;
 use super::properties::{self, Descriptor, Outcome, Property};
 use super::{
     JS_OBJECT_PROTO_KEY, JsNewPlan, add_natives, arg, call_this, int_value, is_callable,
@@ -58,8 +59,15 @@ unsafe impl NativeObject for ProxyData {
     }
 }
 
-/// Whether `value` is a proxy (revoked or not). Never runs code.
+/// Whether `value` has exotic internal methods, which the runtime's hooks dispatch here: a
+/// proxy (revoked or not), or a module namespace or `import.meta` object
+/// ([`super::modules`]). Never runs code.
 pub(crate) fn is_proxy(_: &Rt, value: Value) -> bool {
+    value.is_obj() && (native::get::<ProxyData>(&value).is_some() || modules::is_exotic(value))
+}
+
+/// Whether `value` is a JS `Proxy` (revoked or not).
+fn is_real_proxy(value: Value) -> bool {
     value.is_obj() && native::get::<ProxyData>(&value).is_some()
 }
 
@@ -141,6 +149,7 @@ static REFLECT_FUNCTIONS: &[MethodDef] = &[
 ];
 
 static TYPE_CHECKS: &[MethodDef] = &[
+    function("isModuleNamespaceObject", modules::types_is_namespace).with_sig(&modules::IS_NAMESPACE_SIG),
     function("isProxy", types_is_proxy),
     function("isWeakMap", types_is_weak_map),
     function("isWeakSet", types_is_weak_set),
@@ -186,8 +195,8 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     })
 }
 
-/// The `internal:types` module of the self-hosted library: `isProxy`, `isWeakMap` and
-/// `isWeakSet`, none of which runs a trap.
+/// The `internal:types` module of the self-hosted library: `isModuleNamespaceObject`,
+/// `isProxy`, `isWeakMap` and `isWeakSet`, none of which runs a trap.
 ///
 /// # Errors
 /// Propagates allocation failures.
@@ -205,8 +214,8 @@ pub(super) fn types_module(vm: &mut VmThread) -> PyResult<Value> {
     })
 }
 
-fn types_is_proxy(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(is_proxy(rt, arg(args, 0))))
+fn types_is_proxy(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(is_real_proxy(arg(args, 0))))
 }
 
 fn types_is_weak_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -321,6 +330,9 @@ fn bound_call(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Value> {
 /// # Errors
 /// Whatever the trap or callee throws.
 pub(super) fn call(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -> PyResult<Value> {
+    if modules::is_exotic(func) {
+        return Err(type_error(rt, "Module is not a function"));
+    }
     if !is_proxy(rt, func) {
         return call_this(rt, func, this, args);
     }
@@ -360,6 +372,9 @@ fn is_constructor(rt: &Rt, value: Value) -> bool {
 /// # Errors
 /// `TypeError` for a non-constructor; whatever the trap or constructor throws.
 pub(super) fn construct(rt: &mut Rt, ctor: Value, args: &[Value], new_target: Value) -> PyResult<Value> {
+    if modules::is_exotic(ctor) {
+        return Err(type_error(rt, "Module is not a constructor"));
+    }
     if !is_proxy(rt, ctor) {
         return ordinary_construct(rt, ctor, args, new_target);
     }
@@ -443,6 +458,9 @@ fn ordinary_construct(rt: &mut Rt, ctor: Value, args: &[Value], new_target: Valu
 /// # Errors
 /// Whatever a trap throws; `TypeError` for a broken invariant or a revoked proxy.
 pub(super) fn get_prototype_of(rt: &mut Rt, object: Value) -> PyResult<Value> {
+    if modules::is_exotic(object) {
+        return modules::get_prototype_of(rt, object);
+    }
     if !is_proxy(rt, object) {
         return properties::object_prototype(rt, object);
     }
@@ -479,6 +497,9 @@ pub(super) fn set_prototype_of(rt: &mut Rt, object: Value, proto: Value) -> PyRe
     if !proto.is_none() && !is_js_object(proto) {
         return Err(type_error(rt, "Object prototype may only be an Object or null"));
     }
+    if modules::is_exotic(object) {
+        return modules::set_prototype_of(rt, object, proto);
+    }
     if !is_proxy(rt, object) {
         return Ok(properties::object_set_prototype(rt, object, proto)?.is_ok());
     }
@@ -511,6 +532,9 @@ pub(super) fn set_prototype_of(rt: &mut Rt, object: Value, proto: Value) -> PyRe
 /// # Errors
 /// Whatever a trap throws; `TypeError` for a broken invariant.
 pub(super) fn is_extensible(rt: &mut Rt, object: Value) -> PyResult<bool> {
+    if modules::is_exotic(object) {
+        return Ok(modules::is_extensible(object));
+    }
     if !is_proxy(rt, object) {
         return Ok(properties::object_extensible(rt, object));
     }
@@ -537,6 +561,9 @@ pub(super) fn is_extensible(rt: &mut Rt, object: Value) -> PyResult<bool> {
 /// # Errors
 /// Whatever a trap throws; `TypeError` for a broken invariant.
 pub(super) fn prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<bool> {
+    if modules::is_exotic(object) {
+        return Ok(modules::prevent_extensions(object));
+    }
     if !is_proxy(rt, object) {
         return properties::object_prevent_extensions(rt, object);
     }
@@ -560,6 +587,9 @@ pub(super) fn prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<bool> {
 /// # Errors
 /// Whatever a trap throws; `TypeError` for a broken invariant or a revoked proxy.
 pub(super) fn own_property(rt: &mut Rt, proxy: Value, key: Value) -> PyResult<Option<Property>> {
+    if modules::is_exotic(proxy) {
+        return modules::own_property(rt, proxy, key);
+    }
     rooted(rt, 7, |rt, roots| {
         let (target, handler) = parts(rt, proxy, "getOwnPropertyDescriptor")?;
         roots.set(0, target);
@@ -634,6 +664,9 @@ pub(super) fn define_own_property(rt: &mut Rt, object: Value, key: Value, descri
 
 /// `[[DefineOwnProperty]]` of a parsed descriptor, whose values the caller keeps alive.
 fn define(rt: &mut Rt, object: Value, key: Value, requested: &Descriptor) -> PyResult<Outcome> {
+    if modules::is_exotic(object) {
+        return modules::define(rt, object, key, requested);
+    }
     if !is_proxy(rt, object) {
         return properties::define_own(rt, object, key, requested);
     }
@@ -679,6 +712,9 @@ fn define(rt: &mut Rt, object: Value, key: Value, requested: &Descriptor) -> PyR
 /// # Errors
 /// Whatever a trap or getter throws; `TypeError` for a broken invariant.
 pub(super) fn has(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
+    if modules::is_exotic(object) {
+        return modules::has(rt, object, key);
+    }
     if !is_proxy(rt, object) {
         return has_property(rt, object, key);
     }
@@ -716,6 +752,9 @@ pub(super) fn has(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
 /// # Errors
 /// Whatever a trap or getter throws; `TypeError` for a broken invariant.
 pub(super) fn get(rt: &mut Rt, object: Value, key: Value, receiver: Value) -> PyResult<Value> {
+    if modules::is_exotic(object) {
+        return modules::get(rt, object, key);
+    }
     if !is_proxy(rt, object) {
         if receiver != object && Gc::<Dict>::downcast(object).is_some() {
             return Ok(super::ops_helpers::lookup_chain(rt, object, receiver, key, true)?.unwrap_or(Value::UNDEFINED));
@@ -758,6 +797,9 @@ pub(super) fn get(rt: &mut Rt, object: Value, key: Value, receiver: Value) -> Py
 /// # Errors
 /// Whatever a trap or setter throws; `TypeError` for a broken invariant.
 pub(super) fn set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: Value) -> PyResult<bool> {
+    if modules::is_exotic(object) {
+        return modules::set_property(rt, object, key, value);
+    }
     if !is_proxy(rt, object) {
         return ordinary_set(rt, object, key, value, receiver);
     }
@@ -850,6 +892,9 @@ fn ordinary_set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: 
 /// # Errors
 /// Whatever a trap throws; `TypeError` for a broken invariant.
 pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
+    if modules::is_exotic(object) {
+        return modules::delete(rt, object, key);
+    }
     if !is_proxy(rt, object) {
         if let Some(storage) = Gc::<Dict>::downcast(object) {
             let removed = properties::remove(rt, storage, key)?.is_ok();
@@ -898,6 +943,9 @@ pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
 /// # Errors
 /// Whatever a trap throws; `TypeError` for a malformed trap result or a broken invariant.
 pub(super) fn own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
+    if modules::is_exotic(object) {
+        return modules::own_keys(rt, object);
+    }
     if !is_proxy(rt, object) {
         return ordinary_own_keys(rt, object);
     }
@@ -1177,6 +1225,9 @@ pub(super) fn test_integrity_level(rt: &mut Rt, object: Value, frozen: bool) -> 
 /// # Errors
 /// `TypeError` for a revoked proxy.
 pub(super) fn is_array(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    if modules::is_exotic(value) {
+        return Ok(false);
+    }
     if !is_proxy(rt, value) {
         return Ok(super::arguments::is_array(rt, value));
     }

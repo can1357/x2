@@ -79,6 +79,7 @@ pub(crate) fn compile_eval_unit(
         source,
         filename,
         commonjs: false,
+        esm: false,
         units: Vec::new(),
         scratch: ScratchStack::default(),
         error: None,

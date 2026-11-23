@@ -1165,6 +1165,7 @@ impl Parser {
                             decl: Some(Box::new(inner)),
                             specifiers: Vec::new(),
                             source: None,
+                            with_type: None,
                         },
                         inner_span,
                     )]
@@ -1288,16 +1289,39 @@ impl Parser {
         }
     }
 
-    /// `with { type: "json" }` / `assert { … }` after a module specifier, skipped.
-    fn skip_import_attributes(&mut self) -> PResult<()> {
+    /// `with { type: "json" }` / `assert { … }` after a module specifier: the value of its
+    /// `type` key, the only attribute Bun's loader reads. Keys are identifier names or
+    /// strings, values strings; a repeated key is a syntax error.
+    fn parse_import_attributes(&mut self) -> PResult<Option<Box<str>>> {
         let keyword = self.at(&TokenKind::With) || (self.at_ident("assert") && !self.newline_before());
-        if keyword && self.peek_nth(1) == &TokenKind::LBrace {
-            let Some(end) = skip_balanced(&self.tokens, self.pos + 1) else {
-                return Err(self.error_here("unterminated import attributes"));
-            };
-            self.pos = end;
+        if !keyword || self.peek_nth(1) != &TokenKind::LBrace {
+            return Ok(None);
         }
-        Ok(())
+        self.advance_by(2);
+        let mut seen: Vec<Box<str>> = Vec::new();
+        let mut with_type = None;
+        while !self.at(&TokenKind::RBrace) {
+            let key_span = self.span();
+            let key = if let TokenKind::Str(_) = self.peek() {
+                self.string_name()?.0
+            } else {
+                self.identifier_name()?.0
+            };
+            if seen.contains(&key) {
+                return Err(CompileError::at(format!("Duplicate import attribute \"{key}\""), key_span));
+            }
+            self.expect(&TokenKind::Colon)?;
+            let (value, _) = self.string_name()?;
+            if &*key == "type" {
+                with_type = Some(value);
+            }
+            seen.push(key);
+            if !self.at(&TokenKind::RBrace) {
+                self.expect(&TokenKind::Comma)?;
+            }
+        }
+        self.advance();
+        Ok(with_type)
     }
 
     /// An `import` declaration (at `import`).
@@ -1345,7 +1369,7 @@ impl Parser {
             self.expect_ident("from")?;
         }
         let (source, _) = self.string_name()?;
-        self.skip_import_attributes()?;
+        let with_type = self.parse_import_attributes()?;
         self.expect_semi()?;
         if type_only || (elided && specifiers.is_empty()) {
             return Ok(None);
@@ -1353,6 +1377,7 @@ impl Parser {
         Ok(Some(Stmt::Import(ImportDecl {
             specifiers,
             source,
+            with_type,
             span: self.finish(start),
         })))
     }
@@ -1418,6 +1443,7 @@ impl Parser {
             return Ok(Some(Stmt::Import(ImportDecl {
                 specifiers: vec![ImportSpecifier::Namespace(name)],
                 source,
+                with_type: None,
                 span: self.finish(start),
             })));
         }
@@ -1565,6 +1591,7 @@ impl Parser {
                 decl: Some(Box::new(decl)),
                 specifiers: Vec::new(),
                 source: None,
+                with_type: None,
             },
             self.finish(start),
         )
@@ -1580,9 +1607,9 @@ impl Parser {
         };
         self.expect_ident("from")?;
         let (source, _) = self.string_name()?;
-        self.skip_import_attributes()?;
+        let with_type = self.parse_import_attributes()?;
         self.expect_semi()?;
-        Ok(Stmt::Export(ExportDecl::All { alias, source }, self.finish(start)))
+        Ok(Stmt::Export(ExportDecl::All { alias, source, with_type }, self.finish(start)))
     }
 
     /// `export { a, b as c } [from "m"];` (at `{`); `None` when nothing remains
@@ -1637,7 +1664,7 @@ impl Parser {
             }
             self.value_refs.extend(local_refs);
         }
-        self.skip_import_attributes()?;
+        let with_type = if source.is_some() { self.parse_import_attributes()? } else { None };
         self.expect_semi()?;
         if type_only || specifiers.is_empty() {
             return Ok(None);
@@ -1647,6 +1674,7 @@ impl Parser {
                 decl: None,
                 specifiers,
                 source,
+                with_type,
             },
             self.finish(start),
         )))

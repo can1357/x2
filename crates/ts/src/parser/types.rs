@@ -103,6 +103,7 @@ pub(super) const fn is_start_of_expression(kind: &TokenKind) -> bool {
             | TokenKind::PlusPlus
             | TokenKind::MinusMinus
             | TokenKind::Lt
+            | TokenKind::JsxTagStart
             | TokenKind::Await
             | TokenKind::Yield
             | TokenKind::At

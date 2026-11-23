@@ -2810,13 +2810,14 @@ fn is_pyc_file(path: &str, raw: &[u8]) -> bool {
     path.ends_with(".pyc") || raw.get(..2) == Some(&magic[..2])
 }
 
-/// Whether `path` names a `TypeScript` or `JavaScript` file (`.ts`, `.mts`, `.cts`, `.js`,
-/// `.mjs`, `.cjs`, in any ASCII case), which runs through the `TypeScript` compiler.
+/// Whether `path` names a `TypeScript` or `JavaScript` file (`.ts`, `.mts`, `.cts`, `.tsx`,
+/// `.js`, `.mjs`, `.cjs`, `.jsx`, in any ASCII case), which runs through the `TypeScript`
+/// compiler.
 fn is_ts_or_js_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            ["ts", "mts", "cts", "js", "mjs", "cjs"]
+            ["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx"]
                 .iter()
                 .any(|known| extension.eq_ignore_ascii_case(known))
         })

@@ -41,6 +41,7 @@ fn static_object_prefix_shapes_survive_cache() {
            const e = {x: 1, __proto__: a};
            const m = {x: 1, method() {}, get y() { return 2; }};"#,
         "objects.js",
+        &ts::JsxOptions::default(),
     ).unwrap();
     let cached = compiler::cache::decode(&compiler::cache::encode(&code)).unwrap();
     let shapes: Vec<_> = cached.consts.iter().filter_map(|constant| match constant {
@@ -67,7 +68,7 @@ fn any_unit_has(root: &CodeUnit, flag: CodeFlags) -> bool {
 /// Compiles `source` as an ES module named `name`, then re-verifies the whole unit tree
 /// and checks every unit is marked as `JavaScript` code.
 fn compile_verified(name: &str, source: &str) -> CodeUnit {
-    let unit = ts::compile_module(source, name).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let unit = ts::compile_module(source, name, &ts::JsxOptions::default()).unwrap_or_else(|error| panic!("{name}: {error}"));
     compiler::verify(&unit).unwrap_or_else(|error| panic!("{name}: invalid bytecode: {error}"));
     for code in units(&unit) {
         assert!(
@@ -697,7 +698,7 @@ fn check_module(filename: &str, source: &str) -> Outcome {
     if let Err(error) = ts::parser::parse(source, Mode::Module, ts::Dialect::TypeScript) {
         return Outcome::ParseFailed(error);
     }
-    match ts::compile_module(source, filename) {
+    match ts::compile_module(source, filename, &ts::JsxOptions::default()) {
         Err(error) => Outcome::CompileFailed(error),
         Ok(unit) => compiler::verify(&unit).map_or_else(Outcome::VerifyFailed, |()| Outcome::Compiled),
     }

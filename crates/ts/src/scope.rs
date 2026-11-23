@@ -1798,6 +1798,7 @@ impl Analyzer {
                 decl: None,
                 specifiers,
                 source: None,
+                ..
             } => {
                 for specifier in specifiers {
                     let Some(binding) = self.frames.first().and_then(|frame| {
@@ -1807,6 +1808,11 @@ impl Analyzer {
                     };
                     self.use_binding(binding);
                     let entry = &mut self.t.bindings[binding];
+                    // A re-exported import is an indirect export: the namespace resolves it
+                    // through the imported module, live, with no store of its own.
+                    if entry.kind == BindKind::Import {
+                        continue;
+                    }
                     if !(entry.global && entry.name == specifier.exported)
                         && !entry.mirrors.contains(&specifier.exported)
                     {
@@ -2191,7 +2197,13 @@ impl Analyzer {
                     self.expr(arg);
                 }
             }
-            Expr::OptionalChain(expr, _) | Expr::ImportCall(expr, _) => self.expr(expr),
+            Expr::OptionalChain(expr, _) => self.expr(expr),
+            Expr::ImportCall(expr, options, _) => {
+                self.expr(expr);
+                if let Some(options) = options {
+                    self.expr(options);
+                }
+            }
             Expr::PrivateIn { name, right, span } => {
                 self.resolve_private(name, span.start, *span);
                 self.expr(right);
@@ -2356,7 +2368,7 @@ pub fn pattern_names<'p>(pat: &'p Pattern, names: &mut Vec<&'p str>) {
 
 /// Appends the names a declaration statement binds (`var`/`let`/`const` patterns,
 /// function, class, enum and namespace names).
-fn declared_names<'p>(stmt: &'p Stmt, names: &mut Vec<&'p str>) {
+pub(crate) fn declared_names<'p>(stmt: &'p Stmt, names: &mut Vec<&'p str>) {
     match stmt {
         Stmt::VarDecl { decls, .. } => {
             for decl in decls {

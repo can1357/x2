@@ -30,18 +30,21 @@
 //!
 //! Bun's builtin modules (Node's, `bun`, `bun:*` and its npm aliases such as `ws`) resolve
 //! before any config, as do x2's `py:` modules.
+//!
+//! How every module's JSX compiles ([`jsx_options`]) comes from one config only, as in Bun's
+//! runtime: the working directory's own (not an ancestor's, not the module's). Its `jsx`,
+//! `jsxFactory`, `jsxFragmentFactory` and `jsxImportSource` are each inherited along
+//! `extends` unless a config sets them (`merge_jsx`).
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use abi::{Thread, Value};
-use objects::string::Str;
-use objects::{Gc, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
+use abi::Value;
+use objects::{NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
 
-use super::{library, new_str, rust_text};
 use crate::state::VmThread;
 use crate::traceback;
 
@@ -74,46 +77,73 @@ const MAIN_FIELDS: [&str; 3] = ["module", "main", "jsnext:main"];
 /// The most configs an `extends` chain may hold (Bun's `BoundedArray<_, 64>`).
 const MAX_CHAIN: usize = 64;
 
-/// Bare specifiers that are builtin modules for Bun (`HardcodedModule.rs`: the Bun target's
-/// alias table without its `node:`/`bun:` keys and the flag-gated `stream/iter` and
-/// `zlib/iter`): these never go through a config.
-const BUN_BARE_BUILTINS: [&str; 88] = [
-    "@vercel/fetch", "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing",
-    "_http_server", "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform",
-    "_stream_wrap", "_stream_writable", "_tls_common", "_tls_wrap", "abort-controller", "abort-controller/polyfill",
-    "assert", "assert/strict", "async_hooks", "buffer", "bun", "child_process", "cluster", "console", "constants",
-    "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "ffi", "fs", "fs/promises",
-    "http", "http2", "https", "inspector", "inspector/promises", "internal/cluster/round_robin_handle",
-    "internal/repl", "internal/repl/await", "internal/repl/history", "internal/test/binding",
-    "internal/util/inspect", "isomorphic-fetch", "module", "net", "next/dist/compiled/node-fetch",
-    "next/dist/compiled/undici", "next/dist/compiled/ws", "node-fetch", "os", "path", "path/posix", "path/win32",
-    "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream",
-    "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises",
-    "tls", "trace_events", "tty", "undici", "url", "utf-8-validate", "util", "util/types", "v8", "vm", "wasi",
-    "worker_threads", "ws", "ws/lib/websocket", "zlib",
-];
-
 // ---------------------------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------------------------
-
-/// The file `spec`, imported from the file `from` (empty: the working directory), names
-/// through the enclosing config, if it is a specifier a config can map and a mapping or
-/// `baseUrl` lookup finds it. Visits `from`'s directory either way (see the module docs).
-pub(super) fn resolve(from: &str, spec: &str, kind: Kind) -> Option<String> {
-    let dir = if from.is_empty() {
-        std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into())
-    } else {
-        dirname(&absolute(from)).to_owned()
-    };
-    resolve_in(&dir, spec, kind)
-}
 
 /// Visits the directory of the module file `path`, which is being loaded.
 pub(super) fn visit_file(path: &Path) {
     if let Some(dir) = path.parent() {
         enclosing(&dir.to_string_lossy());
     }
+}
+
+/// How JSX compiles in every module, as Bun's runtime transpiler sets it at startup: the
+/// JSX options of the working directory's own `tsconfig.json` (else `jsconfig.json`, with
+/// what it extends) over Bun's defaults, in development unless `NODE_ENV` is `production`
+/// or the config's `jsx` is `react-jsx` (`react-jsxdev` still yields to
+/// `NODE_ENV=production`). Read once, at the first call.
+pub(crate) fn jsx_options() -> &'static ts::JsxOptions {
+    &module_jsx().options
+}
+
+/// [`jsx_options`]' [`ts::JsxOptions::fingerprint`], for code cache keys.
+pub(crate) fn jsx_fingerprint() -> &'static [u8] {
+    &module_jsx().fingerprint
+}
+
+/// The JSX options of every module and their fingerprint.
+struct ModuleJsx {
+    options: ts::JsxOptions,
+    fingerprint: Box<[u8]>,
+}
+
+fn module_jsx() -> &'static ModuleJsx {
+    static MODULE_JSX: OnceLock<ModuleJsx> = OnceLock::new();
+    MODULE_JSX.get_or_init(|| {
+        let cwd =
+            std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
+        let config = {
+            let mut guard = lock(&CACHE);
+            let cache = guard.get_or_insert_with(|| Cache { dirs: HashMap::new(), files: HashMap::new() });
+            ["tsconfig.json", "jsconfig.json"]
+                .iter()
+                .map(|name| join(&cwd, name))
+                .find(|path| is_file(path))
+                .and_then(|file| cache.load(&file))
+        };
+        let mut options = ts::JsxOptions::default();
+        let mut development = None;
+        if let Some(TsConfig { jsx, .. }) = config {
+            if let Some(factory) = jsx.factory {
+                options.factory = factory;
+            }
+            if let Some(fragment) = jsx.fragment {
+                options.fragment = fragment;
+            }
+            if let Some(source) = jsx.import_source {
+                options.import_source = source;
+            }
+            if let Some(runtime) = jsx.runtime {
+                options.runtime = runtime;
+            }
+            development = jsx.development;
+        }
+        let production = std::env::var_os("NODE_ENV").is_some_and(|value| value == "production");
+        options.development = development.unwrap_or(true) && !production;
+        let fingerprint = options.fingerprint().into_boxed_slice();
+        ModuleJsx { options, fingerprint }
+    })
 }
 
 /// Writes the queued diagnostics to `sys.stderr`, separated by blank lines, as Bun prints
@@ -162,42 +192,11 @@ extern "C" fn set_diagnostics_typed(enabled: bool) {
     }
 }
 
-/// `internal:modules`'s `tsconfig(request, fromDir)` for `require`: the canonical file the
-/// enclosing config maps `request` to, else `undefined`.
-///
-/// # Errors
-/// Allocation failures.
-pub(super) fn require_resolve(rt: &mut Rt, _: Value, request: Value, dir: Value) -> PyResult<Value> {
-    let (Some(request), Some(dir)) = (Gc::<Str>::exact(request), Gc::<Str>::exact(dir)) else {
-        return Ok(Value::UNDEFINED);
-    };
-    match resolve_in(&absolute(&rust_text(dir)), &rust_text(request), Kind::Require) {
-        Some(path) => new_str(rt, &path),
-        None => Ok(Value::UNDEFINED),
-    }
-}
-
-/// `tsconfig` reads the file system and the process-wide config cache (filling it), and
-/// allocates its result string.
-pub(super) static REQUIRE_RESOLVE_SIG: NativeSig = NativeSig {
-    entry: require_resolve_typed as *const (),
-    thread: true,
-    args: &[SigArg::Value, SigArg::Value],
-    ret: SigRet::Value,
-    effects: SigEffects::READS.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
-};
-
-/// The typed entry of `tsconfig`: the same as the boxed body; `Value::ERR` with the exception
-/// pending when the result string cannot be allocated.
-extern "C" fn require_resolve_typed(th: *mut Thread, request: Value, dir: Value) -> Value {
-    // SAFETY: compiled code passes the running VM thread, which no other reference uses
-    // during the call.
-    let vm = unsafe { VmThread::from_thread(th) };
-    require_resolve(&mut vm.rt, Value::UNDEFINED, request, dir).unwrap_or(Value::ERR)
-}
-
-/// [`resolve`] from the absolute directory `dir`.
-fn resolve_in(dir: &str, spec: &str, kind: Kind) -> Option<String> {
+/// The file `spec`, imported from the absolute directory `dir`, names through the enclosing
+/// config, if it is a specifier a config can map and a mapping or `baseUrl` lookup finds it
+/// (the shared resolver's tsconfig step, [`super::resolve`]). Visits `dir` either way (see
+/// the module docs).
+pub(super) fn resolve_in(dir: &str, spec: &str, kind: Kind) -> Option<String> {
     let config = enclosing(dir);
     if is_relative(spec) || spec.is_empty() || is_builtin(spec) {
         return None;
@@ -230,8 +229,7 @@ fn is_builtin(spec: &str) -> bool {
         || spec.starts_with("node:")
         || spec.starts_with("internal:")
         || spec.starts_with("py:")
-        || BUN_BARE_BUILTINS.contains(&spec)
-        || library::bare_node_specifier(spec).is_some()
+        || super::resolve::builtin(spec).is_some()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -316,8 +314,10 @@ impl Cache {
             base_url: deepest.base_url.clone(),
             base_url_for_paths: deepest.base_url_for_paths.clone(),
             paths: deepest.paths.clone(),
+            jsx: deepest.jsx.clone(),
         };
         while let Some(config) = chain.pop() {
+            merged.jsx = config.jsx.over(&merged.jsx);
             if !config.base_url.is_empty() {
                 merged.base_url.clone_from(&config.base_url);
             }
@@ -356,6 +356,7 @@ struct ConfigFile {
     /// Whether the file has a `compilerOptions.paths` object (even an empty one).
     paths_defined: bool,
     paths: Vec<(String, Vec<String>)>,
+    jsx: JsxConfig,
 }
 
 /// A directory's effective config: the merge of a config file and those it extends.
@@ -363,6 +364,60 @@ struct TsConfig {
     base_url: String,
     base_url_for_paths: String,
     paths: Vec<(String, Vec<String>)>,
+    jsx: JsxConfig,
+}
+
+/// The JSX compiler options a config sets; `None` is unset (Bun's `JsxFieldSet`).
+#[derive(Clone, Default)]
+struct JsxConfig {
+    /// `jsxFactory`, when every part is an identifier.
+    factory: Option<Vec<Box<str>>>,
+    /// `jsxFragmentFactory`, when every part is an identifier.
+    fragment: Option<Vec<Box<str>>>,
+    /// `jsxImportSource`.
+    import_source: Option<Box<str>>,
+    /// `jsx` (in any ASCII case): `react`/`classic`, `react-jsx`/`react-jsxdev`/`automatic`;
+    /// `preserve` and anything else is unset, as Bun does not support it.
+    runtime: Option<ts::JsxRuntime>,
+    /// `jsx`'s development mode: `react-jsx` off, `react-jsxdev` on.
+    development: Option<bool>,
+}
+
+impl JsxConfig {
+    /// `merge_jsx`: the options `self` sets, else `base`'s.
+    fn over(&self, base: &Self) -> Self {
+        Self {
+            factory: self.factory.clone().or_else(|| base.factory.clone()),
+            fragment: self.fragment.clone().or_else(|| base.fragment.clone()),
+            import_source: self.import_source.clone().or_else(|| base.import_source.clone()),
+            runtime: self.runtime.or(base.runtime),
+            development: self.development.or(base.development),
+        }
+    }
+
+    /// The JSX options of a config's `compilerOptions` (`options`, where the first
+    /// occurrence of a key counts); invalid factories are reported in `diags`.
+    fn from_options(options: &[Property], diags: &mut Vec<Diag>) -> Self {
+        let first = |key: &str| options.iter().find(|prop| prop.key == key);
+        let mut member = |key: &str| {
+            let prop = first(key)?;
+            let Json::Str(text) = &prop.value else { return None };
+            jsx_member_expression(text, prop.loc, diags)
+        };
+        let factory = member("jsxFactory");
+        let fragment = member("jsxFragmentFactory");
+        let mut jsx = Self { factory, fragment, ..Self::default() };
+        if let Some(Json::Str(name)) = first("jsx").map(|prop| &prop.value)
+            && let Some((runtime, development)) = ts::JsxOptions::runtime_named(&name.to_ascii_lowercase())
+        {
+            jsx.runtime = Some(runtime);
+            jsx.development = development;
+        }
+        if let Some(Json::Str(source)) = first("jsxImportSource").map(|prop| &prop.value) {
+            jsx.import_source = Some(source.as_str().into());
+        }
+        jsx
+    }
 }
 
 impl ConfigFile {
@@ -403,6 +458,7 @@ impl ConfigFile {
             base_url_for_paths: String::new(),
             paths_defined: false,
             paths: Vec::new(),
+            jsx: JsxConfig::default(),
         };
         if !in_node_modules && let Some(Json::Str(extends)) = root.property("extends") {
             file.extends.clone_from(extends);
@@ -416,13 +472,7 @@ impl ConfigFile {
             file.base_url = replace_config_dir(base_url, dir);
             has_base_url = true;
         }
-        for key in ["jsxFactory", "jsxFragmentFactory"] {
-            if let Some(prop) = first(key)
-                && let Json::Str(text) = &prop.value
-            {
-                check_jsx_member_expression(text, prop.loc, diags);
-            }
-        }
+        file.jsx = JsxConfig::from_options(options, diags);
         if let Some(prop) = first("importsNotUsedAsValues")
             && let Json::Str(value) = &prop.value
             && !matches!(value.as_str(), "preserve" | "error" | "remove")
@@ -520,17 +570,19 @@ fn valid_no_base_url_pattern(text: &str, loc: usize, diags: &mut Vec<Diag>) -> b
     false
 }
 
-/// `"React.createElement"`-style JSX factories (`parse_member_expression_for_jsx`): every
-/// `.`-separated part must be an identifier.
-fn check_jsx_member_expression(text: &str, loc: usize, diags: &mut Vec<Diag>) {
+/// The parts of a `"React.createElement"`-style JSX factory (`parse_member_expression_for_jsx`):
+/// every `.`-separated part must be an identifier, else it is reported and ignored.
+fn jsx_member_expression(text: &str, loc: usize, diags: &mut Vec<Diag>) -> Option<Vec<Box<str>>> {
     if text.is_empty() {
-        return;
+        return None;
     }
     let mut parts = text.split('.').filter(|part| !part.is_empty()).peekable();
     let invalid = if parts.peek().is_none() { Some(text) } else { parts.find(|part| !is_identifier(part)) };
     if let Some(invalid) = invalid {
         diags.push(Diag::warn(loc, format!("Invalid JSX member expression: \"{invalid}\"")));
+        return None;
     }
+    ts::JsxOptions::member_parts(text)
 }
 
 /// A JavaScript identifier name.

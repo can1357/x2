@@ -14,7 +14,7 @@
 // same reason.
 
 import * as builtins from "py:builtins";
-import { isProxy, isWeakMap, isWeakSet } from "internal:types";
+import { isModuleNamespaceObject, isProxy, isWeakMap, isWeakSet } from "internal:types";
 import { functionKind } from "internal:util/inspect";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -41,7 +41,6 @@ function* generatorProbe(): Generator<never> {}
 async function* asyncGeneratorProbe(): AsyncGenerator<never> {}
 const GeneratorType: Dynamic = builtins.type(generatorProbe());
 const AsyncGeneratorType: Dynamic = builtins.type(asyncGeneratorProbe());
-const ModuleType: Dynamic = builtins.type(builtins);
 
 export function isArgumentsObject(value: unknown): boolean {
 	return isObjectLike(value) && toStringTag(value) === "[object Arguments]";
@@ -198,12 +197,7 @@ export function isBoxedPrimitive(value: unknown): boolean {
 	);
 }
 
-/** Module namespace objects: the module objects `import * as ns` binds. */
-export function isModuleNamespaceObject(value: unknown): boolean {
-	return builtins.isinstance(value, ModuleType);
-}
-
-export { isProxy, isWeakMap, isWeakSet };
+export { isModuleNamespaceObject, isProxy, isWeakMap, isWeakSet };
 
 export function isExternal(_value: unknown): boolean {
 	return false;
