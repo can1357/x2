@@ -120,8 +120,9 @@ pub(crate) enum ReactionKind {
     Combinator = 6,
     /// `a` unused: a rejected main-module evaluation is an uncaught error.
     WatchMain = 7,
-    /// `a` the promise of an `import()`, `b` its module: resolved with the module once the
-    /// module's evaluation fulfills, rejected with the evaluation's reason.
+    /// `a` the promise of an import, `b` its module: settled with the module once the
+    /// module's evaluation fulfills (resolved, adopting a `then` export, for `import()`, `c`
+    /// true; fulfilled for a static import), rejected with the evaluation's reason.
     Import = 8,
 }
 
@@ -356,6 +357,20 @@ pub(crate) fn js_lookup(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<
     chain_lookup(rt, proto, key)
 }
 
+/// A symbol-keyed JS property of a promise (`read` false: presence only, no getter runs): an
+/// own expando or a JS subclass member, else `Promise.prototype` and `Object.prototype`
+/// (`Symbol.toStringTag` is `"Promise"` there).
+///
+/// # Errors
+/// Errors of the lookups and of getters.
+pub(crate) fn js_symbol_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
+    if let Some(found) = super::symbols::get(rt, obj, key)? {
+        return Ok(Some(found));
+    }
+    let proto = state_rt(rt, &JS_PROMISE_PROTO_KEY);
+    super::ops_helpers::lookup_chain(rt, proto, obj, key, read)
+}
+
 /// Supplies JS Promise methods for Python awaitables without changing Python attribute lookup.
 pub(crate) fn awaitable_lookup(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
     let Some(text) = Gc::<Str>::exact(key) else {
@@ -385,14 +400,23 @@ pub(crate) fn watch_main(vm: &mut VmThread, p: Value) -> PyResult<()> {
     push(vm, p, ReactionKind::WatchMain, u, u, u)
 }
 
-/// Settles `target`, the promise of an `import()`, from `evaluation`, the evaluation promise
-/// of `module`: resolved with the module once it fulfills, rejected with its reason. The
-/// evaluation counts as handled; an unhandled rejection is reported for `target`.
+/// Settles `target`, the promise of an import, from `evaluation`, the evaluation promise of
+/// `module`: once it fulfills, resolved with the module for an `import()` (`adopt`: a module
+/// exporting `then` is a thenable, as the spec's `import()` resolves it) or fulfilled with it
+/// for a static import; rejected with its reason. The evaluation counts as handled; an
+/// unhandled rejection is reported for `target`.
 ///
 /// # Errors
 /// Allocation failures.
-pub(crate) fn settle_import(vm: &mut VmThread, evaluation: Value, target: Value, module: Value) -> PyResult<()> {
-    push(vm, evaluation, ReactionKind::Import, target, module, Value::UNDEFINED)
+pub(crate) fn settle_import(
+    vm: &mut VmThread,
+    evaluation: Value,
+    target: Value,
+    module: Value,
+    adopt: bool,
+) -> PyResult<()> {
+    let mode = Value::from_bool(adopt);
+    push(vm, evaluation, ReactionKind::Import, target, module, mode)
 }
 
 /// For the host's unhandled-rejection report: true (once) when `p` was listed and is still
@@ -677,7 +701,8 @@ fn run_reaction(
         }
         ReactionKind::WatchMain if fulfilled => Ok(()),
         ReactionKind::WatchMain => host::report_main_rejection(vm, value),
-        ReactionKind::Import if fulfilled => resolve_unlocked(vm, a, b),
+        ReactionKind::Import if fulfilled && c == Value::TRUE => resolve_unlocked(vm, a, b),
+        ReactionKind::Import if fulfilled => settle(vm, a, PromiseState::Fulfilled, b),
         ReactionKind::Import => settle(vm, a, PromiseState::Rejected, value),
     }
 }

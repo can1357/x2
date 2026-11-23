@@ -298,6 +298,34 @@ pub(crate) fn get_iter(rt: &mut Rt, value: Value) -> PyResult<Value> {
     open(rt, iterator)
 }
 
+/// Acquires the `yield*` delegate, respecting overridden `@@iterator` and `next`.
+pub(super) fn yield_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    let key = symbols::iterator(rt, false);
+    let method = get_prop(rt, value, key)?;
+    if method.is_none() || method.is_undefined() {
+        if python_iterable(rt, value) {
+            return container::iter(rt, value);
+        }
+        return Err(not_iterable(rt, value));
+    }
+    if !is_callable(rt, method) {
+        return Err(type_error(rt, "Symbol.iterator is not a function"));
+    }
+    let iterator = call_this(rt, method, value, &[])?;
+    if !is_js_object(iterator) {
+        return Err(type_error(rt, "Result of the Symbol.iterator method is not an object"));
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, iterator);
+        let key = name(rt, "next")?;
+        let next = get_prop(rt, iterator, key)?;
+        if !is_callable(rt, next) {
+            return Err(type_error(rt, "iterator.next is not a function"));
+        }
+        make_record(rt, iterator, next)
+    })
+}
+
 /// The iterator the VM steps for the result of a `[Symbol.iterator]()` call.
 fn open(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
     if !is_js_object(iterator) {
@@ -311,12 +339,20 @@ fn open(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
     }
     let key = name(rt, "next")?;
     let next = get_prop(rt, iterator, key)?;
-    let ty = registered(rt, &JS_ITERATOR_RECORD_TYPE)?;
-    let record = instance::new(rt, ty)?;
-    instance::set_field(rt, record, ITERATOR, iterator);
-    instance::set_field(rt, record, NEXT, next);
-    instance::set_field(rt, record, DONE, Value::FALSE);
-    Ok(record)
+    make_record(rt, iterator, next)
+}
+
+fn make_record(rt: &mut Rt, iterator: Value, next: Value) -> PyResult<Value> {
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, iterator);
+        roots.set(1, next);
+        let ty = registered(rt, &JS_ITERATOR_RECORD_TYPE)?;
+        let record = instance::new(rt, ty)?;
+        instance::set_field(rt, record, ITERATOR, iterator);
+        instance::set_field(rt, record, NEXT, next);
+        instance::set_field(rt, record, DONE, Value::FALSE);
+        Ok(record)
+    })
 }
 
 /// Whether `value` is a sync generator (JS or Python), iterated and closed natively.

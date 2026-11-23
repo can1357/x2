@@ -306,7 +306,7 @@ fn unwrap_reason(rt: &mut Rt, exception: Value) -> PyResult<Value> {
 }
 
 /// Whether JS `catch` must let `exception` propagate: `GeneratorExit` (closing a suspended
-/// frame), `KeyboardInterrupt`, `SystemExit` and `JsReturnSignal` (an async generator's
+/// frame), `KeyboardInterrupt`, `SystemExit` and `JsReturnSignal` (a JS generator's
 /// `return(v)`).
 pub(crate) fn is_uncatchable(rt: &Rt, exception: Value) -> bool {
     if !exception.is_heap() {
@@ -619,6 +619,36 @@ pub(super) fn async_abrupt(vm: &mut VmThread, iterator: Value, exception: Value)
     call_this(&mut vm.rt, method, iterator, &[value])
 }
 
+/// Advances a synchronous `yield*` delegate using JavaScript `next`, not Python `send`.
+pub(super) fn yield_next(vm: &mut VmThread, iterator: Value, received: Value) -> PyResult<Value> {
+    if let Some((target, next)) = super::iterators::record_parts(&vm.rt, iterator) {
+        return call_this(&mut vm.rt, next, target, &[received]);
+    }
+    let (value, done) = sync_next(vm, iterator, Some(received))?;
+    iter_result(&mut vm.rt, value, done)
+}
+
+/// Forwards a synchronous delegating generator's `throw` or `return`.
+pub(super) fn yield_abrupt(vm: &mut VmThread, iterator: Value, exception: Value) -> PyResult<Value> {
+    let returning = is_async_return(&vm.rt, exception);
+    if !returning && is_uncatchable(&vm.rt, exception) {
+        return Err(vm.raise_propagating(exception));
+    }
+    let (method, value) = if returning {
+        ("return", signal_value(&vm.rt, exception))
+    } else {
+        ("throw", unwrap_reason(&mut vm.rt, exception)?)
+    };
+    if let Some((value, done)) = sync_call(vm, iterator, method, value)? {
+        return iter_result(&mut vm.rt, value, done);
+    }
+    if returning {
+        return Err(vm.raise_propagating(exception));
+    }
+    super::iterators::close_sync(vm, iterator, false)?;
+    Err(type_error(&mut vm.rt, "The iterator does not provide a 'throw' method"))
+}
+
 /// Whether `exception` is a `JsReturnSignal` (an async generator's `return(v)`).
 pub(super) fn is_async_return(rt: &Rt, exception: Value) -> bool {
     is_js_instance(rt, exception, &JS_RETURN_SIGNAL_TYPE)
@@ -812,7 +842,7 @@ fn sync_call(
     }
     let result = call_this(&mut vm.rt, function, target, &[value])?;
     let (value, done) = result_parts(&mut vm.rt, result)?;
-    if done && method == "return" {
+    if done && super::iterators::record_parts(&vm.rt, iterator).is_some() {
         super::iterators::finish_record(&vm.rt, iterator);
     }
     Ok(Some((value, done)))
@@ -869,6 +899,25 @@ fn close_on_rejection(rt: &mut Rt, iterator: Value, reason: Value) -> PyResult<V
     Err(vm.rt.raise_value(exception))
 }
 
+/// `JsImport(specifier, from, true)`: a static import in a module with a top-level await. The
+/// module is loaded at once (a load error throws here) without waiting for its top-level
+/// await; the importer awaits the promise this returns, fulfilled with the module (already,
+/// unless that evaluation is pending) once the evaluation is.
+///
+/// # Errors
+/// What loading the module raises, and allocation failures.
+pub(super) fn import_awaitable(vm: &mut VmThread, specifier: [Value; 2]) -> PyResult<Value> {
+    let (module, evaluation) = host::load_deferring_evaluation(vm, |vm| {
+        super::import_specifier(&mut vm.rt, &specifier)
+    })?;
+    let target = promise::new_promise(vm)?;
+    match evaluation {
+        Some(evaluation) => promise::settle_import(vm, evaluation, target, module, false)?,
+        None => promise::fulfill(vm, target, module)?,
+    }
+    Ok(target)
+}
+
 /// `import(specifier)`: a promise of the module, resolved once the module's top-level await
 /// (if any) fulfilled, which the load does not wait for; a load error or a failed top-level
 /// await rejects it (never a synchronous throw).
@@ -877,10 +926,12 @@ fn js_import_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = promise::new_promise(vm)?;
     let specifier = [args[0], arg(args, 1)];
     let loaded = host::load_deferring_evaluation(vm, |vm| {
-        super::js_import(&mut vm.rt, Value::NONE, &specifier)
+        super::import_specifier(&mut vm.rt, &specifier)
     });
     match loaded {
-        Ok((module, Some(evaluation))) => promise::settle_import(vm, evaluation, target, module)?,
+        Ok((module, Some(evaluation))) => {
+            promise::settle_import(vm, evaluation, target, module, true)?;
+        }
         Ok((module, None)) => promise::resolve(vm, target, module)?,
         Err(raised) => {
             let reason = caught_reason(vm, raised)?;
@@ -952,9 +1003,34 @@ fn enqueue(rt: &mut Rt, this: Value, kind: i64, value: Value) -> PyResult<Value>
     let kind_value = Value::int(kind).expect("small request kind");
     list::extend_from_slice(&mut vm.rt, queue, &[kind_value, value, target])?;
     if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN | AWAIT_YIELD_RETURN) {
-        drain(vm, this)?;
+        if vm.rt.native_stack_budget() < RESUME_STACK_RESERVE {
+            let serve = descr::new_native_function(&mut vm.rt, &DEFERRED_DRAIN, this)?;
+            host::queue_microtask(vm, serve)?;
+        } else {
+            drain(vm, this)?;
+        }
     }
     Ok(target)
+}
+
+/// The native stack an async generator's request needs left to resume the generator at once.
+/// `next()` runs the body synchronously (`AsyncGeneratorResumeNext`), so a chain of async
+/// generators each pulling from the next (`for await` over the previous stage) nests one
+/// interpreter entry per stage. Below this reserve the request is served from the next job
+/// instead, on a fresh stack: the same order of results, one job later.
+const RESUME_STACK_RESERVE: usize = 512 * 1024;
+
+static DEFERRED_DRAIN: MethodDef =
+    MethodDef::method("_js_async_generator_serve", NativeFn::NoArgs(deferred_drain));
+
+/// The job of a request `enqueue` deferred: serves the queue unless a request is already in
+/// progress (a later request may have started serving meanwhile).
+fn deferred_drain(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN | AWAIT_YIELD_RETURN) {
+        drain(vm, this)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 /// The request queue of a wrapper.
@@ -1194,7 +1270,7 @@ fn iter_result(rt: &mut Rt, value: Value, done: bool) -> PyResult<Value> {
 }
 
 /// A new `JsReturnSignal` carrying `value`.
-fn return_signal(rt: &mut Rt, value: Value) -> PyResult<Value> {
+pub(super) fn return_signal(rt: &mut Rt, value: Value) -> PyResult<Value> {
     let ty: Gc<Type> = registered(rt, &JS_RETURN_SIGNAL_TYPE)?;
     let class = ty.value(rt);
     let signal = call::call(rt, class, &[], Value::NONE)?;
@@ -1203,7 +1279,7 @@ fn return_signal(rt: &mut Rt, value: Value) -> PyResult<Value> {
 }
 
 /// The value a `JsReturnSignal` carries.
-fn signal_value(rt: &Rt, signal: Value) -> Value {
+pub(super) fn signal_value(rt: &Rt, signal: Value) -> Value {
     match instance::field(rt, signal, SIGNAL_VALUE) {
         v if v.is_unbound() => Value::UNDEFINED,
         v => v,

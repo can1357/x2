@@ -253,6 +253,11 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         {
             super::array_props::template_object(rt, cooked, raw)
         }
+        (Some(JsControlOp::YieldIterator), None) => super::iterators::yield_iterator(rt, obj),
+        (Some(JsControlOp::YieldNext), Some(received)) => super::asyncfn::yield_next(vm_of(rt), obj, received),
+        (Some(JsControlOp::YieldAbrupt), Some(exception)) => {
+            super::asyncfn::yield_abrupt(vm_of(rt), obj, exception)
+        }
         (Some(JsControlOp::AsyncNext), received) => super::asyncfn::async_next(vm_of(rt), obj, received),
         (Some(JsControlOp::AsyncDone), None) => super::asyncfn::async_done(rt, obj),
         (Some(JsControlOp::AsyncAbrupt), Some(exception)) => {
@@ -660,7 +665,7 @@ fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
     };
     instance::set_field(rt, state, ENUM_SOURCE, source);
     instance::set_field(rt, state, ENUM_STORAGE, storage);
-    let prototype = next_enumerable_proto(rt, source);
+    let prototype = next_enumerable_proto(rt, source)?;
     instance::set_field(rt, state, ENUM_HAS_PROTO, Value::from_bool(!prototype.is_none()));
     let keys = if let Some(storage) = Gc::<Dict>::downcast(storage) {
         if let Some(owner) = dict::inline_key_owner(storage)
@@ -716,9 +721,9 @@ fn builtin_prototype(rt: &Rt, object: Value) -> Option<(&'static StateKey, &'sta
     .find_map(|(proto, key, methods)| (object == state_rt(rt, proto)).then_some((key, methods)))
 }
 
-fn enum_proto(rt: &Rt, object: Value) -> Value {
+fn enum_proto(rt: &mut Rt, object: Value) -> PyResult<Value> {
     let base = state_rt(rt, &JS_OBJECT_PROTO_KEY);
-    if object == base || object.is_none() || object.is_undefined() {
+    Ok(if object == base || object.is_none() || object.is_undefined() {
         Value::NONE
     } else if super::proxy::is_proxy(rt, object) {
         super::proxy::get_prototype_of(rt, object)?
@@ -730,24 +735,24 @@ fn enum_proto(rt: &Rt, object: Value) -> Value {
         state_rt(rt, &JS_STRING_PROTO_KEY)
     } else {
         base
-    }
+    })
 }
 
-fn next_enumerable_proto(rt: &Rt, object: Value) -> Value {
-    let mut proto = enum_proto(rt, object);
+fn next_enumerable_proto(rt: &mut Rt, object: Value) -> PyResult<Value> {
+    let mut proto = enum_proto(rt, object)?;
     while is_js_object(proto) {
         if let Some((key, _)) = builtin_prototype(rt, proto) {
             let baseline = state_rt(rt, key);
             let storage = Gc::<Dict>::exact(proto).expect("builtin prototype dict");
             // Updating a builtin value doesn't make its non-enumerable name visible.
             if baseline.is_int() && i64::from(storage.keys_version.get()) == baseline.as_int() {
-                proto = enum_proto(rt, proto);
+                proto = enum_proto(rt, proto)?;
                 continue;
             }
         }
-        return proto;
+        return Ok(proto);
     }
-    Value::NONE
+    Ok(Value::NONE)
 }
 
 fn index_key(key: Value) -> Option<u32> {
@@ -833,6 +838,25 @@ fn snapshot_keys(rt: &mut Rt, state: Value, source: Value, storage: Gc<Dict>) ->
     Ok(out.value(rt))
 }
 
+/// Records `key` as visited by a `for … in` with prototype layers still to come.
+fn mark_seen(rt: &mut Rt, state: Value, key: Value) -> PyResult<()> {
+    if !instance::field(rt, state, ENUM_HAS_PROTO).as_bool() {
+        return Ok(());
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, key);
+        let seen = match Gc::<Dict>::exact(instance::field(rt, state, ENUM_SEEN)) {
+            Some(seen) => seen,
+            None => {
+                let seen = dict::with_capacity(rt, 1)?;
+                instance::set_field(rt, state, ENUM_SEEN, seen.value(rt));
+                seen
+            }
+        };
+        dict::setitem(rt, seen, key, Value::TRUE)
+    })
+}
+
 fn array_key(rt: &mut Rt, mut index: usize) -> PyResult<Value> {
     // `usize` needs at most twenty decimal ASCII digits. Avoid making a temporary Rust
     // String for each emitted index; the only allocation is the JS string itself.
@@ -882,8 +906,9 @@ fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
         };
         instance::set_field(rt, state, ENUM_INDEX, int_value(index as i64));
         if let Some(candidate) = candidate {
+            let storage = instance::field(rt, state, ENUM_STORAGE);
             if !owns_candidate
-                && let Some(storage) = Gc::<Dict>::downcast(instance::field(rt, state, ENUM_STORAGE))
+                && let Some(storage) = Gc::<Dict>::downcast(storage)
                 && !dict::contains(rt, storage, candidate)?
             {
                 continue;
@@ -923,7 +948,7 @@ fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
         if depth >= 10_000 || !instance::field(rt, state, ENUM_HAS_PROTO).as_bool() {
             return Ok(None);
         }
-        let proto = next_enumerable_proto(rt, source);
+        let proto = next_enumerable_proto(rt, source)?;
         if proto.is_none() {
             return Ok(None);
         }

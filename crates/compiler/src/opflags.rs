@@ -67,6 +67,12 @@ pub enum JsControlOp {
     AsyncReturn,
     /// Builds the frozen cooked and raw arrays belonging to one tagged template site.
     TemplateObject,
+    /// Acquires the iterator record for synchronous `yield*`.
+    YieldIterator,
+    /// Calls the synchronous delegate's cached `next`.
+    YieldNext,
+    /// Forwards an abrupt completion to the synchronous delegate.
+    YieldAbrupt,
 }
 
 impl JsControlOp {
@@ -90,6 +96,9 @@ impl JsControlOp {
             15 => Self::AsyncIsReturn,
             16 => Self::AsyncReturn,
             17 => Self::TemplateObject,
+            18 => Self::YieldIterator,
+            19 => Self::YieldNext,
+            20 => Self::YieldAbrupt,
             _ => return None,
         })
     }
