@@ -755,8 +755,9 @@ impl Checker<'_> {
                 t == IrType::PTR && a == IrType::PTR && b == IrType::I64,
                 || "AREF needs ptr and i64".to_owned(),
             ),
+            // FUNC also has a trailing Value word for its own-property dictionary.
             IrOp::IREF => ensure(
-                t == IrType::PTR && (a == IrType::OBJ || a == IrType::PTR),
+                t == IrType::PTR && matches!(a, IrType::OBJ | IrType::PTR | IrType::FUNC),
                 || "IREF needs an obj".to_owned(),
             ),
             IrOp::SLOAD => Self::check_sload(ins),
@@ -1126,6 +1127,12 @@ impl Checker<'_> {
                 ensure(self.buf.op(ins.ref1()) == want, || {
                     format!("needs a {}", want.name())
                 })?;
+                if op == IrOp::ISTORE {
+                    let base = self.buf.ins(ins.ref1()).op1;
+                    ensure(matches!(self.ty(base), IrType::OBJ | IrType::PTR), || {
+                        "ISTORE needs an obj or ptr base".to_owned()
+                    })?;
+                }
                 ensure(value.is_value(), || "items hold values".to_owned())
             }
             _ => {
@@ -1453,6 +1460,25 @@ mod tests {
 0006 int PHI 0003 0005\n"
         );
         assert_eq!(check(&body), "ok");
+    }
+
+    #[test]
+    fn function_iref_can_load_but_not_store() {
+        let body = format!(
+            "{PROLOGUE}snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > func SLOAD #1 #0x1\n\
+0003 ptr IREF 0002 #17\n\
+0004 val ILOAD 0003\n"
+        );
+        assert_eq!(check(&body), "ok");
+        assert_eq!(
+            check(&format!("{body}0005 nil ISTORE 0003 K004\n")),
+            "0005: ISTORE needs an obj or ptr base"
+        );
+        assert_eq!(
+            check(&format!("{PROLOGUE}0002 ptr IREF K004 #17\n")),
+            "0002: IREF needs an obj"
+        );
     }
 
     #[test]
