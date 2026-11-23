@@ -1,0 +1,1131 @@
+# Packages tools/wheels/build.py builds into x2's wheel index (target/wheelhouse/simple).
+#
+# The first batch: the packages among PyPI's top 500 that ship version-specific CPython wheels
+# (cp315-cp315, no abi3), pinned to their latest release on 2026-11-23. Not built: torch and
+# psycopg-binary (no sdist). Builds run in this order (dependencies first; `rust` packages last);
+# `needs` names the wheelhouse packages a build or its smoke install takes from the index, so
+# `--jobs N` waits for them.
+#
+# Keys:
+#   name, version      the PyPI project and the pinned release (its sdist is built)
+#   rust               built with PyO3: needs target/scratch/pyo3-x2/cargo-config.toml (PyO3
+#                      line noted per package; the patch covers 0.29.x and 0.30.x)
+#   cargo_unlocked     the build runs `cargo ... --locked`, which refuses the lock file change the
+#                      PyO3 [patch] makes: a `cargo` first on PATH drops --locked
+#   brew               Homebrew formulae the build needs (installed when missing); only for
+#                      tools and static or build-time libraries: a Homebrew dylib that delocate
+#                      bundles needs the running macOS, which the builder refuses
+#   deps               `[[dep]]` libraries built from source into target/wheelhouse/deps with
+#                      MACOSX_DEPLOYMENT_TARGET=11.0; pkg-config and CMake find them there and no
+#                      longer search Homebrew
+#   path               directories put first on PATH ({brew} = /opt/homebrew)
+#   env                build environment ({brew}, {deps}, {work} = the package's work
+#                      directory, {root})
+#   config_settings    pip --config-settings, one KEY=VALUE each
+#   needs              wheelhouse packages built first
+#   smoke_requires     extra requirements installed next to the wheel for the smoke snippet
+#   smoke              the smoke snippet: deterministic stdout, exercises the compiled part and
+#                      fails if the package fell back to pure Python; also run on the oracle
+#                      with the PyPI wheel, and the two outputs must match
+#   notes              build notes
+#   patches            unified diffs below tools/wheels/patches applied to the unpacked sdist
+#                      (`patch -p1`) before the build: source changes a package needs on x2
+#                      until upstream takes them (reading CPython internals x2 does not have)
+#
+# MACOSX_DEPLOYMENT_TARGET is 11.0 except where `env` says otherwise; delocate-wheel raises the
+# platform tag to what bundled Homebrew dylibs need.
+
+[[package]]
+name = "numpy"
+version = "2.5.5"
+notes = """Same configuration as tools/build_numpy.sh: ILP64 Accelerate, which needs macOS 13.3+,
+hence deployment target 14.0 (numpy's own macOS 14 wheels). Unlike build_numpy.sh, meson and
+numpy's code generators run under x2 (pip's isolated build)."""
+config_settings = ["setup-args=-Dblas=accelerate", "setup-args=-Dlapack=accelerate",
+                   "setup-args=-Duse-ilp64=true"]
+env = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
+smoke = '''
+import numpy as np
+a = np.arange(12, dtype=np.float64).reshape(3, 4)
+print(a.sum(axis=0), a.mean(), (a @ a.T).trace())
+print(np.round(np.linalg.solve([[3.0, 1.0], [1.0, 2.0]], [9.0, 8.0]), 10))
+print(np.round(np.linalg.inv([[2.0, 0.0], [0.0, 4.0]]), 10).tolist())
+print(np.sort(np.array([3, 1, 2])), np.unique([1, 1, 2, 5]), np.cumsum([1, 2, 3]))
+print(np.round(np.fft.fft([1.0, 2.0, 0.0, 0.0]), 10))
+print(np.random.default_rng(0).integers(0, 100, 5))
+print(np.array(["a", "bc"]).astype("U3"), np.datetime64("2026-11-23") + 1)
+print(np.einsum("ij,ij->i", a, a), np.where(a > 5, a, -1)[1])
+print(np.frombuffer(np.array([1, 2], dtype="<i4").tobytes(), dtype="<i4"))
+'''
+
+[[package]]
+name = "cffi"
+version = "2.1.1"
+smoke = '''
+import cffi
+ffi = cffi.FFI()
+ffi.cdef("int abs(int); size_t strlen(const char *); struct pt { int x; double y; };")
+C = ffi.dlopen(None)
+print(C.abs(-42), C.strlen(b"hello"))
+p = ffi.new("int[4]", [1, 2, 3, 4])
+print(sum(p), ffi.sizeof("int[4]"), bytes(ffi.buffer(ffi.new("char[]", b"abc"))))
+s = ffi.new("struct pt *", {"x": 3, "y": 1.5})
+print(s.x, s.y, ffi.offsetof("struct pt", "y"), ffi.typeof(s).cname)
+buf = ffi.new("char[]", b"xyz")
+print(ffi.string(ffi.cast("char *", buf)), int(ffi.cast("int", 3.9)))
+'''
+
+[[package]]
+name = "pyyaml"
+version = "6.0.4"
+deps = ["libyaml"]
+notes = """LibYAML built from source (Homebrew's needs the running macOS), bundled by delocate.
+Building without it (--without-libyaml) would drop yaml.CLoader/CDumper, which only exist as the
+libyaml binding; PYYAML_FORCE_LIBYAML makes a missing libyaml fail the build."""
+env = { CFLAGS = "-I{deps}/include", LDFLAGS = "-L{deps}/lib", PYYAML_FORCE_LIBYAML = "1" }
+smoke = '''
+import yaml
+assert yaml.__with_libyaml__
+doc = {"a": [1, 2.5, None, True], "b": {"c": "d", "e": [{"f": 1}]}, "s": "ünï"}
+text = yaml.dump(doc, Dumper=yaml.CDumper, sort_keys=True, allow_unicode=True)
+print(text)
+print(yaml.load(text, Loader=yaml.CLoader) == doc)
+print(list(yaml.load_all("---\n- 1\n---\n- {x: 2}\n", Loader=yaml.CSafeLoader)))
+print([e.__class__.__name__ for e in yaml.parse("a: [1, 2]", Loader=yaml.CLoader)])
+'''
+
+[[package]]
+name = "markupsafe"
+version = "3.0.4"
+smoke = '''
+import markupsafe
+from markupsafe import Markup, escape
+assert markupsafe._escape_inner.__module__ == "markupsafe._speedups"
+print(escape("<a href='x'>&\"</a>"))
+print(Markup("<b>%s</b>") % "<i>", Markup("<em>{}</em>").format("&"))
+print(escape("ü" * 3 + "<"), escape(42), Markup("&lt;x&gt;").unescape())
+print(Markup("<p>a</p> <br>  b").striptags())
+'''
+
+[[package]]
+name = "regex"
+version = "2026.11.19"
+smoke = '''
+import regex
+print(regex.findall(r"\p{Lu}\w+", "Hello Wörld Ünïcode test"))
+print(regex.match(r"(?<word>\w+)\s(?&word)", "foo bar").group(0))
+print(regex.sub(r"(?i)straße", "X", "STRASSE straße", flags=regex.FULLCASE))
+print(regex.search(r"(?e)(dog){e<=1}", "cat dig").group(0))
+print(regex.split(r"\b", "a b", flags=regex.V1))
+print(regex.fullmatch(r"(\d+)(?:,(\d+))*", "1,22,333").captures(2))
+'''
+
+[[package]]
+name = "msgpack"
+version = "1.2.4"
+smoke = '''
+import msgpack
+assert msgpack.Packer.__module__ == "msgpack._cmsgpack", msgpack.Packer.__module__
+obj = {"a": [1, 2.5, None, True, b"\x00\x01"], "b": {"c": "ü" * 3}, "n": -(2**63), "big": 2**64 - 1}
+data = msgpack.packb(obj)
+print(len(data), data.hex())
+print(msgpack.unpackb(data, raw=False) == obj, msgpack.unpackb(data, raw=False))
+u = msgpack.Unpacker()
+u.feed(msgpack.packb([1, 2]) + msgpack.packb("x"))
+print(list(u))
+print(msgpack.unpackb(msgpack.packb(msgpack.ExtType(5, b"xy"))))
+'''
+
+[[package]]
+name = "xxhash"
+version = "4.1.0"
+smoke = '''
+import xxhash
+print(xxhash.xxh32(b"hello", seed=1).hexdigest(), xxhash.xxh64_intdigest(b"hello"))
+print(xxhash.xxh3_64_hexdigest(b"hello"), xxhash.xxh3_128_hexdigest(b"hello"))
+h = xxhash.xxh64()
+h.update(b"hel")
+h.update(b"lo")
+print(h.hexdigest() == xxhash.xxh64_hexdigest(b"hello"), h.copy().intdigest() == h.intdigest())
+'''
+
+[[package]]
+name = "mmh3"
+version = "5.3.1"
+smoke = '''
+import mmh3
+print(mmh3.hash("foo"), mmh3.hash("foo", 42, signed=False), mmh3.hash64(b"foo"))
+print(mmh3.hash128("foo"), mmh3.hash_bytes("foo").hex())
+h = mmh3.mmh3_x64_128()
+h.update(b"fo")
+h.update(b"o")
+print(h.digest().hex(), h.digest() == mmh3.mmh3_x64_128(b"foo").digest())
+'''
+
+[[package]]
+name = "brotli"
+version = "1.2.1"
+smoke = '''
+import brotli
+data = b"hello brotli " * 100
+c = brotli.compress(data, quality=5)
+print(len(c), brotli.decompress(c) == data)
+d = brotli.Decompressor()
+print(d.process(c) == data, d.is_finished())
+e = brotli.Compressor(quality=1)
+print(brotli.decompress(e.process(b"ab" * 50) + e.finish()) == b"ab" * 50)
+'''
+
+[[package]]
+name = "zope-interface"
+version = "8.7"
+smoke = '''
+from zope.interface import Interface, implementer, providedBy, Attribute
+from zope.interface import _zope_interface_coptimizations as c
+from zope.interface.verify import verifyObject
+class IA(Interface):
+    x = Attribute("x")
+    def f():
+        "f"
+@implementer(IA)
+class A:
+    x = 1
+    def f(self):
+        return 2
+a = A()
+print(IA.providedBy(a), [i.__name__ for i in providedBy(a)], verifyObject(IA, a), IA(a) is a)
+print(IA.implementedBy(A), IA.names(), c.__name__)
+'''
+
+[[package]]
+name = "librt"
+version = "0.17.0"
+notes = """mypyc's runtime library (librt.base64, strings, internal, vecs, ...); mypy needs it.
+The patch replaces what librt reads of CPython internals (pycore_*.h, PyLongObject digits,
+PyListObject items, PyFrameObject.f_lineno, _PyMutex_LockTimed) with public API under
+X2_CAPI. The smoke installs mypy (its pure wheel on x2, the mypyc-compiled one on the
+oracle) and type-checks twice, the second run reading the cache written the first time."""
+patches = ["librt-0.17.0.patch"]
+smoke_requires = ["mypy==2.4.1"]
+smoke = '''
+from librt import base64, strings
+print(base64.b64encode(b"hello x2"), base64.b64decode(b"aGVsbG8gbHB5"))
+print(base64.urlsafe_b64encode(b"\xff\xfe"), base64.urlsafe_b64decode("__4="))
+w = strings.BytesWriter()
+w.write(b"ab")
+w.append(99)
+print(w.getvalue())
+import librt.internal
+print(librt.internal.__name__)
+import pathlib
+import mypy.api
+pathlib.Path("t.py").write_text(
+    "from dataclasses import dataclass\n"
+    "@dataclass\n"
+    "class P:\n"
+    "    x: int\n"
+    "    tags: list[str]\n"
+    "def f(p: P) -> str:\n"
+    "    return p.x\n"
+    "reveal_type(P(1, []).tags)\n"
+    "f(P('a', [1]))\n"
+)
+for _ in range(2):
+    print(mypy.api.run(["--cache-dir", "cache", "t.py"]))
+'''
+
+[[package]]
+name = "ijson"
+version = "3.6.0"
+deps = ["yajl"]
+notes = """The sdist lacks the yajl sources the PyPI wheels embed (IJSON_EMBED_YAJL): yajl built from
+source, bundled by delocate; IJSON_BUILD_YAJL2C=1 forces the C backend."""
+env = { CFLAGS = "-I{deps}/include", LDFLAGS = "-L{deps}/lib", IJSON_BUILD_YAJL2C = "1" }
+smoke = '''
+import io
+import ijson
+b = ijson.get_backend("yajl2_c")
+data = b'{"items": [{"id": 1, "v": 2.5}, {"id": 2, "v": "x"}], "z": null}'
+print(b.backend_name, list(b.items(io.BytesIO(data), "items.item")))
+print(list(b.parse(io.BytesIO(b'[1, {"a": true}]'))))
+print(list(b.kvitems(io.BytesIO(data), "")))
+'''
+
+[[package]]
+name = "google-crc32c"
+version = "1.9.0"
+deps = ["crc32c"]
+notes = "Links Google's crc32c library (built from source, bundled by delocate); CRC32C_PURE_PYTHON=0 makes a failed C build fatal."
+env = { CRC32C_INSTALL_PREFIX = "{deps}", CRC32C_PURE_PYTHON = "0" }
+smoke = '''
+import google_crc32c
+assert google_crc32c.implementation == "c", google_crc32c.implementation
+print(google_crc32c.value(b"hello world"), google_crc32c.extend(0, b"abc"))
+c = google_crc32c.Checksum()
+c.update(b"hello ")
+c.update(b"world")
+print(c.digest().hex())
+'''
+
+[[package]]
+name = "httptools"
+version = "0.9.0"
+smoke = '''
+import httptools
+class P:
+    def __init__(self):
+        self.h, self.body, self.url, self.done = [], b"", None, False
+    def on_url(self, u):
+        self.url = u
+    def on_header(self, n, v):
+        self.h.append((n, v))
+    def on_body(self, b):
+        self.body += b
+    def on_message_complete(self):
+        self.done = True
+p = P()
+parser = httptools.HttpRequestParser(p)
+parser.feed_data(b"POST /a/b?x=1#f HTTP/1.1\r\nHost: ex\r\nContent-Length: 5\r\n\r\nhello")
+print(parser.get_method(), p.url, p.h, p.body, p.done, parser.get_http_version(), parser.should_keep_alive())
+u = httptools.parse_url(b"http://user@host:8080/p?q=1#frag")
+print(u.schema, u.host, u.port, u.path, u.query, u.fragment, u.userinfo)
+try:
+    httptools.HttpRequestParser(P()).feed_data(b"BAD\r\n\r\n")
+except httptools.HttpParserError as e:
+    print(type(e).__name__)
+'''
+
+[[package]]
+name = "uvloop"
+version = "0.23.0"
+notes = "Builds its vendored libuv with autotools (Homebrew autoconf/automake/libtool)."
+smoke = '''
+import asyncio
+import uvloop
+async def handle(r, w):
+    w.write((await r.readline()).upper())
+    await w.drain()
+    w.close()
+async def main():
+    srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    w.write(b"hello uvloop\n")
+    await w.drain()
+    print(await r.readline())
+    w.close()
+    srv.close()
+    await srv.wait_closed()
+    print(type(asyncio.get_running_loop()).__module__)
+    print(await asyncio.gather(*(asyncio.sleep(0.01, result=i) for i in range(3))))
+uvloop.run(main())
+'''
+
+[[package]]
+name = "asyncpg"
+version = "0.32.0"
+smoke = '''
+import asyncio, uuid
+import asyncpg
+from asyncpg.pgproto import pgproto
+from asyncpg.protocol import protocol
+u = pgproto.UUID("12345678-1234-5678-1234-567812345678")
+print(u, u.int == uuid.UUID(str(u)).int, u.version, protocol.__name__)
+async def main():
+    try:
+        await asyncpg.connect(host="127.0.0.1", port=9, user="x", database="x", timeout=3)
+    except (OSError, asyncio.TimeoutError):
+        print("connect failed")
+asyncio.run(main())
+'''
+
+[[package]]
+name = "watchdog"
+version = "7.1.1"
+notes = "The macOS FSEvents extension (_watchdog_fsevents)."
+smoke = '''
+import os, tempfile, threading, time
+import _watchdog_fsevents
+from watchdog.observers.fsevents import FSEventsObserver
+from watchdog.events import FileSystemEventHandler
+seen = threading.Event()
+class H(FileSystemEventHandler):
+    def on_created(self, e):
+        if e.src_path.endswith("x.txt"):
+            seen.set()
+d = os.path.realpath(tempfile.mkdtemp())
+o = FSEventsObserver()
+o.schedule(H(), d)
+o.start()
+time.sleep(0.5)
+open(os.path.join(d, "x.txt"), "w").close()
+print(seen.wait(10))
+o.stop()
+o.join()
+'''
+
+[[package]]
+name = "tree-sitter"
+version = "0.27.0"
+smoke_requires = ["tree-sitter-python==0.25.0"]
+notes = "The smoke test parses with tree-sitter-python's abi3 grammar wheel."
+smoke = '''
+import tree_sitter_python as tsp
+from tree_sitter import Language, Parser, Query, QueryCursor
+lang = Language(tsp.language())
+parser = Parser(lang)
+tree = parser.parse(b"def f(x):\n    return x + 1\n")
+root = tree.root_node
+print(root.type, root.child_count, str(root))
+fn = root.children[0]
+print(fn.type, fn.child_by_field_name("name").text, fn.start_point, fn.end_point)
+caps = QueryCursor(Query(lang, "(identifier) @id")).captures(root)
+print(sorted(n.text for n in caps["id"]))
+'''
+
+[[package]]
+name = "pymongo"
+version = "4.20.1"
+notes = "The C extensions (bson._cbson, pymongo._cmessage) are optional in the build: the smoke test asserts them."
+smoke = '''
+import datetime
+import bson, bson.json_util, pymongo
+assert bson.has_c() and pymongo.has_c()
+doc = {"a": [1, 2.5, None, True], "s": "ü", "n": bson.Int64(2**40),
+       "d": datetime.datetime(2026, 11, 23), "o": bson.ObjectId("5f1d7e3f9d1e8a2b3c4d5e6f")}
+data = bson.encode(doc)
+print(len(data), data.hex())
+print(bson.decode(data) == doc, bson.decode(data))
+print(bson.json_util.dumps(doc, sort_keys=True))
+'''
+
+[[package]]
+name = "psycopg2-binary"
+version = "2.9.13"
+brew = ["libpq", "openssl@3"]
+path = ["{brew}/opt/libpq/bin"]
+notes = """pg_config from Homebrew libpq (keg-only); its link line names -lssl/-lcrypto, found in
+Homebrew openssl@3; delocate bundles libpq and OpenSSL."""
+# Known portability gap: libpq and OpenSSL (bundled) come from Homebrew, built for macOS 27;
+# reaching 11.0 means building both from source as `deps`.
+env = { LDFLAGS = "-L{brew}/opt/openssl@3/lib", MACOSX_DEPLOYMENT_TARGET = "27.0" }
+smoke = '''
+import psycopg2, psycopg2.extensions as ext
+print(ext.parse_dsn("dbname=test user=me host=localhost port=5433"))
+print(ext.adapt([1, 2, None]).getquoted(), ext.adapt(3.5).getquoted(), ext.adapt(b"\x00ab").getquoted())
+print(ext.QuotedString("O'Reilly").getquoted())
+print(psycopg2.__libpq_version__ > 90000, ext.libpq_version() > 90000)
+try:
+    psycopg2.connect("host=127.0.0.1 port=9 connect_timeout=2")
+except psycopg2.OperationalError:
+    print("OperationalError")
+'''
+
+[[package]]
+name = "lxml"
+version = "6.1.3"
+brew = ["libxml2", "libxslt"]
+path = ["{brew}/opt/libxml2/bin", "{brew}/opt/libxslt/bin"]
+notes = "xml2-config/xslt-config from Homebrew (keg-only); delocate bundles libxml2/libxslt/libexslt."
+smoke = '''
+import io
+from lxml import etree, html
+root = etree.fromstring(b"<r><a x='1'>t<b/></a><a x='2'>\xc3\xbc</a></r>")
+print([a.get("x") for a in root.xpath("//a")], root.xpath("string(//a[2])"))
+print(etree.tostring(root, encoding="unicode"))
+xslt = etree.XSLT(etree.XML(b"""<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:template match="/"><out><xsl:value-of select="count(//a)"/></out></xsl:template></xsl:stylesheet>"""))
+print(str(xslt(root)).strip())
+print(html.fromstring("<p>Hi <b>there</b><br>x</p>").text_content())
+print(etree.tostring(etree.XML("<x><y>1</y></x>"), pretty_print=True).decode())
+print([(ev, el.tag) for ev, el in etree.iterparse(io.BytesIO(b"<a><b/><c/></a>"), events=("start", "end"))])
+'''
+
+[[package]]
+name = "pillow"
+version = "13.0.0"
+deps = ["zlib", "jpeg-turbo", "libpng", "libtiff", "libwebp", "lcms2", "freetype", "openjpeg"]
+config_settings = ["platform-guessing=disable"]
+notes = """Pillow has no vendoring for its codecs: the libraries the PyPI wheels carry for JPEG,
+PNG/zlib, TIFF (jpeg+zlib only), WebP, LittleCMS, FreeType (zlib+png) and JPEG 2000 are built from
+source and found through pkg-config; `platform-guessing=disable` keeps setup.py from adding
+Homebrew's directories. Not built: AVIF (aom/dav1d), libimagequant, raqm and XCB, which the PyPI
+wheels have; those features are absent."""
+smoke = '''
+import io
+from PIL import Image, ImageDraw, ImageFilter, features
+im = Image.new("RGB", (64, 48), (10, 20, 30))
+d = ImageDraw.Draw(im)
+d.rectangle((8, 8, 40, 30), fill=(200, 100, 50))
+d.line((0, 0, 63, 47), fill=(255, 255, 255))
+print(im.getpixel((10, 10)), im.getpixel((0, 0)), im.getbbox())
+g = im.convert("L").filter(ImageFilter.GaussianBlur(2)).resize((32, 24), Image.Resampling.BILINEAR)
+print(g.size, g.getpixel((5, 5)), sum(g.tobytes()))
+for fmt in ("PNG", "JPEG", "WEBP", "TIFF"):
+    b = io.BytesIO()
+    im.save(b, fmt)
+    b.seek(0)
+    r = Image.open(b)
+    r.load()
+    print(fmt, r.size, r.mode)
+print({f: features.check(f) for f in ("jpg", "zlib", "webp", "libtiff", "freetype2", "littlecms2")})
+print(im.rotate(90, expand=True).size, im.transpose(Image.Transpose.FLIP_LEFT_RIGHT).getpixel((63, 0)))
+'''
+
+[[package]]
+name = "kiwisolver"
+version = "1.5.1"
+smoke = '''
+from kiwisolver import Solver, Variable
+x, y = Variable("x"), Variable("y")
+s = Solver()
+s.addConstraint(x + y == 20)
+s.addConstraint(x - y >= 4)
+s.addConstraint((x == 15) | "weak")
+s.addEditVariable(y, "strong")
+s.suggestValue(y, 3)
+s.updateVariables()
+print(x.value(), y.value(), s.hasEditVariable(y))
+'''
+
+[[package]]
+name = "contourpy"
+version = "1.4.0"
+needs = ["numpy"]
+notes = "pybind11 + meson."
+smoke = '''
+import numpy as np, contourpy
+z = np.add.outer(np.arange(4.0), np.arange(5.0))
+gen = contourpy.contour_generator(z=z, name="serial")
+lines = gen.lines(2.5)
+print(len(lines), np.round(lines[0], 6).tolist())
+filled = gen.filled(1.0, 3.0)
+print(len(filled[0]), np.round(filled[0][0], 6).tolist())
+print(len(contourpy.contour_generator(z=z, name="mpl2014").lines(1.5)))
+'''
+
+[[package]]
+name = "pandas"
+version = "3.1.1"
+needs = ["numpy"]
+notes = "meson + Cython (run under x2); numpy from the wheelhouse."
+smoke = '''
+import pandas as pd
+df = pd.DataFrame({"k": ["a", "b", "a", "c", "b"], "v": [1, 2, 3, 4, 5], "w": [0.5, 1.5, 2.5, 3.5, 4.5]})
+print(df.groupby("k").agg({"v": "sum", "w": "mean"}))
+print(df.merge(pd.DataFrame({"k": ["a", "b"], "z": [10, 20]}), on="k", how="left").to_csv(index=False))
+print(pd.Series(pd.date_range("2026-01-01", periods=4, freq="D")).dt.day_name().tolist())
+print(df.pivot_table(index="k", values="v", aggfunc="max").to_dict())
+print(pd.to_numeric(pd.Series(["1", "2.5", "x"]), errors="coerce").tolist())
+print(df.sort_values("w", ascending=False).head(2).to_string())
+print(pd.read_csv(__import__("io").StringIO("a,b\n1,x\n2,y\n")).dtypes.astype(str).to_dict())
+print(df["v"].rolling(2).sum().tolist(), df.set_index("k").loc["a", "v"].tolist())
+'''
+
+[[package]]
+name = "scipy"
+version = "1.18.1"
+needs = ["numpy"]
+notes = """meson + gfortran (Homebrew gcc, libgfortran bundled by delocate) + Accelerate (macOS 13.3+,
+so 14.0 at least, as scipy's own macOS 14 wheels; libgfortran raises it to 26.0, see env);
+pythran and Cython run under x2."""
+config_settings = ["setup-args=-Dblas=accelerate", "setup-args=-Dlapack=accelerate"]
+# Known portability gap: libgfortran (bundled) comes from Homebrew's gcc, built for macOS 26.
+# Reaching 14.0 needs gfortran's runtime built for it (or a gfortran toolchain that ships one).
+env = { MACOSX_DEPLOYMENT_TARGET = "26.0", FC = "gfortran" }
+smoke = '''
+import numpy as np
+from scipy import linalg, optimize, special, sparse, integrate, signal, stats
+A = np.array([[4.0, 1.0], [2.0, 3.0]])
+print(np.sort(np.round(linalg.eigvals(A).real, 8)), round(linalg.det(A), 8))
+print(np.round(linalg.lu_factor(A)[0], 8).tolist(), np.round(linalg.expm(np.zeros((2, 2))), 8).tolist())
+r = optimize.minimize(optimize.rosen, [1.3, 0.7, 0.8], method="BFGS")
+print(np.round(r.x, 4))
+print(round(optimize.brentq(lambda x: x**3 - 2, 0, 2), 10))
+print(round(special.gamma(4.5), 10), round(special.erf(0.5), 10))
+m = sparse.csr_matrix([[1, 0, 2], [0, 3, 0]])
+print((m @ m.T).toarray().tolist())
+print(round(integrate.quad(np.sin, 0, np.pi)[0], 10))
+print(np.round(signal.convolve([1, 2, 3], [0, 1, 0.5]), 8).tolist())
+print(round(stats.norm.cdf(1.0), 10))
+'''
+
+[[package]]
+name = "scikit-learn"
+version = "1.9.1"
+needs = ["numpy", "scipy"]
+brew = ["libomp"]
+notes = "OpenMP from Homebrew libomp with Apple clang (scikit-learn's macOS recipe); delocate bundles libomp."
+# Known portability gap: libomp (bundled) comes from Homebrew, built for macOS 27; reaching 11.0
+# means building LLVM's OpenMP runtime from source as a `dep`.
+env = { MACOSX_DEPLOYMENT_TARGET = "27.0", CPPFLAGS = "-Xpreprocessor -fopenmp", CFLAGS = "-I{brew}/opt/libomp/include", CXXFLAGS = "-I{brew}/opt/libomp/include", LDFLAGS = "-L{brew}/opt/libomp/lib -lomp -Wl,-rpath,{brew}/opt/libomp/lib" }
+smoke = '''
+import numpy as np
+from sklearn.linear_model import LogisticRegression, LinearRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.cluster import KMeans
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import StandardScaler
+X = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [5.0, 5.0], [5.0, 6.0], [6.0, 5.0], [6.0, 6.0]])
+y = np.array([0] * 4 + [1] * 4)
+print(LogisticRegression().fit(X, y).predict([[0.5, 0.5], [5.5, 5.5]]))
+print(DecisionTreeClassifier(random_state=0).fit(X, y).predict([[1, 2], [6, 7]]))
+print(KNeighborsClassifier(3).fit(X, y).predict([[0.2, 0.1]]))
+km = KMeans(2, n_init=1, random_state=0).fit(X)
+print(sorted(np.round(km.cluster_centers_, 6).tolist()))
+print(np.round(LinearRegression().fit(X, X @ [2.0, -1.0] + 3).coef_, 6))
+print(np.round(StandardScaler().fit_transform(X)[:2], 6))
+'''
+
+[[package]]
+name = "matplotlib"
+version = "3.11.2"
+needs = ["numpy", "contourpy", "kiwisolver", "pillow"]
+notes = "meson + pybind11; builds the FreeType and Qhull versions it pins (downloaded during the build)."
+smoke = '''
+import io
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt, numpy as np
+from matplotlib.path import Path
+from matplotlib import ft2font
+fig, ax = plt.subplots(figsize=(4, 3), dpi=50)
+ax.plot([0, 1, 2], [0, 1, 4])
+ax.contourf(np.add.outer(np.arange(5.0), np.arange(5.0)))
+ax.set_title("ü")
+fig.canvas.draw()
+buf = np.asarray(fig.canvas.buffer_rgba())
+print(buf.shape, buf.dtype, bool((buf[..., :3] < 250).any()))
+b = io.BytesIO()
+fig.savefig(b, format="png")
+print(b.getvalue()[:8])
+print(Path([(0, 0), (1, 0), (1, 1), (0, 1)]).contains_points([(0.5, 0.5), (2, 2)]).tolist())
+print(ft2font.__name__, matplotlib.__version__)
+'''
+
+[[package]]
+name = "shapely"
+version = "2.2.0"
+needs = ["numpy"]
+deps = ["geos"]
+path = ["{deps}/bin"]
+notes = "GEOS built from source (its geos-config first on PATH), bundled by delocate."
+smoke = '''
+import numpy as np
+import shapely
+from shapely.geometry import Point, Polygon
+p = Polygon([(0, 0), (4, 0), (4, 3), (0, 3)])
+print(p.area, p.length, p.centroid.wkt)
+print(round(Point(0, 0).buffer(1.0).area, 2))
+print(p.intersection(Polygon([(2, 1), (6, 1), (6, 5), (2, 5)])).normalize().wkt)
+print(shapely.from_wkt("LINESTRING (0 0, 3 4)").length, p.contains(Point(1, 1)))
+print(shapely.is_valid(Polygon([(0, 0), (1, 1), (1, 0), (0, 1)])))
+print(shapely.area(shapely.box(np.arange(3), 0, np.arange(3) + 2, 1)).tolist())
+'''
+
+[[package]]
+name = "pyarrow"
+version = "26.0.1"
+needs = ["numpy", "pyyaml"]
+smoke_requires = ["numpy"]
+brew = ["apache-arrow"]
+notes = """Builds against Homebrew's Arrow C++ (must be 26.0.1, the same release); delocate bundles libarrow
+and its dependencies. Build-requires libcst, built from source in the isolated build env (PyO3 0.29,
+covered by the patch; its pyyaml dependency comes from the wheelhouse)."""
+# Known portability gap: Arrow C++ and its many dependencies (bundled) come from Homebrew, built
+# for macOS 27; reaching 11.0 means building Arrow and its dependency tree from source.
+env = { CMAKE_PREFIX_PATH = "{brew}", CMAKE_BUILD_PARALLEL_LEVEL = "16", MACOSX_DEPLOYMENT_TARGET = "27.0" }
+smoke = '''
+import io
+import numpy as np
+import pyarrow as pa, pyarrow.compute as pc, pyarrow.parquet as pq
+t = pa.table({"k": ["a", "b", "a"], "v": [1, 2, 3], "f": [0.5, None, 2.5]})
+print(t.schema)
+print(pc.sum(t["v"]).as_py(), pc.mean(t["f"]).as_py(), pc.unique(t["k"]).to_pylist())
+print(t.group_by("k").aggregate([("v", "sum")]).sort_by("k").to_pylist())
+buf = io.BytesIO()
+pq.write_table(t, buf)
+buf.seek(0)
+print(pq.read_table(buf).equals(t))
+sink = pa.BufferOutputStream()
+with pa.ipc.new_stream(sink, t.schema) as w:
+    w.write_table(t)
+print(pa.ipc.open_stream(sink.getvalue()).read_all().num_rows)
+print(pa.array(np.arange(5)).to_numpy().tolist())
+'''
+
+[[package]]
+name = "rapidfuzz"
+version = "3.14.6"
+needs = ["numpy"]
+smoke_requires = ["numpy"]
+notes = "scikit-build-core + C++; RAPIDFUZZ_IMPLEMENTATION=cpp in the snippet forbids the pure-Python fallback."
+smoke = '''
+import os
+os.environ["RAPIDFUZZ_IMPLEMENTATION"] = "cpp"
+from rapidfuzz import fuzz, process, distance
+print(fuzz.ratio("this is a test", "this is a test!"), fuzz.partial_ratio("abc", "xxabcxx"))
+print(fuzz.token_sort_ratio("b a", "a b"), process.extractOne("new york", ["boston", "new york city", "newark"]))
+print(distance.Levenshtein.distance("kitten", "sitting"), round(distance.JaroWinkler.similarity("martha", "marhta"), 10))
+print(process.cdist(["a", "b"], ["a", "c"]).tolist())
+'''
+
+[[package]]
+name = "llvmlite"
+version = "0.50.0"
+brew = ["llvm@22"]
+notes = """Needs LLVM 22 (llvmlite >= 0.48): Homebrew llvm@22 (keg-only), linked statically by
+llvmlite's CMake build. Not portable to macOS 11: Homebrew's LLVM static libraries are compiled for
+macOS 26 (and link Homebrew's libzstd), so the deployment target is 26.0; reaching 11.0 means
+building LLVM 22 itself from source for 11.0, which is not cheap."""
+env = { LLVM_DIR = "{brew}/opt/llvm@22/lib/cmake/llvm", CMAKE_PREFIX_PATH = "{brew}/opt/llvm@22", MACOSX_DEPLOYMENT_TARGET = "26.0" }
+smoke = '''
+import ctypes
+import llvmlite.binding as llvm
+llvm.initialize_native_target()
+llvm.initialize_native_asmprinter()
+mod = llvm.parse_assembly("""
+define i64 @add(i64 %a, i64 %b) {
+  %c = add i64 %a, %b
+  ret i64 %c
+}
+""")
+mod.verify()
+tm = llvm.Target.from_default_triple().create_target_machine()
+engine = llvm.create_mcjit_compiler(mod, tm)
+engine.finalize_object()
+f = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64, ctypes.c_int64)(engine.get_function_address("add"))
+print(f(40, 2), llvm.llvm_version_info[0])
+'''
+
+[[package]]
+name = "numba"
+version = "0.68.1"
+needs = ["numpy", "llvmlite"]
+notes = "Requires numpy < 2.6 and llvmlite 0.50 (both from the wheelhouse)."
+smoke = '''
+import numpy as np, numba
+@numba.njit
+def f(a):
+    s = 0.0
+    for x in a:
+        s += x * x
+    return s
+print(f(np.arange(10.0)), f.nopython_signatures)
+@numba.vectorize(["float64(float64, float64)"])
+def g(x, y):
+    return x * 2 + y
+print(g(np.arange(3.0), 1.0))
+'''
+
+[[package]]
+name = "grpcio"
+version = "1.85.3"
+notes = "Vendored gRPC core, BoringSSL, abseil etc.; long build (GRPC_PYTHON_BUILD_EXT_COMPILER_JOBS=16)."
+env = { GRPC_PYTHON_BUILD_EXT_COMPILER_JOBS = "16" }
+timeout = 14400
+smoke = '''
+from concurrent import futures
+import grpc
+handler = grpc.method_handlers_generic_handler(
+    "t.Echo", {"Rev": grpc.unary_unary_rpc_method_handler(lambda req, ctx: req[::-1])})
+server = grpc.server(futures.ThreadPoolExecutor(2))
+server.add_generic_rpc_handlers((handler,))
+port = server.add_insecure_port("127.0.0.1:0")
+server.start()
+with grpc.insecure_channel(f"127.0.0.1:{port}") as ch:
+    print(ch.unary_unary("/t.Echo/Rev")(b"hello grpc", timeout=10))
+    try:
+        ch.unary_unary("/t.Echo/Nope")(b"x", timeout=10)
+    except grpc.RpcError as e:
+        print(e.code())
+server.stop(0).wait()
+'''
+
+[[package]]
+name = "grpcio-tools"
+version = "1.85.3"
+needs = ["grpcio"]
+env = { GRPC_PYTHON_BUILD_EXT_COMPILER_JOBS = "16" }
+timeout = 14400
+smoke = '''
+import os, sys, tempfile
+from grpc_tools import protoc
+d = tempfile.mkdtemp()
+with open(os.path.join(d, "hello.proto"), "w") as f:
+    f.write('syntax = "proto3"; package t; message Req { string name = 1; } service G { rpc Hi (Req) returns (Req); }')
+print(protoc.main(["protoc", f"-I{d}", f"--python_out={d}", f"--grpc_python_out={d}", os.path.join(d, "hello.proto")]))
+print(sorted(os.listdir(d)))
+sys.path.insert(0, d)
+import hello_pb2, hello_pb2_grpc
+print(hello_pb2.Req(name="x").SerializeToString(), hasattr(hello_pb2_grpc, "GStub"))
+'''
+
+[[package]]
+name = "confluent-kafka"
+version = "2.16.2"
+deps = ["librdkafka"]
+notes = """librdkafka built from source with its own vendored dependencies (`--install-deps
+--source-deps-only`: OpenSSL, zlib, zstd, curl linked statically into librdkafka.dylib, as in
+Confluent's wheels), bundled by delocate; no broker needed by the smoke test."""
+env = { CFLAGS = "-I{deps}/include", LDFLAGS = "-L{deps}/lib" }
+smoke = '''
+import confluent_kafka
+from confluent_kafka import Producer, KafkaError
+from confluent_kafka.admin import NewTopic
+print(confluent_kafka.version()[0], confluent_kafka.libversion()[0] >= "2.")
+p = Producer({"bootstrap.servers": "127.0.0.1:9", "socket.timeout.ms": 100, "message.timeout.ms": 200})
+p.produce("t", b"v", key=b"k")
+print(len(p), p.flush(10))
+t = NewTopic("t", num_partitions=1, replication_factor=1)
+print(t.topic, t.num_partitions, KafkaError._MSG_TIMED_OUT)
+'''
+
+[[package]]
+name = "snowflake-connector-python"
+version = "5.2.0"
+rust = true
+cargo_unlocked = true
+needs = ["cffi"]
+notes = """hatchling hook builds the nanoarrow C++ extension (_internal.arrow_stream_iterator) and the
+Rust _core.sf_core_python (PyO3 0.29,
+pinned toolchain in rust-toolchain.toml) with `cargo build --locked` (hence cargo_unlocked); the
+hook captures cargo's output, so the patch is verified from the binary's embedded source paths."""
+smoke = '''
+import snowflake.connector
+from snowflake.connector import errors
+from snowflake.connector._internal import arrow_stream_iterator
+from snowflake.connector._core import sf_core_python
+print(snowflake.connector.paramstyle, snowflake.connector.apilevel, arrow_stream_iterator.__name__, sf_core_python.__name__)
+try:
+    snowflake.connector.connect(account="x", user="x", password="x", host="127.0.0.1", port=9, protocol="http", login_timeout=3, network_timeout=3)
+except errors.Error as e:
+    print(type(e).__name__)
+'''
+
+[[package]]
+name = "ddtrace"
+version = "4.17.2"
+rust = true
+cargo_unlocked = true
+patches = ["ddtrace-4.17.2.patch"]
+# The prebuilt libddwaf.dylib the build downloads needs macOS 14 (PyPI's wheels are macosx_14_0 too).
+env = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
+notes = """Cython + C + C++ (CMake) + Rust (ddtrace.internal.native._native, PyO3 0.29, setuptools-rust).
+A helper crate is built with `cargo build --locked` (hence cargo_unlocked).
+The patch skips the profiler's native extensions on x2 (they read CPython's interpreter frames),
+so ddtrace.profiling reports itself unavailable, and drops the Rust PyContext_AddWatcher hook
+(cfg(X2), as for PyPy/GraalPy); tracing, IAST and AppSec build."""
+smoke_requires = ["msgpack==1.2.4"]
+smoke = '''
+import io, json, os
+os.environ.update(DD_TRACE_AGENT_URL="http://127.0.0.1:9", DD_INSTRUMENTATION_TELEMETRY_ENABLED="false",
+                  DD_REMOTE_CONFIGURATION_ENABLED="false")
+import msgpack
+import ddtrace
+import ddtrace.internal.native._native as native
+from ddtrace.internal._encoding import MsgpackEncoderV04, MsgpackEncoderV05
+from ddtrace.internal.writer import LogWriter
+from ddtrace.trace import tracer
+
+class CaptureWriter(LogWriter):
+    # The tracer's own JSON encoding path, into memory instead of over the network.
+    def __init__(self, out=None):
+        super().__init__(out=io.StringIO())
+        self.traces = []
+
+    def write(self, spans=None):
+        if spans:
+            self.traces.append(list(spans))
+        super().write(spans)
+
+writer = tracer._span_aggregator.writer = CaptureWriter()
+with tracer.trace("op", service="svc", resource="r") as span:
+    span.set_tag("k", "v")
+    span.set_metric("m", 2.5)
+    with tracer.trace("child") as child:
+        child.set_tag("c", "1")
+        print(child.parent_id == span.span_id, child.trace_id == span.trace_id)
+print(span.name, span.resource, span.get_tag("k"), span.finished, native.__name__)
+print(len(writer.traces), [s.name for s in writer.traces[0]])
+
+(js,) = json.loads(writer.out.getvalue())["traces"]
+js = {s["name"]: s for s in js}
+print(js["op"]["service"], js["op"]["resource"], js["op"]["meta"]["k"], js["op"]["metrics"]["m"],
+      js["child"]["meta"]["c"], js["child"]["parent_id"] == js["op"]["span_id"])
+
+enc = MsgpackEncoderV04(1 << 20, 1 << 20)
+enc.put(writer.traces[0])
+((payload, n),) = enc.encode()
+(trace,) = msgpack.unpackb(payload)
+mp = {s["name"]: s for s in trace}
+print(n, sorted(mp["op"]), mp["op"]["meta"]["k"], mp["op"]["metrics"]["m"], mp["op"]["service"],
+      mp["child"]["parent_id"] == span.span_id, mp["child"]["meta"]["c"])
+
+enc5 = MsgpackEncoderV05(1 << 20, 1 << 20)
+enc5.put(writer.traces[0])
+((payload5, n5),) = enc5.encode()
+table, (trace5,) = msgpack.unpackb(payload5, strict_map_key=False)
+print(n5, [table[s[2]] for s in trace5], [table[s[1]] for s in trace5], "v" in table, "svc" in table)
+'''
+
+[[package]]
+name = "pydantic-core"
+version = "2.50.5"
+rust = true
+smoke_requires = ["pydantic==2.14.4"]
+notes = "maturin, PyO3 0.30.1; without the patch it panics 'dictionary keys changed during iteration'."
+smoke = '''
+from pydantic import BaseModel, ValidationError
+import pydantic_core
+class Item(BaseModel):
+    name: str
+    tags: list[str] = []
+    attrs: dict[str, int] = {}
+class Order(BaseModel):
+    id: int
+    items: list[Item]
+    note: str | None = None
+o = Order.model_validate({"id": "7", "items": [{"name": "a", "tags": ["x", "y"], "attrs": {"k": "3"}}, {"name": "ü"}]})
+print(o.model_dump())
+print(o.model_dump_json())
+try:
+    Order.model_validate({"id": "x", "items": [{"tags": 1}]})
+except ValidationError as e:
+    print(e.error_count(), [(err["type"], err["loc"]) for err in e.errors()])
+print(Order.model_validate_json(o.model_dump_json()) == o, pydantic_core.__version__)
+'''
+
+[[package]]
+name = "rpds-py"
+version = "2026.9.1"
+rust = true
+notes = "maturin, PyO3 0.29.3."
+smoke = '''
+from rpds import HashTrieMap, HashTrieSet, List
+m = HashTrieMap({"a": 1}).insert("b", 2).insert("a", 3)
+print(sorted(m.items()), len(m), m.get("a"), "b" in m)
+print(sorted(HashTrieSet([1, 2, 3]).insert(4).remove(1)))
+l = List([1, 2, 3]).push_front(0)
+print(list(l), l.first, list(l.rest))
+print(m == HashTrieMap({"a": 3, "b": 2}), hash(HashTrieSet([1])) == hash(HashTrieSet([1])))
+'''
+
+[[package]]
+name = "jiter"
+version = "0.19.0"
+rust = true
+notes = "maturin, PyO3 0.30.1."
+smoke = '''
+import jiter
+print(jiter.from_json(b'{"a": [1, 2.5, "x", null, true], "b": {"c": "\\u00fc"}, "big": 123456789012345678901234567890}'))
+print(jiter.from_json(b'[1, "ab', partial_mode="trailing-strings"))
+try:
+    jiter.from_json(b'{"a": }')
+except ValueError as e:
+    print(type(e).__name__, e)
+print(jiter.from_json(b'["k", "k"]', cache_mode="all"))
+'''
+
+[[package]]
+name = "orjson"
+version = "3.13.0"
+rust = true
+patches = ["orjson-3.13.0.patch"]
+notes = """maturin, pyo3-ffi 0.29.3. orjson reads str/int/list/dict/bytes internals itself
+(src/ffi/*) and its build.rs refuses non-CPython; the patch builds orjson's portable
+not(CPython) paths on cfg(X2) (C API only: PyUnicode_AsUTF8AndSize/FromStringAndSize,
+PyLong_AsLongLong, PyList_GetItem, PyDict_Next/Size), keeps the CPython datetime/memoryview/
+bytearray paths (x2 mirrors have those layouts; memoryview via _PyX2_MemoryViewBuffer) and
+allocates orjson.Fragment with tp_alloc. CPython builds are unchanged (byte-identical .so)."""
+smoke = '''
+import dataclasses, datetime
+import orjson
+@dataclasses.dataclass
+class P:
+    x: int
+    y: str
+obj = {"a": [1, 2.5, None, True], "b": "ü\U0001f600", "c": P(1, "z"), "d": datetime.datetime(2026, 11, 23, 12, 0), "big": 2**53, "t": (1, 2)}
+s = orjson.dumps(obj, option=orjson.OPT_SORT_KEYS)
+print(s)
+print(orjson.loads(s))
+print(orjson.dumps({"k": 1}, option=orjson.OPT_INDENT_2).decode())
+try:
+    orjson.loads(b"[1,")
+except orjson.JSONDecodeError as e:
+    print("JSONDecodeError", e.pos)
+print(orjson.loads(orjson.dumps(list(range(1000)))) == list(range(1000)))
+'''
+
+[[package]]
+name = "tiktoken"
+version = "0.14.0"
+rust = true
+needs = ["regex"]
+notes = "setuptools-rust, PyO3 0.29.2. The smoke test builds a byte-level encoding (no download)."
+smoke = '''
+import tiktoken
+enc = tiktoken.Encoding(
+    "bytes", pat_str=r"""'s|'t| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+""",
+    mergeable_ranks={bytes([i]): i for i in range(256)} | {b"he": 256, b"ll": 257, b"hell": 258},
+    special_tokens={"<|end|>": 259})
+toks = enc.encode("hello world <|end|>", allowed_special="all")
+print(toks, enc.decode(toks), enc.n_vocab)
+print(enc.encode_ordinary_batch(["hell", "ü"]))
+'''
+
+[[package]]
+name = "cbor2"
+version = "6.3.0"
+rust = true
+notes = "setuptools-rust (cbor2._cbor2), PyO3 0.30.1."
+smoke = '''
+import datetime
+import cbor2, cbor2._cbor2
+obj = {"a": [1, 2.5, None, True, b"\x01"], "s": "ü", "big": 2**70,
+       "dt": datetime.datetime(2026, 11, 23, tzinfo=datetime.timezone.utc)}
+data = cbor2.dumps(obj)
+print(data.hex())
+print(cbor2.loads(data) == obj, cbor2.loads(data))
+print(cbor2.loads(cbor2.dumps(cbor2.CBORTag(4000, [1, 2]))))
+'''
+
+[[package]]
+name = "ormsgpack"
+version = "1.13.1"
+rust = true
+patches = ["ormsgpack-1.13.1.patch"]
+notes = """maturin, PyO3 0.30.1. The patch builds ormsgpack's portable str/int module
+(src/ffi/base, PyPy/GraalPy's: PyUnicode_AsUTF8AndSize, PyString::new, PyLong_As*) on cfg(X2)
+instead of src/ffi/cpython, which reads PyASCIIObject state/data and PyLongObject digits."""
+smoke = '''
+import dataclasses
+import ormsgpack
+@dataclasses.dataclass
+class P:
+    x: int
+    y: str
+obj = {"a": [1, 2.5, None, True], "b": "ü", "c": b"\x00", "d": P(1, "z")}
+data = ormsgpack.packb(obj)
+print(data.hex())
+print(ormsgpack.unpackb(data))
+print(ormsgpack.unpackb(ormsgpack.packb({1: 2}, option=ormsgpack.OPT_NON_STR_KEYS), option=ormsgpack.OPT_NON_STR_KEYS))
+'''
+
+# Libraries built from source for the packages' `deps`: name, version, url, sha256 (the release
+# Homebrew packages), build = "cmake" (shared, absolute install names; `source_subdir`) or
+# "configure" (`configure` script name, `install_target`), args, needs (other deps), patches
+# (an archive of -p1 patches and the ones to apply).
+
+[[dep]]
+name = "zlib"
+version = "1.4"
+url = "https://zlib.net/zlib-1.4.tar.gz"
+sha256 = "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+build = "cmake"
+args = ["-DZLIB_BUILD_TESTING=OFF", "-DZLIB_BUILD_STATIC=OFF"]
+
+[[dep]]
+name = "libyaml"
+version = "0.2.5"
+url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz"
+sha256 = "fa240dbf262be053f3898006d502d514936c818e422afdcf33921c63bed9bf2e"
+build = "cmake"
+args = ["-DBUILD_TESTING=OFF"]
+
+[[dep]]
+name = "yajl"
+version = "2.1.0"
+url = "https://github.com/lloyd/yajl/archive/refs/tags/2.1.0.tar.gz"
+sha256 = "3fb73364a5a30efe615046d07e6db9d09fd2b41c763c5f7d3bfb121cd5c5ac5a"
+build = "cmake"
+# upstream is unmaintained: Debian's patches (as Homebrew applies them) for the CVEs and CMake 4
+patches = { url = "https://deb.debian.org/debian/pool/main/y/yajl/yajl_2.1.0-7.debian.tar.xz", sha256 = "9196bd56b2a806d1b9794892dc47e994e5d76feee7a8208ee11d541b7421be78", apply = ["patches/dynamically-link-tools.patch", "patches/CVE-2017-16516.patch", "patches/CVE-2022-24795.patch", "patches/CVE-2023-33460.patch", "patches/6fe59ca50dfd65bdb3d1c87a27245b2dd1a072f9.patch", "patches/non-gcc-visibility-check.patch"] }
+
+[[dep]]
+name = "crc32c"
+version = "1.1.2"
+url = "https://github.com/google/crc32c/archive/refs/tags/1.1.2.tar.gz"
+sha256 = "ac07840513072b7fcebda6e821068aa04889018f24e10e46181068fb214d7e56"
+build = "cmake"
+args = ["-DCRC32C_BUILD_TESTS=OFF", "-DCRC32C_BUILD_BENCHMARKS=OFF", "-DCRC32C_USE_GLOG=OFF"]
+
+[[dep]]
+name = "geos"
+version = "3.15.0"
+url = "https://download.osgeo.org/geos/geos-3.15.0.tar.bz2"
+sha256 = "d5e5192a686d065eaed082de14dd26244c5c8e02bff16b2c6cce3265f648e00e"
+build = "cmake"
+args = ["-DBUILD_TESTING=OFF", "-DBUILD_DOCUMENTATION=OFF"]
+
+[[dep]]
+name = "librdkafka"
+version = "2.16.0"
+url = "https://github.com/confluentinc/librdkafka/archive/refs/tags/v2.16.0.tar.gz"
+sha256 = "e6b61de61d3282879a88e4ee3d9f634a8b05bf78a9198dfc25c4820c0c9ed231"
+build = "configure"
+args = ["--install-deps", "--source-deps-only", "--disable-gssapi", "--disable-lz4-ext"]
+
+[[dep]]
+name = "jpeg-turbo"
+version = "3.2.1"
+url = "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz"
+sha256 = "c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f"
+build = "cmake"
+args = ["-DENABLE_STATIC=OFF"]
+
+[[dep]]
+name = "libpng"
+version = "1.6.59"
+url = "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz"
+sha256 = "d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389"
+build = "cmake"
+needs = ["zlib"]
+args = ["-DPNG_TESTS=OFF", "-DPNG_TOOLS=OFF", "-DPNG_STATIC=OFF"]
+
+[[dep]]
+name = "libtiff"
+version = "4.7.2"
+url = "https://download.osgeo.org/libtiff/tiff-4.7.2.tar.gz"
+sha256 = "672bd7d10aee4606171afb864f3570b83340f6a33e2c186dc0512f7145ffdf6a"
+build = "cmake"
+needs = ["zlib", "jpeg-turbo"]
+args = ["-Dtiff-tools=OFF", "-Dtiff-tests=OFF", "-Dtiff-contrib=OFF", "-Dtiff-docs=OFF",
+        "-Dzstd=OFF", "-Dlzma=OFF", "-Dwebp=OFF", "-Djbig=OFF", "-Dlerc=OFF", "-Dlibdeflate=OFF",
+        "-Djpeg12=OFF"]
+
+[[dep]]
+name = "libwebp"
+version = "1.6.0"
+url = "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz"
+sha256 = "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564"
+build = "cmake"
+args = ["-DWEBP_BUILD_ANIM_UTILS=OFF", "-DWEBP_BUILD_CWEBP=OFF", "-DWEBP_BUILD_DWEBP=OFF",
+        "-DWEBP_BUILD_GIF2WEBP=OFF", "-DWEBP_BUILD_IMG2WEBP=OFF", "-DWEBP_BUILD_VWEBP=OFF",
+        "-DWEBP_BUILD_WEBPINFO=OFF", "-DWEBP_BUILD_WEBPMUX=OFF", "-DWEBP_BUILD_EXTRAS=OFF"]
+
+[[dep]]
+name = "lcms2"
+version = "2.20"
+url = "https://downloads.sourceforge.net/project/lcms/lcms/2.20/lcms2-2.20.tar.gz"
+sha256 = "18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9"
+build = "configure"
+args = ["--disable-static", "--without-jpeg", "--without-tiff"]
+
+[[dep]]
+name = "freetype"
+version = "2.15.0"
+url = "https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz"
+sha256 = "93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5"
+build = "cmake"
+needs = ["zlib", "libpng"]
+args = ["-DFT_DISABLE_BZIP2=ON", "-DFT_DISABLE_HARFBUZZ=ON", "-DFT_DISABLE_BROTLI=ON",
+        "-DFT_REQUIRE_ZLIB=ON", "-DFT_REQUIRE_PNG=ON"]
+
+[[dep]]
+name = "openjpeg"
+version = "2.5.4"
+url = "https://github.com/uclouvain/openjpeg/archive/refs/tags/v2.5.4.tar.gz"
+sha256 = "a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a"
+build = "cmake"
+args = ["-DBUILD_CODEC=OFF", "-DBUILD_TESTING=OFF"]

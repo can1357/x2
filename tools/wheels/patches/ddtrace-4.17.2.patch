@@ -1,0 +1,128 @@
+diff -r a/ddtrace/appsec/_iast/_taint_tracking/utils/string_utils.cpp b/ddtrace/appsec/_iast/_taint_tracking/utils/string_utils.cpp
+--- a/ddtrace/appsec/_iast/_taint_tracking/utils/string_utils.cpp	2026-11-19 16:12:14.000000000 +0100
++++ b/ddtrace/appsec/_iast/_taint_tracking/utils/string_utils.cpp	2026-11-23 13:40:56.847655655 +0100
+@@ -30,6 +30,11 @@
+         return true; // interned but it could still be tainted
+     }
+ 
++#ifdef X2_CAPI
++    // x2's PyASCIIObject is opaque: there is no spare state bit to carry the fast-taint mark,
++    // so a string can never be proven untainted here. Let the caller take the slow path.
++    return false;
++#else
+     const _PyASCIIObject_State_Hidden* e = (_PyASCIIObject_State_Hidden*)&(((PyASCIIObject*)objptr)->state);
+     if (!e) {
+         return true; // broken string object? better to skip it
+@@ -37,6 +42,7 @@
+     // it cannot be fast tainted if hash is set to -1 (not computed)
+     Py_hash_t hash = ((PyASCIIObject*)objptr)->hash;
+     return hash == -1 || e->hidden != GET_HASH_KEY(hash);
++#endif
+ }
+ 
+ // For non interned unicode strings, set a hidden mark on it's internal data
+@@ -45,6 +51,10 @@
+ __attribute__((flatten)) void
+ set_fast_tainted_if_notinterned_unicode(PyObject* objptr)
+ {
++#ifdef X2_CAPI
++    // No fast-taint mark on x2 (see is_notinterned_notfasttainted_unicode).
++    (void)objptr;
++#else
+     if (not objptr or !PyUnicode_Check(objptr) or PyUnicode_CHECK_INTERNED(objptr)) {
+         return;
+     }
+@@ -55,6 +65,7 @@
+         }
+         e->hidden = GET_HASH_KEY(hash);
+     }
++#endif
+ }
+ 
+ string
+diff -r a/ddtrace/internal/security/_stacktrace.c b/ddtrace/internal/security/_stacktrace.c
+--- a/ddtrace/internal/security/_stacktrace.c	2026-11-19 16:12:14.000000000 +0100
++++ b/ddtrace/internal/security/_stacktrace.c	2026-11-23 13:37:38.115659917 +0100
+@@ -12,7 +12,9 @@
+ #include <stdbool.h>
+ 
+ #if PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION >= 11
++#ifndef X2_CAPI
+ #include <internal/pycore_frame.h>
++#endif
+ #define GET_LINENO(frame) PyFrame_GetLineNumber((PyFrameObject*)frame)
+ #define GET_FRAME(tstate) PyThreadState_GetFrame(tstate)
+ #define GET_PREVIOUS(frame) PyFrame_GetBack(frame)
+diff -r a/ddtrace/internal/settings/profiling.py b/ddtrace/internal/settings/profiling.py
+--- a/ddtrace/internal/settings/profiling.py	2026-11-19 16:12:17.000000000 +0100
++++ b/ddtrace/internal/settings/profiling.py	2026-11-23 13:37:38.116111168 +0100
+@@ -77,6 +77,8 @@
+     # extensions exist on this platform.
+     if hasattr(sys, "pyston_version_info"):
+         return ("profiling is not supported on Pyston", False)
++    if sys.implementation.name == "x2":
++        return ("profiling is not supported on x2", False)
+ 
+     system = platform.system()
+     if system not in ("Linux", "Darwin"):
+diff -r a/setup.py b/setup.py
+--- a/setup.py	2026-11-19 16:12:17.000000000 +0100
++++ b/setup.py	2026-11-23 13:37:42.619159126 +0100
+@@ -113,6 +113,9 @@
+ DOWNLOAD_MAX_DELAY = float(os.getenv("DD_DOWNLOAD_MAX_DELAY", "120"))
+ 
+ IS_PYSTON = hasattr(sys, "pyston_version_info")
++# x2 (a Python implementation with its own C API) has no CPython interpreter frames or internal headers: the native
++# profiling extensions (stack, ddup, memalloc and the profiling Cython modules) are not built there.
++IS_X2 = sys.implementation.name == "x2"
+ IS_EDITABLE = False  # Set to True if the package is being installed in editable mode
+ 
+ NATIVE_CRATE = HERE / "src" / "native"
+@@ -962,7 +965,7 @@
+             self.build_rust()
+ 
+         # Build libdd_wrapper before building other extensions that depend on it
+-        if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
++        if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16) and not IS_X2:
+             with _time_phase("build_libdd_wrapper"):
+                 self.build_libdd_wrapper()
+ 
+@@ -1858,7 +1861,7 @@
+             CMakeExtension("ddtrace.appsec._iast._taint_tracking._native", source_dir=IAST_DIR, optional=False)
+         )
+ 
+-    if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
++    if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16) and not IS_X2:
+         # Memory profiler now uses CMake to support Abseil dependency
+         MEMALLOC_DIR = HERE / "ddtrace" / "profiling" / "collector"
+         memalloc_cmake_args = []
+@@ -1920,7 +1923,7 @@
+             ),
+         ]
+ 
+-        if sys.version_info < (3, 16):
++        if sys.version_info < (3, 16) and not IS_X2:
+             _cython_sources += [
+                 CythonExtension(
+                     "ddtrace.profiling._threading",
+diff -r a/src/native/lib.rs b/src/native/lib.rs
+--- a/src/native/lib.rs	2026-11-23 13:48:32.981802000 +0100
++++ b/src/native/lib.rs	2026-11-23 13:48:32.983236294 +0100
+@@ -5,7 +5,7 @@
+ mod config;
+ mod context;
+ mod context_provider;
+-#[cfg(all(Py_3_14, not(any(PyPy, GraalPy))))]
++#[cfg(all(Py_3_14, not(any(PyPy, GraalPy, X2))))]
+ mod context_watcher;
+ mod contextvar;
+ mod data_pipeline;
+@@ -105,7 +105,7 @@
+     // Add tracer_flare submodule
+     m.add_wrapped(pyo3::wrap_pymodule!(tracer_flare::native_flare))?;
+ 
+-    #[cfg(all(Py_3_14, not(any(PyPy, GraalPy))))]
++    #[cfg(all(Py_3_14, not(any(PyPy, GraalPy, X2))))]
+     context_watcher::register(m)?;
+ 
+     Ok(())

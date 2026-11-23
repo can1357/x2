@@ -1,0 +1,441 @@
+diff -r a/build.rs b/build.rs
+--- a/build.rs	2026-11-23 13:44:30.793776000 +0100
++++ b/build.rs	2026-11-23 13:37:45.773619303 +0100
+@@ -28,6 +28,9 @@
+                 println!("cargo:rustc-cfg=feature=\"inline_str\"");
+             }
+         }
++        // x2 (PyO3's cfg(X2)) implements CPython's C API, but the builtin objects' fields are
++        // private: build the portable not(CPython) paths, which only call the C API.
++        implementation if implementation.to_string() == "X2" => {}
+         _ => not_supported(&python_config.implementation().to_string()),
+     }
+ 
+diff -r a/src/deserialize/input.rs b/src/deserialize/input.rs
+--- a/src/deserialize/input.rs	2026-11-23 13:44:30.796468000 +0100
++++ b/src/deserialize/input.rs	2026-11-23 13:39:54.910275456 +0100
+@@ -2,20 +2,20 @@
+ // Copyright ijl (2026)
+ 
+ use crate::deserialize::DeserializeError;
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ use crate::ffi::{PyByteArrayRef, PyMemoryViewRef};
+ use crate::ffi::{PyBytesRef, PyStrRef};
+ use std::borrow::Cow;
+ 
+ const INVALID_STR: &str = "str is not valid UTF-8: surrogates not allowed";
+ 
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ const INPUT_TYPE_MESSAGE: &str = "Input must be bytes, bytearray, memoryview, or str";
+ 
+ #[cfg(all(CPython, Py_GIL_DISABLED))]
+ const INPUT_TYPE_MESSAGE: &str = "Input must be bytes or str";
+ 
+-#[cfg(not(CPython))]
++#[cfg(not(any(CPython, X2)))]
+ const INPUT_TYPE_MESSAGE: &str = "Input must be bytes, bytearray, or str";
+ 
+ #[cfg_attr(not(Py_GIL_DISABLED), repr(transparent))]
+@@ -24,7 +24,7 @@
+ }
+ 
+ impl Utf8Buffer {
+-    #[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++    #[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+     fn buffer_from_ptr(
+         ptr: *mut crate::ffi::PyObject,
+     ) -> Result<Option<&'static str>, DeserializeError<'static>> {
+@@ -41,7 +41,7 @@
+         }
+     }
+ 
+-    #[cfg(any(not(CPython), Py_GIL_DISABLED))]
++    #[cfg(any(not(any(CPython, X2)), Py_GIL_DISABLED))]
+     fn buffer_from_ptr(
+         ptr: *mut crate::ffi::PyObject,
+     ) -> Result<Option<&'static str>, DeserializeError<'static>> {
+diff -r a/src/ffi/buffer.rs b/src/ffi/buffer.rs
+--- a/src/ffi/buffer.rs	2026-11-23 13:44:30.806280000 +0100
++++ b/src/ffi/buffer.rs	2026-11-23 13:39:54.910536956 +0100
+@@ -27,5 +27,18 @@
+ #[allow(non_snake_case)]
+ #[inline(always)]
+ pub(crate) unsafe fn PyMemoryView_GET_BUFFER(op: *mut PyObject) -> *const Py_buffer {
+-    unsafe { &raw const (*op.cast::<PyMemoryViewObject>()).view }
++    #[cfg(not(X2))]
++    unsafe {
++        &raw const (*op.cast::<PyMemoryViewObject>()).view
++    }
++    #[cfg(X2)]
++    unsafe {
++        _PyX2_MemoryViewBuffer(op)
++    }
+ }
++
++#[cfg(X2)]
++unsafe extern "C" {
++    // x2's PyMemoryView_GET_BUFFER: the view lives in the interpreter's object
++    fn _PyX2_MemoryViewBuffer(op: *mut PyObject) -> *mut Py_buffer;
++}
+diff -r a/src/ffi/fragment.rs b/src/ffi/fragment.rs
+--- a/src/ffi/fragment.rs	2026-11-23 13:44:30.807005000 +0100
++++ b/src/ffi/fragment.rs	2026-11-23 13:42:04.120386930 +0100
+@@ -73,30 +73,45 @@
+         } else {
+             let contents = argsob.get(0);
+             Py_INCREF(contents);
+-            Py_INCREF(FRAGMENT_TYPE.cast::<PyObject>());
+-            let obj = Box::new(Fragment {
+-                #[cfg(Py_GIL_DISABLED)]
+-                ob_tid: 0,
+-                #[cfg(all(Py_GIL_DISABLED, Py_3_14))]
+-                ob_flags: 0,
+-                #[cfg(all(Py_GIL_DISABLED, not(Py_3_14)))]
+-                _padding: 0,
+-                #[cfg(Py_GIL_DISABLED)]
+-                ob_mutex: pymutex_new!(),
+-                #[cfg(Py_GIL_DISABLED)]
+-                ob_gc_bits: 0,
+-                #[cfg(Py_GIL_DISABLED)]
+-                ob_ref_local: AtomicU32::new(0),
+-                #[cfg(Py_GIL_DISABLED)]
+-                ob_ref_shared: AtomicIsize::new(0),
+-                #[cfg(not(Py_GIL_DISABLED))]
+-                ob_refcnt: 1,
+-                #[cfg(PyPy)]
+-                ob_pypy_link: 0,
+-                ob_type: FRAGMENT_TYPE,
+-                contents: contents,
+-            });
+-            Box::into_raw(obj).cast::<PyObject>()
++            // x2: objects are allocated by the interpreter (tp_alloc, which also takes the
++            // reference to the heap type)
++            #[cfg(X2)]
++            {
++                let obj = pyo3_ffi::PyType_GenericAlloc(FRAGMENT_TYPE, 0);
++                if obj.is_null() {
++                    Py_DECREF(contents);
++                } else {
++                    (*obj.cast::<Fragment>()).contents = contents;
++                }
++                obj
++            }
++            #[cfg(not(X2))]
++            {
++                Py_INCREF(FRAGMENT_TYPE.cast::<PyObject>());
++                let obj = Box::new(Fragment {
++                    #[cfg(Py_GIL_DISABLED)]
++                    ob_tid: 0,
++                    #[cfg(all(Py_GIL_DISABLED, Py_3_14))]
++                    ob_flags: 0,
++                    #[cfg(all(Py_GIL_DISABLED, not(Py_3_14)))]
++                    _padding: 0,
++                    #[cfg(Py_GIL_DISABLED)]
++                    ob_mutex: pymutex_new!(),
++                    #[cfg(Py_GIL_DISABLED)]
++                    ob_gc_bits: 0,
++                    #[cfg(Py_GIL_DISABLED)]
++                    ob_ref_local: AtomicU32::new(0),
++                    #[cfg(Py_GIL_DISABLED)]
++                    ob_ref_shared: AtomicIsize::new(0),
++                    #[cfg(not(Py_GIL_DISABLED))]
++                    ob_refcnt: 1,
++                    #[cfg(PyPy)]
++                    ob_pypy_link: 0,
++                    ob_type: FRAGMENT_TYPE,
++                    contents: contents,
++                });
++                Box::into_raw(obj).cast::<PyObject>()
++            }
+         }
+     }
+ }
+@@ -107,8 +122,19 @@
+ pub(crate) unsafe extern "C" fn orjson_fragment_dealloc(object: *mut PyObject) {
+     unsafe {
+         Py_DECREF((*object.cast::<Fragment>()).contents);
+-        Py_DECREF(PyObject_Type(object).cast::<PyObject>());
+-        crate::ffi::PyMem_Free(object.cast::<core::ffi::c_void>());
++        #[cfg(X2)]
++        {
++            let tp = PyObject_Type(object);
++            let tp_free: pyo3_ffi::freefunc =
++                core::mem::transmute(pyo3_ffi::PyType_GetSlot(tp, pyo3_ffi::Py_tp_free));
++            tp_free(object.cast::<core::ffi::c_void>());
++            Py_DECREF(tp.cast::<PyObject>());
++        }
++        #[cfg(not(X2))]
++        {
++            Py_DECREF(PyObject_Type(object).cast::<PyObject>());
++            crate::ffi::PyMem_Free(object.cast::<core::ffi::c_void>());
++        }
+     }
+ }
+ 
+diff -r a/src/ffi/mod.rs b/src/ffi/mod.rs
+--- a/src/ffi/mod.rs	2026-11-23 13:44:30.804792000 +0100
++++ b/src/ffi/mod.rs	2026-11-23 13:39:54.909886371 +0100
+@@ -2,7 +2,7 @@
+ // Copyright ijl (2022-2026)
+ 
+ mod borrowed;
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ mod buffer;
+ mod bytes;
+ pub(crate) mod compat;
+@@ -10,7 +10,7 @@
+ mod iterator;
+ mod numpy;
+ mod pyboolref;
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ mod pybytearrayref;
+ mod pybytesref;
+ mod pydateref;
+@@ -20,7 +20,7 @@
+ mod pyfragmentref;
+ mod pyintref;
+ mod pylistref;
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ mod pymemoryview;
+ mod pynoneref;
+ mod pystrref;
+@@ -61,7 +61,7 @@
+ };
+ 
+ #[allow(unused_imports)]
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ pub(crate) use {
+     pybytearrayref::{PyByteArrayRef, PyByteArrayRefError},
+     pymemoryview::{PyMemoryViewRef, PyMemoryViewRefError},
+@@ -95,10 +95,10 @@
+ #[allow(unused_imports, deprecated)]
+ pub(crate) use pyo3_ffi::PyErr_Restore;
+ 
+-#[cfg(CPython)]
++#[cfg(any(CPython, X2))]
+ pub(crate) use pyo3_ffi::{PyObject_CallMethodNoArgs, PyObject_CallMethodOneArg};
+ 
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ pub(crate) use pyo3_ffi::{
+     Py_buffer, PyBuffer_IsContiguous, PyByteArray_AsString, PyByteArray_Size, PyByteArray_Type,
+     PyMemoryView_Type,
+@@ -107,7 +107,7 @@
+ #[cfg(not(CPython))]
+ pub(crate) use pyo3_ffi::{PyDateTime_DATE_GET_TZINFO, PyDict_SetItem, PyObject_Hash};
+ 
+-#[cfg(all(CPython, not(Py_GIL_DISABLED)))]
++#[cfg(any(all(CPython, not(Py_GIL_DISABLED)), X2))]
+ pub(crate) use buffer::PyMemoryView_GET_BUFFER;
+ 
+ #[cfg(not(feature = "inline_str"))]
+@@ -130,7 +130,7 @@
+ #[cfg(Py_3_13)]
+ pub(crate) use pyo3_ffi::PyModule_Add;
+ 
+-#[cfg(all(CPython, Py_3_13))]
++#[cfg(any(all(CPython, Py_3_13), X2))]
+ pub(crate) use pyo3_ffi::{PyDict_Contains, PyDictObject};
+ 
+ #[cfg(Py_3_13)]
+diff -r a/src/ffi/pydatetimeref.rs b/src/ffi/pydatetimeref.rs
+--- a/src/ffi/pydatetimeref.rs	2026-11-23 13:44:30.804914000 +0100
++++ b/src/ffi/pydatetimeref.rs	2026-11-23 13:41:03.002225395 +0100
+@@ -53,7 +53,7 @@
+     }
+ 
+     #[inline]
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     pub fn tzinfo(&self) -> *mut crate::ffi::PyObject {
+         unsafe {
+             let ret = (*(self.ptr.as_ptr().cast::<crate::ffi::PyDateTime_DateTime>())).tzinfo;
+@@ -63,7 +63,7 @@
+     }
+ 
+     #[inline]
+-    #[cfg(not(CPython))]
++    #[cfg(not(any(CPython, X2)))]
+     pub fn tzinfo(&self) -> *mut crate::ffi::PyObject {
+         unsafe {
+             let ret = crate::ffi::PyDateTime_DATE_GET_TZINFO(self.ptr.as_ptr());
+@@ -73,13 +73,13 @@
+     }
+ 
+     #[inline]
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     pub fn has_tz(&self) -> bool {
+         unsafe { (*(self.ptr.as_ptr().cast::<crate::ffi::PyDateTime_DateTime>())).hastzinfo == 1 }
+     }
+ 
+     #[inline]
+-    #[cfg(not(CPython))]
++    #[cfg(not(any(CPython, X2)))]
+     pub fn has_tz(&self) -> bool {
+         unsafe { self.tzinfo() != crate::typeref::NONE }
+     }
+@@ -154,13 +154,13 @@
+             val
+         }
+     }
+-    #[cfg(not(CPython))]
++    #[cfg(not(any(CPython, X2)))]
+     #[inline]
+     pub fn offset(&self) -> Option<Offset> {
+         unimplemented!()
+     }
+ 
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     #[inline]
+     pub fn offset(&self) -> Option<Offset> {
+         if !self.has_tz() {
+@@ -185,7 +185,7 @@
+         }
+     }
+ 
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     #[cold]
+     #[inline(never)]
+     fn slow_offset(&self, tzinfo: *mut crate::ffi::PyObject) -> Option<Offset> {
+diff -r a/src/ffi/pydictref.rs b/src/ffi/pydictref.rs
+--- a/src/ffi/pydictref.rs	2026-11-23 13:44:30.802116000 +0100
++++ b/src/ffi/pydictref.rs	2026-11-23 13:39:54.910664248 +0100
+@@ -116,7 +116,15 @@
+ 
+     #[inline]
+     pub fn len(&self) -> usize {
+-        unsafe { crate::util::isize_to_usize(super::Py_SIZE(self.as_ptr())) }
++        // x2: the dict's ma_used (at ob_size's offset) is private
++        #[cfg(not(X2))]
++        unsafe {
++            crate::util::isize_to_usize(super::Py_SIZE(self.as_ptr()))
++        }
++        #[cfg(X2)]
++        unsafe {
++            crate::util::isize_to_usize(pyo3_ffi::PyDict_Size(self.as_ptr()))
++        }
+     }
+ 
+     #[cfg(CPython)]
+diff -r a/src/ffi/pymemoryview.rs b/src/ffi/pymemoryview.rs
+--- a/src/ffi/pymemoryview.rs	2026-11-23 13:44:30.805688000 +0100
++++ b/src/ffi/pymemoryview.rs	2026-11-23 13:39:54.910447123 +0100
+@@ -25,7 +25,7 @@
+ }
+ 
+ impl PyMemoryViewRef {
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     #[inline]
+     pub fn from_ptr(ptr: *mut pyo3_ffi::PyObject) -> Result<Self, PyMemoryViewRefError> {
+         unsafe {
+@@ -45,7 +45,7 @@
+         }
+     }
+ 
+-    #[cfg(not(CPython))]
++    #[cfg(not(any(CPython, X2)))]
+     #[inline]
+     pub fn from_ptr(ptr: *mut pyo3_ffi::PyObject) -> Result<Self, PyMemoryViewRefError> {
+         unsafe {
+@@ -70,7 +70,7 @@
+         self.ptr
+     }
+ 
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     #[inline]
+     pub fn as_bytes(&self) -> &'static [u8] {
+         unsafe {
+@@ -82,7 +82,7 @@
+         }
+     }
+ 
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     #[inline]
+     pub fn as_str(&self) -> Option<&'static str> {
+         let buffer = self.as_bytes();
+@@ -94,7 +94,7 @@
+         }
+     }
+ 
+-    #[cfg(not(CPython))]
++    #[cfg(not(any(CPython, X2)))]
+     #[inline]
+     pub fn as_str(&self) -> Option<&'static str> {
+         None
+diff -r a/src/ffi/pystrref/object.rs b/src/ffi/pystrref/object.rs
+--- a/src/ffi/pystrref/object.rs	2026-11-23 13:44:30.804159000 +0100
++++ b/src/ffi/pystrref/object.rs	2026-11-23 13:38:28.432455607 +0100
+@@ -1,9 +1,11 @@
+ // SPDX-License-Identifier: MPL-2.0
+ // Copyright ijl (2025-2026)
+ 
++#[cfg(CPython)]
++use crate::ffi::Py_HashBuffer;
+ #[allow(unused)]
+ use crate::ffi::{
+-    Py_HashBuffer, Py_SIZE, Py_ssize_t, PyASCIIObject, PyCompactUnicodeObject, PyObject,
++    Py_SIZE, Py_ssize_t, PyASCIIObject, PyCompactUnicodeObject, PyObject,
+     PyUnicode_AsUTF8AndSize,
+ };
+ #[cfg(all(CPython, not(feature = "inline_str")))]
+@@ -187,7 +189,7 @@
+         }
+     }
+ 
+-    #[cfg(not(feature = "inline_str"))]
++    #[cfg(all(CPython, not(feature = "inline_str")))]
+     fn set_hash(&mut self) {
+         unsafe {
+             let data_ptr = PyUnicode_DATA(self.as_ptr());
+diff -r a/src/ffi/pytimeref.rs b/src/ffi/pytimeref.rs
+--- a/src/ffi/pytimeref.rs	2026-11-23 13:44:30.802391000 +0100
++++ b/src/ffi/pytimeref.rs	2026-11-23 13:41:03.003007147 +0100
+@@ -45,13 +45,13 @@
+         self.ptr
+     }
+ 
+-    #[cfg(CPython)]
++    #[cfg(any(CPython, X2))]
+     #[inline]
+     pub fn has_tz(&self) -> bool {
+         unsafe { (*self.ptr.as_ptr().cast::<PyDateTime_Time>()).hastzinfo == 1 }
+     }
+ 
+-    #[cfg(not(CPython))]
++    #[cfg(not(any(CPython, X2)))]
+     #[inline]
+     pub fn has_tz(&self) -> bool {
+         unimplemented!()
+diff -r a/src/util.rs b/src/util.rs
+--- a/src/util.rs	2026-11-23 13:44:30.796756000 +0100
++++ b/src/util.rs	2026-11-23 13:38:28.432265231 +0100
+@@ -37,7 +37,7 @@
+     };
+ }
+ 
+-#[cfg(all(CPython, Py_3_13))]
++#[cfg(any(all(CPython, Py_3_13), X2))]
+ macro_rules! pydict_contains {
+     ($obj1:expr, $obj2:expr) => {
+         unsafe { crate::ffi::PyDict_Contains(crate::ffi::PyType_GetDict($obj1), $obj2) == 1 }
+@@ -72,7 +72,7 @@
+     };
+ }
+ 
+-#[cfg(not(CPython))]
++#[cfg(not(any(CPython, X2)))]
+ macro_rules! pydict_contains {
+     ($obj1:expr, $obj2:expr) => {
+         unsafe { crate::ffi::PyDict_Contains((*$obj1).tp_dict, $obj2) == 1 }

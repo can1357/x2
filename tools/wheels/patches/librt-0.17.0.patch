@@ -1,0 +1,206 @@
+--- a/exc_ops.c
++++ b/exc_ops.c
+@@ -285,7 +285,8 @@
+ // The PyFrameObject type definition (struct _frame) has been moved
+ // to the internal C API: to the pycore_frame.h header file.
+ // https://github.com/python/cpython/pull/31530
+-#if PY_VERSION_HEX >= 0x030b00a6
++// x2 has no internal headers and keeps frames opaque (see CPy_AddTraceback).
++#if PY_VERSION_HEX >= 0x030b00a6 && !defined(X2_CAPI)
+ #include "internal/pycore_frame.h"
+ #endif
+ 
+@@ -411,7 +412,10 @@
+         Py_DECREF(code_obj);
+         goto error;
+     }
++#ifndef X2_CAPI
++    // (x2: the new frame already reports the code object's first line, which is line.)
+     frame_obj->f_lineno = line;
++#endif
+     PyErr_Restore(exc, val, tb);
+     PyTraceBack_Here(frame_obj);
+     Py_DECREF(code_obj);
+--- a/int_ops.c
++++ b/int_ops.c
+@@ -302,6 +302,15 @@
+     return CPyTagged_StealFromObject(r);
+ }
+ 
++#ifdef X2_CAPI
++
++// x2 keeps the digits of int objects private.
++CPyTagged CPyTagged_BitwiseLongOp_(CPyTagged a, CPyTagged b, char op) {
++    return GenericBitwiseOp(a, b, op);
++}
++
++#else
++
+ // Return pointer to digits of a PyLong object. If it's a short
+ // integer, place digits in the buffer buf instead to avoid memory
+ // allocation (it's assumed to be big enough). Return the number of
+@@ -386,6 +395,8 @@
+     return CPyTagged_StealFromObject(PyLongWriter_Finish(writer));
+ }
+ 
++#endif
++
+ // Bitwise '~' slow path
+ CPyTagged CPyTagged_Invert_(CPyTagged num) {
+     PyObject *obj = CPyTagged_AsObject(num);
+--- a/mypyc_util.h
++++ b/mypyc_util.h
+@@ -182,13 +182,45 @@
+ #define CPY_SIGN_NEGATIVE 2
+ #define CPY_SIGN_MASK 3
+ 
++#ifdef X2_CAPI
++
++// x2 keeps the digits of int objects private. CPY_LONG_TAG computes CPython's tag from public
++// API: exact for ints of at most one digit (all the inline fast paths match), and the sign
++// with two digits for larger ints, whose callers take slow paths that use no digits on x2.
++// CPY_LONG_DIGIT is only valid for digit 0 of a one-digit int.
++static inline uintptr_t CPyLong_X2Tag(PyLongObject *o) {
++    if (PyUnstable_Long_IsCompact(o)) {
++        Py_ssize_t v = PyUnstable_Long_CompactValue(o);
++        if (v == 0) {
++            return CPY_SIGN_ZERO;
++        } else if (v > 0 && v < (Py_ssize_t)PyLong_BASE) {
++            return 1 << CPY_NON_SIZE_BITS;
++        } else if (v < 0 && v > -(Py_ssize_t)PyLong_BASE) {
++            return (1 << CPY_NON_SIZE_BITS) | CPY_SIGN_NEGATIVE;
++        }
++    }
++    return (2 << CPY_NON_SIZE_BITS) | (PyLong_IsNegative((PyObject *)o) == 1 ? CPY_SIGN_NEGATIVE : 0);
++}
++
++static inline digit CPyLong_X2Digit0(PyLongObject *o) {
++    Py_ssize_t v = PyUnstable_Long_CompactValue(o);
++    return (digit)(v < 0 ? -v : v);
++}
++
++#define CPY_LONG_DIGIT(o, n) ((void)(n), CPyLong_X2Digit0(o))
++#define CPY_LONG_TAG(o) CPyLong_X2Tag(o)
++
++#else
++
+ #define CPY_LONG_DIGIT(o, n) ((o)->long_value.ob_digit[n])
+ 
+ // Only available on Python 3.12 and later
+ #define CPY_LONG_TAG(o) ((o)->long_value.lv_tag)
+-#define CPY_LONG_IS_NEGATIVE(o) (((o)->long_value.lv_tag & CPY_SIGN_MASK) == CPY_SIGN_NEGATIVE)
++
++#endif
++#define CPY_LONG_IS_NEGATIVE(o) ((CPY_LONG_TAG(o) & CPY_SIGN_MASK) == CPY_SIGN_NEGATIVE)
+ // Only available on Python 3.12 and later
+-#define CPY_LONG_SIZE(o) ((o)->long_value.lv_tag >> CPY_NON_SIZE_BITS)
++#define CPY_LONG_SIZE(o) (CPY_LONG_TAG(o) >> CPY_NON_SIZE_BITS)
+ // Number of digits; negative for negative ints
+ #define CPY_LONG_SIZE_SIGNED(o) (CPY_LONG_IS_NEGATIVE(o) ? -CPY_LONG_SIZE(o) : CPY_LONG_SIZE(o))
+ // Number of digits, assuming int is non-negative
+--- a/pythonsupport.c
++++ b/pythonsupport.c
+@@ -186,8 +186,23 @@
+     return 0;
+ }
+ 
+-#if CPY_3_12_FEATURES
++#ifdef X2_CAPI
+ 
++// Slow path of CPyLong_AsSsize_tAndOverflow (non-inlined; x2: the digits are private)
++Py_ssize_t
++CPyLong_AsSsize_tAndOverflow_(PyObject *vv, int *overflow)
++{
++    long long x = PyLong_AsLongLongAndOverflow(vv, overflow);
++    if (*overflow == 0 && x > (long long)CPY_TAGGED_MAX) {
++        *overflow = 1;
++    } else if (*overflow == 0 && x < (long long)CPY_TAGGED_MIN) {
++        *overflow = -1;
++    }
++    return *overflow == 0 ? (Py_ssize_t)x : -1;
++}
++
++#elif CPY_3_12_FEATURES
++
+ // Slow path of CPyLong_AsSsize_tAndOverflow (non-inlined)
+ Py_ssize_t
+ CPyLong_AsSsize_tAndOverflow_(PyObject *vv, int *overflow)
+--- a/pythonsupport.h
++++ b/pythonsupport.h
+@@ -14,7 +14,9 @@
+ #include "static_data.h"
+ #include "mypyc_util.h"
+ 
+-#if CPY_3_13_FEATURES
++// x2 implements the C API without CPython's internal headers: X2_CAPI builds use public
++// API (or x2's exports) instead of what these provide.
++#if CPY_3_13_FEATURES && !defined(X2_CAPI)
+ #ifndef Py_BUILD_CORE
+ #define Py_BUILD_CORE
+ #endif
+@@ -27,7 +29,7 @@
+ #include "internal/pycore_object.h"  // _Py_TryIncrefFast, _Py_TryIncRefShared
+ #endif
+ 
+-#if CPY_3_12_FEATURES
++#if CPY_3_12_FEATURES && !defined(X2_CAPI)
+ #include "internal/pycore_frame.h"
+ #endif
+ 
+@@ -339,6 +341,7 @@
+ 
+ #endif
+ 
++#ifndef X2_CAPI  // x2 keeps list items private: list_pop_impl uses public API instead
+ // Adapted from listobject.c in Python 3.7.0
+ static int
+ list_resize(PyListObject *self, Py_ssize_t newsize)
+@@ -385,6 +388,7 @@
+     self->allocated = new_allocated;
+     return 0;
+ }
++#endif
+ 
+ // Changed to use PyList_SetSlice instead of the internal list_ass_slice
+ static PyObject *
+@@ -404,6 +408,11 @@
+         PyErr_SetString(PyExc_IndexError, "pop index out of range");
+         return NULL;
+     }
++#ifdef X2_CAPI
++    v = PyList_GetItemRef((PyObject *)self, index);
++    if (v == NULL)
++        return NULL;
++#else
+     v = self->ob_item[index];
+     if (index == Py_SIZE(self) - 1) {
+         status = list_resize(self, Py_SIZE(self) - 1);
+@@ -413,6 +422,7 @@
+             return NULL;
+     }
+     Py_INCREF(v);
++#endif
+     status = PyList_SetSlice((PyObject *)self, index, index+1, (PyObject *)NULL);
+     if (status < 0) {
+         Py_DECREF(v);
+@@ -428,7 +438,7 @@
+     Py_ssize_t count = 0;
+     Py_ssize_t i;
+ 
+-#ifdef Py_GIL_DISABLED
++#if defined(Py_GIL_DISABLED) || defined(X2_CAPI)
+     for (i = 0; i < PyList_GET_SIZE(self); i++) {
+         PyObject *item = PyList_GetItemRef((PyObject *)self, i);
+         if (unlikely(item == NULL)) {
+--- a/threading/librt_threading.c
++++ b/threading/librt_threading.c
+@@ -10,7 +10,8 @@
+ #include <errno.h>
+ #endif
+ 
+-#if CPY_3_14_FEATURES
++// x2 has no internal headers (_PyMutex_LockTimed): it uses the portable backends below.
++#if CPY_3_14_FEATURES && !defined(X2_CAPI)
+ 
+ // Python 3.14+ (all platforms, with or without the GIL): Use PyMutex (1-byte
+ // atomic lock with parking lot). PyMutex gives better interruptibility than the

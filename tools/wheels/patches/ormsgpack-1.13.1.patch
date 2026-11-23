@@ -1,0 +1,15 @@
+diff -r a/src/ffi/mod.rs b/src/ffi/mod.rs
+--- a/src/ffi/mod.rs	2026-11-23 13:44:31.461986000 +0100
++++ b/src/ffi/mod.rs	2026-11-23 13:43:24.735526342 +0100
+@@ -4,8 +4,9 @@
+ mod dict;
+ #[cfg(Py_3_15)]
+ mod frozendict;
+-#[cfg_attr(any(PyPy, GraalPy), path = "base/mod.rs")]
+-#[cfg_attr(not(any(PyPy, GraalPy)), path = "cpython/mod.rs")]
++// x2 (PyO3's cfg(X2)) keeps the fields of str and int private: use the C API
++#[cfg_attr(any(PyPy, GraalPy, X2), path = "base/mod.rs")]
++#[cfg_attr(not(any(PyPy, GraalPy, X2)), path = "cpython/mod.rs")]
+ mod impl_;
+ mod int;
+ mod object;
