@@ -9,7 +9,7 @@ use objects::tuple::{self, Tuple};
 
 use super::{RecResult, Recorder};
 use crate::helpers;
-use crate::ir::ops::{XLOAD_VOLATILE, conv_mode};
+use crate::ir::ops::XLOAD_VOLATILE;
 use crate::ir::{CallId, Effects, Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand};
 
 /// The plan tuple is a recorder-rooted constant. Reject unsupported words now, rather
@@ -80,15 +80,12 @@ pub(super) fn is_plan_string(ir: &IrBuf, text: IrRef) -> bool {
 
 /// The length of the `str_plan` text `text` computed inline, when its plan holds only text
 /// (constant strs and str fields): the constants' total plus each field's `str.length`, no
-/// call, so that `specialize` can sink the text if nothing else reads it. `utf16` counts
-/// JavaScript's UTF-16 units: then every constant must be in the BMP and the fields' width
-/// classes are guarded to be BMP ones (one guard on all their states; the caller asks only
-/// for a text recorded BMP-only). `None` for a plan with a format word, whose digits only the
-/// plan's length helper counts.
+/// call, so that `specialize` can sink the text if nothing else reads it. `None` for a plan
+/// with a format word, whose digits only the plan's length helper counts.
 ///
 /// # Errors
-/// The trace or its guard snapshot is full.
-pub(super) fn inline_length(rec: &mut Recorder, text: IrRef, utf16: bool) -> RecResult<Option<IrRef>> {
+/// The trace is full.
+pub(super) fn inline_length(rec: &mut Recorder, text: IrRef) -> RecResult<Option<IrRef>> {
     let ir = rec.ir();
     let Some(call) = plan_source(ir, text) else {
         return Ok(None);
@@ -117,43 +114,14 @@ pub(super) fn inline_length(rec: &mut Recorder, text: IrRef, utf16: bool) -> Rec
         let Some(part) = Gc::<Str>::exact(item) else {
             return Ok(None);
         };
-        if utf16 && string::unit_width(part) > 2 {
-            return Ok(None);
-        }
         constant += string::len(part);
     }
     let Ok(constant) = i64::try_from(constant) else {
         return Ok(None);
     };
-    let fields: Vec<IrRef> = fields
-        .into_iter()
-        .map(|field| super::join::contents(rec, field))
-        .collect();
-    if utf16 && !fields.is_empty() {
-        // Width classes 1, 2 and 4 (`state & 7`): no field has the astral bit.
-        let mut states: Option<IrRef> = None;
-        for &field in &fields {
-            let state = rec.emit(IrOp::FLOAD, IrType::U32, field.0, Field::StrState as u16)?;
-            let state = rec.emit(
-                IrOp::CONV,
-                IrType::I64,
-                state.0,
-                conv_mode(IrType::U32, IrType::I64),
-            )?;
-            states = Some(match states {
-                Some(all) => rec.emit(IrOp::BOR, IrType::I64, all.0, state.0)?,
-                None => state,
-            });
-        }
-        if let Some(states) = states {
-            let astral = rec.ki64(4)?;
-            let bit = rec.emit(IrOp::BAND, IrType::I64, states.0, astral.0)?;
-            let zero = rec.ki64(0)?;
-            rec.guard(IrOp::EQ, bit, zero)?;
-        }
-    }
     let mut length = rec.ki64(constant)?;
     for field in fields {
+        let field = super::join::contents(rec, field);
         let n = rec.emit(IrOp::FLOAD, IrType::I64, field.0, Field::StrLength as u16)?;
         length = rec.emit(IrOp::ADD, IrType::I64, length.0, n.0)?;
     }

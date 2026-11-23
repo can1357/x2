@@ -2957,7 +2957,7 @@ fn emit_leaf(
             let len = if let Some(dict) = Gc::<Dict>::downcast(values[0]) {
                 access::dict_len(rec, x, dict)?
             } else if base == IrType::STR
-                && let Some(length) = super::format_length::inline_length(rec, x, false)?
+                && let Some(length) = super::format_length::inline_length(rec, x)?
             {
                 // An f-string's length from its parts, so the string itself may be sunk.
                 length
