@@ -15,7 +15,7 @@ pub mod types;
 pub mod verify;
 
 pub use buf::{CounterBound, IrBuf, IrError, RangeBound};
-pub use call::{ArgKind, CallId, CallInfo, Effects};
+pub use call::{ArgKind, CallId, CallInfo, Effects, RetAbi};
 pub use field::{Field, FieldKind};
 pub use ops::{IrOp, OpClass, OpInfo, Operand};
 pub use snap::{FrameData, SNAP_SYNC, SnapEntry, SnapShot, StoreTarget};

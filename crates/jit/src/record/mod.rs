@@ -6030,7 +6030,8 @@ impl TraceRecorder {
             backend.install(engine, trace).map(drop)
         } else {
             if self.dump & JIT_DUMP_IR != 0 {
-                crate::listing::write_stdout(&format!("[jit] ir\n{}", dump::dump(&trace.ir)));
+                let text = crate::listing::name_native_calls(&dump::dump(&trace.ir));
+                crate::listing::write_stdout(&format!("[jit] ir\n{text}"));
             }
             self.finished.borrow_mut().push(trace);
             Err(Abort("no backend"))

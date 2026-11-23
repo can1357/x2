@@ -57,7 +57,7 @@ use crate::ir::ops::{
     XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::types::box_bits;
-use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
+use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RetAbi};
 use crate::record::FRAME_CONT;
 use crate::target::x64 as target;
 use isa::x64::{Bmi2, CpuFeatures, Fma, Sse41};
@@ -482,6 +482,15 @@ impl Backend for X64<'_> {
 
     fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError> {
         box_into(cx, gpr(dst), r)
+    }
+
+    fn f32_arg(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg) {
+        cx.be.e.cvtsd2ss_rr(xmm(dst), xmm(src));
+    }
+
+    fn c_result(cx: &mut Asm<'_, Self>, abi: RetAbi) -> Result<(), AsmError> {
+        c_result(cx, abi);
+        Ok(())
     }
 
     fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError> {
@@ -2386,6 +2395,86 @@ const fn fp_fail(op: IrOp) -> (bool, Cond) {
         IrOp::UGT => (true, Cond::Ae),
         IrOp::EQ => (false, Cond::Ne),
         _ => (false, Cond::E),
+    }
+}
+
+/// [`Backend::c_result`]: the C result in `rax`/`xmm0` read at its width and converted to the
+/// call's IR result in place (jit-ir.md §6.3). `rcx`, `rdx`, `rsi`, `r11` and `xmm15` are
+/// scratch (the call clobbered them). Emitted backwards: the last instruction first.
+fn c_result(cx: &mut Cx<'_, '_>, abi: RetAbi) {
+    let e = &mut cx.be.e;
+    let (ret, fret) = (Gpr::RAX, Xmm::XMM0);
+    match abi {
+        RetAbi::Exact => {}
+        RetAbi::Bool => e.movzx_rr(Width::W32, ret, Ext::Byte, ret),
+        RetAbi::Narrow { bits, signed } => {
+            e.shift_ri(Shift::Shl, Width::W64, ret, 17);
+            match (bits, signed) {
+                (8, true) => e.movsx_rr(Width::W64, ret, Ext::Byte, ret),
+                (16, true) => e.movsx_rr(Width::W64, ret, Ext::Word, ret),
+                (8, false) => e.movzx_rr(Width::W32, ret, Ext::Byte, ret),
+                (16, false) => e.movzx_rr(Width::W32, ret, Ext::Word, ret),
+                (_, true) => e.movsxd_rr(ret, ret),
+                (_, false) => e.mov_rr(Width::W32, ret, ret),
+            }
+        }
+        RetAbi::Wide { signed } => {
+            // The nearest float's bits in r11, replaced by the immediate's (rcx) when the
+            // value is in the immediate range (ZF).
+            e.mov_rr(Width::W64, ret, TMP);
+            e.cmov_rr(Cond::E, Width::W64, TMP, Gpr::RCX);
+            if signed {
+                e.alu_rr(Alu::Cmp, Width::W64, Gpr::RDX, ret);
+                e.shift_ri(Shift::Sar, Width::W64, Gpr::RDX, 17);
+                e.shift_ri(Shift::Shl, Width::W64, Gpr::RDX, 17);
+            } else {
+                e.test_rr(Width::W64, Gpr::RDX, Gpr::RDX);
+                e.shift_ri(Shift::Shr, Width::W64, Gpr::RDX, 46);
+            }
+            e.mov_rr(Width::W64, Gpr::RDX, ret);
+            // The immediate: `payload << 17`, its tag or-ed in low and rotated to the top.
+            e.shift_ri(Shift::Ror, Width::W64, Gpr::RCX, 17);
+            e.alu_ri(Alu::Or, Width::W64, Gpr::RCX, 0x1fff1);
+            e.shift_ri(Shift::Shl, Width::W64, Gpr::RCX, 17);
+            e.mov_rr(Width::W64, Gpr::RCX, ret);
+            e.movq_rx(TMP, fret);
+            if signed {
+                e.cvtsi2sd_rr(Width::W64, fret, ret);
+            } else {
+                // `cvtsi2sd` is signed: a value with the top bit set converts as the halved
+                // value (its low bit kept, for rounding) doubled.
+                e.sse_rr(SseOp::Add, fret, FTMP);
+                e.movq_xr(FTMP, Gpr::RSI);
+                e.cmov_rr(Cond::S, Width::W64, Gpr::RSI, Gpr::RDX);
+                e.test_rr(Width::W64, ret, ret);
+                e.alu_rr(Alu::Xor, Width::W32, Gpr::RSI, Gpr::RSI);
+                e.movq_rx(Gpr::RDX, fret);
+                e.cvtsi2sd_rr(Width::W64, fret, Gpr::RCX);
+                e.cmov_rr(Cond::S, Width::W64, Gpr::RCX, Gpr::RDX);
+                e.test_rr(Width::W64, ret, ret);
+                e.mov_rr(Width::W64, Gpr::RCX, ret);
+                e.alu_rr(Alu::Or, Width::W64, Gpr::RDX, Gpr::RCX);
+                e.alu_ri(Alu::And, Width::W64, Gpr::RCX, 1);
+                e.mov_rr(Width::W64, Gpr::RCX, ret);
+                e.shift_ri(Shift::Shr, Width::W64, Gpr::RDX, 1);
+                e.mov_rr(Width::W64, Gpr::RDX, ret);
+            }
+        }
+        RetAbi::F32 | RetAbi::F64 => {
+            // A NaN becomes `Value::from_f64`'s: its sign over the quiet NaN without payload.
+            e.movq_xr(fret, TMP);
+            e.cmov_rr(Cond::P, Width::W64, TMP, Gpr::RCX);
+            e.ucomisd_rr(fret, fret);
+            e.alu_rr(Alu::Or, Width::W64, Gpr::RCX, Gpr::RDX);
+            e.load_imm(Gpr::RDX, 0x7ff8_0000_0000_0000, false);
+            e.shift_ri(Shift::Shl, Width::W64, Gpr::RCX, 63);
+            e.shift_ri(Shift::Shr, Width::W64, Gpr::RCX, 63);
+            e.mov_rr(Width::W64, Gpr::RCX, TMP);
+            e.movq_rx(TMP, fret);
+            if abi == RetAbi::F32 {
+                e.cvtss2sd_rr(fret, fret);
+            }
+        }
     }
 }
 

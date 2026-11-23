@@ -165,6 +165,13 @@ pub trait Backend: Sized {
     /// Puts the `Value` bits of `r` (boxed by its IR type, jit-ir.md §2) into the general
     /// register `dst`: a `Val` argument of a helper call.
     fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError>;
+    /// Emits the rounding of the double in FPR `src` to a C `float` in FPR `dst` (an `F32`
+    /// argument).
+    fn f32_arg(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg);
+    /// Emits, right after a call, the conversion of the C result in `RET`/`FPRET` to the IR
+    /// result `abi` describes (jit-ir.md §6.3), in the same register. Registers the call
+    /// clobbers are free here (the result moves to its own register after this).
+    fn c_result(cx: &mut Asm<'_, Self>, abi: crate::ir::RetAbi) -> Result<(), AsmError>;
     /// An unconditional branch to buffer offset `target`.
     fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError>;
     /// At `LOOP`: the loop starts at the current position; points the back branch at it.
@@ -972,6 +979,10 @@ impl<B: Backend> Asm<'_, B> {
         };
         let args = self.call_args(r);
         self.call_result(r)?;
+        if info.result != crate::ir::RetAbi::Exact && self.used(r) {
+            // Emitted after the call, so it runs before the result moves to its register.
+            B::c_result(self, info.result)?;
+        }
         B::call(self, info.addr)?;
         // Emitted after the call, so it runs before it.
         if info.effects.contains(Effects::ALLOC) || info.effects.contains(Effects::PYTHON) {
@@ -1071,8 +1082,8 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// Places the arguments of a call (above it): `kinds` in C order, `Thread` from the
-    /// pinned TH register, `F64` in FP argument registers, everything else in integer ones
-    /// (`Val` arguments boxed by their IR type).
+    /// pinned TH register, `F64` in FP argument registers (`F32` rounded to single precision
+    /// there), everything else in integer ones (`Val` arguments boxed by their IR type).
     pub fn call_arguments(
         &mut self,
         args: &[IrRef],
@@ -1083,7 +1094,7 @@ impl<B: Backend> Asm<'_, B> {
         let mut targets = Vec::with_capacity(kinds.len());
         let (mut gpr, mut fpr) = (0, 0);
         for kind in kinds {
-            let reg = if *kind == crate::ir::ArgKind::F64 {
+            let reg = if kind.is_fp() {
                 fpr += 1;
                 B::ARG_FPR.get(fpr - 1)
             } else {
@@ -1117,6 +1128,20 @@ impl<B: Backend> Asm<'_, B> {
                         .next()
                         .ok_or(AsmError::BadIr("missing call argument"))?;
                     self.left(reg, arg)?;
+                }
+                crate::ir::ArgKind::F32 => {
+                    let arg = *next
+                        .next()
+                        .ok_or(AsmError::BadIr("missing call argument"))?;
+                    // Rounded into the argument register from a register of its own, which
+                    // keeps the double: an earlier argument may be the same ref.
+                    if arg.is_const() && !has_reg(self.reg(arg)) {
+                        B::f32_arg(self, reg, reg);
+                        B::remat(self, reg, arg);
+                    } else {
+                        let src = self.alloc1(arg, B::FPR.without(reg))?;
+                        B::f32_arg(self, reg, src);
+                    }
                 }
                 other => {
                     let arg = *next

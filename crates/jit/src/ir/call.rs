@@ -17,6 +17,61 @@ pub enum ArgKind {
     F64,
     /// A raw 32-bit integer.
     I32,
+    /// A `flt` IR argument passed as a C `float` in a floating-point register: the backend
+    /// rounds it to single precision (round to nearest, as C's `(float)` conversion).
+    F32,
+}
+
+impl ArgKind {
+    /// Whether the argument goes into a floating-point register.
+    pub const fn is_fp(self) -> bool {
+        matches!(self, Self::F64 | Self::F32)
+    }
+}
+
+/// How the backend turns the C result register into the call's IR result (jit-ir.md §6.3).
+///
+/// The runtime's helpers return their IR type exactly ([`Self::Exact`]); typed native
+/// entries (ADR 0184) return C values the backend reads at their width and converts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum RetAbi {
+    /// The result register holds `ret` as the IR represents it.
+    #[default]
+    Exact,
+    /// A C `bool` in the low byte of the integer result register: `ret` is `bool` (0 or 1).
+    Bool,
+    /// A C integer of `bits` (8, 16 or 32) bits, sign-extended when `signed`, else
+    /// zero-extended: `ret` is `int` (every such value is an immediate).
+    Narrow {
+        /// 8, 16 or 32.
+        bits: u8,
+        /// Whether the value is signed.
+        signed: bool,
+    },
+    /// A 64-bit integer (a raw address when not `signed`): `ret` is `val`, the immediate int
+    /// when the value is in the immediate range, otherwise the nearest float.
+    Wide {
+        /// Whether the value is signed.
+        signed: bool,
+    },
+    /// A C `float` in the floating-point result register: `ret` is `flt`, widened exactly,
+    /// a NaN made canonical (`Value::from_f64`).
+    F32,
+    /// A C `double`: `ret` is `flt`, a NaN made canonical.
+    F64,
+}
+
+impl RetAbi {
+    /// The IR result type this conversion produces, `None` for [`Self::Exact`].
+    pub const fn ir_type(self) -> Option<IrType> {
+        match self {
+            Self::Exact => None,
+            Self::Bool => Some(IrType::BOOL),
+            Self::Narrow { .. } => Some(IrType::INT),
+            Self::Wide { .. } => Some(IrType::VAL),
+            Self::F32 | Self::F64 => Some(IrType::FLT),
+        }
+    }
 }
 
 /// What a helper may do.
@@ -111,6 +166,8 @@ pub struct CallInfo {
     pub ret: IrType,
     /// What the helper may do.
     pub effects: Effects,
+    /// How the C result becomes `ret`.
+    pub result: RetAbi,
 }
 
 impl CallInfo {
@@ -145,6 +202,7 @@ mod tests {
             args: &[ArgKind::Thread, ArgKind::Val, ArgKind::F64],
             ret: IrType::VAL,
             effects: Effects::RAISE,
+            result: RetAbi::Exact,
         };
         assert_eq!(info.ir_args(), 2);
     }

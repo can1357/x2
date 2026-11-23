@@ -21,6 +21,7 @@ static CALLS: [CallInfo; 6] = [
         args: &[ArgKind::Ptr, ArgKind::Val],
         ret: IrType::NIL,
         effects: Effects::STORE,
+        result: crate::ir::RetAbi::Exact,
     },
     CallInfo {
         name: "pure",
@@ -28,6 +29,7 @@ static CALLS: [CallInfo; 6] = [
         args: &[ArgKind::I64],
         ret: IrType::I64,
         effects: Effects::PURE,
+        result: crate::ir::RetAbi::Exact,
     },
     CallInfo {
         name: "alloc",
@@ -35,6 +37,7 @@ static CALLS: [CallInfo; 6] = [
         args: &[ArgKind::I64],
         ret: IrType::VAL,
         effects: Effects::ALLOC,
+        result: crate::ir::RetAbi::Exact,
     },
     CallInfo {
         name: "python",
@@ -42,6 +45,7 @@ static CALLS: [CallInfo; 6] = [
         args: &[ArgKind::Val],
         ret: IrType::VAL,
         effects: Effects::PYTHON,
+        result: crate::ir::RetAbi::Exact,
     },
     CallInfo {
         name: "dict_set",
@@ -52,6 +56,7 @@ static CALLS: [CallInfo; 6] = [
             .with(Effects::RAISE)
             .with(Effects::STORE)
             .with(Effects::STORE_DICT),
+        result: crate::ir::RetAbi::Exact,
     },
     CallInfo {
         name: "dict_iter_next",
@@ -59,6 +64,7 @@ static CALLS: [CallInfo; 6] = [
         args: &[ArgKind::Val, ArgKind::I64],
         ret: IrType::PTR,
         effects: Effects::STORE.with(Effects::STORE_ITER),
+        result: crate::ir::RetAbi::Exact,
     },
 ];
 

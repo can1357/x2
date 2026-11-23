@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use abi::Value;
 use objects::dict::{self, Dict};
-use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
+use objects::{Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
 
 use super::element::{self, ElemKind, float_value, to_index, to_integer_or_infinity};
 use super::{JsTypedArray, typed_array};
@@ -32,7 +32,7 @@ static FUNCTIONS: &[MethodDef] = &[
     function("compareExchange", compare_exchange),
     function("exchange", exchange),
     function("isLockFree", is_lock_free),
-    function("load", load),
+    function("load", load).with_sig(&LOAD),
     function("notify", notify),
     function("or", or),
     function("pause", pause),
@@ -197,14 +197,39 @@ fn compare_exchange(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn load(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let target = arg(args, 0);
+    load_from(rt, arg(args, 0), arg(args, 1))
+}
+
+/// `load(target, index)`.
+fn load_from(rt: &mut Rt, target: Value, index: Value) -> PyResult<Value> {
     let kind = validate(rt, &target, false, Access::Read, "load")?;
     let array = typed_array(&target).expect("validated typed array");
-    let index = access_index(rt, array, arg(args, 1))?;
+    let index = access_index(rt, array, index)?;
     let at = element_at(rt, array, index)?;
     // SAFETY: `element_at` checked the element lies inside the live span.
     let bits = unsafe { element::load(at, kind.width()) };
     element::decode(rt, kind, bits)
+}
+
+/// The typed entry of `load` (ADR 0184) for a number index: reads the typed array's memory,
+/// raises for another target or index, allocates a BigInt element or an error.
+static LOAD: NativeSig = NativeSig {
+    entry: load_typed as *const (),
+    thread: true,
+    args: &[SigArg::Value, SigArg::F64],
+    ret: SigRet::Value,
+    effects: SigEffects::READS.union(SigEffects::THROWS).union(SigEffects::ALLOCATES),
+};
+
+/// [`LOAD`]: the index a number, which `ToIndex` reads as the same `Number` value an int or a
+/// float holding it is.
+///
+/// # Safety
+/// `th` is the running thread, with the caller's instruction published.
+unsafe extern "C" fn load_typed(th: *mut abi::Thread, target: Value, index: f64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    objects::to_abi(load_from(rt, target, Value::from_f64(index)))
 }
 
 /// `store(ta, index, value)`: the converted value (not the stored, wrapped bits).

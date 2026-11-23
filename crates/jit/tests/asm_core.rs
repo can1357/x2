@@ -165,6 +165,15 @@ impl Backend for Mock {
         Ok(())
     }
 
+    fn f32_arg(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg) {
+        // The mock models registers as raw words: the rounding is a move.
+        Self::mov(cx, dst, src);
+    }
+
+    fn c_result(_cx: &mut Asm<'_, Self>, _abi: jit::ir::RetAbi) -> Result<(), AsmError> {
+        Err(AsmError::BadIr("the mock's calls return their IR type"))
+    }
+
     fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError> {
         cx.be.code.push(M::Jump(target));
         Ok(())
@@ -260,6 +269,7 @@ static CALLS: [CallInfo; 2] = [
         args: &[ArgKind::I64, ArgKind::I64],
         ret: IrType::INT,
         effects: Effects::PURE,
+        result: jit::ir::RetAbi::Exact,
     },
     CallInfo {
         name: "scale",
@@ -267,6 +277,7 @@ static CALLS: [CallInfo; 2] = [
         args: &[ArgKind::F64, ArgKind::F64],
         ret: IrType::FLT,
         effects: Effects::PURE,
+        result: jit::ir::RetAbi::Exact,
     },
 ];
 

@@ -70,6 +70,7 @@ fn calls() -> Vec<CallInfo> {
             args: &[ArgKind::I64, ArgKind::I64],
             ret: IrType::INT,
             effects: Effects::PURE,
+            result: jit::ir::RetAbi::Exact,
         },
         CallInfo {
             name: "scale",
@@ -77,6 +78,7 @@ fn calls() -> Vec<CallInfo> {
             args: &[ArgKind::F64, ArgKind::F64],
             ret: IrType::FLT,
             effects: Effects::PURE,
+            result: jit::ir::RetAbi::Exact,
         },
     ]
 }

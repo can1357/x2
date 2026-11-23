@@ -31,6 +31,8 @@ pub(super) const INT_HI: u64 = match Value::int(0) {
     Some(zero) => zero.to_bits() >> 47,
     None => 0,
 };
+/// `bits >> 47` of every bool.
+pub(super) const BOOL_HI: u64 = FALSE >> 47;
 /// `bits >> 47` of the tagged space's base (tag 0).
 pub(super) const TAG_BASE: u64 = Value::NAN_BASE >> 47;
 /// `bits >> 47` at or above which a value is a heap pointer, and that of a heap object
@@ -55,6 +57,9 @@ pub(super) const NO_DICT_FIELD: u32 = u32::MAX;
 
 /// Field offsets the code reads.
 pub(super) const TH_PC: i64 = offset_of!(Thread, pc) as i64;
+pub(super) const TH_EXC: i64 = offset_of!(Thread, exc) as i64;
+/// The definition word of a native function (ADR 0184 typed calls compare it).
+pub(super) const NATIVE_DEF: i64 = objects::descr::NativeFunction::DEF_OFFSET as i64;
 pub(super) const TH_BASE: i64 = offset_of!(Thread, base) as i64;
 pub(super) const TH_POLL: i64 = offset_of!(Thread, poll) as i64;
 pub(super) const TH_DEPTH: i64 = offset_of!(Thread, depth) as i64;
@@ -707,4 +712,29 @@ mod tests {
             vm.rt.shared().consts.latin1_chars.as_ptr().addr()
         );
     }
+}
+
+/// The definition and sig of a cached native callee whose typed entry (ADR 0184) a call site
+/// calls with its `count` positional window values: a builtin function, or a method
+/// descriptor when `receiver_guarded` (the site guards the receiver's exact type version,
+/// which passed the descriptor's receiver check at warm-up). `None` keeps the generic call.
+pub(super) fn typed_target(
+    callee: Value,
+    count: usize,
+    receiver_guarded: bool,
+) -> Option<(&'static objects::MethodDef, &'static objects::NativeSig)> {
+    use objects::descr::NativeEntry;
+    if crate::helpers::typed::disabled() {
+        return None;
+    }
+    let def = match objects::descr::native_entry(callee)? {
+        NativeEntry::Bound { def, .. } => def,
+        NativeEntry::Unbound { def, .. } if receiver_guarded => def,
+        NativeEntry::Unbound { .. } => return None,
+    };
+    let sig = def.sig?;
+    let valid = sig.args.len() == count
+        && crate::helpers::typed::effects(sig).is_some()
+        && crate::helpers::typed::fits(sig);
+    valid.then_some((def, sig))
 }

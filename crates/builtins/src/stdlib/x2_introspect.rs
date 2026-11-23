@@ -10,6 +10,7 @@
 //! that time compilation and execution separately.
 
 pub(crate) mod dis_view;
+mod sigs;
 
 use std::fmt::{self, Write};
 
@@ -845,7 +846,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         "x2-native introspection: register bytecode, code tables, live sets and counters.",
     )?;
     crate::module::add(vm, module, "__doc__", doc)?;
-    for definition in METHODS {
+    for definition in METHODS.iter().chain(sigs::METHODS) {
         crate::module::native(&mut vm.rt, module, definition)?;
     }
     Ok(module)

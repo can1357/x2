@@ -653,6 +653,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   `Options::knobs`. `X2_JIT_NOSUNKSIDE` starts no side trace from an exit with sunk objects.
   `X2_JIT_NONEST` hands no short loop's first trip to the loop around it. `X2_JIT_NOPAIR`
   packs no square roots or divisions in pairs (jit-ir.md §5.12).
+  `X2_JIT_NOTYPED` makes no typed native calls in either tier (jit-ir.md §6.3; natives with
+  a sig take their other paths; read by `helpers::typed::disabled`).
   `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NODIRECT` makes fast entries call the
   trampoline instead of the direct entry; `X2_JIT_SHORT_NANOS=N` sets the
   short-run limit; `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
@@ -1438,6 +1440,7 @@ frame's plus the inline depth.
 | `CALL` of an exact function | B, the C values | identity guard; defaults as constants under `func.version`; `push_frame` |
 | `CALL_METHOD` with a receiver (`LOAD_METHOD_FUNC`/`_POLY`) | B, the receiver and the C values | as above |
 | `CALL_METHOD` with `NO_SELF` (`LOAD_METHOD_MODULE`, staticmethods) | B + 1, the C values | `NO_SELF` guard on R[B]; as above |
+| `CALL`/`CALL_METHOD` of a native whose definition has a `NativeSig` (ADR 0184), taken before every other native path | the positional window the boxed body gets (a descriptor's receiver or a JS prototype method's `this` first, no bound `self`), exactly the sig's count, each value of a kind the sig accepts | identity and definition-word guards, a descriptor's receiver type, per-argument kind and range guards and exact conversions, then one typed call whose op follows the sig's effects ([jit-ir.md §6.3](jit-ir.md#63-typed-native-calls-helperstyped-recordcallstypedrs-adr-0184)); `CALLBACKS` sigs only at inline depth 0, followed by `exc_pending` + `ERRCHK` |
 | `CALL_METHOD` of a native with a trace body | receiver if present, then the C values | `TRACE_NATIVE` with the site's constant keyword names or `None` |
 | `CALL` of a `method` of an exact function (hoisted or fresh) | B (`CALL`) or B + 1 (`NO_SELF`); `__self__` first, the values shifted up one | `hdr.type == method`; `FLOAD method.func` == the function; `FLOAD method.self` bound first; `push_frame` |
 | `CALL` of a class on its Python-`__init__` plan | B + 2, the instance then the values | class identity, `type.version`, metatype; guarded `NEWOBJ`; `push_init_frame` |

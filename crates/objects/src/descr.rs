@@ -74,6 +74,12 @@ unsafe impl HeapObject for NativeFunction {
 }
 
 impl NativeFunction {
+    /// Byte offset of the definition word (`Option<&'static MethodDef>`, a plain address)
+    /// from the object's start: compiled code that calls a definition's typed entry
+    /// (ADR 0184) compares it with the definition it was compiled for, since the word may be
+    /// replaced (a closed `bun:ffi` library's symbols).
+    pub const DEF_OFFSET: usize = core::mem::offset_of!(Self, def);
+
     /// The definition; every constructed native function has one.
     pub const fn def(&self) -> &'static MethodDef {
         self.def

@@ -20,6 +20,7 @@ static CALLS: [CallInfo; 1] = [CallInfo {
     args: &[ArgKind::Ptr, ArgKind::Val],
     ret: IrType::NIL,
     effects: Effects::STORE,
+    result: crate::ir::RetAbi::Exact,
 }];
 
 /// Memory as aligned words; tuples get their length at offset 16 and items from 24; the

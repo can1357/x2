@@ -34,6 +34,7 @@ macro_rules! js_helpers {
                 args: $args,
                 ret: $ret,
                 effects: $effects,
+                result: $crate::ir::RetAbi::Exact,
             }),+]
         }
     };
@@ -44,6 +45,7 @@ pub(crate) mod constructors;
 pub(crate) mod members;
 pub(crate) mod natives;
 pub(crate) mod shapes;
+pub mod typed;
 
 /// Offsets into the shared native call table. Families own their local ordering.
 #[allow(non_upper_case_globals, reason = "base names match their helper modules")]
@@ -54,7 +56,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = STR_PLAN_WRITE.0 as usize + 1;
+const CORE_COUNT: usize = EXC_PENDING.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -71,7 +73,7 @@ use objects::{format, range, set, to_abi, tuple, unit_to_abi};
 use vm::VmThread;
 use vm::generator::{self, AnyGen};
 
-use crate::ir::{ArgKind, CallId, CallInfo, Effects, IrError, IrOp, IrRef, IrType};
+use crate::ir::{ArgKind, CallId, CallInfo, Effects, IrError, IrOp, IrRef, IrType, RetAbi};
 use crate::record::{Abort, RecResult, Recorder};
 
 /// The `CALLG` stepping entry (`vm::jit_api::x2_jit_step`): `(th, pc, base)`; runs one
@@ -595,6 +597,10 @@ pub const LIST_FILL_SLICE: CallId = CallId(126);
 pub const LIST_REPEAT: CallId = CallId(127);
 /// Consume a compact string plan in a guarded builtin's direct sink.
 pub const STR_PLAN_WRITE: CallId = CallId(128);
+/// `Value::ERR` when the thread has an exception pending (`th.exc` is not `None`), else
+/// `None`: after a typed native call that may run callbacks ([`typed`]), the `ERRCHK` that
+/// raises out of the call an exception a callback left pending.
+pub const EXC_PENDING: CallId = CallId(129);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -722,6 +728,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
         args,
         ret,
         effects,
+        result: RetAbi::Exact,
     };
     [
         entry(
@@ -1627,25 +1634,42 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             &[TH, VL, VL, VL, VL, VL],
             IrType::VAL,
             ALLOC_RAISE_STORE,
+        ),        entry(
+            "exc_pending",
+            typed::exc_pending as *const () as usize,
+            &[TH],
+            IrType::VAL,
+            Effects::LOAD.with(Effects::RAISE),
         ),
     ]
 }
 
-/// The call table is built once per process, without holes or a per-call family dispatch.
-static TABLE: LazyLock<[CallInfo; HELPER_COUNT]> = LazyLock::new(|| {
-    let mut rows = core_helpers()
+/// The call table is built once per process, without holes or a per-call family dispatch:
+/// the static helpers, then the typed native entries registered while recording
+/// ([`typed::CallTable`]).
+static TABLE: LazyLock<typed::CallTable> = LazyLock::new(|| {
+    let rows = core_helpers()
         .into_iter()
         .chain(constructors::rows())
         .chain(members::rows())
         .chain(natives::rows())
         .chain(shapes::rows());
-    std::array::from_fn(|_| rows.next().expect("native helper table length"))
+    let table = typed::CallTable::new(rows);
+    assert_eq!(table.len(), HELPER_COUNT, "native helper table length");
+    table
 });
 
 /// The whole call table, indexed by [`CallId`] (what `ir::verify::verify` and the backend
-/// take).
+/// take): every static helper and every typed native entry registered so far. A slice taken
+/// earlier stays valid and only lacks the entries registered after it.
 pub fn table() -> &'static [CallInfo] {
-    TABLE.as_slice()
+    TABLE.rows()
+}
+
+/// Whether `id` is a typed native entry's row ([`typed::native`]) rather than a static
+/// helper's.
+pub fn is_native(id: CallId) -> bool {
+    usize::from(id.0) >= HELPER_COUNT
 }
 
 /// The table entry of `id`.
@@ -4369,6 +4393,7 @@ mod tests {
             (LIST_FILL_SLICE, "list_fill_slice"),
             (LIST_REPEAT, "list_repeat"),
             (STR_PLAN_WRITE, "str_plan_write"),
+            (EXC_PENDING, "exc_pending"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

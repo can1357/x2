@@ -1244,8 +1244,10 @@ pub struct CallInfo {
     pub args: &'static [ArgKind],
     pub ret: IrType,            // nil, val, int (shifted), flt, i64, ptr, bool
     pub effects: Effects,
+    pub result: RetAbi,         // how the C result becomes `ret` (§6.3); Exact for helpers
 }
-pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32 }
+pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32, F32 }
+pub enum RetAbi { Exact, Bool, Narrow { bits, signed }, Wide { signed }, F32, F64 }
 pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10,
                          // STORE_DICT 0x20, LOAD_SET 0x40, STORE_ITER 0x80, STORE_LIST 0x100
 ```
@@ -1275,16 +1277,18 @@ pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE
   it (`Effects::keeps_versions`, `Recorder::recheck_dependencies`).
 
 - Calls follow the platform C ABI (AAPCS64; SysV x86-64): integer-class arguments in
-  x0–x7 / rdi rsi rdx rcx r8 r9 in order, `F64` in d0–d7 / xmm0–7, results in x0/rax (d0/xmm0 for
-  `flt`). `Thread` is the pinned TH. All slow paths are already this shape (D3).
+  x0–x7 / rdi rsi rdx rcx r8 r9 in order, `F64` and `F32` in d0–d7 / xmm0–7 (an `F32`
+  argument is a `flt` ref the backend rounds to single precision there), results in x0/rax
+  (d0/xmm0 for `flt`). `Thread` is the pinned TH. All slow paths are already this shape (D3).
 - Op by effects: none → `CALLN`; only `LOAD` → `CALLL`; `ALLOC` (no `STORE`/`PYTHON`) →
   `CALLA`; `STORE` or `PYTHON` → `CALLS`. `RAISE` → the next instruction is `ERRCHK` on the
   result (ret `val`). `ALLOC`/`RAISE` calls publish `th.pc` (the instruction's pc in the loop
   frame, or the enclosing call's pc inside inlined frames) and `th.base` (loop BASE) first.
   `PYTHON` helpers are not called from Phase 13 traces except the stepping helper through
   `CALLG`. Caller-saved registers are clobbered by every call.
-- IR call ids (`CallId(u16)`, op2 of `CALL*`) index the engine's call table; the reference
-  interpreter executes calls through its `Helpers` trait.
+- IR call ids (`CallId(u16)`, op2 of `CALL*`) index the engine's call table: the static
+  helpers, then the typed native entries (§6.3); the reference interpreter executes calls
+  through its `Env::call`, which returns the IR result (`ret` after `result`).
 
 ### 6.1 The call table (`jit::helpers`)
 
@@ -1386,6 +1390,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 110 `TASK_STEP_ENTER` | `task_step_enter` | `(th, callee, positional, keywords)` | val | ALLOC RAISE STORE LOAD | the step's entry (probe, then `enter`): the context current before it, `MISSING` with nothing done when the probe declines; guarded `NE MISSING` after every guard of the step (`calls::task_step`) |
 | 111 `TASK_STEP_FINISH` | `task_step_finish` | `(th, previous, value, kind: i64)` | val | all | the step's end at its coroutine body's `YIELD` (kind 0) or `RETURN` (1) (`TaskStepHooks::finish`: the task's bookkeeping, may call `loop.call_soon`, then `leave_task` and the context's exit): `None`, or an error raised at the `CALL_EX` |
 | 112 `HALF_POW` | `half_pow` | `(x: f64, y: f64)`: `float::positive_power` | flt | pure | `x ** y` with a constant half-integer exponent (`halfpow::twice`) on a base guarded inside `halfpow::base_range`: the correctly rounded power (ADR 0160), finite there. With `|2y| <= 7` on a host with a fused multiply it is not a call: `record::arith::inline_half_power` emits `halfpow::candidates` (the fast path's own operations through `halfpow::Ops`: `FPMATH sqrt`, `ADD`, `SUB`, `MUL`, `DIV`, `MULERR`) and guards `EQ more less`, the rounding test `half_power` makes before its exact fallback; it does so only when the test passes for the base the recording met, so the guard's exit (the interpreter computes the exact power) is taken for about one base in 2^39 |
+| 129 `EXC_PENDING` | `exc_pending` | `(th)` | val | LOAD RAISE | `ERR` when `th.exc` is not `None`, else `None`; follows a typed call with `CALLBACKS` (§6.3) so the `ERRCHK` after it raises an exception a callback left pending out of the call |
 | 124 `SEQ_INDEX` | `seq_index` | `(container, item, start, stop)` | val | LOAD | First matching index for an exact list/tuple or its bound `index` method; `MISSING` on absence or if comparing items or converting bounds needs Python. No user code runs before a miss. |
 
 **Allocation helpers and the collector.** Rows 11, 25 and 26 are the backend's lowering of an
@@ -1560,6 +1565,105 @@ then the stores.
   stepped instruction) has redefined memory in between. `ir::verify::verify_gc_slots` checks
   this in debug builds with `X2_JIT_VERIFY_SLOTS=1` (`compile.rs`). `CALLG` itself is no
   collection point for the check: the interpreter step keeps what it reads.
+
+### 6.3 Typed native calls (`helpers::typed`, `record/calls/typed.rs`, ADR 0184)
+
+A native whose `MethodDef` carries a `NativeSig` (`objects::native_sig`) gets a row of the
+call table the first time a recording calls it (`helpers::typed::native`): name the
+definition's name, `addr` the entry, `args` from the sig, `ret`/`result` from its result
+kind, `effects` from its effect set. The rows follow the static helpers (`helpers::is_native`)
+in one process-wide, append-only table of `0x8000` rows (call ids are IR literals):
+`helpers::table()` returns every row written so far, a slice taken earlier stays valid, and
+no row is ever changed or removed, so ids stay valid across trace flushes for the process
+(every engine shares the table, as it shares the static rows). A sig whose arguments need
+more registers than the C ABI has (arm64 8 + 8, x86-64 6 + 8; the thread counts) or that
+declares `THROWS` without a `Value` result gets no row; its calls keep the generic paths.
+`--jit-dump=ir` names these calls (`call:131:atan2`); the asm listing names every call.
+
+**Arguments** (`ArgKind`). `Value` → `Val`; `F64` → `F64`; `F32` → `F32` (a `flt` ref, rounded
+by the backend into the single-precision argument register: `fcvt sN, dM` / `cvtsd2ss`);
+`Bool`, every integer kind and `Ptr` → `I64`, a 64-bit integer the recorder proved in the
+kind's range, so already sign- or zero-extended as the callee expects.
+
+**Results** (`RetAbi`, the backend's conversion right after the call, in the result
+register, with only call-clobbered scratch registers):
+
+| sig result | `ret` | conversion |
+|---|---|---|
+| `Void` | `nil` | none; the recorder writes `undefined` (JS code) or `None` (Python code) to the destination |
+| `Value` | `val` | none |
+| `Bool` | `bool` | the low byte zero-extended |
+| `I8` `I16` `I32` `U8` `U16` `U32` | `int` | sign- or zero-extended from the width, shifted left 17 (`sbfiz`/`ubfiz`; `movsx`/`movzx`, `shl`) |
+| `I64`, `U64`, `Ptr` | `val` | the boxed immediate when the value is in the immediate range (signed 47 bits; unsigned below 2^46), else the nearest float (`scvtf`/`ucvtf`; on x86-64 an unsigned value with its top bit set converts halved with its low bit kept, then doubled) |
+| `F32` | `flt` | widened exactly, then as `F64` |
+| `F64` | `flt` | a NaN replaced by `Value::from_f64`'s (its sign over `0x7ff8_0000_0000_0000`): C code may return any NaN payload, and an IR `flt` must be canonical (§2) |
+
+**Effects.** `PURE` → none (`CALLN`); `READS` → `LOAD` (`CALLL`); `WRITES` → `STORE LOAD`
+(`CALLS`); `ALLOCATES` → `ALLOC` (`CALLA`, or `CALLS` with a store); `THROWS` → `RAISE`
+(the result is `val`, `ERRCHK` follows); `CALLBACKS` → `ALLOC PYTHON STORE LOAD` (`CALLS`),
+and the recorder follows the call with `exc_pending` + `ERRCHK`. The obligations each class
+puts on the sig's owner and what the optimiser does with it:
+
+- **Pure** (`CALLN`): the result depends only on the arguments, and the entry reads no
+  memory compiled code or other code may change (an immutable object's contents behind a
+  `Value` argument are fine). CSE shares two calls with the same arguments, the loop
+  optimiser hoists an invariant one into the pre-roll, DCE removes an unused one, and a
+  deferred store (§5.10) stays pending across it. No snapshot, no `pc` publication; the
+  collector cannot run.
+- **Read-only** (`CALLL`): reads memory a store may change, nothing else; never raises,
+  allocates or reads volatile state (a clock is `WRITES`: two reads must not be shared). It is
+  a load for `opt::mem`: shared until a call that may store or a `CALLS`/`CALLG`; deferred
+  stores are written before it (`opt::defer::observes`); no `pc` publication.
+- **Allocating** (`CALLA`, publishes `th.pc`/`th.base` from the snapshot taken before it): a
+  collection point (§6.2): the backend clears dead roots before it and keeps every live
+  reference in a callee-saved register or a spill slot; never shared or hoisted; deferred
+  stores are written before it; a load forwarded across it stays valid (it writes nothing the
+  trace reads).
+- **Writing or running callbacks** (`CALLS`): every mutable load is reloaded after it,
+  deferred stores are written before it, sunk allocations it reaches through arguments are
+  materialised (an argument escapes), and the recorder re-checks its version dependencies at
+  the loop header (`deps_stale`). A callback may run JavaScript, so the typed path is taken
+  only at inline depth 0 (frames above exist only in the snapshot), and with `pc`/`base`
+  published; an exception it leaves pending (`th.exc`) raises out of the call through
+  `exc_pending`'s `ERRCHK` exit, the entry's result discarded.
+- **Throwing** (`RAISE`, publishes): `ERR` with the exception pending exits through the
+  `ERRCHK`'s own snapshot at the call (§5.4), which the interpreter unwinds from.
+
+Guards before the call use the instruction's snapshot, whose exit re-executes the call in the
+interpreter (nothing has happened yet); after it the result is in the destination slot like
+any instruction's.
+
+**Recorder** (`record/calls/typed.rs`). At `CALL` and `CALL_METHOD` (before the `JsLeaf`,
+`TRACE_NATIVE` and `TRACE_FOREIGN` paths; Python and JS code alike) of a native function or
+method descriptor whose definition has a sig:
+- the call passes exactly `sig.args.len()` positional values (no keywords), the window the
+  interpreter gives the boxed body's `args`: a method descriptor's receiver and a JS
+  prototype method's `this` first, a builtin function's bound `self` never;
+- each value is one the typed entry may receive without coercion, as far as the trace
+  converts it exactly: `Value` anything; `Bool` a bool; `F64`/`F32` an int or a float; an
+  integer kind or `Ptr` an int, or a float whose value is an integer below 2^46 in magnitude,
+  inside the kind's range (`U64`/`Ptr` below 2^63). Otherwise the call takes the generic path.
+
+It emits: the callee's identity guard; `XLOAD ptr` of the callee's definition word
+(`NativeFunction::DEF_OFFSET`, a `KPTR` into the rooted callee) guarded `EQ` the recorded
+definition (a closed `bun:ffi` library swaps the word inside a call, after which the load is
+re-read); a method descriptor's receiver type (`hdr.type` for an `obj`; other kinds are exact
+by their tag); per argument its kind guard (the typed `SLOAD`), `CONV int→flt` for a float
+kind, `UNBOX bool` for `Bool`, and for an integer kind `CONV flt→int` (guarded: integral and
+immediate) of a float, `CONV int→i64` and `GE`/`LE` guards on the kind's bounds; then the call
+(`helpers::call`).
+
+**Baseline tier** (`baseline/{arm64,x64}.rs` `typed_native`). A `CALL_NATIVE` site with a
+`NATIVE_FUNCTION` plan and a `CALL_METHOD_NATIVE` site whose cached callee (compiled from the
+site's state) has a sig and the site's argument count, after the site's own guards: the
+callee's definition word compared with the compiled definition, each window value's tag
+checked and converted as the recorder does (an integral float by `fcvtzs`/`cvttsd2si` and
+back, unordered or saturated values refused), `pc`/`base` published unless the sig is pure or
+read-only, the entry called, `ERR` (`THROWS`) and a pending `th.exc` (`CALLBACKS`) left by the
+raise exit, the result boxed as above into the destination, and, unless pure or read-only,
+the tier's allowed byte checked as after every native call. A failed check takes the site's
+generic native call. A `CALL_NATIVE` of a method descriptor stays generic (its receiver is not
+guarded there).
 
 ## 7. Backend interface
 

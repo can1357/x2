@@ -35,6 +35,9 @@ use super::{
     record_offsets, return_pcs, service, step,
 };
 use isa::x64::{Alu, Cond, Emitter, Ext, Gpr, Mem, Scale, Shift, SseOp, Width, Xmm, forms};
+use objects::{SigArg, SigEffects, SigRet};
+
+use crate::helpers::typed::int_range;
 
 /// This host has a baseline backend.
 pub const SUPPORTED: bool = true;
@@ -3952,6 +3955,231 @@ impl Compiler<'_, '_> {
         self.asm.jcc(Cond::Ne, slow);
     }
 
+    /// The typed entry (ADR 0184) of the cached native `callee` (live in `r10`), called with
+    /// the `count` values from slot `first` when its definition word is still the one
+    /// compiled for and each value's tag fits the sig's kind (converted exactly, as the trace
+    /// recorder does); the boxed result to `R[dest]`, then `done`. Any other case continues at
+    /// the code emitted after this, the generic call, with the callee (`R[window - 2]`) back
+    /// in `r10`. `false` (nothing emitted) when the callee has no typed entry for this call.
+    #[allow(clippy::too_many_arguments, reason = "the call window's parts")]
+    fn typed_native(
+        &mut self,
+        pc: usize,
+        len: usize,
+        callee: Value,
+        receiver_guarded: bool,
+        window: usize,
+        first: usize,
+        count: usize,
+        dest: usize,
+        done: Label,
+    ) -> bool {
+        const ARG_GPRS: [Gpr; 6] = [RDI, RSI, RDX, RCX, R8, R9];
+        const ARG_XMMS: [Xmm; 8] = [
+            Xmm::XMM0,
+            Xmm::XMM1,
+            Xmm::XMM2,
+            Xmm::XMM3,
+            Xmm::XMM4,
+            Xmm::XMM5,
+            Xmm::XMM6,
+            Xmm::XMM7,
+        ];
+        let (number, back) = (Xmm::XMM14, Xmm::XMM15);
+        let Some((def, sig)) = typed_target(callee, count, receiver_guarded) else {
+            return false;
+        };
+        if (first + count) * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let generic = self.asm.label();
+        // The definition word: a library close may replace it.
+        self.asm.payload(RAX, R10);
+        self.asm.ld(RAX, RAX, NATIVE_DEF);
+        self.asm.cmpi(RAX, core::ptr::from_ref(def).addr() as u64);
+        self.asm.jcc(Cond::Ne, generic);
+        let (mut gprs, mut fprs) = (usize::from(sig.thread), 0);
+        for (index, &kind) in sig.args.iter().enumerate() {
+            self.asm.ld(RAX, BASE, (first + index) as i64 * 8);
+            match kind {
+                SigArg::Value => {
+                    self.asm.mov(ARG_GPRS[gprs], RAX);
+                    gprs += 1;
+                }
+                SigArg::Bool => {
+                    self.asm.tag(R11, RAX);
+                    self.asm.e(|e| e.alu_ri(Alu::Cmp, X, R11, BOOL_HI as i32));
+                    self.asm.jcc(Cond::Ne, generic);
+                    self.asm.mov(ARG_GPRS[gprs], RAX);
+                    self.asm.alui(Alu::And, ARG_GPRS[gprs], 1);
+                    gprs += 1;
+                }
+                SigArg::F64 | SigArg::F32 => {
+                    let double = ARG_XMMS[fprs];
+                    fprs += 1;
+                    self.load_double(RAX, double, generic);
+                    if kind == SigArg::F32 {
+                        self.asm.e(|e| e.cvtsd2ss_rr(double, double));
+                    }
+                }
+                _ => {
+                    let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
+                    let (int, have) = (self.asm.label(), self.asm.label());
+                    self.asm.tag(R11, RAX);
+                    self.asm.e(|e| e.alu_ri(Alu::Cmp, X, R11, INT_HI as i32));
+                    self.asm.jcc(Cond::E, int);
+                    self.asm.jcc(Cond::A, generic);
+                    // A float whose value is an integer: converted and back without change
+                    // (a NaN compares unordered; out of range converts to `i64::MIN`, which
+                    // converts back to -2^63 only from -2^63 itself).
+                    self.asm.e(|e| e.movq_xr(number, RAX));
+                    self.asm.e(|e| e.cvttsd2si_rr(X, RAX, number));
+                    self.asm.e(|e| e.cvtsi2sd_rr(X, back, RAX));
+                    self.asm.e(|e| e.ucomisd_rr(number, back));
+                    self.asm.jcc(Cond::P, generic);
+                    self.asm.jcc(Cond::Ne, generic);
+                    self.asm.jmp(have);
+                    self.asm.bind(int);
+                    self.asm.sext(RAX, RAX);
+                    self.asm.bind(have);
+                    if low != i64::MIN {
+                        self.asm.cmpi(RAX, low as u64);
+                        self.asm.jcc(Cond::L, generic);
+                    }
+                    if high != i64::MAX {
+                        self.asm.cmpi(RAX, high as u64);
+                        self.asm.jcc(Cond::G, generic);
+                    }
+                    self.asm.mov(ARG_GPRS[gprs], RAX);
+                    gprs += 1;
+                }
+            }
+        }
+        if sig.thread {
+            self.asm.mov(RDI, TH);
+        }
+        let quiet = crate::helpers::typed::quiet(sig);
+        if !quiet {
+            self.publish(pc);
+        }
+        self.asm.imm(R11, sig.entry.addr() as u64);
+        self.asm.e(|e| e.call_r(R11));
+        let (raise, off) = (self.asm.label(), self.asm.label());
+        if sig.throws() {
+            self.asm.cmpi(RAX, Value::ERR.to_bits());
+            self.asm.jcc(Cond::E, raise);
+        }
+        if sig.effects.contains(SigEffects::CALLBACKS) {
+            // A callback's exception stays pending while the entry returns.
+            self.asm.ld(RCX, TH, TH_EXC);
+            self.asm.cmpi(RCX, NONE);
+            self.asm.jcc(Cond::Ne, raise);
+        }
+        self.box_c_result(sig.ret);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        if !quiet {
+            self.asm.unless_allowed(off);
+        }
+        self.asm.jmp(done);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(raise);
+        self.asm.imm(RAX, vm::jit_api::EXIT_RAISE);
+        self.asm.jmp(self.to_word);
+        self.asm.bind(off);
+        self.asm.lea(RAX, KBASE, self.delta(pc + len));
+        self.asm.jmp(self.to_continue);
+        self.asm.section = section;
+        self.asm.bind(generic);
+        self.asm.ld(R10, BASE, (window as i64 - 2) * 8);
+        true
+    }
+
+    /// The `Value` of a typed entry's C result `ret` (in `rax`/`xmm0`) into `rax`, boxed as
+    /// jit-ir.md §6.3 says (`Void` is `undefined` in JS code, `None` elsewhere). Clobbers
+    /// `rcx`, `rdx`, `rsi`, `r11` and `xmm15`, which the call clobbered.
+    fn box_c_result(&mut self, ret: SigRet) {
+        match ret {
+            SigRet::Value => {}
+            SigRet::Void => {
+                let js = self.input.code.has_flags(compiler::CodeFlags::JS);
+                self.asm.imm(RAX, if js { UNDEFINED } else { NONE });
+            }
+            SigRet::Bool => {
+                self.asm.e(|e| e.alu_ri(Alu::And, W, RAX, 1));
+                self.asm
+                    .pooled(FALSE, |e, mem| e.alu_rm(Alu::Or, X, RAX, mem));
+            }
+            SigRet::I8 | SigRet::I16 | SigRet::I32 | SigRet::U8 | SigRet::U16 | SigRet::U32 => {
+                self.asm.e(|e| match ret {
+                    SigRet::I8 => e.movsx_rr(X, RAX, Ext::Byte, RAX),
+                    SigRet::I16 => e.movsx_rr(X, RAX, Ext::Word, RAX),
+                    SigRet::I32 => e.movsxd_rr(RAX, RAX),
+                    SigRet::U8 => e.movzx_rr(W, RAX, Ext::Byte, RAX),
+                    SigRet::U16 => e.movzx_rr(W, RAX, Ext::Word, RAX),
+                    _ => e.mov_rr(W, RAX, RAX),
+                });
+                self.asm.payload(RAX, RAX);
+                self.asm.int_tag(RAX);
+            }
+            SigRet::I64 | SigRet::U64 | SigRet::Ptr => {
+                // The nearest float's bits in r11, replaced by the immediate's (rcx) when the
+                // value is in the immediate range (ZF).
+                if ret == SigRet::I64 {
+                    self.asm.e(|e| e.cvtsi2sd_rr(X, XMM0, RAX));
+                } else {
+                    // `cvtsi2sd` is signed: a value with the top bit set converts as the
+                    // halved value (its low bit kept, for rounding) doubled.
+                    self.asm.mov(RDX, RAX);
+                    self.asm.shift(Shift::Shr, RDX, 1);
+                    self.asm.mov(RCX, RAX);
+                    self.asm.alui(Alu::And, RCX, 1);
+                    self.asm.alu(Alu::Or, RDX, RCX);
+                    self.asm.mov(RCX, RAX);
+                    self.asm.test(RAX);
+                    self.asm.e(|e| e.cmov_rr(Cond::S, X, RCX, RDX));
+                    self.asm.e(|e| e.cvtsi2sd_rr(X, XMM0, RCX));
+                    self.asm.e(|e| e.movq_rx(RDX, XMM0));
+                    self.asm.e(|e| e.alu_rr(Alu::Xor, W, RSI, RSI));
+                    self.asm.test(RAX);
+                    self.asm.e(|e| e.cmov_rr(Cond::S, X, RSI, RDX));
+                    self.asm.e(|e| e.movq_xr(Xmm::XMM15, RSI));
+                    self.asm.e(|e| e.sse_rr(SseOp::Add, XMM0, Xmm::XMM15));
+                }
+                self.asm.e(|e| e.movq_rx(R11, XMM0));
+                // The immediate: `payload << 17`, its tag or-ed in low and rotated to the top.
+                self.asm.mov(RCX, RAX);
+                self.asm.shift(Shift::Shl, RCX, 17);
+                self.asm.alui(Alu::Or, RCX, 0x1fff1);
+                self.asm.shift(Shift::Ror, RCX, 17);
+                self.asm.mov(RDX, RAX);
+                if ret == SigRet::I64 {
+                    self.asm.shift(Shift::Shl, RDX, 17);
+                    self.asm.shift(Shift::Sar, RDX, 17);
+                    self.asm.alu(Alu::Cmp, RDX, RAX);
+                } else {
+                    self.asm.shift(Shift::Shr, RDX, 46);
+                    self.asm.test(RDX);
+                }
+                self.asm.e(|e| e.cmov_rr(Cond::E, X, R11, RCX));
+                self.asm.mov(RAX, R11);
+            }
+            SigRet::F32 | SigRet::F64 => {
+                if ret == SigRet::F32 {
+                    self.asm.e(|e| e.cvtss2sd_rr(XMM0, XMM0));
+                }
+                // A NaN becomes `Value::from_f64`'s: its sign over the quiet NaN.
+                self.asm.e(|e| e.movq_rx(RAX, XMM0));
+                self.asm.mov(RCX, RAX);
+                self.asm.shift(Shift::Shr, RCX, 63);
+                self.asm.shift(Shift::Shl, RCX, 63);
+                self.asm.imm(RDX, 0x7ff8_0000_0000_0000);
+                self.asm.alu(Alu::Or, RCX, RDX);
+                self.asm.e(|e| e.ucomisd_rr(XMM0, XMM0));
+                self.asm.e(|e| e.cmov_rr(Cond::P, X, RAX, RCX));
+            }
+        }
+    }
+
     /// `CALL_METHOD_NATIVE`: under the site's live guards the cached native body is called
     /// directly as the interpreter's fast path does, with the instruction published;
     /// `list.append` on an exact list appends ([`Self::append`]).
@@ -3968,7 +4196,7 @@ impl Compiler<'_, '_> {
         let Some(site) = self.input.code.call_sites().get(index) else {
             return false;
         };
-        let aux = site.aux;
+        let (aux, cached) = (site.aux, site.cached);
         let append = aux & vm::jit_api::AUX_LIST_APPEND != 0;
         if append && count != 1 {
             return false;
@@ -3998,6 +4226,13 @@ impl Compiler<'_, '_> {
             self.asm.cmpm_w(RDI, R9, SITE_VERSION);
             self.asm.jcc(Cond::Ne, slow);
         }
+        let done = self.asm.label();
+        let (first, nargs) = if no_self {
+            (window + 1, count)
+        } else {
+            (window, count + 1)
+        };
+        self.typed_native(pc, len, cached, !no_self, window, first, nargs, dest, done);
         self.publish(pc);
         self.asm.mov(RDI, TH);
         self.asm.mov(RSI, R10);
@@ -4014,6 +4249,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(R11, (native as usize) as u64);
         self.asm.e(|e| e.call_r(R11));
         self.finish_call(pc, len, Some(dest), true);
+        self.asm.bind(done);
         true
     }
 
@@ -4034,7 +4270,7 @@ impl Compiler<'_, '_> {
         let Some(site) = self.input.code.call_sites().get(index) else {
             return false;
         };
-        let aux = site.aux;
+        let (aux, cached) = (site.aux, site.cached);
         if aux == vm::jit_api::CLASS_PY_INIT {
             return self.call_class(pc, len, ins, site);
         }
@@ -4087,6 +4323,9 @@ impl Compiler<'_, '_> {
             self.asm.jmp(done);
         }
         self.asm.bind(call);
+        if aux == vm::jit_api::NATIVE_FUNCTION {
+            self.typed_native(pc, len, cached, false, window, window, count, dest, done);
+        }
         let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize, u32) -> u64 =
             vm::jit_api::native_cached;
         let args = [

@@ -11,8 +11,8 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, container, mro,
-    int, repr, typeops,
+    BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet,
+    TypeFlags, attribute, call, container, mro, int, repr, typeops,
 };
 
 use super::collections::{self, Cursor, is_map, is_set};
@@ -531,6 +531,47 @@ fn inspect_properties(rt: &mut Rt, value: Value, prefix: &str, depth: usize) -> 
 // Math.
 // ---------------------------------------------------------------------------------------
 
+/// Pure typed entries (ADR 0184) of the `Math` functions on doubles: each computes what
+/// [`unary`] (or `atan2`'s body) computes for number arguments, which is every argument
+/// compiled code passes as `F64`.
+macro_rules! math_sigs {
+    (@double $x:ident) => {
+        SigArg::F64
+    };
+    ($($sig:ident = |$($x:ident),+| $body:expr;)+) => {$(
+        static $sig: NativeSig = {
+            extern "C" fn entry($($x: f64),+) -> f64 {
+                $body
+            }
+            NativeSig {
+                entry: entry as *const (),
+                thread: false,
+                args: &[$(math_sigs!(@double $x)),+],
+                ret: SigRet::F64,
+                effects: SigEffects::PURE,
+            }
+        };
+    )+};
+}
+
+math_sigs! {
+    CBRT = |x| x.cbrt();
+    TAN = |x| x.tan();
+    ASIN = |x| x.asin();
+    ACOS = |x| x.acos();
+    ATAN = |x| x.atan();
+    ATAN2 = |y, x| y.atan2(x);
+    SINH = |x| x.sinh();
+    COSH = |x| x.cosh();
+    TANH = |x| x.tanh();
+    EXP = |x| x.exp();
+    EXPM1 = |x| x.exp_m1();
+    LOG = |x| x.ln();
+    LOG2 = |x| x.log2();
+    LOG10 = |x| x.log10();
+    LOG1P = |x| x.ln_1p();
+}
+
 pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
     function("abs", math_abs),
     function("floor", math_floor),
@@ -539,26 +580,26 @@ pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
     function("trunc", math_trunc),
     function("sign", math_sign),
     function("sqrt", math_sqrt),
-    function("cbrt", math_cbrt),
+    function("cbrt", math_cbrt).with_sig(&CBRT),
     function("pow", math_pow),
     function("min", math_min),
     function("max", math_max),
     function("sin", math_sin),
     function("cos", math_cos),
-    function("tan", math_tan),
-    function("asin", math_asin),
-    function("acos", math_acos),
-    function("atan", math_atan),
-    function("atan2", math_atan2),
-    function("sinh", math_sinh),
-    function("cosh", math_cosh),
-    function("tanh", math_tanh),
-    function("exp", math_exp),
-    function("expm1", math_expm1),
-    function("log", math_log),
-    function("log2", math_log2),
-    function("log10", math_log10),
-    function("log1p", math_log1p),
+    function("tan", math_tan).with_sig(&TAN),
+    function("asin", math_asin).with_sig(&ASIN),
+    function("acos", math_acos).with_sig(&ACOS),
+    function("atan", math_atan).with_sig(&ATAN),
+    function("atan2", math_atan2).with_sig(&ATAN2),
+    function("sinh", math_sinh).with_sig(&SINH),
+    function("cosh", math_cosh).with_sig(&COSH),
+    function("tanh", math_tanh).with_sig(&TANH),
+    function("exp", math_exp).with_sig(&EXP),
+    function("expm1", math_expm1).with_sig(&EXPM1),
+    function("log", math_log).with_sig(&LOG),
+    function("log2", math_log2).with_sig(&LOG2),
+    function("log10", math_log10).with_sig(&LOG10),
+    function("log1p", math_log1p).with_sig(&LOG1P),
     function("clz32", math_clz32),
     function("imul", math_imul),
     function("fround", math_fround),

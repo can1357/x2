@@ -38,7 +38,7 @@ use crate::ir::ops::{
     XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::types::box_bits;
-use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
+use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RetAbi};
 use crate::record::FRAME_CONT;
 use crate::target::arm64 as target;
 
@@ -554,6 +554,14 @@ impl Backend for Arm64<'_> {
 
     fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError> {
         box_into(cx, gpr(dst), r)
+    }
+
+    fn f32_arg(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg) {
+        cx.be.emit_quietly(Ok(enc::fcvt_s_from_d(fpr(dst), fpr(src))));
+    }
+
+    fn c_result(cx: &mut Asm<'_, Self>, conv: RetAbi) -> Result<(), AsmError> {
+        c_result(cx, conv)
     }
 
     fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError> {
@@ -2782,6 +2790,80 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         TMP,
         Addr::Scaled(gpr(call.owner), offset),
     ))
+}
+
+/// [`Backend::c_result`]: the C result in `x0`/`d0` read at its width and converted to the
+/// call's IR result in place (jit-ir.md §6.3), with `x16`/`x17` (and `d0` for a 64-bit
+/// integer) as scratch. Emitted backwards: the last instruction first.
+fn c_result(cx: &mut Cx<'_, '_>, conv: RetAbi) -> Result<(), AsmError> {
+    let (ret, fret) = (gpr(target::RET_GPR), fpr(target::RET_FPR));
+    match conv {
+        RetAbi::Exact => Ok(()),
+        RetAbi::Bool => cx
+            .be
+            .emit(enc::logical_imm(Logic::And, Width::W, ret, ret, 0xff)),
+        RetAbi::Narrow { bits, signed } => {
+            // `sbfiz`/`ubfiz x0, x0, #17, #bits`: extended and shifted to an `int` at once.
+            let op = if signed {
+                enc::BitfieldAlias::Sbfiz
+            } else {
+                enc::BitfieldAlias::Ubfiz
+            };
+            cx.be
+                .emit(enc::bitfield_alias(op, Width::X, ret, ret, 17, u32::from(bits)))
+        }
+        RetAbi::Wide { signed } => {
+            // The immediate's `Value` bits in x16, the nearest float's in x17, picked by
+            // whether the value is in the immediate range (`eq`).
+            cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, ret, TMP, TMP2, Cond::Eq))?;
+            cx.be
+                .emit(enc::logical_imm(Logic::Orr, Width::X, TMP, TMP, 1 << 47))?;
+            cx.be
+                .emit(enc::logical_imm(Logic::Orr, Width::X, TMP, TMP, 0xfff8 << 48))?;
+            cx.be.emit(enc::logical_imm(
+                Logic::And,
+                Width::X,
+                TMP,
+                ret,
+                abi::Value::PAYLOAD_MASK,
+            ))?;
+            cx.be.emit(enc::fmov_to_gpr(TMP2, fret))?;
+            if signed {
+                cx.be.emit(enc::cmp(Width::X, TMP2, ret, Shift::Lsl, 0))?;
+                cx.be.emit(enc::bitfield_alias(
+                    enc::BitfieldAlias::Sbfx,
+                    Width::X,
+                    TMP2,
+                    ret,
+                    0,
+                    47,
+                ))?;
+            } else {
+                cx.be.emit(enc::tst_imm(Width::X, ret, !((1 << 46) - 1)))?;
+            }
+            cx.be.emit(enc::int_to_fp(signed, Width::X, fret, ret, 0))
+        }
+        RetAbi::F32 | RetAbi::F64 => {
+            // A NaN becomes `Value::from_f64`'s: its sign over the quiet NaN without payload.
+            cx.be.emit(enc::fmov_from_gpr(fret, TMP))?;
+            cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP, TMP, TMP2, Cond::Vc))?;
+            cx.be.emit(Ok(enc::fcmp(false, fret, Some(fret))))?;
+            cx.be.emit(enc::logical_imm(
+                Logic::Orr,
+                Width::X,
+                TMP2,
+                TMP2,
+                0x7ff8_0000_0000_0000,
+            ))?;
+            cx.be
+                .emit(enc::logical_imm(Logic::And, Width::X, TMP2, TMP, 1 << 63))?;
+            cx.be.emit(enc::fmov_to_gpr(TMP, fret))?;
+            if conv == RetAbi::F32 {
+                cx.be.emit(Ok(enc::fcvt_d_from_s(fret, fret)))?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Stores (`save`) or loads the registers `live` at `[sp, #8 * i]`.

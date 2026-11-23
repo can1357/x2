@@ -9,8 +9,8 @@ use crate::ir::ops::{
     conv_dst, conv_guard, conv_src,
 };
 use crate::ir::{
-    CallInfo, Effects, Field, IrBuf, IrIns, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS,
-    SnapEntry,
+    ArgKind, CallInfo, Effects, Field, IrBuf, IrIns, IrOp, IrRef, IrType, OpClass, Operand,
+    REF_BIAS, SnapEntry,
 };
 
 /// Where a verification failure is.
@@ -1161,6 +1161,30 @@ impl Checker<'_> {
                 info.ir_args()
             )
         })?;
+        ensure(
+            info.result
+                .ir_type()
+                .is_none_or(|ty| ty == info.ret),
+            || format!("{} reads its C result as another type", info.name),
+        )?;
+        // Floating-point arguments are `flt` refs (an `F32` is rounded by the backend).
+        let mut refs = Vec::with_capacity(args);
+        let mut cursor = ins.ref1();
+        while cursor.0 != 0 && !cursor.is_const() && self.buf.op(cursor) == IrOp::CARG {
+            let cell = self.buf.ins(cursor);
+            refs.push(cell.ref2());
+            cursor = cell.ref1();
+        }
+        if cursor.0 != 0 {
+            refs.push(cursor);
+        }
+        refs.reverse();
+        let kinds = info.args.iter().filter(|kind| **kind != ArgKind::Thread);
+        for (kind, arg) in kinds.zip(&refs) {
+            ensure(!kind.is_fp() || self.buf.ty(*arg).base() == IrType::FLT, || {
+                format!("{} takes a flt argument, got {}", info.name, self.buf.ty(*arg).name())
+            })?;
+        }
         if info.effects.contains(Effects::RAISE) {
             let next = self.buf.ins(IrRef(r.0 + 1));
             ensure(next.op() == IrOp::ERRCHK && next.op1 == r.0, || {
@@ -1698,6 +1722,7 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
             args: &[ArgKind::Thread, ArgKind::Val],
             ret: IrType::VAL,
             effects: Effects::RAISE,
+            result: crate::ir::RetAbi::Exact,
         }];
         let snap = "snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n";
         let good = ir(&format!(

@@ -29,9 +29,12 @@ use super::{
     record_offsets, return_pcs, service, step,
 };
 use isa::arm64::{
-    self as a, AddSub, Addr, BitfieldAlias, BranchReg, CcmpOperand, Cond, EmitError, Fpr, Gpr,
-    IndexExt, IntMem, Logic, MoveWide, PairAddr, PairOp, Shift, Width,
+    self as a, AddSub, Addr, BitfieldAlias, BranchReg, CcmpOperand, Cond, CondSel, EmitError,
+    FpInt, Fpr, Gpr, IndexExt, IntMem, Logic, MoveWide, PairAddr, PairOp, Shift, Width,
 };
+use objects::{SigArg, SigEffects, SigRet};
+
+use crate::helpers::typed::int_range;
 
 /// This host has a baseline backend.
 pub const SUPPORTED: bool = true;
@@ -90,6 +93,8 @@ const fn freg(n: u8) -> Fpr {
 const D0: Fpr = freg(0);
 const D1: Fpr = freg(1);
 const D2: Fpr = freg(2);
+const D16: Fpr = freg(16);
+const D17: Fpr = freg(17);
 const W: Width = Width::W;
 
 /// `-RUN_STOP` as an unsigned immediate (`cmn x0, #RUN_STOP_NEG` tests for it).
@@ -4044,6 +4049,223 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Ne, slow);
     }
 
+    /// The typed entry (ADR 0184) of the cached native `callee` (live in `x11`), called with
+    /// the `count` values from slot `first` when its definition word is still the one
+    /// compiled for and each value's tag fits the sig's kind (converted exactly, as the trace
+    /// recorder does); the boxed result to `R[dest]`, then `done`. Any other case continues at
+    /// the code emitted after this, the generic call. `false` (nothing emitted) when the
+    /// callee has no typed entry for this call.
+    #[allow(clippy::too_many_arguments, reason = "the call window's parts")]
+    fn typed_native(
+        &mut self,
+        pc: usize,
+        len: usize,
+        callee: Value,
+        receiver_guarded: bool,
+        first: usize,
+        count: usize,
+        dest: usize,
+        done: Label,
+    ) -> bool {
+        let Some((def, sig)) = typed_target(callee, count, receiver_guarded) else {
+            return false;
+        };
+        if (first + count) * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let generic = self.asm.label();
+        // The definition word: a library close may replace it.
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X12, X11, Value::PAYLOAD_MASK));
+        self.asm.ldr(X12, X12, NATIVE_DEF);
+        self.asm.imm(X16, core::ptr::from_ref(def).addr() as u64);
+        self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, generic);
+        let (mut gprs, mut fprs) = (u8::from(sig.thread), 0_u8);
+        for (index, &kind) in sig.args.iter().enumerate() {
+            self.asm.ldr(X9, BASE, (first + index) as i64 * 8);
+            match kind {
+                SigArg::Value => {
+                    self.asm.mov(reg(gprs), X9);
+                    gprs += 1;
+                }
+                SigArg::Bool => {
+                    self.asm.put(a::shift_imm(Shift::Lsr, X, X10, X9, 47));
+                    self.asm.imm(X16, BOOL_HI);
+                    self.asm.put(a::cmp(X, X10, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, generic);
+                    self.asm
+                        .put(a::logical_imm(Logic::And, X, reg(gprs), X9, 1));
+                    gprs += 1;
+                }
+                SigArg::F64 | SigArg::F32 => {
+                    let double = freg(fprs);
+                    fprs += 1;
+                    self.asm.put(a::shift_imm(Shift::Lsr, X, X10, X9, 47));
+                    self.asm.imm(X16, INT_HI);
+                    self.load_double(X9, X10, double, generic);
+                    if kind == SigArg::F32 {
+                        self.asm.put(Ok(a::fcvt_s_from_d(double, double)));
+                    }
+                }
+                _ => {
+                    let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
+                    let (int, have) = (self.asm.label(), self.asm.label());
+                    self.asm.put(a::shift_imm(Shift::Lsr, X, X10, X9, 47));
+                    self.asm.imm(X16, INT_HI);
+                    self.asm.put(a::cmp(X, X10, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Eq, int);
+                    self.asm.b_cond(Cond::Hi, generic);
+                    // A float whose value is an integer: converted and back without change
+                    // (a NaN compares unordered), not saturated at `i64::MAX`.
+                    self.asm.put(a::fmov_from_gpr(D16, X9));
+                    self.asm.put(a::fp_to_int(FpInt::Fcvtzs, X, X12, D16));
+                    self.asm.put(a::int_to_fp(true, X, D17, X12, 0));
+                    self.asm.put(Ok(a::fcmp(false, D16, Some(D17))));
+                    self.asm.b_cond(Cond::Ne, generic);
+                    self.asm.imm(X16, i64::MAX as u64);
+                    self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Eq, generic);
+                    self.asm.b(Target::Label(have));
+                    self.asm.bind(int);
+                    self.asm.sext(X12, X9);
+                    self.asm.bind(have);
+                    if low != i64::MIN {
+                        self.asm.imm(X16, low as u64);
+                        self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
+                        self.asm.b_cond(Cond::Lt, generic);
+                    }
+                    if high != i64::MAX {
+                        self.asm.imm(X16, high as u64);
+                        self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
+                        self.asm.b_cond(Cond::Gt, generic);
+                    }
+                    self.asm.mov(reg(gprs), X12);
+                    gprs += 1;
+                }
+            }
+        }
+        if sig.thread {
+            self.asm.mov(X0, TH);
+        }
+        let quiet = crate::helpers::typed::quiet(sig);
+        if !quiet {
+            self.asm.add_const(X17, KBASE, self.delta(pc));
+            self.asm.put(a::ldst_pair(
+                PairOp::StpX,
+                X17,
+                BASE,
+                PairAddr::Offset(TH, TH_PC),
+            ));
+        }
+        self.asm.imm(X16, sig.entry.addr() as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        let (raise, off) = (self.asm.label(), self.asm.label());
+        if sig.throws() {
+            self.asm.imm(X16, Value::ERR.to_bits());
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, raise);
+        }
+        if sig.effects.contains(SigEffects::CALLBACKS) {
+            // A callback's exception stays pending while the entry returns.
+            self.asm.ldr(X9, TH, TH_EXC);
+            self.asm.imm(X16, NONE);
+            self.asm.put(a::cmp(X, X9, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, raise);
+        }
+        self.box_c_result(sig.ret);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        if !quiet {
+            self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
+            self.asm.cbz(false, W, X17, off);
+        }
+        self.asm.b(Target::Label(done));
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(raise);
+        self.asm.imm(X0, vm::jit_api::EXIT_RAISE);
+        self.asm.b(Target::Label(self.to_word));
+        self.asm.bind(off);
+        self.asm.add_const(X0, KBASE, self.delta(pc + len));
+        self.asm.b(Target::Label(self.to_continue));
+        self.asm.section = section;
+        self.asm.bind(generic);
+        true
+    }
+
+    /// The `Value` of a typed entry's C result `ret` (in `x0`/`d0`) into `x0`, boxed as
+    /// jit-ir.md §6.3 says (`Void` is `undefined` in JS code, `None` elsewhere).
+    fn box_c_result(&mut self, ret: SigRet) {
+        let int = |signed: bool, bits: u32| {
+            let op = if signed {
+                BitfieldAlias::Sbfx
+            } else {
+                BitfieldAlias::Ubfx
+            };
+            a::bitfield_alias(op, X, X0, X0, 0, bits)
+        };
+        match ret {
+            SigRet::Value => {}
+            SigRet::Void => {
+                let js = self.input.code.has_flags(compiler::CodeFlags::JS);
+                self.asm.imm(X0, if js { UNDEFINED } else { NONE });
+            }
+            SigRet::Bool => {
+                self.asm.put(a::logical_imm(Logic::And, X, X0, X0, 1));
+                self.asm.imm(X16, FALSE);
+                self.asm.put(a::logical_reg(Logic::Orr, X, X0, X0, X16, Shift::Lsl, 0));
+            }
+            SigRet::I8 | SigRet::I16 | SigRet::I32 | SigRet::U8 | SigRet::U16 | SigRet::U32 => {
+                let (signed, bits) = match ret {
+                    SigRet::I8 => (true, 8),
+                    SigRet::I16 => (true, 16),
+                    SigRet::I32 => (true, 32),
+                    SigRet::U8 => (false, 8),
+                    SigRet::U16 => (false, 16),
+                    _ => (false, 32),
+                };
+                self.asm.put(int(signed, bits));
+                self.asm
+                    .put(a::logical_imm(Logic::And, X, X0, X0, Value::PAYLOAD_MASK));
+                self.asm.imm(X16, INT_HI << 47);
+                self.asm.put(a::logical_reg(Logic::Orr, X, X0, X0, X16, Shift::Lsl, 0));
+            }
+            SigRet::I64 | SigRet::U64 | SigRet::Ptr => {
+                // The immediate when in range, else the nearest float.
+                let signed = ret == SigRet::I64;
+                self.asm.put(a::int_to_fp(signed, X, D0, X0, 0));
+                if signed {
+                    self.asm.sext(X17, X0);
+                    self.asm.put(a::cmp(X, X17, X0, Shift::Lsl, 0));
+                } else {
+                    self.asm.put(a::tst_imm(X, X0, !((1 << 46) - 1)));
+                }
+                self.asm.put(a::fmov_to_gpr(X17, D0));
+                self.asm
+                    .put(a::logical_imm(Logic::And, X, X16, X0, Value::PAYLOAD_MASK));
+                self.asm
+                    .put(a::logical_imm(Logic::Orr, X, X16, X16, 0xfff8 << 48));
+                self.asm
+                    .put(a::logical_imm(Logic::Orr, X, X16, X16, 1 << 47));
+                self.asm
+                    .put(a::cond_select(CondSel::Csel, X, X0, X16, X17, Cond::Eq));
+            }
+            SigRet::F32 | SigRet::F64 => {
+                if ret == SigRet::F32 {
+                    self.asm.put(Ok(a::fcvt_d_from_s(D0, D0)));
+                }
+                // A NaN becomes `Value::from_f64`'s: its sign over the quiet NaN.
+                self.asm.put(a::fmov_to_gpr(X0, D0));
+                self.asm
+                    .put(a::logical_imm(Logic::And, X, X17, X0, 1 << 63));
+                self.asm
+                    .put(a::logical_imm(Logic::Orr, X, X17, X17, 0x7ff8_0000_0000_0000));
+                self.asm.put(Ok(a::fcmp(false, D0, Some(D0))));
+                self.asm
+                    .put(a::cond_select(CondSel::Csel, X, X0, X0, X17, Cond::Vc));
+            }
+        }
+    }
+
     /// `CALL_METHOD_NATIVE`: under the site's live guards (callee identity, window word, and
     /// the receiver's exact type version, or an empty `NoSelf` receiver slot for a module
     /// function) the cached native body is called directly as the interpreter's fast path
@@ -4063,7 +4285,7 @@ impl Compiler<'_, '_> {
         let Some(site) = self.input.code.call_sites().get(index) else {
             return false;
         };
-        let aux = site.aux;
+        let (aux, cached) = (site.aux, site.cached);
         let append = aux & vm::jit_api::AUX_LIST_APPEND != 0;
         if append && count != 1 {
             return false;
@@ -4106,6 +4328,13 @@ impl Compiler<'_, '_> {
             self.asm.put(a::cmp(W, X4, X12, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Ne, slow);
         }
+        let done = self.asm.label();
+        let (first, nargs) = if no_self {
+            (window + 1, count)
+        } else {
+            (window, count + 1)
+        };
+        self.typed_native(pc, len, cached, !no_self, first, nargs, dest, done);
         self.asm.add_const(X17, KBASE, self.delta(pc));
         self.asm.put(a::ldst_pair(
             PairOp::StpX,
@@ -4135,6 +4364,7 @@ impl Compiler<'_, '_> {
         let off = self.asm.label();
         self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
         self.asm.cbz(false, W, X17, off);
+        self.asm.bind(done);
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(raise);
         self.asm.imm(X0, vm::jit_api::EXIT_RAISE);
@@ -4197,7 +4427,7 @@ impl Compiler<'_, '_> {
         let Some(site) = self.input.code.call_sites().get(index) else {
             return false;
         };
-        let aux = site.aux;
+        let (aux, cached) = (site.aux, site.cached);
         if aux == vm::jit_api::CLASS_PY_INIT {
             return self.call_class(pc, len, ins, site);
         }
@@ -4272,6 +4502,9 @@ impl Compiler<'_, '_> {
             self.asm.b(Target::Label(done));
         }
         self.asm.bind(call);
+        if aux == vm::jit_api::NATIVE_FUNCTION {
+            self.typed_native(pc, len, cached, false, window, count, dest, done);
+        }
         let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize, u32) -> u64 =
             vm::jit_api::native_cached;
         let args = [

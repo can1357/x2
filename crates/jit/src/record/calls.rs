@@ -4,6 +4,9 @@
 //! every other call runs through `CALLG` or, for Python callees the binder must handle, ends
 //! the recording.
 //!
+//! A native whose definition has a typed entry (`MethodDef::sig`, ADR 0184) is one typed call
+//! when its arguments qualify, before every other native path ([`typed`]).
+//!
 //! The leaves, each only for the argument kinds whose result the IR computes exactly as the
 //! builtin does:
 //! - `len(x)` of an exact list, tuple or dict: the length field;
@@ -44,6 +47,7 @@ use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
 mod js_leaf;
+mod typed;
 
 /// A whitelisted builtin.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -317,13 +321,11 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let given = insn.c + usize::from(!no_self);
         return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
     }
-    if js_leaf::record(
-        rec,
-        insn,
-        callee_slot,
-        callee,
-        insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c,
-    )? {
+    let window = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
+    if typed::record(rec, insn, callee_slot, callee, window.clone())? {
+        return Ok(());
+    }
+    if js_leaf::record(rec, insn, callee_slot, callee, window)? {
         return Ok(());
     }
     if receiver.is_no_self() {
@@ -2476,6 +2478,9 @@ fn call_leaf(
         return Ok(());
     }
     if object_setattr(rec, insn, callee_slot, callee, args.clone())? {
+        return Ok(());
+    }
+    if insn.op == Op::CALL && typed::record(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(());
     }
     if insn.op == Op::CALL && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
