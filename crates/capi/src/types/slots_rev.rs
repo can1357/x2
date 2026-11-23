@@ -13,7 +13,8 @@
 //! All bridges are one family of functions generic over `B`: a [`BuiltinType`] index with
 //! dedicated bridges (call that builtin's own special method, as its C slot would),
 //! [`NEAREST`] (the same for the static type nearest to the receiver, resolved at call time:
-//! every other builtin, and the Python classes presented as CPython static types), or
+//! every other builtin, native modules' static types such as `weakref.ref`, and the Python
+//! classes presented as CPython static types), or
 //! [`GENERIC`] (CPython's `slot_*`: dispatch on `type(self)`, with `SLOT1BINFULL`'s
 //! reflected-operand rules for binary operators).
 
@@ -298,7 +299,7 @@ fn candidate(found: Value, def: &'static SlotDef, mapping_builtin: bool) -> Cand
     let Some(function) = Gc::<NativeFunction>::downcast(found) else {
         return Candidate::Python;
     };
-    let Some(builtin) = function.owner().and_then(|owner| owner.builtin.get()) else {
+    let Some(owner) = function.owner().filter(|&owner| is_native_static(owner)) else {
         return Candidate::Python;
     };
     let native = function.def();
@@ -321,18 +322,36 @@ fn candidate(found: Value, def: &'static SlotDef, mapping_builtin: bool) -> Cand
     {
         return Candidate::Mismatch;
     }
-    bridge(builtin, def.id).map_or(Candidate::Python, |function| Candidate::Specific {
+    let function = match owner.builtin.get() {
+        Some(builtin) => bridge(builtin, def.id),
+        None => nearest(def.id),
+    };
+    function.map_or(Candidate::Python, |function| Candidate::Specific {
         function,
         own_slot: true,
     })
+}
+
+/// True when `ty` is a static type x2 defines natively: a builtin, or a native module's type
+/// (`weakref.ref`, `collections.deque`, ...; no `HEAP_TYPE`, not made by the C API). C code
+/// calls their slots on its subtypes as on builtins' (gevent's Cython
+/// `cdef class ValuedWeakRef(ref)` calls `_PyWeakref_RefType.tp_new(subtype, ...)`).
+fn is_native_static(ty: Gc<Type>) -> bool {
+    ty.builtin.get().is_some()
+        || (!ty.has_flags(TypeFlags::HEAP_TYPE) && ty.c_flags.get().is_none())
+}
+
+/// The [`NEAREST`] bridge for slot `id`, if the family has one.
+fn nearest(id: c_int) -> Option<*const c_void> {
+    let function = slot_function::<NEAREST>(id);
+    (!function.is_null()).then_some(function)
 }
 
 /// The bridge of `builtin` for slot `id`: its dedicated bridge, or the [`NEAREST`] one for
 /// builtins without dedicated bridges (`None` for slots without one).
 fn bridge(builtin: BuiltinType, id: c_int) -> Option<*const c_void> {
     if !DEDICATED.contains(&builtin) {
-        let function = slot_function::<NEAREST>(id);
-        return (!function.is_null()).then_some(function);
+        return nearest(id);
     }
     if builtin == BuiltinType::Object {
         match id {
@@ -453,12 +472,13 @@ fn owner_of(rt: &Rt, b: u8, self_: Value) -> Gc<Type> {
     }
 }
 
-/// The [`NEAREST`] owner for `ty`: the first class of its MRO that is a builtin type or a
-/// static-face class (`ty` itself when none is, which the `object` at the end of every MRO
-/// rules out). Extension types are skipped: their C slots are what called the bridge.
+/// The [`NEAREST`] owner for `ty`: the first class of its MRO that is a native static type
+/// ([`is_native_static`]) or a static-face class (`ty` itself when none is, which the
+/// `object` at the end of every MRO rules out). Extension types are skipped: their C slots
+/// are what called the bridge.
 fn static_owner(rt: &Rt, ty: Gc<Type>) -> Gc<Type> {
     mro::mro_types(ty)
-        .find(|&class| class.builtin.get().is_some() || is_static_face(rt, class))
+        .find(|&class| is_native_static(class) || is_static_face(rt, class))
         .unwrap_or(ty)
 }
 
@@ -955,7 +975,7 @@ unsafe extern "C" fn tp_new<const B: u8>(
 /// (`PyExc_ValueError->tp_new(subtype, args, kwargs)`, a `PyO3`
 /// `#[pyclass(extends=PyValueError)]`, Cython's `cdef class _NaT(datetime)`); the generic
 /// `slot_tp_new` would look `__new__` up on `subtype` and run that subtype's constructor
-/// again. A builtin's native body runs directly ([`builtin_new`]); a static-face class's
+/// again. A native static type's body runs directly ([`builtin_new`]); a static-face class's
 /// Python `__new__` runs with `subtype` marked as under construction
 /// (`Rt::with_static_construction`), so the `object.__new__(subtype)` it makes allocates as
 /// CPython's `tp_alloc` would, without the static-base safety check (an extension type with
@@ -966,7 +986,7 @@ fn nearest_new(rt: &mut Rt, cls: Value, args: Value, kwargs: Value) -> PyResult<
         return Err(rt.raise(Exc::SystemError, "bad argument to internal function"));
     };
     let owner = static_owner(rt, subtype);
-    if owner.builtin.get().is_some() {
+    if is_native_static(owner) {
         let Some(new) = owner.slot(Slot::New) else {
             return Err(rt.raise(Exc::AttributeError, "__new__"));
         };

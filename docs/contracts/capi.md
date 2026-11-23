@@ -243,10 +243,11 @@ than 3.14 (stable-ABI binaries) lacks the flag until `PyModuleDef_Init` writes t
 ### 4.3 Kinds (`MirrorKind`, u8)
 
 The kind says which C struct follows the `PyObject` header and who fills it. Size = the
-patched header's `sizeof` (Tools keeps CPython's sizes). When the kind is registered, the value
-is a heap object and `CapiState::native_size(ob_type)` (registered by W3: `tp_basicsize` of the
-nearest C-defined type on the base chain, 0 when none) exceeds the kind's size (a C subtype of a builtin
-such as numpy's `float64` or `str_`), `mirror::create` allocates that many bytes and sets
+patched header's `sizeof` (Tools keeps CPython's sizes). When the value is a heap object and
+`CapiState::native_size(ob_type)` (registered by W3: `tp_basicsize` of the nearest C-defined
+type on the base chain, 0 when none) exceeds the kind's size (a C subtype of a builtin such as
+numpy's `float64` or `str_`, or of a type whose kind registers no operations, such as gevent's
+`ValuedWeakRef` over `weakref.ref`), `mirror::create` allocates that many bytes and sets
 `NATIVE`; such a mirror is released through its type's `tp_dealloc` once its x2 object dies
 (weak sweep → release queue → `dealloc_native`). Only kind `Native` (extension instances over
 `object`) waits for its `CObject` companion's finalizer instead.
@@ -893,13 +894,15 @@ pub(crate) const types::spec::MAX_ALIGN: isize;              // _Alignof(max_ali
   slot does, even on a subtype that overrides it (C code calls `Base->tp_X(subtype_obj, ...)`
   from the subtype's own slot): the builtins of `slots_rev::DEDICATED` (`object`, `int`,
   `float`, `str`, `dict`, ...) have per-(type, slot) functions (const generics); every other
-  builtin, and every static-face class (`present_as_static`, whose Python dunders stand for
-  C slots), has the `NEAREST` family, which resolves its owner at call time as the first
-  builtin or static-face class on the MRO of the receiver's type (of the `subtype` argument
+  builtin, every static type a native module defines (`weakref.ref`, `collections.deque`:
+  no `HEAP_TYPE`, not made by the C API), and every static-face class (`present_as_static`,
+  whose Python dunders stand for C slots), has the `NEAREST` family, which resolves its owner
+  at call time as the first such class on the MRO of the receiver's type (of the `subtype` argument
   for `tp_new`; binary operators take the operand whose owner's slot is the called bridge),
   skipping extension types. Python subclasses that do not override the dunder share the
-  bridge. `tp_new` runs a builtin's native body with `cls = subtype` and a static face's
-  Python `__new__` under `Rt::with_static_construction`.
+  bridge. `tp_new` runs a native static type's `__new__` body with `cls = subtype` and a
+  static face's Python `__new__` under `Rt::with_static_construction`. Test cases:
+  `t_builtinsub` (`Error`, `static_property`, `Stamp`, `Tick`, `TaggedRef`).
 - **The slotdefs table** (`types/slotdefs.rs`, W4, CPython 3.15.2 `typeobject.c` order):
 
 ```rust

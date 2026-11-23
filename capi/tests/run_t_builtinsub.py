@@ -150,3 +150,29 @@ del ticks
 gc.collect()
 gc.collect()
 show("tick deallocs", lambda: m.tick_deallocs() - before >= 50)
+
+
+class Target:
+    pass
+
+
+class PyTaggedRef(m.TaggedRef):
+    def __init__(self, obj, callback=None):
+        super().__init__(obj, callback)
+        self.extra = "py"
+
+
+fired = []
+target = Target()
+plain_ref = m.TaggedRef(target)
+callback_ref = m.TaggedRef(target, lambda r: fired.append(type(r).__name__))
+py_ref = PyTaggedRef(target, fired.append)
+show("tagged ref", lambda: (plain_ref() is target, plain_ref.tag, callback_ref.tag, py_ref.tag,
+                            py_ref.extra, plain_ref.__callback__, callable(callback_ref.__callback__),
+                            isinstance(py_ref, __import__("weakref").ref)))
+show("tagged ref bad", lambda: m.TaggedRef())
+del target
+gc.collect()
+show("tagged ref dead", lambda: (plain_ref(), callback_ref(), py_ref(), len(fired),
+                                 "TaggedRef" in fired, any(item is py_ref for item in fired),
+                                 plain_ref.tag, py_ref.tag))

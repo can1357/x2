@@ -9,7 +9,8 @@
    static_property), and a datetime subclass whose tp_new calls the capsule's DateTimeType's
    while a Python subclass overrides __new__ (pandas' _NaT/NaTType), and a spec type over
    datetime whose own read-only `_year` must not hide the base's storage (pandas'
-   _Timestamp).  A spec type without
+   _Timestamp), and a weakref.ref subclass whose tp_new calls _PyWeakref_RefType's
+   (gevent's Cython ValuedWeakRef).  A spec type without
    Py_tp_new inherits object's, so object.__new__(PythonSubclass) is safe (zope.interface's
    _ImmutableDeclaration); one with its own tp_new is not. */
 #define PY_SSIZE_T_CLEAN
@@ -395,6 +396,37 @@ static PyType_Spec tick_spec = {
     .slots = tick_slots,
 };
 
+/* ---- weakref.ref subclass whose tp_new calls the base's (gevent's ValuedWeakRef) ---- */
+
+typedef struct {
+    PyWeakReference base;
+    int tag;
+} TaggedRefObject;
+
+static PyObject *
+tagged_ref_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    PyObject *self = _PyWeakref_RefType.tp_new(type, args, kwargs);
+    if (self != NULL) {
+        ((TaggedRefObject *)self)->tag = (int)PyTuple_GET_SIZE(args) * 100 + 7;
+    }
+    return self;
+}
+
+static PyMemberDef tagged_ref_members[] = {
+    {"tag", Py_T_INT, offsetof(TaggedRefObject, tag), Py_READONLY, NULL},
+    {NULL}
+};
+
+static PyTypeObject TaggedRef_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "t_builtinsub.TaggedRef",
+    .tp_basicsize = sizeof(TaggedRefObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = tagged_ref_new,
+    .tp_members = tagged_ref_members,
+};
+
 /* ---- spec types over object: inherited tp_new (Plain) and their own (Owned) ---- */
 
 typedef struct {
@@ -477,6 +509,7 @@ PyInit_t_builtinsub(void)
     Failure_Type.tp_base = (PyTypeObject *)PyExc_ValueError;
     Error_Type.tp_base = (PyTypeObject *)PyExc_Exception;
     StaticProperty_Type.tp_base = &PyProperty_Type;
+    TaggedRef_Type.tp_base = &_PyWeakref_RefType;
     PyDateTime_IMPORT;
     if (PyDateTimeAPI == NULL) {
         return NULL;
@@ -485,7 +518,7 @@ PyInit_t_builtinsub(void)
     if (PyType_Ready(&Measure_Type) < 0 || PyType_Ready(&Pair_Type) < 0 ||
         PyType_Ready(&CountingDict_Type) < 0 || PyType_Ready(&Failure_Type) < 0 ||
         PyType_Ready(&Error_Type) < 0 || PyType_Ready(&StaticProperty_Type) < 0 ||
-        PyType_Ready(&Stamp_Type) < 0) {
+        PyType_Ready(&Stamp_Type) < 0 || PyType_Ready(&TaggedRef_Type) < 0) {
         return NULL;
     }
     PyObject *module = PyModule_Create(&module_def);
@@ -499,6 +532,7 @@ PyInit_t_builtinsub(void)
         PyModule_AddObjectRef(module, "Error", (PyObject *)&Error_Type) < 0 ||
         PyModule_AddObjectRef(module, "static_property", (PyObject *)&StaticProperty_Type) < 0 ||
         PyModule_AddObjectRef(module, "Stamp", (PyObject *)&Stamp_Type) < 0 ||
+        PyModule_AddObjectRef(module, "TaggedRef", (PyObject *)&TaggedRef_Type) < 0 ||
         PyModule_Add(module, "Plain", PyType_FromSpec(&plain_spec)) < 0 ||
         PyModule_Add(module, "Owned", PyType_FromSpec(&owned_spec)) < 0 ||
         PyModule_Add(module, "Tick",

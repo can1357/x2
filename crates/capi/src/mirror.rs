@@ -969,11 +969,11 @@ unsafe fn create(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
     };
     // SAFETY: after init.
     let tp = unsafe { ob_type_of(rt, value) }?;
-    let registered = ops.is_some();
-    // A C subtype of a builtin (numpy's float64, str_) has C fields after the builtin struct:
-    // the instance size of the nearest C-defined type on its base chain (types area).
-    // Immediates are exact builtins.
-    let native = if registered && value.is_heap() {
+    // A C subtype of a builtin or native static type (numpy's float64, str_; gevent's
+    // `ValuedWeakRef` over `weakref.ref`, whose kind has no operations) has C fields after the
+    // CPython struct: the instance size of the nearest C-defined type on its base chain (types
+    // area), in a NATIVE mirror that lives as long as the value. Immediates are exact builtins.
+    let native = if value.is_heap() {
         // SAFETY: after init; `tp` is a valid type object.
         let basic = match unsafe { crate::state() }.native_size {
             // SAFETY: the registered function is called with a valid type object.
