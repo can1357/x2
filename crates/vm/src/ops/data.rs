@@ -7,7 +7,7 @@
 use abi::{CommonConst, Ctl, FUNC_SLOT, St, Thread, Value};
 use compiler::CellSource;
 use objects::string::Str;
-use objects::tuple::{self, Tuple};
+use objects::tuple::Tuple;
 use objects::{Exc, Gc, Rt, to_abi};
 
 use crate::cell::{self, ClosureCell};
@@ -80,11 +80,13 @@ unsafe fn resolve_cell(st: &St, index: usize) -> (Value, Option<usize>) {
         CellSource::Slot(slot) => (unsafe { st.r(slot as usize) }, None),
         CellSource::LazySlot(slot) => (unsafe { st.r(slot as usize) }, Some(slot as usize)),
         CellSource::Closure(index) => {
-            // SAFETY: the running function holds one cell per free-variable descriptor.
+            // SAFETY: an executing function has a live tuple with one cell per verified
+            // free-variable index. Read the inline entry without loading the tuple length.
             unsafe {
                 let function = frame_function(header(st.base, FUNC_SLOT));
-                let closure = Gc::<Tuple>::exact(function.closure()).unwrap_unchecked();
-                (tuple::item_at(closure, index as usize).unwrap_unchecked(), None)
+                let closure = function.closure().as_ptr::<Tuple>();
+                let items = closure.byte_add(Tuple::ITEMS_OFFSET).cast::<Value>();
+                (items.add(index as usize).read(), None)
             }
         }
     }
@@ -95,8 +97,9 @@ fn contents(raw: Value, lazy: Option<usize>) -> Value {
     if lazy.is_some() {
         Gc::<ClosureCell>::downcast(raw).map_or(raw, |cell| cell.get())
     } else {
-        // SAFETY: the verified non-lazy descriptor reads an initialized cell.
-        unsafe { Gc::<ClosureCell>::downcast(raw).unwrap_unchecked() }.get()
+        // SAFETY: a non-lazy descriptor reads a live cell from an initialized frame slot
+        // or the active closure. Only lazy slots may contain a raw binding value.
+        unsafe { (&*raw.as_ptr::<ClosureCell>()).get() }
     }
 }
 
