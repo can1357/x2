@@ -80,9 +80,7 @@ impl Writer {
     /// Serializes `value` found under `key` of `holder`; `false` when it is omitted.
     fn value(&mut self, rt: &mut Rt, out: &mut String, holder: Value, key: Value, value: Value, indent: &str) -> PyResult<bool> {
         let mut value = value;
-        if super::bigint::integer(value).is_some()
-            || (!super::ops_helpers::is_primitive(value) && Gc::<Dict>::downcast(value).is_some())
-        {
+        if super::bigint::integer(value).is_some() || !super::ops_helpers::is_primitive(value) {
             let to_json = name(rt, "toJSON")?;
             let method = get_prop(rt, value, to_json)?;
             if is_callable(rt, method) {

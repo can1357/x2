@@ -15,6 +15,7 @@ use objects::number::UnaryOp;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
+use objects::tuple;
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Exc, Gc, Name, PyResult, Rt, Slot, attribute, attrs, call, container, float, int,
@@ -358,12 +359,16 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
         if is_callable(rt, val) {
             return function_text(rt, val);
         }
+        if super::collections::is_iterator(rt, val) {
+            return super::protos::object_to_string(rt, Value::NONE, &[val]);
+        }
         return repr::to_str(rt, val);
     }
     Err(type_error(rt, "Cannot convert object to primitive value"))
 }
 
-/// `Function.prototype.toString` (a placeholder body; no source is kept).
+/// `Function.prototype.toString`: a JS function's original source text, else a placeholder
+/// body (classes, natives, Python callables and functions compiled without source).
 pub fn function_text(rt: &mut Rt, func: Value) -> PyResult<Value> {
     if let Some(function) = Gc::<crate::function::Function>::exact(func)
         && let Some((_, source)) = crate::code::js_function_metadata(super::vm_of(rt), function.code())?
@@ -801,7 +806,8 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     }
     if Gc::<Dict>::downcast(obj).is_some() {
         let key = properties::key(rt, key)?;
-        return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some());
+        return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some()
+            || super::lazy_globals::pending(rt, obj, key));
     }
     if super::proxy::is_proxy(rt, obj) {
         let key = properties::key(rt, key)?;
@@ -886,7 +892,13 @@ fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
     if flags.contains(compiler::CodeFlags::JS) && is_primitive(target) {
         return Err(type_error(rt, "Function has non-object prototype in instanceof check"));
     }
-    Ok(has_instance_prototype(rt, value, target))
+    match has_instance_prototype(rt, value, target) {
+        Some(found) => Ok(found),
+        None => abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, target);
+            has_instance_prototype_slow(rt, value, target)
+        }),
+    }
 }
 
 /// `OrdinaryHasInstance`'s prototype walk through `[[GetPrototypeOf]]`, for a chain that
@@ -963,7 +975,10 @@ pub fn instance_of_function_fast(rt: &Rt, value: Value, ctor: Value) -> Option<b
         // A missing prototype must be materialized by the VM; a primitive one throws.
         return None;
     }
-    Some(target.is_some_and(|target| has_instance_prototype(rt, value, target)))
+    match target {
+        Some(target) => has_instance_prototype(rt, value, target),
+        None => Some(false),
+    }
 }
 
 fn function_flags(ctor: Value) -> compiler::CodeFlags {
@@ -994,14 +1009,14 @@ fn has_instance_prototype(rt: &Rt, value: Value, target: Value) -> Option<bool> 
         }
         let proto = instance_prototype(rt, current);
         if proto.is_none() || proto.is_undefined() || proto.is_unbound() {
-            return false;
+            return Some(false);
         }
         if proto == target {
-            return true;
+            return Some(true);
         }
-        proto = instance_prototype(rt, proto);
+        current = proto;
     }
-    false
+    Some(false)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1067,7 +1082,7 @@ pub(crate) fn lookup_array_index(rt: &mut Rt, items: Gc<List>, index: usize) -> 
         return Ok(Some(value));
     }
     let proto = state_rt(rt, &JS_ARRAY_PROTO_KEY);
-    lookup_chain(rt, proto, items.value(rt), key, true)
+    lookup_chain(rt, proto, receiver, key, true)
 }
 
 /// Looks `key` up from `start` along the prototype chain; getters run against `receiver`.
@@ -1174,7 +1189,10 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     let text = Gc::<Str>::exact(key);
     if Gc::<Dict>::downcast(obj).is_some() {
-        return Ok(chain_lookup(rt, obj, key)?.unwrap_or(Value::UNDEFINED));
+        if let Some(value) = chain_lookup(rt, obj, key)? {
+            return Ok(value);
+        }
+        return Ok(super::lazy_globals::resolve(rt, obj, key)?.unwrap_or(Value::UNDEFINED));
     }
     if super::proxy::is_proxy(rt, obj) {
         return super::proxy::get(rt, obj, key, obj);
@@ -1244,6 +1262,11 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
     if let Some(value) = found.or(default_constructor) {
         return Ok(value);
     }
+    if let Some(proto) = super::iterators::instance_proto(rt, obj)
+        && let Some(value) = lookup_chain(rt, proto, obj, key, true)?
+    {
+        return Ok(value);
+    }
     if let Some(method) = promise::awaitable_lookup(rt, obj, key)? {
         return Ok(method);
     }
@@ -1277,6 +1300,25 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
                 attribute::setattr(rt, obj, key, object)?;
                 return Ok(object);
             }
+        }
+    }
+    if let Some(t) = text
+        && let Some(state) = super::protos::bound_parts(obj)
+    {
+        let saved = tuple::as_slice(&state);
+        let (target, bound) = (saved[0], saved.len().saturating_sub(2));
+        if str_is(t, "length") {
+            let key = name(rt, "length")?;
+            let length = get_prop(rt, target, key)?;
+            let Some(length) = number_of(length) else { return Ok(int_value(0)) };
+            let remaining = if length.is_nan() { 0.0 } else { (length.trunc() - bound as f64).max(0.0) };
+            return Ok(number_value(remaining));
+        }
+        if str_is(t, "name") {
+            let key = name(rt, "name")?;
+            let target_name = get_prop(rt, target, key)?;
+            let shown = Gc::<Str>::exact(target_name).map_or_else(String::new, rust_text);
+            return new_str(rt, &format!("bound {shown}"));
         }
     }
     if let Some(t) = text
@@ -1451,7 +1493,11 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
         return Ok(with_receiver(Some(value)));
     }
     if Gc::<Dict>::downcast(obj).is_some() {
-        return Ok(with_receiver(chain_lookup(rt, obj, key)?));
+        let found = match chain_lookup(rt, obj, key)? {
+            Some(value) => Some(value),
+            None => super::lazy_globals::resolve(rt, obj, key)?,
+        };
+        return method_with_receiver(rt, found, obj);
     }
     if super::proxy::is_proxy(rt, obj) {
         let value = super::proxy::get(rt, obj, key, obj)?;

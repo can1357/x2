@@ -27,6 +27,7 @@ static TO_STRING_TAG: StateKey = StateKey::new("js.Symbol.toStringTag");
 static TO_PRIMITIVE: StateKey = StateKey::new("js.Symbol.toPrimitive");
 static ITERATOR: StateKey = StateKey::new("js.Symbol.iterator");
 static ASYNC_ITERATOR: StateKey = StateKey::new("js.Symbol.asyncIterator");
+static SPECIES: StateKey = StateKey::new("js.Symbol.species");
 struct SymbolValue {
     description: Value,
     registry_key: Value,
@@ -47,6 +48,11 @@ pub(super) fn is_symbol(_: &Rt, value: Value) -> bool {
 /// Pure Symbol classification for the constructor-result and comparison helpers.
 pub(super) fn is_symbol_value(value: Value) -> bool {
     native::get::<SymbolValue>(&value).is_some()
+}
+
+/// Registered symbols are never eligible as weak keys.
+pub(super) fn is_registered(value: Value) -> bool {
+    native::get::<SymbolValue>(&value).is_some_and(|symbol| !symbol.registry_key.is_undefined())
 }
 
 pub(super) fn is_constructor(rt: &Rt, value: Value) -> bool {
@@ -87,6 +93,11 @@ pub(super) fn to_string_tag(rt: &Rt) -> Value {
     state_rt(rt, &TO_STRING_TAG)
 }
 
+/// `Symbol.species`, consulted by `SpeciesConstructor`.
+pub(super) fn species(rt: &Rt) -> Value {
+    state_rt(rt, &SPECIES)
+}
+
 pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     init_type(rt, &JS_SYMBOL_VALUE_TYPE, "symbol", native::layout(0), SYMBOL_METHODS)?;
     let layout = rt.ty(BuiltinType::Object).layout();
@@ -119,6 +130,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
             "toPrimitive" => vm_of(rt).set_state(&TO_PRIMITIVE, symbol),
             "iterator" => vm_of(rt).set_state(&ITERATOR, symbol),
             "asyncIterator" => vm_of(rt).set_state(&ASYNC_ITERATOR, symbol),
+            "species" => vm_of(rt).set_state(&SPECIES, symbol),
             _ => {}
         }
     }

@@ -32,6 +32,8 @@ mod json;
 mod object_literal;
 pub(crate) mod lazy_globals;
 mod library;
+mod math_number;
+mod pyglue;
 mod ops_helpers;
 mod private;
 mod promise;
@@ -165,6 +167,7 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     class_prototype::install(vm)?;
     protos::install(vm)?;
     collections::install(vm)?;
+    regexp::install(vm)?;
     control::install(vm)?;
     let builtins = globals::install(vm)?;
     let globals = Gc::<Dict>::exact(builtins).expect("JS globals are an exact dict");
@@ -263,12 +266,25 @@ pub fn is_proto_dict(rt: &Rt, value: Value) -> bool {
 
 /// Plain storage suitable for raw JS property operations without descriptor checks.
 pub fn exact_property_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
+    exact_js_dict(rt, value).filter(|&storage| dict::metadata(storage).is_none())
+}
+
+/// The storage of an exact dict or exact `JsProtoDict`, descriptor metadata or not.
+pub fn exact_js_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
     Gc::<Dict>::exact(value).or_else(|| {
         let ty = type_rt(rt, &JS_PROTO_DICT_TYPE)?;
         (value.is_obj() && rt.type_of(value).as_ptr() == ty.as_ptr())
             .then(|| Gc::<Dict>::downcast(value))
             .flatten()
-    }).filter(|&storage| dict::metadata(storage).is_none())
+    })
+}
+
+/// The descriptor table of exact JS storage `storage` when it neither overrides the
+/// `[[Prototype]]` nor gives `key` (if any) non-default attributes, so a present `key` is
+/// writable data. The table's keys version pins both absences; an accessor anywhere makes
+/// `storage` itself uncacheable. `None` without metadata or when a probe needs Python.
+pub fn plain_descriptor_table(rt: &Rt, storage: Gc<Dict>, key: Option<Value>) -> Option<Gc<Dict>> {
+    properties::plain_descriptor_table(rt, storage, key)
 }
 
 /// The `[[Prototype]]` of a `JsProtoDict` (`None` for a null prototype); `UNDEFINED` for any
@@ -696,7 +712,7 @@ static JS_OBJECT_REST: MethodDef = MethodDef::method(
 );
 static JS_IMPORT: MethodDef = MethodDef::method(
     "_js_import",
-    NativeFn::Positional { min: 1, max: 2, f: js_import },
+    NativeFn::Positional { min: 1, max: 3, f: js_import },
 );
 
 /// Installs the default `prototype` of an ordinary JS function after an attribute miss.
@@ -706,6 +722,13 @@ pub(super) fn materialize_function_prototype(rt: &mut Rt, ctor: Value) -> PyResu
         roots.set(0, ctor);
         let proto = dict::new(rt)?;
         roots.set(1, proto);
+        let storage = Gc::<Dict>::exact(proto).expect("fresh dict");
+        let constructor = name(rt, "constructor")?;
+        properties::install_data(rt, storage, constructor, roots[0], properties::Attributes {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        })?;
         let key = rt.name(Name::Prototype);
         attribute::setattr(rt, ctor, key, proto)?;
         Ok(proto)
@@ -1000,18 +1023,6 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         return Ok(Value::TRUE);
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
-        if control::is_iterator_key(rt, key) {
-            return Ok(Value::TRUE);
-        }
-        let key = if ops_helpers::canonical_index(key).is_some() { key } else { js_to_string(rt, key)? };
-        if let Some(index) = ops_helpers::canonical_index(key) {
-            list::delete_js_index(rt, items, index)?;
-        } else if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "length")) {
-            return Ok(Value::FALSE);
-        }
-        return Ok(Value::TRUE);
-    }
     if obj.is_obj() {
         let key = js_to_string(rt, key)?;
         if let Some(deleted) = class_prototype::delete_property(rt, obj, key)? {
@@ -1168,8 +1179,28 @@ const RELATIVE_CANDIDATES: [&str; 9] = [
     ".ts", ".mts", ".js", ".mjs", ".py", "/index.ts", "/index.js", "/__init__.py", "/index.mjs",
 ];
 
-/// `import … from specifier` in the file `from_file`.
+/// `JsImport(specifier, from_file, async_importer = false)`: `import … from specifier` in
+/// the file `from_file`.
+///
+/// A synchronous importer gets the module once its evaluation is complete: a fresh module's
+/// top-level await is waited for by its loader (`finish_module_evaluation`), a cached one's
+/// still pending (left so by an `import()` or an asynchronous importer) here, unless that
+/// evaluation is running now (an import cycle, which gets the partial module as before). An
+/// asynchronous importer (a module with a top-level await, `true`) gets a promise of the
+/// module instead, settled once the module's evaluation is, which it awaits.
 fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    if arg(args, 2) == Value::TRUE {
+        return asyncfn::import_awaitable(vm, [args[0], arg(args, 1)]);
+    }
+    let module = import_specifier(&mut vm.rt, args)?;
+    host::finish_cached_import(vm, module)?;
+    Ok(module)
+}
+
+/// Resolves and loads `specifier` (`args[0]`) imported from the file `args[1]`; a module
+/// found in `sys.modules` is returned as is.
+fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let Some(spec) = Gc::<Str>::exact(args[0]).map(rust_text) else {
         return Err(type_error(rt, "module specifier must be a string"));
     };

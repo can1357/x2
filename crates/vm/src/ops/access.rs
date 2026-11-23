@@ -94,6 +94,11 @@ fn global_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Valu
             return resolved(rt, value, name, namespace);
         }
     }
+    if function.code().has_flags(CodeFlags::JS)
+        && let Some(value) = crate::js_runtime::lazy_globals::resolve(rt, function.builtins(), name)?
+    {
+        return Ok(value);
+    }
     Err(missing_name(rt, name))
 }
 

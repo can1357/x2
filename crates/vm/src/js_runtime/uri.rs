@@ -1,0 +1,106 @@
+//! ECMAScript's URI and URI-component percent codecs.
+
+use abi::Value;
+use objects::dict::Dict;
+use objects::string::{self, Str};
+use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt};
+
+use super::{JS_URI_ERROR_TYPE, add_natives, arg, from_utf16, js_to_string, new_str, throw, utf16_units};
+
+const RESERVED: &[u8] = b";/?:@&=+$,#";
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+static FUNCTIONS: &[MethodDef] = &[
+    function("encodeURI", encode::<true>),
+    function("encodeURIComponent", encode::<false>),
+    function("decodeURI", decode::<true>),
+    function("decodeURIComponent", decode::<false>),
+];
+
+const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+/// Installs the four URI functions after the JS error types are available.
+pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    add_natives(rt, globals, FUNCTIONS)
+}
+
+fn malformed(rt: &mut Rt) -> objects::Raised {
+    throw(rt, &JS_URI_ERROR_TYPE, Exc::ValueError, "URI malformed")
+}
+
+fn encode<const WHOLE: bool>(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = js_to_string(rt, arg(args, 0))?;
+    let text = Gc::<Str>::exact(value).expect("ToString result");
+    let units = utf16_units(text);
+    let mut out = String::with_capacity(units.len());
+    for scalar in char::decode_utf16(units) {
+        let scalar = scalar.map_err(|_| malformed(rt))?;
+        if scalar.is_ascii() {
+            let byte = scalar as u8;
+            if byte.is_ascii_alphanumeric()
+                || b"-_.!~*'()".contains(&byte)
+                || (WHOLE && RESERVED.contains(&byte))
+            {
+                out.push(scalar);
+                continue;
+            }
+        }
+        let mut utf8 = [0; char::MAX_LEN_UTF8];
+        for &byte in scalar.encode_utf8(&mut utf8).as_bytes() {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    new_str(rt, &out)
+}
+
+fn byte(input: &mut &[u16]) -> Option<u8> {
+    let &[percent, hi, lo] = input.split_off(..3)?.as_array()?;
+    if percent != u16::from(b'%') {
+        return None;
+    }
+    let hi = u8::try_from(hi).ok().and_then(|digit| char::from(digit).to_digit(16))?;
+    let lo = u8::try_from(lo).ok().and_then(|digit| char::from(digit).to_digit(16))?;
+    u8::try_from((hi << 4) | lo).ok()
+}
+
+fn decode<const WHOLE: bool>(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = js_to_string(rt, arg(args, 0))?;
+    let text = Gc::<Str>::exact(value).expect("ToString result");
+    if !string::code_points(text).any(|point| point == u32::from(b'%')) {
+        return Ok(value);
+    }
+    let units = utf16_units(text);
+    let mut input = units.as_slice();
+    let mut out = Vec::with_capacity(units.len());
+    while let Some(&first) = input.first() {
+        if first != u16::from(b'%') {
+            out.push(*input.split_off_first().expect("first code unit"));
+            continue;
+        }
+        let escaped = input;
+        let first = byte(&mut input).ok_or_else(|| malformed(rt))?;
+        let width = match first {
+            0x00..=0x7f => 1,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return Err(malformed(rt)),
+        };
+        if WHOLE && width == 1 && RESERVED.contains(&first) {
+            out.extend_from_slice(escaped.first_chunk::<3>().expect("percent escape"));
+            continue;
+        }
+        let mut bytes = [0; char::MAX_LEN_UTF8];
+        bytes[0] = first;
+        for next in &mut bytes[1..width] {
+            *next = byte(&mut input).ok_or_else(|| malformed(rt))?;
+        }
+        let decoded = core::str::from_utf8(&bytes[..width]).map_err(|_| malformed(rt))?;
+        out.extend(decoded.encode_utf16());
+    }
+    from_utf16(rt, &out)
+}

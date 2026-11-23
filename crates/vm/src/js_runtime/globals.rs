@@ -1,6 +1,7 @@
 //! The JS globals dict: `console`, `Math`, the `Object`/`Array`/`String`/`Number`/`Boolean`
 //! constructors, the `Error` family, `parseInt`/`parseFloat`/`isNaN`/`isFinite`.
 
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Value;
@@ -86,6 +87,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
     put(rt, globals, "NaN", Value::from_f64(f64::NAN))?;
     put(rt, globals, "Infinity", Value::from_f64(f64::INFINITY))?;
     put(rt, globals, "globalThis", globals_value)?;
+    put(rt, globals, "global", globals_value)?;
     add_natives(rt, globals, GLOBAL_FUNCTIONS)?;
 
     let console = dict::new(rt)?;
@@ -552,6 +554,7 @@ pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
     function("imul", math_imul),
     function("fround", math_fround),
     function("hypot", math_hypot),
+    function("sumPrecise", super::math_number::math_sum_precise),
     function("random", math_random),
 ];
 
@@ -584,7 +587,8 @@ pub(super) fn math_abs(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value>
 pub(super) fn math_floor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     rounding(rt, args, f64::floor)
 }
-fn math_ceil(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+/// Implements `Math.ceil` for both ordinary dispatch and the tracing leaf.
+pub(super) fn math_ceil(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     rounding(rt, args, f64::ceil)
 }
 fn math_round(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -823,8 +827,11 @@ fn object_names(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn object_descriptor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
     let key = properties::key(rt, arg(args, 1))?;
-    properties::reflect_own(rt, obj, key)?
-        .map_or(Ok(Value::UNDEFINED), |desc| desc.reflect(rt))
+    let mut descriptor = properties::reflect_own(rt, obj, key)?;
+    if descriptor.is_none() && super::lazy_globals::resolve(rt, obj, key)?.is_some() {
+        descriptor = properties::reflect_own(rt, obj, key)?;
+    }
+    descriptor.map_or(Ok(Value::UNDEFINED), |desc| desc.reflect(rt))
 }
 
 fn object_values(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -916,11 +923,7 @@ fn object_is(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn object_freeze(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let value = arg(args, 0);
-    if let Some(storage) = Gc::<Dict>::downcast(value) {
-        properties::seal(rt, storage, true)?;
-    }
-    Ok(value)
+    set_integrity(rt, arg(args, 0), true)
 }
 
 fn object_seal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1075,16 +1078,7 @@ fn define(rt: &mut Rt, obj: Value, key: Value, descriptor: Value) -> PyResult<()
     if !proxy::define_own_property(rt, obj, key, descriptor)? {
         return Err(type_error(rt, "Cannot define property"));
     }
-    if Gc::<Dict>::downcast(descriptor).is_none() {
-        return Err(type_error(rt, "Property description must be an object"));
-    }
-    let get = name(rt, "get")?;
-    if !get_prop(rt, descriptor, get)?.is_undefined() {
-        return Err(type_error(rt, "accessor properties are not supported"));
-    }
-    let value_key = name(rt, "value")?;
-    let value = get_prop(rt, descriptor, value_key)?;
-    set_prop(rt, obj, key, value)
+    Ok(())
 }
 
 fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1176,6 +1170,7 @@ static STRING_STATICS: &[MethodDef] = &[
     constructor(string_new),
     static_fn("fromCharCode", string_from_char_code),
     static_fn("fromCodePoint", string_from_code_point),
+    static_fn("raw", string_raw),
 ];
 
 fn string_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1186,6 +1181,50 @@ fn string_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return super::symbols::descriptive_string(rt, args[0]);
     }
     js_to_string(rt, args[0])
+}
+
+fn string_raw(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let raw_key = name(rt, "raw")?;
+    let raw = get_prop(rt, arg(args, 0), raw_key)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, raw);
+        let length_key = name(rt, "length")?;
+        let count = get_prop(rt, raw, length_key)?;
+        let count = js_to_number(rt, count)?.clamp(0.0, 9_007_199_254_740_991.0) as u64;
+        if count == 0 {
+            return new_str(rt, "");
+        }
+        let first = super::ops_helpers::get_elem(rt, raw, int_value(0))?;
+        let first = js_to_string(rt, first)?;
+        if count == 1 {
+            return Ok(first);
+        }
+        let first = Gc::<Str>::exact(first).expect("ToString result");
+        let mut result = super::utf16_units(first);
+        for index in 1..count {
+            if let Some(&value) = usize::try_from(index).ok().and_then(|index| args.get(index)) {
+                let value = js_to_string(rt, value)?;
+                append_raw_text(&mut result, value);
+            }
+            let item = super::ops_helpers::get_elem(rt, raw, number_value(index as f64))?;
+            let item = js_to_string(rt, item)?;
+            append_raw_text(&mut result, item);
+        }
+        from_utf16(rt, &result)
+    })
+}
+
+fn append_raw_text(out: &mut Vec<u16>, value: Value) {
+    let text = Gc::<Str>::exact(value).expect("ToString result");
+    for point in string::code_points(text) {
+        if let Ok(unit) = u16::try_from(point) {
+            out.push(unit);
+        } else {
+            let point = point - 0x1_0000;
+            out.push(0xd800 | (point >> 10) as u16);
+            out.push(0xdc00 | (point & 0x3ff) as u16);
+        }
+    }
 }
 
 fn string_from_char_code(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1266,14 +1305,17 @@ static ERROR_METHODS: &[MethodDef] = &[
     MethodDef::method("__str__", NativeFn::NoArgs(error_message)),
     MethodDef::getter("stack", error_stack),
     static_fn("isError", error_is_error),
+    static_fn("captureStackTrace", error_capture_stack_trace),
 ];
 
 /// The JS error classes, most derived first (for naming instances).
-static ERROR_CLASSES: [(&TypeKey, &str); 5] = [
+static ERROR_CLASSES: [(&TypeKey, &str); 7] = [
     (&JS_TYPE_ERROR_TYPE, "TypeError"),
     (&JS_RANGE_ERROR_TYPE, "RangeError"),
     (&JS_REFERENCE_ERROR_TYPE, "ReferenceError"),
     (&JS_SYNTAX_ERROR_TYPE, "SyntaxError"),
+    (&super::JS_URI_ERROR_TYPE, "URIError"),
+    (&super::JS_EVAL_ERROR_TYPE, "EvalError"),
     (&JS_ERROR_TYPE, "Error"),
 ];
 
@@ -1301,9 +1343,17 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     put(rt, storage, "constructor", class)?;
     let empty = new_str(rt, "")?;
     put(rt, storage, "message", empty)?;
-    put(rt, type_namespace(error), "prototype", prototype)?;
+    let namespace = type_namespace(error);
+    put(rt, namespace, "prototype", prototype)?;
+    put(rt, namespace, "stackTraceLimit", int_value(10))?;
     put(rt, globals, "Error", class)?;
-    for &(key, class_name) in &ERROR_CLASSES[..4] {
+    for &(key, class_name) in &ERROR_CLASSES[..ERROR_CLASSES.len() - 1] {
+        let type_error_bases = [error, rt.ty(BuiltinType::TypeError)];
+        let bases = if core::ptr::eq(key, &JS_TYPE_ERROR_TYPE) {
+            type_error_bases.as_slice()
+        } else {
+            core::slice::from_ref(&error)
+        };
         let ty = typeops::new_static_type(
             rt,
             &typeops::StaticTypeSpec {
@@ -1314,7 +1364,7 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
                 flags: TypeFlags::BASE_TYPE,
                 methods: &[],
             },
-            &[error],
+            bases,
         )?;
         super::vm_of(rt).register_type(key, ty);
         let class = ty.value(rt);
@@ -1333,6 +1383,10 @@ fn error_is_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let captured = name(rt, "__js_stack__")?;
+    if let Some(value) = attribute::getattr_opt(rt, this, captured)? {
+        return Ok(value);
+    }
     let key = name(rt, "__traceback__")?;
     let traceback = attribute::getattr(rt, this, key)?;
     let message = error_text(rt, this)?;
@@ -1342,6 +1396,66 @@ fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let frames = crate::traceback::format_traceback_plain(super::vm_of(rt), traceback);
     let message = Gc::<Str>::exact(message).map_or_default(rust_text);
     new_str(rt, &format!("{message}\n{frames}"))
+}
+
+fn stack_snapshot(rt: &mut Rt, heading: Value, skip_through: Value) -> PyResult<Value> {
+    let key = name(rt, "stackTraceLimit")?;
+    let constructor = registered(rt, &JS_ERROR_TYPE)?.value(rt);
+    let limit = attribute::getattr_opt(rt, constructor, key)?
+        .and_then(number_of)
+        .unwrap_or_default()
+        .max(0.0) as usize;
+    let mut text = Gc::<Str>::exact(heading).map_or_default(rust_text);
+    let vm = super::vm_of(rt);
+    let mut skipping = !skip_through.is_undefined();
+    let mut remaining = limit;
+    for frame in vm.python_frames() {
+        if skipping {
+            skipping = frame.function.value(&vm.rt) != skip_through;
+            continue;
+        }
+        if remaining == 0 {
+            break;
+        }
+        let code = frame.function.code();
+        let location = code.location(frame.offset());
+        let filename = Gc::<Str>::exact(code.filename()).map_or_default(rust_text);
+        let function = Gc::<Str>::exact(code.name()).map_or_default(rust_text);
+        let column = location.col + 1;
+        if function == "<module>" {
+            let _ = write!(text, "\n    at {filename}:{}:{column}", location.line);
+        } else {
+            let _ = write!(text, "\n    at {function} ({filename}:{}:{column})", location.line);
+        }
+        remaining -= 1;
+    }
+    new_str(rt, &text)
+}
+
+fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let target = arg(args, 0);
+    if is_primitive(target) {
+        return Err(type_error(rt, "Error.captureStackTrace target must be an object"));
+    }
+    let constructor = arg(args, 1);
+    let skip_through = if is_callable(rt, constructor) { constructor } else { Value::UNDEFINED };
+    let error = registered(rt, &JS_ERROR_TYPE)?;
+    let is_error = mro::is_subtype(rt.type_of(target), error);
+    let heading = if is_error { error_text(rt, target)? } else { new_str(rt, "Error")? };
+    let stack = stack_snapshot(rt, heading, skip_through)?;
+    if is_error {
+        let key = name(rt, "__js_stack__")?;
+        attribute::setattr(rt, target, key, stack)?;
+    } else if let Some(storage) = Gc::<Dict>::downcast(target) {
+        let key = name(rt, "stack")?;
+        properties::install_data(rt, storage, key, stack, properties::Attributes {
+            writable: true, enumerable: false, configurable: true,
+        })?;
+    } else {
+        let key = name(rt, "stack")?;
+        set_prop(rt, target, key, stack)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 /// `new Error(message?, options?)`: sets `message`, `name` and `cause`.
@@ -1372,6 +1486,10 @@ fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let args_tuple = tuple::from_slice(rt, &[message])?;
     let args_key = name(rt, "args")?;
     attribute::setattr(rt, this, args_key, args_tuple)?;
+    let heading = error_text(rt, this)?;
+    let stack = stack_snapshot(rt, heading, Value::UNDEFINED)?;
+    let captured = name(rt, "__js_stack__")?;
+    attribute::setattr(rt, this, captured, stack)?;
     Ok(Value::NONE)
 }
 
