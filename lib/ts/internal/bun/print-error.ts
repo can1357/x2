@@ -490,10 +490,19 @@ function safeGet(value: Dynamic, key: string): Dynamic {
     }
 }
 
+/** A property as text: "" when it is `undefined` or `null`, or when reading or converting it
+ * throws. */
+function safeText(value: Dynamic, key: string): string {
+    try {
+        const field = value[key];
+        return field === undefined || field === null ? "" : String(field);
+    } catch {
+        return "";
+    }
+}
+
 function describeThrown(value: Dynamic): Thrown {
     if (value instanceof Error) {
-        const name = safeGet(value, "name");
-        const message = safeGet(value, "message");
         const stack = safeGet(value, "stack");
         let code: string | undefined;
         try {
@@ -501,8 +510,8 @@ function describeThrown(value: Dynamic): Thrown {
             if (own !== undefined && "value" in own && typeof own.value === "string") code = own.value;
         } catch {}
         return {
-            name: name === undefined || name === null ? "" : String(name),
-            message: message === undefined || message === null ? "" : String(message),
+            name: safeText(value, "name"),
+            message: safeText(value, "message"),
             code,
             stack: typeof stack === "string" ? stack : "",
             frame: undefined,

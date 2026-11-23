@@ -726,7 +726,10 @@ function getSnapshotFile(testFile: string): void {
     try {
         parseFile();
     } catch (error) {
+        // A malformed file is not loaded: the next file must not start from its bytes.
         fs.closeSync(fd);
+        snapshots.fileBuf = [];
+        snapshots.values.clear();
         throw error;
     }
     snapshots.current = { testFile, path, fd };
@@ -911,7 +914,8 @@ function debugQuote(text: string): string {
  * point at the start of the call expression. */
 function callerLocation(): [string, number, number] {
     const limit = Error.stackTraceLimit;
-    // x2's Error has a fixed `stackTraceLimit`; its default reaches past the matcher frames.
+    // Raised for this one capture so the stack reaches past the matcher frames to the caller
+    // whatever limit the test set, then restored; a test may have made it read-only.
     try {
         Error.stackTraceLimit = 200;
     } catch {}
