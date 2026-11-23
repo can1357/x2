@@ -192,10 +192,12 @@ root, for these reasons:
   callee leaves an earlier callee's local there, which kept it alive across `gc.collect()`);
 - **frames suspended in a call** (`ret - 1`): the collector set of the instruction containing
   that word (`LiveSets::row_containing`): the call's reads and writes minus its result, and
-  for a call-family instruction its whole header `B-4 .. B` (the call-header clearing applies
-  only to the running frame), so a `CONT_INIT` caller's kept instance in `R[B-3]` stays a
-  root; the window from the callee's header up belongs to the callee frame (cut at its
-  header as before), and a continuation frame's saved words below that header stay roots;
+  for a call-family instruction its whole header `B-4 .. B`, so a `CONT_INIT` caller's kept
+  instance in `R[B-3]` stays a root; the window from the callee's header up belongs to the
+  callee frame (cut at its header as before), and a continuation frame's saved words below
+  that header stay roots. The call-header rule applies below that cut only: a `NO_SELF`
+  method callee's frame starts at `B+1`, so `R[B-4]` stays the caller's, holds what an
+  earlier call left there, and is cleared;
   a stale temporary of an earlier, finished callee (its locals left in the reused window) is
   cleared;
 - **frames whose pc is not inside their own code**, and code without sets: the live top

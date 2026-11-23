@@ -1620,6 +1620,20 @@ impl Code {
         Some(sets.temporaries(row))
     }
 
+    /// The start of the instruction CONTAINING code pointer `pc` (its `WIDE` prefix for a wide
+    /// one): for a frame suspended in a call at `ret - 1`, the call instruction itself. `None`
+    /// as for [`Self::collector_temporaries_at`].
+    pub fn instruction_containing(&self, pc: *const Ins) -> Option<*const Ins> {
+        let start = self.words.get();
+        let offset = pc.addr().checked_sub(start.addr())? / size_of::<Ins>();
+        if offset >= self.canon_len() {
+            return None;
+        }
+        let sets = self.collector_sets()?;
+        let row = sets.row_containing(u32::try_from(offset).ok()?)?;
+        Some(start.wrapping_add(sets.pc(row) as usize).cast_const())
+    }
+
     /// The collector sets, computed on first use (the live tops' analysis,
     /// `compiler::collector_sets`).
     fn collector_sets(&self) -> Option<&LiveSets> {
