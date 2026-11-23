@@ -10,13 +10,16 @@
 // real, as in Bun. The global timer functions are replaced once, when this module loads, by
 // functions that schedule on the fake clock while it is active and on the event loop otherwise,
 // so `setTimeout === globalThis.setTimeout` and every reference taken later keeps working across
-// `useFakeTimers()`/`useRealTimers()`.
+// `useFakeTimers()`/`useRealTimers()`. `node:timers` exports the same functions (importing it
+// loads this module), so its timers follow the fake clock whichever module loaded first.
 
 import * as time from "py:time";
 import * as loop from "internal:loop";
 import { setDateNow, waitForPromise } from "internal:bun-test-native";
 import { codedError } from "internal:errors";
 import { mockClock } from "internal:mock-clock";
+// Evaluated before the globals are replaced below: its timers stay on the event loop.
+import * as timersPromises from "node:timers/promises";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -96,8 +99,8 @@ const byId = new Map<number, TimerRecord>();
 /** The own (non-enumerable) property of a `Timeout` holding its state. */
 const kRecord = Symbol("kRecord");
 
-/** The object `setTimeout`/`setInterval` return while fake timers are active. A plain
- * constructor function: x2 cannot yet define accessors on a class prototype. */
+/** The object `setTimeout`/`setInterval` return while fake timers are active; constructing it
+ * directly throws, as Bun's does. */
 function Timeout(): never {
     throw new TypeError("Illegal constructor");
 }
@@ -192,8 +195,7 @@ const timeoutMembers: Record<string, PropertyDescriptor> = {
         return this;
     }),
 };
-// One `defineProperty` per member: x2 has no `Object.defineProperties` yet.
-for (const key of Object.keys(timeoutMembers)) Object.defineProperty(timeoutProto, key, timeoutMembers[key]);
+Object.defineProperties(timeoutProto, timeoutMembers);
 Object.defineProperty(timeoutProto, Symbol.dispose, {
     value: function (this: Dynamic) {
         cancel(recordOf(this, "[Symbol.dispose]"));
@@ -630,15 +632,15 @@ function schedule(kind: number, name: string, callback: Dynamic, delay: Dynamic,
     if (!fake.active) {
         if (kind === KIND_TIMEOUT) return real.setTimeout(callback, countdown, ...args);
         const handle = real.setInterval(callback, countdown, ...args);
-        Object.defineProperty(handle, kRepeats, { value: true });
+        realIntervals.add(handle);
         return handle;
     }
     return newTimer(kind, countdown, callback, args);
 }
 
-/** Marks the event loop's `setInterval` handles, which do not tell themselves apart from
+/** The event loop's `setInterval` handles, which do not tell themselves apart from
  * `setTimeout`'s, for `timerInfo`. */
-const kRepeats = Symbol("kRepeats");
+const realIntervals = new WeakSet<object>();
 
 /** The prototypes of the event loop's own timer handles. */
 const realTimeoutProto = (() => {
@@ -660,7 +662,7 @@ export function timerInfo(value: unknown): { kind: "timeout" | "interval" | "imm
     const record = findRecord(value);
     if (record !== undefined) return { kind: record.kind === KIND_INTERVAL ? "interval" : "timeout", id: record.id };
     const proto = Object.getPrototypeOf(value);
-    if (proto === realTimeoutProto) return { kind: Object.hasOwn(value, kRepeats) ? "interval" : "timeout", id: +(value as Dynamic) };
+    if (proto === realTimeoutProto) return { kind: realIntervals.has(value) ? "interval" : "timeout", id: +(value as Dynamic) };
     if (proto === realImmediateProto) return { kind: "immediate", id: +(value as Dynamic) };
     return undefined;
 }
@@ -681,21 +683,31 @@ function clear(value: Dynamic, clearReal: (handle: Dynamic) => void): void {
     else clearReal(value);
 }
 
-function setTimeout(callback: Dynamic, ...rest: Dynamic[]): Dynamic {
+/** `setTimeout`: on the fake clock while fake timers are active, else on the event loop. The
+ * global and `node:timers` export are this function. */
+export function setTimeout(callback: Dynamic, ...rest: Dynamic[]): Dynamic {
     return schedule(KIND_TIMEOUT, "setTimeout", callback, rest[0], rest.slice(1));
 }
 
-function setInterval(callback: Dynamic, ...rest: Dynamic[]): Dynamic {
+/** `setInterval`, fake-aware as `setTimeout`. */
+export function setInterval(callback: Dynamic, ...rest: Dynamic[]): Dynamic {
     return schedule(KIND_INTERVAL, "setInterval", callback, rest[0], rest.slice(1));
 }
 
-function clearTimeout(timeout: Dynamic): void {
+/** `clearTimeout`: cancels a fake timer or an event-loop one. */
+export function clearTimeout(timeout: Dynamic): void {
     clear(timeout, real.clearTimeout);
 }
 
-function clearInterval(interval: Dynamic): void {
+/** `clearInterval`, as `clearTimeout`. */
+export function clearInterval(interval: Dynamic): void {
     clear(interval, real.clearInterval);
 }
+
+// `util.promisify(setTimeout)` is `timers/promises`' (Bun: an enumerable, non-configurable getter).
+const promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+Object.defineProperty(setTimeout, promisifyCustom, { get: () => timersPromises.setTimeout, enumerable: true, configurable: false });
+Object.defineProperty(setInterval, promisifyCustom, { get: () => timersPromises.setInterval, enumerable: true, configurable: false });
 
 g.setTimeout = setTimeout;
 g.setInterval = setInterval;
@@ -878,12 +890,4 @@ export function setSystemTime(this: Dynamic, ...args: Dynamic[]): Dynamic {
 /** `now()`: `Date.now()`. */
 export function now(): number {
     return Date.now();
-}
-
-/** Bun's `--isolate` file boundary (`reset_for_isolation`): the real clocks come back and the
- * pending fake timers are dropped. */
-export function resetForIsolation(): void {
-    clearFakeTimers();
-    clearNow();
-    setFakeTimerMarker(false);
 }
