@@ -4433,7 +4433,13 @@ impl Compiler<'_, '_> {
         }
         let (length, ordinal) = (vm::jit_api::NATIVE_LEN, vm::jit_api::NATIVE_ORD);
         let isinstance = aux == vm::jit_api::NATIVE_ISINSTANCE;
-        if aux != vm::jit_api::NATIVE_FUNCTION && aux != length && aux != ordinal && !isinstance {
+        let js_control = aux == vm::jit_api::NATIVE_JS_CONTROL;
+        if aux != vm::jit_api::NATIVE_FUNCTION
+            && aux != length
+            && aux != ordinal
+            && !isinstance
+            && !js_control
+        {
             return false;
         }
         let site = core::ptr::from_ref(site).addr() as u64;

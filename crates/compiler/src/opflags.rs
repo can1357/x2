@@ -80,6 +80,10 @@ pub enum JsControlOp {
     YieldNext,
     /// Forwards an abrupt completion to the synchronous delegate.
     YieldAbrupt,
+    /// Whether array iteration is still the builtin one (`Array.prototype[Symbol.iterator]`
+    /// is the original `values`): destructuring a fresh array literal then binds its element
+    /// registers directly. The second argument is ignored.
+    ArrayIntact,
 }
 
 impl JsControlOp {
@@ -106,6 +110,7 @@ impl JsControlOp {
             18 => Self::YieldIterator,
             19 => Self::YieldNext,
             20 => Self::YieldAbrupt,
+            21 => Self::ArrayIntact,
             _ => return None,
         })
     }

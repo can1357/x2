@@ -692,6 +692,9 @@ pub enum Intrinsic {
     /// setattr plans it (`attrs::probe_generic_store`), bypassing the class's own
     /// `__setattr__` as the call does (frozen dataclasses' generated `__init__`).
     ObjectSetattr,
+    /// The JavaScript control helper (`_js_control`): the interpreter answers the array
+    /// destructuring checks (`BindStart` of a dense array, `ArrayIntact`) without the call.
+    JsControl,
 }
 
 impl MethodDef {

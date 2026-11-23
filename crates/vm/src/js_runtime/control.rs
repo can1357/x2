@@ -33,7 +33,8 @@ static OBJECT_KEYS_VERSION: StateKey = StateKey::new("js.Object.prototype enumer
 
 pub(super) static CONTROL: MethodDef = MethodDef::method(
     "_js_control", NativeFn::Positional { min: 2, max: 3, f: dispatch },
-);
+)
+.as_intrinsic(objects::Intrinsic::JsControl);
 static DEFAULT_ITERATOR_DEF: MethodDef = MethodDef::method(
     "[Symbol.iterator]", NativeFn::Positional { min: 1, max: 1, f: default_iterator },
 );
@@ -180,8 +181,61 @@ pub fn array_iterator_close_keys(rt: &mut Rt) -> Option<[Gc<Dict>; 2]> {
     Some([super::type_namespace(ty), root])
 }
 
+/// Whether `BindStart` of `value` for a pattern of `need` leading elements answers `value`
+/// itself, so the pattern indexes it directly: an exact array without holes, own properties
+/// or locks (its header's `aux` word is 0) and with at least `need` elements, while
+/// [`default_array_iteration`].
+pub fn binds_directly(rt: &Rt, value: Value, need: usize) -> bool {
+    Gc::<List>::exact(value).is_some_and(|items| items.header().aux() == 0 && need <= list::len(items))
+        && default_array_iteration(rt)
+}
+
+/// The interpreter's answer to a call of the control helper with `args` (the operation, then
+/// its operands) that needs no call: `BindStart` of an array that [`binds_directly`] (the
+/// array) and `ArrayIntact`. `None` for every other call, which runs the helper.
+#[inline]
+pub fn control_quick(rt: &Rt, args: &[Value]) -> Option<Value> {
+    const BIND_START: i64 = JsControlOp::BindStart as i64;
+    const ARRAY_INTACT: i64 = JsControlOp::ArrayIntact as i64;
+    let op = *args.first()?;
+    if !op.is_int() {
+        return None;
+    }
+    match (op.as_int(), args.len()) {
+        (BIND_START, 3) => {
+            let (value, count) = (args[1], args[2]);
+            (count.is_int()
+                && usize::try_from(count.as_int()).is_ok_and(|need| binds_directly(rt, value, need)))
+            .then_some(value)
+        }
+        (ARRAY_INTACT, 2) => Some(Value::from_bool(default_array_iteration(rt))),
+        _ => None,
+    }
+}
+
+/// The `@@iterator` of `value` when finding it reads one prototype slot and runs no code: an
+/// exact array without own properties (its prototype is `Array.prototype`) or an exact string,
+/// while that prototype's slot is set. The first case of [`iterator_property`].
+fn plain_iterator_method(rt: &Rt, value: Value) -> Option<Value> {
+    let slot = if let Some(items) = Gc::<List>::exact(value) {
+        if list::js_properties(items).is_some() {
+            return None;
+        }
+        &ARRAY_ITERATOR_PROPERTY
+    } else if Gc::<Str>::exact(value).is_some() {
+        &STRING_ITERATOR_PROPERTY
+    } else {
+        return None;
+    };
+    let method = state_rt(rt, slot);
+    (!method.is_unbound()).then_some(method)
+}
+
 /// The Symbol.iterator property bypasses string coercion and is not a string key.
 pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Value>> {
+    if let Some(method) = plain_iterator_method(rt, obj) {
+        return Ok(Some(method));
+    }
     if obj.is_none() || obj.is_undefined() {
         return Err(type_error(rt, "Cannot read Symbol.iterator of null or undefined"));
     }
@@ -325,6 +379,7 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         (Some(JsControlOp::AsyncIsReturn), None) => Ok(Value::from_bool(super::asyncfn::is_async_return(rt, obj))),
         (Some(JsControlOp::AsyncReturn), None) => Err(super::asyncfn::raise_return(rt, obj)),
+        (Some(JsControlOp::ArrayIntact), None) => Ok(Value::from_bool(default_array_iteration(rt))),
         _ => Err(type_error(rt, "Invalid JS control operation or arguments")),
     }
 }
@@ -395,6 +450,9 @@ fn binder(rt: &mut Rt, source: Value, next: Value, kind: i64) -> PyResult<Value>
 }
 
 fn bind_start(rt: &mut Rt, value: Value, fast: Option<usize>) -> PyResult<Value> {
+    if fast.is_some_and(|need| binds_directly(rt, value, need)) {
+        return Ok(value);
+    }
     let method = iterator_property(rt, value)?;
     bind_start_method(rt, value, fast, method)
 }

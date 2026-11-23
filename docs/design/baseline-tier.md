@@ -721,7 +721,10 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     `ord` of a one-byte character inline, else `native_cached` with the pc published. The
     `NATIVE_ISINSTANCE` plan of a two-argument call answers `type(value) is cls` for two
     plain heap objects inline, then `isinstance_cached` (no publish: it reads types only),
-    and only the cases it leaves open call the native body.
+    and only the cases it leaves open call the native body. The `NATIVE_JS_CONTROL` plan
+    (the JS control helper) calls `native_cached`, which answers a dense array's
+    `BindStart` and `ArrayIntact` without the helper (`js_runtime::control_quick`, as the
+    interpreter's hit).
   - `ITER_NEXT_NATIVE`: a dict iterator's leaf steps first (`baseline::dict_leaf`, nothing
     published: `dict::next_leaf`, and a forward item iterator's row into a fused two-target
     `UNPACK`), then `baseline::iter_native` with the instruction published, as the handler's

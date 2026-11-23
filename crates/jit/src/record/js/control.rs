@@ -23,6 +23,9 @@
 //!   (making the key iterator runs no user code then; its steps are the iterator class's
 //!   `iternext_fast`).
 //!
+//! - `ArrayIntact` (the frontend's check before it binds an array literal's element registers
+//!   directly) is `true` behind the same keys guard.
+//!
 //! Everything else keeps the interpreter's `CALLG`.
 
 use abi::Value;
@@ -38,7 +41,7 @@ use vm::js_runtime::{
 use super::{conv, list_len, vm};
 use crate::helpers;
 use crate::ir::field::Field;
-use crate::ir::{IrOp, IrRef, IrType};
+use crate::ir::{IrBuf, IrOp, IrRef, IrType};
 use crate::record::{Insn, Pending, RecResult, Recorder, access, calls};
 
 /// `CALL A, B, C` of the `JsControl` intrinsic (callee in `callee_slot`, the operation in
@@ -77,6 +80,7 @@ pub(in crate::record) fn record(
             Plan::Start(usize::try_from(count).ok().filter(|&count| count <= length))
         }
         (JsControlOp::LoopIter, None, _) if plain_list(rt, items) => Plan::Start(None),
+        (JsControlOp::ArrayIntact, None, _) if js_runtime::default_array_iteration(rt) => Plan::Intact,
         (JsControlOp::BindNext | JsControlOp::BindSkip, Some(_), Some(index))
             if index >= 0 && iterator.is_some_and(|it| steppable(rt, it)) =>
         {
@@ -105,7 +109,7 @@ pub(in crate::record) fn record(
         }
         _ => return Ok(false),
     };
-    if matches!(plan, Plan::Start(_) | Plan::Spread(_)) && !array_proto_keys(rec, false)? {
+    if matches!(plan, Plan::Start(_) | Plan::Spread(_) | Plan::Intact) && !array_proto_keys(rec, false)? {
         return Ok(false);
     }
     if let Plan::CloseIterator(keys) = plan
@@ -135,6 +139,10 @@ pub(in crate::record) fn record(
                 rec.guard(if fast.is_some() { IrOp::GE } else { IrOp::LT }, len, count)?;
             }
             if fast.is_some() { list } else { new_iterator(rec, list)? }
+        }
+        Plan::Intact => {
+            array_proto_keys(rec, true)?;
+            IrBuf::kbool(true)
         }
         Plan::Next => {
             let it = rec.get(object)?;
@@ -220,6 +228,8 @@ enum Plan {
     /// `BindStart`/`LoopIter` of a list: the list itself for a pattern of the count it holds
     /// (`Some`), else a new array iterator.
     Start(Option<usize>),
+    /// `ArrayIntact` while the builtin array iteration holds.
+    Intact,
     /// `BindNext`/`BindSkip` of an array iterator.
     Next,
     /// `BindRest` of a dense list (the direct-indexing pattern).

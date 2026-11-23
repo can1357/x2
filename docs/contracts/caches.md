@@ -312,7 +312,12 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   bound method's `__func__` with it and reads the generator from `__self__` (a bound method
   never changes either). A callee that fits but cannot be resumed here (running, finished,
   another receiver, tracing) takes the generic call, which raises as the native body does,
-  without counting a miss.
+  without counting a miss. A call of the JS control helper (the def tagged
+  `Intrinsic::JsControl`, `aux` `NATIVE_JS_CONTROL`) answers `BindStart` of an array a pattern
+  indexes directly (an exact list with header `aux` 0, long enough, while
+  `Array.prototype[Symbol.iterator]` is the builtin `values`) with the array, and
+  `ArrayIntact` with that last check, inline (`js_runtime::control_quick`, a leaf, in both
+  variants); every other operation calls the helper.
 - `CALL_METHOD_NATIVE` with the `GENERATOR_STEP` flag (`g.__next__()`, the slot wrapper
   tagged `Intrinsic::GeneratorNext` with no argument, or `g.send(x)`, the def tagged
   `Intrinsic::GeneratorSend` with one): under the plan's guards, an exact generator of

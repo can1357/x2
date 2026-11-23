@@ -354,6 +354,10 @@ const NATIVE_GENERATOR_NEXT: u32 = 8;
 
 const NATIVE_JS_NEW_CLASS: u32 = 9;
 const NATIVE_JS_NEW_FUNCTION: u32 = 10;
+/// A call of the JavaScript control helper ([`Intrinsic::JsControl`]): a `NATIVE_FUNCTION`
+/// plan whose hit answers `js_runtime::control_quick`'s operations (a destructured dense
+/// array, the array-iteration check) without the native call.
+pub const NATIVE_JS_CONTROL: u32 = 11;
 
 // The `aux` word of the Python forms (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): the window in
 // the low byte, the callee's shape in two flags, the number of trailing defaults to fill
@@ -541,6 +545,7 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_GENERATOR_NEXT => "generator_next",
             NATIVE_JS_NEW_CLASS => "js_new_class",
             NATIVE_JS_NEW_FUNCTION => "js_new_function",
+            NATIVE_JS_CONTROL => "js_control",
             _ => "?",
         },
         Op::CALL_METHOD_NATIVE => {
@@ -686,6 +691,7 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
                 (Some(Intrinsic::Ord), 1) => NATIVE_ORD,
                 (Some(Intrinsic::Next), 1) => NATIVE_NEXT,
                 (Some(Intrinsic::IsInstance), 2) => NATIVE_ISINSTANCE,
+                (Some(Intrinsic::JsControl), 2 | 3) => NATIVE_JS_CONTROL,
                 _ => NATIVE_FUNCTION,
             },
             _ => NATIVE_FUNCTION,
@@ -1336,6 +1342,25 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
     }
+    // A JS control call answered inline (`js_runtime::control_quick`: an array destructured
+    // by direct indexing, the array-iteration check). Every other operation calls the helper.
+    if cache.aux == NATIVE_JS_CONTROL
+        && callee == cache.cached
+        && cache.version != quicken::POISON
+    {
+        // SAFETY: B..B+C is the verified argument window of this call; the answer only
+        // reads, and the runtime borrow ends with it.
+        let quick = unsafe {
+            let args = slice::from_raw_parts(st.base.wrapping_add(o.b()) as *const Value, o.c());
+            js_runtime::control_quick(Rt::from_thread_ref(st.th), args)
+        };
+        if let Some(value) = quick {
+            quicken::plans::taken(Op::CALL_NATIVE, "js_control");
+            // SAFETY: A is a verified register.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
+    }
     // `next(g)` of an exact generator that can be resumed: its frame runs in this driver, a
     // yield writes A and falls through, a return raises `StopIteration` at this call. A
     // running generator takes the native body (`ValueError`), a finished one raises there.
@@ -1418,6 +1443,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             || cache.aux == NATIVE_ORD
             || cache.aux == NATIVE_NEXT
             || cache.aux == NATIVE_ISINSTANCE
+            || cache.aux == NATIVE_JS_CONTROL
         {
             (cache.version != quicken::POISON, None)
         } else {
@@ -1845,6 +1871,11 @@ pub unsafe extern "C" fn native_cached(
     let rt = unsafe { Rt::from_thread(th) };
     // SAFETY: the verified window contains nargs rooted Python values.
     let args = unsafe { slice::from_raw_parts(args, nargs) };
+    if kind == NATIVE_JS_CONTROL
+        && let Some(value) = js_runtime::control_quick(rt, args)
+    {
+        return to_abi(Ok(value));
+    }
     let result = if kind == NATIVE_CLASS {
         typeops::call_type(
             rt,
