@@ -954,7 +954,7 @@ impl CObject { pub fn block(&self) -> usize; pub fn set_block(&self, block: usiz
 | State | Meaning | At `ob_refcnt == 0` |
 |---|---|---|
 | C-primary | block allocated by `tp_alloc`, `value = UNBOUND` | `tp_finalize` (once) then `tp_dealloc`, synchronously in `_Py_Dealloc` |
-| bound | first crossing created the companion (`cobject::alloc`; registered for finalization only when its type has a finalizer: `__del__` or a C `tp_finalize`), `bindings[companion] = block`, `value` = companion | nothing; the companion owns the block |
+| bound | first crossing created the companion (`cobject::alloc`; registered for finalization when its type has a finalizer, `__del__` or a C `tp_finalize`, or is a Python class: §10.5), `bindings[companion] = block`, `value` = companion | nothing; the companion owns the block |
 | companion dead, type without finalizer | the binding sweep finds the companion unreachable | Core unbinds the block (`companion.set_block(0)`) and queues it; the service runs `tp_dealloc` (the common case: no finalizer queue, no per-object registration) |
 | companion dead, type with finalizer | the collector found the companion unreachable; the finalizer queue calls `CapiHooks::finalize` | Core runs `tp_finalize` (if set, once), then `tp_dealloc` if the count is still 0; otherwise the block stays (resurrected) and is re-bound to the same companion |
 | static | `PyObject_HEAD_INIT` instance | companion created on first crossing and rooted forever |
@@ -1105,6 +1105,19 @@ Reference cycles through C objects are collected at major collections, CPython's
   every class whose type object reached C stayed alive through its own `tp_mro`), so cycles
   through any of them are collected (cells hold their value through pins). Test:
   `capi/tests/t_builtinsub.c` ("classes die").
+- **Heap types outlive their C instances** (CPython: each instance holds a reference to its
+  type, released by `subtype_dealloc` after the base deallocator). A companion or NATIVE
+  mirror whose class is a Python class is registered for finalization when bound
+  (`mirror::bind`): a collection that finds it dead keeps it and its class alive one more
+  cycle, and `gc_hooks::finalize` runs its C deallocator then (Python code that deallocator
+  runs sees the class, its attributes and methods; greenlet's `green_dealloc` kills the
+  greenlet). A C-only tracked block's reference to its class (`subtype_traverse`) stays
+  unexplained in trial deletion, so the class lives until the block is deallocated. A class in
+  the same cycle as its instances dies in the collection after their deallocation, with full
+  access in between (CPython clears the class's dict first). Defensive: orphaning a type
+  mirror clears its `tp_cache` (`type_of_c` answers `None`, `PyType_IsSubtype` walks
+  `tp_base`), and `PyType_Ready` of an orphaned type mirror raises `SystemError`. Test:
+  `t_builtinsub` ("garbage with class", "instances before class").
 - **`DEBUG_SAVEALL`.** An explicit collection that keeps its garbage gives each C-only member
   its x2 value (a companion) instead of clearing it; `gc.garbage` lists it after the
   Python-visible members (`capi::take_saved_garbage`). Test: `capi/tests/t_cycles.c`.

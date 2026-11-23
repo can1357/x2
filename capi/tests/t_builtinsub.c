@@ -11,7 +11,9 @@
    datetime whose own read-only `_year` must not hide the base's storage (pandas'
    _Timestamp), and a weakref.ref subclass whose tp_new calls _PyWeakref_RefType's
    (gevent's Cython ValuedWeakRef).  Python subclasses of C types are collected once their
-   instances are gone, also when the class object reached C code.  A spec type without
+   instances are gone, also when the class object reached C code, and an instance that is
+   garbage together with its class still type-checks against its C base in its tp_dealloc
+   (greenlet's green_dealloc).  A spec type without
    Py_tp_new inherits object's, so object.__new__(PythonSubclass) is safe (zope.interface's
    _ImmutableDeclaration); one with its own tp_new is not. */
 #define PY_SSIZE_T_CLEAN
@@ -466,6 +468,87 @@ static PyTypeObject Holder_Type = {
     .tp_members = holder_members,
 };
 
+/* ---- GC type whose tp_dealloc type-checks against itself (greenlet's green_dealloc) ---- */
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *payload;
+} CheckedObject;
+
+static PyTypeObject Checked_Type;
+static long checked_deallocs;
+static long checked_typecheck_failures;
+static PyObject *checked_hook;
+
+static int
+checked_traverse(PyObject *self, visitproc visit, void *arg)
+{
+    Py_VISIT(((CheckedObject *)self)->payload);
+    return 0;
+}
+
+static int
+checked_clear(PyObject *self)
+{
+    Py_CLEAR(((CheckedObject *)self)->payload);
+    return 0;
+}
+
+static void
+checked_dealloc(PyObject *self)
+{
+    PyObject_GC_UnTrack(self);
+    checked_deallocs++;
+    /* Python code first (greenlet's green_dealloc kills the greenlet): it may reuse memory the
+       collector freed. */
+    if (checked_hook != NULL) {
+        PyObject *exc = PyErr_GetRaisedException();
+        Py_SET_REFCNT(self, 1);
+        PyObject *result = PyObject_CallOneArg(checked_hook, self);
+        Py_SET_REFCNT(self, 0);
+        if (result == NULL) {
+            PyErr_WriteUnraisable(checked_hook);
+        }
+        Py_XDECREF(result);
+        PyErr_SetRaisedException(exc);
+    }
+    if (!PyObject_TypeCheck(self, &Checked_Type)) {
+        checked_typecheck_failures++;
+    }
+    Py_CLEAR(((CheckedObject *)self)->payload);
+    Py_TYPE(self)->tp_free(self);
+}
+
+static PyObject *
+checked_set_hook(PyObject *module, PyObject *hook)
+{
+    Py_XSETREF(checked_hook, hook == Py_None ? NULL : Py_NewRef(hook));
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+checked_counts(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    return Py_BuildValue("(ll)", checked_deallocs, checked_typecheck_failures);
+}
+
+static PyMemberDef checked_members[] = {
+    {"payload", Py_T_OBJECT_EX, offsetof(CheckedObject, payload), 0, NULL},
+    {NULL}
+};
+
+static PyTypeObject Checked_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "t_builtinsub.Checked",
+    .tp_basicsize = sizeof(CheckedObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
+    .tp_new = PyType_GenericNew,
+    .tp_dealloc = checked_dealloc,
+    .tp_traverse = checked_traverse,
+    .tp_clear = checked_clear,
+    .tp_members = checked_members,
+};
+
 /* ---- spec types over object: inherited tp_new (Plain) and their own (Owned) ---- */
 
 typedef struct {
@@ -533,6 +616,8 @@ static PyMethodDef module_methods[] = {
     {"inspect", inspect, METH_O, NULL},
     {"tick_deallocs", tick_get_deallocs, METH_NOARGS, NULL},
     {"holder_deallocs", holder_get_deallocs, METH_NOARGS, NULL},
+    {"checked_counts", checked_counts, METH_NOARGS, NULL},
+    {"checked_set_hook", checked_set_hook, METH_O, NULL},
     {NULL}
 };
 
@@ -559,7 +644,7 @@ PyInit_t_builtinsub(void)
         PyType_Ready(&CountingDict_Type) < 0 || PyType_Ready(&Failure_Type) < 0 ||
         PyType_Ready(&Error_Type) < 0 || PyType_Ready(&StaticProperty_Type) < 0 ||
         PyType_Ready(&Stamp_Type) < 0 || PyType_Ready(&TaggedRef_Type) < 0 ||
-        PyType_Ready(&Holder_Type) < 0) {
+        PyType_Ready(&Holder_Type) < 0 || PyType_Ready(&Checked_Type) < 0) {
         return NULL;
     }
     PyObject *module = PyModule_Create(&module_def);
@@ -575,6 +660,7 @@ PyInit_t_builtinsub(void)
         PyModule_AddObjectRef(module, "Stamp", (PyObject *)&Stamp_Type) < 0 ||
         PyModule_AddObjectRef(module, "TaggedRef", (PyObject *)&TaggedRef_Type) < 0 ||
         PyModule_AddObjectRef(module, "Holder", (PyObject *)&Holder_Type) < 0 ||
+        PyModule_AddObjectRef(module, "Checked", (PyObject *)&Checked_Type) < 0 ||
         PyModule_Add(module, "Plain", PyType_FromSpec(&plain_spec)) < 0 ||
         PyModule_Add(module, "Owned", PyType_FromSpec(&owned_spec)) < 0 ||
         PyModule_Add(module, "Tick",

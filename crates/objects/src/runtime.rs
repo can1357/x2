@@ -912,8 +912,12 @@ pub struct CapiHooks {
     /// Returns whether it released any C object: their deallocation may have dropped the
     /// last references to x2 objects, which only the next collection can free.
     pub service: fn(&mut Rt) -> bool,
-    /// Runs the C deallocator of an extension instance whose companion became unreachable.
-    pub finalize: fn(&mut Rt, Gc<crate::cobject::CObject>),
+    /// Runs the C deallocator of an object with a C payload the collector found dead: an
+    /// extension instance's companion, or a value the C API registered for finalization (an
+    /// instance of a Python subclass of a C type, so its class outlives its C deallocator, as
+    /// in CPython). Called for every finalized value that is not a memoryview; a value
+    /// without such a payload needs nothing.
+    pub finalize: fn(&mut Rt, Value),
     /// The dict in the C dict slot of an extension instance whose type has
     /// `tp_dictoffset > 0`, without allocating: `None` when the type has no C dict slot (the
     /// companion's dict field applies), `Some(None)` when the slot is empty.

@@ -357,6 +357,22 @@ pub unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) {
                 owned(op.as_ptr(), &mut subtract);
             }
         }
+        // A C-only block's reference to its Python class (`subtype_traverse` reports it) stays
+        // a root: the block's `tp_dealloc` may run after this collection (as cyclic garbage,
+        // in the service), and CPython's heap types outlive their instances.
+        for &op in tracked.iter() {
+            let op = op.as_ptr();
+            if c_only(op) {
+                let tp = (*op).ob_type.cast::<PyObject>();
+                if !tp.is_null()
+                    && mirror::has_head(tp)
+                    && (*mirror::head(tp)).kind == MirrorKind::Type
+                    && let Some(remaining) = refs.get_mut(&tp.addr())
+                {
+                    *remaining += 1;
+                }
+            }
+        }
         let mut report = |value: Value| roots.value(value);
         for (&address, &remaining) in refs.iter() {
             if remaining <= 0 {

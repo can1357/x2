@@ -8,9 +8,11 @@
 //! are reference-counted by the C API (`docs/contracts/capi.md` §9); the companion's trace
 //! reports them through the C API's hook ([`set_trace_hook`], the block's `tp_traverse`), so
 //! reference cycles through C objects are collected (ADR 0051). A companion whose type has a finalizer (`__del__`, a C
-//! `tp_finalize`) is registered for finalization like any such instance, so the collector hands
-//! it to the C API hook ([`crate::runtime::CapiHooks::finalize`]) when it becomes unreachable;
-//! the C API's binding sweep deallocates the block of every other dead companion.
+//! `tp_finalize`) is registered for finalization like any such instance, and so is one whose
+//! type is a Python class (the C API registers it, so the class outlives the C deallocator);
+//! the collector hands it to the C API hook ([`crate::runtime::CapiHooks::finalize`]) when it
+//! becomes unreachable. The C API's binding sweep deallocates the block of every other dead
+//! companion.
 
 use core::cell::Cell;
 use core::ptr::null_mut;
@@ -105,9 +107,10 @@ pub fn alloc(rt: &mut Rt, ty: Gc<Type>, block: usize) -> PyResult<Gc<CObject>> {
     Ok(object)
 }
 
-/// Hands a companion popped from the finalizer queue to the C API ([`crate::finalize`]).
-pub(crate) fn finalize(rt: &mut Rt, object: Gc<CObject>) {
+/// Hands a value popped from the finalizer queue (a companion, or a value the C API
+/// registered) to the C API ([`crate::finalize`]).
+pub(crate) fn finalize(rt: &mut Rt, value: abi::Value) {
     if let Some(hooks) = rt.capi_hooks() {
-        (hooks.finalize)(rt, object);
+        (hooks.finalize)(rt, value);
     }
 }

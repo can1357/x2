@@ -226,6 +226,14 @@ unsafe fn orphan(op: *mut PyObject, state: &mut CapiState, cyclic: bool) -> Opti
         } else {
             (*head).value = Value::UNBOUND;
             (*head).flags = ((*head).flags & !MirrorFlags::BOUND) | MirrorFlags::ORPHAN;
+            if (*head).kind == mirror::MirrorKind::Type {
+                // The x2 type is freed after the sweep: `type_of_c` must not answer it. C
+                // code still using the type object (the `tp_dealloc` of its instances in the
+                // same garbage, `PyObject_TypeCheck` against a C base) sees CPython's state
+                // after `type_clear`, and `PyType_IsSubtype` walks `tp_base` as CPython's
+                // `type_is_subtype_base_chain` does without `tp_mro`.
+                (*op.cast::<crate::ffi::PyTypeObject>()).tp_cache = core::ptr::null_mut();
+            }
         }
         if (*head).flags & MirrorFlags::X2_REF != 0 {
             // The x2 object died: the binding's reference goes with it.
@@ -386,9 +394,15 @@ unsafe fn release(rt: &mut Rt, op: *mut PyObject) -> bool {
     true
 }
 
-/// A dead companion from the finalizer queue: unbinds its block and, when no C code holds the
-/// block, runs its deallocator (`docs/contracts/capi.md` §10.3).
-fn finalize(rt: &mut Rt, companion: Gc<CObject>) {
+/// A dead value from the finalizer queue with a C payload: a companion (its block) or a value
+/// [`mirror::bind`] registered (its NATIVE mirror). Unbinds the C object and, when no C code
+/// holds it, runs its deallocator while the value, hence its class, is still alive
+/// (`docs/contracts/capi.md` §10.3). Values without a C payload need nothing.
+fn finalize(rt: &mut Rt, value: Value) {
+    let Some(companion) = Gc::<CObject>::downcast(value) else {
+        finalize_native_mirror(rt, value);
+        return;
+    };
     let op = companion.block() as *mut PyObject;
     if op.is_null() {
         return;
@@ -412,6 +426,43 @@ fn finalize(rt: &mut Rt, companion: Gc<CObject>) {
             if (*(*op).ob_type).tp_flags & Py_TPFLAGS_HAVE_GC == 0 {
                 (*mirror::head(op)).flags &= !MirrorFlags::FINALIZED;
             }
+            return;
+        }
+        mirror::dealloc_native(rt, op);
+    }
+    if rt.is_pending() {
+        rt.report_pending_unraisable(
+            Value::NONE,
+            "Exception ignored while deallocating a C object",
+        );
+    }
+}
+
+/// [`finalize`] for a value that is not a companion: releases its NATIVE mirror (the C object
+/// of an instance of a Python subclass of a C subtype of a builtin) as `orphan` would have
+/// after the collection, now while the value and its class live.
+fn finalize_native_mirror(rt: &mut Rt, value: Value) {
+    // SAFETY: after init, on the interpreter thread; the mirror is valid while bound.
+    unsafe {
+        let Some(op) = mirror::lookup(value) else {
+            return;
+        };
+        if !mirror::has_head(op) {
+            return;
+        }
+        let head = mirror::head(op);
+        let flags = (*head).flags;
+        if flags & MirrorFlags::NATIVE == 0 || flags & MirrorFlags::BOUND == 0 {
+            return;
+        }
+        mirror::unbind(op);
+        (*head).flags |= MirrorFlags::ORPHAN;
+        if (*head).flags & MirrorFlags::X2_REF != 0 {
+            (*head).flags &= !MirrorFlags::X2_REF;
+            refcnt::set_count(op, refcnt::count(op).saturating_sub(1));
+        }
+        if refcnt::count(op) > 0 {
+            // C still holds it: `_Py_Dealloc` deallocates it when the count reaches zero.
             return;
         }
         mirror::dealloc_native(rt, op);

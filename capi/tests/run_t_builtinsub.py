@@ -205,3 +205,49 @@ show("classes die", lambda: (
     class_survivors(object, lambda cls: m.inspect(cls)),
 ))
 show("holder deallocs", lambda: m.holder_deallocs() - holders_before)
+
+
+def make_checked_class(count, cyclic):
+    class Sub(m.Checked):
+        label = "L"
+
+        def describe(self):
+            return "described " + type(self).label
+
+    Sub.kept = []
+    for _ in range(count):
+        item = Sub()
+        if cyclic:
+            # Garbage in the same cycle as its class.
+            item.payload = Sub
+            Sub.kept.append(item)
+    return weakref.ref(Sub)
+
+
+seen = []
+
+
+def checked_hook(obj):
+    # Runs inside the C tp_dealloc, as greenlet's kill runs user code.
+    seen.append(type(obj).__name__)
+    if not cyclic_run:
+        # With its class alive: CPython clears a garbage class's dict before deallocating
+        # instances in its cycle, so the cyclic run only records the name.
+        seen.append((type(obj).label, obj.describe(), isinstance(obj, m.Checked)))
+    # Reuses what the collection freed (classes and their namespaces among it).
+    [type("Churn%d" % index, (), {"x": [index] * 8})() for index in range(200)]
+
+
+m.checked_set_hook(checked_hook)
+for cyclic_run in (True, False):
+    seen.clear()
+    checked_before = m.checked_counts()
+    class_refs = [make_checked_class(5, cyclic_run) for _ in range(2)]
+    for _ in range(4):
+        gc.collect()
+    show("garbage with class" if cyclic_run else "instances before class",
+         lambda: (sum(ref() is not None for ref in class_refs),
+                  m.checked_counts()[0] - checked_before[0],
+                  m.checked_counts()[1] - checked_before[1],
+                  sorted(set(map(str, seen)))))
+m.checked_set_hook(None)

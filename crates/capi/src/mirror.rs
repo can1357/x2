@@ -698,11 +698,15 @@ pub unsafe fn free_object(rt: &mut Rt, op: *mut PyObject) {
 /// Makes `value` the x2 value of the headed object `op`.
 ///
 /// Heap values are registered in the bindings (an extension block bound to its companion only on `young`: the companion holds
-/// its block), immediates are flagged `IMMEDIATE`.
+/// its block), immediates are flagged `IMMEDIATE`. A value with a C payload (an extension
+/// block's companion, a NATIVE mirror) whose class is a Python class is registered for
+/// finalization: the collector then keeps it, and its class, alive until `gc_hooks::finalize`
+/// ran its C deallocator, as CPython's heap types outlive their instances (each holds a
+/// reference to its type).
 ///
 /// # Safety
 /// After [`crate::init`]; `op` has a head and no value yet; a heap `value` has no C object yet.
-pub unsafe fn bind(_rt: &Rt, op: *mut PyObject, value: Value) {
+pub unsafe fn bind(rt: &mut Rt, op: *mut PyObject, value: Value) {
     // SAFETY: caller contract.
     let head = unsafe { head(op) };
     // SAFETY: the head is valid.
@@ -711,11 +715,17 @@ pub unsafe fn bind(_rt: &Rt, op: *mut PyObject, value: Value) {
         (*head).flags &= !MirrorFlags::ORPHAN;
         if value.is_heap() {
             (*head).flags |= MirrorFlags::BOUND;
+            let companion = Gc::<CObject>::downcast(value).is_some();
             let state = crate::state();
-            if Gc::<CObject>::downcast(value).is_none() {
+            if !companion {
                 bindings_insert(state, value.addr(), NonNull::new_unchecked(op));
             }
             list_push(&mut state.young, op);
+            if (companion || (*head).flags & MirrorFlags::NATIVE != 0)
+                && rt.type_of(value).has_flags(TypeFlags::HEAP_TYPE)
+            {
+                rt.register_finalizer(value);
+            }
         } else {
             (*head).flags |= MirrorFlags::IMMEDIATE;
         }

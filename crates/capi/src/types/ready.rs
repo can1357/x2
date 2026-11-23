@@ -389,6 +389,15 @@ pub(crate) unsafe fn ready(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
             if (*head).flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) != 0 {
                 return Ok(());
             }
+            if (*head).flags & MirrorFlags::ORPHAN != 0 {
+                // The type object of a class the collector freed while C objects of it were
+                // still being deallocated (`gc_hooks::orphan`): its C fields stay usable, but
+                // it has no x2 type to give Python, and readying it again would make another.
+                return Err(rt.raise(
+                    Exc::SystemError,
+                    format_args!("type {} was collected", c_name(tp)),
+                ));
+            }
         }
         if !headed && (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
             // A static type has per-interpreter contents (ADR 0113): pristine in every other

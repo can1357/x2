@@ -24,7 +24,7 @@ use abi::{GcHeader, OpaqueType, Value};
 
 use crate::buffer::{self, MemoryView};
 use crate::call::call_method_value;
-use crate::cobject::{self, CObject};
+use crate::cobject;
 use crate::dict::{self, Dict, DictEvent};
 use crate::layout::{Gc, object_of};
 use crate::names::Slot;
@@ -102,9 +102,10 @@ pub fn finalize(rt: &mut Rt, object: NonNull<GcHeader>) {
     }
 }
 
-/// The `__del__`, C-companion and memoryview parts of [`finalize`].
+/// The `__del__`, C-payload and memoryview parts of [`finalize`]: after a `__del__`, and for
+/// any other value but a memoryview, the C API releases the value's C payload (a companion's
+/// block, or the C object of a value it registered).
 fn run_finalizer(rt: &mut Rt, value: Value) {
-    let companion = Gc::<CObject>::downcast(value);
     let ty = rt.type_of(value);
     if ty.has_flags(TypeFlags::HAS_FINALIZER)
         && let Some(del) = ty.slot(Slot::Del)
@@ -112,18 +113,14 @@ fn run_finalizer(rt: &mut Rt, value: Value) {
         if call_method_value(rt, del, value, &[], Value::NONE).is_err() {
             report_deallocator_error(rt, del);
         }
-        if let Some(companion) = companion {
-            cobject::finalize(rt, companion);
-        }
-        return;
-    }
-    if let Some(companion) = companion {
-        cobject::finalize(rt, companion);
+        cobject::finalize(rt, value);
         return;
     }
     if native::get::<MemoryView>(&value).is_some() {
         buffer::finalize_view(rt, value);
+        return;
     }
+    cobject::finalize(rt, value);
 }
 
 /// Reports the pending exception of a failed `__del__` as CPython does.
