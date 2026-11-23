@@ -42,8 +42,8 @@ const WRAPPER_NAMES: [&str; 5] = ["exports", "require", "module", "__filename", 
 
 static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("run", NativeFn::Positional { min: 1, max: 1, f: run }),
+    // No `NativeSig`: loads library modules and imports Python modules.
     MethodDef::method("builtin", NativeFn::Positional { min: 1, max: 1, f: builtin }),
-    MethodDef::method("has", NativeFn::Positional { min: 1, max: 1, f: has }),
     // No `NativeSig`: reads the file system and raises a `ResolveMessage` built by running
     // JavaScript (`internal:resolve-message`).
     MethodDef::method("resolve", NativeFn::Positional { min: 2, max: 3, f: loader::native_resolve }),
@@ -112,10 +112,13 @@ pub(super) fn bind(vm: &mut VmThread, filename: Value) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// The natives of `internal:modules`: `run(filename)`, `builtin(specifier)`, `has(specifier)`,
-/// `tsconfig(request, fromDir)` (the file the enclosing `tsconfig.json` maps a `require`
-/// request to, else `undefined`) and `setTsconfigDiagnostics(enabled)` (off for `bun test`,
-/// which never prints tsconfig diagnostics).
+/// The natives of `internal:modules`: `run(filename)`, `builtin(name)`, the shared
+/// resolver's `resolve(request, fromDir, isRequire)` (the canonical file or module name, or
+/// `null`), `resolveSync(specifier, from)` and `notFound(request, referrer, requireStack)`
+/// ([`loader`]), `loader(filename)` and `loadData(filename, loader)` (a file's Bun loader and
+/// a data file's value), `builtinModules()` and `isBuiltin(name)` (Bun's builtin names), and
+/// `setTsconfigDiagnostics(enabled)` (off for `bun test`, which never prints tsconfig
+/// diagnostics).
 ///
 /// # Errors
 /// Allocation failures.
@@ -134,13 +137,17 @@ pub(super) fn natives(vm: &mut VmThread) -> PyResult<Value> {
 /// `run(filename)`: evaluates the source file `filename` (an absolute path) for `require`.
 /// A CommonJS file runs in globals of its own (its prologue binds the module `require`
 /// is loading) and the result is `undefined`; an ES module is imported (or found in
-/// `sys.modules`) and its module object is the result.
+/// `sys.modules`) and its namespace is the result, as is a Python file's module.
 fn run(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(filename) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
         return Err(type_error(rt, "run() needs a file name"));
     };
     let vm = vm_of(rt);
     let path = Path::new(&filename);
+    if loader::Loader::of_path(&filename) == Some(loader::Loader::Python) {
+        let module = load_path(vm, path)?;
+        return modules::exported(&mut vm.rt, module);
+    }
     tsconfig::visit_file(path);
     let code = import::compile_ts_file(vm, path, &filename)?;
     if !code.has_flags(CodeFlags::JS_COMMONJS) {
@@ -161,26 +168,27 @@ fn run(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// `builtin(specifier)`: what `require` returns for the built-in library module `specifier`
-/// (`node:fs`, `bun:ffi`): its `default` export, or its namespace when it has none.
+/// `builtin(name)`: what `require` returns for a module the resolver names rather than a file
+/// (`node:fs`, `bun:ffi`, `internal:blob`): a library module's `default` export, or its
+/// namespace when it has none; for `py:<name>`, the Python module. A builtin x2 has no
+/// module for throws Bun's `ERR_UNKNOWN_BUILTIN_MODULE` `ResolveMessage`.
 fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(specifier) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
         return Err(type_error(rt, "builtin() needs a module specifier"));
     };
     let vm = vm_of(rt);
-    let library_name = super::resolve::library_specifier(&specifier).unwrap_or(&specifier).to_owned();
+    if let Some(dotted) = specifier.strip_prefix("py:") {
+        let dotted = super::new_str(&mut vm.rt, dotted)?;
+        return import::import_module(vm, dotted);
+    }
+    let Some(library_name) = super::resolve::library_specifier(&specifier).map(str::to_owned) else {
+        let failure = super::resolve::Failure::UnknownBuiltin;
+        return Err(loader::resolve_error(vm, &specifier, "", loader::ErrorKind::Require, &failure));
+    };
     let module = library::load(vm, &library_name)?;
     let namespace = modules::exported(&mut vm.rt, module)?;
     let default = modules::export_of(&mut vm.rt, module, "default")?;
     Ok(if default.is_undefined() { namespace } else { default })
-}
-
-/// `has(specifier)`: whether the library has the built-in module `specifier`.
-fn has(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let Some(specifier) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
-        return Ok(Value::FALSE);
-    };
-    Ok(Value::from_bool(library::contains(&specifier)))
 }
 
 /// Fills `namespace`, a module importing the CommonJS file at `filename`, from that file's

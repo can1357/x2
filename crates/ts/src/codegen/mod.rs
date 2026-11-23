@@ -36,7 +36,7 @@ use frontend::ast::PyStr;
 use frontend::hash::FastMap;
 
 use crate::ast::{ClassMember, Expr, Param, Program, Span, Stmt};
-use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ImportValue, ScopeTable};
+use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ScopeTable};
 use crate::{CompileError, Mode};
 
 /// Compiles `program`, parsed from `source` read from `filename`, to its module code unit.
@@ -607,28 +607,12 @@ impl<'a> Cx<'a> {
     pub(crate) fn load_binding_to(&mut self, binding: BindingId, dst: Reg) {
         let t = self.t;
         match t.import_values.get(&binding) {
-            Some(ImportValue::Named(name)) => {
+            Some(name) => {
                 let module = self.bound_storage_slot(binding).unwrap_or_else(|| {
                     self.load_binding_storage_to(binding, dst);
                     dst
                 });
                 self.get_prop(dst, module, name);
-            }
-            Some(ImportValue::Default) => {
-                let slot = self.bound_storage_slot(binding).filter(|&slot| slot != dst);
-                let module = if let Some(slot) = slot {
-                    Val::slot(slot)
-                } else {
-                    let temp = self.alloc();
-                    self.load_binding_storage_to(binding, temp);
-                    Val::temp(temp)
-                };
-                self.get_prop(dst, module.reg, "default");
-                let keep = self.label();
-                self.branch_undefined(dst, false, keep);
-                self.e().ad(Op::MOVE, dst, module.reg);
-                self.bind(keep);
-                self.free(module);
             }
             None => self.load_binding_storage_to(binding, dst),
         }

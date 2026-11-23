@@ -60,7 +60,6 @@ pub fn parse_with_jsx(
     Ok(Program {
         body,
         is_module: mode == Mode::Module,
-        uses_import_meta: parser.import_meta,
         has_export: parser.has_export,
     })
 }
@@ -134,8 +133,8 @@ struct Parser<'a> {
     /// `span.start` of the `const` declarations lowered from non-exported
     /// `import A = N.B;` aliases.
     import_aliases: Vec<u32>,
-    /// Whether an `import.meta` expression was parsed.
-    import_meta: bool,
+    /// Whether a top-level statement started with `export`, even one erased as type-only
+    /// ([`Program::has_export`]).
     has_export: bool,
     /// How JSX lowers, in a JSX file.
     jsx: Option<jsx::JsxState>,
@@ -163,7 +162,6 @@ impl<'a> Parser<'a> {
             cover_init: Vec::new(),
             value_refs: Vec::new(),
             import_aliases: Vec::new(),
-            import_meta: false,
             has_export: false,
             jsx: None,
         }

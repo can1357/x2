@@ -1666,7 +1666,8 @@ impl Parser<'_> {
         }
         let with_type = if source.is_some() { self.parse_import_attributes()? } else { None };
         self.expect_semi()?;
-        if type_only || specifiers.is_empty() {
+        // `export {}` exports nothing, but `export {} from "m"` still loads `m`.
+        if type_only || (specifiers.is_empty() && source.is_none()) {
             return Ok(None);
         }
         Ok(Some(Stmt::Export(

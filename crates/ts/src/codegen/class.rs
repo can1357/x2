@@ -122,7 +122,8 @@ impl<'a> Cx<'a> {
 
     // ── class body ─────────────────────────────────────────────────────────────
 
-    /// The class body unit: methods, accessors, static methods and `__init__`.
+    /// The class body unit: methods, accessors, static methods and `__init__`. A body with
+    /// static methods or accessors returns their dict, which class creation distributes.
     #[allow(
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
@@ -145,17 +146,15 @@ impl<'a> Cx<'a> {
         self.e().ad(Op::STORE_NAME, attributes, name);
         self.free_reg(attributes);
 
-        // Static methods and accessors gather in their own dict, which class creation
-        // distributes (`js_runtime::class_prototype::mark_class`): a static and an instance
-        // member may share a key.
+        // Static methods and accessors gather in their own dict, which the body returns and
+        // class creation distributes (`js_runtime::class_prototype::mark_class`): a static
+        // and an instance member may share a key, and no member key can replace the table.
         let has_statics = class.members.iter().any(|member| {
             matches!(member, ClassMember::Method { is_static: true, key, .. } if !matches!(key, PropKey::Private(_)))
         });
         let statics = has_statics.then(|| {
             let statics = self.alloc();
             self.e().abc(Op::BUILD_DICT, statics, statics, Count(0));
-            let name = self.e().name("__js_statics__");
-            self.e().ad(Op::STORE_NAME, statics, name);
             statics
         });
         let mut accessors_done: Vec<(bool, String)> = Vec::new();
@@ -236,9 +235,6 @@ impl<'a> Cx<'a> {
             self.free_reg(property);
             self.regs().release_to(pair);
         }
-        if let Some(statics) = statics {
-            self.free_reg(statics);
-        }
         let explicit = class.members.iter().find_map(|member| match member {
             ClassMember::Constructor { params, body, span } => {
                 Some((&params[..], &body[..], *span))
@@ -260,6 +256,10 @@ impl<'a> Cx<'a> {
         let name = self.e().name("__init__");
         self.e().ad(Op::STORE_NAME, init, name);
         self.free_reg(init);
+        if let Some(statics) = statics {
+            self.e().ad(Op::RETURN, statics, ());
+            self.free_reg(statics);
+        }
     }
 
     /// Wraps the static method in `R[value]`: `classmethod` when it uses `this` (the class),
@@ -274,19 +274,24 @@ impl<'a> Cx<'a> {
     }
 
     /// Stores `R[value]` in the class namespace under `key`, or for a static member in the
-    /// dict `statics`.
+    /// dict `statics` as an own data entry (`JsObjectDefine`, so no setter inherited from
+    /// `Object.prototype` runs).
     fn store_member(&mut self, key: &'a PropKey, name: Option<&str>, value: Reg, statics: Option<Reg>) {
         if let Some(statics) = statics {
-            let key_reg = match (key, name) {
-                (PropKey::Computed(key), _) => self.expr(key),
-                (_, name) => {
-                    let reg = self.alloc();
-                    self.load_str(reg, name.unwrap_or_default());
-                    super::Val::temp(reg)
-                }
-            };
-            self.set_elem(value, statics, key_reg.reg);
-            self.free(key_reg);
+            let args = self.regs().reserve(2);
+            match (key, name) {
+                (PropKey::Computed(key), _) => self.expr_to(key, args),
+                (_, name) => self.load_str(args, name.unwrap_or_default()),
+            }
+            self.load_int(args.offset(1), 0);
+            let result = self.alloc();
+            self.call_with(
+                Callee::Intrinsic(Intrinsic::JsObjectDefine),
+                &[statics, args, value, args.offset(1)],
+                result,
+            );
+            self.free_reg(result);
+            self.regs().release_to(args);
             return;
         }
         match (key, name) {

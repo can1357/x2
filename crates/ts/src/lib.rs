@@ -252,11 +252,11 @@ fn verified(unit: compiler::CodeUnit) -> Result<compiler::CodeUnit, CompileError
 /// Compiles a source file read from `filename` as a module ([`Mode::Module`]) in the
 /// dialect of its name ([`Dialect::of_filename`]), as the module system Node gives it.
 ///
-/// `.cjs` and `.cts` files are CommonJS, and ES module syntax in them is a syntax error;
-/// `.js` and `.ts` files are CommonJS unless they contain ES module syntax (an `import`
-/// or `export` declaration, `import.meta` or a top-level `await`), Node's module syntax
-/// detection for files without a `package.json` `"type"`; every other file (`.mjs`,
-/// `.mts`, built-in library modules) is an ES module. A CommonJS unit carries
+/// `.cjs` and `.cts` files are CommonJS, and ES module syntax in them is a syntax error.
+/// Every other file is an ES module exactly when it has ES module syntax (an `import`
+/// declaration, a top-level `export` declaration, even a type-only one, or a top-level
+/// `await`), whatever its extension or `package.json` `"type"`: Bun's module type.
+/// `import.meta` works in CommonJS files too. A CommonJS unit carries
 /// `CodeFlags::JS_COMMONJS` ([`codegen::compile_analyzed`]).
 ///
 /// JSX in a file [`parses_jsx`] admits compiles as `jsx` says (after the file's pragmas);
@@ -290,6 +290,7 @@ fn is_commonjs(
         .iter()
         .find(|stmt| matches!(stmt, ast::Stmt::Import(_) | ast::Stmt::Export(..)));
     let top_level_await = table.funcs[scope::MODULE].is_async;
+    let module_syntax = declaration.is_some() || program.has_export || top_level_await;
     if is(["cjs", "cts"]) {
         if let Some(stmt) = declaration {
             let message = if matches!(stmt, ast::Stmt::Import(_)) {
@@ -307,8 +308,5 @@ fn is_commonjs(
         }
         return Ok(true);
     }
-    // Bun's module type: a file is an ES module only when it has `import`/`export`
-    // declarations or a top-level `await`, whatever its extension or `package.json` `type`;
-    // `import.meta` is available in CommonJS files too.
-    Ok(declaration.is_none() && !top_level_await)
+    Ok(!module_syntax)
 }

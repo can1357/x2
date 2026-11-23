@@ -804,8 +804,6 @@ mod tests {
             roots.set(5, removed);
             let statics = dict::new(rt).unwrap();
             roots.set(6, statics);
-            let statics_key = intern::intern_static(rt, "__js_statics__").unwrap();
-            dict::setitem(rt, Gc::exact(ns).unwrap(), statics_key, statics).unwrap();
             let wrapper_ty = rt.ty(BuiltinType::StaticMethod);
             let wrapper = instance::new(rt, wrapper_ty).unwrap();
             roots.set(2, wrapper);
@@ -821,7 +819,7 @@ mod tests {
             roots.set(4, class);
             let ty = Gc::<Type>::downcast(class).unwrap();
             assert_eq!(js_runtime::class_method_wrapper(rt, class, text), None);
-            js_runtime::mark_class(rt, ty).unwrap();
+            js_runtime::mark_class(rt, ty, Gc::exact(statics)).unwrap();
             assert!(ty.js_prototype.get().is_obj());
             assert_eq!(js_runtime::class_method_wrapper(rt, class, text), Some(wrapper));
             let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();

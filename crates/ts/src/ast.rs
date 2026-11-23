@@ -75,8 +75,6 @@ pub struct Program {
     /// Whether the file is an ES module (`Mode::Module`): `import`/`export` and
     /// top-level `await` are allowed. Scripts reject both at parse time.
     pub is_module: bool,
-    /// Whether the source contains `import.meta`.
-    pub uses_import_meta: bool,
     /// Whether the outermost statement list had an export, even if it was erased.
     pub has_export: bool,
 }

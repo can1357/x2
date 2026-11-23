@@ -20,7 +20,7 @@ use std::rc::Rc;
 use frontend::hash::FastMap;
 
 use super::{
-    Analyzer, BindKind, BindingId, ExportTarget, FnBody, FrameKey, FuncId, FuncKind, ImportValue,
+    Analyzer, BindKind, BindingId, ExportTarget, FnBody, FrameKey, FuncId, FuncKind,
     MODULE, ScopeTable,
 };
 use crate::CompileError;
@@ -72,7 +72,7 @@ pub struct OuterEntry {
     /// The entry holding the namespace or enum object whose property it is.
     pub ns: Option<usize>,
     /// The property a live import reads from the module in its cell.
-    pub import: Option<ImportValue>,
+    pub import: Option<Box<str>>,
     /// Whether code names it (`this`, the implicit `arguments`, a shadowed binding: not).
     pub visible: bool,
 }
@@ -146,8 +146,7 @@ pub fn describe(t: &ScopeTable, site: &EvalSite) -> String {
         };
         let import = match t.import_values.get(&binding) {
             None => "-".to_owned(),
-            Some(ImportValue::Default) => "*".to_owned(),
-            Some(ImportValue::Named(name)) => format!("={name}"),
+            Some(name) => format!("={name}"),
         };
         let visible = site
             .names
@@ -188,8 +187,7 @@ pub fn parse_outer(text: &str) -> Option<Outer> {
         let ns = index(fields.next()?)?;
         let import = match fields.next()? {
             "-" => None,
-            "*" => Some(ImportValue::Default),
-            named => Some(ImportValue::Named(named.strip_prefix('=')?.into())),
+            named => Some(named.strip_prefix('=')?.into()),
         };
         let visible = fields.next()? == "1";
         let name = fields.next()?.into();

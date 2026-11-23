@@ -179,7 +179,7 @@ impl Completion {
     /// `var .completion;`, the rewritten statements, `return .completion;`.
     fn body(&mut self, stmts: Vec<Stmt>) -> Vec<Stmt> {
         let start = Span::new(0, 0, 1, 1);
-        let end = stmts.last().map_or(start, stmt_span);
+        let end = stmts.last().map_or(start, Stmt::span);
         let name = self.span(start);
         let decl = self.span(start);
         let mut body = vec![Stmt::VarDecl {
@@ -229,7 +229,7 @@ impl Completion {
         let mut out = Vec::with_capacity(stmts.len());
         for stmt in stmts {
             if resets(&stmt) {
-                out.push(self.reset(stmt_span(&stmt)));
+                out.push(self.reset(stmt.span()));
                 out.push(self.compound(stmt));
             } else {
                 out.push(self.simple(stmt));
@@ -241,7 +241,7 @@ impl Completion {
     /// A statement in a single-statement position (`if` branch, loop body).
     fn child(&mut self, stmt: Box<Stmt>) -> Box<Stmt> {
         if resets(&stmt) {
-            let at = stmt_span(&stmt);
+            let at = stmt.span();
             let reset = self.reset(at);
             let compound = self.compound(*stmt);
             Box::new(Stmt::Block(vec![reset, compound], self.span(at)))
@@ -379,35 +379,6 @@ fn resets(stmt: &Stmt) -> bool {
         | Stmt::Switch { .. }
         | Stmt::Try { .. } => true,
         _ => false,
-    }
-}
-
-fn stmt_span(stmt: &Stmt) -> Span {
-    match stmt {
-        Stmt::Block(_, span)
-        | Stmt::VarDecl { span, .. }
-        | Stmt::EnumDecl { span, .. }
-        | Stmt::NamespaceDecl { span, .. }
-        | Stmt::Export(_, span)
-        | Stmt::Expr(_, span)
-        | Stmt::Empty(span)
-        | Stmt::Return(_, span)
-        | Stmt::Throw(_, span)
-        | Stmt::Break(_, span)
-        | Stmt::Continue(_, span)
-        | Stmt::Labeled { span, .. }
-        | Stmt::If { span, .. }
-        | Stmt::While { span, .. }
-        | Stmt::DoWhile { span, .. }
-        | Stmt::For { span, .. }
-        | Stmt::ForIn { span, .. }
-        | Stmt::ForOf { span, .. }
-        | Stmt::Switch { span, .. }
-        | Stmt::Try { span, .. }
-        | Stmt::Debugger(span) => *span,
-        Stmt::FuncDecl(decl) => decl.span,
-        Stmt::ClassDecl(decl) => decl.span,
-        Stmt::Import(decl) => decl.span,
     }
 }
 

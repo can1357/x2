@@ -8,9 +8,9 @@
 //!
 //! - **Builtins first.** Bun's alias table for its own target ([`builtin`]): Node's modules
 //!   with and without `node:`, `bun`, `bun:*`, the npm packages Bun replaces (`ws`,
-//!   `undici`, …), and while `bun test` runs, `@jest/globals` and `vitest`. `bun:<node
-//!   module>` names that Node module. x2's `py:` modules and its `internal:` library
-//!   modules resolve to themselves.
+//!   `undici`, …), and while `bun test` runs, `@jest/globals` and `vitest` (Bun's runtime
+//!   has no `bun:<node module>` names: `bun:fs` does not resolve). x2's `py:` modules and
+//!   its `internal:` library modules resolve to themselves.
 //! - **Paths.** `file:` URLs, absolute and relative specifiers are probed as a file (exact,
 //!   then each extension of the request kind's order, then TypeScript's `.js` → `.ts`
 //!   rewrites), then as a directory (`package.json` main fields, then `index`), and last as
@@ -292,29 +292,36 @@ const BUN_ALIASES: &[Alias] = &[
 const BUN_TEST_ALIASES: &[Alias] = &[alias("@jest/globals", "bun:test"), alias("vitest", "bun:test")];
 
 /// The builtin module `specifier` names for Bun's runtime, if any (`Alias::get` for the Bun
-/// target), including `bun:<bare Node builtin>` (`bun:fs` is `node:fs`).
+/// target).
 pub(crate) fn builtin(specifier: &str) -> Option<&'static str> {
     let find = |table: &[Alias]| table.iter().find(|entry| entry.key == specifier).map(|entry| entry.path);
     find(COMMON_ALIASES)
         .or_else(|| find(BUN_ALIASES))
         .or_else(|| super::bun_test_native::bun_test_aliases().then(|| find(BUN_TEST_ALIASES)).flatten())
-        .or_else(|| {
-            let bare = specifier.strip_prefix("bun:")?;
-            if bare.starts_with("node:") {
-                return None;
-            }
-            COMMON_ALIASES.iter().find(|entry| entry.key == bare).map(|entry| entry.path)
-        })
 }
 
-/// The bare Node module names of the alias table, as `require("module").builtinModules`
-/// and `isBuiltin` see them: Node's own (unprefixed) keys plus the prefixed-only ones.
-pub(crate) fn node_builtin_names() -> impl Iterator<Item = &'static str> {
-    COMMON_ALIASES.iter().filter_map(|entry| match entry.key.strip_prefix("node:") {
-        Some(bare) if !COMMON_ALIASES.iter().any(|other| other.key == bare) => Some(entry.key),
-        Some(_) => None,
-        None => Some(entry.key),
-    })
+/// Bun 1.4.4's `require("module").builtinModules`, in its order: Node's modules without
+/// `node:` (but `node:sqlite`), Bun's own and the npm packages it replaces (`undici`, `ws`).
+pub(crate) const BUILTIN_MODULES: &[&str] = &[
+    "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing",
+    "_http_server", "_stream_duplex", "_stream_passthrough", "_stream_readable",
+    "_stream_transform", "_stream_wrap", "_stream_writable", "_tls_common", "_tls_wrap", "assert",
+    "assert/strict", "async_hooks", "buffer", "bun:ffi", "bun:jsc", "bun:sqlite", "bun:test",
+    "bun", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+    "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http",
+    "http2", "https", "inspector", "inspector/promises", "module", "net", "node:sqlite", "os",
+    "path", "path/posix", "path/win32", "perf_hooks", "process", "punycode", "querystring",
+    "readline", "readline/promises", "repl", "stream", "stream/consumers", "stream/promises",
+    "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls", "trace_events",
+    "tty", "undici", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "ws",
+    "zlib",
+];
+
+/// Bun's `isBuiltin(name)`: a [`BUILTIN_MODULES`] name, with or without `node:`, or any
+/// name of Node's alias table (`node:test`, `node:quic`).
+pub(crate) fn is_builtin(name: &str) -> bool {
+    let bare = name.strip_prefix("node:").unwrap_or(name);
+    BUILTIN_MODULES.contains(&bare) || COMMON_ALIASES.iter().any(|entry| entry.key == name)
 }
 
 /// The library module that implements the builtin `name` ([`Resolved::Builtin`]), when x2

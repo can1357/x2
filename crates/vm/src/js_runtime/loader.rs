@@ -299,8 +299,9 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// The namespace of the data file `path` under `loader`, created once.
-fn data_module(vm: &mut VmThread, path: &str, loader: Loader) -> PyResult<Value> {
+/// The data modules loaded so far ([`DATA_MODULES`]), and the key of the data file `path`
+/// under `loader` in it.
+fn data_cache(vm: &mut VmThread, path: &str, loader: Loader) -> PyResult<(Gc<Dict>, Value)> {
     let cache = match Gc::<Dict>::exact(vm.state(&DATA_MODULES)) {
         Some(cache) => cache,
         None => {
@@ -310,6 +311,12 @@ fn data_module(vm: &mut VmThread, path: &str, loader: Loader) -> PyResult<Value>
         }
     };
     let key = new_str(&mut vm.rt, &format!("{path}\0{}", loader.name()))?;
+    Ok((cache, key))
+}
+
+/// The namespace of the data file `path` under `loader`, created once.
+fn data_module(vm: &mut VmThread, path: &str, loader: Loader) -> PyResult<Value> {
+    let (cache, key) = data_cache(vm, path, loader)?;
     if let Some(namespace) = dict::lookup(&mut vm.rt, cache, key)? {
         return Ok(namespace);
     }
@@ -562,8 +569,9 @@ pub(super) fn native_loader(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<V
     new_str(rt, loader.name())
 }
 
-/// `loadData(filename, loader)`: what `require` returns for a data file: the parsed value
-/// for `json`, `jsonc` and `toml`, the namespace for `text` and `file`.
+/// `loadData(filename, loader)`: what `require` returns for a data file: the namespace an
+/// import already made of it (Bun keeps one module registry), else the parsed value for
+/// `json`, `jsonc` and `toml` and the namespace for `text` and `file`.
 pub(super) fn native_load_data(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (Some(filename), Some(loader)) = (Gc::<Str>::exact(super::arg(args, 0)), Gc::<Str>::exact(super::arg(args, 1))) else {
         return Err(super::type_error(rt, "loadData() needs a file name and a loader"));
@@ -574,14 +582,22 @@ pub(super) fn native_load_data(rt: &mut Rt, _: Value, args: &[Value]) -> PyResul
     };
     let vm = vm_of(rt);
     match loader {
-        Loader::Json | Loader::Jsonc | Loader::Toml => data_value(vm, &filename, loader),
-        _ => data_module(vm, &filename, loader),
+        Loader::Json | Loader::Jsonc | Loader::Toml => {
+            let (cache, key) = data_cache(vm, &filename, loader)?;
+            match dict::lookup(&mut vm.rt, cache, key)? {
+                Some(namespace) => Ok(namespace),
+                None => data_value(vm, &filename, loader),
+            }
+        }
+        Loader::Text | Loader::File => data_module(vm, &filename, loader),
+        Loader::Code | Loader::Python | Loader::Napi => Err(super::type_error(&mut vm.rt, "loadData() needs a data loader")),
     }
 }
 
-/// The bare names of Node's builtin modules (`require("module").builtinModules`).
+/// `builtinModules()`: a new array of Bun's builtin module names
+/// (`require("module").builtinModules`, [`resolve::BUILTIN_MODULES`]).
 pub(super) fn native_builtin_modules(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
-    let names: Vec<&str> = resolve::node_builtin_names().collect();
+    let names = resolve::BUILTIN_MODULES;
     let out = list::with_capacity(rt, names.len())?;
     rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
@@ -593,10 +609,10 @@ pub(super) fn native_builtin_modules(rt: &mut Rt, _: Value, _: &[Value]) -> PyRe
     })
 }
 
-/// `isBuiltin(name)`: whether Bun resolves `name` to a builtin module.
+/// `isBuiltin(name)`: Bun's `require("module").isBuiltin` ([`resolve::is_builtin`]).
 pub(super) fn native_is_builtin(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(text) = Gc::<Str>::exact(super::arg(args, 0)) else { return Ok(Value::FALSE) };
-    Ok(Value::from_bool(resolve::builtin(&rust_text(text)).is_some()))
+    Ok(Value::from_bool(resolve::is_builtin(&rust_text(text))))
 }
 
 #[cfg(test)]

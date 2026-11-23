@@ -989,7 +989,6 @@ impl Parser<'_> {
             if self.mode != Mode::Module {
                 return Err(CompileError::at("`import.meta` is only valid in modules", start));
             }
-            self.import_meta = true;
             return Ok(Expr::ImportMeta(self.finish(start)));
         }
         self.expect(&TokenKind::LParen)?;

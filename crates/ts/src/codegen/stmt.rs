@@ -420,7 +420,8 @@ impl<'a> Cx<'a> {
     /// - `stars`: the requests of `export * from`;
     /// - `requests`: `(specifier, type, imported names, re-exported names)` per request, the
     ///   names the link step checks exist;
-    /// - `flags`: bit 0 when the source names `require`, which Bun gives an ES module.
+    /// - `flags`: bit 0 when the module's code names an undeclared `require` or runs a direct
+    ///   `eval` ([`scope::ScopeTable::names_require`]), which Bun gives an ES module.
     pub(crate) fn module_prologue(&mut self, stmts: &'a [Stmt]) {
         let t = self.t;
         let requests = self.module_requests(stmts);
@@ -531,7 +532,7 @@ impl<'a> Cx<'a> {
             })
             .collect();
         let requests = self.e().constant(Constant::Tuple(requests));
-        let flags = i64::from(self.source.contains("require"));
+        let flags = i64::from(t.names_require || !t.direct_evals.is_empty());
         let flags = self.e().constant(Constant::Int(Int::Small(flags)));
         let meta = self.e().constant(Constant::Tuple([local, indirect, stars, requests, flags].into()));
         let args = self.regs().reserve(2);

@@ -238,9 +238,12 @@ fn build_in_namespace(
                 .and_then(|ns| dict::get_str(ns, init))
                 .is_some_and(|init_value| mro::own_attribute(ty, init) == Some(init_value))
         {
-            abi::rooted(&mut vm.rt, 1, |rt, roots| {
+            // A JS class body returns its statics table (`None` without statics).
+            let statics = Gc::<Dict>::exact(cell);
+            abi::rooted(&mut vm.rt, 2, |rt, roots| {
                 roots.set(0, class);
-                crate::js_runtime::mark_class(rt, ty)
+                roots.set(1, cell);
+                crate::js_runtime::mark_class(rt, ty, statics)
             })?;
         }
     }

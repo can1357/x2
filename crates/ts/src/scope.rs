@@ -342,15 +342,6 @@ pub enum EnumValue {
     Str(PyString),
 }
 
-/// A live import reads the named property from the module stored in its slot or cell.
-#[derive(Clone, Debug)]
-pub enum ImportValue {
-    /// Python interop permits default-importing the module itself when it has no default.
-    Default,
-    /// A named export of the source module.
-    Named(Box<str>),
-}
-
 /// Everything the code generator needs to know about bindings.
 #[derive(Clone, Debug, Default)]
 pub struct ScopeTable {
@@ -373,8 +364,10 @@ pub struct ScopeTable {
     /// The bindings of each `import`'s specifiers, in order, by the declaration's
     /// `span.start`.
     pub imports: FastMap<u32, Vec<BindingId>>,
-    /// Property lookups for named/default imports. Namespace imports just read their slot.
-    pub import_values: FastMap<BindingId, ImportValue>,
+    /// The export a named or default import reads (`default` for a default import): a live
+    /// import reads it as a property of what its slot or cell holds (the holder
+    /// `JsImport("internal:binding", …)` gives). Namespace imports just read their slot.
+    pub import_values: FastMap<BindingId, Box<str>>,
     /// Private module primitive constants eligible for propagation.
     pub module_constants: FastMap<BindingId, Constant>,
     /// Identifier read positions eligible for primitive constant propagation.
@@ -400,6 +393,9 @@ pub struct ScopeTable {
     pub ns_members: FastMap<BindingId, FastMap<Rc<str>, BindingId>>,
     /// Each direct `eval(…)` call, by the `span.start` of its `eval` identifier.
     pub direct_evals: FastMap<u32, EvalSite>,
+    /// Whether code names `require` where no declaration binds it, so an ES module's
+    /// prologue binds Bun's module `require` (as a direct `eval` might name it too).
+    pub names_require: bool,
 }
 
 impl ScopeTable {
@@ -787,6 +783,8 @@ impl Analyzer {
         if let Some(binding) = self.lookup_reference(name) {
             self.t.refs.insert(start, binding);
             self.use_binding(binding);
+        } else {
+            self.t.names_require |= name == "require";
         }
     }
 
@@ -1097,10 +1095,8 @@ impl Analyzer {
                 for specifier in &decl.specifiers {
                     let (local, value) = match specifier {
                         ImportSpecifier::Namespace(local) => (local, None),
-                        ImportSpecifier::Default(local) => (local, Some(ImportValue::Default)),
-                        ImportSpecifier::Named { local, imported } => {
-                            (local, Some(ImportValue::Named(imported.clone())))
-                        }
+                        ImportSpecifier::Default(local) => (local, Some("default".into())),
+                        ImportSpecifier::Named { local, imported } => (local, Some(imported.clone())),
                     };
                     let binding = self.declare(local, BindKind::Import, false);
                     if let Some(value) = value {
@@ -2103,6 +2099,8 @@ impl Analyzer {
                     } else {
                         self.use_binding(binding);
                     }
+                } else {
+                    self.t.names_require |= &**name == "require";
                 }
             }
             Expr::This(_) => self.resolve_this(),

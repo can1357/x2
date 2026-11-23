@@ -194,6 +194,92 @@ t2 start,t2 end,t1 start,t1 end
 "##);
 }
 
+/// A named import read in a cycle before the export initializes throws Bun's `ReferenceError`
+/// and stays live; two `export *` sources with different bindings of a name make it
+/// ambiguous (a link error to import or re-export, absent from the namespace); an
+/// `export default undefined` imports as `undefined`; `export {} from` still loads its
+/// module; an escaped `require` is Bun's module `require`.
+#[test]
+fn cycles_ambiguity_and_empty_exports() {
+    let scratch = Scratch::new("cycles_ambiguity_and_empty_exports");
+    scratch.write("n1.mjs", r##"import { readLate } from "./n2.mjs";
+export let late = "late";
+console.log("n1 body", readLate());
+"##);
+    scratch.write("n2.mjs", r##"import { late } from "./n1.mjs";
+export const readLate = () => late;
+try { console.log(late); } catch (e) { console.log("n2 body", e.name, e.message); }
+"##);
+    scratch.write("a.mjs", "export const x = 1;\n");
+    scratch.write("b.mjs", "export const x = 2;\n");
+    scratch.write("c.mjs", "export * from \"./a.mjs\";\nexport * from \"./b.mjs\";\nexport const y = 3;\n");
+    scratch.write("amb-import.mjs", "import { x } from \"./c.mjs\"; console.log(x);\n");
+    scratch.write("amb-reexport.mjs", "export { x } from \"./c.mjs\";\n");
+    scratch.write("du.mjs", "export default undefined;\n");
+    scratch.write("side.mjs", "console.log(\"side ran\");\n");
+    scratch.write("empty-from.mjs", "export {} from \"./side.mjs\";\n");
+    scratch.write("main.mjs", r##"const rel = (v) => String(v).replaceAll(import.meta.dir, ".");
+import "./n1.mjs";
+for (const spec of ["./amb-import.mjs", "./amb-reexport.mjs"]) {
+  try { await import(spec); console.log("loaded", spec); } catch (e) { console.log(spec, e.name, rel(e.message)); }
+}
+const c = await import("./c.mjs");
+console.log(JSON.stringify(Object.keys(c)), c.x);
+const { default: d } = await import("./du.mjs");
+import du from "./du.mjs";
+console.log(d, du);
+await import("./empty-from.mjs");
+console.log(typeof requ\u0069re);
+"##);
+    expect(&scratch, "main.mjs", r##"n2 body ReferenceError Cannot access 'late' before initialization.
+n1 body late
+./amb-import.mjs SyntaxError Export named 'x' cannot be resolved due to ambiguous multiple bindings in module './c.mjs'.
+./amb-reexport.mjs SyntaxError Cannot export 'x' multiple times in './c.mjs'
+["y"] undefined
+undefined undefined
+side ran
+function
+"##);
+}
+
+/// `require` of builtins as Bun has them (aliases such as `sys`, no `bun:<node module>`
+/// names, Bun's `builtinModules` and `isBuiltin`), and of data files an import already
+/// loaded (their namespace: Bun keeps one registry); a type-only export makes a `.ts` file
+/// an ES module.
+#[test]
+fn require_builtins_and_imported_files() {
+    let scratch = Scratch::new("require_builtins_and_imported_files");
+    scratch.write("data.json", "{\"name\":\"data\"}\n");
+    scratch.write("data.toml", "title = \"t\"\n");
+    scratch.write("types.ts", "export type T = number;\n");
+    scratch.write("typeonly.ts", r##"import type { T } from "./types.ts";
+const n: T = 1;
+console.log("typeonly.ts", typeof module, n);
+export type { T };
+"##);
+    scratch.write("req.cjs", r##"const m = require("module");
+console.log(require("sys") === require("util"), require("node:sys") === require("util"), require.resolve("sys"), require.resolve("node:sys"));
+console.log(m.isBuiltin("bun:fs"), m.isBuiltin("node:test"), m.isBuiltin("node:bun:ffi"), m.isBuiltin("ws"), m.isBuiltin("test"), m.builtinModules.length, m.builtinModules.includes("bun:sqlite"));
+for (const id of ["bun:fs", "node:nope"]) { try { require(id); } catch (e) { console.log(id, e.name, e.code); } }
+import("./data.json").then((ns) => {
+  const json = require("./data.json");
+  console.log(json === ns, JSON.stringify(Object.keys(json)));
+  return import("./data.toml");
+}).then((ns) => {
+  console.log(require("./data.toml") === ns);
+  return import("./typeonly.ts");
+});
+"##);
+    expect(&scratch, "req.cjs", r##"true true sys node:sys
+false true true true false 76 true
+bun:fs ResolveMessage MODULE_NOT_FOUND
+node:nope ResolveMessage ERR_UNKNOWN_BUILTIN_MODULE
+true ["default","name"]
+true
+typeonly.ts undefined 1
+"##);
+}
+
 /// `import.meta`: `url`, `path`, `dir`, `dirname`, `filename`, `file`, `main`, `resolve`, `resolveSync`, `require`, `env`, as Bun has them (no own keys until assigned), and `require`, `__filename`, `__dirname` in an ES module.
 #[test]
 fn import_meta() {

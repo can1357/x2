@@ -20,8 +20,8 @@
 //! `length`/`name` overrides, and anything whose namespace slot a prototype member holds),
 //! else in the namespace: a class body's static methods keep their `classmethod` or
 //! `staticmethod` there and plain data stays itself, so Python `super` lookups see them. A
-//! class body collects its statics in the [`STATICS_KEY`] dict, which [`mark_class`]
-//! distributes; a static and an instance member may share a key.
+//! class body collects its statics in a dict of its own and returns it, and [`mark_class`]
+//! distributes them; a static and an instance member may share a key.
 //!
 //! Builtin JS types register a layout with [`install_builtin`]: their tables are complete
 //! from the start, and their prototype is the view or a separate JS dict.
@@ -74,9 +74,6 @@ const CTOR_SEALED: i64 = 2;
 /// [`STATE`] bit: the prototype's `[[Prototype]]` is [`PARENT`] rather than its base
 /// class's prototype.
 const PROTO_REPARENTED: i64 = 4;
-
-/// The class body namespace entry collecting static methods and accessors.
-pub const STATICS_KEY: &str = "__js_statics__";
 
 const METHOD: u32 = WRITABLE | CONFIGURABLE;
 const GETTER: u32 = ACCESSOR | CONFIGURABLE;
@@ -225,20 +222,21 @@ pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Val
 }
 
 /// Marks a class a JS class body created, and distributes its static members.
-pub(crate) fn mark_class(rt: &mut Rt, ty: Gc<Type>) -> PyResult<()> {
+///
+/// `statics` is what the class body returned (`crates/ts` `class_body`): the dict of its
+/// static methods and accessors (`property` objects) by key, when it has any. It travels as
+/// the body's return value, not in the class namespace, because a JS member can have any
+/// string key and so could replace a namespace entry.
+pub(crate) fn mark_class(rt: &mut Rt, ty: Gc<Type>, statics: Option<Gc<Dict>>) -> PyResult<()> {
     // A custom metaclass can return a class that already has its own prototype.
     if has_view(ty) || !ty.has_flags(TypeFlags::HEAP_TYPE) {
         return Ok(());
     }
     ty.js_prototype.set(rt, ty, Value::NONE);
-    let key = super::name(rt, STATICS_KEY)?;
+    let Some(statics) = statics else { return Ok(()) };
     let namespace = type_namespace(ty);
-    let Some(statics) = dict::lookup(rt, namespace, key)?.and_then(Gc::<Dict>::exact) else {
-        return Ok(());
-    };
     rooted(rt, 3, |rt, roots| {
         roots.set(0, statics.value(rt));
-        dict::delitem(rt, namespace, key)?;
         let table = materialize_statics(rt, ty)?;
         let mut cursor = 0;
         while let Some((key, value)) = dict::next_item(statics, &mut cursor) {

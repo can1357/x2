@@ -16,7 +16,8 @@
 //! immutable prototype is, as in Bun, one shared empty object whose own prototype is `null`. Every read resolves the export to its binding and reads the
 //! binding's current value, so imports, re-exports and `export *` are live; a binding read
 //! before its declaration ran throws Bun's `ReferenceError`. `import x from`/`import { x }`
-//! in the importing module read through the namespace too.
+//! in the importing module read the exporting module's globals once the binding there is
+//! initialized ([`binding`]), else through the namespace too.
 //!
 //! Modules that are not ES module code get a synthetic record whose exports are every
 //! string key of a dict ([`synthetic`]): a CommonJS module imported by an ES module
@@ -307,7 +308,8 @@ fn create_record(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<Value> {
 /// `JsImport("internal:module", meta)`: the prologue of an ES module's code. Creates the
 /// module's record with the export table `meta` (`(local, indirect, stars, requests, flags)`,
 /// see `crates/ts` `module_prologue`), and binds `__filename`, `__dirname` and, when the
-/// source names it, `require` in the module's globals, as Bun gives them to ES modules.
+/// module's code may name it (flag bit 0), `require` in the module's globals, as Bun gives
+/// them to ES modules.
 ///
 /// # Errors
 /// A call from outside a module's code; allocation failures.
@@ -391,21 +393,32 @@ pub(super) fn link(vm: &mut VmThread, module: Value, index: Value) -> PyResult<V
         return Ok(Value::UNDEFINED);
     }
     for export in tuple_items(imports) {
-        if let Resolution::Missing = resolve_export(rt, module, export, &mut Vec::new())? {
+        let resolution = resolve_export(rt, module, export, &mut Vec::new())?;
+        if matches!(resolution, Resolution::Missing | Resolution::Ambiguous) {
             let file = file_text(module);
             let export = Gc::<Str>::exact(export).map(rust_text).unwrap_or_default();
-            return Err(if export == "default" {
-                syntax_error(rt, format_args!("Missing 'default' export in module '{file}'."))
-            } else {
-                syntax_error(rt, format_args!("Export named '{export}' not found in module '{file}'."))
+            return Err(match resolution {
+                Resolution::Ambiguous => syntax_error(
+                    rt,
+                    format_args!(
+                        "Export named '{export}' cannot be resolved due to ambiguous multiple bindings in module '{file}'."
+                    ),
+                ),
+                _ if export == "default" => syntax_error(rt, format_args!("Missing 'default' export in module '{file}'.")),
+                _ => syntax_error(rt, format_args!("Export named '{export}' not found in module '{file}'.")),
             });
         }
     }
     for export in tuple_items(reexports) {
-        if let Resolution::Missing = resolve_export(rt, module, export, &mut Vec::new())? {
+        let resolution = resolve_export(rt, module, export, &mut Vec::new())?;
+        if matches!(resolution, Resolution::Missing | Resolution::Ambiguous) {
             let export = Gc::<Str>::exact(export).map(rust_text).unwrap_or_default();
             let specifier = Gc::<Str>::exact(specifier).map(rust_text).unwrap_or_default();
-            return Err(syntax_error(rt, format_args!("export '{export}' not found in '{specifier}'")));
+            return Err(if matches!(resolution, Resolution::Ambiguous) {
+                syntax_error(rt, format_args!("Cannot export '{export}' multiple times in '{specifier}'"))
+            } else {
+                syntax_error(rt, format_args!("export '{export}' not found in '{specifier}'"))
+            });
         }
     }
     Ok(Value::UNDEFINED)
@@ -417,22 +430,46 @@ fn file_text(namespace: Value) -> String {
 
 /// `JsImport("internal:binding", module, name)`: what a local `import { name }` (or default
 /// import, `name` = `default`) stores to read the export through: the dict holding the
-/// export under its own name when it resolves to one (a module's globals, so each read is an
-/// ordinary property read the inline caches and the JIT keep fast, and still live), else the
-/// namespace itself (renamed or still unlinked re-exports) or the Python module.
+/// export under its own name when it resolves to one that is initialized (a module's
+/// globals, so each read is an ordinary property read the inline caches and the JIT keep
+/// fast, and still live), else the namespace itself (renamed, still unlinked or, in an
+/// import cycle, uninitialized exports, whose reads throw `ReferenceError`), or what a
+/// Python module's binding reads through ([`python_binding`]).
 ///
 /// # Errors
 /// Allocation failures.
 pub(super) fn binding(vm: &mut VmThread, module: Value, export: Value) -> PyResult<Value> {
-    if !is_namespace(module) || !export.is_str() {
+    let rt = &mut vm.rt;
+    if !export.is_str() {
         return Ok(module);
     }
-    Ok(match resolve_export(&mut vm.rt, module, export, &mut Vec::new())? {
-        Resolution::Local(env, key) if same_str(key, export) && Gc::<Dict>::exact(env.value(&vm.rt)).is_some() => {
-            env.value(&vm.rt)
-        }
-        _ => module,
-    })
+    if !is_namespace(module) {
+        return python_binding(rt, module, export);
+    }
+    if let Resolution::Local(env, key) = resolve_export(rt, module, export, &mut Vec::new())?
+        && same_str(key, export)
+        && Gc::<Dict>::exact(env.value(rt)).is_some()
+        && dict::lookup(rt, env, key)?.is_some()
+    {
+        return Ok(env.value(rt));
+    }
+    Ok(module)
+}
+
+/// What an import of `export` from the Python module `module` reads through: the module
+/// itself, except for a default import of a module without a `default` attribute, which
+/// reads the module (x2's interop: `import os from "py:os"`) from a holder of its own.
+fn python_binding(rt: &mut Rt, module: Value, export: Value) -> PyResult<Value> {
+    if !Gc::<Str>::exact(export).is_some_and(|text| str_is(text, "default"))
+        || attribute::getattr_opt(rt, module, export)?.is_some()
+    {
+        return Ok(module);
+    }
+    // `module` and `export` stay reachable from the importing frame's registers.
+    let holder = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(holder).expect("fresh dict");
+    dict::setitem(rt, storage, export, module)?;
+    Ok(holder)
 }
 
 /// A record over `env` whose exports are `keys` (each stored in `env` under its own name), for
@@ -1087,9 +1124,4 @@ pub(super) static IS_NAMESPACE_SIG: NativeSig = NativeSig {
 /// The typed entry of `isModuleNamespaceObject`.
 extern "C" fn is_namespace_typed(value: Value) -> bool {
     is_namespace(value)
-}
-
-/// A namespace's file or specifier, for messages and `import.meta`.
-pub(crate) fn namespace_file(namespace: Value) -> Option<String> {
-    namespace_data(&namespace).and_then(|data| Gc::<Str>::exact(data.file.get())).map(rust_text)
 }
