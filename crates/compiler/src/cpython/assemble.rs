@@ -329,7 +329,7 @@ fn quicken(code: &mut [u8], code_flags: u32) {
 }
 
 /// `_PyAssemble_MakeCodeObject`, with the parts of `_PyCode_New` that change what the
-/// code object reports (`_PyCode_Quicken`).
+/// code object reports (`_PyCode_Quicken`, and a stack size of 0 becoming 1).
 pub(super) fn make_code_object(
     metadata: &UnitMetadata,
     consts: Vec<Const>,
@@ -356,7 +356,9 @@ pub(super) fn make_code_object(
         argcount: metadata.posonlyargcount + metadata.argcount,
         posonlyargcount: metadata.posonlyargcount,
         kwonlyargcount: metadata.kwonlyargcount,
-        stacksize: stackdepth,
+        // `_PyCode_New` never lets the stack size be zero (`types.CodeType.replace(
+        // co_stacksize=0)` reports 1 as well).
+        stacksize: stackdepth.max(1),
         flags: code_flags,
         code,
         consts,

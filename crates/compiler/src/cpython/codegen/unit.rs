@@ -3,7 +3,7 @@
 //! of `Python/codegen.c`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use frontend::ast::{Expr, ExprContext, List, Name, Stmt, StmtId};
 use frontend::scope::{ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolScope};
@@ -159,6 +159,13 @@ pub(super) struct Unit {
     /// Entries of `u_ste->ste_symbols` that `_PyCompile_TweakInlinedComprehensionScopes`
     /// replaced (and its revert restored); they shadow the symbol table.
     pub(super) overrides: HashMap<Name, Sym>,
+    /// `u_static_attributes`: for a class, the attributes its methods assign on `self`.
+    pub(super) static_attributes: Option<BTreeSet<Box<str>>>,
+    /// `u_deferred_annotations` with `u_conditional_annotation_indices`: the simple annotated
+    /// assignments of a class body, with their conditional-annotation index (-1: always).
+    pub(super) deferred_annotations: Vec<(StmtId, i64)>,
+    /// `u_next_conditional_annotation_index`.
+    pub(super) next_conditional_annotation_index: i64,
 }
 
 /// Which instruction family a resolved name uses (`_PyCompile_optype`).
@@ -447,6 +454,9 @@ impl Codegen<'_> {
             in_inlined_comp: 0,
             in_conditional_block: 0,
             overrides: HashMap::new(),
+            static_attributes: (info.scope_type == ScopeType::Class).then(BTreeSet::new),
+            deferred_annotations: Vec::new(),
+            next_conditional_annotation_index: 0,
         });
         self.set_qualname();
     }

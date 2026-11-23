@@ -10,8 +10,8 @@
 use core::fmt::Write as _;
 
 use abi::Value;
-use compiler::Int;
 use compiler::cpython::{self, CodeObject, Const, Fold, UnaryKind};
+use compiler::{CodeUnit, Constant, Int};
 use frontend::ast::{Mode, PyString};
 use frontend::lex::SourceKind;
 use frontend::scope::ScopeId;
@@ -20,7 +20,7 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, PyResult, bytes, call, complex, container, int, set, slice};
 
-use super::{Code, new_twin, prepare_tree, to_unit, unit::int_constant};
+use super::{Code, StandIn, new_stand_in, new_twin, prepare_tree, to_unit, unit::int_constant};
 use crate::scratch::rooted;
 use crate::source;
 use crate::state::VmThread;
@@ -40,7 +40,7 @@ pub fn cpython_code(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Gc<Code>> {
         return Ok(twin);
     }
     let emitted = emit(vm, code)?;
-    build(vm, &emitted, code)
+    build(vm, &emitted, Some(code), code.filename())
 }
 
 /// The text of a `str` (lone surrogates replaced; file and function names).
@@ -81,7 +81,7 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
     let options = source::compile_options(vm);
     // `to_unit` reads the nested code objects' tables, which load lazily.
     prepare_tree(vm, code)?;
-    let Some(live) = to_unit(vm, code) else {
+    let Some(live) = to_unit(vm, code).map(frozensets_sorted) else {
         return Err(unavailable(
             vm,
             "the code object was changed after compilation".into(),
@@ -112,6 +112,7 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
             format!("its source file {filename:?} no longer compiles"),
         ));
     };
+    let unit = frozensets_sorted(unit);
     // Which of the units named like the live code it is, in pre-order; identical
     // definitions on one line are interchangeable.
     let mut same = 0;
@@ -160,16 +161,42 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
     result.map_err(|error| unavailable(vm, error.to_string()))
 }
 
+/// `unit` with the items of every frozenset constant in pool order, in it and its children.
+///
+/// [`to_unit`] lists a live frozenset's items in iteration order, which follows string hashes
+/// (randomized per process), while the compiler lists them in source order; sorted, the two
+/// compare equal exactly when the sets are.
+fn frozensets_sorted(mut unit: CodeUnit) -> CodeUnit {
+    for constant in &mut unit.consts {
+        if let Constant::FrozenSet(items) = constant {
+            items.sort_unstable();
+        }
+    }
+    unit.children = unit.children.into_iter().map(frozensets_sorted).collect();
+    unit
+}
+
 /// Twins of `emitted` and its nested code objects over `live` and the nested code objects
 /// of `live`, matched by qualified name and first line in order.
-fn build(vm: &mut VmThread, emitted: &CodeObject, live: Gc<Code>) -> PyResult<Gc<Code>> {
-    let nested: Vec<Gc<Code>> = live
-        .consts()
-        .iter()
-        .filter_map(|&value| Gc::<Code>::downcast(value))
-        .collect();
+///
+/// A code object CPython makes and x2 does not (a class body's `__annotate__`) is twinned
+/// over a stand-in ([`super::new_stand_in`]): its fields are reported, running it raises
+/// `SystemError`.
+fn build(
+    vm: &mut VmThread,
+    emitted: &CodeObject,
+    live: Option<Gc<Code>>,
+    filename: Value,
+) -> PyResult<Gc<Code>> {
+    let nested: Vec<Gc<Code>> = live.map_or_default(|live| {
+        live.consts()
+            .iter()
+            .filter_map(|&value| Gc::<Code>::downcast(value))
+            .collect()
+    });
     let mut used = vec![false; nested.len()];
-    rooted(vm, emitted.consts.len() + 18, |vm, roots| {
+    rooted(vm, emitted.consts.len() + 20, |vm, roots| {
+        roots.set(18 + emitted.consts.len(), filename);
         for (index, constant) in emitted.consts.iter().enumerate() {
             let value = const_value(vm, constant, &mut |vm, child| {
                 let matched = nested.iter().enumerate().position(|(at, candidate)| {
@@ -177,19 +204,15 @@ fn build(vm: &mut VmThread, emitted: &CodeObject, live: Gc<Code>) -> PyResult<Gc
                         && text(candidate.qualname()) == *child.qualname
                         && candidate.first_line() == child.firstlineno
                 });
-                let Some(at) = matched else {
-                    return Err(vm.rt.raise(
-                        Exc::NotImplementedError,
-                        format!(
-                            "no CPython bytecode for {}: x2 has no code object for {}",
-                            emitted.qualname, child.qualname
-                        ),
-                    ));
-                };
-                used[at] = true;
-                let twin = match nested[at].cached_twin() {
-                    Some(twin) => twin,
-                    None => build(vm, child, nested[at])?,
+                let twin = match matched {
+                    Some(at) => {
+                        used[at] = true;
+                        match nested[at].cached_twin() {
+                            Some(twin) => twin,
+                            None => build(vm, child, Some(nested[at]), filename)?,
+                        }
+                    }
+                    None => build(vm, child, None, filename)?,
                 };
                 Ok(twin.value(&vm.rt))
             })?;
@@ -207,13 +230,13 @@ fn build(vm: &mut VmThread, emitted: &CodeObject, live: Gc<Code>) -> PyResult<Gc
         roots.set(4, int::from_i64(rt, i64::from(emitted.stacksize))?);
         roots.set(5, int::from_i64(rt, i64::from(emitted.flags))?);
         roots.set(6, bytes::from_bytes(rt, &emitted.code)?);
-        let consts = tuple::from_slice(rt, &roots[18..])?;
+        let consts = tuple::from_slice(rt, &roots[18..18 + emitted.consts.len()])?;
         roots.set(7, consts);
         roots.set(8, str_tuple(rt, &names)?);
         roots.set(9, str_tuple(rt, &varnames)?);
-        roots.set(10, live.filename());
-        roots.set(11, live.name());
-        roots.set(12, live.qualname());
+        roots.set(10, filename);
+        roots.set(11, string::from_str(rt, &emitted.name)?);
+        roots.set(12, string::from_str(rt, &emitted.qualname)?);
         roots.set(13, int::from_i64(rt, i64::from(emitted.firstlineno))?);
         roots.set(14, bytes::from_bytes(rt, &emitted.linetable)?);
         roots.set(15, bytes::from_bytes(rt, &emitted.exceptiontable)?);
@@ -221,6 +244,24 @@ fn build(vm: &mut VmThread, emitted: &CodeObject, live: Gc<Code>) -> PyResult<Gc
         roots.set(17, str_tuple(rt, &cellvars)?);
         let mut fields = [Value::NONE; 18];
         fields.copy_from_slice(&roots[..18]);
+        let live = if let Some(live) = live {
+            live
+        } else {
+            let held = 19 + emitted.consts.len();
+            roots.set(held, tuple::from_slice(&mut vm.rt, &fields)?);
+            let spec = StandIn {
+                argcount: emitted.argcount,
+                posonly: emitted.posonlyargcount,
+                kwonly: emitted.kwonlyargcount,
+                flags: emitted.flags,
+                first_line: i64::from(emitted.firstlineno),
+                filename: fields[10],
+                name: fields[11],
+                qualname: fields[12],
+                fields: roots[held],
+            };
+            new_stand_in(vm, &spec)?
+        };
         new_twin(vm, live, &fields)
     })
 }

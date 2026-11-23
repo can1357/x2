@@ -338,6 +338,7 @@ pub fn lines(
     out
 }
 
+/// The decoder and encoder against tables CPython 3.15.2 wrote.
 #[cfg(test)]
 mod tests {
     use super::{Loc, Writer, lines, positions};

@@ -208,8 +208,7 @@ impl Codegen<'_> {
                     self.addop(Opcode::NOP, loc);
                     return Ok(());
                 }
-                // `_PyCompile_MaybeAddStaticAttributeToClass` only feeds the enclosing class's
-                // `__static_attributes__`, whose code object is not built here.
+                self.maybe_add_static_attribute(e);
                 self.visit_expr(value)?;
                 let loc = self.update_start_location_to_match_attr(loc, e);
                 let op = match ctx {

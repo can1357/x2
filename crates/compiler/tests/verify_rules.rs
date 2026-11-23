@@ -203,15 +203,27 @@ fn js_flags_are_range_checked() {
     pair("flags", &binop_k(JS_OP_MAX), &binop_k(JS_OP_MAX + 1));
 
     let unary = |flags| unit(&[Ins::abc(Op::JS_UNARY, 0, 1, flags)]);
-    pair("flags", &unary(JS_UNARY_MAX as u8), &unary(JS_UNARY_MAX as u8 + 1));
+    pair(
+        "flags",
+        &unary(JS_UNARY_MAX as u8),
+        &unary(JS_UNARY_MAX as u8 + 1),
+    );
 
     let truthy = |flags| unit(&[Ins::abc(Op::JS_BR_TRUTHY, 0, flags, 0), Ins::x_jump(0)]);
     accepted(&truthy(0));
-    pair("flags", &truthy(JS_BR_IF_TRUE as u8), &truthy(JS_BR_IF_TRUE as u8 + 1));
+    pair(
+        "flags",
+        &truthy(JS_BR_IF_TRUE as u8),
+        &truthy(JS_BR_IF_TRUE as u8 + 1),
+    );
 
     let cmp = |flags| unit(&[Ins::abc(Op::JS_BR_CMP, 0, 1, flags), Ins::x_jump(0)]);
     accepted(&cmp(0));
-    pair("flags", &cmp(JS_BR_CMP_MAX as u8), &cmp(JS_BR_CMP_MAX as u8 + 1));
+    pair(
+        "flags",
+        &cmp(JS_BR_CMP_MAX as u8),
+        &cmp(JS_BR_CMP_MAX as u8 + 1),
+    );
 }
 
 #[test]

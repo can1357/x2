@@ -1733,6 +1733,7 @@ impl Cfg {
     /// `swaptimize`: replaces the run of `SWAP`s and `NOP`s at `*ix` by an optimal one with
     /// the same effect, leaving `*ix` at its last instruction.
     fn swaptimize(&mut self, bb: BlockId, ix: &mut usize) {
+        /// `VISITED`: a stack slot whose cycle is already handled.
         const VISITED: i32 = -1;
         let start = *ix;
         let instrs = &mut self.blocks[bb].instrs;
@@ -3168,6 +3169,7 @@ impl Cfg {
     }
 }
 
+/// `stack_effect` against CPython 3.15.2.
 #[cfg(test)]
 mod tests {
     use super::stack_effect;

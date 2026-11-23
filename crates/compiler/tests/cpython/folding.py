@@ -41,3 +41,10 @@ def assert_debug(x):
 
 def membership(x):
     return x in (1, 2, 3), x not in [4, 5], x in {6, 7}, x in "abc"
+
+
+def nan_constants():
+    a = 1e300 * 1e300 * 0
+    b = -1e300 * 1e300 * 0
+    c = 1e300 * 1e300 * 0
+    return a, b, c

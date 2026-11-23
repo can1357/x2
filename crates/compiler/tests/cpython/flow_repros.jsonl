@@ -1,0 +1,2 @@
+{"qualname":"bare_reraise","firstlineno":1,"name":"bare_reraise","argcount":0,"posonlyargcount":0,"kwonlyargcount":0,"stacksize":1,"flags":3,"varnames":[],"cellvars":[],"freevars":[],"names":[],"consts":["None"],"code":"800000006700","linetable":"8100d80409","exceptiontable":""}
+{"qualname":"raise_only","firstlineno":5,"name":"raise_only","argcount":1,"posonlyargcount":0,"kwonlyargcount":0,"stacksize":1,"flags":3,"varnames":["x"],"cellvars":[],"freevars":[],"names":[],"consts":["None"],"code":"8000000055006701","linetable":"8100d80a0b8047","exceptiontable":""}

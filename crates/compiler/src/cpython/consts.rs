@@ -49,7 +49,8 @@ impl Const {
 
     /// Whether `self` and `other` are one entry of a constant table: CPython's
     /// `_PyCode_ConstantKey` equality. Types differ (`1`, `1.0`, `True` are distinct), floats
-    /// compare by bits (so `0.0` and `-0.0` differ), containers by their items' keys (a
+    /// compare by bits (so `0.0` and `-0.0` differ) except that a NaN, which only a fold can
+    /// produce and then as a fresh object, equals no other entry; containers by their items' keys (a
     /// frozenset's as a set, in any order), and code objects as `code.__eq__` compares them
     /// ([`CodeObject::same_code`]), so two identical nested functions share one constant.
     pub fn same_key(&self, other: &Self) -> bool {
@@ -62,6 +63,10 @@ impl Const {
                 a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| x.same_key(y)))
             }
             (Self::Slice(a), Self::Slice(b)) => a.iter().zip(&**b).all(|(x, y)| x.same_key(y)),
+            (Self::Float(a), Self::Float(b)) => a == b && !f64::from_bits(*a).is_nan(),
+            (Self::Complex { real, imag }, Self::Complex { .. }) => {
+                self == other && !f64::from_bits(*real).is_nan() && !f64::from_bits(*imag).is_nan()
+            }
             _ => self == other,
         }
     }

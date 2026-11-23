@@ -38,6 +38,21 @@ impl Fold for ExactFold {
                 };
                 Some(Const::Int(Int::Small(i64::try_from(value).ok()?)))
             }
+            // `1 + 2j`, `-1.5 - 2j`: the complex literals of match patterns.
+            (Const::Int(Int::Small(_)) | Const::Float(_), Const::Complex { real, imag })
+                if nb_op == 0 || nb_op == 10 =>
+            {
+                let left = match left {
+                    Const::Int(Int::Small(value)) => *value as f64,
+                    Const::Float(bits) => f64::from_bits(*bits),
+                    _ => unreachable!("matched above"),
+                };
+                let sign = if nb_op == 0 { 1.0 } else { -1.0 };
+                Some(Const::Complex {
+                    real: (left + sign * f64::from_bits(*real)).to_bits(),
+                    imag: (sign * f64::from_bits(*imag)).to_bits(),
+                })
+            }
             (Const::Float(a), Const::Float(b)) => {
                 let (a, b) = (f64::from_bits(*a), f64::from_bits(*b));
                 let value = match nb_op {
@@ -64,6 +79,10 @@ impl Fold for ExactFold {
             (UnaryKind::Negative, Const::Float(bits)) => {
                 Some(Const::Float((-f64::from_bits(*bits)).to_bits()))
             }
+            (UnaryKind::Negative, Const::Complex { real, imag }) => Some(Const::Complex {
+                real: (-f64::from_bits(*real)).to_bits(),
+                imag: (-f64::from_bits(*imag)).to_bits(),
+            }),
             _ => None,
         }
     }

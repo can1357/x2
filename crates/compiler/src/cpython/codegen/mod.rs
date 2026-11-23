@@ -10,12 +10,18 @@
 //! generator inspects the tree, without copying it.
 
 mod call;
+mod class;
 mod comprehension;
 mod expr;
+mod generic;
+mod pattern;
 mod stmt;
 mod unit;
+mod unparse;
 
-use frontend::ast::{Ast, ConstId, Constant, Expr, ExprContext, ExprId, PyStr, PyString, StmtId};
+use frontend::ast::{
+    Ast, ConstId, Constant, Expr, ExprContext, ExprId, Mod, PyStr, PyString, Stmt, StmtId,
+};
 use frontend::scope::{ScopeFlags, ScopeId, ScopeKey, SymbolTable};
 use frontend::token::Span;
 
@@ -81,8 +87,26 @@ mod oparg {
     pub const INTRINSIC_UNARY_POSITIVE: i32 = 5;
     /// `INTRINSIC_LIST_TO_TUPLE`.
     pub const INTRINSIC_LIST_TO_TUPLE: i32 = 6;
+    /// `INTRINSIC_TYPEVAR`.
+    pub const INTRINSIC_TYPEVAR: i32 = 7;
+    /// `INTRINSIC_PARAMSPEC`.
+    pub const INTRINSIC_PARAMSPEC: i32 = 8;
+    /// `INTRINSIC_TYPEVARTUPLE`.
+    pub const INTRINSIC_TYPEVARTUPLE: i32 = 9;
+    /// `INTRINSIC_SUBSCRIPT_GENERIC`.
+    pub const INTRINSIC_SUBSCRIPT_GENERIC: i32 = 10;
+    /// `INTRINSIC_TYPEALIAS`.
+    pub const INTRINSIC_TYPEALIAS: i32 = 11;
     /// `INTRINSIC_PREP_RERAISE_STAR` (binary).
     pub const INTRINSIC_PREP_RERAISE_STAR: i32 = 1;
+    /// `INTRINSIC_TYPEVAR_WITH_BOUND` (binary).
+    pub const INTRINSIC_TYPEVAR_WITH_BOUND: i32 = 2;
+    /// `INTRINSIC_TYPEVAR_WITH_CONSTRAINTS` (binary).
+    pub const INTRINSIC_TYPEVAR_WITH_CONSTRAINTS: i32 = 3;
+    /// `INTRINSIC_SET_FUNCTION_TYPE_PARAMS` (binary).
+    pub const INTRINSIC_SET_FUNCTION_TYPE_PARAMS: i32 = 4;
+    /// `INTRINSIC_SET_TYPEPARAM_DEFAULT` (binary).
+    pub const INTRINSIC_SET_TYPEPARAM_DEFAULT: i32 = 5;
 
     /// `FVC_STR`.
     pub const FVC_STR: i32 = 1;
@@ -111,6 +135,8 @@ mod oparg {
     pub const STACK_USE_GUIDELINE: usize = 30;
     /// `CO_MAXBLOCKS`: the static block nesting limit.
     pub const CO_MAXBLOCKS: usize = 21;
+    /// `CO_FUTURE_BARRY_AS_BDFL`: `from __future__ import barry_as_FLUFL`.
+    pub const CO_FUTURE_BARRY_AS_BDFL: u32 = 0x40_0000;
     /// `CO_FUTURE_ANNOTATIONS`: `from __future__ import annotations`.
     pub const CO_FUTURE_ANNOTATIONS: u32 = 0x100_0000;
 }
@@ -172,6 +198,11 @@ pub(super) fn compile_scope(
     options: Options,
     fold: &mut dyn Fold,
 ) -> Result<CodeObject, EmitError> {
+    let future = future_from_ast(ast)?;
+    let options = Options {
+        future: options.future | future,
+        ..options
+    };
     let mut c = Codegen::new(ast, table, filename, options, fold);
     let line = table[scope].lineno;
     let target = c.keys[scope.index()];
@@ -218,6 +249,57 @@ pub(super) fn scope_identity(
     c.enter_ancestors(scope).ok()?;
     c.enter_unit(info, scope);
     Some((c.u().metadata.qualname.clone(), lineno))
+}
+
+/// `_PyFuture_FromAST`: the `CO_FUTURE_*` features the leading `from __future__ import`
+/// statements of the module (after its docstring) turn on; CPython ORs them into the
+/// compiler flags, so they reach code generation and every code object's `co_flags`.
+fn future_from_ast(ast: &Ast) -> Result<u32, EmitError> {
+    let (Mod::Module { body } | Mod::Interactive { body }) = ast.root() else {
+        return Ok(0);
+    };
+    let mut features = 0;
+    let body = &ast[body];
+    let docstring = body.first().is_some_and(|&first| {
+        matches!(ast[first], Stmt::Expr { value } if matches!(ast[value],
+            Expr::Constant { value, .. } if matches!(ast.constant(value), Constant::Str(_))))
+    });
+    for &s in &body[usize::from(docstring)..] {
+        let Stmt::ImportFrom {
+            module: Some(module),
+            names,
+            level: 0,
+            ..
+        } = ast[s]
+        else {
+            break;
+        };
+        if &ast[module] != "__future__" {
+            break;
+        }
+        for alias in &ast[names] {
+            let line = ast.line(alias.span.lo);
+            features |= match &ast[alias.name] {
+                "nested_scopes" | "generators" | "division" | "absolute_import"
+                | "with_statement" | "print_function" | "unicode_literals" | "generator_stop" => 0,
+                "barry_as_FLUFL" => oparg::CO_FUTURE_BARRY_AS_BDFL,
+                "annotations" => oparg::CO_FUTURE_ANNOTATIONS,
+                "braces" => {
+                    return Err(EmitError::Syntax {
+                        message: "not a chance".into(),
+                        line,
+                    });
+                }
+                feature => {
+                    return Err(EmitError::Syntax {
+                        message: format!("future feature {feature} is not defined").into(),
+                        line,
+                    });
+                }
+            };
+        }
+    }
+    Ok(features)
 }
 
 /// An [`EmitError::Unsupported`] for `what` at `line`.

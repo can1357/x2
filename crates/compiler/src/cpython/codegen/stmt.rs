@@ -3,8 +3,8 @@
 //! assignments, `def` and `lambda` with defaults, annotations and closures).
 
 use frontend::ast::{
-    Alias, Arg, Arguments, ArgumentsId, ExceptHandler, Expr, ExprContext, ExprId, List, Stmt,
-    StmtId, WithItem,
+    Alias, Arg, Arguments, ArgumentsId, ExceptHandler, Expr, ExprContext, ExprId, List, PyString,
+    Stmt, StmtId, WithItem,
 };
 use frontend::scope::{ScopeFlags, ScopeKey};
 
@@ -24,9 +24,11 @@ impl Codegen<'_> {
         match ast[s] {
             Stmt::FunctionDef { .. } => return self.function(s, false),
             Stmt::AsyncFunctionDef { .. } => return self.function(s, true),
-            Stmt::ClassDef { .. } => return Err(Self::unsupported_at(loc, "class definition")),
-            Stmt::TypeAlias { .. } => return Err(Self::unsupported_at(loc, "type statement")),
-            Stmt::Match { .. } => return Err(Self::unsupported_at(loc, "match statement")),
+            Stmt::ClassDef { .. } => return self.class(s),
+            Stmt::TypeAlias { .. } => return self.typealias(s),
+            Stmt::Match { subject, cases } => {
+                return self.conditional_block(|c| c.match_(subject, cases));
+            }
             Stmt::Return { value } => return self.return_(s, value),
             Stmt::Delete { targets } => self.visit_exprs(targets)?,
             Stmt::Assign { targets, value } => {
@@ -44,10 +46,10 @@ impl Codegen<'_> {
             }
             Stmt::AnnAssign {
                 target,
+                annotation,
                 value,
                 simple,
-                ..
-            } => return self.annassign(loc, target, value, simple),
+            } => return self.annassign(s, loc, target, annotation, value, simple),
             Stmt::For { .. } => return self.conditional_block(|c| c.for_(s)),
             Stmt::AsyncFor { .. } => return self.conditional_block(|c| c.async_for(s)),
             Stmt::While { test, body, orelse } => {
@@ -137,7 +139,7 @@ impl Codegen<'_> {
     }
 
     /// `VISIT_SEQ(c, stmt, ...)`.
-    fn visit_stmts(&mut self, body: List<StmtId>) -> R {
+    pub(super) fn visit_stmts(&mut self, body: List<StmtId>) -> R {
         let ast = self.ast;
         for &s in &ast[body] {
             self.visit_stmt(s)?;
@@ -1003,22 +1005,61 @@ impl Codegen<'_> {
         }
     }
 
-    /// `codegen_annassign`: in a function, only the assignment and the evaluation of an
-    /// attribute or subscript target's parts (module and class bodies, which record
-    /// annotations, are never compiled here).
-    fn annassign(&mut self, loc: Loc, target: ExprId, value: Option<ExprId>, simple: bool) -> R {
+    /// `codegen_annassign`: the assignment, then for a simple name in a module or class body
+    /// the annotation (stored, or deferred to `__annotate__`), else the evaluation of an
+    /// attribute or subscript target's parts.
+    fn annassign(
+        &mut self,
+        s: StmtId,
+        loc: Loc,
+        target: ExprId,
+        annotation: ExprId,
+        value: Option<ExprId>,
+        simple: bool,
+    ) -> R {
+        let module_or_class = matches!(self.u().scope_type, ScopeType::Module | ScopeType::Class);
+        let future_annotations = self.options.future & oparg::CO_FUTURE_ANNOTATIONS != 0;
         let ast = self.ast;
         if let Some(value) = value {
             self.visit_expr(value)?;
             self.visit_expr(target)?;
         }
         match ast[target] {
+            Expr::Name { id, .. } if simple && module_or_class && future_annotations => {
+                self.visit_annexpr(annotation);
+                self.addop_name(
+                    NameOp::Op(Opcode::LOAD_NAME),
+                    Dict::Names,
+                    "__annotations__",
+                    loc,
+                );
+                let mangled = self.maybe_mangle(&ast[id]).into_owned();
+                self.load_const(Const::str(&mangled), loc);
+                self.addop(Opcode::STORE_SUBSCR, loc);
+            }
             Expr::Name { .. } => {
-                if simple && matches!(self.u().scope_type, ScopeType::Module | ScopeType::Class) {
-                    return Err(Self::unsupported_at(
-                        loc,
-                        "annotated assignment in a module or class body",
-                    ));
+                if simple
+                    && module_or_class
+                    && let Some(index) = self.add_deferred_annotation(s)
+                {
+                    if self.u().scope_type == ScopeType::Class {
+                        self.addop_n(
+                            Opcode::LOAD_DEREF,
+                            Dict::Cellvars,
+                            "__conditional_annotations__",
+                            loc,
+                        );
+                    } else {
+                        self.addop_n(
+                            Opcode::LOAD_NAME,
+                            Dict::Names,
+                            "__conditional_annotations__",
+                            loc,
+                        );
+                    }
+                    self.load_const(Const::Int(Int::Small(index)), loc);
+                    self.addop_i(Opcode::SET_ADD, 1, loc);
+                    self.addop(Opcode::POP_TOP, loc);
                 }
             }
             Expr::Attribute { value: object, .. } => {
@@ -1210,13 +1251,25 @@ impl Codegen<'_> {
         };
         let mangled = self.maybe_mangle(name).into_owned();
         self.load_const(Const::str(&mangled), loc);
-        if let Expr::Starred { value, .. } = ast[annotation] {
+        if self.options.future & oparg::CO_FUTURE_ANNOTATIONS != 0 {
+            self.visit_annexpr(annotation);
+        } else if let Expr::Starred { value, .. } = ast[annotation] {
             self.visit_expr(value)?;
             self.addop_i(Opcode::UNPACK_SEQUENCE, 1, loc);
         } else {
             self.visit_expr(annotation)?;
         }
         Ok(1)
+    }
+
+    /// `codegen_visit_annexpr`: an annotation as its source text.
+    fn visit_annexpr(&mut self, annotation: ExprId) {
+        let loc = self.eloc(annotation);
+        let mut text = PyString::new();
+        for cp in self.expr_as_unicode(annotation) {
+            text.push_code_point(cp);
+        }
+        self.load_const(Const::Str(text), loc);
     }
 
     /// `codegen_argannotations`.
@@ -1255,17 +1308,11 @@ impl Codegen<'_> {
         if !self.annotations_used(&args, returns) {
             return Ok(0);
         }
-        if self.options.future & oparg::CO_FUTURE_ANNOTATIONS != 0 {
-            return Err(Self::unsupported_at(
-                loc,
-                "annotations under `from __future__ import annotations`",
-            ));
-        }
         let ste = self
             .table
             .scope_for(ScopeKey::Annotations(s))
             .expect("a def has an annotation scope");
-        self.setup_annotations_scope(loc, ste);
+        self.setup_annotations_scope(loc, ste, "__annotate__");
         let mut count = 0;
         count += self.argannotations(loc, args.posonlyargs)?;
         count += self.argannotations(loc, args.args)?;
@@ -1282,11 +1329,17 @@ impl Codegen<'_> {
         Ok(oparg::MAKE_FUNCTION_ANNOTATE)
     }
 
-    /// `codegen_setup_annotations_scope` with `codegen_emit_annotations_prologue`.
-    fn setup_annotations_scope(&mut self, loc: Loc, ste: frontend::scope::ScopeId) {
+    /// `codegen_setup_annotations_scope` with `codegen_emit_annotations_prologue`: enters
+    /// annotation scope `ste` named `name`.
+    pub(super) fn setup_annotations_scope(
+        &mut self,
+        loc: Loc,
+        ste: frontend::scope::ScopeId,
+        name: &str,
+    ) {
         let info = UnitInfo {
             posonlyargcount: 1,
-            ..UnitInfo::new("__annotate__", ScopeType::Annotations, loc.line)
+            ..UnitInfo::new(name, ScopeType::Annotations, loc.line)
         };
         self.enter_scope(info, ste);
         debug_assert!(!self.has_docstring());
@@ -1309,7 +1362,7 @@ impl Codegen<'_> {
 
     /// `codegen_finish_annotations_scope`: the `__annotate__` function, its parameter named
     /// `format`.
-    fn finish_annotations_scope(&mut self, loc: Loc) -> R {
+    pub(super) fn finish_annotations_scope(&mut self, loc: Loc) -> R {
         self.addop(Opcode::RETURN_VALUE, loc);
         let mut co = self.optimize_and_assemble(true)?;
         if let Some(first) = co.localsplus.first_mut() {
@@ -1343,16 +1396,45 @@ impl Codegen<'_> {
         debug_assert_eq!(is_async, matches!(ast[s], Stmt::AsyncFunctionDef { .. }));
         self.decorators(decorator_list)?;
         let loc = self.sloc(s);
-        if !type_params.is_empty() {
-            return Err(Self::unsupported_at(
-                loc,
-                "generic function (PEP 695 type parameters)",
-            ));
-        }
+        let is_generic = !type_params.is_empty();
         let mut funcflags = self.default_arguments(loc, args)?;
+        let mut num_typeparam_args = 0;
+        if is_generic {
+            if funcflags & oparg::MAKE_FUNCTION_DEFAULTS != 0 {
+                num_typeparam_args += 1;
+            }
+            if funcflags & oparg::MAKE_FUNCTION_KWDEFAULTS != 0 {
+                num_typeparam_args += 1;
+            }
+            if num_typeparam_args == 2 {
+                self.addop_i(Opcode::SWAP, 2, loc);
+            }
+            self.enter_type_params_scope(s, num_typeparam_args);
+            self.type_params(s, type_params)?;
+            for i in 0..num_typeparam_args {
+                self.addop_i(Opcode::LOAD_FAST, i as i32, loc);
+            }
+        }
         funcflags |= self.function_annotations(loc, s, args, returns)?;
         let co = self.function_body_code(s)?;
         self.make_closure(loc, co, funcflags)?;
+        if is_generic {
+            self.addop_i(Opcode::SWAP, 2, loc);
+            self.addop_i(
+                Opcode::CALL_INTRINSIC_2,
+                oparg::INTRINSIC_SET_FUNCTION_TYPE_PARAMS,
+                loc,
+            );
+            let co = self.optimize_and_assemble(false)?;
+            self.make_closure(loc, co, 0)?;
+            if num_typeparam_args > 0 {
+                self.addop_i(Opcode::SWAP, num_typeparam_args as i32 + 1, loc);
+                self.addop_i(Opcode::CALL, num_typeparam_args as i32 - 1, loc);
+            } else {
+                self.addop(Opcode::PUSH_NULL, loc);
+                self.addop_i(Opcode::CALL, 0, loc);
+            }
+        }
         self.apply_decorators(decorator_list);
         self.nameop(loc, &ast[name], ExprContext::Store);
         Ok(())
@@ -1404,29 +1486,7 @@ impl Codegen<'_> {
             )?;
         }
         if removed_docstring {
-            if stmts.len() == 1 {
-                // `remove_docstring` replaces a lone docstring with `pass`.
-                let doc = self.sloc(stmts[0]);
-                let pass = Loc {
-                    line: doc.line,
-                    end_line: doc.line,
-                    col: doc.col,
-                    end_col: doc.col + 4,
-                };
-                self.addop(Opcode::NOP, pass);
-                first = 1;
-            } else {
-                first = 1;
-                if self.docstring(&stmts[1..]).is_some()
-                    && let Stmt::Expr { value } = ast[stmts[1]]
-                {
-                    // A string that would become the docstring is wrapped in a one-value
-                    // `JoinedStr`, which compiles to the string itself.
-                    self.visit_expr(value)?;
-                    self.addop(Opcode::POP_TOP, Loc::NONE);
-                    first = 2;
-                }
-            }
+            first = self.removed_docstring_prelude(stmts)?;
         }
         for &s in &stmts[first..] {
             self.visit_stmt(s)?;
@@ -1436,6 +1496,34 @@ impl Codegen<'_> {
             self.pop_fblock(FBlockType::StopIteration, start);
         }
         Ok(())
+    }
+
+    /// `astfold_body`'s docstring removal at `-OO`: the code for what replaces the removed
+    /// docstring, and the index of the first statement left to visit.
+    pub(super) fn removed_docstring_prelude(&mut self, stmts: &[StmtId]) -> R<usize> {
+        let ast = self.ast;
+        if stmts.len() == 1 {
+            // `remove_docstring` replaces a lone docstring with `pass`.
+            let doc = self.sloc(stmts[0]);
+            let pass = Loc {
+                line: doc.line,
+                end_line: doc.line,
+                col: doc.col,
+                end_col: doc.col + 4,
+            };
+            self.addop(Opcode::NOP, pass);
+            return Ok(1);
+        }
+        if self.docstring(&stmts[1..]).is_some()
+            && let Stmt::Expr { value } = ast[stmts[1]]
+        {
+            // A string that would become the docstring is wrapped in a one-value
+            // `JoinedStr`, which compiles to the string itself.
+            self.visit_expr(value)?;
+            self.addop(Opcode::POP_TOP, Loc::NONE);
+            return Ok(2);
+        }
+        Ok(1)
     }
 
     /// `codegen_wrap_in_stopiteration_handler`: a generator's body under a handler that

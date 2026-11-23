@@ -32,8 +32,8 @@ use crate::code::{
 };
 use crate::flow::{Flow, SlotSet, merge};
 use crate::live::live_tops;
-use crate::opflags;
 use crate::operand::{Label, Operand, Reg, Site};
+use crate::opflags;
 use crate::pool::{ConstPool, NamePool};
 
 /// Handle to an emitted instruction, for placing a pending destination.
