@@ -1,0 +1,6 @@
+x2-expect 1
+source e67ca1335149c2a7f5902a0620c722647a787dab176da74c065c40941fdc935e
+exit 0
+exception -
+stdout 73
+29 45150 [('FAA', 9090), ('FAAAPFAFA', 2115), ('FAAAPFALAFAFALA', 1022)]

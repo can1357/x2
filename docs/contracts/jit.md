@@ -1456,9 +1456,12 @@ frame's plus the inline depth.
 Decisions at a call read the call window as the trace holds it (`calls::slot_value`: the
 slot map's constant for a window slot, else the runtime value): a lowering may leave the window
 in another, equivalent shape than the interpreter's (a classmethod's function and class where
-the interpreter has a bound method and `NO_SELF`). Property and `getset` accessors that may run
-Python: a property's getter or setter on the site's plan (type version guarded, an exact
-function of arity 1 or 2) is inlined as a frame above the current one
+the interpreter has a bound method and `NO_SELF`; a method found on the receiver's type, staged
+as the function and the receiver, where the interpreter's `LOAD_METHOD` on a type with a Python
+`__getattr__` staged the bound method and `NO_SELF`: `calls::window_receiver` then takes the
+bound method's `__self__` as the receiver, never `NO_SELF`). Property and `getset` accessors
+that may run Python: a property's getter or setter on the site's plan (type version guarded, an
+exact function of arity 1 or 2) is inlined as a frame above the current one
 (`Recorder::push_above_frame`, result to A or dropped); any other accessor stops the
 recording (`call into Python`). A call whose signature needs the binder is bound at
 recording (`calls::bind_plan`, CPython's `initialize_locals` rules, then

@@ -193,6 +193,26 @@ fn slot_value(rec: &mut Recorder, slot: usize) -> RecResult<Value> {
         .map_or_else(|| rec.value(slot), Value::from_bits))
 }
 
+/// The receiver slot `slot` of a `CALL_METHOD` window whose callee the trace sees as
+/// `callee` ([`slot_value`]), as the trace sees it. The trace's `LOAD_METHOD` stages a
+/// method found on the receiver's type as the function and the receiver
+/// ([`access::load_method`]) where the interpreter can stage the bound method and `NO_SELF`
+/// (a type with a Python `__getattr__`: `dunder::start_getattr` writes what
+/// `__getattribute__` returned): the receiver is then the bound method's, not `NO_SELF`,
+/// whatever the interpreter's register holds.
+fn window_receiver(rec: &mut Recorder, slot: usize, callee: Value) -> RecResult<Value> {
+    let receiver = slot_value(rec, slot)?;
+    let staged = rec.value(slot - 2);
+    if receiver.is_no_self()
+        && staged != callee
+        && let Some(method) = Gc::<BoundMethod>::downcast(staged)
+        && method.function() == callee
+    {
+        return Ok(method.receiver());
+    }
+    Ok(receiver)
+}
+
 /// `CALL_METHOD A, B, C` after `LOAD_METHOD B-2`: with `NO_SELF` in `R[B]`, a plain call of
 /// `R[B-2]` with `R[B+1..B+1+C]`; with a receiver, the receiver comes first. An exact Python
 /// function is inlined; with a receiver, `list.append` on an exact list is a leaf.
@@ -201,7 +221,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let callee = slot_value(rec, callee_slot)?;
-    let receiver = slot_value(rec, insn.b)?;
+    let receiver = window_receiver(rec, insn.b, callee)?;
     let names = rec.code().call_kwnames(insn.x as usize);
     if !names.is_none() {
         rec.materialize_deferred()?;
