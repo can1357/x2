@@ -1,13 +1,10 @@
 //! `internal:ffi`: the natives behind `bun:ffi` (`lib/ts/bun/ffi.ts`), ported from Bun 1.4.4
 //! (`src/js/bun/ffi.ts`, `src/runtime/ffi/`, the engine's `JSC::FFI`).
 //!
-//! - [`library`]: `dlopen`, `linkSymbols`, `CFunction`, the library handle and `close()`.
-//!   Every symbol is a native function with a leaked `MethodDef` and `NativeSig` (ADR 0184):
-//!   compiled code calls the C symbol itself when its signature is ABI-direct, else a
-//!   TinyCC-compiled wrapper over boxed values ([`codegen`]).
-//! - [`callback`]: `JSCallback` trampolines (also TinyCC-compiled) and threadsafe dispatch.
+//! - [`library`]: `dlopen`, `linkSymbols`, `CFunction` and library handles.
+//! - [`callback`]: `JSCallback` trampolines and threadsafe dispatch.
+//! - [`trampoline`]: native ABI bridges, with no runtime C compiler.
 //! - [`memory`]: `ptr`, `read.*`, `toArrayBuffer`, `CString`.
-//! - [`cc`]: `cc()`, compiling C sources with TinyCC.
 //! - [`convert`]: argument and result conversions, as Bun's engine does them.
 //!
 //! The natives throw the errors Bun's do; coded ones (`ERR_INVALID_ARG_TYPE`, …) are
@@ -15,12 +12,11 @@
 //! ([`init`]) so that no native needs to run JavaScript to build them.
 
 mod callback;
-mod cc;
-mod codegen;
 mod convert;
 mod library;
 mod memory;
 mod signature;
+mod trampoline;
 mod types;
 
 use abi::Value;
@@ -36,7 +32,6 @@ use super::{
 use crate::VmThread;
 use crate::registry::StateKey;
 
-pub use cc::{ffi_cc_disabled, set_ffi_cc_disabled};
 
 /// The natives dict, built once per interpreter.
 static MODULE: StateKey = StateKey::new("js.ffi.natives");
@@ -49,7 +44,7 @@ static NATIVES: &[MethodDef] = &[
     MethodDef::method("linkSymbols", NativeFn::Positional { min: 1, max: 1, f: library::link_symbols }),
     MethodDef::method("cfunction", NativeFn::Positional { min: 2, max: 2, f: library::cfunction }),
     MethodDef::method("viewSource", NativeFn::Positional { min: 2, max: 2, f: library::view_source }),
-    MethodDef::method("cc", NativeFn::Positional { min: 1, max: 1, f: cc::cc }),
+    MethodDef::method("cc", NativeFn::Positional { min: 1, max: 1, f: cc }),
     MethodDef::method("callback", NativeFn::Positional { min: 3, max: 3, f: callback::create }),
     // Unmaps or retires code that compiled callers may hold.
     MethodDef::method("close", NativeFn::Positional { min: 1, max: 1, f: library::close }),
@@ -183,4 +178,10 @@ pub(super) fn invalid_arguments(rt: &mut Rt, message: &str) -> Raised {
 /// The positional argument `index`, `undefined` when absent.
 pub(super) fn argument(args: &[Value], index: usize) -> Value {
     arg(args, index)
+}
+
+/// Rejects C source compilation, as Bun does with `--no-ffi-cc`.
+fn cc(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    Err(throw(rt, ErrorKind::Error, Some("ERR_FFI_CC_DISABLED"),
+        "Cannot compile C code because the bun:ffi C compiler is disabled."))
 }

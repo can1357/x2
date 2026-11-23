@@ -1,41 +1,13 @@
-//! `dlopen`, `linkSymbols`, `CFunction`, `viewSource` and the library handle behind
-//! `close()`.
+//! `dlopen`, `linkSymbols`, `CFunction`, `viewSource` and library lifetimes.
 //!
-//! Every symbol becomes a native function over a leaked [`MethodDef`] whose [`NativeSig`]
-//! lets compiled code call it directly (ADR 0184):
-//!
-//! - **ABI-direct.** When every argument and the result are integers, floats, booleans or
-//!   pointers taken as numbers, and the result is `void`, a 32-bit-or-narrower integer, a
-//!   boolean or a float, and the arguments fit the platform's argument registers, the entry
-//!   is the C symbol itself: for exactly the values compiled
-//!   code passes (numbers in the type's range, booleans), the boxed body converts them the
-//!   same way, and the C result boxes the same way. Pointer arguments are declared `I64`, the
-//!   range where the boxed body's CPU truncation and the typed path agree (`U64` for `cc()`
-//!   functions, whose wrappers turn negative pointers into 0; their `u32` arguments, which
-//!   those wrappers pass as JavaScriptCore encodes them, always take the wrapper).
-//! - **Otherwise** the entry is the symbol's generated wrapper over boxed values
-//!   (`codegen.rs`), which throws.
-//!
-//! The effects are `READS | WRITES | ALLOCATES | CALLBACKS` (`| THROWS` for wrappers): C code
-//! reads and writes memory JavaScript can see (typed arrays, `toArrayBuffer` views) and may
-//! call any `JSCallback`, whose JavaScript allocates and can throw. Whether a library calls
-//! back cannot be known from its signature (a callback may be stored and called later), so
-//! every symbol declares `CALLBACKS`; compiled code then checks for a pending exception after
-//! the call, which is how a callback's exception leaves the native call.
-//!
-//! The boxed body calls the wrapper's argv entry. Wrapper code is never freed: compiled code
-//! that still holds the entry address cannot reach it once the definition is replaced, but a
-//! call running while `close()` happens returns into it. A `cc()` image is shared by the
-//! bound receivers of its functions ([`SymbolTarget`]), so it is freed only once no function
-//! can call into it. `close()` replaces each function's definition with [`CLOSED`], whose
-//! body throws, and unloads the library; while a `JSCallback` runs, a C frame of the library
-//! may be on the stack below it, so the `dlclose` then waits for a host task that runs with
-//! no callback on the stack ([`retire_closed`]).
+//! Boxed calls convert arguments in Rust before the shared ABI trampoline. Compiled callers
+//! use the C symbol directly when their guarded values match its ABI, or a boxed entry stub.
+//! `close()` replaces the native definitions before unloading a library. When a callback is
+//! active, unloading waits until the C frames below it have returned.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
 
 use abi::{Thread, Value};
 use gc::Tracer;
@@ -55,9 +27,9 @@ use super::super::{
     int_value, is_js_object, name, native_props, new_str, rust_text, type_error, vm_of,
 };
 use super::callback;
-use super::codegen::{self, Flavor, Target};
 use super::convert::{self, Arena, pointer_value};
 use super::signature::{self, Declaration};
+use super::trampoline::{self, Frame, Handler};
 use super::types::{FfiType, Signature};
 use super::{ErrorKind, argument, invalid_arguments, new_error, raise, set_own};
 use crate::registry::TypeKey;
@@ -67,30 +39,20 @@ static JS_FFI_LIBRARY_TYPE: TypeKey = TypeKey::new("js.FFI");
 /// The native type of the bound receivers of symbol functions.
 static JS_FFI_SYMBOL_TYPE: TypeKey = TypeKey::new("js.FFISymbol");
 
-/// A wrapper's argv entry: `(thread, argv, argc) -> Value`.
-type ArgvFn = unsafe extern "C" fn(*mut Thread, *const Value, u64) -> u64;
-
-/// The bound receiver of one symbol function: what its boxed body calls, and the `cc()`
-/// image its code lives in, kept alive as long as the function is.
+/// Immutable symbol context retained by its boxed receiver and any compiled entry.
 struct SymbolTarget {
     name: &'static str,
-    argv: ArgvFn,
-    image: Option<Rc<tcc::Image>>,
+    address: usize,
+    signature: Signature,
 }
 
-// SAFETY: no GC edges; dropping frees only the Rust-owned image reference.
-unsafe impl NativeObject for SymbolTarget {}
+// SAFETY: the receiver holds only a reference to process-lifetime Rust data, with no GC edges.
+unsafe impl NativeObject for &'static SymbolTarget {}
 
 thread_local! {
     /// Libraries [`close`] unloaded while a `JSCallback` ran on this thread, waiting for
     /// [`retire_closed`].
     static RETIRING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
-/// One compiled wrapper: its typed entry and its argv entry.
-pub(super) struct Wrapper {
-    entry: usize,
-    argv: ArgvFn,
 }
 
 /// A library handle: the loaded library and its functions (for `close()`).
@@ -110,46 +72,18 @@ unsafe impl NativeObject for Library {
     }
 }
 
-/// How a function exposes its address and converts its arguments (Bun has two kinds of FFI
-/// functions).
-#[derive(Clone, Copy)]
-pub(super) enum Style<'a> {
-    /// `dlopen`, `linkSymbols`, `CFunction`: `ptr` (a pointer value) and `native` (the
-    /// function), both read-only, hidden and permanent; the engine's conversions.
-    Engine,
-    /// `cc()` code in this image: `ptr` as a number, read-only but enumerable and
-    /// configurable; the conversions of Bun's generated C.
-    Compiled(&'a Rc<tcc::Image>),
-}
-
-impl Style<'_> {
-    const fn flavor(self) -> Flavor {
-        match self {
-            Self::Engine => Flavor::Engine,
-            Self::Compiled(_) => Flavor::Compiled,
-        }
-    }
-}
-
 /// The definition a function of a closed library runs.
 static CLOSED: MethodDef = MethodDef::method(
     "closed",
     NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: call_closed },
 );
 
-fn target_of(bound: &Value) -> &SymbolTarget {
-    native::get::<SymbolTarget>(bound).expect("the bound receiver of a symbol function")
+fn target_of(bound: &Value) -> &'static SymbolTarget {
+    *native::get::<&'static SymbolTarget>(bound).expect("the bound receiver of a symbol function")
 }
 
-/// The boxed body of every symbol: the wrapper's argv entry.
 fn call_symbol(rt: &mut Rt, bound: Value, args: &[Value]) -> PyResult<Value> {
-    let argv = target_of(&bound).argv;
-    let th: *mut Thread = &raw mut rt.th;
-    // SAFETY: `argv` is compiled for this symbol and takes the running thread; `args` is a
-    // live window of `args.len()` values. The function being called keeps `bound`, and with
-    // it a `cc()` image, alive.
-    let bits = unsafe { argv(th, args.as_ptr(), args.len() as u64) };
-    rt.from_abi(bits)
+    invoke(rt, target_of(&bound), args)
 }
 
 fn call_closed(rt: &mut Rt, bound: Value, _: &[Value]) -> PyResult<Value> {
@@ -157,174 +91,54 @@ fn call_closed(rt: &mut Rt, bound: Value, _: &[Value]) -> PyResult<Value> {
     Err(type_error(rt, format_args!("bun:ffi: cannot call '{name}' because its library was closed")))
 }
 
-// ---------------------------------------------------------------------------------------
-// Runtime entry points of generated code.
-// ---------------------------------------------------------------------------------------
-
-/// The arena of a wrapper call, made by its first conversion that needs one.
-fn call_arena(arena: &mut *mut c_void) -> &mut Arena {
-    if arena.is_null() {
-        *arena = Box::into_raw(Box::<Arena>::default()).cast();
+/// Marshals a boxed call, keeping temporary strings alive through result conversion.
+fn invoke(rt: &mut Rt, target: &SymbolTarget, args: &[Value]) -> PyResult<Value> {
+    let mut arena = Arena::default();
+    let mut slots = [0; Signature::MAX_ARGUMENTS];
+    let signature = &target.signature;
+    let slots = &mut slots[..signature.args.len()];
+    for (index, &ty) in signature.args.iter().enumerate() {
+        let value = argument(args, index);
+        slots[index] = if let Some(slot) = convert::span_slot(ty, value) {
+            arena.track(index, ty, value);
+            slot
+        } else {
+            convert::write_slot(rt, ty, value, Some(&mut arena))?
+        };
     }
-    // SAFETY: the arena was made just above or by an earlier conversion of this call, and
-    // only this call's conversions use it.
-    unsafe { &mut *arena.cast::<Arena>() }
-}
-
-/// `x2_ffi_to_slot`: [`convert::write_slot`] for generated code into `*slot`; sets
-/// `*threw` on an exception (left pending). A slot read from a view or `ArrayBuffer` is
-/// tracked in the call's arena, which [`x2_ffi_arena_settle`] reads again once every
-/// argument is converted.
-unsafe extern "C" fn x2_ffi_to_slot(
-    th: *mut Thread,
-    tag: u32,
-    value: u64,
-    slot: *mut u64,
-    arena: *mut *mut c_void,
-    threw: *mut bool,
-) {
-    // SAFETY: generated code passes the running thread and its own locals.
-    let (rt, arena, threw) = unsafe { (Rt::from_thread(th), &mut *arena, &mut *threw) };
-    let ty = FfiType::from_tag(tag as u8);
-    let value = Value::from_bits(value);
-    let strings = if ty == FfiType::CString { Some(call_arena(arena)) } else { None };
-    match convert::write_slot(rt, ty, value, strings) {
-        Ok(converted) => {
-            // SAFETY: `slot` is the caller's local for this argument.
-            unsafe { slot.write(converted) };
-            if convert::span_slot(ty, value).is_some() {
-                call_arena(arena).track(slot, ty, value);
-            }
-        }
-        Err(_) => *threw = true,
+    arena.settle(slots);
+    // SAFETY: the supplied FFI declaration is the caller's contract for this symbol.
+    let result = unsafe { trampoline::call(target.address, signature, slots) };
+    if rt.is_pending() {
+        return Err(rt.raised());
     }
+    convert::slot_value(rt, signature.returns, result)
 }
 
-/// `x2_ffi_arena_settle`: rereads the tracked view-backed slots of a call ([`Arena::settle`])
-/// after its last conversion, which may have run JavaScript that detached or resized them.
-unsafe extern "C" fn x2_ffi_arena_settle(arena: *mut c_void) {
-    // SAFETY: `arena` is the live arena of the calling wrapper's call.
-    unsafe { &*arena.cast::<Arena>() }.settle();
-}
-
-/// `x2_ffi_cc_to_slot`: a `cc()` wrapper's slow conversion (Bun's
-/// `Bun__FFI__jsValueToSlotSlow`): a view gives its data (its length for `u64`), an
-/// object other than an `ArrayBuffer` gives its own data property `ptr` (no getter runs),
-/// everything else converts as the engine does, JavaScript strings refused. Sets `*threw`
-/// on an exception (left pending).
-unsafe extern "C" fn x2_ffi_cc_to_slot(th: *mut Thread, tag: u32, value: u64, threw: *mut bool) -> u64 {
-    // SAFETY: generated code passes the running thread and its own local.
-    let (rt, threw) = unsafe { (Rt::from_thread(th), &mut *threw) };
-    let ty = FfiType::from_tag(tag as u8);
-    let value = Value::from_bits(value);
-    match convert::write_compiled_slot(rt, ty, value) {
-        Ok(slot) => slot,
-        Err(_) => {
-            *threw = true;
-            0
-        }
+/// Boxed typed entry: the thread and all `Value` arguments fit in general registers.
+unsafe extern "C" fn enter_symbol(context: *const c_void, frame: *const Frame) -> u64 {
+    // SAFETY: the stub supplies the process-lifetime symbol and its own frame.
+    let (target, frame) = unsafe { (&*context.cast::<SymbolTarget>(), &*frame) };
+    let (thread, words) = frame.general().split_first().expect("thread register");
+    let mut args = [Value::UNDEFINED; trampoline::BOXED_ARGUMENTS];
+    let args = &mut args[..target.signature.args.len()];
+    for (arg, &word) in args.iter_mut().zip(words) {
+        *arg = Value::from_bits(word);
     }
+    // SAFETY: the typed entry receives the running thread as its first argument.
+    let rt = unsafe { Rt::from_thread(*thread as *mut Thread) };
+    to_abi(invoke(rt, target, args))
 }
 
-/// `x2_ffi_box`: [`convert::slot_value`] for generated code; `Value::ERR` on failure.
-unsafe extern "C" fn x2_ffi_box(th: *mut Thread, tag: u32, slot: u64) -> u64 {
-    // SAFETY: generated code passes the running thread.
-    let rt = unsafe { Rt::from_thread(th) };
-    to_abi(convert::slot_value(rt, FfiType::from_tag(tag as u8), slot))
-}
-
-/// `x2_ffi_arena_free`: frees a call's `cstring` arena.
-unsafe extern "C" fn x2_ffi_arena_free(arena: *mut c_void) {
-    // SAFETY: `arena` came from `Box::into_raw` in `x2_ffi_to_slot`, freed once per call.
-    drop(unsafe { Box::from_raw(arena.cast::<Arena>()) });
-}
-
-/// Compiles `source` into executable memory with the runtime's entry points available.
-///
-/// # Errors
-/// TinyCC's diagnostics.
-pub(super) fn compile(source: &str) -> Result<tcc::Image, tcc::Error> {
-    let mut compiler = tcc::Compiler::new()?;
-    compiler.set_options("-std=c11 -nostdlib");
-    add_runtime_symbols(&mut compiler);
-    compiler.compile_string(source)?;
-    compiler.relocate()
-}
-
-/// Makes the runtime's entry points and the C library functions TinyCC calls on its own
-/// resolvable by generated code.
-fn add_runtime_symbols(compiler: &mut tcc::Compiler) {
-    add_libc_symbols(compiler);
-    let entries: [(&str, *const c_void); 6] = [
-        ("x2_ffi_to_slot", x2_ffi_to_slot as *const c_void),
-        ("x2_ffi_arena_settle", x2_ffi_arena_settle as *const c_void),
-        ("x2_ffi_cc_to_slot", x2_ffi_cc_to_slot as *const c_void),
-        ("x2_ffi_box", x2_ffi_box as *const c_void),
-        ("x2_ffi_arena_free", x2_ffi_arena_free as *const c_void),
-        ("x2_ffi_callback_dispatch", callback::dispatch_address()),
-    ];
-    for (symbol, address) in entries.into_iter().chain(super::cc::napi_entries()) {
-        // SAFETY: each address is an `extern "C"` function with the signature the header
-        // declares, valid for the process's life.
-        unsafe { compiler.add_symbol(symbol, address) };
-    }
-}
-
-/// Makes the C library functions TinyCC's code generator emits calls to by itself
-/// (`memset` to zero an initialized aggregate, `memmove` to copy a structure) resolvable
-/// without a C library to link, as Bun's `CompilerRT.inject` does: `-nostdlib` code
-/// resolves nothing from the process.
-pub(super) fn add_libc_symbols(compiler: &mut tcc::Compiler) {
-    let functions: [(&str, *const c_void); 3] = [
-        ("memset", libc::memset as *const c_void),
-        ("memcpy", libc::memcpy as *const c_void),
-        ("memmove", libc::memmove as *const c_void),
-    ];
-    for (symbol, address) in functions {
-        // SAFETY: the C library's own functions, with their standard signatures, valid for
-        // the process's life.
-        unsafe { compiler.add_symbol(symbol, address) };
-    }
-}
-
-/// Compiles the wrappers of `units` (signature, target address) in one image, which is
-/// never freed.
-///
-/// # Errors
-/// TinyCC's diagnostics.
-pub(super) fn compile_wrappers(units: &[(&Signature, usize)], flavor: Flavor) -> Result<Vec<Wrapper>, tcc::Error> {
-    let mut source = codegen::header();
-    for (index, &(signature, address)) in units.iter().enumerate() {
-        codegen::function_wrapper(&mut source, index, signature, Target::Address(address), flavor);
-    }
-    let image = Box::leak(Box::new(compile(&source)?));
-    Ok((0..units.len())
-        .map(|index| {
-            let entry = image.symbol(&format!("x2_ffi_entry_{index}")).expect("generated entry") as usize;
-            let argv = image.symbol(&format!("x2_ffi_argv_{index}")).expect("generated argv entry");
-            // SAFETY: `x2_ffi_argv_N` is defined with exactly `ArgvFn`'s C signature.
-            let argv = unsafe { core::mem::transmute::<*const c_void, ArgvFn>(argv) };
-            Wrapper { entry, argv }
-        })
-        .collect())
-}
-
-/// The sig kind of an ABI-direct argument, `None` when the type needs the wrapper: a kind
-/// whose accepted values the wrapper of `flavor` converts to exactly the same C argument.
-/// A `cc()` wrapper passes a `u32` as the low bits of JavaScriptCore's encoding of it (not
-/// the value past 2^31 − 1) and a pointer below −2^31 as 0, so it takes `u32` through the
-/// wrapper, and pointers directly only when non-negative.
-const fn direct_argument(ty: FfiType, flavor: Flavor) -> Option<SigArg> {
-    let compiled = matches!(flavor, Flavor::Compiled);
+/// The type of an argument that compiled code can pass directly.
+const fn direct_argument(ty: FfiType) -> Option<SigArg> {
     Some(match ty {
         FfiType::Char | FfiType::I8 => SigArg::I8,
         FfiType::U8 => SigArg::U8,
         FfiType::I16 => SigArg::I16,
         FfiType::U16 => SigArg::U16,
         FfiType::I32 => SigArg::I32,
-        FfiType::U32 if compiled => return None,
         FfiType::U32 => SigArg::U32,
-        FfiType::Ptr | FfiType::CString | FfiType::Function if compiled => SigArg::U64,
         FfiType::I64 | FfiType::I64Fast | FfiType::Ptr | FfiType::CString | FfiType::Function => SigArg::I64,
         FfiType::U64 | FfiType::U64Fast => SigArg::U64,
         FfiType::F32 => SigArg::F32,
@@ -351,125 +165,104 @@ const fn direct_result(ty: FfiType) -> Option<SigRet> {
     })
 }
 
-/// The leaked typed entry of a symbol whose wrapper converts as `flavor` does.
-fn native_sig(signature: &Signature, target: usize, wrapper: &Wrapper, flavor: Flavor) -> &'static NativeSig {
-    let effects = SigEffects::READS
-        .union(SigEffects::WRITES)
-        .union(SigEffects::ALLOCATES)
-        .union(SigEffects::CALLBACKS);
-    // Compiled code passes typed arguments in registers only: a signature that would spill
-    // some to the stack (whose packing differs between platforms) calls the wrapper.
-    let general_registers = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
-    let floats = signature.args.iter().filter(|&&ty| matches!(ty, FfiType::F32 | FfiType::F64)).count();
-    let in_registers = floats <= 8 && signature.args.len() - floats <= general_registers;
-    let direct: Option<Vec<SigArg>> = if in_registers {
-        signature.args.iter().map(|&ty| direct_argument(ty, flavor)).collect()
-    } else {
-        None
-    };
-    let sig = match (direct, direct_result(signature.returns)) {
-        (Some(args), Some(ret)) => NativeSig {
-            entry: target as *const (),
-            thread: false,
-            args: Box::leak(args.into_boxed_slice()),
-            ret,
-            effects,
-        },
-        _ => NativeSig {
-            entry: wrapper.entry as *const (),
-            thread: true,
-            args: Box::leak(vec![SigArg::Value; signature.args.len()].into_boxed_slice()),
-            ret: SigRet::Value,
-            effects: effects.union(SigEffects::THROWS),
-        },
-    };
-    Box::leak(Box::new(sig))
+/// A guarded direct call into C when the JIT can pass the whole signature in registers.
+fn direct_sig(signature: &Signature, target: usize) -> Option<NativeSig> {
+    let ret = direct_result(signature.returns)?;
+    if !trampoline::register_only(&signature.args) {
+        return None;
+    }
+    let args: Vec<_> = signature.args.iter().copied().map(direct_argument).collect::<Option<_>>()?;
+    Some(NativeSig {
+        entry: target as *const (),
+        thread: false,
+        args: Box::leak(args.into_boxed_slice()),
+        ret,
+        effects: CALL_EFFECTS,
+    })
 }
 
-/// A native function calling `target` through `wrapper`, named `function_name`, with its
-/// `length`, `name`, `ptr` and (for [`Style::Engine`]) `native` properties.
-///
-/// # Errors
-/// Allocation failures.
-pub(super) fn make_function(
-    rt: &mut Rt,
-    function_name: &str,
-    signature: &Signature,
-    target: usize,
-    wrapper: &Wrapper,
-    style: Style<'_>,
-) -> PyResult<Value> {
-    let leaked_name: &'static str = Box::leak(function_name.to_owned().into_boxed_str());
-    let length = u16::try_from(signature.args.len()).expect("at most 32 arguments");
-    let def: &'static MethodDef = Box::leak(Box::new(
-        MethodDef::method(leaked_name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: call_symbol })
-            .with_sig(native_sig(signature, target, wrapper, style.flavor()))
-            .with_js_length(length),
-    ));
-    let image = match style {
-        Style::Engine => None,
-        Style::Compiled(image) => Some(Rc::clone(image)),
-    };
+// Even a scalar native can call a JSCallback, which can allocate and leave an exception.
+const CALL_EFFECTS: SigEffects = SigEffects::READS
+    .union(SigEffects::WRITES)
+    .union(SigEffects::ALLOCATES)
+    .union(SigEffects::CALLBACKS);
+
+type Resolved = (String, Signature, usize);
+type Binding = (&'static SymbolTarget, Option<NativeSig>);
+
+/// Creates the binding records and batches boxed entry stubs in one sealed mapping.
+fn bind(symbols: Vec<Resolved>) -> std::io::Result<Vec<Binding>> {
+    let mut entries = Vec::new();
+    let bindings: Vec<_> = symbols.into_iter().map(|(name, signature, address)| {
+        let direct = direct_sig(&signature, address);
+        let target: &'static SymbolTarget = Box::leak(Box::new(SymbolTarget {
+            name: Box::leak(name.into_boxed_str()), address, signature,
+        }));
+        if direct.is_none() && target.signature.args.len() <= trampoline::BOXED_ARGUMENTS {
+            entries.push((enter_symbol as Handler, core::ptr::from_ref(target).cast()));
+        }
+        (target, direct)
+    }).collect();
+    let mut stubs = trampoline::stubs(&entries)?.into_iter();
+    Ok(bindings.into_iter().map(|(target, direct)| {
+        let sig = direct.or_else(|| {
+            let len = target.signature.args.len();
+            if len > trampoline::BOXED_ARGUMENTS {
+                return None;
+            }
+            Some(NativeSig {
+                entry: stubs.next().expect("boxed entry stub") as *const (),
+                thread: true,
+                args: Box::leak(vec![SigArg::Value; len].into_boxed_slice()),
+                ret: SigRet::Value,
+                effects: CALL_EFFECTS.union(SigEffects::THROWS),
+            })
+        });
+        (target, sig)
+    }).collect())
+}
+
+/// Exposes a bound symbol as a JS function with `ptr` and `native` properties.
+fn make_function(rt: &mut Rt, (target, sig): Binding) -> PyResult<Value> {
+    let length = target.signature.args.len() as u16;
+    let mut def = MethodDef::method(target.name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: call_symbol })
+        .with_js_length(length);
+    if let Some(sig) = sig {
+        def = def.with_sig(Box::leak(Box::new(sig)));
+    }
+    let def = Box::leak(Box::new(def));
     let ty = native_type(rt, &JS_FFI_SYMBOL_TYPE, "FFISymbol", "The bound receiver of a bun:ffi symbol function.")?;
-    let bound = native::alloc(rt, ty, SymbolTarget { name: leaked_name, argv: wrapper.argv, image })?;
+    let bound = native::alloc(rt, ty, target)?;
     let function = abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, bound);
         descr::new_native_function(rt, def, bound)
     })?;
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, function);
-        let text = new_str(rt, function_name)?;
+        let text = new_str(rt, target.name)?;
         let storage = native_props::install(rt, function, text, int_value(i64::from(length)))?;
         let key = name(rt, "ptr")?;
-        match style {
-            Style::Engine => {
-                let address = pointer_value(rt, target as u64)?;
-                roots.set(1, address);
-                properties::save(rt, storage, key, Property::data(address, false, false, false))?;
-                let key = name(rt, "native")?;
-                properties::save(rt, storage, key, Property::data(function, false, false, false))?;
-            }
-            Style::Compiled(_) => {
-                let address = super::super::number_value(target as f64);
-                properties::save(rt, storage, key, Property::data(address, false, true, true))?;
-            }
-        }
+        let address = pointer_value(rt, target.address as u64)?;
+        roots.set(1, address);
+        properties::save(rt, storage, key, Property::data(address, false, false, false))?;
+        let key = name(rt, "native")?;
+        properties::save(rt, storage, key, Property::data(function, false, false, false))?;
         Ok(function)
     })
 }
 
-/// Builds the functions of `symbols` (name, signature, target) into a fresh symbols object
-/// and returns it with the functions, compiling their wrappers together. `library` names
-/// the library in Bun's failure message.
-///
-/// # Errors
-/// Allocation failures; a wrapper that does not compile.
-pub(super) fn build_symbols(
-    rt: &mut Rt,
-    symbols: &[(String, Signature, usize)],
-    style: Style<'_>,
-    library: Option<&str>,
-) -> PyResult<(Value, Vec<Value>)> {
-    let units: Vec<(&Signature, usize)> = symbols.iter().map(|(_, signature, target)| (signature, *target)).collect();
-    let wrappers = match compile_wrappers(&units, style.flavor()) {
-        Ok(wrappers) => wrappers,
-        Err(error) => {
-            let first = symbols.first().map_or("", |(symbol, _, _)| symbol.as_str());
-            let message = match library {
-                Some(library) => format!("Failed to create FFI function for symbol \"{first}\" in \"{library}\": {error}"),
-                None => format!("Failed to create FFI function for symbol \"{first}\": {error}"),
-            };
-            return Err(invalid_arguments(rt, &message));
-        }
-    };
+/// Builds a library's symbol object and the functions invalidated when it closes.
+fn build_symbols(rt: &mut Rt, symbols: Vec<Resolved>) -> PyResult<(Value, Vec<Value>)> {
+    let bindings = bind(symbols).map_err(|error| invalid_arguments(rt, &format!("Failed to create FFI entry stubs: {error}")))?;
     let object = dict::new(rt)?;
-    abi::rooted(rt, 1, |rt, roots| {
+    abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, object);
         let storage = Gc::<Dict>::exact(object).expect("fresh dict");
-        let mut functions = Vec::with_capacity(symbols.len());
-        for ((symbol, signature, target), wrapper) in symbols.iter().zip(&wrappers) {
-            let function = make_function(rt, symbol, signature, *target, wrapper, style)?;
-            let key = new_str(rt, symbol)?;
+        let mut functions = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let key = new_str(rt, binding.0.name)?;
+            roots.set(1, key);
+            let function = make_function(rt, binding)?;
             dict::setitem(rt, storage, key, function)?;
             functions.push(function);
         }
@@ -481,7 +274,7 @@ pub(super) fn build_symbols(
 ///
 /// # Errors
 /// Allocation failures.
-pub(super) fn new_library(rt: &mut Rt, dylib: *mut c_void, functions: Vec<Value>) -> PyResult<Value> {
+fn new_library(rt: &mut Rt, dylib: *mut c_void, functions: Vec<Value>) -> PyResult<Value> {
     let ty = native_type(rt, &JS_FFI_LIBRARY_TYPE, "FFI", "A bun:ffi library: its symbol functions and loaded library.")?;
     native::alloc(
         rt,
@@ -512,8 +305,8 @@ fn native_type(rt: &mut Rt, key: &'static TypeKey, type_name: &'static str, doc:
     Ok(ty)
 }
 
-/// `[handle, symbols]`, what `dlopen`, `linkSymbols` and `cc` return to `ffi.ts`.
-pub(super) fn pair(rt: &mut Rt, handle: Value, symbols: Value) -> PyResult<Value> {
+/// `[handle, symbols]`, what `dlopen` and `linkSymbols` return to `ffi.ts`.
+fn pair(rt: &mut Rt, handle: Value, symbols: Value) -> PyResult<Value> {
     list::from_slice(rt, &[handle, symbols])
 }
 
@@ -635,7 +428,7 @@ pub(super) fn dlopen(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         resolved.push((symbol.name, signature, target));
     }
-    let (object, functions) = match build_symbols(rt, &resolved, Style::Engine, Some(&path)) {
+    let (object, functions) = match build_symbols(rt, resolved) {
         Ok(built) => built,
         Err(raised) => {
             dl_close(handle);
@@ -679,7 +472,7 @@ pub(super) fn link_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
         return Err(invalid_arguments(rt, "Expected at least one symbol"));
     }
     let resolved = linked(rt, symbols)?;
-    let (object, functions) = build_symbols(rt, &resolved, Style::Engine, None)?;
+    let (object, functions) = build_symbols(rt, resolved)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, object);
         let library = new_library(rt, core::ptr::null_mut(), functions)?;
@@ -695,11 +488,11 @@ pub(super) fn cfunction(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     }
     let declaration = signature::declaration(rt, options)?;
     let function_name = Gc::<Str>::exact(function_name).map_or_else(|| "CFunction".to_owned(), rust_text);
-    let resolved = linked(rt, vec![signature::Symbol { name: "CFunction".to_owned(), declaration }])?;
-    let (_, signature, target) = resolved.into_iter().next().expect("one declaration");
-    let wrappers = compile_wrappers(&[(&signature, target)], Flavor::Engine)
+    let mut resolved = linked(rt, vec![signature::Symbol { name: "CFunction".to_owned(), declaration }])?;
+    resolved[0].0 = function_name;
+    let mut bindings = bind(resolved)
         .map_err(|error| invalid_arguments(rt, &format!("Failed to create FFI function: {error}")))?;
-    make_function(rt, &function_name, &signature, target, &wrappers[0], Style::Engine)
+    make_function(rt, bindings.pop().expect("one declaration"))
 }
 
 /// `close(handle)`: unloads the library; its functions throw from now on.
@@ -756,18 +549,15 @@ pub(super) fn reject_buffer_length(rt: &mut Rt, signature: &Signature) -> PyResu
     Ok(())
 }
 
-/// `viewSource(symbols, isCallback)`: the C x2 compiles for each symbol (an array of
-/// strings), or for a callback of the declared signature (a string).
+/// `viewSource(symbols, isCallback)`: declarations for symbols, or a callback note.
 pub(super) fn view_source(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (object, is_callback) = (argument(args, 0), argument(args, 1));
     if super::super::ops_helpers::js_truthy(is_callback) {
         if !is_js_object(object) {
             return Err(invalid_arguments(rt, "Expected an object"));
         }
-        // Bun answers with this text (its callbacks are JIT code, not C); x2 keeps Bun's
-        // answer so programs and tests that read it see the same string.
         signature::declaration(rt, object)?;
-        return new_str(rt, "// bun:ffi callbacks are compiled by JavaScriptCore (no C source is generated)\n");
+        return new_str(rt, "// x2 uses a machine-code callback trampoline; no C source is generated\n");
     }
     if !is_js_object(object) {
         return Err(invalid_arguments(rt, "Expected an options object with symbol names"));
@@ -780,8 +570,10 @@ pub(super) fn view_source(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
         for symbol in &symbols {
-            let mut source = codegen::header();
-            codegen::function_wrapper(&mut source, 0, &symbol.declaration.signature, Target::Named(&symbol.name), Flavor::Engine);
+            let signature = &symbol.declaration.signature;
+            let params = signature.args.iter().map(|ty| ty.c_type()).collect::<Vec<_>>();
+            let params = if params.is_empty() { "void".to_owned() } else { params.join(", ") };
+            let source = format!("// x2 uses a native call trampoline\n{} {}({params});\n", signature.returns.c_type(), symbol.name);
             let text = new_str(rt, &source)?;
             list::append(rt, out, text)?;
         }

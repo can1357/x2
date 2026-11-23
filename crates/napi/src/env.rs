@@ -504,7 +504,6 @@ pub struct NapiThread {
     pub(crate) handles: Handles,
     /// Every env of the thread, in creation order (freed at teardown).
     pub(crate) envs: Vec<*mut Env>,
-    ffi_env: napi_env,
     roots: Box<[Value; ROOTS]>,
     root_range: RootRange,
     /// Cleanup hooks and env teardowns, run in reverse order at exit (`lifetime`).
@@ -548,14 +547,6 @@ impl NapiThread {
         self.cleanup.push(crate::lifetime::Cleanup::Teardown(env));
         env
     }
-
-    /// The env of `bun:ffi` calls on this thread.
-    pub(crate) fn ffi_env(&mut self) -> napi_env {
-        if self.ffi_env.is_null() {
-            self.ffi_env = self.new_env(crate::NAPI_VERSION as i32, CString::default());
-        }
-        self.ffi_env
-    }
 }
 
 /// This thread's Node-API state, made on first use (with the exit-time teardown and the loop
@@ -570,7 +561,6 @@ pub fn thread_state(vm: &mut VmThread) -> &'static mut NapiThread {
         vm: ptr::from_mut(vm),
         handles: Handles::new(),
         envs: Vec::new(),
-        ffi_env: null_mut(),
         roots: Box::new([Value::UNDEFINED; ROOTS]),
         root_range: RootRange::new(ptr::null(), 0),
         cleanup: Vec::new(),
@@ -694,36 +684,6 @@ pub(crate) fn call_into_module(env: &mut Env, f: impl FnOnce(&mut Env)) -> PyRes
         return napi_api::report_uncaught(env.vm(), exception);
     }
     Ok(())
-}
-
-/// [`vm::js_runtime::NapiHooks::open_scope`].
-pub(crate) fn open_scope_raw(env: napi_env) -> *mut c_void {
-    // SAFETY: an env of this thread.
-    let env = unsafe { &mut *env };
-    env.thread().handles.open(env.rt(), false) as *mut c_void
-}
-
-/// [`vm::js_runtime::NapiHooks::close_scope`].
-pub(crate) fn close_scope_raw(env: napi_env, scope: *mut c_void) {
-    // SAFETY: an env of this thread.
-    let handles = unsafe { &mut (*env).thread().handles };
-    while handles.depth() >= scope as usize && handles.depth() > 0 {
-        handles.close();
-    }
-}
-
-/// [`vm::js_runtime::NapiHooks::throw_pending`].
-pub(crate) fn throw_pending(vm: &mut VmThread, env: napi_env) -> bool {
-    // SAFETY: an env of this thread.
-    let env = unsafe { &mut *env };
-    match env.take_pending() {
-        Some(exception) => {
-            // Left pending on purpose: `true` tells the caller to raise it.
-            let _ = napi_api::throw(&mut vm.rt, exception);
-            true
-        }
-        None => false,
-    }
 }
 
 // ---------------------------------------------------------------------------------------

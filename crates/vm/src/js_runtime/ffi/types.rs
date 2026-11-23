@@ -62,19 +62,6 @@ impl FfiType {
         })
     }
 
-    /// The type of any code, `buffer` and `buffer_length` included (codes the runtime itself
-    /// wrote into generated code).
-    pub(super) const fn from_tag(tag: u8) -> Self {
-        match tag {
-            20 => Self::Buffer,
-            21 => Self::BufferLength,
-            _ => match Self::from_code(tag as i32) {
-                Some(ty) => ty,
-                None => Self::Void,
-            },
-        }
-    }
-
     /// The type a name in `args`/`returns` names.
     pub(super) fn from_label(label: &str) -> Option<Self> {
         Some(match label {
@@ -153,16 +140,6 @@ impl FfiType {
             Self::NapiValue => "napi_value",
         }
     }
-
-    /// Whether the argument is converted as a pointer (Bun's `writePointerSlot`).
-    pub(super) const fn is_pointer(self) -> bool {
-        matches!(self, Self::Ptr | Self::CString | Self::Function | Self::Buffer)
-    }
-
-    /// The `FFIType` code.
-    pub(super) const fn code(self) -> u8 {
-        self as u8
-    }
 }
 
 /// A parsed `{ args, returns }` declaration.
@@ -177,21 +154,10 @@ impl Signature {
     /// Bun's engine limit on declared arguments (`FFI::Signature::maxArguments`).
     pub(super) const MAX_ARGUMENTS: usize = 32;
 
-    /// Whether it declares a `napi_env` or `napi_value` argument (Bun's `needsNapiEnv`).
-    pub(super) fn needs_napi_env(&self) -> bool {
-        self.args.iter().any(|&arg| matches!(arg, FfiType::NapiEnv | FfiType::NapiValue))
-    }
-
-    /// Whether a call runs inside a Node-API handle scope (Bun's `needsHandleScope`): it
-    /// takes or returns Node-API values.
-    pub(super) fn needs_handle_scope(&self) -> bool {
-        self.needs_napi_env() || self.returns == FfiType::NapiValue
-    }
-
-    /// Whether `dlopen`/`linkSymbols`/`CFunction`/`JSCallback` must refuse it for its N-API
-    /// types (Bun's `rejectNapiTypes`).
+    /// Whether it uses a Node-API type, which native symbol bindings reject.
     pub(super) fn uses_napi(&self) -> bool {
-        self.needs_napi_env() || self.returns == FfiType::NapiValue
+        self.args.iter().any(|arg| matches!(arg, FfiType::NapiEnv | FfiType::NapiValue))
+            || self.returns == FfiType::NapiValue
     }
 
     /// Whether it uses `buffer_length`, which `cc`, `viewSource` and `JSCallback` refuse.

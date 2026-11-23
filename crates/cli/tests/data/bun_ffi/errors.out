@@ -49,17 +49,17 @@ viewSource cb num !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an object"   tru
 viewSource bl !! TypeError "ERR_INVALID_ARG_TYPE" "buffer_length is only supported for bun:ffi dlopen/linkSymbols/CFunction arguments (the engine reads the view's byteLength at call time), not in cc(), viewSource, or JSCallback"   true
 cc undefined !! Error undefined "Expected options to be an object"   false
 cc no source !! Error undefined "Expected source to be a string to a file path"   false
-cc no symbols !! TypeError "ERR_INVALID_ARG_TYPE" "The \"symbols\" argument must be of type object. Received undefined"   true
-cc symbols num !! TypeError "ERR_INVALID_ARG_TYPE" "The \"symbols\" argument must be of type object. Received type number (5)"   true
-cc empty symbols !! Error undefined "Expected at least one exported symbol"   false
-cc bad library !! TypeError "ERR_INVALID_ARG_TYPE" "The \"library\" argument must be of type array of strings. Received type number (5)"   true
-cc bad library item !! TypeError "ERR_INVALID_ARG_TYPE" "The \"library\" argument must be of type array of strings. Received type number (5)"   true
-cc bad flags !! TypeError "ERR_INVALID_ARG_TYPE" "The \"flags\" argument must be of type string. Received type number (5)"   true
-cc bad flags item !! TypeError "ERR_INVALID_ARG_TYPE" "The \"flags\" argument must be of type array of strings. Received null"   true
-cc bad include !! TypeError "ERR_INVALID_ARG_TYPE" "The \"include\" argument must be of type array of strings. Received an instance of Object"   true
-cc empty source list !! TypeError "ERR_INVALID_ARG_VALUE" "The \"source\" argument must have at least one file. Received an instance of Array"   true
-cc bad source !! TypeError "ERR_INVALID_ARG_TYPE" "The \"source\" argument must be of type string. Received type number (5)"   true
-cc bl !! TypeError "ERR_INVALID_ARG_TYPE" "buffer_length is only supported for bun:ffi dlopen/linkSymbols/CFunction arguments (the engine reads the view's byteLength at call time), not in cc(), viewSource, or JSCallback"   true
+cc no symbols !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc symbols num !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc empty symbols !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc bad library !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc bad library item !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc bad flags !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc bad flags item !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc bad include !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc empty source list !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc bad source !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
+cc bl !! Error "ERR_FFI_CC_DISABLED" "Cannot compile C code because the bun:ffi C compiler is disabled."   false
 ptr() -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(0)
 ptr(5) -> returned TypeError ERR_INVALID_ARG_TYPE Expected ArrayBufferView but received JSType(0)
 ptr(ab0) -> returned TypeError ERR_INVALID_ARG_TYPE ArrayBufferView must have a length > 0. A pointer to empty memory doesn't work

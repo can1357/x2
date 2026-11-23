@@ -518,14 +518,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tcc"
-version = "0.1.0"
-dependencies = [
- "cc",
- "libc",
-]
-
-[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -580,7 +572,6 @@ dependencies = [
  "objects",
  "pal",
  "regex 0.1.0",
- "tcc",
  "ts",
  "unicode",
  "xutf",

@@ -3,7 +3,8 @@
 //! must print exactly the `.out` recorded from `bun` (`close.out`, where Bun crashes, is
 //! x2's). The scripts cover argument and result conversions of every type, the errors,
 //! the shapes of the exported objects, `JSCallback` (threadsafe included), raw memory,
-//! `cc()`, hot loops that compiled code runs through the typed entries, and `close()`.
+//! `cc()` (which throws, x2 compiling no C), hot loops that compiled code runs through the
+//! typed entries, and `close()`.
 #![cfg(unix)]
 
 mod support;
@@ -11,7 +12,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SCRIPTS: [&str; 9] = ["convert", "errors", "shapes", "callbacks", "memory", "cc", "hot", "close", "abi"];
+const SCRIPTS: [&str; 8] = ["convert", "errors", "shapes", "callbacks", "memory", "hot", "close", "abi"];
 
 /// The tiers every script runs in.
 const TIERS: [&[&str]; 3] = [

@@ -2,7 +2,7 @@
 resolver = "3"
 # Crates join the workspace when they are first integrated; directories under `crates/`
 # that are still being written are left out so the rest keeps building.
-members = ["crates/abi", "crates/browser", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/icu", "crates/isa", "crates/jit", "crates/napi", "crates/objects", "crates/pal", "crates/regex", "crates/tcc", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
+members = ["crates/abi", "crates/browser", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/icu", "crates/isa", "crates/jit", "crates/napi", "crates/objects", "crates/pal", "crates/regex", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into
 # the lint policy below with `[lints] workspace = true`.
@@ -28,7 +28,6 @@ jit = { path = "crates/jit" }
 capi = { path = "crates/capi" }
 napi = { path = "crates/napi" }
 ts = { path = "crates/ts" }
-tcc = { path = "crates/tcc" }
 wasm = { path = "crates/wasm" }
 
 # Pre-approved external crates (PLAN.md §2.1). Anything else needs an ADR.
@@ -43,7 +42,7 @@ num-integer = "0.1"
 xutf = "2.3"
 # Approved by ADR 0168: shortest float repr (replaces ryu).
 zmij = "1.0"
-# Approved by ADR 0184: builds the vendored TinyCC (`crates/tcc/build.rs`).
+# Approved by ADR 0186: builds ICU from source off macOS (`crates/icu/build.rs`).
 cc = "1.11"
 
 # ADR 0182: machine instruction tables, built on every host without heap-backed codecs.

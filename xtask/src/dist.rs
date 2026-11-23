@@ -13,9 +13,7 @@
 //! lib/x2/lib-dynload/         x2's C standard-library modules (ADR 0082)
 //! lib/x2/bootstrap-digest     the landmark: the copy's importlib bootstrap digest
 //! include/python3.15/              `capi/include`
-//! LICENSE.txt                      x2's licence, what the PSF licence covers and the TinyCC
-//!                                  commit linked into the binary
-//! LICENSE-TinyCC.txt               TinyCC's licence (LGPL-2.1), `crates/tcc/tinycc/COPYING`
+//! LICENSE.txt                      x2's licence and what the PSF licence covers
 //! pip.conf                         with --wheel-index: pip's site configuration naming x2's
 //!                                  wheel index (ADR 0177)
 //! ```
@@ -95,10 +93,6 @@ pub fn run_command(args: &[String]) -> Result<(), Failure> {
     let digest = bootstrap_digest(&library).map_err(|err| io_failure("hash", &library, &err))?;
     write(&own.join("bootstrap-digest"), &format!("{digest}\n"))?;
     write(&prefix.join("LICENSE.txt"), &licence()?)?;
-    copy_file(
-        &root().join("crates/tcc/tinycc/COPYING"),
-        &prefix.join("LICENSE-TinyCC.txt"),
-    )?;
     if let Some(url) = wheel_index {
         write(&prefix.join("pip.conf"), &pip_configuration(url))?;
     }
@@ -194,9 +188,6 @@ fn pip_configuration(url: &str) -> String {
 fn licence() -> Result<String, Failure> {
     let pin_file = root().join("corpus/ORACLE");
     let pin = fs::read_to_string(&pin_file).map_err(|err| io_failure("read", &pin_file, &err))?;
-    let tinycc_file = root().join("crates/tcc/TINYCC_COMMIT");
-    let tinycc =
-        fs::read_to_string(&tinycc_file).map_err(|err| io_failure("read", &tinycc_file, &err))?;
     Ok(format!(
         "x2 {version} is licensed under {licence} (SPDX expression).\n\
          \n\
@@ -205,15 +196,10 @@ fn licence() -> Result<String, Failure> {
          \n\
          - lib/python3.15: CPython's standard library;\n\
          - include/python3.15: CPython's C API headers, as patched for x2;\n\
-         - lib/x2/lib-dynload: CPython's C standard-library modules, built for x2.\n\
-         \n\
-         bin/x2 links TinyCC, oven-sh/tinycc at commit {tinycc}, unmodified, under the\n\
-         GNU Lesser General Public License version 2.1 or later, whose text is\n\
-         LICENSE-TinyCC.txt. Its source is https://github.com/oven-sh/tinycc/tree/{tinycc}.\n",
+         - lib/x2/lib-dynload: CPython's C standard-library modules, built for x2.\n",
         version = env!("CARGO_PKG_VERSION"),
         licence = env!("CARGO_PKG_LICENSE"),
         pin = pin.trim(),
-        tinycc = tinycc.trim(),
     ))
 }
 

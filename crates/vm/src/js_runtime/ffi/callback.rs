@@ -1,11 +1,8 @@
 //! `JSCallback`: C function pointers that call JavaScript.
 //!
-//! Each callback gets a TinyCC-compiled trampoline with its declared C signature
-//! (`codegen::callback_trampoline`). The trampoline stores its arguments in 64-bit slots and
-//! calls [`x2_ffi_callback_dispatch`], which converts them (`jsValueFromSlot`), calls the
-//! function with `this` undefined, and converts its result into the result slot
-//! (`writeSlotFromJSValue`, a `cstring` result copied into the callback's own buffer), as
-//! Bun's engine does:
+//! Each callback gets a machine-code entry stub. The shared trampoline saves its C
+//! arguments for dispatch, which converts them, calls JavaScript, and converts the result
+//! to a C slot. A returned `cstring` is copied into the callback's own buffer.
 //!
 //! - an exception the function throws stays pending, the C caller gets 0, and the exception
 //!   leaves the native call that led to the callback when it returns; while one is pending,
@@ -33,10 +30,10 @@ use objects::{Gc, PyResult, Rt, attrs, int};
 use super::super::properties::{self, Property};
 use super::super::remote::{self, Remote};
 use super::super::{call_this, is_callable, is_js_object, name, rust_text, type_error, vm_of};
-use super::codegen;
 use super::convert::{self, pointer_value};
 use super::library::{self, NAPI_REJECTED, reject_buffer_length};
 use super::signature;
+use super::trampoline::{self, Frame};
 use super::types::{FfiType, Signature};
 use super::{argument, invalid_arguments};
 use crate::VmThread;
@@ -77,39 +74,31 @@ unsafe impl Sync for CallbackRecord {}
 // SAFETY: as above.
 unsafe impl Send for CallbackRecord {}
 
-/// `x2_ffi_callback_dispatch`'s address, for generated code.
-pub(super) fn dispatch_address() -> *const c_void {
-    x2_ffi_callback_dispatch as *const c_void
-}
-
-/// Called by every trampoline: runs or queues the call; the result is in `slots[argc]`.
-unsafe extern "C" fn x2_ffi_callback_dispatch(record: *const c_void, slots: *mut u64) {
-    // SAFETY: trampolines pass their own record (alive for the process's life).
-    let record = unsafe { &*record.cast::<CallbackRecord>() };
-    let count = record.signature.args.len();
-    // SAFETY: the trampoline's slot array holds the arguments and the result slot.
-    let slots = unsafe { core::slice::from_raw_parts_mut(slots, count + 1) };
-    slots[count] = 0;
+/// Returns the result bits in both ABI return registers; the signature selects one.
+unsafe extern "C" fn dispatch(context: *const c_void, frame: *const Frame) -> u64 {
+    // SAFETY: the stub supplies the process-lifetime callback record and its own frame.
+    let (record, frame) = unsafe { (&*context.cast::<CallbackRecord>(), &*frame) };
     if record.closed.load(Ordering::Acquire) {
-        return;
+        return 0;
     }
+    let mut slots = [0; Signature::MAX_ARGUMENTS];
+    let slots = &mut slots[..record.signature.args.len()];
+    // SAFETY: C called this stub using the signature declared by its creator.
+    unsafe { frame.arguments(&record.signature.args, slots) };
     if record.threadsafe || gil::current_thread_state() as usize != record.owner {
-        queue(record, &slots[..count]);
-        return;
+        queue(record, slots);
+        return 0;
     }
     // SAFETY: the owner thread state is running; the native call that led here holds no
     // Rust borrow across the C call.
     let rt = unsafe { Rt::from_thread(record.th) };
     if rt.is_pending() {
-        return;
+        return 0;
     }
     DEPTH.set(DEPTH.get() + 1);
-    let outcome = invoke(rt, record, &slots[..count]);
+    let outcome = invoke(rt, record, slots);
     let depth = DEPTH.get() - 1;
     DEPTH.set(depth);
-    if let Ok(result) = outcome {
-        slots[count] = result;
-    }
     if depth == 0 && library::retiring() {
         // The C code below this callback returns before the host runs a task.
         record.remote.post(Box::new(|_: &mut VmThread| {
@@ -117,6 +106,7 @@ unsafe extern "C" fn x2_ffi_callback_dispatch(record: *const c_void, slots: *mut
             Ok(())
         }));
     }
+    outcome.unwrap_or(0)
 }
 
 /// Queues a call of `record` with `arguments` to its owner's host, with copies of the
@@ -227,13 +217,8 @@ pub(super) fn create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         closed: AtomicBool::new(false),
         returned: Mutex::new(CString::default()),
     }));
-    let mut source = codegen::header();
-    codegen::callback_trampoline(&mut source, &record.signature, core::ptr::from_ref(record) as usize);
-    let image = library::compile(&source)
-        .map_err(|error| type_error(rt, format_args!("Failed to create FFI callback: {error}")))?;
-    let entry = image.symbol("x2_ffi_callback").expect("generated trampoline") as usize;
-    // The trampoline's address escapes to C code for the rest of the process.
-    core::mem::forget(image);
+    let entry = trampoline::stubs(&[(dispatch, core::ptr::from_ref(record).cast())])
+        .map_err(|error| type_error(rt, format_args!("Failed to create FFI callback: {error}")))?[0];
     let targets = match Gc::<Dict>::exact(vm_of(rt).state(&TARGETS)) {
         Some(targets) => targets,
         None => {

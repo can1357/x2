@@ -19,8 +19,7 @@
 //!   host drives on each thread (`napi_get_uv_event_loop`, `uv_default_loop` on the main
 //!   thread).
 //!
-//! [`install`] registers the runtime hooks (`vm::js_runtime::NapiHooks`). The functions
-//! `bun:ffi` builds on are [`ffi_env`], [`to_napi`], [`from_napi`] and [`exported_symbols`].
+//! [`install`] registers the runtime hooks (`vm::js_runtime::NapiHooks`).
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
@@ -35,10 +34,6 @@ pub mod promise;
 pub mod value;
 pub mod work;
 
-use core::ffi::c_void;
-
-use abi::Value;
-use vm::VmThread;
 use vm::js_runtime::NapiHooks;
 
 pub use env::{Env, napi_env, napi_status, napi_value};
@@ -83,55 +78,10 @@ pub const NAPI_VERSION_EXPERIMENTAL: i32 = i32::MAX;
 static HOOKS: NapiHooks = NapiHooks {
     load_addon: module::load_addon,
     construct: object::construct_hook,
-    ffi_env: |vm| ffi_env(vm).cast(),
-    to_napi: |env, value| to_napi(env.cast(), value).cast(),
-    from_napi: |env, handle| from_napi(env.cast(), handle.cast()),
-    open_scope: |env| env::open_scope_raw(env.cast()),
-    close_scope: |env, scope| env::close_scope_raw(env.cast(), scope),
-    throw_pending: |vm, env| env::throw_pending(vm, env.cast()),
-    exported_symbols,
-    headers,
 };
 
 /// Registers Node-API with the JS runtime: `process.dlopen`, `require` of `.node` files,
-/// `new` on Node-API functions and the `bun:ffi` entry points. Call once at startup.
+/// and `new` on Node-API functions. Call once at startup.
 pub fn install() {
     vm::js_runtime::set_napi_hooks(&HOOKS);
-}
-
-/// The env `bun:ffi` code (`cc`, `napi_env` FFI arguments) uses for the calling JS realm:
-/// one per thread, with no module file name, reporting the newest Node-API version.
-pub fn ffi_env(vm: &mut VmThread) -> napi_env {
-    env::thread_state(vm).ffi_env()
-}
-
-/// A `napi_value` for `value` in `env`'s current handle scope.
-pub fn to_napi(env: napi_env, value: Value) -> napi_value {
-    // SAFETY: `env` came from `ffi_env` or an addon's env on this thread.
-    unsafe { (*env).push(value) }
-}
-
-/// The x2 value behind `handle` (`undefined` for null).
-pub fn from_napi(_env: napi_env, handle: napi_value) -> Value {
-    if handle.is_null() {
-        return Value::UNDEFINED;
-    }
-    // SAFETY: a non-null `napi_value` is a live handle slot of this thread.
-    unsafe { *handle }
-}
-
-/// Every exported Node-API and libuv function by name, for TinyCC's `add_symbol` (code `cc`
-/// compiles resolves `napi_*` and `uv_*` from here).
-pub fn exported_symbols() -> &'static [(&'static str, *const c_void)] {
-    &exports::SYMBOLS.0
-}
-
-/// The Node-API headers by file name, for `cc`'s staged `node/` include directory.
-pub fn headers() -> &'static [(&'static str, &'static [u8])] {
-    &[
-        ("node_api.h", include_bytes!("../include/node_api.h")),
-        ("node_api_types.h", include_bytes!("../include/node_api_types.h")),
-        ("js_native_api.h", include_bytes!("../include/js_native_api.h")),
-        ("js_native_api_types.h", include_bytes!("../include/js_native_api_types.h")),
-    ]
 }

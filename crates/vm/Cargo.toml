@@ -20,9 +20,6 @@ ts.workspace = true
 unicode.workspace = true
 xutf.workspace = true
 
-[target.'cfg(all(unix, not(target_os = "emscripten")))'.dependencies]
-tcc.workspace = true
-
 [target.'cfg(target_os = "linux")'.dependencies]
 libuv-sys2 = { version = "1.53.1", features = ["skip-pkg-config"] }
 

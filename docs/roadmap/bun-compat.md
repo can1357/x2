@@ -72,7 +72,7 @@ native call from a trace pays the full `CALLG` switch.
   arguments and more effect kinds, and first used it for `bun:ffi`'s `ptr()` and
   `TextEncoder.encodeInto` ([Bun v0.1.9](https://bun.com/blog/release-notes/bun-v0.1.9)).
 - **Builtins written in JS:** inlined like user code.
-- **`bun:ffi`:** generates and compiles, with embedded TinyCC, one C binding per symbol that
+- **`bun:ffi`:** generates C and compiles it at run time into one binding per symbol that
   converts between JS and C values ([bun:ffi](https://bun.com/reference/bun/ffi)).
 
 **x2's contract: one declarative native signature.** Built in P1 and used by every phase
@@ -183,26 +183,24 @@ into existence on a small namespace with an exact oracle: the C function's resul
    - The baseline tier's direct-call path.
    - An ADR and a contract section in `docs/contracts/jit.md`.
 2. **`dlopen`/`CFunction`/`linkSymbols`.**
-   - Each symbol becomes a native whose `NativeSig` is the declared FFI signature. Its typed
-     entry is the C symbol itself when every argument and result kind is ABI-direct (integers,
-     floats, pointers, bool), so a trace calls the library function with no wrapper.
-   - Other kinds (`cstring`, `buffer`, `function`, `napi_env`/`napi_value`, `i64_fast`/`u64_fast`)
-     get a conversion stub.
-   - Interpreter and generic calls go through the same per-symbol C wrappers over boxed
-     values, compiled with the embedded TinyCC (ADR 0184,
-     `crates/vm/src/js_runtime/ffi/codegen.rs`).
+   - Compiled code calls C symbols directly when both the declared signature and guarded
+     values permit it. Otherwise, a boxed typed entry marshals the values when they fit in
+     registers; larger signatures take the generic call path. Node-API types are rejected.
+   - Interpreter and generic calls go through one hand-written call trampoline: Rust converts
+     the boxed arguments and the asm routine `x2_ffi_call` places them per the platform C
+     calling convention. No C is compiled at run time (ADR 0198).
 3. **Pointers and memory.**
    - `ptr`, `read.*` (`u8` … `f64`, `ptr`, `intptr`), `toArrayBuffer`, `toBuffer` and `CString`
      are natives with signatures. In traces, `read.*` becomes an IR load and `ptr` a field read
      of the typed array's data pointer (Bun's DOMJIT case).
 4. **`JSCallback`.**
-   - C-to-JS entry trampolines per signature, `threadsafe` callbacks through the JS host,
-     `close()`.
+   - Each callback gets a small machine-code entry stub that jumps into a shared asm
+     trampoline, which hands the registers to Rust (ADR 0198); `threadsafe` callbacks go
+     through the JS host; `close()`.
    - Callback functions can't take fast calls, because they run JS.
-5. **`cc`, `viewSource`, `FFIType`, `suffix`.** `cc` compiles C at runtime with the embedded
-   TinyCC (`crates/tcc`, ADR 0184), as Bun does; its `napi_env`/`napi_value` arguments go
-   through Node-API's hooks (`js_runtime::napi_hooks`). `viewSource` shows x2's generated
-   wrappers.
+5. **`cc`, `viewSource`, `FFIType`, `suffix`.** x2 compiles no C: after Bun's option
+   checks `cc` always throws `ERR_FFI_CC_DISABLED`, as `bun --no-ffi-cc` does (ADR 0198).
+   `viewSource` shows symbol declarations or notes that callbacks have no C source.
 
 **Gate.** `test/js/bun/ffi` passes on all three tiers. A loop calling a `dlopen`ed `add(i32, i32)`
 shows the typed call in the trace listing, with nothing written back. On `cargo x micro`, FFI

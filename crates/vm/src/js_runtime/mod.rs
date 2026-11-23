@@ -131,8 +131,6 @@ pub use control::{
 pub use protos::{
     ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type,
 };
-#[cfg(all(unix, not(target_os = "emscripten")))]
-pub use ffi::{ffi_cc_disabled, set_ffi_cc_disabled};
 
 use crate::function::{Function, FunctionField};
 use crate::registry::{StateKey, TypeKey};

@@ -35,9 +35,7 @@ typed arrays and used it for `bun:ffi`'s `ptr()` and `TextEncoder.encodeInto`.
    than calls.
 5. `bun:ffi` is the first user: each `dlopen`ed symbol is a leaked `MethodDef` whose sig is the
    declared FFI signature. When every argument and the result are ABI-direct, the entry is the
-   C symbol itself; otherwise it is a conversion stub. Per-symbol wrappers for the generic
-   path are generated as C and compiled in process by an embedded TinyCC, as Bun does, so
-   `viewSource` and `cc` behave like Bun's.
+   C symbol itself. Otherwise it uses the boxed entry (see [ADR 0198](0198-ffi-trampolines-without-tinycc.md)).
 6. Every new native ships with a sig or a stated reason it cannot have one (it runs JS
    callbacks it does not own or inspects frames). Existing JS natives are retrofitted in order
    of use.
@@ -47,9 +45,3 @@ typed arrays and used it for `bun:ffi`'s `ptr()` and `TextEncoder.encodeInto`.
 - Native calls from traces cost a guarded C call instead of a write-back and interpreter step.
 - A wrong effect declaration is a miscompile; every sig is tested by running the boxed body
   and the typed entry on the same arguments in every tier.
-- TinyCC (LGPL-2.1) is linked into `x2`; its sources are vendored unmodified apart from
-  the fork Bun pins, and the license notice ships with the binary. The `tcc` crate
-  (`crates/tcc`) vendors oven-sh/tinycc at the commit Bun 1.4.4 pins (recorded in
-  `crates/tcc/TINYCC_COMMIT`) and builds it with the `cc` crate, approved here as a build
-  dependency. `cargo x dist` installs TinyCC's `COPYING` as `LICENSE-TinyCC.txt` beside
-  `LICENSE.txt`, which names the vendored commit and where its source is.

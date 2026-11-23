@@ -201,10 +201,7 @@ pub struct Invocation {
     /// `-X tracemalloc[=N]`, `PYTHONTRACEMALLOC=N`: frames `_tracemalloc.start` keeps; 0
     /// does not trace.
     pub tracemalloc: u32,
-    /// Bun's `--no-ffi-cc`: `bun:ffi`'s `cc` refuses to compile.
-    pub no_ffi_cc: bool,
-    /// Bun's `--no-addons`: `process.dlopen` and `require` of `.node` addons are refused (and
-    /// `cc`, as Bun does).
+    /// Bun's `--no-addons`: `process.dlopen` and `require` of `.node` addons are refused.
     pub no_addons: bool,
 }
 
@@ -443,8 +440,8 @@ const BUN_TEST_SOURCE: &str =
 ///
 /// `BUN_OPTIONS` (split as a shell would) goes before the arguments, as in Bun. Bun's runtime
 /// flags `--no-ffi-cc` and `--no-addons` may stand before the command, between `run` and its
-/// file, or among `test`'s arguments; they set [`Invocation::no_ffi_cc`] and
-/// [`Invocation::no_addons`]. `process.argv` is `[execPath, ...args]` for `-e`, `-p` and
+/// file, or among `test`'s arguments; `--no-addons` sets [`Invocation::no_addons`] and
+/// `--no-ffi-cc` is accepted and ignored (`bun:ffi`'s `cc` never compiles). `process.argv` is `[execPath, ...args]` for `-e`, `-p` and
 /// `test`. `None` for every other command line, which is CPython's.
 fn parse_bun_command_line(
     args: &[String],
@@ -518,7 +515,6 @@ fn parse_bun_command_line(
 /// Bun's runtime flags that x2's front end takes.
 #[derive(Clone, Copy, Default)]
 struct BunFlags {
-    no_ffi_cc: bool,
     no_addons: bool,
 }
 
@@ -526,7 +522,7 @@ impl BunFlags {
     /// Records `arg` when it is one of the flags; whether it was.
     fn take(&mut self, arg: &str) -> bool {
         match arg {
-            "--no-ffi-cc" => self.no_ffi_cc = true,
+            "--no-ffi-cc" => {}
             "--no-addons" => self.no_addons = true,
             _ => return false,
         }
@@ -534,7 +530,6 @@ impl BunFlags {
     }
 
     fn apply(self, invocation: &mut Invocation) {
-        invocation.no_ffi_cc = self.no_ffi_cc;
         invocation.no_addons = self.no_addons;
     }
 }
@@ -956,7 +951,6 @@ fn parse_python_command_line(
         cpu_count,
         record_file,
         tracemalloc,
-        no_ffi_cc: false,
         no_addons: false,
     })))
 }
@@ -1642,11 +1636,6 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
     vm.rt.shared_mut().cpu_count = invocation.cpu_count;
     if invocation.no_addons {
         crate::js_runtime::set_addons_disabled(vm);
-    }
-    // Bun's `--no-addons` disables `cc` too.
-    #[cfg(all(unix, not(target_os = "emscripten")))]
-    if invocation.no_ffi_cc || invocation.no_addons {
-        crate::js_runtime::set_ffi_cc_disabled(vm);
     }
     crate::interpreters::record_startup(vm, invocation);
     Ok(())

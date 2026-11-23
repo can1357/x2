@@ -1,12 +1,13 @@
 // bun:ffi — Bun's foreign function interface, ported from Bun 1.4.4 (src/js/bun/ffi.ts) over
 // the `internal:ffi` natives (crates/vm/src/js_runtime/ffi): `dlopen`, `linkSymbols`,
-// `CFunction` and `cc` bind C functions as native functions that compiled code calls
-// directly; `JSCallback` makes C function pointers that call JavaScript; `ptr`, `read`,
-// `toArrayBuffer`, `toBuffer` and `CString` work on raw memory.
+// `CFunction` bind C functions as native functions that compiled code calls directly;
+// `JSCallback` makes C function pointers that call JavaScript; `ptr`, `read`,
+// `toArrayBuffer`, `toBuffer` and `CString` work on raw memory. x2 compiles no C: `cc`
+// always throws `ERR_FFI_CC_DISABLED`, as `bun --no-ffi-cc` does.
 //
 // Library objects are instances of the unexported class `FFI` (a prototype with only
-// `close()`, the `symbols` getter and the `[object FFI]` tag); `dlopen` and `cc` bind
-// `close` onto the instance, as Bun does.
+// `close()`, the `symbols` getter and the `[object FFI]` tag); `dlopen` binds `close`
+// onto the instance, as Bun does.
 
 import * as natives from "internal:ffi";
 import { NodeError, NodeRangeError, NodeTypeError } from "internal:errors";
@@ -219,90 +220,12 @@ export function CFunction(options: Dynamic): Dynamic {
 	return fn;
 }
 
-/** The C x2 generates for the declared symbols (or for a callback of the signature). */
+/** Shows native symbol declarations, or notes that callbacks have no C source. */
 export function viewSource(symbols: Dynamic, isCallback?: Dynamic): Dynamic {
 	return natives.viewSource(symbols, isCallback);
 }
 
-function toCString(v: Dynamic): Dynamic {
-	return v ? new CString(v) : null;
-}
-
-/** A `cstring`-returning `cc()` function, wrapped to return a string (Bun's `FFIBuilder`). */
-function FFIBuilder(params: Dynamic[], functionToCall: Dynamic, name: string): Dynamic {
-	let wrap: Dynamic;
-	switch (params.length) {
-		case 0:
-			wrap = () => toCString(functionToCall());
-			break;
-		case 1:
-			wrap = (arg1: Dynamic) => toCString(functionToCall(arg1));
-			break;
-		case 2:
-			wrap = (arg1: Dynamic, arg2: Dynamic) => toCString(functionToCall(arg1, arg2));
-			break;
-		case 3:
-			wrap = (arg1: Dynamic, arg2: Dynamic, arg3: Dynamic) => toCString(functionToCall(arg1, arg2, arg3));
-			break;
-		case 4:
-			wrap = (arg1: Dynamic, arg2: Dynamic, arg3: Dynamic, arg4: Dynamic) =>
-				toCString(functionToCall(arg1, arg2, arg3, arg4));
-			break;
-		case 5:
-			wrap = (arg1: Dynamic, arg2: Dynamic, arg3: Dynamic, arg4: Dynamic, arg5: Dynamic) =>
-				toCString(functionToCall(arg1, arg2, arg3, arg4, arg5));
-			break;
-		case 6:
-			wrap = (arg1: Dynamic, arg2: Dynamic, arg3: Dynamic, arg4: Dynamic, arg5: Dynamic, arg6: Dynamic) =>
-				toCString(functionToCall(arg1, arg2, arg3, arg4, arg5, arg6));
-			break;
-		case 7:
-			wrap = (
-				arg1: Dynamic,
-				arg2: Dynamic,
-				arg3: Dynamic,
-				arg4: Dynamic,
-				arg5: Dynamic,
-				arg6: Dynamic,
-				arg7: Dynamic,
-			) => toCString(functionToCall(arg1, arg2, arg3, arg4, arg5, arg6, arg7));
-			break;
-		case 8:
-			wrap = (
-				arg1: Dynamic,
-				arg2: Dynamic,
-				arg3: Dynamic,
-				arg4: Dynamic,
-				arg5: Dynamic,
-				arg6: Dynamic,
-				arg7: Dynamic,
-				arg8: Dynamic,
-			) => toCString(functionToCall(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8));
-			break;
-		case 9:
-			wrap = (
-				arg1: Dynamic,
-				arg2: Dynamic,
-				arg3: Dynamic,
-				arg4: Dynamic,
-				arg5: Dynamic,
-				arg6: Dynamic,
-				arg7: Dynamic,
-				arg8: Dynamic,
-				arg9: Dynamic,
-			) => toCString(functionToCall(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9));
-			break;
-		default:
-			wrap = (...args: Dynamic[]) => toCString(functionToCall(...args));
-			break;
-	}
-	Object.defineProperty(wrap, "name", { value: name });
-	wrap.native = functionToCall;
-	wrap.ptr = functionToCall.ptr;
-	return wrap;
-}
-
-/** Compiles C sources with TinyCC and binds the declared symbols. */
+/** Bun's C compiler entry point; x2 compiles no C, so after Bun's option checks it always throws `ERR_FFI_CC_DISABLED`, as `bun --no-ffi-cc` does. */
 export function cc(options: Dynamic): Dynamic {
 	if (options === null || (typeof options !== "object" && typeof options !== "function")) {
 		throw new Error("Expected options to be an object");
@@ -320,23 +243,7 @@ export function cc(options: Dynamic): Dynamic {
 	}
 	options.source = path;
 
-	const result = new FFI(natives.cc(options)) as Dynamic;
-	for (const key in result.symbols) {
-		const symbol = result.symbols[key];
-		const desc = options.symbols?.[key];
-		if ((FFIType as Dynamic)[desc?.returns as string] === FFIType.cstring) {
-			result.symbols[key] = FFIBuilder(
-				desc.args ?? [],
-				symbol,
-				// In stack traces, "sqlite3_get_version() - sqlite3.so" reads better than the path.
-				path.includes("/") ? `${key} (${path.split("/").pop()})` : `${key} (${path})`,
-			);
-		} else {
-			result.symbols[key].native = result.symbols[key];
-		}
-	}
-	result.close = result.close.bind(result);
-	return result;
+	return natives.cc(options);
 }
 
 /** Bun's deprecated `native` namespace. */

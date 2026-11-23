@@ -21,7 +21,7 @@ use objects::{Gc, PyResult, Rt, int};
 
 use super::super::buffers::{self, array_buffer};
 use super::super::ops_helpers::{get_prop, js_to_int32, js_to_number, js_to_uint32, js_truthy};
-use super::super::{bigint, int_value, is_js_object, name, new_str, rust_text, symbols, type_error};
+use super::super::{bigint, int_value, name, new_str, rust_text, symbols, type_error};
 use super::types::FfiType;
 
 /// `2^53 − 1`, the largest integer every double represents exactly.
@@ -35,7 +35,7 @@ pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(super) struct Arena {
     strings: Vec<CString>,
     /// The caller's slot, the argument's type and its value (rooted by the caller).
-    spans: Vec<(*mut u64, FfiType, Value)>,
+    spans: Vec<(usize, FfiType, Value)>,
 }
 
 impl Arena {
@@ -49,18 +49,17 @@ impl Arena {
         address
     }
 
-    /// Records that `*slot` holds the [`span_slot`] of `value` as a `ty` argument.
-    pub(super) fn track(&mut self, slot: *mut u64, ty: FfiType, value: Value) {
+    /// Records that `slot` holds the [`span_slot`] of `value` as a `ty` argument.
+    pub(super) fn track(&mut self, slot: usize, ty: FfiType, value: Value) {
         self.spans.push((slot, ty, value));
     }
 
     /// Rewrites every tracked slot from its value's current span, once the last argument
     /// is converted.
-    pub(super) fn settle(&self) {
+    pub(super) fn settle(&self, slots: &mut [u64]) {
         for &(slot, ty, value) in &self.spans {
             if let Some(current) = span_slot(ty, value) {
-                // SAFETY: `track` received the caller's slot, live until its call returns.
-                unsafe { slot.write(current) };
+                slots[slot] = current;
             }
         }
     }
@@ -229,37 +228,8 @@ pub(super) fn write_slot(rt: &mut Rt, ty: FfiType, value: Value, arena: Option<&
     }
 }
 
-/// The slow conversion of a `cc()` wrapper ([`super::codegen::Flavor::Compiled`]), as
-/// Bun's `Bun__FFI__jsValueToSlotSlow` and the `FFI.h` helpers that call it do it.
-///
-/// # Errors
-/// The engine's `TypeError`s; a JavaScript string for a pointer.
-pub(super) fn write_compiled_slot(rt: &mut Rt, ty: FfiType, value: Value) -> PyResult<u64> {
-    if let Some((data, _)) = view(value) {
-        match ty {
-            FfiType::U64 | FfiType::U64Fast => {
-                let length = buffers::typed_array(&value).map_or_else(|| view(value).map_or(0, |(_, bytes)| bytes), |array| array.length());
-                return Ok(length as u64);
-            }
-            FfiType::Ptr | FfiType::CString | FfiType::Function | FfiType::Buffer => return Ok(data as u64),
-            _ => {}
-        }
-    }
-    let pointer = matches!(ty, FfiType::Ptr | FfiType::CString | FfiType::Function);
-    if pointer && is_js_object(value) && array_buffer(&value).is_none() {
-        let key = name(rt, "ptr")?;
-        let own = super::super::properties::reflect_own(rt, value, key)?.filter(|property| !property.accessor());
-        let inner = own.map_or(Value::UNDEFINED, |property| property.value());
-        if number(inner).is_none() && bigint::integer(inner).is_none() {
-            return Err(cannot_convert(rt, ty));
-        }
-        return write_slot(rt, ty, inner, None);
-    }
-    write_slot(rt, ty, value, None)
-}
-
 /// A converted 32-bit-or-narrower integer, sign- or zero-extended from its width.
-fn narrow(ty: FfiType, bits: u64) -> u64 {
+pub(super) fn narrow(ty: FfiType, bits: u64) -> u64 {
     match ty {
         FfiType::Char | FfiType::I8 => bits as i8 as i64 as u64,
         FfiType::U8 => u64::from(bits as u8),
