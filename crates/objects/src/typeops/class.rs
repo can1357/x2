@@ -558,7 +558,7 @@ fn init_subclass(rt: &mut Rt, ty: Gc<Type>, kwargs: &[Value], kwnames: Value) ->
 
 /// Most inline attribute slots a class gets (CPython's shared-keys limit).
 const MAX_INLINE_VALUES: usize = 30;
-/// JS classes reserve space for computed keys, which `__static_attributes__` cannot name.
+/// A JS class with no statically named fields reserves room for computed keys.
 const JS_DYNAMIC_INLINE_VALUES: usize = 16;
 /// The symbol pair positions in `Type` fit in one word.
 const MAX_JS_INLINE_VALUES: usize = u64::BITS as usize;
@@ -580,7 +580,9 @@ fn has_inline_values(rt: &Rt, ty: Gc<Type>) -> bool {
 /// attributes inline (objects-api §15.1): the number of distinct names in the
 /// `__static_attributes__` and the `__dataclass_fields__` keys of `ty` and its heap bases (or
 /// `DEFAULT_INLINE_VALUES` when there are none), at most `MAX_INLINE_VALUES` for Python.
-/// JS classes also reserve slots for computed keys, up to `MAX_JS_INLINE_VALUES`.
+/// JS classes with no statically named fields reserve extra slots for computed keys, up to
+/// `MAX_JS_INLINE_VALUES`. A class with named fields uses those slots first; additional keys
+/// materialise its dictionary when the slots are exhausted.
 ///
 /// Runs at the class's first allocation, not at its creation, so it sees what class
 /// decorators added: `@dataclass` generates the `__init__` that stores the fields, which no
@@ -621,8 +623,10 @@ pub fn decide_inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
     };
     let capacity = if ty.js_prototype.get().is_unbound() {
         count.min(MAX_INLINE_VALUES)
-    } else {
+    } else if names.is_empty() {
         (count + JS_DYNAMIC_INLINE_VALUES).min(MAX_JS_INLINE_VALUES)
+    } else {
+        count.min(MAX_JS_INLINE_VALUES)
     } as u16;
     ty.inline_capacity.set(capacity);
     capacity

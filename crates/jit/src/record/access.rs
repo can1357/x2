@@ -321,6 +321,8 @@ enum Load {
     Inline(u32),
     /// A class attribute of the receiver's type (no shadow check).
     Constant(Value),
+    /// The class attribute is unshadowed while the receiver still has inline storage.
+    UnshadowedInline(Value),
     /// A class attribute of the receiver's type behind the `NoDict` shadow check: the
     /// instance (with `capacity` inline values) has trailing field `field` (its `__dict__`)
     /// unbound.
@@ -470,7 +472,12 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
             if plan.index == NO_DICT_FIELD {
                 return Some(Load::Constant(plan.cached));
             }
-            // The `NoDict` shadow check: the instance's `__dict__` field is unbound.
+            // Inline storage cannot coexist with a materialised or replaced dict. The
+            // type-version guard also excludes a newly added inline key shadowing this name.
+            if Gc::<Instance>::downcast(object).is_some_and(|instance| instance.limit() != 0) {
+                return Some(Load::UnshadowedInline(plan.cached));
+            }
+            // The general `NoDict` shadow check reads the instance's `__dict__` field.
             let shadow = no_dict(rt, object, plan.index)?;
             Some(Load::Unshadowed {
                 value: plan.cached,
@@ -539,6 +546,14 @@ fn emit_load(
             let at = field_ref(rec, object, capacity, field)?;
             let observed = objects::instance::field(runtime(rec), receiver, field);
             bound_load(rec, at, Some(observed))
+        }
+        Load::UnshadowedInline(value) => {
+            let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+            let mask = k32(rec, LIMIT_MASK)?;
+            let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+            let zero = k32(rec, 0)?;
+            rec.guard(IrOp::NE, limit, zero)?;
+            rec.constant(value)
         }
         Load::Unshadowed {
             value,

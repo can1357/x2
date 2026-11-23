@@ -98,6 +98,66 @@ fn run_ok(flags: &[&str], script: &Path) -> (String, String) {
 }
 
 #[test]
+fn js_class_inline_overflow_preserves_keys_and_shadowing() {
+    let s = Scratch::new("js_class_inline_overflow");
+    let script = s.write(
+        "class_inline_overflow.js",
+        r#"
+const first = Symbol("first"), second = Symbol("second");
+class Box {
+    constructor() { this.x = 1; this.y = 2; }
+    method() { return 7; }
+}
+function read(o) { return o.method(); }
+const a = new Box(), b = new Box();
+let sum = 0;
+for (let i = 0; i < 100; i++) sum += read(a);
+a[first] = 3;
+a.extra = 4;
+a[second] = 5;
+a.x = 6;
+delete a.y;
+a.y = 8;
+a.method = function() { return 9; };
+console.log(sum, read(a), read(b), a.x, a[first], a[second]);
+console.log(JSON.stringify(Reflect.ownKeys(a).map(String)));
+delete a.method;
+console.log(read(a), JSON.stringify(Object.keys(a)));
+class Dynamic {}
+const d = new Dynamic();
+d[first] = 1;
+d.name = 2;
+d[second] = 3;
+delete d[first];
+d[first] = 4;
+console.log(d[first], d[second], JSON.stringify(Reflect.ownKeys(d).map(String)));
+class Inline { method() { return 11; } }
+const inline = new Inline();
+for (let i = 0; i < 100; i++) read(inline);
+inline.method = function() { return 12; };
+console.log(read(inline));
+delete inline.method;
+console.log(read(inline));
+"#,
+    );
+    let expected = "700 9 7 6 3 5\n\
+[\"x\",\"extra\",\"y\",\"method\",\"Symbol(first)\",\"Symbol(second)\"]\n\
+7 [\"x\",\"extra\",\"y\"]\n\
+4 3 [\"name\",\"Symbol(second)\",\"Symbol(first)\"]\n\
+12\n\
+11\n";
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=4"][..],
+        &["--jit=off", "--baseline=off", GC_WORKLOAD][..],
+    ] {
+        let (stdout, _) = run_ok(flags, &script);
+        assert_eq!(stdout, expected, "{flags:?}");
+    }
+}
+
+#[test]
 fn dquickts_language_fixtures() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/dquickts");
     for name in ["closure.js", "control.js", "operators.js", "type-grammar.ts"] {
