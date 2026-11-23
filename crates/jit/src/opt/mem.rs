@@ -32,10 +32,11 @@
 //!
 //! A load's value stays valid until an aliasing store or a call that may write it
 //! ([`Life`]): mutable memory dies at `CALLS` and `CALLG`; version fields (`type.version`,
-//! `dict.keys_version`, `dict.shape`, the function's fields) and `XLOAD_READONLY` memory die at the same
-//! calls, since helpers that store (a dict insertion, an attribute assignment) change versions
-//! without running Python; the immutable tuple fields and items, `rangeit.step` and a typed
-//! array's view fields (`jsta.*`, fixed once its base constructor ran) never die;
+//! `dict.keys_version`, `dict.shape`, the function's fields, a typed array's `jsta.flags`) and
+//! `XLOAD_READONLY` memory die at the same calls, since helpers that store (a dict insertion, an
+//! attribute assignment, `Object.setPrototypeOf` on a view) change them without running
+//! Python; the immutable tuple fields and items, `rangeit.step` and a typed array's other view
+//! fields (`jsta.*`, fixed once its base constructor ran) never die;
 //! the thread's fields die at every call and allocation (the trace publishes `th.pc`/`th.base`
 //! there); `th.poll`, `hdr.gc` and volatile `XLOAD`s are never forwarded. `CALLN`, `CALLL`,
 //! `CALLA` and allocations write no memory a trace can read.
@@ -254,12 +255,13 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::JsTaCell
             | Field::JsTaByteOffset
             | Field::JsTaLength
-            | Field::JsTaByteEnd
-            | Field::JsTaFlags => Life::Immutable,
+            | Field::JsTaByteEnd => Life::Immutable,
             // `str.hash` is cached lazily by hashing helpers: a load before caching sees -1;
             // `str.state` gains its interned bit when the str is interned (the width bits
-            // never change).
-            Field::TypeVersion
+            // never change). A typed array's flags gain `VIEW_PROTOTYPE` when
+            // `Object.setPrototypeOf` replaces its prototype.
+            Field::JsTaFlags
+            | Field::TypeVersion
             | Field::DictKeysVersion
             | Field::DictShape
             | Field::StrHash

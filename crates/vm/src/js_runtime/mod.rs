@@ -444,6 +444,11 @@ pub fn number_proto(vm: &VmThread) -> Value {
     vm.state(&JS_NUMBER_PROTO_KEY)
 }
 
+/// `Boolean.prototype` (`UNBOUND` before installation).
+pub fn boolean_proto(vm: &VmThread) -> Value {
+    vm.state(&globals::JS_BOOLEAN_PROTO_KEY)
+}
+
 /// `Function.prototype` (`UNBOUND` before installation).
 pub fn function_proto(vm: &VmThread) -> Value {
     vm.state(&JS_FUNCTION_PROTO_KEY)

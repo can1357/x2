@@ -583,6 +583,11 @@ struct InlineFrame {
     /// The function of a `map`/`filter` step: a `CONT_MAP`/`CONT_FILTER` frame called by the
     /// caller's `ITER_NEXT` (narrow: its X word at `ret_pc - 1`).
     iter_call: Option<IterCallKind>,
+    /// For an inlined generator body: resumed by JS `g.next()` (`vm::generator::resume_js_next`,
+    /// chosen by the callee: `Generator.prototype.next` of a JS generator), whose `YIELD` and
+    /// `RETURN` give `{ value, done }`, rather than by a stepping call
+    /// (`resume_from_call`) or another consumer.
+    js_next: bool,
 }
 
 impl InlineFrame {
@@ -1183,6 +1188,7 @@ impl Recorder {
                 context: false,
                 task: false,
                 iter_call,
+                js_next: false,
             });
             self.code = code;
             self.baseslot = base_slot;
@@ -1358,6 +1364,9 @@ impl Recorder {
                 context: false,
                 task: false,
                 iter_call: None,
+                // As the parent recorded it: a method call resumes a JS generator only
+                // through `g.next()` (a stepping call takes Python generators).
+                js_next: consumer.op == Op::CALL_METHOD && code.has_flags(CodeFlags::JS),
             });
             // The parent's exit raised the image top only to the extent at this body's
             // suspension: every slot from there up is dead and gets `None` (as
@@ -2036,6 +2045,10 @@ impl Recorder {
         if !code.has_flags(CodeFlags::OPTIMIZED) {
             return Err(Abort("generator without OPTIMIZED"));
         }
+        // The VM picks the resume protocol by the callee: a method call resumes a JS generator
+        // only through `Generator.prototype.next` (`resume_js_next`), a Python one only
+        // through a stepping call (`g.__next__()`, `g.send(x)`: `resume_from_call`).
+        let js_next = insn.op == Op::CALL_METHOD && code.has_flags(CodeFlags::JS);
         // JS `g.next(v)` sends `v` to a suspended body (a fresh one ignores it); read in the
         // caller's frame, before the body's is entered.
         let argument = if insn.op == Op::CALL_METHOD
@@ -2092,6 +2105,7 @@ impl Recorder {
             context: false,
             task: false,
             iter_call: None,
+            js_next,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -2150,9 +2164,10 @@ impl Recorder {
         if send != vm::generator::NO_SEND_SLOT {
             let received = if let Some(argument) = argument {
                 argument
-            } else if (insn.op == Op::CALL_METHOD || (insn.op == Op::ITER_NEXT
+            } else if (js_next || (insn.op == Op::ITER_NEXT
+                && code.has_flags(CodeFlags::JS)
                 && self.frames.last().is_some_and(|frame| frame.caller_code.has_flags(CodeFlags::JS))))
-                && code.has_flags(CodeFlags::JS) && object.state() == GenState::Suspended
+                && object.state() == GenState::Suspended
             {
                 self.kval(Value::UNDEFINED)?
             } else {
@@ -2239,10 +2254,11 @@ impl Recorder {
         let item = self.get_val(insn.a)?;
         // A guard while building the virtual result must exit to the YIELD,
         // before committing suspension, not to an already-completed next call.
-        let js_result = if self.frames.last().is_some_and(|f| {
-            f.caller_code.has_flags(CodeFlags::JS)
-                && decode(f.caller_code, f.ret_pc).is_some_and(|i| i.op == Op::CALL_METHOD)
-        }) { Some(self.js_iter_result(item, false)?) } else { None };
+        let js_result = if self.frames.last().is_some_and(|f| f.js_next) {
+            Some(self.js_iter_result(item, false)?)
+        } else {
+            None
+        };
         // An int, float, bool or `None` holds no reference: keeping it in the image is
         // unobservable, and storing the register is cheaper than a constant.
         let immediate = matches!(
@@ -2345,7 +2361,7 @@ impl Recorder {
             decode(frame.caller_code, frame.ret_pc).ok_or(Abort("undecodable instruction"))?;
         // `next(g)`, `g.__next__()` and `g.send(x)` raise `StopIteration` at the call when
         // their generator returns; a JS `g.next()` gets `{ value, done: true }`.
-        let js_next = frame.caller_code.has_flags(CodeFlags::JS) && resumer.op == Op::CALL_METHOD;
+        let js_next = frame.js_next;
         if resumer.op == Op::CALL || (resumer.op == Op::CALL_METHOD && !js_next) {
             return Err(Abort("generator returned to next()"));
         }
@@ -2695,6 +2711,7 @@ impl Recorder {
             context: context.is_some(),
             task: false,
             iter_call,
+            js_next: false,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -3075,7 +3092,7 @@ impl Recorder {
                     };
                     let top = u16::try_from(extent).map_err(|_| Abort("slot out of range"))?;
                     image_top = u32::from(top);
-                    let flags = consumer_flags(frame.caller_code, frame.ret_pc);
+                    let flags = consumer_flags(frame.caller_code, frame.ret_pc, frame.js_next);
                     entries.push(SnapEntry::consumed_generator(g, frame.ret_dst));
                     entries.push(SnapEntry(FrameData::new(frame.ret_pc, flags, top).0));
                 } else {
@@ -5876,8 +5893,9 @@ unsafe fn frame_slots(base: *mut Value, count: usize) -> Vec<u64> {
 /// `g.next()` `CALL_METHOD`, an `ITER_NEXT`, or an asyncio task step's `CALL_EX`, after a
 /// `WIDE` prefix or not) pushes when it resumes a generator
 /// (`vm::generator::resume_from_send`, `resume_from_call`, `resume_js_next`,
-/// `resume_from_iter`, `resume_for_task`).
-fn consumer_flags(code: Gc<Code>, pc: u32) -> u16 {
+/// `resume_from_iter`, `resume_for_task`); `js_next` is the protocol the callee selected for
+/// a method call ([`InlineFrame::js_next`]).
+fn consumer_flags(code: Gc<Code>, pc: u32, js_next: bool) -> u16 {
     let canon = code.canon();
     let first = canon.get(pc as usize).and_then(|word| word.op());
     let wide = first == Some(Op::WIDE);
@@ -5893,7 +5911,7 @@ fn consumer_flags(code: Gc<Code>, pc: u32) -> u16 {
     };
     match op {
         Some(Op::SEND) => 0,
-        Some(Op::CALL_METHOD) if code.has_flags(CodeFlags::JS) => {
+        Some(Op::CALL_METHOD) if js_next => {
             vm::generator::INFO_JS_NEXT | vm::generator::INFO_CALL_RESUMER | wide
         }
         Some(Op::CALL | Op::CALL_METHOD) => vm::generator::INFO_CALL_RESUMER | wide,

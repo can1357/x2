@@ -10,8 +10,6 @@
 //! - The 32-bit bitwise operators widen to `i64` (`CONV int.i64`, or the pure `js_to_int32`
 //!   helper of a float), operate on `i64` and truncate through `i32`/`u32`: no call, no
 //!   overflow exit.
-//! - BigInt arithmetic and bitwise operations guard the primitive type and call the
-//!   exact integer kernels without coercion.
 //! - Comparisons of numbers guard the observed outcome (unordered compares keep `NaN` right);
 //!   strict and abstract (in)equality of other primitives and objects is settled by the
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
@@ -42,7 +40,7 @@ use objects::descr::NativeFunction;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Gc, Type, int};
+use objects::{Gc, Type};
 use vm::function::Function;
 use vm::generator::AnyGen;
 use vm::js_runtime::{self, typed_array};
@@ -422,11 +420,6 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.set(insn.a, r);
             Ok(())
         }
-        JS_OP_ADD..=JS_OP_SHR if int::js_object(vx).is_some() && int::js_object(vy).is_some() => {
-            let r = bigint_arithmetic(rec, op, x, y)?;
-            rec.set(insn.a, r);
-            Ok(())
-        }
         JS_OP_IN => property_in(rec, insn, x, y),
         JS_OP_INSTANCEOF => instanceof(rec, insn, x, y),
         JS_OP_SEQ..=JS_OP_GE => match compare(rec, op, x, y)? {
@@ -439,24 +432,6 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         },
         _ => generic::callg(rec, insn),
     }
-}
-
-/// A boxed BigInt operation. The helper preserves exact precision and raises JS errors.
-fn bigint_arithmetic(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<IrRef> {
-    let ty = vm(rec)
-        .registered_type(&js_runtime::JS_BIGINT_TYPE)
-        .ok_or(Abort("unregistered JS BigInt type"))?;
-    let mut boxed_bigint = |operand: Operand| -> RecResult<IrRef> {
-        let r = operand.load(rec)?;
-        // An OBJ tag alone also admits unrelated objects. Constants are already exact.
-        if operand.constant.is_none() {
-            access::guard_type_is(rec, r, ty)?;
-        }
-        rec.boxed(r)
-    };
-    let (x, y) = (boxed_bigint(x)?, boxed_bigint(y)?);
-    let op = helpers::ir_ok(rec.ir().k32(IrType::I32, op))?;
-    helpers::call(rec, helpers::JS_BIGINT_BINARY, &[x, y, op])
 }
 
 /// `x op y` for `+ - * / % **` on numbers. Floats, including wide JS integers, keep their
@@ -1137,6 +1112,8 @@ fn vm(rec: &Recorder) -> &VmThread {
     unsafe { VmThread::from_rt_ref(access::runtime(rec)) }
 }
 
+/// The prototype where a property lookup on the array or primitive `object` starts, as the
+/// VM's lookup chooses it (`Boolean.prototype` for a boolean); `None` for other values.
 fn primitive_proto(rec: &Recorder, object: Value) -> Option<Value> {
     let vm = vm(rec);
     if Gc::<List>::exact(object).is_some() {
@@ -1146,7 +1123,7 @@ fn primitive_proto(rec: &Recorder, object: Value) -> Option<Value> {
     } else if number(object) || object.is_bigint() {
         Some(js_runtime::number_proto(vm))
     } else if object.is_bool() {
-        Some(js_runtime::object_proto(vm))
+        Some(js_runtime::boolean_proto(vm))
     } else {
         None
     }
@@ -1411,23 +1388,30 @@ fn property_in(rec: &mut Recorder, insn: &Insn, key: Operand, rhs: Operand) -> R
     let name = key.value(rec);
     let mut present = None;
     if let Some(items) = Gc::<List>::exact(object) {
+        // An own named property or a `[[Prototype]]` override precedes `Array.prototype`,
+        // as for named reads.
+        let plain = |rec: &mut Recorder| -> RecResult<bool> {
+            Ok(rhs.constant.is_none() && guard_no_array_properties(rec, rhs.slot, object)?)
+        };
         if let Some(index) = js_runtime::canonical_index(name) {
             let receiver = rhs.load(rec)?;
             let at = index_ref(rec, key, index)?;
             if guard_own_array_index(rec, items, receiver, at, index)? {
                 present = Some(true);
-            } else {
+            } else if plain(rec)? {
                 present = array_proto_index(rec, at, index, false)?.map(|p| p.is_some());
             }
         } else if let Some(text) = Gc::<Str>::exact(name) {
             rhs.load(rec)?;
-            guard_key_name(rec, key)?;
-            present = if is_length(text) {
-                Some(true)
-            } else {
+            if is_length(text) {
+                guard_key_name(rec, key)?;
+                present = Some(true);
+            } else if plain(rec)? {
+                guard_key_name(rec, key)?;
                 let proto = js_runtime::array_proto(vm(rec));
-                chain_property(rec, proto, None, Operand::name(name), false)?.map(|p| p.is_some())
-            };
+                present = chain_property(rec, proto, None, Operand::name(name), false)?
+                    .map(|p| p.is_some());
+            }
         }
     } else if exact_str(name)
         && js_runtime::exact_property_dict(access::runtime(rec), object).is_some()
@@ -1529,7 +1513,12 @@ fn array_proto_index(
         let mut cursor = 0;
         while let Some((name, _)) = dict::next_item(storage, &mut cursor) {
             let Some(text) = Gc::<Str>::exact(name) else {
-                // An arbitrary Python key can participate in re-entrant equality.
+                // A symbol key (`Array.prototype[Symbol.unscopables]`) is never an index and
+                // compares by identity; an arbitrary Python key can participate in
+                // re-entrant equality.
+                if js_runtime::napi_api::is_symbol(access::runtime(rec), name) {
+                    continue;
+                }
                 return Ok(None);
             };
             if let Some(n) = decimal_property_index(text) {
@@ -1659,6 +1648,10 @@ fn indexed_read(
                 return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some);
             }
             rec.guard(IrOp::ULE, len, index_ref)?;
+        }
+        // A miss goes on to the `[[Prototype]]`, which the array's JS properties may override.
+        if !guard_no_array_properties(rec, slot, object)? {
+            return Ok(None);
         }
         return match array_proto_index(rec, index_ref, index, true)? {
             Some(Some((_, value))) => Ok(Some(value)),
@@ -1819,11 +1812,9 @@ fn guard_no_own_function_state(
         rec.guard(IrOp::EQ, loaded, expected)?;
         return Ok(true);
     }
-    let unbound = rec.kval(Value::UNBOUND)?;
-    rec.guard(IrOp::NE, loaded, unbound)?;
-    let none = rec.kval(Value::NONE)?;
-    rec.guard(IrOp::NE, loaded, none)?;
-    access::guard_plain_js_dict(rec, loaded)?;
+    // Still a dict (neither unbound nor `None`), whose header the metadata guard reads.
+    let map = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), loaded.0, 0)?;
+    access::guard_plain_js_dict(rec, map)?;
     let key = rec.kobj(name)?;
     let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[loaded, key])?;
     let missing = rec.kval(Value::MISSING)?;
