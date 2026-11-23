@@ -36,6 +36,36 @@ diff -r a/numba/_typeof.cpp b/numba/_typeof.cpp
      #ifndef Py_BUILD_CORE
          #define Py_BUILD_CORE 1
      #endif
+diff -r a/numba/core/base.py b/numba/core/base.py
+--- a/numba/core/base.py	2026-11-23 15:51:59.842555000 +0100
++++ b/numba/core/base.py	2026-11-23 17:27:34.426038400 +0100
+@@ -150,7 +150,7 @@
+     Execute once to install special symbols into the LLVM symbol table.
+     """
+     # This is Py_None's real C name
+-    ll.add_symbol("_Py_NoneStruct", id(None))
++    ll.add_symbol("_Py_NoneStruct", utils.object_address(None))
+ 
+     # Add Numba C helper functions
+     for c_helpers in (_helperlib.c_helpers, _dynfunc.c_helpers):
+@@ -161,7 +161,7 @@
+     # Add all built-in exception classes
+     for obj in utils.builtins.__dict__.values():
+         if isinstance(obj, type) and issubclass(obj, BaseException):
+-            ll.add_symbol("PyExc_%s" % (obj.__name__), id(obj))
++            ll.add_symbol("PyExc_%s" % (obj.__name__), utils.object_address(obj))
+ 
+ 
+ class BaseContext(object):
+@@ -1058,7 +1058,7 @@
+             # get pointer from the ary
+             dataptr = ary.ctypes.data
+             data = self.add_dynamic_addr(builder, dataptr, info=str(type(dataptr)))
+-            rt_addr = self.add_dynamic_addr(builder, id(ary), info=str(type(ary)))
++            rt_addr = self.add_dynamic_addr(builder, utils.object_address(ary), info=str(type(ary)))
+         else:
+             # Handle data: reify the flattened array in "C" or "F" order as a
+             # global array of bytes.
 diff -r a/numba/core/bytecode.py b/numba/core/bytecode.py
 --- a/numba/core/bytecode.py	2026-11-23 15:51:59.840459000 +0100
 +++ b/numba/core/bytecode.py	2026-11-23 17:20:32.340145434 +0100
@@ -67,3 +97,119 @@ diff -r a/numba/core/bytecode.py b/numba/core/bytecode.py
          pysig = utils.pysignature(func)
          if not code:
              raise errors.ByteCodeSupportError(
+diff -r a/numba/core/codegen.py b/numba/core/codegen.py
+--- a/numba/core/codegen.py	2026-11-23 15:51:59.842179000 +0100
++++ b/numba/core/codegen.py	2026-11-23 17:27:34.426261483 +0100
+@@ -1414,7 +1414,7 @@
+         """
+         gvaddr = self._engine.get_global_value_address(env_name)
+         envptr = (ctypes.c_void_p * 1).from_address(gvaddr)
+-        envptr[0] = ctypes.c_void_p(id(env))
++        envptr[0] = ctypes.c_void_p(utils.object_address(env))
+ 
+ 
+ def initialize_llvm():
+diff -r a/numba/core/pythonapi.py b/numba/core/pythonapi.py
+--- a/numba/core/pythonapi.py	2026-11-23 15:51:59.842831000 +0100
++++ b/numba/core/pythonapi.py	2026-11-23 17:27:34.426616318 +0100
+@@ -1723,7 +1723,7 @@
+             else:
+                 entry_pt = fnty.dispatcher.compile(tuple(argtypes))
+                 callee = tyctx.add_dynamic_addr(
+-                    builder, id(entry_pt), info="with_objectmode",
++                    builder, utils.object_address(entry_pt), info="with_objectmode",
+                 )
+             # Incref the dispatcher and cache it
+             self.pyapi.incref(callee)
+diff -r a/numba/core/utils.py b/numba/core/utils.py
+--- a/numba/core/utils.py	2026-11-23 15:51:59.838140000 +0100
++++ b/numba/core/utils.py	2026-11-23 17:27:34.425518773 +0100
+@@ -8,6 +8,20 @@
+ import math
+ import sys
+ import traceback
++
++if sys.implementation.name == "x2":
++    import ctypes
++
++    def object_address(obj):
++        """The address of *obj*'s C API object, valid while *obj* lives.
++
++        CPython's ``id()`` is that address; x2's C API objects live apart from its Python
++        objects (x2 ADR 0181), so code that embeds object addresses asks ctypes for the
++        ``PyObject *``.
++        """
++        return ctypes.c_void_p.from_buffer(ctypes.py_object(obj)).value
++else:
++    object_address = id
+ import weakref
+ import warnings
+ import threading
+diff -r a/numba/experimental/function_type.py b/numba/experimental/function_type.py
+--- a/numba/experimental/function_type.py	2026-11-23 15:51:59.821304000 +0100
++++ b/numba/experimental/function_type.py	2026-11-23 17:27:34.426779776 +0100
+@@ -10,7 +10,7 @@
+ from numba.core.ccallback import CFunc
+ from numba.core import cgutils
+ from llvmlite import ir
+-from numba.core import types, errors
++from numba.core import types, errors, utils
+ from numba.core.types import (FunctionType, UndefinedFunctionType,
+                               FunctionPrototype, WrapperAddressProtocol)
+ from numba.core.dispatcher import Dispatcher
+@@ -69,7 +69,7 @@
+ 
+ @lower_constant(types.Dispatcher)
+ def lower_constant_dispatcher(context, builder, typ, pyval):
+-    return context.add_dynamic_addr(builder, id(pyval),
++    return context.add_dynamic_addr(builder, utils.object_address(pyval),
+                                     info=type(pyval).__name__)
+ 
+ 
+@@ -82,13 +82,13 @@
+         sfunc = cgutils.create_struct_proxy(typ)(context, builder)
+         sfunc.c_addr = context.add_dynamic_addr(builder, addr,
+                                                 info=str(typ))
+-        sfunc.py_addr = context.add_dynamic_addr(builder, id(pyval),
++        sfunc.py_addr = context.add_dynamic_addr(builder, utils.object_address(pyval),
+                                                  info=type(pyval).__name__)
+         return sfunc._getvalue()
+ 
+     if isinstance(pyval, Dispatcher):
+         sfunc = cgutils.create_struct_proxy(typ)(context, builder)
+-        sfunc.py_addr = context.add_dynamic_addr(builder, id(pyval),
++        sfunc.py_addr = context.add_dynamic_addr(builder, utils.object_address(pyval),
+                                                  info=type(pyval).__name__)
+         return sfunc._getvalue()
+ 
+@@ -98,7 +98,7 @@
+         sfunc = cgutils.create_struct_proxy(typ)(context, builder)
+         sfunc.c_addr = context.add_dynamic_addr(builder, addr,
+                                                 info=str(typ))
+-        sfunc.py_addr = context.add_dynamic_addr(builder, id(pyval),
++        sfunc.py_addr = context.add_dynamic_addr(builder, utils.object_address(pyval),
+                                                  info=type(pyval).__name__)
+         return sfunc._getvalue()
+ 
+diff -r a/numba/experimental/jitclass/boxing.py b/numba/experimental/jitclass/boxing.py
+--- a/numba/experimental/jitclass/boxing.py	2026-11-23 15:51:59.821814000 +0100
++++ b/numba/experimental/jitclass/boxing.py	2026-11-23 17:27:34.426960360 +0100
+@@ -7,7 +7,7 @@
+ 
+ from llvmlite import ir
+ 
+-from numba.core import types, cgutils
++from numba.core import types, cgutils, utils
+ from numba.core.decorators import njit
+ from numba.core.pythonapi import box, unbox, NativeValue
+ from numba.core.typing.typeof import typeof_impl
+@@ -209,7 +209,7 @@
+     # Note: the ``box_subclassed`` is kept alive by the cache
+     voidptr_boxcls = c.context.add_dynamic_addr(
+         c.builder,
+-        id(box_subclassed),
++        utils.object_address(box_subclassed),
+         info="box_class_instance",
+     )
+     box_cls = c.builder.bitcast(voidptr_boxcls, c.pyapi.pyobj)
+Only in b/numba/types: __pycache__
