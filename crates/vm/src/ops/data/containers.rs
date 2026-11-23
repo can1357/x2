@@ -268,7 +268,7 @@ fn written_before_read(code: Gc<Code>, register: usize, start: u32) -> bool {
         {
             return false;
         }
-        let fields = match op.info().operands {
+        let fields = match op.operands_for_c(ins.c() as u32) {
             Layout::Abc { a, b, c } => [(a, ins.a()), (b, ins.b()), (c, ins.c())],
             Layout::Ad { a, d } => [(a, ins.a()), (d, ins.d()), (Role::Unused, 0)],
         };

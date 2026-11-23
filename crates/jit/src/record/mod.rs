@@ -171,9 +171,9 @@ pub(crate) enum Mode {
     /// `**` with a `float` base of these bits when the recording met it (`arith::flt_pow`
     /// decides by it whether the inline half-integer power applies).
     Power(u64),
-    /// The `JavaScript` truth of a `flt` operand (`x`; `y` the constant 0.0) whose bits at
-    /// recording are these: `NaN` is false, so a true outcome also guards `x == x`.
-    FloatTruth(u64),
+    /// The `JavaScript` truth of a float: its magnitude `x` is ordered and greater than
+    /// `y` (zero). Both signs of zero and `NaN` are false.
+    FloatTruth,
 }
 
 /// The operands `before` prepared for `after`.
@@ -329,7 +329,7 @@ pub const VARYING_IDENTITY: &str = "identity guard varies in the loop";
 /// Interpreter `FrameInfo` flags of the frames a trace inlines never use bit 15.
 pub const FRAME_CONT: u16 = 0x8000;
 
-/// Saved words a `CONT_INIT` frame keeps below its header (`None`, then the instance).
+/// Saved words a constructor continuation keeps below its header (`None`, then the instance).
 const INIT_SAVED_SLOTS: usize = 2;
 
 /// Saved words a `CONT_CONTEXT` frame keeps below its header (the previous context).
@@ -475,6 +475,12 @@ fn return_link(code: Gc<Code>, resume: u32, k: u32, target: Option<u32>) -> Opti
     }
 }
 
+#[derive(Clone, Copy)]
+enum ConstructorReturn {
+    Python(IrRef),
+    JavaScript(IrRef),
+}
+
 /// An inlined frame while recording (LuaJIT's frame link in the slot map): the callee's
 /// header data, and the caller's state to restore when the callee returns.
 struct InlineFrame {
@@ -500,8 +506,8 @@ struct InlineFrame {
     caller_base: *mut Value,
     /// The word offset of the caller's previous instruction.
     caller_last: Option<u32>,
-    /// For a class call's `__init__` frame (`CONT_INIT`): the new instance, the call's value.
-    instance: Option<IrRef>,
+    /// A class/function construction continuation and its newly allocated receiver.
+    instance: Option<ConstructorReturn>,
     /// For an inlined generator body (jit-ir.md §5.8): the generator object. Its slots live in
     /// the object's image, not on the value stack; `ret_pc` is the consumer's `ITER_NEXT`, which
     /// exits re-execute.
@@ -534,11 +540,14 @@ struct InlineFrame {
 }
 
 impl InlineFrame {
-    /// The `FrameData` flags of the frame's marker: 0 for a `PY` frame, `CONT_INIT` or
-    /// `CONT_DISCARD` with [`FRAME_CONT`] for an `__init__` frame or a discarding frame.
+    /// The `FrameData` flags of the frame's marker: 0 for a `PY` frame, otherwise a continuation
+    /// id with [`FRAME_CONT`].
     const fn data_flags(&self) -> u16 {
-        if self.instance.is_some() {
-            vm::frame::CONT_INIT | FRAME_CONT
+        if let Some(instance) = self.instance {
+            match instance {
+                ConstructorReturn::Python(_) => vm::frame::CONT_INIT | FRAME_CONT,
+                ConstructorReturn::JavaScript(_) => vm::frame::CONT_JS_NEW | FRAME_CONT,
+            }
         } else if self.discard {
             vm::frame::CONT_DISCARD | FRAME_CONT
         } else if let Some(flags) = self.operator {
@@ -556,7 +565,7 @@ impl InlineFrame {
     }
 
     /// The caller slots below the frame's header that its exits restore whatever their
-    /// liveness: a `CONT_INIT` frame's two saved words (`None`, the instance), a
+    /// liveness: a constructor's two saved words (`None`, the instance), a
     /// `CONT_OPERATOR` frame's (the operands).
     const fn saved_slots(&self) -> usize {
         if self.instance.is_some() || self.operator.is_some() {
@@ -1035,6 +1044,7 @@ impl Recorder {
         let frames = snapshot.frames.clone();
         for frame in frames {
             let init = frame.flags == vm::frame::CONT_INIT | FRAME_CONT;
+            let js_new = frame.flags == vm::frame::CONT_JS_NEW | FRAME_CONT;
             let discard = frame.flags == vm::frame::CONT_DISCARD | FRAME_CONT;
             // Any other continuation frame of the recorder's is an operator's (`CONT_OPERATOR`).
             let context = frame.flags == vm::frame::CONT_CONTEXT | FRAME_CONT;
@@ -1046,8 +1056,8 @@ impl Recorder {
                 None
             };
             let other = frame.flags & FRAME_CONT != 0 && !context && iter_call.is_none();
-            let operator = (other && !init && !discard).then_some(frame.flags & !FRAME_CONT);
-            let known = init || discard || operator.is_some() || iter_call.is_some();
+            let operator = (other && !init && !js_new && !discard).then_some(frame.flags & !FRAME_CONT);
+            let known = init || js_new || discard || operator.is_some() || iter_call.is_some();
             if frame.flags != 0 && !known {
                 return Err(Abort("side trace in a continuation frame"));
             }
@@ -1068,13 +1078,17 @@ impl Recorder {
             // slot map holds them, so this side trace's snapshots restore them too. For a class
             // call's `__init__` the second is the instance, the call's value; for an operator
             // they are the operands.
-            let instance = if init || operator.is_some() {
+            let instance = if init || js_new || operator.is_some() {
                 let saved = base_slot
                     .checked_sub(FRAME_HEADER_SLOTS + INIT_SAVED_SLOTS + self.baseslot)
                     .ok_or(Abort("side trace in a continuation frame"))?;
                 self.get_val(saved)?;
                 let second = self.get_val(saved + 1)?;
-                init.then_some(second)
+                if init {
+                    Some(ConstructorReturn::Python(second))
+                } else {
+                    js_new.then_some(ConstructorReturn::JavaScript(second))
+                }
             } else {
                 None
             };
@@ -2270,13 +2284,52 @@ impl Recorder {
         nargs: usize,
         instance: IrRef,
     ) -> RecResult<()> {
+        self.push_constructor(
+            init,
+            window,
+            nargs,
+            ConstructorReturn::Python(instance),
+            None,
+        )
+    }
+
+    /// Inlines a JS constructor, preserving its receiver on exits inside its body.
+    /// The caller already guarded the constructor's current function version.
+    pub(super) fn push_js_new_frame(
+        &mut self,
+        function: Value,
+        function_ref: IrRef,
+        window: usize,
+        nargs: usize,
+        receiver: IrRef,
+    ) -> RecResult<()> {
+        self.push_constructor(
+            function,
+            window,
+            nargs,
+            ConstructorReturn::JavaScript(receiver),
+            Some(function_ref),
+        )
+    }
+
+    fn push_constructor(
+        &mut self,
+        function: Value,
+        window: usize,
+        nargs: usize,
+        result: ConstructorReturn,
+        function_ref: Option<IrRef>,
+    ) -> RecResult<()> {
         if window < FRAME_HEADER_SLOTS + INIT_SAVED_SLOTS {
             return Err(Abort("malformed call window"));
         }
-        self.push(init, Binding::Window(window), nargs, Some(instance), None)?;
+        self.push(
+            function, Binding::Window(window), nargs, Some(result), function_ref,
+        )?;
+        let (ConstructorReturn::Python(receiver) | ConstructorReturn::JavaScript(receiver)) = result;
         let base_slot = self.baseslot;
         self.put(base_slot - FRAME_HEADER_SLOTS - 2, IrRef::NONE);
-        self.put(base_slot - FRAME_HEADER_SLOTS - 1, instance);
+        self.put(base_slot - FRAME_HEADER_SLOTS - 1, receiver);
         Ok(())
     }
 
@@ -2315,8 +2368,8 @@ impl Recorder {
         function: Value,
         binding: Binding<'_>,
         nargs: usize,
-        instance: Option<IrRef>,
-        fresh: Option<IrRef>,
+        instance: Option<ConstructorReturn>,
+        guarded_function: Option<IrRef>,
     ) -> RecResult<()> {
         let insn = self.insn.ok_or(Abort("call outside an instruction"))?;
         if self.knobs.noinline {
@@ -2346,9 +2399,9 @@ impl Recorder {
         // dependency, or a guard in a loop trace, where code the trace calls may assign it:
         // without it a later iteration ran the old body and an exit inside it rebuilt the
         // frame on the new code).
-        let function_ref = if let Some(fresh) = fresh {
-            // The construction is still private and its code matches (`fresh_function::inline`).
-            fresh
+        let function_ref = if let Some(guarded) = guarded_function {
+            // A still-private function or a constructor guarded before receiver allocation.
+            guarded
         } else {
             let constant = self.kobj(function)?;
             let version = callee.version();
@@ -4408,21 +4461,26 @@ impl Recorder {
     /// comes back, the callee's slots are gone and the caller's result register holds the
     /// value.
     fn return_frame(&mut self, insn: &Insn) -> RecResult<()> {
-        let init = self.frames.last().and_then(|frame| frame.instance);
-        let value = if insn.op == Op::RETURN_NONE {
-            IrRef::NONE
-        } else if init.is_some() {
-            // `__init__` must return `None`: the guard's exit re-runs the `RETURN`, which
-            // raises the interpreter's `TypeError`.
-            if !self.value(insn.a).is_none() {
-                return Err(Abort("__init__ returned a value"));
+        let constructor = self.frames.last().and_then(|frame| frame.instance);
+        let value = match (constructor, insn.op) {
+            (Some(ConstructorReturn::Python(instance)), op) => {
+                if op != Op::RETURN_NONE {
+                    // A non-None return exits to the interpreter's TypeError check.
+                    if !self.value(insn.a).is_none() {
+                        return Err(Abort("__init__ returned a value"));
+                    }
+                    self.get(insn.a)?;
+                }
+                instance
             }
-            self.get(insn.a)?
-        } else {
-            self.get_val(insn.a)?
+            (Some(ConstructorReturn::JavaScript(receiver)), Op::RETURN_NONE) => receiver,
+            (Some(ConstructorReturn::JavaScript(receiver)), _) => {
+                let result = self.get_val(insn.a)?;
+                calls::js_new_result(self, receiver, result)?
+            }
+            (None, Op::RETURN_NONE) => IrRef::NONE,
+            (None, _) => self.get_val(insn.a)?,
         };
-        // A class call's value is the instance.
-        let value = init.unwrap_or(value);
         if insn.op == Op::RETURN && self.frames.last().is_some_and(|f| f.operator.is_some()) {
             // `NotImplemented` goes on with the protocol in the interpreter: the exit re-runs
             // the `RETURN` in the rebuilt `CONT_OPERATOR` frame.

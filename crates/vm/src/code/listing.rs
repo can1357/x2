@@ -125,20 +125,53 @@ impl Listing for CodeListing {
         pc: usize,
         site: Option<(SiteKind, usize)>,
     ) -> fmt::Result {
-        let (true, Some((kind, index))) = (self.adaptive, site) else {
+        if !self.adaptive {
             return Ok(());
-        };
+        }
         let canon = self.code.canon();
         let core = pc + usize::from(canon[pc].op() == Some(Op::WIDE));
+        let op = canon[core].op();
+        let binary = if op == Some(Op::JS_BINOP)
+            && crate::ops::js_cache::numeric_operator(canon[core + 1].bits())
+        {
+            // SAFETY: `pc` is a verified binary instruction and `self.code` roots its
+            // side table. The collector never moves its load block.
+            unsafe { self.code.js_bin_site(pc as u32).as_ref() }
+        } else {
+            None
+        };
+        let state = if let Some((kind, index)) = site {
+            self.state(kind, index)
+        } else if let Some(binary) = binary {
+            Some(binary.state)
+        } else {
+            return Ok(());
+        };
         let name = self.code.execution_op(core as u32).map_or("?", Op::name);
         write!(out, "  | {name}")?;
-        if let Some(state) = self.state(kind, index) {
+        if let Some(state) = state {
             match state.counter {
                 SPECIALISED => out.push_str(" specialised"),
                 DISABLED => out.push_str(" disabled"),
                 counter => write!(out, " warming {counter}")?,
             }
             write!(out, " misses={} respecs={}", state.misses, state.respecs)?;
+            if state.counter == SPECIALISED {
+                let storage = match (op, site) {
+                    (Some(Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD), Some((_, index))) => {
+                        self.code.attr_sites().get(index).map(|site| site.js)
+                    }
+                    (Some(Op::JS_GET_ELEM | Op::JS_SET_ELEM), Some((_, index))) => {
+                        self.code.item_sites().get(index).map(|site| site.js)
+                    }
+                    _ => None,
+                };
+                if let Some(storage) = storage {
+                    write!(out, " ways={}", crate::ops::js_cache::ways(storage))?;
+                } else if let Some(binary) = binary {
+                    write!(out, " numbers={}", binary.action.label())?;
+                }
+            }
         }
         Ok(())
     }

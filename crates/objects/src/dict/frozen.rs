@@ -28,6 +28,10 @@ pub struct FrozenDict {
     /// The cached `hash(self)`, valid when `hashed` is set.
     hash: Cell<i64>,
     hashed: Cell<bool>,
+    /// Assigned only to a sealed compiler literal; never exposed as a receiver shape.
+    pub(super) literal_shape: Cell<u16>,
+    /// Nonzero only on the destination template of a cached add-property transition.
+    pub(super) transition_from: Cell<u16>,
 }
 
 // SAFETY: C layout with the dict (header first) at offset zero; zero cells are valid (an

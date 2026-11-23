@@ -592,7 +592,7 @@ pub(crate) fn local_slots(code: Gc<Code>) -> impl Iterator<Item = usize> {
             || !code
                 .cells()
                 .iter()
-                .any(|cell| cell.source == CellSource::Slot(slot as u32))
+                .any(|cell| cell.source.local_slot() == Some(slot as u32))
     })
 }
 
@@ -624,7 +624,7 @@ pub(crate) fn cellvar_indices(code: Gc<Code>) -> Vec<usize> {
         .cells()
         .iter()
         .enumerate()
-        .filter_map(|(index, cell)| matches!(cell.source, CellSource::Slot(_)).then_some(index))
+        .filter_map(|(index, cell)| cell.source.local_slot().map(|_| index))
         .collect();
     indices.sort_by(|&a, &b| {
         let param_slot = |index: usize| match code.cells()[index].source {
@@ -654,7 +654,7 @@ pub(crate) fn freevar_indices(code: Gc<Code>) -> Vec<usize> {
         .collect();
     indices.sort_by_key(|&index| match code.cells()[index].source {
         CellSource::Closure(index) => index,
-        CellSource::Slot(_) => unreachable!(),
+        CellSource::Slot(_) | CellSource::LazySlot(_) => unreachable!(),
     });
     indices
 }

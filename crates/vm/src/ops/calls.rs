@@ -10,7 +10,7 @@ use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, Ins,
     Op, RET_SLOT, St, Thread, Value,
 };
-use compiler::{CellSource, FunctionInputs};
+use compiler::{CellSource, CodeFlags, FunctionInputs};
 use objects::descr::{self, BoundMethod, NativeEntry, NativeFunction};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
@@ -24,11 +24,13 @@ use objects::{
 
 use super::items_cached::watched_store;
 use crate::call;
-use crate::cell;
+use crate::cell::{self, ClosureCell};
+use compiler::opflags::{MAKE_CELL_LAZY_EMPTY, MAKE_CELL_LAZY_NEXT};
 use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
 use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::generator::{self, AnyGen, GenKind, GenState};
+use crate::js_runtime::{self, JsNewPlan};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{branch, generic, recursion_error, slow};
@@ -77,6 +79,15 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
         let index = st.fetch().bits() as usize;
         (call_site(st, index), running_code(st), st.r(o.b() - 2))
     };
+    if owner.has_flags(CodeFlags::JS)
+        && o.c() != 0
+        // SAFETY: the thread is live; only read the installed runtime intrinsic.
+        && callee == unsafe { VmThread::from_thread_ref(st.th) }.intrinsic(compiler::Intrinsic::JsNew)
+    {
+        generic!(st, o);
+        // SAFETY: callee is the exact runtime intrinsic and the X word is fetched.
+        return unsafe { js_new_call(st, o, owner, site) };
+    }
     // SAFETY: the verified window contains the callee and positional arguments.
     let result = unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
     // Specialisation does not allocate or run Python. It uses the saved caller code
@@ -224,6 +235,60 @@ pub const AUX_LIST_APPEND: u32 = 1 << 10;
 /// ([`join_generator`]); every other descriptor skips that test.
 const AUX_STR_JOIN: u32 = 1 << 11;
 
+/// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
+/// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
+#[cold]
+#[inline(never)]
+unsafe fn js_new_call(
+    st: &mut St,
+    o: impl Operands,
+    owner: Gc<Code>,
+    site: *mut CallCache,
+) -> Ctl {
+    // SAFETY: verified/active window and thread. Tracing sees the native call as usual.
+    let (vm, ctor) = unsafe { (VmThread::from_thread_ref(st.th), st.r(o.b())) };
+    if !vm.tracing_active() {
+        let plan = js_runtime::js_new_plan(&vm.rt, ctor);
+        // SAFETY: this is the live call site; publication only changes metadata.
+        let due = unsafe {
+            (*site).state.counter < quicken::SPECIALISED && quicken::due(&raw mut (*site).state)
+        };
+        if due {
+            let cache = plan.map(|(plan, _)| match plan {
+                JsNewPlan::Class(class, init) => Plan {
+                    class_version: class.version.get(),
+                    init: init.value(&vm.rt),
+                    ..Plan::new(Op::CALL_NATIVE, class.ty().version.get(), NATIVE_JS_NEW_CLASS, ctor)
+                },
+                JsNewPlan::Function(func) => {
+                    Plan::new(Op::CALL_NATIVE, func.version(), NATIVE_JS_NEW_FUNCTION, ctor)
+                }
+            });
+            // SAFETY: the verified owner and site are live. Do not use `vm` after this
+            // mutable access to its runtime until a fresh borrow is taken.
+            unsafe { install_plan(st.th, owner, o.start(), site, Op::CALL, cache) };
+        }
+        // SAFETY: active thread, still before any effect of the call.
+        let rt = unsafe { Rt::from_thread_ref(st.th) };
+        if let Some((plan, arity)) = plan
+            && let Some(proto) = js_new_prototype(rt, ctor, plan)
+        {
+            // SAFETY: the constructor, positional binding and prototype are current.
+            return unsafe { call::js_new_from_frame(st, o, plan, arity, proto) };
+        }
+    }
+    // SAFETY: retain the ordinary native call and its tracing/profiling events.
+    unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) }
+}
+
+/// The live prototype for receiver allocation, or a pure decline.
+fn js_new_prototype(rt: &Rt, ctor: Value, plan: JsNewPlan) -> Option<Value> {
+    match plan {
+        JsNewPlan::Class(..) => Some(Value::NONE),
+        JsNewPlan::Function(_) => js_runtime::js_new_function_proto(rt, ctor),
+    }
+}
+
 /// The `aux` window word of a `NO_SELF` method call site (`Window::NoSelf`).
 pub const AUX_NO_SELF: u32 = Window::NoSelf as u32;
 
@@ -273,6 +338,9 @@ pub unsafe extern "C" fn isinstance_cached(th: *mut Thread, value: Value, class:
 /// resumes it in this driver as [`NATIVE_NEXT`] does. Anything else the wrapper is bound to,
 /// and a generator that cannot be resumed, takes the generic call without a miss.
 const NATIVE_GENERATOR_NEXT: u32 = 8;
+
+const NATIVE_JS_NEW_CLASS: u32 = 9;
+const NATIVE_JS_NEW_FUNCTION: u32 = 10;
 
 // The `aux` word of the Python forms (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): the window in
 // the low byte, the callee's shape in two flags, the number of trailing defaults to fill
@@ -458,6 +526,8 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_NEXT => "next",
             NATIVE_ISINSTANCE => "isinstance",
             NATIVE_GENERATOR_NEXT => "generator_next",
+            NATIVE_JS_NEW_CLASS => "js_new_class",
+            NATIVE_JS_NEW_FUNCTION => "js_new_function",
             _ => "?",
         },
         Op::CALL_METHOD_NATIVE => {
@@ -1211,6 +1281,11 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
+    if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION) {
+        generic!(st, o);
+        // SAFETY: the X word was fetched and this call site is live.
+        return unsafe { js_new_cached(st, o, site, callee, cache) };
+    }
     // `len(x)` / `ord(c)` on an exact builtin argument: the leaf hit. Every other hit calls
     // out (a native body or a class's construction), so the fast variant bails here rather
     // than testing the guards twice (D8).
@@ -1348,6 +1423,63 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             // SAFETY: A is a register; a failed native call never overwrites it.
             unsafe { st.w(o.a(), value) };
             return Ctl::Next;
+        }
+    }
+    call_miss!(st, o, site, miss_call)
+}
+
+/// The quickened `JsNew` path. A changed class or function version misses before using a weak
+/// cached body. A missing or effectful prototype lookup simply takes the generic native call.
+///
+/// # Safety
+/// As `CALL_NATIVE`, with its X word fetched.
+#[cold]
+#[inline(never)]
+unsafe fn js_new_cached(
+    st: &mut St,
+    o: impl Operands,
+    site: *mut CallCache,
+    intrinsic: Value,
+    cache: CallCache,
+) -> Ctl {
+    // SAFETY: the running VM and verified argument window are live.
+    let (vm, ctor) = unsafe { (VmThread::from_thread_ref(st.th), st.r(o.b())) };
+    if intrinsic == vm.intrinsic(compiler::Intrinsic::JsNew)
+        && ctor == cache.cached
+        && cache.version != quicken::POISON
+    {
+        let plan = if cache.aux == NATIVE_JS_NEW_CLASS {
+            Gc::<Type>::downcast(ctor)
+                .filter(|class| {
+                    class.version.get() == cache.class_version
+                        && class.ty().version.get() == cache.version
+                })
+                .and_then(|class| {
+                    Gc::<Function>::exact(cache.init).map(|init| JsNewPlan::Class(class, init))
+                })
+        } else {
+            Gc::<Function>::exact(ctor)
+                .filter(|func| func.version() == cache.version)
+                .map(JsNewPlan::Function)
+        };
+        if let Some(plan) = plan {
+            if !vm.tracing_active()
+                && let Some(arity) = plan.arity()
+                && let Some(proto) = js_new_prototype(&vm.rt, ctor, plan)
+            {
+                quicken::plans::taken(
+                    Op::CALL_NATIVE,
+                    if cache.aux == NATIVE_JS_NEW_CLASS {
+                        "js_new_class"
+                    } else {
+                        "js_new_function"
+                    },
+                );
+                // SAFETY: identity, versions, signature, and prototype are current.
+                return unsafe { call::js_new_from_frame(st, o, plan, arity, proto) };
+            }
+            // SAFETY: retain the ordinary native call and its tracing/profiling events.
+            return unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
         }
     }
     call_miss!(st, o, site, miss_call)
@@ -1730,11 +1862,28 @@ pub unsafe fn MAKE_FUNCTION(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 pub unsafe fn MAKE_CELL(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A is a register; KEEP explicitly permits its UNBOUND value.
-    let contents = if o.d() == 0 {
-        Value::UNBOUND
-    } else {
-        // SAFETY: A is a register; KEEP explicitly permits its UNBOUND value.
-        unsafe { st.r(o.a()) }
+    let contents = match o.d() as u32 {
+        0 => Value::UNBOUND,
+        MAKE_CELL_LAZY_EMPTY => {
+            // SAFETY: A is the verified local slot of the lazy binding.
+            unsafe { st.w(o.a(), Value::UNBOUND) };
+            return Ctl::Next;
+        }
+        MAKE_CELL_LAZY_NEXT => {
+            // SAFETY: A is the verified local slot of the lazy binding.
+            let old = unsafe { st.r(o.a()) };
+            let Some(old) = Gc::<ClosureCell>::downcast(old) else { return Ctl::Next };
+            let contents = old.get();
+            if Gc::<ClosureCell>::downcast(contents).is_none() {
+                // SAFETY: A is verified; the boxed iteration, if escaped, keeps its value.
+                unsafe { st.w(o.a(), contents) };
+                return Ctl::Next;
+            }
+            // A Python cell as a user value needs an outer, unambiguous storage cell.
+            contents
+        }
+        // SAFETY: KEEP uses the verified contents of A as they are, including UNBOUND.
+        _ => unsafe { st.r(o.a()) },
     };
     let value = slow!(st, o, make_cell(st.th, contents));
     // SAFETY: A is a register; the old value remains intact on failure.
@@ -1754,13 +1903,25 @@ pub unsafe fn CELL_REF(st: &mut St, o: impl Operands) -> Ctl {
     let value = unsafe {
         let code = running_code(st);
         match code.cells().get_unchecked(o.d()).source {
-            CellSource::Slot(slot) => st.r(slot as usize),
+            CellSource::Slot(slot) => (st.r(slot as usize), None),
+            CellSource::LazySlot(slot) => (st.r(slot as usize), Some(slot as usize)),
             CellSource::Closure(index) => {
                 let function = frame_function(frame::header(st.base, FUNC_SLOT));
                 let closure = Gc::<Tuple>::exact(function.closure()).unwrap_unchecked();
-                tuple::item_at(closure, index as usize).unwrap_unchecked()
+                (tuple::item_at(closure, index as usize).unwrap_unchecked(), None)
             }
         }
+    };
+    let (value, lazy) = value;
+    let value = if let Some(slot) = lazy
+        && Gc::<ClosureCell>::downcast(value).is_none()
+    {
+        let cell = slow!(st, o, make_cell(st.th, value));
+        // SAFETY: the descriptor's slot was verified, and remains rooted during allocation.
+        unsafe { st.w(slot, cell) };
+        cell
+    } else {
+        value
     };
     // SAFETY: A is a register; all inputs were read first.
     unsafe { st.w(o.a(), value) };

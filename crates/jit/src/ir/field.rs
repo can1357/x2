@@ -252,12 +252,15 @@ fields! {
     68 SliceStep "slice.step" 32 Val true,
     /// Shared layout of an exact literal dict; zero means no layout guarantee.
     69 DictShape "dict.shape" 74 U16 false,
+    /// `Type.flags`, including the flag identifying lazy imports.
+    70 TypeFlags "type.flags" 20 U32 false,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);
+    assert!(Field::TypeFlags.offset() as usize == core::mem::offset_of!(objects::Type, flags));
     assert!(Field::ListSorting.offset() as usize == objects::list::List::SORTING_OFFSET);
     assert!(Field::SliceStart.offset() as usize == objects::slice::Slice::START_OFFSET);
     assert!(Field::SliceStop.offset() as usize == objects::slice::Slice::STOP_OFFSET);

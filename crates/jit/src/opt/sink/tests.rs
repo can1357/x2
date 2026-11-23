@@ -57,11 +57,19 @@ impl Env for FakeEnv {
             .insert(key, (word & !mask) | ((bits << shift) & mask));
     }
 
-    fn alloc(&mut self, op: IrOp, _type_addr: u64, count: u16) -> u64 {
+    fn alloc(&mut self, op: IrOp, template: u64, count: u16) -> u64 {
         self.next += 0x100 + 8 * u64::from(count);
         let addr = 0x10_0000 + self.next;
         if op == IrOp::NEWITER {
             self.iterators.push(addr);
+        } else if op == IrOp::NEWJSDICT {
+            use objects::dict::Dict;
+            let entries = addr + Dict::INLINE_VALUES_OFFSET as u64;
+            self.store(addr + Dict::LITERAL_OWNER_OFFSET as u64, Width::W64, template);
+            self.store(addr + Dict::ENTRIES_OFFSET as u64, Width::W64, entries);
+            for word in 0..count {
+                self.store(entries + 8 * u64::from(word), Width::W64, Value::NONE.to_bits());
+            }
         } else {
             self.store(addr + 16, Width::W64, u64::from(count));
         }
@@ -213,6 +221,32 @@ snap 2 ins 0012 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
     let expected = Deep::Tuple(vec![Deep::Tuple(vec![Deep::Bits(int(7))])]);
     assert_eq!(deep_exit(&mut b, &y)[0], (1, expected));
     assert_eq!(deep_exit(&mut a, &x), deep_exit(&mut b, &y));
+}
+
+#[test]
+fn compact_dict_exit_reuses_the_template_and_restores_aliased_children() {
+    let tail = "0007 > dict NEWJSDICT K008 #1
+0008 ptr FLOAD 0007 dict.entries
+0009 ptr AREF 0008 K004
+0010 nil ASTORE 0009 0003
+snap 1 ins 0011 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0007 3:0003 ]
+0011 > nil NE 0002 K006
+snap 2 ins 0012 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+    let (plain, sunk, count) = traces(tail);
+    assert_eq!(count, 2, "the compact dict and its tuple child sink");
+    for ir in [&plain, &sunk] {
+        let mut env = FakeEnv::default();
+        env.store(CONFIG.base, Width::W64, int(7));
+        let exit = run(ir, &mut env);
+        let [a, alias, child] = exit.slots.as_slice() else { panic!("expected three slots") };
+        assert_eq!(a.bits, alias.bits);
+        let dict = Value::from_bits(a.bits).addr() as u64;
+        use objects::dict::Dict;
+        assert_eq!(env.load(dict + Dict::LITERAL_OWNER_OFFSET as u64, Width::W64), 0x1000);
+        assert_eq!(env.load(dict + Dict::INLINE_VALUES_OFFSET as u64, Width::W64), child.bits);
+        assert_eq!(deep(&mut env, child.bits), Deep::Tuple(vec![Deep::Bits(int(7))]));
+    }
 }
 
 #[test]

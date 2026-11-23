@@ -2791,6 +2791,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWTUPLE => ("alloc_tuple", ins.op1),
         IrOp::NEWLIST => ("alloc_list", ins.op1),
         IrOp::NEWDICT => ("alloc_dict_fields", ins.op2),
+        IrOp::NEWJSDICT => ("alloc_js_dict", ins.op2),
         // A fresh list or tuple iterator over op1 (`container::iter`).
         IrOp::NEWITER => ("new_iter", 0),
         IrOp::NEWSTR => ("str_copy", 0),
@@ -2809,7 +2810,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.evict_set(SCRATCH)?;
     // The inline fast path of a small tuple or instance (jit-ir.md §3.6), joining after the
     // helper call; it needs the result's register (an unused allocation keeps the helper).
-    let fast = inline_alloc_plan(cx.input.alloc, cx.ir, ins).filter(|_| dst.is_some());
+    let fast = inline_alloc_plan(cx.input.alloc, cx.ir, r).filter(|_| dst.is_some());
     let join = cx.be.e.addr();
     let result = gpr(target::RET_GPR);
     if let Some(dst) = dst {
@@ -2891,6 +2892,9 @@ fn alloc_slow_call(
         cx.call_arguments(&args, info.args)?;
         publish(cx, r)?;
         return Ok(cx.be.e.addr());
+    } else if ins.op() == IrOp::NEWJSDICT {
+        let template = cx.ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
+        cx.be.imm(gpr(args[1]), template)?;
     } else if ins.op() == IrOp::NEWOBJ {
         // The class is the raw address of the `KOBJ` type.
         let class = konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("NEWOBJ without a class"))?;

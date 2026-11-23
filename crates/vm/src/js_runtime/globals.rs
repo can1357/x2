@@ -85,6 +85,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
     put(rt, globals, "NaN", Value::from_f64(f64::NAN))?;
     put(rt, globals, "Infinity", Value::from_f64(f64::INFINITY))?;
     put(rt, globals, "globalThis", globals_value)?;
+    super::control::install_symbol(rt, globals)?;
     add_natives(rt, globals, GLOBAL_FUNCTIONS)?;
 
     let console = dict::new(rt)?;
@@ -112,6 +113,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
     put(rt, globals, "JSON", json)?;
 
     install_constructors(rt, globals)?;
+    super::typed_array::install(rt, globals)?;
     install_errors(rt, globals)?;
     for (key, ty) in [("Map", &JS_MAP_TYPE), ("Set", &JS_SET_TYPE)] {
         let ty = registered(rt, ty)?;
@@ -513,7 +515,7 @@ fn inspect_properties(rt: &mut Rt, value: Value, prefix: &str, depth: usize) -> 
 // Math.
 // ---------------------------------------------------------------------------------------
 
-static MATH_FUNCTIONS: &[MethodDef] = &[
+pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
     function("abs", math_abs),
     function("floor", math_floor),
     function("ceil", math_ceil),
@@ -567,14 +569,14 @@ fn rounding(rt: &mut Rt, args: &[Value], f: fn(f64) -> f64) -> PyResult<Value> {
     Ok(number_value(f(num_arg(rt, args, 0)?)))
 }
 
-fn math_abs(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_abs(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
     if value.is_int() {
         return Ok(int_value(value.as_int().abs()));
     }
     unary(rt, args, f64::abs)
 }
-fn math_floor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_floor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     rounding(rt, args, f64::floor)
 }
 fn math_ceil(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -589,14 +591,14 @@ fn math_round(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         if rounded == 0.0 && x < 0.0 { -0.0 } else { rounded }
     })
 }
-fn math_trunc(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_trunc(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     rounding(rt, args, f64::trunc)
 }
 fn math_sign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = num_arg(rt, args, 0)?;
     Ok(if x.is_nan() || x == 0.0 { Value::from_f64(x) } else { int_value(if x > 0.0 { 1 } else { -1 }) })
 }
-fn math_sqrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_sqrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     unary(rt, args, f64::sqrt)
 }
 fn math_cbrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -616,31 +618,36 @@ fn extreme(rt: &mut Rt, args: &[Value], max: bool) -> PyResult<Value> {
     let mut best = if max { f64::NEG_INFINITY } else { f64::INFINITY };
     for &value in args {
         let x = js_to_number(rt, value)?;
-        if x.is_nan() {
-            best = f64::NAN;
-        } else if !best.is_nan() {
-            let better = if max {
-                x > best || (x == 0.0 && best == 0.0 && best.is_sign_negative())
-            } else {
-                x < best || (x == 0.0 && best == 0.0 && x.is_sign_negative())
-            };
-            if better {
-                best = x;
-            }
-        }
+        best = extreme_step(best, x, max);
     }
     Ok(Value::from_f64(best))
 }
-fn math_min(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+/// One double reduction step, including NaN propagation and the signed-zero tie break.
+pub(super) fn extreme_step(best: f64, x: f64, max: bool) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if best.is_nan() {
+        return best;
+    }
+    let better = if max {
+        x > best || (x == 0.0 && best == 0.0 && best.is_sign_negative())
+    } else {
+        x < best || (x == 0.0 && best == 0.0 && x.is_sign_negative())
+    };
+    if better { x } else { best }
+}
+
+pub(super) fn math_min(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     extreme(rt, args, false)
 }
-fn math_max(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_max(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     extreme(rt, args, true)
 }
-fn math_sin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_sin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     unary(rt, args, f64::sin)
 }
-fn math_cos(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_cos(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     unary(rt, args, f64::cos)
 }
 fn math_tan(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -687,16 +694,16 @@ fn math_log10(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn math_log1p(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     unary(rt, args, f64::ln_1p)
 }
-fn math_clz32(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_clz32(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = js_to_uint32(rt, arg(args, 0))?;
     Ok(int_value(i64::from(x.leading_zeros())))
 }
-fn math_imul(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_imul(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let a = super::js_to_int32(rt, arg(args, 0))?;
     let b = super::js_to_int32(rt, arg(args, 1))?;
     Ok(int_value(i64::from(a.wrapping_mul(b))))
 }
-fn math_fround(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_fround(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let round: fn(f64) -> f64 = |x| f64::from(x as f32);
     unary(rt, args, round)
 }
@@ -737,10 +744,10 @@ fn math_random(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 // Object.
 // ---------------------------------------------------------------------------------------
 
-static OBJECT_STATICS: &[MethodDef] = &[
+pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     constructor(object_new),
     static_fn("keys", object_keys),
-    static_fn("getOwnPropertyNames", object_keys),
+    static_fn("getOwnPropertyNames", object_property_names),
     static_fn("values", object_values),
     static_fn("entries", object_entries),
     static_fn("assign", object_assign),
@@ -774,9 +781,19 @@ fn require_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
     Ok(value)
 }
 
-fn object_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn object_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
     Ok(own_keys(rt, obj)?.value(rt))
+}
+
+fn object_property_names(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    let keys = own_keys(rt, obj)?;
+    if Gc::<List>::exact(obj).is_some() {
+        let length = name(rt, "length")?;
+        list::append(rt, keys, length)?;
+    }
+    Ok(keys.value(rt))
 }
 
 fn object_values(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -886,6 +903,9 @@ const fn object_false(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 
 fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
+    if let Some(proto) = super::class_prototype::get_prototype_of(rt, obj)? {
+        return Ok(proto);
+    }
     if is_proto_dict(rt, obj) {
         return Ok(proto_dict_proto(rt, obj));
     }
@@ -960,7 +980,7 @@ fn array_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         let n = n as usize;
         let out = list::with_capacity(rt, n)?;
-        super::ops_helpers::resize_list(rt, out, n)?;
+        list::resize_js(rt, out, n)?;
         return Ok(out.value(rt));
     }
     list::from_slice(rt, args)
@@ -973,41 +993,43 @@ fn array_is_array(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn array_from(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let source = arg(args, 0);
     let map = arg(args, 1);
-    let out = list::with_capacity(rt, 0)?;
+    let this_arg = arg(args, 2);
+    if !map.is_undefined() && !is_callable(rt, map) {
+        return Err(type_error(rt, "Array.from mapper is not callable"));
+    }
     if source.is_none() || source.is_undefined() {
         return Err(type_error(rt, "Array.from requires an array-like or iterable object"));
     }
-    if let Some(text) = Gc::<Str>::exact(source) {
-        for cp in string::code_points(text) {
-            let piece = string::from_code_points(rt, &[cp])?;
-            list::append(rt, out, piece)?;
+    let method = super::control::iterator_property(rt, source)?;
+    // Preserve native iterable interop for Map, Set, typed arrays and Python objects.
+    let native = method.is_none() && !is_primitive(source) && !source.is_list()
+        && Gc::<Dict>::downcast(source).is_none();
+    let iterable = method.is_some_and(|value| !value.is_none() && !value.is_undefined()) || native;
+    abi::rooted(rt, 1, |rt, roots| {
+        let out = list::with_capacity(rt, Gc::<List>::downcast(source).map_or(0, list::len))?;
+        roots.set(0, out.value(rt));
+        let append = |rt: &mut Rt, item| {
+            let item = if map.is_undefined() {
+                item
+            } else {
+                let index = int_value(list::len(out) as i64);
+                super::call_this(rt, map, this_arg, &[item, index])?
+            };
+            list::append(rt, out, item)
+        };
+        if iterable {
+            super::control::for_each_value(rt, source, method, append)?;
+        } else {
+            let key = name(rt, "length")?;
+            let length = get_prop(rt, source, key)?;
+            let n = js_to_number(rt, length)?.clamp(0.0, 4_294_967_295.0) as usize;
+            for index in 0..n {
+                let value = super::ops_helpers::get_elem(rt, source, int_value(index as i64))?;
+                append(rt, value)?;
+            }
         }
-    } else if Gc::<Dict>::downcast(source).is_some() {
-        let length_key = name(rt, "length")?;
-        let length = get_prop(rt, source, length_key)?;
-        let n = js_to_number(rt, length)?;
-        let n = if n.is_nan() { 0 } else { n.clamp(0.0, 4_294_967_295.0) as usize };
-        for index in 0..n {
-            let value = super::ops_helpers::get_elem(rt, source, int_value(i64::try_from(index).unwrap_or(0)))?;
-            list::append(rt, out, value)?;
-        }
-    } else if is_primitive(source) {
-        return Ok(out.value(rt));
-    } else {
-        let iterator = container::iter(rt, source)?;
-        while let Some(item) = container::next(rt, iterator)? {
-            list::append(rt, out, item)?;
-        }
-    }
-    if !map.is_undefined() {
-        for index in 0..list::len(out) {
-            let item = list::item_at(out, index).unwrap_or(Value::UNDEFINED);
-            let at = int_value(i64::try_from(index).unwrap_or(0));
-            let mapped = call::call(rt, map, &[item, at], Value::NONE)?;
-            list::setitem(rt, out, at, mapped)?;
-        }
-    }
-    Ok(out.value(rt))
+        Ok(roots[0])
+    })
 }
 
 fn array_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

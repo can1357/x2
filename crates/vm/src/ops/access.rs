@@ -941,10 +941,10 @@ rt_path!(dict_or_deref(mapping: Value, name: Value, cell_index: usize) rt => {
         let desc = function.code().cells()[cell_index];
         let cell = match desc.source {
             // SAFETY: descriptor's slot is inside the frame.
-            CellSource::Slot(slot) => unsafe { *rt.th.base.add(slot as usize) },
+            CellSource::Slot(slot) | CellSource::LazySlot(slot) => unsafe { *rt.th.base.add(slot as usize) },
             CellSource::Closure(index) => tuple::item(Gc::<Tuple>::downcast(function.closure()).expect("closure"), index as usize),
         };
-        let value = Gc::<ClosureCell>::downcast(cell).expect("cell").get();
+        let value = Gc::<ClosureCell>::downcast(cell).map_or(cell, |boxed| boxed.get());
         if value.is_unbound() { return Err(rt.raise(Exc::NameError, format_args!("cannot access free variable '{}' where it is not associated with a value in enclosing scope", *Gc::<Str>::downcast(name).expect("name")))); }
         Ok(value)
     })(); to_abi(result)

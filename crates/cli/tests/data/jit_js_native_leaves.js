@@ -1,0 +1,157 @@
+function check(ok, what) { if (!ok) throw new Error(what); }
+
+function numberLeaves(n, x) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+        total += Math.sqrt(x) + Math.sin(0) + Math.cos(0);
+        total += Math.floor("2.9") + Math.abs(-x) + Math.trunc("-2.9");
+        total += Math.imul(-1, x) + Math.clz32(x) + Math.fround(16777217);
+    }
+    return total;
+}
+check(numberLeaves(100, 9) === 1677724800, "Math leaves");
+const sqrt = Math.sqrt;
+Math.sqrt = () => 50;
+check(numberLeaves(20, 9) === 335545900, "changed Math.sqrt");
+Math.sqrt = sqrt;
+
+function clz32Sum(n) {
+    let sum = 0;
+    for (let i = 0; i < n; ++i) sum += Math.clz32(i);
+    return sum;
+}
+check(clz32Sum(512) === 12287, "varying clz32 feeds integer arithmetic");
+
+function extrema(n, a, b) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+        const lo = Math.min(5, a, b, 2);
+        const hi = Math.max(-5, a, b);
+        if (1 / lo === -Infinity && 1 / hi === Infinity) total += 1;
+    }
+    return total;
+}
+check(extrema(100, -0, 0) === 100, "variadic Math signed zero");
+function coercedExtrema(n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+        total += Math.max("8", i % 7, 0) + Math.min("4", i % 4, "6", 8);
+    }
+    return total;
+}
+check(coercedExtrema(100) === 950, "variadic primitive coercion");
+check(Math.min() === Infinity && Math.max() === -Infinity, "empty Math extrema");
+check(Math.min(3, -2, 1, 2) === -2 && Math.max(3, -2, 1, 2) === 3, "integer extrema");
+check(Math.sqrt(-1) !== Math.sqrt(-1) && Math.max(0, NaN) !== Math.max(0, NaN), "NaN");
+check(1 / Math.sqrt(-0) === -Infinity && 1 / Math.trunc(-0.5) === -Infinity, "signed zero");
+check(Math.imul(4294967295, 2) === -2 && Math.clz32() === 32, "modulo ToInt32");
+
+function sqrtSite(n, value) {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += Math.sqrt(value);
+    return total;
+}
+check(sqrtSite(100, 16) === 400, "hot sqrt");
+let conversions = 0;
+const numeric = { valueOf() { conversions++; return 25; } };
+check(sqrtSite(20, numeric) === 100 && conversions === 20, "coercion executes once");
+const throwing = { valueOf() { conversions++; throw new Error("valueOf"); } };
+let caught = false;
+try { sqrtSite(20, throwing); } catch (e) { caught = true; }
+check(caught && conversions === 21, "throwing coercion runs once");
+
+function arrays(n) {
+    let good = 0;
+    for (let i = 0; i < n; i++) {
+        const a = [];
+        const empty = a.pop("ignored");
+        const zero = a.push();
+        const first = a.push(i, undefined, 2, 3);
+        const second = a.push(4, 5, 6, 7);
+        const last = a.pop();
+        const index = a.indexOf(undefined, -999);
+        const part = a.slice(-2, undefined, "ignored");
+        if (empty === undefined && zero === 0 && first === 4 && second === 8 && last === 7
+            && index === 1 && part.join(":") === "5:6") good++;
+    }
+    return good;
+}
+check(arrays(100) === 100, "array leaves");
+function joinSite(n, separator) {
+    let result;
+    const items = ["left", undefined, null, "right"];
+    for (let i = 0; i < n; i++) result = items.join(separator);
+    return result;
+}
+check(joinSite(100, "-") === "left---right", "array join");
+let joins = 0;
+const separator = { toString() { joins++; return ":"; } };
+check(joinSite(20, separator) === "left:::right" && joins === 20, "join coercion fallback");
+const originalJoin = Array.prototype.join;
+Array.prototype.join = () => "overridden";
+check(joinSite(20, "-") === "overridden", "array prototype mutation");
+Array.prototype.join = originalJoin;
+
+function strings(n, text) {
+    let good = 0;
+    for (let i = 0; i < n; i++) {
+        if (text.charCodeAt("1") === 0xd83d && text.codePointAt(1) === 0x1f600
+            && text.codePointAt(2) === 0xde00 && text.indexOf("b", 2) === 3
+            && text.slice(-3, -1) === "😀" && text.codePointAt(4) === undefined) good++;
+    }
+    return good;
+}
+check(strings(100, "a😀b") === 100, "UTF-16 string leaves");
+check("😀".charCodeAt(9) !== "😀".charCodeAt(9), "character lookup NaN");
+check("😀".slice(1, 2).charCodeAt(0) === 0xde00, "split surrogate");
+const charCodeAt = String.prototype.charCodeAt;
+String.prototype.charCodeAt = () => 7;
+check(strings(20, "a😀b") === 0, "string prototype mutation");
+String.prototype.charCodeAt = charCodeAt;
+
+function objectLeaves(n, object) {
+    let good = 0;
+    for (let i = 0; i < n; i++) {
+        const own = object.hasOwnProperty("x");
+        const key = Object.hasOwn(object, "y");
+        const keys = Object.keys(object);
+        if (own && key && keys.length === 2 && keys[0] === "x" && keys[1] === "y") good++;
+    }
+    return good;
+}
+const object = { x: 1, y: 2 };
+check(objectLeaves(100, object) === 100, "object leaves");
+const hasOwnProperty = Object.prototype.hasOwnProperty;
+Object.prototype.hasOwnProperty = () => false;
+check(objectLeaves(20, object) === 0, "object prototype mutation");
+Object.prototype.hasOwnProperty = hasOwnProperty;
+
+function collections(n, m, s, key) {
+    let good = 0;
+    for (let i = 0; i < n; i++) {
+        const put = m.set(key, i);
+        const present = m.has(key);
+        const read = m.get(key, "ignored");
+        const added = s.add(key, "ignored");
+        const member = s.has(key);
+        const removed = s.delete(key);
+        const missing = s.delete(key);
+        if (put === m && present && read === i && added === s && member && removed && !missing) good++;
+    }
+    return good;
+}
+const m = new Map();
+const s = new Set();
+check(collections(100, m, s, 12) === 100, "Map/Set numeric leaves");
+check(collections(100, m, s, "x") === 100, "Map/Set string leaves");
+check(collections(100, m, s, NaN) === 100, "Map/Set NaN leaves");
+m.set(-0, 7);
+check(m.get(0) === 7 && !m.has(999), "Map key normalization");
+check(!s.has(12) && m.get(999) === undefined, "Map/Set misses");
+const replacement = {
+    get() { return -1; },
+    set() { return this; },
+    has() { return true; }
+};
+check(collections(20, replacement, s, 12) === 0, "same-named non-native methods");
+console.log("native leaves ok");

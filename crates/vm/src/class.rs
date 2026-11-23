@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 use abi::{FUNC_SLOT, Value};
-use compiler::CellSource;
+use compiler::{CellSource, CodeFlags};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -169,6 +169,8 @@ fn build_in_namespace(
     forwarded: &mut abi::RootSlots<'_>,
     kwnames: Value,
 ) -> PyResult<Value> {
+    let js_class_body = function.code().has_flags(CodeFlags::JS)
+        && !function.code().has_flags(CodeFlags::OPTIMIZED);
     let prepare = vm.rt.name(Name::Prepare);
     let namespace = match attribute::getattr_opt(&mut vm.rt, meta, prepare)? {
         Some(prepare) => call::call_value(vm, prepare, &forwarded[..forwarded.len() - 1], kwnames)?,
@@ -219,6 +221,18 @@ fn build_in_namespace(
                 Exc::TypeError,
                 format_args!("__class__ set to {contents} defining {name} as {class}"),
             ));
+        }
+    }
+    if js_class_body && let Some(ty) = Gc::<Type>::downcast(class) {
+        let rt = &vm.rt;
+        let init = Gc::<Str>::exact(rt.name(Name::Init)).expect("interned __init__ name");
+        // A custom class factory may return an unrelated existing Python type.
+        if meta == rt.ty(BuiltinType::Type).value(rt)
+            || Gc::<Dict>::downcast(namespace)
+                .and_then(|ns| dict::get_str(ns, init))
+                .is_some_and(|init_value| mro::own_attribute(ty, init) == Some(init_value))
+        {
+            crate::js_runtime::mark_class(rt, ty);
         }
     }
     Ok(class)

@@ -206,6 +206,17 @@ fn intern_spelling(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     intern(rt, Gc::downcast(value).expect("string constructor"))
 }
 
+/// Look up the canonical spelling without inserting/allocating (e.g. for a bounded
+/// dynamic shape edge keyed by an interned name).
+pub(crate) fn existing(rt: &Rt, text: Gc<Str>) -> Option<Value> {
+    if string::is_interned(text) {
+        return Some(text.value(rt));
+    }
+    rt.shared().interned.find(string::hash(rt, text), |candidate| {
+        string::eq(text, Gc::<Str>::downcast(candidate).expect("interned string"))
+    })
+}
+
 /// Return the canonical exact string and ensure its content hash is cached.
 pub fn intern(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
     let value = string::exact(rt, text)?;

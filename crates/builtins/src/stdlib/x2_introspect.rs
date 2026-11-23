@@ -148,6 +148,7 @@ fn write_header(out: &mut String, listing: &CodeListing, consts: &[String]) -> f
             write!(out, "U{i} {} ", Text(&listing.cells()[i]))?;
             match cell.source {
                 CellSource::Slot(slot) => write!(out, "slot r{slot}")?,
+                CellSource::LazySlot(slot) => write!(out, "lazy slot r{slot}")?,
                 CellSource::Closure(index) => write!(out, "closure {index}")?,
             }
         }

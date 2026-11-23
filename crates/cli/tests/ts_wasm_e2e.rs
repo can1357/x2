@@ -85,6 +85,243 @@ function check(cond: boolean, label: string): void {
 }
 "#;
 
+#[test]
+fn js_array_elisions_reflection_and_inherited_indices() {
+    let s = Scratch::new("array_elisions");
+    let script = s.write("array_elisions.js", r#"
+function check(ok, label) { if (!ok) throw new Error(label); }
+const a = [,undefined,,];
+check(a.length === 3 && Object.keys(a).join() === "1", "literal elisions");
+check(a.hasOwnProperty(1) && !a.hasOwnProperty(2), "undefined is present");
+check(Object.hasOwn(a,"length") && !a.propertyIsEnumerable("length"), "length descriptor");
+check(Object.getOwnPropertyNames(a).join() === "1,length", "own names");
+check(!(0 in a) && a[0] === undefined, "missing");
+Array.prototype[0] = "array";
+Object.prototype[2] = undefined;
+Object.prototype[8] = 81;
+check(a[0] === "array" && (0 in a) && !Object.hasOwn(a,0), "array prototype");
+check(a[2] === undefined && (2 in a) && !Object.hasOwn(a,2), "inherited undefined");
+check(a[8] === 81 && (8 in a) && a.length === 3, "prototype past length");
+const b = [,...a,,];
+check(b.length === 5 && Object.keys(b).join() === "1,2,3" && b[1] === "array", "spread densifies only source");
+let keys = "";
+for (const k in a) keys += k + ",";
+check(keys === "1,0,2,8,", "enumerate own and inherited once: " + keys);
+a[0] = undefined;
+check(a[0] === undefined && Object.hasOwn(a,0), "shadow with own undefined");
+delete a[0];
+check(a[0] === "array" && a.length === 3 && !Object.hasOwn(a,0), "delete reveals prototype");
+a.length = 1;
+a[5] = "tail";
+check(a.length === 6 && Object.keys(a).join() === "5" && !(1 in a), "truncate and gap growth");
+delete Array.prototype[0];
+delete Object.prototype[2];
+delete Object.prototype[8];
+const c = Array(3);
+const copied = Array.from(c, (v, i) => {
+    if (i === 0) { c[2] = "later"; c[3] = "new"; }
+    return v;
+});
+check(Object.keys(copied).join() === "0,1,2,3" && copied[2] === "later" && copied[3] === "new", "live Array.from");
+function snapshot() {
+    let x = [7];
+    x = [, ...x, ,];
+    return x.length === 3 && x[1] === 7 && !(2 in x);
+}
+check(snapshot(), "spread reads old target");
+console.log("sparse indices ok");
+"#);
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "sparse indices ok\n", "{flags:?}");
+    }
+}
+
+#[test]
+fn javascript_number_typed_arrays() {
+    let s = Scratch::new("typed_arrays");
+    let script = s.write(
+        "typed_arrays.js",
+        r#"
+function check(cond, label) { if (!cond) throw new Error(label); }
+const signed = new Int8Array([255, -130, 2.9]);
+check(signed.length === 3 && signed[0] === -1 && signed[1] === 126 && signed[2] === 2, "signed 8");
+check(new Int16Array([65535])[0] === -1 && new Uint16Array([-1])[0] === 65535, "16 bit");
+check(new Int32Array([2147483648])[0] === -2147483648 && new Uint32Array([-1])[0] === 4294967295, "32 bit");
+const a = new Uint8Array({length: 2.9, 0: "258", 1: true});
+check(a.byteLength === 2 && a.byteOffset === 0 && a.BYTES_PER_ELEMENT === 1, "metadata");
+check(Int16Array.BYTES_PER_ELEMENT === 2 && Float32Array.prototype.BYTES_PER_ELEMENT === 4, "static widths");
+check(a instanceof Uint8Array && a.constructor === Uint8Array && a.length === 2 && a[0] === 2 && a[1] === 1, "array-like");
+const copy = new Uint8Array(a);
+const widened = new Uint16Array(a);
+a[0] = 4;
+check(copy[0] === 2 && widened[0] === 2 && [...a].join() === "4,1", "copies and iteration");
+const clamp = new Uint8ClampedArray([-1, 0.5, 1.5, 2.5, 3.5, 255.9, NaN, Infinity]);
+check([...clamp].join() === "0,0,2,2,4,255,0,255", "clamp ties to even");
+const f32 = new Float32Array([16777217, -0, NaN, Infinity]);
+const f64 = new Float64Array(f32);
+check(f32[0] === 16777216 && 1 / f32[1] === -Infinity && f32[2] !== f32[2], "float32");
+check(f64.byteLength === 32 && f64[0] === 16777216 && f64[3] === Infinity, "float64");
+const sparse = [4, ,];
+Array.prototype[1] = 71;
+check(new Float64Array(sparse)[1] === 71, "inherited array element");
+delete Array.prototype[1];
+const sparseFloat = new Float64Array(sparse);
+check(sparseFloat[1] !== sparseFloat[1], "array hole converts from undefined");
+let coerced = 0;
+const value = {valueOf() { ++coerced; return 257; }};
+a[-1] = value;
+a[1.5] = value;
+a["-0"] = value;
+a[2] = value;
+a["1e-7"] = value;
+a[-0] = value;
+check(coerced === 6 && a[0] === 1 && a[2] === undefined && a["-0"] === undefined && a[1.5] === undefined, "integer exotic indices");
+a["01"] = value;
+a["1.0"] = 5;
+check(a["01"] === value && a["1.0"] === 5 && coerced === 6, "ordinary property spellings");
+check((1 in a) && !("2" in a) && Object.keys(a).join() === "0,1,01,1.0", "own keys");
+check(delete a["2"] && !(delete a[1]) && delete a["01"] && !("01" in a), "deletion");
+check(new Uint8Array("3").length === 3 && new Uint8Array(-0.9).length === 0, "ToIndex");
+let badLength = false, needsNew = false, rejectsBigInt = false;
+try { new Uint8Array(-1); } catch (e) { badLength = e instanceof RangeError; }
+check(badLength, "negative length throws RangeError");
+try { Uint8Array(1); } catch (e) { needsNew = e instanceof TypeError; }
+check(needsNew, "calling without new throws TypeError");
+const big = 18446744073709551617n;
+try { a[100] = big; } catch (e) { rejectsBigInt = e instanceof TypeError; }
+check(rejectsBigInt, "out-of-bounds Number TypedArray store rejects BigInt");
+console.log("typed arrays ok");
+"#,
+    );
+    let (stdout, _) = run_ok(&["--gc-stress", "--gc-verify"], &script);
+    assert_eq!(stdout, "typed arrays ok\n");
+}
+
+#[test]
+fn js_constant_forms_and_updates_preserve_order_in_all_tiers() {
+    let s = Scratch::new("const_forms");
+    s.write(
+        "index_host.py",
+        r"class Indexed:
+    def __init__(self):
+        self.key = None
+    def __getitem__(self, key):
+        self.key = key
+        return 8
+    def __setitem__(self, key, value):
+        assert key is self.key
+        self.result = value
+
+box = Indexed()
+",
+    );
+    use std::fmt::Write as _;
+    let mut seed_loads = String::new();
+    for i in 0..260 {
+        writeln!(seed_loads, "    sink('seed{i}');").unwrap();
+    }
+    let body = r#"
+import * as host from "./index_host";
+
+function hot(sink: any) {
+    // SEEDS
+    let sum = 0;
+    for (let i = 0; 200 > i; ++i) {
+        if (i < 50) sum += 3 - i;
+        else sum += i - 2;
+    }
+    return sum;
+}
+check(hot(() => undefined) === 17300, "hot asymmetric operations with wide constants");
+
+function strings(x: any) {
+    check("💡" + x === "💡4" && x + "💡" === "4💡", "operand order");
+    check(8 / x === 2 && x / 8 === 0.5, "asymmetric division");
+}
+strings(4);
+let order = "";
+const left = { valueOf() { order += "l"; return 4; } };
+const right = { valueOf() { order += "r"; return 3; } };
+if (!(left > right)) throw new Error("relational comparison");
+check(order === "lr", "relational coercion order");
+let zero = -0;
+const oldZero = zero++;
+check(1 / oldZero === -Infinity && zero === 1, "postfix signed zero");
+let invalid: any = "no number";
+const oldInvalid = invalid--;
+check(oldInvalid !== oldInvalid && invalid !== invalid, "postfix NaN");
+
+let keyCalls = 0;
+let valueCalls = 0;
+const key: any = { toString() { return ++keyCalls === 1 ? "a" : "b"; } };
+const o: any = { a: { valueOf() { valueCalls++; return "-0"; } }, b: 17 };
+let receiverReads = 0;
+let keyReads = 0;
+function readReceiver() { receiverReads++; return o; }
+function readKey() { keyReads++; return key; }
+const old = readReceiver()[readKey()]++;
+check(1 / old === -Infinity && typeof o.a === "object" && o.b === 1, "recoerce key on store");
+check(keyCalls === 2 && valueCalls === 1 && receiverReads === 1 && keyReads === 1,
+      "evaluate target and coerce numeric value once; coerce key on each access");
+check(++o.b === 2 && o.b-- === 2 && o.b === 1, "prefix and postfix");
+
+let effects = "";
+const ordered = { x: 3 };
+const orderedKey = { toString() { effects += "K"; return "x"; } };
+function orderedTarget() { effects += "O"; return ordered; }
+function orderedIndex() { effects += "I"; return orderedKey; }
+function orderedRhs() { effects += "R"; ordered.x = 100; return 4; }
+const compound = orderedTarget()[orderedIndex()] += orderedRhs();
+const postfix = orderedTarget()[orderedIndex()]++;
+const prefix = ++orderedTarget()[orderedIndex()];
+const assigned = orderedTarget()[orderedIndex()] = orderedRhs();
+const skipped = orderedTarget()[orderedIndex()] ||= orderedRhs();
+ordered.x = 0;
+const taken = orderedTarget()[orderedIndex()] ||= orderedRhs();
+check(effects === "OIKRKOIKKOIKKOIRKOIKOIKRK", "computed reference evaluation order");
+check(compound === 7 && postfix === 7 && prefix === 9 && assigned === 4 &&
+      skipped === 4 && taken === 4 && ordered.x === 4, "computed reference results");
+
+let k = "a";
+const box: any = { a: "first", b: "second" };
+box[k] = (k = "b");
+check(box.a === "b" && box.b === "second", "computed write snapshots key");
+k = "a";
+box[k] += (k = "c");
+check(box.a === "bc" && box.c === undefined, "compound write snapshots key");
+
+function storeAndCall(receiver: any, value: any, other: any) {
+    receiver.x = value;
+    return receiver.read((receiver = other, 1));
+}
+const receiver = { x: 0, read(arg: number) { return this.x + arg; } };
+check(storeAndCall(receiver, 7, {x: 99}) === 8, "method snapshots receiver");
+check(receiver["read"](2) === 9, "computed method receiver");
+
+const foreign = host.box;
+const previous = foreign[key]++;
+check(previous === 8 && foreign.result === 9 && keyCalls === 2, "Python index passthrough");
+console.log("constant forms ok");
+"#;
+    let script = s.write(
+        "const_forms.ts",
+        format!("{CHECK}{}", body.replace("    // SEEDS", &seed_loads)),
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "constant forms ok\n", "{flags:?}");
+    }
+}
+
 const CORE: &str = r#"
 interface Point { x: number; y: number; }
 type Pair<A, B> = [A, B];
@@ -181,11 +418,279 @@ console.log("core ok");
 "#;
 
 #[test]
+fn typescript_control_flow_iterator_and_capture_semantics() {
+    let s = Scratch::new("control_flow");
+    let script = s.write("control.ts", format!("{CHECK}{}", r#"
+let events = "";
+function mark(label, value) { events += label; return value; }
+function select(v) {
+    switch (v) {
+        case 5: return "five";
+        case false: return "false";
+        case -0: return "zero";
+        case 0: return "duplicate";
+        case "0": return "string";
+        case mark("t", 6): return "six";
+        case "😀": return "astral";
+        default: events += "d";
+        case 7: events += "f"; break;
+        case 8: return "eight";
+        case null: return "null";
+    }
+    return "end";
+}
+check(select(0) === "zero" && select("0") === "string" && events === "", "first static match without effects");
+check(select(false) === "false" && select(6) === "six" && events === "t", "strict types and effectful case");
+events = "";
+check(select("😀") === "astral" && select(null) === "null" && events === "tt", "typed lookup after effect");
+events = "";
+check(select(99) === "end" && events === "tdf", "default fallthrough");
+
+const [a, b] = [1, 2, 3];
+const [short, missing, ...none] = [4];
+const [firstChar, nextChar] = "😀é";
+check(a === 1 && b === 2 && short === 4 && missing === undefined && none.length === 0, "short/extra/rest");
+check(firstChar === "😀" && nextChar === "é", "string iterator code points");
+
+let calls = "";
+const custom = {
+    [Symbol.iterator]() {
+        calls += "i";
+        let index = 0;
+        return {
+            next() {
+                ++index;
+                calls += index;
+                return { done: index > 3, get value() { calls += "v"; return index; } };
+            },
+            return() { calls += "r"; return {}; }
+        };
+    }
+};
+const [, second] = custom;
+check(second === 2 && calls === "i12vr", "elision does not read value, partial pattern closes");
+calls = "";
+const [head, ...tail] = custom;
+check(head === 1 && tail.join() === "2,3" && calls === "i1v2v3v4", "rest drains without close");
+calls = "";
+let noniterable;
+try { [noniterable] = {0: 4}; } catch (e) { noniterable = e instanceof TypeError; }
+check(noniterable, "plain object is not iterable");
+
+const target = {};
+const keyRef = {toString() { calls += "s"; return "x"; }};
+function targetKey() { calls += "k"; return keyRef; }
+[target[targetKey()]] = custom;
+check(target.x === 1 && calls === "ik1vsr", "assignment captures target before step, then coerces key at store");
+calls = "";
+for (const value of custom) {
+    if (value === 1) continue;
+    break;
+}
+check(calls === "i1v2vr", "for-of exits close except same-loop continue");
+
+const abortToken = {};
+let seen;
+function* yieldsUndefined() {
+    try { yield undefined; yield 4; }
+    finally { calls += "g"; }
+}
+try {
+    const [unused = (() => { throw abortToken; })()] = yieldsUndefined();
+} catch (e) { seen = e; }
+check(seen === abortToken && calls.endsWith("g"), "abrupt default closes and preserves exception");
+const grown = [undefined];
+const [initial = (grown.push(9), 8), later] = grown;
+const empty = [];
+const [done = (empty.push(9), 8), sticky] = empty;
+check(initial === 8 && later === 9 && done === 8 && sticky === undefined, "live iteration with sticky exhaustion");
+
+const original = Array.prototype[Symbol.iterator];
+check(original === Array.prototype.values, "builtin iterator identity");
+Array.prototype[Symbol.iterator] = function* () { yield 20; };
+const [overridden] = [1, 2];
+Array.prototype[Symbol.iterator] = original;
+const own = [1, 2];
+own[Symbol.iterator] = function* () { yield 30; };
+const [customOwn] = own;
+delete own[Symbol.iterator];
+const [restored] = own;
+check(overridden === 20 && customOwn === 30 && restored === 1, "prototype and own iterator overrides");
+
+const moving = {a: 0, b: 0, c: 0};
+const visited = [];
+for (const key in moving) {
+    visited.push(key);
+    if (key === "a") { delete moving.b; moving.d = 0; }
+}
+check(visited.join() === "a,c", "for-in skips deletions and additions");
+const inherited = Object.create({hidden: 1, duplicate: 2});
+inherited.first = 1;
+inherited.hidden = 2;
+inherited.duplicate = 3;
+let inheritedKeys = "";
+for (const key in inherited) {
+    if (key === "first") delete inherited.hidden;
+    inheritedKeys += key + ",";
+}
+check(inheritedKeys === "first,duplicate,hidden,", "deleted own key no longer hides prototype key");
+let numericKeys = "";
+for (const key in {"10": 0, a: 0, "2": 0}) numericKeys += key + ",";
+check(numericKeys === "2,10,a,", "numeric key order");
+
+const sparse = [0, undefined, 2];
+Array.prototype[2] = 17;
+let sparseKeys = "";
+for (const key in sparse) {
+    if (key === "0") delete sparse[2];
+    sparseKeys += key + ",";
+}
+let sparseValues = "";
+for (const value of sparse) sparseValues += value + ",";
+delete Array.prototype[2];
+check(sparseKeys === "0,1,2," && sparseValues === "0,undefined,17,", "live sparse inherited key and value");
+
+let initClosure;
+const refs = [];
+for (let i = 0, initial = () => i; i < 20; ++i) {
+    if (i === 0) { initClosure = initial; i = 1; }
+    if (i % 3 === 1) refs.push(() => i);
+}
+check(initClosure() === 0 && refs.map(f => f()).join() === "1,4,7,10,13,16,19", "separate initializer and iteration cells");
+const loopRefs = [];
+for (const x of [11, 12]) loopRefs.push(() => x);
+for (const key in {a: 1, b: 2}) loopRefs.push(() => key);
+check(loopRefs.map(f => f()).join() === "11,12,a,b", "for-each capture is per iteration");
+const shadow = [1];
+let tdz = false;
+try { for (let shadow of shadow) { } } catch (e) { tdz = e instanceof ReferenceError; }
+check(tdz, "lexical loop RHS sees its own TDZ");
+
+class SubError extends Error { }
+const failure = new SubError("detail");
+let caught;
+try { throw failure; } catch (e) { caught = e; }
+check(caught === failure && caught instanceof SubError, "throw preserves Error subclass identity");
+function shadowedError() {
+    const Error = function () { return abortToken; };
+    try { throw new Error(); } catch (e) { return e; }
+}
+check(shadowedError() === abortToken, "shadowed Error and constructor replacement");
+const thrown = {toString() { throw "wrong"; }};
+try { throw thrown; } catch (e) { caught = e; }
+check(caught === thrown, "throw does not coerce arbitrary object");
+console.log("control ok");
+"#));
+    for flags in [
+        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (stdout, _) = run_ok(flags, &script);
+        assert_eq!(stdout, "control ok\n");
+    }
+}
+
+#[test]
 fn typescript_core_language_and_type_erasure() {
     let s = Scratch::new("core");
     let script = s.write("core.ts", format!("{CHECK}{CORE}"));
     let (stdout, _) = run_ok(&[], &script);
     assert_eq!(stdout, "core ok\n");
+}
+
+#[test]
+fn typescript_object_literal_shapes_and_spread_semantics() {
+    let s = Scratch::new("object_literals");
+    let script = s.write(
+        "objects.ts",
+        format!("{CHECK}{}", r#"
+let log = "";
+function mark(label, value) { log += label; return value; }
+function literal(v) {
+    return {a: mark("a", v), ...{b() { return this.a; }, 2: mark("b", 2), a: mark("c", v + 1)}, a: mark("d", v + 2)};
+}
+const first = literal(1), second = literal(4);
+check(first.b() === 3 && second.b() === 6 && first.b !== second.b, "method and static spread shape");
+check(log === "abcdabcd" && Object.keys(first).join() === "2,a,b", "static spread evaluation and overwrite order");
+
+const key = {toString() { return mark("k", "computed"); }};
+log = "";
+const computed = {[key]: mark("v", 8), ["m"]() { return this.computed; }};
+check(computed.m() === 8 && computed.m.name === "m" && log === "kv", "computed key evaluation");
+
+log = "";
+let source;
+source = {
+    omitted: 8,
+    get 10() { return mark("a", 10); },
+    get 2() { delete source.omitted; source.added = 6; return mark("b", 2); },
+    get z() { return mark("c", {value: 4}); }
+};
+const copy = {x: 1, ...source, x: 7, ...null, ...undefined, ...false};
+check(log === "bac" && copy.z.value === 4 && copy.x === 7, "getters once and in JS own-key order");
+check(Object.keys(copy).join() === "2,10,x,z", "spread snapshots keys before getters");
+
+let hits = 0;
+const proto = {
+    get x() { hits++; return this.backing; },
+    set x(v) { hits += 10; this.backing = v + 1; }
+};
+const inherited = {__proto__: proto, backing: 0};
+let sum = 0;
+for (let i = 0; i < 128; i++) { inherited.x = i; sum += inherited.x; }
+check(hits === 1408 && sum === 8256 && !Object.hasOwn(inherited, "x"), "inherited accessor receiver");
+check("x" in inherited && hits === 1408, "presence does not evaluate a getter");
+check(Object.keys({...inherited}).join() === "backing", "spread does not copy inherited properties");
+const fallback = {["__proto__"]: 9, "__proto__": null, a: 1, a: 7};
+check(Object.getPrototypeOf(fallback) === null && fallback.__proto__ === 9 && fallback.a === 7,
+      "prototype setter is distinct from a computed key");
+const __proto__ = proto;
+check(Object.getPrototypeOf({__proto__: __proto__}) === proto &&
+      Object.hasOwn({__proto__}, "__proto__"), "proto shorthand is an own property");
+const initialized = {__proto__: proto, ...{x: 5}};
+const replaced = {get x() { return mark("bad", 1); }, ...{x: 7}};
+const reset = {get x() { return 3; }, x: 1, set x(v) { this.backing = v; }};
+reset.x = 5;
+check(initialized.x === 5 && hits === 1408 && replaced.x === 7 && log === "bac" &&
+      reset.x === undefined && reset.backing === 5, "definitions replace accessor descriptors without calling setters");
+
+const sparse = {...[, undefined, 3]};
+const text = {..."😀"};
+check(Object.keys(sparse).join() === "1,2" && sparse[1] === undefined &&
+      text[0].charCodeAt(0) === 0xd83d && text[1].charCodeAt(0) === 0xde00, "sparse and UTF-16 spread");
+const symbol = {...{[Symbol.iterator]() { return 10; }}};
+check(symbol[Symbol.iterator]() === 10 && Object.keys(symbol).length === 0, "spread preserves a symbol key");
+
+function previous() {
+    let value = {a: 42};
+    const input = {a: 3};
+    value = {...input, previous: value.a};
+    return value.previous;
+}
+check(previous() === 42, "literal initialization does not set assignment target early");
+console.log("object literals ok");
+"#),
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=on", "--jit-hotloop=4"][..],
+        &["--jit=off", "--baseline=always"][..],
+    ] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "object literals ok\n", "{flags:?}");
+    }
+
+    let dump = s.write("shape.js", "function make(x) { return {a: x, ...{b() { return this.a; }, a: x + 1}}; }");
+    let (stdout, stderr) = run_ok(&["--dump=bc"], &dump);
+    let listing = format!("{stdout}{stderr}");
+    assert_eq!(listing.matches("JS_BUILD_OBJECT").count(), 1, "{listing}");
+    assert!(!listing.contains("JsObjectSpread"), "{listing}");
+
+    let invalid = s.write("duplicate_proto.js", "const x = {__proto__: null, '__proto__': {}};");
+    let output = run(&[], &invalid, &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Duplicate __proto__"));
 }
 
 const SEMANTICS: &str = r##"
@@ -260,11 +765,545 @@ fn js_semantics_not_python_semantics() {
     assert_eq!(stdout, "semantics ok\n");
 }
 
+#[test]
+fn js_function_prototype_is_available_before_construction() {
+    let s = Scratch::new("function_prototype");
+    let script = s.write(
+        "function_prototype.js",
+        r#"
+function check(cond, label) { if (!cond) throw new Error(label); }
+function Packet(x) { this.x = x; }
+const key = "proto" + "type";
+const initial = Packet[key];
+Packet.prototype.read = function () { return this.x + 1; };
+check(initial === Packet.prototype && Object.hasOwn(Packet, key), "stable own prototype");
+function make(Ctor, x) { return new Ctor(x); }
+const first = make(Packet, 10);
+let sum = 0;
+for (let i = 0; i < 32; ++i) sum += make(Packet, i).read();
+check(sum === 528 && first instanceof Packet, "new uses the lazily installed prototype");
+
+const replacement = { read() { return this.x + 100; } };
+Packet.prototype = replacement;
+const next = make(Packet, 10);
+check(Packet[key] === replacement && next.read() === 110 && next instanceof Packet,
+    "future construction uses the live replacement");
+check(first.read() === 11 && !(first instanceof Packet), "old instances keep their prototype");
+
+const overridden = function () {};
+Object.defineProperty(overridden, key, { value: replacement });
+check(overridden.prototype === replacement, "preexisting prototype value wins");
+overridden.prototype = 42;
+check(Object.getPrototypeOf(new overridden()) === Object.prototype && overridden.prototype === 42,
+    "a primitive replacement is not rewritten");
+const Other = function () {};
+check(Other.prototype !== initial && Other.prototype === Other.prototype, "per-function identity");
+
+const arrow = () => {};
+const obj = { method() { return this; } };
+async function asyncFunction() {}
+function* generator() {}
+check(arrow.prototype === undefined && obj.method.prototype === undefined &&
+    asyncFunction.prototype === undefined && obj.method() === obj, "nonconstructor reads");
+for (const f of [arrow, obj.method, asyncFunction, generator]) {
+    let rejected = false;
+    try { new f(); } catch (e) { rejected = e instanceof TypeError; }
+    check(rejected, "nonconstructor new");
+}
+console.log("function prototype ok");
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "function prototype ok\n", "{flags:?}");
+    }
+}
+
+#[test]
+fn python_native_list_mutations_after_dense_to_sparse_transition() {
+    let s = Scratch::new("py_sparse_list_writes");
+    s.write(
+        "writers.py",
+        r#"
+def write(rows, index, value):
+    for row in rows:
+        row[0] = value
+        row[index] = value
+        row[2:5] = row[2:5][::-1]
+        row.pop()
+        row.append(value)
+"#,
+    );
+    let script = s.write(
+        "sparse.js",
+        r#"
+import * as writers from "./writers";
+const rows = [];
+for (let i = 0; i < 128; ++i) rows.push([0, 1, 2, 3, 4, 5, 6]);
+const row = [0, 1, 2, 3, 4, 5, 6];
+for (const i of [0, 1, 2, 5, 6]) delete row[i];
+rows.push(row);
+writers.write(rows, 1, undefined);
+for (const i of [0, 1, 4, 6]) {
+    if (!(i in row) || row[i] !== undefined) throw new Error("missing own item " + i);
+}
+if (row[2] !== 4 || row[3] !== 3 || 5 in row) throw new Error("wrong range");
+console.log("ok");
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=off", "--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "ok\n", "{flags:?}");
+    }
+}
+
+#[test]
+fn js_sparse_array_copy_mutation_iteration_and_json() {
+    let s = Scratch::new("sparse_array_library");
+    let script = s.write("sparse.ts", format!("{CHECK}{}", r#"
+const a = new Array(5);
+a[2] = undefined;
+a[4] = 3;
+check(a.includes(undefined) && a.indexOf(undefined) === 2 && a.lastIndexOf(undefined) === 2, "search");
+Array.prototype[1] = 7;
+const copied = a.slice();
+const combined = a.concat(a);
+const flat = [a].flat();
+const fm = a.flatMap((x) => [, x]);
+check(a.at(1) === 7 && a.indexOf(7) === 1 && a.join("/") === "/7///3", "inherited read");
+check(flat.join() === "7,,3" && fm.join() === "7,,3", "flatten ignores holes");
+check(JSON.stringify(a) === "[null,7,null,null,3]", "inherited JSON element");
+delete Array.prototype[1];
+check(copied.length === 5 && !(0 in copied) && copied[1] === 7 && (2 in copied) && !(3 in copied), "slice");
+check(combined.length === 10 && !(5 in combined) && combined[6] === 7 && (7 in combined), "concat");
+const overlap = [1, , undefined, 4];
+overlap.copyWithin(1, 0, 3);
+check(overlap[1] === 1 && !(2 in overlap) && (3 in overlap) && overlap[3] === undefined, "overlapping copy");
+
+const moving = [, 2, , 4];
+Array.prototype[0] = 8;
+moving.reverse();
+check(moving.pop() === 8, "reverse copies inherited first");
+delete Array.prototype[0];
+const removed = moving.splice(0, 2, 9);
+check(removed.length === 2 && removed[0] === 4 && !(1 in removed), "removed holes");
+check(moving.join() === "9,2", "splice shifts present elements");
+const shifted = [, , 3];
+Array.prototype[1] = 6;
+check(shifted.shift() === undefined && shifted[0] === 6, "shift reads inherited");
+delete shifted[1];
+shifted.unshift(4);
+delete Array.prototype[1];
+check(shifted.length === 3 && shifted.join() === "4,6,6", "unshift moves inherited value");
+const fill = new Array(3);
+fill.fill(undefined, 1, 2);
+check(!(0 in fill) && (1 in fill) && !(2 in fill), "fill creates own undefined");
+const sorted = [, 3, undefined, , 1];
+sorted.sort((x, y) => { sorted[5] = 8; return x - y; });
+check(sorted.length === 6 && sorted[0] === 1 && sorted[1] === 3 && (2 in sorted)
+      && sorted[2] === undefined && !(3 in sorted) && !(4 in sorted) && sorted[5] === 8, "sort writeback");
+
+const source = [1, , 3];
+const iter = source.entries();
+check(iter.next().value.join() === "0,1", "first entry");
+Array.prototype[1] = 9;
+check(iter.next().value.join() === "1,9", "live inherited entry");
+source.length = 2;
+check(iter.next().done, "truncated iterator");
+source.push(5);
+check(iter.next().done, "done is sticky");
+const from = Array.from(source, (x, i) => { if (i === 0) source[2] = 6; return x; });
+delete Array.prototype[1];
+check(from.join() === "1,9,6" && (1 in from), "Array.from live map");
+const live = [1, 2, 3];
+check(JSON.stringify(live, (key, v) => {
+    if (key === "0") { delete live[1]; live[2] = 8; live[3] = 4; }
+    return v;
+}) === "[1,null,8]", "JSON captures length, not values");
+const revived = JSON.parse("[1,2,3]", (k, v) => k === "1" ? undefined : v);
+check(revived.length === 3 && !(1 in revived), "reviver deletes index");
+console.log("sparse array library ok");
+"#));
+    for flags in [
+        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=off", "--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=4"][..],
+    ] {
+        let (out, err) = run_ok(flags, &script);
+        assert_eq!(out, "sparse array library ok\n", "{flags:?}: {err}");
+    }
+}
+
+#[test]
+fn js_array_callbacks_read_live_values_at_captured_indices() {
+    let s = Scratch::new("js_array_callbacks");
+    let script = s.write(
+        "callbacks.ts",
+        format!(
+            "{CHECK}{}",
+            r#"
+const holes = [1, , 3, 4] as any[];
+let visits = "";
+const mapped = holes.map((v, i, source) => {
+    visits += i;
+    if (i === 0) {
+        delete source[2];
+        source[3] = undefined;
+        source.push(5);
+    }
+    return v === undefined ? 9 : v;
+});
+check(visits === "03" && mapped.length === 4, "map captures length and skips holes");
+check(!(1 in mapped) && !(2 in mapped) && (3 in holes) && mapped[3] === 9,
+      "holes differ from a present undefined");
+let found = "";
+holes.find((v, i) => { found += i; return false; });
+check(found === "01234", "find visits holes");
+
+const evolving = [10, 20, 30, 40];
+const receiver = { total: 1 };
+let seen = "";
+evolving.forEach(function(this: any, value, index, source) {
+    this.total += value;
+    seen += index;
+    if (index === 0) {
+        source[1] = 5;
+        source.length = 3;
+    }
+    if (index === 1) {
+        source[2] = 6;
+        source.push(7, 8);
+    }
+}, receiver);
+check(seen === "0123" && receiver.total === 29, "forEach observes shrink, regrowth and thisArg");
+
+const protoRead = [1, 2, 3];
+let inherited = "";
+protoRead.forEach((value, index, source) => {
+    inherited += `${index}:${value};`;
+    if (index === 0) {
+        source.length = 1;
+        Array.prototype[2] = 12;
+    }
+});
+delete Array.prototype[2];
+check(inherited === "0:1;2:12;", "inheritance after shrinking");
+
+const some = [0, 1, 2];
+check(!some.some((value, i, a) => { a.length = 1; return i !== 0; }), "some skips truncated slots");
+const every = [1, 2, 3];
+check(every.every((value, i, a) => { a.length = 1; return value === 1; }), "every skips truncated slots");
+const find = [0, 1, 2];
+check(find.findIndex((value, i, a) => {
+    if (i === 0) { a.length = 0; }
+    return value === undefined;
+}) === 1, "findIndex visits truncated slots");
+const right = [1, 2, 3];
+check(right.reduceRight((acc, v, i, a) => {
+    a.length = 1;
+    return acc + v;
+}, 0) === 4, "reduceRight live indices and accumulator");
+check([, , 5, 6].reduce((acc, value) => acc + value) === 11, "reduce searches for initial value");
+
+const held = [{ token: "survivor" }];
+const result = held.filter((value) => {
+    held.length = 0;
+    for (let i = 0; i < 32; i++) {
+        check({ temp: `item=${i}` }.temp.length > 4, "allocate in callback");
+    }
+    return true;
+});
+check(result[0].token === "survivor", "filter roots values removed by callback");
+
+const coercion = [1, 2, 3, 4];
+const removed = coercion.splice({ valueOf() { coercion.length = 2; return 1; } } as any, 2, 90);
+check(removed.length === 2 && removed[0] === 2 && !(1 in removed), "splice captures pre-coercion length");
+check(coercion.length === 3 && coercion[1] === 90 && !(2 in coercion), "splice move after coercion");
+console.log("array callbacks ok");
+"#
+        ),
+    );
+    let (out, err) = run_ok(&["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"], &script);
+    assert_eq!(out, "array callbacks ok\n", "{err}");
+}
+
+#[test]
+fn js_collection_native_arity_and_number_strings_across_tiers() {
+    let s = Scratch::new("js_collection_native");
+    let script = s.write(
+        "native.ts",
+        format!(
+            "{CHECK}{}",
+            r#"
+function hot(n: number): number {
+    const map = new Map() as any;
+    const set = new Set() as any;
+    const stack = [];
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        const key = i & 31;
+        map.set(key, i, "ignored");
+        set.add(key, "ignored");
+        if (set.has(key, "ignored") && map.has(key)) sum += map.get(key, "ignored");
+        if (i & 1) {
+            check(map.delete(key) && !map.delete(key), "map deletes once");
+            check(set.delete(key, false) && !set.delete(key), "set deletes once");
+        }
+        stack.push(i);
+    }
+    check(stack.unshift(-2, -1) === n + 2 && stack.shift() === -2, "bulk shift");
+    check(stack.splice(64, 3, 1000, 1001).join() === "63,64,65", "bulk splice removed");
+    check(stack.length === n && stack[64] === 1000 && stack[66] === 66, "bulk splice tail");
+    stack.length = 512;
+    stack[400] = undefined;
+    check(stack.length === 512 && (400 in stack) && !(399 in stack), "bulk sparse resize");
+    stack.length = 2;
+    check(stack.join() === "-1,0", "bulk shrink");
+    return sum + map.size + set.size;
+}
+
+const m = new Map([["seed", 7]], "ignored") as any;
+check(m.set() === m && m.has() && m.get() === undefined, "missing map inputs");
+check(m.set("missing") === m && m.has("missing") && m.get("missing") === undefined, "missing value");
+check(m.set(NaN, 8) === m && m.get(0 / 0) === 8, "NaN map key");
+m.set(-0, 9);
+check(m.get(0) === 9 && 1 / [...m.keys("ignored")][4] === Infinity, "normalized zero key");
+const box = { total: 0 };
+m.forEach(function(this: any, value) {
+    if (value !== undefined) this.total += value;
+}, box, "ignored");
+check(box.total === 24, "Map forEach thisArg");
+check(m.clear("ignored") === undefined && m.size === 0, "zero-arg native ignores extras");
+
+const s = new Set() as any;
+check(s.add() === s && s.has() && s.delete() && !s.has(), "missing set argument");
+s.add("x").add("x");
+check(s.size === 1 && [...s.values("ignored")].join() === "x", "set insertion order");
+
+Array.prototype[1] = "inherited";
+const inheritedMap = new Map([["inherited entry", ,]]);
+const inheritedSet = new Set([7, ,]);
+delete Array.prototype[1];
+check(inheritedMap.get("inherited entry") === "inherited" && inheritedSet.has("inherited"),
+      "collection constructors read inherited array slots");
+
+const arrayIterator = Array.prototype[Symbol.iterator];
+Array.prototype[Symbol.iterator] = function() {
+    let done = false;
+    return { next() {
+        if (done) return { done: true };
+        done = true;
+        return { done: false, value: "custom" };
+    } };
+};
+const custom = new Set([1, 2]);
+Array.prototype[Symbol.iterator] = arrayIterator;
+check(custom.size === 1 && custom.has("custom"), "constructor honors iterator replacement");
+
+check(String(undefined) === "undefined" && String(null) === "null", "nullish strings");
+check(String(true) === "true" && String(false) === "false", "boolean strings");
+check(String(-0) === "0" && String(NaN) === "NaN", "signed zero and NaN");
+check(String(Infinity) === "Infinity" && String(-Infinity) === "-Infinity", "infinity strings");
+check(String(-70368744177663) === "-70368744177663", "negative immediate integer");
+check(String(1e-6) === "0.000001" && String(1e-7) === "1e-7" && String(1e21) === "1e+21",
+      "decimal exponent boundaries");
+check(String("\uD800") === "\uD800", "lone surrogate unchanged");
+let conversions = 0;
+check(String({ toString() { conversions++; return "verbatim"; } }) === "verbatim" && conversions === 1,
+      "observable object conversion");
+
+check(hot(160) === 12752, "hot collection sum");
+console.log("collection natives ok");
+"#
+        ),
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=on", "--jit-hotloop=4"][..],
+        &["--jit=off", "--baseline=always"][..],
+    ] {
+        let (out, err) = run_ok(flags, &script);
+        assert_eq!(out, "collection natives ok\n", "{flags:?}: {err}");
+    }
+
+    s.write(
+        "backings.ts",
+        "export function backings() { return [new Map(), new Set()]; }",
+    );
+    let interop = s.write(
+        "interop.py",
+        r#"
+from backings import backings
+mapping, members = backings()
+hash_calls = equal_calls = 0
+
+class Key:
+    def __hash__(self):
+        global hash_calls
+        hash_calls += 1
+        return 8125
+
+    def __eq__(self, other):
+        global equal_calls
+        equal_calls += 1
+        return isinstance(other, Key)
+
+left, right = Key(), Key()
+assert mapping.set(left, 7, "ignored") is mapping
+hash_calls = equal_calls = 0
+assert mapping.delete(right, "ignored") is True
+assert (hash_calls, equal_calls) == (1, 1)
+assert members.add(left) is members
+hash_calls = equal_calls = 0
+assert members.add(right, "ignored") is members and members.size == 1
+assert (hash_calls, equal_calls) == (1, 1)
+print("collection interop ok")
+"#,
+    );
+    let (out, err) = run_ok(&["--jit=off", "--baseline=off", "--gc-verify"], &interop);
+    assert_eq!(out, "collection interop ok\n", "{err}");
+}
+
+const HOT_NUMBERS: &str = r#"
+function crossing(n: number): string {
+    let pos = 70368744177660;
+    let neg = -70368744177660;
+    for (let i = 0; i < n; i++) {
+        pos += 1;
+        neg -= 1;
+    }
+    return `${pos}/${neg}`;
+}
+
+function exactNumber(n: number, base: number): number {
+    let sum = 0.5;
+    for (let i = 0; i < n; i++) {
+        const a = base + i;
+        const pos = a + 10000;
+        const neg = -a - 10000;
+        const prod = a * 128;
+        if (!pos || !(neg < -70368744177664) || !(0 < prod)) {
+            throw new Error("lost exact wide Number");
+        }
+        sum += pos + neg + (prod - 9007199254740992) + 0.25;
+    }
+    return sum;
+}
+
+function roundedProducts(n: number, base: number, factor: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        sum += (base + (i & 1)) * factor - base * factor;
+    }
+    return sum;
+}
+
+function signedRemainder(n: number, dividend: number, divisor: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        sum += (dividend - (i & 1)) % divisor;
+    }
+    return sum;
+}
+
+function negativeZero(n: number, divisor: number): number {
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+        const r = (-6 - (i & 1) * 3) % divisor;
+        if (!r && 1 / r === -Infinity) count += 1;
+    }
+    return count;
+}
+
+function zeroProducts(n: number, factor: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if (1 / ((i & 0) * factor) === -Infinity) sum += 1;
+    }
+    return sum;
+}
+
+function primitives(n: number, t: any, f: any, receiver: any): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if (!t || f || +undefined || receiver == null || undefined === receiver) {
+            throw new Error("bad primitive or nullish branch");
+        }
+        sum += +t + +f + +null + ~t + ~f + ~null + ~undefined;
+    }
+    return sum;
+}
+
+console.log(crossing(500), exactNumber(500, 70368744176640));
+console.log(roundedProducts(2000, 134217729, 67108863));
+console.log(roundedProducts(2000, 134217729, 67108865));
+console.log(signedRemainder(1000, -7, 3), signedRemainder(1000, -7, -3),
+            signedRemainder(1000, -7, Infinity), signedRemainder(1000, 7, -70368744177664));
+console.log(Number.isNaN(signedRemainder(1000, -7, 0)),
+            Number.isNaN(signedRemainder(1000, -7, -0.0)),
+            negativeZero(1000, 3), negativeZero(1000, -3));
+console.log(zeroProducts(1000, -8), zeroProducts(1000, 8));
+console.log(primitives(1000, true, false, {}), primitives(1000, true, false, []));
+"#;
+
+#[test]
+fn js_numeric_traces_preserve_number_rounding_and_signed_zero() {
+    let s = Scratch::new("numbers");
+    let script = s.write("numbers.ts", HOT_NUMBERS);
+    let (reference, _) = run_ok(&["--jit=off", "--baseline=off"], &script);
+    assert_eq!(
+        reference,
+        "70368744178160/-70368744178160 -49567874.5\n\
+         67108863000\n67108866000\n-1500 -1500 -7500 6500\n\
+         true true 1000 1000\n1000 0\n-4000 -4000\n"
+    );
+    let flags = ["--jit=on", "--jit-hotloop=4"];
+    let (actual, events) = run_ok(&flags, &script);
+    assert_eq!(actual, reference, "JIT output differs\nstderr:\n{events}");
+
+    let (ir, events) = run_ok(
+        &["--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"],
+        &script,
+    );
+    for function in ["exactNumber", "signedRemainder", "primitives"] {
+        let marker = format!(" Loop at {function} pc ");
+        let (trace, stats) = events
+            .lines()
+            .find_map(|line| line.strip_prefix("[jit] summary trace ")?.split_once(&marker))
+            .unwrap_or_else(|| panic!("no loop trace for {function}:\n{events}"));
+        let header = format!("trace {trace} start ");
+        let body = ir
+            .split("[jit] ir\n")
+            .find(|body| body.starts_with(&header))
+            .unwrap_or_else(|| panic!("no IR listing for {function}, trace {trace}"));
+        if function == "exactNumber" {
+            let exits = stats
+                .split_once(" counted exits")
+                .and_then(|(summary, _)| summary.split_whitespace().last())
+                .and_then(|count| count.parse::<u32>().ok());
+            assert!(exits.is_some_and(|n| n < 10), "unexpected loop exits: {stats}");
+        }
+        assert!(
+            body.contains("PHI") && !body.contains("CALLG"),
+            "expected a native loop without interpreter dispatch for {function}:\n{body}"
+        );
+    }
+}
+
 const TS_MOD: &str = r#"
 import * as math from "math";
 import * as py_helper from "./py_helper";
 
 export const obj = { a: 1, b: 2 };
+export function pair(a: number, b: number) { return { a, b }; }
 export const arr = [1, 2, 3];
 export const proto_obj = Object.create({ p: 9 });
 export function add(a: number, b: number): number { return a + b; }
@@ -304,6 +1343,23 @@ import ts_mod
 assert type(ts_mod.obj) is dict, type(ts_mod.obj)
 assert list(ts_mod.obj.keys()) == ["a", "b"]
 assert ts_mod.obj["a"] == 1
+
+# A cached global lookup must follow this dict's replacement storage, not its old slots.
+import types
+def read_a():
+    return a
+peer = ts_mod.pair(40, 2)
+original = peer.copy()
+load = types.FunctionType(read_a.__code__, peer)
+for _ in range(100):
+    assert load() == 40
+peer["a"] = 41
+assert load() == 41
+peer[0] = "extra"
+peer["a"] = 42
+assert load() == 42
+assert list(peer.items()) == [("a", 42), ("b", 2), (0, "extra")]
+assert original == {"a": 40, "b": 2} and ts_mod.obj["a"] == 1
 assert type(ts_mod.arr) is list and ts_mod.arr == [1, 2, 3]
 assert isinstance(ts_mod.proto_obj, dict) and list(ts_mod.proto_obj.keys()) == []
 assert ts_mod.proto_p == 9
@@ -326,6 +1382,157 @@ assert importlib.machinery.SOURCE_SUFFIXES == [".py"], importlib.machinery.SOURC
 assert {"a": 1, "b": 2} == ts_mod.obj and [1, 2] + [3] == ts_mod.arr
 print("interop ok")
 "#;
+
+#[test]
+fn js_private_module_bindings_and_live_imports_across_tiers() {
+    let s = Scratch::new("js_bindings");
+    s.write(
+        "binding_source.ts",
+        r#"
+export let live = 7;
+export function changeLive(value) { live = value; }
+export default 2;
+"#,
+    );
+    s.write(
+        "binding_user.ts",
+        r#"
+import def, { live, changeLive } from "binding_source";
+let hidden = 3;
+const bound = -0, loneSurrogate = "\uD800";
+export const readPrimitive = () => 1 / bound;
+export const readSurrogate = () => loneSurrogate;
+function readLate() { return late; }
+export function earlyConst() { return delayed; }
+export let constTdz = false;
+try { earlyConst(); } catch { constTdz = true; }
+const delayed = 17;
+export const laterConst = () => delayed;
+let rhsEvaluated = false;
+export let tdzRead = false;
+export let tdzWrite = false;
+try { readLate(); } catch { tdzRead = true; }
+try { late = (rhsEvaluated = true, 3); } catch { tdzWrite = rhsEvaluated; }
+let late = 5;
+export let aliasOriginal = readLate();
+let mirrored = 1;
+export { mirrored as alias };
+export function bumpAlias() { return ++mirrored; }
+export function read() { return [hidden, live, def, late]; }
+export function update() { hidden = hidden + 1; changeLive(live + 1); }
+function recurse(n) { return n === 0 ? 1 : n * recurse(n - 1); }
+function patched(n) { return n === 0 ? 7 : 9 + patched(n - 1); }
+export const factorial = recurse;
+export const alternate = patched;
+"#,
+    );
+    let main = s.write(
+        "main.py",
+        r#"
+import binding_user as user
+import binding_source as source
+
+assert user.tdzRead and user.tdzWrite and user.aliasOriginal == 5
+assert user.readPrimitive() == float("-inf")
+assert user.readPrimitive.__closure__ is None
+assert user.readSurrogate() == "\ud800"
+assert user.constTdz and user.earlyConst() == user.laterConst() == 17
+user.earlyConst.__closure__[0].cell_contents = 29
+assert user.earlyConst() == user.laterConst() == 29
+for name in (
+    "hidden", "bound", "loneSurrogate", "readLate", "late", "mirrored",
+    "recurse", "patched", "live", "def", "delayed",
+):
+    assert name not in vars(user) and not hasattr(user, name), name
+try:
+    eval("hidden", user.read.__globals__)
+except NameError:
+    pass
+else:
+    raise AssertionError("private binding visible to eval")
+views = dict(zip(user.read.__code__.co_freevars, user.read.__closure__))
+views["hidden"].cell_contents = 19
+assert user.read() == [19, 7, 2, 5]
+user.update()
+assert user.read() == [20, 8, 2, 5]
+source.live = 11
+source.default = 13
+assert user.read() == [20, 11, 13, 5]
+assert user.bumpAlias() == user.alias == 2
+
+f = user.factorial
+for _ in range(500):
+    assert f(5) == 120
+f.__closure__[0].cell_contents = lambda n: n + 10
+assert f(5) == 70
+f.__closure__[0].cell_contents = f
+f.__code__ = user.alternate.__code__
+assert f(2) == 25
+print("bindings ok")
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+        &["--baseline=always"][..],
+    ] {
+        let (out, err) = run_ok(flags, &main);
+        assert_eq!(out, "bindings ok\n", "{flags:?}: {err}");
+    }
+}
+
+#[test]
+fn js_static_attribute_layout_from_fields_parameters_and_this_writes() {
+    let s = Scratch::new("js_class_layout");
+    s.write(
+        "classes.ts",
+        r#"
+export class Base {
+    base = 1;
+}
+export class Child extends Base {
+    field = 2;
+    ["known"] = 3;
+    #privateField = 4;
+    static ignored = 5;
+    constructor(public parameter: number, name: string) {
+        super();
+        this.direct = 6;
+        this[name] = 7;
+    }
+    method() {
+        this.field += 1;
+        const arrow = () => { this.arrow = 8; };
+        arrow();
+        function separate() { this.unrelated = 9; }
+    }
+    static touch() { this.alsoIgnored = 10; }
+    getPrivate() { return this.#privateField; }
+}
+"#,
+    );
+    let main = s.write(
+        "main.py",
+        r##"
+import classes
+
+assert classes.Base.__static_attributes__ == ("base",)
+assert classes.Child.__static_attributes__ == (
+    "#privateField", "arrow", "direct", "field", "known", "parameter"
+)
+c = classes.Child(11, "dynamic")
+assert (c.base, c.field, c.known, c.parameter, c.direct, c.dynamic) == (1, 2, 3, 11, 6, 7)
+assert c.getPrivate() == 4
+c.method()
+assert c.arrow == 8 and c.field == 3
+# The six derived names plus one inherited name (same instance layout otherwise).
+assert c.__sizeof__() - classes.Base().__sizeof__() == 6 * 8
+print("layout ok")
+"##,
+    );
+    let (out, err) = run_ok(&["--jit=off", "--baseline=off"], &main);
+    assert_eq!(out, "layout ok\n", "{err}");
+}
 
 #[test]
 fn dict_backed_objects_bidirectional_calls_and_no_python_poisoning() {
@@ -370,6 +1577,277 @@ console.log(total(nodes));
     ] {
         let (stdout, stderr) = run_ok(flags, &script);
         assert_eq!(stdout, "7400\n7000\n", "{flags:?}: {stderr}");
+    }
+}
+
+const CONSTRUCTOR_TRACES: &str = r#"
+class ClassPacket {
+    constructor(x, replace) {
+        this.x = x;
+        if (replace) return { x: x + 100 };
+        return 7;
+    }
+}
+function hotClassNew(n) {
+    let sum = 0;
+    for (let i = 0; i < n; ++i) {
+        const p = new ClassPacket(i & 15, i >= 128);
+        sum += p.x;
+    }
+    return sum;
+}
+
+function Packet(x, replace) {
+    this.x = x;
+    if (replace) return { x: x + 100 };
+    return 7;
+}
+Packet.prototype.k = 7;
+const old = new Packet(0, false);
+function hotFunctionNew(n) {
+    let sum = 0;
+    for (let i = 0; i < n; ++i) {
+        if (i === 96) Packet.prototype = { k: 9 };
+        if (i === 144) Packet.prototype = 0;
+        if (i === 160) Packet.prototype = { k: 11 };
+        const p = new Packet(i & 7, i === 191);
+        sum += p.x + (p.k ?? 0);
+    }
+    return sum;
+}
+
+class Base {
+    constructor(x) { return { x }; }
+}
+class Derived extends Base {
+    field = 19;
+    constructor(x, early) {
+        if (early) return { x: x + 40 };
+        const receiver = super(x + 1);
+        receiver.extra = this.x + 1;
+    }
+}
+class Inherited extends Base {}
+class BadReturn extends Base {
+    constructor(x) { super(x); return 0; }
+}
+let superCalls = 0;
+class SuperOnce { constructor() { superCalls++; } }
+class DoubleSuper extends SuperOnce { constructor() { super(); super(); } }
+
+class Once {
+    constructor(state) {
+        state.calls++;
+        if (state.calls === 100) throw "constructor";
+    }
+}
+function hotThrow(state) {
+    let caught = 0;
+    for (let i = 0; i < 160; ++i) {
+        try {
+            new Once(state);
+        } catch (e) {
+            if (e === "constructor") caught++;
+        }
+    }
+    return caught;
+}
+check(hotClassNew(256) === 14720, "class primitive/object returns");
+check(new ClassPacket(3, false) instanceof ClassPacket, "class receiver kept");
+check(!(new ClassPacket(3, true) instanceof ClassPacket), "class return overrides receiver");
+check(hotFunctionNew(192) === 2217 && old.k === 7, "function prototype replacement");
+check(!(old instanceof Packet) && new Packet(3, false) instanceof Packet, "live prototype identity");
+let argEffects = 0;
+function Args(x = 13) { this.x = x; }
+class ClassArgs { constructor(x = 17) { this.x = x; } }
+check(new Args().x === 13 && new ClassArgs().x === 17, "missing parameters use JS defaults");
+check(new Args(5, ++argEffects).x === 5 && new ClassArgs(...[6]).x === 6
+      && argEffects === 1, "excess arguments are evaluated then dropped");
+const d = new Derived(2, false);
+check(d.x === 3 && d.extra === 4 && d.field === 19 && !(d instanceof Derived), "super replaces this");
+check(new Derived(2, true).x === 42 && new Inherited(9).x === 9, "early and inherited replacement");
+try { new BadReturn(1); check(false, "derived primitive accepted"); }
+catch (e) { check(e instanceof TypeError, "derived nonobject result"); }
+try { new DoubleSuper(); check(false, "repeated super accepted"); }
+catch (e) { check(e instanceof ReferenceError && superCalls === 2, "second super rebind"); }
+const state = { calls: 0 };
+check(hotThrow(state) === 1 && state.calls === 160, "throw deopt must not replay writes");
+console.log("constructors ok");
+"#;
+
+#[test]
+fn js_constructor_traces_guard_live_construction_and_resume_body_exits() {
+    let s = Scratch::new("js_constructors");
+    let script = s.write("constructors.js", format!("{CHECK}{CONSTRUCTOR_TRACES}"));
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=off", "--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=4", "--deopt-stress", "--gc-verify"][..],
+    ] {
+        let (out, events) = run_ok(flags, &script);
+        assert_eq!(out, "constructors ok\n", "{flags:?}: {events}");
+    }
+    let (listing, events) = run_ok(
+        &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace", "--gc-verify"],
+        &script,
+    );
+    assert!(listing.ends_with("constructors ok\n"), "{listing}");
+    let class = assert_member_trace(&listing, &events, "hotClassNew");
+    assert!(class.contains(" NEWOBJ ") && class.contains(" depth 1 "), "{class}");
+    let function = assert_member_trace(&listing, &events, "hotFunctionNew");
+    let receiver = jit::helpers::table()
+        .iter()
+        .position(|helper| helper.name == "js_new_receiver")
+        .expect("constructor receiver helper registered");
+    let operand = format!("call:{receiver}");
+    assert!(
+        function.lines().any(|line| {
+            let mut words = line.split_whitespace();
+            words.any(|word| word == "CALLA") && words.any(|word| word == operand)
+        }) && function.contains(" depth 1 "),
+        "expected receiver allocation and an inlined constructor frame:\n{function}"
+    );
+}
+
+#[test]
+fn js_constructor_interop_revalidates_class_hooks_and_honors_metaclass_calls() {
+    let s = Scratch::new("js_constructor_interop");
+    s.write(
+        "ctors.js",
+        r#"
+export class Packet { constructor(x) { this.x = x; } }
+export class Alternate { constructor(x) { this.x = x + 10; } }
+export function make(C, x) { return new C(x); }
+export function total(C, n) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += new C(i).x;
+    return sum;
+}
+"#,
+    );
+    let script = s.write(
+        "main.py",
+        r#"
+from ctors import Alternate, Packet, make, total
+
+assert total(Packet, 128) == 8128
+Packet.__init__.__code__ = Alternate.__init__.__code__
+assert total(Packet, 128) == 9408
+
+def init(self, x):
+    self.x = x + 100
+Packet.__init__ = init
+assert total(Packet, 128) == 20928
+
+def after_new(self, x):
+    self.x = x + 20
+
+def replace_init(cls, x):
+    cls.__init__ = after_new
+    return object.__new__(cls)
+
+Packet.__new__ = staticmethod(replace_init)
+assert make(Packet, 5).x == 25
+Packet.__new__ = staticmethod(lambda cls, x: {'x': x + 1})
+assert make(Packet, 5) == {'x': 6}
+
+class Meta(type):
+    def __call__(cls, x):
+        return {'x': x + 70}
+
+class Custom(Packet, metaclass=Meta):
+    pass
+
+assert make(Custom, 1) == {'x': 71}
+print("constructor interop ok")
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--jit-hotloop=4", "--gc-verify"][..],
+    ] {
+        let (out, events) = run_ok(flags, &script);
+        assert_eq!(out, "constructor interop ok\n", "{flags:?}: {events}");
+    }
+}
+
+#[test]
+fn js_class_prototype_identity_and_mutation_across_tiers() {
+    let s = Scratch::new("js_class_prototype");
+    s.write("foreign.py", r#"
+class Meta(type):
+    @property
+    def prototype(cls):
+        return cls.visible
+
+    @prototype.setter
+    def prototype(cls, value):
+        cls.visible = value
+
+class Foreign(metaclass=Meta):
+    visible = 41
+"#);
+    let script = s.write(
+        "class_prototype.js",
+        format!("{CHECK}{}", r##"
+import { Foreign } from "./foreign";
+class Counter {
+    constructor(x) { this.x = x; }
+    step(v) { return this.x + v; }
+    static label() { return "counter"; }
+    #privateMethod() { return 100; }
+}
+class Derived extends Counter {}
+class Hooked extends Foreign {}
+function twice(v) { return this.x + 2 * v; }
+function own(v) { return this.x - v; }
+function hotClassPrototype(n) {
+    const a = new Counter(40);
+    const b = new Derived(60);
+    let sum = 0;
+    for (let i = 0; i < n; ++i) {
+        if (i === 64) a.step = own;
+        if (i === 128) Counter.prototype.step = twice;
+        sum += a.step(i & 7) + b.step(i & 7);
+    }
+    return sum + ":" + a.step(7) + ":" + b.step(7);
+}
+const p = Counter.prototype;
+check(p !== Counter && p === Counter["prototype"] && p.constructor === Counter, "owner");
+const instance = new Counter(1);
+check(Object.getPrototypeOf(instance) === p && instance.constructor === Counter, "instance prototype");
+check(Object.getPrototypeOf(Derived.prototype) === p, "derived prototype");
+check(Object.getPrototypeOf(Derived) === Counter, "derived constructor");
+check(p["#privateMethod"] === undefined && p.label === undefined && Counter.step === undefined, "private and static members");
+check(hotClassPrototype(256) === "26496:33:74", "method invalidation and own receiver");
+p.x = 10;
+check(p.step(2) === 14 && new Derived(2).step(3) === 8, "prototype receiver");
+p["label"] = (v) => v + 1;
+check(Counter.label() === "counter" && new Counter(0).label(5) === 6, "static collision");
+delete p.label;
+check(p.label === undefined && Counter.label() === "counter", "prototype deletion");
+class Access {
+    get total() { return this.storage + 1; }
+    set total(next) { this.storage = next; }
+}
+Access.prototype.total = 15;
+check(Access.prototype.total === 16 && new Access().total === 16, "prototype accessors");
+function detach() { return (class Detached {}).prototype; }
+const detached = detach();
+check(detached.constructor.prototype === detached, "prototype keeps its owner alive");
+check(Hooked.prototype === 41 && Foreign.prototype === 41, "metaclass descriptor get");
+Hooked.prototype = 42;
+check(Hooked.prototype === 42 && Foreign.prototype === 41, "metaclass descriptor set");
+console.log("class prototypes ok");
+"##),
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--gc-verify"][..],
+        &["--jit=off", "--baseline=always"][..],
+    ] {
+        let (out, err) = run_ok(flags, &script);
+        assert_eq!(out, "class prototypes ok\n", "{flags:?}: {err}");
     }
 }
 
@@ -662,6 +2140,325 @@ fn js_dict_property_loops_keep_typed_phis_and_handle_identical_alias_and_gc() {
     );
 }
 
+fn baseline_templates(log: &str, function: &str, forbidden_generic: &[&str]) {
+    let prefix = format!("[baseline] compile {function}:");
+    let compiled = log
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("{function} did not compile in the baseline tier:\n{log}"));
+    let generic = compiled
+        .split_once("generic [")
+        .expect("baseline generic list")
+        .1;
+    for op in forbidden_generic {
+        assert!(!generic.contains(op), "{op} was compiled as a generic step: {compiled}");
+    }
+}
+
+#[test]
+fn js_baseline_numbers_truth_and_constants() {
+    let s = Scratch::new("js_baseline_numbers");
+    let script = s.write("numbers.ts", &format!("{CHECK}{}", r#"
+function calculate(a: any, b: any) {
+    return [a + b, a - b, a * b, a / b, a % b, 8.125 - a, a - 1.25];
+}
+function compare(a: any, b: any, truthValue?: any) {
+    let mask = 0;
+    if (a < b) mask |= 1;
+    if (a <= b) mask |= 2;
+    if (a > b) mask |= 4;
+    if (a >= b) mask |= 8;
+    if (a === b) mask |= 16;
+    if (a !== b) mask |= 32;
+    if (2.5 < a) mask |= 64;
+    if (a <= 2.5) mask |= 128;
+    if (a === null) mask |= 256;
+    if (undefined === a) mask |= 512;
+    if (truthValue) mask |= 1024;
+    return mask;
+}
+function truth(x: any) {
+    return compare(NaN, NaN, x) >>> 10;
+}
+function negated(a: any, b: any) {
+    return [1 / (a * b), 1 / (a % b), 1 / -a, !!a, !b];
+}
+function concat(a: any, b: any) { return a + b; }
+function same(a: any, b: any) { return a === b; }
+
+const result = calculate(3.5, -2);
+check(result[0] === 1.5 && result[1] === 5.5 && result[2] === -7, "mixed +-*");
+check(result[3] === -1.75 && result[4] === 1.5, "mixed /%");
+check(result[5] === 4.625 && result[6] === 2.25, "constant sides");
+check(calculate(9007199254740992, 1)[0] === 9007199254740992, "Number rounding");
+check(calculate(70368744177663, 1)[0] === 70368744177664, "immediate overflow");
+check(calculate(1, 0)[3] === Infinity && Number.isNaN(calculate(1, 0)[4]), "zero divisor");
+check(compare(NaN, 1) === 32 && compare(2, NaN) === 160, "unordered branches");
+check(compare(3.5, 2) === 108 && compare(2, 2.5) === 163, "mixed ordering");
+check(compare(null, null) === 410 && compare(undefined, undefined) === 528, "nullish identity");
+check(compare(-0.0, 0) === 154 && same(-0.0, 0), "zero equality");
+const zero = negated(0, -2);
+const rem = negated(-4, 2);
+check(zero[0] === -Infinity && zero[1] === Infinity && zero[2] === -Infinity
+    && zero[3] === false && zero[4] === false && rem[1] === -Infinity, "signed zero");
+check(truth(NaN) + truth(-0.0) + truth("") === 0
+    && truth(0.5) + truth("😀") + truth([]) + truth({}) === 4, "truthiness");
+const text = concat("😀", "content");
+const obj = {};
+check(same(text, "😀content") && !same(text, "😀contens") && same(obj, obj)
+    && !same(obj, {}) && !same(NaN, NaN), "strict equality");
+let conversions = 0;
+const coercible = { valueOf() { conversions++; return 5; } };
+check(concat(coercible, 7) === 12 && conversions === 1, "one slow coercion");
+console.log("baseline numbers ok");
+"#));
+    let (reference, _) = run_ok(&["--jit=off", "--baseline=off"], &script);
+    assert_eq!(reference, "baseline numbers ok\n");
+    // Trace recording has entry priority over the baseline compiler when both are enabled.
+    let (out, log) = run_ok(&["--jit=off", "--baseline=always", "--jit-dump=trace"], &script);
+    assert_eq!(out, reference, "{log}");
+    baseline_templates(&log, "calculate", &["JS_BINOP"]);
+    baseline_templates(&log, "compare", &["JS_BR_CMP", "JS_BR_TRUTHY"]);
+    baseline_templates(&log, "negated", &["JS_UNARY", "JS_BINOP"]);
+}
+
+#[test]
+fn js_entry_trace_truthiness_across_varying_arguments() {
+    let s = Scratch::new("truth_entry");
+    let script = s.write(
+        "truth.ts",
+        r#"
+function truth(x: any): number {
+    if (x) return 1;
+    return 0;
+}
+for (let i = 0; i < 8; i++) {
+    console.log(truth(NaN), truth(-0.0), truth(""), truth(0.5), truth("😀"), truth([]), truth({}));
+}
+"#,
+    );
+    let flags = [
+        "--jit=on",
+        "--baseline=always",
+        "--jit-hotloop=2",
+        "--jit-dump=trace",
+    ];
+    let (out, log) = run_ok(&flags, &script);
+    assert_eq!(out, "0 0 0 1 1 1 1\n".repeat(8), "{log}");
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with("[jit] summary trace ") && line.contains(" Entry at truth ")),
+        "expected the varying-input truth entry trace:\n{log}"
+    );
+}
+
+#[test]
+fn js_baseline_slots_and_literal_safepoints() {
+    let s = Scratch::new("js_baseline_slots");
+    let script = s.write("slots.ts", &format!("{CHECK}{}", r#"
+function makeRecord(x: number) {
+    return { x: x, y: x + 10, m(v: number) { return this.x + v; } };
+}
+function getX(o: any, write?: boolean, value?: any) {
+    if (write) o.x = value;
+    return o.x;
+}
+function setX(o: any, value: any) { getX(o, true, value); }
+function getKey(o: any, key: any) { return o[key]; }
+function setKey(o: any, key: any, value: any) { o[key] = value; }
+function callMethod(o: any) { return o.m(3); }
+function textSize(o: any) { return o.length; }
+
+let sum = 0;
+for (let i = 0; i < 32; i++) {
+    const left = makeRecord(i);
+    const right = makeRecord(-i);
+    setX(left, i + 1);
+    setKey(left, "y", { nested: i });
+    check(getX(right) === -i && getKey(right, "y") === 10 - i, "fresh slots");
+    check(getKey(left, "y").nested === i, "heap store");
+    sum += callMethod(left);
+    delete left.x;
+    check(getX(left) === undefined, "deleted slot");
+    setX(left, 100);
+    check(callMethod(left) === 103, "reinserted slot");
+}
+check(sum === 624 && textSize("😀") === 2, "shape and UTF-16");
+const inherited = { x: 7, m(v: number) { return this.x + v; } };
+const child = Object.create(inherited);
+check(callMethod(child) === 10, "prototype method");
+inherited.m = function (this: any, v: number) { return this.x - v; };
+check(callMethod(child) === 4, "overwritten prototype method");
+let calls = 0;
+const key = { toString() { calls++; return "value"; } };
+setKey(child, key, 9);
+check(getKey(child, key) === 9 && calls === 2, "one key conversion per access");
+const items = [1, 2];
+setKey(items, 1, 7);
+setKey(items, 4, 9);
+check(getKey(items, 1) === 7 && getKey(items, 3) === undefined
+    && getKey(items, 4) === 9, "element update and growth");
+let thrown = false;
+try { getX(null); } catch (err) { thrown = true; }
+check(thrown, "miss raises at the original instruction");
+console.log("baseline slots ok");
+"#));
+    let (reference, _) = run_ok(&["--jit=off", "--baseline=off"], &script);
+    assert_eq!(reference, "baseline slots ok\n");
+    let (out, log) = run_ok(&["--jit=off", "--baseline=always", "--jit-dump=trace"], &script);
+    assert_eq!(out, reference, "{log}");
+    for (function, op) in [
+        ("makeRecord", "JS_BUILD_OBJECT"),
+        ("getX", "JS_GET_PROP"),
+        ("getX", "JS_SET_PROP"),
+        ("getKey", "JS_GET_ELEM"),
+        ("setKey", "JS_SET_ELEM"),
+        ("callMethod", "JS_LOAD_METHOD"),
+    ] {
+        baseline_templates(&log, function, &[op]);
+    }
+    assert!(
+        !log.lines()
+            .any(|line| line.starts_with("[baseline] steps JS_BUILD_OBJECT:")),
+        "literal allocation took a generic step:\n{log}"
+    );
+    let (stressed, log) = run_ok(
+        &[
+            "--jit=off",
+            "--baseline=always",
+            "--baseline-stress",
+            "--gc-stress",
+            "--gc-verify",
+        ],
+        &script,
+    );
+    assert_eq!(stressed, reference, "{log}");
+}
+
+#[test]
+fn js_quickened_members_alternate_shapes_and_follow_live_prototypes() {
+    let s = Scratch::new("js_quickened_members");
+    s.write("members_ic.js", r#"
+class First {
+    x = 1;
+    call() { return this.x + 100; }
+}
+class Second {
+    y = -1;
+    x = 2;
+    call() { return this.x + 200; }
+}
+export function access(object, value) {
+    object.x = value;
+    return object.x;
+}
+export function method(object) { return object.call(); }
+export function inherited(object) { return object.probe(); }
+export function elem(object, key) { return object[key]; }
+export function store(object, key, value) { object[key] = value; }
+function plus(a, b) { return a + b; }
+
+export function exercise() {
+    const a = new First();
+    const b = new Second();
+    const c = {x: 3, pad: 1, call() { return this.x + 300; }};
+    const d = {pad: 2, x: 4, call() { return this.x + 400; }};
+    const pool = [a, b, c, d];
+    for (let i = 0; i < 192; i++) {
+        const k = i % 4;
+        if (access(pool[k], i) !== i || method(pool[k]) !== i + 100 * (k + 1)) {
+            throw new Error("polymorphic access " + i);
+        }
+    }
+    First.prototype.call = function () { return this.x - 99; };
+    if (method(a) !== 89 || method(b) !== 389) throw new Error("class version");
+    c.call = () => 500;
+    if (method(c) !== 500) throw new Error("own override");
+    let getter = 0;
+    let setter = 0;
+    const accessor = {
+        get x() { getter += 1; return this.data; },
+        set x(v) { setter += 1; this.data = v; }
+    };
+    if (access(accessor, 57) !== 57 || getter !== 1 || setter !== 1) {
+        throw new Error("property cache must not bypass literal accessors");
+    }
+
+    Object.prototype.probe = function () { return this.length + 10; };
+    const list = [1, 2];
+    const object = {length: 3};
+    for (let i = 0; i < 128; i++) {
+        if (inherited(list) !== 12 || inherited("a😀") !== 13 || inherited(object) !== 13) {
+            throw new Error("prototype family/UTF-16");
+        }
+    }
+    Array.prototype.probe = function () { return this.length + 20; };
+    String.prototype.probe = function () { return this.length + 30; };
+    Object.prototype.probe = () => 40;
+    if (inherited(list) !== 22 || inherited("a😀") !== 33 || inherited(object) !== 40) {
+        throw new Error("prototype redefinition");
+    }
+    object.probe = () => 50;
+    if (inherited(object) !== 50) throw new Error("prototype shadowing");
+    delete Array.prototype.probe;
+    delete String.prototype.probe;
+    delete Object.prototype.probe;
+
+    for (let i = 0; i < 48; i++) {
+        store(list, 1, i);
+        if (elem(list, 1) !== i) throw new Error("array element");
+    }
+    Array.prototype["1"] = 109;
+    list.length = 1;
+    if (elem(list, 1) !== 109) throw new Error("length / inherited index");
+    list.length = 2;
+    if (elem(list, 1) !== 109) throw new Error("sparse index");
+    store(list, 1, undefined);
+    if (elem(list, 1) !== undefined) throw new Error("explicit undefined is present");
+    delete Array.prototype["1"];
+    store(accessor, "x", 71);
+    if (elem(accessor, "x") !== 71 || getter !== 2 || setter !== 2) {
+        throw new Error("element cache must not bypass literal accessors");
+    }
+    const indexed = {alpha: 17, beta: 19};
+    for (let i = 0; i < 48; i++) {
+        const key = i % 2 === 0 ? "alpha" : "beta";
+        store(indexed, key, i);
+        if (elem(indexed, key) !== i) throw new Error("computed dict key");
+    }
+    for (let i = 0; i < 48; i++) {
+        if (plus(i, 2) !== i + 2) throw new Error("numeric binop");
+    }
+    let calls = 0;
+    const coercible = {valueOf() { calls += 1; return 15; }};
+    if (plus(coercible, 6) !== 21 || calls !== 1) throw new Error("coercion runs once");
+    return "quickened members ok";
+}
+"#);
+    let main = s.write("main.py", r#"
+import _x2
+import members_ic
+
+print(members_ic.exercise())
+_x2.dis(members_ic.access, adaptive=True)
+_x2.dis(members_ic.method, adaptive=True)
+_x2.dis(members_ic.inherited, adaptive=True)
+"#);
+    let (out, err) = run_ok(&["--jit=off", "--baseline=off", "--cache-stats"], &main);
+    assert!(out.starts_with("quickened members ok\n"), "{out}\n{err}");
+    for opcode in ["JS_GET_PROP_CACHED", "JS_SET_PROP_CACHED", "JS_LOAD_METHOD_CACHED"] {
+        let line = out.lines().find(|line| line.contains(opcode)).expect(opcode);
+        assert!(line.contains("specialised") && line.contains("ways=4"), "{line}");
+    }
+    assert!(
+        out.lines().any(|line| line.contains("JS_LOAD_METHOD_CACHED specialised")
+            && line.contains("ways=3")),
+        "{out}"
+    );
+    let (stress, _) = run_ok(&["--jit=off", "--baseline=off", "--deopt-stress"], &main);
+    assert!(stress.starts_with("quickened members ok\n"), "{stress}");
+}
+
 #[test]
 fn dump_bc_shows_js_opcodes() {
     let s = Scratch::new("dumpbc");
@@ -787,6 +2584,240 @@ def poke(inst):
     mem[4] = 1
     return ex.compute(20)
 "#;
+
+const MEMBER_TRACES: &str = r#"
+function hotLookup(obj: any, k: string, n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if ("missing" in obj) sum += 100;
+        if (obj.missing === undefined) sum++;
+        if (k in obj) sum += 2;
+        sum += obj[k];
+    }
+    return sum;
+}
+
+const root: any = Object.prototype;
+root.memberTraceN = 3;
+const exact: any = { own: 1 };
+check(hotLookup(exact, "memberTraceN", 128) === 768, "missing and inherited");
+exact.missing = undefined;
+root.memberTraceN = 9;
+check(hotLookup(exact, "memberTraceN", 128) === 14336, "present undefined and changed prototype");
+const proto = { memberTraceN: 5 };
+const child = Object.create(proto);
+check(hotLookup(child, "memberTraceN", 128) === 1024, "custom prototype");
+child.memberTraceN = 20;
+check(hotLookup(child, "memberTraceN", 128) === 2944, "own shadow");
+delete child.memberTraceN;
+check(hotLookup(child, "memberTraceN", 128) === 1024, "delete reveals prototype");
+check(hotLookup(Object.create({ memberTraceN: 7 }), "memberTraceN", 128) === 1280, "different prototype");
+delete root.memberTraceN;
+
+function hotUtf16(text: string, k: number, high: string, low: string, n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if (text[k] === high) sum++;
+        if (text[k + 1] === low) sum++;
+        if (text[k + 99] === undefined) sum++;
+        sum += text.length;
+    }
+    return sum;
+}
+const hi = String.fromCharCode(0xd83d);
+const lo = String.fromCharCode(0xdca9);
+const one = 3 / 3;
+check(hotUtf16("a💩z", one, hi, lo, 128) === 896, "width-4 UTF16 length and both surrogates");
+check(hotUtf16("abcd", one, hi, lo, 128) === 640, "UTF16 trace exits for a different width");
+
+function hotArray(items: any[], n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        const idx = i / 1;
+        items[idx] = i;
+        sum += items[idx];
+    }
+    return sum;
+}
+const dense = [];
+check(hotArray(dense, 128) === 8128 && dense.length === 128, "append integral float indices");
+check(hotArray(dense, 128) === 8128, "overwrite integral float indices");
+check(dense[-1] === undefined && dense[-1.5] === undefined, "negative array indices");
+dense[-1] = 42;
+check(dense[127] === 127, "negative set is not Python negative indexing");
+
+function hotGaps(list: any[], n: number): void {
+    for (let i = 0; i < n; i++) list[2 * i + 1] = i;
+}
+function hotHoles(list: any[], n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if (0 in list) sum += list[0];
+        else if (list[0] === undefined) sum++;
+    }
+    return sum;
+}
+const gaps = [];
+hotGaps(gaps, 128);
+check(gaps.length === 256 && gaps[0] === undefined && gaps[254] === undefined &&
+      gaps[255] === 127, "indexed growth across gaps");
+check(!(254 in gaps) && 255 in gaps, "gap presence differs from explicit value");
+check(hotHoles(gaps, 128) === 128, "true absence in sparse indexed reads");
+Array.prototype[0] = 45;
+check(hotHoles(gaps, 128) === 5760, "sparse reads observe added prototype index");
+Array.prototype[0] = 3;
+check(hotHoles(gaps, 128) === 384, "sparse reads observe overwritten prototype index");
+gaps[0] = undefined;
+check(0 in gaps && gaps[0] === undefined, "own undefined shadows inherited index");
+delete Array.prototype[0];
+
+function hotMethods(a: any, s: string, num: number, n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++)
+        sum += a.read() + s.charCodeAt(0) + num.toString().length;
+    return sum;
+}
+const methodProto = { read: function () { return this.x; } };
+const receiver = Object.create(methodProto);
+receiver.x = 7;
+check(hotMethods(receiver, "a", 10, 128) === 13568, "native and inherited methods");
+methodProto.read = function () { return this.x * 2; };
+const charCodeAt = String.prototype.charCodeAt;
+String.prototype.charCodeAt = function () { return this.length + 5; };
+check(hotMethods(receiver, "abc", 100, 128) === 3200, "overridden prototype callees and receiver");
+String.prototype.charCodeAt = charCodeAt;
+receiver.read = () => 20;
+check(hotMethods(receiver, "a", 10, 128) === 15232, "own arrow does not bind receiver");
+
+function hotPush(list: any[], n: number): number {
+    for (let i = 0; i < n; i++) list.push(i);
+    return list[n - 1];
+}
+check(hotPush([], 128) === 127, "native array receiver");
+const nativePush = Array.prototype.push;
+Array.prototype.push = function (x) { this[this.length] = x + 1; return this.length; };
+check(hotPush([], 128) === 128, "overridden array method receives this");
+Array.prototype.push = nativePush;
+
+class RawMethod {
+    x = 7;
+    read() { return this.x; }
+}
+function hotRawMeth(obj: any, n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += obj.read();
+    return sum;
+}
+const raw = new RawMethod();
+check(hotRawMeth(raw, 128) === 896, "class descriptor receiver");
+raw.read = function () { return this.x * 2; };
+check(hotRawMeth(raw, 128) === 1792, "own raw JS function receives this on a class instance");
+
+class MemberClass {}
+function hotClassify(obj: any, ctor: any, n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if (typeof obj === "object") sum++;
+        if (obj instanceof ctor) sum += 2;
+    }
+    return sum;
+}
+check(hotClassify(new MemberClass(), MemberClass, 128) === 384, "class instanceof and Obj typeof");
+check(hotClassify({}, MemberClass, 128) === 128, "class instance guard");
+check(hotClassify(MemberClass, MemberClass, 128) === 0, "callable Obj typeof");
+function MemberCtor() { this.n = 1; }
+const made = new MemberCtor();
+check(hotClassify(made, MemberCtor, 128) === 384, "function instanceof");
+MemberCtor.prototype = {};
+check(hotClassify(made, MemberCtor, 128) === 128, "replaced function prototype");
+MemberCtor.prototype = 3;
+let badPrototype = false;
+try { hotClassify(made, MemberCtor, 128); } catch (e) { badPrototype = e instanceof TypeError; }
+check(badPrototype, "primitive function prototype throws");
+let badIn = false, keyCoercions = 0;
+const strangeKey = { toString() { keyCoercions++; return "x"; } };
+try { strangeKey in 1; } catch (e) { badIn = e instanceof TypeError; }
+check(badIn && keyCoercions === 0, "in validates the RHS before coercing the key");
+check(!(strangeKey in exact) && keyCoercions === 1, "in coerces the key once for an object RHS");
+console.log("members ok");
+"#;
+
+fn assert_member_trace<'a>(listing: &'a str, events: &str, function: &str) -> &'a str {
+    let at = format!(" Loop at {function} pc ");
+    let id = events.lines().find_map(|line| {
+        let (id, _) = line.strip_prefix("[jit] summary trace ")?.split_once(&at)?;
+        Some(id)
+    }).unwrap_or_else(|| panic!("missing native loop trace for {function}:\n{events}"));
+    let header = format!("trace {id} start ");
+    let body = listing.split("[jit] ir\n").find(|ir| ir.starts_with(&header))
+        .unwrap_or_else(|| panic!("missing IR listing for {function} (trace {id})"));
+    assert!(!body.contains("CALLG"), "generic fallback for {function}:\n{body}");
+    body
+}
+
+#[test]
+fn js_member_traces_guard_prototype_mutation_and_numeric_indices() {
+    let s = Scratch::new("js_members");
+    let script = s.write("members.ts", format!("{CHECK}{MEMBER_TRACES}"));
+    let (reference, _) = run_ok(&["--baseline=off", "--jit=off"], &script);
+    assert_eq!(reference, "members ok\n");
+    let (listing, events) = run_ok(
+        &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace", "--gc-verify"],
+        &script,
+    );
+    assert!(listing.lines().any(|line| line == "members ok"));
+    for function in [
+        "hotLookup",
+        "hotUtf16",
+        "hotArray",
+        "hotGaps",
+        "hotHoles",
+        "hotPush",
+        "hotClassify",
+    ] {
+        assert_member_trace(&listing, &events, function);
+    }
+}
+
+const TYPED_ARRAY_TRACES: &str = r#"
+function hotTyped(items: any, idx: number, oob: number, v: number, n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        items[idx] = v;
+        items[oob] = 55;
+        sum += items[idx];
+        if (items[oob] === undefined) sum++;
+    }
+    return sum;
+}
+const bytes = new Uint8Array(2);
+check(hotTyped(bytes, 3 / 3, 9 / 3, 261, 128) === 768, "typed index conversion and bounds");
+check(bytes.length === 2 && bytes[0] === 0 && bytes[1] === 5 &&
+      bytes[1.5] === undefined, "no out-of-bounds writes");
+const floats = new Float32Array(2);
+check(hotTyped(floats, -0, 9 / 3, 1.5, 128) === 320, "different typed receiver and negative zero index");
+floats[1] = -0;
+check(1 / floats[1] === -Infinity, "float stores preserve signed zero");
+let coercions = 0;
+const boxed = { valueOf() { coercions++; return 258; } };
+check(hotTyped(bytes, 3 / 3, 9 / 3, boxed as any, 32) === 96 &&
+      coercions === 32 && bytes[1] === 2, "coercible typed store falls back once");
+console.log("typed members ok");
+"#;
+
+#[test]
+fn js_typed_array_member_traces_preserve_bounds_and_conversion() {
+    let s = Scratch::new("js_typed_members");
+    let script = s.write("typed_members.ts", format!("{CHECK}{TYPED_ARRAY_TRACES}"));
+    let (reference, _) = run_ok(&["--baseline=off", "--jit=off"], &script);
+    assert_eq!(reference, "typed members ok\n");
+    let (listing, events) = run_ok(
+        &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace", "--gc-verify"],
+        &script,
+    );
+    assert!(listing.lines().any(|line| line == "typed members ok"));
+    assert_member_trace(&listing, &events, "hotTyped");
+}
 
 #[test]
 fn typescript_wasm_python_triad() {

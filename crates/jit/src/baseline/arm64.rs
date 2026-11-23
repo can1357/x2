@@ -25,7 +25,7 @@ use super::{
     Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
     RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared, allocate_instance, anchored_byte,
     build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store, enter_trace, exc_match,
-    get_iter, instruction_len, iter_native, list_append, make_function, membership, recompile,
+    get_iter, instruction_len, iter_native, js, list_append, make_function, membership, recompile,
     record_offsets, return_pcs, service, step,
 };
 use isa::arm64::{
@@ -983,8 +983,14 @@ impl Compiler<'_, '_> {
             Op::BR_CMP_VK => self.branch_compare(pc, len, ins, true),
             Op::JS_BR_TRUTHY => self.js_branch_truth(pc, len, ins),
             Op::JS_BR_CMP => self.js_branch_compare(pc, len, ins),
-            Op::JS_BINOP => self.js_arith(pc, len, ins, Operand::R(ins.c())),
-            Op::JS_BINOP_K => self.js_arith(pc, len, ins, Operand::K(ins.c())),
+            _ if matches!(canonical, Op::JS_BINOP | Op::JS_BINOP_K) => self.js_arith(pc, len, ins),
+            Op::JS_UNARY => self.js_unary(pc, len, ins),
+            _ if matches!(
+                canonical,
+                Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD | Op::JS_GET_ELEM
+                    | Op::JS_SET_ELEM
+            ) => self.js_access(pc, len, ins, canonical),
+            Op::JS_BUILD_OBJECT => self.js_build(pc, len, ins),
             Op::LOAD_ATTR_DICT | Op::LOAD_ATTR_CLASS | Op::LOAD_ATTR_POLY => {
                 self.load_attr(pc, len, ins, op)
             }
@@ -1507,18 +1513,16 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `JS_BR_TRUTHY`: bools, `null`, `undefined` and immediate ints decide here, as does
-    /// any heap value but a string (`JavaScript` objects are always truthy); floats
-    /// (`NaN`, `-0`), strings and other specials take the generic step.
+    /// `JS_BR_TRUTHY` always decides without a call: JS objects (even empty arrays and
+    /// dicts) are truthy, strings are tested for emptiness, and floats for zero or NaN.
     fn js_branch_truth(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let displacement = self.input.canon[pc + 1].x_displacement();
         let Some(target) = self.target(pc, len, displacement) else {
             return false;
         };
-        if ins.a() * 8 > MAX_SLOT_BYTES {
+        if !self.load(X0, Operand::R(ins.a())) {
             return false;
         }
-        let slow = self.slow(pc, len);
         let taken = self.taken(pc, target);
         let next = self.pcs[pc + len];
         let (truthy, falsy) = if ins.b() == compiler::opflags::JS_BR_IF_TRUE as usize {
@@ -1526,137 +1530,233 @@ impl Compiler<'_, '_> {
         } else {
             (next, taken)
         };
-        self.asm.ldr(X0, BASE, ins.a() as i64 * 8);
-        self.asm.imm(X16, FALSE);
-        self.asm
-            .put(a::logical_reg(Logic::Eor, X, X1, X0, X16, Shift::Lsl, 0));
-        self.asm.put(a::cmp_imm(X, X1, 1, false));
-        self.asm.b_cond(Cond::Eq, truthy);
-        self.asm.cbz(false, X, X1, falsy);
-        self.asm.imm(X16, NONE);
-        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, falsy);
-        self.asm.imm(X16, UNDEFINED);
-        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, falsy);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-        let not_int = self.asm.label();
-        self.asm.b_cond(Cond::Ne, not_int);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X2, X0, 17));
-        self.asm.cbz(false, X, X2, falsy);
-        self.asm.b(Target::Label(truthy));
-        self.asm.bind(not_int);
-        self.asm.imm(X16, STR_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, slow);
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Hs, truthy);
-        self.asm.b(Target::Label(slow));
+        self.js_truth(truthy, falsy);
         true
     }
 
-    /// `JS_BR_CMP` on two immediate ints (any comparison but `in`-like ones); anything else
-    /// takes the generic step.
+    /// `ToBoolean` of the live JS value in X0.
+    fn js_truth(&mut self, truthy: Label, falsy: Label) {
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+        self.asm.imm(X16, INT_HI);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        let (float, nonnumber, string) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm.b_cond(Cond::Lo, float);
+        self.asm.b_cond(Cond::Hi, nonnumber);
+        self.asm.put(a::shift_imm(Shift::Lsl, X, X2, X0, 17));
+        self.asm.cbz(false, X, X2, falsy);
+        self.asm.b(Target::Label(truthy));
+        self.asm.bind(float);
+        self.asm.put(a::fmov_from_gpr(D0, X0));
+        self.asm.put(Ok(a::fcmp(false, D0, None)));
+        self.asm.b_cond(Cond::Vs, falsy);
+        self.asm.b_cond(Cond::Eq, falsy);
+        self.asm.b(Target::Label(truthy));
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(nonnumber);
+        self.asm.imm(X16, STR_HI);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, string);
+        self.asm.imm(X16, HEAP_HI);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hs, truthy);
+        for value in [FALSE, NONE, UNDEFINED] {
+            self.asm.imm(X16, value);
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, falsy);
+        }
+        self.asm.b(Target::Label(truthy));
+        self.asm.bind(string);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
+        self.asm.ldr(X4, X3, STR_LENGTH);
+        self.asm.cbz(false, X, X4, falsy);
+        self.asm.b(Target::Label(truthy));
+        self.asm.section = section;
+    }
+
+    /// `JS_BR_CMP` with register or either-sided constant operands.
     fn js_branch_compare(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
-        let Some((cmp, on_holds)) = JsCmp::of_branch(ins.c() as u32) else {
+        let Some(((left, right), cmp, strict, on_holds)) = JsCmp::branch(ins) else {
             return false;
         };
         let displacement = self.input.canon[pc + 1].x_displacement();
         let Some(target) = self.target(pc, len, displacement) else {
             return false;
         };
-        let cond = if on_holds {
-            js_cond(cmp)
-        } else {
-            js_cond(cmp).invert()
-        };
-        let slow = self.slow(pc, len);
-        let taken = self.taken(pc, target);
-        if !self.load(X0, Operand::R(ins.a())) || !self.load(X1, Operand::R(ins.b())) {
+        if !self.load(X0, left) || !self.load(X1, right) {
             return false;
         }
-        self.int_pair(slow);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
-        self.asm.put(a::cmp(X, X4, X1, Shift::Lsl, 17));
-        self.asm.b_cond(cond, taken);
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        let labels = if on_holds { (taken, next) } else { (next, taken) };
+        self.js_compare((cmp, strict), labels, (left, right), (pc, len));
         true
     }
 
-    /// Takes `slow` unless `x0` and `x1` both hold immediate ints; leaves `INT_HI` in `x16`.
-    fn int_pair(&mut self, slow: Label) {
+    /// Compare the original boxed operands in X0 and X1 without executing coercion.
+    fn js_compare(
+        &mut self,
+        (cmp, strict): (JsCmp, bool),
+        (yes, no): (Label, Label),
+        (left, right): (Operand, Operand),
+        (pc, len): (usize, usize),
+    ) {
+        let (equal, unequal) = if cmp == JsCmp::Eq { (yes, no) } else { (no, yes) };
+        if matches!(cmp, JsCmp::Eq | JsCmp::Ne)
+            && let Some((variable, constant)) = [(X0, right), (X1, left)]
+                .into_iter()
+                .find_map(|(r, k)| {
+                    let value = self.constant(k)?.to_bits();
+                    matches!(value, NONE | UNDEFINED).then_some((r, value))
+                })
+        {
+            // Neither strict nor abstract equality against a nullish constant coerces.
+            self.asm.imm(X16, constant);
+            self.asm.put(a::cmp(X, variable, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, equal);
+            if !strict {
+                self.asm.imm(X16, if constant == NONE { UNDEFINED } else { NONE });
+                self.asm.put(a::cmp(X, variable, X16, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Eq, equal);
+            }
+            self.asm.b(Target::Label(unequal));
+            return;
+        }
+        let number = self.asm.label();
+        self.js_tags();
+        self.int_pair(number);
+        self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
+        self.asm.put(a::cmp(X, X4, X1, Shift::Lsl, 17));
+        self.asm.b_cond(js_cond(cmp), yes);
+        self.asm.b(Target::Label(no));
+        self.asm.bind(number);
+
+        let other = if strict { self.asm.label() } else { self.slow(pc, len) };
+        self.load_double(X0, X2, D0, other);
+        self.load_double(X1, X3, D1, other);
+        self.asm.put(Ok(a::fcmp(false, D0, Some(D1))));
+        // The orderings must all be false, and inequality true, on unordered operands.
+        let cond = match cmp {
+            JsCmp::Eq => Cond::Eq,
+            JsCmp::Ne => Cond::Ne,
+            JsCmp::Lt => Cond::Mi,
+            JsCmp::Le => Cond::Ls,
+            JsCmp::Gt => Cond::Gt,
+            JsCmp::Ge => Cond::Ge,
+        };
+        self.asm.b_cond(cond, yes);
+        self.asm.b(Target::Label(no));
+
+        if strict {
+            let leaf = self.asm.label();
+            self.asm.bind(other);
+            self.asm.put(a::cmp(X, X0, X1, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, equal);
+            self.asm.put(a::cmp(X, X2, X3, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, unequal);
+            self.asm.imm(X16, STR_HI);
+            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, leaf);
+            self.asm.imm(X16, BIGINT_HI);
+            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, unequal);
+            self.asm.bind(leaf);
+            self.js_leaf(js::strict_eq as *const ());
+            self.asm.cbz(true, X, X0, equal);
+            self.asm.b(Target::Label(unequal));
+        }
+    }
+
+    /// Extracts tags for the numeric templates, with `INT_HI` in X16.
+    fn js_tags(&mut self) {
         self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
         self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
         self.asm.imm(X16, INT_HI);
+    }
+
+    /// Takes `slow` unless the tags from `js_tags` are both immediate ints.
+    fn int_pair(&mut self, slow: Label) {
         self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
         self.asm
             .put(a::ccmp(false, X, X3, CcmpOperand::Reg(X16), 0, Cond::Eq));
         self.asm.b_cond(Cond::Ne, slow);
     }
 
-    /// `JS_BINOP`/`JS_BINOP_K` (`right`: `R[C]` or `K[C]`) on two immediate ints: `+`, `-`
-    /// and `*` exactly (overflow and `-0` take the generic step), the 32-bit operators
-    /// (never missing) and the comparisons; every other operator or operand takes the generic
-    /// step.
-    fn js_arith(&mut self, pc: usize, len: usize, ins: Ins, right: Operand) -> bool {
+    /// `JS_BINOP` and `JS_BINOP_K`: immediate ints first, then native doubles, with the
+    /// interpreter handling coercions and operators without templates.
+    fn js_arith(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let dest = ins.a();
-        if dest * 8 > MAX_SLOT_BYTES {
-            return false;
-        }
-        let Some(op) = JsArith::of(self.input.canon[pc + 1].bits()) else {
+        let Some((op, (left, right))) = JsArith::of(ins, self.input.canon[pc + 1].bits()) else {
             return false;
         };
-        if self
-            .constant(right)
-            .is_some_and(|value| value.to_bits() >> 47 != INT_HI)
-        {
+        if dest * 8 > MAX_SLOT_BYTES || !self.load(X0, left) || !self.load(X1, right) {
             return false;
         }
-        let slow = self.slow(pc, len);
-        if !self.load(X0, Operand::R(ins.b())) || !self.load(X1, right) {
-            return false;
-        }
-        self.int_pair(slow);
-        match op {
-            JsArith::Add | JsArith::Sub => {
-                let alu = if op == JsArith::Add {
-                    AddSub::Adds
-                } else {
-                    AddSub::Subs
+        let result = match op {
+            JsArith::Cmp(cmp, strict) => {
+                self.js_bool(dest, |this, yes, no| {
+                    this.js_compare((cmp, strict), (yes, no), (left, right), (pc, len));
+                });
+                return true;
+            }
+            JsArith::Mod => {
+                let slow = self.slow(pc, len);
+                self.js_leaf(js::remainder as *const ());
+                self.asm.imm(X16, js::MISS);
+                self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Eq, slow);
+                X0
+            }
+            JsArith::Add | JsArith::Sub | JsArith::Mul | JsArith::Div => {
+                let slow = self.slow(pc, len);
+                let number = self.asm.label();
+                let store = self.asm.label();
+                self.js_tags();
+                if op != JsArith::Div {
+                    self.int_pair(number);
+                    self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
+                    if op == JsArith::Mul {
+                        // A signed payload fits 47 bits iff its shifted product fits 64.
+                        self.asm.sext(X5, X1);
+                        self.asm.put(a::mul(X, X6, X4, X5));
+                        self.asm.put(a::mulh(true, X7, X4, X5));
+                        self.asm.put(a::cmp(X, X7, X6, Shift::Asr, 63));
+                        self.asm.b_cond(Cond::Ne, number);
+                        // A zero product with a negative factor is `-0`, a float.
+                        let nonzero = self.asm.label();
+                        self.asm.cbz(true, X, X6, nonzero);
+                        self.asm
+                            .put(a::logical_reg(Logic::Orr, X, X7, X4, X5, Shift::Lsl, 0));
+                        self.asm.tbz(true, X7, 63, number);
+                        self.asm.bind(nonzero);
+                    } else {
+                        let alu = if op == JsArith::Add { AddSub::Adds } else { AddSub::Subs };
+                        self.asm.put(a::add_shifted(alu, X, X6, X4, X1, Shift::Lsl, 17));
+                        self.asm.b_cond(Cond::Vs, number);
+                    }
+                    self.asm.box_shifted(X6);
+                    self.asm.b(Target::Label(store));
+                }
+                self.asm.bind(number);
+                self.load_double(X0, X2, D0, slow);
+                self.load_double(X1, X3, D1, slow);
+                let fp = match op {
+                    JsArith::Add => a::Fp2::Fadd,
+                    JsArith::Sub => a::Fp2::Fsub,
+                    JsArith::Mul => a::Fp2::Fmul,
+                    _ => a::Fp2::Fdiv,
                 };
-                self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
-                self.asm
-                    .put(a::add_shifted(alu, X, X6, X4, X1, Shift::Lsl, 17));
-                self.asm.b_cond(Cond::Vs, slow);
-                self.asm.box_shifted(X6);
+                // Inputs and the architecture's default invalid NaN have canonical payloads.
+                self.asm.put(Ok(a::fp2(fp, D2, D0, D1)));
+                self.asm.put(a::fmov_to_gpr(X6, D2));
+                self.asm.bind(store);
+                X6
             }
-            JsArith::Mul => {
-                // A signed payload fits 47 bits iff its shifted product fits 64.
-                self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
-                self.asm.sext(X5, X1);
-                self.asm.put(a::mul(X, X6, X4, X5));
-                self.asm.put(a::mulh(true, X7, X4, X5));
-                self.asm.put(a::cmp(X, X7, X6, Shift::Asr, 63));
-                self.asm.b_cond(Cond::Ne, slow);
-                // A zero product with a negative factor is `-0`, a float.
-                let nonzero = self.asm.label();
-                self.asm.cbz(true, X, X6, nonzero);
-                self.asm
-                    .put(a::logical_reg(Logic::Orr, X, X7, X4, X5, Shift::Lsl, 0));
-                self.asm.tbz(true, X7, 63, slow);
-                self.asm.bind(nonzero);
-                self.asm.box_shifted(X6);
-            }
-            JsArith::And
-            | JsArith::Or
-            | JsArith::Xor
-            | JsArith::Shl
-            | JsArith::Shr
+            JsArith::And | JsArith::Or | JsArith::Xor | JsArith::Shl | JsArith::Shr
             | JsArith::Ushr => {
-                // `ToInt32` of an immediate int is its low word; the hardware masks shift
-                // counts to 5 bits as `JavaScript` does.
+                let slow = self.slow(pc, len);
+                self.js_tags();
+                self.int_pair(slow);
                 let word = match op {
                     JsArith::And => a::logical_reg(Logic::And, W, X6, X0, X1, Shift::Lsl, 0),
                     JsArith::Or => a::logical_reg(Logic::Orr, W, X6, X0, X1, Shift::Lsl, 0),
@@ -1666,24 +1766,136 @@ impl Compiler<'_, '_> {
                     _ => a::data_reg(a::DataReg::Lsr, W, X6, X0, X1),
                 };
                 self.asm.put(word);
-                // `>>>` is unsigned: the 32-bit result is already zero-extended.
                 if op != JsArith::Ushr {
                     self.asm.put(a::extend(a::ExtendOp::Sxtw, X, X6, X6));
                 }
-                self.asm
-                    .put(a::bitfield_alias(BitfieldAlias::Bfi, X, X6, X16, 47, 17));
+                self.asm.put(a::bitfield_alias(BitfieldAlias::Bfi, X, X6, X16, 47, 17));
+                X6
             }
-            JsArith::Cmp(cmp) => {
-                // `TRUE` is `FALSE` plus one.
-                self.asm.imm(X6, FALSE);
-                self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
-                self.asm.put(a::cmp(X, X4, X1, Shift::Lsl, 17));
-                self.asm
-                    .put(a::cond_op(a::CondSel::Csinc, X, X6, X6, js_cond(cmp)));
-            }
-        }
-        self.asm.str(X6, BASE, dest as i64 * 8);
+        };
+        self.asm.str(result, BASE, dest as i64 * 8);
         true
+    }
+
+    fn js_bool(&mut self, dest: usize, emit: impl FnOnce(&mut Self, Label, Label)) {
+        let (yes, no, store) = (self.asm.label(), self.asm.label(), self.asm.label());
+        emit(self, yes, no);
+        self.asm.bind(yes);
+        self.asm.imm(X0, TRUE);
+        self.asm.b(Target::Label(store));
+        self.asm.bind(no);
+        self.asm.imm(X0, FALSE);
+        self.asm.bind(store);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+    }
+
+    /// GC-free primitive unary conversions. A possible user conversion is a cold miss.
+    fn js_unary(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        use compiler::opflags::{JS_UNARY_BOOL, JS_UNARY_NOT};
+        if ins.a() * 8 > MAX_SLOT_BYTES || !self.load(X0, Operand::R(ins.b())) {
+            return false;
+        }
+        let op = ins.c() as u32;
+        if matches!(op, JS_UNARY_BOOL | JS_UNARY_NOT) {
+            self.js_bool(ins.a(), |this, yes, no| {
+                let (truthy, falsy) = if op == JS_UNARY_BOOL { (yes, no) } else { (no, yes) };
+                this.js_truth(truthy, falsy);
+            });
+        } else {
+            let Some(leaf) = js::unary(op) else {
+                return false;
+            };
+            let slow = self.slow(pc, len);
+            self.js_leaf(leaf);
+            self.asm.imm(X16, js::MISS);
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, slow);
+            self.asm.str(X0, BASE, ins.a() as i64 * 8);
+        }
+        true
+    }
+
+    /// Cache hits preserve the interpreter's shape/prototype and barriers. Any miss runs
+    /// the original (not-yet-executed) operation in the cold path.
+    fn js_access(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
+        let Some(plan) = JsAccess::of(self.input, pc, ins, op) else {
+            return false;
+        };
+        if plan.dest.is_some_and(|slot| slot * 8 > MAX_SLOT_BYTES)
+            || !self.load(X2, Operand::R(ins.b()))
+        {
+            return false;
+        }
+        match plan.arg {
+            Some(JsAccessArg::Slot(slot)) => {
+                if !self.load(X3, Operand::R(slot)) {
+                    return false;
+                }
+            }
+            Some(JsAccessArg::Address(slot)) => {
+                if slot * 8 > MAX_SLOT_BYTES {
+                    return false;
+                }
+                self.asm.add_const(X3, BASE, slot as i64 * 8);
+            }
+            None => {}
+        }
+        if plan.value.is_some_and(|slot| !self.load(X4, Operand::R(slot))) {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        self.asm.mov(X0, TH);
+        self.asm.imm(X1, plan.site as u64);
+        self.js_leaf(plan.helper);
+        self.asm.imm(X16, js::MISS);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
+        if let Some(dest) = plan.dest {
+            self.asm.str(X0, BASE, dest as i64 * 8);
+        }
+        true
+    }
+
+    /// Fresh mutable dictionary literal with a published allocation safepoint on grant miss.
+    fn js_build(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, first, count) = (ins.a(), ins.b(), ins.c());
+        let template = Operand::K(self.input.canon[pc + 1].bits() as usize);
+        if dest * 8 > MAX_SLOT_BYTES || (first + count) * 8 > MAX_SLOT_BYTES
+            || !self.load(X1, template)
+        {
+            return false;
+        }
+        self.asm.mov(X0, TH);
+        self.asm.add_const(X2, BASE, first as i64 * 8);
+        self.asm.imm(X3, count as u64);
+        self.js_leaf(js::try_build as *const ());
+        let alloc = self.asm.label();
+        let done = self.pcs[pc + len];
+        self.asm.imm(X16, js::MISS);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, alloc);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(alloc);
+        self.load(X0, template);
+        let args = [Arg::Reg(X0), Arg::Slot(first), Arg::Imm(count as u64)];
+        self.call_published(
+            pc,
+            len,
+            (js::build as *const ()).addr(),
+            &args,
+            Some(dest),
+            true,
+        );
+        self.asm.b(Target::Label(done));
+        self.asm.section = section;
+        true
+    }
+
+    fn js_leaf(&mut self, helper: *const ()) {
+        self.asm.imm(X16, helper.addr() as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
     }
 
     /// `BR_CMP` with `in`/`not in` (`op`): an exact dict, set or frozenset container and a key
@@ -2334,6 +2546,7 @@ impl Compiler<'_, '_> {
                     return false;
                 }
             }
+            CellSource::LazySlot(_) => return false,
             CellSource::Closure(entry) => {
                 self.asm.ldr(X0, BASE, FUNC);
                 self.asm
@@ -2626,6 +2839,8 @@ impl Compiler<'_, '_> {
         // The first slot of a one-byte index table.
         self.asm
             .put(a::logical_imm(Logic::And, X, X6, X1, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrb, X11, X6, DICT_MODE);
+        self.asm.tbz(true, X11, objects::dict::MODE_INLINE.trailing_zeros(), helper);
         self.asm.ldr(X7, X6, DICT_SLOTS);
         self.asm.put(a::add_imm(AddSub::Sub, X, X8, X7, 1, false));
         self.asm
@@ -2642,7 +2857,6 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp_imm(W, X9, DICT_BYTE_SENTINEL, false));
         self.asm.b_cond(Cond::Hs, helper);
         self.asm.ldr(X10, X6, DICT_ENTRIES);
-        self.asm.mem(IntMem::Ldrb, X11, X6, DICT_MODE);
         self.asm.tbz(true, X11, 0, general);
         // Compact entries: key, value.
         self.asm
@@ -2750,6 +2964,8 @@ impl Compiler<'_, '_> {
             return false;
         }
         self.sequence_index(false, slow);
+        self.asm.mem(IntMem::LdrW, X9, X5, HDR_AUX);
+        self.asm.cbz(true, W, X9, slow);
         self.asm.mem(IntMem::Ldrb, X9, X5, LIST_SORTING);
         self.asm.cbz(true, W, X9, slow);
         self.asm.ldr(X10, BASE, ins.a() as i64 * 8);

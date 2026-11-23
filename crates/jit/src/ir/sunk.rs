@@ -126,6 +126,13 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
                 return None;
             }
             let base = buf.ins(address.ref1());
+            if base.op() == IrOp::FLOAD && base.op2 == Field::DictEntries as u16 {
+                let owner = base.ref1();
+                let alloc = buf.get(owner)?;
+                let word = u16::try_from(buf.payload(index)).ok()?;
+                return (alloc.op() == IrOp::NEWJSDICT && word < alloc.op2)
+                    .then_some((owner, SunkTarget::DictWord(word)));
+            }
             let items_of = match (base.op(), Field::from_u16(base.op2)) {
                 (IrOp::FREF, Some(Field::TupleItem0)) | (IrOp::FLOAD, Some(Field::ListItems)) => {
                     base.ref1()
@@ -166,7 +173,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
         return None;
     }
     let (class, count) = match op {
-        IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR => (ins.ref1(), ins.op2),
+        IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR | IrOp::NEWJSDICT => (ins.ref1(), ins.op2),
         IrOp::NEWDICT => (IrRef::NONE_OPERAND, ins.op2),
         IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
         IrOp::NEWMETHOD | IrOp::NEWFUNC => (ins.ref1(), 0),

@@ -11,7 +11,7 @@ use crate::{
 
 use super::frozen;
 use super::{
-    Dict, DictEvent, DictIter, Entry, EntryKind, Exc, IterEntry, MODE_COLLISIONS, Probe,
+    Dict, DictEvent, DictIter, Entry, EntryKind, Exc, IterEntry, Probe,
     append_entry, clear, contains, delitem, direct_source, eq, getitem, index_width, iter,
     iter_entry, iter_next, iter_value, iterator_reduction, len, lookup, new, new_iter,
     new_with_type, next_entry, next_key_hash, notify, pop_key, rebuild, remove_at, repr, setitem,
@@ -161,10 +161,13 @@ fn dict_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
 
 fn sizeof_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let dict = receiver(this);
-    // Keep the reported dict size independent of private probe metadata.
-    let size = typeops::allocation_size(rt, this)
-        + dict.slots.get() * index_width(dict.slots.get())
-        + super::entry_capacity(dict.slots.get()) * dict.entry_words() * size_of::<Value>();
+    // A compact instance owns its inline words (already in allocation_size), not the
+    // template's key table. As before, exclude private probe flags from ordinary sizes.
+    let mut size = typeops::allocation_size(rt, this);
+    if !dict.inline() {
+        size += dict.slots.get() * index_width(dict.slots.get())
+            + super::entry_capacity(dict.slots.get()) * dict.entry_words() * size_of::<Value>();
+    }
     int::from_i128(rt, size as i128)
 }
 
@@ -247,6 +250,7 @@ fn popitem(rt: &mut Rt, this: Value) -> PyResult<Value> {
         while dict.bucket(probe.slot) != index {
             probe.advance();
         }
+        super::prepare_removal(rt, dict)?;
         let old = remove_at(rt, dict, probe.slot, index);
         dict.entries_len.set(index);
         return tuple::from_slice(rt, &[old.key, old.value]);
@@ -291,33 +295,7 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
         notify(rt, target, DictEvent::Cloned, source_value, Value::UNBOUND);
         // These fast paths preserve consumed append credits. copy() can also preserve
         // holes; merging into an empty dict only clones appropriately sized dense tables.
-        rebuild(rt, target, source.slots.get(), kind)?;
-        let slots = source.slots.get();
-        let collisions = source.mode.get() & MODE_COLLISIONS;
-        // SAFETY: both tables have `slots` buckets, the same entry layout (`kind`) and room
-        // for `entries_len` entries (the same capacity); the buffers are distinct. Holes copy
-        // as holes, keeping the source's append credits. Copy the flags only if initialized.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                source.entries.get(),
-                target.entries.get(),
-                source.entries_len.get() * source.entry_words(),
-            );
-            core::ptr::copy_nonoverlapping(
-                source.indices.get(),
-                target.indices.get(),
-                slots * index_width(slots),
-            );
-            if collisions != 0 {
-                core::ptr::copy_nonoverlapping(source.probe_flags(), target.probe_flags(), slots);
-            }
-        }
-        target.mode.set(target.mode.get() | collisions);
-        target.entries_len.set(source.entries_len.get());
-        target.used.set(len(source));
-        target.usable.set(source.usable.get());
-        rt.barrier(target);
-        return Ok(());
+        return super::clone_table(rt, target, source);
     }
     let mut slots = 8_usize;
     while slots / 3 * 2 + slots % 3 * 2 / 3 < len(source) {

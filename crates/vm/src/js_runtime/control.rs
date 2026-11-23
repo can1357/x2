@@ -1,0 +1,810 @@
+//! Iteration-based destructuring, `for … in` cursors and static switch lookup.
+
+use std::cmp::Ordering;
+
+use abi::Value;
+use compiler::CodeFlags;
+use compiler::opflags::JsControlOp;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, container, descr, instance, typeops};
+
+use super::ops_helpers::{get_prop, number_of};
+use super::{JS_ARRAY_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY,
+    StateKey, TypeKey, call_this, int_value, is_callable, is_js_object, is_proto_dict, js_truthy,
+    name, new_str, proto_dict_proto, put, registered, state_rt, type_error, vm_of};
+use crate::generator::AnyGen;
+use crate::state::VmThread;
+
+static ENUM_TYPE: TypeKey = TypeKey::new("JsForInIterator");
+static BIND_TYPE: TypeKey = TypeKey::new("JsArrayBindingIterator");
+static ITERATOR_SYMBOL: StateKey = StateKey::new("js.Symbol.iterator");
+static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
+static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
+static ARRAY_ITERATOR_PROPERTY: StateKey = StateKey::new("js.Array.prototype Symbol.iterator");
+static STRING_ITERATOR_PROPERTY: StateKey = StateKey::new("js.String.prototype Symbol.iterator");
+static GENERATOR_ITERATOR_PROPERTY: StateKey = StateKey::new("js.Generator.prototype Symbol.iterator");
+static OBJECT_ITERATOR_PROPERTY: StateKey = StateKey::new("js.Object.prototype Symbol.iterator");
+static ARRAY_KEYS_VERSION: StateKey = StateKey::new("js.Array.prototype enumerable keys");
+static STRING_KEYS_VERSION: StateKey = StateKey::new("js.String.prototype enumerable keys");
+static OBJECT_KEYS_VERSION: StateKey = StateKey::new("js.Object.prototype enumerable keys");
+
+pub(super) static CONTROL: MethodDef = MethodDef::method(
+    "_js_control", NativeFn::Positional { min: 2, max: 3, f: dispatch },
+);
+static DEFAULT_ITERATOR_DEF: MethodDef = MethodDef::method(
+    "[Symbol.iterator]", NativeFn::Positional { min: 1, max: 1, f: default_iterator },
+);
+static BIND_METHODS: &[MethodDef] = &[
+    MethodDef::method("next", NativeFn::JsNoArgs(bind_next_object)),
+];
+
+pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
+    let base = vm.rt.ty(BuiltinType::Object);
+    for (key, name, fields, methods) in [
+        (&ENUM_TYPE, "JsForInIterator", 7, &[][..]),
+        (&BIND_TYPE, "JsArrayBindingIterator", 4, BIND_METHODS),
+    ] {
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &typeops::StaticTypeSpec {
+                name,
+                module: "js",
+                doc: None,
+                layout: instance::layout(fields),
+                flags: TypeFlags::NONE,
+                methods,
+            },
+            &[base],
+        )?;
+        ty.iternext.set(Some(if core::ptr::eq(key, &ENUM_TYPE) { enum_next } else { bind_next_native }));
+        vm.register_type(key, ty);
+    }
+    Ok(())
+}
+
+pub(super) fn install_symbol(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    let symbol = instance::new(rt, rt.ty(BuiltinType::Object))?;
+    vm_of(rt).set_state(&ITERATOR_SYMBOL, symbol);
+    let namespace = dict::with_capacity(rt, 1)?;
+    put(rt, namespace, "iterator", symbol)?;
+    let ns = namespace.value(rt);
+    put(rt, globals, "Symbol", ns)?;
+    let method = descr::new_native_function(rt, &DEFAULT_ITERATOR_DEF, Value::NONE)?;
+    vm_of(rt).set_state(&DEFAULT_ITERATOR, method);
+    let array = Gc::<Dict>::downcast(state_rt(rt, &JS_ARRAY_PROTO_KEY)).expect("installed array prototype");
+    let values = name(rt, "values")?;
+    let values = dict::lookup(rt, array, values)?.expect("installed Array.prototype.values");
+    for (key, value) in [
+        (&ARRAY_VALUES, values),
+        (&ARRAY_ITERATOR_PROPERTY, values),
+        (&STRING_ITERATOR_PROPERTY, method),
+        (&GENERATOR_ITERATOR_PROPERTY, method),
+    ] {
+        vm_of(rt).set_state(key, value);
+    }
+    for (proto, recorded) in [
+        (&JS_ARRAY_PROTO_KEY, &ARRAY_KEYS_VERSION),
+        (&JS_STRING_PROTO_KEY, &STRING_KEYS_VERSION),
+        (&JS_OBJECT_PROTO_KEY, &OBJECT_KEYS_VERSION),
+    ] {
+        let proto = Gc::<Dict>::exact(state_rt(rt, proto)).expect("installed prototype");
+        let version = dict::keys_version(rt, proto);
+        vm_of(rt).set_state(recorded, int_value(i64::from(version)));
+    }
+    Ok(())
+}
+
+pub(super) fn is_iterator_key(rt: &Rt, key: Value) -> bool {
+    key.is_obj() && key == state_rt(rt, &ITERATOR_SYMBOL)
+}
+
+pub(super) fn takes_this(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &DEFAULT_ITERATOR_DEF)
+}
+
+fn iterator_property_slot(rt: &Rt, proto: Value) -> Option<&'static StateKey> {
+    [
+        (&JS_ARRAY_PROTO_KEY, &ARRAY_ITERATOR_PROPERTY),
+        (&JS_STRING_PROTO_KEY, &STRING_ITERATOR_PROPERTY),
+        (&JS_GENERATOR_PROTO_KEY, &GENERATOR_ITERATOR_PROPERTY),
+        (&JS_OBJECT_PROTO_KEY, &OBJECT_ITERATOR_PROPERTY),
+    ].into_iter().find_map(|(key, slot)| (state_rt(rt, key) == proto).then_some(slot))
+}
+
+/// Store or delete a well-known iterator property without changing the prototype's string
+/// dict layout. User object dictionaries store actual symbol keys.
+pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value>) -> PyResult<bool> {
+    if let Some(items) = Gc::<List>::exact(obj) {
+        list::set_js_iterator(rt, items, value)?;
+        return Ok(true);
+    }
+    if let Some(slot) = iterator_property_slot(rt, obj) {
+        vm_of(rt).set_state(slot, value.unwrap_or(Value::UNBOUND));
+        return Ok(true);
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        let key = state_rt(rt, &ITERATOR_SYMBOL);
+        if let Some(value) = value {
+            super::object_literal::set_dict_property(rt, storage, obj, key, value)?;
+        } else if dict::contains(rt, storage, key)? {
+            dict::delitem(rt, storage, key)?;
+            super::object_literal::remove_accessor(rt, obj, key)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The Symbol.iterator property bypasses string coercion and is not a string key.
+pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Value>> {
+    if obj.is_none() || obj.is_undefined() {
+        return Err(type_error(rt, "Cannot read Symbol.iterator of null or undefined"));
+    }
+    let default_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+    let key = state_rt(rt, &ITERATOR_SYMBOL);
+    if super::protos::is_array_iterator(rt, obj)
+        || (obj.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(obj)))
+    {
+        return Ok(Some(state_rt(rt, &DEFAULT_ITERATOR)));
+    }
+    let mut current = if Gc::<Dict>::downcast(obj).is_some() {
+        obj
+    } else if let Some(items) = Gc::<List>::exact(obj) {
+        if let Some(method) = list::js_iterator(items) {
+            return Ok(Some(method));
+        }
+        state_rt(rt, &JS_ARRAY_PROTO_KEY)
+    } else if Gc::<Str>::exact(obj).is_some() {
+        state_rt(rt, &JS_STRING_PROTO_KEY)
+    } else if AnyGen::downcast(obj).is_some_and(is_js_generator) {
+        state_rt(rt, &JS_GENERATOR_PROTO_KEY)
+    } else {
+        default_proto
+    };
+    for _ in 0..10_000 {
+        let Some(storage) = Gc::<Dict>::downcast(current) else { return Ok(None) };
+        if let Some(slot) = iterator_property_slot(rt, current) {
+            let method = state_rt(rt, slot);
+            if !method.is_unbound() {
+                return Ok(Some(method));
+            }
+        } else if let Some(method) = dict::lookup(rt, storage, key)? {
+            return super::object_literal::read_property(rt, current, obj, key, method).map(Some);
+        }
+        if current == default_proto {
+            return Ok(None);
+        }
+        current = if is_proto_dict(rt, current) { proto_dict_proto(rt, current) } else { default_proto };
+    }
+    Err(type_error(rt, "Cyclic __proto__ value"))
+}
+
+fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let op = args[0].is_int().then(|| JsControlOp::from_i64(args[0].as_int())).flatten();
+    let obj = args[1];
+    match (op, args.get(2).copied()) {
+        (Some(JsControlOp::Enum), None) => enumerate(rt, obj),
+        (Some(JsControlOp::LoopIter), None) => loop_iterator(rt, obj),
+        (Some(JsControlOp::ArrayElide), Some(n)) if n.is_int() && n.as_int() >= 0
+            && let Some(target) = Gc::<List>::exact(obj) =>
+        {
+            let length = list::len(target).checked_add(n.as_int() as usize)
+                .filter(|&len| len <= u32::MAX as usize)
+                .ok_or_else(|| super::range_error(rt, "Invalid array length"))?;
+            list::resize_js(rt, target, length)?;
+            Ok(obj)
+        }
+        (Some(JsControlOp::ArraySpread), Some(source)) if let Some(target) = Gc::<List>::exact(obj) => {
+            spread_into(rt, target, source)?;
+            Ok(obj)
+        }
+        (Some(JsControlOp::BindStart), Some(count)) if count.is_int() => {
+            bind_start(rt, obj, usize::try_from(count.as_int()).ok())
+        }
+        (Some(JsControlOp::BindNext | JsControlOp::BindSkip | JsControlOp::BindRest), Some(index))
+            if index.is_int() && index.as_int() >= 0 && is_binding(rt, obj) =>
+        {
+            let index = index.as_int() as usize;
+            match op {
+                Some(JsControlOp::BindRest) => bind_rest(rt, obj, index),
+                Some(JsControlOp::BindSkip) => Ok(bind_step(rt, obj, index, false)?.unwrap_or(Value::UNDEFINED)),
+                _ => Ok(bind_step(rt, obj, index, true)?.unwrap_or(Value::UNDEFINED)),
+            }
+        }
+        (Some(JsControlOp::BindClose | JsControlOp::BindAbort), None) if is_binding(rt, obj) => {
+            let closed = bind_close(rt, obj);
+            if matches!(op, Some(JsControlOp::BindAbort)) {
+                if closed.is_err() {
+                    rt.clear_exception();
+                }
+            } else {
+                closed?;
+            }
+            Ok(Value::UNDEFINED)
+        }
+        (Some(JsControlOp::Switch), Some(keys)) if let Some(keys) = Gc::<Tuple>::exact(keys) => {
+            Ok(switch_lookup(obj, keys))
+        }
+        _ => Err(type_error(rt, "Invalid JS control operation or arguments")),
+    }
+}
+
+// Static switch tables are sorted by the identical order in TS codegen, then dispatched by
+// ordinal. Neither lookup nor its ordinal branch can invoke user code or perform coercion.
+fn switch_rank(key: Value) -> Option<u8> {
+    if key.is_undefined() { Some(0) }
+    else if key.is_none() { Some(1) }
+    else if key.is_bool() { Some(2) }
+    else if number_of(key).is_some_and(|n| !n.is_nan()) { Some(3) }
+    else if Gc::<Str>::exact(key).is_some() { Some(4) }
+    else { None }
+}
+
+fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
+    let miss = || int_value(-1);
+    let Some(rank) = switch_rank(value) else { return miss() };
+    let keys = tuple::as_slice(&keys);
+    let ordinal = keys.binary_search_by(|&key| {
+        let order = switch_rank(key).cmp(&Some(rank));
+        if order != Ordering::Equal {
+            return order;
+        }
+        match rank {
+            2 => key.as_bool().cmp(&value.as_bool()),
+            3 => number_of(key).partial_cmp(&number_of(value)).unwrap_or(Ordering::Less),
+            4 => string::compare(Gc::<Str>::exact(key).expect("rank checked"), Gc::<Str>::exact(value).expect("rank checked")),
+            _ => Ordering::Equal,
+        }
+    });
+    ordinal.map_or_else(|_| miss(), |i| int_value(i as i64))
+}
+
+// Array destructuring uses direct indexing only for exact lists with the still-current builtin
+// iterator and a pattern without reentrant operations between reads. All other paths keep
+// the iterator, cached next method, current position and sticky done state.
+const BIND_SOURCE: u32 = 0;
+const BIND_NEXT: u32 = 1;
+const BIND_KIND: u32 = 2;
+const BIND_INDEX: u32 = 3;
+const DONE: i64 = 0;
+const TEXT: i64 = 2;
+const JS: i64 = 3;
+const NATIVE: i64 = 4;
+
+fn is_binding(rt: &Rt, value: Value) -> bool {
+    value.is_list() || super::protos::is_array_iterator(rt, value)
+        || (value.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(value)))
+}
+
+fn is_js_generator(generator: AnyGen) -> bool {
+    generator.func().code().has_flags(CodeFlags::JS)
+}
+
+fn binder(rt: &mut Rt, source: Value, next: Value, kind: i64) -> PyResult<Value> {
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, source);
+        roots.set(1, next);
+        let ty = registered(rt, &BIND_TYPE)?;
+        let state = instance::new(rt, ty)?;
+        instance::set_field(rt, state, BIND_SOURCE, source);
+        instance::set_field(rt, state, BIND_NEXT, next);
+        instance::set_field(rt, state, BIND_KIND, int_value(kind));
+        instance::set_field(rt, state, BIND_INDEX, int_value(0));
+        Ok(state)
+    })
+}
+
+fn bind_start(rt: &mut Rt, value: Value, fast: Option<usize>) -> PyResult<Value> {
+    let method = iterator_property(rt, value)?;
+    bind_start_method(rt, value, fast, method)
+}
+
+/// Acquire the iterator of a previously resolved @@iterator getter.
+pub(super) fn bind_start_method(
+    rt: &mut Rt,
+    value: Value,
+    fast: Option<usize>,
+    method: Option<Value>,
+) -> PyResult<Value> {
+    if let Some(items) = Gc::<List>::exact(value)
+        && method == Some(state_rt(rt, &ARRAY_VALUES))
+    {
+        if fast.is_some_and(|need| need <= list::len(items) && !list::has_holes(items)) {
+            return Ok(value);
+        }
+        // The builtin returns a new iterator with its native `next` method. Its
+        // state advances through sparse values without building a result per item.
+        return super::protos::array_value_iterator(rt, items);
+    }
+    if method == Some(state_rt(rt, &DEFAULT_ITERATOR)) {
+        if Gc::<Str>::exact(value).is_some() {
+            return binder(rt, value, Value::NONE, TEXT);
+        }
+        if AnyGen::downcast(value).is_some_and(is_js_generator) {
+            // Even the builtin @@iterator reads `next` from its result once, and a user may
+            // have replaced Generator.prototype.next.
+            return custom_binder(rt, value);
+        }
+    }
+    if let Some(method) = method.filter(|method| !method.is_none() && !method.is_undefined()) {
+        if !is_callable(rt, method) {
+            return Err(type_error(rt, "Symbol.iterator is not callable"));
+        }
+        let iterator = call_this(rt, method, value, &[])?;
+        return custom_binder(rt, iterator);
+    }
+    // Python iterator/sequence slots are the interop path, not an implicit iterator for JS
+    // object dictionaries or for arrays/strings whose @@iterator has been removed.
+    if Gc::<Dict>::downcast(value).is_some() || value.is_list() || Gc::<Str>::exact(value).is_some()
+        || AnyGen::downcast(value).is_some_and(is_js_generator) || method.is_some() || !value.is_heap()
+    {
+        return Err(type_error(rt, "Value is not iterable"));
+    }
+    let iterator = container::iter(rt, value)?;
+    binder(rt, iterator, Value::NONE, NATIVE)
+}
+
+/// Append a JS iterable to a fresh literal or argument array. A still-default dense
+/// list iterator cannot invoke user code, so its source can be copied in bulk.
+fn spread_into(rt: &mut Rt, target: Gc<List>, source: Value) -> PyResult<()> {
+    let method = iterator_property(rt, source)?;
+    if let Some(items) = Gc::<List>::exact(source)
+        && !list::has_holes(items)
+        && method == Some(state_rt(rt, &ARRAY_VALUES))
+    {
+        return list::extend(rt, target, source);
+    }
+    for_each_value(rt, source, method, |rt, value| list::append(rt, target, value))
+}
+
+
+/// Visits values from a resolved JS iterator. An untouched builtin array iterator is
+/// equivalent to reading the current index and length before each step.
+pub(super) fn for_each_value(
+    rt: &mut Rt,
+    source: Value,
+    method: Option<Value>,
+    mut visit: impl FnMut(&mut Rt, Value) -> PyResult<()>,
+) -> PyResult<()> {
+    if let Some(items) = Gc::<List>::exact(source)
+        && method == Some(state_rt(rt, &ARRAY_VALUES))
+    {
+        return abi::rooted(rt, 2, |rt, roots| {
+            roots.set(0, source);
+            let mut index = 0;
+            while index < list::len(items) {
+                let value = super::ops_helpers::lookup_array_index(rt, items, index)?
+                    .unwrap_or(Value::UNDEFINED);
+                roots.set(1, value);
+                visit(rt, value)?;
+                index += 1;
+            }
+            Ok(())
+        });
+    }
+    let iterator = bind_start_method(rt, source, None, method)?;
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, iterator);
+        while let Some(value) = bind_step(rt, iterator, 0, true)? {
+            roots.set(1, value);
+            if visit(rt, value).is_err() {
+                roots.set(1, rt.take_exception());
+                let _ = bind_close(rt, iterator);
+                rt.clear_exception();
+                return Err(rt.raise_value(roots[1]));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn custom_binder(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
+    if !is_js_object(iterator) {
+        return Err(type_error(rt, "Symbol.iterator did not return an object"));
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, iterator);
+        let next = name(rt, "next")?;
+        let next = get_prop(rt, iterator, next)?;
+        binder(rt, iterator, next, JS)
+    })
+}
+
+fn default_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = args[0];
+    if super::protos::is_array_iterator(rt, obj)
+        || (obj.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(obj)))
+    {
+        Ok(obj)
+    } else if Gc::<Str>::exact(obj).is_some() {
+        binder(rt, obj, Value::NONE, TEXT)
+    } else if AnyGen::downcast(obj).is_some_and(is_js_generator) {
+        Ok(obj)
+    } else {
+        Err(type_error(rt, "Invalid builtin iterator receiver"))
+    }
+}
+
+pub(super) fn bind_step(rt: &mut Rt, state: Value, fast_index: usize, read: bool) -> PyResult<Option<Value>> {
+    if let Some(items) = Gc::<List>::exact(state) {
+        return Ok(list::item_at(items, fast_index));
+    }
+    if super::protos::is_array_iterator(rt, state) {
+        return container::next(rt, state);
+    }
+    let source = instance::field(rt, state, BIND_SOURCE);
+    let kind = instance::field(rt, state, BIND_KIND).as_int();
+    let result = match kind {
+        DONE => return Ok(None),
+        TEXT => text_step(rt, state, Gc::<Str>::exact(source).expect("string binding source"), read),
+        NATIVE => container::next(rt, source),
+        JS => js_step(rt, source, instance::field(rt, state, BIND_NEXT), read),
+        _ => return Err(type_error(rt, "Invalid JS binding iterator")),
+    };
+    if !matches!(result, Ok(Some(_))) {
+        instance::set_field(rt, state, BIND_KIND, int_value(DONE));
+    }
+    result
+}
+
+fn binding_index(rt: &Rt, state: Value) -> usize {
+    instance::field(rt, state, BIND_INDEX).as_int() as usize
+}
+
+fn set_index(rt: &Rt, state: Value, index: usize) {
+    instance::set_field(rt, state, BIND_INDEX, int_value(index as i64));
+}
+
+fn text_step(rt: &mut Rt, state: Value, text: Gc<Str>, read: bool) -> PyResult<Option<Value>> {
+    let index = binding_index(rt, state);
+    if index >= string::len(text) {
+        return Ok(None);
+    }
+    let mut point = string::code_point_at(text, index);
+    let mut next = index + 1;
+    // Python interop may supply two separately stored surrogate code points.
+    if (0xD800..0xDC00).contains(&point) && next < string::len(text) {
+        let low = string::code_point_at(text, next);
+        if (0xDC00..0xE000).contains(&low) {
+            point = 0x10000 + ((point - 0xD800) << 10) + low - 0xDC00;
+            next += 1;
+        }
+    }
+    set_index(rt, state, next);
+    if !read {
+        return Ok(Some(Value::UNDEFINED));
+    }
+    if let Some(char) = string::char_at(rt, text, index) {
+        Ok(Some(char))
+    } else {
+        string::from_code_points(rt, &[point]).map(Some)
+    }
+}
+
+fn js_step(rt: &mut Rt, iterator: Value, next: Value, read: bool) -> PyResult<Option<Value>> {
+    if !is_callable(rt, next) {
+        return Err(type_error(rt, "Iterator next is not callable"));
+    }
+    let result = call_this(rt, next, iterator, &[])?;
+    if !is_js_object(result) {
+        return Err(type_error(rt, "Iterator result is not an object"));
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, result);
+        let done = name(rt, "done")?;
+        if js_truthy(get_prop(rt, result, done)?) {
+            return Ok(None);
+        }
+        if !read {
+            return Ok(Some(Value::UNDEFINED));
+        }
+        let value = name(rt, "value")?;
+        get_prop(rt, result, value).map(Some)
+    })
+}
+
+fn loop_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    // The iterator, not just its initial source, remains JS-aware: the array can
+    // grow holes or inherit keys while the body is running.
+    bind_start(rt, value, None)
+}
+
+fn bind_next_native(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
+    bind_step(rt, state, 0, true)
+}
+
+fn bind_next_object(rt: &mut Rt, state: Value) -> PyResult<Value> {
+    let item = bind_step(rt, state, 0, true)?;
+    abi::rooted(rt, 2, |rt, roots| {
+        let value = item.unwrap_or(Value::UNDEFINED);
+        roots.set(0, value);
+        let result = dict::with_capacity(rt, 2)?;
+        roots.set(1, result.value(rt));
+        put(rt, result, "value", value)?;
+        put(rt, result, "done", Value::from_bool(item.is_none()))?;
+        Ok(result.value(rt))
+    })
+}
+
+fn bind_rest(rt: &mut Rt, state: Value, index: usize) -> PyResult<Value> {
+    if let Some(items) = Gc::<List>::exact(state) {
+        return list::get_slice(rt, items, int_value(index as i64), Value::NONE, Value::NONE);
+    }
+    abi::rooted(rt, 2, |rt, roots| {
+        let out = list::with_capacity(rt, 0)?;
+        roots.set(0, out.value(rt));
+        while let Some(item) = bind_step(rt, state, 0, true)? {
+            roots.set(1, item);
+            list::append(rt, out, item)?;
+        }
+        Ok(out.value(rt))
+    })
+}
+
+pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
+    if super::protos::is_array_iterator(rt, state) {
+        return iterator_close_source(rt, state);
+    }
+    if state.is_list() || instance::field(rt, state, BIND_KIND).as_int() != JS {
+        return Ok(());
+    }
+    instance::set_field(rt, state, BIND_KIND, int_value(DONE));
+    let iterator = instance::field(rt, state, BIND_SOURCE);
+    iterator_close_source(rt, iterator)
+}
+
+fn iterator_close_source(rt: &mut Rt, iterator: Value) -> PyResult<()> {
+    let key = name(rt, "return")?;
+    let close = get_prop(rt, iterator, key)?;
+    if close.is_undefined() || close.is_none() {
+        return Ok(());
+    }
+    if !is_callable(rt, close) {
+        return Err(type_error(rt, "Iterator return is not callable"));
+    }
+    if !is_js_object(call_this(rt, close, iterator, &[])?) {
+        return Err(type_error(rt, "Iterator return result is not an object"));
+    }
+    Ok(())
+}
+
+// For-in remembers immutable candidates, then tests ownership immediately before yielding
+// them. Inline literal keys already have an immutable owner; strings and lists use a range.
+// General dict storage can be compacted by the loop body and needs an immutable key snapshot.
+const ENUM_SOURCE: u32 = 0;
+const ENUM_STORAGE: u32 = 1;
+const ENUM_KEYS: u32 = 2;
+const ENUM_SEEN: u32 = 3;
+const ENUM_INDEX: u32 = 4;
+const ENUM_DEPTH: u32 = 5;
+const ENUM_HAS_PROTO: u32 = 6;
+
+fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
+    let ty = registered(rt, &ENUM_TYPE)?;
+    let state = instance::new(rt, ty)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, state);
+        instance::set_field(rt, state, ENUM_SEEN, Value::NONE);
+        instance::set_field(rt, state, ENUM_DEPTH, int_value(0));
+        start_layer(rt, state, source)?;
+        Ok(state)
+    })
+}
+
+fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
+    let storage = if Gc::<Dict>::downcast(source).is_some() {
+        source
+    } else if source.is_obj() && !source.is_list() && !source.is_str() && !source.is_bigint() {
+        let key = name(rt, "__dict__")?;
+        attribute::getattr_opt(rt, source, key)?.unwrap_or(Value::NONE)
+    } else {
+        Value::NONE
+    };
+    instance::set_field(rt, state, ENUM_SOURCE, source);
+    instance::set_field(rt, state, ENUM_STORAGE, storage);
+    let prototype = next_enumerable_proto(rt, source);
+    instance::set_field(rt, state, ENUM_HAS_PROTO, Value::from_bool(!prototype.is_none()));
+    let keys = if let Some(storage) = Gc::<Dict>::downcast(storage) {
+        if let Some(owner) = dict::inline_key_owner(storage)
+            && let Some(table) = dict::frozen_storage(owner)
+            && keys_already_ordered(table)
+        {
+            owner
+        } else {
+            snapshot_keys(rt, source, storage)?
+        }
+    } else if let Some(list) = Gc::<List>::exact(source) {
+        int_value(list::len(list) as i64)
+    } else if let Some(text) = Gc::<Str>::exact(source) {
+        int_value(string::utf16_len(text) as i64)
+    } else {
+        Value::NONE
+    };
+    instance::set_field(rt, state, ENUM_KEYS, keys);
+    instance::set_field(rt, state, ENUM_INDEX, int_value(0));
+    Ok(())
+}
+
+fn builtin_prototype(rt: &Rt, object: Value) -> Option<(&'static StateKey, &'static [MethodDef])> {
+    [
+        (&JS_ARRAY_PROTO_KEY, &ARRAY_KEYS_VERSION, super::protos::ARRAY_METHODS),
+        (&JS_STRING_PROTO_KEY, &STRING_KEYS_VERSION, super::protos::STRING_METHODS),
+        (&JS_OBJECT_PROTO_KEY, &OBJECT_KEYS_VERSION, super::protos::OBJECT_METHODS),
+    ]
+    .into_iter()
+    .find_map(|(proto, key, methods)| (object == state_rt(rt, proto)).then_some((key, methods)))
+}
+
+fn enum_proto(rt: &Rt, object: Value) -> Value {
+    let base = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+    if object == base || object.is_none() || object.is_undefined() {
+        Value::NONE
+    } else if is_proto_dict(rt, object) {
+        proto_dict_proto(rt, object)
+    } else if object.is_list() {
+        state_rt(rt, &JS_ARRAY_PROTO_KEY)
+    } else if Gc::<Str>::exact(object).is_some() {
+        state_rt(rt, &JS_STRING_PROTO_KEY)
+    } else {
+        base
+    }
+}
+
+fn next_enumerable_proto(rt: &Rt, object: Value) -> Value {
+    let mut proto = enum_proto(rt, object);
+    while is_js_object(proto) {
+        if let Some((key, _)) = builtin_prototype(rt, proto) {
+            let baseline = state_rt(rt, key);
+            let storage = Gc::<Dict>::exact(proto).expect("builtin prototype dict");
+            // Updating a builtin value doesn't make its non-enumerable name visible.
+            if baseline.is_int() && i64::from(storage.keys_version.get()) == baseline.as_int() {
+                proto = enum_proto(rt, proto);
+                continue;
+            }
+        }
+        return proto;
+    }
+    Value::NONE
+}
+
+fn index_key(key: Value) -> Option<u32> {
+    let text = Gc::<Str>::exact(key)?;
+    let mut value = 0u32;
+    for (i, cp) in string::code_points(text).enumerate() {
+        let digit = cp.checked_sub(u32::from(b'0')).filter(|&n| n < 10)?;
+        if i == 0 && digit == 0 && string::len(text) != 1 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(digit)?;
+    }
+    (string::len(text) != 0 && value != u32::MAX).then_some(value)
+}
+
+fn keys_already_ordered(storage: Gc<Dict>) -> bool {
+    let mut cursor = 0;
+    let mut last = Some(0);
+    while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+        if let Some(index) = index_key(key) {
+            if last.is_none_or(|last| index < last) {
+                return false;
+            }
+            last = Some(index);
+        } else {
+            last = None;
+        }
+    }
+    true
+}
+
+fn snapshot_keys(rt: &mut Rt, source: Value, storage: Gc<Dict>) -> PyResult<Value> {
+    let mut keys = Vec::with_capacity(dict::len(storage));
+    let mut cursor = 0;
+    let methods = builtin_prototype(rt, source).map_or(&[][..], |(_, methods)| methods);
+    while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+        if is_iterator_key(rt, key) {
+            continue;
+        }
+        if let Some(key) = Gc::<Str>::exact(key)
+            && methods.iter().any(|def| super::str_is(key, def.name))
+        {
+            continue;
+        }
+        keys.push((index_key(key), key));
+    }
+    // All raw values are rooted by the source dict, and nothing invokes user code until
+    // the snapshot is a GC-managed tuple. The insertion order of nonindices is stable.
+    keys.sort_by_key(|&(index, _)| index.unwrap_or(u32::MAX));
+    let out = tuple::new_uninitialized(rt, keys.len())?;
+    for (index, (_, key)) in keys.into_iter().enumerate() {
+        // SAFETY: `out` is still private, and indices are in bounds.
+        unsafe { tuple::set_initial_item(rt, out, index, key) };
+    }
+    Ok(out.value(rt))
+}
+
+fn array_key(rt: &mut Rt, mut index: usize) -> PyResult<Value> {
+    // `usize` needs at most twenty decimal ASCII digits. Avoid making a temporary Rust
+    // String for each emitted index; the only allocation is the JS string itself.
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (index % 10) as u8;
+        index /= 10;
+        if index == 0 {
+            break;
+        }
+    }
+    new_str(rt, std::str::from_utf8(&digits[start..]).expect("ASCII decimal"))
+}
+
+fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
+    loop {
+        let source = instance::field(rt, state, ENUM_SOURCE);
+        let keys = instance::field(rt, state, ENUM_KEYS);
+        let mut index = instance::field(rt, state, ENUM_INDEX).as_int() as usize;
+        let mut owns_candidate = false;
+        let candidate = if let Some(owner) = dict::frozen_storage(keys) {
+            let live = Gc::<Dict>::downcast(source).and_then(dict::inline_key_owner);
+            owns_candidate = live == Some(keys);
+            dict::next_item(owner, &mut index).map(|(k, _)| k)
+        } else if let Some(keys) = Gc::<Tuple>::exact(keys) {
+            let key = tuple::item_at(keys, index);
+            index += 1;
+            key
+        } else if keys.is_int() {
+            let list = Gc::<List>::exact(source);
+            let limit = keys.as_int() as usize;
+            let limit = list.map_or(limit, |items| limit.min(list::len(items)));
+            while index < limit && list.is_some_and(|items| !list::has_own_index(items, index)) {
+                index += 1;
+            }
+            if index < limit {
+                let key = array_key(rt, index)?;
+                index += 1;
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        instance::set_field(rt, state, ENUM_INDEX, int_value(index as i64));
+        if let Some(candidate) = candidate {
+            if !owns_candidate
+                && let Some(storage) = Gc::<Dict>::downcast(instance::field(rt, state, ENUM_STORAGE))
+                && !dict::contains(rt, storage, candidate)?
+            {
+                continue;
+            }
+            let key = if candidate.is_str() { candidate } else { super::js_to_string(rt, candidate)? };
+            if let Some(seen) = Gc::<Dict>::exact(instance::field(rt, state, ENUM_SEEN)) {
+                if dict::contains(rt, seen, key)? {
+                    continue;
+                }
+                dict::setitem(rt, seen, key, Value::TRUE)?;
+            } else if instance::field(rt, state, ENUM_HAS_PROTO).as_bool() {
+                abi::rooted(rt, 1, |rt, roots| {
+                    roots.set(0, key);
+                    let seen = dict::with_capacity(rt, 1)?;
+                    instance::set_field(rt, state, ENUM_SEEN, seen.value(rt));
+                    dict::setitem(rt, seen, key, Value::TRUE)
+                })?;
+            }
+            return Ok(Some(key));
+        }
+        let depth = instance::field(rt, state, ENUM_DEPTH).as_int();
+        if depth >= 10_000 || !instance::field(rt, state, ENUM_HAS_PROTO).as_bool() {
+            return Ok(None);
+        }
+        let proto = next_enumerable_proto(rt, source);
+        if proto.is_none() {
+            return Ok(None);
+        }
+        instance::set_field(rt, state, ENUM_DEPTH, int_value(depth + 1));
+        start_layer(rt, state, proto)?;
+    }
+}

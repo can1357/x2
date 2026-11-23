@@ -105,6 +105,36 @@ fn unary_map_sum_fuses_and_replays_before_effects() {
     assert!(listing.lines().any(|line| line == "map-sum exits ok"));
 }
 
+/// Guarded stdlib calls execute direct native leaves, but a lookup or coercion change falls
+/// back to the runtime without replaying an effect.
+#[test]
+fn javascript_native_leaves_trace() {
+    let program = data!("jit_js_native_leaves.js");
+    let (interpreted, _) = run(&["--jit=off", "--baseline=off"], program);
+    assert_eq!(interpreted, "native leaves ok\n");
+    let (listing, _) = run(
+        &["--jit=on", "--baseline=off", "--jit-hotloop=7", "--jit-dump=asm"],
+        program,
+    );
+    assert!(listing.lines().any(|line| line == "native leaves ok"));
+    for helper in [
+        "js_leaf",
+        "js_numeric_leaf",
+        "js_clz32",
+        "js_extreme",
+        "js_extreme_step",
+        "js_primitive_number",
+        "js_array_push",
+        "js_array_push_packed",
+        "js_array_pop",
+        "js_collection_read",
+        "js_collection_store",
+        "js_collection_delete",
+    ] {
+        assert!(listing.contains(&format!("call:{helper}")), "missing {helper}");
+    }
+}
+
 /// The whole program: divisors of both signs of the dividend, wide ints, a divisor that
 /// varies at every pass, one that changes between calls, a zero divisor, an attribute.
 const DIVISORS: &str = "12037000

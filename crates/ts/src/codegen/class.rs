@@ -13,7 +13,7 @@
 //! in `classmethod` (when they use `this`, which is then the class) or `staticmethod`, and
 //! `__init__`: the constructor, or a synthesized one. A constructor runs the instance field
 //! initializers and parameter properties at entry (base class) or right after `super(…)`
-//! returns (derived class), and always returns `None`.
+//! returns (derived class). An explicit object result replaces the original receiver.
 //!
 //! `super(…)` and `super.m(…)` load `super`, the class (the inner name binding, captured
 //! as a cell) and `this` into a three-slot window for `LOAD_SUPER_METHOD`/`LOAD_SUPER_ATTR`
@@ -22,10 +22,11 @@
 
 use abi::Op;
 use compiler::build::{Count, Flags, Reg};
-use compiler::opflags::{JS_UNARY_TOSTRING, SUPER_TWO_ARGS};
+use compiler::opflags::{JS_BR_CMP_SEQ, JS_UNARY_TOSTRING, SUPER_TWO_ARGS};
+use compiler::{Constant, Intrinsic};
 
 use super::expr::{Item, prop_name, static_key};
-use super::{Body, Callee, ClassRef, Cx};
+use super::{Body, Callee, ClassRef, Cx, Storage};
 use crate::ast::{
     CallArg, ClassExpr, ClassMember, Expr, MemberProp, MethodKind, Param, PropKey, Span, Stmt,
 };
@@ -107,6 +108,21 @@ impl<'a> Cx<'a> {
     pub(crate) fn class_body(&mut self, class: ClassRef<'a>) {
         let t = self.t;
         let info = t.classes[&class.span.start];
+
+        // type_new sizes inline instance storage from this tuple and the tuples of its
+        // bases. Dynamic keys remain ordinary writes and may grow the instance dict.
+        let mut names = t.static_attributes.get(&info.body).cloned().unwrap_or_default();
+        names.sort_unstable_by(|a, b| a.as_py_str().as_bytes().cmp(b.as_py_str().as_bytes()));
+        let names = names
+            .into_iter()
+            .map(|name| self.e().constant(Constant::Str(name)))
+            .collect();
+        let attributes = self.alloc();
+        self.load_const(attributes, Constant::Tuple(names));
+        let name = self.e().name("__static_attributes__");
+        self.e().ad(Op::STORE_NAME, attributes, name);
+        self.free_reg(attributes);
+
         let mut accessors_done: Vec<(bool, String)> = Vec::new();
         for member in class.members {
             let ClassMember::Method {
@@ -235,6 +251,20 @@ impl<'a> Cx<'a> {
         explicit: Option<(&'a [Param], &'a [Stmt])>,
     ) {
         let params = explicit.map_or(&[][..], |(params, _)| params);
+        if class.super_class.is_some()
+            && let Some(this) = self.t.this_of(func)
+        {
+            let initial = self.regs().reserve(2);
+            let called = initial.offset(1);
+            self.load_binding_to(this, initial);
+            self.load_const(called, Constant::Bool(false));
+            self.u().ctor_initial = Some((initial, called));
+            match self.storage(this) {
+                Storage::Slot(slot) => self.e().ad(Op::DELETE_LOCAL, slot, ()),
+                Storage::Cell(cell) => self.e().ad(Op::DELETE_CELL, cell, ()),
+                Storage::Global => unreachable!("constructor receiver is local"),
+            };
+        }
         self.function_entry(func, params);
         if let Some((_, body)) = explicit {
             self.hoist_functions(body);
@@ -250,6 +280,47 @@ impl<'a> Cx<'a> {
         if let Some((_, body)) = explicit {
             self.stmts(body);
         }
+    }
+
+    /// Finishes the JS constructor's explicit or implicit return after any cleanup.
+    pub(crate) fn ctor_return(&mut self, result: Option<Reg>) {
+        let intrinsic = Callee::Intrinsic(Intrinsic::JsConstructorResult);
+        let Some((initial, _)) = self.unit().ctor_initial else {
+            if let Some(result) = result {
+                // A base constructor ignores primitive returns, even via Python's `__init__`.
+                let none = self.alloc();
+                self.e().ad(Op::LOAD_NONE, none, ());
+                self.call_with(intrinsic, &[none, result], result);
+                self.e().ad(Op::RETURN, result, ());
+                self.free_reg(none);
+            } else {
+                self.e().ad(Op::RETURN_NONE, (), ());
+            }
+            return;
+        };
+        if let Some(result) = result {
+            let implicit = self.label();
+            self.branch_undefined(result, true, implicit);
+            // Before `super()`, only an explicit object may return without accessing `this`.
+            self.call_with(intrinsic, &[result], result);
+            self.e().ad(Op::RETURN, result, ());
+            self.bind(implicit);
+        }
+        let this = self.t.this_of(self.func()).expect("derived receiver");
+        let receiver = self.load_binding(this);
+        let unchanged = self.label();
+        self.e().abcx(
+            Op::JS_BR_CMP,
+            receiver.reg,
+            initial,
+            Flags((JS_BR_CMP_SEQ << 1) | 1),
+            unchanged,
+        );
+        self.e().ad(Op::RETURN, receiver.reg, ());
+        self.bind(unchanged);
+        // A normal Python call of this class still has a None-returning `__init__`.
+        self.e().ad(Op::RETURN_NONE, (), ());
+        self.free(receiver);
     }
 
     /// The instance field initializers, then the parameter properties.
@@ -340,7 +411,7 @@ impl<'a> Cx<'a> {
 
     /// Stages `super`, the class and `this` in three temporaries above the watermark (then
     /// released) and returns the first, for `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD`.
-    fn super_window(&mut self, span: Span) -> Reg {
+    fn super_window(&mut self, span: Span, initial: Option<Reg>) -> Reg {
         let start = self.alloc();
         self.load_global(start, "super");
         let class = self.alloc();
@@ -352,9 +423,13 @@ impl<'a> Cx<'a> {
             }
         }
         let object = self.alloc();
-        match self.t.this_of(self.func()) {
-            Some(binding) => self.load_binding_to(binding, object),
-            None => self.load_undefined(object),
+        if let Some(initial) = initial {
+            self.e().ad(Op::MOVE, object, initial);
+        } else {
+            match self.t.this_of(self.func()) {
+                Some(binding) => self.load_binding_to(binding, object),
+                None => self.load_undefined(object),
+            }
         }
         self.regs().release_to(start);
         start
@@ -373,18 +448,25 @@ impl<'a> Cx<'a> {
     }
 
     /// `R[dst]` = `super(class, this).name` (the method bound, for a spread call).
-    fn super_attr(&mut self, dst: Reg, name: &str, span: Span) {
-        let window = self.super_window(span);
+    fn super_attr(&mut self, dst: Reg, name: &str, span: Span, initial: Option<Reg>) {
+        let window = self.super_window(span, initial);
         let site = self.e().attr_site(name);
         self.e()
             .abcx(Op::LOAD_SUPER_ATTR, dst, window, site, Flags(SUPER_TWO_ARGS));
     }
 
     /// `super.name(items…)`.
-    fn super_call_items(&mut self, name: &str, items: &[Item<'a>], dst: Reg, span: Span) {
+    fn super_call_items(
+        &mut self,
+        name: &str,
+        items: &[Item<'a>],
+        dst: Reg,
+        span: Span,
+        initial: Option<Reg>,
+    ) {
         if items.iter().any(|item| matches!(item, Item::Spread(_))) {
             let function = self.alloc();
-            self.super_attr(function, name, span);
+            self.super_attr(function, name, span, initial);
             let window = self.regs().open_call();
             let callee = window.callee();
             self.e().ad(Op::MOVE, callee, function);
@@ -394,7 +476,7 @@ impl<'a> Cx<'a> {
         }
         let mut window = self.regs().open_call();
         let _ = self.regs().call_arg(&mut window);
-        let stage = self.super_window(span);
+        let stage = self.super_window(span, initial);
         let site = self.e().attr_site(name);
         let callee = window.callee();
         self.e().abcx(
@@ -421,7 +503,17 @@ impl<'a> Cx<'a> {
     pub(crate) fn super_call(&mut self, args: &'a [CallArg], dst: Reg, span: Span) {
         let location = self.set_loc(span);
         let items = Self::items_of(&[], args);
-        self.super_call_items("__init__", &items, dst, span);
+        let state = self.unit().ctor_initial;
+        self.super_call_items(
+            "__init__",
+            &items,
+            dst,
+            span,
+            state.map(|(initial, _)| initial),
+        );
+        if let Some((initial, called)) = state {
+            self.finish_super(initial, called, dst);
+        }
         if let Some((class, params)) = self.unit().ctor_class {
             self.init_instance(class, params);
         }
@@ -432,7 +524,8 @@ impl<'a> Cx<'a> {
     fn super_init_rest(&mut self, args: BindingId) {
         let result = self.alloc();
         let function = self.alloc();
-        self.super_attr(function, "__init__", Span::default());
+        let (initial, called) = self.unit().ctor_initial.expect("derived receiver");
+        self.super_attr(function, "__init__", Span::default(), Some(initial));
         let mut window = self.regs().open_call();
         let callee = window.callee();
         self.e().ad(Op::MOVE, callee, function);
@@ -445,7 +538,20 @@ impl<'a> Cx<'a> {
         self.e().abcx(Op::CALL_EX, result, base, base, site);
         self.regs().close_call(window);
         self.free_reg(function);
+        self.finish_super(initial, called, result);
         self.free_reg(result);
+    }
+
+    /// An object returned by a base constructor replaces `this` before derived field writes.
+    fn finish_super(&mut self, initial: Reg, called: Reg, result: Reg) {
+        let this = self.t.this_of(self.func()).expect("derived receiver");
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsConstructorResult),
+            &[initial, result, called],
+            result,
+        );
+        self.store_binding(this, result);
+        self.load_const(called, Constant::Bool(true));
     }
 
     /// `super.prop(items…)`.
@@ -458,7 +564,7 @@ impl<'a> Cx<'a> {
     ) {
         let location = self.set_loc(span);
         if let Some(name) = self.super_name(prop, span) {
-            self.super_call_items(&name, items, dst, span);
+            self.super_call_items(&name, items, dst, span, None);
         }
         self.e().set_location(location);
     }
@@ -467,7 +573,7 @@ impl<'a> Cx<'a> {
     pub(crate) fn super_prop_to(&mut self, prop: &'a MemberProp, dst: Reg, span: Span) {
         let location = self.set_loc(span);
         match self.super_name(prop, span) {
-            Some(name) => self.super_attr(dst, &name, span),
+            Some(name) => self.super_attr(dst, &name, span, None),
             None => self.load_undefined(dst),
         }
         self.e().set_location(location);

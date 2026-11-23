@@ -10,8 +10,8 @@ use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite, MAX_FRAME
 use crate::decode::{Instruction, decode};
 use crate::live::{Graph, TempSets};
 use crate::opflags::{
-    FORMAT_HAS_SPEC, IMPORT_MODE_MASK, JS_BR_CMP_MAX, JS_BR_IF_TRUE, JS_OP_MAX, JS_UNARY_MAX,
-    SUPER_TWO_ARGS,
+    FORMAT_HAS_SPEC, IMPORT_MODE_MASK, JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT,
+    JS_BR_CMP_MAX, JS_BR_IF_TRUE, JS_OP_MAX, JS_OP_PREPARE_KEY, JS_UNARY_MAX, SUPER_TWO_ARGS,
 };
 
 /// A violated bytecode invariant, with the offending code object and word offset.
@@ -235,9 +235,16 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
         ));
     }
     let mut closure = 0_u64;
+    let mut owned = BTreeSet::new();
+    let uses_lazy_cells = code.cells.iter().any(|cell| matches!(cell.source, CellSource::LazySlot(_)));
     for cell in &code.cells {
+        if uses_lazy_cells && let Some(slot) = cell.source.local_slot() && !owned.insert(slot) {
+            return Err(error(code, None, "frame", "multiple cell descriptors use a lazy code unit's slot"));
+        }
         match cell.source {
             CellSource::Slot(slot) if closure == 0 && slot < code.nlocals => {}
+            CellSource::LazySlot(slot)
+                if closure == 0 && slot < code.nlocals && code.flags.contains(CodeFlags::JS) => {}
             CellSource::Closure(index) if u64::from(index) == closure => closure += 1,
             _ => {
                 return Err(error(
@@ -432,9 +439,15 @@ fn verify_window(
 
 fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), VerifyError> {
     let valid = match ins.op {
-        Op::LOAD_BOOL | Op::MAKE_CELL | Op::YIELD | Op::ASSERT_FAIL => value <= 1,
+        Op::LOAD_BOOL | Op::YIELD | Op::ASSERT_FAIL => value <= 1,
+        Op::MAKE_CELL if code.flags.contains(CodeFlags::JS) => {
+            let lazy = code.cells.iter().any(|cell| cell.source == CellSource::LazySlot(ins.value(0)));
+            if lazy { matches!(value, 2 | 3) } else { value <= 1 }
+        }
+        Op::MAKE_CELL => value <= 1,
         Op::RESUME | Op::RERAISE => value == 0,
-        Op::RAISE => matches!(value, 0 | 1 | 3),
+        Op::RAISE => matches!(value, 0 | 1 | 3)
+            || (value == 5 && code.flags.contains(CodeFlags::JS)),
         Op::LOAD_COMMON_CONST => u8::try_from(value)
             .ok()
             .and_then(CommonConst::from_u8)
@@ -450,10 +463,14 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
         Op::TRY_COUNT_RANGE_BIT => value & 63 < 46 && value >> 6 <= 46,
         Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => value <= SUPER_TWO_ARGS,
         Op::IMPORT_NAME => value & IMPORT_MODE_MASK != IMPORT_MODE_MASK,
-        Op::JS_BINOP | Op::JS_BINOP_K => value <= JS_OP_MAX,
+        Op::JS_BINOP => value <= JS_OP_MAX || value == JS_OP_PREPARE_KEY,
+        Op::JS_BINOP_K => value & !JS_BINOP_K_LEFT <= JS_OP_MAX,
         Op::JS_UNARY => value <= JS_UNARY_MAX,
         Op::JS_BR_TRUTHY => value <= JS_BR_IF_TRUE,
-        Op::JS_BR_CMP => value <= JS_BR_CMP_MAX,
+        Op::JS_BR_CMP => {
+            value & !(JS_BR_CMP_MAX | JS_BR_CMP_CONST | JS_BR_CMP_CONST_LEFT) == 0
+                && (value & JS_BR_CMP_CONST_LEFT == 0 || value & JS_BR_CMP_CONST != 0)
+        }
         _ => false,
     };
     if !valid {

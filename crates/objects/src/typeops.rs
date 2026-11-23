@@ -495,7 +495,7 @@ pub fn call_type(rt: &mut Rt, ty: Gc<Type>, args: &[Value], kwnames: Value) -> P
 
 /// The rest of `type.__call__` after `__new__` (the class attribute `new`) returned `obj`:
 /// the `__init__` step and its skip rules.
-fn initialize(
+pub fn initialize(
     rt: &mut Rt,
     ty: Gc<Type>,
     new: Value,

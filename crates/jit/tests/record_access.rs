@@ -1225,6 +1225,13 @@ def fixed_dict_paths(n):
         total += fixed_match_reader({'x': -1, 'y': 3, 'x': i})
     return total
 
+def observed_literal(n):
+    total = 0
+    for i in range(n):
+        d = {'x': i}
+        total += d['x']
+    return total
+
 def fixed_dict_checkpoint(d, alias, i):
     if i == 55:
         assert d is alias
@@ -1605,6 +1612,23 @@ const fn int(value: i64) -> Value {
 }
 
 #[test]
+fn js_self_cell_read_skips_the_immutable_closure_chain() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/self_cell.js");
+    let mut fixture = Fixture::new();
+    let vm = fixture.interpreter.main_context_mut();
+    let module = vm::import::load_ts_module(vm, &path, "self_cell")
+        .unwrap_or_else(|_| panic!("load self_cell: {}", pending(vm)));
+    let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+    fixture.globals = vm::module::namespace(module).value(&vm.rt);
+    let traces = fixture.traces("run", 100, int(100));
+    assert_lowered("JS self cell", &traces, &["cell.contents"]);
+    assert!(
+        traces.iter().all(|trace| !trace.contains("func.closure")),
+        "trace should keep the guarded cell load but not fetch the closure tuple: {traces:?}"
+    );
+}
+
+#[test]
 fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/literal_shapes.js");
     for backend in [false, true] {
@@ -1615,11 +1639,29 @@ fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
         let module = Gc::<vm::module::Module>::downcast(module).expect("module");
         fixture.globals = vm::module::namespace(module).value(&vm.rt);
         if backend {
-            assert_eq!(fixture.call("literalShapes", 100), int(5050));
+            assert_eq!(fixture.call("literalShapes", 100), int(10500));
+            let pair = Gc::<Dict>::exact(fixture.call("literalExit", 100)).expect("pair");
+            assert_ne!(pair.shape.get(), 0);
+            let mut cursor = 0;
+            let (a, left) = dict::next_item(pair, &mut cursor).expect("left");
+            let (b, right) = dict::next_item(pair, &mut cursor).expect("right");
+            for (key, name) in [(a, b"left".as_slice()), (b, b"right".as_slice())] {
+                let text = Gc::<objects::string::Str>::exact(key).expect("string key");
+                assert_eq!(objects::string::narrow_units(&text), Some(name));
+            }
+            assert_eq!(left, right, "exit replays the shared child once");
+            let child = Gc::<Dict>::exact(left).expect("child");
+            assert_ne!(child.shape.get(), 0);
+            assert_eq!(dict::next_item(child, &mut 0).expect("x").1, int(99));
+            assert_eq!(fixture.call("incrementalShapes", 100), int(10000));
+            fixture.interpreter.main_context_mut().rt.heap().verify().expect("valid compact literals");
         } else {
-            let traces = fixture.traces("literalShapes", 100, int(5050));
-            let build = format!("call:{}", jit::helpers::JS_BUILD_OBJECT.0);
-            assert_lowered("JS literals", &traces, &[&build, "dict.shape", "dict.entries"]);
+            let traces = fixture.traces("literalShapes", 100, int(10500));
+            assert_lowered("JS literals", &traces, &["NEWJSDICT", "dict.shape", "dict.entries"]);
+            let traces = fixture.traces("incrementalShapes", 100, int(10000));
+            let id = jit::helpers::table().iter().position(|call| call.name == "js_shape_add").unwrap();
+            let add = format!("call:{id}");
+            assert_lowered("JS shape transitions", &traces, &["NEWJSDICT", &add, "dict.shape"]);
         }
     }
 }
@@ -1892,6 +1934,34 @@ fn passed_bound_method_recovers_one_wrapper_with_its_original_receiver() {
     drop(fixture);
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("bound_callbacks", 64), expected);
+
+    // The same installed trace must now expose one bound method per LOAD_ATTR, at its
+    // original bytecode. Keep dead wrappers until we inspect their allocation traces.
+    // SAFETY: the fixture owns the running interpreter and its engine.
+    let engine = unsafe { Engine::of(compiled.interpreter.main_context_mut()) }.expect("installed JIT");
+    assert!(engine.stats().installed > 0, "warm-up installed a trace");
+    let rt = &mut compiled.interpreter.main_context_mut().rt;
+    rt.heap_mut().set_automatic_collection(false);
+    vm::tracemalloc::start(rt, 1);
+    let result = compiled.call("bound_callbacks", 64);
+    let traces = vm::tracemalloc::traces();
+    vm::tracemalloc::stop(&mut compiled.interpreter.main_context_mut().rt);
+    let line = SOURCE
+        .lines()
+        .position(|line| line.trim() == "callback = owners[i & 1].apply")
+        .expect("bound method source line") + 1;
+    let wrappers = traces
+        .iter()
+        .filter(|(_, size, trace)| {
+            *size == size_of::<objects::descr::BoundMethod>()
+                && trace.frames.iter().any(|f| {
+                    f.filename.as_ref() == "<record_access>" && f.line as usize == line
+                })
+        })
+        .count();
+    assert_eq!(result, expected);
+    assert_eq!(wrappers, 64, "each LOAD_ATTR allocated its observable wrapper");
+    assert_eq!(compiled.call("bound_callbacks", 64), expected);
 }
 
 #[test]
@@ -1910,6 +1980,9 @@ fn stable_join_reductions_sink_without_reusing_a_python_string() {
             };
             ir.inst_refs()
                 .any(|r| ir.op(r) == IrOp::NEWSTR && jit::ir::sunk::is_sunk(ir, r))
+                && ir.inst_refs().any(|r| {
+                    ir.op(r) == IrOp::XLOAD && ir.ins(r).op2 == jit::ir::ops::XLOAD_VOLATILE
+                })
                 && uses_helper(jit::helpers::LIST_ITEMS_MATCH)
                 && !uses_helper(jit::helpers::STR_SPLIT_COUNT)
                 && !uses_helper(jit::helpers::NATIVE_METHOD)
@@ -2449,7 +2522,8 @@ fn keyword_and_star_calls_bind_at_recording() {
     let mut fixture = Fixture::new();
     let cases: [(&str, i64, &[&str]); 5] = [
         ("kw_only_calls", 21_100, &[]),
-        ("star_param_calls", 15_550, &["call:81"]),
+        // The private **kwargs pack can disappear, but its volatile observer check cannot.
+        ("star_param_calls", 15_550, &["XLOAD", "#0x4"]),
         ("bound_kw_calls", 35_350, &["method.self"]),
         ("star_calls", 16_450, &["call:67"]),
         ("dict_star_calls", 16_450, &["call:66", "call:35"]),
@@ -2482,7 +2556,8 @@ fn keyword_and_star_calls_bind_at_recording() {
 }
 
 /// Positional literal, **literal forwarding, **kw binding, duplicate overwrite and
-/// destructuring all use their original SSA fields. A snapshot may retain their recipes.
+/// destructuring use their original SSA fields. Unique interned keys use compact storage;
+/// duplicate keys retain ordered insertions. Both recipes can be sunk and restored.
 #[test]
 fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
     use jit::ir::IrOp;
@@ -2490,12 +2565,13 @@ fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
     assert_eq!(fixture.call("fixed_dict_paths", 100), int(15_750));
     let recordings = fixture.recorder().take_finished();
     let traces: Vec<_> = recordings.iter().map(check).collect();
-    assert_bound("fixed_dict_paths", &traces, &["NEWDICT"]);
+    assert_bound("fixed_dict_paths", &traces, &["NEWJSDICT", "NEWDICT"]);
     assert!(recordings.iter().any(|trace| {
         let ir = &trace.ir;
         ir.inst_refs().any(|r| ir.op(r) == IrOp::LOOP)
+            && ir.inst_refs().any(|r| ir.op(r) == IrOp::NEWJSDICT)
             && ir.inst_refs().any(|r| ir.op(r) == IrOp::NEWDICT)
-            && ir.inst_refs().filter(|&r| ir.op(r) == IrOp::NEWDICT)
+            && ir.inst_refs().filter(|&r| matches!(ir.op(r), IrOp::NEWJSDICT | IrOp::NEWDICT))
                 .all(|r| jit::ir::sunk::is_sunk(ir, r))
     }), "expected a loop with every dictionary allocation sunk:\n{}", traces.join("\n"));
     for marker in ["DPROBE", "CALLG", "call:7", "call:8", "call:35", "call:42", "call:66"] {
@@ -2507,6 +2583,38 @@ fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
     assert_eq!(compiled.call("fixed_dict_paths", 300), int(137_250));
     compiled.interpreter.main_context_mut().rt.heap_mut().set_stress(gc::Stress::On);
     assert_eq!(compiled.call("fixed_dict_gc", 64), int(118));
+}
+
+/// A heap observer need not be tracemalloc. Starting one before recording must neither
+/// elide Python dicts nor report the recorder's otherwise private frozen layout templates.
+#[test]
+fn observed_literals_do_not_prepare_templates() {
+    use abi::{GcHeader, ObjKind};
+    use std::{cell::Cell, ptr::NonNull};
+
+    thread_local! {
+        static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+    fn allocated(object: NonNull<GcHeader>, _: usize) {
+        // SAFETY: the allocation observer runs immediately after header initialization.
+        let kind = unsafe { object.as_ref() }.kind();
+        COUNTS.with(|counts| {
+            let (dicts, templates) = counts.get();
+            counts.set((dicts + usize::from(kind == ObjKind::Dict),
+                        templates + usize::from(kind == ObjKind::FrozenDict)));
+        });
+    }
+
+    let mut fixture = Fixture::start(true);
+    let rt = &mut fixture.interpreter.main_context_mut().rt;
+    COUNTS.set((0, 0));
+    rt.heap_mut().set_alloc_observer(Some(gc::AllocObserver { allocated, freed: |_| {} }));
+    let result = fixture.call("observed_literal", 100);
+    fixture.interpreter.main_context_mut().rt.heap_mut().set_alloc_observer(None);
+    let (dicts, templates) = COUNTS.get();
+    assert_eq!(result, int(4950));
+    assert!(dicts >= 100, "missing observable Python literal allocations: {dicts}");
+    assert_eq!(templates, 0, "recorder template allocation leaked to observer");
 }
 
 /// A global read in a loop whose body deletes and re-adds that global around another key

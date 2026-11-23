@@ -10,8 +10,9 @@
 //!   child constants start as code objects with the frame shape and names, but without a
 //!   block. Each retains the indexed blob and its shared string table until prepared.
 //!   The block contains:
-//!   - the **K block**: [`KBlockHeader`] (eight words) followed by the constants. `KBASE`
-//!     points at `K[0]`, so the fixed negative slots are `kbase[-8]` the hot-counter slot
+//!   - the **K block**: [`KBlockHeader`] followed by the constants. `KBASE` points at `K[0]`,
+//!     with `kbase[-10]` the optional JS binary side table, `kbase[-9]` the baseline record,
+//!     `kbase[-8]` the hot-counter slot
 //!     mask and the function-entry counter, `kbase[-7]` the hot loop slots, `kbase[-6]` the
 //!     code object itself, `kbase[-5]` the attribute-site array, `[-4]` global sites, `[-3]`
 //!     call sites, `[-2]` item sites, `[-1]` iterator sites. A handler reaches its code and
@@ -116,15 +117,18 @@ pub const NO_DOCSTRING: u32 = u32::MAX;
 const NO_LOCALS_SLOT: u8 = u8::MAX;
 
 /// Words of [`KBlockHeader`], below `K[0]`.
-pub const KBLOCK_HEADER_WORDS: usize = 9;
+pub const KBLOCK_HEADER_WORDS: usize = 10;
 
 /// The K-block slot of the baseline tier's code record, relative to `KBASE`.
 pub const KBASE_BASELINE_SLOT: isize = -9;
 
-/// The fixed negative slots of the K block (PLAN.md §2.6): `kbase[-9] .. kbase[-1]`.
+/// The fixed negative slots of the K block (PLAN.md §2.6): `kbase[-10] .. kbase[-1]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KBlockHeader {
+    /// `kbase[-10]`: JavaScript binary actions, biased by the first site's absolute PC index.
+    /// Null when the code has no specialisable binary operator.
+    js_bin: *mut JsBinSite,
     /// `kbase[-9]`: the baseline tier's record of this code's machine code
     /// (docs/design/baseline-tier.md §3), null when it has none; untraced, never copied.
     pub baseline: *const u8,
@@ -195,6 +199,7 @@ impl AttrCache {
             form: 0,
             type_addr: 0,
             poly: null_mut(),
+            js: null_mut(),
         }
     }
 }
@@ -245,8 +250,7 @@ pub struct AttrCache {
     /// index, by form.
     pub index: u32,
     /// A second version: a user descriptor class's, a class's (`LOAD_ATTR_CLASS`), or a
-    /// module namespace's `keys_version`. A `JS_GET_PROP` plan holds a shared literal shape
-    /// and `index` is the own property's entry in every dict with that shape.
+    /// module namespace's `keys_version`.
     /// Field plans (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`):
     /// 1 for an `Instance`-family receiver (unchecked field access), 0 otherwise.
     pub aux_version: u32,
@@ -262,6 +266,8 @@ pub struct AttrCache {
     /// `LOAD_ATTR_POLY`'s entries, allocated at the site's first polymorphic specialisation
     /// and released with the code; null before.
     pub poly: *mut PolyAttr,
+    /// The independent JavaScript action buffer (null before its first specialisation).
+    pub(crate) js: *mut crate::ops::js_cache::JsCache,
 }
 
 /// The number of receiver types a `LOAD_ATTR_POLY` or `LOAD_METHOD_POLY` site serves.
@@ -363,6 +369,16 @@ pub struct ItemCache {
     /// that slice register is dead after the subscript (memoised by the slice fusion in
     /// `ops::data::containers`; 0 until decided). Unused otherwise.
     pub aux: u32,
+    /// The independent JavaScript action buffer (null before its first specialisation).
+    pub(crate) js: *mut crate::ops::js_cache::JsCache,
+}
+
+/// A PC-indexed binary site; the action is an operand-kind plan, not an opcode byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JsBinSite {
+    pub(crate) state: SiteState,
+    pub(crate) action: crate::ops::js_cache::BinaryAction,
 }
 
 /// An iterator site (`GET_ITER`, `ITER_NEXT`, `GET_AITER`, `AITER_NEXT`).
@@ -647,6 +663,14 @@ unsafe impl HeapObject for Code {
                 }
             }
         }
+        for plans in self.sites_table(&self.attr).iter().map(|site| site.js)
+            .chain(self.sites_table(&self.item).iter().map(|site| site.js))
+        {
+            // SAFETY: non-null pointers are their site's live buffers.
+            if let Some(plans) = unsafe { plans.as_ref() } {
+                plans.trace(tracer);
+            }
+        }
         for site in self.sites_table(&self.global) {
             tracer.value(site.name);
         }
@@ -674,6 +698,12 @@ unsafe impl HeapObject for Code {
             // SAFETY: allocated by the attribute slice with one `PolyAttr`, released once here.
             .map(|poly| unsafe { release_buffer(poly, 1) })
             .sum();
+        let js: usize = self.sites_table(&self.attr).iter().map(|site| site.js)
+            .chain(self.sites_table(&self.item).iter().map(|site| site.js))
+            .filter_map(NonNull::new)
+            // SAFETY: one allocation per active site, released only here.
+            .map(|plans| unsafe { release_buffer(plans, 1) })
+            .sum();
         let analyses = self.analyses.replace(null_mut());
         if !analyses.is_null() {
             // SAFETY: made by `Box::into_raw` in `analyses` and released once, here.
@@ -686,7 +716,7 @@ unsafe impl HeapObject for Code {
         let sites = unsafe { release_block(&self.sites, &self.sites_words) };
         // SAFETY: as above.
         let block = unsafe { release_block(&self.block, &self.block_words) };
-        poly + block + if counted { sites } else { 0 }
+        poly + js + block + if counted { sites } else { 0 }
     }
 }
 
@@ -1269,6 +1299,14 @@ impl Code {
         })
     }
 
+    /// A side-table record at the PC of a verified binary instruction.
+    #[inline(always)]
+    pub(crate) fn js_bin_site(&self, pc: u32) -> *mut JsBinSite {
+        // SAFETY: the caller supplies a PC selected by the same opcode/selector predicate
+        // used when the code's K block reserved and populated this table.
+        unsafe { js_bin_site(self.kbase(), self.at(pc)) }
+    }
+
     /// The opcode in place in the execution copy at word `pc` (a quickened form, or the
     /// canonical opcode): `ENTER` for the entry of code that has not run yet, whose byte is
     /// [`LAZY_ENTRY`] until then; `None` for an X word or a `WIDE` prefix's operand word.
@@ -1819,6 +1857,17 @@ pub const unsafe fn item_site(st: &St, site: usize) -> *mut ItemCache {
     unsafe { kblock_header(st.kbase).item.add(site) }
 }
 
+/// Binary site of the verified (possibly WIDE-prefixed) instruction at `at`.
+///
+/// # Safety
+/// `kbase` belongs to the code whose specialisable JS_BINOP starts at `at`.
+#[inline(always)]
+pub(crate) unsafe fn js_bin_site(kbase: *const Value, at: *const Ins) -> *mut JsBinSite {
+    // SAFETY: caller contract. The biased pointer retains the load block's provenance. The
+    // wrapping add undoes the allocation-time subtraction and indexes by instruction PC.
+    unsafe { kblock_header(kbase).js_bin }.wrapping_add(at.addr() / size_of::<Ins>())
+}
+
 /// Iterator site `site` of the running code.
 ///
 /// # Safety
@@ -2293,8 +2342,34 @@ fn build_block(
         Some(Op::ENTER),
         "code starts with ENTER"
     );
+    // A PC-indexed side table avoids changing the verified bytes or looking up a
+    // hash on every numeric hit. Reserve only the span of specialisable instructions.
+    let mut words_iter = parts.canon.iter();
+    let mut pc = 0;
+    let mut binary_first = None;
+    let mut binary_end = 0;
+    while let Some(first) = words_iter.next() {
+        let wide = first.op() == Some(Op::WIDE);
+        let core = if wide {
+            words_iter.next().expect("verified WIDE core")
+        } else {
+            first
+        };
+        let op = core.op().expect("verified opcode");
+        let x = op.info().x.and_then(|_| words_iter.next());
+        if op == Op::JS_BINOP
+            && x.is_some_and(|word| crate::ops::js_cache::numeric_operator(word.bits()))
+        {
+            binary_first.get_or_insert(pc);
+            binary_end = pc + 1;
+        }
+        pc += op.words() + usize::from(wide);
+    }
+    let binary_first = binary_first.unwrap_or(0);
+    let binary_len = binary_end - binary_first;
     let mut plan = Planner::new();
     let kblock = plan.reserve::<Value>(KBLOCK_HEADER_WORDS + parts.consts.len());
+    let binary = plan.reserve::<JsBinSite>(binary_len);
     debug_assert_eq!(kblock, 0, "the K block starts the block (`Code::kbase`)");
     let words = plan.reserve::<Ins>(parts.canon.len());
     // Positions go narrow when every run fits (relative to the first line `load` and
@@ -2340,7 +2415,14 @@ fn build_block(
     // first at offset 0, 8-byte aligned like its header.
     unsafe {
         let kblock = base.add(kblock).cast::<Value>();
+        let execution = base.add(words).cast::<Ins>();
+        let bin_sites = base.add(binary).cast::<JsBinSite>();
         kblock.cast::<KBlockHeader>().write(KBlockHeader {
+            js_bin: if binary_len == 0 {
+                null_mut()
+            } else {
+                bin_sites.wrapping_sub(execution.add(binary_first).addr() / size_of::<Ins>())
+            },
             baseline: core::ptr::null(),
             hot_mask: slots as u32 - 1,
             hot_entry: counters.entry,
@@ -2362,9 +2444,18 @@ fn build_block(
         // block, so the code of the many functions that never run holds one copy.
         let len = parts.canon.len();
         code.canon_words.set(len as u32);
-        let execution = base.add(words).cast::<Ins>();
         for (pc, word) in parts.canon.iter().enumerate() {
             execution.add(pc).write(word);
+        }
+        for slot in 0..binary_len {
+            bin_sites.add(slot).write(JsBinSite {
+                state: SiteState {
+                    counter: code.cold_counter.get(),
+                    misses: 0,
+                    respecs: 0,
+                },
+                action: crate::ops::js_cache::BinaryAction::None,
+            });
         }
         code.words.set(execution);
         if let Some(entry) = parts.canon.iter().next() {
@@ -2526,7 +2617,7 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
             base,
             item,
             item_len,
-            core::iter::repeat(ItemCache { state, aux: 0 }),
+            core::iter::repeat(ItemCache { state, aux: 0, js: null_mut() }),
         );
         code.iter.place(
             base,

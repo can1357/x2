@@ -41,7 +41,7 @@ pub const POISON: u32 = u32::MAX;
 /// Executions before the first retry after a failed attempt; doubled per failure.
 const BACKOFF_BASE: u16 = 16;
 
-/// The five site kinds, for statistics.
+/// The cache site kinds, for statistics.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SiteKind {
     /// Attribute sites.
@@ -54,11 +54,15 @@ pub enum SiteKind {
     Item,
     /// Iterator sites.
     Iter,
+    /// JavaScript binary operator sites.
+    JsBinop,
 }
 
 impl SiteKind {
     /// Every kind, in report order.
-    pub const ALL: [Self; 5] = [Self::Attr, Self::Global, Self::Call, Self::Item, Self::Iter];
+    pub const ALL: [Self; 6] = [
+        Self::Attr, Self::Global, Self::Call, Self::Item, Self::Iter, Self::JsBinop,
+    ];
 
     /// The report label.
     pub const fn label(self) -> &'static str {
@@ -68,16 +72,19 @@ impl SiteKind {
             Self::Call => "call",
             Self::Item => "item",
             Self::Iter => "iter",
+            Self::JsBinop => "js-binop",
         }
     }
 
     /// The kind of a quickened opcode's site.
     pub const fn of(op: Op) -> Option<Self> {
         match op.canonical() {
-            Op::LOAD_ATTR | Op::STORE_ATTR | Op::LOAD_METHOD => Some(Self::Attr),
+            Op::LOAD_ATTR | Op::STORE_ATTR | Op::LOAD_METHOD
+            | Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD => Some(Self::Attr),
             Op::LOAD_GLOBAL => Some(Self::Global),
             Op::CALL | Op::CALL_KW | Op::CALL_METHOD => Some(Self::Call),
-            Op::GET_ITEM | Op::SET_ITEM => Some(Self::Item),
+            Op::GET_ITEM | Op::SET_ITEM | Op::JS_GET_ELEM | Op::JS_SET_ELEM => Some(Self::Item),
+            Op::JS_BINOP => Some(Self::JsBinop),
             Op::ITER_NEXT => Some(Self::Iter),
             _ => None,
         }
@@ -104,7 +111,7 @@ pub struct KindStats {
 #[derive(Clone, Debug)]
 pub struct CacheStats {
     /// By [`SiteKind`] index.
-    pub kinds: [KindStats; 5],
+    pub kinds: [KindStats; SiteKind::ALL.len()],
     /// Executions per opcode byte.
     pub executions: [u64; 256],
 }
@@ -112,7 +119,7 @@ pub struct CacheStats {
 impl Default for CacheStats {
     fn default() -> Self {
         Self {
-            kinds: [KindStats::default(); 5],
+            kinds: [KindStats::default(); SiteKind::ALL.len()],
             executions: [0; 256],
         }
     }

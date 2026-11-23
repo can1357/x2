@@ -78,6 +78,7 @@ fn raw_shifts_select_bmi2_and_sparse_alloc_does_not_require_bmi1() {
                 heap: &raw const heap,
                 tuple_type: 0,
                 list_type: 0,
+                dict_type: 0,
             }),
             room_check: None,
             marks: true,

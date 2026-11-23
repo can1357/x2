@@ -13,14 +13,15 @@ use objects::list::{self, List};
 use objects::string::Str;
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, container,
-    descr, instance, typeops,
+    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, call,
+    container, descr, instance, typeops,
 };
 
-use super::ops_helpers::to_text;
+use super::ops_helpers::{get_elem, lookup_array_index, to_text};
 use super::{
-    JS_MAP_TYPE, JS_REGEXP_TYPE, JS_SET_TYPE, arg, int_value, is_callable,
+    JS_MAP_TYPE, JS_REGEXP_TYPE, JS_SET_TYPE, arg, call_this, int_value, is_callable,
     is_js_instance, js_to_string, name, new_str, registered, rust_text, syntax_error, type_error,
+    type_rt,
 };
 use crate::state::VmThread;
 
@@ -61,25 +62,51 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
 }
 
 /// The storage dict of a `Map`/`Set`, created on first use.
+#[inline]
 fn storage(rt: &mut Rt, this: Value) -> PyResult<Gc<Dict>> {
-    if let Some(existing) = Gc::<Dict>::exact(instance::field(rt, this, STORAGE)) {
-        return Ok(existing);
+    match Gc::<Dict>::exact(instance::field(rt, this, STORAGE)) {
+        Some(existing) => Ok(existing),
+        None => new_storage(rt, this),
     }
+}
+
+#[cold]
+fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Gc<Dict>> {
     let fresh = dict::new(rt)?;
     instance::set_field(rt, this, STORAGE, fresh);
     Ok(Gc::<Dict>::exact(fresh).expect("fresh dict"))
+}
+
+/// Returns the original method descriptor and lets the caller pass its receiver directly.
+/// Other classes, instance shadows and non-method attributes use normal attribute access.
+pub(super) fn load_method(rt: &mut Rt, this: Value, key: Value) -> PyResult<Option<Value>> {
+    if !this.is_obj() {
+        return Ok(None);
+    }
+    let ty = rt.type_of(this);
+    if Some(ty) != type_rt(rt, &JS_MAP_TYPE) && Some(ty) != type_rt(rt, &JS_SET_TYPE) {
+        return Ok(None);
+    }
+    if let attrs::MethodPlan::Method { function, .. } = attrs::probe_method(rt, this, key)?
+        && let Some(descr::NativeEntry::Unbound { owner, .. }) = descr::native_entry(function)
+        && owner == ty
+    {
+        return Ok(Some(function));
+    }
+    Ok(None)
 }
 
 /// A `Map`/`Set` key: integral floats fold into ints so `1` and `1.0` meet; `NaN` keeps its
 /// single canonical bit pattern.
 fn key_of(value: Value) -> Value {
     if value.is_float() {
-        return super::number_value(value.as_f64());
+        let n = value.as_f64();
+        return super::number_value(if n == 0.0 { 0.0 } else { n });
     }
     value
 }
 
-/// A `Map`/`Set` method taking `self` plus any arguments.
+/// A variadic RegExp method taking `self` plus any arguments.
 const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
 }
@@ -88,6 +115,10 @@ const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<
 fn for_each_item(rt: &mut Rt, iterable: Value, mut each: impl FnMut(&mut Rt, Value) -> PyResult<()>) -> PyResult<()> {
     if iterable.is_none() || iterable.is_undefined() {
         return Ok(());
+    }
+    let method = super::control::iterator_property(rt, iterable)?;
+    if method.is_some() || iterable.is_list() || iterable.is_str() {
+        return super::control::for_each_value(rt, iterable, method, each);
     }
     let iterator = container::iter(rt, iterable)?;
     while let Some(item) = container::next(rt, iterator)? {
@@ -109,28 +140,47 @@ fn collection_new(rt: &mut Rt, _this: Value, args: &[Value], _kwnames: Value) ->
     instance::new(rt, cls)
 }
 
-static MAP_METHODS: &[MethodDef] = &[
+pub(super) static MAP_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(collection_new)),
-    method("__init__", map_init),
-    method("get", map_get),
-    method("set", map_set),
-    method("has", map_has),
-    method("delete", map_delete),
-    method("clear", map_clear),
-    method("keys", map_keys),
-    method("values", map_values),
-    method("entries", map_entries),
-    method("forEach", map_for_each),
-    method("__iter__", map_entries),
-    MethodDef::method("__len__", NativeFn::NoArgs(size_len)),
+    MethodDef::method("__init__", NativeFn::JsOneArg(map_init)),
+    MethodDef::method("get", NativeFn::JsOneArg(map_get)),
+    MethodDef::method("set", NativeFn::JsTwoArgs(map_set)),
+    MethodDef::method("has", NativeFn::JsOneArg(map_has)),
+    MethodDef::method("delete", NativeFn::JsOneArg(map_delete)),
+    MethodDef::method("clear", NativeFn::JsNoArgs(map_clear)),
+    MethodDef::method("keys", NativeFn::JsNoArgs(map_keys)),
+    MethodDef::method("values", NativeFn::JsNoArgs(map_values)),
+    MethodDef::method("entries", NativeFn::JsNoArgs(map_entries)),
+    MethodDef::method("forEach", NativeFn::JsTwoArgs(map_for_each)),
+    MethodDef::method("__iter__", NativeFn::JsNoArgs(map_entries)),
+    MethodDef::method("__len__", NativeFn::NoArgs(size)),
     MethodDef::getter("size", size),
 ];
 
-fn map_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    for_each_item(rt, arg(args, 0), |rt, entry| {
+    for_each_item(rt, iterable, |rt, entry| {
+        if let Some(items) = Gc::<List>::exact(entry) {
+            if let (Some(key), Some(value)) = (list::item_at(items, 0), list::item_at(items, 1))
+                && !list::has_holes(items)
+            {
+                return dict::setitem(rt, target, key_of(key), value);
+            }
+            return abi::rooted(rt, 1, |rt, roots| {
+                roots.set(0, lookup_array_index(rt, items, 0)?.unwrap_or(Value::UNDEFINED));
+                let value = lookup_array_index(rt, items, 1)?.unwrap_or(Value::UNDEFINED);
+                dict::setitem(rt, target, key_of(roots[0]), value)
+            });
+        }
         let zero = int_value(0);
         let one = int_value(1);
+        if Gc::<Dict>::downcast(entry).is_some() {
+            return abi::rooted(rt, 1, |rt, roots| {
+                roots.set(0, get_elem(rt, entry, zero)?);
+                let value = get_elem(rt, entry, one)?;
+                dict::setitem(rt, target, key_of(roots[0]), value)
+            });
+        }
         let key = container::getitem(rt, entry, zero)?;
         let value = container::getitem(rt, entry, one)?;
         dict::setitem(rt, target, key_of(key), value)
@@ -138,40 +188,39 @@ fn map_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-fn map_get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn map_get(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    Ok(dict::lookup(rt, target, key_of(arg(args, 0)))?.unwrap_or(Value::UNDEFINED))
+    Ok(dict::lookup(rt, target, key_of(key))?.unwrap_or(Value::UNDEFINED))
 }
 
-fn map_set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    dict::setitem(rt, target, key_of(arg(args, 0)), arg(args, 1))?;
+    dict::setitem(rt, target, key_of(key), value)?;
     Ok(this)
 }
 
-fn map_has(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn map_has(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    Ok(Value::from_bool(dict::contains(rt, target, key_of(arg(args, 0)))?))
+    Ok(Value::from_bool(dict::contains(rt, target, key_of(key))?))
 }
 
-fn map_delete(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn map_delete(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = key_of(arg(args, 0));
-    if !dict::contains(rt, target, key)? {
-        return Ok(Value::FALSE);
-    }
-    dict::delitem(rt, target, key)?;
-    Ok(Value::TRUE)
+    Ok(Value::from_bool(dict::remove(rt, target, key_of(key))?.is_some()))
 }
 
-fn map_clear(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+fn map_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
     dict::clear(rt, target);
     Ok(Value::UNDEFINED)
 }
 
 /// A list iterator over a snapshot of the entries, projected by `pick`.
-fn entries_iter(rt: &mut Rt, this: Value, pick: fn(&mut Rt, Value, Value) -> PyResult<Value>) -> PyResult<Value> {
+fn entries_iter(
+    rt: &mut Rt,
+    this: Value,
+    mut pick: impl FnMut(&mut Rt, Value, Value) -> PyResult<Value>,
+) -> PyResult<Value> {
     let target = storage(rt, this)?;
     let out = list::with_capacity(rt, dict::len(target))?;
     let mut cursor = 0;
@@ -182,27 +231,26 @@ fn entries_iter(rt: &mut Rt, this: Value, pick: fn(&mut Rt, Value, Value) -> PyR
     list::iter(rt, out)
 }
 
-fn map_keys(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+fn map_keys(rt: &mut Rt, this: Value) -> PyResult<Value> {
     entries_iter(rt, this, |_, key, _| Ok(key))
 }
 
-fn map_values(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+fn map_values(rt: &mut Rt, this: Value) -> PyResult<Value> {
     entries_iter(rt, this, |_, _, value| Ok(value))
 }
 
-fn map_entries(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+fn map_entries(rt: &mut Rt, this: Value) -> PyResult<Value> {
     entries_iter(rt, this, |rt, key, value| list::from_slice(rt, &[key, value]))
 }
 
-fn map_for_each(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let callback = arg(args, 0);
+fn map_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> PyResult<Value> {
     if !is_callable(rt, callback) {
         return Err(type_error(rt, "Map.prototype.forEach callback is not a function"));
     }
     let target = storage(rt, this)?;
     let mut cursor = 0;
     while let Some((key, value)) = dict::next_item(target, &mut cursor) {
-        call::call(rt, callback, &[value, key, this], Value::NONE)?;
+        call_this(rt, callback, this_arg, &[value, key, this])?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -212,61 +260,54 @@ fn size(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(int_value(i64::try_from(dict::len(target)).unwrap_or(i64::MAX)))
 }
 
-fn size_len(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    size(rt, this)
-}
-
 // ---------------------------------------------------------------------------------------
 // Set.
 // ---------------------------------------------------------------------------------------
 
-static SET_METHODS: &[MethodDef] = &[
+pub(super) static SET_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(collection_new)),
-    method("__init__", set_init),
-    method("add", set_add),
-    method("has", map_has),
-    method("delete", map_delete),
-    method("clear", map_clear),
-    method("keys", map_keys),
-    method("values", map_keys),
-    method("entries", set_entries),
-    method("forEach", set_for_each),
-    method("__iter__", map_keys),
-    MethodDef::method("__len__", NativeFn::NoArgs(size_len)),
+    MethodDef::method("__init__", NativeFn::JsOneArg(set_init)),
+    MethodDef::method("add", NativeFn::JsOneArg(set_add)),
+    MethodDef::method("has", NativeFn::JsOneArg(map_has)),
+    MethodDef::method("delete", NativeFn::JsOneArg(map_delete)),
+    MethodDef::method("clear", NativeFn::JsNoArgs(map_clear)),
+    MethodDef::method("keys", NativeFn::JsNoArgs(map_keys)),
+    MethodDef::method("values", NativeFn::JsNoArgs(map_keys)),
+    MethodDef::method("entries", NativeFn::JsNoArgs(set_entries)),
+    MethodDef::method("forEach", NativeFn::JsTwoArgs(set_for_each)),
+    MethodDef::method("__iter__", NativeFn::JsNoArgs(map_keys)),
+    MethodDef::method("__len__", NativeFn::NoArgs(size)),
     MethodDef::getter("size", size),
 ];
 
-fn set_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn set_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    for_each_item(rt, arg(args, 0), |rt, item| {
+    for_each_item(rt, iterable, |rt, item| {
         let key = key_of(item);
         dict::setitem(rt, target, key, key)
     })?;
     Ok(Value::NONE)
 }
 
-fn set_add(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+fn set_add(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = key_of(arg(args, 0));
-    if !dict::contains(rt, target, key)? {
-        dict::setitem(rt, target, key, key)?;
-    }
+    let key = key_of(key);
+    dict::setdefault(rt, target, key, key)?;
     Ok(this)
 }
 
-fn set_entries(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+fn set_entries(rt: &mut Rt, this: Value) -> PyResult<Value> {
     entries_iter(rt, this, |rt, key, _| list::from_slice(rt, &[key, key]))
 }
 
-fn set_for_each(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let callback = arg(args, 0);
+fn set_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> PyResult<Value> {
     if !is_callable(rt, callback) {
         return Err(type_error(rt, "Set.prototype.forEach callback is not a function"));
     }
     let target = storage(rt, this)?;
     let mut cursor = 0;
     while let Some((key, _)) = dict::next_item(target, &mut cursor) {
-        call::call(rt, callback, &[key, key, this], Value::NONE)?;
+        call_this(rt, callback, this_arg, &[key, key, this])?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -284,6 +325,38 @@ pub fn is_set(rt: &Rt, value: Value) -> bool {
 /// The storage dict of a `Map`/`Set` (for `console.log` and `JSON`).
 pub fn entries_of(rt: &mut Rt, value: Value) -> PyResult<Gc<Dict>> {
     storage(rt, value)
+}
+
+// The trace operations share the interpreter's normalization but refuse before
+// running Python hash/equality or mutating a collection with an unsupported key.
+pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Gc<Dict>> {
+    let key = if map { &JS_MAP_TYPE } else { &JS_SET_TYPE };
+    if super::type_rt(rt, key)? != rt.type_of(this) {
+        return None;
+    }
+    // SAFETY: the exact collection type has a trailing storage field.
+    Gc::<Dict>::exact(unsafe { instance::field_unchecked(this, STORAGE) })
+}
+
+pub(super) fn trace_probe(rt: &Rt, storage: Gc<Dict>, key: Value) -> Option<Option<Value>> {
+    dict::lookup_fast(rt, storage, key_of(key))
+}
+
+pub(super) fn trace_store(
+    rt: &mut Rt,
+    storage: Gc<Dict>,
+    key: Value,
+    value: Option<Value>,
+) -> Option<PyResult<()>> {
+    let key = key_of(key);
+    match value {
+        Some(value) => dict::set_fast(rt, storage, key, value),
+        None => dict::setdefault_fast(rt, storage, key, key).map(|result| result.map(drop)),
+    }
+}
+
+pub(super) fn trace_delete(rt: &mut Rt, storage: Gc<Dict>, key: Value) -> Option<bool> {
+    dict::remove_fast(rt, storage, key_of(key))
 }
 
 // ---------------------------------------------------------------------------------------

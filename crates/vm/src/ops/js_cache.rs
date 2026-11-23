@@ -1,0 +1,612 @@
+//! JavaScript quickening plans for the dedicated runtime-only opcode bytes:
+//! a guarded hit touches live storage directly and never repeats coercion or descriptor lookup.
+
+use abi::{Op, Value};
+use compiler::opflags::{JS_OP_ADD, JS_OP_BITAND, JS_OP_GE, JS_OP_MOD};
+use gc::Tracer;
+use objects::attrs::{LoadPlan, ShadowCheck, StorePlan};
+use objects::dict::{self, Dict};
+use objects::instance::Instance;
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::{Gc, Rt, attrs, instance};
+
+use super::items_cached::watched_store;
+use crate::code::{AttrCache, Code, ItemCache, POLY_WAYS, SiteState};
+use crate::function::Function;
+use crate::generator::AnyGen;
+use crate::js_runtime::{
+    self, JS_ARRAY_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_PROTO_DICT_TYPE, JS_STRING_PROTO_KEY,
+};
+use crate::quicken::{self, SPECIALISED};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinaryAction {
+    None,
+    IntAdd,
+    IntSub,
+    IntMul,
+    Int,
+    Float,
+    Number,
+}
+
+impl BinaryAction {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::None => "poisoned",
+            Self::IntAdd => "int-add",
+            Self::IntSub => "int-sub",
+            Self::IntMul => "int-mul",
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Number => "number",
+        }
+    }
+}
+
+/// Only operators with a non-coercing number leaf get a BINOP site.
+pub(crate) const fn numeric_operator(op: u32) -> bool {
+    matches!(op, JS_OP_ADD..=JS_OP_MOD | JS_OP_BITAND..=JS_OP_GE)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DictGuard {
+    Shape(u16),
+    Keys(u32),
+}
+
+impl DictGuard {
+    fn new(rt: &mut Rt, map: Gc<Dict>) -> Option<Self> {
+        let shape = map.shape.get();
+        if shape != 0 {
+            return Some(Self::Shape(shape));
+        }
+        let version = dict::keys_version(rt, map);
+        (version != 0).then_some(Self::Keys(version))
+    }
+
+    #[inline(always)]
+    fn matches(self, map: Gc<Dict>) -> bool {
+        match self {
+            Self::Shape(shape) => shape == map.shape.get(),
+            Self::Keys(version) => version == map.keys_version.get(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProtoStart {
+    Array,
+    String,
+    Object(DictGuard),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Prototype {
+    owner: Value,
+    guard: DictGuard,
+    index: u32,
+}
+
+impl Prototype {
+    #[inline(always)]
+    fn value(self) -> Option<Value> {
+        let map = Gc::<Dict>::exact(self.owner)?;
+        // SAFETY: a matching guard pins the entry on this live prototype.
+        self.guard.matches(map).then(|| unsafe { dict::value_at(map, self.index) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Plan {
+    // `address` identifies a type only to replace a stale way; it is never dereferenced.
+    Inline { address: usize, version: u32, index: u32 },
+    Namespace { address: usize, version: u32, keys: u32, index: u32 },
+    Method { address: usize, version: u32, function: Value, shadow: ShadowCheck },
+    // `proto_type == 0` means exact dict; the only other permitted type is JsProtoDict
+    // itself, never its accessor-bearing subtype.
+    Dict { guard: DictGuard, index: u32, proto_type: usize },
+    // `prior` is the exact Array/String prototype whose missing key makes the Object hit win.
+    Prototype { start: ProtoStart, prior: Option<Prototype>, owner: Prototype },
+    ArrayLength,
+    StringLength,
+    ArrayIndex,
+}
+
+impl Plan {
+    fn same_way(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::Inline { address: a, .. } | Self::Method { address: a, .. },
+                Self::Inline { address: b, .. } | Self::Method { address: b, .. },
+            ) => a == b,
+            (
+                Self::Prototype { start: a, .. }, Self::Prototype { start: b, .. },
+            ) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JsCache {
+    len: u8,
+    plans: [Plan; POLY_WAYS],
+}
+
+impl JsCache {
+    fn new() -> Self {
+        Self { len: 0, plans: [Plan::ArrayIndex; POLY_WAYS] }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    fn plans(&self) -> &[Plan] {
+        &self.plans[..self.len()]
+    }
+
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        for plan in self.plans() {
+            if let Plan::Prototype { prior, owner, .. } = *plan {
+                tracer.value(owner.owner);
+                if let Some(prior) = prior {
+                    tracer.value(prior.owner);
+                }
+            }
+            // A class method is weak: its receiver's live, unique type version pins it.
+        }
+    }
+
+    fn insert(&mut self, plan: Plan) {
+        if let Some(i) = self.plans().iter().position(|old| old.same_way(plan)) {
+            self.plans[i] = plan;
+        } else if self.len() == POLY_WAYS {
+            // An unstable or megamorphic site eventually disables via the miss budget.
+            self.plans[0] = plan;
+            self.len = 1;
+        } else {
+            self.plans[self.len()] = plan;
+            self.len += 1;
+        }
+    }
+}
+
+/// Completes an attempt, attaching the guarded plans before patching the opcode byte.
+///
+/// # Safety
+/// `state` and `storage` are the live site fields of `owner`, rooted by the published frame.
+pub(super) unsafe fn install(
+    rt: &mut Rt,
+    owner: Gc<Code>,
+    form: Op,
+    state: *mut SiteState,
+    storage: *mut *mut JsCache,
+    plan: Option<Plan>,
+) {
+    let Some(plan) = plan else {
+        // SAFETY: caller contract.
+        unsafe { quicken::failed(&raw mut rt.th, state, form.canonical()) };
+        return;
+    };
+    // SAFETY: the site pointer belongs to the rooted code and isn't borrowed across allocation.
+    if unsafe { (*storage).is_null() } {
+        let Ok(buffer) = rt.buffer_alloc::<JsCache>(1) else {
+            rt.clear_exception();
+            // SAFETY: caller contract.
+            unsafe { quicken::failed(&raw mut rt.th, state, form.canonical()) };
+            return;
+        };
+        // SAFETY: one newly allocated record, published exactly once.
+        unsafe {
+            buffer.write(JsCache::new());
+            *storage = buffer.as_ptr();
+        }
+    }
+    // SAFETY: caller contract; `storage` now holds its initialized buffer.
+    unsafe {
+        let cache = &mut **storage;
+        if quicken::poisoned(&raw mut rt.th) {
+            cache.len = 0;
+        } else {
+            cache.insert(plan);
+            if matches!(plan, Plan::Prototype { .. }) {
+                rt.barrier(owner);
+            }
+        }
+        quicken::install(&raw mut rt.th, rt.th.pc, form, state);
+    }
+}
+
+// Use `find_fast` rather than comparing names in an arbitrary dict: a Python key with a
+// coincident hash could run equality before the requested key is reached.
+fn exact_entry(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<u32> {
+    Gc::<Str>::exact(key)?;
+    u32::try_from(dict::find_fast(rt, map, key)??).ok()
+}
+
+fn plain_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value) -> Option<Plan> {
+    let proto_type = if object.is_dict() {
+        0
+    } else {
+        let addr = js_runtime::type_rt(rt, &JS_PROTO_DICT_TYPE)?.as_ptr().addr();
+        (map.ty().as_ptr().addr() == addr).then_some(addr)?
+    };
+    let index = exact_entry(rt, map, key)?;
+    // A non-string key equal to a string must use its comparison protocol on future lookups.
+    let guard = DictGuard::new(rt, map)?;
+    // SAFETY: just found the entry and installed a valid guard without running user code.
+    Gc::<Str>::exact(unsafe { dict::key_at(map, index) })?;
+    Some(Plan::Dict { guard, index, proto_type })
+}
+
+fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
+    let first_key = match start {
+        ProtoStart::Array => &JS_ARRAY_PROTO_KEY,
+        ProtoStart::String => &JS_STRING_PROTO_KEY,
+        ProtoStart::Object(_) => &JS_OBJECT_PROTO_KEY,
+    };
+    let first = js_runtime::state_rt(rt, first_key);
+    let storage = Gc::<Dict>::exact(first)?;
+    let guard = DictGuard::new(rt, storage)?;
+    Gc::<Str>::exact(key)?;
+    let (prior, owner) = if let Some(index) = dict::find_fast(rt, storage, key)? {
+        (None, Prototype { owner: first, guard, index: u32::try_from(index).ok()? })
+    } else {
+        let object = js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY);
+        if object == first {
+            return None;
+        }
+        let map = Gc::<Dict>::exact(object)?;
+        let index = exact_entry(rt, map, key)?;
+        let owner = Prototype { owner: object, guard: DictGuard::new(rt, map)?, index };
+        // The access to `prior` only checks its keys, never reads an entry.
+        (Some(Prototype { owner: first, guard, index: 0 }), owner)
+    };
+    Some(Plan::Prototype { start, prior, owner })
+}
+
+fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoStart> {
+    if (object.is_list() || object.is_str())
+        && (is_length(key) || js_runtime::canonical_index(key).is_some())
+    {
+        // Numeric indices and length on these receivers can take precedence over the prototype.
+        return None;
+    }
+    if object.is_list() {
+        Some(ProtoStart::Array)
+    } else if object.is_str() {
+        Some(ProtoStart::String)
+    } else {
+        let map = Gc::<Dict>::exact(object)?;
+        // Never skip an object's own override (or re-entering Python key comparison).
+        if dict::find_fast(rt, map, key)?.is_none() {
+            Some(ProtoStart::Object(DictGuard::new(rt, map)?))
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
+    if let Some(map) = Gc::<Dict>::downcast(object) {
+        if let Some(plan) = plain_entry(rt, object, map, name) {
+            return Some(plan);
+        }
+        if op == Op::JS_LOAD_METHOD {
+            let start = method_proto_start(rt, object, name)?;
+            return probe_proto(rt, start, name);
+        }
+        return None;
+    }
+    if op == Op::JS_GET_PROP && is_length(name) {
+        if Gc::<List>::exact(object).is_some() {
+            return Some(Plan::ArrayLength);
+        }
+        if Gc::<Str>::exact(object).is_some() {
+            return Some(Plan::StringLength);
+        }
+    }
+    if op == Op::JS_LOAD_METHOD
+        && let Some(start) = method_proto_start(rt, object, name)
+    {
+        return probe_proto(rt, start, name);
+    }
+    // Other storage families (including callable JS exotics) can have a different
+    // property protocol. The Instance guard deliberately excludes those here.
+    let instance = Gc::<Instance>::downcast(object)?;
+    let ty = instance.ty();
+    let address = ty.as_ptr().addr();
+    let load = |plan: LoadPlan| match plan {
+        LoadPlan::InlineValue { type_version: version, index } => {
+            Some(Plan::Inline { address, version, index })
+        }
+        LoadPlan::DictValue { type_version: version, keys_version: keys, index } => {
+            Some(Plan::Namespace { address, version, keys, index })
+        }
+        LoadPlan::Method { type_version: version, function, shadow }
+            if op == Op::JS_LOAD_METHOD && Gc::<Function>::exact(function).is_some() =>
+        {
+            Some(Plan::Method { address, version, function, shadow })
+        }
+        _ => None,
+    };
+    match op {
+        Op::JS_SET_PROP => match attrs::probe_store(rt, object, name) {
+            Ok(StorePlan::InlineValue { type_version: version, index }) => {
+                Some(Plan::Inline { address, version, index })
+            }
+            Ok(StorePlan::DictValue { type_version: version, keys_version: keys, index }) => {
+                Some(Plan::Namespace { address, version, keys, index })
+            }
+            _ => None,
+        },
+        Op::JS_GET_PROP | Op::JS_LOAD_METHOD => {
+            if AnyGen::downcast(object).is_some()
+                || (op == Op::JS_LOAD_METHOD && ty.slot(objects::Slot::Call).is_some())
+            {
+                return None;
+            }
+            attrs::probe_load(rt, object, name).ok().and_then(load)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value) -> Option<Plan> {
+    if let Some(list) = Gc::<List>::exact(object)
+        && let Some(index) = array_index(key)
+        && index < list::len(list)
+    {
+        return Some(Plan::ArrayIndex);
+    }
+    plain_entry(rt, object, Gc::<Dict>::downcast(object)?, key)
+}
+
+#[inline(always)]
+fn is_length(name: Value) -> bool {
+    Gc::<Str>::exact(name).is_some_and(|name| string::narrow_units(&name) == Some(b"length"))
+}
+
+#[inline(always)]
+fn dict_plan(object: Value, guard: DictGuard, proto_type: usize) -> Option<Gc<Dict>> {
+    let map = if proto_type == 0 {
+        Gc::<Dict>::exact(object)?
+    } else {
+        let map = Gc::<Dict>::downcast(object)?;
+        if map.ty().as_ptr().addr() != proto_type {
+            return None;
+        }
+        map
+    };
+    guard.matches(map).then_some(map)
+}
+
+#[inline(always)]
+fn namespace(rt: &Rt, object: Value, version: u32, keys: u32) -> Option<Gc<Dict>> {
+    if rt.type_of(object).version.get() != version {
+        return None;
+    }
+    let map = attrs::existing_dict(rt, object)?;
+    (map.keys_version.get() == keys).then_some(map)
+}
+
+#[inline(always)]
+fn guarded_elem_key(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
+    let Some(key_str) = Gc::<Str>::exact(key) else {
+        return false;
+    };
+    // SAFETY: caller matched a version/shape guard for this entry. The current receiver
+    // keeps its key alive, so no strong reference to a dynamic operand is cached.
+    let candidate = unsafe { dict::key_at(map, index) };
+    candidate == key || Gc::<Str>::exact(candidate).is_some_and(|s| {
+        if leaf {
+            string::eq_short(s, key_str) == Some(true)
+        } else {
+            string::eq(s, key_str)
+        }
+    })
+}
+
+#[inline(always)]
+fn indexed_store(rt: &Rt, map: Gc<Dict>, index: u32, value: Value, leaf: bool) -> bool {
+    // All our keys-version/shape guards miss watched dicts. A lazy value invalidates both
+    // guards and notifies the JIT from the generic barrier-aware store.
+    if leaf {
+        if watched_store(map.header_ptr(), value) || objects::runtime::is_lazy_import(value) {
+            return false;
+        }
+        // SAFETY: the caller pinned the live entry; watchers, GC work and lazy values excluded.
+        unsafe { dict::set_value_at_unwatched(map, index, value) };
+    } else {
+        // SAFETY: the caller pinned the entry on this live mutable dictionary.
+        unsafe { dict::set_value_at(rt, map, index, value) };
+    }
+    true
+}
+
+#[inline(always)]
+fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
+    match *plan {
+        Plan::Dict { guard, index, proto_type } => {
+            // SAFETY: this guard pins the live entry for the site's immutable name.
+            Some(unsafe { dict::value_at(dict_plan(object, guard, proto_type)?, index) })
+        }
+        Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
+            // SAFETY: type version pins the Instance storage family and shared-key index.
+            unsafe { instance::inline_value_unchecked(object, index) }
+        }
+        Plan::Namespace { version, keys, index, .. } => {
+            // SAFETY: the namespace keys guard pins this entry.
+            Some(unsafe { dict::value_at(namespace(rt, object, version, keys)?, index) })
+        }
+        Plan::ArrayLength => Value::int(list::len(Gc::<List>::exact(object)?) as i64),
+        Plan::StringLength => Value::int(string::utf16_len(Gc::<Str>::exact(object)?) as i64),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
+    let callable = match *plan {
+        Plan::Method { version, function, shadow, .. } => {
+            return attrs::method_hit(rt, object, version, shadow).then_some((function, object));
+        }
+        Plan::Prototype { start, prior, owner } => {
+            match start {
+                ProtoStart::Array if !object.is_list() => return None,
+                ProtoStart::String if !object.is_str() => return None,
+                ProtoStart::Object(guard) if !Gc::<Dict>::exact(object).is_some_and(|map| guard.matches(map)) => return None,
+                _ => {}
+            }
+            if let Some(prior) = prior
+                && !Gc::<Dict>::exact(prior.owner).is_some_and(|map| prior.guard.matches(map))
+            {
+                return None;
+            }
+            // Registry-owned prototype identities do not change when JS rebinds a
+            // constructor or mutates a prototype. Values themselves reload at every hit.
+            owner.value()?
+        }
+        _ => prop_value(rt, plan, object)?,
+    };
+    let receiver = if js_runtime::binds_receiver(callable) { object } else { Value::NO_SELF };
+    Some((callable, receiver))
+}
+
+#[inline(always)]
+fn active(state: SiteState, storage: *const JsCache) -> Option<*const JsCache> {
+    (state.counter == SPECIALISED && !storage.is_null()).then_some(storage)
+}
+
+/// Reads a live property through a guarded site action; `None` leaves all effects to the caller.
+#[inline(always)]
+pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
+    // SAFETY: only a live site buffer can be published as active, rooted by the running code.
+    let cache = unsafe { &*active(site.state, site.js)? };
+    cache.plans().iter().find_map(|plan| prop_value(rt, plan, object))
+}
+
+/// Loads the current callable and its receiver through a guarded method plan.
+#[inline(always)]
+pub fn load_method_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
+    // SAFETY: only a live site buffer can be published as active, rooted by the running code.
+    let cache = unsafe { &*active(site.state, site.js)? };
+    cache.plans().iter().find_map(|plan| method_value(rt, plan, object))
+}
+
+/// A guarded property store (with all required GC barriers); a miss has no effects.
+#[inline(always)]
+pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> bool {
+    set_prop(rt, site, object, value, false)
+}
+
+#[inline(always)]
+pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, leaf: bool) -> bool {
+    let Some(cache) = active(site.state, site.js) else { return false };
+    // SAFETY: the active site still belongs to its live code.
+    unsafe { &*cache }.plans().iter().any(|&plan| match plan {
+        Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type)
+            .is_some_and(|map| indexed_store(rt, map, index, value, leaf)),
+        Plan::Namespace { version, keys, index, .. } => namespace(rt, object, version, keys)
+            .is_some_and(|map| indexed_store(rt, map, index, value, leaf)),
+        Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
+            if leaf {
+                if let Some(owner) = objects::object_of(object) && watched_store(owner, value) {
+                    return false;
+                }
+                // SAFETY: a matching instance version and no GC barrier work proved above.
+                unsafe { instance::set_inline_value_unwatched(object, index, value) }
+            } else {
+                // SAFETY: type version pins the Instance storage family and shared-key index.
+                unsafe { instance::set_inline_value_unchecked(rt, object, index, value) }
+            }
+        }
+        _ => false,
+    })
+}
+
+#[inline(always)]
+fn array_index(key: Value) -> Option<usize> {
+    key.is_int().then(|| usize::try_from(key.as_int()).ok()).flatten()
+}
+
+/// Arrays with a hole may inherit a value from a prototype rather than the raw list slot.
+#[inline(always)]
+pub(super) fn array_load(list: Gc<List>, index: usize) -> Option<Value> {
+    if list::has_holes(list) && !list::has_own_index(list, index) {
+        return None;
+    }
+    list::item_at(list, index)
+}
+
+/// Reads an existing array element or a guarded dictionary entry; a miss runs canonical JS.
+#[inline(always)]
+pub fn get_elem_hit(site: &ItemCache, object: Value, key: Value) -> Option<Value> {
+    get_elem(site, object, key, false)
+}
+
+#[inline(always)]
+pub(super) fn get_elem(site: &ItemCache, object: Value, key: Value, leaf: bool) -> Option<Value> {
+    // SAFETY: only a live site buffer can be published as active, rooted by the running code.
+    let cache = unsafe { &*active(site.state, site.js)? };
+    cache.plans().iter().find_map(|&plan| match plan {
+        Plan::ArrayIndex => array_load(Gc::<List>::exact(object)?, array_index(key)?),
+        Plan::Dict { guard, index, proto_type } => {
+            let map = dict_plan(object, guard, proto_type)?;
+            // SAFETY: the guard pins the entry and the current key compares equal to its key.
+            guarded_elem_key(map, index, key, leaf).then(|| unsafe { dict::value_at(map, index) })
+        }
+        _ => None,
+    })
+}
+
+/// A guarded element store (with all required GC barriers); a miss has no effects.
+#[inline(always)]
+pub fn set_elem_hit(rt: &Rt, site: &ItemCache, object: Value, key: Value, value: Value) -> bool {
+    set_elem(rt, site, object, key, value, false)
+}
+
+#[inline(always)]
+pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, value: Value, leaf: bool) -> bool {
+    let Some(cache) = active(site.state, site.js) else { return false };
+    // SAFETY: the active site still belongs to its live code.
+    unsafe { &*cache }.plans().iter().any(|&plan| match plan {
+        Plan::ArrayIndex => list_store(rt, object, key, value, leaf),
+        Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type).is_some_and(|map| {
+            guarded_elem_key(map, index, key, leaf) && indexed_store(rt, map, index, value, leaf)
+        }),
+        _ => false,
+    })
+}
+
+#[inline(always)]
+pub(crate) fn list_store(rt: &Rt, object: Value, key: Value, value: Value, leaf: bool) -> bool {
+    let Some(list) = Gc::<List>::exact(object) else { return false };
+    let Some(index) = array_index(key) else { return false };
+    if index >= list::len(list) {
+        return false;
+    }
+    if leaf {
+        if watched_store(list.header_ptr(), value) || list::has_holes(list) {
+            return false;
+        }
+        // SAFETY: index was bounds checked and no barrier work can be required.
+        unsafe { list::set_item_unwatched(list, index, value) };
+    } else {
+        // SAFETY: index was bounds checked, with no re-entry since.
+        unsafe { list::set_item_unchecked(rt, list, index, value) };
+    }
+    true
+}
+
+/// A site's number of available guard ways, for adaptive disassembly.
+pub(crate) fn ways(storage: *const JsCache) -> usize {
+    // SAFETY: called with a site field from the live code being listed.
+    unsafe { storage.as_ref() }.map_or(0, JsCache::len)
+}
+

@@ -63,6 +63,9 @@ builtins dict).
 
 **Cells.** A `CellDesc` with `CellSource::Slot(s)` names the cell object in `R[s]` (created by
 `MAKE_CELL`); `CellSource::Closure(i)` names entry `i` of `func.closure` (a tuple of cells).
+A JavaScript lexical loop can use `CellSource::LazySlot(r)`: `R[r]` stores the raw binding
+until `CELL_REF` first exports it to a closure. Subsequent accesses use that same cell until
+the loop starts a new lexical environment. A lazy slot cannot alias another cell descriptor.
 The `U` operand indexes `code.cells`. Slot cells come first, closure cells after, in closure
 order: the order in which `MAKE_FUNCTION`'s spec window supplies them (§1.5).
 
@@ -590,10 +593,10 @@ verifier add the implicit edge `YIELD → SEND` (writing v) for a narrow delegat
 | Opcode / field | Values |
 |---|---|
 | `LOAD_BOOL` D | 0, 1 |
-| `MAKE_CELL` D | 0 empty, `MAKE_CELL_KEEP` 1 |
+| `MAKE_CELL` D | 0 empty, `MAKE_CELL_KEEP` 1; JavaScript lazy slots only: `MAKE_CELL_LAZY_EMPTY` 2 (reset to `UNBOUND`), `MAKE_CELL_LAZY_NEXT` 3 (detach from any old cell, keeping its contents) |
 | `RESUME` D | `RESUME_START` 0 |
 | `YIELD` C | `YIELD_VALUE` 0, `YIELD_DELEGATED` 1 |
-| `RAISE` C | 0, `RAISE_EXC` 1, `RAISE_EXC|RAISE_CAUSE` 3 |
+| `RAISE` C | 0, `RAISE_EXC` 1, `RAISE_EXC|RAISE_CAUSE` 3; JavaScript only: `RAISE_EXC|RAISE_JS` 5 (pass exception instances through; wrap other values without coercion) |
 | `RERAISE` D | 0 |
 | `ASSERT_FAIL` D | 0, `ASSERT_NO_MESSAGE` 1 |
 | `LOAD_COMMON_CONST` D | 0–4 (`CommonConst`) |

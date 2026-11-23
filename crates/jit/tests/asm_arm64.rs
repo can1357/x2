@@ -356,6 +356,7 @@ impl Fixture {
                 .ty(BuiltinType::Tuple)
                 .as_ptr()
                 .addr() as u64,
+            dict_type: self.interpreter.main_context_mut().rt.ty(BuiltinType::Dict).as_ptr().addr() as u64,
             list_type: self
                 .interpreter
                 .main_context_mut()

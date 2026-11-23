@@ -368,6 +368,9 @@ fn sunk_record(
             }
         }
         IrOp::NEWDICT => SunkKind::Dict,
+        IrOp::NEWJSDICT => SunkKind::CompactDict(Value::from_bits(
+            ir.const_bits(object.class).ok_or(AsmError::BadIr("missing JS literal template"))?,
+        )),
         IrOp::NEWTUPLE => SunkKind::Tuple(object.count),
         IrOp::NEWLIST => SunkKind::List(object.count),
         IrOp::NEWSTR => SunkKind::String(Value::from_bits(

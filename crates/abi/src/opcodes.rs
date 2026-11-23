@@ -22,7 +22,9 @@
 //!           iteration, namespace and polymorphic attributes, native methods, properties and
 //!           generators; be-c5 for builtin getset loads, builtin type calls, keyword calls,
 //!           str items, native iterators, polymorphic methods and list/dict stores; bd spare)
-//! e0-ef     reserved for JIT entry forms        f0-ff  reserved for instrumentation
+//! e0-ef     reserved for JIT entry forms
+//! f0-f5     quickened JavaScript forms (runtime only)
+//! f6-ff     reserved for instrumentation
 //! ```
 //!
 //! Every number not in the table is reserved and invalid; the verifier rejects it.
@@ -36,7 +38,10 @@ pub const JLOOP: u8 = 0xe0;
 /// Anchor byte of a compiled function entry (JIT): patched over `ENTER`.
 pub const JENTER: u8 = 0xe1;
 /// Opcode bytes reserved for instrumentation; no [`Op`] uses them.
-pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xf0..=0xff;
+pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xf6..=0xff;
+
+/// `JS_BR_CMP` C bit 4: `B` is an index into `K` instead of a register.
+pub const JS_BR_CMP_CONST: u32 = 1 << 4;
 
 /// How an instruction touches a frame slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -502,7 +507,8 @@ macro_rules! for_each_op {
             0x7c ORVV [ABC(W, R, R)],
             /// `R[A]` = `JavaScript` binary operator X (`JS_OP_*`) applied to `R[B]` and `R[C]`.
             0x7d JS_BINOP [ABC(W, R, R) + FLG],
-            /// `R[A]` = `JavaScript` binary operator X (`JS_OP_*`) applied to `R[B]` and `K[C]`.
+            /// `R[A]` = `JavaScript` binary operator X (`JS_OP_*`) applied to `R[B]` and `K[C]`;
+            /// X bit 5 puts the constant on the left.
             0x7e JS_BINOP_K [ABC(W, R, K) + FLG],
             /// `R[A]` = `JavaScript` unary operator C (`JS_UNARY_*`) applied to `R[B]`.
             0x7f JS_UNARY [ABC(W, R, FLG)],
@@ -535,7 +541,8 @@ macro_rules! for_each_op {
             /// Jump by X when the `JavaScript` truthiness of `R[A]` equals B (1: truthy, 0: falsy).
             0x8d JS_BR_TRUTHY [ABC(R, FLG, Z) + J],
             /// Compare `R[A]` with `R[B]` as `JavaScript` comparison C says
-            /// (`JS_BR_CMP_* << 1 | sense`) and jump by X when taken.
+            /// (`JS_BR_CMP_* << 1 | sense`) and jump by X when taken. C bit 4 selects
+            /// `K[B]` instead of `R[B]`; bit 5 then puts the constant on the left.
             0x8e JS_BR_CMP [ABC(R, R, FLG) + J],
             /// `R[A]` = `JavaScript` property `R[B].name`, name from attribute site C; a miss
             /// yields `undefined`.
@@ -717,6 +724,18 @@ macro_rules! for_each_op {
             /// Quickened `LOAD_ATTR`: module attribute; namespace keys-version guard and
             /// cached entry index.
             0xdf LOAD_ATTR_MODULE [ABC(W, R, I_ATTR) => LOAD_ATTR],
+            /// Quickened JavaScript property load: guarded live instance or dict entry.
+            0xf0 JS_GET_PROP_CACHED [ABC(W, R, I_ATTR) => JS_GET_PROP],
+            /// Quickened JavaScript property overwrite: guarded instance or dict entry.
+            0xf1 JS_SET_PROP_CACHED [ABC(R, R, I_ATTR) => JS_SET_PROP],
+            /// Quickened JavaScript method load, including guarded prototype entries.
+            0xf2 JS_LOAD_METHOD_CACHED [ABC(W_METHOD, R, I_ATTR) => JS_LOAD_METHOD],
+            /// Quickened JavaScript element load: array index or guarded dict key.
+            0xf3 JS_GET_ELEM_CACHED [ABC(W, R, R) + I_ITEM => JS_GET_ELEM],
+            /// Quickened JavaScript element overwrite: array index or guarded dict key.
+            0xf4 JS_SET_ELEM_CACHED [ABC(R, R, R) + I_ITEM => JS_SET_ELEM],
+            /// Quickened JavaScript binary operation on immediate numbers.
+            0xf5 JS_BINOP_NUMERIC [ABC(W, R, R) + FLG => JS_BINOP],
         }
     };
 }
@@ -821,6 +840,16 @@ impl Op {
     /// The opcode named `name`, as printed by [`Op::name`].
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|op| op.name() == name)
+    }
+
+    /// The decoded core layout, including any operand role selected by C flags.
+    #[inline]
+    pub const fn operands_for_c(self, c: u32) -> Operands {
+        if matches!(self, Self::JS_BR_CMP) && c & JS_BR_CMP_CONST != 0 {
+            Operands::Abc { a: R, b: K, c: FLG }
+        } else {
+            self.info().operands
+        }
     }
 
     /// Number of X payload words after the core word (0 or 1).
@@ -974,7 +1003,9 @@ mod tests {
             assert!(!canonical.is_quickened(), "{op:?}");
             assert_eq!(
                 op.is_quickened(),
-                (0xbe..=0xdf).contains(&(op as u8)) || op == Op::STORE_ATTR_POLY,
+                (0xbe..=0xdf).contains(&(op as u8))
+                    || (0xf0..=0xf5).contains(&(op as u8))
+                    || op == Op::STORE_ATTR_POLY,
                 "{op:?}"
             );
         }

@@ -7,10 +7,10 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
-use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, call};
+use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
 
 use super::collections::{is_map, is_set};
-use super::ops_helpers::{get_prop, number_to_text, to_text};
+use super::ops_helpers::{get_prop, lookup_array_index, number_to_text, set_index, to_text};
 use super::{
     add_natives, arg, int_value, is_callable, js_to_number, js_to_string, name, new_str,
     number_value, own_keys, syntax_error, type_error, utf16_units,
@@ -119,30 +119,29 @@ impl Writer {
         }
         self.stack.push(value);
         let inner = format!("{indent}{}", self.gap);
-        let result = if Gc::<List>::downcast(value).is_some() || Gc::<Tuple>::downcast(value).is_some() {
-            self.array(rt, out, value, &inner, indent)
-        } else if is_map(rt, value) || is_set(rt, value) {
-            out.push_str("{}");
-            Ok(())
-        } else {
-            self.object(rt, out, value, &inner, indent)
-        };
+        let result = abi::rooted(rt, 1, |rt, roots| {
+            // This may be a replacer's fresh result or a property removed by a child callback.
+            roots.set(0, value);
+            if Gc::<List>::downcast(value).is_some() || Gc::<Tuple>::downcast(value).is_some() {
+                self.array(rt, out, value, &inner, indent)
+            } else if is_map(rt, value) || is_set(rt, value) {
+                out.push_str("{}");
+                Ok(())
+            } else {
+                self.object(rt, out, value, &inner, indent)
+            }
+        });
         self.stack.pop();
         result.map(|()| true)
     }
 
     /// Serializes an array (or tuple).
     fn array(&mut self, rt: &mut Rt, out: &mut String, value: Value, inner: &str, indent: &str) -> PyResult<()> {
-        let items = match Gc::<List>::downcast(value) {
-            Some(items) => super::protos::list_snapshot(rt, items)?,
-            None => Gc::<Tuple>::downcast(value).expect("caller checked a tuple"),
-        };
-        if tuple::len(items) == 0 {
-            out.push_str("[]");
-            return Ok(());
-        }
+        let items = Gc::<List>::downcast(value);
+        let tuple = Gc::<Tuple>::downcast(value);
+        let len = items.map_or_else(|| tuple::len(tuple.expect("caller checked tuple")), list::len);
         out.push('[');
-        for index in 0..tuple::len(items) {
+        for index in 0..len {
             if index > 0 {
                 out.push(',');
             }
@@ -151,11 +150,16 @@ impl Writer {
                 out.push_str(inner);
             }
             let key = new_str(rt, &index.to_string())?;
-            if !self.value(rt, out, value, key, tuple::item(items, index), inner)? {
+            // Length is fixed, but an earlier replacer or toJSON can alter the next property.
+            let item = match items {
+                Some(list) => lookup_array_index(rt, list, index)?.unwrap_or(Value::UNDEFINED),
+                None => tuple::item(tuple.expect("caller checked tuple"), index),
+            };
+            if !self.value(rt, out, value, key, item, inner)? {
                 out.push_str("null");
             }
         }
-        if !self.gap.is_empty() {
+        if len > 0 && !self.gap.is_empty() {
             out.push('\n');
             out.push_str(indent);
         }
@@ -169,6 +173,13 @@ impl Writer {
             Some(allow) => allow,
             None => own_keys(rt, value)?,
         };
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, keys.value(rt));
+            self.object_keys(rt, out, value, inner, indent, keys)
+        })
+    }
+
+    fn object_keys(&mut self, rt: &mut Rt, out: &mut String, value: Value, inner: &str, indent: &str, keys: Gc<List>) -> PyResult<()> {
         out.push('{');
         let mut wrote = false;
         for index in 0..list::len(keys) {
@@ -210,9 +221,13 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else if let Some(items) = Gc::<List>::downcast(replacer_arg) {
         let allow = list::with_capacity(rt, list::len(items))?;
         for index in 0..list::len(items) {
-            let key = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
-            let key = js_to_string(rt, key)?;
-            list::append(rt, allow, key)?;
+            let Some(value) = lookup_array_index(rt, items, index)? else { continue };
+            if value.is_str() || value.is_int() || value.is_bigint() || value.is_float() {
+                let key = js_to_string(rt, value)?;
+                if !list::contains(rt, allow, key)? {
+                    list::append(rt, allow, key)?;
+                }
+            }
         }
         (Value::UNDEFINED, Some(allow))
     } else {
@@ -234,10 +249,16 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
     dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
     let mut out = String::new();
-    if writer.value(rt, &mut out, holder, empty, value, "")? {
-        return new_str(rt, &out);
-    }
-    Ok(Value::UNDEFINED)
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, holder);
+        if let Some(keys) = allow {
+            roots.set(1, keys.value(rt));
+        }
+        if writer.value(rt, &mut out, holder, empty, value, "")? {
+            return new_str(rt, &out);
+        }
+        Ok(Value::UNDEFINED)
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -470,26 +491,44 @@ impl Parser {
 /// Applies a `reviver` bottom-up (`InternalizeJSONProperty`).
 fn revive(rt: &mut Rt, reviver: Value, holder: Value, key: Value) -> PyResult<Value> {
     let value = super::ops_helpers::get_elem(rt, holder, key)?;
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, value);
+        roots.set(1, holder);
+        revive_value(rt, reviver, holder, key, value)
+    })
+}
+
+fn revive_value(rt: &mut Rt, reviver: Value, holder: Value, key: Value, value: Value) -> PyResult<Value> {
     if let Some(items) = Gc::<List>::exact(value) {
         for index in 0..list::len(items) {
             let at = int_value(i64::try_from(index).unwrap_or(0));
             let revived = revive(rt, reviver, value, at)?;
-            list::setitem(rt, items, at, revived)?;
+            if revived.is_undefined() {
+                list::delete_js_index(rt, items, index)?;
+            } else {
+                set_index(rt, items, index, revived)?;
+            }
         }
     } else if let Some(storage) = Gc::<Dict>::downcast(value) {
         let keys = own_keys(rt, value)?;
-        for index in 0..list::len(keys) {
-            let child = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
-            let revived = revive(rt, reviver, value, child)?;
-            if revived.is_undefined() {
-                dict::delitem(rt, storage, child)?;
-            } else {
-                dict::setitem(rt, storage, child, revived)?;
+        abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
+            roots.set(0, keys.value(rt));
+            for index in 0..list::len(keys) {
+                let child = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+                let revived = revive(rt, reviver, value, child)?;
+                if revived.is_undefined() {
+                    if dict::contains(rt, storage, child)? {
+                        dict::delitem(rt, storage, child)?;
+                    }
+                } else {
+                    dict::setitem(rt, storage, child, revived)?;
+                }
             }
-        }
+            Ok(())
+        })?;
     }
     let key = js_to_string(rt, key)?;
-    call::call(rt, reviver, &[key, value], Value::NONE)
+    super::call_this(rt, reviver, holder, &[key, value])
 }
 
 /// `JSON.parse(text, reviver?)`.

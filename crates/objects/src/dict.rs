@@ -31,7 +31,11 @@ mod cache_tests;
 pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
 use index::width as index_width;
 pub(crate) use literal::ShapeIds;
-pub use literal::{from_literal_template, literal_template};
+pub use literal::{
+    LiteralPlan, MAX_INLINE_VALUES, apply_js_transition, blank_literal, from_literal_template,
+    from_literal_window, literal_template, lookup_js_transition, new_dynamic_with_type,
+    prepared_literal_plan, set_js_property, try_from_literal_template,
+};
 pub use views::new_view;
 
 /// The dict storage of a receiver whose active slot is the original dict implementation.
@@ -103,6 +107,16 @@ unsafe impl HeapObject for Dict {
     const KIND: ObjKind = ObjKind::Dict;
 
     fn trace(&self, tracer: &mut Tracer) {
+        if self.inline() {
+            // The template owns all key words, flags and indices. `entries` points into
+            // this object, not to a separately allocated GC buffer.
+            tracer.value(self.literal_owner());
+            for index in tracer.item_range(self.entries_len.get()) {
+                // SAFETY: every inline value is initialized before publishing MODE_INLINE.
+                tracer.value(unsafe { self.entries.get().add(index).read() });
+            }
+            return;
+        }
         // One heap buffer holds the entries, dependency bytes and buckets (`rebuild`).
         tracer.buffer(self.entries.get());
         for index in tracer.item_range(self.entries_len.get()) {
@@ -111,6 +125,14 @@ unsafe impl HeapObject for Dict {
                 tracer.value(entry.key);
                 tracer.value(entry.value);
             }
+        }
+    }
+
+    fn size(&self) -> usize {
+        // `aux` is the original inline capacity, even after clear/materialization.
+        match self.header.aux() {
+            0 => size_of::<Self>(),
+            n => Self::INLINE_VALUES_OFFSET + n as usize * size_of::<Value>(),
         }
     }
 }
@@ -187,6 +209,12 @@ pub const MODE_WATCHED: u8 = 2;
 pub const MODE_JIT: u8 = 4;
 /// [`Dict::mode`] bit: an insertion probed past another bucket; flags are initialized.
 pub const MODE_COLLISIONS: u8 = 8;
+/// Values live inside the dict; all keys, flags and buckets belong to a frozen template.
+/// This bit, unlike the speculative shape ID, survives watchers and lazy value stores.
+pub const MODE_INLINE: u8 = 16;
+/// The embedded dictionary of a sealed literal template. Even Rust callers that obtained
+/// its table for a read must not change storage a compact instance or trace points at.
+const MODE_TEMPLATE: u8 = 32;
 
 /// Marks `dict` so that the next change of its keys version reports to the JIT once.
 ///
@@ -198,6 +226,14 @@ pub fn watch_keys_for_jit(dict: Gc<Dict>) {
 }
 
 impl Dict {
+    /// Byte offset of the number of live entries (`usize`).
+    pub const USED_OFFSET: usize = core::mem::offset_of!(Self, used);
+    /// Byte offset of the end of initialized entries (`usize`).
+    pub const ENTRIES_LEN_OFFSET: usize = core::mem::offset_of!(Self, entries_len);
+    /// Byte offset of the traced frozen owner (`Value`), present only with inline storage.
+    pub const LITERAL_OWNER_OFFSET: usize = size_of::<Self>();
+    /// Byte offset of the first inline property value.
+    pub const INLINE_VALUES_OFFSET: usize = Self::LITERAL_OWNER_OFFSET + size_of::<Value>();
     /// Byte offset of the bucket count (`usize`, a power of two or 0), for compiled code.
     pub const SLOTS_OFFSET: usize = core::mem::offset_of!(Self, slots);
     /// Byte offset of the index table pointer (`*mut u8`), for compiled code.
@@ -217,18 +253,57 @@ impl Dict {
         self.mode.get() & MODE_GENERAL != 0
     }
 
+    #[inline(always)]
+    const fn inline(&self) -> bool {
+        self.mode.get() & MODE_INLINE != 0
+    }
+
+    #[inline]
+    const fn literal_owner(&self) -> Value {
+        debug_assert!(self.inline());
+        // SAFETY: an inline dict always has an initialized owner immediately after `Dict`.
+        unsafe { core::ptr::from_ref(self).add(1).cast::<Value>().read() }
+    }
+
+    #[inline(always)]
+    const fn key_table(&self) -> &Self {
+        if self.inline() {
+            // SAFETY: the traced, immutable FrozenDict starts with its embedded Dict.
+            unsafe { &*self.literal_owner().as_ptr::<Self>() }
+        } else {
+            self
+        }
+    }
+
     /// Publishes the key layout of a fresh table with no tracked collisions.
     #[inline(always)]
     fn reset_layout(&self, general: bool) {
-        let mode = self.mode.get() & !(MODE_GENERAL | MODE_COLLISIONS);
+        let mode = self.mode.get() & !(MODE_GENERAL | MODE_COLLISIONS | MODE_INLINE);
         self.mode.set(mode | u8::from(general));
     }
 
     const fn entry_words(&self) -> usize {
-        if self.general() { 3 } else { 2 }
+        if self.inline() {
+            1
+        } else if self.general() {
+            3
+        } else {
+            2
+        }
     }
 
     const fn entry_unhashed(&self, index: usize) -> Entry {
+        if self.inline() {
+            // SAFETY: the immutable template has dense two-word string entries; our own
+            // trailing value array has one initialized word at each of the same indices.
+            return unsafe {
+                Entry {
+                    hash: 0,
+                    key: self.key_table().entries.get().add(index * 2).read(),
+                    value: self.entries.get().add(index).read(),
+                }
+            };
+        }
         // SAFETY: callers pass an initialized entry index, and copy before any callback.
         unsafe {
             let p = self.entries.get().add(index * self.entry_words());
@@ -249,6 +324,7 @@ impl Dict {
     }
 
     const fn write_entry(&self, index: usize, entry: Entry) {
+        debug_assert!(self.mode.get() & (MODE_INLINE | MODE_TEMPLATE) == 0);
         // SAFETY: callers supply a reserved entry and publish any new edges before a safepoint.
         unsafe {
             let p = self.entries.get().add(index * self.entry_words());
@@ -419,6 +495,56 @@ fn allocate_table(
     Ok((storage.cast(), unsafe { storage.add(entry_bytes + slots) }))
 }
 
+/// Clones the index, flags and ordered entries into one ordinary private buffer. The
+/// target is either empty (copy/update) or the inline source itself (materialization).
+/// Preserve all bucket and entry positions so a previously resolved deletion remains valid.
+fn clone_table(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> {
+    if target.mode.get() & MODE_TEMPLATE != 0 {
+        return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
+    }
+    let slots = source.slots.get();
+    let count = source.entries_len.get();
+    let keys = source.key_table();
+    let words = keys.entry_words();
+    let width = index_width(slots);
+    let (entries, indices) = allocate_table(rt, slots, words, width)?;
+    let collisions = source.mode.get() & MODE_COLLISIONS;
+    let flags = if collisions == 0 { 0 } else { slots };
+    // SAFETY: allocate_table reserves storage for the same bucket count and entry
+    // layout as the source key table. Flags are copied only when initialized. All reads
+    // precede publication, even when source == target; the new buffer is disjoint.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            source.indices.get().sub(flags),
+            indices.as_ptr().sub(flags),
+            flags + slots * width,
+        );
+        if source.inline() {
+            for i in 0..count {
+                let pair = entries.as_ptr().add(i * 2);
+                pair.write(keys.entries.get().add(i * 2).read());
+                pair.add(1).write(source.entries.get().add(i).read());
+            }
+        } else {
+            core::ptr::copy_nonoverlapping(source.entries.get(), entries.as_ptr(), count * words);
+        }
+    }
+    let usable = keys.usable.get();
+    let general = keys.general();
+    target.first.set(source.first.get());
+    target.entries_len.set(count);
+    target.used.set(source.used.get());
+    target.usable.set(usable);
+    target.entries.set(entries.as_ptr());
+    target.indices.set(indices.as_ptr());
+    target.slots.set(slots);
+    target.reset_layout(general);
+    target.mode.set(target.mode.get() | collisions);
+    rt.barrier(target);
+    target.changed(rt);
+    Ok(())
+}
+
 fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResult<()> {
     rebuild_ordered(rt, dict, slots, kind, None)
 }
@@ -432,6 +558,9 @@ fn rebuild_ordered(
     kind: EntryKind,
     moved: Option<(usize, bool)>,
 ) -> PyResult<()> {
+    if dict.mode.get() & MODE_TEMPLATE != 0 {
+        return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
+    }
     let general = matches!(kind, EntryKind::General);
     let width = index_width(slots);
     let cap = entry_capacity(slots);
@@ -448,7 +577,8 @@ fn rebuild_ordered(
     // entry moves to a lower or equal index), so steady churn on a fixed-size dict (an
     // LRU) never allocates, which for a large-object buffer would map and unmap memory.
     // A front move opens a gap before the live entries and needs a fresh buffer.
-    let in_place = !matches!(moved, Some((_, false)))
+    let in_place = !dict.inline()
+        && !matches!(moved, Some((_, false)))
         && slots == dict.slots.get()
         && general == dict.general()
         && !dict.entries.get().is_null();
@@ -467,7 +597,11 @@ fn rebuild_ordered(
     let old_len = dict.entries_len.get();
     let live = if in_place {
         copy_live_entries(rt, dict, entries.as_ptr(), general, moved)
-    } else if moved.is_none() && general == dict.general() && old_len == dict.used.get() {
+    } else if !dict.inline()
+        && moved.is_none()
+        && general == dict.general()
+        && old_len == dict.used.get()
+    {
         // No deleted entries and the same entry layout (growth): one block copy.
         if old_len != 0 {
             // SAFETY: the old storage holds `old_len` initialised entries of `words` words,
@@ -909,6 +1043,9 @@ fn move_entry(
     if end_index(dict, last) == Some(entry) {
         return Ok(false);
     }
+    if dict.mode.get() & MODE_TEMPLATE != 0 {
+        return Err(rt.raise(Exc::TypeError, "cannot reorder a frozendict"));
+    }
 
     // Repoint the *same* hash bucket at an unused entry beyond the live range. Neither
     // the lookup table's load nor the key/value/hash changes; all mapping APIs still
@@ -977,13 +1114,14 @@ pub fn pop_ordered_end(
             last && index == entry && epoch == dict.mutations.get(),
         )
     };
+    prepare_removal(rt, dict)?;
     let removed = remove_ordered_entry(rt, dict, slot, entry, truncate);
     Ok(Some((endpoint.key, removed.value)))
 }
 
 /// Removes an `OrderedDict` endpoint only when the probe and deletion cannot call Python.
 pub fn pop_ordered_end_fast(rt: &mut Rt, dict: Gc<Dict>, last: bool) -> Option<(Value, Value)> {
-    if watchers(dict) != 0 {
+    if dict.mode.get() & (MODE_WATCHED | MODE_INLINE | MODE_TEMPLATE) != 0 {
         return None;
     }
     let index = end_index(dict, last)?;
@@ -1025,6 +1163,11 @@ fn remove_ordered_entry(
 /// Whether the dictionary uses the exact-string key layout.
 pub(crate) const fn has_only_exact_str_keys(dict: &Dict) -> bool {
     !dict.general()
+}
+
+/// The immutable key owner of an inline literal, still valid after the dict changes.
+pub fn inline_key_owner(dict: Gc<Dict>) -> Option<Value> {
+    dict.inline().then(|| dict.literal_owner())
 }
 
 /// Returns the next live entry at `cursor`, without hashing, callbacks, or allocation.
@@ -1299,10 +1442,31 @@ pub unsafe fn value_slot(dict: Gc<Dict>, index: u32) -> *const Value {
 /// Replaces a version-guarded entry value with a barrier, preserving its key version.
 ///
 /// # Safety
-/// The same live-entry and matching nonzero-version conditions as `value_at` must hold.
+/// The same live-entry and matching nonzero-version conditions as `value_at` must hold,
+/// and `dict` must be a mutable dictionary (not the embedded table of a frozendict).
 #[inline]
 pub unsafe fn set_value_at(rt: &Rt, dict: Gc<Dict>, index: u32, value: Value) {
     set_entry_value(rt, dict, index as usize, value);
+}
+
+/// Gets the key at an entry whose nonzero keys version or shape is still guarded.
+///
+/// # Safety
+/// The same live-entry and version conditions as [`value_at`] must hold.
+#[inline(always)]
+pub unsafe fn key_at(dict: Gc<Dict>, index: u32) -> Value {
+    dict.entry_unhashed(index as usize).key
+}
+
+/// Replaces a guarded entry without a GC write barrier or lazy-import invalidation.
+///
+/// # Safety
+/// The conditions of [`set_value_at`] must hold. `dict` must be unwatched, `value` must not
+/// be a lazy import, and either `value` is immediate or the dict's GC barrier is unarmed.
+#[inline(always)]
+pub unsafe fn set_value_at_unwatched(dict: Gc<Dict>, index: u32, value: Value) {
+    // SAFETY: the guard in the caller identifies the live value slot, with exclusive writes.
+    unsafe { value_slot(dict, index).cast_mut().write(value) };
 }
 
 /// The hash of an immediate number or exact string, computed without Python; `None` for
@@ -1363,7 +1527,8 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
 /// [`lookup_fast`]'s probe: the entry index of `key`, valid until the table changes.
 ///
 /// The entry's value is word `index * words + words - 1` of `dict.entries`, `words` 3 in a
-/// general table, else 2. `Some(None)` when absent, `None` when deciding needs Python.
+/// general table, 1 for inline values, else 2. `Some(None)` when absent, `None` when deciding
+/// needs Python.
 #[inline]
 pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     let hash = fast_key_hash(rt, key)?;
@@ -1407,6 +1572,7 @@ impl TableView {
     /// The view of `dict`'s current table; `dict.slots` must be nonzero.
     #[inline(always)]
     const fn of(dict: &Dict) -> Self {
+        let dict = dict.key_table();
         Self {
             indices: dict.indices.get(),
             width: index_width(dict.slots.get()),
@@ -1529,7 +1695,7 @@ pub fn probe_first_str(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Va
 /// Dummies and different hashes cannot match; equal hashes on non-identical keys require
 /// Python equality, so the trace does not specialise in that case.
 pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Value)> {
-    if !(key.is_int() && key.as_int() != -1 || key.is_str()) {
+    if dict.inline() || !(key.is_int() && key.as_int() != -1 || key.is_str()) {
         return None;
     }
     let hash = first_probe_hash(key)?;
@@ -1566,7 +1732,7 @@ pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, V
 /// barrier; `false`, with nothing changed, otherwise (no insertion, no resize).
 #[inline(always)]
 pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
-    if dict.mode.get() & MODE_WATCHED != 0 {
+    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
         return false;
     }
     let Some(Some(index)) = first_entry::<true>(dict, key) else {
@@ -1585,7 +1751,7 @@ pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
 /// "Barrier tests in fast handlers").
 #[inline(always)]
 pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) -> bool {
-    if dict.mode.get() & MODE_WATCHED != 0 {
+    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
         return false;
     }
     let lazy = crate::runtime::is_lazy_import(value);
@@ -1634,13 +1800,12 @@ pub fn missing(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Value> {
 
 /// `dict.setdefault(key, default)`: the value `key` holds, else `default`, inserted.
 pub fn setdefault(rt: &mut Rt, dict: Gc<Dict>, key: Value, default: Value) -> PyResult<Value> {
-    let hash = container_hash(rt, key, "dict key")?;
-    let vacant = locate(rt, dict, key, hash)?;
-    if let Location::Found { entry, .. } = vacant {
-        return Ok(dict.entry_unhashed(entry).value);
+    if let Some(result) = setdefault_fast(rt, dict, key, default) {
+        return result;
     }
-    insert_absent(rt, dict, key, default, hash, vacant)?;
-    Ok(default)
+    let hash = container_hash(rt, key, "dict key")?;
+    let location = locate(rt, dict, key, hash)?;
+    setdefault_at(rt, dict, key, default, hash, location)
 }
 
 /// `dict[key] = value` when the key needs no Python to hash or to compare with the keys it
@@ -1653,17 +1818,44 @@ pub fn setdefault(rt: &mut Rt, dict: Gc<Dict>, key: Value, default: Value) -> Py
 pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
     let hash = fast_key_hash(rt, key)?;
     Some(match locate_fast(rt, dict, key, hash)? {
-        Location::Found { entry, .. } => {
-            replace_value(rt, dict, entry, key, value);
-            Ok(())
-        }
+        Location::Found { entry, .. } => replace_value(rt, dict, entry, key, value),
         vacant => insert_absent(rt, dict, key, value, hash, vacant),
     })
 }
 
+/// Inserts `default` only when absent, with the same no-callback probe as [`set_fast`].
+///
+/// `None` means the key needs the general protocol; nothing changed.
+pub fn setdefault_fast(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+    default: Value,
+) -> Option<PyResult<Value>> {
+    let hash = fast_key_hash(rt, key)?;
+    let location = locate_fast(rt, dict, key, hash)?;
+    Some(setdefault_at(rt, dict, key, default, hash, location))
+}
+
+#[inline]
+fn setdefault_at(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+    default: Value,
+    hash: i64,
+    location: Location,
+) -> PyResult<Value> {
+    if let Location::Found { entry, .. } = location {
+        return Ok(dict.entry_unhashed(entry).value);
+    }
+    insert_absent(rt, dict, key, default, hash, location)?;
+    Ok(default)
+}
+
 /// Replaces a known-safe existing key without running a comparison or watcher in Python.
 pub fn replace_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
-    if watchers(dict) != 0 {
+    if dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
         return false;
     }
     let Some(Location::Found { entry, .. }) =
@@ -1671,7 +1863,7 @@ pub fn replace_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> bo
     else {
         return false;
     };
-    replace_value(rt, dict, entry, key, value);
+    set_entry_value(rt, dict, entry, value);
     true
 }
 
@@ -1680,6 +1872,9 @@ pub fn replace_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> bo
 /// The baseline tier's `DEL_ITEM` template. `Some(true)` once removed, `Some(false)` when absent, `None` when a
 /// probed key needs the general equality (nothing changed).
 pub fn remove_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<bool> {
+    if dict.mode.get() & (MODE_INLINE | MODE_TEMPLATE) != 0 {
+        return None; // The general path can report allocation or immutability errors.
+    }
     let hash = fast_key_hash(rt, key)?;
     Some(match locate_fast(rt, dict, key, hash)? {
         Location::Found { slot, entry } => {
@@ -1742,21 +1937,28 @@ pub fn setitem_known_hash(
     hash: i64,
 ) -> PyResult<()> {
     match locate(rt, dict, key, hash)? {
-        Location::Found { entry, .. } => {
-            replace_value(rt, dict, entry, key, value);
-            Ok(())
-        }
+        Location::Found { entry, .. } => replace_value(rt, dict, entry, key, value),
         vacant => insert_absent(rt, dict, key, value, hash, vacant),
     }
 }
 
 /// Stores `value` over the live entry `index` (looked up by `key`), telling the dict's
 /// watchers first when the value changes.
-fn replace_value(rt: &mut Rt, dict: Gc<Dict>, index: usize, key: Value, value: Value) {
+fn replace_value(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    index: usize,
+    key: Value,
+    value: Value,
+) -> PyResult<()> {
+    if dict.mode.get() & MODE_TEMPLATE != 0 {
+        return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
+    }
     if dict.mode.get() & MODE_WATCHED != 0 && entry_value(dict, index) != value {
         notify(rt, dict, DictEvent::Modified, key, value);
     }
     set_entry_value(rt, dict, index, value);
+    Ok(())
 }
 
 /// Appends the absent `key` at `vacant`, the miss [`locate`] or [`locate_fast`] found.
@@ -1801,6 +2003,9 @@ fn insert_absent_slow(
     general: bool,
     vacant: Location,
 ) -> PyResult<()> {
+    if dict.mode.get() & MODE_TEMPLATE != 0 {
+        return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
+    }
     if dict.mode.get() & MODE_WATCHED != 0 {
         notify(rt, dict, DictEvent::Added, key, value);
     }
@@ -1848,6 +2053,17 @@ fn insert_slot(
     })
 }
 
+/// Makes a resolved deletion writable, without changing its bucket or entry number.
+fn prepare_removal(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<()> {
+    if dict.mode.get() & MODE_TEMPLATE != 0 {
+        return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
+    }
+    if dict.inline() {
+        clone_table(rt, dict, dict)?;
+    }
+    Ok(())
+}
+
 fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     let old = dict.entry_unhashed(index);
     notify(rt, dict, DictEvent::Deleted, old.key, Value::UNBOUND);
@@ -1871,12 +2087,21 @@ fn pop_key(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
         && let Some(location) = locate_fast(rt, dict, key, hash)
     {
         return Ok(match location {
-            Location::Found { slot, entry } => Some(remove_at(rt, dict, slot, entry).value),
+            Location::Found { slot, entry } => {
+                prepare_removal(rt, dict)?;
+                Some(remove_at(rt, dict, slot, entry).value)
+            }
             _ => None,
         });
     }
     let hash = container_hash(rt, key, "dict key")?;
     pop_known_hash(rt, dict, key, hash)
+}
+
+/// Removes `key`, preserving misses as `None`.
+#[inline]
+pub fn remove(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
+    pop_key(rt, dict, key)
 }
 
 /// Removes a key using its precomputed hash, returning its value or a non-exception miss.
@@ -1887,7 +2112,10 @@ pub fn pop_known_hash(
     hash: i64,
 ) -> PyResult<Option<Value>> {
     Ok(match locate(rt, dict, key, hash)? {
-        Location::Found { slot, entry } => Some(remove_at(rt, dict, slot, entry).value),
+        Location::Found { slot, entry } => {
+            prepare_removal(rt, dict)?;
+            Some(remove_at(rt, dict, slot, entry).value)
+        }
         _ => None,
     })
 }
@@ -1912,6 +2140,7 @@ pub fn delitem_if(
     if !predicate(rt, value) {
         return Ok(false);
     }
+    prepare_removal(rt, mapping)?;
     remove_at(rt, mapping, slot, entry);
     Ok(true)
 }
@@ -1932,18 +2161,23 @@ pub fn contains(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<bool> {
 
 /// Empties dict storage directly, bypassing subclass overrides; iterators observe the mutation.
 pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
+    assert!(
+        dict.mode.get() & MODE_TEMPLATE == 0,
+        "cannot clear a frozen literal template"
+    );
     if dict.slots.get() != 0 {
         notify(rt, dict, DictEvent::Cleared, Value::UNBOUND, Value::UNBOUND);
     }
     dict.indices.set(null_mut());
     dict.entries.set(null_mut());
+    let was_inline = dict.inline();
     let slots = dict.slots.replace(0);
     dict.first.set(0);
     dict.entries_len.set(0);
     dict.used.set(0);
     dict.usable.set(0);
     dict.reset_layout(false);
-    if slots != 0 {
+    if slots != 0 || was_inline {
         dict.changed(rt);
     }
 }
@@ -2299,6 +2533,10 @@ pub fn next_entry_slot(it: Gc<DictIter>) -> Option<*const Value> {
     let Some(dict) = storage(it.dict.get()) else {
         return Some(core::ptr::null());
     };
+    // Compiled callers require adjacent key and value words. Decline without advancing.
+    if dict.inline() {
+        return None;
+    }
     if it.failed.get() || len(dict) != it.size.get() {
         return None;
     }

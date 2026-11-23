@@ -65,7 +65,8 @@ pub trait Env {
     fn store(&mut self, addr: u64, width: Width, bits: u64);
     /// Allocates the shell for `op`, or returns zero on failure. `count` gives the number
     /// of tuple/list items or instance slots, or the iterator kind. `type_addr` identifies
-    /// the instance class or string template. The interpreter initializes the fields of
+    /// the instance class, string template, or prepared JS literal template (the environment
+    /// allocates its compact dict with `count` inline None values). The interpreter initializes the fields of
     /// iterators and bound methods, including their references to other allocations.
     fn alloc(&mut self, op: IrOp, type_addr: u64, count: u16) -> u64;
     /// Calls helper `id` with the IR arguments (raw register contents) and returns its result.
@@ -519,6 +520,9 @@ impl Machine<'_> {
         } else {
             self.env.alloc(object.op, class, object.count)
         };
+        if addr == 0 {
+            return Err(error(alloc, "failed to materialise sunk allocation"));
+        }
         let bits = box_bits(object.ty, addr)
             .ok_or_else(|| error(alloc, "sunk allocation of a type that does not box"))?;
         // Registered before the stores replay, so nested and cyclic references resolve to it.
@@ -537,6 +541,9 @@ impl Machine<'_> {
         }
         for store in &object.stores {
             let target = match store.target {
+                SunkTarget::DictWord(word) if object.op == IrOp::NEWJSDICT && word < object.count => {
+                    addr + objects::dict::Dict::INLINE_VALUES_OFFSET as u64 + 8 * u64::from(word)
+                }
                 SunkTarget::DictKey(_) | SunkTarget::DictWord(_) => {
                     return Err(error(alloc, "unexpected dictionary store"));
                 }
@@ -828,8 +835,8 @@ impl Machine<'_> {
                 }
                 0
             }
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWSTR => {
-                let (type_addr, count) = if matches!(op, IrOp::NEWOBJ | IrOp::NEWSTR) {
+            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWJSDICT => {
+                let (type_addr, count) = if matches!(op, IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWJSDICT) {
                     (self.val(ins.ref1())?, ins.op2)
                 } else {
                     (0, ins.op1)

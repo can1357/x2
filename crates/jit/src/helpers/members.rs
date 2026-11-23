@@ -1,0 +1,101 @@
+//! Non-reentrant JavaScript member and operator helpers.
+
+use abi::{Thread, Value};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::{Gc, instance, to_abi, unit_to_abi};
+use vm::js_runtime::{self, typed_array};
+
+use super::{ALLOC_RAISE, ArgKind, Effects, IrType, TH, VL, runtime};
+
+super::js_helpers!(members;
+    /// Canonical numeric or decimal-string array index; `-1` for a named property.
+    JS_INDEX => ("js_index", index, &[VL], IrType::I64, Effects::PURE),
+    /// UTF-16 length of an exact string, including astral code points.
+    JS_UTF16_LEN => ("js_utf16_len", utf16_len, &[VL], IrType::I64, Effects::PURE),
+    /// UTF-16 indexed character of an exact string; `undefined` out of bounds.
+    JS_UTF16_ITEM => ("js_utf16_item", utf16_item, &[TH, VL, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
+    /// Own element of an exact array, or `MISSING` for a hole or out-of-range index.
+    JS_LIST_OWN => ("js_list_own", list_own, &[VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
+    /// Indexed assignment to an exact array, creating holes and publishing presence.
+    JS_LIST_SET => ("js_list_set", list_set, &[TH, VL, ArgKind::I64, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
+    /// Mutable `[[Prototype]]` link of a `JsProtoDict`.
+    JS_PROTO_LINK => ("js_proto_link", proto_link, &[TH, VL], IrType::VAL, Effects::LOAD),
+    /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
+    JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
+    /// Immutable length of an exact TypedArray.
+    JS_TYPED_LEN => ("js_typed_len", typed_len, &[VL], IrType::I64, Effects::PURE),
+    /// Numeric indexed read of an exact TypedArray; `undefined` for invalid or out-of-range indices.
+    JS_TYPED_GET => ("js_typed_get", typed_get, &[VL, VL], IrType::VAL, Effects::LOAD),
+    /// Numeric indexed write of an exact TypedArray with a non-coercive primitive operand.
+    JS_TYPED_SET => ("js_typed_set", typed_set, &[VL, VL, VL], IrType::NIL, Effects::STORE),
+);
+
+extern "C" fn index(key: Value) -> i64 {
+    js_runtime::canonical_index(key).map_or(-1, |index| index as i64)
+}
+
+extern "C" fn utf16_len(text: Value) -> i64 {
+    let text = Gc::<Str>::exact(text).expect("exact string guard");
+    string::utf16_len(text) as i64
+}
+
+unsafe extern "C" fn utf16_item(th: *mut Thread, text: Value, index: i64) -> u64 {
+    let text = Gc::<Str>::exact(text).expect("exact string guard");
+    // SAFETY: the trace publishes its live values before this allocating helper.
+    let rt = unsafe { runtime(th) };
+    to_abi(string::utf16_char_at(rt, text, index as usize).map(|v| v.unwrap_or(Value::UNDEFINED)))
+}
+
+extern "C" fn list_own(items: Value, index: i64) -> u64 {
+    let items = Gc::<List>::exact(items).expect("exact list guard");
+    let index = index as usize;
+    let value = if list::has_own_index(items, index) {
+        list::item_at(items, index).expect("in-bounds own index")
+    } else {
+        Value::MISSING
+    };
+    value.to_bits()
+}
+
+unsafe extern "C" fn list_set(th: *mut Thread, items: Value, index: i64, item: Value) -> u64 {
+    let items = Gc::<List>::exact(items).expect("exact list guard");
+    // SAFETY: the trace publishes its live values before this allocating helper.
+    let rt = unsafe { runtime(th) };
+    unit_to_abi(js_runtime::set_index(rt, items, index as usize, item))
+}
+
+unsafe extern "C" fn proto_link(th: *mut Thread, obj: Value) -> u64 {
+    // SAFETY: the thread and boxed receiver are live throughout this call.
+    let proto = instance::field(unsafe { runtime(th) }, obj, js_runtime::PROTO_FIELD);
+    let proto = if proto.is_unbound() { Value::NONE } else { proto };
+    proto.to_bits()
+}
+
+unsafe extern "C" fn function_instanceof(th: *mut Thread, value: Value, ctor: Value) -> u64 {
+    // SAFETY: the thread and boxed arguments are live throughout this call.
+    js_runtime::instance_of_function_fast(unsafe { runtime(th) }, value, ctor)
+        .map_or(Value::MISSING, Value::from_bool)
+        .to_bits()
+}
+
+extern "C" fn typed_len(array: Value) -> i64 {
+    typed_array::storage_view(&array).expect("exact TypedArray guard").len() as i64
+}
+
+extern "C" fn typed_get(array: Value, key: Value) -> u64 {
+    let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
+    typed_array::numeric_index(key)
+        .flatten()
+        .map_or(Value::UNDEFINED, |index| array.load(index))
+        .to_bits()
+}
+
+extern "C" fn typed_set(array: Value, key: Value, value: Value) {
+    let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
+    if let Some(index) = typed_array::numeric_index(key).flatten() {
+        let number = typed_array::number_no_callback(value).expect("primitive value guard");
+        array.store_number(index, number);
+    }
+}

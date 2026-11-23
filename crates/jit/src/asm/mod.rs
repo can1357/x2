@@ -247,6 +247,8 @@ pub struct AllocFast {
     pub tuple_type: u64,
     /// The exact `list` type's raw address.
     pub list_type: u64,
+    /// The exact `dict` type's raw address.
+    pub dict_type: u64,
 }
 
 /// The extents an up-recursion link guards before it enters the trace again from the new
@@ -427,17 +429,23 @@ impl PayloadRun {
     }
 }
 
-/// The most payload runs of an inline allocation: a list's struct words and its items.
-const PAYLOAD_RUNS: usize = objects::list::LIST_WORDS + 1;
+/// Space for either constructor's fixed words and one trailing item run.
+const JS_DICT_WORDS: usize =
+    (objects::dict::Dict::INLINE_VALUES_OFFSET - abi::GcHeader::SIZE) / size_of::<u64>();
+const PAYLOAD_RUNS: usize = if JS_DICT_WORDS > objects::list::LIST_WORDS {
+    JS_DICT_WORDS + 1
+} else {
+    objects::list::LIST_WORDS + 1
+};
 
-/// The constants of a `NEWTUPLE n`, `NEWLIST n` or `NEWOBJ class n` allocated inline
+/// The constants of a small tuple, list, instance or compact dict allocated inline
 /// (jit-ir.md §3.6).
 pub(crate) struct InlineAlloc {
     /// The size class's cursor.
     pub(crate) cursor: u64,
     /// The slot size.
     pub(crate) bytes: u64,
-    /// The two header words (`aux` included).
+    /// The two header words (including `aux`, the compact dict's backing capacity).
     pub(crate) header: [u64; 2],
     /// Whether a sparse allocation also sets the release bit.
     pub(crate) release: bool,
@@ -446,9 +454,42 @@ pub(crate) struct InlineAlloc {
     pub(crate) payload: [PayloadRun; PAYLOAD_RUNS],
 }
 
+/// Count the initial slots guaranteed to be stored before the allocation could be
+/// observed, escape, or exit. Inspect final optimized IR, not the recorder's recipe:
+/// DSE or store deferral may have removed one of the original stores. The collector
+/// only runs at mutator safepoints, not between these straight-line machine stores.
+fn initialized_js_prefix(ir: &IrBuf, object: IrRef, count: u16) -> u16 {
+    if count == 0 {
+        return 0;
+    }
+    let mut prefix = 0;
+    for at in object.0 + 1..ir.nins().0 {
+        let ins = ir.ins(IrRef(at));
+        if ins.t.is_guard() {
+            break;
+        }
+        match ins.op() {
+            IrOp::NOP | IrOp::AREF => {}
+            IrOp::FLOAD if ins.ref1() == object && ins.op2 == crate::ir::field::Field::DictEntries as u16 => {}
+            IrOp::ASTORE
+                if !(ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK))
+                    && crate::ir::sunk::dict_word(ir, ins) == Some((object, prefix)) =>
+            {
+                prefix += 1;
+                if prefix == count {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    prefix
+}
+
 /// The inline plan of `ins` (jit-ir.md §3.6) when the runtime's allocation data `alloc` is
 /// known and the object fits a small size class: a `NEWTUPLE` of 1 or more items (length,
-/// `None` items), a `NEWLIST` of at most `INLINE_MAX` items (the struct `list::fresh_layout`
+/// `None` items), a `NEWJSDICT` with a prepared literal template and inline values,
+/// a `NEWLIST` of at most `INLINE_MAX` items (the struct `list::fresh_layout`
 /// describes, inline `None` items), or a `NEWOBJ` of an `Instance`-family class without a
 /// finalizer (the header's inline counts, `None` in the bound slots, `UNBOUND` trailing
 /// fields, as `alloc_object` makes it). `None`: the helper only.
@@ -458,9 +499,10 @@ pub(crate) struct InlineAlloc {
 pub(crate) fn inline_alloc_plan(
     alloc: Option<AllocFast>,
     ir: &IrBuf,
-    ins: crate::ir::IrIns,
+    r: IrRef,
 ) -> Option<InlineAlloc> {
     let alloc = alloc?;
+    let ins = ir.ins(r);
     if alloc.heap.is_null() {
         return None;
     }
@@ -486,6 +528,46 @@ pub(crate) fn inline_alloc_plan(
             }
             payload[objects::list::LIST_WORDS] = PayloadRun::words(fresh.items_offset, count, none);
             (abi::ObjKind::List, alloc.list_type, fresh.size, 0)
+        }
+        IrOp::NEWJSDICT => {
+            use objects::dict::{self, Dict, FrozenDict};
+
+            let template = Value::from_bits(ir.const_bits(ins.ref1())?);
+            let plan = dict::prepared_literal_plan(objects::Gc::<FrozenDict>::downcast(template)?)?;
+            let count = ins.op2;
+            if usize::from(count) != plan.count {
+                return None;
+            }
+            // A normal compact dict starts with a zeroed Dict. Initialize those
+            // words too: the granted nursery slot may contain arbitrary old data.
+            const _: () = assert!(
+                Dict::MODE_OFFSET % 8 == 0 && Dict::SHAPE_OFFSET / 8 == Dict::MODE_OFFSET / 8
+            );
+            let flags = u64::from(plan.mode)
+                | (u64::from(plan.shape) << (8 * (Dict::SHAPE_OFFSET - Dict::MODE_OFFSET)));
+            for (index, run) in payload[..JS_DICT_WORDS].iter_mut().enumerate() {
+                let offset = abi::GcHeader::SIZE + 8 * index;
+                let word = match offset {
+                    Dict::USED_OFFSET | Dict::ENTRIES_LEN_OFFSET => u64::from(count),
+                    Dict::SLOTS_OFFSET => plan.slots as u64,
+                    Dict::INDICES_OFFSET => plan.indices.addr() as u64,
+                    Dict::ENTRIES_OFFSET => Dict::INLINE_VALUES_OFFSET as u64,
+                    Dict::MODE_OFFSET => flags,
+                    Dict::LITERAL_OWNER_OFFSET => plan.template.to_bits(),
+                    _ => 0,
+                };
+                *run = PayloadRun {
+                    relative: offset == Dict::ENTRIES_OFFSET,
+                    ..PayloadRun::words(offset, 1, word)
+                };
+            }
+            let prefix = initialized_js_prefix(ir, r, count);
+            payload[JS_DICT_WORDS] = PayloadRun::words(
+                Dict::INLINE_VALUES_OFFSET + 8 * usize::from(prefix),
+                count - prefix,
+                none,
+            );
+            (abi::ObjKind::Dict, alloc.dict_type, plan.bytes, u32::try_from(plan.capacity).ok()?)
         }
         IrOp::NEWOBJ if ir.op(ins.ref1()) == IrOp::KOBJ => {
             let address = ir.payload(ins.ref1());

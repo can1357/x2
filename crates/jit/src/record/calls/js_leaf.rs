@@ -1,0 +1,241 @@
+//! Stdlib leaves for JS calls. The property recorder owns lookup; the call always guards
+//! the value that lookup actually selected, including aliases and prototype overrides.
+
+use core::ops::Range;
+
+use abi::Value;
+use compiler::CodeFlags;
+use objects::descr::{self, NativeEntry};
+use vm::js_runtime::{JsLeaf, js_leaf_primitive};
+
+use super::{Insn, RecResult, Recorder, as_float, guard_identity, helpers, runtime, value_ref};
+use crate::helpers::natives;
+use crate::ir::ops::FPM_SQRT;
+use crate::ir::{IrOp, IrRef, IrType};
+use crate::record::{access, js};
+
+/// Try an exact native leaf with the interpreter's effective positional call window.
+pub(super) fn record(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    mut args: Range<usize>,
+) -> RecResult<bool> {
+    if !rec.code().has_flags(CodeFlags::JS) {
+        return Ok(false);
+    }
+    let Some(leaf) = JsLeaf::of(callee) else {
+        return Ok(false);
+    };
+    let entry = descr::native_entry(callee).expect("JS leaf is native");
+    let recv_slot = if leaf.takes_positional_this() || matches!(entry, NativeEntry::Unbound { .. }) {
+        let Some(slot) = args.next() else { return Ok(false) };
+        Some(slot)
+    } else {
+        None
+    };
+    let receiver = if let Some(slot) = recv_slot {
+        rec.value(slot)
+    } else if let NativeEntry::Bound { bound, .. } = entry {
+        bound
+    } else {
+        return Ok(false);
+    };
+    if let NativeEntry::Unbound { owner, .. } = entry
+        && !descr::receiver_fits(runtime(rec).type_of(receiver), owner)
+    {
+        return Ok(false);
+    }
+    let limit = leaf.arg_limit();
+    if let Some(limit) = limit {
+        args.end = args.end.min(args.start + limit);
+    }
+    let value = |index| args.clone().nth(index).map_or(Value::UNDEFINED, |s| rec.value(s));
+    let accepts = if matches!(leaf, JsLeaf::Min | JsLeaf::Max) {
+        args.clone().all(|slot| js_leaf_primitive(rec.value(slot)))
+    } else {
+        leaf.accepts(runtime(rec), receiver, value(0), value(1))
+    };
+    if !accepts {
+        return Ok(false);
+    }
+
+    // A same-named native from another module does not qualify, and this guard fixes both
+    // the operation and any bound receiver. All helper refusals happen before any effect.
+    let target = value_ref(rec, callee_slot)?;
+    guard_identity(rec, target, callee)?;
+    let result = if let Some(result) = inline_math(rec, leaf, args.clone())? {
+        result
+    } else {
+        let this = if let Some(slot) = recv_slot {
+            value_ref(rec, slot)?
+        } else {
+            rec.constant(receiver)?
+        };
+        let selector = rec.ki64(leaf as i64)?;
+        let result = if limit.is_none() {
+            variadic(rec, leaf, selector, this, recv_slot, args)?
+        } else if leaf == JsLeaf::ArrayPop {
+            helpers::call(rec, natives::JS_ARRAY_POP, &[this])?
+        } else {
+            let id = match leaf {
+                JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::SetHas => natives::JS_COLLECTION_READ,
+                JsLeaf::MapSet | JsLeaf::SetAdd => natives::JS_COLLECTION_STORE,
+                JsLeaf::SetDelete => natives::JS_COLLECTION_DELETE,
+                _ => natives::JS_LEAF,
+            };
+            let [a0, a1] = operands(rec, args)?;
+            helpers::call(rec, id, &[selector, this, a0, a1])?
+        };
+        if rec.ty(result) == IrType::VAL {
+            let unbound = rec.kval(Value::UNBOUND)?;
+            rec.guard(IrOp::NE, result, unbound)?;
+        }
+        result
+    };
+    rec.set(insn.a, result);
+    Ok(true)
+}
+
+fn operands<const N: usize>(rec: &mut Recorder, args: Range<usize>) -> RecResult<[IrRef; N]> {
+    let mut values = [rec.kval(Value::UNDEFINED)?; N];
+    for (dst, slot) in values.iter_mut().zip(args) {
+        *dst = value_ref(rec, slot)?;
+    }
+    Ok(values)
+}
+
+fn variadic(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    selector: IrRef,
+    this: IrRef,
+    recv_slot: Option<usize>,
+    args: Range<usize>,
+) -> RecResult<IrRef> {
+    let nargs = args.len();
+    if nargs <= 3 {
+        let count = rec.ki64(nargs as i64)?;
+        let [a0, a1, a2] = operands(rec, args)?;
+        return if leaf == JsLeaf::ArrayPush {
+            helpers::call(rec, natives::JS_ARRAY_PUSH, &[count, this, a0, a1, a2])
+        } else {
+            helpers::call(rec, natives::JS_EXTREME, &[selector, count, a0, a1, a2])
+        };
+    }
+
+    if leaf == JsLeaf::ArrayPush {
+        // The push must reserve and commit the whole range at once. Keep its wider inputs
+        // in a rooted tuple; no conditional exits can repeat this observable allocation.
+        let receiver = rec.get(recv_slot.expect("array push receives this"))?;
+        let mut values = Vec::with_capacity(nargs);
+        for slot in args {
+            values.push(value_ref(rec, slot)?);
+        }
+        let packed = access::new_tuple(rec, &values)?;
+        return helpers::call(rec, natives::JS_ARRAY_PUSH_PACKED, &[selector, receiver, packed]);
+    }
+
+    // Coercions are checked before the reduction and run in argument order. In particular
+    // encountering NaN must not skip a later conversion which throws.
+    let mut values = Vec::with_capacity(nargs);
+    for slot in args {
+        values.push(rec.get(slot)?);
+    }
+    let mut best = rec.kflt(if leaf == JsLeaf::Min { f64::INFINITY } else { f64::NEG_INFINITY })?;
+    for arg in values {
+        let candidate = match rec.ty(arg) {
+            IrType::INT | IrType::FLT => as_float(rec, arg)?,
+            IrType::TRUE => rec.kflt(1.0)?,
+            IrType::FALSE | IrType::NONE => rec.kflt(0.0)?,
+            _ => {
+                let boxed = helpers::call(rec, natives::JS_PRIMITIVE_NUMBER, &[arg])?;
+                rec.emit(IrOp::UNBOX, IrType::FLT.guarded(), boxed.0, 0)?
+            }
+        };
+        best = helpers::call(rec, natives::JS_EXTREME_STEP, &[selector, best, candidate])?;
+    }
+    Ok(best)
+}
+
+fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    use JsLeaf::*;
+    let is_number = |value: Value| value.is_int() || value.is_float();
+    if matches!(leaf, Min | Max) {
+        let inf = if leaf == Min { f64::INFINITY } else { f64::NEG_INFINITY };
+        if args.is_empty() {
+            return rec.kflt(inf).map(Some);
+        }
+        if args.clone().all(|slot| rec.value(slot).is_int()) {
+            let op = if leaf == Min { IrOp::MIN } else { IrOp::MAX };
+            let mut best = rec.get(args.start)?;
+            for slot in args.start + 1..args.end {
+                let next = rec.get(slot)?;
+                best = rec.emit(op, IrType::INT, best.0, next.0)?;
+            }
+            return Ok(Some(best));
+        }
+        if args.clone().all(|slot| is_number(rec.value(slot))) {
+            // Python's MIN/MAX IR is first-wins; JS propagates NaN and orders signed zeros.
+            // Fuse the variadic numeric case without allocating an argument pack.
+            let selector = rec.ki64(leaf as i64)?;
+            let mut best = rec.kflt(inf)?;
+            for slot in args {
+                let candidate = rec.get(slot)?;
+                let candidate = as_float(rec, candidate)?;
+                best = helpers::call(rec, natives::JS_EXTREME_STEP, &[selector, best, candidate])?;
+            }
+            return Ok(Some(best));
+        }
+        return Ok(None);
+    }
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let first = args.start;
+    let value = rec.value(first);
+    let result = match leaf {
+        Sqrt | Sin | Cos if is_number(value) => {
+            let x = rec.get(first)?;
+            let x = as_float(rec, x)?;
+            match leaf {
+                Sqrt => rec.emit(IrOp::FPMATH, IrType::FLT, x.0, FPM_SQRT)?,
+                Sin => helpers::call(rec, helpers::SIN, &[x])?,
+                Cos => helpers::call(rec, helpers::COS, &[x])?,
+                _ => unreachable!(),
+            }
+        }
+        Floor | Trunc if value.is_int() => rec.get(first)?,
+        Floor | Trunc | Fround if is_number(value) => {
+            let x = rec.get(first)?;
+            let x = as_float(rec, x)?;
+            let selector = rec.ki64(leaf as i64)?;
+            helpers::call(rec, natives::JS_NUMERIC_LEAF, &[selector, x])?
+        }
+        Abs if value.is_float() => {
+            let x = rec.get(first)?;
+            rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)?
+        }
+        Abs if value.is_int() && Value::int(value.as_int().abs()).is_some() => {
+            let x = rec.get(first)?;
+            rec.emit(IrOp::ABS, IrType::INT.guarded(), x.0, 0)?
+        }
+        Imul if is_number(value) && args.len() >= 2 && is_number(rec.value(first + 1)) => {
+            let lhs = rec.get(first)?;
+            let rhs = rec.get(first + 1)?;
+            let lhs = js::int32_input(rec, lhs)?;
+            let rhs = js::int32_input(rec, rhs)?;
+            let product = rec.emit(IrOp::MUL, IrType::I64, lhs.0, rhs.0)?;
+            js::int32_result(rec, product)?
+        }
+        Clz32 if is_number(value) => {
+            let x = rec.get(first)?;
+            let x = js::int32_input(rec, x)?;
+            let count = helpers::call(rec, natives::JS_CLZ32, &[x])?;
+            access::narrow(rec, count)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(result))
+}

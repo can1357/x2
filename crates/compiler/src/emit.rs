@@ -206,7 +206,7 @@ impl Inst {
 
     /// Roles of the three fields; `None` for the third field of an AD instruction.
     const fn roles(&self) -> [Option<Role>; 3] {
-        field_roles(self.op.info().operands)
+        field_roles(self.op.operands_for_c(self.fields[2].value()))
     }
 
     /// The core count operand, which sizes `Count`, `Pairs` and call windows.
@@ -493,16 +493,17 @@ impl Emitter {
             "{op:?} is never emitted by the compiler"
         );
         let info = op.info();
+        let operands = op.operands_for_c(fields[2].value());
         let wide_max = [
             0xffff,
-            if matches!(info.operands, Operands::Abc { .. }) {
+            if matches!(operands, Operands::Abc { .. }) {
                 0xffff
             } else {
                 u32::MAX
             },
             0xffff,
         ];
-        for (field, (role, operand)) in field_roles(info.operands)
+        for (field, (role, operand)) in field_roles(operands)
             .into_iter()
             .zip(fields)
             .enumerate()

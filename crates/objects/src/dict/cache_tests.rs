@@ -146,7 +146,7 @@ fn literal_shapes_share_offsets_not_identity_and_drop_on_key_changes() {
 }
 
 #[test]
-fn literal_bucket_clone_preserves_collision_chains_through_deletion() {
+fn literals_share_read_only_buckets_through_colliding_deletions() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;
     // Nine distinct names must include a collision in the eight-slot literal table.
@@ -162,8 +162,12 @@ fn literal_bucket_clone_preserves_collision_chains_through_deletion() {
     let template = template(rt, &[first, second]);
     let a = literal(rt, template, &[i(1), i(2)]);
     let b = literal(rt, template, &[i(3), i(4)]);
+    assert_eq!(a.indices.get(), FrozenDict::table(template).indices.get());
+    assert_eq!(a.indices.get(), b.indices.get());
+    assert_ne!(a.entries.get(), b.entries.get());
     assert_ne!(a.mode.get() & super::MODE_COLLISIONS, 0);
     delitem(rt, a, first).unwrap();
+    assert_ne!(a.indices.get(), b.indices.get());
     assert_eq!(lookup(rt, a, second).unwrap(), Some(i(2)));
     assert_eq!(lookup(rt, b, first).unwrap(), Some(i(3)));
     setitem(rt, a, first, i(5)).unwrap();
@@ -221,6 +225,61 @@ fn literal_shapes_do_not_bypass_watchers_or_lazy_values() {
 }
 
 #[test]
+fn compact_aliases_transition_without_changing_copies_or_shared_keys() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let [x, y] = [crate::Name::Init, crate::Name::Del].map(|n| rt.name(n));
+    let template = template(rt, &[x, y]);
+    let table = FrozenDict::table(template);
+    assert_eq!(table.shape.get(), 0);
+    let a = Gc::<Dict>::exact(super::blank_literal(rt, template).unwrap()).unwrap();
+    let b = literal(rt, template, &[i(3), i(4)]);
+    let version = keys_version(rt, a);
+    let peer_version = keys_version(rt, b);
+    let (index, word, blank) = super::str_entry_slot(a, Gc::exact(y).unwrap()).unwrap();
+    assert_eq!((index, word, blank), (1, 1, Value::NONE));
+    assert_eq!(
+        a.entries.get().addr() - a.as_ptr().addr(),
+        Dict::INLINE_VALUES_OFFSET
+    );
+    assert!(super::identity_probe_layout(a, y).is_none());
+    // SAFETY: `index` is live and `version` still matches this exact dictionary.
+    let alias = unsafe { super::value_slot(a, index) };
+    rt.collect();
+    let young = string::from_str(rt, "young compact slot").unwrap();
+    setitem(rt, a, y, young).unwrap();
+    assert_eq!(a.keys_version.get(), version);
+    // SAFETY: only the value changed, so the old address still denotes the same entry.
+    assert_eq!(unsafe { alias.read() }, young);
+    rt.heap().verify().expect("inline barrier");
+    rt.heap_mut().collect_young();
+    let copy = Gc::<Dict>::exact(super::copy(rt, a).unwrap()).unwrap();
+    let frozen = super::frozen_from_dict(rt, a).unwrap();
+    let size = crate::typeops::allocation_size(rt, a.value(rt));
+    setitem(rt, a, i(1), i(5)).unwrap(); // materialize directly into general entries
+    assert!(!a.inline());
+    assert_eq!(a.shape.get(), 0);
+    assert_ne!(keys_version(rt, a), version);
+    assert_eq!(b.keys_version.get(), peer_version);
+    assert_eq!(lookup(rt, b, y).unwrap(), Some(i(4)));
+    assert_eq!(lookup(rt, copy, y).unwrap(), Some(young));
+    assert_eq!(lookup(rt, super::frozen_storage(frozen).unwrap(), y).unwrap(), Some(young));
+    assert_eq!(lookup(rt, table, y).unwrap(), Some(Value::NONE));
+    assert!(setitem(rt, table, y, i(1)).is_err());
+    rt.clear_exception();
+    assert!(delitem(rt, table, y).is_err());
+    rt.clear_exception();
+    clear(rt, a);
+    assert_eq!(crate::typeops::allocation_size(rt, a.value(rt)), size);
+    clear(rt, b); // drop owner and inline value edges without allocating a table
+    assert!(!b.inline());
+    assert_ne!(keys_version(rt, b), peer_version);
+    assert!(b.entries.get().is_null());
+    rt.collect();
+    rt.heap().verify().expect("materialized, copied and cleared owners");
+}
+
+#[test]
 fn literal_rejects_ambiguous_names_and_non_dense_external_templates() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;
@@ -243,6 +302,103 @@ fn literal_rejects_ambiguous_names_and_non_dense_external_templates() {
     setitem(rt, source, i(1), Value::TRUE).unwrap();
     let general = Gc::downcast(super::frozen_from_dict(rt, source).unwrap()).unwrap();
     assert!(from_literal_template(rt, general, &[i(2)]).is_err());
+}
+
+#[test]
+fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let [x, y] = [crate::Name::New, crate::Name::Init].map(|n| rt.name(n));
+    let empty = template(rt, &[]);
+    let a = literal(rt, empty, &[]);
+    let b = literal(rt, empty, &[]);
+    let xy = template(rt, &[x, y]);
+    let fixed = literal(rt, xy, &[i(10), i(11)]);
+    let root_shape = a.shape.get();
+    let root_version = keys_version(rt, a);
+    assert_ne!(root_shape, 0);
+    assert!(super::lookup_js_transition(rt, a, x).is_none());
+
+    super::set_js_property(rt, a, x, i(1)).unwrap();
+    let x_shape = a.shape.get();
+    let first = super::lookup_js_transition(rt, b, x).unwrap();
+    assert_ne!(x_shape, root_shape);
+    assert_ne!(keys_version(rt, a), root_version);
+    assert!(super::apply_js_transition(rt, b, first, i(2)));
+    assert_eq!(b.shape.get(), x_shape);
+    let x_version = keys_version(rt, b);
+    assert!(!super::apply_js_transition(rt, b, first, Value::NONE));
+
+    super::set_js_property(rt, a, y, i(3)).unwrap();
+    let second = super::lookup_js_transition(rt, b, y).unwrap();
+    rt.collect();
+    let young = string::from_str(rt, "young transition value").unwrap();
+    assert!(super::apply_js_transition(rt, b, second, young));
+    rt.heap().verify().unwrap();
+    rt.heap_mut().collect_young();
+    assert_eq!(lookup(rt, b, y).unwrap(), Some(young));
+    assert_ne!(keys_version(rt, b), x_version);
+    assert_eq!(b.shape.get(), fixed.shape.get());
+    assert_eq!(a.shape.get(), fixed.shape.get());
+    let y = Gc::exact(y).unwrap();
+    assert_eq!(super::str_entry_slot(a, y).unwrap().1, 1);
+    assert_eq!(super::str_entry_slot(fixed, y).unwrap().1, 1);
+
+    // Same layout ID, but insufficient capacity: a transition recorded on a dynamic
+    // receiver must not write past an exact-size static allocation.
+    let one = template(rt, &[x]);
+    let full = literal(rt, one, &[Value::TRUE]);
+    assert_eq!(full.shape.get(), x_shape);
+    assert!(!super::apply_js_transition(rt, full, second, Value::FALSE));
+    assert_eq!(super::len(full), 1);
+
+    let python = literal(rt, empty, &[]);
+    setitem(rt, python, x, i(4)).unwrap();
+    assert!(!python.inline());
+    assert_eq!(python.shape.get(), 0);
+    let watched = literal(rt, empty, &[]);
+    super::set_watchers(rt, watched, 1);
+    assert!(!super::apply_js_transition(rt, watched, first, Value::TRUE));
+    super::set_js_property(rt, watched, x, i(5)).unwrap();
+    assert_eq!(watched.shape.get(), 0);
+    assert_eq!(keys_version(rt, watched), 0);
+
+    // The capacity bound affects one receiver, not the transition graph or its peers.
+    let many = literal(rt, empty, &[]);
+    for (i, &name) in crate::Name::ALL[..9].iter().enumerate() {
+        let key = rt.name(name);
+        super::set_js_property(rt, many, key, Value::TRUE).unwrap();
+        assert_eq!(many.inline(), i < 8);
+    }
+    assert_eq!(super::len(many), 9);
+    assert_eq!(fixed.shape.get(), b.shape.get());
+    let untouched = literal(rt, empty, &[]);
+    assert_eq!(untouched.shape.get(), root_shape);
+    clear(rt, untouched);
+    assert_eq!(untouched.shape.get(), 0);
+}
+
+#[test]
+fn oversized_literals_and_unprepared_frozen_keys_use_ordinary_storage() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let mut names = [Value::NONE; 256];
+    for (index, value) in names.iter_mut().enumerate() {
+        *value = string::from_str(rt, &index.to_string()).unwrap();
+    }
+    let wide = template(rt, &names);
+    assert!(super::prepared_literal_plan(wide).is_none());
+    let ordinary = literal(rt, wide, &names);
+    assert_eq!(ordinary.shape.get(), 0);
+    assert!(!ordinary.inline());
+    assert_eq!(lookup(rt, ordinary, names[255]).unwrap(), Some(names[255]));
+    let only = Gc::<Dict>::exact(new(rt).unwrap()).unwrap();
+    setitem(rt, only, names[0], i(9)).unwrap();
+    let external = Gc::downcast(super::frozen_from_dict(rt, only).unwrap()).unwrap();
+    assert!(super::prepared_literal_plan(external).is_none());
+    let result = literal(rt, external, &[i(8)]);
+    assert!(!result.inline());
+    assert_eq!(lookup(rt, result, names[0]).unwrap(), Some(i(8)));
 }
 
 #[test]

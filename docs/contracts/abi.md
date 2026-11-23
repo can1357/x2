@@ -283,11 +283,11 @@ Variants are spelled as mnemonics (`Op::LOAD_CONST`, `Op::ADDVV`); `Debug` print
 | `pub const fn name(self) -> &'static str` | Mnemonic. |
 | `pub const fn info(self) -> OpInfo` | Operand roles and X word. |
 | `pub const fn canonical(self) -> Op` | Canonical opcode of the quickening family (itself unless quickened). |
-| `pub const fn is_quickened(self) -> bool` | True for runtime-only forms (`be`–`df`). |
+| `pub const fn is_quickened(self) -> bool` | True for runtime-only specializations (`op.canonical() != op`). |
 | `pub const fn x_words(self) -> usize` | 0 or 1. |
 | `pub const fn words(self) -> usize` | `1 + x_words()`, without `WIDE`. |
 | `pub const JIT_OPCODES: RangeInclusive<u8>` | `0xe0..=0xef`, reserved for JIT entry forms |
-| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xf0..=0xff`, reserved for instrumentation |
+| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xf6..=0xff`, reserved for instrumentation |
 
 ```rust
 pub struct OpInfo { pub operands: Operands, pub x: Option<Role> }
@@ -342,7 +342,8 @@ The `BR_CMP_*` C field is a [`CmpFlags`](#55-br_cmp-comparison-flags) byte; see 
 68-6d     t-strings and PEP 649 annotation scopes       6e-6f  super attribute loads
 70-7c VV  80-8c VK  90-9c KV  a0-ac in-place VV  b0-bc in-place VK   (arithmetic)
 be-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/contracts/caches.md §3; be-ce: vm); bd spare
-e0-ef     JIT_OPCODES (reserved)       f0-ff  INSTRUMENTATION_OPCODES (reserved)
+e0-ef     JIT_OPCODES (reserved)       f0-f5  JS quickened forms
+f6-ff     INSTRUMENTATION_OPCODES (reserved)
 ```
 
 Every byte not in §5.3 is reserved and rejected. Quickening rewrites only the opcode byte, and only within a family (`op.canonical()`).

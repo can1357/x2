@@ -198,7 +198,7 @@ fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
     let is_cell = |slot: usize| {
         code.cells()
             .iter()
-            .any(|cell| cell.source == CellSource::Slot(slot as u32))
+            .any(|cell| cell.source.local_slot() == Some(slot as u32))
     };
     let mut result = Vec::with_capacity(code.nlocals() + code.cells().len());
     for index in callables::local_slots(code) {
@@ -218,7 +218,7 @@ fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
     }
     for index in callables::cellvar_indices(code) {
         let cell = code.cells()[index];
-        if let CellSource::Slot(slot) = cell.source
+        if let Some(slot) = cell.source.local_slot()
             && slot as usize >= code.clear_start()
             && !(namespace && is_class_cell(code.name_at(cell.name)))
         {
@@ -383,6 +383,14 @@ fn store(
                 cell::set(&vm.rt, contents, value);
                 return Ok(());
             }
+            let value = if Gc::<ClosureCell>::downcast(value).is_some()
+                && target.function.code().cells().iter().any(|desc| desc.source == CellSource::LazySlot(index as u32))
+                && !matches!(target.view, View::Names(_))
+            {
+                cell::new(&mut vm.rt, value)?.value(&vm.rt)
+            } else {
+                value
+            };
             match target.view {
                 // SAFETY: a running frame's fixed slots are inside the value stack, a GC root;
                 // fast locals are never cached, so the store needs no invalidation.

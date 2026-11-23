@@ -46,8 +46,15 @@ bd       TRY_COUNT_RANGE_BIT                         (guarded comprehension coun
 d0-dd    quickened forms (Phase 6): LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_GLOBAL_CACHED,
          CALL_PY_EXACT, CALL_NATIVE, CALL_METHOD_PY_EXACT, GET_ITEM_LIST_INT/TUPLE_INT/DICT,
          ITER_NEXT_LIST/TUPLE/RANGE, LOAD_METHOD_FUNC
-e0-ef    reserved for JIT entry forms         f0-ff  reserved for instrumentation
+e0-ef    reserved for JIT entry forms         f0-f5  JS quickened forms
+f6-ff    reserved for instrumentation
 ```
+
+The JS compiler also uses flag-selected constant operands. `JS_BR_CMP_K` is `JS_BR_CMP`
+with bit 4 of C set: B indexes the constant pool, not the frame. Bit 5 selects a constant
+on the left. `JS_BINOP_KV` is `JS_BINOP_K` with the constant-left flag in its X word.
+Both retain source operand order for coercion; neither requires a temporary register for
+the constant. The verifier, liveness analysis and disassembler use the decoded operand roles.
 
 Changes to report 08 made here:
 

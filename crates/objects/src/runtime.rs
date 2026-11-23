@@ -415,6 +415,8 @@ impl RtShared {
         consts.report(roots);
         weak.report(roots);
         method_cache.report(roots);
+        // SAFETY: bounded transition templates are interpreter-wide roots under this GIL.
+        unsafe { (*shared).literal_shapes.report(roots) };
         // SAFETY: as above; the C API state outlives its registration.
         if let Some((hooks, state)) = unsafe { (*shared).capi } {
             // SAFETY: `state` is the pointer the C API registered with these hooks.

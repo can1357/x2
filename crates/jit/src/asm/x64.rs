@@ -2932,6 +2932,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWTUPLE => "alloc_tuple",
         IrOp::NEWLIST => "alloc_list",
         IrOp::NEWDICT => "alloc_dict_fields",
+        IrOp::NEWJSDICT => "alloc_js_dict",
         IrOp::NEWITER => "new_iter",
         IrOp::NEWSTR => "str_copy",
         IrOp::NEWMETHOD => "new_method",
@@ -2949,7 +2950,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.evict_set(X64::SCRATCH)?;
     // The inline fast path of a small tuple or instance (jit-ir.md §3.6), joining after the
     // helper call; it needs the result's register (an unused allocation keeps the helper).
-    let fast = crate::asm::inline_alloc_plan(cx.input.alloc, cx.ir, ins).filter(|_| dst.is_some());
+    let fast = crate::asm::inline_alloc_plan(cx.input.alloc, cx.ir, r).filter(|_| dst.is_some());
     let join = cx.be.e.addr();
     // Program order: publish, arguments, call, failure check, the object's address.
     if let Some(dst) = dst {
@@ -2985,7 +2986,11 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         return Ok(());
     }
     X64::call(cx, info.addr)?;
-    if matches!(ins.op(), IrOp::NEWITER | IrOp::NEWSTR) {
+    if ins.op() == IrOp::NEWJSDICT {
+        let template = cx.ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
+        cx.be.e.load_imm(Gpr::RSI, template, true);
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
+    } else if matches!(ins.op(), IrOp::NEWITER | IrOp::NEWSTR) {
         // `new_iter`/`str_copy(th, source)`: the source boxed, TH from its register.
         cx.call_arguments(&[ins.ref1()], info.args)?;
     } else if ins.op() == IrOp::NEWMETHOD {

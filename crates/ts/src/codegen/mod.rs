@@ -30,12 +30,12 @@ use std::collections::HashMap;
 
 use abi::Op;
 use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, Scratch, SlotSet, UnitMeta};
-use compiler::opflags::{MAKE_CELL_KEEP, RESUME_START};
+use compiler::opflags::{MAKE_CELL_KEEP, MAKE_CELL_LAZY_EMPTY, RESUME_START};
 use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location};
 use frontend::ast::PyStr;
 
 use crate::ast::{ClassMember, Expr, Param, Program, Span, Stmt};
-use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ScopeTable};
+use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ImportValue, ScopeTable};
 use crate::{CompileError, Mode};
 
 /// Compiles `program`, read from `filename`, to its module code unit.
@@ -165,6 +165,8 @@ pub(crate) enum BlockKind<'a> {
         /// The `try` statement's `span.start` (the clause's scope key).
         key: u32,
     },
+    /// A synchronous JS `for…of`; leaving its body except by its own `continue` closes it.
+    Iterator(Reg),
     /// An exception handler: leaving restores the previously handled exception.
     Handler(Reg),
 }
@@ -207,6 +209,8 @@ pub(crate) struct Unit<'a> {
     /// A derived constructor's class and parameters: its fields and parameter properties
     /// initialize right after `super(…)` returns.
     pub ctor_class: Option<(ClassRef<'a>, &'a [Param])>,
+    /// The derived instance allocated by `new` and whether `super()` has already bound `this`.
+    pub ctor_initial: Option<(Reg, Reg)>,
     /// `co_qualname`.
     pub qualname: Box<str>,
 }
@@ -428,21 +432,20 @@ impl<'a> Cx<'a> {
 
     /// Jumps to `target` when `R[value]` is (`if_nullish`) or is not `null`/`undefined`.
     pub(crate) fn branch_nullish(&mut self, value: Reg, if_nullish: bool, target: Label) {
-        let none = self.alloc();
-        self.e().ad(Op::LOAD_NONE, none, ());
-        let flags = (compiler::opflags::JS_BR_CMP_AEQ << 1) | u32::from(if_nullish);
+        use compiler::opflags::{JS_BR_CMP_AEQ, JS_BR_CMP_CONST};
+
+        let none = self.e().constant(Constant::None);
+        let flags = (JS_BR_CMP_AEQ << 1) | u32::from(if_nullish) | JS_BR_CMP_CONST;
         self.e().abcx(Op::JS_BR_CMP, value, none, Flags(flags), target);
-        self.free_reg(none);
     }
 
     /// Jumps to `target` when `R[value]` is (`if_undefined`) or is not `undefined`.
     pub(crate) fn branch_undefined(&mut self, value: Reg, if_undefined: bool, target: Label) {
-        let undefined = self.alloc();
-        self.load_undefined(undefined);
-        let flags = (compiler::opflags::JS_BR_CMP_SEQ << 1) | u32::from(if_undefined);
-        self.e()
-            .abcx(Op::JS_BR_CMP, value, undefined, Flags(flags), target);
-        self.free_reg(undefined);
+        use compiler::opflags::{JS_BR_CMP_CONST, JS_BR_CMP_SEQ};
+
+        let undefined = self.e().constant(Constant::Undefined);
+        let flags = (JS_BR_CMP_SEQ << 1) | u32::from(if_undefined) | JS_BR_CMP_CONST;
+        self.e().abcx(Op::JS_BR_CMP, value, undefined, Flags(flags), target);
     }
 
     // ── calls ─────────────────────────────────────────────────────────────────
@@ -514,11 +517,25 @@ impl<'a> Cx<'a> {
         self.unit().cells.get(&binding).copied()
     }
 
+    fn bound_storage_slot(&mut self, binding: BindingId) -> Option<Reg> {
+        match self.storage(binding) {
+            Storage::Slot(slot) if self.unit().emit.is_bound(slot) => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// The bound fast local's value may be used directly, except for a live import.
+    pub(crate) fn bound_binding_slot(&mut self, binding: BindingId) -> Option<Reg> {
+        if self.t.import_values.contains_key(&binding) {
+            None
+        } else {
+            self.bound_storage_slot(binding)
+        }
+    }
+
     /// Reads `binding`: a bound local in place, anything else into a new temporary.
     pub(crate) fn load_binding(&mut self, binding: BindingId) -> Val {
-        if let Storage::Slot(slot) = self.storage(binding)
-            && self.unit().emit.is_bound(slot)
-        {
+        if let Some(slot) = self.bound_binding_slot(binding) {
             return Val::slot(slot);
         }
         let dst = self.alloc();
@@ -528,6 +545,36 @@ impl<'a> Cx<'a> {
 
     /// `R[dst]` = `binding` (an unbound local raises, as the temporal dead zone does).
     pub(crate) fn load_binding_to(&mut self, binding: BindingId, dst: Reg) {
+        let t = self.t;
+        match t.import_values.get(&binding) {
+            Some(ImportValue::Named(name)) => {
+                let module = self.bound_storage_slot(binding).unwrap_or_else(|| {
+                    self.load_binding_storage_to(binding, dst);
+                    dst
+                });
+                self.get_prop(dst, module, name);
+            }
+            Some(ImportValue::Default) => {
+                let slot = self.bound_storage_slot(binding).filter(|&slot| slot != dst);
+                let module = if let Some(slot) = slot {
+                    Val::slot(slot)
+                } else {
+                    let temp = self.alloc();
+                    self.load_binding_storage_to(binding, temp);
+                    Val::temp(temp)
+                };
+                self.get_prop(dst, module.reg, "default");
+                let keep = self.label();
+                self.branch_undefined(dst, false, keep);
+                self.e().ad(Op::MOVE, dst, module.reg);
+                self.bind(keep);
+                self.free(module);
+            }
+            None => self.load_binding_storage_to(binding, dst),
+        }
+    }
+
+    fn load_binding_storage_to(&mut self, binding: BindingId, dst: Reg) {
         match self.storage(binding) {
             Storage::Slot(slot) => {
                 if self.unit().emit.is_bound(slot) {
@@ -550,6 +597,11 @@ impl<'a> Cx<'a> {
 
     /// Stores `R[value]` into `binding` and its export mirrors.
     pub(crate) fn store_binding(&mut self, binding: BindingId, value: Reg) {
+        self.store_binding_storage(binding, value);
+        self.store_mirrors(binding, value);
+    }
+
+    fn store_binding_storage(&mut self, binding: BindingId, value: Reg) {
         match self.storage(binding) {
             Storage::Slot(slot) => {
                 if slot != value {
@@ -564,7 +616,6 @@ impl<'a> Cx<'a> {
                 self.store_global(value, &name);
             }
         }
-        self.store_mirrors(binding, value);
     }
 
     /// The extra stores of an exported binding: module globals and namespace properties.
@@ -616,7 +667,8 @@ impl<'a> Cx<'a> {
             let entry = &self.t.bindings[binding];
             if entry.captured && !entry.global && entry.owner == self.func() {
                 let slot = Reg::new(entry.slot);
-                self.e().ad(Op::MAKE_CELL, slot, Flags(0));
+                let flags = if entry.lazy_cell { MAKE_CELL_LAZY_EMPTY } else { 0 };
+                self.e().ad(Op::MAKE_CELL, slot, Flags(flags));
             }
         }
     }
@@ -652,12 +704,14 @@ impl<'a> Cx<'a> {
             };
         } else if scope.is_async {
             flags |= CodeFlags::COROUTINE;
+        } else if scope.kind == FuncKind::Function {
+            flags |= CodeFlags::JS_CONSTRUCTABLE;
         }
         if scope.rest.is_some() {
             flags |= CodeFlags::VARARGS;
         }
         if scope.this_binding.is_some() {
-            flags |= if matches!(scope.kind, FuncKind::Function) {
+            flags |= if matches!(scope.kind, FuncKind::Function | FuncKind::ObjectMethod) {
                 CodeFlags::JS_THIS
             } else {
                 CodeFlags::METHOD
@@ -718,7 +772,11 @@ impl<'a> Cx<'a> {
                 let name = emit.name(&entry.name);
                 let cell = emit.add_cell(CellDesc {
                     name,
-                    source: CellSource::Slot(entry.slot),
+                    source: if entry.lazy_cell {
+                        CellSource::LazySlot(entry.slot)
+                    } else {
+                        CellSource::Slot(entry.slot)
+                    },
                 });
                 cells.insert(binding, cell);
             }
@@ -741,6 +799,7 @@ impl<'a> Cx<'a> {
             chains: Vec::new(),
             enum_ctx: None,
             ctor_class: None,
+            ctor_initial: None,
             qualname: qualname.clone(),
         });
         self.prologue(func, first_line, matches!(body, Body::Module(_)));
@@ -836,6 +895,7 @@ impl<'a> Cx<'a> {
     /// The implicit return at the end of a body.
     fn epilogue(&mut self, func: FuncId) {
         match self.t.funcs[func].kind {
+            FuncKind::Constructor if self.unit().ctor_initial.is_some() => self.ctor_return(None),
             FuncKind::Module
             | FuncKind::ClassBody
             | FuncKind::Constructor

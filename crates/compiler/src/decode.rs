@@ -114,7 +114,8 @@ pub fn decode(code: &[Ins]) -> Result<Vec<Instruction>, DecodeError> {
         let a = wide.map_or_else(|| core.a(), Wide::a);
         let info = op.info();
         let mut fields = [Field::EMPTY; 4];
-        match info.operands {
+        let c = wide.map_or_else(|| core.c(), Wide::c);
+        match op.operands_for_c(c as u32) {
             Operands::Abc {
                 a: ar,
                 b: br,
@@ -122,7 +123,7 @@ pub fn decode(code: &[Ins]) -> Result<Vec<Instruction>, DecodeError> {
             } => {
                 fields[0] = Field::unsigned(ar, a);
                 fields[1] = Field::unsigned(br, wide.map_or_else(|| core.b(), Wide::b));
-                fields[2] = Field::unsigned(cr, wide.map_or_else(|| core.c(), Wide::c));
+                fields[2] = Field::unsigned(cr, c);
             }
             Operands::Ad { a: ar, d: dr } => {
                 fields[0] = Field::unsigned(ar, a);

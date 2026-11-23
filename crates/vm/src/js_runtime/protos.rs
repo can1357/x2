@@ -10,17 +10,18 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, call, descr};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, descr, instance, typeops};
 
 use super::collections::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
-    function_text, is_js_space, number_to_text, same_value_zero, to_text,
+    function_text, is_js_space, is_primitive, lookup_array_index as indexed_item, number_to_string as decimal_number_string,
+    number_to_text, resize_list, same_value_zero, set_index, to_text,
 };
 use super::{
     JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY, add_natives, arg, call_this, from_utf16, int_value,
     is_callable, js_compare_lt, js_strict_eq, js_to_number, js_to_string, js_truthy, new_str,
-    number_value, put, range_error, type_error, utf16_units, vm_of,
+    number_value, put, range_error, registered, type_error, type_rt, utf16_units, vm_of, TypeKey,
 };
 use crate::state::VmThread;
 
@@ -59,6 +60,13 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         add_natives(&mut vm.rt, storage, defs)?;
         vm.set_state(key, proto);
     }
+    let base = vm.rt.ty(BuiltinType::Object);
+    let ty = typeops::new_static_type(&mut vm.rt, &typeops::StaticTypeSpec {
+        name: "ArrayIterator", module: "js", doc: None, layout: instance::layout(3),
+        flags: TypeFlags::NONE, methods: ARRAY_ITER_METHODS,
+    }, &[base])?;
+    ty.iternext.set(Some(array_iter_next));
+    vm.register_type(&ARRAY_ITER_TYPE, ty);
     Ok(())
 }
 
@@ -114,16 +122,61 @@ fn item(items: Gc<List>, index: usize) -> Value {
     list::item_at(items, index).unwrap_or(Value::UNDEFINED)
 }
 
-/// A tuple snapshot of a list's items (rooted storage for native iteration).
-fn snapshot(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<Tuple>> {
-    let values: Vec<Value> = (0..list::len(items)).map(|i| item(items, i)).collect();
-    let value = tuple::from_slice(rt, &values)?;
-    Ok(Gc::<Tuple>::downcast(value).expect("fresh tuple"))
+/// Get an indexed value, as opposed to the HasProperty-and-Get in `indexed_item`.
+#[inline]
+fn get_item(rt: &mut Rt, items: Gc<List>, index: usize) -> PyResult<Value> {
+    Ok(indexed_item(rt, items, index)?.unwrap_or(Value::UNDEFINED))
+}
+
+/// Copies a range that was bounded before argument conversion, which may resize `items`.
+fn copy_indexed_range(rt: &mut Rt, items: Gc<List>, start: usize, count: usize) -> PyResult<Value> {
+    if count == 0 || (!list::has_holes(items) && start + count <= list::len(items)) {
+        return list::copy_range(rt, items, start.min(list::len(items)), count);
+    }
+    let out = list::with_capacity(rt, count)?;
+    append_indexed_range(rt, out, items, start, count)?;
+    Ok(out.value(rt))
+}
+
+/// Copy present (including inherited) properties and retain the positions of missing ones.
+fn append_indexed_range(rt: &mut Rt, out: Gc<List>, items: Gc<List>, start: usize, count: usize) -> PyResult<()> {
+    let base = list::len(out);
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out.value(rt));
+        for offset in 0..count {
+            if let Some(value) = indexed_item(rt, items, start + offset)? {
+                set_index(rt, out, base + offset, value)?;
+            }
+        }
+        resize_list(rt, out, base + count)
+    })
+}
+
+/// Snapshot indexed Get results into GC-visible argument storage.
+pub fn list_snapshot(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<Tuple>> {
+    let len = list::len(items);
+    let values = tuple::new_uninitialized(rt, len)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, values.value(rt));
+        for index in 0..len {
+            let value = get_item(rt, items, index)?;
+            // SAFETY: each slot of this private tuple is initialized once, in bounds.
+            unsafe { tuple::set_initial_item(rt, values, index, value) };
+        }
+        Ok(values)
+    })
 }
 
 /// Calls `callback(value, index, array)`.
-fn visit(rt: &mut Rt, callback: Value, value: Value, index: usize, array: Value) -> PyResult<Value> {
-    call::call(rt, callback, &[value, index_value(index), array], Value::NONE)
+fn visit(
+    rt: &mut Rt,
+    callback: Value,
+    this_arg: Value,
+    value: Value,
+    index: usize,
+    array: Value,
+) -> PyResult<Value> {
+    call_this(rt, callback, this_arg, &[value, index_value(index), array])
 }
 
 /// Checks that `callback` is callable.
@@ -139,12 +192,13 @@ fn callable(rt: &mut Rt, callback: Value) -> PyResult<Value> {
 // Array.prototype.
 // ---------------------------------------------------------------------------------------
 
-static ARRAY_METHODS: &[MethodDef] = &[
+pub(super) static ARRAY_METHODS: &[MethodDef] = &[
     method("push", array_push),
     method("pop", array_pop),
     method("shift", array_shift),
     method("unshift", array_unshift),
     method("slice", array_slice),
+    method("copyWithin", array_copy_within),
     method("splice", array_splice),
     method("concat", array_concat),
     method("join", array_join),
@@ -176,46 +230,71 @@ static ARRAY_METHODS: &[MethodDef] = &[
 
 fn array_push(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    list::extend_from_slice(rt, items, &args[1..])?;
+    array_push_items(rt, items, &args[1..])
+}
+
+pub(super) fn array_push_items(rt: &mut Rt, items: Gc<List>, args: &[Value]) -> PyResult<Value> {
+    match args {
+        [] => {}
+        [value] => list::append(rt, items, *value)?,
+        values => list::extend_from_slice(rt, items, values)?,
+    }
     Ok(index_value(list::len(items)))
 }
 
-fn array_pop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn array_pop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
     let len = list::len(items);
     if len == 0 {
         return Ok(Value::UNDEFINED);
     }
-    let last = item(items, len - 1);
-    list::truncate(items, len - 1);
+    let last = get_item(rt, items, len - 1)?;
+    resize_list(rt, items, len - 1)?;
     Ok(last)
 }
 
 fn array_shift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    if list::len(items) == 0 {
-        return Ok(Value::UNDEFINED);
+    let len = list::len(items);
+    if len == 0 || !list::has_holes(items) {
+        return Ok(list::pop_front(rt, items).unwrap_or(Value::UNDEFINED));
     }
-    let first = item(items, 0);
-    list::delitem(rt, items, index_value(0))?;
-    Ok(first)
+    let first = get_item(rt, items, 0)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, first);
+        splice_indexed(rt, items, len, 0, 1, &[])?;
+        Ok(roots[0])
+    })
 }
 
 fn array_unshift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    for (offset, &value) in args[1..].iter().enumerate() {
-        list::insert(rt, items, isize::try_from(offset).unwrap_or(isize::MAX), value)?;
+    if list::has_holes(items) {
+        splice_indexed(rt, items, list::len(items), 0, 0, &args[1..])?;
+    } else {
+        list::replace_range_from_slice(rt, items, 0, 0, &args[1..])?;
     }
     Ok(index_value(list::len(items)))
 }
 
-fn array_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn array_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
     let len = list::len(items);
     let start = relative(rt, arg(args, 1), len, 0)?;
     let end = relative(rt, arg(args, 2), len, len)?;
     let count = end.saturating_sub(start);
-    list::copy_range(rt, items, start, count)
+    copy_indexed_range(rt, items, start, count)
+}
+
+fn array_copy_within(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let items = this_list(rt, args)?;
+    let len = list::len(items);
+    let to = relative(rt, arg(args, 1), len, 0)?;
+    let from = relative(rt, arg(args, 2), len, 0)?;
+    let end = relative(rt, arg(args, 3), len, len)?;
+    let count = end.saturating_sub(from).min(len - to);
+    move_properties(rt, items, from, to, count, from < to && to < from + count)?;
+    Ok(args[0])
 }
 
 fn array_splice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -229,25 +308,78 @@ fn array_splice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         clamped(rt, args[2], len - start, 0)?
     };
-    let removed = list::copy_range(rt, items, start, delete)?;
-    let tail = list::copy_range(rt, items, start + delete, len - start - delete)?;
-    let tail = Gc::<List>::exact(tail).expect("fresh list");
-    list::truncate(items, start);
-    if args.len() > 3 {
-        list::extend_from_slice(rt, items, &args[3..])?;
+    let inserted = args.get(3..).unwrap_or_default();
+    if (len - delete).checked_add(inserted.len()).is_none_or(|n| n >= 1_usize << 32) {
+        return Err(range_error(rt, "Invalid array length"));
     }
-    let tail = tail.value(rt);
-    list::extend(rt, items, tail)?;
+    let removed = copy_indexed_range(rt, items, start, delete)?;
+    if list::len(items) == len && !list::has_holes(items) {
+        list::replace_range_from_slice(rt, items, start, start + delete, inserted)?;
+    } else {
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, removed);
+            splice_indexed(rt, items, len, start, delete, inserted)
+        })?;
+    }
     Ok(removed)
+}
+
+/// Move sparse or post-coercion indexed properties in overlap-safe order.
+#[cold]
+fn splice_indexed(
+    rt: &mut Rt,
+    items: Gc<List>,
+    len: usize,
+    start: usize,
+    delete: usize,
+    inserted: &[Value],
+) -> PyResult<()> {
+    let new_len = len - delete + inserted.len();
+    if inserted.len() != delete {
+        move_properties(rt, items, start + delete, start + inserted.len(), len - start - delete, inserted.len() > delete)?;
+    }
+    for (offset, &value) in inserted.iter().enumerate() {
+        set_index(rt, items, start + offset, value)?;
+    }
+    resize_list(rt, items, new_len)
+}
+
+/// Set or delete each destination according to source presence, in the method's prescribed order.
+fn move_properties(rt: &mut Rt, items: Gc<List>, from: usize, to: usize, count: usize, backward: bool) -> PyResult<()> {
+    let mut copy = |offset| {
+        let value = indexed_item(rt, items, from + offset)?;
+        write_or_delete(rt, items, to + offset, value)
+    };
+    if backward {
+        for offset in (0..count).rev() {
+            copy(offset)?;
+        }
+    } else {
+        for offset in 0..count {
+            copy(offset)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_or_delete(rt: &mut Rt, items: Gc<List>, index: usize, value: Option<Value>) -> PyResult<()> {
+    match value {
+        Some(value) => set_index(rt, items, index, value),
+        None => list::delete_js_index(rt, items, index),
+    }
 }
 
 fn array_concat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let out = list::copy_range(rt, items, 0, list::len(items))?;
+    let out = copy_indexed_range(rt, items, 0, list::len(items))?;
     let target = Gc::<List>::exact(out).expect("fresh list");
     for &value in &args[1..] {
-        if Gc::<List>::downcast(value).is_some() {
-            list::extend(rt, target, value)?;
+        if let Some(source) = Gc::<List>::downcast(value) {
+            if list::has_holes(source) {
+                append_indexed_range(rt, target, source, 0, list::len(source))?;
+            } else {
+                list::extend(rt, target, value)?;
+            }
         } else {
             list::append(rt, target, value)?;
         }
@@ -257,12 +389,16 @@ fn array_concat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// `Array.prototype.join` as Rust text.
 pub fn join_text(rt: &mut Rt, items: Gc<List>, separator: &str) -> PyResult<String> {
+    join_range(rt, items, list::len(items), separator)
+}
+
+fn join_range(rt: &mut Rt, items: Gc<List>, len: usize, separator: &str) -> PyResult<String> {
     let mut out = String::new();
-    for index in 0..list::len(items) {
+    for index in 0..len {
         if index > 0 {
             out.push_str(separator);
         }
-        let value = item(items, index);
+        let value = get_item(rt, items, index)?;
         if !value.is_none() && !value.is_undefined() {
             out.push_str(&to_text(rt, value)?);
         }
@@ -270,13 +406,14 @@ pub fn join_text(rt: &mut Rt, items: Gc<List>, separator: &str) -> PyResult<Stri
     Ok(out)
 }
 
-fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
+    let len = list::len(items);
     let separator = match arg(args, 1) {
         v if v.is_undefined() => ",".to_owned(),
         v => to_text(rt, v)?,
     };
-    let text = join_text(rt, items, &separator)?;
+    let text = join_range(rt, items, len, &separator)?;
     new_str(rt, &text)
 }
 
@@ -286,14 +423,14 @@ fn array_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     new_str(rt, &text)
 }
 
-fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
     let len = list::len(items);
+    if len == 0 {
+        return Ok(int_value(-1));
+    }
     let from = relative(rt, arg(args, 2), len, 0)?;
-    let target = arg(args, 1);
-    Ok((from..list::len(items))
-        .find(|&i| js_strict_eq(item(items, i), target))
-        .map_or_else(|| int_value(-1), index_value))
+    index_of(rt, items, arg(args, 1), from..len)
 }
 
 fn array_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -302,25 +439,62 @@ fn array_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value>
     if len == 0 {
         return Ok(int_value(-1));
     }
-    let from = if args.len() > 2 { relative(rt, args[2], len, len - 1)?.min(len - 1) } else { len - 1 };
-    let target = arg(args, 1);
-    Ok((0..=from)
-        .rev()
-        .find(|&i| js_strict_eq(item(items, i), target))
-        .map_or_else(|| int_value(-1), index_value))
+    let from = if let Some(&value) = args.get(2) {
+        let n = to_integer(rt, value)?;
+        let n = if n < 0.0 { len as f64 + n } else { n };
+        if n < 0.0 {
+            return Ok(int_value(-1));
+        }
+        (n as usize).min(len - 1)
+    } else {
+        len - 1
+    };
+    index_of(rt, items, arg(args, 1), (0..=from).rev())
+}
+
+fn index_of(rt: &mut Rt, items: Gc<List>, target: Value, indices: impl Iterator<Item = usize>) -> PyResult<Value> {
+    for index in indices {
+        if indexed_item(rt, items, index)?.is_some_and(|value| js_strict_eq(value, target)) {
+            return Ok(index_value(index));
+        }
+    }
+    Ok(int_value(-1))
 }
 
 fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
     let len = list::len(items);
+    if len == 0 {
+        return Ok(Value::FALSE);
+    }
     let from = relative(rt, arg(args, 2), len, 0)?;
     let target = arg(args, 1);
-    Ok(Value::from_bool((from..list::len(items)).any(|i| same_value_zero(item(items, i), target))))
+    for index in from..len {
+        if same_value_zero(get_item(rt, items, index)?, target) {
+            return Ok(Value::TRUE);
+        }
+    }
+    Ok(Value::FALSE)
 }
 
 fn array_reverse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    list::reverse_range(rt, items, 0, list::len(items));
+    let len = list::len(items);
+    if list::has_holes(items) {
+        abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
+            for lo in 0..len / 2 {
+                let hi = len - 1 - lo;
+                let lower = indexed_item(rt, items, lo)?;
+                roots.set(0, lower.unwrap_or(Value::UNDEFINED));
+                let upper = indexed_item(rt, items, hi)?;
+                write_or_delete(rt, items, lo, upper)?;
+                write_or_delete(rt, items, hi, lower)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        list::reverse_range(rt, items, 0, len);
+    }
     Ok(args[0])
 }
 
@@ -333,9 +507,13 @@ fn sort_compare(rt: &mut Rt, comparator: Value, a: Value, ka: Value, b: Value, k
         _ => {}
     }
     if comparator.is_undefined() {
+        // Primitive keys can be cached. Object coercion is observable and occurs only
+        // when that comparison is made, in left-to-right order.
+        let ka = if ka.is_str() { ka } else { js_to_string(rt, ka)? };
+        let kb = if kb.is_str() { kb } else { js_to_string(rt, kb)? };
         return Ok(js_compare_lt(rt, kb, ka)? != Some(true));
     }
-    let result = call::call(rt, comparator, &[a, b], Value::NONE)?;
+    let result = call_this(rt, comparator, Value::UNDEFINED, &[a, b])?;
     let n = js_to_number(rt, result)?;
     Ok(n <= 0.0 || n.is_nan())
 }
@@ -346,14 +524,49 @@ fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if !comparator.is_undefined() {
         callable(rt, comparator)?;
     }
-    let values = snapshot(rt, items)?;
-    let len = tuple::len(values);
-    let keys_list = list::with_capacity(rt, len)?;
-    for index in 0..len {
-        let value = tuple::item(values, index);
-        let key = if comparator.is_undefined() && !value.is_undefined() { js_to_string(rt, value)? } else { value };
-        list::append(rt, keys_list, key)?;
-    }
+    let captured_len = list::len(items);
+    // Collect only present properties; holes sort after even present undefined values.
+    let values = if list::has_holes(items) {
+        let values = list::with_capacity(rt, captured_len)?;
+        abi::rooted(rt, 1, |rt, roots| -> PyResult<()> {
+            roots.set(0, values.value(rt));
+            for index in 0..captured_len {
+                if let Some(value) = indexed_item(rt, items, index)? {
+                    list::append(rt, values, value)?;
+                }
+            }
+            Ok(())
+        })?;
+        values
+    } else {
+        Gc::<List>::exact(list::copy_range(rt, items, 0, captured_len)?).expect("fresh list")
+    };
+    let len = list::len(values);
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, values.value(rt));
+        let keys = if comparator.is_undefined() && len > 1 {
+            let keys = list::with_capacity(rt, len)?;
+            roots.set(1, keys.value(rt));
+            for index in 0..len {
+                let value = item(values, index);
+                let key = if is_primitive(value) && !value.is_undefined() {
+                    js_to_string(rt, value)?
+                } else {
+                    value
+                };
+                list::append(rt, keys, key)?;
+            }
+            keys
+        } else {
+            values
+        };
+        sort_present(rt, items, comparator, values, keys, captured_len)
+    })?;
+    Ok(args[0])
+}
+
+fn sort_present(rt: &mut Rt, items: Gc<List>, comparator: Value, values: Gc<List>, keys: Gc<List>, captured_len: usize) -> PyResult<()> {
+    let len = list::len(values);
     // A stable bottom-up merge sort on indices: never panics on inconsistent comparators.
     let mut order: Vec<usize> = (0..len).collect();
     let mut scratch = vec![0; len];
@@ -369,10 +582,10 @@ fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 let keep_left = sort_compare(
                     rt,
                     comparator,
-                    tuple::item(values, x),
-                    item(keys_list, x),
-                    tuple::item(values, y),
-                    item(keys_list, y),
+                    item(values, x),
+                    item(keys, x),
+                    item(values, y),
+                    item(keys, y),
                 )?;
                 if keep_left {
                     scratch[k] = x;
@@ -391,141 +604,176 @@ fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         core::mem::swap(&mut order, &mut scratch);
         width *= 2;
     }
-    list::truncate(items, 0);
-    for index in order {
-        list::append(rt, items, tuple::item(values, index))?;
+    for (index, source) in order.into_iter().enumerate() {
+        set_index(rt, items, index, item(values, source))?;
     }
-    Ok(args[0])
+    for index in len..captured_len.min(list::len(items)) {
+        list::delete_js_index(rt, items, index)?;
+    }
+    Ok(())
 }
 
 fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let callback = callable(rt, arg(args, 1))?;
     let len = list::len(items);
+    let callback = callable(rt, arg(args, 1))?;
+    let this_arg = arg(args, 2);
     let out = list::with_capacity(rt, len)?;
-    for index in 0..len.min(list::len(items)) {
-        let value = visit(rt, callback, item(items, index), index, args[0])?;
-        list::append(rt, out, value)?;
-    }
-    Ok(out.value(rt))
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out.value(rt));
+        for index in 0..len {
+            if let Some(value) = indexed_item(rt, items, index)? {
+                let mapped = visit(rt, callback, this_arg, value, index, args[0])?;
+                set_index(rt, out, index, mapped)?;
+            }
+        }
+        resize_list(rt, out, len)?;
+        Ok(roots[0])
+    })
 }
 
 fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let callback = callable(rt, arg(args, 1))?;
-    let out = list::with_capacity(rt, 0)?;
     let len = list::len(items);
-    for index in 0..len {
-        if index >= list::len(items) {
-            break;
+    let callback = callable(rt, arg(args, 1))?;
+    let this_arg = arg(args, 2);
+    let out = list::with_capacity(rt, 0)?;
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(1, out.value(rt));
+        for index in 0..len {
+            if let Some(value) = indexed_item(rt, items, index)? {
+                // The callback can remove `value` from the input and trigger a GC.
+                roots.set(0, value);
+                if js_truthy(visit(rt, callback, this_arg, value, index, args[0])?) {
+                    list::append(rt, out, roots[0])?;
+                }
+            }
         }
-        let value = item(items, index);
-        if js_truthy(visit(rt, callback, value, index, args[0])?) {
-            list::append(rt, out, value)?;
-        }
-    }
-    Ok(out.value(rt))
+        Ok(out.value(rt))
+    })
 }
 
 /// `reduce`/`reduceRight` over `indices`.
-fn reduce_over(rt: &mut Rt, args: &[Value], items: Gc<List>, indices: &mut dyn Iterator<Item = usize>) -> PyResult<Value> {
+fn reduce_over(
+    rt: &mut Rt,
+    args: &[Value],
+    items: Gc<List>,
+    mut indices: impl Iterator<Item = usize>,
+) -> PyResult<Value> {
     let callback = callable(rt, arg(args, 1))?;
-    let mut acc = if args.len() > 2 {
+    let acc = if args.len() > 2 {
         args[2]
     } else {
-        match indices.next() {
-            Some(index) => item(items, index),
-            None => return Err(type_error(rt, "Reduce of empty array with no initial value")),
+        loop {
+            let index = indices
+                .next()
+                .ok_or_else(|| type_error(rt, "Reduce of empty array with no initial value"))?;
+            if let Some(value) = indexed_item(rt, items, index)? {
+                break value;
+            }
         }
     };
-    for index in indices {
-        if index >= list::len(items) {
-            continue;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, acc);
+        for index in indices {
+            if let Some(value) = indexed_item(rt, items, index)? {
+                let acc = call_this(rt, callback, Value::UNDEFINED, &[roots[0], value, index_value(index), args[0]])?;
+                roots.set(0, acc);
+            }
         }
-        acc = call::call(rt, callback, &[acc, item(items, index), index_value(index), args[0]], Value::NONE)?;
-    }
-    Ok(acc)
+        Ok(roots[0])
+    })
 }
 
 fn array_reduce(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    reduce_over(rt, args, items, &mut (0..list::len(items)))
+    reduce_over(rt, args, items, 0..list::len(items))
 }
 
 fn array_reduce_right(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    reduce_over(rt, args, items, &mut (0..list::len(items)).rev())
+    reduce_over(rt, args, items, (0..list::len(items)).rev())
 }
 
 fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let callback = callable(rt, arg(args, 1))?;
     let len = list::len(items);
+    let callback = callable(rt, arg(args, 1))?;
+    let this_arg = arg(args, 2);
     for index in 0..len {
-        if index >= list::len(items) {
-            break;
+        if let Some(value) = indexed_item(rt, items, index)? {
+            visit(rt, callback, this_arg, value, index, args[0])?;
         }
-        visit(rt, callback, item(items, index), index, args[0])?;
     }
     Ok(Value::UNDEFINED)
 }
 
 /// The first index (in `indices` order) whose element satisfies the callback.
-fn find_position(rt: &mut Rt, args: &[Value], reverse: bool) -> PyResult<Option<(usize, Value)>> {
+fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value]) -> PyResult<Option<(usize, Value)>> {
     let items = this_list(rt, args)?;
-    let callback = callable(rt, arg(args, 1))?;
     let len = list::len(items);
-    let indices: Box<dyn Iterator<Item = usize>> = if reverse { Box::new((0..len).rev()) } else { Box::new(0..len) };
-    for index in indices {
-        let value = item(items, index);
-        if js_truthy(visit(rt, callback, value, index, args[0])?) {
-            return Ok(Some((index, value)));
+    let callback = callable(rt, arg(args, 1))?;
+    let this_arg = arg(args, 2);
+    abi::rooted(rt, 1, |rt, roots| {
+        for offset in 0..len {
+            let index = if REVERSE { len - 1 - offset } else { offset };
+            // Unlike some/every, find-style methods visit absent indices.
+            let value = indexed_item(rt, items, index)?.unwrap_or(Value::UNDEFINED);
+            roots.set(0, value);
+            if js_truthy(visit(rt, callback, this_arg, value, index, args[0])?) {
+                return Ok(Some((index, roots[0])));
+            }
         }
-    }
-    Ok(None)
+        Ok(None)
+    })
 }
 
 fn array_find(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position(rt, args, false)?.map_or(Value::UNDEFINED, |(_, v)| v))
+    Ok(find_position::<false>(rt, args)?.map_or(Value::UNDEFINED, |(_, v)| v))
 }
 
 fn array_find_index(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position(rt, args, false)?.map_or_else(|| int_value(-1), |(i, _)| index_value(i)))
+    Ok(find_position::<false>(rt, args)?.map_or_else(|| int_value(-1), |(i, _)| index_value(i)))
 }
 
 fn array_find_last(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position(rt, args, true)?.map_or(Value::UNDEFINED, |(_, v)| v))
+    Ok(find_position::<true>(rt, args)?.map_or(Value::UNDEFINED, |(_, v)| v))
 }
 
 fn array_find_last_index(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(find_position(rt, args, true)?.map_or_else(|| int_value(-1), |(i, _)| index_value(i)))
+    Ok(find_position::<true>(rt, args)?.map_or_else(|| int_value(-1), |(i, _)| index_value(i)))
 }
 
 fn array_some(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(find_position(rt, args, false)?.is_some()))
+    array_test::<true>(rt, args)
 }
 
 fn array_every(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    array_test::<false>(rt, args)
+}
+
+/// Finds a present index whose predicate has the requested truth value.
+fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let callback = callable(rt, arg(args, 1))?;
     let len = list::len(items);
+    let callback = callable(rt, arg(args, 1))?;
+    let this_arg = arg(args, 2);
     for index in 0..len {
-        if index >= list::len(items) {
-            break;
-        }
-        if !js_truthy(visit(rt, callback, item(items, index), index, args[0])?) {
-            return Ok(Value::FALSE);
+        if let Some(value) = indexed_item(rt, items, index)?
+            && js_truthy(visit(rt, callback, this_arg, value, index, args[0])?) == MATCH
+        {
+            return Ok(Value::from_bool(MATCH));
         }
     }
-    Ok(Value::TRUE)
+    Ok(Value::from_bool(!MATCH))
 }
 
 /// Appends the items of `source` to `out`, flattening nested lists `depth` levels deep.
-fn flatten_into(rt: &mut Rt, out: Gc<List>, source: Gc<List>, depth: f64) -> PyResult<()> {
-    for index in 0..list::len(source) {
-        let value = item(source, index);
+fn flatten_into(rt: &mut Rt, out: Gc<List>, source: Gc<List>, len: usize, depth: f64) -> PyResult<()> {
+    for index in 0..len {
+        let Some(value) = indexed_item(rt, source, index)? else { continue };
         match Gc::<List>::downcast(value) {
-            Some(inner) if depth >= 1.0 => flatten_into(rt, out, inner, depth - 1.0)?,
+            Some(inner) if depth >= 1.0 => flatten_into(rt, out, inner, list::len(inner), depth - 1.0)?,
             _ => list::append(rt, out, value)?,
         }
     }
@@ -534,18 +782,33 @@ fn flatten_into(rt: &mut Rt, out: Gc<List>, source: Gc<List>, depth: f64) -> PyR
 
 fn array_flat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
+    let len = list::len(items);
     let depth = if arg(args, 1).is_undefined() { 1.0 } else { to_integer(rt, args[1])? };
     let out = list::with_capacity(rt, 0)?;
-    flatten_into(rt, out, items, depth)?;
+    flatten_into(rt, out, items, len, depth)?;
     Ok(out.value(rt))
 }
 
-fn array_flat_map(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let mapped = array_map(rt, this, args)?;
-    let mapped = Gc::<List>::exact(mapped).expect("map returns a list");
+fn array_flat_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let items = this_list(rt, args)?;
+    let len = list::len(items);
+    let callback = callable(rt, arg(args, 1))?;
+    let this_arg = arg(args, 2);
     let out = list::with_capacity(rt, 0)?;
-    flatten_into(rt, out, mapped, 1.0)?;
-    Ok(out.value(rt))
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out.value(rt));
+        for index in 0..len {
+            if let Some(value) = indexed_item(rt, items, index)? {
+                let mapped = visit(rt, callback, this_arg, value, index, args[0])?;
+                if let Some(inner) = Gc::<List>::downcast(mapped) {
+                    flatten_into(rt, out, inner, list::len(inner), 0.0)?;
+                } else {
+                    list::append(rt, out, mapped)?;
+                }
+            }
+        }
+        Ok(roots[0])
+    })
 }
 
 fn array_fill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -554,50 +817,92 @@ fn array_fill(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let start = relative(rt, arg(args, 2), len, 0)?;
     let end = relative(rt, arg(args, 3), len, len)?;
     for index in start..end {
-        list::setitem(rt, items, index_value(index), arg(args, 1))?;
+        set_index(rt, items, index, arg(args, 1))?;
     }
     Ok(args[0])
 }
 
 fn array_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
+    let len = list::len(items) as f64;
     let n = to_integer(rt, arg(args, 1))?;
-    let at = if n < 0.0 { list::len(items) as f64 + n } else { n };
-    let index = at as usize;
-    Ok(if at < 0.0 { Value::UNDEFINED } else { item(items, index) })
+    let at = if n < 0.0 { len + n } else { n };
+    if at < 0.0 || at >= len {
+        return Ok(Value::UNDEFINED);
+    }
+    get_item(rt, items, at as usize)
+}
+
+static ARRAY_ITER_TYPE: TypeKey = TypeKey::new("JsArrayIterator");
+static ARRAY_ITER_METHODS: &[MethodDef] = &[MethodDef::method("next", NativeFn::JsNoArgs(array_next_object))];
+const ITER_SOURCE: u32 = 0;
+const ITER_INDEX: u32 = 1;
+const ITER_KIND: u32 = 2;
+
+#[repr(i64)]
+enum ArrayIteration { Key, Value, Entry }
+
+fn array_iterator(rt: &mut Rt, items: Gc<List>, kind: ArrayIteration) -> PyResult<Value> {
+    let ty = registered(rt, &ARRAY_ITER_TYPE)?;
+    let iter = instance::new(rt, ty)?;
+    instance::set_field(rt, iter, ITER_SOURCE, items.value(rt));
+    instance::set_field(rt, iter, ITER_INDEX, int_value(0));
+    instance::set_field(rt, iter, ITER_KIND, int_value(kind as i64));
+    Ok(iter)
+}
+
+pub(super) fn is_array_iterator(rt: &Rt, value: Value) -> bool {
+    value.is_obj() && type_rt(rt, &ARRAY_ITER_TYPE) == Some(rt.type_of(value))
+}
+
+pub(super) fn array_value_iterator(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
+    array_iterator(rt, items, ArrayIteration::Value)
+}
+
+fn array_iter_next(rt: &mut Rt, iter: Value) -> PyResult<Option<Value>> {
+    let Some(items) = Gc::<List>::downcast(instance::field(rt, iter, ITER_SOURCE)) else { return Ok(None) };
+    let index = instance::field(rt, iter, ITER_INDEX).as_int() as usize;
+    if index >= list::len(items) {
+        instance::set_field(rt, iter, ITER_SOURCE, Value::NONE);
+        return Ok(None);
+    }
+    instance::set_field(rt, iter, ITER_INDEX, index_value(index + 1));
+    let kind = instance::field(rt, iter, ITER_KIND).as_int();
+    if kind == ArrayIteration::Key as i64 {
+        return Ok(Some(index_value(index)));
+    }
+    let value = get_item(rt, items, index)?;
+    if kind == ArrayIteration::Entry as i64 {
+        return list::from_slice(rt, &[index_value(index), value]).map(Some);
+    }
+    Ok(Some(value))
+}
+
+fn array_next_object(rt: &mut Rt, iter: Value) -> PyResult<Value> {
+    let value = array_iter_next(rt, iter)?;
+    iter_result(rt, value.unwrap_or(Value::UNDEFINED), value.is_none())
 }
 
 fn array_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let out = list::with_capacity(rt, list::len(items))?;
-    for index in 0..list::len(items) {
-        list::append(rt, out, index_value(index))?;
-    }
-    list::iter(rt, out)
+    array_iterator(rt, items, ArrayIteration::Key)
 }
 
 fn array_values(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let copy = list::copy_range(rt, items, 0, list::len(items))?;
-    let copy = Gc::<List>::exact(copy).expect("fresh list");
-    list::iter(rt, copy)
+    array_value_iterator(rt, items)
 }
 
 fn array_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_list(rt, args)?;
-    let out = list::with_capacity(rt, list::len(items))?;
-    for index in 0..list::len(items) {
-        let pair = list::from_slice(rt, &[index_value(index), item(items, index)])?;
-        list::append(rt, out, pair)?;
-    }
-    list::iter(rt, out)
+    array_iterator(rt, items, ArrayIteration::Entry)
 }
 
 // ---------------------------------------------------------------------------------------
 // String.prototype (UTF-16 code units throughout).
 // ---------------------------------------------------------------------------------------
 
-static STRING_METHODS: &[MethodDef] = &[
+pub(super) static STRING_METHODS: &[MethodDef] = &[
     method("charAt", string_char_at),
     method("charCodeAt", string_char_code_at),
     method("codePointAt", string_code_point_at),
@@ -680,40 +985,31 @@ fn string_char_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     from_utf16(rt, slice)
 }
 
-fn string_char_code_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
+pub(super) fn string_char_code_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
     let at = to_integer(rt, arg(args, 1))?;
-    let index = at as usize;
-    Ok(if at >= 0.0 && index < units.len() {
-        int_value(i64::from(units[index]))
-    } else {
-        Value::from_f64(f64::NAN)
-    })
+    let unit = (at >= 0.0).then(|| string::utf16_unit_at(text, at as usize)).flatten();
+    Ok(unit.map_or_else(|| Value::from_f64(f64::NAN), |unit| int_value(i64::from(unit))))
 }
 
-fn string_code_point_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
+pub(super) fn string_code_point_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
     let at = to_integer(rt, arg(args, 1))?;
-    if at < 0.0 {
-        return Ok(Value::UNDEFINED);
-    }
-    let at = at as usize;
-    let Some(&high) = units.get(at) else { return Ok(Value::UNDEFINED) };
-    if (0xD800..0xDC00).contains(&high)
-        && let Some(&low) = units.get(at + 1)
-        && (0xDC00..0xE000).contains(&low)
-    {
-        let cp = 0x1_0000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-        return Ok(int_value(i64::from(cp)));
-    }
-    Ok(int_value(i64::from(high)))
+    let point = (at >= 0.0).then(|| string::utf16_code_point_at(text, at as usize)).flatten();
+    Ok(point.map_or(Value::UNDEFINED, |point| int_value(i64::from(point))))
 }
 
-fn string_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
+pub(super) fn string_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
+    if let Some(units) = string::narrow_units(&text) {
+        let start = relative(rt, arg(args, 1), units.len(), 0)?;
+        let end = relative(rt, arg(args, 2), units.len(), units.len())?;
+        return string::from_latin1(rt, &units[start..end.max(start)]);
+    }
+    let units = utf16_units(text);
     let start = relative(rt, arg(args, 1), units.len(), 0)?;
     let end = relative(rt, arg(args, 2), units.len(), units.len())?;
-    from_utf16(rt, units.get(start..end.max(start)).unwrap_or(&[]))
+    from_utf16(rt, &units[start..end.max(start)])
 }
 
 fn string_substring(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -730,11 +1026,21 @@ fn string_substr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     from_utf16(rt, &units[start..start + count])
 }
 
-fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let units = this_units(rt, args)?;
-    let needle = units_of(rt, arg(args, 1))?;
-    let from = clamped(rt, arg(args, 2), units.len(), 0)?;
-    Ok(find_units(&units, &needle, from).map_or_else(|| int_value(-1), index_value))
+pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = this_str(rt, args)?;
+    let needle = js_to_string(rt, arg(args, 1))?;
+    let needle = Gc::<Str>::exact(needle).expect("ToString returns a string");
+    let found = if string::unit_width(text) == 1 {
+        // Latin-1 contains no surrogates, so a wider needle cannot match.
+        let from = clamped(rt, arg(args, 2), string::len(text), 0)?;
+        string::find_str_from(text, needle, from)
+    } else {
+        let units = utf16_units(text);
+        let needle = utf16_units(needle);
+        let from = clamped(rt, arg(args, 2), units.len(), 0)?;
+        find_units(&units, &needle, from)
+    };
+    Ok(found.map_or_else(|| int_value(-1), index_value))
 }
 
 fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1033,10 +1339,10 @@ fn string_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // Object.prototype.
 // ---------------------------------------------------------------------------------------
 
-static OBJECT_METHODS: &[MethodDef] = &[
+pub(super) static OBJECT_METHODS: &[MethodDef] = &[
     method("hasOwnProperty", object_has_own_property),
     method("isPrototypeOf", object_is_prototype_of),
-    method("propertyIsEnumerable", object_has_own_property),
+    method("propertyIsEnumerable", object_property_is_enumerable),
     method("toString", object_to_string),
     method("toLocaleString", object_to_string),
     method("valueOf", object_value_of),
@@ -1044,16 +1350,41 @@ static OBJECT_METHODS: &[MethodDef] = &[
 
 /// Whether `obj` has the own property `key`.
 pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
+    if let Some(has) = super::typed_array::has_property(rt, obj, key, true)? {
+        return Ok(has);
+    }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         let text = js_to_string(rt, key)?;
         return Ok(dict::lookup(rt, storage, text)?.is_some());
     }
     if let Some(items) = Gc::<List>::downcast(obj) {
-        return Ok(super::ops_helpers::array_index(rt, key)?.is_some_and(|i| i < list::len(items)));
+        return has_array_own(rt, items, key, true);
     }
     let keys = super::own_keys(rt, obj)?;
     let text = js_to_string(rt, key)?;
     Ok((0..list::len(keys)).any(|i| js_strict_eq(item(keys, i), text)))
+}
+
+fn has_array_own(rt: &mut Rt, items: Gc<List>, key: Value, include_length: bool) -> PyResult<bool> {
+    if let Some(index) = super::ops_helpers::canonical_index(key) {
+        return Ok(list::has_own_index(items, index));
+    }
+    if super::control::is_iterator_key(rt, key) {
+        return Ok(false);
+    }
+    let key = js_to_string(rt, key)?;
+    Ok(super::ops_helpers::canonical_index(key).is_some_and(|index| list::has_own_index(items, index))
+        || (include_length && Gc::<Str>::exact(key).is_some_and(|k| super::str_is(k, "length"))))
+}
+
+fn object_property_is_enumerable(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let key = arg(args, 1);
+    let present = if let Some(items) = Gc::<List>::downcast(args[0]) {
+        has_array_own(rt, items, key, false)?
+    } else {
+        has_own(rt, args[0], key)?
+    };
+    Ok(Value::from_bool(present))
 }
 
 fn object_has_own_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1176,7 +1507,7 @@ fn exponential_text(x: f64, places: Option<usize>) -> String {
 fn number_to_exponential(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = this_number(rt, args)?;
     if !x.is_finite() {
-        return new_str(rt, &number_to_text(x));
+        return decimal_number_string(rt, x);
     }
     let places = if arg(args, 1).is_undefined() { None } else { Some(digits(rt, args[1], 0.0, "toExponential()")?) };
     new_str(rt, &exponential_text(x, places))
@@ -1185,7 +1516,7 @@ fn number_to_exponential(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 fn number_to_precision(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = this_number(rt, args)?;
     if arg(args, 1).is_undefined() || !x.is_finite() {
-        return new_str(rt, &number_to_text(x));
+        return decimal_number_string(rt, x);
     }
     let precision = digits(rt, args[1], 1.0, "toPrecision()")?;
     if x == 0.0 {
@@ -1250,6 +1581,9 @@ fn number_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if radix == 10 {
         return js_to_string(rt, args[0]);
     }
+    if !x.is_finite() || x == 0.0 {
+        return decimal_number_string(rt, x);
+    }
     new_str(rt, &radix_text(x, radix))
 }
 
@@ -1293,7 +1627,7 @@ fn argument_tuple(rt: &mut Rt, list_value: Value) -> PyResult<Gc<Tuple>> {
         return Ok(Gc::<Tuple>::downcast(empty).expect("fresh tuple"));
     }
     if let Some(items) = Gc::<List>::downcast(list_value) {
-        return snapshot(rt, items);
+        return list_snapshot(rt, items);
     }
     if let Some(items) = Gc::<Tuple>::downcast(list_value) {
         return Ok(items);
@@ -1403,9 +1737,4 @@ fn generator_throw(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         crate::generator::Sent::Yielded(v) => iter_result(rt, v, false),
         crate::generator::Sent::Returned(v) => iter_result(rt, v, true),
     }
-}
-
-/// A tuple snapshot of a list's items (for `JSON` and regex replacers).
-pub fn list_snapshot(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<Tuple>> {
-    snapshot(rt, items)
 }

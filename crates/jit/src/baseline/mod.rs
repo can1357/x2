@@ -6,6 +6,10 @@
 //! the interpreter at any instruction boundary with a jump. Each instruction is an inline
 //! template or a *generic step*, a call of the interpreter's one-instruction entry
 //! (`vm::jit_api::x2_jit_step`) followed by a check that control fell through.
+//! JS arithmetic and branches use boxed-value guards before native integer or floating-point
+//! instructions. Shape-sensitive property templates share the interpreter's live cache checks;
+//! a miss runs the original opcode with no store or coercion already performed. Literal allocation
+//! consumes a no-GC grant if available and otherwise publishes the original frame before allocating.
 //!
 //! **Records.** A compiled code object has a [`Record`] (start, execution copy, a dense map from
 //! instruction words to code offsets) whose address its K block holds at `kbase[-9]`
@@ -40,6 +44,7 @@ use crate::mcode::McodeArea;
 
 #[cfg(target_arch = "aarch64")]
 mod arm64;
+mod js;
 mod plan;
 #[cfg(target_arch = "aarch64")]
 use arm64 as isa;

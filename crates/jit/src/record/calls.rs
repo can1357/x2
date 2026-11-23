@@ -43,6 +43,8 @@ use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
+mod js_leaf;
+
 /// A whitelisted builtin.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Leaf {
@@ -178,6 +180,23 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         return other_call(rec, insn, callee);
     }
+    if insn.c != 0 && rec.code().has_flags(CodeFlags::JS) {
+        let rt = runtime(rec);
+        // SAFETY: this is the active recording's live runtime.
+        let (new, result) = unsafe {
+            let vm = vm::VmThread::from_rt_ref(rt);
+            (
+                vm.intrinsic(compiler::Intrinsic::JsNew),
+                vm.intrinsic(compiler::Intrinsic::JsConstructorResult),
+            )
+        };
+        if callee == new && js_new(rec, insn, callee_slot, callee)? {
+            return Ok(());
+        }
+        if callee == result && (1..=3).contains(&insn.c) {
+            return constructor_result(rec, insn, callee_slot, callee);
+        }
+    }
     if let Some((class, init)) = class_plan(rec, insn, callee) {
         return class_call(rec, insn, callee_slot, class, init);
     }
@@ -269,6 +288,15 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let window = insn.b + usize::from(no_self);
         let given = insn.c + usize::from(!no_self);
         return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
+    }
+    if js_leaf::record(
+        rec,
+        insn,
+        callee_slot,
+        callee,
+        insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c,
+    )? {
+        return Ok(());
     }
     if receiver.is_no_self() {
         let first = insn.b + 1;
@@ -533,7 +561,8 @@ fn native_method(
     if insn.c == 0
         && rec.ty(receiver) == IrType::LIST
         && descr::native_def(callee).is_some_and(|def| def.name == "pop")
-        && Gc::<list::List>::exact(observed).is_some_and(|list| list::len(list) != 0)
+        && Gc::<list::List>::exact(observed)
+            .is_some_and(|list| list::len(list) != 0 && !list::has_holes(list))
     {
         let value = access::pop_last(rec, receiver)?;
         rec.set(insn.a, value);
@@ -1540,6 +1569,126 @@ fn bound_call(
     rec.push_frame(callee, first, arity)
 }
 
+/// Inlines the constructor continuation used by the interpreter for `new` on an exact JS
+/// class/function. A function's receiver uses its *current* prototype; the helper declines
+/// before any observable effect when that lookup no longer fits.
+fn js_new(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    intrinsic: Value,
+) -> RecResult<bool> {
+    use vm::js_runtime::{self, JsNewPlan};
+    let ctor = rec.value(insn.b);
+    let rt = runtime(rec);
+    let Some((plan, arity)) = js_runtime::js_new_plan(rt, ctor) else {
+        return Ok(false);
+    };
+    if matches!(plan, JsNewPlan::Function(_))
+        && js_runtime::js_new_function_proto(rt, ctor).is_none()
+    {
+        return Ok(false);
+    }
+    let (function, takes_receiver) = plan.body();
+    let version = function.version();
+    let function = function.value(rt);
+    let intrinsic_ref = value_ref(rec, callee_slot)?;
+    guard_identity(rec, intrinsic_ref, intrinsic)?;
+    let ctor_ref = value_ref(rec, insn.b)?;
+    guard_identity(rec, ctor_ref, ctor)?;
+    let function_ref = rec.kobj(function)?;
+    crate::deps::guard_version(rec, function, function_ref, Field::FuncVersion, version, version)?;
+    let bind = usize::from(takes_receiver);
+    let copy = (insn.c - 1).min(arity - bind);
+    let args = window_refs(rec, insn.b + 1..insn.b + 1 + copy)?;
+    let receiver = match plan {
+        JsNewPlan::Class(class, _) => {
+            let class_ref = rec.kobj(ctor)?;
+            let version = class.version.get();
+            crate::deps::guard_version(rec, ctor, class_ref, Field::TypeVersion, version, version)?;
+            let metatype = class.ty();
+            let version = metatype.version.get();
+            let meta = metatype.value(runtime(rec));
+            guard_type_is(rec, class_ref, metatype)?;
+            let meta_ref = rec.kobj(meta)?;
+            crate::deps::guard_version(rec, meta, meta_ref, Field::TypeVersion, version, version)?;
+            allocate_class_instance(rec, class, class_ref)?
+        }
+        JsNewPlan::Function(_) => {
+            let ctor_ref = rec.boxed(ctor_ref)?;
+            let receiver = helpers::call(rec, helpers::constructors::JS_NEW_RECEIVER, &[ctor_ref])?;
+            let missing = kval(rec, Value::MISSING)?;
+            rec.guard(IrOp::NE, receiver, missing)?;
+            receiver
+        }
+    };
+    let window = insn.b + 2;
+    if takes_receiver {
+        rec.set(window, receiver);
+    }
+    for (index, arg) in args.into_iter().enumerate() {
+        rec.set(window + bind + index, arg);
+    }
+    let undefined = kval(rec, Value::UNDEFINED)?;
+    for index in bind + copy..arity {
+        rec.set(window + index, undefined);
+    }
+    rec.push_js_new_frame(function, function_ref, window, arity, receiver)?;
+    Ok(true)
+}
+
+/// Compiler intrinsic for the object result of a base constructor or `super()`; the unary
+/// form guards the explicit return of a derived constructor, before the generic JS error.
+fn constructor_result(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+) -> RecResult<()> {
+    let callee_ref = value_ref(rec, callee_slot)?;
+    guard_identity(rec, callee_ref, callee)?;
+    let result = if insn.c >= 2 {
+        if insn.c == 3 {
+            if rec.value(insn.b + 2) != Value::FALSE {
+                return Err(Abort("super already called"));
+            }
+            let called = value_ref(rec, insn.b + 2)?;
+            let called = rec.boxed(called)?;
+            let false_value = kval(rec, Value::FALSE)?;
+            rec.guard(IrOp::EQ, called, false_value)?;
+        }
+        let receiver = value_ref(rec, insn.b)?;
+        let result = value_ref(rec, insn.b + 1)?;
+        js_new_result(rec, receiver, result)?
+    } else {
+        let missing = kval(rec, Value::MISSING)?;
+        let result = value_ref(rec, insn.b)?;
+        let selected = js_new_result(rec, missing, result)?;
+        let selected = rec.boxed(selected)?;
+        rec.guard(IrOp::NE, selected, missing)?;
+        result
+    };
+    rec.set(insn.a, result);
+    Ok(())
+}
+
+/// Chooses the constructor result from the proven IR kind or from the live boxed value.
+pub(super) fn js_new_result(rec: &mut Recorder, receiver: IrRef, result: IrRef) -> RecResult<IrRef> {
+    let ty = rec.ir().ty(result).base();
+    if ty == IrType::VAL {
+        if let Some(bits) = rec.ir().const_bits(result) {
+            let object = vm::js_runtime::js_new_result(Value::NONE, Value::from_bits(bits));
+            return Ok(if object.is_none() { receiver } else { result });
+        }
+        let receiver = rec.boxed(receiver)?;
+        return helpers::call(rec, helpers::constructors::JS_NEW_RESULT, &[receiver, result]);
+    }
+    if ty.is_heap() && ty != IrType::STR && ty != IrType::BIGINT {
+        return Ok(result);
+    }
+    Ok(receiver)
+}
+
 /// The class and its `__init__` when `CALL A, B, C` of the class `callee` is the
 /// interpreter's Python-`__init__` class plan: the call site's plan (its cached class is the
 /// callee, its class version the class's, its `init` an exact non-resumable Python function
@@ -1613,6 +1762,20 @@ fn class_call(
     let window = insn.b + 2;
     // Every guard before the allocation (the defaults' version guard included).
     bind_defaults(rec, init, window, given, fill)?;
+    let instance = allocate_class_instance(rec, class, class_ref)?;
+    rec.set(window, instance);
+    for (index, arg) in args.into_iter().enumerate() {
+        rec.set(window + 1 + index, arg);
+    }
+    rec.push_init_frame(init, window, arity, instance)
+}
+
+/// The initialized header of a fresh ordinary instance, exposed to inline member stores.
+fn allocate_class_instance(
+    rec: &mut Recorder,
+    class: Gc<Type>,
+    class_ref: IrRef,
+) -> RecResult<IrRef> {
     let instance = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
     if class.has_flags(TypeFlags::HAS_FINALIZER) {
         rec.emit(IrOp::USE, IrType::NIL, instance.0, 0)?;
@@ -1622,11 +1785,7 @@ fn class_call(
     let aux = access::k32(rec, objects::instance::fresh_aux(class, 0))?;
     let aux_field = rec.emit(IrOp::FREF, IrType::PTR, instance.0, Field::HdrAux as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
-    rec.set(window, instance);
-    for (index, arg) in args.into_iter().enumerate() {
-        rec.set(window + 1 + index, arg);
-    }
-    rec.push_init_frame(init, window, arity, instance)
+    Ok(instance)
 }
 
 /// Whether `callee(receiver, ...)` is `dict.get` on an exact dict.
@@ -2087,6 +2246,10 @@ fn call_leaf(
     callee_slot: usize,
     args: Range<usize>,
 ) -> RecResult<()> {
+    let callee = rec.value(callee_slot);
+    if insn.op == Op::CALL && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
+        return Ok(());
+    }
     let rt = runtime(rec);
     let values: [Value; 3] = core::array::from_fn(|index| {
         args.clone()

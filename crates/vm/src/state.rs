@@ -391,7 +391,7 @@ pub type TeardownHook = fn(&mut VmThread);
 pub type ThreadExitHook = fn(&mut VmThread);
 
 /// Number of compiler intrinsics ([`compiler::Intrinsic`]).
-const INTRINSICS: usize = 17;
+const INTRINSICS: usize = compiler::cache::INTRINSICS.len();
 
 /// How many polls in a row a forced GIL switch waits for a recording to end before the
 /// release aborts it (docs/design/threads.md §7.3): a loop recording ends within an iteration,
@@ -1720,13 +1720,13 @@ impl VmThread {
     /// installed.
     #[inline]
     pub const fn intrinsic(&self, intrinsic: Intrinsic) -> Value {
-        self.shared.get().intrinsics[intrinsic_index(intrinsic)]
+        self.shared.get().intrinsics[intrinsic as usize]
     }
 
     /// Installs the object for an intrinsic (the builtins crate does, for all but
     /// `StopAsyncIteration`, before any code is loaded).
     pub const fn set_intrinsic(&mut self, intrinsic: Intrinsic, value: Value) {
-        self.shared.get_mut().intrinsics[intrinsic_index(intrinsic)] = value;
+        self.shared.get_mut().intrinsics[intrinsic as usize] = value;
     }
 
     /// The object `LOAD_COMMON_CONST` loads for `id`; `UNBOUND` until installed.
@@ -2737,29 +2737,6 @@ struct ExitOrder {
     roots: Vec<NonNull<GcHeader>>,
     /// Objects the walk from `roots` does not enter.
     fence: Vec<NonNull<GcHeader>>,
-}
-
-/// Position of an intrinsic in [`VmThread`]'s table.
-const fn intrinsic_index(intrinsic: Intrinsic) -> usize {
-    match intrinsic {
-        Intrinsic::StopAsyncIteration => 0,
-        Intrinsic::PrintExpr => 1,
-        Intrinsic::TypeVar => 2,
-        Intrinsic::TypeVarWithBound => 3,
-        Intrinsic::TypeVarWithConstraints => 4,
-        Intrinsic::ParamSpec => 5,
-        Intrinsic::TypeVarTuple => 6,
-        Intrinsic::SetTypeParamDefault => 7,
-        Intrinsic::SubscriptGeneric => 8,
-        Intrinsic::TypeAlias => 9,
-        Intrinsic::JsNew => 10,
-        Intrinsic::JsDeleteProp => 11,
-        Intrinsic::JsEnumKeys => 12,
-        Intrinsic::JsThrowWrap => 13,
-        Intrinsic::JsUnwrapExc => 14,
-        Intrinsic::JsObjectRest => 15,
-        Intrinsic::JsImport => 16,
-    }
 }
 
 /// The class name of the pending exception, for start-up errors.

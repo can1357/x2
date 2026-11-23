@@ -254,5 +254,6 @@ define_names! {
         ModuleCode = "<module>",
         Buffer = "__buffer__",
         ReleaseBuffer = "__release_buffer__",
+        Prototype = "prototype",
     }
 }

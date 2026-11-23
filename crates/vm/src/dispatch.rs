@@ -139,6 +139,7 @@ const GENERIC_FIRST: [bool; 256] = {
         Op::LOAD_ATTR,
         Op::STORE_ATTR,
         Op::LOAD_METHOD,
+        Op::JS_SET_PROP,
         Op::LOAD_SUPER_ATTR,
         Op::LOAD_SUPER_METHOD,
         // Native getters and native iterators' `__next__`.
@@ -149,7 +150,6 @@ const GENERIC_FIRST: [bool; 256] = {
         Op::BUILD_TUPLE,
         Op::BUILD_SET,
         Op::BUILD_DICT,
-        Op::JS_BUILD_OBJECT,
         Op::BUILD_SLICE,
         Op::MAKE_FUNCTION,
         Op::GET_ITER,

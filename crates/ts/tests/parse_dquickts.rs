@@ -83,6 +83,38 @@ fn first_init(body: &[Stmt], index: usize) -> &Expr {
 // ── smoke tests ──────────────────────────────────────────────────────────────────
 
 #[test]
+fn constant_branch_and_binary_forms_use_wide_k_and_no_staging_moves() {
+    use std::fmt::Write as _;
+
+    let mut source = "function f(obj: any, value: any, sink: any) {\n".to_owned();
+    for i in 0..260 {
+        writeln!(source, "sink('seed{i}');").unwrap();
+    }
+    source.push_str(
+        "obj.value = value;\nobj.tick();\n\
+         if (3 < value) return 'prefix' + value;\n\
+         if (value < 9) return value - 2;\n\
+         return 20 - value;\n}",
+    );
+    let unit = compile_verified("const_forms.ts", &source);
+    let cached = compiler::cache::decode(&compiler::cache::encode(&unit)).unwrap();
+    let dump = compiler::disassemble(&cached);
+    let lines: Vec<_> = dump.lines().collect();
+    for form in ["JS_BR_CMP_K", "JS_BINOP_KV", "JS_BINOP_K "] {
+        assert!(
+            lines.iter().any(|line| line.contains(form) && line.contains("[wide]")),
+            "{form} isn't wide in {dump}",
+        );
+    }
+    assert!(lines.iter().any(|line| line.contains("JS_SET_PROP r1, r0, @value")));
+    assert!(lines.iter().any(|line| line.contains("JS_LOAD_METHOD") && line.contains(", r0, @tick")));
+    assert!(
+        lines.iter().filter(|line| line.contains("JS_BR_CMP_K")).any(|line| line.contains("|KLeft")),
+        "{dump}",
+    );
+}
+
+#[test]
 fn type_level_constructs_are_erased() {
     let source = r#"
         interface Shape<T = number> {
@@ -479,6 +511,28 @@ fn regex_literals_versus_division() {
         first_init(&program.body, 2),
         Expr::Binary { op: BinaryOp::Div, .. }
     ));
+}
+
+#[test]
+fn initialized_private_primitive_reads_avoid_module_cells_and_globals() {
+    let unit = compile_verified(
+        "consts.ts",
+        r#"
+let caught = false;
+try { tooLate(); } catch { caught = true; }
+const delayed = 17;
+function tooLate() { return delayed; }
+const ready = 19;
+export const afterInit = (n: number) => n + ready;
+export const early = tooLate;
+"#,
+    );
+    let all = units(&unit);
+    let after = all.iter().find(|code| &*code.name == "afterInit").unwrap();
+    let early = all.iter().find(|code| &*code.name == "tooLate").unwrap();
+    assert!(after.cells.is_empty());
+    assert!(after.consts.contains(&compiler::Constant::Int(compiler::Int::Small(19))));
+    assert!(early.cells.iter().any(|cell| early.name(cell.name) == "delayed"));
 }
 
 #[test]

@@ -163,6 +163,23 @@ pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
     allocate_wide(rt, ty, value)
 }
 
+/// Steps an exact heap integer by one, keeping the result heap-boxed even if it now fits
+/// an immediate. JavaScript updates distinguish this representation from Number.
+pub fn step_heap_int(rt: &mut Rt, value: Value, increment: bool) -> PyResult<Value> {
+    let step = if increment { 1 } else { -1 };
+    let ty = rt.ty(BuiltinType::Int);
+    if let Some(result) = small(value).and_then(|value| value.checked_add(i128::from(step))) {
+        return allocate_inline(rt, ty, result);
+    }
+    let mut result = to_big(value);
+    result += step;
+    if let Ok(small) = i128::try_from(&result) {
+        allocate_inline(rt, ty, small)
+    } else {
+        allocate_wide(rt, ty, result)
+    }
+}
+
 /// A `ty` instance holding `value` inline: one heap allocation, nothing outside the heap.
 #[inline]
 fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {

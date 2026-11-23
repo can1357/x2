@@ -758,6 +758,56 @@ fn starred_unpacking_stages_outputs_and_owns_a_fresh_middle_list() {
 }
 
 #[test]
+fn js_literals_use_the_active_window_and_publish_the_allocating_instruction_on_miss() {
+    // Both destinations overlap their input. The first object is still a live operand
+    // when the second allocation takes a GC step, and both use the same size-class grant.
+    let mut unit = support::function_unit(
+        "nested",
+        &["x", "y"],
+        vec![
+            Ins::ad(Op::ENTER, 0, 0),
+            Ins::abc(Op::JS_BUILD_OBJECT, 0, 0, 2),
+            Ins::x(0),
+            Ins::abc(Op::JS_BUILD_OBJECT, 1, 0, 2),
+            Ins::x(0),
+            Ins::ad(Op::RETURN, 1, 0),
+        ],
+    );
+    unit.consts.push(Constant::JsShape(Box::new([
+        NameIdx::new(0),
+        NameIdx::new(1),
+    ])));
+    unit.positions.push(compiler::PositionEntry {
+        pc: 3,
+        location: compiler::Location::line(7),
+    });
+    for driver in [vm::Driver::Match, vm::Driver::Threaded] {
+        let mut vm = support::start_vm(support::config(driver, false, false));
+        let function = support::make_function(&mut vm, &unit);
+        let args = [support::int(19), support::int(-4)];
+        for (observed, stress) in [(false, false), (true, false), (false, true)] {
+            if observed {
+                vm::tracemalloc::start(&mut vm.rt, 1);
+            }
+            if stress {
+                vm.rt.heap_mut().set_stress(gc::Stress::On);
+            }
+            let result = support::invoke(&mut vm, function, &args, &[]).expect("nested literal");
+            if observed {
+                let trace = vm::tracemalloc::object_traceback(result);
+                vm::tracemalloc::stop(&mut vm.rt);
+                assert_eq!(trace.expect("observed literal").frames[0].line, 7);
+            }
+            assert!(Gc::<Dict>::exact(result).is_some());
+            assert_eq!(
+                support::repr_of(&mut vm, result),
+                "{'x': {'x': 19, 'y': -4}, 'y': -4}"
+            );
+        }
+    }
+}
+
+#[test]
 fn build_mutate_format_and_mapping_only_update() {
     for (driver, reenter) in support::MODES {
         let mut vm = support::start_vm(support::config(driver, reenter, true));

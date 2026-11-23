@@ -3,13 +3,13 @@
 //! Only a still-private recipe can answer a load without reading the real object.
 
 use abi::{Op, Value};
-use objects::Gc;
+use objects::{Gc, dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 
 use super::{Abort, Insn, RecResult, Recorder, access, generic};
 use crate::helpers;
-use crate::ir::{Effects, IrBuf, IrOp, IrRef, IrType, Operand};
+use crate::ir::{Effects, Field, IrBuf, IrOp, IrRef, IrType, Operand};
 
 type Fields = Vec<(Value, IrRef)>;
 
@@ -17,11 +17,43 @@ fn same_key(a: Value, b: Value) -> bool {
     a == b || Gc::<Str>::exact(a).zip(Gc::<Str>::exact(b)).is_some_and(|(a, b)| string::eq(a, b))
 }
 
-/// Keep every input pair, including overwrites. The actual constructor and the exit
-/// replay the runtime's inserts, retaining the first key object in its original slot.
+/// A compact template shares its key objects with every instance. Never intern a Python
+/// key just to get a layout, or substitute the last of several equal keys for the first.
+fn compact_template(rec: &Recorder, fields: &[(Value, IrRef)]) -> Option<Value> {
+    if fields.is_empty()
+        || fields.len() > dict::MAX_INLINE_VALUES
+        || access::runtime(rec).is_pending()
+    {
+        return None;
+    }
+    for (i, &(key, value)) in fields.iter().enumerate() {
+        let ty = rec.ty(value);
+        if !ty.is_value()
+            || matches!(ty, IrType::OBJ | IrType::VAL)
+            || !string::is_interned(Gc::<Str>::exact(key)?)
+            || fields[..i].iter().any(|&(other, _)| other == key)
+        {
+            return None;
+        }
+    }
+
+    let rt = access::runtime_mut(rec);
+    let template = dict::literal_template(rt, fields.iter().map(|&(key, _)| key))
+        .inspect_err(|_| rt.clear_exception())
+        .ok()?;
+    // Even a well-formed layout may exceed the runtime's shape budget.
+    dict::prepared_literal_plan(Gc::<dict::FrozenDict>::downcast(template)?)?;
+    Some(template)
+}
+
+/// Fallback recipes keep every input pair, including overwrites. The constructor and
+/// the exit replay the inserts, retaining the first key object in its original slot.
 pub(super) fn new(rec: &mut Recorder, fields: &[(Value, IrRef)]) -> RecResult<IrRef> {
-    if vm::tracemalloc::is_tracing() {
+    if access::runtime(rec).heap().alloc_observed() {
         return Err(Abort("observed dictionary allocation"));
+    }
+    if let Some(template) = compact_template(rec, fields) {
+        return super::js::compact_dict(rec, template, fields.iter().map(|&(_, value)| value));
     }
     helpers::guard_unobserved_allocs(rec)?;
     let count = u16::try_from(fields.len()).map_err(|_| Abort("dictionary too large"))?;
@@ -38,32 +70,105 @@ fn constant(rec: &Recorder, r: IrRef) -> Option<Value> {
     r.is_const().then(|| rec.ir.const_bits(r).map(Value::from_bits)).flatten()
 }
 
-/// The effective fields of an allocation whose contents are still provable. Reject its
-/// *first* unknown use (including boxing, storing or passing it, even if it returned
-/// unchanged while recording). CALLG publishes the frame without an explicit operand;
-/// a call that can run Python can also inspect or publish locals. Rollback naturally
-/// undoes these cutoffs because provenance is derived from the current IR.
-pub(super) fn fields(rec: &Recorder, slot: usize) -> Option<Fields> {
-    let object = rec.peek(slot)?;
+/// Walk uses of a private allocation (and, for compact dicts, of its interior pointers).
+/// Report every proven store in order, including later overwrites. Anything that might
+/// publish the dict, resize it or write through an unknown address kills the recipe.
+fn private_stores(
+    rec: &Recorder,
+    object: IrRef,
+    mut store: impl FnMut(usize, IrRef),
+) -> Option<()> {
     let ir = &rec.ir;
-    if object.is_const() || ir.op(object) != IrOp::NEWDICT {
-        return None;
-    }
-    let mut at = IrRef(object.0 + 1);
-    while at < ir.nins() {
-        let ins = ir.ins(at);
+    let alloc = ir.ins(object);
+    let compact = match alloc.op() {
+        IrOp::NEWDICT => false,
+        IrOp::NEWJSDICT => true,
+        _ => return None,
+    };
+    let is_entries = |r: IrRef| {
+        r > object && {
+            let ins = ir.ins(r);
+            ins.op() == IrOp::FLOAD && ins.ref1() == object && ins.op2 == Field::DictEntries as u16
+        }
+    };
+    let is_slot = |r: IrRef| {
+        r > object && {
+            let ins = ir.ins(r);
+            ins.op() == IrOp::AREF && is_entries(ins.ref1())
+        }
+    };
+    for at in object.0 + 1..ir.nins().0 {
+        let ins = ir.ins(IrRef(at));
         let op = ins.op();
         let info = op.info();
-        if (info.op1 == Operand::Ref && ins.ref1() == object)
-            || (info.op2 == Operand::Ref && ins.ref2() == object)
-            || op == IrOp::CALLG
+        // CALLG publishes the frame without an explicit operand. Reentrant Python can
+        // likewise publish locals, even if the observed invocation returned unchanged.
+        if op == IrOp::CALLG
             || (op.is_call()
                 && helpers::table().get(usize::from(ins.op2))?.effects.contains(Effects::PYTHON))
         {
             return None;
         }
-        at = IrRef(at.0 + 1);
+        let second = ins.ref2();
+        if info.op2 == Operand::Ref
+            && (second == object || (compact && (is_entries(second) || is_slot(second))))
+        {
+            return None;
+        }
+        if info.op1 != Operand::Ref {
+            continue;
+        }
+        let first = ins.ref1();
+        if first == object {
+            if !compact {
+                return None;
+            }
+            match op {
+                IrOp::OBAR | IrOp::ABAR => {}
+                IrOp::FLOAD if matches!(
+                    Field::from_u16(ins.op2),
+                    Some(Field::DictEntries | Field::DictShape | Field::DictKeysVersion)
+                ) => {}
+                _ => return None,
+            }
+        } else if compact && is_entries(first) {
+            if op != IrOp::AREF || ir.op(second) != IrOp::KI64
+                || ir.payload(second) >= u64::from(alloc.op2)
+            {
+                return None;
+            }
+        } else if compact && is_slot(first) {
+            match op {
+                IrOp::ASTORE => store(ir.payload(ir.ins(first).ref2()) as usize, second),
+                IrOp::ALOAD => {}
+                _ => return None,
+            }
+        }
     }
+    Some(())
+}
+
+fn compact_keys(rec: &Recorder, object: IrRef) -> Option<Gc<dict::Dict>> {
+    dict::frozen_storage(constant(rec, rec.ir.ins(object).ref1())?)
+}
+
+/// The effective fields of an allocation whose contents are still provable. Derive these
+/// from current IR, never from observed interpreter values or register-local state: aliases
+/// refer to the same recipe, and recorder rollback naturally discards later writes.
+pub(super) fn fields(rec: &Recorder, slot: usize) -> Option<Fields> {
+    let object = rec.peek(slot)?;
+    let ir = &rec.ir;
+    if ir.op(object) == IrOp::NEWJSDICT {
+        let table = compact_keys(rec, object)?;
+        let mut cursor = 0;
+        let mut fields = Vec::with_capacity(usize::from(ir.ins(object).op2));
+        for _ in 0..ir.ins(object).op2 {
+            fields.push((dict::next_item(table, &mut cursor)?.0, IrRef::NONE));
+        }
+        private_stores(rec, object, |i, value| fields[i].1 = value)?;
+        return Some(fields);
+    }
+    private_stores(rec, object, |_, _| {})?;
     let pairs = crate::ir::sunk::dict_fields(ir, ir.ins(object))?;
     let mut fields: Fields = Vec::with_capacity(pairs.len());
     for (key, value) in pairs {
@@ -79,7 +184,7 @@ pub(super) fn fields(rec: &Recorder, slot: usize) -> Option<Fields> {
 
 /// Only literal exact-str keys: never freeze a value merely observed in a register.
 pub(super) fn build(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    if vm::tracemalloc::is_tracing() {
+    if access::runtime(rec).heap().alloc_observed() {
         return generic::callg(rec, insn);
     }
     let mut fields = Vec::with_capacity(insn.c);
@@ -95,11 +200,43 @@ pub(super) fn build(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
+/// Fold a single known key without constructing an ordered field list.
+pub(super) fn private_value(rec: &Recorder, slot: usize, key: Value) -> Option<IrRef> {
+    let object = rec.peek(slot)?;
+    if rec.ir.op(object) == IrOp::NEWJSDICT {
+        let table = compact_keys(rec, object)?;
+        let index = dict::str_entry_index(table, Gc::<Str>::exact(key)?)? as usize;
+        let mut result = IrRef::NONE;
+        private_stores(rec, object, |i, value| {
+            if i == index {
+                result = value;
+            }
+        })?;
+        return Some(result);
+    }
+    let alloc = rec.ir.ins(object);
+    if alloc.op() != IrOp::NEWDICT {
+        return None;
+    }
+    private_stores(rec, object, |_, _| {})?;
+    // The chain points backwards, so its first match already includes later overwrites.
+    let mut chain = alloc.ref1();
+    for _ in 0..alloc.op2 {
+        let value = rec.ir.ins(chain);
+        let name = rec.ir.ins(value.ref1());
+        if same_key(key, constant(rec, name.ref2())?) {
+            return Some(value.ref2());
+        }
+        chain = name.ref1();
+    }
+    None
+}
+
 pub(super) fn get(rec: &Recorder, insn: &Insn, key: Value, embedded: bool) -> Option<IrRef> {
     if !embedded && constant(rec, rec.peek(insn.c)?)? != key {
         return None;
     }
-    fields(rec, insn.b)?.into_iter().find_map(|(k, v)| same_key(k, key).then_some(v))
+    private_value(rec, insn.b, key)
 }
 
 /// Functional replacement is only legal for the private keyword pack. A slot alias,
@@ -107,7 +244,7 @@ pub(super) fn get(rec: &Recorder, insn: &Insn, key: Value, embedded: bool) -> Op
 /// (including partial insertion and the VM's precise repeated-key error).
 pub(super) fn merge(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     let Some(object) = rec.peek(insn.a) else { return Ok(false) };
-    if rec.ir.op(object) != IrOp::NEWDICT || rec.slots.iter().filter(|&&r| r == object).count() != 1 {
+    if rec.slots.iter().filter(|&&r| r == object).count() != 1 {
         return Ok(false);
     }
     let Some(mut dest) = fields(rec, insn.a) else { return Ok(false) };
@@ -145,7 +282,7 @@ pub(super) fn pattern(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Op::GET_LEN => rec.kint(fields.len() as i64)?,
         Op::MATCH_KEYS => {
             let Some(keys) = pattern_keys(rec, insn.c) else { return generic::callg(rec, insn) };
-            if vm::tracemalloc::is_tracing() { return generic::callg(rec, insn) }
+            if access::runtime(rec).heap().alloc_observed() { return generic::callg(rec, insn) }
             helpers::guard_unobserved_allocs(rec)?;
             let mut values = Vec::with_capacity(keys.len());
             for (i, &key) in keys.iter().enumerate() {

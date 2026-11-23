@@ -17,6 +17,11 @@
 //!   native methods, classes, objects with `__call__`) is called through
 //!   `objects::call::call` and the result goes to `R[A]`.
 //!
+//! Exact, linked JS constructor bodies with a fixed positional signature also run in the
+//! caller's driver. The continuation keeps the allocated receiver, using it unless the body
+//! returns an object. Effectful prototype lookup and custom class allocation keep the native
+//! constructor path.
+//!
 //! Once a site is warm its quickened forms (`crate::ops::calls`, caches.md "Call forms") push
 //! these frames without this module: trailing defaults, a bound `method`'s or a callable
 //! instance's receiver and cached keyword permutations included. Whatever their guards do not
@@ -319,6 +324,63 @@ pub unsafe fn call_from_frame(
     let outcome = slow_opt!(st, o, call_slow(st.th, base, nargs, kwnames));
     // SAFETY: as above.
     unsafe { finish_call(st, o, ret_dst, window, outcome) }
+}
+
+/// Enters a fixed positional JS constructor after its pure class/prototype probe.
+///
+/// # Safety
+/// Handler-body contract; B contains the constructor, B+1 the next `o.c() - 1` arguments.
+/// The plan and arity are current, with an object-valued `proto` for a function constructor.
+#[inline(always)]
+pub(crate) unsafe fn js_new_from_frame(
+    st: &mut St,
+    o: impl Operands,
+    plan: crate::js_runtime::JsNewPlan,
+    arity: usize,
+    proto: Value,
+) -> Ctl {
+    use crate::js_runtime::JsNewPlan;
+    let window = o.b();
+    let args = st.base.wrapping_add(window + 1);
+    let target = st.base.wrapping_add(window + 2);
+    let nargs = o.c() - 1;
+    let (function, receiver) = plan.body();
+    // SAFETY: this only reads the running stack's limit.
+    if !unsafe { fits(VmThread::from_thread_ref(st.th), target, function.code().framesize()) } {
+        let _ = slow!(st, o, recursion_error(st.th));
+        return Ctl::Raise;
+    }
+    let instance = match plan {
+        JsNewPlan::Class(class, _) => {
+            let class = Value::heap(Kind::Obj, class.as_ptr());
+            slow!(st, o, allocate_class(st.th, class, args, nargs, Value::NONE))
+        }
+        JsNewPlan::Function(_) => slow!(st, o, allocate_js_receiver(st.th, proto)),
+    };
+    let skip = usize::from(receiver);
+    let copy = nargs.min(arity - skip);
+    // SAFETY: the complete frame fits; the source is still the rooted call window, and
+    // neither binding nor publishing the continuation can allocate on the successful path.
+    unsafe {
+        ptr::copy(args, target.add(skip), copy);
+        if receiver {
+            target.write(instance);
+        }
+        for index in skip + copy..arity {
+            target.add(index).write(Value::UNDEFINED);
+        }
+        let func = Value::heap(Kind::Func, function.as_ptr());
+        frame::enter_cont_construct(st, o, o.a(), window, 0, func, instance, frame::CONT_JS_NEW)
+    }
+}
+
+/// The prototype was read from a rooted function's attribute table without callbacks.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn allocate_js_receiver(th: *mut Thread, proto: Value) -> u64 {
+    // SAFETY: the caller published the verified call window.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(crate::js_runtime::new_proto_dict_rt(rt, proto))
 }
 
 /// Calls a class whose native plan permits allocation followed by an optional Python init.

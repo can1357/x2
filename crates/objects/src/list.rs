@@ -27,6 +27,9 @@ use crate::tuple::{self, Tuple};
 use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type};
 use crate::typeops;
 
+mod holes;
+pub use holes::{delete_js_index, has_holes, has_own_index, resize_js};
+
 /// A list and its item storage.
 ///
 /// `items` points either at a garbage-collected heap buffer of `cap` values that only this
@@ -42,9 +45,16 @@ pub struct List {
     items: Cell<*mut Value>,
     sorting: Cell<bool>,
     modified: Cell<bool>,
+    /// This item's buffer includes a JS presence bitmap (in the existing flag padding).
+    /// The count can drop to zero, at which point all dense paths are valid again.
+    bitmap: Cell<bool>,
     /// Capacity of the inline area after the struct, in values; 0 for most lists.
     inline: Cell<u32>,
 }
+
+/// Type-local header flags. No pointer bits live in this word.
+const JS_HOLES: u32 = 1;
+const JS_ITERATOR: u32 = 2;
 
 /// The largest inline item area: small enough that lists stay small heap objects.
 const INLINE_MAX: usize = 32;
@@ -54,6 +64,10 @@ const INLINE_MAX: usize = 32;
 unsafe impl HeapObject for List {
     const KIND: ObjKind = ObjKind::List;
     fn trace(&self, tracer: &mut Tracer) {
+        if let Some(slot) = self.iterator_slot() {
+            // SAFETY: the optional backing contains an initialized property at this slot.
+            tracer.value(unsafe { slot.read() });
+        }
         if !self.uses_inline() {
             // Reported even when empty: a reserved buffer must outlive the next append.
             tracer.buffer(self.items.get());
@@ -72,6 +86,13 @@ unsafe impl HeapObject for List {
 }
 
 impl List {
+    /// An optional extra Value immediately after `cap` item words. It is never exposed
+    /// in the list's item range and is traced independently of item cards.
+    fn iterator_slot(&self) -> Option<*mut Value> {
+        (self.header.aux() & JS_ITERATOR != 0)
+            .then(|| self.items.get().wrapping_add(self.cap.get()))
+    }
+
     /// Byte offset of the length word, for machine code (the baseline tier).
     pub const LEN_OFFSET: usize = core::mem::offset_of!(Self, len);
     /// Byte offset of the items pointer, for machine code (the baseline tier).
@@ -95,6 +116,34 @@ impl List {
 /// A pointer to the inline item area of `list`, with the provenance of its allocation.
 const fn inline_items(list: Gc<List>) -> *mut Value {
     list.as_ptr().wrapping_add(1).cast::<Value>()
+}
+
+/// The array's own `Symbol.iterator` property, if set. A present JS `undefined` is
+/// distinct from no own property (which falls through to the prototype).
+pub fn js_iterator(list: Gc<List>) -> Option<Value> {
+    // SAFETY: a non-null property buffer always holds one initialized value.
+    list.iterator_slot().map(|slot| unsafe { slot.read() })
+}
+
+/// Assigns or deletes the array's own `Symbol.iterator` property without changing any
+/// element. Ordinary lists pay no allocation or layout overhead for this JS property.
+pub fn set_js_iterator(rt: &mut Rt, list: Gc<List>, value: Option<Value>) -> PyResult<()> {
+    if let Some(value) = value {
+        if list.iterator_slot().is_none() && !list.bitmap.get() {
+            holes::reserve_backing(rt, list, list.cap.get(), false)?;
+        }
+        // SAFETY: the backing allocation includes one Value after the capacity. Initialize
+        // it before publishing the trace flag; there is no intervening safepoint.
+        unsafe {
+            list.items.get().add(list.cap.get()).write(value);
+            (*list.header_ptr().as_ptr()).set_aux(list.header().aux() | JS_ITERATOR);
+        }
+        rt.barrier(list);
+    } else {
+        // SAFETY: clear only the type-local flag; the dead slot is no longer traced.
+        unsafe { (*list.header_ptr().as_ptr()).set_aux(list.header().aux() & !JS_ITERATOR) };
+    }
+    Ok(())
 }
 
 /// Registers list storage and its Python namespace.
@@ -158,6 +207,7 @@ pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
         (&raw mut (*fields).items).write(Cell::new(inline_items(list)));
         (&raw mut (*fields).sorting).write(Cell::new(false));
         (&raw mut (*fields).modified).write(Cell::new(false));
+        (&raw mut (*fields).bitmap).write(Cell::new(false));
         (&raw mut (*fields).inline).write(Cell::new(count as u32));
     }
     Ok(list)
@@ -314,6 +364,7 @@ pub fn reverse_unit_slice(rt: &Rt, list: Gc<List>, start: Value, stop: Value) {
 #[inline(always)]
 fn reverse_items(rt: &Rt, list: Gc<List>, lo: usize, hi: usize) {
     debug_assert!(lo + 2 <= hi && hi <= len(list), "unclamped list range");
+    holes::reverse(list, lo, hi);
     let items = list.items.get();
     // SAFETY: `lo < hi <= len`, so both cursors stay inside the initialised items until they
     // meet, and nothing runs during the swaps.
@@ -377,9 +428,28 @@ pub fn item_at(list: Gc<List>, index: usize) -> Option<Value> {
 /// Python); a list no longer than `length` is left as it is.
 pub fn truncate(list: Gc<List>, length: usize) {
     if length < len(list) {
+        holes::replace(list, length, len(list), 0);
         list.len.set(length);
         changed(list);
     }
+}
+
+/// Truncates or grows to `length`, filling all newly exposed slots with `value`.
+pub fn resize_filled(rt: &mut Rt, list: Gc<List>, length: usize, value: Value) -> PyResult<()> {
+    let old = len(list);
+    if length <= old {
+        truncate(list, length);
+        return Ok(());
+    }
+    reserve(rt, list, length)?;
+    // SAFETY: reserve supplied the newly exposed slots, and nothing calls user code.
+    unsafe { core::slice::from_raw_parts_mut(list.items.get().add(old), length - old) }.fill(value);
+    list.len.set(length);
+    if value.is_heap() {
+        rt.barrier_range(list, length, old..length);
+    }
+    changed(list);
+    Ok(())
 }
 
 /// The position that the immediate-int subscript `index` selects in `list` now.
@@ -404,6 +474,7 @@ pub fn index_for(list: Gc<List>, index: Value) -> Option<usize> {
 /// `index < len(list)` (for example from [`index_for`] with no call in between).
 #[inline(always)]
 pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: Value) {
+    holes::publish(list, index);
     barrier_item(rt, list, len(list), index, value);
     // SAFETY: `index` is below the current initialised length (caller contract).
     unsafe { list.items.get().add(index).write(value) };
@@ -420,6 +491,7 @@ pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: V
 /// (`Heap::needs_barrier`), with nothing run since that test.
 #[inline(always)]
 pub unsafe fn set_item_unwatched(list: Gc<List>, index: usize, value: Value) {
+    holes::publish(list, index);
     // SAFETY: `index` is below the current initialised length (caller contract).
     unsafe { list.items.get().add(index).write(value) };
     changed(list);
@@ -471,6 +543,9 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
     if required <= list.cap.get() {
         return Ok(());
     }
+    if has_holes(list) || list.iterator_slot().is_some() {
+        return holes::reserve_backing(rt, list, required, has_holes(list));
+    }
     if list.items.get().is_null() && required <= list.inline.get() as usize {
         // A cleared list takes its inline area back.
         list.items.set(inline_items(list));
@@ -491,6 +566,8 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
         Some(old) => unsafe { rt.resize_heap_buffer(old, len(list), cap)? },
         None => rt.heap_buffer(cap)?,
     };
+    // A fully dense old buffer can discard its unused bitmap on growth.
+    holes::discard(list);
     list.items.set(buffer.as_ptr());
     list.cap.set(cap);
     rt.barrier(list);
@@ -568,6 +645,7 @@ pub fn insert(rt: &mut Rt, list: Gc<List>, index: isize, value: Value) -> PyResu
         .checked_add(1)
         .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     reserve(rt, list, required)?;
+    holes::replace(list, index, index, 1);
     // SAFETY: reserve covers the shifted overlapping tail and new slot; no Python ran.
     unsafe {
         ptr::copy(
@@ -637,6 +715,44 @@ pub fn extend_from_slice(rt: &mut Rt, list: Gc<List>, values: &[Value]) -> PyRes
         barrier_items(rt, list, old..total);
         changed(list);
     }
+    Ok(())
+}
+
+/// Replaces the already clamped range `start..end` with rooted `values` from outside
+/// this list's storage. Moves the surviving tail at most once, behind one barrier.
+pub fn replace_range_from_slice(
+    rt: &mut Rt,
+    list: Gc<List>,
+    start: usize,
+    end: usize,
+    values: &[Value],
+) -> PyResult<()> {
+    let old = len(list);
+    assert!(start <= end && end <= old, "unclamped list range");
+    if start == end && values.is_empty() {
+        return Ok(());
+    }
+    let tail = old - end;
+    let new_len = (old - (end - start))
+        .checked_add(values.len())
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    reserve(rt, list, new_len)?;
+    holes::replace(list, start, end, values.len());
+    let dest = start + values.len();
+    let move_tail = tail != 0 && dest != end;
+    let items = list.items.get();
+    if move_tail {
+        // SAFETY: the initialised source and reserved destination may overlap.
+        unsafe { ptr::copy(items.add(end), items.add(dest), tail) };
+    }
+    if !values.is_empty() {
+        // SAFETY: the input is outside this buffer and the destination is reserved.
+        unsafe { copy_values(values.as_ptr(), items.add(start), values.len()) };
+    }
+    list.len.set(new_len);
+    let barrier_end = if move_tail { new_len } else { dest };
+    barrier_items(rt, list, start..barrier_end);
+    changed(list);
     Ok(())
 }
 
@@ -879,6 +995,7 @@ fn assign_parts(
             .and_then(|n| n.checked_add(inserted))
             .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
         reserve(rt, list, new_len)?;
+        holes::replace(list, start, stop, inserted);
         let tail_start = start + inserted;
         let move_tail = tail_start != stop && stop != old;
         if move_tail {
@@ -906,6 +1023,7 @@ fn assign_parts(
         let watched = unsafe { Heap::needs_barrier(list.header_ptr()) };
         for &value in values {
             let slot = index as usize;
+            holes::publish(list, slot);
             // SAFETY: adjusted extended slice is in bounds.
             unsafe { list.items.get().add(slot).write(value) };
             if watched {
@@ -922,6 +1040,7 @@ fn assign_parts(
         } else {
             start as usize
         };
+        holes::delete_stride(list, low, stride, count);
         let mut write = low;
         for read in low..old {
             let relative = read - low;
@@ -977,8 +1096,16 @@ pub fn delitem(rt: &mut Rt, list: Gc<List>, key: Value) -> PyResult<()> {
     Ok(())
 }
 
+/// Removes and returns the first item, moving the remaining items in one copy.
+pub fn pop_front(rt: &Rt, list: Gc<List>) -> Option<Value> {
+    let value = item_at(list, 0)?;
+    delete_at(rt, list, 0);
+    Some(value)
+}
+
 fn delete_at(rt: &Rt, list: Gc<List>, index: usize) {
     let old = len(list);
+    holes::replace(list, index, index + 1, 0);
     // SAFETY: index < old; the overlapping tail is initialised and stays in bounds.
     unsafe {
         ptr::copy(
@@ -1087,27 +1214,54 @@ fn copy_into(rt: &mut Rt, output: Gc<List>, source: Gc<List>) -> PyResult<()> {
     Ok(())
 }
 
-fn clear(list: Gc<List>) {
-    let old = list.items.replace(ptr::null_mut());
+/// Empty backing for an array that retains an own iterator property, or null. Allocate
+/// before replacing anything, so failure preserves the array and its property.
+fn empty_backing(rt: &mut Rt, list: Gc<List>) -> PyResult<*mut Value> {
+    let Some(property) = js_iterator(list) else { return Ok(ptr::null_mut()) };
+    if list.cap.get() == 0 {
+        return Ok(list.items.get());
+    }
+    let buffer = rt.heap_buffer::<Value>(1)?;
+    // SAFETY: the empty array's property slot is word zero of its new buffer.
+    unsafe { buffer.as_ptr().write(property) };
+    Ok(buffer.as_ptr())
+}
+
+fn clear(rt: &mut Rt, list: Gc<List>) -> PyResult<()> {
+    let backing = empty_backing(rt, list)?;
+    holes::discard(list);
+    let old = list.items.replace(backing);
     list.cap.set(0);
     list.len.set(0);
+    if !backing.is_null() {
+        rt.barrier(list);
+    }
     if !old.is_null() {
         changed(list);
     }
+    Ok(())
 }
 
-/// Moves inline items into an owned buffer, so the storage can change owner (sort).
-fn detach_inline(rt: &mut Rt, list: Gc<List>) -> PyResult<()> {
-    if !list.uses_inline() {
-        return Ok(());
-    }
+/// Before a callback-capable sort, detach inline storage so it can change owner.
+fn detach_for_sort(rt: &mut Rt, list: Gc<List>) -> PyResult<usize> {
     let cap = list.cap.get();
-    let buffer = rt.heap_buffer::<Value>(cap)?;
-    // SAFETY: the buffer holds cap >= len values and does not overlap the inline area.
+    if !list.uses_inline() {
+        if list.bitmap.get() || list.iterator_slot().is_some() {
+            return Ok(cap); // metadata already reserves an extra word after capacity
+        }
+        if len(list) < cap {
+            return Ok(cap - 1); // spare word, if an iterator property is installed by a callback
+        }
+    }
+    // Reserve one word beyond the items even on a full buffer: a comparison/key callback
+    // may install an iterator property on the temporarily empty array. Restoring its
+    // contents and its *latest* property must not need a fallible allocation afterward.
+    let buffer = rt.heap_buffer::<Value>(cap + 1)?;
+    // SAFETY: distinct buffer, enough for every initialized source item.
     unsafe { ptr::copy_nonoverlapping(list.items.get(), buffer.as_ptr(), len(list)) };
     list.items.set(buffer.as_ptr());
     rt.barrier(list);
-    Ok(())
+    Ok(cap)
 }
 
 fn repeat_inplace(rt: &mut Rt, list: Gc<List>, multiplier: Value) -> PyResult<()> {
@@ -1117,8 +1271,7 @@ fn repeat_inplace(rt: &mut Rt, list: Gc<List>, multiplier: Value) -> PyResult<()
 
 fn repeat_count(rt: &mut Rt, list: Gc<List>, count: isize) -> PyResult<()> {
     if count <= 0 {
-        clear(list);
-        return Ok(());
+        return clear(rt, list);
     }
     let old = len(list);
     let total = old
@@ -1161,21 +1314,41 @@ pub fn sort(rt: &mut Rt, list: Gc<List>, key: Value, reverse: bool) -> PyResult<
     if len(list) == 0 || (key.is_none() && len(list) == 1) {
         return Ok(());
     }
-    // Storage moves to `values` below: an inline area cannot change owner.
-    detach_inline(rt, list)?;
+    if sort_uniform(list, key, reverse) {
+        // No user code ran; the permutation can move edges across cards.
+        rt.barrier(list);
+        return Ok(());
+    }
     let values = empty(rt)?;
-    // Transfer ownership, so comparisons observe an empty list without hiding its old values.
-    values.items.set(list.items.replace(ptr::null_mut()));
+    let property_cap = detach_for_sort(rt, list)?;
+    let backing = empty_backing(rt, list)?;
+    // Transfer the items so comparisons see an empty list, but keep any existing own
+    // Symbol.iterator on the original array. Python sorts actual values; every resulting
+    // slot is present, including any `undefined` read from a former JavaScript hole.
+    holes::discard(list);
+    values.items.set(list.items.replace(backing));
     values.cap.set(list.cap.replace(0));
     values.len.set(list.len.replace(0));
     rt.barrier(values);
+    if !backing.is_null() {
+        rt.barrier(list);
+    }
     let prior_sorting = list.sorting.replace(true);
     let prior_modified = list.modified.replace(false);
     let result = sort_saved(rt, values, key, reverse);
     let modified = list.modified.get();
-    clear(list);
-    list.items.set(values.items.replace(ptr::null_mut()));
-    list.cap.set(values.cap.replace(0));
+    let property = js_iterator(list);
+    holes::discard(list);
+    let items = values.items.replace(ptr::null_mut());
+    let cap = values.cap.replace(0);
+    list.items.set(items);
+    if let Some(property) = property {
+        // SAFETY: detach_for_sort guaranteed this slot in the transferred allocation.
+        unsafe { items.add(property_cap).write(property) };
+        list.cap.set(property_cap);
+    } else {
+        list.cap.set(cap);
+    }
     list.len.set(values.len.replace(0));
     rt.barrier(list);
     list.sorting.set(prior_sorting);
@@ -1216,8 +1389,8 @@ fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
         return false;
     }
     // SAFETY: `values` is the sort's private list of `count` initialised items; nothing
-    // below allocates on the managed heap or runs Python. A successful sort transfers the
-    // permuted buffer back behind a full barrier before the next safepoint.
+    // below allocates on the managed heap or runs Python. The caller applies the full
+    // permutation barrier before the next safepoint.
     let items = unsafe { from_raw_parts_mut(values.items.get(), count) };
     if items.iter().all(|item| item.is_int()) {
         if !sort_dense_ints(items, reverse) {
@@ -1301,9 +1474,6 @@ fn sort_dense_ints(items: &mut [Value], reverse: bool) -> bool {
 }
 
 fn sort_saved(rt: &mut Rt, values: Gc<List>, key: Value, reverse: bool) -> PyResult<()> {
-    if sort_uniform(values, key, reverse) {
-        return Ok(());
-    }
     let count = len(values);
     let keys = if key.is_none() {
         values
@@ -2228,8 +2398,8 @@ fn extend_method(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     extend(rt, receiver(this), value)?;
     Ok(Value::NONE)
 }
-fn clear_method(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    clear(receiver(this));
+fn clear_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    clear(rt, receiver(this))?;
     Ok(Value::NONE)
 }
 fn copy_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -2394,7 +2564,7 @@ fn init_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
             format!("list expected at most 1 argument, got {}", args.len()),
         ));
     }
-    clear(receiver(this));
+    clear(rt, receiver(this))?;
     if let Some(&iterable) = args.first() {
         extend(rt, receiver(this), iterable)?;
     }

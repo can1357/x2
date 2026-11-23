@@ -5,6 +5,10 @@
 ///
 /// Without it the new cell is empty.
 pub const MAKE_CELL_KEEP: u32 = 1;
+/// `MAKE_CELL` D: reset a lazy JS loop binding to an unbound raw slot.
+pub const MAKE_CELL_LAZY_EMPTY: u32 = 2;
+/// `MAKE_CELL` D: copy the prior JS iteration's value into the new raw binding.
+pub const MAKE_CELL_LAZY_NEXT: u32 = 3;
 
 /// `RESUME` D at the start of resumable code: the first resumption, which must receive `None`.
 pub const RESUME_START: u32 = 0;
@@ -18,6 +22,57 @@ pub const YIELD_DELEGATED: u32 = 1;
 pub const RAISE_EXC: u32 = 1;
 /// `RAISE` C bit: `R[B]` holds the cause (`raise … from …`).
 pub const RAISE_CAUSE: u32 = 2;
+/// `RAISE` C bit: throw a JavaScript value, wrapping only non-exception instances.
+pub const RAISE_JS: u32 = 4;
+
+/// The native JS control helper's operation. This is a normal call argument, not an opcode
+/// operand; the callee checks its arity and types independently of bytecode verification.
+#[derive(Clone, Copy)]
+#[repr(i64)]
+pub enum JsControlOp {
+    /// Get a `for … in` key iterator.
+    Enum,
+    /// Start an array binding iterator; the second argument is a dense minimum or `-1`.
+    BindStart,
+    /// Read one element (or `undefined` on exhaustion); the second argument is its index.
+    BindNext,
+    /// Collect the rest in a new list; the second argument is the first rest index.
+    BindRest,
+    /// Close a binding iterator that has not been exhausted.
+    BindClose,
+    /// Close while propagating an existing exception, which takes precedence.
+    BindAbort,
+    /// Return the ordinal of a matching static case, or `-1`.
+    Switch,
+    /// Advance past an elision without reading the iterator result's `value`.
+    BindSkip,
+    /// Advance the end of a fresh literal by a run of elided elements.
+    ArrayElide = 9,
+    /// Append values from the JavaScript iterator, materializing absent positions.
+    ArraySpread,
+    /// Acquire the live JavaScript iterator passed to the `for … of` step.
+    LoopIter,
+}
+
+impl JsControlOp {
+    /// Decode a checked native call argument.
+    pub const fn from_i64(op: i64) -> Option<Self> {
+        Some(match op {
+            0 => Self::Enum,
+            1 => Self::BindStart,
+            2 => Self::BindNext,
+            3 => Self::BindRest,
+            4 => Self::BindClose,
+            5 => Self::BindAbort,
+            6 => Self::Switch,
+            7 => Self::BindSkip,
+            9 => Self::ArrayElide,
+            10 => Self::ArraySpread,
+            11 => Self::LoopIter,
+            _ => return None,
+        })
+    }
+}
 
 /// `ASSERT_FAIL` D: no message; `A` is ignored.
 pub const ASSERT_NO_MESSAGE: u32 = 1;
@@ -96,8 +151,12 @@ pub const JS_OP_GE: u32 = 19;
 pub const JS_OP_IN: u32 = 20;
 /// `JS_BINOP`/`JS_BINOP_K` X: `instanceof`.
 pub const JS_OP_INSTANCEOF: u32 = 21;
-/// Largest valid `JS_BINOP`/`JS_BINOP_K` X.
+/// Largest valid `JS_BINOP`/`JS_BINOP_K` operator id.
 pub const JS_OP_MAX: u32 = 21;
+/// `JS_BINOP_K` X bit 5: `K[C]` is the left operand, rather than the right.
+pub const JS_BINOP_K_LEFT: u32 = 1 << 5;
+/// Register-only `JS_BINOP` X: prepare a computed literal property key `R[C]` before its value.
+pub const JS_OP_PREPARE_KEY: u32 = 22;
 
 /// `JS_UNARY` C: unary `+` (`ToNumber`).
 pub const JS_UNARY_POS: u32 = 0;
@@ -113,8 +172,14 @@ pub const JS_UNARY_BOOL: u32 = 4;
 pub const JS_UNARY_TYPEOF: u32 = 5;
 /// `JS_UNARY` C: `ToString` (template literal parts).
 pub const JS_UNARY_TOSTRING: u32 = 6;
+/// `JS_UNARY` C: `ToNumeric`, including BigInt.
+pub const JS_UNARY_TONUMERIC: u32 = 7;
+/// `JS_UNARY` C: `ToNumeric` followed by an increment of the same numeric type.
+pub const JS_UNARY_INC: u32 = 8;
+/// `JS_UNARY` C: `ToNumeric` followed by a decrement of the same numeric type.
+pub const JS_UNARY_DEC: u32 = 9;
 /// Largest valid `JS_UNARY` C.
-pub const JS_UNARY_MAX: u32 = 6;
+pub const JS_UNARY_MAX: u32 = JS_UNARY_DEC;
 
 /// `JS_BR_TRUTHY` B: jump when `R[A]` is falsy.
 pub const JS_BR_IF_FALSE: u32 = 0;
@@ -139,5 +204,8 @@ pub const JS_BR_CMP_GT: u32 = 6;
 pub const JS_BR_CMP_GE: u32 = 7;
 /// `JS_BR_CMP` C bit 0: set to jump when the comparison holds, clear to jump when it fails.
 pub const JS_BR_CMP_SENSE_BIT: u32 = 1;
-/// Largest valid `JS_BR_CMP` C.
+/// Mask of the comparison id and sense in `JS_BR_CMP` C.
 pub const JS_BR_CMP_MAX: u32 = 15;
+pub use abi::JS_BR_CMP_CONST;
+/// `JS_BR_CMP` C bit 5: if B is a constant, it is on the left.
+pub const JS_BR_CMP_CONST_LEFT: u32 = 1 << 5;

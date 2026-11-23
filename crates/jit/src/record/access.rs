@@ -9,7 +9,7 @@
 //! instruction from the unchanged state.
 
 use abi::{FUNC_SLOT, Kind, Op, Value};
-use compiler::{CellSource, FunctionInputs};
+use compiler::{CellSource, CodeFlags, FunctionInputs};
 use objects::dict::{self, Dict};
 use objects::instance::Instance;
 use objects::list::{self, List};
@@ -23,8 +23,8 @@ use vm::jit_api::AnchorKind;
 use vm::module::{self, Module};
 
 use super::{
-    Abort, AboveResult, ConcatPart, FreshKind, Insn, RecResult, Recorder, SliceSource, calls,
-    generic,
+    Abort, AboveResult, ConcatPart, FreshKind, Insn, Mode, Pending, RecResult, Recorder, Scratch,
+    SliceSource, calls, generic,
 };
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{DictProbeLayout, XLOAD_READONLY, XLOAD_VALUE, conv_mode};
@@ -716,10 +716,8 @@ pub(super) fn js_load_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> Re
 /// - class `METHOD_DESCRIPTOR` functions (e.g. `Counter.prototype.step`, which has
 ///   `CodeFlags::METHOD` or is a Python method) stage `(function, receiver)`, avoiding bound
 ///   method allocation exactly as Python `LOAD_METHOD` does;
-/// - shadowed instance attributes (inline value, slot field, instance namespace) or plain
-///   class values stage `(value, NO_SELF)`, because `attribute::getattr_opt` returns them
-///   directly and `js_load_method_slow` pairs any non-descriptor `getattr_opt` result with
-///   `NO_SELF`.
+/// - shadowed instance attributes and plain class values are raw callables. The VM's
+///   observed result fixes whether they bind the receiver, guarded after the instruction.
 ///
 /// Returns `Ok(true)` if lowered, `Ok(false)` to fall back to `CALLG`.
 pub(super) fn js_load_method(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<bool> {
@@ -750,13 +748,17 @@ pub(super) fn js_load_method(rec: &mut Recorder, insn: &Insn, object: Value) -> 
         return Ok(false);
     };
     let callee = emit_load(rec, receiver, object, version, plan)?;
-    let second = if binds_self {
-        receiver
+    if binds_self {
+        rec.set(insn.a, callee);
+        rec.set(insn.a + 2, receiver);
     } else {
-        kval(rec, Value::NO_SELF)?
-    };
-    rec.set(insn.a, callee);
-    rec.set(insn.a + 2, second);
+        rec.scratch = Scratch {
+            x: callee,
+            y: receiver,
+            mode: Mode::Identity,
+        };
+        rec.pending = Pending::Js;
+    }
     Ok(true)
 }
 
@@ -828,7 +830,7 @@ fn descriptor_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<
     let plan = match objects::attrs::probe_load(rt, object, name) {
         Ok(objects::attrs::LoadPlan::Method { type_version, function, shadow })
             if Gc::<vm::function::Function>::exact(function).is_some()
-                && !vm::tracemalloc::is_tracing() =>
+                && !rt.heap().alloc_observed() =>
         {
             let Some((version, plan)) = method_plan(rt, object, name, type_version, function, shadow) else {
                 return generic::callg(rec, insn);
@@ -1192,6 +1194,15 @@ fn wrapper_method(rec: &mut Recorder, insn: &Insn, plan: WrapperPlan) -> RecResu
     let expected = kval(rec, plan.callable)?;
     rec.guard(IrOp::EQ, held, expected)?;
     let callable = rec.constant(plan.callable)?;
+    if insn.op == Op::JS_LOAD_METHOD && !plan.class_method {
+        rec.scratch = Scratch {
+            x: callable,
+            y: receiver,
+            mode: Mode::Identity,
+        };
+        rec.pending = Pending::Js;
+        return Ok(());
+    }
     let second = if plan.class_method {
         class
     } else {
@@ -1431,6 +1442,14 @@ fn seq_len(rec: &mut Recorder, seq: Seq, object: IrRef) -> RecResult<IrRef> {
         Seq::Tuple => Field::TupleLen,
     };
     rec.emit(IrOp::FLOAD, IrType::I64, object.0, field as u16)
+}
+
+/// Raw list mutations and JS own-index reads assume no holes. This guard must be
+/// repeated after calls that can change the presence bitmap, even at unchanged length.
+pub(super) fn guard_dense_list(rec: &mut Recorder, list: IrRef) -> RecResult<()> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, list.0, Field::HdrAux as u16)?;
+    let zero = k32(rec, 0)?;
+    rec.guard(IrOp::EQ, aux, zero)
 }
 
 /// The address of the first item of the sequence `object` (`ptr`).
@@ -1733,6 +1752,16 @@ fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<I
     } else {
         raw
     };
+    js_latin1_item(rec, receiver, len, index)
+}
+
+/// An inline Latin-1 character at a physical (non-Python) index.
+pub(super) fn js_latin1_item(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    len: IrRef,
+    index: IrRef,
+) -> RecResult<IrRef> {
     rec.guard(IrOp::ABC, len, index)?;
     let state = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::StrState as u16)?;
     let state = rec.emit(
@@ -2055,7 +2084,7 @@ fn dict_probe(
     let Some((mode, slots, previous)) = dict::identity_probe_layout(dict, key) else {
         return Ok(None);
     };
-    if mode & forbidden != 0 {
+    if mode & (forbidden | dict::MODE_INLINE) != 0 {
         return Ok(None);
     }
     let Some(layout) = DictProbeLayout::for_table(slots, mode & dict::MODE_GENERAL != 0, bucket)
@@ -2157,7 +2186,7 @@ fn adjust_dict_field(
 
 /// Emits the write barrier for one physical entry. The checked boxed form is needed only
 /// when the runtime tag is unknown: `BOX` of a typed immediate cannot introduce an edge.
-fn item_barrier(rec: &mut Recorder, owner: IrRef, index: IrRef, value: IrRef) -> RecResult<()> {
+pub(super) fn item_barrier(rec: &mut Recorder, owner: IrRef, index: IrRef, value: IrRef) -> RecResult<()> {
     let ir = rec.ir();
     if crate::opt::mem::immediate_value(ir, value) {
         return Ok(());
@@ -2183,6 +2212,7 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     if constant
         && let Some(list) = Gc::<List>::exact(object)
+        && !list::has_holes(list)
         && let Some(slice) = Gc::<objects::slice::Slice>::downcast(key)
     {
         let (start, stop, step) = objects::slice::parts(slice);
@@ -2204,12 +2234,14 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
     }
     let list_hit = Gc::<List>::exact(object)
+        .filter(|&list| !list::has_holes(list))
         .map(list::len)
         .filter(|&len| key.is_int() && position(key.as_int(), len).is_some());
     if let Some(len_now) = list_hit {
         let receiver = rec.get(insn.b)?;
         let index = int_key(rec, insn, key, constant)?;
         let value = value_ref(rec, insn.a)?;
+        guard_dense_list(rec, receiver)?;
         let (at, index) = item_ref(rec, Seq::List, receiver, index, len_now)?;
         rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
         return item_barrier(rec, receiver, index, value);
@@ -2284,18 +2316,9 @@ fn guarded_str_entry(
     let Ok(word_offset) = i64::try_from(word_offset) else {
         return Ok(None);
     };
-    let shape = dict.shape.get();
-    let (field, expected) = if shape != 0 {
-        (Field::DictShape, ir_ok(rec.ir().k32(IrType::U16, u32::from(shape)))?)
-    } else {
-        let version = dict::keys_version(runtime_mut(rec), dict);
-        if version == 0 || version == u32::MAX {
-            return Ok(None);
-        }
-        (Field::DictKeysVersion, k32(rec, version)?)
-    };
-    let loaded = rec.emit(IrOp::FLOAD, field.kind().ir_type(), receiver.0, field as u16)?;
-    rec.guard(IrOp::EQ, loaded, expected)?;
+    if !guard_dict_keys(rec, receiver, dict)? {
+        return Ok(None);
+    }
     let storage = rec.emit(
         IrOp::FLOAD,
         IrType::PTR,
@@ -2306,6 +2329,24 @@ fn guarded_str_entry(
     let at = aref(rec, storage, index)?;
     let entry = ki64(rec, i64::from(entry_index))?;
     Ok(Some((at, entry, previous)))
+}
+
+/// Guards the complete key layout (including absences) of a dict. Returns `false` for
+/// tables with neither an inline shape nor a cacheable keys version.
+pub(super) fn guard_dict_keys(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict>) -> RecResult<bool> {
+    let shape = dict.shape.get();
+    let (field, expected) = if shape != 0 {
+        (Field::DictShape, ir_ok(rec.ir().k32(IrType::U16, u32::from(shape)))?)
+    } else {
+        let version = dict::keys_version(runtime_mut(rec), dict);
+        if version == 0 {
+            return Ok(false);
+        }
+        (Field::DictKeysVersion, k32(rec, version)?)
+    };
+    let loaded = rec.emit(IrOp::FLOAD, field.kind().ir_type(), receiver.0, field as u16)?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    Ok(true)
 }
 
 /// Loads a dict entry value word at `at` (`AREF`), typed and guarded as `int`/`flt` when
@@ -2333,7 +2374,23 @@ pub(super) fn dict_own_get(
     key: Value,
     key_slot: Option<usize>,
 ) -> RecResult<IrRef> {
+    if key_slot.is_none()
+        && let Some(value) = super::fixed_dict::private_value(rec, slot, key)
+    {
+        return Ok(value);
+    }
     let receiver = guard_dict(rec, slot, dict)?;
+    dict_own_get_at(rec, receiver, dict, key, key_slot)
+}
+
+/// The same fast own-property read on a previously guarded or constant dict.
+pub(super) fn dict_own_get_at(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    dict: Gc<Dict>,
+    key: Value,
+    key_slot: Option<usize>,
+) -> RecResult<IrRef> {
     if let Some(key_slot) = key_slot {
         rec.get(key_slot)?;
     } else if let Some((at, _, observed)) = guarded_str_entry(rec, dict, receiver, key)? {
@@ -2370,6 +2427,14 @@ pub(super) fn dict_own_set(
         rec.get(key_slot)?;
     }
     let value = value_ref(rec, insn.a)?;
+    if key_slot.is_none()
+        && let Some(template) = dict::lookup_js_transition(runtime(rec), dict, key)
+    {
+        let template = rec.kobj(template.value(runtime(rec)))?;
+        let added = helpers::call(rec, helpers::shapes::JS_SHAPE_ADD, &[receiver, template, value])?;
+        let zero = ki64(rec, 0)?;
+        return rec.guard(IrOp::NE, added, zero);
+    }
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
     if plain {
@@ -2440,7 +2505,7 @@ pub(super) fn unpack(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// The cell of cell descriptor `index` of the running code: a frame slot's cell (typed
 /// `obj`), or entry `n` of the frame function's closure tuple; with its runtime value.
-fn cell_ref(rec: &mut Recorder, index: usize) -> RecResult<Option<(IrRef, Value)>> {
+fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(IrRef, Value)>> {
     let code = rec.code();
     let Some(desc) = code.cells().get(index).copied() else {
         return Ok(None);
@@ -2451,6 +2516,7 @@ fn cell_ref(rec: &mut Recorder, index: usize) -> RecResult<Option<(IrRef, Value)
             let cell = rec.value(slot);
             Ok(heap_ref(rec, slot)?.map(|r| (r, cell)))
         }
+        CellSource::LazySlot(_) => Ok(None),
         CellSource::Closure(entry) => {
             // SAFETY: every running frame's header holds an exact function.
             let function = unsafe { frame_function(frame_function_value(rec)) };
@@ -2473,6 +2539,21 @@ fn cell_ref(rec: &mut Recorder, index: usize) -> RecResult<Option<(IrRef, Value)
                 };
                 return Ok(Some((capture, cell)));
             }
+            // The closure tuple and its entries are immutable; only the contents
+            // of the cells can change. Inlined callees already have an identity guard.
+            // Specialize a trace root frame only for observed JS self recursion, rather
+            // than binding every trace to particular instances of its closures.
+            let self_load = load
+                && code.has_flags(CodeFlags::JS)
+                && rec.inlined_function().is_none()
+                && rec.generator().is_none()
+                && cell_contents(cell) == Some(frame_function_value(rec));
+            if func.is_const() || self_load {
+                if self_load {
+                    calls::guard_identity(rec, func, frame_function_value(rec))?;
+                }
+                return Ok(Some((rec.kobj(cell)?, cell)));
+            }
             let closure = rec.emit(
                 IrOp::FLOAD,
                 IrType::TUPLE,
@@ -2491,7 +2572,7 @@ fn cell_ref(rec: &mut Recorder, index: usize) -> RecResult<Option<(IrRef, Value)
 /// `CELL_REF A, D`: the cell itself (a frame slot's cell, or the frame function's closure
 /// entry) to A; anything else through `CALLG`.
 pub(super) fn cell_reference(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    let Some((cell, _)) = cell_ref(rec, insn.d as usize)? else {
+    let Some((cell, _)) = cell_ref(rec, insn.d as usize, false)? else {
         return generic::callg(rec, insn);
     };
     rec.set(insn.a, cell);
@@ -2519,7 +2600,7 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     .count();
     let count = inputs + spec.cells as usize;
     if count > 2 || Gc::<vm::code::Code>::downcast(code_k).is_none()
-        || vm::tracemalloc::is_tracing()
+        || runtime(rec).heap().alloc_observed()
     {
         return generic::callg(rec, insn);
     }
@@ -2558,25 +2639,36 @@ fn cell_contents(cell: Value) -> Option<Value> {
     Gc::<vm::cell::ClosureCell>::downcast(cell).map(|cell| cell.get())
 }
 
-/// `LOAD_CELL A, D`: `FLOAD cell.contents` + `NE UNBOUND`; an empty cell (which raises)
-/// through `CALLG`.
+/// `LOAD_CELL A, D`: load the live cell contents and guard against an empty cell, or
+/// guard the loaded identity for self recursion. An observed empty cell runs through `CALLG`.
 pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    let Some((cell, value)) = cell_ref(rec, insn.d as usize)? else {
+    let Some((cell, value)) = cell_ref(rec, insn.d as usize, true)? else {
         return generic::callg(rec, insn);
     };
-    if cell_contents(value).is_none_or(Value::is_unbound) {
+    let Some(value) = cell_contents(value).filter(|value| !value.is_unbound()) else {
         return generic::callg(rec, insn);
-    }
+    };
     let contents = rec.emit(IrOp::FLOAD, IrType::VAL, cell.0, Field::CellContents as u16)?;
-    let unbound = kval(rec, Value::UNBOUND)?;
-    rec.guard(IrOp::NE, contents, unbound)?;
-    rec.set(insn.a, contents);
+    let result = if cell.is_const()
+        && rec.code().has_flags(CodeFlags::JS)
+        && value == frame_function_value(rec)
+    {
+        // A reassignment (including Python's `cell_contents`) exits before the load.
+        // This does not guard the callee's code: that remains the call site's job.
+        calls::guard_identity(rec, contents, value)?;
+        rec.kobj(value)?
+    } else {
+        let unbound = kval(rec, Value::UNBOUND)?;
+        rec.guard(IrOp::NE, contents, unbound)?;
+        contents
+    };
+    rec.set(insn.a, result);
     Ok(())
 }
 
 /// `STORE_CELL A, D`: `FSTORE cell.contents` + `OBAR cell`.
 pub(super) fn store_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    let Some((cell, value)) = cell_ref(rec, insn.a)? else {
+    let Some((cell, value)) = cell_ref(rec, insn.a, false)? else {
         return generic::callg(rec, insn);
     };
     if cell_contents(value).is_none() {
@@ -2603,6 +2695,8 @@ pub(super) fn list_append(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// Append to an exact list. Specialize both ways: a trace recorded when the list is full
 /// calls the growing helper, but exits before it if the list has room on a later execution.
+/// Sparse bitmap bits past the logical length are always clear (present), so publishing
+/// the next slot, unlike overwriting an existing slot, requires no bitmap update.
 pub(super) fn append(rec: &mut Recorder, list: Value, items: IrRef, item: IrRef) -> RecResult<()> {
     let room = Gc::<List>::exact(list).is_some_and(|list| list::len(list) < list::capacity(list));
     let length = seq_len(rec, Seq::List, items)?;
@@ -2627,6 +2721,7 @@ pub(super) fn append(rec: &mut Recorder, list: Value, items: IrRef, item: IrRef)
 /// For both this and in-capacity append, if a sort is active, obtaining nonzero capacity
 /// since the sort emptied the list already marked it modified (`objects::list::sort`).
 pub(super) fn pop_last(rec: &mut Recorder, items: IrRef) -> RecResult<IrRef> {
+    guard_dense_list(rec, items)?;
     let length = seq_len(rec, Seq::List, items)?;
     let zero = ki64(rec, 0)?;
     rec.guard(IrOp::NE, length, zero)?;
@@ -3644,6 +3739,7 @@ fn fuse_reverse_store(
     rec.fuse_previous(|rec| {
         let [seq, start, stop] = source_refs(rec, &source)?;
         let seq = slice_typed(rec, seq, IrType::LIST)?;
+        guard_dense_list(rec, seq)?;
         let sorting = rec.emit(IrOp::FLOAD, IrType::U8, seq.0, Field::ListSorting as u16)?;
         let zero = ir_ok(rec.ir().k32(IrType::U8, 0))?;
         rec.guard(IrOp::EQ, sorting, zero)?;
@@ -3754,6 +3850,7 @@ pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             // `l[a:b] = l[a:b][::-1]` with the reversed copy dying here: one in-place reversal.
             if count == 2
                 && let Some(list) = Gc::<List>::exact(rec.value(list_slot))
+                && !list::has_holes(list)
                 && fuse_reverse_store(
                     rec,
                     target,

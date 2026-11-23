@@ -472,7 +472,7 @@ slot to `None`, and stores the decremented length. Removing the reference does n
 barrier. The empty-list guard exits before the call so the interpreter raises `IndexError`;
 indexed pop and subclass methods do not use this path.
 
-**Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ` stay single guarded
+**Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ`/`NEWJSDICT` stay single guarded
 instructions (§6.2), and the backend may inline the GC's size-class cursor bump in their
 lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets exported by
 `gc`:
@@ -487,7 +487,9 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
 - **Initialise:** set every traced payload word before the next GC point, since slots are not
   zeroed. For a tuple, `len` plus `None` items. For a list of at most `INLINE_MAX` items, the
   struct words `objects::list::fresh_layout` gives (the items pointer is the object's address
-  plus the inline area's offset) and `None` inline items. For an instance, exactly what
+  plus the inline area's offset) and `None` inline items. A compact `NEWJSDICT` holds its
+  frozen literal template and a private inline value window. Its entries pointer addresses
+  that window; the lookup table belongs to the template. For an instance, exactly what
   `alloc_object` does (`objects::instance::fresh_layout`/`fresh_aux`): `hdr.aux` with the
   capacity, limit and bound count, the bound inline slots `None`, every trailing field
   `UNBOUND`. Both backends implement it (`asm::inline_alloc_plan`, `arm64::inline_alloc`,
@@ -1359,11 +1361,11 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 74 `UNBOX_WIDE` | `unbox_wide` | `(x)` | i64 | pure | the wide int (§2.1) of an exact int `x`: an immediate's value, or an inline `BigInt` that fits 64 bits; `i64::MIN` otherwise (also for -2**63, which then takes the boxed path), guarded `NE r KI64 MIN` on the snapshot before the instruction that reads the slot (`access::load_wide`) |
 | 75 `LIST_CONCAT` | `list_concat` | `(th, a, b)` | val | ALLOC RAISE | `a + b` of two exact lists (kinds guarded): the new list, or `ERR` (`ERRCHK`) |
 | 76 `FEED_INT_SUM` | `feed_int_sum` | `(g)` | ptr | pure | stable address of the generator's consuming `IntSum`, or zero for another consumer; the trace checks `active` before adding a signed-64-bit item |
-| 77 `STR_SPLIT_COUNT` | `str_split_count` | `(text, upper: i64)` | i64 | LOAD | number of whitespace-separated fields in an exact string, without constructing a list; negative when allocation tracing is active or `upper` was requested for non-ASCII text |
+| 77 `STR_SPLIT_COUNT` | `str_split_count` | `(text, upper: i64)` | i64 | pure | number of whitespace-separated fields in an exact string, without constructing a list; negative for other types or if `upper` was requested for non-ASCII text |
 | 78 `STR_PLAN_LEN` | `str_plan_len` | `(th, plan, p0, p1, p2, p3)` | i64 | LOAD | Code-point length of a supported format plan without rendering. Negative if a field, digit limit, or allocation observer needs ordinary formatting. |
 | 79 `LIST_ITEMS_MATCH` | `list_items_match` | `(list, expected_tuple)` | i64 | LOAD | Match the complete sequence of element identities against the trace-rooted tuple, without Python equality. |
 | 80 `STR_COPY` | `str_copy` | `(th, template)` | val | ALLOC | Fresh exact string for an unsunk `NEWSTR`; `MISSING` on allocation failure. |
-| 81 `ALLOCS_OBSERVED` | `allocs_observed` | `()` | i64 | LOAD | Nonzero when Python allocation tracing makes elision observable. |
+| 81 `ALLOC_JS_DICT` | `alloc_js_dict` | `(th, template)` | val | ALLOC | Allocate a compact exact dict from its immutable template, with values initialized to `None`; `MISSING` on failure. |
 | 83 `SEQ_FOLD` | `seq_fold` | `(xs, op: i64)` | val | LOAD | `min` (op 0), `max` (1) or `sum` (2) of an exact list or tuple, without Python: all items immediate ints (or, for `min`/`max`, all floats; `item < best` / `item > best`, the first wins ties), an int sum within the immediate range; else `MISSING`, guarded `NE MISSING` by the recorder |
 | 84 `LIST_BARRIER` | `list_barrier` | `(th, list, index: i64)` | nil | STORE | remember the appended or overwritten list slot |
 | 85 `DICT_BARRIER` | `dict_barrier` | `(th, dict, index: i64)` | nil | STORE | remember an overwritten ordered entry |
@@ -1496,6 +1498,11 @@ replace both calls with `STR_SPLIT_COUNT`; partial traces retain real intermedia
 immediately preceding exact `str.upper` can also be dropped for ASCII: it preserves word
 boundaries. Guards resume at the original producer, so a non-ASCII input still performs
 Unicode uppercasing before splitting.
+
+Before an observer-sensitive elision, the trace guards a volatile byte load of the shared
+heap's allocation-observer flag against zero. The heap outlives the trace. Neither a
+record-time check nor an earlier guard (even in the same loop) substitutes for that load:
+an intervening call or poll can enable observation after the trace was installed.
 
 For repeated joins of exact strings, a specialization may reuse the joined **contents**,
 not a Python string's **identity**. A mutable input sequence needs a contents guard;

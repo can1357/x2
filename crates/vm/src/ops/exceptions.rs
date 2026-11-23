@@ -5,7 +5,7 @@
 )]
 
 use abi::{Ctl, St, Thread, Value};
-use compiler::opflags::{ASSERT_NO_MESSAGE, RAISE_CAUSE, RAISE_EXC};
+use compiler::opflags::{ASSERT_NO_MESSAGE, RAISE_CAUSE, RAISE_EXC, RAISE_JS};
 use objects::{Exc, to_abi};
 
 use crate::dunder;
@@ -207,6 +207,13 @@ pub unsafe extern "C" fn raise_slow(
         return to_abi(Err(vm
             .rt
             .raise(Exc::RuntimeError, "No active exception to reraise")));
+    }
+    if flags & RAISE_JS != 0 {
+        let result = crate::js_runtime::wrap_thrown_value(&mut vm.rt, exception);
+        return to_abi(match result {
+            Ok(exception) => Err(vm.rt.raise_value(exception)),
+            Err(raised) => Err(raised),
+        });
     }
     let cause = (flags & RAISE_CAUSE != 0).then_some(cause);
     to_abi(exc::raise_exception(vm, exception, cause))

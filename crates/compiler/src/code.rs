@@ -139,6 +139,8 @@ bit_flags! {
         JS = 0x1000_0000,
         /// `JavaScript` code with its own `this` binding in a frame slot (not an arrow function).
         JS_THIS = 0x2000_0000,
+        /// An ordinary synchronous `JavaScript` function declaration or expression usable with `new`.
+        JS_CONSTRUCTABLE = 0x4000_0000,
     }
 }
 
@@ -366,6 +368,7 @@ pub enum Constant {
 /// The functions are native callables invoked with `CALL`; they mirror CPython's
 /// `CALL_INTRINSIC_*` operations that have no opcode here.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
 pub enum Intrinsic {
     /// The `StopAsyncIteration` class, for the `async for` exit handler.
     StopAsyncIteration,
@@ -393,14 +396,22 @@ pub enum Intrinsic {
     JsDeleteProp,
     /// `js_enum_keys(object)`: the enumerable string keys `for … in` visits.
     JsEnumKeys,
-    /// `js_throw_wrap(value)`: wraps a thrown `JavaScript` value as an exception.
-    JsThrowWrap,
+    /// Selects a constructor's object return or the receiver it initialized.
+    JsConstructorResult,
     /// `js_unwrap_exc(exception)`: the `JavaScript` value a caught exception carries.
     JsUnwrapExc,
     /// `js_object_rest(object, excluded_keys)`: the object of an object-rest pattern.
     JsObjectRest,
     /// `js_import(specifier)`: a `TypeScript`/`JavaScript` module import.
     JsImport,
+    /// JS iteration, destructuring and control-flow operations emitted by the TS compiler.
+    JsControl,
+    /// Copies the enumerable own properties of a spread operand into a fresh literal.
+    JsObjectSpread,
+    /// Defines an own data or accessor property in a JavaScript object literal.
+    JsObjectDefine,
+    /// Applies an object literal's `__proto__` initializer without a global lookup.
+    JsObjectWithProto,
 }
 
 impl Constant {
@@ -430,8 +441,20 @@ impl Constant {
 pub enum CellSource {
     /// A cell this frame owns, kept in frame slot `.0` (created by `MAKE_CELL`).
     Slot(u32),
+    /// A captured JS loop binding: a raw value until its cell is requested by `CELL_REF`.
+    LazySlot(u32),
     /// Entry `.0` of the running function's closure tuple.
     Closure(u32),
+}
+
+impl CellSource {
+    /// The frame slot of an owned cell or lazy binding, if any.
+    pub const fn local_slot(self) -> Option<u32> {
+        match self {
+            Self::Slot(slot) | Self::LazySlot(slot) => Some(slot),
+            Self::Closure(_) => None,
+        }
+    }
 }
 
 /// A cell or free variable of a code unit.

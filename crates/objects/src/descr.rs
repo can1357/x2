@@ -505,6 +505,9 @@ fn call_def_impl<const FROM_FRAME: bool>(
         NativeFn::NoArgs(f) if args.is_empty() => f(rt, self_),
         NativeFn::OneArg(f) if args.len() == 1 => f(rt, self_, args[0]),
         NativeFn::OneArgWithFrameOrigin(f) if args.len() == 1 => f(rt, self_, args[0], FROM_FRAME),
+        NativeFn::JsNoArgs(f) => f(rt, self_),
+        NativeFn::JsOneArg(f) => f(rt, self_, js_arg(args, 0)),
+        NativeFn::JsTwoArgs(f) => f(rt, self_, js_arg(args, 0), js_arg(args, 1)),
         NativeFn::Positional { min, max, f }
             if args.len() >= usize::from(min)
                 && (max == NativeFn::VARARGS || args.len() <= usize::from(max)) =>
@@ -957,6 +960,9 @@ fn invoke<const FROM_FRAME: bool>(
         NativeFn::NoArgs(f) if given == 0 => f(rt, self_),
         NativeFn::OneArg(f) if given == 1 => f(rt, self_, args[0]),
         NativeFn::OneArgWithFrameOrigin(f) if given == 1 => f(rt, self_, args[0], FROM_FRAME),
+        NativeFn::JsNoArgs(f) => f(rt, self_),
+        NativeFn::JsOneArg(f) => f(rt, self_, js_arg(args, 0)),
+        NativeFn::JsTwoArgs(f) => f(rt, self_, js_arg(args, 0), js_arg(args, 1)),
         NativeFn::NoArgs(_) => invoke_error(rt, callee, style, given, InvokeError::NoArgs),
         NativeFn::OneArg(_) | NativeFn::OneArgWithFrameOrigin(_) => {
             invoke_error(rt, callee, style, given, InvokeError::OneArg)
@@ -976,6 +982,11 @@ fn invoke<const FROM_FRAME: bool>(
         }
         NativeFn::Keywords(_) | NativeFn::Foreign(_) => unreachable!("handled above"),
     }
+}
+
+#[inline(always)]
+fn js_arg(args: &[Value], index: usize) -> Value {
+    args.get(index).copied().unwrap_or(Value::UNDEFINED)
 }
 
 enum InvokeError {

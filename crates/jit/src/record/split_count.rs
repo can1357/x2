@@ -112,7 +112,7 @@ pub(super) fn producer(
         // The `split` inside the already eligible `upper().split()` group.
         return Ok(());
     }
-    if vm::tracemalloc::is_tracing() {
+    if runtime(rec).heap().alloc_observed() {
         return Ok(());
     }
     if upper {
@@ -174,10 +174,10 @@ pub(super) fn consume(
         .filter(|&text| !plan.upper || string::is_ascii(text))
         .and_then(|text| i64::try_from(string::split_word_count(text)).ok())
         .and_then(Value::int);
+    // Both paths drop allocations. Guard at the producer even when an earlier join
+    // already checked: Python may have installed an observer in between.
+    helpers::guard_unobserved_allocs(rec)?;
     let count = if let Some(fixed) = fixed {
-        // This guard belongs here, even if an earlier join already checked: Python may
-        // start observing allocations before calling upper/split.
-        helpers::guard_unobserved_allocs(rec)?;
         rec.constant(fixed)?
     } else {
         let upper = rec.ki64(i64::from(plan.upper))?;

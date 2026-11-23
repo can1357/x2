@@ -13,7 +13,8 @@ use crate::code::{CellSource, CodeFlags, CodeUnit, IterSite, PositionEntry};
 use crate::live::live_sets;
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_EAGER, IMPORT_LAZY, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK,
-    JS_BR_CMP_SENSE_BIT, JS_BR_IF_TRUE, MAKE_CELL_KEEP, SUPER_TWO_ARGS, YIELD_DELEGATED,
+    JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
+    JS_BR_IF_TRUE, MAKE_CELL_KEEP, SUPER_TWO_ARGS, YIELD_DELEGATED,
 };
 use repr::ConstantRepr;
 pub use repr::Text;
@@ -100,6 +101,7 @@ fn write_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
             write!(out, "U{i} {} ", Text(code.name(cell.name)))?;
             match cell.source {
                 CellSource::Slot(slot) => write!(out, "slot r{slot}")?,
+                CellSource::LazySlot(slot) => write!(out, "lazy slot r{slot}")?,
                 CellSource::Closure(index) => write!(out, "closure {index}")?,
             }
         }
@@ -257,6 +259,7 @@ impl fmt::Display for CodeFlags {
             (Self::METHOD, "METHOD"),
             (Self::JS, "JS"),
             (Self::JS_THIS, "JS_THIS"),
+            (Self::JS_CONSTRUCTABLE, "JS_CONSTRUCTABLE"),
         ] {
             if self.contains(flag) {
                 if !first {
@@ -352,7 +355,13 @@ pub fn write_instruction<L: Listing + ?Sized>(
     } else {
         write!(out, "{line:5}")?;
     }
-    write!(out, "  {}", op.name())?;
+    let c = wide.map_or_else(|| core.c(), Wide::c);
+    let mnemonic = match op {
+        Op::JS_BINOP_K if words[pc - 1].bits() & JS_BINOP_K_LEFT != 0 => "JS_BINOP_KV",
+        Op::JS_BR_CMP if c as u32 & JS_BR_CMP_CONST != 0 => "JS_BR_CMP_K",
+        _ => op.name(),
+    };
+    write!(out, "  {mnemonic}")?;
     let a = wide.map_or_else(|| core.a(), Wide::a);
     let mut first = true;
     let mut site = None;
@@ -377,11 +386,12 @@ pub fn write_instruction<L: Listing + ?Sized>(
         }
         Ok(())
     };
-    match op.info().operands {
-        Operands::Abc { a: ar, b, c } => {
+    match op.operands_for_c(c as u32) {
+        Operands::Abc { a: ar, b: br, c: cr } => {
+            let b = wide.map_or_else(|| core.b(), Wide::b);
             field(ar, a as i64)?;
-            field(b, wide.map_or_else(|| core.b(), Wide::b) as i64)?;
-            field(c, wide.map_or_else(|| core.c(), Wide::c) as i64)?;
+            field(br, b as i64)?;
+            field(cr, c as i64)?;
         }
         Operands::Ad { a: ar, d } => {
             field(ar, a as i64)?;
@@ -468,7 +478,12 @@ impl<L: Listing + ?Sized> fmt::Display for OperandRepr<'_, L> {
 fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
     match op.canonical() {
         Op::LOAD_BOOL | Op::RERAISE => write!(f, "{value}"),
-        Op::MAKE_CELL => f.write_str(if value == MAKE_CELL_KEEP { "KEEP" } else { "0" }),
+        Op::MAKE_CELL => f.write_str(match value {
+            MAKE_CELL_KEEP => "KEEP",
+            2 => "LAZY_EMPTY",
+            3 => "LAZY_NEXT",
+            _ => "0",
+        }),
         Op::RESUME => f.write_str("START"),
         Op::YIELD => f.write_str(if value == YIELD_DELEGATED {
             "DELEGATED"
@@ -479,6 +494,7 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
             0 => "0",
             1 => "EXC",
             3 => "EXC|CAUSE",
+            5 => "EXC|JS",
             _ => unreachable!("valid raise flags"),
         }),
         Op::ASSERT_FAIL => f.write_str(if value == 0 { "0" } else { "NO_MESSAGE" }),
@@ -541,10 +557,14 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
                 "GE",
                 "IN",
                 "INSTANCEOF",
-            ][value as usize],
+                "PREPARE_KEY",
+            ][(value & !JS_BINOP_K_LEFT) as usize],
         ),
         Op::JS_UNARY => f.write_str(
-            ["POS", "NEG", "BITNOT", "NOT", "BOOL", "TYPEOF", "TOSTRING"][value as usize],
+            [
+                "POS", "NEG", "BITNOT", "NOT", "BOOL", "TYPEOF", "TOSTRING", "TONUMERIC", "INC",
+                "DEC",
+            ][value as usize],
         ),
         Op::JS_BR_TRUTHY => f.write_str(if value == JS_BR_IF_TRUE {
             "IF_TRUE"
@@ -553,13 +573,15 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
         }),
         Op::JS_BR_CMP => write!(
             f,
-            "{}|{}",
-            ["SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE"][(value >> 1) as usize],
+            "{}|{}{}",
+            ["SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE"]
+                [((value & JS_BR_CMP_MAX) >> 1) as usize],
             if value & JS_BR_CMP_SENSE_BIT == 0 {
                 "IfFalse"
             } else {
                 "IfTrue"
-            }
+            },
+            if value & JS_BR_CMP_CONST_LEFT == 0 { "" } else { "|KLeft" }
         ),
         _ => unreachable!("flag formatting covers every flag-bearing opcode"),
     }

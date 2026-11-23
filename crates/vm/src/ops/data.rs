@@ -65,32 +65,39 @@ pub unsafe fn DELETE_LOCAL(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Next
 }
 
-/// Resolves a cell from its local slot or the running function's closure tuple.
+/// Resolves a cell, or a lazy JS binding's raw slot value and index.
 ///
 /// # Safety
 /// Handler-body contract; `index` is a verified cell descriptor index.
 #[inline(always)]
-unsafe fn resolve_cell(st: &St, index: usize) -> Gc<ClosureCell> {
+unsafe fn resolve_cell(st: &St, index: usize) -> (Value, Option<usize>) {
     // SAFETY: the K block and cell index belong to the verified running code.
     let code = unsafe { running_code(st) };
     // SAFETY: index is a verified U operand (H3).
     let source = unsafe { code.cells().get_unchecked(index) }.source;
-    // Unchecked unwraps: a panic branch would give every cell handler a stack frame.
-    let value = match source {
-        // SAFETY: the descriptor's local slot contains its MAKE_CELL result.
-        CellSource::Slot(slot) => unsafe { st.r(slot as usize) },
+    match source {
+        // SAFETY: both local descriptors refer to a verified slot.
+        CellSource::Slot(slot) => (unsafe { st.r(slot as usize) }, None),
+        CellSource::LazySlot(slot) => (unsafe { st.r(slot as usize) }, Some(slot as usize)),
         CellSource::Closure(index) => {
-            // SAFETY: every running frame has an exact function in its header, whose closure
-            // is a tuple holding one cell per free-variable descriptor of its code.
+            // SAFETY: the running function holds one cell per free-variable descriptor.
             unsafe {
                 let function = frame_function(header(st.base, FUNC_SLOT));
                 let closure = Gc::<Tuple>::exact(function.closure()).unwrap_unchecked();
-                tuple::item_at(closure, index as usize).unwrap_unchecked()
+                (tuple::item_at(closure, index as usize).unwrap_unchecked(), None)
             }
         }
-    };
-    // SAFETY: both sources hold a cell for a verified descriptor (see above).
-    unsafe { Gc::<ClosureCell>::downcast(value).unwrap_unchecked() }
+    }
+}
+
+#[inline(always)]
+fn contents(raw: Value, lazy: Option<usize>) -> Value {
+    if lazy.is_some() {
+        Gc::<ClosureCell>::downcast(raw).map_or(raw, |cell| cell.get())
+    } else {
+        // SAFETY: the verified non-lazy descriptor reads an initialized cell.
+        unsafe { Gc::<ClosureCell>::downcast(raw).unwrap_unchecked() }.get()
+    }
 }
 
 /// `LOAD_CELL A, D`: reads a local cell or a free variable.
@@ -100,7 +107,8 @@ unsafe fn resolve_cell(st: &St, index: usize) -> Gc<ClosureCell> {
 #[inline(always)]
 pub unsafe fn LOAD_CELL(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: D is a verified U operand.
-    let value = unsafe { resolve_cell(st, o.d()) }.get();
+    let (raw, lazy) = unsafe { resolve_cell(st, o.d()) };
+    let value = contents(raw, lazy);
     if value.is_unbound() {
         let _ = slow!(st, o, cell_error(st.th, o.d()));
         return Ctl::Raise;
@@ -117,7 +125,21 @@ pub unsafe fn LOAD_CELL(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 pub unsafe fn STORE_CELL(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A is a verified U operand and D a verified register (H1).
-    let (cell, value) = unsafe { (resolve_cell(st, o.a()), st.r(o.d())) };
+    let ((raw, lazy), value) = unsafe { (resolve_cell(st, o.a()), st.r(o.d())) };
+    if let Some(slot) = lazy
+        && Gc::<ClosureCell>::downcast(raw).is_none()
+    {
+        let value = if Gc::<ClosureCell>::downcast(value).is_some() {
+            slow!(st, o, super::calls::make_cell(st.th, value))
+        } else {
+            value
+        };
+        // SAFETY: the lazy descriptor's local slot is verified.
+        unsafe { st.w(slot, value) };
+        return Ctl::Next;
+    }
+    // SAFETY: normal descriptors and boxed lazy descriptors both hold a cell.
+    let cell = unsafe { Gc::<ClosureCell>::downcast(raw).unwrap_unchecked() };
     // SAFETY: th is the running runtime; set only stores and runs the nonallocating barrier.
     let rt = unsafe { Rt::from_thread(st.th) };
     cell::set(rt, cell, value);
@@ -131,11 +153,20 @@ pub unsafe fn STORE_CELL(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 pub unsafe fn DELETE_CELL(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A is a verified U operand.
-    let cell = unsafe { resolve_cell(st, o.a()) };
-    if cell.is_empty() {
+    let (raw, lazy) = unsafe { resolve_cell(st, o.a()) };
+    if contents(raw, lazy).is_unbound() {
         let _ = slow!(st, o, cell_error(st.th, o.a()));
         return Ctl::Raise;
     }
+    if let Some(slot) = lazy
+        && Gc::<ClosureCell>::downcast(raw).is_none()
+    {
+        // SAFETY: the lazy descriptor's local slot is verified.
+        unsafe { st.w(slot, Value::UNBOUND) };
+        return Ctl::Next;
+    }
+    // SAFETY: normal descriptors and boxed lazy descriptors both hold a cell.
+    let cell = unsafe { Gc::<ClosureCell>::downcast(raw).unwrap_unchecked() };
     // SAFETY: th is the running runtime; the barrier cannot allocate or run Python.
     let rt = unsafe { Rt::from_thread(st.th) };
     cell::set(rt, cell, Value::UNBOUND);
@@ -190,6 +221,14 @@ fn local_message(name: Value) -> String {
     )
 }
 
+fn js_tdz(rt: &mut Rt, name: Value) -> objects::Raised {
+    let name = Gc::<Str>::exact(name).expect("code variable name");
+    crate::js_runtime::throw(
+        rt, &crate::js_runtime::JS_REFERENCE_ERROR_TYPE, Exc::NameError,
+        format_args!("Cannot access '{}' before initialization", *name),
+    )
+}
+
 /// Raises the name-aware error for an unbound local slot.
 ///
 /// # Safety
@@ -201,7 +240,12 @@ pub unsafe extern "C" fn local_error(th: *mut Thread, slot: usize) -> u64 {
     let rt = unsafe { Rt::from_thread(th) };
     // SAFETY: the published frame has an exact function.
     let function = unsafe { frame_function(header(rt.th.base, FUNC_SLOT)) };
-    let message = local_message(function.code().slot_name(slot));
+    let code = function.code();
+    let name = code.slot_name(slot);
+    if code.has_flags(compiler::CodeFlags::JS) {
+        return to_abi(Err(js_tdz(rt, name)));
+    }
+    let message = local_message(name);
     to_abi(Err(rt.raise(Exc::UnboundLocalError, message)))
 }
 
@@ -220,8 +264,11 @@ pub unsafe extern "C" fn cell_error(th: *mut Thread, index: usize) -> u64 {
     // SAFETY: index is a verified U operand of the published instruction.
     let descriptor = unsafe { *code.cells().get_unchecked(index) };
     let name = code.name_at(descriptor.name);
+    if code.has_flags(compiler::CodeFlags::JS) {
+        return to_abi(Err(js_tdz(rt, name)));
+    }
     let (exception, message) = match descriptor.source {
-        CellSource::Slot(_) => (Exc::UnboundLocalError, local_message(name)),
+        CellSource::Slot(_) | CellSource::LazySlot(_) => (Exc::UnboundLocalError, local_message(name)),
         CellSource::Closure(_) => {
             let name = Gc::<Str>::downcast(name).expect("code variable names are strings");
             (

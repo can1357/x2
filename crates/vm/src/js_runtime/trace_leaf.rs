@@ -1,0 +1,310 @@
+//! Exact native definitions and no-callback entry points for JS trace leaves.
+
+use abi::Value;
+use objects::descr::{NativeEntry, native_entry};
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::{Gc, MethodDef, PyResult, Rt};
+
+use super::{collections, globals, protos};
+
+/// A supported JS builtin, identified by its immutable definition, not a property name.
+#[allow(missing_docs)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum JsLeaf {
+    Sqrt,
+    Sin,
+    Cos,
+    Floor,
+    Abs,
+    Min,
+    Max,
+    Imul,
+    Clz32,
+    Trunc,
+    Fround,
+    ArrayPush,
+    ArrayPop,
+    ArrayJoin,
+    ArraySlice,
+    ArrayIndexOf,
+    StringCharCodeAt,
+    StringCodePointAt,
+    StringIndexOf,
+    StringSlice,
+    ObjectKeys,
+    ObjectHasOwn,
+    ObjectHasOwnProperty,
+    MapGet,
+    MapSet,
+    MapHas,
+    SetAdd,
+    SetHas,
+    SetDelete,
+}
+
+impl JsLeaf {
+    /// Recognizes a leaf on an actual native callable (including a collection descriptor).
+    pub fn of(callee: Value) -> Option<Self> {
+        let def = match native_entry(callee)? {
+            NativeEntry::Bound { def, .. } | NativeEntry::Unbound { def, .. } => def,
+        };
+        use JsLeaf::*;
+        let in_table = |defs: &'static [MethodDef]| {
+            defs.as_ptr_range().contains(&core::ptr::from_ref(def))
+        };
+        Some(if in_table(globals::MATH_FUNCTIONS) {
+            match def.name {
+                "sqrt" => Sqrt,
+                "sin" => Sin,
+                "cos" => Cos,
+                "floor" => Floor,
+                "abs" => Abs,
+                "min" => Min,
+                "max" => Max,
+                "imul" => Imul,
+                "clz32" => Clz32,
+                "trunc" => Trunc,
+                "fround" => Fround,
+                _ => return None,
+            }
+        } else if in_table(globals::OBJECT_STATICS) {
+            match def.name {
+                "keys" => ObjectKeys,
+                "hasOwn" => ObjectHasOwn,
+                _ => return None,
+            }
+        } else if in_table(protos::ARRAY_METHODS) {
+            match def.name {
+                "push" => ArrayPush,
+                "pop" => ArrayPop,
+                "join" => ArrayJoin,
+                "slice" => ArraySlice,
+                "indexOf" => ArrayIndexOf,
+                _ => return None,
+            }
+        } else if in_table(protos::STRING_METHODS) {
+            match def.name {
+                "charCodeAt" => StringCharCodeAt,
+                "codePointAt" => StringCodePointAt,
+                "indexOf" => StringIndexOf,
+                "slice" => StringSlice,
+                _ => return None,
+            }
+        } else if in_table(protos::OBJECT_METHODS) && def.name == "hasOwnProperty" {
+            ObjectHasOwnProperty
+        } else if in_table(collections::MAP_METHODS) {
+            match def.name {
+                "get" => MapGet,
+                "set" => MapSet,
+                "has" => MapHas,
+                _ => return None,
+            }
+        } else if in_table(collections::SET_METHODS) {
+            match def.name {
+                "add" => SetAdd,
+                "has" => SetHas,
+                "delete" => SetDelete,
+                _ => return None,
+            }
+        } else {
+            return None;
+        })
+    }
+
+    /// The builtin's ordinary positional receiver (unlike bound collection descriptors).
+    pub const fn takes_positional_this(self) -> bool {
+        use JsLeaf::*;
+        matches!(self, ArrayPush | ArrayPop | ArrayJoin | ArraySlice | ArrayIndexOf
+            | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
+            | ObjectHasOwnProperty)
+    }
+
+    /// Whether the operation uses an exact Map or Set receiver's storage.
+    pub const fn collection(self) -> bool {
+        use JsLeaf::*;
+        matches!(self, MapGet | MapSet | MapHas | SetAdd | SetHas | SetDelete)
+    }
+
+    /// Number of arguments examined (not including the receiver). `None` is truly variadic.
+    pub const fn arg_limit(self) -> Option<usize> {
+        use JsLeaf::*;
+        match self {
+            Min | Max | ArrayPush => None,
+            ArrayPop => Some(0),
+            Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringSlice | ObjectHasOwn
+            | MapSet => Some(2),
+            _ => Some(1),
+        }
+    }
+
+    /// Whether a fixed-arity call currently qualifies, without executing or allocating.
+    pub fn accepts(self, rt: &Rt, receiver: Value, a0: Value, a1: Value) -> bool {
+        use JsLeaf::*;
+        match self {
+            Sqrt | Sin | Cos | Floor | Abs | Clz32 | Trunc | Fround => plain(a0),
+            Imul => plain(a0) && plain(a1),
+            ArrayPush => receiver.is_list(),
+            ArrayPop => dense_list(receiver).is_some(),
+            ArraySlice => dense_list(receiver).is_some() && plain(a0) && plain(a1),
+            ArrayIndexOf => dense_list(receiver).is_some() && plain(a1),
+            ArrayJoin => plain(a0) && dense_list(receiver).is_some_and(|items| {
+                (0..list::len(items)).all(|i| plain(list::item_at(items, i).expect("in bounds")))
+            }),
+            StringCharCodeAt | StringCodePointAt => receiver.is_str() && plain(a0),
+            StringIndexOf | StringSlice => receiver.is_str() && plain(a0) && plain(a1),
+            ObjectKeys => own_keys_supported(a0),
+            ObjectHasOwn | ObjectHasOwnProperty => {
+                let (object, key) = if self == ObjectHasOwn { (a0, a1) } else { (receiver, a0) };
+                match Gc::<Dict>::exact(object) {
+                    Some(storage) => key.is_str() && dict::lookup_fast(rt, storage, key).is_some(),
+                    None => (dense_list(object).is_some() || plain(object)) && plain(key)
+                        && !(self == ObjectHasOwn && (object.is_none() || object.is_undefined())),
+                }
+            }
+            MapGet | MapHas | MapSet | SetAdd | SetHas | SetDelete => {
+                let map = matches!(self, MapGet | MapHas | MapSet);
+                collections::trace_storage(rt, receiver, map)
+                    .is_some_and(|storage| collections::trace_probe(rt, storage, a0).is_some())
+            }
+            Min | Max => false,
+        }
+    }
+
+    /// Calls an eligible fixed leaf directly. `UNBOUND` declines before the first effect.
+    pub fn run(self, rt: &mut Rt, receiver: Value, a0: Value, a1: Value) -> PyResult<Value> {
+        use JsLeaf::*;
+        if self.collection() {
+            return self.run_collection(rt, receiver, a0, a1);
+        }
+        if matches!(self, ObjectHasOwn | ObjectHasOwnProperty) {
+            let (object, key) = if self == ObjectHasOwn { (a0, a1) } else { (receiver, a0) };
+            if let Some(storage) = Gc::<Dict>::exact(object) {
+                return Ok(if key.is_str() {
+                    dict::lookup_fast(rt, storage, key)
+                        .map_or(Value::UNBOUND, |value| Value::from_bool(value.is_some()))
+                } else {
+                    Value::UNBOUND
+                });
+            }
+            if self.accepts(rt, receiver, a0, a1) {
+                return protos::has_own(rt, object, key).map(Value::from_bool);
+            }
+            return Ok(Value::UNBOUND);
+        }
+        if !self.accepts(rt, receiver, a0, a1) {
+            return Ok(Value::UNBOUND);
+        }
+        let args = [a0, a1];
+        let method = [receiver, a0, a1];
+        match self {
+            Sqrt => globals::math_sqrt(rt, Value::NONE, &args),
+            Sin => globals::math_sin(rt, Value::NONE, &args),
+            Cos => globals::math_cos(rt, Value::NONE, &args),
+            Floor => globals::math_floor(rt, Value::NONE, &args),
+            Abs => globals::math_abs(rt, Value::NONE, &args),
+            Imul => globals::math_imul(rt, Value::NONE, &args),
+            Clz32 => globals::math_clz32(rt, Value::NONE, &args),
+            Trunc => globals::math_trunc(rt, Value::NONE, &args),
+            Fround => globals::math_fround(rt, Value::NONE, &args),
+            ArrayPop => protos::array_pop(rt, Value::NONE, &method),
+            ArrayJoin => protos::array_join(rt, Value::NONE, &method),
+            ArraySlice => protos::array_slice(rt, Value::NONE, &method),
+            ArrayIndexOf => protos::array_index_of(rt, Value::NONE, &method),
+            StringCharCodeAt => protos::string_char_code_at(rt, Value::NONE, &method),
+            StringCodePointAt => protos::string_code_point_at(rt, Value::NONE, &method),
+            StringIndexOf => protos::string_index_of(rt, Value::NONE, &method),
+            StringSlice => protos::string_slice(rt, Value::NONE, &method),
+            ObjectKeys => globals::object_keys(rt, Value::NONE, &args),
+            _ => unreachable!("fixed JS leaf"),
+        }
+    }
+
+    /// Executes a typed numeric leaf without a runtime borrow or allocation.
+    ///
+    /// The recorder uses this only for operations whose immediate int inputs can first go
+    /// through `f64` exactly (except floor/trunc of an int, which are kept in integer IR).
+    pub fn run_numeric(self, a0: f64) -> Value {
+        use JsLeaf::*;
+        match self {
+            Floor => super::number_value(a0.floor()),
+            Trunc => super::number_value(a0.trunc()),
+            Fround => Value::from_f64(f64::from(a0 as f32)),
+            _ => unreachable!("typed numeric JS leaf"),
+        }
+    }
+
+    /// A typed `Math.min` or `Math.max` step, shared with the interpreter.
+    pub fn extreme_step(self, best: f64, value: f64) -> f64 {
+        debug_assert!(matches!(self, Self::Min | Self::Max));
+        globals::extreme_step(best, value, self == Self::Max)
+    }
+
+    /// Executes a variadic leaf with the exact argument count, or declines before effects.
+    pub fn run_variadic(self, rt: &mut Rt, receiver: Value, args: &[Value]) -> PyResult<Value> {
+        if self == Self::ArrayPush {
+            return match Gc::<List>::exact(receiver) {
+                Some(items) => protos::array_push_items(rt, items, args),
+                None => Ok(Value::UNBOUND),
+            };
+        }
+        if !args.iter().copied().all(plain) {
+            return Ok(Value::UNBOUND);
+        }
+        match self {
+            Self::Min => globals::math_min(rt, Value::NONE, args),
+            Self::Max => globals::math_max(rt, Value::NONE, args),
+            _ => unreachable!("variadic JS leaf"),
+        }
+    }
+
+    fn run_collection(self, rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value> {
+        use JsLeaf::*;
+        let map = matches!(self, MapGet | MapHas | MapSet);
+        let Some(storage) = collections::trace_storage(rt, this, map) else {
+            return Ok(Value::UNBOUND);
+        };
+        Ok(match self {
+            MapGet => collections::trace_probe(rt, storage, key)
+                .map_or(Value::UNBOUND, |value| value.unwrap_or(Value::UNDEFINED)),
+            MapHas | SetHas => collections::trace_probe(rt, storage, key)
+                .map_or(Value::UNBOUND, |value| Value::from_bool(value.is_some())),
+            MapSet | SetAdd => {
+                let value = (self == MapSet).then_some(value);
+                let Some(result) = collections::trace_store(rt, storage, key, value) else {
+                    return Ok(Value::UNBOUND);
+                };
+                result?;
+                this
+            }
+            SetDelete => collections::trace_delete(rt, storage, key)
+                .map_or(Value::UNBOUND, Value::from_bool),
+            _ => unreachable!("collection JS leaf"),
+        })
+    }
+}
+
+/// A primitive whose ToNumber/ToString cannot invoke a JS or Python callback.
+pub const fn plain(value: Value) -> bool {
+    value.is_int_or_bool() || value.is_float() || value.is_none() || value.is_undefined()
+        || value.is_str() || value.is_bigint()
+}
+
+// A hole's inherited indexed property can run user code; the trace only reads own data.
+fn dense_list(value: Value) -> Option<Gc<List>> {
+    Gc::<List>::exact(value).filter(|&items| !list::has_holes(items))
+}
+
+fn own_keys_supported(value: Value) -> bool {
+    if let Some(storage) = Gc::<Dict>::exact(value) {
+        let mut cursor = 0;
+        while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+            if !plain(key) {
+                return false;
+            }
+        }
+        return true;
+    }
+    dense_list(value).is_some() || (plain(value) && !value.is_none() && !value.is_undefined())
+}

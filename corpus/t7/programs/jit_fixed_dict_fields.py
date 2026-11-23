@@ -59,6 +59,26 @@ def escape(count):
 escape(400)
 
 
+def literal_key_identity(count):
+    import sys
+    key = 'a key with spaces!'
+    # If an equal string is already canonical, substituting it loses the literal's
+    # identity. Nor may merely tracing a display make its literal key interned.
+    canonical = sys.intern((':' + key)[1:])
+    was_interned = sys._is_interned(key)
+    saved = []
+    for n in range(count):
+        saved.append({'a key with spaces!': n, 'tail': n + 1})
+    assert sys._is_interned(key) == was_interned
+    for n in (0, count - 1):
+        first, last = saved[n]
+        assert first is key and last == 'tail'
+        assert saved[n][canonical] == n
+
+
+literal_key_identity(400)
+
+
 def noted(events, label, value):
     events.append(label)
     return value

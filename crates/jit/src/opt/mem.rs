@@ -834,7 +834,8 @@ fn list_memory(buf: &IrBuf, loc: Loc) -> bool {
     matches!(
         loc,
         Loc::Field {
-            field: Field::ListLen | Field::ListCap | Field::ListItems,
+            // A list's mutable header auxiliary word tracks sparse index storage.
+            field: Field::ListLen | Field::ListCap | Field::ListItems | Field::HdrAux,
             ..
         }
     ) || list_item_memory(buf, loc)
@@ -1131,6 +1132,15 @@ pub fn forward_load(
             let count = buf.ins(obj).op1;
             let k = buf.ki64(i64::from(count))?;
             adapt(buf, ins, value_memory, k)
+        }
+        // NEWLIST publishes every initial slot. A density guard on a still-fresh list
+        // must not force its allocation to escape.
+        Loc::Field {
+            obj,
+            field: Field::HdrAux,
+        } if obj == floor && buf.op(obj) == IrOp::NEWLIST => {
+            let dense = buf.k32(IrType::U32, 0)?;
+            adapt(buf, ins, value_memory, dense)
         }
         // A fresh inline list's capacity equals its initial count. Larger lists may have
         // been overallocated by the helper.

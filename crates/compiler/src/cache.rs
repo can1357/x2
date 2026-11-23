@@ -52,7 +52,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -401,11 +401,11 @@ impl Record<9> for CellDesc {
         let value = u32::from_le_bytes([v0, v1, v2, v3]);
         Self {
             name: NameIdx::new(u32::from_le_bytes([n0, n1, n2, n3])),
-            // The parse accepted only tags 0 and 1.
-            source: if tag == 0 {
-                CellSource::Slot(value)
-            } else {
-                CellSource::Closure(value)
+            // The parse accepted only tags 0 through 2.
+            source: match tag {
+                0 => CellSource::Slot(value),
+                1 => CellSource::Closure(value),
+                _ => CellSource::LazySlot(value),
             },
         }
     }
@@ -1184,7 +1184,7 @@ impl Index {
             return Err(invalid("bad string index"));
         }
         let (cells, _) = input.spanned(header.cells, 9).as_chunks::<9>();
-        if cells.iter().any(|cell| cell[4] > 1) {
+        if cells.iter().any(|cell| cell[4] > 2) {
             return Err(invalid("bad cell source"));
         }
         if input.spanned(header.iter, 1).iter().any(|&kind| kind > 2) {
@@ -1383,6 +1383,10 @@ impl Writer {
                     self.u8(1);
                     self.u32(index);
                 }
+                CellSource::LazySlot(slot) => {
+                    self.u8(2);
+                    self.u32(slot);
+                }
             }
         }
         self.indices(unit.sites.attr.iter().map(|name| name.raw()));
@@ -1528,10 +1532,7 @@ impl Writer {
             }
             Constant::Intrinsic(intrinsic) => {
                 self.u8(17);
-                self.u8(INTRINSICS
-                    .iter()
-                    .position(|known| known == intrinsic)
-                    .expect("every intrinsic is listed") as u8);
+                self.u8(*intrinsic as u8);
             }
             Constant::Undefined => self.u8(18),
             Constant::JsShape(names) => {
@@ -1543,7 +1544,7 @@ impl Writer {
 }
 
 /// Every [`Intrinsic`], in tag order.
-pub const INTRINSICS: [Intrinsic; 17] = [
+pub const INTRINSICS: [Intrinsic; 21] = [
     Intrinsic::StopAsyncIteration,
     Intrinsic::PrintExpr,
     Intrinsic::TypeVar,
@@ -1557,11 +1558,23 @@ pub const INTRINSICS: [Intrinsic; 17] = [
     Intrinsic::JsNew,
     Intrinsic::JsDeleteProp,
     Intrinsic::JsEnumKeys,
-    Intrinsic::JsThrowWrap,
+    Intrinsic::JsConstructorResult,
     Intrinsic::JsUnwrapExc,
     Intrinsic::JsObjectRest,
     Intrinsic::JsImport,
+    Intrinsic::JsControl,
+    Intrinsic::JsObjectSpread,
+    Intrinsic::JsObjectDefine,
+    Intrinsic::JsObjectWithProto,
 ];
+
+const _: () = {
+    let mut i = 0;
+    while i < INTRINSICS.len() {
+        assert!(INTRINSICS[i] as usize == i);
+        i += 1;
+    }
+};
 
 /// The [`FunctionInputs`] bits a blob may carry.
 const FUNCTION_INPUT_BITS: u32 = FunctionInputs::DEFAULTS.bits()

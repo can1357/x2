@@ -779,6 +779,10 @@ unsafe fn materialise(
                 None => Err(rt.raise(Exc::SystemError, "x2: invalid sunk string template")),
             },
             SunkKind::Dict => objects::dict::new(rt),
+            SunkKind::CompactDict(template) => match Gc::<objects::dict::FrozenDict>::downcast(template) {
+                Some(template) => objects::dict::blank_literal(rt, template),
+                None => Err(rt.raise(Exc::SystemError, "invalid compact dict template")),
+            },
             SunkKind::Tuple(count) => {
                 tuple::new_uninitialized(rt, usize::from(count)).map(|tuple| tuple.value(rt))
             }
@@ -898,6 +902,19 @@ unsafe fn replay(
 ) -> bool {
     let value = ty.map_or_else(|| Value::from_bits(raw), |ty| box_value(raw, ty));
     match (target, kind) {
+        (SunkTarget::DictWord(word), SunkKind::CompactDict(_)) => {
+            let Some(dict) = Gc::<objects::dict::Dict>::exact(object) else { return false };
+            if usize::from(word) >= objects::dict::len(dict) {
+                return false;
+            }
+            // SAFETY: blank_literal created this private compact shell, no structural
+            // writes occur during replay, and word is a checked physical value index.
+            unsafe {
+                object.as_ptr::<u8>().add(objects::dict::Dict::INLINE_VALUES_OFFSET)
+                    .cast::<Value>().add(usize::from(word)).write(value);
+            }
+            true
+        }
         (SunkTarget::Item(item), SunkKind::Tuple(count)) => {
             let Some(tuple) = Gc::<Tuple>::exact(object) else {
                 return false;

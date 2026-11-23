@@ -97,6 +97,57 @@ fn extended_slices_assignment_deletion_and_aliasing() {
 }
 
 #[test]
+fn js_holes_survive_python_tail_moves_and_become_present_on_writes() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let value = list::from_slice(rt, &[Value::UNDEFINED]).unwrap();
+    let list = Gc::<List>::exact(value).unwrap();
+    let override_value = string::from_str(rt, "iterator property").unwrap();
+    list::set_js_iterator(rt, list, Some(override_value)).unwrap();
+    assert!(!list::has_holes(list), "an override alone isn't sparse");
+    list::resize_js(rt, list, 135).unwrap();
+    let mut expected = vec![None; 135];
+    expected[0] = Some(Value::UNDEFINED);
+    rt.collect();
+    let young = string::from_str(rt, "old sparse array, young value").unwrap();
+    list::setitem(rt, list, integer(64), young).unwrap();
+    expected[64] = Some(young);
+    list::insert(rt, list, 1, Value::UNDEFINED).unwrap();
+    expected.insert(1, Some(Value::UNDEFINED));
+    list::reverse_range(rt, list, 0, 136);
+    expected.reverse();
+    list::replace_range_from_slice(rt, list, 3, 71, &[Value::TRUE]).unwrap();
+    expected.splice(3..71, [Some(Value::TRUE)]);
+    let selection = slice::new(rt, integer(1), Value::NONE, integer(3)).unwrap();
+    list::delitem(rt, list, selection).unwrap();
+    let mut index = 0;
+    expected.retain(|_| {
+        index += 1;
+        index % 3 != 2
+    });
+    rt.heap_mut().collect_young();
+    assert_eq!(list::len(list), expected.len());
+    for (i, item) in expected.into_iter().enumerate() {
+        assert_eq!(list::has_own_index(list, i), item.is_some(), "presence {i}");
+        assert_eq!(list::item_at(list, i), Some(item.unwrap_or(Value::UNDEFINED)));
+    }
+    list::truncate(list, 0);
+    assert!(!list::has_holes(list));
+    list::append(rt, list, Value::UNDEFINED).unwrap();
+    assert!(list::has_own_index(list, 0));
+    list::delete_js_index(rt, list, 0).unwrap();
+    assert!(!list::has_own_index(list, 0));
+    list::setitem(rt, list, integer(0), Value::UNDEFINED).unwrap();
+    assert!(!list::has_holes(list));
+    method(rt, value, "clear", &[]).unwrap();
+    rt.collect();
+    assert_eq!(list::js_iterator(list), Some(override_value));
+    list::set_js_iterator(rt, list, None).unwrap();
+    assert_eq!(list::js_iterator(list), None);
+    runtime.verify_heap();
+}
+
+#[test]
 fn extending_an_old_list_with_immediates_keeps_it_clean() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
@@ -367,11 +418,9 @@ fn equality_can_clear_its_container_without_invalidating_searches() {
 }
 
 fn mutating_key(rt: &mut Rt, target: Value, item: Value) -> PyResult<Value> {
-    list::append(
-        rt,
-        Gc::<List>::downcast(target).expect("bound list"),
-        integer(99),
-    )?;
+    let target = Gc::<List>::downcast(target).expect("bound list");
+    list::append(rt, target, integer(99))?;
+    list::set_js_iterator(rt, target, Some(item))?;
     Ok(item)
 }
 static MUTATING_KEY: MethodDef = MethodDef::method("key", NativeFn::OneArg(mutating_key));
@@ -394,6 +443,7 @@ fn sorting_detects_callback_mutation_and_preserves_a_valid_permutation_on_error(
     );
     rt.clear_exception();
     assert_eq!(repr_text(rt, value), "[1, 2, 3]");
+    assert_eq!(list::js_iterator(list), Some(integer(2)));
     let callback = descr::new_native_function(rt, &FAILING_LT, Value::NONE).expect("callback");
     let object = object_with_method(rt, "__lt__", callback).expect("object");
     let other = object_with_method(rt, "__lt__", callback).expect("other");

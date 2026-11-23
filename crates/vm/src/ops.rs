@@ -120,7 +120,8 @@ mod exceptions;
 mod globals_cached;
 mod items_cached;
 mod iter_cached;
-mod js;
+pub(crate) mod js;
+pub(crate) mod js_cache;
 mod moves;
 mod patterns;
 mod property_cached;
@@ -178,8 +179,10 @@ pub use iter_cached::{
     ITER_NEXT_TUPLE,
 };
 pub use js::{
-    JS_BINOP, JS_BINOP_K, JS_BR_CMP, JS_BR_TRUTHY, JS_BUILD_OBJECT, JS_GET_ELEM, JS_GET_PROP,
-    JS_LOAD_METHOD, JS_SET_ELEM, JS_SET_PROP, JS_UNARY,
+    JS_BINOP, JS_BINOP_K, JS_BINOP_NUMERIC, JS_BR_CMP, JS_BR_TRUTHY, JS_BUILD_OBJECT,
+    JS_GET_ELEM, JS_GET_ELEM_CACHED, JS_GET_PROP, JS_GET_PROP_CACHED,
+    JS_LOAD_METHOD, JS_LOAD_METHOD_CACHED, JS_SET_ELEM, JS_SET_ELEM_CACHED,
+    JS_SET_PROP, JS_SET_PROP_CACHED, JS_UNARY,
 };
 pub use moves::{CLEAR, LOAD_BOOL, LOAD_CONST, LOAD_NONE, LOAD_SMALLINT, MOVE, NOP};
 pub use patterns::{

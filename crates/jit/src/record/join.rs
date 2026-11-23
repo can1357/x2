@@ -62,7 +62,8 @@ pub(super) fn record(
         (_, Some(tuple)) => tuple::as_slice(tuple),
         _ => return Ok(false),
     };
-    if !(helpers::JOIN_MAX + 1..=MAX_PARTS).contains(&parts.len()) || vm::tracemalloc::is_tracing()
+    if !(helpers::JOIN_MAX + 1..=MAX_PARTS).contains(&parts.len())
+        || runtime(rec).heap().alloc_observed()
     {
         return Ok(false);
     }

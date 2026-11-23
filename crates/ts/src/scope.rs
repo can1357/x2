@@ -20,7 +20,9 @@
 //!   [`ScopeTable::const_enums`].
 //! - At module top level, exported declarations (and every top-level declaration of a
 //!   script) are globals of the module namespace; `export { a as b }` makes every store to
-//!   `a` also store the global `b`.
+//!   `a` also store the global `b`. Private module declarations are frame slots or closure
+//!   cells, not names in the namespace. An immutable primitive can be copied at reads
+//!   proven to follow initialization, unless a hoisted/early closure retains its cell.
 //!
 //! Function-like nodes are keyed by their `span.start` ([`ScopeTable::func_of`]); identifier
 //! references, declaration names and parameter names by the `span.start` of their identifier
@@ -29,6 +31,7 @@
 
 use std::collections::HashMap;
 
+use compiler::Constant;
 use frontend::ast::PyString;
 
 use crate::ast::{
@@ -36,6 +39,7 @@ use crate::ast::{
     Expr, ForEachLeft, ForInit, MemberProp, MethodKind, ObjectProp, Param, Pattern, Program,
     PropKey, Stmt, UnaryOp, VarKind,
 };
+use crate::codegen::{number_constant, number_key};
 use crate::{CompileError, Mode};
 
 /// Index of a function-like scope in [`ScopeTable::funcs`]; the module is `0`.
@@ -52,8 +56,10 @@ pub const MODULE: FuncId = 0;
 pub enum FuncKind {
     /// The module (or script) body.
     Module,
-    /// A `function` declaration or expression, or an object-literal method or accessor.
+    /// A `function` declaration or expression.
     Function,
+    /// An object-literal method or accessor.
+    ObjectMethod,
     /// An arrow function: `this` and `super` resolve lexically.
     Arrow,
     /// A class instance method.
@@ -81,6 +87,7 @@ impl FuncKind {
         matches!(
             self,
             Self::Function
+                | Self::ObjectMethod
                 | Self::Method
                 | Self::Getter
                 | Self::Setter
@@ -170,6 +177,8 @@ pub struct Binding {
     pub slot: u32,
     /// Whether a nested function uses it: the slot holds a cell.
     pub captured: bool,
+    /// A captured loop-head binding whose fresh cell can be deferred until escape.
+    pub lazy_cell: bool,
     /// Whether it lives in the module namespace (`LOAD_GLOBAL`/`STORE_GLOBAL`).
     pub global: bool,
     /// Extra module globals every store to it also writes (`export { a as b }`).
@@ -280,6 +289,15 @@ pub enum EnumValue {
     Str(PyString),
 }
 
+/// A live import reads the named property from the module stored in its slot or cell.
+#[derive(Clone, Debug)]
+pub enum ImportValue {
+    /// Python interop permits default-importing the module itself when it has no default.
+    Default,
+    /// A named export of the source module.
+    Named(Box<str>),
+}
+
 /// Everything the code generator needs to know about bindings.
 #[derive(Clone, Debug, Default)]
 pub struct ScopeTable {
@@ -302,6 +320,14 @@ pub struct ScopeTable {
     /// The bindings of each `import`'s specifiers, in order, by the declaration's
     /// `span.start`.
     pub imports: HashMap<u32, Vec<BindingId>>,
+    /// Property lookups for named/default imports. Namespace imports just read their slot.
+    pub import_values: HashMap<BindingId, ImportValue>,
+    /// Private module primitive constants eligible for propagation.
+    pub module_constants: HashMap<BindingId, Constant>,
+    /// Identifier read positions eligible for primitive constant propagation.
+    pub constant_reads: HashMap<u32, BindingId>,
+    /// Statically named instance attributes, keyed by the class body function.
+    pub static_attributes: HashMap<FuncId, Vec<PyString>>,
     /// The captured `let`/`const` head bindings of each `for (;;)` loop that needs a fresh
     /// cell per iteration, by the statement's `span.start`.
     pub per_iter: HashMap<u32, Vec<BindingId>>,
@@ -338,6 +364,7 @@ pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError
         per_iter: Vec::new(),
         func: MODULE,
         script: mode == Mode::Script || !program.is_module,
+        deferred_const_uses: Vec::new(),
         error: None,
     };
     analyzer.module(program);
@@ -385,6 +412,7 @@ struct Analyzer {
     per_iter: Vec<(u32, Vec<BindingId>)>,
     func: FuncId,
     script: bool,
+    deferred_const_uses: Vec<(u32, FuncId, BindingId)>,
     error: Option<CompileError>,
 }
 
@@ -449,6 +477,7 @@ impl Analyzer {
             owner,
             slot: 0,
             captured: false,
+            lazy_cell: false,
             global: false,
             mirrors: Vec::new(),
             ns_mirror: None,
@@ -747,20 +776,46 @@ impl Analyzer {
         for stmt in &program.body {
             if let Stmt::Import(decl) = stmt {
                 let mut bindings = Vec::with_capacity(decl.specifiers.len());
+                use crate::ast::ImportSpecifier;
                 for specifier in &decl.specifiers {
-                    let local = match specifier {
-                        crate::ast::ImportSpecifier::Default(local)
-                        | crate::ast::ImportSpecifier::Namespace(local)
-                        | crate::ast::ImportSpecifier::Named { local, .. } => local,
+                    let (local, value) = match specifier {
+                        ImportSpecifier::Namespace(local) => (local, None),
+                        ImportSpecifier::Default(local) => (local, Some(ImportValue::Default)),
+                        ImportSpecifier::Named { local, imported } => {
+                            (local, Some(ImportValue::Named(imported.clone())))
+                        }
                     };
-                    bindings.push(self.declare(local, BindKind::Import, false));
+                    let binding = self.declare(local, BindKind::Import, false);
+                    if let Some(value) = value {
+                        self.t.import_values.insert(binding, value);
+                    }
+                    bindings.push(binding);
                 }
                 self.t.imports.insert(decl.span.start, bindings);
             }
         }
         self.hoist_vars(&program.body, false);
         self.hoist_lexical(&program.body);
-        self.stmts(&program.body);
+        // Hoisted functions already exist before any lexical initializer runs. Analyze
+        // their bodies at that point, not at the source position of their declarations.
+        for stmt in program.body.iter().filter(|stmt| module_hoisted(stmt)) {
+            self.stmt(stmt);
+        }
+        for stmt in program.body.iter().filter(|stmt| !module_hoisted(stmt)) {
+            if !self.script && let Stmt::VarDecl { kind: VarKind::Const, decls, .. } = stmt {
+                for decl in decls {
+                    self.var_decls(std::slice::from_ref(decl));
+                    if let (Pattern::Ident(_, span), Some(init)) = (&decl.pat, &decl.init)
+                        && let Some(&binding) = self.t.refs.get(&span.start)
+                        && let Some(constant) = primitive_constant(init)
+                    {
+                        self.t.module_constants.insert(binding, constant);
+                    }
+                }
+            } else {
+                self.stmt(stmt);
+            }
+        }
         self.pop_frame();
     }
 
@@ -970,8 +1025,17 @@ impl Analyzer {
                 ..
             } = member
             {
-                if let PropKey::Computed(key) = key {
-                    self.expr(key);
+                let name = match key {
+                    PropKey::Ident(name) | PropKey::Str(name) => Some(attribute_name(name)),
+                    PropKey::Private(name) => Some(attribute_name(&format!("#{name}"))),
+                    PropKey::Num(value) => Some(attribute_name(&number_key(*value))),
+                    PropKey::Computed(key) => {
+                        self.expr(key);
+                        literal_attribute_name(key)
+                    }
+                };
+                if let Some(name) = name {
+                    self.instance_attribute(name);
                 }
                 if let Some(value) = value {
                     self.expr(value);
@@ -979,7 +1043,12 @@ impl Analyzer {
             }
         }
         match explicit {
-            Some((params, body, _)) => self.function_body(func, params, FnBody::Stmts(body)),
+            Some((params, body, _)) => {
+                for name in params.iter().filter_map(|param| param.prop_assign.as_deref()) {
+                    self.instance_attribute(attribute_name(name));
+                }
+                self.function_body(func, params, FnBody::Stmts(body));
+            }
             None if derived => {
                 let args = self.new_binding(".args", BindKind::Hidden, func);
                 self.t.funcs[func].rest = Some(args);
@@ -1117,8 +1186,13 @@ impl Analyzer {
                                     self.declare(name, kind, false);
                                 }
                             }
-                            let head: Vec<BindingId> = (before..self.t.bindings.len()).collect();
-                            self.per_iter.push((span.start, head));
+                            if kind == BindKind::Let {
+                                let head: Vec<BindingId> = (before..self.t.bindings.len()).collect();
+                                for &binding in &head {
+                                    self.t.bindings[binding].lazy_cell = true;
+                                }
+                                self.per_iter.push((span.start, head));
+                            }
                         }
                         self.var_decls(decls);
                     }
@@ -1202,26 +1276,22 @@ impl Analyzer {
     }
 
     fn for_each(&mut self, left: &ForEachLeft, right: &Expr, body: &Stmt, start: u32) {
-        self.expr(right);
         self.push_frame(FrameKey::Block(BlockKey::ForEach(start)), ExportTarget::None);
-        match left {
-            ForEachLeft::VarDecl { kind, pat, .. } => {
-                if *kind != VarKind::Var {
-                    let kind = if *kind == VarKind::Const {
-                        BindKind::Const
-                    } else {
-                        BindKind::Let
-                    };
-                    let mut names = Vec::new();
-                    pattern_names(pat, &mut names);
-                    for name in names {
-                        self.declare(name, kind, false);
-                    }
-                }
-                self.pattern(pat);
+        if let ForEachLeft::VarDecl { kind, pat, .. } = left
+            && *kind != VarKind::Var
+        {
+            let kind = if *kind == VarKind::Const { BindKind::Const } else { BindKind::Let };
+            let mut names = Vec::new();
+            pattern_names(pat, &mut names);
+            for name in names {
+                let binding = self.declare(name, kind, false);
+                self.t.bindings[binding].lazy_cell = true;
             }
-            ForEachLeft::Pattern(pat) => self.pattern(pat),
         }
+        // In a lexical loop, the header binding shadows even the iterable expression.
+        self.expr(right);
+        let (ForEachLeft::VarDecl { pat, .. } | ForEachLeft::Pattern(pat)) = left;
+        self.pattern(pat);
         self.stmt(body);
         self.pop_frame();
     }
@@ -1347,8 +1417,45 @@ impl Analyzer {
                     self.pattern(rest);
                 }
             }
-            Pattern::Member(expr, _) => self.expr(expr),
+            Pattern::Member(expr, _) => self.member_write(expr),
         }
+    }
+
+    /// Record a write to an instance's `this`, not a static method's or nested function's.
+    fn instance_attribute(&mut self, name: PyString) {
+        let mut owner = self.func;
+        while self.t.funcs[owner].kind.is_transparent() {
+            let Some(parent) = self.t.funcs[owner].parent else { return };
+            owner = parent;
+        }
+        let scope = &self.t.funcs[owner];
+        if !matches!(
+            scope.kind,
+            FuncKind::Constructor | FuncKind::Method | FuncKind::Getter | FuncKind::Setter
+        ) {
+            return;
+        }
+        let class = scope.parent.expect("instance function has a class body");
+        let attributes = self.t.static_attributes.entry(class).or_default();
+        if !attributes.contains(&name) {
+            attributes.push(name);
+        }
+    }
+
+    fn member_write(&mut self, expr: &Expr) {
+        if let Expr::Member { object, prop, .. } = expr
+            && matches!(&**object, Expr::This(_))
+        {
+            let name = match prop {
+                MemberProp::Ident(name) => Some(attribute_name(name)),
+                MemberProp::Private(name) => Some(attribute_name(&format!("#{name}"))),
+                MemberProp::Computed(key) => literal_attribute_name(key),
+            };
+            if let Some(name) = name {
+                self.instance_attribute(name);
+            }
+        }
+        self.expr(expr);
     }
 
     fn args(&mut self, args: &[CallArg]) {
@@ -1375,7 +1482,16 @@ impl Analyzer {
             | Expr::Regex { .. }
             | Expr::NewTarget(_)
             | Expr::ImportMeta(_) => {}
-            Expr::Ident(name, span) => self.resolve(name, span.start),
+            Expr::Ident(name, span) => {
+                if let Some(binding) = self.lookup(name) {
+                    self.t.refs.insert(span.start, binding);
+                    if self.t.module_constants.contains_key(&binding) {
+                        self.deferred_const_uses.push((span.start, self.func, binding));
+                    } else {
+                        self.use_binding(binding);
+                    }
+                }
+            }
             Expr::This(_) => self.resolve_this(),
             Expr::Super(span) => self.resolve_super(*span),
             Expr::Array(elems, _) => {
@@ -1408,7 +1524,7 @@ impl Analyzer {
                                 self.expr(key);
                             }
                             self.function(
-                                FuncKind::Function,
+                                FuncKind::ObjectMethod,
                                 span.start,
                                 params,
                                 FnBody::Stmts(body),
@@ -1428,7 +1544,8 @@ impl Analyzer {
                     self.expr(expr);
                 }
             }
-            Expr::Unary { arg, .. } | Expr::Update { arg, .. } => self.expr(arg),
+            Expr::Unary { arg, .. } => self.expr(arg),
+            Expr::Update { arg, .. } => self.member_write(arg),
             Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -1446,7 +1563,7 @@ impl Analyzer {
             Expr::Assign { left, right, .. } => {
                 match left {
                     AssignTarget::Ident(name, span) => self.resolve(name, span.start),
-                    AssignTarget::Member(expr) => self.expr(expr),
+                    AssignTarget::Member(expr) => self.member_write(expr),
                     AssignTarget::Pattern(pat) => self.pattern(pat),
                 }
                 self.expr(right);
@@ -1520,6 +1637,24 @@ impl Analyzer {
     // ── captures and slots ──────────────────────────────────────────────────────
 
     fn finish(mut self) -> ScopeTable {
+        // A cell required by an early closure stays observable through Python's
+        // `__closure__`, including writes to `cell_contents`. Don't fold any load of it.
+        for &(func, binding) in &self.uses {
+            if func != MODULE {
+                self.t.module_constants.remove(&binding);
+            }
+        }
+        self.t.module_constants.retain(|&binding, _| {
+            let entry = &self.t.bindings[binding];
+            !entry.global && entry.mirrors.is_empty()
+        });
+        for (start, func, binding) in self.deferred_const_uses {
+            if self.t.module_constants.contains_key(&binding) {
+                self.t.constant_reads.insert(start, binding);
+            } else {
+                self.uses.push((func, binding));
+            }
+        }
         let mut pending = std::mem::take(&mut self.uses);
         let mut index = 0;
         while index < pending.len() {
@@ -1581,6 +1716,51 @@ impl Analyzer {
         }
         self.t
     }
+}
+
+fn attribute_name(name: &str) -> PyString {
+    let mut text = PyString::new();
+    text.push_str(name);
+    text
+}
+
+/// A literal computed key is safe to include without evaluating anything early.
+fn literal_attribute_name(expr: &Expr) -> Option<PyString> {
+    match expr {
+        Expr::Str(value, _) => Some(value.clone()),
+        Expr::Int(value, _) => Some(attribute_name(&number_key(*value as f64))),
+        Expr::Float(value, _) => Some(attribute_name(&number_key(*value))),
+        _ => None,
+    }
+}
+
+/// Whether codegen creates this module function before evaluating any statements.
+fn module_hoisted(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::FuncDecl(_) | Stmt::Export(ExportDecl::DefaultFunc(_), _) => true,
+        Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => {
+            matches!(&**decl, Stmt::FuncDecl(_))
+        }
+        _ => false,
+    }
+}
+
+/// Explicit immutable primitives only: no reads of names, calls or user coercion.
+pub(crate) fn primitive_constant(expr: &Expr) -> Option<Constant> {
+    Some(match expr {
+        Expr::Null(_) => Constant::None,
+        Expr::Undefined(_) => Constant::Undefined,
+        Expr::Bool(value, _) => Constant::Bool(*value),
+        Expr::Int(value, _) => number_constant(*value as f64),
+        Expr::Float(value, _) => Constant::float(*value),
+        Expr::Str(value, _) => Constant::Str(value.clone()),
+        Expr::Unary { op: UnaryOp::Minus, arg, .. } => match &**arg {
+            Expr::Int(value, _) => number_constant(-(*value as f64)),
+            Expr::Float(value, _) => Constant::float(-value),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 /// Appends the names a binding pattern declares.

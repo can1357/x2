@@ -14,6 +14,50 @@ use std::sync::LazyLock;
 
 pub(crate) mod map_sum;
 
+/// Defines both the IDs and the ordered table rows for one family of JavaScript calls.
+/// The recorder, verifier, and native backends all index the same dense table.
+macro_rules! js_helpers {
+    ($group:ident; $($(#[$doc:meta])* $id:ident => ($name:literal, $function:path, $args:expr, $ret:expr, $effects:expr)),+ $(,)?) => {
+        #[allow(non_camel_case_types, reason = "row names match their CallId constants")]
+        #[repr(u16)]
+        enum Row { $($id),+ }
+        pub(super) const COUNT: usize = [$($name),+].len();
+        $(
+            $(#[$doc])*
+            pub(crate) const $id: $crate::ir::CallId =
+                $crate::ir::CallId(super::js_base::$group + Row::$id as u16);
+        )+
+        pub(super) fn rows() -> [$crate::ir::CallInfo; COUNT] {
+            [$($crate::ir::CallInfo {
+                name: $name,
+                addr: $function as *const () as usize,
+                args: $args,
+                ret: $ret,
+                effects: $effects,
+            }),+]
+        }
+    };
+}
+pub(crate) use js_helpers;
+
+pub(crate) mod constructors;
+pub(crate) mod members;
+pub(crate) mod natives;
+pub(crate) mod shapes;
+
+/// Offsets into the shared native call table. Families own their local ordering.
+#[allow(non_upper_case_globals, reason = "base names match their helper modules")]
+mod js_base {
+    pub(super) const constructors: u16 = super::CORE_COUNT as u16;
+    pub(super) const members: u16 = constructors + super::constructors::COUNT as u16;
+    pub(super) const natives: u16 = members + super::members::COUNT as u16;
+    pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
+}
+
+const CORE_COUNT: usize = ALLOC_DICT_FIELDS.0 as usize + 1;
+const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
+
+
 use abi::{GcHeader, Kind, Thread, Value};
 use objects::compare::RichOp;
 use objects::descr::{self, NativeEntry};
@@ -362,7 +406,7 @@ pub const FEED_INT_SUM: CallId = CallId(76);
 ///
 /// With `upper` set, the
 /// receiver stands for its uppercase result, which is valid only for ASCII. Returns -1
-/// when the shape does not match or allocations are being observed; nothing was allocated.
+/// when the shape does not match. The recorder guards elision before using the count.
 pub const STR_SPLIT_COUNT: CallId = CallId(77);
 /// Code-point length of a `STR_PLAN` over exact strings and immediate integers; -1 if
 /// unsupported or allocation tracing is active. No text is rendered or allocated.
@@ -372,8 +416,8 @@ pub const STR_PLAN_LEN: CallId = CallId(78);
 pub const LIST_ITEMS_MATCH: CallId = CallId(79);
 /// Allocate the unsunk `NEWSTR`'s fresh exact copy of a constant template, or `MISSING`.
 pub const STR_COPY: CallId = CallId(80);
-/// Nonzero while an observer is tracing Python allocations.
-pub const ALLOCS_OBSERVED: CallId = CallId(81);
+/// Allocate a compact exact dict with the supplied immutable template and None values.
+pub const ALLOC_JS_DICT: CallId = CallId(81);
 /// Withdraws the finished generator `g` from finalization when it is registered.
 ///
 /// An inlined body's `RETURN` just stored its finished state
@@ -537,10 +581,6 @@ pub const NEW_METHOD: CallId = CallId(121);
 pub const MAP_SUM: CallId = CallId(122);
 /// Construct an exact dict from a native-stack window of ordered exact-str keys and values.
 pub const ALLOC_DICT_FIELDS: CallId = CallId(123);
-/// Fresh JS literal dict using a rooted immutable template and up to four SSA values.
-pub const JS_BUILD_OBJECT: CallId = CallId(124);
-/// The value registers of [`JS_BUILD_OBJECT`], besides its template and thread.
-pub(crate) const JS_LITERAL_WINDOW: usize = 4;
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -656,8 +696,8 @@ unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
     to_abi(vm::js_runtime::js_to_string(rt, v))
 }
 
-/// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 125]> = LazyLock::new(|| {
+/// The common Python and VM helpers in ABI order.
+fn core_helpers() -> [CallInfo; CORE_COUNT] {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1215,7 +1255,7 @@ static TABLE: LazyLock<[CallInfo; 125]> = LazyLock::new(|| {
             str_split_count as *const () as usize,
             &[VL, ArgKind::I64],
             IrType::I64,
-            Effects::LOAD,
+            Effects::PURE,
         ),
         entry(
             "str_plan_len",
@@ -1239,11 +1279,11 @@ static TABLE: LazyLock<[CallInfo; 125]> = LazyLock::new(|| {
             Effects::ALLOC,
         ),
         entry(
-            "allocs_observed",
-            allocs_observed as *const () as usize,
-            &[],
-            IrType::I64,
-            Effects::LOAD,
+            "alloc_js_dict",
+            alloc_js_dict as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects::ALLOC,
         ),
         entry(
             "gen_withdraw",
@@ -1539,14 +1579,18 @@ static TABLE: LazyLock<[CallInfo; 125]> = LazyLock::new(|| {
             IrType::VAL,
             Effects::ALLOC,
         ),
-        entry(
-            "js_build_object",
-            js_build_object as *const () as usize,
-            &[TH, VL, VL, VL, VL, VL],
-            IrType::VAL,
-            Effects::ALLOC,
-        ),
     ]
+}
+
+/// The call table is built once per process, without holes or a per-call family dispatch.
+static TABLE: LazyLock<[CallInfo; HELPER_COUNT]> = LazyLock::new(|| {
+    let mut rows = core_helpers()
+        .into_iter()
+        .chain(constructors::rows())
+        .chain(members::rows())
+        .chain(natives::rows())
+        .chain(shapes::rows());
+    std::array::from_fn(|_| rows.next().expect("native helper table length"))
 });
 
 /// The whole call table, indexed by [`CallId`] (what `ir::verify::verify` and the backend
@@ -3345,26 +3389,15 @@ unsafe extern "C" fn new_method(th: *mut Thread, function: Value, receiver: Valu
     allocated(rt, result)
 }
 
-/// [`JS_BUILD_OBJECT`]. The template fixes the number of live words in the window.
-/// The slice is on the conservatively scanned native stack throughout construction.
+/// Slow path of `NEWJSDICT`. The allocation is fully traceable before returning to the trace.
 ///
 /// # Safety
-/// `th` is published. The recorder rooted an exact literal template whose length fits
-/// in the window, and every argument is a live `Value`.
-unsafe extern "C" fn js_build_object(
-    th: *mut Thread,
-    template: Value,
-    a: Value,
-    b: Value,
-    c: Value,
-    d: Value,
-) -> u64 {
+/// `th` is published; the trace roots the prepared literal template.
+unsafe extern "C" fn alloc_js_dict(th: *mut Thread, template: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let table = dict::frozen_storage(template).expect("literal template");
     let frozen = Gc::<dict::FrozenDict>::downcast(template).expect("literal template");
-    let values: [Value; JS_LITERAL_WINDOW] = [a, b, c, d];
-    let result = dict::from_literal_template(rt, frozen, &values[..dict::len(table)]);
+    let result = dict::blank_literal(rt, frozen);
     allocated(rt, result)
 }
 
@@ -3836,12 +3869,12 @@ extern "C" fn ord(text: Value) -> u64 {
         .to_bits()
 }
 
-/// [`STR_SPLIT_COUNT`]. `LOAD` rather than pure: a call may switch tracemalloc on.
+/// [`STR_SPLIT_COUNT`]. Reads only the immutable string.
 extern "C" fn str_split_count(text: Value, upper: i64) -> i64 {
     let Some(text) = Gc::<Str>::exact(text) else {
         return -1;
     };
-    if (upper != 0 && !string::is_ascii(text)) || vm::tracemalloc::is_tracing() {
+    if upper != 0 && !string::is_ascii(text) {
         return -1;
     }
     i64::try_from(string::split_word_count(text)).unwrap_or(-1)
@@ -3887,17 +3920,24 @@ unsafe extern "C" fn str_copy(th: *mut Thread, template: Value) -> u64 {
     allocated(rt, result)
 }
 
-extern "C" fn allocs_observed() -> i64 {
-    i64::from(vm::tracemalloc::is_tracing())
-}
-
 /// Exit at the current instruction if native allocation elision would be observable.
 ///
 /// # Errors
-/// As [`call`].
+/// The trace or its guard snapshot is full.
 pub fn guard_unobserved_allocs(rec: &mut Recorder) -> RecResult<()> {
-    let active = call(rec, ALLOCS_OBSERVED, &[])?;
-    let zero = rec.ki64(0)?;
+    // SAFETY: the recorder's thread is paused at this instruction. Its shared runtime
+    // (and thus its heap) stays at its final address for every trace compiled against it.
+    let rt = unsafe { Rt::from_thread_ref(rec.st().th) };
+    let address = ir_ok(rec.ir().kptr(rt.heap().alloc_observed_addr() as u64))?;
+    // A Python call or poll may install an observer inside this trace. Every elision site
+    // needs its own load, including on later trips round a compiled loop.
+    let active = rec.emit(
+        IrOp::XLOAD,
+        IrType::U8,
+        address.0,
+        crate::ir::ops::XLOAD_VOLATILE,
+    )?;
+    let zero = ir_ok(rec.ir().k32(IrType::U8, 0))?;
     rec.guard(IrOp::EQ, active, zero)
 }
 
@@ -4061,7 +4101,7 @@ mod tests {
             (STR_PLAN_LEN, "str_plan_len"),
             (LIST_ITEMS_MATCH, "list_items_match"),
             (STR_COPY, "str_copy"),
-            (ALLOCS_OBSERVED, "allocs_observed"),
+            (ALLOC_JS_DICT, "alloc_js_dict"),
             (GEN_WITHDRAW, "gen_withdraw"),
             (SEQ_FOLD, "seq_fold"),
             (LIST_BARRIER, "list_barrier"),
@@ -4104,9 +4144,8 @@ mod tests {
             (NEW_METHOD, "new_method"),
             (MAP_SUM, "map_sum"),
             (ALLOC_DICT_FIELDS, "alloc_dict_fields"),
-            (JS_BUILD_OBJECT, "js_build_object"),
         ];
-        assert_eq!(names.len(), table().len(), "every row has an id");
+        assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {
             let row = info(id);
             assert_eq!(row.name, name, "row {}", id.0);

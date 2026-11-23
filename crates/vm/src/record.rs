@@ -238,7 +238,7 @@ fn decode(code: &Code, offset: u32) -> Option<Decoded> {
         }
     };
     let info = op.info();
-    let fields = match info.operands {
+    let fields = match op.operands_for_c(field(b'c', false) as u32) {
         Operands::Abc { a, b, c } => vec![
             (a, field(b'a', false)),
             (b, field(b'b', false)),

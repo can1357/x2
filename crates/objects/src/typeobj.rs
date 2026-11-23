@@ -332,6 +332,9 @@ pub struct Type {
     /// Set by the owner of a type that cannot be subclassed; never inherited. Not traced (a
     /// static function).
     pub census_fields: Cell<Option<CensusFieldsFn>>,
+    /// JS class prototype handle: `UNBOUND` for non-JS types, `None` for a JS class
+    /// whose prototype has not been materialized. Owned by the VM; never inherited.
+    pub js_prototype: ValueCell,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (zero cells, `None`
@@ -354,6 +357,7 @@ unsafe impl HeapObject for Type {
             &self.dict,
             &self.native_data,
             &self.shared_keys,
+            &self.js_prototype,
         ] {
             tracer.value(cell.get());
         }
@@ -476,6 +480,12 @@ pub enum NativeFn {
     /// `from_frame` certifies a published bytecode call window, not the absence of a
     /// suspended trace. Native dispatch that did not prove the call window passes `false`.
     OneArgWithFrameOrigin(fn(&mut Rt, Value, Value, bool) -> PyResult<Value>),
+    /// `f(self)` for a JS native; ignores all positional arguments.
+    JsNoArgs(fn(&mut Rt, Value) -> PyResult<Value>),
+    /// `f(self, x)` for a JS native; defaults to `undefined` and ignores extras.
+    JsOneArg(fn(&mut Rt, Value, Value) -> PyResult<Value>),
+    /// `f(self, x, y)` for a JS native; defaults to `undefined` and ignores extras.
+    JsTwoArgs(fn(&mut Rt, Value, Value, Value) -> PyResult<Value>),
     /// `f(self, *args)` with `min..=max` positional arguments; `max == VARARGS` means
     /// unbounded. No keywords.
     Positional {
@@ -507,6 +517,9 @@ impl fmt::Debug for NativeFn {
             Self::NoArgs(_) => f.write_str("NoArgs"),
             Self::OneArg(_) => f.write_str("OneArg"),
             Self::OneArgWithFrameOrigin(_) => f.write_str("OneArgWithFrameOrigin"),
+            Self::JsNoArgs(_) => f.write_str("JsNoArgs"),
+            Self::JsOneArg(_) => f.write_str("JsOneArg"),
+            Self::JsTwoArgs(_) => f.write_str("JsTwoArgs"),
             Self::Positional { min, max, .. } => write!(f, "Positional({min}..={max})"),
             Self::Keywords(_) => f.write_str("Keywords"),
             Self::Foreign(_) => f.write_str("Foreign"),
@@ -832,6 +845,7 @@ fn init_type(ty: Gc<Type>) {
         &ty.dict,
         &ty.native_data,
         &ty.shared_keys,
+        &ty.js_prototype,
     ] {
         cell.set_immediate(Value::UNBOUND);
     }

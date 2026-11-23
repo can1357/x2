@@ -17,9 +17,8 @@
 //! - any other function stored as an own property (an arrow function, a function not using
 //!   `this`, a Python function in a dict) gets `NO_SELF`: `{ f: (x) => x + 1 }.f(5)` passes
 //!   `5` as `x`;
-//! - native prototype methods (`Array.prototype.push`, …) and Python objects are resolved by
-//!   [`js_runtime::js_load_method_slow`], which applies the same rule and defers to Python's
-//!   `LOAD_METHOD` for Python receivers.
+//! - prototype and class methods use guarded entries when possible. On a miss
+//!   [`js_runtime::js_load_method_slow`] follows the full JS/Python lookup protocols.
 #![expect(
     non_snake_case,
     reason = "handler bodies are named after their opcodes"
@@ -33,31 +32,27 @@
 )]
 
 use abi::{Ctl, Op, St, Thread, Value};
-use compiler::CodeFlags;
 use compiler::opflags::{
-    JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV,
-    JS_OP_GE, JS_OP_GT, JS_OP_LE, JS_OP_LT, JS_OP_MOD, JS_OP_MUL, JS_OP_SEQ, JS_OP_SHL,
-    JS_OP_SHR, JS_OP_SNE, JS_OP_SUB, JS_OP_USHR, JS_UNARY_BITNOT, JS_UNARY_BOOL, JS_UNARY_NEG,
-    JS_UNARY_NOT, JS_UNARY_POS,
+    JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
+    JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV, JS_OP_GE,
+    JS_OP_GT, JS_OP_LE, JS_OP_LT, JS_OP_MOD, JS_OP_MUL, JS_OP_PREPARE_KEY, JS_OP_SEQ, JS_OP_SHL,
+    JS_OP_SHR, JS_OP_SNE, JS_OP_SUB, JS_OP_USHR, JS_UNARY_BITNOT, JS_UNARY_BOOL, JS_UNARY_DEC,
+    JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TONUMERIC,
 };
-use objects::attrs::{LoadPlan, MethodPlan, ShadowCheck, StorePlan};
 use objects::dict::{self, Dict, FrozenDict};
-use objects::instance::Instance;
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Exc, Gc, Rt, Slot, Type, attrs, instance, to_abi, unit_to_abi};
+use objects::{Exc, Gc, Rt, to_abi, unit_to_abi};
 
-use super::items_cached::watched_store;
-use crate::code::{AttrCache, Code, attr_site, running_code};
-use crate::function::Function;
-use crate::generator::AnyGen;
+use super::js_cache::{self, BinaryAction};
+use crate::code::{
+    AttrCache, Code, ItemCache, JsBinSite, attr_site, item_site, js_bin_site, running_code,
+};
 use crate::js_runtime;
 use crate::operand::Operands;
+use crate::quicken::{self, SPECIALISED};
 use crate::slow::{branch, generic, slow};
 use crate::state::VmThread;
-
-/// `AttrCache::index` sentinel for a class/method plan without a `NoDict` shadow check.
-const NO_DICT_FIELD: u32 = u32::MAX;
 
 // ── fast paths ──────────────────────────────────────────────────────────────────────
 
@@ -168,10 +163,20 @@ fn float_binop(op: u32, a: f64, b: f64) -> Option<Value> {
     })
 }
 
+/// The numeric action deliberately excludes the coercion and nonnumeric equality paths.
+#[inline(always)]
+fn fast_numbers(op: u32, x: Value, y: Value) -> Option<Value> {
+    if x.is_int() && y.is_int() {
+        int_binop(op, x, y)
+    } else {
+        float_binop(op, number(x)?, number(y)?)
+    }
+}
+
 /// `op` decided without running anything or allocating: numbers, and strict
 /// (in)equality of any two values. `None` means "ask the slow path".
 #[inline(always)]
-fn fast_binop(op: u32, x: Value, y: Value) -> Option<Value> {
+pub fn fast_binop(op: u32, x: Value, y: Value) -> Option<Value> {
     if x.is_int() && y.is_int() {
         return int_binop(op, x, y);
     }
@@ -181,6 +186,12 @@ fn fast_binop(op: u32, x: Value, y: Value) -> Option<Value> {
     match op {
         JS_OP_SEQ => Some(Value::from_bool(js_runtime::js_strict_eq(x, y))),
         JS_OP_SNE => Some(Value::from_bool(!js_runtime::js_strict_eq(x, y))),
+        JS_OP_AEQ | JS_OP_ANE => {
+            let x_nullish = x.is_none() || x.is_undefined();
+            let y_nullish = y.is_none() || y.is_undefined();
+            (x_nullish || y_nullish)
+                .then(|| Value::from_bool((x_nullish && y_nullish) == (op == JS_OP_AEQ)))
+        }
         _ => None,
     }
 }
@@ -188,7 +199,7 @@ fn fast_binop(op: u32, x: Value, y: Value) -> Option<Value> {
 /// `op` on an int, float, bool, `null` or `undefined`, without running anything;
 /// `None` for the sub-ops and values left to the slow path.
 #[inline(always)]
-fn fast_unary(op: u32, value: Value) -> Option<Value> {
+pub fn fast_unary(op: u32, value: Value) -> Option<Value> {
     match op {
         JS_UNARY_NOT => return Some(Value::from_bool(!js_runtime::js_truthy(value))),
         JS_UNARY_BOOL => return Some(Value::from_bool(js_runtime::js_truthy(value))),
@@ -197,7 +208,9 @@ fn fast_unary(op: u32, value: Value) -> Option<Value> {
     if value.is_int() {
         let a = value.as_int();
         return match op {
-            JS_UNARY_POS => Some(value),
+            JS_UNARY_POS | JS_UNARY_TONUMERIC => Some(value),
+            JS_UNARY_INC => Some(int_or_float(a + 1)),
+            JS_UNARY_DEC => Some(int_or_float(a - 1)),
             JS_UNARY_NEG if a == 0 => Some(Value::from_f64(-0.0)),
             JS_UNARY_NEG => Some(int_or_float(-a)),
             JS_UNARY_BITNOT => Some(int32(i64::from(!(a as i32)))),
@@ -218,58 +231,47 @@ fn fast_unary(op: u32, value: Value) -> Option<Value> {
     };
     match op {
         JS_UNARY_POS => Some(Value::from_f64(number)),
+        JS_UNARY_TONUMERIC | JS_UNARY_INC | JS_UNARY_DEC => {
+            let step = match op {
+                JS_UNARY_INC => 1,
+                JS_UNARY_DEC => -1,
+                _ => 0,
+            };
+            Some(if value.is_float() {
+                if step == 0 { value } else { Value::from_f64(number + f64::from(step)) }
+            } else if value.is_undefined() {
+                Value::from_f64(f64::NAN)
+            } else {
+                int_or_float(number as i64 + i64::from(step))
+            })
+        }
         JS_UNARY_NEG => Some(Value::from_f64(-number)),
         JS_UNARY_BITNOT => Some(int32(i64::from(!js_runtime::js_to_int32_f64(number)))),
         _ => None,
     }
 }
 
-/// The receiver `JS_LOAD_METHOD` pairs with an own property `value` of `object` (module
-/// docs): the object for `JS_THIS` and `METHOD` functions, `NO_SELF` otherwise.
+/// Resolves an exact string dictionary key without coercion or arbitrary key equality.
 #[inline(always)]
-fn own_method_receiver(object: Value, value: Value) -> Value {
-    match Gc::<Function>::exact(value) {
-        Some(function)
-            if function.code().has_flags(CodeFlags::JS_THIS)
-                || function.code().has_flags(CodeFlags::METHOD) =>
-        {
-            object
-        }
-        _ => Value::NO_SELF,
-    }
-}
-
-/// Reads the current receiver's value, caching the entry index (never its address or value).
-#[inline]
-fn own_property(map: Gc<Dict>, key: Gc<Str>, site: &mut AttrCache) -> Option<Value> {
-    let shape = u32::from(map.shape.get());
-    if shape == 0 {
-        return dict::get_str(map, key);
-    }
-    let index = if site.form == Op::JS_GET_PROP as u8 && site.aux_version == shape {
-        site.index
+fn fast_own(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value> {
+    Gc::<Str>::exact(key)?;
+    // Dict subtypes may have JS accessor metadata independent of their raw entry values.
+    let dict = Gc::<Dict>::exact(object)?;
+    if leaf {
+        dict::probe_first_str(rt, dict, key)?
     } else {
-        let index = dict::str_entry_index(map, key)?;
-        site.type_version = 0;
-        site.cached = Value::NONE;
-        site.form = Op::JS_GET_PROP as u8;
-        site.aux_version = shape;
-        site.index = index;
-        index
-    };
-    // SAFETY: site.name is immutable; a nonzero shape pins its entry index across receivers.
-    Some(unsafe { dict::value_at(map, index) })
+        dict::lookup_fast(rt, dict, key)?
+    }
 }
 
-/// `object.name` decided without running anything: an own key of an exact `dict`, the
-/// `length` of an exact `list` or `str`.
+/// The inexpensive canonical GET_PROP cases while a site is cold or quickening is off.
 #[inline(always)]
-fn fast_get_prop(object: Value, site: &mut AttrCache) -> Option<Value> {
-    let name = Gc::<Str>::exact(site.name)?;
-    if let Some(map) = Gc::<Dict>::exact(object) {
-        return own_property(map, name, site);
+fn fast_get_prop(rt: &Rt, object: Value, name: Value, leaf: bool) -> Option<Value> {
+    if object.is_dict() {
+        return fast_own(rt, object, name, leaf);
     }
-    if string::narrow_units(&name) != Some(b"length".as_slice()) {
+    let name = Gc::<Str>::exact(name)?;
+    if string::narrow_units(&name) != Some(b"length") {
         return None;
     }
     if let Some(items) = Gc::<List>::exact(object) {
@@ -279,17 +281,17 @@ fn fast_get_prop(object: Value, site: &mut AttrCache) -> Option<Value> {
     }
 }
 
-/// `object[key]` decided without running anything: a non-negative int index of an exact
-/// `list` (`undefined` past the end), a string key present in an exact `dict`.
+/// The inexpensive canonical GET_ELEM cases; out-of-bounds goes through the runtime.
 #[inline(always)]
-fn fast_get_elem(object: Value, key: Value) -> Option<Value> {
+fn fast_get_elem(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value> {
     if let Some(items) = Gc::<List>::exact(object) {
-        if !key.is_int() || key.as_int() < 0 {
+        if !key.is_int() {
             return None;
         }
-        return Some(list::item_at(items, key.as_int() as usize).unwrap_or(Value::UNDEFINED));
+        let index = usize::try_from(key.as_int()).ok()?;
+        return js_cache::array_load(items, index);
     }
-    dict::get_str(Gc::<Dict>::exact(object)?, Gc::<Str>::exact(key)?)
+    fast_own(rt, object, key, leaf)
 }
 
 // ── slow paths ──────────────────────────────────────────────────────────────────────
@@ -318,183 +320,76 @@ unsafe extern "C" fn unary_slow(th: *mut Thread, op: u32, value: Value) -> u64 {
     to_abi(js_runtime::js_unary_slow(vm, op, value))
 }
 
-/// Whether `object` resolves `JS_GET_PROP` / `JS_SET_PROP` through Python's attribute protocol
-/// rather than JS dict, list, str, primitive or generator-prototype paths.
-#[inline(always)]
-fn js_py_instance(object: Value) -> bool {
-    object.is_heap()
-        && !object.is_str()
-        && !object.is_bigint()
-        && Gc::<Dict>::downcast(object).is_none()
-        && Gc::<List>::exact(object).is_none()
-        && AnyGen::downcast(object).is_none()
-}
-
-/// Whether `JS_LOAD_METHOD` consults `Function.prototype` before Python attributes for `object`.
-#[inline(always)]
-fn js_checks_function_proto(rt: &Rt, object: Value) -> bool {
-    Gc::<Type>::downcast(object).is_none()
-        && (object.is_func()
-            || objects::descr::native_def(object).is_some()
-            || Gc::<objects::descr::BoundMethod>::downcast(object).is_some()
-            || rt.type_of(object).slot(Slot::Call).is_some())
-}
-
-/// Populates `site` with a monomorphic `Instance` inline-value load plan after a successful
-/// `JS_GET_PROP` on a non-container heap object. Keeps the opcode byte `JS_GET_PROP`.
-unsafe fn cache_get_prop(rt: &mut Rt, site: *mut AttrCache, object: Value, name: Value) {
-    if !js_py_instance(object) {
-        return;
-    }
-    let plan = match attrs::probe_load(rt, object, name) {
-        Ok(plan) => plan,
-        Err(_) => {
-            rt.clear_exception();
-            return;
-        }
-    };
-    if let LoadPlan::InlineValue {
-        type_version,
-        index,
-    } = plan
-        && type_version != 0
-    {
-        // SAFETY: `site` is a live record of the running code; no Python runs here.
-        unsafe {
-            (*site).index = index;
-            (*site).aux_version = 0;
-            (*site).form = Op::LOAD_ATTR_DICT as u8;
-            (*site).type_version = type_version;
-        }
-    }
-}
-
-/// Populates `site` with a monomorphic `Instance` inline-value store plan after a successful
-/// `JS_SET_PROP` on a non-container heap object. Keeps the opcode byte `JS_SET_PROP`.
-unsafe fn cache_set_prop(rt: &mut Rt, site: *mut AttrCache, object: Value, name: Value) {
-    if !js_py_instance(object) {
-        return;
-    }
-    let plan = match attrs::probe_store(rt, object, name) {
-        Ok(plan) => plan,
-        Err(_) => {
-            rt.clear_exception();
-            return;
-        }
-    };
-    if let StorePlan::InlineValue {
-        type_version,
-        index,
-    } = plan
-        && type_version != 0
-    {
-        // SAFETY: `site` is a live record of the running code; no Python runs here.
-        unsafe {
-            (*site).index = index;
-            (*site).aux_version = 0;
-            (*site).form = Op::STORE_ATTR_DICT as u8;
-            (*site).type_version = type_version;
-        }
-    }
-}
-
-/// Populates `site` with a monomorphic `Instance` method plan after a successful
-/// `JS_LOAD_METHOD` on a non-callable class instance. Keeps the opcode byte `JS_LOAD_METHOD`.
-unsafe fn cache_load_method(
-    rt: &mut Rt,
-    owner: Gc<Code>,
-    site: *mut AttrCache,
-    object: Value,
-    name: Value,
-) {
-    if !js_py_instance(object) || js_checks_function_proto(rt, object) {
-        return;
-    }
-    let plan = match attrs::probe_method(rt, object, name) {
-        Ok(plan) => plan,
-        Err(_) => {
-            rt.clear_exception();
-            return;
-        }
-    };
-    if let MethodPlan::Method {
-        type_version,
-        function,
-        shadow,
-    } = plan
-        && type_version != 0
-        && Gc::<Function>::exact(function).is_some()
-        && attrs::method_hit(rt, object, type_version, shadow)
-    {
-        let shadow_field = match shadow {
-            ShadowCheck::None => NO_DICT_FIELD,
-            ShadowCheck::NoDict { field } => field,
-        };
-        // SAFETY: `site` belongs to `owner`; `cached` is untraced while guarded by `type_version`,
-        // and the barrier notifies the collector of the new reference in `owner`'s table.
-        unsafe {
-            (*site).index = shadow_field;
-            (*site).aux_version = 0;
-            (*site).cached = function;
-            (*site).form = Op::LOAD_METHOD_FUNC as u8;
-            (*site).type_version = type_version;
-        }
-        if objects::object_of(function).is_some() {
-            rt.barrier(owner);
-        }
-    }
-}
-
-/// Slow path of `JS_GET_PROP`.
+/// Trains an attribute site before generic semantics run. Inspection cannot re-enter JS
+/// (nor does it depend on an operand remaining in its slot after arbitrary JS has run).
 ///
 /// # Safety
-/// As [`binop_slow`]; `site` is this instruction's live attribute site.
+/// The published frame roots operands and `owner`; `site` is the verified member record.
+unsafe fn train_attr(
+    vm: &mut VmThread,
+    owner: Gc<Code>,
+    form: Op,
+    site: *mut AttrCache,
+    object: Value,
+) {
+    // SAFETY: caller contract; a raw address is not borrowed across the probe.
+    let (state, storage, name) = unsafe {
+        (&raw mut (*site).state, &raw mut (*site).js, (*site).name)
+    };
+    // SAFETY: this instruction is in its generic body with a live record.
+    if unsafe { quicken::due(state) } {
+        let plan = js_cache::probe_attr(&mut vm.rt, form.canonical(), object, name);
+        if plan.is_none() {
+            vm.rt.clear_exception();
+        }
+        // SAFETY: the published frame roots the code and operands.
+        unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
+    }
+}
+
+/// Slow property load, also used to train a cold site.
+///
+/// # Safety
+/// The published frame roots the operands and the live site belonging to `owner`.
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn get_prop_slow(
     th: *mut Thread,
+    owner: Gc<Code>,
     site: *mut AttrCache,
     object: Value,
-    name: Value,
 ) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
-    let result = js_runtime::js_get_prop_slow(vm, object, name);
-    if result.is_ok() {
-        // SAFETY: `site` is live and belongs to the running code.
-        unsafe { cache_get_prop(&mut vm.rt, site, object, name) };
-    }
-    to_abi(result)
+    // SAFETY: the slow path's contract applies to the probe.
+    unsafe { train_attr(vm, owner, Op::JS_GET_PROP_CACHED, site, object) };
+    to_abi(js_runtime::js_get_prop_slow(vm, object, unsafe { (*site).name }))
 }
 
-/// Slow path of `JS_SET_PROP`.
+/// Slow property store, also used to train a cold site.
 ///
 /// # Safety
-/// As [`binop_slow`]; `site` is this instruction's live attribute site.
+/// As [`get_prop_slow`].
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn set_prop_slow(
     th: *mut Thread,
+    owner: Gc<Code>,
     site: *mut AttrCache,
     object: Value,
-    name: Value,
     value: Value,
 ) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
-    let result = js_runtime::js_set_prop_slow(vm, object, name, value);
-    if result.is_ok() {
-        // SAFETY: `site` is live and belongs to the running code.
-        unsafe { cache_set_prop(&mut vm.rt, site, object, name) };
-    }
-    unit_to_abi(result)
+    // SAFETY: the slow path's contract applies to the probe.
+    unsafe { train_attr(vm, owner, Op::JS_SET_PROP_CACHED, site, object) };
+    unit_to_abi(js_runtime::js_set_prop_slow(vm, object, unsafe { (*site).name }, value))
 }
 
-/// Slow path of `JS_LOAD_METHOD`: returns the callable and writes the receiver (or
-/// `NO_SELF`) to `receiver` only on success.
+/// Slow method lookup; the receiver output is untouched on failure.
 ///
 /// # Safety
-/// As [`binop_slow`]; `owner` roots `site`, and `receiver` is the verified `R[A+2]` slot.
+/// As [`get_prop_slow`]; `receiver` is the verified output register.
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn load_method_slow(
@@ -502,49 +397,77 @@ unsafe extern "C" fn load_method_slow(
     owner: Gc<Code>,
     site: *mut AttrCache,
     object: Value,
-    name: Value,
     receiver: *mut Value,
 ) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
-    let result = js_runtime::js_load_method_slow(vm, object, name);
-    if result.is_ok() {
-        // SAFETY: `owner` roots `site`.
-        unsafe { cache_load_method(&mut vm.rt, owner, site, object, name) };
-    }
-    to_abi(result.map(|(callable, self_value)| {
-        // SAFETY: verified output slot, written after the lookup succeeded.
-        unsafe { receiver.write(self_value) };
-        callable
-    }))
+    // SAFETY: the slow path's contract applies to the probe.
+    unsafe { train_attr(vm, owner, Op::JS_LOAD_METHOD_CACHED, site, object) };
+    to_abi(js_runtime::js_load_method_slow(vm, object, unsafe { (*site).name }).map(
+        |(callable, self_value)| {
+            // SAFETY: verified output slot, written only on success.
+            unsafe { receiver.write(self_value) };
+            callable
+        },
+    ))
 }
 
-/// Slow path of `JS_GET_ELEM`.
+/// Trains a computed-key site before canonical lookup/store.
 ///
 /// # Safety
-/// As [`binop_slow`].
+/// The published frame roots the operands and the live site belonging to `owner`.
+unsafe fn train_elem(
+    vm: &mut VmThread,
+    owner: Gc<Code>,
+    form: Op,
+    site: *mut ItemCache,
+    object: Value,
+    key: Value,
+) {
+    // SAFETY: caller contract; raw addresses are not borrowed across the probe.
+    let (state, storage) = unsafe { (&raw mut (*site).state, &raw mut (*site).js) };
+    // SAFETY: the site is live.
+    if unsafe { quicken::due(state) } {
+        let plan = js_cache::probe_elem(&mut vm.rt, object, key);
+        // SAFETY: the published frame roots the code and operands.
+        unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
+    }
+}
+
+/// # Safety
+/// As [`train_elem`].
 #[cold]
 #[inline(never)]
-unsafe extern "C" fn get_elem_slow(th: *mut Thread, object: Value, key: Value) -> u64 {
+unsafe extern "C" fn get_elem_slow(
+    th: *mut Thread,
+    owner: Gc<Code>,
+    site: *mut ItemCache,
+    object: Value,
+    key: Value,
+) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
+    // SAFETY: the slow path's contract applies to the probe.
+    unsafe { train_elem(vm, owner, Op::JS_GET_ELEM_CACHED, site, object, key) };
     to_abi(js_runtime::js_get_elem_slow(vm, object, key))
 }
 
-/// Slow path of `JS_SET_ELEM`.
-///
 /// # Safety
-/// As [`binop_slow`].
+/// As [`train_elem`].
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn set_elem_slow(
     th: *mut Thread,
+    owner: Gc<Code>,
+    site: *mut ItemCache,
     object: Value,
     key: Value,
     value: Value,
 ) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
+    // SAFETY: the slow path's contract applies to the probe.
+    unsafe { train_elem(vm, owner, Op::JS_SET_ELEM_CACHED, site, object, key) };
     unit_to_abi(js_runtime::js_set_elem_slow(vm, object, key, value))
 }
 
@@ -562,7 +485,25 @@ pub unsafe fn JS_BUILD_OBJECT(st: &mut St, o: impl Operands) -> Ctl {
         st.k(index)
     };
     let items = st.base.wrapping_add(o.b());
-    let result = slow!(st, o, build_object(st.th, template, items, o.c()));
+    let count = o.c();
+    // Use the driver's active base, not the thread's last published frame. The explicit
+    // slice borrow ends before slow!: only the grant-only constructor may see this slice.
+    let hit = Gc::<FrozenDict>::downcast(template).and_then(|shape| {
+        // SAFETY: verified window in the separate VM stack mapping. No collection, root
+        // scan, callback or register write can occur during this borrow.
+        unsafe {
+            dict::try_from_literal_template(
+                Rt::from_thread(st.th),
+                shape,
+                core::slice::from_raw_parts(items, count),
+            )
+        }
+    });
+    let result = if let Some(value) = hit {
+        value
+    } else {
+        slow!(st, o, build_object(st.th, template, items, count))
+    };
     // SAFETY: A is a verified destination, written only after construction succeeds.
     unsafe { st.w(o.a(), result) };
     Ctl::Next
@@ -570,18 +511,22 @@ pub unsafe fn JS_BUILD_OBJECT(st: &mut St, o: impl Operands) -> Ctl {
 
 /// # Safety
 /// The published frame roots `template` and the `count` readable slots at `items`.
+#[cold]
+#[inline(never)]
 unsafe extern "C" fn build_object(
     th: *mut Thread,
     template: Value,
     items: *const Value,
     count: usize,
 ) -> u64 {
-    // SAFETY: slow! published the thread; the verified window stays live through allocation.
-    let (rt, values) = unsafe { (Rt::from_thread(th), core::slice::from_raw_parts(items, count)) };
+    // SAFETY: slow! published the running thread.
+    let rt = unsafe { Rt::from_thread(th) };
     let Some(shape) = Gc::<FrozenDict>::downcast(template) else {
         return to_abi(Err(rt.raise(Exc::SystemError, "invalid object literal template")));
     };
-    to_abi(dict::from_literal_template(rt, shape, values))
+    // SAFETY: frame mappings never move; the published frame roots the input through
+    // allocation. The constructor reads the raw slots after GC, without a live slice borrow.
+    to_abi(unsafe { dict::from_literal_window(rt, shape, items, count) })
 }
 
 /// `R[A] = binop(x, y, op)`: the fast path, else [`binop_slow`].
@@ -608,20 +553,131 @@ unsafe fn binop_into(st: &mut St, o: impl Operands, op: u32, x: Value, y: Value)
 pub unsafe fn JS_BINOP(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified operands; the X word exists.
     let (x, y, op) = unsafe { (st.r(o.b()), st.r(o.c()), st.fetch().bits()) };
+    if op == JS_OP_PREPARE_KEY {
+        if js_runtime::is_primitive(y) {
+            // SAFETY: A is a verified destination.
+            unsafe { st.w(o.a(), y) };
+            return Ctl::Next;
+        }
+        // SAFETY: handler-body contract. Key preparation has no numeric cache action.
+        return unsafe { binop_into(st, o, op, x, y) };
+    }
+    if js_cache::numeric_operator(op) {
+        // SAFETY: verified numeric selector with a binary site from the loader.
+        let site = unsafe { js_bin_site(st.kbase, o.start()) };
+        // SAFETY: the binary site is live. Stress can force this canonical form while
+        // the counter is SPECIALISED; that execution neither trains nor uses the action.
+        if unsafe { (*site).state.counter } < SPECIALISED {
+            generic!(st, o);
+            // SAFETY: this is the generic handler with an instruction start and live site.
+            unsafe { train_binary(st.th, o.start(), site, op, x, y) };
+        }
+    }
     // SAFETY: handler-body contract.
     unsafe { binop_into(st, o, op, x, y) }
 }
 
-/// `JS_BINOP_K A, B, C + X:FLG`: `R[A] = R[B] <op X> K[C]`.
+/// The numeric quickened form. A guard miss runs the canonical operation once.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JS_BINOP_NUMERIC(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified inputs and binary record. Leave PC at X on a miss.
+    let (x, y, site) = unsafe { (st.r(o.b()), st.r(o.c()), js_bin_site(st.kbase, o.start())) };
+    // SAFETY: site was allocated for this instruction; X is the immutable operator word.
+    let result = match unsafe { (*site).action } {
+        BinaryAction::IntAdd if x.is_int() && y.is_int() => int_binop(JS_OP_ADD, x, y),
+        BinaryAction::IntSub if x.is_int() && y.is_int() => int_binop(JS_OP_SUB, x, y),
+        BinaryAction::IntMul if x.is_int() && y.is_int() => int_binop(JS_OP_MUL, x, y),
+        BinaryAction::Int if x.is_int() && y.is_int() => int_binop(unsafe { (*st.pc).bits() }, x, y),
+        BinaryAction::Float if x.is_float() && y.is_float() => {
+            float_binop(unsafe { (*st.pc).bits() }, x.as_f64(), y.as_f64())
+        }
+        BinaryAction::Number => fast_numbers(unsafe { (*st.pc).bits() }, x, y),
+        _ => None,
+    };
+    if let Some(value) = result {
+        // SAFETY: consume the X word and write the verified output.
+        unsafe {
+            let _ = st.fetch();
+            st.w(o.a(), value);
+        }
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: the miss leaves all operands untouched for the canonical body.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        JS_BINOP(st, o)
+    }
+}
+
+/// # Safety
+/// The running thread owns `site`, the state of the numeric binary instruction at `pc`.
+#[cold]
+#[inline(never)]
+unsafe fn train_binary(
+    th: *mut Thread,
+    pc: *const abi::Ins,
+    site: *mut JsBinSite,
+    op: u32,
+    x: Value,
+    y: Value,
+) {
+    // SAFETY: caller contract.
+    let state = unsafe { &raw mut (*site).state };
+    if !unsafe { quicken::due(state) } {
+        return;
+    }
+    let old = unsafe { (*site).action };
+    let action = if x.is_int()
+        && y.is_int()
+        && !matches!(old, BinaryAction::Float | BinaryAction::Number)
+    {
+        match op {
+            JS_OP_ADD => BinaryAction::IntAdd,
+            JS_OP_SUB => BinaryAction::IntSub,
+            JS_OP_MUL => BinaryAction::IntMul,
+            _ => BinaryAction::Int,
+        }
+    } else if x.is_float()
+        && y.is_float()
+        && matches!(old, BinaryAction::None | BinaryAction::Float)
+    {
+        BinaryAction::Float
+    } else if number(x).is_some() && number(y).is_some() {
+        BinaryAction::Number
+    } else {
+        BinaryAction::None
+    };
+    // SAFETY: the driver owns this thread, current instruction and live site.
+    unsafe {
+        if action == BinaryAction::None {
+            quicken::failed(th, state, Op::JS_BINOP);
+        } else {
+            (*site).action = if quicken::poisoned(th) { BinaryAction::None } else { action };
+            quicken::install(th, pc, Op::JS_BINOP_NUMERIC, state);
+        }
+    }
+}
+
+/// `JS_BINOP_K A, B, C + X:FLG`: operator X on `R[B]` and `K[C]`.
+/// `JS_BINOP_K_LEFT` makes the constant the left operand.
 ///
 /// # Safety
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn JS_BINOP_K(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified operands; the X word exists.
-    let (x, y, op) = unsafe { (st.r(o.b()), st.k(o.c()), st.fetch().bits()) };
+    let (value, constant, flags) = unsafe { (st.r(o.b()), st.k(o.c()), st.fetch().bits()) };
+    let (x, y) = if flags & JS_BINOP_K_LEFT != 0 {
+        (constant, value)
+    } else {
+        (value, constant)
+    };
     // SAFETY: handler-body contract.
-    unsafe { binop_into(st, o, op, x, y) }
+    unsafe { binop_into(st, o, flags & !JS_BINOP_K_LEFT, x, y) }
 }
 
 /// `JS_UNARY A, B, C`: `R[A] = <op C> R[B]`.
@@ -659,23 +715,36 @@ pub unsafe fn JS_BR_TRUTHY(st: &mut St, o: impl Operands) -> Ctl {
 }
 
 /// `JS_BR_CMP A, B, C + X:J`: jump by X when `R[A] <cmp> R[B]` equals the sense, with
-/// `C = (cmp << 1) | sense`. Comparison ids `0..=7` are the `JS_BINOP` sub-ops
-/// `JS_OP_SEQ..=JS_OP_GE` in the same order.
+/// `C = (cmp << 1) | sense`. `JS_BR_CMP_CONST` selects `K[B]`; `JS_BR_CMP_CONST_LEFT`
+/// puts it first. Comparison ids are the `JS_BINOP` sub-ops `JS_OP_SEQ..=JS_OP_GE`.
 ///
 /// # Safety
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn JS_BR_CMP(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified registers; the X word exists.
-    let (x, y, jump) = unsafe { (st.r(o.a()), st.r(o.b()), st.fetch().x_displacement()) };
     let flags = o.c() as u32;
-    let op = JS_OP_SEQ + (flags >> 1);
+    // SAFETY: verified input and X word.
+    let (value, jump) = unsafe { (st.r(o.a()), st.fetch().x_displacement()) };
+    // SAFETY: verification checked B according to the constant flag.
+    let other = unsafe {
+        if flags & JS_BR_CMP_CONST != 0 {
+            st.k(o.b())
+        } else {
+            st.r(o.b())
+        }
+    };
+    let (x, y) = if flags & JS_BR_CMP_CONST_LEFT != 0 {
+        (other, value)
+    } else {
+        (value, other)
+    };
+    let op = JS_OP_SEQ + ((flags & JS_BR_CMP_MAX) >> 1);
     let result = if let Some(result) = fast_binop(op, x, y) {
         result
     } else {
         slow!(st, o, binop_slow(st.th, op, x, y))
     };
-    if js_runtime::js_truthy(result) == (flags & 1 != 0) {
+    if js_runtime::js_truthy(result) == (flags & JS_BR_CMP_SENSE_BIT != 0) {
         branch!(st, o, jump);
     }
     Ctl::Next
@@ -687,32 +756,48 @@ pub unsafe fn JS_BR_CMP(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified operands and live attribute site.
-    let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
-    // Monomorphic inline-value hit for class instances (type version uniquely pins the class).
-    // SAFETY: `site` is live and `st.th` owns the runtime.
-    let (version, index, form, name) =
-        unsafe { ((*site).type_version, (*site).index, (*site).form, (*site).name) };
-    if version != 0
-        && form == Op::LOAD_ATTR_DICT as u8
-        // SAFETY: `st.th` is the running thread; reading type version allocates nothing.
-        && unsafe { Rt::type_of_thread(st.th, object) }.version.get() == version
-        // SAFETY: matched an inline-values plan's type version: an `Instance`.
-        && let Some(value) = unsafe { instance::inline_value_unchecked(object, index) }
+    // SAFETY: verified operands, site and runtime.
+    let (object, site, rt) = unsafe {
+        (st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
+    };
+    let state = unsafe { &raw mut (*site).state };
+    let value = if unsafe { (*state).counter } != 0
+        && let Some(value) = fast_get_prop(rt, object, unsafe { (*site).name }, o.fast())
     {
-        // SAFETY: verified destination register.
+        // SAFETY: the live site counts down even when the canonical leaf succeeds.
+        let _ = unsafe { quicken::due(state) };
+        value
+    } else {
+        // SAFETY: the active frame roots the code and its site.
+        let owner = unsafe { running_code(st) };
+        slow!(st, o, get_prop_slow(st.th, owner, site, object))
+    };
+    // SAFETY: verified destination.
+    unsafe { st.w(o.a(), value) };
+    Ctl::Next
+}
+
+/// Guarded property load from the receiver's live storage, including polymorphic sites.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified operands, site and runtime.
+    let (object, site, rt) = unsafe {
+        (st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
+    };
+    if let Some(value) = js_cache::get_prop_hit(rt, unsafe { &*site }, object) {
+        // SAFETY: verified destination.
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
     }
-    // SAFETY: the site belongs to this instruction; the probe cannot run Python or collect.
-    let value = if let Some(value) = fast_get_prop(object, unsafe { &mut *site }) {
-        value
-    } else {
-        slow!(st, o, get_prop_slow(st.th, site, object, name))
-    };
-    // SAFETY: verified destination register.
-    unsafe { st.w(o.a(), value) };
-    Ctl::Next
+    generic!(st, o);
+    // SAFETY: live site; the hit had no visible effect on a miss.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        JS_GET_PROP(st, o)
+    }
 }
 
 /// `JS_SET_PROP A, B, C`: `R[B].name = R[A]` with `name = attr[C]`.
@@ -721,41 +806,33 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn JS_SET_PROP(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified operands and live attribute site.
-    let (value, object, site) = unsafe { (st.r(o.a()), st.r(o.b()), attr_site(st, o.c())) };
-    // SAFETY: `site` is live; copy fields by value.
-    let (version, index, form, name) =
-        unsafe { ((*site).type_version, (*site).index, (*site).form, (*site).name) };
-    if version != 0
-        && form == Op::STORE_ATTR_DICT as u8
-        // SAFETY: `st.th` is the running thread.
-        && unsafe { Rt::type_of_thread(st.th, object) }.version.get() == version
-    {
-        if let Some(owner) = objects::object_of(object)
-            && watched_store(owner, value)
-        {
-            generic!(st, o);
-        }
-        let stored = if o.fast() {
-            // SAFETY: matched inline-values plan's type version and tested unwatched above.
-            unsafe { instance::set_inline_value_unwatched(object, index, value) }
-        } else {
-            // SAFETY: matched inline-values plan's type version; `st.th` owns the runtime.
-            unsafe {
-                instance::set_inline_value_unchecked(
-                    Rt::from_thread_ref(st.th),
-                    object,
-                    index,
-                    value,
-                )
-            }
-        };
-        if stored {
-            return Ctl::Next;
-        }
-    }
-    let _ = slow!(st, o, set_prop_slow(st.th, site, object, name, value));
+    // SAFETY: verified operands; the active frame roots its code and site.
+    let (value, object, site, owner) = unsafe {
+        (st.r(o.a()), st.r(o.b()), attr_site(st, o.c()), running_code(st))
+    };
+    let _ = slow!(st, o, set_prop_slow(st.th, owner, site, object, value));
     Ctl::Next
+}
+
+/// Guarded property overwrite of the current receiver's storage.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JS_SET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified operands, site and runtime.
+    let (value, object, site, rt) = unsafe {
+        (st.r(o.a()), st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
+    };
+    if js_cache::set_prop(rt, unsafe { &*site }, object, value, o.fast()) {
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: live site; neither a failed guard nor a leaf barrier bail has done a store.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        JS_SET_PROP(st, o)
+    }
 }
 
 /// `JS_LOAD_METHOD A, B, C`: `R[A]` = the callable `R[B].name`, `R[A+2]` = its receiver or
@@ -765,58 +842,56 @@ pub unsafe fn JS_SET_PROP(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn JS_LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified operands and live attribute site.
-    let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
-    // Monomorphic class-method hit: type version pins the class and method; shadow check
-    // guarantees the instance has not materialised a dict shadowing the method.
-    // SAFETY: `site` is live; copy plain fields before use.
-    let (version, shadow_field, form, name) =
-        unsafe { ((*site).type_version, (*site).index, (*site).form, (*site).name) };
-    if version != 0
-        && form == Op::LOAD_METHOD_FUNC as u8
-        // SAFETY: `st.th` is the running thread.
-        && unsafe { Rt::type_of_thread(st.th, object) }.version.get() == version
-    {
-        let unshadowed = if shadow_field == NO_DICT_FIELD {
-            true
-        } else if let Some(inst) = Gc::<Instance>::downcast(object)
-            && shadow_field < u32::from(inst.ty().layout().fields)
-        {
-            // SAFETY: `Instance` whose layout has `shadow_field`.
-            unsafe { instance::field_unchecked(object, shadow_field) }.is_unbound()
-        } else {
-            false
-        };
-        if unshadowed {
-            // SAFETY: type version matched, so `cached` is live; A and A+2 are verified outputs.
-            unsafe {
-                let callable = (*site).cached;
-                st.w(o.a() + 2, object);
-                st.w(o.a(), callable);
-            }
-            return Ctl::Next;
-        }
-    }
-    let own = match (Gc::<Dict>::exact(object), Gc::<Str>::exact(name)) {
-        // SAFETY: `site` is live and the probe makes no calls into Python.
-        (Some(map), Some(key)) => own_property(map, key, unsafe { &mut *site }),
-        _ => None,
+    // SAFETY: verified operands and site.
+    let (object, site, rt) = unsafe {
+        (st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
     };
-    if let Some(callable) = own {
-        // SAFETY: verified F6 window: A and A+2 are registers.
+    let state = unsafe { &raw mut (*site).state };
+    let callable = if unsafe { (*state).counter } != 0
+        && let Some(callable) = fast_own(rt, object, unsafe { (*site).name }, o.fast())
+    {
+        let receiver = if js_runtime::binds_receiver(callable) { object } else { Value::NO_SELF };
+        // SAFETY: live site and verified F6 output.
         unsafe {
-            st.w(o.a() + 2, own_method_receiver(object, callable));
+            let _ = quicken::due(state);
+            st.w(o.a() + 2, receiver);
+        }
+        callable
+    } else {
+        // SAFETY: the active frame roots the code and its site.
+        let owner = unsafe { running_code(st) };
+        let receiver = st.base.wrapping_add(o.a() + 2);
+        slow!(st, o, load_method_slow(st.th, owner, site, object, receiver))
+    };
+    // SAFETY: verified destination; the slow path wrote the receiver on success.
+    unsafe { st.w(o.a(), callable) };
+    Ctl::Next
+}
+
+/// Guarded method load without a descriptor or prototype-chain lookup.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JS_LOAD_METHOD_CACHED(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified operands, site and runtime.
+    let (object, site, rt) = unsafe {
+        (st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
+    };
+    if let Some((callable, receiver)) = js_cache::load_method_hit(rt, unsafe { &*site }, object) {
+        // SAFETY: verified F6 output window.
+        unsafe {
+            st.w(o.a() + 2, receiver);
             st.w(o.a(), callable);
         }
         return Ctl::Next;
     }
-    let receiver = st.base.wrapping_add(o.a() + 2);
-    // SAFETY: running frame's header holds its live code object.
-    let owner = unsafe { running_code(st) };
-    let callable = slow!(st, o, load_method_slow(st.th, owner, site, object, name, receiver));
-    // SAFETY: verified destination; the slow path wrote the receiver on success.
-    unsafe { st.w(o.a(), callable) };
-    Ctl::Next
+    generic!(st, o);
+    // SAFETY: live site and no writes on miss.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        JS_LOAD_METHOD(st, o)
+    }
 }
 
 /// `JS_GET_ELEM A, B, C + X:I_ITEM`: `R[A] = R[B][R[C]]`.
@@ -825,19 +900,52 @@ pub unsafe fn JS_LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn JS_GET_ELEM(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified operands; the X word (item site) exists and is consumed once.
-    let (object, key) = unsafe {
-        let _site = st.fetch();
-        (st.r(o.b()), st.r(o.c()))
+    // SAFETY: the X word is the verified item site; B and C are input registers.
+    let (object, key, site, rt) = unsafe {
+        let index = st.fetch().bits() as usize;
+        (st.r(o.b()), st.r(o.c()), item_site(st, index), Rt::from_thread_ref(st.th))
     };
-    let value = if let Some(value) = fast_get_elem(object, key) {
+    let state = unsafe { &raw mut (*site).state };
+    let value = if unsafe { (*state).counter } != 0
+        && let Some(value) = fast_get_elem(rt, object, key, o.fast())
+    {
+        // SAFETY: live site.
+        let _ = unsafe { quicken::due(state) };
         value
     } else {
-        slow!(st, o, get_elem_slow(st.th, object, key))
+        // SAFETY: the running frame roots the code and site.
+        let owner = unsafe { running_code(st) };
+        slow!(st, o, get_elem_slow(st.th, owner, site, object, key))
     };
-    // SAFETY: verified destination register.
+    // SAFETY: verified destination.
     unsafe { st.w(o.a(), value) };
     Ctl::Next
+}
+
+/// Guarded computed-key load through an item site; consumes X only on a hit.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JS_GET_ELEM_CACHED(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified operands and X word.
+    let (object, key, site) = unsafe {
+        (st.r(o.b()), st.r(o.c()), item_site(st, (*st.pc).bits() as usize))
+    };
+    if let Some(value) = js_cache::get_elem(unsafe { &*site }, object, key, o.fast()) {
+        // SAFETY: consume X and write the verified destination.
+        unsafe {
+            let _ = st.fetch();
+            st.w(o.a(), value);
+        }
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: live site; the canonical body will consume X.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        JS_GET_ELEM(st, o)
+    }
 }
 
 /// `JS_SET_ELEM A, B, C + X:I_ITEM`: `R[B][R[C]] = R[A]`.
@@ -846,21 +954,49 @@ pub unsafe fn JS_GET_ELEM(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn JS_SET_ELEM(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: verified operands; the X word (item site) exists and is consumed once.
-    let (value, object, key) = unsafe {
-        let _site = st.fetch();
-        (st.r(o.a()), st.r(o.b()), st.r(o.c()))
+    // SAFETY: X is the verified item site and A, B and C are input registers.
+    let (value, object, key, site, rt) = unsafe {
+        let index = st.fetch().bits() as usize;
+        (
+            st.r(o.a()), st.r(o.b()), st.r(o.c()), item_site(st, index),
+            Rt::from_thread_ref(st.th),
+        )
     };
-    if let Some(items) = Gc::<List>::exact(object)
-        && key.is_int()
-        && let Ok(index) = usize::try_from(key.as_int())
-        && index < list::len(items)
+    let state = unsafe { &raw mut (*site).state };
+    if unsafe { (*state).counter } != 0
+        && js_cache::list_store(rt, object, key, value, o.fast())
     {
-        // SAFETY: `index < len` was checked just above with nothing run in between; the
-        // driver exclusively owns the thread for the borrow.
-        unsafe { list::set_item_unchecked(Rt::from_thread_ref(st.th), items, index, value) };
+        // SAFETY: live site. The store already succeeded without re-entering the VM.
+        let _ = unsafe { quicken::due(state) };
         return Ctl::Next;
     }
-    let _ = slow!(st, o, set_elem_slow(st.th, object, key, value));
+    let owner = unsafe { running_code(st) };
+    let _ = slow!(st, o, set_elem_slow(st.th, owner, site, object, key, value));
     Ctl::Next
+}
+
+/// Guarded computed-key store through an item site; consumes X only on a hit.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn JS_SET_ELEM_CACHED(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified operands, X word and running thread.
+    let (value, object, key, site, rt) = unsafe {
+        (
+            st.r(o.a()), st.r(o.b()), st.r(o.c()), item_site(st, (*st.pc).bits() as usize),
+            Rt::from_thread_ref(st.th),
+        )
+    };
+    if js_cache::set_elem(rt, unsafe { &*site }, object, key, value, o.fast()) {
+        // SAFETY: the store succeeded; consume X without replay.
+        let _ = unsafe { st.fetch() };
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: live site; canonical body reads the original X word.
+    unsafe {
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        JS_SET_ELEM(st, o)
+    }
 }

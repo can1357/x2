@@ -2,19 +2,21 @@
 //!
 //! Results go to a destination register chosen by the caller ([`Cx::expr_to`]) or to a new
 //! temporary ([`Cx::expr`]), which returns a bound fast local in place instead of copying it,
-//! so `i < n` and `x + 1` on locals read their slots directly. Binary operators with a
-//! literal right operand use `JS_BINOP_K`; comparisons in a test position branch with
-//! `JS_BR_CMP` without materializing a boolean.
+//! so `i < n` and `x + 1` on locals read their slots directly. Binary operators and branch
+//! comparisons can read a constant operand directly, on either side of the operator.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use abi::{CommonConst, Op};
+use compiler::opflags::JsControlOp;
 use compiler::build::{CallWindow, Count, Flags, Reg};
 use compiler::opflags::{
-    JS_BR_IF_FALSE, JS_BR_IF_TRUE, JS_OP_IN, JS_OP_SUB, JS_UNARY_POS, JS_UNARY_TOSTRING,
-    JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
+    JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_IF_FALSE, JS_BR_IF_TRUE,
+    JS_OP_IN, JS_OP_PREPARE_KEY, JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_TONUMERIC,
+    JS_UNARY_TOSTRING, JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
 };
-use compiler::{Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite};
+use compiler::{Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, NameIdx};
 
 use super::{Body, Callee, Cx, EnumCtx, Storage, Val, number_constant, number_key};
 use crate::ast::{
@@ -22,7 +24,7 @@ use crate::ast::{
     FuncExpr, LogicalOp, MemberProp, MethodKind, ObjectProp, Param, Pattern, PropKey, Span,
     Stmt, TemplateChunk, UnaryOp, UpdateOp,
 };
-use crate::scope::FuncId;
+use crate::scope::{BindKind, BindingId, FuncId};
 
 /// One element of a list being built: an array literal element or a call argument.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +46,57 @@ enum Key<'a> {
     Name(Cow<'a, str>),
     /// A computed key in a register.
     Reg(Val),
+}
+
+/// The value evaluation order and storage order of a statically known literal prefix.
+#[derive(Default)]
+struct StaticObject<'a> {
+    keys: Vec<(NameIdx, u32)>,
+    slots: HashMap<NameIdx, usize>,
+    values: Vec<(&'a ObjectProp, usize)>,
+}
+
+impl<'a> StaticObject<'a> {
+    fn slot(&mut self, key: (NameIdx, u32)) -> usize {
+        *self.slots.entry(key.0).or_insert_with(|| {
+            let slot = self.keys.len();
+            self.keys.push(key);
+            slot
+        })
+    }
+
+    fn spread(&mut self, source: Self) {
+        // Object spread copies integer-index keys first, not in value-evaluation order.
+        if source.keys.iter().any(|&(_, index)| index != u32::MAX) {
+            let mut order: Vec<usize> = (0..source.keys.len()).collect();
+            order.sort_unstable_by_key(|&slot| (source.keys[slot].1, slot));
+            for source_slot in order {
+                self.slot(source.keys[source_slot]);
+            }
+        } else {
+            for &key in &source.keys {
+                self.slot(key);
+            }
+        }
+        for (prop, slot) in source.values {
+            self.values.push((prop, self.slots[&source.keys[slot].0]));
+        }
+    }
+}
+
+/// The special literal prototype setter is a colon property, never a shorthand or method.
+fn is_proto_property(prop: &ObjectProp) -> bool {
+    matches!(prop, ObjectProp::KeyValue {
+        key: PropKey::Ident(name) | PropKey::Str(name), value, span,
+    } if &**name == "__proto__" && value.span().start != span.start)
+}
+
+/// An object's keys that are canonical `u32` indices are ordered before its string keys.
+fn object_index(name: &str) -> u32 {
+    if (name.len() > 1 && name.starts_with('0')) || !name.bytes().all(|c| c.is_ascii_digit()) {
+        return u32::MAX;
+    }
+    name.parse().unwrap_or(u32::MAX)
 }
 
 /// The static name of a property key (`#x` for a private name), when it has one.
@@ -154,22 +207,30 @@ impl<'a> Cx<'a> {
 
     /// Evaluates `expr`: a bound local in place, anything else into a new temporary.
     pub(crate) fn expr(&mut self, expr: &'a Expr) -> Val {
-        match expr {
-            Expr::Ident(name, span) if !self.is_enum_member(name) => {
-                if let Some(&binding) = self.t.refs.get(&span.start) {
-                    return self.load_binding(binding);
-                }
-            }
-            Expr::This(_) => {
-                if let Some(binding) = self.t.this_of(self.func()) {
-                    return self.load_binding(binding);
-                }
-            }
-            _ => {}
+        if let Some(binding) = self.expr_binding(expr) {
+            return self.load_binding(binding);
         }
         let dst = self.alloc();
         self.expr_to(expr, dst);
         Val::temp(dst)
+    }
+
+    fn expr_binding(&self, expr: &Expr) -> Option<BindingId> {
+        match expr {
+            Expr::Ident(name, span)
+                if !self.is_enum_member(name) && !self.t.constant_reads.contains_key(&span.start) =>
+            {
+                self.t.refs.get(&span.start).copied()
+            }
+            Expr::This(_) => self.t.this_of(self.func()),
+            _ => None,
+        }
+    }
+
+    /// A register usable directly, without skipping a TDZ or live import lookup.
+    fn bound_expr_slot(&mut self, expr: &Expr) -> Option<Reg> {
+        let binding = self.expr_binding(expr)?;
+        self.bound_binding_slot(binding)
     }
 
     /// Evaluates `left` for an operation that evaluates `later` before using it: copied to a
@@ -460,12 +521,21 @@ impl<'a> Cx<'a> {
                 op, left, right, ..
             } if op.br_cmp().is_some() => {
                 let id = op.br_cmp().expect("checked above");
-                let a = self.expr_before(left, right);
-                let b = self.expr(right);
                 let flags = (id << 1) | u32::from(jump_if);
-                self.e().abcx(Op::JS_BR_CMP, a.reg, b.reg, Flags(flags), target);
-                self.free(b);
-                self.free(a);
+                if let Some((k, variable, constant_left)) = self.binary_constant(left, right) {
+                    let value = self.expr(variable);
+                    let side = if constant_left { JS_BR_CMP_CONST_LEFT } else { 0 };
+                    self.e().abcx(
+                        Op::JS_BR_CMP, value.reg, k, Flags(flags | JS_BR_CMP_CONST | side), target,
+                    );
+                    self.free(value);
+                } else {
+                    let a = self.expr_before(left, right);
+                    let b = self.expr(right);
+                    self.e().abcx(Op::JS_BR_CMP, a.reg, b.reg, Flags(flags), target);
+                    self.free(b);
+                    self.free(a);
+                }
             }
             Expr::Bool(value, _) => {
                 if *value == jump_if {
@@ -494,24 +564,13 @@ impl<'a> Cx<'a> {
 
     // ── constants and names ─────────────────────────────────────────────────────
 
-    /// The constant `expr` denotes: a literal, a negated number, or a `const enum` member.
+    /// The constant `expr` denotes: a literal, a propagated primitive, or a `const enum` member.
     pub(crate) fn constant_of(&self, expr: &Expr) -> Option<Constant> {
         Some(match expr {
-            Expr::Null(_) => Constant::None,
-            Expr::Undefined(_) => Constant::Undefined,
-            Expr::Bool(value, _) => Constant::Bool(*value),
-            Expr::Int(value, _) => number_constant(*value as f64),
-            Expr::Float(value, _) => Constant::float(*value),
-            Expr::Str(value, _) => Constant::Str(value.clone()),
-            Expr::Unary {
-                op: UnaryOp::Minus,
-                arg,
-                ..
-            } => match &**arg {
-                Expr::Int(value, _) => number_constant(-(*value as f64)),
-                Expr::Float(value, _) => Constant::float(-value),
-                _ => return None,
-            },
+            Expr::Ident(name, span) if !self.is_enum_member(name) => {
+                let binding = self.t.constant_reads.get(&span.start)?;
+                self.t.module_constants.get(binding)?.clone()
+            }
             Expr::Member {
                 object,
                 prop: MemberProp::Ident(member),
@@ -527,7 +586,7 @@ impl<'a> Cx<'a> {
                     crate::scope::EnumValue::Str(value) => Constant::Str(value.clone()),
                 }
             }
-            _ => return None,
+            _ => return crate::scope::primitive_constant(expr),
         })
     }
 
@@ -563,27 +622,68 @@ impl<'a> Cx<'a> {
                     self.fail("Assignment to constant variable.", span);
                     return;
                 }
+                if !decl {
+                    self.check_tdz_write(binding);
+                }
                 self.store_binding(binding, value);
             }
             None => self.store_global(value, name),
         }
     }
 
+    fn needs_tdz_write_check(&mut self, binding: BindingId) -> bool {
+        let entry = &self.t.bindings[binding];
+        !entry.global
+            && matches!(entry.kind, BindKind::Let | BindKind::Class)
+            && !matches!(self.storage(binding), Storage::Slot(slot) if self.unit().emit.is_bound(slot))
+    }
+
+    /// PutValue checks a private lexical binding is initialized after evaluating the RHS.
+    fn check_tdz_write(&mut self, binding: BindingId) {
+        if self.needs_tdz_write_check(binding) {
+            let previous = self.load_binding(binding);
+            self.free(previous);
+        }
+    }
+
+    fn store_assignment(&mut self, binding: Option<BindingId>, name: &str, value: Reg) {
+        match binding {
+            Some(binding) => self.store_binding(binding, value),
+            None => self.store_global(value, name),
+        }
+    }
+
     // ── operators ──────────────────────────────────────────────────────────────
 
-    fn binary_to(&mut self, op: BinaryOp, left: &'a Expr, right: &'a Expr, dst: Reg) {
-        let a = self.expr_before(left, right);
+    /// Finds a side-effect-free constant and leaves the other operand to be evaluated.
+    fn binary_constant(
+        &mut self,
+        left: &'a Expr,
+        right: &'a Expr,
+    ) -> Option<(compiler::ConstIdx, &'a Expr, bool)> {
         if let Some(constant) = self.constant_of(right) {
-            let k = self.e().constant(constant);
-            self.e()
-                .abcx(Op::JS_BINOP_K, dst, a.reg, k, Flags(op.js_op()));
+            Some((self.e().constant(constant), left, false))
         } else {
+            let constant = self.constant_of(left)?;
+            Some((self.e().constant(constant), right, true))
+        }
+    }
+
+    fn binary_to(&mut self, op: BinaryOp, left: &'a Expr, right: &'a Expr, dst: Reg) {
+        if let Some((k, variable, constant_left)) = self.binary_constant(left, right) {
+            let value = self.expr(variable);
+            let side = if constant_left { JS_BINOP_K_LEFT } else { 0 };
+            self.e()
+                .abcx(Op::JS_BINOP_K, dst, value.reg, k, Flags(op.js_op() | side));
+            self.free(value);
+        } else {
+            let a = self.expr_before(left, right);
             let b = self.expr(right);
             self.e()
                 .abcx(Op::JS_BINOP, dst, a.reg, b.reg, Flags(op.js_op()));
             self.free(b);
+            self.free(a);
         }
-        self.free(a);
     }
 
     fn logical_to(&mut self, op: LogicalOp, left: &'a Expr, right: &'a Expr, dst: Reg) {
@@ -705,24 +805,13 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// The `JS_BINOP_K` constant adding one (`x - -1`) or subtracting one (`x - 1`):
-    /// `ToNumeric` included, so `"5"++` is `6`.
-    fn step_constant(&mut self, op: UpdateOp) -> compiler::ConstIdx {
-        let step = match op {
-            UpdateOp::Inc => -1,
-            UpdateOp::Dec => 1,
-        };
-        self.e().constant(Constant::Int(Int::Small(step)))
-    }
-
     /// `++x`, `x--`, …; the expression's value goes to `dst` when given.
     #[allow(
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
     pub(crate) fn update(&mut self, op: UpdateOp, prefix: bool, arg: &'a Expr, dst: Option<Reg>) {
-        let step = self.step_constant(op);
-        let sub = Flags(JS_OP_SUB);
+        let old = if prefix { None } else { dst };
         match arg {
             Expr::Ident(name, span) => {
                 let binding = self.t.refs.get(&span.start).copied();
@@ -736,20 +825,11 @@ impl<'a> Cx<'a> {
                     && let Storage::Slot(slot) = self.storage(binding)
                     && self.unit().emit.is_bound(slot)
                 {
-                    match dst {
-                        Some(dst) if !prefix => {
-                            self.e()
-                                .abc(Op::JS_UNARY, dst, slot, Flags(JS_UNARY_POS));
-                            self.e().abcx(Op::JS_BINOP_K, slot, dst, step, sub);
-                        }
-                        _ => {
-                            self.e().abcx(Op::JS_BINOP_K, slot, slot, step, sub);
-                            if let Some(dst) = dst {
-                                self.e().ad(Op::MOVE, dst, slot);
-                            }
-                        }
-                    }
+                    self.step(op, slot, old);
                     self.store_mirrors(binding, slot);
+                    if prefix && let Some(dst) = dst && dst != slot {
+                        self.e().ad(Op::MOVE, dst, slot);
+                    }
                     return;
                 }
                 let work = self.alloc();
@@ -757,7 +837,7 @@ impl<'a> Cx<'a> {
                     Some(binding) => self.load_binding_to(binding, work),
                     None => self.load_global(work, name),
                 }
-                self.step(work, step, prefix, dst);
+                self.step(op, work, old);
                 match binding {
                     Some(binding) => self.store_binding(binding, work),
                     None => self.store_global(work, name),
@@ -769,14 +849,18 @@ impl<'a> Cx<'a> {
             }
             Expr::Member { object, prop, .. } => {
                 let (object, key) = self.member_target(object, prop);
-                let work = self.alloc();
-                self.get_member(work, object.reg, &key);
-                self.step(work, step, prefix, dst);
-                self.set_member(work, object.reg, &key);
-                if prefix && let Some(dst) = dst {
-                    self.e().ad(Op::MOVE, dst, work);
+                let work = if prefix && let Some(dst) = dst && self.regs().is_temp(dst) {
+                    Val::slot(dst)
+                } else {
+                    Val::temp(self.alloc())
+                };
+                self.get_member(work.reg, object.reg, &key);
+                self.step(op, work.reg, old);
+                self.set_member(work.reg, object.reg, &key);
+                if prefix && let Some(dst) = dst && dst != work.reg {
+                    self.e().ad(Op::MOVE, dst, work.reg);
                 }
-                self.free_reg(work);
+                self.free(work);
                 self.free_key(key);
                 self.free(object);
             }
@@ -784,24 +868,25 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// `R[work]` stepped by one; a postfix value (`ToNumeric` of the old one) to `dst`.
-    fn step(&mut self, work: Reg, step: compiler::ConstIdx, prefix: bool, dst: Option<Reg>) {
-        let sub = Flags(JS_OP_SUB);
-        match dst {
-            Some(dst) if !prefix => {
-                self.e()
-                    .abc(Op::JS_UNARY, dst, work, Flags(JS_UNARY_POS));
-                self.e().abcx(Op::JS_BINOP_K, work, dst, step, sub);
-            }
-            _ => {
-                self.e().abcx(Op::JS_BINOP_K, work, work, step, sub);
-            }
-        }
+    /// Steps `R[work]` by one; optionally keeps its old numeric value in `R[old]`.
+    fn step(&mut self, op: UpdateOp, work: Reg, old: Option<Reg>) {
+        let numeric = if let Some(old) = old {
+            self.e().abc(Op::JS_UNARY, old, work, Flags(JS_UNARY_TONUMERIC));
+            old
+        } else {
+            work
+        };
+        let step = match op {
+            UpdateOp::Inc => JS_UNARY_INC,
+            UpdateOp::Dec => JS_UNARY_DEC,
+        };
+        self.e().abc(Op::JS_UNARY, work, numeric, Flags(step));
     }
 
     // ── members ────────────────────────────────────────────────────────────────
 
-    /// Evaluates the object and key of a member target (`super` stands for `this`).
+    /// Evaluates the object and raw key of a member target (`super` stands for `this`).
+    /// The property operations coerce the raw key independently on each read and write.
     fn member_target(&mut self, object: &'a Expr, prop: &'a MemberProp) -> (Val, Key<'a>) {
         let object = if matches!(object, Expr::Super(_)) {
             match self.t.this_of(self.func()) {
@@ -937,18 +1022,19 @@ impl<'a> Cx<'a> {
             return;
         }
         if op == AssignOp::Assign {
-            match (dst, binding) {
-                (None, Some(binding)) => self.assign_binding(binding, right, Some(name)),
-                (Some(dst), _) => {
-                    self.expr_named(right, dst, Some(name));
-                    self.store_ident(name, span, dst, false);
+            if dst.is_none()
+                && let Some(binding) = binding
+                && !self.needs_tdz_write_check(binding)
+            {
+                self.assign_binding(binding, right, Some(name));
+            } else {
+                let value = dst.map_or_else(|| Val::temp(self.alloc()), Val::slot);
+                self.expr_named(right, value.reg, Some(name));
+                if let Some(binding) = binding {
+                    self.check_tdz_write(binding);
                 }
-                (None, None) => {
-                    let value = self.alloc();
-                    self.expr_named(right, value, Some(name));
-                    self.store_global(value, name);
-                    self.free_reg(value);
-                }
+                self.store_assignment(binding, name, value.reg);
+                self.free(value);
             }
             return;
         }
@@ -968,7 +1054,7 @@ impl<'a> Cx<'a> {
             let work = dst.map_or_else(|| Val::temp(self.alloc()), Val::slot);
             self.ident_to(name, span, work.reg);
             self.binop_into(work.reg, work.reg, binary, right);
-            self.store_ident(name, span, work.reg, false);
+            self.store_assignment(binding, name, work.reg);
             self.free(work);
             return;
         }
@@ -978,7 +1064,7 @@ impl<'a> Cx<'a> {
         self.ident_to(name, span, work.reg);
         self.skip_logical(logical, work.reg, end);
         self.expr_named(right, work.reg, Some(name));
-        self.store_ident(name, span, work.reg, false);
+        self.store_assignment(binding, name, work.reg);
         self.bind(end);
         self.free(work);
     }
@@ -1005,33 +1091,56 @@ impl<'a> Cx<'a> {
         right: &'a Expr,
         dst: Option<Reg>,
     ) {
-        let (object, key) = if mutates_locals(right) && !matches!(object, Expr::Super(_)) {
+        let rhs_mutates = mutates_locals(right);
+        let (object, key) = if rhs_mutates && !matches!(object, Expr::Super(_)) {
             let reg = self.alloc();
             self.expr_to(object, reg);
             (Val::temp(reg), self.key_of(prop))
         } else {
             self.member_target(object, prop)
         };
-        let work = dst.map_or_else(|| Val::temp(self.alloc()), Val::slot);
         let name = match prop {
             MemberProp::Ident(name) => Some(&**name),
             _ => None,
         };
-        if op == AssignOp::Assign {
-            self.expr_named(right, work.reg, name);
-            self.set_member(work.reg, object.reg, &key);
-        } else if let Some(binary) = op.binary() {
-            self.get_member(work.reg, object.reg, &key);
-            self.binop_into(work.reg, work.reg, binary, right);
-            self.set_member(work.reg, object.reg, &key);
+        let key = if rhs_mutates && let Key::Reg(value) = key && !value.temp {
+            // Keep the original key across RHS assignments. GetValue and PutValue each
+            // convert this raw key; they may produce different property names.
+            let reg = self.alloc();
+            self.e().ad(Op::MOVE, reg, value.reg);
+            Key::Reg(Val::temp(reg))
         } else {
-            let logical = op.logical().expect("assignment operators are plain, compound or logical");
-            let end = self.label();
-            self.get_member(work.reg, object.reg, &key);
-            self.skip_logical(logical, work.reg, end);
-            self.expr_named(right, work.reg, name);
-            self.set_member(work.reg, object.reg, &key);
-            self.bind(end);
+            key
+        };
+        let work = if op == AssignOp::Assign && let Some(slot) = self.bound_expr_slot(right) {
+            self.set_member(slot, object.reg, &key);
+            Val::slot(slot)
+        } else {
+            let work = if let Some(dst) = dst && self.regs().is_temp(dst) {
+                Val::slot(dst)
+            } else {
+                Val::temp(self.alloc())
+            };
+            if op == AssignOp::Assign {
+                self.expr_named(right, work.reg, name);
+                self.set_member(work.reg, object.reg, &key);
+            } else if let Some(binary) = op.binary() {
+                self.get_member(work.reg, object.reg, &key);
+                self.binop_into(work.reg, work.reg, binary, right);
+                self.set_member(work.reg, object.reg, &key);
+            } else {
+                let logical = op.logical().expect("assignment operators are plain, compound or logical");
+                let end = self.label();
+                self.get_member(work.reg, object.reg, &key);
+                self.skip_logical(logical, work.reg, end);
+                self.expr_named(right, work.reg, name);
+                self.set_member(work.reg, object.reg, &key);
+                self.bind(end);
+            }
+            work
+        };
+        if let Some(dst) = dst && dst != work.reg {
+            self.e().ad(Op::MOVE, dst, work.reg);
         }
         self.free(work);
         self.free_key(key);
@@ -1083,37 +1192,130 @@ impl<'a> Cx<'a> {
         span: Span,
     ) {
         let location = self.set_loc(span);
-        let has_rest = matches!(elems.last(), Some(Some(ArrayPatElem::Rest(_))));
-        let source = if has_rest {
-            let list = self.alloc();
-            self.e().abc(Op::BUILD_LIST, list, list, Count(0));
-            self.e().ad(Op::LIST_EXTEND, list, value);
-            Val::temp(list)
-        } else {
-            Val::slot(value)
-        };
+        let mark = self.regs().top();
+        let iterator = self.alloc();
+        let fast = elems.iter().flatten().all(|elem| {
+            let pat = match elem {
+                ArrayPatElem::Elem { pat, default: None } => pat,
+                ArrayPatElem::Rest(pat) => pat.as_ref(),
+                ArrayPatElem::Elem { default: Some(_), .. } => return false,
+            };
+            let Pattern::Ident(_, span) = pat else { return false };
+            self.t.refs.get(&span.start).is_some_and(|&binding| {
+                // Module and export dictionaries are observable from Python. Avoid direct
+                // indexing if a store can reenter the program or leave this pattern abruptly.
+                let entry = &self.t.bindings[binding];
+                !entry.global && entry.mirrors.is_empty() && entry.ns_mirror.is_none()
+                    && (decl || !self.needs_tdz_write_check(binding))
+            })
+        });
+        let item = self.alloc();
+        let index_reg = self.alloc();
+        let fixed = elems.len() - usize::from(matches!(elems.last(), Some(Some(ArrayPatElem::Rest(_)))));
+        self.load_int(index_reg, if fast { fixed as i64 } else { -1 });
+        self.control(JsControlOp::BindStart, &[value, index_reg], iterator);
+        let fast_done = fast.then(|| {
+            let generic = self.label();
+            let done = self.label();
+            // BindStart returns the source itself only after proving that indexed reads
+            // are equivalent (dense and long enough, with the builtin iterator).
+            self.e().abcx(
+                Op::JS_BR_CMP, iterator, value, Flags(compiler::opflags::JS_BR_CMP_SEQ << 1), generic,
+            );
+            for (index, elem) in elems.iter().enumerate() {
+                let Some(elem) = elem else { continue };
+                self.load_int(index_reg, index as i64);
+                let pat = match elem {
+                    ArrayPatElem::Elem { pat, .. } => {
+                        self.get_elem(item, iterator, index_reg);
+                        pat
+                    }
+                    ArrayPatElem::Rest(pat) => {
+                        self.control(JsControlOp::BindRest, &[iterator, index_reg], item);
+                        pat.as_ref()
+                    }
+                };
+                self.bind_pattern(pat, item, decl);
+            }
+            self.jump(done);
+            self.bind(generic);
+            done
+        });
+        // Simple identifier stores cannot call user code. Otherwise close on an abrupt
+        // default, assignment, nested binding or reference evaluation.
+        let unwind = (!fast).then(|| {
+            let exception = self.alloc();
+            let handler = self.label();
+            (exception, handler, self.e().push_handler(handler, exception))
+        });
+        let mut has_rest = false;
         for (index, elem) in elems.iter().enumerate() {
-            let Some(elem) = elem else { continue };
-            let item = self.alloc();
-            let position = self.alloc();
-            self.load_int(position, index as i64);
-            match elem {
-                ArrayPatElem::Elem { pat, default } => {
-                    self.get_elem(item, source.reg, position);
-                    self.free_reg(position);
-                    self.apply_default(item, default.as_ref(), pat);
-                    self.bind_pattern(pat, item, decl);
+            let (pat, default, op) = match elem {
+                Some(ArrayPatElem::Elem { pat, default }) => (Some(pat), default.as_ref(), JsControlOp::BindNext),
+                Some(ArrayPatElem::Rest(pat)) => {
+                    has_rest = true;
+                    (Some(pat.as_ref()), None, JsControlOp::BindRest)
                 }
-                ArrayPatElem::Rest(pat) => {
-                    self.call_method_regs(source.reg, "slice", &[position], item);
-                    self.free_reg(position);
+                None => (None, None, JsControlOp::BindSkip),
+            };
+            let element_mark = self.regs().top();
+            // Destructuring assignment evaluates a member reference before the iterator
+            // step. Keep it live across both the step and the default expression.
+            let member = if let Some(Pattern::Member(member, _)) = pat
+                && let Expr::Member { object, prop, .. } = &**member
+            {
+                let (object, key) = self.member_target(object, prop);
+                let object = self.keep_binding_ref(object);
+                // Keep the raw key: only PutValue coerces it, after next/default.
+                let key = match key {
+                    Key::Reg(key) => Key::Reg(self.keep_binding_ref(key)),
+                    name => name,
+                };
+                Some((object, key))
+            } else {
+                None
+            };
+            self.load_int(index_reg, index as i64);
+            self.control(op, &[iterator, index_reg], item);
+            if let Some(pat) = pat {
+                self.apply_default(item, default, pat);
+                if let Some((object, key)) = &member {
+                    self.set_member(item, object.reg, key);
+                } else {
                     self.bind_pattern(pat, item, decl);
                 }
             }
-            self.free_reg(item);
+            self.regs().release_to(element_mark);
         }
-        self.free(source);
+        let unwind = unwind.map(|(exception, handler, region)| {
+            self.e().pop_handler(region);
+            (exception, handler)
+        });
+        if !has_rest {
+            self.control(JsControlOp::BindClose, &[iterator], item);
+        }
+        if let Some((exception, handler)) = unwind {
+            let done = self.label();
+            self.e().jump_hidden(done);
+            self.bind(handler);
+            self.control(JsControlOp::BindAbort, &[iterator], item);
+            self.e().ad(Op::RERAISE, exception, Flags(0));
+            self.bind(done);
+        }
+        if let Some(done) = fast_done {
+            self.bind(done);
+        }
+        self.regs().release_to(mark);
         self.e().set_location(location);
+    }
+
+    fn keep_binding_ref(&mut self, value: Val) -> Val {
+        if value.temp {
+            return value;
+        }
+        let copy = self.alloc();
+        self.e().ad(Op::MOVE, copy, value.reg);
+        Val::temp(copy)
     }
 
     #[allow(
@@ -1205,12 +1407,17 @@ impl<'a> Cx<'a> {
 
     // ── literals ───────────────────────────────────────────────────────────────
 
-    /// Builds a list of `items` into `dst` (`BUILD_LIST`, then `LIST_EXTEND`/`LIST_APPEND`).
+    /// Build the dense prefix in one register window. Elisions advance the length
+    /// without creating a property; spreads use the JS iterator, not Python's list slots.
     pub(crate) fn build_list(&mut self, items: &[Item<'a>], dst: Reg) {
         let leading = items
             .iter()
-            .take_while(|item| !matches!(item, Item::Spread(_)))
+            .take_while(|item| !matches!(item, Item::Spread(_) | Item::Hole))
             .count();
+        // Do not publish a partially built literal into a user binding while a later
+        // element, spread iterator or getter can still observe that binding.
+        let result = dst;
+        let dst = if leading < items.len() && !self.regs().is_temp(dst) { self.alloc() } else { dst };
         if leading == 0 {
             self.e().abc(Op::BUILD_LIST, dst, dst, Count(0));
         } else {
@@ -1222,11 +1429,22 @@ impl<'a> Cx<'a> {
                 .abc(Op::BUILD_LIST, dst, block, Count(leading as u32));
             self.regs().release_to(block);
         }
-        for item in &items[leading..] {
-            match *item {
+        let mut remaining = items[leading..].iter().copied().peekable();
+        while let Some(item) = remaining.next() {
+            match item {
+                Item::Hole => {
+                    let mut count = 1;
+                    while remaining.next_if(|item| matches!(item, Item::Hole)).is_some() {
+                        count += 1;
+                    }
+                    let n = self.alloc();
+                    self.load_int(n, count);
+                    self.control(JsControlOp::ArrayElide, &[dst, n], dst);
+                    self.free_reg(n);
+                }
                 Item::Spread(expr) => {
                     let value = self.expr(expr);
-                    self.e().ad(Op::LIST_EXTEND, dst, value.reg);
+                    self.control(JsControlOp::ArraySpread, &[dst, value.reg], dst);
                     self.free(value);
                 }
                 other => {
@@ -1237,12 +1455,16 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        if dst != result {
+            self.e().ad(Op::MOVE, result, dst);
+            self.free_reg(dst);
+        }
     }
 
     pub(crate) fn item_to(&mut self, item: Item<'a>, dst: Reg) {
         match item {
             Item::Expr(expr) => self.expr_to(expr, dst),
-            Item::Hole => self.load_undefined(dst),
+            Item::Hole => unreachable!("elisions are not values"),
             Item::Reg(reg) => {
                 self.e().ad(Op::MOVE, dst, reg);
             }
@@ -1250,218 +1472,176 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Build a plain literal from one value window. Reject duplicates before emitting any
-    /// value expressions, so the generic path can preserve overwrite and evaluation order.
-    fn static_object_to(&mut self, props: &'a [ObjectProp], dst: Reg) -> bool {
-        let mut names = Vec::with_capacity(props.len());
-        let mut distinct = std::collections::HashSet::with_capacity(props.len());
-        for prop in props {
-            let ObjectProp::KeyValue { key, .. } = prop else {
-                return false;
+    /// Plan a value window for the longest plain prefix. A nested literal used solely as a
+    /// spread source needs no intermediate allocation when all of its properties are data.
+    fn static_object_prefix(&mut self, props: &'a [ObjectProp], out: &mut StaticObject<'a>) -> usize {
+        for (index, prop) in props.iter().enumerate() {
+            let key = match prop {
+                ObjectProp::KeyValue { key, .. } if !is_proto_property(prop) => key,
+                ObjectProp::Method { key, kind: MethodKind::Method, .. } => key,
+                ObjectProp::Spread(Expr::Object(props, _), _) => {
+                    let mut source = StaticObject::default();
+                    if self.static_object_prefix(props, &mut source) != props.len() {
+                        return index;
+                    }
+                    out.spread(source);
+                    continue;
+                }
+                _ => return index,
             };
             let name = match key {
-                PropKey::Ident(name) | PropKey::Str(name) => self.e().name(name),
-                PropKey::Num(value) => self.e().name(&number_key(*value)),
-                PropKey::Private(_) | PropKey::Computed(_) => return false,
+                PropKey::Ident(name) | PropKey::Str(name) => Cow::Borrowed(&**name),
+                PropKey::Num(value) => Cow::Owned(number_key(*value)),
+                PropKey::Private(_) | PropKey::Computed(_) => return index,
             };
-            if !distinct.insert(name) {
-                return false;
-            }
-            names.push(name);
+            let slot = out.slot((self.e().name(&name), object_index(&name)));
+            out.values.push((prop, slot));
         }
-        let shape = self.e().constant(Constant::JsShape(names.into_boxed_slice()));
-        let count = props.len() as u32;
+        props.len()
+    }
+
+    fn static_object_to(&mut self, plan: StaticObject<'a>, dst: Reg) {
+        let count = plan.keys.len() as u32;
+        let shape = self.e().constant(Constant::JsShape(
+            plan.keys.into_iter().map(|(name, _)| name).collect(),
+        ));
         let base = if count == 0 { dst } else { self.regs().reserve(count) };
-        for (index, prop) in props.iter().enumerate() {
-            let ObjectProp::KeyValue { key, value, .. } = prop else {
-                unreachable!("static object has only data properties")
-            };
-            self.expr_named(value, base.offset(index as u32), prop_name(key));
+        for (prop, slot) in plan.values {
+            match prop {
+                ObjectProp::KeyValue { key, value, .. } => {
+                    self.expr_named(value, base.offset(slot as u32), prop_name(key));
+                }
+                ObjectProp::Method { key, .. } => {
+                    let name = static_key(key).unwrap_or_default();
+                    self.object_method_to(prop, &name, base.offset(slot as u32));
+                }
+                _ => unreachable!("only ordinary properties are staged in a shape"),
+            }
         }
         self.e().abcx(Op::JS_BUILD_OBJECT, dst, base, Count(count), shape);
         if count != 0 {
             self.regs().release_to(base);
         }
-        true
     }
 
-    #[allow(
-        clippy::cognitive_complexity,
-        reason = "one arm per syntax form keeps each construct's lowering in one place"
-    )]
     fn object_to(&mut self, props: &'a [ObjectProp], dst: Reg) {
-        let is_proto = |prop: &ObjectProp| {
-            matches!(prop, ObjectProp::KeyValue { key: PropKey::Ident(name) | PropKey::Str(name), value, .. }
-                if &**name == "__proto__" && !matches!(value, Expr::Ident(value, _) if &**value == "__proto__"))
-        };
-        let leading = props
-            .iter()
-            .take_while(|prop| {
-                matches!(prop, ObjectProp::KeyValue { key, .. } if !matches!(key, PropKey::Computed(_)))
-                    && !is_proto(prop)
-            })
-            .count();
-        if leading == props.len() && self.static_object_to(props, dst) {
+        if let Some(ObjectProp::KeyValue { span, .. }) =
+            props.iter().filter(|prop| is_proto_property(prop)).nth(1)
+        {
+            self.fail("Duplicate __proto__ fields are not allowed in object literals", *span);
             return;
         }
-        if leading == 0 {
-            self.e().abc(Op::BUILD_DICT, dst, dst, Count(0));
-        } else {
-            let block = self.regs().reserve(2 * leading as u32);
-            for (index, prop) in props[..leading].iter().enumerate() {
-                let ObjectProp::KeyValue { key, value, .. } = prop else {
-                    unreachable!("the leading run holds static key-value entries")
-                };
-                let name = static_key(key).unwrap_or_default();
-                let slot = block.offset(2 * index as u32);
-                self.load_str(slot, &name);
-                self.expr_named(value, slot.offset(1), prop_name(key));
-            }
-            self.e()
-                .abc(Op::BUILD_DICT, dst, block, Count(leading as u32));
-            self.regs().release_to(block);
+        let mut plan = StaticObject::default();
+        let leading = self.static_object_prefix(props, &mut plan);
+        if leading == props.len() {
+            self.static_object_to(plan, dst);
+            return;
         }
-        let mut accessors_done: Vec<String> = Vec::new();
+
+        // A property initializer can still read the old value of `dst` or throw.
+        let object = self.alloc();
+        self.static_object_to(plan, object);
+        let mut exotic = false;
         for prop in &props[leading..] {
             match prop {
-                ObjectProp::KeyValue { value, .. } if is_proto(prop) => {
+                ObjectProp::KeyValue { value, .. } if is_proto_property(prop) => {
                     let proto = self.expr(value);
-                    let object = self.alloc();
-                    self.load_global(object, "Object");
-                    let result = self.alloc();
-                    self.call_method_regs(object, "setPrototypeOf", &[dst, proto.reg], result);
-                    self.free_reg(result);
-                    self.free_reg(object);
+                    self.call_with(Callee::Intrinsic(Intrinsic::JsObjectWithProto), &[object, proto.reg], object);
                     self.free(proto);
-                }
-                ObjectProp::KeyValue { key, value, .. } => {
-                    if let PropKey::Computed(key) = key {
-                        let key = self.expr(key);
-                        let item = self.alloc();
-                        self.expr_to(value, item);
-                        self.set_elem(item, dst, key.reg);
-                        self.free_reg(item);
-                        self.free(key);
-                    } else {
-                        let name = static_key(key).unwrap_or_default();
-                        let item = self.alloc();
-                        self.expr_named(value, item, prop_name(key));
-                        self.set_prop(item, dst, &name);
-                        self.free_reg(item);
-                    }
-                }
-                ObjectProp::Method {
-                    key,
-                    kind: MethodKind::Method,
-                    params,
-                    body,
-                    span,
-                    ..
-                } => {
-                    let func = self.t.func_of[&span.start];
-                    let key_val = match key {
-                        PropKey::Computed(key) => Some(self.expr(key)),
-                        _ => None,
-                    };
-                    let name = static_key(key).unwrap_or_default();
-                    let item = self.alloc();
-                    self.make_function(func, &name, Body::Function { params, body }, item, span.line);
-                    match key_val {
-                        Some(key) => {
-                            self.set_elem(item, dst, key.reg);
-                            self.free_reg(item);
-                            self.free(key);
-                        }
-                        None => {
-                            self.set_prop(item, dst, &name);
-                            self.free_reg(item);
-                        }
-                    }
-                }
-                ObjectProp::Method { key, .. } => {
-                    let name = static_key(key);
-                    if let Some(name) = &name {
-                        if accessors_done.contains(name) {
-                            continue;
-                        }
-                        accessors_done.push(name.clone());
-                    }
-                    let (getter, setter) = match &name {
-                        Some(name) => accessor_pair(&props[leading..], name),
-                        None => match prop {
-                            ObjectProp::Method {
-                                kind: MethodKind::Get,
-                                ..
-                            } => (Some(prop), None),
-                            _ => (None, Some(prop)),
-                        },
-                    };
-                    self.define_accessor(dst, key, name.as_deref(), getter, setter);
+                    exotic = true;
                 }
                 ObjectProp::Spread(expr, _) => {
-                    let value = self.expr(expr);
-                    let skip = self.label();
-                    self.branch_nullish(value.reg, true, skip);
-                    self.e().ad(Op::DICT_UPDATE, dst, value.reg);
-                    self.bind(skip);
-                    self.free(value);
+                    let source = self.expr(expr);
+                    self.call_with(Callee::Intrinsic(Intrinsic::JsObjectSpread), &[object, source.reg], object);
+                    self.free(source);
+                }
+                ObjectProp::KeyValue { key, .. } | ObjectProp::Method { key, .. } => {
+                    exotic = self.object_property(object, key, prop, exotic);
                 }
             }
         }
+        self.e().ad(Op::MOVE, dst, object);
+        self.free_reg(object);
     }
 
-    /// `Object.defineProperty(object, key, { get, set, enumerable: true, configurable: true })`.
-    fn define_accessor(
-        &mut self,
-        object: Reg,
-        key: &'a PropKey,
-        name: Option<&str>,
-        getter: Option<&'a ObjectProp>,
-        setter: Option<&'a ObjectProp>,
-    ) {
-        let args = self.regs().reserve(3);
-        self.e().ad(Op::MOVE, args, object);
-        match (key, name) {
-            (PropKey::Computed(key), _) => self.expr_to(key, args.offset(1)),
-            (_, name) => self.load_str(args.offset(1), name.unwrap_or_default()),
-        }
-        let accessors = [("get", getter), ("set", setter)];
-        let present = accessors.iter().filter(|(_, prop)| prop.is_some()).count() as u32;
-        let pairs = self.regs().reserve(2 * (present + 2));
-        let mut slot = pairs;
-        for (field, prop) in accessors {
-            let Some(ObjectProp::Method {
-                params, body, span, ..
-            }) = prop
-            else {
-                continue;
+    fn object_method_to(&mut self, prop: &'a ObjectProp, name: &str, dst: Reg) {
+        let ObjectProp::Method { params, body, span, .. } = prop else {
+            unreachable!("object method has a function body");
+        };
+        let func = self.t.func_of[&span.start];
+        self.make_function(func, name, Body::Function { params, body }, dst, span.line);
+    }
+
+    /// Evaluates the computed key (including conversion) before evaluating the property value.
+    fn object_property(&mut self, object: Reg, key: &'a PropKey, prop: &'a ObjectProp, exotic: bool) -> bool {
+        let name = static_key(key);
+        let computed = if let PropKey::Computed(expr) = key {
+            let key = self.alloc();
+            self.expr_to(expr, key);
+            self.e().abcx(Op::JS_BINOP, key, object, key, Flags(JS_OP_PREPARE_KEY));
+            Some(key)
+        } else {
+            None
+        };
+        let value = self.alloc();
+        // JsObjectDefine uses 0/1/2 for data/get/set; bit 2 requests a computed name.
+        let kind = match prop {
+            ObjectProp::KeyValue { value: expr, .. } => {
+                self.expr_named(expr, value, prop_name(key));
+                if computed.is_some() && (matches!(expr, Expr::Arrow { .. })
+                    || matches!(expr, Expr::FuncExpr(func) if func.name.is_none()))
+                {
+                    4
+                } else {
+                    0
+                }
+            }
+            ObjectProp::Method { kind, .. } => {
+                let name = name.as_deref().unwrap_or_default();
+                let kind = match kind {
+                    MethodKind::Method => {
+                        self.object_method_to(prop, name, value);
+                        0
+                    }
+                    MethodKind::Get => {
+                        self.object_method_to(prop, &format!("get {name}"), value);
+                        1
+                    }
+                    MethodKind::Set => {
+                        self.object_method_to(prop, &format!("set {name}"), value);
+                        2
+                    }
+                };
+                kind | if computed.is_some() { 4 } else { 0 }
+            }
+            ObjectProp::Spread(_, _) => unreachable!("object property has a key"),
+        };
+        if exotic || kind != 0 {
+            let args = self.regs().reserve(2);
+            let key = match computed {
+                Some(key) => key,
+                None => {
+                    self.load_str(args, name.as_deref().unwrap_or_default());
+                    args
+                }
             };
-            self.load_str(slot, field);
-            let func = self.t.func_of[&span.start];
-            let label = format!("{field} {}", name.unwrap_or_default());
-            self.make_function(func, &label, Body::Function { params, body }, slot.offset(1), span.line);
-            slot = slot.offset(2);
+            self.load_int(args.offset(1), kind);
+            self.call_with(
+                Callee::Intrinsic(Intrinsic::JsObjectDefine),
+                &[object, key, value, args.offset(1)],
+                object,
+            );
+            self.regs().release_to(args);
+        } else if let Some(key) = computed {
+            self.set_elem(value, object, key);
+        } else if let Some(name) = name {
+            self.set_prop(value, object, &name);
         }
-        for field in ["enumerable", "configurable"] {
-            self.load_str(slot, field);
-            self.e().ad(Op::LOAD_BOOL, slot.offset(1), Flags(1));
-            slot = slot.offset(2);
+        self.free_reg(value);
+        if let Some(key) = computed {
+            self.free_reg(key);
         }
-        self.e()
-            .abc(Op::BUILD_DICT, args.offset(2), pairs, Count(present + 2));
-        self.regs().release_to(pairs);
-        let target = self.alloc();
-        self.load_global(target, "Object");
-        let result = self.alloc();
-        self.call_method_regs(
-            target,
-            "defineProperty",
-            &[args, args.offset(1), args.offset(2)],
-            result,
-        );
-        self.free_reg(result);
-        self.free_reg(target);
-        self.regs().release_to(args);
+        exotic || kind & 3 != 0
     }
 
     fn template_to(&mut self, quasis: &'a [TemplateChunk], exprs: &'a [Expr], dst: Reg) {
@@ -1636,29 +1816,24 @@ impl<'a> Cx<'a> {
             } => {
                 // `o[k](…)` is `o[k].call(o, …)`; a spread call `o.m(...a)` is
                 // `o.m.apply(o, [...a])`.
-                let receiver = self.alloc();
+                let mut window = self.regs().open_call();
+                let function = self.regs().call_arg(&mut window);
+                let receiver = self.regs().call_arg(&mut window);
                 self.expr_to(object, receiver);
                 if *member_optional {
                     self.optional_check(receiver);
                 }
-                let function = self.alloc();
                 let key = self.key_of(prop);
                 self.get_member(function, receiver, &key);
                 self.free_key(key);
                 if optional {
                     self.optional_check(function);
                 }
-                let mut window = self.regs().open_call();
-                let slot = self.regs().call_arg(&mut window);
-                self.e().ad(Op::MOVE, slot, function);
                 let callee_slot = window.callee();
                 let method = if spread { "apply" } else { "call" };
                 let site = self.e().attr_site(method);
-                self.e()
-                    .abc(Op::JS_LOAD_METHOD, callee_slot, slot, site);
+                self.e().abc(Op::JS_LOAD_METHOD, callee_slot, function, site);
                 window.set_method();
-                let this = self.regs().call_arg(&mut window);
-                self.e().ad(Op::MOVE, this, receiver);
                 let count = if spread {
                     let list = self.regs().call_arg(&mut window);
                     self.build_list(&Self::items_of(&lead_items, args), list);
@@ -1676,8 +1851,6 @@ impl<'a> Cx<'a> {
                 self.e()
                     .abcx(Op::CALL_METHOD, dst, base, Count(count), site);
                 self.regs().close_call(window);
-                self.free_reg(function);
-                self.free_reg(receiver);
             }
             _ => {
                 let window = self.regs().open_call();
@@ -1703,15 +1876,7 @@ impl<'a> Cx<'a> {
         dst: Reg,
     ) {
         let mut window = self.regs().open_call();
-        let receiver = self.regs().call_arg(&mut window);
-        self.expr_to(object, receiver);
-        if member_optional {
-            self.optional_check(receiver);
-        }
-        let site = self.e().attr_site(name);
-        let callee = window.callee();
-        self.e().abc(Op::JS_LOAD_METHOD, callee, receiver, site);
-        window.set_method();
+        let callee = self.stage_method(&mut window, object, name, member_optional);
         if optional {
             self.optional_check(callee);
         }
@@ -1728,6 +1893,32 @@ impl<'a> Cx<'a> {
         self.regs().close_call(window);
     }
 
+    /// `JS_LOAD_METHOD` writes the method receiver into the call window itself. No staging
+    /// copy is needed if the object is already in a proven-bound register.
+    fn stage_method(
+        &mut self,
+        window: &mut CallWindow,
+        object: &'a Expr,
+        name: &str,
+        optional: bool,
+    ) -> Reg {
+        let slot = self.regs().call_arg(window);
+        let receiver = if let Some(receiver) = self.bound_expr_slot(object) {
+            receiver
+        } else {
+            self.expr_to(object, slot);
+            slot
+        };
+        if optional {
+            self.optional_check(receiver);
+        }
+        let site = self.e().attr_site(name);
+        let callee = window.callee();
+        self.e().abc(Op::JS_LOAD_METHOD, callee, receiver, site);
+        window.set_method();
+        callee
+    }
+
     /// A tagged template call: `tag(strings, ...exprs)`, as a method call for a member tag.
     fn call_values(&mut self, tag: &'a Expr, strings: Reg, exprs: &'a [Expr], dst: Reg) {
         let args: Vec<Item<'a>> = std::iter::once(Item::Reg(strings))
@@ -1740,12 +1931,7 @@ impl<'a> Cx<'a> {
                 ..
             } if !matches!(**object, Expr::Super(_)) => {
                 let mut window = self.regs().open_call();
-                let receiver = self.regs().call_arg(&mut window);
-                self.expr_to(object, receiver);
-                let site = self.e().attr_site(name);
-                let callee = window.callee();
-                self.e().abc(Op::JS_LOAD_METHOD, callee, receiver, site);
-                window.set_method();
+                self.stage_method(&mut window, object, name, false);
                 for item in &args {
                     let slot = self.regs().call_arg(&mut window);
                     self.item_to(*item, slot);
@@ -1953,23 +2139,3 @@ pub const fn prop_name(key: &PropKey) -> Option<&str> {
     }
 }
 
-/// The getter and setter for static key `name` among `props`.
-fn accessor_pair<'a>(
-    props: &'a [ObjectProp],
-    name: &str,
-) -> (Option<&'a ObjectProp>, Option<&'a ObjectProp>) {
-    let mut getter = None;
-    let mut setter = None;
-    for prop in props {
-        if let ObjectProp::Method { key, kind, .. } = prop
-            && static_key(key).as_deref() == Some(name)
-        {
-            match kind {
-                MethodKind::Get => getter = Some(prop),
-                MethodKind::Set => setter = Some(prop),
-                MethodKind::Method => {}
-            }
-        }
-    }
-    (getter, setter)
-}

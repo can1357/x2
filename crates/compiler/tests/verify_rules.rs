@@ -189,10 +189,14 @@ fn slice_window_requires_two_or_three_bounds() {
 
 #[test]
 fn js_flags_are_range_checked() {
-    use compiler::opflags::{JS_BR_CMP_MAX, JS_BR_IF_TRUE, JS_OP_MAX, JS_UNARY_MAX};
+    use compiler::opflags::{
+        JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_IF_TRUE,
+        JS_OP_MAX, JS_OP_PREPARE_KEY, JS_UNARY_MAX,
+    };
 
     let binop = |flags| unit(&[Ins::abc(Op::JS_BINOP, 0, 1, 2), Ins::x(flags)]);
-    pair("flags", &binop(JS_OP_MAX), &binop(JS_OP_MAX + 1));
+    pair("flags", &binop(JS_OP_PREPARE_KEY), &binop(JS_OP_PREPARE_KEY + 1));
+    rejected(&binop(JS_BINOP_K_LEFT), "flags");
     accepted(&binop(0));
 
     let binop_k = |flags| {
@@ -200,7 +204,12 @@ fn js_flags_are_range_checked() {
         code.consts.push(Constant::Undefined);
         code
     };
-    pair("flags", &binop_k(JS_OP_MAX), &binop_k(JS_OP_MAX + 1));
+    pair(
+        "flags",
+        &binop_k(JS_OP_MAX | JS_BINOP_K_LEFT),
+        &binop_k(JS_OP_PREPARE_KEY | JS_BINOP_K_LEFT),
+    );
+    rejected(&binop_k(2 * JS_BINOP_K_LEFT), "flags");
 
     let unary = |flags| unit(&[Ins::abc(Op::JS_UNARY, 0, 1, flags)]);
     pair(
@@ -222,8 +231,42 @@ fn js_flags_are_range_checked() {
     pair(
         "flags",
         &cmp(JS_BR_CMP_MAX as u8),
-        &cmp(JS_BR_CMP_MAX as u8 + 1),
+        &cmp(JS_BR_CMP_CONST_LEFT as u8),
     );
+
+    let mut const_cmp = cmp((JS_BR_CMP_CONST | JS_BR_CMP_CONST_LEFT) as u8);
+    const_cmp.consts.extend([Constant::None, Constant::Undefined]);
+    accepted(&const_cmp);
+    const_cmp.consts.pop();
+    rejected(&const_cmp, "const");
+}
+
+#[test]
+fn js_wide_constant_operands_validate_without_large_register_file() {
+    use compiler::opflags::{JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_LT, JS_OP_SUB};
+
+    let flags = JS_BR_CMP_CONST | (JS_BR_CMP_LT << 1);
+    let [cmp_wide, cmp] = Ins::wide_abc(Op::JS_BR_CMP, 1, 300, flags as u16);
+    let [bin_wide, bin] = Ins::wide_abc(Op::JS_BINOP_K, 2, 1, 300);
+    let mut code = unit(&[
+        cmp_wide,
+        cmp,
+        Ins::x_jump(3),
+        bin_wide,
+        bin,
+        Ins::x(JS_OP_SUB | JS_BINOP_K_LEFT),
+    ]);
+    code.consts.extend((0..=300).map(|n| Constant::float(f64::from(n))));
+    accepted(&code);
+    let dump = compiler::disassemble(&code);
+    assert!(dump.lines().any(|line| {
+        line.contains("JS_BR_CMP_K r1, K300") && line.contains("[wide]")
+    }), "{dump}");
+    assert!(dump.lines().any(|line| {
+        line.contains("JS_BINOP_KV r2, r1, K300") && line.contains("[wide]")
+    }), "{dump}");
+    code.consts.pop();
+    rejected(&code, "const");
 }
 
 #[test]

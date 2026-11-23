@@ -18,7 +18,7 @@ use vm::function::Function;
 use vm::generator::{GenCore, GenState};
 use vm::jit_api::EntrySlot;
 
-use super::{Input, Shared, instruction_len};
+use super::{Input, Shared, instruction_len, js};
 
 /// `Value` bits the templates compare with or store.
 pub(super) const NONE: u64 = Value::NONE.to_bits();
@@ -46,6 +46,8 @@ pub(super) const LIST_HI: u64 = TAG_BASE + Kind::List as u64;
 pub(super) const TUPLE_HI: u64 = TAG_BASE + Kind::Tuple as u64;
 /// `bits >> 47` of an exact str.
 pub(super) const STR_HI: u64 = TAG_BASE + Kind::Str as u64;
+/// `bits >> 47` of an exact integer outside the immediate range.
+pub(super) const BIGINT_HI: u64 = TAG_BASE + Kind::BigInt as u64;
 /// `NoSelf`, the method window's empty receiver (F6).
 pub(super) const NO_SELF: u64 = Value::NO_SELF.to_bits();
 /// `AttrCache::index` of a plan without a `NoDict` shadow check.
@@ -317,7 +319,7 @@ pub(super) enum Arith {
     Rshift,
 }
 
-/// An ordering or (strict) equality of two immediate ints, as `JavaScript` compares them.
+/// A JS ordering or equality relation on numbers, which is also valid for strict equality.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum JsCmp {
     Eq,
@@ -329,12 +331,12 @@ pub(super) enum JsCmp {
 }
 
 impl JsCmp {
-    /// The comparison of a `JS_BR_CMP` C operand (`id << 1 | sense`) and whether the branch is
-    /// taken when it holds; `None` for an invalid operand. Abstract and strict equality agree
-    /// on two immediate ints.
-    pub(super) const fn of_branch(c: u32) -> Option<(Self, bool)> {
+    /// Returns the operands, comparison, whether it is strict equality, and branch sense.
+    pub(super) const fn branch(ins: Ins) -> Option<((Operand, Operand), Self, bool, bool)> {
         use compiler::opflags as f;
-        let cmp = match c >> 1 {
+        let flags = ins.c() as u32;
+        let id = (flags & f::JS_BR_CMP_MAX) >> 1;
+        let cmp = match id {
             f::JS_BR_CMP_SEQ | f::JS_BR_CMP_AEQ => Self::Eq,
             f::JS_BR_CMP_SNE | f::JS_BR_CMP_ANE => Self::Ne,
             f::JS_BR_CMP_LT => Self::Lt,
@@ -343,51 +345,134 @@ impl JsCmp {
             f::JS_BR_CMP_GE => Self::Ge,
             _ => return None,
         };
-        Some((cmp, c & f::JS_BR_CMP_SENSE_BIT != 0))
+        let a = Operand::R(ins.a());
+        let operands = if flags & f::JS_BR_CMP_CONST == 0 {
+            (a, Operand::R(ins.b()))
+        } else if flags & f::JS_BR_CMP_CONST_LEFT == 0 {
+            (a, Operand::K(ins.b()))
+        } else {
+            (Operand::K(ins.b()), a)
+        };
+        let strict = matches!(id, f::JS_BR_CMP_SEQ | f::JS_BR_CMP_SNE);
+        Some((operands, cmp, strict, flags & f::JS_BR_CMP_SENSE_BIT != 0))
     }
 }
 
-/// A `JS_BINOP`/`JS_BINOP_K` operator with an immediate-int template; the others (and any
-/// operand that is no immediate int) take the generic step.
+/// A `JS_BINOP` or `JS_BINOP_K` operator with a numeric or strict-equality template.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum JsArith {
-    /// `+`/`-` (overflow out of the int range takes the generic step).
     Add,
     Sub,
-    /// `*` (overflow and a `-0` result take the generic step).
     Mul,
-    /// The 32-bit operators (`ToInt32` of an immediate int is its low 32 bits): never miss.
+    Div,
+    Mod,
+    /// The 32-bit operators on immediate ints (`ToInt32` is the low 32 bits).
     And,
     Or,
     Xor,
     Shl,
     Shr,
     Ushr,
-    /// `===`, `!==` and the orderings: a bool.
-    Cmp(JsCmp),
+    /// Comparison and whether it is strict equality, without coercion.
+    Cmp(JsCmp, bool),
 }
 
 impl JsArith {
-    /// The template of the `JS_BINOP` X operand `x`, if it has one.
-    pub(super) const fn of(x: u32) -> Option<Self> {
+    /// `JS_BINOP` or `JS_BINOP_K` template, with constant operands in evaluation order.
+    pub(super) const fn of(ins: Ins, x: u32) -> Option<(Self, (Operand, Operand))> {
         use compiler::opflags as f;
-        Some(match x {
+        let b = Operand::R(ins.b());
+        let operands = if ins.op_byte() == Op::JS_BINOP_K as u8 {
+            if x & f::JS_BINOP_K_LEFT == 0 {
+                (b, Operand::K(ins.c()))
+            } else {
+                (Operand::K(ins.c()), b)
+            }
+        } else {
+            (b, Operand::R(ins.c()))
+        };
+        let op = match x & !f::JS_BINOP_K_LEFT {
             f::JS_OP_ADD => Self::Add,
             f::JS_OP_SUB => Self::Sub,
             f::JS_OP_MUL => Self::Mul,
+            f::JS_OP_DIV => Self::Div,
+            f::JS_OP_MOD => Self::Mod,
             f::JS_OP_BITAND => Self::And,
             f::JS_OP_BITOR => Self::Or,
             f::JS_OP_BITXOR => Self::Xor,
             f::JS_OP_SHL => Self::Shl,
             f::JS_OP_SHR => Self::Shr,
             f::JS_OP_USHR => Self::Ushr,
-            f::JS_OP_SEQ => Self::Cmp(JsCmp::Eq),
-            f::JS_OP_SNE => Self::Cmp(JsCmp::Ne),
-            f::JS_OP_LT => Self::Cmp(JsCmp::Lt),
-            f::JS_OP_LE => Self::Cmp(JsCmp::Le),
-            f::JS_OP_GT => Self::Cmp(JsCmp::Gt),
-            f::JS_OP_GE => Self::Cmp(JsCmp::Ge),
+            f::JS_OP_SEQ => Self::Cmp(JsCmp::Eq, true),
+            f::JS_OP_SNE => Self::Cmp(JsCmp::Ne, true),
+            f::JS_OP_AEQ => Self::Cmp(JsCmp::Eq, false),
+            f::JS_OP_ANE => Self::Cmp(JsCmp::Ne, false),
+            f::JS_OP_LT => Self::Cmp(JsCmp::Lt, false),
+            f::JS_OP_LE => Self::Cmp(JsCmp::Le, false),
+            f::JS_OP_GT => Self::Cmp(JsCmp::Gt, false),
+            f::JS_OP_GE => Self::Cmp(JsCmp::Ge, false),
             _ => return None,
+        };
+        Some((op, operands))
+    }
+}
+
+/// The specific leaf and verified cache record of a JS property or item instruction.
+pub(super) struct JsAccess {
+    pub(super) helper: *const (),
+    pub(super) site: usize,
+    pub(super) arg: Option<JsAccessArg>,
+    pub(super) value: Option<usize>,
+    pub(super) dest: Option<usize>,
+}
+
+pub(super) enum JsAccessArg {
+    Slot(usize),
+    Address(usize),
+}
+
+impl JsAccess {
+    pub(super) fn of(input: &Input<'_>, pc: usize, ins: Ins, op: Op) -> Option<Self> {
+        use JsAccessArg::{Address, Slot};
+        // Let the interpreter poison its own caches in deopt stress mode.
+        if input.deopt {
+            return None;
+        }
+        let site = if matches!(op, Op::JS_GET_ELEM | Op::JS_SET_ELEM) {
+            let index = input.canon[pc + 1].bits() as usize;
+            core::ptr::from_ref(input.code.item_sites().get(index)?).addr()
+        } else {
+            core::ptr::from_ref(input.code.attr_sites().get(ins.c())?).addr()
+        };
+        let (helper, arg, value, dest) = match op {
+            Op::JS_GET_PROP => (js::get_prop as *const (), None, None, Some(ins.a())),
+            Op::JS_SET_PROP => (js::set_prop as *const (), Some(Slot(ins.a())), None, None),
+            Op::JS_LOAD_METHOD => (
+                js::load_method as *const (),
+                Some(Address(ins.a() + 2)),
+                None,
+                Some(ins.a()),
+            ),
+            Op::JS_GET_ELEM => (
+                js::get_elem as *const (),
+                Some(Slot(ins.c())),
+                None,
+                Some(ins.a()),
+            ),
+            Op::JS_SET_ELEM => (
+                js::set_elem as *const (),
+                Some(Slot(ins.c())),
+                Some(ins.a()),
+                None,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            helper,
+            site,
+            arg,
+            value,
+            dest,
         })
     }
 }

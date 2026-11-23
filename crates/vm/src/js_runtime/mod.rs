@@ -9,11 +9,16 @@
 //!
 //! [`ensure_installed`] builds all of it lazily, on the first TS/JS script or import.
 
+mod class_prototype;
 mod collections;
+mod control;
 mod globals;
 mod json;
+mod object_literal;
 mod ops_helpers;
 mod protos;
+mod trace_leaf;
+pub mod typed_array;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -27,16 +32,24 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, instance,
-    intern, mro, typeops,
+    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, TypeFlags, attribute, call,
+    instance, intern, mro, typeops,
 };
 
 pub use ops_helpers::{
+    canonical_index, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
     js_load_method_slow, js_set_elem_slow, js_set_prop_slow, js_strict_eq, js_to_int32,
     js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof,
     js_unary_slow,
 };
+
+pub use class_prototype::uses_class_prototype_protocol;
+pub(crate) use class_prototype::mark_class;
+
+pub(crate) use ops_helpers::is_primitive;
+
+pub use trace_leaf::{JsLeaf, plain as js_leaf_primitive};
 
 use crate::function::Function;
 use crate::registry::{StateKey, TypeKey};
@@ -105,17 +118,24 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
         return Ok(());
     }
     install_core_types(vm)?;
+    class_prototype::install(vm)?;
+    object_literal::install_type(vm)?;
     protos::install(vm)?;
     collections::install(vm)?;
+    control::install(vm)?;
     let builtins = globals::install(vm)?;
     for (id, def) in [
         (Intrinsic::JsNew, &JS_NEW),
+        (Intrinsic::JsConstructorResult, &JS_CONSTRUCTOR_RESULT),
         (Intrinsic::JsDeleteProp, &JS_DELETE_PROP),
         (Intrinsic::JsEnumKeys, &JS_ENUM_KEYS),
-        (Intrinsic::JsThrowWrap, &JS_THROW_WRAP),
         (Intrinsic::JsUnwrapExc, &JS_UNWRAP_EXC),
         (Intrinsic::JsObjectRest, &JS_OBJECT_REST),
+        (Intrinsic::JsObjectSpread, &object_literal::SPREAD),
+        (Intrinsic::JsObjectDefine, &object_literal::DEFINE),
+        (Intrinsic::JsObjectWithProto, &object_literal::WITH_PROTO),
         (Intrinsic::JsImport, &JS_IMPORT),
+        (Intrinsic::JsControl, &control::CONTROL),
     ] {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);
@@ -144,6 +164,17 @@ pub fn is_proto_dict(rt: &Rt, value: Value) -> bool {
         .is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
 }
 
+/// Plain dict storage with the JS data-property protocol, excluding Python and
+/// accessor-bearing subclasses.
+pub fn exact_property_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
+    Gc::<Dict>::exact(value).or_else(|| {
+        let ty = type_rt(rt, &JS_PROTO_DICT_TYPE)?;
+        (value.is_obj() && rt.type_of(value).as_ptr() == ty.as_ptr())
+            .then(|| Gc::<Dict>::downcast(value))
+            .flatten()
+    })
+}
+
 /// The `[[Prototype]]` of a `JsProtoDict` (`None` for a null prototype); `UNDEFINED` for any
 /// other value.
 pub fn proto_dict_proto(rt: &Rt, value: Value) -> Value {
@@ -167,7 +198,7 @@ pub fn new_proto_dict(vm: &mut VmThread, proto: Value) -> PyResult<Value> {
 /// [`new_proto_dict`] from a runtime.
 pub(crate) fn new_proto_dict_rt(rt: &mut Rt, proto: Value) -> PyResult<Value> {
     let ty = registered(rt, &JS_PROTO_DICT_TYPE)?;
-    let storage = dict::new_with_type(rt, ty)?;
+    let storage = dict::new_dynamic_with_type(rt, ty)?;
     let value = storage.value(rt);
     instance::set_field(rt, value, PROTO_FIELD, proto);
     Ok(value)
@@ -319,12 +350,12 @@ pub(crate) fn int_value(i: i64) -> Value {
 /// Whether a native function body takes the JS receiver as its first argument (the
 /// prototype methods).
 pub(crate) fn native_takes_this(value: Value) -> bool {
-    descr::native_def(value).is_some_and(protos::takes_this)
+    descr::native_def(value).is_some_and(|def| protos::takes_this(def) || control::takes_this(def))
 }
 
 /// Whether a JS function value binds the receiver: a `Function` whose code uses `this` or is
 /// a method, or a native prototype method.
-pub(crate) fn binds_receiver(value: Value) -> bool {
+pub fn binds_receiver(value: Value) -> bool {
     if let Some(function) = Gc::<Function>::exact(value) {
         let code = function.code();
         return code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD);
@@ -353,7 +384,7 @@ pub(crate) fn call_this(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -
 }
 
 /// Whether `value` is callable from JS.
-pub(crate) fn is_callable(rt: &Rt, value: Value) -> bool {
+pub fn is_callable(rt: &Rt, value: Value) -> bool {
     value.is_func()
         || Gc::<NativeFunction>::downcast(value).is_some()
         || Gc::<BoundMethod>::downcast(value).is_some()
@@ -411,37 +442,42 @@ pub(crate) fn type_namespace(ty: Gc<Type>) -> Gc<Dict> {
 
 /// The own enumerable string keys of `obj`, as a fresh list.
 pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
-    let out = list::with_capacity(rt, 0)?;
-    if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        let mut cursor = 0;
-        while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-            let key = js_to_string(rt, key)?;
-            list::append(rt, out, key)?;
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, obj);
+        let out = list::with_capacity(rt, 0)?;
+        roots.set(1, out.value(rt));
+        if typed_array::append_own_keys(rt, obj, out)? {
+            return Ok(out);
         }
-    } else if let Some(items) = Gc::<List>::exact(obj) {
-        for index in 0..list::len(items) {
-            let key = new_str(rt, &index.to_string())?;
-            list::append(rt, out, key)?;
-        }
-    } else if let Some(text) = Gc::<Str>::exact(obj) {
-        for index in 0..string::utf16_len(text) {
-            let key = new_str(rt, &index.to_string())?;
-            list::append(rt, out, key)?;
-        }
-    } else if obj.is_heap() && !obj.is_bigint() {
-        let dunder = name(rt, "__dict__")?;
-        if let Some(namespace) = attribute::getattr_opt(rt, obj, dunder)?
-            && let Some(storage) = Gc::<Dict>::downcast(namespace)
-        {
-            let mut cursor = 0;
-            while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-                if Gc::<Str>::exact(key).is_some() {
+        if let Some(storage) = Gc::<Dict>::downcast(obj) {
+            object_literal::visit_dict_keys(rt, storage, false, |rt, _, key| list::append(rt, out, key))?;
+        } else if let Some(items) = Gc::<List>::exact(obj) {
+            for index in 0..list::len(items) {
+                if list::has_own_index(items, index) {
+                    let key = ops_helpers::integer_to_string(rt, index as i64)?;
                     list::append(rt, out, key)?;
                 }
             }
+        } else if let Some(text) = Gc::<Str>::exact(obj) {
+            for index in 0..string::utf16_len(text) {
+                let key = ops_helpers::integer_to_string(rt, index as i64)?;
+                list::append(rt, out, key)?;
+            }
+        } else if obj.is_heap() && !obj.is_bigint() {
+            let dunder = name(rt, "__dict__")?;
+            if let Some(namespace) = attribute::getattr_opt(rt, obj, dunder)?
+                && let Some(storage) = Gc::<Dict>::downcast(namespace)
+            {
+                let mut cursor = 0;
+                while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+                    if Gc::<Str>::exact(key).is_some() {
+                        list::append(rt, out, key)?;
+                    }
+                }
+            }
         }
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -510,12 +546,15 @@ static JS_NEW: MethodDef = MethodDef::method(
     "_js_new",
     NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: js_new },
 );
+static JS_CONSTRUCTOR_RESULT: MethodDef = MethodDef::method(
+    "_js_constructor_result",
+    NativeFn::Positional { min: 1, max: 3, f: js_constructor_result },
+);
 static JS_DELETE_PROP: MethodDef = MethodDef::method(
     "_js_delete_prop",
     NativeFn::Positional { min: 2, max: 2, f: js_delete_prop },
 );
 static JS_ENUM_KEYS: MethodDef = MethodDef::method("_js_enum_keys", NativeFn::OneArg(js_enum_keys));
-static JS_THROW_WRAP: MethodDef = MethodDef::method("_js_throw_wrap", NativeFn::OneArg(js_throw_wrap));
 static JS_UNWRAP_EXC: MethodDef = MethodDef::method("_js_unwrap_exc", NativeFn::OneArg(js_unwrap_exc));
 static JS_OBJECT_REST: MethodDef = MethodDef::method(
     "_js_object_rest",
@@ -526,46 +565,228 @@ static JS_IMPORT: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 1, max: 2, f: js_import },
 );
 
+/// Installs the default `prototype` of an ordinary JS function after an attribute miss.
+/// Its own namespace holds the value so reads, assignments and `new` share one property.
+pub(super) fn materialize_function_prototype(rt: &mut Rt, ctor: Value) -> PyResult<Value> {
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, ctor);
+        let proto = dict::new(rt)?;
+        roots.set(1, proto);
+        let key = rt.name(Name::Prototype);
+        attribute::setattr(rt, ctor, key, proto)?;
+        Ok(proto)
+    })
+}
+
 /// Whether a constructor's result replaces the new object (`return obj` in a constructor).
 const fn is_js_object(value: Value) -> bool {
     value.is_heap() && !value.is_str() && !value.is_bigint()
+}
+
+/// A linked, fixed positional JS constructor that can run in the caller's driver.
+#[derive(Clone, Copy)]
+pub enum JsNewPlan {
+    /// An ordinary JS class using the default `object.__new__`.
+    Class(Gc<Type>, Gc<Function>),
+    /// An exact JS function (its prototype is read at each construction).
+    Function(Gc<Function>),
+}
+
+impl JsNewPlan {
+    /// The body and whether its first parameter is the allocated receiver.
+    pub fn body(self) -> (Gc<Function>, bool) {
+        match self {
+            Self::Class(_, init) => (init, true),
+            Self::Function(func) => {
+                let code = func.code();
+                (
+                    func,
+                    code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD),
+                )
+            }
+        }
+    }
+
+    /// Positional arity after inserting `this`, dropping excess args and filling `undefined`.
+    pub(crate) fn arity(self) -> Option<usize> {
+        let (func, receiver) = self.body();
+        let code = func.code();
+        let class = matches!(self, Self::Class(..));
+        let arity = code.argcount();
+        (func.version() != 0
+            && !func.entry().is_null()
+            && code.has_flags(CodeFlags::JS)
+            && (if class {
+                !code.has_flags(CodeFlags::JS_THIS)
+            } else {
+                code.has_flags(CodeFlags::JS_CONSTRUCTABLE)
+            })
+            && !code.is_resumable()
+            && code.param_base() == 0
+            && arity >= usize::from(receiver)
+            && code.kwonly() == 0
+            && !code.has_flags(CodeFlags::VARARGS)
+            && !code.has_flags(CodeFlags::VARKEYWORDS))
+        .then_some(arity)
+    }
+}
+
+/// The default allocation and raw JS `__init__` of a class, without invoking descriptors.
+///
+/// Exact `type` rules out custom metaclass attribute/call behavior. The raw `__new__`
+/// also has to be the builtin itself, not a descriptor that happens to wrap it.
+fn js_class_new_plan(rt: &Rt, class: Gc<Type>) -> Option<JsNewPlan> {
+    if class.ty() != rt.ty(BuiltinType::Type)
+        || class.layout().kind != Some(abi::ObjKind::Instance)
+        || mro::lookup_name(rt, class, Name::New) != rt.ty(BuiltinType::Object).slot(Slot::New)
+        || mro::lookup_name(rt, class.ty(), Name::New)
+            .is_some_and(|new| objects::slots::is_data_descriptor(rt, new))
+    {
+        return None;
+    }
+    let typeops::ClassCallPlan::PythonInit { init, .. } = typeops::class_call_plan(rt, class) else {
+        return None;
+    };
+    let init = Gc::<Function>::exact(init)?;
+    init.code().has_flags(CodeFlags::JS).then_some(JsNewPlan::Class(class, init))
+}
+
+/// A constructor eligible to enter a frame directly, with its bound positional arity.
+/// No Python runs during this probe.
+pub fn js_new_plan(rt: &Rt, ctor: Value) -> Option<(JsNewPlan, usize)> {
+    let plan = if let Some(class) = Gc::<Type>::downcast(ctor) {
+        js_class_new_plan(rt, class)?
+    } else {
+        JsNewPlan::Function(Gc::<Function>::exact(ctor)?)
+    };
+    Some((plan, plan.arity()?))
+}
+
+/// The receiver prototype of an exact function with an existing `prototype` attribute.
+///
+/// A decline must not create a prototype or invoke a descriptor: both belong to the
+/// generic constructor and would otherwise be repeated on a trace exit.
+pub fn js_new_function_proto(rt: &Rt, ctor: Value) -> Option<Value> {
+    Gc::<Function>::exact(ctor)?;
+    let ty = rt.type_of(ctor);
+    let name = rt.name(Name::Prototype);
+    let key = Gc::<Str>::exact(name)?;
+    if ty.slot(Slot::GetAttribute) != rt.ty(BuiltinType::Object).slot(Slot::GetAttribute)
+        || mro::lookup_cached(rt, ty, key)
+            .is_some_and(|entry| objects::slots::is_data_descriptor(rt, entry))
+    {
+        return None;
+    }
+    let mapping = objects::attrs::existing_dict(rt, ctor)?;
+    let value = dict::lookup_fast(rt, mapping, name)??;
+    Some(if is_js_object(value) {
+        value
+    } else {
+        state_rt(rt, &JS_OBJECT_PROTO_KEY)
+    })
+}
+
+/// Chooses a JS constructor's return value without coercion or callbacks.
+#[inline]
+pub const fn js_new_result(instance: Value, result: Value) -> Value {
+    if is_js_object(result) { result } else { instance }
+}
+
+/// Selects an object result over the given receiver, or checks an explicit derived return
+/// (which must be an object when it is not `undefined`).
+fn js_constructor_result(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    match *args {
+        [receiver, result] | [receiver, result, Value::FALSE] => Ok(js_new_result(receiver, result)),
+        [_, _, _] => Err(throw(
+            rt,
+            &JS_REFERENCE_ERROR_TYPE,
+            Exc::NameError,
+            "Super constructor may only be called once",
+        )),
+        [result] if is_js_object(result) => Ok(result),
+        [_] => Err(type_error(rt, "Derived constructors may only return object or undefined")),
+        _ => unreachable!("native arity"),
+    }
+}
+
+/// The exact JS initializer in the resolved class's slot table (no descriptor can run).
+fn js_initializer(class: Gc<Type>) -> Option<Gc<Function>> {
+    let init = Gc::<Function>::exact(class.slot(Slot::Init)?)?;
+    init.code().has_flags(CodeFlags::JS).then_some(init)
 }
 
 /// `new ctor(...args)`.
 fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let ctor = args[0];
     let rest = &args[1..];
-    if let Some(ty) = Gc::<Type>::downcast(ctor) {
-        let init_name = name(rt, "__init__")?;
-        let init = Gc::<Str>::exact(init_name).and_then(|text| mro::lookup(ty, text));
-        let js_init = init.filter(|init| {
-            Gc::<Function>::exact(*init).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
-        });
-        let Some(init) = js_init else {
-            return call::call(rt, ctor, rest, Value::NONE);
-        };
-        let new_name = name(rt, "__new__")?;
-        let new = attribute::getattr(rt, ctor, new_name)?;
-        let obj = call::call_with_self(rt, new, ctor, rest, Value::NONE)?;
-        if !mro::is_subtype(rt.type_of(obj), ty) {
-            return Ok(obj);
-        }
-        let result = call::call_with_self(rt, init, obj, rest, Value::NONE)?;
-        return Ok(if is_js_object(result) { result } else { obj });
+    if let Some(value) = typed_array::construct(rt, ctor, rest)? {
+        return Ok(value);
     }
-    if ctor.is_func() {
-        let key = name(rt, "prototype")?;
-        let proto = match attribute::getattr_opt(rt, ctor, key)? {
-            Some(proto) if is_js_object(proto) => proto,
-            _ => {
-                let proto = dict::new(rt)?;
-                attribute::setattr(rt, ctor, key, proto)?;
-                proto
+    if let Some(ty) = Gc::<Type>::downcast(ctor) {
+        if let Some(JsNewPlan::Class(_, init)) = js_class_new_plan(rt, ty) {
+            return crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
+                let rt = &mut vm.rt;
+                let init = init.value(rt);
+                roots.set(0, init);
+                let obj = typeops::allocate_instance(rt, ty, rest, Value::NONE)?;
+                roots.set(1, obj);
+                let result = call::call_with_self(rt, init, obj, rest, Value::NONE)?;
+                Ok(js_new_result(obj, result))
+            });
+        }
+        if !typeops::uses_default_type_call(rt, ty) || typeops::instantiation_disallowed(rt, ty) {
+            return call::call(rt, ctor, rest, Value::NONE);
+        }
+        if ty.js_prototype.get().is_unbound() && js_initializer(ty).is_none() {
+            return call::call(rt, ctor, rest, Value::NONE);
+        }
+        // A custom __new__ or metaclass descriptor may return a different type,
+        // replace __init__, or collect. Resolve the live initializer after its call.
+        return crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
+            let rt = &mut vm.rt;
+            let new_name = rt.name(Name::New);
+            let new = attribute::getattr(rt, ctor, new_name)?;
+            roots.set(0, new);
+            let obj = call::call_with_self(rt, new, ctor, rest, Value::NONE)?;
+            roots.set(1, obj);
+            let actual = rt.type_of(obj);
+            if !mro::is_subtype(actual, ty) {
+                return Ok(obj);
             }
-        };
-        let obj = new_proto_dict_rt(rt, proto)?;
-        let result = call_this(rt, ctor, obj, rest)?;
-        return Ok(if is_js_object(result) { result } else { obj });
+            let Some(init) = js_initializer(actual) else {
+                return typeops::initialize(rt, ty, new, obj, rest, Value::NONE);
+            };
+            let init = init.value(rt);
+            let result = call::call_with_self(rt, init, obj, rest, Value::NONE)?;
+            Ok(js_new_result(obj, result))
+        });
+    }
+    if let Some(function) = Gc::<Function>::exact(ctor) {
+        let code = function.code();
+        let js = code.has_flags(CodeFlags::JS);
+        if js && !code.has_flags(CodeFlags::JS_CONSTRUCTABLE) {
+            return Err(type_error(rt, "Function is not a constructor"));
+        }
+        let key = rt.name(Name::Prototype);
+        return crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
+            let rt = &mut vm.rt;
+            let proto = match attribute::getattr_opt(rt, ctor, key)? {
+                Some(proto) if is_js_object(proto) => proto,
+                Some(_) if js => state_rt(rt, &JS_OBJECT_PROTO_KEY),
+                None if js => materialize_function_prototype(rt, ctor)?,
+                _ => {
+                    let proto = dict::new(rt)?;
+                    roots.set(0, proto);
+                    attribute::setattr(rt, ctor, key, proto)?;
+                    proto
+                }
+            };
+            roots.set(0, proto);
+            let obj = new_proto_dict_rt(rt, proto)?;
+            roots.set(1, obj);
+            let result = call_this(rt, ctor, obj, rest)?;
+            Ok(js_new_result(obj, result))
+        });
     }
     if is_callable(rt, ctor) {
         return call::call(rt, ctor, rest, Value::NONE);
@@ -577,29 +798,42 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// `delete obj[key]`.
 fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (obj, key) = (args[0], args[1]);
+    if let Some(deleted) = typed_array::delete_property(rt, obj, key)? {
+        return Ok(Value::from_bool(deleted));
+    }
     if obj.is_none() || obj.is_undefined() {
         return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    if control::is_iterator_key(rt, key) && control::set_iterator_property(rt, obj, None)? {
+        return Ok(Value::TRUE);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         let text = js_to_string(rt, key)?;
         if dict::lookup(rt, storage, text)?.is_some() {
             dict::delitem(rt, storage, text)?;
+            object_literal::remove_accessor(rt, obj, text)?;
         } else if !key.is_str() && dict::lookup(rt, storage, key)?.is_some() {
             dict::delitem(rt, storage, key)?;
         }
         return Ok(Value::TRUE);
     }
     if let Some(items) = Gc::<List>::exact(obj) {
-        if let Some(index) = ops_helpers::array_index(rt, key)?
-            && index < list::len(items)
-        {
-            let at = int_value(i64::try_from(index).unwrap_or(i64::MAX));
-            list::setitem(rt, items, at, Value::UNDEFINED)?;
+        if control::is_iterator_key(rt, key) {
+            return Ok(Value::TRUE);
+        }
+        let key = if ops_helpers::canonical_index(key).is_some() { key } else { js_to_string(rt, key)? };
+        if let Some(index) = ops_helpers::canonical_index(key) {
+            list::delete_js_index(rt, items, index)?;
+        } else if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "length")) {
+            return Ok(Value::FALSE);
         }
         return Ok(Value::TRUE);
     }
     if obj.is_obj() {
         let key = js_to_string(rt, key)?;
+        if let Some(deleted) = class_prototype::delete_property(rt, obj, key)? {
+            return Ok(Value::from_bool(deleted));
+        }
         if attribute::getattr_opt(rt, obj, key)?.is_some() {
             attribute::delattr(rt, obj, key)?;
         }
@@ -641,20 +875,14 @@ fn js_enum_keys(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
 
 /// Wraps a thrown JS value in `JsThrownValue` unless it is already a `BaseException`.
 pub(crate) fn wrap_thrown_value(rt: &mut Rt, val: Value) -> PyResult<Value> {
-    js_throw_wrap(rt, Value::NONE, val)
-}
-
-/// `throw val`: exceptions pass through, anything else is wrapped in `JsThrownValue`.
-fn js_throw_wrap(rt: &mut Rt, _: Value, val: Value) -> PyResult<Value> {
-    let base = rt.ty(BuiltinType::BaseException);
-    if val.is_heap() && mro::is_subtype(rt.type_of(val), base) {
+    if rt.has_type_flags(val, TypeFlags::BASE_EXC_SUBCLASS) {
         return Ok(val);
     }
     let ty = registered(rt, &JS_THROWN_VALUE_TYPE)?;
     let class = ty.value(rt);
-    let text = js_to_string(rt, val).unwrap_or(Value::UNDEFINED);
-    let message = if text.is_str() { text } else { Value::NONE };
-    let exc = call::call(rt, class, &[message], Value::NONE)?;
+    // Throwing a value must not invoke its user-defined string coercions. The wrapper's
+    // __str__ reports the value on demand, if the exception escapes to a diagnostic.
+    let exc = call::call(rt, class, &[], Value::NONE)?;
     instance::set_field(rt, exc, THROWN_FIELD, val);
     Ok(exc)
 }

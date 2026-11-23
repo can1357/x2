@@ -821,6 +821,13 @@ impl Checker<'_> {
                 })?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::NEWJSDICT => {
+                ensure(
+                    t == IrType::DICT && a == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ,
+                    || "NEWJSDICT needs a constant literal template".to_owned(),
+                )?;
+                self.check_alloc_snapshot(r)
+            }
             IrOp::NEWLIST => {
                 ensure(t == IrType::LIST, || "NEWLIST is list".to_owned())?;
                 self.check_alloc_snapshot(r)

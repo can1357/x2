@@ -379,6 +379,7 @@ fn list_append_preserves_sequence_iterator_fields_but_kills_list_storage() {
     let iter = t.emit(IrOp::NEWITER, IrType::OBJ.guarded(), source, 0);
     let index = t.ki64(1);
     t.fstore(iter, Field::SeqItIndex, index);
+    t.emit(IrOp::FLOAD, IrType::U32, dest, Field::HdrAux as u16);
     let items = t.emit(IrOp::FLOAD, IrType::PTR, dest, Field::ListItems as u16);
     let item_at = t.emit(IrOp::AREF, IrType::PTR, items, index.0);
     t.emit(IrOp::ALOAD, IrType::VAL, item_at, 0);
@@ -404,6 +405,7 @@ fn list_append_preserves_sequence_iterator_fields_but_kills_list_storage() {
         load(IrOp::FLOAD, IrType::PTR, dest, Field::ListItems as u16),
         None
     );
+    assert_eq!(load(IrOp::FLOAD, IrType::U32, dest, Field::HdrAux as u16), None);
     assert_eq!(load(IrOp::ALOAD, IrType::VAL, item_at, 0), None);
     assert_eq!(load(IrOp::XLOAD, IrType::I64, item_at, XLOAD_WIDTH), None);
 }
@@ -868,10 +870,13 @@ fn fresh_sequences_have_their_allocated_length() {
         .fload(list, Field::ListLen, IrType::I64)
         .expect("forwarded");
     assert_eq!(t.buf.payload(len), 3);
-    // A call may append to the list; the tuple's length stays.
+    let dense = t.buf.k32(IrType::U32, 0).expect("room");
+    assert_eq!(t.fload(list, Field::HdrAux, IrType::U32), Some(dense));
+    // A call may append to the list or delete an index; the tuple's length stays.
     let v = t.kint(1);
     t.call(IrOp::CALLS, IrType::NIL, v, 0);
     assert_eq!(t.fload(list, Field::ListLen, IrType::I64), None);
+    assert_eq!(t.fload(list, Field::HdrAux, IrType::U32), None);
     assert!(t.fload(tuple, Field::TupleLen, IrType::I64).is_some());
 }
 

@@ -1288,7 +1288,7 @@ options; entries carry a checksum and only units that pass `compiler::verify` ar
 in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables
 it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
 
-Blob format 6 (`compiler::cache`): `b"X2CO"`, the 64-bit magic,
+Blob format 7 (`compiler::cache`): `b"X2CO"`, the 64-bit magic,
 a string table (count; one kind byte per string: `0` ASCII, `1` UTF-8, `2` generalised UTF-8
 with a lone surrogate, bit `0x80` interned by the runtime: names and identifier-like
 constants; `u32` end offsets; the bytes), then the root unit: string indices of `co_name`,

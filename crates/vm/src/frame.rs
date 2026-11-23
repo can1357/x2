@@ -573,6 +573,9 @@ pub const CONT_MAP: u16 = 13;
 /// `StopIteration` leaving the frame ends the loop, as `CONT_NEXT`'s does.
 pub const CONT_FILTER: u16 = 14;
 
+/// A JS constructor body; a returned object replaces the receiver kept below the header.
+pub const CONT_JS_NEW: u16 = 15;
+
 /// `contextvars`' entry points for `Context.run` frames ([`CONT_CONTEXT`]), installed by
 /// `_contextvars` ([`VmThread::set_context_hooks`]).
 #[derive(Clone, Copy, Debug)]
@@ -593,10 +596,10 @@ pub const MAX_SAVED_SLOTS: usize = 2;
 ///
 /// They are the operands of `CONT_OPERATOR` and `CONT_COMPARE_BRANCH`, the object and the
 /// name of `CONT_GETATTR` and `CONT_METHOD_ATTR`, the bound exit of `CONT_WITH_ENTER`, the
-/// receiver of `CONT_TRUTH` and `CONT_ITER`, and none for the others.
+/// receiver of `CONT_TRUTH` and `CONT_ITER`, and a spare word and receiver for `CONT_JS_NEW`.
 pub const fn cont_saved_slots(flags: u16) -> usize {
     match flags & CONT_ID_MASK {
-        CONT_OPERATOR | CONT_COMPARE_BRANCH | CONT_GETATTR | CONT_METHOD_ATTR => 2,
+        CONT_OPERATOR | CONT_COMPARE_BRANCH | CONT_GETATTR | CONT_METHOD_ATTR | CONT_JS_NEW => 2,
         CONT_WITH_ENTER | CONT_TRUTH | CONT_ITER | CONT_CONTEXT | CONT_FILTER => 1,
         _ => 0,
     }
@@ -754,6 +757,25 @@ pub unsafe fn enter_cont_init(
     init: Value,
     instance: Value,
 ) -> Ctl {
+    // SAFETY: caller contract.
+    unsafe { enter_cont_construct(st, o, ret_dst, window, nargs, init, instance, CONT_INIT) }
+}
+
+/// Pushes a constructor continuation with parameters already bound at `window + 2`.
+///
+/// # Safety
+/// As [`enter_cont_init`]; `flags` is `CONT_INIT` or `CONT_JS_NEW`.
+#[inline(always)]
+pub(crate) unsafe fn enter_cont_construct(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    window: usize,
+    nargs: usize,
+    init: Value,
+    instance: Value,
+    flags: u16,
+) -> Ctl {
     // SAFETY: `st.th` is the running thread.
     if !unsafe { push_depth(&mut *st.th) } {
         let _ = slow!(st, o, recursion_error(st.th));
@@ -774,7 +796,7 @@ pub unsafe fn enter_cont_init(
             .write(FrameRet::new_unchecked(st.pc, FrameKind::Cont).to_value());
         base.offset(FUNC_SLOT).write(init);
         base.offset(INFO_SLOT)
-            .write(FrameInfo::new(ret_dst as u16, CONT_INIT, nargs as u32).to_value());
+            .write(FrameInfo::new(ret_dst as u16, flags, nargs as u32).to_value());
         st.base = base;
         st.kbase = function.kbase();
         st.pc = function.entry();
@@ -915,8 +937,9 @@ unsafe fn leave(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
 ///
 /// `CONT_DISCARD`: the result is dropped. `CONT_INIT`: `__init__` returned `value`, which
 /// must be `None` (`typeops::check_init_result`); then the instance kept in the caller's
-/// `R[B-3]` (this frame's `BASE - 5`) becomes the call's result. The other ids are
-/// [`crate::dunder`]'s ([`dunder::resume`]), given the frame's saved words.
+/// `R[B-3]` (this frame's `BASE - 5`) becomes the call's result. `CONT_JS_NEW` keeps the
+/// receiver in the same slot, but a returned object overrides it instead of raising.
+/// The other ids are [`crate::dunder`]'s ([`dunder::resume`]), given the frame's saved words.
 ///
 /// # Safety
 /// As [`return_from`], for a `CONT` frame.
@@ -975,6 +998,13 @@ unsafe fn return_cont(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
             }
             // SAFETY: `ret_dst` is the call's destination in the live caller.
             unsafe { st.w(info.ret_dst(), saved[0]) };
+            st.pc = ret.pc();
+            Ctl::Next
+        }
+        CONT_JS_NEW => {
+            let result = crate::js_runtime::js_new_result(saved[1], value);
+            // SAFETY: `ret_dst` is the call's destination in the live caller.
+            unsafe { st.w(info.ret_dst(), result) };
             st.pc = ret.pc();
             Ctl::Next
         }

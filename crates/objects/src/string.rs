@@ -221,6 +221,47 @@ pub fn utf16_unit_at(text: Gc<Str>, index: usize) -> Option<u16> {
     utf16_unit_of(text.width(), len(text), |at| text.point(at), index)
 }
 
+/// The code point beginning at a `UTF-16` offset (`JavaScript`'s `codePointAt`).
+///
+/// A low surrogate at the requested offset is returned by itself. O(1) for BMP text;
+/// otherwise a single scan maps the UTF-16 offset to stored code points.
+pub fn utf16_code_point_at(text: Gc<Str>, mut index: usize) -> Option<u32> {
+    let count = len(text);
+    let (at, point) = if text.width() <= 2 {
+        if index >= count {
+            return None;
+        }
+        (index, text.point(index))
+    } else {
+        let mut at = 0;
+        loop {
+            if at == count {
+                return None;
+            }
+            let point = text.point(at);
+            if index == 0 {
+                break (at, point);
+            }
+            if point > 0xFFFF {
+                if index == 1 {
+                    return Some(0xDC00 | ((point - 0x1_0000) & 0x3FF));
+                }
+                index -= 2;
+            } else {
+                index -= 1;
+            }
+            at += 1;
+        }
+    };
+    if (0xD800..0xDC00).contains(&point) && at + 1 < count {
+        let next = text.point(at + 1);
+        if (0xDC00..0xE000).contains(&next) {
+            return Some(0x1_0000 + ((point - 0xD800) << 10) + (next - 0xDC00));
+        }
+    }
+    Some(point)
+}
+
 /// The one-unit string at `UTF-16` index `index` of `text` (`JavaScript`'s `text[index]`).
 ///
 /// Returns a lone surrogate for half of an astral code point, or `None` when `index` is out
@@ -1453,6 +1494,12 @@ pub fn contains(rt: &mut Rt, text: Gc<Str>, item: Value) -> PyResult<bool> {
 /// `needle in text` for two strings: no Python, no allocation.
 pub fn contains_str(text: Gc<Str>, needle: Gc<Str>) -> bool {
     search::find_range(text, needle, 0, len(text), search::Direction::Forward).is_some()
+}
+
+/// First occurrence of `needle` at or after the code-point offset `start`.
+/// No allocation, coercion or callbacks.
+pub fn find_str_from(text: Gc<Str>, needle: Gc<Str>, start: usize) -> Option<usize> {
+    search::find_range(text, needle, start, len(text), search::Direction::Forward)
 }
 
 /// Construct the appropriate ASCII or Unicode string iterator.

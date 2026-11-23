@@ -316,6 +316,8 @@ pub struct Heap {
     finalizers: Finalizers,
     /// The allocation observer, if any ([`Heap::set_alloc_observer`]).
     observer: Option<AllocObserver>,
+    /// A directly loadable byte for JIT guards; `Option<AllocObserver>` has no stable tag.
+    observer_active: u8,
     /// The conservative roots the last collection found (debug builds).
     #[cfg(debug_assertions)]
     conservative_hits: Vec<ConservativeHit>,
@@ -376,6 +378,7 @@ impl Heap {
             frozen_objects: 0,
             finalizers: Finalizers::default(),
             observer: None,
+            observer_active: 0,
             #[cfg(debug_assertions)]
             conservative_hits: Vec::new(),
             log: CollectionLog::default(),
@@ -393,12 +396,19 @@ impl Heap {
     /// sweep reports their death.
     pub fn set_alloc_observer(&mut self, observer: Option<AllocObserver>) {
         self.observer = observer;
+        self.observer_active = u8::from(observer.is_some());
         self.release_cursor_slots();
     }
 
     /// Whether an allocation observer is installed.
     pub const fn alloc_observed(&self) -> bool {
-        self.observer.is_some()
+        self.observer_active != 0
+    }
+
+    /// Address of the allocation-observation flag (zero or one). A trace may retain this
+    /// while its runtime keeps the heap at its final address and serializes access under the GIL.
+    pub const fn alloc_observed_addr(&self) -> *const u8 {
+        &raw const self.observer_active
     }
 
     /// The configured one-shot allocation ordinal and whether its collection ran.
@@ -647,6 +657,20 @@ impl Heap {
         self.allocate(kind, ty, size, Payload::Zeroed, release)
     }
 
+    /// Like [`Self::alloc`], but only consumes an already charged size-class grant.
+    /// A miss changes nothing. Never refills, collects, reports an allocation, or raises;
+    /// installing an observer revokes grants and limits subsequent refills to one object.
+    #[inline(always)]
+    pub fn try_alloc_granted(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Option<NonNull<GcHeader>> {
+        let release = self.kinds.release_of(kind);
+        self.allocate_granted(kind, ty, size, Payload::Zeroed, release)
+    }
+
     /// [`Self::alloc`] for an object of a kind with a release function that this object never
     /// needs (an `int` whose digits are inline): its release bit stays clear, so the sweep
     /// frees a small object without calling the function. While an allocation observer is
@@ -730,17 +754,28 @@ impl Heap {
         payload: Payload,
         release: Release,
     ) -> Result<NonNull<GcHeader>, HeapError> {
-        if let Some(class) = SizeClass::for_size(size) {
-            let bytes = class.bytes();
-            if let Some(slot) = self.cursors[release.index()][class.index()].take(bytes, release) {
-                let object = Self::write_header(slot, kind, ty, class.layout());
-                if matches!(payload, Payload::Zeroed) {
-                    zero_payload(object, size);
-                }
-                return Ok(object);
-            }
+        if let Some(object) = self.allocate_granted(kind, ty, size, payload, release) {
+            return Ok(object);
         }
         self.alloc_slow(kind, ty, size, payload, release)
+    }
+
+    #[inline(always)]
+    fn allocate_granted(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+        payload: Payload,
+        release: Release,
+    ) -> Option<NonNull<GcHeader>> {
+        let class = SizeClass::for_size(size)?;
+        let slot = self.cursors[release.index()][class.index()].take(class.bytes(), release)?;
+        let object = Self::write_header(slot, kind, ty, class.layout());
+        if matches!(payload, Payload::Zeroed) {
+            zero_payload(object, size);
+        }
+        Some(object)
     }
 
     /// Passes the cold allocation path its caller's native roots.
@@ -1755,6 +1790,21 @@ mod tests {
         assert_eq!(seen, 1);
         heap.verify()
             .expect("the new header and free slots are valid");
+    }
+
+    #[test]
+    fn grant_only_allocation_stops_at_the_collection_boundary() {
+        let mut heap = heap_with_budget(96);
+        let try_grant = |heap: &mut Heap| heap.try_alloc_granted(ObjKind::Tuple, ty(), 48);
+        assert!(try_grant(&mut heap).is_none(), "no refill on a cold cursor");
+        alloc(&mut heap, 48);
+        let second = try_grant(&mut heap).expect("second slot in the grant");
+        assert_eq!(payload(second, 48), &[0; 32]);
+        assert!(try_grant(&mut heap).is_none(), "no refill beyond the grant");
+        assert_eq!(heap.stats().objects_allocated, 2);
+        assert_eq!(heap.stats().collections, 0);
+        alloc(&mut heap, 48);
+        assert_eq!(heap.stats().collections, 1);
     }
 
     #[test]
