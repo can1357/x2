@@ -9,7 +9,7 @@ use objects::dict::{self, Dict};
 use objects::instance::Instance;
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{BuiltinType, Gc, Rt, Type, attrs, descr, instance};
+use objects::{Gc, Rt, Type, attrs, descr, instance};
 
 use super::items_cached::{indexed_store, string_slot, watched_store};
 use crate::code::{AttrCache, Code, DictGuard, ItemCache, POLY_WAYS, SiteState};
@@ -780,7 +780,7 @@ pub(crate) fn ways(storage: *const JsCache) -> usize {
 mod tests {
     use super::*;
     use js_runtime::napi_api::{call, construct, delete, get, set};
-    use objects::{MethodDef, NativeFn, intern, tuple, typeops};
+    use objects::{BuiltinType, MethodDef, NativeFn, intern, tuple, typeops};
 
     static GETTER: MethodDef =
         MethodDef::method("get cache_test", NativeFn::NoArgs(|_, _| Ok(Value::TRUE)));
