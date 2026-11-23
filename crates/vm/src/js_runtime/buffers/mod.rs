@@ -1062,13 +1062,23 @@ fn kind_class(rt: &mut Rt, kind: ElemKind) -> PyResult<Gc<Type>> {
 /// The kind a class constructs and whether it is exactly the builtin constructor; `None`
 /// for `%TypedArray%` itself and unrelated classes.
 fn kind_of_class(rt: &Rt, class: Gc<Type>) -> Option<(ElemKind, bool)> {
-    for kind in ElemKind::ALL {
-        if type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize]) == Some(class) {
-            return Some((kind, true));
-        }
+    if let Some(kind) = exact_kind_of_class(rt, class) {
+        return Some((kind, true));
     }
     ElemKind::ALL.into_iter().find_map(|kind| {
         let ty = type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize])?;
         objects::mro::is_subtype(class, ty).then_some((kind, false))
     })
+}
+
+/// The kind `class` constructs when it is exactly a builtin typed array constructor. Every
+/// such constructor derives directly from `%TypedArray%`, so one base load rejects all other
+/// classes (every `new C(…)` probes here first) before the per-kind compares.
+fn exact_kind_of_class(rt: &Rt, class: Gc<Type>) -> Option<ElemKind> {
+    if class.base.get() != type_rt(rt, &JS_TYPED_ARRAY_TYPE) {
+        return None;
+    }
+    ElemKind::ALL
+        .into_iter()
+        .find(|&kind| type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize]) == Some(class))
 }

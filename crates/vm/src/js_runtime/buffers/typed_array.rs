@@ -22,7 +22,7 @@ use super::element::{self, ElemKind, relative_index, to_index, to_integer_or_inf
 use super::{
     BUFFER_RESIZABLE, CellLease, JS_TYPED_ARRAY_ITERATOR_TYPE, JS_TYPED_ARRAY_KINDS,
     JS_TYPED_ARRAY_TYPE, JsTypedArray, ViewCore, ViewPlan, array_buffer, kind_class,
-    kind_of_class, owned_array_buffer, typed_array,
+    exact_kind_of_class, kind_of_class, owned_array_buffer, typed_array,
 };
 use crate::js_runtime::callback::Callback;
 use crate::js_runtime::ops_helpers::{
@@ -330,7 +330,7 @@ fn typed_array_new(rt: &mut Rt, class: Value, _: &[Value]) -> PyResult<Value> {
 
 /// `new Kind(…)` for exactly a builtin constructor `class`: the whole construction.
 pub(super) fn construct_builtin(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Option<Value>> {
-    let Some((kind, true)) = kind_of_class(rt, class) else {
+    let Some(kind) = exact_kind_of_class(rt, class) else {
         return Ok(None);
     };
     let plan = construct(rt, kind, args)?;
@@ -562,7 +562,7 @@ fn validate_created(rt: &mut Rt, created: Value, kind: ElemKind, minimum: Option
 /// `TypedArrayCreateFromConstructor(C, «length»)` for `from`/`of`.
 fn create_from_class(rt: &mut Rt, class: Value, length: usize) -> PyResult<Value> {
     if let Some(ty) = Gc::<Type>::downcast(class)
-        && let Some((kind, true)) = kind_of_class(rt, ty)
+        && let Some(kind) = exact_kind_of_class(rt, ty)
     {
         let plan = fresh_plan(rt, kind, length)?;
         return alloc_array(rt, ty, kind, plan);
