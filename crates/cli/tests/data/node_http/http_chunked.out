@@ -1,0 +1,9 @@
+chunked request chunked alpha-beta
+trailers chunked abc {"x-sum":"5","x-got":"{\"x-req\":\"yes\"}"} ["X-Sum","5","X-Got","{\"x-req\":\"yes\"}"]
+server drains seen true
+big download 3145728 true
+big upload 3145728 true
+content-length upload 3145728 true
+"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 13\r\n\r\nchunked abcde"
+"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 14\r\n\r\nundefined wxyz"
+closed

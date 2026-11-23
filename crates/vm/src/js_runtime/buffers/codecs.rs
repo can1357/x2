@@ -125,6 +125,20 @@ fn target(rt: &mut Rt, value: Value) -> PyResult<(Rc<BackingCell>, *mut u8, usiz
     }
 }
 
+/// The live, writable bytes of a JS buffer object, lent to `body`, which runs no guest code
+/// and does not allocate (a system call reading into it).
+///
+/// # Errors
+/// A `TypeError` for read-only, detached or non-buffer values.
+pub(crate) fn with_target<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut [u8]) -> R) -> PyResult<R> {
+    let (cell, data, length) = target(rt, value)?;
+    // SAFETY: the span is live and writable; `cell` keeps the storage alive and nothing else
+    // touches it while `body`, which runs no guest code, holds it.
+    let result = body(unsafe { slice::from_raw_parts_mut(data, length) });
+    drop(cell);
+    Ok(result)
+}
+
 /// A `Uint8Array` that takes over `bytes`' allocation.
 pub(crate) fn uint8_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Value> {
     let length = bytes.len();

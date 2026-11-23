@@ -1,0 +1,26 @@
+refused ECONNREFUSED connect ECONNREFUSED 127.0.0.1:PORT connect 127.0.0.1
+unknown host ENOTFOUND getaddrinfo nonexistent.invalid
+in use EADDRINUSE listen EADDRINUSE: address already in use 127.0.0.1:PORT listen
+hang up ECONNRESET socket hang up
+res aborted
+aborted body ECONNRESET aborted complete=false
+clientError HPE_INVALID_METHOD
+bad method "HTTP/1.1 400 Bad Request\r\n\r\n"
+clientError HPE_INVALID_HEADER_TOKEN
+bad header "HTTP/1.1 400 Bad Request\r\n\r\n"
+clientError HPE_INVALID_CONTENT_LENGTH
+bad length "HTTP/1.1 400 Bad Request\r\n\r\n"
+overflow "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
+no host "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+late header ERR_HTTP_HEADERS_SENT
+http/1.0 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok"
+bad response HPE_INVALID_STATUS Parse Error: Invalid status code
+header ERR_INVALID_HTTP_TOKEN Header name must be a valid HTTP token ["Bad Name"]
+header ERR_INVALID_CHAR Invalid character in header content ["X-Ok"]
+header ERR_HTTP_INVALID_HEADER_VALUE Invalid value "undefined" for header "X-Undef"
+write callback ERR_STREAM_WRITE_AFTER_END
+write after end ERR_STREAM_WRITE_AFTER_END
+destroyed request ECONNRESET socket hang up
+request close true
+closed
+write after end ECONNRESET

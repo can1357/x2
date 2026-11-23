@@ -1,0 +1,18 @@
+listening true number IPv4
+server POST /length 1.1 {"x-test":"1","connection":"keep-alive","content-length":"6"} "abcdef" true
+POST /length 200 "OK" 1.1 {"connection":"keep-alive","keep-alive":"timeout=5","content-length":"5"} "got 6"
+server POST /length 1.1 {"connection":"keep-alive","transfer-encoding":"chunked"} "chunked body" true
+POST /length 200 "OK" 1.1 {"connection":"keep-alive","keep-alive":"timeout=5","content-length":"6"} "got 12"
+server PUT /chunked 1.1 {"content-type":"text/plain","connection":"keep-alive","content-length":"0"} "" true
+PUT /chunked 200 "OK" 1.1 {"x-mode":"chunked","connection":"keep-alive","keep-alive":"timeout=5","transfer-encoding":"chunked"} "one,two,three"
+server HEAD /head 1.1 {"connection":"keep-alive"} "" true
+HEAD /head 201 "Made" 1.1 {"content-type":"text/plain","x-list":"a, b","connection":"keep-alive","keep-alive":"timeout=5"} ""
+server GET /empty 1.1 {"connection":"keep-alive"} "" true
+GET /empty 204 "No Content" 1.1 {"connection":"keep-alive","keep-alive":"timeout=5"} ""
+server GET /unicode 1.1 {"connection":"keep-alive"} "" true
+GET /unicode 200 "OK" 1.1 {"content-type":"text/plain; charset=utf-8","connection":"keep-alive","keep-alive":"timeout=5","transfer-encoding":"chunked"} "héllo wörld ✓"
+server GET /nowhere?x=1&y=2 1.1 {"connection":"keep-alive"} "" true
+GET /nowhere?x=1&y=2 404 "Not Found" 1.1 {"connection":"keep-alive","keep-alive":"timeout=5","content-length":"7"} "missing"
+server GET /length 1.1 {"connection":"keep-alive"} "" true
+get 200 true number
+closed

@@ -40,17 +40,17 @@ pub(super) fn os_error(rt: &mut Rt, error: io::Error, syscall: &str) -> Raised {
     throw(rt, &JS_ERROR_TYPE, Exc::OSError, format_args!("{syscall}: {error}"))
 }
 
-fn errno() -> i32 {
+pub(super) fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
 }
 
 /// `-errno` of the last failure as a JS number.
-fn failure() -> Value {
+pub(super) fn failure() -> Value {
     int_value(-i64::from(errno()))
 }
 
 /// An integral JS number in `i32`'s range.
-fn int_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<i32> {
+pub(super) fn int_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<i32> {
     let number = if value.is_int() {
         Some(value.as_int())
     } else if value.is_float() && value.as_f64().fract() == 0.0 && value.as_f64().abs() < 9.0e15 {
@@ -63,7 +63,7 @@ fn int_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<i32> {
         .ok_or_else(|| type_error(rt, format_args!("internal:spawn: {what} must be an int32")))
 }
 
-fn string_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<CString> {
+pub(super) fn string_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<CString> {
     let Some(text) = Gc::<Str>::downcast(value) else {
         return Err(type_error(rt, format_args!("internal:spawn: {what} must be a string")));
     };
@@ -102,9 +102,10 @@ macro_rules! value_entry {
         }
     };
 }
+pub(super) use value_entry;
 
 /// A sig over `Value` arguments returning a `Value` that may raise.
-const fn value_sig(entry: *const (), args: &'static [SigArg]) -> NativeSig {
+pub(super) const fn value_sig(entry: *const (), args: &'static [SigArg]) -> NativeSig {
     NativeSig {
         entry,
         thread: true,
@@ -114,13 +115,13 @@ const fn value_sig(entry: *const (), args: &'static [SigArg]) -> NativeSig {
     }
 }
 
-const V1: &[SigArg] = &[SigArg::Value];
-const V2: &[SigArg] = &[SigArg::Value, SigArg::Value];
-const V3: &[SigArg] = &[SigArg::Value, SigArg::Value, SigArg::Value];
+pub(super) const V1: &[SigArg] = &[SigArg::Value];
+pub(super) const V2: &[SigArg] = &[SigArg::Value, SigArg::Value];
+pub(super) const V3: &[SigArg] = &[SigArg::Value, SigArg::Value, SigArg::Value];
 const V8: &[SigArg] = &[SigArg::Value; 8];
 const V10: &[SigArg] = &[SigArg::Value; 10];
 
-const fn positional(name: &'static str, count: u16, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+pub(super) const fn positional(name: &'static str, count: u16, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
     MethodDef::method(name, NativeFn::Positional { min: count, max: count, f })
 }
 
@@ -1235,7 +1236,7 @@ pub(super) fn spawn_module(vm: &mut VmThread) -> PyResult<Value> {
     module(vm, &SPAWN_MODULE, SPAWN_FUNCTIONS)
 }
 
-fn module(vm: &mut VmThread, key: &'static StateKey, functions: &'static [MethodDef]) -> PyResult<Value> {
+pub(super) fn module(vm: &mut VmThread, key: &'static StateKey, functions: &'static [MethodDef]) -> PyResult<Value> {
     let cached = vm.state(key);
     if !cached.is_unbound() {
         return Ok(cached);

@@ -1,0 +1,15 @@
+write cb null
+data a
+data b
+data c
+finished ERR_STREAM_PREMATURE_CLOSE
+end cb null
+finish
+end
+close
+pipeline undefined X,Y
+pipeline error bad chunk
+iter 1,2,3
+decoded [€uro]
+decoder "" "€" "�"
+drain true,false,false,false 0

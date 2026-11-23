@@ -61,6 +61,8 @@ mod protos;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod reactor;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod net_native;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spawn_native;
 mod trace_leaf;
 mod tsconfig;
@@ -1419,6 +1421,10 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:spawn" {
         return spawn_native::spawn_module(vm_of(rt));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if spec == "internal:net" {
+        return net_native::net_module(vm_of(rt));
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:runtime" {

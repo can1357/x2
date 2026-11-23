@@ -356,16 +356,20 @@ internal:serialize.
 
 ## P7 — Networking
 
-**Prerequisite:** the JS host loop waits on sockets. JsNodeHost found the host loop waits only on
-timers and messages from other threads. Generalize ADR 0183's descriptor reactor into readiness
-for sockets, pipes and TTYs, so the event loop waits on all of them.
+**Prerequisite (done):** the JS host loop waits on sockets: ADR 0185's reactor watches them like
+pipes and terminals, and ADR 0190 puts `node:net`, `node:http`, `node:stream` and `node:dns` on it
+(`internal:net` natives, a native HTTP head parser, Node 26's stream and HTTP state machines in
+TypeScript; probes in crates/cli/tests/node_http.rs match Node's output). Left in those modules:
+`BlockList`, `SocketAddress`, handle passing, `resetAndDestroy`, `reusePort`, the c-ares resolver
+(`dns.resolve*`, `Resolver`, `lookupService`), `http.WebSocket`, proxies from the environment and
+`writeEarlyHints`.
 
 | Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
 |---|---|---|---|---|---|
-| `node:net` | 296 | 37 | 1,331 | 10 / 152 | — |
-| `node:dns` (+ `dns/promises`) | 261 | 0 | 0 | 5 / 25 | — |
+| `node:net` | 296 | 37 | 1,331 | 10 / 152 | partial |
+| `node:dns` (+ `dns/promises`) | 261 | 0 | 0 | 5 / 25 | partial (`lookup`) |
 | `node:tls` | 345 | 25 | 60 | 28 / 191 | — |
-| `node:http` | 701 | 14 | 43 | 38 / 434 | — |
+| `node:http` | 701 | 14 | 43 | 38 / 434 | partial |
 | `node:https` | 118 | 2 | 2 | 0 / 79 | — |
 | `node:http2` | 730 | 31 | 225 | 10 / 261 | — |
 

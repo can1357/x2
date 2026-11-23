@@ -1,0 +1,11 @@
+sequential ["/s0:keep-alive",false,"timeout=5"]
+sequential ["/s1:keep-alive",true,"timeout=5"]
+sequential ["/s2:keep-alive",true,"timeout=5"]
+one connection 1 1
+queued ["/p1:keep-alive","/p2:keep-alive","/p3:keep-alive","/p4:keep-alive"] 1 1
+free true 1 0
+closing ["/c0:close",false,null]
+closing ["/c1:close",false,null]
+new connections 2
+global agent ["/g1:keep-alive","/g2:keep-alive","/g3:keep-alive"] true
+closed

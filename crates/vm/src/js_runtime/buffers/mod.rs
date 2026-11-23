@@ -51,7 +51,7 @@ use core::mem::offset_of;
 use core::ptr::{self, NonNull};
 use std::rc::Rc;
 
-pub(crate) use codecs::{uint8_from_vec, with_source};
+pub(crate) use codecs::{uint8_from_vec, with_source, with_target};
 
 use abi::Value;
 use gc::Tracer;

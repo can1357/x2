@@ -1,0 +1,15 @@
+isIP 4 6 6 0 6 false false
+server address IPv4 127.0.0.1 true
+connecting true opening true
+connected open 127.0.0.1 true IPv4 127.0.0.1 IPv4
+server end true
+client "hello worldbye" connect,ready,finish,end false 14 11 true closed
+server closed false null
+unix address true
+server end false
+unix "over unixbye"
+backpressure 4194304 true
+connect error ECONNREFUSED connect 127.0.0.1 1
+close after error true
+bad port ERR_SOCKET_BAD_PORT Port should be >= 0 and < 65536. Received type number (70000).
+unref keeps nothing alive true
