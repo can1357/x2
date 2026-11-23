@@ -155,6 +155,15 @@ fn garbage(rt: &mut Rt, class: Value) -> u64 {
     hide(ok(rt, object))
 }
 
+/// Stores a new instance of `class` (a type value) in `slot`. The instance never sits in the
+/// caller's frame, where a stale copy would keep it alive through the conservative stack scan
+/// after the caller drops it.
+#[inline(never)]
+fn live_instance(rt: &mut Rt, class: Value, slot: &Cell<Value>) {
+    let object = call(rt, class, &[], Value::NONE);
+    slot.set(ok(rt, object));
+}
+
 /// Creates an unreachable instance of the static type `ty` and returns its hidden bits.
 #[inline(never)]
 fn garbage_instance(rt: &mut Rt, ty: Gc<Type>) -> u64 {
@@ -275,8 +284,7 @@ fn del_added_to_a_class_later_is_honoured_for_live_instances_only() {
     let rt = &mut *runtime;
     let class = heap_class(rt, "C", BuiltinType::Object, &[]);
     abi::rooted(rt, 1, |rt, slots| {
-        let live = call(rt, class, &[], Value::NONE);
-        slots.set(0, ok(rt, live));
+        live_instance(rt, class, &slots.cells()[0]);
         garbage(rt, class);
         // The collection `register_instances` runs scans the native stack conservatively:
         // clear the dead frame's words so no stale copy keeps the dropped instance alive.
@@ -295,8 +303,6 @@ fn del_added_to_a_class_later_is_honoured_for_live_instances_only() {
         );
         slots.set(0, Value::NONE);
     });
-    // As above: no stale word of the closure's frame may keep the dropped instance alive.
-    scrub_stack();
     collect(rt);
     service(rt);
     assert_eq!(calls(), 1, "the live instance is finalized once it dies");
