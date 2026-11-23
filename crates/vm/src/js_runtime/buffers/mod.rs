@@ -13,7 +13,9 @@
 //! - a Python exporter's bytes (`ArrayBuffer.fromBuffer(bytearray)`), pinned by a private
 //!   `memoryview` the buffer traces: no copy, writes are visible on both sides;
 //! - a cell supplied by another owner ([`array_buffer_from_cell`], e.g. a `wasm.Memory`),
-//!   kept valid by the cell's pin and the traced owner.
+//!   kept valid by the cell's pin and the traced owner;
+//! - a [`SharedStore`] (`SharedArrayBuffer`, ADR 0190): bytes owned by an `Arc` that cells
+//!   in several interpreters hold at once, so workers share them.
 //!
 //! Python sees all three types as PEP 3118 exporters (`memoryview(u8)`, `bytes(ab)`,
 //! `struct.unpack_from`, `file.write(view)`): the export lends the cell's bytes with no
@@ -38,6 +40,7 @@ mod atomics;
 mod codecs;
 mod data_view;
 mod element;
+mod shared;
 #[cfg(test)]
 mod tests;
 mod typed_array;
@@ -50,6 +53,7 @@ use core::cell::Cell;
 use core::mem::offset_of;
 use core::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) use codecs::{uint8_from_vec, with_source, with_target};
 
@@ -62,6 +66,7 @@ use objects::typeobj::Type;
 use objects::{Gc, PyResult, Rt, object_of};
 
 pub use element::ElemKind;
+pub(crate) use shared::SharedStore;
 
 use super::{registered, type_rt};
 pub(crate) use typed_array::builtin_prototype;
@@ -138,6 +143,8 @@ pub struct BackingCell {
     owned: Cell<*mut [u8]>,
     /// Keeps external storage valid for as long as anything holds the cell.
     pin: Option<Rc<dyn BufferLease>>,
+    /// The bytes of a `SharedArrayBuffer`, shared with other interpreters.
+    store: Option<Arc<SharedStore>>,
 }
 
 const _: () = assert!(offset_of!(BackingCell, data) == 0);
@@ -206,7 +213,38 @@ impl BackingCell {
             exports: ExportCounter::new(),
             owned: Cell::new(storage),
             pin: None,
+            store: None,
         })
+    }
+
+    /// A cell over the bytes of `store`, with its current length.
+    fn shared(store: Arc<SharedStore>) -> Rc<Self> {
+        Rc::new(Self {
+            data: Cell::new(store.data()),
+            byte_len: Cell::new(store.len()),
+            detached: Cell::new(false),
+            exports: ExportCounter::new(),
+            owned: Cell::new(no_allocation()),
+            pin: None,
+            store: Some(store),
+        })
+    }
+
+    /// The shared store of a `SharedArrayBuffer`'s cell.
+    pub(crate) fn shared_store(&self) -> Option<&Arc<SharedStore>> {
+        self.store.as_ref()
+    }
+
+    /// Takes on growth of a shared store made through another cell (another agent's
+    /// `grow`); lengths only grow.
+    #[inline]
+    fn sync_shared(&self) {
+        if let Some(store) = &self.store {
+            let len = store.len();
+            if len > self.byte_len.get() {
+                self.byte_len.set(len);
+            }
+        }
     }
 
     /// An empty cell: the storage of a view or buffer whose base constructor has not run.
@@ -218,6 +256,7 @@ impl BackingCell {
             exports: ExportCounter::new(),
             owned: Cell::new(no_allocation()),
             pin: None,
+            store: None,
         })
     }
 
@@ -237,6 +276,7 @@ impl BackingCell {
             exports: ExportCounter::new(),
             owned: Cell::new(no_allocation()),
             pin,
+            store: None,
         }
     }
 
@@ -277,8 +317,11 @@ impl BackingCell {
         }
     }
 
-    /// The owned capacity (0 for external storage).
+    /// The owned or shared capacity (0 for external storage).
     fn capacity(&self) -> usize {
+        if let Some(store) = &self.store {
+            return store.capacity();
+        }
         let owned = self.owned.get();
         if owned.is_null() { 0 } else { owned.len() }
     }
@@ -423,9 +466,11 @@ impl JsArrayBuffer {
         self.cell.rc()
     }
 
-    /// `byteLength` (0 once detached).
+    /// `byteLength` (0 once detached; a `SharedArrayBuffer`'s length grown anywhere).
     pub fn byte_len(&self) -> usize {
-        self.cell.get().byte_len()
+        let cell = self.cell.get();
+        cell.sync_shared();
+        cell.byte_len()
     }
 
     /// Whether the buffer is immutable to JS: views refuse writes.
@@ -493,14 +538,88 @@ fn owned_array_buffer(rt: &mut Rt, len: usize, max: Option<usize>) -> PyResult<(
 /// (resizable or growable up to `max` when given).
 fn owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<(Value, Rc<BackingCell>)> {
     let capacity = max.unwrap_or(len);
-    let Some(storage) = alloc_zeroed(capacity) else {
-        return Err(super::range_error(rt, "Array buffer allocation failed"));
-    };
-    let cell = BackingCell::owning(storage, len);
+    let cell = new_cell(rt, shared, len, max)?;
     let class = registered(rt, if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE })?;
     let flags = (if max.is_some() { BUFFER_RESIZABLE } else { 0 }) | if shared { BUFFER_SHARED } else { 0 };
     let value = new_array_buffer(rt, class, Rc::clone(&cell), capacity, flags, Value::UNDEFINED)?;
     Ok((value, cell))
+}
+
+/// The zeroed storage of a fresh buffer of `len` bytes (resizable or growable up to `max`):
+/// owned, or a new [`SharedStore`] when `shared`.
+fn new_cell(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<Rc<BackingCell>> {
+    if shared {
+        let Some(store) = SharedStore::new(len, max) else {
+            return Err(super::range_error(rt, "Array buffer allocation failed"));
+        };
+        return Ok(BackingCell::shared(Arc::new(store)));
+    }
+    let Some(storage) = alloc_zeroed(max.unwrap_or(len)) else {
+        return Err(super::range_error(rt, "Array buffer allocation failed"));
+    };
+    Ok(BackingCell::owning(storage, len))
+}
+
+/// The store of the `SharedArrayBuffer` `value`.
+pub(crate) fn shared_store(value: &Value) -> Option<Arc<SharedStore>> {
+    let buffer = array_buffer(value).filter(|buffer| buffer.is_shared())?;
+    buffer.cell.get().shared_store().cloned()
+}
+
+/// A new builtin `SharedArrayBuffer` over `store` (another interpreter's, or the store of a
+/// buffer `structuredClone` copies): the same bytes, growable as the store is.
+///
+/// # Errors
+/// Raises when the JS runtime is not installed; propagates allocation failures.
+pub(crate) fn shared_buffer_from_store(rt: &mut Rt, store: Arc<SharedStore>) -> PyResult<Value> {
+    let class = registered(rt, &JS_SHARED_ARRAY_BUFFER_TYPE)?;
+    let max = store.max();
+    let flags = BUFFER_SHARED | if max.is_some() { BUFFER_RESIZABLE } else { 0 };
+    let capacity = store.capacity();
+    new_array_buffer(rt, class, BackingCell::shared(store), capacity, flags, Value::UNDEFINED)
+}
+
+/// The storage of a transferred `ArrayBuffer`, detached from its interpreter: what crosses
+/// to another one, where [`array_buffer_from_moved`] adopts it without a copy.
+pub(crate) struct MovedBuffer {
+    /// The allocation; its length is the capacity.
+    storage: Box<[u8]>,
+    /// The visible bytes.
+    len: usize,
+    resizable: bool,
+}
+
+/// Transfers the `ArrayBuffer` `value` out of this interpreter (`value.transfer()`'s checks
+/// and detach), keeping its storage as plain Rust memory.
+///
+/// # Errors
+/// As `ArrayBuffer.prototype.transfer`.
+pub(crate) fn move_array_buffer(rt: &mut Rt, value: Value) -> PyResult<MovedBuffer> {
+    let moved = transfer_array_buffer(rt, value)?;
+    let buffer = array_buffer(&moved).expect("transfer makes an ArrayBuffer");
+    let cell = buffer.cell.get();
+    let len = cell.byte_len();
+    let resizable = buffer.has(BUFFER_RESIZABLE);
+    let raw = cell.take_owned();
+    cell.detach();
+    native::sync_external::<JsArrayBuffer>(rt, &moved);
+    // SAFETY: a transferred buffer always owns its storage, a raw `Box<[u8]>` (or a global
+    // allocation of the same layout) that `take_owned` handed over exactly once.
+    let storage = unsafe { Box::from_raw(raw) };
+    Ok(MovedBuffer { storage, len, resizable })
+}
+
+/// A new owned `ArrayBuffer` adopting a [`MovedBuffer`]'s storage.
+///
+/// # Errors
+/// Raises when the JS runtime is not installed; propagates allocation failures.
+pub(crate) fn array_buffer_from_moved(rt: &mut Rt, moved: MovedBuffer) -> PyResult<Value> {
+    let capacity = moved.storage.len();
+    let cell = BackingCell::owning(Box::into_raw(moved.storage), moved.len);
+    let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
+    let flags = if moved.resizable { BUFFER_RESIZABLE } else { 0 };
+    let max = if moved.resizable { capacity } else { moved.len };
+    new_array_buffer(rt, class, cell, max, flags, Value::UNDEFINED)
 }
 
 /// An owned `ArrayBuffer` taking `bytes`' allocation (no copy beyond a possible shrink).
@@ -676,12 +795,12 @@ impl ViewCore {
         if cell.detached.get() {
             return None;
         }
-        let available = cell.byte_len.get();
         let offset = self.byte_offset.get();
         let count = if self.is_tracking() {
-            available.checked_sub(offset)? >> shift
+            cell.sync_shared();
+            cell.byte_len.get().checked_sub(offset)? >> shift
         } else {
-            if self.byte_end.get() > available {
+            if self.byte_end.get() > cell.byte_len.get() {
                 return None;
             }
             self.length.get()

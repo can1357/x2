@@ -20,9 +20,10 @@
 //! and instances of JS classes, whose prototypes are not cloned: own enumerable string-keyed
 //! properties are read with `[[Get]]` and become plain data properties of a new object);
 //! arrays (holes kept); `Map`, `Set`, `Date`, `RegExp`, `ArrayBuffer`, the typed arrays and
-//! `DataView` (as the builtin classes, sharing the clone of their buffer); the `Error` family
-//! and `DOMException`. Anything else (functions, symbols, `SharedArrayBuffer`s, promises,
-//! weak collections, proxies, Python objects, …) throws a `DataCloneError` `DOMException`.
+//! `DataView` (as the builtin classes, sharing the clone of their buffer); a
+//! `SharedArrayBuffer`, whose clone shares its bytes (ADR 0190); the `Error` family and
+//! `DOMException`. Anything else (functions, symbols, promises, weak collections, proxies,
+//! Python objects, …) throws a `DataCloneError` `DOMException`.
 //!
 //! Platform objects the self-hosted library implements as JS classes (`Blob`, `File`)
 //! register a *host cloner* through `internal:clone`'s `registerHostCloner(fn)`: before a
@@ -318,7 +319,13 @@ impl Cloner {
     fn serialize_object(&self, rt: &mut Rt, value: Value) -> PyResult<Gc<List>> {
         if let Some(buffer) = buffers::array_buffer(&value) {
             if buffer.is_shared() {
-                return Err(uncloneable(rt, value));
+                // The clone is a new `SharedArrayBuffer` over the same bytes (HTML's
+                // `[[ArrayBufferData]]` is shared, not copied).
+                let Some(store) = buffers::shared_store(&value) else {
+                    return Err(uncloneable(rt, value));
+                };
+                let clone = buffers::shared_buffer_from_store(rt, store)?;
+                return self.record(rt, value, LEAF, clone, &[]);
             }
             let Some(copy) = buffers::clone_array_buffer(rt, value)? else {
                 return Err(detached(rt));

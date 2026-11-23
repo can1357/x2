@@ -17,7 +17,7 @@ use super::element::{relative_index, to_index};
 use super::{
     BUFFER_FOREIGN, BUFFER_PENDING, BUFFER_READONLY, BUFFER_RESIZABLE, BUFFER_SHARED, BackingCell,
     CellLease, JS_ARRAY_BUFFER_TYPE, JS_SHARED_ARRAY_BUFFER_TYPE, JsArrayBuffer, alloc_zeroed,
-    array_buffer, array_buffer_from_python, data_view, new_array_buffer, owned_buffer,
+    array_buffer, array_buffer_from_python, data_view, new_array_buffer, new_cell, owned_buffer,
     realloc_storage, typed_array,
 };
 use crate::js_runtime::ops_helpers::{get_prop, is_primitive};
@@ -159,8 +159,8 @@ fn buffer_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     let (length, max) = constructor_args(rt, args)?;
     let capacity = max.unwrap_or(length);
-    let storage = alloc_zeroed(capacity).ok_or_else(|| range_error(rt, "Array buffer allocation failed"))?;
-    buffer.cell.replace(BackingCell::owning(storage, length));
+    let cell = new_cell(rt, buffer.is_shared(), length, max)?;
+    buffer.cell.replace(cell);
     buffer.max_byte_length.set(capacity);
     buffer.flags.set(family_flags(buffer.is_shared(), max.is_some()));
     native::sync_external::<JsArrayBuffer>(rt, &this);
@@ -221,8 +221,9 @@ fn growable(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(buffer.has(BUFFER_RESIZABLE)))
 }
 
-/// `grow(newLength)`: within the reserved capacity, never shrinking; grown bytes read as
-/// zero and the storage never moves.
+/// `grow(newLength)`: within the reserved capacity, never shrinking, for every agent sharing
+/// the store; grown bytes read as zero (nothing writes past the length) and the storage
+/// never moves.
 fn grow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let buffer = shared_receiver(rt, &this, "grow")?;
     if !buffer.has(BUFFER_RESIZABLE) {
@@ -230,15 +231,11 @@ fn grow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     let length = to_index(rt, arg(args, 0), "length")?;
     let cell = buffer.cell.get();
-    let old = cell.byte_len();
-    if length < old || length > buffer.max_byte_length.get() || length > cell.capacity() {
+    let grown = length <= buffer.max_byte_length.get() && cell.shared_store().is_some_and(|store| store.grow(length));
+    if !grown {
         return Err(range_error(rt, "SharedArrayBuffer.prototype.grow: Invalid length parameter"));
     }
-    // SAFETY: the owned capacity covers `length`; no Rust borrow of these bytes exists.
-    unsafe {
-        cell.data().add(old).write_bytes(0, length - old);
-        cell.set_byte_len(length);
-    }
+    cell.sync_shared();
     Ok(Value::UNDEFINED)
 }
 
