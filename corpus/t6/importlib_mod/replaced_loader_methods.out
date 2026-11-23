@@ -1,0 +1,11 @@
+x2-expect 1
+source b0624de1d21d73b4aab3c8cf2c33ab113530ba0d0f2bd4121d01d343a231216b
+exit 0
+exception -
+stdout 246
+SourceFileLoader.__init__ [('SourceFileLoader', '__init__', 'mod_c')]
+SourceFileLoader.exec_module [('SourceFileLoader', 'exec_module', 'mod_d')]
+original mod_d
+SourceFileLoader.get_code [('get_code', 'mod_e')]
+replaced mod_e True
+original mod_f

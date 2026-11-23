@@ -27,6 +27,14 @@ had no entry for sourceless `.pyc` files (CPython's `SourcelessFileLoader`).
 - A subclass of `SourceFileLoader` gets CPython's `get_code`, `get_source`, `is_package` and
   `exec_module` (`super()` past the native class), which call its overrides of `get_data`,
   `path_stats`, `source_to_code`; the exact class keeps the native methods.
+- The import system's native classes (`BuiltinImporter`, `PathFinder`, `FileFinder`, the three
+  file loaders, `NamespaceLoader`, `_NamespacePath`, `ModuleSpec`) are mutable, as CPython's
+  Python classes are (import-hook libraries such as ddtrace assign `get_code` to them). Every
+  path that runs a native method directly instead of looking it up (`find_spec`,
+  `create_module`, `exec_module`, `__init__`, `_fill_cache`) first checks that the class (MRO
+  lookup) and the instance `__dict__` still hold the native method, and otherwise calls what
+  is there. A source loader whose `get_code` was replaced (on the instance or the class) runs
+  CPython's `exec_module`, which calls it.
 - The default file finder tries `.pyc` after source files and extension modules, as CPython's
   `_get_supported_file_loaders` orders them. The native `SourcelessFileLoader` has only a
   constructor, which imports `_frozen_importlib_external` first; the rest is CPython's code.

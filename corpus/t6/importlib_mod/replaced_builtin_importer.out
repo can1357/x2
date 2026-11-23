@@ -1,0 +1,9 @@
+x2-expect 1
+source 09c23ad55c1251c0e0b78e831599f40215ee9aaf16d09bafb6cab7cceae457a8
+exit 0
+exception -
+stdout 150
+BuiltinImporter [('BuiltinImporter', 'create_module', '_symtable'), ('BuiltinImporter', 'exec_module', '_symtable')]
+_symtable True
+_string None
+None

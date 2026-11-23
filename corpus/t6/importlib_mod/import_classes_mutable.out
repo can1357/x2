@@ -1,0 +1,26 @@
+x2-expect 1
+source 9c96527b1cf2f54f2e4801db5d75381945914a7b36c14dbe00be611813a9a750
+exit 0
+exception -
+stdout 369
+BuiltinImporter BuiltinImporter
+False
+FrozenImporter FrozenImporter
+False
+ModuleSpec ModuleSpec
+False
+PathFinder PathFinder
+False
+FileFinder FileFinder
+False
+SourceFileLoader SourceFileLoader
+False
+SourcelessFileLoader SourcelessFileLoader
+False
+ExtensionFileLoader ExtensionFileLoader
+False
+NamespaceLoader NamespaceLoader
+False
+NamespacePath NamespacePath
+False
+True

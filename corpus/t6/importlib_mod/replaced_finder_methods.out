@@ -1,0 +1,12 @@
+x2-expect 1
+source cd513ad243d39206e7c5a2a205a70dc05ebc2777a416b0f287bcb5a440d548ab
+exit 0
+exception -
+stdout 355
+PathFinder FileFinder
+FileFinder.__init__ [('FileFinder', '__init__', True)]
+original mod_a FileFinder
+FileFinder.find_spec [('FileFinder', 'find_spec', 'mod_b')]
+ModuleNotFoundError no_such_module_for_this_test
+find_spec [('BuiltinImporter', 'find_spec', 'no_such_module_for_this_test'), ('PathFinder', 'find_spec', 'no_such_module_for_this_test')]
+json

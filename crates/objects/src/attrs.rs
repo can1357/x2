@@ -830,10 +830,12 @@ pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
     })
 }
 
-/// True when `value`'s type is immutable (a builtin or static type), so whether `value` is a
-/// descriptor, and of which kind, cannot change without a version change of its owner.
+/// True when `value`'s type is an immutable builtin or static type, so whether `value` is a
+/// descriptor, and of which kind, cannot change without a version change of its owner. A
+/// mutable static type (`typing.Generic`, the import system's classes) can gain `__get__`.
 fn stable_kind(rt: &Rt, value: Value) -> bool {
-    !rt.type_of(value).has_flags(TypeFlags::HEAP_TYPE)
+    let ty = rt.type_of(value);
+    !ty.has_flags(TypeFlags::HEAP_TYPE) && ty.has_flags(TypeFlags::IMMUTABLE)
 }
 
 /// The plan for a data descriptor found on `ty`.

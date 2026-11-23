@@ -856,13 +856,15 @@ fn load_spec(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     let loader = get_attr(&mut vm.rt, spec, "loader")?;
     let mut value = Value::NONE;
     if !loader.is_none() {
-        if unshadowed_native(vm, loader, &SOURCE_LOADER_TYPE, "create_module")? {
+        if unshadowed_native(
+            vm,
+            loader,
+            &SOURCE_LOADER_TYPE,
+            SOURCE_METHODS,
+            &["create_module"],
+        )? {
             // The exact source loader's create_module always requests default allocation.
-        } else if Some(loader)
-            == vm
-                .registered_type(&BUILTIN_IMPORTER_TYPE)
-                .map(|ty| ty.value(&vm.rt))
-        {
+        } else if native_builtin_importer(vm, loader, "create_module")? {
             value = create_builtin(vm, spec)?;
         } else if let Some(create) = optional_attr(&mut vm.rt, loader, "create_module")? {
             value = object_call::call(&mut vm.rt, create, &[spec], Value::NONE)?;
@@ -907,15 +909,23 @@ fn load_spec(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
             } else {
                 Ok(Value::NONE)
             }
-        } else if unshadowed_native(vm, loader, &SOURCE_LOADER_TYPE, "exec_module")? {
+        } else if unshadowed_native(
+            vm,
+            loader,
+            &SOURCE_LOADER_TYPE,
+            SOURCE_METHODS,
+            &["exec_module", "get_code"],
+        )? {
             loader_exec_module(&mut vm.rt, loader, value)
-        } else if unshadowed_native(vm, loader, &NAMESPACE_LOADER_TYPE, "exec_module")? {
+        } else if unshadowed_native(
+            vm,
+            loader,
+            &NAMESPACE_LOADER_TYPE,
+            NAMESPACE_METHODS,
+            &["exec_module"],
+        )? {
             Ok(Value::NONE)
-        } else if Some(loader)
-            == vm
-                .registered_type(&BUILTIN_IMPORTER_TYPE)
-                .map(|ty| ty.value(&vm.rt))
-        {
+        } else if native_builtin_importer(vm, loader, "exec_module")? {
             exec_builtin(vm, value)
         } else {
             let execute = get_attr(&mut vm.rt, loader, "exec_module")?;
@@ -1049,19 +1059,65 @@ fn optional_attr(rt: &mut Rt, object: Value, name: &'static str) -> PyResult<Opt
     attribute::getattr_opt(rt, object, key)
 }
 
+/// True when `value` is an exact instance of the native class `key` (whose methods are
+/// `methods`) on which every one of `names` is still the native method: not shadowed in the
+/// instance's `__dict__`, nor replaced on the class or a base ([`native_in_place`]). The
+/// paths that run those native methods directly check this first.
 fn unshadowed_native(
     vm: &mut VmThread,
     value: Value,
     key: &'static TypeKey,
-    name: &'static str,
+    methods: &'static [MethodDef],
+    names: &[&'static str],
 ) -> PyResult<bool> {
     if !vm.is_registered_exact(value, key) {
         return Ok(false);
     }
-    let name = intern::intern_static(&mut vm.rt, name)?;
-    Ok(attrs::existing_dict(&vm.rt, value).is_none_or(|namespace| {
-        dict::get_str(namespace, Gc::<Str>::downcast(name).expect("name")).is_none()
-    }))
+    let ty = vm.rt.type_of(value);
+    for &name in names {
+        if !native_in_place(&mut vm.rt, ty, methods, name)? {
+            return Ok(false);
+        }
+        let name = intern::intern_static(&mut vm.rt, name)?;
+        if attrs::existing_dict(&vm.rt, value).is_some_and(|namespace| {
+            dict::get_str(namespace, Gc::<Str>::downcast(name).expect("name")).is_some()
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// True while `name` on the class `ty` still resolves, through its MRO, to the native method
+/// of `methods` that [`register_metadata_type`] installed. The import system's classes are
+/// mutable, as CPython's Python classes are: a path that runs a native method directly
+/// instead of looking it up must give way once an assignment replaced it on the class or a
+/// base.
+fn native_in_place(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    methods: &'static [MethodDef],
+    name: &'static str,
+) -> PyResult<bool> {
+    let key = intern::intern_static(rt, name)?;
+    let key = Gc::<Str>::downcast(key).expect("interned name");
+    Ok(objects::mro::lookup_cached(rt, ty, key)
+        .and_then(objects::descr::native_def)
+        .is_some_and(|def| methods.iter().any(|native| std::ptr::eq(native, def))))
+}
+
+/// True when `loader` is the native `BuiltinImporter` and its `name` is still the native
+/// method, which a path may then run directly.
+fn native_builtin_importer(
+    vm: &mut VmThread,
+    loader: Value,
+    name: &'static str,
+) -> PyResult<bool> {
+    let Some(ty) = vm.registered_type(&BUILTIN_IMPORTER_TYPE) else {
+        return Ok(false);
+    };
+    Ok(loader == ty.value(&vm.rt)
+        && native_in_place(&mut vm.rt, ty, BUILTIN_IMPORTER_METHODS, name)?)
 }
 
 static PATH_FINDER_TYPE: TypeKey = TypeKey::new("PathFinder");
@@ -1297,15 +1353,19 @@ fn graft_loader(
 }
 
 /// CPython's implementation of the loader method `name` when `this` is an instance of a
-/// subclass of the native loader `key`: `super(native, this).name`, which calls the
-/// subclass's overrides (`get_data`, `path_stats`, `source_to_code`, `get_code`) as
-/// CPython's `SourceLoader` does. `None` for an exact instance, whose native method behaves
-/// as CPython's, or before [`graft_loader`] gave the native class CPython's bases.
+/// subclass of the native loader `key`, or an exact instance on which one of `hooks` (the
+/// methods CPython's `name` calls: `exec_module` runs `self.get_code`) is no longer the native
+/// method ([`unshadowed_native`]): `super(native, this).name`, which calls the overrides
+/// (`get_data`, `path_stats`, `source_to_code`, `get_code`) as CPython's `SourceLoader` does.
+/// `None` for an exact instance whose `hooks` are native, whose native method behaves as
+/// CPython's, or before [`graft_loader`] gave the native class CPython's bases.
 fn inherited_loader_method(
     rt: &mut Rt,
     this: Value,
     key: &'static TypeKey,
+    methods: &'static [MethodDef],
     name: &'static str,
+    hooks: &[&'static str],
 ) -> PyResult<Option<Value>> {
     // SAFETY: native methods receive the current interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
@@ -1313,9 +1373,9 @@ fn inherited_loader_method(
         return Ok(None);
     };
     let ty = vm.rt.type_of(this);
-    if ty == native
-        || !objects::mro::is_subtype(ty, native)
+    if !objects::mro::is_subtype(ty, native)
         || vm.state(&LOADERS_GRAFTED) != Value::TRUE
+        || (ty == native && unshadowed_native(vm, this, key, methods, hooks)?)
     {
         return Ok(None);
     }
@@ -1323,6 +1383,21 @@ fn inherited_loader_method(
     let name = Gc::<Str>::downcast(name).expect("interned name");
     let (method, _) = objects::descr::super_lookup(&mut vm.rt, native, this, name, false)?;
     Ok(Some(method))
+}
+
+/// True while `BuiltinImporter.find_spec` and `PathFinder.find_spec` are the native methods,
+/// so [`find_spec`] may search as the two would without calling them.
+fn native_meta_finders(vm: &mut VmThread) -> PyResult<bool> {
+    let (Some(builtin), Some(path_finder)) = (
+        vm.registered_type(&BUILTIN_IMPORTER_TYPE),
+        vm.registered_type(&PATH_FINDER_TYPE),
+    ) else {
+        return Ok(false);
+    };
+    Ok(
+        native_in_place(&mut vm.rt, builtin, BUILTIN_IMPORTER_METHODS, "find_spec")?
+            && native_in_place(&mut vm.rt, path_finder, PATH_FINDER_METHODS, "find_spec")?,
+    )
 }
 
 fn find_spec(vm: &mut VmThread, name: Value, path: Value, target: Value) -> PyResult<Value> {
@@ -1344,6 +1419,7 @@ fn find_spec(vm: &mut VmThread, name: Value, path: Value, target: Value) -> PyRe
         if list::len(entries) == 2
             && list::item_at(entries, 0) == builtin
             && list::item_at(entries, 1) == path_finder
+            && native_meta_finders(vm)?
         {
             if let Some(spec) = builtin_spec(vm, name)? {
                 return Ok(spec);
@@ -1561,7 +1637,13 @@ fn search_path(
         if finder.is_none() {
             continue;
         }
-        let spec = if unshadowed_native(vm, finder, &FILE_FINDER_TYPE, "find_spec")? {
+        let spec = if unshadowed_native(
+            vm,
+            finder,
+            &FILE_FINDER_TYPE,
+            FILE_FINDER_METHODS,
+            &["find_spec"],
+        )? {
             file_find_spec(vm, finder, fullname, target)?
         } else {
             let find = get_attr(&mut vm.rt, finder, "find_spec")?;
@@ -1640,7 +1722,7 @@ fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
     {
         let name = text(key).expect("path string");
         if Path::new(&name).is_dir() {
-            new_file_finder(vm, key)?
+            default_file_finder(vm, key)?
         } else {
             match zip_path_hook(&mut vm.rt, Value::NONE, key) {
                 Ok(finder) => finder,
@@ -2101,6 +2183,20 @@ fn module_suffixes() -> impl Iterator<Item = &'static str> {
     core::iter::once(".py").chain(loadable.iter().copied())
 }
 
+/// The finder the default path hook makes for the directory `path`: built natively while
+/// `FileFinder.__init__` is the native one, else by the hook, which calls the class
+/// (CPython's `FileFinder(path, *loader_details)`).
+fn default_file_finder(vm: &mut VmThread, path: Value) -> PyResult<Value> {
+    let ty = vm
+        .registered_type(&FILE_FINDER_TYPE)
+        .expect("installed file finder");
+    if native_in_place(&mut vm.rt, ty, FILE_FINDER_METHODS, "__init__")? {
+        return new_file_finder(vm, path);
+    }
+    let hook = vm.state(&PRISTINE_PATH_HOOK);
+    object_call::call(&mut vm.rt, hook, &[path], Value::NONE)
+}
+
 fn new_file_finder(vm: &mut VmThread, path: Value) -> PyResult<Value> {
     let ty = vm
         .registered_type(&FILE_FINDER_TYPE)
@@ -2262,10 +2358,10 @@ fn file_spec(
     locations: Value,
 ) -> PyResult<Value> {
     let file = string::from_str(&mut vm.rt, path)?;
-    let loader = if Some(class)
-        == vm
-            .registered_type(&SOURCE_LOADER_TYPE)
-            .map(|ty| ty.value(&vm.rt))
+    let source = vm.registered_type(&SOURCE_LOADER_TYPE);
+    let loader = if let Some(source) = source
+        && class == source.value(&vm.rt)
+        && native_in_place(&mut vm.rt, source, SOURCE_METHODS, "__init__")?
     {
         new_loader(vm, fullname, file, LoaderKind::Source)?
     } else {
@@ -2416,7 +2512,13 @@ fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResul
     if !objects::compare::compare_bool(&mut vm.rt, mtime, known, objects::RichOp::Ne)? {
         return Ok(());
     }
-    if unshadowed_native(vm, finder, &FILE_FINDER_TYPE, "_fill_cache")? {
+    if unshadowed_native(
+        vm,
+        finder,
+        &FILE_FINDER_TYPE,
+        FILE_FINDER_METHODS,
+        &["_fill_cache"],
+    )? {
         file_finder_fill_cache(&mut vm.rt, finder)?;
     } else {
         let fill = get_attr(&mut vm.rt, finder, "_fill_cache")?;
@@ -3407,6 +3509,10 @@ fn register_metadata_type(
         methods,
     };
     let ty = typeops::new_static_type(&mut vm.rt, &spec, &[])?;
+    // CPython defines every one of these classes in Python (`importlib._bootstrap` and
+    // `_bootstrap_external`), so they take attribute assignment; the paths that run their
+    // native methods directly check those are still in place ([`native_in_place`]).
+    ty.flags.set(ty.flags().without(TypeFlags::IMMUTABLE));
     vm.register_type(key, ty);
     if std::ptr::eq(key, &BUILTIN_IMPORTER_TYPE) {
         let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
@@ -3500,8 +3606,9 @@ fn native_snapshot(vm: &mut VmThread, name: Value, original: Value) -> PyResult<
     let snapshots = dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<Dict>::downcast);
     if let Some(snapshot) = snapshots
         .and_then(|snapshots| dict::get_str(snapshots, Gc::<Str>::downcast(name).expect("name")))
+        .and_then(Gc::<Dict>::downcast)
     {
-        Ok(Gc::<Dict>::downcast(snapshot).expect("snapshot"))
+        Ok(snapshot)
     } else {
         Ok(module::namespace(
             Gc::<module::Module>::downcast(original).expect("native module"),
@@ -3525,8 +3632,10 @@ fn reload_builtin(vm: &mut VmThread, name: &str, original: Value) -> PyResult<Va
 fn native_registry(vm: &mut VmThread, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
     let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
     let key = intern::intern_static(&mut vm.rt, "_modules")?;
-    if let Some(registry) = dict::lookup(&mut vm.rt, namespace, key)? {
-        return Ok(Gc::<Dict>::downcast(registry).expect("native registry"));
+    // The class is mutable: whatever replaced the registry is replaced in turn.
+    if let Some(registry) = dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<Dict>::exact)
+    {
+        return Ok(registry);
     }
     let registry = dict::new(&mut vm.rt)?;
     dict::setitem(&mut vm.rt, namespace, key, registry)?;
@@ -3597,8 +3706,10 @@ fn snapshot_native(vm: &mut VmThread, value: Value) -> PyResult<()> {
         .expect("native importer");
     let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
     let key = intern::intern_static(&mut vm.rt, "_snapshots")?;
-    let snapshots = if let Some(snapshots) = dict::lookup(&mut vm.rt, namespace, key)? {
-        Gc::<Dict>::downcast(snapshots).expect("native snapshots")
+    let snapshots = if let Some(snapshots) =
+        dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<Dict>::exact)
+    {
+        snapshots
     } else {
         let snapshots = dict::new(&mut vm.rt)?;
         dict::setitem(&mut vm.rt, namespace, key, snapshots)?;
@@ -4560,7 +4671,14 @@ fn loader_filename(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     get_attr(rt, this, "path")
 }
 fn loader_source(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
-    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "get_source")? {
+    if let Some(method) = inherited_loader_method(
+        rt,
+        this,
+        &SOURCE_LOADER_TYPE,
+        SOURCE_METHODS,
+        "get_source",
+        &[],
+    )? {
         return object_call::call(rt, method, &[name], Value::NONE);
     }
     let path = loader_filename(rt, this, name)?;
@@ -4572,7 +4690,14 @@ fn loader_source(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     string::from_str(&mut vm.rt, &text)
 }
 fn loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
-    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "get_code")? {
+    if let Some(method) = inherited_loader_method(
+        rt,
+        this,
+        &SOURCE_LOADER_TYPE,
+        SOURCE_METHODS,
+        "get_code",
+        &[],
+    )? {
         return object_call::call(rt, method, &[name], Value::NONE);
     }
     let path = loader_filename(rt, this, name)?;
@@ -4593,7 +4718,14 @@ fn loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     Ok(vm.load_blob(unit)?.value(&vm.rt))
 }
 fn loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
-    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "is_package")? {
+    if let Some(method) = inherited_loader_method(
+        rt,
+        this,
+        &SOURCE_LOADER_TYPE,
+        SOURCE_METHODS,
+        "is_package",
+        &[],
+    )? {
         return object_call::call(rt, method, &[name], Value::NONE);
     }
     let path = loader_filename(rt, this, name)?;
@@ -4614,7 +4746,14 @@ const fn loader_create_module(_rt: &mut Rt, _this: Value, _spec: Value) -> PyRes
     Ok(Value::NONE)
 }
 fn loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value> {
-    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "exec_module")? {
+    if let Some(method) = inherited_loader_method(
+        rt,
+        this,
+        &SOURCE_LOADER_TYPE,
+        SOURCE_METHODS,
+        "exec_module",
+        &["get_code"],
+    )? {
         return object_call::call(rt, method, &[module], Value::NONE);
     }
     let key = rt.name(Name::DunderName);
