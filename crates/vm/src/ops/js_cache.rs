@@ -205,6 +205,9 @@ fn exact_entry(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<u32> {
 }
 
 fn plain_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value) -> Option<Plan> {
+    if dict::metadata(map).is_some() {
+        return None;
+    }
     let proto_type = if object.is_dict() {
         0
     } else {
@@ -215,6 +218,14 @@ fn plain_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value) -> Option<
     Some(Plan::Dict { guard, index, proto_type })
 }
 
+fn js_dict_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
+    // Only JS treats descriptor metadata as an override of raw dictionary access.
+    if dict::metadata(map).is_some() {
+        return None;
+    }
+    DictGuard::new(rt, map)
+}
+
 fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
     let first_key = match start {
         ProtoStart::Array => &JS_ARRAY_PROTO_KEY,
@@ -223,7 +234,7 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
     };
     let first = js_runtime::state_rt(rt, first_key);
     let storage = Gc::<Dict>::exact(first)?;
-    let guard = DictGuard::new(rt, storage)?;
+    let guard = js_dict_guard(rt, storage)?;
     Gc::<Str>::exact(key)?;
     let (prior, owner) = if let Some(index) = dict::find_fast(rt, storage, key)? {
         (None, Prototype { owner: first, guard, index: u32::try_from(index).ok()? })
@@ -234,7 +245,7 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
         }
         let map = Gc::<Dict>::exact(object)?;
         let index = exact_entry(rt, map, key)?;
-        let owner = Prototype { owner: object, guard: DictGuard::new(rt, map)?, index };
+        let owner = Prototype { owner: object, guard: js_dict_guard(rt, map)?, index };
         // The access to `prior` only checks its keys, never reads an entry.
         (Some(Prototype { owner: first, guard, index: 0 }), owner)
     };
@@ -256,7 +267,7 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
         let map = Gc::<Dict>::exact(object)?;
         // Never skip an object's own override (or re-entering Python key comparison).
         if dict::find_fast(rt, map, key)?.is_none() {
-            Some(ProtoStart::Object(DictGuard::new(rt, map)?))
+            Some(ProtoStart::Object(js_dict_guard(rt, map)?))
         } else {
             None
         }

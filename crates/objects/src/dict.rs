@@ -105,6 +105,8 @@ struct Table {
     indices: Cell<*mut u8>,
     entries: Cell<*mut Value>,
     mutations: Cell<u64>,
+    /// Optional foreign object metadata, traced independently of the Python entries.
+    metadata: Cell<Option<Gc<Dict>>>,
 }
 
 // SAFETY: C layout, header first, zero cells are valid; the storage buffer and all live
@@ -131,6 +133,9 @@ unsafe impl HeapObject for Dict {
             // Detached metadata is the beginning of the combined buffer; `entries`
             // points inside it and is not itself a buffer root.
             tracer.buffer(core::ptr::from_ref(table).cast_mut());
+        }
+        if let Some(metadata) = table.metadata.get() {
+            tracer.object(metadata.as_ptr());
         }
         for index in tracer.item_range(table.entries_len.get()) {
             let entry = self.entry_unhashed(index);
@@ -225,12 +230,58 @@ pub const MODE_COLLISIONS: u8 = 8;
 /// Values live inside the dict; all keys, flags and buckets belong to a frozen template.
 /// This bit, unlike the speculative shape ID, survives watchers and lazy value stores.
 pub const MODE_INLINE: u8 = 16;
-/// The embedded dictionary of a sealed literal template. Even Rust callers that obtained
-/// its table for a read must not change storage a compact instance or trace points at.
+/// The embedded dictionary of a sealed literal template.
 const MODE_TEMPLATE: u8 = 32;
 /// This receiver was allocated compact and no longer has a shared key owner. Its
 /// descriptor points to private table metadata, or is null after allocation-free clear.
 pub const MODE_DETACHED: u8 = 64;
+/// JavaScript property operations consult auxiliary descriptor or prototype state in the
+/// private table ([`metadata`]); such a receiver never takes a raw read cache.
+pub const MODE_METADATA: u8 = 128;
+
+/// Traced auxiliary JavaScript property state, absent on ordinary dictionaries.
+#[inline]
+pub fn metadata(dict: Gc<Dict>) -> Option<Gc<Dict>> {
+    dict.attached_metadata()
+}
+
+/// Attaches property state, materializing the receiver's table when it still shares a
+/// frozen template's. Existing shape and entry guards can no longer use this receiver.
+///
+/// # Errors
+/// Allocation errors while materializing the receiver's entries.
+pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult<()> {
+    debug_assert!(dict.attached_metadata().is_none());
+    if dict.inline() {
+        // Inline receivers own only their value words; keys, flags and buckets belong to
+        // the shared template, which must never carry one receiver's metadata.
+        rebuild(rt, dict, dict.slots(), EntryKind::Strings)?;
+    } else if dict.private_table().is_none() {
+        // An allocation-free clear dropped the table, and with it the metadata's home;
+        // install an empty private table rather than leaving a null descriptor.
+        rebuild(rt, dict, 0, EntryKind::Strings)?;
+    }
+    dict.writable().metadata.set(Some(metadata));
+    dict.mode.set(dict.mode.get() | MODE_METADATA);
+    invalidate_keys_version(rt, dict);
+    rt.barrier(dict);
+    Ok(())
+}
+
+/// Whether raw reads might bypass a JavaScript getter on this mapping. Conservative: a
+/// metadata-bearing receiver is uncacheable after any storage change, and an uncacheable
+/// mapping may run getter code, so it never takes a raw read cache.
+#[inline]
+pub fn has_accessors(dict: Gc<Dict>) -> bool {
+    dict.mode.get() & MODE_METADATA != 0 && dict.keys_version.get() == KEYS_UNCACHEABLE
+}
+
+/// Marks a JavaScript namespace uncacheable after installing its first accessor.
+pub fn mark_accessor(rt: &Rt, dict: Gc<Dict>) {
+    if !has_accessors(dict) {
+        dict.set_keys_version(rt, KEYS_UNCACHEABLE);
+    }
+}
 
 /// Marks `dict` so that the next change of its keys version reports to the JIT once.
 ///
@@ -304,6 +355,17 @@ impl Dict {
     #[inline(always)]
     const fn writable(&self) -> &Table {
         self.private_table().expect("installed writable dict table")
+    }
+
+    /// Auxiliary JavaScript property state ([`metadata`]) attached at the receiver's own
+    /// private table. An inline receiver shares the template's table and owns none.
+    #[inline(always)]
+    fn attached_metadata(&self) -> Option<Gc<Dict>> {
+        if self.inline() {
+            None
+        } else {
+            self.private_table().and_then(|table| table.metadata.get())
+        }
     }
 
     /// Metadata for lookup and iteration, independent of who owns the value words.
@@ -411,6 +473,9 @@ impl Dict {
         } else {
             table.entries.get().cast::<Table>().wrapping_sub(1)
         };
+        // Callers build the replacement from scratch: auxiliary JavaScript metadata is
+        // owned here and must outlive a rebuild of the entries it describes.
+        table.metadata.set(self.attached_metadata());
         // SAFETY: `allocate_table` selects this layout from the immutable physical
         // allocation class. The source may have been this table; its fields have all
         // been copied to `table` before overwriting. Only Cell-backed metadata changes.
@@ -579,7 +644,11 @@ impl Dict {
     fn invalidate_layout(&self, rt: &Rt) {
         self.shape.set(0);
         let mode = self.mode.get();
-        self.keys_version.set(if mode & MODE_WATCHED != 0 {
+        // Accessors keep a namespace uncacheable. Data-only metadata does not disable
+        // raw global loads: their values still live in ordinary dictionary entries.
+        let uncacheable = mode & MODE_WATCHED != 0
+            || (mode & MODE_METADATA != 0 && self.keys_version.get() == KEYS_UNCACHEABLE);
+        self.keys_version.set(if uncacheable {
             KEYS_UNCACHEABLE
         } else {
             KEYS_UNVERSIONED
@@ -695,6 +764,8 @@ fn clone_table(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> 
         indices: indices.as_ptr().into(),
         slots: slots.into(),
         mutations: target.mutations().into(),
+        // `install_table` carries the receiver's attached metadata across the rebuild.
+        ..Table::default()
     }, keys.general(), collisions);
     rt.barrier(target);
     target.changed(rt);
@@ -796,6 +867,8 @@ fn rebuild_ordered(
         used: live.into(),
         usable: (cap - first - live).into(),
         mutations: dict.mutations().into(),
+        // `install_table` carries the receiver's attached metadata across the rebuild.
+        ..Table::default()
     }, general, 0);
     rt.barrier(dict);
     let table = TableView::of(&dict);
@@ -1434,7 +1507,7 @@ pub fn set_watchers(rt: &mut Rt, dict: Gc<Dict>, bits: u8) {
             let value = dict.value(rt);
             rt.register_finalizer(value);
         }
-    } else if was != 0 {
+    } else if was != 0 && mode & MODE_METADATA == 0 {
         dict.set_keys_version(rt, KEYS_UNVERSIONED);
     }
 }
@@ -2268,7 +2341,38 @@ fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     dict.set_bucket(slot, replacement);
     dict.writable().used.set(dict.used() - 1);
     dict.changed(rt);
+    if let Some(metadata) = dict.attached_metadata() {
+        forget_metadata_key(rt, metadata, old);
+    }
     old
+}
+
+/// A removed raw JS key must not resurrect an old descriptor when Python re-inserts it.
+/// Metadata keys are exact strings, identity keys (symbols), or reserved immediate keys.
+fn forget_metadata_key(rt: &mut Rt, metadata: Gc<Dict>, removed: Entry) {
+    let text = Gc::<Str>::exact(removed.key);
+    if metadata.slots() == 0 || (text.is_none() && !removed.key.is_obj()) {
+        return;
+    }
+    let hash = text.map_or(removed.hash, |key| string::hash(rt, key));
+    let table = TableView::of(&metadata);
+    let mut probe = Probe::new(hash, metadata.slots());
+    loop {
+        let index = table.bucket(probe.slot);
+        if index == EMPTY {
+            break;
+        }
+        if index != DUMMY {
+            let stored = table.key(index);
+            if stored == removed.key
+                || (text.zip(Gc::<Str>::exact(stored)).is_some_and(|(a, b)| string::eq(a, b)))
+            {
+                remove_at(rt, metadata, probe.slot, index);
+                break;
+            }
+        }
+        probe.advance();
+    }
 }
 
 fn pop_key(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
@@ -2355,6 +2459,12 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
         dict.mode.get() & MODE_TEMPLATE == 0,
         "cannot clear a frozen literal template"
     );
+    let metadata = dict.attached_metadata();
+    if let Some(metadata) = metadata {
+        for index in 0..dict.entries_len() {
+            forget_metadata_key(rt, metadata, dict.entry_unhashed(index));
+        }
+    }
     if dict.slots() != 0 {
         notify(rt, dict, DictEvent::Cleared, Value::UNBOUND, Value::UNBOUND);
     }
@@ -2366,8 +2476,25 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
         // SAFETY: the table is physically embedded, with all fields interior-mutable.
         unsafe { dict.tail().cast::<Table>().write(Table {
             mutations: mutations.into(),
+            metadata: Cell::new(metadata),
             ..Table::default()
         }) };
+    } else if metadata.is_some() {
+        // A compact receiver whose attached metadata must survive keeps an empty private
+        // table: dropping the descriptor would drop the traced property state with it.
+        // SAFETY: metadata is only ever attached to a compact receiver with a table
+        // descriptor, and an inline receiver (whose tail word is its literal owner) never
+        // has any.
+        unsafe {
+            let table = dict.tail().cast::<*mut Table>().read();
+            debug_assert!(!table.is_null());
+            table.write(Table {
+                mutations: mutations.into(),
+                metadata: Cell::new(metadata),
+                ..Table::default()
+            });
+        }
+        dict.mode.set(dict.mode.get() | MODE_DETACHED);
     } else {
         // Drop the owner (or entire detached buffer). No allocation even for dict.clear()
         // on a live compact instance. Its first reserved slot now retains its probe epoch.

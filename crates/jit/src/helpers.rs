@@ -3021,12 +3021,21 @@ extern "C" fn global_lookup(globals: Value, builtins: Value, name: Value) -> u64
 
 /// What [`GLOBAL_LOOKUP`] returns for these arguments now (the recorder's outcome).
 pub fn global_lookup_now(globals: Value, builtins: Value, name: Value) -> Value {
-    let lookup = |namespace: Value| {
-        let namespace = Gc::<Dict>::exact(namespace)?;
-        dict::get_str(namespace, Gc::<Str>::exact(name)?)
+    let lookup = || {
+        let text = Gc::<Str>::exact(name)?;
+        let globals = Gc::<Dict>::exact(globals)?;
+        if dict::has_accessors(globals) {
+            return None;
+        }
+        dict::get_str(globals, text).or_else(|| {
+            let builtins = Gc::<Dict>::exact(builtins)?;
+            if dict::has_accessors(builtins) {
+                return None;
+            }
+            dict::get_str(builtins, text)
+        })
     };
-    Gc::<Dict>::exact(globals)
-        .and_then(|_| lookup(globals).or_else(|| lookup(builtins)))
+    lookup()
         .filter(|&value| !vm::import::is_lazy(value))
         .unwrap_or(Value::UNBOUND)
 }

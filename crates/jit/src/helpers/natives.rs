@@ -20,9 +20,9 @@ super::js_helpers!(natives;
         IrType::FLT, Effects::PURE),
     /// Exact array pop, including an empty array's `undefined` result.
     JS_ARRAY_POP => ("js_array_pop", pop, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
-    /// Map.get/has and Set.has, probing the private dict without callbacks.
+    /// Map.get/has and Set.has, probing the private SameValueZero table without callbacks.
     JS_COLLECTION_READ => ("js_collection_read", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
-    /// Map.set and Set.add, mutating only the private dict.
+    /// Map.set and Set.add, mutating only the private collection table.
     JS_COLLECTION_STORE => ("js_collection_store", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
     /// Set.delete, without an allocation even when the key is missing.

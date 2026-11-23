@@ -2492,6 +2492,7 @@ pub(super) fn dict_own_get_at(
     } else if let Some((at, _, observed)) = guarded_str_entry(rec, dict, receiver, key)? {
         return dict_entry_load(rec, at, observed);
     }
+    guard_plain_js_dict(rec, receiver)?;
     if let Some((at, _, observed)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
         return dict_entry_load(rec, at, observed);
     }
@@ -2505,11 +2506,40 @@ pub(super) fn dict_own_get_at(
     Ok(value)
 }
 
+/// Guards that `receiver` has no JavaScript descriptor metadata. Shape and keys-version
+/// guards already prove this (attaching metadata clears both); dynamic probes and the
+/// generic dict helpers do not.
+pub(super) fn guard_plain_js_dict(rec: &mut Recorder, receiver: IrRef) -> RecResult<()> {
+    let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+    let mode = rec.emit(IrOp::CONV, IrType::I64, mode.0, conv_mode(IrType::U8, IrType::I64))?;
+    let mask = ki64(rec, i64::from(dict::MODE_METADATA))?;
+    let metadata = rec.emit(IrOp::BAND, IrType::I64, mode.0, mask.0)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::EQ, metadata, zero)
+}
+
+/// Pins the prototype `proto` of a descriptor-free receiver as descriptor-free itself: all of
+/// its properties are then writable data, so none can intercept adding an own property.
+/// Attaching metadata changes its keys version. `false` when the prototype is not cacheable.
+fn guard_plain_proto(rec: &mut Recorder, proto: Value) -> RecResult<bool> {
+    let Some(map) = Gc::<Dict>::exact(proto).filter(|&map| dict::metadata(map).is_none()) else {
+        return Ok(false);
+    };
+    let version = dict::keys_version(runtime_mut(rec), map);
+    if version == 0 {
+        return Ok(false);
+    }
+    let constant = rec.kobj(proto)?;
+    guard_keys_version(rec, constant, Some(map), version)?;
+    Ok(true)
+}
+
 /// A `JavaScript` own-property store of register A of `insn` into the exact dict in slot
 /// `slot` (`dict`) at the key `key` (an exact `str`): the constant `key`, or slot `key_slot`
 /// guarded `str`. An existing entry is overwritten inline (via shape or keys version for
 /// constant keys, or `DPROBE` for dynamic keys, plus `ASTORE` and the barrier); otherwise
-/// the `dict_set` helper, guarded not `MISSING`.
+/// the `dict_set` helper, guarded not `MISSING`. Paths that may add a key first pin
+/// `inherited` (the receiver's default prototype, if not already walked) descriptor-free.
 pub(super) fn dict_own_set(
     rec: &mut Recorder,
     insn: &Insn,
@@ -2517,6 +2547,7 @@ pub(super) fn dict_own_set(
     dict: Gc<Dict>,
     key: Value,
     key_slot: Option<usize>,
+    inherited: Option<Value>,
 ) -> RecResult<()> {
     let receiver = guard_dict(rec, slot, dict)?;
     if let Some(key_slot) = key_slot {
@@ -2526,19 +2557,29 @@ pub(super) fn dict_own_set(
     if key_slot.is_none()
         && let Some(template) = dict::lookup_js_transition(runtime(rec), dict, key)
     {
+        if let Some(proto) = inherited
+            && !guard_plain_proto(rec, proto)?
+        {
+            return generic::callg(rec, insn);
+        }
         return add_dict_key(rec, receiver, template, value);
     }
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
-    if plain {
-        if key_slot.is_none()
-            && let Some(found) = guarded_str_entry(rec, dict, receiver, key)?
-        {
-            return store_entry(rec, receiver, found, value);
-        }
-        if let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
-            return store_entry(rec, receiver, found, value);
-        }
+    if plain
+        && key_slot.is_none()
+        && let Some(found) = guarded_str_entry(rec, dict, receiver, key)?
+    {
+        return store_entry(rec, receiver, found, value);
+    }
+    guard_plain_js_dict(rec, receiver)?;
+    if plain && let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
+        return store_entry(rec, receiver, found, value);
+    }
+    if let Some(proto) = inherited
+        && !guard_plain_proto(rec, proto)?
+    {
+        return generic::callg(rec, insn);
     }
     let key = match key_slot {
         Some(key_slot) => value_ref(rec, key_slot)?,

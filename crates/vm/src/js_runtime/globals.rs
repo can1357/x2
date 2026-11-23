@@ -14,19 +14,18 @@ use objects::{
     repr, typeops,
 };
 
-use super::collections::{entries_of, is_map, is_regexp, is_set, regexp_type};
+use super::collections::{self, Cursor, is_map, is_regexp, is_set, regexp_type};
 use super::ops_helpers::{
     get_prop, is_js_space, is_primitive, number_of, same_value_zero, set_prop, to_text,
 };
-use super::protos::has_own;
+use super::{properties, protos::has_own};
 use super::{
     JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_FUNCTION_PROTO_KEY, JS_MAP_TYPE, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE, JS_SET_TYPE,
-    JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, PROTO_FIELD, TypeKey,
-    add_natives, arg, from_utf16, int_value, is_callable, is_proto_dict, js_strict_eq,
-    js_to_number, js_to_string, js_to_uint32, js_truthy, name, new_proto_dict_rt, new_str,
-    number_value, own_keys, proto_dict_proto, put, range_error, registered, rust_text, state_rt,
-    type_error, type_namespace, type_rt,
+    JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, TypeKey, add_natives, arg,
+    from_utf16, int_value, is_callable, js_strict_eq, js_to_number, js_to_string, js_to_uint32,
+    js_truthy, name, new_str, number_value, own_keys, put, range_error, registered, rust_text,
+    state_rt, string_keys, type_error, type_namespace, type_rt,
 };
 use crate::state::VmThread;
 
@@ -441,8 +440,8 @@ pub fn inspect(rt: &mut Rt, value: Value, depth: usize) -> PyResult<String> {
         }
         return Ok(braces("", "[", "]", &entries, depth));
     }
-    if Gc::<Dict>::downcast(value).is_some() {
-        let prefix = if is_proto_dict(rt, value) && proto_dict_proto(rt, value).is_none() {
+    if let Some(storage) = Gc::<Dict>::downcast(value) {
+        let prefix = if properties::prototype(rt, storage).is_some_and(Value::is_none) {
             "[Object: null prototype] "
         } else {
             ""
@@ -454,14 +453,14 @@ pub fn inspect(rt: &mut Rt, value: Value, depth: usize) -> PyResult<String> {
     }
     if is_map(rt, value) || is_set(rt, value) {
         let map = is_map(rt, value);
-        let storage = entries_of(rt, value)?;
-        let mut entries = Vec::new();
-        let mut cursor = 0;
-        while let Some((key, item)) = dict::next_item(storage, &mut cursor) {
+        let length = collections::len(rt, value)?;
+        let mut entries = Vec::with_capacity(length);
+        let mut cursor = Cursor::default();
+        while let Some((key, item)) = collections::next_entry(rt, value, &mut cursor)? {
             let shown = inspect(rt, key, depth + 1)?;
             entries.push(if map { format!("{shown} => {}", inspect(rt, item, depth + 1)?) } else { shown });
         }
-        let prefix = format!("{}({}) ", if map { "Map" } else { "Set" }, dict::len(storage));
+        let prefix = format!("{}({length}) ", if map { "Map" } else { "Set" });
         return Ok(braces(&prefix, "{", "}", &entries, depth));
     }
     if is_regexp(rt, value) {
@@ -748,7 +747,8 @@ fn math_random(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     constructor(object_new),
     static_fn("keys", object_keys),
-    static_fn("getOwnPropertyNames", object_property_names),
+    static_fn("getOwnPropertyNames", object_names),
+    static_fn("getOwnPropertyDescriptor", object_descriptor),
     static_fn("getOwnPropertySymbols", object_symbols),
     static_fn("values", object_values),
     static_fn("entries", object_entries),
@@ -757,11 +757,12 @@ pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     static_fn("fromEntries", object_from_entries),
     static_fn("hasOwn", object_has_own),
     static_fn("is", object_is),
-    static_fn("freeze", object_identity),
-    static_fn("seal", object_identity),
-    static_fn("preventExtensions", object_identity),
-    static_fn("isFrozen", object_false),
-    static_fn("isSealed", object_false),
+    static_fn("freeze", object_freeze),
+    static_fn("seal", object_seal),
+    static_fn("preventExtensions", object_prevent_extensions),
+    static_fn("isExtensible", object_is_extensible),
+    static_fn("isFrozen", object_is_frozen),
+    static_fn("isSealed", object_is_sealed),
     static_fn("getPrototypeOf", object_get_prototype_of),
     static_fn("setPrototypeOf", object_set_prototype_of),
     static_fn("defineProperty", object_define_property),
@@ -802,14 +803,16 @@ pub(super) fn object_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     Ok(own_keys(rt, obj)?.value(rt))
 }
 
-fn object_property_names(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+fn object_names(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
-    let keys = own_keys(rt, obj)?;
-    if Gc::<List>::exact(obj).is_some() {
-        let length = name(rt, "length")?;
-        list::append(rt, keys, length)?;
-    }
-    Ok(keys.value(rt))
+    Ok(string_keys(rt, obj, false)?.value(rt))
+}
+
+fn object_descriptor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    let key = properties::key(rt, arg(args, 1))?;
+    properties::reflect_own(rt, obj, key)?
+        .map_or(Ok(Value::UNDEFINED), |desc| desc.reflect(rt))
 }
 
 fn object_values(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -840,26 +843,17 @@ fn object_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn object_assign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = require_object(rt, arg(args, 0))?;
     for &source in args.iter().skip(1) {
-        if source.is_none() || source.is_undefined() {
-            continue;
-        }
-        let keys = own_keys(rt, source)?;
-        for index in 0..list::len(keys) {
-            let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
-            let value = get_prop(rt, source, key)?;
-            set_prop(rt, target, key, value)?;
-        }
+        super::copy_enumerable(rt, source, |rt, key, property| {
+            let value = property.read(rt, source)?;
+            set_prop(rt, target, key, value)
+        })?;
     }
     Ok(target)
 }
 
 fn object_create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let proto = arg(args, 0);
-    if !proto.is_none() && is_primitive(proto) {
-        return Err(type_error(rt, "Object prototype may only be an Object or null"));
-    }
-    let object_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
-    let created = if proto == object_proto { dict::new(rt)? } else { new_proto_dict_rt(rt, proto)? };
+    let created = properties::create(rt, proto)?;
     let properties = arg(args, 1);
     if !properties.is_undefined() {
         let keys = own_keys(rt, properties)?;
@@ -909,12 +903,55 @@ fn object_is(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::from_bool(js_strict_eq(a, b)))
 }
 
-fn object_identity(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(arg(args, 0))
+fn object_freeze(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    if let Some(storage) = Gc::<Dict>::downcast(value) {
+        properties::seal(rt, storage, true)?;
+    }
+    Ok(value)
 }
 
-const fn object_false(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
-    Ok(Value::FALSE)
+fn object_seal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    if let Some(storage) = Gc::<Dict>::downcast(value) {
+        properties::seal(rt, storage, false)?;
+    }
+    Ok(value)
+}
+
+fn object_prevent_extensions(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    if let Some(storage) = Gc::<Dict>::downcast(value) {
+        properties::prevent_extensions(rt, storage)?;
+    }
+    Ok(value)
+}
+
+fn object_is_extensible(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    let result = if let Some(storage) = Gc::<Dict>::downcast(value) {
+        properties::extensible(rt, storage)
+    } else {
+        super::is_js_object(value)
+    };
+    Ok(Value::from_bool(result))
+}
+
+fn object_is_frozen(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    object_integrity(rt, arg(args, 0), true)
+}
+
+fn object_is_sealed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    object_integrity(rt, arg(args, 0), false)
+}
+
+fn object_integrity(rt: &mut Rt, value: Value, frozen: bool) -> PyResult<Value> {
+    let result = if let Some(storage) = Gc::<Dict>::downcast(value) {
+        properties::sealed(rt, storage, frozen)?
+    } else {
+        !super::is_js_object(value)
+    };
+    Ok(Value::from_bool(result))
 }
 
 fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -922,8 +959,11 @@ fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     if let Some(proto) = super::class_prototype::get_prototype_of(rt, obj)? {
         return Ok(proto);
     }
-    if is_proto_dict(rt, obj) {
-        return Ok(proto_dict_proto(rt, obj));
+    if let Some(proto) = super::iterators::instance_proto(rt, obj) {
+        return Ok(proto);
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        return Ok(properties::prototype_or_default(rt, storage));
     }
     if let Some(ty) = Gc::<Type>::downcast(obj) {
         if let Some(base) = ty.base.get()
@@ -934,9 +974,7 @@ fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
         }
         return Ok(state_rt(rt, &JS_FUNCTION_PROTO_KEY));
     }
-    let key = if Gc::<Dict>::downcast(obj).is_some() {
-        &JS_OBJECT_PROTO_KEY
-    } else if obj.is_list() {
+    let key = if obj.is_list() {
         &JS_ARRAY_PROTO_KEY
     } else if obj.is_str() {
         &JS_STRING_PROTO_KEY
@@ -952,21 +990,26 @@ fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
 
 fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (obj, proto) = (arg(args, 0), arg(args, 1));
-    if !proto.is_none() && is_primitive(proto) {
+    if !proto.is_none() && !super::is_js_object(proto) {
         return Err(type_error(rt, "Object prototype may only be an Object or null"));
     }
-    if is_proto_dict(rt, obj) {
-        objects::instance::set_field(rt, obj, PROTO_FIELD, proto);
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        properties::set_prototype(rt, storage, proto)?;
         return Ok(obj);
     }
-    if Gc::<Dict>::downcast(obj).is_some() && proto == state_rt(rt, &JS_OBJECT_PROTO_KEY) {
+    let obj = require_object(rt, obj)?;
+    if !super::is_js_object(obj) {
         return Ok(obj);
     }
-    Err(type_error(rt, "Object.setPrototypeOf is only supported on objects made by Object.create"))
+    Err(type_error(rt, "Object.setPrototypeOf requires a dictionary-backed object"))
 }
 
-/// Applies a property descriptor's `value` (accessors are not supported).
+/// Defines a property without running an existing setter.
 fn define(rt: &mut Rt, obj: Value, key: Value, descriptor: Value) -> PyResult<()> {
+    let key = properties::key(rt, key)?;
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        return properties::define(rt, storage, key, descriptor);
+    }
     if Gc::<Dict>::downcast(descriptor).is_none() {
         return Err(type_error(rt, "Property description must be an object"));
     }
@@ -1110,7 +1153,7 @@ fn number_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if args.is_empty() {
         return Ok(int_value(0));
     }
-    let value = super::ops_helpers::to_primitive(rt, args[0], false)?;
+    let value = super::ops_helpers::to_primitive(rt, args[0], super::ops_helpers::PrimitiveHint::Number)?;
     if value.is_int() || value.is_float() {
         return Ok(value);
     }
@@ -1152,6 +1195,8 @@ static ERROR_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: error_init }),
     MethodDef::method("toString", NativeFn::NoArgs(error_text)),
     MethodDef::method("__str__", NativeFn::NoArgs(error_message)),
+    MethodDef::getter("stack", error_stack),
+    static_fn("isError", error_is_error),
 ];
 
 /// The JS error classes, most derived first (for naming instances).
@@ -1180,6 +1225,14 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     )?;
     super::vm_of(rt).register_type(&JS_ERROR_TYPE, error);
     let class = error.value(rt);
+    let prototype = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(prototype).expect("fresh dict");
+    let shown = new_str(rt, "Error")?;
+    put(rt, storage, "name", shown)?;
+    put(rt, storage, "constructor", class)?;
+    let empty = new_str(rt, "")?;
+    put(rt, storage, "message", empty)?;
+    put(rt, type_namespace(error), "prototype", prototype)?;
     put(rt, globals, "Error", class)?;
     for &(key, class_name) in &ERROR_CLASSES[..4] {
         let ty = typeops::new_static_type(
@@ -1200,6 +1253,26 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         dict::setitem(rt, globals, key, class)?;
     }
     Ok(())
+}
+
+fn error_is_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    Ok(Value::from_bool(mro::is_subtype(
+        rt.type_of(value),
+        rt.ty(BuiltinType::BaseException),
+    )))
+}
+
+fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let key = name(rt, "__traceback__")?;
+    let traceback = attribute::getattr(rt, this, key)?;
+    let message = error_text(rt, this)?;
+    if traceback.is_none() {
+        return Ok(message);
+    }
+    let frames = crate::traceback::format_traceback_plain(super::vm_of(rt), traceback);
+    let message = Gc::<Str>::exact(message).map_or_default(rust_text);
+    new_str(rt, &format!("{message}\n{frames}"))
 }
 
 /// `new Error(message?, options?)`: sets `message`, `name` and `cause`.

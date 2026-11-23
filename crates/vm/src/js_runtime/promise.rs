@@ -37,7 +37,7 @@ use super::host::{self, Job, JobKind};
 use super::ops_helpers::{chain_lookup, get_prop, is_primitive, to_text};
 use super::{
     JS_ERROR_TYPE, JS_THROWN_VALUE_TYPE, add_natives, arg, call_this, is_callable, is_js_instance,
-    is_proto_dict, name, new_str, put, registered, rust_text, state_rt, type_error,
+    name, new_str, put, registered, rust_text, state_rt, type_error,
     type_namespace, type_rt, vm_of, wrap_thrown_value,
 };
 use crate::coro::{self, NativeSend};
@@ -1288,7 +1288,7 @@ fn for_each_item(
     iterable: Value,
     mut each: impl FnMut(&mut VmThread, Value) -> PyResult<()>,
 ) -> PyResult<()> {
-    let plain_object = Gc::<Dict>::downcast(iterable).is_some() || is_proto_dict(&vm.rt, iterable);
+    let plain_object = Gc::<Dict>::downcast(iterable).is_some();
     if (!iterable.is_heap() && !iterable.is_str()) || plain_object {
         let text = if plain_object { "object".to_owned() } else { shown(&mut vm.rt, iterable) };
         return Err(type_error(

@@ -410,7 +410,7 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Base64 of `bytes`: padded standard, or unpadded URL-safe.
-pub(super) fn base64_encode(bytes: &[u8], url: bool) -> String {
+pub(in crate::js_runtime) fn base64_encode(bytes: &[u8], url: bool) -> String {
     let alphabet = if url { BASE64_URL } else { BASE64 };
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -495,6 +495,16 @@ fn decode_base64(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// WHATWG forgiving-base64 decode (`atob`): `null` when the input is invalid.
 fn decode_base64_strict(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = text_arg(rt, args, 0)?;
+    match forgiving_base64_decode(text) {
+        Some(bytes) => uint8_from_vec(rt, bytes),
+        None => Ok(Value::NONE),
+    }
+}
+
+/// WHATWG forgiving-base64 decode: ASCII whitespace is skipped, up to two `=` may end a
+/// length divisible by 4, and leftover bits of a partial group are dropped; `None` when
+/// the input is invalid.
+pub(in crate::js_runtime) fn forgiving_base64_decode(text: Gc<Str>) -> Option<Vec<u8>> {
     let mut digits: Vec<u32> = string::code_points(text)
         .filter(|&point| !matches!(point, 0x09 | 0x0A | 0x0C | 0x0D | 0x20))
         .collect();
@@ -503,16 +513,13 @@ fn decode_base64_strict(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
         digits.truncate(digits.len() - padding);
     }
     if digits.len() % 4 == 1 {
-        return Ok(Value::NONE);
+        return None;
     }
     let mut sextets = Sextets::new(digits.len() / 4 * 3 + 3);
     for point in digits {
-        let Some(value) = sextet(point, false) else {
-            return Ok(Value::NONE);
-        };
-        sextets.push(value);
+        sextets.push(sextet(point, false)?);
     }
-    uint8_from_vec(rt, sextets.out)
+    Some(sextets.out)
 }
 
 fn encode_hex(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

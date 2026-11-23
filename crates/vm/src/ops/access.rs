@@ -43,11 +43,6 @@ unsafe fn frame_locals(base: *mut Value) -> Value {
     // SAFETY: the compiler reserves the locals slot inside this live frame.
     unsafe { *base.add(slot) }
 }
-fn str_lookup(mapping: Value, name: Value) -> Option<Value> {
-    Gc::<Dict>::exact(mapping).and_then(|mapping| {
-        dict::get_str(mapping, Gc::<Str>::downcast(name).expect("verified name"))
-    })
-}
 fn mapping_lookup(rt: &mut Rt, mapping: Value, name: Value) -> PyResult<Option<Value>> {
     if let Some(mapping) = Gc::<Dict>::exact(mapping) {
         return dict::lookup(rt, mapping, name);
@@ -86,10 +81,20 @@ fn resolved(rt: &mut Rt, value: Value, name: Value, namespace: Value) -> PyResul
 }
 
 fn global_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
-    if let Some(value) = mapping_lookup(rt, function.globals(), name)? {
-        return resolved(rt, value, name, function.globals());
+    for namespace in [function.globals(), function.builtins()] {
+        let found = if let Some(map) = Gc::<Dict>::exact(namespace)
+            && dict::has_accessors(map)
+            && function.code().has_flags(CodeFlags::JS)
+        {
+            crate::js_runtime::global_property(rt, map, name)?
+        } else {
+            mapping_lookup(rt, namespace, name)?
+        };
+        if let Some(value) = found {
+            return resolved(rt, value, name, namespace);
+        }
     }
-    builtin_lookup(rt, function, name)
+    Err(missing_name(rt, name))
 }
 
 fn name_fallback(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Value> {
@@ -121,11 +126,18 @@ fn builtin_lookup(rt: &mut Rt, function: &Function, name: Value) -> PyResult<Val
 pub unsafe fn LOAD_GLOBAL(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified site and live frame.
     let (name, function) = unsafe { ((*global_site(st, o.d())).name, function_at(st.base)) };
-    let found = if function.globals().is_dict() {
-        str_lookup(function.globals(), name).or_else(|| str_lookup(function.builtins(), name))
-    } else {
-        None
-    }
+    let found = Gc::<Dict>::exact(function.globals())
+        .filter(|&globals| !dict::has_accessors(globals))
+        .and_then(|globals| {
+            let text = Gc::<Str>::exact(name)?;
+            dict::get_str(globals, text).or_else(|| {
+                let builtins = Gc::<Dict>::exact(function.builtins())?;
+                if dict::has_accessors(builtins) {
+                    return None;
+                }
+                dict::get_str(builtins, text)
+            })
+        })
     .filter(|&value| !import::is_lazy(value));
     let value = if let Some(value) = found {
         // Phase 6 (caches.md §4): an inline hit may specialise to `LOAD_GLOBAL_CACHED`.

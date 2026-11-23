@@ -16,6 +16,7 @@ mod bigint;
 pub mod buffers;
 mod collections;
 mod control;
+mod date;
 mod globals;
 mod host;
 mod host_asyncio;
@@ -25,11 +26,13 @@ mod object_literal;
 mod library;
 mod ops_helpers;
 mod promise;
+mod properties;
 mod protos;
 mod trace_leaf;
 pub mod typed_array;
 mod resource;
 mod symbols;
+mod web;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -83,8 +86,6 @@ pub static JS_FUNCTION_PROTO_KEY: StateKey = StateKey::new("js.Function.prototyp
 /// `Generator.prototype`: `next`, `return`, `throw` returning `{ value, done }`.
 pub static JS_GENERATOR_PROTO_KEY: StateKey = StateKey::new("js.Generator.prototype");
 
-/// `JsProtoDict`: a `dict` subclass whose trailing field 0 is the JS `[[Prototype]]`.
-pub static JS_PROTO_DICT_TYPE: TypeKey = TypeKey::new("JsProtoDict");
 /// `JsThrownValue`: an `Exception` carrying a thrown non-exception JS value in field 0.
 pub static JS_THROWN_VALUE_TYPE: TypeKey = TypeKey::new("JsThrownValue");
 /// JS `Error`.
@@ -108,7 +109,9 @@ pub static JS_SET_TYPE: TypeKey = TypeKey::new("js.Set");
 /// JS `RegExp`.
 pub static JS_REGEXP_TYPE: TypeKey = TypeKey::new("RegExp");
 
-/// The `[[Prototype]]` field of a `JsProtoDict`.
+/// Constructor receiver dictionaries with a mutable JavaScript prototype slot.
+pub static JS_PROTO_DICT_TYPE: TypeKey = TypeKey::new("JsProtoDict");
+/// The prototype field of a `JsProtoDict`.
 pub const PROTO_FIELD: u32 = 0;
 /// The thrown-value field of a `JsThrownValue`.
 const THROWN_FIELD: u32 = 0;
@@ -136,7 +139,6 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     }
     install_core_types(vm)?;
     class_prototype::install(vm)?;
-    object_literal::install_type(vm)?;
     protos::install(vm)?;
     collections::install(vm)?;
     control::install(vm)?;
@@ -146,11 +148,13 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     buffers::install(&mut vm.rt, globals)?;
     symbols::install(&mut vm.rt, globals)?;
     control::install_iterator_methods(&mut vm.rt)?;
+    date::install(&mut vm.rt, globals)?;
+    web::install(&mut vm.rt, globals)?;
     promise::install(vm, globals)?;
     resource::install(vm, globals)?;
     host::install_globals(vm, globals)?;
     asyncfn::install(vm)?;
-    iterators::install(vm)?;
+    iterators::install(vm, globals)?;
     for (id, def) in [
         (Intrinsic::JsNew, &JS_NEW),
         (Intrinsic::JsConstructorResult, &JS_CONSTRUCTOR_RESULT),
@@ -182,6 +186,13 @@ pub(crate) fn finish_module_evaluation(vm: &mut VmThread, result: Value) -> PyRe
     Ok(())
 }
 
+/// Looks up an existing global name through JavaScript's own-property semantics.
+pub(crate) fn global_property(rt: &mut Rt, map: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
+    properties::own(rt, map, key)?
+        .map(|property| property.read(rt, map.value(rt)))
+        .transpose()
+}
+
 /// The JS globals dict, installing the runtime first if needed.
 ///
 /// # Errors
@@ -202,15 +213,14 @@ pub fn is_proto_dict(rt: &Rt, value: Value) -> bool {
         .is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
 }
 
-/// Plain dict storage with the JS data-property protocol, excluding Python and
-/// accessor-bearing subclasses.
+/// Plain storage suitable for raw JS property operations without descriptor checks.
 pub fn exact_property_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
     Gc::<Dict>::exact(value).or_else(|| {
         let ty = type_rt(rt, &JS_PROTO_DICT_TYPE)?;
         (value.is_obj() && rt.type_of(value).as_ptr() == ty.as_ptr())
             .then(|| Gc::<Dict>::downcast(value))
             .flatten()
-    })
+    }).filter(|&storage| dict::metadata(storage).is_none())
 }
 
 /// The `[[Prototype]]` of a `JsProtoDict` (`None` for a null prototype); `UNDEFINED` for any
@@ -388,7 +398,9 @@ pub(crate) fn int_value(i: i64) -> Value {
 /// Whether a native function body takes the JS receiver as its first argument (the
 /// prototype methods).
 pub(crate) fn native_takes_this(value: Value) -> bool {
-    descr::native_def(value).is_some_and(|def| protos::takes_this(def) || control::takes_this(def))
+    descr::native_def(value).is_some_and(|def| {
+        protos::takes_this(def) || control::takes_this(def) || iterators::takes_this(def) || web::takes_this(def)
+    })
 }
 
 /// Whether a JS function value binds the receiver: a `Function` whose code uses `this` or is
@@ -480,6 +492,11 @@ pub(crate) fn type_namespace(ty: Gc<Type>) -> Gc<Dict> {
 
 /// The own enumerable string keys of `obj`, as a fresh list.
 pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
+    string_keys(rt, obj, true)
+}
+
+/// Own string keys in standard JS order, optionally excluding non-enumerables.
+fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<List>> {
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, obj);
         let out = list::with_capacity(rt, 0)?;
@@ -488,7 +505,13 @@ pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
             return Ok(out);
         }
         if let Some(storage) = Gc::<Dict>::downcast(obj) {
-            object_literal::visit_dict_keys(rt, storage, false, |rt, _, key| list::append(rt, out, key))?;
+            let filter = enumerable_only && dict::metadata(storage).is_some();
+            object_literal::visit_dict_keys(rt, storage, false, |rt, original, key| {
+                if !filter || properties::own(rt, storage, original)?.is_some_and(properties::Property::enumerable) {
+                    list::append(rt, out, key)?;
+                }
+                Ok(())
+            })?;
         } else if let Some(items) = Gc::<List>::exact(obj).or_else(|| arguments::items(rt, obj)) {
             for index in 0..list::len(items) {
                 if list::has_own_index(items, index) {
@@ -496,19 +519,27 @@ pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
                     list::append(rt, out, key)?;
                 }
             }
+            if !enumerable_only {
+                let key = name(rt, "length")?;
+                list::append(rt, out, key)?;
+            }
         } else if let Some(text) = Gc::<Str>::exact(obj) {
             for index in 0..string::utf16_len(text) {
                 let key = ops_helpers::integer_to_string(rt, index as i64)?;
                 list::append(rt, out, key)?;
             }
-        } else if obj.is_heap() && !obj.is_bigint() {
+            if !enumerable_only {
+                let key = name(rt, "length")?;
+                list::append(rt, out, key)?;
+            }
+        } else if is_js_object(obj) {
             let dunder = name(rt, "__dict__")?;
             if let Some(namespace) = attribute::getattr_opt(rt, obj, dunder)?
                 && let Some(storage) = Gc::<Dict>::downcast(namespace)
             {
                 let mut cursor = 0;
                 while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-                    if Gc::<Str>::exact(key).is_some() {
+                    if key.is_str() {
                         list::append(rt, out, key)?;
                     }
                 }
@@ -522,7 +553,7 @@ pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
 // Core types.
 // ---------------------------------------------------------------------------------------
 
-/// Creates `JsProtoDict` and `JsThrownValue`.
+/// Creates the exception wrapper for thrown JavaScript values.
 fn install_core_types(vm: &mut VmThread) -> PyResult<()> {
     let base = vm.rt.ty(BuiltinType::Dict);
     let mut layout = base.layout();
@@ -532,7 +563,7 @@ fn install_core_types(vm: &mut VmThread) -> PyResult<()> {
         &typeops::StaticTypeSpec {
             name: "JsProtoDict",
             module: "js",
-            doc: Some("A JavaScript object created with a [[Prototype]] other than Object.prototype."),
+            doc: Some("JavaScript constructor receiver with a custom prototype."),
             layout,
             flags: TypeFlags::BASE_TYPE,
             methods: &[],
@@ -781,6 +812,12 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(value) = resource::construct(rt, ctor, rest)? {
         return Ok(value);
     }
+    if let Some(value) = date::construct(rt, ctor, rest)? {
+        return Ok(value);
+    }
+    if let Some(value) = web::construct(rt, ctor, rest)? {
+        return Ok(value);
+    }
     if let Some(value) = typed_array::construct(rt, ctor, rest)? {
         return Ok(value);
     }
@@ -871,23 +908,18 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if obj.is_none() || obj.is_undefined() {
         return Err(type_error(rt, "Cannot convert undefined or null to object"));
     }
+    let key = properties::key(rt, key)?;
     if control::is_iterator_key(rt, key) && control::set_iterator_property(rt, obj, None)? {
+        return Ok(Value::TRUE);
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        properties::delete(rt, storage, key)?;
         return Ok(Value::TRUE);
     }
     if symbols::is_symbol(rt, key) {
         if let Some(storage) = symbols::own_dict(rt, obj)
             && dict::lookup(rt, storage, key)?.is_some()
         {
-            dict::delitem(rt, storage, key)?;
-        }
-        return Ok(Value::TRUE);
-    }
-    if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        let text = js_to_string(rt, key)?;
-        if dict::lookup(rt, storage, text)?.is_some() {
-            dict::delitem(rt, storage, text)?;
-            object_literal::remove_accessor(rt, obj, text)?;
-        } else if !key.is_str() && dict::lookup(rt, storage, key)?.is_some() {
             dict::delitem(rt, storage, key)?;
         }
         return Ok(Value::TRUE);
@@ -919,29 +951,32 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// `for (k in obj)`: own then inherited enumerable string keys, without duplicates.
 fn js_enum_keys(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
     let out = own_keys(rt, obj)?;
-    if Gc::<Dict>::downcast(obj).is_some() && is_proto_dict(rt, obj) {
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        let mut proto = properties::prototype_or_default(rt, storage);
         let seen = dict::new(rt)?;
         let seen = Gc::<Dict>::exact(seen).expect("fresh dict");
-        for index in 0..list::len(out) {
-            let key = list::item_at(out, index).unwrap_or(Value::UNDEFINED);
+        let all = string_keys(rt, obj, false)?;
+        for index in 0..list::len(all) {
+            let key = list::item_at(all, index).unwrap_or(Value::UNDEFINED);
             dict::setitem(rt, seen, key, Value::TRUE)?;
         }
         let object = state_rt(rt, &JS_OBJECT_PROTO_KEY);
-        let mut proto = proto_dict_proto(rt, obj);
         let mut depth = 0;
         while is_js_object(proto) && proto != object && depth < 10_000 {
-            let keys = own_keys(rt, proto)?;
+            let keys = string_keys(rt, proto, false)?;
             for index in 0..list::len(keys) {
                 let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
                 if dict::lookup(rt, seen, key)?.is_none() {
                     dict::setitem(rt, seen, key, Value::TRUE)?;
-                    list::append(rt, out, key)?;
+                    if properties::reflect_own(rt, proto, key)?.is_some_and(properties::Property::enumerable) {
+                        list::append(rt, out, key)?;
+                    }
                 }
             }
-            if !is_proto_dict(rt, proto) {
+            let Some(storage) = Gc::<Dict>::downcast(proto) else {
                 break;
-            }
-            proto = proto_dict_proto(rt, proto);
+            };
+            proto = properties::prototype_or_default(rt, storage);
             depth += 1;
         }
     }
@@ -975,38 +1010,78 @@ fn js_unwrap_exc(rt: &mut Rt, _: Value, exc: Value) -> PyResult<Value> {
 
 /// `{ a, ...rest } = obj`: the own keys of `obj` not named in `excluded`, as a fresh dict.
 fn js_object_rest(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let (obj, excluded) = (args[0], args[1]);
-    let out = dict::new(rt)?;
-    let target = Gc::<Dict>::exact(out).expect("fresh dict");
-    let excluded = Gc::<Tuple>::downcast(excluded);
-    let skip = |rt: &mut Rt, key: Value| -> PyResult<bool> {
-        let Some(excluded) = excluded else { return Ok(false) };
-        for &name in tuple::as_slice(&excluded) {
-            if js_abstract_eq(rt, name, key)? {
-                return Ok(true);
+    let (source, excluded) = (args[0], args[1]);
+    if source.is_none() || source.is_undefined() {
+        return Err(type_error(rt, "Cannot destructure null or undefined"));
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        let out = dict::with_capacity(rt, 0)?;
+        roots.set(0, out.value(rt));
+        let excluded = Gc::<Tuple>::downcast(excluded);
+        copy_enumerable(rt, source, |rt, key, property| {
+            if let Some(excluded) = excluded {
+                for &excluded in tuple::as_slice(&excluded) {
+                    let excluded = properties::key(rt, excluded)?;
+                    if js_strict_eq(excluded, key) {
+                        return Ok(());
+                    }
+                }
+            }
+            let value = property.read(rt, source)?;
+            properties::define_data(rt, out, key, value)
+        })?;
+        Ok(out.value(rt))
+    })
+}
+
+/// Copies the original own enumerable keys in JS order, rechecking presence before each read.
+fn copy_enumerable(
+    rt: &mut Rt,
+    source: Value,
+    mut store: impl FnMut(&mut Rt, Value, properties::Property) -> PyResult<()>,
+) -> PyResult<()> {
+    if source.is_none() || source.is_undefined() {
+        return Ok(());
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(source) {
+        return object_literal::visit_dict_keys(rt, storage, true, |rt, original, key| {
+            if let Some(property) = properties::own(rt, storage, original)?
+                && property.enumerable()
+            {
+                store(rt, key, property)?;
+            }
+            Ok(())
+        });
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        let keys = own_keys(rt, source)?;
+        roots.set(0, keys.value(rt));
+        if let Some(storage) = symbols::own_dict(rt, source) {
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+                if symbols::is_symbol_value(key) {
+                    list::append(rt, keys, key)?;
+                }
             }
         }
-        Ok(false)
-    };
-    if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        let mut cursor = 0;
-        while let Some((key, value)) = dict::next_item(storage, &mut cursor) {
-            let key = js_to_string(rt, key)?;
-            if !skip(rt, key)? {
-                dict::setitem(rt, target, key, value)?;
+        for index in 0..list::len(keys) {
+            let key = list::item_at(keys, index).expect("snapshot key");
+            if let Some(property) = properties::reflect_own(rt, source, key)?
+                && property.enumerable()
+            {
+                store(rt, key, property)?;
             }
         }
-        return Ok(out);
-    }
-    let keys = own_keys(rt, obj)?;
-    for index in 0..list::len(keys) {
-        let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
-        if !skip(rt, key)? {
-            let value = ops_helpers::get_prop(rt, obj, key)?;
-            dict::setitem(rt, target, key, value)?;
-        }
-    }
-    Ok(out)
+        Ok(())
+    })
+}
+
+/// `({...source})`, respecting the JS object's property metadata and not Python's map protocol.
+pub(crate) fn spread_object(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
+    copy_enumerable(rt, source, |rt, key, property| {
+        let value = property.read(rt, source)?;
+        properties::define_data(rt, target, key, value)
+    })
 }
 
 /// The suffixes tried, in order, for a relative import specifier.

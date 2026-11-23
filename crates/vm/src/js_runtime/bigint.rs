@@ -98,7 +98,7 @@ fn parse_string(rt: &mut Rt, value: Gc<Str>) -> PyResult<Option<Value>> {
 }
 
 fn convert(rt: &mut Rt, value: Value, allow_number: bool) -> PyResult<Value> {
-    let value = to_primitive(rt, value, false)?;
+    let value = to_primitive(rt, value, super::ops_helpers::PrimitiveHint::Number)?;
     if let Some(n) = integer(value) {
         return Ok(n);
     }

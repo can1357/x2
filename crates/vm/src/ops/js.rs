@@ -255,8 +255,12 @@ pub fn fast_unary(op: u32, value: Value) -> Option<Value> {
 #[inline(always)]
 fn fast_own(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value> {
     Gc::<Str>::exact(key)?;
-    // Dict subtypes may have JS accessor metadata independent of their raw entry values.
+    // Dict subtypes and dicts with descriptor metadata may have JS accessors or attributes
+    // independent of their raw entry values.
     let dict = Gc::<Dict>::exact(object)?;
+    if dict::metadata(dict).is_some() {
+        return None;
+    }
     if leaf {
         dict::probe_first_str(rt, dict, key)?
     } else {

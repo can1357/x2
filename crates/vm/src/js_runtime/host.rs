@@ -1302,6 +1302,13 @@ const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
 }
 
+/// `queueMicrotask(callback)`: one required argument (its JS `length`); a missing one is a
+/// `TypeError`.
+const QUEUE_MICROTASK: MethodDef = MethodDef::method(
+    "queueMicrotask",
+    NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: queue_microtask_native },
+);
+
 static GLOBAL_FUNCTIONS: &[MethodDef] = &[
     function("setTimeout", set_timeout),
     function("setInterval", set_interval),
@@ -1309,11 +1316,11 @@ static GLOBAL_FUNCTIONS: &[MethodDef] = &[
     function("clearInterval", clear_timer),
     function("setImmediate", set_immediate),
     function("clearImmediate", clear_timer),
-    function("queueMicrotask", queue_microtask_native),
+    QUEUE_MICROTASK,
 ];
 
 static LOOP_FUNCTIONS: &[MethodDef] = &[
-    function("queueMicrotask", queue_microtask_native),
+    QUEUE_MICROTASK,
     function("nextTick", next_tick),
     function("callSoon", set_immediate),
     function("callLater", call_later),

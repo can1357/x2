@@ -5,21 +5,13 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::runtime::{is_lazy_import, try_rooted};
 use objects::string::{self, Str};
-use objects::tuple::{self, Tuple};
-use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, instance, typeops};
+use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
 
 use super::{
-    JS_OBJECT_PROTO_KEY, JS_PROTO_DICT_TYPE, PROTO_FIELD, call_this, canonical_index,
-    is_js_object, is_proto_dict, js_to_string, name, new_proto_dict_rt, ops_helpers,
-    own_keys, proto_dict_proto, registered, state_rt, type_error, type_rt, vm_of,
+    JS_OBJECT_PROTO_KEY, canonical_index, is_js_object, is_proto_dict, js_to_string, name,
+    new_proto_dict_rt, ops_helpers, own_keys, properties, state_rt, vm_of,
 };
 use crate::function::{self, Function, FunctionField};
-use crate::registry::TypeKey;
-use crate::state::VmThread;
-
-/// Distinct from `JsProtoDict`, so native dict loads and stores can reject accessors by type.
-static JS_ACCESSOR_DICT_TYPE: TypeKey = TypeKey::new("JsAccessorDict");
-const ACCESSORS_FIELD: u32 = PROTO_FIELD + 1;
 
 pub(super) static SPREAD: MethodDef = MethodDef::method(
     "_js_object_spread",
@@ -34,125 +26,9 @@ pub(super) static WITH_PROTO: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 2, max: 2, f: with_proto },
 );
 
-pub(super) fn install_type(vm: &mut VmThread) -> PyResult<()> {
-    let base = registered(&mut vm.rt, &JS_PROTO_DICT_TYPE)?;
-    let mut layout = base.layout();
-    layout.fields += 1;
-    let ty = typeops::new_static_type(
-        &mut vm.rt,
-        &typeops::StaticTypeSpec {
-            name: "JsAccessorDict",
-            module: "js",
-            doc: Some("A JavaScript object literal with accessor properties."),
-            layout,
-            flags: TypeFlags::NONE,
-            methods: &[],
-        },
-        &[base],
-    )?;
-    vm.register_type(&JS_ACCESSOR_DICT_TYPE, ty);
-    Ok(())
-}
-
-fn is_accessor_dict(rt: &Rt, value: Value) -> bool {
-    Gc::<Dict>::exact(value).is_none()
-        && type_rt(rt, &JS_ACCESSOR_DICT_TYPE)
-            .is_some_and(|ty| ty.as_ptr() == rt.type_of(value).as_ptr())
-}
-
-fn accessors(rt: &Rt, object: Value) -> Option<Gc<Dict>> {
-    if !is_accessor_dict(rt, object) {
-        return None;
-    }
-    Gc::<Dict>::exact(instance::field(rt, object, ACCESSORS_FIELD))
-}
-
-fn own_accessor(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option<[Value; 2]>> {
-    let Some(table) = accessors(rt, object) else { return Ok(None) };
-    let Some(pair) = dict::lookup(rt, table, key)?.and_then(Gc::<Tuple>::exact) else {
-        return Ok(None);
-    };
-    let entries = tuple::as_slice(&pair);
-    Ok(Some([entries[0], entries[1]]))
-}
-
-pub(super) fn remove_accessor(rt: &mut Rt, object: Value, key: Value) -> PyResult<()> {
-    if let Some(table) = accessors(rt, object)
-        && dict::lookup(rt, table, key)?.is_some()
-    {
-        dict::delitem(rt, table, key)?;
-    }
-    Ok(())
-}
-
-/// Reads one already located own property, with the original receiver for an inherited getter.
-pub(super) fn read_property(
-    rt: &mut Rt,
-    holder: Value,
-    receiver: Value,
-    key: Value,
-    value: Value,
-) -> PyResult<Value> {
-    if value.is_undefined()
-        && let Some([get, _]) = own_accessor(rt, holder, key)?
-        && !get.is_undefined()
-    {
-        return rooted(rt, 2, |rt, roots| {
-            roots.set(0, get);
-            roots.set(1, receiver);
-            call_this(rt, get, receiver, &[])
-        });
-    }
-    Ok(value)
-}
-
-/// Assignment may call a setter; literal data definition always replaces the own property.
-pub(super) fn set_dict_property(
-    rt: &mut Rt,
-    storage: Gc<Dict>,
-    object: Value,
-    key: Value,
-    value: Value,
-) -> PyResult<()> {
-    if Gc::<Dict>::exact(object).is_some() {
-        return dict::set_js_property(rt, storage, key, value);
-    }
-    if !is_proto_dict(rt, object) {
-        return dict::setitem(rt, storage, key, value);
-    }
-    let mut holder = object;
-    let mut table = storage;
-    for _ in 0..ops_helpers::MAX_CHAIN {
-        if let Some(current) = dict::lookup(rt, table, key)? {
-            if current.is_undefined()
-                && let Some([_, set]) = own_accessor(rt, holder, key)?
-            {
-                if set.is_undefined() {
-                    return Err(type_error(rt, "Cannot set a property which has only a getter"));
-                }
-                rooted(rt, 3, |rt, roots| {
-                    roots.set(0, set);
-                    roots.set(1, object);
-                    roots.set(2, value);
-                    call_this(rt, set, object, &[value])
-                })?;
-                return Ok(());
-            }
-            return dict::set_js_property(rt, storage, key, value);
-        }
-        holder = proto_dict_proto(rt, holder);
-        if !is_proto_dict(rt, holder) {
-            // A plain dict and its default prototype cannot hold accessor metadata.
-            return dict::set_js_property(rt, storage, key, value);
-        }
-        table = Gc::<Dict>::downcast(holder).expect("JS prototype dictionary");
-    }
-    Err(type_error(rt, "Cyclic __proto__ value"))
-}
-
+/// `CreateDataPropertyOrThrow`: replaces an own accessor, never calls a setter.
 fn create_data(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
-    dict::set_js_property(rt, target, key, value)?;
-    remove_accessor(rt, target.value(rt), key)
+    properties::define_data(rt, target, key, value)
 }
 
 /// Canonical integer keys precede all other strings; `2**32 - 1` is not an index.
@@ -252,8 +128,9 @@ fn spread(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage: Gc<Dict>) -> PyResult<()> {
-    // Ordinary string-keyed dictionaries have neither a callback nor a reordering step.
-    if !is_accessor_dict(rt, source) {
+    // Ordinary string-keyed dictionaries without descriptors have neither a callback, a
+    // hidden key, nor a reordering step.
+    if dict::metadata(storage).is_none() {
         let mut cursor = 0;
         let mut next = dict::next_item(storage, &mut cursor);
         while let Some((key, value)) = next {
@@ -272,8 +149,12 @@ fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage: Gc<Dict>) 
     }
     rooted(rt, 1, |rt, roots| {
         visit_dict_keys(rt, storage, true, |rt, original, key| {
-            let Some(value) = dict::lookup(rt, storage, original)? else { return Ok(()) };
-            let value = read_property(rt, source, source, key, value)?;
+            // A getter may have deleted or hidden a later key.
+            let Some(property) = properties::own(rt, storage, original)? else { return Ok(()) };
+            if !property.enumerable() {
+                return Ok(());
+            }
+            let value = property.read(rt, source)?;
             roots.set(0, value);
             create_data(rt, target, key, value)
         })
@@ -309,8 +190,10 @@ fn with_proto(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if !proto.is_none() && !is_js_object(proto) {
         return Ok(object);
     }
-    if is_proto_dict(rt, object) {
-        instance::set_field(rt, object, PROTO_FIELD, proto);
+    let storage = Gc::<Dict>::downcast(object).expect("object literal is a dict");
+    // Already a `JsProtoDict`, or carrying descriptors that a raw copy would drop.
+    if is_proto_dict(rt, object) || dict::metadata(storage).is_some() {
+        properties::set_prototype(rt, storage, proto)?;
         return Ok(object);
     }
     if proto == state_rt(rt, &JS_OBJECT_PROTO_KEY) {
@@ -367,41 +250,11 @@ fn define_property(rt: &mut Rt, object: Value, key: Value, value: Value, flags: 
         };
         function::set_field(vm_of(rt), function, FunctionField::Name, key_name);
     }
+    let target = Gc::<Dict>::downcast(object).expect("object definition target is a dict");
     if kind == 0 {
-        let target = Gc::<Dict>::downcast(object).expect("object definition target is a dict");
         create_data(rt, target, key, value)?;
-        return Ok(object);
+    } else {
+        properties::define_accessor_half(rt, target, key, value, kind == 2)?;
     }
-    rooted(rt, 2, |rt, roots| {
-        let object = if is_accessor_dict(rt, object) {
-            object
-        } else {
-            let proto = if is_proto_dict(rt, object) {
-                proto_dict_proto(rt, object)
-            } else {
-                state_rt(rt, &JS_OBJECT_PROTO_KEY)
-            };
-            let ty = registered(rt, &JS_ACCESSOR_DICT_TYPE)?;
-            let target = dict::new_with_type(rt, ty)?.value(rt);
-            instance::set_field(rt, target, PROTO_FIELD, proto);
-            copy_literal(rt, object, target)?
-        };
-        roots.set(0, object);
-        let mut pair = own_accessor(rt, object, key)?.unwrap_or([Value::UNDEFINED; 2]);
-        pair[(kind - 1) as usize] = value;
-        let pair = tuple::from_slice(rt, &pair)?;
-        roots.set(1, pair);
-        let table = match accessors(rt, object) {
-            Some(table) => table,
-            None => {
-                let new = dict::new(rt)?;
-                instance::set_field(rt, object, ACCESSORS_FIELD, new);
-                Gc::<Dict>::exact(new).expect("fresh accessors table")
-            }
-        };
-        let target = Gc::<Dict>::downcast(object).expect("object definition target is a dict");
-        dict::setitem(rt, target, key, Value::UNDEFINED)?;
-        dict::setitem(rt, table, key, pair)?;
-        Ok(object)
-    })
+    Ok(object)
 }

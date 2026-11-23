@@ -1074,8 +1074,10 @@ fn guard_key_name(rec: &mut Recorder, key: Operand) -> RecResult<()> {
     Ok(())
 }
 
-/// A shape/keys-version guard fixes the answer to a constant-key probe. Otherwise
-/// re-probe without Python, distinguishing a genuine miss from a lookup needing user code.
+/// A shape/keys-version guard fixes the answer to a constant-key probe and excludes
+/// descriptor metadata. Otherwise re-probe without Python, distinguishing a genuine miss
+/// from a lookup needing user code, after guarding that the dict has no metadata (which
+/// could make a found key an accessor or replace the default prototype).
 fn guard_dict_presence(
     rec: &mut Recorder,
     receiver: IrRef,
@@ -1086,6 +1088,7 @@ fn guard_dict_presence(
     if key.constant.is_some() && access::guard_dict_keys(rec, receiver, map)? {
         return Ok(());
     }
+    access::guard_plain_js_dict(rec, receiver)?;
     let key = key.load(rec)?;
     let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
     let missing = rec.kval(Value::MISSING)?;
@@ -1216,14 +1219,20 @@ fn dict_set(rec: &mut Recorder, insn: &Insn, key: Operand) -> RecResult<bool> {
     let Some(map) = js_runtime::exact_property_dict(access::runtime(rec), object) else {
         return Ok(false);
     };
-    if object.is_obj()
-        // An own miss on a custom-prototype object can invoke an inherited setter.
+    // An own miss can invoke an inherited setter or hit a read-only property.
+    let inherited = if object.is_obj() {
         // A presence-only walk proves any found property is plain data, not a descriptor.
-        && chain_property(rec, object, Some(insn.b), key, false)?.is_none()
-    {
-        return Ok(false);
-    }
-    access::dict_own_set(rec, insn, insn.b, map, key.value(rec), key.key_slot())?;
+        if chain_property(rec, object, Some(insn.b), key, false)?.is_none() {
+            return Ok(false);
+        }
+        None
+    } else {
+        // An exact dict without metadata inherits from `Object.prototype`; adding paths
+        // pin that prototype descriptor-free.
+        let proto = js_runtime::object_proto(vm(rec));
+        (object != proto).then_some(proto)
+    };
+    access::dict_own_set(rec, insn, insn.b, map, key.value(rec), key.key_slot(), inherited)?;
     Ok(true)
 }
 

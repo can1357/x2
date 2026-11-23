@@ -1365,8 +1365,8 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         return Ok(has);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        let text = js_to_string(rt, key)?;
-        return Ok(dict::lookup(rt, storage, text)?.is_some());
+        let key = super::properties::key(rt, key)?;
+        return super::properties::has_own(rt, storage, key);
     }
     if let Some(items) = Gc::<List>::downcast(obj) {
         return has_array_own(rt, items, key, true);
@@ -1391,30 +1391,28 @@ fn has_array_own(rt: &mut Rt, items: Gc<List>, key: Value, include_length: bool)
         || (include_length && Gc::<Str>::exact(key).is_some_and(|k| super::str_is(k, "length"))))
 }
 
-fn object_property_is_enumerable(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let key = arg(args, 1);
-    let present = if let Some(items) = Gc::<List>::downcast(args[0]) {
-        has_array_own(rt, items, key, false)?
-    } else {
-        has_own(rt, args[0], key)?
-    };
-    Ok(Value::from_bool(present))
-}
-
 fn object_has_own_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::from_bool(has_own(rt, args[0], arg(args, 1))?))
 }
 
+fn object_property_is_enumerable(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    // Array holes and `length` are not enumerable own properties.
+    if let Some(items) = Gc::<List>::downcast(args[0]) {
+        return Ok(Value::from_bool(has_array_own(rt, items, arg(args, 1), false)?));
+    }
+    let key = super::properties::key(rt, arg(args, 1))?;
+    let own = super::properties::reflect_own(rt, args[0], key)?;
+    Ok(Value::from_bool(own.is_some_and(super::properties::Property::enumerable)))
+}
+
 fn object_is_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let mut current = super::proto_dict_proto(rt, arg(args, 1));
+    let mut current = arg(args, 1);
     for _ in 0..10_000 {
+        let Some(storage) = Gc::<Dict>::downcast(current) else { break };
+        current = super::properties::prototype_or_default(rt, storage);
         if current == args[0] {
             return Ok(Value::TRUE);
         }
-        if !super::is_proto_dict(rt, current) {
-            break;
-        }
-        current = super::proto_dict_proto(rt, current);
     }
     Ok(Value::FALSE)
 }
@@ -1437,6 +1435,8 @@ fn object_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         "Arguments"
     } else if super::bigint::integer(this).is_some() {
         "BigInt"
+    } else if super::date::is_date(rt, this) {
+        "Date"
     } else if super::symbols::is_symbol(rt, this) {
         "Symbol"
     } else if this.is_str() {

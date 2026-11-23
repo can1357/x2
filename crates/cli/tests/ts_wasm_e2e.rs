@@ -108,6 +108,66 @@ fn dquickts_language_fixtures() {
 }
 
 #[test]
+fn javascript_descriptors_do_not_run_on_python_dict_access() {
+    let s = Scratch::new("js_descriptors");
+    s.write(
+        "props.ts",
+        r#"
+export const obj = { x: 2, count: 0 };
+export function run(n: number) {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += obj.x;
+    return total;
+}
+export function define() {
+    Object.defineProperty(obj, "x", {
+        configurable: true,
+        get() { this.count++; return 3; }
+    });
+}
+export function keepPrototype() {
+    Object.setPrototypeOf(obj, { marker: 42 });
+}
+export function inherited() { return obj.marker; }
+export function copy() {
+    const key = Symbol("key");
+    const source = { get x() { this.count++; return 4; }, [key]: 2, count: 0 };
+    const { x, ...rest } = source;
+    const copy = { ...source };
+    return x === 4 && !("x" in rest) && rest[key] === 2 && copy.x === 4
+        && copy[key] === 2 && source.count === 2;
+}
+"#,
+    );
+    let main = s.write(
+        "main.py",
+        r#"
+from props import obj, run, define, copy, keepPrototype, inherited
+from gc import collect
+
+assert type(obj) is dict
+assert run(2000) == 4000
+define()
+collect()
+assert obj["count"] == 0
+assert run(2000) == 6000
+assert obj["count"] == 2000
+del obj["x"]
+obj["x"] = 7
+assert run(2000) == 14000
+assert obj["count"] == 2000
+assert copy()
+keepPrototype()
+obj.clear()
+collect()
+assert "marker" not in obj
+assert inherited() == 42
+"#,
+    );
+    run_ok(&["--jit=on", "--jit-hotloop=4", "--gc-verify"], &main);
+}
+
+#[test]
 fn javascript_arguments_keeps_original_inputs_across_arrow_capture() {
     let s = Scratch::new("ts_arguments");
     let main = s.write(

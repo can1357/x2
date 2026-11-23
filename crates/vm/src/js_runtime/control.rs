@@ -13,8 +13,8 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, att
 
 use super::ops_helpers::{get_prop, number_of};
 use super::{JS_ARRAY_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY,
-    StateKey, TypeKey, call_this, int_value, is_callable, is_js_object, is_proto_dict, js_truthy,
-    name, new_str, proto_dict_proto, put, registered, state_rt, type_error, vm_of};
+    StateKey, TypeKey, call_this, int_value, is_callable, is_js_object, js_truthy,
+    name, new_str, put, registered, state_rt, type_error, vm_of};
 use crate::generator::AnyGen;
 use crate::state::VmThread;
 
@@ -122,10 +122,9 @@ pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         let key = super::symbols::iterator(rt, false);
         if let Some(value) = value {
-            super::object_literal::set_dict_property(rt, storage, obj, key, value)?;
-        } else if dict::contains(rt, storage, key)? {
-            dict::delitem(rt, storage, key)?;
-            super::object_literal::remove_accessor(rt, obj, key)?;
+            super::properties::set(rt, storage, key, value)?;
+        } else {
+            super::properties::delete(rt, storage, key)?;
         }
         return Ok(true);
     }
@@ -169,13 +168,10 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
             if !method.is_unbound() {
                 return Ok(Some(method));
             }
-        } else if let Some(method) = dict::lookup(rt, storage, key)? {
-            return super::object_literal::read_property(rt, current, obj, key, method).map(Some);
+        } else if let Some(property) = super::properties::own(rt, storage, key)? {
+            return property.read(rt, obj).map(Some);
         }
-        if current == default_proto {
-            return Ok(None);
-        }
-        current = if is_proto_dict(rt, current) { proto_dict_proto(rt, current) } else { default_proto };
+        current = super::properties::prototype_or_default(rt, storage);
     }
     Err(type_error(rt, "Cyclic __proto__ value"))
 }
@@ -655,8 +651,8 @@ fn enum_proto(rt: &Rt, object: Value) -> Value {
     let base = state_rt(rt, &JS_OBJECT_PROTO_KEY);
     if object == base || object.is_none() || object.is_undefined() {
         Value::NONE
-    } else if is_proto_dict(rt, object) {
-        proto_dict_proto(rt, object)
+    } else if let Some(storage) = Gc::<Dict>::downcast(object) {
+        super::properties::prototype_or_default(rt, storage)
     } else if object.is_list() {
         state_rt(rt, &JS_ARRAY_PROTO_KEY)
     } else if Gc::<Str>::exact(object).is_some() {

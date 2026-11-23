@@ -29,7 +29,7 @@
 //! `Promise.prototype.then`.
 
 use abi::Value;
-use objects::dict::Dict;
+use objects::dict::{self, Dict};
 use objects::list::List;
 use objects::string::Str;
 use objects::typeobj::IterNextFn;
@@ -46,12 +46,15 @@ use super::{
     symbols, type_error, vm_of,
 };
 use crate::generator::{self, AnyGen, GenKind, GenState};
-use crate::registry::TypeKey;
+use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
 use compiler::Intrinsic;
 
 /// The iterator record over an object returned by a JS `[Symbol.iterator]()`.
 pub(super) static JS_ITERATOR_RECORD_TYPE: TypeKey = TypeKey::new("js.IteratorRecord");
+static JS_ITERATOR_TYPE: TypeKey = TypeKey::new("js.Iterator");
+static ITERATOR_PROTO: StateKey = StateKey::new("js.Iterator.prototype");
+static ASYNC_GENERATOR_PROTO: StateKey = StateKey::new("js.AsyncGenerator.prototype");
 
 /// Record field: the iterator object.
 const ITERATOR: u32 = 0;
@@ -67,7 +70,8 @@ const RECORD_FIELDS: u16 = 3;
 ///
 /// # Errors
 /// Propagates type-creation and allocation failures.
-pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
+pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
+    install_prototypes(vm, globals)?;
     let base = vm.rt.ty(BuiltinType::Object);
     let mut layout = base.layout();
     layout.fields += RECORD_FIELDS;
@@ -88,6 +92,157 @@ pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
     let close = descr::new_native_function(&mut vm.rt, &JS_CLOSE_ITERATOR, Value::NONE)?;
     vm.set_intrinsic(Intrinsic::JsCloseIterator, close);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+fn install_prototypes(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
+    let sync = install_proto(&mut vm.rt, false, &DISPOSE, &ITERATOR_SELF)?;
+    vm.set_state(&ITERATOR_PROTO, sync);
+    let asynchronous = install_proto(&mut vm.rt, true, &ASYNC_DISPOSE, &ASYNC_ITERATOR_SELF)?;
+    let async_generator = super::properties::create(&mut vm.rt, asynchronous)?;
+    vm.set_state(&ASYNC_GENERATOR_PROTO, async_generator);
+    let sync_generator = vm.state(&super::JS_GENERATOR_PROTO_KEY);
+    super::properties::set_prototype(
+        &mut vm.rt,
+        Gc::<Dict>::exact(sync_generator).expect("sync generator prototype"),
+        sync,
+    )?;
+    let base = vm.rt.ty(BuiltinType::Object);
+    let ctor = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "Iterator",
+            module: "js",
+            doc: None,
+            layout: base.layout(),
+            flags: TypeFlags::BASE_TYPE,
+            methods: ITERATOR_METHODS,
+        },
+        &[base],
+    )?;
+    vm.register_type(&JS_ITERATOR_TYPE, ctor);
+    let class = ctor.value(&vm.rt);
+    super::put(&mut vm.rt, super::type_namespace(ctor), "prototype", sync)?;
+    let constructor = name(&mut vm.rt, "constructor")?;
+    let storage = Gc::<Dict>::exact(sync).expect("new prototype");
+    super::properties::install_data(&mut vm.rt, storage, constructor, class, BUILTIN)?;
+    super::put(&mut vm.rt, globals, "Iterator", class)
+}
+
+/// Builtin prototype members: writable and configurable, but not enumerable.
+const BUILTIN: super::properties::Attributes =
+    super::properties::Attributes { writable: true, enumerable: false, configurable: true };
+
+fn install_proto(
+    rt: &mut Rt,
+    asynchronous: bool,
+    dispose: &'static MethodDef,
+    identity: &'static MethodDef,
+) -> PyResult<Value> {
+    let prototype = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(prototype).expect("fresh dict");
+    for (key, def) in [
+        (symbols::dispose(rt, asynchronous), dispose),
+        (symbols::iterator(rt, asynchronous), identity),
+    ] {
+        let method = descr::new_native_function(rt, def, Value::NONE)?;
+        super::properties::install_data(rt, storage, key, method, BUILTIN)?;
+    }
+    Ok(prototype)
+}
+
+static ITERATOR_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Keywords(iterator_new))];
+
+fn iterator_new(rt: &mut Rt, _: Value, args: &[Value], _: Value) -> PyResult<Value> {
+    let ctor = Gc::<objects::typeobj::Type>::downcast(arg(args, 0))
+        .ok_or_else(|| type_error(rt, "Iterator constructor requires a class"))?;
+    if Some(ctor) == super::type_rt(rt, &JS_ITERATOR_TYPE) {
+        return Err(type_error(rt, "Iterator is an abstract class"));
+    }
+    instance::new(rt, ctor)
+}
+
+const fn proto_method(
+    name: &'static str,
+    f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>,
+) -> MethodDef {
+    MethodDef::method(
+        name,
+        NativeFn::Positional {
+            min: 1,
+            max: NativeFn::VARARGS,
+            f,
+        },
+    )
+}
+
+static DISPOSE: MethodDef = proto_method("[Symbol.dispose]", dispose_iterator);
+static ASYNC_DISPOSE: MethodDef = proto_method("[Symbol.asyncDispose]", dispose_async_iterator);
+static ITERATOR_SELF: MethodDef = proto_method("[Symbol.iterator]", iterator_self);
+static ASYNC_ITERATOR_SELF: MethodDef = proto_method("[Symbol.asyncIterator]", iterator_self);
+
+pub(super) fn takes_this(def: &'static MethodDef) -> bool {
+    [
+        &DISPOSE,
+        &ASYNC_DISPOSE,
+        &ITERATOR_SELF,
+        &ASYNC_ITERATOR_SELF,
+    ]
+    .iter()
+    .any(|&entry| core::ptr::eq(entry, def))
+}
+
+fn iterator_self(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(args[0])
+}
+
+fn dispose_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    call_return(rt, args[0])?;
+    Ok(Value::UNDEFINED)
+}
+
+fn dispose_async_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    match call_return(&mut vm.rt, args[0]) {
+        Ok(Some(result)) => {
+            let awaited = asyncfn::to_promise(vm, result)?;
+            then(vm, awaited, &CLOSE_SETTLED, None)
+        }
+        Ok(None) => {
+            let target = promise::new_promise(vm)?;
+            promise::fulfill(vm, target, Value::UNDEFINED)?;
+            Ok(target)
+        }
+        Err(_) => {
+            let reason = promise::caught(vm)?;
+            let target = promise::new_promise(vm)?;
+            promise::reject(vm, target, reason)?;
+            Ok(target)
+        }
+    }
+}
+
+/// Shared generator prototype for native sync and async generator values.
+pub(super) fn generator_proto(rt: &Rt, asynchronous: bool) -> Value {
+    super::state_rt(
+        rt,
+        if asynchronous {
+            &ASYNC_GENERATOR_PROTO
+        } else {
+            &super::JS_GENERATOR_PROTO_KEY
+        },
+    )
+}
+
+/// The JS prototype of a generator instance; Python generator APIs remain untouched.
+pub(super) fn instance_proto(rt: &Rt, value: Value) -> Option<Value> {
+    if is_js_instance(rt, value, &JS_ASYNC_GENERATOR_TYPE) {
+        return Some(generator_proto(rt, true));
+    }
+    if is_js_instance(rt, value, &JS_ITERATOR_TYPE) {
+        return Some(super::state_rt(rt, &ITERATOR_PROTO));
+    }
+    is_generator(value).then(|| generator_proto(rt, false))
 }
 
 // ---------------------------------------------------------------------------------------

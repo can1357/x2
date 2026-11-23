@@ -347,7 +347,7 @@ pub fn to_bigint64(rt: &mut Rt, value: Value) -> PyResult<u64> {
     if is_primitive(value) || super::super::symbols::is_symbol(rt, value) {
         return Err(type_error(rt, "Cannot convert value to a BigInt"));
     }
-    let primitive = to_primitive(rt, value, false)?;
+    let primitive = to_primitive(rt, value, super::super::ops_helpers::PrimitiveHint::Number)?;
     to_bigint64(rt, primitive)
 }
 

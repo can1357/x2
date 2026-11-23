@@ -157,13 +157,17 @@ enum Expect {
 
 /// Runs each fixture (relative to `upstream/`) in every mode.
 fn run_fixtures(fixtures: &[&str], expect: Expect) {
+    run_fixtures_in(fixtures, expect, &MODES);
+}
+
+fn run_fixtures_in(fixtures: &[&str], expect: Expect, modes: &[&[&str]]) {
     let root = upstream();
     for rel in fixtures {
         assert!(root.join(rel).is_file(), "missing fixture {rel}");
     }
     let jobs: Vec<(&str, &[&str])> = fixtures
         .iter()
-        .flat_map(|rel| MODES.iter().map(move |flags| (*rel, *flags)))
+        .flat_map(|rel| modes.iter().map(move |flags| (*rel, *flags)))
         .collect();
     let failures: Vec<String> = parallel(&jobs, |&(rel, flags)| {
         let output = run(flags, &root.join(rel));
@@ -238,6 +242,10 @@ fn typescript_parse_and_codegen() {
             "ts/type-grammar.ts",
             "ts/asi-contextual-keywords.ts",
             "ts/classes.ts",
+            "ts/type-erasure.ts",
+            "ts/parameter-properties.ts",
+            "ts/enums.ts",
+            "ts/namespaces.ts",
         ],
         Expect::Ok,
     );
@@ -300,7 +308,6 @@ fn typescript_compile_errors() {
 /// `test_typescript.ts` `test_rejected`: "TypeScript syntax is not JavaScript", the
 /// sources upstream evaluates with `{ typescript: false }`, here as `.js` files.
 #[test]
-#[ignore = "CLI has no JavaScript-only grammar yet"]
 fn javascript_files_reject_typescript_syntax() {
     let cases = rejected(
         "test_typescript.ts test_rejected",
@@ -359,6 +366,9 @@ fn resource_management_upstream() {
             "using/await-using.js",
             "using/disposable-stack.js",
             "using/suppressed-error.js",
+            "using/errors.js",
+            "using/iterators.js",
+            "using/syntax.js",
         ],
         Expect::Ok,
     );
@@ -431,6 +441,11 @@ fn builtin_runtime() {
             "builtin/string.js",
             "builtin/string-search.js",
             "builtin/generator.js",
+            "builtin/object.js",
+            "builtin/map.js",
+            "builtin/queue-microtask.js",
+            "builtin/base64-dom-exception.js",
+            "builtin/date.js",
         ],
         Expect::Ok,
     );
@@ -449,6 +464,8 @@ fn language_runtime() {
             "language/number-literals.js",
             "closure/closures.js",
             "loop/loops.js",
+            "loop/for-in.js",
+            "language/object-literal.js",
         ],
         Expect::Ok,
     );
@@ -490,45 +507,109 @@ macro_rules! pending_fixture {
     };
 }
 
-pending_fixture!(typescript_type_erasure, "ts/type-erasure.ts", "object accessors");
-pending_fixture!(typescript_expressions, "ts/expressions.ts", "tagged template raw strings");
-pending_fixture!(typescript_parameter_properties, "ts/parameter-properties.ts", "parameter properties initialized from a super call in an arrow");
-pending_fixture!(typescript_enums, "ts/enums.ts", "earlier enum member references in computed initializers");
-pending_fixture!(typescript_const_enums, "ts/const-enums.ts", "property accessors and preserved function source");
-pending_fixture!(typescript_namespaces, "ts/namespaces.ts", "unqualified exports across merged namespace blocks");
-pending_fixture!(using_errors, "using/errors.js", "property descriptor reflection and symbol accessors");
-pending_fixture!(using_syntax, "using/syntax.js", "object accessors");
-pending_fixture!(using_async_disposable_stack, "using/async-disposable-stack.js", "QuickJS Error.prepareStackTrace hook");
-pending_fixture!(using_iterator_disposal, "using/iterators.js", "Iterator and AsyncIterator disposable prototypes");
-pending_fixture!(builtin_function, "builtin/function.js", "Reflect.apply and bound constructors");
-pending_fixture!(builtin_object, "builtin/object.js", "object accessors and descriptors");
-pending_fixture!(builtin_array, "builtin/array.js", "nonconfigurable array index descriptors");
-pending_fixture!(builtin_string_append, "builtin/string-append.js", "computed super methods");
-pending_fixture!(builtin_math_number, "builtin/math-number.js", "Math.sumPrecise");
-pending_fixture!(builtin_json, "builtin/json.js", "incomplete JSON error semantics");
-pending_fixture!(builtin_date, "builtin/date.js", "missing Date");
-pending_fixture!(builtin_regexp, "builtin/regexp.js", "regexp result index and descriptors");
-pending_fixture!(builtin_map, "builtin/map.js", "identity keys for dict-backed JS objects");
-pending_fixture!(builtin_typed_array, "builtin/typed-array.js", "typed-array property descriptor reflection");
-pending_fixture!(builtin_immutable_buffer, "builtin/immutable-array-buffer.js", "immutable ArrayBuffer methods");
-pending_fixture!(builtin_queue_microtask, "builtin/queue-microtask.js", "queueMicrotask arity");
-pending_fixture!(builtin_base64_dom_exception, "builtin/base64-dom-exception.js", "missing btoa, atob and DOMException");
-pending_fixture!(language_delete, "language/delete.js", "runtime errors for delete super properties");
-pending_fixture!(language_prototype, "language/prototype.js", "function prototype objects");
-pending_fixture!(language_class, "language/class.js", "computed super and accessor descriptors");
+pending_fixture!(
+    typescript_expressions,
+    "ts/expressions.ts",
+    "tagged template raw strings"
+);
+pending_fixture!(
+    typescript_const_enums,
+    "ts/const-enums.ts",
+    "preserved function source and nested const enum aliases"
+);
+#[test]
+fn using_async_disposable_stack() {
+    run_fixtures_in(
+        &["using/async-disposable-stack.js"],
+        Expect::Ok,
+        &[
+            &["--jit=off", "--baseline=off", "--gc-verify"],
+            &["--jit=on", "--jit-hotloop=4", "--gc-verify"],
+        ],
+    );
+}
+pending_fixture!(
+    builtin_function,
+    "builtin/function.js",
+    "Reflect.apply and bound constructors"
+);
+pending_fixture!(
+    builtin_array,
+    "builtin/array.js",
+    "nonconfigurable array index descriptors"
+);
+pending_fixture!(
+    builtin_string_append,
+    "builtin/string-append.js",
+    "computed super methods"
+);
+pending_fixture!(
+    builtin_math_number,
+    "builtin/math-number.js",
+    "Math.sumPrecise"
+);
+pending_fixture!(
+    builtin_json,
+    "builtin/json.js",
+    "Proxy and Reflect.ownKeys in the duplicate-key assertions"
+);
+pending_fixture!(
+    builtin_regexp,
+    "builtin/regexp.js",
+    "regexp result index and descriptors"
+);
+pending_fixture!(
+    builtin_typed_array,
+    "builtin/typed-array.js",
+    "immutable ArrayBuffer methods"
+);
+pending_fixture!(
+    builtin_immutable_buffer,
+    "builtin/immutable-array-buffer.js",
+    "immutable ArrayBuffer methods"
+);
+pending_fixture!(
+    language_delete,
+    "language/delete.js",
+    "runtime errors for delete super properties"
+);
+pending_fixture!(
+    language_prototype,
+    "language/prototype.js",
+    "function prototype objects"
+);
+pending_fixture!(
+    language_class,
+    "language/class.js",
+    "computed super and accessor descriptors"
+);
 pending_fixture!(language_template, "language/template.js", "String.raw");
-pending_fixture!(language_object_literal, "language/object-literal.js", "object accessors");
-pending_fixture!(language_destructuring_spread, "language/destructuring-spread.js", "array length reflection");
-pending_fixture!(language_parse, "language/parse.js", "this binding for parenthesized optional property calls");
-pending_fixture!(language_for_in, "loop/for-in.js", "prototype mutation for exact dict objects");
-pending_fixture!(language_for_in_proxy, "loop/for-in-proxy.js", "missing Proxy");
+pending_fixture!(
+    language_destructuring_spread,
+    "language/destructuring-spread.js",
+    "function length stops at the first default parameter"
+);
+pending_fixture!(
+    language_parse,
+    "language/parse.js",
+    "this binding for parenthesized optional property calls"
+);
+pending_fixture!(
+    language_for_in_proxy,
+    "loop/for-in-proxy.js",
+    "missing Proxy"
+);
 
 #[test]
 #[ignore = "the frontend deliberately supports TypeScript import-equals in modules"]
 fn typescript_rejects_import_equals() {
     expect_syntax_errors(
         "import_equals",
-        &rejected("test_typescript.ts test_rejected", "ts", &["import x = require('x');"]),
+        &rejected(
+            "test_typescript.ts test_rejected",
+            "ts",
+            &["import x = require('x');"],
+        ),
     );
 }
 

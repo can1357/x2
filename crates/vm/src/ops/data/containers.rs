@@ -739,13 +739,16 @@ pub unsafe extern "C" fn set_update(th: *mut Thread, target: Value, source: Valu
 #[cold]
 #[inline(never)]
 pub unsafe extern "C" fn dict_update(th: *mut Thread, target: Value, source: Value) -> u64 {
-    // SAFETY: caller contract.
+    // SAFETY: caller contract: a published frame owns the current function.
     let rt = unsafe { Rt::from_thread(th) };
-    unit_to_abi(dict::update_mapping(
-        rt,
-        Gc::<Dict>::exact(target).expect("compiler dict"),
-        source,
-    ))
+    let target = Gc::<Dict>::exact(target).expect("compiler dict");
+    let function = unsafe { frame_function(header(rt.th.base, FUNC_SLOT)) };
+    let result = if function.code().has_flags(CodeFlags::JS) {
+        crate::js_runtime::spread_object(rt, target, source)
+    } else {
+        dict::update_mapping(rt, target, source)
+    };
+    unit_to_abi(result)
 }
 
 /// Stores one key/value pair through the dict's normal hash/compare protocol.

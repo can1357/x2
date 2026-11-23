@@ -1,7 +1,9 @@
 // Ported from dquickts tests/test_using.js (test_async_disposable_stack) at 6a051e88d97c; see ../LICENSE.
 // Adapted: std.gc() is py:gc collect().
+// Adapted: a scoped GC allocation threshold of one replaces QuickJS's Error.prepareStackTrace
+// hook, so the collector still runs during SuppressedError construction.
 import { assert, assertThrows, assertArrayEquals } from "../assert.js";
-import { collect } from "py:gc";
+import { collect, get_threshold, set_threshold } from "py:gc";
 /* host adaptation: qjs std.gc() is the x2 collector */
 const std = { gc() { collect(); } };
 
@@ -123,16 +125,18 @@ async function test_async_disposable_stack() {
     std.gc();
     await flushJobs();
 
-    /* a GC while a SuppressedError is built (by Error.prepareStackTrace)
-       sees the pending error once */
-    var prepare = Error.prepareStackTrace;
-    Error.prepareStackTrace = () => { std.gc(); return ""; };
+    /* GC stress during SuppressedError construction sees the pending error once */
     s = new AsyncDisposableStack();
     s.defer(() => { throw { a: 1 }; });
     s.defer(() => { throw { b: 2 }; });
     s.defer(() => { throw { c: 3 }; });
-    e = await catchAsyncError(() => s.disposeAsync());
-    Error.prepareStackTrace = prepare;
+    const threshold = get_threshold();
+    set_threshold(1, 1);
+    try {
+        e = await catchAsyncError(() => s.disposeAsync());
+    } finally {
+        set_threshold(...threshold);
+    }
     std.gc();
     assert(e.error.a, 1);
     assert(e.suppressed.error.b, 2);

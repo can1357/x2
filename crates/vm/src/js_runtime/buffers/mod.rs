@@ -41,6 +41,9 @@ mod element;
 mod tests;
 mod typed_array;
 
+pub(super) use codecs::{base64_encode, forgiving_base64_decode};
+
+
 use core::alloc::Layout;
 use core::cell::Cell;
 use core::mem::offset_of;

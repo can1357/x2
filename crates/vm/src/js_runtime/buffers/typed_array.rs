@@ -314,7 +314,7 @@ fn collect(rt: &mut Rt, iterable: Value) -> PyResult<Gc<List>> {
 /// `%TypedArray%.__new__`: the whole construction for a builtin constructor; a pending
 /// payload for a subclass, whose constructor's `super(…)` call reaches
 /// [`typed_array_init`] with the base constructor's own arguments.
-fn typed_array_new(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
+fn typed_array_new(rt: &mut Rt, class: Value, _: &[Value]) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).ok_or_else(|| type_error(rt, "TypedArray.__new__ expects a class"))?;
     let Some((kind, exact)) = kind_of_class(rt, class) else {
         return Err(type_error(rt, "Abstract class TypedArray not directly constructable"));

@@ -1,28 +1,38 @@
 //! JS `Map`, `Set` and a minimal `RegExp` (backed by Python's `re`).
 //!
-//! `Map` and `Set` are static classes whose instances keep an insertion-ordered dict in
-//! trailing field 0 (`Set` maps each member to itself); `__iter__` makes `for…of` and spread
-//! work through the ordinary iterator protocol. `RegExp` keeps its source, flags and the
-//! compiled Python pattern in fields 0–2.
+//! `Map` and `Set` are static classes whose instances keep a [`table::Table`] in trailing
+//! field 0 (`Set` maps each member to itself): keys meet by SameValueZero without calling
+//! Python, and `forEach` and the native `MapIterator`/`SetIterator` follow mutation made
+//! while they run. `__iter__` makes `for…of` and spread work through the ordinary iterator
+//! protocol. `RegExp` keeps its source, flags and the compiled Python pattern in fields 0–2.
 
+mod table;
+
+use std::cell::Cell;
 use std::fmt::Write as _;
 
 use abi::Value;
+use gc::Tracer;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
+use objects::native::{self, NativeObject};
 use objects::string::Str;
-use objects::typeobj::Type;
+use objects::typeobj::{IterNextFn, Type};
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, call,
-    container, descr, instance, typeops,
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs,
+    call, container, descr, instance, typeops,
 };
+
+pub use table::Cursor;
+use table::{Key, Table};
 
 use super::ops_helpers::{get_elem, lookup_array_index, to_text};
 use super::{
     JS_MAP_TYPE, JS_REGEXP_TYPE, JS_SET_TYPE, arg, call_this, int_value, is_callable,
-    is_js_instance, js_to_string, name, new_str, registered, rust_text, syntax_error, type_error,
-    type_rt,
+    is_js_instance, js_to_string, name, new_str, put, registered, rust_text, syntax_error,
+    type_error, type_rt,
 };
+use crate::registry::TypeKey;
 use crate::state::VmThread;
 
 /// The storage field of `Map`/`Set`.
@@ -34,7 +44,14 @@ const FLAGS: u32 = 1;
 /// `RegExp` compiled pattern field.
 const PATTERN: u32 = 2;
 
-/// Creates `Map`, `Set` and `RegExp`.
+/// The internal type of a `Map`/`Set`'s table.
+static TABLE_TYPE: TypeKey = TypeKey::new("js.CollectionTable");
+/// `Map.prototype.entries()` and friends.
+static MAP_ITERATOR_TYPE: TypeKey = TypeKey::new("js.MapIterator");
+/// `Set.prototype.values()` and friends.
+static SET_ITERATOR_TYPE: TypeKey = TypeKey::new("js.SetIterator");
+
+/// Creates `Map`, `Set`, their iterators and `RegExp`.
 pub fn install(vm: &mut VmThread) -> PyResult<()> {
     for (key, name, fields, methods) in [
         (&JS_MAP_TYPE, "Map", 1, MAP_METHODS),
@@ -58,23 +75,51 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         )?;
         vm.register_type(key, ty);
     }
+    for (key, name, methods) in [
+        (&TABLE_TYPE, "CollectionTable", &[] as &[MethodDef]),
+        (&MAP_ITERATOR_TYPE, "MapIterator", ITERATOR_METHODS),
+        (&SET_ITERATOR_TYPE, "SetIterator", ITERATOR_METHODS),
+    ] {
+        let base = vm.rt.ty(BuiltinType::Object);
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &typeops::StaticTypeSpec {
+                name,
+                module: "js",
+                doc: None,
+                layout: native::layout(0),
+                flags: TypeFlags::NONE,
+                methods,
+            },
+            &[base],
+        )?;
+        if !methods.is_empty() {
+            ty.iternext.set(Some(iterator_step as IterNextFn));
+        }
+        vm.register_type(key, ty);
+    }
     Ok(())
 }
 
-/// The storage dict of a `Map`/`Set`, created on first use.
+/// The table of a `Map`/`Set`, created on first use.
 #[inline]
-fn storage(rt: &mut Rt, this: Value) -> PyResult<Gc<Dict>> {
-    match Gc::<Dict>::exact(instance::field(rt, this, STORAGE)) {
-        Some(existing) => Ok(existing),
-        None => new_storage(rt, this),
+fn storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !is_map(rt, this) && !is_set(rt, this) {
+        return Err(type_error(rt, "Map/Set method called on an incompatible receiver"));
     }
+    let existing = instance::field(rt, this, STORAGE);
+    if native::get::<Table>(&existing).is_some() {
+        return Ok(existing);
+    }
+    new_storage(rt, this)
 }
 
 #[cold]
-fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Gc<Dict>> {
-    let fresh = dict::new(rt)?;
+fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let ty = registered(rt, &TABLE_TYPE)?;
+    let fresh = native::alloc(rt, ty, Table::default())?;
     instance::set_field(rt, this, STORAGE, fresh);
-    Ok(Gc::<Dict>::exact(fresh).expect("fresh dict"))
+    Ok(fresh)
 }
 
 /// Returns the original method descriptor and lets the caller pass its receiver directly.
@@ -94,16 +139,6 @@ pub(super) fn load_method(rt: &mut Rt, this: Value, key: Value) -> PyResult<Opti
         return Ok(Some(function));
     }
     Ok(None)
-}
-
-/// A `Map`/`Set` key: integral floats fold into ints so `1` and `1.0` meet; `NaN` keeps its
-/// single canonical bit pattern.
-fn key_of(value: Value) -> Value {
-    if value.is_float() {
-        let n = value.as_f64();
-        return super::number_value(if n == 0.0 { 0.0 } else { n });
-    }
-    value
 }
 
 /// A variadic RegExp method taking `self` plus any arguments.
@@ -145,14 +180,14 @@ pub(super) static MAP_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::JsOneArg(map_init)),
     MethodDef::method("get", NativeFn::JsOneArg(map_get)),
     MethodDef::method("set", NativeFn::JsTwoArgs(map_set)),
-    MethodDef::method("has", NativeFn::JsOneArg(map_has)),
-    MethodDef::method("delete", NativeFn::JsOneArg(map_delete)),
-    MethodDef::method("clear", NativeFn::JsNoArgs(map_clear)),
-    MethodDef::method("keys", NativeFn::JsNoArgs(map_keys)),
+    MethodDef::method("has", NativeFn::JsOneArg(collection_has)),
+    MethodDef::method("delete", NativeFn::JsOneArg(collection_delete)),
+    MethodDef::method("clear", NativeFn::JsNoArgs(collection_clear)),
+    MethodDef::method("keys", NativeFn::JsNoArgs(collection_keys)),
     MethodDef::method("values", NativeFn::JsNoArgs(map_values)),
-    MethodDef::method("entries", NativeFn::JsNoArgs(map_entries)),
+    MethodDef::method("entries", NativeFn::JsNoArgs(collection_entries)),
     MethodDef::method("forEach", NativeFn::JsTwoArgs(map_for_each)),
-    MethodDef::method("__iter__", NativeFn::JsNoArgs(map_entries)),
+    MethodDef::method("__iter__", NativeFn::JsNoArgs(collection_entries)),
     MethodDef::method("__len__", NativeFn::NoArgs(size)),
     MethodDef::getter("size", size),
 ];
@@ -164,12 +199,12 @@ fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
             if let (Some(key), Some(value)) = (list::item_at(items, 0), list::item_at(items, 1))
                 && !list::has_holes(items)
             {
-                return dict::setitem(rt, target, key_of(key), value);
+                return store(rt, target, key, value);
             }
             return abi::rooted(rt, 1, |rt, roots| {
                 roots.set(0, lookup_array_index(rt, items, 0)?.unwrap_or(Value::UNDEFINED));
                 let value = lookup_array_index(rt, items, 1)?.unwrap_or(Value::UNDEFINED);
-                dict::setitem(rt, target, key_of(roots[0]), value)
+                store(rt, target, roots[0], value)
             });
         }
         let zero = int_value(0);
@@ -178,86 +213,93 @@ fn map_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
             return abi::rooted(rt, 1, |rt, roots| {
                 roots.set(0, get_elem(rt, entry, zero)?);
                 let value = get_elem(rt, entry, one)?;
-                dict::setitem(rt, target, key_of(roots[0]), value)
+                store(rt, target, roots[0], value)
             });
         }
         let key = container::getitem(rt, entry, zero)?;
         let value = container::getitem(rt, entry, one)?;
-        dict::setitem(rt, target, key_of(key), value)
+        store(rt, target, key, value)
     })?;
     Ok(Value::NONE)
 }
 
+/// Sets `key` to `value` in the table `target`.
+fn store(rt: &mut Rt, target: Value, key: Value, value: Value) -> PyResult<()> {
+    let key = Key::new(rt, key);
+    table::of(&target).set(rt, target, key, value)
+}
+
 fn map_get(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    Ok(dict::lookup(rt, target, key_of(key))?.unwrap_or(Value::UNDEFINED))
+    let key = Key::new(rt, key);
+    Ok(table::of(&target).get(key).unwrap_or(Value::UNDEFINED))
 }
 
 fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    dict::setitem(rt, target, key_of(key), value)?;
+    store(rt, target, key, value)?;
     Ok(this)
 }
 
-fn map_has(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+fn collection_has(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    Ok(Value::from_bool(dict::contains(rt, target, key_of(key))?))
+    let key = Key::new(rt, key);
+    Ok(Value::from_bool(table::of(&target).has(key)))
 }
 
-fn map_delete(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+fn collection_delete(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    Ok(Value::from_bool(dict::remove(rt, target, key_of(key))?.is_some()))
+    let key = Key::new(rt, key);
+    Ok(Value::from_bool(table::of(&target).delete(rt, target, key)))
 }
 
-fn map_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn collection_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    dict::clear(rt, target);
+    table::of(&target).clear(rt, target);
     Ok(Value::UNDEFINED)
 }
 
-/// A list iterator over a snapshot of the entries, projected by `pick`.
-fn entries_iter(
-    rt: &mut Rt,
-    this: Value,
-    mut pick: impl FnMut(&mut Rt, Value, Value) -> PyResult<Value>,
-) -> PyResult<Value> {
-    let target = storage(rt, this)?;
-    let out = list::with_capacity(rt, dict::len(target))?;
-    let mut cursor = 0;
-    while let Some((key, value)) = dict::next_item(target, &mut cursor) {
-        let item = pick(rt, key, value)?;
-        list::append(rt, out, item)?;
-    }
-    list::iter(rt, out)
-}
-
-fn map_keys(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    entries_iter(rt, this, |_, key, _| Ok(key))
+/// `keys()`, and a `Set`'s `values()` and `__iter__`.
+fn collection_keys(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    new_iterator(rt, this, Pick::Keys)
 }
 
 fn map_values(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    entries_iter(rt, this, |_, _, value| Ok(value))
+    new_iterator(rt, this, Pick::Values)
 }
 
-fn map_entries(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    entries_iter(rt, this, |rt, key, value| list::from_slice(rt, &[key, value]))
+/// `entries()`, and a `Map`'s `__iter__`.
+fn collection_entries(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    new_iterator(rt, this, Pick::Entries)
 }
 
 fn map_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> PyResult<Value> {
+    for_each(rt, this, callback, this_arg, "Map.prototype.forEach callback is not a function")
+}
+
+/// `forEach(callback, thisArg)`: `callback(value, key, collection)` for each entry, including
+/// entries added by the callback and excluding the ones it deletes first.
+fn for_each(
+    rt: &mut Rt,
+    this: Value,
+    callback: Value,
+    this_arg: Value,
+    not_callable: &'static str,
+) -> PyResult<Value> {
     if !is_callable(rt, callback) {
-        return Err(type_error(rt, "Map.prototype.forEach callback is not a function"));
+        return Err(type_error(rt, not_callable));
     }
     let target = storage(rt, this)?;
-    let mut cursor = 0;
-    while let Some((key, value)) = dict::next_item(target, &mut cursor) {
+    let mut cursor = Cursor::default();
+    while let Some((key, value)) = table::of(&target).next(&mut cursor) {
         call_this(rt, callback, this_arg, &[value, key, this])?;
     }
     Ok(Value::UNDEFINED)
 }
 
 fn size(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let target = storage(rt, this)?;
-    Ok(int_value(i64::try_from(dict::len(target)).unwrap_or(i64::MAX)))
+    let count = len(rt, this)?;
+    Ok(int_value(i64::try_from(count).unwrap_or(i64::MAX)))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -268,14 +310,14 @@ pub(super) static SET_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(collection_new)),
     MethodDef::method("__init__", NativeFn::JsOneArg(set_init)),
     MethodDef::method("add", NativeFn::JsOneArg(set_add)),
-    MethodDef::method("has", NativeFn::JsOneArg(map_has)),
-    MethodDef::method("delete", NativeFn::JsOneArg(map_delete)),
-    MethodDef::method("clear", NativeFn::JsNoArgs(map_clear)),
-    MethodDef::method("keys", NativeFn::JsNoArgs(map_keys)),
-    MethodDef::method("values", NativeFn::JsNoArgs(map_keys)),
-    MethodDef::method("entries", NativeFn::JsNoArgs(set_entries)),
+    MethodDef::method("has", NativeFn::JsOneArg(collection_has)),
+    MethodDef::method("delete", NativeFn::JsOneArg(collection_delete)),
+    MethodDef::method("clear", NativeFn::JsNoArgs(collection_clear)),
+    MethodDef::method("keys", NativeFn::JsNoArgs(collection_keys)),
+    MethodDef::method("values", NativeFn::JsNoArgs(collection_keys)),
+    MethodDef::method("entries", NativeFn::JsNoArgs(collection_entries)),
     MethodDef::method("forEach", NativeFn::JsTwoArgs(set_for_each)),
-    MethodDef::method("__iter__", NativeFn::JsNoArgs(map_keys)),
+    MethodDef::method("__iter__", NativeFn::JsNoArgs(collection_keys)),
     MethodDef::method("__len__", NativeFn::NoArgs(size)),
     MethodDef::getter("size", size),
 ];
@@ -283,33 +325,110 @@ pub(super) static SET_METHODS: &[MethodDef] = &[
 fn set_init(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
     for_each_item(rt, iterable, |rt, item| {
-        let key = key_of(item);
-        dict::setitem(rt, target, key, key)
+        let key = Key::new(rt, item);
+        table::of(&target).set(rt, target, key, key.value())
     })?;
     Ok(Value::NONE)
 }
 
 fn set_add(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let key = key_of(key);
-    dict::setdefault(rt, target, key, key)?;
+    let key = Key::new(rt, key);
+    table::of(&target).set(rt, target, key, key.value())?;
     Ok(this)
 }
 
-fn set_entries(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    entries_iter(rt, this, |rt, key, _| list::from_slice(rt, &[key, key]))
+fn set_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> PyResult<Value> {
+    for_each(rt, this, callback, this_arg, "Set.prototype.forEach callback is not a function")
 }
 
-fn set_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> PyResult<Value> {
-    if !is_callable(rt, callback) {
-        return Err(type_error(rt, "Set.prototype.forEach callback is not a function"));
+// ---------------------------------------------------------------------------------------
+// Iterators.
+// ---------------------------------------------------------------------------------------
+
+/// What an iterator yields per entry.
+#[derive(Clone, Copy)]
+enum Pick {
+    Keys,
+    Values,
+    Entries,
+}
+
+/// A live `Map`/`Set` iterator: it sees entries added before it reaches them and skips
+/// deleted ones; once exhausted it stays done.
+struct Iter {
+    table: Value,
+    pick: Pick,
+    cursor: Cell<Cursor>,
+    done: Cell<bool>,
+}
+
+// SAFETY: `trace` reports the only GC edge, the table, which is never reassigned; the cells
+// hold plain data; dropping frees nothing.
+unsafe impl NativeObject for Iter {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.value(self.table);
     }
+}
+
+static ITERATOR_METHODS: &[MethodDef] = &[
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterator_iter)),
+    MethodDef::method("__next__", NativeFn::NoArgs(iterator_dunder_next)),
+    MethodDef::method("next", NativeFn::NoArgs(iterator_next)),
+];
+
+fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Value> {
     let target = storage(rt, this)?;
-    let mut cursor = 0;
-    while let Some((key, _)) = dict::next_item(target, &mut cursor) {
-        call_this(rt, callback, this_arg, &[key, key, this])?;
+    let key = if is_map(rt, this) { &MAP_ITERATOR_TYPE } else { &SET_ITERATOR_TYPE };
+    let ty = registered(rt, key)?;
+    let iterator = Iter { table: target, pick, cursor: Cell::new(Cursor::default()), done: Cell::new(false) };
+    native::alloc(rt, ty, iterator)
+}
+
+/// The iterator payload of `this`.
+fn iterator_of<'v>(rt: &mut Rt, this: &'v Value) -> PyResult<&'v Iter> {
+    native::get::<Iter>(this).ok_or_else(|| type_error(rt, "not a Map or Set iterator"))
+}
+
+fn iterator_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    iterator_of(rt, &this)?;
+    Ok(this)
+}
+
+/// The iterator's next item, `None` once exhausted.
+fn iterator_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    let iterator = iterator_of(rt, &this)?;
+    if iterator.done.get() {
+        return Ok(None);
     }
-    Ok(Value::UNDEFINED)
+    let mut cursor = iterator.cursor.get();
+    let Some((key, value)) = table::of(&iterator.table).next(&mut cursor) else {
+        iterator.done.set(true);
+        return Ok(None);
+    };
+    iterator.cursor.set(cursor);
+    Ok(Some(match iterator.pick {
+        Pick::Keys => key,
+        Pick::Values => value,
+        Pick::Entries => list::from_slice(rt, &[key, value])?,
+    }))
+}
+
+fn iterator_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    match iterator_step(rt, this)? {
+        Some(item) => Ok(item),
+        None => Err(rt.raise(Exc::StopIteration, ErrArg::Empty)),
+    }
+}
+
+/// JS `next()`: a `{ value, done }` result.
+fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let item = iterator_step(rt, this)?;
+    let result = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(result).expect("fresh dict");
+    put(rt, storage, "value", item.unwrap_or(Value::UNDEFINED))?;
+    put(rt, storage, "done", Value::from_bool(item.is_none()))?;
+    Ok(result)
 }
 
 /// Whether `value` is a JS `Map`.
@@ -322,42 +441,57 @@ pub fn is_set(rt: &Rt, value: Value) -> bool {
     is_js_instance(rt, value, &JS_SET_TYPE)
 }
 
-/// The storage dict of a `Map`/`Set` (for `console.log` and `JSON`).
-pub fn entries_of(rt: &mut Rt, value: Value) -> PyResult<Gc<Dict>> {
-    storage(rt, value)
+/// The entry of a `Map`/`Set` at `cursor` (`(key, value)`; a `Set` reports each member as
+/// both), advancing it; entries added or deleted between calls are seen as iteration does.
+///
+/// # Errors
+/// `TypeError` when `collection` is not a `Map` or `Set`; allocation failure of the table.
+pub fn next_entry(rt: &mut Rt, collection: Value, cursor: &mut Cursor) -> PyResult<Option<(Value, Value)>> {
+    let target = storage(rt, collection)?;
+    Ok(table::of(&target).next(cursor))
 }
 
-// The trace operations share the interpreter's normalization but refuse before
-// running Python hash/equality or mutating a collection with an unsupported key.
-pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Gc<Dict>> {
+/// The number of entries of a `Map`/`Set`.
+///
+/// # Errors
+/// `TypeError` when `collection` is not a `Map` or `Set`; allocation failure of the table.
+pub fn len(rt: &mut Rt, collection: Value) -> PyResult<usize> {
+    let target = storage(rt, collection)?;
+    Ok(table::of(&target).len())
+}
+
+// The trace operations share the interpreter's tables and key normalization; they decline
+// only a key whose normalization would need a fallible bigint conversion.
+pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     let key = if map { &JS_MAP_TYPE } else { &JS_SET_TYPE };
-    if super::type_rt(rt, key)? != rt.type_of(this) {
+    if type_rt(rt, key)? != rt.type_of(this) {
         return None;
     }
     // SAFETY: the exact collection type has a trailing storage field.
-    Gc::<Dict>::exact(unsafe { instance::field_unchecked(this, STORAGE) })
+    let storage = unsafe { instance::field_unchecked(this, STORAGE) };
+    native::get::<Table>(&storage).is_some().then_some(storage)
 }
 
-pub(super) fn trace_probe(rt: &Rt, storage: Gc<Dict>, key: Value) -> Option<Option<Value>> {
-    dict::lookup_fast(rt, storage, key_of(key))
+pub(super) fn trace_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
+    Key::fast(rt, key).map(|key| table::of(&storage).get(key))
 }
 
 pub(super) fn trace_store(
     rt: &mut Rt,
-    storage: Gc<Dict>,
+    storage: Value,
     key: Value,
     value: Option<Value>,
 ) -> Option<PyResult<()>> {
-    let key = key_of(key);
-    match value {
-        Some(value) => dict::set_fast(rt, storage, key, value),
-        None => dict::setdefault_fast(rt, storage, key, key).map(|result| result.map(drop)),
-    }
+    let key = Key::fast(rt, key)?;
+    let value = value.unwrap_or(key.value());
+    Some(table::of(&storage).set(rt, storage, key, value))
 }
 
-pub(super) fn trace_delete(rt: &mut Rt, storage: Gc<Dict>, key: Value) -> Option<bool> {
-    dict::remove_fast(rt, storage, key_of(key))
+pub(super) fn trace_delete(rt: &mut Rt, storage: Value, key: Value) -> Option<bool> {
+    let key = Key::fast(rt, key)?;
+    Some(table::of(&storage).delete(rt, storage, key))
 }
+
 
 // ---------------------------------------------------------------------------------------
 // RegExp.

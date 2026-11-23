@@ -24,6 +24,7 @@ static REGISTRY: StateKey = StateKey::new("js.Symbol.registry");
 static DISPOSE: StateKey = StateKey::new("js.Symbol.dispose");
 static ASYNC_DISPOSE: StateKey = StateKey::new("js.Symbol.asyncDispose");
 static TO_STRING_TAG: StateKey = StateKey::new("js.Symbol.toStringTag");
+static TO_PRIMITIVE: StateKey = StateKey::new("js.Symbol.toPrimitive");
 static ITERATOR: StateKey = StateKey::new("js.Symbol.iterator");
 static ASYNC_ITERATOR: StateKey = StateKey::new("js.Symbol.asyncIterator");
 struct SymbolValue {
@@ -76,6 +77,11 @@ pub(super) fn iterator(rt: &Rt, asynchronous: bool) -> Value {
     )
 }
 
+/// The key consulted by JavaScript coercions on objects.
+pub(super) fn to_primitive(rt: &Rt) -> Value {
+    state_rt(rt, &TO_PRIMITIVE)
+}
+
 /// The key consulted by `Object.prototype.toString`.
 pub(super) fn to_string_tag(rt: &Rt) -> Value {
     state_rt(rt, &TO_STRING_TAG)
@@ -110,6 +116,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
             "dispose" => vm_of(rt).set_state(&DISPOSE, symbol),
             "asyncDispose" => vm_of(rt).set_state(&ASYNC_DISPOSE, symbol),
             "toStringTag" => vm_of(rt).set_state(&TO_STRING_TAG, symbol),
+            "toPrimitive" => vm_of(rt).set_state(&TO_PRIMITIVE, symbol),
             "iterator" => vm_of(rt).set_state(&ITERATOR, symbol),
             "asyncIterator" => vm_of(rt).set_state(&ASYNC_ITERATOR, symbol),
             _ => {}

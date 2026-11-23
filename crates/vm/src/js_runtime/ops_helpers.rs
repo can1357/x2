@@ -25,9 +25,8 @@ use super::{
     JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY,
     JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE,
     JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, arguments, bigint, binds_receiver,
-    call_this, globals, int_value, is_callable, is_proto_dict, name, new_str, number_value,
-    object_literal, promise, proto_dict_proto, rust_text, state_rt, str_is, symbols, type_error,
-    type_rt, utf16_units,
+    call_this, globals, int_value, is_callable, name, new_str, number_value, promise, properties,
+    rust_text, state_rt, str_is, symbols, type_error, type_rt, utf16_units,
 };
 use crate::state::VmThread;
 
@@ -140,7 +139,7 @@ pub fn js_to_number(rt: &mut Rt, val: Value) -> PyResult<f64> {
     if let Some(f) = float::value(rt, val) {
         return Ok(f);
     }
-    let primitive = to_primitive(rt, val, false)?;
+    let primitive = to_primitive(rt, val, PrimitiveHint::Number)?;
     js_to_number(rt, primitive)
 }
 
@@ -157,7 +156,7 @@ fn to_numeric(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if let Some(number) = float::value(rt, value) {
         return Ok(Value::from_f64(number));
     }
-    let primitive = to_primitive(rt, value, false)?;
+    let primitive = to_primitive(rt, value, PrimitiveHint::Number)?;
     if is_numeric(primitive) {
         return Ok(primitive);
     }
@@ -263,12 +262,8 @@ pub fn js_to_string(rt: &mut Rt, val: Value) -> PyResult<Value> {
         v if let Some(n) = bigint::integer(v) => new_str(rt, &int::decimal_text(n)),
         v if symbols::is_symbol(rt, v) => Err(type_error(rt, "Cannot convert a Symbol value to a string")),
         v => {
-            let primitive = to_primitive(rt, v, true)?;
-            if is_primitive(primitive) || symbols::is_symbol(rt, primitive) {
-                js_to_string(rt, primitive)
-            } else {
-                repr::to_str(rt, v)
-            }
+            let primitive = to_primitive(rt, v, PrimitiveHint::String)?;
+            js_to_string(rt, primitive)
         }
     }
 }
@@ -279,12 +274,53 @@ pub fn to_text(rt: &mut Rt, val: Value) -> PyResult<String> {
     Ok(Gc::<Str>::exact(text).map_or_else(String::new, rust_text))
 }
 
-/// `ToPrimitive` (`hint_string` for the string hint, else number/default).
-pub fn to_primitive(rt: &mut Rt, val: Value, hint_string: bool) -> PyResult<Value> {
+/// The preferred result type for a JavaScript object conversion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrimitiveHint {
+    Default,
+    Number,
+    String,
+}
+
+impl PrimitiveHint {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Number => "number",
+            Self::String => "string",
+        }
+    }
+}
+
+/// `ToPrimitive`, including an object's well-known `Symbol.toPrimitive` hook.
+pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyResult<Value> {
     if is_primitive(val) || symbols::is_symbol(rt, val) {
         return Ok(val);
     }
-    let order: [&'static str; 2] = if hint_string { ["toString", "valueOf"] } else { ["valueOf", "toString"] };
+    let key = symbols::to_primitive(rt);
+    if !key.is_unbound() {
+        let method = get_prop(rt, val, key)?;
+        if !method.is_undefined() && !method.is_none() {
+            if !is_callable(rt, method) {
+                return Err(type_error(rt, "Symbol.toPrimitive is not callable"));
+            }
+            // A getter may have produced the only reference to `method`.
+            let result = abi::rooted(rt, 1, |rt, roots| {
+                roots.set(0, method);
+                let hint = name(rt, hint.name())?;
+                call_this(rt, method, val, &[hint])
+            })?;
+            if is_primitive(result) || symbols::is_symbol(rt, result) {
+                return Ok(result);
+            }
+            return Err(type_error(rt, "Cannot convert object to primitive value"));
+        }
+    }
+    let order = if hint == PrimitiveHint::String {
+        ["toString", "valueOf"]
+    } else {
+        ["valueOf", "toString"]
+    };
     let base_exception = rt.ty(BuiltinType::BaseException);
     let is_python_object = !val.is_dict() && !val.is_list() && Gc::<Dict>::downcast(val).is_none();
     for method in order {
@@ -433,15 +469,15 @@ pub fn js_abstract_eq(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
     }
     if symbols::is_symbol(rt, a) || symbols::is_symbol(rt, b) {
         if symbols::is_symbol(rt, a) && !is_primitive(b) && !symbols::is_symbol(rt, b) {
-            return Ok(a == to_primitive(rt, b, false)?);
+            return Ok(a == to_primitive(rt, b, PrimitiveHint::Default)?);
         }
         if symbols::is_symbol(rt, b) && !is_primitive(a) && !symbols::is_symbol(rt, a) {
-            return Ok(to_primitive(rt, a, false)? == b);
+            return Ok(to_primitive(rt, a, PrimitiveHint::Default)? == b);
         }
         return Ok(a == b);
     }
     if bigint::integer(a).is_some() || bigint::integer(b).is_some() {
-        return with_primitives(rt, a, b, |rt, a, b| {
+        return with_primitives(rt, PrimitiveHint::Default, a, b, |rt, a, b| {
             if symbols::is_symbol(rt, a) || symbols::is_symbol(rt, b) {
                 return Ok(false);
             }
@@ -464,7 +500,7 @@ pub fn js_abstract_eq(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
         let x = js_to_number(rt, object)?;
         return Ok(x == if primitive.as_bool() { 1.0 } else { 0.0 });
     }
-    let converted = to_primitive(rt, object, false)?;
+    let converted = to_primitive(rt, object, PrimitiveHint::Default)?;
     js_abstract_eq(rt, converted, primitive)
 }
 
@@ -481,28 +517,29 @@ fn compare_lt(rt: &mut Rt, a: Value, b: Value, reverse: bool) -> PyResult<Option
     if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
         return Ok((!x.is_nan() && !y.is_nan()).then_some(if reverse { y < x } else { x < y }));
     }
-    with_primitives(rt, a, b, |rt, first, second| {
+    with_primitives(rt, PrimitiveHint::Number, a, b, |rt, first, second| {
         let (pa, pb) = if reverse { (second, first) } else { (first, second) };
         compare_primitives_lt(rt, pa, pb)
     })
 }
 
-/// `ToPrimitive` (number hint) of `a` then `b`, then `op` on the results. A primitive
+/// `ToPrimitive` (`hint`) of `a` then `b`, then `op` on the results. A primitive
 /// produced by user `valueOf`/`toString` stays rooted until `op` returns, since the other
 /// conversion and BigInt or string work can collect.
 fn with_primitives<R>(
     rt: &mut Rt,
+    hint: PrimitiveHint,
     a: Value,
     b: Value,
     op: impl FnOnce(&mut Rt, Value, Value) -> PyResult<R>,
 ) -> PyResult<R> {
-    let first = to_primitive(rt, a, false)?;
+    let first = to_primitive(rt, a, hint)?;
     if !(first.is_heap() && first != a) && is_primitive(b) {
         return op(rt, first, b);
     }
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, first);
-        let second = to_primitive(rt, b, false)?;
+        let second = to_primitive(rt, b, hint)?;
         roots.set(1, second);
         op(rt, first, second)
     })
@@ -549,7 +586,7 @@ pub fn binop(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
         JS_OP_ADD => add(rt, a, b),
         JS_OP_SUB | JS_OP_MUL | JS_OP_DIV | JS_OP_MOD | JS_OP_POW => arithmetic(rt, op, a, b),
         JS_OP_BITAND | JS_OP_BITOR | JS_OP_BITXOR | JS_OP_SHL | JS_OP_SHR | JS_OP_USHR => {
-            with_primitives(rt, a, b, |rt, a, b| {
+            with_primitives(rt, PrimitiveHint::Number, a, b, |rt, a, b| {
                 let (x, y) = (bigint::integer(a), bigint::integer(b));
                 if x.is_some() || y.is_some() {
                     return bigint::arithmetic(rt, op, x, y);
@@ -595,7 +632,7 @@ fn add(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
     if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
         return Ok(Value::from_f64(x + y));
     }
-    with_primitives(rt, a, b, |rt, pa, pb| {
+    with_primitives(rt, PrimitiveHint::Default, a, b, |rt, pa, pb| {
         if pa.is_str() || pb.is_str() {
             let left = js_to_string(rt, pa)?;
             let right = js_to_string(rt, pb)?;
@@ -642,7 +679,7 @@ fn arithmetic(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
             return Ok(value);
         }
     }
-    with_primitives(rt, a, b, |rt, a, b| {
+    with_primitives(rt, PrimitiveHint::Number, a, b, |rt, a, b| {
         let (x, y) = (bigint::integer(a), bigint::integer(b));
         if x.is_some() || y.is_some() {
             return bigint::arithmetic(rt, op, x, y);
@@ -684,7 +721,7 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
             if val.is_float() {
                 return Ok(Value::from_f64(-val.as_f64()));
             }
-            let primitive = to_primitive(rt, val, false)?;
+            let primitive = to_primitive(rt, val, PrimitiveHint::Number)?;
             with_converted(rt, val, primitive, |rt, primitive| {
                 if let Some(n) = bigint::integer(primitive) {
                     return bigint::unary(rt, UnaryOp::Neg, n);
@@ -693,7 +730,7 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
             })
         }
         JS_UNARY_BITNOT => {
-            let primitive = to_primitive(rt, val, false)?;
+            let primitive = to_primitive(rt, val, PrimitiveHint::Number)?;
             with_converted(rt, val, primitive, |rt, primitive| {
                 if let Some(n) = bigint::integer(primitive) {
                     return bigint::unary(rt, UnaryOp::Invert, n);
@@ -752,6 +789,10 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     if is_primitive(obj) || symbols::is_symbol(rt, obj) {
         return Err(type_error(rt, "Right-hand side of 'in' is not an object"));
     }
+    if Gc::<Dict>::downcast(obj).is_some() {
+        let key = properties::key(rt, key)?;
+        return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some());
+    }
     let array = Gc::<List>::exact(obj);
     if array.is_some() && super::control::is_iterator_key(rt, key) {
         return Ok(super::control::iterator_property(rt, obj)?.is_some());
@@ -786,9 +827,6 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         return Ok(lookup_chain(rt, proto, obj, text, false)?.is_some());
     }
     let key = js_to_string(rt, key)?;
-    if Gc::<Dict>::downcast(obj).is_some() {
-        return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some());
-    }
     if let Some(found) = super::class_prototype::has_property(rt, obj, key)? {
         return Ok(found);
     }
@@ -888,15 +926,8 @@ fn function_flags(ctor: Value) -> compiler::CodeFlags {
 }
 
 fn instance_prototype(rt: &Rt, value: Value) -> Value {
-    if is_proto_dict(rt, value) {
-        return proto_dict_proto(rt, value);
-    }
-    let root = state_rt(rt, &JS_OBJECT_PROTO_KEY);
-    if value == root {
-        return Value::NONE;
-    }
-    if Gc::<Dict>::downcast(value).is_some() {
-        return root;
+    if let Some(storage) = Gc::<Dict>::downcast(value) {
+        return properties::prototype_or_default(rt, storage);
     }
     if Gc::<List>::exact(value).is_some() {
         return state_rt(rt, &JS_ARRAY_PROTO_KEY);
@@ -967,8 +998,7 @@ pub(super) fn property_index(key: Gc<Str>) -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
-/// Looks `key` up in `start` and its prototype chain: own entries of each dict, the
-/// `[[Prototype]]` field of `JsProtoDict`s, then `Object.prototype` after a plain dict.
+/// Looks `key` up in `start` and its prototype chain; accessor receivers remain `start`.
 /// Non-dict prototypes (classes, instances) answer through Python attribute lookup.
 pub fn chain_lookup(rt: &mut Rt, start: Value, key: Value) -> PyResult<Option<Value>> {
     lookup_chain(rt, start, start, key, true)
@@ -984,8 +1014,9 @@ pub(crate) fn lookup_array_index(rt: &mut Rt, items: Gc<List>, index: usize) -> 
     lookup_chain(rt, proto, items.value(rt), key, true)
 }
 
+/// Looks `key` up from `start` along the prototype chain; getters run against `receiver`.
+/// `read` false reports presence only (`HasProperty`) and never calls a getter.
 pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
-    let object_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
     let mut current = start;
     for _ in 0..MAX_CHAIN {
         if current.is_none() || current.is_undefined() || current.is_unbound() {
@@ -1001,20 +1032,10 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
                 attribute::getattr_opt(rt, current, key)
             };
         };
-        if let Some(value) = dict::lookup(rt, storage, key)? {
-            return if read {
-                object_literal::read_property(rt, current, receiver, key, value).map(Some)
-            } else {
-                Ok(Some(value))
-            };
+        if let Some(property) = properties::own(rt, storage, key)? {
+            return if read { property.read(rt, receiver).map(Some) } else { Ok(Some(Value::TRUE)) };
         }
-        if is_proto_dict(rt, current) {
-            current = proto_dict_proto(rt, current);
-        } else if current == object_proto {
-            return Ok(None);
-        } else {
-            current = object_proto;
-        }
+        current = properties::prototype_or_default(rt, storage);
     }
     Err(type_error(rt, "Cyclic __proto__ value"))
 }
@@ -1022,6 +1043,9 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
 /// The symbol-keyed property `key` of `obj`; `read` runs accessors (`Get`), else it only
 /// reports presence (`HasProperty`).
 fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
+    if let Some(proto) = super::iterators::instance_proto(rt, obj) {
+        return lookup_chain(rt, proto, obj, key, read);
+    }
     if Gc::<Dict>::downcast(obj).is_some() {
         return lookup_chain(rt, obj, obj, key, read);
     }
@@ -1155,6 +1179,35 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
         if str_is(t, "name") {
             return Ok(func.field(crate::function::FunctionField::Name));
         }
+        if str_is(t, "prototype") {
+            let code = func.code();
+            let async_gen = code.has_flags(compiler::CodeFlags::ASYNC_GENERATOR);
+            if async_gen || code.has_flags(compiler::CodeFlags::GENERATOR) {
+                let proto = super::iterators::generator_proto(rt, async_gen);
+                let object = properties::create(rt, proto)?;
+                attribute::setattr(rt, obj, key, object)?;
+                return Ok(object);
+            }
+        }
+    }
+    if let Some(t) = text
+        && str_is(t, "length")
+        && let Some(def) = objects::descr::native_def(obj)
+    {
+        let body = match def.kind {
+            objects::typeobj::MethodKind::Method(body)
+            | objects::typeobj::MethodKind::StaticMethod(body)
+            | objects::typeobj::MethodKind::ClassMethod(body) => Some(body),
+            _ => None,
+        };
+        if let Some(body) = body {
+            let arity = match body {
+                objects::NativeFn::OneArg(_) => 1,
+                objects::NativeFn::Positional { min, .. } => i64::from(min),
+                _ => 0,
+            };
+            return Ok(int_value(arity));
+        }
     }
     if is_callable(rt, obj) {
         let proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
@@ -1207,7 +1260,7 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
         return Ok(());
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        return object_literal::set_dict_property(rt, storage, obj, key, val);
+        return properties::set(rt, storage, key, val);
     }
     if is_primitive(obj) || symbols::is_symbol(rt, obj) {
         return Ok(());
@@ -1218,10 +1271,11 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
 /// Ordinary `[[Set]]` of a non-symbol key, below the typed-array hook (which falls back
 /// here, so this must never call back into it).
 pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
-    let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        return object_literal::set_dict_property(rt, storage, obj, key, val);
+        let key = properties::key(rt, key)?;
+        return properties::set(rt, storage, key, val);
     }
+    let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     let text = Gc::<Str>::exact(key);
     if let Some(items) = Gc::<List>::exact(obj) {
         if text.is_some_and(|t| str_is(t, "length")) {
@@ -1404,16 +1458,16 @@ pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
         return get_ordinary_prop(rt, obj, key);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        let text = js_to_string(rt, key)?;
-        if let Some(value) = dict::lookup(rt, storage, text)? {
-            return object_literal::read_property(rt, obj, obj, text, value);
+        let property = properties::key(rt, key)?;
+        if let Some(own) = properties::own(rt, storage, property)? {
+            return own.read(rt, obj);
         }
         if !key.is_str() && is_primitive(key) && !key.is_undefined()
             && let Some(value) = dict::lookup(rt, storage, key)?
         {
             return Ok(value);
         }
-        return get_ordinary_prop(rt, obj, text);
+        return get_prop(rt, obj, property);
     }
     if let Some(text) = Gc::<Str>::exact(obj) {
         if let Some(index) = array_index(rt, key)? {
@@ -1467,9 +1521,8 @@ pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()>
         }
         return set_ordinary_prop(rt, obj, key, val);
     }
-    if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        let text = js_to_string(rt, key)?;
-        return object_literal::set_dict_property(rt, storage, obj, text, val);
+    if Gc::<Dict>::downcast(obj).is_some() {
+        return set_ordinary_prop(rt, obj, key, val);
     }
     if is_primitive(obj) {
         return set_ordinary_prop(rt, obj, key, val);

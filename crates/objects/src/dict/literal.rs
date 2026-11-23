@@ -316,11 +316,15 @@ pub fn new_dynamic_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
 }
 
 /// Inline receivers with a spare word. A watched/lazy or JIT-dependent dict takes the
-/// normal mutation path; the leaf transition neither invokes callbacks nor allocates.
+/// normal mutation path, as does every receiver carrying [`super::MODE_METADATA`]:
+/// attaching descriptors materializes the literal, which clears the shape this leaf
+/// requires. The leaf transition neither invokes callbacks nor allocates.
 #[inline]
 pub(super) fn can_transition(dict: Gc<Dict>) -> bool {
     dict.shape.get() != 0
-        && dict.mode.get() & (MODE_INLINE | super::MODE_JIT | super::MODE_WATCHED) == MODE_INLINE
+        && dict.mode.get()
+            & (MODE_INLINE | super::MODE_JIT | super::MODE_WATCHED | super::MODE_METADATA)
+            == MODE_INLINE
         && dict.used() < dict.header().aux() as usize
 }
 
