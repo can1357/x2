@@ -37,6 +37,96 @@ fn run(vm: &mut VmThread, source: &str) -> abi::Value {
 }
 
 #[test]
+fn incremental_search_uses_python_code_points_and_current_end() {
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    run(
+        interp.main_context_mut(),
+        r"
+import re
+assert re.compile('').stream().matched is True
+pattern = re.compile(r'.\udfff\U0001f34e$')
+s = pattern.stream()
+for chunk, expected in [('noise', False), (chr(0xd800), False), ('', False),
+                        (chr(0xdfff), False), (chr(0x1f34e), True), ('\n', True), ('x', False)]:
+    assert s.push(chunk) is None
+    assert s.matched is expected
+try:
+    s.matched = True
+except AttributeError:
+    pass
+else:
+    raise AssertionError('matched must be read-only')
+",
+    );
+}
+
+#[test]
+fn incremental_search_scopes_buffer_borrows_and_checks_chunk_type() {
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    run(
+        interp.main_context_mut(),
+        r"
+import re
+s = re.compile(br'a\xffb\Z').stream()
+backing = bytearray(b'\xff')
+class Source:
+    def __buffer__(self, flags):
+        s.push(b'a')
+        return memoryview(backing)
+    def __release_buffer__(self, view):
+        view.release()
+        s.push(b'b')
+assert s.push(Source()) is None
+assert s.matched is True
+backing.extend(b'no outstanding export')
+for stream, chunk in [(s, ''), (re.compile('').stream(), b''), (s, 12)]:
+    try:
+        stream.push(chunk)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('accepted incompatible chunk')
+assert s.matched is True
+s.push(memoryview(bytearray(b'x')))
+assert s.matched is False
+",
+    );
+}
+
+#[test]
+fn incremental_search_declines_unsupported_and_noncanonical_sre() {
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::Off);
+    run(
+        interp.main_context_mut(),
+        r"
+import _sre, re
+conditional = re.compile(r'(a)?(?(1)\x0f.)')
+# Structurally valid for _sre.compile but not emitted by re: early SUCCESS,
+# or a REPEAT_ONE body containing more than one unit before its terminator.
+early = _sre.compile(None, 0, [1, 16, 97, 1], 0, {}, ())
+multi = _sre.compile(None, 0, [24, 8, 1, 1, 16, 97, 16, 98, 1, 1], 0, {}, ())
+for pattern in [re.compile(r'(a)\1'), re.compile(r'(?=a)a'), conditional, early, multi,
+                re.compile('(' * 80 + 'a' + ')' * 80)]:
+    try:
+        pattern.stream()
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError('unexpected streaming support')
+assert conditional.fullmatch('a\x0fx') is not None
+untyped = _sre.compile(None, 0, [16, 97, 1], 0, {}, ()).stream()
+untyped.push('a')
+try:
+    untyped.push(b'a')
+except TypeError:
+    pass
+else:
+    raise AssertionError('changed subject type after first push')
+",
+    );
+}
+
+#[test]
 fn object_api_empty_progression_replacement_and_errors() {
     let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
     let vm = interp.main_context_mut();

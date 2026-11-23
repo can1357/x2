@@ -1,5 +1,7 @@
 //! CPython 3.15 SRE bytecode, pattern objects, matches and replacement templates.
 
+use core::cell::{Cell, RefCell};
+
 use abi::Value;
 use objects::runtime::try_rooted;
 use objects::typeops::{self, StaticTypeSpec};
@@ -11,8 +13,8 @@ use objects::{
 use vm::{TypeKey, VmThread};
 
 mod engine;
+mod jit;
 mod prefix;
-mod sieve;
 mod validate;
 use engine::{Hit, Mode};
 
@@ -22,6 +24,7 @@ pub static PATTERN_TYPE: TypeKey = TypeKey::new("re.Pattern");
 pub static MATCH_TYPE: TypeKey = TypeKey::new("re.Match");
 /// Registry identity of `_sre.SRE_Scanner`.
 pub static SCANNER_TYPE: TypeKey = TypeKey::new("_sre.SRE_Scanner");
+static STREAM_TYPE: TypeKey = TypeKey::new("_sre.SRE_Stream");
 /// Registry identity of the private replacement-template type.
 pub static TEMPLATE_TYPE: TypeKey = TypeKey::new("_sre.SRE_Template");
 /// Private registered namespace holding the module's lazily resolved template compiler.
@@ -47,14 +50,19 @@ const S_ADVANCE: usize = 5;
 const S_DONE: usize = 6;
 const S_BUSY: usize = 7;
 const S_EXPORT: usize = 8;
+const STREAM_PATTERN: usize = 0;
 
 struct PatternData {
     code: Vec<u32>,
     code_hash: i64,
     prefix: Option<prefix::Prefix>,
+    /// Lazily built JIT-backed regex engine (translated from validated SRE bytecode).
+    jit: std::sync::OnceLock<Option<regex::CompiledRegex>>,
+    /// Number of match invocations seen so far; triggers lazy JIT compilation once warm.
+    uses: core::cell::Cell<u32>,
 }
 
-// SAFETY: the bytecode and search prefix own only scalar Rust storage, with no GC edges.
+// SAFETY: the bytecode, prefix, and CompiledRegex own only scalar/native Rust storage, with no GC edges.
 unsafe impl native::NativeObject for PatternData {
     fn external_bytes(&self) -> usize {
         self.code.capacity() * size_of::<u32>()
@@ -83,6 +91,21 @@ impl Code<'_> {
         } else {
             0
         }
+    }
+}
+
+struct StreamData {
+    cursor: RefCell<regex::RegexStream>,
+    // _sre.compile(None, ...) has no declared subject kind. Pin it on the first push.
+    untyped_bytes: Cell<Option<bool>>,
+}
+
+// SAFETY: the stream owns only native program and cursor state. Its pattern edge
+// lives in the traced STREAM_PATTERN field, and chunks are never retained.
+unsafe impl native::NativeObject for StreamData {
+    fn external_bytes(&self) -> usize {
+        // The cursor allocates its entire workspace at construction.
+        self.cursor.borrow().external_bytes()
     }
 }
 
@@ -321,6 +344,77 @@ fn subject_mismatch(rt: &Rt, pattern: Value, is_bytes: bool) -> Option<&'static 
         (false, false) => Some("cannot use a bytes pattern on a string-like object"),
         _ => None,
     }
+}
+
+fn pattern_stream(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let data = compiled(&this);
+    let groups = integer(field(rt, this, P_GROUPS));
+    let stream = data
+        .jit
+        .get_or_init(|| jit::compile_sre(Code(&data.code), groups))
+        .as_ref()
+        .and_then(|regex| regex.stream(false))
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::NotImplementedError,
+                "pattern does not support streaming search",
+            )
+        })?;
+    // SAFETY: this method runs in the VM owning the runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ty = vm.registered_type(&STREAM_TYPE).expect("SRE initialized");
+    let result = native::alloc(
+        &mut vm.rt,
+        ty,
+        StreamData {
+            cursor: RefCell::new(stream),
+            untyped_bytes: Cell::new(None),
+        },
+    )?;
+    set(&vm.rt, result, STREAM_PATTERN, this);
+    Ok(result)
+}
+
+fn stream_push(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Value> {
+    let pattern = field(rt, this, STREAM_PATTERN);
+    // Acquisition and release can call Python (including push on this same stream).
+    // Borrow the cursor only inside the native-only interval between them.
+    with_checked_subject(rt, pattern, chunk, |rt, subject| {
+        let data = native::get::<StreamData>(&this).expect("SRE stream");
+        if field(rt, pattern, P_PATTERN).is_none() {
+            let bytes = subject.is_bytes();
+            match data.untyped_bytes.get() {
+                Some(kind) if kind != bytes => {
+                    return Err(rt.raise(Exc::TypeError, "cannot mix str and bytes-like chunks"));
+                }
+                None => data.untyped_bytes.set(Some(bytes)),
+                Some(_) => {}
+            }
+        }
+        let mut cursor = data.cursor.borrow_mut();
+        match subject {
+            Subject::Text(text) => {
+                // Dispatch once per chunk. UCS-2 units are Python code points, not UTF-16.
+                if let Some(units) = string::narrow_units(text) {
+                    cursor.push_bytes(units);
+                } else if let Some(units) = string::ucs2_units(text) {
+                    cursor.push_points(units.iter().copied().map(u32::from));
+                } else {
+                    let units = string::ucs4_units(text).expect("wide Python str");
+                    cursor.push_points(units.iter().copied());
+                }
+            }
+            Subject::Bytes(_) | Subject::Export(_) => {
+                cursor.push_bytes(subject.narrow(rt).expect("bytes-like subject"));
+            }
+        }
+        Ok(Value::NONE)
+    })
+}
+
+fn stream_matched(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let data = native::get::<StreamData>(&this).expect("SRE stream");
+    Ok(boolean(data.cursor.borrow().matched()))
 }
 
 fn with_checked_subject(
@@ -1561,6 +1655,8 @@ fn compile(rt: &mut Rt, _this: Value, args: &[Value], names: Value) -> PyResult<
             prefix: prefix::Prefix::compile(Code(&words), groups as usize),
             code: words,
             code_hash,
+            jit: std::sync::OnceLock::new(),
+            uses: core::cell::Cell::new(0),
         },
     )?;
     let rt = &mut vm.rt;
@@ -1657,6 +1753,9 @@ static PATTERN_METHODS: &[MethodDef] = &[
     MethodDef::method("findall", NativeFn::Keywords(pattern_findall)),
     MethodDef::method("finditer", NativeFn::Keywords(pattern_finditer)),
     MethodDef::method("scanner", NativeFn::Keywords(pattern_scanner)),
+    MethodDef::method("stream", NativeFn::NoArgs(pattern_stream)).with_doc(
+        "stream($self, /)\n--\n\nStart an incremental search, or raise NotImplementedError if unsupported.",
+    ),
     MethodDef::method("split", NativeFn::Keywords(pattern_split)),
     MethodDef::method("sub", NativeFn::Keywords(pattern_sub)),
     MethodDef::method("subn", NativeFn::Keywords(pattern_subn)),
@@ -1729,6 +1828,16 @@ static SCANNER_METHODS: &[MethodDef] = &[
     MethodDef::getter("pattern", scanner_pattern),
 ];
 
+static STREAM_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(forbidden_new)),
+    MethodDef::method("push", NativeFn::OneArg(stream_push)).with_doc(
+        "push($self, chunk, /)\n--\n\nAppend a chunk of the subject and return None.",
+    ),
+    MethodDef::getter("matched", stream_matched).with_doc(
+        "Whether the pattern matches anywhere in the subject so far, treating its current end as final.",
+    ),
+];
+
 static TEMPLATE_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Keywords(forbidden_new))];
 
 /// Creates the native `_sre` module consumed by the unmodified Python `re` package.
@@ -1739,6 +1848,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         (&PATTERN_TYPE, "Pattern", "re", 5, PATTERN_METHODS),
         (&MATCH_TYPE, "Match", "re", 6, MATCH_METHODS),
         (&SCANNER_TYPE, "SRE_Scanner", "_sre", 9, SCANNER_METHODS),
+        (&STREAM_TYPE, "SRE_Stream", "_sre", 1, STREAM_METHODS),
         (&TEMPLATE_TYPE, "SRE_Template", "_sre", 1, TEMPLATE_METHODS),
         (&STATE_TYPE, "_State", "_sre", 0, TEMPLATE_METHODS),
     ] {
@@ -1754,7 +1864,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
                     ),
                     _ => None,
                 },
-                layout: if core::ptr::eq(key, &PATTERN_TYPE) || core::ptr::eq(key, &MATCH_TYPE) {
+                layout: if core::ptr::eq(key, &PATTERN_TYPE)
+                    || core::ptr::eq(key, &MATCH_TYPE)
+                    || core::ptr::eq(key, &STREAM_TYPE)
+                {
                     native::layout(fields)
                 } else {
                     instance::layout(fields)

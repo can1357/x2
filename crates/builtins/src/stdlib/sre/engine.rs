@@ -526,6 +526,29 @@ fn run_match(
     if start > end {
         return Ok(None);
     }
+    // Tier into the native regex JIT once the pattern is reused or scanning a non-trivial span.
+    let uses = pattern.uses.get().saturating_add(1);
+    pattern.uses.set(uses);
+    if uses >= 2 || end - start >= 64 {
+        let compiled = pattern
+            .jit
+            .get_or_init(|| super::jit::compile_sre(Code(&pattern.code), groups));
+        if let Some(compiled) = compiled
+            && let Some(result) = super::jit::run_jit(
+                vm,
+                compiled,
+                subject,
+                start,
+                end,
+                groups,
+                mode,
+                must_advance,
+                traced,
+            )
+        {
+            return result.map_err(MatchStop::from);
+        }
+    }
     SCRATCH.with(|storage| {
         let mut scratch = storage.take().unwrap_or_default();
         let result = run_with_scratch(

@@ -5,7 +5,7 @@ use core::ops::Range;
 use objects::PyResult;
 use vm::VmThread;
 
-use super::sieve::Sieve;
+use regex::analysis::NibbleSieve;
 use super::{Code, Subject, engine};
 
 /// Starts that a scan reads before its first sieve step. Where prefixes lie this
@@ -16,7 +16,7 @@ const LEAD: usize = 16;
 pub(super) struct Prefix {
     probe: Probe,
     // Rules out blocks of starts for `probe`, which reads them one byte at a time.
-    sieve: Option<Sieve>,
+    sieve: Option<NibbleSieve>,
     width: usize,
     // Every alternative ends here, with no captures or continuation to execute.
     exact: bool,
@@ -209,8 +209,8 @@ impl Prefix {
         };
         let sieve = match &probe {
             Probe::Literal(_) => None,
-            Probe::Set(set) => Sieve::new(1, 1, |b| (set[usize::from(b / 64)] >> (b % 64)) & 1),
-            Probe::Parallel { mask, .. } => Sieve::new(arms.len(), width, |b| mask[usize::from(b)]),
+            Probe::Set(set) => NibbleSieve::build(1, 1, |b| (set[usize::from(b / 64)] >> (b % 64)) & 1),
+            Probe::Parallel { mask, .. } => NibbleSieve::build(arms.len(), width, |b| mask[usize::from(b)]),
         };
         Some(Self {
             probe,
@@ -254,7 +254,7 @@ impl Prefix {
                 return Some(last + 1 - self.width);
             }
             let mut at = (done + 1).saturating_sub(self.width);
-            while let Some(span) = sieve.next(window, &mut at, self.width) {
+            while let Some(span) = sieve.next_span(window, &mut at, self.width) {
                 if done < span.start {
                     done = span.start;
                     active = 0;
