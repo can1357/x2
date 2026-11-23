@@ -710,6 +710,24 @@ produces the expression's value in eval mode, `None` in exec mode), `exec` drops
 `eval(compile("x = 1\ny = await A()", "<s>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), ns)`
 returns a coroutine, `'x' not in ns` until the first `send(None)`.
 
+**JavaScript construct frames and `new.target`** (`js_runtime::new_target`). `JsNew`
+(`js_runtime::js_new`), `super(…)` into a function base (`construct_with_receiver`) and
+`Reflect.construct` call the JS function they construct through `new_target::constructing`.
+When the callee's code has `CodeFlags::JS_NEW_TARGET` (it reads `new.target`), that first
+offers the target in the thread's two construct registers (per-thread state keys
+`js.new_target.callee` and `js.new_target.target`: the function about to be entered and its
+`new.target`) and clears both when the call returns, raised or not. The function's body
+starts with `JsControl(NewTarget, receiver)`, before parameter defaults run code: it takes the
+offer when the callee register is the function of the frame running it (`FUNC_SLOT`), and
+otherwise answers the class of `receiver` (a class constructor's `this`: `new C()` allocates a
+`C`, and `super(…)` into a JS class passes the derived instance), else `undefined`. So a plain
+call, or another function the construct reaches before its callee, reads `undefined`.
+Construct paths that enter a frame directly never offer: `JsNewPlan::arity` declines a
+function plan (`CONT_JS_NEW` frames, `js_new_from_frame`) whose code has the flag, so such a
+construct takes the generic `JsNew` call; class plans need no offer. The trace recorder
+aborts at `JsControl(NewTarget, …)` (an inlined frame has no construct); the baseline tier runs
+the call as a generic step with the frame published.
+
 ## 9. The unwinder (`unwind`)
 
 `unsafe fn unwind(st: &mut St) -> Ctl` (drivers call it) and `unsafe fn reraise(st: &mut St, o:

@@ -90,6 +90,10 @@ pub enum JsControlOp {
     /// is the original `values`): destructuring a fresh array literal then binds its element
     /// registers directly. The second argument is ignored.
     ArrayIntact,
+    /// The running function's `new.target`, at its entry: the target the construct that
+    /// entered it offered, else (a class constructor) the class of the receiver in the
+    /// second argument, else `undefined` (`docs/contracts/vm.md`).
+    NewTarget,
 }
 
 impl JsControlOp {
@@ -117,6 +121,7 @@ impl JsControlOp {
             19 => Self::YieldNext,
             20 => Self::YieldAbrupt,
             21 => Self::ArrayIntact,
+            22 => Self::NewTarget,
             _ => return None,
         })
     }

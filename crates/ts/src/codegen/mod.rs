@@ -30,7 +30,7 @@ mod stmt;
 
 use abi::Op;
 use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, ScratchStack, SlotSet, UnitMeta};
-use compiler::opflags::{MAKE_CELL_KEEP, MAKE_CELL_LAZY_EMPTY, RESUME_START};
+use compiler::opflags::{JsControlOp, MAKE_CELL_KEEP, MAKE_CELL_LAZY_EMPTY, RESUME_START};
 use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location};
 use frontend::ast::PyStr;
 use frontend::hash::FastMap;
@@ -774,7 +774,27 @@ impl<'a> Cx<'a> {
                 CodeFlags::METHOD
             };
         }
+        if scope.new_target.is_some() {
+            flags |= CodeFlags::JS_NEW_TARGET;
+        }
         flags
+    }
+
+    /// Stores the running function's `new.target` in its binding, first in its body
+    /// (before parameter defaults can run code): `JsControl(NewTarget, this)` takes what the
+    /// construct that entered the function offered it, else for a class constructor the
+    /// class of its receiver, else `undefined` (`docs/contracts/vm.md`).
+    pub(crate) fn bind_new_target(&mut self, func: FuncId) {
+        let t = self.t;
+        let Some(binding) = t.funcs[func].new_target else { return };
+        let value = self.alloc();
+        match t.this_of(func).filter(|_| t.funcs[func].kind == FuncKind::Constructor) {
+            Some(this) => self.load_binding_to(this, value),
+            None => self.load_undefined(value),
+        }
+        self.control(JsControlOp::NewTarget, &[value], value);
+        self.store_binding(binding, value);
+        self.free_reg(value);
     }
 
     fn qualname(&self, name: &str) -> Box<str> {
@@ -959,6 +979,7 @@ impl<'a> Cx<'a> {
                 self.stmts(stmts);
             }
             Body::Function { params, body } => {
+                self.bind_new_target(func);
                 self.function_entry(func, params);
                 self.hoist_functions(body);
                 self.stmts(body);

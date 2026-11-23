@@ -42,7 +42,7 @@ use super::{conv, list_len, vm};
 use crate::helpers;
 use crate::ir::field::Field;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
-use crate::record::{Insn, Pending, RecResult, Recorder, access, calls};
+use crate::record::{Abort, Insn, Pending, RecResult, Recorder, access, calls};
 
 /// `CALL A, B, C` of the `JsControl` intrinsic (callee in `callee_slot`, the operation in
 /// `R[B]`, its operands after it): its lowering when one applies; `Ok(false)` with nothing
@@ -64,6 +64,11 @@ pub(in crate::record) fn record(
     else {
         return Ok(false);
     };
+    if matches!(op, JsControlOp::NewTarget) {
+        // The answer depends on the construct that entered the frame (`js_runtime::new_target`),
+        // which an inlined frame does not have.
+        return Err(Abort("new.target"));
+    }
     let object = insn.b + 1;
     let operand = (insn.c == 3).then_some(insn.b + 2);
     let index = operand

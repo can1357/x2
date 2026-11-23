@@ -36,9 +36,10 @@ static NEXT_THREAD_SLOT: AtomicU32 = AtomicU32::new(1);
 /// The state keys whose values belong to each thread rather than to the interpreter
 /// (docs/design/threads.md §3.3): the current `contextvars` context and the C API's saved
 /// ones, the frame objects of the thread's live frames, the lazy-import placeholders the
-/// thread is resolving, the Python and JavaScript event loops, and the trace layer's
-/// per-thread state. Named here so the declaring files stay as they are.
-const PER_THREAD: [&str; 10] = [
+/// thread is resolving, the Python and JavaScript event loops, the JavaScript construct
+/// registers (`js_runtime::new_target`), and the trace layer's per-thread state. Named here
+/// so the declaring files stay as they are.
+const PER_THREAD: [&str; 12] = [
     "contextvars.context",
     "contextvars.capi_previous",
     "traceback.live_frames",
@@ -48,6 +49,8 @@ const PER_THREAD: [&str; 10] = [
     "asyncio.running_task",
     "js.host",
     "js.asyncio_loop",
+    "js.new_target.callee",
+    "js.new_target.target",
     "trace.roots",
 ];
 

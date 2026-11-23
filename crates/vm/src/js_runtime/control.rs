@@ -379,6 +379,7 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         (Some(JsControlOp::AsyncIsReturn), None) => Ok(Value::from_bool(super::asyncfn::is_async_return(rt, obj))),
         (Some(JsControlOp::AsyncReturn), None) => Err(super::asyncfn::raise_return(rt, obj)),
         (Some(JsControlOp::ArrayIntact), None) => Ok(Value::from_bool(default_array_iteration(rt))),
+        (Some(JsControlOp::NewTarget), None) => Ok(super::new_target::read(rt, obj)),
         _ => Err(type_error(rt, "Invalid JS control operation or arguments")),
     }
 }

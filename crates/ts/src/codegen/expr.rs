@@ -455,7 +455,10 @@ impl<'a> Cx<'a> {
                 self.load_undefined(dst);
                 self.bind(end);
             }
-            Expr::NewTarget(_) => self.load_undefined(dst),
+            Expr::NewTarget(span) => match self.t.new_targets.get(&span.start) {
+                Some(&binding) => self.load_binding_to(binding, dst),
+                None => self.load_undefined(dst),
+            },
             Expr::ImportMeta(_) => {
                 // The module's `ImportMeta` object, created once per module by the runtime.
                 let spec = self.alloc();

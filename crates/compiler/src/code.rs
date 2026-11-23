@@ -128,6 +128,10 @@ bit_flags! {
         COROUTINE = 0x80,
         /// An `async def` with `yield`.
         ASYNC_GENERATOR = 0x200,
+        /// `JavaScript` code that reads its own `new.target` (set with [`Self::JS`] only): its
+        /// entry takes the target its construct offers (`docs/contracts/vm.md`), so a
+        /// construct must not enter it without offering one.
+        JS_NEW_TARGET = 0x400,
         /// JS formal length and original source occupy the final internal constant record.
         JS_FUNCTION_METADATA = 0x0080_0000,
         /// Compiled under `from __future__ import annotations`.

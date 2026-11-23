@@ -54,6 +54,7 @@ pub(crate) mod modules;
 pub mod napi_api;
 pub mod napi_hooks;
 mod native_props;
+mod new_target;
 mod pyglue;
 mod ops_helpers;
 mod private;
@@ -951,7 +952,10 @@ impl JsNewPlan {
             && code.kwonly() == 0
             && !code.has_flags(CodeFlags::VARARGS)
             && !code.has_flags(CodeFlags::VARKEYWORDS)
-            && !code.has_flags(CodeFlags::JS_ARGUMENTS))
+            && !code.has_flags(CodeFlags::JS_ARGUMENTS)
+            // A function that reads `new.target` is entered through `js_new`, which offers it
+            // (`new_target`); a class constructor finds it from its receiver.
+            && (class || !code.has_flags(CodeFlags::JS_NEW_TARGET)))
         .then_some(arity)
     }
 }
@@ -1040,16 +1044,17 @@ fn js_initializer(class: Gc<Type>) -> Option<Gc<Function>> {
     init.code().has_flags(CodeFlags::JS).then_some(init)
 }
 
-/// `new ctor(...args)`.
 /// `super(...args)` of a class extending the function `ctor`, with the instance `this`
 /// already allocated: a JS function runs with `this` bound (an object result replaces
-/// `this`); any other constructor (a native, the `Function` constructor, a bound function or
-/// proxy) constructs normally and its result replaces `this`.
+/// `this`) and the class of `this` as its `new.target`; any other constructor (a native,
+/// the `Function` constructor, a bound function or proxy) constructs normally and its
+/// result replaces `this`.
 pub(crate) fn construct_with_receiver(rt: &mut Rt, ctor: Value, this: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(function) = Gc::<Function>::exact(ctor)
         && function.code().has_flags(CodeFlags::JS)
     {
-        return call_this(rt, ctor, this, args);
+        let target = new_target::of_receiver(rt, this);
+        return new_target::constructing(rt, ctor, target, |rt| call_this(rt, ctor, this, args));
     }
     construct(rt, ctor, args)
 }
@@ -1162,7 +1167,7 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             roots.set(0, proto);
             let obj = new_proto_dict_rt(rt, proto)?;
             roots.set(1, obj);
-            let result = call_this(rt, ctor, obj, rest)?;
+            let result = new_target::constructing(rt, ctor, ctor, |rt| call_this(rt, ctor, obj, rest))?;
             Ok(js_new_result(obj, result))
         });
     }

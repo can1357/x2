@@ -243,6 +243,11 @@ pub struct FuncScope {
     pub this_binding: Option<BindingId>,
     /// The original arguments, materialized only when the implicit binding is referenced.
     pub arguments: Option<BindingId>,
+    /// The hidden binding holding the function's `new.target`, when code reads it: a
+    /// constructible function (or class constructor) stores it at entry
+    /// (`JsControl(NewTarget, this)`, see `docs/contracts/vm.md`), and its arrows and direct
+    /// evals read it as a captured cell.
+    pub new_target: Option<BindingId>,
     /// One binding per non-rest formal parameter, in order (a hidden one for a
     /// destructured parameter).
     pub params: Vec<BindingId>,
@@ -393,6 +398,9 @@ pub struct ScopeTable {
     pub ns_members: FastMap<BindingId, FastMap<Rc<str>, BindingId>>,
     /// Each direct `eval(…)` call, by the `span.start` of its `eval` identifier.
     pub direct_evals: FastMap<u32, EvalSite>,
+    /// The binding each `new.target` expression reads, by its `span.start`; absent where
+    /// `new.target` is always `undefined` (methods, accessors, static initializers).
+    pub new_targets: FastMap<u32, BindingId>,
     /// Whether code names `require` where no declaration binds it, so an ES module's
     /// prologue binds Bun's module `require` (as a direct `eval` might name it too).
     pub names_require: bool,
@@ -556,6 +564,7 @@ impl Analyzer {
             is_generator,
             this_binding: None,
             arguments: None,
+            new_target: None,
             params: Vec::new(),
             rest: None,
             super_state: None,
@@ -805,6 +814,65 @@ impl Analyzer {
                 return Some(binding);
             }
         }
+        None
+    }
+
+    /// The `new.target` binding of `func`, a constructible function or class constructor,
+    /// created on first use (with the constructor's `this`, which its entry passes).
+    fn ensure_new_target(&mut self, func: FuncId) -> BindingId {
+        if let Some(binding) = self.t.funcs[func].new_target {
+            return binding;
+        }
+        let binding = self.new_binding(".new.target", BindKind::Hidden, func);
+        self.t.funcs[func].new_target = Some(binding);
+        self.t.funcs[func].body_bindings.push(binding);
+        if self.t.funcs[func].kind == FuncKind::Constructor {
+            // The constructor's own entry reads it, wherever `new.target` appears.
+            let this = self.ensure_this(func);
+            self.uses.push((func, this));
+        }
+        binding
+    }
+
+    /// The `new.target` binding of the non-arrow function `func`: the one it has, else for a
+    /// constructible function (not a generator or async function) or class constructor a new
+    /// one. The environment of `eval` code (scope [`MODULE`], whose kind stands for the
+    /// caller's) only has the binding its caller passed.
+    fn new_target_of(&mut self, func: FuncId) -> Option<BindingId> {
+        let scope = &self.t.funcs[func];
+        if scope.new_target.is_some() {
+            return scope.new_target;
+        }
+        let constructible = scope.kind == FuncKind::Constructor
+            || (scope.kind == FuncKind::Function && !scope.is_async && !scope.is_generator);
+        (func != MODULE && constructible).then(|| self.ensure_new_target(func))
+    }
+
+    /// The binding `new.target` reads here, by the nearest non-arrow function: a
+    /// constructible one's, `None` (always `undefined`) for a generator, async function,
+    /// method, accessor or static initializer; outside any function, a syntax error.
+    fn resolve_new_target(&mut self, span: crate::token::Span) -> Option<BindingId> {
+        let mut current = self.func;
+        loop {
+            let scope = &self.t.funcs[current];
+            if scope.kind.is_transparent() {
+                match scope.parent {
+                    Some(parent) => current = parent,
+                    None => break,
+                }
+                continue;
+            }
+            let provides_this = scope.kind.provides_this();
+            if let Some(binding) = self.new_target_of(current) {
+                self.use_binding(binding);
+                return Some(binding);
+            }
+            if provides_this {
+                return None;
+            }
+            break;
+        }
+        self.fail("new.target expression is not allowed here", span);
         None
     }
 
@@ -2089,8 +2157,12 @@ impl Analyzer {
             | Expr::BigInt(..)
             | Expr::Str(..)
             | Expr::Regex { .. }
-            | Expr::NewTarget(_)
             | Expr::ImportMeta(_) => {}
+            Expr::NewTarget(span) => {
+                if let Some(binding) = self.resolve_new_target(*span) {
+                    self.t.new_targets.insert(span.start, binding);
+                }
+            }
             Expr::Ident(name, span) => {
                 if let Some(binding) = self.lookup_reference(name) {
                     self.t.refs.insert(span.start, binding);

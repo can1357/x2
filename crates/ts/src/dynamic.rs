@@ -454,7 +454,8 @@ mod tests {
         let this = outer.this.expect("a function's this");
         assert_eq!(outer.entries[this].kind, BindKind::This);
         assert!(outer.arguments.is_some());
-        assert!(outer.in_function);
+        let new_target = outer.new_target.expect("a constructible function's new.target");
+        assert_eq!(outer.entries[new_target].kind, BindKind::Hidden);
         let code = compile_eval("b + shadow", Scope::Direct(&description)).expect("compiles");
         assert_eq!(code.cells.len(), 2);
         let code = compile_eval("1", Scope::Direct(&description)).expect("compiles");

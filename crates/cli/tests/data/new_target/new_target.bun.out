@@ -1,0 +1,20 @@
+function true
+undefined false
+true
+function false
+true false
+true undefined
+true undefined
+true undefined
+true true
+true
+object
+true
+true
+true undefined
+undefined
+undefined
+SyntaxError
+SyntaxError
+undefined function
+2000

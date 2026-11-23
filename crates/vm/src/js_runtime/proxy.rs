@@ -425,7 +425,7 @@ fn ordinary_construct(rt: &mut Rt, ctor: Value, args: &[Value], new_target: Valu
                 roots.set(0, proto);
                 let object = new_proto_dict_rt(rt, proto)?;
                 roots.set(1, object);
-                let result = call_this(rt, ctor, object, args)?;
+                let result = super::new_target::constructing(rt, ctor, new_target, |rt| call_this(rt, ctor, object, args))?;
                 Ok(super::js_new_result(object, result))
             });
         }
@@ -442,6 +442,9 @@ fn ordinary_construct(rt: &mut Rt, ctor: Value, args: &[Value], new_target: Valu
                 Ok(super::js_new_result(object, result))
             });
         }
+    }
+    if new_target != ctor {
+        return super::new_target::construct_as(rt, ctor, args, new_target);
     }
     let mut all = Vec::with_capacity(args.len() + 1);
     all.push(ctor);

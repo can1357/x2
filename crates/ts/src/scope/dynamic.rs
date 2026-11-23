@@ -41,8 +41,9 @@ pub struct EvalSite {
     pub arguments: Option<BindingId>,
     /// The inner name binding of the innermost enclosing class (the home object of `super`).
     pub home: Option<BindingId>,
-    /// Whether the call is inside a non-arrow function (`new.target` is allowed).
-    pub in_function: bool,
+    /// The caller's `new.target` binding, when its nearest non-arrow function is
+    /// constructible.
+    pub new_target: Option<BindingId>,
 }
 
 /// The environment of code compiled for `eval`, decoded from a [`describe`]d string.
@@ -56,8 +57,10 @@ pub struct Outer {
     pub arguments: Option<usize>,
     /// The entry holding the home object of `super`.
     pub home: Option<usize>,
-    /// Whether `new.target` is allowed.
-    pub in_function: bool,
+    /// The entry holding the caller's `new.target`. Without one, `new.target` in the eval
+    /// code is `undefined` inside a function (the scope's kind says so) and a syntax error
+    /// outside.
+    pub new_target: Option<usize>,
 }
 
 /// One binding of an [`Outer`] environment.
@@ -132,7 +135,7 @@ pub fn describe(t: &ScopeTable, site: &EvalSite) -> String {
     };
     let mut text = format!(
         "{}\t{}\t{}\t{}\n",
-        u8::from(site.in_function),
+        index_of(site.new_target),
         index_of(site.this),
         index_of(site.arguments),
         index_of(site.home),
@@ -175,7 +178,7 @@ pub fn parse_outer(text: &str) -> Option<Outer> {
     }
     let mut lines = text.lines();
     let mut flags = lines.next()?.split('\t');
-    let in_function = flags.next()? == "1";
+    let new_target = index(flags.next()?)?;
     let this = index(flags.next()?)?;
     let arguments = index(flags.next()?)?;
     let home = index(flags.next()?)?;
@@ -202,7 +205,8 @@ pub fn parse_outer(text: &str) -> Option<Outer> {
     }
     let count = entries.len();
     let valid = |entry: Option<usize>| entry.is_none_or(|entry| entry < count);
-    (valid(this)
+    (valid(new_target)
+        && valid(this)
         && valid(arguments)
         && valid(home)
         && entries.iter().all(|entry| valid(entry.ns)))
@@ -211,7 +215,7 @@ pub fn parse_outer(text: &str) -> Option<Outer> {
         this,
         arguments,
         home,
-        in_function,
+        new_target,
     })
 }
 
@@ -278,6 +282,7 @@ pub fn analyze_eval(
         }
     }
     analyzer.t.funcs[scope].this_binding = outer.this.map(|entry| bindings[entry]);
+    analyzer.t.funcs[scope].new_target = outer.new_target.map(|entry| bindings[entry]);
     analyzer.t.funcs[scope].arguments = outer.arguments.map(|entry| bindings[entry]);
     let home = outer.home.map(|entry| bindings[entry]);
     analyzer.frames.last_mut().expect("the outer frame").class = home;
@@ -381,13 +386,15 @@ impl Analyzer {
                 break;
             }
         }
-        let (this_func, in_function) = self.lexical_this_func();
+        let this_func = self.lexical_this_func();
         let scope = self.new_func(FuncKind::Arrow, false, false);
         let saved = self.enter_func(scope, ExportTarget::None);
         let arguments = self.resolve_arguments();
         let this = this_func.map(|func| self.ensure_this(func));
+        let new_target = this_func.and_then(|func| self.new_target_of(func));
         for binding in this
             .into_iter()
+            .chain(new_target)
             .chain(arguments)
             .chain(names.iter().map(|&(_, binding)| binding))
             .chain(home)
@@ -403,26 +410,23 @@ impl Analyzer {
                 this,
                 arguments,
                 home,
-                in_function,
+                new_target,
             },
         );
     }
 
-    /// The function whose `this` code in the current function sees, and whether that is a
-    /// non-arrow function (rather than the module or a namespace).
-    fn lexical_this_func(&self) -> (Option<FuncId>, bool) {
+    /// The non-arrow function whose `this` code in the current function sees, unless that is
+    /// the module or a namespace.
+    fn lexical_this_func(&self) -> Option<FuncId> {
         let mut current = self.func;
         loop {
             let scope = &self.t.funcs[current];
             if scope.kind.is_transparent() {
-                match scope.parent {
-                    Some(parent) => current = parent,
-                    None => return (None, false),
-                }
+                current = scope.parent?;
             } else if scope.kind.provides_this() {
-                return (Some(current), true);
+                return Some(current);
             } else {
-                return (None, false);
+                return None;
             }
         }
     }

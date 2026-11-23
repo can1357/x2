@@ -321,6 +321,7 @@ impl<'a> Cx<'a> {
         explicit: Option<(&'a [Param<'a>], &'a [Stmt<'a>])>,
     ) {
         let params = explicit.map_or(&[][..], |(params, _)| params);
+        self.bind_new_target(func);
         if class.super_class.is_some()
             && let Some(this) = self.t.this_of(func)
         {
