@@ -3304,16 +3304,13 @@ impl Recorder {
         if through_start {
             self.passed_start = true;
         }
-        // Record up to four iterations of a small counted JS body in one trace.
+        // Record up to four iterations of a small counted body in one trace.
         // Every latch is still guarded (including the scalar tail); the generated
         // loop's backedge poll is shared by the group. Budget the complete group,
         // so a call that expanded into a large body never gets duplicated.
         let strip = !inlined && self.is_loop_root() && offset == self.header && backward
             && self.count > 0 && self.count <= 48 && self.unrolled_at(offset) < 3
-            && self.last.and_then(|pc| decode(self.code, pc)).is_some_and(|latch| {
-                js_latch_distance(self.code, &latch, offset, |slot| self.value(slot))
-                    .is_some_and(|distance| distance >= 4)
-            });
+            && self.trip_distance(offset).is_some_and(|distance| distance >= 4);
         let closes = !inlined
             && self.count > 0
             && !strip
@@ -4274,16 +4271,17 @@ impl Recorder {
     /// True when the back edge into the loop header at `header` was taken by an `ITER_NEXT`
     /// whose iterator has few enough items left that the loop fits the unroll limit.
     fn small_trip(&self, header: u32) -> bool {
-        let Some(insn) = self.last.and_then(|last| decode(self.code, last)) else {
-            return false;
-        };
-        let left = if insn.op == Op::ITER_NEXT {
+        let unrolled = u64::from(self.unrolled_at(header));
+        self.trip_distance(header).is_some_and(|left| left as u64 + unrolled < u64::from(LOOP_UNROLL))
+    }
+
+    fn trip_distance(&self, header: u32) -> Option<usize> {
+        let insn = decode(self.code, self.last?)?;
+        if insn.op == Op::ITER_NEXT {
             iter::remaining(access::runtime(self), self.value(insn.b))
         } else {
-            js_latch_distance(self.code, &insn, header, |slot| self.value(slot))
-        };
-        let unrolled = u64::from(self.unrolled_at(header));
-        left.is_some_and(|left| left as u64 + unrolled < u64::from(LOOP_UNROLL))
+            counted_latch_distance(self.code, &insn, header, |slot| self.value(slot))
+        }
     }
 
     /// Back edges to the loop header at word offset `offset` of the current frame's code the
@@ -5778,20 +5776,24 @@ fn live_of(code: Gc<Code>) -> RecResult<LiveSets> {
     code.live_sets().cloned().ok_or(Abort("no live sets"))
 }
 
-/// Distance to the bound of a taken relational JS latch. This is a shaping hint,
+/// Distance to the bound of a taken relational latch on two immediate integers. This is a shaping hint,
 /// not a proof of trip count: a changing bound or non-unit step still records every
 /// comparison and the normal per-header unroll limit still applies.
-pub(crate) fn js_latch_distance(code: Gc<Code>, insn: &Insn, header: u32, slot: impl Fn(usize) -> Value) -> Option<usize> {
+pub(crate) fn counted_latch_distance(code: Gc<Code>, insn: &Insn, header: u32, slot: impl Fn(usize) -> Value) -> Option<usize> {
     use compiler::opflags::*;
-    if insn.op != Op::JS_BR_CMP || insn.target() != header {
+    if insn.target() != header {
         return None;
     }
     let flags = insn.c as u32;
-    if !matches!((flags & JS_BR_CMP_MAX) >> 1, JS_BR_CMP_LT | JS_BR_CMP_LE | JS_BR_CMP_GT | JS_BR_CMP_GE) {
-        return None;
-    }
+    let constant = match insn.op {
+        Op::JS_BR_CMP if matches!((flags & JS_BR_CMP_MAX) >> 1,
+            JS_BR_CMP_LT | JS_BR_CMP_LE | JS_BR_CMP_GT | JS_BR_CMP_GE) => flags & JS_BR_CMP_CONST != 0,
+        Op::BR_CMP_VV | Op::BR_CMP_VK if matches!(abi::CmpFlags::from_u8(insn.c as u8)?.op(),
+            abi::CmpOp::Lt | abi::CmpOp::Le | abi::CmpOp::Gt | abi::CmpOp::Ge) => insn.op == Op::BR_CMP_VK,
+        _ => return None,
+    };
     let a = slot(insn.a);
-    let b = if flags & JS_BR_CMP_CONST != 0 { *code.consts().get(insn.b)? } else { slot(insn.b) };
+    let b = if constant { *code.consts().get(insn.b)? } else { slot(insn.b) };
     (a.is_int() && b.is_int()).then(|| a.as_int().abs_diff(b.as_int()) as usize)
 }
 

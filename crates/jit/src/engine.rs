@@ -4207,9 +4207,9 @@ impl Engine {
         // SAFETY: `base` is the live frame for this code; operands are verified slots.
         let slot_value = |slot: usize| unsafe { base.add(slot).read() };
         let short = if let Some(insn) = crate::record::decode(code, latch)
-            && insn.op == Op::JS_BR_CMP
+            && matches!(insn.op, Op::JS_BR_CMP | Op::BR_CMP_VV | Op::BR_CMP_VK)
         {
-            crate::record::js_latch_distance(code, &insn, anchor, slot_value)
+            crate::record::counted_latch_distance(code, &insn, anchor, slot_value)
                 .is_some_and(|distance| distance < limit)
         } else {
             // A fused for/unpack is anchored just past its original header.

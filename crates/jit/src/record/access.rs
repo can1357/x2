@@ -2918,7 +2918,7 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
             // Different tuple entries need not denote different cells (Python can
             // construct a closure with duplicate captures). Guard the observed
             // distinction, without pinning a trace to one function or closure.
-            if code.has_flags(CodeFlags::JS) && !r.is_const() {
+            if !r.is_const() {
                 // An inlined callee often wrote a constant capture, while its
                 // caller's loop bound comes from a dynamic closure entry.
                 let mut store = rec.ir().chain(IrOp::FSTORE);
