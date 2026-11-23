@@ -126,6 +126,96 @@ print(sum(it), next(it, None) is None)
     }
 }
 
+/// A primitive yield cannot skip its await if the first job is already queued:
+/// the second job it enqueues must still run before the consumer sees the item.
+#[test]
+fn async_generator_yield_waits_for_queued_jobs() {
+    let dir = Scratch::new("async_generator_jobs");
+    let body = r#"
+function queueJobs() {
+    queueMicrotask(() => {
+        console.log("first job");
+        queueMicrotask(() => console.log("second job"));
+    });
+}
+async function* stream() {
+    if (mode !== "before yield") await 0;
+    if (mode !== "queued by job") queueJobs();
+    yield 1;
+}
+async function consume() {
+    if (mode === "queued by job") queueMicrotask(queueJobs);
+    for await (const value of stream()) console.log("item", value);
+}
+consume();
+"#;
+    for mode in ["before yield", "after await", "queued by job"] {
+        let script = dir.write(&format!("{mode}.js"), &format!("const mode = {mode:?};\n{body}"));
+        let expected = "first job\nsecond job\nitem 1\n";
+        expect(&["--jit=off", "--baseline=off"], &script, 0, expected);
+        expect(&["--jit=on", "--baseline=on"], &script, 0, expected);
+    }
+}
+
+// Explicit `.then` calls observe the patch; primitive yields must not call it.
+#[test]
+fn async_generator_yield_with_patched_promise_prototype() {
+    let dir = Scratch::new("async_generator_promise_prototype");
+    let script = dir.write(
+        "main.js",
+        r#"
+const proto = Promise.prototype;
+const builtin = Object.getOwnPropertyDescriptor(proto, "then");
+function patched(label) {
+    return function (fulfilled, rejected) {
+        console.log(label);
+        return builtin.value.call(this, fulfilled, rejected);
+    };
+}
+async function* source() {
+    await 0;
+    yield 1;
+    yield 2;
+}
+async function run(label) {
+    for await (const n of source()) {
+        console.log(label, n);
+        if (label === "between iterations" && n === 1) proto.then = patched("between then");
+    }
+    await new Promise(resolve => Promise.resolve().then(resolve));
+}
+async function main() {
+    class SubPromise extends Promise {}
+    SubPromise.prototype.then = patched("subclass then");
+    for (const label of ["same shape", "new shape", "accessor", "subclass", "between iterations"]) {
+        if (label === "same shape" || label === "new shape") proto.then = patched(label + " then");
+        if (label === "new shape") proto.extra = true;
+        if (label === "accessor") {
+            delete proto.then;
+            Object.defineProperty(proto, "then", {
+                configurable: true,
+                get() { console.log("then getter"); return patched("accessor then"); }
+            });
+        }
+        await run(label);
+        delete proto.extra;
+        Object.defineProperty(proto, "then", builtin);
+    }
+}
+main();
+"#,
+    );
+    let expected = concat!(
+        "same shape 1\nsame shape 2\nsame shape then\n",
+        "new shape 1\nnew shape 2\nnew shape then\n",
+        "accessor 1\naccessor 2\nthen getter\naccessor then\n",
+        "subclass 1\nsubclass 2\n",
+        "between iterations 1\nbetween iterations 2\nbetween then\n",
+    );
+    expect(&["--jit=off", "--baseline=off"], &script, 0, expected);
+    expect(&["--jit=on", "--baseline=on"], &script, 0, expected);
+}
+
 /// T1–T3: an async function runs eagerly up to its first `await`; every promise job runs in
 /// one checkpoint before any timer; thenable adoption takes V8's extra ticks.
 #[test]
