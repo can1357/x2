@@ -5,7 +5,8 @@
 //! (jit.md §11 "Speculated divisors") with Python's floor semantics, and stop speculating when
 //! the divisor varies; a `yield` boxes no dead 64-bit temporary; JS array destructuring,
 //! spread and `for … of` and Python starred unpacking record without a generic step; JS
-//! `g.next()` and Python `g.__next__()`/`g.send(x)` method calls inline the generator's body.
+//! `g.next()` and Python `g.__next__()`/`g.send(x)` method calls inline the generator's body;
+//! a strip-unrolled loop holds a whole number of periods of a parity branch.
 //! The `jit_shape_js_error*.js` programs (outputs from node) construct built-in JS errors in
 //! the trace, without hot exits or start chains at the `new`.
 
@@ -407,4 +408,26 @@ fn builtin_errors_have_the_same_fields_under_every_tier() {
         "35 224291674\nError|\"7\"|Error: 7|true|true|Error: 7\n\
          Error|\"outer\"|Error: outer|true|true|Error: outer 5\n",
     );
+}
+
+/// A counted loop of about fifteen instructions an iteration branching on the counter's
+/// parity, in Python and JavaScript. The strip unroll records a whole number of the
+/// branch's periods (two iterations): with three, the loop body's first copy expects the
+/// parity of the pre-roll's first iteration and fails at every entry, leaving through a
+/// side trace every fourth iteration.
+#[test]
+fn a_strip_unrolled_loop_stays_in_phase_with_a_parity_branch() {
+    for program in [data!("jit_shape_parity.py"), data!("jit_shape_parity.js")] {
+        same_everywhere(program, "20000 280000\n");
+        let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+        assert!(
+            log.lines()
+                .any(|line| line.starts_with("[jit] install trace") && line.contains(": loop at pc ")),
+            "no trace at the loop anchor of {program}:\n{log}"
+        );
+        assert!(
+            !log.contains("hot exit") && !log.contains("side trace"),
+            "a parity guard of {program} exits:\n{log}"
+        );
+    }
 }

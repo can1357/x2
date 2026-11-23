@@ -317,6 +317,45 @@ pub trait Backend {
 /// around it gets the full count; the trace's length bounds the total.
 pub const LOOP_UNROLL: u32 = 15;
 
+/// Most iterations of a small counted root loop the strip unroll records in one group.
+const STRIP_GROUP: usize = 4;
+/// Instructions a strip group may record before its last iteration starts.
+const STRIP_BUDGET: usize = 48;
+/// FNV-1a over instruction addresses: a recorded iteration's path ([`strip_admits`]).
+const STRIP_PATH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const STRIP_PATH_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Whether the strip unroll records another iteration of a root loop whose recorded
+/// iterations went the paths `paths` (one or more) in `count` instructions.
+///
+/// The loop optimisation copies the whole group as the loop body, so the group must hold a
+/// whole number of periods of the paths: a branch on `i & 1` recorded three times gives a
+/// body whose first copy expects the parity the pre-roll's first iteration had, which the
+/// fourth iteration never has. The period is the shortest one the recorded paths repeat
+/// with; the group grows to the next multiple of it, up to [`STRIP_GROUP`], when every
+/// iteration but its last fits [`STRIP_BUDGET`] at the recorded average. A group past its
+/// budget estimate that is not yet a whole number of periods completes within twice the
+/// budget.
+fn strip_admits(paths: &[u64], count: u32) -> bool {
+    let done = paths.len();
+    if done == 0 {
+        return false;
+    }
+    let period = (1..=done)
+        .find(|&p| (p..done).all(|i| paths[i] == paths[i - p]))
+        .unwrap_or(done);
+    let whole = done % period == 0;
+    let target = if whole { done + period } else { done.div_ceil(period) * period };
+    if target > STRIP_GROUP {
+        return false;
+    }
+    let count = count as usize;
+    if !whole {
+        return count <= 2 * STRIP_BUDGET;
+    }
+    (target - 1) * count <= STRIP_BUDGET * done
+}
+
 /// Most identity guards a recording emits to forward loads ([`Recorder::tell_apart`]).
 pub const IDENTITY_GUARDS: usize = 128;
 
@@ -662,6 +701,11 @@ pub struct Recorder {
     /// Back edges followed through loops without a trace, per loop header (its address in
     /// the execution copy): each unrolled loop gets [`LOOP_UNROLL`] of them.
     unrolled: Vec<(usize, u32)>,
+    /// The path of the root loop iteration being recorded (a hash of the instruction
+    /// addresses it went through), and those of the iterations already recorded: the strip
+    /// unroll keeps the group a whole number of periods of the paths ([`strip_admits`]).
+    strip_path: u64,
+    strip_paths: Vec<u64>,
     /// The loop-frame call (or generator step) being recorded through: its callee or its
     /// generator body is inlined, or about to be. A failure inside it stitches the trace
     /// there ([`Link::Stitch`]).
@@ -926,6 +970,8 @@ impl Recorder {
             chain_at: 0,
             passed_start: false,
             unrolled: Vec::new(),
+            strip_path: STRIP_PATH_SEED,
+            strip_paths: Vec::new(),
             call_insn: None,
             raised: None,
             insn_start: IrRef::FIRST,
@@ -3345,9 +3391,18 @@ impl Recorder {
         // Record up to four iterations of a small counted body in one trace.
         // Every latch is still guarded (including the scalar tail); the generated
         // loop's backedge poll is shared by the group. Budget the complete group,
-        // so a call that expanded into a large body never gets duplicated.
-        let strip = !inlined && self.is_loop_root() && offset == self.header && backward
-            && self.count > 0 && self.count <= 48 && self.unrolled_at(offset) < 3
+        // so a call that expanded into a large body never gets duplicated. The group is a
+        // whole number of periods of the iterations' paths ([`strip_admits`]): the loop body
+        // copies the group, so a branch alternating with the counter (`i & 1`) in a group of
+        // three would fail in the body's first copy at every entry.
+        let crossing = !inlined && self.is_loop_root() && offset == self.header && backward
+            && self.count > 0;
+        if crossing {
+            self.strip_paths.push(std::mem::replace(&mut self.strip_path, STRIP_PATH_SEED));
+        }
+        let strip = crossing
+            && (self.unrolled_at(offset) as usize) < STRIP_GROUP - 1
+            && strip_admits(&self.strip_paths, self.count)
             && self.trip_distance(offset).is_some_and(|distance| distance >= 4);
         let closes = !inlined
             && self.count > 0
@@ -3515,6 +3570,12 @@ impl Recorder {
         }
         self.last = Some(offset);
         self.count += 1;
+        if inlined || offset != self.header {
+            // The root header itself starts every iteration: only the instructions after it
+            // tell the iterations' paths apart.
+            self.strip_path = (self.strip_path ^ self.code.at(offset).addr() as u64)
+                .wrapping_mul(STRIP_PATH_PRIME);
+        }
         if unrolls {
             let key = self.code.at(offset).addr();
             match self.unrolled.iter_mut().find(|(at, _)| *at == key) {

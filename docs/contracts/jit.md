@@ -1110,6 +1110,17 @@ inlined consumer or generator; ADR 0161): a nest of short loops in a callee is u
 the calling loop's trace. The recording
 dispatch runs the anchor's saved instruction for it, as for armed stitch anchors.
 
+**Strip groups.** A root loop recording at its own header with a counted latch at least four
+trips from its bound (`Recorder::trip_distance`) records up to `STRIP_GROUP` = 4 iterations
+before closing; the loop optimisation then copies the whole group as the body. The group holds
+a whole number of periods of the recorded iterations' paths (`strip_admits`: an FNV hash of
+the instruction addresses after the header, per iteration; the period is the shortest one the
+paths repeat with). A body with a branch on `i & 1` records two iterations, or four, never
+three: with three the body's first copy expects the parity of the pre-roll's first iteration
+and fails at every entry. The group grows to the next multiple of the period when every
+iteration but its last fits `STRIP_BUDGET` = 48 instructions at the recorded average; a group
+not yet a whole number of periods completes within twice that.
+
 **Exhausted iterators.** `iter::iter_next` records the outcome it finds. On exhaustion it
 emits the guards that prove it and sets `Pending::IterEnd`; control must then fall through.
 In a root recording that leaves the loop (`left the loop`); a side recording continues in the
