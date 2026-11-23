@@ -98,6 +98,21 @@ impl Form for IVv {
     }
 }
 
+/// In-place constant arithmetic after materialization proves the right operand is the
+/// exact integer one. Using the ordinary arithmetic body also preserves subclass slots
+/// and arbitrary-precision promotion; only the operand load changes.
+pub struct IOne;
+
+impl Form for IOne {
+    const INPLACE: bool = true;
+
+    #[inline(always)]
+    unsafe fn operands(st: &St, o: impl Operands) -> (Value, Value) {
+        // SAFETY: B is the same verified input register as the canonical VK form.
+        (unsafe { st.r(o.b()) }, const { Value::int(1).unwrap() })
+    }
+}
+
 impl Form for IVk {
     const INPLACE: bool = true;
 
@@ -405,6 +420,7 @@ handlers! {
     (ITRUEDIVVV, IVv, TrueDiv), (IFLOORDIVVV, IVv, FloorDiv), (IMODVV, IVv, Mod),
     (IPOWVV, IVv, Pow), (ILSHIFTVV, IVv, LShift), (IRSHIFTVV, IVv, RShift),
     (IANDVV, IVv, And), (IXORVV, IVv, Xor), (IORVV, IVv, Or),
+    (IADDVK_ONE, IOne, Add), (ISUBVK_ONE, IOne, Sub),
     (IADDVK, IVk, Add), (ISUBVK, IVk, Sub), (IMULVK, IVk, Mul), (IMATMULVK, IVk, MatMul),
     (ITRUEDIVVK, IVk, TrueDiv), (IFLOORDIVVK, IVk, FloorDiv), (IMODVK, IVk, Mod),
     (IPOWVK, IVk, Pow), (ILSHIFTVK, IVk, LShift), (IRSHIFTVK, IVk, RShift),

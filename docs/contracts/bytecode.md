@@ -48,7 +48,7 @@ d0-dd    quickened forms (Phase 6): LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_G
          ITER_NEXT_LIST/TUPLE/RANGE, LOAD_METHOD_FUNC
 e0-ef    reserved for JIT entry forms         f0-f5  JS quickened forms
 f6       CMP_K                            f7-f8  JS_BINOP_INT_ADD/SUB
-f9-ff    reserved for instrumentation
+f9-fa    IADDVK_ONE/ISUBVK_ONE            fb-ff  reserved for instrumentation
 ```
 
 The JS compiler also uses flag-selected constant operands. `JS_BR_CMP_K` is `JS_BR_CMP`

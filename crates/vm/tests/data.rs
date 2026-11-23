@@ -66,6 +66,32 @@ fn rich_unit(op: Op) -> CodeUnit {
 }
 
 #[test]
+fn unit_step_specialization_requires_exact_one_and_preserves_python_arithmetic() {
+    let mut vm = support::start_vm(support::config(vm::Driver::Threaded, false, false));
+    for (op, byte, limit, bool_result) in [
+        (Op::IADDVK, Op::IADDVK_ONE, Value::INT_MAX, 2),
+        (Op::ISUBVK, Op::ISUBVK_ONE, Value::INT_MIN, 0),
+    ] {
+        let mut words = vec![Ins::ad(Op::ENTER, 0, 0)];
+        words.extend(Ins::wide_abc(op, 0, 0, 256));
+        words.push(Ins::ad(Op::RETURN, 0, 0));
+        let mut unit = support::function_unit("step", &["x"], words);
+        unit.consts = vec![Constant::Bool(false); 257];
+        unit.consts[256] = Constant::Int(Int::Small(1));
+        let function = support::make_function(&mut vm, &unit);
+        assert_eq!(support::invoke(&mut vm, function, &[Value::TRUE], &[]), Ok(support::int(bool_result)));
+        let overflow = support::invoke(&mut vm, function, &[support::int(limit)], &[]).unwrap();
+        assert!(overflow.is_bigint());
+        assert_eq!(function.code().execution_op(2), Some(byte));
+        assert_eq!(function.code().canon()[2].op(), Some(op));
+        unit.consts[256] = Constant::Bool(true);
+        let function = support::make_function(&mut vm, &unit);
+        assert_eq!(support::invoke(&mut vm, function, &[Value::TRUE], &[]), Ok(support::int(bool_result)));
+        assert_eq!(function.code().execution_op(2), Some(op));
+    }
+}
+
+#[test]
 fn every_arithmetic_form_keeps_operand_order_and_python_integer_semantics() {
     let operations = [
         (

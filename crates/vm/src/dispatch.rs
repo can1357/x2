@@ -609,17 +609,17 @@ pub unsafe fn reserved(st: &mut St, o: impl Operands) -> Ctl {
 // Fuse a narrow compare into its producer only when the active dispatch entry is
 // ordinary: counting, tracing and step drivers must still see both boundaries.
 macro_rules! fuse_loop_compare {
-    (@emit $st:ident, $next:ident, $dispatch:ident) => {
-        if $next.op_byte() == Op::JS_BR_CMP as u8
-            && core::ptr::fn_addr_eq((*$dispatch.add(Op::JS_BR_CMP as usize)).0,
-                threaded::JS_BR_CMP as abi::Handler)
+    (@emit $cmp:ident, $st:ident, $next:ident, $dispatch:ident) => {
+        if $next.op_byte() == Op::$cmp as u8
+            && core::ptr::fn_addr_eq((*$dispatch.add(Op::$cmp as usize)).0,
+                threaded::$cmp as abi::Handler)
         {
             $st.ins = $next;
             let cmp_pc = $st.pc;
             let operand = Fast::of(&$st);
-            match ops::JS_BR_CMP(&mut $st, operand) {
+            match ops::$cmp(&mut $st, operand) {
                 Ctl::Next => $next = $st.fetch(),
-                Ctl::Exit(BAIL) => become generic::JS_BR_CMP(cmp_pc, $st.base, $st.kbase,
+                Ctl::Exit(BAIL) => become generic::$cmp(cmp_pc, $st.base, $st.kbase,
                     $dispatch, $st.th, $st.ins),
                 Ctl::Exit(POLL_AFTER) => become poll_then_next($st.pc, $st.base, $st.kbase,
                     $dispatch, $st.th, $st.ins),
@@ -628,9 +628,18 @@ macro_rules! fuse_loop_compare {
             }
         }
     };
-    (JS_UNARY, $($arg:ident),+) => { fuse_loop_compare!(@emit $($arg),+) };
-    (JS_BINOP_K, $($arg:ident),+) => { fuse_loop_compare!(@emit $($arg),+) };
-    (LOAD_CELL, $($arg:ident),+) => { fuse_loop_compare!(@emit $($arg),+) };
+    (JS_UNARY, $($arg:ident),+) => { fuse_loop_compare!(@emit JS_BR_CMP, $($arg),+) };
+    (JS_BINOP_K, $($arg:ident),+) => { fuse_loop_compare!(@emit JS_BR_CMP, $($arg),+) };
+    (@python $st:ident, $next:ident, $dispatch:ident) => {
+        match $next.op_byte() {
+            x if x == Op::BR_CMP_VK as u8 => { fuse_loop_compare!(@emit BR_CMP_VK, $st, $next, $dispatch) }
+            x if x == Op::BR_CMP_VV as u8 => { fuse_loop_compare!(@emit BR_CMP_VV, $st, $next, $dispatch) }
+            _ => {}
+        }
+    };
+    (IADDVK_ONE, $($arg:ident),+) => { fuse_loop_compare!(@python $($arg),+) };
+    (ISUBVK_ONE, $($arg:ident),+) => { fuse_loop_compare!(@python $($arg),+) };
+    (LOAD_CELL, $($arg:ident),+) => { fuse_loop_compare!(@emit JS_BR_CMP, $($arg),+) };
     ($other:ident, $($arg:ident),+) => {};
 }
 

@@ -1204,7 +1204,8 @@ impl Code {
             // SAFETY: the execution copy holds `canon.len()` words.
             let mut word = unsafe { words.add(pc).read() };
             if pc == 0 && word.op_byte() == LAZY_ENTRY {
-                word = Ins::from_bits((word.bits() & !0xff) | Op::ENTER as u32);
+                // The verifier requires both unused ENTER operands to be zero.
+                word = Ins::ad(Op::ENTER, 0, 0);
             }
             // SAFETY: caller contract.
             unsafe { block.add(offset).cast::<Ins>().add(pc).write(word) };
@@ -2604,6 +2605,11 @@ const _: () = assert!(
 /// run.
 pub const LAZY_ENTRY: u8 = 0xef;
 
+/// The loader already walks every instruction to plan binary sites. Remember whether
+/// activation has any constant-step candidates in an unused operand of the temporary
+/// entry. This costs no extra code-object field and no scan for other functions.
+const LAZY_HAS_UNIT_STEPS: u32 = 1 << 8;
+
 /// The byte offset of the canonical words in `code`'s cache block (after the five cache
 /// arrays, as [`materialise`] plans them) and the block's size in `Value` words.
 const fn lazy_canon_layout(code: &Code) -> (usize, usize) {
@@ -2836,6 +2842,7 @@ fn build_block(
     // hash on every numeric hit. Reserve only the span of specialisable instructions.
     let mut words_iter = parts.canon.iter();
     let mut pc = 0;
+    let mut has_unit_steps = false;
     let mut binary_first = None;
     let mut binary_end = 0;
     while let Some(first) = words_iter.next() {
@@ -2846,6 +2853,7 @@ fn build_block(
             first
         };
         let op = core.op().expect("verified opcode");
+        has_unit_steps |= matches!(op, Op::IADDVK | Op::ISUBVK);
         let x = op.info().x.and_then(|_| words_iter.next());
         if op == Op::JS_BINOP
             && x.is_some_and(|word| crate::ops::js_cache::numeric_operator(word.bits()))
@@ -2948,8 +2956,9 @@ fn build_block(
             });
         }
         code.words.set(execution);
-        if let Some(entry) = parts.canon.iter().next() {
-            let lazy = Ins::from_bits((entry.bits() & !0xff) | u32::from(LAZY_ENTRY));
+        if len != 0 {
+            let flags = if has_unit_steps { LAZY_HAS_UNIT_STEPS } else { 0 };
+            let lazy = Ins::from_bits(flags | u32::from(LAZY_ENTRY));
             code.words.get().write(lazy);
         }
         let positions_len = parts.positions.len();
@@ -3021,6 +3030,31 @@ fn build_block(
     code.block_words.set(total_words);
     rt.barrier(code);
     Ok(())
+}
+
+/// Select constant-one in-place arithmetic in the writable execution copy, never in
+/// the canonical stream. Do this on first activation: code.replace(co_consts=...) has
+/// finished installing the replacement pool, and no instruction has executed yet.
+fn specialize_unit_steps(code: &Code) {
+    let canon = code.canon();
+    let constants = code.consts();
+    let mut pc = 1; // ENTER
+    while pc < canon.len() {
+        let first = canon[pc];
+        let wide = first.op_byte() == Op::WIDE as u8;
+        pc += usize::from(wide);
+        let core = canon[pc];
+        let op = core.op().expect("verified instruction");
+        if matches!(op, Op::IADDVK | Op::ISUBVK) {
+            let k = if wide { abi::Wide::new(first, core).c() } else { core.c() };
+            if constants[k] == const { Value::int(1).unwrap() } {
+                let byte = if op == Op::IADDVK { Op::IADDVK_ONE } else { Op::ISUBVK_ONE };
+                // SAFETY: pc indexes the execution copy's core word, distinct from canon.
+                unsafe { code.words().add(pc).write(core.with_op(byte)) };
+            }
+        }
+        pc += op.words();
+    }
 }
 
 /// Creates the cache arrays of `code` the first time it runs, all cold, in one exact-size block.
@@ -3137,7 +3171,11 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
         (*header).call = code.sites_table_ptr(&code.call);
         (*header).item = code.sites_table_ptr(&code.item);
         (*header).iter = code.sites_table_ptr(&code.iter);
-        code.words.get().write(code.canon()[0]);
+        let entry = code.words.get();
+        if state.counter != DISABLED && entry.read().bits() & LAZY_HAS_UNIT_STEPS != 0 {
+            specialize_unit_steps(&code);
+        }
+        entry.write(code.canon()[0]);
     }
     Ok(())
 }
