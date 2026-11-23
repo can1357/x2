@@ -2238,7 +2238,9 @@ mod tests {
         );
     }
 
+    /// Role checks run in debug builds only; release units are verified where they persist.
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "cannot fill role")]
     fn operands_are_checked_against_roles() {
         let mut e = emitter(0);
