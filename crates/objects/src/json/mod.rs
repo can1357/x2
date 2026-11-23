@@ -159,25 +159,51 @@ struct Spelling {
 }
 
 /// Bounded scratch for repeated binary64 values in numeric data sets.
-pub struct NumberSpellings([Spelling; 64]);
+pub struct NumberSpellings {
+    entries: [std::mem::MaybeUninit<Spelling>; 64],
+    occupied: u64,
+    misses: u8,
+    bypass: u16,
+}
 
 impl Default for NumberSpellings {
     fn default() -> Self {
-        Self([Spelling { bits: 0, bytes: [0; 32], len: 0 }; 64])
+        Self { entries: [std::mem::MaybeUninit::uninit(); 64], occupied: 0, misses: 0, bypass: 0 }
     }
 }
 
 impl NumberSpellings {
-    /// Get one spelling, filling the entry only on a miss. An entry with `len = 0` is empty.
+    /// High-entropy numeric streams cost more to cache than to format directly.
+    /// Occasionally retry the cache in case a later part of the document repeats.
+    #[inline]
+    pub fn enabled(&mut self) -> bool {
+        if self.bypass == 0 { true } else { self.bypass -= 1; false }
+    }
+
+    /// Get one spelling, filling the entry only on a miss.
     #[inline]
     pub fn get(&mut self, f: f64, format: impl FnOnce(f64, &mut [u8; 32]) -> usize) -> &str {
         let bits = f.to_bits();
         let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let entry = &mut self.0[(hash >> 58) as usize];
+        let i = (hash >> 58) as usize;
+        let bit = 1u64 << i;
+        let slot = &mut self.entries[i];
+        let entry = if self.occupied & bit == 0 {
+            self.occupied |= bit;
+            slot.write(Spelling { bits: 0, bytes: [0; 32], len: 0 })
+        } else {
+            // SAFETY: the bit is set only when slot.write initialized this entry.
+            unsafe { slot.assume_init_mut() }
+        };
         if entry.bits != bits || entry.len == 0 {
             entry.len = format(f, &mut entry.bytes) as u8;
             entry.bits = bits;
-        }
+            self.misses += 1;
+            if self.misses == 64 {
+                self.misses = 0;
+                self.bypass = 1024;
+            }
+        } else { self.misses = 0; }
         std::str::from_utf8(&entry.bytes[..usize::from(entry.len)]).expect("ASCII decimal")
     }
 }

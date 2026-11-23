@@ -325,6 +325,10 @@ impl Encode {
     }
 
     fn write_float(&mut self, number: f64) {
+        if !self.numbers.enabled() {
+            float::with_repr(number, |s| self.out.ascii(s.as_bytes()));
+            return;
+        }
         let spelling = self.numbers.get(number, |n, dst| float::with_repr(n, |text| {
             dst[..text.len()].copy_from_slice(text.as_bytes());
             text.len()

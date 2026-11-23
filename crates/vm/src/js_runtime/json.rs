@@ -120,7 +120,9 @@ impl Compact {
     fn emit(&mut self, rt: &Rt, out: &mut String, value: Value) -> bool {
         if value.is_float() {
             let f = value.as_f64();
-            if f.is_finite() {
+            if f.is_finite() && !self.numbers.enabled() {
+                out.push_str(number_text(f, &mut [0; 64]));
+            } else if f.is_finite() {
                 out.push_str(self.numbers.get(f, |n, dst| {
                     let mut bytes = [0; 64];
                     let text = number_text(n, &mut bytes);
