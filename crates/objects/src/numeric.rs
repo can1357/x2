@@ -318,8 +318,13 @@ fn small_op<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, x: i
         }
         BinOp::RShift if y >= 0 => x >> y.min(127) as u32,
         BinOp::FloorDiv | BinOp::Mod | BinOp::DivMod if y != 0 && (x != i128::MIN || y != -1) => {
-            let mut q = x / y;
-            let mut r = x % y;
+            let (mut q, mut r) = if let (Ok(a), Ok(b)) = (i64::try_from(x), i64::try_from(y))
+                && (a != i64::MIN || b != -1)
+            {
+                (i128::from(a / b), i128::from(a % b))
+            } else {
+                (x / y, x % y)
+            };
             if !TRUNCATE && r != 0 && (r < 0) != (y < 0) {
                 q -= 1;
                 r += y;

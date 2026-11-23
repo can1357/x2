@@ -1954,6 +1954,13 @@ for (const f of [() => 1n + 1, () => +1n, () => 1n >>> 0n, () => 2n ** -1n, () =
                  () => BigInt.prototype.toString.call(1), () => (1n).toString(37), () => new BigInt(1)]) {
   try { f(); } catch (e) { console.log(e.name + ": " + e.message); }
 }
+function divide(a, b) { return a / b; }
+for (let i = 0; i < 100; i++) {
+  if (divide(-7n, 3n) !== -2n) throw new Error("BigInt division must truncate toward zero");
+}
+let zero;
+try { divide(7n, 0n); } catch (e) { zero = e.name; }
+console.log(zero, divide(9, 2), divide({ valueOf() { return 9n; } }, 2n));
 BigInt.prototype.toJSON = function () { return this.toString() + "n"; };
 console.log(JSON.stringify({ a: 12n, b: [3n] }));
 "#;
@@ -1979,6 +1986,7 @@ TypeError: JSON.stringify cannot serialize BigInt.
 TypeError: 'this' value must be a BigInt or BigIntObject
 RangeError: toString() radix argument must be between 2 and 36
 TypeError: function is not a constructor (evaluating 'new BigInt(1)')
+RangeError 4.5 4n
 {\"a\":\"12n\",\"b\":[\"3n\"]}
 ";
 

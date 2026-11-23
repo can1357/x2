@@ -85,8 +85,12 @@ pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
 /// Multiplies normalized magnitudes into zeroed caller-provided scratch.
 pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
-    if let &[factor] = b {
-        return mul_word(a, factor, out);
+    let Some((&first, rest)) = b.split_first() else {
+        return a.len();
+    };
+    let len = mul_word(a, first, out);
+    if rest.is_empty() {
+        return len;
     }
     // Tile each row into a fixed number of limbs so LLVM can unroll the multiply-add
     // carry chain even when operand lengths are not compile-time constants.
@@ -97,7 +101,8 @@ pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
         *carry = sum >> 64;
     }
     let (blocks, tail) = a.as_chunks::<4>();
-    for (offset, &factor) in b.iter().enumerate() {
+    for (offset, &factor) in rest.iter().enumerate() {
+        let offset = offset + 1;
         let span = &mut out[offset..=offset + a.len()];
         let mut carry = 0;
         let (digits, top) = span.split_at_mut(a.len());
@@ -420,6 +425,15 @@ pub fn parse_integer(text: &[u8], radix: u32) -> Option<Integer> {
     Integer::parse_bytes(text, radix)
 }
 
+/// For `a >= b > 0` of the same width, the leading limbs can prove `a < 2*b`.
+#[inline]
+fn quotient_is_one(a: &[u64], b: &[u64]) -> bool {
+    a.len() == b.len() && {
+        let top = b.len() - 1;
+        a[top] - b[top] < b[top]
+    }
+}
+
 /// Unsigned remainder of two inline magnitudes (`a > b > 0`) into divisor-width storage.
 pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let &[word] = b {
@@ -429,6 +443,9 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
             .rev()
             .fold(0, |r, &digit| (r << 64 | u128::from(digit)) % word) as u64;
         return 1;
+    }
+    if quotient_is_one(a, b) {
+        return sub(a, b, out);
     }
     if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
         return len;
@@ -462,6 +479,10 @@ pub fn quotient(a: &[u64], b: &[u64], out: &mut [u64]) -> bool {
             rest = pair - q * word;
         }
         return rest != 0;
+    }
+    if quotient_is_one(a, b) {
+        out[0] = 1;
+        return a != b;
     }
     let mut u = [0; MEDIUM_LIMBS + 1];
     long_division(a, b, &mut u, |index, digit| out[index] = digit);
