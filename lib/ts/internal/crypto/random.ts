@@ -1,0 +1,224 @@
+// internal:crypto/random — node:crypto's random APIs (randomBytes, randomFill[Sync],
+// randomInt, randomUUID, getRandomValues) over Python's `posix.urandom`.
+//
+// Ported from Node.js lib/internal/crypto/random.js. Callback forms run the draw
+// synchronously and deliver the result with `process.nextTick` semantics.
+//
+// Copyright Joyent, Inc. and other Node contributors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit
+// persons to whom the Software is furnished to do so, subject to the
+// following conditions:
+//
+// The above copyright notice and this permission notice shall be included
+// in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+// NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+// DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+// USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+import * as posix from "py:posix";
+import { Buffer } from "node:buffer";
+import { invalidArgType, outOfRange } from "internal:errors";
+import { nextTick } from "internal:loop";
+import { validateBoolean, validateFunction, validateNumber, validateObject } from "internal:validators";
+import { isAnyArrayBuffer, isArrayBufferView } from "internal:crypto/util";
+
+/** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
+// biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
+type Dynamic = any;
+
+type Callback = (this: unknown, ...args: unknown[]) => void;
+
+const kMaxInt32 = 2 ** 31 - 1;
+// Node's buffer.kMaxLength (2 ** 53 - 1) exceeds int32, so the int32 bound applies.
+const kMaxPossibleLength = kMaxInt32;
+
+/** Overwrites `length` bytes of `buffer` (an ArrayBuffer or view) from byte `offset` of its storage. */
+function fillRandom(buffer: ArrayBuffer | ArrayBufferView, offset: number, length: number): void {
+	const target = isAnyArrayBuffer(buffer)
+		? new Uint8Array(buffer, offset, length)
+		: new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length);
+	target.set(new Uint8Array(posix.urandom(length)));
+}
+
+function assertOffset(offset: unknown, elementSize: number, length: number): number {
+	validateNumber(offset, "offset");
+	const bytes = (offset as number) * elementSize;
+	const maxLength = Math.min(length, kMaxPossibleLength);
+	if (Number.isNaN(bytes) || bytes > maxLength || bytes < 0) throw outOfRange("offset", `>= 0 && <= ${maxLength}`, bytes);
+	return bytes >>> 0;
+}
+
+function assertSize(size: unknown, elementSize: number, offset: number, length: number): number {
+	validateNumber(size, "size");
+	const bytes = (size as number) * elementSize;
+	if (Number.isNaN(bytes) || bytes > kMaxPossibleLength || bytes < 0) {
+		throw outOfRange("size", `>= 0 && <= ${kMaxPossibleLength}`, bytes);
+	}
+	if (bytes + offset > length) throw outOfRange("size + offset", `<= ${length}`, bytes + offset);
+	return bytes >>> 0;
+}
+
+function validateRandomTarget(buf: unknown): asserts buf is ArrayBuffer | ArrayBufferView {
+	if (!isAnyArrayBuffer(buf) && !isArrayBufferView(buf)) throw invalidArgType("buf", ["ArrayBuffer", "ArrayBufferView"], buf);
+}
+
+export function randomBytes(size: unknown, callback?: Callback): Buffer | undefined {
+	const length = assertSize(size, 1, 0, Infinity);
+	if (callback !== undefined) validateFunction(callback, "callback");
+	const buf = Buffer.from(posix.urandom(length));
+	if (callback === undefined) return buf;
+	nextTick(callback, null, buf);
+	return undefined;
+}
+
+export function randomFillSync<T>(buf: T, offset: unknown = 0, size?: unknown): T {
+	validateRandomTarget(buf);
+	const elementSize = (buf as Dynamic).BYTES_PER_ELEMENT || 1;
+	const byteOffset = assertOffset(offset, elementSize, buf.byteLength);
+	const length = size === undefined ? buf.byteLength - byteOffset : assertSize(size, elementSize, byteOffset, buf.byteLength);
+	if (length !== 0) fillRandom(buf, byteOffset, length);
+	return buf;
+}
+
+export function randomFill(buf: unknown, offset?: unknown, size?: unknown, callback?: unknown): void {
+	validateRandomTarget(buf);
+	const elementSize = (buf as Dynamic).BYTES_PER_ELEMENT || 1;
+	if (typeof offset === "function") {
+		callback = offset;
+		offset = 0;
+		// `size` is an element count here; assertSize turns it into bytes.
+		size = (buf as Dynamic).length;
+	} else if (typeof size === "function") {
+		callback = size;
+		size = (buf as Dynamic).length - (offset as number);
+	} else {
+		validateFunction(callback, "callback");
+	}
+	const byteOffset = assertOffset(offset, elementSize, buf.byteLength);
+	const length = size === undefined ? buf.byteLength - byteOffset : assertSize(size, elementSize, byteOffset, buf.byteLength);
+	if (length === 0) {
+		(callback as Callback)(null, buf);
+		return;
+	}
+	fillRandom(buf, byteOffset, length);
+	nextTick(callback as Callback, null, buf);
+}
+
+// Largest integer readable from 6 random bytes.
+const RAND_MAX = 0xffff_ffff_ffff;
+
+// Random data for randomInt; each draw consumes 6 bytes, so the size is a multiple of 6.
+const randomCache = new Uint8Array(6 * 1024);
+let randomCacheOffset = randomCache.length;
+
+/** A random integer in [min, max); `randomInt(max)` and callback forms as in Node. */
+export function randomInt(min: unknown, max?: unknown, callback?: unknown): number | undefined {
+	const minNotSpecified = typeof max === "undefined" || typeof max === "function";
+	if (minNotSpecified) {
+		callback = max;
+		max = min;
+		min = 0;
+	}
+	const isSync = typeof callback === "undefined";
+	if (!isSync) validateFunction(callback, "callback");
+	if (!Number.isSafeInteger(min)) throw invalidArgType("min", "a safe integer", min);
+	if (!Number.isSafeInteger(max)) throw invalidArgType("max", "a safe integer", max);
+	const lo = min as number;
+	const hi = max as number;
+	if (hi <= lo) throw outOfRange("max", `greater than the value of "min" (${lo})`, hi);
+
+	const range = hi - lo;
+	if (!(range <= RAND_MAX)) throw outOfRange(`max${minNotSpecified ? "" : " - min"}`, `<= ${RAND_MAX}`, range);
+
+	// x % range is unbiased only for x drawn uniformly below randLimit.
+	const randLimit = RAND_MAX - (RAND_MAX % range);
+	while (true) {
+		if (randomCacheOffset === randomCache.length) {
+			fillRandom(randomCache, 0, randomCache.length);
+			randomCacheOffset = 0;
+		}
+		const c = randomCache;
+		const o = randomCacheOffset;
+		const x = ((((c[o] * 256 + c[o + 1]) * 256 + c[o + 2]) * 256 + c[o + 3]) * 256 + c[o + 4]) * 256 + c[o + 5];
+		randomCacheOffset += 6;
+		if (x < randLimit) {
+			const n = (x % range) + lo;
+			if (isSync) return n;
+			nextTick(callback as Callback, undefined, n);
+			return undefined;
+		}
+	}
+}
+
+const kHexBytes: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+function serializeUUID(buf: Uint8Array, offset: number): string {
+	const h = kHexBytes;
+	return (
+		h[buf[offset]] +
+		h[buf[offset + 1]] +
+		h[buf[offset + 2]] +
+		h[buf[offset + 3]] +
+		"-" +
+		h[buf[offset + 4]] +
+		h[buf[offset + 5]] +
+		"-" +
+		h[(buf[offset + 6] & 0x0f) | 0x40] +
+		h[buf[offset + 7]] +
+		"-" +
+		h[(buf[offset + 8] & 0x3f) | 0x80] +
+		h[buf[offset + 9]] +
+		"-" +
+		h[buf[offset + 10]] +
+		h[buf[offset + 11]] +
+		h[buf[offset + 12]] +
+		h[buf[offset + 13]] +
+		h[buf[offset + 14]] +
+		h[buf[offset + 15]]
+	);
+}
+
+// Version 4 UUIDs are cut from batches of kBatchSize * 16 random bytes.
+const kBatchSize = 128;
+let uuidData: Uint8Array | undefined;
+let uuidBatch = 0;
+
+/** An RFC 4122 version 4 UUID string. */
+export function randomUUID(options?: unknown): string {
+	if (options !== undefined) validateObject(options, "options");
+	const { disableEntropyCache = false } = (options ?? {}) as Dynamic;
+	validateBoolean(disableEntropyCache, "options.disableEntropyCache");
+	if (disableEntropyCache) return serializeUUID(new Uint8Array(posix.urandom(16)), 0);
+	uuidData ??= new Uint8Array(16 * kBatchSize);
+	if (uuidBatch === 0) fillRandom(uuidData, 0, uuidData.length);
+	uuidBatch = (uuidBatch + 1) % kBatchSize;
+	return serializeUUID(uuidData, uuidBatch * 16);
+}
+
+/** Web Crypto `getRandomValues`: integer typed arrays of at most 65536 bytes, filled in place. */
+export function getRandomValues<T>(data: T): T {
+	if (
+		!isArrayBufferView(data) ||
+		data instanceof DataView ||
+		data instanceof Float16Array ||
+		data instanceof Float32Array ||
+		data instanceof Float64Array
+	) {
+		throw new DOMException("The data argument must be an integer-type TypedArray", "TypeMismatchError");
+	}
+	if (data.byteLength > 65536) throw new DOMException("The requested length exceeds 65,536 bytes", "QuotaExceededError");
+	if (data.byteLength !== 0) fillRandom(data, 0, data.byteLength);
+	return data;
+}
+
+export default { randomBytes, randomFillSync, randomFill, randomInt, randomUUID, getRandomValues };

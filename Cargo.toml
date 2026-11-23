@@ -26,6 +26,7 @@ regex = { path = "crates/regex" }
 jit = { path = "crates/jit" }
 capi = { path = "crates/capi" }
 ts = { path = "crates/ts" }
+tcc = { path = "crates/tcc" }
 wasm = { path = "crates/wasm" }
 
 # Pre-approved external crates (PLAN.md §2.1). Anything else needs an ADR.

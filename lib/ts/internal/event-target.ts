@@ -1,0 +1,292 @@
+type Listener = ((event: Event) => void) | { handleEvent(event: Event): void };
+type ListenerOptions = boolean | { capture?: boolean; once?: boolean; passive?: boolean; signal?: AbortSignal };
+type EventOptions = { bubbles?: boolean; cancelable?: boolean; composed?: boolean };
+
+type Subscription = {
+    callback: Listener;
+    capture: boolean;
+    once: boolean;
+    passive: boolean;
+    removed: boolean;
+    disconnect?: () => void;
+};
+
+type EventState = {
+    target: EventTarget | null;
+    current: EventTarget | null;
+    dispatching: boolean;
+    stopped: boolean;
+    immediate: boolean;
+    prevented: boolean;
+    passive: boolean;
+};
+
+const eventStateKey = Symbol("Event.state");
+
+/** An event dispatched to listeners registered on an EventTarget. */
+export class Event {
+    static readonly NONE = 0;
+    static readonly CAPTURING_PHASE = 1;
+    static readonly AT_TARGET = 2;
+    static readonly BUBBLING_PHASE = 3;
+    readonly type: string;
+    readonly bubbles: boolean;
+    readonly cancelable: boolean;
+    readonly composed: boolean;
+    readonly timeStamp: number;
+    readonly isTrusted = false;
+    readonly [eventStateKey]: EventState;
+
+    constructor(type: string, options: EventOptions = {}) {
+        if (arguments.length === 0) throw new TypeError("Event requires a type");
+        this.type = String(type);
+        this.bubbles = Boolean(options?.bubbles);
+        this.cancelable = Boolean(options?.cancelable);
+        this.composed = Boolean(options?.composed);
+        this.timeStamp = performance.now();
+        this[eventStateKey] = {
+            target: null, current: null, dispatching: false, stopped: false,
+            immediate: false, prevented: false, passive: false,
+        };
+    }
+
+    get target(): EventTarget | null { return eventState(this).target; }
+    get currentTarget(): EventTarget | null { return eventState(this).current; }
+    get srcElement(): EventTarget | null { return this.target; }
+    get eventPhase(): number { return eventState(this).dispatching ? Event.AT_TARGET : Event.NONE; }
+    get defaultPrevented(): boolean { return eventState(this).prevented; }
+    get cancelBubble(): boolean { return eventState(this).stopped; }
+    set cancelBubble(value: boolean) { if (value) this.stopPropagation(); }
+    get returnValue(): boolean { return !this.defaultPrevented; }
+    set returnValue(value: boolean) { if (!value) this.preventDefault(); }
+
+    /** Stops dispatch to any later target. */
+    stopPropagation(): void { eventState(this).stopped = true; }
+
+    /** Stops dispatch to any remaining listener on the current target. */
+    stopImmediatePropagation(): void {
+        const state = eventState(this);
+        state.stopped = true;
+        state.immediate = true;
+    }
+
+    /** Cancels a cancelable event unless the active listener is passive. */
+    preventDefault(): void {
+        const state = eventState(this);
+        if (this.cancelable && !state.passive) state.prevented = true;
+    }
+
+    /** Returns the dispatch path; these event targets have no parent. */
+    composedPath(): EventTarget[] {
+        const current = eventState(this).current;
+        return current === null ? [] : [current];
+    }
+}
+
+function eventState(event: Event): EventState {
+    const state = event?.[eventStateKey];
+    if (state === undefined) throw new TypeError("Expected an Event");
+    return state;
+}
+
+/** An Event carrying application-defined data. */
+export class CustomEvent<T = unknown> extends Event {
+    readonly detail: T | null;
+
+    constructor(type: string, options: EventOptions & { detail?: T } = {}) {
+        super(type, options);
+        this.detail = options?.detail ?? null;
+    }
+}
+
+/** A standalone target with ordered, removable listeners and abort integration. */
+export class EventTarget {
+    #subscriptions = new Map<string, Subscription[]>();
+
+    /** Adds a listener identified by event type, callback identity and capture flag. */
+    addEventListener(type: string, callback: Listener | null, options: ListenerOptions = false): void {
+        if (callback == null) return;
+        if (typeof callback !== "function" && typeof callback !== "object") {
+            throw new TypeError("Listener must be a function or an object");
+        }
+        type = String(type);
+        const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+        const signal = typeof options === "object" ? options?.signal : undefined;
+        if (signal !== undefined && !(signal instanceof AbortSignal)) {
+            throw new TypeError("The signal option must be an AbortSignal");
+        }
+        if (signal?.aborted) return;
+        let entries = this.#subscriptions.get(type);
+        if (entries === undefined) {
+            entries = [];
+            this.#subscriptions.set(type, entries);
+        }
+        if (entries.some(entry => entry.callback === callback && entry.capture === capture)) return;
+        const entry: Subscription = {
+            callback, capture, removed: false,
+            once: typeof options === "object" && Boolean(options?.once),
+            passive: typeof options === "object" && Boolean(options?.passive),
+        };
+        if (signal !== undefined) {
+            entry.disconnect = subscribeAbort(signal, () => this.#remove(type, entry));
+        }
+        entries.push(entry);
+    }
+
+    #remove(type: string, entry: Subscription): void {
+        if (entry.removed) return;
+        entry.removed = true;
+        entry.disconnect?.();
+        const entries = this.#subscriptions.get(type);
+        if (entries === undefined) return;
+        const index = entries.indexOf(entry);
+        if (index >= 0) entries.splice(index, 1);
+        if (entries.length === 0) this.#subscriptions.delete(type);
+    }
+
+    /** Removes the matching listener, if registered. */
+    removeEventListener(type: string, callback: Listener | null, options: ListenerOptions = false): void {
+        type = String(type);
+        const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+        const entry = this.#subscriptions.get(type)?.find(
+            entry => entry.callback === callback && entry.capture === capture,
+        );
+        if (entry !== undefined) this.#remove(type, entry);
+    }
+
+    /** Synchronously dispatches listeners; returns false if the event was canceled. */
+    dispatchEvent(event: Event): boolean {
+        const state = eventState(event);
+        if (state.dispatching) throw new DOMException("Event is already being dispatched", "InvalidStateError");
+        state.dispatching = true;
+        state.target = this;
+        state.current = this;
+        try {
+            const entries = this.#subscriptions.get(event.type)?.slice() ?? [];
+            for (const capture of [true, false]) {
+                for (const entry of entries) {
+                    if (state.immediate) break;
+                    if (entry.removed || entry.capture !== capture) continue;
+                    if (entry.once) this.#remove(event.type, entry);
+                    state.passive = entry.passive;
+                    try {
+                        const listener = entry.callback;
+                        if (typeof listener === "function") listener.call(this, event);
+                        else listener.handleEvent?.(event);
+                    } catch (error) {
+                        queueMicrotask(() => { throw error; });
+                    }
+                }
+            }
+        } finally {
+            state.dispatching = false;
+            state.current = null;
+            state.passive = false;
+            state.stopped = false;
+            state.immediate = false;
+        }
+        return !state.prevented;
+    }
+}
+
+type AbortState = {
+    aborted: boolean;
+    reason: unknown;
+    algorithms: Set<() => void>;
+    onabort: ((event: Event) => void) | null;
+};
+
+const abortStateKey = Symbol("AbortSignal.state");
+const signalToken = Symbol("AbortSignal constructor");
+
+function abortState(signal: AbortSignal): AbortState {
+    const state = signal?.[abortStateKey];
+    if (state === undefined) throw new TypeError("Expected an AbortSignal");
+    return state;
+}
+
+function subscribeAbort(signal: AbortSignal, algorithm: () => void): () => void {
+    const algorithms = abortState(signal).algorithms;
+    algorithms.add(algorithm);
+    return () => { algorithms.delete(algorithm); };
+}
+
+function abort(signal: AbortSignal, reason: unknown): void {
+    const state = abortState(signal);
+    if (state.aborted) return;
+    state.aborted = true;
+    state.reason = reason === undefined ? new DOMException("This operation was aborted", "AbortError") : reason;
+    const algorithms = Array.from(state.algorithms);
+    state.algorithms.clear();
+    for (const algorithm of algorithms) algorithm();
+    signal.dispatchEvent(new Event("abort"));
+}
+
+/** A cancellation signal containing a stable reason and one abort event. */
+export class AbortSignal extends EventTarget {
+    readonly [abortStateKey]: AbortState;
+
+    constructor(token: symbol) {
+        super();
+        if (token !== signalToken) throw new TypeError("Illegal constructor");
+        this[abortStateKey] = { aborted: false, reason: undefined, algorithms: new Set(), onabort: null };
+    }
+
+    get aborted(): boolean { return abortState(this).aborted; }
+    get reason(): unknown { return abortState(this).reason; }
+    get onabort(): ((event: Event) => void) | null { return abortState(this).onabort; }
+    set onabort(listener: ((event: Event) => void) | null) {
+        const state = abortState(this);
+        this.removeEventListener("abort", state.onabort);
+        state.onabort = typeof listener === "function" ? listener : null;
+        this.addEventListener("abort", state.onabort);
+    }
+
+    /** Throws the reason when cancellation has been requested. */
+    throwIfAborted(): void { if (this.aborted) throw this.reason; }
+
+    /** Returns a signal already aborted with the supplied reason. */
+    static abort(reason?: unknown): AbortSignal {
+        const signal = new AbortSignal(signalToken);
+        abort(signal, reason);
+        return signal;
+    }
+
+    /** Returns a signal canceled by a one-shot host timer. */
+    static timeout(milliseconds: number): AbortSignal {
+        const delay = Number(milliseconds);
+        if (!Number.isInteger(delay) || delay < 0 || delay > Number.MAX_SAFE_INTEGER) {
+            throw new RangeError("Invalid abort timeout");
+        }
+        const signal = new AbortSignal(signalToken);
+        setTimeout(() => abort(signal, new DOMException("The operation was aborted due to timeout", "TimeoutError")), delay).unref();
+        return signal;
+    }
+
+    /** Aborts when the first input signal aborts, retaining that signal's reason. */
+    static any(signals: Iterable<AbortSignal>): AbortSignal {
+        const sources = Array.from(signals);
+        for (const source of sources) {
+            if (!(source instanceof AbortSignal)) throw new TypeError("Expected an AbortSignal");
+        }
+        const first = sources.find(source => source.aborted);
+        if (first !== undefined) return AbortSignal.abort(first.reason);
+        const signal = new AbortSignal(signalToken);
+        const disconnect: Array<() => void> = [];
+        for (const source of sources) {
+            disconnect.push(subscribeAbort(source, () => {
+                for (const remove of disconnect) remove();
+                abort(signal, source.reason);
+            }));
+        }
+        return signal;
+    }
+}
+
+/** Owns an AbortSignal and can request its cancellation. */
+export class AbortController {
+    readonly signal = new AbortSignal(signalToken);
+
+    /** Aborts the signal once, preserving the first reason. */
+    abort(reason?: unknown): void { abort(this.signal, reason); }
+}

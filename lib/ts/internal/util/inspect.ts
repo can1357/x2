@@ -135,7 +135,6 @@ export const colors: { [name: string]: number[] } = {
 	framed: [51, 54],
 	overlined: [53, 55],
 	gray: [90, 39],
-	grey: [90, 39],
 	redBright: [91, 39],
 	greenBright: [92, 39],
 	yellowBright: [93, 39],
@@ -152,6 +151,24 @@ export const colors: { [name: string]: number[] } = {
 	bgCyanBright: [106, 49],
 	bgWhiteBright: [107, 49],
 };
+
+// Node's aliases: own, non-enumerable entries listed after the canonical names.
+for (const [alias, target] of [
+	["grey", "gray"],
+	["blackBright", "gray"],
+	["bgGrey", "bgGray"],
+	["bgBlackBright", "bgGray"],
+	["faint", "dim"],
+	["crossedout", "strikethrough"],
+	["strikeThrough", "strikethrough"],
+	["crossedOut", "strikethrough"],
+	["conceal", "hidden"],
+	["swapColors", "inverse"],
+	["swapcolors", "inverse"],
+	["doubleUnderline", "doubleunderline"],
+]) {
+	Object.defineProperty(colors, alias, { value: colors[target], writable: true, configurable: true, enumerable: false });
+}
 
 /** Style name per value kind (`util.inspect.styles`). */
 export const styles: { [kind: string]: string } = {
@@ -432,10 +449,16 @@ function isForeignPythonLike(value: Dynamic): boolean {
 }
 
 function getKeys(value: Dynamic, ctx: Context): string[] {
-	const keys = Object.keys(value);
+	// `showHidden` adds the non-enumerable own properties.
+	const keys = ctx.showHidden ? Object.getOwnPropertyNames(value) : Object.keys(value);
 	if (isPlainObject(value)) return keys;
 	// TS private fields (`#x`) are stored as instance attributes; they are never public keys.
 	return keys.filter((k: string) => !k.startsWith("#") && !k.startsWith("__"));
+}
+
+/** A canonical array index (`0` … `2 ** 32 - 2`). */
+function isArrayIndex(key: string): boolean {
+	return /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < 2 ** 32 - 1;
 }
 
 function getPrefix(constructor: string | null, tag: string, fallback: string, size = ""): string {
@@ -586,7 +609,8 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 	if (Array.isArray(value)) {
 		const prefix = constructor !== "Array" ? getPrefix(constructor, tag, "Array", `(${value.length})`) : "";
 		braces = [`${prefix}[`, "]"];
-		if (value.length === 0) return `${braces[0]}]`;
+		keys = getKeys(value, ctx).filter((key) => !isArrayIndex(key));
+		if (value.length === 0 && keys.length === 0) return `${braces[0]}]`;
 		extrasType = kArrayExtrasType;
 		formatter = formatArray;
 	} else if (value instanceof Set) {
@@ -763,6 +787,8 @@ function formatProperty(ctx: Context, value: Dynamic, recurseTimes: number, key:
 	if (type === kArrayType) return str;
 	if (typeof key === "symbol") {
 		name = ctx.stylize(String(key), "symbol");
+	} else if (ctx.showHidden && Object.getOwnPropertyDescriptor(value, key)?.enumerable === false) {
+		name = `[${key}]`;
 	} else if (keyStrRegExp.test(key)) {
 		name = key === "__proto__" ? "['__proto__']" : ctx.stylize(key, "name");
 	} else {

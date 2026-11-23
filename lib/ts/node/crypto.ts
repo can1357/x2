@@ -255,7 +255,7 @@ function hkdfCheck(digest: unknown, key: unknown, salt: unknown, info: unknown, 
 	const saltBytes = validateByteSource(salt, "salt");
 	const infoBytes = validateByteSource(info, "info");
 	validateInteger(length, "length", 0, kMaxLength);
-	if (infoBytes.byteLength > 1024) throw outOfRange("info", "must not contain more than 1024 bytes", infoBytes.byteLength);
+	if (infoBytes.length > 1024) throw outOfRange("info", "must not contain more than 1024 bytes", infoBytes.length);
 
 	const pythonName = availableDigest(digest);
 	if (pythonName === undefined) throw invalidDigest(digest);
@@ -310,7 +310,7 @@ export function timingSafeEqual(buf1: unknown, buf2: unknown): boolean {
 	}
 	const a = bytesOf(buf1 as ArrayBufferView);
 	const b = bytesOf(buf2 as ArrayBufferView);
-	if (a.byteLength !== b.byteLength) {
+	if (a.length !== b.length) {
 		throw codedError("ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length", RangeError);
 	}
 	return hashlibNative.compare_digest(a, b);

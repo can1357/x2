@@ -298,6 +298,20 @@ const uvMessages: { [code: string]: string } = {
 	EADDRNOTAVAIL: "address not available",
 	EAFNOSUPPORT: "address family not supported",
 	EAGAIN: "resource temporarily unavailable",
+	EAI_ADDRFAMILY: "address family not supported",
+	EAI_AGAIN: "temporary failure",
+	EAI_BADFLAGS: "bad ai_flags value",
+	EAI_BADHINTS: "invalid value for hints",
+	EAI_CANCELED: "request canceled",
+	EAI_FAIL: "permanent failure",
+	EAI_FAMILY: "ai_family not supported",
+	EAI_MEMORY: "out of memory",
+	EAI_NODATA: "no address",
+	EAI_NONAME: "unknown node or service",
+	EAI_OVERFLOW: "argument buffer overflow",
+	EAI_PROTOCOL: "resolved protocol is unknown",
+	EAI_SERVICE: "service not available for socket type",
+	EAI_SOCKTYPE: "socket type not supported",
 	EALREADY: "connection already in progress",
 	EBADF: "bad file descriptor",
 	EBUSY: "resource busy or locked",
@@ -351,6 +365,7 @@ const uvMessages: { [code: string]: string } = {
 	ETXTBSY: "text file is busy",
 	EXDEV: "cross-device link not permitted",
 	UNKNOWN: "unknown error",
+	EOF: "end of file",
 	ENXIO: "no such device or address",
 	EMLINK: "too many links",
 	EHOSTDOWN: "host is down",
@@ -372,6 +387,38 @@ export function uvErrmapGet(errnoValue: number): [string, string] {
 	if (known !== undefined) return [code, known];
 	const text = String(posix.strerror(errnoValue));
 	return [code, text.length > 0 ? text[0].toLowerCase() + text.slice(1) : text];
+}
+
+/**
+ * libuv's own codes for errors the platform has no errno for (`uv/errno.h`); every
+ * other `uvMessages` entry uses the negated platform errno.
+ */
+const uvFallbackErrno: { [code: string]: number } = {
+	EAI_ADDRFAMILY: -3000, EAI_AGAIN: -3001, EAI_BADFLAGS: -3002, EAI_CANCELED: -3003, EAI_FAIL: -3004,
+	EAI_FAMILY: -3005, EAI_MEMORY: -3006, EAI_NODATA: -3007, EAI_NONAME: -3008, EAI_OVERFLOW: -3009,
+	EAI_SERVICE: -3010, EAI_SOCKTYPE: -3011, EAI_BADHINTS: -3013, EAI_PROTOCOL: -3014,
+	EOF: -4095, UNKNOWN: -4094, E2BIG: -4093, EACCES: -4092, EADDRINUSE: -4091, EADDRNOTAVAIL: -4090,
+	EAFNOSUPPORT: -4089, EAGAIN: -4088, EALREADY: -4084, EBADF: -4083, EBUSY: -4082, ECANCELED: -4081,
+	ECHARSET: -4080, ECONNABORTED: -4079, ECONNREFUSED: -4078, ECONNRESET: -4077, EDESTADDRREQ: -4076,
+	EEXIST: -4075, EFAULT: -4074, EHOSTUNREACH: -4073, EINTR: -4072, EINVAL: -4071, EIO: -4070,
+	EISCONN: -4069, EISDIR: -4068, ELOOP: -4067, EMFILE: -4066, EMSGSIZE: -4065, ENAMETOOLONG: -4064,
+	ENETDOWN: -4063, ENETUNREACH: -4062, ENFILE: -4061, ENOBUFS: -4060, ENODEV: -4059, ENOENT: -4058,
+	ENOMEM: -4057, ENONET: -4056, ENOSPC: -4055, ENOSYS: -4054, ENOTCONN: -4053, ENOTDIR: -4052,
+	ENOTEMPTY: -4051, ENOTSOCK: -4050, ENOTSUP: -4049, EPERM: -4048, EPIPE: -4047, EPROTO: -4046,
+	EPROTONOSUPPORT: -4045, EPROTOTYPE: -4044, EROFS: -4043, ESHUTDOWN: -4042, ESPIPE: -4041, ESRCH: -4040,
+	ETIMEDOUT: -4039, ETXTBSY: -4038, EXDEV: -4037, EFBIG: -4036, ENOPROTOOPT: -4035, ERANGE: -4034,
+	ENXIO: -4033, EMLINK: -4032, EHOSTDOWN: -4031, EREMOTEIO: -4030, ENOTTY: -4029, EFTYPE: -4028,
+	EILSEQ: -4027, EOVERFLOW: -4026, ESOCKTNOSUPPORT: -4025, ENODATA: -4024, EUNATCH: -4023, ENOEXEC: -4022,
+};
+
+/** libuv's error map (`util.getSystemErrorMap()`): negative error number → `[code, message]`, in libuv order. */
+export function uvErrorMap(): Map<number, [string, string]> {
+	const map = new Map<number, [string, string]>();
+	for (const code in uvMessages) {
+		const platform = errno[code];
+		map.set(typeof platform === "number" ? -platform : uvFallbackErrno[code], [code, uvMessages[code]]);
+	}
+	return map;
 }
 
 /** Node's `AbortError`: `name` `AbortError`, `code` `ABORT_ERR`. */
@@ -475,6 +522,7 @@ export default {
 	methodNotImplemented,
 	unhandledError,
 	uvErrmapGet,
+	uvErrorMap,
 	systemErrorFrom,
 	uvException,
 };
