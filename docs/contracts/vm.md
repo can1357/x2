@@ -127,21 +127,39 @@ one at a time (greenlet): `exec::ExecContext` holds one suspended execution, and
 `exec::switch(vm, save_into, restore_from)` exchanges the *swap set* — the ABI thread's `pc`,
 `base`, `depth`, value-stack bounds and mark and both root lists
 (`Thread::exchange_execution`), `VmLocal`'s handled-exception top, driver floor,
-recording-suspension count and JIT stepping flag, and the per-thread `exec::CURRENT_CONTEXT`
-(`contextvars.context`). Everything else stays per thread, as in CPython's shared
+recording-suspension count and JIT stepping flag, the per-thread `exec::CURRENT_CONTEXT`
+(`contextvars.context`), and the trace layer's shadow stack (`trace::ExecTrace`: the shadow
+frames and their `trace.roots` slots; one saved while stepping was off is rebuilt before the
+next event). Everything else stays per thread, as in CPython's shared
 `PyThreadState`: the pending exception and `last_annotated`, the async exception, tracing, the
 thread dict, the other per-thread keys (one `traceback.live_frames` registry ordered by address
 serves every value stack of the block; `traceback::release_frame_object` ignores entries above
 the running stack's end), and the C API record. The thread's own execution is no context: an
 idle context takes it over as the save side of a switch and gives it back when restored; every
-other execution runs on its context's own value stack (`EXEC_STACK_BYTES`, 8 MiB, reserved
-when it starts), above its own bottom `ExcEntry`, starting at its creator's depth. A switch
-aborts a JIT or `--record` recording, starts a new thread-switch epoch (C API call marks) and
-makes a stepping tracer rebuild its shadow stack; it never touches the native stack, which the
+other execution runs on its context's own value stack (`EXEC_STACK_BYTES`, 8 MiB plus a guard
+page, taken when it starts), above its own bottom `ExcEntry`, starting at its creator's depth.
+Those stacks come from a process-wide `stack::StackPool` (at most `EXEC_STACK_POOL_REGIONS`,
+1024, free ones): freeing a context gives its stack back cleaned — every slot below its
+high-water mark plus the JIT's stack margin zeroed (in place up to `POOL_RESIDENT_BYTES`,
+64 KiB, else all its pages released: Linux `MADV_DONTNEED`, macOS a `MAP_FIXED` remap), the
+rest already zero or `None` by F1 — or unmaps it when the pool is full. A reused stack thus
+holds only zero bits and `None`, its bottom sentinel zero, as a fresh one does. Every value
+stack's guard page (`stack::StackRegion`) is a guard marker on Linux 6.13+
+(`madvise(MADV_GUARD_INSTALL)`, probed by the first reservation; the stack stays one map entry)
+and a `PROT_NONE` page otherwise (any `madvise` error, other systems: two map entries); either
+faults on access and survives the pool's cleaning. A switch
+aborts a JIT or `--record` recording and starts a new thread-switch epoch (C API call marks);
+it never touches the native stack, which the
 caller moves. `switch(vm, None, ctx)` ends the running context's execution (no frames left)
 and frees it; `exec::free` drops a suspended execution without unwinding, ending the liveness
-of its frame objects first (`traceback::detach_frame_objects`), as does a block leaving the
-registry for the contexts it orphans. `exec::frame` makes `gr_frame` (live frame object on the
+of its frame objects first (`traceback::detach_frame_objects`). A block leaving the registry
+orphans its contexts; those holding a suspended execution on their own stack join
+`Threads::orphans` (still reported, `exec::frame` gives live frame objects for them) until
+freed. `threads::finish`: a thread ending with suspended contexts first runs at most two
+collections plus queue services, so the greenlets it dropped are killed in their thread.
+`vm.hold_while_running(ptr, release)` / `vm.unhold()`: a native call records a reference it owns
+until it returns with the running context (nothing while the thread's own execution runs);
+`exec::free` releases those of a dropped execution, whose calls never return. `exec::frame` makes `gr_frame` (live frame object on the
 same block, a detached copy on another), `exec::context`/`set_context` read and write a
 suspended execution's `contextvars` context. Roots: gc.md "Suspended execution contexts".
 

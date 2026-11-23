@@ -548,12 +548,80 @@ pub(crate) fn after_switch_in(vm: &mut VmThread) {
     vm.set_tracing(wanted);
 }
 
-/// The running thread switched execution contexts (ADR 0179): its shadow stack follows the
-/// execution left behind, so a stepping thread rebuilds it before the next event.
-pub(crate) const fn after_exec_switch(vm: &mut VmThread) {
-    if vm.local.trace.active {
-        vm.local.trace.unsynced = true;
+/// One execution's shadow frames, kept by its execution context while it is suspended
+/// (ADR 0179): each execution of a thread has its own frames, so it has its own shadow stack.
+#[derive(Debug, Default)]
+pub(crate) struct ExecTrace {
+    /// The shadow frames, outermost first.
+    frames: Vec<Shadow>,
+    /// Their root slots ([`SHADOW_SLOTS`] per frame): frame object, pending callable and
+    /// argument. Reported by the context while it is suspended.
+    values: Vec<Value>,
+    /// Whether `frames` describe the execution's stack (stepping was on and synced when it was
+    /// suspended, or it has not started yet); otherwise it is rebuilt before its next event.
+    synced: bool,
+}
+
+impl ExecTrace {
+    /// The shadow stack of an execution that has not started: no frames, and nothing to
+    /// rebuild, so the events of its first frames are delivered.
+    pub(crate) const fn fresh() -> Self {
+        Self {
+            frames: Vec::new(),
+            values: Vec::new(),
+            synced: true,
+        }
     }
+
+    /// Reports the frame objects and pending call values of the saved shadow frames.
+    pub(crate) fn report(&self, roots: &mut gc::Roots<'_>) {
+        roots.values(&self.values);
+    }
+}
+
+/// Takes the running execution's shadow stack out of the thread's tracing state, for an
+/// execution-context switch. Allocates nothing on the heap and runs no Python.
+pub(crate) fn take_exec_trace(vm: &mut VmThread) -> ExecTrace {
+    let frames = core::mem::take(&mut vm.local.trace.frames);
+    let mut values = Vec::with_capacity(frames.len() * SHADOW_SLOTS);
+    if let Some(roots) = roots(vm, Slot::Frame(0)) {
+        for index in SHADOW_BASE..SHADOW_BASE + frames.len() * SHADOW_SLOTS {
+            values.push(list::item_at(roots, index).unwrap_or(Value::NONE));
+            if index < list::len(roots) {
+                // SAFETY: `index` is below the list's length, checked just above.
+                unsafe { list::set_item_unchecked(&vm.rt, roots, index, Value::NONE) };
+            }
+        }
+    }
+    let synced = vm.local.trace.active && !core::mem::replace(&mut vm.local.trace.unsynced, false);
+    ExecTrace {
+        frames,
+        values,
+        synced,
+    }
+}
+
+/// Installs the shadow stack of the execution an execution-context switch resumes. One that
+/// is out of date (taken while stepping was off, or not fitting the thread's root list) is
+/// rebuilt before the next event instead. Allocates nothing on the heap and runs no Python.
+pub(crate) fn restore_exec_trace(vm: &mut VmThread, saved: ExecTrace) {
+    if !vm.local.trace.active {
+        return;
+    }
+    let fits = roots(vm, Slot::Frame(0)).map_or(saved.values.is_empty(), |roots| {
+        list::len(roots) >= SHADOW_BASE + saved.values.len()
+    });
+    if !saved.synced || !fits {
+        vm.local.trace.unsynced = true;
+        return;
+    }
+    if let Some(roots) = roots(vm, Slot::Frame(0)) {
+        for (offset, &value) in saved.values.iter().enumerate() {
+            // SAFETY: the list holds every saved slot, checked just above.
+            unsafe { list::set_item_unchecked(&vm.rt, roots, SHADOW_BASE + offset, value) };
+        }
+    }
+    vm.local.trace.frames = saved.frames;
 }
 
 /// Rebuilds the shadow stack of a thread whose stepping [`after_switch_in`] turned on, before

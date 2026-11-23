@@ -202,6 +202,20 @@ def cv():
     return var.get()
 g6 = greenlet.greenlet(cv)
 print(g6.switch(), var.get(), g6.switch(), var.get(), g6.gr_context[var])
+import threading
+idents = []
+def thread_body():
+    def worker():
+        try:
+            greenlet.getcurrent().parent.switch()
+        finally:
+            print("finally in the worker thread:", threading.get_ident() == idents[0])
+    idents.append(threading.get_ident())
+    greenlet.greenlet(worker).switch()
+t = threading.Thread(target=thread_body)
+t.start()
+t.join()
+print("joined")
 '''
 
 [[package]]

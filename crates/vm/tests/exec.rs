@@ -6,6 +6,8 @@ mod support;
 
 use core::cell::Cell;
 use core::ptr::{NonNull, null_mut};
+use core::sync::atomic::{AtomicPtr, Ordering};
+use std::time::{Duration, Instant};
 
 use abi::Value;
 use objects::dict::{self, Dict};
@@ -13,6 +15,7 @@ use objects::list::{self, List};
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, descr, intern, tuple};
 use support::{config, describe_pending, int, start_vm as start};
 use vm::exec::{self, ExecContext};
+use vm::threads;
 use vm::{Driver, VmThread, call, function};
 
 thread_local! {
@@ -203,5 +206,140 @@ fn switches_outside_the_rules_change_nothing() {
         exec::switch(&mut vm, None, idle).expect("end");
         assert_eq!(vm.rt.th.stack_start, own_stack);
         exec::free(&mut vm, idle).expect("free");
+    }
+}
+
+/// The class whose instance a thread drops while it has an execution suspended.
+const DROPPED: &str = "
+log = [None]
+
+class Dropped:
+    def __del__(self):
+        log[0] = 'finalized'
+
+def make():
+    Dropped()
+";
+
+static BUILD_CLASS: MethodDef =
+    MethodDef::method("__build_class__", NativeFn::Keywords(build_class));
+
+fn build_class(rt: &mut Rt, _this: Value, args: &[Value], keywords: Value) -> PyResult<Value> {
+    // SAFETY: the fixture calls this native function on a VmThread runtime.
+    vm::class::build_class(unsafe { VmThread::from_rt(rt) }, args, keywords)
+}
+
+/// The contexts the worker thread leaves behind: the one holding its own execution (idle
+/// again) and the one it left suspended (orphaned when the thread ended).
+static LEFT: [AtomicPtr<ExecContext>; 2] = [AtomicPtr::new(null_mut()), AtomicPtr::new(null_mut())];
+
+/// The parking key the test waits on for the worker.
+const DONE_KEY: usize = 0x0179;
+
+/// The worker: suspends an (empty) execution, drops a `Dropped` instance and ends.
+fn worker(vm: &mut VmThread, boot: [Value; 4]) {
+    let own = Box::into_raw(ExecContext::new());
+    let other = Box::into_raw(ExecContext::new());
+    let (own_ptr, other_ptr) = (NonNull::new(own).unwrap(), NonNull::new(other).unwrap());
+    // SAFETY: fresh contexts; both switches run in this frame, so the native stack never
+    // has to move: `other` ends up suspended with no frame.
+    unsafe {
+        exec::switch(vm, Some(own_ptr), other_ptr).expect("start");
+        exec::switch(vm, Some(other_ptr), own_ptr).expect("suspend");
+    }
+    LEFT[0].store(own, Ordering::SeqCst);
+    LEFT[1].store(other, Ordering::SeqCst);
+    call::call_value(vm, boot[0], &[], Value::NONE).expect("make()");
+    vm.unpark_all(DONE_KEY);
+}
+
+#[test]
+fn a_thread_ending_with_suspended_executions_finalizes_what_it_dropped() {
+    let mut vm = start(config(Driver::Match, false, false));
+    // Class bodies need the cell attributes (`__class__`).
+    vm::callables::install(&mut vm).expect("callable attributes");
+    let unit = vm::source::compile(
+        &mut vm,
+        DROPPED.as_bytes(),
+        "<exec-thread-test>",
+        &compiler::Options::default(),
+    )
+    .unwrap_or_else(|_| panic!("compile: {}", describe_pending(&mut vm)));
+    let code = vm.load_code(&unit).expect("load");
+    let globals = dict::new(&mut vm.rt).expect("globals");
+    let namespace = Gc::<Dict>::downcast(globals).expect("dict");
+    let build = descr::new_native_function(&mut vm.rt, &BUILD_CLASS, Value::NONE).expect("build");
+    let key = intern::intern_static(&mut vm.rt, "__build_class__").expect("key");
+    dict::setitem(&mut vm.rt, namespace, key, build).expect("binding");
+    let key = intern::intern_static(&mut vm.rt, "__name__").expect("key");
+    let name = intern::intern_static(&mut vm.rt, "dropped").expect("name");
+    dict::setitem(&mut vm.rt, namespace, key, name).expect("binding");
+    let function = function::new(&mut vm, code, globals, globals).expect("function");
+    call::run_with_locals(&mut vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", describe_pending(&mut vm)));
+    let lookup = |vm: &mut VmThread, name: &'static str| {
+        let key = intern::intern_static(&mut vm.rt, name).expect("key");
+        dict::lookup(&mut vm.rt, namespace, key)
+            .expect("lookup")
+            .expect(name)
+    };
+    let make = lookup(&mut vm, "make");
+    let log = Gc::<List>::exact(lookup(&mut vm, "log")).expect("log");
+    threads::spawn(
+        &mut vm,
+        worker,
+        [make, Value::NONE, Value::NONE, Value::NONE],
+        1 << 20,
+    )
+    .expect("spawn");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while vm.has_other_threads() {
+        assert!(Instant::now() < deadline, "the worker did not finish");
+        let _ = vm.park(
+            Some(DONE_KEY),
+            Some(Instant::now() + Duration::from_millis(20)),
+        );
+    }
+    // No collection ran on this thread: the worker's end finalized the instance it dropped.
+    let finalized = intern::intern_static(&mut vm.rt, "finalized").expect("text");
+    let entry = list::item_at(log, 0).expect("an entry");
+    assert!(objects::compare::eq(&mut vm.rt, entry, finalized).expect("compare"));
+    // SAFETY: the worker's contexts are idle and orphaned; nothing else uses them.
+    unsafe {
+        for left in &LEFT {
+            let context = NonNull::new(left.load(Ordering::SeqCst)).expect("a context");
+            exec::free(&mut vm, context).expect("free");
+        }
+    }
+}
+
+/// How many references [`count_release`] released.
+static RELEASED: AtomicPtr<()> = AtomicPtr::new(null_mut());
+
+/// Counts a release of a held reference (the test's stand-in for a C call's `Py_DECREF`).
+unsafe fn count_release(object: *mut ()) {
+    RELEASED.store(object, Ordering::SeqCst);
+}
+
+#[test]
+fn freeing_a_suspended_context_releases_what_its_calls_held() {
+    let mut vm = start(config(Driver::Match, false, false));
+    let marker = 0x5eed_usize as *mut ();
+    let own = NonNull::new(Box::into_raw(ExecContext::new())).unwrap();
+    let other = NonNull::new(Box::into_raw(ExecContext::new())).unwrap();
+    // SAFETY: fresh contexts; both switches run in this frame, so the native stack never
+    // has to move; `count_release` touches nothing but the test's static.
+    unsafe {
+        assert!(
+            !vm.hold_while_running(marker, count_release),
+            "the thread's own execution is never dropped"
+        );
+        exec::switch(&mut vm, Some(own), other).expect("start");
+        assert!(vm.hold_while_running(marker, count_release));
+        exec::switch(&mut vm, Some(other), own).expect("suspend");
+        assert!(RELEASED.load(Ordering::SeqCst).is_null());
+        exec::free(&mut vm, other).expect("free");
+        assert_eq!(RELEASED.load(Ordering::SeqCst), marker);
+        exec::free(&mut vm, own).expect("free");
     }
 }

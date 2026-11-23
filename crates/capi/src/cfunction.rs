@@ -22,6 +22,7 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, MethodKind, Name, NativeFn, PyResult, Raised, Rt, Type,
     attribute, family_of,
 };
+use vm::VmThread;
 
 use crate::call::{self, CArgs};
 use crate::ffi::{
@@ -739,12 +740,40 @@ fn call_c_method(
         // SAFETY: after init.
         unsafe { mirror::try_new_ref(rt, self_) }?
     };
+    let held = hold(rt, self_op);
     let result = invoke(
         rt, def, cmethod, meth, convention, self_op, self_, args, nargs, kwnames,
     );
+    unhold(rt, held);
     // SAFETY: the reference `try_new_ref` returned (or null).
     unsafe { refcnt::xdecref(self_op) };
     result
+}
+
+/// Releases a reference a C call held when its execution context was dropped with the call
+/// in progress (`vm::VmThread::hold_while_running`).
+///
+/// # Safety
+/// `object` is a counted reference the dropped call owned.
+unsafe fn release_held(object: *mut ()) {
+    // SAFETY: caller contract; called under the GIL.
+    unsafe { refcnt::decref(object.cast()) };
+}
+
+/// Records `op` (a reference this C call owns until it returns; null: nothing) with the
+/// running execution context, so a greenlet dropped while suspended inside the call does not
+/// leak it (ADR 0179). True when recorded: [`unhold`] follows the call.
+fn hold(rt: &mut Rt, op: *mut PyObject) -> bool {
+    // SAFETY: C calls run on a VM-backed runtime; `release_held` matches this reference.
+    !op.is_null() && unsafe { VmThread::from_rt(rt).hold_while_running(op.cast(), release_held) }
+}
+
+/// Ends what [`hold`] recorded once the call returned.
+fn unhold(rt: &mut Rt, held: bool) {
+    if held {
+        // SAFETY: C calls run on a VM-backed runtime.
+        unsafe { VmThread::from_rt(rt) }.unhold();
+    }
 }
 
 /// Converts the arguments for `convention`, calls `meth` inside a scope and converts the
@@ -783,13 +812,13 @@ fn invoke(
         METH_VARARGS => {
             // SAFETY: after init; this convention has only positional arguments.
             let positional = unsafe { crate::tuple::from_values(rt, args) }?;
+            let held = hold(rt, positional);
             let scope = CallScope::enter(rt);
             // SAFETY: the tuple reference belongs to this call, and `meth` takes (self, args).
-            let raw = unsafe {
-                let result = meth(self_op, positional);
-                refcnt::decref(positional);
-                result
-            };
+            let raw = unsafe { meth(self_op, positional) };
+            unhold(rt, held);
+            // SAFETY: as above.
+            unsafe { refcnt::decref(positional) };
             finish(rt, scope, raw, def, cmethod, self_)
         }
         VARARGS_KEYWORDS => {
@@ -803,10 +832,12 @@ fn invoke(
             };
             // SAFETY: after init.
             let positional = unsafe { crate::tuple::from_values(rt, &args[..nargs]) }?;
+            let held = hold(rt, positional);
             let scope = CallScope::enter(rt);
             // SAFETY: this convention takes (self, args, kwargs).
             let raw =
                 unsafe { invoke_varargs(meth, VARARGS_KEYWORDS, self_op, positional, kwargs) };
+            unhold(rt, held);
             // SAFETY: the reference `from_values` returned; a tuple C kept stays C-primary.
             unsafe { refcnt::decref(positional) };
             // The keyword dict is the call's own.

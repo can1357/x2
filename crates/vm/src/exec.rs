@@ -20,6 +20,8 @@
 //! a context takes it over as the *save* side of a switch, and resumes when that context is
 //! restored. Every other execution runs on its context's own value stack (reserved when the
 //! context first starts, [`EXEC_STACK_BYTES`]) above its own bottom handled-exception entry.
+//! A freed context's value stack goes back to the process's pool of free stacks
+//! ([`EXEC_STACK_POOL_REGIONS`]), which the next starting context takes it from.
 //!
 //! A switch does not touch the native stack: the caller (greenlet's `slp_switch`) moves it.
 //! While suspended, a context lists itself on its block, so every collection reports its value
@@ -48,9 +50,10 @@ use objects::{Exc, Gc, PyResult};
 use crate::frame;
 use crate::function::Function;
 use crate::registry::StateKey;
-use crate::stack::StackRegion;
+use crate::stack::{StackPool, StackRegion};
 use crate::state::{ExcEntry, VmThread};
 use crate::threads::{ThreadState, fresh_thread};
+use crate::trace::{self, ExecTrace};
 use crate::traceback;
 
 /// The running execution's `contextvars` context, `UNBOUND` until it is first needed: a
@@ -60,6 +63,19 @@ pub static CURRENT_CONTEXT: StateKey = StateKey::new("contextvars.context");
 /// Usable bytes of an execution context's value stack: 8 MiB of address space, of which a
 /// context touches only the pages its frames reach.
 pub const EXEC_STACK_BYTES: usize = 8 << 20;
+
+/// The most free execution-context value stacks the process keeps for reuse.
+///
+/// That is 8 GiB of address space, each keeping at most `stack::POOL_RESIDENT_BYTES`
+/// resident. A context freed while that many wait unmaps its stack.
+pub const EXEC_STACK_POOL_REGIONS: usize = 1024;
+
+/// The free execution-context value stacks of the process (ADR 0179 "Stack regions").
+static EXEC_STACKS: StackPool = StackPool::new(EXEC_STACK_BYTES, EXEC_STACK_POOL_REGIONS);
+
+/// A reference a native call in progress holds, and the function releasing it
+/// ([`VmThread::hold_while_running`]).
+type Held = (*mut (), unsafe fn(*mut ()));
 
 /// What a context holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,9 +121,20 @@ pub struct ExecContext {
     /// While suspended: the driver floor below which its native frames hold no sole
     /// reference ([`VmThread::untraced_driver_native_sp`]); 0 when there is none.
     native_floor: usize,
-    /// The previous context suspended on `owner`, null at the head.
+    /// While suspended: the execution's trace shadow stack.
+    trace: ExecTrace,
+    /// Whether the context is on the interpreter's orphan list: it held a suspended execution
+    /// on its own value stack when its thread ended.
+    orphaned: bool,
+    /// References the native calls in progress in its execution hold, innermost last, each
+    /// with the function releasing it ([`VmThread::hold_while_running`]). A call releases its
+    /// own when it returns; [`free`] releases those of an execution it drops, whose calls never
+    /// return.
+    held: Vec<Held>,
+    /// The previous context on the same list (`owner`'s suspended list or the orphan list),
+    /// null at the head.
     prev: *mut Self,
-    /// The next context suspended on `owner`, null at the end.
+    /// The next context on the same list, null at the end.
     next: *mut Self,
 }
 
@@ -128,6 +155,9 @@ impl ExecContext {
             copy: 0..0,
             copy_origin: 0,
             native_floor: 0,
+            trace: ExecTrace::default(),
+            orphaned: false,
+            held: Vec::new(),
             prev: null_mut(),
             next: null_mut(),
         })
@@ -182,15 +212,28 @@ impl ExecContext {
             .map(|stack| stack.start().addr()..stack.end().addr())
     }
 
-    /// Forgets the context's block, whose thread ended: the context can never run again, and
-    /// its saved values, no longer reported to the collector, are dropped.
-    pub(crate) fn orphan(&mut self) {
-        self.context = Value::UNBOUND;
-        self.exc_bottom.clear();
-        self.copy = 0..0;
+    /// Forgets the context's block, whose thread ended: the context can never run again.
+    ///
+    /// A suspended execution on its own value stack joins `orphans` (the interpreter's list,
+    /// `None` at the interpreter's end): its frames stay readable and reported until the owner
+    /// frees the context (`gr_frame` of a greenlet whose thread ended). Anything else drops
+    /// its saved values, which point into the ended block or are no longer reported.
+    pub(crate) fn orphan(&mut self, orphans: Option<&mut *mut Self>) {
         self.owner = null_mut();
         self.prev = null_mut();
         self.next = null_mut();
+        if let Some(head) = orphans
+            && self.phase == (Phase::Suspended { thread_own: false })
+        {
+            self.orphaned = true;
+            // SAFETY: the list's contexts are live; the old head, if any, is linked.
+            unsafe { link_at(head, &raw mut *self) };
+            return;
+        }
+        self.context = Value::UNBOUND;
+        self.exc_bottom.clear();
+        self.copy = 0..0;
+        self.trace = ExecTrace::default();
     }
 
     /// Reports what a suspended context holds (module docs).
@@ -202,6 +245,7 @@ impl ExecContext {
         // SAFETY: caller contract: the saved fields describe a frozen value stack.
         unsafe { frame::report_stack(&raw mut self.th, roots, margin) };
         roots.values(&[self.exc_bottom.value(), self.context]);
+        self.trace.report(roots);
         let copy = self.scanned_copy();
         if !copy.is_empty() {
             // SAFETY: caller contract: the registered copy stays readable and unchanged.
@@ -217,7 +261,8 @@ impl ExecContext {
     fn prepare_start(&mut self, vm: &mut VmThread) -> PyResult<()> {
         let stack = match self.stack.take() {
             Some(stack) => stack,
-            None => StackRegion::reserve(EXEC_STACK_BYTES)
+            None => EXEC_STACKS
+                .take()
                 .map_err(|_| vm.rt.raise(Exc::MemoryError, NO_STACK))?,
         };
         self.th = fresh_thread(&stack);
@@ -229,7 +274,35 @@ impl ExecContext {
         self.recording_suspended = 0;
         self.jit_stepping = false;
         self.context = Value::UNBOUND;
+        self.trace = ExecTrace::fresh();
         Ok(())
+    }
+
+    /// Gives the context's value stack, if it has one, back to the pool: the context is about
+    /// to be freed and nothing refers to the stack any more (its frames returned, or their
+    /// frame objects were detached).
+    ///
+    /// `saved`: its saved ABI fields are its stack's (a suspended execution on it, or the
+    /// execution that just ended there). The slots its executions may have written then lie
+    /// below its high-water mark plus the JIT's margin (`frame::report_stack`); otherwise (a
+    /// context freed while running, its block's thread having ended) the whole stack counts
+    /// as written.
+    fn release_stack(&mut self, vm: &VmThread, saved: bool) {
+        let Some(stack) = self.stack.take() else {
+            return;
+        };
+        let dirty_end = if saved && self.th.stack_start == stack.start() {
+            let margin = vm.jit_engine_ptr().map_or(0, |engine| {
+                // SAFETY: a registered engine lives as long as this interpreter.
+                unsafe { engine.as_ref() }.stack_margin()
+            });
+            self.th.high_water.wrapping_add(margin).min(stack.end())
+        } else {
+            stack.end()
+        };
+        // SAFETY: the stack came from `EXEC_STACKS`, nothing refers to it (above), and the
+        // slots at or above `dirty_end` hold zero bits or `None` (rule F1).
+        unsafe { EXEC_STACKS.give_back(stack, dirty_end) };
     }
 
     /// Whether a suspended execution on the context's own value stack still has Python
@@ -262,21 +335,29 @@ const FREE_RUNNING: &str = "cannot free the running execution context";
 /// holds no suspended execution.
 const NOT_SUSPENDED: &str = "the execution context holds no suspended execution";
 
+/// Links `context` at the head of the list `head` starts.
+///
+/// # Safety
+/// The list's contexts and `context` are live; `context` is unlinked.
+unsafe fn link_at(head: &mut *mut ExecContext, context: *mut ExecContext) {
+    // SAFETY: caller contract; the old head, if any, is a linked context.
+    unsafe {
+        (*context).prev = null_mut();
+        (*context).next = *head;
+        if !head.is_null() {
+            (**head).prev = context;
+        }
+        *head = context;
+    }
+}
+
 /// Links `context` at the head of `state`'s suspended list.
 ///
 /// # Safety
 /// Both are live; `context` is unlinked.
 unsafe fn link(state: *mut ThreadState, context: *mut ExecContext) {
-    // SAFETY: caller contract; the old head, if any, is a linked context.
-    unsafe {
-        let head = (*state).exec_suspended;
-        (*context).prev = null_mut();
-        (*context).next = head;
-        if !head.is_null() {
-            (*head).prev = context;
-        }
-        (*state).exec_suspended = context;
-    }
+    // SAFETY: caller contract.
+    unsafe { link_at(&mut (*state).exec_suspended, context) };
 }
 
 /// Unlinks `context` from its owner's suspended list.
@@ -284,11 +365,20 @@ unsafe fn link(state: *mut ThreadState, context: *mut ExecContext) {
 /// # Safety
 /// `context` is suspended on the live block `(*context).owner`.
 unsafe fn unlink(context: *mut ExecContext) {
-    // SAFETY: caller contract; the neighbours are linked contexts of the same block.
+    // SAFETY: caller contract.
+    unsafe { unlink_at(&mut (*(*context).owner).exec_suspended, context) };
+}
+
+/// Unlinks `context` from the list `head` starts.
+///
+/// # Safety
+/// `context` is linked in that list.
+unsafe fn unlink_at(head: &mut *mut ExecContext, context: *mut ExecContext) {
+    // SAFETY: caller contract; the neighbours are linked contexts of the same list.
     unsafe {
         let (prev, next) = ((*context).prev, (*context).next);
         if prev.is_null() {
-            (*(*context).owner).exec_suspended = next;
+            *head = next;
         } else {
             (*prev).next = next;
         }
@@ -315,6 +405,7 @@ unsafe fn save(vm: &mut VmThread, context: *mut ExecContext) {
     context.recording_suspended = replace(&mut vm.local.recording_suspended, 0);
     context.jit_stepping = replace(&mut vm.local.jit_stepping, false);
     context.context = vm.state(&CURRENT_CONTEXT);
+    context.trace = trace::take_exec_trace(vm);
 }
 
 /// Makes `context`'s saved swap set the running execution's.
@@ -331,6 +422,7 @@ unsafe fn restore(vm: &mut VmThread, context: *mut ExecContext) {
     vm.local.jit_stepping = context.jit_stepping;
     let value = replace(&mut context.context, Value::UNBOUND);
     vm.set_state(&CURRENT_CONTEXT, value);
+    trace::restore_exec_trace(vm, core::mem::take(&mut context.trace));
 }
 
 /// Suspends the running execution into `save_into` and resumes `restore_from`'s.
@@ -427,11 +519,11 @@ pub unsafe fn switch(
         if save_into.is_none() {
             // The ended execution's frames have all returned: nothing refers to its value
             // stack any more.
+            (*running).release_stack(vm, true);
             drop(Box::from_raw(running));
         }
     }
     vm.threads_mut().advance_epoch();
-    crate::trace::after_exec_switch(vm);
     Ok(())
 }
 
@@ -458,8 +550,32 @@ pub unsafe fn free(vm: &mut VmThread, context: NonNull<ExecContext>) -> PyResult
                 traceback::detach_frame_objects(&mut vm.rt, &mut (*owner).states, range);
             }
             unlink(context);
+        } else if (*context).orphaned {
+            // `frame` registered its frames' objects with the calling threads' registries.
+            if (*context).holds_frames()
+                && let Some(range) = (*context).own_stack()
+            {
+                let mut block = vm.threads().head();
+                while !block.is_null() {
+                    traceback::detach_frame_objects(
+                        &mut vm.rt,
+                        &mut (*block).states,
+                        range.clone(),
+                    );
+                    block = (*block).next();
+                }
+            }
+            unlink_at(vm.threads_mut().orphans_mut(), context);
         }
+        let held = core::mem::take(&mut (*context).held);
+        let saved = (*context).phase == (Phase::Suspended { thread_own: false });
+        (*context).release_stack(vm, saved);
         drop(Box::from_raw(context));
+        // The dropped execution's native calls never return: release what they hold, last
+        // (a release may run deallocators that free other contexts).
+        for &(object, release) in held.iter().rev() {
+            release(object);
+        }
     }
     Ok(())
 }
@@ -467,8 +583,9 @@ pub unsafe fn free(vm: &mut VmThread, context: NonNull<ExecContext>) -> PyResult
 /// The frame object of the innermost Python frame of the suspended execution `context` holds.
 ///
 /// It is greenlet's `gr_frame`: `None` when the context holds none or has no frame. On the
-/// calling thread's block it is the live frame object; on another thread's, a detached copy
-/// (as `sys._current_frames()` makes for a parked thread).
+/// calling thread's block, or for an orphaned context (its thread ended), it is a live frame
+/// object; on another thread's block, a detached copy (as `sys._current_frames()` makes for a
+/// parked thread).
 ///
 /// # Safety
 /// `context` is live; the calling thread holds the GIL.
@@ -476,7 +593,8 @@ pub unsafe fn frame(vm: &mut VmThread, context: NonNull<ExecContext>) -> PyResul
     let context = context.as_ptr();
     // SAFETY: caller contract; a suspended context's saved frames stay in place.
     unsafe {
-        if !(*context).is_suspended() || (*context).th.pc.is_null() {
+        let readable = (*context).is_suspended() || (*context).orphaned;
+        if !readable || (*context).th.pc.is_null() {
             return Ok(Value::NONE);
         }
         let (base, pc) = ((*context).th.base, (*context).th.pc);
@@ -484,7 +602,7 @@ pub unsafe fn frame(vm: &mut VmThread, context: NonNull<ExecContext>) -> PyResul
             // Only the sentinel is left: every frame returned.
             return Ok(Value::NONE);
         }
-        if (*context).owner == vm.thread_state() {
+        if (*context).owner == vm.thread_state() || (*context).orphaned {
             traceback::live_frame(vm, base, pc)
         } else {
             traceback::parked_frame(vm, base, pc)
@@ -503,7 +621,7 @@ pub unsafe fn context(vm: &mut VmThread, context: Option<NonNull<ExecContext>>) 
     };
     // SAFETY: caller contract.
     unsafe {
-        // An orphaned context (its thread ended) dropped its values.
+        // An orphaned context of a thread-own execution dropped its values.
         if !matches!((*context.as_ptr()).phase, Phase::Suspended { .. }) {
             return Err(vm.rt.raise(Exc::SystemError, NOT_SUSPENDED));
         }
@@ -525,13 +643,55 @@ pub unsafe fn set_context(
         vm.set_state(&CURRENT_CONTEXT, value);
         return Ok(());
     };
-    // SAFETY: caller contract; a suspended context's saved values are roots of every
-    // collection, so the store needs no barrier.
+    // SAFETY: caller contract; a suspended or orphaned context's saved values are roots of
+    // every collection, so the store needs no barrier.
     unsafe {
-        if !(*context.as_ptr()).is_suspended() {
+        if !(*context.as_ptr()).is_suspended() && !(*context.as_ptr()).orphaned {
             return Err(vm.rt.raise(Exc::SystemError, NOT_SUSPENDED));
         }
         (*context.as_ptr()).context = value;
     }
     Ok(())
+}
+
+impl VmThread {
+    /// Records that a native call starting now holds `object` until it returns, when the
+    /// running execution is a context's (ADR 0179); `release` frees it if the context is freed
+    /// with the call still in progress (a greenlet dropped while suspended in it). Returns
+    /// whether it was recorded: then [`Self::unhold`] must follow when the call returns. One
+    /// load and nothing else while the thread's own execution runs.
+    ///
+    /// # Safety
+    /// `release(object)` is sound to call once, from any thread holding the GIL, instead of the
+    /// caller's own release.
+    #[inline]
+    pub unsafe fn hold_while_running(
+        &mut self,
+        object: *mut (),
+        release: unsafe fn(*mut ()),
+    ) -> bool {
+        // SAFETY: the running block is registered while it runs Python.
+        let running = unsafe { (*self.thread_state()).exec_running };
+        if running.is_null() {
+            return false;
+        }
+        // SAFETY: the running context is live while it runs.
+        unsafe { (*running).held.push((object, release)) };
+        true
+    }
+
+    /// Forgets the innermost reference [`Self::hold_while_running`] recorded for the running
+    /// execution: its call returned (the caller releases it itself).
+    #[inline]
+    pub fn unhold(&mut self) {
+        // SAFETY: the running block is registered while it runs Python; a recorded hold means
+        // the same context runs again when its call returns.
+        unsafe {
+            let running = (*self.thread_state()).exec_running;
+            debug_assert!(!running.is_null(), "unhold outside a context");
+            if let Some(running) = running.as_mut() {
+                running.held.pop();
+            }
+        }
+    }
 }

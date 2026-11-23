@@ -340,24 +340,26 @@ impl ThreadState {
     }
 
     /// Detaches every execution context of this block, which leaves the registry (its thread
-    /// ended): they cannot run again, and their owners free them later.
+    /// ended): they cannot run again, and their owners free them later. Those holding a
+    /// suspended execution on their own value stack join `orphans` (`None` at the
+    /// interpreter's end), which every collection still reports.
     ///
     /// # Safety
-    /// Under the GIL; the contexts linked here are live.
-    unsafe fn orphan_contexts(&mut self) {
+    /// Under the GIL; the contexts linked here and on `orphans` are live.
+    unsafe fn orphan_contexts(&mut self, mut orphans: Option<&mut *mut ExecContext>) {
         let mut context = replace(&mut self.exec_suspended, null_mut());
         while !context.is_null() {
             // SAFETY: caller contract.
             unsafe {
                 let next = (*context).next_suspended();
-                (*context).orphan();
+                (*context).orphan(orphans.as_deref_mut());
                 context = next;
             }
         }
         let running = replace(&mut self.exec_running, null_mut());
         if !running.is_null() {
             // SAFETY: caller contract.
-            unsafe { (*running).orphan() };
+            unsafe { (*running).orphan(None) };
         }
     }
 }
@@ -566,11 +568,39 @@ pub unsafe fn adopt_foreign(
 /// The end of a thread: its exit hooks run, its block leaves the registry,
 /// the GIL is released for good and the state freed.
 pub fn finish(vm: &mut VmThread, state: NonNull<ThreadState>, gil: &Gil) {
+    finalize_dropped_contexts(vm, state);
     vm.run_thread_exit_hooks();
     let retired = vm.retire_thread(state);
     gil.release(state.as_ptr(), false);
     gil::set_current_thread_state(null_mut());
     drop(retired);
+}
+
+/// Passes of [`finalize_dropped_contexts`]: a finalizer may suspend new executions.
+const THREAD_END_COLLECTIONS: usize = 2;
+
+/// The thread of `state` ends with executions suspended on it (ADR 0179): collects, at most
+/// [`THREAD_END_COLLECTIONS`] times, and services the collector queues, so the owners of
+/// contexts nothing references any more (greenlets the thread's code dropped) are finalized
+/// while their thread can still resume them (greenlet kills them with `GreenletExit`, and
+/// their `finally` blocks run here), as CPython's reference counting does when the thread's
+/// function returns. Finalizer errors are reported as unraisable. One pointer test when no
+/// execution is suspended.
+fn finalize_dropped_contexts(vm: &mut VmThread, state: NonNull<ThreadState>) {
+    for _ in 0..THREAD_END_COLLECTIONS {
+        // SAFETY: the ending thread's state stays registered and active until it retires.
+        if unsafe { (*state.as_ptr()).exec_suspended }.is_null() {
+            return;
+        }
+        if vm.rt.is_pending() {
+            vm.rt
+                .report_pending_unraisable(Value::NONE, "Exception ignored at thread exit");
+        }
+        vm.rt.collect();
+        if vm.service_collector_queues().is_err() {
+            vm.rt.clear_exception();
+        }
+    }
 }
 
 /// `_thread.get_ident()` of a pthread: the `pthread_t` as an integer.
@@ -627,6 +657,9 @@ pub struct Threads {
     epoch: u64,
     /// The main thread's state.
     main: AtomicPtr<ThreadState>,
+    /// The newest execution context orphaned with a suspended execution on its own value
+    /// stack (ADR 0179), null when none: reported by every collection until freed.
+    orphans: AtomicPtr<ExecContext>,
 }
 
 impl Threads {
@@ -637,7 +670,18 @@ impl Threads {
             active: AtomicPtr::new(null_mut()),
             epoch: 0,
             main: AtomicPtr::new(null_mut()),
+            orphans: AtomicPtr::new(null_mut()),
         }
+    }
+
+    /// The head of the orphaned execution contexts' list.
+    pub(crate) fn orphans(&self) -> *mut ExecContext {
+        self.orphans.load(Ordering::Relaxed)
+    }
+
+    /// The head of the orphaned execution contexts' list, to link or unlink one.
+    pub(crate) fn orphans_mut(&mut self) -> &mut *mut ExecContext {
+        self.orphans.get_mut()
     }
 
     /// The main thread's state (null before the interpreter registered it).
@@ -725,7 +769,7 @@ impl Threads {
             if !next.is_null() {
                 (*next).prev = prev;
             }
-            (*state.as_ptr()).orphan_contexts();
+            (*state.as_ptr()).orphan_contexts(Some(self.orphans.get_mut()));
             ThreadReaders::synchronize();
             (*state.as_ptr()).prev = null_mut();
             Box::from_raw(state.as_ptr())
@@ -751,7 +795,7 @@ impl Drop for Threads {
             unsafe {
                 let next = (*state).next();
                 if state == active || (*state).kind == ThreadKind::Main || (*state).ident() == 0 {
-                    (*state).orphan_contexts();
+                    (*state).orphan_contexts(None);
                     drop(Box::from_raw(state));
                 }
                 state = next;

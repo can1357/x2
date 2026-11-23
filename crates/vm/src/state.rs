@@ -3001,6 +3001,16 @@ unsafe fn report_threads(
             state = (*state).next();
         }
     }
+    // SAFETY: orphaned execution contexts stay live and listed until their owners free them,
+    // which needs the GIL the collecting thread holds; their value stacks stay mapped.
+    let mut orphan = unsafe { (*interpreter).threads.orphans() };
+    while !orphan.is_null() {
+        // SAFETY: as above.
+        unsafe {
+            (*orphan).report(roots, margin);
+            orphan = (*orphan).next_suspended();
+        }
+    }
 }
 
 /// The `--gc-stats` line for `stats` (no trailing newline).

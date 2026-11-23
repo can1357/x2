@@ -550,7 +550,10 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
   the part from its saved driver floor up is scanned conservatively; needs no GIL), `PyX2Exec_GetFrame` (`gr_frame`: new reference, `None` when no
   suspended frame), `PyX2Exec_GetContext(ctx, &out)` / `PyX2Exec_SetContext(ctx, context)`
   (`ctx` NULL: the running execution; 1/0/-1 and 0/-1). The header is local to x2
-  (`capi/tools/sync.py` `LOCAL_FILES`) and included by `Python.h`.
+  (`capi/tools/sync.py` `LOCAL_FILES`) and included by `Python.h`. C method calls (`cfunction.rs`
+  `call_c_method`, the `METH_VARARGS` paths) record their `self` and argument-tuple references
+  with the running context (`VmThread::hold_while_running`), so freeing a greenlet suspended in
+  such a call releases them.
 - **OS helpers** (`pyos.rs`): `PyOS_InterruptOccurred`, `PySignal_SetWakeupFd` and
   `PyOS_BeforeFork`/`AfterFork_*` forward to the `_signal`/`posix` hooks
   (`pyos::set_os_hooks`); without hooks they return 0/-1 or do nothing.
