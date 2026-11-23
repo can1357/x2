@@ -1170,6 +1170,15 @@ pub fn forward_load(
             let k = buf.ki64(i64::from(count))?;
             adapt(buf, ins, value_memory, k)
         }
+        Loc::Field { obj, field: Field::DictShape }
+            if obj == floor && buf.op(obj) == IrOp::NEWCOMPACTDICT =>
+        {
+            let Some(shape) = buf.compact_shape(buf.ins(obj).ref1()) else {
+                return Ok(None);
+            };
+            let k = buf.k32(IrType::U16, u32::from(shape))?;
+            adapt(buf, ins, value_memory, k)
+        }
         // NEWLIST publishes every initial slot. A density guard on a still-fresh list
         // must not force its allocation to escape.
         Loc::Field {

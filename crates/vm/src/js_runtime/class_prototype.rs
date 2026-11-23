@@ -47,6 +47,23 @@ pub fn uses_class_prototype_protocol(_rt: &Rt, value: Value) -> bool {
     Gc::<Type>::downcast(value).is_some_and(is_class) || owner(value).is_some()
 }
 
+/// An own static wrapper whose JS lookup delegates to Python without consulting a
+/// side table. Hits must recheck the class version and the unmaterialized prototype:
+/// a static assignment can install an override there without touching the MRO.
+/// Restricting to own wrappers avoids a guard for every prototype in an inherited lookup.
+pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Value> {
+    let class = Gc::<Type>::downcast(object)?;
+    if class.ty() != rt.ty(BuiltinType::Type) || !class.js_prototype.get().is_none() || class.version.get() == 0
+        || string::cached_hash(name).is_none() || str_is(name, "prototype")
+        || mro::lookup(class.ty(), name).is_some()
+    {
+        return None;
+    }
+    let wrapper = mro::own_attribute(class, name)?;
+    (rt.is_exact(wrapper, BuiltinType::ClassMethod) || rt.is_exact(wrapper, BuiltinType::StaticMethod))
+        .then_some(wrapper)
+}
+
 pub(crate) fn mark_class(rt: &Rt, ty: Gc<Type>) {
     // A custom metaclass can return a class that already has its own prototype.
     if !is_class(ty) && ty.has_flags(TypeFlags::HEAP_TYPE) {

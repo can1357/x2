@@ -129,6 +129,20 @@ impl T {
 }
 
 #[test]
+fn compact_dict_shape_is_an_initializer_not_an_invariant() {
+    let mut t = T::new();
+    let template = t.kobj(IrType::OBJ, 0x1000);
+    let dict = t.emit(IrOp::NEWCOMPACTDICT, IrType::DICT.guarded(), template, 1);
+    assert_eq!(t.fload(dict, Field::DictShape, IrType::U16), None);
+    t.buf.note_compact_shape(template, 42);
+    let initial = t.buf.k32(IrType::U16, 42).unwrap();
+    assert_eq!(t.fload(dict, Field::DictShape, IrType::U16), Some(initial));
+    let invalid = t.buf.k32(IrType::U16, 0).unwrap();
+    t.fstore(dict, Field::DictShape, invalid);
+    assert_eq!(t.fload(dict, Field::DictShape, IrType::U16), Some(invalid));
+}
+
+#[test]
 fn store_forwards_to_a_load_of_the_same_field() {
     let mut t = T::new();
     let obj = t.kobj(IrType::OBJ, 0x1000);

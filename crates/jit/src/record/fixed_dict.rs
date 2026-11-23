@@ -19,7 +19,7 @@ fn same_key(a: Value, b: Value) -> bool {
 
 /// A compact template shares its key objects with every instance. Never intern a Python
 /// key just to get a layout, or substitute the last of several equal keys for the first.
-fn compact_template(rec: &Recorder, fields: &[(Value, IrRef)]) -> Option<Value> {
+fn compact_template(rec: &Recorder, fields: &[(Value, IrRef)]) -> Option<dict::LiteralPlan> {
     if fields.is_empty()
         || fields.len() > dict::MAX_INLINE_VALUES
         || access::runtime(rec).is_pending()
@@ -42,8 +42,7 @@ fn compact_template(rec: &Recorder, fields: &[(Value, IrRef)]) -> Option<Value> 
         .inspect_err(|_| rt.clear_exception())
         .ok()?;
     // Even a well-formed layout may exceed the runtime's shape budget.
-    dict::prepared_literal_plan(Gc::<dict::FrozenDict>::downcast(template)?)?;
-    Some(template)
+    dict::prepared_literal_plan(Gc::<dict::FrozenDict>::downcast(template)?)
 }
 
 /// Fallback recipes keep every input pair, including overwrites. The constructor and
@@ -80,8 +79,11 @@ pub(super) fn build_shape(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     else {
         return generic::callg(rec, insn);
     };
+    let Some(plan) = dict::prepared_literal_plan(frozen) else {
+        return generic::callg(rec, insn);
+    };
     if rt.heap().alloc_observed()
-        || !dict::prepared_literal_plan(frozen).is_some_and(|plan| plan.count == insn.c)
+        || plan.count != insn.c
         || (0..insn.c).any(|i| rt.is_lazy_import(rec.value(insn.b + i)))
     {
         return generic::callg(rec, insn);
@@ -103,7 +105,7 @@ pub(super) fn build_shape(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         values.push(value);
     }
-    let dict = compact_dict(rec, template, values.into_iter())?;
+    let dict = compact_dict(rec, plan, values.into_iter())?;
     rec.set(insn.a, dict);
     Ok(())
 }
@@ -111,11 +113,12 @@ pub(super) fn build_shape(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// `template` has exactly one slot per value and all refs are known non-lazy.
 fn compact_dict(
     rec: &mut Recorder,
-    template: Value,
+    plan: dict::LiteralPlan,
     values: impl ExactSizeIterator<Item = IrRef>,
 ) -> RecResult<IrRef> {
     helpers::guard_unobserved_allocs(rec)?;
-    let template = rec.kobj(template)?;
+    let template = rec.kobj(plan.template)?;
+    rec.ir.note_compact_shape(template, plan.shape);
     let count = u16::try_from(values.len()).map_err(|_| Abort("literal too wide"))?;
     let dict = rec.emit(IrOp::NEWCOMPACTDICT, IrType::DICT.guarded(), template.0, count)?;
     if count != 0 {

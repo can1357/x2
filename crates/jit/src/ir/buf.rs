@@ -68,6 +68,8 @@ pub struct IrBuf {
     /// The address of the runtime's table of one-character Latin-1 strs, when the trace
     /// loads from it (0 otherwise).
     char_table: u64,
+    /// Immutable allocation shapes, keyed by the rooted template constant. Empty for parsed IR.
+    compact_shapes: Vec<(IrRef, u16)>,
 }
 
 /// The items a range iterator has left, proved in range once in the pre-roll.
@@ -126,6 +128,7 @@ impl IrBuf {
             first_rename: None,
             iter_classes: [0; 2],
             char_table: 0,
+            compact_shapes: Vec::new(),
         };
         for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
             buf.push_const(IrIns::new(IrOp::KPRI, t, 0, 0), None);
@@ -158,6 +161,7 @@ impl IrBuf {
             first_rename: None,
             iter_classes: [0; 2],
             char_table: 0,
+            compact_shapes: Vec::new(),
         }
     }
 
@@ -381,6 +385,17 @@ impl IrBuf {
     /// but for their hash cache and interned bit.
     pub fn char_table(&self) -> Option<u64> {
         (self.char_table != 0).then_some(self.char_table)
+    }
+
+    /// Only live recording supplies this proof; an IR constant is not itself a safe address.
+    pub(crate) fn compact_shape(&self, template: IrRef) -> Option<u16> {
+        self.compact_shapes.iter().find(|entry| entry.0 == template).map(|entry| entry.1)
+    }
+
+    pub(crate) fn note_compact_shape(&mut self, template: IrRef, shape: u16) {
+        if self.compact_shape(template).is_none() {
+            self.compact_shapes.push((template, shape));
+        }
     }
 
     /// Notes the address of the runtime's one-character Latin-1 str table.

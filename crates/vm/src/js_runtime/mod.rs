@@ -76,6 +76,7 @@ pub use ops_helpers::{
     js_unary_slow,
 };
 
+pub use class_prototype::class_method_wrapper;
 pub use class_prototype::uses_class_prototype_protocol;
 pub(crate) use class_prototype::mark_class;
 

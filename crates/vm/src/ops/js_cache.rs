@@ -9,7 +9,7 @@ use objects::dict::{self, Dict};
 use objects::instance::Instance;
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Gc, Rt, attrs, instance};
+use objects::{BuiltinType, Gc, Rt, Type, attrs, descr, instance};
 
 use super::items_cached::{indexed_store, string_slot, watched_store};
 use crate::code::{AttrCache, Code, DictGuard, ItemCache, POLY_WAYS, SiteState};
@@ -79,6 +79,8 @@ pub(super) enum Plan {
     Inline { address: usize, version: u32, index: u32 },
     Namespace { address: usize, version: u32, keys: u32, index: u32 },
     Method { address: usize, version: u32, function: Value, shadow: ShadowCheck },
+    ClassMethod { version: u32, wrapper: Value, bind: bool },
+    AbsentDict { receiver: DictGuard, prototype: DictGuard },
     // `proto_type == 0` means exact dict; the only other permitted type is JsProtoDict
     // itself, never its accessor-bearing subtype.
     Dict { guard: DictGuard, index: u32, proto_type: usize },
@@ -123,6 +125,16 @@ impl JsCache {
     #[inline(always)]
     fn plans(&self) -> &[Plan] {
         &self.plans[..self.len()]
+    }
+
+    /// An active cache always has a first way unless quickening has been poisoned.
+    #[inline(always)]
+    fn hit<T>(&self, mut lookup: impl FnMut(&Plan) -> Option<T>) -> Option<T> {
+        if self.len == 1 {
+            lookup(&self.plans[0])
+        } else {
+            self.plans().iter().find_map(lookup)
+        }
     }
 
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
@@ -279,6 +291,19 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         if let Some(plan) = plain_entry(rt, object, map, name) {
             return Some(plan);
         }
+        if matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
+            && Gc::<Dict>::exact(object).is_some()
+            && object != js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY)
+            && let Some(receiver) = js_dict_guard(rt, map)
+            && dict::find_fast(rt, map, name)?.is_none()
+        {
+            let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+            if let Some(prototype) = js_dict_guard(rt, proto)
+                && dict::find_fast(rt, proto, name)?.is_none()
+            {
+                return Some(Plan::AbsentDict { receiver, prototype });
+            }
+        }
         if op == Op::JS_LOAD_METHOD {
             let start = method_proto_start(rt, object, name)?;
             return probe_proto(rt, start, name);
@@ -300,6 +325,22 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     }
     // Other storage families (including callable JS exotics) can have a different
     // property protocol. The Instance guard deliberately excludes those here.
+    if op == Op::JS_LOAD_METHOD {
+        if let Some(wrapper) = js_runtime::class_method_wrapper(rt, object, Gc::<Str>::exact(name)?) {
+            let class = Gc::<Type>::downcast(object)?;
+            return Some(Plan::ClassMethod {
+                version: class.version.get(), wrapper, bind: rt.is_exact(wrapper, BuiltinType::ClassMethod),
+            });
+        }
+        let ty = rt.type_of(object);
+        if [&js_runtime::JS_MAP_TYPE, &js_runtime::JS_SET_TYPE].into_iter()
+            .any(|key| Some(ty) == js_runtime::type_rt(rt, key))
+            && let attrs::MethodPlan::Method { type_version: version, function, shadow } = attrs::probe_method(rt, object, name).ok()?
+            && matches!(descr::native_entry(function), Some(descr::NativeEntry::Unbound { owner, .. }) if owner == ty)
+        {
+            return Some(Plan::Method { address: ty.as_ptr().addr(), version, function, shadow });
+        }
+    }
     let instance = Gc::<Instance>::downcast(object)?;
     let ty = instance.ty();
     let address = ty.as_ptr().addr();
@@ -397,6 +438,14 @@ fn guarded_elem_key(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
 #[inline(always)]
 fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
     match *plan {
+        Plan::AbsentDict { receiver, prototype } => {
+            let map = Gc::<Dict>::exact(object)?;
+            let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+            (receiver.matches(map) && prototype.matches(proto)
+                && dict::metadata(map).is_none() && dict::metadata(proto).is_none()
+                && object != js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY))
+                .then_some(Value::UNDEFINED)
+        }
         Plan::Dict { guard, index, proto_type } => {
             // SAFETY: this guard pins the live entry for the site's immutable name.
             Some(unsafe { guard.value_at(dict_plan(object, guard, proto_type)?, index) })
@@ -418,6 +467,16 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
 #[inline(always)]
 fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
     let callable = match *plan {
+        Plan::ClassMethod { version, wrapper, bind } => {
+            let class = Gc::<Type>::downcast(object)?;
+            if class.version.get() != version || !class.js_prototype.get().is_none() {
+                return None;
+            }
+            let function = instance::field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD);
+            // Uninitialized wrappers map their unbound field to None in __get__.
+            if function.is_unbound() { return None; }
+            return Some((function, if bind { object } else { Value::NO_SELF }));
+        }
         Plan::Method { version, function, shadow, .. } => {
             return attrs::method_hit(rt, object, version, shadow).then_some((function, object));
         }
@@ -456,7 +515,7 @@ fn active(state: SiteState, storage: *const JsCache) -> Option<*const JsCache> {
 pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
     // SAFETY: only a live site buffer can be published as active, rooted by the running code.
     let cache = unsafe { &*active(site.state, site.js)? };
-    cache.plans().iter().find_map(|plan| prop_value(rt, plan, object))
+    cache.hit(|plan| prop_value(rt, plan, object))
 }
 
 /// Loads the current callable and its receiver through a guarded method plan.
@@ -464,7 +523,7 @@ pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
 pub fn load_method_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
     // SAFETY: only a live site buffer can be published as active, rooted by the running code.
     let cache = unsafe { &*active(site.state, site.js)? };
-    cache.plans().iter().find_map(|plan| method_value(rt, plan, object))
+    cache.hit(|plan| method_value(rt, plan, object))
 }
 
 /// A guarded property store (with all required GC barriers); a miss has no effects.
@@ -477,7 +536,7 @@ pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> b
 pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, leaf: bool) -> bool {
     let Some(cache) = active(site.state, site.js) else { return false };
     // SAFETY: the active site still belongs to its live code.
-    unsafe { &*cache }.plans().iter().any(|&plan| match plan {
+    unsafe { &*cache }.hit(|&plan| (match plan {
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type)
             // SAFETY: the plan guard pins the live entry on this mutable dict.
             .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
@@ -487,7 +546,7 @@ pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, l
         Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
             if leaf {
                 if let Some(owner) = objects::object_of(object) && watched_store(owner, value) {
-                    return false;
+                    return None;
                 }
                 // SAFETY: a matching instance version and no GC barrier work proved above.
                 unsafe { instance::set_inline_value_unwatched(object, index, value) }
@@ -497,7 +556,7 @@ pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, l
             }
         }
         _ => false,
-    })
+    }).then_some(())).is_some()
 }
 
 #[inline(always)]
@@ -584,3 +643,48 @@ pub(crate) fn ways(storage: *const JsCache) -> usize {
     unsafe { storage.as_ref() }.map_or(0, JsCache::len)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objects::{intern, tuple, typeops};
+
+    #[test]
+    fn class_wrapper_cache_requires_an_unmaterialized_js_prototype() {
+        let mut interpreter = crate::Interpreter::new(crate::VmConfig {
+            native_stack_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        }).unwrap();
+        let rt = &mut interpreter.main_context_mut().rt;
+        abi::rooted(rt, 5, |rt, roots| {
+            let key = intern::intern_static(rt, "method").unwrap();
+            roots.set(0, key);
+            let text = Gc::<Str>::exact(key).unwrap();
+            let ns = dict::new(rt).unwrap();
+            roots.set(1, ns);
+            let wrapper_ty = rt.ty(BuiltinType::ClassMethod);
+            let wrapper = instance::new(rt, wrapper_ty).unwrap();
+            roots.set(2, wrapper);
+            instance::set_field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD, Value::TRUE);
+            dict::setitem(rt, Gc::exact(ns).unwrap(), key, wrapper).unwrap();
+            let bases = tuple::from_slice(rt, &[]).unwrap();
+            roots.set(3, bases);
+            let meta = rt.ty(BuiltinType::Type);
+            let class = typeops::new_class(rt, meta, text, Gc::downcast(bases).unwrap(),
+                Gc::exact(ns).unwrap(), &[], Value::NONE).unwrap();
+            roots.set(4, class);
+            let ty = Gc::<Type>::downcast(class).unwrap();
+            assert_eq!(js_runtime::class_method_wrapper(rt, class, text), None);
+            js_runtime::mark_class(rt, ty);
+            assert_eq!(js_runtime::class_method_wrapper(rt, class, text), Some(wrapper));
+            let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
+            assert_eq!(method_value(rt, &plan, class), Some((Value::TRUE, class)));
+            // Side tables belong to a materialized prototype; they can change without
+            // changing the class version. Neither an old cache nor a new probe can hit.
+            ty.js_prototype.set(rt, ty, ns);
+            assert_eq!(js_runtime::class_method_wrapper(rt, class, text), None);
+            assert_eq!(method_value(rt, &plan, class), None);
+            assert_eq!(probe_attr(rt, Op::JS_LOAD_METHOD, class, key), None);
+        });
+    }
+}
