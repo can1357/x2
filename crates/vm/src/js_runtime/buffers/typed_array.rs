@@ -431,7 +431,7 @@ fn construct(rt: &mut Rt, kind: ElemKind, args: &[Value]) -> PyResult<ViewPlan> 
     if let Some(source) = typed_array(&first) {
         let source_kind = source.kind();
         if source_kind.is_bigint() != kind.is_bigint() {
-            return Err(type_error(rt, "Cannot mix BigInt and other types, use explicit conversions"));
+            return Err(type_error(rt, "Content types of source and new typed array are different"));
         }
         let (_, count) = live(rt, source, "constructor")?;
         let plan = fresh_plan(rt, kind, count)?;
@@ -1031,7 +1031,7 @@ fn set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             return Err(range_error(rt, "offset is out of bounds"));
         }
         if source_kind.is_bigint() != kind.is_bigint() {
-            return Err(type_error(rt, "Cannot mix BigInt and other types, use explicit conversions"));
+            return Err(type_error(rt, "Content types of source and destination typed arrays are different"));
         }
         let dst = dst.wrapping_add((offset as usize) << kind.shift());
         copy_converted(source_kind, src, kind, dst, source_length);
@@ -1300,7 +1300,7 @@ fn from(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
         let created = create_from_class(rt, class, count)?;
         let target = typed_array(&created).expect("validated typed array");
         if source_kind.is_bigint() != target.kind().is_bigint() {
-            return Err(type_error(rt, "Cannot mix BigInt and other types, use explicit conversions"));
+            return Err(type_error(rt, "Content types of source and destination typed arrays are different"));
         }
         if let (Some((src_data, current)), Some((dst, _))) = (src.span(), target.span()) {
             writable(rt, target, "from")?;

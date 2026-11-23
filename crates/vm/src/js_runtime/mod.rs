@@ -1085,11 +1085,8 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(value) = proxy::new_hook(rt, ctor, rest)? {
         return Ok(value);
     }
-    if symbols::is_constructor(rt, ctor) {
-        return Err(type_error(rt, "Symbol is not a constructor"));
-    }
-    if bigint::is_constructor(rt, ctor) {
-        return Err(type_error(rt, "BigInt is not a constructor"));
+    if symbols::is_constructor(rt, ctor) || bigint::is_constructor(rt, ctor) {
+        return Err(call_errors::not_a_constructor(vm_of(rt)));
     }
     if let Some(value) = resource::construct(rt, ctor, rest)? {
         return Ok(value);

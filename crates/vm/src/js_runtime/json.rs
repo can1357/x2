@@ -226,7 +226,7 @@ impl Writer {
             return Ok(false);
         }
         if super::bigint::integer(value).is_some() {
-            return Err(type_error(rt, "Do not know how to serialize a BigInt"));
+            return Err(type_error(rt, "JSON.stringify cannot serialize BigInt."));
         }
         if primitive(out, value) { return Ok(true); }
         if value.is_bigint() {

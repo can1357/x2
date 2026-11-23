@@ -114,10 +114,10 @@ pub fn js_to_number(rt: &mut Rt, val: Value) -> PyResult<f64> {
         return Ok(f);
     }
     if bigint::integer(val).is_some() {
-        return Err(type_error(rt, "Cannot convert a BigInt value to a number"));
+        return Err(type_error(rt, bigint::TO_NUMBER));
     }
     if symbols::is_symbol(rt, val) {
-        return Err(type_error(rt, "Cannot convert a Symbol value to a number"));
+        return Err(type_error(rt, "Cannot convert a symbol to a number"));
     }
     if val.is_bool() {
         return Ok(if val.as_bool() { 1.0 } else { 0.0 });

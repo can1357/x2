@@ -1918,8 +1918,7 @@ print("collection interop ok")
 }
 
 /// BigInt hot loops (payload `===`, `0n` falsy) and the visible surface: printing,
-/// errors, `BigInt.prototype`, `toJSON`. The printed values are Bun's console output; the
-/// error texts are still V8's (Bun's JSC texts differ).
+/// errors, `BigInt.prototype`, `toJSON`. The expected text is Bun's output.
 const BIGINTS: &str = r#"
 function strictZero(limit) {
   let hits = 0;
@@ -1968,23 +1967,23 @@ const BIGINTS_OUT: &str = "1000 150,150 110
 -3n -1n ff -11111111 -1n 18446744073709551615n
 bigint object true true
 true false true true false true true
-TypeError: Cannot mix BigInt and other types, use explicit conversions
-TypeError: Cannot convert a BigInt value to a number
-TypeError: BigInts have no unsigned right shift, use >> instead
-RangeError: Exponent must be positive
-RangeError: Division by zero
-RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
-SyntaxError: Cannot convert 1.5 to a BigInt
-TypeError: Cannot convert undefined to a BigInt
-TypeError: Do not know how to serialize a BigInt
-TypeError: BigInt.prototype.toString requires that 'this' be a BigInt
+TypeError: Invalid mix of BigInt and other type in addition.
+TypeError: Conversion from 'BigInt' to 'number' is not allowed.
+TypeError: BigInt does not support >>> operator
+RangeError: Negative exponent is not allowed
+RangeError: 0 is an invalid divisor value.
+RangeError: Not an integer
+SyntaxError: Failed to parse String to BigInt
+TypeError: Invalid argument type in ToBigInt operation
+TypeError: JSON.stringify cannot serialize BigInt.
+TypeError: 'this' value must be a BigInt or BigIntObject
 RangeError: toString() radix argument must be between 2 and 36
-TypeError: BigInt is not a constructor
+TypeError: function is not a constructor (evaluating 'new BigInt(1)')
 {\"a\":\"12n\",\"b\":[\"3n\"]}
 ";
 
 #[test]
-fn js_bigint_semantics_in_every_tier() {
+fn js_bigint_semantics_match_bun_in_every_tier() {
     let s = Scratch::new("bigints");
     let script = s.write("bigints.js", BIGINTS);
     for flags in [
@@ -2024,7 +2023,7 @@ for bits in (5, 80, 255, 4500):
     try:
         add(y)
     except Exception as e:
-        assert "Cannot mix BigInt" in str(e), str(e)
+        assert "Invalid mix of BigInt" in str(e), str(e)
     else:
         raise AssertionError("JS BigInt addition accepted Python int")
     q, r = div(n(bits + 1), x)

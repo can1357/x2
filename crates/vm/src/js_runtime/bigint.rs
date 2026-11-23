@@ -15,7 +15,7 @@ use objects::{
     BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, int, numeric, typeops,
 };
 
-use super::ops_helpers::{is_js_space, js_to_number, number_to_text, to_primitive, to_text};
+use super::ops_helpers::{is_js_space, js_to_number, to_primitive};
 use super::{
     add_natives, arg, int_value, js_receivers, new_str, put, range_error, registered, rust_text,
     syntax_error, type_error, type_rt, vm_of,
@@ -83,14 +83,41 @@ fn integer_this(rt: &mut Rt, this: Value) -> PyResult<Value> {
     integer(this).ok_or_else(|| type_error(rt, "BigInt method requires a BigInt receiver"))
 }
 
-/// `thisBigIntValue` of the `BigInt.prototype` method `method`.
-fn this_integer(rt: &mut Rt, this: Value, method: &str) -> PyResult<Value> {
-    integer(this).ok_or_else(|| {
-        type_error(
-            rt,
-            format_args!("BigInt.prototype.{method} requires that 'this' be a BigInt"),
-        )
-    })
+/// JSC's `TypeError` text for `ToNumber` of a BigInt (unary `+`, `Math` functions, `*` with
+/// a Number).
+pub(super) const TO_NUMBER: &str = "Conversion from 'BigInt' to 'number' is not allowed.";
+/// JSC's `TypeError` text for `ToBigInt` of `undefined`, `null`, a Symbol or a Number.
+pub(super) const TO_BIGINT_TYPE: &str = "Invalid argument type in ToBigInt operation";
+/// JSC's `SyntaxError` text for `ToBigInt` of a string that is no BigInt literal.
+pub(super) const TO_BIGINT_SYNTAX: &str = "Failed to parse String to BigInt";
+/// JSC's `TypeError` text for a non-BigInt `this` of a `BigInt.prototype` method.
+const THIS_BIGINT: &str = "'this' value must be a BigInt or BigIntObject";
+
+/// JSC's `TypeError` text for the binary operation `op` between a BigInt and another type.
+pub(super) fn mixed_operands(op: u32) -> &'static str {
+    match op {
+        JS_OP_ADD => "Invalid mix of BigInt and other type in addition.",
+        JS_OP_SUB => "Invalid mix of BigInt and other type in subtraction.",
+        JS_OP_DIV => "Invalid mix of BigInt and other type in division.",
+        JS_OP_MOD => "Invalid mix of BigInt and other type in remainder.",
+        JS_OP_POW => "Invalid mix of BigInt and other type in exponentiation.",
+        JS_OP_SHL => "Invalid mix of BigInt and other type in left shift operation.",
+        JS_OP_SHR => "Invalid mix of BigInt and other type in signed right shift operation.",
+        JS_OP_USHR => NO_UNSIGNED_SHIFT,
+        JS_OP_BITAND => "Invalid mix of BigInt and other type in bitwise 'and' operation.",
+        JS_OP_BITOR => "Invalid mix of BigInt and other type in bitwise 'or' operation.",
+        JS_OP_BITXOR => "Invalid mix of BigInt and other type in bitwise 'xor' operation.",
+        // JSC converts both operands of `*` to numbers first.
+        _ => TO_NUMBER,
+    }
+}
+
+/// JSC's `TypeError` text for `>>>` with a BigInt operand.
+const NO_UNSIGNED_SHIFT: &str = "BigInt does not support >>> operator";
+
+/// `thisBigIntValue` of a `BigInt.prototype` method.
+fn this_integer(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    integer(this).ok_or_else(|| type_error(rt, THIS_BIGINT))
 }
 
 fn parse(text: &str) -> Option<BigInt> {
@@ -130,12 +157,7 @@ fn convert(rt: &mut Rt, value: Value, allow_number: bool) -> PyResult<Value> {
         return Ok(int_value(i64::from(value.as_bool())));
     }
     if let Some(text) = Gc::<Str>::exact(value) {
-        return parse_string(rt, text)?.ok_or_else(|| {
-            syntax_error(
-                rt,
-                format_args!("Cannot convert {} to a BigInt", rust_text(text)),
-            )
-        });
+        return parse_string(rt, text)?.ok_or_else(|| syntax_error(rt, TO_BIGINT_SYNTAX));
     }
     if allow_number {
         if value.is_int() || value.is_bigint() {
@@ -146,22 +168,10 @@ fn convert(rt: &mut Rt, value: Value, allow_number: bool) -> PyResult<Value> {
             if number.is_finite() && number.fract() == 0.0 {
                 return int::from_big(rt, int::truncated_float(number));
             }
-            return Err(range_error(
-                rt,
-                format_args!(
-                    "The number {} cannot be converted to a BigInt because it is not an integer",
-                    number_to_text(number)
-                ),
-            ));
+            return Err(range_error(rt, "Not an integer"));
         }
     }
-    let shown = if super::symbols::is_symbol(rt, value) {
-        let text = super::symbols::descriptive_string(rt, value)?;
-        Gc::<Str>::exact(text).map_or_else(String::new, rust_text)
-    } else {
-        to_text(rt, value)?
-    };
-    Err(type_error(rt, format_args!("Cannot convert {shown} to a BigInt")))
+    Err(type_error(rt, TO_BIGINT_TYPE))
 }
 
 fn construct(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -199,7 +209,7 @@ fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
 
 /// `BigInt.prototype.toString(radix)`.
 fn to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let n = this_integer(rt, args[0], "toString")?;
+    let n = this_integer(rt, args[0])?;
     let radix = match arg(args, 1) {
         value if value.is_undefined() => 10,
         value => {
@@ -227,14 +237,14 @@ fn to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let this = args[0];
     if integer(this).is_none() {
-        return Err(type_error(rt, "'this' value must be a BigInt or BigIntObject"));
+        return Err(type_error(rt, THIS_BIGINT));
     }
     super::intl::call_export(rt, "internal:intl/number-format", "bigIntToLocaleString", &[this, arg(args, 1), arg(args, 2)])
 }
 
 /// `BigInt.prototype.valueOf`.
 fn value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    this_integer(rt, args[0], "valueOf")?;
+    this_integer(rt, args[0])?;
     Ok(args[0])
 }
 
@@ -324,10 +334,7 @@ pub(super) fn arithmetic(
     b: Option<Value>,
 ) -> PyResult<Value> {
     let (Some(a), Some(b)) = (a, b) else {
-        return Err(type_error(
-            rt,
-            "Cannot mix BigInt and other types, use explicit conversions",
-        ));
+        return Err(type_error(rt, mixed_operands(op)));
     };
     let ty = registered(rt, &JS_BIGINT_TYPE)?;
     match op {
@@ -339,13 +346,13 @@ pub(super) fn arithmetic(
         JS_OP_BITXOR => numeric::truncating_integer_op(rt, ty, BinOp::Xor, a, b),
         JS_OP_DIV | JS_OP_MOD => {
             if is_zero(b) {
-                return Err(range_error(rt, "Division by zero"));
+                return Err(range_error(rt, "0 is an invalid divisor value."));
             }
             numeric::truncating_integer_op(rt, ty, if op == JS_OP_DIV { BinOp::FloorDiv } else { BinOp::Mod }, a, b)
         }
         JS_OP_POW => {
             if int::is_negative(b) {
-                return Err(range_error(rt, "Exponent must be positive"));
+                return Err(range_error(rt, "Negative exponent is not allowed"));
             }
             if int::magnitude_bits(a) > 1
                 && int::operand_small(b).and_then(|n| i64::try_from(n).ok())
@@ -358,10 +365,7 @@ pub(super) fn arithmetic(
         }
         JS_OP_SHL | JS_OP_SHR => shift(rt, ty, a, b, (op == JS_OP_SHL) != int::is_negative(b)),
         JS_OP_USHR => {
-            return Err(type_error(
-                rt,
-                "BigInts have no unsigned right shift, use >> instead",
-            ));
+            return Err(type_error(rt, NO_UNSIGNED_SHIFT));
         }
         _ => unreachable!("non-arithmetic operation"),
     }

@@ -11,7 +11,7 @@ use objects::string::Str;
 use objects::{Gc, PyResult, Rt, buffer, int};
 
 use crate::js_runtime::ops_helpers::{
-    is_js_space, is_primitive, js_to_int32_f64, js_to_number, number_to_text, to_primitive,
+    is_js_space, is_primitive, js_to_int32_f64, js_to_number, to_primitive,
 };
 use crate::js_runtime::{range_error, rust_text, syntax_error, type_error};
 
@@ -334,18 +334,10 @@ pub fn to_bigint64(rt: &mut Rt, value: Value) -> PyResult<u64> {
     }
     if let Some(text) = Gc::<Str>::exact(value) {
         let source = rust_text(text);
-        return parse_bigint64(&source).ok_or_else(|| syntax_error(rt, format_args!("Cannot convert {source} to a BigInt")));
+        return parse_bigint64(&source).ok_or_else(|| syntax_error(rt, super::super::bigint::TO_BIGINT_SYNTAX));
     }
-    if value.is_int() || value.is_float() {
-        let shown = if value.is_int() {
-            number_to_text(value.as_int() as f64)
-        } else {
-            number_to_text(value.as_f64())
-        };
-        return Err(type_error(rt, format_args!("Cannot convert {shown} to a BigInt")));
-    }
-    if is_primitive(value) || super::super::symbols::is_symbol(rt, value) {
-        return Err(type_error(rt, "Cannot convert value to a BigInt"));
+    if value.is_int() || value.is_float() || is_primitive(value) || super::super::symbols::is_symbol(rt, value) {
+        return Err(type_error(rt, super::super::bigint::TO_BIGINT_TYPE));
     }
     let primitive = to_primitive(rt, value, super::super::ops_helpers::PrimitiveHint::Number)?;
     to_bigint64(rt, primitive)

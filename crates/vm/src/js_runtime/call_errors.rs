@@ -31,6 +31,30 @@ pub(crate) fn not_a_function(vm: &mut VmThread, callee: Value) -> objects::Raise
     }
 }
 
+/// JSC's `TypeError` for `new` of the function `callee`, which is not a constructor, from the
+/// innermost JS frame: `function is not a constructor (evaluating 'new BigInt(1)')`, the
+/// expression read from the source (an empty argument list left out, as Bun prints it).
+pub(crate) fn not_a_constructor(vm: &mut VmThread) -> objects::Raised {
+    let text = new_expression_text(vm);
+    let rt = &mut vm.rt;
+    match text {
+        Some(text) => type_error(rt, format_args!("function is not a constructor (evaluating '{text}')")),
+        None => type_error(rt, "function is not a constructor"),
+    }
+}
+
+/// The source text of the `new` expression the innermost frame's current instruction runs.
+fn new_expression_text(vm: &VmThread) -> Option<String> {
+    let frame = vm.python_frames().next()?;
+    if !frame.function.code().has_flags(compiler::CodeFlags::JS) {
+        return None;
+    }
+    let (_, call) = call_texts(vm)?;
+    let call = call.strip_prefix("new ").unwrap_or(&call).trim_start();
+    let call = call.strip_suffix("()").unwrap_or(call);
+    Some(format!("new {call}"))
+}
+
 /// Whether a call of `callee` from the innermost frame needs [`not_a_function`]: the
 /// frame runs JS code and `callee` cannot be called.
 pub(crate) fn js_call_of_non_callable(vm: &VmThread, callee: Value) -> bool {
