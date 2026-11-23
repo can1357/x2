@@ -1,4 +1,4 @@
-//! Word arithmetic on inline magnitudes and fast cases of large-integer division.
+//! Word arithmetic on inline magnitudes and fast paths for large-integer products and division.
 
 use core::cmp::Ordering;
 
@@ -87,6 +87,9 @@ pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let &[factor] = b {
         return mul_word(a, factor, out);
     }
+    if let Some(len) = ntt_into(a, Some(b), out) {
+        return len;
+    }
     // Tile each row into a fixed number of limbs so LLVM can unroll the multiply-add
     // carry chain even when operand lengths are not compile-time constants.
     #[inline(always)]
@@ -114,9 +117,14 @@ pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     a.len() + b.len()
 }
 
-/// Computes a square into zeroed storage. Each off-diagonal product is computed once;
-/// combine twice their sum with the diagonal squares in a single carry pass.
+/// Computes a square into zeroed storage.
 pub fn square(a: &[u64], out: &mut [u64]) -> usize {
+    ntt_into(a, None, out).unwrap_or_else(|| square_schoolbook(a, out))
+}
+
+/// Compute each off-diagonal product once, then combine twice their sum with the
+/// diagonal squares in a single carry pass.
+fn square_schoolbook(a: &[u64], out: &mut [u64]) -> usize {
     let n = a.len();
     for (i, &x) in a.iter().enumerate() {
         let mut carry = 0;
@@ -139,11 +147,198 @@ pub fn square(a: &[u64], out: &mut [u64]) -> usize {
     2 * n
 }
 
+// Goldilocks prime: 7 is a primitive root and p - 1 is divisible by 2^32.
+const NTT_MODULUS: u64 = 0xffff_ffff_0000_0001;
+const NTT_EPSILON: u64 = u32::MAX as u64;
+// Keep transform setup and padding out of the schoolbook/Karatsuba/Toom-Cook range.
+const NTT_MIN_LIMBS: usize = 8192;
+
+fn ntt_size(a: usize, b: usize) -> Option<usize> {
+    if a.min(b) < NTT_MIN_LIMBS {
+        return None;
+    }
+    // Four base-2^16 digits per limb, with enough padding for linear convolution.
+    // Each coefficient is at most (n/2) * (2^16 - 1)^2 < 2^63 < p, so
+    // one residue recovers the exact coefficient even at the maximum transform size.
+    let n = a.checked_add(b)?.checked_mul(4)?.checked_next_power_of_two()?;
+    (n as u64 <= 1 << 32 && n <= isize::MAX as usize / size_of::<u64>()).then_some(n)
+}
+
+#[inline]
+fn ntt_add(a: u64, b: u64) -> u64 {
+    let (mut sum, overflow) = a.overflowing_add(b);
+    if overflow {
+        sum += NTT_EPSILON;
+    }
+    if sum >= NTT_MODULUS {
+        sum -= NTT_MODULUS;
+    }
+    sum
+}
+
+#[inline]
+fn ntt_sub(a: u64, b: u64) -> u64 {
+    let (diff, borrow) = a.overflowing_sub(b);
+    if borrow { diff - NTT_EPSILON } else { diff }
+}
+
+#[inline]
+fn ntt_mul(a: u64, b: u64) -> u64 {
+    // Since 2^64 ≡ 2^32 - 1 and 2^96 ≡ -1 (mod p), split the 128-bit
+    // product as low64 + mid32 * 2^64 + high32 * 2^96. No division is needed.
+    let product = u128::from(a) * u128::from(b);
+    let high = (product >> 64) as u64;
+    let low = ntt_sub(product as u64, high >> 32);
+    ntt_add(low, u64::from(high as u32) * NTT_EPSILON)
+}
+
+fn ntt_pow(mut base: u64, mut exponent: u64) -> u64 {
+    let mut result = 1;
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = ntt_mul(result, base);
+        }
+        base = ntt_mul(base, base);
+        exponent >>= 1;
+    }
+    result
+}
+
+fn ntt_roots(n: usize) -> Vec<u64> {
+    let mut roots = vec![0; n];
+    let root = ntt_pow(7, (NTT_MODULUS - 1) / n as u64);
+    roots[n / 2] = 1;
+    let mut power = 1;
+    for weight in &mut roots[n / 2 + 1..] {
+        power = ntt_mul(power, root);
+        *weight = power;
+    }
+    // Cache each stage's powers contiguously, using the even powers of the
+    // next stage's root.
+    let mut half = n / 4;
+    while half > 0 {
+        let (smaller, larger) = roots.split_at_mut(2 * half);
+        for (dest, &power) in smaller[half..].iter_mut().zip(larger.iter().step_by(2)) {
+            *dest = power;
+        }
+        half /= 2;
+    }
+    roots
+}
+
+/// The forward transform is decimation-in-frequency, and the inverse is
+/// decimation-in-time. Both can share the bit-reversed frequency order.
+fn ntt<const INVERSE: bool>(digits: &mut [u64], roots: &[u64]) {
+    let stages = digits.len().ilog2();
+    for stage in 0..stages {
+        let half = 1 << if INVERSE { stage } else { stages - stage - 1 };
+        let width = 2 * half;
+        let powers = &roots[half + 1..width];
+        for chunk in digits.chunks_exact_mut(width) {
+            let (lo, hi) = chunk.split_at_mut(half);
+            (lo[0], hi[0]) = (ntt_add(lo[0], hi[0]), ntt_sub(lo[0], hi[0]));
+            let pairs = lo[1..].iter_mut().zip(&mut hi[1..]);
+            if INVERSE {
+                // w^(-j) = -w^(half-j) for the primitive root w of this stage.
+                for ((x, y), &power) in pairs.zip(powers.iter().rev()) {
+                    let t = ntt_mul(*y, NTT_MODULUS - power);
+                    (*x, *y) = (ntt_add(*x, t), ntt_sub(*x, t));
+                }
+            } else {
+                for ((x, y), &power) in pairs.zip(powers) {
+                    (*x, *y) = (ntt_add(*x, *y), ntt_mul(ntt_sub(*x, *y), power));
+                }
+            }
+        }
+    }
+}
+
+fn ntt_convolution(
+    a: impl Iterator<Item = u64>,
+    b: Option<impl Iterator<Item = u64>>,
+    n: usize,
+) -> Vec<u64> {
+    fn transform(words: impl Iterator<Item = u64>, roots: &[u64]) -> Vec<u64> {
+        let mut digits = Vec::with_capacity(roots.len());
+        for word in words {
+            digits.extend([0, 16, 32, 48].map(|shift| u64::from((word >> shift) as u16)));
+        }
+        digits.resize(roots.len(), 0);
+        ntt::<false>(&mut digits, roots);
+        digits
+    }
+
+    let roots = ntt_roots(n);
+    let mut lhs = transform(a, &roots);
+    if let Some(b) = b {
+        for (x, y) in lhs.iter_mut().zip(transform(b, &roots)) {
+            *x = ntt_mul(*x, y);
+        }
+    } else {
+        for x in &mut lhs {
+            *x = ntt_mul(*x, *x);
+        }
+    }
+    ntt::<true>(&mut lhs, &roots);
+    lhs
+}
+
+fn ntt_scale(n: usize) -> u64 {
+    // n * ((p - 1) / n) = -1 mod p.
+    NTT_MODULUS - ((NTT_MODULUS - 1) / n as u64)
+}
+
+#[inline]
+fn ntt_pack_word(digits: [u64; 4], scale: u64, carry: &mut u64) -> u64 {
+    let mut word = 0;
+    for (i, digit) in digits.into_iter().enumerate() {
+        // Normalize the inverse transform. Coefficients are < 2^63 and the carry is
+        // much smaller (shifted by 16 bits).
+        *carry += ntt_mul(digit, scale);
+        word |= u64::from(*carry as u16) << (16 * i);
+        *carry >>= 16;
+    }
+    word
+}
+
+#[inline]
+fn ntt_into(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> Option<usize> {
+    let b_len = b.map_or(a.len(), |b| b.len());
+    let n = ntt_size(a.len(), b_len)?;
+    let len = a.len() + b_len;
+    let coefficients = ntt_convolution(a.iter().copied(), b.map(|b| b.iter().copied()), n);
+    let mut carry = 0;
+    let scale = ntt_scale(n);
+    for (word, &digits) in out[..len].iter_mut().zip(coefficients.as_chunks::<4>().0) {
+        *word = ntt_pack_word(digits, scale, &mut carry);
+    }
+    debug_assert_eq!(carry, 0);
+    Some(len)
+}
+
+/// Transforms wide operands directly from their limb iterators. `None` for `b` squares `a`.
+pub(crate) fn wide_ntt(a: &BigUint, b: Option<&BigUint>) -> Option<BigUint> {
+    let a = a.iter_u64_digits();
+    let b = b.map(BigUint::iter_u64_digits);
+    let b_len = b.as_ref().map_or(a.len(), ExactSizeIterator::len);
+    let n = ntt_size(a.len(), b_len)?;
+    let len = a.len() + b_len;
+    let mut coefficients = ntt_convolution(a, b, n);
+    let mut carry = 0;
+    let scale = ntt_scale(n);
+    // All four input digits are read before overwriting an already consumed slot.
+    for i in 0..len {
+        coefficients[i] = ntt_pack_word(coefficients.as_chunks::<4>().0[i], scale, &mut carry);
+    }
+    debug_assert_eq!(carry, 0);
+    Some(big_from_limbs(&coefficients[..len]))
+}
+
 /// Karatsuba squaring: `(lo + B*hi)^2 = lo² + B*(lo² + hi² - (lo-hi)²) + B²*hi²`.
 /// All recursion shares one workspace; the outer squares land directly in the result.
 fn square_recursive(a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
     if a.len() <= 32 {
-        square(a, out);
+        square_schoolbook(a, out);
         return;
     }
     let k = a.len().div_ceil(2);
@@ -180,6 +375,9 @@ fn square_recursive(a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
 
 /// Dedicated 64-bit-limb squaring above the inline storage range.
 pub fn wide_square(n: &BigUint) -> BigUint {
+    if let Some(square) = wide_ntt(n, None) {
+        return square;
+    }
     // `num_bigint` exposes a digit iterator, not a native word slice.
     let len = n.iter_u64_digits().len();
     let mut words = vec![0; 7 * len + 64];
@@ -189,6 +387,10 @@ pub fn wide_square(n: &BigUint) -> BigUint {
         *word = digit;
     }
     square_recursive(input, out, scratch);
+    big_from_limbs(out)
+}
+
+fn big_from_limbs(out: &[u64]) -> BigUint {
     #[cfg(target_endian = "little")]
     {
         // SAFETY: on little-endian targets each initialized u64 consists of its low then

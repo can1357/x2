@@ -347,7 +347,10 @@ fn integer_binary(
     match op {
         BinOp::Add => out.big(rt, x + y),
         BinOp::Sub => out.big(rt, x - y),
-        BinOp::Mul => out.big(rt, x * y),
+        BinOp::Mul => {
+            let product = int::magnitude::wide_ntt(x.magnitude(), Some(y.magnitude()));
+            out.big(rt, product.map_or_else(|| x * y, |m| Integer::from_biguint(x.sign() * y.sign(), m)))
+        }
         BinOp::And => out.big(rt, x & y),
         BinOp::Or => out.big(rt, x | y),
         BinOp::Xor => out.big(rt, x ^ y),
