@@ -18,7 +18,7 @@ use compiler::opflags::{
 };
 use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite};
 
-use super::{Body, Callee, Cx, EnumCtx, Storage, Val, number_constant, number_key};
+use super::{Body, Callee, Cx, Storage, Val, number_constant, number_key};
 use crate::ast::{
     ArrayElem, ArrayPatElem, ArrowBody, AssignOp, AssignTarget, BinaryOp, CallArg, Expr,
     FuncExpr, LogicalOp, MemberProp, MethodKind, ObjectProp, Param, Pattern, PropKey, Span,
@@ -217,8 +217,7 @@ impl<'a> Cx<'a> {
 
     fn expr_binding(&self, expr: &Expr) -> Option<BindingId> {
         match expr {
-            Expr::Ident(name, span)
-                if !self.is_enum_member(name) && !self.t.constant_reads.contains_key(&span.start) =>
+            Expr::Ident(_, span) if !self.t.constant_reads.contains_key(&span.start) =>
             {
                 self.t.refs.get(&span.start).copied()
             }
@@ -572,7 +571,7 @@ impl<'a> Cx<'a> {
     /// The constant `expr` denotes: a literal, a propagated primitive, or a `const enum` member.
     pub(crate) fn constant_of(&self, expr: &Expr) -> Option<Constant> {
         Some(match expr {
-            Expr::Ident(name, span) if !self.is_enum_member(name) => {
+            Expr::Ident(_, span) => {
                 let binding = self.t.constant_reads.get(&span.start)?;
                 self.t.module_constants.get(binding)?.clone()
             }
@@ -595,24 +594,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn is_enum_member(&self, name: &str) -> bool {
-        self.unit()
-            .enum_ctx
-            .as_ref()
-            .is_some_and(|ctx| ctx.members.iter().any(|member| &**member == name))
-    }
-
     fn ident_to(&mut self, name: &str, span: Span, dst: Reg) {
-        if self.is_enum_member(name) {
-            let object = self
-                .unit()
-                .enum_ctx
-                .as_ref()
-                .map(|ctx| ctx.object)
-                .expect("checked above");
-            self.get_prop(dst, object, name);
-            return;
-        }
         match self.t.refs.get(&span.start) {
             Some(&binding) => self.load_binding_to(binding, dst),
             None => self.load_global(dst, name),
@@ -733,7 +715,6 @@ impl<'a> Cx<'a> {
             UnaryOp::Typeof => {
                 if let Expr::Ident(name, ident) = arg
                     && !self.t.refs.contains_key(&ident.start)
-                    && !self.is_enum_member(name)
                 {
                     self.typeof_global(name, dst);
                 } else {
@@ -2209,15 +2190,6 @@ impl<'a> Cx<'a> {
             self.free_reg(awaited);
         }
     }
-
-    /// Defines the members of an enum: `with` runs with the earlier members readable.
-    pub(crate) fn with_enum<R>(&mut self, ctx: EnumCtx, with: impl FnOnce(&mut Self) -> R) -> R {
-        let saved = self.u().enum_ctx.replace(ctx);
-        let result = with(self);
-        self.u().enum_ctx = saved;
-        result
-    }
-
 }
 
 /// The static name of `key` borrowed from the tree, for naming functions.

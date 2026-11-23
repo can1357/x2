@@ -641,6 +641,12 @@ pub enum ExportDecl {
     /// bound locally as `Name` when named. Its `.name` is `Name`, or `"default"` when
     /// anonymous.
     DefaultClass(ClassExpr),
+    /// `export declare var|let|const|function|class|enum|namespace …` inside a namespace
+    /// body: each name, with its identifier span, is an exported member with no runtime
+    /// initialization; unqualified references read and write the namespace object's
+    /// property. At module top level, and for type-only declarations, `export declare`
+    /// is erased instead.
+    Declare(Vec<(Box<str>, Span)>),
     /// `export * from "m";` (re-exports every export of `m` except `default`) or
     /// `export * as ns from "m";` (exports `m`'s module object as `ns`).
     All {

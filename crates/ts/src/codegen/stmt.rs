@@ -15,7 +15,7 @@ use compiler::opflags::{
 };
 use compiler::{CodeFlags, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, Location};
 
-use super::{Block, BlockKind, Callee, ClassRef, Cx, EnumCtx, Storage, Val, number_constant};
+use super::{Block, BlockKind, Callee, ClassRef, Cx, Storage, Val, number_constant};
 use crate::ast::{
     CatchClause, EnumMember, ExportDecl, Expr, ForEachLeft, ForInit, Pattern,
     Span, Stmt, SwitchCase, VarDeclarator, VarKind,
@@ -1322,53 +1322,46 @@ impl<'a> Cx<'a> {
         self.merged_object(binding, object);
         let t = self.t;
         let values = t.enum_values.get(&span.start);
-        let ctx = EnumCtx {
-            object,
-            members: Vec::new(),
-        };
-        self.with_enum(ctx, |cx| {
-            let mut previous: Option<&str> = None;
-            for (index, member) in members.iter().enumerate() {
-                cx.set_loc(member.span);
-                let value = cx.alloc();
-                let known = values.and_then(|values| values.get(index)).and_then(Option::as_ref);
-                let numeric = match known {
-                    Some(EnumValue::Num(number)) => {
-                        cx.load_const(value, number_constant(*number));
-                        true
-                    }
-                    Some(EnumValue::Str(text)) => {
-                        cx.load_const(value, Constant::Str(text.clone()));
-                        false
-                    }
-                    None => {
-                        match (&member.init, previous) {
-                            (Some(init), _) => cx.expr_to(init, value),
-                            (None, Some(previous)) => {
-                                cx.get_prop(value, object, previous);
-                                let one = cx.e().constant(Constant::Int(Int::Small(1)));
-                                cx.e()
-                                    .abcx(Op::JS_BINOP_K, value, value, one, Flags(JS_OP_ADD));
-                            }
-                            (None, None) => cx.load_int(value, 0),
+        let mut previous: Option<&str> = None;
+        for (index, member) in members.iter().enumerate() {
+            self.set_loc(member.span);
+            let value = self.alloc();
+            let known = values.and_then(|values| values.get(index)).and_then(Option::as_ref);
+            let numeric = match known {
+                Some(EnumValue::Num(number)) => {
+                    self.load_const(value, number_constant(*number));
+                    true
+                }
+                Some(EnumValue::Str(text)) => {
+                    self.load_const(value, Constant::Str(text.clone()));
+                    false
+                }
+                None => {
+                    // Member names in the initializer resolve (in scope analysis) to
+                    // properties of the enum object.
+                    match (&member.init, previous) {
+                        (Some(init), _) => self.expr_to(init, value),
+                        (None, Some(previous)) => {
+                            self.get_prop(value, object, previous);
+                            let one = self.e().constant(Constant::Int(Int::Small(1)));
+                            self.e()
+                                .abcx(Op::JS_BINOP_K, value, value, one, Flags(JS_OP_ADD));
                         }
-                        true
+                        (None, None) => self.load_int(value, 0),
                     }
-                };
-                cx.set_prop(value, object, &member.name);
-                if numeric {
-                    let key = cx.alloc();
-                    cx.load_str(key, &member.name);
-                    cx.set_elem(key, object, value);
-                    cx.free_reg(key);
+                    true
                 }
-                cx.free_reg(value);
-                if let Some(ctx) = cx.u().enum_ctx.as_mut() {
-                    ctx.members.push(member.name.clone());
-                }
-                previous = Some(&*member.name);
+            };
+            self.set_prop(value, object, &member.name);
+            if numeric {
+                let key = self.alloc();
+                self.load_str(key, &member.name);
+                self.set_elem(key, object, value);
+                self.free_reg(key);
             }
-        });
+            self.free_reg(value);
+            previous = Some(&*member.name);
+        }
         self.free_reg(object);
     }
 
@@ -1416,7 +1409,7 @@ impl<'a> Cx<'a> {
                 }
                 self.free_reg(module);
             }
-            ExportDecl::Named { .. } | ExportDecl::DefaultFunc(_) => {}
+            ExportDecl::Named { .. } | ExportDecl::DefaultFunc(_) | ExportDecl::Declare(_) => {}
             ExportDecl::DefaultExpr(expr) => {
                 let value = self.alloc();
                 self.expr_named(expr, value, Some("default"));
@@ -1628,7 +1621,7 @@ mod tests {
             using top = r();
             await using topAsync = r();
         ";
-        let unit = crate::compile(source, "using.ts", Mode::Module)
+        let unit = crate::compile(source, "using.ts", Mode::Module, crate::Dialect::TypeScript)
             .unwrap_or_else(|error| panic!("{error}"));
         for name in ["exits", "gen", "asyncScopes", "asyncGen", "C.__init__", "<module>"] {
             let code = find(&unit, name);
@@ -1692,7 +1685,7 @@ mod tests {
                 }
             }
         ";
-        let unit = crate::compile(source, "iterators.ts", Mode::Module)
+        let unit = crate::compile(source, "iterators.ts", Mode::Module, crate::Dialect::TypeScript)
             .unwrap_or_else(|error| panic!("{error}"));
         for name in ["exits", "gen", "asyncLoops", "C.__init__"] {
             let code = find(&unit, name);
@@ -1713,7 +1706,7 @@ mod tests {
             "let d; let d;",
             "let z; { var z; }",
         ] {
-            assert!(crate::compile(source, "a.ts", Mode::Module).is_err(), "{source:?} should be rejected");
+            assert!(crate::compile(source, "a.ts", Mode::Module, crate::Dialect::TypeScript).is_err(), "{source:?} should be rejected");
         }
         for source in [
             "{ using x = null; } { using x = null; }",
@@ -1724,9 +1717,14 @@ mod tests {
             "try {} catch (e) { var e = 1; }",
             "class C {} namespace C { export const v = 1; }",
         ] {
-            crate::compile(source, "b.ts", Mode::Module).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+            crate::compile(source, "b.ts", Mode::Module, crate::Dialect::TypeScript).unwrap_or_else(|error| panic!("{source:?}: {error}"));
         }
-        crate::compile("{ using x = null; } let using = 1; using += 1;", "c.ts", Mode::Script)
+        crate::compile(
+            "{ using x = null; } let using = 1; using += 1;",
+            "c.ts",
+            Mode::Script,
+            crate::Dialect::TypeScript,
+        )
             .unwrap_or_else(|error| panic!("{error}"));
     }
 }

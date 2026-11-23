@@ -179,7 +179,7 @@ fn type_level_constructs_are_erased() {
         "#;
     compile_verified("types.ts", source);
     // Interfaces, type aliases, and `declare`s vanish; `this: Counter` is not a parameter.
-    let program = ts::parser::parse(source, Mode::Module).unwrap_or_else(|error| panic!("{error}"));
+    let program = ts::parser::parse(source, Mode::Module, ts::Dialect::TypeScript).unwrap_or_else(|error| panic!("{error}"));
     assert!(
         !program
             .body
@@ -497,6 +497,7 @@ fn regex_literals_versus_division() {
          const ratio = total / count / 2;\n\
          const avg = (total + count) / 2;",
         Mode::Module,
+        ts::Dialect::TypeScript,
     )
     .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(program.body.len(), 3, "the `declare` statement is erased");
@@ -572,7 +573,7 @@ fn es_modules_compile() {
     "#;
     compile_verified("modules.ts", source);
     assert!(
-        ts::compile(source, "modules.ts", Mode::Script).is_err(),
+        ts::compile(source, "modules.ts", Mode::Script, ts::Dialect::TypeScript).is_err(),
         "scripts reject `import`/`export`"
     );
 }
@@ -693,7 +694,7 @@ enum Outcome {
 
 /// Runs one module through `ts::parser::parse`, `ts::compile_module`, and `compiler::verify`.
 fn check_module(filename: &str, source: &str) -> Outcome {
-    if let Err(error) = ts::parser::parse(source, Mode::Module) {
+    if let Err(error) = ts::parser::parse(source, Mode::Module, ts::Dialect::TypeScript) {
         return Outcome::ParseFailed(error);
     }
     match ts::compile_module(source, filename) {
@@ -786,7 +787,7 @@ fn dquickts_typescript_test_file() {
     let name = path.to_string_lossy();
     let source = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
     // The `assertSyntaxError(...)` sources are string literals: the file itself is valid.
-    let program = ts::parser::parse(&source, Mode::Module).unwrap_or_else(|error| panic!("{}", located(&name, &error)));
+    let program = ts::parser::parse(&source, Mode::Module, ts::Dialect::TypeScript).unwrap_or_else(|error| panic!("{}", located(&name, &error)));
     let functions: BTreeSet<&str> = program
         .body
         .iter()

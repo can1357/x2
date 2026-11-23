@@ -18,6 +18,10 @@
 //!   [`ScopeTable::per_iter`] so the code generator gives each iteration a fresh cell.
 //! - `const enum` members with constant initializers are folded into
 //!   [`ScopeTable::const_enums`].
+//! - Inside a namespace block, the other blocks' exports (never their private bindings)
+//!   are bindings of the namespace object's properties ([`Binding::ns_mirror`]), as are
+//!   the members of every declaration of an enum inside its member initializers (closer
+//!   bindings shadow them).
 //! - At module top level, exported declarations (and every top-level declaration of a
 //!   script) are globals of the module namespace; `export { a as b }` makes every store to
 //!   `a` also store the global `b`. Private module declarations are frame slots or closure
@@ -170,15 +174,24 @@ impl BindKind {
         lexical && declared(self) && declared(other)
     }
 
-    /// Whether two declarations of this kind and `other` in one scope share a binding.
+    /// Whether two declarations of this kind and `other` in one scope share a binding
+    /// (a namespace also merges into a preceding class of the same name).
     const fn merges_with(self, other: Self) -> bool {
-        matches!(
-            self,
-            Self::Var | Self::Enum | Self::Namespace | Self::Function | Self::Param
-        ) && matches!(
-            other,
-            Self::Var | Self::Enum | Self::Namespace | Self::Function | Self::Param
-        )
+        const fn var_like(kind: BindKind) -> bool {
+            matches!(
+                kind,
+                BindKind::Var
+                    | BindKind::Enum
+                    | BindKind::Namespace
+                    | BindKind::Function
+                    | BindKind::Param
+            )
+        }
+        (var_like(self) && var_like(other))
+            || matches!(
+                (self, other),
+                (Self::Class, Self::Namespace) | (Self::Namespace, Self::Class)
+            )
     }
 }
 
@@ -202,7 +215,8 @@ pub struct Binding {
     pub global: bool,
     /// Extra module globals every store to it also writes (`export { a as b }`).
     pub mirrors: Vec<Box<str>>,
-    /// The namespace object binding an exported namespace member is also stored on.
+    /// The namespace (or enum) object binding whose property of the same name holds the
+    /// value: a namespace export, another block's export, or an enum member.
     pub ns_mirror: Option<BindingId>,
     /// Whether any code references it.
     pub referenced: bool,
@@ -230,7 +244,9 @@ pub struct FuncScope {
     pub rest: Option<BindingId>,
     /// Bindings declared directly in the function's top scope, besides `this` and the
     /// parameter slots: hoisted `var`s and functions, top-level lexical declarations,
-    /// destructured parameter names, imports.
+    /// destructured parameter names, imports. A derived constructor whose `super(…)` runs
+    /// in an arrow also lists the bindings its field initializers declare, so their cells
+    /// exist before the arrow captures them.
     pub body_bindings: Vec<BindingId>,
     /// Every binding with a frame slot, in slot order starting at `base()`.
     pub slots: Vec<BindingId>,
@@ -387,6 +403,9 @@ pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError
         script: mode == Mode::Script || !program.is_module,
         deferred_const_uses: Vec::new(),
         error: None,
+        ns_exports: HashMap::new(),
+        enum_members: HashMap::new(),
+        derived_ctors: Vec::new(),
     };
     analyzer.module(program);
     if let Some(error) = analyzer.error {
@@ -426,6 +445,19 @@ struct Frame {
     export: ExportTarget,
 }
 
+/// A derived class's explicit constructor being analyzed: what its instance initialization
+/// (fields, then parameter properties), which `super(…)` runs, reads.
+struct DerivedCtor {
+    /// The constructor scope.
+    func: FuncId,
+    /// The uses recorded while analyzing the instance field initializers.
+    field_uses: std::ops::Range<usize>,
+    /// The bindings declared while analyzing them (class expressions' inner names).
+    field_bindings: std::ops::Range<usize>,
+    /// The arrows that call `super(…)`: they run the instance initialization themselves.
+    arrows: Vec<FuncId>,
+}
+
 struct Analyzer {
     t: ScopeTable,
     frames: Vec<Frame>,
@@ -435,6 +467,14 @@ struct Analyzer {
     script: bool,
     deferred_const_uses: Vec<(u32, FuncId, BindingId)>,
     error: Option<CompileError>,
+    /// The exported member names of every block of each namespace binding: a block reads
+    /// and writes the other blocks' exports as properties of the namespace object.
+    ns_exports: HashMap<BindingId, Vec<Box<str>>>,
+    /// The member names of every declaration of each enum binding, in scope (as
+    /// properties of the enum object) in member initializers.
+    enum_members: HashMap<BindingId, Vec<Box<str>>>,
+    /// The enclosing derived class constructors, innermost last.
+    derived_ctors: Vec<DerivedCtor>,
 }
 
 /// The body of a function being analyzed.
@@ -552,6 +592,23 @@ impl Analyzer {
             }
         }
         binding
+    }
+
+    /// Binds `name` in the current frame to the property `name` of the object in `object`
+    /// (another namespace block's export, an enum member), unless the frame declares it.
+    fn declare_member(&mut self, name: &str, kind: BindKind, object: BindingId) {
+        let frame = self.frames.last().expect("a frame");
+        if frame.names.contains_key(name) {
+            return;
+        }
+        let func = frame.func;
+        let binding = self.new_binding(name, kind, func);
+        self.t.bindings[binding].ns_mirror = Some(object);
+        self.frames
+            .last_mut()
+            .expect("a frame")
+            .names
+            .insert(name.into(), binding);
     }
 
     fn declare(&mut self, name: &str, kind: BindKind, exported: bool) -> BindingId {
@@ -793,13 +850,23 @@ impl Analyzer {
             Stmt::EnumDecl { name, span, .. } => {
                 let binding = self.declare(name, BindKind::Enum, exported);
                 self.t.decls.insert(span.start, binding);
+                self.collect_members(stmt, binding);
             }
             Stmt::NamespaceDecl { name, span, .. } => {
                 let binding = self.declare(name, BindKind::Namespace, exported);
                 self.t.decls.insert(span.start, binding);
+                self.collect_members(stmt, binding);
             }
             Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => {
                 self.hoist_lexical_stmt(decl, true);
+            }
+            Stmt::Export(ExportDecl::Declare(names), _) => {
+                let export = self.frames.last().expect("a frame").export;
+                if let ExportTarget::Namespace(object) = export {
+                    for (name, _) in names {
+                        self.declare_member(name, BindKind::Var, object);
+                    }
+                }
             }
             Stmt::Export(ExportDecl::DefaultFunc(func), _) => {
                 if let Some(name) = &func.name {
@@ -811,6 +878,42 @@ impl Analyzer {
                 if let Some(name) = &class.name {
                     let binding = self.declare(name, BindKind::Class, false);
                     self.t.decls.insert(class.span.start, binding);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records the names a namespace block exports, or an enum declaration's members, for
+    /// every declaration merged into `binding`.
+    fn collect_members(&mut self, stmt: &Stmt, binding: BindingId) {
+        match stmt {
+            Stmt::EnumDecl { members, .. } => {
+                let names = self.enum_members.entry(binding).or_default();
+                for member in members {
+                    if !names.contains(&member.name) {
+                        names.push(member.name.clone());
+                    }
+                }
+            }
+            Stmt::NamespaceDecl { body, .. } => {
+                let mut exported = Vec::new();
+                for stmt in body {
+                    match stmt {
+                        Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => {
+                            declared_names(decl, &mut exported);
+                        }
+                        Stmt::Export(ExportDecl::Declare(names), _) => {
+                            exported.extend(names.iter().map(|(name, _)| &**name));
+                        }
+                        _ => {}
+                    }
+                }
+                let names = self.ns_exports.entry(binding).or_default();
+                for name in exported {
+                    if !names.iter().any(|known| &**known == name) {
+                        names.push(name.into());
+                    }
                 }
             }
             _ => {}
@@ -1072,6 +1175,7 @@ impl Analyzer {
             self.t.func_of.insert(span.start, func);
         }
         let saved = self.enter_func(func, ExportTarget::None);
+        let (uses, bindings) = (self.uses.len(), self.t.bindings.len());
         for member in members {
             if let ClassMember::Field {
                 key,
@@ -1102,7 +1206,19 @@ impl Analyzer {
                 for name in params.iter().filter_map(|param| param.prop_assign.as_deref()) {
                     self.instance_attribute(attribute_name(name));
                 }
+                if derived {
+                    self.derived_ctors.push(DerivedCtor {
+                        func,
+                        field_uses: uses..self.uses.len(),
+                        field_bindings: bindings..self.t.bindings.len(),
+                        arrows: Vec::new(),
+                    });
+                }
                 self.function_body(func, params, FnBody::Stmts(body));
+                if derived {
+                    let ctor = self.derived_ctors.pop().expect("pushed above");
+                    self.arrow_super_calls(&ctor, params);
+                }
             }
             None if derived => {
                 let args = self.new_binding(".args", BindKind::Hidden, func);
@@ -1117,6 +1233,69 @@ impl Analyzer {
         }
         self.leave_func(saved);
         func
+    }
+
+    /// Notes a `super(…)` call: one in an arrow of a derived constructor runs the instance
+    /// initialization in that arrow.
+    fn note_super_call(&mut self) {
+        let mut current = self.func;
+        while self.t.funcs[current].kind == FuncKind::Arrow {
+            match self.t.funcs[current].parent {
+                Some(parent) => current = parent,
+                None => return,
+            }
+        }
+        if current == self.func {
+            return;
+        }
+        let arrow = self.func;
+        if let Some(ctor) = self.derived_ctors.last_mut()
+            && ctor.func == current
+            && !ctor.arrows.contains(&arrow)
+        {
+            ctor.arrows.push(arrow);
+        }
+    }
+
+    /// Makes what the instance initialization of `ctor` reads reachable from each arrow
+    /// that calls `super(…)`: the field initializers' bindings of the constructor and its
+    /// enclosing functions, and the parameter properties' parameters. The constructor
+    /// creates the cells of bindings its field initializers declare at entry.
+    fn arrow_super_calls(&mut self, ctor: &DerivedCtor, params: &[Param]) {
+        if ctor.arrows.is_empty() {
+            return;
+        }
+        let mut reached: Vec<BindingId> = Vec::new();
+        for index in ctor.field_uses.clone() {
+            let binding = self.uses[index].1;
+            let mut owner = Some(ctor.func);
+            while let Some(func) = owner {
+                if func == self.t.bindings[binding].owner {
+                    reached.push(binding);
+                    break;
+                }
+                owner = self.t.funcs[func].parent;
+            }
+        }
+        for binding in ctor.field_bindings.clone() {
+            if self.t.bindings[binding].owner == ctor.func {
+                reached.push(binding);
+                self.t.funcs[ctor.func].body_bindings.push(binding);
+            }
+        }
+        let scope = &self.t.funcs[ctor.func];
+        reached.extend(
+            params
+                .iter()
+                .zip(&scope.params)
+                .filter(|(param, _)| param.prop_assign.is_some())
+                .map(|(_, &binding)| binding),
+        );
+        for &arrow in &ctor.arrows {
+            for &binding in &reached {
+                self.uses.push((arrow, binding));
+            }
+        }
     }
 
     // ── statements ──────────────────────────────────────────────────────────────
@@ -1190,6 +1369,16 @@ impl Analyzer {
                     ExportTarget::Namespace(param);
                 self.hoist_vars(body, false);
                 self.hoist_lexical(body);
+                let merged = self
+                    .t
+                    .decls
+                    .get(&span.start)
+                    .and_then(|binding| self.ns_exports.get(binding))
+                    .cloned()
+                    .unwrap_or_default();
+                for name in &merged {
+                    self.declare_member(name, BindKind::Var, param);
+                }
                 self.stmts(body);
                 self.leave_func(saved);
             }
@@ -1389,7 +1578,7 @@ impl Analyzer {
                     }
                 }
             }
-            ExportDecl::Named { .. } | ExportDecl::All { .. } => {}
+            ExportDecl::Named { .. } | ExportDecl::All { .. } | ExportDecl::Declare(_) => {}
             ExportDecl::DefaultExpr(expr) => self.expr(expr),
             ExportDecl::DefaultFunc(func) => {
                 self.function(
@@ -1420,6 +1609,16 @@ impl Analyzer {
         let mut known: HashMap<Box<str>, EnumValue> = HashMap::new();
         let mut values = Vec::with_capacity(members.len());
         let mut next = Some(0.0_f64);
+        // Initializers see every member of the merged enum, closer bindings first, as a
+        // property of the enum object.
+        let object = self.t.decls.get(&start).copied();
+        self.push_frame(FrameKey::None, ExportTarget::None);
+        if let Some(object) = object {
+            let names = self.enum_members.get(&object).cloned().unwrap_or_default();
+            for name in &names {
+                self.declare_member(name, BindKind::Const, object);
+            }
+        }
         for member in members {
             let value = match &member.init {
                 Some(init) => {
@@ -1444,6 +1643,7 @@ impl Analyzer {
             }
             values.push(value);
         }
+        self.pop_frame();
         self.t.enum_values.insert(start, values);
         if is_const && let Some(&binding) = self.t.decls.get(&start) {
             self.t
@@ -1651,6 +1851,9 @@ impl Analyzer {
             }
             Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
                 self.expr(callee);
+                if matches!(expr, Expr::Call { .. }) && matches!(**callee, Expr::Super(_)) {
+                    self.note_super_call();
+                }
                 self.args(args);
             }
             Expr::FuncExpr(func) => {
@@ -1861,6 +2064,22 @@ pub fn pattern_names<'p>(pat: &'p Pattern, names: &mut Vec<&'p str>) {
             }
         }
         Pattern::Member(..) => {}
+    }
+}
+
+/// Appends the names a declaration statement binds (`var`/`let`/`const` patterns,
+/// function, class, enum and namespace names).
+fn declared_names<'p>(stmt: &'p Stmt, names: &mut Vec<&'p str>) {
+    match stmt {
+        Stmt::VarDecl { decls, .. } => {
+            for decl in decls {
+                pattern_names(&decl.pat, names);
+            }
+        }
+        Stmt::FuncDecl(decl) => names.push(&decl.name),
+        Stmt::ClassDecl(decl) => names.push(&decl.name),
+        Stmt::EnumDecl { name, .. } | Stmt::NamespaceDecl { name, .. } => names.push(name),
+        _ => {}
     }
 }
 

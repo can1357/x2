@@ -30,7 +30,7 @@ use super::{Body, Callee, ClassRef, Cx, Storage};
 use crate::ast::{
     CallArg, ClassExpr, ClassMember, Expr, MemberProp, MethodKind, Param, PropKey, Span, Stmt,
 };
-use crate::scope::{BindingId, BlockKey, FuncId};
+use crate::scope::{BindingId, BlockKey, FuncId, FuncKind};
 
 impl<'a> Cx<'a> {
     /// A class expression into `dst`, named `name` when anonymous.
@@ -268,12 +268,12 @@ impl<'a> Cx<'a> {
             self.hoist_functions(body);
         }
         if class.super_class.is_none() {
-            self.init_instance(class, params);
+            self.init_instance(class, params, func);
         } else if explicit.is_some() {
             self.u().ctor_class = Some((class, params));
         } else if let Some(args) = self.t.funcs[func].rest {
             self.super_init_rest(args);
-            self.init_instance(class, params);
+            self.init_instance(class, params, func);
         }
         if let Some((_, body)) = explicit {
             self.stmts(body);
@@ -321,10 +321,9 @@ impl<'a> Cx<'a> {
         self.free(receiver);
     }
 
-    /// Defines parameter property names before fields, then writes their argument values.
-    fn init_instance(&mut self, class: ClassRef<'a>, params: &'a [Param]) {
-        let func = self.func();
-        let Some(this) = self.t.this_of(func) else {
+    /// Defines parameter property names before fields, then writes the constructor's arguments.
+    fn init_instance(&mut self, class: ClassRef<'a>, params: &'a [Param], ctor: FuncId) {
+        let Some(this) = self.t.this_of(self.func()) else {
             return;
         };
         let mut properties = params.iter().filter_map(|param| param.prop_assign.as_deref());
@@ -351,7 +350,7 @@ impl<'a> Cx<'a> {
             }
         }
         let t = self.t;
-        for (param, &binding) in params.iter().zip(&t.funcs[func].params) {
+        for (param, &binding) in params.iter().zip(&t.funcs[ctor].params) {
             if let Some(name) = &param.prop_assign {
                 self.set_loc(param.span);
                 let value = self.load_binding(binding);
@@ -513,20 +512,28 @@ impl<'a> Cx<'a> {
         let location = self.set_loc(span);
         let items = Self::items_of(&[], args);
         let state = self.unit().ctor_initial;
-        self.super_call_items(
-            "__init__",
-            &items,
-            dst,
-            span,
-            state.map(|(initial, _)| initial),
-        );
+        self.super_call_items("__init__", &items, dst, span, state.map(|(initial, _)| initial));
         if let Some((initial, called)) = state {
             self.finish_super(initial, called, dst);
         }
-        if let Some((class, params)) = self.unit().ctor_class {
-            self.init_instance(class, params);
+        if let Some((class, params, ctor)) = self.derived_ctor() {
+            self.init_instance(class, params, ctor);
         }
         self.e().set_location(location);
+    }
+
+    /// The derived constructor whose `super(…)` the current unit compiles: the unit
+    /// itself, or the constructor enclosing it through arrows.
+    fn derived_ctor(&self) -> Option<(ClassRef<'a>, &'a [Param], FuncId)> {
+        for unit in self.units.iter().rev() {
+            if let Some((class, params)) = unit.ctor_class {
+                return Some((class, params, unit.func));
+            }
+            if self.t.funcs[unit.func].kind != FuncKind::Arrow {
+                return None;
+            }
+        }
+        None
     }
 
     /// `super(...args)` of a synthesized derived constructor, `args` its rest parameter.

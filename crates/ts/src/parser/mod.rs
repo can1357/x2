@@ -16,16 +16,16 @@ mod types;
 
 use crate::ast::{Program, Stmt};
 use crate::token::{self, Span, Token, TokenKind};
-use crate::{CompileError, Mode};
+use crate::{CompileError, Dialect, Mode};
 
 /// The result of a parsing step.
 type PResult<T> = Result<T, CompileError>;
 
-/// Parses a whole source file into a [`Program`], erasing every `TypeScript` type
-/// construct.
-pub fn parse(source: &str, mode: Mode) -> Result<Program, CompileError> {
+/// Parses a whole source file into a [`Program`]: every `TypeScript` type construct is
+/// erased in [`Dialect::TypeScript`] and rejected in [`Dialect::JavaScript`].
+pub fn parse(source: &str, mode: Mode, dialect: Dialect) -> Result<Program, CompileError> {
     let tokens = crate::lexer::lex(source)?;
-    let mut parser = Parser::new(tokens, mode);
+    let mut parser = Parser::new(tokens, mode, dialect);
     let body = parser.parse_program_body()?;
     Ok(Program {
         body,
@@ -66,6 +66,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     mode: Mode,
+    dialect: Dialect,
     /// `await` is an operator (async function or module top level).
     in_async: bool,
     /// `yield` is an operator.
@@ -104,11 +105,12 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>, mode: Mode) -> Self {
+    fn new(tokens: Vec<Token>, mode: Mode, dialect: Dialect) -> Self {
         Self {
             tokens,
             pos: 0,
             mode,
+            dialect,
             in_async: mode == Mode::Module,
             in_generator: false,
             in_function: false,
@@ -250,6 +252,20 @@ impl Parser {
 
     fn error_here(&self, message: impl Into<Box<str>>) -> CompileError {
         CompileError::at(message, self.span())
+    }
+
+    /// Rejects the `TypeScript`-only `construct` at the current token of a
+    /// [`Dialect::JavaScript`] file.
+    fn typescript_only(&self, construct: &str) -> PResult<()> {
+        if self.is_typescript() {
+            return Ok(());
+        }
+        Err(self.error_here(format!("{construct} can only be used in TypeScript files")))
+    }
+
+    /// Whether `TypeScript`-only syntax is parsed (and erased) rather than rejected.
+    const fn is_typescript(&self) -> bool {
+        matches!(self.dialect, Dialect::TypeScript)
     }
 
     fn unexpected(&self) -> CompileError {
@@ -442,11 +458,11 @@ fn skip_balanced(tokens: &[Token], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::parse;
-    use crate::Mode;
+    use crate::{Dialect, Mode};
     use crate::ast::*;
 
     fn body(source: &str) -> Vec<Stmt> {
-        parse(source, Mode::Module)
+        parse(source, Mode::Module, Dialect::TypeScript)
             .unwrap_or_else(|err| panic!("{source:?}: {err}"))
             .body
     }
@@ -460,7 +476,7 @@ mod tests {
 
     fn fails(source: &str) {
         assert!(
-            parse(source, Mode::Module).is_err(),
+            parse(source, Mode::Module, Dialect::TypeScript).is_err(),
             "{source:?} should be rejected"
         );
     }
@@ -1030,11 +1046,11 @@ mod tests {
         assert!(matches!(&stmts[7], Stmt::Export(ExportDecl::All { alias: Some(_), .. }, _)));
         assert!(matches!(&stmts[8], Stmt::Export(ExportDecl::DefaultFunc(FuncExpr { name: None, .. }), _)));
         assert!(matches!(&stmts[9], Stmt::Export(ExportDecl::Named { decl: Some(_), .. }, _)));
-        assert!(parse("import x from 'y';", Mode::Script).is_err());
-        assert!(parse("export const a = 1;", Mode::Script).is_err());
-        assert!(parse("import.meta;", Mode::Script).is_err());
-        assert!(parse("await x;", Mode::Module).is_ok());
-        assert!(parse("import('x');", Mode::Script).is_ok());
+        assert!(parse("import x from 'y';", Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("export const a = 1;", Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("import.meta;", Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("await x;", Mode::Module, Dialect::TypeScript).is_ok());
+        assert!(parse("import('x');", Mode::Script, Dialect::TypeScript).is_ok());
         fails(r#"import x from "\uD800";"#);
         fails(r#"export { "s" };"#);
     }
@@ -1120,12 +1136,12 @@ mod tests {
             panic!("expected a function");
         };
         assert!(matches!(&func.body[..], [Stmt::Expr(Expr::Await(..), _), Stmt::Expr(Expr::Ident(..), _)]));
-        assert!(parse("function f() { using x = r(); } { using y = r(); } for (using z of zs) {}", Mode::Script).is_ok());
-        assert!(parse("let using = 1; using + 1;", Mode::Script).is_ok());
-        assert!(parse("using x = null;", Mode::Script).is_err());
-        assert!(parse("using x: Disposable = null;", Mode::Script).is_err());
-        assert!(parse("(function () { await using x = null; })", Mode::Script).is_err());
-        assert!(parse("(function () { using await = null; return 1; })", Mode::Script).is_ok());
+        assert!(parse("function f() { using x = r(); } { using y = r(); } for (using z of zs) {}", Mode::Script, Dialect::TypeScript).is_ok());
+        assert!(parse("let using = 1; using + 1;", Mode::Script, Dialect::TypeScript).is_ok());
+        assert!(parse("using x = null;", Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("using x: Disposable = null;", Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("(function () { await using x = null; })", Mode::Script, Dialect::TypeScript).is_err());
+        assert!(parse("(function () { using await = null; return 1; })", Mode::Script, Dialect::TypeScript).is_ok());
         fails("switch (1) { case 1: using x = null; }");
         fails("switch (1) { default: using x = null; }");
         fails("function f() { if (1) using x = null; }");
@@ -1179,5 +1195,132 @@ mod tests {
         assert!(matches!(&props[9], ObjectProp::Method { is_async: true, is_generator: true, .. }));
         fails("({ get g(x) {} });");
         fails("({ set s() {} });");
+    }
+
+    #[test]
+    fn namespace_declare_exports() {
+        let stmts = body(
+            "namespace N { export declare let a: number, b; export declare function f(): void; \
+             export declare class C {} export declare type T = 1; \
+             export declare namespace M { let x: number; } }",
+        );
+        let [Stmt::NamespaceDecl { body: members, .. }] = stmts.as_slice() else {
+            panic!("expected one namespace, got {stmts:?}");
+        };
+        let names: Vec<&str> = members
+            .iter()
+            .flat_map(|stmt| match stmt {
+                Stmt::Export(ExportDecl::Declare(names), _) => names.iter().map(|(name, _)| &**name),
+                other => panic!("expected `export declare`, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["a", "b", "f", "C", "M"]);
+        assert!(body("export declare let x: number;").is_empty());
+        fails("namespace N { export declare let [a]: number[]; }");
+    }
+
+    fn javascript(source: &str, mode: Mode) -> Result<Vec<Stmt>, crate::CompileError> {
+        parse(source, mode, Dialect::JavaScript).map(|program| program.body)
+    }
+
+    #[test]
+    fn javascript_rejects_typescript_syntax() {
+        for source in [
+            "let x: number = 1;",
+            "let x!: number;",
+            "enum E { A }",
+            "const enum E { A }",
+            "function f<T>(x: T) {}",
+            "function f(x?) {}",
+            "function f(this: Window) {}",
+            "function f(): void {}",
+            "function f(); function f() {}",
+            "type T = number;",
+            "interface I {}",
+            "declare let x;",
+            "namespace N {}",
+            "module N {}",
+            "abstract class A {}",
+            "class A<T> {}",
+            "class A extends B<C> {}",
+            "class A implements I {}",
+            "class A { x: number; }",
+            "class A { x?; }",
+            "class A { private x = 1; }",
+            "class A { readonly x = 1; }",
+            "class A { constructor(public x) {} }",
+            "class A { m(); m() {} }",
+            "class A { [key: string]: any; }",
+            "x as any;",
+            "x as const;",
+            "x satisfies T;",
+            "<T>x;",
+            "x!.y;",
+            "<T>(x) => x;",
+            "(x: number) => x;",
+            "(x): number => x;",
+            "try {} catch (e: unknown) {}",
+            "({ m<T>() {} });",
+            "import type { A } from 'a';",
+            "import type A from 'a';",
+            "import { type A } from 'a';",
+            "import A = require('a');",
+            "export type { A };",
+            "export type T = 1;",
+            "export = x;",
+            "export as namespace N;",
+            "export declare const x;",
+            "export default abstract class {}",
+            "export default interface I {}",
+        ] {
+            assert!(javascript(source, Mode::Module).is_err(), "{source:?} should be rejected as JavaScript");
+            assert!(
+                parse(source, Mode::Module, Dialect::TypeScript).is_ok(),
+                "{source:?} should parse as TypeScript"
+            );
+        }
+        let error = javascript("let x: number = 1;", Mode::Script).unwrap_err();
+        assert_eq!(&*error.message, "type annotations can only be used in TypeScript files");
+    }
+
+    #[test]
+    fn javascript_keeps_contextual_words_and_operators() {
+        for source in [
+            "let type = 1, as = 2, satisfies = 3, declare = 4, namespace = 5, module = 6;",
+            "let abstract = 7, readonly = 8, override = 9, accessor = 10;",
+            "type = as + satisfies; declare; namespace\nN; module\nM;",
+            "let a = 1, b = 2, c = 3; a < b > c; a < b >= c;",
+            "a ? (b) : c; a ? (b) : (c) => c; a ? (b) : c => d;",
+            "x != y; x !== y; !x;",
+            "async < b; async(x); async (x) => x;",
+            "class A { static x = 1; readonly() {} declare = 1; abstract\nfoo() {} get as() { return 1; } }",
+            "class A { constructor(readonly, override) {} }",
+            "function f(a, b = 1, ...c) {} (function () {}); ({ m() {}, type: 1, as: 2 });",
+            "import type from 'a'; import { type as t, as } from 'b'; export { type, t, as };",
+            "label: for (const x of y) { continue label; }",
+        ] {
+            let js = javascript(source, Mode::Module).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+            let ts = parse(source, Mode::Module, Dialect::TypeScript)
+                .unwrap_or_else(|error| panic!("{source:?}: {error}"))
+                .body;
+            assert_eq!(js, ts, "{source:?} parses differently as JavaScript");
+        }
+        // Never type arguments in JavaScript: `(f < g) > (h)`.
+        let js = javascript("f < g > (h);", Mode::Module).expect("comparisons");
+        assert!(matches!(
+            &js[..],
+            [Stmt::Expr(Expr::Binary { op: BinaryOp::Gt, left, .. }, _)]
+                if matches!(&**left, Expr::Binary { op: BinaryOp::Lt, .. })
+        ));
+    }
+
+    #[test]
+    fn dialect_follows_the_extension() {
+        for name in ["a.js", "dir/b.MJS", "c.cjs"] {
+            assert_eq!(Dialect::of_filename(name), Dialect::JavaScript, "{name}");
+        }
+        for name in ["a.ts", "b.mts", "c.cts", "node:fs", "d.json", "js"] {
+            assert_eq!(Dialect::of_filename(name), Dialect::TypeScript, "{name}");
+        }
     }
 }

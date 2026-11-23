@@ -521,6 +521,7 @@ impl Parser {
                 && !self.newline_before()
                 && PREC_RELATIONAL >= min_prec
             {
+                self.typescript_only("type assertions")?;
                 let is_as = self.at_ident("as");
                 self.advance();
                 if is_as && self.at(&TokenKind::Const) {
@@ -666,6 +667,7 @@ impl Parser {
             }
             TokenKind::Lt => {
                 // `<T>expr`: a type assertion, erased.
+                self.typescript_only("type assertions")?;
                 self.advance();
                 if !self.eat(&TokenKind::Const) {
                     self.skip_type()?;
@@ -799,7 +801,10 @@ impl Parser {
                     expr = self.parse_template(Some(Box::new(expr)), start)?;
                 }
                 // `x!`: a non-null assertion, erased.
-                TokenKind::Bang if !self.newline_before() => self.advance(),
+                TokenKind::Bang if !self.newline_before() => {
+                    self.typescript_only("non-null assertions")?;
+                    self.advance();
+                }
                 TokenKind::Lt => {
                     if !self.try_skip_type_args_in_expr() {
                         break;
@@ -1243,6 +1248,7 @@ impl Parser {
             let body = if p.at(&TokenKind::LBrace) {
                 Some(p.parse_block_body()?)
             } else {
+                p.typescript_only("signatures without a body")?;
                 None
             };
             Ok((params, body))
@@ -1267,6 +1273,7 @@ impl Parser {
             let mut first = true;
             while !p.at(&TokenKind::RParen) {
                 if first
+                    && p.is_typescript()
                     && p.at(&TokenKind::This)
                     && matches!(
                         p.peek_nth(1),
@@ -1313,13 +1320,17 @@ impl Parser {
                     TokenKind::Ident(_) | TokenKind::LBracket | TokenKind::LBrace
                 )
             {
+                self.typescript_only("parameter properties")?;
                 self.advance();
                 is_property = true;
             }
         }
         let is_rest = self.eat(&TokenKind::Ellipsis);
         let pat = self.parse_binding_target()?;
-        self.eat(&TokenKind::Question);
+        if self.at(&TokenKind::Question) {
+            self.typescript_only("optional parameters")?;
+            self.advance();
+        }
         let mut type_hint = TypeHint::Unknown;
         if self.at(&TokenKind::Colon) {
             let hint = self.parse_type_annotation()?;

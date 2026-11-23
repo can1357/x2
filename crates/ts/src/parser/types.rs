@@ -145,6 +145,7 @@ impl Parser {
 
     /// Consumes `: Type`, returning the hint a bare keyword type gives.
     pub(super) fn parse_type_annotation(&mut self) -> PResult<TypeHint> {
+        self.typescript_only("type annotations")?;
         self.expect(&TokenKind::Colon)?;
         let first = self.pos;
         self.skip_type()?;
@@ -158,6 +159,7 @@ impl Parser {
     /// Consumes a return type, which may also be a type predicate: `x is T`,
     /// `this is T`, `asserts x`, `asserts x is T`, `asserts this`.
     pub(super) fn skip_return_type(&mut self) -> PResult<()> {
+        self.typescript_only("type annotations")?;
         let subject = |kind: &TokenKind| matches!(kind, TokenKind::Ident(_) | TokenKind::This);
         if self.at_ident("asserts") && subject(self.peek_nth(1)) && !self.nth_newline(1) {
             self.advance_by(2);
@@ -544,6 +546,7 @@ impl Parser {
 
     /// `<in out T extends U = D, const K>`.
     pub(super) fn skip_type_params(&mut self) -> PResult<()> {
+        self.typescript_only("type parameter declarations")?;
         self.expect(&TokenKind::Lt)?;
         if self.at(&TokenKind::Gt) {
             return Err(self.error_here("type parameter list cannot be empty"));
@@ -578,6 +581,7 @@ impl Parser {
 
     /// `<A, B<C>>`. Every `>` is its own token, so nested lists close one at a time.
     pub(super) fn skip_type_args(&mut self) -> PResult<()> {
+        self.typescript_only("type arguments")?;
         self.expect(&TokenKind::Lt)?;
         if self.at(&TokenKind::Gt) {
             return Err(self.error_here("type argument list cannot be empty"));
@@ -595,9 +599,10 @@ impl Parser {
     /// In an expression at `<`: consumes type arguments when they parse and the
     /// next token makes them type arguments (a call `f<T>(x)`, a tagged template,
     /// or an instantiation expression `f<T>;`), as the `TypeScript` compiler
-    /// decides. Otherwise consumes nothing and the `<` is a comparison.
+    /// decides. Otherwise, and always in `JavaScript`, consumes nothing and the `<` is a
+    /// comparison.
     pub(super) fn try_skip_type_args_in_expr(&mut self) -> bool {
-        if !self.at(&TokenKind::Lt) {
+        if !self.is_typescript() || !self.at(&TokenKind::Lt) {
             return false;
         }
         let checkpoint = self.checkpoint();
@@ -627,6 +632,7 @@ impl Parser {
 
     /// `interface I<T> extends A, B<T> { … }` (at `interface`).
     pub(super) fn skip_interface(&mut self) -> PResult<()> {
+        self.typescript_only("interface declarations")?;
         self.advance();
         self.binding_ident()?;
         if self.at(&TokenKind::Lt) {
@@ -646,6 +652,7 @@ impl Parser {
 
     /// `type A<T> = …;` (at `type`).
     pub(super) fn skip_type_alias(&mut self) -> PResult<()> {
+        self.typescript_only("type aliases")?;
         self.advance();
         self.binding_ident()?;
         if self.at(&TokenKind::Lt) {
@@ -658,6 +665,7 @@ impl Parser {
 
     /// `implements A, B<T>` (at `implements`).
     pub(super) fn skip_implements(&mut self) -> PResult<()> {
+        self.typescript_only("`implements` clauses")?;
         self.advance();
         loop {
             self.skip_entity_name()?;

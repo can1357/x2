@@ -197,16 +197,6 @@ pub(crate) struct Block<'a> {
     pub handlers: usize,
 }
 
-/// The enum whose member initializers are being compiled: earlier members are readable
-/// unqualified.
-#[derive(Clone, Debug)]
-pub(crate) struct EnumCtx {
-    /// The enum object.
-    pub object: Reg,
-    /// The members defined so far.
-    pub members: Vec<Box<str>>,
-}
-
 /// One code unit being built.
 pub(crate) struct Unit<'a> {
     /// Its scope.
@@ -221,8 +211,6 @@ pub(crate) struct Unit<'a> {
     pub blocks: Vec<Block<'a>>,
     /// The short-circuit labels of the enclosing optional chains, innermost last.
     pub chains: Vec<Label>,
-    /// The enum being defined, while its initializers compile.
-    pub enum_ctx: Option<EnumCtx>,
     /// A derived constructor's class and parameters: its fields and parameter properties
     /// initialize right after `super(…)` returns.
     pub ctor_class: Option<(ClassRef<'a>, &'a [Param])>,
@@ -827,7 +815,6 @@ impl<'a> Cx<'a> {
             cells,
             blocks: Vec::new(),
             chains: Vec::new(),
-            enum_ctx: None,
             ctor_class: None,
             ctor_initial: None,
             qualname: qualname.clone(),
@@ -974,13 +961,15 @@ impl<'a> Cx<'a> {
         self.init_scope_bindings(&scope.body_bindings);
     }
 
-    /// `undefined` for `var`s and the bindings an `enum` or `namespace` merges into.
+    /// `undefined` for `var`s and the bindings an `enum` or `namespace` merges into. A
+    /// namespace's exported members are left alone: they are properties of the (possibly
+    /// merged) namespace object, which another block may already have set.
     pub(crate) fn init_scope_bindings(&mut self, bindings: &[BindingId]) {
         for &binding in bindings {
-            if matches!(
-                self.t.bindings[binding].kind,
-                BindKind::Var | BindKind::Enum | BindKind::Namespace
-            ) {
+            let entry = &self.t.bindings[binding];
+            if entry.ns_mirror.is_none()
+                && matches!(entry.kind, BindKind::Var | BindKind::Enum | BindKind::Namespace)
+            {
                 self.init_undefined(binding);
             }
         }

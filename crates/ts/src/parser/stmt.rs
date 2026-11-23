@@ -93,6 +93,7 @@ impl Parser {
             Item::Function => self.parse_function_decl(),
             Item::Class => self.parse_class_decl(start).map(Some),
             Item::AbstractClass => {
+                self.typescript_only("abstract classes")?;
                 self.advance();
                 self.parse_class_decl(start).map(Some)
             }
@@ -109,7 +110,7 @@ impl Parser {
             Item::Export => self.parse_export(),
             Item::Interface => self.skip_interface().map(|()| None),
             Item::TypeAlias => self.skip_type_alias().map(|()| None),
-            Item::Declare => self.skip_declare().map(|()| None),
+            Item::Declare => self.parse_declare().map(|_| None),
             Item::Namespace => self.parse_namespace(),
             Item::AmbientModule => {
                 let saved = std::mem::replace(&mut self.ambient, true);
@@ -767,6 +768,7 @@ impl Parser {
             let is_name = matches!(pat, Pattern::Ident(..));
             if is_name && self.at(&TokenKind::Bang) && !self.newline_before() {
                 // `let x!: T`: a definite assignment assertion, erased.
+                self.typescript_only("definite assignment assertions")?;
                 self.advance();
             }
             let mut type_hint = TypeHint::Unknown;
@@ -963,6 +965,10 @@ impl Parser {
             if !applies {
                 break;
             }
+            if matches!(modifier, Modifier::Abstract | Modifier::Declare | Modifier::Erased) {
+                let name = self.peek().as_ident().unwrap_or_default();
+                self.typescript_only(&format!("the `{name}` modifier"))?;
+            }
             match modifier {
                 Modifier::Static => is_static = true,
                 Modifier::Abstract => is_abstract = true,
@@ -1012,6 +1018,9 @@ impl Parser {
         let key_span = self.span();
         let key = self.parse_prop_key()?;
         // `x?` (optional) and `x!` (definite assignment) markers are erased.
+        if matches!(self.peek(), TokenKind::Question | TokenKind::Bang) {
+            self.typescript_only("optional and definite assignment markers")?;
+        }
         if !self.eat(&TokenKind::Question) {
             self.eat(&TokenKind::Bang);
         }
@@ -1088,6 +1097,7 @@ impl Parser {
 
     /// `enum E { A, B = 2, "c" = 3 }` (at `enum`; `start` may be an earlier `const`).
     fn parse_enum(&mut self, start: Span, is_const: bool) -> PResult<Stmt> {
+        self.typescript_only("enum declarations")?;
         self.expect(&TokenKind::Enum)?;
         let (name, _) = self.binding_ident()?;
         self.expect(&TokenKind::LBrace)?;
@@ -1130,6 +1140,7 @@ impl Parser {
     /// `namespace A.B.C { … }` (also `module A { … }`); `None` when the body is
     /// empty once types are erased.
     fn parse_namespace(&mut self) -> PResult<Option<Stmt>> {
+        self.typescript_only("namespace declarations")?;
         let start = self.span();
         self.advance();
         let mut names = vec![self.binding_ident()?];
@@ -1184,24 +1195,75 @@ impl Parser {
         self.with_context(context, Self::parse_block_body)
     }
 
-    /// `declare …` (at `declare`): parsed for syntax, then erased.
-    fn skip_declare(&mut self) -> PResult<()> {
+    /// `declare …` (at `declare`): parsed for syntax; the ambient statement it declares,
+    /// if any, is never emitted itself (see [`Self::parse_namespace_declare`]).
+    fn parse_declare(&mut self) -> PResult<Option<Stmt>> {
+        self.typescript_only("`declare` declarations")?;
         self.advance();
         let saved = std::mem::replace(&mut self.ambient, true);
         let result = if self.at_ident("global") && self.peek_nth(1) == &TokenKind::LBrace {
             self.advance();
-            self.parse_namespace_body().map(drop)
+            self.parse_namespace_body().map(|_| None)
         } else if self.at_ident("module") && matches!(self.peek_nth(1), TokenKind::Str(_)) {
-            self.parse_ambient_module()
+            self.parse_ambient_module().map(|()| None)
         } else {
-            self.parse_stmt_list_item().map(drop)
+            self.parse_stmt_list_item()
         };
         self.ambient = saved;
         result
     }
 
+    /// `export declare …` (at `declare`) inside a namespace body: the value names it
+    /// declares as an [`ExportDecl::Declare`], or `None` for a declaration that binds no
+    /// value (a type, an interface, a non-instantiated namespace).
+    fn parse_namespace_declare(&mut self, start: Span) -> PResult<Option<Stmt>> {
+        // The name token of a function, class, enum or namespace: an ambient function
+        // has no body, so it parses to no statement.
+        let mut offset = 1;
+        while matches!(self.peek_nth(offset), TokenKind::Const)
+            || self.peek_nth(offset).is_ident_named("async")
+            || self.peek_nth(offset).is_ident_named("abstract")
+        {
+            offset += 1;
+        }
+        let keyword = self.peek_nth(offset);
+        let is_function = keyword == &TokenKind::Function;
+        let named = matches!(keyword, TokenKind::Function | TokenKind::Class | TokenKind::Enum)
+            || keyword.is_ident_named("namespace")
+            || keyword.is_ident_named("module");
+        offset += 1;
+        if self.peek_nth(offset) == &TokenKind::Star {
+            offset += 1;
+        }
+        let name = match self.peek_nth(offset) {
+            TokenKind::Ident(name) if named => Some((name.clone(), self.nth(offset).span)),
+            _ => None,
+        };
+        let names = match self.parse_declare()? {
+            Some(Stmt::VarDecl { decls, .. }) => decls
+                .into_iter()
+                .map(|decl| match decl.pat {
+                    Pattern::Ident(name, span) => Ok((name, span)),
+                    _ => Err(CompileError::at(
+                        "a destructuring declaration is not allowed in an ambient context",
+                        decl.span,
+                    )),
+                })
+                .collect::<PResult<Vec<_>>>()?,
+            Some(_) => name.into_iter().collect(),
+            // Only a function binds a value without a statement of its own.
+            None if is_function => name.into_iter().collect(),
+            None => Vec::new(),
+        };
+        if names.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Stmt::Export(ExportDecl::Declare(names), self.finish(start))))
+    }
+
     /// `module "name" { … }` or `module "name";` (at `module`).
     fn parse_ambient_module(&mut self) -> PResult<()> {
+        self.typescript_only("ambient module declarations")?;
         self.advance_by(2);
         if self.at(&TokenKind::LBrace) {
             self.parse_namespace_body().map(drop)
@@ -1251,6 +1313,7 @@ impl Parser {
                 _ => false,
             };
         if type_only {
+            self.typescript_only("type-only imports")?;
             self.advance();
         }
         if matches!(self.peek(), TokenKind::Ident(_)) && self.peek_nth(1) == &TokenKind::Eq {
@@ -1302,6 +1365,7 @@ impl Parser {
         while !self.at(&TokenKind::RBrace) {
             let is_type = self.at_ident("type") && self.is_specifier_type_modifier();
             if is_type {
+                self.typescript_only("type-only specifiers")?;
                 self.advance();
             }
             let (imported, imported_span, is_string) = self.module_export_name()?;
@@ -1331,6 +1395,7 @@ impl Parser {
     /// `import A = N.B;` (a `const` alias) or `import A = require("m");` (a
     /// namespace import), at `A`.
     fn parse_import_equals(&mut self, start: Span, type_only: bool, exported: bool) -> PResult<Option<Stmt>> {
+        self.typescript_only("`import … =` declarations")?;
         let (name, name_span) = self.binding_ident()?;
         self.expect(&TokenKind::Eq)?;
         if self.at_ident("require") && self.peek_nth(1) == &TokenKind::LParen {
@@ -1403,10 +1468,12 @@ impl Parser {
         if self.at_ident("type") && same_line {
             match self.peek_nth(1) {
                 TokenKind::LBrace => {
+                    self.typescript_only("type-only exports")?;
                     self.advance();
                     return self.parse_export_clause(start, true);
                 }
                 TokenKind::Star => {
+                    self.typescript_only("type-only exports")?;
                     self.advance();
                     return self.parse_export_star(start).map(|_| None);
                 }
@@ -1418,10 +1485,14 @@ impl Parser {
             return self.skip_interface().map(|()| None);
         }
         if self.at_ident("declare") && same_line && is_declarable(self.peek_nth(1)) {
-            return self.skip_declare().map(|()| None);
+            if declarations_only {
+                return self.parse_namespace_declare(start);
+            }
+            return self.parse_declare().map(|_| None);
         }
         if self.at_ident("as") && self.peek_nth(1).is_ident_named("namespace") {
             // `export as namespace N;` (UMD global declaration).
+            self.typescript_only("`export as namespace` declarations")?;
             self.advance_by(2);
             self.binding_ident()?;
             self.expect_semi()?;
@@ -1439,6 +1510,7 @@ impl Parser {
             return Ok(decl.map(|decl| self.wrap_export(decl, start)));
         }
         if self.at(&TokenKind::Eq) {
+            self.typescript_only("`export =` assignments")?;
             if self.mode != Mode::Module || declarations_only {
                 return Err(self.error_here("`export =` is only valid in modules"));
             }
@@ -1524,6 +1596,7 @@ impl Parser {
             let spec_start = self.span();
             let is_type = self.at_ident("type") && self.is_specifier_type_modifier();
             if is_type {
+                self.typescript_only("type-only specifiers")?;
                 self.advance();
             }
             let local_index = self.pos;
@@ -1617,6 +1690,7 @@ impl Parser {
             && !self.nth_newline(1);
         if self.at(&TokenKind::Class) || abstract_class {
             if abstract_class {
+                self.typescript_only("abstract classes")?;
                 self.advance();
             }
             let parts = self.parse_class(decl_start, false)?;
