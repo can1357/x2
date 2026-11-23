@@ -262,6 +262,9 @@ const AUX_MAP_HAS: u32 = (MapMethod::Has as u32) << MAP_METHOD_SHIFT;
 const AUX_MAP_DELETE: u32 = (MapMethod::Delete as u32) << MAP_METHOD_SHIFT;
 const AUX_MAP_MASK: u32 = 7 << MAP_METHOD_SHIFT;
 
+/// The site's canonical successor is the ordinary jump over a verified private await.
+const AUX_PROJECTED_NEXT: u32 = 1 << 17;
+
 /// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
 /// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
 #[cold]
@@ -539,7 +542,27 @@ unsafe fn specialise_call(
     };
     // SAFETY: th is the active VmThread's Rt prefix; planning only reads.
     let rt = unsafe { Rt::from_thread_ref(th) };
-    let plan = plan_call(rt, callee, nargs, window, receiver_type);
+    let mut plan = plan_call(rt, callee, nargs, window, receiver_type);
+    if let Some(plan) = &mut plan
+        && plan.form == Op::CALL_METHOD_NATIVE
+        && plan.aux & AUX_ASYNC_NEXT != 0
+        && nargs == 1
+    {
+        // The verifier assigns each CALL its own cache. The canonical marker never
+        // changes, even if a trace later patches the jump in the execution copy.
+        // SAFETY: `at` is the first word of this call in the owner's execution copy.
+        let pc = unsafe { owner.pc_of(at) };
+        let words = owner.canon();
+        let first = words[pc as usize];
+        let (dst, next) = if first.op_byte() == Op::WIDE as u8 {
+            (abi::Wide::new(first, words[pc as usize + 1]).a(), pc + 3)
+        } else {
+            (first.a(), pc + 2)
+        };
+        if projected_async_next_marker(&owner, next, dst).is_some() {
+            plan.aux |= AUX_PROJECTED_NEXT;
+        }
+    }
     // SAFETY: caller contract.
     unsafe { install_plan(th, owner, at, site, canonical, plan) };
 }
@@ -1729,23 +1752,6 @@ unsafe fn construct_cached(
     to_abi(construct(rt, class, args))
 }
 
-/// The marked YIELD for an exclusive await operand in a scheduler-owned async frame.
-#[inline]
-unsafe fn linear_async_next(st: &St, dst: usize) -> Option<*const Ins> {
-    // SAFETY: the call's X word was fetched, leaving a verified successor and a live frame.
-    if !unsafe { generator::is_scheduler_owned_async_frame(st.base) } {
-        return None;
-    }
-    // A stitch anchor may patch the ordinary JMP in the execution copy. Decode the
-    // canonical words and use the resulting offset in the execution copy.
-    // SAFETY: `st.pc` is the verified successor in the running code's execution copy.
-    let (code, next) = unsafe {
-        let code = running_code(st);
-        (code, code.pc_of(st.pc))
-    };
-    projected_async_next_marker(&code, next, dst).map(|pc| code.at(pc))
-}
-
 /// The marked yield offset for a zero-argument method call to the builtin async `next`.
 ///
 /// `next` is the verified canonical successor of the call and `dst` its result register.
@@ -1902,10 +1908,12 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 // Only a compiler-marked, immediately awaited result can carry scheduling
                 // permission. Read the current frame's provenance, not host.draining:
                 // user callbacks can also run with the host draining its queue.
-                // SAFETY: the call's X word was fetched, leaving a verified successor.
-                let projected = (o.c() == 0)
-                    .then(|| unsafe { linear_async_next(st, o.a()) })
-                    .flatten();
+                // SAFETY: `st.base` is live, and specialization verified that the word
+                // after the successor JMP is the internal YIELD of this unique call site.
+                let projected = unsafe {
+                    (aux & AUX_PROJECTED_NEXT != 0 && generator::is_scheduler_owned_async_frame(st.base))
+                        .then(|| st.pc.add(1))
+                };
                 // SAFETY: only the generic variant reaches this point; X fetched, window verified.
                 if let Some(ctl) = unsafe { js_runtime::method_next_call(st, o, projected) } {
                     quicken::plans::taken(Op::CALL_METHOD_NATIVE, "async_next");

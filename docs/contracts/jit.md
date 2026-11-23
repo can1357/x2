@@ -1037,12 +1037,19 @@ awaits the real return value, never treating it as an async-generator receiver.
 
 Only a guarded native `next()` cache hit can skip the ordinary jump. The marker
 certifies that the call result has no other reader, including on exceptional
-paths. The VM checks the encoded sequence again, matches `A` to the call
-destination, and checks that the current frame is scheduler-owned. Adjacency and
-an idle host alone are insufficient: callbacks may run inside the same drain
-without owning the scheduler continuation. A marked call admitted by these
-checks becomes an internal direct request, so its child can use the same
-scheduler-owned primitive-yield path as a direct `for await` request.
+paths. Quickening checks the canonical sequence and destination once and caches
+the result at the call site. Each hit still checks that the current frame is
+scheduler-owned. Adjacency and an idle host alone are insufficient: callbacks
+may run inside the same drain without owning the scheduler continuation. A
+marked call admitted by these checks uses the same internal direct request as
+a projected `for await` step.
+
+The persistent job driver starts an idle producer in its vacated frame when the
+producer fits. It can also hand a primitive result straight to the consumer when
+the consumer's delivery would be the next job. Pending work, observable promise
+operations, tracing, and frames that do not fit retain the general scheduling
+path. An elided implicit await can execute its adjacent value yield directly;
+suspension still uses the value yield's resume PC, live slots, and send slot.
 
 The trace recorder uses the same canonical marker decoder and checks the exact
 builtin identity before typed lowering. A marked call ends the trace before the

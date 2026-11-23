@@ -1315,13 +1315,18 @@ fn set_state(rt: &Rt, this: Value, value: i64) {
     instance::set_field(rt, this, STATE, Value::int(value).expect("small state"));
 }
 
+/// Replaces the inline request. These field stores cannot run user code or collect.
+fn set_front(rt: &Rt, this: Value, kind: Value, value: Value, target: Value) {
+    instance::set_field(rt, this, FRONT_VALUE, value);
+    instance::set_field(rt, this, FRONT_PROMISE, target);
+    instance::set_field(rt, this, FRONT_KIND, kind);
+}
+
 /// Appends a request to the queue: inline when it is empty, else behind the others.
 fn push_request(rt: &mut Rt, this: Value, kind: i64, value: Value, target: Value) -> PyResult<()> {
     let kind = Value::int(kind).expect("small request kind");
     if instance::field(rt, this, FRONT_KIND).is_unbound() {
-        instance::set_field(rt, this, FRONT_VALUE, value);
-        instance::set_field(rt, this, FRONT_PROMISE, target);
-        instance::set_field(rt, this, FRONT_KIND, kind);
+        set_front(rt, this, kind, value, target);
         return Ok(());
     }
     let back = match Gc::<List>::exact(instance::field(rt, this, BACK)) {
@@ -1355,17 +1360,12 @@ const BACK_COMPACT: usize = 3 * 32;
 /// Removes the oldest request: the next one behind it moves inline.
 fn pop_front(rt: &mut Rt, this: Value) -> PyResult<()> {
     let Some(back) = Gc::<List>::exact(instance::field(rt, this, BACK)) else {
-        for index in [FRONT_KIND, FRONT_VALUE, FRONT_PROMISE] {
-            instance::set_field(rt, this, index, Value::UNBOUND);
-        }
+        set_front(rt, this, Value::UNBOUND, Value::UNBOUND, Value::UNBOUND);
         return Ok(());
     };
     let head = usize::try_from(instance::field(rt, this, BACK_HEAD).as_int()).unwrap_or(0);
     let item = |index| list::item_at(back, head + index).unwrap_or(Value::UNBOUND);
-    let (kind, value, target) = (item(0), item(1), item(2));
-    instance::set_field(rt, this, FRONT_VALUE, value);
-    instance::set_field(rt, this, FRONT_PROMISE, target);
-    instance::set_field(rt, this, FRONT_KIND, kind);
+    set_front(rt, this, item(0), item(1), item(2));
     let head = head + 3;
     if head >= list::len(back) {
         instance::set_field(rt, this, BACK, Value::UNBOUND);
@@ -1888,6 +1888,14 @@ pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
         }
         _ => return None,
     };
+    let object = suspended_driver(rt, driver)?;
+    let skip_unpack = job.kind == JobKind::AsyncIteratorItem;
+    (!skip_unpack || object.can_project_async_item())
+        .then_some(JobResumption { driver, object, sent, skip_unpack })
+}
+
+/// A scheduler driver's suspended frame, if one can be resumed without calling user code.
+fn suspended_driver(rt: &Rt, driver: Value) -> Option<AnyGen> {
     let object = if is_js_instance(rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
         if state(rt, driver) != EXEC {
             return None;
@@ -1899,10 +1907,7 @@ pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
     } else {
         return None;
     };
-    let skip_unpack = job.kind == JobKind::AsyncIteratorItem;
-    (object.state() == GenState::Suspended
-        && (!skip_unpack || object.can_project_async_item()))
-        .then_some(JobResumption { driver, object, sent, skip_unpack })
+    (object.state() == GenState::Suspended).then_some(object)
 }
 
 /// Runs the microtask `first` in a persistent job driver ([`generator::run_job_driver`]),
@@ -1930,19 +1935,87 @@ pub(super) fn resume_boxed_item(vm: &mut VmThread, driver: Value, item: Value) -
     })
 }
 
-/// The host is idle, and the persistent job's request (when given) has no exposed promise.
+/// The host is idle, and the raw async generator's wrapper (when this is a persistent
+/// job rather than a known direct tail) is serving a request with no exposed promise.
 #[inline]
 pub(crate) fn can_elide_primitive_yield(vm: &VmThread, job_driver: Option<Value>) -> bool {
     if let Some(driver) = job_driver {
-        if !is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
-            return false;
-        }
         let kind = instance::field(&vm.rt, driver, FRONT_KIND);
         if !kind.is_int() || kind.as_int() & DIRECT == 0 {
             return false;
         }
     }
     !vm.tracing_active() && host::can_elide_await(vm)
+}
+
+/// Serves either side of a direct iterator request in the vacated job frame. A request
+/// starts its producer synchronously; a projected value resumes its consumer only when
+/// its delivery would be the next job. All guards precede the inline queue changes; no
+/// allocation, callback or collection is allowed before the frame is installed.
+pub(crate) fn handoff_yield(
+    vm: &VmThread,
+    driver: Value,
+    object: AnyGen,
+    flag: u32,
+    elided_await: bool,
+    value: Value,
+    room: usize,
+) -> Option<JobResumption> {
+    use compiler::opflags::{
+        YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT, YIELD_JS_AWAIT_NEXT_ITEM, YIELD_VALUE,
+    };
+    if vm.rt.th.depth >= vm.rt.th.recursion_limit() {
+        return None;
+    }
+    let rt = &vm.rt;
+    match flag {
+        YIELD_JS_AWAIT_NEXT | YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM => {
+            if !exact_async_generator(rt, value) {
+                return None;
+            }
+            let (producer, state) = idle_raw_generator(rt, value)?;
+            if producer.nslots() + FRAME_HEADER_SLOTS > room {
+                return None;
+            }
+            // As in request_next: even when projection is unavailable the native request
+            // runs synchronously. Its consumer then receives the ordinary boxed result.
+            let project = flag != YIELD_JS_AWAIT_NEXT && can_project_request(vm);
+            let kind = NEXT | DIRECT | if project { PROJECT_ITEM } else { 0 };
+            let sent = if state == START { Value::NONE } else { Value::UNDEFINED };
+            set_front(rt, value, Value::int(kind).expect("small request kind"), Value::UNDEFINED, driver);
+            set_state(rt, value, EXEC);
+            Some(JobResumption { driver: value, object: producer, sent, skip_unpack: false })
+        }
+        YIELD_VALUE if object.kind() == GenKind::AsyncGenerator && super::is_primitive(value) => {
+            // Only wrappers drive raw async generators here. Another pending request
+            // must be drained before the consumer runs, so leave it to settle_resumed.
+            let projected = Value::int(NEXT | DIRECT | PROJECT_ITEM).expect("small request kind");
+            if instance::field(rt, driver, FRONT_KIND) != projected
+                || !instance::field(rt, driver, BACK).is_unbound()
+            {
+                return None;
+            }
+            // A fused primitive await sampled the live queues and descriptor in this very
+            // instruction. Saving its frame cannot run JS or schedule a microtask.
+            let ready = if elided_await {
+                vm.rt.th.pending_poll() == 0
+            } else {
+                can_project_request(vm)
+            };
+            if !ready {
+                return None;
+            }
+            let consumer = instance::field(rt, driver, FRONT_PROMISE);
+            let object = suspended_driver(rt, consumer)?;
+            if object.nslots() + FRAME_HEADER_SLOTS > room || !object.can_project_async_item() {
+                return None;
+            }
+            set_front(rt, driver, Value::UNBOUND, Value::UNBOUND, Value::UNBOUND);
+            set_state(rt, driver, YIELDED);
+            Some(JobResumption { driver: consumer, object, sent: value, skip_unpack: true })
+        }
+        _ => None,
+    }
 }
 
 /// Finishes the microtask whose frame, the raw object `object` of `driver`, left the

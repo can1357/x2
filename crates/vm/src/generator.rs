@@ -1728,13 +1728,13 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     // SAFETY: `st.kbase` is the running generator frame's `K[0]` (caller contract).
     let code = unsafe { running_code(st) };
     // SAFETY: both PCs belong to the running generator frame's execution copy.
-    let (next_pc, yield_pc) = unsafe { (code.pc_of(st.pc), code.pc_of(o.start())) };
+    let (next_pc, mut yield_pc) = unsafe { (code.pc_of(st.pc), code.pc_of(o.start())) };
     // A delegated YIELD without a WIDE prefix resumes at its SEND, the two words before it
     // (codegen.md §1.5.10); a WIDE one at the next instruction (its `JMP` back to the SEND).
     // SAFETY: `o.start()` is this instruction's first word.
     let first = unsafe { *o.start() };
     // Byte compares: `Ins::op` decodes through the whole opcode table.
-    let resume_pc = if first.op_byte() == Op::YIELD as u8 && first.c() == YIELD_DELEGATED as usize {
+    let mut resume_pc = if first.op_byte() == Op::YIELD as u8 && first.c() == YIELD_DELEGATED as usize {
         yield_pc - 2
     } else {
         next_pc
@@ -1746,15 +1746,23 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
         // published generic handler.
         generic!(st, o);
     }
-    if o.c() == YIELD_JS_AWAIT as usize
+    let mut flag = o.c() as u32;
+    let mut send_slot = send_slot;
+    if flag == YIELD_JS_AWAIT
         && info.flags() & (INFO_JOB_RESUMER | INFO_JS_DIRECT_JOB) != 0
+        && object.kind() == GenKind::AsyncGenerator
         && crate::js_runtime::is_primitive(value)
     {
         generic!(st, o);
         // SAFETY: the header identifies a scheduler-owned resumption and `st.pc` is
         // the verified successor of the current YIELD.
-        if unsafe { resume_primitive_yield(st, vm, info, value, send_slot) } {
-            return Ctl::Next;
+        if let Some((width, dest)) = unsafe { resume_primitive_yield(st, vm, info, value, send_slot) } {
+            // Finish the adjacent value YIELD in this same generic handler. Its input is
+            // already in place. Use *its* liveness, suspended PC and send destination.
+            yield_pc = next_pc;
+            resume_pc = next_pc + width;
+            send_slot = dest;
+            flag = YIELD_VALUE;
         }
     }
     if info.flags() & INFO_AITER_RESUMER != 0 && o.c() == YIELD_DELEGATED as usize {
@@ -1871,9 +1879,7 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     });
     // A delegated yield keeps an asend active; use this YIELD's verified flag directly,
     // rather than decoding the instruction again through the newly suspended object.
-    let completion = Completion::Yielded {
-        delegated: o.c() == YIELD_DELEGATED as usize,
-    };
+    let completion = Completion::Yielded { flag, elided_await: flag != o.c() as u32 };
     // SAFETY: caller contract.
     let ctl = unsafe { deliver(st, object, value, completion) };
     match latch {
@@ -1884,7 +1890,8 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
 }
 
 /// Writes the result of an async generator's implicit await into the next value yield's
-/// input slot. No bytecode can run between the two yields; the ordinary value delivery
+/// input slot and returns that yield's width and send destination. No bytecode runs
+/// between the two yields; the ordinary value delivery
 /// still enqueues the consumer. The skipped job would have run next, with no JS caller
 /// left to queue other work first.
 unsafe fn resume_primitive_yield(
@@ -1893,14 +1900,14 @@ unsafe fn resume_primitive_yield(
     info: FrameInfo,
     value: Value,
     send_slot: usize,
-) -> bool {
+) -> Option<(u32, usize)> {
     // SAFETY: the caller supplies a verified successor PC; a WIDE prefix has a core word.
     let first = unsafe { *st.pc };
-    let (op, a, c) = if first.op_byte() == Op::WIDE as u8 {
+    let (op, a, b, c, width) = if first.op_byte() == Op::WIDE as u8 {
         let wide = Wide::new(first, unsafe { *st.pc.add(1) });
-        (wide.core().op_byte(), wide.a(), wide.c())
+        (wide.core().op_byte(), wide.a(), wide.b(), wide.c(), 2)
     } else {
-        (first.op_byte(), first.a(), first.c())
+        (first.op_byte(), first.a(), first.b(), first.c(), 1)
     };
     if op != Op::YIELD as u8
         || a != send_slot
@@ -1908,17 +1915,19 @@ unsafe fn resume_primitive_yield(
         || vm.rt.th.pending_poll() != 0
         || unsafe { crate::record::recording(st) }
     {
-        return false;
+        return None;
     }
+    // The caller checked that the object is a raw async generator. A job frame of
+    // that family always has its wrapper as driver (driver promises exclude that family).
     // SAFETY: the persistent job driver's header includes this saved word.
     let driver = (info.flags() & INFO_JOB_RESUMER != 0)
         .then(|| unsafe { st.base.sub(JOB_DRIVER_SLOT).read() });
     if !crate::js_runtime::asyncfn::can_elide_primitive_yield(vm, driver) {
-        return false;
+        return None;
     }
     // SAFETY: the verifier checked the original await's B as a destination register.
     unsafe { st.w(send_slot, value) };
-    true
+    Some((width, b))
 }
 
 /// The D5 safepoint of an `ITER_NEXT_GEN` consumer's loop, after a yield delivered its item
@@ -2070,7 +2079,7 @@ pub fn withdraw_finalizer(rt: &mut Rt, object: AnyGen) {
 /// How a `GEN` frame is being left.
 #[derive(Clone, Copy)]
 enum Completion {
-    Yielded { delegated: bool },
+    Yielded { flag: u32, elided_await: bool },
     Returned,
 }
 
@@ -2098,7 +2107,11 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         let info = FrameInfo::from_value(frame::header(st.base, INFO_SLOT));
         if info.flags() & frame::INFO_NATIVE_RESUMER != 0 {
             if info.flags() & INFO_JOB_RESUMER != 0 {
-                return leave_job(st, object, completion.end(value));
+                let yield_flag = match completion {
+                    Completion::Yielded { flag, elided_await } => Some((flag, elided_await)),
+                    Completion::Returned => None,
+                };
+                return leave_job(st, object, completion.end(value), yield_flag);
             }
             return Ctl::Exit(value.to_bits());
         }
@@ -2122,8 +2135,8 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         let yielded = matches!(completion, Completion::Yielded { .. });
         let jumps = if info.flags() & INFO_AITER_RESUMER != 0 {
             match completion {
-                Completion::Yielded { delegated: true } => false,
-                Completion::Yielded { delegated: false } => {
+                Completion::Yielded { flag: YIELD_DELEGATED, .. } => false,
+                Completion::Yielded { .. } => {
                     object.set_flags(object.flags() & !ASYNC_RUNNING);
                     true
                 }
@@ -2137,8 +2150,8 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         } else if info.flags() & INFO_ASEND_RESUMER != 0 {
             match completion {
                 // An inner await suspends the consumer too; keep the asend active.
-                Completion::Yielded { delegated: true } => false,
-                Completion::Yielded { delegated: false } => {
+                Completion::Yielded { flag: YIELD_DELEGATED, .. } => false,
+                Completion::Yielded { .. } => {
                     let (_, slot) = asend_resumer(resume, info);
                     crate::coro::asend_yielded(caller.add(slot).read(), object);
                     true
@@ -3233,9 +3246,8 @@ pub(crate) fn run_job_driver(
 /// # Safety
 /// `st` is a running handler's (or the unwinder's) state in a job driver's frame, its header
 /// and saved word intact.
-#[cold]
 #[inline(never)]
-unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd) -> Ctl {
+unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(u32, bool)>) -> Ctl {
     let base = st.base;
     // SAFETY: caller contract: `st.th` is the running thread.
     let chain = !unsafe { crate::record::recording(st) };
@@ -3261,20 +3273,27 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd) -> Ctl {
         StepEnd::Yielded(value) | StepEnd::Returned(value) => value,
         StepEnd::Raised => Value::NONE,
     };
-    // The popped frame's slots and saved word are dead to a collection: the driver and the
-    // value stay rooted here (rule G1).
-    let next = rooted(vm, 2, |vm, slots| {
-        slots.set(0, driver);
-        slots.set(1, value);
-        crate::js_runtime::asyncfn::job_left(vm, driver, object, end, room)
+    let handoff = room.zip(yielded).and_then(|(room, (flag, elided_await))| {
+        crate::js_runtime::asyncfn::handoff_yield(vm, driver, object, flag, elided_await, value, room)
     });
-    let next = match next {
-        Ok(Some(next)) => next,
-        Ok(None) => return Ctl::Exit(Value::NONE.to_bits()),
-        Err(_) => return Ctl::Exit(Value::ERR.to_bits()),
+    let next = if let Some(next) = handoff {
+        next
+    } else {
+        // The popped frame and its saved word are dead to a collection. Only the general
+        // completion path can collect: keep the driver and result rooted there (G1).
+        match rooted(vm, 2, |vm, slots| {
+            slots.set(0, driver);
+            slots.set(1, value);
+            crate::js_runtime::asyncfn::job_left(vm, driver, object, end, room)
+        }) {
+            Ok(Some(next)) => next,
+            Ok(None) => return Ctl::Exit(Value::NONE.to_bits()),
+            Err(_) => return Ctl::Exit(Value::ERR.to_bits()),
+        }
     };
     // SAFETY: `job_left` checked that the frame fits `room` above `base` and the recursion
-    // limit, and nothing ran since; the object is suspended; `ret` and `caller` are the
+    // limit (as did a direct handoff), and nothing ran since. The object is suspended
+    // or created with `None` sent. `ret` and `caller` are the
     // driver's native caller, as for every frame of this activation.
     unsafe {
         let counted = frame::push_depth(&mut *st.th);
@@ -3299,5 +3318,5 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd) -> Ctl {
 /// As [`leave_job`].
 pub(crate) unsafe fn job_unwound(st: &mut St, object: AnyGen) -> Ctl {
     // SAFETY: caller contract.
-    unsafe { leave_job(st, object, StepEnd::Raised) }
+    unsafe { leave_job(st, object, StepEnd::Raised, None) }
 }
