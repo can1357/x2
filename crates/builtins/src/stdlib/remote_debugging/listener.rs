@@ -73,8 +73,7 @@ pub fn start(vm: &mut VmThread) {
     ENABLED.store(configured(vm), Ordering::Release);
     INTERPRETER.store(vm.interpreter_ptr(), Ordering::Release);
 
-    // Bind (including macOS's directory scan) here, so the setup never races Python code
-    // for descriptors. Only accepting connections and serving clients run off-thread.
+    // Bind before returning so the socket is ready for inspectors before Python runs.
     // SAFETY: `getpid` has no preconditions.
     let pid = unsafe { libc::getpid() }.unsigned_abs();
     let Ok(listener) = channel::listen(pid) else {
@@ -214,6 +213,8 @@ fn listen() {
     let listener = ManuallyDrop::new(unsafe { UnixListener::from_raw_fd(fd) });
     let uid = channel::own_uid();
     let pid = BOUND_PID.load(Ordering::Acquire);
+    #[cfg(target_os = "macos")]
+    channel::prune(uid);
     while wait_for_client(fd) {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,

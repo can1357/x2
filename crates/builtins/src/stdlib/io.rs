@@ -188,6 +188,7 @@ pub(crate) fn register_stdio_flush(vm: &mut VmThread) {
         // Registered first so this snapshot runs after user atexit callbacks.
         vm.at_exit(protect_shutdown_streams);
         vm.set_flush_hook(Some(flush_standard_streams));
+        vm.set_rooted_stdio_check(is_rooted_standard_stream);
         vm.set_state(&STDIO_FLUSH_REGISTERED, Value::TRUE);
     }
 }
@@ -446,6 +447,17 @@ pub(super) fn is_shutdown_stream(rt: &mut Rt, this: Value) -> bool {
     };
     Gc::<objects::list::List>::downcast(tuple::item(state, 1))
         .is_some_and(|streams| contains_stream(streams, this))
+}
+
+fn is_rooted_standard_stream(vm: &VmThread, stream: Value) -> bool {
+    if !is_standard_stream(stream) {
+        return false;
+    }
+    let Some(state) = Gc::<tuple::Tuple>::downcast(vm.state(&SHUTDOWN_STREAMS)) else {
+        return false;
+    };
+    Gc::<objects::list::List>::downcast(tuple::item(state, 1))
+        .is_some_and(|streams| contains_stream(streams, stream))
 }
 
 fn flush_standard_streams(vm: &mut VmThread) {

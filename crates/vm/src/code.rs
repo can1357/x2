@@ -176,13 +176,13 @@ pub struct SiteState {
 }
 
 impl SiteState {
-    /// A cold site: attempts at its first execution, or never under `--no-quicken`.
+    /// A cold site: let one-shot code run without attempting specialization.
     const fn cold(mode: Quicken) -> Self {
         Self {
             counter: if matches!(mode, Quicken::Off) {
                 DISABLED
             } else {
-                0
+                2
             },
             misses: 0,
             respecs: 0,

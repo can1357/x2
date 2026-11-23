@@ -170,15 +170,13 @@ pub(super) fn listen(pid: u32) -> io::Result<UnixListener> {
     prepare_directory(uid)?;
     let path = socket_path(uid, pid);
     let _removed = fs::remove_file(&path);
-    let listener = UnixListener::bind(path)?;
-    prune(uid);
-    Ok(listener)
+    UnixListener::bind(path)
 }
 
 /// Removes the socket files that processes killed by a signal left in user `uid`'s directory
 /// (their pids no longer exist).
 #[cfg(target_os = "macos")]
-fn prune(uid: u32) {
+pub(super) fn prune(uid: u32) {
     let Ok(entries) = fs::read_dir(directory(uid)) else {
         return;
     };

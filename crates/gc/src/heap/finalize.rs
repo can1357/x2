@@ -134,6 +134,18 @@ impl Heap {
             .unwrap_or(false)
     }
 
+    /// Whether there is queued work or a registered finalizer outside the caller's exemptions.
+    pub fn has_finalizers_except(&self, mut exempt: impl FnMut(NonNull<GcHeader>) -> bool) -> bool {
+        !self.finalizers.queue.is_empty()
+            || self
+                .finalizers
+                .young
+                .iter()
+                .chain(&self.finalizers.old)
+                .copied()
+                .any(|object| self.is_registered(object.addr().get()) && !exempt(object))
+    }
+
     /// Takes the oldest object queued for finalization. It stays allocated while the caller
     /// holds it (in a native local or a rooted slot); once dropped, it is collected like any
     /// other object.

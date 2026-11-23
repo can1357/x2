@@ -468,6 +468,8 @@ pub struct Interpreter {
     gc_frame: *mut Value,
     /// Flushes `sys.stdout`/`sys.stderr` at CPython's flush points ([`Self::set_flush_hook`]).
     flush_hook: Option<ExitHook>,
+    /// Recognizes rooted canonical streams, whose finalizers do not need collection at exit.
+    rooted_stdio: Option<fn(&VmThread, Value) -> bool>,
     /// Next `Function.version`; 0 once exhausted.
     next_function_version: u32,
     /// Registered types by [`TypeKey`] slot; `NONE` where this thread registered nothing.
@@ -633,6 +635,7 @@ impl Interpreter {
             queued_collections: 0,
             gc_frame: null_mut(),
             flush_hook: None,
+            rooted_stdio: None,
             next_function_version: 1,
             types: Vec::new(),
             states: Vec::new(),
@@ -2382,6 +2385,11 @@ impl VmThread {
         self.shared.get_mut().flush_hook = hook;
     }
 
+    /// Registers the I/O layer's non-allocating test for canonical streams rooted at exit.
+    pub const fn set_rooted_stdio_check(&mut self, check: fn(&Self, Value) -> bool) {
+        self.shared.get_mut().rooted_stdio = Some(check);
+    }
+
     /// Flushes the standard streams: the flush hook (if installed; an exception it leaves is
     /// discarded), then Rust's own stdout and stderr.
     pub fn flush_std_streams(&mut self) {
@@ -2395,8 +2403,29 @@ impl VmThread {
         let _ = io::stderr().flush();
     }
 
+    fn needs_exit_collection(&self) -> bool {
+        let config = self.config();
+        if config.gc_stats
+            || config.gc_stress
+            || config.gc_verify
+            || config.gc_at.is_some()
+            || self.rt.capi_hooks().is_some()
+        {
+            return true;
+        }
+        let weak = objects::weakref::stats(&self.rt);
+        if weak.references != 0 || weak.queued != 0 {
+            return true;
+        }
+        let rooted_stdio = self.shared.get().rooted_stdio;
+        self.rt.heap().has_finalizers_except(|object| {
+            rooted_stdio.is_some_and(|check| check(self, Value::heap(Kind::Obj, object.as_ptr())))
+        })
+    }
+
     /// Runs the finalizers due at interpreter exit (gc.md "Phase 7 design" (d), CPython's
-    /// `_PyGC_CollectNoFail` at shutdown): a full collection and its queues, then every
+    /// `_PyGC_CollectNoFail` at shutdown): a full collection if there may be observable
+    /// work, followed by its queues, then every
     /// registered object not finalized yet (suspended generators inside try/with, coroutines
     /// never awaited, objects with `__del__`, …) in registration order, and the queues again.
     ///
@@ -2413,17 +2442,19 @@ impl VmThread {
         if self.rt.is_pending() {
             self.rt.clear_exception();
         }
-        // As `gc.collect()`'s fixpoint: a chain of C references held by dying C objects (a view
-        // holding its base) is released one level per pass.
-        for _ in 0..16 {
-            let queued = self.rt.heap().stats().finalizers_queued;
-            let releases = self.rt.capi_releases();
-            self.rt.collect();
-            let _ = self.service_collector_queues();
-            let freed_more = self.rt.heap().stats().finalizers_queued != queued
-                || self.rt.capi_releases() != releases;
-            if !(freed_more && self.rt.capi_hooks().is_some()) {
-                break;
+        if self.needs_exit_collection() {
+            // As `gc.collect()`'s fixpoint: a chain of C references held by dying C objects
+            // (a view holding its base) is released one level per pass.
+            for _ in 0..16 {
+                let queued = self.rt.heap().stats().finalizers_queued;
+                let releases = self.rt.capi_releases();
+                self.rt.collect();
+                let _ = self.service_collector_queues();
+                let freed_more = self.rt.heap().stats().finalizers_queued != queued
+                    || self.rt.capi_releases() != releases;
+                if !(freed_more && self.rt.capi_hooks().is_some()) {
+                    break;
+                }
             }
         }
         let order = self.exit_order();
