@@ -12,8 +12,9 @@
 //! - `float` or mixed: `CONV int→flt`, then `ADD SUB MUL`, `/` as `NE b, 0.0` + `DIV`, `//` and
 //!   `%` as the guard plus the `FLT_FLOORDIV`/`FLT_MOD` helpers, `**` through `FLT_POW` and an
 //!   unbox of its result (a complex result exits).
-//! - Constant operands give a constant result. Integer `**` and true division of wide
-//!   integers use the exact numeric helper; `@` uses generic dispatch.
+//! - Constant operands give a constant result. Integer `**`, true division of wide
+//!   integers and a float beside an int beyond 64 bits use the exact numeric helper; `@`
+//!   uses generic dispatch.
 //! - `list + list` of exact lists: the `list_concat` helper.
 //! - `str + str` of exact strs: both guarded `str`, then the `str_concat` helper; `str % args`
 //!   that needs no Python ([`helpers::percent_leaf`]): a constant `str_plan` or `str_mod`.
@@ -690,15 +691,19 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let big = |v: Value| !v.is_int() && rt.is_exact(v, BuiltinType::Int);
             let integral = |v: Value| v.is_int() || v.is_bool() || big(v);
             let boxed_big = (big(vx) && !wide_x) || (big(vy) && !wide_y);
-            if integral(vx)
-                && integral(vy)
-                && binary != BinOp::MatMul
-                && (boxed_big || binary == BinOp::Pow
-                    || (binary == BinOp::TrueDiv && (wide_x || wide_y)))
+            // A float beside an int beyond 64 bits has no inline conversion of that int.
+            let float_big = (vx.is_float() && big(vy) && !wide_y)
+                || (vy.is_float() && big(vx) && !wide_x);
+            if binary != BinOp::MatMul
+                && ((integral(vx)
+                    && integral(vy)
+                    && (boxed_big || binary == BinOp::Pow
+                        || (binary == BinOp::TrueDiv && (wide_x || wide_y))))
+                    || float_big)
             {
                 // An exact int beyond the immediate range: the boxed operands, read untyped
-                // (the helper checks their kinds), go to the big-int lowering once the result
-                // is known.
+                // (the helper checks their kinds), go to the exact numeric lowering once the
+                // result is known.
                 let x = match cx {
                     Some(value) => rec.constant(value)?,
                     None => rec.get_val(sx)?,
@@ -964,13 +969,12 @@ fn binary(
 }
 
 /// A binary operator on ints whose operands or result `result` are beyond the immediate
-/// range: the boxed operands `x` and `y` (`val`) through the big-int lowering
-/// (`access::int_binary`, which emits its guards), its `val` result to A. Exact integer
-/// true division and powers with a negative exponent can also produce floats.
+/// range, or on a float and an int beyond 64 bits: the boxed operands `x` and `y` (`val`)
+/// through the exact numeric lowering (`access::int_binary`, which emits its guards), its
+/// `val` result to A. Exact integer true division, powers with a negative exponent and a
+/// float operand produce floats; anything else (a complex power) goes through `CALLG`.
 fn big_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value) -> RecResult<()> {
-    if !access::runtime(rec).is_exact(result, BuiltinType::Int)
-        && !(result.is_float() && matches!(binop(insn.op), Some(BinOp::TrueDiv | BinOp::Pow)))
-    {
+    if !access::runtime(rec).is_exact(result, BuiltinType::Int) && !result.is_float() {
         return rec.generic_after(insn);
     }
     let value = access::int_binary(rec, insn, x, y)?;
