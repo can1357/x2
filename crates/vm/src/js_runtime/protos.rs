@@ -838,7 +838,8 @@ fn array_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     get_item(rt, items, at as usize)
 }
 
-static ARRAY_ITER_TYPE: TypeKey = TypeKey::new("JsArrayIterator");
+/// `Array.prototype.values()` and friends.
+pub(super) static ARRAY_ITER_TYPE: TypeKey = TypeKey::new("JsArrayIterator");
 static ARRAY_ITER_METHODS: &[MethodDef] = &[MethodDef::method("next", NativeFn::JsNoArgs(array_next_object))];
 const ITER_SOURCE: u32 = 0;
 const ITER_INDEX: u32 = 1;
@@ -1489,27 +1490,91 @@ fn digits(rt: &mut Rt, value: Value, lo: f64, what: &str) -> PyResult<usize> {
     Ok(n)
 }
 
-/// `Number.prototype.toFixed` as text (ties round away from zero, as JS does).
+/// How many decimal places the exact expansion of finite `x` has: its fractional binary digits.
+fn fraction_bits(x: f64) -> usize {
+    let bits = x.to_bits();
+    let biased = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
+    let mantissa = (bits & ((1 << 52) - 1)) | if biased == 0 { 0 } else { 1 << 52 };
+    if mantissa == 0 {
+        return 0;
+    }
+    let exponent = if biased == 0 { -1074 } else { biased - 1075 };
+    let lowest = exponent + mantissa.trailing_zeros().cast_signed();
+    usize::try_from(-lowest).unwrap_or(0)
+}
+
+/// The exact decimal expansion of finite, positive `magnitude`: its significant digits
+/// (ASCII, no leading or trailing zeros) and the power of ten of the first one.
+fn exact_decimal(magnitude: f64) -> (Vec<u8>, i32) {
+    let text = format!("{:.*}", fraction_bits(magnitude), magnitude);
+    let (int, fraction) = text.split_once('.').unwrap_or((text.as_str(), ""));
+    let mut digits: Vec<u8> = int.bytes().chain(fraction.bytes()).collect();
+    let lead = digits.iter().take_while(|&&d| d == b'0').count();
+    let exponent = i32::try_from(int.len()).unwrap_or(i32::MAX) - 1 - i32::try_from(lead).unwrap_or(0);
+    digits.drain(..lead);
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    (digits, exponent)
+}
+
+/// Rounds the exact `digits` (first at `10^exponent`) to `count` digits, ties up, padding
+/// with zeros; returns the exponent of the first digit afterwards (one more on a carry,
+/// which leaves `max(count, 1)` digits starting with `1`).
+fn round_half_up(digits: &mut Vec<u8>, exponent: i32, count: usize) -> i32 {
+    let up = digits.get(count).is_some_and(|&d| d >= b'5');
+    digits.resize(count, b'0');
+    if !up {
+        return exponent;
+    }
+    for digit in digits.iter_mut().rev() {
+        if *digit == b'9' {
+            *digit = b'0';
+        } else {
+            *digit += 1;
+            return exponent;
+        }
+    }
+    digits.insert(0, b'1');
+    digits.truncate(count.max(1));
+    exponent + 1
+}
+
+/// The ASCII `digits` as text.
+fn digit_text(digits: &[u8]) -> &str {
+    core::str::from_utf8(digits).expect("ASCII digits")
+}
+
+/// `Number.prototype.toFixed(places)` as text: the exact value rounded, ties away from zero.
 pub fn fixed_text(x: f64, places: usize) -> String {
     if !x.is_finite() || x.abs() >= 1e21 {
         return number_to_text(x);
     }
-    let sign = if x < 0.0 && x != 0.0 { "-" } else { "" };
-    let magnitude = x.abs();
-    let scale = 10_f64.powi(i32::try_from(places).unwrap_or(0));
-    let scaled = magnitude * scale;
-    if scaled < 9.0e15 && scaled.fract() == 0.5 {
-        let n = (scaled + 0.5) as u64;
-        let mut text = n.to_string();
-        if places > 0 {
-            if text.len() <= places {
-                text = format!("{}{text}", "0".repeat(places + 1 - text.len()));
-            }
-            text.insert(text.len() - places, '.');
-        }
-        return format!("{sign}{text}");
+    let sign = if x < 0.0 { "-" } else { "" };
+    let (mut digits, mut exponent) = if x == 0.0 { (Vec::new(), 0) } else { exact_decimal(x.abs()) };
+    // Digits from `10^exponent` down to `10^-places`.
+    let count = i64::from(exponent) + 1 + i64::try_from(places).unwrap_or(i64::MAX);
+    match usize::try_from(count) {
+        Ok(count) if !digits.is_empty() => exponent = round_half_up(&mut digits, exponent, count),
+        _ => digits.clear(),
     }
-    format!("{sign}{magnitude:.places$}")
+    let mut text = String::with_capacity(places + 24);
+    text.push_str(sign);
+    // Position `p` holds the digit of `10^p`; absent digits are zeros.
+    let digit_at = |p: i32| -> char {
+        usize::try_from(exponent - p).ok().and_then(|i| digits.get(i)).map_or('0', |&d| char::from(d))
+    };
+    let top = if digits.is_empty() { 0 } else { exponent.max(0) };
+    for p in (0..=top).rev() {
+        text.push(digit_at(p));
+    }
+    if places > 0 {
+        text.push('.');
+        for p in 1..=i32::try_from(places).unwrap_or(100) {
+            text.push(digit_at(-p));
+        }
+    }
+    text
 }
 
 fn number_to_fixed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1518,81 +1583,149 @@ fn number_to_fixed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     new_str(rt, &fixed_text(x, places))
 }
 
-/// Exponential notation with JS's `e+N`/`e-N` exponent.
+/// Exponential notation of finite `x` with JS's `e+N`/`e-N` exponent: `places` fraction
+/// digits of the exact value rounded ties up, or the shortest round-trip digits.
 fn exponential_text(x: f64, places: Option<usize>) -> String {
-    let text = match places {
-        Some(p) => format!("{x:.p$e}"),
-        None => format!("{x:e}"),
+    let sign = if x < 0.0 { "-" } else { "" };
+    let (digits, exponent) = match places {
+        _ if x == 0.0 => (vec![b'0'; places.unwrap_or(0) + 1], 0),
+        Some(places) => {
+            let (mut digits, exponent) = exact_decimal(x.abs());
+            let exponent = round_half_up(&mut digits, exponent, places + 1);
+            (digits, exponent)
+        }
+        None => {
+            let text = format!("{:e}", x.abs());
+            let (mantissa, exponent) = text.split_once('e').expect("exponential format");
+            (mantissa.bytes().filter(u8::is_ascii_digit).collect(), exponent.parse().unwrap_or(0))
+        }
     };
-    match text.split_once('e') {
-        Some((mantissa, exponent)) if !exponent.starts_with('-') => format!("{mantissa}e+{exponent}"),
-        _ => text,
-    }
+    exponential_parts(sign, &digits, exponent)
+}
+
+/// `d.ddd` followed by `e+N`/`e-N`.
+fn exponential_parts(sign: &str, digits: &[u8], exponent: i32) -> String {
+    let (first, rest) = digits.split_at(1);
+    let point = if rest.is_empty() { "" } else { "." };
+    let exponent_sign = if exponent < 0 { '-' } else { '+' };
+    format!("{sign}{}{point}{}e{exponent_sign}{}", digit_text(first), digit_text(rest), exponent.unsigned_abs())
 }
 
 fn number_to_exponential(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = this_number(rt, args)?;
+    let places = arg(args, 1);
+    let places = if places.is_undefined() { None } else { Some(to_integer(rt, places)?) };
     if !x.is_finite() {
         return decimal_number_string(rt, x);
     }
-    let places = if arg(args, 1).is_undefined() { None } else { Some(digits(rt, args[1], 0.0, "toExponential()")?) };
+    let places = match places {
+        Some(n) if !(0.0..=100.0).contains(&n) => {
+            return Err(range_error(rt, "toExponential() argument must be between 0 and 100"));
+        }
+        Some(n) => Some(n as usize),
+        None => None,
+    };
     new_str(rt, &exponential_text(x, places))
 }
 
 fn number_to_precision(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = this_number(rt, args)?;
-    if arg(args, 1).is_undefined() || !x.is_finite() {
+    if arg(args, 1).is_undefined() {
         return decimal_number_string(rt, x);
     }
-    let precision = digits(rt, args[1], 1.0, "toPrecision()")?;
-    if x == 0.0 {
-        let text = if precision > 1 { format!("0.{}", "0".repeat(precision - 1)) } else { "0".into() };
-        return new_str(rt, &text);
+    let precision = to_integer(rt, args[1])?;
+    if !x.is_finite() {
+        return decimal_number_string(rt, x);
     }
-    let probe = format!("{:.*e}", precision - 1, x);
-    let exponent: i64 = probe.split_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0);
-    let p = i64::try_from(precision).unwrap_or(100);
-    let text = if exponent < -6 || exponent >= p {
-        exponential_text(x, Some(precision - 1))
-    } else {
-        let places = usize::try_from(p - 1 - exponent).unwrap_or(0);
-        fixed_text(x, places)
-    };
-    new_str(rt, &text)
+    if !(1.0..=100.0).contains(&precision) {
+        return Err(range_error(rt, "toPrecision() argument must be between 1 and 100"));
+    }
+    let precision = precision as usize;
+    new_str(rt, &precision_text(x, precision))
 }
 
-/// `Number.prototype.toString(radix)` for radixes other than 10.
+/// `Number.prototype.toPrecision(precision)` of finite `x`: `precision` significant digits
+/// of the exact value rounded ties up, in fixed notation unless the exponent is below -6 or
+/// at least `precision`.
+fn precision_text(x: f64, precision: usize) -> String {
+    if x == 0.0 {
+        return if precision > 1 { format!("0.{}", "0".repeat(precision - 1)) } else { "0".into() };
+    }
+    let sign = if x < 0.0 { "-" } else { "" };
+    let (mut digits, exponent) = exact_decimal(x.abs());
+    let exponent = round_half_up(&mut digits, exponent, precision);
+    if exponent < -6 || i64::from(exponent) >= i64::try_from(precision).unwrap_or(i64::MAX) {
+        return exponential_parts(sign, &digits, exponent);
+    }
+    if let Ok(point) = usize::try_from(exponent).map(|exponent| exponent + 1) {
+        let (int, fraction) = digits.split_at(point);
+        let dot = if fraction.is_empty() { "" } else { "." };
+        return format!("{sign}{}{dot}{}", digit_text(int), digit_text(fraction));
+    }
+    let zeros = "0".repeat(usize::try_from(-exponent - 1).unwrap_or(0));
+    format!("{sign}0.{zeros}{}", digit_text(&digits))
+}
+
+/// `Number.prototype.toString(radix)` for radixes other than 10: V8's
+/// `DoubleToRadixCString`, the shortest digits that still read back as `x`.
 pub fn radix_text(x: f64, radix: u32) -> String {
     if !x.is_finite() || x == 0.0 {
         return number_to_text(x);
     }
     let digit = |d: u32| char::from_digit(d, radix).unwrap_or('0');
-    let negative = x < 0.0;
-    let magnitude = x.abs();
-    let mut integer = magnitude.trunc();
-    let mut fraction = magnitude - integer;
-    let mut int_digits = Vec::new();
+    let value = x.abs();
     let base = f64::from(radix);
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    // Half the distance to the next double: digits below it no longer change the value.
+    let mut delta = (0.5 * (f64::from_bits(value.to_bits() + 1) - value)).max(f64::from_bits(1));
+    let mut fraction_digits = String::new();
+    if fraction >= delta {
+        loop {
+            fraction *= base;
+            delta *= base;
+            let d = fraction as u32;
+            fraction_digits.push(digit(d));
+            fraction -= f64::from(d);
+            if (fraction > 0.5 || (fraction == 0.5 && d & 1 == 1)) && fraction + delta > 1.0 {
+                // Round up, carrying through trailing maximal digits into the integer.
+                loop {
+                    let Some(last) = fraction_digits.pop() else {
+                        integer += 1.0;
+                        break;
+                    };
+                    let d = last.to_digit(radix).expect("radix digit");
+                    if d + 1 < radix {
+                        fraction_digits.push(digit(d + 1));
+                        break;
+                    }
+                }
+                break;
+            }
+            if fraction < delta {
+                break;
+            }
+        }
+    }
+    let mut int_digits = Vec::new();
+    // Digits below the precision of a large integer are zeros.
+    while (((integer / base).to_bits() >> 52) & 0x7ff) > 1075 {
+        integer /= base;
+        int_digits.push('0');
+    }
     loop {
-        let d = (integer % base) as u32;
-        int_digits.push(digit(d));
-        integer = (integer / base).trunc();
-        if integer < 1.0 {
+        let remainder = integer % base;
+        int_digits.push(digit(remainder as u32));
+        integer = (integer - remainder) / base;
+        if integer <= 0.0 {
             break;
         }
     }
-    let mut text: String = if negative { "-".into() } else { String::new() };
+    let mut text: String = if x < 0.0 { "-".into() } else { String::new() };
     text.extend(int_digits.iter().rev());
-    if fraction > 0.0 {
+    if !fraction_digits.is_empty() {
         text.push('.');
-        let mut count = 0;
-        while fraction > 0.0 && count < 52 {
-            fraction *= base;
-            let d = fraction.trunc() as u32;
-            text.push(digit(d));
-            fraction -= f64::from(d);
-            count += 1;
-        }
+        text.push_str(&fraction_digits);
     }
     text
 }
@@ -1601,7 +1734,7 @@ fn number_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = this_number(rt, args)?;
     let radix = if arg(args, 1).is_undefined() { 10.0 } else { to_integer(rt, args[1])? };
     if !(2.0..=36.0).contains(&radix) {
-        return Err(range_error(rt, "toString() radix must be between 2 and 36"));
+        return Err(range_error(rt, "toString() radix argument must be between 2 and 36"));
     }
     let radix = radix as u32;
     if radix == 10 {

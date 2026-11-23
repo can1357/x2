@@ -222,6 +222,24 @@ fn dispose_async_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     }
 }
 
+/// Gives the native iterator class `ty` (its own prototype, like the other native classes)
+/// its `Symbol.toStringTag` `tag` and, when it defines `__iter__` (the iterator itself), that
+/// method as `Symbol.iterator`. Runs once the well-known symbols exist.
+///
+/// # Errors
+/// Propagates allocation failures.
+pub(super) fn install_iterator_symbols(rt: &mut Rt, ty: Gc<objects::typeobj::Type>, tag: &str) -> PyResult<()> {
+    let namespace = super::type_namespace(ty);
+    let iter_name = name(rt, "__iter__")?;
+    if let Some(method) = dict::lookup(rt, namespace, iter_name)? {
+        let key = symbols::iterator(rt, false);
+        dict::setitem(rt, namespace, key, method)?;
+    }
+    let key = symbols::to_string_tag(rt);
+    let tag = super::new_str(rt, tag)?;
+    dict::setitem(rt, namespace, key, tag)
+}
+
 /// Shared generator prototype for native sync and async generator values.
 pub(super) fn generator_proto(rt: &Rt, asynchronous: bool) -> Value {
     super::state_rt(

@@ -148,6 +148,7 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     buffers::install(&mut vm.rt, globals)?;
     symbols::install(&mut vm.rt, globals)?;
     control::install_iterator_methods(&mut vm.rt)?;
+    collections::install_symbols(&mut vm.rt)?;
     date::install(&mut vm.rt, globals)?;
     web::install(&mut vm.rt, globals)?;
     promise::install(vm, globals)?;

@@ -3,8 +3,9 @@
 //! `Map` and `Set` are static classes whose instances keep a [`table::Table`] in trailing
 //! field 0 (`Set` maps each member to itself): keys meet by SameValueZero without calling
 //! Python, and `forEach` and the native `MapIterator`/`SetIterator` follow mutation made
-//! while they run. `__iter__` makes `for…of` and spread work through the ordinary iterator
-//! protocol. `RegExp` keeps its source, flags and the compiled Python pattern in fields 0–2.
+//! while they run. `Symbol.iterator` (the `entries`/`values` descriptor) and `__iter__` make
+//! `for…of`, spread and Python iteration work; the iterators are their own `Symbol.iterator`.
+//! `RegExp` keeps its source, flags and the compiled Python pattern in fields 0–2.
 
 mod table;
 
@@ -99,6 +100,40 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         vm.register_type(key, ty);
     }
     Ok(())
+}
+
+/// Gives `Map`, `Set` and their iterators their symbol-keyed members once the well-known
+/// symbols exist. Like the other native classes, each class is its own prototype: its
+/// namespace stores `Symbol.toStringTag` and `Symbol.iterator`, the very `entries`
+/// (`Map`) or `values` (`Set`) descriptor, and for an iterator its `__iter__` (itself).
+///
+/// # Errors
+/// Raises when a type or method is missing; propagates allocation failures.
+pub(super) fn install_symbols(rt: &mut Rt) -> PyResult<()> {
+    let iterator_key = super::symbols::iterator(rt, false);
+    let tag_key = super::symbols::to_string_tag(rt);
+    for (key, tag, iterator) in [(&JS_MAP_TYPE, "Map", "entries"), (&JS_SET_TYPE, "Set", "values")] {
+        let namespace = super::type_namespace(registered(rt, key)?);
+        let method_name = name(rt, iterator)?;
+        let method = dict::lookup(rt, namespace, method_name)?
+            .ok_or_else(|| rt.raise(Exc::SystemError, "a collection lost its iterator method"))?;
+        dict::setitem(rt, namespace, iterator_key, method)?;
+        let tag = new_str(rt, tag)?;
+        dict::setitem(rt, namespace, tag_key, tag)?;
+    }
+    for (key, tag) in [(&MAP_ITERATOR_TYPE, "Map Iterator"), (&SET_ITERATOR_TYPE, "Set Iterator")] {
+        let ty = registered(rt, key)?;
+        super::iterators::install_iterator_symbols(rt, ty, tag)?;
+    }
+    Ok(())
+}
+
+/// Whether `value` is a native `Map`/`Set` iterator, stepped without its JS `next`.
+pub(super) fn is_iterator(rt: &Rt, value: Value) -> bool {
+    value.is_obj()
+        && [&MAP_ITERATOR_TYPE, &SET_ITERATOR_TYPE]
+            .into_iter()
+            .any(|key| type_rt(rt, key) == Some(rt.type_of(value)))
 }
 
 /// The table of a `Map`/`Set`, created on first use.

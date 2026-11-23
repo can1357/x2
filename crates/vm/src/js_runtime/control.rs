@@ -79,6 +79,14 @@ pub(super) fn install_iterator_methods(rt: &mut Rt) -> PyResult<()> {
     ] {
         vm_of(rt).set_state(key, value);
     }
+    for (key, tag) in [
+        (&BIND_TYPE, "String Iterator"),
+        (&super::protos::ARRAY_ITER_TYPE, "Array Iterator"),
+        (&super::buffers::JS_TYPED_ARRAY_ITERATOR_TYPE, "Array Iterator"),
+    ] {
+        let ty = registered(rt, key)?;
+        super::iterators::install_iterator_symbols(rt, ty, tag)?;
+    }
     for (proto, recorded) in [
         (&JS_ARRAY_PROTO_KEY, &ARRAY_KEYS_VERSION),
         (&JS_STRING_PROTO_KEY, &STRING_KEYS_VERSION),
@@ -141,6 +149,10 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         || (obj.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(obj)))
     {
         return Ok(Some(state_rt(rt, &DEFAULT_ITERATOR)));
+    }
+    if super::arguments::items(rt, obj).is_some() {
+        // An `arguments` object's own `@@iterator` is `Array.prototype.values`.
+        return Ok(Some(state_rt(rt, &ARRAY_VALUES)));
     }
     let mut current = if Gc::<Dict>::downcast(obj).is_some() {
         obj
@@ -322,6 +334,11 @@ pub(super) fn bind_start_method(
         // state advances through sparse values without building a result per item.
         return super::protos::array_value_iterator(rt, items);
     }
+    if method == Some(state_rt(rt, &ARRAY_VALUES))
+        && let Some(items) = super::arguments::items(rt, value)
+    {
+        return super::protos::array_value_iterator(rt, items);
+    }
     if method == Some(state_rt(rt, &DEFAULT_ITERATOR)) {
         if Gc::<Str>::exact(value).is_some() {
             return binder(rt, value, Value::NONE, TEXT);
@@ -407,6 +424,15 @@ pub(super) fn for_each_value(
 fn custom_binder(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
     if !is_js_object(iterator) {
         return Err(type_error(rt, "Symbol.iterator did not return an object"));
+    }
+    // The builtin array, `Map` and `Set` iterators step natively: their `next` is fixed.
+    if super::protos::is_array_iterator(rt, iterator) {
+        return Ok(iterator);
+    }
+    if super::collections::is_iterator(rt, iterator)
+        || super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_ITERATOR_TYPE) == Some(rt.type_of(iterator))
+    {
+        return binder(rt, iterator, Value::NONE, NATIVE);
     }
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, iterator);

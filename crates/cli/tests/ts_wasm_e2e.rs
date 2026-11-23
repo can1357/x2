@@ -765,6 +765,94 @@ console.log("core ok");
 "#;
 
 #[test]
+fn javascript_builtin_iterators_follow_the_iteration_protocol() {
+    let s = Scratch::new("builtin_iterators");
+    let script = s.write("iterators.js", r#"const out = [];
+const tag = (v) => Object.prototype.toString.call(v);
+const m = new Map([[1, "a"], [2, "b"]]);
+const keys = m.keys();
+out.push(typeof keys.next, keys.next(), keys[Symbol.iterator]() === keys, tag(keys), tag(new Set().values()),
+    tag([].keys()), tag(""[Symbol.iterator]()), tag(new Uint8Array(1).values()), tag(m), String(m.entries()));
+const live = m.entries();
+m.set(3, "c");
+m.delete(2);
+out.push([...live], live.next());
+const late = m.keys();
+out.push(late.next(), late.next(), late.next());
+m.set(4, "d");
+out.push(late.next());
+const empty = new Map();
+const pending = empty[Symbol.iterator]();
+empty.set("k", "v");
+out.push(pending.next(), [...new Set([1, 2, 2, 3]).entries()], Array.from(m), new Map(m.entries()).size);
+const s = new Set([1]);
+for (const v of s) if (v < 4) s.add(v + 1);
+const visited = [];
+const order = new Map([[1, 1], [2, 2], [3, 3]]);
+for (const [k] of order) { visited.push(k); if (k === 1) { order.delete(2); order.set(4, 4); } }
+out.push([...s], visited);
+const arr = [10, 20];
+const values = arr.values();
+arr.push(30);
+const ai = arr[Symbol.iterator]();
+out.push([...values], ai.next(), ai[Symbol.iterator]() === ai, [...arr.keys()], Array.from(arr.entries()));
+const si = "a\u{1F600}"[Symbol.iterator]();
+out.push(si.next().value, si.next().value.length, si.next());
+function* gen() { yield 1; yield 2; yield 3; }
+const g = gen();
+out.push(g.next(), g[Symbol.iterator]() === g, [...g]);
+function args() {
+    const it = arguments[Symbol.iterator]();
+    const [first, ...rest] = arguments;
+    return [it.next(), [...arguments], first, rest, Array.from(arguments)];
+}
+out.push(args(5, 6, 7));
+const [x, y] = new Map([[7, 8], [9, 10]]).keys();
+const typed = new Uint8Array([4, 5]).entries();
+out.push(x, y, typed[Symbol.iterator]() === typed, [...typed], Math.max(...new Set([3, 9, 2])));
+console.log(JSON.stringify(out));
+"#);
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (stdout, _) = run_ok(flags, &script);
+        assert_eq!(stdout, r#"["function",{"value":1,"done":false},true,"[object Map Iterator]","[object Set Iterator]","[object Array Iterator]","[object String Iterator]","[object Array Iterator]","[object Map]","[object Map Iterator]",[[1,"a"],[3,"c"]],{"done":true},{"value":1,"done":false},{"value":3,"done":false},{"done":true},{"done":true},{"value":["k","v"],"done":false},[[1,1],[2,2],[3,3]],[[1,"a"],[3,"c"],[4,"d"]],3,[1,2,3,4],[1,3,4],[10,20,30],{"value":10,"done":false},true,[0,1,2],[[0,10],[1,20],[2,30]],"a",2,{"done":true},{"value":1,"done":false},true,[2,3],[{"value":5,"done":false},[5,6,7],5,[6,7],[5,6,7]],7,9,true,[[0,4],[1,5]],9]
+"#, "{flags:?}");
+    }
+}
+
+#[test]
+fn javascript_number_formatting_rounds_the_exact_value() {
+    let s = Scratch::new("number_formatting");
+    let script = s.write("numbers.js", r#"const out = [];
+for (const x of [666500333.3333335, 0.5, 2.5, -2.5, 1.005, 1.45, 8.345, -0.0001, 1e21, 123.456, 0.000001234, 5e-324, 1.7976931348623157e308, -0, 25, 999.9999]) {
+    out.push(x.toFixed(2), x.toExponential(3), x.toPrecision(4));
+}
+for (const x of [0.1, -255.5, 1 / 3, 2 ** 60 + 2 ** 10]) out.push(x.toString(2), x.toString(7), x.toString(16));
+for (const x of [666500333.3333335, 1.005, 1.45, -0.0001, 1e21, 123.456, 0.000001234, -0]) out.push(x.toString(36));
+out.push((666500333.3333335).toFixed(6), (0.5).toFixed(0), (1.5).toFixed(0), (2.5).toExponential(0),
+    (25).toExponential(0), (123.456).toExponential(), (0.00001).toPrecision(1), (1e-7).toPrecision(2),
+    (123456).toPrecision(2), (NaN).toFixed(2), (Infinity).toExponential(200), (-Infinity).toPrecision(200),
+    (1e20).toFixed(2), (0).toExponential(2), (-0).toFixed(1));
+for (const [f, a] of [["toFixed", 101], ["toExponential", -1], ["toPrecision", 0], ["toString", 37], ["toFixed", Infinity]]) {
+    try { (1)[f](a); out.push("no"); } catch (e) { out.push(e instanceof RangeError ? e.message : "wrong"); }
+}
+console.log(JSON.stringify(out));
+"#);
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"][..],
+        &["--jit=on", "--jit-hotloop=3"][..],
+    ] {
+        let (stdout, _) = run_ok(flags, &script);
+        assert_eq!(stdout, r#"["666500333.33","6.665e+8","6.665e+8","0.50","5.000e-1","0.5000","2.50","2.500e+0","2.500","-2.50","-2.500e+0","-2.500","1.00","1.005e+0","1.005","1.45","1.450e+0","1.450","8.35","8.345e+0","8.345","-0.00","-1.000e-4","-0.0001000","1e+21","1.000e+21","1.000e+21","123.46","1.235e+2","123.5","0.00","1.234e-6","0.000001234","0.00","4.941e-324","4.941e-324","1.7976931348623157e+308","1.798e+308","1.798e+308","0.00","0.000e+0","0.000","25.00","2.500e+1","25.00","1000.00","1.000e+3","1000","0.0001100110011001100110011001100110011001100110011001101","0.04620462046204620463","0.1999999999999a","-11111111.1","-513.33333333333333334","-ff.8","0.010101010101010101010101010101010101010101010101010101","0.2222222222222222222","0.55555555555554","1000000000000000000000000000000000000000000000000010000000000","2031000661631341101500","1000000000000400","b0tey5.c000a","1.06ha2voha2i","1.g777777777","-0.004nym8equapq","5v1j4f4ds7c000","3f.gez4w97ry","0.00022m5dmj1cvj","0","666500333.333333","1","2","3e+0","3e+1","1.23456e+2","0.00001","1.0e-7","1.2e+5","NaN","Infinity","-Infinity","100000000000000000000.00","0.00e+0","0.0","toFixed() digits argument must be between 0 and 100","toExponential() argument must be between 0 and 100","toPrecision() argument must be between 1 and 100","toString() radix argument must be between 2 and 36","toFixed() digits argument must be between 0 and 100"]
+"#, "{flags:?}");
+    }
+}
+
+#[test]
 fn typescript_control_flow_iterator_and_capture_semantics() {
     let s = Scratch::new("control_flow");
     let script = s.write("control.ts", format!("{CHECK}{}", r#"
