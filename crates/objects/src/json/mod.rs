@@ -1,6 +1,9 @@
 //! Shared JSON lexical kernels for the JavaScript and Python runtimes.
 
 pub mod number;
+mod text;
+
+pub use text::{NUMBER_ROOM, Text, format_i64, write_js_number};
 
 /// Entries of a scanner's key cache: half as many pairs, a key being in either slot of its
 /// pair.
@@ -148,27 +151,41 @@ pub fn narrow_runs(bytes: &[u8], mut emit: impl FnMut(&str, Option<u8>)) {
     emit(unsafe { std::str::from_utf8_unchecked(&bytes[start..]) }, None);
 }
 
-/// Per-encode cache for a finite number's shortest spelling. Its caller supplies the
-/// language's formatting rule. Signed zeros must occupy distinguishable entries.
-/// A binary64 needs at most 25 bytes in either Python's or JS's spelling.
+/// A cached spelling's set: its four entries, tagged with the bits of their binary64.
 #[derive(Clone, Copy)]
-struct Spelling {
-    bits: u64,
-    bytes: [u8; 32],
-    len: u8,
+struct SpellingSet {
+    bits: [u64; SPELLING_WAYS],
+    lens: [u8; SPELLING_WAYS],
+    /// The entry the next miss replaces, round robin.
+    victim: u8,
+    bytes: [[u8; NUMBER_ROOM]; SPELLING_WAYS],
 }
 
-/// Bounded scratch for repeated binary64 values in numeric data sets.
+const SPELLING_SETS: usize = 32;
+const SPELLING_WAYS: usize = 4;
+
+/// Per-encode cache for a finite number's shortest spelling, for the repeated values of
+/// numeric data sets. Its caller supplies the language's formatting rule. Signed zeros
+/// occupy distinguishable entries.
+///
+/// Four-way set associative: a document's distinct values rarely land five to a set,
+/// where a direct-mapped table already evicts on two.
 pub struct NumberSpellings {
-    entries: [std::mem::MaybeUninit<Spelling>; 64],
-    occupied: u64,
+    sets: [std::mem::MaybeUninit<SpellingSet>; SPELLING_SETS],
+    /// The sets initialized so far: a small document touches a few.
+    ready: u32,
     misses: u8,
     bypass: u16,
 }
 
 impl Default for NumberSpellings {
     fn default() -> Self {
-        Self { entries: [std::mem::MaybeUninit::uninit(); 64], occupied: 0, misses: 0, bypass: 0 }
+        Self {
+            sets: [std::mem::MaybeUninit::uninit(); SPELLING_SETS],
+            ready: 0,
+            misses: 0,
+            bypass: 0,
+        }
     }
 }
 
@@ -177,75 +194,67 @@ impl NumberSpellings {
     /// Occasionally retry the cache in case a later part of the document repeats.
     #[inline]
     pub fn enabled(&mut self) -> bool {
-        if self.bypass == 0 { true } else { self.bypass -= 1; false }
+        if self.bypass == 0 {
+            true
+        } else {
+            self.bypass -= 1;
+            false
+        }
     }
 
-    /// Get one spelling, filling the entry only on a miss.
+    /// The ASCII spelling of the finite `f`, filling an entry only on a miss. `format`
+    /// writes the spelling to the front of its buffer and returns its length.
     #[inline]
-    pub fn get(&mut self, f: f64, format: impl FnOnce(f64, &mut [u8; 32]) -> usize) -> &str {
+    pub fn get(&mut self, f: f64, format: impl FnOnce(f64, &mut [u8; NUMBER_ROOM]) -> usize) -> &[u8] {
+        debug_assert!(f.is_finite());
         let bits = f.to_bits();
         let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let i = (hash >> 58) as usize;
-        let bit = 1u64 << i;
-        let slot = &mut self.entries[i];
-        let entry = if self.occupied & bit == 0 {
-            self.occupied |= bit;
-            slot.write(Spelling { bits: 0, bytes: [0; 32], len: 0 })
+        let index = (hash >> (64 - SPELLING_SETS.trailing_zeros())) as usize;
+        let bit = 1u32 << index;
+        let slot = &mut self.sets[index];
+        let set = if self.ready & bit == 0 {
+            self.ready |= bit;
+            // All-ones bits are a NaN, which never reaches the cache: no entry matches.
+            slot.write(SpellingSet {
+                bits: [u64::MAX; SPELLING_WAYS],
+                lens: [0; SPELLING_WAYS],
+                victim: 0,
+                bytes: [[0; NUMBER_ROOM]; SPELLING_WAYS],
+            })
         } else {
-            // SAFETY: the bit is set only when slot.write initialized this entry.
+            // SAFETY: the ready bit is set only when slot.write initialized this set.
             unsafe { slot.assume_init_mut() }
         };
-        if entry.bits != bits || entry.len == 0 {
-            entry.len = format(f, &mut entry.bytes) as u8;
-            entry.bits = bits;
+        let way = if let Some(way) = set.bits.iter().position(|&tag| tag == bits) {
+            self.misses = 0;
+            way
+        } else {
+            let way = usize::from(set.victim);
+            set.victim = (set.victim + 1) % SPELLING_WAYS as u8;
+            set.lens[way] = format(f, &mut set.bytes[way]) as u8;
+            set.bits[way] = bits;
             self.misses += 1;
             if self.misses == 64 {
                 self.misses = 0;
                 self.bypass = 1024;
             }
-        } else { self.misses = 0; }
-        std::str::from_utf8(&entry.bytes[..usize::from(entry.len)]).expect("ASCII decimal")
+            way
+        };
+        &set.bytes[way][..usize::from(set.lens[way])]
     }
 }
 
-/// Shortest ECMAScript spelling of a finite, nonzero Number.
+/// Shortest ECMAScript spelling of a finite Number.
 pub fn js_decimal(f: f64, out: &mut [u8; 64]) -> &str {
-    use std::io::Write;
-    let mut buffer = zmij::Buffer::new();
-    let raw = buffer.format_finite(f);
-    let text = raw.trim_end_matches(".0");
-    let (mantissa, exp) = text.split_once('e').unwrap_or((text, ""));
-    if exp.is_empty() {
-        // zmij's entire fixed-notation range lies inside ECMAScript's.
-        out[..text.len()].copy_from_slice(text.as_bytes());
-        return std::str::from_utf8(&out[..text.len()]).expect("ASCII decimal");
-    }
-    let exponent: i32 = exp.parse().expect("decimal exponent");
-    let mut dst = &mut out[..];
-    if !(-6..21).contains(&exponent) {
-        write!(dst, "{mantissa}e{exponent:+}").expect("64 byte decimal buffer");
-    } else {
-        let mag = mantissa.strip_prefix('-').unwrap_or(mantissa);
-        if f.is_sign_negative() { dst.write_all(b"-").unwrap(); }
-        if exponent < 0 {
-            dst.write_all(b"0.").unwrap();
-            dst.write_all(&[b'0'; 6][..(-1 - exponent) as usize]).unwrap();
-        }
-        let mut n = 0;
-        for digit in mag.bytes().filter(|&c| c != b'.') {
-            if exponent >= 0 && n == exponent + 1 { dst.write_all(b".").unwrap(); }
-            dst.write_all(&[digit]).unwrap();
-            n += 1;
-        }
-        if exponent >= n { dst.write_all(&[b'0'; 21][..(1 + exponent - n) as usize]).unwrap(); }
-    }
-    let len = 64 - dst.len();
-    std::str::from_utf8(&out[..len]).expect("ASCII decimal")
+    // SAFETY: the buffer has more than NUMBER_ROOM bytes.
+    let len = unsafe { write_js_number(f, out.as_mut_ptr()) };
+    // SAFETY: the spelling is ASCII.
+    unsafe { std::str::from_utf8_unchecked(&out[..len]) }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::js_decimal;
+    use super::{NumberSpellings, js_decimal};
 
     #[test]
     fn javascript_decimal_cutoffs_and_ties() {
@@ -255,8 +264,32 @@ mod tests {
             (1e21, "1e+21"), (f64::from_bits(1), "5e-324"),
             (1_000_000_000_000_000_128.0, "1000000000000000100"),
             (1_000_000_000_000_000.2, "1000000000000000.2"),
+            (0.0, "0"), (-0.0, "0"), (123.0, "123"), (-65.61, "-65.61"),
+            (1.5e20, "150000000000000000000"), (-1.5e-7, "-1.5e-7"),
+            (-1.234_567_890_123_456_7e-6, "-0.0000012345678901234567"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (1e16, "10000000000000000"), (1.5e-5, "0.000015"),
         ] {
             assert_eq!(js_decimal(value, &mut [0; 64]), expected);
         }
+    }
+
+    #[test]
+    fn spelling_cache_keeps_every_repeated_value() {
+        let mut cache = NumberSpellings::default();
+        let mut formatted = 0;
+        for _ in 0..3 {
+            for i in 0..28 {
+                let f = -65.613_617 + f64::from(i) * 0.0061;
+                let spelling = cache.get(f, |n, dst| {
+                    formatted += 1;
+                    let text = n.to_string();
+                    dst[..text.len()].copy_from_slice(text.as_bytes());
+                    text.len()
+                });
+                assert_eq!(spelling, f.to_string().as_bytes());
+            }
+        }
+        assert!(formatted <= 32, "{formatted} misses");
     }
 }

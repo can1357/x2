@@ -32,6 +32,10 @@ const INTERNED: u32 = 16;
 // Mark a binary concatenation so a repeatedly growing left operand can switch storage;
 // a one-off concatenation, no matter how large, still gets a single inline allocation.
 const CONCAT: u32 = 32;
+// [`json_plain`] has been computed for this string; with it, `JSON_PLAIN` holds the answer.
+// The content of a published string never changes, so the answer stays valid.
+const JSON_CHECKED: u32 = 128;
+const JSON_PLAIN: u32 = 256;
 
 /// The immutable `str` family, followed by inline units or an append-buffer prefix.
 #[repr(C)]
@@ -356,6 +360,30 @@ pub fn len(text: Gc<Str>) -> usize {
 /// Return whether every code point is ASCII.
 pub fn is_ascii(text: Gc<Str>) -> bool {
     text.state.get() & ASCII != 0
+}
+
+/// Return whether every code point is printable ASCII other than `"` and `\`, so a JSON
+/// encoder copies the string between quotes unchanged in any escaping mode. Computed on the
+/// first call and remembered in the string, like its hash: an object's property names are
+/// encoded again for every object that has them.
+#[inline]
+pub fn json_plain(text: Gc<Str>) -> bool {
+    let state = text.state.get();
+    if state & JSON_CHECKED != 0 {
+        return state & JSON_PLAIN != 0;
+    }
+    json_plain_scan(text, state)
+}
+
+#[cold]
+fn json_plain_scan(text: Gc<Str>, state: u32) -> bool {
+    let plain = state & ASCII != 0
+        && text
+            .narrow()
+            .is_some_and(|units| units.iter().all(|&unit| crate::json::plain(u32::from(unit))));
+    text.state
+        .set(state | JSON_CHECKED | if plain { JSON_PLAIN } else { 0 });
+    plain
 }
 
 /// The text of an ASCII string without NUL, borrowed: how codec and error-handler names are
@@ -840,6 +868,23 @@ pub fn from_latin1(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
     }
     let maximum = if units.is_ascii() { 127 } else { 255 };
     let text = unfilled_allocation(rt, units.len(), maximum)?;
+    // SAFETY: new width-1 allocation with exactly `units.len()` payload bytes.
+    unsafe { ptr::copy_nonoverlapping(units.as_ptr(), text.payload().cast_mut(), units.len()) };
+    Ok(text.value(rt))
+}
+
+/// Construct an exact string from bytes the caller knows to be ASCII, without scanning them.
+///
+/// # Safety
+/// Every byte of `units` is ASCII: the string records an ASCII flag that its readers trust.
+pub unsafe fn from_ascii_unchecked(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
+    debug_assert!(units.is_ascii());
+    match units {
+        [] => return from_known(rt, &[], 0),
+        &[unit] => return from_known(rt, &[u32::from(unit)], u32::from(unit)),
+        _ => {}
+    }
+    let text = unfilled_allocation(rt, units.len(), 127)?;
     // SAFETY: new width-1 allocation with exactly `units.len()` payload bytes.
     unsafe { ptr::copy_nonoverlapping(units.as_ptr(), text.payload().cast_mut(), units.len()) };
     Ok(text.value(rt))

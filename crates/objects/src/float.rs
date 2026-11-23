@@ -148,9 +148,8 @@ pub fn with_repr<T>(number: f64, emit: impl FnOnce(&str) -> T) -> T {
 /// Repositions the shortest digits and normalizes the exponent. Binary64 has at most
 /// 17 significant digits; the longer of the possible fixed/scientific results fits in 32.
 fn adjust_repr<'a>(raw: &str, out: &'a mut [u8; 32]) -> &'a str {
-    use std::io::Write;
-
-    let (sign, magnitude) = raw.strip_prefix('-').map_or(("", raw), |m| ("-", m));
+    const ZEROS: &[u8; 24] = &[b'0'; 24];
+    let (negative, magnitude) = raw.strip_prefix('-').map_or((false, raw), |m| (true, m));
     let (mantissa, exponent) = magnitude.split_once('e').map_or((magnitude, 0), |(m, e)| {
         (m, e.parse::<i32>().expect("a decimal exponent"))
     });
@@ -171,27 +170,47 @@ fn adjust_repr<'a>(raw: &str, out: &'a mut [u8; 32]) -> &'a str {
         n -= 1;
     }
     let scientific = exponent + point - leading - 1;
-    let digits = core::str::from_utf8(&digits[..n]).expect("ASCII digits");
-    let mut dst = &mut out[..];
+    let digits = &digits[..n];
+    let mut at = 0;
+    let mut put = |bytes: &[u8]| {
+        out[at..at + bytes.len()].copy_from_slice(bytes);
+        at += bytes.len();
+    };
+    if negative {
+        put(b"-");
+    }
     if !(-4..16).contains(&scientific) {
-        let (first, rest) = digits.split_at(1);
-        let dot = if rest.is_empty() { "" } else { "." };
-        write!(dst, "{sign}{first}{dot}{rest}e{scientific:+03}")
+        // `{first}.{rest}e{scientific:+03}`, without the point when there is no rest.
+        put(&digits[..1]);
+        if n > 1 {
+            put(b".");
+            put(&digits[1..]);
+        }
+        put(if scientific < 0 { b"e-" } else { b"e+" });
+        let power = scientific.unsigned_abs();
+        if power >= 100 {
+            put(&[b'0' + (power / 100) as u8]);
+        }
+        put(&[b'0' + (power / 10 % 10) as u8, b'0' + (power % 10) as u8]);
     } else if scientific < 0 {
-        let zeros = (-scientific - 1) as usize;
-        write!(dst, "{sign}0.{:0>zeros$}{digits}", "")
+        put(b"0.");
+        put(&ZEROS[..(-scientific - 1) as usize]);
+        put(digits);
     } else {
         let point = scientific as usize + 1;
-        if point >= digits.len() {
-            write!(dst, "{sign}{digits:0<point$}.0")
+        if point >= n {
+            put(digits);
+            put(&ZEROS[..point - n]);
+            put(b".0");
         } else {
-            let (whole, frac) = digits.split_at(point);
-            write!(dst, "{sign}{whole}.{frac}")
+            put(&digits[..point]);
+            put(b".");
+            put(&digits[point..]);
         }
     }
-    .expect("binary64 representation fits in 32 bytes");
-    let len = 32 - dst.len();
-    core::str::from_utf8(&out[..len]).expect("ASCII float representation")
+    let len = at;
+    // SAFETY: only ASCII signs, digits, points and exponent markers were written.
+    unsafe { core::str::from_utf8_unchecked(&out[..len]) }
 }
 
 /// CPython's shortest-round-trip spelling with its fixed/scientific cutoff rules.

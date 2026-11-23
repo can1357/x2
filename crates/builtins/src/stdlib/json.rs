@@ -6,7 +6,7 @@
 //! surrogate, and becomes a single `str` (in a one-item tuple, like `CPython`).
 
 use abi::Value;
-use objects::json::{plain, short_escape, narrow_runs};
+use objects::json::{Text, plain, short_escape, narrow_runs};
 use objects::{Exc, Gc, PyResult, Raised, Rt, attribute, int, intern, string, tuple};
 use vm::VmThread;
 
@@ -21,27 +21,19 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 /// separators, or a callback actually writes a surrogate that Rust's `str` cannot hold.
 #[derive(Clone)]
 enum Output {
-    Utf8(String),
+    Utf8(Text),
     Wide(Vec<u32>),
 }
 
 impl Output {
     fn new(capacity: usize) -> Self {
-        Self::Utf8(String::with_capacity(capacity))
+        Self::Utf8(Text::with_capacity(capacity))
     }
 
     #[inline(always)]
     fn ascii(&mut self, bytes: &[u8]) {
-        debug_assert!(bytes.is_ascii());
         match self {
-            Self::Utf8(out) => {
-                // The room is tested here so that the common append does not call `reserve`.
-                if out.capacity() - out.len() < bytes.len() {
-                    out.reserve(bytes.len());
-                }
-                // SAFETY: all callers pass ASCII syntax, digits or checked plain runs.
-                out.push_str(unsafe { core::str::from_utf8_unchecked(bytes) });
-            }
+            Self::Utf8(out) => out.ascii(bytes),
             Self::Wide(out) => out.extend(bytes.iter().copied().map(u32::from)),
         }
     }
@@ -50,14 +42,14 @@ impl Output {
     fn byte(&mut self, byte: u8) {
         debug_assert!(byte.is_ascii());
         match self {
-            Self::Utf8(out) => out.push(char::from(byte)),
+            Self::Utf8(out) => out.byte(byte),
             Self::Wide(out) => out.push(u32::from(byte)),
         }
     }
 
     fn wide(&mut self) -> &mut Vec<u32> {
         if let Self::Utf8(text) = self {
-            *self = Self::Wide(text.chars().map(u32::from).collect());
+            *self = Self::Wide(text.as_str().chars().map(u32::from).collect());
         }
         let Self::Wide(out) = self else {
             unreachable!()
@@ -68,7 +60,7 @@ impl Output {
     fn point(&mut self, c: u32) {
         match self {
             Self::Utf8(out) => match char::from_u32(c) {
-                Some(ch) => out.push(ch),
+                Some(ch) => out.push_char(ch),
                 None => self.wide().push(c),
             },
             Self::Wide(out) => out.push(c),
@@ -85,11 +77,20 @@ impl Output {
         }
     }
 
+    /// `"text"` when `text` needs no escape in any mode; `false`, writing nothing, otherwise.
+    #[inline(always)]
+    fn plain_string(&mut self, text: Gc<string::Str>) -> bool {
+        match self {
+            Self::Utf8(out) => out.plain_string(text),
+            Self::Wide(_) => false,
+        }
+    }
+
     fn append(&mut self, other: &Self) {
         match other {
             Self::Utf8(text) => match self {
-                Self::Utf8(out) => out.push_str(text),
-                Self::Wide(out) => out.extend(text.chars().map(u32::from)),
+                Self::Utf8(out) => out.append(text),
+                Self::Wide(out) => out.extend(text.as_str().chars().map(u32::from)),
             },
             Self::Wide(points) => self.wide().extend_from_slice(points),
         }
@@ -97,7 +98,7 @@ impl Output {
 
     fn finish(self, rt: &mut Rt) -> PyResult<Value> {
         match self {
-            Self::Utf8(text) => string::from_str(rt, &text),
+            Self::Utf8(text) => text.finish(rt),
             Self::Wide(points) => string::from_code_points(rt, &points),
         }
     }
@@ -115,6 +116,9 @@ fn push_u_escape(out: &mut Output, unit: u32) {
 }
 
 fn quote_into(text: Gc<string::Str>, mode: FastEscape, out: &mut Output) {
+    if out.plain_string(text) {
+        return;
+    }
     out.byte(b'"');
     if let Some(bytes) = string::narrow_units(&text) {
         narrow_runs(bytes, |run, special| {

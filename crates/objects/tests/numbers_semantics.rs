@@ -480,6 +480,12 @@ fn float_repr_hex_and_decimal_rounding_match_python() {
         (1e16, "1e+16"),
         (-0.0, "-0.0"),
         (f64::from_bits(1), "5e-324"),
+        (-1.5e-7, "-1.5e-07"),
+        (5e-5, "5e-05"),
+        (1.2345e-5, "1.2345e-05"),
+        (f64::MAX, "1.7976931348623157e+308"),
+        (-2.5e100, "-2.5e+100"),
+        (1.25e16, "1.25e+16"),
     ] {
         assert_eq!(float::repr_text(number), expected);
     }

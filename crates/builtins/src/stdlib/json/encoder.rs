@@ -249,7 +249,7 @@ impl Encode {
         if value.is_int() {
             let mut buffer = [0_u8; 20];
             self.out
-                .ascii(format_i64(value.as_int(), &mut buffer).as_bytes());
+                .ascii(objects::json::format_i64(value.as_int(), &mut buffer));
             return Ok(());
         }
         let exact = int::to_exact(rt, value)?;
@@ -333,7 +333,7 @@ impl Encode {
             dst[..text.len()].copy_from_slice(text.as_bytes());
             text.len()
         }));
-        self.out.ascii(spelling.as_bytes());
+        self.out.ascii(spelling);
     }
 
     /// `encoder_listencode_obj`.
@@ -348,7 +348,7 @@ impl Encode {
         } else if value.is_int() {
             let mut buffer = [0_u8; 20];
             self.out
-                .ascii(format_i64(value.as_int(), &mut buffer).as_bytes());
+                .ascii(objects::json::format_i64(value.as_int(), &mut buffer));
             return Ok(());
         }
         if value.is_none() {
@@ -563,25 +563,6 @@ impl Encode {
 
 fn is_int(rt: &Rt, value: Value) -> bool {
     value.is_int_or_bool() || value.is_bigint() || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
-}
-
-/// The decimal text of `value`, written at the end of `buffer`.
-fn format_i64(value: i64, buffer: &mut [u8; 20]) -> &str {
-    let mut at = buffer.len();
-    let mut magnitude = value.unsigned_abs();
-    loop {
-        at -= 1;
-        buffer[at] = b'0' + (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
-    }
-    if value < 0 {
-        at -= 1;
-        buffer[at] = b'-';
-    }
-    core::str::from_utf8(&buffer[at..]).expect("ASCII digits")
 }
 
 /// `PyAnyDict_CheckExact`: an exact `dict` or `frozendict`, whose items are read directly.

@@ -1,17 +1,15 @@
 //! `JSON.parse` and `JSON.stringify`.
 
-use std::fmt::Write as _;
-
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::json::{self, KEY_SLOTS};
+use objects::json::{self, KEY_SLOTS, Text};
 use objects::tuple::{self, Tuple};
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
 
 use super::collections::{is_map, is_set};
-use super::ops_helpers::{get_prop, lookup_array_index, number_text, set_index};
+use super::ops_helpers::{get_prop, lookup_array_index, set_index};
 use super::{
     add_natives, arg, int_value, is_callable, js_to_number, js_to_string, name, new_str,
     number_value, own_keys, syntax_error, type_error,
@@ -46,21 +44,25 @@ struct Writer {
 }
 
 /// Appends `text` as a JSON string literal.
-fn quote_into(out: &mut String, text: Gc<Str>) {
-    fn point(out: &mut String, c: u32) {
+fn quote_into(out: &mut Text, text: Gc<Str>) {
+    fn point(out: &mut Text, c: u32) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         if let Some(escape) = json::short_escape(c) {
-            out.push('\\');
-            out.push(char::from(escape));
+            out.ascii(&[b'\\', escape]);
         } else if c < 0x20 || (0xd800..=0xdfff).contains(&c) {
-            let _ = write!(out, "\\u{c:04x}");
+            let digit = |shift: u32| HEX[((c >> shift) & 15) as usize];
+            out.ascii(&[b'\\', b'u', digit(12), digit(8), digit(4), digit(0)]);
         } else {
-            out.push(char::from_u32(c).expect("Unicode scalar"));
+            out.push_char(char::from_u32(c).expect("Unicode scalar"));
         }
     }
-    out.push('"');
+    if out.plain_string(text) {
+        return;
+    }
+    out.byte(b'"');
     if let Some(bytes) = string::narrow_units(&text) {
         json::narrow_runs(bytes, |run, c| {
-            out.push_str(run);
+            out.ascii(run.as_bytes());
             if let Some(c) = c { point(out, u32::from(c)); }
         });
     } else {
@@ -72,25 +74,28 @@ fn quote_into(out: &mut String, text: Gc<Str>) {
             point(out, c);
         }
     }
-    out.push('"');
+    out.byte(b'"');
 }
 
 /// These types cannot supply a toJSON hook. No JS execution or VM allocation.
-fn primitive(out: &mut String, value: Value) -> bool {
+fn primitive(out: &mut Text, value: Value) -> bool {
     if value.is_int() {
-        let _ = write!(out, "{}", value.as_int());
+        out.int(value.as_int());
     } else if value.is_float() {
         let f = value.as_f64();
-        if f.is_finite() { out.push_str(number_text(f, &mut [0; 64])); } else { out.push_str("null"); }
+        if f.is_finite() { out.js_number(f); } else { out.ascii(b"null"); }
     } else if let Some(text) = Gc::<Str>::exact(value) {
         quote_into(out, text);
     } else if value.is_none() {
-        out.push_str("null");
+        out.ascii(b"null");
     } else if value.is_bool() {
-        out.push_str(if value.as_bool() { "true" } else { "false" });
+        out.ascii(if value.as_bool() { &b"true"[..] } else { b"false" });
     } else { return false; }
     true
 }
+
+/// Literal templates [`Compact`] has vetted in this traversal.
+const TEMPLATES: usize = 16;
 
 /// Compact encoding with no observable property accesses: ordinary dense arrays,
 /// ordinary data dictionaries, and primitive leaves. No VM safepoint or user code
@@ -101,6 +106,13 @@ struct Compact {
     arrays: bool,
     objects: bool,
     stack: Vec<Value>,
+    /// Key owners of inline literals ([`dict::inline_key_owner`]) whose keys are all
+    /// strings in property order (no array index after another key) without `toJSON`:
+    /// direct mapped by address. Such a dict's keys are exactly its owner's, so a dict
+    /// with a vetted owner needs neither the `toJSON` probe nor the index checks. Nothing
+    /// collects or moves during the traversal, and every owner stays reachable from the
+    /// value being encoded.
+    templates: [Value; TEMPLATES],
 }
 
 impl Compact {
@@ -114,22 +126,33 @@ impl Compact {
             let parent = super::properties::prototype_or_default(rt, d);
             absent(d) && (parent.is_none() || (parent == object && objects))
         });
-        Ok(Self { hook, arrays, objects, stack: Vec::new(), numbers: json::NumberSpellings::default() })
+        Ok(Self {
+            hook,
+            arrays,
+            objects,
+            stack: Vec::new(),
+            numbers: json::NumberSpellings::default(),
+            templates: [Value::UNDEFINED; TEMPLATES],
+        })
     }
 
-    fn emit(&mut self, rt: &Rt, out: &mut String, value: Value) -> bool {
+    const fn template_slot(owner: Value) -> usize {
+        (owner.addr() >> 4) % TEMPLATES
+    }
+
+    fn emit(&mut self, rt: &Rt, out: &mut Text, value: Value) -> bool {
         if value.is_float() {
             let f = value.as_f64();
-            if f.is_finite() && !self.numbers.enabled() {
-                out.push_str(number_text(f, &mut [0; 64]));
-            } else if f.is_finite() {
-                out.push_str(self.numbers.get(f, |n, dst| {
-                    let mut bytes = [0; 64];
-                    let text = number_text(n, &mut bytes);
-                    dst[..text.len()].copy_from_slice(text.as_bytes());
-                    text.len()
+            if !f.is_finite() {
+                out.ascii(b"null");
+            } else if self.numbers.enabled() {
+                out.ascii(self.numbers.get(f, |n, dst| {
+                    // SAFETY: the entry has NUMBER_ROOM bytes.
+                    unsafe { json::write_js_number(n, dst.as_mut_ptr()) }
                 }));
-            } else { out.push_str("null"); }
+            } else {
+                out.js_number(f);
+            }
             return true;
         }
         if primitive(out, value) { return true; }
@@ -137,35 +160,41 @@ impl Compact {
         self.stack.push(value);
         if let Some(list) = Gc::<List>::exact(value) {
             if !self.arrays || list::js_properties(list).is_some() || list::has_holes(list) { return false; }
-            out.push('[');
+            out.byte(b'[');
             // SAFETY: compact encoding neither calls user code nor mutates any object.
             for (i, &item) in unsafe { list::items_slice(&list) }.iter().enumerate() {
-                if i != 0 { out.push(','); }
+                if i != 0 { out.byte(b','); }
                 if !self.emit(rt, out, item) { return false; }
             }
-            out.push(']');
+            out.byte(b']');
         } else if let Some(d) = Gc::<Dict>::exact(value) {
-            if !self.objects || dict::metadata(d).is_some() || dict::lookup_fast(rt, d, self.hook) != Some(None) {
-                return false;
-            }
-            out.push('{');
+            if !self.objects || dict::metadata(d).is_some() { return false; }
+            let owner = dict::inline_key_owner(d);
+            let vetted = owner.is_some_and(|owner| self.templates[Self::template_slot(owner)] == owner);
+            if !vetted && dict::lookup_fast(rt, d, self.hook) != Some(None) { return false; }
+            out.byte(b'{');
             let mut cursor = 0;
             let mut last = None;
             let mut strings = false;
             let mut wrote = false;
             while let Some((key, item)) = dict::next_item(d, &mut cursor) {
                 let Some(text) = Gc::<Str>::exact(key) else { return false };
-                if let Some(i) = super::canonical_index(key).filter(|&i| i < u32::MAX as usize) {
-                    if strings || last.is_some_and(|prev| prev > i) { return false; }
-                    last = Some(i);
-                } else { strings = true; }
-                if wrote { out.push(','); }
+                if !vetted {
+                    if let Some(i) = super::canonical_index(key).filter(|&i| i < u32::MAX as usize) {
+                        if strings || last.is_some_and(|prev| prev > i) { return false; }
+                        last = Some(i);
+                    } else { strings = true; }
+                }
+                if wrote { out.byte(b','); }
                 wrote = true;
                 quote_into(out, text);
-                out.push(':');
+                out.byte(b':');
                 if !self.emit(rt, out, item) { return false; }
             }
-            out.push('}');
+            out.byte(b'}');
+            if let Some(owner) = owner.filter(|_| !vetted) {
+                self.templates[Self::template_slot(owner)] = owner;
+            }
         } else { return false; }
         self.stack.pop();
         true
@@ -174,7 +203,7 @@ impl Compact {
 
 impl Writer {
     /// Serializes `value` found under `key` of `holder`; `false` when it is omitted.
-    fn value(&mut self, rt: &mut Rt, out: &mut String, holder: Value, key: Value, value: Value, indent: &str) -> PyResult<bool> {
+    fn value(&mut self, rt: &mut Rt, out: &mut Text, holder: Value, key: Value, value: Value, indent: &str) -> PyResult<bool> {
         if self.replacer.is_undefined() && primitive(out, value) { return Ok(true); }
         let mut value = value;
         if super::bigint::integer(value).is_some() || !super::ops_helpers::is_primitive(value) {
@@ -201,7 +230,7 @@ impl Writer {
         if primitive(out, value) { return Ok(true); }
         if value.is_bigint() {
             let f = js_to_number(rt, value)?;
-            if f.is_finite() { out.push_str(number_text(f, &mut [0; 64])); } else { out.push_str("null"); }
+            if f.is_finite() { out.js_number(f); } else { out.ascii(b"null"); }
             return Ok(true);
         }
         if self.stack.contains(&value) {
@@ -215,7 +244,7 @@ impl Writer {
             if Gc::<List>::downcast(value).is_some() || Gc::<Tuple>::downcast(value).is_some() {
                 self.array(rt, out, value, &inner, indent)
             } else if is_map(rt, value) || is_set(rt, value) {
-                out.push_str("{}");
+                out.ascii(b"{}");
                 Ok(())
             } else {
                 self.object(rt, out, value, &inner, indent)
@@ -226,17 +255,17 @@ impl Writer {
     }
 
     /// Serializes an array (or tuple).
-    fn array(&mut self, rt: &mut Rt, out: &mut String, value: Value, inner: &str, indent: &str) -> PyResult<()> {
+    fn array(&mut self, rt: &mut Rt, out: &mut Text, value: Value, inner: &str, indent: &str) -> PyResult<()> {
         let items = Gc::<List>::downcast(value);
         let tuple = Gc::<Tuple>::downcast(value);
         let len = items.map_or_else(|| tuple::len(tuple.expect("caller checked tuple")), list::len);
-        out.push('[');
+        out.byte(b'[');
         for index in 0..len {
             if index > 0 {
-                out.push(',');
+                out.byte(b',');
             }
             if !self.gap.is_empty() {
-                out.push('\n');
+                out.byte(b'\n');
                 out.push_str(inner);
             }
             let key = int_value(index as i64);
@@ -246,19 +275,19 @@ impl Writer {
                 None => tuple::item(tuple.expect("caller checked tuple"), index),
             };
             if !self.value(rt, out, value, key, item, inner)? {
-                out.push_str("null");
+                out.ascii(b"null");
             }
         }
         if len > 0 && !self.gap.is_empty() {
-            out.push('\n');
+            out.byte(b'\n');
             out.push_str(indent);
         }
-        out.push(']');
+        out.byte(b']');
         Ok(())
     }
 
     /// Serializes an object's own enumerable properties.
-    fn object(&mut self, rt: &mut Rt, out: &mut String, value: Value, inner: &str, indent: &str) -> PyResult<()> {
+    fn object(&mut self, rt: &mut Rt, out: &mut Text, value: Value, inner: &str, indent: &str) -> PyResult<()> {
         let keys = match self.allow {
             Some(allow) => allow,
             None => own_keys(rt, value)?,
@@ -269,28 +298,28 @@ impl Writer {
         })
     }
 
-    fn object_keys(&mut self, rt: &mut Rt, out: &mut String, value: Value, inner: &str, indent: &str, keys: Gc<List>) -> PyResult<()> {
-        out.push('{');
+    fn object_keys(&mut self, rt: &mut Rt, out: &mut Text, value: Value, inner: &str, indent: &str, keys: Gc<List>) -> PyResult<()> {
+        out.byte(b'{');
         let mut wrote = false;
         for index in 0..list::len(keys) {
             let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
             let item = get_prop(rt, value, key)?;
             let start = out.len();
-            if wrote { out.push(','); }
-            if !self.gap.is_empty() { out.push('\n'); out.push_str(inner); }
+            if wrote { out.byte(b','); }
+            if !self.gap.is_empty() { out.byte(b'\n'); out.push_str(inner); }
             let key_text = js_to_string(rt, key)?;
             quote_into(out, Gc::<Str>::exact(key_text).expect("ToString returns a string"));
-            out.push(':');
-            if !self.gap.is_empty() { out.push(' '); }
+            out.byte(b':');
+            if !self.gap.is_empty() { out.byte(b' '); }
             if self.value(rt, out, value, key, item, inner)? {
                 wrote = true;
             } else { out.truncate(start); }
         }
         if wrote && !self.gap.is_empty() {
-            out.push('\n');
+            out.byte(b'\n');
             out.push_str(indent);
         }
-        out.push('}');
+        out.byte(b'}');
         Ok(())
     }
 }
@@ -365,9 +394,9 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             String::new()
         };
         let value = arg(args, 0);
-        let mut out = String::new();
+        let mut out = Text::default();
         if replacer.is_undefined() && allow.is_none() && gap.is_empty() {
-            if Compact::new(rt)?.emit(rt, &mut out, value) { return new_str(rt, &out); }
+            if Compact::new(rt)?.emit(rt, &mut out, value) { return out.finish(rt); }
             out.clear();
         }
         let mut writer = Writer { stack: Vec::new(), gap, replacer, allow };
@@ -377,7 +406,7 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
         if writer.value(rt, &mut out, holder, empty, value, "")? {
             if encoded_gap {
-                let mut chars = out.chars();
+                let mut chars = out.as_str().chars();
                 let mut points = Vec::new();
                 while let Some(c) = chars.next() {
                     points.push(if c == '\0' {
@@ -387,7 +416,7 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 }
                 return string::from_code_points(rt, &points);
             }
-            return new_str(rt, &out);
+            return out.finish(rt);
         }
         Ok(Value::UNDEFINED)
     })
