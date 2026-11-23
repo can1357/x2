@@ -95,6 +95,8 @@ class Sequence {
     startedAt = 0;
     maybeSkip = false;
     info: RunningTest;
+    /** The values this sequence threw, for the JUnit report. */
+    thrown: Dynamic[] = [];
 
     constructor(
         readonly first: Node | undefined,
@@ -444,8 +446,6 @@ function testCompleted(sequence: Sequence, entry: Entry, elapsedNs: number, fail
             beforePrint();
             const dim = basic === "todo" ? !runner.runTodo : basic === "skip" || basic === "pending";
             line = statusText(result, colors) + testLine(result, sequence, entry, elapsedNs, dim);
-        } else if (quiet) {
-            testLineSideEffects(result, sequence);
         }
     }
     writeErr(line);
@@ -490,13 +490,6 @@ function testCompleted(sequence: Sequence, entry: Entry, elapsedNs: number, fail
     summary.expectations += sequence.info.expectCalls;
 }
 
-/** The assertion-count errors are printed even when the line itself is not (agent mode). */
-function testLineSideEffects(result: Result, sequence: Sequence): void {
-    if (result === "fail_assertion_count" || result === "fail_has_assertions") {
-        testLine(result, sequence, (sequence.test ?? sequence.first)?.entry as Entry, 0, false);
-    }
-}
-
 /** One file's execution (Bun's `BunTest` stepping plus `Execution`). */
 export class FileExecution {
     groups: Group[] = [];
@@ -506,8 +499,6 @@ export class FileExecution {
     inRunLoop = false;
     timer: Dynamic = undefined;
     timerDeadline = 0;
-    /** The values the running sequence threw, for the JUnit report. */
-    thrown: Dynamic[] = [];
     private finished!: () => void;
     readonly done: Promise<void>;
 
@@ -806,13 +797,11 @@ export class FileExecution {
         const failed = isFail(sequence.result);
         if (failed && sequence.retryLeft > 0) {
             sequence.retryLeft--;
-            this.thrown = [];
             this.resetSequence(sequence);
             return;
         }
         if (!failed && sequence.repeatLeft > 0) {
             sequence.repeatLeft--;
-            this.thrown = [];
             this.resetSequence(sequence);
             return;
         }
@@ -831,6 +820,7 @@ export class FileExecution {
         sequence.executing = false;
         sequence.startedAt = 0;
         sequence.maybeSkip = false;
+        sequence.thrown = [];
         sequence.info = newInfo(sequence.test?.entry ?? sequence.first?.entry, sequence.file);
         resetSnapshotCounts();
     }
@@ -851,16 +841,14 @@ export class FileExecution {
         }
         const first = sequence.first;
         if (first !== undefined && (sequence.test !== undefined || sequence.result !== "pass")) {
-            testCompleted(sequence, (sequence.test ?? first).entry, elapsedNs, this.thrown);
+            testCompleted(sequence, (sequence.test ?? first).entry, elapsedNs, sequence.thrown);
         }
-        this.thrown = [];
     }
 
-    /** `Execution::handle_uncaught_exception`. */
-    private executionUncaught(data: Data): "hide" | "show" | "between" {
-        const current = this.validSequence(data);
-        if (current === undefined) return "between";
-        const [sequence] = current;
+    /** `Execution::handle_uncaught_exception` for an error of `sequence` (`undefined`: of
+     * no running sequence). */
+    private executionUncaught(sequence: Sequence | undefined): "hide" | "show" | "between" {
+        if (sequence === undefined) return "between";
         sequence.maybeSkip = true;
         if (sequence.active !== sequence.test) {
             if (sequence.result === "pending") sequence.result = "fail";
@@ -882,16 +870,18 @@ export class FileExecution {
     /** `BunTest::on_uncaught_exception`. */
     onUncaught(error: Dynamic, isRejection: boolean, data: Data): void {
         let status: "hide" | "show" | "between" | "describe";
+        let sequence: Sequence | undefined;
         if (this.file.phase === "collection") {
             this.file.active.failed = true;
             status = "describe";
         } else if (this.file.phase === "execution") {
-            status = this.executionUncaught(data);
+            sequence = this.validSequence(data)?.[0];
+            status = this.executionUncaught(sequence);
         } else {
             status = "between";
         }
         if (status === "hide") return;
-        printUncaught(error, status !== "show", status === "show" ? this : undefined, !isRejection);
+        printUncaught(error, status !== "show", status === "show" ? sequence?.thrown : undefined, !isRejection);
     }
 
     /** `run_test_callback`: calls `callback`; returns `data` when it completed synchronously,
@@ -998,9 +988,10 @@ export function setCurrentExecution(execution: FileExecution | undefined): void 
 }
 
 /** Prints an uncaught error, inside the "Unhandled error between tests" frame when it does
- * not belong to a test (and counts it). A test callback's synchronous throw prints without
- * the error's own properties, as Bun prints the exception it catches there. */
-export function printUncaught(error: Dynamic, between: boolean, execution: FileExecution | undefined, sync = false): void {
+ * not belong to a test (and counts it); `thrown` is the failing test's record of its errors
+ * for the JUnit report. A test callback's synchronous throw prints without the error's own
+ * properties, as Bun prints the exception it catches there. */
+export function printUncaught(error: Dynamic, between: boolean, thrown: Dynamic[] | undefined, sync = false): void {
     beforePrint();
     const colors = state.colors;
     const options = { hiddenRoot: reporter.hiddenRoot, githubWorkspace: state.githubWorkspace };
@@ -1013,7 +1004,7 @@ export function printUncaught(error: Dynamic, between: boolean, execution: FileE
     }
     writeErr(text);
     if (between) writeErr(prettyFmt("<r><d>-------------------------------<r>\n\n", colors));
-    execution?.thrown.push(error);
+    thrown?.push(error);
 }
 
 /** Bun's `on_unhandled_rejection` / uncaught-exception path while a file runs: the error
