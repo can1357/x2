@@ -13,7 +13,9 @@
 import * as builtins from "py:builtins";
 import { formatError } from "internal:bun/print-error";
 import { prettyFmt } from "internal:bun/pretty-fmt";
-import { promiseState } from "internal:bun-test-native";
+import { isBodyUsed } from "internal:fetch/body";
+import { responseInternal } from "internal:fetch/response";
+import { promiseStatus } from "internal:bun-test-native";
 import { isMockFunction } from "internal:bun/test/mock";
 import { timerInfo } from "internal:bun/test/timers";
 import { isProxy } from "internal:types";
@@ -211,7 +213,7 @@ function isNativeSource(source: string): boolean {
 }
 
 /** Whether `fn` can be called with `new` (`JSValue::isConstructor`). */
-function isConstructor(fn: unknown): boolean {
+export function isConstructor(fn: unknown): boolean {
     if (typeof fn !== "function") return false;
     try {
         Reflect.construct(String, [], fn as Dynamic);
@@ -656,9 +658,10 @@ function printAsymmetricMatcher(f: MatcherPrinter, value: unknown): boolean {
             break;
         }
         case "custom": {
-            // `ExpectCustomAsymmetricMatcher::custom_print` writes what the matcher's
-            // `toAsymmetricMatcher` returns and still reports "not printed", so the default
-            // print follows it.
+            // `ExpectCustomAsymmetricMatcher::custom_print`: when the matcher has a callable
+            // `toAsymmetricMatcher`, Bun calls the matcher itself (not that function) with the
+            // captured arguments and writes the result's string, then reports "not printed", so
+            // the default print follows it (Bun 1.4.4 prints `[object Object]myMatch [ 3 ]`).
             const toAsymmetric = info.matcher?.toAsymmetricMatcher;
             if (typeof toAsymmetric === "function") {
                 try {
@@ -695,17 +698,14 @@ function toInt32(value: unknown): number {
 
 // ───────────────────────────── web objects ─────────────────────────────
 
-/**
- * Method a `Request`/`Response` implementation may carry under this symbol to describe its body
- * the way Bun's printers see it (`Body::Value`): the byte length of a buffered body, the `Blob`
- * it wraps, or the `ReadableStream` of a streaming one. Without it only `bodyUsed` prints.
- */
-export const bodyFormatInfo: unique symbol = Symbol("bun:test body format info");
-
-/** What `bodyFormatInfo` reports. */
-export interface BodyFormatInfo {
-    /** Byte length of a body held in memory (Bun's `InternalBlob`/`WTFStringImpl`). */
+/** A body the way Bun's printers see it (`Body::Value`). */
+interface BodyFormatInfo {
+    /** The size the header shows (`Body::Value::size`): 0 for an empty, used or streaming body;
+     * `undefined` when the value has no body record. */
     size?: number;
+    /** Byte length of a string or bytes held in memory (Bun's `WTFStringImpl`/`InternalBlob`),
+     * printed as a `Blob` of that size. */
+    memory?: number;
     /** The `Blob` the body wraps. */
     blob?: unknown;
     /** The stream of a body that is still streaming. */
@@ -737,9 +737,28 @@ export function formatSize(bytes: number): string {
     return `${value.toFixed(precision)} ${suffix}B`;
 }
 
+/** Reads the Fetch body record of a `Response` without consuming it: `Empty` and `Used` show
+ * size 0 only, `Locked` its stream, a `Blob` the blob, and a string or bytes their size (Bun's
+ * `WTFStringImpl`/`InternalBlob`). */
 function bodyInfo(value: Dynamic): BodyFormatInfo {
-    const describe = value[bodyFormatInfo];
-    return typeof describe === "function" ? (describe.call(value) ?? {}) : {};
+    const response = responseInternal(value);
+    if (response === undefined) return {};
+    const body = response.body;
+    if (body === null || isBodyUsed(body)) return { size: 0 };
+    if (body.stream !== null) return { size: 0, stream: body.stream.object };
+    const source = body.source;
+    switch (source.kind) {
+        case "text": {
+            const size = new TextEncoder().encode(source.text).length;
+            return { size, memory: size };
+        }
+        case "bytes":
+            return { size: source.bytes.length, memory: source.bytes.length };
+        case "blob":
+            return { size: source.blob.size, blob: source.blob.object };
+        default:
+            return { size: 0 };
+    }
 }
 
 /** Bun `blob::write_format_for_size`. */
@@ -838,11 +857,11 @@ function writeBody(f: WebFormatter, owner: Dynamic, body: BodyFormatInfo): void 
         f.out += "\n";
         f.writeIndent();
         writeBlob(f, body.blob);
-    } else if (body.size !== undefined) {
+    } else if (body.memory !== undefined) {
         f.printComma();
         f.out += "\n";
         f.writeIndent();
-        writeBlobForSize(f, false, body.size);
+        writeBlobForSize(f, false, body.memory);
     } else if (body.stream !== undefined) {
         f.printComma();
         f.out += "\n";
@@ -882,10 +901,10 @@ function writeRequest(f: WebFormatter, request: Dynamic): void {
             f.out += "\n";
             f.writeIndent();
             writeBlob(f, body.blob);
-        } else if (body.size !== undefined) {
+        } else if (body.memory !== undefined) {
             f.out += "\n";
             f.writeIndent();
-            writeBlobForSize(f, false, body.size);
+            writeBlobForSize(f, false, body.memory);
         } else if (body.stream !== undefined) {
             f.out += "\n";
             f.writeIndent();
@@ -2029,13 +2048,6 @@ const ObjectPrototype = Object.prototype;
 const FunctionPrototype = Function.prototype;
 
 /**
- * JSC `JSValue::forEachProperty` as Bun's console formatter walks it: the own properties
- * (enumerable or not) in order, then — while a level yields anything, or always when the object
- * is not a plain fast-enumerable one — the properties of up to five prototypes before
- * `Object.prototype`/`Function.prototype`, each name once; `constructor`, `__proto__` and
- * `Symbol.toStringTag` are skipped.
- */
-/**
  * The members of WebCore's `Event.prototype` in the order Bun's walk meets them (attributes,
  * operations, constants); an `Event`'s only own property is `isTrusted`.
  */
@@ -2063,6 +2075,13 @@ const EVENT_MEMBERS = [
     "BUBBLING_PHASE",
 ];
 
+/**
+ * JSC `JSValue::forEachProperty` as Bun's console formatter walks it: the own properties
+ * (enumerable or not) in order, then — while a level yields anything, or always when the object
+ * is not a plain fast-enumerable one — the properties of up to five prototypes before
+ * `Object.prototype`/`Function.prototype`, each name once; `constructor`, `__proto__` and
+ * `Symbol.toStringTag` are skipped.
+ */
 function consoleProperties(value: Dynamic): ConsoleProperty[] {
     if (isDomWrapper(value)) return [];
     if (isEvent(value)) {
@@ -2161,11 +2180,6 @@ function getObjectName(value: Dynamic): string | undefined {
     if (name !== "Object") return name;
     if (Object.getPrototypeOf(value) === null) return "[Object: null prototype]";
     return undefined;
-}
-
-/** `[state, result]` of a promise (`0` pending, `1` fulfilled, `2` rejected). */
-function promiseStatus(promise: unknown): number {
-    return (promiseState(promise) as [number, unknown])[0];
 }
 
 /** Options of `inspect`. */
@@ -3321,12 +3335,6 @@ function isValidUtf8(bytes: Uint8Array): boolean {
 }
 
 /**
- * Bun's console formatter for one value — what `Bun.inspect(value)` and `console.log` print and
- * what matcher messages show for received/expected values (`make_formatter`: quoted strings,
- * depth 8). Objects print one property per line, arrays inline until a line gets long, maps as
- * `Map(n) { key: value }`, errors as Bun's error report.
- */
-/**
  * A thrown value as Bun reports it outside a test callback's synchronous body (rejections,
  * uncaught errors, a file that fails to load): [`formatError`] with the error's own properties,
  * or the value itself for a non-error.
@@ -3339,6 +3347,12 @@ export function formatThrown(
     return new ConsoleFormatter(colors).thrown(value, options);
 }
 
+/**
+ * Bun's console formatter for one value — what `Bun.inspect(value)` and `console.log` print and
+ * what matcher messages show for received/expected values (`make_formatter`: quoted strings,
+ * depth 8). Objects print one property per line, arrays inline until a line gets long, maps as
+ * `Map(n) { key: value }`, errors as Bun's error report.
+ */
 export function inspect(value: unknown, options: InspectOptions = {}): string {
     const formatter = new ConsoleFormatter(options.colors === true);
     formatter.quoteStrings = options.quoteStrings === true;

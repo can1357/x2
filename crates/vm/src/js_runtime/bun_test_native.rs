@@ -6,6 +6,10 @@
 //!   synchronously (`JSPromise::status`). Reading a rejected promise marks it handled, as
 //!   Bun's `set_handled` does, so the host does not also report it as unhandled. A value that
 //!   is not a promise reads as fulfilled with itself.
+//! - `promiseStatus(p)`: the state code alone (`0` pending, `1` fulfilled, `2` rejected),
+//!   read without marking a rejection handled: the formatter prints `<rejected>` for a
+//!   promise without taking its unhandled-rejection report away. A value that is not a
+//!   promise reads as fulfilled.
 //! - `setDateNow(ms)`: what `Date.now()`, `new Date()` and `Date()` read on this thread from
 //!   now on (Bun's `JSGlobalObject::overridenDateNow`, written by `setSystemTime` and the fake
 //!   timers); `NaN` or a non-number restores the real clock. `Date` stays the same object,
@@ -42,6 +46,15 @@ static PROMISE_STATE_SIG: NativeSig = NativeSig {
         .union(SigEffects::THROWS),
 };
 
+/// `promiseStatus` only reads the promise's state.
+static PROMISE_STATUS_SIG: NativeSig = NativeSig {
+    entry: promise_status_typed as *const (),
+    thread: true,
+    args: &[SigArg::Value],
+    ret: SigRet::I32,
+    effects: SigEffects::READS,
+};
+
 /// `setDateNow` writes this thread's clock override, which `Date` reads.
 static SET_DATE_NOW_SIG: NativeSig = NativeSig {
     entry: set_date_now_typed as *const (),
@@ -72,6 +85,7 @@ pub(crate) fn bun_test_aliases() -> bool {
 
 static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("promiseState", NativeFn::JsOneArg(promise_state)).with_sig(&PROMISE_STATE_SIG),
+    MethodDef::method("promiseStatus", NativeFn::JsOneArg(promise_status)).with_sig(&PROMISE_STATUS_SIG),
     MethodDef::method("setDateNow", NativeFn::JsOneArg(set_date_now)).with_sig(&SET_DATE_NOW_SIG),
     MethodDef::method("setBunTestAliases", NativeFn::JsOneArg(set_bun_test_aliases))
         .with_sig(&SET_BUN_TEST_ALIASES_SIG),
@@ -94,26 +108,47 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
     Ok(value)
 }
 
-/// `[state, result]` of `p` (see the module documentation).
-fn state_pair(rt: &mut Rt, p: Value) -> PyResult<Value> {
+/// The state code of `p`: `0` pending, `1` fulfilled (or not a promise), `2` rejected.
+fn status_code(rt: &Rt, p: Value) -> i32 {
     if !promise::is_promise(rt, p) {
-        return list::from_slice(rt, &[Value::int(1).expect("small ints are immediate"), p]);
+        return 1;
     }
-    let code = match promise::state(rt, p) {
+    match promise::state(rt, p) {
         promise::PromiseState::Pending => 0,
         promise::PromiseState::Fulfilled => 1,
-        promise::PromiseState::Rejected => {
+        promise::PromiseState::Rejected => 2,
+    }
+}
+
+/// `[state, result]` of `p`, marking a rejected promise handled (see the module documentation).
+fn state_pair(rt: &mut Rt, p: Value) -> PyResult<Value> {
+    let code = status_code(rt, p);
+    let result = if promise::is_promise(rt, p) {
+        if code == 2 {
             promise::mark_handled(rt, p);
-            2
         }
+        promise::result(rt, p)
+    } else {
+        p
     };
-    let result = promise::result(rt, p);
-    let code = Value::int(code).expect("small ints are immediate");
+    let code = Value::int(i64::from(code)).expect("small ints are immediate");
     list::from_slice(rt, &[code, result])
 }
 
 fn promise_state(rt: &mut Rt, _: Value, p: Value) -> PyResult<Value> {
     state_pair(rt, p)
+}
+
+fn promise_status(rt: &mut Rt, _: Value, p: Value) -> PyResult<Value> {
+    Ok(Value::int(i64::from(status_code(rt, p))).expect("small ints are immediate"))
+}
+
+/// The typed entry of `promiseStatus`: the same as the boxed body.
+extern "C" fn promise_status_typed(th: *mut Thread, p: Value) -> i32 {
+    // SAFETY: compiled code passes the running VM thread, which no other reference uses
+    // during the call.
+    let vm = unsafe { VmThread::from_thread(th) };
+    status_code(&vm.rt, p)
 }
 
 fn wait_for_promise(rt: &mut Rt, _: Value, p: Value) -> PyResult<Value> {
