@@ -1,22 +1,53 @@
-"""Interpreter side of micro_worker: no benchmark data travels over stdin or stdout."""
+"""Interpreter side of micro_worker: no benchmark data travels over stdin or stdout.
+
+x2 runs JavaScript and TypeScript programs here too, as ``x2 FILE`` does: compiled by its
+``TsFileLoader`` and executed with the JS globals as builtins.
+"""
 
 import builtins
 import posix
 import sys
 import time
 
+TS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 
-def measure(source, path, clock):
-    """Time compilation and execution in a fresh script namespace using the requested clock."""
+
+def ts_runtime():
+    """x2's ``TsFileLoader`` class and the JS globals, taken from importing an empty script."""
+    import importlib.machinery
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        open(f"{directory}/_micro_globals.js", "w").close()
+        spec = importlib.machinery.PathFinder.find_spec("_micro_globals", [directory])
+        if spec is None:
+            raise ImportError(f"{sys.implementation.name} cannot import JavaScript")
+        module = type(sys)(spec.name)
+        spec.loader.exec_module(module)
+    return type(spec.loader), module.__builtins__
+
+
+def measure(source, path, clock, ts):
+    """Time compilation and execution in a fresh script namespace using the requested clock.
+
+    ``ts`` is ``ts_runtime()`` for a JavaScript or TypeScript program, whose loader compiles the
+    file at ``path`` (holding ``source``), else None.
+    """
     main = type(sys)("__main__")
     main.__file__ = path
-    main.__loader__ = type(__loader__)("__main__", path)
-    main.__builtins__ = builtins
+    if ts:
+        loader, main.__builtins__ = ts
+        main.__loader__ = loader("__main__", path)
+    else:
+        main.__loader__ = type(__loader__)("__main__", path)
+        main.__builtins__ = builtins
     sys.modules["__main__"] = main
     namespace = main.__dict__
 
     start = clock()
-    code = compile(source, path, "exec", dont_inherit=True)
+    if ts:
+        code = main.__loader__.get_code("__main__")
+    else:
+        code = compile(source, path, "exec", dont_inherit=True)
     compiled = clock()
     try:
         try:
@@ -38,6 +69,7 @@ def serve():
         import multiprocessing
         multiprocessing.set_start_method(start_method)
     clock = time.process_time_ns if metric == "cpu" else time.perf_counter_ns
+    ts = ts_runtime() if path.lower().endswith(TS_SUFFIXES) else None
     search_path = [path.rpartition("/")[0] or "/", *sys.path[1:]]
     argv = [path, *args]
     orig_argv = [*sys.orig_argv[:-len(sys.argv)], *argv]
@@ -54,7 +86,7 @@ def serve():
             sys.path = search_path.copy()
             sys.stdin, sys.stdout, sys.stderr = stdio
             posix.chdir(cwd)
-            parse_ns, eval_ns = measure(source, path, clock)
+            parse_ns, eval_ns = measure(source, path, clock, ts)
             sys.modules["__main__"] = worker_main
             # Flush the real output descriptors even if the program replaced sys.stdout/stderr.
             for stream in (*stdio[1:], sys.stdout, sys.stderr):

@@ -1,18 +1,29 @@
-"""Live table of micro-benchmarks: x2 against the pinned CPython, filled in as results arrive.
+"""Live table of micro-benchmarks: x2 against the pinned CPython and node, filled in as results arrive.
 
-Usage: micro.py [NAME|PATH ...] [--plb] [--impls oracle,match,threaded] [--x2 PATH]
-                [--runs N] [--metric cpu|wall] [--timeout S]
+Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--plb] [--impls oracle,match,threaded] [--x2 PATH]
+                [--runs N | --fast] [--metric cpu|wall] [--timeout S]
 
-NAME is a snippet in ``bench/micro/`` (``call`` for ``bench/micro/call.py``) or a kernel in
-``bench/``; PATH is any program. Default: every snippet in ``bench/micro/`` except those in
-``NOT_DEFAULT`` (still runnable by name). With ``--plb``,
-run the pinned Programming Language Benchmarks Python suite instead. Positional names then
-select upstream problems or variants (``nbody`` or ``nbody/2``); no names selects the full suite.
+``--lang`` (default ``py``) picks the languages: ``py`` (``.py``), ``js`` (``.js``) and ``ts``
+(``.ts``). NAME is a snippet in ``bench/micro/`` (``call`` for ``bench/micro/call.py``, and
+``bench/micro/call.js`` with ``--lang=py,js``) or a kernel in ``bench/``, found in each language
+that has it; ``call.js`` names the JavaScript one alone. PATH is any program, run in the language
+of its suffix. Default: every snippet of those languages in ``bench/micro/`` except those in
+``NOT_DEFAULT`` (still runnable by name). With ``--plb``, run the pinned Programming Language
+Benchmarks suites of those languages (``py`` and ``js``) instead. Positional names then select
+upstream problems or variants (``nbody`` or ``nbody/2``); no names selects the full suites.
+
+The oracle column runs Python under the pinned CPython and JavaScript and TypeScript under
+``node`` from PATH, as ``node FILE`` would: a CommonJS module, TypeScript with its types
+stripped. x2 runs every language as ``x2 FILE`` does. With several languages, rows are grouped
+by language and named with its suffix (``call.py``, ``call.js``), and each language gets its own
+``frontend`` and ``geomean`` rows: a summary never mixes two references.
 
 For each program, one worker per implementation receives the source bytes. After a correctness
-check, the workers take turns compiling and executing the source ``--runs`` more times, each
-time in a fresh ``__main__`` namespace. Each worker times ``compile`` (parse + bytecode
-compilation) and ``exec`` separately. Each program row shows its best execution time. The
+check, the workers take turns compiling and executing the source ``--runs`` more times (one with
+``--fast``: quicker, less precise), each time in a fresh ``__main__`` namespace (a fresh module
+function under node). Each worker times compilation (parse + bytecode compilation; x2 re-reads
+JavaScript and TypeScript files) and execution separately; node's execution lasts until its event
+loop drains. Each program row shows its best execution time. The
 ``frontend`` row sums the best compilation times across programs; its multiplier compares
 those totals. The geometric mean compares execution alone. Both phases default to process CPU time;
 ``--metric wall`` uses elapsed time. Neither clock includes interpreter startup or worker IPC.
@@ -33,17 +44,18 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
 import bench
 import oracle
-from micro_worker import Program, Sample, Worker, WorkerError
+from micro_worker import LANGS, NODE, REFERENCE, Program, Sample, Worker, WorkerError
 
 MICRO = bench.BENCH / "micro"
 # Snippets bound by the OS or memory system rather than the interpreter, so their ratio says
@@ -109,7 +121,8 @@ class Row:
 class Board:
     """What the table shows. The runner updates it and the display draws it, both under ``lock``.
 
-    ``impls[0]`` is the oracle for the evaluation ratios.
+    ``impls[0]`` is the oracle column, run by each row's reference interpreter (``REFERENCE``)
+    and dividing the evaluation ratios.
     """
 
     impls: list[bench.Impl]
@@ -124,9 +137,15 @@ class Board:
     started: float = field(default_factory=time.monotonic)
     lock: threading.Lock = field(default_factory=threading.Lock)
     built: datetime = field(init=False)
+    langs: list[str] = field(init=False)
+    references: list[str] = field(init=False)
+    versus: str = field(init=False)
 
     def __post_init__(self) -> None:
         self.built = datetime.fromtimestamp(self.x2.stat().st_mtime)
+        self.langs = list(dict.fromkeys(row.program.lang for row in self.rows))
+        self.references = list(dict.fromkeys(REFERENCE[lang] for lang in self.langs))
+        self.versus = " and ".join(map(reference_version, self.references))
 
     def fail(self, row: Row, column: int, short: str, problem: str) -> None:
         """Mark a cell failed with ``short`` and report ``problem`` after the table."""
@@ -134,16 +153,21 @@ class Board:
         self.problems.append(problem)
 
     def ratio(self, row: Row, column: int) -> float | None:
-        """CPython's best evaluation time divided by x2's, if both are nonzero."""
+        """The reference's best evaluation time divided by x2's, if both are nonzero."""
         base, mine = row.cells[0], row.cells[column]
         if base.error or mine.error or not base.eval_ns or not mine.eval_ns:
             return None
         return base.eval_ns / mine.eval_ns
 
+    def summary(self, title: str, lang: str) -> str:
+        """A summary row's name: ``frontend``, or ``frontend js`` when the table holds several languages."""
+        return f"{title} {lang}" if len(self.langs) > 1 else title
+
     @property
     def name_width(self) -> int:
         """Width of the first column: the longest program name or title."""
-        return max(len("frontend"), *(len(row.program.name) for row in self.rows))
+        return max(len("frontend"), *(len(self.summary("frontend", lang)) for lang in self.langs),
+                   *(len(row.program.name) for row in self.rows))
 
     @property
     def ratio_width(self) -> int:
@@ -151,7 +175,7 @@ class Board:
         return RATIO_WIDTH + (2 + 2 * self.bar_half if self.bar_half else 0)
 
     def widths(self) -> list[int]:
-        """Content widths: program, CPython, one column per x2 implementation, and progress."""
+        """Content widths: program, reference, one column per x2 implementation, and progress."""
         x2 = TIME_WIDTH + 1 + self.ratio_width
         return [self.name_width, TIME_WIDTH, *[x2] * (len(self.impls) - 1), PROGRESS_WIDTH]
 
@@ -185,10 +209,12 @@ class Board:
         s = self.style
         when = self.built.strftime("%H:%M" if self.built.date() == datetime.now().date() else "%Y-%m-%d %H:%M")
         metric = "CPU time (user + system)" if self.metric == "cpu" else "wall time"
-        title = s(f" x2 vs CPython {oracle.pin()}", BOLD) + s(
+        title = s(f" x2 vs {self.versus}", BOLD) + s(
             f" · {metric}, best of {self.runs} · {oracle.rel(self.x2)} built {when}", DIM)
-        legend = s(" programs = eval · frontend = Σ best parse+compile · × = CPython ÷ x2", DIM)
-        header = [s("program".ljust(self.name_width), BOLD), s("cpython".rjust(TIME_WIDTH), BOLD)]
+        references = "/".join(self.references)
+        legend = s(f" programs = eval · frontend = Σ best parse+compile · × = {references} ÷ x2", DIM)
+        reference = self.references[0] if len(self.references) == 1 else "reference"
+        header = [s("program".ljust(self.name_width), BOLD), s(reference.rjust(TIME_WIDTH), BOLD)]
         for impl in self.impls[1:]:
             text = s(label(impl).rjust(TIME_WIDTH + 1 + RATIO_WIDTH), BOLD)
             if half := self.bar_half:
@@ -260,27 +286,42 @@ class Board:
         return s("▰" * filled, CYAN) + s("▱" * (PROGRESS_WIDTH - filled), DIM)
 
     def foot(self) -> list[str]:
-        """Suite frontend totals over identical inputs; execution geomeans exclude the frontend row."""
+        """Per language, suite frontend totals over identical inputs, then execution geomeans, which
+        exclude the frontend rows; never one summary over two reference interpreters."""
+        frontends, geomeans = [], []
+        for lang in self.langs:
+            rows = [row for row in self.rows if row.program.lang == lang]
+            frontends.append(self.frontend_line(rows, self.summary("frontend", lang)))
+            geomeans.append(self.geomean_line(rows, self.summary("geomean", lang)))
+        finished = sum(row.done for row in self.rows)
+        return [*frontends, self.rule("├", "┼", "┤"), *geomeans, self.rule("└", "┴", "┘"), self.status(finished)]
+
+    def frontend_line(self, rows: list[Row], name: str) -> str:
+        """Best compilation times of the finished ``rows``, summed per implementation."""
         s = self.style
-        finished = [row for row in self.rows if row.done]
+        finished = [row for row in rows if row.done]
         totals = [frontend_total(finished, i) for i in range(len(self.impls))]
         times = [duration(ns).rjust(TIME_WIDTH) if ns is not None else
                  s(("✗ missing" if finished else "·").rjust(TIME_WIDTH), RED if finished else DIM)
                  for ns in totals]
         base = totals[0]
         ratios = [base / ns if base and ns else None for ns in totals[1:]]
-        count = f"{len(finished)}/{len(self.rows)}".ljust(PROGRESS_WIDTH)
-        frontend = self.result_line(s("frontend".ljust(self.name_width), BOLD), times, ratios,
-                                    s(count, DIM), final=len(finished) == len(self.rows))
+        count = f"{len(finished)}/{len(rows)}".ljust(PROGRESS_WIDTH)
+        return self.result_line(s(name.ljust(self.name_width), BOLD), times, ratios, s(count, DIM),
+                                final=len(finished) == len(rows))
+
+    def geomean_line(self, rows: list[Row], name: str) -> str:
+        """Geometric mean of the evaluation ratios of finished ``rows``, with how many it covers."""
+        s = self.style
+        finished = [row for row in rows if row.done]
         counts = [" " * TIME_WIDTH]
         means = []
         for column in range(1, len(self.impls)):
             valid = [ratio for row in finished if (ratio := self.ratio(row, column)) is not None]
             counts.append(s(f"n={len(valid)}".rjust(TIME_WIDTH), DIM))
             means.append(bench.geomean(valid) if valid else None)
-        geomean = self.result_line(s("geomean".ljust(self.name_width), BOLD), counts, means,
-                                   " " * PROGRESS_WIDTH, final=True)
-        return [frontend, self.rule("├", "┼", "┤"), geomean, self.rule("└", "┴", "┘"), self.status(len(finished))]
+        return self.result_line(s(name.ljust(self.name_width), BOLD), counts, means,
+                                " " * PROGRESS_WIDTH, final=True)
 
     def status(self, finished: int) -> str:
         """Progress, elapsed time and machine load, with a warning when the machine is busy."""
@@ -382,6 +423,16 @@ def clip(line: str, columns: int) -> str:
     return "".join(kept)
 
 
+def reference_version(reference: str) -> str:
+    """``CPython 3.15.2`` or ``node v26.2.0``; dies when node is needed but not on PATH."""
+    if reference == "cpython":
+        return f"CPython {oracle.pin()}"
+    if NODE is None:
+        oracle.die("JavaScript and TypeScript programs are checked and timed against node, which is not on PATH")
+    found = subprocess.run([NODE, "--version"], capture_output=True, text=True, check=False)
+    return f"node {found.stdout.strip()}"
+
+
 def label(impl: bench.Impl) -> str:
     """Column title: ``cpython``, ``x2``, ``x2 match`` or ``x2 threaded``."""
     if impl.is_oracle:
@@ -427,23 +478,36 @@ def clock(seconds: float) -> str:
     return f"{minutes}m{seconds:02d}s" if minutes else f"{seconds}s"
 
 
-def local_programs(names: list[str]) -> list[Program]:
-    """Programs named as snippets, kernels or paths; when none are, every snippet in
-    ``bench/micro/`` except ``NOT_DEFAULT``."""
-    if not names:
-        found = sorted(path for path in MICRO.glob("*.py") if path.stem not in NOT_DEFAULT)
-        if not found:
-            oracle.die(f"{oracle.rel(MICRO)} has no snippets")
-        return [Program(path.stem, path) for path in found]
+def local_programs(names: list[str], langs: list[str]) -> list[Program]:
+    """Programs named as snippets, kernels or paths; when none are, every snippet of ``langs`` in
+    ``bench/micro/`` except ``NOT_DEFAULT``.
+
+    A path runs in the language of its suffix. Any other name finds a snippet or kernel in each of
+    ``langs`` that has one, or only in its own language when it ends in that language's suffix.
+    """
     selected = []
+    if not names:
+        for lang in langs:
+            suffix = LANGS[lang][0]
+            found = sorted(path for path in MICRO.glob(f"*{suffix}") if path.stem not in NOT_DEFAULT)
+            if not found:
+                oracle.die(f"{oracle.rel(MICRO)} has no {suffix} snippets")
+            selected += [Program(path.stem, path) for path in found]
+        return selected
     for name in names:
-        stem = name.removesuffix(".py")
-        candidates = (Path(name), oracle.ROOT / name, MICRO / f"{stem}.py", bench.BENCH / f"{stem}.py")
-        found = next((path for path in candidates if path.is_file()), None)
-        if found is None:
-            oracle.die(f"no snippet, kernel or file named {name}")
-        path = found.resolve()
-        selected.append(Program(path.stem, path))
+        path = next((path for path in (Path(name), oracle.ROOT / name) if path.is_file()), None)
+        if path is not None:
+            selected.append(Program(path.stem, path.resolve()))
+            continue
+        own = [lang for lang, suffixes in LANGS.items() if name.endswith(suffixes[0])]
+        found = []
+        for suffix in (LANGS[lang][0] for lang in own or langs):
+            stem = name.removesuffix(suffix)
+            candidates = (MICRO / f"{stem}{suffix}", bench.BENCH / f"{stem}{suffix}")
+            found += [path for path in candidates if path.is_file()][:1]
+        if not found:
+            oracle.die(f"no {' or '.join(own or langs)} snippet, kernel or file named {name}")
+        selected += [Program(path.stem, path) for path in found]
     return selected
 
 
@@ -466,6 +530,7 @@ def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float
                 cell = row.cells[column]
                 if cell.error:
                     continue
+                who = REFERENCE[program.lang] if impl.is_oracle else impl.label
                 with board.lock:
                     row.active = column
                 try:
@@ -482,13 +547,13 @@ def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float
                 except (WorkerError, OSError) as error:
                     short = error.short if isinstance(error, WorkerError) else "worker"
                     with board.lock:
-                        board.fail(row, column, short, f"{program.name} [{impl.label}]: {error}")
+                        board.fail(row, column, short, f"{program.name} [{who}]: {error}")
                 else:
                     with board.lock:
                         if expected is None:
                             expected = got.stdout
                         elif got.stdout != expected:
-                            board.fail(row, column, "differs", f"{program.name} [{impl.label}]: "
+                            board.fail(row, column, "differs", f"{program.name} [{who}]: "
                                        f"printed {got.stdout[:200]!r}, expected {expected[:200]!r}")
                         elif lap:
                             cell.record(got)
@@ -541,32 +606,45 @@ def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, m
 def main() -> int:
     """Command-line entry point."""
     oracle.ensure()
-    parser = argparse.ArgumentParser(description="Live table of x2 against CPython on micro-benchmarks.")
+    parser = argparse.ArgumentParser(description="Live table of x2 against CPython and node on micro-benchmarks.")
     parser.add_argument("programs", nargs="*",
                         help="snippet names, kernel names or paths; with --plb, upstream problems or variants")
+    parser.add_argument("--lang", default="py",
+                        help=f"comma list of languages to run, from {', '.join(LANGS)} (default py); "
+                             "js and ts are checked and timed against node")
     parser.add_argument("--plb", action="store_true",
-                        help="run the pinned Programming Language Benchmarks Python suite instead of local snippets")
+                        help="run the pinned Programming Language Benchmarks suites instead of local snippets")
     parser.add_argument("--impls", default="oracle,match,threaded",
                         help=f"comma list of {', '.join(bench.IMPLS)}; oracle and one x2 at least")
     parser.add_argument("--x2", default="target/release/x2")
-    parser.add_argument("--runs", type=int, default=7, help="timed runs per implementation (best is kept)")
+    rounds = parser.add_mutually_exclusive_group()
+    rounds.add_argument("--runs", type=int, default=7, help="timed runs per implementation (best is kept)")
+    rounds.add_argument("--fast", action="store_true",
+                        help="one timed run after the check, as --runs=1: quicker, less precise")
     parser.add_argument("--metric", choices=("cpu", "wall"), default="cpu",
                         help="cpu: worker process CPU time (default); wall: elapsed time")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per run")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
+    langs = list(dict.fromkeys(lang.strip() for lang in args.lang.split(",") if lang.strip()))
+    if not langs or any(lang not in LANGS for lang in langs):
+        parser.error(f"--lang wants a comma list of {', '.join(LANGS)}, got {args.lang!r}")
 
     impls = sorted(bench.make_impls(args.impls, args.x2), key=lambda impl: not impl.is_oracle)
     if not impls[0].is_oracle or impls[-1].is_oracle:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")
     if args.plb:
         import micro_plb
-        programs = micro_plb.programs(args.programs)
+        programs = micro_plb.programs(args.programs, langs)
     else:
-        programs = local_programs(args.programs)
+        programs = local_programs(args.programs, langs)
+    order = [*langs, *LANGS]
+    programs.sort(key=lambda program: order.index(program.lang))
+    if len({program.lang for program in programs}) > 1:
+        programs = [replace(program, name=f"{program.name}.{program.lang}") for program in programs]
     try:
-        board = measure_table(impls, programs, args.runs, args.metric, args.timeout)
+        board = measure_table(impls, programs, 1 if args.fast else args.runs, args.metric, args.timeout)
     except KeyboardInterrupt:
         return 130
     for problem in board.problems:

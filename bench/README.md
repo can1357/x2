@@ -44,16 +44,30 @@ as for corpus tests (repository root, no inherited `PYTHON*` variables, `PYTHONH
 `bench/micro/<name>.py` are short probes of one feature each (calls, attribute access, generators,
 f-strings, …). Like kernels they are deterministic and print one line, but they take 40–170 ms under
 CPython, live outside T7, and never feed gates or `bench/history.jsonl`. `N` at the top of each
-sets the size.
+sets the size. `bench/micro/<name>.js` ports the probes that have a direct JavaScript analog (Map
+for dict, BigInt for int, an options object for keyword arguments, …) with the same `N`; Python
+library probes (`bisect`, `io`, `http`, `multiprocessing`, `fork`, slice stores, comprehensions)
+have none.
 
 ```sh
 cargo x micro                          # every default snippet: oracle, x2 --driver=match, x2 --driver=threaded
 cargo x micro call attr_rw --runs=15   # chosen snippets
 cargo x micro fib nbody                # names not found in bench/micro/ fall back to bench/ kernels
 cargo x micro --metric=wall            # wall time instead of CPU time
+cargo x micro --fast                   # one timed run per implementation instead of 7
+cargo x micro --lang=js                # the JavaScript snippets, against node
+cargo x micro call closure --lang=py,js  # both languages, grouped: call.py, closure.py, call.js, closure.js
+cargo x micro call.js prog.ts          # a name with a suffix or a path picks its own language
 cargo x micro --plb --metric=wall --runs=1  # upstream Python suite
+cargo x micro --plb --lang=js nbody    # upstream JavaScript suite (or problem), against node
 cargo x micro --plb nbody/2 json-serde      # selected upstream variant and problem
 ```
+
+`--lang` (comma list of `py`, `js`, `ts`; default `py`) picks the languages. Python is checked and
+timed against the pinned CPython, JavaScript and TypeScript against `node` from `PATH`, which runs
+each program as `node FILE` would: a CommonJS module (`require`, `process.argv`), TypeScript with
+its types stripped. x2 runs every language as `x2 FILE` does. With several languages each one
+gets its own `frontend` and `geomean` rows, since their references differ.
 
 `fork_exit` (the cost of `fork(2)`) and `big_list_slice_store` (page faults on fresh buffers) are
 OS- and memory-bound, so the default run skips them (`NOT_DEFAULT` in `corpus/tools/micro.py`);
@@ -66,9 +80,11 @@ with a bar on a log scale. The bars shrink to fit narrower terminals. On short t
 view follows the active program; the complete table stays in scrollback when the run ends. Piped
 output prints each program once as it finishes, without animation.
 
-`--plb` runs the Python programs from [Programming Language Benchmarks](https://programming-language-benchmarks.vercel.app/python)
+`--plb` runs the Python (and with `--lang=js`, node's JavaScript) programs from
+[Programming Language Benchmarks](https://programming-language-benchmarks.vercel.app/python)
 at a pinned revision, using the first timing input for each problem. A problem name selects all
-its variants; `problem/variant` selects one. Sources and fixtures are prepared on demand under
+its variants; `problem/variant` selects one. PLB's TypeScript programs target deno, so `--plb`
+has no `ts`. Sources and fixtures are prepared on demand under
 `target/corpus-cache/plb/` and reused offline. Multiprocessing programs use `fork` as in the
 published Linux run; use `--metric=wall` so the timing reflects child-process work.
 
@@ -76,9 +92,11 @@ How it measures:
 
 1. For each program, one worker per implementation receives the same source bytes. Its first run
    is a check, not a sample. Every check and timed run must succeed and match the checking
-   CPython worker's stdout byte for byte.
-2. Workers take turns for `--runs` rounds (default 7). Each sample times `compile(source, …, "exec")`
-   and `exec(code, …)` separately. **Frontend** includes source decoding, parsing and bytecode
+   CPython (or node) worker's stdout byte for byte.
+2. Workers take turns for `--runs` rounds (default 7; 1 with `--fast`). Each sample times
+   `compile(source, …, "exec")` and `exec(code, …)` separately (JavaScript: x2's `TsFileLoader`
+   compiling the file, node's `vm.compileFunction`; node's run lasts until its event loop
+   drains). **Frontend** includes source decoding, parsing and bytecode
    compilation, not just building an AST. **Eval** runs that newly compiled code in a fresh `__main__`
    namespace. Within a row the interpreter and imported modules stay warm; the next program gets
    new workers. PLB's HTTP server gets a fresh worker every time to stop the previous listener.

@@ -231,13 +231,13 @@ def main() -> int:
         parser.error("--timeout must be positive and finite")
     runs = max(1, args.runs)
 
-    programs = micro_plb.programs(args.programs)
+    programs = micro_plb.programs(args.programs, ["py"])
     problems = list(dict.fromkeys(program.path.parent.name for program in programs))
     with ThreadPoolExecutor(len(problems)) as pool:
         pages = dict(zip(problems, pool.map(published, problems)))
     tables = {}
     for problem in problems:
-        label = micro_plb.WORKLOADS[problem][0]
+        label = micro_plb.INPUTS[problem]
         if label not in pages[problem]:
             oracle.die(f"PLB's {problem} page has no input {label!r}; it lists {', '.join(pages[problem])}")
         tables[problem] = pages[problem][label]

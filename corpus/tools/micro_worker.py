@@ -1,6 +1,7 @@
 """Drive one persistent interpreter per micro-benchmark program and implementation."""
 
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -15,7 +16,14 @@ import bench
 import oracle
 
 CHILD = Path(__file__).resolve().with_name("micro_worker_child.py")
+NODE_CHILD = CHILD.with_name("micro_worker_child.cjs")
 TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns; only successful runs reply
+# Languages by the suffixes x2 compiles as each (`vm::program::is_ts_or_js_file`), the first one
+# naming snippet files; a program with any other suffix is Python.
+LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs"), "ts": (".ts", ".mts", ".cts")}
+# The interpreter that checks and times each language in the oracle column.
+REFERENCE = {"py": "cpython", "js": "node", "ts": "node"}
+NODE = shutil.which("node")
 
 
 @dataclass(frozen=True)
@@ -29,6 +37,12 @@ class Program:
     env: dict[str, str] = field(default_factory=dict)
     fork_workers: bool = False
     fresh_worker: bool = False
+
+    @property
+    def lang(self) -> str:
+        """The language x2 runs this program as, chosen by its suffix like ``x2 FILE`` does."""
+        suffix = self.path.suffix.lower()
+        return next((lang for lang, suffixes in LANGS.items() if suffix in suffixes), "py")
 
 
 @dataclass(frozen=True)
@@ -69,7 +83,7 @@ class Worker:
                 assert self.source is not None
                 program = self.program
                 start_method = "fork" if program.fork_workers else ""
-                cmd = [*self.impl.cmd, str(CHILD), str(fd), str(len(self.source)), self.metric,
+                cmd = [*self.interpreter(), str(fd), str(len(self.source)), self.metric,
                        start_method, str(program.path.resolve()), *program.args]
                 env = oracle.child_env()
                 env.update(program.env)
@@ -84,6 +98,15 @@ class Worker:
             self.resources.close()
             raise
         return self
+
+    def interpreter(self) -> list[str]:
+        """The worker script under its interpreter: node runs the oracle column of JavaScript and
+        TypeScript programs, the Python worker runs everything else."""
+        if self.impl.is_oracle and REFERENCE[self.program.lang] == "node":
+            if NODE is None:
+                raise WorkerError("no node", "node is not on PATH")
+            return [NODE, str(NODE_CHILD)]
+        return [*self.impl.cmd, str(CHILD)]
 
     def _stop(self) -> None:
         # A timed-out program can have children of its own holding open FDs or burning CPU.

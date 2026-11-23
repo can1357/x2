@@ -1,4 +1,4 @@
-"""Prepare the Programming Language Benchmarks Python suite for the micro runner."""
+"""Prepare the Programming Language Benchmarks Python and JavaScript suites for the micro runner."""
 
 import hashlib
 import subprocess
@@ -9,31 +9,67 @@ from pathlib import Path
 from urllib.request import urlopen
 
 import oracle
-from micro_worker import Program
+from micro_worker import LANGS, Program
 
 REV = "ad18b203dd1769724f4eea94fc3ac1e99f6593e0"
 SOURCE = f"https://raw.githubusercontent.com/hanabi1224/Programming-Language-Benchmarks/{REV}/bench/algorithm"
 CACHE = oracle.ROOT / "target" / "corpus-cache" / "plb" / REV
 FASTA_SIZE = "250000"
 FASTA_INPUT = f"{FASTA_SIZE}_in"
-# The first timing input in bench.yaml, then the source stems in bench_python.yaml.
-WORKLOADS = {
-    "binarytrees": ("15", "1"),
-    "coro-prime-sieve": ("1000", "1"),
-    "edigits": ("100000", "1"),
-    "fasta": (FASTA_SIZE, "1", "5-m"),
-    "helloworld": ("QwQ", "1"),
-    "http-server": ("500", "1"),
-    "json-serde": ("sample 5000", "1"),
-    "knucleotide": (FASTA_INPUT, "3"),
-    "lru": ("100 500000", "1", "2"),
-    "merkletrees": ("15", "1"),
-    "nbody": ("500000", "1", "2"),
-    "nsieve": ("10", "1", "2"),
-    "pidigits": ("4000", "4"),
-    "regex-redux": (FASTA_INPUT, "1"),
-    "secp256k1": ("500", "1"),
-    "spectral-norm": ("2000", "8"),
+# The first timing input of each problem in bench.yaml.
+INPUTS = {
+    "binarytrees": "15",
+    "coro-prime-sieve": "1000",
+    "edigits": "100000",
+    "fasta": FASTA_SIZE,
+    "helloworld": "QwQ",
+    "http-server": "500",
+    "json-serde": "sample 5000",
+    "knucleotide": FASTA_INPUT,
+    "lru": "100 500000",
+    "merkletrees": "15",
+    "nbody": "500000",
+    "nsieve": "10",
+    "pidigits": "4000",
+    "regex-redux": FASTA_INPUT,
+    "secp256k1": "500",
+    "spectral-norm": "2000",
+}
+# Each language's source stems per problem, from bench_python.yaml and bench_javascript.yaml (run
+# by node there; PLB's TypeScript programs target deno).
+SOURCES = {
+    "py": {
+        "binarytrees": ("1",),
+        "coro-prime-sieve": ("1",),
+        "edigits": ("1",),
+        "fasta": ("1", "5-m"),
+        "helloworld": ("1",),
+        "http-server": ("1",),
+        "json-serde": ("1",),
+        "knucleotide": ("3",),
+        "lru": ("1", "2"),
+        "merkletrees": ("1",),
+        "nbody": ("1", "2"),
+        "nsieve": ("1", "2"),
+        "pidigits": ("4",),
+        "regex-redux": ("1",),
+        "secp256k1": ("1",),
+        "spectral-norm": ("8",),
+    },
+    "js": {
+        "binarytrees": ("1",),
+        "coro-prime-sieve": ("1",),
+        "edigits": ("1",),
+        "helloworld": ("1",),
+        "http-server": ("1",),
+        "json-serde": ("1",),
+        "lru": ("1", "2"),
+        "merkletrees": ("1",),
+        "nbody": ("6",),
+        "pidigits": ("3",),
+        "secp256k1": ("1",),
+        "spectral-norm": ("6",),
+    },
 }
 # Match upstream's Linux fork behavior: knucleotide's pool inherits an in-memory sequence.
 FORK = {("fasta", "5-m"), ("knucleotide", "3"), ("spectral-norm", "8")}
@@ -75,18 +111,27 @@ def _fasta_input() -> Path:
     return path
 
 
-def programs(names: list[str]) -> list[Program]:
-    """Select Python problems (or problem/variant), preparing only their sources and inputs."""
-    requests = []
-    for name in names or WORKLOADS:
-        problem, slash, variant = name.removesuffix(".py").partition("/")
-        if problem not in WORKLOADS or (slash and variant not in WORKLOADS[problem][1:]):
-            oracle.die(f"unknown --plb program {name!r}; choose from {', '.join(WORKLOADS)}")
-        requests.append((problem, variant))
+def programs(names: list[str], langs: list[str]) -> list[Program]:
+    """Select problems (or problem/variant) in each of ``langs`` that has them, all of them when
+    ``names`` is empty, preparing only their sources and inputs."""
+    if missing := [lang for lang in langs if lang not in SOURCES]:
+        oracle.die(f"--plb has no {', '.join(missing)} programs; it has {', '.join(SOURCES)}")
+    requests = [] if names else [(lang, problem, stems) for lang in langs for problem, stems in SOURCES[lang].items()]
+    for name in names:
+        found = []
+        for lang in langs:
+            problem, slash, variant = name.removesuffix(LANGS[lang][0]).partition("/")
+            stems = tuple(stem for stem in SOURCES[lang].get(problem, ()) if not slash or stem == variant)
+            if stems:
+                found.append((lang, problem, stems))
+        if not found:
+            known = sorted({problem for lang in langs for problem in SOURCES[lang]})
+            oracle.die(f"unknown --plb program {name!r}; choose from {', '.join(known)}")
+        requests += found
 
     selected = []
-    for problem, variant in requests:
-        arguments, *variants = WORKLOADS[problem]
+    for lang, problem, stems in requests:
+        arguments = INPUTS[problem]
         args = tuple(arguments.split())
         if arguments == FASTA_INPUT:
             args = (str(_fasta_input()),)
@@ -97,9 +142,10 @@ def programs(names: list[str]) -> list[Program]:
             env["PYTHONINTMAXSTRDIGITS"] = "0"
         elif problem == "http-server":
             env["no_proxy"] = "localhost"
-        for stem in (variant,) if variant else variants:
-            path = _fetch(f"{problem}/{stem}.py")
-            label = f"{problem}/{stem}" if len(variants) > 1 else problem
+        several = len(SOURCES[lang][problem]) > 1
+        for stem in stems:
+            path = _fetch(f"{problem}/{stem}{LANGS[lang][0]}")
+            label = f"{problem}/{stem}" if several else problem
             selected.append(Program(label, path, args=args, cwd=path.parent, env=env,
                                     fork_workers=(problem, stem) in FORK,
                                     fresh_worker=problem == "http-server"))
