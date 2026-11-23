@@ -300,7 +300,26 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   `INFO` hints. On one-byte subjects, selective class/alternation prefixes can reject
   sixteen starts at a time using SSSE3 or NEON. Surviving candidates still pass the scalar
   prefix check in left-to-right order; captures and continuations run in the backtracking
-  engine. Wide subjects and CPUs without the vector feature keep the scalar path.
+  engine. Reused patterns and longer searches can tier up from SRE words to `crates/regex`.
+  Its AArch64 and x86-64 kernels specialize on one-, two-, or four-byte units and have a
+  bounded backtracking stack. Unsupported SRE translations (including locale-dependent
+  predicates) stay on SRE; a native bailout is not a negative match.
+
+  **Incremental search (x2 extension):** `s = re.compile(pattern).stream()`,
+  `s.push(chunk)`, `s.matched`. After every push the boolean answers whether the *whole
+  prefix so far* contains a match, not whether the last chunk matched. For `foo$`,
+  pushing `"fo"`, `"o"`, `"x"` yields `False`, `True`, `False`. Chunks are not retained.
+  Streams report existence, not captures, and decline patterns outside the bounded
+  regular subset rather than returning approximate results. JavaScript/TypeScript expose
+  `RegExp.prototype.stream()` (independent of `lastIndex`); Rust exposes `Regex::stream()`
+  and `BytesRegex::stream()`. In JS Unicode mode a surrogate pair can span pushes.
+
+  The design combines [Irregexp's tier-up policy](https://v8.dev/blog/regexp-tier-up)
+  and [Yarr's specialized matcher and bounded candidate checks](https://github.com/WebKit/WebKit/blob/main/Source/JavaScriptCore/yarr/YarrJIT.h)
+  with pi's `regex/dfa.ts` and `regex/jit.ts`: cache hot byte transitions, emit native
+  scan loops for known transitions, and leave unknown transitions to the DFA. The
+  incremental engine instead carries a bounded Thompson frontier across chunks, so it
+  can handle Unicode and end-sensitive assertions without saving previous text.
 - **`_struct`**: `Zf`/`Zd`, non-ASCII formats raise `ValueError`, `__new__` compiles the
   format (subclass `__init__` arguments only warn), explicit re-`__init__` warns
   `FutureWarning`, `format`/`size` are members, clinic-style `pack`/`pack_into` errors.
