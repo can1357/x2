@@ -262,7 +262,7 @@ fn library() -> Vec<String> {
         .parent()
         .expect("the standard library has a parent")
         .join("python315.zip");
-    [zip, stdlib.clone()]
+    [zip, stdlib.to_path_buf()]
         .into_iter()
         .chain(vm::program::dynload_directory())
         .chain([stdlib.join("lib-dynload")])

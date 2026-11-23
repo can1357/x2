@@ -50,6 +50,7 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use abi::Value;
 use compiler::CodeUnit;
@@ -1894,7 +1895,7 @@ fn pyvenv_value(config: &str, key: &str) -> Option<String> {
 /// old tree's path far longer.
 #[derive(Debug)]
 pub struct BuildTree {
-    /// The workspace root: `capi/include` and `target/wheels` for `sysconfig`.
+    /// The workspace root: `capi/include` for `sysconfig` outside an [`Install`].
     pub checkout: PathBuf,
     /// The Cargo profile directory the executable was built in (`target/release`).
     pub profile: PathBuf,
@@ -1954,34 +1955,110 @@ pub fn build_tree() -> Option<&'static BuildTree> {
 /// They are `_ssl`, `readline`, `_decimal` and the like. Found relative to the running binary first, so an
 /// installation copied away from the build tree keeps them.
 ///
-/// Candidates, in order, for the binary's resolved directory and then, in a virtual
-/// environment made with `--copies`, its `pyvenv.cfg` `home`: `<dir>/lib-dynload`,
-/// `<dir>/../lib/x2/lib-dynload`; else the [`build_tree`]'s ([`BuildTree::dynload`]).
+/// Candidates, in order, for each of the [`executable_bases`]: `<base>/lib-dynload`,
+/// `<base>/../lib/x2/lib-dynload` (an [`Install`]'s); else the [`build_tree`]'s
+/// ([`BuildTree::dynload`]).
 pub fn dynload_directory() -> Option<PathBuf> {
-    beside_executable().or_else(|| build_tree().and_then(BuildTree::dynload))
-}
-
-/// The first `lib-dynload` [`dynload_directory`] looks for relative to the running binary.
-fn beside_executable() -> Option<PathBuf> {
-    let executable = env::current_exe().ok()?;
-    let real = fs::canonicalize(&executable).unwrap_or(executable);
-    let directory = real.parent()?;
-    let mut bases = vec![directory.to_path_buf()];
-    for venv in [Some(directory), directory.parent()].into_iter().flatten() {
-        if let Ok(config) = fs::read_to_string(venv.join("pyvenv.cfg")) {
-            bases.extend(pyvenv_value(&config, "home").map(PathBuf::from));
-            break;
-        }
-    }
-    bases
+    executable_bases()
         .iter()
         .flat_map(|base| {
             [
-                base.join("lib-dynload"),
-                base.join("../lib/x2/lib-dynload"),
+                Some(base.join("lib-dynload")),
+                base.parent().map(Install::dynload_in),
             ]
         })
+        .flatten()
         .find(|candidate| candidate.is_dir())
+        .or_else(|| build_tree().and_then(BuildTree::dynload))
+}
+
+/// The directories x2 looks for its run-time files relative to, computed once: the running
+/// binary's directory with symlinks resolved, then, when that directory or its parent holds a
+/// `pyvenv.cfg` (a virtual environment made with `--copies`), its `home`.
+fn executable_bases() -> &'static [PathBuf] {
+    static BASES: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
+        let Ok(executable) = env::current_exe() else {
+            return Vec::new();
+        };
+        let real = fs::canonicalize(&executable).unwrap_or(executable);
+        let Some(directory) = real.parent() else {
+            return Vec::new();
+        };
+        let mut bases = vec![directory.to_path_buf()];
+        for venv in [Some(directory), directory.parent()].into_iter().flatten() {
+            if let Ok(config) = fs::read_to_string(venv.join("pyvenv.cfg")) {
+                bases.extend(pyvenv_value(&config, "home").map(PathBuf::from));
+                break;
+            }
+        }
+        bases
+    });
+    &BASES
+}
+
+/// A relocatable installation `cargo x dist` assembled (ADR 0176):
+///
+/// ```text
+/// <prefix>/bin/x2                       the executable (and its python3… links)
+/// <prefix>/lib/python3.15/               a copy of the pinned standard library
+/// <prefix>/lib/x2/lib-dynload/      x2's C standard-library modules
+/// <prefix>/lib/x2/bootstrap-digest  the landmark (see below)
+/// <prefix>/include/python3.15/           x2's C API headers
+/// ```
+///
+/// The landmark file proves that a directory is such an installation; its text is the
+/// [`bootstrap digest`](Self::bootstrap_digest) of the copied standard library.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Install {
+    /// The installation's root, `sys.base_prefix`.
+    pub prefix: PathBuf,
+    /// The digest the landmark records: `vm`'s build script's digest of the importlib
+    /// bootstrap sources (`crates/vm/bootstrap_digest.rs`) of the copied standard library.
+    pub bootstrap_digest: String,
+}
+
+impl Install {
+    /// The landmark below an installation's prefix.
+    pub const LANDMARK: &'static str = "lib/x2/bootstrap-digest";
+
+    /// The installation whose landmark is below `prefix`, if any.
+    pub fn at(prefix: &Path) -> Option<Self> {
+        let text = fs::read_to_string(prefix.join(Self::LANDMARK)).ok()?;
+        Some(Self {
+            prefix: prefix.to_path_buf(),
+            bootstrap_digest: text.trim().to_owned(),
+        })
+    }
+
+    /// The first installation among the parents of `bases`.
+    pub fn find(bases: &[PathBuf]) -> Option<Self> {
+        bases
+            .iter()
+            .find_map(|base| base.parent().and_then(Self::at))
+    }
+
+    /// The standard library: `<prefix>/lib/python3.15`.
+    pub fn stdlib(&self) -> PathBuf {
+        self.prefix.join("lib").join("python3.15")
+    }
+
+    /// The C API headers: `<prefix>/include/python3.15`.
+    pub fn include(&self) -> PathBuf {
+        self.prefix.join("include").join("python3.15")
+    }
+
+    /// x2's C standard-library modules below `prefix`: `<prefix>/lib/x2/lib-dynload`.
+    fn dynload_in(prefix: &Path) -> PathBuf {
+        prefix.join("lib").join("x2").join("lib-dynload")
+    }
+}
+
+/// The installation the running binary belongs to (directly, through symlinks, or as a
+/// `--copies` virtual environment's `home`), found once from the [`executable_bases`]; `None`
+/// for a binary in the build tree.
+pub fn install() -> Option<&'static Install> {
+    static INSTALL: LazyLock<Option<Install>> = LazyLock::new(|| Install::find(executable_bases()));
+    INSTALL.as_ref()
 }
 
 /// True for a regular file with an execute bit.
@@ -3144,7 +3221,31 @@ fn exit_code(vm: &mut VmThread, exception: Value) -> (Option<u8>, Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CliError, Command, dedent_command, parse_command_line};
+    use super::{CliError, Command, Install, dedent_command, parse_command_line};
+
+    #[test]
+    fn an_installation_is_found_by_its_landmark_above_a_base() {
+        let root = std::env::temp_dir().join(format!("x2-install-{}", std::process::id()));
+        let prefix = root.join("prefix");
+        let landmark = prefix.join(Install::LANDMARK);
+        std::fs::create_dir_all(landmark.parent().expect("a directory")).expect("mkdir");
+        std::fs::create_dir_all(root.join("venv/bin")).expect("mkdir");
+        std::fs::write(&landmark, "0123abcd\n").expect("write landmark");
+        let found = Install::find(&[root.join("venv/bin"), prefix.join("bin")]);
+        let unrelated = Install::find(&[root.join("venv/bin")]);
+        std::fs::remove_dir_all(&root).expect("clean up");
+        assert_eq!(
+            found,
+            Some(Install {
+                prefix: prefix.clone(),
+                bootstrap_digest: "0123abcd".to_owned(),
+            })
+        );
+        let found = found.expect("found");
+        assert_eq!(found.stdlib(), prefix.join("lib/python3.15"));
+        assert_eq!(found.include(), prefix.join("include/python3.15"));
+        assert_eq!(unrelated, None);
+    }
 
     #[test]
     fn gc_at_requires_a_positive_ordinal_and_conflicts_with_stress() {

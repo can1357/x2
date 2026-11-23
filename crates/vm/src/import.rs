@@ -23,6 +23,7 @@ use objects::{
 };
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 mod lazy;
 mod locks;
@@ -56,13 +57,61 @@ pub fn owned_library_available() -> bool {
     owned::available()
 }
 
-/// Resolves the startup stdlib directory: `X2_STDLIB` overrides the build-time oracle pin.
-pub fn default_stdlib_path() -> PathBuf {
-    resolve_stdlib_path(std::env::var_os("X2_STDLIB"))
+/// The standard library x2 runs against, resolved once per process (ADR 0176).
+#[derive(Debug, PartialEq, Eq)]
+struct Stdlib {
+    /// The directory.
+    path: PathBuf,
+    /// Is its importlib bootstrap the one the build compiled into the binary, so the frozen
+    /// blob may stand in for its sources?
+    frozen_bootstrap: bool,
 }
 
-fn resolve_stdlib_path(override_path: Option<std::ffi::OsString>) -> PathBuf {
-    override_path.map_or_else(|| PathBuf::from(env!("X2_BUILD_STDLIB")), PathBuf::from)
+/// The process's [`Stdlib`].
+static STDLIB: LazyLock<Stdlib> = LazyLock::new(|| {
+    resolve_stdlib(
+        std::env::var_os("X2_STDLIB"),
+        crate::program::install(),
+        Path::new(env!("X2_BUILD_STDLIB")),
+        env!("X2_BOOTSTRAP_DIGEST"),
+    )
+});
+
+/// The standard library directory, resolved once per process (ADR 0176).
+///
+/// `X2_STDLIB` when set, else the `lib/python3.15` of the installation the binary belongs
+/// to ([`crate::program::install`]), else the build-time pin of the oracle's standard library.
+pub fn default_stdlib_path() -> &'static Path {
+    &STDLIB.path
+}
+
+/// The [`Stdlib`] for an `X2_STDLIB` value, the installation the binary belongs to, the
+/// build's pinned standard library and the build's bootstrap digest: an override is
+/// authoritative and keeps the frozen bootstrap only when it names the pin; an installation's
+/// copy keeps it when its landmark records the build's digest.
+fn resolve_stdlib(
+    override_path: Option<std::ffi::OsString>,
+    install: Option<&crate::program::Install>,
+    pin: &Path,
+    digest: &str,
+) -> Stdlib {
+    if let Some(path) = override_path {
+        let path = PathBuf::from(path);
+        return Stdlib {
+            frozen_bootstrap: path == pin,
+            path,
+        };
+    }
+    match install {
+        Some(install) => Stdlib {
+            path: install.stdlib(),
+            frozen_bootstrap: install.bootstrap_digest == digest,
+        },
+        None => Stdlib {
+            path: pin.to_path_buf(),
+            frozen_bootstrap: true,
+        },
+    }
 }
 
 /// Registers a multi-phase initializer without allocating any Python module objects.
@@ -597,7 +646,8 @@ fn load_module_named(
 }
 
 /// The part of [`load_module_named`] that runs holding the module's import lock: finds,
-/// creates and executes the module unless another thread loaded it meanwhile.
+/// creates and executes the module unless another thread loaded it meanwhile, and has x2's
+/// [`adjuster`] of the module adjust it before it is returned ([`adjust_module`]).
 fn load_locked(
     vm: &mut VmThread,
     name: &str,
@@ -640,6 +690,9 @@ fn load_locked(
         pop_pending_child(&mut vm.rt, children)?;
     }
     let result = result?;
+    if let Some(adjuster) = adjuster(name) {
+        adjust_module(vm, adjuster, result)?;
+    }
     if let Some(parent) = parent {
         let key = string::from_str(&mut vm.rt, leaf)?;
         if attribute::setattr(&mut vm.rt, parent, key, result).is_err() {
@@ -673,6 +726,32 @@ fn load_locked(
         )?;
     }
     Ok(Some(result))
+}
+
+/// The x2-owned module (ADR 0165) whose `adjust` function changes the module `name` once its
+/// code has run: `_x2_tags` for a copy of `packaging`'s `tags` module, the standalone
+/// distribution's (`packaging.tags`) or one vendored below another package
+/// (`pip._vendor.packaging.tags`; ADR 0175), and `_x2_venv` for `venv` (ADR 0177).
+fn adjuster(name: &str) -> Option<&'static str> {
+    if name == "venv" {
+        return Some("_x2_venv");
+    }
+    name.strip_suffix("packaging.tags")
+        .is_some_and(|package| package.is_empty() || package.ends_with('.'))
+        .then_some("_x2_tags")
+}
+
+/// Calls `adjust(module)` of the owned module `adjuster` on the just-executed `module`, before
+/// the import that loaded it returns. Without x2's own library (ADR 0165) the module stays
+/// as it is.
+fn adjust_module(vm: &mut VmThread, adjuster: &str, module: Value) -> PyResult<()> {
+    if !owned::available() {
+        return Ok(());
+    }
+    let adjuster = find_and_load(vm, adjuster)?;
+    let adjust = get_attr(&mut vm.rt, adjuster, "adjust")?;
+    call::call_value(vm, adjust, &[module], Value::NONE)?;
+    Ok(())
 }
 
 /// Takes the import lock of module `name` for the running thread, waiting with the GIL
@@ -1074,14 +1153,14 @@ fn load_frozen(vm: &mut VmThread, index: usize) -> PyResult<Value> {
             include_bytes!(concat!(env!("OUT_DIR"), "/_bootstrap_external.x2c")),
         ),
     };
-    let stdlib = default_stdlib_path();
-    let blob = if stdlib == Path::new(env!("X2_BUILD_STDLIB")) && !vm.has_audit_callbacks() {
+    let blob = if STDLIB.frozen_bootstrap && !vm.has_audit_callbacks() {
         compiler::cache::Blob::from_static(bytes)
             .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?
     } else {
-        // An explicit stdlib override is authoritative. Keep the previous source/cache
-        // path when audit callbacks could observe a cold compile.
-        let path = stdlib.join("importlib").join(format!("{file}.py"));
+        // A standard library whose bootstrap may differ from the blob's sources is
+        // authoritative. Keep the previous source/cache path when audit callbacks could
+        // observe a cold compile.
+        let path = STDLIB.path.join("importlib").join(format!("{file}.py"));
         let filename = format!("<frozen importlib.{file}>");
         source::compile_module(
             vm,
@@ -1314,7 +1393,7 @@ fn frozen_stdlib_spec(vm: &mut VmThread, name: Value) -> PyResult<Option<Value>>
     if !FROZEN_STDLIB.contains(&name_text.as_str()) {
         return Ok(None);
     }
-    let mut directory = default_stdlib_path();
+    let mut directory = default_stdlib_path().to_path_buf();
     if let Some((parent, _)) = name_text.rsplit_once('.') {
         directory.extend(parent.split('.'));
     }
@@ -2665,7 +2744,7 @@ fn module_code_filename(name: Option<&str>, path: &Path) -> String {
     if let Some(name) = name
         && FROZEN_STDLIB.contains(&name)
     {
-        let mut expected = default_stdlib_path();
+        let mut expected = default_stdlib_path().to_path_buf();
         expected.extend(name.split('.'));
         expected.set_extension("py");
         // x2's own file for the module stands in for the standard library's (ADR 0165).
@@ -4668,7 +4747,7 @@ fn sysconfig_expand_vars(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<
 /// (ADR 0094).
 fn install_stdlib_listing(vm: &mut VmThread, module: Value, path: &Path) -> PyResult<()> {
     if path.file_name().is_none_or(|name| name != "dis.py")
-        || path.parent() != Some(default_stdlib_path().as_path())
+        || path.parent() != Some(default_stdlib_path())
     {
         return Ok(());
     }
@@ -4722,20 +4801,94 @@ const fn namespace_exec_module(_rt: &mut Rt, _this: Value, _module: Value) -> Py
 }
 
 #[cfg(test)]
-mod stdlib_path_tests {
-    use super::resolve_stdlib_path;
-    use std::path::PathBuf;
+mod adjuster_tests {
+    use super::adjuster;
 
     #[test]
-    fn runtime_override_takes_precedence_over_the_pinned_build_directory() {
+    fn tags_copies_and_venv_have_adjusters_and_lookalikes_do_not() {
+        for name in [
+            "packaging.tags",
+            "pip._vendor.packaging.tags",
+            "setuptools._vendor.packaging.tags",
+        ] {
+            assert_eq!(adjuster(name), Some("_x2_tags"), "{name}");
+        }
+        assert_eq!(adjuster("venv"), Some("_x2_venv"));
+        for name in [
+            "packaging",
+            "tags",
+            "packaging.tags.extra",
+            "mypackaging.tags",
+            "pip._vendor.packaging",
+            "packaging_tags",
+            "venv.scripts",
+            "virtualenv",
+        ] {
+            assert_eq!(adjuster(name), None, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stdlib_path_tests {
+    use super::{Stdlib, resolve_stdlib};
+    use crate::program::Install;
+    use std::path::{Path, PathBuf};
+
+    const PIN: &str = "/pin/lib/python3.15";
+
+    fn install(digest: &str) -> Install {
+        Install {
+            prefix: PathBuf::from("/opt/x2"),
+            bootstrap_digest: digest.to_owned(),
+        }
+    }
+
+    fn stdlib(path: &str, frozen_bootstrap: bool) -> Stdlib {
+        Stdlib {
+            path: PathBuf::from(path),
+            frozen_bootstrap,
+        }
+    }
+
+    #[test]
+    fn runtime_override_takes_precedence_and_keeps_the_blob_only_for_the_pin() {
+        let pin = Path::new(PIN);
+        let owned = install("feed");
+        for installed in [None, Some(&owned)] {
+            assert_eq!(
+                resolve_stdlib(Some("relocated/stdlib".into()), installed, pin, "feed"),
+                stdlib("relocated/stdlib", false)
+            );
+            assert_eq!(
+                resolve_stdlib(Some(PIN.into()), installed, pin, "feed"),
+                stdlib(PIN, true)
+            );
+        }
         assert_eq!(
-            resolve_stdlib_path(Some("relocated/stdlib".into())),
-            PathBuf::from("relocated/stdlib")
+            resolve_stdlib(Some("".into()), None, pin, "feed"),
+            stdlib("", false)
         );
-        assert_eq!(resolve_stdlib_path(Some("".into())), PathBuf::new());
+    }
+
+    #[test]
+    fn an_installation_supplies_its_copy_and_its_landmark_decides_the_blob() {
+        let pin = Path::new(PIN);
         assert_eq!(
-            resolve_stdlib_path(None),
-            PathBuf::from(env!("X2_BUILD_STDLIB"))
+            resolve_stdlib(None, Some(&install("feed")), pin, "feed"),
+            stdlib("/opt/x2/lib/python3.15", true)
+        );
+        assert_eq!(
+            resolve_stdlib(None, Some(&install("beef")), pin, "feed"),
+            stdlib("/opt/x2/lib/python3.15", false)
+        );
+    }
+
+    #[test]
+    fn a_build_tree_binary_uses_the_pin() {
+        assert_eq!(
+            resolve_stdlib(None, None, Path::new(PIN), "feed"),
+            stdlib(PIN, true)
         );
     }
 }

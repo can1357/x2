@@ -4,7 +4,10 @@
 //! `corpus/tools/`, which run under the pinned oracle named by `corpus/ORACLE`.
 
 mod asm;
+#[path = "../../crates/vm/bootstrap_digest.rs"]
+mod bootstrap_digest;
 mod capi;
+mod dist;
 mod fuzz;
 mod gate;
 mod process;
@@ -42,6 +45,8 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   against V8 and LuaJIT, from published results; records nothing
   asm <crate> <symbol-substring> [--target TRIPLE]
                                   release assembly of the matching functions
+  dist [--out DIR]                relocatable installation x2-<version>-<os>-<arch>/ and its .tar.gz
+                                  (default target/dist; ADR 0176)
 
 `cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb, fuzz
 and import-probe.";
@@ -78,6 +83,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "vectors" if rest.is_empty() => vectors::regenerate(),
         "vectors" => Err(Failure::new("usage: cargo x vectors   (no arguments)")),
         "asm" => asm::run_command(rest),
+        "dist" => dist::run_command(rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             Ok(())

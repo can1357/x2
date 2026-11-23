@@ -71,7 +71,9 @@ compiles into its code:
 6. **`sysconfig`.** `EXT_SUFFIX` and `SOABI` stay x2's (ADR 0056); `SOABI_PLATFORM` (the
    multiarch tag) names the tagged stable-ABI suffix as in CPython; `ABI_THREAD = ''` and
    `ALT_SOABI = 0` are CPython's GIL-build values.
-7. **Installer tags (Nov 17, decided with Main).** x2 runs CPython's standard library in
+7. **Installer tags (Nov 17, decided with Main; superseded by ADR 0175, which adjusts every
+   `packaging.tags` module x2 imports instead of patching pip, and adds `cp315-abi3`).**
+   x2 runs CPython's standard library in
    place, so the pip wheel `ensurepip` bundles is the oracle's file. Stock pip's
    `get_supported()` uses its vendored `generic_tags()` for x2, not `sys_tags()`; only
    the CPython branch offers `abi3` tags. `tools/build_pip_wheel.py` regenerates that wheel
@@ -91,7 +93,8 @@ compiles into its code:
    so `x2 -m venv` installs the patched pip, and stock pip otherwise. No binary is committed.
    Open: the upstream route, a `packaging` change letting a non-CPython interpreter declare
    that it loads CPython's stable ABI (for example through `sys.implementation`), without
-   which `pip install -U pip` inside an x2 venv drops the `abi3` tags again.
+   which `pip install -U pip` inside an x2 venv drops the `abi3` tags again. ADR 0175
+   replaces the patched wheel and the `WHEEL_PKG_DIR` setting.
 
 ## Consequences
 
@@ -100,9 +103,10 @@ compiles into its code:
 give the oracle's results; tokenizers' `train_from_iterator` calls Python from a Rust worker
 thread and stops with ADR 0071's fatal `PyGILState_Ensure` error. Stock installers running on
 x2 do not pick `abi3` wheels: `packaging.tags.sys_tags()` offers `abi3` only to CPython
-(interpreter name `cp`) and gives x2 `x2315-x2_315_<multiarch>` and `py3-none` tags; the
-pip that `x2 -m venv` installs from `target/wheels` (decision 7) picks them, and the 13-wheel
-suite `capi/tests/abi3wheels/run.sh` installs them with it. Binaries named for the
+(interpreter name `cp`) and gives x2 `x2315-x2_315_<multiarch>` and `py3-none` tags; x2
+adds `cp3X-abi3` tags to every `packaging.tags` module it imports (ADR 0175, replacing
+decision 7's patched pip), so stock pip picks them, and the 13-wheel suite
+`capi/tests/abi3wheels/run.sh` installs them with it. Binaries named for the
 free-threaded stable ABI (cryptography 50's `_rust.abi3t.so`) or for CPython's version-specific
 ABI (cffi's `_cffi_backend.cpython-315-darwin.so`, which cryptography 46's `abi3` binary needs)
 are still refused by name.

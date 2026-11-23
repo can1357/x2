@@ -1268,7 +1268,8 @@ does not shadow them.
 `_frozen_importlib` and `_frozen_importlib_external` (`import`): single-phase native entries,
 not in `sys.builtin_module_names`, that run build-time verified bytecode of the standard
 library's `importlib/_bootstrap.py` and `_bootstrap_external.py` under those names (code
-filenames `<frozen importlib._bootstrap>` …). An `X2_STDLIB` override or active audit
+filenames `<frozen importlib._bootstrap>` …). An `X2_STDLIB` override other than the pin, an
+installation whose landmark records another bootstrap digest (ADR 0176) or active audit
 callbacks keep the source/cache path. Both run `_setup(sys, _imp)` and
 `_set_bootstrap_module` as CPython's `_install` does, without
 adding Python finders; their spec origin is `frozen`. `importlib` therefore takes its

@@ -84,7 +84,9 @@ the same way (`owned::is_module_file` in `import::module_code_filename`).
 (`<name>/…` for a package, `<name>.py` for a module, or `<package>/<name>.py` for one
 submodule of a package the standard library keeps, such as `multiprocessing.context` of ADR
 0169: the finder of the standard library's package directory then looks in the matching
-directory of x2's library for that one name). Keep CPython's lines where they are
+directory of x2's library for that one name). A top-level module the standard library lacks
+(`_x2_tags` of ADR 0175) is listed the same way: the standard library root's finder looks
+for it in x2's library before its own listing. Keep CPython's lines where they are
 when the change allows it, and mark every change in the file.
 
 ## Deviations from CPython 3.15

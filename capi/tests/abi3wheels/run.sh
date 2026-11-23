@@ -1,13 +1,13 @@
 #!/bin/sh
 # The stable-ABI wheel smoke suite (PLAN-2 Phase 15, ADR 0078): 13 pinned `abi3` wheels from
-# PyPI, installed with x2's own pip into an x2 venv and with the oracle's pip into a host venv;
+# PyPI, installed with pip running on x2 into an x2 venv and on the oracle into a host venv;
 # each smoke_<pkg>.py runs under both and the outputs (with the exit status) must be identical.
 #
 #   capi/tests/abi3wheels/run.sh [X2 [WORKDIR]]     (network access required)
 #
-# x2's pip offers `cp3X-abi3` tags only when ensurepip installs the patched wheel that
-# tools/build_pip_wheel.py writes into target/wheels (x2's sysconfig WHEEL_PKG_DIR); this
-# script builds it first. pip's progress bars start a thread, so they are off (PIP_PROGRESS_BAR).
+# Both venvs get the oracle's bundled pip; on x2 it offers `cp3X-abi3` tags because x2 adjusts
+# every `packaging.tags` module it imports (ADR 0175). pip's progress bars start a thread, so
+# they are off (PIP_PROGRESS_BAR).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -20,7 +20,6 @@ PKGS="bcrypt==5.0.0 cramjam==2.1.0 nh3==0.3.7 psutil==7.2.2 rpds-py==0.7.1 safet
       html-to-markdown==3.19.0 hf-xet==1.8.0 watchfiles==1.3.0"
 export PIP_PROGRESS_BAR=off PIP_DISABLE_PIP_VERSION_CHECK=1
 
-"$HOSTPY" "$ROOT/tools/build_pip_wheel.py" > /dev/null || exit 2
 mkdir -p "$WORK"
 [ -x "$WORK/lvenv/bin/python" ] || "$X2" -m venv "$WORK/lvenv" || exit 2
 [ -x "$WORK/hvenv/bin/python" ] || "$HOSTPY" -m venv "$WORK/hvenv" || exit 2

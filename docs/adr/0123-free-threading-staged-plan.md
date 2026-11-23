@@ -51,6 +51,6 @@ single-threaded interpreter by default.
 ## Consequences
 
 Programs and build tools that probe for a free-threaded interpreter get the default build's
-answers. `abi3t` wheels (cryptography 50's `cp315-abi3.abi3t`) can load once installers offer
-them (`tools/build_pip_wheel.py` still offers `abi3` tags only). No free-threaded variant exists
+answers. `abi3t` wheels (cryptography 50's `cp315-abi3.abi3t`) load, and installers on x2 pick
+them through their `cp315-abi3` tag (ADR 0175). No free-threaded variant exists
 yet; stage 1 is the next step.

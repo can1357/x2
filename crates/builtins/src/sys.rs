@@ -1561,7 +1561,9 @@ fn install_environment(vm: &mut VmThread, sys: Value) -> PyResult<()> {
         "Copyright (c) 2001 Python Software Foundation.\nAll Rights Reserved.\n\nCopyright (c) 2000 BeOpen.com.\nAll Rights Reserved.\n\nCopyright (c) 1995-2001 Corporation for National Research Initiatives.\nAll Rights Reserved.\n\nCopyright (c) 1991-1995 Stichting Mathematisch Centrum, Amsterdam.\nAll Rights Reserved.",
     )?;
     let stdlib = vm::import::default_stdlib_path();
-    let stdlib = stdlib.canonicalize().unwrap_or(stdlib);
+    let stdlib = stdlib
+        .canonicalize()
+        .unwrap_or_else(|_| stdlib.to_path_buf());
     let prefix = stdlib
         .parent()
         .and_then(std::path::Path::parent)

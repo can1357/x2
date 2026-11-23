@@ -4,15 +4,16 @@
 //! `sysconfig._init_config_vars` imports the module named by `_get_sysconfigdata_name()`
 //! (`_sysconfigdata__darwin_darwin` on macOS, `_sysconfigdata__linux_<multiarch>` on Linux) and
 //! reads its `build_time_vars` dict. The values say: extensions end in
-//! [`EXT_SUFFIX`](crate::dynload::EXT_SUFFIX), include `INCLUDEPY` (this checkout's
-//! `capi/include`), link as bundles/shared objects that resolve the C API in the `x2`
+//! [`EXT_SUFFIX`](crate::dynload::EXT_SUFFIX), include `INCLUDEPY` (an installation's
+//! `include/python3.15`, ADR 0176, else this checkout's `capi/include`), link as
+//! bundles/shared objects that resolve the C API in the `x2`
 //! executable (no `libpython`), and the runtime is a non-debug GIL build without `pymalloc`.
 //! `SOABI_PLATFORM` tags the stable-ABI suffix `.abi3-<SOABI_PLATFORM>.so`, as in CPython
 //! (ADR 0078).
 
 use abi::Value;
 use objects::{Gc, PyResult, Rt, dict, int, intern, string};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use vm::VmThread;
 
 use crate::dynload::{EXT_SUFFIX, MULTIARCH, SOABI};
@@ -155,57 +156,47 @@ const INTEGERS: &[(&str, i64)] = &[
     ("WITH_PYMALLOC", 0),
 ];
 
-/// The repository checkout `x2` was built from (`vm::program::BuildTree`); `None` in test
-/// binaries, which record none.
-fn checkout_root() -> Option<&'static Path> {
-    vm::program::build_tree().map(|tree| tree.checkout.as_path())
-}
-
-/// Path-valued configuration (the headers of this checkout, the executable's directory, the
-/// patched pip wheel) and the compiler and linker lines that carry [`ARCH_FLAGS`].
-///
-/// `WHEEL_PKG_DIR` (where `ensurepip` looks for `pip-*.whl` before its bundled wheel) is
-/// `target/wheels` when `tools/build_pip_wheel.py` has written a wheel there (ADR 0078).
-fn paths() -> Vec<(&'static str, String)> {
-    let checkout = checkout_root();
-    let include = checkout.map_or_else(String::new, |root| {
-        root.join("capi").join("include").display().to_string()
-    });
+/// The header directory, `BINDIR` and `LIBDIR`/`LIBPL`: an installation's
+/// `include/python3.15`, `bin` and `lib` (ADR 0176); else the checkout `x2` was built from's
+/// `capi/include` (`vm::program::BuildTree`; empty in test binaries, which record none) and the
+/// executable's directory for both.
+fn locations() -> (PathBuf, PathBuf, PathBuf) {
+    if let Some(install) = vm::program::install() {
+        return (
+            install.include(),
+            install.prefix.join("bin"),
+            install.prefix.join("lib"),
+        );
+    }
+    let checkout = vm::program::build_tree().map(|tree| tree.checkout.as_path());
+    let include = checkout.map_or_else(PathBuf::new, |root| root.join("capi").join("include"));
     let bindir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .or_else(|| checkout.map(Path::to_path_buf))
-        .unwrap_or_default()
-        .display()
-        .to_string();
+        .unwrap_or_default();
+    (include, bindir.clone(), bindir)
+}
+
+/// Path-valued configuration ([`locations`]) and the compiler and linker lines that carry
+/// [`ARCH_FLAGS`].
+fn paths() -> [(&'static str, String); 9] {
+    let (include, bindir, libdir) = locations();
+    let include = include.display().to_string();
+    let libdir = libdir.display().to_string();
     let cc_shared = format!("cc {SHARED_FLAGS}{ARCH_FLAGS}");
     let cxx_shared = format!("c++ {SHARED_FLAGS}{ARCH_FLAGS}");
-    let wheels = checkout
-        .map(|root| root.join("target").join("wheels"))
-        .filter(|wheels| {
-            std::fs::read_dir(wheels).is_ok_and(|entries| {
-                entries.flatten().any(|entry| {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    name.starts_with("pip-") && name.ends_with(".whl")
-                })
-            })
-        });
-    let mut values = vec![
-        ("BINDIR", bindir.clone()),
+    [
+        ("BINDIR", bindir.display().to_string()),
         ("BLDSHARED", cc_shared.clone()),
         ("CFLAGS", format!("{BASE_CFLAGS} {OPT}{ARCH_FLAGS}")),
         ("CONFINCLUDEPY", include.clone()),
         ("INCLUDEPY", include),
         ("LDCXXSHARED", cxx_shared),
         ("LDSHARED", cc_shared),
-        ("LIBDIR", bindir.clone()),
-        ("LIBPL", bindir),
-    ];
-    if let Some(wheels) = wheels {
-        values.push(("WHEEL_PKG_DIR", wheels.display().to_string()));
-    }
-    values
+        ("LIBDIR", libdir.clone()),
+        ("LIBPL", libdir),
+    ]
 }
 
 /// Creates the module: `build_time_vars`, a dict of every configuration value.

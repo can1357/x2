@@ -1,5 +1,6 @@
 //! x2's own standard-library modules (ADR 0165): Python sources compiled into the binary
-//! that stand in for the pinned standard library's.
+//! that stand in for the pinned standard library's, or that the standard library lacks
+//! (`_x2_tags`, ADR 0175; `_x2_venv`, ADR 0177).
 //!
 //! The importer loads modules from files (source loader, code cache, `__file__`, `linecache`,
 //! `runpy`), so the sources are written once per user to
@@ -9,7 +10,8 @@
 //! and renamed into place, and the first import of a process writes the files that are missing
 //! (all of them the first time, later what a cache cleaner removed); a binary with other
 //! sources uses another directory. Without a writable user cache, or with `X2_OWN_LIB=0`, the
-//! pinned standard library's module is imported instead (same behaviour, slower).
+//! pinned standard library's module is imported instead (same behaviour, slower), and a module
+//! the standard library lacks is not there.
 
 use std::fs;
 use std::io;
@@ -38,14 +40,23 @@ const SOURCES: &[Source] = sources![
     "json/encoder.py",
     "json/scanner.py",
     "json/tool.py",
+    "_x2_tags.py",
+    "_x2_venv.py",
     "linecache.py",
     "multiprocessing/context.py",
 ];
 
-/// The modules [`SOURCES`] provides in place of the standard library's: a package with all its
-/// submodules (`<name>/…`), a top-level module (`<name>.py`), or one submodule of a package
-/// the standard library keeps (`<package>/<name>.py` for `package.name`).
-const MODULES: &[&str] = &["json", "linecache", "multiprocessing.context"];
+/// The modules [`SOURCES`] provides in place of the standard library's, or beside them when
+/// the standard library has none of that name: a package with all its submodules
+/// (`<name>/…`), a top-level module (`<name>.py`), or one submodule of a package the standard
+/// library keeps (`<package>/<name>.py` for `package.name`).
+const MODULES: &[&str] = &[
+    "json",
+    "_x2_tags",
+    "_x2_venv",
+    "linecache",
+    "multiprocessing.context",
+];
 
 /// FNV-1a over every path and text of [`SOURCES`], each followed by a zero byte.
 const DIGEST: u64 = {
@@ -84,7 +95,7 @@ fn split(name: &str) -> (PathBuf, &str) {
 
 /// The directory the file finder of `base` searches for the module `name` instead of `base`:
 /// the directory of x2's library that corresponds to `base`, when x2 ships `name` and `base`
-/// is where the standard library keeps it.
+/// is where the standard library keeps (or would keep) it.
 pub(super) fn overlay(base: &Path, name: &str) -> Option<PathBuf> {
     if !MODULES.contains(&name) {
         return None;
@@ -181,7 +192,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{DIGEST, MODULES, SOURCES, ensure, split};
+    use super::{DIGEST, DIRECTORY, MODULES, SOURCES, ensure, overlay, split};
 
     /// A directory of this process's own for the test `name`.
     fn scratch(name: &str) -> PathBuf {
@@ -237,6 +248,19 @@ mod tests {
                 .any(|source| Path::new(source.path) == file || Path::new(source.path) == package);
             assert!(found, "{module}");
         }
+    }
+
+    #[test]
+    fn a_module_the_standard_library_lacks_is_served_from_its_root_only() {
+        let stdlib = super::super::default_stdlib_path();
+        assert!(!stdlib.join("_x2_tags.py").exists());
+        assert_eq!(
+            overlay(stdlib, "_x2_tags"),
+            DIRECTORY.as_deref().map(Path::to_path_buf)
+        );
+        assert_eq!(overlay(&stdlib.join("json"), "_x2_tags"), None);
+        assert_eq!(overlay(Path::new("/elsewhere"), "_x2_tags"), None);
+        assert_eq!(overlay(stdlib, "_x2_tags_other"), None);
     }
 
     #[test]

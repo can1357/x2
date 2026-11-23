@@ -1,9 +1,10 @@
-//! Locate the pinned CPython stdlib, compile its importlib bootstrap, and build the
-//! vendored C stdlib modules (`build_cext.rs`).
+//! Locate the pinned CPython stdlib, compile its importlib bootstrap and record its digest
+//! (`bootstrap_digest.rs`), and build the vendored C stdlib modules (`build_cext.rs`).
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod bootstrap_digest;
 mod build_cext;
 
 /// The workspace root relative to this package. `rerun-if-changed` paths are printed relative
@@ -56,13 +57,16 @@ fn main() {
     );
     println!("cargo:rustc-env=X2_BUILD_STDLIB={directory}");
     build_frozen_bootstrap(Path::new(directory));
+    let digest = bootstrap_digest::bootstrap_digest(Path::new(directory))
+        .unwrap_or_else(|error| panic!("digest of the importlib bootstrap: {error}"));
+    println!("cargo:rustc-env=X2_BOOTSTRAP_DIGEST={digest}");
     build_cext::build(&Path::new(&manifest).join(ROOT));
 }
 
 /// Compiles the pinned importlib bootstrap to verified, target-independent code cache blobs.
 fn build_frozen_bootstrap(stdlib: &Path) {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
-    for name in ["_bootstrap", "_bootstrap_external"] {
+    for name in bootstrap_digest::BOOTSTRAP_MODULES {
         let path = stdlib.join("importlib").join(format!("{name}.py"));
         println!("cargo:rerun-if-changed={}", path.display());
         let filename = format!("<frozen importlib.{name}>");
