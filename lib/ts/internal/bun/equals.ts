@@ -1,5 +1,5 @@
-// internal:bun/test/equals — Bun's deep equality for `bun:test` (bindings.cpp
-// `Bun__deepEquals<isStrict, enableAsymmetricMatchers=true>` with `specialObjectsDequal`, and
+// internal:bun/equals — shared by Bun.deepEquals and bun:test (bindings.cpp
+// `Bun__deepEquals<isStrict, enableAsymmetricMatchers>` with `specialObjectsDequal`, and
 // `Bun__deepMatch` behind `toMatchObject`/`expect.objectContaining`).
 //
 // x2 has no JSC cell types, so each JSC type test is a brand check (`node:util/types`) and
@@ -36,7 +36,10 @@ const EMPTY: unique symbol = Symbol("empty");
 type Slot = unknown | typeof EMPTY;
 
 /** The `(v1, v2)` pairs being compared, for cycles (`stack` in `Bun__deepEquals`). */
-type Stack = [unknown, unknown][];
+interface Stack {
+    pairs: [unknown, unknown][];
+    matchers: boolean;
+}
 
 function isObjectLike(value: unknown): value is Dynamic {
     return value !== null && (typeof value === "object" || typeof value === "function");
@@ -356,24 +359,27 @@ function errorsEqual(strict: boolean, stack: Stack, left: Dynamic, right: Dynami
 /** `Bun__deepEquals<isStrict, enableAsymmetricMatchers = true>`. */
 function deepEqualsAt(strict: boolean, v1: Slot, v2: Slot, stack: Stack, addToStack: boolean): boolean {
     // Asymmetric matchers can match any kind of value, so they come before primitives.
-    if (isAsymmetricMatcher(v2)) return (v2 as Dynamic)[asymmetricMatch](v1 === EMPTY ? undefined : v1);
-    if (isAsymmetricMatcher(v1)) return (v1 as Dynamic)[asymmetricMatch](v2 === EMPTY ? undefined : v2);
+    if (stack.matchers) {
+        if (isAsymmetricMatcher(v2)) return (v2 as Dynamic)[asymmetricMatch](v1 === EMPTY ? undefined : v1);
+        if (isAsymmetricMatcher(v1)) return (v1 as Dynamic)[asymmetricMatch](v2 === EMPTY ? undefined : v2);
+    }
 
     if (v1 !== EMPTY && v2 !== EMPTY && Object.is(v1, v2)) return true;
     if (v1 === EMPTY || v2 === EMPTY) return (v1 === EMPTY) === (v2 === EMPTY);
     if (!isObjectLike(v1) || !isObjectLike(v2)) return false;
 
-    const length = stack.length;
+    const { pairs } = stack;
+    const length = pairs.length;
     for (let i = 0; i < length; i++) {
-        const [first, second] = stack[i];
+        const [first, second] = pairs[i];
         if (first === v1) return second === v2;
         if (second === v2) return false;
     }
-    if (addToStack) stack.push([v1, v2]);
+    if (addToStack) pairs.push([v1, v2]);
     try {
         return compareObjects(strict, stack, v1, v2);
     } finally {
-        if (addToStack) stack.length = length;
+        if (addToStack) pairs.length = length;
     }
 }
 
@@ -403,8 +409,10 @@ function compareObjects(strict: boolean, stack: Stack, o1: Dynamic, o2: Dynamic)
             }
             // A matcher gets what reading the element gives: the value of a getter, undefined
             // for a hole or past the end.
-            if (left === EMPTY && isAsymmetricMatcher(right)) left = o1[i];
-            else if (right === EMPTY && isAsymmetricMatcher(left)) right = o2[i];
+            if (stack.matchers) {
+                if (left === EMPTY && isAsymmetricMatcher(right)) left = o1[i];
+                else if (right === EMPTY && isAsymmetricMatcher(left)) right = o2[i];
+            }
             if (!deepEqualsAt(strict, left, right, stack, true)) return false;
         }
         for (; i < array2Length; i++) {
@@ -479,7 +487,15 @@ function compareObjects(strict: boolean, stack: Stack, o1: Dynamic, o2: Dynamic)
  * true: `toStrictEqual`), asymmetric matchers included.
  */
 export function equals(a: unknown, b: unknown, strict: boolean): boolean {
-    return deepEqualsAt(strict, a, b, [], true);
+    return deepEqualsAt(strict, a, b, { pairs: [], matchers: true }, true);
+}
+
+/** Structural value comparison without interpreting bun:test asymmetric matchers. */
+export function deepEquals(a: unknown, b: unknown, strict: unknown = false): boolean {
+    if (arguments.length < 2) throw new TypeError("Expected 2 values to compare");
+    if (Object.is(a, b)) return true;
+    if (!isObjectLike(a) || !isObjectLike(b)) return false;
+    return deepEqualsAt(strict === true, a, b, { pairs: [], matchers: false }, true);
 }
 
 /**

@@ -5,7 +5,7 @@
 
 import { classPrototype, defineGetter, defineMethod } from "internal:bun/test/asymmetric";
 import { diffValues } from "internal:bun/test/diff";
-import { asymmetricMatch, equals } from "internal:bun/test/equals";
+import { asymmetricMatch, equals } from "internal:bun/equals";
 import {
     type Flags,
     PROMISE_REJECTS,

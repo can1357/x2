@@ -9,7 +9,7 @@
 // native slots and its formatter prints every own key, non-enumerable symbols included
 // (`forEachPropertyOrdered`), so the state lives in WeakMaps keyed by the instance.
 
-import { asymmetricMatch, deepMatch, equals } from "internal:bun/test/equals";
+import { asymmetricMatch, deepMatch, equals } from "internal:bun/equals";
 import {
     type Flags,
     PROMISE_NONE,

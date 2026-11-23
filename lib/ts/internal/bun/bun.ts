@@ -19,6 +19,7 @@ import { codedError } from "internal:errors";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
 import { stringWidth, stripANSI } from "internal:bun/display";
+import { deepEquals } from "internal:bun/equals";
 import { file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { Glob } from "internal:bun/glob";
 import { hash } from "internal:bun/hash";
@@ -156,7 +157,7 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { $, file, Glob, hash, randomUUIDv7, resolveSync, semver, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
+export { $, deepEquals, file, Glob, hash, randomUUIDv7, resolveSync, semver, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
@@ -166,6 +167,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["argv", value(true, true, argv)],
 	["color", value(true, true, color)],
 	["cwd", value(true, false, cwd)],
+	["deepEquals", value(true, true, deepEquals)],
 	["env", value(false, true, env)],
 	["file", value(true, true, file)],
 	["gc", value(true, true, gc)],

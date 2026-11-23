@@ -25,7 +25,7 @@ import {
     stringMatching,
 } from "internal:bun/test/asymmetric";
 import { diffValues, printDiff } from "internal:bun/test/diff";
-import { deepMatch, enumerableKeys, equals, isAsymmetricMatcher } from "internal:bun/test/equals";
+import { deepMatch, enumerableKeys, equals, isAsymmetricMatcher } from "internal:bun/equals";
 import {
     type Flags,
     PROMISE_NONE,
