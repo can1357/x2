@@ -5,6 +5,10 @@
 // Each request runs the source as `node FILE` would: a CommonJS module, its body a fresh function
 // of the module wrapper's parameters (TypeScript with its types stripped first). A run ends when
 // the event loop drains, so timers, I/O and promises the program starts count toward it.
+//
+// V8 keeps every compiled source in a per-isolate compilation cache, so compiling the same text
+// again costs a lookup, not a parse. Each request therefore appends a comment naming the request,
+// and every timed compilation parses and compiles the program as the first one did.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -37,14 +41,16 @@ const text = source.toString("utf8");
 const argv = [process.argv[0], file, ...args];
 const cwd = process.cwd();
 let running = null; // [start, compiled] of the run whose event loop has not drained yet
+let requests = 0; // requests served, naming each compiled text apart from the cached ones
 
 /** Wait for the next request, then compile and start one run; returns at end of requests. */
 function serve() {
   if (read(1).length === 0) return;
   process.argv = argv.slice();
   process.chdir(cwd);
+  const unique = `${text}\n// micro_worker request ${++requests}\n`;
   const start = clock();
-  const body = vm.compileFunction(typescript ? stripTypeScriptTypes(text) : text, WRAPPER, { filename: file });
+  const body = vm.compileFunction(typescript ? stripTypeScriptTypes(unique) : unique, WRAPPER, { filename: file });
   const compiled = clock();
   running = [start, compiled];
   const module = { exports: {} };

@@ -3,6 +3,10 @@
 x2 runs JavaScript and TypeScript programs here too, as ``x2 FILE`` does: compiled by its
 ``TsFileLoader``, then executed with the JS globals as builtins by ``_x2.run_js_main``, which
 also runs the event loop until idle and raises ``SystemExit`` for a nonzero exit code.
+
+The timed compilation is the front end alone, from the source bytes in memory: ``compile`` for
+Python, ``TsFileLoader.source_to_code`` for JavaScript and TypeScript. Neither reads the file
+nor probes or writes a code cache (``.pyc``), so the result does not depend on the cache's state.
 """
 
 import builtins
@@ -32,9 +36,9 @@ def ts_runtime():
 def measure(source, path, clock, ts):
     """Time compilation and execution in a fresh script namespace using the requested clock.
 
-    ``ts`` is ``ts_runtime()`` for a JavaScript or TypeScript program, whose loader compiles the
-    file at ``path`` (holding ``source``), else None. A JS program's execution time includes its
-    event loop.
+    ``ts`` is ``ts_runtime()`` for a JavaScript or TypeScript program, whose loader compiles
+    ``source`` (the contents of the file at ``path``) without reading the file or its code
+    cache, else None. A JS program's execution time includes its event loop.
     """
     main = type(sys)("__main__")
     main.__file__ = path
@@ -49,7 +53,7 @@ def measure(source, path, clock, ts):
 
     start = clock()
     if ts:
-        code = main.__loader__.get_code("__main__")
+        code = main.__loader__.source_to_code(source, path)
     else:
         code = compile(source, path, "exec", dont_inherit=True)
     compiled = clock()

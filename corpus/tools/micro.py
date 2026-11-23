@@ -26,10 +26,11 @@ by language and named with its suffix (``call.py``, ``call.js``), and each langu
 For each program, one worker per implementation receives the source bytes. After a correctness
 check, the workers take turns compiling and executing the source ``--runs`` more times (one with
 ``--fast``: quicker, less precise), each time in a fresh ``__main__`` namespace (a fresh module
-function under node). Each worker times compilation (parse + bytecode compilation; x2 re-reads
-JavaScript and TypeScript files) and execution separately; node's execution lasts until its event
-loop drains. Each program row shows its best execution time. The
-``frontend`` row sums the best compilation times across programs; its multiplier compares
+function under node). Each worker times compilation (parse + bytecode compilation of the source
+in memory: no file read, no code cache, and under node a text V8's compilation cache has not seen,
+so every sample parses afresh, inner functions lazily as V8 does) and execution separately;
+node's execution lasts until its event loop drains. Each program row shows its best execution
+time. The ``frontend`` row sums the best compilation times across programs; its multiplier compares
 those totals. The geometric mean compares execution alone. Both phases default to process CPU time;
 ``--metric wall`` uses elapsed time. Neither clock includes interpreter startup or worker IPC.
 
