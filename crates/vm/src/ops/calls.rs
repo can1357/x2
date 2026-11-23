@@ -1732,48 +1732,64 @@ unsafe fn construct_cached(
 /// The marked YIELD for an exclusive await operand in a scheduler-owned async frame.
 #[inline]
 unsafe fn linear_async_next(st: &St, dst: usize) -> Option<*const Ins> {
-    // SAFETY: the CALL_METHOD_NATIVE handler fetched X; `pc` is the verified successor.
-    let jump = unsafe { *st.pc };
+    // SAFETY: the call's X word was fetched, leaving a verified successor and a live frame.
+    if !unsafe { generator::is_scheduler_owned_async_frame(st.base) } {
+        return None;
+    }
+    // A stitch anchor may patch the ordinary JMP in the execution copy. Decode the
+    // canonical words and use the resulting offset in the execution copy.
+    // SAFETY: `st.pc` is the verified successor in the running code's execution copy.
+    let (code, next) = unsafe {
+        let code = running_code(st);
+        (code, code.pc_of(st.pc))
+    };
+    projected_async_next_marker(&code, next, dst).map(|pc| code.at(pc))
+}
+
+/// The marked yield offset for a zero-argument method call to the builtin async `next`.
+///
+/// `next` is the verified canonical successor of the call and `dst` its result register.
+/// This proves only the bytecode shape and builtin identity, not scheduler ownership or
+/// that the receiver can take the direct request.
+pub fn marked_async_next(code: &Code, next: u32, dst: usize, callee: Value) -> Option<u32> {
+    if !matches!(descr::native_entry(callee), Some(NativeEntry::Unbound { def, .. })
+        if js_runtime::is_async_generator_next(def))
+    {
+        return None;
+    }
+    projected_async_next_marker(code, next, dst)
+}
+
+fn projected_async_next_marker(code: &Code, next: u32, dst: usize) -> Option<u32> {
+    let words = code.canon();
+    let next = next as usize;
+    let jump = *words.get(next)?;
     if jump.op_byte() != Op::JMP as u8 || jump.sd() <= 0 {
         return None;
     }
-    // SAFETY: the call handler's frame and execution copy are live.
-    let code = unsafe { running_code(st) };
-    let read_yield = |at: *const Ins| {
-        code.offset_of(at)?;
-        // SAFETY: `at` was checked against the execution copy.
-        let first = unsafe { *at };
+    let read_yield = |at: usize| {
+        let first = *words.get(at)?;
         if first.op_byte() == Op::WIDE as u8 {
-            let core = at.wrapping_add(1);
-            code.offset_of(core)?;
-            // SAFETY: the WIDE core word is inside the same execution copy.
-            let wide = abi::Wide::new(first, unsafe { *core });
+            let wide = abi::Wide::new(first, *words.get(at + 1)?);
             (wide.core().op_byte() == Op::YIELD as u8).then_some((wide.a(), wide.c(), 2))
         } else {
             (first.op_byte() == Op::YIELD as u8).then_some((first.a(), first.c(), 1))
         }
     };
-    let marked = st.pc.wrapping_add(1);
+
+    let marked = next + 1;
     let (a, c, width) = read_yield(marked)?;
     if a != dst
         || c != compiler::opflags::YIELD_JS_AWAIT_CALL_ITEM as usize
-        || jump.sd() <= width
-        // SAFETY: the handler runs in the live caller frame.
-        || !unsafe { generator::is_scheduler_owned_async_frame(st.base) }
+        || jump.sd() as usize <= width
+        || words.get(marked + width)?.op_byte() != Op::JMP as u8
     {
         return None;
     }
-    let unpack = marked.wrapping_offset(width);
-    code.offset_of(unpack)?;
-    // SAFETY: the instruction word is in the execution copy.
-    if unsafe { *unpack }.op_byte() != Op::JMP as u8 {
-        return None;
-    }
-    // The ordinary path must jump past the internal YIELD and its unpack jump to await
-    // the real return value. It must never interpret a generic call result as a receiver.
-    let ordinary = marked.wrapping_offset(jump.sd());
-    let (a, c, _) = read_yield(ordinary)?;
-    (a == dst && c == compiler::opflags::YIELD_JS_AWAIT as usize).then_some(marked)
+    // A generic call must jump past the internal yield and unpack jump, to the await
+    // of its actual return value. It may not interpret that value as a receiver.
+    let (a, c, _) = read_yield(marked + jump.sd() as usize)?;
+    (a == dst && c == compiler::opflags::YIELD_JS_AWAIT as usize).then_some(marked as u32)
 }
 
 /// `CALL_METHOD_NATIVE`: a method descriptor (`list.append`, `str.join`, `dict.get`, …) called

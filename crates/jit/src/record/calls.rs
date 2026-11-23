@@ -281,6 +281,15 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         return other_call(rec, insn, callee);
     }
+    // A typed call here would allocate a Promise and bypass the interpreter's private
+    // async-next continuation. Stitch before the call so the VM can check ownership and
+    // the live guards and enter that continuation when it is safe.
+    if insn.c == 0
+        && !receiver.is_no_self()
+        && vm::jit_api::marked_async_next(&rec.code(), insn.next, insn.a, callee).is_some()
+    {
+        return Err(Abort("projected async next needs interpreter"));
+    }
     // JS `g.next()` or `g.next(v)` of a suspended or fresh generator without handlers: the
     // interpreter resumes it in the driver (`generator::resume_js_next`), so its body is
     // inlined; its `YIELD` and `RETURN` write a virtual `{ value, done }` to A.

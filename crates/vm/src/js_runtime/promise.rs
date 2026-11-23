@@ -633,6 +633,30 @@ fn fast_then(vm: &mut VmThread, value: Value) -> PyResult<bool> {
     Ok(dict::lookup(&mut vm.rt, proto, key)? == Some(original))
 }
 
+/// Records the native `then` slot after bootstrap has laid out the builtin prototypes.
+pub(super) fn record_then_entry(vm: &mut VmThread) -> PyResult<()> {
+    let proto = Gc::<Dict>::exact(vm.state(&JS_PROMISE_PROTO_KEY))
+        .expect("installed Promise.prototype");
+    let then = vm.state(&JS_PROMISE_THEN_KEY);
+    let key = name(&mut vm.rt, "then")?;
+    let entry = Gc::exact(key)
+        .and_then(|key| dict::str_entry_index(proto, key))
+        .and_then(|index| {
+            let version = dict::keys_version(&mut vm.rt, proto);
+            if version == 0 {
+                return None;
+            }
+            // SAFETY: `index` was resolved against the current layout, without mutation.
+            if unsafe { dict::value_at(proto, index) } != then {
+                return None;
+            }
+            Value::int((i64::from(version) << 32) | i64::from(index))
+        })
+        .unwrap_or(Value::UNBOUND);
+    vm.set_state(&JS_PROMISE_THEN_ENTRY, entry);
+    Ok(())
+}
+
 /// Checks the original `then` entry without hashing, calling accessors, or allocating.
 #[inline]
 pub(super) fn pristine_then(vm: &VmThread) -> bool {
@@ -1059,22 +1083,10 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     properties::install_data(rt, storage, tag_key, tag, TAG)?;
     let then_key = name(rt, "then")?;
     let then = dict::lookup(rt, storage, then_key)?.unwrap_or(Value::UNDEFINED);
-    let entry = Gc::exact(then_key)
-        .and_then(|key| dict::str_entry_index(storage, key))
-        .and_then(|index| {
-            let version = dict::keys_version(rt, storage);
-            if version == 0 {
-                return None;
-            }
-            Value::int((i64::from(version) << 32) | i64::from(index))
-        })
-        .unwrap_or(Value::UNBOUND);
     put(rt, type_namespace(ty), "prototype", proto)?;
     put(rt, globals, "Promise", class)?;
     vm.set_state(&JS_PROMISE_PROTO_KEY, proto);
     vm.set_state(&JS_PROMISE_THEN_KEY, then);
-    vm.set_state(&JS_PROMISE_THEN_ENTRY, entry);
-
     let error = registered(&mut vm.rt, &JS_ERROR_TYPE)?;
     let aggregate = typeops::new_static_type(
         &mut vm.rt,

@@ -1044,6 +1044,11 @@ without owning the scheduler continuation. A marked call admitted by these
 checks becomes an internal direct request, so its child can use the same
 scheduler-owned primitive-yield path as a direct `for await` request.
 
+The trace recorder uses the same canonical marker decoder and checks the exact
+builtin identity before typed lowering. A marked call ends the trace before the
+call so the interpreter can check scheduler ownership and the live request
+guards. Unmarked calls can still use the typed native entry.
+
 ## 11. The trace recorder (`jit::record`, ADR 0061)
 
 `record::TraceRecorder` is the engine's `TraceCompiler` and the recording dispatch state's

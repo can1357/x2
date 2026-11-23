@@ -155,7 +155,7 @@ pub use calls::{
     NATIVE_ISINSTANCE, NATIVE_JS_CONTROL, NATIVE_LEN, NATIVE_ORD, TRY_COUNT_RANGE_BIT, isinstance_cached,
     native_cached, native_method_cached,
 };
-pub use calls::AUX_ASYNC_NEXT;
+pub use calls::{AUX_ASYNC_NEXT, marked_async_next};
 pub use control::{BR_FALSE, BR_TRUE, ENTER, JMP, RETURN, RETURN_NONE, WIDE};
 pub use coro::{
     AITER_NEXT, ASYNC_WITH_ENTER, ASYNC_WITH_EXIT, GET_AITER, GET_AWAITABLE, RESUME, SEND, YIELD,
