@@ -106,7 +106,13 @@ pub(super) extern "C" fn remainder(left: Value, right: Value) -> u64 {
     js_fast_binop(compiler::opflags::JS_OP_MOD, left, right).map_or(MISS, Value::to_bits)
 }
 
-/// The nontrivial strict equality cases (distinct strings or bigints of the same kind).
+/// `ToBoolean` of a JS `BigInt` (`0n` is its one falsy value).
+pub(super) extern "C" fn truthy(value: Value) -> u64 {
+    u64::from(vm::js_runtime::js_truthy(value))
+}
+
+/// The nontrivial strict equality cases (distinct strings, Python big ints, or JS `BigInt`s
+/// of the same kind).
 pub(super) extern "C" fn strict_eq(left: Value, right: Value) -> u64 {
     u64::from(vm::js_runtime::js_strict_eq(left, right))
 }

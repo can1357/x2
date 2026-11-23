@@ -1606,12 +1606,32 @@ impl Compiler<'_, '_> {
         self.asm.cmpi(RDX, STR_HI);
         self.asm.jcc(Cond::E, string);
         self.asm.cmpi(RDX, HEAP_HI);
-        self.asm.jcc(Cond::Ae, truthy);
+        // Without a registered `BigInt` type no `Kind::Obj` value is falsy.
+        let bigint = self.input.js_bigint;
+        let object = (bigint != 0).then(|| self.asm.label());
+        if let Some(object) = object {
+            self.asm.jcc(Cond::A, truthy);
+            self.asm.jcc(Cond::E, object);
+        } else {
+            self.asm.jcc(Cond::Ae, truthy);
+        }
         for value in [FALSE, NONE, UNDEFINED] {
             self.asm.cmpi(RAX, value);
             self.asm.jcc(Cond::E, falsy);
         }
         self.asm.jmp(truthy);
+        if let Some(object) = object {
+            self.asm.bind(object);
+            self.asm.payload(RSI, RAX);
+            self.asm.imm(R11, bigint as u64);
+            self.asm.cmpm(R11, RSI, HDR_TY);
+            self.asm.jcc(Cond::Ne, truthy);
+            self.asm.mov(RDI, RAX);
+            self.call_leaf(js::truthy as *const ());
+            self.asm.test(RAX);
+            self.asm.jcc(Cond::E, falsy);
+            self.asm.jmp(truthy);
+        }
         self.asm.bind(string);
         self.asm.payload(RSI, RAX);
         let len = self.asm.m(RSI, STR_LENGTH);
@@ -1710,13 +1730,18 @@ impl Compiler<'_, '_> {
             self.asm.jcc(Cond::E, leaf);
             self.asm.cmpi(RDX, BIGINT_HI);
             self.asm.jcc(Cond::E, leaf);
-            // JS BigInts wrap their integer payload in a generic native object.
-            self.asm.cmpi(RDX, HEAP_HI);
-            self.asm.jcc(Cond::Ne, unequal);
-            self.asm.payload(RDX, RAX);
-            self.asm.ldb(RDX, RDX, HDR_KIND);
-            self.asm.cmpi32(RDX, ObjKind::Native as u32);
-            self.asm.jcc(Cond::Ne, unequal);
+            // Two `Kind::Obj` values: a JS `BigInt` compares its payload.
+            let bigint = self.input.js_bigint;
+            if bigint == 0 {
+                self.asm.jmp(unequal);
+            } else {
+                self.asm.cmpi(RDX, HEAP_HI);
+                self.asm.jcc(Cond::Ne, unequal);
+                self.asm.payload(RDI, RAX);
+                self.asm.imm(R11, bigint as u64);
+                self.asm.cmpm(R11, RDI, HDR_TY);
+                self.asm.jcc(Cond::Ne, unequal);
+            }
             self.asm.bind(leaf);
             self.asm.mov(RDI, RAX);
             self.asm.mov(RSI, RCX);

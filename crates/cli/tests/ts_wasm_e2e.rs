@@ -1609,6 +1609,82 @@ print("collection interop ok")
     assert_eq!(out, "collection interop ok\n", "{err}");
 }
 
+/// BigInt hot loops (payload `===`, `0n` falsy) and the node-visible surface: printing,
+/// errors, `BigInt.prototype`, `toJSON`. The expected text is node's output.
+const BIGINTS: &str = r#"
+function strictZero(limit) {
+  let hits = 0;
+  for (let i = 0n; i < limit; i += 1n) if (i % 3n === 0n) hits++;
+  return hits;
+}
+function oddBits(n) {
+  let odd = 0, falsy = 0;
+  while (n > 0n) {
+    if (n & 1n) odd++;
+    if (!(n & 2n)) falsy++;
+    n >>= 1n;
+  }
+  return [odd, falsy];
+}
+function mixed(limit) {
+  let same = 0;
+  for (let i = 0; i < limit; i++) {
+    const v = i % 2 ? BigInt(i) : i;
+    if (v === 7) same++;
+    if (v === 7n) same += 10;
+    if (v == 9) same += 100;
+  }
+  return same;
+}
+console.log(strictZero(3000n), oddBits((2n ** 300n - 1n) / 3n).join(), mixed(3000));
+console.log(1n, -0x10n, [2n ** 64n], { k: 0b11n }, new Map([[1n, 2n]]), `${-5n}`, String(7n) + 1);
+console.log(7n / -2n, -7n % 2n, (255n).toString(16), (-255n).toString(2), BigInt.asIntN(8, 255n), BigInt.asUintN(64, -1n));
+console.log(typeof 1n, typeof BigInt.prototype, (1n).constructor === BigInt, Object.getPrototypeOf(1n) === BigInt.prototype);
+console.log(1n == 1, 1n === 1, 2n > 1.5, "0x10" == 16n, 1n < "x", 0n == "", [0n, -0n].includes(0n));
+for (const f of [() => 1n + 1, () => +1n, () => 1n >>> 0n, () => 2n ** -1n, () => 1n / 0n,
+                 () => BigInt(1.5), () => BigInt("1.5"), () => BigInt(undefined), () => JSON.stringify(1n),
+                 () => BigInt.prototype.toString.call(1), () => (1n).toString(37), () => new BigInt(1)]) {
+  try { f(); } catch (e) { console.log(e.name + ": " + e.message); }
+}
+BigInt.prototype.toJSON = function () { return this.toString() + "n"; };
+console.log(JSON.stringify({ a: 12n, b: [3n] }));
+"#;
+
+const BIGINTS_OUT: &str = "1000 150,150 110
+1n -16n [ 18446744073709551616n ] { k: 3n } Map(1) { 1n => 2n } -5 71
+-3n -1n ff -11111111 -1n 18446744073709551615n
+bigint object true true
+true false true true false true true
+TypeError: Cannot mix BigInt and other types, use explicit conversions
+TypeError: Cannot convert a BigInt value to a number
+TypeError: BigInts have no unsigned right shift, use >> instead
+RangeError: Exponent must be positive
+RangeError: Division by zero
+RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
+SyntaxError: Cannot convert 1.5 to a BigInt
+TypeError: Cannot convert undefined to a BigInt
+TypeError: Do not know how to serialize a BigInt
+TypeError: BigInt.prototype.toString requires that 'this' be a BigInt
+RangeError: toString() radix argument must be between 2 and 36
+TypeError: BigInt is not a constructor
+{\"a\":\"12n\",\"b\":[\"3n\"]}
+";
+
+#[test]
+fn js_bigint_semantics_match_node_in_every_tier() {
+    let s = Scratch::new("bigints");
+    let script = s.write("bigints.js", BIGINTS);
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--baseline=always"],
+        &["--jit=on", "--baseline=off", "--jit-hotloop=4"],
+        &["--jit=on", "--jit-hotloop=4"],
+    ] {
+        let (actual, stderr) = run_ok(flags, &script);
+        assert_eq!(actual, BIGINTS_OUT, "x2 {flags:?}\nstderr:\n{stderr}");
+    }
+}
+
 const HOT_NUMBERS: &str = r#"
 function crossing(n: number): string {
     let pos = 70368744177660;

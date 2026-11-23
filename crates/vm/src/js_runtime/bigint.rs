@@ -1,11 +1,15 @@
 //! JavaScript's distinct integer primitive, backed by the exact Python integer engine.
+//!
+//! `BigInt.prototype` is an ordinary object (stored under [`JS_BIGINT_PROTO_KEY`]) whose
+//! native methods take `this` first ([`takes_this`]); the native type keeps the constructor,
+//! the statics and the Python protocol.
 
 use abi::Value;
 use compiler::opflags::*;
 use gc::Tracer;
 use num_bigint::BigInt;
 use objects::compare::RichOp;
-use objects::dict::Dict;
+use objects::dict::{self, Dict};
 use objects::native::{self, NativeObject};
 use objects::number::{BinOp, UnaryOp};
 use objects::string::Str;
@@ -13,13 +17,18 @@ use objects::{
     BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, int, numeric, typeops,
 };
 
-use super::ops_helpers::{is_js_space, js_to_number, number_to_text, to_primitive};
+use super::ops_helpers::{is_js_space, js_to_number, number_to_text, to_primitive, to_text};
 use super::{
-    arg, int_value, new_str, put, range_error, registered, rust_text, syntax_error, type_error,
-    type_rt, vm_of,
+    add_natives, arg, int_value, new_str, put, range_error, registered, rust_text, syntax_error,
+    type_error, type_rt, vm_of,
 };
 use super::JS_BIGINT_TYPE;
+use crate::registry::StateKey;
+
 const MAX_BITS: u64 = 1 << 30;
+
+/// `BigInt.prototype`.
+static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
 
 struct Exact(Value);
 
@@ -57,8 +66,23 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     )?;
     vm_of(rt).register_type(&JS_BIGINT_TYPE, ty);
     let constructor = ty.value(rt);
-    put(rt, super::type_namespace(ty), "prototype", constructor)?;
+    let proto = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(proto).expect("fresh dict");
+    add_natives(rt, storage, PROTO_METHODS)?;
+    put(rt, storage, "constructor", constructor)?;
+    put(rt, super::type_namespace(ty), "prototype", proto)?;
+    vm_of(rt).set_state(&JS_BIGINT_PROTO_KEY, proto);
     put(rt, globals, "BigInt", constructor)
+}
+
+/// `BigInt.prototype`, where property lookups on BigInt values start.
+pub(super) fn prototype(rt: &Rt) -> Value {
+    super::state_rt(rt, &JS_BIGINT_PROTO_KEY)
+}
+
+/// Whether `def` is a `BigInt.prototype` method (they take `this` first).
+pub(super) fn takes_this(def: &MethodDef) -> bool {
+    PROTO_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
 }
 
 pub(super) fn is_constructor(rt: &Rt, ctor: Value) -> bool {
@@ -67,6 +91,16 @@ pub(super) fn is_constructor(rt: &Rt, ctor: Value) -> bool {
 
 fn integer_this(rt: &mut Rt, this: Value) -> PyResult<Value> {
     integer(this).ok_or_else(|| type_error(rt, "BigInt method requires a BigInt receiver"))
+}
+
+/// `thisBigIntValue` of the `BigInt.prototype` method `method`.
+fn this_integer(rt: &mut Rt, this: Value, method: &str) -> PyResult<Value> {
+    integer(this).ok_or_else(|| {
+        type_error(
+            rt,
+            format_args!("BigInt.prototype.{method} requires that 'this' be a BigInt"),
+        )
+    })
 }
 
 fn parse(text: &str) -> Option<BigInt> {
@@ -131,7 +165,13 @@ fn convert(rt: &mut Rt, value: Value, allow_number: bool) -> PyResult<Value> {
             ));
         }
     }
-    Err(type_error(rt, "Cannot convert value to a BigInt"))
+    let shown = if super::symbols::is_symbol(rt, value) {
+        let text = super::symbols::descriptive_string(rt, value)?;
+        Gc::<Str>::exact(text).map_or_else(String::new, rust_text)
+    } else {
+        to_text(rt, value)?
+    };
+    Err(type_error(rt, format_args!("Cannot convert {shown} to a BigInt")))
 }
 
 fn construct(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -162,14 +202,18 @@ fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
     new_str(rt, &int::decimal_text(n))
 }
 
-fn to_string(rt: &mut Rt, value: Value, args: &[Value]) -> PyResult<Value> {
-    let n = integer_this(rt, value)?;
-    let radix = match arg(args, 0) {
+/// `BigInt.prototype.toString(radix)`.
+fn to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let n = this_integer(rt, args[0], "toString")?;
+    let radix = match arg(args, 1) {
         value if value.is_undefined() => 10,
         value => {
             let radix = js_to_number(rt, value)?.trunc();
             if !(2.0..=36.0).contains(&radix) {
-                return Err(range_error(rt, "toString() radix must be between 2 and 36"));
+                return Err(range_error(
+                    rt,
+                    "toString() radix argument must be between 2 and 36",
+                ));
             }
             radix as u32
         }
@@ -182,9 +226,17 @@ fn to_string(rt: &mut Rt, value: Value, args: &[Value]) -> PyResult<Value> {
     new_str(rt, &text)
 }
 
-fn value_of(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    integer_this(rt, value)?;
-    Ok(value)
+/// `BigInt.prototype.toLocaleString`: the decimal digits, as
+/// `Number.prototype.toLocaleString` gives them.
+fn to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let n = this_integer(rt, args[0], "toLocaleString")?;
+    new_str(rt, &int::decimal_text(n))
+}
+
+/// `BigInt.prototype.valueOf`.
+fn value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    this_integer(rt, args[0], "valueOf")?;
+    Ok(args[0])
 }
 
 fn truth(rt: &mut Rt, value: Value) -> PyResult<Value> {
@@ -266,7 +318,7 @@ pub(super) fn arithmetic(
         JS_OP_USHR => {
             return Err(type_error(
                 rt,
-                "BigInts have no unsigned right shift; use >> instead",
+                "BigInts have no unsigned right shift, use >> instead",
             ));
         }
         _ => unreachable!("non-arithmetic operation"),
@@ -323,7 +375,10 @@ fn wrap(rt: &mut Rt, args: &[Value], signed: bool) -> PyResult<Value> {
     let bits = js_to_number(rt, arg(args, 0))?;
     let bits = if bits.is_nan() { 0.0 } else { bits.trunc() };
     if !(0.0..=9_007_199_254_740_991.0).contains(&bits) {
-        return Err(range_error(rt, "Invalid BigInt width"));
+        return Err(range_error(
+            rt,
+            "Invalid value: not (convertible to) a safe integer",
+        ));
     }
     let n = convert(rt, arg(args, 1), false)?;
     let bits = bits as u64;
@@ -370,15 +425,6 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__bool__", NativeFn::NoArgs(truth)),
     MethodDef::method("__hash__", NativeFn::NoArgs(hash)),
     MethodDef::method("__eq__", NativeFn::OneArg(eq)),
-    MethodDef::method("valueOf", NativeFn::NoArgs(value_of)),
-    MethodDef::method(
-        "toString",
-        NativeFn::Positional {
-            min: 0,
-            max: NativeFn::VARARGS,
-            f: to_string,
-        },
-    ),
     MethodDef::static_method(
         "asIntN",
         NativeFn::Positional {
@@ -395,4 +441,25 @@ static METHODS: &[MethodDef] = &[
             f: as_uint_n,
         },
     ),
+];
+
+/// A `BigInt.prototype` method taking `this` plus any arguments.
+const fn proto_method(
+    name: &'static str,
+    f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>,
+) -> MethodDef {
+    MethodDef::method(
+        name,
+        NativeFn::Positional {
+            min: 1,
+            max: NativeFn::VARARGS,
+            f,
+        },
+    )
+}
+
+static PROTO_METHODS: &[MethodDef] = &[
+    proto_method("toString", to_string),
+    proto_method("toLocaleString", to_locale_string),
+    proto_method("valueOf", value_of),
 ];

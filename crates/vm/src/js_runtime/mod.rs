@@ -400,7 +400,11 @@ pub(crate) fn int_value(i: i64) -> Value {
 /// prototype methods).
 pub(crate) fn native_takes_this(value: Value) -> bool {
     descr::native_def(value).is_some_and(|def| {
-        protos::takes_this(def) || control::takes_this(def) || iterators::takes_this(def) || web::takes_this(def)
+        protos::takes_this(def)
+            || control::takes_this(def)
+            || iterators::takes_this(def)
+            || web::takes_this(def)
+            || bigint::takes_this(def)
     })
 }
 

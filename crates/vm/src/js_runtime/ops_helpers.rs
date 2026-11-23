@@ -1134,6 +1134,10 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
         let proto = state_rt(rt, &JS_NUMBER_PROTO_KEY);
         return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
     }
+    if bigint::integer(obj).is_some() {
+        let proto = bigint::prototype(rt);
+        return Ok(chain_lookup(rt, proto, key)?.unwrap_or(Value::UNDEFINED));
+    }
     if obj.is_none() || obj.is_undefined() {
         let shown = text.map_or_else(String::new, rust_text);
         let what = if obj.is_none() { "null" } else { "undefined" };
@@ -1356,13 +1360,14 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
     if Gc::<List>::exact(obj).is_some() || Gc::<Str>::exact(obj).is_some() {
         return Ok(with_receiver(Some(get_ordinary_prop(rt, obj, key)?)));
     }
-    let proto_key = if obj.is_int() || obj.is_float() || obj.is_bigint() {
-        Some(&JS_NUMBER_PROTO_KEY)
+    let proto = if obj.is_int() || obj.is_float() || obj.is_bigint() {
+        Some(state_rt(rt, &JS_NUMBER_PROTO_KEY))
+    } else if bigint::integer(obj).is_some() {
+        Some(bigint::prototype(rt))
     } else {
         None
     };
-    if let Some(proto_key) = proto_key {
-        let proto = state_rt(rt, proto_key);
+    if let Some(proto) = proto {
         return Ok(with_receiver(chain_lookup(rt, proto, key)?));
     }
     if obj.is_none() || obj.is_undefined() || !obj.is_heap() {

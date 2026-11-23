@@ -1015,11 +1015,13 @@ fn is_length(name: Gc<Str>) -> bool {
 
 /// Whether `object` resolves `JS_GET_PROP`/`JS_SET_PROP` through Python's attribute protocol
 /// (`attribute::getattr_opt` / `attribute::setattr`) rather than JS dict/array/str/primitive
-/// or generator-prototype special cases.
+/// or generator-prototype special cases. A JS `BigInt` starts at `BigInt.prototype`: the
+/// generic step looks it up.
 fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
     object.is_heap()
         && !object.is_str()
         && !object.is_bigint()
+        && !primitive_obj(rec, object, &BIGINT_OBJ)
         && Gc::<Dict>::downcast(object).is_none()
         && Gc::<List>::exact(object).is_none()
         && AnyGen::downcast(object).is_none()

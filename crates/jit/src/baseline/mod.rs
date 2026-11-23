@@ -407,6 +407,9 @@ pub struct Input<'a> {
     pub generator: usize,
     /// The addresses of the `str_ascii_iterator` and `str_iterator` types.
     pub str_iterators: (usize, usize),
+    /// The address of the JS `BigInt` type, 0 before the JS runtime registered it: the one
+    /// `Kind::Obj` primitive whose truth and `===` depend on its payload.
+    pub js_bigint: usize,
     /// `--baseline-stress`: generic steps go through [`step`], which flips the stress coin.
     pub stress: bool,
     /// The address of the code's inline-cache miss counter (a `Cell<u32>`, [`Record`]).
@@ -510,6 +513,8 @@ pub struct Tier {
     generator: usize,
     /// [`Input::str_iterators`].
     str_iterators: (usize, usize),
+    /// [`Input::js_bigint`], noted by [`Self::note_js_types`].
+    js_bigint: Cell<usize>,
     /// `--jit-dump=trace`: a line per compiled code object, step counts at the flush.
     dump: bool,
     /// The `--jit-dump` bits of listings (`asm`, `bc`) for [`crate::listing::publish`].
@@ -558,12 +563,23 @@ impl Tier {
                 vm.rt.ty(BuiltinType::StrAsciiIterator).as_ptr().addr(),
                 vm.rt.ty(BuiltinType::StrIterator).as_ptr().addr(),
             ),
+            js_bigint: Cell::new(0),
             dump: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
             listings: config.jit_dump & (vm::state::JIT_DUMP_ASM | vm::state::JIT_DUMP_BC),
             step_counts: (0..512).map(|_| Cell::new(0)).collect(),
             retry: Cell::new(false),
             verdict: Cell::new(false),
         })
+    }
+
+    /// Notes the JS runtime's types once `vm` registered them ([`Input::js_bigint`]); the
+    /// engine calls it at each counter trip, before any compilation.
+    pub fn note_js_types(&self, vm: &VmThread) {
+        if self.js_bigint.get() == 0
+            && let Some(ty) = vm.registered_type(&vm::js_runtime::JS_BIGINT_TYPE)
+        {
+            self.js_bigint.set(ty.as_ptr().addr());
+        }
     }
 
     /// Whether `code` has machine code.
@@ -740,6 +756,7 @@ impl Tier {
             range: self.range,
             generator: self.generator,
             str_iterators: self.str_iterators,
+            js_bigint: self.js_bigint.get(),
             stress: self.shared.stress,
             misses,
             step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),

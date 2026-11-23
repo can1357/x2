@@ -1559,8 +1559,9 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(cond, taken);
     }
 
-    /// `JS_BR_TRUTHY` always decides without a call: JS objects (even empty arrays and
-    /// dicts) are truthy, strings are tested for emptiness, and floats for zero or NaN.
+    /// `JS_BR_TRUTHY` decides without a call but for a `BigInt`: JS objects (even empty
+    /// arrays and dicts) are truthy, strings are tested for emptiness, and floats for zero
+    /// or NaN.
     fn js_branch_truth(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let displacement = self.input.canon[pc + 1].x_displacement();
         let Some(target) = self.target(pc, len, displacement) else {
@@ -1604,13 +1605,33 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Eq, string);
         self.asm.imm(X16, HEAP_HI);
         self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Hs, truthy);
+        // Without a registered `BigInt` type no `Kind::Obj` value is falsy.
+        let bigint = self.input.js_bigint;
+        let object = (bigint != 0).then(|| self.asm.label());
+        if let Some(object) = object {
+            self.asm.b_cond(Cond::Hi, truthy);
+            self.asm.b_cond(Cond::Eq, object);
+        } else {
+            self.asm.b_cond(Cond::Hs, truthy);
+        }
         for value in [FALSE, NONE, UNDEFINED] {
             self.asm.imm(X16, value);
             self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, falsy);
         }
         self.asm.b(Target::Label(truthy));
+        if let Some(object) = object {
+            self.asm.bind(object);
+            self.asm
+                .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
+            self.asm.ldr(X4, X3, HDR_TY);
+            self.asm.imm(X16, bigint as u64);
+            self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, truthy);
+            self.call_leaf(js::truthy as *const ());
+            self.asm.cbz(false, X, X0, falsy);
+            self.asm.b(Target::Label(truthy));
+        }
         self.asm.bind(string);
         self.asm
             .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
@@ -1706,16 +1727,21 @@ impl Compiler<'_, '_> {
             self.asm.imm(X16, BIGINT_HI);
             self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, leaf);
-            // JS BigInts wrap their integer payload in a generic native object.
-            self.asm.imm(X16, HEAP_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-            self.asm.b_cond(Cond::Ne, unequal);
-            self.asm
-                .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
-            self.asm.mem(IntMem::Ldrb, X2, X2, HDR_KIND);
-            self.asm
-                .put(a::cmp_imm(W, X2, ObjKind::Native as u32, false));
-            self.asm.b_cond(Cond::Ne, unequal);
+            // Two `Kind::Obj` values: a JS `BigInt` compares its payload.
+            let bigint = self.input.js_bigint;
+            if bigint == 0 {
+                self.asm.b(Target::Label(unequal));
+            } else {
+                self.asm.imm(X16, HEAP_HI);
+                self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Ne, unequal);
+                self.asm
+                    .put(a::logical_imm(Logic::And, X, X4, X0, Value::PAYLOAD_MASK));
+                self.asm.ldr(X4, X4, HDR_TY);
+                self.asm.imm(X16, bigint as u64);
+                self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Ne, unequal);
+            }
             self.asm.bind(leaf);
             self.call_leaf(js::strict_eq as *const ());
             self.asm.cbz(true, X, X0, equal);

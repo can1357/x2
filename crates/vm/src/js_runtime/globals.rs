@@ -11,7 +11,7 @@ use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, container, mro,
-    repr, typeops,
+    int, repr, typeops,
 };
 
 use super::collections::{self, Cursor, is_map, is_regexp, is_set, regexp_type};
@@ -418,6 +418,9 @@ pub fn inspect(rt: &mut Rt, value: Value, depth: usize) -> PyResult<String> {
     }
     if let Some(text) = Gc::<Str>::exact(value) {
         return Ok(if depth == 0 { rust_text(text) } else { quote(&rust_text(text)) });
+    }
+    if let Some(n) = super::bigint::integer(value) {
+        return Ok(format!("{}n", int::decimal_text(n)));
     }
     if is_primitive(value) || !value.is_heap() {
         if value.is_float() && value.as_f64() == 0.0 && value.as_f64().is_sign_negative() {
@@ -973,6 +976,9 @@ fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
             return Ok(base.value(rt));
         }
         return Ok(state_rt(rt, &JS_FUNCTION_PROTO_KEY));
+    }
+    if super::bigint::integer(obj).is_some() {
+        return Ok(super::bigint::prototype(rt));
     }
     let key = if obj.is_list() {
         &JS_ARRAY_PROTO_KEY

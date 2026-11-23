@@ -4559,6 +4559,9 @@ impl JitEngine for Engine {
         base: *mut Value,
     ) {
         self.count(|stats| &mut stats.loop_trips);
+        if let Some(tier) = &self.baseline {
+            tier.note_js_types(vm);
+        }
         // The interpreter passes a loop header of `code`'s execution copy.
         let anchor = ((header.addr() - code.at(0).addr()) / size_of::<Ins>()) as u32;
         if !code.has_flags(compiler::CodeFlags::OPTIMIZED) {
@@ -4624,6 +4627,9 @@ impl JitEngine for Engine {
 
     fn entry_trip(&self, vm: &mut VmThread, code: Gc<Code>, base: *mut Value) {
         self.count(|stats| &mut stats.entry_trips);
+        if let Some(tier) = &self.baseline {
+            tier.note_js_types(vm);
+        }
         // (A generator or coroutine trips at its first resume, `ENTER` at word 0 in its `GEN`
         // frame; its entry trace ends at a `YIELD`, the recorder's stitch.)
         let traces = ENTRY_TRACES
