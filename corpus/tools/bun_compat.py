@@ -5,9 +5,12 @@ Usage: bun_compat.py [namespace ...] [--x2 PATH] [--jobs N] [--timeout S] [--fil
 
 For each namespace (all of ``bun_suite.NAMESPACES`` when none is given):
 
-- **Surface coverage**: ``target/bun-api/x2-enum.js`` runs under x2 and lists the
-  namespace's export paths; they are compared with the paths ``target/bun-api/surface.json``
-  tags ``runtime``. Every runtime path x2 lacks is printed.
+- **Surface coverage**: ``bun_enum.mjs`` runs under x2 and lists the namespace's export
+  paths with the algorithm of ``target/bun-api/runtime.ts``, which produced Bun's inventory
+  (namespace ``import()``, depth 4, class prototype chains); they are compared with the paths
+  ``target/bun-api/surface.json`` tags ``runtime``. Every runtime path x2 lacks is printed.
+  (``target/bun-api/x2-enum.js`` uses ``require`` and depth 3, which misses ``default`` and
+  the deeper paths Bun's inventory has.)
 - **Test results**: every borrowed test file runs as Bun's CI runs it, from the cached
   repository root: ``x2 test --timeout=30000 <absolute path>``. Exit status 0 is a pass.
   Files listed in ``corpus/bun/<namespace>.xfail`` are expected to fail (``xfail``); one that
@@ -21,8 +24,10 @@ an xfail entry passes; else 0.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -31,7 +36,7 @@ import bun_suite
 import oracle
 
 SURFACE = oracle.ROOT / "target" / "bun-api" / "surface.json"
-ENUMERATOR = oracle.ROOT / "target" / "bun-api" / "x2-enum.js"
+ENUMERATOR = Path(__file__).resolve().parent / "bun_enum.mjs"
 LOGS = oracle.ROOT / "target" / "bun-compat"
 # Bun's CI gives a test file's tests half the file's 60 s budget each.
 PER_TEST_TIMEOUT_MS = 30_000
@@ -49,12 +54,16 @@ def runtime_paths(namespace: str) -> list[str]:
 
 def x2_paths(x2: Path, namespace: str, timeout: float) -> tuple[set[str], str | None]:
     """The export paths x2 has for ``namespace``, or an error description."""
-    try:
-        done = subprocess.run([str(x2), str(ENUMERATOR), namespace], cwd=oracle.ROOT,
-                              env=child_env(), stdin=subprocess.DEVNULL, capture_output=True,
-                              timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        return set(), f"x2-enum.js timed out after {timeout:g} s"
+    # From a directory of its own: x2's importer would also see the files beside the script.
+    with tempfile.TemporaryDirectory() as directory:
+        script = Path(directory) / ENUMERATOR.name
+        shutil.copyfile(ENUMERATOR, script)
+        try:
+            done = subprocess.run([str(x2), str(script), namespace], cwd=directory,
+                                  env=child_env(), stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return set(), f"bun_enum.mjs timed out after {timeout:g} s"
     for line in done.stdout.decode("utf-8", "replace").splitlines():
         try:
             record = json.loads(line)
@@ -65,7 +74,7 @@ def x2_paths(x2: Path, namespace: str, timeout: float) -> tuple[set[str], str | 
                 return set(), f"cannot load: {record.get('error')}"
             return set(record["paths"]), None
     tail = done.stderr.decode("utf-8", "replace").strip().splitlines()[-1:]
-    return set(), f"x2-enum.js exit status {done.returncode}: {' '.join(tail)}"
+    return set(), f"bun_enum.mjs exit status {done.returncode}: {' '.join(tail)}"
 
 
 def child_env() -> dict[str, str]:

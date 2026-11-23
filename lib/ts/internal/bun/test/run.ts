@@ -7,6 +7,7 @@
 // clock, and attributes uncaught errors to the running test.
 
 import { promiseState } from "internal:bun-test-native";
+import * as loop from "internal:loop";
 import { formatError } from "internal:bun/print-error";
 import {
     type DescribeScope,
@@ -24,7 +25,7 @@ import {
     runner,
     takeQueued,
 } from "internal:bun/test/collect";
-import { prettyFmt } from "internal:bun/test/format";
+import { formatThrown, prettyFmt } from "internal:bun/test/format";
 import { type RunningTest, state } from "internal:bun/test/state";
 import { real } from "internal:bun/test/timers";
 import { resetCounts as resetSnapshotCounts } from "internal:bun/test/snapshot";
@@ -855,7 +856,7 @@ export class FileExecution {
     }
 
     /** `BunTest::on_uncaught_exception`. */
-    onUncaught(error: Dynamic, _isRejection: boolean, data: Data): void {
+    onUncaught(error: Dynamic, isRejection: boolean, data: Data): void {
         let status: "hide" | "show" | "between" | "describe";
         if (this.file.phase === "collection") {
             this.file.active.failed = true;
@@ -866,7 +867,7 @@ export class FileExecution {
             status = "between";
         }
         if (status === "hide") return;
-        printUncaught(error, status !== "show", status === "show" ? this : undefined);
+        printUncaught(error, status !== "show", status === "show" ? this : undefined, !isRejection);
     }
 
     /** `run_test_callback`: calls `callback`; returns `data` when it completed synchronously,
@@ -883,7 +884,7 @@ export class FileExecution {
         if (hasDone) {
             args.push((error?: Dynamic) => {
                 const wasError = error !== undefined && error !== null;
-                if (!doneCalled && wasError) onGlobalError(error);
+                if (!doneCalled && wasError) onGlobalError(error, false);
                 doneCalled = true;
                 if (!doneWaiting) return;
                 doneWaiting = false;
@@ -895,12 +896,17 @@ export class FileExecution {
             result = callback.apply(undefined, args);
         } catch (error) {
             this.onUncaught(error, false, data);
+            loop.runMicrotasks();
             return data;
         }
         if (hasDone && !doneCalled) {
             doneWaiting = true;
             refs++;
         }
+        // Bun drains microtasks after the callback (`run_callback_with_result_and_forcefully_
+        // drain_microtasks`), then reports the rejections left unhandled while the test is still
+        // the running one. The test's own promise is handled first, so its rejection fails the
+        // test instead of counting as unhandled.
         if (result instanceof Promise) {
             const [status, value] = promiseState(result);
             if (status === 0) {
@@ -912,11 +918,14 @@ export class FileExecution {
                         complete(true);
                     },
                 );
+                loop.runMicrotasks();
                 return undefined;
             }
+            loop.runMicrotasks();
             if (status === 2) this.onUncaught(value, true, data);
             return data;
         }
+        loop.runMicrotasks();
         return doneWaiting ? undefined : data;
     }
 
@@ -965,11 +974,14 @@ export function setCurrentExecution(execution: FileExecution | undefined): void 
 }
 
 /** Prints an uncaught error, inside the "Unhandled error between tests" frame when it does
- * not belong to a test (and counts it). */
-export function printUncaught(error: Dynamic, between: boolean, execution: FileExecution | undefined): void {
+ * not belong to a test (and counts it). A test callback's synchronous throw prints without
+ * the error's own properties, as Bun prints the exception it catches there. */
+export function printUncaught(error: Dynamic, between: boolean, execution: FileExecution | undefined, sync = false): void {
     beforePrint();
     const colors = state.colors;
-    const text = formatError(error, colors, { hiddenRoot: reporter.hiddenRoot });
+    const text = sync
+        ? formatError(error, colors, { hiddenRoot: reporter.hiddenRoot })
+        : formatThrown(error, colors, reporter.hiddenRoot);
     if (between) {
         summary.unhandledErrors++;
         writeErr(
@@ -982,11 +994,13 @@ export function printUncaught(error: Dynamic, between: boolean, execution: FileE
 }
 
 /** Bun's `on_unhandled_rejection` / uncaught-exception path while a file runs: the error
- * fails the running test (or counts as an error between tests) and the runner advances. */
-export function onGlobalError(error: Dynamic): void {
+ * fails the running test (or counts as an error between tests) and the runner advances.
+ * `thrown` is an exception thrown by a `throw` (an uncaught exception), which Bun prints
+ * without the value's own properties; a rejection's value is printed with them. */
+export function onGlobalError(error: Dynamic, thrown: boolean): void {
     const execution = currentExecution;
     if (execution === undefined) {
-        printUncaught(error, true, undefined);
+        printUncaught(error, true, undefined, thrown);
         return;
     }
     let data = execution.currentData();
@@ -995,7 +1009,7 @@ export function onGlobalError(error: Dynamic): void {
         const sequence = execution.sequences[group.start + data.sequence];
         if (sequence.test !== data.node) data = START;
     }
-    execution.onUncaught(error, true, data);
+    execution.onUncaught(error, !thrown, data);
     // Bun steps the runner at once; stepping on the next task keeps the host's error
     // reporting frames (x2 reports through `process.emit`) off the next tests' stacks.
     execution.runNextTick(data);

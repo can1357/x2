@@ -505,7 +505,8 @@ fn parse_bun_command_line(
         }
         "test" => {
             let rest: Vec<String> = rest.iter().filter(|arg| !flags.take(arg)).cloned().collect();
-            as_module(in_cwd("[test]"), BUN_TEST_SOURCE.to_owned(), &rest, flags)
+            // An `internal:` name keeps the runner's own frames out of reported stacks.
+            as_module("internal:bun/test/main".to_owned(), BUN_TEST_SOURCE.to_owned(), &rest, flags)
         }
         file if is_ts_or_js_file(Path::new(file)) && (index > 0 || env("BUN_OPTIONS").is_some()) => {
             as_file(&tokens[index..], flags)

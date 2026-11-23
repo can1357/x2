@@ -19,7 +19,6 @@
 import * as builtins from "py:builtins";
 import * as os from "py:os";
 import * as sys from "py:sys";
-import * as types from "py:types";
 import { Module, isBuiltin, setModuleMocks } from "internal:cjs";
 import { codedError, determineSpecificType } from "internal:errors";
 import { isProxy } from "internal:types";
@@ -119,7 +118,7 @@ function isObject(value: unknown): value is Dynamic {
 
 /** Whether `value` is a module object (an ES module of this runtime). */
 function isModuleObject(value: unknown): boolean {
-    return isObject(value) && builtins.isinstance(value, types.ModuleType);
+    return isObject(value) && builtins.isinstance(value, builtins.type(sys));
 }
 
 /** `Bun::throwInvalidThisError(…, "Mock")`. */

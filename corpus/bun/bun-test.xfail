@@ -1,0 +1,5 @@
+# Expected failures of Bun's own `bun:test` tests (test/js/bun/test at Bun 1.4.4) under x2.
+# One repository path per line, then `# <reason>: <detail>`; the reasons the roadmap allows are
+# jsc-internals, windows and bun-cli (docs/roadmap/bun-compat.md). Remove an entry once the file
+# passes: `cargo x bun-compat` reports it as xpass and fails.
+test/js/bun/test/fake-timers/fake-timers.test.ts  # jsc-internals: imports `timerInternals` from bun:internal-for-testing and counts AbortSignal cells with heapStats().objectTypeCounts

@@ -13,9 +13,11 @@ every Bun test needs. ``corpus/bun/<namespace>.xfail`` (``:`` written as ``-``) 
 failures, one repository path per line with ``# <reason>: <detail>``; the reason must be one
 the roadmap allows (``REASONS``).
 
-The npm packages a namespace's files import (``test/package.json`` dependencies, minus the
-names ``bun test`` aliases to ``bun:test``) are installed with npm into the cache's
-``test/node_modules``, where Bun's CI has them after ``bun install``.
+The npm packages a namespace's files import (``test/package.json`` dependencies at its
+versions, minus the names ``bun test`` aliases to ``bun:test``) are installed with ``bun
+install`` (npm when that fails) into the cache's ``test/node_modules``, where Bun's CI has them
+after installing ``test/``. Installing all of ``test/package.json`` is not done: it needs
+Bun's whole repository (``file:../packages/...``, ``file:../node_modules/react``).
 
 ``python3 corpus/tools/bun_suite.py fetch [namespace ...]`` fetches without running anything;
 ``cargo x bun-compat`` (``bun_compat.py``) fetches what it needs itself.
@@ -188,22 +190,40 @@ def install(files: dict) -> list[str]:
     done = set(json.loads(marker.read_text(encoding="utf-8"))) if marker.is_file() else set()
     missing = sorted(wanted - done)
     if missing:
-        npm = shutil.which("npm")
-        if npm is None:
-            oracle.die(f"npm is needed to install {', '.join(missing)} for Bun's tests")
         with tempfile.TemporaryDirectory() as staging:
-            (Path(staging) / "package.json").write_text('{"private": true}', encoding="utf-8")
-            specs = [f"{name}@{versions[name]}" for name in sorted(wanted)]
-            result = subprocess.run([npm, "install", "--no-audit", "--no-fund", "--ignore-scripts",
-                                     "--no-package-lock", *specs], cwd=staging,
-                                    capture_output=True, text=True, check=False)
-            if result.returncode != 0:
-                oracle.die(f"npm install {' '.join(specs)} failed:\n{result.stderr.strip()}")
+            manifest = {"private": True, "dependencies": {name: versions[name] for name in sorted(wanted)}}
+            (Path(staging) / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+            if not _install_with(_bun(), ["install", "--ignore-scripts"], staging):
+                npm = shutil.which("npm")
+                if npm is None or not _install_with(npm, ["install", "--no-audit", "--no-fund",
+                                                          "--ignore-scripts", "--no-package-lock"], staging):
+                    oracle.die(f"cannot install {', '.join(missing)} for Bun's tests (bun install and "
+                               "npm install failed)")
             if modules.exists():
                 shutil.rmtree(modules)
             shutil.move(str(Path(staging) / "node_modules"), str(modules))
         _save(marker, json.dumps(sorted(wanted)).encode())
     return sorted(wanted)
+
+
+def _bun() -> str | None:
+    """The `bun` executable: `BUN`, `~/.bun/bin/bun`, else `bun` on `PATH`."""
+    for candidate in (os.environ.get("BUN"), str(Path.home() / ".bun" / "bin" / "bun"), shutil.which("bun")):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _install_with(tool: str | None, args: list[str], cwd: str) -> bool:
+    """Runs a package manager's install in ``cwd``; whether ``node_modules`` came out of it."""
+    if tool is None:
+        return False
+    try:
+        done = subprocess.run([tool, *args], cwd=cwd, capture_output=True, text=True, timeout=900,
+                              check=False)
+    except subprocess.TimeoutExpired:
+        return False
+    return done.returncode == 0 and (Path(cwd) / "node_modules").is_dir()
 
 
 def xfail_path(namespace: str) -> Path:

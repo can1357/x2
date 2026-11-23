@@ -682,7 +682,9 @@ async function runFile(path: string, first: boolean, last: boolean, concurrent: 
         return false;
     }
     execution.addResult({ kind: "start" });
-    execution.run();
+    // Start from a task of its own: the runner drains microtasks around each test, which it
+    // cannot do from inside this async function's own microtask.
+    real.setImmediate(() => execution.run());
     await execution.done;
     finishFile();
     return true;
@@ -791,8 +793,8 @@ export async function main(argv: readonly string[]): Promise<never> {
         exitNow(1);
     };
 
-    process.on("uncaughtException", (error: Dynamic) => onGlobalError(error));
-    process.on("unhandledRejection", (reason: Dynamic) => onGlobalError(reason));
+    process.on("uncaughtException", (error: Dynamic) => onGlobalError(error, true));
+    process.on("unhandledRejection", (reason: Dynamic) => onGlobalError(reason, false));
 
     const { files: allFiles, searched, missingPath, missingRoot } = findTestFiles(options, cwd);
     if (missingPath !== undefined) {
@@ -874,6 +876,7 @@ export async function main(argv: readonly string[]): Promise<never> {
         runner.timeoutOverride = -1;
     }
 
+    summary.expectations += state.expectCalls;
     const snapshotsWritten = flushSnapshots();
     if (summary.pass > 20 && !state.agent && !reporter.dots && !reporter.onlyFailures) {
         if (summary.skip > 0) {

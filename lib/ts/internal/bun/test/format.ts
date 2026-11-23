@@ -2486,6 +2486,16 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
         });
     }
 
+    /** Bun's `print_errorlike_object` for any thrown value: an error with its own properties and
+     * nested errors, any other value after its message line. */
+    thrown(value: Dynamic, hiddenRoot: string | undefined): string {
+        return formatError(value, this.colors, {
+            hiddenRoot,
+            inspectProperty: (property: unknown) => this.errorProperty(property),
+            dumpValue: (other: unknown) => inspect(other, { colors: this.colors }),
+        });
+    }
+
     /** An own property of an error, printed with Bun's error-property formatter settings. */
     private errorProperty(property: unknown): string {
         const saved = {
@@ -3315,6 +3325,15 @@ function isValidUtf8(bytes: Uint8Array): boolean {
  * depth 8). Objects print one property per line, arrays inline until a line gets long, maps as
  * `Map(n) { key: value }`, errors as Bun's error report.
  */
+/**
+ * A thrown value as Bun reports it outside a test callback's synchronous body (rejections,
+ * uncaught errors, a file that fails to load): [`formatError`] with the error's own properties,
+ * or the value itself for a non-error.
+ */
+export function formatThrown(value: unknown, colors: boolean, hiddenRoot?: string): string {
+    return new ConsoleFormatter(colors).thrown(value, hiddenRoot);
+}
+
 export function inspect(value: unknown, options: InspectOptions = {}): string {
     const formatter = new ConsoleFormatter(options.colors === true);
     formatter.quoteStrings = options.quoteStrings === true;

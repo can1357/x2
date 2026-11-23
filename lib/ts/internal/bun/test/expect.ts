@@ -79,8 +79,8 @@ const REJECTED = 2;
 
 /** `increment_expect_call_counter`: one more `expect()` assertion in the test and the run. */
 function countAssertion(): void {
-    state.expectCalls++;
     if (state.test !== undefined) state.test.expectCalls++;
+    else state.expectCalls++;
 }
 
 /** The state of an `Expect` instance, `undefined` for any other value. */

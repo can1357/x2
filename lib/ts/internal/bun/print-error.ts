@@ -464,33 +464,73 @@ function digitCount(n: number): number {
     return String(Math.max(0, n)).length;
 }
 
-/** The name, message, `code` and stack text Bun's `to_zig_exception` reads from a thrown value. */
-function describeThrown(value: Dynamic): { name: string; message: string; code: string | undefined; stack: string } {
+/** What Bun's `to_zig_exception` reads from a thrown value: name, message, `code`, the stack
+ * text, and for an error-like object its `sourceURL`/`line`/`column` frame. */
+interface Thrown {
+    name: string;
+    message: string;
+    code: string | undefined;
+    stack: string;
+    frame: StackFrame | undefined;
+}
+
+/** A property read that a throwing getter turns into `undefined`. */
+function safeGet(value: Dynamic, key: string): Dynamic {
+    try {
+        return value[key];
+    } catch {
+        return undefined;
+    }
+}
+
+function describeThrown(value: Dynamic): Thrown {
     if (value instanceof Error) {
-        let name = "";
-        let message = "";
-        let stack = "";
+        const name = safeGet(value, "name");
+        const message = safeGet(value, "message");
+        const stack = safeGet(value, "stack");
         let code: string | undefined;
-        try {
-            name = String(value.name ?? "");
-        } catch {}
-        try {
-            message = String(value.message ?? "");
-        } catch {}
-        try {
-            stack = typeof value.stack === "string" ? value.stack : "";
-        } catch {}
         try {
             const own = Object.getOwnPropertyDescriptor(value, "code");
             if (own !== undefined && "value" in own && typeof own.value === "string") code = own.value;
         } catch {}
-        return { name, message, code, stack };
+        return {
+            name: name === undefined || name === null ? "" : String(name),
+            message: message === undefined || message === null ? "" : String(message),
+            code,
+            stack: typeof stack === "string" ? stack : "",
+            frame: undefined,
+        };
     }
-    if (typeof value === "string") return { name: "", message: value, code: undefined, stack: "" };
-    if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
-        return { name: "", message: String(value), code: undefined, stack: "" };
+    if (value !== null && typeof value === "object") {
+        const name = safeGet(value, "name");
+        const message = safeGet(value, "message");
+        const sourceURL = safeGet(value, "sourceURL");
+        const line = safeGet(value, "line");
+        const column = safeGet(value, "column");
+        const frame: StackFrame | undefined =
+            typeof sourceURL === "string"
+                ? {
+                      name: "",
+                      isFunction: false,
+                      isAsync: false,
+                      isConstructor: false,
+                      file: sourceURL,
+                      line: typeof line === "number" ? line : 0,
+                      column: typeof column === "number" ? column : 0,
+                  }
+                : undefined;
+        return {
+            name: typeof name === "string" ? name : "",
+            message: typeof message === "string" ? message : "",
+            code: undefined,
+            stack: "",
+            frame,
+        };
     }
-    return { name: "", message: "", code: undefined, stack: "" };
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+        return { name: "", message: String(value), code: undefined, stack: "", frame: undefined };
+    }
+    return { name: "", message: "", code: undefined, stack: "", frame: undefined };
 }
 
 /**
@@ -514,13 +554,20 @@ export interface FormatErrorOptions {
      * `bun test`'s failure printer omits them.
      */
     readonly inspectProperty?: (value: unknown) => string;
+    /**
+     * Formats a thrown value that is not an `Error` (Bun's console formatter, as `console.log`
+     * prints it); when given, the value is printed after its message line, as Bun does for
+     * everything but a test callback's synchronous throw.
+     */
+    readonly dumpValue?: (value: unknown) => string;
 }
 
 function formatErrorInner(value: Dynamic, colors: boolean, options: FormatErrorOptions, visited: Set<unknown>): string {
     const hiddenRoot = options.hiddenRoot;
     visited.add(value);
     const thrown = describeThrown(value);
-    const frames = parseStack(thrown.stack).filter(
+    const parsed = thrown.frame !== undefined ? [thrown.frame] : parseStack(thrown.stack);
+    const frames = parsed.filter(
         frame => !isHiddenFrame(frame) && (hiddenRoot === undefined || !frame.file.startsWith(hiddenRoot)),
     );
     let out = "";
@@ -567,6 +614,8 @@ function formatErrorInner(value: Dynamic, colors: boolean, options: FormatErrorO
     const nested: Dynamic[] = [];
     if (options.inspectProperty !== undefined && value instanceof Error) {
         out += errorProperties(value, thrown.code, colors, options.inspectProperty, visited, nested);
+    } else if (options.dumpValue !== undefined && !(value instanceof Error) && typeof value !== "function") {
+        out += `${options.dumpValue(value)}\n`;
     }
     out += formatStackTrace(frames, colors);
     for (const error of nested) out += `\n${formatErrorInner(error, colors, options, visited)}`;
@@ -584,9 +633,17 @@ function errorProperties(
     visited: Set<unknown>,
     nested: Dynamic[],
 ): string {
-    const keys = Reflect.ownKeys(error).filter(key => typeof key === "symbol" || !/^(0|[1-9]\d*)$/.test(key));
+    const keys = Reflect.ownKeys(error).filter(
+        key => key !== "__js_stack__" && (typeof key === "symbol" || !/^(0|[1-9]\d*)$/.test(key)),
+    );
     const fields = keys.filter(
-        key => key !== "message" && key !== "name" && key !== "stack" && !(key === "code" && code !== undefined),
+        key =>
+            key !== "message" &&
+            key !== "name" &&
+            key !== "stack" &&
+            // x2 keeps an error's captured stack text in this own slot; JS never sees it in Bun.
+            key !== "__js_stack__" &&
+            !(key === "code" && code !== undefined),
     );
     const longest = Math.min(10, Math.max(0, ...keys.map(key => String(key).length)));
     let out = "";

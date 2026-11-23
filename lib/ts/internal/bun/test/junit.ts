@@ -71,10 +71,11 @@ function failureOf(thrown: readonly Dynamic[], cwd: string): { name: string; mes
         for (const frame of parseStack(stack)) {
             if (frame.file.startsWith("internal:") || frame.file.startsWith("bun:")) continue;
             const file = frame.file.startsWith(cwd) ? relative(cwd, frame.file) : frame.file;
-            const func = frame.isFunction ? (frame.name === "" ? "<anonymous>" : frame.name) : "";
+            // The raw function name: an anonymous function's frame shows only its location.
+            const func = frame.name;
             if (file === "" && func === "") continue;
             body += "      at ";
-            if (func !== "") body += `${frame.isAsync ? "async " : ""}${func} (`;
+            if (func !== "") body += `${frame.isConstructor ? "new " : frame.isAsync ? "async " : ""}${func} (`;
             body += file;
             if (frame.line > 0 && frame.column > 0) body += `:${frame.line}:${frame.column}`;
             else if (frame.line > 0) body += `:${frame.line}`;

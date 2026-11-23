@@ -30,7 +30,9 @@ export interface RunnerState {
     file: string | undefined;
     /** The running test; `undefined` between tests and while a file is collected. */
     test: RunningTest | undefined;
-    /** `expect()` calls in the whole run (the summary's "expect() calls"). */
+    /** Matcher calls made outside a running test (at a file's top level, in a describe
+     * callback, in a concurrent test): Bun adds them to the summary's "expect() calls" at
+     * once; a test's own calls are added when it completes. */
     expectCalls: number;
     /** Whether the process runs under `x2 test` (tests are registered and run by the runner). */
     active: boolean;
