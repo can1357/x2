@@ -3035,15 +3035,19 @@ fn ts_loader_source_to_code(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResu
     };
     // SAFETY: loader methods run in the VmThread whose runtime they receive.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let source = if let Some(source) = text(data) {
-        source
-    } else if let Some(raw) = Gc::<objects::bytes::Bytes>::downcast(data) {
-        let raw = objects::bytes::as_bytes(&raw).to_vec();
-        ts_source_text(vm, raw, Path::new(&filename))?
+    let raw = Gc::<objects::bytes::Bytes>::downcast(data);
+    let owned;
+    let source = if let Some(raw) = &raw {
+        // The native call window roots the immutable bytes until compilation returns.
+        std::str::from_utf8(objects::bytes::as_bytes(raw))
+            .map_err(|error| ts_utf8_error(&mut vm.rt, error, Path::new(&filename)))?
+    } else if let Some(source) = text(data) {
+        owned = source;
+        &owned
     } else {
         return Err(vm.rt.raise(Exc::TypeError, "source_to_code() data must be str or bytes"));
     };
-    let unit = compile_ts_text(vm, &source, &filename)?;
+    let unit = compile_ts_text(vm, source, &filename)?;
     Ok(crate::code::load_owned(vm, unit)?.value(&vm.rt))
 }
 
@@ -3128,16 +3132,18 @@ fn read_ts_source(vm: &mut VmThread, path: &Path) -> PyResult<String> {
 
 /// `raw`, the contents of the `TypeScript`/`JavaScript` file at `path`, as UTF-8 text.
 fn ts_source_text(vm: &mut VmThread, raw: Vec<u8>, path: &Path) -> PyResult<String> {
-    String::from_utf8(raw).map_err(|error| {
-        vm.rt.raise(
-            Exc::SyntaxError,
-            format_args!(
-                "Non-UTF-8 code starting at byte {} in file {}",
-                error.utf8_error().valid_up_to(),
-                path.display()
-            ),
-        )
-    })
+    String::from_utf8(raw).map_err(|error| ts_utf8_error(&mut vm.rt, error.utf8_error(), path))
+}
+
+fn ts_utf8_error(rt: &mut Rt, error: std::str::Utf8Error, path: &Path) -> Raised {
+    rt.raise(
+        Exc::SyntaxError,
+        format_args!(
+            "Non-UTF-8 code starting at byte {} in file {}",
+            error.valid_up_to(),
+            path.display()
+        ),
+    )
 }
 
 /// Loads or compiles a `TypeScript`/`JavaScript` source file through the code cache.

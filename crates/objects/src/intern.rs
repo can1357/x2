@@ -181,7 +181,7 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     {
         return Ok(value);
     }
-    let value = intern_spelling(rt, spelling)?;
+    let value = intern_str(rt, spelling)?;
     let statics = &mut rt.shared_mut().interned.statics;
     if statics.try_reserve(1).is_ok() {
         statics.insert(address, (spelling.len(), value));
@@ -189,12 +189,17 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     Ok(value)
 }
 
-fn intern_spelling(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
+/// Interns UTF-8 text, looking up ASCII spellings before allocating a string.
+pub fn intern_str(rt: &mut Rt, spelling: &str) -> PyResult<Value> {
     if spelling.is_ascii() {
-        let hash = crate::hashing::hash_bytes(rt, spelling.as_bytes());
+        let bytes = spelling.as_bytes();
+        let hash = crate::hashing::hash_bytes(rt, bytes);
         let found = rt.shared().interned.find(hash, |value| {
             let text = Gc::<Str>::downcast(value).expect("interned string");
-            string::code_points(text).eq(spelling.bytes().map(u32::from))
+            string::narrow_units(&text).map_or_else(
+                || string::code_points(text).eq(bytes.iter().copied().map(u32::from)),
+                |units| units == bytes,
+            )
         });
         if let Some(value) = found {
             return Ok(value);

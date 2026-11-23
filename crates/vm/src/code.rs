@@ -2284,13 +2284,11 @@ fn prepare_unit(
 }
 
 fn unit_string(rt: &mut Rt, text: &str, name: bool) -> PyResult<Value> {
-    let value = string::from_str(rt, text)?;
     if name || compiler::cache::interned_literal(text.as_bytes()) {
-        if let Some(text) = Gc::<Str>::exact(value) {
-            return intern::intern(rt, text);
-        }
+        intern::intern_str(rt, text)
+    } else {
+        string::from_str(rt, text)
     }
-    Ok(value)
 }
 
 fn unit_literal_string(rt: &mut Rt, text: &frontend::ast::PyStr) -> PyResult<Value> {
