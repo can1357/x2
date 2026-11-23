@@ -527,14 +527,17 @@ pub const CALL_WORK: u32 = 40;
 /// pc), and the whole trace's count.
 fn recorded_work(ir: &IrBuf) -> crate::trace::Work {
     // Cumulative weighted work before each instruction: a helper call does work the IR count
-    // does not show, in the interpreter as in the trace (exception construction, raises).
+    // does not show, in the interpreter as in the trace (exception construction, raises). A
+    // `CALLG` step is the interpreter's own handler run from the trace: it saves nothing (it
+    // costs the trace more than the interpreter), so only its instruction counts; a fragment
+    // of steps between calls (a stitch) then models as the short run it is.
     let count = usize::from(ir.nins().0.saturating_sub(crate::ir::REF_BIAS));
     let mut before = Vec::with_capacity(count + 1);
     let mut total = 0_u32;
     for r in ir.inst_refs() {
         before.push(total);
         let op = ir.op(r);
-        let weight = if op.is_call() || op == IrOp::CALLG {
+        let weight = if op.is_call() {
             1 + CALL_WORK
         } else {
             1

@@ -762,7 +762,9 @@ now; a loop that runs past 4056 passes during an import is traced.
   runs cost more in total than the interpreter would for the recorded work before the exits
   they took (`Trace::work_before(resume pc)`: IR instructions before the last snapshot
   resuming there, set by `jit::compile`; a helper call counts `CALL_WORK` (40) instructions
-  more, the work it does in the interpreter as in the trace; `IR_PICOS` = 700 ps each,
+  more, the work it does in the interpreter as in the trace, while a `CALLG` step counts as
+  its one instruction: it runs the interpreter's own handler and saves nothing, so a stitch
+  fragment of steps between calls models as the short run it is; `IR_PICOS` = 700 ps each,
   `X2_JIT_IR_PICOS` overrides), unless the average run is `LONG_RUN_NANOS` (150 ns) or
   longer. A loop in generator code is never a short inner loop (it leaves at each `YIELD`). At the end of a
   window of `SHORT_RUN_MIN_ENTRIES` (64) measured entries since the trace tree last grew, an
