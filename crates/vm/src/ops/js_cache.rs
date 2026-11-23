@@ -119,7 +119,8 @@ pub(super) enum Plan {
     Inline { address: usize, version: u32, index: u32 },
     Namespace { address: usize, version: u32, keys: u32, index: u32 },
     Method { address: usize, version: u32, function: Value, shadow: ShadowCheck },
-    ClassMethod { version: u32, wrapper: Value, bind: bool },
+    ClassMethod { version: u32, wrapper: Value },
+    NativeGetter { address: usize, version: u32, descriptor: Value },
     AbsentDict { receiver: DictGuard, prototype: DictGuard },
     // `proto_type == 0` means exact dict; the only other permitted type is JsProtoDict
     // itself, never its accessor-bearing subtype.
@@ -138,6 +139,7 @@ impl Plan {
                 Self::Inline { address: a, .. } | Self::Method { address: a, .. },
                 Self::Inline { address: b, .. } | Self::Method { address: b, .. },
             ) => a == b,
+            (Self::NativeGetter { address: a, .. }, Self::NativeGetter { address: b, .. }) => a == b,
             (
                 Self::Prototype { start: a, .. }, Self::Prototype { start: b, .. },
             ) => a == b,
@@ -175,7 +177,7 @@ impl JsCache {
                     tracer.value(prior.owner);
                 }
             }
-            // A class method is weak: its receiver's live, unique type version pins it.
+            // Wrappers and native getters are weak: a matching live type version pins them.
         }
     }
 
@@ -385,7 +387,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         if let Some(wrapper) = js_runtime::class_method_wrapper(rt, object, Gc::<Str>::exact(name)?) {
             let class = Gc::<Type>::downcast(object)?;
             return Some(Plan::ClassMethod {
-                version: class.version.get(), wrapper, bind: rt.is_exact(wrapper, BuiltinType::ClassMethod),
+                version: class.version.get(), wrapper,
             });
         }
         // The slow path's Python tail: any method descriptor (a native one included) the
@@ -400,12 +402,21 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     let instance = Gc::<Instance>::downcast(object)?;
     let ty = instance.ty();
     let address = ty.as_ptr().addr();
-    let load = |plan: LoadPlan| match plan {
+    let load = |rt: &Rt, plan: LoadPlan| match plan {
         LoadPlan::InlineValue { type_version: version, index } => {
             Some(Plan::Inline { address, version, index })
         }
         LoadPlan::DictValue { type_version: version, keys_version: keys, index } => {
             Some(Plan::Namespace { address, version, keys, index })
+        }
+        LoadPlan::NativeGetter { type_version: version, descriptor }
+            if op == Op::JS_GET_PROP
+                && (js_runtime::type_rt(rt, &js_runtime::JS_MAP_TYPE) == Some(ty)
+                    || js_runtime::type_rt(rt, &js_runtime::JS_SET_TYPE) == Some(ty)) =>
+        {
+            // These receivers reach ordinary descriptor lookup without an exotic
+            // property hook. Keep other JS receiver families on their own paths.
+            Some(Plan::NativeGetter { address, version, descriptor })
         }
         LoadPlan::Method { type_version: version, function, shadow }
             if op == Op::JS_LOAD_METHOD && Gc::<Function>::exact(function).is_some() =>
@@ -430,7 +441,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
             {
                 return None;
             }
-            attrs::probe_load(rt, object, name).ok().and_then(load)
+            attrs::probe_load(rt, object, name).ok().and_then(|plan| load(rt, plan))
         }
         _ => None,
     }
@@ -497,8 +508,8 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
         Plan::AbsentDict { receiver, prototype } => {
             let map = Gc::<Dict>::exact(object)?;
             let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+            // Training checked raw readability; a metadata override invalidates the keys guard.
             (receiver.matches(map) && prototype.matches(proto)
-                && dict::metadata(map).is_none() && dict::metadata(proto).is_none()
                 && object != js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY))
                 .then_some(Value::UNDEFINED)
         }
@@ -523,15 +534,17 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
 #[inline(always)]
 fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
     let callable = match *plan {
-        Plan::ClassMethod { version, wrapper, bind } => {
+        Plan::ClassMethod { version, wrapper } => {
             let class = Gc::<Type>::downcast(object)?;
-            if class.version.get() != version || !class.js_prototype.get().is_none() {
+            if class.version.get() != version {
                 return None;
             }
             let function = instance::field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD);
-            // Uninitialized wrappers map their unbound field to None in __get__.
+            // Reload the callable and its receiver convention: Python may reinitialize
+            // the wrapper without replacing its slot on the class.
             if function.is_unbound() { return None; }
-            return Some((function, if bind { object } else { Value::NO_SELF }));
+            let receiver = if js_runtime::binds_receiver(function) { object } else { Value::NO_SELF };
+            return Some((function, receiver));
         }
         Plan::Method { version, function, shadow, .. } => {
             return attrs::method_hit(rt, object, version, shadow).then_some((function, object));
@@ -608,6 +621,18 @@ pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
     for plan in active_attr_cache(site)?.plans() {
         if let Some(value) = prop_value(rt, plan, object) {
             return Some(value);
+        }
+    }
+    None
+}
+
+/// A version-matched getter for the interpreter. Calling it is not a leaf operation.
+pub(super) fn native_getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
+    for &plan in active_attr_cache(site)?.plans() {
+        if let Plan::NativeGetter { version, descriptor, .. } = plan
+            && rt.type_of(object).version.get() == version
+        {
+            return Some(descriptor);
         }
     }
     None
@@ -749,26 +774,40 @@ pub(crate) fn ways(storage: *const JsCache) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objects::{intern, tuple, typeops};
+    use js_runtime::napi_api::{call, construct, delete, get, set};
+    use objects::{MethodDef, NativeFn, intern, tuple, typeops};
+
+    static GETTER: MethodDef =
+        MethodDef::method("get cache_test", NativeFn::NoArgs(|_, _| Ok(Value::TRUE)));
 
     #[test]
-    fn class_wrapper_cache_requires_an_unmaterialized_js_prototype() {
+    fn class_wrapper_cache_invalidates_on_static_store_and_delete() {
         let mut interpreter = crate::Interpreter::new(crate::VmConfig {
             native_stack_bytes: 1 << 20,
             ..crate::VmConfig::default()
         }).unwrap();
-        let rt = &mut interpreter.main_context_mut().rt;
-        abi::rooted(rt, 5, |rt, roots| {
+        let vm = interpreter.main_context_mut();
+        js_runtime::ensure_installed(vm).unwrap();
+        let rt = &mut vm.rt;
+        abi::rooted(rt, 8, |rt, roots| {
             let key = intern::intern_static(rt, "method").unwrap();
             roots.set(0, key);
             let text = Gc::<Str>::exact(key).unwrap();
             let ns = dict::new(rt).unwrap();
             roots.set(1, ns);
-            let wrapper_ty = rt.ty(BuiltinType::ClassMethod);
+            let removed = intern::intern_static(rt, "removed").unwrap();
+            roots.set(5, removed);
+            let statics = dict::new(rt).unwrap();
+            roots.set(6, statics);
+            let statics_key = intern::intern_static(rt, "__js_statics__").unwrap();
+            dict::setitem(rt, Gc::exact(ns).unwrap(), statics_key, statics).unwrap();
+            let wrapper_ty = rt.ty(BuiltinType::StaticMethod);
             let wrapper = instance::new(rt, wrapper_ty).unwrap();
             roots.set(2, wrapper);
-            instance::set_field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD, Value::TRUE);
-            dict::setitem(rt, Gc::exact(ns).unwrap(), key, wrapper).unwrap();
+            let original = descr::new_native_function(rt, &GETTER, Value::NONE).unwrap();
+            instance::set_field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD, original);
+            dict::setitem(rt, Gc::exact(statics).unwrap(), key, wrapper).unwrap();
+            dict::setitem(rt, Gc::exact(statics).unwrap(), removed, wrapper).unwrap();
             let bases = tuple::from_slice(rt, &[]).unwrap();
             roots.set(3, bases);
             let meta = rt.ty(BuiltinType::Type);
@@ -777,16 +816,116 @@ mod tests {
             roots.set(4, class);
             let ty = Gc::<Type>::downcast(class).unwrap();
             assert_eq!(js_runtime::class_method_wrapper(rt, class, text), None);
-            js_runtime::mark_class(rt, ty);
+            js_runtime::mark_class(rt, ty).unwrap();
+            assert!(ty.js_prototype.get().is_obj());
             assert_eq!(js_runtime::class_method_wrapper(rt, class, text), Some(wrapper));
             let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
-            assert_eq!(method_value(rt, &plan, class), Some((Value::TRUE, class)));
-            // Side tables belong to a materialized prototype; they can change without
-            // changing the class version. Neither an old cache nor a new probe can hit.
-            ty.js_prototype.set(rt, ty, ns);
-            assert_eq!(js_runtime::class_method_wrapper(rt, class, text), None);
+            assert_eq!(method_value(rt, &plan, class), Some((original, Value::NO_SELF)));
+
+            let version = ty.version.get();
+            let replacement = descr::new_native_function(rt, &GETTER, Value::NONE).unwrap();
+            roots.set(7, replacement);
+            set(rt, class, key, replacement).unwrap();
+            assert_ne!(ty.version.get(), version);
             assert_eq!(method_value(rt, &plan, class), None);
             assert_eq!(probe_attr(rt, Op::JS_LOAD_METHOD, class, key), None);
+            assert_eq!(get(rt, class, key).unwrap(), replacement);
+
+            let version = ty.version.get();
+            let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, removed).unwrap();
+            assert_eq!(method_value(rt, &plan, class), Some((original, Value::NO_SELF)));
+            assert!(delete(rt, class, removed).unwrap());
+            assert_ne!(ty.version.get(), version);
+            assert_eq!(method_value(rt, &plan, class), None);
+            assert_eq!(probe_attr(rt, Op::JS_LOAD_METHOD, class, removed), None);
+            assert_eq!(get(rt, class, removed).unwrap(), Value::UNDEFINED);
+        });
+    }
+
+    #[test]
+    fn absent_dict_cache_invalidates_on_prototype_changes() {
+        let mut interpreter = crate::Interpreter::new(crate::VmConfig {
+            native_stack_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        }).unwrap();
+        let vm = interpreter.main_context_mut();
+        js_runtime::ensure_installed(vm).unwrap();
+        let rt = &mut vm.rt;
+        abi::rooted(rt, 9, |rt, roots| {
+            let key = intern::intern_static(rt, "cache_test").unwrap();
+            roots.set(0, key);
+            let receiver = dict::new(rt).unwrap();
+            roots.set(1, receiver);
+            let default = js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY);
+            assert!(dict::metadata(Gc::exact(default).unwrap()).is_some());
+            let absent = probe_attr(rt, Op::JS_GET_PROP, receiver, key).unwrap();
+            assert!(matches!(absent, Plan::AbsentDict { .. }));
+            assert_eq!(prop_value(rt, &absent, receiver), Some(Value::UNDEFINED));
+
+            let ctor_key = intern::intern_static(rt, "Object").unwrap();
+            let builtins = js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY);
+            let ctor = get(rt, builtins, ctor_key).unwrap();
+            roots.set(2, ctor);
+            let set_proto_key = intern::intern_static(rt, "setPrototypeOf").unwrap();
+            let set_proto = get(rt, ctor, set_proto_key).unwrap();
+            roots.set(3, set_proto);
+            let other_proto = dict::new(rt).unwrap();
+            roots.set(4, other_proto);
+            set(rt, other_proto, key, Value::FALSE).unwrap();
+
+            assert!(call(rt, set_proto, ctor, &[default, other_proto]).is_err());
+            rt.clear_exception();
+            assert_eq!(prop_value(rt, &absent, receiver), Some(Value::UNDEFINED));
+            call(rt, set_proto, ctor, &[receiver, other_proto]).unwrap();
+            assert_eq!(prop_value(rt, &absent, receiver), None);
+            assert_eq!(get(rt, receiver, key).unwrap(), Value::FALSE);
+
+            let receiver = dict::new(rt).unwrap();
+            roots.set(5, receiver);
+            let absent = probe_attr(rt, Op::JS_GET_PROP, receiver, key).unwrap();
+            assert!(matches!(absent, Plan::AbsentDict { .. }));
+            assert_eq!(prop_value(rt, &absent, receiver), Some(Value::UNDEFINED));
+            let descriptor = dict::new(rt).unwrap();
+            roots.set(6, descriptor);
+            let getter = descr::new_native_function(rt, &GETTER, Value::NONE).unwrap();
+            roots.set(7, getter);
+            let get_key = intern::intern_static(rt, "get").unwrap();
+            set(rt, descriptor, get_key, getter).unwrap();
+            let define_key = intern::intern_static(rt, "defineProperty").unwrap();
+            let define = get(rt, ctor, define_key).unwrap();
+            roots.set(8, define);
+            call(rt, define, ctor, &[default, key, descriptor]).unwrap();
+            assert_eq!(prop_value(rt, &absent, receiver), None);
+            assert_eq!(get(rt, receiver, key).unwrap(), Value::TRUE);
+        });
+    }
+
+    #[test]
+    fn native_getter_plan_reads_live_collection_size() {
+        let mut interpreter = crate::Interpreter::new(crate::VmConfig {
+            native_stack_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        }).unwrap();
+        let vm = interpreter.main_context_mut();
+        js_runtime::ensure_installed(vm).unwrap();
+        let rt = &mut vm.rt;
+        abi::rooted(rt, 2, |rt, roots| {
+            let ctor = js_runtime::type_rt(rt, &js_runtime::JS_MAP_TYPE).unwrap().value(rt);
+            let map = construct(rt, ctor, &[]).unwrap();
+            roots.set(0, map);
+            let size = intern::intern_static(rt, "size").unwrap();
+            roots.set(1, size);
+            let plan = probe_attr(rt, Op::JS_GET_PROP, map, size).unwrap();
+            let Plan::NativeGetter { version, descriptor, .. } = plan else {
+                panic!("expected native getter, got {plan:?}");
+            };
+            assert_eq!(rt.type_of(map).version.get(), version);
+            assert_eq!(prop_value(rt, &plan, map), None);
+            assert_eq!(descr::getset_get(rt, descriptor, map).unwrap(), Value::int(0).unwrap());
+            let put_key = intern::intern_static(rt, "set").unwrap();
+            let put = get(rt, map, put_key).unwrap();
+            call(rt, put, map, &[Value::TRUE, Value::FALSE]).unwrap();
+            assert_eq!(descr::getset_get(rt, descriptor, map).unwrap(), Value::int(1).unwrap());
         });
     }
 }

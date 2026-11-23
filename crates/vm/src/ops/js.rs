@@ -387,6 +387,16 @@ unsafe extern "C" fn get_prop_slow(
     to_abi(js_runtime::js_get_prop_slow(vm, object, unsafe { (*site).name }))
 }
 
+/// An interpreter cache hit whose getter can allocate, re-enter, or raise.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn native_getter_load(th: *mut Thread, descriptor: Value, object: Value) -> u64 {
+    // SAFETY: slow! published the frame and its receiver; the receiver's type keeps
+    // the version-matched descriptor live.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(objects::descr::getset_get(rt, descriptor, object))
+}
+
 /// Slow property store, also used to train a cold site.
 ///
 /// # Safety
@@ -827,6 +837,12 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
         return Ctl::Next;
     }
     generic!(st, o);
+    if let Some(descriptor) = js_cache::native_getter_hit(rt, cache, object) {
+        let value = slow!(st, o, native_getter_load(st.th, descriptor, object));
+        // SAFETY: verified destination, written only after a successful getter.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
     // SAFETY: live site; the hit had no visible effect on a miss.
     unsafe {
         quicken::miss(st.th, o.start(), &raw mut (*site).state);

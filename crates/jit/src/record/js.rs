@@ -1845,17 +1845,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     }
     if js_runtime::class_method_wrapper(access::runtime(rec), object, text).is_some() {
-        // A side-table override need not change the class version. Pin the class before
-        // guarding its live prototype word; Python's wrapper path guards the version
-        // and reloads the mutable wrapped callable.
-        let receiver = rec.get(insn.b)?;
-        let class = rec.kobj(object)?;
-        guard_identity(rec, receiver, class)?;
-        let address = Gc::<Type>::downcast(object).expect("class wrapper").as_ptr();
-        let at = access::kptr(rec, address.addr() + core::mem::offset_of!(Type, js_prototype))?;
-        let proto = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, crate::ir::ops::XLOAD_VALUE | 3)?;
-        let none = rec.kval(Value::NONE)?;
-        rec.guard(IrOp::EQ, proto, none)?;
+        // The wrapper path guards the class version and the wrapped callable.
         if access::js_load_method(rec, insn, object)? {
             return Ok(());
         }

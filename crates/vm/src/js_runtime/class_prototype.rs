@@ -174,21 +174,48 @@ pub fn uses_class_prototype_protocol(_rt: &Rt, value: Value) -> bool {
     Gc::<Type>::downcast(value).is_some_and(has_view) || owner(value).is_some()
 }
 
-/// An own static wrapper whose JS lookup delegates to Python without consulting a
-/// side table. Hits must recheck the class version and the unmaterialized prototype:
-/// a static assignment can install an override there without touching the MRO.
-/// Restricting to own wrappers avoids a guard for every prototype in an inherited lookup.
+/// An own, namespace-backed static method. The class version guards the namespace
+/// and the side tables that decide whether JS lookup reaches its wrapper.
 pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Value> {
     let class = Gc::<Type>::downcast(object)?;
-    if class.ty() != rt.ty(BuiltinType::Type) || !class.js_prototype.get().is_none() || class.version.get() == 0
-        || string::cached_hash(name).is_none() || str_is(name, "prototype")
+    let key = name.value(rt);
+    if class.ty() != rt.ty(BuiltinType::Type)
+        || !has_view(class)
+        || class.version.get() == 0
+        || string::cached_hash(name).is_none()
+        || is_reserved(key)
         || mro::lookup(class.ty(), name).is_some()
     {
         return None;
     }
-    let wrapper = mro::own_attribute(class, name)?;
-    (rt.is_exact(wrapper, BuiltinType::ClassMethod) || rt.is_exact(wrapper, BuiltinType::StaticMethod))
-        .then_some(wrapper)
+    // Without a static table only reserved properties are own. A namespace wrapper
+    // alone may instead be shadowed by an inherited JS static.
+    let flags = flags_of(dict::lookup_fast(rt, static_keys(rt, class)?, key)??)?;
+    if flags & ACCESSOR != 0
+        || is_constructor_key(key) && proto_keys(rt, class).is_none()
+    {
+        return None;
+    }
+    if let Some(values) = static_values(rt, class)
+        && dict::find_fast(rt, values, key)?.is_some()
+    {
+        return None;
+    }
+    if let Some(keys) = proto_keys(rt, class)
+        && !private_key(key)
+        && dict::find_fast(rt, keys, key)?.is_some()
+    {
+        return None;
+    }
+    let wrapper = dict::lookup_fast(rt, type_namespace(class), key)??;
+    let class_method = rt.is_exact(wrapper, BuiltinType::ClassMethod);
+    if !class_method && !rt.is_exact(wrapper, BuiltinType::StaticMethod) {
+        return None;
+    }
+    // The recorder stages the receiver from the wrapper kind. JS lookup actually
+    // decides from the wrapped value, which Python code can replace in place.
+    let callable = instance::field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD);
+    (!callable.is_unbound() && binds_receiver(callable) == class_method).then_some(wrapper)
 }
 
 /// Marks a class a JS class body created, and distributes its static members.
@@ -271,6 +298,7 @@ pub(crate) fn install_builtin(
     statics: &'static [Member],
     prototype: &'static [Member],
 ) -> PyResult<()> {
+    slots::type_modified(rt, ty, Change::Attribute)?;
     let view = view_object(rt, ty)?;
     rooted(rt, 3, |rt, roots| {
         roots.set(0, view);
@@ -380,6 +408,7 @@ fn species_get(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// Sets the constructor `class`'s own `prototype` value to `prototype` (a builtin whose
 /// prototype is another type's view or dict).
+/// The reserved `prototype` key cannot affect a cached static method.
 pub(crate) fn set_builtin_prototype(rt: &mut Rt, class: Gc<Type>, prototype: Value) -> PyResult<()> {
     let key = super::name(rt, "prototype")?;
     put_static_value(rt, class, key, prototype)
@@ -920,6 +949,9 @@ fn store_proto(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) -> 
         roots.set(2, property.getter());
         roots.set(3, property.setter());
         let was_member = proto_flags(rt, class, key)?.is_some();
+        // Moving a static aside or editing membership can invalidate a lookup even
+        // if the subsequent namespace write is a no-op or fails.
+        slots::type_modified(rt, class, Change::Attribute)?;
         // A static in the slot moves aside first.
         if !was_member
             && static_flags(rt, class, key)?.is_some()
@@ -968,6 +1000,7 @@ fn store_static(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) ->
         roots.set(1, property.value());
         roots.set(2, property.getter());
         roots.set(3, property.setter());
+        slots::type_modified(rt, class, Change::Attribute)?;
         let table = materialize_statics(rt, class)?;
         dict::setitem(rt, table, key, flags_value(property.flags()))?;
         let slot_free = !is_reserved(key) && proto_flags(rt, class, key)?.is_none();
@@ -990,7 +1023,7 @@ fn store_static(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) ->
         if slot_free {
             write_namespace(rt, class, key, None)?;
         }
-        slots::type_modified(rt, class, Change::Attribute)
+        Ok(())
     })
 }
 
@@ -1005,6 +1038,7 @@ fn store(rt: &mut Rt, side: Side, class: Gc<Type>, key: Value, property: Propert
 fn remove(rt: &mut Rt, side: Side, class: Gc<Type>, key: Value) -> PyResult<()> {
     rooted(rt, 1, |rt, roots| {
         roots.set(0, key);
+        slots::type_modified(rt, class, Change::Attribute)?;
         match side {
             Side::Proto => {
                 let table = materialize_proto(rt, class)?;
@@ -1020,7 +1054,6 @@ fn remove(rt: &mut Rt, side: Side, class: Gc<Type>, key: Value) -> PyResult<()> 
                 if !is_reserved(key) && proto_flags(rt, class, key)?.is_none() {
                     write_namespace(rt, class, key, None)?;
                 }
-                slots::type_modified(rt, class, Change::Attribute)?;
             }
         }
         Ok(())
@@ -1421,6 +1454,7 @@ pub(super) fn is_extensible(rt: &Rt, obj: Value) -> Option<bool> {
 
 /// Names an anonymous class from its definition site (`{ key: class {} }`) unless it
 /// defines its own `name`.
+/// The reserved `name` key cannot affect a cached static method.
 pub(super) fn set_inferred_name(rt: &mut Rt, class: Gc<Type>, name: Value) -> PyResult<()> {
     if !has_view(class) {
         return Ok(());
