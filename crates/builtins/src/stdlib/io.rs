@@ -86,6 +86,7 @@ pub use base::{BUFFERED_IO_BASE, IO_BASE, RAW_IO_BASE, TEXT_IO_BASE, UNSUPPORTED
 pub use buffered::{BUFFERED_RANDOM, BUFFERED_READER, BUFFERED_RW_PAIR, BUFFERED_WRITER};
 pub use file::FILE_IO;
 pub use memory::{BYTES_IO, BYTES_IO_BUFFER, STRING_IO};
+pub(crate) use memory::export_binary_buffer;
 pub use open::OPEN_FUNCTION;
 pub use text::{INCREMENTAL_NEWLINE_DECODER, TEXT_CODEC, TEXT_IO_WRAPPER};
 pub(crate) use text::{exact_pair_fits, exact_write, exact_write_pair};

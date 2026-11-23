@@ -486,9 +486,24 @@ fn loads(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     unpickler::load_function(rt, unpickler::Source::Data(data), options)
 }
 
+fn forking_dumps(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    let [object, protocol, base, extra, cache] = bind(
+        rt,
+        "_forking_dumps",
+        ["obj", "protocol", "base", "extra", "cache"],
+        5,
+        5,
+        5,
+        args,
+        kwnames,
+    )?;
+    pickler::forking_dumps(rt, object, protocol, base, extra, cache)
+}
+
 static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("dump", NativeFn::Keywords(dump)),
     MethodDef::method("dumps", NativeFn::Keywords(dumps)),
+    MethodDef::method("_forking_dumps", NativeFn::Keywords(forking_dumps)),
     MethodDef::method("load", NativeFn::Keywords(load)),
     MethodDef::method("loads", NativeFn::Keywords(loads)),
 ];

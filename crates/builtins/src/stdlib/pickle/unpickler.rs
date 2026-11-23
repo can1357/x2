@@ -1,6 +1,7 @@
 //! `_pickle.Unpickler`, its memo proxy and the `load`/`loads` machinery.
 
 use core::cell::{Cell, RefCell};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use abi::Value;
@@ -29,6 +30,12 @@ const MIN_READ_BUF_SIZE: usize = 1 << 20;
 
 /// `MEMO_SIZE`: the memo array slots an unpickler starts with.
 const MEMO_SIZE: usize = 32;
+const SPARE_CAPACITY: usize = 16 * 1024;
+
+thread_local! {
+    static SPARE_STACK: Cell<Vec<Value>> = const { Cell::new(Vec::new()) };
+    static SPARE_MEMO: Cell<Vec<Value>> = const { Cell::new(Vec::new()) };
+}
 /// The `BINFLOAT` opcode.
 const BINFLOAT: u8 = b'G';
 
@@ -64,9 +71,9 @@ struct UnpicklerObject {
     initialized: Cell<bool>,
 }
 
-// SAFETY: the stack and memo Values are reported to the tracer; every store runs the owner's
-// write barrier, borrows never span a call that can run Python, and dropping frees only Rust
-// memory.
+// SAFETY: the stack and memo Values are reported to the tracer; stores of heap references
+// run the owner's write barrier. Borrows never span calls into Python, and dropping frees
+// only Rust memory.
 unsafe impl NativeObject for UnpicklerObject {
     fn trace(&self, tracer: &mut gc::Tracer) {
         tracer.values(&self.stack.borrow());
@@ -140,7 +147,7 @@ struct Load<'a> {
     this: Value,
     /// The payload of `this`, which the caller keeps rooted for the load.
     state: &'a UnpicklerObject,
-    input: Vec<u8>,
+    input: Cow<'a, [u8]>,
     next: usize,
     prefetched: usize,
     /// CPython's `frame_end`: reads stop here while a frame is open (PEP 3154); its
@@ -182,7 +189,9 @@ impl Load<'_> {
 
     fn push(&self, rt: &Rt, value: Value) {
         self.state().stack.borrow_mut().push(value);
-        barrier(rt, self.this);
+        if value.is_heap() {
+            barrier(rt, self.this);
+        }
     }
 
     fn pop(&self, rt: &mut Rt) -> PyResult<Value> {
@@ -246,7 +255,7 @@ impl Load<'_> {
 
     /// CPython's `input_len`: the end of the readable input, capped at the current frame's
     /// end while one is open.
-    const fn input_len(&self) -> usize {
+    fn input_len(&self) -> usize {
         match self.frame_end {
             Some(end) => end,
             None => self.input.len(),
@@ -266,7 +275,7 @@ impl Load<'_> {
 
     /// `_Unpickler_SetStringInput`.
     fn set_input(&mut self, rt: &mut Rt, data: Value) -> PyResult<usize> {
-        self.input = buffer_bytes(rt, data)?;
+        self.input = Cow::Owned(buffer_bytes(rt, data)?);
         self.next = 0;
         self.prefetched = self.input.len();
         self.frame_end = None;
@@ -320,7 +329,7 @@ impl Load<'_> {
                         data.resize(previous, 0);
                         self.read_file_exact(rt, size - previous, &mut data)?;
                     }
-                    self.input = data;
+                    self.input = Cow::Owned(data);
                     self.next = 0;
                     self.prefetched = self.input.len();
                     self.frame_end = None;
@@ -332,12 +341,18 @@ impl Load<'_> {
     }
 
     /// `_Unpickler_Read`: the start of `count` bytes in `self.input`.
+    #[inline]
     fn read(&mut self, rt: &mut Rt, count: usize) -> PyResult<usize> {
         if count <= self.input_len() - self.next {
             let start = self.next;
             self.next += count;
             return Ok(start);
         }
+        self.read_slow(rt, count)
+    }
+
+    #[cold]
+    fn read_slow(&mut self, rt: &mut Rt, count: usize) -> PyResult<usize> {
         if self.next > isize::MAX as usize - count {
             return Err(unpickling_error(
                 rt,
@@ -481,19 +496,15 @@ impl Load<'_> {
     /// index the array now covers moves into the array.
     fn memo_get(&self, index: usize) -> Option<Value> {
         let data = self.state();
-        let mut memo = data.memo.borrow_mut();
-        if let Some(&value) = memo.get(index)
-            && !value.is_missing()
-        {
-            return Some(value);
-        }
-        let mut sparse = data.memo_sparse.borrow_mut();
-        if index < memo.len() {
-            let value = sparse.remove(&index)?;
-            memo[index] = value;
-            Some(value)
-        } else {
-            sparse.get(&index).copied()
+        let slot = data.memo.borrow().get(index).copied();
+        match slot {
+            Some(value) if !value.is_missing() => Some(value),
+            Some(_) => {
+                let value = data.memo_sparse.borrow_mut().remove(&index)?;
+                data.memo.borrow_mut()[index] = value;
+                Some(value)
+            }
+            None => data.memo_sparse.borrow().get(&index).copied(),
         }
     }
 
@@ -608,9 +619,7 @@ impl Load<'_> {
             }
             next += 1;
         }
-        drop(stack);
         self.next = next;
-        barrier(rt, self.this);
         Ok(())
     }
 
@@ -1470,7 +1479,10 @@ impl Load<'_> {
     /// Saves the input position for the next `load` on the same unpickler.
     fn store(self) {
         let data = self.state;
-        *data.input.borrow_mut() = self.input;
+        let Cow::Owned(input) = self.input else {
+            unreachable!("only file input is stored between loads");
+        };
+        *data.input.borrow_mut() = input;
         data.next_read.set(self.next);
         data.prefetched.set(self.prefetched);
         data.frame_end.set(self.frame_end);
@@ -1486,7 +1498,9 @@ fn memo_put(rt: &Rt, this: Value, data: &UnpicklerObject, index: usize, value: V
             // towards `memo_len`.
             data.memo_sparse.borrow_mut().insert(index, value);
             drop(memo);
-            barrier(rt, this);
+            if value.is_heap() {
+                barrier(rt, this);
+            }
             return;
         }
         if index >= memo.len() {
@@ -1497,7 +1511,9 @@ fn memo_put(rt: &Rt, this: Value, data: &UnpicklerObject, index: usize, value: V
         }
         memo[index] = value;
     }
-    barrier(rt, this);
+    if value.is_heap() {
+        barrier(rt, this);
+    }
 }
 
 /// The input of `_pickle.load` (a file) or `_pickle.loads` (a bytes-like object).
@@ -1546,7 +1562,9 @@ fn configure(rt: &mut Rt, this: Value, options: LoadOptions) -> PyResult<()> {
     data.fix_imports.set(options.fix_imports);
     data.stack.borrow_mut().clear();
     data.marks.borrow_mut().clear();
-    *data.memo.borrow_mut() = vec![Value::MISSING; MEMO_SIZE];
+    let mut memo = data.memo.borrow_mut();
+    memo.clear();
+    memo.resize(MEMO_SIZE, Value::MISSING);
     data.memo_sparse.borrow_mut().clear();
     data.memo_len.set(0);
     data.proto.set(0);
@@ -1559,7 +1577,7 @@ fn optional(value: Value) -> Option<Value> {
 }
 
 /// Runs `load` on an initialised unpickler.
-fn run_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
+fn run_load(rt: &mut Rt, this: Value, input: Option<Cow<'_, [u8]>>) -> PyResult<Value> {
     // An exact `Unpickler` without an assigned `persistent_load` has the default method,
     // which only raises: skip binding it for every load.
     let persistent_load = if rt.type_of(this) == registered(rt, &UNPICKLER_TYPE)
@@ -1571,12 +1589,14 @@ fn run_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
         Some(attribute::getattr(rt, this, key)?)
     };
     let data = payload(&this);
+    let file = input.is_none();
+    let prefetched = input.as_ref().map_or_else(|| data.prefetched.get(), |input| input.len());
     let mut load = Load {
         this,
         state: data,
-        input: core::mem::take(&mut *data.input.borrow_mut()),
+        input: input.unwrap_or_else(|| Cow::Owned(data.input.take())),
         next: data.next_read.get(),
-        prefetched: data.prefetched.get(),
+        prefetched,
         frame_end: data.frame_end.get(),
         read: optional(field(rt, this, READ)),
         readline: optional(field(rt, this, READLINE)),
@@ -1584,11 +1604,13 @@ fn run_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
         peek: optional(field(rt, this, PEEK)),
         buffers: optional(field(rt, this, BUFFERS)),
         persistent_hook: persistent_load,
-        encoding: data.encoding.borrow().clone(),
-        errors: data.errors.borrow().clone(),
+        encoding: if file { data.encoding.borrow().clone() } else { data.encoding.take() },
+        errors: if file { data.errors.borrow().clone() } else { data.errors.take() },
     };
     let result = load.run(rt);
-    load.store();
+    if file {
+        load.store();
+    }
     result
 }
 
@@ -1606,16 +1628,34 @@ pub(super) fn load_function(rt: &mut Rt, source: Source, options: LoadOptions) -
     let class = registered(rt, &UNPICKLER_TYPE);
     let this = allocate(rt, class)?;
     match source {
-        Source::File(file) => set_input_stream(rt, this, file)?,
-        Source::Data(data) => {
-            let input = buffer_bytes(rt, data)?;
-            let state = payload(&this);
-            state.prefetched.set(input.len());
-            *state.input.borrow_mut() = input;
+        Source::File(file) => {
+            set_input_stream(rt, this, file)?;
+            configure(rt, this, options)?;
+            run_load(rt, this, None)
         }
+        Source::Data(data) => abi::rooted(rt, 2, |rt, roots| {
+            roots.set(0, data);
+            roots.set(1, this);
+            let immutable = Gc::<bytes::Bytes>::downcast(data);
+            let input = match &immutable {
+                Some(data) => Cow::Borrowed(bytes::as_bytes(data)),
+                None => Cow::Owned(buffer_bytes(rt, data)?),
+            };
+            let state = payload(&this);
+            *state.stack.borrow_mut() = SPARE_STACK.take();
+            *state.memo.borrow_mut() = SPARE_MEMO.take();
+            let result = configure(rt, this, options)
+                .and_then(|()| run_load(rt, this, Some(input)));
+            for (buffer, spare) in [(&state.stack, &SPARE_STACK), (&state.memo, &SPARE_MEMO)] {
+                let mut buffer = buffer.take();
+                if buffer.capacity() <= SPARE_CAPACITY {
+                    buffer.clear();
+                    spare.set(buffer);
+                }
+            }
+            result
+        }),
     }
-    configure(rt, this, options)?;
-    run_load(rt, this)
 }
 
 fn unpickler_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
@@ -1664,7 +1704,7 @@ fn unpickler_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
         return Err(rt.raise(Exc::RuntimeError, "Unpickler object is already used"));
     }
     data.running.set(true);
-    let result = run_load(rt, this);
+    let result = run_load(rt, this, None);
     payload(&this).running.set(false);
     result
 }

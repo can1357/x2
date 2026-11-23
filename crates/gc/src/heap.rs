@@ -1508,12 +1508,12 @@ impl Heap {
 
     /// Records `bytes` of memory a live object obtained outside the heap; it counts toward
     /// the nursery like heap allocation. Cursors holding more slots than the triggers now
-    /// allow give them up, so the next allocation sees the lowered limit, and the cache of
-    /// freed large mappings shrinks to its reserve.
+    /// allow give them up, so the next allocation sees the lowered limit. Only a substantial
+    /// external allocation also shrinks the cache of freed large mappings to its reserve.
     pub fn note_external_alloc(&mut self, bytes: usize) {
-        // The new memory is not touched yet: freed large mappings kept for reuse go back
-        // first, so they never add to the peak.
-        self.large.trim_cache();
+        if bytes >= 1 << 20 {
+            self.large.trim_cache();
+        }
         self.stats.external_bytes += bytes;
         self.external_since_collection += bytes;
         self.refresh_limits();

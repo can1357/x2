@@ -6,6 +6,7 @@
 //! policy translates on writes and records universal-newline history immediately.
 
 use core::cell::{Cell, RefCell};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use abi::Value;
@@ -356,6 +357,27 @@ fn bytes_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value
         rt.unregister_finalizer(stream);
     }
     Ok(stream)
+}
+/// Creates a writable BytesIO export without first allocating an immutable snapshot.
+pub(crate) fn export_binary_buffer(rt: &mut Rt, input: Cow<'_, [u8]>) -> PyResult<Value> {
+    let class = super::ty(rt, &BYTES_IO).value(rt);
+    let stream = bytes_new(rt, class, &[], Value::NONE)?;
+    let len = input.len();
+    let data = match input {
+        Cow::Owned(data) => data,
+        Cow::Borrowed(input) => {
+            let mut data = Vec::new();
+            reserve(rt, &mut data, len)?;
+            data.extend_from_slice(input);
+            data
+        }
+    };
+    let payload = binary(&stream);
+    *payload.storage.data.borrow_mut() = data;
+    payload.position.set(len);
+    payload.allocated.set(len);
+    super::sync_payload::<BytesIo>(rt, stream)?;
+    bytes_getbuffer(rt, stream)
 }
 fn bytes_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [initial] = super::bind(rt, "BytesIO", args, names, ["initial_bytes"], 0, 1)?;

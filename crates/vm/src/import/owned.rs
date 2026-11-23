@@ -34,6 +34,8 @@ macro_rules! sources {
 
 /// Every file of x2's library.
 const SOURCES: &[Source] = sources![
+    "multiprocessing/connection.py",
+    "multiprocessing/reduction.py",
     "json/__init__.py",
     "json/__main__.py",
     "json/decoder.py",
@@ -51,6 +53,8 @@ const SOURCES: &[Source] = sources![
 /// (`<name>/…`), a top-level module (`<name>.py`), or one submodule of a package the standard
 /// library keeps (`<package>/<name>.py` for `package.name`).
 const MODULES: &[&str] = &[
+    "multiprocessing.connection",
+    "multiprocessing.reduction",
     "json",
     "_x2_tags",
     "_x2_venv",

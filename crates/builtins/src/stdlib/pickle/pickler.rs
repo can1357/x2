@@ -1,8 +1,9 @@
 //! `_pickle.Pickler`, its memo proxy and the `dump`/`dumps` save machinery.
 
 use core::cell::{Cell, RefCell};
+use std::borrow::Cow;
 
-use abi::Value;
+use abi::{ObjKind, Value};
 use objects::native::{self, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
@@ -316,6 +317,9 @@ thread_local! {
     /// The output buffer of this thread's last finished dump, for the next one: a dump of
     /// any size then writes into memory that is already allocated and touched.
     static SPARE_OUTPUT: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    static SPARE_MEMO: Cell<MemoMap> = const {
+        Cell::new(MemoMap { slots: Vec::new(), len: 0, objects: Vec::new() })
+    };
 }
 
 /// The largest output buffer kept for reuse.
@@ -332,7 +336,7 @@ fn take_output() -> Vec<u8> {
 
 impl Drop for Save<'_> {
     fn drop(&mut self) {
-        if self.out.capacity() <= SPARE_OUTPUT_MAX {
+        if (1..=SPARE_OUTPUT_MAX).contains(&self.out.capacity()) {
             self.out.clear();
             SPARE_OUTPUT.set(core::mem::take(&mut self.out));
         }
@@ -492,6 +496,10 @@ impl Save<'_> {
         let Some(index) = self.memo_index(object) else {
             return Err(rt.raise(Exc::KeyError, object));
         };
+        self.write_memo_get(rt, index)
+    }
+
+    fn write_memo_get(&mut self, rt: &mut Rt, index: usize) -> PyResult<()> {
         if !self.bin {
             self.write(format!("g{index}\n").as_bytes());
         } else if index < 256 {
@@ -1045,12 +1053,13 @@ impl Save<'_> {
         if self.out.capacity() - self.out.len() < room {
             self.grow(room);
         }
-        let mut next = index;
-        while next < end
-            && let Some(item) = list::item_at(items, next)
-            && item.is_float()
-            && self.out.len() < limit
-        {
+        // SAFETY: the loop does not mutate the list, allocate in the GC, or call Python.
+        let items = unsafe { list::items_slice(&items) };
+        let mut saved = 0;
+        for &item in &items[index..end] {
+            if !item.is_float() || self.out.len() >= limit {
+                break;
+            }
             let [b0, b1, b2, b3, b4, b5, b6, b7] = item.as_f64().to_be_bytes();
             let data = [BINFLOAT, b0, b1, b2, b3, b4, b5, b6, b7];
             let length = self.out.len();
@@ -1063,9 +1072,9 @@ impl Save<'_> {
                 );
                 self.out.set_len(length + data.len());
             }
-            next += 1;
+            saved += 1;
         }
-        next - index
+        saved
     }
 
     /// Saves `items[index]` of the list `object` (`PyList_GetItemRef` and `save`).
@@ -1869,8 +1878,8 @@ impl Save<'_> {
             self.save_float(object);
             return Ok(());
         }
-        if self.memo_index(object).is_some() {
-            return self.memo_get(rt, object);
+        if let Some(index) = self.memo_index(object) {
+            return self.write_memo_get(rt, index);
         }
         if rt.is_exact(object, BuiltinType::Bytes) {
             return self.save_bytes(rt, object);
@@ -1880,20 +1889,26 @@ impl Save<'_> {
         }
         rt.check_native_stack(RECURSION)?;
         let ty = rt.type_of(object);
-        for (builtin, saver) in [
-            (
-                BuiltinType::Dict,
-                Self::save_dict as fn(&mut Self, &mut Rt, Value) -> PyResult<()>,
-            ),
-            (BuiltinType::Set, Self::save_set),
-            (BuiltinType::FrozenSet, Self::save_frozenset),
-            (BuiltinType::List, Self::save_list),
-            (BuiltinType::Tuple, Self::save_tuple),
-            (BuiltinType::ByteArray, Self::save_bytearray),
-        ] {
-            if ty == rt.ty(builtin) {
-                return saver(self, rt, object);
+        match objects::layout::family_of(object) {
+            Some(ObjKind::Dict) if ty == rt.ty(BuiltinType::Dict) => {
+                return self.save_dict(rt, object);
             }
+            Some(ObjKind::Set) if ty == rt.ty(BuiltinType::Set) => {
+                return self.save_set(rt, object);
+            }
+            Some(ObjKind::FrozenSet) if ty == rt.ty(BuiltinType::FrozenSet) => {
+                return self.save_frozenset(rt, object);
+            }
+            Some(ObjKind::List) if ty == rt.ty(BuiltinType::List) => {
+                return self.save_list(rt, object);
+            }
+            Some(ObjKind::Tuple) if ty == rt.ty(BuiltinType::Tuple) => {
+                return self.save_tuple(rt, object);
+            }
+            Some(ObjKind::ByteArray) if ty == rt.ty(BuiltinType::ByteArray) => {
+                return self.save_bytearray(rt, object);
+            }
+            _ => {}
         }
         if ty == registered(rt, &PICKLE_BUFFER_TYPE) {
             return self.save_picklebuffer(rt, object);
@@ -2399,6 +2414,126 @@ fn configure(rt: &mut Rt, pickler: Value, protocol: Value, fix_imports: bool) ->
     Ok(proto)
 }
 
+/// A private pickler's memo never escapes with a `PicklerMemoProxy`.
+fn with_spare_memo(
+    rt: &mut Rt,
+    pickler: Value,
+    dump: impl FnOnce(&mut Rt) -> PyResult<Value>,
+) -> PyResult<Value> {
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, pickler);
+        let state = payload(&pickler);
+        state.memo.borrow_mut().entries = SPARE_MEMO.take();
+        let result = dump(rt);
+        let mut entries = core::mem::take(&mut state.memo.borrow_mut().entries);
+        if entries.heap_bytes() <= 128 * 1024 {
+            entries.clear();
+            SPARE_MEMO.set(entries);
+        }
+        result
+    })
+}
+
+fn same_dispatch_entries(current: Gc<dict::Dict>, snapshot: Gc<dict::Dict>) -> bool {
+    if dict::len(current) != dict::len(snapshot) {
+        return false;
+    }
+    let (mut left, mut right) = (0, 0);
+    while let Some((key, value)) = dict::next_item(current, &mut left) {
+        if !dict::next_item(snapshot, &mut right)
+            .is_some_and(|(k, v)| k.to_bits() == key.to_bits() && v.to_bits() == value.to_bits())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The two snapshots detect direct registry edits as well as registrations. Only ordinary
+/// class keys can share a cached merge: custom key equality/hash may run user code.
+fn forking_dispatch(rt: &mut Rt, base: Value, extra: Value, cache: Value) -> PyResult<Value> {
+    if !rt.is_exact(base, BuiltinType::Dict)
+        || !rt.is_exact(extra, BuiltinType::Dict)
+        || !rt.is_exact(cache, BuiltinType::List)
+    {
+        return Err(rt.raise(Exc::TypeError, "expected two reducer dicts and a cache list"));
+    }
+    let base_dict = Gc::<dict::Dict>::downcast(base).expect("dict");
+    let extra_dict = Gc::<dict::Dict>::downcast(extra).expect("dict");
+    let cache = Gc::<list::List>::downcast(cache).expect("list");
+    let can_cache = list::len(cache) == 3;
+    if can_cache
+        && let Some(previous_base) = list::item_at(cache, 0).and_then(Gc::<dict::Dict>::downcast)
+        && let Some(previous_extra) = list::item_at(cache, 1).and_then(Gc::<dict::Dict>::downcast)
+        && let Some(dispatch) = list::item_at(cache, 2)
+        && rt.is_exact(dispatch, BuiltinType::Dict)
+        && same_dispatch_entries(base_dict, previous_base)
+        && same_dispatch_entries(extra_dict, previous_extra)
+    {
+        return Ok(dispatch);
+    }
+    let ordinary_keys = |rt: &Rt, entries| {
+        let mut index = 0;
+        while let Some((key, _)) = dict::next_item(entries, &mut index) {
+            if !rt.is_exact(key, BuiltinType::Type) {
+                return false;
+            }
+        }
+        true
+    };
+    let cacheable = can_cache && ordinary_keys(rt, base_dict) && ordinary_keys(rt, extra_dict);
+    abi::rooted(rt, 3, |rt, roots| {
+        let dispatch = dict::new(rt)?;
+        roots.set(0, dispatch);
+        let target = Gc::<dict::Dict>::downcast(dispatch).expect("dict");
+        dict::update_mapping(rt, target, base)?;
+        dict::update_mapping(rt, target, extra)?;
+        if cacheable {
+            let mut snapshots = [Value::NONE; 2];
+            for (index, (snapshot, source)) in snapshots.iter_mut().zip([base, extra]).enumerate() {
+                *snapshot = dict::new(rt)?;
+                roots.set(index + 1, *snapshot);
+                let target = Gc::<dict::Dict>::downcast(*snapshot).expect("dict");
+                dict::update_mapping(rt, target, source)?;
+            }
+            if list::len(cache) == 3 {
+                // SAFETY: the list has three slots and no Python runs between stores.
+                unsafe {
+                    list::set_item_unchecked(rt, cache, 0, snapshots[0]);
+                    list::set_item_unchecked(rt, cache, 1, snapshots[1]);
+                    list::set_item_unchecked(rt, cache, 2, dispatch);
+                }
+            }
+        }
+        Ok(dispatch)
+    })
+}
+
+pub(super) fn forking_dumps(
+    rt: &mut Rt,
+    object: Value,
+    protocol: Value,
+    base: Value,
+    extra: Value,
+    cache: Value,
+) -> PyResult<Value> {
+    let class = registered(rt, &PICKLER_TYPE);
+    let pickler = allocate(rt, class)?;
+    configure(rt, pickler, protocol, true)?;
+    let dispatch = forking_dispatch(rt, base, extra, cache)?;
+    set_field(rt, pickler, DISPATCH, dispatch);
+    with_spare_memo(rt, pickler, |rt| {
+        let mut save = new_save(rt, &pickler, None)?;
+        save.dump(rt, object)?;
+        let input = if save.out.capacity() > SPARE_OUTPUT_MAX {
+            Cow::Owned(core::mem::take(&mut save.out))
+        } else {
+            Cow::Borrowed(&save.out)
+        };
+        crate::stdlib::io::export_binary_buffer(rt, input)
+    })
+}
+
 /// `_pickle.dump` (with `file`) and `_pickle.dumps` (without).
 pub(super) fn dump_function(
     rt: &mut Rt,
@@ -2418,13 +2553,15 @@ pub(super) fn dump_function(
     if let Some(callback) = buffer_callback(rt, callback, proto)? {
         set_field(rt, pickler, BUFFER_CALLBACK, callback);
     }
-    let mut save = new_save(rt, &pickler, write)?;
-    save.dump(rt, object)?;
-    if write.is_some() {
-        save.flush_to_file(rt)?;
-        return Ok(Value::NONE);
-    }
-    bytes::from_bytes(rt, &save.out)
+    with_spare_memo(rt, pickler, |rt| {
+        let mut save = new_save(rt, &pickler, write)?;
+        save.dump(rt, object)?;
+        if write.is_some() {
+            save.flush_to_file(rt)?;
+            return Ok(Value::NONE);
+        }
+        bytes::from_bytes(rt, &save.out)
+    })
 }
 
 fn pickler_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {

@@ -65,7 +65,7 @@ pub struct LargeObjects {
     /// mappings, those of at most [`BIG_ENTRY`] touched bytes holding [`CACHE_SMALL`] in
     /// all, and at most one bigger (the biggest freed). Each comes with the bytes its object
     /// used (touched pages; the rest of its reservation was never touched and costs no
-    /// memory). Each sweep, each fresh mapping and each external allocation first unmap the
+    /// memory). Each sweep, each fresh mapping and substantial external allocations unmap the
     /// oldest until [`CACHE_KEPT`] remain: above that, the cache holds only what the latest
     /// sweep freed, pages that were resident just before it.
     cache: Vec<(Mapping, usize)>,
@@ -235,7 +235,7 @@ impl LargeObjects {
     }
 
     /// Unmaps the oldest cached mappings until at most [`CACHE_KEPT`] touched bytes remain:
-    /// before the heap maps new pages or a live object takes memory outside the heap.
+    /// before the heap maps new pages or a live object makes a substantial external allocation.
     pub fn trim_cache(&mut self) {
         while self.cached > CACHE_KEPT {
             let (_, touched) = self.cache.remove(0);
