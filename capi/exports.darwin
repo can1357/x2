@@ -1300,6 +1300,7 @@ __PyObject_NewVar
 __PyObject_NextNotImplemented
 __PySet_NextEntry
 __PySet_NextEntryRef
+__PySet_Update
 __PySlice_FromIndices
 __PySlice_GetLongIndices
 __PyStack_AsDict

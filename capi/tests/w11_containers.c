@@ -1007,6 +1007,19 @@ set_add(PyObject *m, PyObject *args)
     return int_result(PySet_Add(A(s), A(k)));
 }
 
+/* CPython declares it in an internal header but exports it (numba's generated code calls it). */
+extern int _PySet_Update(PyObject *set, PyObject *iterable);
+
+static PyObject *
+set_update(PyObject *m, PyObject *args)
+{
+    PyObject *s, *it;
+    if (!PyArg_ParseTuple(args, "OO", &s, &it)) {
+        return NULL;
+    }
+    return int_result(_PySet_Update(A(s), A(it)));
+}
+
 static PyObject *
 frozenset_fill(PyObject *m, PyObject *arg)
 {
@@ -1309,6 +1322,7 @@ static PyMethodDef methods[] = {
     {"set_new", set_new, METH_O, NULL},
     {"frozenset_new", frozenset_new, METH_O, NULL},
     {"set_add", set_add, METH_VARARGS, NULL},
+    {"set_update", set_update, METH_VARARGS, NULL},
     {"frozenset_fill", frozenset_fill, METH_O, NULL},
     {"set_discard", set_discard, METH_VARARGS, NULL},
     {"set_contains", set_contains, METH_VARARGS, NULL},

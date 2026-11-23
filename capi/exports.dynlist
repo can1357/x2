@@ -1301,6 +1301,7 @@
   _PyObject_NextNotImplemented;
   _PySet_NextEntry;
   _PySet_NextEntryRef;
+  _PySet_Update;
   _PySlice_FromIndices;
   _PySlice_GetLongIndices;
   _PyStack_AsDict;

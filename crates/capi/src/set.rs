@@ -324,6 +324,26 @@ pub unsafe extern "C" fn _PySet_NextEntry(
     }
 }
 
+/// `_PySet_Update`: adds every element of `iterable` to a set; 0, or -1 with the error
+/// (`SystemError` for a non-set). CPython declares it in an internal header but exports it;
+/// numba's generated code calls it for reflected sets.
+///
+/// # Safety
+/// Exported-function contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PySet_Update(op: *mut PyObject, iterable: *mut PyObject) -> c_int {
+    // SAFETY: called by C on the interpreter thread after init.
+    let rt = unsafe { crate::rt() };
+    let result = (|| {
+        // SAFETY: forwarded caller contract.
+        let target = unsafe { mutable_set(rt, op, 3172) }?;
+        // SAFETY: forwarded caller contract.
+        let source = unsafe { key_of(rt, iterable, 3172) }?;
+        set::update(rt, target, source)
+    })();
+    mirror::ret_int(result)
+}
+
 /// `_PySet_NextEntryRef`: [`_PySet_NextEntry`] with a new reference to the element.
 ///
 /// # Safety
