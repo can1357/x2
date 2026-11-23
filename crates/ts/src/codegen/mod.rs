@@ -216,6 +216,10 @@ pub(crate) struct Unit<'a> {
     pub ctor_class: Option<(ClassRef<'a>, &'a [Param])>,
     /// The derived instance allocated by `new` and whether `super()` has already bound `this`.
     pub ctor_initial: Option<(Reg, Reg)>,
+    /// The cells a derived constructor shares with the arrows that call `super(…)`: the
+    /// raw receiver and whether `super()` has run (the scope's `super_state`). Set on the
+    /// constructor's unit; its arrows reach it through `shared_ctor_state`.
+    pub ctor_state: Option<(BindingId, BindingId)>,
     /// `co_qualname`.
     pub qualname: Box<str>,
 }
@@ -817,6 +821,7 @@ impl<'a> Cx<'a> {
             chains: Vec::new(),
             ctor_class: None,
             ctor_initial: None,
+            ctor_state: None,
             qualname: qualname.clone(),
         });
         self.prologue(func, first_line, matches!(body, Body::Module(_)));

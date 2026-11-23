@@ -255,6 +255,14 @@ impl<'a> Cx<'a> {
             self.load_binding_to(this, initial);
             self.load_const(called, Constant::Bool(false));
             self.u().ctor_initial = Some((initial, called));
+            let shared = self.t.funcs[func].super_state;
+            if let Some((shared_initial, shared_called)) = shared {
+                // An arrow of this constructor calls `super(…)` in its own frame: it reads
+                // the receiver and the running flag from these cells.
+                self.u().ctor_state = Some((shared_initial, shared_called));
+                self.store_binding(shared_initial, initial);
+                self.store_binding(shared_called, called);
+            }
             match self.storage(this) {
                 Storage::Slot(slot) => self.e().ad(Op::DELETE_LOCAL, slot, ()),
                 Storage::Cell(cell) => self.e().ad(Op::DELETE_CELL, cell, ()),
@@ -512,14 +520,44 @@ impl<'a> Cx<'a> {
         let location = self.set_loc(span);
         let items = Self::items_of(&[], args);
         let state = self.unit().ctor_initial;
-        self.super_call_items("__init__", &items, dst, span, state.map(|(initial, _)| initial));
         if let Some((initial, called)) = state {
+            // `super(…)` in the constructor itself: its receiver is one of its registers.
+            self.super_call_items("__init__", &items, dst, span, Some(initial));
+            if let Some((_, shared)) = self.shared_ctor_state() {
+                // An arrow of this constructor may already have run `super(…)`.
+                self.load_binding_to(shared, called);
+            }
             self.finish_super(initial, called, dst);
+        } else if let Some((initial, called)) = self.shared_ctor_state() {
+            // `super(…)` in an arrow of the constructor: its frame reads the receiver and
+            // the running flag from the cells the constructor shares with it.
+            let receiver = self.load_binding(initial);
+            let running = self.load_binding(called);
+            self.super_call_items("__init__", &items, dst, span, Some(receiver.reg));
+            self.finish_super(receiver.reg, running.reg, dst);
+            self.free(running);
+            self.free(receiver);
+        } else {
+            self.super_call_items("__init__", &items, dst, span, None);
         }
         if let Some((class, params, ctor)) = self.derived_ctor() {
             self.init_instance(class, params, ctor);
         }
         self.e().set_location(location);
+    }
+
+    /// The derived constructor's shared `super(…)` cells, when the current unit is or is
+    /// enclosed by a constructor whose arrows call `super(…)` (see `Unit::ctor_state`).
+    fn shared_ctor_state(&self) -> Option<(BindingId, BindingId)> {
+        for unit in self.units.iter().rev() {
+            if let Some(state) = unit.ctor_state {
+                return Some(state);
+            }
+            if self.t.funcs[unit.func].kind != FuncKind::Arrow {
+                return None;
+            }
+        }
+        None
     }
 
     /// The derived constructor whose `super(…)` the current unit compiles: the unit
@@ -568,6 +606,10 @@ impl<'a> Cx<'a> {
         );
         self.store_binding(this, result);
         self.load_const(called, Constant::Bool(true));
+        if let Some((_, shared)) = self.shared_ctor_state() {
+            // An arrow of the constructor reads whether `super()` has run from this cell.
+            self.store_binding(shared, called);
+        }
     }
 
     /// `super.prop(items…)`.

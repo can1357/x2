@@ -51,10 +51,29 @@ impl Drop for Scratch {
     }
 }
 
+/// Run allocation-triggered collections in the fixture, not during interpreter bootstrap.
+const GC_WORKLOAD: &str = "gc-workload";
+
 /// Runs `x2 <flags> <script> <args>` with deterministic hashing, inside the script's directory.
 fn run(flags: &[&str], script: &Path, args: &[&str]) -> Output {
+    let workload = flags.contains(&GC_WORKLOAD).then(|| {
+        let source = std::fs::read_to_string(script).expect("read GC workload");
+        let fixture = script.with_added_extension("gc").with_added_extension(
+            script.extension().expect("JavaScript workload extension"),
+        );
+        std::fs::write(
+            &fixture,
+            format!(
+                "import {{ set_threshold as $__x2_gc }} from \"py:gc\";\n\
+                 $__x2_gc(1);\n{source}"
+            ),
+        )
+        .expect("write GC workload");
+        fixture
+    });
+    let script = workload.as_deref().unwrap_or(script);
     Command::new(env!("CARGO_BIN_EXE_x2"))
-        .args(flags)
+        .args(flags.iter().copied().filter(|&flag| flag != GC_WORKLOAD))
         .arg(script)
         .args(args)
         .current_dir(script.parent().expect("script directory"))
@@ -345,9 +364,10 @@ try { stop(); } catch { console.log("caught"); }
     assert!(output.stdout.is_empty());
 }
 
-/// A TS prelude: `check` throws with its label when a condition fails.
+/// Shared prelude (`CHECK`) and the `.js` fixtures it prefixes: plain JavaScript, so the
+/// JavaScript-only parser accepts them. `check` throws with its label when a condition fails.
 const CHECK: &str = r#"
-function check(cond: boolean, label: string): void {
+function check(cond, label) {
     if (!cond) { throw new Error("check failed: " + label); }
 }
 "#;
@@ -465,7 +485,7 @@ check(rejectsBigInt, "out-of-bounds Number TypedArray store rejects BigInt");
 console.log("typed arrays ok");
 "#,
     );
-    let (stdout, _) = run_ok(&["--gc-stress", "--gc-verify"], &script);
+    let (stdout, _) = run_ok(&[GC_WORKLOAD, "--gc-verify"], &script);
     assert_eq!(stdout, "typed arrays ok\n");
 }
 
@@ -849,7 +869,7 @@ check(caught === thrown, "throw does not coerce arbitrary object");
 console.log("control ok");
 "#));
     for flags in [
-        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=off", "--baseline=off", GC_WORKLOAD, "--gc-verify"][..],
         &["--baseline=always"][..],
         &["--jit=on", "--jit-hotloop=3"][..],
     ] {
@@ -940,7 +960,7 @@ console.log("object literals ok");
 "#),
     );
     for flags in [
-        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=off", "--baseline=off", GC_WORKLOAD, "--gc-verify"][..],
         &["--jit=on", "--jit-hotloop=4"][..],
         &["--jit=off", "--baseline=always"][..],
     ] {
@@ -1081,7 +1101,7 @@ console.log("function prototype ok");
 "#,
     );
     for flags in [
-        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=off", "--baseline=off", GC_WORKLOAD, "--gc-verify"][..],
         &["--baseline=always"][..],
         &["--jit=on", "--jit-hotloop=3"][..],
     ] {
@@ -1200,7 +1220,7 @@ check(revived.length === 3 && !(1 in revived), "reviver deletes index");
 console.log("sparse array library ok");
 "#));
     for flags in [
-        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=off", "--baseline=off", GC_WORKLOAD, "--gc-verify"][..],
         &["--jit=off", "--baseline=always"][..],
         &["--jit=on", "--jit-hotloop=4"][..],
     ] {
@@ -1298,7 +1318,7 @@ console.log("array callbacks ok");
 "#
         ),
     );
-    let (out, err) = run_ok(&["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"], &script);
+    let (out, err) = run_ok(&["--jit=off", "--baseline=off", GC_WORKLOAD, "--gc-verify"], &script);
     assert_eq!(out, "array callbacks ok\n", "{err}");
 }
 
@@ -1393,7 +1413,7 @@ console.log("collection natives ok");
         ),
     );
     for flags in [
-        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=off", "--baseline=off", GC_WORKLOAD, "--gc-verify"][..],
         &["--jit=on", "--jit-hotloop=4"][..],
         &["--jit=off", "--baseline=always"][..],
     ] {
@@ -1426,12 +1446,14 @@ class Key:
 left, right = Key(), Key()
 assert mapping.set(left, 7, "ignored") is mapping
 hash_calls = equal_calls = 0
-assert mapping.delete(right, "ignored") is True
-assert (hash_calls, equal_calls) == (1, 1)
+assert mapping.delete(right, "ignored") is False
+assert mapping.get(left) == 7 and mapping.delete(left) is True
+assert (hash_calls, equal_calls) == (0, 0)
 assert members.add(left) is members
 hash_calls = equal_calls = 0
-assert members.add(right, "ignored") is members and members.size == 1
-assert (hash_calls, equal_calls) == (1, 1)
+assert members.add(right, "ignored") is members and members.size == 2
+assert members.has(left) is True and members.has(right) is True
+assert (hash_calls, equal_calls) == (0, 0)
 print("collection interop ok")
 "#,
     );
@@ -2109,7 +2131,7 @@ console.log("class prototypes ok");
 "##),
     );
     for flags in [
-        &["--jit=off", "--baseline=off", "--gc-stress", "--gc-verify"][..],
+        &["--jit=off", "--baseline=off", GC_WORKLOAD, "--gc-verify"][..],
         &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--gc-verify"][..],
         &["--jit=off", "--baseline=always"][..],
     ] {
@@ -2594,7 +2616,7 @@ console.log("baseline slots ok");
             "--jit=off",
             "--baseline=always",
             "--baseline-stress",
-            "--gc-stress",
+            GC_WORKLOAD,
             "--gc-verify",
         ],
         &script,

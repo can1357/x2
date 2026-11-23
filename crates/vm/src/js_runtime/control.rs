@@ -137,7 +137,6 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
     if obj.is_none() || obj.is_undefined() {
         return Err(type_error(rt, "Cannot read Symbol.iterator of null or undefined"));
     }
-    let default_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
     let key = super::symbols::iterator(rt, false);
     if super::protos::is_array_iterator(rt, obj)
         || (obj.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(obj)))
@@ -156,7 +155,12 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
     } else if AnyGen::downcast(obj).is_some_and(is_js_generator) {
         state_rt(rt, &JS_GENERATOR_PROTO_KEY)
     } else {
-        default_proto
+        // A JS class instance and any other non-dict heap object keeps `@@iterator` as an
+        // actual symbol-keyed member of its class MRO, its instance storage or an iterator
+        // prototype view. Resolving it through `get_prop` would re-enter this function, so
+        // the key is looked up directly; a miss still lets `bind_start_method` fall back to
+        // the native `__iter__` interop path.
+        return symbol_iterator_property(rt, obj, key);
     };
     for _ in 0..10_000 {
         let Some(storage) = Gc::<Dict>::downcast(current) else { return Ok(None) };
@@ -174,6 +178,15 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         current = if is_proto_dict(rt, current) { proto_dict_proto(rt, current) } else { default_proto };
     }
     Err(type_error(rt, "Cyclic __proto__ value"))
+}
+
+/// `@@iterator` of a non-dict JS object: its own and inherited symbol members as stored on
+/// the class MRO, with the receiver still bound by the caller when it invokes the method.
+fn symbol_iterator_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+    if let Some(proto) = super::iterators::instance_proto(rt, obj) {
+        return super::ops_helpers::lookup_chain(rt, proto, obj, key, true);
+    }
+    super::symbols::get(rt, obj, key)
 }
 
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -614,7 +627,7 @@ fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
         {
             owner
         } else {
-            snapshot_keys(rt, source, storage)?
+            snapshot_keys(rt, state, source, storage)?
         }
     } else if let Some(list) = Gc::<List>::exact(source) {
         int_value(list::len(list) as i64)
@@ -699,17 +712,28 @@ fn keys_already_ordered(storage: Gc<Dict>) -> bool {
     true
 }
 
-fn snapshot_keys(rt: &mut Rt, source: Value, storage: Gc<Dict>) -> PyResult<Value> {
+fn snapshot_keys(rt: &mut Rt, state: Value, source: Value, storage: Gc<Dict>) -> PyResult<Value> {
     let mut keys = Vec::with_capacity(dict::len(storage));
+    // A non-enumerable own key is never yielded, but it still hides an enumerable property
+    // of the same name on the prototype chain, so it is recorded as visited up front.
+    let mut visited = Vec::new();
+    let mark_visited = instance::field(rt, state, ENUM_HAS_PROTO).as_bool();
     let mut cursor = 0;
+    let described = dict::metadata(storage).is_some();
     let methods = builtin_prototype(rt, source).map_or(&[][..], |(_, methods)| methods);
     while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-        if is_iterator_key(rt, key) {
+        if super::symbols::is_symbol_value(key) {
             continue;
         }
-        if let Some(key) = Gc::<Str>::exact(key)
-            && methods.iter().any(|def| super::str_is(key, def.name))
-        {
+        let text = Gc::<Str>::exact(key);
+        let non_enumerable = text.is_some_and(|text| methods.iter().any(|def| super::str_is(text, def.name)))
+            || (described
+                && !super::properties::own(rt, storage, key)?
+                    .is_some_and(super::properties::Property::enumerable));
+        if non_enumerable {
+            if mark_visited && text.is_some() {
+                visited.push(key);
+            }
             continue;
         }
         keys.push((index_key(key), key));
@@ -721,6 +745,23 @@ fn snapshot_keys(rt: &mut Rt, source: Value, storage: Gc<Dict>) -> PyResult<Valu
     for (index, (_, key)) in keys.into_iter().enumerate() {
         // SAFETY: `out` is still private, and indices are in bounds.
         unsafe { tuple::set_initial_item(rt, out, index, key) };
+    }
+    if !visited.is_empty() {
+        // The keys stay rooted by the source dict. The seen dict is reachable from the state
+        // as soon as it is stored, so the entry inserts need no further roots of their own.
+        abi::rooted(rt, 2, |rt, roots| {
+            roots.set(0, out.value(rt));
+            let seen = match Gc::<Dict>::exact(instance::field(rt, state, ENUM_SEEN)) {
+                Some(seen) => seen,
+                None => dict::with_capacity(rt, visited.len())?,
+            };
+            instance::set_field(rt, state, ENUM_SEEN, seen.value(rt));
+            roots.set(1, seen.value(rt));
+            for key in visited {
+                dict::setitem(rt, seen, key, Value::TRUE)?;
+            }
+            Ok(())
+        })?;
     }
     Ok(out.value(rt))
 }

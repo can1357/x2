@@ -64,7 +64,7 @@ pub(crate) use ops_helpers::is_primitive;
 
 pub use trace_leaf::{JsLeaf, plain as js_leaf_primitive};
 
-use crate::function::Function;
+use crate::function::{Function, FunctionField};
 use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
 
@@ -827,6 +827,11 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let code = function.code();
         let js = code.has_flags(CodeFlags::JS);
         if js && !code.has_flags(CodeFlags::JS_CONSTRUCTABLE) {
+            if let Some(text) = Gc::<Str>::exact(function.field(FunctionField::Name))
+                && string::len(text) != 0
+            {
+                return Err(type_error(rt, format_args!("{} is not a constructor", *text)));
+            }
             return Err(type_error(rt, "Function is not a constructor"));
         }
         let key = rt.name(Name::Prototype);

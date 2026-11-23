@@ -242,6 +242,10 @@ pub struct FuncScope {
     pub params: Vec<BindingId>,
     /// The `...rest` parameter's slot binding.
     pub rest: Option<BindingId>,
+    /// A derived constructor whose `super(…)` an arrow may call: the bindings holding the
+    /// raw receiver `new` allocated and whether `super()` has run. The arrow reads and
+    /// writes them as cells, since the constructor's own copies are frame registers.
+    pub super_state: Option<(BindingId, BindingId)>,
     /// Bindings declared directly in the function's top scope, besides `this` and the
     /// parameter slots: hoisted `var`s and functions, top-level lexical declarations,
     /// destructured parameter names, imports. A derived constructor whose `super(…)` runs
@@ -498,6 +502,7 @@ impl Analyzer {
             arguments: None,
             params: Vec::new(),
             rest: None,
+            super_state: None,
             body_bindings: Vec::new(),
             slots: Vec::new(),
             free: Vec::new(),
@@ -638,13 +643,19 @@ impl Analyzer {
         self.uses.push((self.func, binding));
     }
 
-    fn resolve(&mut self, name: &str, start: u32) {
-        let found = if name == "arguments" {
+    /// The binding a reference to `name` reads or writes: the nearest lexical
+    /// declaration, or the implicit `arguments` object of the nearest enclosing
+    /// function that owns one.
+    fn lookup_reference(&mut self, name: &str) -> Option<BindingId> {
+        if name == "arguments" {
             self.resolve_arguments()
         } else {
             self.lookup(name)
-        };
-        if let Some(binding) = found {
+        }
+    }
+
+    fn resolve(&mut self, name: &str, start: u32) {
+        if let Some(binding) = self.lookup_reference(name) {
             self.t.refs.insert(start, binding);
             self.use_binding(binding);
         }
@@ -1257,15 +1268,25 @@ impl Analyzer {
         }
     }
 
-    /// Makes what the instance initialization of `ctor` reads reachable from each arrow
-    /// that calls `super(…)`: the field initializers' bindings of the constructor and its
-    /// enclosing functions, and the parameter properties' parameters. The constructor
-    /// creates the cells of bindings its field initializers declare at entry.
+    /// Makes what an arrow's `super(…)` needs reachable from that arrow: the receiver and
+    /// running flag it shares with the constructor ([`FuncScope::super_state`]), the field
+    /// initializers' bindings of the constructor and its enclosing functions, and the
+    /// parameter properties' parameters. The constructor creates the cells of bindings its
+    /// field initializers declare at entry.
     fn arrow_super_calls(&mut self, ctor: &DerivedCtor, params: &[Param]) {
         if ctor.arrows.is_empty() {
             return;
         }
-        let mut reached: Vec<BindingId> = Vec::new();
+        // The arrows run the `super(…)` call in their own frames, so the receiver `new`
+        // allocated and the running flag live in cells the constructor shares with them;
+        // the constructor's own copies stay in its frame's registers. Creating the cells
+        // at entry is what the arrow's later capture needs.
+        let initial = self.new_binding(".initial", BindKind::Hidden, ctor.func);
+        let called = self.new_binding(".called", BindKind::Hidden, ctor.func);
+        self.t.funcs[ctor.func].super_state = Some((initial, called));
+        self.t.funcs[ctor.func].body_bindings.push(initial);
+        self.t.funcs[ctor.func].body_bindings.push(called);
+        let mut reached: Vec<BindingId> = vec![initial, called];
         for index in ctor.field_uses.clone() {
             let binding = self.uses[index].1;
             let mut owner = Some(ctor.func);
@@ -1758,7 +1779,7 @@ impl Analyzer {
             | Expr::NewTarget(_)
             | Expr::ImportMeta(_) => {}
             Expr::Ident(name, span) => {
-                if let Some(binding) = self.lookup(name) {
+                if let Some(binding) = self.lookup_reference(name) {
                     self.t.refs.insert(span.start, binding);
                     if self.t.module_constants.contains_key(&binding) {
                         self.deferred_const_uses.push((span.start, self.func, binding));
