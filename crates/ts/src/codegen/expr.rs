@@ -2175,13 +2175,19 @@ impl<'a> Cx<'a> {
     /// fulfillment value or throws the reason in. A module's top-level `await` goes through
     /// the JS promise adapter, since its evaluation has other drivers.
     pub(crate) fn js_await(&mut self, value: Reg, delegate: Reg) {
-        let scope = &self.t.funcs[self.func()];
-        if scope.is_async && scope.kind != crate::scope::FuncKind::Module {
+        if self.awaits_in_driver() {
             self.e().abc(Op::YIELD, value, delegate, Flags(compiler::opflags::YIELD_JS_AWAIT));
             return;
         }
         self.call_with(Callee::Intrinsic(Intrinsic::JsAwait), &[value], delegate);
         self.delegate_js(delegate);
+    }
+
+    /// Whether the unit being compiled suspends on what it awaits (`YIELD … JS_AWAIT`): an
+    /// async function or async generator, not a module.
+    pub(crate) fn awaits_in_driver(&self) -> bool {
+        let scope = &self.t.funcs[self.func()];
+        scope.is_async && scope.kind != crate::scope::FuncKind::Module
     }
 
     /// Whether the unit being compiled is an `async function*`.

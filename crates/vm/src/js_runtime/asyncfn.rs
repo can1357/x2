@@ -84,14 +84,20 @@ const DONE: i64 = 4;
 /// returns from there (`AsyncGeneratorUnwrapYieldResumption`).
 const AWAIT_YIELD_RETURN: i64 = 5;
 
-/// Request kinds; [`PY_VIEW`] marks a request from the Python view.
+/// Request kinds ([`OP_MASK`]), with the flags [`PY_VIEW`] and [`DIRECT`].
 const NEXT: i64 = 0;
 /// `return(v)` / `aclose()`.
 const RETURN: i64 = 1;
 /// `throw(e)` / `athrow(e)`.
 const THROW: i64 = 2;
+/// The bits of a request's kind.
+const OP_MASK: i64 = 3;
 /// The request settles the Python way: the item itself, `StopAsyncIteration` at the end.
 const PY_VIEW: i64 = 4;
+/// The `next()` of a `for await` step ([`request_next`]): its "promise" is the driver of the
+/// awaiting frame, which gets the outcome from a job as if it awaited a promise settled with
+/// it (`promise::deliver_await`), with no promise made.
+const DIRECT: i64 = 8;
 
 /// The carried value of a `JsReturnSignal`.
 const SIGNAL_VALUE: u32 = 0;
@@ -195,7 +201,8 @@ fn start_async_function(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
 /// Only uncatchable exceptions and failures of the promise machinery itself.
 pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResult<()> {
     if is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
-        return async_generator_step(vm, driver, input);
+        let tail = async_generator_step(vm, driver, input)?;
+        return serve_tail(vm, tail);
     }
     let driven = promise::driven(&vm.rt, driver);
     if driven.is_unbound() {
@@ -203,8 +210,8 @@ pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResu
     }
     let result = match AnyGen::downcast(driven).filter(|g| g.kind() != GenKind::AsyncGenerator) {
         Some(object) => match resume_frame(vm, object, input, driver) {
-            Some(result) => result,
-            None => return Ok(()),
+            Stop::Outcome(result) => result,
+            Stop::Awaiting(tail) => return serve_tail(vm, tail),
         },
         None => match input {
             StepInput::Send(value) => coro::send_iterator(vm, driven, value),
@@ -225,38 +232,83 @@ pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResu
     }
 }
 
+/// A JS async generator whose queue just got a request it has to serve now: what is left
+/// to do after a frame suspended in a `for await` step over it (`None`: nothing).
+///
+/// Serving the request resumes that generator's frame, which may suspend in its own `for
+/// await` step over a third generator, and so on down a pipeline. Each driver has nothing
+/// left to do once its frame suspends, so instead of resuming the next frame from inside its
+/// own resumption (one more level of native stack per stage) it hands the generator back as
+/// a tail call, and the entry point that started the resumption serves the tails in a loop
+/// ([`serve_tail`]) before it returns.
+type Tail = Option<Value>;
+
+/// How a resumption of a JS frame by [`resume_frame`] ended.
+enum Stop {
+    /// It suspended in an `await` or `for await` step, which its driver now waits on, with
+    /// the tail call that step left.
+    Awaiting(Tail),
+    /// It suspended otherwise, returned or raised.
+    Outcome(PyResult<Sent>),
+}
+
 /// Resumes `object`, a native resumable, with `input`. Each time its frame suspends in a JS
-/// `await` (`YIELD … JS_AWAIT`), `driver` awaits the operand ([`promise::await_value`]); a
-/// failure to await it is thrown back in at once. `None` once the frame waits in an
-/// `await`, else the outcome of the resumption: another suspension, a return or a raise.
-fn resume_frame(
-    vm: &mut VmThread,
-    object: AnyGen,
-    mut input: StepInput,
-    driver: Value,
-) -> Option<PyResult<Sent>> {
+/// `await` (`YIELD … JS_AWAIT`), `driver` awaits the operand ([`promise::await_value`]);
+/// in a `for await` step (`YIELD … JS_AWAIT_NEXT`), it requests the next item
+/// ([`request_next`]). A failure to do either is thrown back in at once.
+fn resume_frame(vm: &mut VmThread, object: AnyGen, mut input: StepInput, driver: Value) -> Stop {
     loop {
         let result = match input {
             StepInput::Send(value) => generator::send(vm, object, value),
             StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
         };
         if let Ok(Sent::Yielded(value)) = result
-            && object.is_js_await()
+            && let Some(flag) = object.js_await_flag()
         {
             let awaited = abi::rooted(&mut vm.rt, 1, |rt, roots| {
                 roots.set(0, value);
-                promise::await_value(vm_of(rt), value, driver)
+                let vm = vm_of(rt);
+                if flag == compiler::opflags::YIELD_JS_AWAIT_NEXT {
+                    request_next(vm, value, driver)
+                } else {
+                    promise::await_value(vm, value, driver).map(|()| None)
+                }
             });
             match awaited {
-                Ok(()) => return None,
+                Ok(tail) => return Stop::Awaiting(tail),
                 Err(_) => {
                     input = StepInput::Throw(vm.rt.take_exception());
                     continue;
                 }
             }
         }
-        return Some(result);
+        return Stop::Outcome(result);
     }
+}
+
+/// The `next()` of a `for await` step of the frame `driver` drives, awaited by `driver`. A
+/// JS async generator gets a request whose outcome goes straight to `driver` ([`DIRECT`]: no
+/// promise, the same job), and serving it is the returned tail call. Any other async
+/// iterator is stepped by [`async_next`] and the result awaited.
+fn request_next(vm: &mut VmThread, iterator: Value, driver: Value) -> PyResult<Tail> {
+    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
+        push_request(&mut vm.rt, iterator, NEXT | DIRECT, Value::UNDEFINED, driver)?;
+        return Ok(idle(&vm.rt, iterator).then_some(iterator));
+    }
+    let result = async_next(vm, iterator, None)?;
+    abi::rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, result);
+        promise::await_value(vm_of(rt), result, driver)
+    })?;
+    Ok(None)
+}
+
+/// Serves `tail` and every tail call that leaves, until none is left.
+fn serve_tail(vm: &mut VmThread, mut tail: Tail) -> PyResult<()> {
+    while let Some(this) = tail {
+        tail = if idle(&vm.rt, this) { drain(vm, this)? } else { None };
+    }
+    Ok(())
 }
 
 /// Subscribes `driver` to what its frame suspended on.
@@ -1049,12 +1101,13 @@ fn enqueue(rt: &mut Rt, this: Value, kind: i64, value: Value) -> PyResult<Value>
     let vm = vm_of(rt);
     let target = promise::new_promise(vm)?;
     push_request(&mut vm.rt, this, kind, value, target)?;
-    if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN | AWAIT_YIELD_RETURN) {
+    if idle(&vm.rt, this) {
         if vm.rt.native_stack_budget() < RESUME_STACK_RESERVE {
             let serve = descr::new_native_function(&mut vm.rt, &DEFERRED_DRAIN, this)?;
             host::queue_microtask(vm, serve)?;
         } else {
-            drain(vm, this)?;
+            let tail = drain(vm, this)?;
+            serve_tail(vm, tail)?;
         }
     }
     Ok(target)
@@ -1062,9 +1115,9 @@ fn enqueue(rt: &mut Rt, this: Value, kind: i64, value: Value) -> PyResult<Value>
 
 /// The native stack an async generator's request needs left to resume the generator at once.
 /// `next()` runs the body synchronously (`AsyncGeneratorResumeNext`), so a chain of async
-/// generators each pulling from the next (`for await` over the previous stage) nests one
-/// interpreter entry per stage. Below this reserve the request is served from the next job
-/// instead, on a fresh stack: the same order of results, one job later.
+/// generators each calling `next()` on the previous stage nests one interpreter entry per
+/// stage (a `for await` step does not: [`Tail`]). Below this reserve the request is served
+/// from the next job instead, on a fresh stack: the same order of results, one job later.
 const RESUME_STACK_RESERVE: usize = 512 * 1024;
 
 static DEFERRED_DRAIN: MethodDef =
@@ -1074,10 +1127,14 @@ static DEFERRED_DRAIN: MethodDef =
 /// progress (a later request may have started serving meanwhile).
 fn deferred_drain(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let vm = vm_of(rt);
-    if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN | AWAIT_YIELD_RETURN) {
-        drain(vm, this)?;
-    }
+    serve_tail(vm, Some(this))?;
     Ok(Value::UNDEFINED)
+}
+
+/// Whether no request of the wrapper is being served: running, suspended in an `await`, or
+/// awaiting the operand of a `return(v)`.
+fn idle(rt: &Rt, this: Value) -> bool {
+    !matches!(state(rt, this), EXEC | AWAIT_RETURN | AWAIT_YIELD_RETURN)
 }
 
 /// The wrapper's state.
@@ -1162,23 +1219,24 @@ fn pop_front(rt: &mut Rt, this: Value) -> PyResult<()> {
 }
 
 /// Serves requests until one must wait (the frame suspends in an `await`, or a `return(v)`
-/// awaits its operand) or the queue is empty.
-fn drain(vm: &mut VmThread, this: Value) -> PyResult<()> {
+/// awaits its operand) or the queue is empty; returns the tail call the frame's suspension
+/// left.
+fn drain(vm: &mut VmThread, this: Value) -> PyResult<Tail> {
     while let Some((kind, value, target)) = front(&vm.rt, this) {
         let mut current = state(&vm.rt, this);
-        if current == START && kind & !PY_VIEW != NEXT {
+        if current == START && kind & OP_MASK != NEXT {
             set_state(&vm.rt, this, DONE);
             current = DONE;
         }
         if current == DONE {
-            match kind & !PY_VIEW {
+            match kind & OP_MASK {
                 NEXT => {
                     pop_front(&mut vm.rt, this)?;
                     settle_done(vm, target, kind, Value::UNDEFINED)?;
                 }
                 THROW => {
                     pop_front(&mut vm.rt, this)?;
-                    promise::reject(vm, target, value)?;
+                    reject_request(vm, target, kind, value)?;
                 }
                 _ => {
                     let awaited = match to_promise(vm, value) {
@@ -1186,67 +1244,68 @@ fn drain(vm: &mut VmThread, this: Value) -> PyResult<()> {
                         Err(raised) => {
                             let reason = caught_reason(vm, raised)?;
                             pop_front(&mut vm.rt, this)?;
-                            promise::reject(vm, target, reason)?;
+                            reject_request(vm, target, kind, reason)?;
                             continue;
                         }
                     };
                     set_state(&vm.rt, this, AWAIT_RETURN);
                     instance::set_field(&vm.rt, this, AWAITING, awaited);
-                    return promise::resume_after(vm, awaited, this);
+                    promise::resume_after(vm, awaited, this)?;
+                    return Ok(None);
                 }
             }
             continue;
         }
         if current != START && current != YIELDED {
-            return Ok(());
+            return Ok(None);
         }
-        if current == YIELDED && kind & !PY_VIEW == RETURN {
+        if current == YIELDED && kind & OP_MASK == RETURN {
             // The operand is awaited at the `yield`; a failed await throws there instead.
             match to_promise(vm, value) {
                 Ok(awaited) => {
                     set_state(&vm.rt, this, AWAIT_YIELD_RETURN);
                     instance::set_field(&vm.rt, this, AWAITING, awaited);
-                    return promise::resume_after(vm, awaited, this);
+                    promise::resume_after(vm, awaited, this)?;
+                    return Ok(None);
                 }
                 Err(raised) => {
                     let reason = caught_reason(vm, raised)?;
                     let exception = super::wrap_thrown_value(&mut vm.rt, reason)?;
                     set_state(&vm.rt, this, EXEC);
-                    if !resume(vm, this, StepInput::Throw(exception))? {
-                        return Ok(());
+                    match resume(vm, this, StepInput::Throw(exception))? {
+                        Served::Completed => continue,
+                        Served::Waiting(tail) => return Ok(tail),
                     }
-                    continue;
                 }
             }
         }
-        let input = match kind & !PY_VIEW {
+        let input = match kind & OP_MASK {
             NEXT if current == START => StepInput::Send(Value::NONE),
             NEXT => StepInput::Send(value),
             THROW => StepInput::Throw(super::wrap_thrown_value(&mut vm.rt, value)?),
             _ => StepInput::Throw(return_signal(&mut vm.rt, value)?),
         };
         set_state(&vm.rt, this, EXEC);
-        if !resume(vm, this, input)? {
-            return Ok(());
+        if let Served::Waiting(tail) = resume(vm, this, input)? {
+            return Ok(tail);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A resumption by a promise job: the frame's `await` settled, or the operand of a
-/// `return(v)` on a completed generator did.
-fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<()> {
+/// `return(v)` on a completed generator did. Returns the tail call left.
+fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<Tail> {
     match state(&vm.rt, this) {
-        EXEC => {
-            if resume(vm, this, input)? {
-                drain(vm, this)?;
-            }
-            Ok(())
-        }
+        EXEC => match resume(vm, this, input)? {
+            Served::Completed => drain(vm, this),
+            Served::Waiting(tail) => Ok(tail),
+        },
         AWAIT_RETURN => {
             let awaited = instance::field(&vm.rt, this, AWAITING);
             if promise::state(&vm.rt, awaited) == PromiseState::Pending {
-                return promise::resume_after(vm, awaited, this);
+                promise::resume_after(vm, awaited, this)?;
+                return Ok(None);
             }
             instance::set_field(&vm.rt, this, AWAITING, Value::UNBOUND);
             set_state(&vm.rt, this, DONE);
@@ -1256,7 +1315,7 @@ fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyR
                 if promise::state(&vm.rt, awaited) == PromiseState::Fulfilled {
                     settle_done(vm, target, kind, outcome)?;
                 } else {
-                    promise::reject(vm, target, outcome)?;
+                    reject_request(vm, target, kind, outcome)?;
                 }
             }
             drain(vm, this)
@@ -1265,47 +1324,59 @@ fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyR
             let awaited = instance::field(&vm.rt, this, AWAITING);
             let settled = promise::result(&vm.rt, awaited);
             let outcome = match promise::state(&vm.rt, awaited) {
-                PromiseState::Pending => return promise::resume_after(vm, awaited, this),
+                PromiseState::Pending => {
+                    promise::resume_after(vm, awaited, this)?;
+                    return Ok(None);
+                }
                 PromiseState::Fulfilled => return_signal(&mut vm.rt, settled)?,
                 PromiseState::Rejected => super::wrap_thrown_value(&mut vm.rt, settled)?,
             };
             instance::set_field(&vm.rt, this, AWAITING, Value::UNBOUND);
             set_state(&vm.rt, this, EXEC);
-            if resume(vm, this, StepInput::Throw(outcome))? {
-                drain(vm, this)?;
+            match resume(vm, this, StepInput::Throw(outcome))? {
+                Served::Completed => drain(vm, this),
+                Served::Waiting(tail) => Ok(tail),
             }
-            Ok(())
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
-/// Resumes the raw generator for the oldest request; true when that request completed (the
-/// queue can go on), false when the frame suspended in an `await`.
-fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<bool> {
+/// How [`resume`] left the oldest request.
+enum Served {
+    /// Answered: the queue can go on.
+    Completed,
+    /// Still being served: the frame suspended in an `await` or `for await` step, with the
+    /// tail call that left.
+    Waiting(Tail),
+}
+
+/// Resumes the raw generator for the oldest request.
+fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<Served> {
     let object = AnyGen::downcast(instance::field(&vm.rt, this, AG)).expect("raw async generator");
-    let Some(result) = resume_frame(vm, object, input, this) else {
-        return Ok(false);
+    let result = match resume_frame(vm, object, input, this) {
+        Stop::Outcome(result) => result,
+        Stop::Awaiting(tail) => return Ok(Served::Waiting(tail)),
     };
     let Some((kind, _, target)) = front(&vm.rt, this) else {
-        return Ok(true);
+        return Ok(Served::Completed);
     };
     match result {
         Ok(Sent::Yielded(yielded)) if object.delegate().is_some() => {
             on_yield(vm, this, yielded)?;
-            Ok(false)
+            Ok(Served::Waiting(None))
         }
         Ok(Sent::Yielded(item)) => {
             pop_front(&mut vm.rt, this)?;
             set_state(&vm.rt, this, YIELDED);
             settle_item(vm, target, kind, item)?;
-            Ok(true)
+            Ok(Served::Completed)
         }
         Ok(Sent::Returned(value)) => {
             pop_front(&mut vm.rt, this)?;
             set_state(&vm.rt, this, DONE);
             settle_done(vm, target, kind, value)?;
-            Ok(true)
+            Ok(Served::Completed)
         }
         Err(raised) => {
             let reason = caught_reason(vm, raised)?;
@@ -1315,9 +1386,9 @@ fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<bool> {
                 let value = signal_value(&vm.rt, reason);
                 settle_done(vm, target, kind, value)?;
             } else {
-                promise::reject(vm, target, reason)?;
+                reject_request(vm, target, kind, reason)?;
             }
-            Ok(true)
+            Ok(Served::Completed)
         }
     }
 }
@@ -1326,9 +1397,9 @@ fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<bool> {
 fn settle_item(vm: &mut VmThread, target: Value, kind: i64, item: Value) -> PyResult<()> {
     if kind & PY_VIEW == 0 {
         let result = super::iterator_result(&mut vm.rt, item, false)?;
-        return promise::fulfill(vm, target, result);
+        return fulfill_request(vm, target, kind, result);
     }
-    if kind & !PY_VIEW == RETURN {
+    if kind & OP_MASK == RETURN {
         let _ = vm.rt.raise(Exc::RuntimeError, "async generator ignored GeneratorExit");
         let exception = vm.rt.take_exception();
         return promise::reject(vm, target, exception);
@@ -1340,14 +1411,32 @@ fn settle_item(vm: &mut VmThread, target: Value, kind: i64, item: Value) -> PyRe
 fn settle_done(vm: &mut VmThread, target: Value, kind: i64, value: Value) -> PyResult<()> {
     if kind & PY_VIEW == 0 {
         let result = super::iterator_result(&mut vm.rt, value, true)?;
-        return promise::fulfill(vm, target, result);
+        return fulfill_request(vm, target, kind, result);
     }
-    if kind & !PY_VIEW == RETURN {
+    if kind & OP_MASK == RETURN {
         return promise::fulfill(vm, target, Value::NONE);
     }
     let _ = vm.rt.raise(Exc::StopAsyncIteration, objects::ErrArg::Empty);
     let exception = vm.rt.take_exception();
     promise::reject(vm, target, exception)
+}
+
+/// Fulfills the request `target` of `kind` with `value`: its promise, or the job that sends
+/// `value` into a [`DIRECT`] request's driver.
+fn fulfill_request(vm: &mut VmThread, target: Value, kind: i64, value: Value) -> PyResult<()> {
+    if kind & DIRECT != 0 {
+        return promise::deliver_await(vm, target, true, value);
+    }
+    promise::fulfill(vm, target, value)
+}
+
+/// Rejects the request `target` of `kind` with `reason`: its promise, or the job that throws
+/// `reason` into a [`DIRECT`] request's driver.
+fn reject_request(vm: &mut VmThread, target: Value, kind: i64, reason: Value) -> PyResult<()> {
+    if kind & DIRECT != 0 {
+        return promise::deliver_await(vm, target, false, reason);
+    }
+    promise::reject(vm, target, reason)
 }
 
 /// A new `JsReturnSignal` carrying `value`.

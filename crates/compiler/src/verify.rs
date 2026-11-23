@@ -464,7 +464,10 @@ fn verify_window(
 fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), VerifyError> {
     let valid = match ins.op {
         Op::LOAD_BOOL | Op::ASSERT_FAIL => value <= 1,
-        Op::YIELD => value <= 1 || (value == crate::opflags::YIELD_JS_AWAIT
+        Op::YIELD => value <= 1 || (matches!(
+                value,
+                crate::opflags::YIELD_JS_AWAIT | crate::opflags::YIELD_JS_AWAIT_NEXT
+            )
             && code.flags.contains(CodeFlags::JS)
             && code.flags.intersects(CodeFlags::ASYNC_GENERATOR | CodeFlags::COROUTINE)),
         Op::MAKE_CELL if code.flags.contains(CodeFlags::JS) => {

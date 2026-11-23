@@ -281,13 +281,25 @@ pub(crate) fn resume_after(vm: &mut VmThread, p: Value, driver: Value) -> PyResu
 pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value) -> PyResult<()> {
     let u = Value::UNDEFINED;
     if super::is_primitive(value) {
-        return host::enqueue(vm, Job {
-            kind: JobKind::Reaction(ReactionKind::AwaitValue, PromiseState::Fulfilled),
-            v: [driver, u, u, value],
-        });
+        return deliver_await(vm, driver, true, value);
     }
-    let awaited = asyncfn::to_promise(vm, value)?;
+    let awaited = if is_exact(&vm.rt, value) { value } else { asyncfn::to_promise(vm, value)? };
     push(vm, awaited, ReactionKind::AwaitValue, driver, u, u)
+}
+
+/// Enqueues the job that sends `value` into the JS frame `driver` awaits on (`fulfilled`), or
+/// throws it in as the rejection reason: what an `AwaitValue` reaction does once its promise
+/// settles, for an outcome that needs no promise to carry it.
+///
+/// # Errors
+/// As [`host::enqueue`].
+pub(super) fn deliver_await(vm: &mut VmThread, driver: Value, fulfilled: bool, value: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    let to = if fulfilled { PromiseState::Fulfilled } else { PromiseState::Rejected };
+    host::enqueue(vm, Job {
+        kind: JobKind::Reaction(ReactionKind::AwaitValue, to),
+        v: [driver, u, u, value],
+    })
 }
 
 /// Records the coroutine or iterator driver promise `p` drives (`UNBOUND` clears it).

@@ -1055,8 +1055,14 @@ impl<'a> Cx<'a> {
         // `next()`, its result awaited, `done` then `value` read: the steps run outside the
         // protected body, so their errors leave the iterator open.
         let delegate = self.alloc();
-        self.control(JsControlOp::AsyncNext, &[iterator], delegate);
-        self.js_await(delegate, delegate);
+        if self.awaits_in_driver() {
+            // The driver calls `next()` and awaits its result.
+            let flags = Flags(compiler::opflags::YIELD_JS_AWAIT_NEXT);
+            self.e().abc(Op::YIELD, iterator, delegate, flags);
+        } else {
+            self.control(JsControlOp::AsyncNext, &[iterator], delegate);
+            self.js_await(delegate, delegate);
+        }
         let done = self.alloc();
         self.control(JsControlOp::AsyncDone, &[delegate], done);
         self.e().ad(Op::BR_TRUE, done, exhausted);
@@ -1553,12 +1559,16 @@ mod tests {
             .any(|constant| matches!(constant, Constant::Intrinsic(own) if *own == intrinsic))
     }
 
-    /// Whether `unit` awaits: `YIELD … JS_AWAIT` in a function, `JsAwait` in a module.
+    /// Whether `unit` awaits: `YIELD … JS_AWAIT`/`JS_AWAIT_NEXT` in a function, `JsAwait` in
+    /// a module.
     fn awaits(unit: &CodeUnit) -> bool {
+        use compiler::opflags::{YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT};
         uses(unit, Intrinsic::JsAwait)
             || compiler::decode(&unit.code).expect("decodable code").iter().any(|ins| {
                 ins.op == abi::Op::YIELD
-                    && ins.fields[2].value == i64::from(compiler::opflags::YIELD_JS_AWAIT)
+                    && [YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT]
+                        .map(i64::from)
+                        .contains(&ins.fields[2].value)
             })
     }
 

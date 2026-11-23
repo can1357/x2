@@ -20,6 +20,10 @@ pub const YIELD_DELEGATED: u32 = 1;
 /// `YIELD` C: the driver of a JS async function or async generator awaits the operand A and
 /// delivers its outcome to B in a job.
 pub const YIELD_JS_AWAIT: u32 = 2;
+/// `YIELD` C: a `for await` step of a JS async function or async generator: the driver
+/// calls `next()` on the async iterator A (a JS async generator gets a request whose
+/// outcome goes straight to the driver), awaits the result and delivers it to B in a job.
+pub const YIELD_JS_AWAIT_NEXT: u32 = 3;
 
 /// `RAISE` C bit: `R[A]` holds the exception (clear for a bare `raise`).
 pub const RAISE_EXC: u32 = 1;

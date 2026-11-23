@@ -707,9 +707,13 @@ impl AnyGen {
         (op == Op::YIELD as u8 && c == YIELD_DELEGATED as usize && a != 0).then_some(a)
     }
 
-    pub(crate) fn is_js_await(self) -> bool {
+    /// When suspended at a JS `await` (`YIELD … JS_AWAIT`) or `for await` step (`YIELD …
+    /// JS_AWAIT_NEXT`), that `YIELD`'s C.
+    pub(crate) fn js_await_flag(self) -> Option<u32> {
+        use compiler::opflags::{YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT};
         let (op, _, c) = self.suspension_instruction();
-        op == Op::YIELD as u8 && c == compiler::opflags::YIELD_JS_AWAIT as usize
+        let c = u32::try_from(c).ok()?;
+        (op == Op::YIELD as u8 && matches!(c, YIELD_JS_AWAIT | YIELD_JS_AWAIT_NEXT)).then_some(c)
     }
 
     fn suspension_instruction(self) -> (u8, usize, usize) {
