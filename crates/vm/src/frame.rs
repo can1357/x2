@@ -1256,7 +1256,10 @@ pub enum Start {
 /// Runs the frame at `base` (an `ENTRY` frame, or a `GEN` frame resumed from Rust) in a
 /// nested driver until it leaves: returns the exit word, a `Value`'s bits or `ERR`. The
 /// frame was counted when it was pushed and is uncounted when it is popped. Restores the
-/// published `pc` and `base` of the Rust code that called it.
+/// published `pc` and `base` of the Rust code that called it: the caller is read from the
+/// frame's header before it runs, since a frame that leaves can be overwritten before the
+/// driver exits (the persistent job driver finishes a microtask, which may run nested frames
+/// at the same place, after popping its frame).
 ///
 /// # Safety
 /// The frame at `base` is complete (header, bound slots) and the start PC is an instruction
@@ -1270,6 +1273,7 @@ pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u
     // SAFETY: `th` is this state's thread; the driver only reaches it through `th`.
     let word = unsafe {
         let saved_pc = (*th).pc;
+        let caller = CallerBase::from_value(header(base, CALLER_BASE_SLOT)).base();
         (*th).base = base;
         let word = match start {
             Start::At(pc) => {
@@ -1296,7 +1300,7 @@ pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u
             }
         };
         (*th).pc = saved_pc;
-        (*th).base = CallerBase::from_value(header(base, CALLER_BASE_SLOT)).base();
+        (*th).base = caller;
         word
     };
     vm.swap_driver_native_sp(saved_floor);
