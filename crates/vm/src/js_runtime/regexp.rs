@@ -255,9 +255,6 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         &[base],
     )?;
     vm.register_type(&JS_REGEXP_TYPE, ty);
-    // Native JS classes expose their type namespace as the prototype (as Date does).
-    let class = ty.value(&vm.rt);
-    super::put(&mut vm.rt, super::type_namespace(ty), "prototype", class)?;
     let program = typeops::new_static_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {

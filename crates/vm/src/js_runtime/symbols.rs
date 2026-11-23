@@ -93,6 +93,20 @@ pub(super) fn to_string_tag(rt: &Rt) -> Value {
     state_rt(rt, &TO_STRING_TAG)
 }
 
+/// The well-known symbol `Symbol.<name>`; `UNBOUND` before `Symbol` exists or for another
+/// name.
+pub(super) fn well_known(rt: &Rt, name: &str) -> Value {
+    let Some(constructor) = type_rt(rt, &CONSTRUCTOR) else { return Value::UNBOUND };
+    let mut cursor = 0;
+    let namespace = type_namespace(constructor);
+    while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+        if Gc::<Str>::exact(key).is_some_and(|text| super::str_is(text, name)) && is_symbol_value(value) {
+            return value;
+        }
+    }
+    Value::UNBOUND
+}
+
 /// `Symbol.species`, consulted by `SpeciesConstructor`.
 pub(super) fn species(rt: &Rt) -> Value {
     state_rt(rt, &SPECIES)
@@ -226,6 +240,18 @@ pub(super) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>
 }
 
 pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
+    // A class's data descriptor (an accessor or a read-only member) decides the store.
+    if Gc::<Type>::downcast(obj).is_none() && attrs::instance_attribute(rt, obj, key)?.is_none() {
+        let owner = rt.type_of(obj);
+        for base in mro::mro_types(owner) {
+            if let Some(found) = dict::lookup(rt, type_namespace(base), key)? {
+                if slots::is_data_descriptor(rt, found) {
+                    return slots::descr_set(rt, found, obj, Some(value));
+                }
+                break;
+            }
+        }
+    }
     let storage = if let Some(storage) = own_dict(rt, obj) {
         Some(storage)
     } else {

@@ -145,6 +145,19 @@ impl<'a> Cx<'a> {
         self.e().ad(Op::STORE_NAME, attributes, name);
         self.free_reg(attributes);
 
+        // Static methods and accessors gather in their own dict, which class creation
+        // distributes (`js_runtime::class_prototype::mark_class`): a static and an instance
+        // member may share a key.
+        let has_statics = class.members.iter().any(|member| {
+            matches!(member, ClassMember::Method { is_static: true, key, .. } if !matches!(key, PropKey::Private(_)))
+        });
+        let statics = has_statics.then(|| {
+            let statics = self.alloc();
+            self.e().abc(Op::BUILD_DICT, statics, statics, Count(0));
+            let name = self.e().name("__js_statics__");
+            self.e().ad(Op::STORE_NAME, statics, name);
+            statics
+        });
         let mut accessors_done: Vec<(bool, String)> = Vec::new();
         for member in class.members {
             let ClassMember::Method {
@@ -183,7 +196,7 @@ impl<'a> Cx<'a> {
                 if *is_static {
                     self.wrap_static(func, value);
                 }
-                self.store_member(key, name.as_deref(), value);
+                self.store_member(key, name.as_deref(), value, statics.filter(|_| *is_static));
                 self.free_reg(value);
                 continue;
             }
@@ -219,9 +232,12 @@ impl<'a> Cx<'a> {
             }
             let property = self.alloc();
             self.call_with(Callee::Global("property"), &[pair, pair.offset(1)], property);
-            self.store_member(key, name.as_deref(), property);
+            self.store_member(key, name.as_deref(), property, statics.filter(|_| *is_static));
             self.free_reg(property);
             self.regs().release_to(pair);
+        }
+        if let Some(statics) = statics {
+            self.free_reg(statics);
         }
         let explicit = class.members.iter().find_map(|member| match member {
             ClassMember::Constructor { params, body, span } => {
@@ -257,8 +273,22 @@ impl<'a> Cx<'a> {
         self.call_with(Callee::Global(wrapper), &[value], value);
     }
 
-    /// Stores `R[value]` in the class namespace under `key`.
-    fn store_member(&mut self, key: &'a PropKey, name: Option<&str>, value: Reg) {
+    /// Stores `R[value]` in the class namespace under `key`, or for a static member in the
+    /// dict `statics`.
+    fn store_member(&mut self, key: &'a PropKey, name: Option<&str>, value: Reg, statics: Option<Reg>) {
+        if let Some(statics) = statics {
+            let key_reg = match (key, name) {
+                (PropKey::Computed(key), _) => self.expr(key),
+                (_, name) => {
+                    let reg = self.alloc();
+                    self.load_str(reg, name.unwrap_or_default());
+                    super::Val::temp(reg)
+                }
+            };
+            self.set_elem(value, statics, key_reg.reg);
+            self.free(key_reg);
+            return;
+        }
         match (key, name) {
             (PropKey::Computed(key), _) => {
                 // `JS_SET_ELEM` keeps a symbol key a symbol (the VM converts other keys).

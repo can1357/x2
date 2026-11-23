@@ -1173,7 +1173,7 @@ fn guard_dict_presence(
     if key.constant.is_some() && access::guard_dict_keys(rec, receiver, map)? {
         return Ok(());
     }
-    // A constant prototype with metadata was pinned by `guard_descriptor_table`.
+    // A constant prototype with metadata was guarded accessor-free by `chain_property`.
     if dict::metadata(map).is_none() {
         access::guard_plain_js_dict(rec, receiver)?;
     }
@@ -1231,17 +1231,30 @@ fn chain_property(
         }
         if let Some(table) = dict::metadata(map) {
             if key.constant.is_none() {
-                // A dynamic key needs every property of the table's dict to be writable data
-                // (a builtin prototype's non-enumerable methods): then no key's attributes
-                // matter, and the guarded keys versions pin that.
-                if !js_runtime::plain_writable(rt, map)
-                    || js_runtime::plain_descriptor_table(rt, map, None).is_none()
-                {
-                    return Ok(None);
-                }
-                let receiver = rec.kobj(object)?;
-                if !access::guard_descriptor_table(rec, receiver, map, table)? {
-                    return Ok(None);
+                if object == object_proto && slot.is_none() {
+                    // The chain's end: a dynamic key reads `Object.prototype` raw unless an
+                    // accessor was ever installed there (which makes its keys version
+                    // permanently uncacheable). Its attributes don't affect a read.
+                    if dict::has_accessors(map) {
+                        return Ok(None);
+                    }
+                    let receiver = rec.kobj(object)?;
+                    let version = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::DictKeysVersion as u16)?;
+                    let uncacheable = access::k32(rec, dict::KEYS_UNCACHEABLE)?;
+                    rec.guard(IrOp::NE, version, uncacheable)?;
+                } else {
+                    // Elsewhere a dynamic key needs every property of the table's dict to be
+                    // writable data (a builtin prototype's non-enumerable methods) and no
+                    // `[[Prototype]]` override; the guarded keys versions pin that.
+                    if !js_runtime::plain_writable(rt, map)
+                        || js_runtime::plain_descriptor_table(rt, map, None).is_none()
+                    {
+                        return Ok(None);
+                    }
+                    let receiver = rec.kobj(object)?;
+                    if !access::guard_descriptor_table(rec, receiver, map, table)? {
+                        return Ok(None);
+                    }
                 }
             } else {
                 let shadowed = (!read && found.is_some()).then_some(name);

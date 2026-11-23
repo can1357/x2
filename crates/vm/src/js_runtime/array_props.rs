@@ -43,6 +43,40 @@ fn storage_or_create(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<Dict>> {
     })
 }
 
+/// The array's `[[Prototype]]`: `Array.prototype` unless `Object.setPrototypeOf` changed it.
+pub(super) fn array_prototype(rt: &Rt, items: Gc<List>) -> Value {
+    storage(items)
+        .and_then(|storage| properties::prototype(rt, storage))
+        .unwrap_or_else(|| state_rt(rt, &JS_ARRAY_PROTO_KEY))
+}
+
+/// The array's `[[SetPrototypeOf]]`, reporting a refusal.
+pub(super) fn set_prototype(rt: &mut Rt, items: Gc<List>, proto: Value) -> PyResult<Outcome> {
+    if array_prototype(rt, items) == proto {
+        return Ok(Ok(()));
+    }
+    if !is_extensible(rt, items) {
+        return Ok(Err("Attempted to assign to readonly property."));
+    }
+    let receiver = items.value(rt);
+    let mut next = proto;
+    for _ in 0..MAX_CHAIN {
+        if next == receiver {
+            return Ok(Err("Cyclic __proto__ value"));
+        }
+        if !super::is_js_object(next) {
+            break;
+        }
+        next = properties::object_prototype(rt, next)?;
+    }
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, proto);
+        let storage = storage_or_create(rt, items)?;
+        properties::override_prototype(rt, storage, proto)?;
+        Ok(Ok(()))
+    })
+}
+
 /// The element index named by a property key.
 fn index_of(key: Value) -> Option<usize> {
     Gc::<Str>::exact(key).and_then(property_index).map(|index| index as usize)
@@ -224,7 +258,10 @@ fn assign(
 /// Runs a setter found on `Array.prototype`'s chain, or rejects a read-only inherited data
 /// property; `false` when the assignment defines an own property.
 fn inherited_setter(rt: &mut Rt, key: Value, receiver: Value, value: Value) -> PyResult<bool> {
-    let mut current = state_rt(rt, &JS_ARRAY_PROTO_KEY);
+    let mut current = match Gc::<List>::exact(receiver) {
+        Some(items) => array_prototype(rt, items),
+        None => state_rt(rt, &JS_ARRAY_PROTO_KEY),
+    };
     for _ in 0..MAX_CHAIN {
         let Some(storage) = Gc::<Dict>::downcast(current) else { return Ok(false) };
         if let Some(property) = properties::own(rt, storage, key)? {

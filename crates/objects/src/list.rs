@@ -55,8 +55,9 @@ pub struct List {
 /// Type-local header flags. No pointer bits live in this word. Any set bit makes compiled
 /// dense-array paths (which require a zero word) take the generic route.
 const JS_HOLES: u32 = 1;
-/// The backing holds the JS own-properties slot after the items.
-const JS_PROPERTIES: u32 = 2;
+/// The backing holds the JS own-properties slot after the items: own named properties or a
+/// `[[Prototype]]` other than `Array.prototype` may then shadow the prototype's members.
+pub const JS_PROPERTIES: u32 = 2;
 /// Some JS element or the length is not writable, or the array is not extensible: element
 /// stores and appends must take the attribute-checking path.
 pub const JS_LOCKED: u32 = 4;

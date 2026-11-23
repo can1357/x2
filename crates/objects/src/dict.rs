@@ -161,7 +161,7 @@ const KEYS_UNVERSIONED: u32 = 0;
 /// [`Dict::keys_version`] of a dict no cache may guard: watched, or holding a lazy-import
 /// value stored since its last key change. Never a cache hit ([`Rt::new_type_version`]
 /// never issues it).
-const KEYS_UNCACHEABLE: u32 = u32::MAX;
+pub const KEYS_UNCACHEABLE: u32 = u32::MAX;
 
 /// The keys version a cache records for `dict`, assigned now when the keys changed since
 /// the last call.

@@ -1620,6 +1620,10 @@ pub(super) static OBJECT_METHODS: &[MethodDef] = &[
 
 /// Whether `obj` has the own property `key`.
 pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
+    if super::class_prototype::uses_class_prototype_protocol(rt, obj) || super::function_props::js_function(obj).is_some() {
+        let key = super::properties::key(rt, key)?;
+        return Ok(super::properties::reflect_own(rt, obj, key)?.is_some());
+    }
     if let Some(items) = Gc::<List>::exact(obj) {
         let key = super::properties::key(rt, key)?;
         return Ok(super::array_props::reflect_own(rt, items, key)?.is_some());
@@ -1657,9 +1661,14 @@ fn object_property_is_enumerable(rt: &mut Rt, _: Value, args: &[Value]) -> PyRes
 
 fn object_is_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let mut current = arg(args, 1);
+    if !super::is_js_object(current) || !super::is_js_object(args[0]) {
+        return Ok(Value::FALSE);
+    }
     for _ in 0..10_000 {
-        let Some(storage) = Gc::<Dict>::downcast(current) else { break };
-        current = super::properties::prototype_or_default(rt, storage);
+        current = super::proxy::get_prototype_of(rt, current)?;
+        if !super::is_js_object(current) {
+            break;
+        }
         if current == args[0] {
             return Ok(Value::TRUE);
         }

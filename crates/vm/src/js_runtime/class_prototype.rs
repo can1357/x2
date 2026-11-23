@@ -1,29 +1,84 @@
-//! A JS class's instance prototype is a view of its Python type's instance members.
-//! Keeping the actual members in the type's MRO lets normal descriptors, instance
-//! storage, `super`, and version-guarded method lookups keep working.
+//! A JS class's constructor and instance prototype are views of its Python type. The
+//! members stay in the type's namespace (its MRO) so normal descriptors, instance storage,
+//! `super` and version-guarded method loads keep working; the views add the JS property
+//! model on top: attributes, key order, accessors, deletion and extensibility.
+//!
+//! **Prototype members** live in the namespace. A class body's methods (JS functions) and
+//! accessors (`property`) are implicit members with the default attributes (methods
+//! writable and configurable, accessors configurable, neither enumerable), behind a virtual
+//! `constructor`. The first change through the view materializes [`PROTO_KEYS`]: every own
+//! key in order with its attribute bits, from then on the authority for membership and
+//! order. The namespace value encodes what Python instance lookup must do: a writable data
+//! value as itself (a JS function that takes no `this` in a `staticmethod`), a
+//! non-writable one in a [`ReadOnly`] data descriptor that refuses instance stores, an
+//! accessor as `property(get, set)`. Every namespace change bumps the type's version, so
+//! the caches and traces that loaded a member through Python's protocol (method loads,
+//! shape guards) miss once it is redefined as an accessor, made non-writable or deleted.
+//!
+//! **Constructor members** (statics) are listed in [`STATIC_KEYS`] after `length`, `name`
+//! and `prototype`. A static's value is in [`STATIC_VALUES`] (accessors, functions,
+//! `length`/`name` overrides, and anything whose namespace slot a prototype member holds),
+//! else in the namespace: a class body's static methods keep their `classmethod` or
+//! `staticmethod` there and plain data stays itself, so Python `super` lookups see them. A
+//! class body collects its statics in the [`STATICS_KEY`] dict, which [`mark_class`]
+//! distributes; a static and an instance member may share a key.
+//!
+//! Builtin JS types register a layout with [`install_builtin`]: their tables are complete
+//! from the start, and their prototype is the view or a separate JS dict.
 
-use abi::Value;
+use abi::{RootSlots, Value, rooted};
 use compiler::CodeFlags;
 use gc::Tracer;
 use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::slots::Change;
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Gc, Name, PyResult, Rt, Slot, Type, TypeFlags, attribute, descr, instance, mro,
-    native, slots, typeops,
+    BuiltinType, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, attribute, attrs,
+    call, descr, instance, intern, mro, native, slots, typeops,
 };
+use objects::typeobj::MethodKind;
 
+use super::properties::{self, ACCESSOR, CONFIGURABLE, Descriptor, Outcome, Property, WRITABLE};
 use super::{
-    JS_FUNCTION_PROTO_KEY, JS_OBJECT_PROTO_KEY, TypeKey, binds_receiver, ops_helpers, registered,
-    state_rt, str_is, type_error,
+    JS_FUNCTION_PROTO_KEY, JS_OBJECT_PROTO_KEY, TypeKey, binds_receiver, call_this, int_value, is_js_object,
+    ops_helpers, registered, state_rt, str_is, symbols, type_error, type_namespace,
 };
 use crate::function::Function;
 use crate::state::VmThread;
 
 static PROTOTYPE_TYPE: TypeKey = TypeKey::new("JsClassPrototype");
-// Both dictionaries are lazy: neither normal class creation nor `C.prototype` reads need them.
-const EDITED_KEYS: u32 = 0;
-const SHADOWED_STATICS: u32 = 1;
+static READ_ONLY_TYPE: TypeKey = TypeKey::new("JsReadOnlyMember");
+
+/// The prototype view's fields. Every one is created on first need.
+/// Prototype own keys in order → attribute bits; absent while the members are implicit.
+const PROTO_KEYS: u32 = 0;
+/// Constructor own keys in order → attribute bits; absent: `length`, `name`, `prototype`.
+const STATIC_KEYS: u32 = 1;
+/// Static values kept outside the namespace (accessors as `property` objects).
+const STATIC_VALUES: u32 = 2;
+/// Accessor functions materialized for a builtin's native getters, as `property` objects.
+const ACCESSORS: u32 = 3;
+/// [`PROTO_SEALED`] and [`CTOR_SEALED`].
+const STATE: u32 = 4;
+const FIELDS: u16 = 5;
+
+/// [`STATE`] bit: the prototype is not extensible.
+const PROTO_SEALED: i64 = 1;
+/// [`STATE`] bit: the constructor is not extensible.
+const CTOR_SEALED: i64 = 2;
+
+/// The class body namespace entry collecting static methods and accessors.
+pub const STATICS_KEY: &str = "__js_statics__";
+
+const METHOD: u32 = WRITABLE | CONFIGURABLE;
+const GETTER: u32 = ACCESSOR | CONFIGURABLE;
+/// A function's `length` and `name`: non-writable, non-enumerable, configurable.
+const HIDDEN_CONSTANT: u32 = CONFIGURABLE;
+/// A class's `prototype`: non-writable, non-enumerable, non-configurable.
+const FROZEN: u32 = 0;
+const READ_ONLY_MESSAGE: &str = "Attempted to assign to readonly property.";
 
 struct Prototype(Value);
 
@@ -34,17 +89,89 @@ unsafe impl native::NativeObject for Prototype {
     }
 }
 
+/// A non-writable prototype data member in the namespace: instance stores refuse unless
+/// the instance has its own property of that name, which also shadows it.
+struct ReadOnly {
+    value: Value,
+    key: Value,
+}
+
+// SAFETY: both values are immutable after allocation and reported here.
+unsafe impl native::NativeObject for ReadOnly {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.value(self.value);
+        tracer.value(self.key);
+    }
+}
+
+static READ_ONLY_METHODS: &[MethodDef] = &[
+    MethodDef::method("__get__", NativeFn::Positional { min: 1, max: 2, f: read_only_get }),
+    MethodDef::method("__set__", NativeFn::Positional { min: 2, max: 2, f: read_only_set }),
+    MethodDef::method("__delete__", NativeFn::OneArg(read_only_delete)),
+];
+
+fn read_only(value: Value) -> Option<&'static ReadOnly> {
+    native::get::<ReadOnly>(&value).map(|data| {
+        // SAFETY: the payload lives as long as its object, which the caller holds.
+        unsafe { &*core::ptr::from_ref(data) }
+    })
+}
+
+fn read_only_get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let data = read_only(this).expect("a read-only member");
+    let instance = args[0];
+    if instance.is_none() {
+        return Ok(data.value);
+    }
+    if let Some(own) = attrs::instance_attribute(rt, instance, data.key)? {
+        return Ok(own);
+    }
+    if binds_receiver(data.value) && slots::is_descriptor(rt, data.value) {
+        let owner = rt.type_of(instance).value(rt);
+        return slots::descr_get(rt, data.value, Some(instance), owner);
+    }
+    Ok(data.value)
+}
+
+fn read_only_set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let data = read_only(this).expect("a read-only member");
+    let (instance, value) = (args[0], args[1]);
+    if attrs::instance_attribute(rt, instance, data.key)?.is_some()
+        && let Some(storage) = attrs::instance_dict(rt, instance)?
+    {
+        dict::setitem(rt, storage, data.key, value)?;
+        return Ok(Value::NONE);
+    }
+    Err(type_error(rt, READ_ONLY_MESSAGE))
+}
+
+fn read_only_delete(rt: &mut Rt, this: Value, instance: Value) -> PyResult<Value> {
+    let data = read_only(this).expect("a read-only member");
+    if attrs::instance_attribute(rt, instance, data.key)?.is_some()
+        && let Some(storage) = attrs::instance_dict(rt, instance)?
+    {
+        dict::delitem(rt, storage, data.key)?;
+    }
+    Ok(Value::NONE)
+}
+
 fn owner(value: Value) -> Option<Gc<Type>> {
     Gc::<Type>::downcast(native::get::<Prototype>(&value)?.0)
 }
 
-fn is_class(ty: Gc<Type>) -> bool {
+/// Whether `ty` has the JS views: a JS class or a builtin registered with a layout.
+pub(crate) fn has_view(ty: Gc<Type>) -> bool {
     !ty.js_prototype.get().is_unbound()
+}
+
+/// Whether `ty` is a class a JS class body created (or one of its subclasses).
+pub(crate) fn is_js_class(ty: Gc<Type>) -> bool {
+    has_view(ty) && ty.has_flags(TypeFlags::HEAP_TYPE)
 }
 
 /// JS property operations on these receivers are not ordinary Python attribute operations.
 pub fn uses_class_prototype_protocol(_rt: &Rt, value: Value) -> bool {
-    Gc::<Type>::downcast(value).is_some_and(is_class) || owner(value).is_some()
+    Gc::<Type>::downcast(value).is_some_and(has_view) || owner(value).is_some()
 }
 
 /// An own static wrapper whose JS lookup delegates to Python without consulting a
@@ -64,9 +191,223 @@ pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Val
         .then_some(wrapper)
 }
 
+/// Marks a class a JS class body created, and distributes its static members.
+pub(crate) fn mark_class(rt: &mut Rt, ty: Gc<Type>) -> PyResult<()> {
     // A custom metaclass can return a class that already has its own prototype.
-    if !is_class(ty) && ty.has_flags(TypeFlags::HEAP_TYPE) {
-        ty.js_prototype.set(rt, ty, Value::NONE);
+    if has_view(ty) || !ty.has_flags(TypeFlags::HEAP_TYPE) {
+        return Ok(());
+    }
+    ty.js_prototype.set(rt, ty, Value::NONE);
+    let key = super::name(rt, STATICS_KEY)?;
+    let namespace = type_namespace(ty);
+    let Some(statics) = dict::lookup(rt, namespace, key)?.and_then(Gc::<Dict>::exact) else {
+        return Ok(());
+    };
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, statics.value(rt));
+        dict::delitem(rt, namespace, key)?;
+        let table = materialize_statics(rt, ty)?;
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(statics, &mut cursor) {
+            roots.set(1, key);
+            if rt.is_exact(value, BuiltinType::Property) {
+                let merged = match static_values(rt, ty).map(|values| dict::lookup(rt, values, key)).transpose()?.flatten() {
+                    Some(old) if rt.is_exact(old, BuiltinType::Property) => {
+                        let (old_get, old_set) = halves(old);
+                        let (get, set) = halves(value);
+                        let get = if get.is_undefined() { old_get } else { get };
+                        let set = if set.is_undefined() { old_set } else { set };
+                        new_accessor(rt, get, set)?
+                    }
+                    _ => value,
+                };
+                roots.set(2, merged);
+                put_static_value(rt, ty, key, merged)?;
+                dict::setitem(rt, table, key, flags_value(GETTER))?;
+                continue;
+            }
+            dict::setitem(rt, table, key, flags_value(METHOD))?;
+            if is_reserved(key) || proto_flags(rt, ty, key)?.is_some() {
+                let function = descr::wrapped_callable(rt, value).unwrap_or(value);
+                put_static_value(rt, ty, key, function)?;
+            } else {
+                dict::setitem(rt, namespace, key, value)?;
+            }
+        }
+        slots::type_modified(rt, ty, Change::Attribute)
+    })
+}
+
+/// A key of a builtin's own property, with its attribute bits.
+pub(crate) struct Member {
+    pub key: Key,
+    pub flags: u32,
+}
+
+/// A string key, or a well-known symbol by its `Symbol.<name>`.
+pub(crate) enum Key {
+    Name(&'static str),
+    Symbol(&'static str),
+}
+
+impl Member {
+    /// A member with the attribute bits `flags`.
+    pub const fn with(key: Key, flags: u32) -> Self {
+        Self { key, flags }
+    }
+}
+
+/// Gives the builtin JS type `ty` its views: the constructor named `name` with `length`,
+/// whose own keys are `statics` in order, and when `prototype` is not empty a prototype
+/// view whose own keys are those of `prototype` (else the namespace's `prototype` entry is
+/// the prototype). A member the namespace lacks is skipped; an accessor member the
+/// namespace holds as a plain value becomes a data property; `Symbol.species` gets its
+/// standard getter.
+pub(crate) fn install_builtin(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    name: &str,
+    length: i64,
+    statics: &'static [Member],
+    prototype: &'static [Member],
+) -> PyResult<()> {
+    let view = view_object(rt, ty)?;
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, view);
+        let static_table = dict::new(rt)?;
+        roots.set(1, static_table);
+        let static_table = Gc::<Dict>::exact(static_table).expect("fresh dict");
+        let length_key = super::name(rt, "length")?;
+        put_static_value(rt, ty, length_key, int_value(length))?;
+        let shown = super::new_str(rt, name)?;
+        roots.set(2, shown);
+        let name_key = super::name(rt, "name")?;
+        put_static_value(rt, ty, name_key, shown)?;
+        let namespace = type_namespace(ty);
+        // An empty table: the prototype is the namespace's dict, with no implicit members.
+        let table = dict::new(rt)?;
+        instance::set_field(rt, view, PROTO_KEYS, table);
+        let table = Gc::<Dict>::exact(table).expect("fresh dict");
+        for member in prototype {
+            let key = member_key(rt, &member.key)?;
+            if key.is_unbound() {
+                continue;
+            }
+            let mut flags = member.flags;
+            match dict::lookup(rt, namespace, key)? {
+                Some(value) if flags & ACCESSOR != 0
+                    && !rt.is_exact(value, BuiltinType::Property)
+                    && descr::getset_owner(value).is_none() =>
+                {
+                    flags = METHOD;
+                }
+                Some(_) => {}
+                None if is_constructor_key(key) => {}
+                None => continue,
+            }
+            dict::setitem(rt, table, key, flags_value(flags))?;
+        }
+        if !prototype.is_empty() {
+            append_unlisted(rt, namespace, table, |rt, value| {
+                if rt.is_exact(value, BuiltinType::Property) || descr::getset_owner(value).is_some() {
+                    Some(GETTER)
+                } else if rt.is_exact(value, BuiltinType::MethodDescriptor)
+                    || Gc::<Function>::exact(value).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
+                {
+                    Some(METHOD)
+                } else {
+                    None
+                }
+            })?;
+        }
+        instance::set_field(rt, view, STATIC_KEYS, static_table.value(rt));
+        let species = symbols::species(rt);
+        for member in statics {
+            let key = member_key(rt, &member.key)?;
+            if key.is_unbound() {
+                continue;
+            }
+            if key == species && member.flags & ACCESSOR != 0 {
+                let getter = descr::new_native_function(rt, &SPECIES_GET, Value::NONE)?;
+                let property = rooted(rt, 1, |rt, roots| {
+                    roots.set(0, getter);
+                    new_accessor(rt, getter, Value::UNDEFINED)
+                })?;
+                put_static_value(rt, ty, key, property)?;
+            } else if !(is_reserved(key) || namespace_static(rt, ty, key)?.is_some()) {
+                continue;
+            }
+            dict::setitem(rt, static_table, key, flags_value(member.flags))?;
+        }
+        append_unlisted(rt, namespace, static_table, |rt, value| {
+            (descr::wrapped_callable(rt, value).is_some() || rt.is_exact(value, BuiltinType::ClassMethodDescriptor))
+                .then_some(METHOD)
+        })?;
+        Ok(())
+    })
+}
+
+/// Appends to `table` the namespace members a layout does not list (x2's own extensions,
+/// members added after the layout was written) that `kind` classifies, skipping Python
+/// special names and the keys `table` already has.
+fn append_unlisted(
+    rt: &mut Rt,
+    namespace: Gc<Dict>,
+    table: Gc<Dict>,
+    kind: impl Fn(&Rt, Value) -> Option<u32>,
+) -> PyResult<()> {
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+        if !is_key(rt, key) || is_python_name(key) || private_key(key) {
+            continue;
+        }
+        let Some(flags) = kind(rt, value) else { continue };
+        if dict::lookup(rt, table, key)?.is_none() {
+            dict::setitem(rt, table, key, flags_value(flags))?;
+        }
+    }
+    Ok(())
+}
+
+static SPECIES_GET: MethodDef =
+    MethodDef::method("get [Symbol.species]", NativeFn::Positional { min: 1, max: 1, f: species_get });
+
+/// `get [Symbol.species]() { return this; }`.
+fn species_get(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(args[0])
+}
+
+/// Sets the constructor `class`'s own `prototype` value to `prototype` (a builtin whose
+/// prototype is another type's view or dict).
+pub(crate) fn set_builtin_prototype(rt: &mut Rt, class: Gc<Type>, prototype: Value) -> PyResult<()> {
+    let key = super::name(rt, "prototype")?;
+    put_static_value(rt, class, key, prototype)
+}
+
+/// The class whose prototype object `proto` is: a view's class, or the `constructor` of a
+/// builtin's dict prototype.
+pub(crate) fn class_of_prototype(rt: &mut Rt, proto: Value) -> PyResult<Option<Gc<Type>>> {
+    if let Some(class) = owner(proto) {
+        return Ok(Some(class));
+    }
+    let Some(storage) = Gc::<Dict>::downcast(proto) else { return Ok(None) };
+    let key = super::name(rt, "constructor")?;
+    let Some(class) = dict::lookup(rt, storage, key)?.and_then(Gc::<Type>::downcast) else { return Ok(None) };
+    if !has_view(class) {
+        return Ok(None);
+    }
+    Ok((prototype_object(rt, class)? == proto).then_some(class))
+}
+
+/// The prototype object of the builtin or class `class` (its view or its dict).
+pub(crate) fn prototype_of_class(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+    prototype_object(rt, class)
+}
+
+fn member_key(rt: &mut Rt, key: &Key) -> PyResult<Value> {
+    match *key {
+        Key::Name(text) => super::name(rt, text),
+        Key::Symbol(text) => Ok(symbols::well_known(rt, text)),
     }
 }
 
@@ -78,19 +419,33 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
             name: "JsClassPrototype",
             module: "js",
             doc: None,
-            layout: native::layout(2),
+            layout: native::layout(FIELDS),
             flags: TypeFlags::DISALLOW_INSTANTIATION,
             methods: &[],
         },
         &[base],
     )?;
     vm.register_type(&PROTOTYPE_TYPE, ty);
+    let member = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "JsReadOnlyMember",
+            module: "js",
+            doc: Some("A non-writable member of a JS class prototype."),
+            layout: native::layout(0),
+            flags: TypeFlags::DISALLOW_INSTANTIATION,
+            methods: READ_ONLY_METHODS,
+        },
+        &[base],
+    )?;
+    vm.register_type(&READ_ONLY_TYPE, member);
     Ok(())
 }
 
-fn prototype(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+/// The prototype view of `class` (the class's own state holder), created on first need.
+fn view_object(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
     let existing = class.js_prototype.get();
-    if !existing.is_none() {
+    if existing.is_obj() {
         return Ok(existing);
     }
     let ty = registered(rt, &PROTOTYPE_TYPE)?;
@@ -98,6 +453,31 @@ fn prototype(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
     let value = native::alloc(rt, ty, Prototype(owner))?;
     class.js_prototype.set(rt, class, value);
     Ok(value)
+}
+
+/// `class.prototype`: the namespace's `prototype` entry of a builtin with a dict prototype,
+/// else the view.
+fn prototype_object(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+    if let Some(table) = proto_keys(rt, class)
+        && dict::len(table) != 0
+    {
+        return view_object(rt, class);
+    }
+    let key = rt.name(Name::Prototype);
+    if let Some(value) = static_values(rt, class).and_then(|values| dict::get_str(values, prototype_text(rt)))
+    {
+        return Ok(value);
+    }
+    if proto_flags(rt, class, key)?.is_none()
+        && let Some(value) = dict::lookup(rt, type_namespace(class), key)?
+    {
+        return Ok(value);
+    }
+    view_object(rt, class)
+}
+
+fn prototype_text(rt: &Rt) -> Gc<Str> {
+    Gc::<Str>::exact(rt.name(Name::Prototype)).expect("interned prototype name")
 }
 
 fn first_base(class: Gc<Type>) -> Option<Gc<Type>> {
@@ -114,110 +494,691 @@ fn ordinary_metatype_get(rt: &Rt, class: Gc<Type>) -> bool {
         && meta.slot(Slot::GetAttr).is_none()
 }
 
-fn ordinary_metatype_store(rt: &Rt, class: Gc<Type>, key: Gc<Str>, slot: Slot) -> bool {
+fn ordinary_metatype_store(rt: &Rt, class: Gc<Type>, key: Value, slot: Slot) -> bool {
     let meta = class.ty();
     meta.slot(slot) == rt.ty(BuiltinType::Type).slot(slot)
-        && !mro::lookup_cached(rt, meta, key).is_some_and(|value| slots::is_data_descriptor(rt, value))
+        && Gc::<Str>::exact(key).is_none_or(|text| {
+            !mro::lookup_cached(rt, meta, text).is_some_and(|value| slots::is_data_descriptor(rt, value))
+        })
 }
 
-fn side_map(rt: &Rt, class: Gc<Type>, field: u32) -> Option<Gc<Dict>> {
-    let proto = class.js_prototype.get();
-    if !proto.is_obj() {
+fn field_dict(rt: &Rt, class: Gc<Type>, field: u32) -> Option<Gc<Dict>> {
+    let view = class.js_prototype.get();
+    if !view.is_obj() {
         return None;
     }
-    Gc::<Dict>::exact(instance::field(rt, proto, field))
+    Gc::<Dict>::exact(instance::field(rt, view, field))
 }
 
-fn side_entry(rt: &Rt, class: Gc<Type>, field: u32, key: Gc<Str>) -> Option<Value> {
-    dict::get_str(side_map(rt, class, field)?, key)
+fn field_dict_or_new(rt: &mut Rt, class: Gc<Type>, field: u32) -> PyResult<Gc<Dict>> {
+    if let Some(existing) = field_dict(rt, class, field) {
+        return Ok(existing);
+    }
+    let view = view_object(rt, class)?;
+    let created = dict::new(rt)?;
+    instance::set_field(rt, view, field, created);
+    Ok(Gc::<Dict>::exact(created).expect("fresh dict"))
 }
 
-fn put_side(rt: &mut Rt, class: Gc<Type>, field: u32, key: Value, value: Value) -> PyResult<()> {
-    let storage = match side_map(rt, class, field) {
-        Some(storage) => storage,
-        None => {
-            let proto = prototype(rt, class)?;
-            let storage = dict::new(rt)?;
-            instance::set_field(rt, proto, field, storage);
-            Gc::<Dict>::exact(storage).expect("fresh side dictionary")
+fn proto_keys(rt: &Rt, class: Gc<Type>) -> Option<Gc<Dict>> {
+    field_dict(rt, class, PROTO_KEYS)
+}
+
+fn static_keys(rt: &Rt, class: Gc<Type>) -> Option<Gc<Dict>> {
+    field_dict(rt, class, STATIC_KEYS)
+}
+
+fn static_values(rt: &Rt, class: Gc<Type>) -> Option<Gc<Dict>> {
+    field_dict(rt, class, STATIC_VALUES)
+}
+
+fn state_bits(rt: &Rt, class: Gc<Type>) -> i64 {
+    let view = class.js_prototype.get();
+    if !view.is_obj() {
+        return 0;
+    }
+    let bits = instance::field(rt, view, STATE);
+    if bits.is_int() { bits.as_int() } else { 0 }
+}
+
+fn set_state_bit(rt: &mut Rt, class: Gc<Type>, bit: i64) -> PyResult<()> {
+    let bits = state_bits(rt, class) | bit;
+    let view = view_object(rt, class)?;
+    instance::set_field(rt, view, STATE, int_value(bits));
+    Ok(())
+}
+
+fn flags_value(flags: u32) -> Value {
+    int_value(i64::from(flags))
+}
+
+fn flags_of(value: Value) -> Option<u32> {
+    value.is_int().then(|| value.as_int() as u32)
+}
+
+fn private_key(key: Value) -> bool {
+    Gc::<Str>::exact(key).is_some_and(|text| string::code_points(text).next() == Some(u32::from(b'#')))
+}
+
+fn text_is(key: Value, literal: &str) -> bool {
+    Gc::<Str>::exact(key).is_some_and(|text| str_is(text, literal))
+}
+
+fn is_constructor_key(key: Value) -> bool {
+    text_is(key, "constructor")
+}
+
+/// `length`, `name` and `prototype`: the constructor's own keys with computed defaults.
+fn is_reserved(key: Value) -> bool {
+    text_is(key, "length") || text_is(key, "name") || text_is(key, "prototype")
+}
+
+/// A Python special name (`__name__`), which a class resolves through Python as before
+/// when it has no JS property of that name.
+fn is_python_name(key: Value) -> bool {
+    let Some(text) = Gc::<Str>::exact(key) else { return false };
+    let bytes = string::narrow_units(&text);
+    bytes.is_some_and(|bytes| bytes.len() > 4 && bytes.starts_with(b"__") && bytes.ends_with(b"__"))
+        && !str_is(text, "__proto__")
+}
+
+fn namespace_get(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<Option<Value>> {
+    dict::lookup(rt, type_namespace(class), key)
+}
+
+/// Writes (or with `None` removes) the namespace entry `key` of `class` and bumps the
+/// versions of the class and its subclasses.
+fn write_namespace(rt: &mut Rt, class: Gc<Type>, key: Value, value: Option<Value>) -> PyResult<()> {
+    if !class.has_flags(TypeFlags::IMMUTABLE)
+        && let Some(text) = Gc::<Str>::exact(key)
+    {
+        if value.is_none() && mro::own_attribute(class, text).is_none() {
+            return Ok(());
         }
+        return typeops::type_setattr(rt, class, key, value);
+    }
+    let key = match Gc::<Str>::exact(key) {
+        Some(text) => intern::intern(rt, text)?,
+        None => key,
     };
-    dict::setitem(rt, storage, key, value)
-}
-
-fn is_prototype_entry(rt: &Rt, class: Gc<Type>, key: Gc<Str>, value: Value) -> bool {
-    if !is_class(class) {
-        return false;
+    let namespace = type_namespace(class);
+    match value {
+        Some(value) => dict::setitem(rt, namespace, key, value)?,
+        None if dict::lookup(rt, namespace, key)?.is_some() => dict::delitem(rt, namespace, key)?,
+        None => return Ok(()),
     }
-    if let Some(edited) = side_entry(rt, class, EDITED_KEYS, key) {
-        return edited == Value::TRUE;
+    slots::type_modified(rt, class, Change::Attribute)
+}
+
+/// The implicit attribute bits of a class body's namespace entry: a JS method or an
+/// accessor.
+fn implicit_flags(rt: &Rt, key: Value, value: Value) -> Option<u32> {
+    if text_is(key, "__init__") || private_key(key) {
+        return None;
     }
-    implicit_prototype_entry(rt, key, value)
-}
-
-fn implicit_prototype_entry(rt: &Rt, key: Gc<Str>, value: Value) -> bool {
-    // Initial class methods live directly in the namespace; static methods have
-    // a classmethod/staticmethod wrapper. __init__ is internal to the Python bridge.
-    !str_is(key, "__init__")
-        && (Gc::<Function>::exact(value).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
-            || rt.is_exact(value, BuiltinType::Property))
-}
-
-fn private_key(key: Gc<Str>) -> bool {
-    string::code_points(key).next() == Some(u32::from(b'#'))
-}
-
-fn own_prototype_entry(rt: &Rt, class: Gc<Type>, key: Gc<Str>) -> Option<Value> {
-    if let Some(value) = mro::own_attribute(class, key)
-        && is_prototype_entry(rt, class, key, value)
-    {
-        return Some(value);
+    if Gc::<Function>::exact(value).is_some_and(|f| f.code().has_flags(CodeFlags::JS)) {
+        Some(METHOD)
+    } else if rt.is_exact(value, BuiltinType::Property) {
+        Some(GETTER)
+    } else {
+        None
     }
-    (str_is(key, "constructor") && side_entry(rt, class, EDITED_KEYS, key) != Some(Value::FALSE))
-        .then(|| class.value(rt))
 }
 
-fn prototype_entry(rt: &Rt, class: Gc<Type>, key: Gc<Str>) -> Option<Value> {
+/// The attribute bits of the prototype's own property `key`, if it has one.
+fn proto_flags(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<Option<u32>> {
     if private_key(key) {
-        return None;
+        return Ok(None);
     }
-    mro::mro_types(class).filter(|&ty| is_class(ty)).find_map(|ty| own_prototype_entry(rt, ty, key))
+    if let Some(table) = proto_keys(rt, class) {
+        return Ok(dict::lookup(rt, table, key)?.and_then(flags_of));
+    }
+    if is_constructor_key(key) {
+        return Ok(Some(METHOD));
+    }
+    Ok(namespace_get(rt, class, key)?.and_then(|value| implicit_flags(rt, key, value)))
 }
 
-/// On an otherwise missing instance property, supply the prototype's default constructor
-/// backlink without putting a synthetic Python attribute in every class namespace.
-pub(super) fn default_instance_constructor(rt: &Rt, obj: Value, key: Gc<Str>) -> Option<Value> {
-    if !str_is(key, "constructor") {
-        return None;
+/// The member a namespace entry holds for JS: the value inside a read-only or unbound
+/// wrapper.
+fn unwrap_member(rt: &Rt, value: Value) -> Value {
+    if let Some(data) = native::get::<ReadOnly>(&value) {
+        return data.value;
     }
-    let class = rt.type_of(obj);
-    if !is_class(class) {
-        return super::type_rt(rt, &super::JS_ERROR_TYPE)
-            .filter(|&error| mro::is_subtype(class, error))
-            .map(|_| class.value(rt));
+    if rt.is_exact(value, BuiltinType::StaticMethod) {
+        return descr::wrapped_callable(rt, value).unwrap_or(value);
     }
-    if !attribute::uses_generic_getattribute(rt, class)
-        || class.slot(Slot::GetAttr).is_some()
+    value
+}
+
+/// An accessor's halves from its `property` object; an absent half is `undefined`.
+fn halves(property: Value) -> (Value, Value) {
+    let half = |value: Option<Value>| value.filter(|v| !v.is_none()).unwrap_or(Value::UNDEFINED);
+    (half(descr::cached_getter(property)), half(descr::cached_setter(property)))
+}
+
+fn new_accessor(rt: &mut Rt, getter: Value, setter: Value) -> PyResult<Value> {
+    let none = |value: Value| if value.is_undefined() { Value::NONE } else { value };
+    let class = rt.ty(BuiltinType::Property).value(rt);
+    call::call(rt, class, &[none(getter), none(setter)], Value::NONE)
+}
+
+/// The halves of the accessor member `key` whose namespace entry is `raw`: a `property`,
+/// or a builtin's native getter, whose functions are made once.
+fn accessor_halves(rt: &mut Rt, class: Gc<Type>, key: Value, raw: Option<Value>) -> PyResult<(Value, Value)> {
+    let Some(raw) = raw else { return Ok((Value::UNDEFINED, Value::UNDEFINED)) };
+    if rt.is_exact(raw, BuiltinType::Property) {
+        return Ok(halves(raw));
+    }
+    if let Some(cache) = field_dict(rt, class, ACCESSORS)
+        && let Some(property) = dict::lookup(rt, cache, key)?
     {
+        return Ok(halves(property));
+    }
+    if descr::getset_owner(raw).is_none() {
+        return Ok((Value::UNDEFINED, Value::UNDEFINED));
+    }
+    let writable = descr::native_def(raw)
+        .is_some_and(|def| matches!(def.kind, MethodKind::GetSet(..) | MethodKind::ForeignGetSet(..)));
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, key);
+        roots.set(3, raw);
+        let getter = descr::new_native_function(rt, &ACCESSOR_GET, raw)?;
+        roots.set(1, getter);
+        let setter = if writable {
+            descr::new_native_function(rt, &ACCESSOR_SET, raw)?
+        } else {
+            Value::UNDEFINED
+        };
+        roots.set(2, setter);
+        let property = new_accessor(rt, getter, setter)?;
+        let cache = field_dict_or_new(rt, class, ACCESSORS)?;
+        dict::setitem(rt, cache, key, property)?;
+        Ok((getter, setter))
+    })
+}
+
+static ACCESSOR_GET: MethodDef = MethodDef::method("get", NativeFn::Positional { min: 1, max: 1, f: accessor_get });
+static ACCESSOR_SET: MethodDef = MethodDef::method("set", NativeFn::Positional { min: 2, max: 2, f: accessor_set });
+
+/// Whether `def` is one of the functions made for a builtin's native accessor (they take
+/// `this` first).
+pub(super) fn takes_this(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &ACCESSOR_GET) || core::ptr::eq(def, &ACCESSOR_SET) || core::ptr::eq(def, &SPECIES_GET)
+}
+
+/// The getter function of a native accessor (bound to its descriptor): the descriptor's
+/// checked read of `this`.
+fn accessor_get(rt: &mut Rt, descriptor: Value, args: &[Value]) -> PyResult<Value> {
+    let this = args[0];
+    let owner = rt.type_of(this).value(rt);
+    slots::descr_get(rt, descriptor, Some(this), owner)
+}
+
+/// The setter function of a native accessor: the descriptor's checked store.
+fn accessor_set(rt: &mut Rt, descriptor: Value, args: &[Value]) -> PyResult<Value> {
+    slots::descr_set(rt, descriptor, args[0], Some(args[1]))?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `[[GetOwnProperty]]` of the prototype view of `class`.
+fn proto_own(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<Option<Property>> {
+    let Some(flags) = proto_flags(rt, class, key)? else { return Ok(None) };
+    let raw = namespace_get(rt, class, key)?;
+    if flags & ACCESSOR != 0 {
+        let (getter, setter) = accessor_halves(rt, class, key, raw)?;
+        return Ok(Some(Property::from_parts(flags, Value::UNDEFINED, getter, setter)));
+    }
+    let value = match raw {
+        Some(raw) => unwrap_member(rt, raw),
+        None if is_constructor_key(key) => class.value(rt),
+        None => Value::UNDEFINED,
+    };
+    Ok(Some(Property::from_parts(flags, value, Value::UNDEFINED, Value::UNDEFINED)))
+}
+
+/// The attribute bits of the constructor's own property `key`, if it has one.
+fn static_flags(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<Option<u32>> {
+    if let Some(table) = static_keys(rt, class) {
+        return Ok(dict::lookup(rt, table, key)?.and_then(flags_of));
+    }
+    Ok(if text_is(key, "prototype") {
+        Some(FROZEN)
+    } else if is_reserved(key) {
+        Some(HIDDEN_CONSTANT)
+    } else {
+        None
+    })
+}
+
+fn has_static_value(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<bool> {
+    match static_values(rt, class) {
+        Some(values) => Ok(dict::lookup(rt, values, key)?.is_some()),
+        None => Ok(false),
+    }
+}
+
+/// The namespace entry of the static `key`: present, and not a prototype member's slot.
+fn namespace_static(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<Option<Value>> {
+    if proto_flags(rt, class, key)?.is_some() {
+        return Ok(None);
+    }
+    namespace_get(rt, class, key)
+}
+
+fn put_static_value(rt: &mut Rt, class: Gc<Type>, key: Value, value: Value) -> PyResult<()> {
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, value);
+        let values = field_dict_or_new(rt, class, STATIC_VALUES)?;
+        dict::setitem(rt, values, key, value)
+    })
+}
+
+fn drop_static_value(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<()> {
+    if let Some(values) = static_values(rt, class)
+        && dict::lookup(rt, values, key)?.is_some()
+    {
+        dict::delitem(rt, values, key)?;
+    }
+    Ok(())
+}
+
+/// The JS function a namespace static holds: a wrapper's callable, a builtin static
+/// method's function, or plain data as itself.
+fn unwrap_static(rt: &mut Rt, class: Gc<Type>, value: Value) -> PyResult<Value> {
+    if let Some(function) = descr::wrapped_callable(rt, value) {
+        return Ok(function);
+    }
+    if rt.is_exact(value, BuiltinType::ClassMethodDescriptor) {
+        let owner = class.value(rt);
+        return slots::descr_get(rt, value, None, owner);
+    }
+    Ok(value)
+}
+
+/// The JS `length` of a class: its constructor's.
+fn class_length(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
+    let init = Gc::<Str>::exact(rt.name(Name::Init)).expect("interned __init__ name");
+    let Some(function) = mro::own_attribute(class, init).and_then(Gc::<Function>::exact) else {
+        return Ok(int_value(0));
+    };
+    let code = function.code();
+    if let Some((length, _)) = crate::code::js_function_metadata(super::vm_of(rt), code)? {
+        return Ok(int_value(i64::from(length)));
+    }
+    let hidden = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+    Ok(int_value(i64::try_from(code.argcount().saturating_sub(hidden)).unwrap_or(0)))
+}
+
+/// `[[GetOwnProperty]]` of the constructor `class`.
+fn static_own(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<Option<Property>> {
+    let Some(flags) = static_flags(rt, class, key)? else { return Ok(None) };
+    if let Some(values) = static_values(rt, class)
+        && let Some(value) = dict::lookup(rt, values, key)?
+    {
+        if flags & ACCESSOR != 0 {
+            let (getter, setter) = halves(value);
+            return Ok(Some(Property::from_parts(flags, Value::UNDEFINED, getter, setter)));
+        }
+        return Ok(Some(Property::from_parts(flags, value, Value::UNDEFINED, Value::UNDEFINED)));
+    }
+    let value = if let Some(raw) = namespace_static(rt, class, key)? {
+        unwrap_static(rt, class, raw)?
+    } else if text_is(key, "length") {
+        class_length(rt, class)?
+    } else if text_is(key, "name") {
+        class.name.get()
+    } else if text_is(key, "prototype") {
+        prototype_object(rt, class)?
+    } else {
+        Value::UNDEFINED
+    };
+    Ok(Some(Property::from_parts(flags, value, Value::UNDEFINED, Value::UNDEFINED)))
+}
+
+/// Which view an operation addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Proto,
+    Static,
+}
+
+fn own(rt: &mut Rt, side: Side, class: Gc<Type>, key: Value) -> PyResult<Option<Property>> {
+    match side {
+        Side::Proto => proto_own(rt, class, key),
+        Side::Static => static_own(rt, class, key),
+    }
+}
+
+fn extensible(rt: &Rt, side: Side, class: Gc<Type>) -> bool {
+    let bit = if side == Side::Proto { PROTO_SEALED } else { CTOR_SEALED };
+    state_bits(rt, class) & bit == 0
+}
+
+/// The view `obj` is and the class behind it.
+fn resolve(rt: &Rt, obj: Value) -> Option<(Side, Gc<Type>)> {
+    if let Some(class) = owner(obj) {
+        return Some((Side::Proto, class));
+    }
+    Gc::<Type>::downcast(obj)
+        .filter(|&class| has_view(class) && ordinary_metatype_get(rt, class))
+        .map(|class| (Side::Static, class))
+}
+
+fn is_key(rt: &Rt, key: Value) -> bool {
+    key.is_str() || symbols::is_symbol_value(key) && symbols::is_symbol(rt, key)
+}
+
+/// Makes [`PROTO_KEYS`] complete: the virtual `constructor`, then the implicit members in
+/// namespace order.
+fn materialize_proto(rt: &mut Rt, class: Gc<Type>) -> PyResult<Gc<Dict>> {
+    if let Some(table) = proto_keys(rt, class) {
+        return Ok(table);
+    }
+    let namespace = type_namespace(class);
+    let created = dict::new(rt)?;
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, created);
+        let table = Gc::<Dict>::exact(created).expect("fresh dict");
+        let key = super::name(rt, "constructor")?;
+        dict::setitem(rt, table, key, flags_value(METHOD))?;
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+            if let Some(flags) = implicit_flags(rt, key, value) {
+                dict::setitem(rt, table, key, flags_value(flags))?;
+            }
+        }
+        let view = view_object(rt, class)?;
+        instance::set_field(rt, view, PROTO_KEYS, created);
+        Ok(table)
+    })
+}
+
+/// Makes [`STATIC_KEYS`] complete: `length`, `name` and `prototype`.
+fn materialize_statics(rt: &mut Rt, class: Gc<Type>) -> PyResult<Gc<Dict>> {
+    if let Some(table) = static_keys(rt, class) {
+        return Ok(table);
+    }
+    let created = dict::new(rt)?;
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, created);
+        let table = Gc::<Dict>::exact(created).expect("fresh dict");
+        for (key, flags) in [("length", HIDDEN_CONSTANT), ("name", HIDDEN_CONSTANT), ("prototype", FROZEN)] {
+            let key = super::name(rt, key)?;
+            dict::setitem(rt, table, key, flags_value(flags))?;
+        }
+        let view = view_object(rt, class)?;
+        instance::set_field(rt, view, STATIC_KEYS, created);
+        Ok(table)
+    })
+}
+
+/// Stores the prototype own property `key` as `property`.
+fn store_proto(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) -> PyResult<()> {
+    rooted(rt, 5, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, property.value());
+        roots.set(2, property.getter());
+        roots.set(3, property.setter());
+        let was_member = proto_flags(rt, class, key)?.is_some();
+        // A static in the slot moves aside first.
+        if !was_member
+            && static_flags(rt, class, key)?.is_some()
+            && !has_static_value(rt, class, key)?
+            && let Some(raw) = namespace_get(rt, class, key)?
+        {
+            let value = unwrap_static(rt, class, raw)?;
+            put_static_value(rt, class, key, value)?;
+        }
+        let table = materialize_proto(rt, class)?;
+        dict::setitem(rt, table, key, flags_value(property.flags()))?;
+        if let Some(cache) = field_dict(rt, class, ACCESSORS)
+            && dict::lookup(rt, cache, key)?.is_some()
+        {
+            dict::delitem(rt, cache, key)?;
+        }
+        let value = property.value();
+        let stored = if property.accessor() {
+            Some(new_accessor(rt, property.getter(), property.setter())?)
+        } else if is_constructor_key(key) && property.writable() && value == class.value(rt) {
+            None
+        } else if !property.writable() {
+            let ty = registered(rt, &READ_ONLY_TYPE)?;
+            Some(native::alloc(rt, ty, ReadOnly { value, key })?)
+        } else if Gc::<Function>::exact(value).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
+            && !binds_receiver(value)
+        {
+            let ty = rt.ty(BuiltinType::StaticMethod);
+            let wrapper = instance::new(rt, ty)?;
+            instance::set_field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD, value);
+            Some(wrapper)
+        } else {
+            Some(value)
+        };
+        if let Some(stored) = stored {
+            roots.set(4, stored);
+        }
+        write_namespace(rt, class, key, stored)
+    })
+}
+
+/// Stores the constructor's own property `key` as `property`.
+fn store_static(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) -> PyResult<()> {
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, property.value());
+        roots.set(2, property.getter());
+        roots.set(3, property.setter());
+        let table = materialize_statics(rt, class)?;
+        dict::setitem(rt, table, key, flags_value(property.flags()))?;
+        let slot_free = !is_reserved(key) && proto_flags(rt, class, key)?.is_none();
+        let value = property.value();
+        let in_namespace = slot_free
+            && !property.accessor()
+            && !value.is_func()
+            && !super::is_callable(rt, value)
+            && !slots::is_descriptor(rt, value);
+        if in_namespace {
+            drop_static_value(rt, class, key)?;
+            return write_namespace(rt, class, key, Some(value));
+        }
+        let stored = if property.accessor() {
+            new_accessor(rt, property.getter(), property.setter())?
+        } else {
+            value
+        };
+        put_static_value(rt, class, key, stored)?;
+        if slot_free {
+            write_namespace(rt, class, key, None)?;
+        }
+        slots::type_modified(rt, class, Change::Attribute)
+    })
+}
+
+fn store(rt: &mut Rt, side: Side, class: Gc<Type>, key: Value, property: Property) -> PyResult<()> {
+    match side {
+        Side::Proto => store_proto(rt, class, key, property),
+        Side::Static => store_static(rt, class, key, property),
+    }
+}
+
+/// `[[Delete]]` of an own property already found configurable.
+fn remove(rt: &mut Rt, side: Side, class: Gc<Type>, key: Value) -> PyResult<()> {
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, key);
+        match side {
+            Side::Proto => {
+                let table = materialize_proto(rt, class)?;
+                dict::delitem(rt, table, key)?;
+                if !(static_flags(rt, class, key)?.is_some() && !has_static_value(rt, class, key)?) {
+                    write_namespace(rt, class, key, None)?;
+                }
+            }
+            Side::Static => {
+                let table = materialize_statics(rt, class)?;
+                dict::delitem(rt, table, key)?;
+                drop_static_value(rt, class, key)?;
+                if !is_reserved(key) && proto_flags(rt, class, key)?.is_none() {
+                    write_namespace(rt, class, key, None)?;
+                }
+                slots::type_modified(rt, class, Change::Attribute)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The next object of a view's prototype chain.
+fn chain_parent(rt: &mut Rt, side: Side, class: Gc<Type>) -> PyResult<Value> {
+    match side {
+        Side::Proto => match first_base(class) {
+            Some(parent) if has_view(parent) => prototype_object(rt, parent),
+            // A base standing in for a JS function (`class X extends F`) keeps F's
+            // `prototype` in its namespace.
+            Some(parent) => match foreign_prototype(rt, parent)? {
+                Some(proto) => Ok(proto),
+                None => Ok(state_rt(rt, &JS_OBJECT_PROTO_KEY)),
+            },
+            None => Ok(state_rt(rt, &JS_OBJECT_PROTO_KEY)),
+        },
+        Side::Static => Ok(constructor_parent(rt, class)),
+    }
+}
+
+/// The namespace `prototype` of a base without views when it is a JS object.
+fn foreign_prototype(rt: &mut Rt, base: Gc<Type>) -> PyResult<Option<Value>> {
+    if base == rt.ty(BuiltinType::Object) {
+        return Ok(None);
+    }
+    let key = rt.name(Name::Prototype);
+    Ok(dict::lookup(rt, type_namespace(base), key)?.filter(|&value| is_js_object(value) && !value.is_none()))
+}
+
+/// The JS function a base type stands in for (`class X extends F`): its namespace's
+/// `__js_constructor__`.
+fn function_of_base(rt: &Rt, base: Gc<Type>) -> Option<Value> {
+    if has_view(base) || base == rt.ty(BuiltinType::Object) {
         return None;
     }
-    string::hash(rt, key);
-    for base in mro::mro_types(class).filter(|&ty| is_class(ty)) {
-        if side_entry(rt, base, EDITED_KEYS, key) != Some(Value::FALSE) {
-            // An explicit instance property has already gone through the attribute protocol.
-            return mro::own_attribute(base, key).is_none().then(|| base.value(rt));
+    let namespace = type_namespace(base);
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+        if text_is(key, "__js_constructor__") {
+            return Some(value);
         }
     }
     None
 }
 
-fn is_reserved_prototype(rt: &Rt, class: Gc<Type>, key: Gc<Str>) -> bool {
-    str_is(key, "prototype")
-        && mro::lookup_cached(rt, class.ty(), key).is_none()
-        && !mro::own_attribute(class, key).is_some_and(|value| !is_prototype_entry(rt, class, key, value))
+/// `[[GetPrototypeOf]]` of a class: its base class (or the JS function a base stands in
+/// for), or `Function.prototype` past the JS classes and Python classes (`object`, builtin
+/// bases such as `Exception`).
+fn constructor_parent(rt: &Rt, class: Gc<Type>) -> Value {
+    match first_base(class) {
+        Some(base) if let Some(function) = function_of_base(rt, base) => function,
+        Some(base)
+            if base != rt.ty(BuiltinType::Object)
+                && (has_view(base) || base.has_flags(TypeFlags::HEAP_TYPE)) =>
+        {
+            base.value(rt)
+        }
+        _ => state_rt(rt, &JS_FUNCTION_PROTO_KEY),
+    }
 }
 
-/// Outer `None` delegates to Python. `Some(None)` is a JS static-property miss.
+fn found(rt: &mut Rt, property: Property, receiver: Value, read: bool) -> PyResult<Option<Value>> {
+    if read { property.read(rt, receiver).map(Some) } else { Ok(Some(Value::TRUE)) }
+}
+
+/// `[[Get]]`/`HasProperty` from the prototype view of `class`.
+fn proto_lookup(rt: &mut Rt, class: Gc<Type>, receiver: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
+    let mut current = class;
+    loop {
+        if let Some(property) = proto_own(rt, current, key)? {
+            return found(rt, property, receiver, read);
+        }
+        let next = chain_parent(rt, Side::Proto, current)?;
+        if let Some(parent) = owner(next) {
+            current = parent;
+            continue;
+        }
+        return rooted(rt, 2, |rt, roots| {
+            roots.set(0, key);
+            roots.set(1, receiver);
+            ops_helpers::lookup_chain(rt, next, receiver, key, read)
+        });
+    }
+}
+
+/// `[[Get]]`/`HasProperty` from the class `class`: its statics and those it inherits, then
+/// `Function.prototype`. Outer `None` delegates a Python special name to Python.
+fn static_lookup(rt: &mut Rt, class: Gc<Type>, receiver: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
+    let mut current = class;
+    loop {
+        if let Some(property) = static_own(rt, current, key)? {
+            return found(rt, property, receiver, read).map(Some);
+        }
+        let next = constructor_parent(rt, current);
+        match Gc::<Type>::downcast(next) {
+            Some(parent) if has_view(parent) => current = parent,
+            Some(parent) => {
+                if key.is_str() && let Some(value) = attribute::getattr_opt(rt, parent.value(rt), key)? {
+                    return Ok(Some(Some(if read { value } else { Value::TRUE })));
+                }
+                break;
+            }
+            // A JS function the class extends: its own properties and prototype chain.
+            None if next != state_rt(rt, &JS_FUNCTION_PROTO_KEY) => {
+                return rooted(rt, 2, |rt, roots| {
+                    roots.set(0, key);
+                    roots.set(1, receiver);
+                    if read {
+                        let value = ops_helpers::get_prop(rt, next, key)?;
+                        Ok(Some(Some(value)))
+                    } else {
+                        let found = ops_helpers::has_property(rt, next, key)?;
+                        Ok(Some(found.then_some(Value::TRUE)))
+                    }
+                });
+            }
+            None => break,
+        }
+    }
+    if is_python_name(key) {
+        return Ok(None);
+    }
+    let function_proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, receiver);
+        ops_helpers::lookup_chain(rt, function_proto, receiver, key, read).map(Some)
+    })
+}
+
+/// `[[Get]]`/`HasProperty` of the instance `obj` of a class with views once Python's
+/// attribute protocol found nothing: the rest of its JS prototype chain (the virtual
+/// `constructor`, a builtin's dict prototype, `Object.prototype`). `None` for other values.
+pub(super) fn instance_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
+    let class = rt.type_of(obj);
+    if !has_view(class) || !is_key(rt, key) || !attribute::uses_generic_getattribute(rt, class) {
+        return Ok(None);
+    }
+    if let Some(text) = Gc::<Str>::exact(key) {
+        string::hash(rt, text);
+    }
+    let proto = prototype_object(rt, class)?;
+    if owner(proto).is_some() {
+        return proto_lookup(rt, class, obj, key, read).map(Some);
+    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, obj);
+        ops_helpers::lookup_chain(rt, proto, obj, key, read).map(Some)
+    })
+}
+
+/// Outer `None` delegates to Python. `Some(None)` is a JS miss.
 pub(super) fn get_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Option<Value>>> {
     property(rt, obj, key, true)
 }
@@ -226,294 +1187,296 @@ pub(super) fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Opti
     property(rt, obj, key, false).map(|found| found.map(|entry| entry.is_some()))
 }
 
-fn property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
-    let Some(text) = Gc::<Str>::exact(key) else { return Ok(None) };
-    if let Some(class) = owner(obj) {
+pub(super) fn property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
+    if !is_key(rt, key) {
+        return Ok(None);
+    }
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
+    if let Some(text) = Gc::<Str>::exact(key) {
         string::hash(rt, text);
-        let found = lookup(rt, class, obj, key, text, read)?;
-        return Ok(Some(if read { Some(found.unwrap_or(Value::UNDEFINED)) } else { found }));
     }
-    let Some(class) = Gc::<Type>::downcast(obj).filter(|&ty| is_class(ty)) else {
-        return Ok(None);
-    };
-    if !ordinary_metatype_get(rt, class) {
-        return Ok(None);
-    }
-    string::hash(rt, text);
-    if is_reserved_prototype(rt, class, text) {
-        return if read {
-            prototype(rt, class).map(|value| Some(Some(value)))
-        } else {
-            Ok(Some(Some(Value::TRUE)))
-        };
-    }
-    let meta = mro::lookup_cached(rt, class.ty(), text);
-    if meta.is_some_and(|value| slots::is_data_descriptor(rt, value)) {
-        return Ok(None);
-    }
-    // Skip instance members when resolving a constructor property. In particular a
-    // derived prototype method must not mask an inherited static method.
-    let mut skipped_instance_member = false;
-    for base in mro::mro_types(class) {
-        if let Some(value) = side_entry(rt, base, SHADOWED_STATICS, text) {
-            return read_static(rt, obj, value, read);
+    match side {
+        Side::Proto => {
+            let found = proto_lookup(rt, class, obj, key, read)?;
+            Ok(Some(if read { Some(found.unwrap_or(Value::UNDEFINED)) } else { found }))
         }
-        if let Some(value) = mro::own_attribute(base, text) {
-            if is_prototype_entry(rt, base, text, value) {
-                skipped_instance_member = true;
-            } else if skipped_instance_member || !read {
-                return read_static(rt, obj, value, read);
-            } else {
-                return Ok(None); // The ordinary Python descriptor path is correct.
+        Side::Static => {
+            // A data descriptor of the metaclass (a Python `property`) decides, as in Python.
+            if let Some(text) = Gc::<Str>::exact(key)
+                && mro::lookup_cached(rt, class.ty(), text).is_some_and(|found| slots::is_data_descriptor(rt, found))
+            {
+                return Ok(None);
             }
+            static_lookup(rt, class, obj, key, read)
         }
     }
-    if let Some(meta) = meta {
-        if !read {
-            return Ok(Some(Some(meta)));
-        }
-        if !skipped_instance_member {
-            return Ok(None);
-        }
-        if slots::is_descriptor(rt, meta) {
-            let metatype = class.ty().value(rt);
-            return descriptor_result(rt, meta, Some(obj), metatype).map(Some);
-        }
-        return Ok(Some(Some(meta)));
-    }
-    Ok(Some(None))
-}
-
-fn read_static(rt: &mut Rt, class: Value, value: Value, read: bool) -> PyResult<Option<Option<Value>>> {
-    if read && slots::is_descriptor(rt, value) {
-        descriptor_result(rt, value, None, class).map(Some)
-    } else {
-        Ok(Some(Some(value)))
-    }
-}
-
-fn descriptor_result(rt: &mut Rt, descriptor: Value, receiver: Option<Value>, class: Value) -> PyResult<Option<Value>> {
-    match slots::descr_get(rt, descriptor, receiver, class) {
-        Ok(value) => Ok(Some(value)),
-        Err(_) if rt.catch(objects::Exc::AttributeError) => Ok(None),
-        Err(raised) => Err(raised),
-    }
-}
-
-fn lookup(rt: &mut Rt, class: Gc<Type>, receiver: Value, key: Value, text: Gc<Str>, read: bool) -> PyResult<Option<Value>> {
-    if let Some(value) = prototype_entry(rt, class, text) {
-        if read && !value.is_func() && slots::is_descriptor(rt, value) {
-            let instance = (!rt.is_exact(value, BuiltinType::StaticMethod)).then_some(receiver);
-            let class = class.value(rt);
-            return descriptor_result(rt, value, instance, class);
-        }
-        return Ok(Some(value));
-    }
-    let object_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
-    abi::rooted(rt, 1, |rt, roots| {
-        roots.set(0, key);
-        ops_helpers::lookup_chain(rt, object_proto, receiver, key, read)
-    })
 }
 
 /// Lookup when a class prototype occurs inside another object's prototype chain.
 pub(super) fn lookup_chain(rt: &mut Rt, proto: Value, receiver: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
     let Some(class) = owner(proto) else { return Ok(None) };
-    let Some(text) = Gc::<Str>::exact(key) else { return Ok(Some(None)) };
-    string::hash(rt, text);
-    lookup(rt, class, receiver, key, text, read).map(Some)
-}
-
-pub(super) fn set_property(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<bool> {
-    let Some(text) = Gc::<Str>::exact(key) else { return Ok(false) };
-    if let Some(class) = owner(obj) {
-        if private_key(text) {
-            return Err(type_error(rt, "Cannot modify a private class member through its prototype"));
-        }
+    if !is_key(rt, key) {
+        return Ok(Some(None));
+    }
+    if let Some(text) = Gc::<Str>::exact(key) {
         string::hash(rt, text);
-        let ctor = class.value(rt);
-        return abi::rooted(rt, 3, |rt, roots| {
-            roots.set(0, obj);
-            roots.set(1, key);
-            roots.set(2, value);
-            if !ordinary_metatype_store(rt, class, text, Slot::SetAttr) {
-                attribute::setattr(rt, ctor, key, value)?;
-                return Ok(true);
-            }
-            if let Some(descriptor) = prototype_entry(rt, class, text)
-                && slots::is_data_descriptor(rt, descriptor)
-            {
-                slots::descr_set(rt, descriptor, obj, Some(value))?;
-                return Ok(true);
-            }
-            // Bare Python functions always bind through the Type's MRO. A JS function
-            // with no `this` needs a receiverless descriptor instead; this internal
-            // wrapper needs no copied callable metadata or guest attribute lookups.
-            let value = if Gc::<Function>::exact(value).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
-                && !binds_receiver(value)
-            {
-                let ty = rt.ty(BuiltinType::StaticMethod);
-                let wrapper = instance::new(rt, ty)?;
-                instance::set_field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD, value);
-                wrapper
-            } else {
-                value
-            };
-            roots.set(2, value);
-            if let Some(old) = mro::own_attribute(class, text)
-                && !is_prototype_entry(rt, class, text, old)
-                && side_entry(rt, class, SHADOWED_STATICS, text).is_none()
-            {
-                put_side(rt, class, SHADOWED_STATICS, key, old)?;
-            }
-            let edited = side_entry(rt, class, EDITED_KEYS, text);
-            if edited == Some(Value::FALSE)
-                || (edited.is_none() && !implicit_prototype_entry(rt, text, value))
-            {
-                put_side(rt, class, EDITED_KEYS, key, Value::TRUE)?;
-            }
-            attribute::setattr(rt, ctor, key, value)?;
-            Ok(true)
-        });
     }
-    let Some(class) = Gc::<Type>::downcast(obj).filter(|&ty| is_class(ty)) else {
-        return Ok(false);
-    };
-    string::hash(rt, text);
-    if !ordinary_metatype_store(rt, class, text, Slot::SetAttr) {
-        return Ok(false);
-    }
-    if is_reserved_prototype(rt, class, text) {
-        return Err(type_error(rt, "Cannot assign to read only property 'prototype'"));
-    }
-    if prototype_entry(rt, class, text).is_some()
-        || mro::own_attribute(class, text).is_some_and(|old| is_prototype_entry(rt, class, text, old))
-        || side_entry(rt, class, SHADOWED_STATICS, text).is_some()
-        || Gc::<Function>::exact(value).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
-    {
-        abi::rooted(rt, 3, |rt, roots| {
-            roots.set(0, obj);
-            roots.set(1, key);
-            roots.set(2, value);
-            put_side(rt, class, SHADOWED_STATICS, key, value)
-        })?;
-        return Ok(true);
-    }
-    Ok(false)
+    proto_lookup(rt, class, receiver, key, read).map(Some)
 }
 
-pub(super) fn delete_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<bool>> {
-    let Some(class) = owner(obj).or_else(|| Gc::<Type>::downcast(obj).filter(|&ty| is_class(ty))) else {
-        return Ok(None);
-    };
-    let Some(text) = Gc::<Str>::exact(key) else { return Ok(None) };
-    if owner(obj).is_some() && private_key(text) {
-        return Ok(Some(true));
-    }
-    string::hash(rt, text);
-    if !ordinary_metatype_store(rt, class, text, Slot::DelAttr) {
-        if owner(obj).is_some() {
-            let ctor = class.value(rt);
-            return abi::rooted(rt, 1, |rt, roots| {
-                roots.set(0, key);
-                attribute::delattr(rt, ctor, key)?;
-                Ok(Some(true))
-            });
+/// The first property `key` along the chain from `start`, by the internal methods.
+fn inherited(rt: &mut Rt, start: Value, key: Value) -> PyResult<Option<Property>> {
+    let mut current = start;
+    for _ in 0..ops_helpers::MAX_CHAIN {
+        if !is_js_object(current) {
+            return Ok(None);
         }
-        return Ok(None);
-    }
-    if owner(obj).is_none() {
-        if is_reserved_prototype(rt, class, text) {
-            return Err(type_error(rt, "Cannot delete property 'prototype'"));
+        if let Some(property) = properties::reflect_own(rt, current, key)? {
+            return Ok(Some(property));
         }
-        return abi::rooted(rt, 2, |rt, roots| {
-            roots.set(0, obj);
-            roots.set(1, key);
-            if mro::own_attribute(class, text).is_some_and(|value| !is_prototype_entry(rt, class, text, value)) {
-                attribute::delattr(rt, obj, key)?;
-            }
-            if let Some(storage) = side_map(rt, class, SHADOWED_STATICS)
-                && dict::get_str(storage, text).is_some()
-            {
-                dict::delitem(rt, storage, key)?;
-            }
-            Ok(Some(true))
-        });
+        current = properties::object_prototype(rt, current)?;
     }
-    abi::rooted(rt, 2, |rt, roots| {
-        roots.set(0, obj);
+    Ok(None)
+}
+
+/// `OrdinarySet` with the view as its own receiver.
+fn assign(rt: &mut Rt, side: Side, class: Gc<Type>, receiver: Value, key: Value, value: Value) -> PyResult<Outcome> {
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, receiver);
         roots.set(1, key);
-        if mro::own_attribute(class, text).is_some_and(|value| is_prototype_entry(rt, class, text, value)) {
-            let ctor = class.value(rt);
-            attribute::delattr(rt, ctor, key)?;
+        roots.set(2, value);
+        let current = own(rt, side, class, key)?;
+        let found = match current {
+            Some(property) => Some(property),
+            None => {
+                let parent = chain_parent(rt, side, class)?;
+                inherited(rt, parent, key)?
+            }
+        };
+        if let Some(property) = found {
+            if property.accessor() {
+                if property.setter().is_undefined() {
+                    return Ok(Err(READ_ONLY_MESSAGE));
+                }
+                call_this(rt, property.setter(), receiver, &[value])?;
+                return Ok(Ok(()));
+            }
+            if !property.writable() {
+                return Ok(Err(READ_ONLY_MESSAGE));
+            }
         }
-        if str_is(text, "constructor") {
-            put_side(rt, class, EDITED_KEYS, key, Value::FALSE)?;
-        } else if let Some(storage) = side_map(rt, class, EDITED_KEYS)
-            && dict::get_str(storage, text).is_some()
-        {
-            dict::delitem(rt, storage, key)?;
+        if let Some(property) = current {
+            store(rt, side, class, key, Descriptor::value_only(value).apply(Some(property)))?;
+            return Ok(Ok(()));
         }
-        Ok(Some(true))
+        if !extensible(rt, side, class) {
+            return Ok(Err("Attempting to define property on object that is not extensible."));
+        }
+        store(rt, side, class, key, Property::data(value, true, true, true))?;
+        Ok(Ok(()))
     })
 }
 
-/// `[[GetOwnProperty]]` of a class prototype view (its methods, accessors and
-/// `constructor`) or of a class's reserved `prototype`. Outer `None` when `obj` is neither
-/// (or the key is a class's other own member, left to the ordinary reflection).
-pub(super) fn own_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Option<super::properties::Property>>> {
-    use super::properties::Property;
-    let Some(text) = Gc::<Str>::exact(key) else {
-        return Ok(owner(obj).map(|_| None));
+/// A JS assignment to a prototype view or a class; `false` leaves it to Python.
+pub(super) fn set_property(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<bool> {
+    if !is_key(rt, key) {
+        return Ok(false);
+    }
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(false) };
+    if let Some(text) = Gc::<Str>::exact(key) {
+        string::hash(rt, text);
+    }
+    if side == Side::Proto {
+        if private_key(key) {
+            return Err(type_error(rt, "Cannot modify a private class member through its prototype"));
+        }
+        if !ordinary_metatype_store(rt, class, key, Slot::SetAttr) {
+            let ctor = class.value(rt);
+            attribute::setattr(rt, ctor, key, value)?;
+            return Ok(true);
+        }
+    } else {
+        if !ordinary_metatype_store(rt, class, key, Slot::SetAttr) {
+            return Ok(false);
+        }
+        if is_python_name(key) && static_flags(rt, class, key)?.is_none() {
+            return Ok(false);
+        }
+    }
+    let outcome = assign(rt, side, class, obj, key, value)?;
+    properties::strict(rt, outcome)?;
+    Ok(true)
+}
+
+/// `[[DefineOwnProperty]]` of a prototype view or a class.
+pub(super) fn define_own(rt: &mut Rt, obj: Value, key: Value, requested: &Descriptor) -> PyResult<Option<Outcome>> {
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
+    if !is_key(rt, key) {
+        return Ok(None);
+    }
+    if private_key(key) && side == Side::Proto {
+        return Ok(Some(Err("Cannot define a private class member through its prototype")));
+    }
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, key);
+        let current = own(rt, side, class, key)?;
+        if current.is_none() && !extensible(rt, side, class) {
+            return Ok(Some(Err("Attempting to define property on object that is not extensible.")));
+        }
+        if !requested.compatible(current, true) {
+            return Ok(Some(Err("Attempting to change configurable attribute of an unconfigurable property.")));
+        }
+        store(rt, side, class, key, requested.apply(current))?;
+        Ok(Some(Ok(())))
+    })
+}
+
+/// `[[Delete]]` of a prototype view or a class; a refusal is the strict error.
+pub(super) fn delete_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Outcome>> {
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
+    if !is_key(rt, key) {
+        return Ok(None);
+    }
+    if private_key(key) && side == Side::Proto {
+        return Ok(Some(Ok(())));
+    }
+    if let Some(text) = Gc::<Str>::exact(key) {
+        string::hash(rt, text);
+    }
+    if side == Side::Static && !ordinary_metatype_store(rt, class, key, Slot::DelAttr) {
+        return Ok(None);
+    }
+    let Some(current) = own(rt, side, class, key)? else {
+        return Ok(Some(Ok(())));
     };
-    if let Some(class) = owner(obj) {
-        if private_key(text) {
-            return Ok(Some(None));
-        }
-        string::hash(rt, text);
-        let Some(value) = own_prototype_entry(rt, class, text) else { return Ok(Some(None)) };
-        if !rt.is_exact(value, BuiltinType::Property) {
-            return Ok(Some(Some(Property::data(value, true, false, true))));
-        }
-        return abi::rooted(rt, 2, |rt, roots| {
-            let half = |rt: &mut Rt, field: &'static str| -> PyResult<Value> {
-                let field = super::name(rt, field)?;
-                let function = attribute::getattr(rt, value, field)?;
-                Ok(if function.is_none() { Value::UNDEFINED } else { function })
-            };
-            roots.set(0, half(rt, "fget")?);
-            roots.set(1, half(rt, "fset")?);
-            Ok(Some(Some(Property::accessor_pair(roots[0], roots[1], false, true))))
-        });
+    if !current.configurable() {
+        return Ok(Some(Err("Unable to delete property.")));
     }
-    if let Some(class) = Gc::<Type>::downcast(obj).filter(|&ty| is_class(ty) && ordinary_metatype_get(rt, ty)) {
+    remove(rt, side, class, key)?;
+    Ok(Some(Ok(())))
+}
+
+/// `[[GetOwnProperty]]` of a prototype view or a class; outer `None` for other values.
+pub(super) fn own_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Option<Property>>> {
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
+    if !is_key(rt, key) {
+        return Ok(Some(None));
+    }
+    if let Some(text) = Gc::<Str>::exact(key) {
         string::hash(rt, text);
-        if is_reserved_prototype(rt, class, text) {
-            let proto = prototype(rt, class)?;
-            return Ok(Some(Some(Property::data(proto, false, false, false))));
+    }
+    own(rt, side, class, key).map(Some)
+}
+
+/// `[[OwnPropertyKeys]]` of a prototype view or a class: string keys, then symbols.
+pub(super) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<List>>> {
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
+    let mut keys = Vec::new();
+    let table = match side {
+        Side::Proto => proto_keys(rt, class),
+        Side::Static => static_keys(rt, class),
+    };
+    if let Some(table) = table {
+        let mut cursor = 0;
+        while let Some((key, flags)) = dict::next_item(table, &mut cursor) {
+            if flags_of(flags).is_some() {
+                keys.push(key);
+            }
+        }
+    } else if side == Side::Proto {
+        keys.push(super::name(rt, "constructor")?);
+        let mut cursor = 0;
+        let namespace = type_namespace(class);
+        while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+            if implicit_flags(rt, key, value).is_some() {
+                keys.push(key);
+            }
+        }
+    } else {
+        for key in ["length", "name", "prototype"] {
+            keys.push(super::name(rt, key)?);
         }
     }
-    Ok(None)
+    let out = list::with_capacity(rt, keys.len())?;
+    for symbols in [false, true] {
+        for &key in &keys {
+            if key.is_str() != symbols {
+                list::append(rt, out, key)?;
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `[[PreventExtensions]]`; `None` for other values.
+pub(super) fn prevent_extensions(rt: &mut Rt, obj: Value) -> PyResult<Option<()>> {
+    let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
+    set_state_bit(rt, class, if side == Side::Proto { PROTO_SEALED } else { CTOR_SEALED })?;
+    Ok(Some(()))
+}
+
+/// `[[IsExtensible]]`; `None` for other values.
+pub(super) fn is_extensible(rt: &Rt, obj: Value) -> Option<bool> {
+    let (side, class) = resolve(rt, obj)?;
+    Some(extensible(rt, side, class))
+}
+
+/// Names an anonymous class from its definition site (`{ key: class {} }`) unless it
+/// defines its own `name`.
+pub(super) fn set_inferred_name(rt: &mut Rt, class: Gc<Type>, name: Value) -> PyResult<()> {
+    if !has_view(class) {
+        return Ok(());
+    }
+    let key = super::name(rt, "name")?;
+    if has_static_value(rt, class, key)? || static_flags(rt, class, key)? != Some(HIDDEN_CONSTANT) {
+        return Ok(());
+    }
+    put_static_value(rt, class, key, name)
 }
 
 pub(super) fn get_prototype_of(rt: &mut Rt, obj: Value) -> PyResult<Option<Value>> {
     if let Some(class) = owner(obj) {
-        let parent = first_base(class).filter(|&ty| is_class(ty));
-        return match parent {
-            Some(parent) => prototype(rt, parent).map(Some),
-            None => Ok(Some(state_rt(rt, &JS_OBJECT_PROTO_KEY))),
-        };
+        return chain_parent(rt, Side::Proto, class).map(Some);
     }
-    if let Some(class) = Gc::<Type>::downcast(obj).filter(|&ty| is_class(ty) && ordinary_metatype_get(rt, ty)) {
-        let parent = first_base(class).filter(|&ty| ty != rt.ty(BuiltinType::Object));
-        return Ok(Some(parent.map_or_else(|| state_rt(rt, &JS_FUNCTION_PROTO_KEY), |ty| ty.value(rt))));
+    if let Some(class) = Gc::<Type>::downcast(obj).filter(|&ty| has_view(ty) && ordinary_metatype_get(rt, ty)) {
+        return Ok(Some(constructor_parent(rt, class)));
     }
     let class = rt.type_of(obj);
-    if is_class(class) && ordinary_metatype_get(rt, class) {
-        let key = Gc::<Str>::exact(rt.name(Name::Prototype)).expect("interned prototype name");
-        if is_reserved_prototype(rt, class, key) {
-            return prototype(rt, class).map(Some);
-        }
+    if has_view(class) && ordinary_metatype_get(rt, class) {
+        return prototype_object(rt, class).map(Some);
     }
     Ok(None)
+}
+
+/// Appends the prototype chain's inherited enumerable string keys of the class instance
+/// `obj` to `out` (`for-in`), skipping the keys `seen` (updated).
+pub(super) fn append_inherited_keys(rt: &mut Rt, obj: Value, seen: Gc<Dict>, out: Gc<List>) -> PyResult<()> {
+    let class = rt.type_of(obj);
+    if !has_view(class) {
+        return Ok(());
+    }
+    let object = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+    let mut proto = prototype_object(rt, class)?;
+    rooted(rt, 2, |rt, roots: &mut RootSlots<'_>| {
+        for _ in 0..ops_helpers::MAX_CHAIN {
+            if !is_js_object(proto) || proto == object {
+                break;
+            }
+            roots.set(0, proto);
+            let keys = super::proxy::own_keys(rt, proto)?;
+            roots.set(1, keys.value(rt));
+            for index in 0..list::len(keys) {
+                let key = list::item_at(keys, index).expect("own key");
+                if !key.is_str() || dict::lookup(rt, seen, key)?.is_some() {
+                    continue;
+                }
+                dict::setitem(rt, seen, key, Value::TRUE)?;
+                if properties::reflect_own(rt, proto, key)?.is_some_and(Property::enumerable) {
+                    list::append(rt, out, key)?;
+                }
+            }
+            proto = properties::object_prototype(rt, proto)?;
+        }
+        Ok(())
+    })
 }

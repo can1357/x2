@@ -12,7 +12,7 @@ use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet,
-    TypeFlags, attribute, call, container, mro, int, repr, typeops,
+    TypeFlags, attribute, attrs, call, container, mro, int, repr, typeops,
 };
 
 use super::collections::{self, Cursor, is_map, is_set};
@@ -854,6 +854,8 @@ pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     static_fn("getPrototypeOf", object_get_prototype_of),
     static_fn("setPrototypeOf", object_set_prototype_of),
     static_fn("defineProperty", object_define_property),
+    static_fn("defineProperties", object_define_properties),
+    static_fn("getOwnPropertyDescriptors", object_descriptors),
 ];
 
 fn object_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -874,7 +876,7 @@ fn require_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
 
 fn object_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
-    if proxy::is_proxy(rt, obj) {
+    if proxy::is_proxy(rt, obj) || generic_object(rt, obj) {
         return proxy::symbol_keys(rt, obj);
     }
     let out = list::with_capacity(rt, 0)?;
@@ -954,14 +956,68 @@ fn object_create(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let created = properties::create(rt, proto)?;
     let properties = arg(args, 1);
     if !properties.is_undefined() {
-        let keys = own_keys(rt, properties)?;
-        for index in 0..list::len(keys) {
-            let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
-            let descriptor = get_prop(rt, properties, key)?;
-            define(rt, created, key, descriptor)?;
-        }
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, created);
+            define_properties(rt, created, properties)
+        })?;
     }
     Ok(created)
+}
+
+/// `ObjectDefineProperties`: every own enumerable key of `properties` (symbols included)
+/// read as a descriptor first, then defined in order.
+fn define_properties(rt: &mut Rt, target: Value, properties: Value) -> PyResult<()> {
+    let properties = require_object(rt, properties)?;
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, properties);
+        let keys = proxy::own_keys(rt, properties)?;
+        roots.set(1, keys.value(rt));
+        let pairs = list::with_capacity(rt, list::len(keys) * 2)?;
+        roots.set(2, pairs.value(rt));
+        for index in 0..list::len(keys) {
+            let key = list::item_at(keys, index).expect("own key");
+            if properties::reflect_own(rt, properties, key)?.is_some_and(properties::Property::enumerable) {
+                let descriptor = get_prop(rt, properties, key)?;
+                list::append(rt, pairs, key)?;
+                list::append(rt, pairs, descriptor)?;
+            }
+        }
+        for index in (0..list::len(pairs)).step_by(2) {
+            let key = list::item_at(pairs, index).expect("key");
+            let descriptor = list::item_at(pairs, index + 1).expect("descriptor");
+            define(rt, target, key, descriptor)?;
+        }
+        Ok(())
+    })
+}
+
+fn object_define_properties(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = arg(args, 0);
+    if !super::is_js_object(obj) {
+        return Err(type_error(rt, "Object.defineProperties applied to a non-object"));
+    }
+    define_properties(rt, obj, arg(args, 1))?;
+    Ok(obj)
+}
+
+fn object_descriptors(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    let out = dict::new(rt)?;
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, out);
+        let target = Gc::<Dict>::exact(out).expect("fresh dict");
+        let keys = proxy::own_keys(rt, obj)?;
+        roots.set(1, keys.value(rt));
+        for index in 0..list::len(keys) {
+            let key = list::item_at(keys, index).expect("own key");
+            if let Some(property) = properties::reflect_own(rt, obj, key)? {
+                let descriptor = property.reflect(rt)?;
+                roots.set(2, descriptor);
+                properties::define_data(rt, target, key, descriptor)?;
+            }
+        }
+        Ok(out)
+    })
 }
 
 fn object_from_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1010,7 +1066,7 @@ fn object_seal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn set_integrity(rt: &mut Rt, value: Value, freeze: bool) -> PyResult<Value> {
-    if proxy::is_proxy(rt, value) {
+    if proxy::is_proxy(rt, value) || generic_object(rt, value) {
         if !proxy::set_integrity_level(rt, value, freeze)? {
             return Err(type_error(rt, "Cannot freeze or seal the proxy"));
         }
@@ -1028,9 +1084,16 @@ fn set_integrity(rt: &mut Rt, value: Value, freeze: bool) -> PyResult<Value> {
     Ok(value)
 }
 
+/// Whether `value`'s integrity operations are its internal methods' generic composition
+/// (the class views).
+fn generic_object(rt: &Rt, value: Value) -> bool {
+    super::class_prototype::uses_class_prototype_protocol(rt, value)
+        || super::function_props::js_function(value).is_some()
+}
+
 fn object_prevent_extensions(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
-    if proxy::is_proxy(rt, value) {
+    if proxy::is_proxy(rt, value) || generic_object(rt, value) {
         if !proxy::prevent_extensions(rt, value)? {
             return Err(type_error(rt, "'preventExtensions' on proxy: trap returned falsish"));
         }
@@ -1050,7 +1113,7 @@ fn object_prevent_extensions(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
 
 fn object_is_extensible(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
-    if proxy::is_proxy(rt, value) {
+    if proxy::is_proxy(rt, value) || generic_object(rt, value) {
         return Ok(Value::from_bool(proxy::is_extensible(rt, value)?));
     }
     let result = if let Some(items) = Gc::<List>::exact(value) {
@@ -1074,7 +1137,7 @@ fn object_is_sealed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn object_integrity(rt: &mut Rt, value: Value, frozen: bool) -> PyResult<Value> {
-    if proxy::is_proxy(rt, value) {
+    if proxy::is_proxy(rt, value) || generic_object(rt, value) {
         return Ok(Value::from_bool(proxy::test_integrity_level(rt, value, frozen)?));
     }
     let result = if let Some(items) = Gc::<List>::exact(value) {
@@ -1091,46 +1154,12 @@ fn object_integrity(rt: &mut Rt, value: Value, frozen: bool) -> PyResult<Value> 
 
 fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
-    if proxy::is_proxy(rt, obj) {
-        return proxy::get_prototype_of(rt, obj);
-    }
-    if let Some(proto) = super::class_prototype::get_prototype_of(rt, obj)? {
-        return Ok(proto);
-    }
-    if let Some(proto) = super::iterators::instance_proto(rt, obj) {
-        return Ok(proto);
-    }
-    if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        return Ok(properties::prototype_or_default(rt, storage));
-    }
-    if let Some(ty) = Gc::<Type>::downcast(obj) {
-        if let Some(base) = ty.base.get()
-            && base != rt.ty(BuiltinType::Object)
-            && base != rt.ty(BuiltinType::Exception)
-        {
-            return Ok(base.value(rt));
-        }
-        return Ok(state_rt(rt, &JS_FUNCTION_PROTO_KEY));
-    }
-    if super::bigint::integer(obj).is_some() {
-        return Ok(super::bigint::prototype(rt));
-    }
-    let key = if obj.is_list() {
-        &JS_ARRAY_PROTO_KEY
-    } else if obj.is_str() {
-        &JS_STRING_PROTO_KEY
-    } else if obj.is_int() || obj.is_float() {
-        &JS_NUMBER_PROTO_KEY
-    } else if is_callable(rt, obj) && Gc::<Type>::downcast(obj).is_none() {
-        &JS_FUNCTION_PROTO_KEY
-    } else {
-        return Ok(rt.type_of(obj).value(rt));
-    };
-    Ok(state_rt(rt, key))
+    proxy::get_prototype_of(rt, obj)
 }
 
 fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (obj, proto) = (arg(args, 0), arg(args, 1));
+    let obj = require_object(rt, obj)?;
     if !proto.is_none() && !super::is_js_object(proto) {
         return Err(type_error(rt, "Object prototype may only be an Object or null"));
     }
@@ -1140,15 +1169,9 @@ fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
         }
         return Ok(obj);
     }
-    if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        properties::set_prototype(rt, storage, proto)?;
-        return Ok(obj);
-    }
-    let obj = require_object(rt, obj)?;
-    if !super::is_js_object(obj) {
-        return Ok(obj);
-    }
-    Err(type_error(rt, "Object.setPrototypeOf requires a dictionary-backed object"))
+    let outcome = properties::object_set_prototype(rt, obj, proto)?;
+    properties::strict(rt, outcome)?;
+    Ok(obj)
 }
 
 /// Defines a property without running an existing setter.
@@ -1461,7 +1484,26 @@ fn error_is_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     )))
 }
 
-fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// Whether `key` names the instance slot holding an error's stack (`__js_stack__`), which
+/// JS sees as the own non-enumerable `stack`.
+pub(super) fn is_stack_slot(key: Value) -> bool {
+    Gc::<Str>::exact(key).is_some_and(|text| super::str_is(text, "__js_stack__"))
+}
+
+/// Whether the instance dict `storage` holds an error's stack slot.
+pub(super) fn has_stack_slot(storage: Gc<Dict>) -> bool {
+    let mut cursor = 0;
+    while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+        if is_stack_slot(key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `error.stack`: a JS error's captured frames, formatted on first read and then kept; a
+/// Python exception's message and traceback.
+pub(super) fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let captured = name(rt, "__js_stack__")?;
     if let Some(value) = attribute::getattr_opt(rt, this, captured)? {
         if let Some(frames) = Gc::<Tuple>::downcast(value) {
@@ -1567,8 +1609,8 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
         with_stack_snapshot(rt, skip_through, &[], |rt, frames| format_stack(rt, heading, frames))?
     };
     if is_error {
-        let key = name(rt, "__js_stack__")?;
-        attribute::setattr(rt, target, key, stack)?;
+        let captured = name(rt, "__js_stack__")?;
+        attribute::setattr(rt, target, captured, stack)?;
     } else if let Some(storage) = Gc::<Dict>::downcast(target) {
         let key = name(rt, "stack")?;
         properties::install_data(rt, storage, key, stack, properties::Attributes {
@@ -1591,14 +1633,27 @@ fn init_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) -> PyR
         v if v.is_undefined() => new_str(rt, "")?,
         v => js_to_string(rt, v)?,
     };
+    // `message` and `cause` are own non-enumerable data properties; `name` is inherited
+    // from the class's prototype.
+    let hidden = properties::Attributes { writable: true, enumerable: false, configurable: true };
     let message_key = name(rt, "message")?;
+    if !arg(args, 0).is_undefined() {
+        if let Some(storage) = attrs::instance_dict(rt, this)? {
+            properties::install_data(rt, storage, message_key, message, hidden)?;
+        } else {
+            attribute::setattr(rt, this, message_key, message)?;
+        }
+    }
     let options = arg(args, 1);
     if Gc::<Dict>::downcast(options).is_some() {
         let cause_key = name(rt, "cause")?;
-        if let Some(storage) = Gc::<Dict>::downcast(options)
-            && let Some(cause) = dict::lookup(rt, storage, cause_key)?
+        if let Some(options) = Gc::<Dict>::downcast(options)
+            && let Some(cause) = dict::lookup(rt, options, cause_key)?
         {
-            attribute::setattr(rt, this, cause_key, cause)?;
+            match attrs::instance_dict(rt, this)? {
+                Some(storage) => properties::install_data(rt, storage, cause_key, cause, hidden)?,
+                None => attribute::setattr(rt, this, cause_key, cause)?,
+            }
         }
     }
     let args_tuple = tuple::from_slice(rt, &[message])?;
@@ -1665,10 +1720,15 @@ fn error_message(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `Error.prototype.toString`: `"name: message"` (or just one when the other is empty).
 pub fn error_text(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    // The JS `name`, own or inherited from the class's prototype (`Error.prototype.toString`).
     let key = name(rt, "name")?;
-    let error_name = match attribute::getattr_opt(rt, this, key)? {
-        Some(n) if n.is_str() => to_text(rt, n)?,
-        _ => rt.type_of(this).display_name().to_string(),
+    let error_name = match get_prop(rt, this, key)? {
+        n if n.is_undefined() => "Error".to_owned(),
+        n if n.is_str() => to_text(rt, n)?,
+        n => {
+            let text = js_to_string(rt, n)?;
+            to_text(rt, text)?
+        }
     };
     let message = error_message(rt, this)?;
     let message = to_text(rt, message)?;

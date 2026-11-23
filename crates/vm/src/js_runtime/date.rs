@@ -1,5 +1,5 @@
 //! JS `Date`: a time value (milliseconds since the epoch, UTC, or `NaN`) in trailing field 0
-//! of a native class that is, like the other native classes, its own `prototype`.
+//! of a native class whose `prototype` is a view of its namespace (`class_prototype`).
 //!
 //! The arithmetic is the specification's (ECMA-262 §21.4.1): `MakeTime`, `MakeDay`,
 //! `MakeDate` and `TimeClip` in IEEE doubles, in its evaluation order, and the proleptic
@@ -289,10 +289,6 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     vm_of(rt).register_type(&JS_DATE_TYPE, ty);
     let namespace = type_namespace(ty);
     let class = ty.value(rt);
-    let shown = new_str(rt, "Date")?;
-    put(rt, namespace, "name", shown)?;
-    put(rt, namespace, "length", int_value(7))?;
-    put(rt, namespace, "prototype", class)?;
     let symbol_key = name(rt, "Symbol")?;
     let Some(symbol_ctor) = dict::lookup(rt, globals, symbol_key)? else {
         return Err(rt.raise(Exc::SystemError, "Symbol must exist before Date"));

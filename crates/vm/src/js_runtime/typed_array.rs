@@ -212,13 +212,22 @@ fn metadata(array: &JsTypedArray, key: Value) -> Option<Value> {
 /// metadata, an expando, or an own entry of `Kind.prototype`. `prototype` itself is no
 /// instance property even though the class namespace holds it.
 fn exact_named(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Value) -> PyResult<Option<Value>> {
-    if let Some(value) = metadata(array, key) {
+    let replaced = prototype_override(rt, receiver);
+    if replaced.is_none()
+        && let Some(value) = metadata(array, key)
+    {
         return Ok(Some(value));
     }
     if let Some(storage) = array.expandos()
         && let Some(property) = properties::own(rt, storage, key)?
     {
         return property.read(rt, receiver).map(Some);
+    }
+    if let Some(proto) = replaced {
+        return rooted(rt, 1, |rt, roots| {
+            roots.set(0, key);
+            Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, key, true)?.unwrap_or(Value::UNDEFINED)))
+        });
     }
     if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "prototype")) {
         return Ok(Some(Value::UNDEFINED));
@@ -573,6 +582,35 @@ pub(super) fn test_integrity(rt: &mut Rt, object: Value, frozen: bool) -> PyResu
 }
 
 /// `Object.isExtensible` of a typed array or buffer; `None` for other values.
+/// The `[[Prototype]]` an exact builtin typed array got from `Object.setPrototypeOf`
+/// (kept in its expandos' metadata); `None` while it is `Kind.prototype`.
+pub(super) fn prototype_override(rt: &Rt, object: Value) -> Option<Value> {
+    payload(&object)?;
+    exact_expandos(rt, object)??;
+    properties::prototype(rt, exact_expandos(rt, object)??)
+}
+
+/// `[[SetPrototypeOf]]` of an exact builtin typed array; `None` for other values.
+pub(super) fn set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResult<Option<properties::Outcome>> {
+    if payload(&object).is_none() || exact_expandos(rt, object).is_none() {
+        return Ok(None);
+    }
+    if properties::object_prototype(rt, object)? == proto {
+        return Ok(Some(Ok(())));
+    }
+    if is_extensible(rt, object) == Some(false) {
+        return Ok(Some(Err("Attempted to assign to readonly property.")));
+    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, object);
+        roots.set(1, proto);
+        let storage = publish_expandos(rt, object)?;
+        properties::override_prototype(rt, storage, proto)?;
+        payload(&object).expect("a typed array").mark_prototype_replaced();
+        Ok(Some(Ok(())))
+    })
+}
+
 pub(super) fn is_extensible(rt: &Rt, object: Value) -> Option<bool> {
     let storage = match exact_expandos(rt, object) {
         Some(storage) => storage,
@@ -612,6 +650,12 @@ pub(super) fn has_property(rt: &mut Rt, receiver: Value, key: Value, own: bool) 
         }
         if own {
             return Ok(Some(false));
+        }
+        if let Some(proto) = prototype_override(rt, receiver) {
+            return rooted(rt, 1, |rt, roots| {
+                roots.set(0, key);
+                Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, key, false)?.is_some()))
+            });
         }
         if metadata(array, key).is_some() {
             return Ok(Some(true));

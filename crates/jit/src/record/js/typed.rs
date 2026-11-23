@@ -244,6 +244,9 @@ pub(super) fn metadata(rec: &mut Recorder, slot: usize, object: Value, name: &[u
     if name != b"length" && name != b"byteLength" && name != b"byteOffset" {
         return Ok(None);
     }
+    if flags & vm::js_runtime::buffers::VIEW_PROTOTYPE != 0 {
+        return Ok(None);
+    }
     let receiver = typed_receiver(rec, slot, object)?;
     // A nonempty fixed-length view was in bounds at recording; others take the helper (an
     // empty or detached one is rare in a loop).
@@ -251,6 +254,8 @@ pub(super) fn metadata(rec: &mut Recorder, slot: usize, object: Value, name: &[u
         if name != b"length" {
             return Ok(None);
         }
+        // The flags also exclude a replaced `[[Prototype]]`.
+        guard_flags(rec, receiver, flags)?;
         let len = helpers::call(rec, members::JS_TYPED_LEN, &[receiver])?;
         return i64_to_int(rec, len).map(Some);
     }

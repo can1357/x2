@@ -51,6 +51,8 @@ use core::mem::offset_of;
 use core::ptr::{self, NonNull};
 use std::rc::Rc;
 
+pub(crate) use codecs::{uint8_from_vec, with_source};
+
 use abi::Value;
 use gc::Tracer;
 use objects::buffer::{BufferLease, ExportCounter};
@@ -570,6 +572,9 @@ pub const VIEW_LENGTH_TRACKING: u8 = 1;
 pub const VIEW_READONLY: u8 = 2;
 /// View flag: a subclass instance whose base constructor has not run yet.
 pub const VIEW_PENDING: u8 = 4;
+/// View flag: `Object.setPrototypeOf` replaced the view's `[[Prototype]]`, so even
+/// `length`, `byteLength` and `byteOffset` resolve through it (compiled traces bail).
+pub const VIEW_PROTOTYPE: u8 = 8;
 
 /// The fields shared by typed arrays and `DataView`, at the offsets compiled traces use:
 /// `cell` 0, `byte_offset` 8, `length` 16, `byte_end` 24, `kind` 32, `flags` 33,
@@ -804,9 +809,15 @@ impl JsTypedArray {
         array_buffer(&buffer).is_none_or(|buffer| buffer.is_shared() || !buffer.has(BUFFER_RESIZABLE))
     }
 
-    /// The view flags ([`VIEW_LENGTH_TRACKING`], [`VIEW_READONLY`], [`VIEW_PENDING`]).
+    /// The view flags ([`VIEW_LENGTH_TRACKING`], [`VIEW_READONLY`], [`VIEW_PENDING`],
+    /// [`VIEW_PROTOTYPE`]).
     pub fn flags(&self) -> u8 {
         self.core.flags.get()
+    }
+
+    /// Records that the view's `[[Prototype]]` was replaced ([`VIEW_PROTOTYPE`]).
+    pub(crate) fn mark_prototype_replaced(&self) {
+        self.core.flags.set(self.core.flags.get() | VIEW_PROTOTYPE);
     }
 
     /// The `ArrayBuffer` (`undefined` while pending).

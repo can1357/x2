@@ -93,6 +93,13 @@ pub(super) fn install_iterator_methods(rt: &mut Rt) -> PyResult<()> {
         let ty = registered(rt, key)?;
         super::iterators::install_iterator_symbols(rt, ty, tag)?;
     }
+    record_prototype_versions(rt);
+    Ok(())
+}
+
+/// Records the keys versions of the builtin prototypes whose installed keys are all
+/// non-enumerable, which `for … in` then skips while they are unchanged.
+pub(super) fn record_prototype_versions(rt: &mut Rt) {
     for (proto, recorded) in [
         (&JS_ARRAY_PROTO_KEY, &ARRAY_KEYS_VERSION),
         (&JS_STRING_PROTO_KEY, &STRING_KEYS_VERSION),
@@ -102,7 +109,6 @@ pub(super) fn install_iterator_methods(rt: &mut Rt) -> PyResult<()> {
         let version = dict::keys_version(rt, proto);
         vm_of(rt).set_state(recorded, int_value(i64::from(version)));
     }
-    Ok(())
 }
 
 pub(super) fn is_iterator_key(rt: &Rt, key: Value) -> bool {
@@ -199,7 +205,7 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         if let Some(method) = super::array_props::get_own(rt, items, key, obj)? {
             return Ok(Some(method));
         }
-        state_rt(rt, &JS_ARRAY_PROTO_KEY)
+        super::array_props::array_prototype(rt, items)
     } else if Gc::<Str>::exact(obj).is_some() {
         state_rt(rt, &JS_STRING_PROTO_KEY)
     } else if AnyGen::downcast(obj).is_some_and(is_js_generator) {
@@ -233,7 +239,27 @@ fn symbol_iterator_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Opt
     if let Some(proto) = super::iterators::instance_proto(rt, obj) {
         return super::ops_helpers::lookup_chain(rt, proto, obj, key, true);
     }
-    super::symbols::get(rt, obj, key)
+    if let Some(found) = super::class_prototype::property(rt, obj, key, true)? {
+        return Ok(found.filter(|method| !method.is_undefined()));
+    }
+    if let Some(function) = super::function_props::js_function(obj)
+        && let Some(found) = super::function_props::lookup(rt, function, obj, key, true)?
+    {
+        return Ok(found.filter(|method| !method.is_undefined()));
+    }
+    if let Some(method) = super::symbols::get(rt, obj, key)? {
+        return Ok(Some(method));
+    }
+    Ok(super::class_prototype::instance_lookup(rt, obj, key, true)?.flatten().filter(|method| !method.is_undefined()))
+}
+
+/// The own `@@iterator` of the builtin prototype `proto` that keeps it in a state slot
+/// (`Array.prototype`, `String.prototype`, …); `None` when `proto` is none of them or the
+/// property was deleted.
+pub(super) fn builtin_iterator_own(rt: &Rt, proto: Value) -> Option<Value> {
+    let slot = iterator_property_slot(rt, proto)?;
+    let method = state_rt(rt, slot);
+    (!method.is_unbound()).then_some(method)
 }
 
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -706,8 +732,16 @@ fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
     })
 }
 
+/// Whether `object`'s own keys come from its internal methods rather than a dict: proxies,
+/// class views and compiled functions.
+fn generic_layer(rt: &Rt, object: Value) -> bool {
+    super::proxy::is_proxy(rt, object)
+        || super::class_prototype::uses_class_prototype_protocol(rt, object)
+        || super::function_props::js_function(object).is_some()
+}
+
 fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
-    if super::proxy::is_proxy(rt, source) {
+    if generic_layer(rt, source) {
         return start_proxy_layer(rt, state, source);
     }
     let storage = if Gc::<Dict>::downcast(source).is_some() {
@@ -784,10 +818,12 @@ fn enum_proto(rt: &mut Rt, object: Value) -> PyResult<Value> {
         super::proxy::get_prototype_of(rt, object)?
     } else if let Some(storage) = Gc::<Dict>::downcast(object) {
         super::properties::prototype_or_default(rt, storage)
-    } else if object.is_list() {
-        state_rt(rt, &JS_ARRAY_PROTO_KEY)
+    } else if let Some(items) = Gc::<List>::exact(object) {
+        super::array_props::array_prototype(rt, items)
     } else if Gc::<Str>::exact(object).is_some() {
         state_rt(rt, &JS_STRING_PROTO_KEY)
+    } else if generic_layer(rt, object) || super::class_prototype::has_view(rt.type_of(object)) {
+        super::proxy::get_prototype_of(rt, object)?
     } else {
         base
     })
@@ -849,7 +885,7 @@ fn snapshot_keys(rt: &mut Rt, state: Value, source: Value, storage: Gc<Dict>) ->
     let described = dict::metadata(storage).is_some();
     let methods = builtin_prototype(rt, source).map_or(&[][..], |(_, methods)| methods);
     while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-        if super::symbols::is_symbol_value(key) {
+        if super::symbols::is_symbol_value(key) || super::globals::is_stack_slot(key) {
             continue;
         }
         let text = Gc::<Str>::exact(key);
@@ -1026,7 +1062,7 @@ fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
             {
                 continue;
             }
-            if super::proxy::is_proxy(rt, storage) {
+            if generic_layer(rt, storage) {
                 let enumerable = abi::rooted(rt, 1, |rt, roots| {
                     roots.set(0, candidate);
                     super::properties::reflect_own(rt, storage, candidate)

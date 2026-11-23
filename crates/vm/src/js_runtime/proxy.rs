@@ -470,10 +470,7 @@ pub(super) fn set_prototype_of(rt: &mut Rt, object: Value, proto: Value) -> PyRe
         return Err(type_error(rt, "Object prototype may only be an Object or null"));
     }
     if !is_proxy(rt, object) {
-        if let Some(storage) = Gc::<Dict>::downcast(object) {
-            return Ok(properties::try_set_prototype(rt, storage, proto)?.is_ok());
-        }
-        return Ok(properties::object_prototype(rt, object)? == proto);
+        return Ok(properties::object_set_prototype(rt, object, proto)?.is_ok());
     }
     rooted(rt, 3, |rt, roots| {
         let (target, handler) = parts(rt, object, "setPrototypeOf")?;
@@ -851,6 +848,9 @@ pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
             }
             return Ok(removed);
         }
+        if let Some(outcome) = super::class_prototype::delete_property(rt, object, key)? {
+            return Ok(outcome.is_ok());
+        }
         return Ok(js_truthy(super::js_delete_prop(rt, Value::NONE, &[object, key])?));
     }
     rooted(rt, 3, |rt, roots| {
@@ -904,11 +904,26 @@ pub(super) fn own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
 }
 
 fn ordinary_own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
+    if let Some(keys) = super::class_prototype::own_keys(rt, object)? {
+        return Ok(keys);
+    }
     rooted(rt, 1, |rt, roots| {
         if let Some(storage) = Gc::<Dict>::downcast(object) {
-            let out = list::with_capacity(rt, dict::len(storage))?;
+            let out = list::with_capacity(rt, dict::len(storage) + 1)?;
             roots.set(0, out.value(rt));
-            super::object_literal::visit_dict_keys(rt, storage, true, |rt, _, key| list::append(rt, out, key))?;
+            // A builtin prototype's `@@iterator` lives in a state slot, first among its symbols.
+            let mut iterator = super::control::builtin_iterator_own(rt, object).map(|_| symbols::iterator(rt, false));
+            super::object_literal::visit_dict_keys(rt, storage, true, |rt, _, key| {
+                if symbols::is_symbol_value(key)
+                    && let Some(first) = iterator.take()
+                {
+                    list::append(rt, out, first)?;
+                }
+                list::append(rt, out, key)
+            })?;
+            if let Some(first) = iterator {
+                list::append(rt, out, first)?;
+            }
             return Ok(out);
         }
         let out = super::string_keys(rt, object, false)?;

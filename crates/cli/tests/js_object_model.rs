@@ -1,0 +1,517 @@
+//! The JS object model of class prototypes, class constructors, compiled functions and the
+//! builtin constructors and prototypes: property descriptors, own-key order, redefinition,
+//! deletion, integrity levels and `[[SetPrototypeOf]]`. Each script's expected output is
+//! Bun 1.4.4's, recorded; every tier must print it exactly (the JIT ones under hot loops
+//! that redefine what they read).
+
+mod support;
+
+use std::path::PathBuf;
+use std::process::Command;
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const TIERS: [&[&str]; 3] = [
+    &["--jit=off", "--baseline=off"],
+    &["--baseline=always"],
+    &["--jit=on", "--jit-hotloop=4"],
+];
+
+/// Runs `script` in every tier and compares its output with Bun's.
+fn check(label: &str, script: &str, expected: &str) {
+    let dir = std::env::temp_dir().join(format!("x2_js_object_model_{label}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the scratch directory");
+    let scratch = Scratch(dir);
+    let path = scratch.0.join(format!("{label}.js"));
+    std::fs::write(&path, script).expect("write the script");
+    for flags in TIERS {
+        let output = Command::new(support::x2())
+            .args(flags)
+            .arg(&path)
+            .current_dir(&scratch.0)
+            .env("PYTHONHASHSEED", "0")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .expect("run x2");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout == expected,
+            "x2 {flags:?} {label} ({:?})\nexpected (bun):\n{expected}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+}
+
+/// A user class: methods, accessors, statics (with a static and an instance member sharing a key), symbol members, Symbol.toStringTag, `Object.defineProperty` redefinitions, deletion, `for-in`, freezing.
+#[test]
+fn classes() {
+    check("classes", SCRIPT_CLASSES, EXPECTED_CLASSES);
+}
+
+const SCRIPT_CLASSES: &str = r####"const sym = Symbol("s");
+class A {
+  constructor() { this.x = 1; }
+  m() { return 1; }
+  get g() { return 2; }
+  set g(v) {}
+  get onlyGet() { return 3; }
+  [sym]() { return 4; }
+  get [Symbol.toStringTag]() { return "AA"; }
+  static s() {}
+  static sf = 5;
+  static get sg() { return 6; }
+}
+class B extends A { n() {} static t() {} }
+const show = (o) => {
+  console.log(JSON.stringify(Reflect.ownKeys(o).map(String)));
+  for (const k of Reflect.ownKeys(o)) {
+    const d = Object.getOwnPropertyDescriptor(o, k);
+    console.log(String(k), Object.keys(d).join(","), d.writable, d.enumerable, d.configurable, typeof d.value, typeof d.get, typeof d.set);
+  }
+};
+show(A.prototype); show(A); show(B.prototype); show(B);
+console.log(JSON.stringify([Object.keys(A.prototype), Object.getOwnPropertyNames(A), Object.getOwnPropertySymbols(A.prototype).map(String)]));
+const a = new A();
+console.log(String(a), Object.prototype.toString.call(a));
+Object.defineProperty(A.prototype, "m", { enumerable: true });
+console.log(JSON.stringify(Object.keys(A.prototype)));
+for (const k in a) console.log("forin", k);
+Object.defineProperty(A.prototype, "m", { writable: false });
+try { a.m = 5; } catch (e) { console.log(e.constructor.name); } console.log(a.m === A.prototype.m, Object.hasOwn(a, "m"));
+Object.defineProperty(A.prototype, "m", { get() { return "getter"; } });
+console.log(a.m, JSON.stringify(Object.getOwnPropertyDescriptor(A.prototype, "m")));
+Object.defineProperty(A.prototype, sym, { value: 9, enumerable: false });
+console.log(a[sym]);
+Object.defineProperty(A.prototype, Symbol.toStringTag, { value: "Zed" });
+console.log(String(a));
+delete A.prototype.m; console.log(a.m, "m" in a);
+Object.defineProperty(A, "s2", { value: 1, enumerable: true });
+console.log(JSON.stringify([Object.keys(A), Object.getOwnPropertyNames(A)]));
+Object.freeze(A.prototype);
+console.log(Object.isFrozen(A.prototype), Object.isExtensible(A.prototype));
+try { "use strict"; A.prototype.zz = 1; } catch (e) { console.log(e.constructor.name); }
+console.log(A.prototype.zz);
+Object.freeze(A);
+console.log(Object.isFrozen(A));
+try { A.q = 1; } catch (e) { console.log(e.constructor.name); }
+console.log(A.q);
+
+{
+class A3 { m(){} static s(){ return this === A; } static get sg(){ return this === A ? "sg-ok" : "bad"; } static set sg(v){ A3.sv = v; } static sf = 5; }
+class B3 extends A3 {}
+console.log(A3.name, A3.length, typeof A3.call, A3.s(), A3.sg, B3.sg, B3.s());
+A3.sg = 3; console.log(A3.sv);
+console.log(JSON.stringify([Object.getOwnPropertyNames(A), Object.getOwnPropertyNames(A3.prototype)]));
+console.log(JSON.stringify(Object.getOwnPropertyDescriptor(A3, "sf"), (k, v) => typeof v === "function" ? "fn:" + v.name : v));
+console.log(JSON.stringify(Object.getOwnPropertyDescriptor(A3, "s"), (k, v) => typeof v === "function" ? "fn:" + v.name : v));
+console.log(JSON.stringify(Object.getOwnPropertyDescriptor(A3, "name"), (k, v) => typeof v === "function" ? "fn:" + v.name : v));
+const sym = Symbol("k");
+class C { [sym]() { return 1; } static [sym]() { return 2; } get [Symbol.toStringTag]() { return "CC"; } }
+console.log(new C()[sym](), C[sym](), Object.prototype.toString.call(new C()));
+for (const k in new C()) console.log("k", k);
+class D { a = 1; m() {} }
+const d = new D(); d.m2 = 1;
+for (const k in d) console.log("dk", k);
+console.log(Object.keys(D.prototype));
+
+}
+"####;
+
+const EXPECTED_CLASSES: &str = r####"["constructor","m","g","onlyGet","Symbol(s)","Symbol(Symbol.toStringTag)"]
+constructor value,writable,enumerable,configurable true false true function undefined undefined
+m value,writable,enumerable,configurable true false true function undefined undefined
+g get,set,enumerable,configurable undefined false true undefined function function
+onlyGet get,set,enumerable,configurable undefined false true undefined function undefined
+Symbol(s) value,writable,enumerable,configurable true false true function undefined undefined
+Symbol(Symbol.toStringTag) get,set,enumerable,configurable undefined false true undefined function undefined
+["length","name","prototype","s","sg","sf"]
+length value,writable,enumerable,configurable false false true number undefined undefined
+name value,writable,enumerable,configurable false false true string undefined undefined
+prototype value,writable,enumerable,configurable false false false object undefined undefined
+s value,writable,enumerable,configurable true false true function undefined undefined
+sg get,set,enumerable,configurable undefined false true undefined function undefined
+sf value,writable,enumerable,configurable true true true number undefined undefined
+["constructor","n"]
+constructor value,writable,enumerable,configurable true false true function undefined undefined
+n value,writable,enumerable,configurable true false true function undefined undefined
+["length","name","prototype","t"]
+length value,writable,enumerable,configurable false false true number undefined undefined
+name value,writable,enumerable,configurable false false true string undefined undefined
+prototype value,writable,enumerable,configurable false false false object undefined undefined
+t value,writable,enumerable,configurable true false true function undefined undefined
+[[],["length","name","prototype","s","sg","sf"],["Symbol(s)","Symbol(Symbol.toStringTag)"]]
+[object AA] [object AA]
+["m"]
+forin x
+forin m
+TypeError
+true false
+getter {"enumerable":true,"configurable":true}
+9
+[object Zed]
+undefined false
+[["sf","s2"],["length","name","prototype","s","sg","sf","s2"]]
+true false
+TypeError
+undefined
+true
+TypeError
+undefined
+A3 0 function false bad bad false
+3
+[["length","name","prototype","s","sg","sf","s2"],["constructor","m"]]
+{"value":5,"writable":true,"enumerable":true,"configurable":true}
+{"value":"fn:s","writable":true,"enumerable":false,"configurable":true}
+{"value":"A3","writable":false,"enumerable":false,"configurable":true}
+1 2 [object CC]
+dk a
+dk m2
+[]
+"####;
+
+/// Hot loops that read a prototype method, an accessor, a static and a function's `call` while the property is redefined as a getter, made non-writable or deleted mid-loop.
+#[test]
+fn redefine() {
+    check("redefine", SCRIPT_REDEFINE, EXPECTED_REDEFINE);
+}
+
+const SCRIPT_REDEFINE: &str = r####"// hot loops: method read then redefinition mid-loop
+class A { m() { return 1; } get g() { return 2; } }
+const a = new A();
+let out = [];
+for (let i = 0; i < 40; i++) {
+  if (i === 10) Object.defineProperty(A.prototype, "m", { get() { return () => 7; } });
+  if (i === 20) Object.defineProperty(A.prototype, "m", { value: () => 9, writable: false });
+  if (i === 30) delete A.prototype.m;
+  let r;
+  try { r = a.m(); } catch (e) { r = "threw"; }
+  out.push(r);
+}
+console.log(out.join(","));
+out = [];
+for (let i = 0; i < 40; i++) {
+  if (i === 15) Object.defineProperty(A.prototype, "g", { value: 5, writable: true });
+  if (i === 25) Object.defineProperty(A.prototype, "g", { value: 6, writable: false });
+  try { a.g = 100 + i; } catch (e) { out.push("T"); }
+  out.push(a.g);
+  if (i === 30) delete a.g;
+}
+console.log(out.join(","));
+class B { static s() { return "s"; } }
+out = [];
+for (let i = 0; i < 30; i++) {
+  if (i === 10) B.s = () => "t";
+  if (i === 20) Object.defineProperty(B, "s", { get() { return () => "u"; } });
+  out.push(B.s());
+}
+console.log(out.join(","));
+function f() {}
+out = [];
+for (let i = 0; i < 30; i++) {
+  if (i === 10) f.call = () => "own";
+  if (i === 20) delete f.call;
+  out.push(String(f.call(null)));
+}
+console.log(out.join(","));
+"####;
+
+const EXPECTED_REDEFINE: &str = r####"1,1,1,1,1,1,1,1,1,1,7,7,7,7,7,7,7,7,7,7,9,9,9,9,9,9,9,9,9,9,threw,threw,threw,threw,threw,threw,threw,threw,threw,threw
+T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,T,2,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,T,6,T,6,T,6,T,6,T,6,T,6,T,6,T,6,T,6
+s,s,s,s,s,s,s,s,s,s,t,t,t,t,t,t,t,t,t,t,u,u,u,u,u,u,u,u,u,u
+undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,own,own,own,own,own,own,own,own,own,own,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined
+"####;
+
+/// Own `length`/`name`/`prototype` of compiled functions, `defineProperty` with accessors, delete, `setPrototypeOf`, class `name`, inherited `Symbol.toStringTag`, error constructors, writable `Error.stackTraceLimit`.
+#[test]
+fn functions() {
+    check("functions", SCRIPT_FUNCTIONS, EXPECTED_FUNCTIONS);
+}
+
+const SCRIPT_FUNCTIONS: &str = r####"function f(a, b) {}
+console.log(JSON.stringify(Object.getOwnPropertyNames(f)), JSON.stringify(Reflect.ownKeys(f).map(String)));
+for (const k of ["length","name","prototype"]) console.log(k, JSON.stringify(Object.getOwnPropertyDescriptor(f, k)));
+const arrow = (x) => x; console.log(JSON.stringify(Object.getOwnPropertyNames(arrow)));
+const o = { m() {} }; console.log(JSON.stringify(Object.getOwnPropertyNames(o.m)));
+async function af() {} console.log(JSON.stringify(Object.getOwnPropertyNames(af)));
+function* g() {} console.log(JSON.stringify(Object.getOwnPropertyNames(g)), JSON.stringify(Object.getOwnPropertyDescriptor(g, "prototype")));
+Object.defineProperty(f, "x", { value: 1, enumerable: false });
+f.y = 2;
+Object.defineProperty(f, "z", { get() { return 3; }, configurable: true });
+console.log(f.x, f.y, f.z, JSON.stringify(Object.keys(f)), JSON.stringify(Object.getOwnPropertyNames(f)));
+delete f.y; delete f.z; console.log(f.y, f.z, JSON.stringify(Object.getOwnPropertyNames(f)));
+const P = { hello() { return "hi"; } };
+Object.setPrototypeOf(f, P); console.log(f.hello(), Object.getPrototypeOf(f) === P);
+class A { static x = 1; } console.log(JSON.stringify(Reflect.ownKeys(A)), A.name);
+const Q = {}; Object.defineProperty(Q, Symbol.toStringTag, { get() { return "Qt"; } });
+console.log(Object.prototype.toString.call(Object.create(Q)));
+console.log((new TypeError()).constructor.name, new RangeError("x").constructor === RangeError);
+Error.stackTraceLimit = 3; console.log(Error.stackTraceLimit);
+try { f.name = "zz"; } catch (e) { console.log(e.constructor.name); }
+"####;
+
+const EXPECTED_FUNCTIONS: &str = r####"["length","name","prototype"] ["length","name","prototype"]
+length {"value":2,"writable":false,"enumerable":false,"configurable":true}
+name {"value":"f","writable":false,"enumerable":false,"configurable":true}
+prototype {"value":{},"writable":true,"enumerable":false,"configurable":false}
+["length","name"]
+["length","name"]
+["length","name"]
+["length","name","prototype"] {"value":{},"writable":true,"enumerable":false,"configurable":false}
+1 2 3 ["y"] ["length","name","prototype","x","y","z"]
+undefined undefined ["length","name","prototype","x"]
+hi true
+["length","name","prototype","x"] A
+[object Qt]
+TypeError true
+3
+TypeError
+"####;
+
+/// `Object.setPrototypeOf` on typed arrays, arrays, functions and class instances; own keys of errors; a method read from an instance.
+#[test]
+fn reshape() {
+    check("reshape", SCRIPT_RESHAPE, EXPECTED_RESHAPE);
+}
+
+const SCRIPT_RESHAPE: &str = r####"// [[SetPrototypeOf]] on non-dict objects
+class Base { hello() { return "hello " + this.length; } }
+const u8 = new Uint8Array(3);
+const P = { tag() { return "P:" + this.length; } };
+Object.setPrototypeOf(u8, P);
+console.log(u8.tag(), Object.getPrototypeOf(u8) === P, u8.length, u8[0]);
+const arr = [1, 2];
+Object.setPrototypeOf(arr, P);
+console.log(arr.tag(), Object.getPrototypeOf(arr) === P, Array.isArray(arr), typeof arr.push);
+function f() {}
+Object.setPrototypeOf(f, P);
+console.log(f.tag(), Object.getPrototypeOf(f) === P);
+class A { a() { return "a"; } }
+class B { b() { return "b"; } }
+const x = new A();
+Object.setPrototypeOf(x, B.prototype);
+console.log(x.b(), x instanceof B, x instanceof A, Object.getPrototypeOf(x) === B.prototype);
+class Buf extends Uint8Array { hi() { return "buf" + this.length; } }
+const raw = new Uint8Array(2);
+Object.setPrototypeOf(raw, Buf.prototype);
+console.log(raw.hi(), raw instanceof Buf, raw instanceof Uint8Array, raw.length);
+const e = new TypeError("boom", { cause: 1 });
+console.log(JSON.stringify(Object.keys(e)), Object.getOwnPropertyNames(e).includes("__js_stack__"), e.constructor.name, e.name, String(e));
+const ks = []; for (const k in e) ks.push(k); console.log(JSON.stringify(ks));
+class MyErr extends Error { constructor(m) { super(m); this.extra = 1; } }
+const m = new MyErr("x"); console.log(JSON.stringify(Object.keys(m)), m.name, m.constructor.name, String(m), m instanceof Error);
+class C2 { close() {} }
+const g = new C2().close; console.log(typeof g, g.name, g.bind(null).name);
+"####;
+
+const EXPECTED_RESHAPE: &str = r####"P:undefined true undefined 0
+P:2 true true undefined
+P:0 true
+b true false true
+buf2 true true 2
+[] false TypeError TypeError TypeError: boom
+[]
+["extra"] Error MyErr Error: x true
+function close bound close
+"####;
+
+/// The builtin constructors and prototypes: `name`, `length`, own keys in order and their attributes.
+#[test]
+fn builtins() {
+    check("builtins", SCRIPT_BUILTINS, EXPECTED_BUILTINS);
+}
+
+const SCRIPT_BUILTINS: &str = r####"// Members x2 does not implement yet (other workstreams add them), and x2's own extensions
+// that Bun lacks: left out of the listings on both sides, so this test fixes the order and
+// attributes of everything else.
+const missing = new Set([
+  "RegExp.prototype.stream", "ArrayBuffer.fromBuffer", "ArrayBuffer.prototype.immutable",
+  "ArrayBuffer.prototype.sliceToImmutable", "ArrayBuffer.prototype.transferToImmutable",
+  "Object.groupBy", "Object.prototype.__defineGetter__", "Object.prototype.__defineSetter__",
+  "Object.prototype.__lookupGetter__", "Object.prototype.__lookupSetter__", "Object.prototype.__proto__",
+  "Function.prototype.length", "Function.prototype.name", "Function.prototype.arguments",
+  "Function.prototype.caller", "Function.prototype.@hasInstance",
+  "Array.fromAsync", "Array.prototype.toLocaleString", "Array.prototype.toReversed", "Array.prototype.toSpliced",
+  "Array.prototype.with", "Map.groupBy", "Map.prototype.getOrInsert", "Map.prototype.getOrInsertComputed",
+  "Set.prototype.union", "Set.prototype.intersection", "Set.prototype.difference",
+  "Set.prototype.symmetricDifference", "Set.prototype.isSubsetOf", "Set.prototype.isSupersetOf",
+  "Set.prototype.isDisjointFrom", "WeakMap.prototype.getOrInsert", "WeakMap.prototype.getOrInsertComputed",
+  "Date.prototype.toTemporalInstant", "RegExp.input", "RegExp.$_", "RegExp.multiline", "RegExp.$*",
+  "RegExp.lastMatch", "RegExp.$&", "RegExp.lastParen", "RegExp.$+", "RegExp.leftContext", "RegExp.$`",
+  "RegExp.rightContext", "RegExp.$'", "RegExp.$1", "RegExp.$2", "RegExp.$3", "RegExp.$4", "RegExp.$5",
+  "RegExp.$6", "RegExp.$7", "RegExp.$8", "RegExp.$9", "RegExp.escape", "RegExp.prototype.compile",
+  "RegExp.prototype.@match", "RegExp.prototype.@matchAll", "RegExp.prototype.@replace",
+  "RegExp.prototype.@search", "RegExp.prototype.@split", "Error.appendStackTrace", "Error.prepareStackTrace",
+  "DataView.BYTES_PER_ELEMENT", "Uint8Array.fromBase64", "Uint8Array.fromHex",
+  "Uint8Array.prototype.setFromBase64", "Uint8Array.prototype.setFromHex", "Uint8Array.prototype.toBase64",
+  "Uint8Array.prototype.toHex", "String.prototype.anchor", "String.prototype.big", "String.prototype.bold",
+  "String.prototype.blink", "String.prototype.fixed", "String.prototype.fontcolor", "String.prototype.fontsize",
+  "String.prototype.italics", "String.prototype.link", "String.prototype.small", "String.prototype.strike",
+  "String.prototype.sub", "String.prototype.sup", "String.prototype.trimLeft", "String.prototype.trimRight",
+  "String.prototype.isWellFormed", "String.prototype.toWellFormed", "Boolean.prototype.toString",
+  "Boolean.prototype.valueOf", "Symbol.prototype.@toPrimitive",
+]);
+const names = ["Object","Function","Array","Map","Set","WeakMap","WeakSet","Promise","Date","RegExp","Error","TypeError","RangeError","SyntaxError","ReferenceError","EvalError","URIError","AggregateError","ArrayBuffer","SharedArrayBuffer","DataView","Int8Array","Uint8Array","Float64Array","BigInt64Array","String","Number","Boolean","Symbol","BigInt","Proxy"];
+const flags = (d) => d ? (d.get || d.set ? "A" : "D") + (d.writable ? "W" : "") + (d.enumerable ? "E" : "") + (d.configurable ? "C" : "") : "-";
+const shown = (k) => typeof k === "symbol" ? "@" + k.description.slice(7) : k;
+const keys = (o, owner) => Reflect.ownKeys(o).filter(k => !missing.has(owner + "." + shown(k))).map(k => shown(k) + ":" + flags(Object.getOwnPropertyDescriptor(o, k))).join(" ");
+for (const n of names) {
+  const C = globalThis[n];
+  if (!C) { console.log(n, "MISSING"); continue; }
+  console.log(n, typeof C, C.name, C.length, Object.getPrototypeOf(C) === Function.prototype ? "Function.prototype" : Object.getPrototypeOf(C).name);
+  console.log("  statics", keys(C, n));
+  if (C.prototype) {
+    console.log("  proto", keys(C.prototype, n + ".prototype"));
+    console.log("  proto.constructor", C.prototype.constructor === C, Object.keys(C.prototype).length);
+  }
+}
+console.log(Object.getPrototypeOf(new Map()) === Map.prototype, new Map() instanceof Map, Object.prototype.toString.call(new Map()), String(new Map()));
+console.log(Object.getPrototypeOf(new Date(0)) === Date.prototype, typeof Date.prototype.getTime, Date.prototype.constructor === Date);
+console.log(Object.getPrototypeOf(new TypeError("x")) === TypeError.prototype, Object.getPrototypeOf(TypeError.prototype) === Error.prototype, Object.getPrototypeOf(TypeError) === Error);
+console.log(Object.getPrototypeOf(Uint8Array.prototype) === Object.getPrototypeOf(Int8Array.prototype), Object.getPrototypeOf(Uint8Array) === Object.getPrototypeOf(Int8Array));
+console.log([].constructor === Array, "".constructor === String, ({}).constructor === Object, (1).constructor === Number);
+Error.stackTraceLimit = 3; console.log(Error.stackTraceLimit);
+Map.prototype.extra = function () { return this.size; };
+console.log(new Map([[1, 2]]).extra(), JSON.stringify(Object.keys(Map.prototype)));
+delete Map.prototype.extra;
+let n = 0; for (const k in []) n++; for (const k in new Map()) n++; console.log(n);
+"####;
+
+const EXPECTED_BUILTINS: &str = r####"Object function Object 1 Function.prototype
+  statics getPrototypeOf:DWC setPrototypeOf:DWC getOwnPropertyDescriptor:DWC getOwnPropertyDescriptors:DWC getOwnPropertyNames:DWC getOwnPropertySymbols:DWC keys:DWC defineProperty:DWC defineProperties:DWC create:DWC seal:DWC freeze:DWC preventExtensions:DWC isSealed:DWC isFrozen:DWC isExtensible:DWC is:DWC assign:DWC values:DWC entries:DWC fromEntries:DWC length:DC name:DC prototype:D hasOwn:DWC
+  proto toString:DWC toLocaleString:DWC valueOf:DWC hasOwnProperty:DWC propertyIsEnumerable:DWC isPrototypeOf:DWC constructor:DWC
+  proto.constructor true 0
+Function function Function 1 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto toString:DWC apply:DWC call:DWC bind:DWC constructor:DWC
+  proto.constructor true 0
+Array function Array 1 Function.prototype
+  statics from:DWC length:DC name:DC prototype:D of:DWC isArray:DWC @species:AC
+  proto length:DW toString:DWC values:DWC concat:DWC fill:DWC join:DWC pop:DWC push:DWC reverse:DWC shift:DWC slice:DWC sort:DWC splice:DWC unshift:DWC every:DWC forEach:DWC some:DWC indexOf:DWC lastIndexOf:DWC filter:DWC flat:DWC flatMap:DWC reduce:DWC reduceRight:DWC map:DWC keys:DWC entries:DWC find:DWC findLast:DWC findIndex:DWC findLastIndex:DWC includes:DWC copyWithin:DWC at:DWC toSorted:DWC constructor:DWC @iterator:DWC @unscopables:DC
+  proto.constructor true 0
+Map function Map 0 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto clear:DWC delete:DWC entries:DWC forEach:DWC get:DWC has:DWC keys:DWC set:DWC size:AC values:DWC constructor:DWC @iterator:DWC @toStringTag:DC
+  proto.constructor true 0
+Set function Set 0 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto add:DWC clear:DWC delete:DWC entries:DWC forEach:DWC has:DWC keys:DWC size:AC values:DWC constructor:DWC @iterator:DWC @toStringTag:DC
+  proto.constructor true 0
+WeakMap function WeakMap 0 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto delete:DWC get:DWC has:DWC set:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+WeakSet function WeakSet 0 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto delete:DWC has:DWC add:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Promise function Promise 1 Function.prototype
+  statics length:DC name:DC resolve:DWC reject:DWC race:DWC all:DWC allSettled:DWC any:DWC withResolvers:DWC prototype:D try:DWC @species:AC
+  proto finally:DWC then:DWC catch:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Date function Date 7 Function.prototype
+  statics parse:DWC UTC:DWC now:DWC length:DC name:DC prototype:D
+  proto toString:DWC toISOString:DWC toDateString:DWC toTimeString:DWC toLocaleString:DWC toLocaleDateString:DWC toLocaleTimeString:DWC valueOf:DWC getTime:DWC getFullYear:DWC getUTCFullYear:DWC getMonth:DWC getUTCMonth:DWC getDate:DWC getUTCDate:DWC getDay:DWC getUTCDay:DWC getHours:DWC getUTCHours:DWC getMinutes:DWC getUTCMinutes:DWC getSeconds:DWC getUTCSeconds:DWC getMilliseconds:DWC getUTCMilliseconds:DWC getTimezoneOffset:DWC getYear:DWC setTime:DWC setMilliseconds:DWC setUTCMilliseconds:DWC setSeconds:DWC setUTCSeconds:DWC setMinutes:DWC setUTCMinutes:DWC setHours:DWC setUTCHours:DWC setDate:DWC setUTCDate:DWC setMonth:DWC setUTCMonth:DWC setFullYear:DWC setUTCFullYear:DWC setYear:DWC toJSON:DWC toUTCString:DWC toGMTString:DWC constructor:DWC @toPrimitive:DC
+  proto.constructor true 0
+RegExp function RegExp 2 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto exec:DWC toString:DWC global:AC dotAll:AC hasIndices:AC ignoreCase:AC multiline:AC sticky:AC unicode:AC unicodeSets:AC source:AC flags:AC test:DWC constructor:DWC
+  proto.constructor true 0
+Error function Error 1 Function.prototype
+  statics length:DC name:DC prototype:D stackTraceLimit:DWEC captureStackTrace:DWC isError:DWC
+  proto toString:DWC name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+TypeError function TypeError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+RangeError function RangeError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+SyntaxError function SyntaxError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+ReferenceError function ReferenceError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+EvalError function EvalError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+URIError function URIError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+AggregateError function AggregateError 2 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+ArrayBuffer function ArrayBuffer 1 Function.prototype
+  statics length:DC name:DC prototype:D isView:DWC @species:AC
+  proto slice:DWC byteLength:AC resize:DWC transfer:DWC transferToFixedLength:DWC resizable:AC maxByteLength:AC detached:AC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+SharedArrayBuffer function SharedArrayBuffer 1 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto slice:DWC byteLength:AC grow:DWC growable:AC maxByteLength:AC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+DataView function DataView 1 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto getInt8:DWC getUint8:DWC getInt16:DWC getUint16:DWC getInt32:DWC getUint32:DWC getFloat16:DWC getFloat32:DWC getFloat64:DWC getBigInt64:DWC getBigUint64:DWC setInt8:DWC setUint8:DWC setInt16:DWC setUint16:DWC setInt32:DWC setUint32:DWC setFloat16:DWC setFloat32:DWC setFloat64:DWC setBigInt64:DWC setBigUint64:DWC buffer:AC byteOffset:AC byteLength:AC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Int8Array function Int8Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+Uint8Array function Uint8Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+Float64Array function Float64Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+BigInt64Array function BigInt64Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+String function String 1 Function.prototype
+  statics length:DC name:DC fromCharCode:DWC fromCodePoint:DWC raw:DWC prototype:D
+  proto length:D toString:DWC valueOf:DWC charAt:DWC charCodeAt:DWC codePointAt:DWC concat:DWC indexOf:DWC lastIndexOf:DWC replace:DWC replaceAll:DWC repeat:DWC padStart:DWC padEnd:DWC slice:DWC substr:DWC at:DWC substring:DWC toLowerCase:DWC toUpperCase:DWC localeCompare:DWC toLocaleLowerCase:DWC toLocaleUpperCase:DWC trim:DWC startsWith:DWC endsWith:DWC includes:DWC match:DWC search:DWC matchAll:DWC split:DWC normalize:DWC trimStart:DWC trimEnd:DWC constructor:DWC @iterator:DWC
+  proto.constructor true 0
+Number function Number 1 Function.prototype
+  statics length:DC name:DC isFinite:DWC isNaN:DWC isSafeInteger:DWC prototype:D EPSILON:D MAX_VALUE:D MIN_VALUE:D MAX_SAFE_INTEGER:D MIN_SAFE_INTEGER:D NEGATIVE_INFINITY:D POSITIVE_INFINITY:D NaN:D parseInt:DWC parseFloat:DWC isInteger:DWC
+  proto toLocaleString:DWC valueOf:DWC toFixed:DWC toExponential:DWC toPrecision:DWC toString:DWC constructor:DWC
+  proto.constructor true 0
+Boolean function Boolean 1 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto constructor:DWC
+  proto.constructor true 0
+Symbol function Symbol 0 Function.prototype
+  statics for:DWC keyFor:DWC length:DC name:DC prototype:D hasInstance:D isConcatSpreadable:D asyncIterator:D iterator:D match:D matchAll:D replace:D search:D species:D split:D toPrimitive:D toStringTag:D unscopables:D dispose:D asyncDispose:D
+  proto description:AC toString:DWC valueOf:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+BigInt function BigInt 1 Function.prototype
+  statics asUintN:DWC asIntN:DWC length:DC name:DC prototype:D
+  proto toString:DWC toLocaleString:DWC valueOf:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Proxy function Proxy 2 Function.prototype
+  statics length:DC name:DC revocable:DWC
+true true [object Map] [object Map]
+true function true
+true true true
+true true
+true true true true
+3
+1 ["extra"]
+0
+"####;

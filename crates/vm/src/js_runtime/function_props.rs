@@ -1,0 +1,368 @@
+//! The JavaScript own properties of compiled JS functions: `length` and `name`
+//! (non-writable, non-enumerable, configurable), `prototype` for constructors and
+//! generators (writable, non-enumerable, non-configurable), and whatever JS code stores or
+//! defines on them, with a `[[Prototype]]` that defaults to `Function.prototype`.
+//!
+//! The function's `__dict__` is the property dict, as for plain assignments before: the
+//! descriptor metadata of [`properties`] (attributes, accessors, extensibility, a
+//! `[[Prototype]]` override) lives in it once JS code needs it. The three built-in keys are
+//! virtual until defined, always listed first; a deleted one leaves a [`DELETED`] marker in
+//! the metadata. Plain stores of other keys on a function with no metadata stay Python
+//! attribute stores (and the compiled caches for them); once metadata exists, the instance
+//! dict caches refuse it (`objects::attrs::probe_load`).
+
+use abi::{Value, rooted};
+use compiler::CodeFlags;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::Str;
+use objects::{Gc, PyResult, Rt, attrs};
+
+use super::ops_helpers::MAX_CHAIN;
+use super::properties::{self, Descriptor, Outcome, Property};
+use super::{JS_FUNCTION_PROTO_KEY, call_this, int_value, is_js_object, state_rt, str_is};
+use crate::function::{Function, FunctionField};
+
+/// Metadata entry of a built-in key that was deleted.
+const DELETED: Value = Value::NONE;
+const READ_ONLY_MESSAGE: &str = "Attempted to assign to readonly property.";
+
+/// `value` when it is a compiled JS function.
+pub(super) fn js_function(value: Value) -> Option<Gc<Function>> {
+    Gc::<Function>::exact(value).filter(|function| function.code().has_flags(CodeFlags::JS))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+    Length,
+    Name,
+    Prototype,
+}
+
+fn builtin(function: Gc<Function>, key: Value) -> Option<Builtin> {
+    let text = Gc::<Str>::exact(key)?;
+    if str_is(text, "length") {
+        Some(Builtin::Length)
+    } else if str_is(text, "name") {
+        Some(Builtin::Name)
+    } else if str_is(text, "prototype") && has_prototype(function) {
+        Some(Builtin::Prototype)
+    } else {
+        None
+    }
+}
+
+/// Constructors and generators have a `prototype`.
+fn has_prototype(function: Gc<Function>) -> bool {
+    let code = function.code();
+    code.has_flags(CodeFlags::JS_CONSTRUCTABLE)
+        || code.has_flags(CodeFlags::GENERATOR)
+        || code.has_flags(CodeFlags::ASYNC_GENERATOR)
+}
+
+fn storage(rt: &Rt, function: Gc<Function>) -> Option<Gc<Dict>> {
+    attrs::existing_dict(rt, function.value(rt))
+}
+
+fn storage_or_new(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<Dict>> {
+    let value = function.value(rt);
+    Ok(attrs::instance_dict(rt, value)?.expect("functions have a __dict__"))
+}
+
+fn deleted(rt: &mut Rt, storage: Option<Gc<Dict>>, key: Value) -> PyResult<bool> {
+    let Some(data) = storage.and_then(dict::metadata) else { return Ok(false) };
+    Ok(dict::lookup(rt, data, key)? == Some(DELETED))
+}
+
+fn has_metadata_entry(rt: &mut Rt, storage: Gc<Dict>, key: Value) -> PyResult<bool> {
+    let Some(data) = dict::metadata(storage) else { return Ok(false) };
+    Ok(dict::lookup(rt, data, key)?.is_some_and(|entry| entry != DELETED))
+}
+
+/// The default value of a built-in key.
+fn builtin_value(rt: &mut Rt, function: Gc<Function>, which: Builtin) -> PyResult<Value> {
+    let value = function.value(rt);
+    match which {
+        Builtin::Length => {
+            let code = function.code();
+            if let Some((length, _)) = crate::code::js_function_metadata(super::vm_of(rt), code)? {
+                return Ok(int_value(i64::from(length)));
+            }
+            let hidden = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+            Ok(int_value(i64::try_from(code.argcount().saturating_sub(hidden)).unwrap_or(0)))
+        }
+        Builtin::Name => Ok(function.field(FunctionField::Name)),
+        Builtin::Prototype => {
+            let code = function.code();
+            let asynchronous = code.has_flags(CodeFlags::ASYNC_GENERATOR);
+            if asynchronous || code.has_flags(CodeFlags::GENERATOR) {
+                let proto = super::iterators::generator_proto(rt, asynchronous);
+                let object = properties::create(rt, proto)?;
+                rooted(rt, 1, |rt, roots| {
+                    roots.set(0, object);
+                    let storage = storage_or_new(rt, function)?;
+                    let key = rt.name(objects::Name::Prototype);
+                    dict::setitem(rt, storage, key, object)?;
+                    Ok(object)
+                })
+            } else {
+                super::materialize_function_prototype(rt, value)
+            }
+        }
+    }
+}
+
+const fn builtin_flags(which: Builtin) -> (bool, bool, bool) {
+    match which {
+        Builtin::Length | Builtin::Name => (false, false, true),
+        Builtin::Prototype => (true, false, false),
+    }
+}
+
+/// `[[GetOwnProperty]]`.
+pub(super) fn own(rt: &mut Rt, function: Gc<Function>, key: Value) -> PyResult<Option<Property>> {
+    let storage = storage(rt, function);
+    let which = builtin(function, key);
+    if let Some(storage) = storage
+        && let Some(property) = properties::own(rt, storage, key)?
+    {
+        if let Some(which) = which
+            && !has_metadata_entry(rt, storage, key)?
+        {
+            let (writable, enumerable, configurable) = builtin_flags(which);
+            return Ok(Some(Property::data(property.value(), writable, enumerable, configurable)));
+        }
+        return Ok(Some(property));
+    }
+    let Some(which) = which else { return Ok(None) };
+    if deleted(rt, storage, key)? {
+        return Ok(None);
+    }
+    let value = builtin_value(rt, function, which)?;
+    let (writable, enumerable, configurable) = builtin_flags(which);
+    Ok(Some(Property::data(value, writable, enumerable, configurable)))
+}
+
+/// Stores `property` as the own property `key`.
+fn save(rt: &mut Rt, function: Gc<Function>, key: Value, property: Property) -> PyResult<()> {
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, property.value());
+        roots.set(2, property.getter());
+        roots.set(3, property.setter());
+        let storage = storage_or_new(rt, function)?;
+        if builtin(function, key).is_some() {
+            // Record the attributes even when they are the ordinary defaults, which would
+            // otherwise read as the built-in key's.
+            let data = properties::metadata_of(rt, storage)?;
+            if dict::lookup(rt, data, key)? == Some(DELETED) {
+                dict::delitem(rt, data, key)?;
+            }
+            properties::save_explicit(rt, storage, key, property)
+        } else {
+            properties::save(rt, storage, key, property)
+        }
+    })
+}
+
+/// The function's `[[Prototype]]`.
+pub(super) fn prototype(rt: &Rt, function: Gc<Function>) -> Value {
+    storage(rt, function)
+        .and_then(|storage| properties::prototype(rt, storage))
+        .unwrap_or_else(|| state_rt(rt, &JS_FUNCTION_PROTO_KEY))
+}
+
+/// `[[Get]]` (`read`) or `HasProperty` of the JS function `function`, its own properties
+/// first. Outer `None` when neither its own properties nor an overridden `[[Prototype]]`
+/// decides (Python attributes and `Function.prototype` remain); `Some(None)` is a miss.
+pub(super) fn lookup(
+    rt: &mut Rt,
+    function: Gc<Function>,
+    receiver: Value,
+    key: Value,
+    read: bool,
+) -> PyResult<Option<Option<Value>>> {
+    if let Some(property) = own(rt, function, key)? {
+        let value = if read { property.read(rt, receiver)? } else { Value::TRUE };
+        return Ok(Some(Some(value)));
+    }
+    let Some(proto) = storage(rt, function).and_then(|storage| properties::prototype(rt, storage)) else {
+        return Ok(None);
+    };
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, receiver);
+        super::ops_helpers::lookup_chain(rt, proto, receiver, key, read).map(Some)
+    })
+}
+
+/// A JS assignment; `false` leaves a plain store to Python's attribute protocol.
+pub(super) fn set(rt: &mut Rt, function: Gc<Function>, key: Value, value: Value) -> PyResult<bool> {
+    let storage = storage(rt, function);
+    if builtin(function, key).is_none() && storage.is_none_or(|storage| dict::metadata(storage).is_none()) {
+        return Ok(false);
+    }
+    let outcome = assign(rt, function, key, value)?;
+    properties::strict(rt, outcome)?;
+    Ok(true)
+}
+
+fn assign(rt: &mut Rt, function: Gc<Function>, key: Value, value: Value) -> PyResult<Outcome> {
+    let receiver = function.value(rt);
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, receiver);
+        roots.set(1, key);
+        roots.set(2, value);
+        let current = own(rt, function, key)?;
+        let found = match current {
+            Some(property) => Some(property),
+            None => inherited(rt, prototype(rt, function), key)?,
+        };
+        if let Some(property) = found {
+            if property.accessor() {
+                if property.setter().is_undefined() {
+                    return Ok(Err(READ_ONLY_MESSAGE));
+                }
+                call_this(rt, property.setter(), receiver, &[value])?;
+                return Ok(Ok(()));
+            }
+            if !property.writable() {
+                return Ok(Err(READ_ONLY_MESSAGE));
+            }
+        }
+        if let Some(property) = current {
+            save(rt, function, key, Descriptor::value_only(value).apply(Some(property)))?;
+            return Ok(Ok(()));
+        }
+        if !extensible(rt, function) {
+            return Ok(Err("Attempting to define property on object that is not extensible."));
+        }
+        save(rt, function, key, Property::data(value, true, true, true))?;
+        Ok(Ok(()))
+    })
+}
+
+fn inherited(rt: &mut Rt, start: Value, key: Value) -> PyResult<Option<Property>> {
+    let mut current = start;
+    for _ in 0..MAX_CHAIN {
+        if !is_js_object(current) {
+            return Ok(None);
+        }
+        if let Some(property) = properties::reflect_own(rt, current, key)? {
+            return Ok(Some(property));
+        }
+        current = properties::object_prototype(rt, current)?;
+    }
+    Ok(None)
+}
+
+/// `[[DefineOwnProperty]]`.
+pub(super) fn define_own(rt: &mut Rt, function: Gc<Function>, key: Value, requested: &Descriptor) -> PyResult<Outcome> {
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, key);
+        let current = own(rt, function, key)?;
+        if current.is_none() && !extensible(rt, function) {
+            return Ok(Err("Attempting to define property on object that is not extensible."));
+        }
+        if !requested.compatible(current, true) {
+            return Ok(Err("Attempting to change configurable attribute of an unconfigurable property."));
+        }
+        save(rt, function, key, requested.apply(current))?;
+        Ok(Ok(()))
+    })
+}
+
+/// `[[Delete]]`.
+pub(super) fn delete(rt: &mut Rt, function: Gc<Function>, key: Value) -> PyResult<Outcome> {
+    let Some(property) = own(rt, function, key)? else { return Ok(Ok(())) };
+    if !property.configurable() {
+        return Ok(Err("Unable to delete property."));
+    }
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, key);
+        let storage = storage_or_new(rt, function)?;
+        if dict::lookup(rt, storage, key)?.is_some() {
+            dict::delitem(rt, storage, key)?;
+        }
+        properties::forget(rt, storage, key)?;
+        if builtin(function, key).is_some() {
+            let data = properties::metadata_of(rt, storage)?;
+            dict::setitem(rt, data, key, DELETED)?;
+        }
+        Ok(Ok(()))
+    })
+}
+
+/// `[[OwnPropertyKeys]]`: the built-in keys, the other string keys, then the symbols.
+pub(super) fn own_keys(rt: &mut Rt, function: Gc<Function>) -> PyResult<Gc<List>> {
+    let storage = storage(rt, function);
+    let mut keys = Vec::new();
+    for name in ["length", "name", "prototype"] {
+        let key = super::name(rt, name)?;
+        if builtin(function, key).is_some()
+            && (storage.is_some_and(|storage| dict::get_str(storage, Gc::<Str>::exact(key).expect("a name")).is_some())
+                || !deleted(rt, storage, key)?)
+        {
+            keys.push(key);
+        }
+    }
+    let out = list::with_capacity(rt, keys.len())?;
+    for key in keys {
+        list::append(rt, out, key)?;
+    }
+    if let Some(storage) = storage {
+        rooted(rt, 1, |rt, roots| {
+            roots.set(0, out.value(rt));
+            for symbols in [false, true] {
+                let mut cursor = 0;
+                while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+                    if key.is_str() == symbols || builtin(function, key).is_some() {
+                        continue;
+                    }
+                    if !key.is_str() && !super::symbols::is_symbol_value(key) {
+                        continue;
+                    }
+                    list::append(rt, out, key)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
+pub(super) fn extensible(rt: &Rt, function: Gc<Function>) -> bool {
+    storage(rt, function).is_none_or(|storage| properties::extensible(rt, storage))
+}
+
+pub(super) fn prevent_extensions(rt: &mut Rt, function: Gc<Function>) -> PyResult<()> {
+    let storage = storage_or_new(rt, function)?;
+    properties::prevent_extensions(rt, storage)
+}
+
+/// `[[SetPrototypeOf]]`, reporting a refusal.
+pub(super) fn set_prototype(rt: &mut Rt, function: Gc<Function>, proto: Value) -> PyResult<Outcome> {
+    if prototype(rt, function) == proto {
+        return Ok(Ok(()));
+    }
+    if !extensible(rt, function) {
+        return Ok(Err("Attempted to assign to readonly property."));
+    }
+    let receiver = function.value(rt);
+    let mut next = proto;
+    for _ in 0..MAX_CHAIN {
+        if next == receiver {
+            return Ok(Err("Cyclic __proto__ value"));
+        }
+        if !is_js_object(next) {
+            break;
+        }
+        next = properties::object_prototype(rt, next)?;
+    }
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, proto);
+        let storage = storage_or_new(rt, function)?;
+        properties::override_prototype(rt, storage, proto)?;
+        Ok(Ok(()))
+    })
+}

@@ -22,14 +22,23 @@ use super::{
     state_rt, symbols, type_error,
 };
 
-const ENUMERABLE: u32 = 1;
-const CONFIGURABLE: u32 = 2;
-const WRITABLE: u32 = 4;
-const ACCESSOR: u32 = 8;
+pub(super) const ENUMERABLE: u32 = 1;
+pub(super) const CONFIGURABLE: u32 = 2;
+pub(super) const WRITABLE: u32 = 4;
+pub(super) const ACCESSOR: u32 = 8;
 const DEFAULT: u32 = ENUMERABLE | CONFIGURABLE | WRITABLE;
 // JS property keys are strings or symbols and cannot collide with these two entries.
 const PROTOTYPE: Value = Value::FALSE;
 const NOT_EXTENSIBLE: Value = Value::TRUE;
+/// Present in a builtin prototype's metadata: an entry without attributes of its own is a
+/// non-enumerable writable configurable data property (a builtin method) rather than an
+/// ordinary one. Such metadata holds no accessor, so raw reads of the dict stay valid and
+/// the caches accept it ([`raw_readable`]). An immediate integer other than 0 and 1 (which
+/// equal the two `bool` entries above) that `dict::lookup_fast` hashes.
+fn hidden() -> Value {
+    int_value(2)
+}
+const HIDDEN_FLAGS: u32 = WRITABLE | CONFIGURABLE;
 
 /// The result of an ordinary internal method that can refuse: `Err` holds the `TypeError`
 /// message a strict caller (`=`, `delete`, `Object.defineProperty`) throws, while `Reflect`
@@ -95,6 +104,22 @@ impl Property {
             getter,
             setter,
         }
+    }
+
+    /// A property from its attribute bits ([`ENUMERABLE`], [`CONFIGURABLE`], [`WRITABLE`],
+    /// [`ACCESSOR`]) and fields; an accessor's `value` and a data property's halves are unused.
+    pub(super) const fn from_parts(flags: u32, value: Value, getter: Value, setter: Value) -> Self {
+        Self { flags, value, getter, setter }
+    }
+
+    /// The attribute bits.
+    pub(super) const fn flags(self) -> u32 {
+        self.flags
+    }
+
+    /// This property with the attribute bits `flags` (the kind bit [`ACCESSOR`] included).
+    pub(super) const fn with_flags(self, flags: u32) -> Self {
+        Self { flags, ..self }
     }
 
     pub(super) const fn enumerable(self) -> bool {
@@ -277,6 +302,8 @@ pub(super) fn try_set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> 
         instance::set_field(rt, target_value, PROTO_FIELD, value);
         return Ok(Ok(()));
     }
+    // Caches accepting the dict (`raw_readable`) guard its keys version.
+    dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
     dict::setitem(rt, data, PROTOTYPE, value)?;
     Ok(Ok(()))
@@ -288,8 +315,13 @@ pub(super) fn plain_descriptor_table(rt: &Rt, storage: Gc<Dict>, key: Option<Val
     if dict::lookup_fast(rt, data, PROTOTYPE)?.is_some() {
         return None;
     }
+    // An attribute entry of `key` that keeps it writable data (only its enumerability or
+    // configurability differ) changes nothing a read or a store sees; changing any entry
+    // changes the dict's keys version, which the caller guards with the table's.
     if let Some(key) = key
-        && dict::lookup_fast(rt, data, key)?.is_some()
+        && dict::lookup_fast(rt, data, key)?.is_some_and(|info| {
+            !info.is_int() || info.as_int() as u32 & (WRITABLE | ACCESSOR) != WRITABLE
+        })
     {
         return None;
     }
@@ -305,6 +337,8 @@ pub(super) fn extensible(rt: &Rt, object: Gc<Dict>) -> bool {
 }
 
 pub(super) fn prevent_extensions(rt: &mut Rt, object: Gc<Dict>) -> PyResult<()> {
+    // Caches accepting the dict (`raw_readable`) guard its keys version.
+    dict::invalidate_keys_version(rt, object);
     let data = metadata(rt, object)?;
     dict::setitem(rt, data, NOT_EXTENSIBLE, Value::TRUE)
 }
@@ -313,6 +347,9 @@ pub(super) fn prevent_extensions(rt: &mut Rt, object: Gc<Dict>) -> PyResult<()> 
 /// after `ToObject`): class instances and classes through their class protocol, dicts
 /// through their prototype link, the builtin values through their prototype objects.
 pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
+    if let Some(proto) = super::typed_array::prototype_override(rt, object) {
+        return Ok(proto);
+    }
     if let Some(proto) = super::class_prototype::get_prototype_of(rt, object)? {
         return Ok(proto);
     }
@@ -321,6 +358,9 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
     }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
         return Ok(prototype_or_default(rt, storage));
+    }
+    if let Some(function) = super::function_props::js_function(object) {
+        return Ok(super::function_props::prototype(rt, function));
     }
     if let Some(ty) = Gc::<Type>::downcast(object) {
         if let Some(base) = ty.base.get()
@@ -334,9 +374,10 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
     if super::bigint::integer(object).is_some() {
         return Ok(super::bigint::prototype(rt));
     }
-    let key = if object.is_list() {
-        &JS_ARRAY_PROTO_KEY
-    } else if object.is_str() {
+    if let Some(items) = Gc::<List>::exact(object) {
+        return Ok(super::array_props::array_prototype(rt, items));
+    }
+    let key = if object.is_str() {
         &JS_STRING_PROTO_KEY
     } else if object.is_int() || object.is_float() {
         &JS_NUMBER_PROTO_KEY
@@ -348,8 +389,48 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
     Ok(state_rt(rt, key))
 }
 
+/// Ordinary `[[SetPrototypeOf]]` of any JS value that is not a proxy, reporting a refusal.
+/// A class instance changes class when `proto` is another class's prototype and both lay
+/// out their instances alike.
+pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResult<Outcome> {
+    if let Some(storage) = Gc::<Dict>::downcast(object) {
+        return try_set_prototype(rt, storage, proto);
+    }
+    if let Some(function) = super::function_props::js_function(object) {
+        return super::function_props::set_prototype(rt, function, proto);
+    }
+    if let Some(items) = Gc::<List>::exact(object) {
+        return super::array_props::set_prototype(rt, items, proto);
+    }
+    if let Some(outcome) = super::typed_array::set_prototype(rt, object, proto)? {
+        return Ok(outcome);
+    }
+    if object_prototype(rt, object)? == proto {
+        return Ok(Ok(()));
+    }
+    if !super::is_js_object(object) {
+        return Ok(Ok(()));
+    }
+    if let Some(class) = super::class_prototype::class_of_prototype(rt, proto)? {
+        let key = name(rt, "__class__")?;
+        let target = class.value(rt);
+        return match objects::attribute::setattr(rt, object, key, target) {
+            Ok(()) => Ok(Ok(())),
+            Err(_) if rt.catch(objects::Exc::TypeError) => Ok(Err("Object.setPrototypeOf cannot change the prototype of this object")),
+            Err(raised) => Err(raised),
+        };
+    }
+    Ok(Err("Object.setPrototypeOf cannot change the prototype of this object"))
+}
+
 /// Ordinary `[[IsExtensible]]` of any JS value that is not a proxy.
 pub(super) fn object_extensible(rt: &Rt, object: Value) -> bool {
+    if let Some(extensible) = super::class_prototype::is_extensible(rt, object) {
+        return extensible;
+    }
+    if let Some(function) = super::function_props::js_function(object) {
+        return super::function_props::extensible(rt, function);
+    }
     if let Some(items) = Gc::<List>::exact(object) {
         return super::array_props::is_extensible(rt, items);
     }
@@ -362,6 +443,13 @@ pub(super) fn object_extensible(rt: &Rt, object: Value) -> bool {
 /// Ordinary `[[PreventExtensions]]` of any JS value that is not a proxy: whether the object
 /// is non-extensible afterwards.
 pub(super) fn object_prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<bool> {
+    if super::class_prototype::prevent_extensions(rt, object)?.is_some() {
+        return Ok(true);
+    }
+    if let Some(function) = super::function_props::js_function(object) {
+        super::function_props::prevent_extensions(rt, function)?;
+        return Ok(true);
+    }
     if let Some(items) = Gc::<List>::exact(object) {
         super::array_props::prevent_extensions(rt, items)?;
         return Ok(true);
@@ -372,11 +460,67 @@ pub(super) fn object_prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<
     Ok(true)
 }
 
+/// Marks `target` (a builtin prototype or namespace) so that its entries without attributes
+/// of their own are non-enumerable.
+pub(super) fn hide_entries(rt: &mut Rt, target: Gc<Dict>) -> PyResult<()> {
+    let data = metadata(rt, target)?;
+    dict::setitem(rt, data, hidden(), Value::TRUE)
+}
+
+/// Whether raw reads of `target`'s entries mean what they say despite its metadata: no
+/// accessor and no `[[Prototype]]` override (attributes such as non-enumerability or a
+/// builtin prototype's non-writable `length` change nothing a read sees). Every change of
+/// the metadata changes the dict's keys version, which the caches accepting it guard.
+pub fn raw_readable(rt: &Rt, target: Gc<Dict>) -> bool {
+    metadata_entries_all(rt, target, |flags| flags & ACCESSOR == 0)
+}
+
+/// [`raw_readable`], and every property writable: no property of `target` intercepts a
+/// store of its name into an object inheriting from it.
+pub fn plain_writable(rt: &Rt, target: Gc<Dict>) -> bool {
+    metadata_entries_all(rt, target, |flags| flags & ACCESSOR == 0 && flags & WRITABLE != 0)
+}
+
+/// Metadata with more entries is treated as having an accessor: the check runs on fast paths.
+const SCANNED_ENTRIES: usize = 8;
+
+fn metadata_entries_all(rt: &Rt, target: Gc<Dict>, accept: impl Fn(u32) -> bool) -> bool {
+    let Some(data) = dict::metadata(target) else { return true };
+    if dict::len(data) > SCANNED_ENTRIES || dict::lookup_fast(rt, data, PROTOTYPE).flatten().is_some() {
+        return false;
+    }
+    let mut cursor = 0;
+    while let Some((key, info)) = dict::next_item(data, &mut cursor) {
+        if key == hidden() || key == NOT_EXTENSIBLE {
+            continue;
+        }
+        let accepted = if info.is_int() {
+            accept(info.as_int() as u32)
+        } else {
+            // A deleted function key's marker; anything else is an accessor.
+            info.is_none()
+        };
+        if !accepted {
+            return false;
+        }
+    }
+    true
+}
+
+/// The attributes of a plain entry of `target`.
+fn plain_flags(rt: &Rt, target: Gc<Dict>) -> u32 {
+    match dict::metadata(target) {
+        Some(data) if dict::lookup_fast(rt, data, hidden()).flatten().is_some() => HIDDEN_FLAGS,
+        _ => DEFAULT,
+    }
+}
+
 pub(super) fn own(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Property>> {
     let Some(value) = dict::lookup(rt, target, key)? else {
         return Ok(None);
     };
     let mut property = Property::data(value, true, true, true);
+    property.flags = plain_flags(rt, target);
     if let Some(data) = dict::metadata(target)
         && let Some(info) = dict::lookup(rt, data, key)?
     {
@@ -401,6 +545,11 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         return super::proxy::own_property(rt, object, key);
     }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
+        if super::control::is_iterator_key(rt, key)
+            && let Some(method) = super::control::builtin_iterator_own(rt, object)
+        {
+            return Ok(Some(Property::data(method, true, false, true)));
+        }
         return own(rt, storage, key);
     }
     if let Some(value) = super::resource::own_field(rt, object, key) {
@@ -408,6 +557,9 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
     }
     if let Some(found) = super::class_prototype::own_property(rt, object, key)? {
         return Ok(found);
+    }
+    if let Some(function) = super::function_props::js_function(object) {
+        return super::function_props::own(rt, function, key);
     }
     if let Some(items) = Gc::<List>::exact(object) {
         return super::array_props::reflect_own(rt, items, key);
@@ -450,7 +602,23 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         .map(super::type_namespace)
         .or_else(|| objects::attrs::existing_dict(rt, object));
     if let Some(storage) = storage {
-        return own(rt, storage, key);
+        if super::globals::is_stack_slot(key) {
+            return Ok(None);
+        }
+        if let Some(property) = own(rt, storage, key)? {
+            return Ok(Some(property));
+        }
+        // An error's lazily formatted stack slot is its own `stack` data property.
+        if Gc::<Str>::exact(key).is_some_and(|text| super::str_is(text, "stack"))
+            && super::globals::has_stack_slot(storage)
+        {
+            let value = rooted(rt, 1, |rt, roots| {
+                roots.set(0, object);
+                super::ops_helpers::get_prop(rt, object, key)
+            })?;
+            return Ok(Some(Property::data(value, true, false, true)));
+        }
+        return Ok(None);
     }
     Ok(None)
 }
@@ -458,9 +626,11 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
 pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
     let raw = if property.accessor() { Value::UNDEFINED } else { property.value };
     store(rt, target, key, raw)?;
-    if property.flags == DEFAULT {
+    if property.flags == plain_flags(rt, target) {
         return forget(rt, target, key);
     }
+    // Caches accepting the dict (`raw_readable`) guard its keys version.
+    dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
     let flags = int_value(i64::from(property.flags));
     if !property.accessor() {
@@ -473,6 +643,31 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
         let descriptor = tuple::from_slice(rt, &[flags, property.getter, property.setter])?;
         dict::setitem(rt, data, key, descriptor)
     })
+}
+
+/// The descriptor metadata of `target`, created on first need.
+pub(super) fn metadata_of(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
+    metadata(rt, target)
+}
+
+/// [`save`] that records the attributes even when they are the ordinary defaults.
+pub(super) fn save_explicit(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
+    if property.flags != plain_flags(rt, target) {
+        return save(rt, target, key, property);
+    }
+    store(rt, target, key, property.value)?;
+    // Caches accepting the dict (`raw_readable`) guard its keys version.
+    dict::invalidate_keys_version(rt, target);
+    let data = metadata(rt, target)?;
+    dict::setitem(rt, data, key, int_value(i64::from(property.flags)))
+}
+
+/// Records `proto` as the `[[Prototype]]` of `target`, whose kind has another default
+/// than `Object.prototype` (a function's `__dict__`).
+pub(super) fn override_prototype(rt: &mut Rt, target: Gc<Dict>, proto: Value) -> PyResult<()> {
+    dict::invalidate_keys_version(rt, target);
+    let data = metadata(rt, target)?;
+    dict::setitem(rt, data, PROTOTYPE, proto)
 }
 
 /// A property descriptor whose absent fields are `None` (ES `Property Descriptor`).
@@ -669,7 +864,7 @@ impl Descriptor {
 
     /// The property after applying this descriptor to `current` (absent: a new property),
     /// once [`Self::compatible`] accepted it.
-    fn apply(&self, current: Option<Property>) -> Property {
+    pub(super) fn apply(&self, current: Option<Property>) -> Property {
         let Some(mut property) = current else {
             return self.complete();
         };
@@ -803,6 +998,12 @@ pub(super) fn define_own(rt: &mut Rt, object: Value, key: Value, requested: &Des
     if let Some(items) = Gc::<List>::exact(object) {
         return super::array_props::define_own(rt, items, key, requested);
     }
+    if let Some(outcome) = super::class_prototype::define_own(rt, object, key, requested)? {
+        return Ok(outcome);
+    }
+    if let Some(function) = super::function_props::js_function(object) {
+        return super::function_props::define_own(rt, function, key, requested);
+    }
     if requested.accessor() {
         return Ok(Err("accessor properties are not supported"));
     }
@@ -894,6 +1095,10 @@ pub(super) fn assign(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) ->
     }
     if !own_entry && !extensible(rt, target) {
         return Ok(Err("Cannot add property to a non-extensible object"));
+    }
+    if !own_entry && plain_flags(rt, target) != DEFAULT {
+        save(rt, target, key, Property::data(value, true, true, true))?;
+        return Ok(Ok(()));
     }
     dict::set_js_property(rt, target, key, value)?;
     Ok(Ok(()))
