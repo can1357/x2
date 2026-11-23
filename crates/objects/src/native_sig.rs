@@ -1,0 +1,186 @@
+//! Typed native entry points that compiled code calls directly (ADR 0184).
+//!
+//! A [`MethodDef`](crate::MethodDef) whose [`sig`](crate::MethodDef::sig) is set offers, beside
+//! its boxed body, an `extern "C"` entry over unboxed machine values. The trace recorder and
+//! the baseline tier call that entry instead of stepping the interpreter's `CALL` (`CALLG`):
+//! no frame write-back, no dispatch, arguments and result in registers. The interpreter keeps
+//! calling the boxed body; both must give the same result and effects for every argument the
+//! JIT passes to the typed entry.
+//!
+//! The JIT only takes the typed path when it can prove each argument already has the declared
+//! kind (an immediate int in range, a float, a boolean, …); every coercion that could run user
+//! code or differs by input stays in the boxed body. `bun:ffi` symbols are the first users:
+//! their declared C signature is the sig, and the entry is the C symbol itself.
+//!
+//! ```ignore
+//! extern "C" fn imul(a: i32, b: i32) -> i32 { a.wrapping_mul(b) }
+//! static IMUL: NativeSig = NativeSig {
+//!     entry: imul as usize,
+//!     thread: false,
+//!     args: &[SigArg::I32, SigArg::I32],
+//!     ret: SigRet::I32,
+//!     effects: SigEffects::PURE,
+//! };
+//! MethodDef::static_method("imul", NativeFn::JsTwoArgs(imul_boxed)).with_sig(&IMUL)
+//! ```
+
+/// How the typed entry receives one argument.
+///
+/// Integer kinds arrive sign- or zero-extended to 64 bits in an integer register (callers
+/// extend; Apple's arm64 ABI requires it and it is harmless elsewhere). Floating kinds use the
+/// platform's floating-point argument registers.
+///
+/// Compiled code passes a value through the typed entry only when it is, without coercion:
+/// - `Bool`: an exact boolean;
+/// - an integer kind or `Ptr` (as `U64`): a number (immediate int, or float) whose value is an
+///   integer inside the kind's range;
+/// - `F64`: any number (an int converts exactly); `F32`: any number, rounded to nearest as C's
+///   `(float)` conversion does;
+/// - `Value`: anything.
+///
+/// Any other value takes the boxed body, which must produce what the typed entry would have
+/// for the accepted values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigArg {
+    /// The boxed `Value` word, unchanged.
+    Value,
+    /// 0 or 1, as a C `bool`.
+    Bool,
+    /// Signed 8-bit integer.
+    I8,
+    /// Signed 16-bit integer.
+    I16,
+    /// Signed 32-bit integer.
+    I32,
+    /// Signed 64-bit integer.
+    I64,
+    /// Unsigned 8-bit integer.
+    U8,
+    /// Unsigned 16-bit integer.
+    U16,
+    /// Unsigned 32-bit integer.
+    U32,
+    /// Unsigned 64-bit integer.
+    U64,
+    /// IEEE single precision.
+    F32,
+    /// IEEE double precision.
+    F64,
+    /// A raw address.
+    Ptr,
+}
+
+/// What the typed entry returns. Integer results are read at their declared width.
+///
+/// Compiled code boxes them as: `Void` → `undefined` in JS code (`None` in Python code);
+/// `Bool` → a boolean; integer kinds and `Ptr` → a number (an immediate int when it fits,
+/// otherwise the nearest float); `F32`/`F64` → a float; `Value` → itself. A boxed body whose
+/// result differs from these rules (a `BigInt`, `null` for a zero pointer, a string) must
+/// declare `Value` and box it itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigRet {
+    /// No result (JS `undefined`).
+    Void,
+    /// A boxed `Value` word; `Value::ERR` with an exception pending when the effects include
+    /// [`SigEffects::THROWS`].
+    Value,
+    /// 0 or 1.
+    Bool,
+    /// Signed 8-bit integer.
+    I8,
+    /// Signed 16-bit integer.
+    I16,
+    /// Signed 32-bit integer.
+    I32,
+    /// Signed 64-bit integer.
+    I64,
+    /// Unsigned 8-bit integer.
+    U8,
+    /// Unsigned 16-bit integer.
+    U16,
+    /// Unsigned 32-bit integer.
+    U32,
+    /// Unsigned 64-bit integer.
+    U64,
+    /// IEEE single precision.
+    F32,
+    /// IEEE double precision.
+    F64,
+    /// A raw address.
+    Ptr,
+}
+
+/// What a typed entry may do besides computing its result from its arguments.
+///
+/// The JIT maps these to its call effects: none → a pure call it may share and hoist, `READS`
+/// → a load-only call, `ALLOCATES` → a collection point, `WRITES`/`CALLBACKS` → a call after
+/// which heap values and version guards are re-read. Undeclared effects are a soundness bug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SigEffects(u8);
+
+impl SigEffects {
+    /// Depends only on its arguments; reads no mutable memory.
+    pub const PURE: Self = Self(0);
+    /// Reads heap or raw memory that compiled code may also write.
+    pub const READS: Self = Self(1 << 0);
+    /// Writes heap or raw memory.
+    pub const WRITES: Self = Self(1 << 1);
+    /// May allocate, and so collect.
+    pub const ALLOCATES: Self = Self(1 << 2);
+    /// May raise: the result is [`SigRet::Value`] and is `Value::ERR` on failure.
+    pub const THROWS: Self = Self(1 << 3);
+    /// May run JavaScript (a `bun:ffi` `JSCallback` called during the call): every other
+    /// effect too, and the caller's published `pc` must be current.
+    pub const CALLBACKS: Self = Self(1 << 4);
+
+    /// Both sets of effects.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every effect in `other` is in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether no effect is declared.
+    #[must_use]
+    pub const fn is_pure(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The raw bits.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// A typed native entry: its address, C signature and effects.
+///
+/// Static builtins declare one as a `static`; `bun:ffi` leaks one per symbol, which lives as
+/// long as the process (like the symbol's [`MethodDef`](crate::MethodDef)).
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSig {
+    /// Address of the `extern "C"` entry point.
+    pub entry: usize,
+    /// Whether the first C argument is the running `*mut abi::Thread` (not listed in `args`).
+    pub thread: bool,
+    /// The arguments after the thread, if any. For a [`MethodKind::Method`](crate::MethodKind)
+    /// the first one is the receiver.
+    pub args: &'static [SigArg],
+    /// The result.
+    pub ret: SigRet,
+    /// What the call may do besides returning its result.
+    pub effects: SigEffects,
+}
+
+impl NativeSig {
+    /// Whether a [`SigRet::Value`] result must be checked for `Value::ERR`.
+    #[must_use]
+    pub const fn throws(&self) -> bool {
+        self.effects.contains(SigEffects::THROWS)
+    }
+}

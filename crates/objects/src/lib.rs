@@ -86,6 +86,7 @@ pub mod hashing;
 pub mod layout;
 pub mod names;
 pub mod native;
+pub mod native_sig;
 pub mod number;
 pub mod registry;
 pub mod repr;
@@ -142,6 +143,7 @@ pub use layout::{
     release_buffer,
 };
 pub use names::{Name, Slot};
+pub use native_sig::{NativeSig, SigArg, SigEffects, SigRet};
 pub use number::{BinOp, UnaryOp};
 pub use registry::{BuiltinSpec, BuiltinType, BuiltinTypes};
 pub use runtime::{

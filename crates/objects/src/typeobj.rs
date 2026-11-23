@@ -650,6 +650,9 @@ pub struct MethodDef {
     pub trace_plan: Option<TracePlan>,
     /// The probe of [`MethodDef::trace`] ([`ProbeFn`]); without one the body is always tried.
     pub probe: Option<ProbeFn>,
+    /// A typed entry compiled code calls directly instead of this definition's boxed body
+    /// (ADR 0184, [`crate::NativeSig`]).
+    pub sig: Option<&'static crate::NativeSig>,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -699,6 +702,7 @@ impl MethodDef {
             trace: None,
             trace_plan: None,
             probe: None,
+            sig: None,
             data: 0,
         }
     }
@@ -785,6 +789,12 @@ impl MethodDef {
     /// Supplies the probe of the trace body ([`ProbeFn`]).
     pub const fn with_probe(mut self, probe: ProbeFn) -> Self {
         self.probe = Some(probe);
+        self
+    }
+
+    /// Supplies the typed entry compiled code calls directly ([`MethodDef::sig`]).
+    pub const fn with_sig(mut self, sig: &'static crate::NativeSig) -> Self {
+        self.sig = Some(sig);
         self
     }
 

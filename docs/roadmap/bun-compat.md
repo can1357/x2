@@ -1,0 +1,389 @@
+# Bun compatibility roadmap
+
+Goal: run omp (`/work/pi`) and its test suite on `x2` with Bun's semantics, measured by
+Bun's own test suite. The reference is Bun 1.4.4 (tag `bun-v1.4.4`, commit `38afee6c`). The
+inventories behind every number here are in `target/bun-api/`. `surface.json` is Bun's
+runtime and declared surface: 111,263 (module, path) items across 97 modules. `used.json` is
+what omp's 7,320 source files reference: 2,296 items, about 783k references, and all of them
+exist in Bun.
+
+## Rules
+
+- **A namespace is all or nothing.** Starting work on a module (`node:fs`, `bun`, `bun:sqlite`, …)
+  commits to the whole module. It is done when two things hold:
+  - x2 exposes every **runtime** export Bun 1.4.4 has for it (every path in `surface.json`
+    tagged `runtime`), with Bun's behavior.
+  - Every borrowed test file for it passes, apart from a reviewed `xfail` list.
+  An export that exists in x2 but has unimplemented branches counts as missing.
+  Subpath modules (`node:fs/promises`, `node:stream/web`) go with their parent.
+- **Globals go by class.** Touching a global class or function finishes that class: every static
+  member, prototype member and accessor. The global object as a whole is not gated.
+- **Tests come from upstream, pinned.** Use:
+  - Bun's tests: `test/js/node/<module>`, `test/js/bun/<feature>`, `test/js/web/<feature>`,
+    `test/napi`, `test/js/sql`, `test/js/valkey`, `test/bundler`.
+  - Node's own tests that Bun vendors (`test/js/node/test/{parallel,sequential}`, 3,747 files).
+    Bun only vendors the ones that pass on Bun, so each one is a requirement, not a stretch goal.
+  - test262, for the ECMAScript built-ins, which Bun's suite does not cover.
+- **Every native is JIT-visible.** A native function or accessor ships with a fast-call
+  declaration (see "JIT-visible natives"), or with a one-line reason it cannot have one (it
+  runs JS callbacks or inspects frames). This applies equally to natives that already exist.
+- **xfail entries name a reason.** Valid reasons:
+  - The test checks JSC/Bun internals with no x2 meaning (`bun:internal-for-testing`,
+    JSC heap object counts).
+  - The test needs another platform (Windows).
+  - The test is about the Bun CLI outside the runtime (`bun install`, `bun create`).
+  A missing feature is never a valid reason.
+
+## Measuring
+
+`cargo x bun-compat [namespace ...]`, built in P0, reports two numbers per namespace:
+
+- **Surface coverage:** x2's runtime export paths, enumerated by
+  `target/bun-api/x2-enum.js`, against Bun's `runtime` paths, with the list of what is missing.
+- **Test results:** pass / fail / xfail of the borrowed files, run under x2.
+
+A namespace is complete at 100% surface coverage and 0 failures. Completed namespaces join the
+regression gate, so later work cannot break them. The current build fails to start any JS
+program (`TypeError: cannot create 'js.RegExp' instances`, from in-flight work). Coverage for
+the "partial" rows below will be measured once P0 lands.
+
+## JIT-visible natives (applies to every phase)
+
+**Today.** A trace reaches a native in one of four ways:
+
+- **Generic `CALLG`, the full switch.** The backend writes every snapshot slot back,
+  publishes `th.pc`/`th.base`, and the interpreter steps the `CALL`; after it, every value is
+  reloaded (`docs/design/jit-c-calls.md` §1).
+- **`MethodDef.trace` through `TRACE_NATIVE`.** A non-reentrant body called from the trace,
+  still with boxed `Value`s and a dispatch inside the helper.
+- **Hand-written lowerings.** `MethodDef.intrinsic` and `JsLeaf`
+  (`crates/vm/src/js_runtime/trace_leaf.rs`) turn a recognized builtin into IR.
+- **`TRACE_FOREIGN`/`TRACE_CDIRECT`** for C API functions.
+
+None of the JS runtime's roughly 250 native definitions has a trace body. Apart from the 30
+`JsLeaf` builtins (Math, a few Array/String/Object methods, Map/Set get/set/has), every JS
+native call from a trace pays the full `CALLG` switch.
+
+**How JSC and Bun avoid it.**
+- **Intrinsics:** JSC's DFG/FTL have per-builtin lowerings, the equivalent of `JsLeaf`.
+- **DOMJIT:** a native carries a typed signature (unboxed int32/double/cell/typed-array
+  arguments) and declared heap effects. The optimizing tiers then call the C function directly
+  and can common-subexpression-eliminate or hoist it. Bun extended DOMJIT with typed-array
+  arguments and more effect kinds, and first used it for `bun:ffi`'s `ptr()` and
+  `TextEncoder.encodeInto` ([Bun v0.1.9](https://bun.com/blog/release-notes/bun-v0.1.9)).
+- **Builtins written in JS:** inlined like user code.
+- **`bun:ffi`:** generates and compiles, with embedded TinyCC, one C binding per symbol that
+  converts between JS and C values ([bun:ffi](https://bun.com/reference/bun/ffi)).
+
+**x2's contract: one declarative native signature.** Built in P1 and used by every phase
+after it.
+- A `MethodDef` (function, method or accessor) may carry a `NativeSig`. It has three parts:
+  - **Argument kinds:** `i32`/`u32` (ToInt32/ToUint32 of a number), `i64`, `f64`, `bool`,
+    `ptr`, exact `str`, a typed-array or ArrayBuffer `(data, len)` pair, or a boxed `Value`.
+  - **A result kind.**
+  - **An effect set:** pure / reads heap regions / writes heap regions / allocates / may throw.
+    "Runs JS" or "inspects the frame" is not allowed in a fast call.
+- It also carries a typed entry point with the C ABI over the unboxed values.
+- **Recorder.** At a guarded callee with a `NativeSig` whose argument types the trace already
+  knows (or guards), it emits one typed call IR instruction instead of `CALLG`: no write-back,
+  no `pc` publication unless the effects need it, and the result unboxed.
+  - Pure and reads-only calls take part in CSE and loop-invariant hoisting by their regions.
+  - A throwing call exits through its snapshot as `ERRCHK` does today.
+- **Baseline tier.** It checks the argument tags inline and calls the typed entry directly; any
+  other tags take the generic path.
+- **Interpreter.** It keeps calling the boxed body. The typed entry and the boxed body must
+  agree, and a test runs both on every tier.
+- **`JsLeaf` and `intrinsic` stay** for builtins that lower to IR operations (`Math.sqrt` is
+  `FPM_SQRT`, not a call). Leaves that are only a call move to `NativeSig`.
+
+**Retrofit (part of P1).** The existing JS natives get signatures, in order of omp's use:
+
+| Group | omp refs |
+|---|---|
+| `Array` | 87k |
+| `String` | 44k |
+| `Promise` | 42k |
+| `JSON` | 18k |
+| `Map` | 16k |
+| `Math` | 15k |
+| `Date` | 14k |
+| `Set` | 10k |
+| `Object` | 8k |
+| `Number` | 6k |
+| typed arrays | 5.5k |
+| `RegExp` | 4k |
+| `TextEncoder`/`TextDecoder` and `Buffer` | 6.9k |
+
+The natives behind `lib/ts/node` and `lib/ts/internal` get them too: the TypeScript code is
+traced like user code, but the Rust natives it calls are not.
+
+**Evidence per native group.** For a JS micro snippet (`bench/micro/*.js`), `cargo x profile`
+must show the call in the trace listing as a typed call, not `CALLG` or `TRACE_NATIVE`. Its
+`cargo x micro --lang=js` ratio is recorded in the namespace's completion note.
+
+## P0 — Test harness and gates
+
+Everything after this depends on running Bun's tests under x2.
+
+| Namespace | Bun runtime paths | omp items / refs | Tests |
+|---|---|---|---|
+| `bun:test` | 407 | 114 / 340,596 (3,676 imports) | `test/js/bun/test` 93, `test/cli/test` 18 |
+
+1. **`bun:test`, complete.** This covers:
+   - `describe`/`test`/`it` with `.each`, `.only`, `.skip`, `.todo`, `.if`, `.failing` and
+     `.concurrent`; hooks; timeouts.
+   - `expect` with every matcher, asymmetric matchers, `.resolves`/`.rejects`/`.not`,
+     `expect.extend`, `expect.assertions`, snapshots (file and inline) and `expectTypeOf`.
+   - `mock`/`jest.fn`/`spyOn`/`mock.module`/`mock.restore`, fake timers and `setSystemTime`.
+   - The `bun test` runner: discovery honoring bunfig `[test]`, `-t` filters, `--bail`,
+     `--timeout`, preloads, reporter output and exit codes.
+2. **Harness shims.**
+   - `test/harness.ts`: `bunExe`, `bunEnv`, `tempDir`, `tempDirWithFiles`, `isWindows`, …
+     `bunExe()` resolves to a Bun-compatible front end of x2: `<exe> file`, `run`, `-e`,
+     `test`, plus the env and argv Bun's tests rely on.
+   - Node's `test/common` (`mustCall`, `mustNotCall`, fixtures) must load unchanged.
+3. **Fetching.** `corpus/tools/bun_suite.py` fetches `test/` at the pinned commit into
+   `target/corpus-cache/bun/<rev>/`, the same way `micro_plb.py` fetches PLB. It keeps one
+   manifest per namespace (test files and fixtures), with xfail lists in `corpus/bun/*.xfail`.
+4. **`cargo x bun-compat`.** The two reports above, plus the regression gate.
+5. **omp's dependency closure.** Extend `target/bun-api/pi-usage.ts` to the npm packages omp
+   loads at runtime (OpenTelemetry, zod, …). New namespaces found there join their phase.
+
+## P1 — `bun:ffi` and the native-call contract
+
+`bun:ffi` comes first because a user-declared C signature is exactly the `NativeSig` contract
+with nothing in between. It forces the typed call IR, the effect model and the baseline path
+into existence on a small namespace with an exact oracle: the C function's result.
+
+| Namespace | Bun runtime paths | omp items / refs | Tests |
+|---|---|---|---|
+| `bun:ffi` | 181 | 21 / 170 | `test/js/bun/ffi` 6, plus `js/bun/jsc` DOMJIT cases that use `ptr` |
+
+1. **`NativeSig` and the typed call.**
+   - In the JIT: the IR instruction, its effects in the optimizer (CSE, loop-invariant
+     hoisting, deferred stores, write-back elision), arm64/x64 lowering for the C calling
+     convention, and `--jit-dump` listing support.
+   - The baseline tier's direct-call path.
+   - An ADR and a contract section in `docs/contracts/jit.md`.
+2. **`dlopen`/`CFunction`/`linkSymbols`.**
+   - Each symbol becomes a native whose `NativeSig` is the declared FFI signature. Its typed
+     entry is the C symbol itself when every argument and result kind is ABI-direct (integers,
+     floats, pointers, bool), so a trace calls the library function with no wrapper.
+   - Other kinds (`cstring`, `buffer`, `function`, `napi_env`/`napi_value`, `i64_fast`/`u64_fast`)
+     get a conversion stub.
+   - Interpreter and generic calls go through per-signature trampolines, built with x2's
+     assembler or the libffi layer `_ctypes` already uses (ADR 0048).
+3. **Pointers and memory.**
+   - `ptr`, `read.*` (`u8` … `f64`, `ptr`, `intptr`), `toArrayBuffer`, `toBuffer` and `CString`
+     are natives with signatures. In traces, `read.*` becomes an IR load and `ptr` a field read
+     of the typed array's data pointer (Bun's DOMJIT case).
+4. **`JSCallback`.**
+   - C-to-JS entry trampolines per signature, `threadsafe` callbacks through the JS host,
+     `close()`.
+   - Callback functions can't take fast calls, because they run JS.
+5. **`cc`, `viewSource`, `FFIType`, `suffix`.** `cc` compiles C at runtime, which needs a
+   decision: embed TinyCC like Bun (LGPL-2.1) or drive the system C compiler. `viewSource` shows
+   x2's generated stubs.
+
+**Gate.** `test/js/bun/ffi` passes on all three tiers. A loop calling a `dlopen`ed `add(i32, i32)`
+shows the typed call in the trace listing, with nothing written back. On `cargo x micro`, FFI
+calls and `read.*` must not be slower than Bun's.
+
+## P2 — Loader and language (no namespace; Bun's module semantics)
+
+omp cannot load without these:
+
+- **`import.meta`.** `dir` (451 uses), `url` (94), `main` (61), `path` (15), `resolve` (8),
+  `dirname`/`filename` (5), plus `file`, `require` and `env`.
+- **Import attributes and loaders.** `with { type: "text" }` (507), `"json"` (49), `"file"` (4),
+  and bunfig `[loader]` mappings (`.md`, `.py`, `.lark` → text).
+- **bunfig.toml.** `[loader]`, `[test]`, `[run]`.
+- **ESM semantics.** Live bindings. x2 currently copies values for re-exports and `export … from`.
+  Cyclic module graphs, ESM/CJS interop as Bun does it (`require` of ESM, `module.exports` ↔
+  `default`), and dynamic `import()`.
+- **Resolution.**
+  - `node_modules` with the hoisted linker, workspaces, `package.json` `exports`/`imports`
+    with the `bun` condition.
+  - `tsconfig` `paths`/`baseUrl`, extension rules, `.tsx`/JSX (126 omp files).
+  - `Bun.resolve`/`resolveSync` semantics.
+- **Gate tests:**
+  - `test/js/bun/{resolve 41, module-graph 8, import-attributes 1, typescript 1, plugin 2}`
+  - `test/bundler/transpiler` 25 (transpiler semantics only)
+  - the runtime subset of `test/cli/run` 44
+  - the matching cases from `test/regression/issue` (432 files, triaged per namespace)
+
+## P3 — Foundation namespaces
+
+Every later namespace depends on these. In the tables below:
+
+- **Tests** = Bun's own files / vendored Node files.
+- **x2 today**: "partial" means a module file exists in `lib/ts/node`; its coverage is not yet
+  measured.
+
+| Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
+|---|---|---|---|---|---|
+| `node:events` | 195 | 3 | 13 | 1 / 9 | partial |
+| `node:buffer` | 603 | (global `Buffer`: 33) | (5,418) | 0 / 64 | partial |
+| `node:string_decoder` | 17 | 0 | 0 | 1 / 3 | — |
+| `node:util` + `util/types` | 430 + 89 | 12 | 525 | 19 / 28 | partial |
+| `node:path` + `posix` + `win32` | 120 ×3 | 15 | 17,601 | 19 / 19 | partial |
+| `node:os` | 297 | 30 | 2,231 | 1 / 5 | partial |
+| `node:url` | 127 | 2 | 142 | 18 / 15 | partial |
+| `node:querystring` | 15 | 0 | 0 | 0 / 4 | partial |
+| `node:punycode` | 17 | 0 | 0 | 0 / 1 | partial |
+| `node:assert` + `assert/strict` | 172 + 132 | 9 | 101 | 6 / 18 | partial |
+| `node:timers` + `timers/promises` | 27 + 13 | 7 | 197 | 1 / 60 | partial |
+| `node:process` (and the `process` global) | 885 | (global: 36) | (16,125) | 19 / 85 | partial |
+| `node:console` (and `console`) | 219 | 3 | 3 | 3 / 16 | — |
+| `node:diagnostics_channel` | 27 | 0 | 0 | 1 / 35 | — |
+| `node:module` | 379 | 3 | 26 | 8 / 27 | partial |
+
+## P4 — Native addons, filesystem, streams, terminal
+
+omp loads `@oh-my-pi/pi-natives`, an N-API addon, from 360 files, so it cannot start until
+Node-API works.
+
+**N-API (an ABI, not a namespace).**
+- The Node-API C ABI over x2's object model, like the CPython C API in `crates/capi`.
+- `process.dlopen`, `require("*.node")`, the libuv subset addons call (`uv_*`), finalizers and
+  references, thread-safe functions on the JS host.
+- Gate: `test/napi` (66 node-napi-tests plus `napi.test.ts`, `uv.test.ts`,
+  `napi-finalizer-delete-ref`, `napi-value-ffi`), run against the real `pi-natives` build.
+
+| Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
+|---|---|---|---|---|---|
+| `node:fs` | 674 | 117 | 7,399 | 26 / 340 | partial (ADR 0183: async completion) |
+| `node:fs/promises` | 213 | 47 | 6,921 | 26 / 34 | partial |
+| `node:stream` + `promises` + `web` + `consumers` | 721 + 5 + 171 + 13 | 30 | 372 | 3 / 234 | — |
+| `node:zlib` | 657 | 20 | 82 | 9 / 62 | partial |
+| `node:readline` + `readline/promises` | 118 + 48 | 17 | 118 | 7 / 22 | — |
+| `node:tty` | 141 | 12 | 220 | 0 / 3 | — |
+
+The web streams globals (`ReadableStream`, `WritableStream`, `TransformStream`, the reader,
+writer and controller classes, the queuing strategies, `CompressionStream`,
+`TextEncoderStream`) are finished class-complete here. They share their implementation with
+`node:stream/web`.
+
+## P5 — The `bun` namespace (the `Bun` global and `import … from "bun"`)
+
+The largest namespace: 874 runtime paths under 120 top-level names, 2,809 with the declared
+types. omp uses 309 items with 17,410 references, plus 11,343 references to `Bun` itself. Under
+the all-or-nothing rule this includes the bundler, the SQL/S3/Redis clients and WebView. The
+milestones below are ordered by omp's use. The namespace is done only after the last one.
+
+| Milestone | Members | omp refs | Tests |
+|---|---|---|---|
+| a. Files | `file`/`BunFile`, `write`, `FileSink`, `stdin`/`stdout`/`stderr`, `mmap`, `ArrayBufferSink`, `readableStreamTo*`, `concatArrayBuffers`, `peek` | ~6,000 | `js/bun/io` 3, file cases in `js/bun/util` |
+| b. Processes | `spawn`/`spawnSync`/`Subprocess`/`SyncSubprocess`, `$` (the whole Bun shell language), `which`, `Terminal`, `argv`, `main`, `cwd`, `env`, `isMainThread` | ~5,300 | `js/bun/spawn` 47, `js/bun/shell` 44, `js/bun/terminal` 3 |
+| c. Utilities | `sleep`/`sleepSync`, `nanoseconds`, `stripANSI`, `stringWidth`, `sliceAnsi`, `wrapAnsi`, `color`, `enableANSIColors`, `inspect`, `deepEquals`, `deepMatch`, `escapeHTML`, `hash`/`CryptoHasher`/`SHA*`/`MD4`/`MD5`/`sha`, `password`, `randomUUIDv5`/`v7`, `Glob`, `semver`, `gzipSync` and the other `*Sync`/zstd codecs, `fileURLToPath`/`pathToFileURL`, `indexOfLine`, `allocUnsafe`, `gc`, `shrink`, `generateHeapSnapshot`, `version`/`revision`, `unsafe`, `openInEditor` | ~3,200 | `js/bun/util` 62, `js/bun/glob` 6, `js/bun/crypto` 3, `js/bun/console` 4, `js/bun/bun-object` 2, `js/bun/gc` 2, `js/bun/perf` 2 |
+| d. Data formats | `YAML`, `TOML`, `JSON5`, `JSONC`, `JSONL`, `XML`, `markdown`, `Image`, `Archive` | ~760 | `js/bun/{yaml 3, toml 2, json5 2, jsonc 3, jsonl 1, xml 2, md 6, image 4, ini 1}` |
+| e. Servers and sockets | `serve`/`Server`/`ServerWebSocket` (routes, static files, WebSocket upgrade, TLS), `listen`/`connect` (TCP, TLS, Unix), `udpSocket`, `dns`, `fetch` extensions, `FetchSession`, `Cookie`/`CookieMap`, `CSRF`, `cron`, `secrets` | ~1,700 | `js/bun/http` 74, `js/bun/websocket` 12, `js/bun/net` 11, `js/bun/udp` 3, `js/bun/dns` 3, `js/bun/cookie` 5, `js/bun/cron` 4 |
+| f. Clients | `SQL`/`sql`/`postgres`, `RedisClient`/`redis`, `S3Client`/`s3` | ~80 | `js/sql` 89, `js/valkey` 15, `js/bun/s3` 22 |
+| g. Toolchain | `Transpiler`, `build` (bundler: JS, CSS, HTML, `--compile`, plugins, `ModuleGraph`, `embeddedFiles`, `isStandaloneExecutable`), `plugin`, `registerMacro`, `FileSystemRouter`, `resolve`/`resolveSync`, `WebView`, `FFI` | ~330 | `js/bun/{transpiler 11, css 20, module-graph 8, sourcemap 5, compile 2, plugin 2, webview 5}`, `bundler/*` (~100 files) |
+
+Milestones e and f depend on P7's socket reactor; g is a bundler implementation and the single
+largest work item in this roadmap.
+
+## P6 — `bun:` modules
+
+| Namespace | Bun runtime paths | omp items / refs | Tests | Notes |
+|---|---|---|---|---|
+| `bun:sqlite` | 131 | 22 / 4,657 | `js/bun/sqlite` 3 | Built on the SQLite engine behind x2's `_sqlite3` |
+| `bun:jsc` | 75 | 21 / 38 | `js/bun/jsc` 18, `jsc-stress` 3 | `serialize`/`deserialize` (structured clone), `heapStats`, `memoryUsage`, `setTimeZone`, `drainMicrotasks`, `profile`, … Each JSC concept gets a defined x2 meaning; only internals with no counterpart are xfailed |
+
+## P7 — Networking
+
+**Prerequisite:** the JS host loop waits on sockets. JsNodeHost found the host loop waits only on
+timers and messages from other threads. Generalize ADR 0183's descriptor reactor into readiness
+for sockets, pipes and TTYs, so the event loop waits on all of them.
+
+| Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
+|---|---|---|---|---|---|
+| `node:net` | 296 | 37 | 1,331 | 10 / 152 | — |
+| `node:dns` (+ `dns/promises`) | 261 | 0 | 0 | 5 / 25 | — |
+| `node:tls` | 345 | 25 | 60 | 28 / 191 | — |
+| `node:http` | 701 | 14 | 43 | 38 / 434 | — |
+| `node:https` | 118 | 2 | 2 | 0 / 79 | — |
+| `node:http2` | 730 | 31 | 225 | 10 / 261 | — |
+
+The fetch globals are finished class-complete in this phase:
+
+- `fetch`, `Request`, `Response` (7,674 refs), `Headers`, `FormData`, `Blob`/`File`
+- `AbortController`/`AbortSignal` (8,780)
+- `WebSocket` (435), `EventSource`, `URL`/`URLSearchParams`/`URLPattern`
+
+Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpattern 1}`.
+
+## P8 — Processes, isolation, introspection
+
+| Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
+|---|---|---|---|---|---|
+| `node:child_process` | 51 | 15 | 81 | 10 / 106 | partial |
+| `node:worker_threads` | 146 | 5 | 70 | 9 / 112 | — |
+| `node:async_hooks` | 169 | 4 | 96 | 5 / 25 | — |
+| `node:vm` | 83 | 14 | 186 | 7 / 100 | — |
+| `node:v8` | 65 | 1 | 1 | 4 / 13 | — |
+| `node:perf_hooks` | 195 | 1 | 2 | 1 / 15 | partial |
+| `node:inspector` + `inspector/promises` | 165 + 163 | 7 | 11 | 2 / 8 | — |
+
+- **`node:worker_threads`** needs a JS environment per thread, shared-memory `ArrayBuffer`
+  storage (today a single-threaded `Rc`), multi-agent `Atomics.wait`/`notify`, and transfer
+  lists. The globals `Worker`, `MessageChannel`, `MessagePort`, `BroadcastChannel` and
+  `structuredClone` with transfer come with it. Web tests: `js/web/{workers 15, broadcastchannel 4}`.
+- **`node:async_hooks`** means `AsyncLocalStorage` context carried across promise jobs, timers,
+  I/O callbacks and workers.
+- **`node:vm`** means separate realms: each context gets its own global object and copies of
+  the built-ins.
+- **`node:inspector`** means the Chrome DevTools Protocol: debugger, profiler and heap
+  profiler sessions. It is the costliest namespace per omp reference (7 items), so it goes last.
+
+## P9 — Crypto
+
+| Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
+|---|---|---|---|---|---|
+| `node:crypto` | 592 | 18 | 155 | 22 / 121 | partial (hashes, HMAC, random) |
+
+- **Algorithms:** ciphers and AEADs, `KeyObject` and every key format, sign/verify (RSA,
+  RSA-PSS, ECDSA, Ed25519/Ed448), DH/ECDH/X25519, scrypt/pbkdf2/hkdf/argon2, `X509Certificate`,
+  `generateKeyPair*`, prime generation.
+- **Web Crypto:** `crypto.subtle` and the `crypto`/`Crypto`/`CryptoKey` globals (570 refs).
+- **Implementation:** shares primitives with x2's `ssl`/`hashlib` implementations.
+- **Tests:** `js/web/crypto` 2, `js/bun/crypto` 3.
+
+## Globals track (runs alongside the phases, class-complete)
+
+- **ECMAScript built-ins.** omp references 573 items, 316k times:
+  - The heaviest: `Array`, `String`, `Promise`, `JSON`, `Map`, `Error`, `Math`, `Date`, `Set`,
+    `Object`, `Number`, typed arrays, `RegExp`, `Reflect`, `Intl` (238 refs), `WeakRef`,
+    `FinalizationRegistry`, `Proxy`, `Atomics`, `DisposableStack`.
+  - Gate: test262 at a pinned revision, per built-in, plus `js/web/{intl 1, temporal 1}`.
+- **Web platform.** omp references 600 items, 42k times. Classes not already listed in a phase:
+  - Encoding and events: `TextEncoder`/`TextDecoder`, `EventTarget`/`Event`/`CustomEvent`/
+    `MessageEvent`/`ErrorEvent`/`CloseEvent`, `DOMException`.
+  - Timers and scheduling: `performance`/`Performance`, `setTimeout` and the other timers,
+    `queueMicrotask`.
+  - Other: `atob`/`btoa`, `navigator`, `WebAssembly`, `HTMLRewriter` (a Bun global).
+  - Gate: `js/web/{timers 10, encoding 8, console 4, html 5, util 1}`.
+- **Out of scope: DOM and browser-only classes** (`Element`, `document`, `window`, canvas,
+  observers, storage). omp references them only in code that runs in a browser (`collab-web`,
+  `browser-relay`, the stats client, `python/robomp/web`), never in Bun.
+
+## Out of scope
+
+- The Bun CLI as a toolchain: `bun install` (`test/cli/install` 113), `create`, `init`,
+  `update`, `lint`/`format`/`check`, and Bake (`test/bake`). omp's dependencies come from its
+  existing `node_modules`.
+- Windows: there is no Windows host port (ADR 0183).
+
+## Milestones
+
+| Milestone | Done when |
+|---|---|
+| M1 | P0 and P1 complete: Bun's and Node's tests run under x2; `bun:test` and `bun:ffi` pass their suites; typed native calls in every tier; existing JS natives retrofitted with signatures |
+| M2 | P2 and P3 complete: omp's `utils`, `tui` and `catalog` package tests pass |
+| M3 | P4 and P5 a–d complete: `omp --help` and offline sessions run on x2 |
+| M4 | P5 e, P7, P9 and the fetch globals complete: omp talks to model APIs over HTTP/1.1, HTTP/2 and TLS |
+| M5 | P5 f–g, P6 and P8 complete: a root `bun test` of omp passes under x2 |
+
+Within a phase, namespaces are independent and can proceed in parallel. Across phases, the
+dependencies run in phase order, except that the globals track runs alongside all of them.
