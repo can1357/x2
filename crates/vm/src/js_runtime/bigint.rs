@@ -6,11 +6,9 @@
 
 use abi::Value;
 use compiler::opflags::*;
-use gc::Tracer;
 use num_bigint::BigInt;
 use objects::compare::RichOp;
 use objects::dict::{self, Dict};
-use objects::native::{self, NativeObject};
 use objects::number::{BinOp, UnaryOp};
 use objects::string::Str;
 use objects::{
@@ -30,25 +28,22 @@ const MAX_BITS: u64 = 1 << 30;
 /// `BigInt.prototype`.
 static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
 
-struct Exact(Value);
-
-// SAFETY: the immutable payload owns one traced Python integer.
-unsafe impl NativeObject for Exact {
-    fn trace(&self, tracer: &mut Tracer) {
-        tracer.value(self.0);
-    }
-}
-
-/// Extracts the Python integer backing a JS BigInt; other values are not BigInts.
+/// Integer-kernel operand of a JS BigInt. Normalize immediate-range operands: the fast
+/// comparison and machine-word kernels rely on these being unboxed. Larger operands keep
+/// the original (distinctly typed) GC object rooted throughout the operation.
 #[inline]
 pub(super) fn integer(value: Value) -> Option<Value> {
-    native::get::<Exact>(&value).map(|exact| exact.0)
+    let object = int::js_object(value)?;
+    Some(object.inline().and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value))
 }
 
-/// Wraps an already exact Python integer as a distinct JavaScript primitive.
+fn output(rt: &mut Rt) -> PyResult<int::Output> {
+    Ok(int::Output::Js(registered(rt, &JS_BIGINT_TYPE)?))
+}
+
+/// Converts an integer into the interpreter's distinct JavaScript primitive.
 pub(super) fn from_int(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    let ty = registered(rt, &JS_BIGINT_TYPE)?;
-    native::alloc(rt, ty, Exact(value))
+    output(rt)?.convert(rt, value)
 }
 
 pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
@@ -58,7 +53,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
             name: "BigInt",
             module: "js",
             doc: None,
-            layout: native::layout(0),
+            layout: rt.ty(BuiltinType::Int).layout(),
             flags: TypeFlags::NONE,
             methods: METHODS,
         },
@@ -197,6 +192,11 @@ pub(super) fn to_f64(rt: &mut Rt, n: Value) -> f64 {
     }
 }
 
+fn python_integer(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    let n = integer_this(rt, value)?;
+    int::Output::Python.convert(rt, n)
+}
+
 fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
     let n = integer_this(rt, value)?;
     new_str(rt, &int::decimal_text(n))
@@ -293,28 +293,34 @@ pub(super) fn arithmetic(
             "Cannot mix BigInt and other types, use explicit conversions",
         ));
     };
-    let n = match op {
-        JS_OP_ADD => numeric::binary(rt, BinOp::Add, a, b)?,
-        JS_OP_SUB => numeric::binary(rt, BinOp::Sub, a, b)?,
-        JS_OP_MUL => numeric::binary(rt, BinOp::Mul, a, b)?,
-        JS_OP_BITAND => numeric::binary(rt, BinOp::And, a, b)?,
-        JS_OP_BITOR => numeric::binary(rt, BinOp::Or, a, b)?,
-        JS_OP_BITXOR => numeric::binary(rt, BinOp::Xor, a, b)?,
-        JS_OP_DIV | JS_OP_MOD => divmod(rt, op, a, b)?,
+    let out = output(rt)?;
+    match op {
+        JS_OP_ADD => numeric::integer_op(rt, out, BinOp::Add, a, b, true),
+        JS_OP_SUB => numeric::integer_op(rt, out, BinOp::Sub, a, b, true),
+        JS_OP_MUL => numeric::integer_op(rt, out, BinOp::Mul, a, b, true),
+        JS_OP_BITAND => numeric::integer_op(rt, out, BinOp::And, a, b, true),
+        JS_OP_BITOR => numeric::integer_op(rt, out, BinOp::Or, a, b, true),
+        JS_OP_BITXOR => numeric::integer_op(rt, out, BinOp::Xor, a, b, true),
+        JS_OP_DIV | JS_OP_MOD => {
+            if is_zero(b) {
+                return Err(range_error(rt, "Division by zero"));
+            }
+            numeric::integer_op(rt, out, if op == JS_OP_DIV { BinOp::FloorDiv } else { BinOp::Mod }, a, b, true)
+        }
         JS_OP_POW => {
             if int::is_negative(b) {
                 return Err(range_error(rt, "Exponent must be positive"));
             }
             if int::magnitude_bits(a) > 1
-                && int::to_i64(b)
+                && int::operand_small(b).and_then(|n| i64::try_from(n).ok())
                     .and_then(|exp| int::magnitude_bits(a).checked_mul(exp as u64))
                     .is_none_or(|bits| bits > MAX_BITS)
             {
                 return Err(range_error(rt, "Maximum BigInt size exceeded"));
             }
-            numeric::binary(rt, BinOp::Pow, a, b)?
+            numeric::integer_op(rt, out, BinOp::Pow, a, b, true)
         }
-        JS_OP_SHL | JS_OP_SHR => shift(rt, a, b, (op == JS_OP_SHL) != int::is_negative(b))?,
+        JS_OP_SHL | JS_OP_SHR => shift(rt, out, a, b, (op == JS_OP_SHL) != int::is_negative(b)),
         JS_OP_USHR => {
             return Err(type_error(
                 rt,
@@ -322,53 +328,33 @@ pub(super) fn arithmetic(
             ));
         }
         _ => unreachable!("non-arithmetic operation"),
-    };
-    from_int(rt, n)
+    }
 }
 
-fn divmod(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
-    if is_zero(b) {
-        return Err(range_error(rt, "Division by zero"));
-    }
-    if let (Some(a), Some(b)) = (int::small(a), int::small(b)) {
-        let n = if op == JS_OP_DIV {
-            a.checked_div(b)
-        } else {
-            a.checked_rem(b)
-        };
-        if let Some(n) = n {
-            return int::from_i128(rt, n);
-        }
-    }
-    int::with_big(a, |a| {
-        int::with_big(b, |b| {
-            int::from_big(rt, if op == JS_OP_DIV { a / b } else { a % b })
-        })
-    })
-}
-
-fn shift(rt: &mut Rt, a: Value, b: Value, left: bool) -> PyResult<Value> {
+fn shift(rt: &mut Rt, out: int::Output, a: Value, b: Value, left: bool) -> PyResult<Value> {
     if is_zero(a) {
-        return Ok(a);
+        return out.convert(rt, a);
     }
-    let amount = int::to_i64(b).map_or(u64::MAX, i64::unsigned_abs);
+    let amount = int::operand_small(b).and_then(|n| i64::try_from(n).ok()).map_or(u64::MAX, i64::unsigned_abs);
     if !left && amount >= int::magnitude_bits(a) {
-        return Ok(int_value(if int::is_negative(a) { -1 } else { 0 }));
+        return out.convert(rt, int_value(if int::is_negative(a) { -1 } else { 0 }));
     }
     if amount > MAX_BITS || (left && amount + int::magnitude_bits(a) > MAX_BITS) {
         return Err(range_error(rt, "Maximum BigInt size exceeded"));
     }
-    numeric::binary(
+    numeric::integer_op(
         rt,
+        out,
         if left { BinOp::LShift } else { BinOp::RShift },
         a,
         int_value(amount as i64),
+        true,
     )
 }
 
 pub(super) fn unary(rt: &mut Rt, op: UnaryOp, n: Value) -> PyResult<Value> {
-    let n = numeric::unary(rt, op, n)?;
-    from_int(rt, n)
+    let out = output(rt)?;
+    numeric::unary_as(rt, out, op, n)
 }
 
 fn wrap(rt: &mut Rt, args: &[Value], signed: bool) -> PyResult<Value> {
@@ -420,8 +406,8 @@ static METHODS: &[MethodDef] = &[
         f: construct,
     }),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr)),
-    MethodDef::method("__int__", NativeFn::NoArgs(integer_this)),
-    MethodDef::method("__index__", NativeFn::NoArgs(integer_this)),
+    MethodDef::method("__int__", NativeFn::NoArgs(python_integer)),
+    MethodDef::method("__index__", NativeFn::NoArgs(python_integer)),
     MethodDef::method("__bool__", NativeFn::NoArgs(truth)),
     MethodDef::method("__hash__", NativeFn::NoArgs(hash)),
     MethodDef::method("__eq__", NativeFn::OneArg(eq)),

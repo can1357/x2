@@ -859,7 +859,7 @@ fn operand(rt: &mut Rt, arg: Value) -> PyResult<Option<f64>> {
     if let Some(number) = value(rt, arg) {
         return Ok(Some(number));
     }
-    if arg.is_int_or_bool() || Gc::<int::BigInt>::downcast(arg).is_some() {
+    if arg.is_int_or_bool() || int::python_object(arg).is_some() {
         return int::to_f64(rt, arg).map(Some);
     }
     Ok(None)
@@ -911,7 +911,7 @@ macro_rules! comparison_methods {
         fn $name(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
             let a = Value::from_f64(value_of(rt, this));
             let b = if let Some(b) = value(rt, other) { Value::from_f64(b) }
-                else if other.is_int_or_bool() || Gc::<int::BigInt>::downcast(other).is_some() { int::to_exact(rt, other)? }
+                else if other.is_int_or_bool() || int::python_object(other).is_some() { int::to_exact(rt, other)? }
                 else { return Ok(Value::NOT_IMPLEMENTED); };
             Ok(Value::from_bool(numeric::compare(a, b, RichOp::$op)))
         }

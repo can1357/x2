@@ -326,7 +326,7 @@ pub fn to_bigint64(rt: &mut Rt, value: Value) -> PyResult<u64> {
         return Ok(u64::from(value.as_bool()));
     }
     if let Some(n) = super::super::bigint::integer(value) {
-        if let Some(small) = int::small(n) {
+        if let Some(small) = int::operand_small(n) {
             return Ok(small as u64);
         }
         let magnitude = int::with_big(n, |n| n.magnitude().iter_u64_digits().next().unwrap_or(0));

@@ -1896,6 +1896,43 @@ fn js_bigint_semantics_match_node_in_every_tier() {
     }
 }
 
+#[test]
+fn js_bigint_storage_does_not_grant_python_int_slots() {
+    let s = Scratch::new("bigint-interop");
+    s.write("ints.ts", r#"
+export function add(x) { return x + 1n; }
+export function n(bits) { return (1n << BigInt(bits)) + 1n; }
+export function div(a, b) { return [a / b, a % b]; }
+"#);
+    let script = s.write("interop.py", r#"
+from ints import n, add, div
+from operator import index
+class I(int): pass
+for bits in (5, 80, 255, 4500):
+    x = n(bits)
+    y = (1 << bits) + 1
+    assert not isinstance(x, int)
+    assert type(int(x)) is int and index(x) == y == int(x)
+    assert int(add(x)) == y + 1
+    if bits < 1024:
+        assert float(x) == float(y) and complex(x) == complex(y)
+        for method, recv in ((float.__add__, 0.0), (complex.__add__, 0j), (int.__add__, 0)):
+            assert method(recv, I(y)) == method(recv, y)
+            assert method(recv, x) is NotImplemented
+    try:
+        add(y)
+    except Exception as e:
+        assert "Cannot mix BigInt" in str(e), str(e)
+    else:
+        raise AssertionError("JS BigInt addition accepted Python int")
+    q, r = div(n(bits + 1), x)
+    assert int(q) == 1 and int(r) == (1 << bits)
+print("ok")
+"#);
+    let (out, err) = run_ok(&["--jit=off", "--baseline=off", "--gc-verify"], &script);
+    assert_eq!(out, "ok\n", "{err}");
+}
+
 const HOT_NUMBERS: &str = r#"
 function crossing(n: number): string {
     let pos = 70368744177660;

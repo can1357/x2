@@ -73,6 +73,95 @@ pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     a.len() + b.len()
 }
 
+/// Computes a square into zeroed storage. Each off-diagonal product is computed once;
+/// combine twice their sum with the diagonal squares in a single carry pass.
+pub fn square(a: &[u64], out: &mut [u64]) -> usize {
+    let n = a.len();
+    for (i, &x) in a.iter().enumerate() {
+        let mut carry = 0;
+        for (digit, &y) in out[2 * i + 1..i + n].iter_mut().zip(&a[i + 1..]) {
+            let z = u128::from(x) * u128::from(y) + u128::from(*digit) + carry;
+            *digit = z as u64;
+            carry = z >> 64;
+        }
+        out[i + n] = carry as u64;
+    }
+    let mut carry = 0;
+    for (pair, &word) in out[..2 * n].as_chunks_mut::<2>().0.iter_mut().zip(a) {
+        let diagonal = u128::from(word) * u128::from(word);
+        let lo = 2 * u128::from(pair[0]) + u128::from(diagonal as u64) + carry;
+        let hi = 2 * u128::from(pair[1]) + (diagonal >> 64) + (lo >> 64);
+        *pair = [lo as u64, hi as u64];
+        carry = hi >> 64;
+    }
+    debug_assert_eq!(carry, 0);
+    2 * n
+}
+
+/// Karatsuba squaring: `(lo + B*hi)^2 = lo² + B*(lo² + hi² - (lo-hi)²) + B²*hi²`.
+/// All recursion shares one workspace; the outer squares land directly in the result.
+fn square_recursive(a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    if a.len() <= 32 {
+        square(a, out);
+        return;
+    }
+    let k = a.len().div_ceil(2);
+    let (lo, hi) = a.split_at(k);
+    let (z0, z2) = out.split_at_mut(2 * k);
+    square_recursive(lo, z0, scratch);
+    square_recursive(hi, z2, scratch);
+    let (diff, rest) = scratch.split_at_mut(k);
+    let (cross, rest) = rest.split_at_mut(2 * k + 1);
+    // Normalize the halves before comparing (interior limbs can be zero).
+    let normalized = |a: &[u64]| a.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
+    let (x, y) = (&lo[..normalized(lo)], &hi[..normalized(hi)]);
+    let (x, y) = if order(x, y).is_lt() { (y, x) } else { (x, y) };
+    sub(x, y, diff);
+    cross.fill(0);
+    square_recursive(&diff[..x.len()], &mut cross[..2 * x.len()], rest);
+    let (mut carry, mut borrow) = (false, false);
+    for (i, word) in cross.iter_mut().enumerate() {
+        let sum;
+        (sum, carry) = z0.get(i).copied().unwrap_or(0)
+            .carrying_add(z2.get(i).copied().unwrap_or(0), carry);
+        (*word, borrow) = sum.borrowing_sub(*word, borrow);
+    }
+    debug_assert!(!carry && !borrow);
+    let mut carry = false;
+    for (i, word) in out[k..].iter_mut().enumerate() {
+        if i >= cross.len() && !carry {
+            break;
+        }
+        (*word, carry) = word.carrying_add(cross.get(i).copied().unwrap_or(0), carry);
+    }
+    debug_assert!(!carry);
+}
+
+/// Dedicated 64-bit-limb squaring above the inline storage range.
+pub fn wide_square(n: &BigUint) -> BigUint {
+    // `num_bigint` exposes a digit iterator, not a native word slice.
+    let len = n.iter_u64_digits().len();
+    let mut words = vec![0; 7 * len + 64];
+    let (input, rest) = words.split_at_mut(len);
+    let (out, scratch) = rest.split_at_mut(2 * len);
+    for (word, digit) in input.iter_mut().zip(n.iter_u64_digits()) {
+        *word = digit;
+    }
+    square_recursive(input, out, scratch);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: on little-endian targets each initialized u64 consists of its low then
+        // high u32. u64 alignment is sufficient; the resulting slice only borrows `out`.
+        BigUint::from_slice(unsafe {
+            core::slice::from_raw_parts(out.as_ptr().cast::<u32>(), 2 * out.len())
+        })
+    }
+    #[cfg(target_endian = "big")]
+    {
+        BigUint::new(out.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect())
+    }
+}
+
 /// Unsigned remainder of two inline magnitudes, writing only the divisor-width result.
 pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if order(a, b).is_lt() {
@@ -104,6 +193,13 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 pub fn quotient(a: &[u64], b: &[u64], out: &mut [u64]) -> bool {
     if let &[word] = b {
         let word = u128::from(word);
+        if word.is_power_of_two() {
+            let shift = word.trailing_zeros();
+            for (i, (&limb, dest)) in a.iter().zip(out).enumerate() {
+                *dest = (limb >> shift) | a.get(i + 1).copied().unwrap_or(0).unbounded_shl(64 - shift);
+            }
+            return u128::from(a[0]) & (word - 1) != 0;
+        }
         let mut rest = 0_u128;
         for (digit, &limb) in out[..a.len()].iter_mut().zip(a).rev() {
             let pair = rest << 64 | u128::from(limb);
@@ -294,4 +390,32 @@ pub fn short_quotient_divrem(a: &BigUint, b: &BigUint) -> Option<(BigUint, BigUi
         r -= b;
     }
     Some((q, r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squares_match_general_product_across_recursion_boundaries() {
+        let mut state = 0x6c80_18df_1b5e_a99d_u64;
+        for n in [0, 1, 16, 17, 31, 32, 33, 63, 64, 65, 257, 2048] {
+            for pattern in 0..4 {
+                let limbs: Vec<u32> = (0..2 * n).map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    match pattern {
+                        0 => u32::MAX,
+                        1 if i == 0 || i + 1 == 2 * n => 1,
+                        1 => 0,
+                        2 => (i % 4) as u32,
+                        _ => state as u32,
+                    }
+                }).collect();
+                let x = BigUint::from_slice(&limbs);
+                assert_eq!(wide_square(&x), &x * &x, "{n} limbs, pattern {pattern}");
+            }
+        }
+    }
 }

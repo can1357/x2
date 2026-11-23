@@ -270,7 +270,7 @@ pub fn keyword_len(kwnames: Value) -> usize {
 }
 
 fn integer_pair(rt: &mut Rt, a: Value, b: Value) -> PyResult<Option<(Value, Value)>> {
-    if !(b.is_int_or_bool() || Gc::<BigInt>::downcast(b).is_some()) {
+    if !(b.is_int_or_bool() || super::python_object(b).is_some()) {
         return Ok(None);
     }
     let a = to_exact(rt, a)?;
@@ -313,7 +313,7 @@ fn pow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         return numeric::binary(rt, BinOp::Pow, a, b);
     }
     let modulus = args[1];
-    if !(modulus.is_int_or_bool() || Gc::<BigInt>::downcast(modulus).is_some()) {
+    if !(modulus.is_int_or_bool() || super::python_object(modulus).is_some()) {
         return Ok(Value::NOT_IMPLEMENTED);
     }
     let modulus = to_exact(rt, modulus)?;
@@ -321,7 +321,7 @@ fn pow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn rpow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    if !(args[0].is_int_or_bool() || Gc::<BigInt>::downcast(args[0]).is_some()) {
+    if !(args[0].is_int_or_bool() || super::python_object(args[0]).is_some()) {
         return Ok(Value::NOT_IMPLEMENTED);
     }
     if args.len() == 1 {

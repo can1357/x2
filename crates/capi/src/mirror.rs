@@ -840,7 +840,7 @@ pub fn kind_of(rt: &Rt, value: Value) -> MirrorKind {
         ObjKind::List => MirrorKind::List,
         ObjKind::Dict | ObjKind::FrozenDict => MirrorKind::Dict,
         ObjKind::Set | ObjKind::FrozenSet => MirrorKind::Set,
-        ObjKind::BigInt => MirrorKind::Long,
+        ObjKind::BigInt if objects::int::python_object(value).is_some() => MirrorKind::Long,
         ObjKind::Slice => MirrorKind::Slice,
         ObjKind::Cell => MirrorKind::Cell,
         ObjKind::Exception => MirrorKind::Exception,

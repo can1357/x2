@@ -537,7 +537,7 @@ fn operand(rt: &mut Rt, arg: Value) -> PyResult<Option<(f64, f64)>> {
     if let Some(number) = float::value(rt, arg) {
         return Ok(Some((number, 0.0)));
     }
-    if arg.is_int_or_bool() || Gc::<int::BigInt>::downcast(arg).is_some() {
+    if arg.is_int_or_bool() || int::python_object(arg).is_some() {
         return int::to_f64(rt, arg).map(|n| Some((n, 0.0)));
     }
     Ok(None)
@@ -637,7 +637,7 @@ fn compare(rt: &mut Rt, this: Value, other: Value, op: RichOp) -> PyResult<Value
         a.0 == b.0 && a.1 == b.1
     } else if let Some(b) = float::value(rt, other) {
         a.1 == 0.0 && a.0 == b
-    } else if other.is_int_or_bool() || Gc::<int::BigInt>::downcast(other).is_some() {
+    } else if other.is_int_or_bool() || int::python_object(other).is_some() {
         let other = int::to_exact(rt, other)?;
         a.1 == 0.0 && numeric::compare(Value::from_f64(a.0), other, RichOp::Eq)
     } else {

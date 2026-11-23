@@ -13,7 +13,7 @@ use crate::layout::{Gc, HeapObject};
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
-use crate::typeobj::{InstanceLayout, Type};
+use crate::typeobj::{InstanceLayout, Type, TypeFlags};
 
 pub(crate) mod magnitude;
 mod methods;
@@ -163,6 +163,69 @@ pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
     allocate_wide(rt, ty, value)
 }
 
+/// Result representation for the shared exact integer kernels. Python canonicalizes small
+/// values to immediates; JavaScript keeps the distinct primitive type at every precision.
+#[derive(Clone, Copy)]
+pub enum Output {
+    /// Canonical Python int.
+    Python,
+    /// JS BigInt with this interpreter's primitive type.
+    Js(Gc<Type>),
+}
+
+impl Output {
+    #[inline]
+    pub(crate) fn word(self, rt: &mut Rt, n: i128) -> PyResult<Value> {
+        match self {
+            Self::Python => from_i128(rt, n),
+            Self::Js(ty) => allocate_inline(rt, ty, n),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn big(self, rt: &mut Rt, n: Integer) -> PyResult<Value> {
+        match self {
+            Self::Python => from_big(rt, n),
+            Self::Js(ty) => match i128::try_from(&n) {
+                Ok(small) => allocate_inline(rt, ty, small),
+                Err(_) => allocate_wide(rt, ty, n),
+            },
+        }
+    }
+
+    /// Preserves an operand already in the desired representation. Conversion across the
+    /// language boundary copies the immutable magnitude, never another object's GC header.
+    pub fn convert(self, rt: &mut Rt, value: Value) -> PyResult<Value> {
+        if matches!(self, Self::Python) && (value.is_int() || value.is_bigint())
+            || matches!(self, Self::Js(_)) && js_object(value).is_some()
+        {
+            return Ok(value);
+        }
+        if let Some(n) = operand_small(value) {
+            return self.word(rt, n);
+        }
+        let mut low = [0; 2];
+        if let Some((negative, words)) = limbs(&value, &mut low) {
+            let result = self.fill(rt, negative, words.len(), |out| {
+                out.copy_from_slice(words);
+                words.len()
+            });
+            black_box(value);
+            return result;
+        }
+        self.big(rt, to_big(value))
+    }
+
+    #[inline]
+    pub(crate) fn fill(self, rt: &mut Rt, negative: bool, capacity: usize,
+        fill: impl FnOnce(&mut [u64]) -> usize) -> PyResult<Value> {
+        match self {
+            Self::Python => from_fill::<false>(rt, rt.ty(BuiltinType::Int), negative, capacity, fill),
+            Self::Js(ty) => from_fill::<true>(rt, ty, negative, capacity, fill),
+        }
+    }
+}
+
 /// Steps an exact heap integer by one, keeping the result heap-boxed even if it now fits
 /// an immediate. JavaScript updates distinguish this representation from Number.
 pub fn step_heap_int(rt: &mut Rt, value: Value, increment: bool) -> PyResult<Value> {
@@ -232,7 +295,40 @@ pub fn small(value: Value) -> Option<i128> {
     if value.is_int_or_bool() {
         return Some(i128::from(value.as_int()));
     }
-    Gc::<BigInt>::downcast(value)?.inline()
+    python_object(value)?.inline()
+}
+
+/// Python `int` storage, including Python subclasses but excluding unrelated primitives
+/// which use integer digits. Exact Python heap ints need only their dedicated tag check.
+#[inline]
+pub fn python_object(value: Value) -> Option<Gc<BigInt>> {
+    let object = Gc::<BigInt>::downcast(value)?;
+    (value.is_bigint() || object.ty().has_flags(TypeFlags::INT_SUBCLASS)).then_some(object)
+}
+
+/// The JS primitive is the sole user of integer storage without Python `int` ancestry.
+#[inline]
+pub fn js_object(value: Value) -> Option<Gc<BigInt>> {
+    if !value.is_obj() { return None; }
+    let object = Gc::<BigInt>::downcast(value)?;
+    (!object.ty().has_flags(TypeFlags::INT_SUBCLASS)).then_some(object)
+}
+
+#[inline]
+fn storage(value: &Value) -> Option<&BigInt> {
+    let object = Gc::<BigInt>::downcast(*value)?;
+    // SAFETY: the borrowed value roots the immutable, non-moving payload.
+    Some(unsafe { &*object.as_ptr() })
+}
+
+/// Machine-sized operand of an integer kernel, including a JS BigInt's integer payload.
+#[inline]
+pub fn operand_small(value: Value) -> Option<i128> {
+    if value.is_int_or_bool() {
+        Some(i128::from(value.as_int()))
+    } else {
+        storage(&value)?.inline()
+    }
 }
 
 /// Most 64-bit limbs stored in an inline magnitude; an int of more owns a `num-bigint` value.
@@ -249,10 +345,7 @@ pub(crate) fn limbs<'a>(value: &'a Value, scratch: &'a mut [u64; 2]) -> Option<(
     let small = if value.is_int_or_bool() {
         i128::from(value.as_int())
     } else {
-        let object = Gc::<BigInt>::downcast(*value)?;
-        // SAFETY: the borrowed Value roots the immutable payload for the entire borrow, and
-        // the collector never moves objects.
-        let object = unsafe { &*object.as_ptr() };
+        let object = storage(value)?;
         match object.inline() {
             Some(small) => small,
             None => return object.magnitude(),
@@ -272,7 +365,7 @@ pub fn magnitude_bits(value: Value) -> u64 {
             (words.len() as u64 - 1) * 64 + u64::from(word.bit_width())
         });
     }
-    Gc::<BigInt>::downcast(value)
+    storage(&value)
         .expect("integer storage")
         .wide()
         .expect("wide integer")
@@ -352,8 +445,9 @@ fn allocate_limbs(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: &[u64]) -> P
 /// allowed. Within [`MEDIUM_LIMBS`] limbs `fill` computes straight into the new object,
 /// which is then trimmed, or reused in the `i128` form; it must not allocate.
 #[inline(always)]
-pub(crate) fn from_fill(
+fn from_fill<const JS: bool>(
     rt: &mut Rt,
+    ty: Gc<Type>,
     negative: bool,
     capacity: usize,
     fill: impl FnOnce(&mut [u64]) -> usize,
@@ -361,14 +455,13 @@ pub(crate) fn from_fill(
     if capacity <= 2 {
         let mut words = [0; 2];
         let len = fill(&mut words[..capacity]);
-        return from_limbs(rt, negative, &words[..len]);
+        return from_limbs::<JS>(rt, ty, negative, &words[..len]);
     }
     if capacity > MEDIUM_LIMBS {
         let mut words = [0; 2 * MEDIUM_LIMBS];
         let len = fill(&mut words[..capacity]);
-        return from_limbs(rt, negative, &words[..len]);
+        return from_limbs::<JS>(rt, ty, negative, &words[..len]);
     }
-    let ty = rt.ty(BuiltinType::Int);
     let object = allocate_magnitude(rt, ty, capacity)?;
     // SAFETY: just allocated with `capacity` limbs; `words` dies before the next allocation.
     let words = unsafe { tail(object, capacity) };
@@ -392,7 +485,7 @@ pub(crate) fn from_fill(
     } else {
         magnitude
     };
-    if let Ok(small) = i64::try_from(value)
+    if !JS && let Ok(small) = i64::try_from(value)
         && let Some(immediate) = Value::int(small)
     {
         return Ok(immediate);
@@ -403,7 +496,7 @@ pub(crate) fn from_fill(
 }
 
 /// The exact int `±digits` (least significant limb first, high zero limbs allowed).
-pub(crate) fn from_limbs(rt: &mut Rt, negative: bool, digits: &[u64]) -> PyResult<Value> {
+fn from_limbs<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, digits: &[u64]) -> PyResult<Value> {
     let len = digits
         .iter()
         .rposition(|&digit| digit != 0)
@@ -413,13 +506,13 @@ pub(crate) fn from_limbs(rt: &mut Rt, negative: bool, digits: &[u64]) -> PyResul
         let magnitude = u128::from(digits.first().copied().unwrap_or(0))
             | u128::from(digits.get(1).copied().unwrap_or(0)) << 64;
         if let Ok(value) = i128::try_from(magnitude) {
-            return from_i128(rt, if negative { -value } else { value });
+            let n = if negative { -value } else { value };
+            return if JS { allocate_inline(rt, ty, n) } else { from_i128(rt, n) };
         }
         if negative && magnitude == 1 << 127 {
-            return from_i128(rt, i128::MIN);
+            return allocate_inline(rt, ty, i128::MIN);
         }
     }
-    let ty = rt.ty(BuiltinType::Int);
     if len <= MEDIUM_LIMBS {
         return allocate_limbs(rt, ty, negative, digits);
     }
@@ -528,17 +621,17 @@ pub fn to_big(value: Value) -> Integer {
 
 /// Borrows the arbitrary-precision payload or converts an inline integer for a backend operation.
 pub fn with_big<T>(value: Value, f: impl FnOnce(&Integer) -> T) -> T {
-    if let Some(small) = small(value) {
+    if let Some(small) = operand_small(value) {
         return f(&Integer::from(small));
     }
-    let object = Gc::<BigInt>::downcast(value).expect("integer storage");
+    let object = storage(&value).expect("integer storage");
     let result = if let Some((negative, words)) = object.magnitude() {
         f(&integer_from_limbs(negative, words))
     } else {
         f(object.wide().expect("wide integer"))
     };
     // A pointer to the payload is not a root; keep the owning header live across `f`.
-    black_box(object);
+    black_box(value);
     result
 }
 
@@ -562,7 +655,7 @@ pub fn to_i64(value: Value) -> Option<i64> {
     if value.is_int_or_bool() {
         Some(value.as_int())
     } else {
-        i64::try_from(Gc::<BigInt>::downcast(value)?.inline()?).ok()
+        i64::try_from(python_object(value)?.inline()?).ok()
     }
 }
 
@@ -571,7 +664,7 @@ pub fn is_negative(value: Value) -> bool {
     if value.is_int_or_bool() {
         value.as_int() < 0
     } else {
-        Gc::<BigInt>::downcast(value).is_some_and(|object| match object.inline() {
+        storage(&value).is_some_and(|object| match object.inline() {
             Some(small) => small < 0,
             None => object.magnitude().map_or_else(
                 || object.wide().is_some_and(|v| v.sign() == Sign::Minus),
@@ -597,7 +690,7 @@ pub fn integer_i64(value: &Integer) -> Option<i64> {
 
 /// Decimal digits without applying the configurable integer conversion limit.
 pub fn decimal_text(value: Value) -> String {
-    match small(value) {
+    match operand_small(value) {
         Some(small) => small.to_string(),
         None => with_big(value, |number| number.to_str_radix(10)),
     }
@@ -734,7 +827,7 @@ pub fn hash(value: Value) -> i64 {
         let value = value.as_int();
         return if value == -1 { -2 } else { value };
     }
-    let integer = Gc::<BigInt>::downcast(value).expect("integer storage");
+    let integer = storage(&value).expect("integer storage");
     if let Some(small) = integer.inline() {
         return small_hash(small);
     }
@@ -971,7 +1064,7 @@ fn small_magnitude(digits: &[u8], radix: u32) -> Option<u128> {
 /// Correctly rounded conversion of any integer to binary64, raising on overflow.
 pub fn to_f64(rt: &mut Rt, value: Value) -> PyResult<f64> {
     // `as` rounds an `i128` to nearest, ties to even, exactly as CPython does.
-    if let Some(small) = small(value) {
+    if let Some(small) = operand_small(value) {
         return Ok(small as f64);
     }
     with_big(value, |integer| big_to_f64(rt, integer))

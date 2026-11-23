@@ -776,7 +776,7 @@ impl Needle {
     /// outside `includes`).
     fn of(kind: ElemKind, value: Value, same_value_zero: bool) -> Option<Self> {
         if kind.is_bigint() {
-            return objects::int::small(super::super::bigint::integer(value)?).map(Self::Integer);
+            return objects::int::operand_small(super::super::bigint::integer(value)?).map(Self::Integer);
         }
         let number = number_of(value)?;
         if number.is_nan() && !same_value_zero {
