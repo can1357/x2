@@ -1917,8 +1917,9 @@ print("collection interop ok")
     assert_eq!(out, "collection interop ok\n", "{err}");
 }
 
-/// BigInt hot loops (payload `===`, `0n` falsy) and the node-visible surface: printing,
-/// errors, `BigInt.prototype`, `toJSON`. The expected text is node's output.
+/// BigInt hot loops (payload `===`, `0n` falsy) and the visible surface: printing,
+/// errors, `BigInt.prototype`, `toJSON`. The printed values are Bun's console output; the
+/// error texts are still V8's (Bun's JSC texts differ).
 const BIGINTS: &str = r#"
 function strictZero(limit) {
   let hits = 0;
@@ -1959,7 +1960,11 @@ console.log(JSON.stringify({ a: 12n, b: [3n] }));
 "#;
 
 const BIGINTS_OUT: &str = "1000 150,150 110
-1n -16n [ 18446744073709551616n ] { k: 3n } Map(1) { 1n => 2n } -5 71
+1n -16n [ 18446744073709551616n ] {
+  k: 3n,
+} Map(1) {
+  1n: 2n,
+} -5 71
 -3n -1n ff -11111111 -1n 18446744073709551615n
 bigint object true true
 true false true true false true true
@@ -1979,7 +1984,7 @@ TypeError: BigInt is not a constructor
 ";
 
 #[test]
-fn js_bigint_semantics_match_node_in_every_tier() {
+fn js_bigint_semantics_in_every_tier() {
     let s = Scratch::new("bigints");
     let script = s.write("bigints.js", BIGINTS);
     for flags in [
@@ -3951,7 +3956,7 @@ console.log(cjs.first, first, fromB, require("./a.js") === cjs, typeof module);
 }
 
 #[test]
-fn node_fs_crypto_and_util_basics_match_node() {
+fn node_fs_crypto_and_util_basics_match_bun() {
     let s = Scratch::new("cjs_fs");
     let script = s.write(
         "fsc.js",
@@ -3971,7 +3976,7 @@ console.log(crypto.randomBytes(8).length, require("util").format("%s=%d %j", "x"
         let (stdout, _) = run_ok(flags, &script);
         assert_eq!(
             stdout,
-            "\"héllo\\n!\\n\" 9 true false\n[ 'out.txt' ]\n\
+            "\"héllo\\n!\\n\" 9 true false\n[ \"out.txt\" ]\n\
              ENOENT open ENOENT: no such file or directory, open 'nope.txt'\n\
              900150983cd24fb0d6963f7d28e17f72\nungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\n\
              104152c5bfdca07bc633eebd46199f0255c9f49d\n8 x=5 {\"a\":1}\n",
