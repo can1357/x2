@@ -601,6 +601,8 @@ macro_rules! for_each_op {
             0xac IORVV [ABC(W, R, R)],
             /// `JavaScript` element store `R[B][R[C]] = R[A]`.
             0xad JS_SET_ELEM [ABC(R, R, R) + I_ITEM],
+            /// Fresh JavaScript object with ordered keys from `K[X]` and values `R[B..B+C]`.
+            0xae JS_BUILD_OBJECT [ABC(W, RB, CNT) + K],
             /// Quickened `STORE_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type
             /// version, each entry an inline-value or slot-field store (ADR 0018's entries).
             /// In the last spare byte of the arithmetic block: the quickened range is full.
@@ -874,7 +876,7 @@ mod tests {
     fn table_has_every_opcode_of_the_plan() {
         // Core, eight additions, five arithmetic families, range count, quickened opcodes,
         // `JavaScript` operations.
-        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 35 + 10);
+        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 35 + 11);
         for (byte, op) in [
             (0x7d, Op::JS_BINOP),
             (0x7e, Op::JS_BINOP_K),
@@ -886,6 +888,7 @@ mod tests {
             (0x9e, Op::JS_LOAD_METHOD),
             (0x9f, Op::JS_GET_ELEM),
             (0xad, Op::JS_SET_ELEM),
+            (0xae, Op::JS_BUILD_OBJECT),
         ] {
             assert_eq!(Op::from_u8(byte), Some(op), "{byte:#04x}");
             assert!(!op.is_quickened(), "{op:?}");
@@ -922,7 +925,7 @@ mod tests {
 
     #[test]
     fn reserved_ranges_are_empty() {
-        let reserved = [0xae..=0xae, JIT_OPCODES, INSTRUMENTATION_OPCODES];
+        let reserved = [JIT_OPCODES, INSTRUMENTATION_OPCODES];
         for range in reserved {
             for byte in range {
                 assert_eq!(Op::from_u8(byte), None, "{byte:#04x}");
@@ -1049,6 +1052,7 @@ mod tests {
             Op::JS_BR_CMP,
             Op::JS_GET_ELEM,
             Op::JS_SET_ELEM,
+            Op::JS_BUILD_OBJECT,
         ];
         for &op in Op::ALL.iter().filter(|op| !op.is_quickened()) {
             assert_eq!(

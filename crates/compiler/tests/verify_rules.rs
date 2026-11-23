@@ -93,7 +93,7 @@ fn resumable(body: &[Ins]) -> CodeUnit {
 #[test]
 fn decode_rule() {
     let valid = unit(&[Ins::ad(Op::NOP, 0, 0)]);
-    for bits in [0xae, 0xd0, 0xe0, 0xf0, 0xff] {
+    for bits in [0xd0, 0xe0, 0xf0, 0xff] {
         let mut invalid = valid.clone();
         invalid.code[1] = Ins::from_bits(bits);
         pair("decode", &valid, &invalid);
@@ -335,6 +335,7 @@ fn const_rule() {
             keywords: Box::new([]),
         }),
         Constant::KwNames(Box::new([])),
+        Constant::JsShape(Box::new([])),
     ] {
         invalid.consts = vec![private];
         invalid.code[1] = Ins::ad(Op::LOAD_CONST, 0, 0);
@@ -368,6 +369,26 @@ fn const_rule() {
     let mut invalid = valid.clone();
     invalid.code[1] = Ins::abc(Op::BUILD_TEMPLATE, 0, 0, 1);
     pair("const", &valid, &invalid);
+}
+
+#[test]
+fn static_object_requires_distinct_shape_matching_the_value_window() {
+    let mut code = unit(&[Ins::abc(Op::JS_BUILD_OBJECT, 0, 0, 2), Ins::x(0)]);
+    code.names = vec!["x".into(), "y".into()];
+    let shape = |a, b| Constant::JsShape(Box::new([NameIdx::new(a), NameIdx::new(b)]));
+    code.consts.push(shape(0, 1));
+    accepted(&code);
+    for bad in [Constant::None, Constant::JsShape(Box::new([]))] {
+        code.consts[0] = bad;
+        rejected(&code, "const");
+    }
+    for bad in [shape(0, 0), shape(0, 2)] {
+        code.consts[0] = bad;
+        rejected(&code, "consts-order");
+    }
+    code.consts[0] = shape(0, 1);
+    code.names[1] = "x".into();
+    rejected(&code, "consts-order");
 }
 
 #[test]

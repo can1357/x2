@@ -353,6 +353,7 @@ impl Compiler<'_> {
                 Constant::Code(_)
                 | Constant::Function(_)
                 | Constant::KwNames(_)
+                | Constant::JsShape(_)
                 | Constant::ClassPattern(_)
                 | Constant::Template(_)
                 | Constant::Intrinsic(_) => None,

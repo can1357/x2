@@ -31,6 +31,27 @@ fn units(root: &CodeUnit) -> Vec<&CodeUnit> {
     all
 }
 
+#[test]
+fn static_object_shapes_survive_cache_and_exclude_non_plain_literals() {
+    let code = ts::compile_module(
+        r#"const a = {right: f(), "left": g(), 3: h()};
+           const b = {x: f(), "x": g()};
+           const c = {x: 1, [f()]: 2};
+           const d = {x: 1, ...a};
+           const e = {x: 1, __proto__: a};
+           const m = {x: 1, method() {}, get y() { return 2; }};"#,
+        "objects.js",
+    ).unwrap();
+    let cached = compiler::cache::decode(&compiler::cache::encode(&code)).unwrap();
+    let shapes: Vec<_> = cached.consts.iter().filter_map(|constant| match constant {
+        compiler::Constant::JsShape(names) => {
+            Some(names.iter().map(|&name| cached.name(name)).collect::<Vec<_>>())
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(shapes, [vec!["right", "left", "3"]]);
+}
+
 /// Whether `root` or any descendant unit carries `flag`.
 fn any_unit_has(root: &CodeUnit, flag: CodeFlags) -> bool {
     units(root).iter().any(|unit| unit.flags.contains(flag))

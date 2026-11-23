@@ -51,8 +51,12 @@ impl fmt::Display for ConstantRepr<'_> {
                 Text(&self.code.children[*index as usize].qualname)
             ),
             Constant::Function(spec) => write!(f, "{spec}"),
-            Constant::KwNames(names) => {
-                f.write_str("kwnames(")?;
+            Constant::KwNames(names) | Constant::JsShape(names) => {
+                f.write_str(if matches!(self.constant, Constant::JsShape(_)) {
+                    "js_shape("
+                } else {
+                    "kwnames("
+                })?;
                 self.names(f, names)?;
                 f.write_char(')')
             }

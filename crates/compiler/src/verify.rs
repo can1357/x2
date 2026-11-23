@@ -301,6 +301,18 @@ fn verify_constants(code: &CodeUnit) -> Result<(), VerifyError> {
                     ));
                 }
             }
+            Constant::JsShape(names) => {
+                verify_constant_names(code, names.iter().map(|name| name.index()))?;
+                let mut distinct = BTreeSet::new();
+                if !names.iter().all(|&name| distinct.insert(code.name(name))) {
+                    return Err(error(
+                        code,
+                        None,
+                        "consts-order",
+                        "JsShape contains duplicate property names",
+                    ));
+                }
+            }
             Constant::KwNames(names) => {
                 verify_constant_names(code, names.iter().map(|name| name.index()))?;
             }
@@ -505,6 +517,17 @@ fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Ve
                 "MATCH_CLASS requires a ClassPattern constant",
             ));
         }
+        Op::JS_BUILD_OBJECT => {
+            if !matches!(code.consts.get(ins.value(3) as usize), Some(Constant::JsShape(names)) if names.len() as u64 == ins.count())
+            {
+                return Err(error(
+                    code,
+                    pc,
+                    "const",
+                    "JS_BUILD_OBJECT requires a JsShape with C names",
+                ));
+            }
+        }
         Op::BUILD_TEMPLATE => {
             if !matches!(code.consts.get(ins.value(3) as usize), Some(Constant::Template(items)) if items.len() as u64 == u64::from(ins.value(2)) + 1)
             {
@@ -519,7 +542,7 @@ fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Ve
         Op::LOAD_CONST
             if matches!(
                 code.consts.get(ins.value(1) as usize),
-                Some(Constant::Function(_) | Constant::ClassPattern(_) | Constant::KwNames(_))
+                Some(Constant::Function(_) | Constant::ClassPattern(_) | Constant::KwNames(_) | Constant::JsShape(_))
             ) =>
         {
             return Err(error(

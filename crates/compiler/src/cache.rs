@@ -52,7 +52,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -649,6 +649,8 @@ pub enum ConstView<'a> {
     Function(FunctionSpec),
     /// Keyword names of a call.
     KwNames(Records<'a, NameIdx, 4>),
+    /// Ordered property names for a static JavaScript object literal.
+    JsShape(Records<'a, NameIdx, 4>),
     /// A `match` class pattern.
     ClassPattern {
         /// Number of positional sub-patterns.
@@ -927,6 +929,7 @@ impl<'a> UnitView<'a> {
                 ConstView::Code(child) => Constant::Code(child),
                 ConstView::Function(spec) => Constant::Function(spec),
                 ConstView::KwNames(names) => Constant::KwNames(names.collect()),
+                ConstView::JsShape(names) => Constant::JsShape(names.collect()),
                 ConstView::ClassPattern {
                     positional,
                     keywords,
@@ -1531,6 +1534,10 @@ impl Writer {
                     .expect("every intrinsic is listed") as u8);
             }
             Constant::Undefined => self.u8(18),
+            Constant::JsShape(names) => {
+                self.u8(19);
+                self.indices(names.iter().map(|name| name.raw()));
+            }
         }
     }
 }
@@ -1812,6 +1819,7 @@ impl<'a> Reader<'a> {
                 )
             }
             18 => ConstView::Undefined,
+            19 => ConstView::JsShape(self.names(context)?),
             _ => return Err(invalid("bad constant tag")),
         })
     }

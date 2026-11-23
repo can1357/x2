@@ -1250,6 +1250,41 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Build a plain literal from one value window. Reject duplicates before emitting any
+    /// value expressions, so the generic path can preserve overwrite and evaluation order.
+    fn static_object_to(&mut self, props: &'a [ObjectProp], dst: Reg) -> bool {
+        let mut names = Vec::with_capacity(props.len());
+        let mut distinct = std::collections::HashSet::with_capacity(props.len());
+        for prop in props {
+            let ObjectProp::KeyValue { key, .. } = prop else {
+                return false;
+            };
+            let name = match key {
+                PropKey::Ident(name) | PropKey::Str(name) => self.e().name(name),
+                PropKey::Num(value) => self.e().name(&number_key(*value)),
+                PropKey::Private(_) | PropKey::Computed(_) => return false,
+            };
+            if !distinct.insert(name) {
+                return false;
+            }
+            names.push(name);
+        }
+        let shape = self.e().constant(Constant::JsShape(names.into_boxed_slice()));
+        let count = props.len() as u32;
+        let base = if count == 0 { dst } else { self.regs().reserve(count) };
+        for (index, prop) in props.iter().enumerate() {
+            let ObjectProp::KeyValue { key, value, .. } = prop else {
+                unreachable!("static object has only data properties")
+            };
+            self.expr_named(value, base.offset(index as u32), prop_name(key));
+        }
+        self.e().abcx(Op::JS_BUILD_OBJECT, dst, base, Count(count), shape);
+        if count != 0 {
+            self.regs().release_to(base);
+        }
+        true
+    }
+
     #[allow(
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
@@ -1266,6 +1301,9 @@ impl<'a> Cx<'a> {
                     && !is_proto(prop)
             })
             .count();
+        if leading == props.len() && self.static_object_to(props, dst) {
+            return;
+        }
         if leading == 0 {
             self.e().abc(Op::BUILD_DICT, dst, dst, Count(0));
         } else {
