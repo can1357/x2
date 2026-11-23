@@ -1020,6 +1020,9 @@ pub(super) fn define_own(rt: &mut Rt, object: Value, key: Value, requested: &Des
     if let Some(accepted) = super::typed_array::define_own_property(rt, object, key, requested.request())? {
         return Ok(if accepted { Ok(()) } else { Err("Cannot redefine property") });
     }
+    if let Some(outcome) = super::typed_array::define_named(rt, object, key, requested)? {
+        return Ok(outcome);
+    }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
         return define_checked(rt, storage, key, requested);
     }

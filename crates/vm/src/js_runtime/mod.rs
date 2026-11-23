@@ -700,7 +700,7 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
         roots.set(0, obj);
         let out = list::with_capacity(rt, 0)?;
         roots.set(1, out.value(rt));
-        if typed_array::append_own_keys(rt, obj, out)? {
+        if typed_array::append_own_keys(rt, obj, out, enumerable_only)? {
             return Ok(out);
         }
         let class_keys = match function_props::js_function(obj) {

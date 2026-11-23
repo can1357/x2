@@ -1026,18 +1026,47 @@ pub fn typed_array(value: &Value) -> Option<&JsTypedArray> {
 #[repr(C)]
 pub struct JsDataView {
     core: ViewCore,
+    /// The named and symbol-keyed own properties of an exact builtin instance (a dict,
+    /// made on first store), as for typed arrays.
+    expandos: Cell<Value>,
 }
 
 // SAFETY: as for `JsTypedArray`.
 unsafe impl NativeObject for JsDataView {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.value(self.core.buffer.get());
+        tracer.value(self.expandos.get());
+    }
+}
+
+impl JsDataView {
+    fn with_core(core: ViewCore) -> Self {
+        Self { core, expandos: Cell::new(Value::UNDEFINED) }
+    }
+
+    /// The expando dict of an exact builtin `DataView`, if any property was stored.
+    pub(crate) fn expandos(&self) -> Option<Gc<Dict>> {
+        Gc::<Dict>::exact(self.expandos.get())
+    }
+
+    /// Publishes the expando dict of the published `DataView` `owner` (this payload).
+    pub(crate) fn set_expandos(&self, rt: &Rt, owner: Value, storage: Gc<Dict>) {
+        if let Some(object) = object_of(owner) {
+            rt.barrier_object(object);
+        }
+        self.expandos.set(storage.value(rt));
     }
 }
 
 /// The `DataView` payload of `value`, if it is one.
 pub fn data_view(value: &Value) -> Option<&JsDataView> {
     native::get::<JsDataView>(value)
+}
+
+/// The payload of `value` when it is an exact builtin `DataView` (not a subclass instance).
+pub fn builtin_data_view<'a>(rt: &Rt, value: &'a Value) -> Option<&'a JsDataView> {
+    let view = data_view(value)?;
+    (type_rt(rt, &JS_DATA_VIEW_TYPE) == Some(rt.type_of(*value))).then_some(view)
 }
 
 /// The bytes a typed array or `DataView` views, for native code (`bun:ffi`): the first byte

@@ -1259,6 +1259,9 @@ fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<
     if let super::native_props::Own::Present(property) = super::native_props::own(rt, obj, key)? {
         return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::TRUE)) };
     }
+    if let Some(Some(property)) = super::typed_array::own_named(rt, obj, key)? {
+        return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::TRUE)) };
+    }
     if let Some(proto) = super::iterators::instance_proto(rt, obj) {
         return lookup_chain(rt, proto, obj, key, read);
     }
@@ -1569,7 +1572,11 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
     if let Some(items) = super::js_array(rt, obj) {
         return super::array_props::set(rt, items, key, val);
     }
-    if is_primitive(obj) || symbols::is_symbol(rt, obj) || super::native_props::set(rt, obj, key, val)? {
+    if is_primitive(obj)
+        || symbols::is_symbol(rt, obj)
+        || super::native_props::set(rt, obj, key, val)?
+        || super::typed_array::set_symbol_property(rt, obj, key, val)?
+    {
         return Ok(());
     }
     if super::class_prototype::set_property(rt, obj, key, val)? {

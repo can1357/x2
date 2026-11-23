@@ -145,10 +145,10 @@ fn construct(rt: &mut Rt, args: &[Value]) -> PyResult<ViewPlan> {
 fn view_new(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).ok_or_else(|| type_error(rt, "DataView.__new__ expects a class"))?;
     if registered(rt, &JS_DATA_VIEW_TYPE)? != class {
-        return native::alloc(rt, class, JsDataView { core: ViewCore::pending(DATA_VIEW_KIND) });
+        return native::alloc(rt, class, JsDataView::with_core(ViewCore::pending(DATA_VIEW_KIND)));
     }
     let plan = construct(rt, args)?;
-    native::alloc(rt, class, JsDataView { core: ViewCore::new(DATA_VIEW_KIND, 0, plan) })
+    native::alloc(rt, class, JsDataView::with_core(ViewCore::new(DATA_VIEW_KIND, 0, plan)))
 }
 
 /// `DataView.__init__`: runs the base constructor of a pending subclass instance once.
