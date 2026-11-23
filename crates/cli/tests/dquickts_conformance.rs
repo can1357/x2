@@ -432,6 +432,15 @@ fn builtin_bigint() {
     run_fixtures(&["test_bigint.js"], Expect::Exit0);
 }
 
+#[test]
+fn baseline_bigint_branch_equality() {
+    run_fixtures_in(
+        &["focused/bigint-branch.js"],
+        Expect::Ok,
+        &[&["--jit=off", "--baseline=always"]],
+    );
+}
+
 /// `test_builtin.js`: the other built-in objects.
 #[test]
 fn builtin_runtime() {

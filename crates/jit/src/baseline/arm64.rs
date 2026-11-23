@@ -1705,6 +1705,16 @@ impl Compiler<'_, '_> {
             self.asm.b_cond(Cond::Eq, leaf);
             self.asm.imm(X16, BIGINT_HI);
             self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, leaf);
+            // JS BigInts wrap their integer payload in a generic native object.
+            self.asm.imm(X16, HEAP_HI);
+            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, unequal);
+            self.asm
+                .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
+            self.asm.mem(IntMem::Ldrb, X2, X2, HDR_KIND);
+            self.asm
+                .put(a::cmp_imm(W, X2, ObjKind::Native as u32, false));
             self.asm.b_cond(Cond::Ne, unequal);
             self.asm.bind(leaf);
             self.call_leaf(js::strict_eq as *const ());

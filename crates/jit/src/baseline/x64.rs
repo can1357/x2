@@ -1709,6 +1709,13 @@ impl Compiler<'_, '_> {
             self.asm.cmpi(RDX, STR_HI);
             self.asm.jcc(Cond::E, leaf);
             self.asm.cmpi(RDX, BIGINT_HI);
+            self.asm.jcc(Cond::E, leaf);
+            // JS BigInts wrap their integer payload in a generic native object.
+            self.asm.cmpi(RDX, HEAP_HI);
+            self.asm.jcc(Cond::Ne, unequal);
+            self.asm.payload(RDX, RAX);
+            self.asm.ldb(RDX, RDX, HDR_KIND);
+            self.asm.cmpi32(RDX, ObjKind::Native as u32);
             self.asm.jcc(Cond::Ne, unequal);
             self.asm.bind(leaf);
             self.asm.mov(RDI, RAX);
