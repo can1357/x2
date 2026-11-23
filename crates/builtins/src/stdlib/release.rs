@@ -189,6 +189,12 @@ impl NativeMutex {
         owner != 0 && owner == unsafe { VmThread::from_rt(rt) }.thread_serial()
     }
 
+    /// Tests the lock without taking it. While the caller keeps the GIL and runs no
+    /// callbacks, nobody can acquire a lock observed to be free.
+    pub fn is_free(&self) -> bool {
+        self.word.get() == FREE
+    }
+
     /// Takes the lock if it is free.
     pub fn try_lock(&self, rt: &mut Rt) -> Option<NativeGuard<'_>> {
         if self.word.get() != FREE {

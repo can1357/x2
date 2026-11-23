@@ -5,9 +5,10 @@ mod position;
 
 struct Text {
     buffer: Cell<Value>,
-    /// CPython's cached raw stream: an exact `FileIO` under an exact buffered `buffer` at
-    /// construction, whose own state answers the `closed` checks of an exact wrapper.
+    /// CPython's cached FileIO, or the identity of an exact BufferedWriter's BytesIO.
+    /// The latter is non-owning: reinitializing the writer may replace that raw object.
     raw: Cell<Value>,
+    raw_is_bytes: Cell<bool>,
     encoder: Cell<Value>,
     native: Cell<codec::Native>,
     write_newline: Cell<&'static [u8]>,
@@ -48,9 +49,11 @@ struct Text {
 // No destructor calls Python or touches another GC object.
 unsafe impl native::NativeObject for Text {
     fn trace(&self, tracer: &mut gc::Tracer) {
+        if !self.raw_is_bytes.get() {
+            tracer.value(self.raw.get());
+        }
         for value in [
             self.buffer.get(),
-            self.raw.get(),
             self.encoder.get(),
             self.decoder.get(),
             self.encoding.get(),
@@ -115,9 +118,11 @@ fn ready(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn open(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let buffer = ready(rt, this)?;
-    let raw = state(&this).raw.get();
+    let stream = state(&this);
+    let raw = stream.raw.get();
     // SAFETY: installed methods receive the runtime embedded in a live VmThread.
     let closed = if !raw.is_none()
+        && !stream.raw_is_bytes.get()
         && unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER)
     {
         super::super::file::closed(rt, raw)?.as_bool()
@@ -131,26 +136,28 @@ fn open(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(buffer)
 }
 
-/// The raw stream CPython caches for `closed` checks: the `raw` of an exact buffered
-/// reader, writer or random-access stream when that is an exact `FileIO`, else `None`.
-fn file_raw(rt: &mut Rt, buffer: Value) -> PyResult<Value> {
+/// Cache exact FileIO for ordinary `closed` checks and exact writer/BytesIO for direct writes.
+fn cached_raw(rt: &mut Rt, buffer: Value) -> PyResult<(Value, bool)> {
     // SAFETY: installed methods receive the runtime embedded in a live VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    if !(vm.is_registered_exact(buffer, &super::super::BUFFERED_READER)
-        || vm.is_registered_exact(buffer, &super::super::BUFFERED_WRITER)
-        || vm.is_registered_exact(buffer, &super::super::BUFFERED_RANDOM))
+    let writer = vm.is_registered_exact(buffer, &super::super::BUFFERED_WRITER);
+    if !writer
+        && !vm.is_registered_exact(buffer, &super::super::BUFFERED_READER)
+        && !vm.is_registered_exact(buffer, &super::super::BUFFERED_RANDOM)
     {
-        return Ok(Value::NONE);
+        return Ok((Value::NONE, false));
     }
     let Some(raw) = optional_attr(rt, buffer, "raw")? else {
-        return Ok(Value::NONE);
+        return Ok((Value::NONE, false));
     };
     // SAFETY: as above.
     let vm = unsafe { VmThread::from_rt(rt) };
-    Ok(if vm.is_registered_exact(raw, &super::super::FILE_IO) {
-        raw
+    Ok(if writer && vm.is_registered_exact(raw, &super::super::BYTES_IO) {
+        (raw, true)
+    } else if vm.is_registered_exact(raw, &super::super::FILE_IO) {
+        (raw, false)
     } else {
-        Value::NONE
+        (Value::NONE, false)
     })
 }
 
@@ -175,6 +182,7 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
         Text {
             buffer: Cell::new(Value::NONE),
             raw: Cell::new(Value::NONE),
+            raw_is_bytes: Cell::new(false),
             encoder: Cell::new(Value::NONE),
             native: Cell::new(codec::Native::None),
             write_newline: Cell::new(b"\n"),
@@ -357,9 +365,10 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     let value = call_method(rt, buffer, "seekable", &[])?;
     let seekable = number::truthy(rt, value)?;
     let read1 = optional_attr(rt, buffer, "read1")?.is_some();
-    let raw = file_raw(rt, buffer)?;
+    let (raw, raw_is_bytes) = cached_raw(rt, buffer)?;
     state(&this).buffer.set(buffer);
     state(&this).raw.set(raw);
+    state(&this).raw_is_bytes.set(raw_is_bytes);
     state(&this).readable.set(readable);
     state(&this).writable.set(writable);
     state(&this).seekable.set(seekable);
@@ -654,13 +663,46 @@ fn read_chunk(rt: &mut Rt, this: Value, size_hint: usize) -> PyResult<bool> {
 }
 
 fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
-    if state(&this).pending.borrow().is_empty() {
+    let stream = state(&this);
+    if stream.pending.borrow().is_empty() {
         return Ok(());
     }
-    let stream = state(&this);
-    let mut data = core::mem::take(&mut *stream.pending.borrow_mut());
-    // Keep ordinary chunk storage across flushes, but release oversized single writes.
+    let buffer = stream.buffer.get();
+    if let Some(writer) = native_flush(rt, stream, &buffer) {
+        return flush_native(rt, this, stream, writer);
+    }
+    let data = core::mem::take(&mut *stream.pending.borrow_mut());
     let value = bytes::from_bytes(rt, &data);
+    recycle_pending(rt, this, stream, data)?;
+    call_method(rt, stream.buffer.get(), "write", &[value?])?;
+    Ok(())
+}
+
+fn native_flush<'a>(
+    rt: &Rt,
+    stream: &Text,
+    writer: &'a Value,
+) -> Option<super::super::buffered::PlainWrite<'a>> {
+    if !stream.raw_is_bytes.get() {
+        return None;
+    }
+    super::super::buffered::plain_write(rt, writer, stream.raw.get())
+}
+
+fn flush_native(
+    rt: &mut Rt,
+    this: Value,
+    stream: &Text,
+    writer: super::super::buffered::PlainWrite<'_>,
+) -> PyResult<()> {
+    let data = core::mem::take(&mut *stream.pending.borrow_mut());
+    let result = writer.write(rt, &data);
+    recycle_pending(rt, this, stream, data)?;
+    result
+}
+
+fn recycle_pending(rt: &mut Rt, this: Value, stream: &Text, mut data: Vec<u8>) -> PyResult<()> {
+    // Keep ordinary chunk storage across flushes, but release oversized single writes.
     if data.capacity() <= stream.chunk_size.get().saturating_mul(2)
         && stream.pending.borrow().capacity() == 0
     {
@@ -669,11 +711,7 @@ fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
     } else {
         drop(data);
     }
-    super::super::sync_payload::<Text>(rt, this)?;
-    let value = value?;
-    let buffer = state(&this).buffer.get();
-    call_method(rt, buffer, "write", &[value])?;
-    Ok(())
+    super::super::sync_payload::<Text>(rt, this)
 }
 
 fn check_readable(rt: &mut Rt, this: Value) -> PyResult<()> {
@@ -1049,11 +1087,10 @@ fn exact_sink(rt: &mut Rt, this: Value) -> bool {
     }
 }
 
-/// Whether `stream` appends `growth` more bytes of ASCII to its pending buffer as they are: a
-/// natively encoded text layer (no newline translation, line buffering, write-through or
-/// decoder state to reset) with room below its chunk size, so that nothing flushes.
-fn pair_room(stream: &Text, growth: usize) -> bool {
-    stream.initialized.get()
+/// Whether two ASCII writes take the native text path without translating or running a codec.
+fn pair_ready(stream: &Text) -> bool {
+    stream.lock.is_free()
+        && stream.initialized.get()
         && !stream.detached.get()
         && stream.writable.get()
         && stream.native.get() != codec::Native::None
@@ -1061,12 +1098,15 @@ fn pair_room(stream: &Text, growth: usize) -> bool {
         && !stream.line_buffering.get()
         && !stream.write_through.get()
         && stream.decoder.get().is_none()
-        && stream
-            .pending
-            .borrow()
-            .len()
-            .checked_add(growth)
-            .is_some_and(|len| len < stream.chunk_size.get())
+}
+
+fn pair_closed(rt: &mut Rt, stream: &Text) -> Option<PyResult<bool>> {
+    let cached = if stream.raw_is_bytes.get() {
+        stream.raw.get()
+    } else {
+        Value::NONE
+    };
+    super::super::buffered::plain_writer_closed(rt, stream.buffer.get(), cached)
 }
 
 /// Whether [`exact_write_pair`] would append `text` and `end` to `this` now (its tests,
@@ -1083,17 +1123,18 @@ pub fn exact_pair_fits(
     let Some(stream) = native::get::<Text>(&this) else {
         return false;
     };
+    if !pair_ready(stream) || !matches!(pair_closed(rt, stream), Some(Ok(false))) {
+        return false;
+    }
     let growth = string::len(text).saturating_add(string::len(end));
-    pair_room(stream, growth)
-        && matches!(
-            super::super::buffered::plain_writer_closed(rt, stream.buffer.get()),
-            Some(Ok(false))
-        )
+    let chunk = stream.chunk_size.get();
+    let len = stream.pending.borrow().len();
+    len.saturating_add(growth) < chunk
+        || (string::len(end) < chunk && native_flush(rt, stream, &stream.buffer.get()).is_some())
 }
 
 /// Writes two ASCII strings to a native buffered sink (UTF-8, Latin-1 or ASCII: the same
-/// bytes) without a callback or flush.
-/// Declines before appending either string if the separate writes could flush or run Python.
+/// bytes) without a callback. Declines before appending if a required flush could run Python.
 pub fn exact_write_pair(
     rt: &mut Rt,
     this: Value,
@@ -1104,31 +1145,112 @@ pub fn exact_write_pair(
         return None;
     }
     let (text, end) = (string::narrow_units(&text)?, string::narrow_units(&end)?);
-    let stream = native::get::<Text>(&this)?;
-    let _held = stream.lock.try_lock(rt)?;
-    let growth = text.len().checked_add(end.len())?;
-    if !pair_room(stream, growth) {
+    write_ascii_pair(rt, this, text.len(), end, |out| {
+        // SAFETY: write_ascii_pair provides text.len() independent writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
+    })
+}
+
+/// Writes an ASCII compact string plan and a newline, without allocating a string.
+pub fn exact_write_plan(
+    rt: &mut Rt,
+    this: Value,
+    items: &[Value],
+    values: &[Value],
+) -> Option<PyResult<Value>> {
+    if !exact_sink(rt, this) {
         return None;
     }
-    match super::super::buffered::plain_writer_closed(rt, stream.buffer.get())? {
+    let plan = objects::format::AsciiPlan::new(rt, items, values)?;
+    write_ascii_pair(rt, this, plan.byte_len(), b"\n", |out| {
+        // SAFETY: write_ascii_pair provides plan.byte_len() independent writable bytes
+        // and the original plan and values remain live during this call.
+        unsafe { plan.write(out) };
+    })
+}
+
+fn write_ascii_pair(
+    rt: &mut Rt,
+    this: Value,
+    first_len: usize,
+    end: &[u8],
+    write_first: impl FnOnce(*mut u8),
+) -> Option<PyResult<Value>> {
+    let stream = native::get::<Text>(&this)?;
+    let growth = first_len.checked_add(end.len())?;
+    if !pair_ready(stream) {
+        return None;
+    }
+    match pair_closed(rt, stream)? {
         Ok(false) => {}
         Ok(true) => return Some(Err(closed_error(rt))),
         Err(raised) => return Some(Err(raised)),
     }
-    let grew = {
-        let mut pending = stream.pending.borrow_mut();
-        let capacity = pending.capacity();
-        pending.try_reserve(growth).ok()?;
-        pending.extend_from_slice(text);
-        pending.extend_from_slice(end);
-        pending.capacity() != capacity
-    };
-    clear_read(this);
-    Some(if grew {
-        super::super::sync_payload::<Text>(rt, this).map(|()| Value::NONE)
+    let mut pending = stream.pending.borrow_mut();
+    let len = pending.len();
+    let full_len = len.checked_add(growth)?;
+    let chunk = stream.chunk_size.get();
+    let flush_first = len + first_len >= chunk;
+    let buffer = stream.buffer.get();
+    let writer = if full_len >= chunk {
+        if flush_first && end.len() >= chunk {
+            return None;
+        }
+        Some(native_flush(rt, stream, &buffer)?)
     } else {
+        None
+    };
+    let append = if flush_first { first_len } else { growth };
+    let capacity = pending.capacity();
+    if append > capacity - len {
+        pending.try_reserve(append).ok()?;
+    }
+    // SAFETY: the reservation provides append bytes. The first writer and the
+    // independent suffix (if not flushed separately) initialize that entire region.
+    unsafe {
+        let out = pending.as_mut_ptr().add(len);
+        write_first(out);
+        if !flush_first {
+            let tail = out.add(first_len);
+            if let [byte] = *end {
+                tail.write(byte);
+            } else {
+                core::ptr::copy_nonoverlapping(end.as_ptr(), tail, end.len());
+            }
+        }
+        pending.set_len(len + append);
+    }
+    let grew = pending.capacity() != capacity;
+    drop(pending);
+    Some((|| {
+        if grew {
+            super::super::sync_payload::<Text>(rt, this)?;
+        }
+        if let Some(writer) = writer {
+            flush_native(rt, this, stream, writer)?;
+        }
+        if stream.has_read.get() || stream.snapshot_valid.get() {
+            clear_read(this);
+        }
+        // The two calls to write have separate chunk boundaries: when the first
+        // caused a flush, the suffix is queued in the now-empty text layer.
+        if flush_first && !end.is_empty() {
+            let grew = {
+                let mut pending = stream.pending.borrow_mut();
+                let capacity = pending.capacity();
+                if end.len() > capacity && pending.try_reserve(end.len()).is_err() {
+                    drop(pending);
+                    return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+                }
+                pending.extend_from_slice(end);
+                pending.capacity() != capacity
+            };
+            if grew {
+                super::super::sync_payload::<Text>(rt, this)?;
+            }
+        }
         Ok(Value::NONE)
-    })
+    })())
 }
 
 fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {

@@ -11,7 +11,11 @@ use vm::VmThread;
 
 static PRINT: MethodDef = MethodDef::method("print", NativeFn::Keywords(print))
     .with_trace(trace_print)
-    .with_probe(probe_print);
+    .with_probe(probe_print)
+    .with_trace_plan(objects::typeobj::TracePlan {
+        keyword: "file",
+        write: crate::stdlib::io::exact_write_plan,
+    });
 static INPUT: MethodDef = MethodDef::method("input", NativeFn::Keywords(input));
 
 /// Installs the dedicated flush hook, which runs after shutdown finalizers.
@@ -24,6 +28,8 @@ pub fn register_stdio_flush(vm: &mut VmThread) {
 pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
     crate::stdlib::locale::startup_locale(vm);
     let _ = vm::program::LINE_EDITOR.set(interactive_line);
+    let file_keyword = intern::intern_static(&mut vm.rt, "file")?;
+    vm.rt.shared_mut().consts.print_file_keyword = file_keyword;
     module::native(&mut vm.rt, builtins, &PRINT)?;
     module::native(&mut vm.rt, builtins, &INPUT)?;
     crate::stdlib::io::install_builtins_open(vm, builtins)?;
@@ -165,7 +171,7 @@ fn traced_print(rt: &mut Rt, args: &[Value], names: Value) -> Option<(Gc<Str>, V
             let &[key] = tuple::as_slice(&keys) else {
                 return None;
             };
-            if !module::name_is(key, "file") {
+            if key != rt.shared().consts.print_file_keyword && !module::name_is(key, "file") {
                 return None;
             }
             (text, file)

@@ -64,6 +64,7 @@ struct Buffered {
     /// The raw stream is an exact `FileIO` (CPython's `fast_closed_checks`): its closed check
     /// runs no Python, so the window-only paths need none.
     raw_file: Cell<bool>,
+    raw_bytes: Cell<bool>,
     /// CPython's `ENTER_BUFFERED` lock: held across raw calls, which may release the GIL.
     lock: NativeMutex,
     repr_busy: Cell<bool>,
@@ -307,6 +308,7 @@ fn allocate(rt: &mut Rt, class: Value, kind: Kind) -> PyResult<Value> {
             detached: Cell::new(false),
             live: Cell::new(false),
             raw_file: Cell::new(false),
+            raw_bytes: Cell::new(false),
             lock: NativeMutex::new(),
             repr_busy: Cell::new(false),
             finalizing: Cell::new(false),
@@ -448,8 +450,9 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     let owner = Gc::<native::Native>::downcast(this).expect("native owner");
     state(&this).raw.set(rt, owner, raw);
     // SAFETY: `_io` entry points run only inside a VmThread, whose Rt is its first field.
-    let raw_file = unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &super::FILE_IO);
-    state(&this).raw_file.set(raw_file);
+    let vm = unsafe { VmThread::from_rt(rt) };
+    state(&this).raw_file.set(vm.is_registered_exact(raw, &super::FILE_IO));
+    state(&this).raw_bytes.set(vm.is_registered_exact(raw, &super::BYTES_IO));
     if capacity <= 0 {
         return Err(rt.raise(Exc::ValueError, "buffer size must be strictly positive"));
     }
@@ -1970,24 +1973,114 @@ fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
     raw_closed(rt, raw)
 }
 
-/// Checks the exact native writer chain without invoking a raw object's property.
-pub(super) fn plain_writer_closed(rt: &mut Rt, value: Value) -> Option<PyResult<bool>> {
-    // SAFETY: built-in I/O runs on an Rt in a live VmThread.
-    let vm = unsafe { VmThread::from_rt(rt) };
-    if !vm.is_registered_exact(value, &BUFFERED_WRITER) {
+/// An exact buffered writer whose native window can accept TextIOWrapper's bytes.
+pub(super) struct PlainWrite<'a> {
+    stream: &'a Buffered,
+    writer: Value,
+    raw: Value,
+}
+
+impl PlainWrite<'_> {
+    /// Equivalent to write_window for a writer at the end of its window. The preflight
+    /// holds only while the GIL stays held and no Python runs.
+    pub(super) fn write(self, rt: &mut Rt, data: &[u8]) -> PyResult<()> {
+        let s = self.stream;
+        if s.buffer.borrow().is_empty() {
+            let window = take_window(s.capacity.get())
+                .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+            *s.buffer.borrow_mut() = window;
+            super::sync_payload::<Buffered>(rt, self.writer)?;
+        }
+        let capacity = s.capacity.get();
+        let mut pos = s.write_end.get().unwrap_or(0);
+        let through = data.len() >= capacity;
+        if through || data.len() > capacity - pos {
+            if pos != 0 {
+                super::memory::bytes_write_direct(rt, self.raw, &s.buffer.borrow()[..pos])?;
+                advanced(self.writer, pos);
+            }
+            s.write_start.set(0);
+            s.write_end.set(None);
+            s.pos.set(0);
+            s.raw_pos.set(0);
+            pos = 0;
+        }
+        if through {
+            super::memory::bytes_write_direct(rt, self.raw, data)?;
+            advanced(self.writer, data.len());
+        } else {
+            s.buffer.borrow_mut()[pos..pos + data.len()].copy_from_slice(data);
+            pos += data.len();
+        }
+        s.write_end.set(Some(pos));
+        s.pos.set(pos);
+        s.raw_pos.set(0);
+        s.blocking_errno.set(0);
+        Ok(())
+    }
+}
+
+/// Preflights the callback-free subset of BufferedWriter(BytesIO). Existing dictionaries,
+/// an exported raw stream, a pending poll, or an unusual window goes through normal I/O.
+pub(super) fn plain_write<'a>(
+    rt: &Rt,
+    writer: &'a Value,
+    cached_bytes: Value,
+) -> Option<PlainWrite<'a>> {
+    let s = native::get::<Buffered>(writer)?;
+    let raw = s.raw.get();
+    if raw != cached_bytes
+        || !s.raw_bytes.get()
+        || !s.initialized.get()
+        || !s.live.get()
+        || !s.lock.is_free()
+        || s.read_end.get().is_some()
+        || s.write_start.get() != 0
+        || s.write_end
+            .get()
+            .is_some_and(|end| s.raw_pos.get() != 0 || end != s.pos.get())
+        || rt.thread().pending_poll() != 0
+        || objects::attrs::existing_dict(rt, *writer).is_some()
+        || objects::attrs::existing_dict(rt, raw).is_some()
+        || !super::memory::bytes_direct_writable(raw)
+    {
         return None;
     }
+    Some(PlainWrite {
+        stream: s,
+        writer: *writer,
+        raw,
+    })
+}
+
+/// Checks the exact native writer chain without invoking a raw object's property.
+pub(super) fn plain_writer_closed(
+    rt: &mut Rt,
+    value: Value,
+    cached_bytes: Value,
+) -> Option<PyResult<bool>> {
     let stream = native::get::<Buffered>(&value)?;
     if !stream.initialized.get() {
         return None;
     }
     let raw = stream.raw.get();
-    if !vm.is_registered_exact(raw, &super::BYTES_IO)
-        && !vm.is_registered_exact(raw, &super::FILE_IO)
-    {
+    // Text cached this only for an exact BufferedWriter/BytesIO pair. The raw identity
+    // must still match: the underlying writer can be reinitialized or detached.
+    if !cached_bytes.is_none() && raw == cached_bytes && stream.raw_bytes.get() {
+        return Some(Ok(super::memory::bytes_closed_direct(raw)?));
+    }
+    // SAFETY: built-in I/O runs on an Rt in a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm.is_registered_exact(value, &BUFFERED_WRITER) {
         return None;
     }
-    Some(raw_closed(rt, raw).map(Value::as_bool))
+    if vm.is_registered_exact(raw, &super::BYTES_IO) {
+        Some(super::memory::bytes_closed(rt, raw).map(Value::as_bool))
+    } else if vm.is_registered_exact(raw, &super::FILE_IO) {
+        Some(super::file::closed(rt, raw).map(Value::as_bool))
+    } else {
+        None
+    }
 }
 
 fn raw_get(_: &mut Rt, this: Value) -> PyResult<Value> {

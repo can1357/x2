@@ -417,6 +417,11 @@ pub(super) fn bytes_closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
     super::validate_payload::<BytesIo>(rt, this)?;
     Ok(Value::from_bool(binary(&this).closed.get()))
 }
+
+/// Reads a known BytesIO payload without looking up its type or invoking Python.
+pub(super) fn bytes_closed_direct(this: Value) -> Option<bool> {
+    Some(native::get::<BytesIo>(&this)?.closed.get())
+}
 fn bytes_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     unexported(rt, this)?;
     let stream = binary(&this);
@@ -678,6 +683,23 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value, from_frame: bool) -> PyR
     }
     int::from_i64(rt, length as i64)
 }
+/// Whether an exact BytesIO can accept a raw native slice without exporting or collecting.
+pub(super) fn bytes_direct_writable(this: Value) -> bool {
+    native::get::<BytesIo>(&this)
+        .is_some_and(|s| !s.closed.get() && s.storage.exports.active() == 0)
+}
+
+/// Writes an independent slice after `bytes_direct_writable` has preflighted the stream.
+pub(super) fn bytes_write_direct(rt: &mut Rt, this: Value, data: &[u8]) -> PyResult<()> {
+    let stream = binary(&this);
+    let capacity = stream.storage.data.borrow().capacity();
+    let result = bytes_write_span::<false>(stream, data);
+    if stream.storage.data.borrow().capacity() != capacity {
+        super::sync_payload::<BytesIo>(rt, this)?;
+    }
+    result.map_err(|error| write_error(rt, error))
+}
+
 fn write_error(rt: &mut Rt, (exception, message): (Exc, &'static str)) -> objects::Raised {
     if message.is_empty() {
         rt.raise(exception, ErrArg::Empty)

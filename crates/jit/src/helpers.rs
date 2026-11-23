@@ -54,6 +54,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
+const CORE_COUNT: usize = STR_PLAN_WRITE.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -592,6 +593,8 @@ pub const BYTES_SLICE_ADD: CallId = CallId(125);
 pub const LIST_FILL_SLICE: CallId = CallId(126);
 /// Repeat an exact list by a small integer, or return `MISSING` to retry.
 pub const LIST_REPEAT: CallId = CallId(127);
+/// Consume a compact string plan in a guarded builtin's direct sink.
+pub const STR_PLAN_WRITE: CallId = CallId(128);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -1617,6 +1620,13 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             &[TH, VL, VL],
             IrType::VAL,
             Effects::ALLOC,
+        ),
+        entry(
+            "str_plan_write",
+            str_plan_write as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
         ),
     ]
 }
@@ -2663,6 +2673,52 @@ unsafe extern "C" fn str_plan(
     // A native-stack array: the conservative scan keeps the values alive.
     let values = [p0, p1, p2, p3];
     format::build_plan(rt, items, &values).map_or(unbound, to_abi)
+}
+
+/// The compact plan sink for a builtin called with one particular keyword.
+pub(super) fn plan_sink(callee: Value, names: Value) -> Option<objects::typeobj::TracePlan> {
+    let NativeEntry::Bound { def, .. } = descr::native_entry(callee)? else {
+        return None;
+    };
+    let sink = def.trace_plan?;
+    let names = Gc::<Tuple>::exact(names)?;
+    let &[key] = tuple::as_slice(&names) else {
+        return None;
+    };
+    let key = Gc::<Str>::exact(key)?;
+    (string::narrow_units(&key)? == sink.keyword.as_bytes()).then_some(sink)
+}
+
+/// [`STR_PLAN_WRITE`]. On refusal, the side exit materializes the exact text
+/// from its `VSTR` snapshot and executes the original call.
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn str_plan_write(
+    th: *mut Thread,
+    plan: Value,
+    p0: Value,
+    p1: Value,
+    callee: Value,
+    file: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let missing = Value::MISSING.to_bits();
+    if tool_active(rt) || vm::tracemalloc::is_tracing() {
+        return missing;
+    }
+    let Some(sink) = descr::native_def(callee).and_then(|def| def.trace_plan) else {
+        return missing;
+    };
+    let Some(plan) = Gc::<Tuple>::exact(plan) else {
+        return missing;
+    };
+    let items = tuple::as_slice(&plan);
+    if items.len() > STR_PLAN_ITEMS {
+        return missing;
+    }
+    (sink.write)(rt, file, items, &[p0, p1]).map_or(missing, to_abi)
 }
 
 /// [`STR_PLAN_LEN`].
@@ -4312,6 +4368,7 @@ mod tests {
             (BYTES_SLICE_ADD, "bytes_slice_add"),
             (LIST_FILL_SLICE, "list_fill_slice"),
             (LIST_REPEAT, "list_repeat"),
+            (STR_PLAN_WRITE, "str_plan_write"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

@@ -1,6 +1,6 @@
-//! Turn a completed loop's nonescaping `str_plan` into a length calculation. Keep a
-//! snapshot-only recipe for its exact string: a named local, or several aliases of it,
-//! can outlive `len`, including on the back edge. Incomplete traces retain the real calls.
+//! Specialize a completed loop's nonescaping `str_plan` for length or a native sink.
+//! Keep a snapshot-only recipe for its exact string so an exit can recover every alias.
+//! Incomplete traces retain the real calls.
 
 use abi::{Kind, Value};
 use objects::Gc;
@@ -49,8 +49,35 @@ fn uses(ins: IrIns, r: IrRef) -> bool {
     (info.op1 == Operand::Ref && ins.ref1() == r) || (info.op2 == Operand::Ref && ins.ref2() == r)
 }
 
-/// A boxed plan result followed only by its error, refusal and unbox guards. All uses of
-/// the typed string are lengths or snapshots; even a use by a later plan is an escape.
+fn plan_source(ir: &IrBuf, text: IrRef) -> Option<IrRef> {
+    let unbox = ir.get(text)?;
+    if unbox.op() != IrOp::UNBOX || unbox.t.base() != IrType::STR {
+        return None;
+    }
+    let call = unbox.ref1();
+    let build = ir.ins(call);
+    (build.op() == IrOp::CALLA && build.op2 == helpers::STR_PLAN.0).then_some(call)
+}
+
+pub(super) fn is_plan_string(ir: &IrBuf, text: IrRef) -> bool {
+    plan_source(ir, text)
+        .and_then(|call| sink_args(ir, call))
+        .is_some()
+}
+
+/// Both backends can pass the thread, plan, two fields, callee and sink in integer registers.
+fn sink_args(ir: &IrBuf, call: IrRef) -> Option<IrRef> {
+    let fourth = ir.ins(call).ref1();
+    let [_, _, _, p2, p3] = crate::ir::sunk::format_args(ir, fourth)?;
+    let none = Some(Value::NONE.to_bits());
+    if ir.const_bits(p2) != none || ir.const_bits(p3) != none {
+        return None;
+    }
+    let third = ir.ins(fourth).ref1();
+    Some(ir.ins(third).ref1())
+}
+
+/// A boxed plan result followed only by its error, refusal and unbox guards.
 struct Candidate {
     call: IrRef,
     text: IrRef,
@@ -58,16 +85,9 @@ struct Candidate {
     lengths: Vec<IrRef>,
 }
 
-fn candidate(ir: &IrBuf, text: IrRef) -> Option<Candidate> {
-    let unbox = ir.ins(text);
-    if unbox.op() != IrOp::UNBOX || unbox.t.base() != IrType::STR {
-        return None;
-    }
-    let call = unbox.ref1();
+fn candidate(ir: &IrBuf, text: IrRef, sink_use: Option<IrRef>) -> Option<Candidate> {
+    let call = plan_source(ir, text)?;
     let build = ir.ins(call);
-    if build.op() != IrOp::CALLA || build.op2 != helpers::STR_PLAN.0 {
-        return None;
-    }
     supported(ir, build.ref1())?;
     let err = IrRef(call.0 + 1);
     if ir.op(err) != IrOp::ERRCHK {
@@ -90,8 +110,8 @@ fn candidate(ir: &IrBuf, text: IrRef) -> Option<Candidate> {
                 return None;
             }
         }
-        if uses(ins, text) {
-            if !is_length(ins) {
+        if uses(ins, text) && Some(r) != sink_use {
+            if sink_use.is_some() || !is_length(ins) {
                 return None;
             }
             lengths.push(r);
@@ -173,6 +193,60 @@ impl Candidate {
     }
 }
 
+/// Fold a sole native use into the plan. Reuse its last two CARG cells to
+/// append the guarded callee and the file to the plan's original CARG chain.
+fn lower_sink(ir: &mut IrBuf, call: IrRef) -> Option<()> {
+    let ins = ir.ins(call);
+    if ins.op() != IrOp::CALLS || ins.op2 != helpers::TRACE_NATIVE.0 {
+        return None;
+    }
+    let tail = ins.ref1();
+    let tail_cell = ir.get(tail)?;
+    let file = tail_cell.ref1();
+    let file_cell = ir.get(file)?;
+    let text_arg = file_cell.ref1();
+    let text_cell = ir.get(text_arg)?;
+    let names = ir.get(text_cell.ref1())?;
+    if [tail_cell, file_cell, text_cell, names]
+        .iter()
+        .any(|i| i.op() != IrOp::CARG)
+        || ir.const_bits(tail_cell.ref2()) != Some(Value::MISSING.to_bits())
+    {
+        return None;
+    }
+    let callee = names.ref1();
+    helpers::plan_sink(
+        Value::from_bits(ir.const_bits(callee)?),
+        Value::from_bits(ir.const_bits(names.ref2())?),
+    )?;
+    let plan = candidate(ir, text_cell.ref2(), Some(text_arg))?;
+    let sink_args = sink_args(ir, plan.call)?;
+    // Do not move the allocation past an operation that can observe its absence.
+    // Other exits in this range can still materialize it from their stack image.
+    if (plan.text.0 + 1..call.0).map(IrRef).any(|r| {
+        let op = ir.op(r);
+        op.is_call() || op.info().side_effect() || matches!(op, IrOp::CALLG | IrOp::POLL)
+    }) {
+        return None;
+    }
+    for (arg, user) in [(text_arg, file), (file, tail), (tail, call)] {
+        if ir.inst_refs().any(|r| r != user && uses(ir.ins(r), arg)) {
+            return None;
+        }
+    }
+
+    let args = ir.ins(plan.call).op1;
+    let nop = IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+    for r in [plan.call, IrRef(plan.call.0 + 1), plan.refused, text_arg] {
+        *ir.ins_mut(r)? = nop;
+    }
+    *ir.ins_mut(plan.text)? = IrIns::new(IrOp::VSTR, IrType::STR, args, 0);
+    *ir.ins_mut(file)? = IrIns::new(IrOp::CARG, IrType::NIL, sink_args.0, callee.0);
+    *ir.ins_mut(tail)? = IrIns::new(IrOp::CARG, IrType::NIL, file.0, file_cell.ref2().0);
+    ir.ins_mut(call)?.op2 = helpers::STR_PLAN_WRITE.0;
+    Some(())
+}
+
 /// Every entry in these snapshots is a value (no inlined frames, image slots or delayed
 /// stores). The plain trace, saved by `close` before this pass, is never rewritten.
 pub(super) fn specialize(ir: &mut IrBuf) -> RecResult<bool> {
@@ -203,9 +277,11 @@ pub(super) fn specialize(ir: &mut IrBuf) -> RecResult<bool> {
     for r in ir.inst_refs() {
         let ins = ir.ins(r);
         if is_length(ins)
-            && let Some(plan) = candidate(ir, ins.ref1())
+            && let Some(plan) = candidate(ir, ins.ref1(), None)
         {
             plan.lower(ir)?;
+            changed = true;
+        } else if lower_sink(ir, r).is_some() {
             changed = true;
         }
     }

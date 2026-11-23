@@ -794,6 +794,15 @@ fn trace_call(
         let site = access::kptr(rec, site)?;
         native_window(rec, helpers::TRACE_CDIRECT, site, callee, &args[..count])?
     } else {
+        let callee = if count == 2
+            && helpers::plan_sink(callee_value, names).is_some()
+            && super::format_length::is_plan_string(rec.ir(), args[0])
+        {
+            guard_identity(rec, callee, callee_value)?;
+            rec.constant(callee_value)?
+        } else {
+            callee
+        };
         let names = rec.constant(names)?;
         native_window(rec, id, callee, names, &args[..count])?
     };

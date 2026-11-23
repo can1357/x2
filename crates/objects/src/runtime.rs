@@ -159,6 +159,8 @@ pub struct Singletons {
     /// A preallocated `MemoryError` instance, so materialising one never allocates (set by
     /// `exceptions::init`).
     pub memory_error: Value,
+    /// Interned `file` keyword for traced `print` (set by the builtins I/O installer).
+    pub print_file_keyword: Value,
 }
 
 impl Singletons {
@@ -170,6 +172,7 @@ impl Singletons {
         latin1_chars: [Value::UNBOUND; 256],
         single_bytes: [Value::UNBOUND; 256],
         memory_error: Value::UNBOUND,
+        print_file_keyword: Value::UNBOUND,
     };
 
     /// Reports every singleton as a root.
@@ -179,6 +182,7 @@ impl Singletons {
             self.empty_bytes,
             self.empty_tuple,
             self.memory_error,
+            self.print_file_keyword,
         ]);
         roots.values(&self.latin1_chars);
         roots.values(&self.single_bytes);

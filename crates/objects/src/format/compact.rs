@@ -515,6 +515,142 @@ pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyRe
     Some(join_pieces(rt, pieces, &arena))
 }
 
+/// A compact plan laid out without allocating a Python object. Text pieces still
+/// refer to the caller's live plan and field values; numeric pieces live on the stack.
+pub struct AsciiPlan {
+    pieces: [MaybeUninit<Piece>; PLAN_PIECES],
+    arena: [u8; PLAN_TEXT],
+    count: usize,
+    length: usize,
+}
+
+impl AsciiPlan {
+    /// Makes an ASCII layout from exact strings and compact immediate integer fields.
+    /// A non-ASCII piece or one that needs the general formatter declines.
+    pub fn new(rt: &Rt, items: &[Value], values: &[Value]) -> Option<Self> {
+        let mut plan = Self {
+            pieces: [const { MaybeUninit::uninit() }; PLAN_PIECES],
+            arena: [0; PLAN_TEXT],
+            count: 0,
+            length: 0,
+        };
+        let mut used = 0;
+        let mut items = items.iter().copied();
+        let mut values = values.iter().copied();
+        while let Some(item) = items.next() {
+            let slot = plan.pieces.get_mut(plan.count)?;
+            let piece = if let Some(text) = Gc::<Str>::exact(item) {
+                Piece::Text(text)
+            } else if item.is_none() {
+                Piece::Text(Gc::<Str>::exact(values.next()?)?)
+            } else {
+                let low = items.next()?;
+                if !item.is_int() || !low.is_int() {
+                    return None;
+                }
+                let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
+                let value = values.next()?;
+                let free = &mut plan.arena[used..];
+                if word == PLAIN_INT && value.is_int() && !digits_limited(rt) {
+                    let n = value.as_int();
+                    let mut work = [0; 20];
+                    let digits = magnitude_ascii(n.unsigned_abs(), &mut work);
+                    let sign = usize::from(n < 0);
+                    if sign != 0 {
+                        *free.first_mut()? = b'-';
+                    }
+                    put_bytes(free.get_mut(sign..sign + digits.len())?, digits);
+                    Piece::Ascii {
+                        at: used,
+                        len: sign + digits.len(),
+                    }
+                } else {
+                    let spec = decode(word);
+                    match length_kind(word)? {
+                        Kind::Str => padded(Gc::<Str>::exact(value)?, &spec),
+                        Kind::Int if value.is_int() && !digits_limited(rt) => {
+                            let mut decimal = [0; 20];
+                            let mut radix = [0; 64];
+                            let number = small_number(value.as_int(), &spec, &mut decimal, &mut radix);
+                            let len = Layout::of(&number, group_of(&spec), &spec)
+                                .render(&number, spec.fill, free)?;
+                            Piece::Ascii { at: used, len }
+                        }
+                        _ => return None,
+                    }
+                }
+            };
+            let length = match piece {
+                Piece::Text(text) if string::is_ascii(text) => string::len(text),
+                Piece::Ascii { at, len } => {
+                    used = at + len;
+                    len
+                }
+                Piece::Padded {
+                    text,
+                    count,
+                    left,
+                    right,
+                    fill,
+                } if string::is_ascii(text) && (fill < 128 || left + right == 0) =>
+                {
+                    count + left + right
+                }
+                _ => return None,
+            };
+            plan.length = plan.length.checked_add(length)?;
+            slot.write(piece);
+            plan.count += 1;
+        }
+        (plan.length <= Value::INT_MAX as usize).then_some(plan)
+    }
+
+    /// Byte length of the ASCII pieces.
+    pub const fn byte_len(&self) -> usize {
+        self.length
+    }
+
+    /// Writes all pieces into the caller's spare storage.
+    ///
+    /// # Safety
+    /// The output points to at least `byte_len()` writable bytes that do not alias
+    /// the plan, and the original plan and field values are still live.
+    pub unsafe fn write(&self, mut out: *mut u8) {
+        // SAFETY: precisely the first `count` pieces were initialized by `new`.
+        let pieces =
+            unsafe { slice::from_raw_parts(self.pieces.as_ptr().cast::<Piece>(), self.count) };
+        for &piece in pieces {
+            // SAFETY: layout validated the ASCII source and exact output length for each piece.
+            unsafe {
+                match piece {
+                    Piece::Text(text) => {
+                        let bytes = string::narrow_units(&text).expect("ASCII plan text");
+                        copy_bytes(bytes.as_ptr(), out, bytes.len());
+                        out = out.add(bytes.len());
+                    }
+                    Piece::Ascii { at, len } => {
+                        copy_bytes(self.arena.as_ptr().add(at), out, len);
+                        out = out.add(len);
+                    }
+                    Piece::Padded {
+                        text,
+                        count,
+                        left,
+                        right,
+                        fill,
+                    } => {
+                        let bytes = string::narrow_units(&text).expect("ASCII plan text");
+                        out.write_bytes(fill as u8, left);
+                        copy_bytes(bytes.as_ptr(), out.add(left), count);
+                        out.add(left + count).write_bytes(fill as u8, right);
+                        out = out.add(left + count + right);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Exact operand kind whose compact word has a length-only implementation.
 pub const fn length_kind(word: u64) -> Option<Kind> {
     let kind = (word >> KIND_SHIFT) & 15;

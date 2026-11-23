@@ -568,6 +568,16 @@ pub struct DictIncrement {
     pub run: fn(&mut Rt, Value, Value) -> Option<PyResult<Value>>,
 }
 
+/// A trace body for a builtin taking one formatted string and one keyword argument.
+#[derive(Clone, Copy, Debug)]
+pub struct TracePlan {
+    /// The required keyword name.
+    pub keyword: &'static str,
+    /// `(rt, keyword value, plan items, field values)`: like `TraceFn`, `None` means
+    /// no observable effect. This body never runs Python or releases the GIL.
+    pub write: fn(&mut Rt, Value, &[Value], &[Value]) -> Option<PyResult<Value>>,
+}
+
 /// Whether a [`TraceFn`] would take this receiver, these arguments and keyword names now.
 ///
 /// It only reads. A recorder asks it once, so that a call its trace body would decline at
@@ -636,6 +646,8 @@ pub struct MethodDef {
     pub trace: Option<TraceFn>,
     /// A typed fast path for the dict increment idiom, not for direct native calls.
     pub dict_increment: Option<DictIncrement>,
+    /// A trace body that consumes a compact string plan without materializing it.
+    pub trace_plan: Option<TracePlan>,
     /// The probe of [`MethodDef::trace`] ([`ProbeFn`]); without one the body is always tried.
     pub probe: Option<ProbeFn>,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
@@ -681,6 +693,7 @@ impl MethodDef {
             intrinsic: None,
             dict_increment: None,
             trace: None,
+            trace_plan: None,
             probe: None,
             data: 0,
         }
@@ -750,6 +763,12 @@ impl MethodDef {
     /// Supplies the implementation to use when calling this native from a trace.
     pub const fn with_trace(mut self, trace: TraceFn) -> Self {
         self.trace = Some(trace);
+        self
+    }
+
+    /// Supplies the fused string-plan implementation for this native builtin.
+    pub const fn with_trace_plan(mut self, plan: TracePlan) -> Self {
+        self.trace_plan = Some(plan);
         self
     }
 
