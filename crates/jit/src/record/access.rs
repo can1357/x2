@@ -20,7 +20,7 @@ use vm::code::AttrCache;
 use vm::function::frame_function;
 use vm::generator::GenState;
 use vm::jit_api::AnchorKind;
-use JsLeaf;
+use vm::js_runtime::JsLeaf;
 use vm::module::{self, Module};
 
 use super::{
