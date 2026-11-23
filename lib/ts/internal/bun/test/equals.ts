@@ -95,8 +95,8 @@ function needsSlowEnumeration(object: Dynamic): boolean {
 }
 
 /** `JSObject::calculatedClassName`: the name of the constructor on the prototype, else
- * "Object". A constructor without a string `name` (x2 does not give classes one yet) stands
- * for itself. */
+ * "Object". A constructor whose `name` is not a string (a class with a `static name` of
+ * another type) stands for itself, so distinct such constructors never compare equal. */
 function className(object: Dynamic): unknown {
     const proto = Object.getPrototypeOf(object);
     if (proto === null || proto === undefined) return "Object";

@@ -19,7 +19,7 @@ import {
     pretty,
     processPromise,
 } from "internal:bun/test/expect-util";
-import { type AsymmetricMatcherInfo, asymmetricMatcher } from "internal:bun/test/format";
+import { type AsymmetricMatcherInfo, asymmetricMatcher, isConstructor } from "internal:bun/test/format";
 import { isProxy } from "internal:types";
 import * as types from "node:util/types";
 
@@ -244,17 +244,6 @@ function anyType(ctor: unknown): AnyType {
             return AnyType.Object;
         default:
             return AnyType.InstanceOf;
-    }
-}
-
-/** `JSValue::isConstructor`. */
-function isConstructor(value: unknown): boolean {
-    if (typeof value !== "function") return false;
-    try {
-        Reflect.construct(String, [], value);
-        return true;
-    } catch {
-        return false;
     }
 }
 

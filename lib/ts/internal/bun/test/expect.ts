@@ -48,7 +48,7 @@ import {
     executeCustomMatcher,
     matcherNameOf,
 } from "internal:bun/test/extend";
-import { inspect } from "internal:bun/test/format";
+import { inspect, isConstructor } from "internal:bun/test/format";
 import { getMockCalls, getMockResults } from "internal:bun/test/mock";
 import { countInlineSnapshot, matchInlineSnapshot, matchSnapshot } from "internal:bun/test/snapshot";
 import { type RunningTest, state } from "internal:bun/test/state";
@@ -607,7 +607,7 @@ matcher("toBeInstanceOf", 1, function (...args) {
     if (args.length < 1) throw invalidArguments("toBeInstanceOf() requires 1 argument");
     countAssertion();
     const expected: Dynamic = args[0];
-    if (!isConstructorValue(expected)) throw new Error(`Expected value must be a function: ${show(expected)}`);
+    if (!isConstructor(expected)) throw new Error(`Expected value must be a function: ${show(expected)}`);
     const value = getValue(st, "toBeInstanceOf", "<green>expected<r>");
     const not = st.flags.not;
     if (isInstanceOf(value, expected) !== not) return undefined;
@@ -621,17 +621,6 @@ matcher("toBeInstanceOf", 1, function (...args) {
         show(value),
     );
 });
-
-/** `JSValue::isConstructor`. */
-function isConstructorValue(value: unknown): boolean {
-    if (typeof value !== "function") return false;
-    try {
-        Reflect.construct(String, [], value);
-        return true;
-    } catch {
-        return false;
-    }
-}
 
 matcher("toBeObject", 0, function () {
     const st = stateOf(this, "toBeObject");
@@ -1969,25 +1958,10 @@ defineMethod(
     },
     1,
 );
-/**
- * Defines a static getter of `expect`. x2 cannot yet put an accessor on a function object
- * (`Object.defineProperty(fn, key, { get })` throws "Cannot define property"); there the
- * property holds one `ExpectStatic` instead of a fresh one per read, which only differs in
- * identity (`expect.not !== expect.not` in Bun): `ExpectStatic`s are immutable.
- */
-function defineStaticGetter(key: string, get: () => object): void {
-    try {
-        defineGetter(expect, key, get);
-    } catch (error) {
-        if (!(error instanceof TypeError)) throw error;
-        Object.defineProperty(expect, key, { value: get(), writable: false, enumerable: true, configurable: false });
-    }
-}
-
-defineStaticGetter("not", () => createExpectStatic({ not: true, promise: PROMISE_NONE }));
+defineGetter(expect, "not", () => createExpectStatic({ not: true, promise: PROMISE_NONE }));
 defineMethod(expect, "objectContaining", (...args: unknown[]) => objectContaining(noFlags(), args), 1);
-defineStaticGetter("rejectsTo", () => createExpectStatic({ not: false, promise: PROMISE_REJECTS }));
-defineStaticGetter("resolvesTo", () => createExpectStatic({ not: false, promise: PROMISE_RESOLVES }));
+defineGetter(expect, "rejectsTo", () => createExpectStatic({ not: false, promise: PROMISE_REJECTS }));
+defineGetter(expect, "resolvesTo", () => createExpectStatic({ not: false, promise: PROMISE_RESOLVES }));
 defineMethod(expect, "stringContaining", (...args: unknown[]) => stringContaining(noFlags(), args), 1);
 defineMethod(expect, "stringMatching", (...args: unknown[]) => stringMatching(noFlags(), args), 1);
 defineMethod(

@@ -238,7 +238,7 @@ class Myers {
     /** Steps left out of `policy.work`. */
     private workLeft: number;
     private anchors:
-        | { countA: Uint32Array; countB: Uint32Array; posB: Uint32Array; pairs: [number, number][]; tails: number[]; prev: number[] }
+        | { countA: Uint32Array; countB: Uint32Array; posB: Uint32Array; pairs: [number, number][] }
         | undefined;
 
     constructor(
@@ -389,8 +389,6 @@ class Myers {
                 countB: new Uint32Array(ids),
                 posB: new Uint32Array(ids),
                 pairs: [],
-                tails: [],
-                prev: [],
             };
         }
         const an = this.anchors;
