@@ -814,7 +814,14 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     let (object, site, rt) = unsafe {
         (st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
     };
-    if let Some(value) = js_cache::get_prop_hit(rt, unsafe { &*site }, object) {
+    // SAFETY: the running frame roots the attribute site.
+    let cache = unsafe { &*site };
+    let hit = if o.fast() {
+        js_cache::get_prop_mono(rt, cache, object)
+    } else {
+        js_cache::get_prop_hit(rt, cache, object)
+    };
+    if let Some(value) = hit {
         // SAFETY: verified destination.
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
@@ -851,7 +858,14 @@ pub unsafe fn JS_SET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     let (value, object, site, rt) = unsafe {
         (st.r(o.a()), st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
     };
-    if js_cache::set_prop(rt, unsafe { &*site }, object, value, o.fast()) {
+    // SAFETY: the running frame roots the attribute site.
+    let cache = unsafe { &*site };
+    let hit = if o.fast() {
+        js_cache::set_prop_mono(rt, cache, object, value)
+    } else {
+        js_cache::set_prop_hit(rt, cache, object, value)
+    };
+    if hit {
         return Ctl::Next;
     }
     generic!(st, o);
@@ -906,7 +920,14 @@ pub unsafe fn JS_LOAD_METHOD_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     let (object, site, rt) = unsafe {
         (st.r(o.b()), attr_site(st, o.c()), Rt::from_thread_ref(st.th))
     };
-    if let Some((callable, receiver)) = js_cache::load_method_hit(rt, unsafe { &*site }, object) {
+    // SAFETY: the running frame roots the attribute site.
+    let cache = unsafe { &*site };
+    let hit = if o.fast() {
+        js_cache::load_method_mono(rt, cache, object)
+    } else {
+        js_cache::load_method_hit(rt, cache, object)
+    };
+    if let Some((callable, receiver)) = hit {
         // SAFETY: verified F6 output window.
         unsafe {
             st.w(o.a() + 2, receiver);

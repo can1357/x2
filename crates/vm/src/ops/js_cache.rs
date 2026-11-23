@@ -167,16 +167,6 @@ impl JsCache {
         &self.plans[..self.len()]
     }
 
-    /// An active cache always has a first way unless quickening has been poisoned.
-    #[inline(always)]
-    fn hit<T>(&self, mut lookup: impl FnMut(&Plan) -> Option<T>) -> Option<T> {
-        if self.len == 1 {
-            lookup(&self.plans[0])
-        } else {
-            self.plans().iter().find_map(lookup)
-        }
-    }
-
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         for plan in self.plans() {
             if let Plan::Prototype { prior, owner, .. } = *plan {
@@ -582,33 +572,73 @@ fn active(state: SiteState, storage: *const JsCache) -> Option<*const JsCache> {
     (state.counter == SPECIALISED && !storage.is_null()).then_some(storage)
 }
 
+#[inline(always)]
+fn active_attr_cache(site: &AttrCache) -> Option<&JsCache> {
+    // SAFETY: only a live site buffer can be published as active, rooted by the running code.
+    Some(unsafe { &*active(site.state, site.js)? })
+}
+
+/// The fast handlers only try way 0 of a monomorphic site. The generic handler
+/// re-runs the instruction on a polymorphic site or a miss.
+#[inline(always)]
+fn monomorphic_plan(site: &AttrCache) -> Option<&Plan> {
+    let cache = active_attr_cache(site)?;
+    (cache.len() == 1).then_some(&cache.plans[0])
+}
+
+#[inline(always)]
+pub(super) fn get_prop_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
+    prop_value(rt, monomorphic_plan(site)?, object)
+}
+
+#[inline(always)]
+pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
+    method_value(rt, monomorphic_plan(site)?, object)
+}
+
+#[inline(always)]
+pub(super) fn set_prop_mono(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> bool {
+    let Some(plan) = monomorphic_plan(site) else { return false };
+    store_prop(rt, plan, object, value, true)
+}
+
 /// Reads a live property through a guarded site action; `None` leaves all effects to the caller.
 #[inline(always)]
 pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
-    // SAFETY: only a live site buffer can be published as active, rooted by the running code.
-    let cache = unsafe { &*active(site.state, site.js)? };
-    cache.hit(|plan| prop_value(rt, plan, object))
+    for plan in active_attr_cache(site)?.plans() {
+        if let Some(value) = prop_value(rt, plan, object) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Loads the current callable and its receiver through a guarded method plan.
 #[inline(always)]
 pub fn load_method_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
-    // SAFETY: only a live site buffer can be published as active, rooted by the running code.
-    let cache = unsafe { &*active(site.state, site.js)? };
-    cache.hit(|plan| method_value(rt, plan, object))
+    for plan in active_attr_cache(site)?.plans() {
+        if let Some(method) = method_value(rt, plan, object) {
+            return Some(method);
+        }
+    }
+    None
 }
 
 /// A guarded property store (with all required GC barriers); a miss has no effects.
 #[inline(always)]
 pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> bool {
-    set_prop(rt, site, object, value, false)
+    let Some(cache) = active_attr_cache(site) else { return false };
+    for plan in cache.plans() {
+        if store_prop(rt, plan, object, value, false) {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline(always)]
-pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, leaf: bool) -> bool {
-    let Some(cache) = active(site.state, site.js) else { return false };
-    // SAFETY: the active site still belongs to its live code.
-    unsafe { &*cache }.hit(|&plan| (match plan {
+fn store_prop(rt: &Rt, plan: &Plan, object: Value, value: Value, leaf: bool) -> bool {
+    match *plan {
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type)
             // SAFETY: the plan guard pins the live entry on this mutable dict.
             .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
@@ -618,7 +648,7 @@ pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, l
         Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
             if leaf {
                 if let Some(owner) = objects::object_of(object) && watched_store(owner, value) {
-                    return None;
+                    return false;
                 }
                 // SAFETY: a matching instance version and no GC barrier work proved above.
                 unsafe { instance::set_inline_value_unwatched(object, index, value) }
@@ -628,7 +658,7 @@ pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, l
             }
         }
         _ => false,
-    }).then_some(())).is_some()
+    }
 }
 
 #[inline(always)]
