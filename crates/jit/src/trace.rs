@@ -353,7 +353,7 @@ pub enum SunkKind {
     Tuple(u16),
     /// `NEWDICT`: an exact dict; its entries are replayed in insertion order.
     Dict,
-    /// `NEWJSDICT`: the rooted frozen template supplies its shape, keys, and slot count.
+    /// `NEWCOMPACTDICT`: the rooted frozen template supplies its shape, keys, and slot count.
     CompactDict(Value),
     /// `NEWSTR`: a distinct exact str with the contents of this trace-rooted constant.
     String(Value),

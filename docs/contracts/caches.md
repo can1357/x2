@@ -71,7 +71,12 @@ pub const POLY_WAYS: usize = 4;
     pub perm: [u8; 8],       // CALL_KW_PY_EXACT: parameter slot of each keyword value
     pub construct: Option<typeops::DirectConstruct>, // CALL_BUILTIN_TYPE: direct constructor
 }
-#[repr(C)] pub struct ItemCache { pub state: SiteState, pub aux: u32 }
+#[repr(C)] pub struct ItemCache {
+    pub state: SiteState,
+    pub aux: u32,              // slice-fusion verdict or constant-key dict entry index
+    dict: Option<DictGuard>,   // shape (across dicts) or keys version (one dict)
+    js: *mut JsCache,
+}
 #[repr(C)] pub struct IterCache { pub site: IterSite, pub state: SiteState }
 ```
 
@@ -154,10 +159,14 @@ verifier's view and the live-top table stay valid.
 No quickened forms for `GET_ITEM_K`, `SET_ITEM_K`, `BR_CMP_*`, arithmetic or truth tests: their
 handlers have inline fast paths instead (exact list/tuple/str with an immediate int and exact dict
 for `GET_ITEM_K`; an exact list with an in-range immediate int for `SET_ITEM_K`, the same leaf
-store as `SET_ITEM_LIST_INT`; a constant slice of an exact list goes straight to
+store as `SET_ITEM_LIST_INT`). For an exact dict, both constant-key handlers cache an entry
+index for an exact string. A shared shape or the dict's keys version pins the index, never
+its address or value. Watchers, lazy imports and probes that would call Python equality
+cannot train the cache. Stores keep the normal GC and lazy-import barriers. A constant
+slice of an exact list goes straight to
 `list::getitem`/`list::setitem`; immediate numbers, exact strings for `==`/`!=`, and membership in an exact
-set, frozenset or dict for the comparisons; plain Python dunders run as frames,
-`frame::enter_py_above`/`enter_cont`). `BUILD_SLICE` fuses with a following narrow
+set, frozenset or dict have comparison fast paths; plain Python dunders run as frames
+(`frame::enter_py_above`/`enter_cont`). `BUILD_SLICE` fuses with a following narrow
 `GET_ITEM`/`SET_ITEM` keyed by its result on an exact list when that register is dead after
 the subscript (`ops::data::temporary_dead_after`: not a named local; above a covering
 handler's live top; on fall-through overwritten by the `GET_ITEM` itself, written without being

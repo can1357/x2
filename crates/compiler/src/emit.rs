@@ -24,7 +24,7 @@
 //! entry) is bound. Dropped jumps add no incoming edge, dropped back edges make no loop
 //! header, and dropped instructions get no exception-table or position entries.
 
-use abi::{Access, BranchSense, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
+use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
 
 use crate::code::{
     CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, IterSite,
@@ -186,12 +186,7 @@ impl Inst {
                     .ok()
                     .and_then(CmpFlags::from_u8)
                     .expect("BR_CMP_* flags were checked when emitted");
-                let sense = match flags.sense() {
-                    BranchSense::IfTrue => BranchSense::IfFalse,
-                    BranchSense::IfFalse => BranchSense::IfTrue,
-                };
-                self.fields[2] =
-                    Operand::Flags(u32::from(CmpFlags::new(flags.op(), sense).to_u8()));
+                self.fields[2] = Operand::Flags(u32::from(flags.inverted().to_u8()));
             }
         }
     }

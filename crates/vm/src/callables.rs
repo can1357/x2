@@ -685,7 +685,7 @@ fn cell_names(rt: &mut Rt, code: Gc<Code>, indices: &[usize]) -> PyResult<Value>
 }
 
 /// Canonical instructions, combining WIDE operands and skipping X payloads.
-fn instructions(code: Gc<Code>, mut visit: impl FnMut(Op, [usize; 4], Option<Ins>)) {
+pub(crate) fn instructions(code: Gc<Code>, mut visit: impl FnMut(Op, [usize; 4], Option<Ins>)) {
     let words = code.canon();
     let mut pc = 0;
     while pc < words.len() {
@@ -712,8 +712,8 @@ pub fn visible_consts(code: Gc<Code>) -> Vec<usize> {
         if op == Op::MAKE_FUNCTION {
             private[operands[2]] = true;
         }
-        if op == Op::MATCH_CLASS {
-            private[x.expect("class spec X").bits() as usize] = true;
+        if matches!(op, Op::MATCH_CLASS | Op::BUILD_DICT_SHAPE) {
+            private[x.expect("private descriptor X").bits() as usize] = true;
         }
     });
     (0..private.len())

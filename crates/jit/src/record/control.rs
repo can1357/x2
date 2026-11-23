@@ -22,7 +22,7 @@ use crate::ir::field::Field;
 use crate::ir::ops::conv_mode;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
 use crate::record::arith::{
-    IdentityEquality, big_numbers, compare_guard, guard_identity_equality, numeric, unify,
+    IdentityEquality, big_numbers, compare_guard, guard_identity_equality, identity, numeric, unify,
 };
 use crate::record::{
     Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, calls, generic,
@@ -40,6 +40,14 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         return Ok(Some(Scratch {
             x: len,
             y: rec.kint(0)?,
+            mode: Mode::Test,
+        }));
+    }
+    if rec.holds_wide(slot) {
+        // Its representation may cross the immediate boundary without changing truth.
+        return Ok(Some(Scratch {
+            x: rec.get_val(slot)?,
+            y: rec.ki64(0)?,
             mode: Mode::Test,
         }));
     }
@@ -444,21 +452,23 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         CmpOp::Is | CmpOp::IsNot => {
             let x = rec.get_val(insn.a)?;
             let y = second(rec, false)?;
-            Scratch {
-                x: rec.boxed(x)?,
-                y: rec.boxed(y)?,
-                mode: Mode::Identity,
-            }
+            identity(rec, x, y, op == CmpOp::IsNot)?
         }
         CmpOp::In | CmpOp::NotIn => {
-            let Some(found) = access::membership_outcome(rec, vx, vy) else {
+            let (item, container) = flags.operands(vx, vy);
+            let Some(found) = access::membership_outcome(rec, item, container) else {
                 return generic::callg(rec, insn);
             };
             // Decided before the instruction runs: the outcome guard fixes the branch
             // direction (nothing left for `after`).
-            let item = rec.get_val(insn.a)?;
-            let container = second(rec, vy.is_heap())?;
-            return access::membership(rec, (item, vx), (container, vy), found);
+            let x = if flags.constant_left() && vx.is_heap() {
+                rec.get(insn.a)?
+            } else {
+                rec.get_val(insn.a)?
+            };
+            let y = second(rec, !flags.constant_left() && vy.is_heap())?;
+            let (item, container) = flags.operands((x, vx), (y, vy));
+            return access::membership(rec, item, container, found);
         }
         CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge
             if {
@@ -479,6 +489,7 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 None if rec.holds_wide(insn.b) => rec.get_val(insn.b)?,
                 None => rec.get(insn.b)?,
             };
+            let (x, y) = flags.operands(x, y);
             Scratch {
                 x: access::widen(rec, x)?,
                 y: access::widen(rec, y)?,
@@ -499,6 +510,7 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             };
             let x = rec.get_val(insn.a)?;
             let y = second(rec, false)?;
+            let (x, y) = flags.operands(x, y);
             let holds = access::num_compare(rec, x, y, rich)?;
             Scratch {
                 x: holds,
@@ -509,6 +521,7 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         _ if op.is_ordering() && numeric(vx) && numeric(vy) => {
             let x = rec.get(insn.a)?;
             let y = second(rec, true)?;
+            let (x, y) = flags.operands(x, y);
             let (x, y, flt) = unify(rec, x, y)?;
             Scratch {
                 x,
@@ -583,6 +596,7 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
             let holds = taken != (flags.sense() == BranchSense::IfFalse);
             let Scratch { x, y, mode } = rec.scratch;
             let guard = match mode {
+                Mode::Known(known) if known == holds => return Ok(()),
                 Mode::Identity | Mode::Distinct => {
                     let distinct = flags.op() == CmpOp::IsNot || mode == Mode::Distinct;
                     if holds ^ distinct { IrOp::EQ } else { IrOp::NE }

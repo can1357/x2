@@ -236,7 +236,7 @@ fn compact_aliases_transition_without_changing_copies_or_shared_keys() {
     let b = literal(rt, template, &[i(3), i(4)]);
     let version = keys_version(rt, a);
     let peer_version = keys_version(rt, b);
-    let (index, word, blank) = super::str_entry_slot(a, Gc::exact(y).unwrap()).unwrap();
+    let (index, word, blank) = super::str_entry_slot(rt, a, Gc::exact(y).unwrap()).unwrap();
     assert_eq!((index, word, blank), (1, 1, Value::NONE));
     assert_eq!(
         a.entries.get().addr() - a.as_ptr().addr(),
@@ -324,16 +324,16 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
     let first = super::lookup_js_transition(rt, b, x).unwrap();
     assert_ne!(x_shape, root_shape);
     assert_ne!(keys_version(rt, a), root_version);
-    assert!(super::apply_js_transition(rt, b, first, i(2)));
+    assert!(super::apply_transition(rt, b, first, i(2)));
     assert_eq!(b.shape.get(), x_shape);
     let x_version = keys_version(rt, b);
-    assert!(!super::apply_js_transition(rt, b, first, Value::NONE));
+    assert!(!super::apply_transition(rt, b, first, Value::NONE));
 
     super::set_js_property(rt, a, y, i(3)).unwrap();
     let second = super::lookup_js_transition(rt, b, y).unwrap();
     rt.collect();
     let young = string::from_str(rt, "young transition value").unwrap();
-    assert!(super::apply_js_transition(rt, b, second, young));
+    assert!(super::apply_transition(rt, b, second, young));
     rt.heap().verify().unwrap();
     rt.heap_mut().collect_young();
     assert_eq!(lookup(rt, b, y).unwrap(), Some(young));
@@ -341,24 +341,37 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
     assert_eq!(b.shape.get(), fixed.shape.get());
     assert_eq!(a.shape.get(), fixed.shape.get());
     let y = Gc::exact(y).unwrap();
-    assert_eq!(super::str_entry_slot(a, y).unwrap().1, 1);
-    assert_eq!(super::str_entry_slot(fixed, y).unwrap().1, 1);
+    assert_eq!(super::str_entry_slot(rt, a, y).unwrap().1, 1);
+    assert_eq!(super::str_entry_slot(rt, fixed, y).unwrap().1, 1);
 
     // Same layout ID, but insufficient capacity: a transition recorded on a dynamic
     // receiver must not write past an exact-size static allocation.
     let one = template(rt, &[x]);
     let full = literal(rt, one, &[Value::TRUE]);
     assert_eq!(full.shape.get(), x_shape);
-    assert!(!super::apply_js_transition(rt, full, second, Value::FALSE));
+    assert!(!super::apply_transition(rt, full, second, Value::FALSE));
     assert_eq!(super::len(full), 1);
 
     let python = literal(rt, empty, &[]);
     setitem(rt, python, x, i(4)).unwrap();
-    assert!(!python.inline());
-    assert_eq!(python.shape.get(), 0);
+    assert_eq!(python.shape.get(), x_shape);
+    let second_key = y.value(rt);
+    setitem(rt, python, second_key, i(6)).unwrap();
+    assert_eq!(python.shape.get(), fixed.shape.get());
+
+    // An equal Python key that is NOT the canonical object must not take a JS
+    // name transition. Ordinary insertion keeps and exposes the actual object.
+    let dynamic = literal(rt, empty, &[]);
+    let equal_x = string::from_str(rt, "__new__").unwrap();
+    assert_ne!(equal_x, x);
+    assert!(super::lookup_transition(rt, dynamic, equal_x).is_none());
+    setitem(rt, dynamic, equal_x, i(8)).unwrap();
+    assert!(!dynamic.inline());
+    assert_eq!(super::next_item(dynamic, &mut 0), Some((equal_x, i(8))));
+    assert!(!string::is_interned(Gc::exact(equal_x).unwrap()));
     let watched = literal(rt, empty, &[]);
     super::set_watchers(rt, watched, 1);
-    assert!(!super::apply_js_transition(rt, watched, first, Value::TRUE));
+    assert!(!super::apply_transition(rt, watched, first, Value::TRUE));
     super::set_js_property(rt, watched, x, i(5)).unwrap();
     assert_eq!(watched.shape.get(), 0);
     assert_eq!(keys_version(rt, watched), 0);

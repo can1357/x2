@@ -331,7 +331,9 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: f64, b: f64) -> PyResult<Value> {
     Ok(Value::from_f64(result))
 }
 
-fn divmod(a: f64, b: f64) -> (f64, f64) {
+/// Python's floating floor quotient and remainder. The caller must reject a zero divisor.
+#[inline]
+pub fn divmod(a: f64, b: f64) -> (f64, f64) {
     let mut remainder = a % b;
     let mut quotient = (a - remainder) / b;
     // Ordered comparisons, as in CPython's `float_divmod`: a NaN remainder is never adjusted,

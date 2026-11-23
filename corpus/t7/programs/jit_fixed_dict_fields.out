@@ -1,1 +1,6 @@
+x2-expect 1
+source 282925898072bd60f78e7eb623f2a9737bef7822d6ac9a4a25c3900f5c65e3a5
+exit 0
+exception -
+stdout 27
 fixed dictionary fields ok

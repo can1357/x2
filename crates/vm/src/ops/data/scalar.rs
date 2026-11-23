@@ -141,6 +141,27 @@ const fn ordering(x: Value, y: Value) -> Option<CmpOrdering> {
 unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
     // SAFETY: both inputs are verified registers and read before the output (H1).
     let (x, y) = unsafe { (st.r(o.b()), st.r(o.c())) };
+    // SAFETY: handler-body contract; this instruction has no X word.
+    unsafe { compare_operands(st, o, op, x, y) }
+}
+
+/// `CMP_K A, B, C + X`: a Python comparison with one constant, in source order.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn CMP_K(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: the verifier checked X, R[B] and K[C]; fetch X before a slow path
+    // or continuation publishes the caller.
+    unsafe {
+        let flags = CmpFlags::from_u8(st.fetch().bits() as u8).unwrap_unchecked();
+        let (x, y) = flags.operands(st.r(o.b()), st.k(o.c()));
+        compare_operands(st, o, flags.op(), x, y)
+    }
+}
+
+#[inline(always)]
+unsafe fn compare_operands(st: &mut St, o: impl Operands, op: CmpOp, x: Value, y: Value) -> Ctl {
     let quick = if op == CmpOp::Is || op == CmpOp::IsNot {
         Some(Value::from_bool((x == y) ^ (op == CmpOp::IsNot)))
     } else if op.is_ordering() {
@@ -176,14 +197,14 @@ unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
         // A plain Python `__contains__` runs as a frame of this driver.
         if op == CmpOp::In || op == CmpOp::NotIn {
             let negate = op == CmpOp::NotIn;
-            // SAFETY: handler-body contract; the instruction has no X word.
+            // SAFETY: both operands were read and any X word was fetched.
             if let Some(ctl) = unsafe { dunder::start_contains(st, o, x, y, negate, o.a()) } {
                 return ctl;
             }
         }
         // A plain Python rich-comparison method runs as a frame of this driver.
         if let Some(rich) = rich_op(op) {
-            // SAFETY: handler-body contract; the instruction has no X word.
+            // SAFETY: both operands were read and any X word was fetched.
             let pushed = unsafe { dunder::start(st, o, Operator::Compare(rich), x, y, o.a()) };
             if let Some(ctl) = pushed {
                 return ctl;
@@ -335,6 +356,7 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
     };
     // SAFETY: the verifier checked C is a comparison-flags byte.
     let flags = unsafe { CmpFlags::from_u8(o.c() as u8).unwrap_unchecked() };
+    let (x, y) = if CONSTANT { flags.operands(x, y) } else { (x, y) };
     let op = flags.op();
     let taken = if op == CmpOp::Is || op == CmpOp::IsNot {
         flags.branches_on((x == y) ^ (op == CmpOp::IsNot))

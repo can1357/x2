@@ -70,7 +70,6 @@ const HINS: Gpr = Gpr::RSI;
 
 const XMM0: Xmm = Xmm::XMM0;
 const XMM1: Xmm = Xmm::XMM1;
-const XMM2: Xmm = Xmm::XMM2;
 
 const X: Width = Width::W64;
 const W: Width = Width::W32;
@@ -998,8 +997,8 @@ impl Compiler<'_, '_> {
                 canonical,
                 Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD | Op::JS_GET_ELEM
                     | Op::JS_SET_ELEM
-            ) => self.js_access(pc, len, ins, canonical),
-            Op::JS_BUILD_OBJECT => self.js_build(pc, len, ins),
+            ) => self.cached_access(pc, len, ins, canonical),
+            Op::BUILD_DICT_SHAPE => self.build_shape(pc, len, ins),
             Op::LOAD_ATTR_DICT | Op::LOAD_ATTR_CLASS | Op::LOAD_ATTR_POLY => {
                 self.load_attr(pc, len, ins, op)
             }
@@ -1011,7 +1010,8 @@ impl Compiler<'_, '_> {
             Op::CLEAR => self.clear(ins),
             Op::LIST_APPEND => self.list_append(pc, len, ins),
             Op::GET_ITER => self.get_iter(pc, len, ins),
-            Op::NOT => self.not(pc, len, ins),
+            Op::NOT | Op::BOOL => self.truth_value(pc, len, ins, op == Op::NOT),
+            Op::POS | Op::INVERT => self.pos_or_invert(pc, len, ins, op == Op::INVERT),
             Op::NEG => self.neg(pc, len, ins),
             Op::UNPACK => self.unpack(pc, len, ins),
             // A canonical `GET_ITEM`/`SET_ITEM` the interpreter did not specialise holds
@@ -1022,7 +1022,8 @@ impl Compiler<'_, '_> {
             }
             Op::GET_ITEM_K => self.get_item(pc, len, ins, Operand::K(ins.c())),
             Op::GET_ITEM_DICT => self.get_dict(pc, len, ins, Operand::R(ins.c())),
-            Op::SET_ITEM_LIST_INT => self.set_item(pc, len, ins),
+            Op::SET_ITEM_LIST_INT => self.set_item(pc, len, ins, Operand::R(ins.c())),
+            Op::SET_ITEM_K => self.set_item(pc, len, ins, Operand::K(ins.c())),
             Op::SET_ITEM_DICT => self.set_dict(pc, len, ins),
             Op::DEL_ITEM => self.del_item(pc, len, ins),
             Op::ITER_NEXT_RANGE => self.iter_range(pc, len, ins),
@@ -1049,14 +1050,20 @@ impl Compiler<'_, '_> {
             Op::RESUME => self.store_bits(ins.a(), NONE),
             Op::NOP => true,
             Op::LOAD_CELL => self.load_cell(pc, len, ins),
-            _ => Arith::of(op).is_some_and(|(arith, form)| {
-                let operands = match form {
-                    Form::Vv => (Operand::R(ins.b()), Operand::R(ins.c())),
-                    Form::Vk => (Operand::R(ins.b()), Operand::K(ins.c())),
-                    Form::Kv => (Operand::K(ins.c()), Operand::R(ins.b())),
-                };
-                self.arith(pc, len, ins.a(), operands, arith)
-            }),
+            _ => {
+                if let Some((cmp, operands)) = value_cmp(op, ins, self.input.canon, pc) {
+                    self.value_compare(pc, len, ins.a(), cmp, operands)
+                } else {
+                    Arith::of(op).is_some_and(|(arith, form)| {
+                        let operands = match form {
+                            Form::Vv => (Operand::R(ins.b()), Operand::R(ins.c())),
+                            Form::Vk => (Operand::R(ins.b()), Operand::K(ins.c())),
+                            Form::Kv => (Operand::K(ins.c()), Operand::R(ins.b())),
+                        };
+                        self.arith(pc, len, ins.a(), operands, arith)
+                    })
+                }
+            }
         };
         if !done {
             self.generic.push((pc, op));
@@ -1350,8 +1357,7 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// Branches on the truth of the value in `rax` for bools, `None`, immediate ints and exact
-    /// lists and tuples; `slow` for anything else.
+    /// Exact scalars and builtin containers decide here. Subclass truth hooks take `slow`.
     fn truth(&mut self, truthy: Label, falsy: Label, slow: Label) {
         self.asm.mov(RCX, RAX);
         self.asm
@@ -1364,25 +1370,33 @@ impl Compiler<'_, '_> {
         self.asm.tag(RDX, RAX);
         self.asm.cmpi(RDX, INT_HI);
         let not_int = self.asm.label();
+        let float = self.asm.label();
+        self.asm.jcc(Cond::B, float);
         self.asm.jcc(Cond::Ne, not_int);
         self.asm.shift(Shift::Shl, RAX, 17);
         self.asm.jcc(Cond::E, falsy);
         self.asm.jmp(truthy);
-        // Exact lists and tuples: true when non-empty (their length cannot be overridden).
         self.asm.bind(not_int);
-        let tuple = self.asm.label();
+        // The exact bigint tag represents only non-immediate integers, never zero.
+        for tag in [BIGINT_HI, FUNC_HI] {
+            self.asm.cmpi(RDX, tag);
+            self.asm.jcc(Cond::E, truthy);
+        }
         self.asm.payload(RSI, RAX);
-        self.asm.cmpi(RDX, LIST_HI);
-        self.asm.jcc(Cond::Ne, tuple);
-        let length = self.asm.m(RSI, LIST_LEN);
-        self.asm.e(|e| e.alu_mi(Alu::Cmp, X, length, 0));
-        self.asm.jcc(Cond::E, falsy);
-        self.asm.jmp(truthy);
-        self.asm.bind(tuple);
-        self.asm.cmpi(RDX, TUPLE_HI);
-        self.asm.jcc(Cond::Ne, slow);
-        let length = self.asm.m(RSI, TUPLE_LEN);
-        self.asm.e(|e| e.alu_mi(Alu::Cmp, X, length, 0));
+        for (tag, length) in [(LIST_HI, LIST_LEN), (TUPLE_HI, TUPLE_LEN), (STR_HI, STR_LENGTH), (DICT_HI, DICT_USED)] {
+            let other = self.asm.label();
+            self.asm.cmpi(RDX, tag);
+            self.asm.jcc(Cond::Ne, other);
+            let length = self.asm.m(RSI, length);
+            self.asm.e(|e| e.alu_mi(Alu::Cmp, X, length, 0));
+            self.asm.jcc(Cond::E, falsy);
+            self.asm.jmp(truthy);
+            self.asm.bind(other);
+        }
+        self.asm.jmp(slow);
+        self.asm.bind(float);
+        // Drop only the sign bit: both zeros are false, every NaN is true in Python.
+        self.asm.shift(Shift::Shl, RAX, 1);
         self.asm.jcc(Cond::E, falsy);
         self.asm.jmp(truthy);
     }
@@ -1420,7 +1434,34 @@ impl Compiler<'_, '_> {
         let Some(target) = self.target(pc, len, displacement) else {
             return false;
         };
-        let cond = match flags.op() {
+        let (left, right) = compare_operands(ins, flags, constant);
+        if !self.load(RAX, left) || !self.load(RCX, right) {
+            return false;
+        }
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        let slow = self.slow(pc, len);
+        self.compare(flags.op(), flags.sense() != BranchSense::IfFalse, taken, next, slow);
+        true
+    }
+
+    /// Materialize only comparisons decided without invoking a user protocol. A miss runs
+    /// the original comparison and keeps its rich result, which need not be a bool.
+    fn value_compare(&mut self, pc: usize, len: usize, dest: usize, op: CmpOp, (left, right): (Operand, Operand)) -> bool {
+        if dest * 8 > MAX_SLOT_BYTES
+            || !self.load(RAX, left)
+            || !self.load(RCX, right)
+        {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        self.bool_result(dest, |this, yes, no| this.compare(op, false, no, yes, slow));
+        true
+    }
+
+    /// Branch on the requested sense; otherwise jump to `next` or fall through to it.
+    fn compare(&mut self, op: CmpOp, sense: bool, taken: Label, next: Label, slow: Label) {
+        let cond = match op {
             CmpOp::Eq | CmpOp::Is => Cond::E,
             CmpOp::Ne | CmpOp::IsNot => Cond::Ne,
             CmpOp::Lt => Cond::L,
@@ -1428,35 +1469,37 @@ impl Compiler<'_, '_> {
             CmpOp::Gt => Cond::G,
             CmpOp::Ge => Cond::Ge,
             CmpOp::In | CmpOp::NotIn => {
-                return self.branch_membership(pc, len, ins, constant, flags.op(), target);
+                self.compare_membership(op, sense, taken, slow);
+                return;
             }
         };
-        let sense = flags.sense() != BranchSense::IfFalse;
         let cond = if sense { cond } else { cond.invert() };
-        let right = if constant {
-            Operand::K(ins.b())
-        } else {
-            Operand::R(ins.b())
-        };
-        let slow = self.slow(pc, len);
-        let taken = self.taken(pc, target);
-        if !self.load(RAX, Operand::R(ins.a())) || !self.load(RCX, right) {
-            return false;
-        }
-        if !flags.op().is_ordering() {
+        if !op.is_ordering() {
             self.asm.alu(Alu::Cmp, RAX, RCX);
             self.asm.jcc(cond, taken);
-            return true;
+            return;
         }
+        let scalar = self.asm.label();
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(scalar);
+        self.asm.mov(RDI, RAX);
+        self.asm.mov(RSI, RCX);
+        self.asm.imm(RDX, op as u64);
+        self.call_leaf(super::compare_scalar as *const ());
+        self.asm.cmpi(RAX, 2);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.test(RAX);
+        self.asm.jcc(if sense { Cond::Ne } else { Cond::E }, taken);
+        self.asm.jmp(next);
+        self.asm.section = section;
         let mixed = self.asm.label();
-        let next = self.pcs[pc + len];
         self.asm.tag(RDX, RAX);
         self.asm.tag(RSI, RCX);
         self.asm.cmpi(RDX, INT_HI);
         self.asm.jcc(Cond::Ne, mixed);
         self.asm.cmpi(RSI, INT_HI);
         self.asm.jcc(Cond::Ne, mixed);
-        if !matches!(flags.op(), CmpOp::Eq | CmpOp::Ne) {
+        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
             self.asm.shift(Shift::Shl, RAX, 17);
             self.asm.shift(Shift::Shl, RCX, 17);
         }
@@ -1464,24 +1507,24 @@ impl Compiler<'_, '_> {
         self.asm.jcc(cond, taken);
         self.asm.jmp(next);
         self.asm.bind(mixed);
-        if matches!(flags.op(), CmpOp::Eq | CmpOp::Ne) {
-            let on_equal = (flags.op() == CmpOp::Eq) == sense;
+        if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            let on_equal = (op == CmpOp::Eq) == sense;
             let (equal, unequal) = if on_equal {
                 (taken, next)
             } else {
                 (next, taken)
             };
-            self.string_equality(equal, unequal, slow);
+            self.string_equality(equal, unequal, scalar);
         }
-        self.load_double(RAX, XMM0, slow);
-        self.load_double(RCX, XMM1, slow);
+        self.load_double(RAX, XMM0, scalar);
+        self.load_double(RCX, XMM1, scalar);
         // `ucomisd` sets CF and ZF (and PF) on unordered operands: `<`/`<=` compare the
         // swapped operands with `a`/`ae`, which are false on NaN, as are `>`/`>=`; their
         // inversions (branch when false) are true on NaN.
-        match flags.op() {
+        match op {
             CmpOp::Lt | CmpOp::Le => {
                 self.asm.e(|e| e.ucomisd_rr(XMM1, XMM0));
-                let holds = if flags.op() == CmpOp::Lt {
+                let holds = if op == CmpOp::Lt {
                     Cond::A
                 } else {
                     Cond::Ae
@@ -1491,7 +1534,7 @@ impl Compiler<'_, '_> {
             }
             CmpOp::Gt | CmpOp::Ge => {
                 self.asm.e(|e| e.ucomisd_rr(XMM0, XMM1));
-                let holds = if flags.op() == CmpOp::Gt {
+                let holds = if op == CmpOp::Gt {
                     Cond::A
                 } else {
                     Cond::Ae
@@ -1503,7 +1546,7 @@ impl Compiler<'_, '_> {
                 // Equal: ZF set and PF clear. Branch on equality, or on inequality (true
                 // on NaN).
                 self.asm.e(|e| e.ucomisd_rr(XMM0, XMM1));
-                let on_equal = (flags.op() == CmpOp::Eq) == sense;
+                let on_equal = (op == CmpOp::Eq) == sense;
                 if on_equal {
                     self.asm.jcc(Cond::P, next);
                     self.asm.jcc(Cond::E, taken);
@@ -1513,7 +1556,6 @@ impl Compiler<'_, '_> {
                 }
             }
         }
-        true
     }
 
     /// `JS_BR_TRUTHY` always decides without a call: JS objects (even empty arrays and
@@ -1666,7 +1708,7 @@ impl Compiler<'_, '_> {
             self.asm.bind(leaf);
             self.asm.mov(RDI, RAX);
             self.asm.mov(RSI, RCX);
-            self.js_leaf(js::strict_eq as *const ());
+            self.call_leaf(js::strict_eq as *const ());
             self.asm.test(RAX);
             self.asm.jcc(Cond::Ne, equal);
             self.asm.jmp(unequal);
@@ -1695,7 +1737,7 @@ impl Compiler<'_, '_> {
         }
         match op {
             JsArith::Cmp(cmp, strict) => {
-                self.js_bool(dest, |this, yes, no| {
+                self.bool_result(dest, |this, yes, no| {
                     this.js_compare((cmp, strict), (yes, no), (left, right), (pc, len));
                 });
                 return true;
@@ -1704,8 +1746,8 @@ impl Compiler<'_, '_> {
                 let slow = self.slow(pc, len);
                 self.asm.mov(RDI, RAX);
                 self.asm.mov(RSI, RCX);
-                self.js_leaf(js::remainder as *const ());
-                self.asm.cmpi(RAX, js::MISS);
+                self.call_leaf(js::remainder as *const ());
+                self.asm.cmpi(RAX, super::MISS);
                 self.asm.jcc(Cond::E, slow);
             }
             JsArith::Add | JsArith::Sub | JsArith::Mul | JsArith::Div => {
@@ -1780,7 +1822,7 @@ impl Compiler<'_, '_> {
         true
     }
 
-    fn js_bool(&mut self, dest: usize, emit: impl FnOnce(&mut Self, Label, Label)) {
+    fn bool_result(&mut self, dest: usize, emit: impl FnOnce(&mut Self, Label, Label)) {
         let (yes, no, store) = (self.asm.label(), self.asm.label(), self.asm.label());
         emit(self, yes, no);
         self.asm.bind(yes);
@@ -1800,7 +1842,7 @@ impl Compiler<'_, '_> {
         }
         let op = ins.c() as u32;
         if matches!(op, JS_UNARY_BOOL | JS_UNARY_NOT) {
-            self.js_bool(ins.a(), |this, yes, no| {
+            self.bool_result(ins.a(), |this, yes, no| {
                 let (truthy, falsy) = if op == JS_UNARY_BOOL { (yes, no) } else { (no, yes) };
                 this.js_truth(truthy, falsy);
             });
@@ -1810,8 +1852,8 @@ impl Compiler<'_, '_> {
             };
             let slow = self.slow(pc, len);
             self.asm.mov(RDI, RAX);
-            self.js_leaf(leaf);
-            self.asm.cmpi(RAX, js::MISS);
+            self.call_leaf(leaf);
+            self.asm.cmpi(RAX, super::MISS);
             self.asm.jcc(Cond::E, slow);
             self.asm.st(RAX, BASE, ins.a() as i64 * 8);
         }
@@ -1820,8 +1862,8 @@ impl Compiler<'_, '_> {
 
     /// A live property or element IC decides without publishing the frame. The cold path
     /// runs the original instruction, including any prototype lookup or coercion.
-    fn js_access(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
-        let Some(plan) = JsAccess::of(self.input, pc, ins, op) else {
+    fn cached_access(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
+        let Some(plan) = AccessPlan::of(self.input, pc, ins, op) else {
             return false;
         };
         if plan.dest.is_some_and(|slot| slot * 8 > MAX_SLOT_BYTES)
@@ -1830,12 +1872,12 @@ impl Compiler<'_, '_> {
             return false;
         }
         match plan.arg {
-            Some(JsAccessArg::Slot(slot)) => {
+            Some(AccessArg::Slot(slot)) => {
                 if !self.load(RCX, Operand::R(slot)) {
                     return false;
                 }
             }
-            Some(JsAccessArg::Address(slot)) => {
+            Some(AccessArg::Address(slot)) => {
                 if slot * 8 > MAX_SLOT_BYTES {
                     return false;
                 }
@@ -1849,8 +1891,8 @@ impl Compiler<'_, '_> {
         let slow = self.slow(pc, len);
         self.asm.mov(RDI, TH);
         self.asm.imm(RSI, plan.site as u64);
-        self.js_leaf(plan.helper);
-        self.asm.cmpi(RAX, js::MISS);
+        self.call_leaf(plan.helper);
+        self.asm.cmpi(RAX, super::MISS);
         self.asm.jcc(Cond::E, slow);
         if let Some(dest) = plan.dest {
             self.asm.st(RAX, BASE, dest as i64 * 8);
@@ -1860,7 +1902,7 @@ impl Compiler<'_, '_> {
 
     /// Fresh mutable dictionary literal. A failed no-GC grant uses a rooted slow constructor,
     /// not the generic interpreter step.
-    fn js_build(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+    fn build_shape(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let (dest, first, count) = (ins.a(), ins.b(), ins.c());
         let template = Operand::K(self.input.canon[pc + 1].bits() as usize);
         if dest * 8 > MAX_SLOT_BYTES || (first + count) * 8 > MAX_SLOT_BYTES
@@ -1871,10 +1913,10 @@ impl Compiler<'_, '_> {
         self.asm.mov(RDI, TH);
         self.asm.lea(RDX, BASE, first as i64 * 8);
         self.asm.imm(RCX, count as u64);
-        self.js_leaf(js::try_build as *const ());
+        self.call_leaf(super::try_build_shape as *const ());
         let alloc = self.asm.label();
         let done = self.pcs[pc + len];
-        self.asm.cmpi(RAX, js::MISS);
+        self.asm.cmpi(RAX, super::MISS);
         self.asm.jcc(Cond::E, alloc);
         self.asm.st(RAX, BASE, dest as i64 * 8);
 
@@ -1885,7 +1927,7 @@ impl Compiler<'_, '_> {
         self.call_published(
             pc,
             len,
-            (js::build as *const ()).addr(),
+            (super::build_shape as *const ()).addr(),
             &args,
             Some(dest),
             true,
@@ -1895,46 +1937,26 @@ impl Compiler<'_, '_> {
         true
     }
 
-    fn js_leaf(&mut self, helper: *const ()) {
+    fn call_leaf(&mut self, helper: *const ()) {
         self.asm.imm(R11, helper.addr() as u64);
         self.asm.e(|e| e.call_r(R11));
     }
 
     /// `BR_CMP` with `in`/`not in` (`op`) through [`membership`] (no allocation, no Python, so
     /// nothing is published); anything it does not settle takes the generic step.
-    fn branch_membership(
-        &mut self,
-        pc: usize,
-        len: usize,
-        ins: Ins,
-        constant: bool,
-        op: CmpOp,
-        target: usize,
-    ) -> bool {
-        let Some(flags) = CmpFlags::from_u8(ins.c() as u8) else {
-            return false;
-        };
-        let right = if constant {
-            Operand::K(ins.b())
-        } else {
-            Operand::R(ins.b())
-        };
-        let slow = self.slow(pc, len);
-        let taken = self.taken(pc, target);
-        if !self.load(RSI, Operand::R(ins.a())) || !self.load(RDX, right) {
-            return false;
-        }
+    fn compare_membership(&mut self, op: CmpOp, sense: bool, taken: Label, slow: Label) {
+        self.asm.mov(RSI, RAX);
+        self.asm.mov(RDX, RCX);
         self.asm.mov(RDI, TH);
         let probe: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = membership;
         self.asm.imm(R11, (probe as usize) as u64);
         self.asm.e(|e| e.call_r(R11));
         self.asm.cmpi(RAX, 2);
         self.asm.jcc(Cond::E, slow);
-        let on_found = (op == CmpOp::In) == (flags.sense() != BranchSense::IfFalse);
+        let on_found = (op == CmpOp::In) == sense;
         self.asm.test(RAX);
         self.asm
             .jcc(if on_found { Cond::Ne } else { Cond::E }, taken);
-        true
     }
 
     /// `rax == rcx` for two exact strings (tags in `rdx`/`rsi`), as the interpreter's
@@ -2012,7 +2034,7 @@ impl Compiler<'_, '_> {
         let right_const = self.constant(right);
         let left_tag = self.constant(left).map(tag);
         let right_tag = right_const.map(tag);
-        let number = |tag: Option<u64>| tag.is_none_or(|t| t == INT_HI || t < TAG_BASE);
+        let number = |tag: Option<u64>| tag.is_none_or(|t| t <= INT_HI);
         if !number(left_tag) || !number(right_tag) {
             return false;
         }
@@ -2150,27 +2172,37 @@ impl Compiler<'_, '_> {
         self.asm.bind(mixed);
         self.load_double(RAX, XMM0, slow);
         self.load_double(RCX, XMM1, slow);
-        let sse = match op {
-            Arith::Add => SseOp::Add,
-            Arith::Sub => SseOp::Sub,
-            Arith::Mul => SseOp::Mul,
-            Arith::TrueDiv => {
-                // A zero divisor (or a NaN, which sets ZF too) takes the generic step.
-                self.asm.e(|e| e.xorps_rr(XMM2, XMM2));
-                self.asm.e(|e| e.ucomisd_rr(XMM1, XMM2));
-                self.asm.jcc(Cond::E, slow);
-                SseOp::Div
-            }
-            Arith::And
-            | Arith::Or
-            | Arith::Xor
-            | Arith::Mod
-            | Arith::FloorDiv
-            | Arith::Lshift
-            | Arith::Rshift => return false,
-        };
-        self.asm.e(|e| e.sse_rr(sse, XMM0, XMM1));
-        self.asm.e(|e| e.movq_rx(RAX, XMM0));
+        if matches!(op, Arith::Mod | Arith::FloorDiv) {
+            self.call_leaf(if op == Arith::Mod {
+                super::float_divmod::<true> as *const ()
+            } else {
+                super::float_divmod::<false> as *const ()
+            });
+            self.asm.cmpi(RAX, super::MISS);
+            self.asm.jcc(Cond::E, slow);
+        } else {
+            let sse = match op {
+                Arith::Add => SseOp::Add,
+                Arith::Sub => SseOp::Sub,
+                Arith::Mul => SseOp::Mul,
+                Arith::TrueDiv => {
+                    // Drop the sign: reject both zeros but keep NaN in the native path.
+                    self.asm.e(|e| e.movq_rx(RDX, XMM1));
+                    self.asm.shift(Shift::Shl, RDX, 1);
+                    self.asm.jcc(Cond::E, slow);
+                    SseOp::Div
+                }
+                Arith::And
+                | Arith::Or
+                | Arith::Xor
+                | Arith::Mod
+                | Arith::FloorDiv
+                | Arith::Lshift
+                | Arith::Rshift => return false,
+            };
+            self.asm.e(|e| e.sse_rr(sse, XMM0, XMM1));
+            self.asm.e(|e| e.movq_rx(RAX, XMM0));
+        }
         self.asm.bind(store);
         self.asm.st(RAX, BASE, dest as i64 * 8);
         true
@@ -2662,24 +2694,42 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `NOT`: `R[A] = not R[D]` for the values [`Self::truth`] decides.
-    fn not(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
-        if ins.a() * 8 > MAX_SLOT_BYTES {
+    /// Python `BOOL`/`NOT`, using the same exact-type checks as a conditional branch.
+    fn truth_value(&mut self, pc: usize, len: usize, ins: Ins, negate: bool) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || !self.load(RAX, Operand::R(ins.d())) {
             return false;
         }
         let slow = self.slow(pc, len);
-        let (truthy, falsy, store) = (self.asm.label(), self.asm.label(), self.asm.label());
-        if !self.load(RAX, Operand::R(ins.d())) {
+        self.bool_result(ins.a(), |this, yes, no| {
+            let (truthy, falsy) = if negate { (no, yes) } else { (yes, no) };
+            this.truth(truthy, falsy, slow);
+        });
+        true
+    }
+
+    /// Unary plus preserves exact ints and floats, but converts bools to ints. Inverting the
+    /// payload of an immediate int cannot overflow it. Other types keep their protocol.
+    fn pos_or_invert(&mut self, pc: usize, len: usize, ins: Ins, invert: bool) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || !self.load(RAX, Operand::R(ins.d())) {
             return false;
         }
-        self.truth(truthy, falsy, slow);
-        self.asm.bind(truthy);
-        self.asm.imm(RDI, FALSE);
-        self.asm.jmp(store);
-        self.asm.bind(falsy);
-        self.asm.imm(RDI, TRUE);
-        self.asm.bind(store);
-        self.asm.st(RDI, BASE, ins.a() as i64 * 8);
+        let slow = self.slow(pc, len);
+        self.asm.tag(RDX, RAX);
+        self.asm.cmpi(RDX, INT_HI);
+        if invert {
+            self.asm.jcc(Cond::Ne, slow);
+            self.asm.pooled(Value::PAYLOAD_MASK, |e, mem| e.alu_rm(Alu::Xor, X, RAX, mem));
+        } else {
+            let store = self.asm.label();
+            self.asm.jcc(Cond::Be, store);
+            self.asm.cmpi(RDX, BIGINT_HI);
+            self.asm.jcc(Cond::E, store);
+            self.asm.cmpi(RDX, FALSE >> 47);
+            self.asm.jcc(Cond::Ne, slow);
+            self.asm.pooled(FALSE ^ (INT_HI << 47), |e, mem| e.alu_rm(Alu::Xor, X, RAX, mem));
+            self.asm.bind(store);
+        }
+        self.asm.st(RAX, BASE, ins.a() as i64 * 8);
         true
     }
 
@@ -2733,7 +2783,7 @@ impl Compiler<'_, '_> {
         if let Some(value) = self.constant(key) {
             let tag = value.to_bits() >> 47;
             if tag == STR_HI {
-                return self.get_dict(pc, len, ins, key);
+                return self.cached_access(pc, len, ins, Op::GET_ITEM_K);
             }
             if tag != INT_HI {
                 return false;
@@ -2771,7 +2821,7 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `GET_ITEM_DICT`, and `GET_ITEM_K` with a str constant: `R[A] = R[B][key]` for an exact
+    /// `GET_ITEM_DICT`: `R[A] = R[B][key]` for an exact
     /// dict. The first probe runs inline as `dict::probe_first` (an immediate int or a str
     /// with its hash cached, a one-byte index table, the identical key in the first slot);
     /// anything else (a dict subclass instance too) asks [`dict_item`] (no Python, no
@@ -2924,12 +2974,20 @@ impl Compiler<'_, '_> {
 
     /// `SET_ITEM` (and `SET_ITEM_LIST_INT`): `R[B][R[C]] = R[A]` into an exact, unsorted
     /// list at an in-range immediate index, when the write is a leaf.
-    fn set_item(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+    fn set_item(&mut self, pc: usize, len: usize, ins: Ins, key: Operand) -> bool {
         if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
             return false;
         }
+        if let Some(value) = self.constant(key) {
+            if value.is_str() {
+                return self.cached_access(pc, len, ins, Op::SET_ITEM_K);
+            }
+            if !value.is_int() {
+                return false;
+            }
+        }
         let slow = self.slow(pc, len);
-        if !self.load(RAX, Operand::R(ins.b())) || !self.load(RCX, Operand::R(ins.c())) {
+        if !self.load(RAX, Operand::R(ins.b())) || !self.load(RCX, key) {
             return false;
         }
         self.sequence_index(false, slow);

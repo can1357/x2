@@ -12,12 +12,13 @@ code <module> name=<module> file=comparison_chain.py line=1
       3     1  RETURN_NONE
 
 code f name=f file=comparison_chain.py line=1
-  flags=OPTIMIZED|NEWLOCALS argcount=3 posonly=0 kwonly=0 nlocals=3 framesize=4
+  flags=OPTIMIZED|NEWLOCALS argcount=3 posonly=0 kwonly=0 nlocals=3 framesize=5
   slots: r0 a, r1 b, r2 c
   sites: attr ; global ; call ; item 0; iter 
   code:
       0     1  ENTER
-      1     1  CMP_LT r3, r0, r1
-      2     1  BR_FALSE r3, -> 4
-      3     1  CMP_LT r3, r1, r2
-      4     1  RETURN r3
+      1     1  MOVE r4, r1
+      2     1  CMP_LT r3, r0, r4
+      3     1  BR_FALSE r3, -> 5
+      4     1  CMP_LT r3, r4, r2
+      5     1  RETURN r3

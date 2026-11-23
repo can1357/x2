@@ -211,7 +211,7 @@ macro_rules! for_each_irop {
             89 NEWMETHOD [Alloc, Ref, Ref, M, SINK, GC],
             /// An exact compact JS dict of op2 slots, initialized to None, with the
             /// immutable literal template op1. Its guarded fixed-slot stores can be replayed on exit.
-            90 NEWJSDICT [Alloc, Ref, Lit, M, SINK, GC],
+            90 NEWCOMPACTDICT [Alloc, Ref, Lit, M, SINK, GC],
         }
     };
 }

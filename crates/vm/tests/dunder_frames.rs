@@ -849,6 +849,32 @@ fn compare_and_branch_resumes_the_rich_comparison_protocol() {
 }
 
 #[test]
+fn constant_left_branch_preserves_reflection_truth_and_short_circuit_order() {
+    check(
+        r#"events = []
+class Probe:
+    def __gt__(self, other):
+        events.append(("gt", other))
+        return self
+    def __bool__(self):
+        events.append("bool")
+        return False
+def operand():
+    events.append("operand")
+    return Probe()
+def unreachable():
+    raise ValueError("did not short circuit")
+if not (7 < operand() < unreachable()):
+    events.append("miss")
+probe = operand()
+events.append((11 < probe) is probe)
+result = events
+"#,
+        "['operand', ('gt', 7), 'bool', 'miss', 'operand', ('gt', 11), True]",
+    );
+}
+
+#[test]
 fn membership_tests_run_contains_as_a_frame() {
     check(CONTAINS, CONTAINS_RESULT);
 }

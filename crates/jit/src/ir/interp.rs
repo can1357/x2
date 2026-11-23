@@ -541,7 +541,7 @@ impl Machine<'_> {
         }
         for store in &object.stores {
             let target = match store.target {
-                SunkTarget::DictWord(word) if object.op == IrOp::NEWJSDICT && word < object.count => {
+                SunkTarget::DictWord(word) if object.op == IrOp::NEWCOMPACTDICT && word < object.count => {
                     addr + objects::dict::Dict::INLINE_VALUES_OFFSET as u64 + 8 * u64::from(word)
                 }
                 SunkTarget::DictKey(_) | SunkTarget::DictWord(_) => {
@@ -835,8 +835,8 @@ impl Machine<'_> {
                 }
                 0
             }
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWJSDICT => {
-                let (type_addr, count) = if matches!(op, IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWJSDICT) {
+            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT => {
+                let (type_addr, count) = if matches!(op, IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT) {
                     (self.val(ins.ref1())?, ins.op2)
                 } else {
                     (0, ins.op1)

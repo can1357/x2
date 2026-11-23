@@ -508,9 +508,16 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
             "{:?}",
             CommonConst::from_u8(value as u8).expect("valid common constant")
         ),
-        Op::BR_CMP_VV | Op::BR_CMP_VK => {
+        Op::CMP_K | Op::BR_CMP_VV | Op::BR_CMP_VK => {
             let flags = CmpFlags::from_u8(value as u8).expect("valid comparison flags");
-            write!(f, "{}|{:?}", flags.op().name(), flags.sense())
+            f.write_str(flags.op().name())?;
+            if op != Op::CMP_K {
+                write!(f, "|{:?}", flags.sense())?;
+            }
+            if flags.constant_left() {
+                f.write_str("|KLeft")?;
+            }
+            Ok(())
         }
         Op::FORMAT_VALUE | Op::BUILD_INTERPOLATION => {
             f.write_str(match value & 3 {

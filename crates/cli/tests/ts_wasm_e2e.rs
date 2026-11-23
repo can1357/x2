@@ -684,7 +684,7 @@ console.log("object literals ok");
     let dump = s.write("shape.js", "function make(x) { return {a: x, ...{b() { return this.a; }, a: x + 1}}; }");
     let (stdout, stderr) = run_ok(&["--dump=bc"], &dump);
     let listing = format!("{stdout}{stderr}");
-    assert_eq!(listing.matches("JS_BUILD_OBJECT").count(), 1, "{listing}");
+    assert_eq!(listing.matches("BUILD_DICT_SHAPE").count(), 1, "{listing}");
     assert!(!listing.contains("JsObjectSpread"), "{listing}");
 
     let invalid = s.write("duplicate_proto.js", "const x = {__proto__: null, '__proto__': {}};");
@@ -2308,7 +2308,7 @@ console.log("baseline slots ok");
     let (out, log) = run_ok(&["--jit=off", "--baseline=always", "--jit-dump=trace"], &script);
     assert_eq!(out, reference, "{log}");
     for (function, op) in [
-        ("makeRecord", "JS_BUILD_OBJECT"),
+        ("makeRecord", "BUILD_DICT_SHAPE"),
         ("getX", "JS_GET_PROP"),
         ("getX", "JS_SET_PROP"),
         ("getKey", "JS_GET_ELEM"),
@@ -2319,7 +2319,7 @@ console.log("baseline slots ok");
     }
     assert!(
         !log.lines()
-            .any(|line| line.starts_with("[baseline] steps JS_BUILD_OBJECT:")),
+            .any(|line| line.starts_with("[baseline] steps BUILD_DICT_SHAPE:")),
         "literal allocation took a generic step:\n{log}"
     );
     let (stressed, log) = run_ok(

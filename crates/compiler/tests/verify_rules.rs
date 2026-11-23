@@ -378,7 +378,7 @@ fn const_rule() {
             keywords: Box::new([]),
         }),
         Constant::KwNames(Box::new([])),
-        Constant::JsShape(Box::new([])),
+        Constant::DictShape(Box::new([])),
     ] {
         invalid.consts = vec![private];
         invalid.code[1] = Ins::ad(Op::LOAD_CONST, 0, 0);
@@ -416,21 +416,20 @@ fn const_rule() {
 
 #[test]
 fn static_object_requires_distinct_shape_matching_the_value_window() {
-    let mut code = unit(&[Ins::abc(Op::JS_BUILD_OBJECT, 0, 0, 2), Ins::x(0)]);
-    code.names = vec!["x".into(), "y".into()];
-    let shape = |a, b| Constant::JsShape(Box::new([NameIdx::new(a), NameIdx::new(b)]));
-    code.consts.push(shape(0, 1));
+    let mut code = unit(&[Ins::abc(Op::BUILD_DICT_SHAPE, 0, 0, 2), Ins::x(2)]);
+    let shape = |a, b| Constant::DictShape(Box::new([ConstIdx::new(a), ConstIdx::new(b)]));
+    code.consts = vec![Constant::None, Constant::Bool(false), shape(0, 1)];
     accepted(&code);
-    for bad in [Constant::None, Constant::JsShape(Box::new([]))] {
-        code.consts[0] = bad;
+    for bad in [Constant::None, Constant::DictShape(Box::new([]))] {
+        code.consts[2] = bad;
         rejected(&code, "const");
     }
     for bad in [shape(0, 0), shape(0, 2)] {
-        code.consts[0] = bad;
+        code.consts[2] = bad;
         rejected(&code, "consts-order");
     }
-    code.consts[0] = shape(0, 1);
-    code.names[1] = "x".into();
+    code.consts[2] = shape(0, 1);
+    code.consts[1] = Constant::KwNames(Box::new([]));
     rejected(&code, "consts-order");
 }
 
@@ -557,6 +556,18 @@ fn site_rule_keyword_and_iterator_kinds() {
     let mut invalid = valid.clone();
     invalid.sites.iter[0] = IterSite::YieldFrom;
     pair("site", &valid, &invalid);
+}
+
+#[test]
+fn constant_value_comparison_checks_id_order_and_reserved_bits() {
+    let mut valid = unit(&[Ins::abc(Op::CMP_K, 0, 1, 0), Ins::x(0x12)]);
+    valid.consts.push(Constant::None);
+    accepted(&valid);
+    for bad in [10, 0x1a, 0x20, 0x80, 0x100] {
+        let mut invalid = valid.clone();
+        invalid.code[2] = Ins::x(bad);
+        rejected(&invalid, "flags");
+    }
 }
 
 #[test]

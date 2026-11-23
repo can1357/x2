@@ -353,8 +353,8 @@ pub enum Constant {
     Function(FunctionSpec),
     /// Keyword-argument names of a call site, as interned names.
     KwNames(Box<[NameIdx]>),
-    /// Ordered, distinct property names for a static JavaScript object literal.
-    JsShape(Box<[NameIdx]>),
+    /// Ordered keys for `BUILD_DICT_SHAPE`, by constant index (not interned name).
+    DictShape(Box<[ConstIdx]>),
     /// A `MATCH_CLASS` spec.
     ClassPattern(ClassPattern),
     /// The string parts of a t-string for `BUILD_TEMPLATE`: a tuple of earlier `Str` constants.

@@ -105,6 +105,11 @@ fn unary_map_sum_fuses_and_replays_before_effects() {
     assert!(listing.lines().any(|line| line == "map-sum exits ok"));
 }
 
+#[test]
+fn python_constant_dict_slots_revalidate_layout_and_equality() {
+    same_everywhere(data!("jit_shape_dict_slot.py"), "dict slot guards ok\n");
+}
+
 /// Guarded stdlib calls execute direct native leaves, but a lookup or coercion change falls
 /// back to the runtime without replaying an effect.
 #[test]

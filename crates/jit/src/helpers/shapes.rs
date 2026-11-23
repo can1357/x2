@@ -1,4 +1,4 @@
-//! Compiled add-property transitions for JS dictionary receivers.
+//! Guarded insertion into a dictionary with reserved inline values.
 
 use abi::{Thread, Value};
 use objects::Gc;
@@ -9,7 +9,7 @@ use super::{Effects, IrType, TH, VL, runtime};
 super::js_helpers!(shapes;
     /// Installs a sealed add-property transition. Returns zero without changing anything
     /// when the receiver's shape, spare capacity or cacheability no longer matches.
-    JS_SHAPE_ADD => ("js_shape_add", shape_add, &[TH, VL, VL, VL], IrType::I64,
+    DICT_SHAPE_ADD => ("dict_shape_add", shape_add, &[TH, VL, VL, VL], IrType::I64,
         Effects::STORE.with(Effects::STORE_DICT)),
 );
 
@@ -22,5 +22,5 @@ unsafe extern "C" fn shape_add(th: *mut Thread, receiver: Value, target: Value, 
     };
     // SAFETY: caller contract; the runtime is only shared for a nonallocating write.
     let rt = unsafe { runtime(th) };
-    i64::from(dict::apply_js_transition(rt, dict, template, item))
+    i64::from(dict::apply_transition(rt, dict, template, item))
 }

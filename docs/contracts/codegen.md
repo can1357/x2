@@ -359,6 +359,7 @@ whatever that code raises).
 | `NOT` | A W, D R | `R[A]` = `not R[D]` (exact bool; `number::truthy`). | yes |
 | `BOOL` | A W, D R | `R[A]` = `bool(R[D])` without a name lookup. | yes |
 | `CMP_EQ` … `CMP_GE` | A W, B R, C R | `R[A]` = the rich-comparison result of `R[B] op R[C]` (any object). | yes |
+| `CMP_K` | A W, B R, C K, X FLG | The same rich, identity or membership result as `CMP_*`; X specifies the comparison and whether `K[C]` is the left operand. | yes |
 | `CMP_IS`, `CMP_IS_NOT` | A W, B R, C R | Identity (bit equality, V6); exact bool. | no |
 | `CMP_IN`, `CMP_NOT_IN` | A W, B R, C R | `R[B] in R[C]` (`container::contains`), exact bool (negated for `NOT_IN`). | yes |
 | `<op>VV` | A W, B R, C R | `R[A] = R[B] op R[C]` (`number::binary_op`; `POW` with modulus `None`). | yes |
@@ -372,7 +373,7 @@ whatever that code raises).
 |---|---|---|---|
 | `JMP` | D J | `pc += D`. Polls when D < 0. | no |
 | `BR_TRUE`, `BR_FALSE` | A R, D J | Truth of `R[A]` (`number::truthy`); jump when true / false. | yes |
-| `BR_CMP_VV`, `BR_CMP_VK` | A R, B R/K, C FLG, X J | As abi §5.5: compare with `CmpFlags` C (`IS`/`IS_NOT` by identity, `IN`/`NOT_IN` by membership, the others by rich comparison followed by its truth); jump by X when the truth is the flags' sense. The left operand is `R[A]`, the right `R[B]`/`K[B]`; operands are never swapped. | yes |
+| `BR_CMP_VV`, `BR_CMP_VK` | A R, B R/K, C FLG, X J | As abi §5.5: compare with `CmpFlags` C (`IS`/`IS_NOT` by identity, `IN`/`NOT_IN` by membership, the others by rich comparison followed by its truth); jump by X when the truth is the flags' sense. `R[A]` is the left operand unless `BR_CMP_VK` sets bit 4 (`K[B] op R[A]`). | yes |
 | `GET_ITER` | A W, D R, X I_ITER | `R[A] = iter(R[D])` (`container::iter`). Site kind `YieldFrom` (§1.3): if `R[D]` is a coroutine, then if the running code has CPython's `CO_ITERABLE_COROUTINE` flag (set at run time by `types.coroutine`) `R[A] = R[D]`, else `TypeError: cannot 'yield from' a coroutine object in a non-coroutine generator`. | yes |
 | `ITER_NEXT` | A W, B R, C I_ITER, X J | **The loop's back edge (PLAN §2.6).** `v = next(R[B])` (`container::next`; a `StopIteration` raised by `__next__` means exhausted). Has an item: `R[A] = v`, jump by X (back to the loop body; polls). Exhausted: no write, fall through (to the `else` clause or past the loop). The quickened `ITER_NEXT_LIST/TUPLE/RANGE` keep this sense. | yes |
 | `GET_AITER` | A W, D R, X I_ITER | `R[A] = type(R[D]).__aiter__(R[D])`. No `__aiter__`: `TypeError: 'async for' requires an object with __aiter__ method, got T`; result without `__anext__`: `TypeError: 'async for' received an object from __aiter__ that does not implement __anext__: T`. | yes |
@@ -420,6 +421,7 @@ restore `BASE`, `PC`, `KBASE`, decrement `th.depth`. In an `ENTRY` frame they le
 |---|---|---|---|
 | `BUILD_LIST`, `BUILD_TUPLE`, `BUILD_SET` | A W, B RB, C CNT | `R[A]` = new exact list / tuple / set of `R[B .. B+C]` (set: inserted in order, hashing may run Python). C may be 0 (B is then any register). | set: yes |
 | `BUILD_DICT` | A W, B RB_PAIRS, C CNT | `R[A]` = new exact dict from the pairs `(R[B+2i], R[B+2i+1])` inserted in order; a later key wins. | yes |
+| `BUILD_DICT_SHAPE` | A W, B RB, C CNT + X:K | New exact dict with keys from `K[X]`'s `DictShape` and values from `R[B .. B+C]`. A prepared layout shares keys and indices, never values. | no for the literal string layout; replaced keys may hash or compare |
 | `BUILD_STR` | A W, B RB, C CNT | `R[A]` = concatenation of the exact strs `R[B .. B+C]` (compiler guarantees exact strs: `FORMAT_VALUE` results or `str` constants). C = 0 gives `''`. | no |
 | `BUILD_SLICE` | A W, B RB, C CNT | C ∈ {2, 3}: `R[A] = slice(R[B], R[B+1][, R[B+2]])`. | no |
 | `LIST_APPEND` | A R, D R | `R[A].append(R[D])`; `R[A]` is an exact list the compiler built. | no |
@@ -884,23 +886,25 @@ def f(a, b): return a.x + b * 2
 
 #### 2.2.3 Comparisons
 
-Value context keeps the rich result: `a < b` → `CMP_LT`. Condition context fuses:
-`if a < b:` → `BR_CMP_VV rA, rB, LT|IfFalse → else`; a literal right operand uses
-`BR_CMP_VK`; `x is None` → `BR_CMP_VK rX, K=None, IS|…`. Operands are never swapped and
-comparisons never inverted: `not (a < b)` inverts the branch sense, not the operator.
+Value context keeps the rich result: `a < b` → `CMP_LT`; `1 < x` → `CMP_K dst, rX, K=1, LT|KLeft`.
+Condition context fuses: `if a < b:` → `BR_CMP_VV rA, rB, LT|IfFalse → else`. A literal on
+either side uses `BR_CMP_VK`: `x is None` → `BR_CMP_VK rX, K=None, IS|…`. `KLeft` puts the
+literal first without reflecting the operator; `not (a < b)` inverts only the branch sense.
 
-Chained comparisons evaluate each middle operand once (pinned into a temporary unless it is a
-literal or an in-place local) and stop at the first false link. Value context uses a join:
+Chained comparisons evaluate each middle operand once, retaining its value across the first
+comparison and truth test: either may rebind a local through `frame.f_locals`. The chain stops
+at the first false link. Value context uses a join:
 
 ```python
 def f(a, b, c): return a < b < c
 ```
 ```text
 0  ENTER
-1  CMP_LT r3, r0, r1
-2  BR_FALSE r3 -> 4
-3  CMP_LT r3, r1, r2
-4  RETURN r3
+1  MOVE r4, r1
+2  CMP_LT r3, r0, r4
+3  BR_FALSE r3 -> 5
+4  CMP_LT r3, r4, r2
+5  RETURN r3
 ```
 
 Condition context: one `BR_CMP_* …IfFalse → else` per link.
@@ -962,10 +966,10 @@ Open the window, put the callee in `B-2`, then the arguments in source order, th
 `CALL_EX` packs. Positional: a single `*x` and nothing else → `x` itself (so `CALL_EX`'s
 conversion raises the `f() argument after *` message); otherwise an exact list: leading plain
 arguments with `BUILD_LIST`, each `*x` with `LIST_EXTEND`, each later plain argument with
-`LIST_APPEND`. Keywords: no keywords → `LOAD_NONE B+1`; else start with `BUILD_DICT B+1`
-of the leading run of `name=value` pairs (or `#0`), merge each `**m` with
-`DICT_MERGE B+1, rM`, and each later run of `name=value` pairs as a `BUILD_DICT` merged with
-`DICT_MERGE`. Values are evaluated in source order.
+`LIST_APPEND`. Keywords: no keywords → `LOAD_NONE B+1`; otherwise build the leading
+`name=value` run in `B+1` (`BUILD_DICT_SHAPE` for a nonempty compact run, `BUILD_DICT`
+otherwise). Merge each `**m` and each subsequent named run with `DICT_MERGE`. All values
+in a run are evaluated in source order, before the merge can raise for a duplicate key.
 
 ```python
 def f(g, a, x, m): return g(1, *a, x, k=2, **m)
@@ -973,13 +977,12 @@ def f(g, a, x, m): return g(1, *a, x, k=2, **m)
 ```text
 0  ENTER
 1  MOVE r6, r0                       window r4..r7, B = r8
-2  LOAD_SMALLINT r9, 1
-3  BUILD_LIST r8, r9, #1
+2  LOAD_SMALLINT r8, 1
+3  BUILD_LIST r8, r8, #1
 4  LIST_EXTEND r8, r1
 5  LIST_APPEND r8, r2
-6  LOAD_CONST r10, K0='k'
-7  LOAD_SMALLINT r11, 2
-8  BUILD_DICT r9, r10, #1
+6  LOAD_SMALLINT r10, 2
+7  BUILD_DICT_SHAPE r9, r10, #1 +X K1=dict_shape('k')
 9  DICT_MERGE r9, r3
 10 CALL_EX r4, r8, r8 +C0
 12 RETURN r4
@@ -1147,7 +1150,12 @@ def f(x, y): return t"a{x!r:>{y}}b{y=}"
 #### 2.2.10 Displays
 
 Without starred items: elements into a window, `BUILD_LIST/TUPLE/SET w, #n`; dict:
-key/value pairs into a pairs window, `BUILD_DICT`; a tuple of literals is a constant. When every
+a nonempty window of distinct constant string keys needs only value registers and
+`BUILD_DICT_SHAPE`. Computed or repeated keys keep their pair window and `BUILD_DICT`.
+An empty local display immediately followed by a literal-key assignment can start with spare
+inline slots. Adding an already-interned exact key can then reuse a bounded transition if all
+prior key objects still match by identity; other writes use ordinary dict insertion.
+A tuple of literals is a constant. When every
 element is a bare name of a fast local proven bound and the locals occupy consecutive slots in
 element order (`(dx, dy, dz)`, `[a]`), a list or tuple builder reads them in place
 (`BUILD_TUPLE r, r5, #3`) with no copies: reading a bound local has no effect and cannot raise.
@@ -1159,7 +1167,7 @@ With starred items: list → `BUILD_LIST` of the leading items, then `LIST_EXTEN
 (`LOAD_COMMON_CONST callee, Tuple` in a call window, `CALL #1`); set → `BUILD_SET` +
 `SET_UPDATE`/`SET_ADD`; dict with `**m` → `BUILD_DICT` of the leading pairs, then
 `DICT_UPDATE` per `**m`; the `key: value` pairs after a `**` are grouped: each maximal run of
-pairs is evaluated into a pairs window and built with one `BUILD_DICT`, then merged with
+pairs is evaluated into its own dict (`BUILD_DICT_SHAPE` or `BUILD_DICT`), then merged with
 `DICT_UPDATE`, so all the run's keys and values are evaluated before any is hashed (oracle:
 `{**m, k1(): 1, k2(): 2}` evaluates `k1()`, `k2()`, then hashes both); a run of one pair may
 use `DICT_SET` instead.
@@ -1339,7 +1347,7 @@ is CPython's `_PyAST_ExprAsUnicode` rendering (the `ast.unparse` form) as a str 
   in nested scopes; oracle: `if 0: x: int` still creates it), `annotations_prelude` emits,
   after `__conditional_annotations__ = set()` (still created when the scope has
   `HAS_CONDITIONAL_ANNOTATIONS`), CPython's `SETUP_ANNOTATIONS`:
-  `LOAD_CONST k, '__annotations__'; LOAD_LOCALS m; BR_CMP_VV k, m, IN|IfTrue -> done;
+  `LOAD_LOCALS m; BR_CMP_VK m, K='__annotations__', IN|IfTrue|KLeft -> done;
   BUILD_DICT d, d, #0; STORE_NAME d, '__annotations__'; done:`.
 - Each simple-name annotated statement (`definition::future_annotation(cx, stmt)`, called
   by the statements package after the value, if any, is assigned) evaluates the str

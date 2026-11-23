@@ -4,7 +4,7 @@
 
 use core::mem::offset_of;
 
-use abi::{GcHeader, Ins, Kind, Op, Thread, Value};
+use abi::{CmpFlags, CmpOp, GcHeader, Ins, Kind, Op, Thread, Value};
 use objects::Type;
 use objects::dict::Dict;
 use objects::list::List;
@@ -85,6 +85,7 @@ pub(super) const FUNC_GLOBALS: i64 = Function::GLOBALS_OFFSET as i64;
 pub(super) const FUNC_BUILTINS: i64 = Function::BUILTINS_OFFSET as i64;
 pub(super) const FUNC_CLOSURE: i64 = crate::ir::Field::FuncClosure.offset() as i64;
 pub(super) const CELL_CONTENTS: i64 = crate::ir::Field::CellContents.offset() as i64;
+pub(super) const DICT_USED: i64 = Dict::USED_OFFSET as i64;
 pub(super) const STR_HASH: i64 = Str::HASH_OFFSET as i64;
 pub(super) const STR_LENGTH: i64 = Str::LENGTH_OFFSET as i64;
 pub(super) const STR_STATE: i64 = Str::STATE_OFFSET as i64;
@@ -417,34 +418,39 @@ impl JsArith {
     }
 }
 
-/// The specific leaf and verified cache record of a JS property or item instruction.
-pub(super) struct JsAccess {
+/// The leaf and live cache record for a property or item instruction.
+pub(super) struct AccessPlan {
     pub(super) helper: *const (),
     pub(super) site: usize,
-    pub(super) arg: Option<JsAccessArg>,
+    pub(super) arg: Option<AccessArg>,
     pub(super) value: Option<usize>,
     pub(super) dest: Option<usize>,
 }
 
-pub(super) enum JsAccessArg {
+pub(super) enum AccessArg {
     Slot(usize),
     Address(usize),
 }
 
-impl JsAccess {
+impl AccessPlan {
     pub(super) fn of(input: &Input<'_>, pc: usize, ins: Ins, op: Op) -> Option<Self> {
-        use JsAccessArg::{Address, Slot};
+        use AccessArg::{Address, Slot};
         // Let the interpreter poison its own caches in deopt stress mode.
         if input.deopt {
             return None;
         }
-        let site = if matches!(op, Op::JS_GET_ELEM | Op::JS_SET_ELEM) {
+        let site = if matches!(
+            op,
+            Op::GET_ITEM_K | Op::SET_ITEM_K | Op::JS_GET_ELEM | Op::JS_SET_ELEM
+        ) {
             let index = input.canon[pc + 1].bits() as usize;
             core::ptr::from_ref(input.code.item_sites().get(index)?).addr()
         } else {
             core::ptr::from_ref(input.code.attr_sites().get(ins.c())?).addr()
         };
         let (helper, arg, value, dest) = match op {
+            Op::GET_ITEM_K => (super::dict_slot_get as *const (), None, None, Some(ins.a())),
+            Op::SET_ITEM_K => (super::dict_slot_set as *const (), Some(Slot(ins.a())), None, None),
             Op::JS_GET_PROP => (js::get_prop as *const (), None, None, Some(ins.a())),
             Op::JS_SET_PROP => (js::set_prop as *const (), Some(Slot(ins.a())), None, None),
             Op::JS_LOAD_METHOD => (
@@ -491,7 +497,7 @@ pub(super) enum Form {
 impl Arith {
     /// Whether the template handles ints only (others mix ints and floats).
     pub(super) const fn int_only(self) -> bool {
-        !matches!(self, Self::Add | Self::Sub | Self::Mul | Self::TrueDiv)
+        matches!(self, Self::And | Self::Or | Self::Xor | Self::Lshift | Self::Rshift)
     }
 
     /// The operation and shape of `op`, when it has a template.
@@ -533,6 +539,34 @@ impl Arith {
             _ => return None,
         })
     }
+}
+
+/// Decode the evaluation order without swapping a rich comparison's operator.
+pub(super) fn compare_operands(ins: Ins, flags: CmpFlags, constant: bool) -> (Operand, Operand) {
+    let other = if constant { Operand::K(ins.b()) } else { Operand::R(ins.b()) };
+    flags.operands(Operand::R(ins.a()), other)
+}
+
+/// A value comparison and its original operands, including either-sided constants.
+pub(super) fn value_cmp(op: Op, ins: Ins, words: &[Ins], pc: usize) -> Option<(CmpOp, (Operand, Operand))> {
+    if op == Op::CMP_K {
+        let flags = CmpFlags::from_u8(u8::try_from(words.get(pc + 1)?.bits()).ok()?)?;
+        return Some((flags.op(), flags.operands(Operand::R(ins.b()), Operand::K(ins.c()))));
+    }
+    let cmp = match op {
+        Op::CMP_EQ => CmpOp::Eq,
+        Op::CMP_NE => CmpOp::Ne,
+        Op::CMP_LT => CmpOp::Lt,
+        Op::CMP_LE => CmpOp::Le,
+        Op::CMP_GT => CmpOp::Gt,
+        Op::CMP_GE => CmpOp::Ge,
+        Op::CMP_IS => CmpOp::Is,
+        Op::CMP_IS_NOT => CmpOp::IsNot,
+        Op::CMP_IN => CmpOp::In,
+        Op::CMP_NOT_IN => CmpOp::NotIn,
+        _ => return None,
+    };
+    Some((cmp, (Operand::R(ins.b()), Operand::R(ins.c()))))
 }
 
 /// A register or constant operand.

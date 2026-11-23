@@ -30,8 +30,8 @@ fn compact_template(rec: &Recorder, fields: &[(Value, IrRef)]) -> Option<Value> 
         let ty = rec.ty(value);
         if !ty.is_value()
             || matches!(ty, IrType::OBJ | IrType::VAL)
-            || !string::is_interned(Gc::<Str>::exact(key)?)
-            || fields[..i].iter().any(|&(other, _)| other == key)
+            || Gc::<Str>::exact(key).is_none()
+            || fields[..i].iter().any(|&(other, _)| same_key(other, key))
         {
             return None;
         }
@@ -53,7 +53,7 @@ pub(super) fn new(rec: &mut Recorder, fields: &[(Value, IrRef)]) -> RecResult<Ir
         return Err(Abort("observed dictionary allocation"));
     }
     if let Some(template) = compact_template(rec, fields) {
-        return super::js::compact_dict(rec, template, fields.iter().map(|&(_, value)| value));
+        return compact_dict(rec, template, fields.iter().map(|&(_, value)| value));
     }
     helpers::guard_unobserved_allocs(rec)?;
     let count = u16::try_from(fields.len()).map_err(|_| Abort("dictionary too large"))?;
@@ -64,6 +64,76 @@ pub(super) fn new(rec: &mut Recorder, fields: &[(Value, IrRef)]) -> RecResult<Ir
         args = rec.emit(IrOp::CARG, IrType::NIL, args.0, value.0)?;
     }
     rec.emit(IrOp::NEWDICT, IrType::DICT.guarded(), args.0, count)
+}
+
+/// Pass values from the current (possibly inlined) frame's slot map, never the interpreter
+/// register window: recursive calls may have returned values that exist only in SSA.
+pub(super) fn build_shape(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let template = *rec
+        .code()
+        .consts()
+        .get(insn.x as usize)
+        .ok_or(Abort("literal template out of range"))?;
+    let rt = access::runtime(rec);
+    let Some(frozen) = Gc::<dict::FrozenDict>::downcast(template)
+        .filter(|_| rt.is_exact(template, objects::BuiltinType::FrozenDict))
+    else {
+        return generic::callg(rec, insn);
+    };
+    if rt.heap().alloc_observed()
+        || !dict::prepared_literal_plan(frozen).is_some_and(|plan| plan.count == insn.c)
+        || (0..insn.c).any(|i| rt.is_lazy_import(rec.value(insn.b + i)))
+    {
+        return generic::callg(rec, insn);
+    }
+
+    // Finish all guards and wide-int boxing before allocating, so that a side exit
+    // cannot expose a partly initialized object. `get` specializes boxed values
+    // (including sentinels); the generic OBJ tag also needs to exclude lazy imports.
+    let mut values = Vec::with_capacity(insn.c);
+    for slot in insn.b..insn.b + insn.c {
+        let value = rec.get(slot)?;
+        if rec.ty(value) == IrType::OBJ {
+            let class = rec.emit(IrOp::FLOAD, IrType::PTR, value.0, Field::HdrType as u16)?;
+            let flags = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeFlags as u16)?;
+            let mask = access::k32(rec, objects::TypeFlags::LAZY_IMPORT.bits())?;
+            let flag = rec.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
+            let zero = access::k32(rec, 0)?;
+            rec.guard(IrOp::EQ, flag, zero)?;
+        }
+        values.push(value);
+    }
+    let dict = compact_dict(rec, template, values.into_iter())?;
+    rec.set(insn.a, dict);
+    Ok(())
+}
+
+/// `template` has exactly one slot per value and all refs are known non-lazy.
+fn compact_dict(
+    rec: &mut Recorder,
+    template: Value,
+    values: impl ExactSizeIterator<Item = IrRef>,
+) -> RecResult<IrRef> {
+    helpers::guard_unobserved_allocs(rec)?;
+    let template = rec.kobj(template)?;
+    let count = u16::try_from(values.len()).map_err(|_| Abort("literal too wide"))?;
+    let dict = rec.emit(IrOp::NEWCOMPACTDICT, IrType::DICT.guarded(), template.0, count)?;
+    if count != 0 {
+        let entries = rec.emit(IrOp::FLOAD, IrType::PTR, dict.0, Field::DictEntries as u16)?;
+        let mut barrier = false;
+        for (index, value) in values.enumerate() {
+            barrier |= !crate::opt::mem::immediate_value(rec.ir(), value);
+            let index = rec.ki64(index as i64)?;
+            let at = access::aref(rec, entries, index)?;
+            rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+        }
+        // One whole-owner barrier covers the initial stores on an old/premarked
+        // slow allocation. Nursery objects only test the GC byte.
+        if barrier {
+            rec.emit(IrOp::OBAR, IrType::NIL, dict.0, 0)?;
+        }
+    }
+    Ok(dict)
 }
 
 fn constant(rec: &Recorder, r: IrRef) -> Option<Value> {
@@ -82,7 +152,7 @@ fn private_stores(
     let alloc = ir.ins(object);
     let compact = match alloc.op() {
         IrOp::NEWDICT => false,
-        IrOp::NEWJSDICT => true,
+        IrOp::NEWCOMPACTDICT => true,
         _ => return None,
     };
     let is_entries = |r: IrRef| {
@@ -158,7 +228,7 @@ fn compact_keys(rec: &Recorder, object: IrRef) -> Option<Gc<dict::Dict>> {
 pub(super) fn fields(rec: &Recorder, slot: usize) -> Option<Fields> {
     let object = rec.peek(slot)?;
     let ir = &rec.ir;
-    if ir.op(object) == IrOp::NEWJSDICT {
+    if ir.op(object) == IrOp::NEWCOMPACTDICT {
         let table = compact_keys(rec, object)?;
         let mut cursor = 0;
         let mut fields = Vec::with_capacity(usize::from(ir.ins(object).op2));
@@ -203,7 +273,7 @@ pub(super) fn build(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// Fold a single known key without constructing an ordered field list.
 pub(super) fn private_value(rec: &Recorder, slot: usize, key: Value) -> Option<IrRef> {
     let object = rec.peek(slot)?;
-    if rec.ir.op(object) == IrOp::NEWJSDICT {
+    if rec.ir.op(object) == IrOp::NEWCOMPACTDICT {
         let table = compact_keys(rec, object)?;
         let index = dict::str_entry_index(table, Gc::<Str>::exact(key)?)? as usize;
         let mut result = IrRef::NONE;

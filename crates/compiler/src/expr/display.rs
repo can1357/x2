@@ -1,8 +1,9 @@
 //! Display windows and incremental unpacking.
 
 use abi::{CommonConst, Op};
-use frontend::ast::{Expr, ExprId};
+use frontend::ast::{Constant as Literal, Expr, ExprId, PyStr};
 
+use crate::code::Constant;
 use crate::desc::ExprDesc;
 use crate::driver::Compiler;
 use crate::names::Access;
@@ -210,8 +211,43 @@ pub(super) fn pairs(cx: &mut Compiler<'_>, keys: &[Option<ExprId>], values: &[Ex
     ExprDesc::Temp(result)
 }
 
+/// A run of distinct literal names. Keep key/value order in the public constant pool,
+/// but stage only the values in VM temporaries. Earlier values stay rooted until build.
+pub(super) fn fixed_pairs<'a>(
+    cx: &mut Compiler<'_>,
+    pairs: impl ExactSizeIterator<Item = (PyStr<'a>, ExprId)>,
+) -> ExprDesc {
+    let count = pairs.len();
+    let base = cx.regs().top();
+    let mut keys = Vec::with_capacity(count);
+    for (name, value) in pairs {
+        keys.push(cx.emit().constant(Constant::str(name)));
+        let dst = cx.regs().alloc();
+        expr_to(cx, value, dst);
+    }
+    let shape = cx.emit().constant(Constant::DictShape(keys.into_boxed_slice()));
+    cx.regs().release_to(base);
+    ExprDesc::Reloc(cx.emit().abcx(
+        Op::BUILD_DICT_SHAPE, Reg::PENDING, base, Count(count as u32), shape,
+    ))
+}
+
 /// Evaluates a run of key/value pairs before hashing its keys.
 fn pair_window(cx: &mut Compiler<'_>, keys: &[Option<ExprId>], values: &[ExprId]) -> ExprDesc {
+    // Keep computed keys and repeated keys on the pair builder. In particular do not
+    // split a run at a computed key: hashing even the first pair may execute Python.
+    if !keys.is_empty() && keys.len() <= abi::MAX_INLINE_DICT_VALUES {
+        let ast = cx.ast;
+        let literals = keys.iter().map(|&key| {
+            let Expr::Constant { value, .. } = ast[key?] else { return None };
+            let Literal::Str(text) = ast.constant(value) else { return None };
+            Some(text)
+        });
+        let mut seen = frontend::hash::FastSet::default();
+        if literals.clone().all(|name| name.is_some_and(|name| seen.insert(name))) {
+            return fixed_pairs(cx, literals.map(Option::unwrap).zip(values.iter().copied()));
+        }
+    }
     let start = cx.regs().top();
     for (&key, &value) in keys.iter().zip(values) {
         let slot = cx.regs().alloc();

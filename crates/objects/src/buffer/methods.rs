@@ -43,6 +43,10 @@ fn len(rt: &mut Rt, this: Value) -> PyResult<Value> {
     int::from_i128(rt, length as i128)
 }
 
+fn trace_len(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (names.is_none() && args.is_empty()).then(|| len(rt, this))
+}
+
 fn iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let view = receiver(&this);
     view.live(rt)?;
@@ -617,9 +621,10 @@ fn index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr)),
-    MethodDef::method("__len__", NativeFn::NoArgs(len)),
+    MethodDef::method("__len__", NativeFn::NoArgs(len)).with_trace(trace_len),
     MethodDef::method("__iter__", NativeFn::NoArgs(iter)),
-    MethodDef::method("__getitem__", NativeFn::OneArg(indexing::getitem)),
+    MethodDef::method("__getitem__", NativeFn::OneArg(indexing::getitem))
+        .with_trace(indexing::trace_getitem),
     MethodDef::method(
         "__setitem__",
         NativeFn::Positional {
@@ -627,7 +632,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 2,
             f: indexing::setitem,
         },
-    ),
+    )
+    .with_trace(indexing::trace_setitem),
     MethodDef::method("__delitem__", NativeFn::OneArg(indexing::delitem)),
     MethodDef::method("__eq__", NativeFn::OneArg(equal)),
     MethodDef::method("__ne__", NativeFn::OneArg(not_equal)),

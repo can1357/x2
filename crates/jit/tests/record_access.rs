@@ -238,6 +238,139 @@ def leaves(n):
         i = i + 1
     return t
 
+class BagMeta(type):
+    pass
+
+class Bag(metaclass=BagMeta):
+    value = 1
+
+def allocate_only(n):
+    bags = []
+    for _ in range(n):
+        bags.append(Bag())
+    return bags[-1].value * len(bags)
+
+def constructor_changes(n):
+    assert allocate_only(n) == n
+    def initialize(self):
+        self.value = 2
+    Bag.__init__ = initialize
+    assert allocate_only(n) == 2 * n
+    kept = Bag()
+    kept.value = 3
+    BagMeta.__call__ = lambda cls: kept
+    return allocate_only(n)
+
+def variadic_leaves(n):
+    total = 0.0
+    for i in range(n):
+        x = (i & 1) + 0.5
+        total += (math.ceil(x) + math.trunc(-x) + math.fabs(-x)
+                  + min(x, x + 2., x - 1., x + 3.)
+                  + max(x, x + 2., x - 1., x + 3.))
+    return total
+
+def bounded_search(n):
+    total = 0
+    items = [2, 7, 4, 7]
+    row = (1, 2, 3)
+    for i in range(n):
+        total += "a\U0001f600b\U0001f600".index("\U0001f600", i & 1, 3)
+        total += items.index(7, -3, -1) + row.index(2)
+    return total
+
+def native_leaf_exits(n):
+    calls = []
+    class Operand:
+        def __trunc__(self):
+            calls.append("trunc")
+            return 9
+        def __lt__(self, other):
+            calls.append("compare")
+            raise ValueError("compare")
+        def __index__(self):
+            calls.append("index")
+            return 0
+
+    def evaluate(trunc, x):
+        result = 0
+        for _ in range(n):
+            result = trunc(x)
+        return result
+
+    def minimum(first, last):
+        result = None
+        for i in range(n):
+            result = min(first, 2.0, 0.0, last)
+        return result
+
+    def search(end):
+        result = 0
+        for _ in range(n):
+            result = "a\U0001f600b\U0001f600".index("\U0001f600", 1, end)
+        return result
+
+    assert evaluate(math.trunc, -3.5) == -3
+    assert evaluate(math.trunc, Operand()) == 9 and calls == ["trunc"] * n
+    assert evaluate(lambda x: 27, -3.5) == 27
+    assert evaluate([5, 8].index, 8) == 1
+    assert evaluate((8, 5).index, 8) == 0
+    try:
+        evaluate([5, 8], 8)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("a list is not a bound method")
+    import cmath
+    original = cmath.__name__
+    try:
+        cmath.__name__ = "math"
+        assert type(evaluate(cmath.sqrt, 4.0)) is complex
+    finally:
+        cmath.__name__ = original
+    for value, error in [(float("inf"), OverflowError), (float("nan"), ValueError)]:
+        try:
+            evaluate(math.trunc, value)
+        except error:
+            pass
+        else:
+            raise AssertionError("invalid truncation")
+    assert evaluate(math.trunc, 2.0**70) == 2**70
+    assert math.copysign(1.0, minimum(-0.0, 0.0)) == -1.0
+    assert math.isnan(minimum(float("nan"), -99.0))
+    assert minimum(1.0, float("nan")) == 0.0
+    assert search(3) == 1
+    calls.clear()
+    try:
+        minimum(1.0, Operand())
+    except ValueError:
+        pass
+    try:
+        search(Operand())
+    except ValueError:
+        pass
+    assert calls == ["compare", "index"]
+    def position(items):
+        for _ in range(n):
+            result = items.index(2)
+        return result
+    items = [0, 1, 2]
+    assert position(items) == 2
+    class Shifting:
+        def __eq__(self, other):
+            calls.append("shift")
+            items.clear()
+            return False
+    items[0] = Shifting()
+    try:
+        position(items)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("list.index ignored a comparison mutation")
+    assert calls[-1:] == ["shift"] and len(calls) == 3
+    return n
+
 def helper(x, y=2):
     return x + y
 
@@ -1015,6 +1148,76 @@ def big_float(n):
         total = total + float(x) / 1e18 + x / 3 ** 39
     return int(total * 1000)
 
+def wide_float_peer(n):
+    base = 1 << 53
+    total = 0.0
+    for i in range(n):
+        x = base + i
+        # Round the operand once, before subtracting, even halfway between floats.
+        total += x - 9007199254740992.0
+    return total
+
+def wide_truth(n):
+    hits = 0
+    for i in range(n):
+        x = 36028797018963969 * (n - 1 - i)
+        if x is None:
+            return -1
+        if x:
+            hits += 1
+    return hits
+
+def wide_edges(n):
+    values = ((1 << 53) + 1, -(1 << 63), 1 << 90, -(1 << 46))
+    for i in range(n):
+        x = values[i % 4]
+        assert +x is x
+        flipped = ~x
+        alias = flipped
+        assert flipped is alias and flipped == -x - 1
+        if i % 4 == 0:
+            # An int/float comparison is exact; integer true division rounds the ratio.
+            assert x != 9007199254740992.0
+            assert x / 3 == 3002399751580331.0
+    return n
+
+def string_value_eq(n):
+    words = ("alpha", "omega")
+    hits = 0
+    for i in range(n):
+        w = words[i & 1]
+        equal = w == "alpha"
+        unequal = w != "omega"
+        hits += equal + unequal
+    return hits
+
+def bool_invert_warnings(n):
+    import warnings
+    flags = (True, False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        for i in range(n):
+            value = flags[i & 1]
+            result = ~value
+    return len(caught)
+
+def reflected_value_exit(n):
+    class Reflected:
+        def __init__(self):
+            self.calls = 0
+        def __gt__(self, other):
+            self.calls += 1
+            return other + 11
+    probe = Reflected()
+    values = (2, probe)
+    total = 0
+    for i in range(n):
+        item = values[i == n - 1]
+        # A constant-left value comparison, not a branch or a truth conversion.
+        result = 1 < item
+        total += result
+    return total * 10 + probe.calls
+
 def inner_values(k):
     for v in range(k):
         yield v * 2
@@ -1230,6 +1433,20 @@ def observed_literal(n):
     for i in range(n):
         d = {'x': i}
         total += d['x']
+    return total
+
+def incremental_python_shapes(n):
+    total = 0
+    for i in range(n):
+        d = {}
+        d['left'] = i
+        d['right'] = i + 1
+        if i == 77:
+            assert list(d.items()) == [('left', 77), ('right', 78)]
+            del d['left']
+            d['left'] = i
+            assert list(d) == ['right', 'left']
+        total += d['left'] + d['right']
     return total
 
 def fixed_dict_checkpoint(d, alias, i):
@@ -1657,11 +1874,11 @@ fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
             fixture.interpreter.main_context_mut().rt.heap().verify().expect("valid compact literals");
         } else {
             let traces = fixture.traces("literalShapes", 100, int(10500));
-            assert_lowered("JS literals", &traces, &["NEWJSDICT", "dict.shape", "dict.entries"]);
+            assert_lowered("JS literals", &traces, &["NEWCOMPACTDICT", "dict.shape", "dict.entries"]);
             let traces = fixture.traces("incrementalShapes", 100, int(10000));
-            let id = jit::helpers::table().iter().position(|call| call.name == "js_shape_add").unwrap();
+            let id = jit::helpers::table().iter().position(|call| call.name == "dict_shape_add").unwrap();
             let add = format!("call:{id}");
-            assert_lowered("JS shape transitions", &traces, &["NEWJSDICT", &add, "dict.shape"]);
+            assert_lowered("JS shape transitions", &traces, &["NEWCOMPACTDICT", &add, "dict.shape"]);
         }
     }
 }
@@ -1843,6 +2060,32 @@ fn whitelisted_builtins_record_as_ir_and_helpers() {
         &traces,
         &["FPMATH", "list.len", "ABS", "MIN", "MAX", "call:6"],
     );
+}
+
+#[test]
+fn ordinary_allocation_tracks_class_and_metaclass_mutations() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("allocate_only", 100, int(100));
+    assert_lowered("ordinary allocation", &traces, &["NEWOBJ"]);
+    drop(fixture);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("constructor_changes", 100), int(300));
+}
+
+#[test]
+fn variadic_numeric_and_bounded_string_calls_lower_with_python_guards() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("variadic_leaves", 100, Value::from_f64(600.0));
+    assert_lowered("numeric leaves", &traces, &["FPMATH", "ABS", "MIN", "MAX"]);
+    let traces = fixture.traces("bounded_search", 100, int(300));
+    let method = format!("call:{}", jit::helpers::NATIVE_METHOD.0);
+    let index = format!("call:{}", jit::helpers::SEQ_INDEX.0);
+    assert_lowered("bounded string and sequence search", &traces, &[&method, &index]);
+    drop(fixture);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("variadic_leaves", 100), Value::from_f64(600.0));
+    assert_eq!(compiled.call("bounded_search", 100), int(300));
+    assert_eq!(compiled.call("native_leaf_exits", 100), int(100));
 }
 
 #[test]
@@ -2336,6 +2579,31 @@ fn big_ints_stay_in_the_trace() {
     }
 }
 
+#[test]
+fn python_wide_arithmetic_truth_and_value_equality() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("wide_float_peer", 100, Value::from_f64(4950.0));
+    assert_lowered("mixed float arithmetic", &traces, &["i64.flt"]);
+    let traces = fixture.traces("wide_truth", 100, int(99));
+    assert!(
+        traces.iter().any(|text| text.contains("MULOV")
+            && !text.contains("call:56")
+            && !text.contains("CALLG")),
+        "truth and `is None` must not box a wide int:\n{}",
+        traces.join("\n")
+    );
+    let traces = fixture.traces("string_value_eq", 100, int(100));
+    assert_lowered("str equality as a value", &traces, &["call:38"]);
+
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("wide_float_peer", 100), Value::from_f64(4950.0));
+    assert_eq!(compiled.call("wide_truth", 100), int(99));
+    assert_eq!(compiled.call("wide_edges", 150), int(150));
+    assert_eq!(compiled.call("string_value_eq", 101), int(102));
+    assert_eq!(compiled.call("reflected_value_exit", 100), int(1111));
+    assert_eq!(compiled.call("bool_invert_warnings", 50), int(50));
+}
+
 /// Slice copies reversed and stored back use one native in-place reversal; independent
 /// reversed copies still use the reversed-copy helper. Aliases and non-unit slices keep
 /// the interpreter's results (CPython 3.15).
@@ -2565,13 +2833,13 @@ fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
     assert_eq!(fixture.call("fixed_dict_paths", 100), int(15_750));
     let recordings = fixture.recorder().take_finished();
     let traces: Vec<_> = recordings.iter().map(check).collect();
-    assert_bound("fixed_dict_paths", &traces, &["NEWJSDICT", "NEWDICT"]);
+    assert_bound("fixed_dict_paths", &traces, &["NEWCOMPACTDICT", "NEWDICT"]);
     assert!(recordings.iter().any(|trace| {
         let ir = &trace.ir;
         ir.inst_refs().any(|r| ir.op(r) == IrOp::LOOP)
-            && ir.inst_refs().any(|r| ir.op(r) == IrOp::NEWJSDICT)
+            && ir.inst_refs().any(|r| ir.op(r) == IrOp::NEWCOMPACTDICT)
             && ir.inst_refs().any(|r| ir.op(r) == IrOp::NEWDICT)
-            && ir.inst_refs().filter(|&r| matches!(ir.op(r), IrOp::NEWJSDICT | IrOp::NEWDICT))
+            && ir.inst_refs().filter(|&r| matches!(ir.op(r), IrOp::NEWCOMPACTDICT | IrOp::NEWDICT))
                 .all(|r| jit::ir::sunk::is_sunk(ir, r))
     }), "expected a loop with every dictionary allocation sunk:\n{}", traces.join("\n"));
     for marker in ["DPROBE", "CALLG", "call:7", "call:8", "call:35", "call:42", "call:66"] {
@@ -2585,8 +2853,19 @@ fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
     assert_eq!(compiled.call("fixed_dict_gc", 64), int(118));
 }
 
-/// A heap observer need not be tracemalloc. Starting one before recording must neither
-/// elide Python dicts nor report the recorder's otherwise private frozen layout templates.
+#[test]
+fn incremental_python_displays_use_guarded_shape_additions() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("incremental_python_shapes", 100, int(10000));
+    let id = jit::helpers::table().iter().position(|call| call.name == "dict_shape_add").unwrap();
+    assert_lowered("Python shape transitions", &traces, &["NEWCOMPACTDICT", &format!("call:{id}")]);
+    drop(fixture);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("incremental_python_shapes", 300), int(90000));
+}
+
+/// An observer installed before or after compilation must see each Python dict, not
+/// the recorder's private frozen templates.
 #[test]
 fn observed_literals_do_not_prepare_templates() {
     use abi::{GcHeader, ObjKind};
@@ -2605,16 +2884,23 @@ fn observed_literals_do_not_prepare_templates() {
         });
     }
 
-    let mut fixture = Fixture::start(true);
-    let rt = &mut fixture.interpreter.main_context_mut().rt;
-    COUNTS.set((0, 0));
-    rt.heap_mut().set_alloc_observer(Some(gc::AllocObserver { allocated, freed: |_| {} }));
-    let result = fixture.call("observed_literal", 100);
-    fixture.interpreter.main_context_mut().rt.heap_mut().set_alloc_observer(None);
-    let (dicts, templates) = COUNTS.get();
-    assert_eq!(result, int(4950));
-    assert!(dicts >= 100, "missing observable Python literal allocations: {dicts}");
-    assert_eq!(templates, 0, "recorder template allocation leaked to observer");
+    for warm in [false, true] {
+        let mut fixture = Fixture::start(true);
+        if warm {
+            // Prepare the K template and the trace while unobserved. Installing
+            // the observer must also invalidate the compiled allocation shortcut.
+            assert_eq!(fixture.call("observed_literal", 100), int(4950));
+        }
+        let rt = &mut fixture.interpreter.main_context_mut().rt;
+        COUNTS.set((0, 0));
+        rt.heap_mut().set_alloc_observer(Some(gc::AllocObserver { allocated, freed: |_| {} }));
+        let result = fixture.call("observed_literal", 100);
+        fixture.interpreter.main_context_mut().rt.heap_mut().set_alloc_observer(None);
+        let (dicts, templates) = COUNTS.get();
+        assert_eq!(result, int(4950));
+        assert!(dicts >= 100, "missing observable literal allocations (warm={warm}): {dicts}");
+        assert_eq!(templates, 0, "private template allocation leaked to observer");
+    }
 }
 
 /// A global read in a loop whose body deletes and re-adds that global around another key

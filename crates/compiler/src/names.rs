@@ -206,7 +206,11 @@ impl<'a> Compiler<'a> {
         if &self.ast[name] == "__debug__" {
             return ExprDesc::Bool(self.optimize() == 0);
         }
-        let resolved = self.resolve(name);
+        self.load_resolved(self.resolve(name))
+    }
+
+    /// Loads a non-`__debug__` name whose storage was already needed by operand lowering.
+    pub(crate) fn load_resolved(&mut self, resolved: Resolved<'a>) -> ExprDesc {
         let class_comprehension =
             self.unit().kind == UnitKind::Class && !self.unit().inlined.is_empty();
         let ins = match (resolved.access, resolved.through) {

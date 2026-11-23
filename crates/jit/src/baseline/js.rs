@@ -2,12 +2,11 @@
 //! changed any output slot, so the interpreter can run the original instruction.
 
 use abi::{Thread, Value};
-use objects::{Exc, Gc, Rt, dict, to_abi};
+use objects::Rt;
+
+use super::MISS;
 use vm::code::{AttrCache, ItemCache};
 use vm::jit_api::{js_cache, js_fast_binop, js_fast_unary};
-
-/// Reserved result of a non-raising leaf that did not handle the operands.
-pub(super) const MISS: u64 = Value::ERR.to_bits();
 
 /// Returns the value of a live guarded attribute, or [`MISS`].
 pub(super) unsafe extern "C" fn get_prop(
@@ -110,37 +109,4 @@ pub(super) extern "C" fn remainder(left: Value, right: Value) -> u64 {
 /// The nontrivial strict equality cases (distinct strings or bigints of the same kind).
 pub(super) extern "C" fn strict_eq(left: Value, right: Value) -> u64 {
     u64::from(vm::js_runtime::js_strict_eq(left, right))
-}
-
-/// The literal allocation leaf. It either produces a complete object without a safepoint or
-/// declines, without publishing or consuming anything the normal constructor still needs.
-pub(super) unsafe extern "C" fn try_build(
-    th: *mut Thread,
-    template: Value,
-    items: *const Value,
-    count: usize,
-) -> u64 {
-    let Some(template) = Gc::<dict::FrozenDict>::downcast(template) else {
-        return MISS;
-    };
-    // SAFETY: The verified register window is readable, and this grant cannot run GC.
-    let (rt, values) = unsafe { (Rt::from_thread(th), core::slice::from_raw_parts(items, count)) };
-    dict::try_from_literal_template(rt, template, values).map_or(MISS, Value::to_bits)
-}
-
-/// The allocating path. TH has the instruction and frame published, so its constants and
-/// register window remain rooted if the collector or a frame observer runs.
-pub(super) unsafe extern "C" fn build(
-    th: *mut Thread,
-    template: Value,
-    items: *const Value,
-    count: usize,
-) -> u64 {
-    // SAFETY: Caller published TH and passes a verified stable register window.
-    let rt = unsafe { Rt::from_thread(th) };
-    let Some(template) = Gc::<dict::FrozenDict>::downcast(template) else {
-        return to_abi(Err(rt.raise(Exc::SystemError, "invalid object literal template")));
-    };
-    // SAFETY: The rooted frame window is readable for count values through allocation.
-    to_abi(unsafe { dict::from_literal_window(rt, template, items, count) })
 }

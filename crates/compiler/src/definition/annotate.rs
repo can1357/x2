@@ -133,9 +133,8 @@ fn conditional_set(cx: &mut Compiler<'_>) {
 /// namespace mapping already has the key.
 ///
 /// ```text
-///       LOAD_CONST k, '__annotations__'
 ///       LOAD_LOCALS m
-///       BR_CMP_VV k, m, IN|IfTrue -> done
+///       BR_CMP_VK m, K='__annotations__', IN|IfTrue|KLeft -> done
 ///       BUILD_DICT d, d, #0
 ///       STORE_NAME d, '__annotations__'
 /// done:
@@ -143,12 +142,11 @@ fn conditional_set(cx: &mut Compiler<'_>) {
 pub fn setup_annotations(cx: &mut Compiler<'_>) {
     let done = cx.label();
     let key = cx.constant(Constant::str(PyStr::new("__annotations__")));
-    let key = cx.materialize_next_reg(key);
     let mapping = cx.regs().alloc();
     cx.emit().ad(Op::LOAD_LOCALS, mapping, ());
     cx.branch_compare(
         CmpOp::In,
-        ExprDesc::Temp(key),
+        key,
         ExprDesc::Temp(mapping),
         BranchSense::IfTrue,
         done,
@@ -194,7 +192,7 @@ pub fn future_annotation(cx: &mut Compiler<'_>, stmt: StmtId) {
 ///
 /// ```text
 ///       BUILD_DICT d, d, #0
-///       LOAD_SMALLINT t, i;  <the set> s;  BR_CMP_VV t, s, IN|IfFalse -> skip
+///       <the set> s;  BR_CMP_VK s, K=i, IN|IfFalse|KLeft -> skip
 ///       <value> v;  LOAD_CONST k, 'name';  DICT_SET d, k, v
 /// skip: …
 ///       RETURN d
@@ -277,7 +275,6 @@ fn executed_annotations(
         let location = cx.set_location(ast.span(stmt));
         let skip = cx.label();
         let index = cx.int(Int::Small(index));
-        let index = cx.materialize_next_reg(index);
         let set = match conditions {
             Conditions::Class => {
                 let cell = cx
@@ -292,7 +289,7 @@ fn executed_annotations(
         };
         cx.branch_compare(
             CmpOp::In,
-            ExprDesc::Temp(index),
+            index,
             set,
             BranchSense::IfFalse,
             skip,

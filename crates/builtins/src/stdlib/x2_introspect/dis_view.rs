@@ -594,8 +594,16 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
         | Op::CMP_IS
         | Op::CMP_IS_NOT
         | Op::CMP_IN
-        | Op::CMP_NOT_IN => {
-            let Some(op) = CmpOp::from_u8(ins.op as u8 - Op::CMP_EQ as u8) else {
+        | Op::CMP_NOT_IN
+        | Op::CMP_K => {
+            let op = if ins.op == Op::CMP_K {
+                ins.x_payload()
+                    .and_then(|x| CmpFlags::from_u8(x as u8))
+                    .map(CmpFlags::op)
+            } else {
+                CmpOp::from_u8(ins.op as u8 - Op::CMP_EQ as u8)
+            };
+            let Some(op) = op else {
                 return;
             };
             let (opname, arg) = comparison(op, false);
@@ -619,6 +627,7 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
             let target = ins.view_jump();
             let if_true = flags.sense() == BranchSense::IfTrue;
             let against_none = ins.op == Op::BR_CMP_VK
+                && !flags.constant_left()
                 && matches!(flags.op(), CmpOp::Is | CmpOp::IsNot)
                 && t.code
                     .consts()
@@ -682,7 +691,7 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
         Op::BUILD_LIST => first("BUILD_LIST", Some(ins.c as i64)),
         Op::BUILD_TUPLE => first("BUILD_TUPLE", Some(ins.c as i64)),
         Op::BUILD_SET => first("BUILD_SET", Some(ins.c as i64)),
-        Op::BUILD_DICT => first("BUILD_MAP", Some(ins.c as i64)),
+        Op::BUILD_DICT | Op::BUILD_DICT_SHAPE => first("BUILD_MAP", Some(ins.c as i64)),
         Op::BUILD_STR => first("BUILD_STRING", Some(ins.c as i64)),
         Op::BUILD_SLICE => first("BUILD_SLICE", Some(ins.c as i64)),
         Op::BUILD_TEMPLATE => first("BUILD_TEMPLATE", None),

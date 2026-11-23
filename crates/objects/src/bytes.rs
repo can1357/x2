@@ -164,6 +164,46 @@ pub fn exact_type(rt: &Rt, seq: Value) -> Option<BuiltinType> {
     View::exact(rt, seq).map(View::builtin)
 }
 
+/// Leaf subscript for the VM. A failed probe leaves index conversion, exceptions and
+/// subclass slot dispatch to the ordinary protocol.
+#[inline(always)]
+pub fn get_smallint(rt: &Rt, seq: Value, key: Value) -> Option<Value> {
+    if !key.is_int() || !seq.is_obj() {
+        return None;
+    }
+    let view = View::exact(rt, seq)?;
+    let index = crate::list::small_index(key, view.len())?;
+    let data = match view {
+        View::Bytes(b) => data_ptr(b),
+        View::Array(b) => b.data.get(),
+    };
+    // SAFETY: seq roots the live window and no mutation ran after the bounds check.
+    Value::int(i64::from(unsafe { data.add(index).read() }))
+}
+
+/// Overwrite one initialized byte without resizing, including while a buffer is exported.
+#[inline(always)]
+pub fn set_smallint(rt: &Rt, seq: Value, key: Value, value: Value) -> bool {
+    if !key.is_int() || !value.is_int() || !seq.is_obj() {
+        return false;
+    }
+    let Some(array) = Gc::<ByteArray>::downcast(seq) else {
+        return false;
+    };
+    if !rt.is_exact(seq, BuiltinType::ByteArray) {
+        return false;
+    }
+    let Ok(byte) = u8::try_from(value.as_int()) else {
+        return false;
+    };
+    let Some(index) = crate::list::small_index(key, array.len.get()) else {
+        return false;
+    };
+    // SAFETY: in the current live window; neither conversion nor store can run Python.
+    unsafe { array.data.get().add(index).write(byte) };
+    true
+}
+
 /// Indexes or slices a native byte sequence; the caller has selected its builtin slot.
 pub fn getitem(rt: &mut Rt, seq: Value, key: Value) -> PyResult<Value> {
     mutate::getitem(rt, seq, key)

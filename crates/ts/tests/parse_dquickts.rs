@@ -32,7 +32,7 @@ fn units(root: &CodeUnit) -> Vec<&CodeUnit> {
 }
 
 #[test]
-fn static_object_shapes_survive_cache_and_exclude_non_plain_literals() {
+fn static_object_prefix_shapes_survive_cache() {
     let code = ts::compile_module(
         r#"const a = {right: f(), "left": g(), 3: h()};
            const b = {x: f(), "x": g()};
@@ -44,12 +44,19 @@ fn static_object_shapes_survive_cache_and_exclude_non_plain_literals() {
     ).unwrap();
     let cached = compiler::cache::decode(&compiler::cache::encode(&code)).unwrap();
     let shapes: Vec<_> = cached.consts.iter().filter_map(|constant| match constant {
-        compiler::Constant::JsShape(names) => {
-            Some(names.iter().map(|&name| cached.name(name)).collect::<Vec<_>>())
+        compiler::Constant::DictShape(names) => {
+            Some(names.iter().map(|key| {
+                let compiler::Constant::Str(text) = &cached.consts[key.index()] else {
+                    panic!("static literal key is not a string")
+                };
+                text.as_py_str().as_str().unwrap()
+            }).collect::<Vec<_>>())
         }
         _ => None,
     }).collect();
-    assert_eq!(shapes, [vec!["right", "left", "3"]]);
+    // The duplicate reuses one slot; computed, spread, prototype and accessor
+    // properties stop the static prefix. An ordinary method can remain in it.
+    assert_eq!(shapes, [vec!["right", "left", "3"], vec!["x"], vec!["x", "method"]]);
 }
 
 /// Whether `root` or any descendant unit carries `flag`.

@@ -235,6 +235,34 @@ fn cells_snapshots_generators_and_tracing() {
 }
 
 #[test]
+fn reading_an_operand_precedes_reentrant_writes_to_the_caller() {
+    run(
+        r"import sys
+class Middle:
+    def __gt__(self, other):
+        sys._getframe(1).f_locals['middle'] = None
+        return True
+    def __lt__(self, other):
+        return other == 9
+def chain(middle):
+    return 7 < middle < 9
+def conditional(middle):
+    if 7 < middle < 9:
+        return True
+    return False
+def right():
+    sys._getframe(1).f_locals['left'] = 40
+    return 2
+def add(left):
+    return left + right()
+assert chain(Middle()) and conditional(Middle())
+assert add(7) == 9
+",
+        false,
+    );
+}
+
+#[test]
 fn generator_and_returned_frames_under_gc_stress() {
     run(GENERATOR_STRESS, true);
 }

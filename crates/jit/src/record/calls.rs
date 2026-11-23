@@ -40,7 +40,7 @@ use super::access::{
 use super::consume::ConsumerKind;
 use super::{Abort, AboveResult, FreshKind, Insn, RecResult, Recorder, access, generic, iter};
 use crate::helpers::{self, ir_ok};
-use crate::ir::ops::{FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
+use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
 mod js_leaf;
@@ -68,6 +68,12 @@ enum Leaf {
     Cos,
     /// `math.floor`.
     Floor,
+    /// `math.ceil`.
+    Ceil,
+    /// `math.trunc`.
+    Trunc,
+    /// `math.fabs`, which returns a float even for integer arguments.
+    Fabs,
     /// The `range` class.
     Range,
     /// The one-argument `type` constructor.
@@ -197,9 +203,6 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             return constructor_result(rec, insn, callee_slot, callee);
         }
     }
-    if let Some((class, init)) = class_plan(rec, insn, callee) {
-        return class_call(rec, insn, callee_slot, class, init);
-    }
     call_leaf(rec, insn, callee_slot, insn.b..insn.b + insn.c)
 }
 
@@ -306,6 +309,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             return bound_call(rec, callee_slot, method, first, insn.c);
         }
         return call_leaf(rec, insn, callee_slot, first..first + insn.c);
+    }
+    if sequence_index(rec, insn, callee_slot, callee, insn.b..insn.b + 1 + insn.c)? {
+        return Ok(());
     }
     if (1..=2).contains(&insn.c) && is_dict_get(runtime(rec), callee, receiver) {
         return dict_get(rec, insn, callee_slot);
@@ -479,6 +485,8 @@ const NATIVE_METHODS: &[(BuiltinType, &str, usize, &[ArgRule])] = &[
     (BuiltinType::Str, "replace", 2, &[Plain, Plain, Plain]),
     (BuiltinType::Str, "find", 1, &[Plain, Plain, Plain]),
     (BuiltinType::Str, "rfind", 1, &[Plain, Plain, Plain]),
+    (BuiltinType::Str, "index", 1, &[Plain, Plain, Plain]),
+    (BuiltinType::Str, "rindex", 1, &[Plain, Plain, Plain]),
     (BuiltinType::Str, "count", 1, &[Plain, Plain, Plain]),
     (BuiltinType::Str, "isdigit", 0, &[]),
     (BuiltinType::Str, "isalpha", 0, &[]),
@@ -528,7 +536,7 @@ fn native_method_leaf(
     };
     let count = insn.c;
     count >= fewest
-        && count <= rules.len().min(2)
+        && count <= rules.len()
         && rules[..count].iter().enumerate().all(|(index, &rule)| {
             let value = rec.value(insn.b + 1 + index);
             match rule {
@@ -574,8 +582,8 @@ fn native_method(
     if super::join::count(rec, insn, callee, receiver)? {
         return Ok(());
     }
-    let none = kval(rec, Value::NONE)?;
-    let mut args = [none; 2];
+    let missing = kval(rec, Value::MISSING)?;
+    let mut args = [missing; 3];
     for (index, &rule) in rules.iter().take(insn.c).enumerate() {
         let slot = insn.b + 1 + index;
         let value = rec.value(slot);
@@ -593,11 +601,10 @@ fn native_method(
         };
     }
     let callee_ref = rec.kobj(callee)?;
-    let nargs = ir_ok(rec.ir().ki64(i64::try_from(insn.c).unwrap_or(0)))?;
     let result = helpers::call(
         rec,
         helpers::NATIVE_METHOD,
-        &[callee_ref, nargs, receiver, args[0], args[1]],
+        &[callee_ref, receiver, args[0], args[1], args[2]],
     )?;
     rec.set(insn.a, result);
     Ok(())
@@ -879,12 +886,34 @@ fn bind_defaults(
     let Some(function) = Gc::<Function>::exact(callee) else {
         return Err(Abort("defaults of a non-function"));
     };
-    let Some(defaults) = Gc::<Tuple>::exact(function.defaults()).filter(|_| fill != 0) else {
+    if fill == 0 {
         return Ok(());
-    };
-    let func = rec.kobj(callee)?;
+    }
+    guard_function(rec, function)?;
+    fill_defaults(rec, function, window, given, fill)
+}
+
+/// Pins the function and guards its current code and defaults.
+fn guard_function(rec: &mut Recorder, function: Gc<Function>) -> RecResult<IrRef> {
+    let value = function.value(runtime(rec));
+    let constant = rec.kobj(value)?;
     let version = function.version();
-    crate::deps::guard_version(rec, callee, func, Field::FuncVersion, version, version)?;
+    crate::deps::guard_version(rec, value, constant, Field::FuncVersion, version, version)?;
+    Ok(constant)
+}
+
+/// Copies trailing defaults under the caller's function version guard.
+fn fill_defaults(
+    rec: &mut Recorder,
+    function: Gc<Function>,
+    window: usize,
+    given: usize,
+    fill: usize,
+) -> RecResult<()> {
+    if fill == 0 {
+        return Ok(());
+    }
+    let defaults = Gc::<Tuple>::exact(function.defaults()).ok_or(Abort("missing defaults"))?;
     let first = tuple::len(defaults) - fill;
     for index in 0..fill {
         let default = tuple::item_at(defaults, first + index).unwrap_or(Value::NONE);
@@ -1233,7 +1262,7 @@ fn inline_bound(
 
 /// The values of the call window slots `slots`, in order.
 fn window_refs(rec: &mut Recorder, slots: Range<usize>) -> RecResult<Vec<IrRef>> {
-    let mut refs = Vec::with_capacity(slots.len() + 1);
+    let mut refs = Vec::with_capacity(slots.len());
     for slot in slots {
         refs.push(value_ref(rec, slot)?);
     }
@@ -1590,28 +1619,18 @@ fn js_new(
         return Ok(false);
     }
     let (function, takes_receiver) = plan.body();
-    let version = function.version();
-    let function = function.value(rt);
     let intrinsic_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, intrinsic_ref, intrinsic)?;
     let ctor_ref = value_ref(rec, insn.b)?;
     guard_identity(rec, ctor_ref, ctor)?;
-    let function_ref = rec.kobj(function)?;
-    crate::deps::guard_version(rec, function, function_ref, Field::FuncVersion, version, version)?;
+    let function_ref = guard_function(rec, function)?;
+    let function = function.value(rt);
     let bind = usize::from(takes_receiver);
     let copy = (insn.c - 1).min(arity - bind);
     let args = window_refs(rec, insn.b + 1..insn.b + 1 + copy)?;
     let receiver = match plan {
         JsNewPlan::Class(class, _) => {
-            let class_ref = rec.kobj(ctor)?;
-            let version = class.version.get();
-            crate::deps::guard_version(rec, ctor, class_ref, Field::TypeVersion, version, version)?;
-            let metatype = class.ty();
-            let version = metatype.version.get();
-            let meta = metatype.value(runtime(rec));
-            guard_type_is(rec, class_ref, metatype)?;
-            let meta_ref = rec.kobj(meta)?;
-            crate::deps::guard_version(rec, meta, meta_ref, Field::TypeVersion, version, version)?;
+            let class_ref = guard_constructor_class(rec, class)?;
             allocate_class_instance(rec, class, class_ref)?
         }
         JsNewPlan::Function(_) => {
@@ -1689,88 +1708,93 @@ pub(super) fn js_new_result(rec: &mut Recorder, receiver: IrRef, result: IrRef) 
     Ok(receiver)
 }
 
-/// The class and its `__init__` when `CALL A, B, C` of the class `callee` is the
-/// interpreter's Python-`__init__` class plan: the call site's plan (its cached class is the
-/// callee, its class version the class's, its `init` an exact non-resumable Python function
-/// taking the instance and the C values positionally, trailing defaults allowed), a class whose
-/// metatype is exactly `type`, of the `Instance` family, not abstract, whose `__new__` is
-/// `object.__new__` (so the allocation is `instance::new`, a `NEWOBJ`).
-fn class_plan(rec: &Recorder, insn: &Insn, callee: Value) -> Option<(Gc<Type>, Value)> {
-    let rt = runtime(rec);
-    let class = Gc::<Type>::downcast(callee)?;
-    let code = rec.code();
-    let site = *code.call_sites().get(insn.x as usize)?;
-    let object = rt.ty(BuiltinType::Object);
-    let plain = site.cached == callee
-        && site.class_version != 0
-        && site.class_version == class.version.get()
-        && rt.type_of(callee) == rt.ty(BuiltinType::Type)
-        && class.layout().kind == Some(ObjKind::Instance)
-        && !class.has_flags(TypeFlags::ABSTRACT)
-        && class.slot(Slot::New) == object.slot(Slot::New);
-    // The site's `init` is alive only while its class version matches (sites do not trace
-    // their plan's objects): read it only then.
-    if !plain {
-        return None;
-    }
-    let init = Gc::<Function>::exact(site.init).filter(|init| {
-        !init.code().is_resumable() && binds_positionally(*init, insn.c + 1).is_some()
-    })?;
-    Some((class, init.value(rt)))
-}
-
-/// `Cls(args)` by [`class_plan`]: the callee identity, the class's own version and its
-/// metatype guarded; the instance a guarded `NEWOBJ` of the class (no inline value bound:
-/// `__init__`'s stores append them), followed by `USE` of it when the class has a finalizer
-/// (its `__del__` must run when the instance dies, so neither DCE nor sinking may remove the
-/// allocation, which registers it); the inlined `__init__` frame at B + 2 (the interpreter's
-/// `enter_cont_init` placement) with the instance first, the C values after it and the
-/// trailing defaults as constants under a `func.version` guard
-/// ([`Recorder::push_init_frame`]: A receives the instance).
-fn class_call(
+/// The interpreter's plain instance allocation, optionally followed by an inlined
+/// `__init__`. For the latter the interpreter must use the same continuation window.
+fn record_class_call(
     rec: &mut Recorder,
     insn: &Insn,
     callee_slot: usize,
     class: Gc<Type>,
-    init: Value,
-) -> RecResult<()> {
+) -> RecResult<bool> {
+    use objects::typeops::{ClassCallPlan, class_call_plan};
+
     let rt = runtime(rec);
-    let class_value = class.value(rt);
-    let callee_ref = value_ref(rec, callee_slot)?;
-    guard_identity(rec, callee_ref, class_value)?;
-    let class_ref = rec.kobj(class_value)?;
-    let version = class.version.get();
-    crate::deps::guard_version(
-        rec,
-        class_value,
-        class_ref,
-        Field::TypeVersion,
-        version,
-        version,
-    )?;
-    guard_type_is(rec, class_ref, rt.ty(BuiltinType::Type))?;
-    let given = insn.c + 1;
-    let Some((arity, fill)) =
-        Gc::<Function>::exact(init).and_then(|f| binds_positionally(f, given))
-    else {
-        return Err(Abort("class plan without a positional __init__"));
-    };
-    let mut args = Vec::with_capacity(insn.c);
-    for slot in insn.b..insn.b + insn.c {
-        args.push(value_ref(rec, slot)?);
+    if class.layout().kind != Some(ObjKind::Instance) || rt.heap().alloc_observed() {
+        return Ok(false);
     }
+    let init = match class_call_plan(rt, class) {
+        ClassCallPlan::AllocateOnly { .. } if insn.c == 0 => None,
+        ClassCallPlan::PythonInit {
+            init,
+            class_version,
+            metatype_version,
+        } if insn.op == Op::CALL => {
+            let code = rec.code();
+            let Some(site) = code.call_sites().get(insn.x as usize) else {
+                return Ok(false);
+            };
+            if site.cached != class.value(rt)
+                || site.class_version != class_version
+                || site.version != metatype_version
+                || site.init != init
+            {
+                return Ok(false);
+            }
+            let Some(function) = Gc::<Function>::exact(init) else {
+                return Ok(false);
+            };
+            let Some(binding) = binds_positionally(function, insn.c + 1)
+                .filter(|_| !function.code().is_resumable())
+            else {
+                return Ok(false);
+            };
+            Some((function, binding))
+        }
+        _ => return Ok(false),
+    };
+    let callee_ref = value_ref(rec, callee_slot)?;
+    guard_identity(rec, callee_ref, class.value(rt))?;
+    let class_ref = guard_constructor_class(rec, class)?;
+    // NEWOBJ may sink. Observation can start after installation, including inside the loop.
+    helpers::guard_unobserved_allocs(rec)?;
+    let Some((init, (arity, fill))) = init else {
+        let instance = allocate_class_instance(rec, class, class_ref)?;
+        rec.set(insn.a, instance);
+        return Ok(true);
+    };
+    let args = window_refs(rec, insn.b..insn.b + insn.c)?;
     let window = insn.b + 2;
-    // Every guard before the allocation (the defaults' version guard included).
-    bind_defaults(rec, init, window, given, fill)?;
+    // A version miss must not allocate a finalizable receiver and then replay the call.
+    let function_ref = guard_function(rec, init)?;
+    fill_defaults(rec, init, window, insn.c + 1, fill)?;
     let instance = allocate_class_instance(rec, class, class_ref)?;
     rec.set(window, instance);
     for (index, arg) in args.into_iter().enumerate() {
         rec.set(window + 1 + index, arg);
     }
-    rec.push_init_frame(init, window, arity, instance)
+    rec.push_init_frame(init.value(rt), function_ref, window, arity, instance)?;
+    Ok(true)
+}
+
+/// Guards the class slots (including inherited slots) and metaclass `__call__` before
+/// allocating a receiver. The identity check on the callable is the caller's.
+fn guard_constructor_class(rec: &mut Recorder, class: Gc<Type>) -> RecResult<IrRef> {
+    let rt = runtime(rec);
+    let value = class.value(rt);
+    let class_ref = rec.kobj(value)?;
+    let version = class.version.get();
+    crate::deps::guard_version(rec, value, class_ref, Field::TypeVersion, version, version)?;
+    let metatype = class.ty();
+    guard_type_is(rec, class_ref, metatype)?;
+    let meta = metatype.value(rt);
+    let meta_ref = rec.kobj(meta)?;
+    let version = metatype.version.get();
+    crate::deps::guard_version(rec, meta, meta_ref, Field::TypeVersion, version, version)?;
+    Ok(class_ref)
 }
 
 /// The initialized header of a fresh ordinary instance, exposed to inline member stores.
+/// Pin finalizable instances with `USE`: sinking or deleting them would skip `__del__`.
 fn allocate_class_instance(
     rec: &mut Recorder,
     class: Gc<Type>,
@@ -1786,6 +1810,68 @@ fn allocate_class_instance(
     let aux_field = rec.emit(IrOp::FREF, IrType::PTR, instance.0, Field::HdrAux as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
     Ok(instance)
+}
+
+/// An exact `list.index` or `tuple.index` hit, without Python equality or bound conversion.
+fn sequence_index(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    mut args: Range<usize>,
+) -> RecResult<bool> {
+    let Some(entry) = descr::native_entry(callee) else {
+        return Ok(false);
+    };
+    let receiver_slot = match entry {
+        NativeEntry::Unbound { def, owner } if def.intrinsic == Some(objects::Intrinsic::SequenceIndex) => {
+            let Some(slot) = args.next() else {
+                return Ok(false);
+            };
+            let receiver = rec.value(slot);
+            if !matches!(receiver.kind(), Kind::List | Kind::Tuple)
+                || runtime(rec).type_of(receiver) != owner
+            {
+                return Ok(false);
+            }
+            Some(slot)
+        }
+        NativeEntry::Bound { def, .. } if def.intrinsic == Some(objects::Intrinsic::SequenceIndex) => None,
+        _ => return Ok(false),
+    };
+    if !(1..=3).contains(&args.len()) {
+        return Ok(false);
+    }
+    let arg = |i| args.clone().nth(i).map_or(Value::MISSING, |s| rec.value(s));
+    let receiver = receiver_slot.map_or(callee, |s| rec.value(s));
+    if helpers::index_leaf(receiver, arg(0), arg(1), arg(2)).is_none() {
+        return Ok(false);
+    }
+
+    let sequence = if let Some(slot) = receiver_slot {
+        let function = value_ref(rec, callee_slot)?;
+        guard_identity(rec, function, callee)?;
+        rec.get(slot)?
+    } else {
+        // Guard the native callable's type, then let the helper check its definition and
+        // extract its receiver. Don't root a transient method or its list just for the call.
+        let function = rec.get(callee_slot)?;
+        guard_type_is(rec, function, runtime(rec).type_of(callee))?;
+        function
+    };
+    let missing = kval(rec, Value::MISSING)?;
+    let mut refs = [missing; 3];
+    for (arg, slot) in refs.iter_mut().zip(args) {
+        *arg = value_ref(rec, slot)?;
+    }
+    let result = helpers::call(
+        rec,
+        helpers::SEQ_INDEX,
+        &[sequence, refs[0], refs[1], refs[2]],
+    )?;
+    let index = rec.emit(IrOp::UNBOX, IrType::INT.guarded(), result.0, 0)?;
+    rec.set(insn.a, index);
+    Ok(true)
 }
 
 /// Whether `callee(receiver, ...)` is `dict.get` on an exact dict.
@@ -2247,6 +2333,14 @@ fn call_leaf(
     args: Range<usize>,
 ) -> RecResult<()> {
     let callee = rec.value(callee_slot);
+    if let Some(class) = Gc::<Type>::downcast(callee)
+        && record_class_call(rec, insn, callee_slot, class)?
+    {
+        return Ok(());
+    }
+    if sequence_index(rec, insn, callee_slot, callee, args.clone())? {
+        return Ok(());
+    }
     if insn.op == Op::CALL && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(());
     }
@@ -2258,7 +2352,7 @@ fn call_leaf(
     });
     let count = args.len();
     let leaf = leaf_of(rt, rec.value(callee_slot))
-        .filter(|&leaf| accepts(rt, leaf, &values[..count.min(3)], count))
+        .filter(|&leaf| accepts(rec, leaf, &values[..count.min(3)], args.clone()))
         .filter(|&leaf| {
             leaf != Leaf::Len
                 || native_len(rt, values[0]).is_none_or(|len| may_trace_native(rec, len))
@@ -2363,25 +2457,35 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
             return Some(Leaf::Type);
         }
     }
+    // Use the immutable native definition, not a module's writable __name__ (e.g.
+    // cmath.sqrt and math.sqrt have different return types).
+    let def = descr::native_def(callee)?;
+    match (def.intrinsic, def.name) {
+        (Some(objects::Intrinsic::Extremum), "min") => return Some(Leaf::Min),
+        (Some(objects::Intrinsic::Extremum), "max") => return Some(Leaf::Max),
+        (Some(objects::Intrinsic::Math), name) => {
+            return match name {
+                "sqrt" => Some(Leaf::Sqrt),
+                "sin" => Some(Leaf::Sin),
+                "cos" => Some(Leaf::Cos),
+                "floor" => Some(Leaf::Floor),
+                "ceil" => Some(Leaf::Ceil),
+                "trunc" => Some(Leaf::Trunc),
+                "fabs" => Some(Leaf::Fabs),
+                _ => None,
+            };
+        }
+        _ => {}
+    }
     let (name, def_name) = module_function(rt, callee)?;
     if text_is(name, "builtins") {
         match def_name {
             "len" => Some(Leaf::Len),
             "abs" => Some(Leaf::Abs),
-            "min" => Some(Leaf::Min),
-            "max" => Some(Leaf::Max),
             "sum" => Some(Leaf::Sum),
             "isinstance" => Some(Leaf::IsInstance),
             "ord" => Some(Leaf::Ord),
             "iter" => Some(Leaf::Iter),
-            _ => None,
-        }
-    } else if text_is(name, "math") {
-        match def_name {
-            "sqrt" => Some(Leaf::Sqrt),
-            "sin" => Some(Leaf::Sin),
-            "cos" => Some(Leaf::Cos),
-            "floor" => Some(Leaf::Floor),
             _ => None,
         }
     } else if text_is(name, "_bisect") {
@@ -2405,9 +2509,10 @@ fn exact_set(rt: &Rt, value: Value) -> bool {
     rt.is_exact(value, BuiltinType::Set) || rt.is_exact(value, BuiltinType::FrozenSet)
 }
 
-/// Whether `leaf` called with the `count` arguments `args` (the first three) is computed by
-/// the IR with the builtin's exact result (no exception, no other path).
-fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
+/// Whether `leaf` on `slots` (`args` holds their first three values) is a supported IR path.
+fn accepts(rec: &Recorder, leaf: Leaf, args: &[Value], slots: Range<usize>) -> bool {
+    let rt = runtime(rec);
+    let count = slots.len();
     match (leaf, args) {
         (Leaf::Len, [x]) => {
             matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Dict | Kind::Str)
@@ -2423,8 +2528,10 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
         (Leaf::Ord, [x]) => Gc::<Str>::exact(*x)
             .and_then(string::single_code_point)
             .is_some(),
-        (Leaf::Abs | Leaf::Floor, [x]) => is_number(*x),
-        (Leaf::Min | Leaf::Max, [a, b]) => is_number(*a) && is_number(*b) && a.kind() == b.kind(),
+        (Leaf::Abs | Leaf::Fabs | Leaf::Floor | Leaf::Ceil | Leaf::Trunc, [x]) => is_number(*x),
+        (Leaf::Min | Leaf::Max, [first, _, ..]) => {
+            is_number(*first) && slots.skip(1).all(|slot| rec.value(slot).kind() == first.kind())
+        }
         (Leaf::Min | Leaf::Max, [items]) if count == 1 => fold_kind(*items, false).is_some(),
         (Leaf::Sum, [items]) if count == 1 => fold_kind(*items, true).is_some(),
         (Leaf::Sqrt, [x]) => {
@@ -2750,6 +2857,11 @@ fn emit_leaf(
             rec.guard(IrOp::NE, point, missing)?;
             Ok(point)
         }
+        Leaf::Fabs => {
+            let x = rec.get(first)?;
+            let x = as_float(rec, x)?;
+            rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)
+        }
         Leaf::Abs => {
             let x = rec.get(first)?;
             if rec.ir().ty(x).base() == IrType::INT {
@@ -2780,18 +2892,22 @@ fn emit_leaf(
             emit_fold(rec, op, first, kind)
         }
         Leaf::Min | Leaf::Max => {
-            let a = rec.get(first)?;
-            let b = rec.get(first + 1)?;
-            let t = rec.ir().ty(a).base();
-            if rec.ir().ty(b).base() != t {
-                return Err(Abort("min/max operands of different kinds"));
-            }
+            let mut best = rec.get(first)?;
+            let t = rec.ty(best);
             let op = if leaf == Leaf::Min {
                 IrOp::MIN
             } else {
                 IrOp::MAX
             };
-            rec.emit(op, t, a.0, b.0)
+            for slot in args.skip(1) {
+                let item = rec.get(slot)?;
+                if rec.ty(item) != t {
+                    return Err(Abort("min/max operands of different kinds"));
+                }
+                // Ties and unordered comparisons keep the earlier argument.
+                best = rec.emit(op, t, best.0, item.0)?;
+            }
+            Ok(best)
         }
         Leaf::IsInstance => {
             let x = rec.get(first)?;
@@ -2867,16 +2983,21 @@ fn emit_leaf(
             };
             helpers::call(rec, id, &[x])
         }
-        Leaf::Floor => {
+        Leaf::Floor | Leaf::Ceil | Leaf::Trunc => {
             let x = rec.get(first)?;
             if rec.ir().ty(x).base() == IrType::INT {
                 return Ok(x);
             }
-            let floor = rec.emit(IrOp::FPMATH, IrType::FLT, x.0, FPM_FLOOR)?;
+            let operation = match leaf {
+                Leaf::Ceil => FPM_CEIL,
+                Leaf::Trunc => FPM_TRUNC,
+                _ => FPM_FLOOR,
+            };
+            let rounded = rec.emit(IrOp::FPMATH, IrType::FLT, x.0, operation)?;
             rec.emit(
                 IrOp::CONV,
                 IrType::INT.guarded(),
-                floor.0,
+                rounded.0,
                 conv_mode(IrType::FLT, IrType::INT),
             )
         }

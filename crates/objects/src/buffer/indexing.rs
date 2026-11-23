@@ -45,8 +45,13 @@ fn dimension_index(
     key: Value,
     dimension: usize,
 ) -> PyResult<usize> {
-    let index = number::index_isize(rt, key, Some(Exc::IndexError))?;
-    view.live(rt)?;
+    let index = if key.is_int_or_bool() && let Ok(index) = isize::try_from(key.as_int()) {
+        index
+    } else {
+        let index = number::index_isize(rt, key, Some(Exc::IndexError))?;
+        view.live(rt)?; // __index__ can release the view.
+        index
+    };
     let length = view.export.shape[dimension] as isize;
     let index = if index < 0 {
         index.saturating_add(length)
@@ -66,6 +71,12 @@ fn selection(rt: &mut Rt, this: Value, key: Value, access: Access) -> PyResult<S
     let view = receiver(&this);
     view.live(rt)?;
     let ndim = view.export.shape.len();
+    if ndim == 1 && key.is_int_or_bool() {
+        let index = dimension_index(rt, view, key, 0)?;
+        return Ok(Selection::Element(
+            view.export.offset + index as isize * view.export.strides[0],
+        ));
+    }
     if ndim == 0 {
         if let Some(tuple) = Gc::<Tuple>::downcast(key)
             && tuple::len(tuple) == 0
@@ -307,6 +318,29 @@ pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
         }
     }
     Ok(Value::NONE)
+}
+
+// Do not cache an export address in a trace: aliases may mutate it, and release
+// invalidates it even when the receiver and index have not changed.
+pub(super) fn trace_getitem(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[key] = args else { return None };
+    (names.is_none() && key.is_int()).then(|| getitem(rt, this, key))
+}
+
+pub(super) fn trace_setitem(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[key, value] = args else { return None };
+    (names.is_none() && key.is_int() && (value.is_int_or_bool() || value.is_float()))
+        .then(|| setitem(rt, this, args))
 }
 
 pub(super) fn delitem(rt: &mut Rt, this: Value, _key: Value) -> PyResult<Value> {

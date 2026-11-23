@@ -272,6 +272,7 @@ set), **M** guard bit mandatory.
 | 87 | `UMULH` | ref | ref | N C | i64 | high half of the 128-bit product of the two unsigned operand bit patterns |
 | 88 | `NEWDICT` | ref | lit | A M | dict | exact dict from op2 ordered constant-string key/value pairs in the op1 argument chain; sinkable |
 | 89 | `NEWMETHOD` | ref | ref | A M | obj | exact Python method binding function constant op1 to receiver op2; exits can materialise the wrapper and restore its receiver |
+| 90 | `NEWCOMPACTDICT` | ref | lit | A M | dict | Exact dict with op2 inline values and a frozen key template in op1. Allocation and stores may sink; exits rebuild a fresh dict with the original keys and latest values. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -329,9 +330,10 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `SET_ITEM_LIST_INT` | as above + `ASTORE` + `ABAR list index` when the value may be a heap reference |
 | | `GET_ITEM_DICT SET_ITEM_DICT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
 | | `GET_ITEM_STR_INT` | Exact inline width-1 str: normalize the index, guard bounds and storage, `XLOAD u8` from `str.data`, then load the shared Latin-1 str by code unit; otherwise `str_item` with a `MISSING` exit |
-| | `GET_ITEM SET_ITEM DEL_ITEM GET_ITEM_K SET_ITEM_K` (canonical) | G |
+| | `GET_ITEM_K SET_ITEM_K` on a shaped dict | Guard `dict.shape`, load `dict.entries` from the current receiver, then load or overwrite the fixed word. Plain stores retain the indexed barrier. Other layouts can use `DPROBE` or the runtime protocol. |
+| | `GET_ITEM SET_ITEM DEL_ITEM` (canonical) | Exact sequence and mapping paths when supported; otherwise G. |
 | unary | `POS NEG INVERT NOT BOOL` | int/flt: `NEG` (int `M`), `BNOT`; `NOT`/`BOOL` of known kinds fold to the branch-specialised constant after a truth guard; else G (P13) |
-| compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE` | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); `None` equality as below; otherwise G |
+| compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE`, or `CMP_K` with the same comparison in either operand order | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); `None` equality as below; otherwise G |
 | | `CMP_IS CMP_IS_NOT` | `EQ/NE` on boxed bits (P13) |
 | | `CMP_IN CMP_NOT_IN` | G |
 | branches | `BR_TRUE BR_FALSE` | truth of int/flt/bool/None/exact container or `str` (`FLOAD *.len`, `str.length`; a constant for a known `str`) as a guard in the observed direction (P13); an object whose type has neither `__bool__` nor `__len__` is constant true behind its `type.version` guard; a type with either slot, and the `Special` singletons, G |
@@ -472,7 +474,7 @@ slot to `None`, and stores the decremented length. Removing the reference does n
 barrier. The empty-list guard exits before the call so the interpreter raises `IndexError`;
 indexed pop and subclass methods do not use this path.
 
-**Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ`/`NEWJSDICT` stay single guarded
+**Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ`/`NEWCOMPACTDICT` stay single guarded
 instructions (§6.2), and the backend may inline the GC's size-class cursor bump in their
 lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets exported by
 `gc`:
@@ -487,7 +489,7 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
 - **Initialise:** set every traced payload word before the next GC point, since slots are not
   zeroed. For a tuple, `len` plus `None` items. For a list of at most `INLINE_MAX` items, the
   struct words `objects::list::fresh_layout` gives (the items pointer is the object's address
-  plus the inline area's offset) and `None` inline items. A compact `NEWJSDICT` holds its
+  plus the inline area's offset) and `None` inline items. A compact `NEWCOMPACTDICT` holds its
   frozen literal template and a private inline value window. Its entries pointer addresses
   that window; the lookup table belongs to the template. For an instance, exactly what
   `alloc_object` does (`objects::instance::fresh_layout`/`fresh_aux`): `hdr.aux` with the
@@ -1365,7 +1367,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 78 `STR_PLAN_LEN` | `str_plan_len` | `(th, plan, p0, p1, p2, p3)` | i64 | LOAD | Code-point length of a supported format plan without rendering. Negative if a field, digit limit, or allocation observer needs ordinary formatting. |
 | 79 `LIST_ITEMS_MATCH` | `list_items_match` | `(list, expected_tuple)` | i64 | LOAD | Match the complete sequence of element identities against the trace-rooted tuple, without Python equality. |
 | 80 `STR_COPY` | `str_copy` | `(th, template)` | val | ALLOC | Fresh exact string for an unsunk `NEWSTR`; `MISSING` on allocation failure. |
-| 81 `ALLOC_JS_DICT` | `alloc_js_dict` | `(th, template)` | val | ALLOC | Allocate a compact exact dict from its immutable template, with values initialized to `None`; `MISSING` on failure. |
+| 81 `ALLOC_COMPACT_DICT` | `alloc_compact_dict` | `(th, template)` | val | ALLOC | Allocate a compact exact dict from its immutable template, with values initialized to `None`; `MISSING` on failure. |
 | 83 `SEQ_FOLD` | `seq_fold` | `(xs, op: i64)` | val | LOAD | `min` (op 0), `max` (1) or `sum` (2) of an exact list or tuple, without Python: all items immediate ints (or, for `min`/`max`, all floats; `item < best` / `item > best`, the first wins ties), an int sum within the immediate range; else `MISSING`, guarded `NE MISSING` by the recorder |
 | 84 `LIST_BARRIER` | `list_barrier` | `(th, list, index: i64)` | nil | STORE | remember the appended or overwritten list slot |
 | 85 `DICT_BARRIER` | `dict_barrier` | `(th, dict, index: i64)` | nil | STORE | remember an overwritten ordered entry |
@@ -1381,6 +1383,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 110 `TASK_STEP_ENTER` | `task_step_enter` | `(th, callee, positional, keywords)` | val | ALLOC RAISE STORE LOAD | the step's entry (probe, then `enter`): the context current before it, `MISSING` with nothing done when the probe declines; guarded `NE MISSING` after every guard of the step (`calls::task_step`) |
 | 111 `TASK_STEP_FINISH` | `task_step_finish` | `(th, previous, value, kind: i64)` | val | all | the step's end at its coroutine body's `YIELD` (kind 0) or `RETURN` (1) (`TaskStepHooks::finish`: the task's bookkeeping, may call `loop.call_soon`, then `leave_task` and the context's exit): `None`, or an error raised at the `CALL_EX` |
 | 112 `HALF_POW` | `half_pow` | `(x: f64, y: f64)`: `float::positive_power` | flt | pure | `x ** y` with a constant half-integer exponent (`halfpow::twice`) on a base guarded inside `halfpow::base_range`: the correctly rounded power (ADR 0160), finite there. With `|2y| <= 7` on a host with a fused multiply it is not a call: `record::arith::inline_half_power` emits `halfpow::candidates` (the fast path's own operations through `halfpow::Ops`: `FPMATH sqrt`, `ADD`, `SUB`, `MUL`, `DIV`, `MULERR`) and guards `EQ more less`, the rounding test `half_power` makes before its exact fallback; it does so only when the test passes for the base the recording met, so the guard's exit (the interpreter computes the exact power) is taken for about one base in 2^39 |
+| 124 `SEQ_INDEX` | `seq_index` | `(container, item, start, stop)` | val | LOAD | First matching index for an exact list/tuple or its bound `index` method; `MISSING` on absence or if comparing items or converting bounds needs Python. No user code runs before a miss. |
 
 **Allocation helpers and the collector.** Rows 11, 25 and 26 are the backend's lowering of an
 unsunk `NEWTUPLE`/`NEWLIST`/`NEWOBJ` (guarded, with the snapshot of the allocating instruction):
@@ -1414,8 +1417,11 @@ helper's; in a root loop a `SNAP_DICT_GET_MISS` snapshot, as `dict.get`), then r
 `__missing__`: a plain Python one inlined above the frame, a native one
 through its trace body (`defaultdict` with a builtin class factory); other misses replay the
 lookup so `__missing__` can run. Exact bytes and bytearray subscripts and
-iterator steps guard the current length before loading a byte; bytearray reads also load
-the current window pointer. Buffered iteration uses a checked native step only when it
+iterator steps guard the current length before loading a byte. Bytearray reads and writes
+reload the current window pointer; a byte store guards the index and immediate value range
+before writing. Scalar `array.array` and `memoryview` subscriptions use the checked native
+slot, which re-reads the live storage, bounds and format rather than caching an export address.
+Buffered iteration uses a checked native step only when it
 can return a complete line without a raw callback. A native method may supply a non-reentrant
 trace body, which either completes the call or declines before any observable effect.
 A definition may also carry a probe (`objects::ProbeFn`, `MethodDef::with_probe`): whether

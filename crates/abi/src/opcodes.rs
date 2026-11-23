@@ -24,7 +24,8 @@
 //!           str items, native iterators, polymorphic methods and list/dict stores; bd spare)
 //! e0-ef     reserved for JIT entry forms
 //! f0-f5     quickened JavaScript forms (runtime only)
-//! f6-ff     reserved for instrumentation
+//! f6        CMP_K: value-producing Python comparison with a constant operand
+//! f7-ff     reserved for instrumentation
 //! ```
 //!
 //! Every number not in the table is reserved and invalid; the verifier rejects it.
@@ -38,7 +39,7 @@ pub const JLOOP: u8 = 0xe0;
 /// Anchor byte of a compiled function entry (JIT): patched over `ENTER`.
 pub const JENTER: u8 = 0xe1;
 /// Opcode bytes reserved for instrumentation; no [`Op`] uses them.
-pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xf6..=0xff;
+pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xf7..=0xff;
 
 /// `JS_BR_CMP` C bit 4: `B` is an index into `K` instead of a register.
 pub const JS_BR_CMP_CONST: u32 = 1 << 4;
@@ -608,8 +609,8 @@ macro_rules! for_each_op {
             0xac IORVV [ABC(W, R, R)],
             /// `JavaScript` element store `R[B][R[C]] = R[A]`.
             0xad JS_SET_ELEM [ABC(R, R, R) + I_ITEM],
-            /// Fresh JavaScript object with ordered keys from `K[X]` and values `R[B..B+C]`.
-            0xae JS_BUILD_OBJECT [ABC(W, RB, CNT) + K],
+            /// Fresh exact dict with ordered keys from `K[X]` and values `R[B..B+C]`.
+            0xae BUILD_DICT_SHAPE [ABC(W, RB, CNT) + K],
             /// Quickened `STORE_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type
             /// version, each entry an inline-value or slot-field store (ADR 0018's entries).
             /// In the last spare byte of the arithmetic block: the quickened range is full.
@@ -736,6 +737,9 @@ macro_rules! for_each_op {
             0xf4 JS_SET_ELEM_CACHED [ABC(R, R, R) + I_ITEM => JS_SET_ELEM],
             /// Quickened JavaScript binary operation on immediate numbers.
             0xf5 JS_BINOP_NUMERIC [ABC(W, R, R) + FLG => JS_BINOP],
+            /// Compare `R[B]` and `K[C]` into `R[A]` without coercing the result.
+            /// X is the comparison id, with bit 4 set for `K[C] op R[B]`.
+            0xf6 CMP_K [ABC(W, R, K) + FLG],
         }
     };
 }
@@ -903,9 +907,8 @@ mod tests {
 
     #[test]
     fn table_has_every_opcode_of_the_plan() {
-        // Core, eight additions, five arithmetic families, range count, quickened opcodes,
-        // `JavaScript` operations.
-        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 35 + 11);
+        // Every byte below e0, six JS quickened forms, and the canonical CMP_K.
+        assert_eq!(Op::ALL.len(), 0xe0 + 6 + 1);
         for (byte, op) in [
             (0x7d, Op::JS_BINOP),
             (0x7e, Op::JS_BINOP_K),
@@ -917,12 +920,13 @@ mod tests {
             (0x9e, Op::JS_LOAD_METHOD),
             (0x9f, Op::JS_GET_ELEM),
             (0xad, Op::JS_SET_ELEM),
-            (0xae, Op::JS_BUILD_OBJECT),
+            (0xae, Op::BUILD_DICT_SHAPE),
         ] {
             assert_eq!(Op::from_u8(byte), Some(op), "{byte:#04x}");
             assert!(!op.is_quickened(), "{op:?}");
         }
         assert_eq!(Op::from_u8(0xbd), Some(Op::TRY_COUNT_RANGE_BIT));
+        assert_eq!(Op::from_u8(0xf6), Some(Op::CMP_K));
         for byte in 0x00..=0x6f {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
         }
@@ -1078,12 +1082,13 @@ mod tests {
             Op::LOAD_SUPER_METHOD,
             Op::TRY_COUNT_RANGE_BIT,
             Op::JS_BINOP,
+            Op::CMP_K,
             Op::JS_BINOP_K,
             Op::JS_BR_TRUTHY,
             Op::JS_BR_CMP,
             Op::JS_GET_ELEM,
             Op::JS_SET_ELEM,
-            Op::JS_BUILD_OBJECT,
+            Op::BUILD_DICT_SHAPE,
         ];
         for &op in Op::ALL.iter().filter(|op| !op.is_quickened()) {
             assert_eq!(
@@ -1106,7 +1111,7 @@ mod tests {
         ] {
             assert_eq!(op.info().x, Some(Role::Jump));
         }
-        for op in [Op::JS_BINOP, Op::JS_BINOP_K] {
+        for op in [Op::JS_BINOP, Op::JS_BINOP_K, Op::CMP_K] {
             assert_eq!(op.info().x, Some(Role::Flags), "{op:?}");
         }
         for op in [Op::JS_GET_ELEM, Op::JS_SET_ELEM] {

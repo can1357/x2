@@ -20,25 +20,93 @@ use crate::{definition, stmt, warnings};
 
 /// Lowers an expression, retaining its value in a descriptor.
 pub fn expr(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
+    operand(cx, id, None, false)
+}
+
+/// Evaluates `id`, snapshotting `earlier` (a borrowed local) before the first
+/// possibly effectful operation. Folded literals and fast-name reads need no copy.
+/// A terminal membership comparator may fold a list/set into an immutable constant.
+fn operand(
+    cx: &mut Compiler<'_>,
+    id: ExprId,
+    earlier: Option<&mut ExprDesc>,
+    membership: bool,
+) -> ExprDesc {
     if cx.stack_exhausted() {
         cx.overflow();
         return ExprDesc::None;
     }
     let ast = cx.ast;
     let location = cx.set_location(ast.span(id));
-    let value = lower(cx, id);
+    let literal = fold::literal(cx, id).or_else(|| {
+        if membership {
+            fold::membership_literal(cx, id)
+        } else {
+            None
+        }
+    });
+    let value = if let Some(literal) = literal {
+        literal
+    } else if let Expr::Name { id: name, .. } = ast[id] {
+        if &ast[name] == "__debug__" {
+            ExprDesc::Bool(cx.optimize() == 0)
+        } else {
+            let resolved = cx.resolve(name);
+            if let Some(first) = earlier
+                && !matches!(resolved.access, Access::Fast(_))
+            {
+                snapshot_before(cx, first, location);
+            }
+            cx.load_resolved(resolved)
+        }
+    } else {
+        if let Some(first) = earlier
+            && !inert_slice(cx, id)
+        {
+            snapshot_before(cx, first, location);
+        }
+        if membership
+            && let Expr::List { elts, .. } = ast[id]
+            && !ast[elts].iter().any(|&elt| matches!(ast[elt], Expr::Starred { .. }))
+        {
+            display::sequence(cx, &ast[elts], Op::BUILD_TUPLE)
+        } else {
+            lower(cx, id)
+        }
+    };
     cx.restore_location(location);
     value
 }
 
+/// Slice construction does not apply `__index__`: constant and fast-local bounds
+/// are only staged. Calls, computed bounds and namespace lookups are not inert.
+fn inert_slice(cx: &Compiler<'_>, id: ExprId) -> bool {
+    let Expr::Slice { lower, upper, step } = cx.ast[id] else {
+        return false;
+    };
+    [lower, upper, step].into_iter().flatten().all(|bound| {
+        match cx.ast[bound] {
+            Expr::Constant { .. } => true,
+            Expr::Name { id, .. } => matches!(cx.resolve(id).access, Access::Fast(_)),
+            _ => false,
+        }
+    })
+}
+
+/// Attribute the snapshot to the enclosing operation, not the right operand:
+/// a line event on entry to the latter should see the snapshot already taken.
+fn snapshot_before(cx: &mut Compiler<'_>, value: &mut ExprDesc, location: Location) {
+    let next = cx.emit().set_location(location);
+    *value = ExprDesc::Temp(cx.materialize_next_reg(*value));
+    cx.restore_location(next);
+}
+
 fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
-    if let Some(value) = fold::literal(cx, id) {
-        return value;
-    }
     let ast = cx.ast;
     match ast[id] {
+        // The stack-budget check in the speculative folder may decline even a literal.
         Expr::Constant { value, .. } => cx.literal(value),
-        Expr::Name { id, .. } => cx.load_name(id),
+        Expr::Name { .. } => unreachable!("handled by operand"),
         Expr::Attribute { value, attr, .. } => {
             if let Some(call) = super_attr::optimizable(cx, value, attr) {
                 return super_attr::load_attr(cx, call, attr);
@@ -54,15 +122,13 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
                 cx.warn(ast.span(value), &message);
             }
             let object = expr(cx, value);
-            let object = cx.pin(object);
-            let key = expr(cx, slice);
+            let (object, key) = operands(cx, object, slice, None);
             cx.get_item(object, key)
         }
         Expr::Slice { lower, upper, step } => slice(cx, lower, upper, step),
         Expr::BinOp { left, op, right } => {
             let left = expr(cx, left);
-            let left = cx.pin(left);
-            let right = expr(cx, right);
+            let (left, right) = operands(cx, left, right, None);
             cx.binary(op, left, right)
         }
         Expr::UnaryOp { op, operand } => {
@@ -75,8 +141,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
                 compare_warning(cx, operand);
                 let location = cx.set_location(ast.span(operand));
                 let left = expr(cx, left);
-                let left = cx.pin(left);
-                let right = fold::comparator(cx, right, inverse);
+                let (left, right) = operands(cx, left, right, Some(inverse));
                 let result = cx.compare(inverse, left, right);
                 cx.restore_location(location);
                 return result;
@@ -378,6 +443,34 @@ fn slice(
     )
 }
 
+/// A pending result is placed first; a borrowed local can stay in its slot until
+/// `operand` knows whether evaluating the right operand can overwrite it.
+fn operands(
+    cx: &mut Compiler<'_>,
+    left: ExprDesc,
+    id: ExprId,
+    terminal: Option<CmpOp>,
+) -> (ExprDesc, ExprDesc) {
+    let mut left = match left {
+        slot @ ExprDesc::Slot(_) => slot,
+        other => cx.pin(other),
+    };
+    let earlier = matches!(left, ExprDesc::Slot(_)).then_some(&mut left);
+    let membership = matches!(terminal, Some(CmpOp::In | CmpOp::NotIn));
+    let right = operand(cx, id, earlier, membership);
+    (left, right)
+}
+
+/// A middle operand survives both a potentially effectful comparison/truth test and
+/// evaluation of the next operand. Re-read neither the expression nor its local slot.
+fn keep_middle(cx: &mut Compiler<'_>, value: ExprDesc) -> ExprDesc {
+    if let ExprDesc::Slot(_) = value {
+        ExprDesc::Temp(cx.materialize_next_reg(value))
+    } else {
+        cx.pin(value)
+    }
+}
+
 fn comparison(
     cx: &mut Compiler<'_>,
     left: ExprId,
@@ -387,27 +480,21 @@ fn comparison(
     let ast = cx.ast;
     if ast[ops].len() == 1 {
         let left = expr(cx, left);
-        let left = cx.pin(left);
-        let right = fold::comparator(cx, ast[comparators][0], ast[ops][0]);
+        let (left, right) = operands(cx, left, ast[comparators][0], Some(ast[ops][0]));
         return cx.compare(ast[ops][0], left, right);
     }
     let join = cx.begin_join();
     let mut left = expr(cx, left);
-    left = cx.pin(left);
     let last = ast[ops].len() - 1;
     for (index, (&op, &id)) in ast[ops].iter().zip(&ast[comparators]).enumerate() {
-        let right = if index == last {
-            fold::comparator(cx, id, op)
-        } else {
-            expr(cx, id)
-        };
-        let right = cx.pin(right);
-        let result = cx.compare(op, borrowed(left), borrowed(right));
+        let (pinned, right) = operands(cx, left, id, (index == last).then_some(op));
+        left = pinned;
         if index == last {
-            let result = cx.end_join(join, result);
-            cx.release_all(&[left, right]);
-            return result;
+            let result = cx.compare(op, left, right);
+            return cx.end_join(join, result);
         }
+        let right = keep_middle(cx, right);
+        let result = cx.compare(op, borrowed(left), borrowed(right));
         cx.join_if(&join, result, BranchSense::IfFalse);
         left = retain_right(cx, left, right);
     }
@@ -426,18 +513,13 @@ fn branch_comparison(
     let last = ast[ops].len() - 1;
     let failed = (sense == BranchSense::IfTrue && last != 0).then(|| cx.label());
     let mut left = expr(cx, left);
-    left = cx.pin(left);
     for (index, (&op, &id)) in ast[ops].iter().zip(&ast[comparators]).enumerate() {
-        let right = if index == last {
-            fold::comparator(cx, id, op)
-        } else {
-            expr(cx, id)
-        };
-        let right = cx.pin(right);
+        let (pinned, right) = operands(cx, left, id, (index == last).then_some(op));
+        left = pinned;
         if index == last {
-            cx.branch_compare(op, borrowed(left), borrowed(right), sense, target);
-            cx.release_all(&[left, right]);
+            cx.branch_compare(op, left, right, sense, target);
         } else {
+            let right = keep_middle(cx, right);
             cx.branch_compare(
                 op,
                 borrowed(left),

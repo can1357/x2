@@ -8,7 +8,7 @@ use core::slice as raw_slice;
 
 use abi::{Access, Ctl, Ins, Op, Operands as Layout, Role, St, Thread, Value};
 use compiler::opflags::{CONVERSION_NONE, FORMAT_HAS_SPEC, YIELD_DELEGATED};
-use objects::dict::{self, Dict};
+use objects::dict::{self, Dict, FrozenDict};
 use objects::list::{self, List};
 use objects::set::{self, Set};
 use objects::{Exc, Gc, Rt, Slot, format, slice, to_abi, tuple, unit_to_abi};
@@ -46,6 +46,59 @@ macro_rules! builders {
 builders! {
     (BUILD_LIST, build_list), (BUILD_TUPLE, build_tuple), (BUILD_SET, build_set),
     (BUILD_DICT, build_dict),
+}
+
+/// `BUILD_DICT_SHAPE A, B, C + X:K`: instantiate the literal layout with C fresh field values.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn BUILD_DICT_SHAPE(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: X indexes the verified constant pool.
+    let template = unsafe {
+        let index = st.fetch().bits() as usize;
+        st.k(index)
+    };
+    let items = st.base.wrapping_add(o.b());
+    let count = o.c();
+    // Use the driver's active base, not the thread's last published frame. The explicit
+    // slice borrow ends before slow!: only the grant-only constructor may see this slice.
+    let hit = Gc::<FrozenDict>::downcast(template).and_then(|shape| {
+        // SAFETY: verified window in the separate VM stack mapping. No collection, root
+        // scan, callback or register write can occur during this borrow.
+        unsafe {
+            dict::try_from_literal_template(
+                Rt::from_thread(st.th),
+                shape,
+                core::slice::from_raw_parts(items, count),
+            )
+        }
+    });
+    let result = if let Some(value) = hit {
+        value
+    } else {
+        slow!(st, o, build_dict_shape(st.th, template, items, count))
+    };
+    // SAFETY: A is a verified destination, written only after construction succeeds.
+    unsafe { st.w(o.a(), result) };
+    Ctl::Next
+}
+
+/// # Safety
+/// The published frame roots `template` and the `count` readable slots at `items`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn build_dict_shape(
+    th: *mut Thread,
+    template: Value,
+    items: *const Value,
+    count: usize,
+) -> u64 {
+    // SAFETY: slow! published the running thread.
+    let rt = unsafe { Rt::from_thread(th) };
+    // SAFETY: frame mappings never move; the published frame roots the input through
+    // allocation. The constructor reads the raw slots after GC, without a live slice borrow.
+    to_abi(unsafe { dict::from_literal_descriptor_window(rt, template, items, count) })
 }
 
 /// `BUILD_SLICE A, B, C`: `R[A] = slice(R[B], R[B+1][, R[B+2]])`.

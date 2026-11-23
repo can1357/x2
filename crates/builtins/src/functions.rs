@@ -1196,8 +1196,8 @@ static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("pow", NativeFn::Keywords(pow)),
     MethodDef::method("round", NativeFn::Keywords(round)),
     MethodDef::method("sorted", NativeFn::Keywords(sorted)).with_trace(trace_sorted),
-    MethodDef::method("max", NativeFn::Keywords(max)),
-    MethodDef::method("min", NativeFn::Keywords(min)),
+    MethodDef::method("max", NativeFn::Keywords(max)).as_intrinsic(Intrinsic::Extremum),
+    MethodDef::method("min", NativeFn::Keywords(min)).as_intrinsic(Intrinsic::Extremum),
     MethodDef::method("sum", NativeFn::Keywords(sum)).as_intrinsic(Intrinsic::Sum),
     MethodDef::method("breakpoint", NativeFn::Keywords(breakpoint)),
 ];

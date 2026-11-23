@@ -107,18 +107,17 @@ pub(super) fn supported(rt: &mut Rt, text: &str) -> PyResult<Format> {
 }
 
 fn word(data: *const u8, size: usize) -> u64 {
-    let mut result = 0;
-    for index in 0..size {
-        // SAFETY: callers supply one initialized native-format element of at least size bytes.
-        let byte = unsafe { data.add(index).read() };
-        let shift = if cfg!(target_endian = "little") {
-            index
-        } else {
-            size - index - 1
-        } * 8;
-        result |= u64::from(byte) << shift;
+    // SAFETY: callers supply one initialized native-format element. A sliced or cast
+    // view need not be aligned, so these are deliberately unaligned native-endian loads.
+    unsafe {
+        match size {
+            1 => u64::from(data.read()),
+            2 => u64::from(data.cast::<u16>().read_unaligned()),
+            4 => u64::from(data.cast::<u32>().read_unaligned()),
+            8 => data.cast::<u64>().read_unaligned(),
+            _ => unreachable!("native scalar word width"),
+        }
     }
-    result
 }
 
 /// Reads one initialized element; the caller roots and pins the underlying exporter.
@@ -198,6 +197,9 @@ fn conversion<T>(rt: &mut Rt, format: Format, result: PyResult<T>) -> PyResult<T
 }
 
 fn unsigned(value: Value) -> Option<u64> {
+    if value.is_int_or_bool() {
+        return u64::try_from(value.as_int()).ok();
+    }
     int::with_big(value, |value| {
         if value.sign() == Sign::Minus {
             return None;

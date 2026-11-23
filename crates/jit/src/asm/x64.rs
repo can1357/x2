@@ -2932,7 +2932,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWTUPLE => "alloc_tuple",
         IrOp::NEWLIST => "alloc_list",
         IrOp::NEWDICT => "alloc_dict_fields",
-        IrOp::NEWJSDICT => "alloc_js_dict",
+        IrOp::NEWCOMPACTDICT => "alloc_compact_dict",
         IrOp::NEWITER => "new_iter",
         IrOp::NEWSTR => "str_copy",
         IrOp::NEWMETHOD => "new_method",
@@ -2986,7 +2986,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         return Ok(());
     }
     X64::call(cx, info.addr)?;
-    if ins.op() == IrOp::NEWJSDICT {
+    if ins.op() == IrOp::NEWCOMPACTDICT {
         let template = cx.ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
         cx.be.e.load_imm(Gpr::RSI, template, true);
         cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);

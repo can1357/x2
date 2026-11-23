@@ -5,7 +5,9 @@
 )]
 use super::attrs_cached;
 use super::globals_cached::specialise_global;
-use super::items_cached::{constant_dict_hit, constant_key_hit, watched_store};
+use super::items_cached::{
+    constant_dict_hit, constant_key_hit, constant_slot, indexed_store, watched_store,
+};
 use crate::cell::ClosureCell;
 use crate::code::{self, attr_site, global_site, running_code};
 use crate::frame::{self, AfterCall, header};
@@ -589,60 +591,6 @@ pub(super) unsafe fn python_dunder(
     (usize::from(function.positional_arity()) == arity).then_some(function)
 }
 
-macro_rules! get_item {
-    ($op:ident, $key:ident) => {
-        #[doc = concat!("Subscript lookup for `", stringify!($op), "`.")]
-        /// # Safety
-        /// Handler-body contract.
-        #[inline(always)]
-        pub unsafe fn $op(st: &mut St, o: impl Operands) -> Ctl {
-            // SAFETY: verified X site and input operands.
-            let (object, key) = unsafe {
-                let _ = st.fetch();
-                (st.r(o.b()), st.$key(o.c()))
-            };
-            // SAFETY: `st.th` is the running thread, linked to its runtime; the probes run
-            // no Python and mutate nothing.
-            let rt = unsafe { Rt::from_thread_ref(st.th) };
-            if let Some(value) = constant_key_hit(rt, object, key) {
-                // SAFETY: verified destination.
-                unsafe { st.w(o.a(), value) };
-                return Ctl::Next;
-            }
-            // Everything below calls out: the fast variant is the leaf hit above (D8).
-            generic!(st, o);
-            // SAFETY: `st.th` is the running thread, linked to its runtime; the probe runs
-            // no Python and mutates nothing.
-            let rt = unsafe { Rt::from_thread_ref(st.th) };
-            if let Some(value) = constant_dict_hit(rt, object, key) {
-                // SAFETY: verified destination.
-                unsafe { st.w(o.a(), value) };
-                return Ctl::Next;
-            }
-            // A constant slice of an exact list (`a[:]`, `a[::-1]`): straight to the list's
-            // slice copy, without the subscript protocol.
-            if let Some(list) = Gc::<List>::exact(object)
-                && Gc::<Slice>::downcast(key).is_some()
-            {
-                let value = slow!(st, o, list_get_item(st.th, list, key));
-                // SAFETY: verified destination.
-                unsafe { st.w(o.a(), value) };
-                return Ctl::Next;
-            }
-            // SAFETY: `st.th` is the running runtime.
-            if let Some(getter) = unsafe { python_dunder(st, object, Slot::GetItem, 2) } {
-                // SAFETY: exact arity 2; the X word is fetched.
-                return unsafe {
-                    frame::enter_py_above(st, o, getter, &[object, key], AfterCall::Write(o.a()))
-                };
-            }
-            let value = slow!(st, o, get_item(st.th, object, key));
-            // SAFETY: verified destination.
-            unsafe { st.w(o.a(), value) };
-            Ctl::Next
-        }
-    };
-}
 /// Subscript lookup with exact-container specialization after success.
 /// # Safety
 /// Handler-body contract.
@@ -651,7 +599,70 @@ pub unsafe fn GET_ITEM(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler-body contract; the implementation consumes the verified X word.
     unsafe { super::items_cached::canonical(st, o) }
 }
-get_item!(GET_ITEM_K, k);
+/// Constant-key subscription, with a guarded dictionary slot or an exact-container leaf.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn GET_ITEM_K(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: verified X site and input operands.
+    let (object, key, site) = unsafe {
+        let site = st.fetch().bits() as usize;
+        (st.r(o.b()), st.k(o.c()), site)
+    };
+    if let Some(map) = Gc::<Dict>::exact(object)
+        && key.is_str()
+    {
+        // SAFETY: this verified site has one immutable constant key; the guard
+        // identifies its live entry in map, not in the dict that populated the cache.
+        if let Some(index) = unsafe { constant_slot(st, site, map, key, o.fast()) } {
+            // SAFETY: the guard just pinned this live entry; A is the verified destination.
+            unsafe { st.w(o.a(), dict::value_at(map, index)) };
+            return Ctl::Next;
+        }
+        // Train a cold string site before the first-probe leaf can bypass it.
+        generic!(st, o);
+    }
+    // SAFETY: `st.th` is the running thread, linked to its runtime; the probes run
+    // no Python and mutate nothing.
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    if let Some(value) = constant_key_hit(rt, object, key) {
+        // SAFETY: verified destination.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    // Everything below calls out: the fast variant is the leaf hit above (D8).
+    generic!(st, o);
+    // SAFETY: `st.th` is the running thread, linked to its runtime; the probe runs
+    // no Python and mutates nothing.
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    if let Some(value) = constant_dict_hit(rt, object, key) {
+        // SAFETY: verified destination.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    // A constant slice of an exact list (`a[:]`, `a[::-1]`): straight to the list's
+    // slice copy, without the subscript protocol.
+    if let Some(list) = Gc::<List>::exact(object)
+        && Gc::<Slice>::downcast(key).is_some()
+    {
+        let value = slow!(st, o, list_get_item(st.th, list, key));
+        // SAFETY: verified destination.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+    // SAFETY: `st.th` is the running runtime.
+    if let Some(getter) = unsafe { python_dunder(st, object, Slot::GetItem, 2) } {
+        // SAFETY: exact arity 2; the X word is fetched.
+        return unsafe {
+            frame::enter_py_above(st, o, getter, &[object, key], AfterCall::Write(o.a()))
+        };
+    }
+    let value = slow!(st, o, get_item(st.th, object, key));
+    // SAFETY: verified destination.
+    unsafe { st.w(o.a(), value) };
+    Ctl::Next
+}
 /// Subscript assignment with exact-container specialization after success.
 /// # Safety
 /// Handler-body contract.
@@ -668,10 +679,24 @@ pub unsafe fn SET_ITEM(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 pub unsafe fn SET_ITEM_K(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified X site and all input operands; fetching X only moves `st.pc`.
-    let (object, key, value) = unsafe {
-        let _ = st.fetch();
-        (st.r(o.b()), st.k(o.c()), st.r(o.a()))
+    let (object, key, value, site) = unsafe {
+        let site = st.fetch().bits() as usize;
+        (st.r(o.b()), st.k(o.c()), st.r(o.a()), site)
     };
+    if let Some(map) = Gc::<Dict>::exact(object)
+        && key.is_str()
+    {
+        // SAFETY: the verified constant-key site pins a live entry on a hit. No mutation
+        // or safepoint intervenes; indexed_store handles the GC and lazy-import barriers.
+        if unsafe {
+            constant_slot(st, site, map, key, o.fast()).is_some_and(|index| {
+                indexed_store(Rt::from_thread_ref(st.th), map, index, value, o.fast())
+            })
+        } {
+            return Ctl::Next;
+        }
+        generic!(st, o);
+    }
     if let Some(list) = Gc::<List>::exact(object) {
         if let Some(index) = list::index_for(list, key) {
             // An owner the barrier must remember stores in the generic variant (D8).
@@ -695,6 +720,10 @@ pub unsafe fn SET_ITEM_K(st: &mut St, o: impl Operands) -> Ctl {
             let _ = slow!(st, o, list_set_item(st.th, list, key, value));
             return Ctl::Next;
         }
+    }
+    // SAFETY: the driver owns the runtime; a hit writes only an in-bounds raw byte.
+    if objects::bytes::set_smallint(unsafe { Rt::from_thread_ref(st.th) }, object, key, value) {
+        return Ctl::Next;
     }
     // SAFETY: `st.th` is the running runtime.
     if let Some(setter) = unsafe { python_dunder(st, object, Slot::SetItem, 3) } {

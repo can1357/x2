@@ -1511,6 +1511,18 @@ pub(super) fn bytes_len(rec: &mut Recorder, source: IrRef, ty: BuiltinType) -> R
     rec.emit(IrOp::FLOAD, IrType::I64, source.0, field as u16)
 }
 
+/// Re-read the mutable live window after calls or resizes; the allocation's base can
+/// differ from the first logical byte (for example after deleting a prefix).
+fn bytearray_at(rec: &mut Recorder, source: IrRef, index: IrRef) -> RecResult<IrRef> {
+    let data = rec.emit(
+        IrOp::FLOAD,
+        IrType::PTR,
+        source.0,
+        Field::ByteArrayData as u16,
+    )?;
+    rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)
+}
+
 /// Loads one byte of `source` after the caller has guarded its type and index bounds.
 pub(super) fn byte_at(
     rec: &mut Recorder,
@@ -1518,23 +1530,15 @@ pub(super) fn byte_at(
     ty: BuiltinType,
     index: IrRef,
 ) -> RecResult<IrRef> {
-    let (data, flags) = if ty == BuiltinType::Bytes {
+    let (at, flags) = if ty == BuiltinType::Bytes {
+        let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::BytesData as u16)?;
         (
-            rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::BytesData as u16)?,
+            rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?,
             XLOAD_READONLY,
         )
     } else {
-        (
-            rec.emit(
-                IrOp::FLOAD,
-                IrType::PTR,
-                source.0,
-                Field::ByteArrayData as u16,
-            )?,
-            0,
-        )
+        (bytearray_at(rec, source, index)?, 0)
     };
-    let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
     let b = rec.emit(IrOp::XLOAD, IrType::U8, at.0, flags)?;
     let raw = rec.emit(
         IrOp::CONV,
@@ -1836,17 +1840,14 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if key.is_int()
         && let Some(ty) = objects::bytes::exact_type(runtime(rec), object)
+        && let Some(len_now) = objects::bytes::len(object)
+        && position(key.as_int(), len_now).is_some()
         && let Some(receiver) = heap_ref(rec, insn.b)?
     {
         guard_type_is(rec, receiver, runtime(rec).ty(ty))?;
         let key = int_key(rec, insn, key, constant)?;
         let len = bytes_len(rec, receiver, ty)?;
-        let index = checked_index(
-            rec,
-            len,
-            key,
-            objects::bytes::len(object).expect("byte storage"),
-        )?;
+        let index = checked_index(rec, len, key, len_now)?;
         let value = byte_at(rec, receiver, ty, index)?;
         rec.set(insn.a, value);
         return Ok(());
@@ -1945,6 +1946,20 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((dict, found)) = dict_slot(rt, object, Slot::GetItem)
         .and_then(|dict| Some((dict, dict::lookup_fast(rt, dict, key)?)))
     else {
+        let ty = rt.type_of(object);
+        if key.is_int()
+            && ty.version.get() != 0
+            && let Some(getter) = ty.slot(Slot::GetItem)
+            && calls::may_trace_native(rec, getter)
+            && let Some(receiver) = heap_ref(rec, insn.b)?
+        {
+            guard_type_version(rec, receiver, ty.version.get())?;
+            let getter = rec.kobj(getter)?;
+            let key = key_operand(rec, insn, key, constant)?;
+            let item = calls::trace_native(rec, getter, IrRef::NONE, &[receiver, key])?;
+            rec.set(insn.a, item);
+            return Ok(());
+        }
         return generic::callg(rec, insn);
     };
     if found.is_none() {
@@ -1954,7 +1969,7 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     }
     let receiver = guard_dict(rec, insn.b, dict)?;
-    if let Some((at, _, observed)) = first_probe(
+    if let Some((at, _, observed)) = item_entry(
         rec,
         dict,
         receiver,
@@ -2246,6 +2261,38 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
         return item_barrier(rec, receiver, index, value);
     }
+    let rhs = rec.value(insn.a);
+    if key.is_int()
+        && rhs.is_int()
+        && u8::try_from(rhs.as_int()).is_ok()
+        && runtime(rec).is_exact(object, BuiltinType::ByteArray)
+        && let Some(len_now) = objects::bytes::len(object)
+        && position(key.as_int(), len_now).is_some()
+        && let Some(receiver) = heap_ref(rec, insn.b)?
+    {
+        guard_type_is(rec, receiver, runtime(rec).ty(BuiltinType::ByteArray))?;
+        let key = int_key(rec, insn, key, constant)?;
+        let len = bytes_len(rec, receiver, BuiltinType::ByteArray)?;
+        let index = checked_index(rec, len, key, len_now)?;
+        let value = rec.get(insn.a)?;
+        let raw = rec.emit(
+            IrOp::CONV,
+            IrType::I64,
+            value.0,
+            conv_mode(IrType::INT, IrType::I64),
+        )?;
+        let max = ki64(rec, 255)?;
+        rec.guard(IrOp::ULE, raw, max)?;
+        let byte = rec.emit(
+            IrOp::CONV,
+            IrType::U8,
+            raw.0,
+            conv_mode(IrType::I64, IrType::U8),
+        )?;
+        let at = bytearray_at(rec, receiver, index)?;
+        rec.emit(IrOp::XSTORE, IrType::NIL, at.0, byte.0)?;
+        return Ok(());
+    }
     // A key `lookup_fast` can probe is one `set_fast` stores without Python.
     if let Some(setter) = python_dunder(runtime(rec), object, Slot::SetItem, 3) {
         let receiver = heap_ref(rec, insn.b)?.ok_or(Abort("call into Python: __setitem__"))?;
@@ -2275,10 +2322,13 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     let receiver = guard_dict(rec, insn.b, dict)?;
     let value = value_ref(rec, insn.a)?;
+    if constant && let Some(template) = dict::lookup_transition(runtime(rec), dict, key) {
+        return add_dict_key(rec, receiver, template, value);
+    }
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
     if plain
-        && let Some(found) = first_probe(
+        && let Some(found) = item_entry(
             rec,
             dict,
             receiver,
@@ -2297,6 +2347,23 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.guard(IrOp::NE, result, missing)
 }
 
+/// A shaped constant-key Python subscript can skip hashing entirely. For ordinary dicts
+/// keep the probe reusable across unrelated receivers instead of pinning a keys version.
+fn item_entry(
+    rec: &mut Recorder,
+    dict: Gc<Dict>,
+    receiver: IrRef,
+    key: Value,
+    slot: Option<usize>,
+    store: bool,
+) -> RecResult<Option<(IrRef, IrRef, Value)>> {
+    if slot.is_none() && dict.shape.get() != 0 {
+        guarded_str_entry(rec, dict, receiver, key)
+    } else {
+        first_probe(rec, dict, receiver, key, slot, store)
+    }
+}
+
 /// Resolves a named access to the live value word and its physical entry index (for the
 /// write barrier). A nonzero shape proves layout, **not** object identity: always load the
 /// entries pointer from the current receiver. Unshaped dicts retain their per-dict guard.
@@ -2310,7 +2377,7 @@ fn guarded_str_entry(
     let Some(text) = Gc::<Str>::exact(key) else {
         return Ok(None);
     };
-    let Some((entry_index, word_offset, previous)) = dict::str_entry_slot(dict, text) else {
+    let Some((entry_index, word_offset, previous)) = dict::str_entry_slot(runtime(rec), dict, text) else {
         return Ok(None);
     };
     let Ok(word_offset) = i64::try_from(word_offset) else {
@@ -2430,10 +2497,7 @@ pub(super) fn dict_own_set(
     if key_slot.is_none()
         && let Some(template) = dict::lookup_js_transition(runtime(rec), dict, key)
     {
-        let template = rec.kobj(template.value(runtime(rec)))?;
-        let added = helpers::call(rec, helpers::shapes::JS_SHAPE_ADD, &[receiver, template, value])?;
-        let zero = ki64(rec, 0)?;
-        return rec.guard(IrOp::NE, added, zero);
+        return add_dict_key(rec, receiver, template, value);
     }
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
@@ -2454,6 +2518,15 @@ pub(super) fn dict_own_set(
     let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)
+}
+
+/// The sealed transition proves the added key; the leaf checks spare capacity,
+/// source shape and the identities of all previously inserted keys before writing.
+fn add_dict_key(rec: &mut Recorder, receiver: IrRef, template: Gc<dict::FrozenDict>, value: IrRef) -> RecResult<()> {
+    let template = rec.kobj(template.value(runtime(rec)))?;
+    let added = helpers::call(rec, helpers::shapes::DICT_SHAPE_ADD, &[receiver, template, value])?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::NE, added, zero)
 }
 
 /// Stores `value` (a plain ref: never a lazy import) into the live, unwatched dict entry
@@ -2901,23 +2974,6 @@ pub(super) fn membership(
     rec.guard(IrOp::EQ, result, expected)
 }
 
-/// `CMP_IN`/`CMP_NOT_IN A, B, C`: `R[B] in R[C]` decided without Python, specialised on the
-/// recorded outcome; the result is the constant bool.
-pub(super) fn contains(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    let (item, container) = (rec.value(insn.b), rec.value(insn.c));
-    let Some(found) = membership_outcome(rec, item, container) else {
-        return generic::callg(rec, insn);
-    };
-    let item_ref = value_ref(rec, insn.b)?;
-    let container_ref = match heap_ref(rec, insn.c)? {
-        Some(typed) => typed,
-        None => value_ref(rec, insn.c)?,
-    };
-    membership(rec, (item_ref, item), (container_ref, container), found)?;
-    let negate = insn.op == Op::CMP_NOT_IN;
-    rec.set(insn.a, IrBuf::kbool(found != negate));
-    Ok(())
-}
 
 /// `FORMAT_VALUE` flags: a format spec is in C.
 const FORMAT_HAS_SPEC: u32 = 4;

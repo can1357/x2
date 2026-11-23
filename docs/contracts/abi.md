@@ -287,7 +287,7 @@ Variants are spelled as mnemonics (`Op::LOAD_CONST`, `Op::ADDVV`); `Debug` print
 | `pub const fn x_words(self) -> usize` | 0 or 1. |
 | `pub const fn words(self) -> usize` | `1 + x_words()`, without `WIDE`. |
 | `pub const JIT_OPCODES: RangeInclusive<u8>` | `0xe0..=0xef`, reserved for JIT entry forms |
-| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xf6..=0xff`, reserved for instrumentation |
+| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xf7..=0xff`, reserved for instrumentation |
 
 ```rust
 pub struct OpInfo { pub operands: Operands, pub x: Option<Role> }
@@ -343,7 +343,7 @@ The `BR_CMP_*` C field is a [`CmpFlags`](#55-br_cmp-comparison-flags) byte; see 
 70-7c VV  80-8c VK  90-9c KV  a0-ac in-place VV  b0-bc in-place VK   (arithmetic)
 be-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/contracts/caches.md §3; be-ce: vm); bd spare
 e0-ef     JIT_OPCODES (reserved)       f0-f5  JS quickened forms
-f6-ff     INSTRUMENTATION_OPCODES (reserved)
+f6        CMP_K (value comparison)      f7-ff  INSTRUMENTATION_OPCODES (reserved)
 ```
 
 Every byte not in §5.3 is reserved and rejected. Quickening rewrites only the opcode byte, and only within a family (`op.canonical()`).
@@ -404,7 +404,7 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `2f` | `BR_FALSE` | `AD(R, J)` | Jump by D when `R[A]` is false. |
 | `30` | `JMP` | `AD(Z, J)` | Jump by D; backward jumps poll. |
 | `31` | `BR_CMP_VV` | `ABC(R, R, FLG) + J` | Compare `R[A]` with `R[B]` as `CmpFlags` C says and jump by X when taken. |
-| `32` | `BR_CMP_VK` | `ABC(R, K, FLG) + J` | Compare `R[A]` with `K[B]` as `CmpFlags` C says and jump by X when taken. |
+| `32` | `BR_CMP_VK` | `ABC(R, K, FLG) + J` | Compare `R[A] op K[B]` (or `K[B] op R[A]` with `KLeft`) and jump by X when taken. |
 | `33` | `GET_ITER` | `AD(W, R) + I_ITER` | `R[A] = iter(R[D])`. |
 | `34` | `ITER_NEXT` | `ABC(W, R, I_ITER) + J` | `R[A] = next(R[B])` and jump by X (back to the loop body); falls through when the iterator is exhausted. It sits at the bottom of a `for` loop and is its back-edge (PLAN §2.6). |
 | `35` | `GET_AITER` | `AD(W, R) + I_ITER` | `R[A] = aiter(R[D])`. |
@@ -566,6 +566,7 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `de` | `STORE_ATTR_DICT` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: guarded store into the instance's inline values. |
 | `df` | `LOAD_ATTR_MODULE` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: module attribute; namespace keys-version guard and cached entry index. |
 | `af` | `STORE_ATTR_POLY` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type version, each entry an inline-value or slot-field store (in the arithmetic block's last spare byte: be–df is full). |
+| `f6` | `CMP_K` | `ABC(W, R, K) + FLG` | Store `R[B] op K[C]` (or `K[C] op R[B]` with `KLeft`) in `R[A]`; X is the comparison flags byte with branch sense clear. Rich results are not coerced. |
 
 ### 5.4 Consuming `for_each_op!`
 
@@ -654,8 +655,11 @@ The disassembler formats operands from `op.info()`: for example `Role::Const` pr
 ### 5.5 `BR_CMP` comparison flags
 
 ```text
-C = id | sense << 7      id: CmpOp in bits 0–3 (0..=9), bits 4–6 zero,
-                         bit 7 set = branch when the comparison is false
+flags = id | k_left << 4 | sense << 7
+id: CmpOp in bits 0–3 (0..=9)
+bit 4 set: the constant is the left operand (invalid for BR_CMP_VV)
+bits 5–6: zero
+bit 7 set: branch when the comparison is false (invalid for CMP_K)
 ```
 
 ```rust
@@ -669,7 +673,7 @@ pub enum CmpOrdering { Less = 0, Equal = 1, Greater = 2, Unordered = 3 }
 pub enum BranchSense { IfTrue, IfFalse }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub struct CmpFlags { /* private: op: CmpOp, sense: BranchSense */ }
+pub struct CmpFlags { /* private: op, sense, constant_left */ }
 ```
 
 | Signature | Meaning |
@@ -685,7 +689,8 @@ pub struct CmpFlags { /* private: op: CmpOp, sense: BranchSense */ }
 | `pub const fn CmpOrdering::of_f64(a: f64, b: f64) -> CmpOrdering` | IEEE comparison; `Unordered` when either is NaN. |
 | `pub const fn CmpFlags::new(op: CmpOp, sense: BranchSense) -> CmpFlags` | Flags to encode. |
 | `pub const fn CmpFlags::to_u8(self) -> u8` | The C byte. |
-| `pub const fn CmpFlags::from_u8(byte: u8) -> Option<CmpFlags>` | Decodes the C byte; `None` if bits 4–6 are set or the id is above 9. |
+| `pub const fn CmpFlags::from_u8(byte: u8) -> Option<CmpFlags>` | Decodes the flags byte; `None` if bits 5–6 are set or the id is above 9. |
+| `pub const fn CmpFlags::with_constant_left(self) -> CmpFlags` / `constant_left(self) -> bool` | Select or query constant-left operand order. |
 | `pub const fn CmpFlags::op(self) -> CmpOp` / `sense(self) -> BranchSense` | Parts. |
 | `pub const fn CmpFlags::taken(self, outcome: CmpOrdering) -> bool` | Fast path: `op.accepts(outcome) ^ (sense == IfFalse)`. |
 | `pub const fn CmpFlags::branches_on(self, truth: bool) -> bool` | Generic path: whether the branch is taken given the Python truth of the comparison's result. |

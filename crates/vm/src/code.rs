@@ -87,6 +87,7 @@ use compiler::{
     FunctionSpec, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx, PositionEntry,
 };
 use gc::Tracer;
+use objects::dict::Dict;
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::{
@@ -359,6 +360,32 @@ pub struct CallCache {
     pub weak: bool,
 }
 
+/// Pins a string-key entry index, never a pointer into a particular dict's storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DictGuard {
+    Shape(u16),
+    Keys(u32),
+}
+
+impl DictGuard {
+    pub(crate) fn new(rt: &mut Rt, map: Gc<Dict>) -> Option<Self> {
+        let shape = map.shape.get();
+        if shape != 0 {
+            return Some(Self::Shape(shape));
+        }
+        let version = dict::keys_version(rt, map);
+        (version != 0).then_some(Self::Keys(version))
+    }
+
+    #[inline(always)]
+    pub(crate) fn matches(self, map: Gc<Dict>) -> bool {
+        match self {
+            Self::Shape(shape) => shape == map.shape.get(),
+            Self::Keys(version) => version == map.keys_version.get(),
+        }
+    }
+}
+
 /// A subscript site (`GET_ITEM`, `SET_ITEM`, `DEL_ITEM`, `GET_ITEM_K`, `SET_ITEM_K`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -367,10 +394,22 @@ pub struct ItemCache {
     pub state: SiteState,
     /// For a `GET_ITEM`/`SET_ITEM` right after a narrow `BUILD_SLICE` keyed by it: whether
     /// that slice register is dead after the subscript (memoised by the slice fusion in
-    /// `ops::data::containers`; 0 until decided). Unused otherwise.
+    /// `ops::data::containers`; 0 until decided). On a constant-key site with a dict
+    /// guard this is the guarded entry index. The verifier assigns each site to one PC.
     pub aux: u32,
+    /// Constant-string subscript guard. Holds no GC references.
+    pub(crate) dict: Option<DictGuard>,
     /// The independent JavaScript action buffer (null before its first specialisation).
     pub(crate) js: *mut crate::ops::js_cache::JsCache,
+}
+
+impl ItemCache {
+    /// On a constant-key site, returns the live entry for that key in `map`.
+    /// The interpreter and baseline reload its value from the current receiver.
+    #[inline(always)]
+    pub fn dict_index(&self, map: Gc<Dict>) -> Option<u32> {
+        self.dict.filter(|guard| guard.matches(map)).map(|_| self.aux)
+    }
 }
 
 /// A PC-indexed binary site; the action is an operand-kind plan, not an opcode byte.
@@ -2617,7 +2656,7 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
             base,
             item,
             item_len,
-            core::iter::repeat(ItemCache { state, aux: 0, js: null_mut() }),
+            core::iter::repeat(ItemCache { state, aux: 0, dict: None, js: null_mut() }),
         );
         code.iter.place(
             base,
@@ -2715,8 +2754,8 @@ fn constant_value(
         }
         ConstView::Function(spec) => function_spec_value(rt, spec),
         ConstView::KwNames(items) => name_tuple(rt, names, items),
-        ConstView::JsShape(items) => {
-            dict::literal_template(rt, items.map(|item| tuple::item(names, item.index())))
+        ConstView::DictShape(items) => {
+            dict::literal_descriptor(rt, items.map(|item| (item.raw(), consts[item.index()])))
         }
         ConstView::ClassPattern {
             positional,
@@ -2966,6 +3005,25 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         let values = Gc::<Tuple>::exact(*values).expect("replacement constants are a tuple");
         for (item, &index) in indices.iter().enumerate() {
             Code::set_const(copy, rt, index, tuple::item(values, item));
+        }
+        // A display's layout is a derived constant, not a public K value. Rebuild it
+        // from the new public keys, retaining the original indices across further copies.
+        let mut shapes = Vec::new();
+        crate::callables::instructions(code, |op, _, x| {
+            if op == Op::BUILD_DICT_SHAPE {
+                let k = x.expect("shape X").bits() as usize;
+                shapes.push(k);
+            }
+        });
+        shapes.sort_unstable();
+        shapes.dedup();
+        for k in shapes {
+            let indices = dict::literal_indices(code.consts()[k])
+                .ok_or_else(|| rt.raise(Exc::SystemError, "invalid dictionary literal descriptor"))?;
+            if indices.iter().any(|&i| copy.consts()[i as usize] != code.consts()[i as usize]) {
+                let descriptor = dict::literal_descriptor(rt, indices.iter().map(|&i| (i, copy.consts()[i as usize])))?;
+                Code::set_const(copy, rt, k, descriptor);
+            }
         }
     }
     Ok(copy)

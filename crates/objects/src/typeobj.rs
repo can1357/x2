@@ -603,7 +603,7 @@ pub struct MethodDef {
     /// `property.fget`, exception members): installed as a `member_descriptor` over the
     /// getter and setter, whose missing setter reads `readonly attribute`.
     pub member: bool,
-    /// The interpreter may answer calls of this builtin inline ([`Intrinsic`]).
+    /// The interpreter or trace recorder may answer calls of this builtin inline ([`Intrinsic`]).
     pub intrinsic: Option<Intrinsic>,
     /// A non-reentrant implementation for calls from compiled traces.
     pub trace: Option<TraceFn>,
@@ -614,7 +614,7 @@ pub struct MethodDef {
     pub data: usize,
 }
 
-/// A builtin whose call the interpreter may answer inline for exact builtin argument types,
+/// A builtin whose call the interpreter or trace recorder may answer inline for exact argument types,
 /// with exactly the result the body would give (CPython's `CALL_LEN` and friends).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Intrinsic {
@@ -622,6 +622,12 @@ pub enum Intrinsic {
     Len,
     /// `ord(c)`.
     Ord,
+    /// `min` or `max`: a trace may fold homogeneous positional numbers in argument order.
+    Extremum,
+    /// The `index` method of a list or tuple.
+    SequenceIndex,
+    /// A `math` function with an IR implementation for exact numbers.
+    Math,
     /// `sum(it)`: a trace may fold an immediately consumed, read-only map.
     Sum,
     /// `next(it)`: an exact generator is resumed in the caller's driver.

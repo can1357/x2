@@ -1,0 +1,6 @@
+x2-expect 1
+source 289810bbc74d889267d67ded4872e3a3396045a8e6acda6aae889f6b97e3a597
+exit 0
+exception -
+stdout 20
+typed subscripts ok

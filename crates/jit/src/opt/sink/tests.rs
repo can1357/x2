@@ -62,7 +62,7 @@ impl Env for FakeEnv {
         let addr = 0x10_0000 + self.next;
         if op == IrOp::NEWITER {
             self.iterators.push(addr);
-        } else if op == IrOp::NEWJSDICT {
+        } else if op == IrOp::NEWCOMPACTDICT {
             use objects::dict::Dict;
             let entries = addr + Dict::INLINE_VALUES_OFFSET as u64;
             self.store(addr + Dict::LITERAL_OWNER_OFFSET as u64, Width::W64, template);
@@ -225,7 +225,7 @@ snap 2 ins 0012 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
 
 #[test]
 fn compact_dict_exit_reuses_the_template_and_restores_aliased_children() {
-    let tail = "0007 > dict NEWJSDICT K008 #1
+    let tail = "0007 > dict NEWCOMPACTDICT K008 #1
 0008 ptr FLOAD 0007 dict.entries
 0009 ptr AREF 0008 K004
 0010 nil ASTORE 0009 0003

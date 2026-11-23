@@ -179,6 +179,13 @@ pub(super) fn arguments(
 
 fn keyword_dict(cx: &mut Compiler<'_>, keywords: &[Keyword]) -> ExprDesc {
     let ast = cx.ast;
+    if !keywords.is_empty() && keywords.len() <= abi::MAX_INLINE_DICT_VALUES {
+        // validate_keywords checked uniqueness. Keep every ** merge (and its
+        // duplicate-key exception) at exactly the same point in the call.
+        return display::fixed_pairs(cx, keywords.iter().map(|keyword| {
+            (PyStr::new(&ast[keyword.arg.expect("a named keyword")]), keyword.value)
+        }));
+    }
     let start = cx.regs().top();
     for keyword in keywords {
         let key = cx.constant(Constant::str(PyStr::new(

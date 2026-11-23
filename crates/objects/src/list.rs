@@ -2676,6 +2676,7 @@ static METHODS: &[MethodDef] = &[
             max: 3,
             f: index_method,
         },
-    ),
+    )
+    .as_intrinsic(crate::Intrinsic::SequenceIndex),
     MethodDef::method("sort", NativeFn::Keywords(sort_method)),
 ];

@@ -37,3 +37,6 @@ pub use opcodes::{
 };
 pub use thread::{RootContext, RootRange, RootSlots, Thread, rooted, try_rooted};
 pub use value::{Kind, Value};
+
+/// Largest fixed-key dict display whose values fit the compact inline layout.
+pub const MAX_INLINE_DICT_VALUES: usize = 255;

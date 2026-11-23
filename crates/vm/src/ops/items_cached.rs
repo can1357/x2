@@ -31,7 +31,7 @@ use objects::tuple::{self, Tuple};
 use objects::{Gc, Rt, Slot, container, to_abi, unit_to_abi};
 
 use super::access::python_dunder;
-use crate::code::{ItemCache, item_site};
+use crate::code::{DictGuard, ItemCache, item_site};
 use crate::frame::{self, AfterCall};
 use crate::operand::Operands;
 use crate::quicken;
@@ -53,6 +53,66 @@ pub(super) const fn watched(owner: NonNull<GcHeader>) -> bool {
 #[inline(always)]
 pub(super) const fn watched_store(owner: NonNull<GcHeader>, value: Value) -> bool {
     value.is_heap() && watched(owner)
+}
+
+/// A constant string's guarded entry. `find_fast` declines if reaching the entry would
+/// require a colliding key's Python equality; a keys-version guard alone cannot skip it.
+pub(super) fn string_slot(rt: &mut Rt, map: Gc<Dict>, key: Value) -> Option<(DictGuard, u32)> {
+    let (index, _, _) = dict::str_entry_slot(rt, map, Gc::<Str>::exact(key)?)?;
+    Some((DictGuard::new(rt, map)?, index))
+}
+
+/// Looks up the immutable key of a Python `*_ITEM_K` site. Cache only an index: fresh
+/// literals may have the same shape without sharing their values.
+///
+/// # Safety
+/// `site` belongs exclusively to this instruction, whose verified constant operand is `key`.
+#[inline(always)]
+pub(super) unsafe fn constant_slot(
+    st: &St,
+    site: usize,
+    map: Gc<Dict>,
+    key: Value,
+    leaf: bool,
+) -> Option<u32> {
+    // SAFETY: caller contract. The code's fixed site array outlives this instruction.
+    let cache = unsafe { &mut *item_site(st, site) };
+    if let Some(index) = cache.dict_index(map) {
+        return Some(index);
+    }
+    if leaf {
+        return None;
+    }
+    // SAFETY: the driver owns the runtime; string_slot neither calls Python nor allocates.
+    let (guard, index) = string_slot(unsafe { Rt::from_thread(st.th) }, map, key)?;
+    cache.dict = Some(guard);
+    cache.aux = index;
+    Some(index)
+}
+
+/// Replaces a guarded entry; the fast handler bails before any barrier or invalidation.
+///
+/// # Safety
+/// A current shape or keys-version guard pins `index` in a live, unwatched mutable `map`.
+#[inline(always)]
+pub(super) unsafe fn indexed_store(
+    rt: &Rt,
+    map: Gc<Dict>,
+    index: u32,
+    value: Value,
+    leaf: bool,
+) -> bool {
+    if leaf {
+        if watched_store(map.header_ptr(), value) || objects::runtime::is_lazy_import(value) {
+            return false;
+        }
+        // SAFETY: the guard pins the entry, and no GC or invalidation work is needed.
+        unsafe { dict::set_value_at_unwatched(map, index, value) };
+    } else {
+        // SAFETY: the guard pins the entry; the store handles GC and lazy imports.
+        unsafe { dict::set_value_at(rt, map, index, value) };
+    }
+    true
 }
 
 trait Form {
@@ -174,6 +234,13 @@ pub unsafe fn canonical(st: &mut St, o: impl Operands) -> Ctl {
         let site = st.fetch().bits() as usize;
         (st.r(o.b()), st.r(o.c()), item_site(st, site))
     };
+    // SAFETY: the driver owns the runtime, and the probe cannot call Python.
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    if let Some(value) = objects::bytes::get_smallint(rt, object, key) {
+        // SAFETY: verified destination, and X has already been consumed.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
     // A plain Python `__getitem__` runs as a frame of this driver.
     // SAFETY: `st.th` is the running runtime.
     if let Some(getter) = unsafe { python_dunder(st, object, Slot::GetItem, 2) } {
@@ -239,6 +306,7 @@ pub(super) fn constant_key_hit(rt: &Rt, object: Value, key: Value) -> Option<Val
     ListInt::get(rt, object, key)
         .or_else(|| TupleInt::get(rt, object, key))
         .or_else(|| StrInt::get(rt, object, key))
+        .or_else(|| objects::bytes::get_smallint(rt, object, key))
         .or_else(|| DictKey::get(rt, object, key))
 }
 
@@ -391,6 +459,10 @@ pub unsafe fn set_canonical(st: &mut St, o: impl Operands) -> Ctl {
         let site = st.fetch().bits() as usize;
         (st.r(o.b()), st.r(o.c()), st.r(o.a()), item_site(st, site))
     };
+    // SAFETY: the driver owns the runtime; no calls or allocations on a hit.
+    if objects::bytes::set_smallint(unsafe { Rt::from_thread_ref(st.th) }, object, key, value) {
+        return Ctl::Next;
+    }
     // A plain Python `__setitem__` runs as a frame of this driver.
     // SAFETY: `st.th` is the running runtime.
     if let Some(setter) = unsafe { python_dunder(st, object, Slot::SetItem, 3) } {

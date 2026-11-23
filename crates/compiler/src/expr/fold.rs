@@ -1,7 +1,7 @@
 //! The deliberately bounded literal folding of codegen §2.2.1.
 
 use abi::Op;
-use frontend::ast::{CmpOp, Expr, ExprId, List, UnaryOp};
+use frontend::ast::{Expr, ExprId, List, UnaryOp};
 
 use crate::code::{ConstIdx, Constant, Int};
 use crate::desc::ExprDesc;
@@ -97,19 +97,15 @@ pub(super) fn items(cx: &mut Compiler<'_>, elts: List<ExprId>) -> Option<Box<[Co
         .collect()
 }
 
-/// Lowers a terminal comparator, allowing immutable membership-container folding.
-pub(super) fn comparator(cx: &mut Compiler<'_>, id: ExprId, op: CmpOp) -> ExprDesc {
-    if matches!(op, CmpOp::In | CmpOp::NotIn) {
-        if let Some(tuple) = tuple_for_list(cx, id) {
-            return tuple;
-        }
-        if let Expr::Set { elts } = cx.ast[id]
-            && let Some(items) = items(cx, elts)
-        {
-            return cx.constant(Constant::FrozenSet(items));
-        }
-    }
-    super::expr(cx, id)
+/// A terminal membership display can be a tuple/frozenset constant: no element
+/// executes Python and no container construction is emitted at the use site.
+pub(super) fn membership_literal(cx: &mut Compiler<'_>, id: ExprId) -> Option<ExprDesc> {
+    let constant = match cx.ast[id] {
+        Expr::List { elts, .. } => Constant::Tuple(items(cx, elts)?),
+        Expr::Set { elts } => Constant::FrozenSet(items(cx, elts)?),
+        _ => return None,
+    };
+    Some(cx.constant(constant))
 }
 
 /// A list display that is only iterated (`for x in [a, b]`) or searched (`x in [a, b]`)

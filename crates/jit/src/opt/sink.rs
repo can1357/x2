@@ -84,7 +84,8 @@ fn same_shape(buf: &IrBuf, a: IrRef, b: IrRef, phis: &[(IrRef, IrRef)]) -> bool 
             || (x.op() == IrOp::VSTR
                 && crate::ir::sunk::format_args(buf, x.ref1()).map(|args| args[0])
                     == crate::ir::sunk::format_args(buf, y.ref1()).map(|args| args[0])))
-        && x.op2 == y.op2
+        && (x.op2 == y.op2
+            || (x.op() == IrOp::NEWMETHOD && phis.contains(&(x.ref2(), y.ref2()))))
 }
 
 /// The stores into `alloc` between `alloc` and `end`, as `(target, value)` in order.

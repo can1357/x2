@@ -11,8 +11,8 @@ use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::{Gc, Rt, attrs, instance};
 
-use super::items_cached::watched_store;
-use crate::code::{AttrCache, Code, ItemCache, POLY_WAYS, SiteState};
+use super::items_cached::{indexed_store, string_slot, watched_store};
+use crate::code::{AttrCache, Code, DictGuard, ItemCache, POLY_WAYS, SiteState};
 use crate::function::Function;
 use crate::generator::AnyGen;
 use crate::js_runtime::{
@@ -48,31 +48,6 @@ impl BinaryAction {
 /// Only operators with a non-coercing number leaf get a BINOP site.
 pub(crate) const fn numeric_operator(op: u32) -> bool {
     matches!(op, JS_OP_ADD..=JS_OP_MOD | JS_OP_BITAND..=JS_OP_GE)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DictGuard {
-    Shape(u16),
-    Keys(u32),
-}
-
-impl DictGuard {
-    fn new(rt: &mut Rt, map: Gc<Dict>) -> Option<Self> {
-        let shape = map.shape.get();
-        if shape != 0 {
-            return Some(Self::Shape(shape));
-        }
-        let version = dict::keys_version(rt, map);
-        (version != 0).then_some(Self::Keys(version))
-    }
-
-    #[inline(always)]
-    fn matches(self, map: Gc<Dict>) -> bool {
-        match self {
-            Self::Shape(shape) => shape == map.shape.get(),
-            Self::Keys(version) => version == map.keys_version.get(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,11 +211,7 @@ fn plain_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value) -> Option<
         let addr = js_runtime::type_rt(rt, &JS_PROTO_DICT_TYPE)?.as_ptr().addr();
         (map.ty().as_ptr().addr() == addr).then_some(addr)?
     };
-    let index = exact_entry(rt, map, key)?;
-    // A non-string key equal to a string must use its comparison protocol on future lookups.
-    let guard = DictGuard::new(rt, map)?;
-    // SAFETY: just found the entry and installed a valid guard without running user code.
-    Gc::<Str>::exact(unsafe { dict::key_at(map, index) })?;
+    let (guard, index) = string_slot(rt, map, key)?;
     Some(Plan::Dict { guard, index, proto_type })
 }
 
@@ -413,23 +384,6 @@ fn guarded_elem_key(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
 }
 
 #[inline(always)]
-fn indexed_store(rt: &Rt, map: Gc<Dict>, index: u32, value: Value, leaf: bool) -> bool {
-    // All our keys-version/shape guards miss watched dicts. A lazy value invalidates both
-    // guards and notifies the JIT from the generic barrier-aware store.
-    if leaf {
-        if watched_store(map.header_ptr(), value) || objects::runtime::is_lazy_import(value) {
-            return false;
-        }
-        // SAFETY: the caller pinned the live entry; watchers, GC work and lazy values excluded.
-        unsafe { dict::set_value_at_unwatched(map, index, value) };
-    } else {
-        // SAFETY: the caller pinned the entry on this live mutable dictionary.
-        unsafe { dict::set_value_at(rt, map, index, value) };
-    }
-    true
-}
-
-#[inline(always)]
 fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
     match *plan {
         Plan::Dict { guard, index, proto_type } => {
@@ -511,9 +465,11 @@ pub(crate) fn set_prop(rt: &Rt, site: &AttrCache, object: Value, value: Value, l
     // SAFETY: the active site still belongs to its live code.
     unsafe { &*cache }.plans().iter().any(|&plan| match plan {
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type)
-            .is_some_and(|map| indexed_store(rt, map, index, value, leaf)),
+            // SAFETY: the plan guard pins the live entry on this mutable dict.
+            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
         Plan::Namespace { version, keys, index, .. } => namespace(rt, object, version, keys)
-            .is_some_and(|map| indexed_store(rt, map, index, value, leaf)),
+            // SAFETY: the plan guard pins the live entry on this mutable dict.
+            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
         Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
             if leaf {
                 if let Some(owner) = objects::object_of(object) && watched_store(owner, value) {
@@ -578,7 +534,8 @@ pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, val
     unsafe { &*cache }.plans().iter().any(|&plan| match plan {
         Plan::ArrayIndex => list_store(rt, object, key, value, leaf),
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type).is_some_and(|map| {
-            guarded_elem_key(map, index, key, leaf) && indexed_store(rt, map, index, value, leaf)
+            // SAFETY: the plan guard pins the live entry on this mutable dict.
+            guarded_elem_key(map, index, key, leaf) && unsafe { indexed_store(rt, map, index, value, leaf) }
         }),
         _ => false,
     })

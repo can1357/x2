@@ -2791,7 +2791,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWTUPLE => ("alloc_tuple", ins.op1),
         IrOp::NEWLIST => ("alloc_list", ins.op1),
         IrOp::NEWDICT => ("alloc_dict_fields", ins.op2),
-        IrOp::NEWJSDICT => ("alloc_js_dict", ins.op2),
+        IrOp::NEWCOMPACTDICT => ("alloc_compact_dict", ins.op2),
         // A fresh list or tuple iterator over op1 (`container::iter`).
         IrOp::NEWITER => ("new_iter", 0),
         IrOp::NEWSTR => ("str_copy", 0),
@@ -2892,7 +2892,7 @@ fn alloc_slow_call(
         cx.call_arguments(&args, info.args)?;
         publish(cx, r)?;
         return Ok(cx.be.e.addr());
-    } else if ins.op() == IrOp::NEWJSDICT {
+    } else if ins.op() == IrOp::NEWCOMPACTDICT {
         let template = cx.ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
         cx.be.imm(gpr(args[1]), template)?;
     } else if ins.op() == IrOp::NEWOBJ {

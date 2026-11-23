@@ -79,6 +79,51 @@ def literal_key_identity(count):
 literal_key_identity(400)
 
 
+def replaced_literal():
+    import marshal
+    import types
+
+    def build(value):
+        return {'left !': value(1), 'right !': value(2)}
+
+    code = build.__code__
+    left = code.co_consts.index('left !')
+    right = code.co_consts.index('right !')
+
+    def change(code, a, b):
+        constants = list(code.co_consts)
+        constants[left], constants[right] = a, b
+        return code.replace(co_consts=tuple(constants))
+
+    # Equal rewritten keys collapse at insertion, not while evaluating the display.
+    # A second replacement still addresses the two original pool indices separately.
+    alias = change(code, 'same key !', 'same key !')
+    for copy in (alias, marshal.loads(marshal.dumps(alias))):
+        assert types.FunctionType(copy, globals())(int) == {'same key !': 2}
+        split = change(copy, 3, 'other')
+        assert list(types.FunctionType(split, globals())(int).items()) == [(3, 1), ('other', 2)]
+
+    events = []
+
+    class Key:
+        def __hash__(self):
+            events.append('hash')
+            raise LookupError
+
+    changed = change(code, Key(), 'right !')
+    assert not events
+    try:
+        types.FunctionType(changed, globals())(events.append)
+    except LookupError:
+        pass
+    else:
+        raise AssertionError('replacement key was not hashed')
+    assert events == [1, 2, 'hash']
+
+
+replaced_literal()
+
+
 def noted(events, label, value):
     events.append(label)
     return value

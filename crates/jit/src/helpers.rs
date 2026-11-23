@@ -54,7 +54,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = ALLOC_DICT_FIELDS.0 as usize + 1;
+const CORE_COUNT: usize = SEQ_INDEX.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -236,8 +236,8 @@ pub const ITEM_SLICE: CallId = CallId(46);
 /// A whitelisted method of an exact builtin str, list or dict.
 ///
 /// The recorder's `NATIVE_METHODS`, whose arguments are guarded to kinds the method handles
-/// without Python: `callee(receiver, a0, a1)` with `nargs` (an `I64`, 0 to 2) arguments; the
-/// result or `ERR`.
+/// without Python: `callee(receiver, a0, a1, a2)` with trailing `MISSING` arguments omitted;
+/// the result or `ERR`.
 pub const NATIVE_METHOD: CallId = CallId(47);
 /// `MAKE_FUNCTION` with its window passed by value.
 ///
@@ -417,7 +417,7 @@ pub const LIST_ITEMS_MATCH: CallId = CallId(79);
 /// Allocate the unsunk `NEWSTR`'s fresh exact copy of a constant template, or `MISSING`.
 pub const STR_COPY: CallId = CallId(80);
 /// Allocate a compact exact dict with the supplied immutable template and None values.
-pub const ALLOC_JS_DICT: CallId = CallId(81);
+pub const ALLOC_COMPACT_DICT: CallId = CallId(81);
 /// Withdraws the finished generator `g` from finalization when it is registered.
 ///
 /// An inlined body's `RETURN` just stored its finished state
@@ -581,6 +581,9 @@ pub const NEW_METHOD: CallId = CallId(121);
 pub const MAP_SUM: CallId = CallId(122);
 /// Construct an exact dict from a native-stack window of ordered exact-str keys and values.
 pub const ALLOC_DICT_FIELDS: CallId = CallId(123);
+/// Callback-free list/tuple `index(item[, start[, stop]])`, or `MISSING` to retry. The
+/// receiver may be an exact sequence or the bound `index` callable whose receiver to use.
+pub const SEQ_INDEX: CallId = CallId(124);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -1043,7 +1046,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
         entry(
             "native_method",
             native_method as *const () as usize,
-            &[TH, VL, ArgKind::I64, VL, VL, VL],
+            &[TH, VL, VL, VL, VL, VL],
             IrType::VAL,
             Effects(ALLOC_RAISE_STORE.0 | Effects::LOAD.0),
         ),
@@ -1279,8 +1282,8 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             Effects::ALLOC,
         ),
         entry(
-            "alloc_js_dict",
-            alloc_js_dict as *const () as usize,
+            "alloc_compact_dict",
+            alloc_compact_dict as *const () as usize,
             &[TH, VL],
             IrType::VAL,
             Effects::ALLOC,
@@ -1578,6 +1581,13 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             &[TH, ArgKind::Ptr, ArgKind::I64],
             IrType::VAL,
             Effects::ALLOC,
+        ),
+        entry(
+            "seq_index",
+            seq_index as *const () as usize,
+            &[VL, VL, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
         ),
     ]
 }
@@ -2275,17 +2285,19 @@ unsafe extern "C" fn item_slice(th: *mut Thread, sequence: Value, key: Value) ->
 unsafe extern "C" fn native_method(
     th: *mut Thread,
     callee: Value,
-    nargs: i64,
     receiver: Value,
     a0: Value,
     a1: Value,
+    a2: Value,
 ) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     // A native-stack array: the conservative scan keeps the arguments alive.
-    let args = [receiver, a0, a1];
-    // The recorder passes 0 to 2.
-    let count = usize::try_from(nargs).map_or(0, |count| count.min(2));
+    let args = [receiver, a0, a1, a2];
+    let count = args[1..]
+        .iter()
+        .position(|arg| arg.is_missing())
+        .unwrap_or(3);
     to_abi(objects::call::call(
         rt,
         callee,
@@ -3389,11 +3401,11 @@ unsafe extern "C" fn new_method(th: *mut Thread, function: Value, receiver: Valu
     allocated(rt, result)
 }
 
-/// Slow path of `NEWJSDICT`. The allocation is fully traceable before returning to the trace.
+/// Slow path of `NEWCOMPACTDICT`. The allocation is fully traceable before returning to the trace.
 ///
 /// # Safety
 /// `th` is published; the trace roots the prepared literal template.
-unsafe extern "C" fn alloc_js_dict(th: *mut Thread, template: Value) -> u64 {
+unsafe extern "C" fn alloc_compact_dict(th: *mut Thread, template: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let frozen = Gc::<dict::FrozenDict>::downcast(template).expect("literal template");
@@ -3631,21 +3643,71 @@ pub fn contains_leaf(rt: &Rt, item: Value, container: Value) -> Option<bool> {
     if let Some(found) = set::lookup_fast(rt, container, item) {
         return Some(found);
     }
-    if let Some(items) = Gc::<List>::exact(container) {
-        for index in 0..list::len(items) {
-            if scalar_eq(list::item_at(items, index)?, item)? {
-                return Some(true);
+    sequence_position(container, item, 0, i64::MAX).map(|index| index.is_some())
+}
+
+/// Looks for the first Python-equal item in the requested bounds of an exact list or tuple.
+/// The outer `None` means a comparison needs Python; no callback or mutation has occurred.
+fn sequence_position(
+    container: Value,
+    item: Value,
+    start: i64,
+    stop: i64,
+) -> Option<Option<usize>> {
+    fn scan(items: &[Value], item: Value, start: i64, stop: i64) -> Option<Option<usize>> {
+        let len = i64::try_from(items.len()).ok()?;
+        let bound = |n: i64| {
+            (if n < 0 { (len + n).max(0) } else { n.min(len) }) as usize
+        };
+        let start = bound(start);
+        let stop = bound(stop);
+        for (index, &candidate) in items[start.min(stop)..stop].iter().enumerate() {
+            if scalar_eq(candidate, item)? {
+                return Some(Some(start + index));
             }
         }
-        return Some(false);
+        Some(None)
     }
-    let items = Gc::<Tuple>::exact(container)?;
-    for &candidate in tuple::as_slice(&items) {
-        if scalar_eq(candidate, item)? {
-            return Some(true);
+
+    if let Some(list) = Gc::<List>::exact(container) {
+        // SAFETY: the caller holds the GIL, and scan neither calls Python nor mutates the list.
+        return scan(unsafe { list::items_slice(&list) }, item, start, stop);
+    }
+    let tuple = Gc::<Tuple>::exact(container)?;
+    scan(tuple::as_slice(&tuple), item, start, stop)
+}
+
+/// Returns only an observed hit. Missing items go to the interpreter for the exact exception.
+pub(crate) fn index_leaf(container: Value, item: Value, start: Value, stop: Value) -> Option<Value> {
+    let bound = |value: Value, default| {
+        if value.is_missing() {
+            Some(default)
+        } else if value.is_int_or_bool() {
+            Some(value.as_int())
+        } else {
+            None
         }
-    }
-    Some(false)
+    };
+    let container = if matches!(container.kind(), Kind::List | Kind::Tuple) {
+        container
+    } else {
+        let NativeEntry::Bound { def, bound } = descr::native_entry(container)? else {
+            return None;
+        };
+        if def.intrinsic != Some(objects::Intrinsic::SequenceIndex) {
+            return None;
+        }
+        bound
+    };
+    let index = sequence_position(container, item, bound(start, 0)?, bound(stop, i64::MAX)?)??;
+    Value::int(i64::try_from(index).ok()?)
+}
+
+/// [`SEQ_INDEX`].
+extern "C" fn seq_index(container: Value, item: Value, start: Value, stop: Value) -> u64 {
+    index_leaf(container, item, start, stop)
+        .unwrap_or(Value::MISSING)
+        .to_bits()
 }
 
 /// The category of a builtin scalar whose equality runs no Python.
@@ -4101,7 +4163,7 @@ mod tests {
             (STR_PLAN_LEN, "str_plan_len"),
             (LIST_ITEMS_MATCH, "list_items_match"),
             (STR_COPY, "str_copy"),
-            (ALLOC_JS_DICT, "alloc_js_dict"),
+            (ALLOC_COMPACT_DICT, "alloc_compact_dict"),
             (GEN_WITHDRAW, "gen_withdraw"),
             (SEQ_FOLD, "seq_fold"),
             (LIST_BARRIER, "list_barrier"),
@@ -4144,6 +4206,7 @@ mod tests {
             (NEW_METHOD, "new_method"),
             (MAP_SUM, "map_sum"),
             (ALLOC_DICT_FIELDS, "alloc_dict_fields"),
+            (SEQ_INDEX, "seq_index"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

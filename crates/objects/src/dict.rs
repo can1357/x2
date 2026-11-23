@@ -32,8 +32,9 @@ pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
 use index::width as index_width;
 pub(crate) use literal::ShapeIds;
 pub use literal::{
-    LiteralPlan, MAX_INLINE_VALUES, apply_js_transition, blank_literal, from_literal_template,
-    from_literal_window, literal_template, lookup_js_transition, new_dynamic_with_type,
+    LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
+    from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
+    literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
     prepared_literal_plan, set_js_property, try_from_literal_template,
 };
 pub use views::new_view;
@@ -1402,12 +1403,14 @@ pub fn str_entry_index(dict: Gc<Dict>, key: Gc<Str>) -> Option<u32> {
 }
 
 /// The live entry index, word offset of its value in `entries`, and current value.
-pub fn str_entry_slot(dict: Gc<Dict>, key: Gc<Str>) -> Option<(u32, usize, Value)> {
-    let index = str_entry(dict, key)?;
+pub fn str_entry_slot(rt: &Rt, dict: Gc<Dict>, key: Gc<Str>) -> Option<(u32, usize, Value)> {
+    // A general table can contain a Python object with the same hash before the string.
+    // Never cache a result that would bypass that object's equivalence test.
+    let index = find_fast(rt, dict, key.value(rt))??;
+    let entry = dict.entry_unhashed(index);
+    Gc::<Str>::exact(entry.key)?;
     let word = (index + 1) * dict.entry_words() - 1;
-    // SAFETY: `str_entry` just returned this live entry and no mutation intervened.
-    let value = unsafe { dict.entries.get().add(word).read() };
-    Some((u32::try_from(index).ok()?, word, value))
+    Some((u32::try_from(index).ok()?, word, entry.value))
 }
 
 /// Loads the live value at a guarded string-key entry index.
@@ -1816,6 +1819,19 @@ pub fn setdefault(rt: &mut Rt, dict: Gc<Dict>, key: Value, default: Value) -> Py
 /// result otherwise (an insertion may grow the table and fail with `MemoryError`). Keeps
 /// the original equal key and insertion position, as [`setitem`] does.
 pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
+    set_fast_mode::<false>(rt, dict, key, value)
+}
+
+fn set_fast_mode<const JS: bool>(
+    rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value,
+) -> Option<PyResult<()>> {
+    if literal::can_transition(dict) {
+        match literal::try_growable_store::<JS>(rt, dict, key, value) {
+            Ok(true) => return Some(Ok(())),
+            Err(error) => return Some(Err(error)),
+            Ok(false) => {}
+        }
+    }
     let hash = fast_key_hash(rt, key)?;
     Some(match locate_fast(rt, dict, key, hash)? {
         Location::Found { entry, .. } => replace_value(rt, dict, entry, key, value),
@@ -1921,9 +1937,10 @@ fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Locatio
 /// Inserts or replaces a value, keeping the original equal key and insertion position.
 pub fn setitem(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
     // Immediate numbers and exact strings probe without the re-entrant general loop.
-    if let Some(result) = set_fast(rt, dict, key, value) {
-        return result;
-    }
+    set_fast(rt, dict, key, value).unwrap_or_else(|| set_general(rt, dict, key, value))
+}
+
+fn set_general(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
     let hash = container_hash(rt, key, key_context(dict))?;
     setitem_known_hash(rt, dict, key, value, hash)
 }

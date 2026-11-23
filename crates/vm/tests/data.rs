@@ -758,7 +758,7 @@ fn starred_unpacking_stages_outputs_and_owns_a_fresh_middle_list() {
 }
 
 #[test]
-fn js_literals_use_the_active_window_and_publish_the_allocating_instruction_on_miss() {
+fn shaped_literals_use_the_active_window_and_publish_the_allocating_instruction_on_miss() {
     // Both destinations overlap their input. The first object is still a live operand
     // when the second allocation takes a GC step, and both use the same size-class grant.
     let mut unit = support::function_unit(
@@ -766,17 +766,18 @@ fn js_literals_use_the_active_window_and_publish_the_allocating_instruction_on_m
         &["x", "y"],
         vec![
             Ins::ad(Op::ENTER, 0, 0),
-            Ins::abc(Op::JS_BUILD_OBJECT, 0, 0, 2),
-            Ins::x(0),
-            Ins::abc(Op::JS_BUILD_OBJECT, 1, 0, 2),
-            Ins::x(0),
+            Ins::abc(Op::BUILD_DICT_SHAPE, 0, 0, 2),
+            Ins::x(2),
+            Ins::abc(Op::BUILD_DICT_SHAPE, 1, 0, 2),
+            Ins::x(2),
             Ins::ad(Op::RETURN, 1, 0),
         ],
     );
-    unit.consts.push(Constant::JsShape(Box::new([
-        NameIdx::new(0),
-        NameIdx::new(1),
-    ])));
+    unit.consts = vec![
+        Constant::str(frontend::ast::PyStr::new("x")),
+        Constant::str(frontend::ast::PyStr::new("y")),
+        Constant::DictShape(Box::new([compiler::ConstIdx::new(0), compiler::ConstIdx::new(1)])),
+    ];
     unit.positions.push(compiler::PositionEntry {
         pc: 3,
         location: compiler::Location::line(7),
@@ -798,7 +799,8 @@ fn js_literals_use_the_active_window_and_publish_the_allocating_instruction_on_m
                 vm::tracemalloc::stop(&mut vm.rt);
                 assert_eq!(trace.expect("observed literal").frames[0].line, 7);
             }
-            assert!(Gc::<Dict>::exact(result).is_some());
+            let dict = Gc::<Dict>::exact(result).expect("exact dict");
+            assert!(dict::inline_key_owner(dict).is_some(), "missing shared key layout");
             assert_eq!(
                 support::repr_of(&mut vm, result),
                 "{'x': {'x': 19, 'y': -4}, 'y': -4}"

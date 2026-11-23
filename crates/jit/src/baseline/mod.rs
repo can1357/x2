@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 
 use abi::{Ins, JIT_OPCODES, Op, Thread, Value};
 use gc::Roots;
-use objects::{BuiltinType, Gc};
+use objects::{BuiltinType, Gc, Rt, dict, to_abi};
 use vm::VmThread;
 use vm::code::Code;
 use vm::dunder::iter_rows;
@@ -1601,6 +1601,43 @@ pub unsafe extern "C" fn anchored_byte(th: *mut Thread, at: *const Ins) -> u64 {
         .map_or(u64::MAX, u64::from)
 }
 
+/// Reads the constant key's current value without hashing; a miss trains the site in the VM.
+///
+/// # Safety
+/// `site` is the verified constant-key instruction's record in the running code.
+unsafe extern "C" fn dict_slot_get(
+    _th: *mut Thread,
+    site: *const vm::code::ItemCache,
+    object: Value,
+) -> u64 {
+    let Some(map) = Gc::<objects::dict::Dict>::exact(object) else {
+        return MISS;
+    };
+    // SAFETY: the guarded index is a live entry in this exact dictionary.
+    unsafe { (*site).dict_index(map).map_or(MISS, |i| objects::dict::value_at(map, i).to_bits()) }
+}
+
+/// Writes the constant key's live entry with its GC barrier, or declines without mutation.
+///
+/// # Safety
+/// As in `dict_slot_get`; `th` is the running thread and all operands are rooted.
+unsafe extern "C" fn dict_slot_set(
+    th: *mut Thread,
+    site: *const vm::code::ItemCache,
+    object: Value,
+    value: Value,
+) -> u64 {
+    let Some(map) = Gc::<objects::dict::Dict>::exact(object) else {
+        return MISS;
+    };
+    // SAFETY: the site's shape or keys version pins the entry and excludes watched dicts.
+    unsafe {
+        let Some(index) = (*site).dict_index(map) else { return MISS };
+        objects::dict::set_value_at(objects::Rt::from_thread_ref(th), map, index, value);
+    }
+    Value::NONE.to_bits()
+}
+
 /// `container[key]` for the dict item templates, without Python or allocation.
 ///
 /// The value when `container` is an exact dict or a dict subclass instance with dict's
@@ -1693,6 +1730,68 @@ pub unsafe extern "C" fn get_iter(th: *mut Thread, value: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { objects::Rt::from_thread(th) };
     objects::to_abi(objects::container::iter(rt, value))
+}
+
+/// A non-raising leaf declined with no visible effect. Re-execute the original opcode.
+const MISS: u64 = Value::ERR.to_bits();
+
+/// The ISA has no floating remainder with Python's sign and signed-zero rules. The exact
+/// number guards already converted any immediate integer, which fits in a double exactly.
+extern "C" fn float_divmod<const REMAINDER: bool>(a: f64, b: f64) -> u64 {
+    if b == 0.0 {
+        return MISS;
+    }
+    let (q, r) = objects::float::divmod(a, b);
+    Value::from_f64(if REMAINDER { r } else { q }).to_bits()
+}
+
+/// Rare rich comparisons that do not run Python or collect. In particular, never coerce
+/// a large int to double, and never reduce a subclass's rich result to bool. Result 2 is
+/// a clean miss that leaves the original frame untouched.
+extern "C" fn compare_scalar(a: Value, b: Value, id: u32) -> u64 {
+    use objects::compare::RichOp;
+    let Some(op) = abi::CmpOp::from_u8(id as u8).and_then(RichOp::from_cmp) else { return 2 };
+    if objects::number::is_exact_number(a) && objects::number::is_exact_number(b) {
+        return u64::from(objects::numeric::compare(a, b, op));
+    }
+    if let (Some(x), Some(y)) = (Gc::<objects::string::Str>::exact(a), Gc::<objects::string::Str>::exact(b)) {
+        return u64::from(match op {
+            RichOp::Eq => objects::string::eq(x, y),
+            RichOp::Ne => !objects::string::eq(x, y),
+            _ => op.holds(objects::string::compare(x, y)),
+        });
+    }
+    2
+}
+
+/// The literal allocation leaf. It either produces a complete object without a safepoint or
+/// declines, without publishing or consuming anything the normal constructor still needs.
+unsafe extern "C" fn try_build_shape(
+    th: *mut Thread,
+    template: Value,
+    items: *const Value,
+    count: usize,
+) -> u64 {
+    let Some(template) = Gc::<dict::FrozenDict>::downcast(template) else {
+        return MISS;
+    };
+    // SAFETY: The verified register window is readable, and this grant cannot run GC.
+    let (rt, values) = unsafe { (Rt::from_thread(th), core::slice::from_raw_parts(items, count)) };
+    dict::try_from_literal_template(rt, template, values).map_or(MISS, Value::to_bits)
+}
+
+/// The allocating path. TH has the instruction and frame published, so its constants and
+/// register window remain rooted if the collector or a frame observer runs.
+unsafe extern "C" fn build_shape(
+    th: *mut Thread,
+    template: Value,
+    items: *const Value,
+    count: usize,
+) -> u64 {
+    // SAFETY: Caller published TH and passes a verified stable register window.
+    let rt = unsafe { Rt::from_thread(th) };
+    // SAFETY: The rooted frame window is readable for count values through allocation.
+    to_abi(unsafe { dict::from_literal_descriptor_window(rt, template, items, count) })
 }
 
 /// `BUILD_LIST` for its template: a new list of the `count` values at `items`

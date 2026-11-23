@@ -1,8 +1,9 @@
 //! Comparison ids and the `C` flags operand of `BR_CMP_VV` / `BR_CMP_VK` (PLAN.md §2.6).
 //!
 //! ```text
-//! C = id | sense << 7      id: CmpOp (0..=9) in bits 0–3, bits 4–6 zero,
-//!                          bit 7 set = branch when the comparison is false
+//! C = id | k_left << 4 | sense << 7
+//! id: CmpOp (0..=9); bit 4: the constant is the left operand (BR_CMP_VK or CMP_K);
+//! bits 5–6 zero; bit 7 set: branch when the comparison is false.
 //! ```
 //!
 //! Int and float fast paths never switch on the id: they compute a [`CmpOrdering`] and test
@@ -171,24 +172,54 @@ pub enum BranchSense {
 pub struct CmpFlags {
     op: CmpOp,
     sense: BranchSense,
+    constant_left: bool,
 }
 
 impl CmpFlags {
     /// Bit 7: branch when the comparison is false.
     const IF_FALSE_BIT: u8 = 1 << 7;
+    const CONSTANT_LEFT_BIT: u8 = 1 << 4;
     /// Bits 0–3: the comparison id.
     const ID_MASK: u8 = 0x0f;
 
     /// Flags for comparison `op` jumping on `sense`.
     #[inline(always)]
     pub const fn new(op: CmpOp, sense: BranchSense) -> Self {
-        Self { op, sense }
+        Self {
+            op,
+            sense,
+            constant_left: false,
+        }
     }
 
-    /// Decodes a `C` byte; `None` when any of bits 4–6 is set or the id is above 9.
+    /// Selects `K op R` rather than `R op K` for a constant comparison.
+    pub const fn with_constant_left(self) -> Self {
+        Self {
+            constant_left: true,
+            ..self
+        }
+    }
+
+    /// Whether the constant precedes the register in source order.
+    pub const fn constant_left(self) -> bool {
+        self.constant_left
+    }
+
+    /// Arranges a register and its counterpart (another register or a pool operand)
+    /// in Python source order, without reflecting the comparison operator.
+    #[inline(always)]
+    pub fn operands<T>(self, register: T, second: T) -> (T, T) {
+        if self.constant_left {
+            (second, register)
+        } else {
+            (register, second)
+        }
+    }
+
+    /// Decodes a `C` byte; `None` when either of bits 5–6 is set or the id is above 9.
     #[inline(always)]
     pub const fn from_u8(byte: u8) -> Option<Self> {
-        if byte & !(Self::IF_FALSE_BIT | Self::ID_MASK) != 0 {
+        if byte & !(Self::IF_FALSE_BIT | Self::CONSTANT_LEFT_BIT | Self::ID_MASK) != 0 {
             return None;
         }
         let sense = if byte & Self::IF_FALSE_BIT == 0 {
@@ -197,7 +228,11 @@ impl CmpFlags {
             BranchSense::IfFalse
         };
         match CmpOp::from_u8(byte & Self::ID_MASK) {
-            Some(op) => Some(Self { op, sense }),
+            Some(op) => Some(Self {
+                op,
+                sense,
+                constant_left: byte & Self::CONSTANT_LEFT_BIT != 0,
+            }),
             None => None,
         }
     }
@@ -205,10 +240,12 @@ impl CmpFlags {
     /// The `C` byte to encode.
     #[inline(always)]
     pub const fn to_u8(self) -> u8 {
-        match self.sense {
-            BranchSense::IfTrue => self.op as u8,
-            BranchSense::IfFalse => self.op as u8 | Self::IF_FALSE_BIT,
-        }
+        let side = if self.constant_left { Self::CONSTANT_LEFT_BIT } else { 0 };
+        let sense = match self.sense {
+            BranchSense::IfTrue => 0,
+            BranchSense::IfFalse => Self::IF_FALSE_BIT,
+        };
+        self.op as u8 | side | sense
     }
 
     /// The comparison.
@@ -221,6 +258,15 @@ impl CmpFlags {
     #[inline(always)]
     pub const fn sense(self) -> BranchSense {
         self.sense
+    }
+
+    /// The opposite branch with identical operands and operation.
+    pub const fn inverted(self) -> Self {
+        let sense = match self.sense {
+            BranchSense::IfTrue => BranchSense::IfFalse,
+            BranchSense::IfFalse => BranchSense::IfTrue,
+        };
+        Self { sense, ..self }
     }
 
     /// Fast path: whether the branch is taken for an ordering comparison with `outcome`.
@@ -314,7 +360,12 @@ mod tests {
             let if_false = CmpFlags::new(op, BranchSense::IfFalse);
             assert_eq!(if_true.to_u8(), op as u8);
             assert_eq!(if_false.to_u8(), op as u8 | 0x80);
-            for flags in [if_true, if_false] {
+            for flags in [
+                if_true,
+                if_false,
+                if_true.with_constant_left(),
+                if_false.with_constant_left(),
+            ] {
                 let decoded = CmpFlags::from_u8(flags.to_u8()).unwrap();
                 assert_eq!(decoded, flags);
                 assert_eq!((decoded.op(), decoded.sense()), (flags.op(), flags.sense()));
@@ -328,7 +379,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_reserved_bits_and_large_ids() {
-        for bit in 4..=6 {
+        for bit in 5..=6 {
             for base in [0x00, 0x02, 0x80, 0x89] {
                 assert_eq!(
                     CmpFlags::from_u8(base | (1 << bit)),
@@ -344,6 +395,6 @@ mod tests {
         let accepted = (0..=u8::MAX)
             .filter(|&b| CmpFlags::from_u8(b).is_some())
             .count();
-        assert_eq!(accepted, 20);
+        assert_eq!(accepted, 40);
     }
 }

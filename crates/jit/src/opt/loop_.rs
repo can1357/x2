@@ -609,6 +609,9 @@ fn image_carried(buf: &IrBuf, state: &Unroll) -> Vec<IrRef> {
         if buf.op(r) == IrOp::NEWITER {
             work.push(buf.ins(r).ref1());
         }
+        if buf.op(r) == IrOp::NEWMETHOD {
+            work.push(buf.ins(r).ref2());
+        }
         if buf.op(r) == IrOp::NEWDICT
             && let Some(fields) = crate::ir::sunk::dict_fields(buf, buf.ins(r))
         {
@@ -1137,9 +1140,9 @@ fn emit_phis(
     }
     // The objects a generator image slot carries and their contents ([`image_carried`]): an
     // exit may rebuild the previous iteration's, like a loop snapshot slot.
-    // Sunk dictionaries, including a boxed loop-map entry, have variable-arity
-    // recipes. A snapshot before replacement needs last iteration's field values.
-    let mut dict_values = Vec::new();
+    // A guard before replacement must rebuild the previous iteration's bound receiver
+    // or dictionary fields, even when the frame only carries the wrapper or dict.
+    let mut recipe_inputs = Vec::new();
     for mut r in snapshot_refs(loopmap) {
         if buf.op(r) == IrOp::BOX {
             r = buf.ins(r).ref1();
@@ -1147,10 +1150,12 @@ fn emit_phis(
         if buf.op(r) == IrOp::NEWDICT
             && let Some(fields) = crate::ir::sunk::dict_fields(buf, buf.ins(r))
         {
-            dict_values.extend(fields.into_iter().map(|(_, v)| v));
+            recipe_inputs.extend(fields.into_iter().map(|(_, v)| v));
+        } else if buf.op(r) == IrOp::NEWMETHOD {
+            recipe_inputs.push(buf.ins(r).ref2());
         }
     }
-    for value in carried.iter().copied().chain(dict_values) {
+    for value in carried.iter().copied().chain(recipe_inputs) {
         let mut r = value;
         while !r.is_const()
             && IrRef(state.sub(r.0)) != r

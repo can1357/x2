@@ -2272,14 +2272,16 @@ impl Recorder {
     /// `frame::enter_cont_init`): `init` runs at `window` = the call's B + 2 with `nargs`
     /// parameters bound there, `instance` (the new object) first. The frame is a `CONT_INIT`
     /// frame: its `RETURN` guards a `None` result, and the caller's A receives `instance`.
+    /// The caller guards `function_ref`'s version before allocating `instance`.
     /// Exits rebuild it with the instance and `None` in the two saved words below its header
     /// (`window - 5`, `window - 6`).
     ///
     /// # Errors
     /// As [`Self::push_frame`]; `window` must leave room for the saved words.
-    pub fn push_init_frame(
+    pub(super) fn push_init_frame(
         &mut self,
         init: Value,
+        function_ref: IrRef,
         window: usize,
         nargs: usize,
         instance: IrRef,
@@ -2289,7 +2291,7 @@ impl Recorder {
             window,
             nargs,
             ConstructorReturn::Python(instance),
-            None,
+            function_ref,
         )
     }
 
@@ -2308,7 +2310,7 @@ impl Recorder {
             window,
             nargs,
             ConstructorReturn::JavaScript(receiver),
-            Some(function_ref),
+            function_ref,
         )
     }
 
@@ -2318,13 +2320,13 @@ impl Recorder {
         window: usize,
         nargs: usize,
         result: ConstructorReturn,
-        function_ref: Option<IrRef>,
+        function_ref: IrRef,
     ) -> RecResult<()> {
         if window < FRAME_HEADER_SLOTS + INIT_SAVED_SLOTS {
             return Err(Abort("malformed call window"));
         }
         self.push(
-            function, Binding::Window(window), nargs, Some(result), function_ref,
+            function, Binding::Window(window), nargs, Some(result), Some(function_ref),
         )?;
         let (ConstructorReturn::Python(receiver) | ConstructorReturn::JavaScript(receiver)) = result;
         let base_slot = self.baseslot;
@@ -3890,14 +3892,16 @@ impl Recorder {
             | Op::CMP_GT
             | Op::CMP_GE
             | Op::CMP_IS
-            | Op::CMP_IS_NOT => arith::before(self, insn),
+            | Op::CMP_IS_NOT
+            | Op::CMP_IN
+            | Op::CMP_NOT_IN
+            | Op::CMP_K => arith::before(self, insn),
             _ if is_arith_byte(byte) => arith::before(self, insn),
             Op::JS_BINOP
             | Op::JS_BINOP_K
             | Op::JS_UNARY
             | Op::JS_BR_TRUTHY
             | Op::JS_BR_CMP
-            | Op::JS_BUILD_OBJECT
             | Op::JS_GET_PROP
             | Op::JS_SET_PROP
             | Op::JS_LOAD_METHOD
@@ -3933,12 +3937,12 @@ impl Recorder {
             Op::SET_ADD => access::set_add(self, insn),
             Op::DICT_SET => access::dict_store(self, insn),
             Op::DEL_ITEM => access::del_item(self, insn),
-            Op::CMP_IN | Op::CMP_NOT_IN => access::contains(self, insn),
             Op::FORMAT_VALUE => access::format_value(self, insn),
             Op::BUILD_STR => access::build_str(self, insn),
             Op::BUILD_TUPLE => access::build_tuple(self, insn),
             Op::BUILD_LIST => access::build_list(self, insn),
             Op::BUILD_DICT => fixed_dict::build(self, insn),
+            Op::BUILD_DICT_SHAPE => fixed_dict::build_shape(self, insn),
             Op::MAKE_FUNCTION => access::make_function(self, insn),
             Op::CELL_REF => access::cell_reference(self, insn),
             Op::BUILD_SLICE => {

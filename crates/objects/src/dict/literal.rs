@@ -11,14 +11,14 @@ use super::{
     frozen, index_width, new_with_type, reserve_strings, setitem,
 };
 use crate::string::{self, Str};
-use crate::{BuiltinType, Exc, Gc, PyResult, Rt, Type, intern};
+use crate::{BuiltinType, Exc, Gc, PyResult, Rt, Type, intern, tuple};
 
 /// Bound the retained spelling data as well as the number of IDs. These are optimization
 /// hints: a layout that doesn't fit still gets a fully functional template and dictionary.
 const MAX_SHAPE_WORDS: usize = 1 << 20;
 /// Largest compact static literal; wider objects retain ordinary dictionary storage.
-pub const MAX_INLINE_VALUES: usize = 255;
-// An empty JS literal or constructor receiver reserves these words (not a hash table).
+pub use abi::MAX_INLINE_DICT_VALUES as MAX_INLINE_VALUES;
+// A predicted growable empty display or JS constructor reserves words, not a hash table.
 // Full literals and receivers past the limit materialize on the next structural write.
 const DYNAMIC_CAPACITY: usize = 8;
 const MAX_TRANSITIONS: usize = 512;
@@ -91,22 +91,25 @@ pub fn literal_template(
     rt: &mut Rt,
     names: impl ExactSizeIterator<Item = Value>,
 ) -> PyResult<Value> {
+    make_template(rt, names.map(|key| (key, Value::NONE)))?
+        .ok_or_else(|| rt.raise(Exc::SystemError, "invalid object literal keys"))
+}
+
+/// `metadata` is never copied to an instance. Compiled displays keep the original K
+/// indices there so `code.replace` and marshal can recover them without identity searches.
+fn make_template(
+    rt: &mut Rt,
+    fields: impl ExactSizeIterator<Item = (Value, Value)>,
+) -> PyResult<Option<Value>> {
     let ty = rt.ty(BuiltinType::FrozenDict);
     let template = frozen::allocate(rt, ty)?;
     let table = FrozenDict::table(template);
-    reserve_strings(rt, table, names.len())?;
-    for (i, name) in names.enumerate() {
-        let Some(text) = Gc::<Str>::exact(name) else {
-            return Err(rt.raise(Exc::SystemError, "non-string object literal key"));
-        };
-        let name = if string::is_interned(text) {
-            name
-        } else {
-            intern::intern(rt, text)?
-        };
-        setitem(rt, table, name, Value::NONE)?;
+    reserve_strings(rt, table, fields.len())?;
+    for (i, (key, metadata)) in fields.enumerate() {
+        if Gc::<Str>::exact(key).is_none() { return Ok(None) }
+        setitem(rt, table, key, metadata)?;
         if table.used.get() == i {
-            return Err(rt.raise(Exc::SystemError, "duplicate object literal key"));
+            return Ok(None);
         }
     }
     let shape = rt.shared.get_mut().literal_shapes.intern(table);
@@ -117,7 +120,81 @@ pub fn literal_template(
             rt.shared.get_mut().literal_shapes.empty.get_or_insert(template);
         }
     }
-    Ok(template.value(rt))
+    Ok(Some(template.value(rt)))
+}
+
+/// Materializes a private constant-pool descriptor from the actual, rooted key constants,
+/// never interning a Python literal. A replacement may contain arbitrary Python objects:
+/// do not hash them until the display executes, after evaluating *all* its values.
+pub fn literal_descriptor(
+    rt: &mut Rt,
+    fields: impl ExactSizeIterator<Item = (u32, Value)> + Clone,
+) -> PyResult<Value> {
+    let indexed = fields.map(|(i, key)| (key, Value::int(i64::from(i)).expect("K index")));
+    if !rt.heap().alloc_observed()
+        && let Some(template) = make_template(rt, indexed.clone())?
+    {
+        return Ok(template);
+    }
+    let fallback = tuple::new_uninitialized(rt, 2 * indexed.len())?;
+    for (i, (key, index)) in indexed.enumerate() {
+        // SAFETY: private tuple, every element initialized before publication; no safepoint.
+        unsafe {
+            tuple::set_initial_item(rt, fallback, i * 2, key);
+            tuple::set_initial_item(rt, fallback, i * 2 + 1, index);
+        }
+    }
+    Ok(fallback.value(rt))
+}
+
+/// The immutable constant indices in a private display descriptor, in insertion order.
+/// A modified key can compare equal to another or be non-serializable; an identity
+/// search for its old K index is thus not sufficient for repeated replacements.
+pub fn literal_indices(descriptor: Value) -> Option<Vec<u32>> {
+    let index = |v: Value| v.is_int().then(|| u32::try_from(v.as_int()).ok()).flatten();
+    if let Some(table) = super::frozen_storage(descriptor) {
+        return (0..table.used.get()).map(|i| index(table.entry_unhashed(i).value)).collect();
+    }
+    let fallback = Gc::<tuple::Tuple>::exact(descriptor)?;
+    let (pairs, tail) = tuple::as_slice(&fallback).as_chunks::<2>();
+    if !tail.is_empty() { return None }
+    pairs.iter().map(|pair| index(pair[1])).collect()
+}
+
+/// Instantiates a compiled display. Only a replacement or an allocation observer takes
+/// the tuple recipe, with ordinary Python insertion (including hash/eq and exceptions).
+///
+/// # Safety
+/// As [`from_literal_window`]; the descriptor and values stay rooted throughout.
+pub unsafe fn from_literal_descriptor_window(
+    rt: &mut Rt,
+    descriptor: Value,
+    values: *const Value,
+    count: usize,
+) -> PyResult<Value> {
+    if let Some(template) = Gc::<FrozenDict>::downcast(descriptor) {
+        // SAFETY: same window contract.
+        return unsafe { from_literal_window(rt, template, values, count) };
+    }
+    let Some(keys) = Gc::<tuple::Tuple>::exact(descriptor)
+        .filter(|&keys| count.checked_mul(2) == Some(tuple::len(keys)))
+    else {
+        return Err(rt.raise(Exc::SystemError, "invalid dictionary literal descriptor"));
+    };
+    // Hash/equality may run arbitrary Python. Snapshot *before* the first allocation
+    // or callback, including when hand-built bytecode uses named locals as the window.
+    abi::try_rooted(rt, count + 1, |rt, roots| {
+        // SAFETY: the window is verified and the borrow ends before allocating.
+        roots.copy_from_slice(1, unsafe { core::slice::from_raw_parts(values, count) });
+        let result = super::new(rt)?;
+        roots.set(0, result);
+        let dict = Gc::<Dict>::exact(result).expect("exact dict");
+        for i in 0..count {
+            setitem(rt, dict, tuple::item(keys, i * 2), roots[i + 1])?;
+        }
+        Ok(result)
+    })
+    .map_err(|_| rt.raise(Exc::MemoryError, crate::ErrArg::Empty))?
 }
 
 /// Initializers for an exact compact literal. The owner must be rooted while the plan is
@@ -254,7 +331,7 @@ pub fn new_dynamic_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
 /// Inline receivers with a spare word. A watched/lazy or JIT-dependent dict takes the
 /// normal mutation path; the leaf transition neither invokes callbacks nor allocates.
 #[inline]
-fn can_transition(dict: Gc<Dict>) -> bool {
+pub(super) fn can_transition(dict: Gc<Dict>) -> bool {
     dict.shape.get() != 0
         && dict.mode.get() & (MODE_INLINE | super::MODE_JIT | super::MODE_WATCHED) == MODE_INLINE
         && dict.used.get() < dict.header().aux() as usize
@@ -267,13 +344,25 @@ pub fn lookup_js_transition(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Gc<Fr
         return None;
     }
     let key = intern::existing(rt, Gc::<Str>::exact(key)?)?;
+    cached_edge(rt, dict, key)
+}
+
+/// Looks up a transition for the *identical* added key, without canonicalizing a
+/// Python key by spelling. A cached template roots its added key.
+pub fn lookup_transition(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Gc<FrozenDict>> {
+    if !can_transition(dict) || !key.is_str() { return None }
+    cached_edge(rt, dict, key)
+}
+
+#[inline]
+fn cached_edge(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Gc<FrozenDict>> {
     rt.shared.get().literal_shapes.transitions.get(&(dict.shape.get(), key.addr())).copied()
 }
 
 /// Installs a cached target shape and appends a value without a probe, allocation or
 /// callback. On a mismatch (including a full, watched, lazy or materialized receiver)
-/// nothing is written. This is also the runtime guard for compiled JS add-property stores.
-pub fn apply_js_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value: Value) -> bool {
+/// nothing is written. Compiled stores use exactly the same structural guards.
+pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value: Value) -> bool {
     if !can_transition(dict)
         || template.transition_from.get() != dict.shape.get()
         || rt.is_lazy_import(value)
@@ -283,7 +372,11 @@ pub fn apply_js_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, va
     let target = FrozenDict::table(template);
     let index = dict.used.get();
     let count = index + 1;
-    if target.used.get() != count || template.literal_shape.get() == 0 {
+    // Shapes describe *spellings*. Swapping owners must retain every pre-existing
+    // key object as well. The bounded prefix has at most DYNAMIC_CAPACITY - 1 keys.
+    if target.used.get() != count || template.literal_shape.get() == 0
+        || (0..index).any(|i| dict.entry_unhashed(i).key != target.entry_unhashed(i).key)
+    {
         return false;
     }
     // SAFETY: the guard proves this object has inline storage and an unused value word.
@@ -304,33 +397,37 @@ pub fn apply_js_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, va
     true
 }
 
-/// JS own-property assignment, after prototype/accessor semantics have selected an
-/// ordinary mapping write. Only JS callers learn bounded add-property transitions;
-/// arbitrary Python writes continue to use the normal mutating dict API.
+/// JS own-property assignment after resolving prototypes/accessors. JS may canonicalize
+/// a newly added property name; Python never interns or substitutes a key.
 pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
-    if rt.is_lazy_import(value) {
-        setitem(rt, dict, key, value)?;
+    let result = super::set_fast_mode::<true>(rt, dict, key, value)
+        .unwrap_or_else(|| super::set_general(rt, dict, key, value));
+    if result.is_ok() && rt.is_lazy_import(value) {
         dict.set_keys_version(rt, KEYS_UNCACHEABLE);
-        return Ok(());
     }
-    if !can_transition(dict) || !key.is_str() {
-        return setitem(rt, dict, key, value);
+    result
+}
+
+/// Called only on a spare-capacity inline receiver. On a miss the caller probes again
+/// from scratch: an allocation while learning an edge can invalidate a previous probe.
+pub(super) fn try_growable_store<const JS: bool>(
+    rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value,
+) -> PyResult<bool> {
+    let Some(text) = Gc::<Str>::exact(key) else { return Ok(false) };
+    if rt.is_lazy_import(value) || (!JS && !string::is_interned(text)) { return Ok(false) }
+    let cached = if JS { lookup_js_transition(rt, dict, key) } else { lookup_transition(rt, dict, key) };
+    if let Some(next) = cached {
+        return Ok(apply_transition(rt, dict, next, value));
     }
-    if let Some(next) = lookup_js_transition(rt, dict, key)
-        && apply_js_transition(rt, dict, next, value)
-    {
-        return Ok(());
-    }
-    let text = Gc::<Str>::exact(key).expect("exact string tag");
     if let Some(index) = super::str_entry(dict, text) {
         super::set_entry_value(rt, dict, index, value);
-        return Ok(());
+        return Ok(true);
     }
     let count = dict.used.get();
-    if count >= DYNAMIC_CAPACITY
+    if rt.heap().alloc_observed() || count >= DYNAMIC_CAPACITY
         || rt.shared.get().literal_shapes.transitions.len() >= MAX_TRANSITIONS
     {
-        return setitem(rt, dict, key, value);
+        return Ok(false);
     }
     let from = dict.shape.get();
     // Counts are small by construction. The stack window roots the names while building
@@ -339,7 +436,9 @@ pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) ->
     for (i, name) in names[..count].iter_mut().enumerate() {
         *name = dict.entry_unhashed(i).key;
     }
-    names[count] = key;
+    // Transition edges use an interned address. Python only reaches here with an
+    // already-interned key; JS may canonicalize its newly added property name.
+    names[count] = if !JS || string::is_interned(text) { key } else { intern::intern(rt, text)? };
     let result = literal_template(rt, names[..=count].iter().copied())?;
     let template = Gc::<FrozenDict>::downcast(result).expect("frozen literal");
     if template.literal_shape.get() != 0 {
@@ -360,12 +459,12 @@ pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) ->
             None
         };
         if let Some(next) = next
-            && apply_js_transition(rt, dict, next, value)
+            && apply_transition(rt, dict, next, value)
         {
-            return Ok(());
+            return Ok(true);
         }
     }
-    setitem(rt, dict, key, value)
+    Ok(false)
 }
 
 /// Instantiates already rooted values in an exact mutable dict with independent storage. Check

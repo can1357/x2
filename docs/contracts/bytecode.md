@@ -47,7 +47,7 @@ d0-dd    quickened forms (Phase 6): LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_G
          CALL_PY_EXACT, CALL_NATIVE, CALL_METHOD_PY_EXACT, GET_ITEM_LIST_INT/TUPLE_INT/DICT,
          ITER_NEXT_LIST/TUPLE/RANGE, LOAD_METHOD_FUNC
 e0-ef    reserved for JIT entry forms         f0-f5  JS quickened forms
-f6-ff    reserved for instrumentation
+f6       CMP_K                            f7-ff  reserved for instrumentation
 ```
 
 The JS compiler also uses flag-selected constant operands. `JS_BR_CMP_K` is `JS_BR_CMP`
@@ -66,9 +66,9 @@ Changes to report 08 made here:
 **Hot-path shapes** (the LuaJIT lessons):
 
 - `LOAD_ATTR`, `STORE_ATTR`, `LOAD_METHOD`, `LOAD_GLOBAL` are one word. The operand is a cache-site index; the interned name lives in the site record.
-- Compare-and-branch is one instruction, `BR_CMP_VV/VK A,B,C + X:J32`. `C` = comparison id (EQ, NE, LT, LE, GT, GE, IS, IS_NOT, IN, NOT_IN) with bit 7 = branch-if-false.
+- Compare-and-branch is one instruction, `BR_CMP_VV/VK A,B,C + X:J32`. `C` = comparison id (EQ, NE, LT, LE, GT, GE, IS, IS_NOT, IN, NOT_IN) with bit 7 = branch-if-false. On `BR_CMP_VK`, bit 4 selects `K[B] op R[A]`.
   - Int and float fast path must not switch on the id. Compute `ord` = 0 less, 1 equal, 2 greater, 3 unordered, then `taken = (MASK[id] >> ord) & 1 ^ sense` with `MASK` = EQ `0b0010`, NE `0b1101`, LT `0b0001`, LE `0b0011`, GT `0b0100`, GE `0b0110`.
-  - Standalone `CMP_*` keeps the rich-comparison result object; only the branch form truth-tests.
+  - Standalone `CMP_*` keeps the rich-comparison result object; only the branch form truth-tests. `CMP_K A,B,C + X:flags` uses `R[B] op K[C]`, or `K[C] op R[B]` with bit 4 set. Its flags cannot select a branch sense.
 - Arithmetic handlers carry inline fast paths for INT×INT ([integer overflow contract](value.md)) and float×float, then call the generic protocol helper. `x + 1` compiles to `ADDVK`; small literals load with `LOAD_SMALLINT`.
 - `for` loops: `GET_ITER`, then `ITER_NEXT W,Riter + X:J32` at the loop bottom jumping back to the body. No `range` special-casing at compile time (`range` can be rebound); Phase 6 quickens on the actual iterator type.
 - `while` loops are rotated so the conditional branch is the back-edge.

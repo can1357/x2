@@ -15,7 +15,6 @@
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
 //! - Truth tests follow `JavaScript`: objects are always true, `NaN` and `-0` false, a str by
 //!   its length, `undefined` and `null` false.
-//! - Small object literals: a fresh exact dict from its frozen template and SSA values.
 //! - Plain dict properties guard their own keys and each link of the prototype chain.
 //!   Methods also guard the callee and stage `this` according to the VM. Lists use checked
 //!   native indices and have a growth path; strings index and count UTF-16 units. Exact typed
@@ -230,7 +229,6 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 None => generic::callg(rec, insn),
             }
         }
-        Op::JS_BUILD_OBJECT => build_object(rec, insn),
         Op::JS_GET_PROP => get_prop(rec, insn),
         Op::JS_SET_PROP => set_prop(rec, insn),
         Op::JS_LOAD_METHOD => load_method(rec, insn),
@@ -952,74 +950,6 @@ fn guard_typeof(rec: &mut Recorder, slot: usize, value: Value) -> RecResult<bool
 }
 
 // ── properties and elements ─────────────────────────────────────────────────────────
-
-/// Pass values from the current (possibly inlined) frame's slot map, never the interpreter
-/// register window: recursive calls may have returned values that exist only in SSA.
-fn build_object(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    let template = *rec
-        .code()
-        .consts()
-        .get(insn.x as usize)
-        .ok_or(Abort("literal template out of range"))?;
-    let rt = access::runtime(rec);
-    let frozen = Gc::<dict::FrozenDict>::downcast(template)
-        .filter(|_| rt.is_exact(template, objects::BuiltinType::FrozenDict))
-        .ok_or(Abort("invalid literal template"))?;
-    if rt.heap().alloc_observed()
-        || !dict::prepared_literal_plan(frozen).is_some_and(|plan| plan.count == insn.c)
-        || (0..insn.c).any(|i| rt.is_lazy_import(rec.value(insn.b + i)))
-    {
-        return generic::callg(rec, insn);
-    }
-
-    // Finish all guards and wide-int boxing before allocating, so that a side exit
-    // cannot expose a partly initialized object. `get` specializes boxed values
-    // (including sentinels); the generic OBJ tag also needs to exclude lazy imports.
-    let mut values = Vec::with_capacity(insn.c);
-    for slot in insn.b..insn.b + insn.c {
-        let value = rec.get(slot)?;
-        if rec.ty(value) == IrType::OBJ {
-            let class = rec.emit(IrOp::FLOAD, IrType::PTR, value.0, Field::HdrType as u16)?;
-            let flags = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeFlags as u16)?;
-            let mask = access::k32(rec, objects::TypeFlags::LAZY_IMPORT.bits())?;
-            let flag = rec.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
-            let zero = access::k32(rec, 0)?;
-            rec.guard(IrOp::EQ, flag, zero)?;
-        }
-        values.push(value);
-    }
-    let dict = compact_dict(rec, template, values.into_iter())?;
-    rec.set(insn.a, dict);
-    Ok(())
-}
-
-/// `template` has exactly one slot per value and all refs are known non-lazy.
-pub(super) fn compact_dict(
-    rec: &mut Recorder,
-    template: Value,
-    values: impl ExactSizeIterator<Item = IrRef>,
-) -> RecResult<IrRef> {
-    helpers::guard_unobserved_allocs(rec)?;
-    let template = rec.kobj(template)?;
-    let count = u16::try_from(values.len()).map_err(|_| Abort("literal too wide"))?;
-    let dict = rec.emit(IrOp::NEWJSDICT, IrType::DICT.guarded(), template.0, count)?;
-    if count != 0 {
-        let entries = rec.emit(IrOp::FLOAD, IrType::PTR, dict.0, Field::DictEntries as u16)?;
-        let mut barrier = false;
-        for (index, value) in values.enumerate() {
-            barrier |= !crate::opt::mem::immediate_value(rec.ir(), value);
-            let index = rec.ki64(index as i64)?;
-            let at = access::aref(rec, entries, index)?;
-            rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
-        }
-        // One whole-owner barrier covers the initial stores on an old/premarked
-        // slow allocation. Nursery objects only test the GC byte.
-        if barrier {
-            rec.emit(IrOp::OBAR, IrType::NIL, dict.0, 0)?;
-        }
-    }
-    Ok(dict)
-}
 
 /// The attribute name of `insn` (an `I_ATTR` operand in C), when it is an exact `str`.
 fn attr_name(rec: &Recorder, insn: &Insn) -> Option<(Value, Gc<Str>)> {

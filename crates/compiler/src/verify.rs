@@ -308,16 +308,18 @@ fn verify_constants(code: &CodeUnit) -> Result<(), VerifyError> {
                     ));
                 }
             }
-            Constant::JsShape(names) => {
-                verify_constant_names(code, names.iter().map(|name| name.index()))?;
+            Constant::DictShape(keys) => {
+                // Replaced key constants need not be strings, or even hashable. The
+                // descriptor must still name distinct earlier, non-private pool slots.
                 let mut distinct = BTreeSet::new();
-                if !names.iter().all(|&name| distinct.insert(code.name(name))) {
-                    return Err(error(
-                        code,
-                        None,
-                        "consts-order",
-                        "JsShape contains duplicate property names",
-                    ));
+                for key in keys {
+                    if key.index() >= index || !distinct.insert(key.index()) || matches!(
+                        code.consts[key.index()],
+                        Constant::Function(_) | Constant::KwNames(_) | Constant::DictShape(_)
+                            | Constant::ClassPattern(_)
+                    ) {
+                        return Err(error(code, None, "consts-order", "invalid DictShape key index"));
+                    }
                 }
             }
             Constant::KwNames(names) => {
@@ -452,10 +454,14 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
             .ok()
             .and_then(CommonConst::from_u8)
             .is_some(),
+        Op::CMP_K => u8::try_from(value)
+            .ok()
+            .and_then(CmpFlags::from_u8)
+            .is_some_and(|flags| flags.sense() == abi::BranchSense::IfTrue),
         Op::BR_CMP_VV | Op::BR_CMP_VK => u8::try_from(value)
             .ok()
             .and_then(CmpFlags::from_u8)
-            .is_some(),
+            .is_some_and(|flags| !flags.constant_left() || ins.op == Op::BR_CMP_VK),
         Op::FORMAT_VALUE => {
             value <= 7 && (value & FORMAT_HAS_SPEC != 0 || ins.value(1) == ins.value(2))
         }
@@ -534,14 +540,14 @@ fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Ve
                 "MATCH_CLASS requires a ClassPattern constant",
             ));
         }
-        Op::JS_BUILD_OBJECT => {
-            if !matches!(code.consts.get(ins.value(3) as usize), Some(Constant::JsShape(names)) if names.len() as u64 == ins.count())
+        Op::BUILD_DICT_SHAPE => {
+            if !matches!(code.consts.get(ins.value(3) as usize), Some(Constant::DictShape(names)) if names.len() as u64 == ins.count())
             {
                 return Err(error(
                     code,
                     pc,
                     "const",
-                    "JS_BUILD_OBJECT requires a JsShape with C names",
+                    "BUILD_DICT_SHAPE requires a DictShape with C names",
                 ));
             }
         }
@@ -559,7 +565,7 @@ fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Ve
         Op::LOAD_CONST
             if matches!(
                 code.consts.get(ins.value(1) as usize),
-                Some(Constant::Function(_) | Constant::ClassPattern(_) | Constant::KwNames(_) | Constant::JsShape(_))
+                Some(Constant::Function(_) | Constant::ClassPattern(_) | Constant::KwNames(_) | Constant::DictShape(_))
             ) =>
         {
             return Err(error(

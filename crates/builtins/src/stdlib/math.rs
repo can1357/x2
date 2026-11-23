@@ -2,8 +2,8 @@
 
 use abi::Value;
 use objects::{
-    BinOp, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, call, container, float,
-    int, number, string, tuple,
+    BinOp, Exc, Gc, Intrinsic, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, call, container,
+    float, int, number, string, tuple,
 };
 use vm::VmThread;
 
@@ -1427,9 +1427,9 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("atan2", NativeFn::Keywords(atan2)),
     one_arg!("atanh", atanh),
     one_arg!("cbrt", cbrt),
-    one_arg!("ceil", ceil),
+    one_arg!("ceil", ceil).as_intrinsic(Intrinsic::Math),
     MethodDef::method("copysign", NativeFn::Keywords(copysign)),
-    one_arg!("cos", cos),
+    one_arg!("cos", cos).as_intrinsic(Intrinsic::Math),
     one_arg!("cosh", cosh),
     one_arg!("degrees", degrees),
     MethodDef::method("dist", NativeFn::Keywords(dist)),
@@ -1438,8 +1438,8 @@ static METHODS: &[MethodDef] = &[
     one_arg!("exp", exp),
     one_arg!("exp2", exp2),
     one_arg!("expm1", expm1),
-    one_arg!("fabs", fabs),
-    one_arg!("floor", floor),
+    one_arg!("fabs", fabs).as_intrinsic(Intrinsic::Math),
+    one_arg!("floor", floor).as_intrinsic(Intrinsic::Math),
     MethodDef::method("fma", NativeFn::Keywords(fma)),
     MethodDef::method("fmax", NativeFn::Keywords(fmax)),
     MethodDef::method("fmod", NativeFn::Keywords(fmod)),
@@ -1467,13 +1467,13 @@ static METHODS: &[MethodDef] = &[
     one_arg!("radians", radians),
     MethodDef::method("remainder", NativeFn::Keywords(remainder)),
     one_arg!("signbit", signbit),
-    one_arg!("sin", sin),
+    one_arg!("sin", sin).as_intrinsic(Intrinsic::Math),
     one_arg!("sinh", sinh),
-    one_arg!("sqrt", sqrt),
+    one_arg!("sqrt", sqrt).as_intrinsic(Intrinsic::Math),
     MethodDef::method("sumprod", NativeFn::Keywords(sumprod)),
     one_arg!("tan", tan),
     one_arg!("tanh", tanh),
-    one_arg!("trunc", trunc),
+    one_arg!("trunc", trunc).as_intrinsic(Intrinsic::Math),
     one_arg!("ulp", ulp),
 ];
 

@@ -7,8 +7,8 @@
 //!
 //! - `int` × `int`: `ADDOV SUBOV MULOV` (overflow exits), `FLOORDIV MOD` (zero divisor and
 //!   overflow exit), `PSHL PSAR` (negative count and overflow exit), `BAND BOR BXOR`; true
-//!   division converts both to `flt`. When the result left the immediate range (a big int),
-//!   the instruction runs through `CALLG`.
+//!   division of two immediate ints converts both to `flt`. Larger ints use checked `i64`
+//!   operations where possible, otherwise Python's arbitrary-precision arithmetic.
 //! - `float` or mixed: `CONV int→flt`, then `ADD SUB MUL`, `/` as `NE b, 0.0` + `DIV`, `//` and
 //!   `%` as the guard plus the `FLT_FLOORDIV`/`FLT_MOD` helpers, `**` through `FLT_POW` and an
 //!   unbox of its result (a complex result exits).
@@ -17,11 +17,13 @@
 //! - `list + list` of exact lists: the `list_concat` helper.
 //! - `str + str` of exact strs: both guarded `str`, then the `str_concat` helper; `str % args`
 //!   that needs no Python ([`helpers::percent_leaf`]): a constant `str_plan` or `str_mod`.
-//! - Unary: `int` `NEG` (guarded) and `BNOT`, `flt` `NEG`, `+x` is `x`.
-//! - Comparisons on numbers guard the observed outcome and produce the constant `True` or
-//!   `False`; `is`/`is not` compare the boxed operands.
+//! - Unary: checked integer negation, `BNOT`, float `NEG`; unary `+` preserves exact ints
+//!   and floats. Inverting a bool goes through the VM's warning machinery.
+//! - Register and pool comparisons guard the observed outcome on exact numbers and strings;
+//!   rich special methods retain their result object. `is`/`is not` use boxed identity unless
+//!   the guarded types already distinguish `None`.
 
-use abi::{CmpOp, Kind, Op, Value};
+use abi::{BranchSense, CmpFlags, CmpOp, Kind, Op, Value};
 use objects::BuiltinType;
 use objects::Gc;
 use objects::compare::RichOp;
@@ -100,18 +102,6 @@ const fn form(op: Op) -> OperatorForm {
     }
 }
 
-/// The rich comparison of a value-producing comparison opcode.
-const fn rich_op(op: Op) -> Option<RichOp> {
-    match op {
-        Op::CMP_EQ => Some(RichOp::Eq),
-        Op::CMP_NE => Some(RichOp::Ne),
-        Op::CMP_LT => Some(RichOp::Lt),
-        Op::CMP_LE => Some(RichOp::Le),
-        Op::CMP_GT => Some(RichOp::Gt),
-        Op::CMP_GE => Some(RichOp::Ge),
-        _ => None,
-    }
-}
 
 /// Records `insn` as its Python special method inlined as the interpreter's `CONT_OPERATOR`
 /// frame (`calls::binary_dunder`) when an operand is an instance whose class defines it; the
@@ -131,11 +121,11 @@ fn dunder(
     }
     let a = OperandRef {
         value: vx,
-        r: operand(rec, x.0, x.1)?,
+        r: compare_load(rec, x, true)?,
     };
     let b = OperandRef {
         value: vy,
-        r: operand(rec, y.0, y.1)?,
+        r: compare_load(rec, y, true)?,
     };
     calls::binary_dunder(rec, insn, a, b, operator)
 }
@@ -228,9 +218,14 @@ pub(super) fn compare_guard(op: CmpOp, flt: bool, holds: bool) -> IrOp {
     IrOp::from_u8(base as u8 ^ flip).unwrap_or(base)
 }
 
-/// The comparison of a `CMP_*` opcode.
-const fn cmp_op(op: Op) -> CmpOp {
-    match op {
+/// The comparison and operand order of a value-producing comparison instruction.
+fn compare_flags(insn: &Insn) -> RecResult<CmpFlags> {
+    let op = match insn.op {
+        Op::CMP_K => {
+            return CmpFlags::from_u8(insn.x as u8)
+                .ok_or(Abort("bad constant comparison flags"));
+        }
+        Op::CMP_EQ => CmpOp::Eq,
         Op::CMP_NE => CmpOp::Ne,
         Op::CMP_LT => CmpOp::Lt,
         Op::CMP_LE => CmpOp::Le,
@@ -238,7 +233,24 @@ const fn cmp_op(op: Op) -> CmpOp {
         Op::CMP_GE => CmpOp::Ge,
         Op::CMP_IS => CmpOp::Is,
         Op::CMP_IS_NOT => CmpOp::IsNot,
-        _ => CmpOp::Eq,
+        Op::CMP_IN => CmpOp::In,
+        Op::CMP_NOT_IN => CmpOp::NotIn,
+        _ => return Err(Abort("not a comparison")),
+    };
+    Ok(CmpFlags::new(op, BranchSense::IfTrue))
+}
+
+/// The original object for a comparison or user-defined operator. In particular a
+/// heap constant passed to a special method must retain its identity.
+fn compare_load(
+    rec: &mut Recorder,
+    (constant, slot): (Option<Value>, usize),
+    typed: bool,
+) -> RecResult<IrRef> {
+    match constant {
+        Some(k) => rec.constant(k),
+        None if typed => rec.get(slot),
+        None => rec.get_val(slot),
     }
 }
 
@@ -254,6 +266,28 @@ fn operand(rec: &mut Recorder, constant: Option<Value>, slot: usize) -> RecResul
         None if rec.holds_wide(slot) => rec.get_val(slot),
         None => rec.get(slot),
     }
+}
+
+/// A Python arithmetic operand paired with a float. A wide int can be rounded once,
+/// directly from its signed payload, exactly as `int::to_f64` does. This conversion is
+/// *not* valid for rich comparisons or for division of two ints.
+fn float_peer(
+    rec: &mut Recorder,
+    constant: Option<Value>,
+    slot: usize,
+) -> RecResult<IrRef> {
+    let r = if constant.is_some() {
+        operand(rec, constant, slot)?
+    } else {
+        let r = rec.get_val(slot)?;
+        access::as_wide(rec, r)?
+    };
+    rec.emit(
+        IrOp::CONV,
+        IrType::FLT,
+        r.0,
+        conv_mode(IrType::I64, IrType::FLT),
+    )
 }
 
 /// An `==` / `!=` that the identity fallback settles (`objects::compare::identity_equality`).
@@ -301,10 +335,10 @@ pub(super) fn guard_identity_equality(
             objects[i] = rec.constant(value)?;
         }
     }
-    // Two heap objects (functions, classes, modules: tagged kinds without a type version)
-    // are equal exactly when identical: their identity is compared at run time. With an
-    // immediate operand the guarded tags alone decide.
-    if versions.contains(&None) && !(a.is_heap() && b.is_heap()) {
+    // When identity settles equality, distinct guarded kinds cannot compare equal.
+    // This includes an unboxed wide int and an unrelated heap type: the former can
+    // vary between immediate and BigInt, but can never become that other object.
+    if versions.contains(&None) && (a.kind() != b.kind() || !(a.is_heap() && b.is_heap())) {
         return Ok(Some(IdentityEquality::Known(holds)));
     }
     let [x, y] = objects;
@@ -319,11 +353,172 @@ pub(super) fn guard_identity_equality(
     })))
 }
 
+/// Identity with `None` cannot run user code. A typed Python value other than `None`
+/// (notably a wide int) needs neither a box nor a comparison against the singleton.
+pub(super) fn identity(rec: &mut Recorder, x: IrRef, y: IrRef, negated: bool) -> RecResult<Scratch> {
+    let (tx, ty) = (rec.ty(x), rec.ty(y));
+    if (tx == IrType::NONE || ty == IrType::NONE) && tx != IrType::VAL && ty != IrType::VAL {
+        return Ok(Scratch {
+            x: IrRef::NONE_OPERAND,
+            y: IrRef::NONE_OPERAND,
+            mode: Mode::Known((tx == ty) != negated),
+        });
+    }
+    Ok(Scratch {
+        x: rec.boxed(x)?,
+        y: rec.boxed(y)?,
+        mode: Mode::Identity,
+    })
+}
+
+/// Both register-register and pool-operand comparisons use the same lowerings. Keep
+/// operands in Python source order; changing the operator to its reflection would
+/// change special-method dispatch and its possible non-bool result.
+fn compare(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let flags = compare_flags(insn)?;
+    let op = flags.op();
+    let constant = if insn.op == Op::CMP_K {
+        let k = rec
+            .code()
+            .consts()
+            .get(insn.c)
+            .copied()
+            .ok_or(Abort("bad comparison constant"))?;
+        Some(k)
+    } else {
+        None
+    };
+    let (left, right) = flags.operands((None, insn.b), (constant, insn.c));
+    let value = |(k, slot): (Option<Value>, usize)| k.unwrap_or_else(|| rec.value(slot));
+    let (vx, vy) = (value(left), value(right));
+    let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
+    let scratch = if matches!(op, CmpOp::Is | CmpOp::IsNot) {
+        let x = compare_load(rec, left, false)?;
+        let y = compare_load(rec, right, false)?;
+        identity(rec, x, y, op == CmpOp::IsNot)?
+    } else if matches!(op, CmpOp::In | CmpOp::NotIn) {
+        let Some(found) = access::membership_outcome(rec, vx, vy) else {
+            return generic::callg(rec, insn);
+        };
+        let item = match left {
+            (Some(k), _) => rec.constant(k)?,
+            (None, slot) => access::value_ref(rec, slot)?,
+        };
+        let container = compare_load(rec, right, vy.is_heap())?;
+        access::membership(rec, (item, vx), (container, vy), found)?;
+        rec.set(insn.a, crate::ir::IrBuf::kbool(found != (op == CmpOp::NotIn)));
+        return Ok(());
+    } else {
+        let rich = RichOp::from_cmp(op).ok_or(Abort("not a rich comparison"))?;
+        // Equality settled by identity is symmetric: its guards may read the
+        // register first even when the constant occurs on the left.
+        if let Some(settled) = guard_identity_equality(rec, rich, insn.b, insn.c, constant)? {
+            match settled {
+                IdentityEquality::Known(holds) => {
+                    rec.set(insn.a, crate::ir::IrBuf::kbool(holds));
+                    return Ok(());
+                }
+                IdentityEquality::Compare(scratch) => scratch,
+            }
+        } else if equality && vx.is_str() && vy.is_str() {
+            let x = compare_load(rec, left, true)?;
+            let y = compare_load(rec, right, true)?;
+            let [outcome, equal, unequal] = access::str_equal(rec, (x, vx), (y, vy))?;
+            Scratch {
+                x: outcome,
+                y: if op == CmpOp::Eq { equal } else { unequal },
+                mode: Mode::Identity,
+            }
+        } else if equality
+            && objects::bytes::exact_type(access::runtime(rec), vx).is_some()
+            && objects::bytes::exact_type(access::runtime(rec), vy).is_some()
+        {
+            let x = compare_load(rec, left, false)?;
+            let y = compare_load(rec, right, false)?;
+            Scratch {
+                x: access::bytes_equal(rec, x, y)?,
+                y: rec.kval(Value::from_bool(op == CmpOp::Eq))?,
+                mode: Mode::Identity,
+            }
+        } else {
+            let wide = |(k, slot): (Option<Value>, usize)| match k {
+                Some(k) => k.is_bigint() && access::wide_loadable(k),
+                None => rec.holds_wide(slot),
+            };
+            let (wx, wy) = (wide(left), wide(right));
+            if (wx || wy) && (wx || vx.is_int()) && (wy || vy.is_int()) {
+                let x = operand(rec, left.0, left.1)?;
+                let y = operand(rec, right.0, right.1)?;
+                Scratch {
+                    x: access::widen(rec, x)?,
+                    y: access::widen(rec, y)?,
+                    mode: Mode::Numeric { flt: false },
+                }
+            } else if big_numbers(rec, vx, vy) {
+                let x = compare_load(rec, left, false)?;
+                let y = compare_load(rec, right, false)?;
+                Scratch {
+                    x: access::num_compare(rec, x, y, rich)?,
+                    y: rec.kval(Value::TRUE)?,
+                    mode: Mode::Identity,
+                }
+            } else if numeric(vx) && numeric(vy) {
+                let x = compare_load(rec, left, true)?;
+                let y = compare_load(rec, right, true)?;
+                let (x, y, flt) = unify(rec, x, y)?;
+                Scratch {
+                    x,
+                    y,
+                    mode: Mode::Numeric { flt },
+                }
+            } else {
+                if dunder(rec, insn, left, right, Operator::Compare(rich))? {
+                    return Ok(());
+                }
+                return generic::callg(rec, insn);
+            }
+        }
+    };
+    rec.scratch = scratch;
+    rec.pending = Pending::Arith;
+    Ok(())
+}
+
 /// Records the operands of an arithmetic, unary or comparison instruction.
 pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     match insn.op {
         Op::POS | Op::NEG | Op::INVERT => {
-            let value = rec.value(insn.d as usize);
+            let slot = insn.d as usize;
+            let value = rec.value(slot);
+            if insn.op == Op::INVERT && value.is_bool() {
+                // ~bool emits a configurable warning (possibly an exception) on every use.
+                return generic::callg(rec, insn);
+            }
+            let wide = rec.holds_wide(slot);
+            if insn.op == Op::POS && (wide || value.is_bigint()) {
+                // Exact int.__pos__ returns its operand, including its object identity.
+                let x = if wide {
+                    let r = rec.get_val(slot)?;
+                    let boxed = rec.boxed(r)?;
+                    rec.set(slot, boxed);
+                    boxed
+                } else {
+                    rec.get(slot)?
+                };
+                rec.set(insn.a, x);
+                return Ok(());
+            }
+            if wide || (value.is_bigint() && access::wide_loadable(value)) {
+                // Don't replace a boxed input's slot: the original object may have aliases.
+                let x = rec.get_val(slot)?;
+                rec.scratch = Scratch {
+                    x: access::as_wide(rec, x)?,
+                    y: IrRef::NONE_OPERAND,
+                    mode: Mode::None,
+                };
+                rec.pending = Pending::Arith;
+                return Ok(());
+            }
             if !value.is_int() && access::runtime(rec).is_exact(value, BuiltinType::Int) {
                 // A big int: read untyped, through the big-int lowering after.
                 let x = rec.get_val(insn.d as usize)?;
@@ -345,101 +540,17 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 mode: Mode::None,
             };
         }
-        Op::CMP_IS | Op::CMP_IS_NOT => {
-            let x = rec.get_val(insn.b)?;
-            let y = rec.get_val(insn.c)?;
-            let (x, y) = (rec.boxed(x)?, rec.boxed(y)?);
-            rec.scratch = Scratch {
-                x,
-                y,
-                mode: Mode::Identity,
-            };
-        }
-        Op::CMP_EQ | Op::CMP_NE | Op::CMP_LT | Op::CMP_LE | Op::CMP_GT | Op::CMP_GE => {
-            let (vx, vy) = (rec.value(insn.b), rec.value(insn.c));
-            if let Some(rich) = rich_op(insn.op)
-                && let Some(settled) = guard_identity_equality(rec, rich, insn.b, insn.c, None)?
-            {
-                match settled {
-                    IdentityEquality::Known(holds) => {
-                        rec.set(insn.a, crate::ir::IrBuf::kbool(holds));
-                    }
-                    IdentityEquality::Compare(scratch) => {
-                        rec.scratch = scratch;
-                        rec.pending = Pending::Arith;
-                    }
-                }
-                return Ok(());
-            }
-            let rt = access::runtime(rec);
-            if matches!(insn.op, Op::CMP_EQ | Op::CMP_NE)
-                && objects::bytes::exact_type(rt, vx).is_some()
-                && objects::bytes::exact_type(rt, vy).is_some()
-            {
-                let a = access::value_ref(rec, insn.b)?;
-                let b = access::value_ref(rec, insn.c)?;
-                rec.scratch = Scratch {
-                    x: access::bytes_equal(rec, a, b)?,
-                    y: rec.kval(Value::from_bool(insn.op == Op::CMP_EQ))?,
-                    mode: Mode::Identity,
-                };
-                rec.pending = Pending::Arith;
-                return Ok(());
-            }
-            if (rec.holds_wide(insn.b) || rec.holds_wide(insn.c))
-                && (vx.is_int() || rec.holds_wide(insn.b))
-                && (vy.is_int() || rec.holds_wide(insn.c))
-            {
-                // A wide int against an int: both as `i64`, the usual numeric guard.
-                let x = operand(rec, None, insn.b)?;
-                let y = operand(rec, None, insn.c)?;
-                let x = access::widen(rec, x)?;
-                let y = access::widen(rec, y)?;
-                rec.scratch = Scratch {
-                    x,
-                    y,
-                    mode: Mode::Numeric { flt: false },
-                };
-                rec.pending = Pending::Arith;
-                return Ok(());
-            }
-            if let Some(rich) = rich_op(insn.op)
-                && big_numbers(rec, vx, vy)
-            {
-                // A big int against a number: the `num_compare` helper's bool, guarded to the
-                // outcome like an identity.
-                let (x, y) = (rec.get_val(insn.b)?, rec.get_val(insn.c)?);
-                let holds = access::num_compare(rec, x, y, rich)?;
-                rec.scratch = Scratch {
-                    x: holds,
-                    y: rec.kval(Value::TRUE)?,
-                    mode: Mode::Identity,
-                };
-                rec.pending = Pending::Arith;
-                return Ok(());
-            }
-            if !(numeric(vx) && numeric(vy)) {
-                if let Some(rich) = rich_op(insn.op)
-                    && dunder(
-                        rec,
-                        insn,
-                        (None, insn.b),
-                        (None, insn.c),
-                        Operator::Compare(rich),
-                    )?
-                {
-                    return Ok(());
-                }
-                return generic::callg(rec, insn);
-            }
-            let (x, y) = (rec.get(insn.b)?, rec.get(insn.c)?);
-            let (x, y, flt) = unify(rec, x, y)?;
-            rec.scratch = Scratch {
-                x,
-                y,
-                mode: Mode::Numeric { flt },
-            };
-        }
+        Op::CMP_IS
+        | Op::CMP_IS_NOT
+        | Op::CMP_IN
+        | Op::CMP_NOT_IN
+        | Op::CMP_EQ
+        | Op::CMP_NE
+        | Op::CMP_LT
+        | Op::CMP_LE
+        | Op::CMP_GT
+        | Op::CMP_GE
+        | Op::CMP_K => return compare(rec, insn),
         op => {
             let Some(binary) = binop(op) else {
                 return generic::callg(rec, insn);
@@ -528,8 +639,12 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let rt = access::runtime(rec);
             // An operand held as a wide int (`i64`) is a number of the int kind whatever its
             // size: it reaches `binary` typed.
-            let wide_x = (cx.is_none() && rec.holds_wide(sx)) || wide_constant(cx);
-            let wide_y = (cy.is_none() && rec.holds_wide(sy)) || wide_constant(cy);
+            let wide_x = (cx.is_none() && rec.holds_wide(sx))
+                || wide_constant(cx)
+                || (vy.is_float() && vx.is_bigint() && access::wide_loadable(vx));
+            let wide_y = (cy.is_none() && rec.holds_wide(sy))
+                || wide_constant(cy)
+                || (vx.is_float() && vy.is_bigint() && access::wide_loadable(vy));
             let big = |v: Value| !v.is_int() && rt.is_exact(v, BuiltinType::Int);
             let integral = |v: Value| v.is_int() || v.is_bool() || big(v);
             let boxed_big = (big(vx) && !wide_x) || (big(vy) && !wide_y);
@@ -563,8 +678,16 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             if binary == BinOp::MatMul || (binary == BinOp::Pow && ints) {
                 return generic::callg(rec, insn);
             }
-            let x = operand(rec, cx, sx)?;
-            let mut y = operand(rec, cy, sy)?;
+            let x = if vy.is_float() && wide_x {
+                float_peer(rec, cx, sx)?
+            } else {
+                operand(rec, cx, sx)?
+            };
+            let mut y = if vx.is_float() && wide_y {
+                float_peer(rec, cy, sy)?
+            } else {
+                operand(rec, cy, sy)?
+            };
             if cy.is_none() && ints && matches!(binary, BinOp::FloorDiv | BinOp::Mod) {
                 y = super::divisor::speculate(rec, insn, y, vy)?;
             }
@@ -603,13 +726,18 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         | Op::CMP_LT
         | Op::CMP_LE
         | Op::CMP_GT
-        | Op::CMP_GE => {
+        | Op::CMP_GE
+        | Op::CMP_K => {
             if !result.is_bool() {
                 return rec.generic_after(insn);
             }
             let holds = result.as_bool();
-            let op = cmp_op(insn.op);
+            let op = compare_flags(insn)?.op();
             let guard = match mode {
+                Mode::Known(known) if known == holds => {
+                    rec.set(insn.a, crate::ir::IrBuf::kbool(holds));
+                    return Ok(());
+                }
                 Mode::Identity | Mode::Distinct => {
                     if holds ^ (op == CmpOp::IsNot || mode == Mode::Distinct) {
                         IrOp::EQ
@@ -639,6 +767,31 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// `+x`, `-x`, `~x` on a number whose result is `result`.
 fn unary(rec: &mut Recorder, insn: &Insn, x: IrRef, result: Value) -> RecResult<()> {
+    let wide = rec.ty(x) == IrType::I64;
+    if wide || (rec.ty(x) == IrType::INT && result.is_bigint() && insn.op == Op::NEG) {
+        let r = match insn.op {
+            Op::NEG if !wide => {
+                // Negating the minimum immediate overflows its payload, never i64.
+                let x = access::widen(rec, x)?;
+                rec.emit(IrOp::NEG, IrType::I64, x.0, 0)?
+            }
+            Op::NEG if objects::int::to_i64(result).is_some() => {
+                let zero = rec.ki64(0)?;
+                rec.emit(IrOp::SUBOV, IrType::I64.guarded(), zero.0, x.0)?
+            }
+            Op::INVERT => rec.emit(IrOp::BNOT, IrType::I64, x.0, 0)?,
+            _ => return big_unary(rec, insn, x, result),
+        };
+        // Publish an immediate or one fresh boxed result, not an independently
+        // rematerialized big int at every use of (or exit holding) that result.
+        let r = if result.is_int() {
+            access::narrow(rec, r)?
+        } else {
+            rec.boxed(r)?
+        };
+        rec.set(insn.a, r);
+        return Ok(());
+    }
     if x.is_const() {
         let k = rec.constant(result)?;
         rec.set(insn.a, k);
@@ -688,8 +841,11 @@ fn binary(
         return Ok(());
     }
     let flt_operands = rec.ty(x) == IrType::FLT || rec.ty(y) == IrType::FLT;
-    if flt_operands && (rec.ty(x) == IrType::I64 || rec.ty(y) == IrType::I64) {
-        // A wide int with a float: the interpreter's mixed arithmetic.
+    if op == BinOp::TrueDiv
+        && !flt_operands
+        && (rec.ty(x) == IrType::I64 || rec.ty(y) == IrType::I64)
+    {
+        // Round the exact integer ratio, not the quotient of two independently rounded ints.
         return rec.generic_after(insn);
     }
     let value = if flt_operands || op == BinOp::TrueDiv {
@@ -910,7 +1066,7 @@ mod tests {
             Op::JS_UNARY,
             Op::JS_BR_TRUTHY,
             Op::JS_BR_CMP,
-            Op::JS_BUILD_OBJECT,
+            Op::BUILD_DICT_SHAPE,
             Op::JS_GET_PROP,
             Op::JS_SET_PROP,
             Op::JS_LOAD_METHOD,

@@ -1429,10 +1429,17 @@ fn conditional_class_annotations_test_the_closed_over_set() {
     );
     let all = ops(annotate);
     assert_eq!(all[4], Op::BUILD_DICT, "a dict started empty");
-    assert_eq!(all.iter().filter(|&&op| op == Op::BR_CMP_VV).count(), 2);
     assert_eq!(all.iter().filter(|&&op| op == Op::DICT_SET).count(), 2);
     let d = instructions(annotate);
-    let tests: Vec<_> = d.iter().filter(|ins| ins.op == Op::BR_CMP_VV).collect();
+    let tests: Vec<_> = d
+        .iter()
+        .filter(|ins| {
+            ins.op == Op::BR_CMP_VK
+                && abi::CmpFlags::from_u8(ins.c as u8)
+                    .is_some_and(|flags| flags.op() == abi::CmpOp::In && flags.constant_left())
+        })
+        .collect();
+    assert_eq!(tests.len(), 2);
     let sets: Vec<_> = d.iter().filter(|ins| ins.op == Op::DICT_SET).collect();
     assert_eq!(
         tests[0].target(),
@@ -1500,22 +1507,21 @@ fn future_annotations_fill_the_annotations_dict_as_the_body_runs() {
     );
     let all = ops(&code);
     assert_eq!(
-        &all[..8],
+        &all[..7],
         [
             Op::ENTER,
             Op::BUILD_SET,
             Op::STORE_NAME,
-            Op::LOAD_CONST,
             Op::LOAD_LOCALS,
-            Op::BR_CMP_VV,
+            Op::BR_CMP_VK,
             Op::BUILD_DICT,
             Op::STORE_NAME,
         ]
     );
     let d = instructions(&code);
     assert_eq!(
-        d[5].target(),
-        d[8].pc,
+        d[4].target(),
+        d[7].pc,
         "an existing __annotations__ is kept"
     );
     let store = first(&code, Op::SET_ITEM_K);

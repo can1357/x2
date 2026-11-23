@@ -353,7 +353,7 @@ impl Compiler<'_> {
                 Constant::Code(_)
                 | Constant::Function(_)
                 | Constant::KwNames(_)
-                | Constant::JsShape(_)
+                | Constant::DictShape(_)
                 | Constant::ClassPattern(_)
                 | Constant::Template(_)
                 | Constant::Intrinsic(_) => None,
@@ -615,8 +615,33 @@ impl Compiler<'_> {
         ExprDesc::Reloc(self.emit().ad(Op::BOOL, Reg::PENDING, operand.reg()))
     }
 
+    /// Select a literal operand without exchanging Python's comparison methods.
+    fn comparison_constant(
+        &mut self,
+        left: ExprDesc,
+        right: ExprDesc,
+        flags: CmpFlags,
+    ) -> Option<(ExprDesc, ConstIdx, Flags)> {
+        let (operand, k, flags) = if let Some(k) = self.konst(right) {
+            (left, k, flags)
+        } else {
+            (right, self.konst(left)?, flags.with_constant_left())
+        };
+        Some((operand, k, Flags(flags.to_u8().into())))
+    }
+
     /// `left op right` as a value: the rich-comparison result is kept. Pin `left` first.
     pub fn compare(&mut self, op: CmpOp, left: ExprDesc, right: ExprDesc) -> ExprDesc {
+        let right = self.discharge(right);
+        let flags = CmpFlags::new(comparison(op), BranchSense::IfTrue);
+        if let Some((operand, k, flags)) = self.comparison_constant(left, right, flags) {
+            let value = self.materialize_any_reg(operand);
+            self.release(value);
+            return ExprDesc::Reloc(
+                self.emit()
+                    .abcx(Op::CMP_K, Reg::PENDING, value.reg(), k, flags),
+            );
+        }
         let (left, right) = self.both_in_regs(left, right);
         self.release_all(&[left, right]);
         ExprDesc::Reloc(
@@ -636,18 +661,23 @@ impl Compiler<'_> {
         sense: BranchSense,
         target: Label,
     ) {
-        let flags = Flags(u32::from(CmpFlags::new(comparison(op), sense).to_u8()));
+        let flags = CmpFlags::new(comparison(op), sense);
         let right = self.discharge(right);
-        if let Some(k) = self.konst(right) {
-            let left = self.materialize_any_reg(left);
-            self.release(left);
+        if let Some((operand, k, flags)) = self.comparison_constant(left, right, flags) {
+            let value = self.materialize_any_reg(operand);
+            self.release(value);
             self.emit()
-                .abcx(Op::BR_CMP_VK, left.reg(), k, flags, target);
+                .abcx(Op::BR_CMP_VK, value.reg(), k, flags, target);
         } else {
             let (left, right) = self.both_in_regs(left, right);
             self.release_all(&[left, right]);
-            self.emit()
-                .abcx(Op::BR_CMP_VV, left.reg(), right.reg(), flags, target);
+            self.emit().abcx(
+                Op::BR_CMP_VV,
+                left.reg(),
+                right.reg(),
+                Flags(flags.to_u8().into()),
+                target,
+            );
         }
     }
 

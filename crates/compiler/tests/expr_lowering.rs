@@ -122,7 +122,7 @@ fn comparison_chain_example_preserves_rich_results() {
     let code = function("def f(a, b, c): return a < b < c\n");
     assert_eq!(
         ops(&code),
-        [Op::ENTER, Op::CMP_LT, Op::BR_FALSE, Op::CMP_LT, Op::RETURN]
+        [Op::ENTER, Op::MOVE, Op::CMP_LT, Op::BR_FALSE, Op::CMP_LT, Op::RETURN]
     );
     let comparisons: Vec<_> = instructions(&code)
         .into_iter()
@@ -161,6 +161,40 @@ fn branch_comparisons_fuse_and_not_flips_only_sense() {
     }
     let code = function("def f(a):\n if a is None: return 1\n return 2\n");
     assert!(ops(&code).contains(&Op::BR_CMP_VK));
+}
+
+#[test]
+fn rich_value_comparisons_read_the_literal_from_the_pool() {
+    for (expr, op, left) in [
+        ("1 < x", CmpOp::Lt, true),
+        ("x not in (1,)", CmpOp::NotIn, false),
+    ] {
+        let code = function(&format!("def f(x): return {expr}\n"));
+        assert_eq!(ops(&code), [Op::ENTER, Op::CMP_K, Op::RETURN]);
+        let flags = CmpFlags::from_u8(code.code[2].bits() as u8).unwrap();
+        assert_eq!((flags.op(), flags.constant_left()), (op, left));
+    }
+}
+
+#[test]
+fn branch_constants_keep_source_order_across_a_chain() {
+    let code = function("def f(x):\n if 1 < x < 5: return x\n return None\n");
+    let branches: Vec<_> = instructions(&code)
+        .into_iter()
+        .filter(|(_, word)| word.op() == Some(Op::BR_CMP_VK))
+        .map(|(_, word)| {
+            let flags = CmpFlags::from_u8(word.c() as u8).unwrap();
+            (flags.op(), flags.constant_left(), &code.consts[word.b()])
+        })
+        .collect();
+    assert_eq!(
+        branches,
+        [
+            (CmpOp::Lt, true, &Constant::Int(Int::Small(1))),
+            (CmpOp::Lt, false, &Constant::Int(Int::Small(5))),
+        ]
+    );
+    assert!(!ops(&code).contains(&Op::LOAD_SMALLINT));
 }
 
 #[test]
@@ -315,9 +349,8 @@ fn expanded_call_contract_example() {
             Op::BUILD_LIST,
             Op::LIST_EXTEND,
             Op::LIST_APPEND,
-            Op::LOAD_CONST,
             Op::LOAD_SMALLINT,
-            Op::BUILD_DICT,
+            Op::BUILD_DICT_SHAPE,
             Op::DICT_MERGE,
             Op::CALL_EX,
             Op::RETURN
@@ -461,6 +494,33 @@ fn displays_unpack_with_the_correct_container_operations() {
     let code = function("def f(a, b, c): return {'a': a, **b, 'c': c}\n");
     assert!(ops(&code).contains(&Op::DICT_UPDATE));
     assert!(ops(&code).contains(&Op::DICT_SET));
+}
+
+#[test]
+fn fixed_key_dict_runs_share_the_value_window_builder() {
+    let code = function("def f(x, m): return {'x !': x, **m, '2': x, '1': x}\n");
+    let builders: Vec<_> = instructions(&code).into_iter()
+        .filter(|(_, ins)| ins.op() == Some(Op::BUILD_DICT_SHAPE))
+        .map(|(pc, ins)| {
+            let Constant::DictShape(keys) = &code.consts[code.code[pc + 1].bits() as usize] else {
+                panic!("missing ordered key descriptor")
+            };
+            assert_eq!(keys.len(), ins.c());
+            keys.iter().map(|key| {
+                let Constant::Str(text) = &code.consts[key.index()] else { panic!("not str") };
+                text.as_py_str().as_str().unwrap()
+            }).collect::<Vec<_>>()
+        }).collect();
+    assert_eq!(builders, [vec!["x !"], vec!["2", "1"]]);
+    let grows = function("def f(x):\n d = {}\n d['first'] = x\n return d\n");
+    assert!(ops(&grows).contains(&Op::BUILD_DICT_SHAPE));
+    let dynamic = function("def f(k, x):\n d = {}\n d[k] = x\n return d\n");
+    assert!(!ops(&dynamic).contains(&Op::BUILD_DICT_SHAPE));
+    for display in ["{'x': x, 'x': x}", "{'x': x, x: x}", "{}"] {
+        let code = function(&format!("def f(x): return {display}\n"));
+        assert!(ops(&code).contains(&Op::BUILD_DICT));
+        assert!(!ops(&code).contains(&Op::BUILD_DICT_SHAPE));
+    }
 }
 
 #[test]

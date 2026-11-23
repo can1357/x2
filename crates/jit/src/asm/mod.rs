@@ -488,7 +488,7 @@ fn initialized_js_prefix(ir: &IrBuf, object: IrRef, count: u16) -> u16 {
 
 /// The inline plan of `ins` (jit-ir.md §3.6) when the runtime's allocation data `alloc` is
 /// known and the object fits a small size class: a `NEWTUPLE` of 1 or more items (length,
-/// `None` items), a `NEWJSDICT` with a prepared literal template and inline values,
+/// `None` items), a `NEWCOMPACTDICT` with a prepared literal template and inline values,
 /// a `NEWLIST` of at most `INLINE_MAX` items (the struct `list::fresh_layout`
 /// describes, inline `None` items), or a `NEWOBJ` of an `Instance`-family class without a
 /// finalizer (the header's inline counts, `None` in the bound slots, `UNBOUND` trailing
@@ -529,7 +529,7 @@ pub(crate) fn inline_alloc_plan(
             payload[objects::list::LIST_WORDS] = PayloadRun::words(fresh.items_offset, count, none);
             (abi::ObjKind::List, alloc.list_type, fresh.size, 0)
         }
-        IrOp::NEWJSDICT => {
+        IrOp::NEWCOMPACTDICT => {
             use objects::dict::{self, Dict, FrozenDict};
 
             let template = Value::from_bits(ir.const_bits(ins.ref1())?);

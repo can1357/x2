@@ -418,6 +418,22 @@ fn check_range(rt: &mut Rt, value: i128, low: i128, high: i128, name: &str) -> P
 
 /// Converts a Python value to the element of `code`, with CPython's messages.
 fn to_elem(rt: &mut Rt, code: Code, value: Value) -> PyResult<Elem> {
+    // The common scalar assignment/append needs no Python conversion. Rejecting an
+    // out-of-range value here would lose the per-typecode OverflowError messages below.
+    if value.is_int_or_bool() {
+        let n = value.as_int();
+        let shift = 64 - code.size.min(8) * 8;
+        match code.kind {
+            Kind::Signed if (n << shift) >> shift == n => return Ok(Elem::Int(i128::from(n))),
+            Kind::Unsigned if n >= 0 && (n as u64) <= u64::MAX >> shift => {
+                return Ok(Elem::Int(i128::from(n)));
+            }
+            Kind::Float => return Ok(Elem::Float(n as f64)),
+            _ => {}
+        }
+    } else if value.is_float() && code.kind == Kind::Float {
+        return Ok(Elem::Float(value.as_f64()));
+    }
     let int = |value: i128| Ok(Elem::Int(value));
     match code.name.to_bytes()[0] {
         b'b' => {
@@ -795,12 +811,22 @@ fn len(_: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::int(len_of(this_array(&this)) as i64).expect("length fits"))
 }
 
+fn trace_len(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (names.is_none() && args.is_empty()).then(|| len(rt, this))
+}
+
 fn elem_at(array: &ArrayObject, index: usize) -> Elem {
     read(array.code, &array.storage.data.borrow(), index)
 }
 
-fn normalize(rt: &mut Rt, key: Value, length: usize, message: &str) -> PyResult<usize> {
-    let index = number::index_isize(rt, key, Some(Exc::IndexError))?;
+fn normalize(rt: &mut Rt, key: Value, array: &ArrayObject, message: &str) -> PyResult<usize> {
+    let index = if key.is_int_or_bool() && let Ok(index) = isize::try_from(key.as_int()) {
+        index
+    } else {
+        number::index_isize(rt, key, Some(Exc::IndexError))?
+    };
+    // __index__ can resize the array. Never normalize against the pre-conversion length.
+    let length = len_of(array);
     let index = if index < 0 {
         index + length as isize
     } else {
@@ -836,9 +862,8 @@ fn slice_span(rt: &mut Rt, key: Gc<Slice>, length: usize) -> PyResult<(isize, is
 
 fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let array = this_array(&this);
-    let length = len_of(array);
     if let Some(key) = Gc::<Slice>::downcast(key) {
-        let (start, step, count) = slice_span(rt, key, length)?;
+        let (start, step, count) = slice_span(rt, key, len_of(array))?;
         let size = array.code.size;
         let data = array.storage.data.borrow();
         let mut out = Vec::with_capacity(count * size);
@@ -853,7 +878,7 @@ fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     if !has_index(rt, key) {
         return Err(rt.raise(Exc::TypeError, "array indices must be integers"));
     }
-    let index = normalize(rt, key, length, "array index out of range")?;
+    let index = normalize(rt, key, array, "array index out of range")?;
     let elem = elem_at(array, index);
     elem_value(rt, elem)
 }
@@ -879,8 +904,12 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if !has_index(rt, key) {
         return Err(rt.raise(Exc::TypeError, "array indices must be integers"));
     }
-    let length = len_of(this_array(&this));
-    let index = normalize(rt, key, length, "array assignment index out of range")?;
+    let index = normalize(
+        rt,
+        key,
+        this_array(&this),
+        "array assignment index out of range",
+    )?;
     let word = encode(rt, code, value)?;
     let array = this_array(&this);
     let mut data = array.storage.data.borrow_mut();
@@ -892,6 +921,29 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     data[index * code.size..][..code.size].copy_from_slice(&word[..code.size]);
     Ok(Value::NONE)
+}
+
+// Scalar format conversion can run Python for an arbitrary object. Restrict trace bodies
+// to immediate primitives; indexing never exports the Vec or retains its address.
+fn trace_getitem(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[key] = args else { return None };
+    (names.is_none() && key.is_int()).then(|| getitem(rt, this, key))
+}
+
+fn trace_setitem(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[key, value] = args else { return None };
+    (names.is_none() && key.is_int() && (value.is_int_or_bool() || value.is_float()))
+        .then(|| setitem(rt, this, args))
 }
 
 fn assign_slice(rt: &mut Rt, this: Value, key: Gc<Slice>, replacement: &[u8]) -> PyResult<()> {
@@ -960,16 +1012,16 @@ fn delete_positions(
 }
 
 fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
-    let length = len_of(this_array(&this));
+    let array = this_array(&this);
     if let Some(key) = Gc::<Slice>::downcast(key) {
-        let (start, step, count) = slice_span(rt, key, length)?;
+        let (start, step, count) = slice_span(rt, key, len_of(array))?;
         delete_positions(rt, this, start, step, count)?;
         return Ok(Value::NONE);
     }
     if !has_index(rt, key) {
         return Err(rt.raise(Exc::TypeError, "array indices must be integers"));
     }
-    let index = normalize(rt, key, length, "array assignment index out of range")?;
+    let index = normalize(rt, key, array, "array assignment index out of range")?;
     delete_positions(rt, this, index as isize, 1, 1)?;
     Ok(Value::NONE)
 }
@@ -1946,8 +1998,8 @@ static BUFFER_PROCS: BufferProcs =
 
 static ARRAY_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(array_new)),
-    MethodDef::method("__len__", NativeFn::NoArgs(len)),
-    MethodDef::method("__getitem__", NativeFn::OneArg(getitem)),
+    MethodDef::method("__len__", NativeFn::NoArgs(len)).with_trace(trace_len),
+    MethodDef::method("__getitem__", NativeFn::OneArg(getitem)).with_trace(trace_getitem),
     MethodDef::method(
         "__setitem__",
         NativeFn::Positional {
@@ -1955,7 +2007,8 @@ static ARRAY_METHODS: &[MethodDef] = &[
             max: 2,
             f: setitem,
         },
-    ),
+    )
+    .with_trace(trace_setitem),
     MethodDef::method("__delitem__", NativeFn::OneArg(delitem)),
     MethodDef::method("__contains__", NativeFn::OneArg(contains)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iter)),

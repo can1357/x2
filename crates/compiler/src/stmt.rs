@@ -16,10 +16,7 @@ use crate::{definition, exception, expr, pattern, warnings};
 
 /// Lowers statements in source order, preserving their source positions.
 pub fn body(cx: &mut Compiler<'_>, stmts: List<StmtId>) {
-    let ast = cx.ast;
-    for &stmt in &ast[stmts] {
-        statement(cx, stmt);
-    }
+    unit_body(cx, stmts, false);
 }
 
 /// Lowers the body of a module, class or function: [`body`] without its first statement when
@@ -29,8 +26,9 @@ pub fn body(cx: &mut Compiler<'_>, stmts: List<StmtId>) {
 /// the string is a constant expression statement and marks its line).
 pub fn unit_body(cx: &mut Compiler<'_>, stmts: List<StmtId>, docstring: bool) {
     let ast = cx.ast;
-    for &stmt in &ast[stmts][usize::from(docstring)..] {
-        statement(cx, stmt);
+    let statements = &ast[stmts][usize::from(docstring)..];
+    for (i, &stmt) in statements.iter().enumerate() {
+        statement(cx, stmt, statements.get(i + 1).copied());
     }
 }
 
@@ -77,7 +75,7 @@ pub fn store(cx: &mut Compiler<'_>, target: ExprId, value: ExprDesc) {
     cx.restore_location(location);
 }
 
-fn statement(cx: &mut Compiler<'_>, stmt: StmtId) {
+fn statement(cx: &mut Compiler<'_>, stmt: StmtId, next: Option<StmtId>) {
     let ast = cx.ast;
     cx.set_location(ast.span(stmt));
     if marks_line(cx, stmt) {
@@ -85,7 +83,7 @@ fn statement(cx: &mut Compiler<'_>, stmt: StmtId) {
     }
     match ast[stmt] {
         Stmt::Expr { value } => expression_statement(cx, value),
-        Stmt::Assign { targets, value } => assign(cx, targets, value),
+        Stmt::Assign { targets, value } => assign(cx, targets, value, next),
         Stmt::AugAssign { target, op, value } => augmented(cx, target, op, value),
         Stmt::AnnAssign { .. } => annotated(cx, stmt),
         Stmt::Delete { targets } => {
@@ -206,8 +204,31 @@ fn ends_at_join(cx: &Compiler<'_>, value: ExprId) -> bool {
     }
 }
 
-fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId) {
+fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId, next: Option<StmtId>) {
     let ast = cx.ast;
+    // Opt in only the empty local display immediately followed by a literal-key store
+    // to that local. This is a capacity hint, NOT a fused store: arbitrary RHS calls,
+    // rebinding the receiver, or replacing a key constant still run the original ops.
+    if let Expr::Dict { keys, .. } = ast[value]
+        && keys.is_empty()
+        && let [target] = ast[targets]
+        && let Expr::Name { id, .. } = ast[target]
+        && let Some(Stmt::Assign { targets: stores, .. }) = next.map(|stmt| &ast[stmt])
+        && let [item] = ast[*stores]
+        && let Expr::Subscript { value: receiver, slice, .. } = ast[item]
+        && matches!(ast[receiver], Expr::Name { id: other, .. } if ast[other] == ast[id])
+        && let Expr::Constant { value: key, .. } = ast[slice]
+        && let frontend::ast::Constant::Str(key) = ast.constant(key)
+        && crate::cache::interned_literal(key.as_bytes())
+        && let Access::Fast(slot) = cx.resolve(id).access
+    {
+        let location = cx.set_location(ast.span(value));
+        let empty = cx.emit().constant(Constant::DictShape(Box::new([])));
+        let build = cx.emit().abcx(Op::BUILD_DICT_SHAPE, Reg::PENDING, slot, Count(0), empty);
+        cx.restore_location(location);
+        store(cx, target, ExprDesc::Reloc(build));
+        return;
+    }
     if let [target] = ast[targets]
         && let Expr::Name { id, .. } = ast[target]
         && let Expr::IfExp { test, body, orelse } = ast[value]

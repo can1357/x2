@@ -16,7 +16,7 @@ use compiler::opflags::{
     JS_OP_IN, JS_OP_PREPARE_KEY, JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_TONUMERIC,
     JS_UNARY_TOSTRING, JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
 };
-use compiler::{Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, NameIdx};
+use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite};
 
 use super::{Body, Callee, Cx, EnumCtx, Storage, Val, number_constant, number_key};
 use crate::ast::{
@@ -51,13 +51,13 @@ enum Key<'a> {
 /// The value evaluation order and storage order of a statically known literal prefix.
 #[derive(Default)]
 struct StaticObject<'a> {
-    keys: Vec<(NameIdx, u32)>,
-    slots: HashMap<NameIdx, usize>,
+    keys: Vec<(ConstIdx, u32)>,
+    slots: HashMap<ConstIdx, usize>,
     values: Vec<(&'a ObjectProp, usize)>,
 }
 
 impl<'a> StaticObject<'a> {
-    fn slot(&mut self, key: (NameIdx, u32)) -> usize {
+    fn slot(&mut self, key: (ConstIdx, u32)) -> usize {
         *self.slots.entry(key.0).or_insert_with(|| {
             let slot = self.keys.len();
             self.keys.push(key);
@@ -1494,7 +1494,7 @@ impl<'a> Cx<'a> {
                 PropKey::Num(value) => Cow::Owned(number_key(*value)),
                 PropKey::Private(_) | PropKey::Computed(_) => return index,
             };
-            let slot = out.slot((self.e().name(&name), object_index(&name)));
+            let slot = out.slot((self.str_const(&name), object_index(&name)));
             out.values.push((prop, slot));
         }
         props.len()
@@ -1502,7 +1502,7 @@ impl<'a> Cx<'a> {
 
     fn static_object_to(&mut self, plan: StaticObject<'a>, dst: Reg) {
         let count = plan.keys.len() as u32;
-        let shape = self.e().constant(Constant::JsShape(
+        let shape = self.e().constant(Constant::DictShape(
             plan.keys.into_iter().map(|(name, _)| name).collect(),
         ));
         let base = if count == 0 { dst } else { self.regs().reserve(count) };
@@ -1518,7 +1518,7 @@ impl<'a> Cx<'a> {
                 _ => unreachable!("only ordinary properties are staged in a shape"),
             }
         }
-        self.e().abcx(Op::JS_BUILD_OBJECT, dst, base, Count(count), shape);
+        self.e().abcx(Op::BUILD_DICT_SHAPE, dst, base, Count(count), shape);
         if count != 0 {
             self.regs().release_to(base);
         }
