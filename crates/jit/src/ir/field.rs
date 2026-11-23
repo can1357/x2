@@ -272,12 +272,20 @@ fields! {
     77 BackingData "backing.data" 0 Ptr false,
     /// The visible byte length of a `BackingCell` (0 once detached).
     78 BackingByteLen "backing.byte_len" 8 U64 false,
+    /// The low word of a heap integer's inline `i128` payload (header `aux` 0). Written only
+    /// right after its `NEWBIGINT`.
+    79 IntLow "int.low" 16 U64 false,
+    /// The high word of a heap integer's inline `i128` payload (header `aux` 0). Written only
+    /// right after its `NEWBIGINT`.
+    80 IntHigh "int.high" 24 U64 false,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);
+    assert!(Field::IntLow.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET);
+    assert!(Field::IntHigh.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET + 8);
     assert!(Field::DictInlineValues.offset() as usize == objects::dict::Dict::INLINE_VALUES_OFFSET);
     assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
     assert!(Field::TypeFlags.offset() as usize == core::mem::offset_of!(objects::Type, flags));

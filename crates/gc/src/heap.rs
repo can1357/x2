@@ -721,6 +721,13 @@ impl Heap {
         &raw const self.cursors[release.index()][class.index()]
     }
 
+    /// [`Self::cursor_addr`] of the cursor whose sparse pops set no release bit, for an
+    /// object of any kind that owns nothing outside the heap (as [`Self::alloc_unreleased`]
+    /// allocates it).
+    pub const fn unreleased_cursor_addr(&self, class: SizeClass) -> *const Cursor {
+        &raw const self.cursors[Release::NotNeeded.index()][class.index()]
+    }
+
     /// Whether the kind uses the cursor whose sparse pops set release bits.
     pub const fn needs_release(&self, kind: ObjKind) -> bool {
         matches!(self.kinds.release_of(kind), Release::Needed)

@@ -836,6 +836,13 @@ impl Checker<'_> {
                 )?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::NEWBIGINT => {
+                ensure(
+                    t == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ,
+                    || "NEWBIGINT is obj of a KOBJ type".to_owned(),
+                )?;
+                self.check_alloc_snapshot(r)
+            }
             IrOp::NEWSTR => {
                 ensure(
                     t == IrType::STR && a == IrType::STR && self.buf.op(ins.ref1()) == IrOp::KOBJ,

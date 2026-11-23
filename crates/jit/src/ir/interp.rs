@@ -839,8 +839,16 @@ impl Machine<'_> {
                 }
                 0
             }
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT => {
-                let (type_addr, count) = if matches!(op, IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT) {
+            IrOp::NEWTUPLE
+            | IrOp::NEWLIST
+            | IrOp::NEWOBJ
+            | IrOp::NEWSTR
+            | IrOp::NEWCOMPACTDICT
+            | IrOp::NEWBIGINT => {
+                let (type_addr, count) = if matches!(
+                    op,
+                    IrOp::NEWOBJ | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT | IrOp::NEWBIGINT
+                ) {
                     (self.val(ins.ref1())?, ins.op2)
                 } else {
                     (0, ins.op1)

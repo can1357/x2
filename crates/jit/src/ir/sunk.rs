@@ -90,7 +90,7 @@ pub struct SunkObject {
     pub op: IrOp,
     /// The allocation's IR type (`tuple`, `list`, `obj`).
     pub ty: IrType,
-    /// `NEWOBJ`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
+    /// `NEWOBJ`, `NEWBIGINT`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
     /// sunk allocation); `NEWSTR`: its constant contents; `NEWFUNC`: its argument chain (the
     /// code constant, spec, parent and window, [`format_args`]); otherwise ref 0.
     pub class: IrRef,
@@ -105,7 +105,8 @@ pub struct SunkObject {
 ///
 /// Recognised (LuaJIT `sink_checkalloc`), each inside the allocation's shape so that replaying
 /// it onto the object the constructor makes is exact: `FSTORE` through `FREF alloc` into an
-/// instance (a list's length, capacity and buffer are its constructor's), `ISTORE` through
+/// instance (a list's length, capacity and buffer are its constructor's) or into the
+/// `int.low`/`int.high` payload words of a `NEWBIGINT`, `ISTORE` through
 /// `IREF alloc i` of a `NEWOBJ` (below its inline count an overwrite of a slot bound to
 /// `None`; at or above it an append, which the recorder emits only behind its `used == i <
 /// limit` guard, so appends are contiguous and within the class's inline capacity; exits
@@ -154,6 +155,9 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
             buf.op(address.ref1()) == IrOp::FLOAD && (0..i64::from(alloc.op1)).contains(&k)
         }
         (IrOp::NEWOBJ, SunkTarget::Inline(_) | SunkTarget::Field(_)) => true,
+        (IrOp::NEWBIGINT, SunkTarget::Field(field)) => {
+            matches!(field, Field::IntLow | Field::IntHigh)
+        }
         (IrOp::NEWITER, SunkTarget::Field(field)) => {
             if alloc.op2 == crate::ir::ops::NEWITER_RANGE {
                 matches!(field, Field::RangeItCurrent | Field::RangeItRemaining)
@@ -176,6 +180,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
     }
     let (class, count) = match op {
         IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT => (ins.ref1(), ins.op2),
+        IrOp::NEWBIGINT => (ins.ref1(), 0),
         IrOp::NEWDICT => (IrRef::NONE_OPERAND, ins.op2),
         IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
         IrOp::NEWMETHOD | IrOp::NEWFUNC => (ins.ref1(), 0),

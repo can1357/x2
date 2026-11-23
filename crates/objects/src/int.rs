@@ -45,7 +45,11 @@ pub struct BigInt {
     header: GcHeader,
 }
 
-const INLINE_SIZE: usize = size_of::<BigInt>() + size_of::<[u64; 2]>();
+/// Byte offset of an inline integer's payload: the low word of its `i128`, then the high
+/// word (the JIT reads and writes these words directly).
+pub const INLINE_PAYLOAD_OFFSET: usize = size_of::<BigInt>();
+/// Size of an integer object holding its value inline (an `i128`).
+pub const INLINE_SIZE: usize = INLINE_PAYLOAD_OFFSET + size_of::<[u64; 2]>();
 const WIDE_SIZE: usize = size_of::<BigInt>() + size_of::<Integer>();
 const _: () = assert!(align_of::<BigInt>() >= align_of::<Integer>());
 const _: () = assert!(align_of::<BigInt>() >= align_of::<u64>());

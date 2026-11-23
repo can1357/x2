@@ -212,6 +212,10 @@ macro_rules! for_each_irop {
             /// An exact compact JS dict of op2 slots, initialized to None, with the
             /// immutable literal template op1. Its guarded fixed-slot stores can be replayed on exit.
             90 NEWCOMPACTDICT [Alloc, Ref, Lit, M, SINK, GC],
+            /// A new heap integer of type op1 (a `KOBJ`: the JavaScript `BigInt` type) holding
+            /// 0 inline; the `FSTORE`s of `int.low` and `int.high` after it set its payload
+            /// (guard: fails when the allocation fails).
+            91 NEWBIGINT [Alloc, Ref, No, M, SINK, GC],
         }
     };
 }
