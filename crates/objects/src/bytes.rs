@@ -20,6 +20,9 @@ use crate::{
 mod codecs;
 mod methods;
 mod mutate;
+mod slicing;
+
+pub use slicing::{get_slice, slice_add_exact};
 
 /// Immutable bytes, followed immediately by `len` payload bytes.
 #[repr(C)]

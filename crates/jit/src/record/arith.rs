@@ -581,10 +581,41 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
             let rt = access::runtime(rec);
             if binary == BinOp::Add
-                && objects::bytes::exact_type(rt, vx).is_some()
-                && objects::bytes::exact_type(rt, vy).is_some()
+                && let Some(lhs_ty) = objects::bytes::exact_type(rt, vx)
+                && let Some(rhs_ty) = objects::bytes::exact_type(rt, vy)
             {
                 let x = operand(rec, cx, sx)?;
+                if lhs_ty == BuiltinType::Bytes
+                    && rhs_ty == BuiltinType::Bytes
+                    && let Some(super::FreshKind::Slice(source)) =
+                        rec.take_fresh(x, insn.next, Some(insn.a))
+                {
+                    // A suffix ref that survives rollback can be reused. An untouched
+                    // suffix register is loaded from the producer's entry slot map.
+                    let suffix = if cy.is_some() { None } else { rec.peek(sy) };
+                    if suffix.is_none_or(|r| {
+                        r.is_const() || rec.fresh_start().is_some_and(|start| r < start)
+                    }) {
+                        let joined = rec.fuse_previous(|rec| {
+                            let [sequence, start, stop] = access::source_refs(rec, &source)?;
+                            let step = access::kval(rec, Value::NONE)?;
+                            let suffix = match suffix {
+                                Some(r) => r,
+                                None => operand(rec, cy, sy)?,
+                            };
+                            let joined = helpers::call(
+                                rec,
+                                helpers::BYTES_SLICE_ADD,
+                                &[sequence, start, stop, step, suffix],
+                            )?;
+                            let missing = access::kval(rec, Value::MISSING)?;
+                            rec.guard(IrOp::NE, joined, missing)?;
+                            Ok(joined)
+                        })?;
+                        rec.set(insn.a, joined);
+                        return Ok(());
+                    }
+                }
                 let y = operand(rec, cy, sy)?;
                 let inplace = access::ki64(rec, i64::from(form(op) == OperatorForm::InPlace))?;
                 let joined = helpers::call(rec, helpers::BYTES_ADD, &[x, y, inplace])?;

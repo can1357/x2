@@ -4002,7 +4002,14 @@ fn slice_fusion(rec: &Recorder, insn: &Insn) -> Result<Option<(usize, usize, boo
     };
     let narrow = insn.next - insn.pc == 1;
     let keyed = next.c() == key && next.b() != key && !(store && next.a() == key);
-    if !narrow || !keyed || Gc::<List>::exact(rec.value(next.b())).is_none() {
+    if !narrow || !keyed {
+        return Ok(None);
+    }
+    let target = rec.value(next.b());
+    if Gc::<List>::exact(target).is_none()
+        && (store
+            || objects::bytes::exact_type(runtime(rec), target) != Some(objects::BuiltinType::Bytes))
+    {
         return Ok(None);
     }
     match code
@@ -4252,7 +4259,7 @@ fn reversed_fresh_copy(
 
 /// The refs of a slice copy's operands read again from their registers (inside
 /// [`Recorder::fuse_previous`]: the slot map at the start of the fused run).
-fn source_refs(rec: &mut Recorder, source: &SliceSource) -> RecResult<[IrRef; 3]> {
+pub(super) fn source_refs(rec: &mut Recorder, source: &SliceSource) -> RecResult<[IrRef; 3]> {
     let part = |rec: &mut Recorder, (slot, reference): (Option<usize>, IrRef)| {
         slot.map_or(Ok(reference), |slot| value_ref(rec, slot))
     };

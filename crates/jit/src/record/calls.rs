@@ -623,8 +623,8 @@ fn has_foreign_body(callee: Value) -> bool {
 }
 
 /// Whether the instruction being recorded may call the native definition `callee` through
-/// its trace body ([`trace_native`]): it has one, and the instruction is neither the first of
-/// a side trace nor one where that happened before. A side trace starts where its parent's
+/// its trace body ([`trace_native`]): it has one, and the site is allowed. A side trace starts
+/// where its parent's
 /// guard failed; when that was the trace body refusing (`MISSING`, which the recorder cannot
 /// foresee: `sorted` of a set), the same call recorded the same way would fail at the side
 /// trace's own start every time, so there it takes the interpreter's path, and so does every
@@ -633,13 +633,24 @@ pub(super) fn may_trace_native(rec: &Recorder, callee: Value) -> bool {
     has_trace_body(callee) && site_allows_native(rec)
 }
 
-/// The site half of [`may_trace_native`]: neither the first instruction of a side trace nor
-/// one where that happened before.
+/// The site half of [`may_trace_native`]. A subscript side entry may try a native missing
+/// hook: the parent's ordinary dict probe can exit here before any native call. Do not
+/// try it again at the start of a side trace grown from another side trace.
 fn site_allows_native(rec: &Recorder) -> bool {
     let site = rec.code.at(rec.pc).addr();
     if rec.side && rec.count <= 1 {
-        rec.refused_natives.borrow_mut().insert(site);
-        return false;
+        let first_missing_hook = super::decode(rec.code, rec.pc)
+            .is_some_and(|insn| matches!(insn.op, Op::GET_ITEM | Op::GET_ITEM_K))
+            && rec.start.parent.is_some_and(|parent| {
+                // SAFETY: the recording's running thread has its engine registered.
+                unsafe { super::Engine::of(vm::VmThread::from_thread(rec.st.th)) }
+                    .and_then(|engine| engine.trace(parent.trace))
+                    .is_some_and(|trace| trace.parent.is_none())
+            });
+        if !first_missing_hook {
+            rec.refused_natives.borrow_mut().insert(site);
+            return false;
+        }
     }
     !rec.refused_natives.borrow().contains(&site)
 }

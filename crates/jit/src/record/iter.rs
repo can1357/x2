@@ -230,6 +230,11 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             return bytes_next(rec, insn, ty, source);
         }
         if ty.iternext_fast.get().is_some() {
+            // A side entry here may be a declined fast step (e.g. a buffer refill).
+            // Run the full step instead of installing another identical refusal guard.
+            if rec.side && rec.count <= 1 {
+                return generic::callg(rec, insn);
+            }
             let it = value_ref(rec, insn.b)?;
             let item = helpers::call(rec, helpers::NEXT_FAST, &[it])?;
             let missing = kval(rec, Value::MISSING)?;

@@ -54,7 +54,6 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = SEQ_INDEX.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -587,6 +586,8 @@ pub const ALLOC_DICT_FIELDS: CallId = CallId(123);
 /// Callback-free list/tuple `index(item[, start[, stop]])`, or `MISSING` to retry. The
 /// receiver may be an exact sequence or the bound `index` callable whose receiver to use.
 pub const SEQ_INDEX: CallId = CallId(124);
+/// An exact bytes slice followed by exact bytes concatenation, or `MISSING` to retry.
+pub const BYTES_SLICE_ADD: CallId = CallId(125);
 /// Fill an exact list slice with an immediate value, or return `MISSING` before effects.
 pub const LIST_FILL_SLICE: CallId = CallId(126);
 /// Repeat an exact list by a small integer, or return `MISSING` to retry.
@@ -1419,7 +1420,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             next_fast as *const () as usize,
             &[TH, VL],
             IrType::VAL,
-            ALLOC_RAISE_STORE,
+            ALLOC_RAISE_STORE.with(Effects::STORE_ITER),
         ),
         entry(
             "type_of",
@@ -1595,6 +1596,13 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             &[VL, VL, VL, VL],
             IrType::VAL,
             Effects::LOAD,
+        ),
+        entry(
+            "bytes_slice_add",
+            bytes_slice_add as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
         ),
         entry(
             "list_fill_slice",
@@ -2236,21 +2244,37 @@ unsafe extern "C" fn slice_get(
 ) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let plain = [start, stop, step].into_iter().all(plain_part);
-    if let Some(items) = Gc::<List>::exact(sequence) {
-        if !plain {
-            return Value::UNBOUND.to_bits();
-        }
-        return to_abi(list::get_slice(rt, items, start, stop, step));
-    }
-    if !plain || !sliceable(rt, sequence) {
+    if ![start, stop, step].into_iter().all(plain_part) {
         return Value::UNBOUND.to_bits();
     }
-    // The parts are ints or `None`: no root needed across the allocation.
-    let Ok(key) = objects::slice::new(rt, start, stop, step) else {
-        return Value::ERR.to_bits();
-    };
-    to_abi(container::getitem(rt, sequence, key))
+    if let Some(items) = Gc::<List>::exact(sequence) {
+        return to_abi(list::get_slice(rt, items, start, stop, step));
+    }
+    if objects::bytes::exact_type(rt, sequence).is_some() {
+        return to_abi(objects::bytes::get_slice(rt, sequence, start, stop, step));
+    }
+    Value::UNBOUND.to_bits()
+}
+
+/// [`BYTES_SLICE_ADD`].
+///
+/// # Safety
+/// As [`slice_get`].
+unsafe extern "C" fn bytes_slice_add(
+    th: *mut Thread,
+    sequence: Value,
+    start: Value,
+    stop: Value,
+    step: Value,
+    suffix: Value,
+) -> u64 {
+    if ![start, stop, step].into_iter().all(plain_part) {
+        return Value::MISSING.to_bits();
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    objects::bytes::slice_add_exact(rt, sequence, start, stop, step, suffix)
+        .map_or(Value::MISSING.to_bits(), to_abi)
 }
 
 /// [`LIST_SET_SLICE`].
@@ -2319,12 +2343,16 @@ unsafe extern "C" fn new_slice(th: *mut Thread, start: Value, stop: Value, step:
 /// # Safety
 /// As [`slice_get`].
 unsafe extern "C" fn item_slice(th: *mut Thread, sequence: Value, key: Value) -> u64 {
-    let Some(key) = Gc::<objects::slice::Slice>::downcast(key) else {
+    let Some(slice) = Gc::<objects::slice::Slice>::downcast(key) else {
         return Value::UNBOUND.to_bits();
     };
-    let (start, stop, step) = objects::slice::parts(key);
+    let (start, stop, step) = objects::slice::parts(slice);
     // SAFETY: caller contract.
-    unsafe { slice_get(th, sequence, start, stop, step) }
+    let rt = unsafe { runtime(th) };
+    if ![start, stop, step].into_iter().all(plain_part) || !sliceable(rt, sequence) {
+        return Value::UNBOUND.to_bits();
+    }
+    to_abi(container::getitem(rt, sequence, key))
 }
 
 /// [`NATIVE_METHOD`].
@@ -2548,6 +2576,12 @@ unsafe extern "C" fn slice_rev(th: *mut Thread, sequence: Value, start: Value, s
     let (Some((first, last)), Some(back)) = (parts, Value::int(-1)) else {
         return Value::UNBOUND.to_bits();
     };
+    if matches!(sequence.kind(), Kind::Tuple | Kind::Str) {
+        let Ok(key) = objects::slice::new(rt, first, last, back) else {
+            return Value::ERR.to_bits();
+        };
+        return to_abi(container::getitem(rt, sequence, key));
+    }
     // SAFETY: caller contract.
     unsafe { slice_get(th, sequence, first, last, back) }
 }
@@ -4275,6 +4309,7 @@ mod tests {
             (MAP_SUM, "map_sum"),
             (ALLOC_DICT_FIELDS, "alloc_dict_fields"),
             (SEQ_INDEX, "seq_index"),
+            (BYTES_SLICE_ADD, "bytes_slice_add"),
             (LIST_FILL_SLICE, "list_fill_slice"),
             (LIST_REPEAT, "list_repeat"),
         ];

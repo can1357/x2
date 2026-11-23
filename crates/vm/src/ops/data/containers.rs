@@ -106,11 +106,9 @@ unsafe extern "C" fn build_dict_shape(
 
 /// `BUILD_SLICE A, B, C`: `R[A] = slice(R[B], R[B+1][, R[B+2]])`.
 ///
-/// When the next instruction is a narrow `GET_ITEM`/`SET_ITEM` keyed by `R[A]` on an exact
-/// list, and `R[A]` is a dead temporary after it (see [`key_dead`]), the pair runs as one
-/// step through `list::get_slice`/`set_slice` without allocating the slice: an exact list's
-/// subscript is exactly that operation, and the slice object is unobservable. Errors are
-/// raised at the subscript, as without fusion.
+/// A narrow subscript on an exact list, or a read from exact bytes, can run without allocating
+/// the slice if `R[A]` is dead after the subscript (see [`key_dead`]). Errors are raised at
+/// the subscript, as without fusion.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -120,7 +118,7 @@ pub unsafe fn BUILD_SLICE<O: Operands>(st: &mut St, o: O) -> Ctl {
         // The fused step runs Rust code that can raise: the generic variant only (D8).
         generic!(st, o);
         // SAFETY: handler-body contract; the verifier guarantees an instruction follows.
-        if let Some((list, store)) = unsafe { fusion(st, o.a()) } {
+        if let Some(target) = unsafe { fusion(st, o.a()) } {
             // Continue as the subscript: its core word, then its X word; it publishes its
             // own PC, so errors and tracebacks point at it.
             // SAFETY: both words exist (verified code).
@@ -131,13 +129,20 @@ pub unsafe fn BUILD_SLICE<O: Operands>(st: &mut St, o: O) -> Ctl {
                 fused
             };
             let (parts, count) = (st.base.wrapping_add(o.b()), o.c());
-            if store {
-                // SAFETY: A is the subscript's verified value register.
-                let value = unsafe { st.r(fused.a()) };
-                let _ = slow!(st, fused, list_set_slice(st.th, list, parts, count, value));
-                return Ctl::Next;
-            }
-            let result = slow!(st, fused, list_get_slice(st.th, list, parts, count));
+            let result = match target {
+                SliceTarget::List(list, true) => {
+                    // SAFETY: A is the subscript's verified value register.
+                    let value = unsafe { st.r(fused.a()) };
+                    let _ = slow!(st, fused, list_set_slice(st.th, list, parts, count, value));
+                    return Ctl::Next;
+                }
+                SliceTarget::List(list, false) => {
+                    slow!(st, fused, list_get_slice(st.th, list, parts, count))
+                }
+                SliceTarget::Bytes(bytes) => {
+                    slow!(st, fused, bytes_get_slice(st.th, bytes, parts, count))
+                }
+            };
             // SAFETY: A is the subscript's verified destination; it succeeded (H2).
             unsafe { st.w(fused.a(), result) };
             return Ctl::Next;
@@ -159,15 +164,19 @@ const FUSION_DEAD: u32 = 1;
 /// [`crate::code::ItemCache::aux`]: the slice register may be read after the subscript.
 const FUSION_LIVE: u32 = 2;
 
+enum SliceTarget {
+    List(Gc<List>, bool),
+    Bytes(Value),
+}
+
 /// Whether the narrow `BUILD_SLICE` into `R[key]` whose core word was just fetched fuses with
-/// the next instruction (see [`BUILD_SLICE`]): the exact list subscripted and whether it is a
-/// store; `None` otherwise. Reads only, apart from memoising the code-only part of the
+/// the next instruction (see [`BUILD_SLICE`]). Reads only, apart from memoising the code-only part of the
 /// decision ([`key_dead`]) in the subscript's site, which the subscript itself never uses.
 ///
 /// # Safety
 /// `st` is a running handler's state just past a narrow `BUILD_SLICE` core word.
 #[inline(always)]
-unsafe fn fusion(st: &St, key: usize) -> Option<(Gc<List>, bool)> {
+unsafe fn fusion(st: &St, key: usize) -> Option<SliceTarget> {
     // SAFETY: a BUILD_SLICE is never the last word of verified code.
     let next = unsafe { *st.pc };
     let store = if next.op_byte() == Op::GET_ITEM as u8 {
@@ -183,7 +192,19 @@ unsafe fn fusion(st: &St, key: usize) -> Option<(Gc<List>, bool)> {
         return None;
     }
     // SAFETY: the next instruction's B is a verified register.
-    let list = Gc::<List>::exact(unsafe { st.r(next.b()) })?;
+    let value = unsafe { st.r(next.b()) };
+    let target = if let Some(list) = Gc::<List>::exact(value) {
+        SliceTarget::List(list, store)
+    } else if !store && Gc::<objects::bytes::Bytes>::downcast(value).is_some() {
+        // SAFETY: st.th is the running thread; the type check cannot collect.
+        let rt = unsafe { Rt::from_thread(st.th) };
+        if !rt.is_exact(value, objects::BuiltinType::Bytes) {
+            return None;
+        }
+        SliceTarget::Bytes(value)
+    } else {
+        return None;
+    };
     // SAFETY: the subscript's verified X word follows its core word and indexes this code's
     // item sites; the record lives as long as the code.
     let site = unsafe { item_site(st, (*st.pc.add(1)).bits() as usize) };
@@ -198,7 +219,7 @@ unsafe fn fusion(st: &St, key: usize) -> Option<(Gc<List>, bool)> {
     } else {
         verdict == FUSION_DEAD
     };
-    dead.then_some((list, store))
+    dead.then_some(target)
 }
 
 /// Whether the slice register `R[key]` of a narrow `BUILD_SLICE` is an unobservable temporary
@@ -416,6 +437,23 @@ unsafe extern "C" fn list_get_slice(
     // SAFETY: caller contract; the parts are read before anything allocates.
     let (rt, (start, stop, step)) = unsafe { (Rt::from_thread(th), slice_parts(parts, count)) };
     to_abi(list::get_slice(rt, list, start, stop, step))
+}
+
+/// Reads a slice of exact `bytes` from a fused slice window.
+///
+/// # Safety
+/// As [`list_get_slice`]; `bytes` is rooted by its register.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn bytes_get_slice(
+    th: *mut Thread,
+    bytes: Value,
+    parts: *const Value,
+    count: usize,
+) -> u64 {
+    // SAFETY: caller contract; the parts are read before anything allocates.
+    let (rt, (start, stop, step)) = unsafe { (Rt::from_thread(th), slice_parts(parts, count)) };
+    to_abi(objects::bytes::get_slice(rt, bytes, start, stop, step))
 }
 
 /// `list[start:stop:step] = value` of an exact list from a slice window (fused
