@@ -1198,9 +1198,10 @@ type Property = Option<(Value, IrRef)>;
 ///
 /// Rooted prototypes past the receiver may carry data-only descriptors (a default
 /// `prototype`'s hidden `constructor`) for constant keys: their own and descriptor-table keys
-/// versions are guarded ([`access::guard_descriptor_table`]), the table proving no
-/// `[[Prototype]]` override and, before an inherited hit can be shadowed, default (writable)
-/// attributes of the key.
+/// versions are guarded ([`access::guard_descriptor_table`]), the table pinning the
+/// `[[Prototype]]` override a miss follows (Generator.prototype's %IteratorPrototype%, an
+/// `Object.setPrototypeOf` target) and, before an inherited hit can be shadowed, default
+/// (writable) attributes of the key.
 fn chain_property(
     rec: &mut Recorder,
     mut object: Value,
@@ -1229,7 +1230,8 @@ fn chain_property(
         if slot.is_some() && object.is_obj() && map.ty().version.get() == 0 {
             return Ok(None);
         }
-        if let Some(table) = dict::metadata(map) {
+        let mut override_proto = None;
+        if dict::metadata(map).is_some() {
             if key.constant.is_none() {
                 if object == object_proto && slot.is_none() {
                     // The chain's end: a dynamic key reads `Object.prototype` raw unless an
@@ -1244,13 +1246,15 @@ fn chain_property(
                     rec.guard(IrOp::NE, version, uncacheable)?;
                 } else {
                     // Elsewhere a dynamic key needs every property of the table's dict to be
-                    // writable data (a builtin prototype's non-enumerable methods) and no
-                    // `[[Prototype]]` override; the guarded keys versions pin that.
-                    if !js_runtime::plain_writable(rt, map)
-                        || js_runtime::plain_descriptor_table(rt, map, None).is_none()
-                    {
+                    // writable data (a builtin prototype's non-enumerable methods); the
+                    // guarded keys versions pin that and any `[[Prototype]]` override.
+                    if !js_runtime::plain_writable(rt, map) {
                         return Ok(None);
                     }
+                    let Some((table, proto)) = js_runtime::descriptor_table(rt, map, None) else {
+                        return Ok(None);
+                    };
+                    override_proto = proto;
                     let receiver = rec.kobj(object)?;
                     if !access::guard_descriptor_table(rec, receiver, map, table)? {
                         return Ok(None);
@@ -1258,9 +1262,10 @@ fn chain_property(
                 }
             } else {
                 let shadowed = (!read && found.is_some()).then_some(name);
-                let Some(table) = js_runtime::plain_descriptor_table(rt, map, shadowed) else {
+                let Some((table, proto)) = js_runtime::descriptor_table(rt, map, shadowed) else {
                     return Ok(None);
                 };
+                override_proto = proto;
                 let receiver = rec.kobj(object)?;
                 if !access::guard_descriptor_table(rec, receiver, map, table)? {
                     return Ok(None);
@@ -1289,7 +1294,11 @@ fn chain_property(
         if let Some(observed) = found {
             return Ok(Some(Some((observed, IrRef::NONE_OPERAND))));
         }
-        if object.is_obj() {
+        if let Some(proto) = override_proto {
+            // The descriptor table's guarded keys version pins the override (setting the
+            // prototype re-versions the table), as the VM's walk takes it first.
+            object = proto;
+        } else if object.is_obj() {
             let proto = js_runtime::proto_dict_proto(access::runtime(rec), object);
             let actual = helpers::call(rec, members::JS_PROTO_LINK, &[receiver])?;
             let expected = rec.constant(proto)?;

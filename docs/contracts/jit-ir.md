@@ -939,8 +939,9 @@ the innermost body, whose value entries are value-stack slots relative to the lo
 (bounded by `topslot`). Every generator marker (both layouts) carries its consumer: word 1's
 `aux` is the consuming instruction's A (`SnapEntry::consumed_generator`), word 2's flags are
 the `FrameInfo` flags of the `GEN` frame that instruction's resume pushes (`SEND` 0,
-`ITER_NEXT` `INFO_ITER_RESUMER`, a `next(g)` `CALL` `INFO_CALL_RESUMER`, the last two plus
-`INFO_ITER_WIDE` after a `WIDE` prefix); suspended
+`ITER_NEXT` `INFO_ITER_RESUMER`, a `next(g)` `CALL` or a Python `g.__next__()`/`g.send(x)`
+`CALL_METHOD` `INFO_CALL_RESUMER`, a JS `g.next()`/`g.next(v)` `CALL_METHOD` that plus
+`INFO_JS_NEXT`, all but `SEND` plus `INFO_ITER_WIDE` after a `WIDE` prefix); suspended
 snapshots ignore both, and the dump prints them as `G:ref/resume/top/A/flags` when not 0.
 `Gi`'s frame base is its consumer's base plus the consumer's frame size plus
 `FRAME_HEADER_SLOTS`; `F1`'s base is `Gk`'s plus the call window. `depth` counts both kinds of

@@ -311,6 +311,13 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   never changes either). A callee that fits but cannot be resumed here (running, finished,
   another receiver, tracing) takes the generic call, which raises as the native body does,
   without counting a miss.
+- `CALL_METHOD_NATIVE` with the `GENERATOR_STEP` flag (`g.__next__()`, the slot wrapper
+  tagged `Intrinsic::GeneratorNext` with no argument, or `g.send(x)`, the def tagged
+  `Intrinsic::GeneratorSend` with one): under the plan's guards, an exact generator of
+  Python code that is `Suspended`, or `Created` and sent nothing or `None`, is resumed in the
+  caller's driver with the argument (else `None`) sent, as `NATIVE_NEXT` resumes it
+  (`generator::resume_from_call`), unless tracing or monitoring is active. Any other
+  receiver state takes the native body in the generic variant, which raises as it does.
 - `CALL_METHOD_NATIVE` with the `LIST_APPEND` flag (`list.append(x)`): an exact, unwatched
   list with spare capacity appends inline (`list::append_unwatched`, a leaf); a full or
   watched list grows through `list::append` in the generic variant, without the descriptor's

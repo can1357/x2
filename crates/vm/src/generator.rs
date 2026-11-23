@@ -1331,13 +1331,16 @@ pub unsafe fn resume_from_iter<O: Operands>(
 /// body, a return falls through (see [`resume_from_iter`]).
 pub const INFO_ITER_RESUMER: u16 = 2;
 
-/// Resumes a generator from a `CALL_NATIVE` of the builtin `next` with one argument.
+/// Resumes a generator from a call that steps it: a `CALL_NATIVE` of the builtin `next`
+/// with one argument or of a bound `g.__next__`, or a `CALL_METHOD_NATIVE` of
+/// `g.__next__()` or `g.send(x)`.
 ///
 /// Pushes its `GEN` frame above the running frame with [`INFO_CALL_RESUMER`] and continues
-/// there: a yield writes the item to `R[ret_dst]` (the call's A) and continues after the
-/// call, as a `SEND`'s yield does; a return raises `StopIteration` (its value as the
-/// argument unless it is `None`, CPython's `gen_send_ex2`) at the call. The call has fetched
-/// its X word; the generator is `Created` or `Suspended`.
+/// there, `sent` received at its suspension (`None` for `next`): a yield writes the item to
+/// `R[ret_dst]` (the call's A) and continues after the call, as a `SEND`'s yield does; a
+/// return raises `StopIteration` (its value as the argument unless it is `None`, CPython's
+/// `gen_send_ex2`) at the call. The call has fetched its X word; the generator is
+/// `Suspended`, or `Created` and `sent` is `None`.
 ///
 /// # Safety
 /// `st` is a running handler's state.
@@ -1346,26 +1349,38 @@ pub unsafe fn resume_from_call<O: Operands>(
     st: &mut St,
     o: O,
     object: AnyGen,
+    sent: Value,
     ret_dst: usize,
 ) -> Ctl {
     let flags = INFO_CALL_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
     // SAFETY: caller contract.
-    unsafe { resume_in_driver(st, o, object, Value::NONE, ret_dst, flags) }
+    unsafe { resume_in_driver(st, o, object, sent, ret_dst, flags) }
 }
 
-/// `FrameInfo` flag of a `GEN` frame resumed by `next(g)` ([`resume_from_call`]): a yield
-/// falls through after the call, a return raises `StopIteration` there.
+/// `FrameInfo` flag of a `GEN` frame resumed by a stepping call ([`resume_from_call`]): a
+/// yield falls through after the call, a return raises `StopIteration` there.
 pub const INFO_CALL_RESUMER: u16 = 32;
 
-/// JS `.next()` resumes with undefined and boxes both yield and return as iterator results.
+/// JS `.next()` resumes with undefined (or `.next(v)` with `v`) and boxes both yield and
+/// return as iterator results.
 pub const INFO_JS_NEXT: u16 = 1 << 13;
 
+/// Resumes a JS generator from the `CALL_METHOD` of `g.next()` or `g.next(v)` (C 0 or 1,
+/// receiver in B): a suspended body receives `v`, or undefined without it; a fresh body
+/// starts with the initial `None` and ignores `v`, as `Generator.prototype.next` does.
+///
 /// # Safety
-/// `CALL_METHOD` has consumed X; object is a resumable synchronous JS generator.
+/// `CALL_METHOD` has consumed X; object is a resumable synchronous JS generator; C is 0 or 1.
 #[inline(always)]
 pub(crate) unsafe fn resume_js_next<O: Operands>(st: &mut St, o: O, object: AnyGen) -> Ctl {
     let flags = INFO_JS_NEXT | INFO_CALL_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
-    let sent = iter_send_value(object, true);
+    let sent = if o.c() == 1 && object.state() == GenState::Suspended {
+        // SAFETY: the argument follows the receiver in the verified method window.
+        unsafe { st.r(o.b() + 1) }
+    } else {
+        iter_send_value(object, true)
+    };
+    // SAFETY: caller contract.
     unsafe { resume_in_driver(st, o, object, sent, o.a(), flags) }
 }
 

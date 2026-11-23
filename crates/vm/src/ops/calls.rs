@@ -189,7 +189,7 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
             receiver_type,
         )
     };
-    if o.c() == 0 && js_runtime::is_generator_next(callee)
+    if o.c() <= 1 && js_runtime::is_generator_next(callee)
         && let Some(object) = AnyGen::downcast(unsafe { st.r(o.b()) })
         && object.kind() == GenKind::Generator && object.func().code().has_flags(CodeFlags::JS)
         && object.func().code().exceptions().is_empty()
@@ -242,6 +242,11 @@ pub const AUX_LIST_APPEND: u32 = 1 << 10;
 /// feeds an exact generator through the generator's driver with the JIT on
 /// ([`join_generator`]); every other descriptor skips that test.
 const AUX_STR_JOIN: u32 = 1 << 11;
+
+/// `CALL_METHOD_NATIVE` `aux` flag beside the window: the descriptor is `generator.__next__`
+/// called with no argument or `generator.send` with one (`g.__next__()`, `g.send(x)`), which
+/// resume a Python generator in the caller's driver ([`generator_step`]) as `next(g)` does.
+const AUX_GENERATOR_STEP: u32 = 1 << 12;
 
 /// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
 /// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
@@ -541,6 +546,8 @@ fn variant(plan: &Plan) -> &'static str {
         Op::CALL_METHOD_NATIVE => {
             if plan.aux & AUX_LIST_APPEND != 0 {
                 "list_append"
+            } else if plan.aux & AUX_GENERATOR_STEP != 0 {
+                "generator_step"
             } else if plan.aux == AUX_NO_SELF {
                 "no_self"
             } else {
@@ -624,6 +631,11 @@ fn plan_call(
                 && defining.builtin.get() == Some(BuiltinType::Str)
             {
                 AUX_STR_JOIN
+            } else if matches!(
+                (def.intrinsic, nargs),
+                (Some(Intrinsic::GeneratorNext), 1) | (Some(Intrinsic::GeneratorSend), 2)
+            ) {
+                AUX_GENERATOR_STEP
             } else {
                 0
             };
@@ -1334,7 +1346,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         {
             quicken::plans::taken(Op::CALL_NATIVE, "next");
             // SAFETY: the X word was fetched; the state allows a resume with `None`.
-            return unsafe { generator::resume_from_call(st, o, object, o.a()) };
+            return unsafe { generator::resume_from_call(st, o, object, Value::NONE, o.a()) };
         }
     }
     // `step()` with `step = g.__next__`: the same resume, the generator read from the
@@ -1354,7 +1366,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         {
             quicken::plans::taken(Op::CALL_NATIVE, "generator_next");
             // SAFETY: the X word was fetched; the state allows a resume with `None`.
-            return unsafe { generator::resume_from_call(st, o, object, o.a()) };
+            return unsafe { generator::resume_from_call(st, o, object, Value::NONE, o.a()) };
         }
         fits
     } else {
@@ -1602,9 +1614,10 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: the live code owns the record.
     let cache = unsafe { *site };
-    // Only `list.append` has a leaf hit; every other hit calls the native body, so the fast
-    // variant bails at once rather than testing the guards twice (D8).
-    if cache.aux & AUX_LIST_APPEND == 0 {
+    // Only `list.append` and the generator steps have a hit without a native call; every
+    // other hit calls the native body, so the fast variant bails at once rather than testing
+    // the guards twice (D8).
+    if cache.aux & (AUX_LIST_APPEND | AUX_GENERATOR_STEP) == 0 {
         generic!(st, o);
     }
     if callee == cache.cached {
@@ -1619,6 +1632,17 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             rt.type_of(receiver).version.get() == cache.version
         };
         if fits {
+            if cache.aux & AUX_GENERATOR_STEP != 0 {
+                // SAFETY: the verified method window holds the receiver and any argument.
+                if let Some((object, sent)) = unsafe { generator_step(st, o, receiver) } {
+                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "generator_step");
+                    // SAFETY: the X word was fetched; `generator_step` checked the state.
+                    return unsafe { generator::resume_from_call(st, o, object, sent, o.a()) };
+                }
+                // A running or finished generator, a fresh one sent a value, or tracing:
+                // the native body raises or reports.
+                generic!(st, o);
+            }
             if cache.aux & AUX_LIST_APPEND != 0
                 && let Some(list) = Gc::<List>::exact(receiver)
             {
@@ -1662,6 +1686,31 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         }
     }
     call_miss!(st, o, site, miss_call_method)
+}
+
+/// The Python generator `receiver` of a [`AUX_GENERATOR_STEP`] hit and the value its resume
+/// sends, when the step resumes it in this driver: an exact generator of Python code,
+/// suspended, or fresh and sent nothing or `None` (else `send` raises), with no tracing (the
+/// native body reports `c_call`/`c_return`).
+///
+/// # Safety
+/// A verified `CALL_METHOD` window with a receiver, C its argument count (0 or 1).
+#[inline(always)]
+unsafe fn generator_step(st: &St, o: impl Operands, receiver: Value) -> Option<(AnyGen, Value)> {
+    let object = AnyGen::downcast(receiver)?;
+    // SAFETY: caller contract: the argument follows the receiver.
+    let sent = if o.c() == 1 { unsafe { st.r(o.b() + 1) } } else { Value::NONE };
+    let resumable = match object.state() {
+        GenState::Suspended => true,
+        GenState::Created => sent.is_none(),
+        _ => false,
+    };
+    // SAFETY: `st.th` is the running thread; only a plain field is read.
+    (resumable
+        && object.kind() == GenKind::Generator
+        && !object.func().code().has_flags(CodeFlags::JS)
+        && !unsafe { VmThread::from_thread_ref(st.th) }.tracing_active())
+    .then_some((object, sent))
 }
 
 /// Uses the same driver for an exact generator fed to exact `str.join` with the JIT on.

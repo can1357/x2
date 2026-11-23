@@ -4,7 +4,8 @@
 //! recorded through; `%` and `//` by a power of two kept in a local become a mask and a shift
 //! (jit.md §11 "Speculated divisors") with Python's floor semantics, and stop speculating when
 //! the divisor varies; a `yield` boxes no dead 64-bit temporary; JS array destructuring,
-//! spread and `for … of` and Python starred unpacking record without a generic step.
+//! spread and `for … of` and Python starred unpacking record without a generic step; JS
+//! `g.next()` and Python `g.__next__()`/`g.send(x)` method calls inline the generator's body.
 
 use std::process::Command;
 
@@ -293,4 +294,50 @@ fn python_wide_integer_division_and_power_stay_in_traces() {
     same_everywhere(program, "(893.75, 1950)\n");
     let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
     assert!(listing.contains("call:num_arith") && !listing.contains(" CALLG "), "{listing}");
+
+/// The `--jit-dump=asm` listing sections of the traces recorded in function `name`.
+fn traces_in<'a>(listing: &'a str, name: &str) -> Vec<&'a str> {
+    let marker = format!(" at {name} (");
+    listing
+        .split("=== trace ")
+        .skip(1)
+        .filter(|section| section.lines().next().is_some_and(|head| head.contains(&marker)))
+        .collect()
+}
+
+/// JS `g.next()` and `g.next(v)` in a hot loop: the method lookup through
+/// `Generator.prototype` (whose `[[Prototype]]` is a metadata override) and both generator
+/// bodies are in the trace, no generic step; exhausted generators, a throw in a body and a
+/// prototype override changed under a trace keep the interpreter's answers.
+#[test]
+fn javascript_generator_next_inlines_the_body() {
+    let program = data!("jit_shape_gen_next.js");
+    same_everywhere(
+        program,
+        "1490058 0 0end0true,0end1true,1end2true,3end3true 244650 boom 700 true 8991\n",
+    );
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
+    let steps = traces_in(&listing, "steps");
+    assert!(!steps.is_empty(), "no trace of the loop:\n{listing}");
+    for trace in steps {
+        assert!(!trace.contains("CALLG"), "a generic step:\n{trace}");
+    }
+}
+
+/// Python `g.__next__()` and `g.send(x)` as method calls: the bodies are inlined as for
+/// `next(g)`; exhaustion, a fresh generator sent a value and a raise in a body keep the
+/// interpreter's answers.
+#[test]
+fn python_generator_method_calls_inline_the_body() {
+    let program = data!("jit_shape_gen_send.py");
+    same_everywhere(
+        program,
+        "1487237 [3, 6, \"can't send non-None value to a just-started generator\"] (244650, (700,))\n",
+    );
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
+    let steps = traces_in(&listing, "steps");
+    assert!(!steps.is_empty(), "no trace of the loop:\n{listing}");
+    for trace in steps {
+        assert!(!trace.contains("CALLG"), "a generic step:\n{trace}");
+    }
 }

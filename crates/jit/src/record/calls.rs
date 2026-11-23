@@ -281,10 +281,30 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         return other_call(rec, insn, callee);
     }
-    if insn.form == Op::CALL_METHOD && insn.c == 0 && vm::js_runtime::is_generator_next(callee)
+    // JS `g.next()` or `g.next(v)` of a suspended or fresh generator without handlers: the
+    // interpreter resumes it in the driver (`generator::resume_js_next`), so its body is
+    // inlined; its `YIELD` and `RETURN` write a virtual `{ value, done }` to A.
+    if insn.form == Op::CALL_METHOD && insn.c <= 1 && vm::js_runtime::is_generator_next(callee)
         && let Some(object) = iter::inlinable_generator(rec, receiver)
         && object.kind() == GenKind::Generator && object.func().code().has_flags(CodeFlags::JS)
         && object.func().code().exceptions().is_empty()
+        && let Some(g) = heap_ref(rec, insn.b)?
+    {
+        let target = value_ref(rec, callee_slot)?;
+        guard_identity(rec, target, callee)?;
+        access::gen_frame_guards(rec, g, object.func().code(), object.pc(), object.state())?;
+        return rec.push_gen_frame(g, receiver);
+    }
+    // `g.__next__()` or `g.send(x)` of a suspended exact Python generator (or a fresh one
+    // stepped by `__next__`): the interpreter's `CALL_METHOD_NATIVE` resumes it in the driver
+    // as it does for `next(g)` (`ops::calls::generator_step`), so its body is inlined the
+    // same way; its `YIELD` writes A.
+    if insn.form == Op::CALL_METHOD_NATIVE
+        && generator_method(callee, insn.c)
+        && let Some(object) = iter::inlinable_generator(rec, receiver)
+        && object.kind() == GenKind::Generator
+        && !object.func().code().has_flags(CodeFlags::JS)
+        && (insn.c == 0 || object.state() == vm::generator::GenState::Suspended)
         && let Some(g) = heap_ref(rec, insn.b)?
     {
         let target = value_ref(rec, callee_slot)?;
@@ -1342,6 +1362,18 @@ pub(super) fn generator_step(rt: &Rt, callee: Value) -> Option<(Value, Value)> {
             if def.intrinsic == Some(objects::Intrinsic::GeneratorNext)
     )
     .then_some((wrapper, bound.receiver()))
+}
+
+/// Whether `callee`, called as a method with `nargs` arguments besides the receiver, steps a
+/// generator: the `generator.__next__` slot wrapper without one, `generator.send` with one.
+fn generator_method(callee: Value, nargs: usize) -> bool {
+    let Some(NativeEntry::Unbound { def, .. }) = descr::native_entry(callee) else {
+        return false;
+    };
+    matches!(
+        (def.intrinsic, nargs),
+        (Some(objects::Intrinsic::GeneratorNext), 0) | (Some(objects::Intrinsic::GeneratorSend), 1)
+    )
 }
 
 /// The generator the `method-wrapper` in slot `callee_slot` steps ([`generator_step`]), as

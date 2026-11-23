@@ -1246,7 +1246,8 @@ const GENERATOR_METHODS: &[MethodDef] = gen_methods![
     MethodDef::method("__iter__", NativeFn::NoArgs(identity)),
     MethodDef::method("__next__", NativeFn::NoArgs(next))
         .as_intrinsic(objects::Intrinsic::GeneratorNext),
-    MethodDef::method("send", NativeFn::OneArg(send)),
+    MethodDef::method("send", NativeFn::OneArg(send))
+        .as_intrinsic(objects::Intrinsic::GeneratorSend),
     MethodDef::method(
         "throw",
         NativeFn::Positional {

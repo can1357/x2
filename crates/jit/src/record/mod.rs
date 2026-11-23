@@ -1215,7 +1215,10 @@ impl Recorder {
                 return Err(moved);
             }
             let consumer = decode(self.code, record.resume).ok_or(moved)?;
-            if !matches!(consumer.op, Op::ITER_NEXT | Op::SEND | Op::CALL) {
+            if !matches!(
+                consumer.op,
+                Op::ITER_NEXT | Op::SEND | Op::CALL | Op::CALL_METHOD
+            ) {
                 return Err(moved);
             }
             // The generator object and its ref: the exit's restore wrote the loop frame's
@@ -1223,7 +1226,8 @@ impl Recorder {
             let (value, g) = match previous {
                 None => {
                     // A call without arguments steps the receiver of the bound
-                    // `generator.__next__` in its callee slot (`calls::generator_step`).
+                    // `generator.__next__` in its callee slot (`calls::generator_step`); a
+                    // method call (`g.send(x)`, JS `g.next()`) its receiver in B.
                     let stepped = consumer.op == Op::CALL && consumer.c == 0;
                     let slot = if stepped {
                         consumer.b.checked_sub(2).ok_or(moved)?
@@ -1819,10 +1823,10 @@ impl Recorder {
         self.frames.last().and_then(|frame| frame.generator)
     }
 
-    /// True when the instruction being recorded (an `ITER_NEXT`, or a `SEND` to a generator
-    /// delegate) may record a generator's body ([`Self::push_gen_frame`]): it runs in the loop
-    /// frame or in an inlined generator body nested only in generator bodies, with room for
-    /// one more.
+    /// True when the instruction being recorded (an `ITER_NEXT`, a `SEND` to a generator
+    /// delegate, a `next(g)` `CALL` or a JS `g.next()` `CALL_METHOD`) may record a
+    /// generator's body ([`Self::push_gen_frame`]): it runs in the loop frame or in an
+    /// inlined generator body nested only in generator bodies, with room for one more.
     ///
     /// An asyncio task step's coroutine (ADR 0121) may also be resumed by the `CALL_EX` of an
     /// inlined function frame; generator bodies then sit above those function frames.
@@ -1846,7 +1850,10 @@ impl Recorder {
         self.consumer.is_none()
             && self.frames.len() < MAX_INLINE_DEPTH
             && shape
-            && matches!(insn.op, Op::ITER_NEXT | Op::SEND | Op::CALL | Op::CALL_EX)
+            && matches!(
+                insn.op,
+                Op::ITER_NEXT | Op::SEND | Op::CALL | Op::CALL_METHOD | Op::CALL_EX
+            )
     }
 
     /// Marks the generator body just pushed ([`Self::push_gen_frame`]) as an asyncio task
@@ -1943,6 +1950,16 @@ impl Recorder {
         if !code.has_flags(CodeFlags::OPTIMIZED) {
             return Err(Abort("generator without OPTIMIZED"));
         }
+        // JS `g.next(v)` sends `v` to a suspended body (a fresh one ignores it); read in the
+        // caller's frame, before the body's is entered.
+        let argument = if insn.op == Op::CALL_METHOD
+            && insn.c == 1
+            && object.state() == GenState::Suspended
+        {
+            Some(self.get(insn.b + 1)?)
+        } else {
+            None
+        };
         // The resume writes the sent value where the last suspension said: a `YIELD` names
         // its B, an exit's synthetic suspension at the same pc names none.
         let send = object.send_slot();
@@ -2045,7 +2062,9 @@ impl Recorder {
         }
         // A bare JS iterator step and Python __next__ have distinct missing values.
         if send != vm::generator::NO_SEND_SLOT {
-            let received = if (insn.op == Op::CALL_METHOD || (insn.op == Op::ITER_NEXT
+            let received = if let Some(argument) = argument {
+                argument
+            } else if (insn.op == Op::CALL_METHOD || (insn.op == Op::ITER_NEXT
                 && self.frames.last().is_some_and(|frame| frame.caller_code.has_flags(CodeFlags::JS))))
                 && code.has_flags(CodeFlags::JS) && object.state() == GenState::Suspended
             {
@@ -2135,7 +2154,8 @@ impl Recorder {
         // A guard while building the virtual result must exit to the YIELD,
         // before committing suspension, not to an already-completed next call.
         let js_result = if self.frames.last().is_some_and(|f| {
-            decode(f.caller_code, f.ret_pc).is_some_and(|i| i.op == Op::CALL_METHOD)
+            f.caller_code.has_flags(CodeFlags::JS)
+                && decode(f.caller_code, f.ret_pc).is_some_and(|i| i.op == Op::CALL_METHOD)
         }) { Some(self.js_iter_result(item, false)?) } else { None };
         // An int, float, bool or `None` holds no reference: keeping it in the image is
         // unobservable, and storing the register is cheaper than a constant.
@@ -2237,8 +2257,10 @@ impl Recorder {
         }
         let resumer =
             decode(frame.caller_code, frame.ret_pc).ok_or(Abort("undecodable instruction"))?;
-        // `next(g)` raises `StopIteration` at the call when its generator returns.
-        if resumer.op == Op::CALL {
+        // `next(g)`, `g.__next__()` and `g.send(x)` raise `StopIteration` at the call when
+        // their generator returns; a JS `g.next()` gets `{ value, done: true }`.
+        let js_next = frame.caller_code.has_flags(CodeFlags::JS) && resumer.op == Op::CALL_METHOD;
+        if resumer.op == Op::CALL || (resumer.op == Op::CALL_METHOD && !js_next) {
             return Err(Abort("generator returned to next()"));
         }
         let value = if insn.op == Op::RETURN {
@@ -2247,7 +2269,7 @@ impl Recorder {
         } else {
             IrRef::NONE
         };
-        let js_result = if resumer.op == Op::CALL_METHOD {
+        let js_result = if js_next {
             Some(self.js_iter_result(value, true)?)
         } else { None };
         for (field, t, bits) in [
@@ -5745,10 +5767,11 @@ unsafe fn frame_slots(base: *mut Value, count: usize) -> Vec<u64> {
 }
 
 /// The `FrameInfo` flags of the `GEN` frame that the consuming instruction at word offset
-/// `pc` of `code` (a `SEND`, a `next(g)` `CALL`, an `ITER_NEXT`, or an asyncio task step's
-/// `CALL_EX`, after a `WIDE` prefix or not) pushes when it resumes a generator
-/// (`vm::generator::resume_from_send`, `resume_from_call`, `resume_from_iter`,
-/// `resume_for_task`).
+/// `pc` of `code` (a `SEND`, a `next(g)` `CALL`, a `g.__next__()`/`g.send(x)` or JS
+/// `g.next()` `CALL_METHOD`, an `ITER_NEXT`, or an asyncio task step's `CALL_EX`, after a
+/// `WIDE` prefix or not) pushes when it resumes a generator
+/// (`vm::generator::resume_from_send`, `resume_from_call`, `resume_js_next`,
+/// `resume_from_iter`, `resume_for_task`).
 fn consumer_flags(code: Gc<Code>, pc: u32) -> u16 {
     let canon = code.canon();
     let first = canon.get(pc as usize).and_then(|word| word.op());
@@ -5765,8 +5788,10 @@ fn consumer_flags(code: Gc<Code>, pc: u32) -> u16 {
     };
     match op {
         Some(Op::SEND) => 0,
-        Some(Op::CALL) => vm::generator::INFO_CALL_RESUMER | wide,
-        Some(Op::CALL_METHOD) => vm::generator::INFO_JS_NEXT | vm::generator::INFO_CALL_RESUMER | wide,
+        Some(Op::CALL_METHOD) if code.has_flags(CodeFlags::JS) => {
+            vm::generator::INFO_JS_NEXT | vm::generator::INFO_CALL_RESUMER | wide
+        }
+        Some(Op::CALL | Op::CALL_METHOD) => vm::generator::INFO_CALL_RESUMER | wide,
         Some(Op::CALL_EX) => vm::generator::INFO_TASK_RESUMER | wide,
         _ => vm::generator::INFO_ITER_RESUMER | wide,
     }

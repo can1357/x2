@@ -306,15 +306,20 @@ pub(super) fn try_set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> 
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
     dict::setitem(rt, data, PROTOTYPE, value)?;
+    // Replacing an override keeps the table's keys: its keys version, which compiled
+    // prototype walks guard in place of the override's identity, must change anyway.
+    dict::invalidate_keys_version(rt, data);
     Ok(Ok(()))
 }
 
-/// See [`super::plain_descriptor_table`].
-pub(super) fn plain_descriptor_table(rt: &Rt, storage: Gc<Dict>, key: Option<Value>) -> Option<Gc<Dict>> {
+/// See [`super::descriptor_table`].
+pub(super) fn descriptor_table(
+    rt: &Rt,
+    storage: Gc<Dict>,
+    key: Option<Value>,
+) -> Option<(Gc<Dict>, Option<Value>)> {
     let data = dict::metadata(storage)?;
-    if dict::lookup_fast(rt, data, PROTOTYPE)?.is_some() {
-        return None;
-    }
+    let proto = dict::lookup_fast(rt, data, PROTOTYPE)?;
     // An attribute entry of `key` that keeps it writable data (only its enumerability or
     // configurability differ) changes nothing a read or a store sees; changing any entry
     // changes the dict's keys version, which the caller guards with the table's.
@@ -325,7 +330,7 @@ pub(super) fn plain_descriptor_table(rt: &Rt, storage: Gc<Dict>, key: Option<Val
     {
         return None;
     }
-    Some(data)
+    Some((data, proto))
 }
 
 pub(super) fn extensible(rt: &Rt, object: Gc<Dict>) -> bool {

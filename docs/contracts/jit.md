@@ -1144,25 +1144,44 @@ unbox guard would be IR emitted since the producer): the ref its register holds 
 predates the producer (a `val` is fine: `str_build` checks each part's kind), or the register
 read again at the producer's start when the trace never touched it.
 
+**JS prototype walks** (`record/js.rs` `chain_property`). A JS property read or method lookup
+with a constant key walks the receiver's prototype chain at recording, at most eight
+objects, each exact JS dict storage: a metadata-free receiver behind its own dict guards, a
+`JsProtoDict`'s next object behind its `js_proto_link` identity guard, and rooted
+prototypes that carry descriptor metadata (builtin prototypes, `Object.defineProperty`
+targets) behind the keys versions of their storage and descriptor table
+(`access::guard_descriptor_table`). The table pins a `[[Prototype]]` override too
+(Generator.prototype's %IteratorPrototype%, an exact dict given one by
+`Object.setPrototypeOf`): setting the prototype re-versions the table, so the walk follows
+the recorded override with no guard of its own. Anything else (an accessor, a dynamic key
+on descriptor storage) is the generic step.
+
 **Generator bodies** (jit-ir.md §5.8). `iter::iter_next` on an exact generator checks
 `Recorder::can_push_gen()` and emits `access::gen_frame_guards`, then calls
 `Recorder::push_gen_frame(g, value)`. A quickened `CALL_NATIVE` that the interpreter resumes
 in its driver is recorded the same way (`calls::call`): `next(g)`, with `g` in the call's B,
 and `step()` for a `method-wrapper` of `generator.__next__` (`step = g.__next__`), whose
 generator is read from the wrapper behind its exact-type and `__func__` guards
-(`calls::step_receiver`: `method.self`, typed `obj`). A seeded side trace finds that
-generator the same way (`seed_generators`: the callee slot B-2 of a call without
-arguments).
+(`calls::step_receiver`: `method.self`, typed `obj`). So are the `CALL_METHOD`s the
+interpreter resumes in its driver (`calls::call_method`, the generator in B, the callee
+identity guarded): a quickened `CALL_METHOD_NATIVE` of Python `g.__next__()` or `g.send(x)`
+(the `GENERATOR_STEP` plan, caches.md), and a JS `g.next()` or `g.next(v)` of the pristine
+`Generator.prototype.next` on a generator whose code has no handlers
+(`generator::resume_js_next`). A seeded side trace finds that generator the same way
+(`seed_generators`: the callee slot B-2 of a call without arguments, else B).
 - The body is recorded as an innermost frame whose slots are the object's image: reads are
-  `access::gen_slot` + `ALOAD` + `UNBOX`, and the send slot reads `None`. Its `ITER_NEXT`
+  `access::gen_slot` + `ALOAD` + `UNBOX`. The send slot reads `None`, a JS step's
+  `undefined`, or a method call's argument (`g.send(x)`, `g.next(v)`). Its `ITER_NEXT`
   checkpoint is kept.
 - The body's own back edges are followed (`LOOP_UNROLL`).
 - Its `YIELD` suspends the object (`access::gen_suspend` with the changed slots live at the
-  `YIELD`) and hands the item to the consumer's A.
+  `YIELD`) and hands the item to the consumer's A; a JS `g.next()` gets a virtual
+  `{ value, done: false }` (`fixed_dict::new`), built before the suspension.
 - Its `RETURN` finishes the object as `retire` does (`gen.image_top = 0`, `gen.state =
   Finished`), leaves the body and goes on as `deliver` does: a `SEND`'s A gets the value and
-  control is at its jump target; an `ITER_NEXT` is exhausted, A unwritten
-  (`Recorder::gen_return`). Not under a handler. The body's handled-exception entry is empty
+  control is at its jump target; an `ITER_NEXT` is exhausted, A unwritten; a JS `g.next()`'s
+  A gets `{ value, done: true }`; a return to `next(g)` or a Python method call (which raise
+  `StopIteration`) ends the recording (`Recorder::gen_return`). Not under a handler. The body's handled-exception entry is empty
   there: a resumed body whose code has handlers guards it empty on entry (`FLOAD gen.exc` ==
   `None`, `Recorder::guard_gen_exc_empty`; the recording ends for an object suspended inside
   an `except` clause), and the body runs with the entry unlinked.

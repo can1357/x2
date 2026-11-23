@@ -2815,9 +2815,10 @@ pub(super) fn guard_plain_js_dict(rec: &mut Recorder, receiver: IrRef) -> RecRes
 }
 
 /// Pins constant JS storage `dict` (`receiver`) that carries the descriptor table `table`
-/// (`js_runtime::plain_descriptor_table` proved its recorded absences): both keys versions
+/// (`js_runtime::descriptor_table` proved its recorded absences): both keys versions
 /// are guarded. A cacheable `dict` holds no accessor (installing one makes it permanently
-/// uncacheable), and any new attribute entry or `[[Prototype]]` override adds a table key.
+/// uncacheable), any new attribute entry adds a table key, and setting the `[[Prototype]]`
+/// re-versions the table, so the override recorded is the one in force.
 /// `false`, emitting nothing, when either is uncacheable.
 pub(super) fn guard_descriptor_table(
     rec: &mut Recorder,

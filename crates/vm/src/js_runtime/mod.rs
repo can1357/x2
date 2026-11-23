@@ -329,12 +329,19 @@ pub fn exact_js_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
     })
 }
 
-/// The descriptor table of exact JS storage `storage` when it neither overrides the
-/// `[[Prototype]]` nor gives `key` (if any) non-default attributes, so a present `key` is
-/// writable data. The table's keys version pins both absences; an accessor anywhere makes
-/// `storage` itself uncacheable. `None` without metadata or when a probe needs Python.
-pub fn plain_descriptor_table(rt: &Rt, storage: Gc<Dict>, key: Option<Value>) -> Option<Gc<Dict>> {
-    properties::plain_descriptor_table(rt, storage, key)
+/// The descriptor table of exact JS storage `storage` when it does not make `key` (if any)
+/// an accessor or read-only, so a present `key` is writable data, with the storage's
+/// `[[Prototype]]` override (`None` without one, `Some(Value::NONE)` for a null prototype).
+/// The table's and the dict's keys versions pin those facts and the override's identity
+/// (every metadata change, setting the prototype included, re-versions them); an accessor
+/// anywhere makes `storage` itself uncacheable. `None` without metadata or when a probe
+/// needs Python.
+pub fn descriptor_table(
+    rt: &Rt,
+    storage: Gc<Dict>,
+    key: Option<Value>,
+) -> Option<(Gc<Dict>, Option<Value>)> {
+    properties::descriptor_table(rt, storage, key)
 }
 
 /// The `[[Prototype]]` of a `JsProtoDict` (`None` for a null prototype); `UNDEFINED` for any
