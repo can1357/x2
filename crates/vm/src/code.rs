@@ -2437,6 +2437,25 @@ pub fn prepare_tree(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
     })
 }
 
+/// Reads a JS function's formal length and original source from its internal constant record.
+pub(crate) fn js_function_metadata(
+    vm: &mut VmThread,
+    code: Gc<Code>,
+) -> PyResult<Option<(u32, Value)>> {
+    if !code.has_flags(CodeFlags::JS | CodeFlags::JS_FUNCTION_METADATA) {
+        return Ok(None);
+    }
+    prepare(vm, code)?;
+    let Some(record) = code.consts().last().copied().and_then(Gc::<Tuple>::exact) else {
+        return Ok(None);
+    };
+    let &[length, source] = tuple::as_slice(&record) else { return Ok(None) };
+    if !length.is_int() {
+        return Ok(None);
+    }
+    Ok(u32::try_from(length.as_int()).ok().map(|length| (length, source)))
+}
+
 /// The docstring `MAKE_FUNCTION` exposes without preparing a normal function body.
 pub(crate) fn function_doc(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Value> {
     let index = code.docstring_index();

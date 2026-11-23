@@ -46,6 +46,10 @@ use crate::ast::{
 use crate::codegen::{number_constant, number_key};
 use crate::{CompileError, Mode};
 
+mod dynamic;
+
+pub use dynamic::{EvalScope, EvalSite, Outer, OuterEntry, analyze_eval, describe, parse_outer};
+
 /// Index of a function-like scope in [`ScopeTable::funcs`]; the module is `0`.
 pub type FuncId = usize;
 
@@ -309,7 +313,7 @@ pub enum BlockKey {
 }
 
 /// The scopes of one class.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ClassInfo {
     /// The class body unit.
     pub body: FuncId,
@@ -319,6 +323,12 @@ pub struct ClassInfo {
     pub static_init: Option<FuncId>,
     /// The inner name binding, which holds the class once it is created.
     pub binding: BindingId,
+    /// The private names the class declares (without `#`), each with the hidden binding
+    /// of the private name value made when the class is evaluated, in declaration order.
+    pub privates: Vec<(Box<str>, BindingId)>,
+    /// The hidden binding holding each private method or accessor function, by the
+    /// member's `span.start`.
+    pub private_fns: HashMap<u32, BindingId>,
 }
 
 /// The compile-time value of an enum member.
@@ -377,9 +387,45 @@ pub struct ScopeTable {
     pub enum_values: HashMap<u32, Vec<Option<EnumValue>>>,
     /// The constant members of each `const enum` binding, for inlining `E.A`.
     pub const_enums: HashMap<BindingId, HashMap<Box<str>, EnumValue>>,
+    /// The private name binding each private reference resolves to: `o.#x` by the
+    /// member expression's `span.end`, `#x in o` by its `span.start`.
+    pub private_refs: HashMap<u32, BindingId>,
+    /// The hidden module-scope binding caching each tagged template site's template
+    /// object (`undefined` until the site first runs), by the template's `span.end`.
+    pub templates: HashMap<u32, BindingId>,
+    /// The exported enum and namespace declarations of each namespace binding (the outer
+    /// declaration and the block's own parameter), for inlining `NS.E.A`.
+    pub ns_members: HashMap<BindingId, HashMap<Box<str>, BindingId>>,
+    /// Each direct `eval(…)` call, by the `span.start` of its `eval` identifier.
+    pub direct_evals: HashMap<u32, EvalSite>,
 }
 
 impl ScopeTable {
+    /// The value of the `const enum` member `object.member`, when `object` names a
+    /// `const enum` directly or through namespace exports (`E`, `NS.E`, `A.B.E`).
+    pub fn const_enum_member(&self, object: &Expr, member: &str) -> Option<&EnumValue> {
+        let binding = self.static_binding(object)?;
+        self.const_enums.get(&binding)?.get(member)
+    }
+
+    /// The declaration binding `expr` statically denotes: a resolved identifier, or an
+    /// enum or namespace export of a namespace it denotes.
+    fn static_binding(&self, expr: &Expr) -> Option<BindingId> {
+        match expr {
+            Expr::Ident(_, span) => self.refs.get(&span.start).copied(),
+            Expr::Member {
+                object,
+                prop: MemberProp::Ident(name),
+                optional: false,
+                ..
+            } => {
+                let namespace = self.static_binding(object)?;
+                self.ns_members.get(&namespace)?.get(name).copied()
+            }
+            _ => None,
+        }
+    }
+
     /// The function `this` resolves to inside `func`, when it has one.
     pub fn this_of(&self, func: FuncId) -> Option<BindingId> {
         let mut current = func;
@@ -535,6 +581,18 @@ impl Analyzer {
     fn leave_func(&mut self, saved: FuncId) {
         self.pop_frame();
         self.func = saved;
+    }
+
+    /// The module-scope binding caching the template object of the tagged template site
+    /// ending at `end`: every evaluation of a site passes the same object, distinct per site.
+    fn template_site(&mut self, end: u32) -> BindingId {
+        if let Some(&binding) = self.t.templates.get(&end) {
+            return binding;
+        }
+        let binding = self.new_binding(".template", BindKind::Var, MODULE);
+        self.t.funcs[MODULE].body_bindings.push(binding);
+        self.t.templates.insert(end, binding);
+        binding
     }
 
     fn new_binding(&mut self, name: &str, kind: BindKind, owner: FuncId) -> BindingId {
@@ -708,12 +766,30 @@ impl Analyzer {
         }
     }
 
-    fn resolve_super(&mut self, span: crate::token::Span) {
-        let class = self.frames.iter().rev().find_map(|frame| frame.class);
-        match class {
-            Some(binding) => {
-                self.use_binding(binding);
+    /// Resolves a `super` reference: the enclosing class and `this`. The operand of
+    /// `delete` (`deleting`) only evaluates `this` before it throws, so it needs no home
+    /// object and is valid in object-literal methods as well.
+    fn resolve_super(&mut self, span: crate::token::Span, deleting: bool) {
+        // The nearest class, unless an object literal method is nearer: `Some(None)`.
+        let home = self.frames.iter().rev().find_map(|frame| {
+            if frame.class.is_some() {
+                return Some(frame.class);
+            }
+            match frame.key {
+                FrameKey::Func(func) if self.t.funcs[func].kind == FuncKind::ObjectMethod => {
+                    Some(None)
+                }
+                _ => None,
+            }
+        });
+        match home {
+            Some(Some(class)) => {
+                self.use_binding(class);
                 self.resolve_this();
+            }
+            Some(None) if deleting => self.resolve_this(),
+            Some(None) => {
+                self.fail("'super' in an object literal method is not supported", span);
             }
             None => self.fail("'super' keyword unexpected here", span),
         }
@@ -1074,6 +1150,21 @@ impl Analyzer {
         self.push_frame(FrameKey::Block(BlockKey::Class(span_start)), ExportTarget::None);
         let inner = self.declare(name.unwrap_or(".class"), BindKind::ClassInner, false);
         self.frames.last_mut().expect("the class frame").class = Some(inner);
+        let (privates, private_fns) = self.declare_privates(span_start, members);
+        // Static private methods and accessors are installed on the class where it is
+        // created.
+        for member in members {
+            if let ClassMember::Method {
+                key: PropKey::Private(name),
+                is_static: true,
+                span,
+                ..
+            } = member
+            {
+                self.use_private(name);
+                self.use_binding(private_fns[&span.start]);
+            }
+        }
 
         let body = self.new_func(FuncKind::ClassBody, false, false);
         let saved = self.enter_func(body, ExportTarget::None);
@@ -1086,7 +1177,7 @@ impl Analyzer {
                 self.expr(key);
             }
         }
-        let ctor = self.constructor(members, derived);
+        let ctor = self.constructor(members, derived, &private_fns);
         for member in members {
             if let ClassMember::Method {
                 kind,
@@ -1099,6 +1190,9 @@ impl Analyzer {
                 ..
             } = member
             {
+                if let Some(&function) = private_fns.get(&span.start) {
+                    self.use_binding(function);
+                }
                 let kind = match (is_static, kind) {
                     (true, _) => FuncKind::StaticMethod,
                     (false, MethodKind::Method) => FuncKind::Method,
@@ -1138,8 +1232,12 @@ impl Analyzer {
                         value,
                         ..
                     } => {
-                        if let PropKey::Computed(key) = key {
-                            self.expr(key);
+                        match key {
+                            PropKey::Computed(key) => self.expr(key),
+                            PropKey::Private(name) => {
+                                self.use_private(name);
+                            }
+                            _ => {}
                         }
                         if let Some(value) = value {
                             self.expr(value);
@@ -1169,13 +1267,107 @@ impl Analyzer {
                 ctor,
                 static_init,
                 binding: inner,
+                privates,
+                private_fns,
             },
         );
     }
 
+    /// Declares the private names of class `members` in the class frame (class at
+    /// `span_start`), and a hidden binding for each private method or accessor function.
+    /// A name may be declared once, or as a getter and setter of the same placement.
+    fn declare_privates(
+        &mut self,
+        span_start: u32,
+        members: &[ClassMember],
+    ) -> (Vec<(Box<str>, BindingId)>, HashMap<u32, BindingId>) {
+        let mut privates: Vec<(Box<str>, BindingId)> = Vec::new();
+        // Each name's placement and the accessor halves declared so far (`None`: a field
+        // or method, which never pairs).
+        let mut declared: Vec<(Box<str>, bool, Option<MethodKind>, bool)> = Vec::new();
+        let mut private_fns = HashMap::new();
+        for member in members {
+            let (name, is_static, kind, span) = match member {
+                ClassMember::Field {
+                    key: PropKey::Private(name),
+                    is_static,
+                    span,
+                    ..
+                } => (name, *is_static, None, *span),
+                ClassMember::Method {
+                    key: PropKey::Private(name),
+                    is_static,
+                    kind,
+                    span,
+                    ..
+                } => (name, *is_static, Some(*kind), *span),
+                _ => continue,
+            };
+            if &**name == "constructor" {
+                self.fail("Classes may not have a private field named '#constructor'", span);
+            }
+            let accessor = kind.filter(|kind| *kind != MethodKind::Method);
+            match declared.iter_mut().find(|(known, ..)| **known == **name) {
+                Some((_, known_static, Some(half), paired))
+                    if *known_static == is_static
+                        && !*paired
+                        && accessor.is_some_and(|kind| kind != *half) =>
+                {
+                    *paired = true;
+                }
+                Some(_) => {
+                    self.fail(&format!("Identifier '#{name}' has already been declared"), span);
+                }
+                None => {
+                    declared.push((name.clone(), is_static, accessor, false));
+                    let brand = self.declare(&format!("#{name}"), BindKind::Hidden, false);
+                    privates.push((name.clone(), brand));
+                }
+            }
+            if kind.is_some() {
+                let function = self.new_binding(&format!("#{name}"), BindKind::Hidden, self.func);
+                self.t
+                    .blocks
+                    .entry(BlockKey::Class(span_start))
+                    .or_default()
+                    .push(function);
+                private_fns.insert(span.start, function);
+            }
+        }
+        (privates, private_fns)
+    }
+
+    /// Records a use of the private name `#name` (declared by an enclosing class) by the
+    /// current function, returning its binding.
+    fn use_private(&mut self, name: &str) -> Option<BindingId> {
+        let binding = self.lookup(&format!("#{name}"));
+        if let Some(binding) = binding {
+            self.use_binding(binding);
+        }
+        binding
+    }
+
+    /// Resolves the private reference `#name` at `span` (recorded under `key`).
+    fn resolve_private(&mut self, name: &str, key: u32, span: crate::token::Span) {
+        match self.use_private(name) {
+            Some(binding) => {
+                self.t.private_refs.insert(key, binding);
+            }
+            None => self.fail(
+                &format!("Private field '#{name}' must be declared in an enclosing class"),
+                span,
+            ),
+        }
+    }
+
     /// The constructor scope: instance field initializers first (they see neither the
     /// parameters nor the body's declarations), then the parameters and body.
-    fn constructor(&mut self, members: &[ClassMember], derived: bool) -> FuncId {
+    fn constructor(
+        &mut self,
+        members: &[ClassMember],
+        derived: bool,
+        private_fns: &HashMap<u32, BindingId>,
+    ) -> FuncId {
         let explicit = members.iter().find_map(|member| match member {
             ClassMember::Constructor { params, body, span } => Some((params, body, span)),
             _ => None,
@@ -1187,6 +1379,19 @@ impl Analyzer {
         }
         let saved = self.enter_func(func, ExportTarget::None);
         let (uses, bindings) = (self.uses.len(), self.t.bindings.len());
+        // Instance private methods and accessors are installed on each instance first.
+        for member in members {
+            if let ClassMember::Method {
+                key: PropKey::Private(name),
+                is_static: false,
+                span,
+                ..
+            } = member
+            {
+                self.use_private(name);
+                self.use_binding(private_fns[&span.start]);
+            }
+        }
         for member in members {
             if let ClassMember::Field {
                 key,
@@ -1197,7 +1402,10 @@ impl Analyzer {
             {
                 let name = match key {
                     PropKey::Ident(name) | PropKey::Str(name) => Some(attribute_name(name)),
-                    PropKey::Private(name) => Some(attribute_name(&format!("#{name}"))),
+                    PropKey::Private(name) => {
+                        self.use_private(name);
+                        None
+                    }
                     PropKey::Num(value) => Some(attribute_name(&number_key(*value))),
                     PropKey::Computed(key) => {
                         self.expr(key);
@@ -1401,6 +1609,7 @@ impl Analyzer {
                     self.declare_member(name, BindKind::Var, param);
                 }
                 self.stmts(body);
+                self.note_ns_members(func, param, span.start);
                 self.leave_func(saved);
             }
             Stmt::Import(_)
@@ -1620,6 +1829,32 @@ impl Analyzer {
         }
     }
 
+    /// Records the enum and namespace declarations namespace block `func` (parameter
+    /// `param`, declaration at `start`) exports, under both namespace bindings.
+    fn note_ns_members(&mut self, func: FuncId, param: BindingId, start: u32) {
+        let exports: Vec<(Box<str>, BindingId)> = self.t.funcs[func]
+            .body_bindings
+            .iter()
+            .filter(|&&binding| {
+                let entry = &self.t.bindings[binding];
+                entry.ns_mirror == Some(param)
+                    && matches!(entry.kind, BindKind::Enum | BindKind::Namespace)
+            })
+            .map(|&binding| (self.t.bindings[binding].name.clone(), binding))
+            .collect();
+        if exports.is_empty() {
+            return;
+        }
+        let outer = self.t.decls.get(&start).copied();
+        for namespace in outer.into_iter().chain([param]) {
+            self.t
+                .ns_members
+                .entry(namespace)
+                .or_default()
+                .extend(exports.iter().cloned());
+        }
+    }
+
     fn enum_decl(
         &mut self,
         name: &str,
@@ -1744,7 +1979,7 @@ impl Analyzer {
         {
             let name = match prop {
                 MemberProp::Ident(name) => Some(attribute_name(name)),
-                MemberProp::Private(name) => Some(attribute_name(&format!("#{name}"))),
+                MemberProp::Private(_) => None,
                 MemberProp::Computed(key) => literal_attribute_name(key),
             };
             if let Some(name) = name {
@@ -1789,7 +2024,7 @@ impl Analyzer {
                 }
             }
             Expr::This(_) => self.resolve_this(),
-            Expr::Super(span) => self.resolve_super(*span),
+            Expr::Super(span) => self.resolve_super(*span, false),
             Expr::Array(elems, _) => {
                 for elem in elems {
                     match elem {
@@ -1832,15 +2067,29 @@ impl Analyzer {
                     }
                 }
             }
-            Expr::Template { exprs, tag, .. } => {
+            Expr::Template { exprs, tag, span, .. } => {
                 if let Some(tag) = tag {
                     self.expr(tag);
+                    let site = self.template_site(span.end);
+                    self.use_binding(site);
                 }
                 for expr in exprs {
                     self.expr(expr);
                 }
             }
-            Expr::Unary { arg, .. } => self.expr(arg),
+            Expr::Unary { op, arg, .. } => {
+                if *op == UnaryOp::Delete
+                    && let Expr::Member { object, prop, .. } = &**arg
+                    && let Expr::Super(span) = &**object
+                {
+                    self.resolve_super(*span, true);
+                    if let MemberProp::Computed(key) = prop {
+                        self.expr(key);
+                    }
+                } else {
+                    self.expr(arg);
+                }
+            }
             Expr::Update { arg, .. } => self.member_write(arg),
             Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
                 self.expr(left);
@@ -1864,10 +2113,17 @@ impl Analyzer {
                 }
                 self.expr(right);
             }
-            Expr::Member { object, prop, .. } => {
+            Expr::Member { object, prop, span, .. } => {
                 self.expr(object);
-                if let MemberProp::Computed(key) = prop {
-                    self.expr(key);
+                match prop {
+                    MemberProp::Computed(key) => self.expr(key),
+                    MemberProp::Private(name) => {
+                        if matches!(**object, Expr::Super(_)) {
+                            self.fail("Unexpected private field", *span);
+                        }
+                        self.resolve_private(name, span.end, *span);
+                    }
+                    MemberProp::Ident(_) => {}
                 }
             }
             Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
@@ -1876,6 +2132,7 @@ impl Analyzer {
                     self.note_super_call();
                 }
                 self.args(args);
+                self.note_direct_eval(expr);
             }
             Expr::FuncExpr(func) => {
                 let named = func.name.is_some();
@@ -1929,7 +2186,10 @@ impl Analyzer {
                 }
             }
             Expr::OptionalChain(expr, _) | Expr::ImportCall(expr, _) => self.expr(expr),
-            Expr::PrivateIn { right, .. } => self.expr(right),
+            Expr::PrivateIn { name, right, span } => {
+                self.resolve_private(name, span.start, *span);
+                self.expr(right);
+            }
         }
     }
 
@@ -2152,14 +2412,12 @@ fn eval_enum(
             optional: false,
             ..
         } => {
-            let Expr::Ident(object, span) = object.as_ref() else {
-                return None;
-            };
-            if object.as_ref() == name {
+            if let Expr::Ident(object, _) = object.as_ref()
+                && object.as_ref() == name
+            {
                 known.get(member)?.clone()
             } else {
-                let binding = table.refs.get(&span.start)?;
-                table.const_enums.get(binding)?.get(member)?.clone()
+                table.const_enum_member(object, member)?.clone()
             }
         }
         Expr::Unary { op, arg, .. } => {

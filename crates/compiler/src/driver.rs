@@ -1117,6 +1117,8 @@ impl<'a> Compiler<'a> {
             framesize: unit.regs.framesize(),
             slot_names: unit.slot_names,
             docstring: unit.docstring,
+            js_length: 0,
+            js_source: None,
         };
         let (code, scratch) = unit.emit.finish(meta);
         self.scratch.put(scratch);

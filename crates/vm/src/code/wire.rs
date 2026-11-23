@@ -19,7 +19,7 @@ use objects::{BuiltinType, ErrArg, Exc, Gc, PyResult, Rt, dict, intern, string};
 
 use super::{
     BlockParts, BlockPositions, Code, Counters, NO_KWNAMES, Part, SiteState, Tops, build_block,
-    class_pattern, class_pattern_pair, class_pattern_value, function_spec, function_spec_value,
+    class_pattern, class_pattern_pair, function_spec, function_spec_value,
     intrinsic_value,
     set_frame_shape,
 };

@@ -6,6 +6,32 @@ use std::path::{Path, PathBuf};
 
 /// Compiles every library source and writes a sorted specifier-to-blob table for the VM loader.
 pub fn build(root: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let frontend = root.join("crates/ts");
+    println!("cargo:rerun-if-changed={}", frontend.display());
+    let mut sources = vec![frontend.join("Cargo.toml")];
+    let mut pending = vec![frontend.join("src")];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            } else {
+                sources.push(entry.path());
+            }
+        }
+    }
+    sources.sort_unstable();
+    let mut hashes = Vec::with_capacity(sources.len() * 16);
+    for path in sources {
+        let relative = path.strip_prefix(&frontend)?;
+        hashes.extend_from_slice(&compiler::cache::fnv1a64(relative.as_os_str().as_encoded_bytes()).to_le_bytes());
+        hashes.extend_from_slice(&compiler::cache::fnv1a64(&fs::read(path)?).to_le_bytes());
+    }
+    fs::write(
+        out.join("ts-codegen.hash"),
+        compiler::cache::fnv1a64(&hashes).to_le_bytes(),
+    )?;
+
     let library = root.join("lib/ts");
     let mut modules = Vec::new();
     for package in ["node", "internal"] {

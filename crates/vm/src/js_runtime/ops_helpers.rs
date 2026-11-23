@@ -365,6 +365,12 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
 
 /// `Function.prototype.toString` (a placeholder body; no source is kept).
 pub fn function_text(rt: &mut Rt, func: Value) -> PyResult<Value> {
+    if let Some(function) = Gc::<crate::function::Function>::exact(func)
+        && let Some((_, source)) = crate::code::js_function_metadata(super::vm_of(rt), function.code())?
+        && source.is_str()
+    {
+        return Ok(source);
+    }
     let key = name(rt, "__name__")?;
     let shown = match attribute::getattr_opt(rt, func, key)? {
         Some(n) if n.is_str() => Gc::<Str>::exact(n).map_or_else(String::new, rust_text),
@@ -909,6 +915,9 @@ pub fn instance_of_type(rt: &Rt, value: Value, ty: Gc<Type>) -> bool {
     if globals::is_object_ctor(rt, ctor) {
         return !primitive;
     }
+    if super::dynamic_source::is_function_ctor(rt, ctor) {
+        return !primitive && is_callable(rt, value);
+    }
     if primitive {
         return false;
     }
@@ -1246,6 +1255,9 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
         }
         if str_is(t, "length") {
             let code = func.code();
+            if let Some((length, _)) = crate::code::js_function_metadata(super::vm_of(rt), code)? {
+                return Ok(int_value(i64::from(length)));
+            }
             let hidden_this = usize::from(
                 code.has_flags(compiler::CodeFlags::JS_THIS)
                     || code.has_flags(compiler::CodeFlags::METHOD),

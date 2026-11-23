@@ -15,7 +15,6 @@
 //! directory (ADR 0033, 0079); importlib, `py_compile` and `compileall` share the files.
 use std::borrow::Cow;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1221,8 +1220,38 @@ pub fn compile_module(
     module: Option<&str>,
     options: &Options,
 ) -> PyResult<Blob> {
+    compile_cached(vm, path, filename, *options, None, |vm| {
+        let raw = fs::read(path).map_err(|error| import::os_error(&mut vm.rt, error, path))?;
+        // Compile-time warnings name the module, as `source_to_code(…, module=fullname)` does.
+        let module = match module {
+            Some(name) => string::from_str(&mut vm.rt, name)?,
+            None => Value::NONE,
+        };
+        compile_bytes(vm, &raw, filename, *options, module)
+    })
+}
+
+/// Caches a JS or TS unit separately from Python, invalidating it when TS lowering changes.
+pub(crate) fn compile_ts_module(
+    vm: &mut VmThread,
+    path: &Path,
+    filename: &str,
+    compile: impl FnOnce(&mut VmThread) -> PyResult<CodeUnit>,
+) -> PyResult<Blob> {
+    const CODEGEN: [u8; 8] = *include_bytes!(concat!(env!("OUT_DIR"), "/ts-codegen.hash"));
+    compile_cached(vm, path, filename, Options::default(), Some(CODEGEN), compile)
+}
+
+fn compile_cached(
+    vm: &mut VmThread,
+    path: &Path,
+    filename: &str,
+    options: Options,
+    ts_codegen: Option<[u8; 8]>,
+    compile: impl FnOnce(&mut VmThread) -> PyResult<CodeUnit>,
+) -> PyResult<Blob> {
     let entry = if *CACHE_ENABLED {
-        CacheEntry::new(vm, path, filename, *options)
+        CacheEntry::new(vm, path, filename, options, ts_codegen)
     } else {
         None
     };
@@ -1243,13 +1272,7 @@ pub fn compile_module(
         }
         bump(vm, &CACHE_MISSES);
     }
-    let raw = fs::read(path).map_err(|error| import::os_error(&mut vm.rt, error, path))?;
-    // Compile-time warnings name the module, as `source_to_code(…, module=fullname)` does.
-    let module = match module {
-        Some(name) => string::from_str(&mut vm.rt, name)?,
-        None => Value::NONE,
-    };
-    let unit = compile_bytes(vm, &raw, filename, *options, module)?;
+    let unit = compile(vm)?;
     if verbose {
         eprintln!("# code object from {}", path.display());
     }
@@ -1370,8 +1393,8 @@ struct CacheEntry {
     source_mtime: u32,
     /// The source's size, truncated to 32 bits.
     source_size: u32,
-    /// The code's file name, which a file without x2's trailer must also carry.
-    filename: Box<str>,
+    /// For Python only, the file name an importlib-written unit must carry.
+    importlib_filename: Option<Box<str>>,
     /// Where an entry may live, in lookup and write order.
     locations: Vec<PathBuf>,
     /// A standard-library module's entry in the user cache: written whatever
@@ -1399,7 +1422,13 @@ pub(crate) fn marshalled_unit(body: &[u8]) -> Option<(&[u8], &[u8])> {
 
 impl CacheEntry {
     /// The entry for `path`; `None` when the source cannot be stat'ed.
-    fn new(vm: &mut VmThread, path: &Path, filename: &str, options: Options) -> Option<Self> {
+    fn new(
+        vm: &mut VmThread,
+        path: &Path,
+        filename: &str,
+        options: Options,
+        ts_codegen: Option<[u8; 8]>,
+    ) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
         let canonical = fs::canonicalize(path).ok()?;
         let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -1413,16 +1442,22 @@ impl CacheEntry {
         key.extend_from_slice(&metadata.len().to_le_bytes());
         key.extend_from_slice(&modified.as_nanos().to_le_bytes());
         key.extend_from_slice(&options_bits.to_le_bytes());
-        for text in [canonical.as_os_str().as_bytes(), filename.as_bytes()] {
+        if let Some(fingerprint) = ts_codegen {
+            key.extend_from_slice(&fingerprint);
+        }
+        for text in [canonical.as_os_str().as_encoded_bytes(), filename.as_bytes()] {
             key.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
             key.extend_from_slice(text);
         }
         // `importlib.util.cache_from_source(path)`: the source's own stem, the tag, `.opt-N`
         // under `-O`, `.pyc`.
-        let stem = path.file_stem()?.to_string_lossy().into_owned();
-        let name = if options.optimize == 0 {
+        let name = if ts_codegen.is_some() {
+            format!("{}.{CACHE_TAG}.pyc", path.file_name()?.to_string_lossy())
+        } else if options.optimize == 0 {
+            let stem = path.file_stem()?.to_string_lossy();
             format!("{stem}.{CACHE_TAG}.pyc")
         } else {
+            let stem = path.file_stem()?.to_string_lossy();
             format!("{stem}.{CACHE_TAG}.opt-{}.pyc", options.optimize)
         };
         let mut locations = Vec::with_capacity(2);
@@ -1444,7 +1479,7 @@ impl CacheEntry {
                 locations.push(directory.join("__pycache__").join(&name));
             }
             if let Some(user) = USER_CACHE.as_deref() {
-                let hash = compiler::cache::fnv1a64(canonical.as_os_str().as_bytes());
+                let hash = compiler::cache::fnv1a64(canonical.as_os_str().as_encoded_bytes());
                 locations.push(user.join(format!("{hash:016x}-{name}")));
                 always_written = in_stdlib;
             }
@@ -1454,7 +1489,7 @@ impl CacheEntry {
             // The `.pyc` header keeps the low 32 bits, as importlib's `_pack_uint32`.
             source_mtime: u32::try_from(modified.as_secs() & 0xffff_ffff).ok()?,
             source_size: u32::try_from(metadata.len() & 0xffff_ffff).ok()?,
-            filename: filename.into(),
+            importlib_filename: ts_codegen.is_none().then(|| filename.into()),
             locations,
             always_written,
         })
@@ -1504,8 +1539,10 @@ impl CacheEntry {
             let usable = ours
                 || (trailer.is_empty()
                     && *head == header
-                    && gc::scratch(|| compiler::cache::decode(blob))
-                        .is_ok_and(|unit| unit.filename == self.filename));
+                    && self.importlib_filename.as_deref().is_some_and(|filename| {
+                        gc::scratch(|| compiler::cache::decode(blob))
+                            .is_ok_and(|unit| &*unit.filename == filename)
+                    }));
             if !usable {
                 return None;
             }

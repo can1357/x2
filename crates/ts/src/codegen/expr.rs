@@ -16,7 +16,7 @@ use compiler::opflags::{
     JS_OP_PREPARE_KEY, JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_TONUMERIC,
     JS_UNARY_TOSTRING, JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
 };
-use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite};
+use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic};
 
 use super::{Body, Callee, Cx, Storage, Val, number_constant, number_key};
 use crate::ast::{
@@ -2141,41 +2141,13 @@ impl<'a> Cx<'a> {
 
     // ── suspension ─────────────────────────────────────────────────────────────
 
-    /// The delegation loop of `await` and `yield*` over the newest temporary `delegate`;
-    /// the result replaces it.
-    pub(crate) fn delegate(&mut self, delegate: Reg) {
-        self.delegate_from(delegate, false);
-    }
-
     /// The `JavaScript` `await` loop over the newest temporary `delegate`, a promise from
-    /// `JsAwait`: [`Self::delegate`] whose first sent value is `undefined`, the token for
-    /// which the promise always suspends the frame (at least one job, even when settled).
+    /// `JsAwait`. Sending `undefined` guarantees at least one job even when settled.
     /// The delegated `YIELD` also tells an async generator's `await` from its `yield`.
     pub(crate) fn delegate_js(&mut self, delegate: Reg) {
-        self.delegate_from(delegate, true);
-    }
-
-    /// `R[delegate] = await R[value]`: `JsAwait` then [`Self::delegate_js`]. `delegate` is
-    /// the newest temporary (it may be `value` itself).
-    pub(crate) fn js_await(&mut self, value: Reg, delegate: Reg) {
-        self.call_with(Callee::Intrinsic(Intrinsic::JsAwait), &[value], delegate);
-        self.delegate_js(delegate);
-    }
-
-    /// Whether the unit being compiled is an `async function*`.
-    pub(crate) fn in_async_generator(&self) -> bool {
-        let scope = &self.t.funcs[self.func()];
-        scope.is_async && scope.is_generator
-    }
-
-    fn delegate_from(&mut self, delegate: Reg, js: bool) {
         let value = self.alloc();
         debug_assert_eq!(value.index(), delegate.index() + 1);
-        if js {
-            self.load_undefined(value);
-        } else {
-            self.e().ad(Op::LOAD_NONE, value, ());
-        }
+        self.load_undefined(value);
         let send = self.e().loop_label();
         let done = self.label();
         self.bind(send);
@@ -2190,6 +2162,18 @@ impl<'a> Cx<'a> {
         self.free_reg(value);
     }
 
+    /// `R[delegate] = await R[value]`, through the JS promise adapter.
+    pub(crate) fn js_await(&mut self, value: Reg, delegate: Reg) {
+        self.call_with(Callee::Intrinsic(Intrinsic::JsAwait), &[value], delegate);
+        self.delegate_js(delegate);
+    }
+
+    /// Whether the unit being compiled is an `async function*`.
+    pub(crate) fn in_async_generator(&self) -> bool {
+        let scope = &self.t.funcs[self.func()];
+        scope.is_async && scope.is_generator
+    }
+
     fn await_to(&mut self, arg: &'a Expr, dst: Reg) {
         let value = self.expr(arg);
         self.free(value);
@@ -2199,37 +2183,41 @@ impl<'a> Cx<'a> {
         self.free_reg(delegate);
     }
 
-    /// `yield* arg` in an `async function*`: each `{ value, done }` of the async iteration of
-    /// `arg` is awaited and its value yielded as is; what the `yield` receives is forwarded to
-    /// the inner iterator (`next(v)`, or through `JsControl(AsyncAbrupt)` its `throw(e)` /
-    /// `return(v)`). The expression gives the inner iterator's completion value; a forwarded
-    /// `return(v)` that completes the inner iterator returns from the generator.
-    fn async_yield_star(&mut self, arg: &'a Expr, dst: Reg) {
+    /// `yield* arg` forwards next, throw and return through JavaScript's iterator protocol.
+    fn yield_star(&mut self, arg: &'a Expr, dst: Reg) {
+        let asynchronous = self.in_async_generator();
         let mark = self.regs().top();
         let value = self.expr(arg);
         self.free(value);
         let iterator = self.alloc();
-        self.call_with(
-            Callee::Intrinsic(Intrinsic::JsGetAsyncIterator),
-            &[value.reg],
-            iterator,
-        );
+        if asynchronous {
+            self.call_with(
+                Callee::Intrinsic(Intrinsic::JsGetAsyncIterator),
+                &[value.reg],
+                iterator,
+            );
+        } else {
+            self.control(JsControlOp::YieldIterator, &[value.reg], iterator);
+        }
         let received = self.alloc();
         let returning = self.alloc();
         let exception = self.alloc();
         let result = self.alloc();
         self.load_undefined(received);
         let top = self.e().loop_label();
-        let resumed = self.label();
+        let resumed = self.e().loop_label();
         let abrupt = self.label();
         let returned = self.label();
         let item = self.label();
         let finished = self.label();
         self.bind(top);
         self.e().ad(Op::LOAD_BOOL, returning, Flags(0));
-        self.control(JsControlOp::AsyncNext, &[iterator, received], result);
+        let next = if asynchronous { JsControlOp::AsyncNext } else { JsControlOp::YieldNext };
+        self.control(next, &[iterator, received], result);
         self.bind(resumed);
-        self.js_await(result, result);
+        if asynchronous {
+            self.js_await(result, result);
+        }
         let done = self.alloc();
         self.control(JsControlOp::AsyncDone, &[result], done);
         self.e().ad(Op::BR_FALSE, done, item);
@@ -2237,10 +2225,11 @@ impl<'a> Cx<'a> {
         self.get_prop(result, result, "value");
         self.e().ad(Op::BR_TRUE, returning, returned);
         self.jump(finished);
-        // A forwarded `return(v)` completed the inner iterator: the generator returns its
-        // awaited value.
+        // A forwarded return completed the delegate, so it also completes this generator.
         self.bind(returned);
-        self.js_await(result, result);
+        if asynchronous {
+            self.js_await(result, result);
+        }
         self.control(JsControlOp::AsyncReturn, &[result], result);
         self.bind(item);
         self.get_prop(result, result, "value");
@@ -2250,7 +2239,8 @@ impl<'a> Cx<'a> {
         self.jump(top);
         self.bind(abrupt);
         self.control(JsControlOp::AsyncIsReturn, &[exception], returning);
-        self.control(JsControlOp::AsyncAbrupt, &[iterator, exception], result);
+        let forward = if asynchronous { JsControlOp::AsyncAbrupt } else { JsControlOp::YieldAbrupt };
+        self.control(forward, &[iterator, exception], result);
         self.jump(resumed);
         self.bind(finished);
         self.e().ad(Op::MOVE, dst, result);
@@ -2263,18 +2253,7 @@ impl<'a> Cx<'a> {
                 self.load_undefined(dst);
                 return;
             };
-            if self.in_async_generator() {
-                self.async_yield_star(arg, dst);
-                return;
-            }
-            let value = self.expr(arg);
-            self.free(value);
-            let iterator = self.alloc();
-            let site = self.e().iter_site(IterSite::YieldFrom);
-            self.e().adx(Op::GET_ITER, iterator, value.reg, site);
-            self.delegate(iterator);
-            self.e().ad(Op::MOVE, dst, iterator);
-            self.free_reg(iterator);
+            self.yield_star(arg, dst);
             return;
         }
         let value = match arg {

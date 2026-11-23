@@ -31,7 +31,8 @@
 //!
 //! Cases that need direct or indirect `eval` or the `Function` constructor are in `eval/`
 //! (`eval_and_function_constructor`), so the other partitions do not depend on them.
-//! `focused/` holds x2-authored `using` fixtures; they are not from upstream.
+//! `focused/` holds x2-authored `using`, BigInt and dynamic-source fixtures; they are not
+//! from upstream.
 //! `ts_wasm_e2e`'s `dquickts_language_fixtures` runs a subset of these fixtures.
 
 mod support;
@@ -506,7 +507,13 @@ fn language_compile_errors() {
     expect_syntax_errors("language_errors", &cases);
 }
 
-macro_rules! pending_fixture {
+macro_rules! fixture {
+    ($test:ident, $file:literal) => {
+        #[test]
+        fn $test() {
+            run_fixtures(&[$file], Expect::Ok);
+        }
+    };
     ($test:ident, $file:literal, $blocker:literal) => {
         #[test]
         #[ignore = $blocker]
@@ -516,16 +523,8 @@ macro_rules! pending_fixture {
     };
 }
 
-pending_fixture!(
-    typescript_expressions,
-    "ts/expressions.ts",
-    "tagged template raw strings"
-);
-pending_fixture!(
-    typescript_const_enums,
-    "ts/const-enums.ts",
-    "preserved function source and nested const enum aliases"
-);
+fixture!(typescript_expressions, "ts/expressions.ts");
+fixture!(typescript_const_enums, "ts/const-enums.ts");
 #[test]
 fn using_async_disposable_stack() {
     run_fixtures_in(
@@ -537,77 +536,25 @@ fn using_async_disposable_stack() {
         ],
     );
 }
-pending_fixture!(
-    builtin_function,
-    "builtin/function.js",
-    "Reflect.apply and bound constructors"
-);
-pending_fixture!(
-    builtin_array,
-    "builtin/array.js",
-    "nonconfigurable array index descriptors"
-);
-pending_fixture!(
-    builtin_string_append,
-    "builtin/string-append.js",
-    "computed super methods"
-);
-pending_fixture!(
+fixture!(builtin_function, "builtin/function.js");
+fixture!(builtin_array, "builtin/array.js");
+fixture!(builtin_string_append, "builtin/string-append.js");
+fixture!(
     builtin_math_number,
     "builtin/math-number.js",
-    "Math.sumPrecise"
+    "Number.toString uses V8's spelling for non-decimal radices"
 );
-pending_fixture!(
-    builtin_json,
-    "builtin/json.js",
-    "Proxy and Reflect.ownKeys in the duplicate-key assertions"
-);
-pending_fixture!(
-    builtin_regexp,
-    "builtin/regexp.js",
-    "regexp result index and descriptors"
-);
-pending_fixture!(
-    builtin_typed_array,
-    "builtin/typed-array.js",
-    "immutable ArrayBuffer methods"
-);
-pending_fixture!(
-    builtin_immutable_buffer,
-    "builtin/immutable-array-buffer.js",
-    "immutable ArrayBuffer methods"
-);
-pending_fixture!(
-    language_delete,
-    "language/delete.js",
-    "runtime errors for delete super properties"
-);
-pending_fixture!(
-    language_prototype,
-    "language/prototype.js",
-    "function prototype objects"
-);
-pending_fixture!(
-    language_class,
-    "language/class.js",
-    "computed super and accessor descriptors"
-);
-pending_fixture!(language_template, "language/template.js", "String.raw");
-pending_fixture!(
-    language_destructuring_spread,
-    "language/destructuring-spread.js",
-    "function length stops at the first default parameter"
-);
-pending_fixture!(
-    language_parse,
-    "language/parse.js",
-    "this binding for parenthesized optional property calls"
-);
-pending_fixture!(
-    language_for_in_proxy,
-    "loop/for-in-proxy.js",
-    "missing Proxy"
-);
+fixture!(builtin_json, "builtin/json.js");
+fixture!(builtin_regexp, "builtin/regexp.js");
+fixture!(builtin_typed_array, "builtin/typed-array.js");
+fixture!(builtin_immutable_buffer, "builtin/immutable-array-buffer.js");
+fixture!(language_delete, "language/delete.js");
+fixture!(language_prototype, "language/prototype.js");
+fixture!(language_class, "language/class.js");
+fixture!(language_template, "language/template.js");
+fixture!(language_destructuring_spread, "language/destructuring-spread.js");
+fixture!(language_parse, "language/parse.js");
+fixture!(language_for_in_proxy, "loop/for-in-proxy.js");
 
 #[test]
 #[ignore = "the frontend deliberately supports TypeScript import-equals in modules"]
@@ -622,26 +569,40 @@ fn typescript_rejects_import_equals() {
     );
 }
 
-/// The upstream cases that need direct or indirect `eval` or the `Function` constructor.
+/// The upstream cases that need direct or indirect `eval` or the `Function` constructor,
+/// and x2's own dynamic-source fixture (syntax errors, shadowed `eval`, captures,
+/// completion values, global code, `Function`).
 #[test]
-#[ignore = "direct and indirect eval and Function source compilation are not implemented"]
 fn eval_and_function_constructor() {
     run_fixtures(
         &[
             "eval/ts-enum-block-scope.ts",
             "eval/ts-direct-eval-is-javascript.ts",
             "eval/using-scopes-eval.js",
-            "eval/closure-arrow-function.js",
             "eval/closure-eval.js",
             "eval/language-function-expr-name.js",
             "eval/language-parse-arrow-function.js",
-            "eval/language-many-bindings.js",
             "eval/builtin-eval.js",
             "eval/builtin-function-constructor.js",
             "eval/builtin-string-nul.js",
             "eval/builtin-regexp-nul.js",
-            "eval/builtin-immutable-array-buffer.js",
+            "focused/dynamic-source.js",
         ],
         Expect::Ok,
     );
 }
+fixture!(
+    eval_arrow_function,
+    "eval/closure-arrow-function.js",
+    "new.target and super in object literal methods"
+);
+fixture!(
+    eval_many_bindings,
+    "eval/language-many-bindings.js",
+    "non-strict code: `with` and direct eval `var` declarations in the caller's scope"
+);
+fixture!(
+    eval_immutable_array_buffer,
+    "eval/builtin-immutable-array-buffer.js",
+    "non-strict Function code: a failed element assignment is silent"
+);

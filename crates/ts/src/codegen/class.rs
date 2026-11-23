@@ -18,14 +18,15 @@
 //! `super(…)` and `super.m(…)` load `super`, the class (the inner name binding, captured
 //! as a cell) and `this` into a three-slot window for `LOAD_SUPER_METHOD`/`LOAD_SUPER_ATTR`
 //! in their two-argument form, so lookups follow the real MRO for `JavaScript` and Python
-//! base classes alike.
+//! base classes alike. A computed `super[k]` calls `super(class, this)` and reads the key
+//! from that proxy.
 
 use abi::Op;
 use compiler::build::{Count, Flags, Reg};
-use compiler::opflags::{JS_BR_CMP_SEQ, SUPER_TWO_ARGS};
+use compiler::opflags::{JS_BR_CMP_SEQ, JsPrivateOp, RAISE_EXC, RAISE_JS, SUPER_TWO_ARGS};
 use compiler::{Constant, Intrinsic};
 
-use super::expr::{Item, prop_name, static_key};
+use super::expr::{Item, Key, prop_name, static_key};
 use super::{Body, Callee, ClassRef, Cx, Storage};
 use crate::ast::{
     CallArg, ClassExpr, ClassMember, Expr, MemberProp, MethodKind, Param, PropKey, Span, Stmt,
@@ -47,7 +48,7 @@ impl<'a> Cx<'a> {
     /// Creates `class` into `dst` and binds its inner name.
     pub(crate) fn class_to(&mut self, class: ClassRef<'a>, dst: Reg) {
         let t = self.t;
-        let Some(info) = t.classes.get(&class.span.start).copied() else {
+        let Some(info) = t.classes.get(&class.span.start) else {
             self.fail("internal error: unanalyzed class", class.span);
             return;
         };
@@ -58,13 +59,21 @@ impl<'a> Cx<'a> {
             reg
         });
         self.enter_block(BlockKey::Class(class.span.start), &[]);
+        // Every evaluation of the class makes new private names.
+        for (name, binding) in &info.privates {
+            let value = self.alloc();
+            self.load_str(value, &format!("#{name}"));
+            self.private_op(JsPrivateOp::Name, &[value], value);
+            self.store_binding(*binding, value);
+            self.free_reg(value);
+        }
         self.classes.push(info.binding);
         let mut window = self.regs().open_call();
         let callee = window.callee();
         let site = self.e().global_site("__build_class__");
         self.e().ad(Op::LOAD_BUILD_CLASS, callee, site);
         let body = self.regs().call_arg(&mut window);
-        self.make_function(info.body, class.name, Body::ClassBody(class), body, class.span.line);
+        self.make_function(info.body, class.name, Body::ClassBody(class), body, class.span);
         let name = self.regs().call_arg(&mut window);
         self.load_str(name, class.name);
         if let Some(base) = base {
@@ -77,6 +86,19 @@ impl<'a> Cx<'a> {
         self.e().abcx(Op::CALL, dst, start, count, site);
         self.regs().close_call(window);
         self.store_binding(info.binding, dst);
+        for member in class.members {
+            if let ClassMember::Method {
+                key: PropKey::Private(name),
+                kind,
+                is_static: true,
+                span,
+                ..
+            } = member
+            {
+                self.set_loc(*span);
+                self.define_private_method(class, dst, name, *kind, span.start);
+            }
+        }
         if let Some(static_init) = info.static_init {
             let function = self.alloc();
             self.make_function(
@@ -84,7 +106,7 @@ impl<'a> Cx<'a> {
                 "<static_initializer>",
                 Body::StaticInit(class),
                 function,
-                class.span.line,
+                class.span,
             );
             let result = self.alloc();
             self.call_with(Callee::Reg(function), &[dst], result);
@@ -107,7 +129,7 @@ impl<'a> Cx<'a> {
     )]
     pub(crate) fn class_body(&mut self, class: ClassRef<'a>) {
         let t = self.t;
-        let info = t.classes[&class.span.start];
+        let info = &t.classes[&class.span.start];
 
         // type_new sizes inline instance storage from this tuple and the tuples of its
         // bases. Dynamic keys remain ordinary writes and may grow the instance dict.
@@ -138,12 +160,26 @@ impl<'a> Cx<'a> {
                 continue;
             };
             self.set_loc(*span);
+            if let PropKey::Private(private) = key {
+                // The function the class installs under its private name.
+                let label = match kind {
+                    MethodKind::Method => format!("#{private}"),
+                    MethodKind::Get => format!("get #{private}"),
+                    MethodKind::Set => format!("set #{private}"),
+                };
+                let value = self.alloc();
+                let func = t.func_of[&span.start];
+                self.make_function(func, &label, Body::Function { params, body }, value, *span);
+                self.store_binding(info.private_fns[&span.start], value);
+                self.free_reg(value);
+                continue;
+            }
             let name = static_key(key);
             if *kind == MethodKind::Method {
                 let func = t.func_of[&span.start];
                 let value = self.alloc();
                 let label = name.as_deref().unwrap_or("<computed>");
-                self.make_function(func, label, Body::Function { params, body }, value, span.line);
+                self.make_function(func, label, Body::Function { params, body }, value, *span);
                 if *is_static {
                     self.wrap_static(func, value);
                 }
@@ -164,14 +200,17 @@ impl<'a> Cx<'a> {
                 None => (None, Some(member)),
             };
             let pair = self.regs().reserve(2);
-            for (slot, accessor) in [(pair, getter), (pair.offset(1), setter)] {
+            for (slot, accessor, prefix) in [(pair, getter, "get"), (pair.offset(1), setter, "set")] {
                 match accessor {
                     Some(ClassMember::Method {
                         params, body, span, ..
                     }) => {
                         let func = t.func_of[&span.start];
-                        let label = name.as_deref().unwrap_or("<computed>");
-                        self.make_function(func, label, Body::Function { params, body }, slot, span.line);
+                        let label = match &name {
+                            Some(name) => format!("{prefix} {name}"),
+                            None => "<computed>".into(),
+                        };
+                        self.make_function(func, &label, Body::Function { params, body }, slot, *span);
                     }
                     _ => {
                         self.e().ad(Op::LOAD_NONE, slot, ());
@@ -190,7 +229,7 @@ impl<'a> Cx<'a> {
             }
             _ => None,
         });
-        let line = explicit.map_or(class.span.line, |(_, _, span)| span.line);
+        let span = explicit.map_or(class.span, |(_, _, span)| span);
         let init = self.alloc();
         self.make_function(
             info.ctor,
@@ -200,7 +239,7 @@ impl<'a> Cx<'a> {
                 explicit: explicit.map(|(params, body, _)| (params, body)),
             },
             init,
-            line,
+            span,
         );
         let name = self.e().name("__init__");
         self.e().ad(Op::STORE_NAME, init, name);
@@ -345,6 +384,33 @@ impl<'a> Cx<'a> {
             self.free(object);
             self.free_reg(undefined);
         }
+        let private_methods = class.members.iter().any(|member| {
+            matches!(
+                member,
+                ClassMember::Method {
+                    key: PropKey::Private(_),
+                    is_static: false,
+                    ..
+                }
+            )
+        });
+        if private_methods {
+            let object = self.load_binding(this);
+            for member in class.members {
+                if let ClassMember::Method {
+                    key: PropKey::Private(name),
+                    kind,
+                    is_static: false,
+                    span,
+                    ..
+                } = member
+                {
+                    self.set_loc(*span);
+                    self.define_private_method(class, object.reg, name, *kind, span.start);
+                }
+            }
+            self.free(object);
+        }
         for member in class.members {
             if let ClassMember::Field {
                 key,
@@ -354,7 +420,7 @@ impl<'a> Cx<'a> {
             } = member
             {
                 self.set_loc(*span);
-                self.init_field(this, key, value.as_ref());
+                self.init_field(class, this, key, value.as_ref());
             }
         }
         let t = self.t;
@@ -370,8 +436,47 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Defines field `key` on `this` from `value` (or `undefined`).
-    fn init_field(&mut self, this: BindingId, key: &'a PropKey, value: Option<&'a Expr>) {
+    /// The binding holding the private name `#name` that `class` declares.
+    fn private_binding(&self, class: ClassRef<'a>, name: &str) -> BindingId {
+        self.t.classes[&class.span.start]
+            .privates
+            .iter()
+            .find_map(|(declared, binding)| (**declared == *name).then_some(*binding))
+            .expect("scope analysis declares every private name of the class")
+    }
+
+    /// Installs the private method or accessor `#name` of `class` (`kind`, the member at
+    /// `start`) on `R[object]`: an instance, or the class for a static one.
+    fn define_private_method(
+        &mut self,
+        class: ClassRef<'a>,
+        object: Reg,
+        name: &str,
+        kind: MethodKind,
+        start: u32,
+    ) {
+        let brand = self.load_binding(self.private_binding(class, name));
+        let function = self.load_binding(self.t.classes[&class.span.start].private_fns[&start]);
+        let op = match kind {
+            MethodKind::Method => JsPrivateOp::Method,
+            MethodKind::Get => JsPrivateOp::Getter,
+            MethodKind::Set => JsPrivateOp::Setter,
+        };
+        let result = self.alloc();
+        self.private_op(op, &[object, brand.reg, function.reg], result);
+        self.free_reg(result);
+        self.free(function);
+        self.free(brand);
+    }
+
+    /// Defines field `key` of `class` on `this` from `value` (or `undefined`).
+    fn init_field(
+        &mut self,
+        class: ClassRef<'a>,
+        this: BindingId,
+        key: &'a PropKey,
+        value: Option<&'a Expr>,
+    ) {
         let computed = match key {
             PropKey::Computed(key) => Some(self.expr(key)),
             _ => None,
@@ -382,9 +487,16 @@ impl<'a> Cx<'a> {
             None => self.load_undefined(item),
         }
         let object = self.load_binding(this);
-        match computed {
-            Some(key) => self.set_elem(item, object.reg, key.reg),
-            None => {
+        match (computed, key) {
+            (Some(key), _) => self.set_elem(item, object.reg, key.reg),
+            (None, PropKey::Private(name)) => {
+                let brand = self.load_binding(self.private_binding(class, name));
+                let result = self.alloc();
+                self.private_op(JsPrivateOp::Field, &[object.reg, brand.reg, item], result);
+                self.free_reg(result);
+                self.free(brand);
+            }
+            (None, _) => {
                 let name = static_key(key).unwrap_or_default();
                 self.set_prop(item, object.reg, &name);
             }
@@ -412,7 +524,7 @@ impl<'a> Cx<'a> {
                     span,
                 } => {
                     self.set_loc(*span);
-                    self.init_field(this, key, value.as_ref());
+                    self.init_field(class, this, key, value.as_ref());
                 }
                 ClassMember::StaticBlock(body, span) => {
                     self.set_loc(*span);
@@ -431,6 +543,15 @@ impl<'a> Cx<'a> {
         let start = self.alloc();
         self.load_global(start, "super");
         let class = self.alloc();
+        let object = self.alloc();
+        self.super_operands(class, object, span, initial);
+        self.regs().release_to(start);
+        start
+    }
+
+    /// Loads the class `super` looks past into `R[class]` and the receiver (`initial`, else
+    /// `this`) into `R[object]`.
+    fn super_operands(&mut self, class: Reg, object: Reg, span: Span, initial: Option<Reg>) {
         match self.classes.last().copied() {
             Some(binding) => self.load_binding_to(binding, class),
             None => {
@@ -438,7 +559,6 @@ impl<'a> Cx<'a> {
                 self.load_undefined(class);
             }
         }
-        let object = self.alloc();
         if let Some(initial) = initial {
             self.e().ad(Op::MOVE, object, initial);
         } else {
@@ -447,20 +567,61 @@ impl<'a> Cx<'a> {
                 None => self.load_undefined(object),
             }
         }
-        self.regs().release_to(start);
-        start
     }
 
-    /// The attribute name of a `super` member.
-    fn super_name(&mut self, prop: &MemberProp, span: Span) -> Option<String> {
-        match prop {
-            MemberProp::Ident(name) => Some(name.to_string()),
-            MemberProp::Private(name) => Some(format!("#{name}")),
-            MemberProp::Computed(_) => {
-                self.fail("computed 'super' member access is not supported", span);
-                None
+    /// `R[dst]` = `super[key]` (the method bound): stages the class and the receiver
+    /// (`initial`, else `this`), evaluates `key`, then reads it from `super(class, this)`.
+    fn super_elem_to(&mut self, key: &'a Expr, dst: Reg, span: Span, initial: Option<Reg>) {
+        let operands = self.regs().reserve(2);
+        self.super_operands(operands, operands.offset(1), span, initial);
+        let key = self.expr(key);
+        self.super_elem_with(dst, operands, key.reg);
+        self.free(key);
+        self.regs().release_to(operands);
+    }
+
+    /// `R[dst]` = `super(R[operands], R[operands + 1])[R[key]]`.
+    fn super_elem_with(&mut self, dst: Reg, operands: Reg, key: Reg) {
+        let proxy = self.alloc();
+        self.call_with(Callee::Global("super"), &[operands, operands.offset(1)], proxy);
+        self.get_elem(dst, proxy, key);
+        self.free_reg(proxy);
+    }
+
+    /// Reads the `super` member `key` for a compound assignment or update whose receiver
+    /// (`this`) is already in `R[object]`.
+    pub(crate) fn super_get(&mut self, dst: Reg, object: Reg, key: &Key<'_>, span: Span) {
+        match key {
+            Key::Name(name) => self.super_attr(dst, name, span, Some(object)),
+            Key::Reg(key) => {
+                let operands = self.regs().reserve(2);
+                self.super_operands(operands, operands.offset(1), span, Some(object));
+                self.super_elem_with(dst, operands, key.reg);
+                self.regs().release_to(operands);
             }
+            Key::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
         }
+    }
+
+    /// `delete super.prop`, `delete super[key]`: evaluates `this` and the key, then throws
+    /// a `ReferenceError` (a super reference is never deletable).
+    pub(crate) fn delete_super(&mut self, prop: &'a MemberProp, span: Span) {
+        let location = self.set_loc(span);
+        let error = self.alloc();
+        if let Some(binding) = self.t.this_of(self.func()) {
+            self.load_binding_to(binding, error);
+        }
+        if let MemberProp::Computed(key) = prop {
+            self.expr_discard(key);
+        }
+        let args = self.regs().reserve(2);
+        self.load_global(args, "ReferenceError");
+        self.load_str(args.offset(1), "Unsupported reference to 'super'");
+        self.call_with(Callee::Intrinsic(Intrinsic::JsNew), &[args, args.offset(1)], error);
+        self.regs().release_to(args);
+        self.e().abc(Op::RAISE, error, error, Flags(RAISE_EXC | RAISE_JS));
+        self.free_reg(error);
+        self.e().set_location(location);
     }
 
     /// `R[dst]` = `super(class, this).name` (the method bound, for a spread call).
@@ -621,8 +782,18 @@ impl<'a> Cx<'a> {
         span: Span,
     ) {
         let location = self.set_loc(span);
-        if let Some(name) = self.super_name(prop, span) {
-            self.super_call_items(&name, items, dst, span, None);
+        match prop {
+            MemberProp::Ident(name) => self.super_call_items(name, items, dst, span, None),
+            MemberProp::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
+            MemberProp::Computed(key) => {
+                let function = self.alloc();
+                self.super_elem_to(key, function, span, None);
+                let window = self.regs().open_call();
+                let callee = window.callee();
+                self.e().ad(Op::MOVE, callee, function);
+                self.finish_plain_call(window, items, dst);
+                self.free_reg(function);
+            }
         }
         self.e().set_location(location);
     }
@@ -630,9 +801,10 @@ impl<'a> Cx<'a> {
     /// `super.prop` as a value.
     pub(crate) fn super_prop_to(&mut self, prop: &'a MemberProp, dst: Reg, span: Span) {
         let location = self.set_loc(span);
-        match self.super_name(prop, span) {
-            Some(name) => self.super_attr(dst, &name, span, None),
-            None => self.load_undefined(dst),
+        match prop {
+            MemberProp::Ident(name) => self.super_attr(dst, name, span, None),
+            MemberProp::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
+            MemberProp::Computed(key) => self.super_elem_to(key, dst, span, None),
         }
         self.e().set_location(location);
     }
@@ -654,6 +826,7 @@ fn accessor_pair<'a>(
             ..
         } = member
             && *member_static == is_static
+            && !matches!(key, PropKey::Private(_))
             && static_key(key).as_deref() == Some(name)
         {
             match kind {

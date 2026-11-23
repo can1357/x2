@@ -31,7 +31,7 @@ use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
 use frontend::hash::IndexTable;
 
 use crate::code::{
-    CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, IterSite,
+    CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, Int, IterSite,
     LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
 };
 use crate::flow::{Flow, SlotSet, merge};
@@ -85,6 +85,10 @@ pub struct UnitMeta {
     pub slot_names: Vec<NameIdx>,
     /// Docstring constant of a function.
     pub docstring: Option<ConstIdx>,
+    /// Number of JavaScript parameters preceding the first default or rest parameter.
+    pub js_length: u32,
+    /// Original JavaScript function source, if this unit originates in a function expression.
+    pub js_source: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -937,14 +941,25 @@ impl Emitter {
         loops.sort_unstable();
         loops.dedup();
         let framesize = meta.framesize.max(self.extent).max(meta.nlocals);
-        let (consts, children) = self.consts.into_parts();
+        let (mut consts, children) = self.consts.into_parts();
         let (names, name_index) = self.names.into_parts();
+        let mut flags = meta.flags;
+        if flags.contains(CodeFlags::JS) {
+            let length = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
+            consts.push(Constant::Int(Int::Small(i64::from(meta.js_length))));
+            let source = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
+            consts.push(meta.js_source.map_or(Constant::None, |source| {
+                Constant::Str(frontend::ast::PyString::from_utf8(source.into()))
+            }));
+            consts.push(Constant::Tuple(Box::new([length, source])));
+            flags.insert(CodeFlags::JS_FUNCTION_METADATA);
+        }
         let unit = CodeUnit {
             name: meta.name,
             qualname: meta.qualname,
             filename: meta.filename,
             first_line: meta.first_line,
-            flags: meta.flags,
+            flags,
             argcount: meta.argcount,
             posonly: meta.posonly,
             kwonly: meta.kwonly,
@@ -1618,6 +1633,8 @@ mod tests {
             framesize: 0,
             slot_names: Vec::new(),
             docstring: None,
+            js_length: 0,
+            js_source: None,
         })
         .0
     }

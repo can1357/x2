@@ -914,7 +914,8 @@ impl<'a> Cx<'a> {
 
     /// The source text `Function.prototype.toString` shows for a unit with `body` and
     /// `span`: a function's or arrow's own text as parsed, a constructor's class text;
-    /// `None` for module, class body, static initializer and namespace code.
+    /// `None` for module, class body, static initializer and namespace code and for
+    /// synthetic units without source (an empty `span`, like eval code's).
     fn js_source(&self, body: Body<'a>, span: Span) -> Option<Box<str>> {
         let span = match body {
             Body::Function { .. } | Body::Arrow { .. } => span,
@@ -925,6 +926,7 @@ impl<'a> Cx<'a> {
         };
         self.source
             .get(span.start as usize..span.end as usize)
+            .filter(|text| !text.is_empty())
             .map(Into::into)
     }
 
@@ -1059,18 +1061,34 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Calls `Intrinsic::JsImport` for `specifier` into `dst`.
+    /// Calls `Intrinsic::JsImport` for `specifier` into `dst`. A module with a top-level
+    /// await passes `true` as the third argument and awaits the promise it gets: the
+    /// dependency's evaluation is left pending instead of waited for, and the delegation
+    /// (Python `await` semantics, first sent value `None`) suspends only while that
+    /// evaluation is pending, so a dependency without a pending top-level await costs no
+    /// job.
     pub(crate) fn import_module(&mut self, specifier: &str, dst: Reg) {
-        let args = self.regs().reserve(2);
+        let scope = &self.t.funcs[self.func()];
+        let awaits = scope.kind == FuncKind::Module && scope.is_async;
+        let target = if awaits { self.alloc() } else { dst };
+        let args = self.regs().reserve(if awaits { 3 } else { 2 });
         self.load_str(args, specifier);
         let filename = self.filename;
         self.load_str(args.offset(1), filename);
-        self.call_with(
-            Callee::Intrinsic(Intrinsic::JsImport),
-            &[args, args.offset(1)],
-            dst,
-        );
+        let regs = [args, args.offset(1), args.offset(2)];
+        let count = if awaits {
+            self.e().ad(Op::LOAD_BOOL, args.offset(2), Flags(1));
+            3
+        } else {
+            2
+        };
+        self.call_with(Callee::Intrinsic(Intrinsic::JsImport), &regs[..count], target);
         self.regs().release_to(args);
+        if awaits {
+            self.delegate(target);
+            self.e().ad(Op::MOVE, dst, target);
+            self.free_reg(target);
+        }
     }
 }
 

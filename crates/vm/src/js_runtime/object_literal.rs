@@ -5,6 +5,7 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::runtime::{is_lazy_import, try_rooted};
 use objects::string::{self, Str};
+use objects::typeobj::Type;
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
 
 use super::{
@@ -249,6 +250,21 @@ fn define_property(rt: &mut Rt, object: Value, key: Value, value: Value, flags: 
             })?
         };
         function::set_field(vm_of(rt), function, FunctionField::Name, key_name);
+    }
+    if flags == 4
+        && let Some(class) = Gc::<Type>::downcast(value)
+        && super::class_prototype::uses_class_prototype_protocol(rt, value)
+    {
+        let name_key = name(rt, "name")?;
+        let text = Gc::<Str>::exact(name_key).expect("interned name");
+        if objects::mro::own_attribute(class, text).is_none() {
+            let inferred = if super::symbols::is_symbol_value(key) {
+                super::symbols::function_name(rt, key)?
+            } else {
+                key
+            };
+            objects::typeops::type_setattr(rt, class, name_key, Some(inferred))?;
+        }
     }
     let target = Gc::<Dict>::downcast(object).expect("object definition target is a dict");
     if kind == 0 {

@@ -1,5 +1,8 @@
 //! The embedded TypeScript library and its per-interpreter module cache.
 
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
 use abi::Value;
 use compiler::cache::Blob;
 use objects::dict::{self, Dict};
@@ -15,6 +18,20 @@ static LIBRARY: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/tslib.rs"
 
 static LOADED: StateKey = StateKey::new("js.library");
 static BUFFER_CODECS: StateKey = StateKey::new("js.library.buffer_codecs");
+static OVERRIDE: LazyLock<Option<PathBuf>> =
+    LazyLock::new(|| std::env::var_os("X2_TS_LIB").map(PathBuf::from));
+
+/// Whether the embedded registry contains an exact specifier.
+pub(super) fn contains(specifier: &str) -> bool {
+    LIBRARY.binary_search_by_key(&specifier, |&(name, _)| name).is_ok()
+}
+
+/// Canonical `node:` name for an installed bare Node module.
+pub(super) fn bare_node_specifier(specifier: &str) -> Option<&'static str> {
+    LIBRARY.iter().find_map(|&(name, _)| {
+        (name.strip_prefix("node:") == Some(specifier)).then_some(name)
+    })
+}
 
 /// Returns the native codec dictionary shared by self-hosted buffer modules.
 pub(super) fn buffer_codecs(vm: &mut VmThread) -> PyResult<Value> {
@@ -45,10 +62,19 @@ pub(super) fn load(vm: &mut VmThread, specifier: &str) -> PyResult<Value> {
         return Ok(value);
     }
 
-    let blob = Blob::from_static(LIBRARY[index].1).map_err(|error| {
-        vm.rt.raise(Exc::SystemError, format_args!("{specifier}: invalid embedded code: {error}"))
-    })?;
-    let code = vm.load_blob(blob)?;
+    let override_path = OVERRIDE.as_deref().and_then(|root| {
+        let (package, suffix) = specifier.split_once(':')?;
+        let path = root.join(package).join(format!("{suffix}.ts"));
+        path.is_file().then_some(path)
+    });
+    let code = if let Some(path) = override_path {
+        import::compile_ts_file(vm, &path, specifier)?
+    } else {
+        let blob = Blob::from_static(LIBRARY[index].1).map_err(|error| {
+            vm.rt.raise(Exc::SystemError, format_args!("{specifier}: invalid embedded code: {error}"))
+        })?;
+        vm.load_blob(blob)?
+    };
     let object = module::new(&mut vm.rt, key)?;
     let namespace = module::namespace(object);
     let file = vm.rt.name(Name::File);

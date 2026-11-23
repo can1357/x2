@@ -1,0 +1,246 @@
+//! Source compiled at run time: the global `eval`, direct eval calls and the `Function`
+//! constructor.
+//!
+//! The compiler front end ([`ts::dynamic`]) turns the source into the body of a function
+//! nested in its environment; this module creates that function with the environment
+//! cells it selects as its closure and calls it, returning the completion value.
+//!
+//! - A direct `eval(…)` call compiles to `Intrinsic::JsDirectEval(callee, env, …args)`
+//!   ([`DIRECT_EVAL`]): when `callee` is this realm's `eval`, the code runs with the
+//!   caller's globals and the cells of `env` (the call site's described environment and
+//!   cells), so it reads and writes the caller's bindings, `this`, `arguments` and `super`;
+//!   otherwise `callee(…args)` is an ordinary call.
+//! - `eval(x)` called any other way is indirect: the code runs in the global environment
+//!   (the JS globals dict, `this` the global object). Its non-strict top-level `var` and
+//!   function declarations are properties of the global object.
+//! - `Function(p1, …, pn, body)` (with or without `new`) compiles
+//!   `function anonymous(p1,…,pn\n) {\nbody\n}` in the global environment.
+//!
+//! A string argument that does not compile throws a JS `SyntaxError`; a non-string `eval`
+//! argument is returned unchanged.
+
+use abi::{FUNC_SLOT, Value};
+use objects::dict::{self, Dict};
+use objects::string::Str;
+use objects::tuple::{self, Tuple};
+use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, typeops};
+
+use super::ops_helpers::to_text;
+use super::properties::{self, Attributes};
+use super::{
+    JS_BUILTINS_KEY, JS_FUNCTION_PROTO_KEY, add_natives, lazy_globals, name, put, rust_text,
+    state_rt, syntax_error, type_namespace, type_rt, vm_of,
+};
+use crate::function::{self, FunctionField};
+use crate::registry::{StateKey, TypeKey};
+use crate::state::VmThread;
+
+/// The realm's `eval` function, which makes a call of it direct.
+static JS_EVAL_KEY: StateKey = StateKey::new("js.eval");
+/// `Function` (the constructor class).
+static JS_FUNCTION_CTOR: TypeKey = TypeKey::new("js.Function");
+
+/// `Intrinsic::JsDirectEval`: `js_direct_eval(callee, env, *args)`.
+pub(super) static DIRECT_EVAL: MethodDef = MethodDef::method(
+    "_js_direct_eval",
+    NativeFn::Positional {
+        min: 2,
+        max: NativeFn::VARARGS,
+        f: direct_eval,
+    },
+);
+
+static GLOBAL_FUNCTIONS: &[MethodDef] = &[MethodDef::method(
+    "eval",
+    NativeFn::Positional {
+        min: 0,
+        max: NativeFn::VARARGS,
+        f: indirect_eval,
+    },
+)];
+
+static FUNCTION_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Positional {
+    min: 0,
+    max: NativeFn::VARARGS,
+    f: function_new,
+})];
+
+/// Adds `eval` and `Function` to the JS globals; `Function.prototype` is the shared
+/// prototype of functions, whose `constructor` is `Function`.
+pub(super) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
+    let rt = &mut vm.rt;
+    add_natives(rt, globals, GLOBAL_FUNCTIONS)?;
+    let key = name(rt, "eval")?;
+    let eval = dict::lookup(rt, globals, key)?.expect("eval was just added");
+    vm_of(rt).set_state(&JS_EVAL_KEY, eval);
+
+    let base = rt.ty(BuiltinType::Object);
+    let ty = typeops::new_static_type(
+        rt,
+        &typeops::StaticTypeSpec {
+            name: "Function",
+            module: "js",
+            doc: None,
+            layout: base.layout(),
+            flags: TypeFlags::NONE,
+            methods: FUNCTION_METHODS,
+        },
+        &[base],
+    )?;
+    vm_of(rt).register_type(&JS_FUNCTION_CTOR, ty);
+    let class = ty.value(rt);
+    let proto = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
+    put(rt, type_namespace(ty), "prototype", proto)?;
+    if let Some(storage) = Gc::<Dict>::downcast(proto) {
+        let key = name(rt, "constructor")?;
+        properties::install_data(
+            rt,
+            storage,
+            key,
+            class,
+            Attributes {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        )?;
+    }
+    put(rt, globals, "Function", class)
+}
+
+/// Whether `ctor` is the JS `Function` constructor (every callable is an instance).
+pub(super) fn is_function_ctor(rt: &Rt, ctor: Value) -> bool {
+    type_rt(rt, &JS_FUNCTION_CTOR).is_some_and(|ty| ty.value(rt) == ctor)
+}
+
+/// The source text of `value` when it is a string.
+fn source_text(value: Value) -> Option<String> {
+    Gc::<Str>::exact(value).map(rust_text)
+}
+
+/// Raises the JS `SyntaxError` of a rejected dynamic source.
+fn compile_error(rt: &mut Rt, error: &ts::CompileError) -> objects::Raised {
+    syntax_error(rt, error)
+}
+
+/// `eval(x)` called indirectly: global code.
+fn indirect_eval(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(&argument) = args.first() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(source) = source_text(argument) else {
+        return Ok(argument);
+    };
+    let code = ts::dynamic::compile_eval(&source, ts::dynamic::Scope::Global)
+        .map_err(|error| compile_error(rt, &error))?;
+    run_global(rt, &code)
+}
+
+/// `Intrinsic::JsDirectEval(callee, env, …args)`.
+fn direct_eval(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (callee, env, rest) = (args[0], args[1], &args[2..]);
+    if callee != state_rt(rt, &JS_EVAL_KEY) {
+        return call::call(rt, callee, rest, Value::NONE);
+    }
+    let Some(&argument) = rest.first() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(source) = source_text(argument) else {
+        return Ok(argument);
+    };
+    let Some(env) = Gc::<Tuple>::exact(env) else {
+        return Err(rt.raise(Exc::SystemError, "direct eval without an environment"));
+    };
+    let items = tuple::as_slice(&env);
+    let Some(description) = items.first().copied().and_then(source_text) else {
+        return Err(rt.raise(Exc::SystemError, "direct eval without an environment"));
+    };
+    let code = ts::dynamic::compile_eval(&source, ts::dynamic::Scope::Direct(&description))
+        .map_err(|error| compile_error(rt, &error))?;
+    let cells: Vec<Value> = code
+        .cells
+        .iter()
+        .map(|&index| items.get(index as usize + 1).copied())
+        .collect::<Option<_>>()
+        .ok_or_else(|| rt.raise(Exc::SystemError, "direct eval environment mismatch"))?;
+    let (globals, builtins) = caller_namespaces(rt);
+    run(rt, &code, globals, builtins, &cells)
+}
+
+/// The globals and builtins of the running JS frame (the JS globals for neither).
+fn caller_namespaces(rt: &mut Rt) -> (Value, Value) {
+    let js_globals = state_rt(rt, &JS_BUILTINS_KEY);
+    // SAFETY: natives run with the caller's frame published, or above the bottom sentinel
+    // whose function word is zero.
+    let word = unsafe { crate::frame::header(rt.thread().base, FUNC_SLOT) };
+    if word.to_bits() == 0 {
+        return (js_globals, js_globals);
+    }
+    // SAFETY: a non-sentinel frame's function word is an exact function.
+    let caller = unsafe { function::frame_function(word) };
+    (caller.globals(), caller.builtins())
+}
+
+/// Runs global code `code`: its one environment cell holds the global object as `this`,
+/// and the global `var`/function names it declares exist before it runs.
+fn run_global(rt: &mut Rt, code: &ts::dynamic::EvalCode) -> PyResult<Value> {
+    let globals = state_rt(rt, &JS_BUILTINS_KEY);
+    let Some(storage) = Gc::<Dict>::exact(globals) else {
+        return Err(rt.raise(Exc::SystemError, "the JavaScript runtime is not installed"));
+    };
+    for declared in &code.global_vars {
+        let key = super::new_str(rt, declared)?;
+        if lazy_globals::pending(rt, globals, key) || properties::has_own(rt, storage, key)? {
+            continue;
+        }
+        dict::setitem(rt, storage, key, Value::UNDEFINED)?;
+    }
+    let this = crate::cell::new(rt, globals)?.value(rt);
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, this);
+        run(rt, code, globals, globals, &[this])
+    })
+}
+
+/// Creates the function of compiled `code` with `cells` (the environment cells its
+/// closure takes, in order) and calls it.
+fn run(
+    rt: &mut Rt,
+    code: &ts::dynamic::EvalCode,
+    globals: Value,
+    builtins: Value,
+    cells: &[Value],
+) -> PyResult<Value> {
+    let blob = compiler::cache::Blob::new(compiler::cache::encode(&code.unit))
+        .map_err(|error| rt.raise(Exc::SystemError, format_args!("{error}")))?;
+    crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
+        let unit = vm.load_blob(blob)?;
+        roots.set(0, unit.value(&vm.rt));
+        let function = function::new(vm, unit, globals, builtins)?;
+        roots.set(1, function.value(&vm.rt));
+        if !cells.is_empty() {
+            let closure = tuple::from_slice(&mut vm.rt, cells)?;
+            function::set_field(vm, function, FunctionField::Closure, closure);
+        }
+        let function = function.value(&vm.rt);
+        call::call(&mut vm.rt, function, &[], Value::NONE)
+    })
+}
+
+/// `Function(p1, …, pn, body)`, with or without `new` (the class is the receiver).
+fn function_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (body, params) = match args.split_last() {
+        Some((&body, params)) => (to_text(rt, body)?, params),
+        None => (String::new(), args),
+    };
+    let mut joined = String::new();
+    for (index, &param) in params.iter().enumerate() {
+        if index > 0 {
+            joined.push(',');
+        }
+        joined.push_str(&to_text(rt, param)?);
+    }
+    let code =
+        ts::dynamic::compile_function(&joined, &body).map_err(|error| compile_error(rt, &error))?;
+    run_global(rt, &code)
+}

@@ -1,6 +1,6 @@
 //! Collects the annotated assignments the compiler records for annotation functions.
 
-use frontend::ast::{Ast, Expr, List, Stmt, StmtId};
+use frontend::ast::{Ast, List, Stmt, StmtId};
 
 /// The annotated assignments of a module or class body whose target is a simple name, in
 /// source (pre-order) order: their positions are the indices `__conditional_annotations__`
