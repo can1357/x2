@@ -1915,7 +1915,7 @@ k K003 true KPRI
 k K004 ptr KPTR 0x2000
 k K006 ptr KPTR 0x3000
 k K008 i64 KI64 3
-k K010 u32 K32 0x100005
+k K010 u32 K32 1048581
 0000 ptr BASE #0 #0
 0001 ptr TH
 snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]

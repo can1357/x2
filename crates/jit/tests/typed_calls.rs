@@ -22,7 +22,8 @@ def pure_calls(n):
         t += _x2.sig_mix(i % 100 - 50, 7, -300, 60000, -70000, 4000000000, i * 0.1, 0.5)
         t += _x2.sig_i8(i * 37) + _x2.sig_u16(-i) + _x2.sig_f32(i * 0.1)
         t += _x2.sig_scale(i) + _x2.sig_unot(i) + _x2.sig_ptr(i)
-        if _x2.sig_bool(i) and _x2.sig_not(i < 0):
+        # sig_not(i < 0) is always true, so a trace records both calls on either parity.
+        if _x2.sig_not(i < 0) and _x2.sig_bool(i):
             t += 1
         i += 1
     return t
