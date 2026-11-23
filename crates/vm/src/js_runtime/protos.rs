@@ -557,6 +557,28 @@ fn array_reverse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])
 }
 
+/// Inline a complete, synchronous binary arrow body using the bytecode interpreter's
+/// own non-allocating operation. Coercion, proxies, hooks and more complex bodies
+/// still go through the ordinary call boundary.
+fn binary_callback(rt: &mut Rt, callback: Value, a: Value, b: Value) -> Option<Value> {
+    use abi::Op;
+    use compiler::CodeFlags as F;
+    let function = Gc::<crate::function::Function>::exact(callback)?;
+    let code = function.code();
+    let allowed = F::OPTIMIZED | F::NEWLOCALS | F::JS | F::NESTED | F::JS_FUNCTION_METADATA;
+    if !code.has_flags(F::JS) || code.flags() & !allowed.bits() != 0 || code.argcount() != 2 {
+        return None;
+    }
+    let [enter, op, kind, ret] = code.canon() else { return None };
+    if enter.op() != Some(Op::ENTER) || op.op() != Some(Op::JS_BINOP)
+        || ret.op() != Some(Op::RETURN) || ret.a() != op.a() || vm_of(rt).local.trace.active()
+    {
+        return None;
+    }
+    let arg = |slot| match slot { 0 => Some(a), 1 => Some(b), _ => None };
+    crate::ops::js::fast_binop(kind.bits(), arg(op.b())?, arg(op.c())?)
+}
+
 /// Compares two array elements for `sort`: `undefined` sorts last, then the comparator or
 /// the string order.
 fn sort_compare(rt: &mut Rt, comparator: Value, a: Value, ka: Value, b: Value, kb: Value) -> PyResult<bool> {
@@ -572,7 +594,10 @@ fn sort_compare(rt: &mut Rt, comparator: Value, a: Value, ka: Value, b: Value, k
         let kb = if kb.is_str() { kb } else { js_to_string(rt, kb)? };
         return Ok(js_compare_lt(rt, kb, ka)? != Some(true));
     }
-    let result = call_this(rt, comparator, Value::UNDEFINED, &[a, b])?;
+    let result = match binary_callback(rt, comparator, a, b) {
+        Some(result) => result,
+        None => call_this(rt, comparator, Value::UNDEFINED, &[a, b])?,
+    };
     let n = js_to_number(rt, result)?;
     Ok(n <= 0.0 || n.is_nan())
 }
@@ -757,7 +782,10 @@ fn reduce_over(
         roots.set(0, acc);
         for index in indices {
             if let Some(value) = indexed_item(rt, items, index)? {
-                let acc = call_this(rt, callback, Value::UNDEFINED, &[roots[0], value, index_value(index), args[0]])?;
+                let acc = match binary_callback(rt, callback, roots[0], value) {
+                    Some(result) => result,
+                    None => call_this(rt, callback, Value::UNDEFINED, &[roots[0], value, index_value(index), args[0]])?,
+                };
                 roots.set(0, acc);
             }
         }

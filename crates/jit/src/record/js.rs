@@ -441,7 +441,33 @@ fn arithmetic(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<
         JS_OP_MUL => rec.emit(IrOp::MUL, IrType::FLT, fx.0, fy.0),
         // IEEE division: `x / 0` is an infinity or `NaN`, no guard.
         JS_OP_DIV => rec.emit(IrOp::DIV, IrType::FLT, fx.0, fy.0),
-        JS_OP_MOD => helpers::call(rec, helpers::JS_FMOD, &[fx, fy]),
+        JS_OP_MOD => {
+            let number = |v: Value| if v.is_int() { v.as_int() as f64 } else { v.as_f64() };
+            let (a, b) = (number(vx), number(vy));
+            if a.abs() < b.abs() {
+                // Includes signed zero and finite % infinity; an unordered comparison exits.
+                let ax = rec.emit(IrOp::ABS, IrType::FLT, fx.0, 0)?;
+                let ay = rec.emit(IrOp::ABS, IrType::FLT, fy.0, 0)?;
+                rec.guard(IrOp::LT, ax, ay)?;
+                Ok(fx)
+            } else if y.constant.is_some() && b.abs() >= 1.0 && b.is_finite()
+                && b.to_bits() & ((1_u64 << 52) - 1) == 0 && a != 0.0 && !a.is_nan()
+            {
+                // Scaling by this power of two cannot overflow. Subnormal rounding
+                // can only affect quotients whose truncation is zero anyway.
+                let zero = rec.kflt(0.0)?;
+                rec.guard(if a < 0.0 { IrOp::LT } else { IrOp::GT }, fx, zero)?;
+                let ax = rec.emit(IrOp::ABS, IrType::FLT, fx.0, 0)?;
+                let divisor = rec.kflt(b.abs())?;
+                let q = rec.emit(IrOp::DIV, IrType::FLT, ax.0, divisor.0)?;
+                let q = rec.emit(IrOp::FPMATH, IrType::FLT, q.0, crate::ir::ops::FPM_TRUNC)?;
+                let product = rec.emit(IrOp::MUL, IrType::FLT, q.0, divisor.0)?;
+                let r = rec.emit(IrOp::SUB, IrType::FLT, ax.0, product.0)?;
+                if a < 0.0 { rec.emit(IrOp::NEG, IrType::FLT, r.0, 0) } else { Ok(r) }
+            } else {
+                helpers::call(rec, helpers::JS_FMOD, &[fx, fy])
+            }
+        }
         _ => helpers::call(rec, helpers::JS_POW, &[fx, fy]),
     }
 }

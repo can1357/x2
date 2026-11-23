@@ -77,7 +77,7 @@ pub fn dce(buf: &mut IrBuf) -> usize {
     removed
 }
 
-/// Points plain snapshot entries holding `BOX x` of an `int`, `flt` or `bool` `x` at `x`: an
+/// Points plain snapshot entries holding `BOX x` of a directly boxable `x` at `x`: an
 /// exit boxes typed entries itself, so a box computed (and kept in a register) only for
 /// snapshots becomes dead. Values carrying the `PHI` flag are left alone (in a loop body they
 /// are the previous iteration's).
@@ -97,7 +97,8 @@ fn unbox_snapshot_entries(buf: &mut IrBuf) {
             let t = buf.ty(x);
             if !x.is_const()
                 && !t.is_phi()
-                && matches!(t.base(), IrType::INT | IrType::FLT | IrType::BOOL)
+                && (matches!(t.base(), IrType::INT | IrType::FLT | IrType::BOOL)
+                    || (t.base().is_heap() && !buf.op(x).is_sinkable()))
             {
                 buf.snap_entries_mut(n)[index] = entry.with_value(x);
             }
@@ -132,9 +133,9 @@ k K004 int KINT 1
 ";
 
     #[test]
-    fn snapshot_only_boxes_of_immediates_die() {
+    fn snapshot_only_boxes_of_immediates_and_heap_loads_die() {
         // The int's box serves only the snapshot: the entry takes the int and the box dies.
-        // The object's box stays: the rule covers ints, floats and bools only.
+        // The loaded object is reconstructed by pointer kind on exit as well.
         let before = format!(
             "{HEAD}snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
 0002 > int SLOAD #0 #0x1
@@ -151,11 +152,11 @@ snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 0:0004 1:0006 ]
 0003 > int ADDOV 0002 K004
 0004 nil NOP
 0005 > obj SLOAD #1 #0x1
-0006 val BOX 0005
-snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 1:0006 ]
+0006 nil NOP
+snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 1:0005 ]
 "
         );
-        check(&before, &after, 1);
+        check(&before, &after, 2);
     }
 
     #[test]

@@ -2891,16 +2891,50 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
                 }
                 return Ok(Some((rec.kobj(cell)?, cell)));
             }
-            let closure = rec.emit(
+            let closure_ref = rec.emit(
                 IrOp::FLOAD,
                 IrType::TUPLE,
                 func.0,
                 Field::FuncClosure as u16,
             )?;
-            let first = rec.emit(IrOp::FREF, IrType::PTR, closure.0, Field::TupleItem0 as u16)?;
+            let first = rec.emit(IrOp::FREF, IrType::PTR, closure_ref.0, Field::TupleItem0 as u16)?;
             let offset = ki64(rec, i64::from(entry))?;
             let at = aref(rec, first, offset)?;
             let r = rec.emit(IrOp::ALOAD, IrType::OBJ, at.0, 0)?;
+            // Different tuple entries need not denote different cells (Python can
+            // construct a closure with duplicate captures). Guard the observed
+            // distinction, without pinning a trace to one function or closure.
+            if code.has_flags(CodeFlags::JS) && !r.is_const() {
+                // An inlined callee often wrote a constant capture, while its
+                // caller's loop bound comes from a dynamic closure entry.
+                let mut store = rec.ir().chain(IrOp::FSTORE);
+                while store.0 != 0 {
+                    let ins = rec.ir().ins(store);
+                    if let Some(crate::opt::mem::Loc::Field { obj, field: Field::CellContents }) =
+                        crate::opt::mem::store_loc(rec.ir(), ins)
+                        && rec.ir().op(obj) == IrOp::KOBJ
+                        && rec.ir().payload(obj) != cell.to_bits() & Value::PAYLOAD_MASK
+                    {
+                        rec.guard(IrOp::NE, r, obj)?;
+                    }
+                    store = IrRef(ins.prev);
+                }
+                let mut prior = rec.ir().chain(IrOp::ALOAD);
+                while prior > first {
+                    let ins = rec.ir().ins(prior);
+                    let next = IrRef(ins.prev);
+                    if prior != r && ins.t.base() == IrType::OBJ
+                        && let Some(crate::opt::mem::Loc::Item { base, index, .. }) =
+                            crate::opt::mem::load_loc(rec.ir(), ins)
+                        && base == first && rec.ir().op(index) == IrOp::KI64
+                        && let Some(other) = tuple::item_at(closure, rec.ir().payload(index) as usize)
+                        && other != cell
+                    {
+                        rec.guard(IrOp::NE, r, prior)?;
+                    }
+                    prior = next;
+                }
+            }
             Ok(Some((r, cell)))
         }
     }

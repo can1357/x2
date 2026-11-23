@@ -4185,29 +4185,28 @@ impl Engine {
                 return false;
             }
         }
-        // (A fused `for a, b in …` loop is anchored after the `UNPACK` at its header.)
-        let Some(slot) = loop_iterator_slot(code, anchor)
-            .or_else(|| loop_iterator_slot(code, anchor.checked_sub(1)?))
-        else {
-            return false;
-        };
-        // SAFETY: the interpreter passes the tripping loop's live frame, which has the
-        // code's `framesize` slots.
-        let iterator = unsafe { base.add(usize::from(slot)).read() };
-        // Few items left of few in all: a long loop near its end is not a short loop (a
-        // range iterator does not tell how many it has handed out).
-        let limit = crate::record::LOOP_UNROLL as usize;
-        let short = crate::record::iter::remaining(&vm.rt, iterator).is_some_and(|left| {
-            left < limit
-                && crate::record::iter::consumed(&vm.rt, iterator)
-                    .is_none_or(|done| done + left < limit)
-        });
-        if !short {
-            return false;
-        }
         let Some(latch) = code.offset_of(latch) else {
             return false;
         };
+        let limit = crate::record::LOOP_UNROLL as usize;
+        // SAFETY: `base` is the live frame for this code; operands are verified slots.
+        let slot_value = |slot: usize| unsafe { base.add(slot).read() };
+        let short = if let Some(insn) = crate::record::decode(code, latch)
+            && insn.op == Op::JS_BR_CMP
+        {
+            crate::record::js_latch_distance(code, &insn, anchor, slot_value)
+                .is_some_and(|distance| distance < limit)
+        } else {
+            // A fused for/unpack is anchored just past its original header.
+            let Some(slot) = loop_iterator_slot(code, anchor)
+                .or_else(|| loop_iterator_slot(code, anchor.checked_sub(1)?)) else { return false };
+            let iterator = slot_value(usize::from(slot));
+            crate::record::iter::remaining(&vm.rt, iterator).is_some_and(|left| {
+                left < limit && crate::record::iter::consumed(&vm.rt, iterator)
+                    .is_none_or(|done| done + left < limit)
+            })
+        };
+        if !short { return false; }
         // The innermost loop of the code around this one, else the innermost loop of the
         // caller around the call.
         let outer = enclosing_loop(code, anchor.saturating_sub(1), latch + 1)

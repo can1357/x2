@@ -3271,8 +3271,19 @@ impl Recorder {
         if through_start {
             self.passed_start = true;
         }
+        // Record up to four iterations of a small counted JS body in one trace.
+        // Every latch is still guarded (including the scalar tail); the generated
+        // loop's backedge poll is shared by the group. Budget the complete group,
+        // so a call that expanded into a large body never gets duplicated.
+        let strip = !inlined && self.is_loop_root() && offset == self.header && backward
+            && self.count > 0 && self.count <= 48 && self.unrolled_at(offset) < 3
+            && self.last.and_then(|pc| decode(self.code, pc)).is_some_and(|latch| {
+                js_latch_distance(self.code, &latch, offset, |slot| self.value(slot))
+                    .is_some_and(|distance| distance >= 4)
+            });
         let closes = !inlined
             && self.count > 0
+            && !strip
             && if self.entry || self.stitch {
                 (anchor || header) && !short_loop
             } else {
@@ -3282,7 +3293,7 @@ impl Recorder {
         // unrolls an inner loop the engine knows to be short (LuaJIT `innerloopleft`,
         // `loopunroll`).
         let in_generator = self.generator().is_some();
-        let unrolls = (!inlined || in_generator || small_trip)
+        let unrolls = strip || (!inlined || in_generator || small_trip)
             && backward
             && !anchor
             && (self.side
@@ -3320,7 +3331,7 @@ impl Recorder {
         // An anchor byte is never recorded: it either closes (above) or ends the recording.
         let abort = if self.side && anchor && self.count == 0 {
             Some("side trace starts at a compiled loop")
-        } else if anchor || (backward && !unrolls && !instunroll) {
+        } else if (anchor && !strip) || (backward && !unrolls && !instunroll) {
             Some("inner loop")
         } else if unrolls && self.unrolled_at(offset) >= LOOP_UNROLL {
             Some("loop unroll limit")
@@ -4220,10 +4231,11 @@ impl Recorder {
         let Some(insn) = self.last.and_then(|last| decode(self.code, last)) else {
             return false;
         };
-        if insn.op != Op::ITER_NEXT {
-            return false;
-        }
-        let left = iter::remaining(access::runtime(self), self.value(insn.b));
+        let left = if insn.op == Op::ITER_NEXT {
+            iter::remaining(access::runtime(self), self.value(insn.b))
+        } else {
+            js_latch_distance(self.code, &insn, header, |slot| self.value(slot))
+        };
         let unrolled = u64::from(self.unrolled_at(header));
         left.is_some_and(|left| left as u64 + unrolled < u64::from(LOOP_UNROLL))
     }
@@ -5691,8 +5703,25 @@ fn live_of(code: Gc<Code>) -> RecResult<LiveSets> {
     code.live_sets().cloned().ok_or(Abort("no live sets"))
 }
 
+/// Distance to the bound of a taken relational JS latch. This is a shaping hint,
+/// not a proof of trip count: a changing bound or non-unit step still records every
+/// comparison and the normal per-header unroll limit still applies.
+pub(crate) fn js_latch_distance(code: Gc<Code>, insn: &Insn, header: u32, slot: impl Fn(usize) -> Value) -> Option<usize> {
+    use compiler::opflags::*;
+    if insn.op != Op::JS_BR_CMP || insn.target() != header {
+        return None;
+    }
+    let flags = insn.c as u32;
+    if !matches!((flags & JS_BR_CMP_MAX) >> 1, JS_BR_CMP_LT | JS_BR_CMP_LE | JS_BR_CMP_GT | JS_BR_CMP_GE) {
+        return None;
+    }
+    let a = slot(insn.a);
+    let b = if flags & JS_BR_CMP_CONST != 0 { *code.consts().get(insn.b)? } else { slot(insn.b) };
+    (a.is_int() && b.is_int()).then(|| a.as_int().abs_diff(b.as_int()) as usize)
+}
+
 /// Decodes the instruction at word offset `offset` of `code` from its canonical words.
-fn decode(code: Gc<Code>, offset: u32) -> Option<Insn> {
+pub(crate) fn decode(code: Gc<Code>, offset: u32) -> Option<Insn> {
     let canon = code.canon();
     let at = offset as usize;
     let first = *canon.get(at)?;
