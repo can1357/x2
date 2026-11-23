@@ -265,6 +265,8 @@ pub struct RtShared {
     capi_cyclic: usize,
     /// The JIT's dependency hook ([`Rt::set_jit_dep_hook`]).
     jit_dep_hook: Option<JitDepHook>,
+    /// Literal layout IDs contain only owned spelling data, not GC edges.
+    pub(crate) literal_shapes: crate::dict::ShapeIds,
 }
 
 /// The runtime context. See the module docs.
@@ -381,6 +383,7 @@ impl RtShared {
             capi_releases: 0,
             capi_cyclic: 0,
             jit_dep_hook: None,
+            literal_shapes: crate::dict::ShapeIds::default(),
         })
     }
     /// Reports the interpreter-wide object-runtime roots, without any thread-local roots.

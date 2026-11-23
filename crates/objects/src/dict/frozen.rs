@@ -43,7 +43,7 @@ unsafe impl HeapObject for FrozenDict {
 impl FrozenDict {
     /// The embedded table, for the read-only dict operations.
     #[inline]
-    const fn table(this: Gc<Self>) -> Gc<Dict> {
+    pub(super) const fn table(this: Gc<Self>) -> Gc<Dict> {
         // SAFETY: `FrozenDict` is `repr(C)` with its `Dict` at offset zero, so the object's
         // header is the dict's header and the dict fields follow it as in a plain dict.
         // Dict operations read only the header's type and GC state, never its family, and
@@ -72,7 +72,7 @@ pub(super) fn is_frozen(dict: Gc<Dict>) -> bool {
 }
 
 /// Allocates an empty frozendict of type `ty` (frozendict or a subclass).
-fn allocate(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<FrozenDict>> {
+pub(super) fn allocate(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<FrozenDict>> {
     let frozen = rt.alloc::<FrozenDict>(ty, size_of::<FrozenDict>())?;
     FrozenDict::table(frozen)
         .keys_version

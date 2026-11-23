@@ -6,7 +6,10 @@ use gc::{HeapConfig, Liveness, RootSource, Roots};
 
 use crate::{Exc, Gc, Hooks, PyResult, Rt, RtConfig, call, intern, string};
 
-use super::{Dict, clear, delitem, keys_version, new, setitem, str_entry_index, value_at};
+use super::{
+    Dict, FrozenDict, clear, delitem, from_literal_template, keys_version, literal_template, lookup,
+    new, setitem, str_entry_index, value_at,
+};
 
 struct RuntimeRoots {
     rt: *mut Rt,
@@ -90,6 +93,156 @@ fn call_hook(rt: &mut Rt, callable: Value, args: &[Value], names: Value) -> PyRe
 
 const fn i(value: i64) -> Value {
     Value::int(value).expect("small integer")
+}
+
+fn template(rt: &mut Rt, names: &[Value]) -> Gc<FrozenDict> {
+    Gc::downcast(literal_template(rt, names.iter().copied()).expect("template")).expect("frozen")
+}
+
+fn literal(rt: &mut Rt, template: Gc<FrozenDict>, values: &[Value]) -> Gc<Dict> {
+    Gc::exact(from_literal_template(rt, template, values).expect("literal")).expect("exact dict")
+}
+
+#[test]
+fn literal_shapes_share_offsets_not_identity_and_drop_on_key_changes() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let x = intern::intern_static(rt, "point_x").unwrap();
+    let y = intern::intern_static(rt, "point_y").unwrap();
+    let one = template(rt, &[x, y]);
+    let two = template(rt, &[x, y]);
+    let reverse = template(rt, &[y, x]);
+    let a = literal(rt, one, &[i(0), i(1)]);
+    let b = literal(rt, two, &[i(2), i(3)]);
+    let c = literal(rt, reverse, &[i(4), i(5)]);
+    let shape = a.shape.get();
+    assert_ne!(shape, 0);
+    assert_ne!(c.shape.get(), shape);
+    assert_eq!(b.shape.get(), shape);
+    assert_ne!(keys_version(rt, a), keys_version(rt, b));
+
+    let x_index = str_entry_index(a, Gc::exact(x).unwrap()).unwrap();
+    assert_eq!(x_index, 0);
+    setitem(rt, b, x, i(6)).unwrap();
+    assert_eq!(b.shape.get(), shape);
+    // SAFETY: a and b both have the same nonzero shape as when x_index was looked up.
+    unsafe {
+        assert_eq!(value_at(a, x_index), i(0));
+        assert_eq!(value_at(b, x_index), i(6));
+    }
+    delitem(rt, a, x).unwrap();
+    setitem(rt, a, x, i(7)).unwrap();
+    assert_eq!(a.shape.get(), 0);
+    assert_ne!(str_entry_index(a, Gc::exact(x).unwrap()).unwrap(), x_index);
+    assert_eq!(lookup(rt, c, x).unwrap(), Some(i(5)));
+    assert_eq!(b.shape.get(), shape);
+    assert_eq!(lookup(rt, FrozenDict::table(one), x).unwrap(), Some(Value::NONE));
+
+    assert!(super::move_ordered_key(rt, c, x, false).unwrap());
+    assert_eq!(c.shape.get(), 0);
+    clear(rt, b);
+    assert_eq!(b.shape.get(), 0);
+    assert_eq!(literal(rt, one, &[i(8), i(9)]).shape.get(), shape);
+}
+
+#[test]
+fn literal_bucket_clone_preserves_collision_chains_through_deletion() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    // Nine distinct names must include a collision in the eight-slot literal table.
+    let mut by_bucket = [None; 8];
+    let (first, second) = crate::Name::ALL[..9]
+        .iter()
+        .find_map(|&name| {
+            let key = rt.name(name);
+            let slot = string::hash(rt, Gc::exact(key).unwrap()) as usize & 7;
+            by_bucket[slot].replace(key).map(|old| (old, key))
+        })
+        .unwrap();
+    let template = template(rt, &[first, second]);
+    let a = literal(rt, template, &[i(1), i(2)]);
+    let b = literal(rt, template, &[i(3), i(4)]);
+    assert_ne!(a.mode.get() & super::MODE_COLLISIONS, 0);
+    delitem(rt, a, first).unwrap();
+    assert_eq!(lookup(rt, a, second).unwrap(), Some(i(2)));
+    assert_eq!(lookup(rt, b, first).unwrap(), Some(i(3)));
+    setitem(rt, a, first, i(5)).unwrap();
+    assert_eq!(lookup(rt, a, second).unwrap(), Some(i(2)));
+    assert_eq!(lookup(rt, b, second).unwrap(), Some(i(4)));
+    rt.collect();
+    rt.heap().verify().expect("literal buffers and entries traced");
+}
+
+#[test]
+fn literal_shapes_do_not_bypass_watchers_or_lazy_values() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let key = rt.name(crate::Name::New);
+    let template = template(rt, &[key]);
+    let watched = literal(rt, template, &[Value::NONE]);
+    super::set_watchers(rt, watched, 1);
+    assert_eq!(watched.shape.get(), 0);
+    assert_eq!(keys_version(rt, watched), 0);
+    super::set_watchers(rt, watched, 0);
+    assert_eq!(watched.shape.get(), 0);
+
+    let ty = crate::typeops::new_static_type(
+        rt,
+        &crate::typeops::StaticTypeSpec {
+            name: "lazy_import",
+            module: "test",
+            doc: None,
+            layout: crate::instance::layout(0),
+            flags: crate::TypeFlags::BASE_TYPE,
+            methods: &[],
+        },
+        &[],
+    )
+    .unwrap();
+    rt.set_lazy_import_type(ty);
+    let lazy = crate::instance::new(rt, ty).unwrap();
+    let initial = literal(rt, template, &[lazy]);
+    assert_eq!(initial.shape.get(), 0);
+    assert_eq!(keys_version(rt, initial), 0);
+    let changed = literal(rt, template, &[i(1)]);
+    assert_ne!(changed.shape.get(), 0);
+    setitem(rt, changed, key, lazy).unwrap();
+    assert_eq!(changed.shape.get(), 0);
+    assert_eq!(keys_version(rt, changed), 0);
+
+    let leaf = literal(rt, template, &[i(2)]);
+    rt.barrier(leaf);
+    // SAFETY: the owner is live, and the preceding full barrier remembered its new edges.
+    assert!(!unsafe { gc::Heap::needs_barrier(leaf.header_ptr()) });
+    // SAFETY: no collection or safepoint since the successful barrier test.
+    assert!(unsafe { super::store_first_unwatched(leaf, key, lazy) });
+    assert_eq!(leaf.shape.get(), 0);
+    assert_eq!(keys_version(rt, leaf), 0);
+}
+
+#[test]
+fn literal_rejects_ambiguous_names_and_non_dense_external_templates() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let [x, y, z] = [crate::Name::New, crate::Name::Init, crate::Name::Del].map(|n| rt.name(n));
+    assert!(literal_template(rt, [x, x].into_iter()).is_err());
+    rt.clear_exception();
+    let dense = template(rt, &[x]);
+    assert!(from_literal_template(rt, dense, &[]).is_err());
+    rt.clear_exception();
+
+    let source = Gc::<Dict>::exact(new(rt).unwrap()).unwrap();
+    for key in [x, y, z] {
+        setitem(rt, source, key, Value::NONE).unwrap();
+    }
+    delitem(rt, source, y).unwrap();
+    let with_hole = Gc::downcast(super::frozen_from_dict(rt, source).unwrap()).unwrap();
+    assert!(from_literal_template(rt, with_hole, &[i(1), i(2)]).is_err());
+    rt.clear_exception();
+    clear(rt, source);
+    setitem(rt, source, i(1), Value::TRUE).unwrap();
+    let general = Gc::downcast(super::frozen_from_dict(rt, source).unwrap()).unwrap();
+    assert!(from_literal_template(rt, general, &[i(2)]).is_err());
 }
 
 #[test]

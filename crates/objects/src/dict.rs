@@ -1,7 +1,7 @@
 //! Compact insertion-ordered dictionaries, live views, and read-only mapping proxies.
 
 use core::cell::Cell;
-use core::ptr::null_mut;
+use core::ptr::{NonNull, null_mut};
 
 use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
@@ -20,6 +20,7 @@ use crate::{
 
 mod frozen;
 mod index;
+mod literal;
 mod methods;
 mod proxy;
 mod views;
@@ -29,6 +30,8 @@ mod cache_tests;
 
 pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
 use index::width as index_width;
+pub(crate) use literal::ShapeIds;
+pub use literal::{from_literal_template, literal_template};
 pub use views::new_view;
 
 /// The dict storage of a receiver whose active slot is the original dict implementation.
@@ -83,6 +86,9 @@ pub struct Dict {
     mode: Cell<u8>,
     /// The C API's dict-watcher bits (`PyDict_Watch`); nonzero makes the dict uncacheable.
     watchers: Cell<u8>,
+    /// A nonzero literal shape identifies the ordered string keys and their entry indices
+    /// within this runtime, NOT the dict or its storage. Zero is never a cache hit.
+    pub shape: Cell<u16>,
     /// The keys version caches guard on: unique within this runtime among dicts and types,
     /// assigned by [`keys_version`] when a cache asks after a key or storage change. Readers
     /// that only compare a recorded nonzero version may load it directly; 0 (changed since,
@@ -200,6 +206,8 @@ impl Dict {
     pub const ENTRIES_OFFSET: usize = core::mem::offset_of!(Self, entries);
     /// Byte offset of the mode byte ([`MODE_GENERAL`], [`MODE_WATCHED`]), for compiled code.
     pub const MODE_OFFSET: usize = core::mem::offset_of!(Self, mode);
+    /// Byte offset of the runtime-local literal shape (`u16`), for compiled code.
+    pub const SHAPE_OFFSET: usize = core::mem::offset_of!(Self, shape);
     /// Byte offset of the mutation counter (`u64`), for compiled code.
     pub const MUTATIONS_OFFSET: usize = core::mem::offset_of!(Self, mutations);
 
@@ -341,6 +349,7 @@ impl Dict {
     /// when a cache next asks, [`keys_version`]); a watched dict stays uncacheable, since
     /// every store must reach the watcher hook (a select, not a branch).
     fn changed(&self, rt: &Rt) {
+        self.shape.set(0);
         let mode = self.mode.get();
         self.keys_version.set(if mode & MODE_WATCHED != 0 {
             KEYS_UNCACHEABLE
@@ -357,6 +366,7 @@ impl Dict {
     /// the dict is marked ([`watch_keys_for_jit`]).
     #[inline]
     fn set_keys_version(&self, rt: &Rt, version: u32) {
+        self.shape.set(0);
         self.keys_version.set(version);
         if self.mode.get() & MODE_JIT != 0 {
             self.report_to_jit(rt);
@@ -390,6 +400,25 @@ fn append_entry(rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) {
     dict.changed(rt);
 }
 
+/// One buffer: entries, probe-dependency flags, then compact indices. Returns pointers to
+/// the first entry and first index; the owner must publish the buffer behind the barrier.
+fn allocate_table(
+    rt: &mut Rt,
+    slots: usize,
+    words: usize,
+    width: usize,
+) -> PyResult<(NonNull<Value>, NonNull<u8>)> {
+    // Also bounds arithmetic for an untrusted capacity hint. Even a general entry is at
+    // most three words, and both a flag and the widest index fit in nine bytes per slot.
+    if slots > isize::MAX as usize / (3 * size_of::<Value>() + 9) {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    }
+    let entry_bytes = entry_capacity(slots) * words * size_of::<Value>();
+    let storage = rt.heap_buffer::<u8>(entry_bytes + index::storage_bytes(slots, width))?;
+    // SAFETY: the first bucket follows the entries and `slots` flag bytes.
+    Ok((storage.cast(), unsafe { storage.add(entry_bytes + slots) }))
+}
+
 fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResult<()> {
     rebuild_ordered(rt, dict, slots, kind, None)
 }
@@ -414,7 +443,6 @@ fn rebuild_ordered(
         0
     };
     let words = if general { 3 } else { 2 };
-    let entry_bytes = cap * words * size_of::<Value>();
     // Compacting a table of the same size and layout reuses its buffer: holes left by
     // deletions, popitem and move_to_end are squeezed out by a forward copy (each live
     // entry moves to a lower or equal index), so steady churn on a fixed-size dict (an
@@ -434,12 +462,7 @@ fn rebuild_ordered(
             )
         }
     } else {
-        // One heap buffer: entries, probe-dependency bytes, then the compact bucket indices.
-        let storage = rt.heap_buffer::<u8>(entry_bytes + index::storage_bytes(slots, width))?;
-        // SAFETY: the index table follows the entries and the flags, inside the buffer.
-        (storage.cast::<Value>(), unsafe {
-            storage.add(entry_bytes + slots)
-        })
+        allocate_table(rt, slots, words, width)?
     };
     let old_len = dict.entries_len.get();
     let live = if in_place {
@@ -756,6 +779,11 @@ pub fn new(rt: &mut Rt) -> PyResult<Value> {
 pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<Dict>> {
     let ty = rt.ty(BuiltinType::Dict);
     let dict = new_with_type(rt, ty)?;
+    reserve_strings(rt, dict, count)?;
+    Ok(dict)
+}
+
+fn reserve_strings(rt: &mut Rt, dict: Gc<Dict>, count: usize) -> PyResult<()> {
     if count != 0 {
         let mut slots = 8_usize;
         while entry_capacity(slots) < count {
@@ -765,7 +793,7 @@ pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<Dict>> {
         }
         rebuild(rt, dict, slots, EntryKind::Strings)?;
     }
-    Ok(dict)
+    Ok(())
 }
 
 /// Number of active entries.
@@ -1230,12 +1258,21 @@ pub fn str_entry_index(dict: Gc<Dict>, key: Gc<Str>) -> Option<u32> {
     str_entry(dict, key).and_then(|index| u32::try_from(index).ok())
 }
 
-/// Loads the live value at a version-guarded string-key entry index.
+/// The live entry index, word offset of its value in `entries`, and current value.
+pub fn str_entry_slot(dict: Gc<Dict>, key: Gc<Str>) -> Option<(u32, usize, Value)> {
+    let index = str_entry(dict, key)?;
+    let word = (index + 1) * dict.entry_words() - 1;
+    // SAFETY: `str_entry` just returned this live entry and no mutation intervened.
+    let value = unsafe { dict.entries.get().add(word).read() };
+    Some((u32::try_from(index).ok()?, word, value))
+}
+
+/// Loads the live value at a guarded string-key entry index.
 ///
 /// # Safety
-/// `index` came from `str_entry_index` on this same dict, and its recorded nonzero
-/// `keys_version` still matches. Every deletion, insertion, and layout change changes that
-/// version; zero is never a valid cache guard, even when two reads both return zero.
+/// `index` came from [`str_entry_index`] on this dict with a still-matching nonzero keys
+/// version, or on a dict in this runtime whose then-nonzero shape matches `dict.shape`
+/// now. The latter guard proves the same key occupies the same entry, not the same buffer.
 #[inline]
 pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
     entry_value(dict, index as usize)
@@ -1250,7 +1287,8 @@ pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
 ///
 /// # Safety
 /// The same conditions as [`value_at`]; the pointer is only read, never written (stores go
-/// through [`set_value_at`] for the barrier).
+/// through [`set_value_at`] for the barrier). A shape guard never allows reusing a pointer
+/// obtained from a different dictionary.
 #[inline(always)]
 pub unsafe fn value_slot(dict: Gc<Dict>, index: u32) -> *const Value {
     let words = dict.entry_words();
@@ -1565,6 +1603,7 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
     if unsafe { slot.read() } != value {
         if lazy {
             // As in `set_entry_value`: caches guarded by the keys version must not see it.
+            dict.shape.set(0);
             dict.keys_version.set(KEYS_UNCACHEABLE);
         }
         // SAFETY: as above; the caller's barrier test makes the barrier a no-op.
