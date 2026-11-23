@@ -500,7 +500,7 @@ pub const CODE_FAILURE_BUDGET: u32 = 12;
 /// [`CODE_FAILURE_BUDGET`] for a code object with installed traces.
 pub const PRODUCTIVE_FAILURE_BUDGET: u32 = 48;
 
-/// Exits of a side trace at its own start (no progress) before it is unlinked from its parent.
+/// Exits of a side trace at its own start before it is unlinked or its whole tree is retired.
 pub const UNLINK_START_EXITS: u32 = 1024;
 
 /// Whether exits inside inlined generator bodies start seeded side traces.
@@ -3549,9 +3549,7 @@ impl Engine {
             && recordable
             && !snapshot.declined
             && self.start_chain(&trace) < START_CHAIN_MAX;
-        // A side trace whose start keeps declining: its exits there count toward the unlink
-        // below through its fast exit block too (armed with the exits left, `side_given_up`).
-        let declining = no_progress && snapshot.declined;
+        let exhausted_start = no_progress && !start_chain;
         if hot && snapshot.speculated {
             // The divisor the recording speculated on varies: the instruction (where the
             // exit resumes) divides in every later recording.
@@ -3592,18 +3590,28 @@ impl Engine {
             if start_chain && counter.get() >= self.options.hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);
             }
-            // A declining start's fast exit block is armed with the exits left until the
-            // unlink once the exit was hot (`side_given_up`): its count run down to zero is
-            // all of them. (Otherwise the side trace would run the declining helper on every
-            // pass, before its exit, for good.)
-            if declining && fast_zero && counter.get() > self.options.hotexit {
+            // Once hot, a start that cannot grow a side trace counts down to the same
+            // limit in its fast exit block. A later slow exit must not restart the budget.
+            if exhausted_start && fast_zero && !hot {
                 counter.set(counter.get().max(UNLINK_START_EXITS));
             }
-            // Only a side trace whose start keeps failing for good is unlinked (its chained
-            // side trace, if any, takes these exits): an exit there now and then is a guard
-            // doing its job.
-            if counter.get() >= UNLINK_START_EXITS {
-                self.unlink_side(&trace, true);
+            let exits = counter.get();
+            if exits >= UNLINK_START_EXITS {
+                if exhausted_start
+                    && root.kind == AnchorKind::Loop
+                    && root.tail.get().is_none()
+                    && u64::from(exits) * 4 >= root.all_entries().saturating_mul(3)
+                    && !self.state.borrow().anchors.contains_key(&resume.addr())
+                {
+                    // Most entries fall all the way out of this tree. Unlinking just the
+                    // last side trace would leave the other failing guards on the path.
+                    self.retire(&root, Abort("exits keep exhausting a side trace chain"), false);
+                    self.cut_entry(&root);
+                } else {
+                    self.unlink_side(&trace, true);
+                }
+            } else if exhausted_start && hot {
+                self.rearm_exit(id, exitno, UNLINK_START_EXITS - exits);
             }
         } else if !tail
             && !returns
@@ -3710,24 +3718,18 @@ impl Engine {
         if tail_side {
             self.start_side(vm, &trace, exitno, snapshot, resume, false);
         }
-        // (A tail exit keeps the re-arming its tail branch chose.)
+        // Tail exits and exhausted side starts keep the budgets chosen above.
         let side_given_up = !tail
+            && !exhausted_start
             && (!(recordable || restore_side)
-                || (no_progress && !start_chain)
                 || self.options.knobs.noside
                 || trace
                     .side_aborts
                     .get(exitno as usize)
                     .is_some_and(|aborts| aborts.get() >= SIDE_MAX_ABORTS));
         if side_given_up {
-            // Nothing will grow here: the fast exit block need not come back, except at a
-            // side trace's declining start, where the exits it runs count toward the unlink.
-            let rearm = if declining {
-                UNLINK_START_EXITS.saturating_sub(counter.get()).max(1)
-            } else {
-                u32::MAX
-            };
-            self.rearm_exit(id, exitno, rearm);
+            // Nothing will grow here: the fast exit block need not come back.
+            self.rearm_exit(id, exitno, u32::MAX);
             // A tree that most entries leave through such an exit, and through the slow
             // handler, costs more than it runs (generators: an exit inside an inlined generator
             // body on every item): retired.
@@ -3742,8 +3744,7 @@ impl Engine {
             // Only exits inside inlined generator bodies: each costs a write-back of every
             // generator, while other dead ends (chaos's exits with inlined frames) end runs
             // that did their work.
-            if !tail
-                && !continues
+            if !continues
                 && !snapshot.generators.is_empty()
                 && exits >= DEAD_END_EXITS
                 && let Some(this) = self.trace(id)

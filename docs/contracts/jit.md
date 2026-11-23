@@ -578,10 +578,11 @@ now; a loop that runs past 4056 passes during an import is traced.
   (ADR 0092 links `yield from` only).
   Limits (LuaJIT): the *tail* exit of a trace without `LOOP` (its last snapshot, `Trace::tail`,
   set by `jit::compile`) is its normal end and never hot; an exit of a side trace that resumes
-  at the side trace's own start made no progress and never starts a side trace: once it has
-  fired `UNLINK_START_EXITS` (1024) times (fast exits included at a `SNAP_DECLINED` guard) the side trace is unlinked from its parent exit (the original stub
-  bytes, saved by `link_exit`, come back) and that parent exit is given up; a root trace's tree
-  holds at most `MAX_SIDE` (100, `maxside`) side traces; at `MAX_TRACES` (1000, `maxtrace`) live
+  at the side trace's own start made no progress. After `UNLINK_START_EXITS` (1024) such exits,
+  the side trace is unlinked from its parent exit (the original stub bytes, saved by
+  `link_exit`, come back) and that parent exit is given up, unless the root is retired
+  instead (below). A root trace's tree holds at most `MAX_SIDE` (100, `maxside`) side traces;
+  at `MAX_TRACES` (1000, `maxtrace`) live
   traces or a full machine-code area the engine flushes, and after `MAX_FLUSHES` (2) flushes it
   stops compiling for the run (installed traces keep running). Entry traces: once
   `SHORT_RUN_MIN_ENTRIES` (64) entries ran, more than half of them leaving through the entry
@@ -698,15 +699,18 @@ now; a loop that runs past 4056 passes during an import is traced.
   debug richards spun between the root's class guard at the scheduler header and its side
   trace's guard at the same start, through the side's fast block). A side trace's guard at
   its own start that fails grows a side trace there in turn (another receiver class at a
-  polymorphic header), up to `START_CHAIN_MAX` (4) traces deep; such an exit still unlinks
-  the side trace after `UNLINK_START_EXITS` (1024) slow exits. Not at a guard flagged
+  polymorphic header), up to `START_CHAIN_MAX` (4) traces deep. Not at a guard flagged
   `SNAP_DECLINED` (`Recorder::guard_accepted`: a helper returned `MISSING` for inputs it
-  declines, jit-ir.md §5): the next link would record the same call and decline the same way,
-  so no chain grows there, and the exits count toward the unlink through the fast exit block
-  too (it is armed with the exits left until then, not `u32::MAX`; a count run down to zero
-  after the exit was hot completes them). The side trace is then unlinked and its parent exit
-  goes to the interpreter, instead of every pass running the declining helper twice. When such an exit of a loop trace is hot and a slot the root loads as
-  an `int` now holds a big int (an accumulator crossed 2**46), the root is retired at once: its
+  declines, jit-ir.md §5): the next link would record the same call and decline the same way.
+  When no chain can grow, slow and fast exits both count toward `UNLINK_START_EXITS`.
+  Once hot, the fast exit block is armed with the exits left, not `u32::MAX`. If those exits
+  account for at least 3/4 of a loop root's entries (slow and fast) and do not resume at
+  an anchor holding or awaiting a trace, the engine retires and penalises the root and cuts
+  its incoming links when possible. Unlinking only the last side trace would leave the
+  failing chain in place. Otherwise the side trace is unlinked and its parent exit goes to
+  the interpreter, so a declining helper does not run twice on every pass. When such an exit
+  of a loop trace is hot and a slot the root loads as an `int` now holds a big int (an
+  accumulator crossed 2**46), the root is retired at once: its
   re-recording reads the slot as a wide int (`Trace::int_slots`). A hot exit of a root loop
   through a snapshot flagged `SNAP_DICT_GET_MISS` or `SNAP_SPECULATED` (a `dict.get` recorded
   missing now hits; a speculated divisor varies, below) retires the root once per anchor for
@@ -802,7 +806,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   entries boxed into their slots, raises the high-water mark, publishes `th.pc`/`th.base` and
   returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. A slow exit with a zero counter is
   hot (side-trace start) and re-arms the counter (`u32::MAX` when nothing can grow there,
-  except at a side trace's declining start: the exits left until `UNLINK_START_EXITS`, §10.5).
+  except at a side trace's own start when no chain can grow: the exits left until
+  `UNLINK_START_EXITS`, §10.5).
   Both fast and slow exits use the caller's code for a cross-code return link's final
   snapshot (§14.1); equal word offsets in different code do not make it a root-anchor exit.
 - Exit number `snapshots.len()` of every trace is its *step exit*: after a `CALLG` whose
