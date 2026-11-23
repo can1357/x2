@@ -14,7 +14,9 @@ use objects::{
     int, repr, typeops,
 };
 
-use super::collections::{self, Cursor, is_map, is_regexp, is_set, regexp_type};
+use super::collections::{self, Cursor, is_map, is_set};
+use super::regexp::{is_regexp, regexp_type};
+use super::proxy;
 use super::ops_helpers::{
     get_prop, is_js_space, is_primitive, number_of, same_value_zero, set_prop, to_text,
 };
@@ -789,6 +791,9 @@ fn require_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
 
 fn object_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
+    if proxy::is_proxy(rt, obj) {
+        return proxy::symbol_keys(rt, obj);
+    }
     let out = list::with_capacity(rt, 0)?;
     if let Some(storage) = super::symbols::own_dict(rt, obj) {
         let mut cursor = 0;
@@ -915,16 +920,34 @@ fn object_freeze(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn object_seal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let value = arg(args, 0);
-    if let Some(storage) = Gc::<Dict>::downcast(value) {
-        properties::seal(rt, storage, false)?;
+    set_integrity(rt, arg(args, 0), false)
+}
+
+fn set_integrity(rt: &mut Rt, value: Value, freeze: bool) -> PyResult<Value> {
+    if proxy::is_proxy(rt, value) {
+        if !proxy::set_integrity_level(rt, value, freeze)? {
+            return Err(type_error(rt, "Cannot freeze or seal the proxy"));
+        }
+        return Ok(value);
     }
     Ok(value)
 }
 
 fn object_prevent_extensions(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
-    if let Some(storage) = Gc::<Dict>::downcast(value) {
+    if proxy::is_proxy(rt, value) {
+        if !proxy::prevent_extensions(rt, value)? {
+            return Err(type_error(rt, "'preventExtensions' on proxy: trap returned falsish"));
+        }
+        return Ok(value);
+    }
+    if let Some(items) = Gc::<List>::exact(value) {
+        super::array_props::prevent_extensions(rt, items)?;
+    } else if let Some(result) = super::typed_array::prevent_extensions(rt, value)? {
+        if !result {
+            return Err(type_error(rt, "Cannot prevent extensions of this array buffer view"));
+        }
+    } else if let Some(storage) = Gc::<Dict>::downcast(value) {
         properties::prevent_extensions(rt, storage)?;
     }
     Ok(value)
@@ -932,7 +955,14 @@ fn object_prevent_extensions(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
 
 fn object_is_extensible(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
-    let result = if let Some(storage) = Gc::<Dict>::downcast(value) {
+    if proxy::is_proxy(rt, value) {
+        return Ok(Value::from_bool(proxy::is_extensible(rt, value)?));
+    }
+    let result = if let Some(items) = Gc::<List>::exact(value) {
+        super::array_props::is_extensible(rt, items)
+    } else if let Some(result) = super::typed_array::is_extensible(rt, value) {
+        result
+    } else if let Some(storage) = Gc::<Dict>::downcast(value) {
         properties::extensible(rt, storage)
     } else {
         super::is_js_object(value)
@@ -949,7 +979,14 @@ fn object_is_sealed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn object_integrity(rt: &mut Rt, value: Value, frozen: bool) -> PyResult<Value> {
-    let result = if let Some(storage) = Gc::<Dict>::downcast(value) {
+    if proxy::is_proxy(rt, value) {
+        return Ok(Value::from_bool(proxy::test_integrity_level(rt, value, frozen)?));
+    }
+    let result = if let Some(items) = Gc::<List>::exact(value) {
+        super::array_props::test_integrity(rt, items, frozen)?
+    } else if let Some(result) = super::typed_array::test_integrity(rt, value, frozen)? {
+        result
+    } else if let Some(storage) = Gc::<Dict>::downcast(value) {
         properties::sealed(rt, storage, frozen)?
     } else {
         !super::is_js_object(value)
@@ -959,6 +996,9 @@ fn object_integrity(rt: &mut Rt, value: Value, frozen: bool) -> PyResult<Value> 
 
 fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
+    if proxy::is_proxy(rt, obj) {
+        return proxy::get_prototype_of(rt, obj);
+    }
     if let Some(proto) = super::class_prototype::get_prototype_of(rt, obj)? {
         return Ok(proto);
     }
@@ -999,6 +1039,12 @@ fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     if !proto.is_none() && !super::is_js_object(proto) {
         return Err(type_error(rt, "Object prototype may only be an Object or null"));
     }
+    if proxy::is_proxy(rt, obj) {
+        if !proxy::set_prototype_of(rt, obj, proto)? {
+            return Err(type_error(rt, "'setPrototypeOf' on proxy: trap returned falsish"));
+        }
+        return Ok(obj);
+    }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         properties::set_prototype(rt, storage, proto)?;
         return Ok(obj);
@@ -1013,8 +1059,8 @@ fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
 /// Defines a property without running an existing setter.
 fn define(rt: &mut Rt, obj: Value, key: Value, descriptor: Value) -> PyResult<()> {
     let key = properties::key(rt, key)?;
-    if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        return properties::define(rt, storage, key, descriptor);
+    if !proxy::define_own_property(rt, obj, key, descriptor)? {
+        return Err(type_error(rt, "Cannot define property"));
     }
     if Gc::<Dict>::downcast(descriptor).is_none() {
         return Err(type_error(rt, "Property description must be an object"));
@@ -1060,7 +1106,11 @@ fn array_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn array_is_array(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(super::arguments::is_array(rt, arg(args, 0))))
+    let value = arg(args, 0);
+    if proxy::is_proxy(rt, value) {
+        return Ok(Value::from_bool(proxy::is_array(rt, value)?));
+    }
+    Ok(Value::from_bool(super::arguments::is_array(rt, value)))
 }
 
 fn array_from(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

@@ -146,6 +146,10 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         return Err(type_error(rt, "Cannot read Symbol.iterator of null or undefined"));
     }
     let key = super::symbols::iterator(rt, false);
+    if super::proxy::is_proxy(rt, obj) {
+        let method = super::proxy::get(rt, obj, key, obj)?;
+        return Ok((!method.is_undefined() && !method.is_none()).then_some(method));
+    }
     if super::protos::is_array_iterator(rt, obj)
         || (obj.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(obj)))
     {
@@ -643,6 +647,9 @@ fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
 }
 
 fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
+    if super::proxy::is_proxy(rt, source) {
+        return start_proxy_layer(rt, state, source);
+    }
     let storage = if Gc::<Dict>::downcast(source).is_some() {
         source
     } else if source.is_obj() && !source.is_list() && !source.is_str() && !source.is_bigint() {
@@ -676,6 +683,29 @@ fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
     Ok(())
 }
 
+/// A proxy layer of `for … in`: a snapshot of its own string keys from its `ownKeys` trap.
+/// Each key is checked with its `getOwnPropertyDescriptor` trap right before it would be
+/// yielded (`enum_next`), so a key removed during the loop is skipped. The proxy itself is
+/// the layer's storage; its `getPrototypeOf` trap leads to the next layer.
+fn start_proxy_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
+    instance::set_field(rt, state, ENUM_SOURCE, source);
+    instance::set_field(rt, state, ENUM_STORAGE, source);
+    instance::set_field(rt, state, ENUM_KEYS, Value::NONE);
+    instance::set_field(rt, state, ENUM_INDEX, int_value(0));
+    let prototype = next_enumerable_proto(rt, source)?;
+    instance::set_field(rt, state, ENUM_HAS_PROTO, Value::from_bool(!prototype.is_none()));
+    let keys = super::proxy::string_keys(rt, source, false)?;
+    let keys = abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, keys.value(rt));
+        let items: Vec<Value> = (0..list::len(keys))
+            .map(|index| list::item_at(keys, index).expect("own key"))
+            .collect();
+        tuple::from_slice(rt, &items)
+    })?;
+    instance::set_field(rt, state, ENUM_KEYS, keys);
+    Ok(())
+}
+
 fn builtin_prototype(rt: &Rt, object: Value) -> Option<(&'static StateKey, &'static [MethodDef])> {
     [
         (&JS_ARRAY_PROTO_KEY, &ARRAY_KEYS_VERSION, super::protos::ARRAY_METHODS),
@@ -690,6 +720,8 @@ fn enum_proto(rt: &Rt, object: Value) -> Value {
     let base = state_rt(rt, &JS_OBJECT_PROTO_KEY);
     if object == base || object.is_none() || object.is_undefined() {
         Value::NONE
+    } else if super::proxy::is_proxy(rt, object) {
+        super::proxy::get_prototype_of(rt, object)?
     } else if let Some(storage) = Gc::<Dict>::downcast(object) {
         super::properties::prototype_or_default(rt, storage)
     } else if object.is_list() {
@@ -855,6 +887,21 @@ fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
                 && !dict::contains(rt, storage, candidate)?
             {
                 continue;
+            }
+            if super::proxy::is_proxy(rt, storage) {
+                let enumerable = abi::rooted(rt, 1, |rt, roots| {
+                    roots.set(0, candidate);
+                    super::properties::reflect_own(rt, storage, candidate)
+                })?;
+                match enumerable {
+                    None => continue,
+                    Some(property) if !property.enumerable() => {
+                        // A non-enumerable own key still hides the prototypes' keys.
+                        mark_seen(rt, state, candidate)?;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
             }
             let key = if candidate.is_str() { candidate } else { super::js_to_string(rt, candidate)? };
             if let Some(seen) = Gc::<Dict>::exact(instance::field(rt, state, ENUM_SEEN)) {

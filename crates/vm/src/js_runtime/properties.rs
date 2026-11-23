@@ -12,11 +12,12 @@ use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
-use objects::{Gc, PyResult, Rt, instance};
+use objects::{BuiltinType, Gc, PyResult, Rt, instance};
 
 use super::ops_helpers::{MAX_CHAIN, get_prop, has_property, js_truthy, property_index};
 use super::{
-    JS_OBJECT_PROTO_KEY, PROTO_FIELD, call_this, int_value, is_callable, is_js_object,
+    JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY,
+    JS_STRING_PROTO_KEY, PROTO_FIELD, call_this, int_value, is_callable, is_js_object,
     is_proto_dict, js_strict_eq, js_to_string, name, new_proto_dict_rt, proto_dict_proto, put,
     state_rt, symbols, type_error,
 };
@@ -29,6 +30,16 @@ const DEFAULT: u32 = ENUMERABLE | CONFIGURABLE | WRITABLE;
 // JS property keys are strings or symbols and cannot collide with these two entries.
 const PROTOTYPE: Value = Value::FALSE;
 const NOT_EXTENSIBLE: Value = Value::TRUE;
+
+/// The result of an ordinary internal method that can refuse: `Err` holds the `TypeError`
+/// message a strict caller (`=`, `delete`, `Object.defineProperty`) throws, while `Reflect`
+/// answers `false`.
+pub(super) type Outcome = Result<(), &'static str>;
+
+/// Throws an [`Outcome`]'s refusal as a `TypeError`.
+pub(super) fn strict(rt: &mut Rt, outcome: Outcome) -> PyResult<()> {
+    outcome.map_err(|message| type_error(rt, message))
+}
 
 /// The three attributes of an ordinary property descriptor.
 #[derive(Clone, Copy)]
@@ -71,20 +82,50 @@ impl Property {
         }
     }
 
+    /// An accessor property; an absent half is `undefined`.
+    pub(super) const fn accessor_pair(
+        getter: Value,
+        setter: Value,
+        enumerable: bool,
+        configurable: bool,
+    ) -> Self {
+        Self {
+            flags: ACCESSOR | (enumerable as u32) * ENUMERABLE | (configurable as u32) * CONFIGURABLE,
+            value: Value::UNDEFINED,
+            getter,
+            setter,
+        }
+    }
+
     pub(super) const fn enumerable(self) -> bool {
         self.flags & ENUMERABLE != 0
     }
 
-    const fn accessor(self) -> bool {
+    pub(super) const fn accessor(self) -> bool {
         self.flags & ACCESSOR != 0
     }
 
-    const fn configurable(self) -> bool {
+    pub(super) const fn configurable(self) -> bool {
         self.flags & CONFIGURABLE != 0
     }
 
-    const fn writable(self) -> bool {
+    pub(super) const fn writable(self) -> bool {
         self.flags & WRITABLE != 0
+    }
+
+    /// The value of a data property (`undefined` for an accessor).
+    pub(super) const fn value(self) -> Value {
+        self.value
+    }
+
+    /// The getter of an accessor property (`undefined` when absent or for data).
+    pub(super) const fn getter(self) -> Value {
+        self.getter
+    }
+
+    /// The setter of an accessor property (`undefined` when absent or for data).
+    pub(super) const fn setter(self) -> Value {
+        self.setter
     }
 
     /// `[[Get]]` of this already located property; an inherited getter sees `receiver`.
@@ -202,6 +243,13 @@ pub(super) fn create(rt: &mut Rt, proto: Value) -> PyResult<Value> {
 /// compiled prototype-link guard compares. Exact dicts record an override in metadata,
 /// which excludes them from native shape routes.
 pub(super) fn set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> PyResult<()> {
+    let outcome = try_set_prototype(rt, target, value)?;
+    strict(rt, outcome)
+}
+
+/// [`set_prototype`] that reports a refused change (a non-extensible object, a cycle).
+/// A non-object `value` still throws.
+pub(super) fn try_set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> PyResult<Outcome> {
     if !value.is_none() && !is_js_object(value) {
         return Err(type_error(
             rt,
@@ -210,27 +258,42 @@ pub(super) fn set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> PyRe
     }
     let default = state_rt(rt, &JS_OBJECT_PROTO_KEY);
     if prototype_or_default(rt, target) == value {
-        return Ok(());
+        return Ok(Ok(()));
     }
     if target.value(rt) == default || !extensible(rt, target) {
-        return Err(type_error(rt, "Object is not extensible"));
+        return Ok(Err("Object is not extensible"));
     }
     let mut next = value;
     let target_value = target.value(rt);
     for _ in 0..MAX_CHAIN {
         let Some(object) = Gc::<Dict>::downcast(next) else { break };
         if next == target_value {
-            return Err(type_error(rt, "Cyclic __proto__ value"));
+            return Ok(Err("Cyclic __proto__ value"));
         }
         let Some(proto) = prototype(rt, object) else { break };
         next = proto;
     }
     if is_proto_dict(rt, target_value) {
         instance::set_field(rt, target_value, PROTO_FIELD, value);
-        return Ok(());
+        return Ok(Ok(()));
     }
     let data = metadata(rt, target)?;
-    dict::setitem(rt, data, PROTOTYPE, value)
+    dict::setitem(rt, data, PROTOTYPE, value)?;
+    Ok(Ok(()))
+}
+
+/// See [`super::plain_descriptor_table`].
+pub(super) fn plain_descriptor_table(rt: &Rt, storage: Gc<Dict>, key: Option<Value>) -> Option<Gc<Dict>> {
+    let data = dict::metadata(storage)?;
+    if dict::lookup_fast(rt, data, PROTOTYPE)?.is_some() {
+        return None;
+    }
+    if let Some(key) = key
+        && dict::lookup_fast(rt, data, key)?.is_some()
+    {
+        return None;
+    }
+    Some(data)
 }
 
 pub(super) fn extensible(rt: &Rt, object: Gc<Dict>) -> bool {
@@ -244,6 +307,69 @@ pub(super) fn extensible(rt: &Rt, object: Gc<Dict>) -> bool {
 pub(super) fn prevent_extensions(rt: &mut Rt, object: Gc<Dict>) -> PyResult<()> {
     let data = metadata(rt, object)?;
     dict::setitem(rt, data, NOT_EXTENSIBLE, Value::TRUE)
+}
+
+/// Ordinary `[[GetPrototypeOf]]` of any value that is not a proxy (`Object.getPrototypeOf`
+/// after `ToObject`): class instances and classes through their class protocol, dicts
+/// through their prototype link, the builtin values through their prototype objects.
+pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
+    if let Some(proto) = super::class_prototype::get_prototype_of(rt, object)? {
+        return Ok(proto);
+    }
+    if let Some(proto) = super::iterators::instance_proto(rt, object) {
+        return Ok(proto);
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(object) {
+        return Ok(prototype_or_default(rt, storage));
+    }
+    if let Some(ty) = Gc::<Type>::downcast(object) {
+        if let Some(base) = ty.base.get()
+            && base != rt.ty(BuiltinType::Object)
+            && base != rt.ty(BuiltinType::Exception)
+        {
+            return Ok(base.value(rt));
+        }
+        return Ok(state_rt(rt, &JS_FUNCTION_PROTO_KEY));
+    }
+    if super::bigint::integer(object).is_some() {
+        return Ok(super::bigint::prototype(rt));
+    }
+    let key = if object.is_list() {
+        &JS_ARRAY_PROTO_KEY
+    } else if object.is_str() {
+        &JS_STRING_PROTO_KEY
+    } else if object.is_int() || object.is_float() {
+        &JS_NUMBER_PROTO_KEY
+    } else if is_callable(rt, object) {
+        &JS_FUNCTION_PROTO_KEY
+    } else {
+        return Ok(rt.type_of(object).value(rt));
+    };
+    Ok(state_rt(rt, key))
+}
+
+/// Ordinary `[[IsExtensible]]` of any JS value that is not a proxy.
+pub(super) fn object_extensible(rt: &Rt, object: Value) -> bool {
+    if let Some(items) = Gc::<List>::exact(object) {
+        return super::array_props::is_extensible(rt, items);
+    }
+    match Gc::<Dict>::downcast(object) {
+        Some(storage) => extensible(rt, storage),
+        None => is_js_object(object),
+    }
+}
+
+/// Ordinary `[[PreventExtensions]]` of any JS value that is not a proxy: whether the object
+/// is non-extensible afterwards.
+pub(super) fn object_prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<bool> {
+    if let Some(items) = Gc::<List>::exact(object) {
+        super::array_props::prevent_extensions(rt, items)?;
+        return Ok(true);
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(object) {
+        prevent_extensions(rt, storage)?;
+    }
+    Ok(true)
 }
 
 pub(super) fn own(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Property>> {
@@ -271,15 +397,24 @@ pub(super) fn has_own(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<boo
 
 /// Reflects ordinary dictionary properties and the own fields of native JS objects.
 pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option<Property>> {
+    if super::proxy::is_proxy(rt, object) {
+        return super::proxy::own_property(rt, object, key);
+    }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
         return own(rt, storage, key);
     }
     if let Some(value) = super::resource::own_field(rt, object, key) {
         return Ok(Some(Property::data(value, true, false, true)));
     }
+    if let Some(found) = super::class_prototype::own_property(rt, object, key)? {
+        return Ok(found);
+    }
+    if let Some(items) = Gc::<List>::exact(object) {
+        return super::array_props::reflect_own(rt, items, key);
+    }
     let text = Gc::<Str>::exact(key);
     let length = text.is_some_and(|text| super::str_is(text, "length"));
-    if let Some(values) = Gc::<List>::exact(object).or_else(|| super::arguments::items(rt, object))
+    if let Some(values) = super::arguments::items(rt, object)
     {
         if length {
             let n = int_value(i64::try_from(list::len(values)).unwrap_or(i64::MAX));
@@ -308,19 +443,8 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
             return Ok(Some(Property::data(value, false, true, false)));
         }
     }
-    if let Some(array) = super::buffers::typed_array(&object) {
-        // Elements are writable unless a readonly export backs the view; expandos are
-        // ordinary data properties.
-        let element = text.and_then(property_index).is_some();
-        let writable = !(element && array.is_readonly());
-        if super::typed_array::has_property(rt, object, key, true)? == Some(true)
-            && let Some(value) = super::typed_array::get_property(rt, object, key)?
-        {
-            return Ok(Some(Property::data(value, writable, true, true)));
-        }
-        if element {
-            return Ok(None);
-        }
+    if let Some(found) = super::typed_array::own_property(rt, object, key)? {
+        return Ok(found);
     }
     let storage = Gc::<Type>::downcast(object)
         .map(super::type_namespace)
@@ -331,7 +455,7 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
     Ok(None)
 }
 
-fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
+pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
     let raw = if property.accessor() { Value::UNDEFINED } else { property.value };
     store(rt, target, key, raw)?;
     if property.flags == DEFAULT {
@@ -351,8 +475,9 @@ fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResu
     })
 }
 
-#[derive(Default)]
-struct Descriptor {
+/// A property descriptor whose absent fields are `None` (ES `Property Descriptor`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Descriptor {
     value: Option<Value>,
     getter: Option<Value>,
     setter: Option<Value>,
@@ -362,9 +487,9 @@ struct Descriptor {
 }
 
 impl Descriptor {
-    /// `ToPropertyDescriptor`; `roots` keep the field values alive (a getter may create
-    /// them) until the caller stores the result.
-    fn parse(rt: &mut Rt, descriptor: Value, roots: &mut RootSlots<'_>) -> PyResult<Self> {
+    /// `ToPropertyDescriptor`; `roots` (three slots) keep the field values alive (a getter
+    /// may create them) until the caller stores the result.
+    pub(super) fn parse(rt: &mut Rt, descriptor: Value, roots: &mut RootSlots<'_>) -> PyResult<Self> {
         if !is_js_object(descriptor) {
             return Err(type_error(rt, "Property description must be an object"));
         }
@@ -397,7 +522,41 @@ impl Descriptor {
         Ok(descriptor)
     }
 
-    const fn accessor(&self) -> bool {
+    /// `{ value }`: changes only the value (`OrdinarySetWithOwnDescriptor` on an existing
+    /// receiver property).
+    pub(super) const fn value_only(value: Value) -> Self {
+        Self { value: Some(value), getter: None, setter: None, enumerable: None, configurable: None, writable: None }
+    }
+
+    /// The descriptor of `CreateDataProperty`: a writable, enumerable, configurable value.
+    pub(super) const fn plain(value: Value) -> Self {
+        Self {
+            value: Some(value),
+            getter: None,
+            setter: None,
+            enumerable: Some(true),
+            configurable: Some(true),
+            writable: Some(true),
+        }
+    }
+
+    /// The descriptor `SetIntegrityLevel` applies to one key: non-configurable, and for a
+    /// frozen data property also non-writable.
+    pub(super) const fn locked(writable: Option<bool>) -> Self {
+        Self { value: None, getter: None, setter: None, enumerable: None, configurable: Some(false), writable }
+    }
+
+    /// The `configurable` field, if present.
+    pub(super) const fn configurable(&self) -> Option<bool> {
+        self.configurable
+    }
+
+    /// The `writable` field, if present.
+    pub(super) const fn writable(&self) -> Option<bool> {
+        self.writable
+    }
+
+    pub(super) const fn accessor(&self) -> bool {
         self.getter.is_some() || self.setter.is_some()
     }
 
@@ -405,37 +564,117 @@ impl Descriptor {
         self.value.is_some() || self.writable.is_some()
     }
 
-    fn apply(&self, rt: &mut Rt, current: Option<Property>) -> PyResult<Property> {
-        let mut property =
-            current.unwrap_or_else(|| Property::data(Value::UNDEFINED, false, false, false));
-        let change_kind =
-            (self.accessor() && !property.accessor()) || (self.is_data() && property.accessor());
-        if current.is_some() && !property.configurable() {
-            let invalid = || {
-                self.configurable == Some(true)
-                    || self
-                        .enumerable
-                        .is_some_and(|enumerable| enumerable != property.enumerable())
-                    || change_kind
-            };
-            let disallowed = invalid()
-                || if property.accessor() {
-                    self.getter
-                        .is_some_and(|getter| !same_value(getter, property.getter))
-                        || self
-                            .setter
-                            .is_some_and(|setter| !same_value(setter, property.setter))
-                } else {
-                    !property.writable()
-                        && (self.writable == Some(true)
-                            || self
-                                .value
-                                .is_some_and(|value| !same_value(value, property.value)))
-                };
-            if disallowed {
-                return Err(type_error(rt, "Cannot redefine non-configurable property"));
+    /// The fields as a typed array's `[[DefineOwnProperty]]` takes them.
+    pub(super) const fn request(&self) -> super::typed_array::DefineRequest {
+        super::typed_array::DefineRequest {
+            value: self.value,
+            getter: self.getter,
+            setter: self.setter,
+            writable: self.writable,
+            enumerable: self.enumerable,
+            configurable: self.configurable,
+        }
+    }
+
+    /// `FromPropertyDescriptor`: a fresh object with the present fields only.
+    pub(super) fn to_object(&self, rt: &mut Rt) -> PyResult<Value> {
+        let result = dict::new(rt)?;
+        rooted(rt, 1, |rt, roots| {
+            roots.set(0, result);
+            let target = Gc::<Dict>::exact(result).expect("fresh dict");
+            if let Some(value) = self.value {
+                put(rt, target, "value", value)?;
+            }
+            if let Some(writable) = self.writable {
+                put(rt, target, "writable", Value::from_bool(writable))?;
+            }
+            if let Some(getter) = self.getter {
+                put(rt, target, "get", getter)?;
+            }
+            if let Some(setter) = self.setter {
+                put(rt, target, "set", setter)?;
+            }
+            if let Some(enumerable) = self.enumerable {
+                put(rt, target, "enumerable", Value::from_bool(enumerable))?;
+            }
+            if let Some(configurable) = self.configurable {
+                put(rt, target, "configurable", Value::from_bool(configurable))?;
+            }
+            Ok(result)
+        })
+    }
+
+    /// `CompletePropertyDescriptor` as a descriptor with every field of its kind present.
+    pub(super) fn completed(&self) -> Self {
+        let property = self.complete();
+        let accessor = property.accessor();
+        Self {
+            value: (!accessor).then_some(property.value),
+            getter: accessor.then_some(property.getter),
+            setter: accessor.then_some(property.setter),
+            enumerable: Some(property.enumerable()),
+            configurable: Some(property.configurable()),
+            writable: (!accessor).then_some(property.writable()),
+        }
+    }
+
+    /// `CompletePropertyDescriptor`: absent fields take their defaults.
+    pub(super) fn complete(&self) -> Property {
+        let mut property = Property::data(Value::UNDEFINED, false, false, false);
+        if self.accessor() {
+            property.flags = ACCESSOR;
+            property.getter = self.getter.unwrap_or(Value::UNDEFINED);
+            property.setter = self.setter.unwrap_or(Value::UNDEFINED);
+        } else {
+            property.value = self.value.unwrap_or(Value::UNDEFINED);
+            if self.writable == Some(true) {
+                property.flags |= WRITABLE;
             }
         }
+        if self.enumerable == Some(true) {
+            property.flags |= ENUMERABLE;
+        }
+        if self.configurable == Some(true) {
+            property.flags |= CONFIGURABLE;
+        }
+        property
+    }
+
+    /// `IsCompatiblePropertyDescriptor`: whether `ValidateAndApplyPropertyDescriptor` would
+    /// accept this descriptor for the property `current` (absent: a new property of an
+    /// object that is `extensible` or not).
+    pub(super) fn compatible(&self, current: Option<Property>, extensible: bool) -> bool {
+        let Some(property) = current else {
+            return extensible;
+        };
+        if property.configurable() {
+            return true;
+        }
+        let change_kind =
+            (self.accessor() && !property.accessor()) || (self.is_data() && property.accessor());
+        if self.configurable == Some(true)
+            || self.enumerable.is_some_and(|enumerable| enumerable != property.enumerable())
+            || change_kind
+        {
+            return false;
+        }
+        if property.accessor() {
+            return !(self.getter.is_some_and(|getter| !same_value(getter, property.getter))
+                || self.setter.is_some_and(|setter| !same_value(setter, property.setter)));
+        }
+        property.writable()
+            || !(self.writable == Some(true)
+                || self.value.is_some_and(|value| !same_value(value, property.value)))
+    }
+
+    /// The property after applying this descriptor to `current` (absent: a new property),
+    /// once [`Self::compatible`] accepted it.
+    fn apply(&self, current: Option<Property>) -> Property {
+        let Some(mut property) = current else {
+            return self.complete();
+        };
+        let change_kind =
+            (self.accessor() && !property.accessor()) || (self.is_data() && property.accessor());
         if change_kind {
             property = Property {
                 flags: (property.flags & (ENUMERABLE | CONFIGURABLE))
@@ -465,11 +704,12 @@ impl Descriptor {
         if let Some(setter) = self.setter {
             property.setter = setter;
         }
-        Ok(property)
+        property
     }
 }
 
-fn same_value(a: Value, b: Value) -> bool {
+/// `SameValue`.
+pub(super) fn same_value(a: Value, b: Value) -> bool {
     match (
         super::ops_helpers::number_of(a),
         super::ops_helpers::number_of(b),
@@ -485,22 +725,8 @@ pub(super) fn define_data(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Valu
     if dict::metadata(target).is_none() {
         return store(rt, target, key, value);
     }
-    let current = own(rt, target, key)?;
-    if current.is_none() && !extensible(rt, target) {
-        return Err(type_error(
-            rt,
-            "Cannot define property on a non-extensible object",
-        ));
-    }
-    let descriptor = Descriptor {
-        value: Some(value),
-        writable: Some(true),
-        enumerable: Some(true),
-        configurable: Some(true),
-        ..Descriptor::default()
-    };
-    let property = descriptor.apply(rt, current)?;
-    save(rt, target, key, property)
+    let outcome = define_checked(rt, target, key, &Descriptor::plain(value))?;
+    strict(rt, outcome)
 }
 
 /// Installs a data descriptor for a builtin without running guest code.
@@ -546,18 +772,44 @@ pub(super) fn install_accessor(
     )
 }
 
-/// `ValidateAndApplyPropertyDescriptor` from a JS descriptor object (`defineProperty`).
-pub(super) fn define(rt: &mut Rt, target: Gc<Dict>, key: Value, descriptor: Value) -> PyResult<()> {
-    rooted(rt, 4, |rt, roots| {
-        roots.set(3, key);
-        let requested = Descriptor::parse(rt, descriptor, roots)?;
-        let current = own(rt, target, key)?;
-        if current.is_none() && !extensible(rt, target) {
-            return Err(type_error(rt, "Cannot define property on a non-extensible object"));
-        }
-        let property = requested.apply(rt, current)?;
-        save(rt, target, key, property)
-    })
+/// `ValidateAndApplyPropertyDescriptor` on a dict, reporting a refusal.
+pub(super) fn define_checked(
+    rt: &mut Rt,
+    target: Gc<Dict>,
+    key: Value,
+    requested: &Descriptor,
+) -> PyResult<Outcome> {
+    let current = own(rt, target, key)?;
+    if current.is_none() && !extensible(rt, target) {
+        return Ok(Err("Cannot define property on a non-extensible object"));
+    }
+    if !requested.compatible(current, true) {
+        return Ok(Err("Cannot redefine non-configurable property"));
+    }
+    save(rt, target, key, requested.apply(current))?;
+    Ok(Ok(()))
+}
+
+/// Ordinary `[[DefineOwnProperty]]` of any JS value that is not a proxy: typed-array
+/// elements, then dicts; other objects take a data value through an assignment and refuse
+/// accessors.
+pub(super) fn define_own(rt: &mut Rt, object: Value, key: Value, requested: &Descriptor) -> PyResult<Outcome> {
+    if let Some(accepted) = super::typed_array::define_own_property(rt, object, key, requested.request())? {
+        return Ok(if accepted { Ok(()) } else { Err("Cannot redefine property") });
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(object) {
+        return define_checked(rt, storage, key, requested);
+    }
+    if let Some(items) = Gc::<List>::exact(object) {
+        return super::array_props::define_own(rt, items, key, requested);
+    }
+    if requested.accessor() {
+        return Ok(Err("accessor properties are not supported"));
+    }
+    if let Some(value) = requested.value {
+        super::ops_helpers::set_prop(rt, object, key, value)?;
+    }
+    Ok(Ok(()))
 }
 
 /// Defines (or merges into) one accessor half, as an object literal `get`/`set` does:
@@ -577,40 +829,63 @@ pub(super) fn define_accessor_half(
         ..Descriptor::default()
     };
     let current = own(rt, target, key)?;
-    let property = descriptor.apply(rt, current)?;
-    save(rt, target, key, property)
+    if !descriptor.compatible(current, true) {
+        return Err(type_error(rt, "Cannot redefine non-configurable property"));
+    }
+    save(rt, target, key, descriptor.apply(current))
 }
 
 /// A strict JS assignment. Descriptor lookups need no calling operation until the selected
 /// setter. Python dict subclasses keep their raw mapping store.
 pub(super) fn set(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+    let outcome = assign(rt, target, key, value)?;
+    strict(rt, outcome)
+}
+
+/// `[[Set]]` of a dict as its own receiver, reporting a refused assignment (a read-only or
+/// getter-only property, a non-extensible object, a proxy trap's `false`) instead of
+/// throwing. A proxy on the prototype chain receives the assignment with this receiver.
+pub(super) fn assign(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<Outcome> {
     let receiver = target.value(rt);
     if !is_js_dict(rt, receiver) {
-        return dict::setitem(rt, target, key, value);
+        dict::setitem(rt, target, key, value)?;
+        return Ok(Ok(()));
     }
     // An own entry without metadata is a plain writable data property.
     if dict::metadata(target).is_none() && dict::lookup(rt, target, key)?.is_some() {
-        return dict::set_js_property(rt, target, key, value);
+        dict::set_js_property(rt, target, key, value)?;
+        return Ok(Ok(()));
     }
     let mut current = receiver;
     let mut own_entry = false;
     for _ in 0..MAX_CHAIN {
         // Class prototypes and other non-dict links are not consulted, as before descriptors.
-        let Some(storage) = Gc::<Dict>::downcast(current) else { break };
+        let Some(storage) = Gc::<Dict>::downcast(current) else {
+            if super::proxy::is_proxy(rt, current) {
+                let done = super::proxy::set(rt, current, key, value, receiver)?;
+                return Ok(if done { Ok(()) } else { Err("'set' on proxy: trap returned falsish") });
+            }
+            // A typed array decides its elements' stores through another receiver.
+            if let Some(done) = super::typed_array::set_property_checked(rt, current, key, value, receiver)? {
+                return Ok(if done { Ok(()) } else { Err("Cannot assign to read-only property") });
+            }
+            break;
+        };
         if let Some(property) = own(rt, storage, key)? {
             if property.accessor() {
                 if property.setter.is_undefined() {
-                    return Err(type_error(rt, "Cannot set a property which has only a getter"));
+                    return Ok(Err("Cannot set a property which has only a getter"));
                 }
-                return rooted(rt, 3, |rt, roots| {
+                rooted(rt, 3, |rt, roots| {
                     roots.set(0, property.setter);
                     roots.set(1, receiver);
                     roots.set(2, value);
-                    call_this(rt, property.setter, receiver, &[value]).map(drop)
-                });
+                    call_this(rt, property.setter, receiver, &[value])
+                })?;
+                return Ok(Ok(()));
             }
             if !property.writable() {
-                return Err(type_error(rt, "Cannot assign to read-only property"));
+                return Ok(Err("Cannot assign to read-only property"));
             }
             own_entry = current == receiver;
             break;
@@ -618,21 +893,29 @@ pub(super) fn set(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> Py
         current = prototype_or_default(rt, storage);
     }
     if !own_entry && !extensible(rt, target) {
-        return Err(type_error(rt, "Cannot add property to a non-extensible object"));
+        return Ok(Err("Cannot add property to a non-extensible object"));
     }
-    dict::set_js_property(rt, target, key, value)
+    dict::set_js_property(rt, target, key, value)?;
+    Ok(Ok(()))
 }
 
 /// `[[Delete]]`; the key's attributes leave with it, so a later plain store is ordinary.
 pub(super) fn delete(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<()> {
+    let outcome = remove(rt, target, key)?;
+    strict(rt, outcome)
+}
+
+/// [`delete`] reporting a non-configurable property instead of throwing.
+pub(super) fn remove(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Outcome> {
     let Some(property) = own(rt, target, key)? else {
-        return Ok(());
+        return Ok(Ok(()));
     };
     if !property.configurable() {
-        return Err(type_error(rt, "Cannot delete non-configurable property"));
+        return Ok(Err("Cannot delete non-configurable property"));
     }
     dict::delitem(rt, target, key)?;
-    forget(rt, target, key)
+    forget(rt, target, key)?;
+    Ok(Ok(()))
 }
 
 /// Drops `key`'s attributes, if any, after its entry was removed or replaced by plain data.

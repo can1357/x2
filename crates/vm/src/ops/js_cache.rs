@@ -439,6 +439,9 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
         }
         _ => prop_value(rt, plan, object)?,
     };
+    if js_runtime::proxy::is_proxy(rt, callable) {
+        return None;
+    }
     let receiver = if js_runtime::binds_receiver(callable) { object } else { Value::NO_SELF };
     Some((callable, receiver))
 }

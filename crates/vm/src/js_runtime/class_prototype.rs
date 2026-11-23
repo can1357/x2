@@ -175,8 +175,12 @@ pub(super) fn default_instance_constructor(rt: &Rt, obj: Value, key: Gc<Str>) ->
         return None;
     }
     let class = rt.type_of(obj);
-    if !is_class(class)
-        || !attribute::uses_generic_getattribute(rt, class)
+    if !is_class(class) {
+        return super::type_rt(rt, &super::JS_ERROR_TYPE)
+            .filter(|&error| mro::is_subtype(class, error))
+            .map(|_| class.value(rt));
+    }
+    if !attribute::uses_generic_getattribute(rt, class)
         || class.slot(Slot::GetAttr).is_some()
     {
         return None;
@@ -436,6 +440,44 @@ pub(super) fn delete_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<O
         }
         Ok(Some(true))
     })
+}
+
+/// `[[GetOwnProperty]]` of a class prototype view (its methods, accessors and
+/// `constructor`) or of a class's reserved `prototype`. Outer `None` when `obj` is neither
+/// (or the key is a class's other own member, left to the ordinary reflection).
+pub(super) fn own_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Option<super::properties::Property>>> {
+    use super::properties::Property;
+    let Some(text) = Gc::<Str>::exact(key) else {
+        return Ok(owner(obj).map(|_| None));
+    };
+    if let Some(class) = owner(obj) {
+        if private_key(text) {
+            return Ok(Some(None));
+        }
+        string::hash(rt, text);
+        let Some(value) = own_prototype_entry(rt, class, text) else { return Ok(Some(None)) };
+        if !rt.is_exact(value, BuiltinType::Property) {
+            return Ok(Some(Some(Property::data(value, true, false, true))));
+        }
+        return abi::rooted(rt, 2, |rt, roots| {
+            let half = |rt: &mut Rt, field: &'static str| -> PyResult<Value> {
+                let field = super::name(rt, field)?;
+                let function = attribute::getattr(rt, value, field)?;
+                Ok(if function.is_none() { Value::UNDEFINED } else { function })
+            };
+            roots.set(0, half(rt, "fget")?);
+            roots.set(1, half(rt, "fset")?);
+            Ok(Some(Some(Property::accessor_pair(roots[0], roots[1], false, true))))
+        });
+    }
+    if let Some(class) = Gc::<Type>::downcast(obj).filter(|&ty| is_class(ty) && ordinary_metatype_get(rt, ty)) {
+        string::hash(rt, text);
+        if is_reserved_prototype(rt, class, text) {
+            let proto = prototype(rt, class)?;
+            return Ok(Some(Some(Property::data(proto, false, false, false))));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn get_prototype_of(rt: &mut Rt, obj: Value) -> PyResult<Option<Value>> {

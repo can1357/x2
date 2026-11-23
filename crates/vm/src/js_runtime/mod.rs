@@ -35,6 +35,8 @@ mod ops_helpers;
 mod private;
 mod promise;
 mod properties;
+pub(crate) mod proxy;
+mod regexp;
 mod protos;
 mod trace_leaf;
 pub mod typed_array;
@@ -163,6 +165,7 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     buffers::install(&mut vm.rt, globals)?;
     symbols::install(&mut vm.rt, globals)?;
     weak_collections::install(&mut vm.rt, globals)?;
+    proxy::install(&mut vm.rt, globals)?;
     control::install_iterator_methods(&mut vm.rt)?;
     collections::install_symbols(&mut vm.rt)?;
     date::install(&mut vm.rt, globals)?;
@@ -459,6 +462,9 @@ pub fn binds_receiver(value: Value) -> bool {
 /// through a bound method, `METHOD` code and native prototype methods with `this` first,
 /// anything else without `this`.
 pub(crate) fn call_this(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -> PyResult<Value> {
+    if proxy::is_proxy(rt, func) {
+        return proxy::call(rt, func, this, args);
+    }
     if let Some(function) = Gc::<Function>::exact(func) {
         let code = function.code();
         if code.has_flags(CodeFlags::JS_THIS) {
@@ -539,6 +545,9 @@ pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
 
 /// Own string keys in standard JS order, optionally excluding non-enumerables.
 fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<List>> {
+    if proxy::is_proxy(rt, obj) {
+        return proxy::string_keys(rt, obj, enumerable_only);
+    }
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, obj);
         let out = list::with_capacity(rt, 0)?;
@@ -848,6 +857,9 @@ fn js_initializer(class: Gc<Type>) -> Option<Gc<Function>> {
 fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let ctor = args[0];
     let rest = &args[1..];
+    if let Some(value) = proxy::new_hook(rt, ctor, rest)? {
+        return Ok(value);
+    }
     if symbols::is_constructor(rt, ctor) {
         return Err(type_error(rt, "Symbol is not a constructor"));
     }
@@ -954,6 +966,12 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "Cannot convert undefined or null to object"));
     }
     let key = properties::key(rt, key)?;
+    if proxy::is_proxy(rt, obj) {
+        if !proxy::delete(rt, obj, key)? {
+            return Err(type_error(rt, "'deleteProperty' on proxy: trap returned falsish"));
+        }
+        return Ok(Value::TRUE);
+    }
     if control::is_iterator_key(rt, key) && control::set_iterator_property(rt, obj, None)? {
         return Ok(Value::TRUE);
     }
@@ -1089,6 +1107,9 @@ fn copy_enumerable(
     if source.is_none() || source.is_undefined() {
         return Ok(());
     }
+    if proxy::is_proxy(rt, source) {
+        return proxy::copy_enumerable(rt, source, store);
+    }
     if let Some(storage) = Gc::<Dict>::downcast(source) {
         return object_literal::visit_dict_keys(rt, storage, true, |rt, original, key| {
             if let Some(property) = properties::own(rt, storage, original)?
@@ -1146,6 +1167,18 @@ fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:buffer" {
         return library::buffer_codecs(vm_of(rt));
     }
+    }
+    if spec == "internal:py" {
+        return pyglue::module(vm_of(rt));
+    }
+    if spec == "internal:types" {
+        return proxy::types_module(vm_of(rt));
+    }
+    if spec == "internal:commonjs" {
+        return commonjs::bind(vm_of(rt), arg(args, 1));
+    }
+    if spec == "internal:modules" {
+        return commonjs::natives(vm_of(rt));
     }
     if spec.starts_with("node:") || spec.starts_with("internal:") {
         return library::load(vm_of(rt), &spec);

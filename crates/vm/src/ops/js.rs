@@ -797,6 +797,7 @@ pub unsafe fn JS_LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
     let state = unsafe { &raw mut (*site).state };
     let callable = if unsafe { (*state).counter } != 0
         && let Some(callable) = fast_own(rt, object, unsafe { (*site).name }, o.fast())
+        && !js_runtime::proxy::is_proxy(rt, callable)
     {
         let receiver = if js_runtime::binds_receiver(callable) { object } else { Value::NO_SELF };
         // SAFETY: live site and verified F6 output.

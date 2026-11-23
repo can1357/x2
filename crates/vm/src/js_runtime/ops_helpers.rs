@@ -322,7 +322,11 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
         ["valueOf", "toString"]
     };
     let base_exception = rt.ty(BuiltinType::BaseException);
-    let is_python_object = !val.is_dict() && !val.is_list() && Gc::<Dict>::downcast(val).is_none();
+    let is_python_object = !val.is_dict()
+        && !val.is_list()
+        && Gc::<Dict>::downcast(val).is_none()
+        && !super::proxy::is_proxy(rt, val)
+        && super::iterators::instance_proto(rt, val).is_none();
     for method in order {
         let key = name(rt, method)?;
         let found = if is_python_object {
@@ -793,6 +797,10 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         let key = properties::key(rt, key)?;
         return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some());
     }
+    if super::proxy::is_proxy(rt, obj) {
+        let key = properties::key(rt, key)?;
+        return super::proxy::has(rt, obj, key);
+    }
     let array = Gc::<List>::exact(obj);
     if array.is_some() && super::control::is_iterator_key(rt, key) {
         return Ok(super::control::iterator_property(rt, obj)?.is_some());
@@ -847,6 +855,16 @@ fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
         return Ok(false);
     }
     let key = rt.name(Name::Prototype);
+    if super::proxy::is_proxy(rt, ctor) {
+        let target = super::proxy::get(rt, ctor, key, ctor)?;
+        if is_primitive(target) {
+            return Err(type_error(rt, "Function has non-object prototype in instanceof check"));
+        }
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, target);
+            has_instance_prototype_slow(rt, value, target)
+        });
+    }
     let flags = function_flags(ctor);
     let target = match attribute::getattr_opt(rt, ctor, key)? {
         Some(target) => target,
@@ -860,6 +878,22 @@ fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
         return Err(type_error(rt, "Function has non-object prototype in instanceof check"));
     }
     Ok(has_instance_prototype(rt, value, target))
+}
+
+/// `OrdinaryHasInstance`'s prototype walk through `[[GetPrototypeOf]]`, for a chain that
+/// reaches a proxy.
+fn has_instance_prototype_slow(rt: &mut Rt, value: Value, target: Value) -> PyResult<bool> {
+    let mut proto = super::proxy::get_prototype_of(rt, value)?;
+    for _ in 0..MAX_CHAIN {
+        if proto.is_none() || proto.is_undefined() || proto.is_unbound() {
+            return Ok(false);
+        }
+        if proto == target {
+            return Ok(true);
+        }
+        proto = super::proxy::get_prototype_of(rt, proto)?;
+    }
+    Ok(false)
 }
 
 /// `value instanceof ctor` when the RHS is a Python-backed class. No user code can run.
@@ -938,9 +972,15 @@ fn instance_prototype(rt: &Rt, value: Value) -> Value {
     Value::UNDEFINED
 }
 
-fn has_instance_prototype(rt: &Rt, value: Value, target: Value) -> bool {
-    let mut proto = instance_prototype(rt, value);
+/// The prototype walk of `instanceof` without user code; `None` when it reaches a proxy,
+/// whose `getPrototypeOf` trap the caller must run.
+fn has_instance_prototype(rt: &Rt, value: Value, target: Value) -> Option<bool> {
+    let mut current = value;
     for _ in 0..MAX_CHAIN {
+        if super::proxy::is_proxy(rt, current) {
+            return None;
+        }
+        let proto = instance_prototype(rt, current);
         if proto.is_none() || proto.is_undefined() || proto.is_unbound() {
             return false;
         }
@@ -1023,6 +1063,13 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
             return Ok(None);
         }
         let Some(storage) = Gc::<Dict>::downcast(current) else {
+            if super::proxy::is_proxy(rt, current) {
+                return if read {
+                    super::proxy::get(rt, current, key, receiver).map(Some)
+                } else {
+                    Ok(super::proxy::has(rt, current, key)?.then_some(Value::TRUE))
+                };
+            }
             if let Some(found) = super::class_prototype::lookup_chain(rt, current, receiver, key, read)? {
                 return Ok(found);
             }
@@ -1073,6 +1120,10 @@ pub fn js_get_prop_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<
 
 /// [`js_get_prop_slow`] on a runtime.
 pub fn get_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+    if super::proxy::is_proxy(rt, obj) {
+        let key = properties::key(rt, key)?;
+        return super::proxy::get(rt, obj, key, obj);
+    }
     if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
         // `iterator_property` reports its own null/undefined error and the storage slots of
         // the built-in prototypes; other receivers keep their symbol keys as ordinary entries.
@@ -1099,6 +1150,9 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
     let text = Gc::<Str>::exact(key);
     if Gc::<Dict>::downcast(obj).is_some() {
         return Ok(chain_lookup(rt, obj, key)?.unwrap_or(Value::UNDEFINED));
+    }
+    if super::proxy::is_proxy(rt, obj) {
+        return super::proxy::get(rt, obj, key, obj);
     }
     if promise::is_promise(rt, obj) {
         return Ok(promise::js_lookup(rt, obj, key)?.unwrap_or(Value::UNDEFINED));
@@ -1244,6 +1298,9 @@ pub fn js_set_prop_slow(vm: &mut VmThread, obj: Value, name: Value, val: Value) 
 
 /// [`js_set_prop_slow`] on a runtime.
 pub fn set_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    if super::proxy::is_proxy(rt, obj) {
+        return set_proxy_prop(rt, obj, key, val);
+    }
     if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
         return set_symbol_prop(rt, obj, key, val);
     }
@@ -1251,6 +1308,20 @@ pub fn set_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()>
         return Ok(());
     }
     set_ordinary_prop(rt, obj, key, val)
+}
+
+/// A strict assignment to a proxy: the `set` trap's `false` throws.
+fn set_proxy_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    let key = properties::key(rt, key)?;
+    let done = abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, key);
+        super::proxy::set(rt, obj, key, val, obj)
+    })?;
+    if done {
+        return Ok(());
+    }
+    let shown = Gc::<Str>::exact(key).map_or_else(|| "Symbol()".to_owned(), rust_text);
+    Err(type_error(rt, format_args!("'set' on proxy: trap returned falsish for property '{shown}'")))
 }
 
 /// `obj[key] = val` for a symbol `key`, which never coerces to a string name.
@@ -1354,6 +1425,10 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
     if Gc::<Dict>::downcast(obj).is_some() {
         return Ok(with_receiver(chain_lookup(rt, obj, key)?));
     }
+    if super::proxy::is_proxy(rt, obj) {
+        let value = super::proxy::get(rt, obj, key, obj)?;
+        return method_with_receiver(rt, Some(value), obj);
+    }
     if promise::is_promise(rt, obj) {
         return Ok(with_receiver(promise::js_lookup(rt, obj, key)?));
     }
@@ -1414,6 +1489,19 @@ pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResu
     }
 }
 
+/// `(callable, receiver)` for a method found on a dict or a proxy: a callable proxy is bound
+/// to the receiver, since its `Call` slot cannot take one.
+fn method_with_receiver(rt: &mut Rt, found: Option<Value>, obj: Value) -> PyResult<(Value, Value)> {
+    Ok(match found {
+        Some(method) if super::proxy::is_proxy(rt, method) && is_callable(rt, method) => {
+            (super::proxy::bind_method(rt, method, obj)?, Value::NO_SELF)
+        }
+        Some(method) if binds_receiver(method) => (method, obj),
+        Some(method) => (method, Value::NO_SELF),
+        None => (Value::UNDEFINED, Value::NO_SELF),
+    })
+}
+
 /// Whether `obj` has a Python `__getitem__`/`__setitem__` (`slot`).
 fn has_slot(rt: &Rt, obj: Value, slot: Slot) -> bool {
     rt.type_of(obj).slot(slot).is_some()
@@ -1447,6 +1535,9 @@ pub fn js_get_elem_slow(vm: &mut VmThread, obj: Value, key: Value) -> PyResult<V
 
 /// [`js_get_elem_slow`] on a runtime.
 pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+    if super::proxy::is_proxy(rt, obj) {
+        return get_prop(rt, obj, key);
+    }
     if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
         return get_prop(rt, obj, key);
     }
@@ -1506,6 +1597,9 @@ pub fn js_set_elem_slow(vm: &mut VmThread, obj: Value, key: Value, val: Value) -
 
 /// [`js_set_elem_slow`] on a runtime.
 pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    if super::proxy::is_proxy(rt, obj) {
+        return set_proxy_prop(rt, obj, key, val);
+    }
     if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
         return set_symbol_prop(rt, obj, key, val);
     }
