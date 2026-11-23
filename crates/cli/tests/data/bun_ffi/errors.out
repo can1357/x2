@@ -5,7 +5,7 @@ dlopen num opts !! TypeError "ERR_INVALID_ARG_TYPE" "Expected an options object 
 dlopen empty !! TypeError "ERR_INVALID_ARG_TYPE" "Expected at least one symbol"   true
 dlopen empty name !! TypeError "ERR_INVALID_ARG_TYPE" "Invalid library name"   true
 dlopen undefined name !! TypeError "ERR_INVALID_ARG_TYPE" "Expected string"   true
-dlopen missing sym !! TypeError "ERR_INVALID_ARG_TYPE" "Symbol \"nope_sym\" not found in \"/tmp/bunprobe/libfixture.dylib\""   true
+dlopen missing sym !! TypeError "ERR_INVALID_ARG_TYPE" "Symbol \"nope_sym\" not found in \"<fixture>\""   true
 dlopen sym not obj !! TypeError "ERR_INVALID_ARG_VALUE" "Expected an object for key \"add_i32\""   true
 dlopen args not array !! Error undefined "Expected an object with \"args\" as an array"   false
 dlopen args obj !! Error undefined "Expected an object with \"args\" as an array"   false

@@ -5,7 +5,9 @@ function show(label, fn) {
     const r = fn();
     console.log(label, "->", r instanceof Error ? `returned ${r.constructor.name} ${r.code} ${r.message}` : typeof r);
   } catch (e) {
-    const message = String(e?.message).replace(/^(Failed to open library "[^"]*"): .*$/s, "$1: <dlerror>");
+    const message = String(e?.message)
+      .replace(/^(Failed to open library "[^"]*"): .*$/s, "$1: <dlerror>")
+      .replaceAll(lib, "<fixture>");
     console.log(label, "!!", e?.name, JSON.stringify(e?.code), JSON.stringify(message), e?.syscall ?? "", e?.errno ?? "", e instanceof TypeError);
   }
 }
