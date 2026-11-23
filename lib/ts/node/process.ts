@@ -60,19 +60,19 @@ const envHandler: ProxyHandler<Dynamic> = {
 		if (key !== "TZ" || receiver !== envCache) return Reflect.set(target, key, value, receiver);
 		const text = `${value as string}`;
 		const stored = Reflect.set(target, key, text);
-		applyTimeZone(text);
+		if (stored) applyTimeZone(text);
 		return stored;
 	},
 	defineProperty(target: Dynamic, key: string | symbol, descriptor: PropertyDescriptor): boolean {
 		if (key !== "TZ" || !("value" in descriptor)) return Reflect.defineProperty(target, key, descriptor);
 		const text = `${descriptor.value as string}`;
 		const defined = Reflect.defineProperty(target, key, { ...descriptor, value: text });
-		applyTimeZone(text);
+		if (defined) applyTimeZone(text);
 		return defined;
 	},
 	deleteProperty(target: Dynamic, key: string | symbol): boolean {
 		const deleted = Reflect.deleteProperty(target, key);
-		if (key === "TZ") icu.setTimeZoneOverride("");
+		if (deleted && key === "TZ") icu.setTimeZoneOverride("");
 		return deleted;
 	},
 };

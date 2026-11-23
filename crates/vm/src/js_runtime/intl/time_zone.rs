@@ -12,7 +12,7 @@ use std::sync::{LazyLock, Mutex};
 use abi::Value;
 use objects::{MethodDef, PyResult, Rt, SigEffects};
 
-use super::{arg, array, natives, rust, str_value};
+use super::{arg, natives, rust, str_value};
 
 pub(super) static FUNCTIONS: &[MethodDef] = natives! {
     "defaultTimeZone" => default_time_zone_native();
@@ -81,16 +81,10 @@ pub(crate) fn to_primary_iana(zone: &[u16]) -> String {
     String::from_utf16_lossy(zone)
 }
 
-/// One accepted identifier and the index of its primary.
-struct Entry {
-    identifier: String,
-    primary: usize,
-}
-
 /// The accepted identifiers: primaries first (sorted), then IANA backward-link aliases
 /// (sorted), with a case-insensitive index.
 struct Table {
-    entries: Vec<Entry>,
+    entries: Vec<String>,
     primary_count: usize,
     folded: HashMap<String, usize>,
 }
@@ -125,34 +119,26 @@ fn build_table() -> Table {
     // SAFETY: ICU writes the status.
     let all = unsafe { icu::take_strings(icu::ucal_openTimeZones(&raw mut status)) }.unwrap_or_default();
     let primary_set: std::collections::HashSet<&str> = primaries.iter().map(String::as_str).collect();
-    let mut aliases: Vec<(String, String)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut aliases = Vec::new();
     for name in all {
         if is_non_iana(&name) || primary_set.contains(name.as_str()) {
             continue;
         }
         let primary = to_primary_iana(&utf16(&name));
-        if !primary_set.contains(primary.as_str()) || !seen.insert(name.clone()) {
-            continue;
+        if primary_set.contains(primary.as_str()) {
+            aliases.push(name);
         }
-        aliases.push((name, primary));
     }
     aliases.sort_unstable();
+    aliases.dedup();
 
     let mut entries = Vec::with_capacity(primaries.len() + aliases.len());
-    let mut index = HashMap::new();
-    for name in primaries {
-        index.insert(name.clone(), entries.len());
-        entries.push(Entry { primary: entries.len(), identifier: name });
-    }
+    entries.extend(primaries);
     let primary_count = entries.len();
-    for (alias, primary) in aliases {
-        let primary = index[&primary];
-        entries.push(Entry { identifier: alias, primary });
-    }
+    entries.extend(aliases);
     let mut folded = HashMap::with_capacity(entries.len());
     for (id, entry) in entries.iter().enumerate() {
-        folded.entry(entry.identifier.to_ascii_lowercase()).or_insert(id);
+        folded.entry(entry.to_ascii_lowercase()).or_insert(id);
     }
     Table { entries, primary_count, folded }
 }
@@ -161,8 +147,8 @@ fn build_table() -> Table {
 /// ASCII case-insensitively).
 pub(crate) fn resolve(name: &str) -> Option<usize> {
     let table = &*TABLE;
-    let search = |range: &[Entry], offset: usize| {
-        range.binary_search_by(|entry| entry.identifier.as_str().cmp(name)).ok().map(|found| found + offset)
+    let search = |range: &[String], offset: usize| {
+        range.binary_search_by(|entry| entry.as_str().cmp(name)).ok().map(|found| found + offset)
     };
     search(&table.entries[..table.primary_count], 0)
         .or_else(|| search(&table.entries[table.primary_count..], table.primary_count))
@@ -171,19 +157,13 @@ pub(crate) fn resolve(name: &str) -> Option<usize> {
 
 /// The case-normalized identifier of a table index.
 pub(crate) fn identifier(id: usize) -> &'static str {
-    &TABLE.entries[id].identifier
-}
-
-/// The primary identifier of a table index.
-pub(crate) fn primary(id: usize) -> &'static str {
-    let table = &*TABLE;
-    &table.entries[table.entries[id].primary].identifier
+    &TABLE.entries[id]
 }
 
 /// `AvailablePrimaryTimeZoneIdentifiers`.
 pub(super) fn primary_identifiers() -> Vec<String> {
     let table = &*TABLE;
-    table.entries[..table.primary_count].iter().map(|entry| entry.identifier.clone()).collect()
+    table.entries[..table.primary_count].to_vec()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -220,7 +200,7 @@ pub(crate) fn set_override(name: &str) -> bool {
 
 /// `WTF::getTimeZoneOverride`: the stored override (ICU's canonical ID), `""` when none
 /// (what `bun:jsc`'s `setTimeZone` returns).
-pub(crate) fn override_name() -> String {
+fn override_name() -> String {
     String::from_utf16_lossy(&OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
@@ -369,24 +349,22 @@ fn default_time_zone_native(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Valu
     str_value(rt, &name)
 }
 
-/// `resolveTimeZone(name)`: `[identifier, primary]` for an accepted IANA name (the
-/// case-normalized identifier and its primary), or `undefined`.
+/// `resolveTimeZone(name)`: the case-normalized identifier of an accepted IANA name, or
+/// `undefined`.
 fn resolve_time_zone(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let name = rust(rt, arg(args, 0))?;
-    let Some(id) = resolve(&name) else {
-        return Ok(Value::UNDEFINED);
-    };
-    abi::rooted(rt, 2, |rt, roots| {
-        let identifier = str_value(rt, identifier(id))?;
-        roots.set(0, identifier);
-        let primary = str_value(rt, primary(id))?;
-        roots.set(1, primary);
-        array(rt, &[identifier, primary])
-    })
+    match resolve(&name) {
+        Some(id) => str_value(rt, identifier(id)),
+        None => Ok(Value::UNDEFINED),
+    }
 }
 
-/// `setTimeZoneOverride(name)`: whether ICU accepted the zone (`""` clears the override).
+/// `setTimeZoneOverride(name)`: the stored override (`getTimeZoneOverride`) when ICU accepted
+/// the zone, else `undefined` (`""` clears the override).
 fn set_time_zone_override_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let name = rust(rt, arg(args, 0))?;
-    Ok(Value::from_bool(set_override(&name)))
+    if !set_override(&name) {
+        return Ok(Value::UNDEFINED);
+    }
+    str_value(rt, &override_name())
 }

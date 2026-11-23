@@ -30,8 +30,8 @@
 // - `serialize`/`deserialize` use internal:serialize: JSC's SerializedScriptValue wire format
 //   (version 14). `serialize` returns a SharedArrayBuffer, or a Buffer over one with
 //   `{ binaryType: "nodebuffer" }`.
-// - `setTimeZone(name)` validates the IANA name, sets `TZ` and re-reads it (`time.tzset`),
-//   which every later `Date` uses; it returns the name.
+// - `setTimeZone(name)` sets ICU's time-zone override (internal:icu), which every later
+//   `Date` and `Intl` default uses; it returns ICU's canonical ID for the zone.
 // - `drainMicrotasks()` runs a microtask checkpoint: `process.nextTick` callbacks, promise
 //   jobs and `queueMicrotask` callbacks, but no task (timers, I/O, messages).
 // - `getRandomSeed()`/`setRandomSeed(seed)` read and restart `Math.random`'s sequence.
@@ -58,7 +58,7 @@ import * as gc from "py:gc";
 import * as x2 from "py:_x2";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
-import * as time from "py:time";
+import * as icu from "internal:icu";
 import * as loop from "internal:loop";
 import * as natives from "internal:jsc";
 import { deserialize as deserializeBytes, serialize as serializeValue } from "internal:serialize";
@@ -328,19 +328,12 @@ export function deserialize(value: unknown): unknown {
   return deserializeBytes(value);
 }
 
-let zoneinfo: Dynamic;
-
+/** `functionSetTimeZone`: sets the ICU time-zone override `Date` and `Intl` use, returning the stored override. */
 export function setTimeZone(timeZone: unknown): string {
   if (typeof timeZone !== "string") throw new TypeError("setTimeZone requires a timezone string");
-  if (zoneinfo === undefined) zoneinfo = builtins.__import__("zoneinfo");
-  try {
-    zoneinfo.ZoneInfo(timeZone);
-  } catch {
-    throw new TypeError(`Invalid timezone: "${timeZone}"`);
-  }
-  builtins.__import__("os").environ.__setitem__("TZ", timeZone);
-  time.tzset();
-  return timeZone;
+  const stored: string | undefined = icu.setTimeZoneOverride(timeZone);
+  if (stored === undefined) throw new TypeError(`Invalid timezone: "${timeZone}"`);
+  return stored;
 }
 
 export function drainMicrotasks(): undefined {

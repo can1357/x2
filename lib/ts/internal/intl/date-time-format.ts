@@ -43,7 +43,6 @@ type Defaults = "date" | "time" | "all";
 interface Impl {
 	locale: string;
 	dataLocale: string;
-	dataLocaleWithExtensions: string;
 	/** `undefined` until needed when neither the locale nor an option chose one (JSC's null). */
 	calendar: string | undefined;
 	numberingSystem: string | undefined;
@@ -618,10 +617,10 @@ function initialize(locales: unknown, originalOptions: unknown, required: Requir
 			timeZone = offsetForICU(minutes);
 			timeZoneForResolvedOptions = offsetForResolvedOptions(minutes);
 		} else {
-			const named: string[] | undefined = icu.resolveTimeZone(original);
+			const named: string | undefined = icu.resolveTimeZone(original);
 			if (named === undefined) throw new RangeError(`invalid time zone: ${original}`);
-			timeZone = named[0];
-			timeZoneForResolvedOptions = named[0];
+			timeZone = named;
+			timeZoneForResolvedOptions = named;
 		}
 	} else {
 		timeZone = icu.defaultTimeZone();
@@ -758,7 +757,6 @@ function initialize(locales: unknown, originalOptions: unknown, required: Requir
 	const impl: Impl = {
 		locale: resolved.locale,
 		dataLocale,
-		dataLocaleWithExtensions,
 		calendar,
 		numberingSystem,
 		timeZone,
@@ -934,14 +932,11 @@ function part(type: string, value: string, source: string | undefined): object {
 }
 
 /** `buildFormattedDateTimeParts`. */
-function formatTimeToParts(
-	format: Dynamic,
-	value: number,
-	source: string | undefined,
-	override: EraOverride | undefined,
-	yearIsTwoDigit: boolean,
-): object[] {
+function formatTimeToParts(impl: Impl, value: number, source: string | undefined): object[] {
 	if (!Number.isFinite(value)) throw new RangeError("date value is not finite in DateTimeFormat formatToParts()");
+	const format = impl.format;
+	const override = impl.era !== undefined ? eraOverrideFor(impl.calendar, value) : undefined;
+	const yearIsTwoDigit = impl.year === "2-digit";
 	const result: Dynamic[] | undefined = icu.dtfFormatToParts(format, value);
 	if (result === undefined) throw new TypeError("failed to format date value");
 	const text: string = result[0];
@@ -1071,16 +1066,13 @@ class DateTimeFormatImpl {
 	formatRangeToParts(startDate: unknown, endDate: unknown): object[] {
 		const dtf = checkedReceiver(this, "formatRangeToParts");
 		const result = dtf.#range(startDate, endDate);
-		if (result[1]) return formatTimeToParts(dtf.#impl.format, result[2], "shared", undefined, false);
+		if (result[1]) return formatTimeToParts(dtf.#impl, result[2], "shared");
 		return formatIntervalToParts(result[3]);
 	}
 
 	formatToParts(date?: unknown): object[] {
 		const dtf = checkedReceiver(this, "formatToParts");
-		const value = dateTimeValue(date);
-		const impl = dtf.#impl;
-		const override = impl.era !== undefined ? eraOverrideFor(impl.calendar, value) : undefined;
-		return formatTimeToParts(impl.format, value, undefined, override, impl.year === "2-digit");
+		return formatTimeToParts(dtf.#impl, dateTimeValue(date), undefined);
 	}
 
 	resolvedOptions(): object {
@@ -1172,43 +1164,17 @@ finishConstructor(DateTimeFormat, DateTimeFormatImpl, "DateTimeFormat", 0, "Intl
 // Date.prototype.toLocale{,Date,Time}String (DatePrototype.cpp).
 // ---------------------------------------------------------------------------------------
 
-/** The global object's default formats (`m_defaultDateTimeFormat` …): made once, kept. */
-let defaultDateTimeFormat: Impl | undefined;
-let defaultDateFormat: Impl | undefined;
-let defaultTimeFormat: Impl | undefined;
-
 /** `Date.prototype.toLocaleString` of the (non-NaN) time value `time`. */
 export function toLocaleString(time: number, locales: unknown, options: unknown): string {
-	let impl: Impl;
-	if (locales === undefined && options === undefined) {
-		defaultDateTimeFormat ??= initialize(undefined, undefined, "any", "all");
-		impl = defaultDateTimeFormat;
-	} else {
-		impl = initialize(locales, options, "any", "all");
-	}
-	return formatTime(impl, time);
+	return formatTime(initialize(locales, options, "any", "all"), time);
 }
 
 /** `Date.prototype.toLocaleDateString` of the (non-NaN) time value `time`. */
 export function toLocaleDateString(time: number, locales: unknown, options: unknown): string {
-	let impl: Impl;
-	if (locales === undefined && options === undefined) {
-		defaultDateFormat ??= initialize(undefined, undefined, "date", "date");
-		impl = defaultDateFormat;
-	} else {
-		impl = initialize(locales, options, "date", "date");
-	}
-	return formatTime(impl, time);
+	return formatTime(initialize(locales, options, "date", "date"), time);
 }
 
 /** `Date.prototype.toLocaleTimeString` of the (non-NaN) time value `time`. */
 export function toLocaleTimeString(time: number, locales: unknown, options: unknown): string {
-	let impl: Impl;
-	if (locales === undefined && options === undefined) {
-		defaultTimeFormat ??= initialize(undefined, undefined, "time", "time");
-		impl = defaultTimeFormat;
-	} else {
-		impl = initialize(locales, options, "time", "time");
-	}
-	return formatTime(impl, time);
+	return formatTime(initialize(locales, options, "time", "time"), time);
 }
