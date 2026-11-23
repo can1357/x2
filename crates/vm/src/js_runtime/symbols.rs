@@ -1,0 +1,260 @@
+//! JavaScript symbols use ordinary identity-hashed heap objects as Python dict keys.
+
+use abi::Value;
+use gc::Tracer;
+use objects::native::{self, NativeObject};
+use objects::dict::{self, Dict};
+use objects::string::Str;
+use objects::typeobj::Type;
+use objects::{
+    BuiltinType, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attrs, mro, slots,
+    typeops,
+};
+
+use super::ops_helpers::js_to_string;
+use super::{
+    arg, name, new_str, put, registered, rust_text, state_rt, type_error, type_namespace, type_rt,
+    vm_of,
+};
+use crate::{StateKey, TypeKey};
+
+use super::JS_SYMBOL_VALUE_TYPE;
+static CONSTRUCTOR: TypeKey = TypeKey::new("js.Symbol.constructor");
+static REGISTRY: StateKey = StateKey::new("js.Symbol.registry");
+static DISPOSE: StateKey = StateKey::new("js.Symbol.dispose");
+static ASYNC_DISPOSE: StateKey = StateKey::new("js.Symbol.asyncDispose");
+static TO_STRING_TAG: StateKey = StateKey::new("js.Symbol.toStringTag");
+static ITERATOR: StateKey = StateKey::new("js.Symbol.iterator");
+static ASYNC_ITERATOR: StateKey = StateKey::new("js.Symbol.asyncIterator");
+struct SymbolValue {
+    description: Value,
+    registry_key: Value,
+}
+
+// SAFETY: both immutable outgoing GC edges are traced.
+unsafe impl NativeObject for SymbolValue {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.value(self.description);
+        tracer.value(self.registry_key);
+    }
+}
+
+pub(super) fn is_symbol(_: &Rt, value: Value) -> bool {
+    is_symbol_value(value)
+}
+
+/// Pure Symbol classification for the constructor-result and comparison helpers.
+pub(super) fn is_symbol_value(value: Value) -> bool {
+    native::get::<SymbolValue>(&value).is_some()
+}
+
+pub(super) fn is_constructor(rt: &Rt, value: Value) -> bool {
+    value.is_obj() && type_rt(rt, &CONSTRUCTOR).is_some_and(|ty| ty.value(rt) == value)
+}
+
+/// The actual well-known key to look up on a resource object.
+pub(super) fn dispose(rt: &Rt, asynchronous: bool) -> Value {
+    state_rt(
+        rt,
+        if asynchronous {
+            &ASYNC_DISPOSE
+        } else {
+            &DISPOSE
+        },
+    )
+}
+
+/// The well-known key for the synchronous or asynchronous iterator protocol.
+pub(super) fn iterator(rt: &Rt, asynchronous: bool) -> Value {
+    state_rt(
+        rt,
+        if asynchronous {
+            &ASYNC_ITERATOR
+        } else {
+            &ITERATOR
+        },
+    )
+}
+
+/// The key consulted by `Object.prototype.toString`.
+pub(super) fn to_string_tag(rt: &Rt) -> Value {
+    state_rt(rt, &TO_STRING_TAG)
+}
+
+pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    init_type(rt, &JS_SYMBOL_VALUE_TYPE, "symbol", native::layout(0), SYMBOL_METHODS)?;
+    let layout = rt.ty(BuiltinType::Object).layout();
+    let constructor = init_type(rt, &CONSTRUCTOR, "Symbol", layout, CONSTRUCTOR_METHODS)?;
+    let namespace = type_namespace(constructor);
+    for property in [
+        "asyncIterator",
+        "hasInstance",
+        "isConcatSpreadable",
+        "iterator",
+        "match",
+        "matchAll",
+        "replace",
+        "search",
+        "species",
+        "split",
+        "toPrimitive",
+        "toStringTag",
+        "unscopables",
+        "dispose",
+        "asyncDispose",
+    ] {
+        let description = new_str(rt, &format!("Symbol.{property}"))?;
+        let symbol = create(rt, description, Value::UNDEFINED)?;
+        put(rt, namespace, property, symbol)?;
+        match property {
+            "dispose" => vm_of(rt).set_state(&DISPOSE, symbol),
+            "asyncDispose" => vm_of(rt).set_state(&ASYNC_DISPOSE, symbol),
+            "toStringTag" => vm_of(rt).set_state(&TO_STRING_TAG, symbol),
+            "iterator" => vm_of(rt).set_state(&ITERATOR, symbol),
+            "asyncIterator" => vm_of(rt).set_state(&ASYNC_ITERATOR, symbol),
+            _ => {}
+        }
+    }
+    let registry = dict::new(rt)?;
+    vm_of(rt).set_state(&REGISTRY, registry);
+    put(rt, globals, "Symbol", constructor.value(rt))
+}
+
+fn init_type(
+    rt: &mut Rt,
+    key: &'static TypeKey,
+    type_name: &'static str,
+    layout: InstanceLayout,
+    methods: &'static [MethodDef],
+) -> PyResult<Gc<Type>> {
+    let base = rt.ty(BuiltinType::Object);
+    let ty = typeops::new_static_type(
+        rt,
+        &typeops::StaticTypeSpec {
+            name: type_name,
+            module: "js",
+            doc: None,
+            layout,
+            flags: TypeFlags::NONE,
+            methods,
+        },
+        &[base],
+    )?;
+    vm_of(rt).register_type(key, ty);
+    Ok(ty)
+}
+
+fn create(rt: &mut Rt, description: Value, key: Value) -> PyResult<Value> {
+    let ty = registered(rt, &JS_SYMBOL_VALUE_TYPE)?;
+    native::alloc(rt, ty, SymbolValue { description, registry_key: key })
+}
+
+fn new_symbol(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let description = match arg(args, 0) {
+        v if v.is_undefined() => v,
+        v => js_to_string(rt, v)?,
+    };
+    create(rt, description, Value::UNDEFINED)
+}
+
+fn symbol_for(rt: &mut Rt, _: Value, key: Value) -> PyResult<Value> {
+    let key = js_to_string(rt, key)?;
+    let registry = Gc::<Dict>::exact(state_rt(rt, &REGISTRY)).expect("symbol registry initialized");
+    if let Some(value) = dict::lookup(rt, registry, key)? {
+        return Ok(value);
+    }
+    let value = create(rt, key, key)?;
+    dict::setitem(rt, registry, key, value)?;
+    Ok(value)
+}
+
+fn key_for(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    if !is_symbol(rt, value) {
+        return Err(type_error(rt, "Symbol.keyFor expects a symbol"));
+    }
+    Ok(native::get::<SymbolValue>(&value).expect("checked symbol").registry_key)
+}
+
+fn description(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    native::get::<SymbolValue>(&value)
+        .map(|data| data.description)
+        .ok_or_else(|| type_error(rt, "Symbol method requires a Symbol receiver"))
+}
+
+/// Finds the storage shared with Python for an object's own symbol keys.
+pub(super) fn own_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
+    Gc::<Dict>::downcast(obj)
+        .or_else(|| Gc::<Type>::downcast(obj).map(type_namespace))
+        .or_else(|| attrs::existing_dict(rt, obj))
+}
+
+pub(super) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+    let class = Gc::<Type>::downcast(obj);
+    if class.is_none()
+        && let Some(storage) = own_dict(rt, obj)
+        && let Some(value) = dict::lookup(rt, storage, key)?
+    {
+        return Ok(Some(value));
+    }
+    let owner = class.unwrap_or_else(|| rt.type_of(obj));
+    for base in mro::mro_types(owner) {
+        if let Some(value) = dict::lookup(rt, type_namespace(base), key)? {
+            let instance = class.is_none().then_some(obj);
+            return slots::descr_get(rt, value, instance, owner.value(rt)).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
+    let storage = if let Some(storage) = own_dict(rt, obj) {
+        Some(storage)
+    } else {
+        attrs::instance_dict(rt, obj)?
+    };
+    if let Some(storage) = storage {
+        dict::setitem(rt, storage, key, value)?;
+    }
+    Ok(())
+}
+
+/// A property function's name uses the symbol description in brackets, when present.
+pub(super) fn function_name(rt: &mut Rt, symbol: Value) -> PyResult<Value> {
+    let description = description(rt, symbol)?;
+    if let Some(text) = Gc::<Str>::exact(description) {
+        return new_str(rt, &format!("[{}]", rust_text(text)));
+    }
+    name(rt, "")
+}
+
+pub(super) fn descriptive_string(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    let description =
+        Gc::<Str>::downcast(description(rt, value)?).map_or_default(rust_text);
+    new_str(rt, &format!("Symbol({description})"))
+}
+
+fn symbol_value(_: &mut Rt, value: Value) -> PyResult<Value> {
+    Ok(value)
+}
+
+fn symbol_name(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    name(rt, "Symbol")
+}
+
+static SYMBOL_METHODS: &[MethodDef] = &[
+    MethodDef::getter("description", description),
+    MethodDef::method("__repr__", NativeFn::NoArgs(descriptive_string)),
+    MethodDef::method("toString", NativeFn::NoArgs(descriptive_string)),
+    MethodDef::method("valueOf", NativeFn::NoArgs(symbol_value)),
+];
+
+static CONSTRUCTOR_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Positional {
+        min: 0,
+        max: NativeFn::VARARGS,
+        f: new_symbol,
+    }),
+    MethodDef::static_method("for", NativeFn::OneArg(symbol_for)),
+    MethodDef::static_method("keyFor", NativeFn::OneArg(key_for)),
+    MethodDef::getter("name", symbol_name),
+];

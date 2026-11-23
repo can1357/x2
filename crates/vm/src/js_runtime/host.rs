@@ -1,0 +1,1597 @@
+//! The per-thread JS host: the job queues, microtask checkpoints, timers and immediates,
+//! the `internal:loop` module, unhandled-rejection and uncaught-error reporting, and the
+//! event loop of a TypeScript-hosted program.
+//!
+//! The host is one native object per thread (`JS_HOST_KEY`, a per-thread state), created on
+//! the first job, timer or resolving function. Every managed value it holds sits in a queue
+//! or slot its trace function reports; every store runs the owner's barrier. Jobs are popped
+//! into locals before they run, so no `RefCell` borrow is held while JS or Python code runs.
+//!
+//! A checkpoint runs `process.nextTick` callbacks, then promise jobs and `queueMicrotask`
+//! callbacks, in FIFO order until both queues are empty, then reports the rejections still
+//! unhandled. Each timer or immediate callback is followed by a checkpoint (HTML and
+//! Node ≥ 11 semantics).
+//!
+//! Where it runs:
+//! - TypeScript-hosted ([`run_ts_main`]): the host's own loop fires due timers (by deadline,
+//!   then creation order), then immediates, and parks the thread until the next deadline;
+//!   once the program used asyncio it hands over to the upgraded loop (`host_asyncio`).
+//! - Under a running asyncio loop (Python-hosted, or after the upgrade): a batch of jobs is
+//!   drained by one `loop.call_soon(drain)`, and one `loop.call_later(…, wake)` stands for the
+//!   earliest JS timer or immediate.
+//! - Python-hosted with no loop running: jobs wait for a checkpoint (the end of a TS module
+//!   body, a sync import, thread exit).
+
+use core::cell::{Cell, RefCell};
+use core::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use abi::Value;
+use objects::dict::{self, Dict};
+use objects::native::{self, NativeObject};
+use objects::string::Str;
+use objects::tuple::{self, Tuple};
+use objects::typeobj::Type;
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
+    attribute, call, descr, instance, mro, typeops,
+};
+
+use super::asyncfn::{self, StepInput};
+use super::promise::{self, PromiseState, ReactionKind};
+use super::{
+    JS_ERROR_TYPE, add_natives, arg, call_this, is_callable, is_js_instance, js_to_number,
+    js_truthy, name, new_str, registered, rust_text, type_error, vm_of,
+};
+use crate::gil::Wait;
+use crate::registry::{StateKey, TypeKey};
+use crate::state::VmThread;
+use crate::traceback;
+
+/// This thread's host (per thread: `registry::PER_THREAD`).
+pub static JS_HOST_KEY: StateKey = StateKey::new("js.host");
+/// The `internal:loop` module object (a dict, never in `sys.modules`).
+pub static JS_LOOP_MODULE_KEY: StateKey = StateKey::new("js.internal_loop");
+/// The host's native type.
+static JS_HOST_TYPE: TypeKey = TypeKey::new("js.Host");
+/// `Timeout`: the handle `setTimeout`/`setInterval`/`callLater` return.
+pub static JS_TIMEOUT_TYPE: TypeKey = TypeKey::new("js.Timeout");
+/// `Immediate`: the handle `setImmediate`/`callSoon` return.
+pub static JS_IMMEDIATE_TYPE: TypeKey = TypeKey::new("js.Immediate");
+
+/// The start of `now()`'s monotonic clock.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Node's largest timer delay (`TIMEOUT_MAX`, ms).
+const TIMEOUT_MAX: f64 = 2_147_483_647.0;
+
+/// A job: what to run plus up to four managed operands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Job {
+    /// What the job does.
+    pub(crate) kind: JobKind,
+    /// Its operands (see [`JobKind`]).
+    pub(crate) v: [Value; 4],
+}
+
+/// The kinds of [`Job`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JobKind {
+    /// A promise reaction: `[a, b, c, settled value]` (`promise::run_job`).
+    Reaction(ReactionKind, PromiseState),
+    /// `NewPromiseResolveThenableJob`: `[promise, thenable, then]` (`promise::run_job`).
+    ResolveThenable,
+    /// A settlement posted by another thread: `[promise, value]`, resolve (true) or reject.
+    Settle(bool),
+    /// Resume a driver (`asyncfn::step` with `Send(None)`): `[driver]`.
+    Resume,
+    /// Call a function: `[function, arguments tuple or undefined]`; errors are uncaught.
+    Callback,
+    /// An immediate (`setImmediate`, `callSoon`): `[handle]`.
+    Immediate,
+}
+
+/// A scheduled timer: due at `deadline`, ties broken by creation order (`seq`); stale when
+/// the handle was cleared or rescheduled since (its `H_SEQ` differs).
+struct TimerEntry {
+    deadline: Instant,
+    seq: u64,
+    handle: Value,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    /// Reversed, so the `BinaryHeap` pops the earliest (deadline, seq) first.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+/// Managed slots of the host.
+const S_DRAIN_FN: usize = 0;
+const S_WAKE_FN: usize = 1;
+/// The loop a drain is scheduled on (`None` when none is).
+const S_DRAIN_LOOP: usize = 2;
+/// The loop the wake-up is armed on, and its asyncio handle.
+const S_WAKE_LOOP: usize = 3;
+const S_WAKE_HANDLE: usize = 4;
+/// The loop this host last scheduled on (foreign-thread settles wake it).
+const S_ATTACHED_LOOP: usize = 5;
+/// `internal:loop` hooks.
+const S_UNCAUGHT: usize = 6;
+const S_REJECTION: usize = 7;
+const S_IDLE: usize = 8;
+const SLOTS: usize = 9;
+
+/// The per-thread host.
+pub(crate) struct JsHost {
+    ts_hosted: Cell<bool>,
+    draining: Cell<bool>,
+    exit_requested: Cell<bool>,
+    exit_code: Cell<i32>,
+    /// Active referenced timers and immediates.
+    refs: Cell<u32>,
+    /// Internal immediate resumes waiting (they keep the loop alive).
+    resumes: Cell<u32>,
+    /// Cleared or rescheduled entries still in `timers`.
+    stale: Cell<usize>,
+    next_id: Cell<i64>,
+    next_seq: Cell<u64>,
+    /// When the wake-up of `S_WAKE_LOOP` fires.
+    wake_deadline: Cell<Option<Instant>>,
+    ticks: RefCell<VecDeque<Job>>,
+    microtasks: RefCell<VecDeque<Job>>,
+    immediates: RefCell<VecDeque<Job>>,
+    timers: RefCell<BinaryHeap<TimerEntry>>,
+    /// Active timeouts by id (numeric `clearTimeout`).
+    ids: RefCell<HashMap<i64, Value>>,
+    /// Promises rejected without a handler, reported at the end of the checkpoint.
+    unhandled: RefCell<VecDeque<Value>>,
+    /// Settlements posted by other threads.
+    inbox: RefCell<Vec<Job>>,
+    slots: [Cell<Value>; SLOTS],
+}
+
+impl JsHost {
+    fn new() -> Self {
+        Self {
+            ts_hosted: Cell::new(false),
+            draining: Cell::new(false),
+            exit_requested: Cell::new(false),
+            exit_code: Cell::new(0),
+            refs: Cell::new(0),
+            resumes: Cell::new(0),
+            stale: Cell::new(0),
+            next_id: Cell::new(0),
+            next_seq: Cell::new(0),
+            wake_deadline: Cell::new(None),
+            ticks: RefCell::new(VecDeque::new()),
+            microtasks: RefCell::new(VecDeque::new()),
+            immediates: RefCell::new(VecDeque::new()),
+            timers: RefCell::new(BinaryHeap::new()),
+            ids: RefCell::new(HashMap::new()),
+            unhandled: RefCell::new(VecDeque::new()),
+            inbox: RefCell::new(Vec::new()),
+            slots: [const { Cell::new(Value::NONE) }; SLOTS],
+        }
+    }
+
+    fn slot(&self, index: usize) -> Value {
+        self.slots[index].get()
+    }
+
+    fn jobs_pending(&self) -> bool {
+        !self.microtasks.borrow().is_empty()
+            || !self.ticks.borrow().is_empty()
+            || !self.inbox.borrow().is_empty()
+    }
+}
+
+// SAFETY: `trace` reports every value of the queues, timer entries, id map, unhandled list,
+// inbox and slots; every store into them runs the owner's barrier (`barrier`); dropping the
+// payload frees only Rust memory. No GC allocation happens while a `RefCell` borrow is held.
+unsafe impl NativeObject for JsHost {
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        for queue in [&self.ticks, &self.microtasks, &self.immediates] {
+            for job in queue.borrow().iter() {
+                tracer.values(&job.v);
+            }
+        }
+        for entry in self.timers.borrow().iter() {
+            tracer.value(entry.handle);
+        }
+        for handle in self.ids.borrow().values() {
+            tracer.value(*handle);
+        }
+        for p in self.unhandled.borrow().iter() {
+            tracer.value(*p);
+        }
+        for job in self.inbox.borrow().iter() {
+            tracer.values(&job.v);
+        }
+        for slot in &self.slots {
+            tracer.value(slot.get());
+        }
+    }
+}
+
+/// The payload of a host value.
+fn host_ref(value: &Value) -> &JsHost {
+    native::get::<JsHost>(value).expect("a JS host")
+}
+
+/// The write barrier after storing into the host `hv`.
+fn barrier(rt: &Rt, hv: Value) {
+    if let Some(object) = objects::object_of(hv) {
+        rt.barrier_object(object);
+    }
+}
+
+fn set_slot(rt: &Rt, hv: Value, index: usize, value: Value) {
+    host_ref(&hv).slots[index].set(value);
+    barrier(rt, hv);
+}
+
+/// This thread's host, if one exists.
+fn existing(vm: &VmThread) -> Option<Value> {
+    let value = vm.state(&JS_HOST_KEY);
+    native::get::<JsHost>(&value).is_some().then_some(value)
+}
+
+/// This thread's host, created on first use (registering the thread-exit checkpoint).
+///
+/// # Errors
+/// Allocation and type-creation failures.
+pub(crate) fn host_value(vm: &mut VmThread) -> PyResult<Value> {
+    if let Some(value) = existing(vm) {
+        return Ok(value);
+    }
+    let ty = host_type(vm)?;
+    let value = native::alloc(&mut vm.rt, ty, JsHost::new())?;
+    vm.set_state(&JS_HOST_KEY, value);
+    vm.add_thread_exit_hook(on_thread_exit);
+    LazyLock::force(&EPOCH);
+    Ok(value)
+}
+
+fn host_type(vm: &mut VmThread) -> PyResult<Gc<Type>> {
+    if let Some(ty) = vm.registered_type(&JS_HOST_TYPE) {
+        return Ok(ty);
+    }
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "Host",
+            module: "js",
+            doc: Some("The JavaScript job queues and timers of one thread."),
+            layout: native::layout(0),
+            flags: TypeFlags::DISALLOW_INSTANTIATION,
+            methods: &[],
+        },
+        &[],
+    )?;
+    vm.register_type(&JS_HOST_TYPE, ty);
+    Ok(ty)
+}
+
+/// The address `park`/`unpark_all` use for the host's waits.
+fn park_key() -> usize {
+    core::ptr::addr_of!(JS_HOST_KEY) as usize
+}
+
+/// The asyncio loop running on this thread, if any.
+pub(crate) fn running_loop(vm: &VmThread) -> Option<Value> {
+    let running = vm.state(&crate::coro::ASYNCIO_RUNNING_LOOP);
+    (!running.is_unbound() && !running.is_none()).then_some(running)
+}
+
+/// `obj.<method>(*args)` for a static method name.
+fn call_named(rt: &mut Rt, obj: Value, method: &'static str, args: &[Value]) -> PyResult<Value> {
+    let key = name(rt, method)?;
+    let function = attribute::getattr(rt, obj, key)?;
+    call::call(rt, function, args, Value::NONE)
+}
+
+/// Whether the pending exception must propagate (never reported as a JS error).
+fn uncatchable_pending(rt: &Rt) -> bool {
+    rt.pending_matches(Exc::KeyboardInterrupt) || rt.pending_matches(Exc::SystemExit)
+}
+
+/// Swallows a catchable pending exception (a scheduling call on a closed loop); keeps an
+/// uncatchable one.
+fn ignore_catchable(vm: &mut VmThread) -> PyResult<()> {
+    if uncatchable_pending(&vm.rt) {
+        return Err(vm.rt.raised());
+    }
+    vm.rt.clear_exception();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// The state API (host_asyncio, run_ts_main, the CLI).
+// ---------------------------------------------------------------------------------------
+
+/// Marks this thread's host TypeScript-hosted (uncaught errors print and stop the program).
+///
+/// # Errors
+/// Allocation failures.
+pub fn set_ts_hosted(vm: &mut VmThread) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    host_ref(&hv).ts_hosted.set(true);
+    Ok(())
+}
+
+/// Whether this thread's host is TypeScript-hosted.
+pub(crate) fn is_ts_hosted(vm: &VmThread) -> bool {
+    existing(vm).is_some_and(|hv| host_ref(&hv).ts_hosted.get())
+}
+
+/// Whether the host asked the program to stop (an uncaught error in TypeScript-hosted mode).
+pub(crate) fn exit_requested(vm: &VmThread) -> bool {
+    existing(vm).is_some_and(|hv| host_ref(&hv).exit_requested.get())
+}
+
+/// Nothing keeps the host alive: no referenced active timer or immediate, no pending resume
+/// and empty job queues.
+pub(crate) fn is_idle(vm: &VmThread) -> bool {
+    existing(vm).is_none_or(|hv| {
+        let h = host_ref(&hv);
+        h.refs.get() == 0 && h.resumes.get() == 0 && !h.jobs_pending()
+    })
+}
+
+/// Whether `callback` is one of the host's asyncio callbacks (drain, wake-up).
+pub(crate) fn is_host_callback(callback: Value) -> bool {
+    descr::native_def(callback)
+        .is_some_and(|def| core::ptr::eq(def, &DRAIN_DEF) || core::ptr::eq(def, &WAKE_DEF))
+}
+
+fn request_exit(hv: Value, code: i32) {
+    let h = host_ref(&hv);
+    h.exit_requested.set(true);
+    h.exit_code.set(code);
+}
+
+// ---------------------------------------------------------------------------------------
+// Queues.
+// ---------------------------------------------------------------------------------------
+
+/// Enqueues a microtask (promise jobs, `queueMicrotask`).
+///
+/// # Errors
+/// Allocation failures and uncatchable exceptions of scheduling a drain.
+pub(crate) fn enqueue(vm: &mut VmThread, job: Job) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    host_ref(&hv).microtasks.borrow_mut().push_back(job);
+    barrier(&vm.rt, hv);
+    request_drain(vm, hv)
+}
+
+/// `queueMicrotask(f)`: calls `f()` from the next checkpoint; its errors are uncaught.
+///
+/// # Errors
+/// As [`enqueue`].
+pub(crate) fn queue_microtask(vm: &mut VmThread, function: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    enqueue(vm, Job { kind: JobKind::Callback, v: [function, u, u, u] })
+}
+
+/// Resumes `driver` (`asyncfn::step` with `Send(None)`) from the next checkpoint.
+///
+/// # Errors
+/// As [`enqueue`].
+pub(crate) fn enqueue_resume(vm: &mut VmThread, driver: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    enqueue(vm, Job { kind: JobKind::Resume, v: [driver, u, u, u] })
+}
+
+/// Resumes `driver` as a macrotask (an immediate): a bare `yield` of a JS-driven Python
+/// awaitable lets timers and I/O run first.
+///
+/// # Errors
+/// Allocation failures and uncatchable exceptions of arming the loop wake-up.
+pub(crate) fn enqueue_immediate_resume(vm: &mut VmThread, driver: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    let u = Value::UNDEFINED;
+    h.immediates.borrow_mut().push_back(Job { kind: JobKind::Resume, v: [driver, u, u, u] });
+    h.resumes.set(h.resumes.get() + 1);
+    barrier(&vm.rt, hv);
+    arm_if_running(vm, hv)
+}
+
+/// `process.nextTick(f, ...args)`: runs before the promise jobs of the checkpoint.
+fn enqueue_tick(vm: &mut VmThread, function: Value, args: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let u = Value::UNDEFINED;
+    host_ref(&hv)
+        .ticks
+        .borrow_mut()
+        .push_back(Job { kind: JobKind::Callback, v: [function, args, u, u] });
+    barrier(&vm.rt, hv);
+    request_drain(vm, hv)
+}
+
+/// Lists a promise rejected without handlers for the end-of-checkpoint report.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn track_rejection(vm: &mut VmThread, p: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    host_ref(&hv).unhandled.borrow_mut().push_back(p);
+    barrier(&vm.rt, hv);
+    Ok(())
+}
+
+/// A resolving function called on a thread other than its promise's: posts the settlement
+/// to the owner host's inbox and wakes the owner (its parked loop, or its asyncio loop).
+/// False when the caller is the owner and must settle itself.
+///
+/// # Errors
+/// Uncatchable exceptions of waking the owner's asyncio loop.
+pub(crate) fn post_to_owner(vm: &mut VmThread, owner: Value, p: Value, fulfil: bool, value: Value) -> PyResult<bool> {
+    if native::get::<JsHost>(&owner).is_none() || vm.state(&JS_HOST_KEY) == owner {
+        return Ok(false);
+    }
+    let h = host_ref(&owner);
+    let u = Value::UNDEFINED;
+    h.inbox.borrow_mut().push(Job { kind: JobKind::Settle(fulfil), v: [p, value, u, u] });
+    barrier(&vm.rt, owner);
+    vm.unpark_all(park_key());
+    let attached = h.slot(S_ATTACHED_LOOP);
+    if !attached.is_none() {
+        let drain = host_function(vm, owner, S_DRAIN_FN, &DRAIN_DEF)?;
+        if call_named(&mut vm.rt, attached, "call_soon_threadsafe", &[drain]).is_err() {
+            ignore_catchable(vm)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Moves the inbox into the microtask queue, in posting order.
+fn take_inbox(rt: &Rt, hv: Value) {
+    let h = host_ref(&hv);
+    let mut inbox = h.inbox.borrow_mut();
+    if inbox.is_empty() {
+        return;
+    }
+    h.microtasks.borrow_mut().extend(inbox.drain(..));
+    drop(inbox);
+    barrier(rt, hv);
+}
+
+// ---------------------------------------------------------------------------------------
+// Checkpoints.
+// ---------------------------------------------------------------------------------------
+
+/// Runs a microtask checkpoint: `nextTick` callbacks, then promise jobs and microtasks,
+/// until both queues are empty; then reports unhandled rejections. A no-op while a
+/// checkpoint runs (the outer one continues) and without a host.
+///
+/// # Errors
+/// Uncatchable exceptions (`KeyboardInterrupt`, `SystemExit`); the jobs left stay queued.
+pub fn checkpoint(vm: &mut VmThread) -> PyResult<()> {
+    let Some(hv) = existing(vm) else {
+        return Ok(());
+    };
+    let h = host_ref(&hv);
+    if h.draining.get() {
+        return Ok(());
+    }
+    h.draining.set(true);
+    let outcome = drain(vm, hv);
+    host_ref(&hv).draining.set(false);
+    outcome
+}
+
+fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    let h = host_ref(&hv);
+    loop {
+        take_inbox(&vm.rt, hv);
+        loop {
+            loop {
+                if h.exit_requested.get() {
+                    return Ok(());
+                }
+                let job = h.ticks.borrow_mut().pop_front();
+                let Some(job) = job else { break };
+                run_job(vm, job)?;
+            }
+            if h.microtasks.borrow().is_empty() {
+                break;
+            }
+            loop {
+                if h.exit_requested.get() {
+                    return Ok(());
+                }
+                let job = h.microtasks.borrow_mut().pop_front();
+                let Some(job) = job else { break };
+                run_job(vm, job)?;
+            }
+        }
+        report_unhandled(vm, hv)?;
+        if h.exit_requested.get() || !h.jobs_pending() {
+            return Ok(());
+        }
+    }
+}
+
+/// Runs one job; a catchable error that escapes it is an uncaught error.
+fn run_job(vm: &mut VmThread, job: Job) -> PyResult<()> {
+    let outcome = match job.kind {
+        JobKind::Reaction(..) | JobKind::ResolveThenable | JobKind::Settle(_) => {
+            promise::run_job(vm, &job)
+        }
+        JobKind::Resume => asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE)),
+        JobKind::Callback => call_with_args(vm, job.v[0], Value::UNDEFINED, job.v[1]),
+        JobKind::Immediate => Ok(()),
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(_) => uncaught_pending(vm),
+    }
+}
+
+/// Calls `function` with `this` and the arguments tuple `args` (`undefined`: none).
+fn call_with_args(vm: &mut VmThread, function: Value, this: Value, args: Value) -> PyResult<()> {
+    match Gc::<Tuple>::exact(args) {
+        Some(items) => call_this(&mut vm.rt, function, this, tuple::as_slice(&items)),
+        None => call_this(&mut vm.rt, function, this, &[]),
+    }
+    .map(drop)
+}
+
+// ---------------------------------------------------------------------------------------
+// Errors.
+// ---------------------------------------------------------------------------------------
+
+/// Reports the pending exception as uncaught; uncatchable ones propagate.
+fn uncaught_pending(vm: &mut VmThread) -> PyResult<()> {
+    if uncatchable_pending(&vm.rt) {
+        return Err(vm.rt.raised());
+    }
+    let exception = vm.rt.take_exception();
+    report_uncaught(vm, exception)
+}
+
+/// An uncaught error from a callback, tick, timer or immediate: the `internal:loop`
+/// uncaught handler, else the default (TS-hosted: print `Uncaught …` and stop with exit
+/// code 1; Python-hosted: `sys.unraisablehook`).
+fn report_uncaught(vm: &mut VmThread, exception: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let handler = host_ref(&hv).slot(S_UNCAUGHT);
+    if is_callable(&vm.rt, handler) {
+        let reason = promise::unwrap_thrown(&vm.rt, exception);
+        if call_this(&mut vm.rt, handler, Value::UNDEFINED, &[reason]).is_ok() {
+            return Ok(());
+        }
+        if uncatchable_pending(&vm.rt) {
+            return Err(vm.rt.raised());
+        }
+        let failure = vm.rt.take_exception();
+        return default_uncaught(vm, hv, failure);
+    }
+    default_uncaught(vm, hv, exception)
+}
+
+fn default_uncaught(vm: &mut VmThread, hv: Value, exception: Value) -> PyResult<()> {
+    if host_ref(&hv).ts_hosted.get() {
+        let reason = promise::unwrap_thrown(&vm.rt, exception);
+        let text = format!("Uncaught {}\n", format_reason(vm, reason));
+        traceback::write_to_sys_stderr(vm, &text);
+        request_exit(hv, 1);
+        return Ok(());
+    }
+    traceback::report_unraisable_exception(vm, exception, Value::NONE, "Exception ignored in a JavaScript callback");
+    Ok(())
+}
+
+/// A rejected main-module evaluation (TS-hosted): print `Uncaught …`, exit code 1.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn report_main_rejection(vm: &mut VmThread, reason: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let text = format!("Uncaught {}\n", format_reason(vm, reason));
+    traceback::write_to_sys_stderr(vm, &text);
+    request_exit(hv, 1);
+    Ok(())
+}
+
+/// Reports the promises rejected in this checkpoint that are still unhandled, once each.
+fn report_unhandled(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    let h = host_ref(&hv);
+    let count = h.unhandled.borrow().len();
+    for _ in 0..count {
+        if h.exit_requested.get() {
+            return Ok(());
+        }
+        let p = h.unhandled.borrow_mut().pop_front();
+        let Some(p) = p else { break };
+        if promise::take_unhandled(&vm.rt, p) {
+            report_rejection(vm, hv, p)?;
+        }
+    }
+    Ok(())
+}
+
+/// One unhandled rejection: the `internal:loop` handler (`handler(reason, promise)`, a
+/// truthy result handles it), else the default (TS-hosted: print
+/// `Uncaught (in promise) …` and stop with exit code 1; Python-hosted: unraisable).
+fn report_rejection(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
+    let reason = promise::result(&vm.rt, p);
+    let handler = host_ref(&hv).slot(S_REJECTION);
+    if is_callable(&vm.rt, handler) {
+        match call_this(&mut vm.rt, handler, Value::UNDEFINED, &[reason, p]) {
+            Ok(handled) if js_truthy(handled) => return Ok(()),
+            Ok(_) => {}
+            Err(_) => {
+                if uncatchable_pending(&vm.rt) {
+                    return Err(vm.rt.raised());
+                }
+                vm.rt.clear_exception();
+            }
+        }
+    }
+    if host_ref(&hv).ts_hosted.get() {
+        let text = format!("Uncaught (in promise) {}\n", format_reason(vm, reason));
+        traceback::write_to_sys_stderr(vm, &text);
+        request_exit(hv, 1);
+        return Ok(());
+    }
+    let exception = promise::wrap_thrown(&mut vm.rt, reason)?;
+    traceback::report_unraisable_exception(vm, exception, p, "Unhandled promise rejection");
+    Ok(())
+}
+
+/// The text of an uncaught reason: `name: message` for a JS error, the traceback of a
+/// Python exception, the inspected value otherwise.
+fn format_reason(vm: &mut VmThread, reason: Value) -> String {
+    if is_js_instance(&vm.rt, reason, &JS_ERROR_TYPE) {
+        match super::globals::error_text(&mut vm.rt, reason) {
+            Ok(text) => {
+                if let Some(text) = Gc::<Str>::exact(text) {
+                    return rust_text(text);
+                }
+            }
+            Err(_) => vm.rt.clear_exception(),
+        }
+    }
+    let base = vm.rt.ty(BuiltinType::BaseException);
+    if reason.is_heap() && mro::is_subtype(vm.rt.type_of(reason), base) {
+        return traceback::format_exception(vm, reason).trim_end().to_owned();
+    }
+    super::globals::inspect(&mut vm.rt, reason, 1).unwrap_or_else(|_| {
+        vm.rt.clear_exception();
+        "<unprintable value>".to_owned()
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Timers and immediates.
+// ---------------------------------------------------------------------------------------
+
+/// Handle fields.
+const H_ID: u32 = 0;
+const H_CALLBACK: u32 = 1;
+const H_ARGS: u32 = 2;
+const H_DELAY: u32 = 3;
+const H_FLAGS: u32 = 4;
+const H_SEQ: u32 = 5;
+const H_HOST: u32 = 6;
+const H_DICT: u16 = 7;
+const HANDLE_FIELDS: u16 = 8;
+
+/// Handle flags.
+const REPEAT: i64 = 1;
+const REFED: i64 = 1 << 1;
+const ACTIVE: i64 = 1 << 2;
+const IMMEDIATE: i64 = 1 << 3;
+const CLEARED: i64 = 1 << 4;
+
+const fn small(value: i64) -> Value {
+    Value::int(value).expect("small ints are immediate")
+}
+
+fn int_field(rt: &Rt, handle: Value, field: u32) -> i64 {
+    let value = instance::field(rt, handle, field);
+    if value.is_int() { value.as_int() } else { 0 }
+}
+
+fn flags(rt: &Rt, handle: Value) -> i64 {
+    int_field(rt, handle, H_FLAGS)
+}
+
+fn set_flags(rt: &Rt, handle: Value, value: i64) {
+    instance::set_field(rt, handle, H_FLAGS, small(value));
+}
+
+/// The delay of a timeout handle.
+fn delay_of(rt: &Rt, handle: Value) -> Duration {
+    let value = instance::field(rt, handle, H_DELAY);
+    let ms = if value.is_float() { value.as_f64() } else if value.is_int() { value.as_int() as f64 } else { 1.0 };
+    Duration::from_secs_f64(ms / 1000.0)
+}
+
+/// Whether `value` is a timer or immediate handle.
+fn is_handle(rt: &Rt, value: Value) -> bool {
+    is_js_instance(rt, value, &JS_TIMEOUT_TYPE) || is_js_instance(rt, value, &JS_IMMEDIATE_TYPE)
+}
+
+/// Whether a heap entry still stands for its handle's schedule.
+fn live(rt: &Rt, entry: &TimerEntry) -> bool {
+    flags(rt, entry.handle) & ACTIVE != 0
+        && u64::try_from(int_field(rt, entry.handle, H_SEQ)).is_ok_and(|seq| seq == entry.seq)
+}
+
+fn next_deadline_of(rt: &Rt, h: &JsHost) -> Option<Instant> {
+    if !h.immediates.borrow().is_empty() {
+        return Some(Instant::now());
+    }
+    let mut timers = h.timers.borrow_mut();
+    while let Some(entry) = timers.peek() {
+        if live(rt, entry) {
+            return Some(entry.deadline);
+        }
+        timers.pop();
+        h.stale.set(h.stale.get().saturating_sub(1));
+    }
+    None
+}
+
+/// Marks a handle active (counted in `refs` when referenced; a timeout by id).
+fn activate(rt: &Rt, hv: Value, handle: Value) {
+    let f = flags(rt, handle);
+    if f & ACTIVE != 0 {
+        return;
+    }
+    set_flags(rt, handle, f | ACTIVE);
+    let h = host_ref(&hv);
+    if f & REFED != 0 {
+        h.refs.set(h.refs.get() + 1);
+    }
+    if f & IMMEDIATE == 0 {
+        h.ids.borrow_mut().insert(int_field(rt, handle, H_ID), handle);
+        barrier(rt, hv);
+    }
+}
+
+/// Marks a handle inactive; its heap entry (if any) goes stale.
+fn deactivate(rt: &Rt, hv: Value, handle: Value) {
+    let f = flags(rt, handle);
+    if f & ACTIVE == 0 {
+        return;
+    }
+    set_flags(rt, handle, f & !ACTIVE);
+    let h = host_ref(&hv);
+    if f & REFED != 0 {
+        h.refs.set(h.refs.get().saturating_sub(1));
+    }
+    if f & IMMEDIATE == 0 {
+        h.ids.borrow_mut().remove(&int_field(rt, handle, H_ID));
+        h.stale.set(h.stale.get() + 1);
+    }
+}
+
+/// Drops stale heap entries once they are most of the heap.
+fn compact(rt: &Rt, h: &JsHost) {
+    let stale = h.stale.get();
+    let mut timers = h.timers.borrow_mut();
+    if stale > 64 && stale * 2 > timers.len() {
+        timers.retain(|entry| live(rt, entry));
+        h.stale.set(0);
+    }
+}
+
+/// (Re)schedules a timeout handle at `deadline` and activates it.
+fn schedule_timer(vm: &mut VmThread, hv: Value, handle: Value, deadline: Instant) -> PyResult<()> {
+    let h = host_ref(&hv);
+    if flags(&vm.rt, handle) & ACTIVE != 0 {
+        h.stale.set(h.stale.get() + 1);
+    }
+    let seq = h.next_seq.get() + 1;
+    h.next_seq.set(seq);
+    instance::set_field(&vm.rt, handle, H_SEQ, small(i64::try_from(seq).unwrap_or(i64::MAX)));
+    activate(&vm.rt, hv, handle);
+    compact(&vm.rt, h);
+    h.timers.borrow_mut().push(TimerEntry { deadline, seq, handle });
+    barrier(&vm.rt, hv);
+    if vm.state(&JS_HOST_KEY) == hv {
+        arm_if_running(vm, hv)?;
+    }
+    Ok(())
+}
+
+/// A new handle of `key`'s type owned by this thread's host.
+fn new_handle(vm: &mut VmThread, key: &'static TypeKey, callback: Value, args: &[Value], delay: f64, f: i64) -> PyResult<(Value, Value)> {
+    let hv = host_value(vm)?;
+    let ty = registered(&mut vm.rt, key)?;
+    let handle = instance::new(&mut vm.rt, ty)?;
+    let args = tuple::from_slice(&mut vm.rt, args)?;
+    let h = host_ref(&hv);
+    let id = h.next_id.get() + 1;
+    h.next_id.set(id);
+    let rt = &vm.rt;
+    instance::set_field(rt, handle, H_ID, small(id));
+    instance::set_field(rt, handle, H_CALLBACK, callback);
+    instance::set_field(rt, handle, H_ARGS, args);
+    instance::set_field(rt, handle, H_DELAY, Value::from_f64(delay));
+    instance::set_field(rt, handle, H_SEQ, small(0));
+    instance::set_field(rt, handle, H_HOST, hv);
+    set_flags(rt, handle, f | REFED);
+    Ok((hv, handle))
+}
+
+/// `setTimeout`/`setInterval`/`callLater`: a `Timeout` firing after `delay` ms.
+fn new_timer(vm: &mut VmThread, callback: Value, delay: f64, repeat: bool, args: &[Value]) -> PyResult<Value> {
+    let (hv, handle) = new_handle(vm, &JS_TIMEOUT_TYPE, callback, args, delay, if repeat { REPEAT } else { 0 })?;
+    let deadline = Instant::now() + delay_of(&vm.rt, handle);
+    schedule_timer(vm, hv, handle, deadline)?;
+    Ok(handle)
+}
+
+/// `setImmediate`/`callSoon`: an `Immediate` running after the due timers.
+fn new_immediate(vm: &mut VmThread, callback: Value, args: &[Value]) -> PyResult<Value> {
+    let (hv, handle) = new_handle(vm, &JS_IMMEDIATE_TYPE, callback, args, 0.0, IMMEDIATE)?;
+    activate(&vm.rt, hv, handle);
+    let u = Value::UNDEFINED;
+    host_ref(&hv)
+        .immediates
+        .borrow_mut()
+        .push_back(Job { kind: JobKind::Immediate, v: [handle, u, u, u] });
+    barrier(&vm.rt, hv);
+    arm_if_running(vm, hv)?;
+    Ok(handle)
+}
+
+/// `clearTimeout`/`clearInterval`/`clearImmediate`/`cancel()`.
+fn clear_handle(rt: &Rt, handle: Value) {
+    let hv = instance::field(rt, handle, H_HOST);
+    if native::get::<JsHost>(&hv).is_none() {
+        return;
+    }
+    let f = flags(rt, handle);
+    set_flags(rt, handle, f | CLEARED);
+    deactivate(rt, hv, handle);
+}
+
+/// Fires the timers due now, in (deadline, creation) order, each followed by a checkpoint.
+fn run_due_timers(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    let now = Instant::now();
+    let h = host_ref(&hv);
+    loop {
+        if h.exit_requested.get() {
+            return Ok(());
+        }
+        let entry = {
+            let mut timers = h.timers.borrow_mut();
+            match timers.peek() {
+                Some(entry) if entry.deadline <= now => timers.pop(),
+                _ => None,
+            }
+        };
+        let Some(entry) = entry else { return Ok(()) };
+        if !live(&vm.rt, &entry) {
+            h.stale.set(h.stale.get().saturating_sub(1));
+            continue;
+        }
+        fire_timer(vm, hv, entry.handle)?;
+    }
+}
+
+/// Runs one due timer: a timeout deactivates first; an interval reschedules from the time
+/// its callback started unless the callback cleared or refreshed it.
+fn fire_timer(vm: &mut VmThread, hv: Value, handle: Value) -> PyResult<()> {
+    let started = Instant::now();
+    let f = flags(&vm.rt, handle);
+    let seq = instance::field(&vm.rt, handle, H_SEQ);
+    if f & REPEAT == 0 {
+        deactivate(&vm.rt, hv, handle);
+    }
+    let callback = instance::field(&vm.rt, handle, H_CALLBACK);
+    let args = instance::field(&vm.rt, handle, H_ARGS);
+    if call_with_args(vm, callback, handle, args).is_err() {
+        uncaught_pending(vm)?;
+    }
+    if f & REPEAT != 0
+        && flags(&vm.rt, handle) & ACTIVE != 0
+        && instance::field(&vm.rt, handle, H_SEQ) == seq
+    {
+        let deadline = started + delay_of(&vm.rt, handle);
+        schedule_timer(vm, hv, handle, deadline)?;
+    }
+    checkpoint(vm)
+}
+
+/// Runs the immediates queued before this phase began, each followed by a checkpoint.
+fn run_immediates(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    let h = host_ref(&hv);
+    let count = h.immediates.borrow().len();
+    for _ in 0..count {
+        if h.exit_requested.get() {
+            return Ok(());
+        }
+        let job = h.immediates.borrow_mut().pop_front();
+        let Some(job) = job else { break };
+        let outcome = match job.kind {
+            JobKind::Resume => {
+                h.resumes.set(h.resumes.get().saturating_sub(1));
+                asyncfn::step(vm, job.v[0], StepInput::Send(Value::NONE))
+            }
+            JobKind::Immediate => {
+                let handle = job.v[0];
+                if flags(&vm.rt, handle) & ACTIVE == 0 {
+                    continue;
+                }
+                deactivate(&vm.rt, hv, handle);
+                let callback = instance::field(&vm.rt, handle, H_CALLBACK);
+                let args = instance::field(&vm.rt, handle, H_ARGS);
+                call_with_args(vm, callback, handle, args)
+            }
+            _ => Ok(()),
+        };
+        if outcome.is_err() {
+            uncaught_pending(vm)?;
+        }
+        checkpoint(vm)?;
+    }
+    Ok(())
+}
+
+/// One host turn under a running asyncio loop (the wake-up, `host_asyncio`): a checkpoint,
+/// the due timers, the immediates, then the drain and wake-up re-armed on the running loop
+/// for what remains.
+///
+/// # Errors
+/// Uncatchable exceptions.
+pub(crate) fn service(vm: &mut VmThread) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    checkpoint(vm)?;
+    run_due_timers(vm, hv)?;
+    run_immediates(vm, hv)?;
+    checkpoint(vm)?;
+    if let Some(lp) = running_loop(vm) {
+        attach(vm, lp)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// asyncio scheduling.
+// ---------------------------------------------------------------------------------------
+
+static DRAIN_DEF: MethodDef = MethodDef::method("_js_drain", NativeFn::NoArgs(drain_native));
+static WAKE_DEF: MethodDef = MethodDef::method("_js_wake", NativeFn::NoArgs(wake_native));
+
+/// The cached native function of `def` in host slot `index`.
+fn host_function(vm: &mut VmThread, hv: Value, index: usize, def: &'static MethodDef) -> PyResult<Value> {
+    let cached = host_ref(&hv).slot(index);
+    if !cached.is_none() {
+        return Ok(cached);
+    }
+    let function = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
+    set_slot(&vm.rt, hv, index, function);
+    Ok(function)
+}
+
+/// Schedules a checkpoint on the running loop once per batch.
+fn request_drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    if host_ref(&hv).draining.get() {
+        return Ok(());
+    }
+    let Some(lp) = running_loop(vm) else {
+        return Ok(());
+    };
+    if host_ref(&hv).slot(S_DRAIN_LOOP) == lp {
+        return Ok(());
+    }
+    schedule_drain(vm, hv, lp)
+}
+
+fn schedule_drain(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
+    let drain = host_function(vm, hv, S_DRAIN_FN, &DRAIN_DEF)?;
+    if call_named(&mut vm.rt, lp, "call_soon", &[drain]).is_err() {
+        return ignore_catchable(vm);
+    }
+    set_slot(&vm.rt, hv, S_DRAIN_LOOP, lp);
+    set_slot(&vm.rt, hv, S_ATTACHED_LOOP, lp);
+    Ok(())
+}
+
+/// Attaches the host to the running loop `lp`: a drain when jobs wait, and the wake-up for
+/// the earliest timer or immediate (timers created before the loop ran included).
+///
+/// # Errors
+/// Allocation failures and uncatchable exceptions of the loop calls.
+pub(crate) fn attach(vm: &mut VmThread, lp: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    set_slot(&vm.rt, hv, S_ATTACHED_LOOP, lp);
+    let h = host_ref(&hv);
+    if !h.draining.get() && h.jobs_pending() && h.slot(S_DRAIN_LOOP) != lp {
+        schedule_drain(vm, hv, lp)?;
+    }
+    arm(vm, hv, lp)
+}
+
+fn arm_if_running(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    match running_loop(vm) {
+        Some(lp) => arm(vm, hv, lp),
+        None => Ok(()),
+    }
+}
+
+/// Arms (or moves earlier) the loop wake-up for the earliest pending timer or immediate.
+fn arm(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
+    let h = host_ref(&hv);
+    let Some(deadline) = next_deadline_of(&vm.rt, h) else {
+        return Ok(());
+    };
+    if h.slot(S_WAKE_LOOP) == lp && h.wake_deadline.get().is_some_and(|armed| armed <= deadline) {
+        return Ok(());
+    }
+    let previous = h.slot(S_WAKE_HANDLE);
+    if !previous.is_none() && call_named(&mut vm.rt, previous, "cancel", &[]).is_err() {
+        ignore_catchable(vm)?;
+    }
+    let wake = host_function(vm, hv, S_WAKE_FN, &WAKE_DEF)?;
+    let delay = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+    let scheduled = if delay == 0.0 {
+        call_named(&mut vm.rt, lp, "call_soon", &[wake])
+    } else {
+        call_named(&mut vm.rt, lp, "call_later", &[Value::from_f64(delay), wake])
+    };
+    let Ok(handle) = scheduled else {
+        return ignore_catchable(vm);
+    };
+    set_slot(&vm.rt, hv, S_WAKE_LOOP, lp);
+    set_slot(&vm.rt, hv, S_WAKE_HANDLE, handle);
+    set_slot(&vm.rt, hv, S_ATTACHED_LOOP, lp);
+    h.wake_deadline.set(Some(deadline));
+    Ok(())
+}
+
+/// The loop callback of a scheduled drain: one checkpoint.
+fn drain_native(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    if let Some(hv) = existing(vm) {
+        set_slot(&vm.rt, hv, S_DRAIN_LOOP, Value::NONE);
+    }
+    checkpoint(vm)?;
+    Ok(Value::NONE)
+}
+
+/// The loop callback of the wake-up: [`service`].
+fn wake_native(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    if let Some(hv) = existing(vm) {
+        set_slot(&vm.rt, hv, S_WAKE_LOOP, Value::NONE);
+        set_slot(&vm.rt, hv, S_WAKE_HANDLE, Value::NONE);
+        host_ref(&hv).wake_deadline.set(None);
+    }
+    service(vm)?;
+    Ok(Value::NONE)
+}
+
+// ---------------------------------------------------------------------------------------
+// The TypeScript-hosted loop.
+// ---------------------------------------------------------------------------------------
+
+/// Runs a TypeScript/JavaScript main program: marks this thread TypeScript-hosted,
+/// registers the asyncio host hook, runs `body` (a module body; its `Err` is returned as
+/// is), then runs the event loop until idle. A promise returned by `body` is the main
+/// module's evaluation promise: its rejection is an uncaught error, and still pending at
+/// idle it is Node's unsettled top-level await (exit code 13). A nonzero exit code (1 for
+/// an uncaught error or unhandled rejection, else `setExitCode`) raises `SystemExit`.
+///
+/// # Errors
+/// `body`'s errors, uncatchable exceptions, and `SystemExit` for a nonzero exit code.
+pub fn run_ts_main(vm: &mut VmThread, body: impl FnOnce(&mut VmThread) -> PyResult<Value>) -> PyResult<()> {
+    super::ensure_installed(vm)?;
+    set_ts_hosted(vm)?;
+    crate::coro::register_asyncio_host_hook(super::host_asyncio::host_hook);
+    let evaluation = body(vm)?;
+    let main = promise::is_promise(&vm.rt, evaluation).then_some(evaluation);
+    if let Some(p) = main {
+        promise::watch_main(vm, p)?;
+    }
+    run_until_idle(vm)?;
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    let mut code = h.exit_code.get();
+    if !h.exit_requested.get()
+        && let Some(p) = main
+        && promise::state(&vm.rt, p) == PromiseState::Pending
+    {
+        traceback::write_to_sys_stderr(vm, "Warning: Detected unsettled top-level await\n");
+        code = 13;
+    }
+    if code == 0 {
+        return Ok(());
+    }
+    Err(vm.rt.raise(Exc::SystemExit, ErrArg::Value(small(i64::from(code)))))
+}
+
+/// Runs the host until idle or an exit request: checkpoints, due timers, immediates,
+/// `onIdle`, parking until the next deadline; after an asyncio upgrade the upgraded loop.
+fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    loop {
+        checkpoint(vm)?;
+        if exit_requested(vm) {
+            return Ok(());
+        }
+        if let Some(lp) = super::host_asyncio::upgraded_loop(vm) {
+            super::host_asyncio::run_until_idle(vm, lp)?;
+            checkpoint(vm)?;
+            if exit_requested(vm) || (is_idle(vm) && !fire_idle(vm, hv)?) {
+                return Ok(());
+            }
+            continue;
+        }
+        run_due_timers(vm, hv)?;
+        run_immediates(vm, hv)?;
+        if exit_requested(vm) {
+            return Ok(());
+        }
+        if is_idle(vm) {
+            if fire_idle(vm, hv)? {
+                continue;
+            }
+            return Ok(());
+        }
+        wait_for_work(vm, hv)?;
+    }
+}
+
+/// Calls the `onIdle` hook (Node's `beforeExit`); true when it scheduled more work.
+fn fire_idle(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
+    let hook = host_ref(&hv).slot(S_IDLE);
+    if !is_callable(&vm.rt, hook) {
+        return Ok(false);
+    }
+    if call_this(&mut vm.rt, hook, Value::UNDEFINED, &[]).is_err() {
+        uncaught_pending(vm)?;
+    }
+    checkpoint(vm)?;
+    Ok(!exit_requested(vm) && !is_idle(vm))
+}
+
+/// Parks the thread until the next deadline, a foreign-thread settlement or a signal (whose
+/// Python handler runs; `KeyboardInterrupt` propagates). Returns at once when work is due.
+fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    vm.service_poll()?;
+    let h = host_ref(&hv);
+    if h.jobs_pending() {
+        return Ok(());
+    }
+    let deadline = next_deadline_of(&vm.rt, h);
+    if deadline.is_some_and(|due| due <= Instant::now()) {
+        return Ok(());
+    }
+    if vm.park(Some(park_key()), deadline) == Wait::Interrupted {
+        vm.service_poll()?;
+    }
+    Ok(())
+}
+
+/// Whether anything at all could still settle a promise: queued jobs, immediates or live
+/// timers (referenced or not).
+fn has_any_work(vm: &VmThread, hv: Value) -> bool {
+    let h = host_ref(&hv);
+    h.jobs_pending() || h.resumes.get() > 0 || next_deadline_of(&vm.rt, h).is_some()
+}
+
+/// Waits for `p` and returns its value or raises its reason, for a synchronous import of a
+/// module with a pending top-level await. A non-promise is returned as is.
+///
+/// Runs the upgraded asyncio loop when it is not running, else the host's own loop (with
+/// the running checkpoint's `draining` set aside). `ImportError` when an asyncio loop is
+/// running on this thread, or when nothing is left that could settle `p`; `SystemExit`
+/// when the host requested an exit meanwhile.
+///
+/// # Errors
+/// As above, plus `p`'s rejection and uncatchable exceptions.
+pub fn block_on(vm: &mut VmThread, p: Value) -> PyResult<Value> {
+    if !promise::is_promise(&vm.rt, p) {
+        return Ok(p);
+    }
+    if promise::state(&vm.rt, p) == PromiseState::Pending {
+        let upgraded = super::host_asyncio::upgraded_loop(vm);
+        let running = match upgraded {
+            Some(lp) => js_truthy(call_named(&mut vm.rt, lp, "is_running", &[])?),
+            None => running_loop(vm).is_some(),
+        };
+        if running {
+            return Err(vm.rt.raise(
+                Exc::ImportError,
+                "cannot synchronously import a module with a pending top-level await while an event loop is running; use await import(...)",
+            ));
+        }
+        match upgraded {
+            Some(lp) => super::host_asyncio::run_until_settled(vm, lp, p)?,
+            None => run_native_until(vm, p)?,
+        }
+    }
+    promise::mark_handled(&vm.rt, p);
+    match promise::state(&vm.rt, p) {
+        PromiseState::Fulfilled => Ok(promise::result(&vm.rt, p)),
+        PromiseState::Rejected => {
+            let reason = promise::result(&vm.rt, p);
+            let exception = promise::wrap_thrown(&mut vm.rt, reason)?;
+            Err(vm.rt.raise_value(exception))
+        }
+        PromiseState::Pending if exit_requested(vm) => {
+            let code = existing(vm).map_or(1, |hv| host_ref(&hv).exit_code.get());
+            Err(vm.rt.raise(Exc::SystemExit, ErrArg::Value(small(i64::from(code)))))
+        }
+        PromiseState::Pending => Err(vm.rt.raise(
+            Exc::ImportError,
+            "top-level await never settled: the event loop has no pending work",
+        )),
+    }
+}
+
+/// The host's own loop until `p` settles, nothing could settle it, or an exit request.
+fn run_native_until(vm: &mut VmThread, p: Value) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let saved = host_ref(&hv).draining.replace(false);
+    let outcome = native_turns(vm, hv, p);
+    host_ref(&hv).draining.set(saved);
+    outcome
+}
+
+fn native_turns(vm: &mut VmThread, hv: Value, p: Value) -> PyResult<()> {
+    let settled = |vm: &VmThread| promise::state(&vm.rt, p) != PromiseState::Pending || exit_requested(vm);
+    loop {
+        checkpoint(vm)?;
+        if settled(&*vm) {
+            return Ok(());
+        }
+        run_due_timers(vm, hv)?;
+        if settled(&*vm) {
+            return Ok(());
+        }
+        run_immediates(vm, hv)?;
+        if settled(&*vm) || !has_any_work(vm, hv) {
+            return Ok(());
+        }
+        wait_for_work(vm, hv)?;
+    }
+}
+
+/// The final checkpoint of a thread (registered as a thread-exit hook when the host is
+/// created; the Python-hosted main thread calls it at finalization): finishes promise chains
+/// and reports unhandled rejections; never waits for timers.
+pub fn on_thread_exit(vm: &mut VmThread) {
+    if existing(vm).is_none() {
+        return;
+    }
+    if checkpoint(vm).is_err() {
+        if uncatchable_pending(&vm.rt) {
+            vm.rt.clear_exception();
+        } else {
+            traceback::write_unraisable_message(vm, Value::NONE, "Exception ignored in the JavaScript host at thread exit");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Globals and `internal:loop`.
+// ---------------------------------------------------------------------------------------
+
+/// A native function of any arity, without a receiver.
+const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+static GLOBAL_FUNCTIONS: &[MethodDef] = &[
+    function("setTimeout", set_timeout),
+    function("setInterval", set_interval),
+    function("clearTimeout", clear_timer),
+    function("clearInterval", clear_timer),
+    function("setImmediate", set_immediate),
+    function("clearImmediate", clear_timer),
+    function("queueMicrotask", queue_microtask_native),
+];
+
+static LOOP_FUNCTIONS: &[MethodDef] = &[
+    function("queueMicrotask", queue_microtask_native),
+    function("nextTick", next_tick),
+    function("callSoon", set_immediate),
+    function("callLater", call_later),
+    function("now", now),
+    function("runMicrotasks", run_microtasks),
+    function("setUncaughtHandler", set_uncaught_handler),
+    function("setUnhandledRejectionHandler", set_rejection_handler),
+    function("onIdle", on_idle),
+    function("setExitCode", set_exit_code),
+];
+
+static HANDLE_METHODS: &[MethodDef] = &[
+    MethodDef::method("ref", NativeFn::NoArgs(handle_ref)),
+    MethodDef::method("unref", NativeFn::NoArgs(handle_unref)),
+    MethodDef::method("hasRef", NativeFn::NoArgs(handle_has_ref)),
+    MethodDef::method("refresh", NativeFn::NoArgs(handle_refresh)),
+    MethodDef::method("close", NativeFn::NoArgs(handle_close)),
+    MethodDef::method("cancel", NativeFn::NoArgs(handle_cancel)),
+    MethodDef::method("isActive", NativeFn::NoArgs(handle_is_active)),
+    MethodDef::method("valueOf", NativeFn::NoArgs(handle_value_of)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(handle_repr)),
+];
+
+/// Creates the host and handle types and adds the timer and microtask functions to the JS
+/// globals.
+///
+/// # Errors
+/// Allocation and type-creation failures.
+pub(crate) fn install_globals(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
+    LazyLock::force(&EPOCH);
+    host_type(vm)?;
+    for (key, type_name) in [(&JS_TIMEOUT_TYPE, "Timeout"), (&JS_IMMEDIATE_TYPE, "Immediate")] {
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &typeops::StaticTypeSpec {
+                name: type_name,
+                module: "js",
+                doc: None,
+                layout: InstanceLayout {
+                    dict_field: H_DICT,
+                    ..instance::layout(HANDLE_FIELDS)
+                },
+                flags: TypeFlags::DISALLOW_INSTANTIATION,
+                methods: HANDLE_METHODS,
+            },
+            &[],
+        )?;
+        vm.register_type(key, ty);
+    }
+    add_natives(&mut vm.rt, globals, GLOBAL_FUNCTIONS)
+}
+
+/// The `internal:loop` module object, built once per interpreter.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn loop_module(vm: &mut VmThread) -> PyResult<Value> {
+    let cached = vm.state(&JS_LOOP_MODULE_KEY);
+    if !cached.is_unbound() {
+        return Ok(cached);
+    }
+    let module = dict::new(&mut vm.rt)?;
+    let storage = Gc::<Dict>::exact(module).expect("fresh dict");
+    add_natives(&mut vm.rt, storage, LOOP_FUNCTIONS)?;
+    vm.set_state(&JS_LOOP_MODULE_KEY, module);
+    Ok(module)
+}
+
+/// Requires a callable callback (Node's `ERR_INVALID_ARG_TYPE` wording).
+fn check_callback(rt: &mut Rt, callback: Value) -> PyResult<()> {
+    if is_callable(rt, callback) {
+        return Ok(());
+    }
+    let shown = super::ops_helpers::to_text(rt, callback).unwrap_or_default();
+    Err(type_error(
+        rt,
+        format_args!("The \"callback\" argument must be of type function. Received {shown}"),
+    ))
+}
+
+/// A timer delay in ms, clamped as Node does: outside `[1, TIMEOUT_MAX]` or NaN is 1.
+fn clamp_delay(rt: &mut Rt, value: Value) -> PyResult<f64> {
+    let ms = if value.is_undefined() { 1.0 } else { js_to_number(rt, value)? };
+    Ok(if (1.0..=TIMEOUT_MAX).contains(&ms) { ms } else { 1.0 })
+}
+
+fn timer_global(rt: &mut Rt, args: &[Value], repeat: bool) -> PyResult<Value> {
+    let callback = arg(args, 0);
+    check_callback(rt, callback)?;
+    let delay = clamp_delay(rt, arg(args, 1))?;
+    new_timer(vm_of(rt), callback, delay, repeat, args.get(2..).unwrap_or(&[]))
+}
+
+fn set_timeout(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    timer_global(rt, args, false)
+}
+
+fn set_interval(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    timer_global(rt, args, true)
+}
+
+/// `callLater(ms, fn, repeat = false, ...args)`.
+fn call_later(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let callback = arg(args, 1);
+    check_callback(rt, callback)?;
+    let delay = clamp_delay(rt, arg(args, 0))?;
+    let repeat = js_truthy(arg(args, 2));
+    new_timer(vm_of(rt), callback, delay, repeat, args.get(3..).unwrap_or(&[]))
+}
+
+fn set_immediate(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let callback = arg(args, 0);
+    check_callback(rt, callback)?;
+    new_immediate(vm_of(rt), callback, args.get(1..).unwrap_or(&[]))
+}
+
+/// `clearTimeout`/`clearInterval`/`clearImmediate`: a handle, or a timeout's numeric id.
+fn clear_timer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let target = arg(args, 0);
+    if is_handle(rt, target) {
+        clear_handle(rt, target);
+        return Ok(Value::UNDEFINED);
+    }
+    let id = if target.is_int() {
+        Some(target.as_int())
+    } else if target.is_float() && target.as_f64().fract() == 0.0 && target.as_f64().abs() < 9.0e15 {
+        Some(target.as_f64() as i64)
+    } else {
+        None
+    };
+    let vm = vm_of(rt);
+    if let Some(id) = id
+        && let Some(hv) = existing(vm)
+    {
+        let handle = host_ref(&hv).ids.borrow().get(&id).copied();
+        if let Some(handle) = handle {
+            clear_handle(&vm.rt, handle);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn queue_microtask_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let callback = arg(args, 0);
+    check_callback(rt, callback)?;
+    queue_microtask(vm_of(rt), callback)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `nextTick(fn, ...args)`.
+fn next_tick(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let callback = arg(args, 0);
+    check_callback(rt, callback)?;
+    let rest = tuple::from_slice(rt, args.get(1..).unwrap_or(&[]))?;
+    enqueue_tick(vm_of(rt), callback, rest)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `now()`: monotonic milliseconds since the runtime started.
+fn now(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_f64(EPOCH.elapsed().as_secs_f64() * 1000.0))
+}
+
+fn run_microtasks(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    checkpoint(vm_of(rt))?;
+    Ok(Value::UNDEFINED)
+}
+
+/// Stores an `internal:loop` hook (`undefined`/`null` clears it).
+fn set_hook(rt: &mut Rt, args: &[Value], index: usize) -> PyResult<Value> {
+    let hook = arg(args, 0);
+    let stored = if hook.is_undefined() || hook.is_none() {
+        Value::NONE
+    } else {
+        check_callback(rt, hook)?;
+        hook
+    };
+    let vm = vm_of(rt);
+    let hv = host_value(vm)?;
+    set_slot(&vm.rt, hv, index, stored);
+    Ok(Value::UNDEFINED)
+}
+
+fn set_uncaught_handler(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    set_hook(rt, args, S_UNCAUGHT)
+}
+
+fn set_rejection_handler(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    set_hook(rt, args, S_REJECTION)
+}
+
+fn on_idle(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    set_hook(rt, args, S_IDLE)
+}
+
+/// `setExitCode(n)`: the exit code of a TypeScript-hosted program that ends normally.
+fn set_exit_code(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let code = js_to_number(rt, arg(args, 0))?;
+    let code = if code.is_finite() { (code as i64 & 0xff) as i32 } else { 0 };
+    let vm = vm_of(rt);
+    let hv = host_value(vm)?;
+    host_ref(&hv).exit_code.set(code);
+    Ok(Value::UNDEFINED)
+}
+
+/// The owner host of a handle (`None` for a foreign object).
+fn handle_host(rt: &Rt, handle: Value) -> Option<Value> {
+    let hv = instance::field(rt, handle, H_HOST);
+    native::get::<JsHost>(&hv).is_some().then_some(hv)
+}
+
+fn handle_ref(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let f = flags(rt, this);
+    if f & REFED == 0 {
+        set_flags(rt, this, f | REFED);
+        if f & ACTIVE != 0
+            && let Some(hv) = handle_host(rt, this)
+        {
+            let h = host_ref(&hv);
+            h.refs.set(h.refs.get() + 1);
+        }
+    }
+    Ok(this)
+}
+
+fn handle_unref(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let f = flags(rt, this);
+    if f & REFED != 0 {
+        set_flags(rt, this, f & !REFED);
+        if f & ACTIVE != 0
+            && let Some(hv) = handle_host(rt, this)
+        {
+            let h = host_ref(&hv);
+            h.refs.set(h.refs.get().saturating_sub(1));
+        }
+    }
+    Ok(this)
+}
+
+fn handle_has_ref(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flags(rt, this) & REFED != 0))
+}
+
+/// `refresh()`: restarts a timeout's delay from now (re-arming a fired, uncleared one).
+fn handle_refresh(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let f = flags(rt, this);
+    if f & (IMMEDIATE | CLEARED) != 0 {
+        return Ok(this);
+    }
+    let Some(hv) = handle_host(rt, this) else {
+        return Ok(this);
+    };
+    let deadline = Instant::now() + delay_of(rt, this);
+    schedule_timer(vm_of(rt), hv, this, deadline)?;
+    Ok(this)
+}
+
+fn handle_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    clear_handle(rt, this);
+    Ok(this)
+}
+
+fn handle_cancel(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    clear_handle(rt, this);
+    Ok(Value::UNDEFINED)
+}
+
+fn handle_is_active(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flags(rt, this) & ACTIVE != 0))
+}
+
+fn handle_value_of(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(instance::field(rt, this, H_ID))
+}
+
+fn handle_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let class = rt.type_of(this).display_name().to_string();
+    let id = int_field(rt, this, H_ID);
+    let state = if flags(rt, this) & ACTIVE != 0 { "active" } else { "inactive" };
+    new_str(rt, &format!("<{class} #{id} {state}>"))
+}

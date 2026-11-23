@@ -975,6 +975,14 @@ fn new_generator(
         return generic::callg(rec, insn);
     };
     let code = function.code();
+    // A JS async function's call runs its body to the first `await` and returns a promise;
+    // a JS async generator's returns its wrapper (`vm::call::finish_generator`). Neither is
+    // the raw object `gen_new` makes, so the interpreter's call does it.
+    if code.has_flags(CodeFlags::JS)
+        && (code.has_flags(CodeFlags::COROUTINE) || code.has_flags(CodeFlags::ASYNC_GENERATOR))
+    {
+        return generic::callg(rec, insn);
+    }
     let plain = !function.entry().is_null()
         && code.argcount() == given
         && code.kwonly() == 0
@@ -1694,12 +1702,16 @@ fn constructor_result(
 /// Chooses the constructor result from the proven IR kind or from the live boxed value.
 pub(super) fn js_new_result(rec: &mut Recorder, receiver: IrRef, result: IrRef) -> RecResult<IrRef> {
     let ty = rec.ir().ty(result).base();
-    if ty == IrType::VAL {
-        if let Some(bits) = rec.ir().const_bits(result) {
+    if matches!(ty, IrType::VAL | IrType::OBJ) {
+        if ty == IrType::VAL
+            && let Some(bits) = rec.ir().const_bits(result)
+        {
             let object = vm::js_runtime::js_new_result(Value::NONE, Value::from_bits(bits));
             return Ok(if object.is_none() { receiver } else { result });
         }
+        // A generic heap value can be a JavaScript BigInt or Symbol primitive.
         let receiver = rec.boxed(receiver)?;
+        let result = rec.boxed(result)?;
         return helpers::call(rec, helpers::constructors::JS_NEW_RESULT, &[receiver, result]);
     }
     if ty.is_heap() && ty != IrType::STR && ty != IrType::BIGINT {

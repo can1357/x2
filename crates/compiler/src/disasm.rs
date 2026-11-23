@@ -260,6 +260,7 @@ impl fmt::Display for CodeFlags {
             (Self::JS, "JS"),
             (Self::JS_THIS, "JS_THIS"),
             (Self::JS_CONSTRUCTABLE, "JS_CONSTRUCTABLE"),
+            (Self::JS_ARGUMENTS, "JS_ARGUMENTS"),
         ] {
             if self.contains(flag) {
                 if !first {

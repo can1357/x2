@@ -1,11 +1,13 @@
 //! Locate the pinned CPython stdlib, compile its importlib bootstrap and record its digest
-//! (`bootstrap_digest.rs`), and build the vendored C stdlib modules (`build_cext.rs`).
+//! (`bootstrap_digest.rs`), the self-hosted TypeScript library (`build_tslib.rs`), and the
+//! vendored C stdlib modules (`build_cext.rs`).
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod bootstrap_digest;
 mod build_cext;
+mod build_tslib;
 
 /// The workspace root relative to this package. `rerun-if-changed` paths are printed relative
 /// (Cargo resolves them against the package), so a target directory copied to another checkout
@@ -60,7 +62,11 @@ fn main() {
     let digest = bootstrap_digest::bootstrap_digest(Path::new(directory))
         .unwrap_or_else(|error| panic!("digest of the importlib bootstrap: {error}"));
     println!("cargo:rustc-env=X2_BOOTSTRAP_DIGEST={digest}");
-    build_cext::build(&Path::new(&manifest).join(ROOT));
+    let root = Path::new(&manifest).join(ROOT);
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+    println!("cargo:rerun-if-changed={ROOT}/lib/ts");
+    build_tslib::build(&root, &out).unwrap_or_else(|error| panic!("TypeScript library: {error}"));
+    build_cext::build(&root);
 }
 
 /// Compiles the pinned importlib bootstrap to verified, target-independent code cache blobs.

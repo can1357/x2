@@ -777,7 +777,6 @@ fn dquickts_node_lib_corpus() {
 }
 
 #[test]
-#[ignore = "upstream fixture requires explicit resource management (`using` and `await using`)"]
 fn dquickts_typescript_test_file() {
     let path = dquickts_dir().join("tests/test_typescript.ts");
     if !path.is_file() {

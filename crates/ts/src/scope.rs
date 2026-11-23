@@ -151,6 +151,25 @@ impl BindKind {
         )
     }
 
+    /// Whether declaring `other` in a scope that already declares this kind is an early
+    /// error: a `let`/`const`/`using` beside another variable, function, class or import
+    /// of the same name (`TypeScript` declaration merging involves none of these).
+    const fn conflicts_with(self, other: Self) -> bool {
+        const fn declared(kind: BindKind) -> bool {
+            matches!(
+                kind,
+                BindKind::Var
+                    | BindKind::Function
+                    | BindKind::Let
+                    | BindKind::Const
+                    | BindKind::Class
+                    | BindKind::Import
+            )
+        }
+        let lexical = matches!(self, Self::Let | Self::Const) || matches!(other, Self::Let | Self::Const);
+        lexical && declared(self) && declared(other)
+    }
+
     /// Whether two declarations of this kind and `other` in one scope share a binding.
     const fn merges_with(self, other: Self) -> bool {
         matches!(
@@ -202,6 +221,8 @@ pub struct FuncScope {
     pub is_generator: bool,
     /// The `this` binding, in slot `base()`, when the function has one.
     pub this_binding: Option<BindingId>,
+    /// The original arguments, materialized only when the implicit binding is referenced.
+    pub arguments: Option<BindingId>,
     /// One binding per non-rest formal parameter, in order (a hidden one for a
     /// destructured parameter).
     pub params: Vec<BindingId>,
@@ -434,6 +455,7 @@ impl Analyzer {
             is_async,
             is_generator,
             this_binding: None,
+            arguments: None,
             params: Vec::new(),
             rest: None,
             body_bindings: Vec::new(),
@@ -488,6 +510,15 @@ impl Analyzer {
 
     /// Declares `name` in frame `index`, merging with a mergeable earlier declaration.
     fn declare_in(&mut self, index: usize, name: &str, kind: BindKind, exported: bool) -> BindingId {
+        let frame = &self.frames[index];
+        if let Some(&existing) = frame.names.get(name)
+            && self.t.bindings[existing].kind.conflicts_with(kind)
+        {
+            self.fail(
+                &format!("Identifier '{name}' has already been declared"),
+                crate::token::Span::default(),
+            );
+        }
         let frame = &self.frames[index];
         let binding = if let Some(&existing) = frame.names.get(name)
             && self.t.bindings[existing].kind.merges_with(kind)
@@ -551,10 +582,34 @@ impl Analyzer {
     }
 
     fn resolve(&mut self, name: &str, start: u32) {
-        if let Some(binding) = self.lookup(name) {
+        let found = if name == "arguments" {
+            self.resolve_arguments()
+        } else {
+            self.lookup(name)
+        };
+        if let Some(binding) = found {
             self.t.refs.insert(start, binding);
             self.use_binding(binding);
         }
+    }
+
+    fn resolve_arguments(&mut self) -> Option<BindingId> {
+        for frame in self.frames.iter().rev() {
+            if let Some(&binding) = frame.names.get("arguments") {
+                return Some(binding);
+            }
+            if let FrameKey::Func(func) = frame.key
+                && self.t.funcs[func].kind.provides_this()
+                && self.t.funcs[func].kind != FuncKind::StaticInit
+            {
+                let binding = self.t.funcs[func].arguments.unwrap_or_else(|| {
+                    self.new_binding("arguments", BindKind::Hidden, func)
+                });
+                self.t.funcs[func].arguments = Some(binding);
+                return Some(binding);
+            }
+        }
+        None
     }
 
     fn ensure_this(&mut self, func: FuncId) -> BindingId {
@@ -714,7 +769,7 @@ impl Analyzer {
     fn hoist_lexical_stmt(&mut self, stmt: &Stmt, exported: bool) {
         match stmt {
             Stmt::VarDecl { kind, decls, .. } if *kind != VarKind::Var => {
-                let kind = if *kind == VarKind::Const {
+                let kind = if kind.is_const() {
                     BindKind::Const
                 } else {
                     BindKind::Let
@@ -1095,7 +1150,12 @@ impl Analyzer {
     fn stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Block(body, span) => self.block(BlockKey::Block(span.start), body),
-            Stmt::VarDecl { decls, .. } => self.var_decls(decls),
+            Stmt::VarDecl { kind, decls, .. } => {
+                if *kind == VarKind::AwaitUsing {
+                    self.note_await();
+                }
+                self.var_decls(decls);
+            }
             Stmt::FuncDecl(decl) => {
                 self.function(
                     FuncKind::Function,
@@ -1172,9 +1232,12 @@ impl Analyzer {
                 self.push_frame(FrameKey::Block(BlockKey::For(span.start)), ExportTarget::None);
                 match init {
                     Some(ForInit::VarDecl { kind, decls, .. }) => {
+                        if *kind == VarKind::AwaitUsing {
+                            self.note_await();
+                        }
                         if *kind != VarKind::Var {
                             let before = self.t.bindings.len();
-                            let kind = if *kind == VarKind::Const {
+                            let kind = if kind.is_const() {
                                 BindKind::Const
                             } else {
                                 BindKind::Let
@@ -1277,10 +1340,15 @@ impl Analyzer {
 
     fn for_each(&mut self, left: &ForEachLeft, right: &Expr, body: &Stmt, start: u32) {
         self.push_frame(FrameKey::Block(BlockKey::ForEach(start)), ExportTarget::None);
+        if let ForEachLeft::VarDecl { kind, .. } = left
+            && *kind == VarKind::AwaitUsing
+        {
+            self.note_await();
+        }
         if let ForEachLeft::VarDecl { kind, pat, .. } = left
             && *kind != VarKind::Var
         {
-            let kind = if *kind == VarKind::Const { BindKind::Const } else { BindKind::Let };
+            let kind = if kind.is_const() { BindKind::Const } else { BindKind::Let };
             let mut names = Vec::new();
             pattern_names(pat, &mut names);
             for name in names {
@@ -1356,10 +1424,17 @@ impl Analyzer {
             let value = match &member.init {
                 Some(init) => {
                     self.expr(init);
-                    eval_enum(init, &known, name)
+                    eval_enum(init, &known, name, &self.t)
                 }
                 None => next.map(EnumValue::Num),
             };
+            if value.is_none() {
+                if member.init.is_none() {
+                    self.fail("Enum member must have an initializer", member.span);
+                } else if is_const {
+                    self.fail("Const enum member initializer must be a constant expression", member.span);
+                }
+            }
             next = match &value {
                 Some(EnumValue::Num(value)) => Some(value + 1.0),
                 _ => None,
@@ -1660,11 +1735,12 @@ impl Analyzer {
         while index < pending.len() {
             let (func, binding) = pending[index];
             index += 1;
-            if let Some(ns) = self.t.bindings[binding].ns_mirror {
-                pending.push((func, ns));
-            }
             let entry = &mut self.t.bindings[binding];
             entry.referenced = true;
+            if let Some(ns) = entry.ns_mirror {
+                pending.push((func, ns));
+                continue;
+            }
             if entry.global || entry.owner == func {
                 continue;
             }
@@ -1684,7 +1760,7 @@ impl Analyzer {
         }
         let mut owned: Vec<Vec<BindingId>> = vec![Vec::new(); self.t.funcs.len()];
         for (id, binding) in self.t.bindings.iter().enumerate() {
-            if !binding.global {
+            if !binding.global && binding.ns_mirror.is_none() {
                 owned[binding.owner].push(id);
             }
         }
@@ -1694,6 +1770,7 @@ impl Analyzer {
             slots.extend(scope.this_binding);
             slots.extend(scope.params.iter().copied());
             slots.extend(scope.rest);
+            slots.extend(scope.arguments);
             for binding in owned {
                 if !slots.contains(&binding) {
                     slots.push(binding);
@@ -1808,8 +1885,13 @@ pub fn to_uint32(value: f64) -> u32 {
     clippy::cognitive_complexity,
     reason = "one arm per syntax form keeps each construct's lowering in one place"
 )]
-fn eval_enum(expr: &Expr, known: &HashMap<Box<str>, EnumValue>, name: &str) -> Option<EnumValue> {
-    let number = |expr: &Expr| match eval_enum(expr, known, name)? {
+fn eval_enum(
+    expr: &Expr,
+    known: &HashMap<Box<str>, EnumValue>,
+    name: &str,
+    table: &ScopeTable,
+) -> Option<EnumValue> {
+    let number = |expr: &Expr| match eval_enum(expr, known, name, table)? {
         EnumValue::Num(value) => Some(value),
         EnumValue::Str(_) => None,
     };
@@ -1829,8 +1911,16 @@ fn eval_enum(expr: &Expr, known: &HashMap<Box<str>, EnumValue>, name: &str) -> O
             prop: MemberProp::Ident(member),
             optional: false,
             ..
-        } if matches!(&**object, Expr::Ident(object, _) if &**object == name) => {
-            known.get(member)?.clone()
+        } => {
+            let Expr::Ident(object, span) = object.as_ref() else {
+                return None;
+            };
+            if object.as_ref() == name {
+                known.get(member)?.clone()
+            } else {
+                let binding = table.refs.get(&span.start)?;
+                table.const_enums.get(binding)?.get(member)?.clone()
+            }
         }
         Expr::Unary { op, arg, .. } => {
             let value = number(arg)?;
@@ -1846,8 +1936,8 @@ fn eval_enum(expr: &Expr, known: &HashMap<Box<str>, EnumValue>, name: &str) -> O
         } => {
             if *op == BinaryOp::Add
                 && let (Some(EnumValue::Str(left)), Some(EnumValue::Str(right))) = (
-                    eval_enum(left, known, name),
-                    eval_enum(right, known, name),
+                    eval_enum(left, known, name, table),
+                    eval_enum(right, known, name, table),
                 )
             {
                 let mut joined = left;

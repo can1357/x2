@@ -11,6 +11,7 @@ compiler.workspace = true
 frontend.workspace = true
 gc.workspace = true
 libc.workspace = true
+num-bigint.workspace = true
 objects.workspace = true
 ts.workspace = true
 unicode.workspace = true
@@ -19,6 +20,7 @@ xutf.workspace = true
 [build-dependencies]
 compiler.workspace = true
 frontend.workspace = true
+ts.workspace = true
 
 [lints]
 workspace = true

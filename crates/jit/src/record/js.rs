@@ -39,7 +39,7 @@ use objects::{Gc, Type};
 use vm::function::Function;
 use vm::generator::AnyGen;
 use vm::js_runtime::{self, typed_array};
-use vm::VmThread;
+use vm::{TypeKey, VmThread};
 
 use crate::helpers::{self, members};
 use crate::ir::field::Field;
@@ -125,21 +125,23 @@ enum JsType {
     Null,
     /// A bool.
     Boolean,
-    /// An exact dict, list, tuple or function, or another object.
+    /// An exact dict, list, tuple or function, or another object. The JS primitives that
+    /// are native `obj`s ([`PRIMITIVE_OBJS`]) are not objects.
     Object,
 }
 
 impl JsType {
-    /// The type of `value`; `None` for values left to the runtime (big ints, other
-    /// specials, str subclasses).
-    fn of(value: Value) -> Option<Self> {
+    /// The type of `value`; `None` for values left to the runtime (big ints, BigInts,
+    /// Symbols, other specials, str subclasses).
+    fn of(rec: &Recorder, value: Value) -> Option<Self> {
         Some(match value.kind() {
             Kind::Int | Kind::Float => Self::Number,
             Kind::Str if Gc::<Str>::exact(value).is_some() => Self::String,
             Kind::Bool => Self::Boolean,
             Kind::None => Self::Null,
             Kind::Special if value.is_undefined() => Self::Undefined,
-            Kind::Dict | Kind::List | Kind::Tuple | Kind::Func | Kind::Obj => Self::Object,
+            Kind::Dict | Kind::List | Kind::Tuple | Kind::Func => Self::Object,
+            Kind::Obj if !primitive_obj(rec, value, &PRIMITIVE_OBJS) => Self::Object,
             _ => return None,
         })
     }
@@ -148,6 +150,44 @@ impl JsType {
     const fn nullish(self) -> bool {
         matches!(self, Self::Undefined | Self::Null)
     }
+}
+
+/// The JS primitives that are native `obj`s: a BigInt's `===` compares its payload and `0n`
+/// is falsy; a Symbol's loose equality with an object runs `ToPrimitive`.
+static PRIMITIVE_OBJS: [&TypeKey; 2] =
+    [&js_runtime::JS_BIGINT_TYPE, &js_runtime::JS_SYMBOL_VALUE_TYPE];
+/// The only native-`obj` primitive whose truth is not constant.
+static BIGINT_OBJ: [&TypeKey; 1] = [&js_runtime::JS_BIGINT_TYPE];
+
+/// True when the recorded `value` is an `obj` of one of the `types` (or one of them is not
+/// registered, so that no `obj` can be proven otherwise).
+fn primitive_obj(rec: &Recorder, value: Value, types: &[&'static TypeKey]) -> bool {
+    if value.kind() != Kind::Obj {
+        return false;
+    }
+    let class = access::runtime(rec).type_of(value);
+    types.iter().any(|&key| vm(rec).registered_type(key).is_none_or(|ty| ty == class))
+}
+
+/// Guards that the generic `obj` `r` has none of the `types`; false (no guard) when one of
+/// them is not registered.
+fn guard_not_primitive(
+    rec: &mut Recorder,
+    r: IrRef,
+    types: &[&'static TypeKey],
+) -> RecResult<bool> {
+    if types.iter().any(|&key| vm(rec).registered_type(key).is_none()) {
+        return Ok(false);
+    }
+    let loaded = rec.emit(IrOp::FLOAD, IrType::PTR, r.0, Field::HdrType as u16)?;
+    for &key in types {
+        let Some(class) = vm(rec).registered_type(key) else {
+            return Err(Abort("unregistered JS primitive type"));
+        };
+        let excluded = access::kptr(rec, class.header_ptr().as_ptr() as usize)?;
+        rec.guard(IrOp::NE, loaded, excluded)?;
+    }
+    Ok(true)
 }
 
 /// True for the values numeric lowerings take: immediate ints and floats (never bools).
@@ -592,9 +632,12 @@ fn guard_type(rec: &mut Recorder, operand: Operand, t: JsType) -> RecResult<Opti
         JsType::String => rec.ty(r) == IrType::STR,
         JsType::Boolean => matches!(rec.ty(r), IrType::TRUE | IrType::FALSE),
         JsType::Null => rec.ty(r) == IrType::NONE,
+        JsType::Object if rec.ty(r) == IrType::OBJ => {
+            guard_not_primitive(rec, r, &PRIMITIVE_OBJS)?
+        }
         JsType::Object => matches!(
             rec.ty(r),
-            IrType::DICT | IrType::LIST | IrType::TUPLE | IrType::FUNC | IrType::OBJ
+            IrType::DICT | IrType::LIST | IrType::TUPLE | IrType::FUNC
         ),
         JsType::Undefined => false,
     };
@@ -619,7 +662,7 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
     if !matches!(op, JS_OP_SEQ | JS_OP_SNE | JS_OP_AEQ | JS_OP_ANE) {
         return Ok(None);
     }
-    let (tx, ty) = (JsType::of(vx), JsType::of(vy));
+    let (tx, ty) = (JsType::of(rec, vx), JsType::of(rec, vy));
     let strict = matches!(op, JS_OP_SEQ | JS_OP_SNE);
     if let Some(t) = tx.filter(|t| t.nullish()) {
         return nullish_compare(rec, op, x, t, y, ty);
@@ -758,7 +801,14 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         IrType::TRUE => return Ok(Some(known(true))),
         IrType::FALSE | IrType::NONE => return Ok(Some(known(false))),
         // Every object is true, an empty array or object included; a big int is nonzero.
-        IrType::DICT | IrType::LIST | IrType::TUPLE | IrType::FUNC | IrType::OBJ | IrType::BIGINT => {
+        IrType::DICT | IrType::LIST | IrType::TUPLE | IrType::FUNC | IrType::BIGINT => {
+            return Ok(Some(known(true)));
+        }
+        // Except a JS BigInt, a native `obj` that is falsy as `0n`.
+        IrType::OBJ
+            if !primitive_obj(rec, value, &BIGINT_OBJ)
+                && guard_not_primitive(rec, r, &BIGINT_OBJ)? =>
+        {
             return Ok(Some(known(true)));
         }
         IrType::INT => (r, rec.kint(0)?),
@@ -829,7 +879,7 @@ fn unary_number(rec: &mut Recorder, source: Operand, bitwise: bool) -> RecResult
             arith::to_flt(rec, int).map(Some)
         };
     }
-    if let Some(t) = JsType::of(value).filter(|t| t.nullish())
+    if let Some(t) = JsType::of(rec, value).filter(|t| t.nullish())
         && guard_type(rec, source, t)?.is_some()
     {
         if bitwise {
@@ -909,7 +959,8 @@ fn unary(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         JS_UNARY_TOSTRING if exact_str(value) => rec.get(insn.b)?,
         JS_UNARY_TOSTRING => {
-            let Some(t) = JsType::of(value).filter(|&t| t != JsType::Object && t != JsType::String)
+            let Some(t) =
+                JsType::of(rec, value).filter(|&t| t != JsType::Object && t != JsType::String)
             else {
                 return generic::callg(rec, insn);
             };
@@ -943,7 +994,7 @@ fn guard_typeof(rec: &mut Recorder, slot: usize, value: Value) -> RecResult<bool
         rec.get(slot)?;
         return Ok(true);
     }
-    let Some(t) = JsType::of(value) else {
+    let Some(t) = JsType::of(rec, value) else {
         return Ok(false);
     };
     Ok(guard_type(rec, Operand::reg(slot), t)?.is_some())
@@ -973,7 +1024,7 @@ fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
         && Gc::<List>::exact(object).is_none()
         && AnyGen::downcast(object).is_none()
         && !js_runtime::uses_class_prototype_protocol(access::runtime(rec), object)
-        && typed_array::exact(access::runtime(rec), &object).is_none()
+        && vm::js_runtime::buffers::typed_array(&object).is_none()
 }
 
 /// Whether `object` is a JS callable (matches `js_runtime::is_callable`) that is not a class,
@@ -1631,7 +1682,7 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let value = Operand::reg(insn.a);
     if number(seen)
         && !value.wide(rec)
-        && typed_array::exact(access::runtime(rec), &object).is_some()
+        && typed_array::exact(access::runtime(rec), &object).is_some_and(|array| !array.is_readonly())
         && typed_array::number_no_callback(value.value(rec)).is_some()
     {
         let receiver = typed_receiver(rec, insn.b, object)?;
@@ -1642,6 +1693,9 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         } else {
             value.load(rec)?
         };
+        let writable = helpers::call(rec, members::JS_TYPED_WRITABLE, &[receiver])?;
+        let one = rec.ki64(1)?;
+        rec.guard(IrOp::EQ, writable, one)?;
         helpers::call(rec, members::JS_TYPED_SET, &[receiver, key, value])?;
         return Ok(());
     }

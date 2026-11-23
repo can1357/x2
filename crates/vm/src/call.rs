@@ -223,7 +223,9 @@ pub fn call_python_with_this(
 /// body ignores `locals`. A resumable function returns its new generator, coroutine or async
 /// generator without running anything; for a top-level-await module (a coroutine without
 /// `OPTIMIZED`) the image holds the coroutine in slot 0 and `locals` in slot 1, and awaiting
-/// it runs the module (`eval` returns it, `exec` drops it). Otherwise returns what the body
+/// it runs the module (`eval` returns it, `exec` drops it). `JavaScript` resumable code gets
+/// its JS view after the locals are stored ([`finish_generator`]): a top-level-await TS
+/// module runs to its first `await` and gives its evaluation promise. Otherwise returns what the body
 /// returns (`None`, or the `__class__` cell of a class body). Checks on the code object
 /// (free variables for `exec`) are the caller's.
 pub fn run_with_locals(
@@ -241,13 +243,11 @@ pub fn run_with_locals(
     let code = function.code();
     if code.is_resumable() {
         // SAFETY: no arguments to read.
-        let object = unsafe { make_generator(vm, function, None, none.as_ptr(), 0, Value::NONE)? };
+        let object = unsafe { bind_generator(vm, function, None, none.as_ptr(), 0, Value::NONE)? };
         if let Some(slot) = code.locals_slot() {
-            AnyGen::downcast(object)
-                .expect("make_generator returns a generator")
-                .set_slot(&vm.rt, slot, locals);
+            object.set_slot(&vm.rt, slot, locals);
         }
-        return Ok(object);
+        return finish_generator(vm, object);
     }
     let base = frame::push_entry(vm, function, &none)?;
     if !takes_exactly(function, 0) {
@@ -1234,9 +1234,8 @@ enum Target {
     Image(AnyGen),
 }
 
-/// Creates the generator, coroutine or async generator for a call of a resumable function:
-/// binds the arguments into its image (slot 0 = the object) and returns it. No instruction
-/// runs (codegen.md §1.6).
+/// What a call of a resumable function returns: [`bind_generator`]'s object, given to
+/// [`finish_generator`].
 ///
 /// # Safety
 /// `args` points at `nargs` readable values that stay alive for the call.
@@ -1248,6 +1247,37 @@ unsafe fn make_generator(
     nargs: usize,
     kwnames: Value,
 ) -> PyResult<Value> {
+    // SAFETY: caller contract.
+    let object = unsafe { bind_generator(vm, function, receiver, args, nargs, kwnames)? };
+    finish_generator(vm, object)
+}
+
+/// What a call of resumable code returns once `object` is bound: the object itself for
+/// Python code, so no instruction runs (codegen.md §1.6); for `JavaScript` code its JS view
+/// (`js_runtime::asyncfn`): an async function runs to its first `await` and gives its
+/// promise, an async generator gives its wrapper.
+#[inline]
+fn finish_generator(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
+    if object.func().code().has_flags(CodeFlags::JS) {
+        return crate::js_runtime::asyncfn::finish_js_resumable(vm, object);
+    }
+    Ok(object.value())
+}
+
+/// Creates the generator, coroutine or async generator for a call of a resumable function:
+/// binds the arguments into its image (slot 0 = the object) and returns it. No instruction
+/// runs.
+///
+/// # Safety
+/// `args` points at `nargs` readable values that stay alive for the call.
+unsafe fn bind_generator(
+    vm: &mut VmThread,
+    function: Gc<Function>,
+    receiver: Option<Value>,
+    args: *const Value,
+    nargs: usize,
+    kwnames: Value,
+) -> PyResult<AnyGen> {
     let code = function.code();
     let kind = GenKind::of(&code).expect("resumable code has a generator kind");
     let object = generator::alloc(&mut vm.rt, kind, function)?;
@@ -1288,7 +1318,7 @@ unsafe fn make_generator(
         object.set_slot(&vm.rt, slot, function.globals());
     }
     object.set_slot(&vm.rt, 0, object.value());
-    Ok(object.value())
+    Ok(object)
 }
 
 /// Creates the generator of an exact resumable function from a quickened call.
@@ -1329,6 +1359,7 @@ pub(crate) const fn takes_positionally(code: &Code, given: usize) -> bool {
         && code.kwonly() == 0
         && !code.has_flags(CodeFlags::VARARGS)
         && !code.has_flags(CodeFlags::VARKEYWORDS)
+        && !code.has_flags(CodeFlags::JS_ARGUMENTS)
 }
 
 /// Binds `receiver` (if any) followed by the `nargs` values at `args` (positionals, then the
@@ -1561,6 +1592,11 @@ fn bind_js_params(
     params.copy_from_slice(0, &inputs[..copied]);
     if code.has_flags(CodeFlags::VARARGS) {
         params.set(total, list::from_slice(rt, &inputs[copied..npos])?);
+    }
+    if code.has_flags(CodeFlags::JS_ARGUMENTS) {
+        let this = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));
+        let args = crate::js_runtime::original_arguments(rt, &inputs[this.min(npos)..npos])?;
+        params.set(params.len() - 1, args);
     }
     if let Some(kwtuple) = kwtuple {
         let param_name = |index: usize| code.slot_name(code.param_base() + index);

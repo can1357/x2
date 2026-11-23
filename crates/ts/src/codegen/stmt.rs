@@ -57,12 +57,219 @@ fn switch_order(a: &Constant, b: &Constant) -> Ordering {
     }
 }
 
+/// How a `for…of`/`for await…of` loop closes its iterator: see [`Cx::iteration`] and
+/// [`Cx::iterator_exits`].
+struct IteratorClose {
+    /// The iterator.
+    iterator: Reg,
+    /// Whether it is async (`for await…of`).
+    is_async: bool,
+    /// The exception escaping the protected iteration.
+    exception: Reg,
+    /// The handler of the protected iteration.
+    exceptional: Label,
+    /// `break`'s target: closes the iterator, then leaves the loop.
+    brk: Label,
+}
+
 impl<'a> Cx<'a> {
     // ── blocks and hoisting ────────────────────────────────────────────────────
 
+    /// The statement list of a scope. From its first `using` declaration on, the list runs
+    /// as a [`Cx::using_scope`].
     pub(crate) fn stmts(&mut self, stmts: &'a [Stmt]) {
-        for stmt in stmts {
+        let first = stmts.iter().position(|stmt| using_kind(stmt).is_some());
+        let Some(first) = first else {
+            for stmt in stmts {
+                self.stmt(stmt);
+            }
+            return;
+        };
+        let (before, rest) = stmts.split_at(first);
+        for stmt in before {
             self.stmt(stmt);
+        }
+        let is_async = rest
+            .iter()
+            .any(|stmt| using_kind(stmt) == Some(VarKind::AwaitUsing));
+        self.using_scope(is_async, rest[0].span(), |cx| {
+            for stmt in rest {
+                cx.stmt(stmt);
+            }
+        });
+    }
+
+    /// Runs `body`, the extent of a scope with `using` declarations (`is_async` with
+    /// `await using` ones; `span` locates the disposal), with the scope's disposal stack:
+    ///
+    /// ```text
+    /// stack = []                                  BUILD_LIST
+    /// <body>                                      region → exceptional; leaving: dispose
+    /// JsDispose(stack, undefined, is_async)       [await it unless `undefined`]
+    /// exceptional:                                EXC_ENTER, region → cleanup
+    ///     JsDispose(stack, exception, is_async)   [await it unless `undefined`]
+    ///     EXC_LEAVE; RERAISE exception
+    /// ```
+    ///
+    /// The using declarations push onto `stack` (`Intrinsic::JsAddDisposable`); `break`,
+    /// `continue` and `return` dispose through [`BlockKind::Dispose`]. The pending
+    /// exception is the raw one the handler caught (uncatchable ones included); a disposer
+    /// error replaces it (`SuppressedError`, made by the runtime), else it is re-raised.
+    pub(crate) fn using_scope(&mut self, is_async: bool, span: Span, body: impl FnOnce(&mut Self)) {
+        let stack = self.alloc();
+        self.e().abc(Op::BUILD_LIST, stack, stack, Count(0));
+        let exception = self.alloc();
+        let exceptional = self.label();
+        let end = self.label();
+        self.push_block(BlockKind::Dispose { stack, is_async });
+        let region = self.e().push_handler(exceptional, exception);
+        body(self);
+        self.e().pop_handler(region);
+        self.pop_block();
+        let location = self.set_loc(span);
+        if self.is_reachable() {
+            self.dispose(stack, None, is_async);
+            self.e().jump_hidden(end);
+        }
+        self.bind(exceptional);
+        self.cleanup_handler(exception, span, |cx| {
+            cx.dispose(stack, Some(exception), is_async);
+        });
+        self.e().set_location(location);
+        self.free_reg(exception);
+        self.bind(end);
+        self.free_reg(stack);
+    }
+
+    /// The handler a protected region's exception lands in (bound by the caller), running
+    /// `cleanup` (located at `span`) with the raw pending exception, uncatchable ones
+    /// included:
+    ///
+    /// ```text
+    /// EXC_ENTER saved, exception; region → failed
+    /// <cleanup>
+    /// EXC_LEAVE saved; RERAISE exception
+    /// failed:                                     the cleanup's error replaces it
+    ///     EXC_LEAVE saved; RERAISE cleanup_exception
+    /// ```
+    fn cleanup_handler(&mut self, exception: Reg, span: Span, cleanup: impl FnOnce(&mut Self)) {
+        let saved = self.alloc();
+        let cleanup_exception = self.alloc();
+        let failed = self.label();
+        self.e().set_location(Location::NONE);
+        self.e().ad(Op::EXC_ENTER, saved, exception);
+        let region = self.e().push_handler(failed, cleanup_exception);
+        self.set_loc(span);
+        cleanup(self);
+        self.e().pop_handler(region);
+        self.e().set_location(Location::NONE);
+        self.e().ad(Op::EXC_LEAVE, saved, ());
+        self.e().ad(Op::RERAISE, exception, Flags(0));
+        self.bind(failed);
+        self.e().ad(Op::EXC_LEAVE, saved, ());
+        self.e().ad(Op::RERAISE, cleanup_exception, Flags(0));
+        self.regs().release_to(saved);
+    }
+
+    /// Disposes the resources on `stack` (`Intrinsic::JsDispose`) with the pending
+    /// exception, or `undefined` for a normal completion; in an `await using` scope, awaits
+    /// the promise it returns (it returns `undefined` when no Await is due).
+    fn dispose(&mut self, stack: Reg, pending: Option<Reg>, is_async: bool) {
+        self.staged_cleanup(Intrinsic::JsDispose, stack, pending, is_async);
+    }
+
+    /// Closes a `for…of`/`for await…of` loop's `iterator` (`Intrinsic::JsCloseIterator`)
+    /// with the raw pending exception, or `undefined` for a `break`, `return` or other
+    /// jump out; for an async iterator, awaits the promise it returns (it returns
+    /// `undefined` when no Await is due). With a pending exception, a failing close does
+    /// not replace it.
+    fn close_iterator(&mut self, iterator: Reg, pending: Option<Reg>, is_async: bool) {
+        self.staged_cleanup(Intrinsic::JsCloseIterator, iterator, pending, is_async);
+    }
+
+    /// `intrinsic(subject, pending ?? undefined, is_async)`, awaiting its result when
+    /// `is_async` and it is not `undefined`.
+    fn staged_cleanup(
+        &mut self,
+        intrinsic: Intrinsic,
+        subject: Reg,
+        pending: Option<Reg>,
+        is_async: bool,
+    ) {
+        let result = self.alloc();
+        let args = self.regs().reserve(2);
+        let pending = pending.unwrap_or_else(|| {
+            self.load_undefined(args);
+            args
+        });
+        self.e()
+            .ad(Op::LOAD_BOOL, args.offset(1), Flags(u32::from(is_async)));
+        self.call_with(
+            Callee::Intrinsic(intrinsic),
+            &[subject, pending, args.offset(1)],
+            result,
+        );
+        self.regs().release_to(args);
+        if is_async {
+            let done = self.label();
+            self.branch_undefined(result, true, done);
+            self.js_await(result, result);
+            self.bind(done);
+        }
+        self.free_reg(result);
+    }
+
+    /// The disposal stack of the innermost scope with `using` declarations.
+    fn using_stack(&self) -> Option<Reg> {
+        self.unit()
+            .blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block.kind {
+                BlockKind::Dispose { stack, .. } => Some(stack),
+                _ => None,
+            })
+    }
+
+    /// Registers `R[value]` for disposal on the innermost `using` scope's stack
+    /// (`Intrinsic::JsAddDisposable`, which checks the value and reads its disposer once);
+    /// `R[value]` keeps the value.
+    fn add_disposable(&mut self, value: Reg, is_async: bool, span: Span) {
+        let Some(stack) = self.using_stack() else {
+            self.fail("internal error: a `using` declaration outside a `using` scope", span);
+            return;
+        };
+        let flag = self.alloc();
+        self.e()
+            .ad(Op::LOAD_BOOL, flag, Flags(u32::from(is_async)));
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsAddDisposable),
+            &[stack, value, flag],
+            value,
+        );
+        self.free_reg(flag);
+    }
+
+    /// `using x = r, …;` / `await using x = r, …;`: each value registered for disposal,
+    /// then bound, in order.
+    fn using_decls(&mut self, kind: VarKind, decls: &'a [VarDeclarator]) {
+        for decl in decls {
+            self.set_loc(decl.span);
+            let Pattern::Ident(name, span) = &decl.pat else {
+                self.fail("a `using` declaration cannot destructure its value", decl.span);
+                return;
+            };
+            let value = self.alloc();
+            match &decl.init {
+                Some(init) => self.expr_named(init, value, Some(name)),
+                None => self.load_undefined(value),
+            }
+            self.add_disposable(value, kind == VarKind::AwaitUsing, decl.span);
+            match self.t.refs.get(&span.start).copied() {
+                Some(binding) => self.store_binding(binding, value),
+                None => self.store_global(value, name),
+            }
+            self.free_reg(value);
         }
     }
 
@@ -247,6 +454,10 @@ impl<'a> Cx<'a> {
     }
 
     pub(crate) fn var_decls(&mut self, kind: VarKind, decls: &'a [VarDeclarator]) {
+        if kind.is_using() {
+            self.using_decls(kind, decls);
+            return;
+        }
         for decl in decls {
             self.set_loc(decl.span);
             match (&decl.pat, &decl.init) {
@@ -318,13 +529,12 @@ impl<'a> Cx<'a> {
             let inner = self.u().blocks.split_off(index);
             match block.kind {
                 BlockKind::Finally { body, key } => self.scoped(BlockKey::Finally(key), body),
-                BlockKind::Iterator(iterator) => {
-                    let unused = self.alloc();
-                    self.control(JsControlOp::BindClose, &[iterator], unused);
-                    self.free_reg(unused);
-                }
                 BlockKind::Handler(saved) => {
                     self.e().ad(Op::EXC_LEAVE, saved, ());
+                }
+                BlockKind::Dispose { stack, is_async } => self.dispose(stack, None, is_async),
+                BlockKind::Iterator { iterator, is_async } => {
+                    self.close_iterator(iterator, None, is_async);
                 }
                 BlockKind::Loop { .. } | BlockKind::Breakable { .. } => {}
             }
@@ -368,11 +578,7 @@ impl<'a> Cx<'a> {
             self.fail(message, span);
             return;
         };
-        let continue_iterating = !is_break
-            && self.unit().blocks.get(index + 1).is_some_and(|block| {
-                matches!(block.kind, BlockKind::Iterator(_))
-            });
-        self.leave_blocks(index + 1 + usize::from(continue_iterating));
+        self.leave_blocks(index + 1);
         if self.is_reachable() {
             self.set_loc(span);
             self.jump(target);
@@ -383,7 +589,10 @@ impl<'a> Cx<'a> {
         let cleanups = self.unit().blocks.iter().any(|block| {
             matches!(
                 block.kind,
-                BlockKind::Finally { .. } | BlockKind::Handler(_) | BlockKind::Iterator(_)
+                BlockKind::Finally { .. }
+                    | BlockKind::Handler(_)
+                    | BlockKind::Dispose { .. }
+                    | BlockKind::Iterator { .. }
             )
         });
         if self.kind() == crate::scope::FuncKind::Constructor {
@@ -404,6 +613,13 @@ impl<'a> Cx<'a> {
             return;
         }
         let value = match value {
+            // An async generator's `return v` is `return await v`.
+            Some(value) if self.in_async_generator() => {
+                let reg = self.alloc();
+                self.expr_to(value, reg);
+                self.js_await(reg, reg);
+                Val { reg, temp: true }
+            }
             Some(value) if cleanups => {
                 let reg = self.alloc();
                 self.expr_to(value, reg);
@@ -548,10 +764,34 @@ impl<'a> Cx<'a> {
     ) {
         self.enter_loop_head(BlockKey::For(span.start), None);
         match init {
+            Some(ForInit::VarDecl {
+                kind,
+                decls,
+                span: head,
+            }) if kind.is_using() => {
+                // The head's resources live until the loop ends.
+                self.using_scope(*kind == VarKind::AwaitUsing, *head, |cx| {
+                    cx.var_decls(*kind, decls);
+                    cx.for_loop_rest(test, update, body, span, labels);
+                });
+                return;
+            }
             Some(ForInit::VarDecl { kind, decls, .. }) => self.var_decls(*kind, decls),
             Some(ForInit::Expr(expr)) => self.expr_discard(expr),
             None => {}
         }
+        self.for_loop_rest(test, update, body, span, labels);
+    }
+
+    /// A `for (;;)` loop after its head's declarations.
+    fn for_loop_rest(
+        &mut self,
+        test: Option<&'a Expr>,
+        update: Option<&'a Expr>,
+        body: &'a Stmt,
+        span: Span,
+        labels: Vec<&'a str>,
+    ) {
         // Initializer closures belong to the initializer's environment, not to the first
         // test/body's environment. An uncaptured-at-runtime binding stays raw here.
         self.next_loop_cells(span);
@@ -638,6 +878,31 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// One iteration of a `for…in`/`for…of`: `R[item]` assigned to `left` (unless it was
+    /// delivered straight into the binding, `direct`), then `body`. A `using` left is
+    /// registered for disposal in a [`Cx::using_scope`] of its own, left at the end of the
+    /// iteration.
+    fn for_each_body(&mut self, left: ForLeft<'a>, item: Reg, direct: bool, body: &'a Stmt) {
+        match left {
+            ForEachLeft::VarDecl { kind, pat, span } if kind.is_using() => {
+                let is_async = *kind == VarKind::AwaitUsing;
+                self.using_scope(is_async, *span, |cx| {
+                    cx.add_disposable(item, is_async, *span);
+                    if !direct {
+                        cx.bind_pattern(pat, item, true);
+                    }
+                    cx.stmt(body);
+                });
+            }
+            _ => {
+                if !direct {
+                    self.assign_left(left, item);
+                }
+                self.stmt(body);
+            }
+        }
+    }
+
     fn for_each(
         &mut self,
         left: ForLeft<'a>,
@@ -658,49 +923,107 @@ impl<'a> Cx<'a> {
         let site = self.e().iter_site(IterSite::For);
         let direct = self.direct_item(left);
         let item = direct.unwrap_or_else(|| self.alloc());
+        // `for…in` iterates its own key list: nothing to close.
+        let close = (!keys).then(|| self.iterator_close(iterator, false));
         let end = self.label();
         let body_label = self.e().loop_label();
         let next = self.label();
         self.e().jump_hidden(next);
         self.bind(body_label);
         self.e().mark_bound(item);
-        self.push_block(BlockKind::Loop {
-            cont: next,
-            brk: end,
-            labels,
+        self.iteration(close.as_ref(), next, end, labels, |cx| {
+            cx.enter_loop_head(BlockKey::ForEach(span.start), direct);
+            cx.for_each_body(left, item, direct.is_some(), body);
         });
-        let cleanup = (!keys).then(|| {
-            self.push_block(BlockKind::Iterator(iterator));
-            let exception = self.alloc();
-            let handler = self.label();
-            let region = self.e().push_handler(handler, exception);
-            (exception, handler, region)
-        });
-        self.enter_loop_head(BlockKey::ForEach(span.start), direct);
-        if direct.is_none() {
-            self.assign_left(left, item);
-        }
-        self.stmt(body);
-        let cleanup = cleanup.map(|(exception, handler, region)| {
-            self.e().pop_handler(region);
-            self.pop_block();
-            (exception, handler)
-        });
-        self.pop_block();
         self.bind(next);
         self.set_loc(right.span());
         self.e()
             .abcx(Op::ITER_NEXT, item, iterator, site, body_label);
-        if let Some((exception, handler)) = cleanup {
-            self.e().jump_hidden(end);
-            self.bind(handler);
-            let unused = self.alloc();
-            self.control(JsControlOp::BindAbort, &[iterator], unused);
-            self.e().ad(Op::RERAISE, exception, Flags(0));
-            self.free_reg(unused);
+        if let Some(close) = close {
+            self.iterator_exits(close, end, right.span());
         }
         self.bind(end);
         self.regs().release_to(mark);
+    }
+
+    /// The closing state of a `for…of`/`for await…of` loop's iterator, made before the
+    /// loop by [`Cx::iterator_close`].
+    fn iterator_close(&mut self, iterator: Reg, is_async: bool) -> IteratorClose {
+        IteratorClose {
+            iterator,
+            is_async,
+            exception: self.alloc(),
+            exceptional: self.label(),
+            brk: self.label(),
+        }
+    }
+
+    /// One iteration's block (`cont` and `end` the loop's `continue` and exit targets):
+    /// with `close`, `body` is protected and runs beneath a [`BlockKind::Iterator`], and
+    /// `break` goes to `close.brk`; [`Cx::iterator_exits`] emits both.
+    fn iteration(
+        &mut self,
+        close: Option<&IteratorClose>,
+        cont: Label,
+        end: Label,
+        labels: Vec<&'a str>,
+        body: impl FnOnce(&mut Self),
+    ) {
+        let Some(close) = close else {
+            self.push_block(BlockKind::Loop {
+                cont,
+                brk: end,
+                labels,
+            });
+            body(self);
+            self.pop_block();
+            return;
+        };
+        // Beneath the loop block: `continue` to this loop leaves the iterator open, every
+        // other jump out closes it with the handlers active outside the protected body.
+        self.push_block(BlockKind::Iterator {
+            iterator: close.iterator,
+            is_async: close.is_async,
+        });
+        let region = self.e().push_handler(close.exceptional, close.exception);
+        self.push_block(BlockKind::Loop {
+            cont,
+            brk: close.brk,
+            labels,
+        });
+        body(self);
+        self.pop_block();
+        self.e().pop_handler(region);
+        self.pop_block();
+    }
+
+    /// The closing paths of a `for…of`/`for await…of` loop, after its iteration step
+    /// (exhaustion and `next` failures leave the iterator alone); `end` follows them:
+    ///
+    /// ```text
+    ///     JMP end
+    /// exceptional:                                    an assignment, body or disposal throw
+    ///     <cleanup_handler: JsCloseIterator(iterator, exception, is_async)>
+    /// brk:                                            `break` (after the iteration's disposal)
+    ///     JsCloseIterator(iterator, undefined, is_async)  [await it unless `undefined`]
+    /// ```
+    ///
+    /// Jumps out further and `return` close inline through [`BlockKind::Iterator`]. A close
+    /// on a normal exit runs outside the protected body, so its error propagates instead of
+    /// closing again.
+    fn iterator_exits(&mut self, close: IteratorClose, end: Label, span: Span) {
+        if self.is_reachable() {
+            self.e().jump_hidden(end);
+        }
+        self.bind(close.exceptional);
+        self.cleanup_handler(close.exception, span, |cx| {
+            cx.close_iterator(close.iterator, Some(close.exception), close.is_async);
+        });
+        self.bind(close.brk);
+        self.set_loc(span);
+        if self.is_reachable() {
+            self.close_iterator(close.iterator, None, close.is_async);
+        }
     }
 
     #[allow(
@@ -721,9 +1044,14 @@ impl<'a> Cx<'a> {
         let iterable = self.expr(right);
         self.free(iterable);
         let iterator = self.alloc();
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsGetAsyncIterator),
+            &[iterable.reg],
+            iterator,
+        );
         let site = self.e().iter_site(IterSite::AsyncFor);
-        self.e().adx(Op::GET_AITER, iterator, iterable.reg, site);
         let exception = self.alloc();
+        let close = self.iterator_close(iterator, true);
         let top = self.e().loop_label();
         let handler = self.label();
         let exhausted = self.label();
@@ -733,17 +1061,12 @@ impl<'a> Cx<'a> {
         self.e()
             .abcx(Op::AITER_NEXT, delegate, iterator, site, exhausted);
         let region = self.e().push_handler(handler, exception);
-        self.delegate(delegate);
+        self.js_await(delegate, delegate);
         self.e().pop_handler(region);
-        self.push_block(BlockKind::Loop {
-            cont: top,
-            brk: end,
-            labels,
+        self.iteration(Some(&close), top, end, labels, |cx| {
+            cx.enter_loop_head(BlockKey::ForEach(span.start), None);
+            cx.for_each_body(left, delegate, false, body);
         });
-        self.enter_loop_head(BlockKey::ForEach(span.start), None);
-        self.assign_left(left, delegate);
-        self.stmt(body);
-        self.pop_block();
         self.free_reg(delegate);
         self.e().set_location(Location::NONE);
         self.jump(top);
@@ -758,6 +1081,7 @@ impl<'a> Cx<'a> {
         self.bind(unmatched);
         self.e().ad(Op::RERAISE, exception, Flags(0));
         self.free_reg(class);
+        self.iterator_exits(close, end, right.span());
         self.bind(exhausted);
         self.bind(end);
         self.regs().release_to(mark);
@@ -949,16 +1273,19 @@ impl<'a> Cx<'a> {
         let region = self.e().push_handler(cleanup, cleanup_exception);
         self.set_loc(handler.span);
         self.enter_block(BlockKey::Catch(handler.span.start), &handler.body);
+        // Always unwrapped, even without a binding: `JsUnwrapExc` re-raises what JS must
+        // not catch (`GeneratorExit` closing a frame, `KeyboardInterrupt`, `SystemExit`, an
+        // async generator's return signal).
+        let value = self.alloc();
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsUnwrapExc),
+            &[exception],
+            value,
+        );
         if let Some(param) = &handler.param {
-            let value = self.alloc();
-            self.call_with(
-                Callee::Intrinsic(Intrinsic::JsUnwrapExc),
-                &[exception],
-                value,
-            );
             self.bind_pattern(param, value, true);
-            self.free_reg(value);
         }
+        self.free_reg(value);
         self.stmts(&handler.body);
         self.e().pop_handler(region);
         self.pop_block();
@@ -1197,5 +1524,209 @@ impl<'a> Cx<'a> {
         self.bind(next);
         self.e().abcx(Op::ITER_NEXT, key, iterator, site, body);
         self.regs().release_to(mark);
+    }
+}
+
+/// The kind of a `using`/`await using` declaration statement.
+fn using_kind(stmt: &Stmt) -> Option<VarKind> {
+    match stmt {
+        Stmt::VarDecl { kind, .. } if kind.is_using() => Some(*kind),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use compiler::{CodeUnit, Constant, Intrinsic};
+
+    use crate::Mode;
+
+    /// The unit named `qualname` in the tree under `root`.
+    fn find<'u>(root: &'u CodeUnit, qualname: &str) -> &'u CodeUnit {
+        let mut pending = vec![root];
+        while let Some(unit) = pending.pop() {
+            if &*unit.qualname == qualname {
+                return unit;
+            }
+            pending.extend(&unit.children);
+        }
+        panic!("no unit `{qualname}`");
+    }
+
+    fn uses(unit: &CodeUnit, intrinsic: Intrinsic) -> bool {
+        unit.consts
+            .iter()
+            .any(|constant| matches!(constant, Constant::Intrinsic(own) if *own == intrinsic))
+    }
+
+    /// Every exit of a `using` scope (fallthrough, `return`, `break`, `continue`, `throw`,
+    /// a failing initializer, generator and async suspension) compiles to verified code.
+    #[test]
+    fn using_scopes_compile() {
+        let source = "
+            function exits(xs: Disposable[], n: number) {
+                using a = r(), u = null;
+                outer: {
+                    using b = r();
+                    for (let i = 0; i < n; i++) {
+                        using c = r();
+                        if (i == 0) continue;
+                        if (i == 1) break outer;
+                        if (i == 2) throw new Error('t');
+                        if (i == 3) return i;
+                        break;
+                    }
+                }
+                for (using x of xs) {
+                    if (n) continue;
+                    break;
+                }
+                for (using h = r(), m = null; n < 3; n++) {}
+                try {
+                    using t = r();
+                } finally {
+                    using f = r();
+                }
+                switch (n) {
+                    case 1: {
+                        using s = r();
+                    }
+                }
+                using get = () => a;
+                return log.push('body');
+            }
+            function noUsing() { const using = 1; return using; }
+            function* gen() {
+                using g = r(), y = yield 1;
+                yield 2;
+            }
+            async function asyncScopes(xs: AsyncDisposable[]) {
+                {
+                    if (xs) return 0;
+                    await using x = null;
+                }
+                using s = r();
+                await using d = r(), e = r();
+                for (await using v of xs) {
+                    if (v) continue;
+                }
+                for await (using w of xs) {}
+                return 1;
+            }
+            async function* asyncGen() {
+                await using a = r();
+                yield 1;
+            }
+            class C {
+                static {
+                    using s = r();
+                }
+                constructor() {
+                    using c = r();
+                }
+            }
+            using top = r();
+            await using topAsync = r();
+        ";
+        let unit = crate::compile(source, "using.ts", Mode::Module)
+            .unwrap_or_else(|error| panic!("{error}"));
+        for name in ["exits", "gen", "asyncScopes", "asyncGen", "C.__init__", "<module>"] {
+            let code = find(&unit, name);
+            assert!(uses(code, Intrinsic::JsAddDisposable), "{name}: no JsAddDisposable");
+            assert!(uses(code, Intrinsic::JsDispose), "{name}: no JsDispose");
+            assert!(!code.exceptions.is_empty(), "{name}: no exception region");
+        }
+        for name in ["asyncScopes", "asyncGen", "<module>"] {
+            assert!(uses(find(&unit, name), Intrinsic::JsAwait), "{name}: disposal not awaited");
+        }
+        for name in ["exits", "gen", "C.__init__"] {
+            assert!(!uses(find(&unit, name), Intrinsic::JsAwait), "{name}: sync disposal awaited");
+        }
+        assert!(!uses(find(&unit, "noUsing"), Intrinsic::JsDispose));
+        assert!(unit.flags.contains(compiler::CodeFlags::COROUTINE));
+    }
+
+    /// Every abrupt exit of a `for…of`/`for await…of` (`break`, labelled jumps through
+    /// nested loops, `return`, throws, generator suspension) compiles to verified code that
+    /// closes the iterator; `for…in` never closes.
+    #[test]
+    fn iterator_closing_compiles() {
+        let source = "
+            function exits(xs: Iterable<any>, n: number) {
+                outer: for (const x of xs) {
+                    inner: for (let [a, b] of xs) {
+                        for (using u of xs) {
+                            for (const y of xs) {
+                                if (y) continue;
+                                if (a) continue inner;
+                                if (b) continue outer;
+                                if (n == 1) break inner;
+                                if (n == 2) break outer;
+                                if (n == 3) throw new Error('t');
+                                if (n == 4) return y;
+                                switch (n) { case 5: break; }
+                                block: { if (n == 6) break block; }
+                                try { break; } finally { n++; }
+                            }
+                        }
+                    }
+                }
+                lone: { for (const z of xs) break lone; }
+            }
+            function keysOnly(o: object) {
+                for (const k in o) { if (k) break; }
+            }
+            function* gen(xs: Iterable<number>) {
+                for (const x of xs) yield x;
+            }
+            async function asyncLoops(xs: AsyncIterable<any>) {
+                for await (const x of xs) {
+                    if (x) break;
+                    for (await using y of [x]) return y;
+                }
+                for await (using w of xs) { if (w) continue; break; }
+            }
+            class C {
+                constructor(xs: number[]) {
+                    for (const x of xs) return;
+                }
+            }
+        ";
+        let unit = crate::compile(source, "iterators.ts", Mode::Module)
+            .unwrap_or_else(|error| panic!("{error}"));
+        for name in ["exits", "gen", "asyncLoops", "C.__init__"] {
+            let code = find(&unit, name);
+            assert!(uses(code, Intrinsic::JsCloseIterator), "{name}: no JsCloseIterator");
+            assert!(!code.exceptions.is_empty(), "{name}: no exception region");
+        }
+        assert!(!uses(find(&unit, "keysOnly"), Intrinsic::JsCloseIterator));
+        assert!(!uses(find(&unit, "exits"), Intrinsic::JsAwait), "sync close awaited");
+        assert!(uses(find(&unit, "asyncLoops"), Intrinsic::JsAwait));
+    }
+
+    #[test]
+    fn using_bindings_are_lexical() {
+        for source in [
+            "{ using x = null; let x; }",
+            "{ function x() {} using x = null; }",
+            "function f(y) { using x = null, x = null; }",
+            "let d; let d;",
+            "let z; { var z; }",
+        ] {
+            assert!(crate::compile(source, "a.ts", Mode::Module).is_err(), "{source:?} should be rejected");
+        }
+        for source in [
+            "{ using x = null; } { using x = null; }",
+            "using x = null; { using x = null; }",
+            "for (using x of []) {} for (using x of []) {}",
+            // Assigning a `using` binding throws `TypeError` when it runs.
+            "function f() { using x = null; return () => { x = 1; }; }",
+            "try {} catch (e) { var e = 1; }",
+            "class C {} namespace C { export const v = 1; }",
+        ] {
+            crate::compile(source, "b.ts", Mode::Module).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        }
+        crate::compile("{ using x = null; } let using = 1; using += 1;", "c.ts", Mode::Script)
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 }

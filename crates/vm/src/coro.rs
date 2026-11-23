@@ -12,7 +12,7 @@ use objects::{
     attribute, call, container, instance, intern, mro, repr, string, tuple, typeops,
 };
 
-use crate::TypeKey;
+use crate::{StateKey, TypeKey};
 use crate::generator::{self, ASYNC_HOOKS_INITED, ASYNC_RUNNING, AnyGen, GenKind, GenState, Sent};
 use crate::state::VmThread;
 use crate::traceback;
@@ -1043,6 +1043,40 @@ pub fn native_awaitable(vm: &VmThread, value: Value) -> Option<NativeSend> {
 /// `awaitables` ([`native_awaitable`]).
 pub fn is_native_awaitable(vm: &VmThread, value: Value) -> bool {
     native_awaitable(vm, value).is_some()
+}
+
+/// The asyncio event loop running on this thread (`_asyncio._get_running_loop()`): `UNBOUND`
+/// or `None` when none runs. Per thread (`registry::PER_THREAD`). `_asyncio` owns its value;
+/// the key lives here so the JavaScript runtime reads it without depending on `builtins`.
+pub static ASYNCIO_RUNNING_LOOP: StateKey = StateKey::new("asyncio.running_loop");
+/// The asyncio task running on this thread: `UNBOUND` when none. Per thread, owned by
+/// `_asyncio` like [`ASYNCIO_RUNNING_LOOP`].
+pub static ASYNCIO_RUNNING_TASK: StateKey = StateKey::new("asyncio.running_task");
+
+/// The loop an embedding host provides when `asyncio.get_running_loop()` or
+/// `asyncio.get_event_loop()` finds none running on this thread: `Ok(None)` when the thread's
+/// host provides none ([`register_asyncio_host_hook`]).
+pub type AsyncioHostHook = fn(&mut VmThread) -> PyResult<Option<Value>>;
+
+/// The registered [`AsyncioHostHook`] (process-wide; the hook decides per thread).
+static ASYNCIO_HOST_HOOK: std::sync::OnceLock<AsyncioHostHook> = std::sync::OnceLock::new();
+
+/// Registers the asyncio host hook. The first registration wins.
+pub fn register_asyncio_host_hook(hook: AsyncioHostHook) {
+    let _ = ASYNCIO_HOST_HOOK.set(hook);
+}
+
+/// The loop the host of this thread provides when no asyncio loop is running: consulted by
+/// `_asyncio`'s `get_running_loop` and `get_event_loop` only after they found none, never by
+/// `_get_running_loop`. `Ok(None)` without a registered hook.
+///
+/// # Errors
+/// Propagates the hook's failure (creating the loop).
+pub fn asyncio_host_loop(vm: &mut VmThread) -> PyResult<Option<Value>> {
+    match ASYNCIO_HOST_HOOK.get() {
+        Some(hook) => hook(vm),
+        None => Ok(None),
+    }
 }
 
 /// Drives an arbitrary delegation iterator without discarding `StopIteration.value`.

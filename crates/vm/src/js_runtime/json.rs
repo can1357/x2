@@ -90,8 +90,14 @@ impl Writer {
         if !self.replacer.is_undefined() {
             value = super::call_this(rt, self.replacer, holder, &[key, value])?;
         }
-        if value.is_undefined() || (is_callable(rt, value) && Gc::<Dict>::downcast(value).is_none()) {
+        if value.is_undefined()
+            || super::symbols::is_symbol(rt, value)
+            || (is_callable(rt, value) && Gc::<Dict>::downcast(value).is_none())
+        {
             return Ok(false);
+        }
+        if super::bigint::integer(value).is_some() {
+            return Err(type_error(rt, "Do not know how to serialize a BigInt"));
         }
         if value.is_none() {
             out.push_str("null");

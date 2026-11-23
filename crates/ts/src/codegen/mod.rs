@@ -8,6 +8,7 @@
 //! [this]            methods, constructors, static initializers, `this`-using functions
 //! [parameters]      one slot per formal parameter (a hidden one per destructured parameter)
 //! [rest]            `...rest`: `CodeFlags::VARARGS` binds the excess arguments as a list
+//! [arguments]       when referenced, captures the original explicit call arguments
 //! [locals]          every other binding of the function, each block-scoped one in its own
 //!                   slot; captured ones hold cells
 //! [temporaries]     the register watermark, from `nlocals` up
@@ -88,6 +89,8 @@ pub(crate) enum Storage {
     Cell(CellIdx),
     /// A module global, by the binding's name.
     Global,
+    /// A live property of a namespace object.
+    Namespace(BindingId),
 }
 
 /// A class being compiled, as the class's units see it.
@@ -165,10 +168,24 @@ pub(crate) enum BlockKind<'a> {
         /// The `try` statement's `span.start` (the clause's scope key).
         key: u32,
     },
-    /// A synchronous JS `for…of`; leaving its body except by its own `continue` closes it.
-    Iterator(Reg),
     /// An exception handler: leaving restores the previously handled exception.
     Handler(Reg),
+    /// A scope with `using` declarations: leaving disposes its resources.
+    Dispose {
+        /// The scope's disposal stack (`Intrinsic::JsAddDisposable`'s list).
+        stack: Reg,
+        /// Whether the scope has `await using` declarations.
+        is_async: bool,
+    },
+    /// A `for…of`/`for await…of` loop's iterator, beneath the loop's [`BlockKind::Loop`]:
+    /// leaving the loop other than by `continue` or exhaustion closes it
+    /// (`Intrinsic::JsCloseIterator`); the loop's `break` target closes it too.
+    Iterator {
+        /// The iterator.
+        iterator: Reg,
+        /// Whether it is a `for await…of` loop's async iterator.
+        is_async: bool,
+    },
 }
 
 /// One entry of a unit's block stack.
@@ -495,6 +512,9 @@ impl<'a> Cx<'a> {
 
     pub(crate) fn storage(&mut self, binding: BindingId) -> Storage {
         let entry = &self.t.bindings[binding];
+        if let Some(namespace) = entry.ns_mirror {
+            return Storage::Namespace(namespace);
+        }
         if entry.global {
             return Storage::Global;
         }
@@ -592,10 +612,16 @@ impl<'a> Cx<'a> {
                 let name = self.t.bindings[binding].name.clone();
                 self.load_global(dst, &name);
             }
+            Storage::Namespace(namespace) => {
+                let object = self.load_binding(namespace);
+                let name = &self.t.bindings[binding].name;
+                self.get_prop(dst, object.reg, name);
+                self.free(object);
+            }
         }
     }
 
-    /// Stores `R[value]` into `binding` and its export mirrors.
+    /// Stores `R[value]` into `binding` and its module export aliases.
     pub(crate) fn store_binding(&mut self, binding: BindingId, value: Reg) {
         self.store_binding_storage(binding, value);
         self.store_mirrors(binding, value);
@@ -615,20 +641,21 @@ impl<'a> Cx<'a> {
                 let name = self.t.bindings[binding].name.clone();
                 self.store_global(value, &name);
             }
+            Storage::Namespace(namespace) => {
+                let object = self.load_binding(namespace);
+                let name = &self.t.bindings[binding].name;
+                self.set_prop(value, object.reg, name);
+                self.free(object);
+            }
         }
     }
 
-    /// The extra stores of an exported binding: module globals and namespace properties.
+    /// The extra stores for module export aliases.
     pub(crate) fn store_mirrors(&mut self, binding: BindingId, value: Reg) {
         let t = self.t;
         let entry = &t.bindings[binding];
         for name in &entry.mirrors {
             self.store_global(value, name);
-        }
-        if let Some(ns) = entry.ns_mirror {
-            let object = self.load_binding(ns);
-            self.set_prop(value, object.reg, &entry.name);
-            self.free(object);
         }
     }
 
@@ -710,6 +737,9 @@ impl<'a> Cx<'a> {
         if scope.rest.is_some() {
             flags |= CodeFlags::VARARGS;
         }
+        if scope.arguments.is_some() {
+            flags |= CodeFlags::JS_ARGUMENTS;
+        }
         if scope.this_binding.is_some() {
             flags |= if matches!(scope.kind, FuncKind::Function | FuncKind::ObjectMethod) {
                 CodeFlags::JS_THIS
@@ -750,7 +780,7 @@ impl<'a> Cx<'a> {
         let base = scope.base();
         let nlocals = scope.nlocals();
         let argcount = scope.argcount();
-        let params = argcount + u32::from(scope.rest.is_some());
+        let params = flags.param_count(argcount, 0);
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
         let stable = SlotSet::full(nlocals);
@@ -847,7 +877,8 @@ impl<'a> Cx<'a> {
             .this_binding
             .iter()
             .chain(&scope.params)
-            .chain(&scope.rest);
+            .chain(&scope.rest)
+            .chain(&scope.arguments);
         for &binding in keep {
             if t.bindings[binding].captured {
                 let slot = Reg::new(t.bindings[binding].slot);

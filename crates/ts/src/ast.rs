@@ -106,6 +106,25 @@ pub enum VarKind {
     Let,
     /// `const`: like `let`, and assignment after initialization throws `TypeError`.
     Const,
+    /// `using`: a `const` whose non-nullish value is disposed (`[Symbol.dispose]()`) when
+    /// the enclosing block, `for` head or `for…of` iteration is left, last declared first.
+    /// Each declarator is a plain name with an initializer (except as a `for…of` left).
+    Using,
+    /// `await using`: like [`VarKind::Using`], with `[Symbol.asyncDispose]()` (falling
+    /// back to `[Symbol.dispose]()`) awaited at disposal (async code only).
+    AwaitUsing,
+}
+
+impl VarKind {
+    /// Whether the binding is read-only after its initialization (`const`, `using`).
+    pub const fn is_const(self) -> bool {
+        matches!(self, Self::Const | Self::Using | Self::AwaitUsing)
+    }
+
+    /// Whether the declaration registers its values for disposal.
+    pub const fn is_using(self) -> bool {
+        matches!(self, Self::Using | Self::AwaitUsing)
+    }
 }
 
 /// One `pattern = init` in a variable declaration.

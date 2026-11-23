@@ -18,6 +18,8 @@ enum Item {
     Enum,
     Let,
     Const,
+    Using,
+    AwaitUsing,
     Import,
     Export,
     Interface,
@@ -101,6 +103,8 @@ impl Parser {
             Item::Enum => self.parse_enum(start, false).map(Some),
             Item::Let => self.parse_var_statement(VarKind::Let).map(Some),
             Item::Const => self.parse_var_statement(VarKind::Const).map(Some),
+            Item::Using => self.parse_using_statement(VarKind::Using).map(Some),
+            Item::AwaitUsing => self.parse_using_statement(VarKind::AwaitUsing).map(Some),
             Item::Import => self.parse_import(),
             Item::Export => self.parse_export(),
             Item::Interface => self.skip_interface().map(|()| None),
@@ -128,8 +132,10 @@ impl Parser {
             TokenKind::Enum => Item::Enum,
             TokenKind::Import if !matches!(next, TokenKind::LParen | TokenKind::Dot) => Item::Import,
             TokenKind::Export => Item::Export,
+            TokenKind::Await if self.await_using_starts_declaration(false) => Item::AwaitUsing,
             TokenKind::Ident(name) => match &**name {
                 "let" if self.let_starts_declaration() => Item::Let,
+                "using" if self.using_starts_declaration(0, false) => Item::Using,
                 "async" if same_line && next == &TokenKind::Function => Item::Function,
                 "interface" if same_line && matches!(next, TokenKind::Ident(_)) => Item::Interface,
                 "type" if same_line && matches!(next, TokenKind::Ident(_)) => Item::TypeAlias,
@@ -157,9 +163,43 @@ impl Parser {
         )
     }
 
+    /// Whether the `using` at `offset` tokens ahead starts a `using` declaration: a
+    /// binding identifier follows on the same line. In a `for` head (`for_head`),
+    /// `using of` starts one only before `=` (`for (using of = r;;)`), so that
+    /// `for (using of xs)` keeps iterating into the variable `using`.
+    fn using_starts_declaration(&self, offset: usize, for_head: bool) -> bool {
+        if !self.peek_nth(offset).is_ident_named("using") || self.nth_newline(offset + 1) {
+            return false;
+        }
+        match self.peek_nth(offset + 1) {
+            TokenKind::Ident(name) if for_head && &**name == "of" => {
+                self.peek_nth(offset + 2) == &TokenKind::Eq
+            }
+            TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the `await` at the current token starts an `await using` declaration
+    /// (async code only; `await` and `using` on one line).
+    fn await_using_starts_declaration(&self, for_head: bool) -> bool {
+        self.in_async
+            && self.at(&TokenKind::Await)
+            && !self.nth_newline(1)
+            && self.using_starts_declaration(1, for_head)
+    }
+
     /// `{ statements }`: a block or function body.
     pub(super) fn parse_block_body(&mut self) -> PResult<Vec<Stmt>> {
         self.expect(&TokenKind::LBrace)?;
+        let saved = std::mem::replace(&mut self.using_allowed, true);
+        let body = self.parse_block_items();
+        self.using_allowed = saved;
+        body
+    }
+
+    /// The statements of a block through its `}`.
+    fn parse_block_items(&mut self) -> PResult<Vec<Stmt>> {
         let refs_start = self.value_refs.len();
         let mut body = Vec::new();
         while !self.at(&TokenKind::RBrace) {
@@ -265,6 +305,12 @@ impl Parser {
             TokenKind::Ident(name) if &**name == "let" && self.peek_nth(1) == &TokenKind::LBracket => {
                 Err(self.error_here("a declaration is not allowed in a single-statement context"))
             }
+            TokenKind::Ident(name) if &**name == "using" && self.using_starts_declaration(0, false) => {
+                Err(self.error_here("a declaration is not allowed in a single-statement context"))
+            }
+            TokenKind::Await if self.await_using_starts_declaration(false) => {
+                Err(self.error_here("a declaration is not allowed in a single-statement context"))
+            }
             TokenKind::Ident(_) if self.peek_nth(1) == &TokenKind::Colon => self.parse_labeled(),
             _ => {
                 let expr = self.with_in(true, Self::parse_expression)?;
@@ -326,14 +372,25 @@ impl Parser {
             TokenKind::Ident(name) if &**name == "let" && self.let_starts_declaration() => {
                 Some(VarKind::Let)
             }
+            TokenKind::Ident(_) if self.using_starts_declaration(0, true) => Some(VarKind::Using),
+            TokenKind::Await if self.await_using_starts_declaration(true) => Some(VarKind::AwaitUsing),
             _ => None,
         };
         let mut init = None;
         if let Some(kind) = decl_kind {
             let decl_start = self.span();
+            if kind == VarKind::AwaitUsing {
+                self.advance();
+            }
             self.advance();
             let mut decls = self.with_in(false, |p| p.parse_declarators(kind, true))?;
             let decl_span = self.finish(decl_start);
+            if kind.is_using() {
+                Self::check_using_declarators(&decls)?;
+                if self.at(&TokenKind::In) {
+                    return Err(self.error_here("a `using` declaration cannot be the variable of a for-in loop"));
+                }
+            }
             if self.at(&TokenKind::In) || self.at_ident("of") {
                 let Some(decl) = decls.pop().filter(|_| decls.is_empty()) else {
                     return Err(CompileError::at(
@@ -547,7 +604,9 @@ impl Parser {
         let discriminant = self.parse_paren_expr()?;
         self.expect(&TokenKind::LBrace)?;
         let saved = std::mem::replace(&mut self.in_switch, true);
+        let using_allowed = std::mem::replace(&mut self.using_allowed, false);
         let cases = self.parse_switch_cases();
+        self.using_allowed = using_allowed;
         self.in_switch = saved;
         Ok(Stmt::Switch {
             discriminant,
@@ -656,6 +715,48 @@ impl Parser {
         })
     }
 
+    /// `using x = r, y = s;` / `await using x = r;` through the `;` (at `using` or
+    /// `await`).
+    fn parse_using_statement(&mut self, kind: VarKind) -> PResult<Stmt> {
+        let start = self.span();
+        if !self.using_allowed {
+            return Err(self.error_here(
+                "a `using` declaration is not allowed at the top level of a script or directly in a `case` clause",
+            ));
+        }
+        if kind == VarKind::AwaitUsing {
+            self.advance();
+        }
+        self.advance();
+        let decls = self.parse_declarators(kind, false)?;
+        Self::check_using_declarators(&decls)?;
+        self.expect_semi()?;
+        Ok(Stmt::VarDecl {
+            kind,
+            decls,
+            span: self.finish(start),
+        })
+    }
+
+    /// Rejects the `using` declarators that do not bind a plain name (or bind `let`).
+    fn check_using_declarators(decls: &[VarDeclarator]) -> PResult<()> {
+        for decl in decls {
+            match &decl.pat {
+                Pattern::Ident(name, span) if &**name == "let" => {
+                    return Err(CompileError::at("`let` cannot be the name of a `using` declaration", *span));
+                }
+                Pattern::Ident(..) => {}
+                _ => {
+                    return Err(CompileError::at(
+                        "a `using` declaration cannot destructure its value",
+                        decl.span,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `a: T = 1, [b, c] = d, e!: U`. In a `for` head (`in_for_head`) a missing
     /// initializer is checked by the caller.
     fn parse_declarators(&mut self, kind: VarKind, in_for_head: bool) -> PResult<Vec<VarDeclarator>> {
@@ -698,8 +799,14 @@ impl Parser {
 
     /// Rejects a declarator without initializer that needs one.
     fn check_declarator_init(kind: VarKind, decl: &VarDeclarator) -> PResult<()> {
-        if kind == VarKind::Const {
-            return Err(CompileError::at("`const` declarations must be initialized", decl.span));
+        match kind {
+            VarKind::Const => {
+                return Err(CompileError::at("`const` declarations must be initialized", decl.span));
+            }
+            VarKind::Using | VarKind::AwaitUsing => {
+                return Err(CompileError::at("`using` declarations must be initialized", decl.span));
+            }
+            VarKind::Var | VarKind::Let => {}
         }
         if !matches!(decl.pat, Pattern::Ident(..)) {
             return Err(CompileError::at(

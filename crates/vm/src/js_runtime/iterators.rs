@@ -1,0 +1,471 @@
+//! The JavaScript iteration protocol on top of the VM's Python iterators.
+//!
+//! `for…of`, spread and destructuring in JS code take their iterator from [`get_iter`]
+//! (`GetIterator(value, sync)`) and step it with the VM's ordinary Python iteration, so the
+//! native fast paths stay in charge wherever they apply:
+//!
+//! - exact lists and strings, tuples and generators are iterated by [`container::iter`]
+//!   without consulting `Symbol.iterator`;
+//! - anything else calls its `[Symbol.iterator]()`. A generator or a Python iterator it
+//!   returns is used as is; any other object is wrapped in a [`JS_ITERATOR_RECORD_TYPE`]
+//!   instance, the spec's iterator record: the `next` method is read once, each step calls it
+//!   on the iterator and checks the `{ value, done }` result (an object, `done` read before
+//!   `value`);
+//! - a value without `Symbol.iterator` is iterated the Python way only when its type defines
+//!   `__iter__` (`Map`, `Set`, typed arrays, Python objects); a plain JS object (a dict) is
+//!   not iterable, never an iterable of its keys.
+//!
+//! `JsCloseIterator(iterator, pending, async)` is `IteratorClose`/`AsyncIteratorClose` for
+//! those iterators: a record calls its iterator's `return()` (looked up when closing), a sync
+//! generator is closed natively, a Python async generator gets `aclose()`, the `for await`
+//! adapter over a sync iterator closes that iterator, and the native Python iterators (list,
+//! string, `Map` iterators, …) have nothing to close. `pending` is the exception the loop
+//! exits with (`undefined` for a normal, `break` or `return` exit; a generator's
+//! `GeneratorExit` and an async generator's `JsReturnSignal` count as returns). Under a
+//! pending throw, close errors are dropped (the caller re-raises `pending`) unless they are
+//! uncatchable host failures, which replace it; otherwise they propagate, and a `return()`
+//! result that is not an object is a `TypeError`. The async form gives a promise for the
+//! compiled `await` whenever there is a close to await, registered through the original
+//! `Promise.prototype.then`.
+
+use abi::Value;
+use objects::dict::Dict;
+use objects::list::List;
+use objects::string::Str;
+use objects::typeobj::IterNextFn;
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, attribute,
+    call, container, descr, instance, typeops,
+};
+
+use super::asyncfn::JS_ASYNC_GENERATOR_TYPE;
+use super::ops_helpers::{get_prop, js_truthy, to_text};
+use super::resource::{NATIVE_THEN_KEY, is_return_signal};
+use super::{
+    arg, asyncfn, call_this, is_callable, is_js_instance, is_js_object, name, promise, registered,
+    symbols, type_error, vm_of,
+};
+use crate::generator::{self, AnyGen, GenKind, GenState};
+use crate::registry::TypeKey;
+use crate::state::VmThread;
+use compiler::Intrinsic;
+
+/// The iterator record over an object returned by a JS `[Symbol.iterator]()`.
+pub(super) static JS_ITERATOR_RECORD_TYPE: TypeKey = TypeKey::new("js.IteratorRecord");
+
+/// Record field: the iterator object.
+const ITERATOR: u32 = 0;
+/// The `next` method, read once when the record was made.
+const NEXT: u32 = 1;
+/// `true` once the iteration is over: exhausted, failed or closed.
+const DONE: u32 = 2;
+/// Number of record fields.
+const RECORD_FIELDS: u16 = 3;
+
+/// Creates the iterator record type and installs the `JsCloseIterator` intrinsic. Runs after
+/// `resource::install` (the cached `then`) and `asyncfn::install`.
+///
+/// # Errors
+/// Propagates type-creation and allocation failures.
+pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
+    let base = vm.rt.ty(BuiltinType::Object);
+    let mut layout = base.layout();
+    layout.fields += RECORD_FIELDS;
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "IteratorRecord",
+            module: "js",
+            doc: None,
+            layout,
+            flags: TypeFlags::NONE,
+            methods: RECORD_METHODS,
+        },
+        &[base],
+    )?;
+    ty.iternext.set(Some(record_step as IterNextFn));
+    vm.register_type(&JS_ITERATOR_RECORD_TYPE, ty);
+    let close = descr::new_native_function(&mut vm.rt, &JS_CLOSE_ITERATOR, Value::NONE)?;
+    vm.set_intrinsic(Intrinsic::JsCloseIterator, close);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// GetIterator.
+// ---------------------------------------------------------------------------------------
+
+/// `GetIterator(value, sync)` for JS code: the Python iterator the VM steps.
+///
+/// # Errors
+/// `TypeError` when `value` is not iterable, its `Symbol.iterator` is not a function or
+/// returns a non-object; propagates the errors of the lookup and the call.
+pub(crate) fn get_iter(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if Gc::<List>::exact(value).is_some()
+        || Gc::<Str>::exact(value).is_some()
+        || value.is_tuple()
+        || is_generator(value)
+    {
+        return container::iter(rt, value);
+    }
+    if value.is_none() || value.is_undefined() {
+        return Err(not_iterable(rt, value));
+    }
+    let key = symbols::iterator(rt, false);
+    let method = get_prop(rt, value, key)?;
+    if method.is_undefined() || method.is_none() {
+        if python_iterable(rt, value) {
+            return container::iter(rt, value);
+        }
+        return Err(not_iterable(rt, value));
+    }
+    if !is_callable(rt, method) {
+        return Err(type_error(rt, "Symbol.iterator is not a function"));
+    }
+    let iterator = call_this(rt, method, value, &[])?;
+    open(rt, iterator)
+}
+
+/// The iterator the VM steps for the result of a `[Symbol.iterator]()` call.
+fn open(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
+    if !is_js_object(iterator) {
+        return Err(type_error(
+            rt,
+            "Result of the Symbol.iterator method is not an object",
+        ));
+    }
+    if is_generator(iterator) || python_iterator(rt, iterator) {
+        return Ok(iterator);
+    }
+    let key = name(rt, "next")?;
+    let next = get_prop(rt, iterator, key)?;
+    let ty = registered(rt, &JS_ITERATOR_RECORD_TYPE)?;
+    let record = instance::new(rt, ty)?;
+    instance::set_field(rt, record, ITERATOR, iterator);
+    instance::set_field(rt, record, NEXT, next);
+    instance::set_field(rt, record, DONE, Value::FALSE);
+    Ok(record)
+}
+
+/// Whether `value` is a sync generator (JS or Python), iterated and closed natively.
+fn is_generator(value: Value) -> bool {
+    AnyGen::downcast(value).is_some_and(|g| g.kind() == GenKind::Generator)
+}
+
+/// Whether `value` is a Python iterator (a native `__next__`), stepped as is.
+fn python_iterator(rt: &Rt, value: Value) -> bool {
+    if !value.is_heap() || Gc::<Dict>::downcast(value).is_some() {
+        return false;
+    }
+    let ty = rt.type_of(value);
+    ty.iternext.get().is_some() || ty.slot(Slot::Next).is_some_and(|method| !method.is_none())
+}
+
+/// Whether `value` is a Python iterable without `Symbol.iterator`: its type defines
+/// `__iter__`. Dicts are JS objects, never iterables of their keys.
+fn python_iterable(rt: &Rt, value: Value) -> bool {
+    if !value.is_heap() || Gc::<Dict>::downcast(value).is_some() {
+        return false;
+    }
+    let ty = rt.type_of(value);
+    ty.iternext.get().is_some() || ty.slot(Slot::Iter).is_some_and(|method| !method.is_none())
+}
+
+// ---------------------------------------------------------------------------------------
+// The iterator record.
+// ---------------------------------------------------------------------------------------
+
+static RECORD_METHODS: &[MethodDef] = &[
+    MethodDef::method("__iter__", NativeFn::NoArgs(record_iter)),
+    MethodDef::method("__next__", NativeFn::NoArgs(record_next)),
+    // A delegating generator closes its `yield*` delegate through `close()`.
+    MethodDef::method("close", NativeFn::NoArgs(record_close)),
+];
+
+fn record_iter(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+fn record_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    match record_step(rt, this)? {
+        Some(item) => Ok(item),
+        None => Err(rt.raise(Exc::StopIteration, ErrArg::Empty)),
+    }
+}
+
+/// `close()`: the record's `IteratorClose` with a normal completion.
+fn record_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    close_now(vm_of(rt), this, true)?;
+    Ok(Value::NONE)
+}
+
+/// `IteratorStepValue`: the next value, `None` once `done`. The record is over once a step
+/// throws or finds `done`, so a later close leaves the iterator alone, as the spec does.
+fn record_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    if instance::field(rt, this, DONE) == Value::TRUE {
+        return Ok(None);
+    }
+    let iterator = instance::field(rt, this, ITERATOR);
+    let next = instance::field(rt, this, NEXT);
+    let step = advance(rt, iterator, next);
+    if !matches!(step, Ok(Some(_))) {
+        instance::set_field(rt, this, DONE, Value::TRUE);
+    }
+    step
+}
+
+/// One `next()` call and the checks of its result.
+fn advance(rt: &mut Rt, iterator: Value, next: Value) -> PyResult<Option<Value>> {
+    if !is_callable(rt, next) {
+        return Err(type_error(rt, "iterator.next is not a function"));
+    }
+    let result = call_this(rt, next, iterator, &[])?;
+    if !is_js_object(result) {
+        return Err(not_an_object(rt, result));
+    }
+    let key = name(rt, "done")?;
+    if js_truthy(get_prop(rt, result, key)?) {
+        return Ok(None);
+    }
+    let key = name(rt, "value")?;
+    get_prop(rt, result, key).map(Some)
+}
+
+// ---------------------------------------------------------------------------------------
+// IteratorClose and AsyncIteratorClose.
+// ---------------------------------------------------------------------------------------
+
+static JS_CLOSE_ITERATOR: MethodDef = MethodDef::method(
+    "_js_close_iterator",
+    NativeFn::Positional {
+        min: 3,
+        max: 3,
+        f: js_close_iterator,
+    },
+);
+
+/// `JsCloseIterator(iterator, pending, async)`: `undefined` once closed (or with nothing to
+/// close or await), else, async, the promise to await.
+fn js_close_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let iterator = args[0];
+    let pending = !args[1].is_undefined() && !is_return_signal(&vm.rt, args[1]);
+    if args[2] == Value::TRUE {
+        return close_async(vm, iterator, pending);
+    }
+    let outcome = close_now(vm, iterator, !pending);
+    absorb(vm, outcome, pending)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// A close outcome under a pending throw: its error is dropped unless uncatchable
+/// (`KeyboardInterrupt`, `SystemExit`, the generator signals), which replaces the throw.
+fn absorb<T: Default>(vm: &mut VmThread, outcome: PyResult<T>, pending: bool) -> PyResult<T> {
+    match outcome {
+        Err(raised) if pending => {
+            let exception = vm.rt.exception_value();
+            if asyncfn::is_uncatchable(&vm.rt, exception) {
+                return Err(raised);
+            }
+            vm.rt.clear_exception();
+            Ok(T::default())
+        }
+        outcome => outcome,
+    }
+}
+
+/// The synchronous `IteratorClose` of an iterator from [`get_iter`]; `check_result` is false
+/// under a pending throw, whose close result is never inspected.
+fn close_now(vm: &mut VmThread, iterator: Value, check_result: bool) -> PyResult<()> {
+    if super::control::is_loop_iterator(&vm.rt, iterator) {
+        return super::control::bind_close(&mut vm.rt, iterator);
+    }
+    if is_js_instance(&vm.rt, iterator, &JS_ITERATOR_RECORD_TYPE) {
+        if instance::field(&vm.rt, iterator, DONE) == Value::TRUE {
+            return Ok(());
+        }
+        instance::set_field(&vm.rt, iterator, DONE, Value::TRUE);
+        let inner = instance::field(&vm.rt, iterator, ITERATOR);
+        return close_object(&mut vm.rt, inner, check_result);
+    }
+    if let Some(object) = AnyGen::downcast(iterator) {
+        if object.kind() == GenKind::Generator {
+            generator::close(vm, object)?;
+        }
+        return Ok(());
+    }
+    if python_iterator(&vm.rt, iterator) {
+        return Ok(());
+    }
+    close_object(&mut vm.rt, iterator, check_result)
+}
+
+/// `IteratorClose` of a JS iterator object: its `return()`, whose result must be an object.
+fn close_object(rt: &mut Rt, iterator: Value, check_result: bool) -> PyResult<()> {
+    match call_return(rt, iterator)? {
+        Some(result) if check_result && !is_js_object(result) => Err(not_an_object(rt, result)),
+        _ => Ok(()),
+    }
+}
+
+/// `GetMethod(iterator, "return")` and its call: `None` when there is no `return`.
+fn call_return(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> {
+    let key = name(rt, "return")?;
+    let method = get_prop(rt, iterator, key)?;
+    if method.is_undefined() || method.is_none() {
+        return Ok(None);
+    }
+    if !is_callable(rt, method) {
+        return Err(type_error(rt, "iterator.return is not a function"));
+    }
+    call_this(rt, method, iterator, &[]).map(Some)
+}
+
+/// `AsyncIteratorClose` of an iterator from `JsGetAsyncIterator`.
+fn close_async(vm: &mut VmThread, iterator: Value, pending: bool) -> PyResult<Value> {
+    if let Some(inner) = asyncfn::from_sync_iterator(&vm.rt, iterator) {
+        // `%AsyncFromSyncIteratorPrototype%.return`: the sync close, reported by a promise.
+        let outcome = close_now(vm, inner, !pending);
+        let target = promise::new_promise(vm)?;
+        match absorb(vm, outcome, pending) {
+            Ok(()) => promise::fulfill(vm, target, Value::UNDEFINED)?,
+            Err(_) => {
+                let reason = promise::caught(vm)?;
+                promise::reject(vm, target, reason)?;
+            }
+        }
+        return Ok(target);
+    }
+    if let Some(object) = AnyGen::downcast(iterator) {
+        if object.kind() != GenKind::AsyncGenerator || object.state() == GenState::Finished {
+            return Ok(Value::UNDEFINED);
+        }
+        // A Python async generator: `aclose()`, its outcome awaited.
+        let outcome = aclose(vm, iterator);
+        return match absorb(vm, outcome, pending)? {
+            Some(awaited) if pending => then(vm, awaited, &CLOSE_SETTLED, Some(&CLOSE_SETTLED)),
+            Some(awaited) => then(vm, awaited, &CLOSE_SETTLED, None),
+            None => Ok(Value::UNDEFINED),
+        };
+    }
+    if !is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE)
+        && (python_iterator(&vm.rt, iterator) || python_async_iterator(&vm.rt, iterator))
+    {
+        return Ok(Value::UNDEFINED);
+    }
+    let outcome = match call_return(&mut vm.rt, iterator) {
+        Ok(Some(result)) => asyncfn::to_promise(vm, result).map(Some),
+        outcome => outcome,
+    };
+    match absorb(vm, outcome, pending)? {
+        Some(awaited) if pending => then(vm, awaited, &CLOSE_SETTLED, Some(&CLOSE_SETTLED)),
+        Some(awaited) => then(vm, awaited, &CLOSE_CHECKED, None),
+        None => Ok(Value::UNDEFINED),
+    }
+}
+
+/// Whether `value` is a Python async iterator (a native `__anext__`), which has nothing to
+/// close.
+fn python_async_iterator(rt: &Rt, value: Value) -> bool {
+    value.is_heap()
+        && Gc::<Dict>::downcast(value).is_none()
+        && rt
+            .type_of(value)
+            .slot(Slot::ANext)
+            .is_some_and(|method| !method.is_none())
+}
+
+/// `agen.aclose()` as a promise.
+fn aclose(vm: &mut VmThread, iterator: Value) -> PyResult<Option<Value>> {
+    let key = name(&mut vm.rt, "aclose")?;
+    let method = attribute::getattr(&mut vm.rt, iterator, key)?;
+    let awaitable = call::call(&mut vm.rt, method, &[], Value::NONE)?;
+    asyncfn::to_promise(vm, awaitable).map(Some)
+}
+
+/// `awaited.then(on_ok, on_err)` through the original `Promise.prototype.then`; a missing
+/// `on_err` passes a rejection through.
+fn then(
+    vm: &mut VmThread,
+    awaited: Value,
+    on_ok: &'static MethodDef,
+    on_err: Option<&'static MethodDef>,
+) -> PyResult<Value> {
+    let on_ok = descr::new_native_function(&mut vm.rt, on_ok, Value::NONE)?;
+    let on_err = match on_err {
+        Some(def) => descr::new_native_function(&mut vm.rt, def, Value::NONE)?,
+        None => Value::UNDEFINED,
+    };
+    let native_then = vm.state(&NATIVE_THEN_KEY);
+    call::call(
+        &mut vm.rt,
+        native_then,
+        &[awaited, on_ok, on_err],
+        Value::NONE,
+    )
+}
+
+static CLOSE_CHECKED: MethodDef = MethodDef::method(
+    "closeChecked",
+    NativeFn::Positional {
+        min: 0,
+        max: NativeFn::VARARGS,
+        f: close_checked,
+    },
+);
+static CLOSE_SETTLED: MethodDef = MethodDef::method(
+    "closeSettled",
+    NativeFn::Positional {
+        min: 0,
+        max: NativeFn::VARARGS,
+        f: close_settled,
+    },
+);
+
+/// The awaited `return()` result of a close with no pending throw: it must be an object.
+fn close_checked(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let result = arg(args, 0);
+    if is_js_object(result) {
+        return Ok(Value::UNDEFINED);
+    }
+    Err(not_an_object(rt, result))
+}
+
+/// An awaited outcome that decides nothing.
+fn close_settled(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    Ok(Value::UNDEFINED)
+}
+
+// ---------------------------------------------------------------------------------------
+// Errors.
+// ---------------------------------------------------------------------------------------
+
+/// `TypeError: x is not iterable`.
+fn not_iterable(rt: &mut Rt, value: Value) -> objects::Raised {
+    let shown = shown(rt, value);
+    type_error(rt, format_args!("{shown} is not iterable"))
+}
+
+/// `TypeError: Iterator result x is not an object`.
+fn not_an_object(rt: &mut Rt, value: Value) -> objects::Raised {
+    let shown = shown(rt, value);
+    type_error(rt, format_args!("Iterator result {shown} is not an object"))
+}
+
+/// A short description of `value` that runs no user code.
+fn shown(rt: &mut Rt, value: Value) -> String {
+    if symbols::is_symbol(rt, value) {
+        return "symbol".into();
+    }
+    if is_js_object(value) {
+        return if is_callable(rt, value) {
+            "function"
+        } else {
+            "object"
+        }
+        .into();
+    }
+    to_text(rt, value).unwrap_or_else(|_| {
+        rt.clear_exception();
+        String::new()
+    })
+}

@@ -1,0 +1,1523 @@
+//! The typed array constructors (`Int8Array` … `Float16Array`, all subclasses of an abstract
+//! `%TypedArray%`) and `%TypedArray%.prototype`.
+//!
+//! Every method follows the module's safety rules: arguments (and callbacks) run first,
+//! then the span is looked up again and used with no guest code in between, so a callback
+//! that detaches or shrinks the buffer yields `undefined` reads, dropped writes or the
+//! `TypeError` the specification requires, never a stale pointer.
+
+use core::cmp::Ordering;
+use core::fmt::Write as _;
+use core::ptr;
+use core::slice;
+
+use abi::Value;
+use objects::buffer::{self, BufferAccess, BufferExport, BufferFlags, BufferProcs};
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::typeobj::Type;
+use objects::{BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, call, container, native, number, typeops};
+
+use super::element::{self, ElemKind, relative_index, to_index, to_integer_or_infinity};
+use super::{
+    BUFFER_RESIZABLE, CellLease, JS_TYPED_ARRAY_ITERATOR_TYPE, JS_TYPED_ARRAY_KINDS,
+    JS_TYPED_ARRAY_TYPE, JsTypedArray, ViewCore, ViewPlan, array_buffer, kind_class,
+    kind_of_class, owned_array_buffer, typed_array,
+};
+use crate::js_runtime::ops_helpers::{
+    get_elem, get_prop, is_primitive, js_to_number, js_truthy, lookup_array_index, number_of,
+    number_to_text, to_text,
+};
+use crate::js_runtime::{
+    JS_OBJECT_PROTO_KEY, arg, call_this, int_value, is_callable, name, new_proto_dict_rt, new_str,
+    put, range_error, registered, state_rt, type_error, type_namespace, type_rt, vm_of,
+};
+
+/// Creates `%TypedArray%`, the twelve constructors and the iterator type, and adds the
+/// constructors to the globals.
+pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
+    let base = typeops::new_static_type(
+        rt,
+        &typeops::StaticTypeSpec {
+            name: "TypedArray",
+            module: "js",
+            doc: Some("The abstract base of the typed array constructors."),
+            layout: native::layout(0),
+            flags: TypeFlags::BASE_TYPE,
+            methods: METHODS,
+        },
+        &[],
+    )?;
+    base.buffer.set(Some(&PROCS));
+    vm_of(rt).register_type(&JS_TYPED_ARRAY_TYPE, base);
+    for kind in ElemKind::ALL {
+        let ty = typeops::new_static_type(
+            rt,
+            &typeops::StaticTypeSpec {
+                name: kind.name(),
+                module: "js",
+                doc: None,
+                layout: native::layout(0),
+                flags: TypeFlags::BASE_TYPE,
+                methods: &[],
+            },
+            &[base],
+        )?;
+        let namespace = type_namespace(ty);
+        let width = int_value(kind.width() as i64);
+        put(rt, namespace, "BYTES_PER_ELEMENT", width)?;
+        vm_of(rt).register_type(&JS_TYPED_ARRAY_KINDS[kind as usize], ty);
+        let class = ty.value(rt);
+        // `Kind.prototype`: the own `constructor` and `BYTES_PER_ELEMENT` of exact
+        // instances; the shared methods and accessors stay on `%TypedArray%`.
+        let object_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+        let proto = new_proto_dict_rt(rt, object_proto)?;
+        // Publish the prototype before the following allocating dictionary writes.
+        put(rt, namespace, "prototype", proto)?;
+        let proto = Gc::<Dict>::downcast(proto).expect("typed array prototype dict");
+        put(rt, proto, "constructor", class)?;
+        put(rt, proto, "BYTES_PER_ELEMENT", width)?;
+        put(rt, globals, kind.name(), class)?;
+    }
+    let iterator = typeops::new_static_type(
+        rt,
+        &typeops::StaticTypeSpec {
+            name: "Array Iterator",
+            module: "js",
+            doc: None,
+            layout: native::layout(0),
+            flags: TypeFlags::NONE,
+            methods: ITERATOR_METHODS,
+        },
+        &[],
+    )?;
+    vm_of(rt).register_type(&JS_TYPED_ARRAY_ITERATOR_TYPE, iterator);
+    Ok(())
+}
+
+/// `Kind.prototype` of the builtin constructor of `kind`: own `constructor`,
+/// `BYTES_PER_ELEMENT` and whatever JS adds to it.
+///
+/// # Errors
+/// Raises when the JS runtime is not installed; propagates allocation failures.
+pub(crate) fn builtin_prototype(rt: &mut Rt, kind: ElemKind) -> PyResult<Option<Gc<Dict>>> {
+    let ty = kind_class(rt, kind)?;
+    let key = name(rt, "prototype")?;
+    Ok(dict::lookup(rt, type_namespace(ty), key)?.and_then(Gc::<Dict>::downcast))
+}
+
+/// A method taking `this` and any arguments.
+const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+/// A class method (the receiver is the class) taking any arguments.
+const fn class_fn(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::class_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+static METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: typed_array_new }),
+    method("__init__", typed_array_init),
+    MethodDef::getter("buffer", get_buffer),
+    MethodDef::getter("byteLength", get_byte_length),
+    MethodDef::getter("byteOffset", get_byte_offset),
+    MethodDef::getter("length", get_length),
+    method("at", at),
+    method("copyWithin", copy_within),
+    method("entries", entries),
+    method("every", every),
+    method("fill", fill),
+    method("filter", filter),
+    method("find", find),
+    method("findIndex", find_index),
+    method("findLast", find_last),
+    method("findLastIndex", find_last_index),
+    method("forEach", for_each),
+    method("includes", includes),
+    method("indexOf", index_of),
+    method("join", join),
+    method("keys", keys),
+    method("lastIndexOf", last_index_of),
+    method("map", map),
+    method("reduce", reduce),
+    method("reduceRight", reduce_right),
+    method("reverse", reverse),
+    method("set", set),
+    method("slice", slice),
+    method("some", some),
+    method("sort", sort),
+    method("subarray", subarray),
+    method("toLocaleString", to_string),
+    method("toReversed", to_reversed),
+    method("toSorted", to_sorted),
+    method("toString", to_string),
+    method("values", values),
+    method("with", with),
+    class_fn("from", from),
+    class_fn("of", of),
+    MethodDef::method("__len__", NativeFn::NoArgs(py_len)),
+    MethodDef::method("__iter__", NativeFn::NoArgs(py_iter)),
+    MethodDef::method("__getitem__", NativeFn::OneArg(py_getitem)),
+    MethodDef::method("__setitem__", NativeFn::Positional { min: 2, max: 2, f: py_setitem }),
+    MethodDef::method("__repr__", NativeFn::NoArgs(py_repr)),
+    MethodDef::method("__buffer__", NativeFn::OneArg(buffer::dunder_buffer)),
+    MethodDef::method("__release_buffer__", NativeFn::OneArg(buffer::dunder_release_buffer)),
+];
+
+// ---------------------------------------------------------------------------------------
+// Shared helpers.
+// ---------------------------------------------------------------------------------------
+
+/// The typed array receiver.
+fn this_array<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a JsTypedArray> {
+    typed_array(this).ok_or_else(|| type_error(rt, "this is not a typed array."))
+}
+
+/// The live span, or the `TypeError` of an out-of-bounds (detached) view.
+fn live(rt: &mut Rt, array: &JsTypedArray, method: &str) -> PyResult<(*mut u8, usize)> {
+    array.span().ok_or_else(|| {
+        type_error(rt, format_args!("Cannot perform %TypedArray%.prototype.{method} on a detached ArrayBuffer"))
+    })
+}
+
+/// Refuses writes into a readonly buffer (a readonly Python export).
+fn writable(rt: &mut Rt, array: &JsTypedArray, method: &str) -> PyResult<()> {
+    if array.core.is_readonly() {
+        return Err(type_error(rt, format_args!("Cannot perform %TypedArray%.prototype.{method} on a read-only buffer")));
+    }
+    Ok(())
+}
+
+/// The callback argument `index`, or `TypeError`.
+fn callback_arg(rt: &mut Rt, args: &[Value], index: usize) -> PyResult<Value> {
+    let callback = arg(args, index);
+    if is_callable(rt, callback) {
+        return Ok(callback);
+    }
+    let shown = if callback.is_undefined() { "undefined".to_owned() } else { rt.type_name(callback).to_string() };
+    Err(type_error(rt, format_args!("{shown} is not a function")))
+}
+
+/// Element bits at `index`.
+///
+/// # Safety
+/// `index` is below the element count of the live span starting at `data`.
+#[inline(always)]
+unsafe fn read(data: *const u8, kind: ElemKind, index: usize) -> u64 {
+    // SAFETY: the caller keeps the element inside the live span.
+    unsafe { element::load(data.add(index << kind.shift()), kind.width()) }
+}
+
+/// Stores element bits at `index`.
+///
+/// # Safety
+/// As [`read`], for a writable span.
+#[inline(always)]
+unsafe fn write(data: *mut u8, kind: ElemKind, index: usize, bits: u64) {
+    // SAFETY: the caller keeps the element inside the live, writable span.
+    unsafe { element::store(data.add(index << kind.shift()), kind.width(), bits) }
+}
+
+/// Copies `count` elements from `src` (kind `from`) to `dst` (kind `to`), converting each;
+/// the regions may overlap (two views of one buffer, or aliasing external storage).
+pub(super) fn copy_converted(from: ElemKind, src: *const u8, to: ElemKind, dst: *mut u8, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let source_bytes = count << from.shift();
+    if to.copies_bits_from(from) {
+        // SAFETY: both spans are live for `count` elements of one width; `copy` allows
+        // overlap.
+        unsafe { ptr::copy(src, dst, source_bytes) };
+        return;
+    }
+    let target_bytes = count << to.shift();
+    let (source, target) = (src.addr(), dst.addr());
+    if source < target + target_bytes && target < source + source_bytes {
+        // SAFETY: the source span is live; the snapshot ends this borrow before any write.
+        let snapshot = unsafe { slice::from_raw_parts(src, source_bytes) }.to_vec();
+        convert_run(from, snapshot.as_ptr(), to, dst, count);
+    } else {
+        convert_run(from, src, to, dst, count);
+    }
+}
+
+/// Converts `count` elements between non-overlapping spans.
+fn convert_run(from: ElemKind, src: *const u8, to: ElemKind, dst: *mut u8, count: usize) {
+    for index in 0..count {
+        // SAFETY: both spans hold `count` elements of their kinds and do not overlap.
+        unsafe {
+            let bits = read(src, from, index);
+            write(dst, to, index, element::convert(from, to, bits));
+        }
+    }
+}
+
+/// Stores bits at `index` of a fresh plan's storage (bounds-checked against the cell).
+fn store_in_plan(plan: &ViewPlan, kind: ElemKind, index: usize, bits: u64) {
+    if let Some((data, length)) = plan.cell.live_span()
+        && (index + 1) << kind.shift() <= length
+    {
+        // SAFETY: the element lies inside the live owned span.
+        unsafe { write(data, kind, index, bits) };
+    }
+}
+
+/// Whether `value` iterates through the Python protocol and is not a JS plain object (a
+/// dict, which is an array-like by its `length`).
+fn is_iterable(rt: &Rt, value: Value) -> bool {
+    value.is_heap() && Gc::<Dict>::downcast(value).is_none() && rt.type_of(value).slot(Slot::Iter).is_some()
+}
+
+/// Whether `value` is exactly a Python `bytes` or `bytearray` (copied bytewise as `Uint8`).
+fn is_python_bytes(rt: &Rt, value: Value) -> bool {
+    rt.is_exact(value, BuiltinType::Bytes) || rt.is_exact(value, BuiltinType::ByteArray)
+}
+
+/// `LengthOfArrayLike`; Python sized objects answer through `len()`.
+fn length_of(rt: &mut Rt, object: Value) -> PyResult<usize> {
+    if let Some(items) = Gc::<List>::exact(object) {
+        return Ok(list::len(items));
+    }
+    if let Some(array) = typed_array(&object) {
+        return Ok(array.length());
+    }
+    if object.is_heap() && !object.is_str() && Gc::<Dict>::downcast(object).is_none() && rt.type_of(object).slot(Slot::Len).is_some() {
+        return container::len(rt, object);
+    }
+    let key = name(rt, "length")?;
+    let raw = get_prop(rt, object, key)?;
+    let length = to_integer_or_infinity(rt, raw)?;
+    Ok(if length <= 0.0 { 0 } else { length.min(9_007_199_254_740_991.0) as usize })
+}
+
+/// `Get(object, index)` of an array-like.
+fn item_of(rt: &mut Rt, object: Value, index: usize) -> PyResult<Value> {
+    get_elem(rt, object, int_value(index as i64))
+}
+
+/// The values of an iterable, collected into a fresh list (rooted while guest code runs).
+fn collect(rt: &mut Rt, iterable: Value) -> PyResult<Gc<List>> {
+    let collected = list::with_capacity(rt, 0)?;
+    let iterator = container::iter(rt, iterable)?;
+    while let Some(item) = container::next(rt, iterator)? {
+        list::append(rt, collected, item)?;
+    }
+    Ok(collected)
+}
+
+// ---------------------------------------------------------------------------------------
+// Construction.
+// ---------------------------------------------------------------------------------------
+
+/// `%TypedArray%.__new__`: the whole construction for a builtin constructor; a pending
+/// payload for a subclass, whose constructor's `super(…)` call reaches
+/// [`typed_array_init`] with the base constructor's own arguments.
+fn typed_array_new(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
+    let class = Gc::<Type>::downcast(class).ok_or_else(|| type_error(rt, "TypedArray.__new__ expects a class"))?;
+    let Some((kind, exact)) = kind_of_class(rt, class) else {
+        return Err(type_error(rt, "Abstract class TypedArray not directly constructable"));
+    };
+    if exact {
+        // `new Kind(…)` reaches `construct_builtin` first; this is a plain call.
+        return Err(type_error(rt, format_args!("Constructor {} requires 'new'", kind.name())));
+    }
+    native::alloc(rt, class, JsTypedArray::with_core(ViewCore::pending(kind as u8)))
+}
+
+/// `new Kind(…)` for exactly a builtin constructor `class`: the whole construction.
+pub(super) fn construct_builtin(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Option<Value>> {
+    let Some((kind, true)) = kind_of_class(rt, class) else {
+        return Ok(None);
+    };
+    let plan = construct(rt, kind, args)?;
+    alloc_array(rt, class, kind, plan).map(Some)
+}
+
+/// `%TypedArray%.__init__`: runs the base constructor of a pending subclass instance once;
+/// otherwise does nothing (the builtin constructors finished in `__new__`).
+fn typed_array_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(array) = typed_array(&this) else {
+        return Ok(Value::NONE);
+    };
+    if !array.core.is_pending() {
+        return Ok(Value::NONE);
+    }
+    let kind = array.kind();
+    let plan = construct(rt, kind, args)?;
+    array.core.init(rt, this, kind.shift(), plan);
+    Ok(Value::NONE)
+}
+
+/// Allocates a typed array of `class` for a resolved plan.
+fn alloc_array(rt: &mut Rt, class: Gc<Type>, kind: ElemKind, plan: ViewPlan) -> PyResult<Value> {
+    native::alloc(rt, class, JsTypedArray::with_core(ViewCore::new(kind as u8, kind.shift(), plan)))
+}
+
+/// A plan over a fresh zeroed buffer of `length` elements.
+fn fresh_plan(rt: &mut Rt, kind: ElemKind, length: usize) -> PyResult<ViewPlan> {
+    let Some(bytes) = length.checked_mul(kind.width()) else {
+        return Err(range_error(rt, format_args!("Invalid typed array length: {length}")));
+    };
+    let (buffer, cell) = owned_array_buffer(rt, bytes, None)?;
+    Ok(ViewPlan { buffer, cell, byte_offset: 0, length: Some(length), readonly: false })
+}
+
+/// A fresh typed array of exactly the builtin class of `kind`.
+fn create_same(rt: &mut Rt, kind: ElemKind, length: usize) -> PyResult<Value> {
+    let class = kind_class(rt, kind)?;
+    let plan = fresh_plan(rt, kind, length)?;
+    alloc_array(rt, class, kind, plan)
+}
+
+/// The view `new TypedArray(buffer, byteOffset, length)` resolves to.
+fn buffer_plan(rt: &mut Rt, kind: ElemKind, buffer: Value, byte_offset: Value, length: Value) -> PyResult<ViewPlan> {
+    let width = kind.width();
+    let offset = to_index(rt, byte_offset, "typed array byte offset")?;
+    if offset % width != 0 {
+        return Err(range_error(rt, format_args!("start offset of {} should be a multiple of {width}", kind.name())));
+    }
+    let requested = if length.is_undefined() { None } else { Some(to_index(rt, length, "typed array length")?) };
+    let Some(payload) = array_buffer(&buffer) else {
+        return Err(type_error(rt, "the first argument must be an ArrayBuffer"));
+    };
+    let cell = payload.cell.rc();
+    if cell.is_detached() {
+        return Err(type_error(rt, "Cannot perform Construct on a detached ArrayBuffer"));
+    }
+    let available = cell.byte_len();
+    let length = match requested {
+        None if payload.has(BUFFER_RESIZABLE) => {
+            if offset > available {
+                return Err(range_error(rt, format_args!("Start offset {offset} is outside the bounds of the buffer")));
+            }
+            None
+        }
+        None => {
+            if available % width != 0 {
+                return Err(range_error(rt, format_args!("byte length of {} should be a multiple of {width}", kind.name())));
+            }
+            if offset > available {
+                return Err(range_error(rt, format_args!("Start offset {offset} is outside the bounds of the buffer")));
+            }
+            Some((available - offset) / width)
+        }
+        Some(count) => {
+            let end = count.checked_mul(width).and_then(|bytes| bytes.checked_add(offset));
+            if end.is_none_or(|end| end > available) {
+                return Err(range_error(rt, format_args!("Invalid typed array length: {count}")));
+            }
+            Some(count)
+        }
+    };
+    Ok(ViewPlan { buffer, cell, byte_offset: offset, length, readonly: payload.is_readonly() })
+}
+
+/// The base constructor: `()`, `(length)`, `(buffer, byteOffset?, length?)`,
+/// `(typedArray)`, `(iterable)` or `(arrayLike)`.
+fn construct(rt: &mut Rt, kind: ElemKind, args: &[Value]) -> PyResult<ViewPlan> {
+    let first = arg(args, 0);
+    if is_primitive(first) {
+        let length = to_index(rt, first, "typed array length")?;
+        return fresh_plan(rt, kind, length);
+    }
+    if array_buffer(&first).is_some() {
+        return buffer_plan(rt, kind, first, arg(args, 1), arg(args, 2));
+    }
+    if let Some(source) = typed_array(&first) {
+        let source_kind = source.kind();
+        if source_kind.is_bigint() != kind.is_bigint() {
+            return Err(type_error(rt, "Cannot mix BigInt and other types, use explicit conversions"));
+        }
+        let (_, count) = live(rt, source, "constructor")?;
+        let plan = fresh_plan(rt, kind, count)?;
+        if let (Some((src, available)), Some((dst, _))) = (source.span(), plan.cell.live_span()) {
+            copy_converted(source_kind, src, kind, dst, count.min(available));
+        }
+        return Ok(plan);
+    }
+    if is_python_bytes(rt, first) {
+        let count = objects::bytes::len(first).unwrap_or(0);
+        let plan = fresh_plan(rt, kind, count)?;
+        buffer::with_contiguous_export(rt, first, |_, span| {
+            if let Some((dst, length)) = plan.cell.live_span() {
+                let count = span.len().min(length >> kind.shift());
+                copy_converted(ElemKind::U8, span.cast::<u8>(), kind, dst, count);
+            }
+            Ok(())
+        })?;
+        return Ok(plan);
+    }
+    let items = if let Some(items) = Gc::<List>::exact(first) {
+        array_snapshot(rt, items)?
+    } else if is_iterable(rt, first) {
+        collect(rt, first)?
+    } else {
+        let count = length_of(rt, first)?;
+        let plan = fresh_plan(rt, kind, count)?;
+        for index in 0..count {
+            let value = item_of(rt, first, index)?;
+            let bits = element::encode(rt, kind, value)?;
+            store_in_plan(&plan, kind, index, bits);
+        }
+        return Ok(plan);
+    };
+    let count = list::len(items);
+    let plan = fresh_plan(rt, kind, count)?;
+    for index in 0..count {
+        let value = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
+        let bits = element::encode(rt, kind, value)?;
+        store_in_plan(&plan, kind, index, bits);
+    }
+    Ok(plan)
+}
+
+/// The values an array source iterates to, captured before any element conversion: array
+/// iteration reads holes through the prototype chain (a getter may run), and conversions run
+/// afterwards, so a `valueOf` that mutates the source cannot change what is converted. The
+/// array itself serves when it has no holes and only primitives (no conversion can call back).
+fn array_snapshot(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
+    if list::has_holes(items) {
+        let snapshot = list::with_capacity(rt, list::len(items))?;
+        let mut index = 0;
+        while index < list::len(items) {
+            let value = lookup_array_index(rt, items, index)?.unwrap_or(Value::UNDEFINED);
+            list::append(rt, snapshot, value)?;
+            index += 1;
+        }
+        return Ok(snapshot);
+    }
+    // SAFETY: only this scan and the callback-free allocation of `from_slice` run while the
+    // slice is borrowed.
+    let elements = unsafe { list::items_slice(&items) };
+    if elements.iter().all(|&value| is_primitive(value)) {
+        return Ok(items);
+    }
+    let snapshot = list::from_slice(rt, elements)?;
+    Ok(Gc::<List>::exact(snapshot).expect("fresh list snapshot"))
+}
+
+/// The arguments of a species construction.
+enum Species {
+    /// `new C(length)`.
+    Length(usize),
+    /// `new C(buffer, byteOffset, length?)`.
+    View { buffer: Value, byte_offset: usize, length: Option<usize> },
+}
+
+/// `TypedArraySpeciesCreate`: the builtin class of the receiver's kind for builtin
+/// receivers, else the receiver's own class (a TS `Buffer` subclass) called with the
+/// arguments and validated.
+fn species_create(rt: &mut Rt, this: Value, kind: ElemKind, species: Species) -> PyResult<Value> {
+    let class = rt.type_of(this);
+    if type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize]) == Some(class) {
+        let plan = match species {
+            Species::Length(length) => fresh_plan(rt, kind, length)?,
+            Species::View { buffer, byte_offset, length } => {
+                let length = length.map_or(Value::UNDEFINED, |length| int_value(length as i64));
+                buffer_plan(rt, kind, buffer, int_value(byte_offset as i64), length)?
+            }
+        };
+        return alloc_array(rt, class, kind, plan);
+    }
+    let constructor = class.value(rt);
+    let (created, minimum) = match species {
+        Species::Length(length) => (call::call(rt, constructor, &[int_value(length as i64)], Value::NONE)?, Some(length)),
+        Species::View { buffer, byte_offset, length: Some(length) } => {
+            let args = [buffer, int_value(byte_offset as i64), int_value(length as i64)];
+            (call::call(rt, constructor, &args, Value::NONE)?, None)
+        }
+        Species::View { buffer, byte_offset, length: None } => {
+            let args = [buffer, int_value(byte_offset as i64)];
+            (call::call(rt, constructor, &args, Value::NONE)?, None)
+        }
+    };
+    validate_created(rt, created, kind, minimum)
+}
+
+/// Checks a constructed result: a live typed array of the right content type and length.
+fn validate_created(rt: &mut Rt, created: Value, kind: ElemKind, minimum: Option<usize>) -> PyResult<Value> {
+    let Some(array) = typed_array(&created) else {
+        return Err(type_error(rt, "the constructor did not return a TypedArray"));
+    };
+    let Some((_, count)) = array.span() else {
+        return Err(type_error(rt, "Cannot perform Construct on a detached ArrayBuffer"));
+    };
+    if array.kind().is_bigint() != kind.is_bigint() {
+        return Err(type_error(rt, "Content type of the constructed TypedArray does not match"));
+    }
+    if minimum.is_some_and(|minimum| count < minimum) {
+        return Err(type_error(rt, "Derived TypedArray constructor created an array which was too small"));
+    }
+    Ok(created)
+}
+
+/// `TypedArrayCreateFromConstructor(C, «length»)` for `from`/`of`.
+fn create_from_class(rt: &mut Rt, class: Value, length: usize) -> PyResult<Value> {
+    if let Some(ty) = Gc::<Type>::downcast(class)
+        && let Some((kind, true)) = kind_of_class(rt, ty)
+    {
+        let plan = fresh_plan(rt, kind, length)?;
+        return alloc_array(rt, ty, kind, plan);
+    }
+    if !is_callable(rt, class) {
+        return Err(type_error(rt, "this is not a constructor"));
+    }
+    let created = call::call(rt, class, &[int_value(length as i64)], Value::NONE)?;
+    let Some(array) = typed_array(&created) else {
+        return Err(type_error(rt, "the constructor did not return a TypedArray"));
+    };
+    let kind = array.kind();
+    validate_created(rt, created, kind, Some(length))
+}
+
+// ---------------------------------------------------------------------------------------
+// Accessors.
+// ---------------------------------------------------------------------------------------
+
+fn get_buffer(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this_array(rt, &this)?.buffer())
+}
+
+fn get_byte_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    Ok(int_value((array.length() << array.kind().shift()) as i64))
+}
+
+fn get_byte_offset(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(int_value(this_array(rt, &this)?.byte_offset() as i64))
+}
+
+fn get_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(int_value(this_array(rt, &this)?.length() as i64))
+}
+
+// ---------------------------------------------------------------------------------------
+// Prototype methods.
+// ---------------------------------------------------------------------------------------
+
+fn at(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let (_, length) = live(rt, array, "at")?;
+    let relative = to_integer_or_infinity(rt, arg(args, 0))?;
+    let index = if relative >= 0.0 { relative } else { length as f64 + relative };
+    if index < 0.0 || index >= length as f64 {
+        return Ok(Value::UNDEFINED);
+    }
+    array.get(rt, index as usize)
+}
+
+fn copy_within(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "copyWithin")?;
+    let target = relative_index(rt, arg(args, 0), length, 0)?;
+    let start = relative_index(rt, arg(args, 1), length, 0)?;
+    let end = relative_index(rt, arg(args, 2), length, length)?;
+    let count = end.saturating_sub(start).min(length - target);
+    if count > 0 {
+        let (data, current) = live(rt, array, "copyWithin")?;
+        writable(rt, array, "copyWithin")?;
+        let count = count.min(current.saturating_sub(start)).min(current.saturating_sub(target));
+        if count > 0 {
+            let shift = kind.shift();
+            // SAFETY: both ranges lie inside the live span; `copy` allows overlap.
+            unsafe { ptr::copy(data.add(start << shift), data.add(target << shift), count << shift) };
+        }
+    }
+    Ok(this)
+}
+
+/// What a callback scan returns.
+#[derive(Clone, Copy)]
+enum Scan {
+    All,
+    Any,
+    Find,
+    FindIndex,
+    FindLast,
+    FindLastIndex,
+    ForEach,
+}
+
+/// `every`/`some`/`find*`/`forEach`: one callback per element, each read afresh.
+fn scan(rt: &mut Rt, this: Value, args: &[Value], method: &str, mode: Scan) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let (_, length) = live(rt, array, method)?;
+    let callback = callback_arg(rt, args, 0)?;
+    let this_arg = arg(args, 1);
+    let backwards = matches!(mode, Scan::FindLast | Scan::FindLastIndex);
+    for step in 0..length {
+        let index = if backwards { length - 1 - step } else { step };
+        let value = array.get(rt, index)?;
+        let key = int_value(index as i64);
+        let result = call_this(rt, callback, this_arg, &[value, key, this])?;
+        let truthy = js_truthy(result);
+        match mode {
+            Scan::All if !truthy => return Ok(Value::FALSE),
+            Scan::Any if truthy => return Ok(Value::TRUE),
+            Scan::Find | Scan::FindLast if truthy => return Ok(value),
+            Scan::FindIndex | Scan::FindLastIndex if truthy => return Ok(key),
+            _ => {}
+        }
+    }
+    Ok(match mode {
+        Scan::All => Value::TRUE,
+        Scan::Any => Value::FALSE,
+        Scan::Find | Scan::FindLast | Scan::ForEach => Value::UNDEFINED,
+        Scan::FindIndex | Scan::FindLastIndex => int_value(-1),
+    })
+}
+
+fn every(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    scan(rt, this, args, "every", Scan::All)
+}
+
+fn some(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    scan(rt, this, args, "some", Scan::Any)
+}
+
+fn find(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    scan(rt, this, args, "find", Scan::Find)
+}
+
+fn find_index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    scan(rt, this, args, "findIndex", Scan::FindIndex)
+}
+
+fn find_last(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    scan(rt, this, args, "findLast", Scan::FindLast)
+}
+
+fn find_last_index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    scan(rt, this, args, "findLastIndex", Scan::FindLastIndex)
+}
+
+fn for_each(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    scan(rt, this, args, "forEach", Scan::ForEach)
+}
+
+/// Stores `bits` into elements `start..end`.
+fn fill_bits(data: *mut u8, kind: ElemKind, start: usize, end: usize, bits: u64) {
+    if start >= end {
+        return;
+    }
+    if kind.width() == 1 {
+        // SAFETY: the caller passes a range inside the live, writable span.
+        unsafe { data.add(start).write_bytes(bits as u8, end - start) };
+        return;
+    }
+    for index in start..end {
+        // SAFETY: as above.
+        unsafe { write(data, kind, index, bits) };
+    }
+}
+
+fn fill(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "fill")?;
+    let bits = element::encode(rt, kind, arg(args, 0))?;
+    let start = relative_index(rt, arg(args, 1), length, 0)?;
+    let end = relative_index(rt, arg(args, 2), length, length)?;
+    let (data, current) = live(rt, array, "fill")?;
+    writable(rt, array, "fill")?;
+    fill_bits(data, kind, start, end.min(current), bits);
+    Ok(this)
+}
+
+fn filter(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "filter")?;
+    let callback = callback_arg(rt, args, 0)?;
+    let this_arg = arg(args, 1);
+    let kept = list::with_capacity(rt, 0)?;
+    for index in 0..length {
+        let value = array.get(rt, index)?;
+        let key = int_value(index as i64);
+        let result = call_this(rt, callback, this_arg, &[value, key, this])?;
+        if js_truthy(result) {
+            list::append(rt, kept, value)?;
+        }
+    }
+    let count = list::len(kept);
+    let created = species_create(rt, this, kind, Species::Length(count))?;
+    let target = typed_array(&created).expect("validated typed array");
+    for index in 0..count {
+        let value = list::item_at(kept, index).unwrap_or(Value::UNDEFINED);
+        target.set(rt, index, value)?;
+    }
+    Ok(created)
+}
+
+/// Which index search runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Includes,
+    IndexOf,
+    LastIndexOf,
+}
+
+/// A search value in the representation elements compare against.
+enum Needle {
+    Number(f64),
+    Integer(i128),
+}
+
+impl Needle {
+    /// The needle for `value`; `None` when no element can match (other types, or `NaN`
+    /// outside `includes`).
+    fn of(kind: ElemKind, value: Value, same_value_zero: bool) -> Option<Self> {
+        if kind.is_bigint() {
+            return objects::int::small(super::super::bigint::integer(value)?).map(Self::Integer);
+        }
+        let number = number_of(value)?;
+        if number.is_nan() && !same_value_zero {
+            return None;
+        }
+        Some(Self::Number(number))
+    }
+
+    fn matches(&self, kind: ElemKind, bits: u64) -> bool {
+        match *self {
+            Self::Integer(integer) => element::integer(kind, bits) == integer,
+            Self::Number(number) => {
+                let item = element::number(kind, bits);
+                if number.is_nan() { item.is_nan() } else { item == number }
+            }
+        }
+    }
+
+    /// The byte to look for in a width-1 array, when the needle is one.
+    fn byte(&self, kind: ElemKind) -> Option<u8> {
+        let Self::Number(number) = *self else {
+            return None;
+        };
+        if number.fract() != 0.0 {
+            return None;
+        }
+        match kind {
+            ElemKind::I8 if (-128.0..=127.0).contains(&number) => Some(number as i8 as u8),
+            ElemKind::U8 | ElemKind::U8Clamped if (0.0..=255.0).contains(&number) => Some(number as u8),
+            _ => None,
+        }
+    }
+}
+
+/// `includes`/`indexOf`/`lastIndexOf`.
+fn index_search(rt: &mut Rt, this: Value, args: &[Value], mode: Search) -> PyResult<Value> {
+    let method = match mode {
+        Search::Includes => "includes",
+        Search::IndexOf => "indexOf",
+        Search::LastIndexOf => "lastIndexOf",
+    };
+    let not_found = if mode == Search::Includes { Value::FALSE } else { int_value(-1) };
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, method)?;
+    if length == 0 {
+        return Ok(not_found);
+    }
+    let search = arg(args, 0);
+    let (start, end) = if mode == Search::LastIndexOf {
+        let from = if args.len() > 1 { to_integer_or_infinity(rt, args[1])? } else { length as f64 - 1.0 };
+        let last = if from >= 0.0 { from.min(length as f64 - 1.0) } else { length as f64 + from };
+        if last < 0.0 {
+            return Ok(not_found);
+        }
+        (0, last as usize + 1)
+    } else {
+        let from = to_integer_or_infinity(rt, arg(args, 1))?;
+        let first = if from >= 0.0 { from } else { (length as f64 + from).max(0.0) };
+        if first >= length as f64 {
+            return Ok(not_found);
+        }
+        (first as usize, length)
+    };
+    let span = array.span();
+    let current = span.map_or(0, |(_, count)| count);
+    if mode == Search::Includes && search.is_undefined() && end > current.max(start) {
+        return Ok(Value::TRUE);
+    }
+    let Some((data, _)) = span else {
+        return Ok(not_found);
+    };
+    let Some(needle) = Needle::of(kind, search, mode == Search::Includes) else {
+        return Ok(not_found);
+    };
+    let limit = end.min(current);
+    if start >= limit {
+        return Ok(not_found);
+    }
+    let found = if let Some(byte) = needle.byte(kind) {
+        // SAFETY: `start..limit` lies inside the live span; no guest code runs while the
+        // slice exists.
+        let bytes = unsafe { slice::from_raw_parts(data.add(start), limit - start) };
+        let position = if mode == Search::LastIndexOf {
+            bytes.iter().rposition(|&item| item == byte)
+        } else {
+            bytes.iter().position(|&item| item == byte)
+        };
+        position.map(|offset| start + offset)
+    } else if mode == Search::LastIndexOf {
+        // SAFETY: every probed index is below `limit`, inside the live span.
+        (start..limit).rev().find(|&index| needle.matches(kind, unsafe { read(data, kind, index) }))
+    } else {
+        // SAFETY: as above.
+        (start..limit).find(|&index| needle.matches(kind, unsafe { read(data, kind, index) }))
+    };
+    Ok(match (found, mode) {
+        (Some(_), Search::Includes) => Value::TRUE,
+        (Some(index), _) => int_value(index as i64),
+        (None, _) => not_found,
+    })
+}
+
+fn includes(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    index_search(rt, this, args, Search::Includes)
+}
+
+fn index_of(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    index_search(rt, this, args, Search::IndexOf)
+}
+
+fn last_index_of(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    index_search(rt, this, args, Search::LastIndexOf)
+}
+
+/// Appends the `ToString` of an element.
+fn push_element(out: &mut String, kind: ElemKind, bits: u64) {
+    if kind.is_float() {
+        out.push_str(&number_to_text(element::number(kind, bits)));
+    } else {
+        let _ = write!(out, "{}", element::integer(kind, bits));
+    }
+}
+
+/// The elements joined by `separator`; out-of-bounds positions are empty.
+fn join_elements(rt: &mut Rt, array: &JsTypedArray, length: usize, separator: &str) -> PyResult<Value> {
+    let kind = array.kind();
+    let span = array.span();
+    let mut out = String::new();
+    for index in 0..length {
+        if index > 0 {
+            out.push_str(separator);
+        }
+        if let Some((data, count)) = span
+            && index < count
+        {
+            // SAFETY: `index < count` inside the live span.
+            push_element(&mut out, kind, unsafe { read(data, kind, index) });
+        }
+    }
+    new_str(rt, &out)
+}
+
+fn join(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let (_, length) = live(rt, array, "join")?;
+    let separator = arg(args, 0);
+    let separator = if separator.is_undefined() { ",".to_owned() } else { to_text(rt, separator)? };
+    join_elements(rt, array, length, &separator)
+}
+
+fn to_string(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let length = array.length();
+    join_elements(rt, array, length, ",")
+}
+
+fn map(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "map")?;
+    let callback = callback_arg(rt, args, 0)?;
+    let this_arg = arg(args, 1);
+    let created = species_create(rt, this, kind, Species::Length(length))?;
+    let target = typed_array(&created).expect("validated typed array");
+    for index in 0..length {
+        let value = array.get(rt, index)?;
+        let key = int_value(index as i64);
+        let mapped = call_this(rt, callback, this_arg, &[value, key, this])?;
+        target.set(rt, index, mapped)?;
+    }
+    Ok(created)
+}
+
+/// `reduce`/`reduceRight`.
+fn fold(rt: &mut Rt, this: Value, args: &[Value], right: bool) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let (_, length) = live(rt, array, if right { "reduceRight" } else { "reduce" })?;
+    let callback = callback_arg(rt, args, 0)?;
+    let at = |step: usize| if right { length - 1 - step } else { step };
+    let mut step = 0;
+    let mut accumulator = if args.len() > 1 {
+        args[1]
+    } else {
+        if length == 0 {
+            return Err(type_error(rt, "Reduce of empty array with no initial value"));
+        }
+        step = 1;
+        array.get(rt, at(0))?
+    };
+    while step < length {
+        let index = at(step);
+        let value = array.get(rt, index)?;
+        let key = int_value(index as i64);
+        accumulator = call_this(rt, callback, Value::UNDEFINED, &[accumulator, value, key, this])?;
+        step += 1;
+    }
+    Ok(accumulator)
+}
+
+fn reduce(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    fold(rt, this, args, false)
+}
+
+fn reduce_right(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    fold(rt, this, args, true)
+}
+
+/// Reverses `length` elements in place.
+fn reverse_in_place(data: *mut u8, kind: ElemKind, length: usize) {
+    let width = kind.width();
+    let (mut low, mut high) = (0, length);
+    while low + 1 < high {
+        high -= 1;
+        // SAFETY: `low < high < length`: two distinct elements of the live span.
+        unsafe { ptr::swap_nonoverlapping(data.add(low * width), data.add(high * width), width) };
+        low += 1;
+    }
+}
+
+fn reverse(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (data, length) = live(rt, array, "reverse")?;
+    writable(rt, array, "reverse")?;
+    reverse_in_place(data, kind, length);
+    Ok(this)
+}
+
+/// `set(source, offset)`.
+fn set(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let source = arg(args, 0);
+    let offset = to_integer_or_infinity(rt, arg(args, 1))?;
+    if offset < 0.0 {
+        return Err(range_error(rt, "offset is out of bounds"));
+    }
+    if let Some(from) = typed_array(&source) {
+        let source_kind = from.kind();
+        let Some((dst, target_length)) = array.span() else {
+            return Err(type_error(rt, "Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer"));
+        };
+        let Some((src, source_length)) = from.span() else {
+            return Err(type_error(rt, "Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer"));
+        };
+        if offset + source_length as f64 > target_length as f64 {
+            return Err(range_error(rt, "offset is out of bounds"));
+        }
+        if source_kind.is_bigint() != kind.is_bigint() {
+            return Err(type_error(rt, "Cannot mix BigInt and other types, use explicit conversions"));
+        }
+        writable(rt, array, "set")?;
+        let dst = dst.wrapping_add((offset as usize) << kind.shift());
+        copy_converted(source_kind, src, kind, dst, source_length);
+        return Ok(Value::UNDEFINED);
+    }
+    let (_, target_length) = live(rt, array, "set")?;
+    writable(rt, array, "set")?;
+    if is_python_bytes(rt, source) {
+        let count = objects::bytes::len(source).unwrap_or(0);
+        if offset + count as f64 > target_length as f64 {
+            return Err(range_error(rt, "offset is out of bounds"));
+        }
+        let offset = offset as usize;
+        // Raw spans only: the bytearray may be the very storage of this array
+        // (`ArrayBuffer.fromBuffer(bytearray)`), so no slice of it may coexist with writes.
+        buffer::with_contiguous_export(rt, source, |_, span| {
+            if let Some((data, current)) = array.span() {
+                let count = span.len().min(current.saturating_sub(offset));
+                copy_converted(ElemKind::U8, span.cast::<u8>(), kind, data.wrapping_add(offset << kind.shift()), count);
+            }
+            Ok(())
+        })?;
+        return Ok(Value::UNDEFINED);
+    }
+    if source.is_undefined() || source.is_none() {
+        return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    let items = Gc::<List>::exact(source);
+    let count = match items {
+        Some(items) => list::len(items),
+        None => length_of(rt, source)?,
+    };
+    if offset + count as f64 > target_length as f64 {
+        return Err(range_error(rt, "offset is out of bounds"));
+    }
+    let offset = offset as usize;
+    for index in 0..count {
+        let value = match items {
+            Some(items) => list::item_at(items, index).unwrap_or(Value::UNDEFINED),
+            None => item_of(rt, source, index)?,
+        };
+        let bits = element::encode(rt, kind, value)?;
+        array.store(rt, offset + index, bits)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn slice(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "slice")?;
+    let start = relative_index(rt, arg(args, 0), length, 0)?;
+    let end = relative_index(rt, arg(args, 1), length, length)?;
+    let count = end.saturating_sub(start);
+    let created = species_create(rt, this, kind, Species::Length(count))?;
+    if count > 0 {
+        let (src, current) = live(rt, array, "slice")?;
+        let count = end.min(current).saturating_sub(start);
+        let target = typed_array(&created).expect("validated typed array");
+        if let Some((dst, target_length)) = target.span() {
+            writable(rt, target, "slice")?;
+            let src = src.wrapping_add(start << kind.shift());
+            copy_converted(kind, src, target.kind(), dst, count.min(target_length));
+        }
+    }
+    Ok(created)
+}
+
+/// The default sort order: numeric, `-0` before `+0`, `NaN` last.
+pub(super) fn default_order(kind: ElemKind, a: u64, b: u64) -> Ordering {
+    if kind.is_float() {
+        let (x, y) = (element::number(kind, a), element::number(kind, b));
+        match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => x.total_cmp(&y),
+        }
+    } else {
+        element::integer(kind, a).cmp(&element::integer(kind, b))
+    }
+}
+
+/// A stable bottom-up merge sort whose comparator may fail and may be inconsistent (a user
+/// function): it never panics, and stops at the first error.
+pub(super) fn merge_sort(items: &mut Vec<u64>, mut compare: impl FnMut(u64, u64) -> PyResult<f64>) -> PyResult<()> {
+    let length = items.len();
+    let mut merged = vec![0_u64; length];
+    let mut width = 1;
+    while width < length {
+        let mut start = 0;
+        while start < length {
+            let middle = (start + width).min(length);
+            let end = (start + 2 * width).min(length);
+            let (mut left, mut right, mut out) = (start, middle, start);
+            while left < middle && right < end {
+                let order = compare(items[left], items[right])?;
+                if order > 0.0 {
+                    merged[out] = items[right];
+                    right += 1;
+                } else {
+                    merged[out] = items[left];
+                    left += 1;
+                }
+                out += 1;
+            }
+            merged[out..out + (middle - left)].copy_from_slice(&items[left..middle]);
+            out += middle - left;
+            merged[out..out + (end - right)].copy_from_slice(&items[right..end]);
+            start = end;
+        }
+        core::mem::swap(items, &mut merged);
+        width *= 2;
+    }
+    Ok(())
+}
+
+/// Sorts element bits by the default order or a user comparator (`undefined` for none).
+fn sort_bits(rt: &mut Rt, kind: ElemKind, bits: &mut Vec<u64>, comparator: Value) -> PyResult<()> {
+    if comparator.is_undefined() {
+        bits.sort_by(|a, b| default_order(kind, *a, *b));
+        return Ok(());
+    }
+    merge_sort(bits, |a, b| {
+        let x = element::decode(rt, kind, a)?;
+        let y = element::decode(rt, kind, b)?;
+        let result = call_this(rt, comparator, Value::UNDEFINED, &[x, y])?;
+        js_to_number(rt, result)
+    })
+}
+
+/// The comparator argument (`undefined` or a function).
+fn comparator_arg(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+    let comparator = arg(args, 0);
+    if !comparator.is_undefined() && !is_callable(rt, comparator) {
+        return Err(type_error(rt, "The comparison function must be either a function or undefined"));
+    }
+    Ok(comparator)
+}
+
+/// The bits of the first `length` elements (positions now out of bounds read as zero bits).
+fn snapshot(array: &JsTypedArray, length: usize) -> Vec<u64> {
+    let kind = array.kind();
+    let mut bits = vec![0_u64; length];
+    if let Some((data, current)) = array.span() {
+        for (index, slot) in bits.iter_mut().enumerate().take(current) {
+            // SAFETY: `index < current` inside the live span.
+            *slot = unsafe { read(data, kind, index) };
+        }
+    }
+    bits
+}
+
+/// Writes sorted bits back into whatever part of the span is still live.
+fn write_back(array: &JsTypedArray, bits: &[u64]) {
+    let kind = array.kind();
+    if let Some((data, current)) = array.span() {
+        for (index, &item) in bits.iter().enumerate().take(current) {
+            // SAFETY: `index < current` inside the live, writable span.
+            unsafe { write(data, kind, index, item) };
+        }
+    }
+}
+
+fn sort(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let comparator = comparator_arg(rt, args)?;
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "sort")?;
+    writable(rt, array, "sort")?;
+    let mut bits = snapshot(array, length);
+    sort_bits(rt, kind, &mut bits, comparator)?;
+    write_back(array, &bits);
+    Ok(this)
+}
+
+fn subarray(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let buffer = array.buffer();
+    let source_length = array.length();
+    let begin = relative_index(rt, arg(args, 0), source_length, 0)?;
+    let end = arg(args, 1);
+    let length = if array.core.is_tracking() && end.is_undefined() {
+        None
+    } else {
+        let end = relative_index(rt, end, source_length, source_length)?;
+        Some(end.saturating_sub(begin))
+    };
+    let byte_offset = array.core.byte_offset.get() + (begin << kind.shift());
+    species_create(rt, this, kind, Species::View { buffer, byte_offset, length })
+}
+
+fn to_reversed(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "toReversed")?;
+    let created = create_same(rt, kind, length)?;
+    let target = typed_array(&created).expect("fresh typed array");
+    if let (Some((src, current)), Some((dst, _))) = (array.span(), target.span()) {
+        for index in 0..length {
+            let from = length - 1 - index;
+            if from < current {
+                // SAFETY: `from < current` in the source span, `index < length` in the
+                // fresh one; distinct allocations.
+                unsafe { write(dst, kind, index, read(src, kind, from)) };
+            }
+        }
+    }
+    Ok(created)
+}
+
+fn to_sorted(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let comparator = comparator_arg(rt, args)?;
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "toSorted")?;
+    let created = create_same(rt, kind, length)?;
+    let mut bits = snapshot(array, length);
+    sort_bits(rt, kind, &mut bits, comparator)?;
+    write_back(typed_array(&created).expect("fresh typed array"), &bits);
+    Ok(created)
+}
+
+fn with(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let (_, length) = live(rt, array, "with")?;
+    let relative = to_integer_or_infinity(rt, arg(args, 0))?;
+    let index = if relative >= 0.0 { relative } else { length as f64 + relative };
+    let bits = element::encode(rt, kind, arg(args, 1))?;
+    if !(index >= 0.0 && index < array.length() as f64) {
+        return Err(range_error(rt, "Invalid typed array index"));
+    }
+    let created = create_same(rt, kind, length)?;
+    let target = typed_array(&created).expect("fresh typed array");
+    if let (Some((src, current)), Some((dst, _))) = (array.span(), target.span()) {
+        copy_converted(kind, src, kind, dst, current.min(length));
+    }
+    target.store(rt, index as usize, bits)?;
+    Ok(created)
+}
+
+fn entries(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    new_iterator(rt, this, ITERATE_ENTRIES, "entries")
+}
+
+fn keys(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    new_iterator(rt, this, ITERATE_KEYS, "keys")
+}
+
+fn values(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    new_iterator(rt, this, ITERATE_VALUES, "values")
+}
+
+/// `TypedArray.from(source, mapFn?, thisArg?)`.
+fn from(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
+    let source = arg(args, 0);
+    let map_fn = arg(args, 1);
+    let this_arg = arg(args, 2);
+    let mapping = !map_fn.is_undefined();
+    if mapping && !is_callable(rt, map_fn) {
+        return Err(type_error(rt, "TypedArray.from: the mapping function is not a function"));
+    }
+    if !mapping && let Some(src) = typed_array(&source) {
+        let (source_kind, count) = (src.kind(), src.length());
+        let created = create_from_class(rt, class, count)?;
+        let target = typed_array(&created).expect("validated typed array");
+        if source_kind.is_bigint() != target.kind().is_bigint() {
+            return Err(type_error(rt, "Cannot mix BigInt and other types, use explicit conversions"));
+        }
+        if let (Some((src_data, current)), Some((dst, _))) = (src.span(), target.span()) {
+            writable(rt, target, "from")?;
+            copy_converted(source_kind, src_data, target.kind(), dst, count.min(current));
+        }
+        return Ok(created);
+    }
+    let items = if let Some(items) = Gc::<List>::exact(source) {
+        items
+    } else if is_iterable(rt, source) {
+        collect(rt, source)?
+    } else {
+        if source.is_undefined() || source.is_none() {
+            return Err(type_error(rt, "Cannot convert undefined or null to object"));
+        }
+        let count = length_of(rt, source)?;
+        let collected = list::with_capacity(rt, count)?;
+        for index in 0..count {
+            let value = item_of(rt, source, index)?;
+            list::append(rt, collected, value)?;
+        }
+        collected
+    };
+    let count = list::len(items);
+    let created = create_from_class(rt, class, count)?;
+    let target = typed_array(&created).expect("validated typed array");
+    for index in 0..count {
+        let mut value = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
+        if mapping {
+            value = call_this(rt, map_fn, this_arg, &[value, int_value(index as i64)])?;
+        }
+        target.set(rt, index, value)?;
+    }
+    Ok(created)
+}
+
+/// `TypedArray.of(...items)`.
+fn of(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
+    let created = create_from_class(rt, class, args.len())?;
+    let target = typed_array(&created).expect("validated typed array");
+    for (index, &value) in args.iter().enumerate() {
+        target.set(rt, index, value)?;
+    }
+    Ok(created)
+}
+
+// ---------------------------------------------------------------------------------------
+// Python protocol.
+// ---------------------------------------------------------------------------------------
+
+fn py_len(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(int_value(this_array(rt, &this)?.length() as i64))
+}
+
+fn py_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    new_iterator(rt, this, ITERATE_VALUES, "values")
+}
+
+/// A Python sequence index (negative from the end) checked against the current length.
+fn py_index(rt: &mut Rt, array: &JsTypedArray, key: Value) -> PyResult<usize> {
+    let index = number::index_isize(rt, key, Some(Exc::IndexError))?;
+    let length = array.length();
+    let index = if index < 0 { index + length as isize } else { index };
+    usize::try_from(index)
+        .ok()
+        .filter(|&index| index < length)
+        .ok_or_else(|| rt.raise(Exc::IndexError, "typed array index out of range"))
+}
+
+fn py_getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let index = py_index(rt, array, key)?;
+    array.get(rt, index)
+}
+
+fn py_setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let index = py_index(rt, array, args[0])?;
+    array.set(rt, index, args[1])?;
+    Ok(Value::NONE)
+}
+
+/// `Uint8Array(3) [1, 2, 3]`, as Node shows it (at most 100 elements).
+fn py_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    let kind = array.kind();
+    let class = rt.type_of(this).display_name().to_string();
+    let length = array.length();
+    let mut text = format!("{class}({length}) [");
+    if let Some((data, count)) = array.span() {
+        let shown = count.min(100);
+        for index in 0..shown {
+            text.push_str(if index == 0 { " " } else { ", " });
+            // SAFETY: `index < count` inside the live span.
+            push_element(&mut text, kind, unsafe { read(data, kind, index) });
+            if kind.is_bigint() {
+                text.push('n');
+            }
+        }
+        if count > shown {
+            let _ = write!(text, ", ... {} more item{}", count - shown, if count - shown == 1 { "" } else { "s" });
+        }
+        if count > 0 {
+            text.push(' ');
+        }
+    }
+    text.push(']');
+    new_str(rt, &text)
+}
+
+/// The Python export: the live elements with their `struct` format, pinned by a lease on
+/// the buffer's cell.
+///
+/// # Safety
+/// Called only by the buffer protocol, as [`BufferProcs::get`].
+unsafe fn export(rt: &mut Rt, this: Value, _flags: BufferFlags) -> PyResult<BufferExport> {
+    let Some(array) = typed_array(&this) else {
+        return Err(type_error(rt, "a bytes-like object is required"));
+    };
+    let kind = array.kind();
+    let Some((data, count)) = array.span() else {
+        return Err(type_error(rt, "Cannot export a typed array whose ArrayBuffer is detached"));
+    };
+    let access = if array.core.is_readonly() { BufferAccess::ReadOnly } else { BufferAccess::Writable };
+    let lease = CellLease::acquire(array.core.cell.rc());
+    // SAFETY: as for the `ArrayBuffer` export: the lease pins the cell's storage, which is
+    // not freed or moved while an export is counted; `count` whole elements of `kind`'s
+    // format lie at `data`.
+    Ok(unsafe { BufferExport::contiguous_1d(data, count << kind.shift(), kind.format(), kind.width(), access, Some(lease)) })
+}
+
+static PROCS: BufferProcs = BufferProcs::new(export);
+
+// ---------------------------------------------------------------------------------------
+// Iterators.
+// ---------------------------------------------------------------------------------------
+
+/// Iterator kind: indices.
+const ITERATE_KEYS: u8 = 0;
+/// Iterator kind: elements.
+const ITERATE_VALUES: u8 = 1;
+/// Iterator kind: `[index, element]` pairs.
+const ITERATE_ENTRIES: u8 = 2;
+
+/// The payload of a typed array iterator: live (reads the current length on every step).
+struct ArrayIterator {
+    /// The array, or `undefined` once exhausted.
+    array: core::cell::Cell<Value>,
+    index: core::cell::Cell<usize>,
+    kind: u8,
+}
+
+// SAFETY: the one GC edge is traced; it is only replaced by the immediate `undefined`.
+unsafe impl native::NativeObject for ArrayIterator {
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        tracer.value(self.array.get());
+    }
+}
+
+static ITERATOR_METHODS: &[MethodDef] = &[
+    MethodDef::method("__iter__", NativeFn::NoArgs(iterator_self)),
+    MethodDef::method("__next__", NativeFn::NoArgs(iterator_dunder_next)),
+    MethodDef::method("next", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: iterator_next }),
+];
+
+fn new_iterator(rt: &mut Rt, this: Value, kind: u8, method: &str) -> PyResult<Value> {
+    let array = this_array(rt, &this)?;
+    live(rt, array, method)?;
+    let class = registered(rt, &JS_TYPED_ARRAY_ITERATOR_TYPE)?;
+    native::alloc(
+        rt,
+        class,
+        ArrayIterator { array: core::cell::Cell::new(this), index: core::cell::Cell::new(0), kind },
+    )
+}
+
+fn iterator_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+/// The next item, `None` once exhausted.
+fn iterator_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    let Some(state) = native::get::<ArrayIterator>(&this) else {
+        return Err(type_error(rt, "next method called on incompatible receiver"));
+    };
+    let array_value = state.array.get();
+    let Some(array) = typed_array(&array_value) else {
+        return Ok(None);
+    };
+    let Some((_, length)) = array.span() else {
+        return Err(type_error(rt, "Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer"));
+    };
+    let index = state.index.get();
+    if index >= length {
+        state.array.set(Value::UNDEFINED);
+        return Ok(None);
+    }
+    state.index.set(index + 1);
+    let key = int_value(index as i64);
+    match state.kind {
+        ITERATE_KEYS => Ok(Some(key)),
+        ITERATE_VALUES => array.get(rt, index).map(Some),
+        _ => {
+            let value = array.get(rt, index)?;
+            list::from_slice(rt, &[key, value]).map(Some)
+        }
+    }
+}
+
+fn iterator_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    match iterator_step(rt, this)? {
+        Some(item) => Ok(item),
+        None => Err(rt.raise(Exc::StopIteration, ErrArg::Empty)),
+    }
+}
+
+/// JS `next()`: `{ value, done }`.
+fn iterator_next(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    let item = iterator_step(rt, this)?;
+    let result = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(result).expect("fresh dict");
+    let value_key = name(rt, "value")?;
+    dict::setitem(rt, storage, value_key, item.unwrap_or(Value::UNDEFINED))?;
+    let done_key = name(rt, "done")?;
+    dict::setitem(rt, storage, done_key, Value::from_bool(item.is_none()))?;
+    Ok(result)
+}

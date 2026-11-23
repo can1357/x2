@@ -14,14 +14,16 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, cal
 
 use super::collections::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
-    function_text, is_js_space, is_primitive, lookup_array_index as indexed_item, number_to_string as decimal_number_string,
-    number_to_text, resize_list, same_value_zero, set_index, to_text,
+    function_text, get_prop, is_js_space, is_primitive, lookup_array_index as indexed_item,
+    number_to_string as decimal_number_string, number_to_text, resize_list, same_value_zero, set_index,
+    to_text,
 };
 use super::{
     JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY, add_natives, arg, call_this, from_utf16, int_value,
     is_callable, js_compare_lt, js_strict_eq, js_to_number, js_to_string, js_truthy, new_str,
-    number_value, put, range_error, registered, type_error, type_rt, utf16_units, vm_of, TypeKey,
+    number_value, put, range_error, registered, rust_text, type_error, type_rt, utf16_units, vm_of,
+    TypeKey,
 };
 use crate::state::VmThread;
 
@@ -32,6 +34,9 @@ const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<
 
 /// Whether `def` is one of the prototype methods (they take `this` first).
 pub fn takes_this(def: &MethodDef) -> bool {
+    if super::promise::takes_this(def) {
+        return true;
+    }
     let def = core::ptr::from_ref(def);
     [
         ARRAY_METHODS,
@@ -1350,6 +1355,12 @@ pub(super) static OBJECT_METHODS: &[MethodDef] = &[
 
 /// Whether `obj` has the own property `key`.
 pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
+    if super::symbols::is_symbol(rt, key) {
+        return match super::symbols::own_dict(rt, obj) {
+            Some(storage) => Ok(dict::lookup(rt, storage, key)?.is_some()),
+            None => Ok(false),
+        };
+    }
     if let Some(has) = super::typed_array::has_property(rt, obj, key, true)? {
         return Ok(has);
     }
@@ -1360,8 +1371,11 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     if let Some(items) = Gc::<List>::downcast(obj) {
         return has_array_own(rt, items, key, true);
     }
-    let keys = super::own_keys(rt, obj)?;
     let text = js_to_string(rt, key)?;
+    if super::resource::own_field(rt, obj, text).is_some() {
+        return Ok(true);
+    }
+    let keys = super::own_keys(rt, obj)?;
     Ok((0..list::len(keys)).any(|i| js_strict_eq(item(keys, i), text)))
 }
 
@@ -1407,12 +1421,24 @@ fn object_is_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 
 fn object_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let this = args[0];
+    if !this.is_none() && !this.is_undefined() {
+        let key = super::symbols::to_string_tag(rt);
+        if let Some(tag) = Gc::<Str>::exact(get_prop(rt, this, key)?) {
+            return new_str(rt, &format!("[object {}]", rust_text(tag)));
+        }
+    }
     let tag = if this.is_undefined() {
         "Undefined"
     } else if this.is_none() {
         "Null"
     } else if this.is_list() {
         "Array"
+    } else if super::arguments::items(rt, this).is_some() {
+        "Arguments"
+    } else if super::bigint::integer(this).is_some() {
+        "BigInt"
+    } else if super::symbols::is_symbol(rt, this) {
+        "Symbol"
     } else if this.is_str() {
         "String"
     } else if this.is_int() || this.is_float() {

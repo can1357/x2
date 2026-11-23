@@ -1,0 +1,811 @@
+//! `JavaScript` async functions, `await`, async generators and `for await` iterators.
+//!
+//! A JS `async function` is an ordinary resumable [`GenKind::Coroutine`] whose code carries
+//! `CodeFlags::JS`. `call::make_generator` hands it to `start_async_function` right after
+//! binding: the body runs synchronously up to its first `await` and the call returns its
+//! driver **promise**. Every later resumption is a promise job ([`step`]). Python
+//! `async def` never reaches this module: its call still returns an unstarted coroutine.
+//!
+//! An `await` in JS code is `JsAwait(x)` (the promise of `x`, [`to_promise`]) followed by the
+//! ordinary `SEND`/`YIELD_DELEGATED` loop whose first sent value is `undefined`; the
+//! `JsPromise` send step answers `undefined` by yielding itself, which suspends the frame for
+//! at least one job even on a settled promise, as JS requires. The driver subscribes to the
+//! yielded promise and resumes the frame with `None` once it settles; the promise's send step
+//! then returns the value or raises the reason at the `SEND`.
+//!
+//! A JS `async function*` is wrapped in a [`JS_ASYNC_GENERATOR_TYPE`] instance: its raw
+//! async generator is stepped only by this driver (never by Python's `asend` machinery), and
+//! both the JS view (`next`/`return`/`throw`, promises of `{ value, done }`) and the Python
+//! view (`__anext__`/`asend`/`athrow`/`aclose`, promises Python can await) queue requests on
+//! it. Frames compiled from JS are therefore only ever resumed by this driver.
+
+use abi::Value;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::typeobj::Type;
+use objects::{
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, TypeFlags, attribute,
+    call, container, descr, instance, mro, number, tuple, typeops,
+};
+
+use super::promise::{self, PromiseState};
+use super::{
+    JS_THROWN_VALUE_TYPE, arg, host, host_asyncio, is_js_instance, name, put, registered,
+    type_error, vm_of,
+};
+use crate::coro;
+use crate::generator::{self, AnyGen, GenKind, Sent};
+use crate::registry::TypeKey;
+use crate::state::VmThread;
+use compiler::Intrinsic;
+
+/// The wrapper of a JS `async function*` object.
+pub static JS_ASYNC_GENERATOR_TYPE: TypeKey = TypeKey::new("js.AsyncGenerator");
+/// `JsReturnSignal`: the `BaseException` an async generator's `return(v)` raises at its
+/// `yield`, so `finally` blocks run and JS `catch` cannot swallow it.
+pub static JS_RETURN_SIGNAL_TYPE: TypeKey = TypeKey::new("js.ReturnSignal");
+/// The `for await` adapter over a synchronous iterator.
+pub static JS_ASYNC_FROM_SYNC_TYPE: TypeKey = TypeKey::new("js.AsyncFromSyncIterator");
+
+/// `JsAsyncGenerator` fields: the raw async generator.
+const AG: u32 = 0;
+/// The pending requests, flattened `[kind, value, promise, …]`, oldest first.
+const QUEUE: u32 = 1;
+/// The life-cycle state (`START` … `DONE`).
+const STATE: u32 = 2;
+/// The promise a completed generator's `return(v)` awaits (`AWAIT_RETURN`).
+const AWAITING: u32 = 3;
+/// Number of `JsAsyncGenerator` fields.
+const AG_FIELDS: u16 = 4;
+
+/// Not started: no instruction ran.
+const START: i64 = 0;
+/// Suspended at a `yield` (an item was delivered).
+const YIELDED: i64 = 1;
+/// Serving a request: running, or suspended inside an `await`.
+const EXEC: i64 = 2;
+/// Completed and awaiting the operand of a `return(v)` request.
+const AWAIT_RETURN: i64 = 3;
+/// Completed.
+const DONE: i64 = 4;
+
+/// Request kinds; [`PY_VIEW`] marks a request from the Python view.
+const NEXT: i64 = 0;
+/// `return(v)` / `aclose()`.
+const RETURN: i64 = 1;
+/// `throw(e)` / `athrow(e)`.
+const THROW: i64 = 2;
+/// The request settles the Python way: the item itself, `StopAsyncIteration` at the end.
+const PY_VIEW: i64 = 4;
+
+/// The carried value of a `JsReturnSignal`.
+const SIGNAL_VALUE: u32 = 0;
+/// The iterator of a `JsAsyncFromSyncIterator`.
+const SYNC_ITER: u32 = 0;
+
+/// How a driver resumes the frame it drives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StepInput {
+    /// Continue with this value at the suspension point.
+    Send(Value),
+    /// Raise this exception instance at the suspension point.
+    Throw(Value),
+}
+
+/// Creates the async generator wrapper, `JsReturnSignal` and the sync-iterator adapter, and
+/// installs the `JsAwait`, `JsGetAsyncIterator` and `JsImportAsync` intrinsics. Runs after
+/// `promise::install` from `ensure_installed`.
+///
+/// # Errors
+/// Propagates type-creation and allocation failures.
+pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
+    for (key, type_name, base, fields, methods) in [
+        (
+            &JS_ASYNC_GENERATOR_TYPE,
+            "AsyncGenerator",
+            BuiltinType::Object,
+            AG_FIELDS,
+            ASYNC_GENERATOR_METHODS,
+        ),
+        (&JS_RETURN_SIGNAL_TYPE, "JsReturnSignal", BuiltinType::BaseException, 1, &[][..]),
+        (
+            &JS_ASYNC_FROM_SYNC_TYPE,
+            "AsyncFromSyncIterator",
+            BuiltinType::Object,
+            1,
+            ASYNC_FROM_SYNC_METHODS,
+        ),
+    ] {
+        let base = vm.rt.ty(base);
+        let mut layout = base.layout();
+        layout.fields += fields;
+        let ty = typeops::new_static_type(
+            &mut vm.rt,
+            &typeops::StaticTypeSpec {
+                name: type_name,
+                module: "js",
+                doc: None,
+                layout,
+                flags: TypeFlags::NONE,
+                methods,
+            },
+            &[base],
+        )?;
+        vm.register_type(key, ty);
+    }
+    for (id, def) in [
+        (Intrinsic::JsAwait, &JS_AWAIT),
+        (Intrinsic::JsGetAsyncIterator, &JS_GET_ASYNC_ITERATOR),
+        (Intrinsic::JsImportAsync, &JS_IMPORT_ASYNC),
+    ] {
+        let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
+        vm.set_intrinsic(id, value);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Eager start and the driver.
+// ---------------------------------------------------------------------------------------
+
+/// What a call of a resumable JS function returns once `object` is bound: a coroutine runs
+/// to its first suspension and gives its driver promise; an async generator gives its
+/// wrapper; a sync generator is returned as is.
+///
+/// # Errors
+/// Only allocation failures and uncatchable exceptions (`KeyboardInterrupt`, `SystemExit`)
+/// escape: anything the body throws rejects the promise.
+pub(crate) fn finish_js_resumable(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
+    match object.kind() {
+        GenKind::Coroutine => start_async_function(vm, object),
+        GenKind::AsyncGenerator => wrap_async_generator(vm, object),
+        GenKind::Generator => Ok(object.value()),
+    }
+}
+
+/// Starts the JS async function `object`: a pending promise drives it, and the body runs
+/// synchronously up to its first `await`, `return` or `throw`.
+fn start_async_function(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
+    let driver = promise::new_promise(vm)?;
+    promise::set_driven(&vm.rt, driver, object.value());
+    step(vm, driver, StepInput::Send(Value::NONE))?;
+    Ok(driver)
+}
+
+/// One resumption of what `driver` drives: the coroutine or Python await iterator of a driver
+/// promise (its outcome settles the promise), or the raw generator of a `JsAsyncGenerator`.
+/// A driver whose frame already finished ignores the resumption.
+///
+/// # Errors
+/// Only uncatchable exceptions and failures of the promise machinery itself.
+pub(crate) fn step(vm: &mut VmThread, driver: Value, input: StepInput) -> PyResult<()> {
+    if is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
+        return async_generator_step(vm, driver, input);
+    }
+    let driven = promise::driven(&vm.rt, driver);
+    if driven.is_unbound() {
+        return Ok(());
+    }
+    let result = match AnyGen::downcast(driven).filter(|g| g.kind() != GenKind::AsyncGenerator) {
+        Some(object) => match input {
+            StepInput::Send(value) => generator::send(vm, object, value),
+            StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
+        },
+        None => match input {
+            StepInput::Send(value) => coro::send_iterator(vm, driven, value),
+            StepInput::Throw(exception) => throw_into_iterator(vm, driven, exception),
+        },
+    };
+    match result {
+        Ok(Sent::Returned(value)) => {
+            promise::clear_driven(&vm.rt, driver);
+            promise::resolve(vm, driver, value)
+        }
+        Ok(Sent::Yielded(yielded)) => on_yield(vm, driver, yielded),
+        Err(raised) => {
+            let reason = caught_reason(vm, raised)?;
+            promise::clear_driven(&vm.rt, driver);
+            promise::reject(vm, driver, reason)
+        }
+    }
+}
+
+/// Subscribes `driver` to what its frame suspended on.
+///
+/// - A promise (every JS `await`; a Python `await` of a pending promise with no loop):
+///   an `Await` reaction, one job after it settles.
+/// - An asyncio future (a JS-driven Python coroutine awaiting one): its done callback queues
+///   the resumption.
+/// - `None` (a bare `yield`, `asyncio.sleep(0)`): a macrotask resumption.
+/// - Anything else is thrown back in, like asyncio's "Task got bad yield".
+fn on_yield(vm: &mut VmThread, driver: Value, yielded: Value) -> PyResult<()> {
+    if promise::is_promise(&vm.rt, yielded) {
+        return promise::resume_after(vm, yielded, driver);
+    }
+    if yielded.is_none() {
+        return host::enqueue_immediate_resume(vm, driver);
+    }
+    if blocking_future(vm, yielded)? {
+        let key = name(&mut vm.rt, "_asyncio_future_blocking")?;
+        attribute::setattr(&mut vm.rt, yielded, key, Value::FALSE)?;
+        let wakeup = descr::new_native_function(&mut vm.rt, &FUTURE_WAKEUP, driver)?;
+        call_named(&mut vm.rt, yielded, "add_done_callback", &[wakeup])?;
+        return Ok(());
+    }
+    let shown = objects::repr::repr(&mut vm.rt, yielded)
+        .ok()
+        .and_then(Gc::<objects::string::Str>::downcast)
+        .map_or_else(String::new, |text| text.to_string());
+    let _ = vm.rt.raise(
+        Exc::RuntimeError,
+        format_args!("JavaScript async function got bad yield: {shown}"),
+    );
+    let exception = vm.rt.take_exception();
+    step(vm, driver, StepInput::Throw(exception))
+}
+
+/// Whether `value`, yielded by a Python await iterator, is a future asking its driver to
+/// wait (`_asyncio_future_blocking` true).
+fn blocking_future(vm: &mut VmThread, value: Value) -> PyResult<bool> {
+    let key = name(&mut vm.rt, "_asyncio_future_blocking")?;
+    match attribute::getattr_opt(&mut vm.rt, value, key)? {
+        Some(flag) if !flag.is_none() => number::truthy(&mut vm.rt, flag),
+        _ => Ok(false),
+    }
+}
+
+static FUTURE_WAKEUP: MethodDef =
+    MethodDef::method("_js_future_wakeup", NativeFn::OneArg(future_wakeup));
+
+/// The done callback of a future a driven frame waits on: queues the resumption.
+fn future_wakeup(rt: &mut Rt, driver: Value, _future: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    host::enqueue_resume(vm, driver)?;
+    host::checkpoint(vm)?;
+    Ok(Value::NONE)
+}
+
+/// `iterator.throw(exception)` for an await iterator that is not a native resumable.
+fn throw_into_iterator(vm: &mut VmThread, iterator: Value, exception: Value) -> PyResult<Sent> {
+    let key = name(&mut vm.rt, "throw")?;
+    let Some(method) = attribute::getattr_opt(&mut vm.rt, iterator, key)? else {
+        return Err(vm.raise_propagating(exception));
+    };
+    match call::call(&mut vm.rt, method, &[exception], Value::NONE) {
+        Ok(value) => Ok(Sent::Yielded(value)),
+        Err(_) if vm.rt.pending_matches(Exc::StopIteration) => {
+            let stop = vm.rt.take_exception();
+            let key = name(&mut vm.rt, "value")?;
+            Ok(Sent::Returned(attribute::getattr(&mut vm.rt, stop, key)?))
+        }
+        Err(raised) => Err(raised),
+    }
+}
+
+/// The JS value a pending exception rejects with: the raw thrown value of a
+/// `JsThrownValue`, else the exception itself. `KeyboardInterrupt` and `SystemExit` stay
+/// pending and propagate instead.
+fn caught_reason(vm: &mut VmThread, raised: Raised) -> PyResult<Value> {
+    if vm.rt.pending_matches(Exc::KeyboardInterrupt) || vm.rt.pending_matches(Exc::SystemExit) {
+        return Err(raised);
+    }
+    let exception = vm.rt.take_exception();
+    unwrap_reason(&mut vm.rt, exception)
+}
+
+/// The raw thrown value of a `JsThrownValue`, else `exception` itself.
+fn unwrap_reason(rt: &mut Rt, exception: Value) -> PyResult<Value> {
+    if is_js_instance(rt, exception, &JS_THROWN_VALUE_TYPE) {
+        return super::thrown_value(rt, exception);
+    }
+    Ok(exception)
+}
+
+/// Whether JS `catch` must let `exception` propagate: `GeneratorExit` (closing a suspended
+/// frame), `KeyboardInterrupt`, `SystemExit` and `JsReturnSignal` (an async generator's
+/// `return(v)`).
+pub(crate) fn is_uncatchable(rt: &Rt, exception: Value) -> bool {
+    if !exception.is_heap() {
+        return false;
+    }
+    let ty = rt.type_of(exception);
+    [BuiltinType::GeneratorExit, BuiltinType::KeyboardInterrupt, BuiltinType::SystemExit]
+        .into_iter()
+        .any(|builtin| mro::is_subtype(ty, rt.ty(builtin)))
+        || is_js_instance(rt, exception, &JS_RETURN_SIGNAL_TYPE)
+}
+
+// ---------------------------------------------------------------------------------------
+// Conversion to promises.
+// ---------------------------------------------------------------------------------------
+
+/// Whether `value` is a Python awaitable `to_promise` adopts by driving or scheduling it: a
+/// coroutine (or `types.coroutine` generator), an `async_generator_asend` step, an asyncio
+/// future/task or any object whose type defines `__await__`. Never a `JsPromise`.
+pub(crate) fn is_python_awaitable(vm: &VmThread, value: Value) -> bool {
+    if !value.is_heap() || promise::is_promise(&vm.rt, value) {
+        return false;
+    }
+    if let Some(object) = AnyGen::downcast(value) {
+        return object.kind() == GenKind::Coroutine
+            || object.kind() == GenKind::Generator
+                && object.func().code().flags() & ITERABLE_COROUTINE != 0;
+    }
+    coro::asend_type(vm).is_some_and(|ty| vm.rt.type_of(value) == ty)
+        || coro::is_native_awaitable(vm, value)
+        || vm.rt.type_of(value).slot(Slot::Await).is_some()
+}
+
+/// `CO_ITERABLE_COROUTINE`: a generator decorated with `types.coroutine`.
+const ITERABLE_COROUTINE: u32 = 0x100;
+
+/// The promise of `value`, the one conversion behind `await`, `Promise.resolve` of Python
+/// awaitables and `.then` on them.
+///
+/// 1. A promise: `Promise.resolve` (itself when `constructor === Promise`).
+/// 2. A Python awaitable:
+///    - an asyncio future (native or future-like): settled from its outcome;
+///    - with an asyncio loop in play: scheduled as a real `Task` on it, then as a future;
+///    - otherwise driven by the JS driver, run synchronously to its first suspension (like
+///      Python's `await`).
+/// 3. Anything else: `Promise.resolve` (thenables adopt through a job, values fulfil).
+///
+/// # Errors
+/// A Python awaitable that cannot be awaited (a reused coroutine) raises synchronously.
+pub(crate) fn to_promise(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    if !is_python_awaitable(vm, value) {
+        // `AITER_NEXT` hands `for await` the await *iterator* of an `__anext__` result;
+        // a registered native one (asyncio's `FutureIter`) is driven like an awaitable.
+        if !promise::is_promise(&vm.rt, value) && coro::native_send(vm, value).is_some() {
+            return drive_iterator(vm, value);
+        }
+        return promise::resolved(vm, value);
+    }
+    if coro::is_native_awaitable(vm, value) || is_future_like(vm, value)? {
+        return future_promise(vm, value);
+    }
+    if let Some(event_loop) = host_asyncio::loop_for_python_awaitables(vm)? {
+        let coroutine = AnyGen::downcast(value).is_some_and(|g| g.kind() == GenKind::Coroutine);
+        let task = if coroutine {
+            call_named(&mut vm.rt, event_loop, "create_task", &[value])?
+        } else {
+            let module = name(&mut vm.rt, "asyncio")?;
+            let asyncio = crate::import::import_module(vm, module)?;
+            let ensure = name(&mut vm.rt, "ensure_future")?;
+            let ensure = attribute::getattr(&mut vm.rt, asyncio, ensure)?;
+            let keyword = name(&mut vm.rt, "loop")?;
+            let kwnames = tuple::from_slice(&mut vm.rt, &[keyword])?;
+            call::call(&mut vm.rt, ensure, &[value, event_loop], kwnames)?
+        };
+        return future_promise(vm, task);
+    }
+    let iterator = coro::await_iterator(vm, value)?;
+    drive_iterator(vm, iterator)
+}
+
+/// A promise driving the await iterator `iterator`, run at once to its first suspension.
+fn drive_iterator(vm: &mut VmThread, iterator: Value) -> PyResult<Value> {
+    let driver = promise::new_promise(vm)?;
+    promise::set_driven(&vm.rt, driver, iterator);
+    step(vm, driver, StepInput::Send(Value::NONE))?;
+    Ok(driver)
+}
+
+/// Whether `value` is a future-like object (asyncio's duck type: a non-`None`
+/// `_asyncio_future_blocking`).
+fn is_future_like(vm: &mut VmThread, value: Value) -> PyResult<bool> {
+    let key = name(&mut vm.rt, "_asyncio_future_blocking")?;
+    Ok(attribute::getattr_opt(&mut vm.rt, value, key)?.is_some_and(|flag| !flag.is_none()))
+}
+
+/// A promise settled from the asyncio future `future`: at once when it is done, else from its
+/// done callback.
+fn future_promise(vm: &mut VmThread, future: Value) -> PyResult<Value> {
+    let target = promise::new_promise(vm)?;
+    let done = call_named(&mut vm.rt, future, "done", &[])?;
+    if number::truthy(&mut vm.rt, done)? {
+        settle_from_future(vm, target, future)?;
+    } else {
+        let callback = descr::new_native_function(&mut vm.rt, &FUTURE_SETTLE, target)?;
+        call_named(&mut vm.rt, future, "add_done_callback", &[callback])?;
+    }
+    Ok(target)
+}
+
+static FUTURE_SETTLE: MethodDef =
+    MethodDef::method("_js_future_settle", NativeFn::OneArg(future_settle));
+
+/// The done callback of [`future_promise`]: settles the promise, then runs the jobs.
+fn future_settle(rt: &mut Rt, target: Value, future: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    settle_from_future(vm, target, future)?;
+    host::checkpoint(vm)?;
+    Ok(Value::NONE)
+}
+
+/// Settles `target` from the done future `future` (`result()`: its value, or its exception
+/// or `CancelledError` as the reason).
+fn settle_from_future(vm: &mut VmThread, target: Value, future: Value) -> PyResult<()> {
+    match call_named(&mut vm.rt, future, "result", &[]) {
+        Ok(value) => promise::resolve(vm, target, value),
+        Err(raised) => {
+            let reason = caught_reason(vm, raised)?;
+            promise::reject(vm, target, reason)
+        }
+    }
+}
+
+/// `obj.<method>(*args)`.
+fn call_named(rt: &mut Rt, obj: Value, method: &'static str, args: &[Value]) -> PyResult<Value> {
+    let key = name(rt, method)?;
+    let bound = attribute::getattr(rt, obj, key)?;
+    call::call(rt, bound, args, Value::NONE)
+}
+
+// ---------------------------------------------------------------------------------------
+// Intrinsics.
+// ---------------------------------------------------------------------------------------
+
+static JS_AWAIT: MethodDef = MethodDef::method("_js_await", NativeFn::OneArg(js_await));
+static JS_GET_ASYNC_ITERATOR: MethodDef =
+    MethodDef::method("_js_get_async_iterator", NativeFn::OneArg(js_get_async_iterator));
+static JS_IMPORT_ASYNC: MethodDef = MethodDef::method(
+    "_js_import_async",
+    NativeFn::Positional { min: 1, max: 2, f: js_import_async },
+);
+
+/// `await x`: the promise the `await` loop delegates to, marked handled.
+fn js_await(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let target = to_promise(vm, value)?;
+    promise::mark_handled(&vm.rt, target);
+    Ok(target)
+}
+
+/// `for await (… of x)`: the iterator `AITER_NEXT` steps. A JS async generator is its own;
+/// a Python async iterable gives its validated `__aiter__()`; any other iterable is adapted
+/// so each item is awaited.
+fn js_get_async_iterator(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    if is_js_instance(&vm.rt, value, &JS_ASYNC_GENERATOR_TYPE) {
+        return Ok(value);
+    }
+    if value.is_heap() && vm.rt.type_of(value).slot(Slot::AIter).is_some() {
+        return coro::aiter(vm, value);
+    }
+    if value.is_none() || value.is_undefined() {
+        return Err(type_error(&mut vm.rt, "value is not async iterable"));
+    }
+    let iterator = super::iterators::get_iter(&mut vm.rt, value)?;
+    let ty = registered(&mut vm.rt, &JS_ASYNC_FROM_SYNC_TYPE)?;
+    let adapter = instance::new(&mut vm.rt, ty)?;
+    instance::set_field(&vm.rt, adapter, SYNC_ITER, iterator);
+    Ok(adapter)
+}
+
+/// The original iterator wrapped by `for await` over a synchronous iterable.
+pub(super) fn from_sync_iterator(rt: &Rt, value: Value) -> Option<Value> {
+    is_js_instance(rt, value, &JS_ASYNC_FROM_SYNC_TYPE)
+        .then(|| instance::field(rt, value, SYNC_ITER))
+}
+
+static ASYNC_FROM_SYNC_METHODS: &[MethodDef] = &[
+    MethodDef::method("__aiter__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__anext__", NativeFn::NoArgs(from_sync_anext)),
+];
+
+fn identity(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+/// The adapter's step: the promise of the next item (awaited, as the spec's
+/// CreateAsyncFromSyncIterator does); exhaustion raises `StopAsyncIteration` at once.
+fn from_sync_anext(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let iterator = instance::field(rt, this, SYNC_ITER);
+    match container::next(rt, iterator)? {
+        Some(item) => to_promise(vm_of(rt), item),
+        None => Err(rt.raise(Exc::StopAsyncIteration, objects::ErrArg::Empty)),
+    }
+}
+
+/// `import(specifier)`: a promise of the module; a load error rejects it (never a
+/// synchronous throw).
+fn js_import_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let target = promise::new_promise(vm)?;
+    let specifier = [args[0], arg(args, 1)];
+    match super::js_import(&mut vm.rt, Value::NONE, &specifier) {
+        Ok(module) => promise::resolve(vm, target, module)?,
+        Err(raised) => {
+            let reason = caught_reason(vm, raised)?;
+            promise::reject(vm, target, reason)?;
+        }
+    }
+    Ok(target)
+}
+
+// ---------------------------------------------------------------------------------------
+// Async generators.
+// ---------------------------------------------------------------------------------------
+
+/// Wraps the fresh raw async generator `object` of a JS `async function*` call.
+fn wrap_async_generator(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
+    let ty = registered(&mut vm.rt, &JS_ASYNC_GENERATOR_TYPE)?;
+    let wrapper = instance::new(&mut vm.rt, ty)?;
+    instance::set_field(&vm.rt, wrapper, AG, object.value());
+    let queue = list::with_capacity(&mut vm.rt, 0)?;
+    instance::set_field(&vm.rt, wrapper, QUEUE, queue.value(&vm.rt));
+    set_state(&vm.rt, wrapper, START);
+    Ok(wrapper)
+}
+
+static ASYNC_GENERATOR_METHODS: &[MethodDef] = &[
+    MethodDef::method("next", NativeFn::Positional { min: 0, max: 1, f: ag_next }),
+    MethodDef::method("return", NativeFn::Positional { min: 0, max: 1, f: ag_return }),
+    MethodDef::method("throw", NativeFn::Positional { min: 0, max: 1, f: ag_throw }),
+    MethodDef::method("__aiter__", NativeFn::NoArgs(identity)),
+    MethodDef::method("__anext__", NativeFn::NoArgs(ag_anext)),
+    MethodDef::method("asend", NativeFn::OneArg(ag_asend)),
+    MethodDef::method("athrow", NativeFn::Positional { min: 1, max: 3, f: ag_athrow }),
+    MethodDef::method("aclose", NativeFn::NoArgs(ag_aclose)),
+];
+
+fn ag_next(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    enqueue(rt, this, NEXT, arg(args, 0))
+}
+fn ag_return(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    enqueue(rt, this, RETURN, arg(args, 0))
+}
+fn ag_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    enqueue(rt, this, THROW, arg(args, 0))
+}
+fn ag_anext(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    enqueue(rt, this, NEXT | PY_VIEW, Value::NONE)
+}
+fn ag_asend(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    enqueue(rt, this, NEXT | PY_VIEW, value)
+}
+fn ag_athrow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let exception = coro::normalize_throw(vm, args)?;
+    enqueue(&mut vm.rt, this, THROW | PY_VIEW, exception)
+}
+fn ag_aclose(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    enqueue(rt, this, RETURN | PY_VIEW, Value::UNDEFINED)
+}
+
+/// Queues a request and returns its promise; serves the queue unless a request is already
+/// in progress.
+fn enqueue(rt: &mut Rt, this: Value, kind: i64, value: Value) -> PyResult<Value> {
+    if !is_js_instance(rt, this, &JS_ASYNC_GENERATOR_TYPE) {
+        return Err(type_error(rt, "receiver is not an async generator"));
+    }
+    let vm = vm_of(rt);
+    let target = promise::new_promise(vm)?;
+    let queue = queue_of(&vm.rt, this);
+    let kind_value = Value::int(kind).expect("small request kind");
+    list::extend_from_slice(&mut vm.rt, queue, &[kind_value, value, target])?;
+    if !matches!(state(&vm.rt, this), EXEC | AWAIT_RETURN) {
+        drain(vm, this)?;
+    }
+    Ok(target)
+}
+
+/// The request queue of a wrapper.
+fn queue_of(rt: &Rt, this: Value) -> Gc<List> {
+    Gc::<List>::exact(instance::field(rt, this, QUEUE)).expect("async generator queue")
+}
+
+/// The wrapper's state.
+fn state(rt: &Rt, this: Value) -> i64 {
+    match instance::field(rt, this, STATE) {
+        v if v.is_int() => v.as_int(),
+        _ => DONE,
+    }
+}
+
+/// Sets the wrapper's state.
+fn set_state(rt: &Rt, this: Value, value: i64) {
+    instance::set_field(rt, this, STATE, Value::int(value).expect("small state"));
+}
+
+/// The oldest request: `(kind, value, promise)`.
+fn front(rt: &Rt, this: Value) -> Option<(i64, Value, Value)> {
+    let queue = queue_of(rt, this);
+    let kind = list::item_at(queue, 0).filter(|v| v.is_int())?.as_int();
+    let value = list::item_at(queue, 1)?;
+    let target = list::item_at(queue, 2)?;
+    Some((kind, value, target))
+}
+
+/// Removes the oldest request.
+fn pop_front(rt: &mut Rt, this: Value) -> PyResult<()> {
+    let queue = queue_of(rt, this);
+    let zero = Value::int(0).expect("zero");
+    for _ in 0..3 {
+        list::delitem(rt, queue, zero)?;
+    }
+    Ok(())
+}
+
+/// Serves requests until one must wait (the frame suspends in an `await`, or a `return(v)`
+/// awaits its operand) or the queue is empty.
+fn drain(vm: &mut VmThread, this: Value) -> PyResult<()> {
+    while let Some((kind, value, target)) = front(&vm.rt, this) {
+        let mut current = state(&vm.rt, this);
+        if current == START && kind & !PY_VIEW != NEXT {
+            set_state(&vm.rt, this, DONE);
+            current = DONE;
+        }
+        if current == DONE {
+            match kind & !PY_VIEW {
+                NEXT => {
+                    pop_front(&mut vm.rt, this)?;
+                    settle_done(vm, target, kind, Value::UNDEFINED)?;
+                }
+                THROW => {
+                    pop_front(&mut vm.rt, this)?;
+                    promise::reject(vm, target, value)?;
+                }
+                _ => {
+                    let awaited = match to_promise(vm, value) {
+                        Ok(awaited) => awaited,
+                        Err(raised) => {
+                            let reason = caught_reason(vm, raised)?;
+                            pop_front(&mut vm.rt, this)?;
+                            promise::reject(vm, target, reason)?;
+                            continue;
+                        }
+                    };
+                    set_state(&vm.rt, this, AWAIT_RETURN);
+                    instance::set_field(&vm.rt, this, AWAITING, awaited);
+                    return promise::resume_after(vm, awaited, this);
+                }
+            }
+            continue;
+        }
+        if current != START && current != YIELDED {
+            return Ok(());
+        }
+        let input = match kind & !PY_VIEW {
+            NEXT if current == START => StepInput::Send(Value::NONE),
+            NEXT => StepInput::Send(value),
+            THROW => StepInput::Throw(super::wrap_thrown_value(&mut vm.rt, value)?),
+            _ => StepInput::Throw(return_signal(&mut vm.rt, value)?),
+        };
+        set_state(&vm.rt, this, EXEC);
+        if !resume(vm, this, input)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// A resumption by a promise job: the frame's `await` settled, or the operand of a
+/// `return(v)` on a completed generator did.
+fn async_generator_step(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<()> {
+    match state(&vm.rt, this) {
+        EXEC => {
+            if resume(vm, this, input)? {
+                drain(vm, this)?;
+            }
+            Ok(())
+        }
+        AWAIT_RETURN => {
+            let awaited = instance::field(&vm.rt, this, AWAITING);
+            if promise::state(&vm.rt, awaited) == PromiseState::Pending {
+                return promise::resume_after(vm, awaited, this);
+            }
+            instance::set_field(&vm.rt, this, AWAITING, Value::UNBOUND);
+            set_state(&vm.rt, this, DONE);
+            if let Some((kind, _, target)) = front(&vm.rt, this) {
+                pop_front(&mut vm.rt, this)?;
+                let outcome = promise::result(&vm.rt, awaited);
+                if promise::state(&vm.rt, awaited) == PromiseState::Fulfilled {
+                    settle_done(vm, target, kind, outcome)?;
+                } else {
+                    promise::reject(vm, target, outcome)?;
+                }
+            }
+            drain(vm, this)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Resumes the raw generator for the oldest request; true when that request completed (the
+/// queue can go on), false when the frame suspended in an `await`.
+fn resume(vm: &mut VmThread, this: Value, input: StepInput) -> PyResult<bool> {
+    let object = AnyGen::downcast(instance::field(&vm.rt, this, AG)).expect("raw async generator");
+    let result = match input {
+        StepInput::Send(value) => generator::send(vm, object, value),
+        StepInput::Throw(exception) => generator::throw_args(vm, object, &[exception]),
+    };
+    let Some((kind, _, target)) = front(&vm.rt, this) else {
+        return Ok(true);
+    };
+    match result {
+        Ok(Sent::Yielded(yielded)) if object.delegate().is_some() => {
+            on_yield(vm, this, yielded)?;
+            Ok(false)
+        }
+        Ok(Sent::Yielded(item)) => {
+            pop_front(&mut vm.rt, this)?;
+            set_state(&vm.rt, this, YIELDED);
+            settle_item(vm, target, kind, item)?;
+            Ok(true)
+        }
+        Ok(Sent::Returned(value)) => {
+            pop_front(&mut vm.rt, this)?;
+            set_state(&vm.rt, this, DONE);
+            settle_done(vm, target, kind, value)?;
+            Ok(true)
+        }
+        Err(raised) => {
+            let reason = caught_reason(vm, raised)?;
+            pop_front(&mut vm.rt, this)?;
+            set_state(&vm.rt, this, DONE);
+            if is_js_instance(&vm.rt, reason, &JS_RETURN_SIGNAL_TYPE) {
+                let value = signal_value(&vm.rt, reason);
+                settle_done(vm, target, kind, value)?;
+            } else {
+                promise::reject(vm, target, reason)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Settles a request answered by a yielded item.
+fn settle_item(vm: &mut VmThread, target: Value, kind: i64, item: Value) -> PyResult<()> {
+    if kind & PY_VIEW == 0 {
+        let result = iter_result(&mut vm.rt, item, false)?;
+        return promise::fulfill(vm, target, result);
+    }
+    if kind & !PY_VIEW == RETURN {
+        let _ = vm.rt.raise(Exc::RuntimeError, "async generator ignored GeneratorExit");
+        let exception = vm.rt.take_exception();
+        return promise::reject(vm, target, exception);
+    }
+    promise::fulfill(vm, target, item)
+}
+
+/// Settles a request answered by completion with `value`.
+fn settle_done(vm: &mut VmThread, target: Value, kind: i64, value: Value) -> PyResult<()> {
+    if kind & PY_VIEW == 0 {
+        let result = iter_result(&mut vm.rt, value, true)?;
+        return promise::fulfill(vm, target, result);
+    }
+    if kind & !PY_VIEW == RETURN {
+        return promise::fulfill(vm, target, Value::NONE);
+    }
+    let _ = vm.rt.raise(Exc::StopAsyncIteration, objects::ErrArg::Empty);
+    let exception = vm.rt.take_exception();
+    promise::reject(vm, target, exception)
+}
+
+/// `{ value, done }`.
+fn iter_result(rt: &mut Rt, value: Value, done: bool) -> PyResult<Value> {
+    let result = dict::new(rt)?;
+    let target = Gc::<Dict>::exact(result).expect("fresh dict");
+    put(rt, target, "value", value)?;
+    put(rt, target, "done", Value::from_bool(done))?;
+    Ok(result)
+}
+
+/// A new `JsReturnSignal` carrying `value`.
+fn return_signal(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    let ty: Gc<Type> = registered(rt, &JS_RETURN_SIGNAL_TYPE)?;
+    let class = ty.value(rt);
+    let signal = call::call(rt, class, &[], Value::NONE)?;
+    instance::set_field(rt, signal, SIGNAL_VALUE, value);
+    Ok(signal)
+}
+
+/// The value a `JsReturnSignal` carries.
+fn signal_value(rt: &Rt, signal: Value) -> Value {
+    match instance::field(rt, signal, SIGNAL_VALUE) {
+        v if v.is_unbound() => Value::UNDEFINED,
+        v => v,
+    }
+}

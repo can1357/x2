@@ -20,7 +20,6 @@ use crate::state::VmThread;
 
 static ENUM_TYPE: TypeKey = TypeKey::new("JsForInIterator");
 static BIND_TYPE: TypeKey = TypeKey::new("JsArrayBindingIterator");
-static ITERATOR_SYMBOL: StateKey = StateKey::new("js.Symbol.iterator");
 static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
 static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
 static ARRAY_ITERATOR_PROPERTY: StateKey = StateKey::new("js.Array.prototype Symbol.iterator");
@@ -65,13 +64,8 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
     Ok(())
 }
 
-pub(super) fn install_symbol(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
-    let symbol = instance::new(rt, rt.ty(BuiltinType::Object))?;
-    vm_of(rt).set_state(&ITERATOR_SYMBOL, symbol);
-    let namespace = dict::with_capacity(rt, 1)?;
-    put(rt, namespace, "iterator", symbol)?;
-    let ns = namespace.value(rt);
-    put(rt, globals, "Symbol", ns)?;
+/// Installs default iterator methods after the runtime's well-known symbols exist.
+pub(super) fn install_iterator_methods(rt: &mut Rt) -> PyResult<()> {
     let method = descr::new_native_function(rt, &DEFAULT_ITERATOR_DEF, Value::NONE)?;
     vm_of(rt).set_state(&DEFAULT_ITERATOR, method);
     let array = Gc::<Dict>::downcast(state_rt(rt, &JS_ARRAY_PROTO_KEY)).expect("installed array prototype");
@@ -98,7 +92,7 @@ pub(super) fn install_symbol(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 }
 
 pub(super) fn is_iterator_key(rt: &Rt, key: Value) -> bool {
-    key.is_obj() && key == state_rt(rt, &ITERATOR_SYMBOL)
+    key.is_obj() && key == super::symbols::iterator(rt, false)
 }
 
 pub(super) fn takes_this(def: &MethodDef) -> bool {
@@ -126,7 +120,7 @@ pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value
         return Ok(true);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
-        let key = state_rt(rt, &ITERATOR_SYMBOL);
+        let key = super::symbols::iterator(rt, false);
         if let Some(value) = value {
             super::object_literal::set_dict_property(rt, storage, obj, key, value)?;
         } else if dict::contains(rt, storage, key)? {
@@ -144,7 +138,7 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         return Err(type_error(rt, "Cannot read Symbol.iterator of null or undefined"));
     }
     let default_proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
-    let key = state_rt(rt, &ITERATOR_SYMBOL);
+    let key = super::symbols::iterator(rt, false);
     if super::protos::is_array_iterator(rt, obj)
         || (obj.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(obj)))
     {
@@ -542,6 +536,12 @@ fn bind_rest(rt: &mut Rt, state: Value, index: usize) -> PyResult<Value> {
         }
         Ok(out.value(rt))
     })
+}
+
+/// A native `for…of` loop iterator which the scoped cleanup can close.
+pub(super) fn is_loop_iterator(rt: &Rt, value: Value) -> bool {
+    super::protos::is_array_iterator(rt, value)
+        || (value.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(value)))
 }
 
 pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {

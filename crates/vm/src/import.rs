@@ -2997,7 +2997,8 @@ fn ts_loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Va
     let namespace = attribute::getattr(&mut vm.rt, module, dict_key)?;
     let namespace = Gc::<Dict>::downcast(namespace)
         .ok_or_else(|| vm.rt.raise(Exc::TypeError, "exec() globals must be a dict"))?;
-    exec_ts_code(vm, namespace, code)?;
+    let result = exec_ts_code(vm, namespace, code)?;
+    crate::js_runtime::finish_module_evaluation(vm, result)?;
     Ok(Value::NONE)
 }
 
@@ -3125,7 +3126,7 @@ pub(crate) fn exec_ts_code(
     vm: &mut VmThread,
     namespace: Gc<Dict>,
     code: Gc<crate::code::Code>,
-) -> PyResult<()> {
+) -> PyResult<Value> {
     let builtins = crate::js_runtime::builtins_dict(vm)?;
     let builtins_key = vm.rt.name(Name::Builtins);
     dict::setitem(&mut vm.rt, namespace, builtins_key, builtins)?;
@@ -3133,7 +3134,7 @@ pub(crate) fn exec_ts_code(
     vm.audit("exec", &[code_value])?;
     let globals = namespace.value(&vm.rt);
     let function = function::new(vm, code, globals, builtins)?;
-    call::run_with_locals(vm, function, globals).map(drop)
+    call::run_with_locals(vm, function, globals)
 }
 
 /// Loads the `TypeScript`/`JavaScript` file at `path` as the module `fullname`.
@@ -3181,7 +3182,9 @@ pub fn load_ts_module(vm: &mut VmThread, path: &Path, fullname: &str) -> PyResul
     if let Some(modules) = modules {
         dict::setitem(&mut vm.rt, modules, name, module_value)?;
     }
-    if let Err(raised) = exec_ts_code(vm, namespace, code) {
+    if let Err(raised) = exec_ts_code(vm, namespace, code)
+        .and_then(|result| crate::js_runtime::finish_module_evaluation(vm, result))
+    {
         if let Some(modules) = modules {
             let _ = dict::remove_fast(&mut vm.rt, modules, name);
         }

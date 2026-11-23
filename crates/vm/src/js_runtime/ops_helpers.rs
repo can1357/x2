@@ -10,6 +10,8 @@ use compiler::opflags::{
     JS_UNARY_BITNOT, JS_UNARY_BOOL, JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT,
     JS_UNARY_POS, JS_UNARY_TONUMERIC, JS_UNARY_TOSTRING, JS_UNARY_TYPEOF,
 };
+use objects::compare::RichOp;
+use objects::number::UnaryOp;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -22,9 +24,10 @@ use objects::{
 use super::{
     JS_ARRAY_PROTO_KEY, JS_ERROR_TYPE, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY,
     JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_RANGE_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE,
-    JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, binds_receiver, call_this,
-    globals, int_value, is_callable, is_proto_dict, name, new_str, number_value, object_literal,
-    proto_dict_proto, rust_text, state_rt, str_is, type_error, type_rt, utf16_units,
+    JS_STRING_PROTO_KEY, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE, arguments, bigint, binds_receiver,
+    call_this, globals, int_value, is_callable, is_proto_dict, name, new_str, number_value,
+    object_literal, promise, proto_dict_proto, rust_text, state_rt, str_is, symbols, type_error,
+    type_rt, utf16_units,
 };
 use crate::state::VmThread;
 
@@ -54,8 +57,8 @@ pub fn number_of(value: Value) -> Option<f64> {
 }
 
 /// Whether `value` is a JS primitive (not an object).
-pub const fn is_primitive(value: Value) -> bool {
-    !value.is_heap() || value.is_str() || value.is_bigint()
+pub fn is_primitive(value: Value) -> bool {
+    !value.is_heap() || value.is_str() || value.is_bigint() || bigint::integer(value).is_some()
 }
 
 /// `StringToNumber`.
@@ -113,6 +116,12 @@ pub fn js_to_number(rt: &mut Rt, val: Value) -> PyResult<f64> {
     if let Some(f) = number_of(val) {
         return Ok(f);
     }
+    if bigint::integer(val).is_some() {
+        return Err(type_error(rt, "Cannot convert a BigInt value to a number"));
+    }
+    if symbols::is_symbol(rt, val) {
+        return Err(type_error(rt, "Cannot convert a Symbol value to a number"));
+    }
     if val.is_bool() {
         return Ok(if val.as_bool() { 1.0 } else { 0.0 });
     }
@@ -132,22 +141,24 @@ pub fn js_to_number(rt: &mut Rt, val: Value) -> PyResult<f64> {
         return Ok(f);
     }
     let primitive = to_primitive(rt, val, false)?;
-    if is_primitive(primitive) {
-        return js_to_number(rt, primitive);
-    }
-    Ok(f64::NAN)
+    js_to_number(rt, primitive)
 }
 
-/// The update conversion. Unlike `ToNumber`, a BigInt primitive stays an integer.
+/// Whether `value` is already the result of `ToNumeric`: a number or a JS BigInt.
+fn is_numeric(value: Value) -> bool {
+    value.is_int() || value.is_float() || value.is_bigint() || bigint::integer(value).is_some()
+}
+
+/// `ToNumeric`. Unlike `ToNumber`, a BigInt primitive stays an integer.
 fn to_numeric(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    if value.is_int() || value.is_float() || value.is_bigint() {
+    if is_numeric(value) {
         return Ok(value);
     }
     if let Some(number) = float::value(rt, value) {
         return Ok(Value::from_f64(number));
     }
     let primitive = to_primitive(rt, value, false)?;
-    if primitive.is_int() || primitive.is_float() || primitive.is_bigint() {
+    if is_numeric(primitive) {
         return Ok(primitive);
     }
     Ok(number_value(js_to_number(rt, primitive)?))
@@ -249,9 +260,11 @@ pub fn js_to_string(rt: &mut Rt, val: Value) -> PyResult<Value> {
         v if v.is_bool() => name(rt, if v.as_bool() { "true" } else { "false" }),
         v if v.is_bigint() => new_str(rt, &int::decimal_text(v)),
         v if !v.is_heap() => repr::to_str(rt, v),
+        v if let Some(n) = bigint::integer(v) => new_str(rt, &int::decimal_text(n)),
+        v if symbols::is_symbol(rt, v) => Err(type_error(rt, "Cannot convert a Symbol value to a string")),
         v => {
             let primitive = to_primitive(rt, v, true)?;
-            if is_primitive(primitive) {
+            if is_primitive(primitive) || symbols::is_symbol(rt, primitive) {
                 js_to_string(rt, primitive)
             } else {
                 repr::to_str(rt, v)
@@ -268,7 +281,7 @@ pub fn to_text(rt: &mut Rt, val: Value) -> PyResult<String> {
 
 /// `ToPrimitive` (`hint_string` for the string hint, else number/default).
 pub fn to_primitive(rt: &mut Rt, val: Value, hint_string: bool) -> PyResult<Value> {
-    if is_primitive(val) {
+    if is_primitive(val) || symbols::is_symbol(rt, val) {
         return Ok(val);
     }
     let order: [&'static str; 2] = if hint_string { ["toString", "valueOf"] } else { ["valueOf", "toString"] };
@@ -281,7 +294,7 @@ pub fn to_primitive(rt: &mut Rt, val: Value, hint_string: bool) -> PyResult<Valu
             match found {
                 Some(f) if is_callable(rt, f) => {
                     let result = call::call(rt, f, &[], Value::NONE)?;
-                    if is_primitive(result) {
+                    if is_primitive(result) || symbols::is_symbol(rt, result) {
                         return Ok(result);
                     }
                 }
@@ -293,7 +306,7 @@ pub fn to_primitive(rt: &mut Rt, val: Value, hint_string: bool) -> PyResult<Valu
         };
         if is_callable(rt, found) {
             let result = call_this(rt, found, val, &[])?;
-            if is_primitive(result) {
+            if is_primitive(result) || symbols::is_symbol(rt, result) {
                 return Ok(result);
             }
         }
@@ -338,6 +351,10 @@ pub fn js_typeof(rt: &mut Rt, val: Value) -> PyResult<Value> {
         "number"
     } else if val.is_str() {
         "string"
+    } else if bigint::integer(val).is_some() {
+        "bigint"
+    } else if symbols::is_symbol(rt, val) {
+        "symbol"
     } else if !val.is_heap() {
         "undefined"
     } else if is_callable(rt, val) {
@@ -366,11 +383,14 @@ pub fn js_truthy(val: Value) -> bool {
     if let Some(text) = Gc::<Str>::exact(val) {
         return string::len(text) != 0;
     }
-    true
+    bigint::integer(val).is_none_or(|n| !bigint::is_zero(n))
 }
 
 /// `===`.
 pub fn js_strict_eq(a: Value, b: Value) -> bool {
+    if let (Some(x), Some(y)) = (bigint::integer(a), bigint::integer(b)) {
+        return objects::numeric::compare(x, y, RichOp::Eq);
+    }
     if a.is_int() && b.is_int() {
         return a == b;
     }
@@ -411,6 +431,23 @@ pub fn js_abstract_eq(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
     if nullish(a) || nullish(b) {
         return Ok(nullish(a) && nullish(b));
     }
+    if symbols::is_symbol(rt, a) || symbols::is_symbol(rt, b) {
+        if symbols::is_symbol(rt, a) && !is_primitive(b) && !symbols::is_symbol(rt, b) {
+            return Ok(a == to_primitive(rt, b, false)?);
+        }
+        if symbols::is_symbol(rt, b) && !is_primitive(a) && !symbols::is_symbol(rt, a) {
+            return Ok(to_primitive(rt, a, false)? == b);
+        }
+        return Ok(a == b);
+    }
+    if bigint::integer(a).is_some() || bigint::integer(b).is_some() {
+        return with_primitives(rt, a, b, |rt, a, b| {
+            if symbols::is_symbol(rt, a) || symbols::is_symbol(rt, b) {
+                return Ok(false);
+            }
+            Ok(bigint::compare(rt, a, b, RichOp::Eq)?.unwrap_or(false))
+        });
+    }
     if (is_number(a) && is_number(b)) || (a.is_str() && b.is_str()) || (a.is_bool() && b.is_bool()) {
         return Ok(js_strict_eq(a, b));
     }
@@ -444,16 +481,35 @@ fn compare_lt(rt: &mut Rt, a: Value, b: Value, reverse: bool) -> PyResult<Option
     if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
         return Ok((!x.is_nan() && !y.is_nan()).then_some(if reverse { y < x } else { x < y }));
     }
+    with_primitives(rt, a, b, |rt, first, second| {
+        let (pa, pb) = if reverse { (second, first) } else { (first, second) };
+        compare_primitives_lt(rt, pa, pb)
+    })
+}
+
+/// `ToPrimitive` (number hint) of `a` then `b`, then `op` on the results. A primitive
+/// produced by user `valueOf`/`toString` stays rooted until `op` returns, since the other
+/// conversion and BigInt or string work can collect.
+fn with_primitives<R>(
+    rt: &mut Rt,
+    a: Value,
+    b: Value,
+    op: impl FnOnce(&mut Rt, Value, Value) -> PyResult<R>,
+) -> PyResult<R> {
     let first = to_primitive(rt, a, false)?;
-    let second = if first.is_heap() && first != a && !is_primitive(b) {
-        abi::rooted(rt, 1, |rt, roots| {
-            roots.set(0, first);
-            to_primitive(rt, b, false)
-        })?
-    } else {
-        to_primitive(rt, b, false)?
-    };
-    let (pa, pb) = if reverse { (second, first) } else { (first, second) };
+    if !(first.is_heap() && first != a) && is_primitive(b) {
+        return op(rt, first, b);
+    }
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, first);
+        let second = to_primitive(rt, b, false)?;
+        roots.set(1, second);
+        op(rt, first, second)
+    })
+}
+
+/// `IsLessThan` once both operands are primitives.
+fn compare_primitives_lt(rt: &mut Rt, pa: Value, pb: Value) -> PyResult<Option<bool>> {
     if let (Some(x), Some(y)) = (Gc::<Str>::exact(pa), Gc::<Str>::exact(pb)) {
         let ordering = if string::unit_width(x) <= 2 && string::unit_width(y) <= 2 {
             string::compare(x, y)
@@ -461,6 +517,9 @@ fn compare_lt(rt: &mut Rt, a: Value, b: Value, reverse: bool) -> PyResult<Option
             utf16_units(x).cmp(&utf16_units(y))
         };
         return Ok(Some(ordering.is_lt()));
+    }
+    if bigint::integer(pa).is_some() || bigint::integer(pb).is_some() {
+        return bigint::compare(rt, pa, pb, RichOp::Lt);
     }
     if (pa.is_bigint() || pb.is_bigint())
         && let Some(order) = int::exact_order(pa, pb)
@@ -489,23 +548,29 @@ pub fn binop(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
     match op {
         JS_OP_ADD => add(rt, a, b),
         JS_OP_SUB | JS_OP_MUL | JS_OP_DIV | JS_OP_MOD | JS_OP_POW => arithmetic(rt, op, a, b),
-        JS_OP_BITAND | JS_OP_BITOR | JS_OP_BITXOR | JS_OP_SHL | JS_OP_SHR => {
-            let x = js_to_int32(rt, a)?;
-            let y = js_to_int32(rt, b)?;
-            let shift = (y as u32) & 31;
-            let result = match op {
-                JS_OP_BITAND => x & y,
-                JS_OP_BITOR => x | y,
-                JS_OP_BITXOR => x ^ y,
-                JS_OP_SHL => x.wrapping_shl(shift),
-                _ => x >> shift,
-            };
-            Ok(int_value(i64::from(result)))
-        }
-        JS_OP_USHR => {
-            let x = js_to_uint32(rt, a)?;
-            let y = js_to_uint32(rt, b)?;
-            Ok(int_value(i64::from(x >> (y & 31))))
+        JS_OP_BITAND | JS_OP_BITOR | JS_OP_BITXOR | JS_OP_SHL | JS_OP_SHR | JS_OP_USHR => {
+            with_primitives(rt, a, b, |rt, a, b| {
+                let (x, y) = (bigint::integer(a), bigint::integer(b));
+                if x.is_some() || y.is_some() {
+                    return bigint::arithmetic(rt, op, x, y);
+                }
+                if op == JS_OP_USHR {
+                    let x = js_to_uint32(rt, a)?;
+                    let y = js_to_uint32(rt, b)?;
+                    return Ok(int_value(i64::from(x >> (y & 31))));
+                }
+                let x = js_to_int32(rt, a)?;
+                let y = js_to_int32(rt, b)?;
+                let shift = (y as u32) & 31;
+                let result = match op {
+                    JS_OP_BITAND => x & y,
+                    JS_OP_BITOR => x | y,
+                    JS_OP_BITXOR => x ^ y,
+                    JS_OP_SHL => x.wrapping_shl(shift),
+                    _ => x >> shift,
+                };
+                Ok(int_value(i64::from(result)))
+            })
         }
         JS_OP_SEQ => Ok(Value::from_bool(js_strict_eq(a, b))),
         JS_OP_SNE => Ok(Value::from_bool(!js_strict_eq(a, b))),
@@ -530,20 +595,24 @@ fn add(rt: &mut Rt, a: Value, b: Value) -> PyResult<Value> {
     if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
         return Ok(Value::from_f64(x + y));
     }
-    let pa = to_primitive(rt, a, false)?;
-    let pb = to_primitive(rt, b, false)?;
-    if pa.is_str() || pb.is_str() {
-        let left = js_to_string(rt, pa)?;
-        let right = js_to_string(rt, pb)?;
-        let (Some(left), Some(right)) = (Gc::<Str>::exact(left), Gc::<Str>::exact(right)) else {
-            return Err(rt.raise(Exc::SystemError, "ToString returned a non-string"));
-        };
-        return string::concat(rt, left, right);
-    }
-    let x = js_to_number(rt, pa)?;
-    let y = js_to_number(rt, pb)?;
-    let both_int_like = !pa.is_float() && !pb.is_float();
-    Ok(if both_int_like { number_value(x + y) } else { Value::from_f64(x + y) })
+    with_primitives(rt, a, b, |rt, pa, pb| {
+        if pa.is_str() || pb.is_str() {
+            let left = js_to_string(rt, pa)?;
+            let right = js_to_string(rt, pb)?;
+            let (Some(left), Some(right)) = (Gc::<Str>::exact(left), Gc::<Str>::exact(right)) else {
+                return Err(rt.raise(Exc::SystemError, "ToString returned a non-string"));
+            };
+            return string::concat(rt, left, right);
+        }
+        let (a, b) = (bigint::integer(pa), bigint::integer(pb));
+        if a.is_some() || b.is_some() {
+            return bigint::arithmetic(rt, JS_OP_ADD, a, b);
+        }
+        let x = js_to_number(rt, pa)?;
+        let y = js_to_number(rt, pb)?;
+        let both_int_like = !pa.is_float() && !pb.is_float();
+        Ok(if both_int_like { number_value(x + y) } else { Value::from_f64(x + y) })
+    })
 }
 
 /// JS `**` on doubles.
@@ -573,17 +642,23 @@ fn arithmetic(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
             return Ok(value);
         }
     }
-    let ints = !a.is_float() && !b.is_float();
-    let x = js_to_number(rt, a)?;
-    let y = js_to_number(rt, b)?;
-    let result = match op {
-        JS_OP_SUB => x - y,
-        JS_OP_MUL => x * y,
-        JS_OP_DIV => x / y,
-        JS_OP_MOD => x % y,
-        _ => js_pow(x, y),
-    };
-    Ok(if ints && op != JS_OP_DIV { number_value(result) } else { Value::from_f64(result) })
+    with_primitives(rt, a, b, |rt, a, b| {
+        let (x, y) = (bigint::integer(a), bigint::integer(b));
+        if x.is_some() || y.is_some() {
+            return bigint::arithmetic(rt, op, x, y);
+        }
+        let ints = !a.is_float() && !b.is_float();
+        let x = js_to_number(rt, a)?;
+        let y = js_to_number(rt, b)?;
+        let result = match op {
+            JS_OP_SUB => x - y,
+            JS_OP_MUL => x * y,
+            JS_OP_DIV => x / y,
+            JS_OP_MOD => x % y,
+            _ => js_pow(x, y),
+        };
+        Ok(if ints && op != JS_OP_DIV { number_value(result) } else { Value::from_f64(result) })
+    })
 }
 
 /// The JS unary operator `op` (`compiler::opflags::JS_UNARY_*`).
@@ -609,23 +684,43 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
             if val.is_float() {
                 return Ok(Value::from_f64(-val.as_f64()));
             }
-            Ok(number_value(-js_to_number(rt, val)?))
+            let primitive = to_primitive(rt, val, false)?;
+            with_converted(rt, val, primitive, |rt, primitive| {
+                if let Some(n) = bigint::integer(primitive) {
+                    return bigint::unary(rt, UnaryOp::Neg, n);
+                }
+                Ok(number_value(-js_to_number(rt, primitive)?))
+            })
         }
-        JS_UNARY_BITNOT => Ok(int_value(i64::from(!js_to_int32(rt, val)?))),
+        JS_UNARY_BITNOT => {
+            let primitive = to_primitive(rt, val, false)?;
+            with_converted(rt, val, primitive, |rt, primitive| {
+                if let Some(n) = bigint::integer(primitive) {
+                    return bigint::unary(rt, UnaryOp::Invert, n);
+                }
+                Ok(int_value(i64::from(!js_to_int32(rt, primitive)?)))
+            })
+        }
         JS_UNARY_NOT => Ok(Value::from_bool(!js_truthy(val))),
         JS_UNARY_BOOL => Ok(Value::from_bool(js_truthy(val))),
         JS_UNARY_TONUMERIC => to_numeric(rt, val),
         JS_UNARY_INC | JS_UNARY_DEC => {
             let value = to_numeric(rt, val)?;
             let increment = op == JS_UNARY_INC;
-            if value.is_bigint() {
-                int::step_heap_int(rt, value, increment)
-            } else if value.is_int() {
+            if value.is_int() {
                 Ok(int_value(value.as_int() + if increment { 1 } else { -1 }))
-            } else {
+            } else if value.is_float() {
                 Ok(Value::from_f64(
                     value.as_f64() + if increment { 1.0 } else { -1.0 },
                 ))
+            } else {
+                with_converted(rt, val, value, |rt, value| {
+                    if let Some(n) = bigint::integer(value) {
+                        let step = if increment { JS_OP_ADD } else { JS_OP_SUB };
+                        return bigint::arithmetic(rt, step, Some(n), Some(int_value(1)));
+                    }
+                    int::step_heap_int(rt, value, increment)
+                })
             }
         }
         JS_UNARY_TYPEOF => js_typeof(rt, val),
@@ -634,20 +729,45 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
     }
 }
 
+/// Runs `op` on `value`, keeping it rooted when user conversion of `source` produced it.
+fn with_converted<R>(
+    rt: &mut Rt,
+    source: Value,
+    value: Value,
+    op: impl FnOnce(&mut Rt, Value) -> PyResult<R>,
+) -> PyResult<R> {
+    if value.is_heap() && value != source {
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, value);
+            op(rt, value)
+        });
+    }
+    op(rt, value)
+}
+
 /// `key in obj`.
 pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     // The RHS check precedes ToPropertyKey; even formatting the key in this
     // error can call a user-defined toString or valueOf.
-    if is_primitive(obj) {
+    if is_primitive(obj) || symbols::is_symbol(rt, obj) {
         return Err(type_error(rt, "Right-hand side of 'in' is not an object"));
+    }
+    let array = Gc::<List>::exact(obj);
+    if array.is_some() && super::control::is_iterator_key(rt, key) {
+        return Ok(super::control::iterator_property(rt, obj)?.is_some());
+    }
+    if symbols::is_symbol(rt, key) {
+        return Ok(symbol_property(rt, obj, key, false)?.is_some());
     }
     if let Some(has) = super::typed_array::has_property(rt, obj, key, false)? {
         return Ok(has);
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
-        if super::control::is_iterator_key(rt, key) {
-            return Ok(super::control::iterator_property(rt, obj)?.is_some());
-        }
+    if let Some(items) = arguments::items(rt, obj)
+        && let Some(index) = canonical_index(key)
+    {
+        return Ok(list::has_own_index(items, index));
+    }
+    if let Some(items) = array {
         let text = if let Some(index) = canonical_index(key) {
             if list::has_own_index(items, index) {
                 return Ok(true);
@@ -685,7 +805,7 @@ fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
     if !is_callable(rt, ctor) {
         return Err(type_error(rt, "Right-hand side of 'instanceof' is not callable"));
     }
-    if is_primitive(value) {
+    if is_primitive(value) || symbols::is_symbol(rt, value) {
         return Ok(false);
     }
     let key = rt.name(Name::Prototype);
@@ -708,12 +828,13 @@ fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
 pub fn instance_of_type(rt: &Rt, value: Value, ty: Gc<Type>) -> bool {
     let ctor = ty.value(rt);
     if globals::is_array_ctor(rt, ctor) {
-        return value.is_list() || Gc::<List>::downcast(value).is_some();
+        return arguments::is_array(rt, value);
     }
+    let primitive = is_primitive(value) || symbols::is_symbol(rt, value);
     if globals::is_object_ctor(rt, ctor) {
-        return !is_primitive(value);
+        return !primitive;
     }
-    if is_primitive(value) {
+    if primitive {
         return false;
     }
     let actual = rt.type_of(value);
@@ -840,6 +961,12 @@ fn index_text(text: Gc<Str>) -> Option<usize> {
     Some(value)
 }
 
+/// Canonical array-index property names sort before other string keys.
+pub(super) fn property_index(key: Gc<Str>) -> Option<u32> {
+    let index = u32::try_from(index_text(key)?).ok()?;
+    (index != u32::MAX).then_some(index)
+}
+
 /// Looks `key` up in `start` and its prototype chain: own entries of each dict, the
 /// `[[Prototype]]` field of `JsProtoDict`s, then `Object.prototype` after a plain dict.
 /// Non-dict prototypes (classes, instances) answer through Python attribute lookup.
@@ -868,7 +995,11 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
             if let Some(found) = super::class_prototype::lookup_chain(rt, current, receiver, key, read)? {
                 return Ok(found);
             }
-            return attribute::getattr_opt(rt, current, key);
+            return if symbols::is_symbol(rt, key) {
+                symbols::get(rt, current, key)
+            } else {
+                attribute::getattr_opt(rt, current, key)
+            };
         };
         if let Some(value) = dict::lookup(rt, storage, key)? {
             return if read {
@@ -888,6 +1019,26 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
     Err(type_error(rt, "Cyclic __proto__ value"))
 }
 
+/// The symbol-keyed property `key` of `obj`; `read` runs accessors (`Get`), else it only
+/// reports presence (`HasProperty`).
+fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
+    if Gc::<Dict>::downcast(obj).is_some() {
+        return lookup_chain(rt, obj, obj, key, read);
+    }
+    let prototype = if obj.is_list() {
+        Some(&JS_ARRAY_PROTO_KEY)
+    } else if obj.is_str() {
+        Some(&JS_STRING_PROTO_KEY)
+    } else {
+        None
+    };
+    if let Some(prototype) = prototype {
+        let proto = state_rt(rt, prototype);
+        return lookup_chain(rt, proto, obj, key, read);
+    }
+    symbols::get(rt, obj, key)
+}
+
 /// `obj.name` for the property name string `key`.
 ///
 /// # Errors
@@ -898,17 +1049,40 @@ pub fn js_get_prop_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<
 
 /// [`js_get_prop_slow`] on a runtime.
 pub fn get_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+    if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
+        // `iterator_property` reports its own null/undefined error and the storage slots of
+        // the built-in prototypes; other receivers keep their symbol keys as ordinary entries.
+        if super::control::is_iterator_key(rt, key)
+            && let Some(method) = super::control::iterator_property(rt, obj)?
+        {
+            return Ok(method);
+        }
+        if obj.is_none() || obj.is_undefined() {
+            return Err(type_error(rt, "Cannot read properties of null or undefined"));
+        }
+        return Ok(symbol_property(rt, obj, key, true)?.unwrap_or(Value::UNDEFINED));
+    }
     if let Some(value) = super::typed_array::get_property(rt, obj, key)? {
         return Ok(value);
     }
     get_ordinary_prop(rt, obj, key)
 }
 
-fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+/// Ordinary `[[Get]]` of a non-symbol key, below the typed-array hook (which falls back
+/// here, so this must never call back into it).
+pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     let text = Gc::<Str>::exact(key);
     if Gc::<Dict>::downcast(obj).is_some() {
         return Ok(chain_lookup(rt, obj, key)?.unwrap_or(Value::UNDEFINED));
+    }
+    if promise::is_promise(rt, obj) {
+        return Ok(promise::js_lookup(rt, obj, key)?.unwrap_or(Value::UNDEFINED));
+    }
+    if let Some(items) = arguments::items(rt, obj)
+        && let Some(index) = text.and_then(index_text)
+    {
+        return Ok(list::item_at(items, index).unwrap_or(Value::UNDEFINED));
     }
     if let Some(items) = Gc::<List>::exact(obj) {
         if text.is_some_and(|t| str_is(t, "length")) {
@@ -960,6 +1134,9 @@ fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     if let Some(value) = found.or(default_constructor) {
         return Ok(value);
     }
+    if let Some(method) = promise::awaitable_lookup(rt, obj, key)? {
+        return Ok(method);
+    }
     if let Some(func) = Gc::<crate::function::Function>::exact(obj)
         && let Some(t) = text
     {
@@ -997,7 +1174,7 @@ fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
             return new_str(rt, &shown);
         }
     }
-    Ok(Value::UNDEFINED)
+    Ok(chain_lookup(rt, state_rt(rt, &JS_OBJECT_PROTO_KEY), key)?.unwrap_or(Value::UNDEFINED))
 }
 
 /// `obj.name = val`.
@@ -1010,13 +1187,37 @@ pub fn js_set_prop_slow(vm: &mut VmThread, obj: Value, name: Value, val: Value) 
 
 /// [`js_set_prop_slow`] on a runtime.
 pub fn set_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
+        return set_symbol_prop(rt, obj, key, val);
+    }
     if super::typed_array::set_property(rt, obj, key, val)? {
         return Ok(());
     }
     set_ordinary_prop(rt, obj, key, val)
 }
 
-fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+/// `obj[key] = val` for a symbol `key`, which never coerces to a string name.
+fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    if obj.is_none() || obj.is_undefined() {
+        return Err(type_error(rt, "Cannot set properties of null or undefined"));
+    }
+    if super::control::is_iterator_key(rt, key)
+        && super::control::set_iterator_property(rt, obj, Some(val))?
+    {
+        return Ok(());
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        return object_literal::set_dict_property(rt, storage, obj, key, val);
+    }
+    if is_primitive(obj) || symbols::is_symbol(rt, obj) {
+        return Ok(());
+    }
+    symbols::set(rt, obj, key, val)
+}
+
+/// Ordinary `[[Set]]` of a non-symbol key, below the typed-array hook (which falls back
+/// here, so this must never call back into it).
+pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         return object_literal::set_dict_property(rt, storage, obj, key, val);
@@ -1079,17 +1280,24 @@ pub fn set_index(rt: &mut Rt, items: Gc<List>, index: usize, val: Value) -> PyRe
 /// `TypeError` on `undefined`/`null`; propagates lookup errors.
 pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, Value)> {
     let rt = &mut vm.rt;
-    let key = if name.is_str() { name } else { js_to_string(rt, name)? };
     let with_receiver = |found: Option<Value>| match found {
         Some(method) if binds_receiver(method) => (method, obj),
         Some(method) => (method, Value::NO_SELF),
         None => (Value::UNDEFINED, Value::NO_SELF),
     };
+    if !name.is_str() && (super::control::is_iterator_key(rt, name) || symbols::is_symbol(rt, name)) {
+        let value = get_prop(rt, obj, name)?;
+        return Ok(if value.is_undefined() { (value, Value::NO_SELF) } else { with_receiver(Some(value)) });
+    }
+    let key = if name.is_str() { name } else { js_to_string(rt, name)? };
     if let Some(value) = super::typed_array::get_property(rt, obj, key)? {
         return Ok(with_receiver(Some(value)));
     }
     if Gc::<Dict>::downcast(obj).is_some() {
         return Ok(with_receiver(chain_lookup(rt, obj, key)?));
+    }
+    if promise::is_promise(rt, obj) {
+        return Ok(with_receiver(promise::js_lookup(rt, obj, key)?));
     }
     if Gc::<List>::exact(obj).is_some() || Gc::<Str>::exact(obj).is_some() {
         return Ok(with_receiver(Some(get_ordinary_prop(rt, obj, key)?)));
@@ -1157,6 +1365,7 @@ fn has_slot(rt: &Rt, obj: Value, slot: Slot) -> bool {
 fn prepare_property_key(rt: &mut Rt, object: Value, key: Value) -> PyResult<Value> {
     if is_primitive(key)
         || super::control::is_iterator_key(rt, key)
+        || symbols::is_symbol(rt, key)
         || object.is_none()
         || object.is_undefined()
         || (!is_primitive(object)
@@ -1179,11 +1388,14 @@ pub fn js_get_elem_slow(vm: &mut VmThread, obj: Value, key: Value) -> PyResult<V
 
 /// [`js_get_elem_slow`] on a runtime.
 pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
-    if super::control::is_iterator_key(rt, key) {
-        return Ok(super::control::iterator_property(rt, obj)?.unwrap_or(Value::UNDEFINED));
+    if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
+        return get_prop(rt, obj, key);
     }
     if let Some(value) = super::typed_array::get_property(rt, obj, key)? {
         return Ok(value);
+    }
+    if arguments::items(rt, obj).is_some() {
+        return get_ordinary_prop(rt, obj, key);
     }
     if let Some(items) = Gc::<List>::exact(obj) {
         if !key.is_str() && let Some(index) = canonical_index(key) {
@@ -1235,13 +1447,16 @@ pub fn js_set_elem_slow(vm: &mut VmThread, obj: Value, key: Value, val: Value) -
 
 /// [`js_set_elem_slow`] on a runtime.
 pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
-    if super::control::is_iterator_key(rt, key)
-        && super::control::set_iterator_property(rt, obj, Some(val))?
-    {
-        return Ok(());
+    if super::control::is_iterator_key(rt, key) || symbols::is_symbol(rt, key) {
+        return set_symbol_prop(rt, obj, key, val);
     }
     if super::typed_array::set_property(rt, obj, key, val)? {
         return Ok(());
+    }
+    if let Some(items) = arguments::items(rt, obj)
+        && let Some(index) = array_index(rt, key)?
+    {
+        return set_index(rt, items, index, val);
     }
     if let Some(items) = Gc::<List>::exact(obj) {
         if let Some(index) = array_index(rt, key)? {

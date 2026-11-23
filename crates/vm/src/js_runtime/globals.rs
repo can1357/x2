@@ -85,7 +85,6 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
     put(rt, globals, "NaN", Value::from_f64(f64::NAN))?;
     put(rt, globals, "Infinity", Value::from_f64(f64::INFINITY))?;
     put(rt, globals, "globalThis", globals_value)?;
-    super::control::install_symbol(rt, globals)?;
     add_natives(rt, globals, GLOBAL_FUNCTIONS)?;
 
     let console = dict::new(rt)?;
@@ -113,7 +112,6 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
     put(rt, globals, "JSON", json)?;
 
     install_constructors(rt, globals)?;
-    super::typed_array::install(rt, globals)?;
     install_errors(rt, globals)?;
     for (key, ty) in [("Map", &JS_MAP_TYPE), ("Set", &JS_SET_TYPE)] {
         let ty = registered(rt, ty)?;
@@ -416,6 +414,9 @@ fn function_name(rt: &mut Rt, value: Value) -> PyResult<String> {
 
 /// Node-style `util.inspect` of `value` at nesting `depth`.
 pub fn inspect(rt: &mut Rt, value: Value, depth: usize) -> PyResult<String> {
+    if super::promise::is_promise(rt, value) {
+        return super::promise::inspect_text(rt, value);
+    }
     if let Some(text) = Gc::<Str>::exact(value) {
         return Ok(if depth == 0 { rust_text(text) } else { quote(&rust_text(text)) });
     }
@@ -748,6 +749,7 @@ pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     constructor(object_new),
     static_fn("keys", object_keys),
     static_fn("getOwnPropertyNames", object_property_names),
+    static_fn("getOwnPropertySymbols", object_symbols),
     static_fn("values", object_values),
     static_fn("entries", object_entries),
     static_fn("assign", object_assign),
@@ -779,6 +781,20 @@ fn require_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
         return Err(type_error(rt, "Cannot convert undefined or null to object"));
     }
     Ok(value)
+}
+
+fn object_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let obj = require_object(rt, arg(args, 0))?;
+    let out = list::with_capacity(rt, 0)?;
+    if let Some(storage) = super::symbols::own_dict(rt, obj) {
+        let mut cursor = 0;
+        while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+            if super::symbols::is_symbol(rt, key) {
+                list::append(rt, out, key)?;
+            }
+        }
+    }
+    Ok(out.value(rt))
 }
 
 pub(super) fn object_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -909,6 +925,15 @@ fn object_get_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     if is_proto_dict(rt, obj) {
         return Ok(proto_dict_proto(rt, obj));
     }
+    if let Some(ty) = Gc::<Type>::downcast(obj) {
+        if let Some(base) = ty.base.get()
+            && base != rt.ty(BuiltinType::Object)
+            && base != rt.ty(BuiltinType::Exception)
+        {
+            return Ok(base.value(rt));
+        }
+        return Ok(state_rt(rt, &JS_FUNCTION_PROTO_KEY));
+    }
     let key = if Gc::<Dict>::downcast(obj).is_some() {
         &JS_OBJECT_PROTO_KEY
     } else if obj.is_list() {
@@ -956,8 +981,7 @@ fn define(rt: &mut Rt, obj: Value, key: Value, descriptor: Value) -> PyResult<()
 
 fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
-    let key = js_to_string(rt, arg(args, 1))?;
-    define(rt, obj, key, arg(args, 2))?;
+    define(rt, obj, arg(args, 1), arg(args, 2))?;
     Ok(obj)
 }
 
@@ -986,8 +1010,8 @@ fn array_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     list::from_slice(rt, args)
 }
 
-fn array_is_array(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(Gc::<List>::downcast(arg(args, 0)).is_some()))
+fn array_is_array(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(super::arguments::is_array(rt, arg(args, 0))))
 }
 
 fn array_from(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1046,6 +1070,9 @@ fn string_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if args.is_empty() {
         return new_str(rt, "");
     }
+    if super::symbols::is_symbol(rt, args[0]) {
+        return super::symbols::descriptive_string(rt, args[0]);
+    }
     js_to_string(rt, args[0])
 }
 
@@ -1083,9 +1110,12 @@ fn number_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if args.is_empty() {
         return Ok(int_value(0));
     }
-    let value = args[0];
+    let value = super::ops_helpers::to_primitive(rt, args[0], false)?;
     if value.is_int() || value.is_float() {
         return Ok(value);
+    }
+    if let Some(n) = super::bigint::integer(value) {
+        return Ok(number_value(super::bigint::to_f64(rt, n)));
     }
     Ok(number_value(js_to_number(rt, value)?))
 }

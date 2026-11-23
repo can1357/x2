@@ -141,6 +141,8 @@ bit_flags! {
         JS_THIS = 0x2000_0000,
         /// An ordinary synchronous `JavaScript` function declaration or expression usable with `new`.
         JS_CONSTRUCTABLE = 0x4000_0000,
+        /// Collects the original explicit arguments after the formal parameter slots.
+        JS_ARGUMENTS = 0x8000_0000,
     }
 }
 
@@ -164,6 +166,7 @@ impl CodeFlags {
             + kwonly
             + self.contains(Self::VARARGS) as u32
             + self.contains(Self::VARKEYWORDS) as u32
+            + self.contains(Self::JS_ARGUMENTS) as u32
     }
 }
 
@@ -412,6 +415,25 @@ pub enum Intrinsic {
     JsObjectDefine,
     /// Applies an object literal's `__proto__` initializer without a global lookup.
     JsObjectWithProto,
+    /// `js_await(value)`: the promise a `JavaScript` `await` suspends on (any value, thenable
+    /// or Python awaitable converted, marked handled); the delegate of the `await` loop.
+    JsAwait,
+    /// `js_get_async_iterator(iterable)`: the iterator `for await … of` drives with
+    /// `AITER_NEXT` (async generators, `[Symbol.asyncIterator]`, Python async iterables,
+    /// sync iterables).
+    JsGetAsyncIterator,
+    /// `js_import_async(specifier, from_file)`: dynamic `import()`, a promise of the module.
+    JsImportAsync,
+    /// Registers a `using` resource and its disposer on the current lexical stack.
+    JsAddDisposable,
+    /// Runs a lexical stack's disposers, combining any errors with a pending exception.
+    JsDispose,
+    /// Wraps a constant Python integer as a JavaScript BigInt literal.
+    JsBigInt,
+    /// Raises a JavaScript TypeError on writing an immutable lexical binding.
+    JsReadonly,
+    /// Closes a JavaScript iterator when a loop finishes abruptly.
+    JsCloseIterator,
 }
 
 impl Constant {

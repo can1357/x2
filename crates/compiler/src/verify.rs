@@ -210,7 +210,8 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
         + u64::from(code.argcount)
         + u64::from(code.kwonly)
         + u64::from(code.flags.contains(CodeFlags::VARARGS))
-        + u64::from(code.flags.contains(CodeFlags::VARKEYWORDS));
+        + u64::from(code.flags.contains(CodeFlags::VARKEYWORDS))
+        + u64::from(code.flags.contains(CodeFlags::JS_ARGUMENTS));
     if code.framesize > MAX_FRAMESIZE {
         return Err(error(
             code,

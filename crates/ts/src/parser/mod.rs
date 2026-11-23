@@ -82,6 +82,9 @@ struct Parser {
     in_namespace: bool,
     /// Inside a `declare` declaration: bodies and initializers may be missing.
     ambient: bool,
+    /// The statement list being parsed may hold `using` declarations: a block, a body
+    /// or a module, not a script's top level or a `case` clause.
+    using_allowed: bool,
     /// The `in` operator is excluded (the head of a `for` statement).
     no_in: bool,
     /// Whether the next arrow function may carry a return type annotation; cleared
@@ -114,6 +117,7 @@ impl Parser {
             in_class: false,
             in_namespace: false,
             ambient: false,
+            using_allowed: mode == Mode::Module,
             no_in: false,
             allow_arrow_return_type: true,
             labels: Vec::new(),
@@ -1070,6 +1074,82 @@ mod tests {
         fails("try {}");
         fails("if (x) let y = 1;");
         fails("delete x;");
+    }
+
+    #[test]
+    fn using_declarations() {
+        let stmts = body(
+            "using a: Disposable = r(), b = null;
+            await using c = r();
+            {
+                using d = r() as Disposable;
+            }
+            for (using x of xs) {}
+            for (await using y of ys) {}
+            for await (using z of zs) {}
+            for (using h = r(), n = null; ;) break;
+            let using = [1];
+            using[0];
+            using
+            x;
+            for (using of [2]) {}
+            for (using in o) {}
+            for (using of = null; ;) break;
+            async function f() { await using\nx; }",
+        );
+        assert_eq!(stmts.len(), 15);
+        let Stmt::VarDecl { kind: VarKind::Using, decls, .. } = &stmts[0] else {
+            panic!("expected a `using` declaration, got {:?}", stmts[0]);
+        };
+        assert_eq!(decls.len(), 2);
+        assert!(matches!(&stmts[1], Stmt::VarDecl { kind: VarKind::AwaitUsing, .. }));
+        assert!(matches!(&stmts[2], Stmt::Block(body, _) if matches!(&body[0], Stmt::VarDecl { kind: VarKind::Using, .. })));
+        assert!(matches!(&stmts[3], Stmt::ForOf { is_await: false, left: ForEachLeft::VarDecl { kind: VarKind::Using, .. }, .. }));
+        assert!(matches!(&stmts[4], Stmt::ForOf { is_await: false, left: ForEachLeft::VarDecl { kind: VarKind::AwaitUsing, .. }, .. }));
+        assert!(matches!(&stmts[5], Stmt::ForOf { is_await: true, left: ForEachLeft::VarDecl { kind: VarKind::Using, .. }, .. }));
+        assert!(matches!(&stmts[6], Stmt::For { init: Some(ForInit::VarDecl { kind: VarKind::Using, decls, .. }), .. } if decls.len() == 2));
+        // `using` stays an identifier everywhere a declaration cannot start.
+        assert!(matches!(&stmts[7], Stmt::VarDecl { kind: VarKind::Let, .. }));
+        assert!(matches!(&stmts[8], Stmt::Expr(Expr::Member { .. }, _)));
+        assert!(matches!(&stmts[9], Stmt::Expr(Expr::Ident(..), _)));
+        assert!(matches!(&stmts[10], Stmt::Expr(Expr::Ident(..), _)));
+        assert!(matches!(&stmts[11], Stmt::ForOf { left: ForEachLeft::Pattern(Pattern::Ident(..)), .. }));
+        assert!(matches!(&stmts[12], Stmt::ForIn { left: ForEachLeft::Pattern(Pattern::Ident(..)), .. }));
+        assert!(matches!(&stmts[13], Stmt::For { init: Some(ForInit::VarDecl { kind: VarKind::Using, .. }), .. }));
+        let Stmt::FuncDecl(func) = &stmts[14] else {
+            panic!("expected a function");
+        };
+        assert!(matches!(&func.body[..], [Stmt::Expr(Expr::Await(..), _), Stmt::Expr(Expr::Ident(..), _)]));
+        assert!(parse("function f() { using x = r(); } { using y = r(); } for (using z of zs) {}", Mode::Script).is_ok());
+        assert!(parse("let using = 1; using + 1;", Mode::Script).is_ok());
+        assert!(parse("using x = null;", Mode::Script).is_err());
+        assert!(parse("using x: Disposable = null;", Mode::Script).is_err());
+        assert!(parse("(function () { await using x = null; })", Mode::Script).is_err());
+        assert!(parse("(function () { using await = null; return 1; })", Mode::Script).is_ok());
+        fails("switch (1) { case 1: using x = null; }");
+        fails("switch (1) { default: using x = null; }");
+        fails("function f() { if (1) using x = null; }");
+        fails("function f() { l: using x = null; }");
+        fails("function f() { while (0) using x = null; }");
+        fails("function f() { for (using x in {}); }");
+        fails("function f() { for (using x = null of []); }");
+        fails("function f() { for (using x, y of []); }");
+        fails("function f() { using x; }");
+        fails("function f() { using x: Disposable; }");
+        fails("function f() { using x = null, y; }");
+        fails("function f() { using x = null, [y] = []; }");
+        fails("function f() { using x = null, { y } = {}; }");
+        fails("function f() { using { x }: Disposable = null; }");
+        fails("function f() { using let = null; }");
+        fails("function* g() { using yield = null; }");
+        fails("async function f() { using await = null; }");
+        fails("async function f() { await\nusing x = null; }");
+        fails("async function f() { if (1) await using x = null; }");
+        fails("async function f() { switch (1) { case 1: await using x = null; } }");
+        fails("function f() { await using x = null; }");
+        fails("declare using x: Disposable;");
+        fails("export using x = null;");
+        fails("export await using x = null;");
     }
 
     #[test]

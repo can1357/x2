@@ -88,6 +88,263 @@ fn dquickts_language_fixtures() {
     }
 }
 
+#[test]
+fn javascript_arguments_keeps_original_inputs_across_arrow_capture() {
+    let s = Scratch::new("ts_arguments");
+    let main = s.write(
+        "args.ts",
+        r#"
+function collect(first = 100, ...rest: number[]) {
+    const original = () => arguments;
+    first = 20;
+    const args = original();
+    if (Array.isArray(args) || args.length !== 2 || !(1 in args)) throw new Error("arguments shape");
+    return args["0"] + args[1] + rest[0];
+}
+const owner = { capture() { return () => arguments[0]; } };
+if (collect(2, 10) !== 22 || owner.capture(42)() !== 42) throw new Error("arguments inputs");
+"#,
+    );
+    run_ok(&[], &main);
+}
+
+#[test]
+fn symbols_keep_identity_as_dict_properties() {
+    let s = Scratch::new("ts_symbols");
+    s.write(
+        "keys.ts",
+        "export const key = Symbol.for('test');\nexport const SymbolKey = Symbol('test');\n",
+    );
+    let main = s.write(
+        "main.ts",
+        r#"
+import { key, SymbolKey } from "./keys.js";
+const same = Symbol.for("test");
+const obj = { [key]: 40, [SymbolKey]() { return 2; } };
+if (key !== same || key === SymbolKey || Symbol.keyFor(key) !== "test") throw new Error("identity");
+if (typeof key !== "symbol" || String(SymbolKey) !== "Symbol(test)") throw new Error("symbol primitive");
+if (Object.keys(obj).length !== 0 || !(key in obj) || !Object.hasOwn(obj, same)) throw new Error("symbol enumeration");
+if (Object.getOwnPropertySymbols(obj)[1] !== SymbolKey) throw new Error("symbol reflection");
+class Method {
+    [SymbolKey]() { return 2; }
+}
+class Child extends Method {}
+if (new Child()[SymbolKey]() !== 2) throw new Error("computed class method");
+console.log(obj[same] + obj[SymbolKey]());
+delete obj[key];
+if (key in obj) throw new Error("symbol deletion");
+
+function Receiver(value) { this.x = 1; return value; }
+function total(value) {
+    let sum = 0;
+    for (let i = 0; i < 2000; i++) sum += new Receiver(value).x;
+    return sum;
+}
+if (total({ x: 2 }) !== 4000 || total(0n) !== 2000 || total(key) !== 2000) {
+    throw new Error("constructor result must distinguish boxed primitives from objects");
+}
+"#,
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--jit-hotloop=4"],
+        &["--jit=off", "--baseline=always"],
+    ] {
+        let (stdout, _) = run_ok(flags, &main);
+        assert_eq!(stdout, "42\n");
+    }
+}
+
+#[test]
+fn frozen_node_modules_are_cached_outside_python_importlib() {
+    let s = Scratch::new("ts_path");
+    let main = s.write(
+        "main.ts",
+        r#"
+import path from "node:path";
+import pathAgain from "node:path";
+import { modules } from "py:sys";
+if (path !== pathAgain) throw new Error("builtin loaded twice");
+if ("node:path" in modules) throw new Error("builtin leaked into sys.modules");
+console.log(path.posix.normalize("/usr//lib/../bin/"));
+console.log(path.win32.join("C:\\", "one", "two"));
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &main);
+    assert_eq!(stdout, "/usr/bin/\nC:\\one\\two\n");
+}
+
+#[test]
+fn typed_arrays_and_python_memoryviews_share_storage() {
+    let s = Scratch::new("ts_buffers");
+    s.write(
+        "ts_bytes.ts",
+        r#"
+export const bytes = new Uint8Array(4);
+export const words = new BigUint64Array(2);
+export function readWord() {
+    const n = words[0];
+    if (typeof n !== "bigint" || !words.includes(n) || words.includes(42)) {
+        throw new Error("64-bit loads must be BigInt");
+    }
+    return n;
+}
+new DataView(words.buffer).setBigUint64(8, 0xffffffffffffffffn, true);
+export function unwrap(owner: unknown): Uint8Array {
+    return new Uint8Array(ArrayBuffer.fromBuffer(owner));
+}
+export function readLast(): number { return bytes[3]; }
+export function setFirst(value: number): void { bytes[0] = value; }
+"#,
+    );
+    let main = s.write(
+        "main.py",
+        r#"
+from ts_bytes import bytes, words, unwrap, readLast, readWord, setFirst
+
+wide = memoryview(words)
+assert wide.format == "Q", wide.format
+assert wide[1] == 2**64 - 1
+wide[0] = 42
+assert int(readWord()) == 42
+
+view = memoryview(bytes)
+assert view.format == "B", view.format
+view[3] = 19
+assert readLast() == 19
+setFirst(23)
+assert view[0] == 23
+
+owner = bytearray(b"abc")
+js_view = unwrap(owner)
+borrowed = memoryview(js_view)
+borrowed[0] = ord("x")
+assert owner == b"xbc"
+owner[1] = ord("z")
+assert borrowed[1] == ord("z")
+print(readLast() + view[0])
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &main);
+    assert_eq!(stdout, "42\n");
+}
+
+#[test]
+fn node_buffer_uses_typed_array_views_and_shared_codecs() {
+    let s = Scratch::new("ts_node_buffer");
+    let main = s.write(
+        "main.ts",
+        r#"
+import { Buffer } from "node:buffer";
+const b = Buffer.from("6c7079", "hex");
+const view = b.slice(1);
+if (!Buffer.isBuffer(view)) throw new Error("slice lost the Buffer class");
+view[0] = 97;
+const output = Buffer.alloc(4);
+if (output.write("😀x") !== 4) throw new Error("UTF-8 code point split");
+console.log(b.toString());
+console.log(output.toString("hex"));
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &main);
+    assert_eq!(stdout, "lay\nf09f9880\n");
+}
+
+#[test]
+fn typescript_async_uses_the_python_await_protocol() {
+    let s = Scratch::new("ts_asyncio");
+    s.write(
+        "js_tasks.ts",
+        r#"
+import { sleep } from "py:asyncio";
+
+export async function fetch_value(n: number): Promise<number> {
+    const settled = await sleep(0.001, n);
+    return settled + 1;
+}
+"#,
+    );
+    let main = s.write(
+        "main.py",
+        r#"
+import asyncio
+from js_tasks import fetch_value
+
+async def main():
+    results = await asyncio.gather(fetch_value(20), fetch_value(20))
+    assert sum(results) == 42, results
+    assert not hasattr(asyncio.Future, "then")
+    return sum(results)
+
+print(asyncio.run(main()))
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &main);
+    assert_eq!(stdout, "42\n");
+}
+
+#[test]
+fn python_coroutine_has_a_then_view_in_typescript() {
+    let s = Scratch::new("ts_then");
+    s.write("py_tasks.py", "async def fetch():\n    return 41\n");
+    let main = s.write(
+        "main.ts",
+        r#"
+import { fetch } from "./py_tasks.py";
+console.log(await fetch().then((value: number) => value + 1));
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &main);
+    assert_eq!(stdout, "42\n");
+}
+
+#[test]
+fn python_import_waits_for_typescript_top_level_await() {
+    let s = Scratch::new("ts_top_level_await");
+    s.write(
+        "js_module.ts",
+        "export const result: number = await Promise.resolve(42);\n",
+    );
+    let main = s.write("main.py", "from js_module import result\nprint(result)\n");
+    let (stdout, _) = run_ok(&[], &main);
+    assert_eq!(stdout, "42\n");
+}
+
+#[test]
+fn typescript_async_starts_eagerly_and_resumes_on_a_microtask() {
+    let s = Scratch::new("ts_microtasks");
+    let main = s.write(
+        "main.ts",
+        r#"
+async function run(): Promise<void> {
+    console.log("first");
+    await null;
+    console.log("last");
+}
+run();
+console.log("middle");
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &main);
+    assert_eq!(stdout, "first\nmiddle\nlast\n");
+}
+
+#[test]
+fn typescript_catch_does_not_swallow_python_system_exit() {
+    let s = Scratch::new("ts_system_exit");
+    s.write("py_helper.py", "def stop():\n    raise SystemExit(23)\n");
+    let main = s.write(
+        "main.ts",
+        r#"
+import { stop } from "./py_helper.py";
+try { stop(); } catch { console.log("caught"); }
+"#,
+    );
+    let output = run(&[], &main, &[]);
+    assert_eq!(output.status.code(), Some(23), "{:?}", output);
+    assert!(output.stdout.is_empty());
+}
+
 /// A TS prelude: `check` throws with its label when a condition fails.
 const CHECK: &str = r#"
 function check(cond: boolean, label: string): void {

@@ -2181,6 +2181,9 @@ impl VmThread {
                 self.rt.clear_exception();
             }
         }
+        if !self.state(&crate::js_runtime::JS_BUILTINS_KEY).is_unbound() {
+            crate::js_runtime::on_thread_exit(self);
+        }
     }
 
     /// Registers the initialiser of native module `name` (replacing an earlier one). The table

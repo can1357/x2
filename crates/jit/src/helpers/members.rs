@@ -24,8 +24,10 @@ super::js_helpers!(members;
     JS_PROTO_LINK => ("js_proto_link", proto_link, &[TH, VL], IrType::VAL, Effects::LOAD),
     /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
     JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
-    /// Immutable length of an exact TypedArray.
-    JS_TYPED_LEN => ("js_typed_len", typed_len, &[VL], IrType::I64, Effects::PURE),
+    /// Current length of an exact TypedArray; its buffer may detach or resize.
+    JS_TYPED_LEN => ("js_typed_len", typed_len, &[VL], IrType::I64, Effects::LOAD),
+    /// Whether an exact TypedArray's backing buffer permits native writes.
+    JS_TYPED_WRITABLE => ("js_typed_writable", typed_writable, &[VL], IrType::I64, Effects::PURE),
     /// Numeric indexed read of an exact TypedArray; `undefined` for invalid or out-of-range indices.
     JS_TYPED_GET => ("js_typed_get", typed_get, &[VL, VL], IrType::VAL, Effects::LOAD),
     /// Numeric indexed write of an exact TypedArray with a non-coercive primitive operand.
@@ -84,6 +86,11 @@ extern "C" fn typed_len(array: Value) -> i64 {
     typed_array::storage_view(&array).expect("exact TypedArray guard").len() as i64
 }
 
+extern "C" fn typed_writable(array: Value) -> i64 {
+    let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
+    i64::from(!array.is_readonly())
+}
+
 extern "C" fn typed_get(array: Value, key: Value) -> u64 {
     let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
     typed_array::numeric_index(key)
@@ -96,6 +103,7 @@ extern "C" fn typed_set(array: Value, key: Value, value: Value) {
     let array = typed_array::storage_view(&array).expect("exact TypedArray guard");
     if let Some(index) = typed_array::numeric_index(key).flatten() {
         let number = typed_array::number_no_callback(value).expect("primitive value guard");
-        array.store_number(index, number);
+        let stored = array.store_number(index, number);
+        debug_assert!(stored, "writable TypedArray guard");
     }
 }

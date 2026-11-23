@@ -18,7 +18,7 @@ use crate::slow::{generic, slow};
 use crate::state::{NAME_SLOTS, NameSlot};
 use crate::{VmThread, dunder, import};
 use abi::{Ctl, FUNC_SLOT, St, Thread, Value};
-use compiler::{CellSource, IterSite, NameIdx};
+use compiler::{CellSource, CodeFlags, IterSite, NameIdx};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::slice::Slice;
@@ -779,7 +779,10 @@ pub unsafe fn GET_ITER(st: &mut St, o: impl Operands) -> Ctl {
         .type_of(value)
         .has_flags(TypeFlags::HEAP_TYPE);
     // SAFETY: handler-body contract; the X word is fetched.
-    if python_class && let Some(ctl) = unsafe { dunder::start_iter(st, o, value, o.a()) } {
+    if python_class
+        && !unsafe { running_code(st) }.has_flags(CodeFlags::JS)
+        && let Some(ctl) = unsafe { dunder::start_iter(st, o, value, o.a()) }
+    {
         return ctl;
     }
     let value = slow!(st, o, get_iter(st.th, value, site));
@@ -1021,7 +1024,11 @@ vm_path!(get_iter(value: Value, site: usize) vm => {
     let code = function.code();
     let result = if code.iter_sites()[site].site == IterSite::YieldFrom && vm.rt.is_exact(value, BuiltinType::Coroutine) {
         if code.flags() & code::CO_ITERABLE_COROUTINE != 0 { Ok(value) } else { Err(vm.rt.raise(Exc::TypeError, "cannot 'yield from' a coroutine object in a non-coroutine generator")) }
-    } else { container::iter(&mut vm.rt, value) };
+    } else if code.has_flags(CodeFlags::JS) {
+        crate::js_runtime::iterators::get_iter(&mut vm.rt, value)
+    } else {
+        container::iter(&mut vm.rt, value)
+    };
     to_abi(result)
 });
 vm_path!(import_name(name: Value, fromlist: Value, flags: usize) vm => to_abi(import::import_name_flags(vm, name, fromlist, flags)));

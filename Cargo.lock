@@ -310,6 +310,7 @@ dependencies = [
  "frontend",
  "gc",
  "libc",
+ "num-bigint",
  "objects",
  "ts",
  "unicode",

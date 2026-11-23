@@ -10,15 +10,26 @@
 //! [`ensure_installed`] builds all of it lazily, on the first TS/JS script or import.
 
 mod class_prototype;
+mod arguments;
+pub(crate) mod asyncfn;
+mod bigint;
+pub mod buffers;
 mod collections;
 mod control;
 mod globals;
+mod host;
+mod host_asyncio;
+pub(crate) mod iterators;
 mod json;
 mod object_literal;
+mod library;
 mod ops_helpers;
+mod promise;
 mod protos;
 mod trace_leaf;
 pub mod typed_array;
+mod resource;
+mod symbols;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -36,6 +47,8 @@ use objects::{
     instance, intern, mro, typeops,
 };
 
+pub(crate) use arguments::original_arguments;
+pub(crate) use host::{on_thread_exit, run_ts_main};
 pub use ops_helpers::{
     canonical_index, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
@@ -84,6 +97,10 @@ pub static JS_RANGE_ERROR_TYPE: TypeKey = TypeKey::new("RangeError");
 pub static JS_REFERENCE_ERROR_TYPE: TypeKey = TypeKey::new("ReferenceError");
 /// JS `SyntaxError`.
 pub static JS_SYNTAX_ERROR_TYPE: TypeKey = TypeKey::new("js.SyntaxError");
+/// Exact JavaScript `BigInt`, guarded separately from ordinary heap objects by the JIT.
+pub static JS_BIGINT_TYPE: TypeKey = TypeKey::new("js.BigInt");
+/// Exact JavaScript `Symbol`, guarded separately from ordinary heap objects by the JIT.
+pub static JS_SYMBOL_VALUE_TYPE: TypeKey = TypeKey::new("js.Symbol.value");
 /// JS `Map`.
 pub static JS_MAP_TYPE: TypeKey = TypeKey::new("Map");
 /// JS `Set`.
@@ -124,9 +141,21 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     collections::install(vm)?;
     control::install(vm)?;
     let builtins = globals::install(vm)?;
+    let globals = Gc::<Dict>::exact(builtins).expect("JS globals are an exact dict");
+    bigint::install(&mut vm.rt, globals)?;
+    buffers::install(&mut vm.rt, globals)?;
+    symbols::install(&mut vm.rt, globals)?;
+    control::install_iterator_methods(&mut vm.rt)?;
+    promise::install(vm, globals)?;
+    resource::install(vm, globals)?;
+    host::install_globals(vm, globals)?;
+    asyncfn::install(vm)?;
+    iterators::install(vm)?;
     for (id, def) in [
         (Intrinsic::JsNew, &JS_NEW),
         (Intrinsic::JsConstructorResult, &JS_CONSTRUCTOR_RESULT),
+        (Intrinsic::JsBigInt, &JS_BIGINT),
+        (Intrinsic::JsReadonly, &JS_READONLY),
         (Intrinsic::JsDeleteProp, &JS_DELETE_PROP),
         (Intrinsic::JsEnumKeys, &JS_ENUM_KEYS),
         (Intrinsic::JsUnwrapExc, &JS_UNWRAP_EXC),
@@ -141,6 +170,15 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
         vm.set_intrinsic(id, value);
     }
     vm.set_state(&JS_BUILTINS_KEY, builtins);
+    Ok(())
+}
+
+/// Drives an imported module's top-level await before returning its namespace to a sync caller.
+pub(crate) fn finish_module_evaluation(vm: &mut VmThread, result: Value) -> PyResult<()> {
+    host::block_on(vm, result)?;
+    if !host::is_ts_hosted(vm) {
+        host::checkpoint(vm)?;
+    }
     Ok(())
 }
 
@@ -377,7 +415,7 @@ pub(crate) fn call_this(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -
         }
         return call::call(rt, func, args, Value::NONE);
     }
-    if native_takes_this(func) {
+    if native_takes_this(func) || matches!(descr::native_entry(func), Some(descr::NativeEntry::Unbound { .. })) {
         return call::call_with_self(rt, func, this, args, Value::NONE);
     }
     call::call(rt, func, args, Value::NONE)
@@ -451,7 +489,7 @@ pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
         }
         if let Some(storage) = Gc::<Dict>::downcast(obj) {
             object_literal::visit_dict_keys(rt, storage, false, |rt, _, key| list::append(rt, out, key))?;
-        } else if let Some(items) = Gc::<List>::exact(obj) {
+        } else if let Some(items) = Gc::<List>::exact(obj).or_else(|| arguments::items(rt, obj)) {
             for index in 0..list::len(items) {
                 if list::has_own_index(items, index) {
                     let key = ops_helpers::integer_to_string(rt, index as i64)?;
@@ -542,6 +580,8 @@ fn thrown_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
 // Intrinsics.
 // ---------------------------------------------------------------------------------------
 
+static JS_BIGINT: MethodDef = MethodDef::method("_js_bigint", NativeFn::OneArg(js_bigint));
+static JS_READONLY: MethodDef = MethodDef::method("_js_readonly", NativeFn::NoArgs(js_readonly));
 static JS_NEW: MethodDef = MethodDef::method(
     "_js_new",
     NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: js_new },
@@ -579,8 +619,20 @@ pub(super) fn materialize_function_prototype(rt: &mut Rt, ctor: Value) -> PyResu
 }
 
 /// Whether a constructor's result replaces the new object (`return obj` in a constructor).
-const fn is_js_object(value: Value) -> bool {
-    value.is_heap() && !value.is_str() && !value.is_bigint()
+fn is_js_object(value: Value) -> bool {
+    value.is_heap()
+        && !value.is_str()
+        && !value.is_bigint()
+        && bigint::integer(value).is_none()
+        && !symbols::is_symbol_value(value)
+}
+
+fn js_readonly(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    Err(type_error(rt, "Assignment to constant variable."))
+}
+
+fn js_bigint(rt: &mut Rt, _: Value, integer: Value) -> PyResult<Value> {
+    bigint::from_int(rt, integer)
 }
 
 /// A linked, fixed positional JS constructor that can run in the caller's driver.
@@ -626,7 +678,8 @@ impl JsNewPlan {
             && arity >= usize::from(receiver)
             && code.kwonly() == 0
             && !code.has_flags(CodeFlags::VARARGS)
-            && !code.has_flags(CodeFlags::VARKEYWORDS))
+            && !code.has_flags(CodeFlags::VARKEYWORDS)
+            && !code.has_flags(CodeFlags::JS_ARGUMENTS))
         .then_some(arity)
     }
 }
@@ -688,7 +741,7 @@ pub fn js_new_function_proto(rt: &Rt, ctor: Value) -> Option<Value> {
 
 /// Chooses a JS constructor's return value without coercion or callbacks.
 #[inline]
-pub const fn js_new_result(instance: Value, result: Value) -> Value {
+pub fn js_new_result(instance: Value, result: Value) -> Value {
     if is_js_object(result) { result } else { instance }
 }
 
@@ -719,6 +772,15 @@ fn js_initializer(class: Gc<Type>) -> Option<Gc<Function>> {
 fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let ctor = args[0];
     let rest = &args[1..];
+    if symbols::is_constructor(rt, ctor) {
+        return Err(type_error(rt, "Symbol is not a constructor"));
+    }
+    if bigint::is_constructor(rt, ctor) {
+        return Err(type_error(rt, "BigInt is not a constructor"));
+    }
+    if let Some(value) = resource::construct(rt, ctor, rest)? {
+        return Ok(value);
+    }
     if let Some(value) = typed_array::construct(rt, ctor, rest)? {
         return Ok(value);
     }
@@ -807,6 +869,14 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if control::is_iterator_key(rt, key) && control::set_iterator_property(rt, obj, None)? {
         return Ok(Value::TRUE);
     }
+    if symbols::is_symbol(rt, key) {
+        if let Some(storage) = symbols::own_dict(rt, obj)
+            && dict::lookup(rt, storage, key)?.is_some()
+        {
+            dict::delitem(rt, storage, key)?;
+        }
+        return Ok(Value::TRUE);
+    }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
         let text = js_to_string(rt, key)?;
         if dict::lookup(rt, storage, text)?.is_some() {
@@ -889,6 +959,9 @@ pub(crate) fn wrap_thrown_value(rt: &mut Rt, val: Value) -> PyResult<Value> {
 
 /// `catch (e)`: the raw thrown value of a `JsThrownValue`, else the exception itself.
 fn js_unwrap_exc(rt: &mut Rt, _: Value, exc: Value) -> PyResult<Value> {
+    if asyncfn::is_uncatchable(rt, exc) {
+        return Err(vm_of(rt).raise_propagating(exc));
+    }
     if is_js_instance(rt, exc, &JS_THROWN_VALUE_TYPE) {
         return thrown_value(rt, exc);
     }
@@ -932,8 +1005,8 @@ fn js_object_rest(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 /// The suffixes tried, in order, for a relative import specifier.
-const RELATIVE_CANDIDATES: [&str; 10] = [
-    "", ".ts", ".mts", ".js", ".mjs", ".py", "/index.ts", "/index.js", "/__init__.py", "/index.mjs",
+const RELATIVE_CANDIDATES: [&str; 9] = [
+    ".ts", ".mts", ".js", ".mjs", ".py", "/index.ts", "/index.js", "/__init__.py", "/index.mjs",
 ];
 
 /// `import … from specifier` in the file `from_file`.
@@ -941,16 +1014,40 @@ fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(spec) = Gc::<Str>::exact(args[0]).map(rust_text) else {
         return Err(type_error(rt, "module specifier must be a string"));
     };
+    if spec == "internal:loop" {
+        return host::loop_module(vm_of(rt));
+    }
+    if spec == "internal:buffer" {
+        return library::buffer_codecs(vm_of(rt));
+    }
+    if spec.starts_with("node:") || spec.starts_with("internal:") {
+        return library::load(vm_of(rt), &spec);
+    }
     let from = Gc::<Str>::exact(arg(args, 1)).map_or_default(rust_text);
     if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
         let base = Path::new(&from).parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let joined = base.join(&spec);
-        let found = RELATIVE_CANDIDATES.iter().find_map(|suffix| {
-            let mut text = joined.as_os_str().to_os_string();
-            text.push(suffix);
-            let path = PathBuf::from(text);
-            path.is_file().then_some(path)
-        });
+        let found = if joined.is_file() {
+            Some(joined)
+        } else {
+            let ts_ext = match joined.extension().and_then(|ext| ext.to_str()) {
+                Some("js") => Some("ts"),
+                Some("mjs") => Some("mts"),
+                Some("cjs") => Some("cts"),
+                _ => None,
+            };
+            ts_ext
+                .map(|ext| joined.with_extension(ext))
+                .filter(|path| path.is_file())
+                .or_else(|| {
+                    RELATIVE_CANDIDATES.iter().find_map(|suffix| {
+                        let mut text = joined.as_os_str().to_os_string();
+                        text.push(suffix);
+                        let path = PathBuf::from(text);
+                        path.is_file().then_some(path)
+                    })
+                })
+        };
         let Some(path) = found else {
             return Err(rt.raise(
                 Exc::ModuleNotFoundError,
@@ -960,7 +1057,7 @@ fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let path = path.canonicalize().unwrap_or(path);
         return load_path(vm_of(rt), &path);
     }
-    let bare = spec.strip_prefix("node:").unwrap_or(&spec);
+    let bare = spec.strip_prefix("py:").unwrap_or(&spec);
     let module_name = new_str(rt, bare)?;
     crate::import::import_module(vm_of(rt), module_name)
 }

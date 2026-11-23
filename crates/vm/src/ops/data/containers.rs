@@ -6,8 +6,9 @@
 
 use core::slice as raw_slice;
 
-use abi::{Access, Ctl, Ins, Op, Operands as Layout, Role, St, Thread, Value};
+use abi::{Access, Ctl, FUNC_SLOT, Ins, Op, Operands as Layout, Role, St, Thread, Value};
 use compiler::opflags::{CONVERSION_NONE, FORMAT_HAS_SPEC, YIELD_DELEGATED};
+use compiler::CodeFlags;
 use objects::dict::{self, Dict, FrozenDict};
 use objects::list::{self, List};
 use objects::set::{self, Set};
@@ -15,6 +16,8 @@ use objects::{Exc, Gc, Rt, Slot, format, slice, to_abi, tuple, unit_to_abi};
 
 use super::super::items_cached::watched_store;
 use crate::code::{Code, item_site, running_code};
+use crate::frame::header;
+use crate::function::frame_function;
 use crate::operand::{Narrow, Operands};
 use crate::slow::{generic, slow};
 
@@ -687,8 +690,19 @@ pub unsafe extern "C" fn set_add(th: *mut Thread, target: Value, item: Value) ->
 #[cold]
 #[inline(never)]
 pub unsafe extern "C" fn list_extend(th: *mut Thread, target: Value, source: Value) -> u64 {
-    // SAFETY: caller contract.
+    // SAFETY: caller contract: published frame.
     let rt = unsafe { Rt::from_thread(th) };
+    let target = Gc::<List>::exact(target).expect("compiler list");
+    if !source.is_list()
+        && !source.is_tuple()
+        // SAFETY: the published frame holds its function in FUNC_SLOT.
+        && unsafe { frame_function(header(rt.th.base, FUNC_SLOT)) }.code().has_flags(CodeFlags::JS)
+    {
+        return match crate::js_runtime::iterators::get_iter(rt, source) {
+            Ok(iterator) => unit_to_abi(list::extend_iterator(rt, target, source, iterator)),
+            Err(raised) => to_abi(Err(raised)),
+        };
+    }
     let ty = rt.type_of(source);
     if ty.slot(Slot::Iter).is_none() && !objects::container::sequence_item(ty) {
         return to_abi(Err(rt.raise(
@@ -699,11 +713,7 @@ pub unsafe extern "C" fn list_extend(th: *mut Thread, target: Value, source: Val
             ),
         )));
     }
-    unit_to_abi(list::extend(
-        rt,
-        Gc::<List>::exact(target).expect("compiler list"),
-        source,
-    ))
+    unit_to_abi(list::extend(rt, target, source))
 }
 
 /// Updates a set through the object runtime's iterable/hash/reentrancy implementation.

@@ -1,0 +1,1517 @@
+//! JS `Promise`: the native promise state machine, its reaction jobs, thenable adoption, the
+//! `Promise` statics and `Promise.prototype`, and the Python await protocol of a promise.
+//!
+//! A promise is an `Instance` of the static type `js.Promise` whose trailing fields hold its
+//! state word, its result and its reactions, so the collector traces every managed value it
+//! keeps. The first reaction is stored inline (most promises get exactly one); further ones go
+//! to a flat list `[kind, a, b, c, …]`. Settling empties the reactions and enqueues one job
+//! per reaction in registration order on this thread's host ([`super::host`]), so handlers
+//! always run after the synchronous turn, from a microtask checkpoint.
+//!
+//! "Resolved" and "settled" differ as in the spec: resolving with a thenable locks the
+//! promise to the thenable's outcome ([`LOCKED`]) while it stays pending, and later
+//! [`resolve`]/[`reject`]/[`fulfill`] calls are ignored. Only the adoption path (the
+//! resolving functions handed to the thenable, or the internal `Adopt` reaction) settles a
+//! locked promise.
+//!
+//! Python sees a minimal view: `Promise(executor)`, `__await__`/`send`/`throw`/`close`
+//! (a promise is its own stateless await iterator, registered as a [`NativeSend`], so
+//! `await p`, `asyncio.create_task(p)` and `asyncio.run(p)` work) and `__repr__`. JS sees
+//! `Promise.prototype` (`then`, `catch`, `finally`), a per-interpreter proto dict looked up
+//! by [`js_lookup`].
+
+use abi::Value;
+use compiler::Intrinsic;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::typeobj::Type;
+use objects::{
+    ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
+    attribute, call, container, descr, instance, mro, repr, typeops,
+};
+
+use super::asyncfn::{self, StepInput};
+use super::host::{self, Job, JobKind};
+use super::ops_helpers::{chain_lookup, get_prop, is_primitive, to_text};
+use super::{
+    JS_ERROR_TYPE, JS_THROWN_VALUE_TYPE, add_natives, arg, call_this, is_callable, is_js_instance,
+    is_proto_dict, name, new_str, put, registered, rust_text, state_rt, type_error,
+    type_namespace, type_rt, vm_of, wrap_thrown_value,
+};
+use crate::coro::{self, NativeSend};
+use crate::generator::Sent;
+use crate::registry::{StateKey, TypeKey};
+use crate::state::VmThread;
+
+/// JS `Promise` (and the base of `class X extends Promise`).
+pub static JS_PROMISE_TYPE: TypeKey = TypeKey::new("js.Promise");
+/// JS `AggregateError` (an `Error` subclass with an `errors` list).
+pub static JS_AGGREGATE_ERROR_TYPE: TypeKey = TypeKey::new("js.AggregateError");
+/// `Promise.prototype`: the proto dict holding `then`, `catch` and `finally`.
+pub static JS_PROMISE_PROTO_KEY: StateKey = StateKey::new("js.Promise.prototype");
+/// The original `Promise.prototype.then`, to tell a patched `then` from the native one.
+static JS_PROMISE_THEN_KEY: StateKey = StateKey::new("js.Promise.prototype.then");
+/// The types whose exact instances' `__await__` is native: the promise itself.
+static PROMISE_TYPES: [&TypeKey; 1] = [&JS_PROMISE_TYPE];
+
+/// The state word: [`PromiseState`] in bits 0-1, then the flags below.
+const P_STATE: u32 = 0;
+/// The fulfillment value or rejection reason; `UNBOUND` while pending.
+const P_RESULT: u32 = 1;
+/// The first reaction, inline: its kind (`UNBOUND` when none) and its three operands.
+const P_R0_KIND: u32 = 2;
+const P_R0_A: u32 = 3;
+const P_R0_B: u32 = 4;
+const P_R0_C: u32 = 5;
+/// Further reactions, flattened in a list `[kind, a, b, c, …]`; `UNBOUND` when none.
+const P_REACTIONS: u32 = 6;
+/// The coroutine or iterator a driver promise drives (`asyncfn`); `UNBOUND` otherwise.
+const P_CORO: u32 = 7;
+/// `__dict__`: JS expandos and subclass fields.
+const P_DICT: u16 = 8;
+const PROMISE_FIELDS: u16 = 9;
+
+const STATE_MASK: i64 = 0b11;
+/// A reaction or an await was ever attached.
+const HANDLED: i64 = 1 << 2;
+/// In the host's list of rejections to report at the end of the checkpoint.
+const UNHANDLED_LISTED: i64 = 1 << 3;
+/// Resolved with a thenable: still pending, but its outcome is the thenable's.
+const LOCKED: i64 = 1 << 4;
+
+/// The state of a promise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromiseState {
+    /// Not settled (possibly locked to a thenable).
+    Pending = 0,
+    /// Settled with a value.
+    Fulfilled = 1,
+    /// Settled with a reason.
+    Rejected = 2,
+}
+
+impl PromiseState {
+    const fn of(bits: i64) -> Self {
+        match bits & STATE_MASK {
+            1 => Self::Fulfilled,
+            2 => Self::Rejected,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// What a reaction does when its promise settles (stored as a small int).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReactionKind {
+    /// `a` derived (promise, capability tuple or `undefined`), `b` onFulfilled, `c` onRejected.
+    Then = 1,
+    /// `a` the driver (promise or async generator wrapper) `asyncfn::step` resumes.
+    Await = 2,
+    /// `a` a promise settled with the same outcome (resolving with a native promise, `race`).
+    Adopt = 3,
+    /// `a` a per-await asyncio future to complete.
+    Future = 4,
+    /// `a` the promise `finally` returns, `b` the original state, `c` the original outcome.
+    FinallyPass = 5,
+    /// `a` the aggregate record of `all`/`allSettled`/`any`, `b` the index, `c` the mode.
+    Combinator = 6,
+    /// `a` unused: a rejected main-module evaluation is an uncaught error.
+    WatchMain = 7,
+}
+
+impl ReactionKind {
+    const fn from_int(value: i64) -> Option<Self> {
+        Some(match value {
+            1 => Self::Then,
+            2 => Self::Await,
+            3 => Self::Adopt,
+            4 => Self::Future,
+            5 => Self::FinallyPass,
+            6 => Self::Combinator,
+            7 => Self::WatchMain,
+            _ => return None,
+        })
+    }
+}
+
+/// A small int value.
+const fn small(value: i64) -> Value {
+    Value::int(value).expect("small ints are immediate")
+}
+
+// ---------------------------------------------------------------------------------------
+// The public Rust API.
+// ---------------------------------------------------------------------------------------
+
+/// Whether `value` is a `Promise` (or an instance of a subclass).
+pub fn is_promise(rt: &Rt, value: Value) -> bool {
+    is_js_instance(rt, value, &JS_PROMISE_TYPE)
+}
+
+/// Whether `value` is an exact `Promise` (`constructor === Promise`).
+fn is_exact(rt: &Rt, value: Value) -> bool {
+    value.is_obj()
+        && type_rt(rt, &JS_PROMISE_TYPE).is_some_and(|ty| rt.type_of(value).as_ptr() == ty.as_ptr())
+}
+
+/// Whether `ctor` is `%Promise%` itself.
+fn is_promise_ctor(rt: &Rt, ctor: Value) -> bool {
+    type_rt(rt, &JS_PROMISE_TYPE).is_some_and(|ty| ty.value(rt) == ctor)
+}
+
+/// A new pending promise.
+///
+/// # Errors
+/// Allocation failures; `SystemError` before the JS runtime is installed.
+pub fn new_promise(vm: &mut VmThread) -> PyResult<Value> {
+    let ty = registered(&mut vm.rt, &JS_PROMISE_TYPE)?;
+    alloc(&mut vm.rt, ty)
+}
+
+/// A pending instance of `ty` (`Promise` or a subclass).
+fn alloc(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
+    let p = instance::new(rt, ty)?;
+    set_bits(rt, p, 0);
+    Ok(p)
+}
+
+/// `Promise.resolve(x)` for `%Promise%`: `x` itself when it is an exact promise, else a new
+/// promise resolved with `x` (adopting thenables and Python awaitables a job later).
+///
+/// # Errors
+/// Allocation failures and uncatchable exceptions.
+pub fn resolved(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    if is_exact(&vm.rt, value) {
+        return Ok(value);
+    }
+    let p = new_promise(vm)?;
+    resolve_unlocked(vm, p, value)?;
+    Ok(p)
+}
+
+/// The state of promise `p`.
+pub fn state(rt: &Rt, p: Value) -> PromiseState {
+    PromiseState::of(bits(rt, p))
+}
+
+/// The value or reason of a settled promise; `undefined` while pending.
+pub fn result(rt: &Rt, p: Value) -> Value {
+    match instance::field(rt, p, P_RESULT) {
+        v if v.is_unbound() => Value::UNDEFINED,
+        v => v,
+    }
+}
+
+/// Whether `p` is resolved: settled, or locked to a thenable's outcome.
+pub fn is_resolved(rt: &Rt, p: Value) -> bool {
+    bits(rt, p) & (STATE_MASK | LOCKED) != 0
+}
+
+/// The spec's resolve: fulfills with a non-thenable, adopts a thenable or Python awaitable
+/// (one job later), rejects on a chaining cycle. Ignored once `p` is resolved.
+///
+/// # Errors
+/// Allocation failures and uncatchable exceptions (`KeyboardInterrupt`, `SystemExit`).
+pub fn resolve(vm: &mut VmThread, p: Value, value: Value) -> PyResult<()> {
+    if is_resolved(&vm.rt, p) {
+        return Ok(());
+    }
+    resolve_unlocked(vm, p, value)
+}
+
+/// Fulfills `p` with `value` as is (no thenable adoption). Ignored once `p` is resolved.
+///
+/// # Errors
+/// Allocation failures.
+pub fn fulfill(vm: &mut VmThread, p: Value, value: Value) -> PyResult<()> {
+    if is_resolved(&vm.rt, p) {
+        return Ok(());
+    }
+    settle(vm, p, PromiseState::Fulfilled, value)
+}
+
+/// Rejects `p` with the raw JS reason `reason`. Ignored once `p` is resolved.
+///
+/// # Errors
+/// Allocation failures.
+pub fn reject(vm: &mut VmThread, p: Value, reason: Value) -> PyResult<()> {
+    if is_resolved(&vm.rt, p) {
+        return Ok(());
+    }
+    settle(vm, p, PromiseState::Rejected, reason)
+}
+
+/// Marks `p` handled: its rejection is not reported as unhandled.
+pub fn mark_handled(rt: &Rt, p: Value) {
+    if is_promise(rt, p) {
+        let b = bits(rt, p);
+        set_bits(rt, p, b | HANDLED);
+    }
+}
+
+/// Marks `p` handled and enqueues the async driver's continuation when `p` settles.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn resume_after(vm: &mut VmThread, p: Value, driver: Value) -> PyResult<()> {
+    push(
+        vm,
+        p,
+        ReactionKind::Await,
+        driver,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+    )
+}
+
+/// Records the coroutine or iterator driver promise `p` drives (`UNBOUND` clears it).
+pub(crate) fn set_driven(rt: &Rt, p: Value, coro: Value) {
+    instance::set_field(rt, p, P_CORO, coro);
+}
+
+/// The coroutine or iterator driver promise `p` drives; `UNBOUND` when none.
+pub(crate) fn driven(rt: &Rt, p: Value) -> Value {
+    instance::field(rt, p, P_CORO)
+}
+
+/// Forgets the coroutine driver promise `p` drove.
+pub(crate) fn clear_driven(rt: &Rt, p: Value) {
+    instance::set_field(rt, p, P_CORO, Value::UNBOUND);
+}
+
+/// The exception to raise for a rejection reason: an exception instance itself, anything
+/// else wrapped in `JsThrownValue`.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn wrap_thrown(rt: &mut Rt, reason: Value) -> PyResult<Value> {
+    wrap_thrown_value(rt, reason)
+}
+
+/// The JS value of a caught exception: the thrown value of a `JsThrownValue`, else the
+/// exception itself.
+pub(crate) fn unwrap_thrown(rt: &Rt, exception: Value) -> Value {
+    if is_js_instance(rt, exception, &JS_THROWN_VALUE_TYPE) {
+        return match instance::field(rt, exception, 0) {
+            v if v.is_unbound() => Value::UNDEFINED,
+            v => v,
+        };
+    }
+    exception
+}
+
+/// `console.log` text of a promise: `Promise { 1 }`, `Promise { <pending> }`,
+/// `Promise { <rejected> Error: x }`.
+///
+/// # Errors
+/// Errors of inspecting the result.
+pub fn inspect_text(rt: &mut Rt, p: Value) -> PyResult<String> {
+    let value = result(rt, p);
+    Ok(match state(rt, p) {
+        PromiseState::Pending => "Promise { <pending> }".to_owned(),
+        PromiseState::Fulfilled => format!("Promise {{ {} }}", super::globals::inspect(rt, value, 1)?),
+        PromiseState::Rejected => {
+            format!("Promise {{ <rejected> {} }}", super::globals::inspect(rt, value, 1)?)
+        }
+    })
+}
+
+/// A JS property of a promise: an own expando or a JS subclass member (through Python
+/// attribute lookup, which binds them), else `Promise.prototype` and `Object.prototype`.
+/// `send`, `throw`, `close` and `__await__` stay invisible to JS.
+///
+/// # Errors
+/// Errors of the lookups (getters, `__eq__` of keys).
+pub(crate) fn js_lookup(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+    let own = match Gc::<Dict>::downcast(instance::field(rt, obj, u32::from(P_DICT))) {
+        Some(storage) => dict::lookup(rt, storage, key)?.is_some(),
+        None => false,
+    };
+    let mut member = false;
+    if !own
+        && let Some(text) = Gc::<Str>::exact(key)
+        && let Some(base) = type_rt(rt, &JS_PROMISE_TYPE)
+    {
+        for ty in mro::mro_types(rt.type_of(obj)) {
+            if ty.as_ptr() == base.as_ptr() {
+                break;
+            }
+            if mro::own_attribute(ty, text).is_some() {
+                member = true;
+                break;
+            }
+        }
+    }
+    if own || member {
+        return attribute::getattr_opt(rt, obj, key);
+    }
+    let proto = state_rt(rt, &JS_PROMISE_PROTO_KEY);
+    chain_lookup(rt, proto, key)
+}
+
+/// Supplies JS Promise methods for Python awaitables without changing Python attribute lookup.
+pub(crate) fn awaitable_lookup(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+    let Some(text) = Gc::<Str>::exact(key) else {
+        return Ok(None);
+    };
+    if !matches!(string::narrow_units(&text), Some(b"then" | b"catch" | b"finally"))
+        || !asyncfn::is_python_awaitable(vm_of(rt), obj)
+    {
+        return Ok(None);
+    }
+    let proto = state_rt(rt, &JS_PROMISE_PROTO_KEY);
+    chain_lookup(rt, proto, key)
+}
+
+/// Whether `def` is a `Promise.prototype` method (they take `this` first).
+pub(crate) fn takes_this(def: &MethodDef) -> bool {
+    PROTO_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
+}
+
+/// Watches the evaluation promise of a TS-hosted main module: a rejection is reported as an
+/// uncaught error and stops the host. Marks it handled.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn watch_main(vm: &mut VmThread, p: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    push(vm, p, ReactionKind::WatchMain, u, u, u)
+}
+
+/// For the host's unhandled-rejection report: true (once) when `p` was listed and is still
+/// unhandled; clears the listing either way.
+pub(crate) fn take_unhandled(rt: &Rt, p: Value) -> bool {
+    let b = bits(rt, p);
+    set_bits(rt, p, b & !UNHANDLED_LISTED);
+    b & UNHANDLED_LISTED != 0 && b & HANDLED == 0
+}
+
+// ---------------------------------------------------------------------------------------
+// The state machine.
+// ---------------------------------------------------------------------------------------
+
+fn bits(rt: &Rt, p: Value) -> i64 {
+    let word = instance::field(rt, p, P_STATE);
+    if word.is_int() { word.as_int() } else { 0 }
+}
+
+fn set_bits(rt: &Rt, p: Value, word: i64) {
+    instance::set_field(rt, p, P_STATE, small(word));
+}
+
+/// Whether a value is a JS object for resolution (`then` is looked up only on objects).
+const fn is_object(value: Value) -> bool {
+    value.is_heap() && !value.is_str() && !value.is_bigint()
+}
+
+/// Settles `p` (unless already settled, ignoring the lock) and enqueues its reactions.
+fn settle(vm: &mut VmThread, p: Value, to: PromiseState, value: Value) -> PyResult<()> {
+    let b = bits(&vm.rt, p);
+    if b & STATE_MASK != 0 {
+        return Ok(());
+    }
+    let rt = &vm.rt;
+    let first = [
+        instance::field(rt, p, P_R0_KIND),
+        instance::field(rt, p, P_R0_A),
+        instance::field(rt, p, P_R0_B),
+        instance::field(rt, p, P_R0_C),
+    ];
+    let more = instance::field(rt, p, P_REACTIONS);
+    for index in [P_R0_KIND, P_R0_A, P_R0_B, P_R0_C, P_REACTIONS] {
+        instance::set_field(rt, p, index, Value::UNBOUND);
+    }
+    instance::set_field(rt, p, P_RESULT, value);
+    let mut word = (b & !(STATE_MASK | LOCKED)) | to as i64;
+    let untracked = to == PromiseState::Rejected && b & HANDLED == 0;
+    if untracked {
+        word |= UNHANDLED_LISTED;
+    }
+    set_bits(rt, p, word);
+    if untracked {
+        host::track_rejection(vm, p)?;
+    }
+    if !first[0].is_unbound() {
+        enqueue_reaction(vm, first, to, value)?;
+    }
+    if let Some(items) = Gc::<List>::exact(more) {
+        let mut index = 0;
+        while index + 3 < list::len(items) {
+            let entry = [
+                item(items, index),
+                item(items, index + 1),
+                item(items, index + 2),
+                item(items, index + 3),
+            ];
+            enqueue_reaction(vm, entry, to, value)?;
+            index += 4;
+        }
+    }
+    Ok(())
+}
+
+/// Enqueues the job of one stored reaction `[kind, a, b, c]`.
+fn enqueue_reaction(vm: &mut VmThread, entry: [Value; 4], to: PromiseState, value: Value) -> PyResult<()> {
+    let Some(kind) = (entry[0].is_int()).then(|| entry[0].as_int()).and_then(ReactionKind::from_int)
+    else {
+        return Ok(());
+    };
+    host::enqueue(
+        vm,
+        Job {
+            kind: JobKind::Reaction(kind, to),
+            v: [entry[1], entry[2], entry[3], value],
+        },
+    )
+}
+
+/// Stores a reaction on a pending promise, or enqueues its job on a settled one.
+fn push(vm: &mut VmThread, p: Value, kind: ReactionKind, a: Value, b: Value, c: Value) -> PyResult<()> {
+    let word = bits(&vm.rt, p);
+    set_bits(&vm.rt, p, word | HANDLED);
+    let to = PromiseState::of(word);
+    if to != PromiseState::Pending {
+        let value = result(&vm.rt, p);
+        return enqueue_reaction(vm, [small(kind as i64), a, b, c], to, value);
+    }
+    let rt = &mut vm.rt;
+    if instance::field(rt, p, P_R0_KIND).is_unbound() {
+        instance::set_field(rt, p, P_R0_A, a);
+        instance::set_field(rt, p, P_R0_B, b);
+        instance::set_field(rt, p, P_R0_C, c);
+        instance::set_field(rt, p, P_R0_KIND, small(kind as i64));
+        return Ok(());
+    }
+    let items = match Gc::<List>::exact(instance::field(rt, p, P_REACTIONS)) {
+        Some(items) => items,
+        None => {
+            let items = list::with_capacity(rt, 4)?;
+            let value = items.value(rt);
+            instance::set_field(rt, p, P_REACTIONS, value);
+            items
+        }
+    };
+    for value in [small(kind as i64), a, b, c] {
+        list::append(rt, items, value)?;
+    }
+    Ok(())
+}
+
+/// The spec's promise resolve functions' body, for a promise not yet settled (the lock is
+/// ignored: only the owner of the resolving functions gets here).
+fn resolve_unlocked(vm: &mut VmThread, p: Value, value: Value) -> PyResult<()> {
+    let b = bits(&vm.rt, p);
+    if b & STATE_MASK != 0 {
+        return Ok(());
+    }
+    if value == p {
+        let _ = type_error(&mut vm.rt, "Chaining cycle detected for promise #<Promise>");
+        let reason = vm.rt.take_exception();
+        return settle(vm, p, PromiseState::Rejected, reason);
+    }
+    if !is_object(value) {
+        return settle(vm, p, PromiseState::Fulfilled, value);
+    }
+    if fast_then(vm, value)? {
+        let then = vm.state(&JS_PROMISE_THEN_KEY);
+        return enqueue_thenable(vm, p, value, then);
+    }
+    let then = match lookup_then(vm, value) {
+        Ok(then) => then,
+        Err(_) => {
+            let reason = caught(vm)?;
+            return settle(vm, p, PromiseState::Rejected, reason);
+        }
+    };
+    if is_callable(&vm.rt, then) {
+        return enqueue_thenable(vm, p, value, then);
+    }
+    if !is_promise(&vm.rt, value) && asyncfn::is_python_awaitable(vm, value) {
+        return enqueue_thenable(vm, p, value, Value::UNDEFINED);
+    }
+    settle(vm, p, PromiseState::Fulfilled, value)
+}
+
+/// Locks `p` and enqueues its `NewPromiseResolveThenableJob` (`then` `undefined` adopts a
+/// Python awaitable through `asyncfn::to_promise`).
+fn enqueue_thenable(vm: &mut VmThread, p: Value, thenable: Value, then: Value) -> PyResult<()> {
+    let b = bits(&vm.rt, p);
+    set_bits(&vm.rt, p, b | LOCKED);
+    host::enqueue(
+        vm,
+        Job {
+            kind: JobKind::ResolveThenable,
+            v: [p, thenable, then, Value::UNDEFINED],
+        },
+    )
+}
+
+/// Whether `value` is an exact promise whose `then` is the native one (no own `then`, the
+/// prototype's unpatched): its adoption skips calling `then`.
+fn fast_then(vm: &mut VmThread, value: Value) -> PyResult<bool> {
+    if !is_exact(&vm.rt, value) {
+        return Ok(false);
+    }
+    let key = name(&mut vm.rt, "then")?;
+    if let Some(own) = Gc::<Dict>::downcast(instance::field(&vm.rt, value, u32::from(P_DICT)))
+        && dict::lookup(&mut vm.rt, own, key)?.is_some()
+    {
+        return Ok(false);
+    }
+    let original = vm.state(&JS_PROMISE_THEN_KEY);
+    let Some(proto) = Gc::<Dict>::downcast(vm.state(&JS_PROMISE_PROTO_KEY)) else {
+        return Ok(false);
+    };
+    Ok(dict::lookup(&mut vm.rt, proto, key)? == Some(original))
+}
+
+/// `Get(value, "then")`.
+fn lookup_then(vm: &mut VmThread, value: Value) -> PyResult<Value> {
+    let key = name(&mut vm.rt, "then")?;
+    if is_promise(&vm.rt, value) {
+        return Ok(js_lookup(&mut vm.rt, value, key)?.unwrap_or(Value::UNDEFINED));
+    }
+    get_prop(&mut vm.rt, value, key)
+}
+
+/// `Invoke(value, "then", on_ok, on_err)`.
+fn invoke_then(vm: &mut VmThread, value: Value, on_ok: Value, on_err: Value) -> PyResult<Value> {
+    let then = lookup_then(vm, value)?;
+    if !is_callable(&vm.rt, then) {
+        return Err(type_error(&mut vm.rt, "the value's 'then' property is not a function"));
+    }
+    call_this(&mut vm.rt, then, value, &[on_ok, on_err])
+}
+
+/// Whether the pending exception must not become a rejection.
+fn uncatchable_pending(rt: &Rt) -> bool {
+    rt.pending_matches(Exc::KeyboardInterrupt) || rt.pending_matches(Exc::SystemExit)
+}
+
+/// Takes the pending exception as a JS reason; uncatchable ones stay pending (`Err`).
+pub(crate) fn caught(vm: &mut VmThread) -> PyResult<Value> {
+    if uncatchable_pending(&vm.rt) {
+        return Err(vm.rt.raised());
+    }
+    let exception = vm.rt.take_exception();
+    Ok(unwrap_thrown(&vm.rt, exception))
+}
+
+// ---------------------------------------------------------------------------------------
+// Jobs.
+// ---------------------------------------------------------------------------------------
+
+/// Runs a promise job (`Reaction`, `ResolveThenable`, `Settle`); the host runs the others.
+/// Handler errors become rejections here; an `Err` is uncatchable or a host error.
+///
+/// # Errors
+/// Uncatchable exceptions, and errors of capability functions and asyncio futures (the host
+/// reports those as uncaught).
+pub(crate) fn run_job(vm: &mut VmThread, job: &Job) -> PyResult<()> {
+    let [a, b, c, value] = job.v;
+    match job.kind {
+        JobKind::Reaction(kind, to) => run_reaction(vm, kind, to, [a, b, c], value),
+        JobKind::ResolveThenable => resolve_thenable_job(vm, a, b, c),
+        JobKind::Settle(true) => resolve_unlocked(vm, a, b),
+        JobKind::Settle(false) => settle(vm, a, PromiseState::Rejected, b),
+        _ => Ok(()),
+    }
+}
+
+fn run_reaction(
+    vm: &mut VmThread,
+    kind: ReactionKind,
+    to: PromiseState,
+    [a, b, c]: [Value; 3],
+    value: Value,
+) -> PyResult<()> {
+    let fulfilled = to == PromiseState::Fulfilled;
+    match kind {
+        ReactionKind::Then => {
+            let handler = if fulfilled { b } else { c };
+            if !is_callable(&vm.rt, handler) {
+                return settle_derived(vm, a, fulfilled, value);
+            }
+            match call_this(&mut vm.rt, handler, Value::UNDEFINED, &[value]) {
+                Ok(outcome) => settle_derived(vm, a, true, outcome),
+                Err(_) => {
+                    let reason = caught(vm)?;
+                    settle_derived(vm, a, false, reason)
+                }
+            }
+        }
+        ReactionKind::Await => asyncfn::step(vm, a, StepInput::Send(Value::NONE)),
+        ReactionKind::Adopt if fulfilled => resolve_unlocked(vm, a, value),
+        ReactionKind::Adopt => settle(vm, a, PromiseState::Rejected, value),
+        ReactionKind::Future => complete_future(vm, a, fulfilled, value),
+        ReactionKind::FinallyPass => {
+            if !fulfilled {
+                return settle(vm, a, PromiseState::Rejected, value);
+            }
+            if b.is_int() && b.as_int() == PromiseState::Fulfilled as i64 {
+                resolve_unlocked(vm, a, c)
+            } else {
+                settle(vm, a, PromiseState::Rejected, c)
+            }
+        }
+        ReactionKind::Combinator => {
+            let index = usize::try_from(b.as_int()).unwrap_or(0);
+            combinator_step(vm, a, index, c.as_int(), to, value)
+        }
+        ReactionKind::WatchMain if fulfilled => Ok(()),
+        ReactionKind::WatchMain => host::report_main_rejection(vm, value),
+    }
+}
+
+/// `NewPromiseResolveThenableJob(p, thenable, then)`.
+fn resolve_thenable_job(vm: &mut VmThread, p: Value, thenable: Value, then: Value) -> PyResult<()> {
+    let u = Value::UNDEFINED;
+    if then.is_undefined() {
+        return match asyncfn::to_promise(vm, thenable) {
+            Ok(source) => push(vm, source, ReactionKind::Adopt, p, u, u),
+            Err(_) => {
+                let reason = caught(vm)?;
+                settle(vm, p, PromiseState::Rejected, reason)
+            }
+        };
+    }
+    if then == vm.state(&JS_PROMISE_THEN_KEY) && is_promise(&vm.rt, thenable) {
+        return push(vm, thenable, ReactionKind::Adopt, p, u, u);
+    }
+    let (resolve_fn, reject_fn, record) = resolving_functions(vm, p)?;
+    if call_this(&mut vm.rt, then, thenable, &[resolve_fn, reject_fn]).is_err() {
+        let reason = caught(vm)?;
+        if claim(&mut vm.rt, record)? {
+            settle(vm, p, PromiseState::Rejected, reason)?;
+        }
+    }
+    Ok(())
+}
+
+/// Completes a per-await asyncio future from a settled promise, unless it is done
+/// (cancelled by its awaiter, typically).
+fn complete_future(vm: &mut VmThread, future: Value, fulfilled: bool, value: Value) -> PyResult<()> {
+    let done = call_named(&mut vm.rt, future, "done", &[])?;
+    if done.is_bool() && done.as_bool() {
+        return Ok(());
+    }
+    if fulfilled {
+        call_named(&mut vm.rt, future, "set_result", &[value])?;
+    } else {
+        let exception = wrap_thrown(&mut vm.rt, value)?;
+        call_named(&mut vm.rt, future, "set_exception", &[exception])?;
+    }
+    Ok(())
+}
+
+/// `obj.<method>(*args)` for a static method name.
+fn call_named(rt: &mut Rt, obj: Value, method: &'static str, args: &[Value]) -> PyResult<Value> {
+    let key = name(rt, method)?;
+    let function = attribute::getattr(rt, obj, key)?;
+    call::call(rt, function, args, Value::NONE)
+}
+
+/// Settles a derived promise or capability: a capability tuple `(promise, resolve, reject)`
+/// through its functions, a promise directly, `undefined` not at all.
+fn settle_derived(vm: &mut VmThread, derived: Value, fulfilled: bool, value: Value) -> PyResult<()> {
+    if let Some(capability) = Gc::<Tuple>::exact(derived) {
+        let function = tuple::item(capability, if fulfilled { 1 } else { 2 });
+        call::call(&mut vm.rt, function, &[value], Value::NONE)?;
+        return Ok(());
+    }
+    if !is_promise(&vm.rt, derived) {
+        return Ok(());
+    }
+    if fulfilled {
+        resolve_unlocked(vm, derived, value)
+    } else {
+        settle(vm, derived, PromiseState::Rejected, value)
+    }
+}
+
+/// Rejects `derived` with the pending exception (the spec's `IfAbruptRejectPromise`).
+fn reject_abrupt(vm: &mut VmThread, derived: Value) -> PyResult<()> {
+    let reason = caught(vm)?;
+    settle_derived(vm, derived, false, reason)
+}
+
+/// The promise of a derived promise or capability tuple.
+fn derived_promise(derived: Value) -> Value {
+    Gc::<Tuple>::exact(derived).map_or(derived, |capability| tuple::item(capability, 0))
+}
+
+// ---------------------------------------------------------------------------------------
+// Resolving functions and capabilities.
+// ---------------------------------------------------------------------------------------
+
+/// Record of a resolving-function pair: `[promise, already_resolved, owner host]`.
+const R_PROMISE: usize = 0;
+const R_ALREADY: usize = 1;
+const R_HOST: usize = 2;
+
+static RESOLVE_FN: MethodDef = MethodDef::method(
+    "resolve",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_resolve },
+);
+static REJECT_FN: MethodDef = MethodDef::method(
+    "reject",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: resolving_reject },
+);
+
+/// `CreateResolvingFunctions(p)`: `(resolve, reject, record)`. The record remembers the
+/// owner thread's host, so a call from another thread settles `p` on its owner.
+pub(crate) fn resolving_functions(vm: &mut VmThread, p: Value) -> PyResult<(Value, Value, Value)> {
+    let owner = host::host_value(vm)?;
+    let rt = &mut vm.rt;
+    let record = list::from_slice(rt, &[p, Value::FALSE, owner])?;
+    let resolve_fn = descr::new_native_function(rt, &RESOLVE_FN, record)?;
+    let reject_fn = descr::new_native_function(rt, &REJECT_FN, record)?;
+    Ok((resolve_fn, reject_fn, record))
+}
+
+/// Sets a resolving record's `already_resolved`; false when it was already set.
+fn claim(rt: &mut Rt, record: Value) -> PyResult<bool> {
+    let Some(items) = Gc::<List>::exact(record) else {
+        return Ok(false);
+    };
+    if item(items, R_ALREADY) == Value::TRUE {
+        return Ok(false);
+    }
+    list::setitem(rt, items, small(R_ALREADY as i64), Value::TRUE)?;
+    Ok(true)
+}
+
+fn resolving_call(rt: &mut Rt, record: Value, args: &[Value], fulfil: bool) -> PyResult<Value> {
+    if !claim(rt, record)? {
+        return Ok(Value::UNDEFINED);
+    }
+    let items = Gc::<List>::exact(record).expect("a resolving record");
+    let (p, owner, value) = (item(items, R_PROMISE), item(items, R_HOST), arg(args, 0));
+    let vm = vm_of(rt);
+    if host::post_to_owner(vm, owner, p, fulfil, value)? {
+        return Ok(Value::UNDEFINED);
+    }
+    if fulfil {
+        resolve_unlocked(vm, p, value)?;
+    } else {
+        settle(vm, p, PromiseState::Rejected, value)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn resolving_resolve(rt: &mut Rt, record: Value, args: &[Value]) -> PyResult<Value> {
+    resolving_call(rt, record, args, true)
+}
+
+fn resolving_reject(rt: &mut Rt, record: Value, args: &[Value]) -> PyResult<Value> {
+    resolving_call(rt, record, args, false)
+}
+
+static CAPABILITY_EXECUTOR: MethodDef = MethodDef::method(
+    "executor",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: capability_executor },
+);
+
+/// `GetCapabilitiesExecutor`: records the resolving functions a constructor hands it.
+fn capability_executor(rt: &mut Rt, record: Value, args: &[Value]) -> PyResult<Value> {
+    let items = Gc::<List>::exact(record).expect("a capability record");
+    if !item(items, 0).is_undefined() || !item(items, 1).is_undefined() {
+        return Err(type_error(
+            rt,
+            "Promise executor has already been invoked with non-undefined arguments",
+        ));
+    }
+    list::setitem(rt, items, small(0), arg(args, 0))?;
+    list::setitem(rt, items, small(1), arg(args, 1))?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `NewPromiseCapability(ctor)` for a constructor other than `%Promise%`: the tuple
+/// `(promise, resolve, reject)`; `new ctor(executor)` follows JS `new`.
+fn new_capability(vm: &mut VmThread, ctor: Value) -> PyResult<Value> {
+    let rt = &mut vm.rt;
+    let record = list::from_slice(rt, &[Value::UNDEFINED, Value::UNDEFINED])?;
+    let executor = descr::new_native_function(rt, &CAPABILITY_EXECUTOR, record)?;
+    let js_new = vm.intrinsic(Intrinsic::JsNew);
+    let rt = &mut vm.rt;
+    let promise = if js_new.is_unbound() {
+        call::call(rt, ctor, &[executor], Value::NONE)?
+    } else {
+        call::call(rt, js_new, &[ctor, executor], Value::NONE)?
+    };
+    let items = Gc::<List>::exact(record).expect("a capability record");
+    let (resolve_fn, reject_fn) = (item(items, 0), item(items, 1));
+    if !is_callable(rt, resolve_fn) || !is_callable(rt, reject_fn) {
+        return Err(type_error(rt, "Promise resolve or reject function is not callable"));
+    }
+    tuple::from_slice(rt, &[promise, resolve_fn, reject_fn])
+}
+
+/// The derived promise (or capability) of a promise made by `ctor`.
+fn new_derived(vm: &mut VmThread, ctor: Value) -> PyResult<Value> {
+    if is_promise_ctor(&vm.rt, ctor) {
+        new_promise(vm)
+    } else {
+        new_capability(vm, ctor)
+    }
+}
+
+/// The resolving functions of a derived promise or capability, created once per call site.
+fn derived_functions(vm: &mut VmThread, derived: Value, memo: &mut Option<(Value, Value)>) -> PyResult<(Value, Value)> {
+    if let Some(pair) = *memo {
+        return Ok(pair);
+    }
+    let pair = match Gc::<Tuple>::exact(derived) {
+        Some(capability) => (tuple::item(capability, 1), tuple::item(capability, 2)),
+        None => {
+            let (resolve_fn, reject_fn, _) = resolving_functions(vm, derived)?;
+            (resolve_fn, reject_fn)
+        }
+    };
+    *memo = Some(pair);
+    Ok(pair)
+}
+
+// ---------------------------------------------------------------------------------------
+// The Python view: constructor, await protocol, repr, statics.
+// ---------------------------------------------------------------------------------------
+
+/// A JS function taking any number of arguments (`self_` the class for class methods).
+const fn class_fn(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::class_method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+static PROMISE_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: promise_new }),
+    MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: promise_init }),
+    MethodDef::method("__await__", NativeFn::NoArgs(promise_await)),
+    MethodDef::method("__next__", NativeFn::NoArgs(promise_next)),
+    MethodDef::method("send", NativeFn::OneArg(promise_send_method)),
+    MethodDef::method("throw", NativeFn::Positional { min: 1, max: 3, f: promise_throw }),
+    MethodDef::method("close", NativeFn::NoArgs(promise_close)),
+    MethodDef::method("__repr__", NativeFn::NoArgs(promise_repr)),
+    class_fn("resolve", static_resolve),
+    class_fn("reject", static_reject),
+    class_fn("all", static_all),
+    class_fn("allSettled", static_all_settled),
+    class_fn("race", static_race),
+    class_fn("any", static_any),
+    class_fn("withResolvers", static_with_resolvers),
+    class_fn("try", static_try),
+];
+
+/// A `Promise.prototype` method taking `this` plus any arguments.
+const fn proto_method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f })
+}
+
+static PROTO_METHODS: &[MethodDef] = &[
+    proto_method("then", proto_then),
+    proto_method("catch", proto_catch),
+    proto_method("finally", proto_finally),
+];
+
+static AGGREGATE_ERROR_METHODS: &[MethodDef] = &[MethodDef::method(
+    "__init__",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: aggregate_init },
+)];
+
+/// Creates `Promise`, `Promise.prototype` and `AggregateError`, adds them to the JS globals
+/// and registers the promise's native await step.
+///
+/// # Errors
+/// Allocation and type-creation failures; `SystemError` before `Error` exists.
+pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "Promise",
+            module: "js",
+            doc: Some("The JavaScript Promise class."),
+            layout: InstanceLayout {
+                dict_field: P_DICT,
+                ..instance::layout(PROMISE_FIELDS)
+            },
+            flags: TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
+            methods: PROMISE_METHODS,
+        },
+        &[],
+    )?;
+    vm.register_type(&JS_PROMISE_TYPE, ty);
+    let rt = &mut vm.rt;
+    let proto = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(proto).expect("fresh dict");
+    add_natives(rt, storage, PROTO_METHODS)?;
+    let class = ty.value(rt);
+    put(rt, storage, "constructor", class)?;
+    let then_key = name(rt, "then")?;
+    let then = dict::lookup(rt, storage, then_key)?.unwrap_or(Value::UNDEFINED);
+    put(rt, type_namespace(ty), "prototype", proto)?;
+    put(rt, globals, "Promise", class)?;
+    vm.set_state(&JS_PROMISE_PROTO_KEY, proto);
+    vm.set_state(&JS_PROMISE_THEN_KEY, then);
+
+    let error = registered(&mut vm.rt, &JS_ERROR_TYPE)?;
+    let aggregate = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "AggregateError",
+            module: "js",
+            doc: None,
+            layout: error.layout(),
+            flags: TypeFlags::BASE_TYPE,
+            methods: AGGREGATE_ERROR_METHODS,
+        },
+        &[error],
+    )?;
+    vm.register_type(&JS_AGGREGATE_ERROR_TYPE, aggregate);
+    let class = aggregate.value(&vm.rt);
+    put(&mut vm.rt, globals, "AggregateError", class)?;
+
+    coro::register_native_send(NativeSend {
+        ty: &JS_PROMISE_TYPE,
+        send: native_send,
+        ready: native_ready,
+        awaitables: &PROMISE_TYPES,
+        awaited: native_awaited,
+        await_ready: native_ready,
+    });
+    Ok(())
+}
+
+/// `Promise.__new__(cls, ...)`: a pending promise of `cls`.
+fn promise_new(rt: &mut Rt, cls: Value, _: &[Value]) -> PyResult<Value> {
+    let base = registered(rt, &JS_PROMISE_TYPE)?;
+    match Gc::<Type>::downcast(cls) {
+        Some(ty) if mro::is_subtype(ty, base) => alloc(rt, ty),
+        _ => Err(type_error(rt, "Promise.__new__(X): X is not a subtype of Promise")),
+    }
+}
+
+/// `new Promise(executor)`: runs `executor(resolve, reject)` at once; a throw rejects
+/// unless already resolved.
+fn promise_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let executor = arg(args, 0);
+    if !is_callable(rt, executor) {
+        let shown = shown(rt, executor);
+        return Err(type_error(rt, format_args!("Promise resolver {shown} is not a function")));
+    }
+    let vm = vm_of(rt);
+    let (resolve_fn, reject_fn, record) = resolving_functions(vm, this)?;
+    if call_this(&mut vm.rt, executor, Value::UNDEFINED, &[resolve_fn, reject_fn]).is_err() {
+        let reason = caught(vm)?;
+        if claim(&mut vm.rt, record)? {
+            settle(vm, this, PromiseState::Rejected, reason)?;
+        }
+    }
+    Ok(Value::NONE)
+}
+
+/// A value as V8 names it in "is not a function" messages.
+fn shown(rt: &mut Rt, value: Value) -> String {
+    if is_primitive(value) {
+        return to_text(rt, value).unwrap_or_default();
+    }
+    if Gc::<List>::downcast(value).is_some() {
+        return "[object Array]".to_owned();
+    }
+    "#<Object>".to_owned()
+}
+
+/// `__await__`: the promise is its own (stateless) await iterator.
+fn promise_await(_: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(this)
+}
+
+fn promise_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    promise_send_method(rt, this, Value::NONE)
+}
+
+fn promise_send_method(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
+    match native_send(rt, this, value)? {
+        Sent::Yielded(v) => Ok(v),
+        Sent::Returned(v) => Err(rt.raise(
+            Exc::StopIteration,
+            if v.is_none() { ErrArg::Empty } else { ErrArg::Value(v) },
+        )),
+    }
+}
+
+/// `throw(...)`: the iterator holds no state, so the exception propagates as is (a task
+/// cancelled while awaiting a promise gets its `CancelledError` back).
+fn promise_throw(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let exception = coro::normalize_throw(vm, args)?;
+    Err(vm.rt.raise_value(exception))
+}
+
+fn promise_close(_: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::NONE)
+}
+
+/// `<Promise pending>`, `<Promise fulfilled: 1>`, `<Promise rejected: Error('x')>`.
+fn promise_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let class = rt.type_of(this).display_name().to_string();
+    let text = match state(rt, this) {
+        PromiseState::Pending => format!("<{class} pending>"),
+        to => {
+            let value = result(rt, this);
+            let shown = repr::repr(rt, value)?;
+            let shown = Gc::<Str>::exact(shown).map_or_else(String::new, rust_text);
+            let word = if to == PromiseState::Fulfilled { "fulfilled" } else { "rejected" };
+            format!("<{class} {word}: {shown}>")
+        }
+    };
+    new_str(rt, &text)
+}
+
+/// The await step (`SEND` delegate, `send`, `__next__`).
+///
+/// `undefined` (sent first only by the JS `await` lowering) always yields the promise: a JS
+/// await suspends at least one job. Otherwise a settled promise returns its value or raises
+/// its reason; a pending one yields a fresh future of the running asyncio loop (so each
+/// Python awaiter is cancelled on its own) or, with no loop, the promise itself for a JS
+/// driver.
+fn native_send(rt: &mut Rt, p: Value, sent: Value) -> PyResult<Sent> {
+    let vm = vm_of(rt);
+    if sent.is_undefined() {
+        mark_handled(&vm.rt, p);
+        return Ok(Sent::Yielded(p));
+    }
+    match state(&vm.rt, p) {
+        PromiseState::Fulfilled => {
+            mark_handled(&vm.rt, p);
+            Ok(Sent::Returned(result(&vm.rt, p)))
+        }
+        PromiseState::Rejected => {
+            mark_handled(&vm.rt, p);
+            let reason = result(&vm.rt, p);
+            let exception = wrap_thrown(&mut vm.rt, reason)?;
+            Err(vm.rt.raise_value(exception))
+        }
+        PromiseState::Pending => {
+            let Some(lp) = host::running_loop(vm) else {
+                mark_handled(&vm.rt, p);
+                return Ok(Sent::Yielded(p));
+            };
+            let future = call_named(&mut vm.rt, lp, "create_future", &[])?;
+            let u = Value::UNDEFINED;
+            push(vm, p, ReactionKind::Future, future, u, u)?;
+            let key = name(&mut vm.rt, "_asyncio_future_blocking")?;
+            attribute::setattr(&mut vm.rt, future, key, Value::TRUE)?;
+            host::attach(vm, lp)?;
+            Ok(Sent::Yielded(future))
+        }
+    }
+}
+
+fn native_ready(rt: &Rt, p: Value) -> bool {
+    is_exact(rt, p) && state(rt, p) == PromiseState::Fulfilled
+}
+
+fn native_awaited(rt: &mut Rt, p: Value) -> Option<Value> {
+    if !native_ready(rt, p) {
+        return None;
+    }
+    mark_handled(rt, p);
+    Some(result(rt, p))
+}
+
+// ---------------------------------------------------------------------------------------
+// Promise.prototype.
+// ---------------------------------------------------------------------------------------
+
+/// `this` of a prototype method as a promise: Python awaitables convert (cached by
+/// `asyncfn::to_promise`); anything else is a `TypeError`.
+fn this_promise(vm: &mut VmThread, this: Value, method: &str) -> PyResult<Value> {
+    if is_promise(&vm.rt, this) {
+        return Ok(this);
+    }
+    if asyncfn::is_python_awaitable(vm, this) {
+        return asyncfn::to_promise(vm, this);
+    }
+    let shown = shown(&mut vm.rt, this);
+    Err(type_error(
+        &mut vm.rt,
+        format_args!("Method Promise.prototype.{method} called on incompatible receiver {shown}"),
+    ))
+}
+
+/// `PerformPromiseThen` with the derived promise of `this`'s species (a capability for a
+/// subclass instance, an exact promise otherwise).
+fn then_impl(vm: &mut VmThread, this: Value, on_ok: Value, on_err: Value) -> PyResult<Value> {
+    let derived = if is_exact(&vm.rt, this) {
+        new_promise(vm)?
+    } else {
+        let ctor = vm.rt.type_of(this).value(&vm.rt);
+        new_capability(vm, ctor)?
+    };
+    let on_ok = if is_callable(&vm.rt, on_ok) { on_ok } else { Value::UNDEFINED };
+    let on_err = if is_callable(&vm.rt, on_err) { on_err } else { Value::UNDEFINED };
+    push(vm, this, ReactionKind::Then, derived, on_ok, on_err)?;
+    Ok(derived_promise(derived))
+}
+
+fn proto_then(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let this = this_promise(vm, args[0], "then")?;
+    then_impl(vm, this, arg(args, 1), arg(args, 2))
+}
+
+/// `this` of `catch`/`finally`: promises and Python awaitables as for `then`, other objects
+/// as generic thenables.
+fn generic_this(vm: &mut VmThread, this: Value, method: &str) -> PyResult<Value> {
+    if !is_promise(&vm.rt, this) && !asyncfn::is_python_awaitable(vm, this) && is_object(this) {
+        return Ok(this);
+    }
+    this_promise(vm, this, method)
+}
+
+/// `catch(onRejected)`: `this.then(undefined, onRejected)`.
+fn proto_catch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let this = generic_this(vm, args[0], "catch")?;
+    let on_err = arg(args, 1);
+    if fast_then(vm, this)? {
+        return then_impl(vm, this, Value::UNDEFINED, on_err);
+    }
+    invoke_then(vm, this, Value::UNDEFINED, on_err)
+}
+
+static FINALLY_FULFILLED: MethodDef = MethodDef::method(
+    "thenFinally",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: finally_fulfilled },
+);
+static FINALLY_REJECTED: MethodDef = MethodDef::method(
+    "catchFinally",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: finally_rejected },
+);
+
+/// `finally(onFinally)`: `then(thenFinally, catchFinally)`, whose handlers call
+/// `onFinally()`, wait for its result and restore the original outcome.
+fn proto_finally(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let this = generic_this(vm, args[0], "finally")?;
+    let on_finally = arg(args, 1);
+    let (on_ok, on_err) = if is_callable(&vm.rt, on_finally) {
+        (
+            descr::new_native_function(&mut vm.rt, &FINALLY_FULFILLED, on_finally)?,
+            descr::new_native_function(&mut vm.rt, &FINALLY_REJECTED, on_finally)?,
+        )
+    } else {
+        (on_finally, on_finally)
+    };
+    if fast_then(vm, this)? {
+        return then_impl(vm, this, on_ok, on_err);
+    }
+    invoke_then(vm, this, on_ok, on_err)
+}
+
+/// The body of `thenFinally`/`catchFinally`: `onFinally()`, then a promise that settles
+/// like `Promise.resolve(result)` rejects, or else with the original outcome.
+fn finally_step(vm: &mut VmThread, on_finally: Value, to: PromiseState, value: Value) -> PyResult<Value> {
+    let outcome = call_this(&mut vm.rt, on_finally, Value::UNDEFINED, &[])?;
+    let source = resolved(vm, outcome)?;
+    let target = new_promise(vm)?;
+    push(vm, source, ReactionKind::FinallyPass, target, small(to as i64), value)?;
+    Ok(target)
+}
+
+fn finally_fulfilled(rt: &mut Rt, on_finally: Value, args: &[Value]) -> PyResult<Value> {
+    finally_step(vm_of(rt), on_finally, PromiseState::Fulfilled, arg(args, 0))
+}
+
+fn finally_rejected(rt: &mut Rt, on_finally: Value, args: &[Value]) -> PyResult<Value> {
+    finally_step(vm_of(rt), on_finally, PromiseState::Rejected, arg(args, 0))
+}
+
+// ---------------------------------------------------------------------------------------
+// Statics.
+// ---------------------------------------------------------------------------------------
+
+/// `Promise.resolve(x)` with `this` = `ctor`.
+fn resolve_with(vm: &mut VmThread, ctor: Value, value: Value) -> PyResult<Value> {
+    if is_promise_ctor(&vm.rt, ctor) {
+        return resolved(vm, value);
+    }
+    if is_promise(&vm.rt, value) && vm.rt.type_of(value).value(&vm.rt) == ctor {
+        return Ok(value);
+    }
+    let capability = new_capability(vm, ctor)?;
+    settle_derived(vm, capability, true, value)?;
+    Ok(derived_promise(capability))
+}
+
+fn static_resolve(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    resolve_with(vm_of(rt), ctor, arg(args, 0))
+}
+
+fn static_reject(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let derived = new_derived(vm, ctor)?;
+    settle_derived(vm, derived, false, arg(args, 0))?;
+    Ok(derived_promise(derived))
+}
+
+/// `Promise.withResolvers()`: `{ promise, resolve, reject }`.
+fn static_with_resolvers(rt: &mut Rt, ctor: Value, _: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let derived = new_derived(vm, ctor)?;
+    let (resolve_fn, reject_fn) = derived_functions(vm, derived, &mut None)?;
+    let rt = &mut vm.rt;
+    let out = dict::new(rt)?;
+    let storage = Gc::<Dict>::exact(out).expect("fresh dict");
+    put(rt, storage, "promise", derived_promise(derived))?;
+    put(rt, storage, "resolve", resolve_fn)?;
+    put(rt, storage, "reject", reject_fn)?;
+    Ok(out)
+}
+
+/// `Promise.try(fn, ...args)`: a promise of `fn(...args)`'s result or throw.
+fn static_try(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let derived = new_derived(vm, ctor)?;
+    let function = arg(args, 0);
+    let rest = args.get(1..).unwrap_or(&[]);
+    match call_this(&mut vm.rt, function, Value::UNDEFINED, rest) {
+        Ok(value) => settle_derived(vm, derived, true, value)?,
+        Err(_) => reject_abrupt(vm, derived)?,
+    }
+    Ok(derived_promise(derived))
+}
+
+/// Iterates a JS iterable (arrays, strings, Python iterables), feeding each item to `each`.
+fn for_each_item(
+    vm: &mut VmThread,
+    iterable: Value,
+    mut each: impl FnMut(&mut VmThread, Value) -> PyResult<()>,
+) -> PyResult<()> {
+    let plain_object = Gc::<Dict>::downcast(iterable).is_some() || is_proto_dict(&vm.rt, iterable);
+    if (!iterable.is_heap() && !iterable.is_str()) || plain_object {
+        let text = if plain_object { "object".to_owned() } else { shown(&mut vm.rt, iterable) };
+        return Err(type_error(
+            &mut vm.rt,
+            format_args!("{text} is not iterable (cannot read property Symbol(Symbol.iterator))"),
+        ));
+    }
+    let iterator = container::iter(&mut vm.rt, iterable)?;
+    while let Some(entry) = container::next(&mut vm.rt, iterator)? {
+        each(vm, entry)?;
+    }
+    Ok(())
+}
+
+/// `C.resolve` for a non-`%Promise%` constructor (looked up once, as the spec does).
+fn resolver_of(vm: &mut VmThread, ctor: Value) -> PyResult<Value> {
+    if is_promise_ctor(&vm.rt, ctor) {
+        return Ok(Value::UNDEFINED);
+    }
+    let key = name(&mut vm.rt, "resolve")?;
+    let resolver = attribute::getattr(&mut vm.rt, ctor, key)?;
+    if !is_callable(&vm.rt, resolver) {
+        return Err(type_error(&mut vm.rt, "Promise resolve is not a function"));
+    }
+    Ok(resolver)
+}
+
+/// `C.resolve(item)`: native for `%Promise%`, else through the looked-up `resolver`.
+fn resolve_item(vm: &mut VmThread, resolver: Value, entry: Value) -> PyResult<Value> {
+    if resolver.is_undefined() {
+        return resolved(vm, entry);
+    }
+    call::call(&mut vm.rt, resolver, &[entry], Value::NONE)
+}
+
+/// `Promise.all`, `allSettled` and `any`.
+const ALL: i64 = 0;
+const ALL_SETTLED: i64 = 1;
+const ANY: i64 = 2;
+/// Aggregate record: `[derived, values (or errors), remaining count]`.
+const AGG_DERIVED: usize = 0;
+const AGG_VALUES: usize = 1;
+const AGG_REMAINING: usize = 2;
+/// Element record of the generic path: `[aggregate, index, mode, already called]`.
+const E_CALLED: usize = 3;
+
+static ELEMENT_FULFILLED: MethodDef = MethodDef::method(
+    "resolveElement",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: element_fulfilled },
+);
+static ELEMENT_REJECTED: MethodDef = MethodDef::method(
+    "rejectElement",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: element_rejected },
+);
+
+fn combinator(vm: &mut VmThread, ctor: Value, iterable: Value, mode: i64) -> PyResult<Value> {
+    let derived = new_derived(vm, ctor)?;
+    let target = derived_promise(derived);
+    let rt = &mut vm.rt;
+    let values = list::with_capacity(rt, 0)?;
+    let values_value = values.value(rt);
+    let record = list::from_slice(rt, &[derived, values_value, small(1)])?;
+    let aggregate = Gc::<List>::exact(record).expect("fresh list");
+    let mut memo = None;
+    let outcome = resolver_of(vm, ctor).and_then(|resolver| {
+        for_each_item(vm, iterable, |vm, entry| {
+            let index = list::len(values);
+            list::append(&mut vm.rt, values, Value::UNDEFINED)?;
+            let next = resolve_item(vm, resolver, entry)?;
+            let remaining = item(aggregate, AGG_REMAINING).as_int() + 1;
+            list::setitem(&mut vm.rt, aggregate, small(AGG_REMAINING as i64), small(remaining))?;
+            let index_value = small(i64::try_from(index).unwrap_or(i64::MAX));
+            if resolver.is_undefined() && fast_then(vm, next)? {
+                return push(vm, next, ReactionKind::Combinator, record, index_value, small(mode));
+            }
+            let element = list::from_slice(&mut vm.rt, &[record, index_value, small(mode), Value::FALSE])?;
+            let fulfilled = descr::new_native_function(&mut vm.rt, &ELEMENT_FULFILLED, element)?;
+            let rejected = descr::new_native_function(&mut vm.rt, &ELEMENT_REJECTED, element)?;
+            let (on_ok, on_err) = match mode {
+                ALL => (fulfilled, derived_functions(vm, derived, &mut memo)?.1),
+                ANY => (derived_functions(vm, derived, &mut memo)?.0, rejected),
+                _ => (fulfilled, rejected),
+            };
+            invoke_then(vm, next, on_ok, on_err).map(drop)
+        })
+    });
+    if outcome.is_err() {
+        reject_abrupt(vm, derived)?;
+        return Ok(target);
+    }
+    count_down(vm, aggregate, mode)?;
+    Ok(target)
+}
+
+/// One element of `all`/`allSettled`/`any` settled.
+fn combinator_step(vm: &mut VmThread, record: Value, index: usize, mode: i64, to: PromiseState, value: Value) -> PyResult<()> {
+    let Some(aggregate) = Gc::<List>::exact(record) else {
+        return Ok(());
+    };
+    let derived = item(aggregate, AGG_DERIVED);
+    let fulfilled = to == PromiseState::Fulfilled;
+    let entry = match (mode, fulfilled) {
+        (ALL, false) => return settle_derived(vm, derived, false, value),
+        (ANY, true) => return settle_derived(vm, derived, true, value),
+        (ALL_SETTLED, _) => {
+            let rt = &mut vm.rt;
+            let entry = dict::new(rt)?;
+            let storage = Gc::<Dict>::exact(entry).expect("fresh dict");
+            let status = new_str(rt, if fulfilled { "fulfilled" } else { "rejected" })?;
+            put(rt, storage, "status", status)?;
+            put(rt, storage, if fulfilled { "value" } else { "reason" }, value)?;
+            entry
+        }
+        _ => value,
+    };
+    if let Some(values) = Gc::<List>::exact(item(aggregate, AGG_VALUES)) {
+        let at = small(i64::try_from(index).unwrap_or(i64::MAX));
+        list::setitem(&mut vm.rt, values, at, entry)?;
+    }
+    count_down(vm, aggregate, mode)
+}
+
+/// Decrements the remaining count; at zero settles the aggregate.
+fn count_down(vm: &mut VmThread, aggregate: Gc<List>, mode: i64) -> PyResult<()> {
+    let remaining = item(aggregate, AGG_REMAINING).as_int() - 1;
+    list::setitem(&mut vm.rt, aggregate, small(AGG_REMAINING as i64), small(remaining))?;
+    if remaining != 0 {
+        return Ok(());
+    }
+    let derived = item(aggregate, AGG_DERIVED);
+    let values = item(aggregate, AGG_VALUES);
+    if mode == ANY {
+        let error = new_aggregate_error(vm, values, "All promises were rejected")?;
+        return settle_derived(vm, derived, false, error);
+    }
+    settle_derived(vm, derived, true, values)
+}
+
+fn element_call(rt: &mut Rt, element: Value, args: &[Value], to: PromiseState) -> PyResult<Value> {
+    let items = Gc::<List>::exact(element).expect("an element record");
+    if item(items, E_CALLED) == Value::TRUE {
+        return Ok(Value::UNDEFINED);
+    }
+    list::setitem(rt, items, small(E_CALLED as i64), Value::TRUE)?;
+    let (record, index, mode) = (item(items, 0), item(items, 1), item(items, 2));
+    let index = usize::try_from(index.as_int()).unwrap_or(0);
+    combinator_step(vm_of(rt), record, index, mode.as_int(), to, arg(args, 0))?;
+    Ok(Value::UNDEFINED)
+}
+
+fn element_fulfilled(rt: &mut Rt, element: Value, args: &[Value]) -> PyResult<Value> {
+    element_call(rt, element, args, PromiseState::Fulfilled)
+}
+
+fn element_rejected(rt: &mut Rt, element: Value, args: &[Value]) -> PyResult<Value> {
+    element_call(rt, element, args, PromiseState::Rejected)
+}
+
+fn static_all(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    combinator(vm_of(rt), ctor, arg(args, 0), ALL)
+}
+
+fn static_all_settled(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    combinator(vm_of(rt), ctor, arg(args, 0), ALL_SETTLED)
+}
+
+fn static_any(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    combinator(vm_of(rt), ctor, arg(args, 0), ANY)
+}
+
+/// `Promise.race(iterable)`: settles like the first settled item.
+fn static_race(rt: &mut Rt, ctor: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let derived = new_derived(vm, ctor)?;
+    let target = derived_promise(derived);
+    let mut memo = None;
+    let outcome = resolver_of(vm, ctor).and_then(|resolver| {
+        for_each_item(vm, arg(args, 0), |vm, entry| {
+            let next = resolve_item(vm, resolver, entry)?;
+            if resolver.is_undefined() && fast_then(vm, next)? {
+                let u = Value::UNDEFINED;
+                return push(vm, next, ReactionKind::Adopt, derived, u, u);
+            }
+            let (resolve_fn, reject_fn) = derived_functions(vm, derived, &mut memo)?;
+            invoke_then(vm, next, resolve_fn, reject_fn).map(drop)
+        })
+    });
+    if outcome.is_err() {
+        reject_abrupt(vm, derived)?;
+    }
+    Ok(target)
+}
+
+/// `new AggregateError(errors, message)`.
+fn new_aggregate_error(vm: &mut VmThread, errors: Value, message: &str) -> PyResult<Value> {
+    let ty = registered(&mut vm.rt, &JS_AGGREGATE_ERROR_TYPE)?;
+    let class = ty.value(&vm.rt);
+    let text = new_str(&mut vm.rt, message)?;
+    call::call(&mut vm.rt, class, &[errors, text], Value::NONE)
+}
+
+/// `new AggregateError(errors, message?, options?)`: `Error`'s fields plus an `errors` list.
+fn aggregate_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let errors = list::with_capacity(&mut vm.rt, 0)?;
+    for_each_item(vm, arg(args, 0), |vm, entry| list::append(&mut vm.rt, errors, entry))?;
+    let rt = &mut vm.rt;
+    let error = registered(rt, &JS_ERROR_TYPE)?;
+    let init_key = name(rt, "__init__")?;
+    let Some(init) = dict::lookup(rt, type_namespace(error), init_key)? else {
+        return Err(rt.raise(Exc::SystemError, "Error.__init__ is missing"));
+    };
+    call::call_with_self(rt, init, this, &[arg(args, 1), arg(args, 2)], Value::NONE)?;
+    let key = name(rt, "errors")?;
+    let errors_value = errors.value(rt);
+    attribute::setattr(rt, this, key, errors_value)?;
+    let key = name(rt, "name")?;
+    let shown = new_str(rt, "AggregateError")?;
+    attribute::setattr(rt, this, key, shown)?;
+    Ok(Value::NONE)
+}
+
+/// Item `index` of a record list, `undefined` past the end.
+fn item(items: Gc<List>, index: usize) -> Value {
+    list::item_at(items, index).unwrap_or(Value::UNDEFINED)
+}

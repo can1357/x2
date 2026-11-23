@@ -338,6 +338,7 @@ fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
 fn fast_arity(code: &Code) -> u16 {
     let simple = !code.is_resumable()
         && !code.has_flags(CodeFlags::JS_THIS)
+        && !code.has_flags(CodeFlags::JS_ARGUMENTS)
         && code.kwonly() == 0
         && code.param_base() == 0
         && !code.has_flags(CodeFlags::VARARGS)

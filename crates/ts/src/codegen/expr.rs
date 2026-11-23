@@ -313,7 +313,12 @@ impl<'a> Cx<'a> {
             return;
         }
         match expr {
-            Expr::BigInt(text, _) => self.load_const(dst, bigint_constant(text)),
+            Expr::BigInt(text, _) => {
+                let integer = self.alloc();
+                self.load_const(integer, bigint_constant(text));
+                self.call_with(Callee::Intrinsic(Intrinsic::JsBigInt), &[integer], dst);
+                self.free_reg(integer);
+            }
             Expr::Regex { pattern, flags, .. } => {
                 let args = self.regs().reserve(2);
                 self.load_str(args, pattern);
@@ -449,7 +454,7 @@ impl<'a> Cx<'a> {
                 let filename = self.filename;
                 self.load_str(args.offset(1), filename);
                 self.call_with(
-                    Callee::Intrinsic(Intrinsic::JsImport),
+                    Callee::Intrinsic(Intrinsic::JsImportAsync),
                     &[args, args.offset(1)],
                     dst,
                 );
@@ -618,14 +623,13 @@ impl<'a> Cx<'a> {
     pub(crate) fn store_ident(&mut self, name: &str, span: Span, value: Reg, decl: bool) {
         match self.t.refs.get(&span.start) {
             Some(&binding) => {
-                if !decl && self.t.bindings[binding].kind.is_read_only() {
-                    self.fail("Assignment to constant variable.", span);
-                    return;
-                }
-                if !decl {
+                if decl {
+                    self.store_binding(binding, value);
+                } else {
+                    // PutValue: the TDZ check precedes the immutable-binding `TypeError`.
                     self.check_tdz_write(binding);
+                    self.store_assignment(Some(binding), name, value);
                 }
-                self.store_binding(binding, value);
             }
             None => self.store_global(value, name),
         }
@@ -634,7 +638,7 @@ impl<'a> Cx<'a> {
     fn needs_tdz_write_check(&mut self, binding: BindingId) -> bool {
         let entry = &self.t.bindings[binding];
         !entry.global
-            && matches!(entry.kind, BindKind::Let | BindKind::Class)
+            && matches!(entry.kind, BindKind::Let | BindKind::Const | BindKind::Class)
             && !matches!(self.storage(binding), Storage::Slot(slot) if self.unit().emit.is_bound(slot))
     }
 
@@ -648,9 +652,19 @@ impl<'a> Cx<'a> {
 
     fn store_assignment(&mut self, binding: Option<BindingId>, name: &str, value: Reg) {
         match binding {
+            Some(binding) if self.t.bindings[binding].kind.is_read_only() => {
+                self.reject_readonly_write();
+            }
             Some(binding) => self.store_binding(binding, value),
             None => self.store_global(value, name),
         }
+    }
+
+    /// Throws the runtime `TypeError` of an assignment to an immutable binding.
+    fn reject_readonly_write(&mut self) {
+        let scratch = self.alloc();
+        self.call_with(Callee::Intrinsic(Intrinsic::JsReadonly), &[], scratch);
+        self.free_reg(scratch);
     }
 
     // ── operators ──────────────────────────────────────────────────────────────
@@ -816,12 +830,7 @@ impl<'a> Cx<'a> {
             Expr::Ident(name, span) => {
                 let binding = self.t.refs.get(&span.start).copied();
                 if let Some(binding) = binding
-                    && self.t.bindings[binding].kind.is_read_only()
-                {
-                    self.fail("Assignment to constant variable.", *span);
-                    return;
-                }
-                if let Some(binding) = binding
+                    && !self.t.bindings[binding].kind.is_read_only()
                     && let Storage::Slot(slot) = self.storage(binding)
                     && self.unit().emit.is_bound(slot)
                 {
@@ -838,10 +847,7 @@ impl<'a> Cx<'a> {
                     None => self.load_global(work, name),
                 }
                 self.step(op, work, old);
-                match binding {
-                    Some(binding) => self.store_binding(binding, work),
-                    None => self.store_global(work, name),
-                }
+                self.store_assignment(binding, name, work);
                 if prefix && let Some(dst) = dst {
                     self.e().ad(Op::MOVE, dst, work);
                 }
@@ -1015,15 +1021,11 @@ impl<'a> Cx<'a> {
         dst: Option<Reg>,
     ) {
         let binding = self.t.refs.get(&span.start).copied();
-        if let Some(binding) = binding
-            && self.t.bindings[binding].kind.is_read_only()
-        {
-            self.fail("Assignment to constant variable.", span);
-            return;
-        }
+        let writable = binding.is_none_or(|binding| !self.t.bindings[binding].kind.is_read_only());
         if op == AssignOp::Assign {
             if dst.is_none()
                 && let Some(binding) = binding
+                && writable
                 && !self.needs_tdz_write_check(binding)
             {
                 self.assign_binding(binding, right, Some(name));
@@ -1039,7 +1041,8 @@ impl<'a> Cx<'a> {
             return;
         }
         if let Some(binary) = op.binary() {
-            if let Some(binding) = binding
+            if writable
+                && let Some(binding) = binding
                 && let Storage::Slot(slot) = self.storage(binding)
                 && self.unit().emit.is_bound(slot)
                 && !mutates_locals(right)
@@ -2062,9 +2065,38 @@ impl<'a> Cx<'a> {
     /// The delegation loop of `await` and `yield*` over the newest temporary `delegate`;
     /// the result replaces it.
     pub(crate) fn delegate(&mut self, delegate: Reg) {
+        self.delegate_from(delegate, false);
+    }
+
+    /// The `JavaScript` `await` loop over the newest temporary `delegate`, a promise from
+    /// `JsAwait`: [`Self::delegate`] whose first sent value is `undefined`, the token for
+    /// which the promise always suspends the frame (at least one job, even when settled).
+    /// The delegated `YIELD` also tells an async generator's `await` from its `yield`.
+    pub(crate) fn delegate_js(&mut self, delegate: Reg) {
+        self.delegate_from(delegate, true);
+    }
+
+    /// `R[delegate] = await R[value]`: `JsAwait` then [`Self::delegate_js`]. `delegate` is
+    /// the newest temporary (it may be `value` itself).
+    pub(crate) fn js_await(&mut self, value: Reg, delegate: Reg) {
+        self.call_with(Callee::Intrinsic(Intrinsic::JsAwait), &[value], delegate);
+        self.delegate_js(delegate);
+    }
+
+    /// Whether the unit being compiled is an `async function*`.
+    pub(crate) fn in_async_generator(&self) -> bool {
+        let scope = &self.t.funcs[self.func()];
+        scope.is_async && scope.is_generator
+    }
+
+    fn delegate_from(&mut self, delegate: Reg, js: bool) {
         let value = self.alloc();
         debug_assert_eq!(value.index(), delegate.index() + 1);
-        self.e().ad(Op::LOAD_NONE, value, ());
+        if js {
+            self.load_undefined(value);
+        } else {
+            self.e().ad(Op::LOAD_NONE, value, ());
+        }
         let send = self.e().loop_label();
         let done = self.label();
         self.bind(send);
@@ -2083,10 +2115,53 @@ impl<'a> Cx<'a> {
         let value = self.expr(arg);
         self.free(value);
         let delegate = self.alloc();
-        self.e().ad(Op::GET_AWAITABLE, delegate, value.reg);
-        self.delegate(delegate);
+        self.js_await(value.reg, delegate);
         self.e().ad(Op::MOVE, dst, delegate);
         self.free_reg(delegate);
+    }
+
+    /// `yield* arg` in an `async function*`: each item of the async iteration of `arg` is
+    /// yielded in turn; the expression gives `undefined`.
+    fn async_yield_star(&mut self, arg: &'a Expr, dst: Reg) {
+        let mark = self.regs().top();
+        let value = self.expr(arg);
+        self.free(value);
+        let iterator = self.alloc();
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsGetAsyncIterator),
+            &[value.reg],
+            iterator,
+        );
+        let site = self.e().iter_site(IterSite::AsyncFor);
+        let exception = self.alloc();
+        let top = self.e().loop_label();
+        let handler = self.label();
+        let exhausted = self.label();
+        self.bind(top);
+        let item = self.alloc();
+        self.e()
+            .abcx(Op::AITER_NEXT, item, iterator, site, exhausted);
+        let region = self.e().push_handler(handler, exception);
+        self.js_await(item, item);
+        self.e().pop_handler(region);
+        let sent = self.alloc();
+        self.e().abc(Op::YIELD, item, sent, Flags(YIELD_VALUE));
+        self.free_reg(sent);
+        self.free_reg(item);
+        self.jump(top);
+        self.bind(handler);
+        let class = self.alloc();
+        self.load_const(class, Constant::Intrinsic(Intrinsic::StopAsyncIteration));
+        self.e().abc(Op::EXC_MATCH, class, exception, class);
+        let unmatched = self.label();
+        self.e().ad(Op::BR_FALSE, class, unmatched);
+        self.jump(exhausted);
+        self.bind(unmatched);
+        self.e().ad(Op::RERAISE, exception, Flags(0));
+        self.free_reg(class);
+        self.bind(exhausted);
+        self.regs().release_to(mark);
+        self.load_undefined(dst);
     }
 
     fn yield_to(&mut self, arg: Option<&'a Expr>, delegate: bool, dst: Reg) {
@@ -2095,6 +2170,10 @@ impl<'a> Cx<'a> {
                 self.load_undefined(dst);
                 return;
             };
+            if self.in_async_generator() {
+                self.async_yield_star(arg, dst);
+                return;
+            }
             let value = self.expr(arg);
             self.free(value);
             let iterator = self.alloc();
@@ -2114,11 +2193,21 @@ impl<'a> Cx<'a> {
             }
         };
         self.free(value);
+        // An async generator's `yield v` is `yield await v`.
+        let awaited = self.in_async_generator().then(|| {
+            let delegate = self.alloc();
+            self.js_await(value.reg, delegate);
+            delegate
+        });
+        let operand = awaited.unwrap_or(value.reg);
         let sent = self.alloc();
         self.e()
-            .abc(Op::YIELD, value.reg, sent, Flags(YIELD_VALUE));
+            .abc(Op::YIELD, operand, sent, Flags(YIELD_VALUE));
         self.e().ad(Op::MOVE, dst, sent);
         self.free_reg(sent);
+        if let Some(awaited) = awaited {
+            self.free_reg(awaited);
+        }
     }
 
     /// Defines the members of an enum: `with` runs with the earlier members readable.

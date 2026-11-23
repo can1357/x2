@@ -22,7 +22,7 @@
 
 use abi::Op;
 use compiler::build::{Count, Flags, Reg};
-use compiler::opflags::{JS_BR_CMP_SEQ, JS_UNARY_TOSTRING, SUPER_TWO_ARGS};
+use compiler::opflags::{JS_BR_CMP_SEQ, SUPER_TWO_ARGS};
 use compiler::{Constant, Intrinsic};
 
 use super::expr::{Item, prop_name, static_key};
@@ -222,16 +222,12 @@ impl<'a> Cx<'a> {
     fn store_member(&mut self, key: &'a PropKey, name: Option<&str>, value: Reg) {
         match (key, name) {
             (PropKey::Computed(key), _) => {
+                // `JS_SET_ELEM` keeps a symbol key a symbol (the VM converts other keys).
                 let raw = self.expr(key);
-                let text = self.alloc();
-                self.e()
-                    .abc(Op::JS_UNARY, text, raw.reg, Flags(JS_UNARY_TOSTRING));
                 let namespace = self.alloc();
                 self.e().ad(Op::LOAD_LOCALS, namespace, ());
-                let site = self.e().item_site();
-                self.e().abcx(Op::SET_ITEM, value, namespace, text, site);
+                self.set_elem(value, namespace, raw.reg);
                 self.free_reg(namespace);
-                self.free_reg(text);
                 self.free(raw);
             }
             (_, name) => {
@@ -262,7 +258,9 @@ impl<'a> Cx<'a> {
             match self.storage(this) {
                 Storage::Slot(slot) => self.e().ad(Op::DELETE_LOCAL, slot, ()),
                 Storage::Cell(cell) => self.e().ad(Op::DELETE_CELL, cell, ()),
-                Storage::Global => unreachable!("constructor receiver is local"),
+                Storage::Global | Storage::Namespace(_) => {
+                    unreachable!("constructor receiver is local")
+                }
             };
         }
         self.function_entry(func, params);
@@ -323,12 +321,23 @@ impl<'a> Cx<'a> {
         self.free(receiver);
     }
 
-    /// The instance field initializers, then the parameter properties.
+    /// Defines parameter property names before fields, then writes their argument values.
     fn init_instance(&mut self, class: ClassRef<'a>, params: &'a [Param]) {
         let func = self.func();
         let Some(this) = self.t.this_of(func) else {
             return;
         };
+        let mut properties = params.iter().filter_map(|param| param.prop_assign.as_deref());
+        if let Some(first) = properties.next() {
+            let undefined = self.alloc();
+            self.load_undefined(undefined);
+            let object = self.load_binding(this);
+            for name in std::iter::once(first).chain(properties) {
+                self.set_prop(undefined, object.reg, name);
+            }
+            self.free(object);
+            self.free_reg(undefined);
+        }
         for member in class.members {
             if let ClassMember::Field {
                 key,

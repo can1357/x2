@@ -5,7 +5,10 @@
 //! so Python subclasses append theirs as for any class and the collector traces everything.
 //! A field holding [`Value::UNBOUND`] is CPython's `NULL`. The C bit fields and the state live
 //! in two small-int fields. The running loop and the running task are per-thread
-//! native-module state (`asyncio.running_loop`, `asyncio.running_task`); native tasks are
+//! native-module state (`asyncio.running_loop`, `asyncio.running_task`, keys declared in
+//! `vm::coro` so the JavaScript runtime reads them too). `get_running_loop` and
+//! `get_event_loop` finding no running loop first ask `vm::coro::asyncio_host_loop` (a
+//! TypeScript-hosted thread's event loop; nothing in a Python-hosted one); native tasks are
 //! found by `all_tasks` through a per-interpreter weak intrusive list
 //! (`objects::weaklist`: two link fields in each task, as CPython's per-thread lists, which
 //! hold no references).
@@ -17,6 +20,7 @@ use objects::{
     Slot, Type, TypeFlags, attribute, attrs, call, compare, descr, dict, instance, intern, list,
     mro, number, repr, set, string, tuple, typeops,
 };
+use vm::coro::{ASYNCIO_RUNNING_LOOP, ASYNCIO_RUNNING_TASK};
 use vm::generator::{self, AnyGen, GenKind, GenState, Sent, StepEnd, TaskStep};
 use vm::{StateKey, TypeKey, VmThread};
 
@@ -33,10 +37,6 @@ static NATIVE_AWAITABLES: [&TypeKey; 2] = [&FUTURE_TYPE, &TASK_TYPE];
 /// Registry identity of `_asyncio.TaskStepMethWrapper`.
 pub static STEP_WRAPPER_TYPE: TypeKey = TypeKey::new("_asyncio.TaskStepMethWrapper");
 
-/// The running event loop of this thread (per-thread key).
-static RUNNING_LOOP: StateKey = StateKey::new("asyncio.running_loop");
-/// The task running on this thread (per-thread key).
-static RUNNING_TASK: StateKey = StateKey::new("asyncio.running_task");
 /// The tuple of imported helpers and interned names (`H_*`, `N_*`).
 static HELPERS: StateKey = StateKey::new("_asyncio.helpers");
 /// The weak intrusive list of the registered native tasks (its id, a small int).
@@ -639,7 +639,7 @@ fn coro_throw(rt: &mut Rt, coro: Value, exc: Value) -> PyResult<Sent> {
 
 fn running_loop(rt: &mut Rt) -> Option<Value> {
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    let running = unsafe { VmThread::from_rt(rt) }.state(&RUNNING_LOOP);
+    let running = unsafe { VmThread::from_rt(rt) }.state(&ASYNCIO_RUNNING_LOOP);
     (!running.is_unbound() && !running.is_none()).then_some(running)
 }
 
@@ -648,9 +648,20 @@ fn event_loop(rt: &mut Rt) -> PyResult<Value> {
     if let Some(running) = running_loop(rt) {
         return Ok(running);
     }
+    if let Some(hosted) = host_loop(rt)? {
+        return Ok(hosted);
+    }
     let policy_of = helper(rt, H_GET_EVENT_LOOP_POLICY);
     let policy = call::call(rt, policy_of, &[], Value::NONE)?;
     call_attr(rt, policy, N_GET_EVENT_LOOP, &[], Value::NONE)
+}
+
+/// The loop the thread's embedding host provides when none is running
+/// (`vm::coro::asyncio_host_loop`: a TypeScript-hosted thread's event loop); `None` in a
+/// Python-hosted thread.
+fn host_loop(rt: &mut Rt) -> PyResult<Option<Value>> {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    vm::coro::asyncio_host_loop(unsafe { VmThread::from_rt(rt) })
 }
 
 /// The helper string `index`.
@@ -1864,12 +1875,12 @@ fn not_running_loop(rt: &mut Rt, event_loop: Value) -> Raised {
 /// True when `event_loop` is this thread's running loop (`NULL` matching nothing).
 fn is_running_loop(rt: &mut Rt, event_loop: Value) -> bool {
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    unsafe { VmThread::from_rt(rt) }.state(&RUNNING_LOOP) == event_loop
+    unsafe { VmThread::from_rt(rt) }.state(&ASYNCIO_RUNNING_LOOP) == event_loop
 }
 
 fn running_task(rt: &mut Rt) -> Option<Value> {
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    let task = unsafe { VmThread::from_rt(rt) }.state(&RUNNING_TASK);
+    let task = unsafe { VmThread::from_rt(rt) }.state(&ASYNCIO_RUNNING_TASK);
     (!task.is_unbound()).then_some(task)
 }
 
@@ -1889,7 +1900,7 @@ fn enter_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<()> {
         ));
     }
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_TASK, task);
+    unsafe { VmThread::from_rt(rt) }.set_state(&ASYNCIO_RUNNING_TASK, task);
     Ok(())
 }
 
@@ -1910,7 +1921,7 @@ fn leave_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<()> {
         ));
     }
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_TASK, Value::UNBOUND);
+    unsafe { VmThread::from_rt(rt) }.set_state(&ASYNCIO_RUNNING_TASK, Value::UNBOUND);
     Ok(())
 }
 
@@ -1922,7 +1933,7 @@ fn swap_current_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<Va
     let previous = running_task(rt).unwrap_or(Value::NONE);
     let stored = if task.is_none() { Value::UNBOUND } else { task };
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_TASK, stored);
+    unsafe { VmThread::from_rt(rt) }.set_state(&ASYNCIO_RUNNING_TASK, stored);
     Ok(previous)
 }
 
@@ -2617,7 +2628,7 @@ fn set_running_loop(rt: &mut Rt, _module: Value, event_loop: Value) -> PyResult<
         event_loop
     };
     // SAFETY: native entry points receive the executing thread's linked runtime.
-    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_LOOP, stored);
+    unsafe { VmThread::from_rt(rt) }.set_state(&ASYNCIO_RUNNING_LOOP, stored);
     Ok(Value::NONE)
 }
 
@@ -2626,7 +2637,10 @@ fn get_event_loop(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 }
 
 fn require_running_loop(rt: &mut Rt) -> PyResult<Value> {
-    running_loop(rt).ok_or_else(|| rt.raise(Exc::RuntimeError, "no running event loop"))
+    if let Some(running) = running_loop(rt) {
+        return Ok(running);
+    }
+    host_loop(rt)?.ok_or_else(|| rt.raise(Exc::RuntimeError, "no running event loop"))
 }
 
 fn get_running_loop(rt: &mut Rt, _module: Value) -> PyResult<Value> {
@@ -2785,9 +2799,9 @@ fn current_task(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> Py
     }
     // SAFETY: native entry points receive the executing thread's linked runtime.
     let task = unsafe { VmThread::from_rt(rt) }.thread_state_where(
-        &RUNNING_LOOP,
+        &ASYNCIO_RUNNING_LOOP,
         event_loop,
-        &RUNNING_TASK,
+        &ASYNCIO_RUNNING_TASK,
     );
     Ok(task
         .filter(|task| !task.is_unbound())
@@ -3079,12 +3093,12 @@ const DOC_FUTURE_DISCARD_FROM_AWAITED_BY: &str =
 
 /// The per-thread key of the running event loop.
 pub(crate) const fn remote_running_loop_key() -> &'static StateKey {
-    &RUNNING_LOOP
+    &ASYNCIO_RUNNING_LOOP
 }
 
 /// The per-thread key of the running task.
 pub(crate) const fn remote_running_task_key() -> &'static StateKey {
-    &RUNNING_TASK
+    &ASYNCIO_RUNNING_TASK
 }
 
 /// The registered native tasks, newest first.

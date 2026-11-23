@@ -9,7 +9,7 @@ use objects::tuple::{self, Tuple};
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, instance, typeops};
 
 use super::{
-    JS_OBJECT_PROTO_KEY, JS_PROTO_DICT_TYPE, PROTO_FIELD, call_this, canonical_index, control,
+    JS_OBJECT_PROTO_KEY, JS_PROTO_DICT_TYPE, PROTO_FIELD, call_this, canonical_index,
     is_js_object, is_proto_dict, js_to_string, name, new_proto_dict_rt, ops_helpers,
     own_keys, proto_dict_proto, registered, state_rt, type_error, type_rt, vm_of,
 };
@@ -178,11 +178,10 @@ pub(super) fn visit_dict_keys(
             roots.set(i, key);
         }
         let mut indices = Vec::new();
-        let mut symbol = None;
         for i in 0..count {
             let original = roots[i];
-            if control::is_iterator_key(rt, original) {
-                symbol = Some(original);
+            if super::symbols::is_symbol_value(original) {
+                roots.set(count + i, Value::NONE);
                 continue;
             }
             let key = js_to_string(rt, original)?;
@@ -201,8 +200,13 @@ pub(super) fn visit_dict_keys(
                 visit(rt, roots[i], key)?;
             }
         }
-        if include_symbol && let Some(key) = symbol {
-            visit(rt, key, key)?;
+        if include_symbol {
+            for i in 0..count {
+                let key = roots[i];
+                if super::symbols::is_symbol_value(key) {
+                    visit(rt, key, key)?;
+                }
+            }
         }
         Ok(())
     })
@@ -332,7 +336,7 @@ fn copy_literal(rt: &mut Rt, source: Value, target: Value) -> PyResult<Value> {
 
 fn define(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (object, key, value, flags) = (args[0], args[1], args[2], args[3].as_int());
-    if key.is_str() || control::is_iterator_key(rt, key) {
+    if key.is_str() || super::symbols::is_symbol_value(key) {
         return define_property(rt, object, key, value, flags);
     }
     rooted(rt, 1, |rt, roots| {
@@ -347,8 +351,8 @@ fn define_property(rt: &mut Rt, object: Value, key: Value, value: Value, flags: 
     if flags & 4 != 0
         && let Some(function) = Gc::<Function>::exact(value)
     {
-        let key_name = if control::is_iterator_key(rt, key) {
-            name(rt, "[Symbol.iterator]")?
+        let key_name = if super::symbols::is_symbol_value(key) {
+            super::symbols::function_name(rt, key)?
         } else {
             key
         };

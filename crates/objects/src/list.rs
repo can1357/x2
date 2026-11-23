@@ -757,7 +757,7 @@ pub fn replace_range_from_slice(
 }
 
 /// Extends from an already acquired iterator, preserving the iterable's length-hint protocol.
-pub(crate) fn extend_iterator(
+pub fn extend_iterator(
     rt: &mut Rt,
     list: Gc<List>,
     iterable: Value,
