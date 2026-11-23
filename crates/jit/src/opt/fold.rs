@@ -472,10 +472,7 @@ fn finish(
 ) -> Result<Folded, IrError> {
     let op = ins.op();
     let class = op.info().class;
-    if matches!(
-        op,
-        IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE
-    ) && flags.contains(OptFlags::DSE)
+    if op.is_memory_store() && flags.contains(OptFlags::DSE)
         && let Some(mem) = mem.as_deref_mut()
         && mem.store(buf, ins)? == StoreAction::Drop
     {
@@ -530,56 +527,38 @@ fn finish(
     append(buf, ins).map(Folded::Ref)
 }
 
-/// Stores and calls that may write memory a load reads.
-const CLOBBERS: [IrOp; 14] = [
-    IrOp::LREV,
-    IrOp::FSTORE,
-    IrOp::ASTORE,
-    IrOp::ISTORE,
-    IrOp::XSTORE,
-    IrOp::NEWTUPLE,
-    IrOp::NEWLIST,
-    IrOp::NEWOBJ,
-    IrOp::NEWITER,
-    IrOp::NEWSTR,
-    IrOp::NEWFUNC,
-    IrOp::CALLA,
-    IrOp::CALLS,
-    IrOp::CALLG,
-];
+/// Compact opcode lists at compile time: FOLD visits only matching chain heads per load.
+macro_rules! opcodes_where {
+    ($op:ident => $predicate:expr) => {{
+        const SELECTED: ([IrOp; IrOp::COUNT], usize) = {
+            let mut ops = IrOp::ALL;
+            let (mut i, mut n) = (0, 0);
+            while i < IrOp::COUNT {
+                let $op = ops[i];
+                if $predicate {
+                    ops[n] = $op;
+                    n += 1;
+                }
+                i += 1;
+            }
+            (ops, n)
+        };
+        SELECTED.0.split_at(SELECTED.1).0
+    }};
+}
 
-/// Points where Python code may run (or a collection may happen): they end the CSE of
-/// readonly fields too.
-const CALL_POINTS: [IrOp; 9] = [
-    IrOp::NEWTUPLE,
-    IrOp::NEWLIST,
-    IrOp::NEWOBJ,
-    IrOp::NEWITER,
-    IrOp::NEWSTR,
-    IrOp::NEWFUNC,
-    IrOp::CALLA,
-    IrOp::CALLS,
-    IrOp::CALLG,
-];
-
-/// Points after which a collection step may have run: an earlier write barrier no longer
-/// covers a store.
-const GC_STEPS: [IrOp; 10] = [
-    IrOp::NEWTUPLE,
-    IrOp::NEWLIST,
-    IrOp::NEWOBJ,
-    IrOp::NEWITER,
-    IrOp::NEWSTR,
-    IrOp::NEWFUNC,
-    IrOp::CALLA,
-    IrOp::CALLS,
-    IrOp::CALLG,
-    IrOp::LOOP,
-];
+const COLLECTING: &[IrOp] = opcodes_where!(op => op.may_collect());
+const CLOBBERS: &[IrOp] =
+    opcodes_where!(op => op.may_collect() || op.is_memory_store() || matches!(op, IrOp::LREV));
 
 /// The most recent instruction with one of the opcodes `ops` (0 when none).
 fn last_of(buf: &IrBuf, ops: &[IrOp]) -> u16 {
     ops.iter().map(|op| buf.chain(*op).0).max().unwrap_or(0)
+}
+
+/// A write barrier cannot cover a later iteration or survive a collection.
+fn last_gc_step(buf: &IrBuf) -> u16 {
+    buf.chain(IrOp::LOOP).0.max(last_of(buf, COLLECTING))
 }
 
 /// The lowest ref an earlier copy of `ins` may have to replace it, or `None` when `ins` is
@@ -591,12 +570,12 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> Option<u16> {
         IrOp::XLOAD if ins.op2 & XLOAD_VOLATILE != 0 => return None,
         IrOp::FLOAD if ins.op2 == Field::ThPoll as u16 => return None,
         IrOp::SLOAD => last_of(buf, &[IrOp::CALLG, IrOp::CALLS]),
-        IrOp::FLOAD if readonly_field() => last_of(buf, &CALL_POINTS),
-        IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, &CALL_POINTS),
+        IrOp::FLOAD if readonly_field() => last_of(buf, COLLECTING),
+        IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, COLLECTING),
         IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD | IrOp::DPROBE | IrOp::CALLL => {
-            last_of(buf, &CLOBBERS)
+            last_of(buf, CLOBBERS)
         }
-        IrOp::OBAR => last_of(buf, &GC_STEPS),
+        IrOp::OBAR => last_gc_step(buf),
         IrOp::CARG => buf.chain(IrOp::LOOP).0,
         _ => 0,
     })
@@ -1823,7 +1802,7 @@ fn unbox_known(cx: &mut Fold<'_>) -> Fx {
 /// A barrier on an object this trace allocated, with no allocation, call or `LOOP` since,
 /// is not needed (a new object is young).
 fn barrier_new(cx: &mut Fold<'_>) -> Fx {
-    if last_of(cx.buf, &GC_STEPS) == cx.ins.op1 {
+    if last_gc_step(cx.buf) == cx.ins.op1 {
         Fx::Drop
     } else {
         Fx::Next

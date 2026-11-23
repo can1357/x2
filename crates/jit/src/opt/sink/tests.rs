@@ -515,7 +515,7 @@ fn loop_carried_allocations_sink_when_their_stores_correspond() {
 /// make the register allocator give the allocation a register.
 fn assert_sunk_closed(buf: &IrBuf) {
     let sunk = |r: IrRef| {
-        !r.is_const() && r.0 >= REF_BIAS && is_alloc(buf.op(r)) && buf.ins(r).r() == RID_SINK
+        !r.is_const() && r.0 >= REF_BIAS && buf.op(r).is_sinkable() && buf.ins(r).r() == RID_SINK
     };
     for r in buf.inst_refs() {
         let ins = buf.ins(r);
@@ -937,7 +937,7 @@ fn a_generator_image_carries_the_yield_from_iterator_sunk() {
     // Both tuples and both iterators sink; the image stores become deferred stores.
     let sunk_allocs = sunk
         .inst_refs()
-        .filter(|r| is_alloc(sunk.op(*r)) && sunk.ins(*r).r() == RID_SINK)
+        .filter(|r| sunk.op(*r).is_sinkable() && sunk.ins(*r).r() == RID_SINK)
         .count();
     assert_eq!(sunk_allocs, 4, "{text}");
     let image_stores: Vec<IrRef> = sunk

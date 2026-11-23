@@ -30,7 +30,7 @@
 //! runs the interpreter on real objects.
 
 use super::mem::{Alias, Loc, alias_at, load_loc, store_loc};
-use crate::ir::sunk::{image_slot, is_alloc, store_target};
+use crate::ir::sunk::{image_slot, store_target};
 use crate::ir::{
     Field, IrBuf, IrIns, IrOp, IrRef, Operand, REF_BIAS, RID_NONE, RID_SINK, SnapEntry,
 };
@@ -72,10 +72,15 @@ fn same_shape(buf: &IrBuf, a: IrRef, b: IrRef, phis: &[(IrRef, IrRef)]) -> bool 
     let (x, y) = (buf.ins(a), buf.ins(b));
     !a.is_const()
         && !b.is_const()
-        && is_alloc(x.op())
+        && x.op().is_sinkable()
         && x.op() == y.op()
         && (x.op1 == y.op1
             || (x.op() == IrOp::NEWITER && phis.contains(&(x.ref1(), y.ref1())))
+            || (x.op() == IrOp::NEWDICT
+                && crate::ir::sunk::dict_fields(buf, x).zip(crate::ir::sunk::dict_fields(buf, y))
+                    .is_some_and(|(left, right)| left.len() == right.len()
+                        && left.iter().zip(right).all(|(&(ak, av), (bk, bv))|
+                            ak == bk && (av == bv || phis.contains(&(av, bv))))))
             || (x.op() == IrOp::VSTR
                 && crate::ir::sunk::format_args(buf, x.ref1()).map(|args| args[0])
                     == crate::ir::sunk::format_args(buf, y.ref1()).map(|args| args[0])))
@@ -149,7 +154,7 @@ fn unboxed(buf: &IrBuf, r: IrRef) -> IrRef {
 
 /// True when `r` is an allocation (not a constant).
 fn is_alloc_ref(buf: &IrBuf, r: IrRef) -> bool {
-    !r.is_const() && r >= IrRef::FIRST && is_alloc(buf.op(r))
+    !r.is_const() && r >= IrRef::FIRST && buf.op(r).is_sinkable()
 }
 
 /// Marks `r` and, for a box of an allocation, the allocation; true when that marked
@@ -284,7 +289,7 @@ fn carrier_qualifies(buf: &IrBuf, refs: &[IrRef], loop_ref: IrRef, c: Carrier) -
         && loop_ref < c.right
         && c.right < c.second;
     let g = c.generator;
-    let invariant = g.is_const() || (g < loop_ref && !buf.ty(g).is_phi() && !is_alloc(buf.op(g)));
+    let invariant = g.is_const() || (g < loop_ref && !buf.ty(g).is_phi() && !buf.op(g).is_sinkable());
     if !allocations || !invariant {
         return false;
     }
@@ -310,11 +315,7 @@ fn carrier_qualifies(buf: &IrBuf, refs: &[IrRef], loop_ref: IrRef, c: Carrier) -
         if r == c.first || r == c.second {
             return true;
         }
-        let stored = matches!(
-            op,
-            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE
-        )
-        .then(|| store_loc(buf, ins));
+        let stored = op.is_memory_store().then(|| store_loc(buf, ins));
         if let Some(loc) = stored
             && loc.is_none_or(|loc| alias_at(buf, top, loc, Some(r)) != Alias::No)
         {
@@ -422,7 +423,7 @@ impl Reach<'_> {
 fn is_taken(buf: &IrBuf, marked: &[bool], guards: &[Vec<IrRef>], n: usize, end: bool) -> bool {
     end || guards[n]
         .iter()
-        .any(|&g| !is_alloc(buf.op(g)) || is_marked(marked, g))
+        .any(|&g| !buf.op(g).is_sinkable() || is_marked(marked, g))
 }
 
 /// Sinks the allocations nothing but snapshots and their own stores use (module docs);
@@ -432,7 +433,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         return 0;
     }
     let refs: Vec<IrRef> = buf.inst_refs().collect();
-    if !refs.iter().any(|r| is_alloc(buf.op(*r))) {
+    if !refs.iter().any(|r| buf.op(*r).is_sinkable()) {
         return 0;
     }
     let count = refs.len();
@@ -469,11 +470,16 @@ pub fn sink(buf: &mut IrBuf) -> usize {
                 value: ins.ref1(),
                 at: r,
             }),
-            op if is_alloc(op) => {}
+            IrOp::NEWMETHOD => nested.push(Nested {
+                owner: r,
+                value: ins.ref2(),
+                at: r,
+            }),
+            op if op.is_sinkable() => {}
             // An image store that may carry its value (jit-ir.md §11.4): the value escapes only
             // when the carrier is given up.
             _ if carriers.iter().any(|c| c.first == r || c.second == r) => {}
-            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
+            op if op.is_memory_store() => {
                 if let Some((owner, _)) = store_target(buf, ins) {
                     nested.push(Nested {
                         owner,
@@ -551,7 +557,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
                 .map(|covered| {
                     covered
                         .iter()
-                        .any(|&g| g > loop_ref && (!is_alloc(buf.op(g)) || is_marked(&marked, g)))
+                        .any(|&g| g > loop_ref && (!buf.op(g).is_sinkable() || is_marked(&marked, g)))
                 })
                 .collect();
             let reach = Reach {
@@ -601,7 +607,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         .map(|&r| {
             let ins = buf.ins(r);
             let sunk = match ins.op() {
-                op if is_alloc(op) => sunk_alloc(r),
+                op if op.is_sinkable() => sunk_alloc(r),
                 IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE => {
                     kept.iter().any(|c| c.first == r || c.second == r)
                         || store_target(buf, ins).is_some_and(|(owner, _)| sunk_alloc(owner))
@@ -619,7 +625,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
     let sunk_refs: Vec<IrRef> = refs
         .iter()
         .zip(&tags)
-        .filter(|(r, tag)| **tag == RID_SINK && is_alloc(buf.op(**r)))
+        .filter(|(r, tag)| **tag == RID_SINK && buf.op(**r).is_sinkable())
         .map(|(r, _)| *r)
         .collect();
     if sunk_refs.is_empty() {

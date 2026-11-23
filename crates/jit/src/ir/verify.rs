@@ -98,7 +98,7 @@ pub fn verify(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError
 /// # Errors
 /// The first such `SLOAD`.
 pub fn verify_inherit_loads(buf: &IrBuf, inherit_top: u32) -> Result<(), VerifyError> {
-    let Some(first_gc) = buf.inst_refs().find(|r| is_gc_point(buf.op(*r))) else {
+    let Some(first_gc) = buf.inst_refs().find(|r| buf.op(*r).is_call_point()) else {
         return Ok(());
     };
     let late = buf.inst_refs().find(|&r| {
@@ -145,7 +145,7 @@ pub fn verify_gc_slots(buf: &IrBuf, kept: &dyn Fn(u32, u32) -> bool) -> Result<(
     let points: Vec<(IrRef, u32)> = refs
         .iter()
         .copied()
-        .filter(|r| collects(buf.op(*r)) && buf.op(*r) != IrOp::CALLG)
+        .filter(|r| buf.op(*r).may_collect() && buf.op(*r) != IrOp::CALLG)
         .map(|r| (r, crate::ir::snap::published_pc(buf, r)))
         .collect();
     for &r in refs.iter().filter(|r| buf.op(**r) == IrOp::SLOAD) {
@@ -172,41 +172,7 @@ pub fn verify_gc_slots(buf: &IrBuf, kept: &dyn Fn(u32, u32) -> bool) -> Result<(
     Ok(())
 }
 
-/// True for instructions that may run a collection: allocating or Python-running calls and
-/// allocations.
-const fn collects(op: IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::CALLA
-            | IrOp::CALLS
-            | IrOp::CALLG
-            | IrOp::NEWTUPLE
-            | IrOp::NEWLIST
-            | IrOp::NEWOBJ
-            | IrOp::NEWITER
-            | IrOp::NEWSTR
-            | IrOp::NEWFUNC
-    )
-}
 
-/// True for instructions after which a collection may have run, which refills the value stack
-/// above the loop frame's top with `None` (`abi::Thread::high_water`): calls and allocations.
-const fn is_gc_point(op: IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::CALLN
-            | IrOp::CALLL
-            | IrOp::CALLA
-            | IrOp::CALLS
-            | IrOp::CALLG
-            | IrOp::NEWTUPLE
-            | IrOp::NEWLIST
-            | IrOp::NEWOBJ
-            | IrOp::NEWITER
-            | IrOp::NEWSTR
-            | IrOp::NEWFUNC
-    )
-}
 
 /// The lowest base slot of a function frame marker of snapshot `entries`, and its value entries
 /// that restore slots (not a generator marker's image entries; a running snapshot's function
@@ -394,7 +360,7 @@ impl Checker<'_> {
             let from = from?;
             buf.inst_refs().filter(|r| *r > from).find_map(|r| {
                 let op = buf.op(r);
-                let blocks = (allocations && crate::ir::sunk::is_alloc(op))
+                let blocks = (allocations && op.is_sinkable())
                     || (matches!(op, IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG)
                         && !set_reader(r));
                 blocks.then_some((r, from))
@@ -536,7 +502,7 @@ impl Checker<'_> {
         let Some(lowest) = lowest else {
             return Ok(());
         };
-        let Some(first_gc) = self.buf.inst_refs().find(|r| is_gc_point(self.buf.op(*r))) else {
+        let Some(first_gc) = self.buf.inst_refs().find(|r| self.buf.op(*r).is_call_point()) else {
             return Ok(());
         };
         let loaded: Vec<(IrRef, u32)> = self
@@ -845,6 +811,12 @@ impl Checker<'_> {
                 ensure(t == IrType::TUPLE, || "NEWTUPLE is tuple".to_owned())?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::NEWDICT => {
+                ensure(t == IrType::DICT && crate::ir::sunk::dict_fields(self.buf, ins).is_some(), || {
+                    "NEWDICT needs an ordered recipe of exact str constants and values".to_owned()
+                })?;
+                self.check_alloc_snapshot(r)
+            }
             IrOp::NEWLIST => {
                 ensure(t == IrType::LIST, || "NEWLIST is list".to_owned())?;
                 self.check_alloc_snapshot(r)
@@ -879,6 +851,14 @@ impl Checker<'_> {
                     "NEWITER is obj over a list (#0), a tuple (#1) or the range iterator type (#2)"
                         .to_owned()
                 })?;
+                self.check_alloc_snapshot(r)
+            }
+            IrOp::NEWMETHOD => {
+                ensure(
+                    t == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ
+                        && a == IrType::FUNC && b.is_heap(),
+                    || "NEWMETHOD needs a constant function and a heap receiver".to_owned(),
+                )?;
                 self.check_alloc_snapshot(r)
             }
             IrOp::NEWFUNC => {
@@ -982,7 +962,7 @@ impl Checker<'_> {
             let fresh = crate::ir::sunk::store_target(self.buf, ins)
                 .is_some_and(|(owner, _)| owner >= start);
             let changes = match ins.op() {
-                IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => !fresh,
+                op if op.is_memory_store() => !fresh,
                 IrOp::LREV | IrOp::CALLS | IrOp::CALLG => true,
                 _ => false,
             };
@@ -1245,10 +1225,19 @@ impl Checker<'_> {
                 } else {
                     above |= in_gen;
                     frames += 1;
-                    ensure(
-                        self.buf.op(value) == IrOp::KOBJ && self.ty(value.0) == IrType::FUNC,
-                        || "frame marker needs a KOBJ func".to_owned(),
-                    )?;
+                    // A fresh frame has a code KOBJ in the marker. Its following value
+                    // entry must restore this very construction into the header (and serves
+                    // as an ordinary alias-preserving sink/GC root).
+                    let dynamic = self.ty(value.0) == IrType::OBJ
+                        && entries.get(index + 2).is_some_and(|function| {
+                            !function.is_frame() && !function.is_store() && !function.is_norestore()
+                                && entry.slot().checked_add_signed(abi::FUNC_SLOT as i32) == Some(function.slot())
+                                && self.buf.op(function.value()) == IrOp::NEWFUNC
+                                && crate::ir::sunk::format_args(self.buf, self.buf.ins(function.value()).ref1())
+                                    .is_some_and(|args| args[0] == value)
+                        });
+                    ensure(self.buf.op(value) == IrOp::KOBJ && (self.ty(value.0) == IrType::FUNC || dynamic),
+                        || "frame marker needs a function or a fresh function's code and header slot".to_owned())?;
                 }
                 index += 2;
                 continue;
@@ -1377,7 +1366,7 @@ impl Checker<'_> {
             })?;
         }
         if entry.is_sink() {
-            ensure(crate::ir::sunk::is_alloc(self.buf.op(value)), || {
+            ensure(self.buf.op(value).is_sinkable(), || {
                 "SINK entry is not an allocation".to_owned()
             })?;
         }

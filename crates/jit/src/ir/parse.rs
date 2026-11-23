@@ -224,7 +224,7 @@ fn literal(op: IrOp, second: bool, text: &str) -> Res<u16> {
             .position(|name| *name == text)
             .map(|index| index as u16)
             .ok_or_else(|| format!("bad function `{text}`")),
-        (IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS, true) => {
+        (op, true) if op.is_call() => {
             let id = text
                 .strip_prefix("call:")
                 .ok_or_else(|| format!("bad call id `{text}`"))?;

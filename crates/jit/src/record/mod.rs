@@ -36,12 +36,15 @@ mod consume;
 mod control;
 mod coro;
 mod divisor;
+mod fixed_dict;
 mod format_length;
+mod fresh_function;
 mod generic;
 mod inherit;
 pub(crate) mod iter;
 mod join;
 mod js;
+mod map_sum;
 mod set_probe;
 mod split_count;
 mod unstable;
@@ -477,7 +480,7 @@ fn return_link(code: Gc<Code>, resume: u32, k: u32, target: Option<u32>) -> Opti
 struct InlineFrame {
     /// The callee's BASE relative to the loop BASE.
     base_slot: usize,
-    /// The callee function's constant (`KOBJ`).
+    /// The actual function: a constant after an identity guard, or a proven fresh `NEWFUNC`.
     function: IrRef,
     /// The callee function.
     value: Value,
@@ -1048,15 +1051,17 @@ impl Recorder {
             if frame.flags != 0 && !known {
                 return Err(Abort("side trace in a continuation frame"));
             }
-            let callee =
-                Gc::<Function>::exact(frame.function).ok_or(Abort("callee is not a function"))?;
+            // A seeded frame currently carries an identity-guarded constant. Never seed
+            // one from the particular closure the slow exit just materialised.
+            let value = frame.function.constant().ok_or(Abort("side trace in a fresh function"))?;
+            let callee = Gc::<Function>::exact(value).ok_or(Abort("callee is not a function"))?;
             let code = callee.code();
             if !code.has_flags(CodeFlags::OPTIMIZED) || code.is_resumable() {
                 return Err(Abort("callee without OPTIMIZED"));
             }
             let live = live_of(code)?;
             let base_slot = frame.base_slot as usize;
-            let function = self.kobj(frame.function)?;
+            let function = self.kobj(value)?;
             // A class call's `__init__` frame: the instance, the call's value, is the second
             // of the two saved words below its header (the exit restored both).
             // The two saved words below a continuation's header (the exit restored them): the
@@ -1086,7 +1091,7 @@ impl Recorder {
             self.frames.push(InlineFrame {
                 base_slot,
                 function,
-                value: frame.function,
+                value,
                 ret_pc: frame.ret_pc,
                 ret_dst: frame.ret_dst,
                 nargs: frame.nargs,
@@ -1409,10 +1414,7 @@ impl Recorder {
         if matches!(op, IrOp::ILOAD | IrOp::ALOAD) {
             self.tell_apart(IrIns::new(op, t, op1, op2))?;
         }
-        if matches!(
-            op,
-            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE | IrOp::CALLS | IrOp::CALLG
-        ) {
+        if op.is_memory_store() || matches!(op, IrOp::CALLS | IrOp::CALLG) {
             self.stored = true;
         }
         let keeps = op == IrOp::CALLS
@@ -1778,7 +1780,7 @@ impl Recorder {
         self.frames.len() as u32
     }
 
-    /// The function constant (`KOBJ`) of the current inlined frame; `None` in the loop frame,
+    /// The function ref of the current inlined frame; `None` in the loop frame,
     /// whose function is read from its header.
     pub fn inlined_function(&self) -> Option<IrRef> {
         self.frames.last().map(|frame| frame.function)
@@ -2249,7 +2251,7 @@ impl Recorder {
     /// The abort when the call is not inlined: not an exact function of that fast arity, no
     /// `OPTIMIZED` code or live sets, too deep, or recursion beyond [`MAX_RECURSION`].
     pub fn push_frame(&mut self, function: Value, window: usize, nargs: usize) -> RecResult<()> {
-        self.push(function, Binding::Window(window), nargs, None)
+        self.push(function, Binding::Window(window), nargs, None, None)
     }
 
     /// Enters the inlined `__init__` frame of a class call (the interpreter's
@@ -2271,7 +2273,7 @@ impl Recorder {
         if window < FRAME_HEADER_SLOTS + INIT_SAVED_SLOTS {
             return Err(Abort("malformed call window"));
         }
-        self.push(init, Binding::Window(window), nargs, Some(instance))?;
+        self.push(init, Binding::Window(window), nargs, Some(instance), None)?;
         let base_slot = self.baseslot;
         self.put(base_slot - FRAME_HEADER_SLOTS - 2, IrRef::NONE);
         self.put(base_slot - FRAME_HEADER_SLOTS - 1, instance);
@@ -2291,7 +2293,7 @@ impl Recorder {
         args: &[IrRef],
         after: AboveResult,
     ) -> RecResult<()> {
-        self.push(function, Binding::Above(args, after), args.len(), None)
+        self.push(function, Binding::Above(args, after), args.len(), None, None)
     }
 
     /// The current frame's top relative to its base (`frame::frame_top`): its frame size, or
@@ -2314,6 +2316,7 @@ impl Recorder {
         binding: Binding<'_>,
         nargs: usize,
         instance: Option<IrRef>,
+        fresh: Option<IrRef>,
     ) -> RecResult<()> {
         let insn = self.insn.ok_or(Abort("call outside an instruction"))?;
         if self.knobs.noinline {
@@ -2343,16 +2346,17 @@ impl Recorder {
         // dependency, or a guard in a loop trace, where code the trace calls may assign it:
         // without it a later iteration ran the old body and an exit inside it rebuilt the
         // frame on the new code).
-        let constant = self.kobj(function)?;
-        let version = callee.version();
-        crate::deps::guard_version(
-            self,
-            function,
-            constant,
-            Field::FuncVersion,
-            version,
-            version,
-        )?;
+        let function_ref = if let Some(fresh) = fresh {
+            // The construction is still private and its code matches (`fresh_function::inline`).
+            fresh
+        } else {
+            let constant = self.kobj(function)?;
+            let version = callee.version();
+            crate::deps::guard_version(
+                self, function, constant, Field::FuncVersion, version, version,
+            )?;
+            constant
+        };
         let too_deep = self.frames.len() >= MAX_INLINE_DEPTH;
         // SAFETY: the loop frame is live and its header holds its function.
         let loop_function = unsafe { vm::frame::header(self.frame_base, FUNC_SLOT) };
@@ -2463,7 +2467,6 @@ impl Recorder {
             let body = self.baseslot + self.code.framesize() + FRAME_HEADER_SLOTS;
             self.max_top = self.max_top.max(u32::try_from(body).unwrap_or(u32::MAX));
         }
-        let function_ref = self.kobj(function)?;
         self.frames.push(InlineFrame {
             base_slot,
             function: function_ref,
@@ -2873,8 +2876,22 @@ impl Recorder {
                     let slot =
                         u32::try_from(frame.base_slot).map_err(|_| Abort("slot out of range"))?;
                     let data = FrameData::new(frame.ret_pc, frame.data_flags(), frame.nargs);
-                    entries.push(SnapEntry::frame(slot, frame.function, frame.ret_dst));
+                    let marker = if frame.function.is_const() {
+                        frame.function
+                    } else {
+                        crate::ir::sunk::format_args(&self.ir, self.ir.ins(frame.function).ref1())
+                            .ok_or(Abort("fresh frame without a construction"))?[0]
+                    };
+                    entries.push(SnapEntry::frame(slot, marker, frame.ret_dst));
                     entries.push(SnapEntry(data.0));
+                    if !frame.function.is_const() {
+                        // Restore the function word like any other boxed slot. That gives
+                        // it the same sink graph, alias identity and GC roots as a local.
+                        let header = slot.checked_add_signed(FUNC_SLOT as i32)
+                            .ok_or(Abort("malformed call window"))?;
+                        entries.push(SnapEntry::new(header, frame.function, 0));
+                        highest = highest.max(header + 1);
+                    }
                 }
             }
             let row = live.index_of(at);
@@ -3843,6 +3860,7 @@ impl Recorder {
             Op::SET_ITEM | Op::SET_ITEM_K => access::set_item(self, insn),
             Op::LOAD_CELL => access::load_cell(self, insn),
             Op::STORE_CELL => access::store_cell(self, insn),
+            Op::MATCH_MAPPING | Op::MATCH_KEYS | Op::GET_LEN => fixed_dict::pattern(self, insn),
             Op::UNPACK => access::unpack(self, insn),
             Op::GET_ITER => iter::get_iter(self, insn),
             Op::ITER_NEXT => {
@@ -3866,7 +3884,7 @@ impl Recorder {
             Op::BUILD_STR => access::build_str(self, insn),
             Op::BUILD_TUPLE => access::build_tuple(self, insn),
             Op::BUILD_LIST => access::build_list(self, insn),
-            Op::BUILD_DICT => access::build_dict(self, insn),
+            Op::BUILD_DICT => fixed_dict::build(self, insn),
             Op::MAKE_FUNCTION => access::make_function(self, insn),
             Op::CELL_REF => access::cell_reference(self, insn),
             Op::BUILD_SLICE => {
@@ -4239,7 +4257,9 @@ impl Recorder {
         let pc = self.pc;
         self.pc = group.pc;
         self.needsnap = true;
-        let result = emit(self)?;
+        // Even if emitting the replacement fails (e.g. the trace fills), stitching must
+        // rewind the producer too: its allocation has already been removed from the IR.
+        let result = emit(self);
         // The registers as the instructions since the producer left them, but none referring
         // to the rolled-back IR (those held the dropped copies, dead from here).
         let first_dropped = group.start;
@@ -4266,7 +4286,7 @@ impl Recorder {
             self.insn_slots.clone_from(&group.slots);
             self.fused = Some(group);
         }
-        Ok(result)
+        result
     }
 
     /// The current frame's slots (frame-relative) whose slot-map ref is a wide int (`i64`,
@@ -4556,6 +4576,10 @@ impl Recorder {
             });
             self.caught = Some(entry.target);
             return Ok(());
+        }
+        if self.frames.iter().any(|frame| !frame.function.is_const()) {
+            // `raise_through` takes a constant tuple of traceback functions.
+            return Err(Abort("exception in a dynamic frame"));
         }
         // `(function, pc, code, base slot)` per inlined frame, innermost first.
         let last = self.frames.len() - 1;
@@ -5313,6 +5337,18 @@ pub enum FreshKind {
         first: usize,
         /// How many arguments (1 to 3).
         count: u8,
+    },
+    /// An exact unary `map` immediately followed by `sum`; the source and guards precede
+    /// the removable allocation, so even overlapping call windows can be replayed.
+    MapSum {
+        /// The original exact sequence.
+        source: IrRef,
+        /// Canonical operation implemented by the whole callback.
+        body: Op,
+        /// The literal of a binary operation, zero otherwise.
+        literal: i64,
+        /// PC of the only eligible consumer.
+        consumer: u32,
     },
     /// `seq[slice]` of a slice object (int or `None` start/stop, no step) in a register.
     SliceBy {

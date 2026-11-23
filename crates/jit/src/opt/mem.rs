@@ -57,7 +57,6 @@ use super::{MemOpt, StoreAction};
 use crate::helpers::{FEED_FLOAT_SUM, FEED_INT_SUM};
 use crate::ir::field::FieldKind;
 use crate::ir::ops::{UNBOX_INTS, XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH};
-use crate::ir::sunk::is_alloc;
 use crate::ir::{CallInfo, Effects, Field, IrBuf, IrError, IrIns, IrOp, IrRef, IrType};
 
 /// The result of comparing two memory references.
@@ -309,7 +308,7 @@ fn obj_alias_at(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>) -> Alias {
             Alias::No
         };
     }
-    match (is_alloc(buf.op(a)), is_alloc(buf.op(b))) {
+    match (buf.op(a).is_sinkable(), buf.op(b).is_sinkable()) {
         (true, true) => Alias::No,
         (true, false) => fresh_alias(buf, a, b),
         (false, true) => fresh_alias(buf, b, a),
@@ -752,31 +751,7 @@ fn heap_loc(buf: &IrBuf, loc: Loc) -> bool {
     }
 }
 
-/// True when `op` is a store.
-const fn is_store(op: IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE
-    )
-}
 
-/// True when `op` is a call or an allocation.
-const fn is_call_point(op: IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::CALLN
-            | IrOp::CALLL
-            | IrOp::CALLA
-            | IrOp::CALLS
-            | IrOp::CALLG
-            | IrOp::NEWTUPLE
-            | IrOp::NEWLIST
-            | IrOp::NEWOBJ
-            | IrOp::NEWITER
-            | IrOp::NEWSTR
-            | IrOp::NEWFUNC
-    )
-}
 
 /// The memory optimiser: the [`MemOpt`] hook over a call table.
 #[derive(Clone, Copy, Debug)]
@@ -824,7 +799,7 @@ fn kills(calls: &[CallInfo], life: Life, ins: IrIns, spared: Effects) -> bool {
     match life {
         Life::Volatile => true,
         Life::Immutable => false,
-        Life::Thread => is_call_point(op),
+        Life::Thread => op.is_call_point(),
         Life::Version | Life::Mutable => match op {
             IrOp::CALLG => true,
             IrOp::CALLS => {
@@ -1027,7 +1002,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
         if op == IrOp::LREV && list_item_memory(buf, loc) {
             return Vec::new();
         }
-        if is_store(op) {
+        if op.is_memory_store() {
             let Some(stored) = store_loc(buf, other) else {
                 return Vec::new();
             };
@@ -1048,7 +1023,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
             }
         } else if op == ins.op() && other.op1 == ins.op1 && other.op2 == ins.op2 {
             return pairs;
-        } else if is_call_point(op) && kills(calls, life, other, spared) {
+        } else if op.is_call_point() && kills(calls, life, other, spared) {
             return Vec::new();
         }
     }
@@ -1112,7 +1087,7 @@ pub fn forward_load(
         if op == IrOp::LREV && list_item_memory(buf, loc) {
             return Ok(None);
         }
-        if is_store(op) {
+        if op.is_memory_store() {
             let stored = store_loc(buf, other);
             match stored.map(|stored| alias_at(buf, loc, stored, Some(now))) {
                 Some(Alias::No) => {}
@@ -1139,7 +1114,7 @@ pub fn forward_load(
                 return Ok(None);
             }
             return adapt(buf, ins, value_memory, r);
-        } else if is_call_point(op) && kills(calls, life, other, spared) {
+        } else if op.is_call_point() && kills(calls, life, other, spared) {
             return Ok(None);
         }
     }
@@ -1311,20 +1286,7 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
         r = IrRef(r.0 - 1);
         let ins = buf.ins(r);
         let op = ins.op();
-        let collects = matches!(
-            op,
-            IrOp::NEWTUPLE
-                | IrOp::NEWLIST
-                | IrOp::NEWOBJ
-                | IrOp::NEWITER
-                | IrOp::NEWSTR
-                | IrOp::NEWFUNC
-                | IrOp::CALLA
-                | IrOp::CALLS
-                | IrOp::CALLG
-                | IrOp::LOOP
-        );
-        if collects {
+        if op.may_collect() || op == IrOp::LOOP {
             return false;
         }
         if op == IrOp::OBAR && ins.ref1() == obj {
@@ -1333,7 +1295,7 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
         if op == IrOp::LREV {
             return true;
         }
-        if is_store(op)
+        if op.is_memory_store()
             && !immediate_value(buf, ins.ref2())
             && store_owner(buf, ins)
                 .is_none_or(|owner| obj_alias_at(buf, owner, obj, Some(now)) != Alias::No)
@@ -1373,7 +1335,7 @@ pub fn eliminate_store(
         if op == IrOp::LREV && list_item_memory(buf, loc) {
             return Ok(StoreAction::Emit);
         }
-        if is_store(op) {
+        if op.is_memory_store() {
             let Some(stored) = store_loc(buf, other) else {
                 return Ok(StoreAction::Emit);
             };

@@ -203,6 +203,16 @@ impl<B: Backend> Asm<'_, B> {
             if self.ir.op(r) == IrOp::NEWITER {
                 self.snap_alloc1(self.ir.ins(r).ref1())?;
             }
+            if self.ir.op(r) == IrOp::NEWMETHOD {
+                self.snap_alloc1(self.ir.ins(r).ref2())?;
+            }
+            if self.ir.op(r) == IrOp::NEWDICT {
+                let pairs = crate::ir::sunk::dict_fields(self.ir, self.ir.ins(r))
+                    .ok_or(AsmError::BadIr("invalid sunk dictionary"))?;
+                for (_, value) in pairs {
+                    self.snap_alloc1(value)?;
+                }
+            }
             if matches!(self.ir.op(r), IrOp::VSTR | IrOp::NEWFUNC) {
                 // A recipe's arguments (a string plan's inputs, a function's parent and
                 // window) are what the exit calls its constructor with.
@@ -330,6 +340,10 @@ fn sunk_record(
                 args: [value_of(a)?, value_of(b)?, value_of(c)?, value_of(d)?],
             }
         }
+        IrOp::NEWMETHOD => SunkKind::Method(Value::from_bits(
+            ir.const_bits(object.class)
+                .ok_or(AsmError::BadIr("bound method without a function"))?,
+        )),
         IrOp::NEWFUNC => {
             let [code, spec, parent, w0, w1] =
                 crate::ir::sunk::format_args(ir, ir.ins(object.alloc).ref1())
@@ -353,6 +367,7 @@ fn sunk_record(
                 },
             }
         }
+        IrOp::NEWDICT => SunkKind::Dict,
         IrOp::NEWTUPLE => SunkKind::Tuple(object.count),
         IrOp::NEWLIST => SunkKind::List(object.count),
         IrOp::NEWSTR => SunkKind::String(Value::from_bits(
@@ -375,6 +390,20 @@ fn sunk_record(
         }
     };
     let mut stores = Vec::with_capacity(object.stores.len());
+    if object.op == IrOp::NEWDICT {
+        for (key, value) in crate::ir::sunk::dict_fields(ir, ir.ins(object.alloc))
+            .ok_or(AsmError::BadIr("invalid sunk dictionary"))?
+        {
+            let value = value_of(value)?;
+            stores.push(SunkWrite {
+                target: crate::ir::sunk::SunkTarget::DictKey(
+                    ir.const_bits(key).ok_or(AsmError::BadIr("nonconstant dictionary key"))?,
+                ),
+                ty: Some(value.ty),
+                loc: value.loc,
+            });
+        }
+    }
     for store in &object.stores {
         let (loc, ty) = if ir.ty(store.value).is_raw() {
             (place(ir, renames, snapno, store.value)?, None)
@@ -721,10 +750,17 @@ fn frame_record(
     let data = FrameData(data.map_or(0, |word| word.0));
     let function = ir
         .const_bits(entry.value())
-        .ok_or(AsmError::BadIr("frame marker without a function constant"))?;
+        .map(Value::from_bits)
+        .ok_or(AsmError::BadIr("frame marker without a constant"))?;
+    let function = if ir.ty(entry.value()).base() == IrType::FUNC {
+        crate::trace::FrameCallee::Constant(function)
+    } else {
+        crate::trace::FrameCallee::Fresh(objects::Gc::<vm::code::Code>::downcast(function)
+            .ok_or(AsmError::BadIr("fresh frame without code"))?)
+    };
     Ok(FrameRecord {
         base_slot: entry.slot(),
-        function: Value::from_bits(function),
+        function,
         ret_pc: data.resume(),
         ret_dst: entry.aux(),
         flags: data.flags(),

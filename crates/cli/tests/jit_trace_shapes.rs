@@ -93,6 +93,18 @@ fn side_traces_inline_through_continuation_anchors() {
     );
 }
 
+/// A real map-sum kernel in installed machine code, followed by side exits which must
+/// deliver a real iterator to a replaced consumer and never repeat a callback effect.
+#[test]
+fn unary_map_sum_fuses_and_replays_before_effects() {
+    let (listing, _) = run(
+        &["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=asm"],
+        data!("jit_shape_map_sum.py"),
+    );
+    assert!(listing.contains("call:map_sum"), "no map/sum kernel:\n{listing}");
+    assert!(listing.lines().any(|line| line == "map-sum exits ok"));
+}
+
 /// The whole program: divisors of both signs of the dividend, wide ints, a divisor that
 /// varies at every pass, one that changes between calls, a zero divisor, an attribute.
 const DIVISORS: &str = "12037000

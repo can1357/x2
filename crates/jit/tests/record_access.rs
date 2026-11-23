@@ -25,6 +25,30 @@ class P:
     def __init__(self, x):
         self.x = x
 
+class CallbackOwner:
+    def __init__(self, bias):
+        self.bias = bias
+    def apply(self, x):
+        return self.bias + x
+
+def pass_method(f, alias, i):
+    if i == 63:
+        receiver = f.__self__
+        receiver.apply = None
+        # The side exit must recreate one wrapper for both aliases, bound to the
+        # original descriptor even though the instance now shadows it.
+        assert f is alias
+        assert alias.__func__ is CallbackOwner.apply
+    return alias(i)
+
+def bound_callbacks(n):
+    owners = (CallbackOwner(3), CallbackOwner(7))
+    total = 0
+    for i in range(n):
+        callback = owners[i & 1].apply
+        total += pass_method(callback, callback, i)
+    return total
+
 def globals_loop(n):
     t = 0
     i = 0
@@ -1184,6 +1208,41 @@ def kw_only_calls(n):
         t = t + kw_only(i, c=1) + kw_only(i) + kw_only(i, 5, c=i)
     return t
 
+def fixed_kw_reader(**kw):
+    return kw['x'] + kw['y']
+
+def fixed_match_reader(subject):
+    match subject:
+        case {'y': b, 'x': a}:
+            return a + b
+    return -1
+
+def fixed_dict_paths(n):
+    total = 0
+    for i in range(n):
+        total += fixed_kw_reader(x=i, y=3)
+        total += fixed_kw_reader(**{'x': i, 'y': 3})
+        total += fixed_match_reader({'x': -1, 'y': 3, 'x': i})
+    return total
+
+def fixed_dict_checkpoint(d, alias, i):
+    if i == 55:
+        assert d is alias
+        assert list(d) == ['y', 'x']
+        assert alias['y'] is d['x']
+        return alias['y'][0]
+    return 0
+
+def fixed_dict_gc(n):
+    retained = []
+    total = 0
+    for i in range(n):
+        v = [i]
+        d = {'y': v, 'x': v}
+        total += fixed_dict_checkpoint(d, d, i)
+        retained.append({'v': v})
+    return total + retained[0]['v'][0] + retained[-1]['v'][0]
+
 def star_params(a, *args, k=1, **kw):
     return a + len(args) + k + len(kw)
 
@@ -1802,6 +1861,20 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
 }
 
 #[test]
+fn passed_bound_method_recovers_one_wrapper_with_its_original_receiver() {
+    let expected = int(2336); // sum(range(64)) + 32 * (3 + 7)
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.call("bound_callbacks", 64), expected);
+    assert!(fixture.recorder().take_finished().iter().any(|trace| {
+        let ir = &trace.ir;
+        ir.inst_refs().any(|r| ir.op(r) == jit::ir::IrOp::NEWMETHOD && jit::ir::sunk::is_sunk(ir, r))
+    }));
+    drop(fixture);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("bound_callbacks", 64), expected);
+}
+
+#[test]
 fn stable_join_reductions_sink_without_reusing_a_python_string() {
     use jit::ir::IrOp;
 
@@ -2356,7 +2429,7 @@ fn keyword_and_star_calls_bind_at_recording() {
     let mut fixture = Fixture::new();
     let cases: [(&str, i64, &[&str]); 5] = [
         ("kw_only_calls", 21_100, &[]),
-        ("star_param_calls", 15_550, &["call:42", "call:8"]),
+        ("star_param_calls", 15_550, &["call:81"]),
         ("bound_kw_calls", 35_350, &["method.self"]),
         ("star_calls", 16_450, &["call:67"]),
         ("dict_star_calls", 16_450, &["call:66", "call:35"]),
@@ -2386,6 +2459,34 @@ fn keyword_and_star_calls_bind_at_recording() {
     for (name, n, expected) in runs {
         assert_eq!(compiled.call(name, n), int(expected), "{name}({n})");
     }
+}
+
+/// Positional literal, **literal forwarding, **kw binding, duplicate overwrite and
+/// destructuring all use their original SSA fields. A snapshot may retain their recipes.
+#[test]
+fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
+    use jit::ir::IrOp;
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.call("fixed_dict_paths", 100), int(15_750));
+    let recordings = fixture.recorder().take_finished();
+    let traces: Vec<_> = recordings.iter().map(check).collect();
+    assert_bound("fixed_dict_paths", &traces, &["NEWDICT"]);
+    assert!(recordings.iter().any(|trace| {
+        let ir = &trace.ir;
+        ir.inst_refs().any(|r| ir.op(r) == IrOp::LOOP)
+            && ir.inst_refs().any(|r| ir.op(r) == IrOp::NEWDICT)
+            && ir.inst_refs().filter(|&r| ir.op(r) == IrOp::NEWDICT)
+                .all(|r| jit::ir::sunk::is_sunk(ir, r))
+    }), "expected a loop with every dictionary allocation sunk:\n{}", traces.join("\n"));
+    for marker in ["DPROBE", "CALLG", "call:7", "call:8", "call:35", "call:42", "call:66"] {
+        assert!(traces.iter().all(|trace| !trace.split_whitespace().any(|word| word == marker)),
+            "fixed dictionary was materialised or probed ({marker}):\n{}", traces.join("\n"));
+    }
+    drop(fixture);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("fixed_dict_paths", 300), int(137_250));
+    compiled.interpreter.main_context_mut().rt.heap_mut().set_stress(gc::Stress::On);
+    assert_eq!(compiled.call("fixed_dict_gc", 64), int(118));
 }
 
 /// A global read in a loop whose body deletes and re-adds that global around another key

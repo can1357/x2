@@ -42,7 +42,6 @@
 use abi::FRAME_HEADER_SLOTS;
 
 use crate::helpers::UNBOX_WIDE;
-use crate::ir::sunk::is_alloc;
 use crate::ir::{
     Field, IrBuf, IrError, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS, RangeBound, SnapEntry,
     SnapShot,
@@ -530,7 +529,7 @@ fn unroll(
             && ins.op() == IrOp::BOX
             && ins.ref1() == next_alloc
             && next_alloc > invar
-            && is_alloc(buf.op(next_alloc));
+            && buf.op(next_alloc).is_sinkable();
         if !boxes {
             return Err(LoopError::CarriedBox);
         }
@@ -588,7 +587,7 @@ fn image_carried(buf: &IrBuf, state: &Unroll) -> Vec<IrRef> {
         }
     };
     let pre_roll_alloc =
-        |r: IrRef| !r.is_const() && r >= IrRef::FIRST && r < invar && is_alloc(buf.op(r));
+        |r: IrRef| !r.is_const() && r >= IrRef::FIRST && r < invar && buf.op(r).is_sinkable();
     let mut work: Vec<IrRef> = (IrRef::FIRST.0..invar.0)
         .map(IrRef)
         .filter_map(|r| {
@@ -609,6 +608,11 @@ fn image_carried(buf: &IrBuf, state: &Unroll) -> Vec<IrRef> {
         }
         if buf.op(r) == IrOp::NEWITER {
             work.push(buf.ins(r).ref1());
+        }
+        if buf.op(r) == IrOp::NEWDICT
+            && let Some(fields) = crate::ir::sunk::dict_fields(buf, buf.ins(r))
+        {
+            work.extend(fields.into_iter().map(|(_, v)| v).filter(|v| !v.is_const()));
         }
         for s in (r.0 + 1..invar.0).map(IrRef) {
             if let Some((owner, _)) = crate::ir::sunk::store_target(buf, buf.ins(s))
@@ -701,7 +705,7 @@ fn carried_unbox(
     let alloc = buf.ins(boxed).ref1();
     let fits = !alloc.is_const()
         && alloc < invar
-        && is_alloc(buf.op(alloc))
+        && buf.op(alloc).is_sinkable()
         && buf.ty(alloc).base() == t.base();
     fits.then_some(alloc)
 }
@@ -1065,7 +1069,7 @@ fn emit_phis(
             flag(buf, IrRef(ir.op1), 0, mark);
             // A CARG reused from the pre-roll has no body instruction to mark its
             // operands: helper arguments are in op1, indexed barrier and probe args in op2.
-            let chain = if ir.op().is_call() {
+            let chain = if ir.op().is_call() || ir.op() == IrOp::NEWDICT || ir.op() == IrOp::CARG {
                 ir.op1
             } else if matches!(ir.op(), IrOp::ABAR | IrOp::DPROBE) {
                 ir.op2
@@ -1133,7 +1137,20 @@ fn emit_phis(
     }
     // The objects a generator image slot carries and their contents ([`image_carried`]): an
     // exit may rebuild the previous iteration's, like a loop snapshot slot.
-    for &value in carried {
+    // Sunk dictionaries, including a boxed loop-map entry, have variable-arity
+    // recipes. A snapshot before replacement needs last iteration's field values.
+    let mut dict_values = Vec::new();
+    for mut r in snapshot_refs(loopmap) {
+        if buf.op(r) == IrOp::BOX {
+            r = buf.ins(r).ref1();
+        }
+        if buf.op(r) == IrOp::NEWDICT
+            && let Some(fields) = crate::ir::sunk::dict_fields(buf, buf.ins(r))
+        {
+            dict_values.extend(fields.into_iter().map(|(_, v)| v));
+        }
+    }
+    for value in carried.iter().copied().chain(dict_values) {
         let mut r = value;
         while !r.is_const()
             && IrRef(state.sub(r.0)) != r

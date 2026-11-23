@@ -24,7 +24,6 @@
 use abi::{FrameInfo, FrameKind};
 use objects::Gc;
 use vm::code::Code;
-use vm::function::Function;
 
 use crate::asm::{
     Asm, AsmError, Assembled, Backend, DownRecLink, InlineAlloc, Input, Reg, RegSet, UpRecLink,
@@ -481,18 +480,13 @@ impl Backend for Arm64<'_> {
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
-            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
+            op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
-            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
+            op if op.is_call() => {
                 cx.asm_call(r, |cx| publish(cx, r))
             }
             IrOp::CALLG => step(cx, ins),
-            IrOp::NEWTUPLE
-            | IrOp::NEWLIST
-            | IrOp::NEWOBJ
-            | IrOp::NEWITER
-            | IrOp::NEWSTR
-            | IrOp::NEWFUNC => alloc(cx, r, ins),
+            op if op.is_sinkable() && op.may_collect() => alloc(cx, r, ins),
             other => Err(AsmError::Unsupported(other)),
         }
     }
@@ -2796,11 +2790,14 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (name, count) = match ins.op() {
         IrOp::NEWTUPLE => ("alloc_tuple", ins.op1),
         IrOp::NEWLIST => ("alloc_list", ins.op1),
+        IrOp::NEWDICT => ("alloc_dict_fields", ins.op2),
         // A fresh list or tuple iterator over op1 (`container::iter`).
         IrOp::NEWITER => ("new_iter", 0),
         IrOp::NEWSTR => ("str_copy", 0),
+        IrOp::NEWMETHOD => ("new_method", 0),
         IrOp::NEWFUNC => ("new_function", 0),
-        _ => ("alloc_object", ins.op2),
+        IrOp::NEWOBJ => ("alloc_object", ins.op2),
+        op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
         .input
@@ -2853,6 +2850,27 @@ fn alloc_slow_call(
     info: &crate::ir::CallInfo,
     count: u16,
 ) -> Result<u64, AsmError> {
+    if ins.op() == IrOp::NEWDICT {
+        let pairs = crate::ir::sunk::dict_fields(cx.ir, ins)
+            .ok_or(AsmError::BadIr("invalid dictionary recipe"))?;
+        let args = target::ARG_GPRS;
+        // Backwards: clear staged roots after the call, set its arguments, then fill its
+        // private stack window. SP never moves, including around spill loads and GC.
+        for slot in 1..=2 * i64::from(count) {
+            cx.be.emit(enc::ldst(IntMem::StrX, Gpr::ZR, Addr::Scaled(Gpr::SP, slot * 8)))?;
+        }
+        Arm64::call(cx, info.addr)?;
+        cx.be.imm(gpr(args[2]), u64::from(count))?;
+        add_const(cx, gpr(args[1]), Gpr::SP, 8)?;
+        cx.be.emit(enc::mov(Width::X, gpr(args[0]), TH))?;
+        for (index, src) in pairs.into_iter().flat_map(|(key, value)| [key, value]).enumerate() {
+            cx.be.emit(enc::ldst(IntMem::StrX, TMP, Addr::Scaled(Gpr::SP, 8 * (index as i64 + 1))))?;
+            box_into(cx, TMP, src)?;
+        }
+        cx.clear_dead_roots();
+        publish(cx, r)?;
+        return Ok(cx.be.e.addr());
+    }
     Arm64::call(cx, info.addr)?;
     cx.clear_dead_roots();
     let args = target::ARG_GPRS;
@@ -2860,6 +2878,10 @@ fn alloc_slow_call(
         // `(th, source)` placed by the core: the source's register is kept out of the
         // argument registers written before it (`mov x0, TH` must not clobber it).
         cx.call_arguments(&[ins.ref1()], info.args)?;
+        publish(cx, r)?;
+        return Ok(cx.be.e.addr());
+    } else if ins.op() == IrOp::NEWMETHOD {
+        cx.call_arguments(&[ins.ref1(), ins.ref2()], info.args)?;
         publish(cx, r)?;
         return Ok(cx.be.e.addr());
     } else if ins.op() == IrOp::NEWFUNC {
@@ -3051,11 +3073,14 @@ fn frame_headers(
             let slot = i64::from(frame.base_slot) + offset as i64;
             u16::try_from(slot).map_err(|_| AsmError::BadIr("frame header below the trace's BASE"))
         };
-        header_pair(e, header(abi::FUNC_SLOT)?, TMP, TMP2)?;
-        e.load_imm(TMP2, info.to_value().to_bits())
-            .map_err(asm_error)?;
-        e.load_imm(TMP, frame.function.to_bits())
-            .map_err(asm_error)?;
+        if let Some(function) = frame.function.constant() {
+            header_pair(e, header(abi::FUNC_SLOT)?, TMP, TMP2)?;
+            e.load_imm(TMP, function.to_bits()).map_err(asm_error)?;
+        } else {
+            // The value stores already wrote the actual function to FUNC_SLOT.
+            put(e, enc::ldst(IntMem::StrX, TMP2, slot_addr(header(abi::INFO_SLOT)?)?))?;
+        }
+        e.load_imm(TMP2, info.to_value().to_bits()).map_err(asm_error)?;
         let caller = if caller_slot == 0 { BASE } else { TMP };
         header_pair(e, header(abi::CALLER_BASE_SLOT)?, caller, TMP2)?;
         e.load_imm(TMP2, ret_pc | kind as u64).map_err(asm_error)?;
@@ -3063,7 +3088,7 @@ fn frame_headers(
             add_const_e(e, TMP, BASE, 8 * u64::from(caller_slot))?;
         }
         caller_slot = frame.base_slot;
-        caller_code = Gc::<Function>::exact(frame.function).map(|function| function.code());
+        caller_code = frame.function.code();
     }
     Ok(caller_code)
 }
@@ -3729,7 +3754,7 @@ fn fast_block(
     )?;
     let mut innermost_code = None;
     if let Some(last) = snapshot.frames.last() {
-        innermost_code = Gc::<Function>::exact(last.function).map(|function| function.code());
+        innermost_code = last.function.code();
         if innermost_code.is_none() {
             return Err(AsmError::BadIr("inlined frame of a non-function"));
         }
@@ -4087,7 +4112,7 @@ fn fast_store(e: &mut Emitter<'_>, store: &crate::trace::StoreRecord) -> Result<
     let (offset, width) = match store.target {
         SunkTarget::Field(field) => (i64::from(field.offset()), field.kind().width()),
         SunkTarget::Inline(index) => (iref_offset(index), 8),
-        SunkTarget::Item(_) => return Err(AsmError::BadIr("deferred store into an item")),
+        SunkTarget::Item(_) | SunkTarget::DictKey(_) => return Err(AsmError::BadIr("deferred store into an item")),
     };
     let addr = Addr::Scaled(lr, offset);
     if let Some(ty) = store.ty {

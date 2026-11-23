@@ -561,6 +561,14 @@ pub fn assemble<B: Backend>(
     let orignins = ir.nins();
     ir.assembled = true;
     let nsnap = ir.snaps().len();
+    // A real NEWDICT stages its boxed pairs in the conservative spill area. The window
+    // is shared by all constructors; sunk recipes need no stack slots.
+    let pairs = ir.inst_refs()
+        .filter(|&r| ir.op(r) == IrOp::NEWDICT && !crate::ir::sunk::is_sunk(ir, r))
+        .map(|r| ir.ins(r).op2)
+        .max().unwrap_or(0);
+    let window = pairs.checked_mul(2).filter(|&n| n <= u16::from(MAX_SPILL))
+        .ok_or(AsmError::SpillOverflow)?;
     let mut cx = Asm {
         ir,
         be,
@@ -572,7 +580,7 @@ pub fn assemble<B: Backend>(
         cost: [0; 64],
         phireg: [IrRef(0); 64],
         hints: vec![RID_NONE; 0x1_0000],
-        next_spill: 1,
+        next_spill: 1 + window,
         last_use: vec![0; 0x1_0000],
         free_spills: Vec::new(),
         cleared_spills: Vec::new(),
@@ -774,21 +782,13 @@ impl<B: Backend> Asm<'_, B> {
             let op = ins.op();
             match op {
                 IrOp::LOOP => inloop = true,
-                IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
+                op if op.is_call() => {
                     self.set_hint(r, if ins.t.is_fp() { B::FPRET } else { B::RET });
                     if inloop {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
                 }
-                IrOp::CALLG
-                | IrOp::OBAR
-                | IrOp::ABAR
-                | IrOp::NEWTUPLE
-                | IrOp::NEWLIST
-                | IrOp::NEWOBJ
-                | IrOp::NEWITER
-                | IrOp::NEWSTR
-                | IrOp::NEWFUNC => {
+                op if op.may_collect() || matches!(op, IrOp::OBAR | IrOp::ABAR) => {
                     if inloop {
                         self.modset = self.modset.union(B::SCRATCH);
                     }

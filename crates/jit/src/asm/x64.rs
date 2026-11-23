@@ -43,7 +43,6 @@
 use abi::{FrameInfo, FrameKind, FrameRet};
 use objects::Gc;
 use vm::code::Code;
-use vm::function::Function;
 
 use crate::asm::{
     Asm, AsmError, Assembled, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble,
@@ -416,19 +415,14 @@ impl Backend for X64<'_> {
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
-            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
+            op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
-            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => cx.asm_call(r, |cx| {
+            op if op.is_call() => cx.asm_call(r, |cx| {
                 publish(cx, r);
                 Ok(())
             }),
             IrOp::CALLG => step(cx, ins),
-            IrOp::NEWTUPLE
-            | IrOp::NEWLIST
-            | IrOp::NEWOBJ
-            | IrOp::NEWITER
-            | IrOp::NEWSTR
-            | IrOp::NEWFUNC => allocate(cx, r, ins),
+            op if op.is_sinkable() && op.may_collect() => allocate(cx, r, ins),
             other => Err(AsmError::Unsupported(other)),
         }
     }
@@ -963,7 +957,6 @@ fn frame_headers(
         let info = FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs));
         let words = [
             (abi::INFO_SLOT, info.to_value().to_bits()),
-            (abi::FUNC_SLOT, frame.function.to_bits()),
             (
                 abi::RET_SLOT,
                 FrameRet::new(ret_pc, kind).to_value().to_bits(),
@@ -979,6 +972,9 @@ fn frame_headers(
         for (offset, bits) in words {
             store_const(e, header(offset)?, bits);
         }
+        if let Some(function) = frame.function.constant() {
+            store_const(e, header(abi::FUNC_SLOT)?, function.to_bits());
+        }
         if caller_slot == 0 {
             e.mov_mr(Width::W64, header(abi::CALLER_BASE_SLOT)?, BASE);
         } else {
@@ -986,7 +982,7 @@ fn frame_headers(
             e.lea(Width::W64, TMP, Mem::base(BASE, slots_disp(caller_slot)?));
         }
         caller_slot = frame.base_slot;
-        caller_code = Gc::<Function>::exact(frame.function).map(|function| function.code());
+        caller_code = frame.function.code();
     }
     Ok(())
 }
@@ -2937,10 +2933,13 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let name = match ins.op() {
         IrOp::NEWTUPLE => "alloc_tuple",
         IrOp::NEWLIST => "alloc_list",
+        IrOp::NEWDICT => "alloc_dict_fields",
         IrOp::NEWITER => "new_iter",
         IrOp::NEWSTR => "str_copy",
+        IrOp::NEWMETHOD => "new_method",
         IrOp::NEWFUNC => "new_function",
-        _ => "alloc_object",
+        IrOp::NEWOBJ => "alloc_object",
+        op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
         .input
@@ -2969,10 +2968,30 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     }
     cx.be.e.alu_rr(Alu::Cmp, Width::W64, gpr(RAX), TMP);
     cx.be.tmp_imm(VALUE_MISSING);
+    if ins.op() == IrOp::NEWDICT {
+        let pairs = crate::ir::sunk::dict_fields(cx.ir, ins)
+            .ok_or(AsmError::BadIr("invalid dictionary recipe"))?;
+        for slot in 1..=2 * ins.op2 {
+            cx.be.e.mov_mi(Width::W64, spill_mem(slot as u8), 0);
+        }
+        X64::call(cx, info.addr)?;
+        cx.be.e.mov_ri32(Gpr::RDX, u32::from(ins.op2));
+        cx.be.e.lea(Width::W64, Gpr::RSI, spill_mem(1));
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
+        for (index, src) in pairs.into_iter().flat_map(|(key, value)| [key, value]).enumerate() {
+            cx.be.e.mov_mr(Width::W64, spill_mem((index + 1) as u8), TMP);
+            box_into(cx, TMP, src)?;
+        }
+        cx.clear_dead_roots();
+        publish(cx, r);
+        return Ok(());
+    }
     X64::call(cx, info.addr)?;
     if matches!(ins.op(), IrOp::NEWITER | IrOp::NEWSTR) {
         // `new_iter`/`str_copy(th, source)`: the source boxed, TH from its register.
         cx.call_arguments(&[ins.ref1()], info.args)?;
+    } else if ins.op() == IrOp::NEWMETHOD {
+        cx.call_arguments(&[ins.ref1(), ins.ref2()], info.args)?;
     } else if ins.op() == IrOp::NEWFUNC {
         // `new_function(th, code, spec, parent, w0, w1)` from the argument chain.
         let args = crate::ir::sunk::format_args(cx.ir, ins.ref1())
@@ -3570,9 +3589,8 @@ pub fn fast_exits(
                     TMP,
                     Mem::base(BASE, slots_disp(frame.base_slot)?),
                 );
-                Gc::<Function>::exact(frame.function)
+                frame.function.code()
                     .ok_or(AsmError::BadIr("frame of a non-function"))?
-                    .code()
                     .at(snapshot.pc)
                     .addr() as u64
             }

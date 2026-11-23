@@ -6,7 +6,9 @@
 /// Rows are `$(#[$attr])* $num:literal $name:ident [$class, $op1, $op2 $(, $flag)*]`: the
 /// opcode number, its mnemonic, its [`OpClass`](crate::ir::OpClass), the modes of its two
 /// operands ([`Operand`](crate::ir::Operand)) and its flags (`C` commutative, `W` guard bit
-/// allowed, `M` guard bit mandatory, `T` two-slot constant).
+/// allowed, `M` guard bit mandatory, `T` two-slot constant; `SINK` has a snapshot
+/// materializer, `GC` may collect, `HELPER` calls through `CallInfo`, `STORE` writes a
+/// scalar memory location).
 #[macro_export]
 macro_rules! for_each_irop {
     ($callback:ident) => {
@@ -137,43 +139,43 @@ macro_rules! for_each_irop {
             /// Raw memory at op1 with width and flags op2.
             61 XLOAD [Load, Ref, Lit, W],
             /// Stores op2 into the field at `FREF` op1.
-            62 FSTORE [Store, Ref, Ref],
+            62 FSTORE [Store, Ref, Ref, STORE],
             /// Stores op2 at `AREF` op1.
-            63 ASTORE [Store, Ref, Ref],
+            63 ASTORE [Store, Ref, Ref, STORE],
             /// Stores op2 at `IREF` op1.
-            64 ISTORE [Store, Ref, Ref],
+            64 ISTORE [Store, Ref, Ref, STORE],
             /// Stores op2 at raw address op1.
-            65 XSTORE [Store, Ref, Ref],
+            65 XSTORE [Store, Ref, Ref, STORE],
             /// Write barrier on owner op1.
             66 OBAR [Store, Ref, No],
             /// A new exact tuple of op1 items (guard: fails when the allocation fails).
-            67 NEWTUPLE [Alloc, Lit, No, M],
+            67 NEWTUPLE [Alloc, Lit, No, M, SINK, GC],
             /// A new exact list of op1 items (guard: fails when the allocation fails).
-            68 NEWLIST [Alloc, Lit, No, M],
+            68 NEWLIST [Alloc, Lit, No, M, SINK, GC],
             /// A new instance of type op1 with op2 inline slots (guard: fails when the
             /// allocation fails).
-            69 NEWOBJ [Alloc, Ref, Lit, M],
+            69 NEWOBJ [Alloc, Ref, Lit, M, SINK, GC],
             /// Argument list cell: previous arguments op1, next argument op2.
             70 CARG [Pure, Ref, Ref],
             /// Pure helper call op2 with arguments op1.
-            71 CALLN [Pure, Ref, Lit],
+            71 CALLN [Pure, Ref, Lit, HELPER],
             /// Helper call op2 that only reads memory.
-            72 CALLL [Load, Ref, Lit],
+            72 CALLL [Load, Ref, Lit, HELPER],
             /// Helper call op2 that allocates.
-            73 CALLA [Alloc, Ref, Lit],
+            73 CALLA [Alloc, Ref, Lit, HELPER, GC],
             /// Helper call op2 with stores.
-            74 CALLS [Store, Ref, Lit],
+            74 CALLS [Store, Ref, Lit, HELPER, GC],
             /// Runs one interpreter instruction at word offset op1 (a `K32`).
-            75 CALLG [Store, Ref, No],
+            75 CALLG [Store, Ref, No, GC],
             /// A new exact iterator over list or tuple op1 (op2: 0 list, 1 tuple), at index 0,
             /// or an exhausted `range_iterator` of step 1 whose current value and remaining
             /// count the next stores set (op2 [`NEWITER_RANGE`], op1 the type's constant);
             /// guard: fails when the allocation fails.
-            76 NEWITER [Alloc, Ref, Lit, M],
+            76 NEWITER [Alloc, Ref, Lit, M, SINK, GC],
             /// A fresh exact str with the contents of the rooted exact str constant op1.
-            77 NEWSTR [Alloc, Ref, No, M],
+            77 NEWSTR [Alloc, Ref, No, M, SINK, GC],
             /// Snapshot-only exact str described by a compact plan's five-argument CARG chain.
-            78 VSTR [Alloc, Ref, No],
+            78 VSTR [Alloc, Ref, No, SINK],
             /// Indexed write barrier on an exact list or dict. Op2 is the physical entry
             /// index, or `CARG(index, val)` when the stored boxed word needs a heap-tag test.
             79 ABAR [Store, Ref, Ref],
@@ -183,7 +185,7 @@ macro_rules! for_each_irop {
             /// A new function object: `helpers::make_function` with the five arguments of
             /// the `CARG` chain op1 (the code constant, the spec, the parent function, two
             /// window values); guard: fails when the allocation fails.
-            81 NEWFUNC [Alloc, Ref, No, M],
+            81 NEWFUNC [Alloc, Ref, No, M, SINK, GC],
             /// The rounding error of the `flt` product `a * b`, exactly: `fma(a, b, -(a * b))`.
             82 MULERR [Pure, Ref, Ref, C],
             /// The square roots of the `flt` values a and b in one packed operation: the
@@ -201,6 +203,12 @@ macro_rules! for_each_irop {
             86 LREV [Store, Ref, Ref],
             /// High 64 bits of the unsigned 128-bit product of two i64 words.
             87 UMULH [Pure, Ref, Ref, C],
+            /// An exact dict built from op2 ordered (constant str key, value) pairs in the
+            /// CARG chain op1, rooted at KPRI none. Fails before publication on allocation failure.
+            87 NEWDICT [Alloc, Ref, Lit, M, SINK, GC],
+            /// An exact Python method binding function constant op1 to heap receiver op2.
+            /// The allocation is sinkable; allocation failure exits at `LOAD_ATTR`.
+            88 NEWMETHOD [Alloc, Ref, Ref, M, SINK, GC],
         }
     };
 }
@@ -254,6 +262,10 @@ mod flag {
     pub const W: u8 = super::OPF_W;
     pub const M: u8 = super::OPF_M;
     pub const T: u8 = super::OPF_T;
+    pub const SINK: u8 = 1 << 4;
+    pub const GC: u8 = 1 << 5;
+    pub const HELPER: u8 = 1 << 6;
+    pub const STORE: u8 = 1 << 7;
 }
 
 /// What the table says about one opcode.
@@ -406,9 +418,29 @@ impl IrOp {
         }
     }
 
+    /// The sink pass can move this allocation into exit snapshots.
+    pub const fn is_sinkable(self) -> bool {
+        self.info().flags & flag::SINK != 0
+    }
+
+    /// Execution may trigger a collection, invalidating a preceding write barrier.
+    pub const fn may_collect(self) -> bool {
+        self.info().flags & flag::GC != 0
+    }
+
+    /// A runtime boundary for frame and thread memory, including non-allocating helpers.
+    pub const fn is_call_point(self) -> bool {
+        self.may_collect() || self.is_call()
+    }
+
+    /// A scalar memory store whose operands are the destination and the stored value.
+    pub const fn is_memory_store(self) -> bool {
+        self.info().flags & flag::STORE != 0
+    }
+
     /// True for helper calls (`CALLN` through `CALLS`).
     pub const fn is_call(self) -> bool {
-        matches!(self, Self::CALLN | Self::CALLL | Self::CALLA | Self::CALLS)
+        self.info().flags & flag::HELPER != 0
     }
 }
 

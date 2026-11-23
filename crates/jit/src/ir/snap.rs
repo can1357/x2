@@ -87,8 +87,9 @@ impl SnapEntry {
         Self(value.0 as u64 | ((flags as u64) << 16) | (((slot & Self::SLOT_MAX) as u64) << 24))
     }
 
-    /// The first word of a frame marker: the callee's BASE at slot `base_slot`, the callee
-    /// function `function` (a `KOBJ`), the caller register `ret_dst` that receives the result.
+    /// The first word of a frame marker: the callee's BASE, callee constant, and result
+    /// register. For a fresh function the constant is its code; immediately after the
+    /// data word a normal value entry restores the function in the callee's `FUNC_SLOT`.
     pub const fn frame(base_slot: u32, function: IrRef, ret_dst: u16) -> Self {
         Self(Self::new(base_slot, function, Self::FRAME).0 | ((ret_dst as u64) << 48))
     }

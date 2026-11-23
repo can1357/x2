@@ -100,6 +100,9 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     rec.materialize_deferred()?;
+    if super::map_sum::record(rec, insn, callee_slot, callee)? {
+        return Ok(());
+    }
     if insn.op == Op::CALL && insn.c == 1 && is_builtin(runtime(rec), callee, "next") {
         // `next(it)` of a leaf iterator with an item: the loop's own inline step.
         let iterator = rec.value(insn.b);
@@ -818,7 +821,7 @@ fn trace_declines(rec: &Recorder, callee: Value, slots: &Range<usize>, names: Va
 /// The fast arity of `function` and the number of trailing defaults a positional call with
 /// `given` values fills, when the call binds without the binder; `None` otherwise
 /// (keyword-only or variadic parameters, too many or too few values).
-fn binds_positionally(function: Gc<Function>, given: usize) -> Option<(usize, usize)> {
+pub(super) fn binds_positionally(function: Gc<Function>, given: usize) -> Option<(usize, usize)> {
     let arity = function.fast_arity();
     if arity == NO_FAST_ARITY {
         return None;
@@ -884,6 +887,9 @@ fn inline_python(
         return new_generator(rec, insn, callee_slot, callee, window, given);
     }
     let callee_ref = value_ref(rec, callee_slot)?;
+    if super::fresh_function::inline(rec, function, callee_ref, window, given)? {
+        return Ok(());
+    }
     guard_identity(rec, callee_ref, callee)?;
     let Some((arity, fill)) = binds_positionally(function, given) else {
         let inputs = window_refs(rec, window..window + given)?;
@@ -991,7 +997,7 @@ struct BindPlan {
 /// or unversioned function, parameters not starting at slot 0, more than [`MAX_KEYWORDS`]
 /// names, a keyword-only default missing from an exact-dict `__kwdefaults__` with a keys
 /// version, or (`ordered` false: the names come from a `**` pack whose order the guards do
-/// not fix) more than one keyword collected into `**kwargs`.
+/// not fix) any keyword collected into `**kwargs`, whose exact key object must survive.
 fn bind_plan(
     rt: &mut Rt,
     function: Gc<Function>,
@@ -1037,12 +1043,16 @@ fn bind_plan(
             Some(slot) if params[slot].is_none() => {
                 params[slot] = Some(Param::Input(npos + index));
             }
-            None if varkw => collected.push((keyword, npos + index)),
+            None if varkw && !collected.iter().any(|&(name, _)| {
+                Gc::<Str>::exact(name).is_some_and(|previous| string::eq(previous, key))
+            }) => collected.push((keyword, npos + index)),
             _ => return None,
         }
     }
     if varkw {
-        if !ordered && collected.len() > 1 {
+        // Lookup guards on a runtime **pack establish equality but not key identity.
+        // Only a recipe (or constant keyword names) can reproduce the collected keys.
+        if !ordered && !collected.is_empty() {
             return None;
         }
         *params.get_mut(total + usize::from(varargs))? = Some(Param::VarKw(collected));
@@ -1126,7 +1136,7 @@ fn js_bind_plan(
 /// shape of every input. Here: `func.version` (it changes with `__code__`, `__defaults__`,
 /// `__kwdefaults__` and `__closure__`), the keyword-defaults dict's keys version when a
 /// default comes from it (its live value is loaded), then the `*args` tuple (`NEWTUPLE`,
-/// sinkable) and the `**kwargs` dict (`new_dict` and `dict_set` helpers) built from the
+/// sinkable) and the `**kwargs` dict (sinkable `NEWDICT`) built from the
 /// inputs, every parameter slot from `window` on written, and the callee frame entered.
 fn inline_bound(
     rec: &mut Recorder,
@@ -1176,18 +1186,11 @@ fn inline_bound(
                 access::new_tuple(rec, values)?
             }
             Param::VarKw(pairs) => {
-                let mapping = helpers::call(rec, helpers::NEW_DICT, &[])?;
-                let missing = kval(rec, Value::MISSING)?;
-                for &(name, index) in pairs {
-                    let value = *inputs
-                        .get(index)
-                        .ok_or(Abort("binding past the call's values"))?;
-                    let key = rec.kobj(name)?;
-                    let value = rec.boxed(value)?;
-                    let stored = helpers::call(rec, helpers::DICT_SET, &[mapping, key, value])?;
-                    rec.guard(IrOp::NE, stored, missing)?;
-                }
-                mapping
+                let fields = pairs.iter().map(|&(name, index)| {
+                    inputs.get(index).copied().map(|value| (name, value))
+                        .ok_or(Abort("binding past the call's values"))
+                }).collect::<RecResult<Vec<_>>>()?;
+                super::fixed_dict::new(rec, &fields)?
             }
         };
         refs.push(r);
@@ -1257,6 +1260,15 @@ fn method_receiver(
     let Some(object) = heap_ref(rec, callee_slot)? else {
         return Err(Abort("call into Python: bound method object"));
     };
+    let producer = rec.ir().ins(object);
+    if producer.op() == IrOp::NEWMETHOD {
+        // LOAD_ATTR already guarded the descriptor and its shadow check. A bound
+        // method retains this function and receiver even if the class changes later.
+        if rec.ir().const_bits(producer.ref1()) != Some(method.function().to_bits()) {
+            return Err(Abort("bound method target changed during recording"));
+        }
+        return Ok(producer.ref2());
+    }
     guard_type_is(rec, object, runtime(rec).ty(BuiltinType::Method))?;
     let func = rec.emit(IrOp::FLOAD, IrType::VAL, object.0, Field::MethodFunc as u16)?;
     let callee = method.function();
@@ -1358,20 +1370,23 @@ pub(super) fn call_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return refused("call into Python: * pack shape");
     };
     let keywords = insn.b + 1;
-    let (names, values) = if rec.value(keywords).is_none() {
+    let (names, values, ordered) = if rec.value(keywords).is_none() {
         rec.get(keywords)?;
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), true)
+    } else if let Some(fields) = super::fixed_dict::fields(rec, keywords) {
+        let (names, values) = fields.into_iter().unzip();
+        (names, values, true)
     } else {
         let Some(pack) = access::dict_pack(rec, keywords, MAX_KEYWORDS)? else {
             return refused("call into Python: ** pack shape");
         };
-        pack
+        (pack.0, pack.1, false)
     };
     let mut inputs = target_inputs(rec, callee_slot, callee, method)?;
     let npos = inputs.len() + positional.len();
     inputs.extend(positional);
     inputs.extend(values);
-    inline_bound(rec, function, insn.b, &inputs, npos, &names, false, false)
+    inline_bound(rec, function, insn.b, &inputs, npos, &names, ordered, false)
 }
 
 /// `CALL_EX` of `Context.run(f, *args)` without a `**` pack, `f` an exact non-resumable Python
@@ -2463,6 +2478,9 @@ fn emit_leaf(
             helpers::call(rec, helpers::TYPE_OF, &[value])
         }
         Leaf::Len => {
+            if let Some(fields) = super::fixed_dict::fields(rec, first) {
+                return rec.kint(fields.len() as i64);
+            }
             if let Some(len) = native_len(runtime(rec), values[0]) {
                 return emit_native_len(rec, first, len);
             }

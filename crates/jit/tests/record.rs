@@ -19,7 +19,7 @@ use objects::{Gc, Name, intern};
 use vm::jit_api::AnchorKind;
 use vm::{Driver, Interpreter, VmConfig, VmThread, call, function};
 
-const SOURCE: &str = "\
+const SOURCE: &str = concat!("\
 def count(n):
     s = 0
     i = 0
@@ -425,7 +425,7 @@ def joined(n):
         parts[j % 12] = \"bc\"[j & 1]
         t += len(jn(parts))
     return t
-";
+", include_str!("data/fresh_lambda_frames.py"));
 
 /// The plain dump of `count`'s trace (before the loop optimisation): header at word 4
 /// (`IADDVV r1, r1, r2`), latch at word 6 (`BR_CMP_VV r2, r0, LT -> 4`); slots r0 `n`, r1 `s`,
@@ -1395,7 +1395,7 @@ fn a_polymorphic_call_links_to_each_callee_entry_trace() {
                 .snapshots
                 .get(usize::try_from(trace.tail.get()?).ok()?)?;
             match tail.frames.as_slice() {
-                [frame] if tail.pc == 1 => Some(frame.function),
+                [frame] if tail.pc == 1 => frame.function.constant(),
                 _ => None,
             }
         })
@@ -1538,6 +1538,52 @@ fn a_bound_join_of_a_long_list_stays_in_the_trace() {
     let mut compiled = Fixture::compiled(Driver::Threaded);
     for _ in 0..8 {
         assert_eq!(compiled.call("joined", &[int(300)]), int(6900));
+    }
+}
+
+/// The wrapper's parameter is the actual construction. Inside the lambda its header
+/// must refer to that same (sunk) NEWFUNC, not a KOBJ for this recording's closure.
+#[test]
+fn fresh_positional_lambda_frames_sink_and_restore_the_current_activation() {
+    let n = 128;
+    let series = n * (n - 1) / 2;
+    for (name, args, expected) in [
+        ("fresh_plain", vec![int(n)], series + n * 3),
+        ("fresh_one", vec![int(n), int(7)], series + n * 7),
+        ("fresh_captured", vec![int(n), int(4), int(-1)], series + n * 4),
+    ] {
+        let mut fixture = Fixture::new(Driver::Threaded);
+        assert_eq!(fixture.call(name, &args), int(expected));
+        let traces = fixture.recorder().take_finished();
+        let matched = traces.iter().any(|trace| {
+            let ir = &trace.ir;
+            trace.link == Link::Loop && (0..ir.snaps().len()).any(|n| {
+                ir.snap_entries(n as u32).windows(3).any(|words| {
+                    let (marker, header) = (words[0], words[2]);
+                    marker.is_frame() && ir.get(marker.value()).is_some_and(|ins| ins.op() == IrOp::KOBJ)
+                        && ir.ty(marker.value()).base() == jit::ir::IrType::OBJ
+                        && header.is_sink() && ir.op(header.value()) == IrOp::NEWFUNC
+                        && marker.slot().checked_add_signed(abi::FUNC_SLOT as i32) == Some(header.slot())
+                })
+            })
+        });
+        assert!(matched, "{name}: no sunk lambda frame: {:?}", fixture.recorder().aborts());
+    }
+    let mut compiled = Fixture::compiled(Driver::Threaded);
+    for (bias, trip) in [(1, -1), (99, 73), (-17, 2), (12, 77)] {
+        let extra = if trip >= 0 { 1000 - trip } else { 0 };
+        assert_eq!(compiled.call("fresh_captured", &[int(n), int(bias), int(trip)]),
+            int(series + n * bias + extra));
+        assert_eq!(compiled.call("fresh_nested_frames", &[int(n), int(bias), int(trip)]),
+            int(2 * series + n * (bias + 1) + extra));
+        assert_eq!(compiled.call("fresh_default", &[int(n), int(bias)]),
+            int(2 * series + n * bias));
+        assert_eq!(compiled.call("fresh_mutable_cell", &[int(n), int(bias)]),
+            int(2 * series + n * (bias + 1)));
+        assert_eq!(compiled.call("fresh_escape", &[int(n), int(trip)]),
+            int(series + n * 3 - if trip >= 0 { 6 } else { 0 }));
+        assert_eq!(compiled.call("fresh_escaped_defaults", &[int(n), int(trip)]),
+            int(2 * series + if trip >= 0 { 700 - trip } else { 0 }));
     }
 }
 

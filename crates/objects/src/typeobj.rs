@@ -609,6 +609,8 @@ pub enum Intrinsic {
     Len,
     /// `ord(c)`.
     Ord,
+    /// `sum(it)`: a trace may fold an immediately consumed, read-only map.
+    Sum,
     /// `next(it)`: an exact generator is resumed in the caller's driver.
     Next,
     /// `isinstance(x, cls)`: answered by `typeops::isinstance_quick` when it can.

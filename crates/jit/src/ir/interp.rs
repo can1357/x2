@@ -63,11 +63,10 @@ pub trait Env {
     fn load(&mut self, addr: u64, width: Width) -> u64;
     /// Writes the low `width` bytes of `bits` at `addr`.
     fn store(&mut self, addr: u64, width: Width, bits: u64);
-    /// Allocates for `NEWTUPLE`/`NEWLIST` (`count` items), `NEWOBJ` (`type_addr`, `count`
-    /// inline slots), `NEWSTR` (copy the str at `type_addr`), or `NEWITER` (`count` = the kind,
-    /// 0 list or 1 tuple; the interpreter writes
-    /// its sequence and index); returns the object's address, or 0 when the allocation fails (the
-    /// allocation's guard exits).
+    /// Allocates the shell for `op`, or returns zero on failure. `count` gives the number
+    /// of tuple/list items or instance slots, or the iterator kind. `type_addr` identifies
+    /// the instance class or string template. The interpreter initializes the fields of
+    /// iterators and bound methods, including their references to other allocations.
     fn alloc(&mut self, op: IrOp, type_addr: u64, count: u16) -> u64;
     /// Calls helper `id` with the IR arguments (raw register contents) and returns its result.
     fn call(&mut self, id: CallId, args: &[u64]) -> u64;
@@ -442,9 +441,16 @@ impl Machine<'_> {
             } else if entry.is_frame() {
                 above |= !exit.generators.is_empty();
                 let data = FrameData(entries.get(index + 1).map_or(0, |word| word.0));
+                let function = if self.buf.ty(entry.value()).base() == IrType::FUNC {
+                    self.boxed(entry.value())?
+                } else {
+                    let header = entries.get(index + 2)
+                        .ok_or_else(|| error(snap.ins, "missing fresh function header slot"))?;
+                    self.store_bits(header.value(), snap.ins, &mut sunk)?
+                };
                 exit.frames.push(FrameValue {
                     base_slot: entry.slot(),
-                    function: self.boxed(entry.value())?,
+                    function,
                     ret_dst: entry.aux(),
                     resume: data.resume(),
                     flags: data.flags(),
@@ -487,6 +493,16 @@ impl Machine<'_> {
         }
         let object = crate::ir::sunk::sunk_object(self.buf, alloc, limit)
             .ok_or_else(|| error(alloc, "SINK entry is not a sunk allocation"))?;
+        if object.op == IrOp::NEWFUNC {
+            let bits = self.make_function(alloc)?;
+            done.push((alloc, bits));
+            return Ok(bits);
+        }
+        if object.op == IrOp::NEWDICT {
+            let bits = self.dict_recipe(alloc)?;
+            done.push((alloc, bits));
+            return Ok(bits);
+        }
         if object.op == IrOp::VSTR {
             let args = self.args(self.buf.ins(alloc).ref1())?;
             let bits = self.env.call(crate::helpers::STR_PLAN, &args);
@@ -498,7 +514,11 @@ impl Machine<'_> {
         } else {
             self.val(object.class)?
         };
-        let addr = self.env.alloc(object.op, class, object.count);
+        let addr = if object.op == IrOp::NEWMETHOD {
+            self.bound_method(alloc, abi::Value::NONE.to_bits())?
+        } else {
+            self.env.alloc(object.op, class, object.count)
+        };
         let bits = box_bits(object.ty, addr)
             .ok_or_else(|| error(alloc, "sunk allocation of a type that does not box"))?;
         // Registered before the stores replay, so nested and cyclic references resolve to it.
@@ -517,6 +537,7 @@ impl Machine<'_> {
         }
         for store in &object.stores {
             let target = match store.target {
+                SunkTarget::DictKey(_) => return Err(error(alloc, "unexpected dictionary store")),
                 SunkTarget::Field(field) => addr + u64::from(field.offset()),
                 SunkTarget::Inline(index) => {
                     addr + u64::from(crate::ir::field::inline_value_offset(index))
@@ -544,6 +565,27 @@ impl Machine<'_> {
         }
         self.env.barrier(addr);
         Ok(bits)
+    }
+
+    /// A bound-method shell; a sunk receiver is filled in after its shell is registered.
+    fn bound_method(&mut self, r: IrRef, receiver: u64) -> Result<u64, InterpError> {
+        let function = self.boxed(self.buf.ins(r).ref1())?;
+        let addr = self.env.alloc(IrOp::NEWMETHOD, 0, 0);
+        if addr != 0 {
+            self.env.store(addr + u64::from(Field::MethodFunc.offset()), Width::W64, function);
+            self.env.store(addr + u64::from(Field::MethodSelf.offset()), Width::W64, receiver);
+        }
+        Ok(addr)
+    }
+
+    /// Calls the same constructor for a real allocation and for an exit's private recipe.
+    fn make_function(&mut self, r: IrRef) -> Result<u64, InterpError> {
+        let [code, spec, parent, w0, w1] =
+            crate::ir::sunk::format_args(self.buf, self.buf.ins(r).ref1())
+                .ok_or_else(|| error(r, "bad NEWFUNC arguments"))?;
+        let args = [self.boxed(code)?, self.val(spec)?, self.boxed(parent)?,
+            self.boxed(w0)?, self.boxed(w1)?];
+        Ok(self.env.call(crate::helpers::MAKE_FUNCTION, &args))
     }
 
     /// Performs the deferred store `entry` of an exit whose snapshot covers instructions from
@@ -738,7 +780,7 @@ impl Machine<'_> {
                 Some(index) => index,
                 None => return Ok(Step::Fail),
             },
-            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
+            op if op.is_memory_store() => {
                 self.store(op, ins)?;
                 0
             }
@@ -810,18 +852,23 @@ impl Machine<'_> {
                     }
                 }
             }
+            IrOp::NEWMETHOD => {
+                let receiver = self.boxed(ins.ref2())?;
+                match self.bound_method(r, receiver)? {
+                    0 => return Ok(Step::Fail),
+                    addr => addr,
+                }
+            }
+            IrOp::NEWDICT => {
+                let bits = self.dict_recipe(r)?;
+                if bits == abi::Value::MISSING.to_bits() {
+                    return Ok(Step::Fail);
+                }
+                unbox_bits(IrType::DICT, bits, false)
+                    .ok_or_else(|| error(r, "dictionary recipe did not make a dict"))?
+            }
             IrOp::NEWFUNC => {
-                let [code, spec, parent, w0, w1] =
-                    crate::ir::sunk::format_args(self.buf, ins.ref1())
-                        .ok_or_else(|| error(r, "bad NEWFUNC arguments"))?;
-                let args = [
-                    self.boxed(code)?,
-                    self.val(spec)?,
-                    self.boxed(parent)?,
-                    self.boxed(w0)?,
-                    self.boxed(w1)?,
-                ];
-                match self.env.call(crate::helpers::MAKE_FUNCTION, &args) {
+                match self.make_function(r)? {
                     bits if bits == abi::Value::ERR.to_bits() => return Ok(Step::Fail),
                     bits => unbox_bits(IrType::FUNC, bits, false)
                         .ok_or_else(|| error(r, "make_function returned no function"))?,
@@ -830,7 +877,7 @@ impl Machine<'_> {
             IrOp::CARG => 0,
             IrOp::FSQRT2 | IrOp::FDIV2 => self.paired(r, ins, false)?,
             IrOp::FHI => self.paired(ins.ref1(), self.buf.ins(ins.ref1()), true)?,
-            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
+            op if op.is_call() => {
                 let args = self.args(ins.ref1())?;
                 normalize(ins.t, self.env.call(crate::ir::CallId(ins.op2), &args))
             }
@@ -847,6 +894,23 @@ impl Machine<'_> {
         };
         self.set(r, value)?;
         Ok(Step::Next)
+    }
+
+    /// Run a dictionary recipe against the environment's ordinary dict helpers.
+    fn dict_recipe(&mut self, r: IrRef) -> Result<u64, InterpError> {
+        let pairs = crate::ir::sunk::dict_fields(self.buf, self.buf.ins(r))
+            .ok_or_else(|| error(r, "invalid dictionary recipe"))?;
+        let mapping = self.env.call(crate::helpers::NEW_DICT, &[]);
+        if mapping == abi::Value::ERR.to_bits() {
+            return Ok(abi::Value::MISSING.to_bits());
+        }
+        for (key, value) in pairs {
+            let args = [mapping, self.boxed(key)?, self.boxed(value)?];
+            if self.env.call(crate::helpers::DICT_SET, &args) != abi::Value::NONE.to_bits() {
+                return Ok(abi::Value::MISSING.to_bits());
+            }
+        }
+        Ok(mapping)
     }
 
     /// One result of the paired operation `ins` at `r` (`FSQRT2`, `FDIV2`): its first, or

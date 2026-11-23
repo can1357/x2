@@ -3,19 +3,6 @@
 
 use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK, SnapEntry};
 
-/// True for the allocations the sink pass may remove.
-pub const fn is_alloc(op: IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::NEWTUPLE
-            | IrOp::NEWLIST
-            | IrOp::NEWOBJ
-            | IrOp::NEWITER
-            | IrOp::NEWSTR
-            | IrOp::VSTR
-            | IrOp::NEWFUNC
-    )
-}
 
 /// The five arguments of a `CARG` chain whose base is a constant object.
 ///
@@ -36,6 +23,36 @@ pub fn format_args(buf: &IrBuf, mut chain: IrRef) -> Option<[IrRef; 5]> {
     (chain.is_const() && buf.op(chain) == IrOp::KOBJ).then_some(args)
 }
 
+/// Decodes a `NEWDICT` recipe in insertion order. No heap objects are dereferenced:
+/// a key must be a trace-rooted exact str constant and a value must be boxable.
+pub fn dict_fields(buf: &IrBuf, ins: IrIns) -> Option<Vec<(IrRef, IrRef)>> {
+    if ins.op() != IrOp::NEWDICT {
+        return None;
+    }
+    let mut chain = ins.ref1();
+    let mut pairs = Vec::with_capacity(usize::from(ins.op2));
+    for _ in 0..ins.op2 {
+        let item = buf.get(chain)?;
+        let name = buf.get(item.ref1())?;
+        if item.op() != IrOp::CARG || name.op() != IrOp::CARG {
+            return None;
+        }
+        let (key, value) = (name.ref2(), item.ref2());
+        if !key.is_const() || buf.get(key)?.op() != IrOp::KOBJ
+            || buf.ty(key).base() != IrType::STR || !buf.get(value)?.t.is_value()
+        {
+            return None;
+        }
+        pairs.push((key, value));
+        chain = name.ref1();
+    }
+    if chain != IrRef::NONE {
+        return None;
+    }
+    pairs.reverse();
+    Some(pairs)
+}
+
 /// Where a sunk store writes into its object.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum SunkTarget {
@@ -45,6 +62,8 @@ pub enum SunkTarget {
     Item(i64),
     /// Instance inline value `i` (`ISTORE` through `IREF obj, i`).
     Inline(u16),
+    /// An exact str key (boxed constant bits, trace-rooted) of a fixed dictionary.
+    DictKey(u64),
 }
 
 /// One store an exit replays into a materialised object.
@@ -63,7 +82,7 @@ pub struct SunkStore {
 pub struct SunkObject {
     /// The allocation instruction.
     pub alloc: IrRef,
-    /// `NEWTUPLE`, `NEWLIST`, `NEWOBJ`, `NEWITER`, `NEWSTR`, `VSTR` or `NEWFUNC`.
+    /// The allocation opcode, used to choose its exit constructor.
     pub op: IrOp,
     /// The allocation's IR type (`tuple`, `list`, `obj`).
     pub ty: IrType,
@@ -141,16 +160,26 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
 pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject> {
     let ins = buf.get(alloc)?;
     let op = ins.op();
-    if !buf.sink_tags || !is_alloc(op) || ins.r() != RID_SINK {
+    if !buf.sink_tags || !op.is_sinkable() || ins.r() != RID_SINK {
         return None;
     }
     let (class, count) = match op {
         IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR => (ins.ref1(), ins.op2),
+        IrOp::NEWDICT => (IrRef::NONE_OPERAND, ins.op2),
         IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
-        IrOp::NEWFUNC => (ins.ref1(), 0),
+        IrOp::NEWMETHOD | IrOp::NEWFUNC => (ins.ref1(), 0),
         _ => (IrRef::NONE_OPERAND, ins.op1),
     };
     let mut stores = Vec::new();
+    // Replay __self__ as a store after every shell exists: the receiver can itself
+    // be virtual, and its fields may point back to this very method.
+    if op == IrOp::NEWMETHOD {
+        stores.push(SunkStore {
+            store: alloc,
+            target: SunkTarget::Field(Field::MethodSelf),
+            value: ins.ref2(),
+        });
+    }
     let mut r = IrRef(alloc.0 + 1);
     while r < limit && r < buf.nins() {
         let store = buf.ins(r);
@@ -222,7 +251,7 @@ pub fn is_sunk(buf: &IrBuf, r: IrRef) -> bool {
         && !r.is_const()
         && buf
             .get(r)
-            .is_some_and(|ins| is_alloc(ins.op()) && ins.r() == RID_SINK)
+            .is_some_and(|ins| ins.op().is_sinkable() && ins.r() == RID_SINK)
 }
 
 /// The objects an exit through snapshot `snapno` materialises, once each.

@@ -3438,6 +3438,7 @@ impl Engine {
         let recordable = !tail
             && snapshot.kind == ExitKind::Guard
             && (snapshot.frames.is_empty() || !self.options.knobs.noframeside)
+            && snapshot.frames.iter().all(|frame| frame.function.constant().is_some())
             && (snapshot.sunk.is_empty() || !self.options.knobs.nosunkside)
             && snapshot.generators.is_empty()
             // A head makes delayed stores (jit-ir.md §5.10; those naming a sunk object in its
@@ -4096,10 +4097,10 @@ impl Engine {
             if in_short_loop(code, frame.ret_pc.saturating_sub(1), own) {
                 return true;
             }
-            let Some(function) = Gc::<Function>::exact(frame.function) else {
+            let Some(next) = frame.function.code() else {
                 return false;
             };
-            code = function.code();
+            code = next;
             own = None;
         }
         in_short_loop(code, snapshot.pc, own)

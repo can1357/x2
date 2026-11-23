@@ -524,10 +524,8 @@ fn recorded_work(ir: &IrBuf) -> crate::trace::Work {
     let mut total = 0_u32;
     for r in ir.inst_refs() {
         before.push(total);
-        let weight = if matches!(
-            ir.op(r),
-            IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG
-        ) {
+        let op = ir.op(r);
+        let weight = if op.is_call() || op == IrOp::CALLG {
             1 + CALL_WORK
         } else {
             1
@@ -598,7 +596,7 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
                 )
             }
             SunkTarget::Inline(_) => true,
-            SunkTarget::Item(_) => false,
+            SunkTarget::Item(_) | SunkTarget::DictKey(_) => false,
         }
 }
 

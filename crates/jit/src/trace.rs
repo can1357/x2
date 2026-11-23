@@ -91,13 +91,41 @@ pub struct RestoreEntry {
     pub loc: Loc,
 }
 
+/// The function in an inlined frame header. A fresh function's *code* is fixed;
+/// its identity, like any other snapshot value, is restored into the header's `FUNC_SLOT`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameCallee {
+    /// An identity-guarded function, rooted by the trace.
+    Constant(Value),
+    /// The rooted construction code. The associated value entry supplies the function.
+    Fresh(Gc<Code>),
+}
+
+impl FrameCallee {
+    /// The exact function for a static frame, never an exemplar of a fresh frame.
+    pub const fn constant(self) -> Option<Value> {
+        match self {
+            Self::Constant(value) => Some(value),
+            Self::Fresh(_) => None,
+        }
+    }
+
+    /// The code the frame is running.
+    pub fn code(self) -> Option<Gc<Code>> {
+        match self {
+            Self::Constant(value) => Gc::<Function>::exact(value).map(|function| function.code()),
+            Self::Fresh(code) => Some(code),
+        }
+    }
+}
+
 /// One inlined frame of a snapshot (docs/contracts/jit-ir.md §5.2 frame marker).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FrameRecord {
     /// The callee's BASE relative to the loop frame's BASE (the caller's call window `B`).
     pub base_slot: u32,
-    /// The callee function (an exact Python function, rooted by the trace).
-    pub function: Value,
+    /// How to restore the actual function in the header.
+    pub function: FrameCallee,
     /// The caller's resume pc: the word after the call's X word, as a word offset in the
     /// caller's code.
     pub ret_pc: u32,
@@ -114,8 +142,7 @@ impl FrameRecord {
     /// max(framesize, nargs)`, the extent a frame push raises the high-water mark to
     /// (`vm::frame::frame_top`).
     pub fn top(&self) -> u32 {
-        let framesize =
-            Gc::<Function>::exact(self.function).map_or(0, |function| function.code().framesize());
+        let framesize = self.function.code().map_or(0, |code| code.framesize());
         let slots = u32::try_from(framesize)
             .unwrap_or(u32::MAX)
             .max(u32::from(self.nargs));
@@ -324,6 +351,8 @@ pub struct SunkRecord {
 pub enum SunkKind {
     /// `NEWTUPLE n`: an exact tuple of `n` items.
     Tuple(u16),
+    /// `NEWDICT`: an exact dict; its entries are replayed in insertion order.
+    Dict,
     /// `NEWSTR`: a distinct exact str with the contents of this trace-rooted constant.
     String(Value),
     /// `NEWLIST n`: an exact list of length `n`.
@@ -343,6 +372,8 @@ pub enum SunkKind {
         /// Input locations in plan order (unused tail entries are constants).
         args: [SunkValue; 4],
     },
+    /// A Python method of this trace-rooted function. Store replay restores `__self__`.
+    Method(Value),
     /// `NEWFUNC`: a new function object, `make_function` of these arguments.
     Function {
         /// The code constant (rooted by the trace).

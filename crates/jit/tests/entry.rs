@@ -2176,7 +2176,7 @@ fn recursion_shapes() {
     let unrolled = stitches.iter().any(|trace| {
         trace.snapshots.iter().enumerate().any(|(exit, snapshot)| {
             trace.tail.get() != u32::try_from(exit).ok()
-                && snapshot.frames.iter().any(|frame| frame.function == method)
+                && snapshot.frames.iter().any(|frame| frame.function.constant() == Some(method))
         })
     });
     assert!(unrolled, "a continuation trace inlines the recursion");

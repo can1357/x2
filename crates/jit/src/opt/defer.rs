@@ -26,7 +26,7 @@
 //! interpreter resumes, so memory is exactly as if the stores had run.
 
 use super::mem::{Alias, Loc, alias_at, load_loc, store_loc};
-use crate::ir::sunk::{exit_allocates, is_alloc};
+use crate::ir::sunk::exit_allocates;
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
 
 /// Most locations of a trace whose stores are deferred.
@@ -151,11 +151,11 @@ fn observes(
         IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::LREV => true,
         // A collection reads the object as memory has it (a list's `len` decides which items
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
-        op if is_alloc(op) => !tolerant,
+        op if op.is_sinkable() => !tolerant,
         IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
             load_loc(buf, ins).is_none_or(|other| may_touch(buf, guards, loc, other, r))
         }
-        IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
+        op if op.is_memory_store() => {
             !own.contains(&r)
                 && store_loc(buf, ins).is_none_or(|other| may_touch(buf, guards, loc, other, r))
         }
@@ -209,7 +209,7 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
             continue;
         };
         let invariant = object.is_const()
-            || (object < loop_ref && !buf.ty(object).is_phi() && !is_alloc(buf.op(object)));
+            || (object < loop_ref && !buf.ty(object).is_phi() && !buf.op(object).is_sinkable());
         if !(loop_ref < last && invariant) {
             continue;
         }

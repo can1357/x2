@@ -12,6 +12,8 @@ use core::ptr::NonNull;
 use core::slice;
 use std::sync::LazyLock;
 
+pub(crate) mod map_sum;
+
 use abi::{GcHeader, Kind, Thread, Value};
 use objects::compare::RichOp;
 use objects::descr::{self, NativeEntry};
@@ -529,6 +531,12 @@ pub const JS_POW: CallId = CallId(119);
 /// raise; the recorder calls it only for numbers, bools, `null` and `undefined`, whose
 /// conversion runs no user code.
 pub const JS_TO_STRING: CallId = CallId(120);
+/// Allocate an exact Python bound method, or return `MISSING` to retry `LOAD_ATTR`.
+pub const NEW_METHOD: CallId = CallId(121);
+/// Sum of a unary integer map over an exact list or tuple, or `MISSING` before any effect.
+pub const MAP_SUM: CallId = CallId(122);
+/// Construct an exact dict from a native-stack window of ordered exact-str keys and values.
+pub const ALLOC_DICT_FIELDS: CallId = CallId(123);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -645,7 +653,7 @@ unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 121]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 124]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1505,6 +1513,27 @@ static TABLE: LazyLock<[CallInfo; 121]> = LazyLock::new(|| {
             &[TH, VL],
             IrType::VAL,
             ALLOC_RAISE,
+        ),
+        entry(
+            "new_method",
+            new_method as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "map_sum",
+            map_sum::run as *const () as usize,
+            &[TH, VL, ArgKind::I64, ArgKind::I64],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "alloc_dict_fields",
+            alloc_dict_fields as *const () as usize,
+            &[TH, ArgKind::Ptr, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
         ),
     ]
 });
@@ -3294,6 +3323,36 @@ fn allocated(rt: &mut Rt, result: PyResult<Value>) -> u64 {
     }
 }
 
+/// [`NEW_METHOD`].
+///
+/// # Safety
+/// As [`alloc_tuple`]; both arguments are live Python values.
+unsafe extern "C" fn new_method(th: *mut Thread, function: Value, receiver: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let result = descr::new_bound_method(rt, function, receiver);
+    allocated(rt, result)
+}
+
+/// [`ALLOC_DICT_FIELDS`].
+///
+/// # Safety
+/// `th` is published and `pairs` addresses `count` initialized key/value pairs on
+/// the conservatively scanned native stack. Every key is an exact str.
+unsafe extern "C" fn alloc_dict_fields(th: *mut Thread, pairs: *const [Value; 2], count: usize) -> u64 {
+    // SAFETY: the verified recipe and the backends establish the window and runtime contracts.
+    let (rt, pairs) = unsafe { (runtime(th), slice::from_raw_parts(pairs, count)) };
+    let result = (|| {
+        let mapping = dict::new(rt)?;
+        let target = Gc::<Dict>::exact(mapping).expect("exact new dict");
+        for &[key, value] in pairs {
+            dict::setitem(rt, target, key, value)?;
+        }
+        Ok(mapping)
+    })();
+    allocated(rt, result)
+}
+
 /// [`ALLOC_TUPLE`].
 ///
 /// # Safety
@@ -4008,6 +4067,9 @@ mod tests {
             (JS_FMOD, "js_fmod"),
             (JS_POW, "js_pow"),
             (JS_TO_STRING, "js_to_string"),
+            (NEW_METHOD, "new_method"),
+            (MAP_SUM, "map_sum"),
+            (ALLOC_DICT_FIELDS, "alloc_dict_fields"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

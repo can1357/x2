@@ -112,7 +112,7 @@ pub fn lit_text(op: IrOp, second: bool, value: u16) -> String {
             Some(name) => (*name).to_owned(),
             None => format!("#{value}"),
         },
-        (IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS, true) => format!("call:{value}"),
+        (op, true) if op.is_call() => format!("call:{value}"),
         (IrOp::SLOAD | IrOp::XLOAD, true) => format!("#{value:#x}"),
         _ => format!("#{value}"),
     }

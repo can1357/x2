@@ -137,8 +137,8 @@ pub(super) fn guard_dict(rec: &mut Recorder, slot: usize, dict: Gc<Dict>) -> Rec
     Ok(receiver)
 }
 
-/// The current frame's function: the `KOBJ` of an inlined frame's (whose identity the call
-/// guarded), or the loop frame's function word as a `func` (`XLOAD [BASE - 16]`).
+/// The current frame's actual function: its inlined SSA ref, or the loop frame's function
+/// word as a `func` (`XLOAD [BASE - 16]`).
 pub(super) fn frame_function_ref(rec: &mut Recorder) -> RecResult<IrRef> {
     if let Some(function) = rec.inlined_function() {
         return Ok(function);
@@ -672,7 +672,7 @@ pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         .and_then(|words| load_plan(runtime(rec), object, words).map(|plan| (words.version, plan)))
         .or_else(|| probed_load(rec, insn, object, false));
     let Some((version, plan)) = plan else {
-        return native_getter(rec, insn, object);
+        return descriptor_attr(rec, insn, object);
     };
     let Some(receiver) = heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
@@ -807,11 +807,9 @@ pub(super) fn js_store_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> R
     }
 }
 
-/// `LOAD_ATTR` of a builtin `getset_descriptor` (`exc.args`, `obj.__class__`;
-/// `objects::attrs::LoadPlan::NativeGetter`): the receiver's type version guarded (it fixes
-/// the descriptor and proves its receiver check), then the `getset_get` helper (`ERRCHK`);
-/// anything else through `CALLG`.
-fn native_getter(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<()> {
+/// `LOAD_ATTR` of an exact Python method or a builtin getset descriptor. Retain the
+/// bound function and receiver separately so an inlined consumer needs no method object.
+fn descriptor_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<()> {
     if vm::generator::AnyGen::downcast(object).is_some()
         && rec.frames.iter().any(|frame| frame.generator.is_some())
     {
@@ -828,6 +826,22 @@ fn native_getter(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<()
     };
     let rt = runtime_mut(rec);
     let plan = match objects::attrs::probe_load(rt, object, name) {
+        Ok(objects::attrs::LoadPlan::Method { type_version, function, shadow })
+            if Gc::<vm::function::Function>::exact(function).is_some()
+                && !vm::tracemalloc::is_tracing() =>
+        {
+            let Some((version, plan)) = method_plan(rt, object, name, type_version, function, shadow) else {
+                return generic::callg(rec, insn);
+            };
+            let Some(receiver) = heap_ref(rec, insn.b)? else {
+                return generic::callg(rec, insn);
+            };
+            let function = emit_load(rec, receiver, object, version, plan)?;
+            helpers::guard_unobserved_allocs(rec)?;
+            let bound = rec.emit(IrOp::NEWMETHOD, IrType::OBJ.guarded(), function.0, receiver.0)?;
+            rec.set(insn.a, bound);
+            return Ok(());
+        }
         Ok(objects::attrs::LoadPlan::NativeGetter {
             type_version,
             descriptor,
@@ -908,19 +922,6 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
         } if !method && native_unshadowed(rt, object, name, shadow) => {
             return Some((type_version, Load::NativeUnshadowed { name, value }));
         }
-        objects::attrs::LoadPlan::Method {
-            type_version,
-            function,
-            shadow,
-        } if method && native_unshadowed(rt, object, name, shadow) => {
-            return Some((
-                type_version,
-                Load::NativeUnshadowed {
-                    name,
-                    value: function,
-                },
-            ));
-        }
         objects::attrs::LoadPlan::Field {
             type_version,
             field,
@@ -946,16 +947,39 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
             type_version,
             function,
             shadow,
-        } if method => plan_of(
-            Op::LOAD_METHOD_FUNC,
-            type_version,
-            shadow_index(shadow),
-            0,
-            function,
-        ),
+        } if method => return method_plan(rt, object, name, type_version, function, shadow),
         _ => return None,
     };
     load_plan(rt, object, words).map(|plan| (words.version, plan))
+}
+
+/// Resolves the descriptor's class-version and instance-shadow guards for both `obj.f`
+/// and `obj.f(...)`.
+fn method_plan(
+    rt: &Rt,
+    object: Value,
+    name: Value,
+    version: u32,
+    function: Value,
+    shadow: objects::attrs::ShadowCheck,
+) -> Option<(u32, Load)> {
+    if version == 0 {
+        return None;
+    }
+    if native_unshadowed(rt, object, name, shadow) {
+        return Some((version, Load::NativeUnshadowed { name, value: function }));
+    }
+    let words = PlanWords {
+        form: Op::LOAD_METHOD_FUNC as u8,
+        version,
+        index: match shadow {
+            objects::attrs::ShadowCheck::None => NO_DICT_FIELD,
+            objects::attrs::ShadowCheck::NoDict { field } => field,
+        },
+        aux: 0,
+        cached: function,
+    };
+    load_plan(rt, object, words).map(|plan| (version, plan))
 }
 
 fn native_unshadowed(
@@ -1767,6 +1791,10 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((key, constant)) = item_key(rec, insn) else {
         return generic::callg(rec, insn);
     };
+    if let Some(value) = super::fixed_dict::get(rec, insn, key, constant) {
+        rec.set(insn.a, value);
+        return Ok(());
+    }
     let sequence_hit =
         sequence(object).filter(|&(_, len)| key.is_int() && position(key.as_int(), len).is_some());
     if let Some((seq, len_now)) = sequence_hit {
@@ -2415,6 +2443,12 @@ pub(super) fn unpack(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let receiver = rec.get(insn.b)?;
+    if let Some(items) = tuple_items(rec, receiver) {
+        for (slot, value) in (insn.a..).zip(items) {
+            rec.set(slot, value);
+        }
+        return Ok(());
+    }
     let loaded_len = seq_len(rec, seq, receiver)?;
     let count = i64::try_from(len).map_err(|_| Abort("unpack too wide"))?;
     let expected = ki64(rec, count)?;
@@ -2455,6 +2489,18 @@ fn cell_ref(rec: &mut Recorder, index: usize) -> RecResult<Option<(IrRef, Value)
                 return Ok(None);
             };
             let func = frame_function_ref(rec)?;
+            if rec.generator().is_none()
+                && let Some(capture) = super::fresh_function::Recipe::of(rec.ir(), func)
+                    .and_then(|recipe| recipe.cell(entry as usize))
+                && super::fresh_function::private(rec.ir(), func)
+            {
+                let capture = if rec.ir().ty(capture).base() == IrType::VAL {
+                    rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), capture.0, 0)?
+                } else {
+                    capture
+                };
+                return Ok(Some((capture, cell)));
+            }
             let closure = rec.emit(
                 IrOp::FLOAD,
                 IrType::TUPLE,
@@ -2500,7 +2546,9 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     .filter(|&flag| spec.inputs.contains(flag))
     .count();
     let count = inputs + spec.cells as usize;
-    if count > 2 || Gc::<vm::code::Code>::downcast(code_k).is_none() {
+    if count > 2 || Gc::<vm::code::Code>::downcast(code_k).is_none()
+        || vm::tracemalloc::is_tracing()
+    {
         return generic::callg(rec, insn);
     }
     let none = kval(rec, Value::NONE)?;
@@ -2508,9 +2556,19 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     for (index, entry) in window.iter_mut().enumerate().take(count) {
         *entry = value_ref(rec, spec.base as usize + index)?;
     }
+    helpers::guard_unobserved_allocs(rec)?;
     let code_ref = rec.kobj(code_k)?;
     let spec_ref = ki64(rec, spec_k.as_int())?;
-    let parent = frame_function_ref(rec)?;
+    let mut parent = frame_function_ref(rec)?;
+    // MAKE_FUNCTION reads only its parent's immutable globals and builtins. For a nested
+    // construction the original parent supplies both; merely nesting two functions must
+    // not make the outer allocation escape as a constructor argument.
+    while rec.ir().op(parent) == IrOp::NEWFUNC {
+        let chain = rec.ir().ins(parent).ref1();
+        let [_, _, origin, _, _] = crate::ir::sunk::format_args(rec.ir(), chain)
+            .ok_or(Abort("bad NEWFUNC arguments"))?;
+        parent = origin;
+    }
     // A sinkable allocation (jit-ir.md §3, `NEWFUNC`): an inlined generator expression's
     // function that nothing but snapshots and its forwarded readonly fields use is made only
     // by an exit that needs it.
@@ -3269,6 +3327,9 @@ pub(super) fn list_extend(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// `dict_merge_str` helper, whose `MISSING` (a repeated or non-str key) exits so the
 /// interpreter raises; anything else (or a merge that raises now) through `CALLG`.
 pub(super) fn dict_merge(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if super::fixed_dict::merge(rec, insn)? {
+        return Ok(());
+    }
     let source_slot = insn.d as usize;
     let pair = Gc::<Dict>::exact(rec.value(insn.a)).zip(Gc::<Dict>::exact(rec.value(source_slot)));
     let Some((pack, source)) = pair else {
@@ -4235,16 +4296,6 @@ fn missing_key(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<IrRef>> {
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::EQ, found, missing)?;
     raised_by(rec, RAISED_BY_ITEM, receiver, key).map(Some)
-}
-
-/// `BUILD_DICT A, B, C` with no pairs (`{}`): the `new_dict` helper; with pairs, `CALLG`.
-pub(super) fn build_dict(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    if insn.c != 0 {
-        return generic::callg(rec, insn);
-    }
-    let mapping = helpers::call(rec, helpers::NEW_DICT, &[])?;
-    rec.set(insn.a, mapping);
-    Ok(())
 }
 
 /// `template % args` for exact values that format without Python. Prefer a constant

@@ -29,7 +29,6 @@ use objects::Gc;
 use objects::string::Str;
 use vm::code::Code;
 use vm::code::listing::CodeListing;
-use vm::function::Function;
 use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC};
 
 use crate::asm::Marks;
@@ -171,9 +170,7 @@ impl Listing {
                     if !snapshot.generators.is_empty() {
                         return None;
                     }
-                    snapshot.frames.last().map_or(Some(code), |frame| {
-                        Gc::<Function>::exact(frame.function).map(|function| function.code())
-                    })
+                    snapshot.frames.last().map_or(Some(code), |frame| frame.function.code())
                 });
                 match resume {
                     Some(resume) => sources.annotate(&mut notes, offset, resume, snap.pc),

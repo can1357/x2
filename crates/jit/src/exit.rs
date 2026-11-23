@@ -256,6 +256,8 @@ pub unsafe fn restore(
                 base.add(entry.slot as usize).write(value_of(entry));
             }
         }
+        let mut frame_count = 0;
+        let mut resume = snapshot.pc;
         for frame in &snapshot.frames {
             if running && !pushed {
                 // (No frame above a generator that is not running: the exit raises at the
@@ -263,6 +265,14 @@ pub unsafe fn restore(
                 break;
             }
             let callee = base.add(frame.base_slot as usize);
+            if let Some(function) = frame.function.constant() {
+                callee.offset(FUNC_SLOT).write(function);
+            } else if !made && Gc::<Function>::exact(callee.offset(FUNC_SLOT).read()).is_none() {
+                // The allocation of this frame's function failed. Raise at the call in
+                // its caller, never publish a frame with None as its function.
+                resume = frame.ret_pc.saturating_sub(1);
+                break;
+            }
             callee
                 .offset(CALLER_BASE_SLOT)
                 .write(CallerBase::new(caller_base).to_value());
@@ -275,13 +285,13 @@ pub unsafe fn restore(
             callee
                 .offset(RET_SLOT)
                 .write(FrameRet::new(caller_code.at(frame.ret_pc), kind).to_value());
-            callee.offset(FUNC_SLOT).write(frame.function);
             callee
                 .offset(INFO_SLOT)
                 .write(FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs)).to_value());
             caller_base = callee;
-            if let Some(function) = Gc::<Function>::exact(frame.function) {
-                caller_code = function.code();
+            frame_count += 1;
+            if let Some(code) = frame.function.code() {
+                caller_code = code;
             }
         }
         // An asyncio task step's coroutine (ADR 0121), consumed by the `CALL_EX` of the
@@ -290,6 +300,7 @@ pub unsafe fn restore(
         // (Generator bodies above inlined function frames are only ever such coroutines.)
         let stepped = snapshot.generators.first().filter(|generator| {
             !running
+                && usize::try_from(frame_count).ok() == Some(snapshot.frames.len())
                 && (!snapshot.frames.is_empty()
                     || generator.flags & vm::generator::INFO_TASK_RESUMER != 0)
         });
@@ -298,15 +309,15 @@ pub unsafe fn restore(
         }
         let thread = &mut *th;
         if !running || pushed {
-            thread.depth += snapshot.frames.len() as u32;
+            thread.depth += frame_count;
         }
         note_top(thread, base.add(snapshot.top as usize));
-        thread.pc = caller_code.at(snapshot.pc);
+        thread.pc = caller_code.at(resume);
         thread.base = caller_base;
         if let Some(generator) = stepped {
             thread.pc = caller_code.at(generator.resume);
         } else if let Some(generator) = snapshot.generators.first()
-            && !pushed
+            && !pushed && (snapshot.frames.is_empty() || running)
         {
             // The exit leaves inside inlined generator bodies: the interpreter re-executes the
             // loop frame's `ITER_NEXT`, which resumes the outermost generator at its suspend
@@ -559,6 +570,10 @@ unsafe fn delayed_store(
     // SAFETY: caller contract: the object is live and its layout has the target.
     unsafe {
         match store.target {
+            SunkTarget::DictKey(_) => {
+                let _ = Rt::from_thread(th).raise(Exc::SystemError, "x2: deferred dictionary entry");
+                return false;
+            }
             SunkTarget::Field(field) => {
                 let at = at.add(field.offset() as usize);
                 match field.kind() {
@@ -731,6 +746,9 @@ unsafe fn materialise(
                 };
                 result
             }
+            SunkKind::Method(function) => {
+                objects::descr::new_bound_method(rt, function, Value::NONE)
+            }
             SunkKind::Function { code, spec, args } => {
                 // The arguments are values (the sink pass keeps call arguments real), rooted
                 // by the saved state and the conservative scan across the allocation.
@@ -753,6 +771,7 @@ unsafe fn materialise(
                 Some(text) => objects::string::fresh_copy(rt, text),
                 None => Err(rt.raise(Exc::SystemError, "x2: invalid sunk string template")),
             },
+            SunkKind::Dict => objects::dict::new(rt),
             SunkKind::Tuple(count) => {
                 tuple::new_uninitialized(rt, usize::from(count)).map(|tuple| tuple.value(rt))
             }
@@ -798,7 +817,36 @@ unsafe fn materialise(
             Err(_) => return false,
         }
     }
-    for (index, record) in records.iter().enumerate() {
+    // Dict insertion can grow its table and collect. Finish every allocating write
+    // with its normal barriers before replaying any raw tuple/list/instance stores.
+    for (index, record) in records.iter().enumerate().filter(|(_, r)| r.kind == SunkKind::Dict) {
+        // SAFETY: the shell is rooted in this slot and every other shell exists now.
+        let object = unsafe { objects.add(index).read() };
+        let Some(mapping) = Gc::<objects::dict::Dict>::exact(object) else {
+            let _ = rt.raise(Exc::SystemError, "x2: invalid sunk dictionary");
+            return false;
+        };
+        for write in &record.stores {
+            let SunkTarget::DictKey(key) = write.target else {
+                let _ = rt.raise(Exc::SystemError, "x2: invalid sunk dictionary entry");
+                return false;
+            };
+            let value = if let Some(raw) = sunk_raw(write.loc) {
+                Value::from_bits(raw)
+            } else {
+                let Some(ty) = write.ty else {
+                    let _ = rt.raise(Exc::SystemError, "x2: raw dictionary value");
+                    return false;
+                };
+                // SAFETY: this recipe's value is in the saved state.
+                box_value(unsafe { state.raw(write.loc) }, ty)
+            };
+            if objects::dict::setitem(rt, mapping, Value::from_bits(key), value).is_err() {
+                return false;
+            }
+        }
+    }
+    for (index, record) in records.iter().enumerate().filter(|(_, r)| r.kind != SunkKind::Dict) {
         // SAFETY: written above.
         let object = unsafe { objects.add(index).read() };
         // The record lists the stores in replay order (`asm::snap::sunk_record`): inline
