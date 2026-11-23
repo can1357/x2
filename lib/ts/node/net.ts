@@ -156,17 +156,377 @@ function familyName(family: number): string {
 // Socket.
 // ---------------------------------------------------------------------------------------
 
-const kBytesRead = Symbol("kBytesRead");
-const kBytesWritten = Symbol("kBytesWritten");
-const kSetNoDelay = Symbol("kSetNoDelay");
-const kSetKeepAlive = Symbol("kSetKeepAlive");
-const kSetKeepAliveInitialDelay = Symbol("kSetKeepAliveInitialDelay");
-const kTimeout = Symbol("kTimeout");
+const kSocketState = Symbol("kSocketState");
+const kServerState = Symbol("kServerState");
 
 interface PendingWrite {
 	bytes: Uint8Array;
 	offset: number;
 	cb: Callback;
+}
+
+class SocketState {
+	fd = -1;
+	token = 0;
+	events = 0;
+	refed = true;
+	active = true;
+	reading = false;
+	readEnded = false;
+	pending: PendingWrite | null = null;
+	connectTimer: Dynamic = null;
+	connectAddress: Dynamic = null;
+	bytesRead = 0;
+	bytesWritten = 0;
+	setNoDelay = false;
+	setKeepAlive = false;
+	setKeepAliveInitialDelay = 0;
+	timeout: Dynamic = null;
+}
+
+class ServerState {
+	token = 0;
+	address: Dynamic = null;
+}
+
+function socketAttach(sock: Socket, st: SocketState, fd: number): void {
+	st.fd = fd;
+	st.readEnded = false;
+	if (st.setNoDelay) native.setNoDelay(fd, true);
+	if (st.setKeepAlive) native.setKeepAlive(fd, true, st.setKeepAliveInitialDelay);
+}
+
+function socketInterest(sock: Socket, st: SocketState): number {
+	let events = 0;
+	if (sock.connecting || st.pending !== null) events |= WRITABLE;
+	if (st.reading && !sock.connecting) events |= READABLE;
+	return events;
+}
+
+function socketSetEvents(sock: Socket, st: SocketState, events: number): void {
+	if (st.fd < 0) return;
+	if (st.token === 0) {
+		if (events === 0) return;
+		st.events = events;
+		st.token = io.watch(st.fd, events, (bits: number) => socketOnReady(sock, st, bits));
+		st.active = true;
+	} else if (events !== st.events) {
+		st.events = events;
+		io.setEvents(st.token, events);
+	}
+	const active = st.refed && events !== 0;
+	if (active !== st.active) {
+		st.active = active;
+		io.setRef(st.token, active);
+	}
+}
+
+function socketOnReady(sock: Socket, st: SocketState, bits: number): void {
+	if (st.fd < 0) return;
+	if (sock.connecting) {
+		if (bits & (WRITABLE | ERROR | HANGUP)) socketConnected(sock, st);
+		return;
+	}
+	if (st.reading && bits & (READABLE | HANGUP | ERROR)) socketReadLoop(sock, st);
+	if (st.fd >= 0 && st.pending !== null && bits & (WRITABLE | ERROR | HANGUP)) socketFlush(sock, st);
+}
+
+function socketCloseHandle(st: SocketState): boolean {
+	const fd = st.fd;
+	if (fd < 0) return false;
+	st.fd = -1;
+	if (st.token !== 0) {
+		io.unwatch(st.token);
+		st.token = 0;
+	}
+	st.events = 0;
+	st.reading = false;
+	io.close(fd);
+	return true;
+}
+
+function socketReadLoop(sock: Socket, st: SocketState): void {
+	for (let round = 0; round < 64; round++) {
+		if (pool === null || pool.length - poolOffset < MIN_READ) {
+			pool = Buffer.allocUnsafe(POOL_SIZE);
+			poolOffset = 0;
+		}
+		const slab = pool;
+		const offset = poolOffset;
+		const room = slab.length - offset;
+		const got = native.readInto(st.fd, slab, offset, room);
+		if (got > 0) {
+			poolOffset = (offset + got + 7) & ~7;
+			st.bytesRead += got;
+			if (st.timeout !== null) st.timeout.refresh();
+			const chunk = new Buffer(slab.buffer, slab.byteOffset + offset, got);
+			if (!sock.push(chunk)) {
+				st.reading = false;
+				socketSetEvents(sock, st, socketInterest(sock, st));
+				return;
+			}
+			if (st.fd < 0 || !st.reading) return;
+			if (got < room) return;
+		} else if (got === 0) {
+			st.reading = false;
+			st.readEnded = true;
+			socketSetEvents(sock, st, socketInterest(sock, st));
+			if (!sock.readableEnded) sock.push(null);
+			sock.read(0);
+			return;
+		} else {
+			const errno = -got;
+			if (errno === EAGAIN || errno === EWOULDBLOCK || errno === EINTR) return;
+			sock.destroy(errnoException(errno, "read"));
+			return;
+		}
+	}
+}
+
+function socketFlush(sock: Socket, st: SocketState): void {
+	const pending = st.pending as PendingWrite;
+	while (pending.offset < pending.bytes.length) {
+		const written = native.send(st.fd, pending.bytes, pending.offset);
+		if (written < 0) {
+			const errno = -written;
+			if (errno === EAGAIN || errno === EWOULDBLOCK) return;
+			st.pending = null;
+			socketSetEvents(sock, st, socketInterest(sock, st));
+			pending.cb(errnoException(errno, "write"));
+			return;
+		}
+		pending.offset += written;
+		st.bytesWritten += written;
+	}
+	st.pending = null;
+	socketSetEvents(sock, st, socketInterest(sock, st));
+	pending.cb();
+}
+
+function socketClearConnectTimer(st: SocketState): void {
+	if (st.connectTimer !== null) {
+		clearTimeout(st.connectTimer);
+		st.connectTimer = null;
+	}
+}
+
+function socketConnectFailed(sock: Socket, errno: number, address: string, port: number, errors: Dynamic[], next: (() => void) | null): void {
+	const err = exceptionWithHostPort(errno, "connect", address, port);
+	errors.push(err);
+	if (next !== null) {
+		next();
+		return;
+	}
+	if (errors.length > 1) {
+		const aggregate: Dynamic = new AggregateError(errors, "");
+		aggregate.code = errors[0].code;
+		sock.destroy(aggregate);
+	} else {
+		sock.destroy(err);
+	}
+}
+
+function socketConnectTo(sock: Socket, st: SocketState, address: string, port: number, unix: boolean, errors: Dynamic[], next: (() => void) | null = null): void {
+	socketClearConnectTimer(st);
+	const fd = unix ? native.connectUnix(address) : native.connect(address, port);
+	if (fd < 0) {
+		socketConnectFailed(sock, -fd, address, port, errors, next);
+		return;
+	}
+	socketAttach(sock, st, fd);
+	st.connectAddress = [address, port, errors, next];
+	socketSetEvents(sock, st, socketInterest(sock, st));
+}
+
+function socketAttempt(sock: Socket, st: SocketState, addresses: { address: string; family: number }[], index: number, port: number, errors: Dynamic[], attemptTimeout: number): void {
+	const { address } = addresses[index];
+	sock.autoSelectFamilyAttemptedAddresses?.push(`${address}:${port}`);
+	const remaining = addresses.length - index - 1;
+	socketConnectTo(sock, st, address, port, false, errors, remaining > 0 ? () => socketAttempt(sock, st, addresses, index + 1, port, errors, attemptTimeout) : null);
+	if (remaining > 0 && sock.connecting && st.fd >= 0) {
+		st.connectTimer = setTimeout(() => {
+			st.connectTimer = null;
+			if (!sock.connecting) return;
+			const err: Dynamic = exceptionWithHostPort(errnoCodes.ETIMEDOUT, "connect", address, port);
+			errors.push(err);
+			socketCloseHandle(st);
+			socketAttempt(sock, st, addresses, index + 1, port, errors, attemptTimeout);
+		}, attemptTimeout);
+		st.connectTimer.unref();
+	}
+}
+
+function socketLookupAndConnect(sock: Socket, st: SocketState, options: Dynamic): void {
+	const { localAddress, localPort } = options;
+	if (localAddress || localPort) throw codedError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "Binding a client socket to a local address is not supported");
+	const host = options.host || "localhost";
+	let { port } = options;
+	if (typeof host !== "string") throw invalidArgType("options.host", "string", host);
+	if (port === undefined) throw codedError("ERR_MISSING_ARGS", 'The "options" or "port" or "path" argument must be specified', TypeError);
+	if (typeof port !== "number" && typeof port !== "string") throw invalidArgType("options.port", ["number", "string"], port);
+	port = validatePort(port);
+	sock._host = host;
+	const addressType = isIP(host);
+	if (addressType) {
+		nextTick(() => {
+			if (sock.connecting) socketConnectTo(sock, st, host, port, false, []);
+		});
+		return;
+	}
+	if (options.lookup != null && typeof options.lookup !== "function") throw invalidArgType("options.lookup", "Function", options.lookup);
+	const lookup = options.lookup || dnsLookup;
+	const autoSelectFamily = options.autoSelectFamily ?? autoSelectFamilyDefault;
+	const dnsOpts: Dynamic = { family: options.family ? +options.family : 0, hints: options.hints || 0, all: autoSelectFamily };
+	const attemptTimeout = options.autoSelectFamilyAttemptTimeout ?? autoSelectFamilyAttemptTimeoutDefault;
+	lookup(host, dnsOpts, (err: Dynamic, ip: Dynamic, family: Dynamic) => {
+		if (!sock.connecting) return;
+		if (err) {
+			sock.emit("lookup", err, ip, family, host);
+			sock.destroy(err);
+			return;
+		}
+		let addresses: { address: string; family: number }[];
+		if (Array.isArray(ip)) addresses = ip;
+		else addresses = [{ address: ip, family }];
+		if (addresses.length === 0) {
+			const e: Dynamic = new Error(`getaddrinfo ENOTFOUND ${host}`);
+			e.code = "ENOTFOUND";
+			e.syscall = "getaddrinfo";
+			e.hostname = host;
+			sock.destroy(e);
+			return;
+		}
+		const first = addresses[0];
+		sock.emit("lookup", null, first.address, first.family, host);
+		if (addresses.length > 1) {
+			const ordered: { address: string; family: number }[] = [];
+			const firstFamily = first.family;
+			const same: { address: string; family: number }[] = [];
+			const other: { address: string; family: number }[] = [];
+			for (let i = 0; i < addresses.length; i++) {
+				const a = addresses[i];
+				if (a.family === firstFamily) same.push(a);
+				else other.push(a);
+			}
+			const maxLen = same.length > other.length ? same.length : other.length;
+			for (let i = 0; i < maxLen; i++) {
+				if (i < same.length) ordered.push(same[i]);
+				if (i < other.length) ordered.push(other[i]);
+			}
+			addresses = ordered;
+			sock.autoSelectFamilyAttemptedAddresses = [];
+		}
+		socketAttempt(sock, st, addresses, 0, port, [], attemptTimeout);
+	});
+}
+
+function socketConnected(sock: Socket, st: SocketState): void {
+	const [address, port, errors, next] = st.connectAddress;
+	const status = native.socketError(st.fd);
+	if (status !== 0) {
+		socketCloseHandle(st);
+		socketConnectFailed(sock, -status, address, port, errors, next);
+		return;
+	}
+	socketClearConnectTimer(st);
+	st.connectAddress = null;
+	sock.connecting = false;
+	sock._sockname = null;
+	socketSetEvents(sock, st, socketInterest(sock, st));
+	sock.emit("connect");
+	sock.emit("ready");
+	if (sock.readable && !sock.isPaused()) sock.read(0);
+}
+
+function socketOnTimeout(sock: Socket, st: SocketState): void {
+	if (st.timeout === null) return;
+	st.timeout = null;
+	sock.emit("timeout");
+}
+
+function socketPeer(sock: Socket, st: SocketState): Dynamic {
+	if (sock._peername === null && st.fd >= 0 && !sock.connecting) {
+		const remote = native.remoteAddress(st.fd);
+		if (typeof remote !== "number") sock._peername = remote[2] === 0 ? { address: remote[0] } : { address: remote[0], family: familyName(remote[2]), port: remote[1] };
+	}
+	return sock._peername;
+}
+
+function socketLocal(sock: Socket, st: SocketState): Dynamic {
+	if (sock._sockname === null && st.fd >= 0) {
+		const local = native.localAddress(st.fd);
+		if (typeof local !== "number") sock._sockname = local[2] === 0 ? { address: local[0] } : { address: local[0], family: familyName(local[2]), port: local[1] };
+	}
+	return sock._sockname;
+}
+
+function serverListenAt(srv: Server, st: ServerState, address: string | null, port: number, backlog: number, ipv6Only: boolean): void {
+	let fd: number;
+	let shown: string;
+	if (address === null) {
+		fd = native.listen("::", port, backlog, ipv6Only);
+		shown = "::";
+		if (fd < 0 && !ipv6Only) {
+			fd = native.listen("0.0.0.0", port, backlog, false);
+			shown = "0.0.0.0";
+		}
+	} else {
+		fd = native.listen(address, port, backlog, ipv6Only);
+		shown = address;
+	}
+	serverListening(srv, st, fd, shown, port);
+}
+
+function serverListening(srv: Server, st: ServerState, fd: number, address: string, port: number): void {
+	if (fd < 0) {
+		const err = uvExceptionWithHostPort(-fd, "listen", address, port);
+		nextTick(() => srv.emit("error", err));
+		return;
+	}
+	srv._handle = { fd };
+	st.address = null;
+	st.token = io.watch(fd, READABLE, () => serverAccept(srv));
+	if (srv._unref) io.setRef(st.token, false);
+	nextTick(() => {
+		if (srv._handle !== null) srv.emit("listening");
+	});
+}
+
+function serverAccept(srv: Server): void {
+	for (;;) {
+		const handle = srv._handle;
+		if (handle === null) return;
+		const fd = native.accept(handle.fd);
+		if (fd < 0) {
+			const errno = -fd;
+			if (errno === EAGAIN || errno === EWOULDBLOCK) return;
+			if (errno === ECONNABORTED || errno === EINTR) continue;
+			srv.emit("error", errnoException(errno, "accept"));
+			if (errno === EMFILE || errno === ENFILE) return;
+			return;
+		}
+		if (srv.maxConnections !== undefined && srv._connections >= srv.maxConnections) {
+			io.close(fd);
+			srv.emit("drop", undefined);
+			continue;
+		}
+		const socket = new Socket({
+			fd,
+			allowHalfOpen: srv.allowHalfOpen,
+			pauseOnConnect: srv.pauseOnConnect,
+			readable: true,
+			writable: true,
+			noDelay: srv.noDelay,
+			keepAlive: srv.keepAlive,
+			keepAliveInitialDelay: srv.keepAliveInitialDelay * 1000,
+			readableHighWaterMark: srv.highWaterMark,
+			writableHighWaterMark: srv.highWaterMark,
+		});
+		srv._connections++;
+		socket.server = srv;
+		socket._server = srv;
+		srv.emit("connection", socket);
+	}
 }
 
 function onReadableStreamEnd(this: Socket): void {
@@ -213,167 +573,77 @@ export class Socket extends Duplex {
 	_server: Dynamic = null;
 	timeout = 0;
 	autoSelectFamilyAttemptedAddresses?: string[];
-	[kBytesRead] = 0;
-	[kBytesWritten] = 0;
-	[kSetNoDelay] = false;
-	[kSetKeepAlive] = false;
-	[kSetKeepAliveInitialDelay] = 0;
-	[kTimeout]: Dynamic = null;
-	/** The descriptor, or -1. */
-	#fd = -1;
-	#token = 0;
-	/** The events the watch asks for. */
-	#events = 0;
-	/** Whether the program wants the socket referenced (`ref`/`unref`). */
-	#refed = true;
-	/** Whether the reactor counts the watch (referenced and waiting for something). */
-	#active = true;
-	#reading = false;
-	#readEnded = false;
-	#pending: PendingWrite | null = null;
-	#connectTimer: Dynamic = null;
-	/** `[address, port, errors, next]` of the connection under way. */
-	#connectAddress: Dynamic = null;
+	[kSocketState]: SocketState;
 
 	constructor(options?: Dynamic) {
-		if (typeof options === "number") options = { fd: options };
-		else options = { ...options };
-		options.allowHalfOpen = !!options.allowHalfOpen;
-		options.emitClose = false;
-		options.autoDestroy = true;
-		options.decodeStrings = false;
-		// The socket, not `Duplex`, owns the abort listener: an already-aborted signal destroys the
-		// stream at once, which must wait until the socket's own fields exist.
-		const signal = options.signal;
-		delete options.signal;
-		super(options);
-		if (options.noDelay) this[kSetNoDelay] = true;
-		if (options.keepAlive) {
-			this[kSetKeepAlive] = true;
-			this[kSetKeepAliveInitialDelay] = ~~(options.keepAliveInitialDelay / 1000);
+		let opts: Dynamic;
+		let signal: Dynamic = undefined;
+		if (options === undefined) {
+			opts = { allowHalfOpen: false, emitClose: false, autoDestroy: true, decodeStrings: false };
+		} else if (typeof options === "number") {
+			opts = { fd: options, allowHalfOpen: false, emitClose: false, autoDestroy: true, decodeStrings: false };
+		} else {
+			opts = {
+				allowHalfOpen: !!options.allowHalfOpen,
+				emitClose: false,
+				autoDestroy: true,
+				decodeStrings: false,
+				readable: options.readable,
+				writable: options.writable,
+				objectMode: options.objectMode,
+				readableObjectMode: options.readableObjectMode,
+				writableObjectMode: options.writableObjectMode,
+				highWaterMark: options.highWaterMark,
+				readableHighWaterMark: options.readableHighWaterMark,
+				writableHighWaterMark: options.writableHighWaterMark,
+				defaultEncoding: options.defaultEncoding,
+				encoding: options.encoding,
+				read: options.read,
+				write: options.write,
+				writev: options.writev,
+				final: options.final,
+				destroy: options.destroy,
+				construct: options.construct,
+			};
+			signal = options.signal;
+		}
+		super(opts);
+		const st = new SocketState();
+		this[kSocketState] = st;
+		if (options && typeof options === "object") {
+			if (options.noDelay) st.setNoDelay = true;
+			if (options.keepAlive) {
+				st.setKeepAlive = true;
+				st.setKeepAliveInitialDelay = ~~(options.keepAliveInitialDelay / 1000);
+			}
 		}
 		this.on("end", onReadableStreamEnd);
-		if (typeof options.fd === "number" && options.fd >= 0) {
-			this.#attach(options.fd);
-			if (options.readable !== false) {
-				if (options.pauseOnConnect) this.readableFlowing = false;
-				else if (!options.manualStart) this.read(0);
+		const fd = typeof options === "number" ? options : options?.fd;
+		if (typeof fd === "number" && fd >= 0) {
+			socketAttach(this, st, fd);
+			if (options?.readable !== false) {
+				if (options?.pauseOnConnect) this.readableFlowing = false;
+				else if (!options?.manualStart) this.read(0);
 			}
 		}
 		if (signal) addAbortSignal(signal, this);
 	}
 
-	// --- the descriptor and its watch ---------------------------------------------------
-
-	#attach(fd: number): void {
-		this.#fd = fd;
-		this.#readEnded = false;
-		if (this[kSetNoDelay]) native.setNoDelay(fd, true);
-		if (this[kSetKeepAlive]) native.setKeepAlive(fd, true, this[kSetKeepAliveInitialDelay]);
-	}
-
-	#setEvents(events: number): void {
-		if (this.#fd < 0) return;
-		if (this.#token === 0) {
-			if (events === 0) return;
-			this.#events = events;
-			this.#token = io.watch(this.#fd, events, (bits: number) => this.#onReady(bits));
-			this.#active = true;
-		} else if (events !== this.#events) {
-			this.#events = events;
-			io.setEvents(this.#token, events);
-		}
-		const active = this.#refed && events !== 0;
-		if (active !== this.#active) {
-			this.#active = active;
-			io.setRef(this.#token, active);
-		}
-	}
-
-	#interest(): number {
-		let events = 0;
-		if (this.connecting || this.#pending !== null) events |= WRITABLE;
-		if (this.#reading && !this.connecting) events |= READABLE;
-		return events;
-	}
-
-	#onReady(bits: number): void {
-		if (this.#fd < 0) return;
-		if (this.connecting) {
-			if (bits & (WRITABLE | ERROR | HANGUP)) this.#connected();
-			return;
-		}
-		if (this.#reading && bits & (READABLE | HANGUP | ERROR)) this.#readLoop();
-		if (this.#fd >= 0 && this.#pending !== null && bits & (WRITABLE | ERROR | HANGUP)) this.#flush();
-	}
-
-	#closeHandle(): boolean {
-		const fd = this.#fd;
-		if (fd < 0) return false;
-		this.#fd = -1;
-		if (this.#token !== 0) {
-			io.unwatch(this.#token);
-			this.#token = 0;
-		}
-		this.#events = 0;
-		this.#reading = false;
-		io.close(fd);
-		return true;
-	}
-
-	// --- reading ---------------------------------------------------------------------------
-
-	#readLoop(): void {
-		for (let round = 0; round < 64; round++) {
-			if (pool === null || pool.length - poolOffset < MIN_READ) {
-				pool = Buffer.allocUnsafe(POOL_SIZE);
-				poolOffset = 0;
-			}
-			const slab = pool;
-			const offset = poolOffset;
-			const room = slab.length - offset;
-			const got = native.readInto(this.#fd, slab, offset, room);
-			if (got > 0) {
-				poolOffset = (offset + got + 7) & ~7;
-				this[kBytesRead] += got;
-				if (this[kTimeout] !== null) this[kTimeout].refresh();
-				const chunk = new Buffer(slab.buffer, slab.byteOffset + offset, got);
-				if (!this.push(chunk)) {
-					this.#reading = false;
-					this.#setEvents(this.#interest());
-					return;
-				}
-				if (this.#fd < 0 || !this.#reading) return;
-				if (got < room) return;
-			} else if (got === 0) {
-				this.#reading = false;
-				this.#readEnded = true;
-				this.#setEvents(this.#interest());
-				if (!this.readableEnded) this.push(null);
-				this.read(0);
-				return;
-			} else {
-				const errno = -got;
-				if (errno === EAGAIN || errno === EWOULDBLOCK || errno === EINTR) return;
-				this.destroy(errnoException(errno, "read"));
-				return;
-			}
-		}
-	}
-
 	_read(_n: number): void {
-		if (this.connecting || this.#fd < 0) {
+		const st = this[kSocketState];
+		if (this.connecting || st.fd < 0) {
 			if (this.connecting) this.once("connect", () => this._read(_n));
 			return;
 		}
-		if (this.#readEnded || this.#reading) return;
-		this.#reading = true;
-		this.#setEvents(this.#interest());
+		if (st.readEnded || st.reading) return;
+		st.reading = true;
+		socketSetEvents(this, st, socketInterest(this, st));
 	}
 
 	// --- writing ---------------------------------------------------------------------------
 
 	_writeGeneric(writev: boolean, data: Dynamic, encoding: string, cb: Callback): void {
+		const st = this[kSocketState];
 		if (this.connecting) {
 			this._pendingData = data;
 			this._pendingEncoding = encoding;
@@ -387,7 +657,7 @@ export class Socket extends Duplex {
 		}
 		this._pendingData = null;
 		this._pendingEncoding = "";
-		if (this.#fd < 0) {
+		if (st.fd < 0) {
 			cb(errSocketClosed());
 			return;
 		}
@@ -405,10 +675,10 @@ export class Socket extends Duplex {
 		} else {
 			bytes = typeof data === "string" ? Buffer.from(data, encoding) : data;
 		}
-		if (this[kTimeout] !== null) this[kTimeout].refresh();
-		const written = bytes.length === 0 ? 0 : native.send(this.#fd, bytes, 0);
+		if (st.timeout !== null) st.timeout.refresh();
+		const written = bytes.length === 0 ? 0 : native.send(st.fd, bytes, 0);
 		if (written === bytes.length) {
-			this[kBytesWritten] += written;
+			st.bytesWritten += written;
 			cb();
 			return;
 		}
@@ -417,29 +687,9 @@ export class Socket extends Duplex {
 			return;
 		}
 		const offset = written > 0 ? written : 0;
-		this[kBytesWritten] += offset;
-		this.#pending = { bytes, offset, cb };
-		this.#setEvents(this.#interest());
-	}
-
-	#flush(): void {
-		const pending = this.#pending as PendingWrite;
-		while (pending.offset < pending.bytes.length) {
-			const written = native.send(this.#fd, pending.bytes, pending.offset);
-			if (written < 0) {
-				const errno = -written;
-				if (errno === EAGAIN || errno === EWOULDBLOCK) return;
-				this.#pending = null;
-				this.#setEvents(this.#interest());
-				pending.cb(errnoException(errno, "write"));
-				return;
-			}
-			pending.offset += written;
-			this[kBytesWritten] += written;
-		}
-		this.#pending = null;
-		this.#setEvents(this.#interest());
-		pending.cb();
+		st.bytesWritten += offset;
+		st.pending = { bytes, offset, cb };
+		socketSetEvents(this, st, socketInterest(this, st));
 	}
 
 	_write(data: Dynamic, encoding: string, cb: Callback): void {
@@ -451,15 +701,16 @@ export class Socket extends Duplex {
 	}
 
 	_final(cb: Callback): void {
+		const st = this[kSocketState];
 		if (this.connecting) {
 			this.once("connect", () => this._final(cb));
 			return;
 		}
-		if (this.#fd < 0) {
+		if (st.fd < 0) {
 			cb();
 			return;
 		}
-		const done = io.shutdownWrite(this.#fd);
+		const done = io.shutdownWrite(st.fd);
 		if (done < 0 && -done !== ENOTCONN) {
 			cb(errnoException(-done, "shutdown"));
 			return;
@@ -470,17 +721,18 @@ export class Socket extends Duplex {
 	// --- destruction -----------------------------------------------------------------------
 
 	_destroy(exception: Dynamic, cb: Callback): void {
-		if (this[kTimeout] !== null) {
-			clearTimeout(this[kTimeout]);
-			this[kTimeout] = null;
+		const st = this[kSocketState];
+		if (st.timeout !== null) {
+			clearTimeout(st.timeout);
+			st.timeout = null;
 		}
-		this.#clearConnectTimer();
+		socketClearConnectTimer(st);
 		this.connecting = false;
-		const pending = this.#pending;
-		this.#pending = null;
+		const pending = st.pending;
+		st.pending = null;
 		// Settle the partially sent write so the writable state releases its queue.
 		if (pending !== null) pending.cb(errSocketClosed());
-		if (this.#closeHandle()) {
+		if (socketCloseHandle(st)) {
 			const isException = !!exception;
 			cb(exception);
 			callSoon(() => this.emit("close", isException));
@@ -504,6 +756,7 @@ export class Socket extends Duplex {
 	// --- connecting ------------------------------------------------------------------------
 
 	connect(...args: Dynamic[]): this {
+		const st = this[kSocketState];
 		let normalized: Dynamic[];
 		if (Array.isArray(args[0]) && args[0].length === 2 && typeof args[0][0] === "object") normalized = args[0];
 		else normalized = _normalizeArgs(args);
@@ -512,262 +765,116 @@ export class Socket extends Duplex {
 		if (this.destroyed) {
 			this._peername = null;
 			this._sockname = null;
-			this.#readEnded = false;
+			st.readEnded = false;
 			this._undestroy();
 		}
 		if (cb !== null) this.once("connect", cb);
-		if (this.#fd >= 0 || this.connecting) throw codedError("ERR_SOCKET_CONNECTION_IN_PROGRESS", "Socket connection already in progress");
-		if (options.noDelay) this[kSetNoDelay] = true;
+		if (st.fd >= 0 || this.connecting) throw codedError("ERR_SOCKET_CONNECTION_IN_PROGRESS", "Socket connection already in progress");
+		if (options.noDelay) st.setNoDelay = true;
 		if (options.keepAlive) {
-			this[kSetKeepAlive] = true;
-			this[kSetKeepAliveInitialDelay] = ~~((options.keepAliveInitialDelay ?? 0) / 1000);
+			st.setKeepAlive = true;
+			st.setKeepAliveInitialDelay = ~~((options.keepAliveInitialDelay ?? 0) / 1000);
 		}
 		const { path } = options;
 		this.connecting = true;
 		if (path) {
 			if (typeof path !== "string") throw invalidArgType("options.path", "string", path);
-			this.#connectTo(path, 0, true, []);
+			socketConnectTo(this, st, path, 0, true, []);
 		} else {
-			this.#lookupAndConnect(options);
+			socketLookupAndConnect(this, st, options);
 		}
 		return this;
-	}
-
-	#lookupAndConnect(options: Dynamic): void {
-		const { localAddress, localPort } = options;
-		if (localAddress || localPort) throw codedError("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "Binding a client socket to a local address is not supported");
-		const host = options.host || "localhost";
-		let { port } = options;
-		if (typeof host !== "string") throw invalidArgType("options.host", "string", host);
-		if (port === undefined) throw codedError("ERR_MISSING_ARGS", 'The "options" or "port" or "path" argument must be specified', TypeError);
-		if (typeof port !== "number" && typeof port !== "string") throw invalidArgType("options.port", ["number", "string"], port);
-		port = validatePort(port);
-		this._host = host;
-		const addressType = isIP(host);
-		if (addressType) {
-			nextTick(() => {
-				if (this.connecting) this.#connectTo(host, port, false, []);
-			});
-			return;
-		}
-		if (options.lookup != null && typeof options.lookup !== "function") throw invalidArgType("options.lookup", "Function", options.lookup);
-		const lookup = options.lookup || dnsLookup;
-		const autoSelectFamily = options.autoSelectFamily ?? autoSelectFamilyDefault;
-		const dnsOpts: Dynamic = { family: options.family ? +options.family : 0, hints: options.hints || 0, all: autoSelectFamily };
-		const attemptTimeout = options.autoSelectFamilyAttemptTimeout ?? autoSelectFamilyAttemptTimeoutDefault;
-		lookup(host, dnsOpts, (err: Dynamic, ip: Dynamic, family: Dynamic) => {
-			if (!this.connecting) return;
-			if (err) {
-				this.emit("lookup", err, ip, family, host);
-				this.destroy(err);
-				return;
-			}
-			let addresses: { address: string; family: number }[];
-			if (Array.isArray(ip)) addresses = ip;
-			else addresses = [{ address: ip, family }];
-			if (addresses.length === 0) {
-				const e: Dynamic = new Error(`getaddrinfo ENOTFOUND ${host}`);
-				e.code = "ENOTFOUND";
-				e.syscall = "getaddrinfo";
-				e.hostname = host;
-				this.destroy(e);
-				return;
-			}
-			const first = addresses[0];
-			this.emit("lookup", null, first.address, first.family, host);
-			if (addresses.length > 1) {
-				// Alternate families, starting with the first one returned.
-				const ordered: { address: string; family: number }[] = [];
-				const same = addresses.filter(a => a.family === first.family);
-				const other = addresses.filter(a => a.family !== first.family);
-				for (let i = 0; i < Math.max(same.length, other.length); i++) {
-					if (i < same.length) ordered.push(same[i]);
-					if (i < other.length) ordered.push(other[i]);
-				}
-				addresses = ordered;
-				this.autoSelectFamilyAttemptedAddresses = [];
-			}
-			this.#attempt(addresses, 0, port, [], attemptTimeout);
-		});
-	}
-
-	#attempt(addresses: { address: string; family: number }[], index: number, port: number, errors: Dynamic[], attemptTimeout: number): void {
-		const { address } = addresses[index];
-		this.autoSelectFamilyAttemptedAddresses?.push(`${address}:${port}`);
-		const remaining = addresses.length - index - 1;
-		this.#connectTo(address, port, false, errors, remaining > 0 ? () => this.#attempt(addresses, index + 1, port, errors, attemptTimeout) : null);
-		if (remaining > 0 && this.connecting && this.#fd >= 0) {
-			this.#connectTimer = setTimeout(() => {
-				this.#connectTimer = null;
-				if (!this.connecting) return;
-				const err: Dynamic = exceptionWithHostPort(errnoCodes.ETIMEDOUT, "connect", address, port);
-				errors.push(err);
-				this.#closeHandle();
-				this.#attempt(addresses, index + 1, port, errors, attemptTimeout);
-			}, attemptTimeout);
-			this.#connectTimer.unref();
-		}
-	}
-
-	#clearConnectTimer(): void {
-		if (this.#connectTimer !== null) {
-			clearTimeout(this.#connectTimer);
-			this.#connectTimer = null;
-		}
-	}
-
-	/** Starts a connection; `next` tries the following address after a failure. */
-	#connectTo(address: string, port: number, unix: boolean, errors: Dynamic[], next: (() => void) | null = null): void {
-		this.#clearConnectTimer();
-		const fd = unix ? native.connectUnix(address) : native.connect(address, port);
-		if (fd < 0) {
-			this.#connectFailed(-fd, address, port, errors, next);
-			return;
-		}
-		this.#attach(fd);
-		this.#connectAddress = [address, port, errors, next];
-		this.#setEvents(this.#interest());
-	}
-
-	#connectFailed(errno: number, address: string, port: number, errors: Dynamic[], next: (() => void) | null): void {
-		const err = exceptionWithHostPort(errno, "connect", address, port);
-		errors.push(err);
-		if (next !== null) {
-			next();
-			return;
-		}
-		if (errors.length > 1) {
-			const aggregate: Dynamic = new AggregateError(errors, "");
-			aggregate.code = errors[0].code;
-			this.destroy(aggregate);
-		} else {
-			this.destroy(err);
-		}
-	}
-
-	#connected(): void {
-		const [address, port, errors, next] = this.#connectAddress;
-		const status = native.socketError(this.#fd);
-		if (status !== 0) {
-			this.#closeHandle();
-			this.#connectFailed(-status, address, port, errors, next);
-			return;
-		}
-		this.#clearConnectTimer();
-		this.#connectAddress = null;
-		this.connecting = false;
-		this._sockname = null;
-		this.#setEvents(this.#interest());
-		this.emit("connect");
-		this.emit("ready");
-		if (this.readable && !this.isPaused()) this.read(0);
 	}
 
 	// --- options and properties ------------------------------------------------------------
 
 	setNoDelay(enable?: boolean): this {
+		const st = this[kSocketState];
 		const on = enable === undefined ? true : !!enable;
-		this[kSetNoDelay] = on;
-		if (this.#fd >= 0) native.setNoDelay(this.#fd, on);
+		st.setNoDelay = on;
+		if (st.fd >= 0) native.setNoDelay(st.fd, on);
 		return this;
 	}
 
 	setKeepAlive(enable?: boolean, initialDelayMsecs?: number): this {
+		const st = this[kSocketState];
 		const on = !!enable;
 		const delay = ~~((initialDelayMsecs ?? 0) / 1000);
-		this[kSetKeepAlive] = on;
-		this[kSetKeepAliveInitialDelay] = delay;
-		if (this.#fd >= 0) native.setKeepAlive(this.#fd, on, delay);
+		st.setKeepAlive = on;
+		st.setKeepAliveInitialDelay = delay;
+		if (st.fd >= 0) native.setKeepAlive(st.fd, on, delay);
 		return this;
 	}
 
 	setTimeout(msecs: number, callback?: () => void): this {
 		if (typeof msecs !== "number" || !(msecs >= 0)) throw invalidArgType("msecs", "number", msecs);
+		const st = this[kSocketState];
 		this.timeout = msecs;
-		if (this[kTimeout] !== null) {
-			clearTimeout(this[kTimeout]);
-			this[kTimeout] = null;
+		if (st.timeout !== null) {
+			clearTimeout(st.timeout);
+			st.timeout = null;
 		}
 		if (msecs === 0) {
 			if (callback !== undefined) this.removeListener("timeout", callback);
 		} else {
-			const timer = setTimeout(() => this.#onTimeout(), msecs);
+			const timer = setTimeout(() => socketOnTimeout(this, st), msecs);
 			timer.unref();
-			this[kTimeout] = timer;
+			st.timeout = timer;
 			if (callback !== undefined) this.once("timeout", callback);
 		}
 		return this;
 	}
 
-	#onTimeout(): void {
-		if (this[kTimeout] === null) return;
-		this[kTimeout] = null;
-		this.emit("timeout");
-	}
-
 	/** Restarts the idle timer (`_unrefTimer`): reads and writes do. */
 	_unrefTimer(): void {
-		if (this[kTimeout] !== null) this[kTimeout].refresh();
+		const st = this[kSocketState];
+		if (st.timeout !== null) st.timeout.refresh();
 	}
 
 	address(): Dynamic {
-		if (this.#fd < 0) return {};
-		const local = native.localAddress(this.#fd);
+		const st = this[kSocketState];
+		if (st.fd < 0) return {};
+		const local = native.localAddress(st.fd);
 		if (typeof local === "number") return {};
 		if (local[2] === 0) return local[0];
 		return { address: local[0], family: familyName(local[2]), port: local[1] };
 	}
 
-	#peer(): Dynamic {
-		if (this._peername === null && this.#fd >= 0 && !this.connecting) {
-			const remote = native.remoteAddress(this.#fd);
-			if (typeof remote !== "number") this._peername = remote[2] === 0 ? { address: remote[0] } : { address: remote[0], family: familyName(remote[2]), port: remote[1] };
-		}
-		return this._peername;
-	}
-
-	#local(): Dynamic {
-		if (this._sockname === null && this.#fd >= 0) {
-			const local = native.localAddress(this.#fd);
-			if (typeof local !== "number") this._sockname = local[2] === 0 ? { address: local[0] } : { address: local[0], family: familyName(local[2]), port: local[1] };
-		}
-		return this._sockname;
-	}
-
 	get remoteAddress(): string | undefined {
-		return this.#peer()?.address;
+		return socketPeer(this, this[kSocketState])?.address;
 	}
 
 	get remoteFamily(): string | undefined {
-		return this.#peer()?.family;
+		return socketPeer(this, this[kSocketState])?.family;
 	}
 
 	get remotePort(): number | undefined {
-		return this.#peer()?.port;
+		return socketPeer(this, this[kSocketState])?.port;
 	}
 
 	get localAddress(): string | undefined {
-		return this.#local()?.address;
+		return socketLocal(this, this[kSocketState])?.address;
 	}
 
 	get localPort(): number | undefined {
-		return this.#local()?.port;
+		return socketLocal(this, this[kSocketState])?.port;
 	}
 
 	get localFamily(): string | undefined {
-		return this.#local()?.family;
+		return socketLocal(this, this[kSocketState])?.family;
 	}
 
 	get bytesRead(): number {
-		return this[kBytesRead];
+		return this[kSocketState].bytesRead;
 	}
 
 	get bytesWritten(): number {
-		let bytes = this[kBytesWritten];
+		const st = this[kSocketState];
+		let bytes = st.bytesWritten;
 		const state = this._writableState;
 		const data = this._pendingData;
 		const encoding = this._pendingEncoding;
-		const pending = this.#pending;
+		const pending = st.pending;
 		if (pending !== null) bytes += pending.bytes.length - pending.offset;
 		for (const entry of state.getBuffer()) {
 			if (entry === null) continue;
@@ -782,7 +889,7 @@ export class Socket extends Duplex {
 	}
 
 	get pending(): boolean {
-		return this.#fd < 0 || this.connecting;
+		return this[kSocketState].fd < 0 || this.connecting;
 	}
 
 	get readyState(): string {
@@ -794,11 +901,12 @@ export class Socket extends Duplex {
 	}
 
 	get bufferSize(): number | undefined {
-		return this.#fd >= 0 ? this.writableLength : undefined;
+		return this[kSocketState].fd >= 0 ? this.writableLength : undefined;
 	}
 
 	get _handle(): Dynamic {
-		return this.#fd >= 0 ? { fd: this.#fd } : null;
+		const fd = this[kSocketState].fd;
+		return fd >= 0 ? { fd } : null;
 	}
 
 	get _connecting(): boolean {
@@ -806,14 +914,16 @@ export class Socket extends Duplex {
 	}
 
 	ref(): this {
-		this.#refed = true;
-		this.#setEvents(this.#events);
+		const st = this[kSocketState];
+		st.refed = true;
+		socketSetEvents(this, st, st.events);
 		return this;
 	}
 
 	unref(): this {
-		this.#refed = false;
-		this.#setEvents(this.#events);
+		const st = this[kSocketState];
+		st.refed = false;
+		socketSetEvents(this, st, st.events);
 		return this;
 	}
 }
@@ -836,19 +946,19 @@ export class Server extends EventEmitter {
 	keepAliveInitialDelay: number;
 	highWaterMark: number | undefined;
 	maxConnections: number | undefined;
-	#token = 0;
-	#address: Dynamic = null;
+	[kServerState]: ServerState;
 
 	constructor(options?: Dynamic, connectionListener?: Dynamic) {
 		super();
 		if (typeof options === "function") {
 			connectionListener = options;
 			options = {};
-		} else if (options == null || typeof options === "object") {
-			options = { ...options };
-		} else {
+		} else if (options == null) {
+			options = {};
+		} else if (typeof options !== "object") {
 			throw invalidArgType("options", "Object", options);
 		}
+		this[kServerState] = new ServerState();
 		if (typeof connectionListener === "function") this.on("connection", connectionListener);
 		this.allowHalfOpen = options.allowHalfOpen || false;
 		this.pauseOnConnect = !!options.pauseOnConnect;
@@ -863,6 +973,7 @@ export class Server extends EventEmitter {
 	}
 
 	listen(...args: Dynamic[]): this {
+		const st = this[kServerState];
 		const [normalizedOptions, cb] = _normalizeArgs(args);
 		let options = normalizedOptions;
 		if (this._handle) throw codedError("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
@@ -880,101 +991,33 @@ export class Server extends EventEmitter {
 						this.emit("error", err);
 						return;
 					}
-					this.#listenAt(ip, port, backlog, !!options.ipv6Only);
+					serverListenAt(this, st, ip, port, backlog, !!options.ipv6Only);
 				});
 			} else {
-				this.#listenAt(null, port, backlog, !!options.ipv6Only);
+				serverListenAt(this, st, null, port, backlog, !!options.ipv6Only);
 			}
 			return this;
 		}
 		if (options.path && isPipeName(options.path)) {
 			this._pipeName = options.path;
 			const fd = native.listenUnix(options.path, backlog);
-			this.#listening(fd, options.path, -1);
+			serverListening(this, st, fd, options.path, -1);
 			return this;
 		}
 		throw invalidArgValue("options", args[0], 'must have the property "port" or "path"');
-	}
-
-	#listenAt(address: string | null, port: number, backlog: number, ipv6Only: boolean): void {
-		let fd: number;
-		let shown: string;
-		if (address === null) {
-			fd = native.listen("::", port, backlog, ipv6Only);
-			shown = "::";
-			if (fd < 0 && !ipv6Only) {
-				fd = native.listen("0.0.0.0", port, backlog, false);
-				shown = "0.0.0.0";
-			}
-		} else {
-			fd = native.listen(address, port, backlog, ipv6Only);
-			shown = address;
-		}
-		this.#listening(fd, shown, port);
-	}
-
-	#listening(fd: number, address: string, port: number): void {
-		if (fd < 0) {
-			const err = uvExceptionWithHostPort(-fd, "listen", address, port);
-			nextTick(() => this.emit("error", err));
-			return;
-		}
-		this._handle = { fd };
-		this.#address = null;
-		this.#token = io.watch(fd, READABLE, () => this.#accept());
-		if (this._unref) io.setRef(this.#token, false);
-		nextTick(() => {
-			if (this._handle !== null) this.emit("listening");
-		});
-	}
-
-	#accept(): void {
-		for (;;) {
-			const handle = this._handle;
-			if (handle === null) return;
-			const fd = native.accept(handle.fd);
-			if (fd < 0) {
-				const errno = -fd;
-				if (errno === EAGAIN || errno === EWOULDBLOCK) return;
-				if (errno === ECONNABORTED || errno === EINTR) continue;
-				this.emit("error", errnoException(errno, "accept"));
-				if (errno === EMFILE || errno === ENFILE) return;
-				return;
-			}
-			if (this.maxConnections !== undefined && this._connections >= this.maxConnections) {
-				io.close(fd);
-				this.emit("drop", undefined);
-				continue;
-			}
-			const socket = new Socket({
-				fd,
-				allowHalfOpen: this.allowHalfOpen,
-				pauseOnConnect: this.pauseOnConnect,
-				readable: true,
-				writable: true,
-				noDelay: this.noDelay,
-				keepAlive: this.keepAlive,
-				keepAliveInitialDelay: this.keepAliveInitialDelay * 1000,
-				readableHighWaterMark: this.highWaterMark,
-				writableHighWaterMark: this.highWaterMark,
-			});
-			this._connections++;
-			socket.server = this;
-			socket._server = this;
-			this.emit("connection", socket);
-		}
 	}
 
 	address(): Dynamic {
 		const handle = this._handle;
 		if (handle === null) return null;
 		if (this._pipeName) return this._pipeName;
-		if (this.#address === null) {
+		const st = this[kServerState];
+		if (st.address === null) {
 			const local = native.localAddress(handle.fd);
 			if (typeof local === "number") throw errnoException(-local, "address");
-			this.#address = { address: local[0], family: familyName(local[2]), port: local[1] };
+			st.address = { address: local[0], family: familyName(local[2]), port: local[1] };
 		}
-		return this.#address;
+		return st.address;
 	}
 
 	close(cb?: Callback): this {
@@ -986,9 +1029,10 @@ export class Server extends EventEmitter {
 			}
 		}
 		const handle = this._handle;
+		const st = this[kServerState];
 		if (handle !== null) {
-			io.unwatch(this.#token);
-			this.#token = 0;
+			io.unwatch(st.token);
+			st.token = 0;
 			io.close(handle.fd);
 			this._handle = null;
 		}
@@ -1008,13 +1052,15 @@ export class Server extends EventEmitter {
 
 	ref(): this {
 		this._unref = false;
-		if (this.#token !== 0) io.setRef(this.#token, true);
+		const st = this[kServerState];
+		if (st.token !== 0) io.setRef(st.token, true);
 		return this;
 	}
 
 	unref(): this {
 		this._unref = true;
-		if (this.#token !== 0) io.setRef(this.#token, false);
+		const st = this[kServerState];
+		if (st.token !== 0) io.setRef(st.token, false);
 		return this;
 	}
 
