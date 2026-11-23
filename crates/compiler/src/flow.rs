@@ -70,15 +70,37 @@ impl SlotSet {
 
     /// Adds `start .. start + count`.
     pub fn insert_range(&mut self, start: u32, count: u32) {
-        for slot in start..start.saturating_add(count).min(self.len) {
-            self.insert(slot);
-        }
+        self.set_range(start, count, true);
     }
 
     /// Removes `start .. start + count`.
     pub fn remove_range(&mut self, start: u32, count: u32) {
-        for slot in start..start.saturating_add(count).min(self.len) {
-            self.remove(slot);
+        self.set_range(start, count, false);
+    }
+
+    fn set_range(&mut self, start: u32, count: u32, set: bool) {
+        let end = start.saturating_add(count).min(self.len);
+        if end <= start {
+            return;
+        }
+        let last = end - 1;
+        let mut word = start / 64;
+        let mut mask = u64::MAX << (start % 64);
+        loop {
+            if word == last / 64 {
+                mask &= u64::MAX >> (63 - last % 64);
+            }
+            let bits = self.word_mut(word * 64);
+            if set {
+                *bits |= mask;
+            } else {
+                *bits &= !mask;
+            }
+            if word == last / 64 {
+                break;
+            }
+            word += 1;
+            mask = u64::MAX;
         }
     }
 
@@ -125,6 +147,11 @@ impl Flow {
     /// Whether the current point can execute.
     pub const fn is_reachable(&self) -> bool {
         self.reachable
+    }
+
+    /// Records a single register write; temporaries beyond the fixed locals are ignored.
+    pub fn bind_slot(&mut self, slot: u32) {
+        self.bound.insert(slot);
     }
 
     /// Records a write to `start .. start + count`.
@@ -180,6 +207,16 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use super::{Flow, SlotSet, merge};
+
+    #[test]
+    fn partial_ranges_cross_word_boundaries() {
+        let mut slots = SlotSet::empty(132);
+        slots.insert_range(63, u32::MAX);
+        slots.remove_range(65, 65);
+        for slot in 0..140 {
+            assert_eq!(slots.contains(slot), matches!(slot, 63 | 64 | 130 | 131));
+        }
+    }
 
     #[test]
     fn sets_and_merges() {

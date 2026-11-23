@@ -261,6 +261,50 @@ const fn field_roles(operands: Operands) -> [Option<Role>; 3] {
     }
 }
 
+/// Most instructions access a prefix of A, B, C as individual registers, with
+/// at most a single write to A. Decode that footprint from the ABI once rather
+/// than interpreting three operand roles at every emission.
+#[derive(Clone, Copy)]
+struct RegisterEffect {
+    prefix: u8,
+    write_a: bool,
+}
+
+impl RegisterEffect {
+    const WINDOWS: Self = Self { prefix: 4, write_a: false };
+
+    const fn of(operands: Operands) -> Self {
+        let roles = field_roles(operands);
+        let mut prefix = 0;
+        let mut i = 0;
+        while i < roles.len() {
+            match roles[i] {
+                Some(Role::Reg(access)) => {
+                    if i != prefix || (i != 0 && matches!(access, Access::Write)) {
+                        return Self::WINDOWS;
+                    }
+                    prefix += 1;
+                }
+                Some(Role::Window(..)) => return Self::WINDOWS,
+                _ => {}
+            }
+            i += 1;
+        }
+        Self { prefix: prefix as u8, write_a: matches!(roles[0], Some(Role::Reg(Access::Write))) }
+    }
+
+    const TABLE: [Self; 256] = {
+        let mut effects = [Self::WINDOWS; 256];
+        let mut i = 0;
+        while i < Op::ALL.len() {
+            let op = Op::ALL[i];
+            effects[op as usize] = Self::of(op.operands_for_c(0));
+            i += 1;
+        }
+        effects
+    };
+}
+
 /// Whether `inst` names an inline cache site, which a copy would share.
 fn has_site(inst: &Inst) -> bool {
     inst.roles()
@@ -302,6 +346,7 @@ struct Layout {
 #[derive(Debug, Default)]
 pub struct Scratch {
     insts: Vec<Inst>,
+    jumps: Vec<usize>,
     labels: Vec<LabelState>,
     handlers: Vec<Handler>,
     active: Vec<u32>,
@@ -363,7 +408,6 @@ struct FinishScratch {
     handler_entries: Vec<bool>,
     exit_copies: Vec<(usize, usize, usize)>,
     copied_insts: Vec<Inst>,
-    jump_indices: Vec<usize>,
     layout: Layout,
 }
 
@@ -379,7 +423,9 @@ pub struct Emitter {
     last_target: u32,
     has_line_markers: bool,
     has_none_loc: bool,
-    has_jumps: bool,
+    /// In instruction order. Compaction remaps these; jump rewrites may leave a
+    /// non-branch at a listed index, but no unlisted instruction can be a jump.
+    jumps: Vec<usize>,
     flow: Flow,
     consts: ConstPool,
     names: NamePool,
@@ -405,7 +451,7 @@ impl Emitter {
             last_target: 0,
             has_line_markers: false,
             has_none_loc: false,
-            has_jumps: false,
+            jumps: scratch.jumps,
             flow: Flow::new(bound, stable),
             consts: ConstPool::with_index(scratch.const_index),
             names: NamePool::with_index(scratch.name_index),
@@ -639,6 +685,9 @@ impl Emitter {
             hidden: false,
             resume_skip,
         };
+        if jump != JumpField::None {
+            self.jumps.push(index as usize);
+        }
         self.has_none_loc |= inst.location == Location::NONE;
         self.note_flow(&inst);
         self.insts.push(inst);
@@ -682,22 +731,30 @@ impl Emitter {
 
     fn note_flow(&mut self, inst: &Inst) {
         let jump = inst.jump_label();
-        self.has_jumps |= jump.is_some();
         // SEND writes on both paths. ITER_NEXT writes only on the taken path.
         let edge_after_write = matches!(inst.op, Op::SEND | Op::ITER_NEXT);
         let fall_through = (inst.op == Op::ITER_NEXT && jump.is_some()).then(|| self.flow.clone());
         if !edge_after_write && let Some(target) = jump {
             self.edge(target);
         }
-        let mut extent = self.extent;
-        for (access, first, end) in inst.windows() {
-            extent = extent.max(end);
-            match access {
-                Access::Write => self.flow.bind(first, end - first),
-                Access::ReadWrite if inst.op == Op::IMPORT_FROM => self.flow.bind(first, 1),
-                Access::Read | Access::ReadWrite => {}
-            }
+        let [a, b, c] = inst.fields;
+        let effect = if inst.op == Op::JS_BR_CMP && c & opflags::JS_BR_CMP_CONST != 0 {
+            const CMP_K: RegisterEffect = RegisterEffect::of(Op::JS_BR_CMP.operands_for_c(opflags::JS_BR_CMP_CONST));
+            CMP_K
+        } else {
+            RegisterEffect::TABLE[inst.op as usize]
+        };
+        if effect.write_a {
+            self.flow.bind_slot(a);
         }
+        // PENDING is u32::MAX: until placed, that operand contributes no extent.
+        let extent = match effect.prefix {
+            0 => 0,
+            1 => a.wrapping_add(1),
+            2 => a.wrapping_add(1).max(b + 1),
+            3 => a.wrapping_add(1).max(b.max(c) + 1),
+            _ => self.note_windows(inst),
+        };
         if extent > self.extent {
             self.extent = extent;
             self.note_framesize(extent);
@@ -708,17 +765,29 @@ impl Emitter {
         if let Some(flow) = fall_through {
             self.flow = flow;
         }
-        let a = inst.fields[0];
         match inst.op {
             Op::DELETE_LOCAL => self.flow.unbind(a, 1),
             Op::CLEAR => self.flow.unbind(a, inst.fields[1]),
-            Op::LOAD_LOCAL => self.flow.bind(inst.fields[1], 1),
+            Op::LOAD_LOCAL => self.flow.bind_slot(b),
             Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
                 if !inst.resume_skip => {
                 self.flow.stop();
             }
             _ => {}
         }
+    }
+
+    fn note_windows(&mut self, inst: &Inst) -> u32 {
+        let mut extent = 0;
+        for (access, first, end) in inst.windows() {
+            extent = extent.max(end);
+            match access {
+                Access::Write => self.flow.bind(first, end - first),
+                Access::ReadWrite if inst.op == Op::IMPORT_FROM => self.flow.bind_slot(first),
+                Access::Read | Access::ReadWrite => {}
+            }
+        }
+        extent
     }
 
     /// Places the pending destination of `ins`, the instruction emitted last.
@@ -796,7 +865,7 @@ impl Emitter {
             self.limit.get_or_insert(LimitError { what: "registers" });
         }
         self.extent = self.extent.max(dst.index() + 1);
-        self.flow.bind(dst.index(), 1);
+        self.flow.bind_slot(dst.index());
     }
 
     // ── labels and flow ──────────────────────────────────────────────────────────
@@ -977,19 +1046,19 @@ impl Emitter {
         }
         // A handler can make a return reachable following a terminator, even without JMPs.
         let has_handlers = !self.handlers.is_empty();
-        if self.has_jumps || has_handlers {
+        if !self.jumps.is_empty() || has_handlers {
             self.optimise_jumps(&mut scratch);
         }
         if self.has_line_markers {
             self.remove_redundant_nops(true, &mut scratch);
         }
         if self.has_none_loc {
-            if self.has_jumps {
+            if !self.jumps.is_empty() {
                 self.duplicate_exits(&mut scratch);
             }
             self.propagate_locations(&mut scratch);
         }
-        self.layout(&mut scratch.layout, &mut scratch.jump_indices);
+        self.layout(&mut scratch.layout);
         let (code, exceptions, positions) = self.encode(&scratch.layout);
         let mut loops: Vec<u32> = self
             .labels
@@ -1038,10 +1107,12 @@ impl Emitter {
             live_tops: Vec::new(),
         };
         self.insts.clear();
+        self.jumps.clear();
         self.labels.clear();
         self.handlers.clear();
         let scratch = Scratch {
             insts: self.insts,
+            jumps: self.jumps,
             labels: self.labels,
             handlers: self.handlers,
             active: self.active,
@@ -1077,8 +1148,8 @@ impl Emitter {
     /// Whether a jump emitted so far targets the next instruction (a label bound here).
     pub fn jumped_to_here(&self) -> bool {
         let here = u32::try_from(self.insts.len()).ok();
-        self.insts.iter().any(|inst| {
-            inst.jump_label()
+        self.jumps.iter().any(|&i| {
+            self.insts[i].jump_label()
                 .is_some_and(|label| self.labels[label.index()].at == here)
         })
     }
@@ -1256,6 +1327,9 @@ impl Emitter {
                 *at = moved[*at as usize];
             }
         }
+        for i in &mut self.jumps {
+            *i = moved[*i] as usize;
+        }
         mem::swap(&mut self.insts, insts);
         insts.clear();
     }
@@ -1322,11 +1396,13 @@ impl Emitter {
     fn entered(&self, entered: &mut Vec<bool>) {
         entered.clear();
         entered.resize(self.insts.len() + 1, false);
-        for inst in &self.insts {
-            if let Some(at) = inst.jump_label().and_then(|label| self.labels[label.index()].at) {
+        for &i in &self.jumps {
+            if let Some(at) = self.insts[i].jump_label().and_then(|label| self.labels[label.index()].at) {
                 entered[at as usize] = true;
             }
-            if let Some(handler) = inst.handler {
+        }
+        if !self.handlers.is_empty() {
+            for handler in self.insts.iter().filter_map(|inst| inst.handler) {
                 let target = self.handlers[handler as usize].target;
                 if let Some(at) = self.labels[target.index()].at {
                     entered[at as usize] = true;
@@ -1349,6 +1425,11 @@ impl Emitter {
             kept += u32::from(!gone);
         }
         kept_before.push(kept);
+        self.jumps.retain_mut(|index| {
+            let i = *index;
+            *index = kept_before[i] as usize;
+            !removed[i]
+        });
         for label in &mut self.labels {
             if let Some(at) = label.at.as_mut() {
                 *at = kept_before[*at as usize];
@@ -1384,14 +1465,12 @@ impl Emitter {
     /// headers are recomputed afterwards.
     fn optimise_jumps(&mut self, scratch: &mut FinishScratch) {
         let count = self.insts.len();
-        // Instructions some jump or exception handler enters (labels nothing targets do not count).
-        self.entered(&mut scratch.entered);
-        let entered = &scratch.entered;
+        // Only branch inversion needs to know whether a second edge enters the
+        // JMP. Most branches have no such JMP and need no per-instruction maps.
+        scratch.entered.clear();
         scratch.removed.clear();
-        scratch.removed.resize(count, false);
-        let removed = &mut scratch.removed;
-        for index in 0..count {
-            if removed[index] {
+        for &index in &self.jumps {
+            if scratch.removed.get(index) == Some(&true) {
                 continue;
             }
             let inst = self.insts[index];
@@ -1411,19 +1490,25 @@ impl Emitter {
                 && let Some(next) = self.insts.get(index + 1)
                 && next.op == Op::JMP
                 && !next.resume_skip
-                && !entered[index + 1]
                 && same_line(next, &inst)
                 && target(inst.jump_label().expect("branches carry a label")) == Some(index + 2)
             {
                 let over = next.jump_label().expect("JMP has a label");
+                if scratch.entered.is_empty() {
+                    self.entered(&mut scratch.entered);
+                }
+                if scratch.entered[index + 1] {
+                    continue;
+                }
                 let branch = &mut self.insts[index];
                 branch.invert();
                 branch.set_jump_label(over);
-                removed[index + 1] = true;
+                scratch.removed.resize(count, false);
+                scratch.removed[index + 1] = true;
             }
         }
-        self.remove_insts(removed, &mut scratch.offsets);
-        for index in 0..self.insts.len() {
+        self.remove_insts(&scratch.removed, &mut scratch.offsets);
+        for &index in &self.jumps {
             let inst = self.insts[index];
             if inst.resume_skip || (inst.op != Op::JMP && !inst.is_conditional_branch()) {
                 continue;
@@ -1487,25 +1572,26 @@ impl Emitter {
             }
         }
         // A return that every predecessor now has a copy of is unreachable.
-        self.entered(&mut scratch.entered);
-        let entered = &scratch.entered;
+        scratch.entered.clear();
         scratch.removed.clear();
-        scratch.removed.extend((0..self.insts.len()).map(|index| {
-            let inst = &self.insts[index];
-            let after_exit = index > 0 && !self.insts[index - 1].falls_through();
-            !entered[index]
-                && if inst.implicit_return {
-                    index == 0 || after_exit
-                } else {
-                    after_exit && matches!(inst.op, Op::RETURN | Op::RETURN_NONE)
+        // ENTER is always first. Only a return after a terminator can be dead.
+        for (before, inst) in self.insts.windows(2).enumerate() {
+            if matches!(inst[1].op, Op::RETURN | Op::RETURN_NONE) && !inst[0].falls_through() {
+                if scratch.entered.is_empty() {
+                    self.entered(&mut scratch.entered);
                 }
-        }));
+                if !scratch.entered[before + 1] {
+                    scratch.removed.resize(self.insts.len(), false);
+                    scratch.removed[before + 1] = true;
+                }
+            }
+        }
         self.remove_insts(&scratch.removed, &mut scratch.offsets);
         for label in &mut self.labels {
             label.back_edge = false;
         }
-        for (index, inst) in self.insts.iter().enumerate() {
-            if let Some(label) = inst.jump_label() {
+        for &index in &self.jumps {
+            if let Some(label) = self.insts[index].jump_label() {
                 let state = &mut self.labels[label.index()];
                 if state.at.is_some_and(|at| at as usize <= index) {
                     state.back_edge = true;
@@ -1549,7 +1635,7 @@ impl Emitter {
     /// Assigns PCs, growing short jumps whose displacement does not fit 16 bits until none changes.
     ///
     /// Sizes only grow, so this terminates.
-    fn layout(&self, layout: &mut Layout, jumps: &mut Vec<usize>) {
+    fn layout(&self, layout: &mut Layout) {
         layout.wide.clear();
         layout.wide.reserve(self.insts.len());
         layout.pcs.clear();
@@ -1564,17 +1650,13 @@ impl Emitter {
         layout.pcs.push(pc);
         // Every possible displacement fits. Ordinary units need just the first
         // layout pass, without collecting and revisiting their branch instructions.
-        if pc <= i16::MAX as u32 || !self.has_jumps {
+        if pc <= i16::MAX as u32 || self.jumps.is_empty() {
             return;
         }
-        jumps.clear();
-        jumps.extend(self.insts.iter().enumerate().filter_map(|(i, inst)| {
-            (inst.jump == JumpField::D && !layout.wide[i]).then_some(i)
-        }));
         loop {
             let mut first_growth = self.insts.len();
-            for &i in jumps.iter() {
-                if !layout.wide[i] {
+            for &i in &self.jumps {
+                if self.insts[i].jump == JumpField::D && !layout.wide[i] {
                     let target = self.insts[i].short_jump().expect("short jump");
                     let displacement =
                         i64::from(self.label_pc(target, layout)) - i64::from(layout.pcs[i + 1]);
@@ -1757,6 +1839,24 @@ mod tests {
             });
         }
         out
+    }
+
+    #[test]
+    fn register_flow_distinguishes_constants_and_nonleading_destinations() {
+        let mut e = emitter(4);
+        let literal = (0..300)
+            .map(|i| e.constant(Constant::Int(Int::Small(i))))
+            .last()
+            .expect("constants");
+        let target = e.label();
+        e.ad(Op::LOAD_CONST, Reg::new(0), literal);
+        e.abcx(Op::JS_BR_CMP, Reg::new(0), literal, Flags(crate::opflags::JS_BR_CMP_CONST), target);
+        e.abc(Op::YIELD, Reg::new(0), Reg::new(3), Flags(0));
+        assert!(e.is_bound(Reg::new(3)), "YIELD writes its second operand");
+        e.bind(target);
+        assert!(!e.is_bound(Reg::new(3)), "the branch skips that write");
+        e.ad(Op::RETURN_NONE, (), ());
+        assert_eq!(finish(e).framesize, 4, "a VK branch's B is not a register");
     }
 
     #[test]

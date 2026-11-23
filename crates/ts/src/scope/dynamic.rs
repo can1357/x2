@@ -34,7 +34,7 @@ pub struct EvalSite {
     /// the environment cells the call passes.
     pub scope: FuncId,
     /// Every name visible at the call (the innermost declaration of each), sorted by name.
-    pub names: Vec<(Rc<str>, BindingId)>,
+    pub names: Vec<BindingId>,
     /// The caller's `this` binding, when its nearest non-arrow function has one.
     pub this: Option<BindingId>,
     /// The caller's `arguments` (the implicit object or a declared binding).
@@ -127,7 +127,7 @@ const fn code_kind(code: char) -> Option<BindKind> {
 pub fn describe(t: &ScopeTable, site: &EvalSite) -> String {
     let mut order: Vec<BindingId> = t.funcs[site.scope].free.clone();
     let cells = order.len();
-    for &(_, binding) in &site.names {
+    for &binding in &site.names {
         if t.bindings[binding].ns_mirror.is_some() && !order.contains(&binding) {
             order.push(binding);
         }
@@ -156,10 +156,7 @@ pub fn describe(t: &ScopeTable, site: &EvalSite) -> String {
             None => "-".to_owned(),
             Some(name) => format!("={name}"),
         };
-        let visible = site
-            .names
-            .iter()
-            .any(|(name, known)| *known == binding && *name == entry.name);
+        let visible = site.names.contains(&binding);
         let _ = writeln!(
             text,
             "{cell}\t{}\t{}\t{import}\t{}\t{}",
@@ -227,9 +224,9 @@ pub fn parse_outer(text: &str) -> Option<Outer> {
 }
 
 /// The analysis of code compiled for `eval`.
-pub struct EvalScope {
+pub struct EvalScope<'p> {
     /// The scope table.
-    pub table: ScopeTable,
+    pub table: ScopeTable<'p>,
     /// The eval body's function scope.
     pub body: FuncId,
     /// For each closure entry of the body, the index of the environment cell it receives.
@@ -243,11 +240,11 @@ pub struct EvalScope {
 
 /// Analyzes the `eval` code `program` in the environment `outer`. With `global_vars`, the
 /// body's top-level `var` and function declarations are globals (non-strict global code).
-pub fn analyze_eval(
-    program: &Program,
-    outer: &Outer,
+pub fn analyze_eval<'p>(
+    program: &Program<'p>,
+    outer: &'p Outer,
     global_vars: bool,
-) -> Result<EvalScope, CompileError> {
+) -> Result<EvalScope<'p>, CompileError> {
     let mut analyzer = Analyzer {
         t: ScopeTable::default(),
         frames: Vec::new(),
@@ -278,7 +275,7 @@ pub fn analyze_eval(
     analyzer.push_frame(FrameKey::Func(scope), ExportTarget::None);
     let mut bindings = Vec::with_capacity(outer.entries.len());
     for entry in &outer.entries {
-        let binding = analyzer.push_binding(Rc::clone(&entry.name), entry.kind, scope);
+        let binding = analyzer.new_binding(&*entry.name, entry.kind, scope);
         if let Some(import) = &entry.import {
             analyzer.t.import_values.insert(binding, import.clone());
         }
@@ -287,7 +284,8 @@ pub fn analyze_eval(
     for (entry, &binding) in outer.entries.iter().zip(&bindings) {
         analyzer.t.bindings[binding].ns_mirror = entry.ns.map(|ns| bindings[ns]);
         if entry.visible {
-            analyzer.install_name(0, binding);
+            let at = analyzer.binding_entry(0, (&*entry.name).into(), binding);
+            analyzer.shadows[at].binding = binding;
         }
     }
     analyzer.t.funcs[scope].this_binding = outer.this.map(|entry| bindings[entry]);
@@ -310,7 +308,7 @@ pub fn analyze_eval(
             // Names starting with `.` are the compiler's own (the completion value).
             if matches!(entry.kind, BindKind::Var | BindKind::Function) && !entry.name.starts_with('.') {
                 entry.global = true;
-                names.push(entry.name.clone());
+                names.push(Rc::from(&*entry.name));
                 if entry.kind == BindKind::Function {
                     analyzer.t.funcs[body].body_bindings.push(binding);
                 }
@@ -357,7 +355,7 @@ pub fn analyze_eval(
     })
 }
 
-impl Analyzer {
+impl Analyzer<'_> {
     /// Records `expr` when it is a direct `eval(…)` call (analyzed already): every binding
     /// visible here, `this`, `arguments` and the home object become cells it passes.
     pub(super) fn note_direct_eval(&mut self, expr: &Expr) {
@@ -375,12 +373,8 @@ impl Analyzer {
         if &**name != "eval" || self.t.refs.contains_key(&span.start) {
             return;
         }
-        let mut names: Vec<(Rc<str>, BindingId)> = self
-            .names
-            .iter()
-            .map(|(name, &at)| (Rc::clone(name), self.shadows[at].binding))
-            .collect();
-        names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut names: Vec<_> = self.names.values().map(|&at| self.shadows[at].binding).collect();
+        names.sort_unstable_by_key(|&binding| &self.t.bindings[binding].name);
         // As `super` resolves: the innermost class, unless an object literal method
         // (whose home object `super` does not support) comes first.
         let mut home = None;
@@ -405,7 +399,7 @@ impl Analyzer {
             .into_iter()
             .chain(new_target)
             .chain(arguments)
-            .chain(names.iter().map(|&(_, binding)| binding))
+            .chain(names.iter().copied())
             .chain(home)
         {
             self.use_binding(binding);

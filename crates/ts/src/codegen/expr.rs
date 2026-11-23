@@ -249,13 +249,12 @@ impl<'a> Cx<'a> {
     /// Evaluates `left` for an operation that evaluates `later` before using it: copied to a
     /// temporary when `later` may reassign it.
     fn expr_before(&mut self, left: &'a Expr<'a>, later: &'a Expr<'a>) -> Val {
-        if mutates_locals(later) {
-            let dst = self.alloc();
-            self.expr_to(left, dst);
-            Val::temp(dst)
-        } else {
-            self.expr(left)
+        if let Some(binding) = self.expr_binding(left) && !mutates_locals(later) {
+            return self.load_binding(binding);
         }
+        let dst = self.alloc();
+        self.expr_to(left, dst);
+        Val::temp(dst)
     }
 
     /// Evaluates `expr` into `dst`, naming an anonymous function or class `name`.
@@ -2212,7 +2211,7 @@ impl<'a> Cx<'a> {
                     self.e().ad(Op::CELL_REF, slot, cell);
                 }
                 None => {
-                    let name = t.bindings[binding].name.clone();
+                    let name = &t.bindings[binding].name;
                     self.fail(
                         format!("internal error: no cell for `{name}`"),
                         Span::default(),

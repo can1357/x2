@@ -266,7 +266,7 @@ pub(crate) struct Unit<'a> {
 /// The code generator: a stack of units being built.
 pub(crate) struct Cx<'a> {
     /// The scope analysis.
-    pub t: &'a ScopeTable,
+    pub t: &'a ScopeTable<'a>,
     /// The source text the program was parsed from (function source for `toString`).
     pub source: &'a str,
     /// `co_filename`.
@@ -558,13 +558,13 @@ impl<'a> Cx<'a> {
         if entry.global {
             return Storage::Global;
         }
+        if !entry.captured && entry.owner == self.func() {
+            return Storage::Slot(Reg::new(entry.slot));
+        }
         if let Some(&cell) = self.unit().cells.get(&binding) {
             return Storage::Cell(cell);
         }
-        if entry.owner == self.func() {
-            return Storage::Slot(Reg::new(entry.slot));
-        }
-        let name = entry.name.clone();
+        let name = &entry.name;
         self.fail(
             format!("internal error: `{name}` is not reachable from this function"),
             Span::default(),
@@ -633,8 +633,7 @@ impl<'a> Cx<'a> {
                 self.e().ad(Op::LOAD_CELL, dst, cell);
             }
             Storage::Global => {
-                let name = self.t.bindings[binding].name.clone();
-                self.load_global(dst, &name);
+                self.load_global(dst, &self.t.bindings[binding].name);
             }
             Storage::Namespace(namespace) => {
                 let object = self.load_binding(namespace);
@@ -662,8 +661,7 @@ impl<'a> Cx<'a> {
                 self.e().ad(Op::STORE_CELL, cell, value);
             }
             Storage::Global => {
-                let name = self.t.bindings[binding].name.clone();
-                self.store_global(value, &name);
+                self.store_global(value, &self.t.bindings[binding].name);
             }
             Storage::Namespace(namespace) => {
                 let object = self.load_binding(namespace);
@@ -840,14 +838,12 @@ impl<'a> Cx<'a> {
         } else if base == 1 {
             slot_names.push(emit.name(".generator"));
         }
-        for &binding in &scope.slots {
-            slot_names.push(emit.name(&t.bindings[binding].name));
-        }
         let mut cells = FastMap::default();
         for &binding in &scope.slots {
             let entry = &t.bindings[binding];
+            let name = emit.name(&entry.name);
+            slot_names.push(name);
             if entry.captured {
-                let name = slot_names[entry.slot as usize];
                 let cell = emit.add_cell(CellDesc {
                     name,
                     source: if entry.lazy_cell {

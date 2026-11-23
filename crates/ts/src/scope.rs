@@ -33,7 +33,7 @@
 //! ([`ScopeTable::refs`]); declarations without an identifier span (functions, classes,
 //! enums, namespaces) by the `span.start` of the declaration ([`ScopeTable::decls`]).
 
-use std::rc::Rc;
+use std::borrow::Cow;
 
 use compiler::Constant;
 
@@ -203,9 +203,9 @@ impl BindKind {
 
 /// One binding: a variable, parameter, function, class, import or `this`.
 #[derive(Clone, Debug)]
-pub struct Binding {
+pub struct Binding<'p> {
     /// The declared name.
-    pub name: Rc<str>,
+    pub name: Cow<'p, str>,
     /// What declared it.
     pub kind: BindKind,
     /// The function whose frame holds it.
@@ -349,11 +349,11 @@ pub enum EnumValue {
 
 /// Everything the code generator needs to know about bindings.
 #[derive(Clone, Debug, Default)]
-pub struct ScopeTable {
+pub struct ScopeTable<'p> {
     /// The function-like scopes; [`MODULE`] first.
     pub funcs: Vec<FuncScope>,
     /// Every binding.
-    pub bindings: Vec<Binding>,
+    pub bindings: Vec<Binding<'p>>,
     /// The binding each identifier (reference, declaration name, parameter) resolves to,
     /// by the identifier's `span.start`. Absent: a global.
     pub refs: FastMap<u32, BindingId>,
@@ -395,7 +395,7 @@ pub struct ScopeTable {
     pub templates: FastMap<u32, BindingId>,
     /// The exported enum and namespace declarations of each namespace binding (the outer
     /// declaration and the block's own parameter), for inlining `NS.E.A`.
-    pub ns_members: FastMap<BindingId, FastMap<Rc<str>, BindingId>>,
+    pub ns_members: FastMap<BindingId, FastMap<Cow<'p, str>, BindingId>>,
     /// Each direct `eval(…)` call, by the `span.start` of its `eval` identifier.
     pub direct_evals: FastMap<u32, EvalSite>,
     /// The binding each `new.target` expression reads, by its `span.start`; absent where
@@ -406,10 +406,13 @@ pub struct ScopeTable {
     pub names_require: bool,
 }
 
-impl ScopeTable {
+impl ScopeTable<'_> {
     /// The value of the `const enum` member `object.member`, when `object` names a
     /// `const enum` directly or through namespace exports (`E`, `NS.E`, `A.B.E`).
     pub fn const_enum_member(&self, object: &Expr, member: &str) -> Option<&EnumValue> {
+        if self.const_enums.is_empty() {
+            return None;
+        }
         let binding = self.static_binding(object)?;
         self.const_enums.get(&binding)?.get(member)
     }
@@ -449,7 +452,7 @@ impl ScopeTable {
 }
 
 /// Analyzes `program`.
-pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError> {
+pub fn analyze<'p>(program: &Program<'p>, mode: Mode) -> Result<ScopeTable<'p>, CompileError> {
     let mut analyzer = Analyzer {
         t: ScopeTable::default(),
         frames: Vec::new(),
@@ -526,23 +529,23 @@ struct DerivedCtor {
     arrows: Vec<FuncId>,
 }
 
-struct Analyzer {
-    t: ScopeTable,
+struct Analyzer<'p> {
+    t: ScopeTable<'p>,
     frames: Vec<Frame>,
-    names: FastMap<Rc<str>, usize>,
+    names: FastMap<Cow<'p, str>, usize>,
     shadows: Vec<Shadow>,
     uses: Vec<(FuncId, BindingId)>,
-    per_iter: Vec<(u32, Vec<BindingId>)>,
+    per_iter: Vec<(u32, std::ops::Range<BindingId>)>,
     func: FuncId,
     script: bool,
     deferred_const_uses: Vec<(u32, FuncId, BindingId)>,
     error: Option<CompileError>,
     /// The exported member names of every block of each namespace binding: a block reads
     /// and writes the other blocks' exports as properties of the namespace object.
-    ns_exports: FastMap<BindingId, Vec<Box<str>>>,
+    ns_exports: FastMap<BindingId, Vec<&'p str>>,
     /// The member names of every declaration of each enum binding, in scope (as
     /// properties of the enum object) in member initializers.
-    enum_members: FastMap<BindingId, Vec<Box<str>>>,
+    enum_members: FastMap<BindingId, Vec<&'p str>>,
     /// The enclosing derived class constructors, innermost last.
     derived_ctors: Vec<DerivedCtor>,
     /// The class constructor whose instance field initializers are being analyzed: they run
@@ -561,7 +564,7 @@ enum FnBody<'p> {
     Expr(&'p Expr<'p>),
 }
 
-impl Analyzer {
+impl<'p> Analyzer<'p> {
     // ── scopes and declarations ─────────────────────────────────────────────────
 
     fn new_func(&mut self, kind: FuncKind, is_async: bool, is_generator: bool) -> FuncId {
@@ -596,6 +599,10 @@ impl Analyzer {
 
     fn pop_frame(&mut self) {
         let frame = self.frames.pop().expect("a frame to leave");
+        if self.frames.is_empty() {
+            // The analyzer won't look up another name after the outermost scope.
+            return;
+        }
         let mut index = frame.first_name;
         while let Some(at) = index {
             let entry = &self.shadows[at];
@@ -606,9 +613,6 @@ impl Analyzer {
                 self.names.remove(name);
             }
             index = entry.next_in_frame;
-        }
-        if self.frames.is_empty() {
-            self.shadows.clear();
         }
     }
 
@@ -624,39 +628,41 @@ impl Analyzer {
         }
     }
 
-    /// Makes `binding` visible in `frame`. A `var` can be hoisted into an outer frame
-    /// while an inner binding shadows it, so splice into the chain at the owning frame.
-    fn install_name(&mut self, frame: usize, binding: BindingId) {
-        let name = &self.t.bindings[binding].name;
-        let head = self.names.get(&**name).copied();
-        let mut outer = head;
+    /// Finds a name's shadow entry in `frame`, installing `vacant` if absent.
+    /// A hoisted `var` may need to be spliced below a closer binding.
+    fn binding_entry(&mut self, frame: usize, name: Cow<'p, str>, vacant: BindingId) -> usize {
+        use std::collections::hash_map::Entry;
+
+        let entry = self.names.entry(name);
+        let mut outer = match &entry {
+            Entry::Occupied(entry) => Some(*entry.get()),
+            Entry::Vacant(_) => None,
+        };
         let mut closer = None;
         while let Some(at) = outer {
-            let entry = &mut self.shadows[at];
-            if entry.frame < frame {
+            let shadow = &self.shadows[at];
+            if shadow.frame < frame {
                 break;
             }
-            if entry.frame == frame {
-                entry.binding = binding;
-                return;
+            if shadow.frame == frame {
+                return at;
             }
             closer = Some(at);
-            outer = entry.outer;
+            outer = shadow.outer;
         }
         let at = self.shadows.len();
         self.shadows.push(Shadow {
             frame,
-            binding,
+            binding: vacant,
             outer,
             next_in_frame: self.frames[frame].first_name.replace(at),
         });
         if let Some(closer) = closer {
             self.shadows[closer].outer = Some(at);
-        } else if head.is_some() {
-            *self.names.get_mut(&**name).expect("the outer binding") = at;
         } else {
-            self.names.insert(Rc::clone(name), at);
+            entry.insert_entry(at);
         }
+        at
     }
 
     /// Makes `func` current with a new top frame; returns the previous function.
@@ -684,13 +690,9 @@ impl Analyzer {
         binding
     }
 
-    fn new_binding(&mut self, name: &str, kind: BindKind, owner: FuncId) -> BindingId {
-        self.push_binding(name.into(), kind, owner)
-    }
-
-    fn push_binding(&mut self, name: Rc<str>, kind: BindKind, owner: FuncId) -> BindingId {
+    fn new_binding(&mut self, name: impl Into<Cow<'p, str>>, kind: BindKind, owner: FuncId) -> BindingId {
         self.t.bindings.push(Binding {
-            name,
+            name: name.into(),
             kind,
             owner,
             slot: u32::MAX, // unassigned until finish lays out fixed slots
@@ -705,24 +707,23 @@ impl Analyzer {
     }
 
     /// Declares `name` in frame `index`, merging with a mergeable earlier declaration.
-    fn declare_in(&mut self, index: usize, name: &str, kind: BindKind, exported: bool) -> BindingId {
-        let existing = self.lookup_in(index, name);
-        if let Some(existing) = existing
-            && self.t.bindings[existing].kind.conflicts_with(kind)
-        {
-            self.fail(
-                &format!("Identifier '{name}' has already been declared"),
-                crate::token::Span::default(),
-            );
-        }
-        let frame = &self.frames[index];
-        let binding = if let Some(existing) = existing
-            && self.t.bindings[existing].kind.merges_with(kind)
-        {
+    fn declare_in(&mut self, index: usize, name: Cow<'p, str>, kind: BindKind, exported: bool) -> BindingId {
+        let next = self.t.bindings.len();
+        let at = self.binding_entry(index, name.clone(), next);
+        let existing = self.shadows[at].binding;
+        let binding = if existing != next && self.t.bindings[existing].kind.merges_with(kind) {
             let current = &mut self.t.bindings[existing];
             current.kind = current.kind.max(kind);
             existing
         } else {
+            if existing != next && self.t.bindings[existing].kind.conflicts_with(kind) {
+                self.fail(
+                    &format!("Identifier '{name}' has already been declared"),
+                    crate::token::Span::default(),
+                );
+            }
+            self.shadows[at].binding = next;
+            let frame = &self.frames[index];
             let (func, key) = (frame.func, frame.key);
             let binding = self.new_binding(name, kind, func);
             match key {
@@ -733,11 +734,9 @@ impl Analyzer {
                 FrameKey::Block(key) => self.t.blocks.entry(key).or_default().push(binding),
                 FrameKey::None => {}
             }
-            let module_top = key == FrameKey::Func(MODULE);
-            if module_top && self.script {
+            if key == FrameKey::Func(MODULE) && self.script {
                 self.t.bindings[binding].global = true;
             }
-            self.install_name(index, binding);
             binding
         };
         if exported {
@@ -752,30 +751,30 @@ impl Analyzer {
 
     /// Binds `name` in the current frame to the property `name` of the object in `object`
     /// (another namespace block's export, an enum member), unless the frame declares it.
-    fn declare_member(&mut self, name: &str, kind: BindKind, object: BindingId) {
+    fn declare_member(&mut self, name: &'p str, kind: BindKind, object: BindingId) {
         let frame = self.frames.len() - 1;
-        if self.lookup_in(frame, name).is_some() {
-            return;
+        let next = self.t.bindings.len();
+        let at = self.binding_entry(frame, name.into(), next);
+        if self.shadows[at].binding == next {
+            let binding = self.new_binding(name, kind, self.frames[frame].func);
+            self.t.bindings[binding].ns_mirror = Some(object);
         }
-        let binding = self.new_binding(name, kind, self.frames[frame].func);
-        self.t.bindings[binding].ns_mirror = Some(object);
-        self.install_name(frame, binding);
     }
 
-    fn declare(&mut self, name: &str, kind: BindKind, exported: bool) -> BindingId {
+    fn declare(&mut self, name: &'p str, kind: BindKind, exported: bool) -> BindingId {
         let index = self.frames.len() - 1;
-        self.declare_in(index, name, kind, exported)
+        self.declare_in(index, name.into(), kind, exported)
     }
 
     /// Declares a `var` in the current function's top scope.
-    fn declare_var(&mut self, name: &str, exported: bool) -> BindingId {
+    fn declare_var(&mut self, name: &'p str, exported: bool) -> BindingId {
         let func = self.func;
         let index = self
             .frames
             .iter()
             .rposition(|frame| frame.key == FrameKey::Func(func))
             .expect("every function has a top frame");
-        self.declare_in(index, name, BindKind::Var, exported)
+        self.declare_in(index, name.into(), BindKind::Var, exported)
     }
 
     fn lookup(&self, name: &str) -> Option<BindingId> {
@@ -783,7 +782,14 @@ impl Analyzer {
     }
 
     fn use_binding(&mut self, binding: BindingId) {
-        self.uses.push((self.func, binding));
+        let entry = &mut self.t.bindings[binding];
+        if entry.owner == self.func && entry.ns_mirror.is_none() && self.field_initializers.is_none() {
+            // Already local. Constructor field initializers are the exception: an
+            // arrow's super() may need to replay their reads in a different frame.
+            entry.referenced = true;
+        } else {
+            self.uses.push((self.func, binding));
+        }
     }
 
     /// The binding a reference to `name` reads or writes: the nearest lexical
@@ -956,25 +962,23 @@ impl Analyzer {
 
     /// Declares every `var` of `stmts` (not inside nested functions) in the current
     /// function's top scope.
-    fn hoist_vars(&mut self, stmts: &[Stmt], exported: bool) {
+    fn hoist_vars(&mut self, stmts: &'p [Stmt<'p>], exported: bool) {
         for stmt in stmts {
             self.hoist_vars_stmt(stmt, exported);
         }
     }
 
-    fn hoist_var_pattern(&mut self, pat: &Pattern, exported: bool) {
-        let mut names = Vec::new();
-        pattern_names(pat, &mut names);
-        for name in names.iter() {
+    fn hoist_var_pattern(&mut self, pat: &'p Pattern<'p>, exported: bool) {
+        visit_pattern_names(pat, &mut |name| {
             self.declare_var(name, exported);
-        }
+        });
     }
 
     #[allow(
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    fn hoist_vars_stmt(&mut self, stmt: &Stmt, exported: bool) {
+    fn hoist_vars_stmt(&mut self, stmt: &'p Stmt<'p>, exported: bool) {
         match stmt {
             Stmt::VarDecl {
                 kind: VarKind::Var,
@@ -1055,13 +1059,13 @@ impl Analyzer {
 
     /// Declares the lexical declarations (and block-level functions) directly in `stmts`
     /// in the current frame.
-    fn hoist_lexical(&mut self, stmts: &[Stmt]) {
+    fn hoist_lexical(&mut self, stmts: &'p [Stmt<'p>]) {
         for stmt in stmts {
             self.hoist_lexical_stmt(stmt, false);
         }
     }
 
-    fn hoist_lexical_stmt(&mut self, stmt: &Stmt, exported: bool) {
+    fn hoist_lexical_stmt(&mut self, stmt: &'p Stmt<'p>, exported: bool) {
         match stmt {
             Stmt::VarDecl { kind, decls, .. } if *kind != VarKind::Var => {
                 let kind = if kind.is_const() {
@@ -1070,11 +1074,9 @@ impl Analyzer {
                     BindKind::Let
                 };
                 for decl in decls.iter() {
-                    let mut names = Vec::new();
-                    pattern_names(&decl.pat, &mut names);
-                    for name in names.iter() {
+                    visit_pattern_names(&decl.pat, &mut |name| {
                         self.declare(name, kind, exported);
-                    }
+                    });
                 }
             }
             Stmt::FuncDecl(decl) => {
@@ -1124,13 +1126,13 @@ impl Analyzer {
 
     /// Records the names a namespace block exports, or an enum declaration's members, for
     /// every declaration merged into `binding`.
-    fn collect_members(&mut self, stmt: &Stmt, binding: BindingId) {
+    fn collect_members(&mut self, stmt: &'p Stmt<'p>, binding: BindingId) {
         match stmt {
             Stmt::EnumDecl { members, .. } => {
                 let names = self.enum_members.entry(binding).or_default();
                 for member in members.iter() {
-                    if !names.iter().any(|name| &**name == member.name) {
-                        names.push(member.name.into());
+                    if !names.contains(&member.name) {
+                        names.push(member.name);
                     }
                 }
             }
@@ -1149,8 +1151,8 @@ impl Analyzer {
                 }
                 let names = self.ns_exports.entry(binding).or_default();
                 for name in exported {
-                    if !names.iter().any(|known| &**known == name) {
-                        names.push(name.into());
+                    if !names.contains(&name) {
+                        names.push(name);
                     }
                 }
             }
@@ -1160,7 +1162,7 @@ impl Analyzer {
 
     // ── module and functions ────────────────────────────────────────────────────
 
-    fn module(&mut self, program: &Program) {
+    fn module(&mut self, program: &Program<'p>) {
         let module = self.new_func(FuncKind::Module, false, false);
         let export = if self.script {
             ExportTarget::None
@@ -1213,16 +1215,17 @@ impl Analyzer {
         self.pop_frame();
     }
 
-    fn params(&mut self, func: FuncId, params: &[Param]) {
+    fn params(&mut self, func: FuncId, params: &'p [Param<'p>]) {
         let mut patterns = Vec::new();
         for (index, param) in params.iter().enumerate() {
             let binding = if let Pattern::Ident(name, span) = &param.pat {
                 let binding = self.declare(name, BindKind::Param, false);
                 self.t.refs.insert(span.start, binding);
+                self.use_binding(binding);
                 binding
             } else {
                 patterns.push(&param.pat);
-                self.new_binding(&format!(".arg{index}"), BindKind::Hidden, func)
+                self.new_binding(format!(".arg{index}"), BindKind::Hidden, func)
             };
             let scope = &mut self.t.funcs[func];
             if param.is_rest {
@@ -1232,28 +1235,27 @@ impl Analyzer {
             }
         }
         for pat in &patterns {
-            let mut names = Vec::new();
-            pattern_names(pat, &mut names);
-            for name in names.iter() {
-                // A destructured parameter's names are body bindings: the prologue creates the
-                // cells of captured ones before the parameter is destructured into them.
+            visit_pattern_names(pat, &mut |name| {
+                // The prologue creates captured parameter cells before destructuring.
                 let binding = self.declare(name, BindKind::Param, false);
                 let body = &mut self.t.funcs[func].body_bindings;
                 if !body.contains(&binding) {
                     body.push(binding);
                 }
-            }
+            });
         }
         for param in params {
             if let Some(default) = &param.default {
                 self.expr(default);
             }
-            self.pattern(&param.pat);
+            if !matches!(param.pat, Pattern::Ident(..)) {
+                self.pattern(&param.pat);
+            }
         }
     }
 
     /// Analyzes a function whose scope `func` is current with its top frame pushed.
-    fn function_body(&mut self, func: FuncId, params: &[Param], body: FnBody<'_>) {
+    fn function_body(&mut self, func: FuncId, params: &'p [Param<'p>], body: FnBody<'p>) {
         self.params(func, params);
         match body {
             FnBody::Stmts(stmts) => {
@@ -1269,8 +1271,8 @@ impl Analyzer {
         &mut self,
         kind: FuncKind,
         key: u32,
-        params: &[Param],
-        body: FnBody<'_>,
+        params: &'p [Param<'p>],
+        body: FnBody<'p>,
         is_async: bool,
         is_generator: bool,
     ) -> FuncId {
@@ -1294,9 +1296,9 @@ impl Analyzer {
     fn class(
         &mut self,
         span_start: u32,
-        name: Option<&str>,
-        super_class: Option<&Expr>,
-        members: &[ClassMember],
+        name: Option<&'p str>,
+        super_class: Option<&'p Expr<'p>>,
+        members: &'p [ClassMember<'p>],
     ) {
         if let Some(super_class) = super_class {
             self.expr(super_class);
@@ -1475,12 +1477,13 @@ impl Analyzer {
                 }
                 None => {
                     declared.push(((*name).into(), is_static, accessor, false));
-                    let brand = self.declare(&format!("#{name}"), BindKind::Hidden, false);
+                    let frame = self.frames.len() - 1;
+                    let brand = self.declare_in(frame, format!("#{name}").into(), BindKind::Hidden, false);
                     privates.push(((*name).into(), brand));
                 }
             }
             if kind.is_some() {
-                let function = self.new_binding(&format!("#{name}"), BindKind::Hidden, self.func);
+                let function = self.new_binding(format!("#{name}"), BindKind::Hidden, self.func);
                 self.t
                     .blocks
                     .entry(BlockKey::Class(span_start))
@@ -1519,7 +1522,7 @@ impl Analyzer {
     /// parameters nor the body's declarations), then the parameters and body.
     fn constructor(
         &mut self,
-        members: &[ClassMember],
+        members: &'p [ClassMember<'p>],
         derived: bool,
         private_fns: &FastMap<u32, BindingId>,
     ) -> FuncId {
@@ -1638,7 +1641,7 @@ impl Analyzer {
     /// initializers' bindings of the constructor and its enclosing functions, and the
     /// parameter properties' parameters. The constructor creates the cells of bindings its
     /// field initializers declare at entry.
-    fn arrow_super_calls(&mut self, ctor: &DerivedCtor, params: &[Param]) {
+    fn arrow_super_calls(&mut self, ctor: &DerivedCtor, params: &'p [Param<'p>]) {
         if ctor.arrows.is_empty() {
             return;
         }
@@ -1686,20 +1689,20 @@ impl Analyzer {
 
     // ── statements ──────────────────────────────────────────────────────────────
 
-    fn stmts(&mut self, stmts: &[Stmt]) {
+    fn stmts(&mut self, stmts: &'p [Stmt<'p>]) {
         for stmt in stmts {
             self.stmt(stmt);
         }
     }
 
-    fn block(&mut self, key: BlockKey, stmts: &[Stmt]) {
+    fn block(&mut self, key: BlockKey, stmts: &'p [Stmt<'p>]) {
         self.push_frame(FrameKey::Block(key), ExportTarget::None);
         self.hoist_lexical(stmts);
         self.stmts(stmts);
         self.pop_frame();
     }
 
-    fn var_decls(&mut self, decls: &[crate::ast::VarDeclarator]) {
+    fn var_decls(&mut self, decls: &'p [crate::ast::VarDeclarator<'p>]) {
         for decl in decls.iter() {
             if let Some(init) = &decl.init {
                 self.expr(init);
@@ -1712,7 +1715,7 @@ impl Analyzer {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    fn stmt(&mut self, stmt: &Stmt) {
+    fn stmt(&mut self, stmt: &'p Stmt<'p>) {
         match stmt {
             Stmt::Block(body, span) => self.block(BlockKey::Block(span.start), body),
             Stmt::VarDecl { kind, decls, .. } => {
@@ -1819,16 +1822,14 @@ impl Analyzer {
                                 BindKind::Let
                             };
                             for decl in decls.iter() {
-                                let mut names = Vec::new();
-                                pattern_names(&decl.pat, &mut names);
-                                for name in names.iter() {
+                                visit_pattern_names(&decl.pat, &mut |name| {
                                     self.declare(name, kind, false);
-                                }
+                                });
                             }
                             if kind == BindKind::Let {
-                                let head: Vec<BindingId> = (before..self.t.bindings.len()).collect();
-                                for &binding in &head {
-                                    self.t.bindings[binding].lazy_cell = true;
+                                let head = before..self.t.bindings.len();
+                                for binding in &mut self.t.bindings[head.clone()] {
+                                    binding.lazy_cell = true;
                                 }
                                 self.per_iter.push((span.start, head));
                             }
@@ -1896,11 +1897,9 @@ impl Analyzer {
                         ExportTarget::None,
                     );
                     if let Some(param) = &handler.param {
-                        let mut names = Vec::new();
-                        pattern_names(param, &mut names);
-                        for name in names.iter() {
+                        visit_pattern_names(param, &mut |name| {
                             self.declare(name, BindKind::Let, false);
-                        }
+                        });
                         self.pattern(param);
                     }
                     self.hoist_lexical(&handler.body);
@@ -1914,7 +1913,7 @@ impl Analyzer {
         }
     }
 
-    fn for_each(&mut self, left: &ForEachLeft, right: &Expr, body: &Stmt, start: u32) {
+    fn for_each(&mut self, left: &'p ForEachLeft<'p>, right: &'p Expr<'p>, body: &'p Stmt<'p>, start: u32) {
         self.push_frame(FrameKey::Block(BlockKey::ForEach(start)), ExportTarget::None);
         if let ForEachLeft::VarDecl { kind, .. } = left
             && *kind == VarKind::AwaitUsing
@@ -1925,12 +1924,10 @@ impl Analyzer {
             && *kind != VarKind::Var
         {
             let kind = if kind.is_const() { BindKind::Const } else { BindKind::Let };
-            let mut names = Vec::new();
-            pattern_names(pat, &mut names);
-            for name in names.iter() {
+            visit_pattern_names(pat, &mut |name| {
                 let binding = self.declare(name, kind, false);
                 self.t.bindings[binding].lazy_cell = true;
-            }
+            });
         }
         // In a lexical loop, the header binding shadows even the iterable expression.
         self.expr(right);
@@ -1940,7 +1937,7 @@ impl Analyzer {
         self.pop_frame();
     }
 
-    fn export(&mut self, decl: &ExportDecl) {
+    fn export(&mut self, decl: &'p ExportDecl<'p>) {
         match decl {
             ExportDecl::Named {
                 decl: Some(decl), ..
@@ -1993,7 +1990,7 @@ impl Analyzer {
     /// Records the enum and namespace declarations namespace block `func` (parameter
     /// `param`, declaration at `start`) exports, under both namespace bindings.
     fn note_ns_members(&mut self, func: FuncId, param: BindingId, start: u32) {
-        let exports: Vec<(Rc<str>, BindingId)> = self.t.funcs[func]
+        let exports: Vec<_> = self.t.funcs[func]
             .body_bindings
             .iter()
             .filter(|&&binding| {
@@ -2001,7 +1998,7 @@ impl Analyzer {
                 entry.ns_mirror == Some(param)
                     && matches!(entry.kind, BindKind::Enum | BindKind::Namespace)
             })
-            .map(|&binding| (Rc::clone(&self.t.bindings[binding].name), binding))
+            .map(|&binding| (self.t.bindings[binding].name.clone(), binding))
             .collect();
         if exports.is_empty() {
             return;
@@ -2020,7 +2017,7 @@ impl Analyzer {
         &mut self,
         name: &str,
         is_const: bool,
-        members: &[crate::ast::EnumMember],
+        members: &'p [crate::ast::EnumMember<'p>],
         start: u32,
     ) {
         let mut known: FastMap<Box<str>, EnumValue> = FastMap::default();
@@ -2079,7 +2076,7 @@ impl Analyzer {
 
     // ── expressions and patterns ────────────────────────────────────────────────
 
-    fn pattern(&mut self, pat: &Pattern) {
+    fn pattern(&mut self, pat: &'p Pattern<'p>) {
         match pat {
             Pattern::Ident(name, span) => self.resolve(name, span.start),
             Pattern::Array { elems, .. } => {
@@ -2134,7 +2131,7 @@ impl Analyzer {
         }
     }
 
-    fn member_write(&mut self, expr: &Expr) {
+    fn member_write(&mut self, expr: &'p Expr<'p>) {
         if let Expr::Member { object, prop, .. } = expr
             && matches!(&**object, Expr::This(_))
         {
@@ -2150,7 +2147,7 @@ impl Analyzer {
         self.expr(expr);
     }
 
-    fn args(&mut self, args: &[CallArg]) {
+    fn args(&mut self, args: &'p [CallArg<'p>]) {
         for arg in args.iter() {
             match arg {
                 CallArg::Expr(expr) | CallArg::Spread(expr) => self.expr(expr),
@@ -2162,7 +2159,7 @@ impl Analyzer {
         clippy::cognitive_complexity,
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
-    fn expr(&mut self, expr: &Expr) {
+    fn expr(&mut self, expr: &'p Expr<'p>) {
         match expr {
             Expr::Null(_)
             | Expr::Undefined(_)
@@ -2374,7 +2371,7 @@ impl Analyzer {
 
     // ── captures and slots ──────────────────────────────────────────────────────
 
-    fn finish(mut self) -> ScopeTable {
+    fn finish(mut self) -> ScopeTable<'p> {
         // A cell required by an early closure stays observable through Python's
         // `__closure__`, including writes to `cell_contents`. Don't fold any load of it.
         if !self.t.module_constants.is_empty() {
@@ -2451,7 +2448,6 @@ impl Analyzer {
         }
         for (start, head) in std::mem::take(&mut self.per_iter) {
             let captured: Vec<BindingId> = head
-                .into_iter()
                 .filter(|&binding| self.t.bindings[binding].captured)
                 .collect();
             if !captured.is_empty() {
@@ -2508,23 +2504,27 @@ pub(crate) fn primitive_constant(expr: &Expr) -> Option<Constant> {
 }
 
 /// Appends the names a binding pattern declares.
-pub fn pattern_names<'p>(pat: &'p Pattern<'p>, names: &mut Vec<&'p str>) {
+pub fn pattern_names<'p>(pat: &Pattern<'p>, names: &mut Vec<&'p str>) {
+    visit_pattern_names(pat, &mut |name| names.push(name));
+}
+
+fn visit_pattern_names<'p>(pat: &Pattern<'p>, visit: &mut impl FnMut(&'p str)) {
     match pat {
-        Pattern::Ident(name, _) => names.push(name),
+        Pattern::Ident(name, _) => visit(name),
         Pattern::Array { elems, .. } => {
             for elem in elems.iter().flatten() {
                 match elem {
-                    ArrayPatElem::Elem { pat, .. } => pattern_names(pat, names),
-                    ArrayPatElem::Rest(pat) => pattern_names(pat, names),
+                    ArrayPatElem::Elem { pat, .. } => visit_pattern_names(pat, visit),
+                    ArrayPatElem::Rest(pat) => visit_pattern_names(pat, visit),
                 }
             }
         }
         Pattern::Object { props, rest, .. } => {
             for prop in props.iter() {
-                pattern_names(&prop.value, names);
+                visit_pattern_names(&prop.value, visit);
             }
             if let Some(rest) = rest {
-                pattern_names(rest, names);
+                visit_pattern_names(rest, visit);
             }
         }
         Pattern::Member(..) => {}

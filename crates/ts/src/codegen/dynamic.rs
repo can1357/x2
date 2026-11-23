@@ -42,7 +42,7 @@ impl<'a> Cx<'a> {
                     self.e().ad(Op::CELL_REF, slot, cell);
                 }
                 None => {
-                    let name = t.bindings[binding].name.clone();
+                    let name = &t.bindings[binding].name;
                     self.fail(
                         format!("internal error: no cell for `{name}` at a direct eval"),
                         *span,
