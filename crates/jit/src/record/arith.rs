@@ -607,6 +607,20 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 rec.set(insn.a, joined);
                 return Ok(());
             }
+            if binary == BinOp::Mul
+                && form(op) != OperatorForm::InPlace
+                && exact_list(vx)
+                && vy.is_int()
+            {
+                let x = operand(rec, cx, sx)?;
+                let y = operand(rec, cy, sy)?;
+                let repeated = helpers::call(rec, helpers::LIST_REPEAT, &[x, y])?;
+                let missing = access::kval(rec, Value::MISSING)?;
+                rec.guard(IrOp::NE, repeated, missing)?;
+                let repeated = rec.emit(IrOp::UNBOX, IrType::LIST.guarded(), repeated.0, 0)?;
+                rec.set(insn.a, repeated);
+                return Ok(());
+            }
             if binary == BinOp::Mod && helpers::percent_leaf(vx, vy) {
                 let template = operand(rec, cx, sx)?;
                 let args = match cy {

@@ -270,6 +270,12 @@ pub fn binary_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> 
     {
         return result;
     }
+    if op == BinOp::Mul
+        && b.is_int()
+        && let Some(list) = Gc::<List>::exact(a)
+    {
+        return list::repeat(rt, list, b.as_int() as isize);
+    }
     // `str % x` runs `str.__mod__` unless x's type is a proper str subclass, whose
     // `__rmod__` would get priority.
     if op == BinOp::Mod

@@ -587,6 +587,10 @@ pub const ALLOC_DICT_FIELDS: CallId = CallId(123);
 /// Callback-free list/tuple `index(item[, start[, stop]])`, or `MISSING` to retry. The
 /// receiver may be an exact sequence or the bound `index` callable whose receiver to use.
 pub const SEQ_INDEX: CallId = CallId(124);
+/// Fill an exact list slice with an immediate value, or return `MISSING` before effects.
+pub const LIST_FILL_SLICE: CallId = CallId(126);
+/// Repeat an exact list by a small integer, or return `MISSING` to retry.
+pub const LIST_REPEAT: CallId = CallId(127);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -1592,6 +1596,20 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             IrType::VAL,
             Effects::LOAD,
         ),
+        entry(
+            "list_fill_slice",
+            list_fill_slice as *const () as usize,
+            &[VL, VL, VL, VL, VL, VL],
+            IrType::VAL,
+            Effects(Effects::LOAD.0 | Effects::STORE.0),
+        ),
+        entry(
+            "list_repeat",
+            list_repeat as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
     ]
 }
 
@@ -2255,6 +2273,35 @@ unsafe extern "C" fn list_set_slice(
         return Value::UNBOUND.to_bits();
     };
     unit_to_abi(list::set_slice(rt, items, start, stop, step, value))
+}
+
+extern "C" fn list_fill_slice(
+    target: Value,
+    start: Value,
+    stop: Value,
+    step: Value,
+    value: Value,
+    repeats: Value,
+) -> u64 {
+    if Gc::<List>::exact(target)
+        .is_some_and(|target| list::fill_slice(target, [start, stop, step], value, repeats))
+    {
+        Value::NONE.to_bits()
+    } else {
+        Value::MISSING.to_bits()
+    }
+}
+
+/// # Safety
+/// `th` is the running thread and the allocating trace has published its roots.
+unsafe extern "C" fn list_repeat(th: *mut Thread, source: Value, repeats: Value) -> u64 {
+    let Some(source) = Gc::<List>::exact(source).filter(|_| repeats.is_int()) else {
+        return Value::MISSING.to_bits();
+    };
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let result = list::repeat(rt, source, repeats.as_int() as isize);
+    allocated(rt, result)
 }
 
 /// [`NEW_SLICE`].
@@ -4228,6 +4275,8 @@ mod tests {
             (MAP_SUM, "map_sum"),
             (ALLOC_DICT_FIELDS, "alloc_dict_fields"),
             (SEQ_INDEX, "seq_index"),
+            (LIST_FILL_SLICE, "list_fill_slice"),
+            (LIST_REPEAT, "list_repeat"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

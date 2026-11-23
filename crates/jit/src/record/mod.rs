@@ -36,6 +36,7 @@ mod consume;
 mod control;
 mod coro;
 mod divisor;
+mod fill;
 mod fixed_dict;
 mod format_length;
 mod fresh_function;
@@ -700,6 +701,8 @@ pub struct Recorder {
     stored: bool,
     /// A guarded string producer whose only consumer may be builtin `len`.
     split_count: Option<split_count::Candidate>,
+    /// A straight-line repeated-list slice store with a snapshot before the literal.
+    fill_slice: Option<fill::Plan>,
     /// The group the instruction being recorded joined ([`Self::fuse_previous`]): its own
     /// fresh result belongs to that group.
     fused: Option<Group>,
@@ -927,6 +930,7 @@ impl Recorder {
             stored: false,
             inner_group: None,
             split_count: None,
+            fill_slice: None,
             fused: None,
             caught: None,
             elided: None,
@@ -3296,6 +3300,9 @@ impl Recorder {
             // runs into another loop's trace covers none of the loops handed to it.
             return Step::Stop(End::Abort(Abort("loop nest does not close")));
         }
+        if closes && self.fill_slice.is_some() {
+            return Step::Stop(End::Abort(Abort("trace closes inside a slice fill")));
+        }
         let instunroll = if closes {
             let closed = if self.side || self.entry || self.stitch || root_link {
                 self.close_side(offset, Link::Stop).map(|()| true)
@@ -3516,6 +3523,9 @@ impl Recorder {
     /// the instruction after it becomes a stitch anchor. Otherwise the recording ends with
     /// `abort`.
     fn fall_back(&mut self, abort: Abort) -> Step {
+        if self.fill_slice.is_some() {
+            return Step::Stop(End::Abort(abort));
+        }
         if self.callg_ops.is_some() {
             // (`--jit-dump=trace`: what ended a call's recording, before it stitches or links.)
             eprintln!("[jit] fall back at pc {}: {}", self.pc, abort.0);
@@ -3879,6 +3889,9 @@ impl Recorder {
             return Err(Abort("elided exception observed"));
         }
         let byte = insn.op as u8;
+        if fill::record(self, insn)? {
+            return Ok(());
+        }
         self.call_arg_end = (insn.op == Op::CALL && insn.c == 1)
             .then(|| iter::exhausted_of(access::runtime(self), self.value(insn.b)))
             .flatten();
@@ -4121,6 +4134,7 @@ impl Recorder {
             // SAFETY: the current frame runs `self.code`; `st.pc` is its next instruction.
             let next = unsafe { self.code.pc_of(st.pc) };
             self.finish_insn(&insn, st, next)
+                .and_then(|()| fill::finish(self, next))
         };
         self.insn = None;
         match result {
@@ -4140,7 +4154,7 @@ impl Recorder {
                 }
                 Step::Record
             }
-            Err(_) if ctl == Ctl::Raise && self.frames.is_empty() => {
+            Err(_) if ctl == Ctl::Raise && self.frames.is_empty() && self.fill_slice.is_none() => {
                 self.call_insn = None;
                 match self.raised(insn) {
                     Ok(()) => Step::Record,

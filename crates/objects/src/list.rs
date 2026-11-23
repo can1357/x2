@@ -1016,20 +1016,22 @@ fn assign_parts(
         let end = if move_tail { new_len } else { tail_start };
         barrier_items(rt, list, start..end);
     } else if replacement.is_some() {
-        let mut index = start;
+        if count == 0 {
+            return Ok(());
+        }
         // SAFETY: the source is distinct from `list` and unchanged during these stores.
         let values = unsafe { items_slice(&saved) };
+        let sparse = holes::has_holes(list);
         // SAFETY: the target is live. No collection can turn WATCH on during the loop.
         let watched = unsafe { Heap::needs_barrier(list.header_ptr()) };
-        for &value in values {
-            let slot = index as usize;
-            holes::publish(list, slot);
-            // SAFETY: adjusted extended slice is in bounds.
-            unsafe { list.items.get().add(slot).write(value) };
-            if watched {
-                barrier_item(rt, list, old, slot, value);
+        // SAFETY: normalization placed all `values.len()` destination slots in bounds.
+        unsafe {
+            match (sparse, watched) {
+                (false, false) => assign_stride::<false, false>(rt, list, start, step, values),
+                (false, true) => assign_stride::<false, true>(rt, list, start, step, values),
+                (true, false) => assign_stride::<true, false>(rt, list, start, step, values),
+                (true, true) => assign_stride::<true, true>(rt, list, start, step, values),
             }
-            index = index.wrapping_add(step);
         }
     } else if count != 0 {
         // The selected indices are `low + k * stride` for `k < count`, all inside the list
@@ -1061,6 +1063,89 @@ fn assign_parts(
         changed(list);
     }
     Ok(())
+}
+
+/// # Safety
+/// All `values.len()` slots starting at `index` with stride `step` must be in bounds.
+#[inline]
+unsafe fn assign_stride<const SPARSE: bool, const WATCHED: bool>(
+    rt: &Rt,
+    list: Gc<List>,
+    mut index: isize,
+    step: isize,
+    values: &[Value],
+) {
+    let items = list.items.get();
+    let extent = len(list);
+    for &value in values {
+        let slot = index as usize;
+        if SPARSE {
+            holes::publish(list, slot);
+        }
+        // SAFETY: caller contract.
+        unsafe { items.add(slot).write(value) };
+        if WATCHED {
+            barrier_item(rt, list, extent, slot, value);
+        }
+        index = index.wrapping_add(step);
+    }
+}
+
+/// Stores a repeated value without allocating its source list or slice key. A false
+/// result leaves the list untouched so the caller can run the ordinary operation.
+pub fn fill_slice(
+    list: Gc<List>,
+    [start, stop, step]: [Value; 3],
+    value: Value,
+    repeats: Value,
+) -> bool {
+    if value.is_heap()
+        || !repeats.is_int()
+        || ![start, stop, step].into_iter().all(|v| v.is_int() || v.is_none())
+    {
+        return false;
+    }
+    let step = if step.is_none() { 1 } else { step.as_int() as isize };
+    if step == 0 {
+        return false;
+    }
+    let start = if start.is_none() {
+        if step < 0 { isize::MAX } else { 0 }
+    } else {
+        start.as_int() as isize
+    };
+    let stop = if stop.is_none() {
+        if step < 0 { isize::MIN } else { isize::MAX }
+    } else {
+        stop.as_int() as isize
+    };
+    let old = len(list);
+    let (mut index, _, step, count) = slice::normalize(start, stop, step, old);
+    if repeats.as_int().max(0) as usize != count {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+
+    let items = list.items.get();
+    if holes::has_holes(list) {
+        for _ in 0..count {
+            let slot = index as usize;
+            holes::publish(list, slot);
+            // SAFETY: normalization places every element of the slice in bounds.
+            unsafe { items.add(slot).write(value) };
+            index = index.wrapping_add(step);
+        }
+    } else {
+        for _ in 0..count {
+            // SAFETY: normalization places every element of the slice in bounds.
+            unsafe { items.add(index as usize).write(value) };
+            index = index.wrapping_add(step);
+        }
+    }
+    changed(list);
+    true
 }
 
 /// Assigns an item or any contiguous/extended slice.
@@ -2528,11 +2613,29 @@ fn iadd_method(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
 }
 fn mul_method(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
-    if count <= 0 {
+    repeat(rt, receiver(this), count)
+}
+
+/// Allocates a new exact list containing `count` copies of `source`.
+pub fn repeat(rt: &mut Rt, source: Gc<List>, count: isize) -> PyResult<Value> {
+    let length = len(source);
+    if count <= 0 || length == 0 {
         return Ok(empty(rt)?.value(rt));
     }
-    let source = receiver(this);
-    let total = len(source)
+    if length == 1 {
+        let total = count as usize;
+        let out = with_capacity(rt, total)?;
+        // SAFETY: source has one initialized item and the new, distinct list has room.
+        unsafe {
+            let value = source.items.get().read();
+            let items = out.items.get().cast::<core::mem::MaybeUninit<Value>>();
+            core::slice::from_raw_parts_mut(items, total).fill(core::mem::MaybeUninit::new(value));
+        }
+        out.len.set(total);
+        // The owner was allocated last and cannot have been promoted.
+        return Ok(out.value(rt));
+    }
+    let total = length
         .checked_mul(count as usize)
         .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     let out = with_capacity(rt, total)?;
