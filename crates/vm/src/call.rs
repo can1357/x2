@@ -235,10 +235,6 @@ impl RepeatedJsCall {
         Self { callable, entry: None }
     }
 
-    pub(crate) const fn callable(&self) -> Value {
-        self.callable
-    }
-
     pub(crate) fn call(&mut self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         let vm = crate::js_runtime::vm_of(rt);
         if let Some(function) = Gc::<Function>::exact(self.callable)

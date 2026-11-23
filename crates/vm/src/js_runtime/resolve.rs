@@ -800,8 +800,6 @@ fn load_main_field(dir: &str, field: &str, extensions: &[&str]) -> Option<String
 pub(crate) struct Package {
     /// `name`.
     pub(crate) name: Option<String>,
-    /// `type` (`module` or `commonjs`).
-    pub(crate) module_type: Option<String>,
     /// `exports`, when present and not `undefined`-like.
     exports: Option<Json>,
     /// `imports`.
@@ -832,7 +830,6 @@ pub(crate) fn package_json(dir: &str) -> Option<Arc<Package>> {
             };
             Arc::new(Package {
                 name: text("name"),
-                module_type: text("type"),
                 exports: json.get("exports").cloned(),
                 imports: json.get("imports").cloned(),
                 main_fields: MAIN_FIELDS
