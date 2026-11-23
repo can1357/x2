@@ -215,11 +215,12 @@ impl JsxOptions {
     }
 }
 
-/// Compiles `TypeScript` or `JavaScript` source text, read from `filename`, into a verified
-/// module `CodeUnit`.
+/// Compiles `TypeScript` or `JavaScript` source text, read from `filename`, into a module
+/// `CodeUnit`.
 ///
-/// The unit and all its nested units pass `compiler::verify`; a unit that does not is a
-/// code generator bug, reported as a `CompileError` rather than handed to the runtime.
+/// Debug builds check that the unit and all its nested units pass `compiler::verify`;
+/// release builds leave the verifier to the code cache's write path, as the Python compiler
+/// does.
 pub fn compile(
     source: &str,
     filename: &str,
@@ -231,13 +232,20 @@ pub fn compile(
     verified(unit)
 }
 
-/// `unit` once it passes `compiler::verify`; a failure is a code generator bug.
+/// `unit`, checked by `compiler::verify` in debug builds: a failure is a code generator bug,
+/// reported as a `CompileError` rather than handed to the runtime.
+///
+/// Release builds skip it, as Python's `driver::compile` does: the verifier would cost
+/// several percent of every compile, and a unit is verified where it outlives the process,
+/// before the code cache writes it (`vm::source`) or a build embeds it.
 fn verified(unit: compiler::CodeUnit) -> Result<compiler::CodeUnit, CompileError> {
-    compiler::verify(&unit).map_err(|error| CompileError {
-        message: format!("internal compiler error: invalid bytecode: {error}").into(),
-        line: 1,
-        column: 1,
-    })?;
+    if cfg!(debug_assertions) {
+        compiler::verify(&unit).map_err(|error| CompileError {
+            message: format!("internal compiler error: invalid bytecode: {error}").into(),
+            line: 1,
+            column: 1,
+        })?;
+    }
     Ok(unit)
 }
 
