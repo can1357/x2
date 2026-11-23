@@ -86,6 +86,25 @@ impl<'a> StaticObject<'a> {
     }
 }
 
+/// Whether `expr` always evaluates to a string primitive (or throws), so a template's
+/// `ToString` of it is the value itself: string literals, untagged templates, `typeof`, a
+/// `+` with such an operand (it concatenates whatever the other side is), the last of a
+/// sequence, and a choice between such values.
+fn always_string(expr: &Expr) -> bool {
+    match expr {
+        Expr::Str(..) | Expr::Template { tag: None, .. } => true,
+        Expr::Unary { op: UnaryOp::Typeof, .. } => true,
+        Expr::Binary { op: BinaryOp::Add, left, right, .. } => {
+            always_string(left) || always_string(right)
+        }
+        Expr::Conditional { consequent, alternate, .. } => {
+            always_string(consequent) && always_string(alternate)
+        }
+        Expr::Sequence(items, _) => items.last().is_some_and(always_string),
+        _ => false,
+    }
+}
+
 /// The special literal prototype setter is a colon property, never a shorthand or method.
 fn is_proto_property(prop: &ObjectProp) -> bool {
     matches!(prop, ObjectProp::KeyValue {
@@ -1762,6 +1781,7 @@ impl<'a> Cx<'a> {
         match parts.as_slice() {
             [] => self.load_str(dst, ""),
             [Part::Text(text)] => self.load_const(dst, Constant::Str((*text).clone())),
+            [Part::Value(expr)] if always_string(expr) => self.expr_to(expr, dst),
             [Part::Value(expr)] => {
                 let value = self.expr(expr);
                 self.e()
@@ -1774,6 +1794,7 @@ impl<'a> Cx<'a> {
                     let slot = block.offset(index as u32);
                     match part {
                         Part::Text(text) => self.load_const(slot, Constant::Str((*text).clone())),
+                        Part::Value(expr) if always_string(expr) => self.expr_to(expr, slot),
                         Part::Value(expr) => {
                             let value = self.expr(expr);
                             self.e()

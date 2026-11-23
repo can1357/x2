@@ -619,14 +619,21 @@ fn plan_call(
         },
         Window::SelfArg => {
             let receiver_type = receiver_type?;
-            let Some(NativeEntry::Unbound {
-                def,
-                owner: defining,
-            }) = descr::native_entry(callee)
-            else {
-                return None;
-            };
             let version = receiver_type.version.get();
+            let (def, defining) = match descr::native_entry(callee) {
+                Some(NativeEntry::Unbound { def, owner }) => (def, owner),
+                // A JavaScript prototype method (`"a".padStart(8)`): a builtin function that
+                // takes the receiver as its first argument and converts it itself. Its
+                // identity and the receiver's exact type are the guards; the hit calls its
+                // body directly with the window, receiver first.
+                Some(NativeEntry::Bound { bound, .. })
+                    if long_lived_receiver(bound) && js_runtime::native_takes_this(callee) =>
+                {
+                    return (version != 0)
+                        .then(|| Plan::new(Op::CALL_METHOD_NATIVE, version, window as u32, callee));
+                }
+                _ => return None,
+            };
             // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there); a
             // `SelfArg` window's `nargs` counts the receiver.
             let append = if list::is_append(def, defining) && nargs == 2 {

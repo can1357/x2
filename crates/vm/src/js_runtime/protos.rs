@@ -1774,11 +1774,25 @@ fn string_repeat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// `padStart`/`padEnd`.
 fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
-    let text = this_str(rt, args)?;
+    let text = match Gc::<Str>::exact(args[0]) {
+        Some(text) => text,
+        None => this_str(rt, args)?,
+    };
     let current = string::utf16_len(text);
-    let target = to_integer(rt, arg(args, 1))? as usize;
+    let target = match arg(args, 1) {
+        length if length.is_int() => usize::try_from(length.as_int()).unwrap_or(0),
+        length => to_integer(rt, length)? as usize,
+    };
     if target <= current { return Ok(text.value(rt)); }
-    let fill = if arg(args, 2).is_undefined() { super::name(rt, " ")? } else { js_to_string(rt, args[2])? };
+    let filler = arg(args, 2);
+    if filler.is_undefined() {
+        // The default filler is one space: no string to make or look up for Latin-1 text.
+        if target > 1 << 29 { return Err(range_error(rt, "Invalid string length")); }
+        if let Some(bytes) = string::narrow_units(&text) {
+            return string::padded_latin1(rt, bytes, b" ", target - current, at_start);
+        }
+    }
+    let fill = if filler.is_undefined() { super::name(rt, " ")? } else { js_to_string(rt, filler)? };
     let fill = Gc::<Str>::exact(fill).expect("ToString returns a string");
     if string::len(fill) == 0 { return Ok(text.value(rt)); }
     if target > 1 << 29 { return Err(range_error(rt, "Invalid string length")); }

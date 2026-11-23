@@ -40,7 +40,7 @@ use compiler::opflags::{
     JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV, JS_OP_GE,
     JS_OP_GT, JS_OP_LE, JS_OP_LT, JS_OP_MOD, JS_OP_MUL, JS_OP_PREPARE_KEY, JS_OP_SEQ, JS_OP_SHL,
     JS_OP_SHR, JS_OP_SNE, JS_OP_SUB, JS_OP_USHR, JS_UNARY_BITNOT, JS_UNARY_BOOL, JS_UNARY_DEC,
-    JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TONUMERIC,
+    JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TONUMERIC, JS_UNARY_TOSTRING,
 };
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
@@ -206,6 +206,8 @@ pub fn fast_unary(op: u32, value: Value) -> Option<Value> {
     match op {
         JS_UNARY_NOT => return Some(Value::from_bool(!js_runtime::js_truthy(value))),
         JS_UNARY_BOOL => return Some(Value::from_bool(js_runtime::js_truthy(value))),
+        // `ToString` of a string is the string itself (a template's string field).
+        JS_UNARY_TOSTRING if value.is_str() => return Some(value),
         _ => {}
     }
     if value.is_int() {
@@ -325,6 +327,18 @@ unsafe extern "C" fn unary_slow(th: *mut Thread, op: u32, value: Value) -> u64 {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
     to_abi(js_runtime::js_unary_slow(vm, op, value))
+}
+
+/// `ToString` of an int (`JS_UNARY` with `TOSTRING`): its digits written straight into a new
+/// string, without the generic conversion's dispatch.
+///
+/// # Safety
+/// As [`binop_slow`].
+#[inline(never)]
+unsafe extern "C" fn int_to_string(th: *mut Thread, value: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(string::from_i64(rt, value))
 }
 
 /// Trains an attribute site before generic semantics run. Inspection cannot re-enter JS
@@ -690,6 +704,8 @@ pub unsafe fn JS_UNARY(st: &mut St, o: impl Operands) -> Ctl {
     }
     let result = if let Some(result) = fast_unary(op, value) {
         result
+    } else if op == JS_UNARY_TOSTRING && value.is_int() {
+        slow!(st, o, int_to_string(st.th, value.as_int()))
     } else {
         slow!(st, o, unary_slow(st.th, op, value))
     };
