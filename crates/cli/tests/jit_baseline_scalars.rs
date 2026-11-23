@@ -24,7 +24,9 @@ nan = float('nan')
 text = ''.join(['界', '文'])
 for _ in range(64):
     a = divs(5.5, -2), divs(-0.0, 3), divs(8.0, -2), divs(-1, 2.5)
-    b = [truth(x) for x in (nan, -0.0, '', text, {}, {'x': 1})]
+    # dict(x=1), not a literal: a literal's values live inline behind its frozen template,
+    # whose length the template leaves to the generic path.
+    b = [truth(x) for x in (nan, -0.0, '', text, {}, dict(x=1))]
     c = cmp(nan, 0), cmp(2**100+1, float(2**100)), cmp(text, '界文'), cmp(True, 1)
     d = edges(-(2**46)), edges(3)
     e = member('a', {'a': 1}), member('a', {'b': 2})

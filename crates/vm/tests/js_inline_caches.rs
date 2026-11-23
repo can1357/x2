@@ -72,7 +72,9 @@ fn js_shaped_overwrites_and_dynamic_keys_do_not_bypass_watchers() {
         roots.set(5, element.value(&vm.rt));
         let misses_before = [SiteKind::Attr, SiteKind::Item]
             .map(|kind| vm.cache_stats().unwrap().kinds[kind as usize].misses);
-        for _ in 0..12 {
+        // A cold site runs canonically twice before it specialises (deferred quickening), so 14
+        // calls leave at least ten cached executions.
+        for _ in 0..14 {
             assert_eq!(invoke(vm, member, &[first, int(29)], &[]), Ok(int(29)));
             assert_eq!(invoke(vm, element, &[second, x, int(30)], &[]), Ok(int(30)));
         }

@@ -282,8 +282,9 @@ fn python_starred_unpacking_traces() {
 fn javascript_bigint_words_stay_in_traces() {
     let program = data!("jit_shape_bigint_words.js");
     same_everywhere(program, "63 599 true false\n9223372036854776157 349 1\n300 true -721\n");
+    // The IR dump numbers static helpers (`call:N`); the asm listing names their calls.
     let (listing, log) = run(
-        &["--jit=on", "--baseline=off", "--jit-dump=ir,trace"],
+        &["--jit=on", "--baseline=off", "--jit-dump=ir,asm,trace"],
         program,
     );
     for operation in [" MULOV ", " NEWBIGINT ", "js_bigint_binary", "js_bigint_compare"] {
