@@ -132,8 +132,8 @@ fn run(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// `builtin(specifier)`: the `default` export of the built-in library module `specifier`
-/// (`node:fs`, `bun:ffi`), what `require` returns for it.
+/// `builtin(specifier)`: what `require` returns for the built-in library module `specifier`
+/// (`node:fs`, `bun:ffi`): its `default` export, or its namespace when it has none.
 fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(specifier) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
         return Err(type_error(rt, "builtin() needs a module specifier"));
@@ -141,7 +141,7 @@ fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let module = library::load(vm, &specifier)?;
     let key = name(&mut vm.rt, "default")?;
-    attribute::getattr(&mut vm.rt, module, key)
+    Ok(attribute::getattr_opt(&mut vm.rt, module, key)?.unwrap_or(module))
 }
 
 /// `has(specifier)`: whether the library has the built-in module `specifier`.
