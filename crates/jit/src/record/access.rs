@@ -1925,7 +1925,7 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     }
     let receiver = guard_dict(rec, insn.b, dict)?;
-    if let Some((at, _, _)) = first_probe(
+    if let Some((at, _, observed)) = first_probe(
         rec,
         dict,
         receiver,
@@ -1933,7 +1933,7 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         (!constant).then_some(insn.c),
         false,
     )? {
-        let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        let value = dict_entry_load(rec, at, observed)?;
         rec.set(insn.a, value);
         return Ok(());
     }
@@ -2257,7 +2257,7 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     {
         // Re-emitting the probe lets the memory optimiser reuse the load's address/key
         // guard, but only if no intervening call/store could have invalidated them.
-        return store_entry(rec, insn, receiver, found, value);
+        return store_entry(rec, receiver, found, value);
     }
     let key = key_operand(rec, insn, key, constant)?;
     let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
@@ -2328,6 +2328,19 @@ fn versioned_str_entry(
     Ok(Some((at, entry, previous)))
 }
 
+/// Loads a dict entry value word at `at` (`AREF`), typed and guarded as `int`/`flt` when
+/// the recorded value `observed` is one so forwarded stores keep typed loop PHIs.
+fn dict_entry_load(rec: &mut Recorder, at: IrRef, observed: Value) -> RecResult<IrRef> {
+    let ty = if observed.is_int() {
+        IrType::INT.guarded()
+    } else if observed.is_float() {
+        IrType::FLT.guarded()
+    } else {
+        IrType::VAL
+    };
+    rec.emit(IrOp::ALOAD, ty, at.0, 0)
+}
+
 /// A `JavaScript` own-property read of the exact dict in slot `slot` (`dict`) at the key `key`
 /// (an exact `str`, present at recording): the constant `key`, or slot `key_slot` guarded
 /// `str` (a key of another type would be converted to a string by the runtime). Constant-key
@@ -2343,11 +2356,11 @@ pub(super) fn dict_own_get(
     let receiver = guard_dict(rec, slot, dict)?;
     if let Some(key_slot) = key_slot {
         rec.get(key_slot)?;
-    } else if let Some((at, _, _)) = versioned_str_entry(rec, dict, receiver, key)? {
-        return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0);
+    } else if let Some((at, _, observed)) = versioned_str_entry(rec, dict, receiver, key)? {
+        return dict_entry_load(rec, at, observed);
     }
-    if let Some((at, _, _)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
-        return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0);
+    if let Some((at, _, observed)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
+        return dict_entry_load(rec, at, observed);
     }
     let key = match key_slot {
         Some(key_slot) => value_ref(rec, key_slot)?,
@@ -2362,8 +2375,8 @@ pub(super) fn dict_own_get(
 /// A `JavaScript` own-property store of register A of `insn` into the exact dict in slot
 /// `slot` (`dict`) at the key `key` (an exact `str`): the constant `key`, or slot `key_slot`
 /// guarded `str`. An existing entry is overwritten inline (via `dict.keys_version` for
-/// constant keys, or `DPROBE` for dynamic keys, plus `ASTORE`, the mutation count and the
-/// barrier); otherwise the `dict_set` helper, guarded not `MISSING`.
+/// constant keys, or `DPROBE` for dynamic keys, plus `ASTORE` and the barrier); otherwise
+/// the `dict_set` helper, guarded not `MISSING`.
 pub(super) fn dict_own_set(
     rec: &mut Recorder,
     insn: &Insn,
@@ -2383,10 +2396,10 @@ pub(super) fn dict_own_set(
         if key_slot.is_none()
             && let Some(found) = versioned_str_entry(rec, dict, receiver, key)?
         {
-            return store_entry(rec, insn, receiver, found, value);
+            return store_entry(rec, receiver, found, value);
         }
         if let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
-            return store_entry(rec, insn, receiver, found, value);
+            return store_entry(rec, receiver, found, value);
         }
     }
     let key = match key_slot {
@@ -2398,40 +2411,19 @@ pub(super) fn dict_own_set(
     rec.guard(IrOp::NE, result, missing)
 }
 
-/// Stores `value` (register A of `insn`, a plain ref) into the dict entry `entry` of
-/// `receiver` whose value word is at `at` and held `previous` at recording: the value
-/// guarded different (same bits store nothing and bump nothing), the mutation count bumped,
-/// the barrier.
+/// Stores `value` (a plain ref: never a lazy import) into the live, unwatched dict entry
+/// `entry` of `receiver` whose value word is at `at`, followed by the indexed write barrier.
+///
+/// In-place value overwrites do not change `dict.keys_version` or `dict.mutations`
+/// (`objects::dict::locate` checks the entry's value bits directly after reentrant equality).
+/// Keeping `value` unboxed preserves typed store-to-load forwarding and avoids boxed PHIs.
 fn store_entry(
     rec: &mut Recorder,
-    insn: &Insn,
     receiver: IrRef,
-    (at, entry, previous): (IrRef, IrRef, Value),
+    (at, entry, _previous): (IrRef, IrRef, Value),
     value: IrRef,
 ) -> RecResult<()> {
-    let before = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
-    let value = rec.boxed(value)?;
-    if previous == rec.value(insn.a) {
-        // Same bits: don't bump the epoch (a reentrant key comparison observes it).
-        return rec.guard(IrOp::EQ, before, value);
-    }
-    rec.guard(IrOp::NE, before, value)?;
     rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
-    let count = rec.emit(
-        IrOp::FLOAD,
-        IrType::I64,
-        receiver.0,
-        Field::DictMutations as u16,
-    )?;
-    let one = ki64(rec, 1)?;
-    let bumped = rec.emit(IrOp::ADD, IrType::I64, count.0, one.0)?;
-    let field = rec.emit(
-        IrOp::FREF,
-        IrType::PTR,
-        receiver.0,
-        Field::DictMutations as u16,
-    )?;
-    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, bumped.0)?;
     item_barrier(rec, receiver, entry, value)
 }
 

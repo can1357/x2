@@ -614,7 +614,12 @@ fn locate(rt: &mut Rt, dict: Gc<Dict>, key: Value, hash: i64) -> PyResult<Locati
                     }
                     if dict.entry_hash(rt, entry) == hash {
                         let equal = compare::eq(rt, entry.key, key)?;
-                        if dict.mutations.get() != epoch {
+                        // Structural changes bump `mutations`. In-place value overwrites do
+                        // not: restart when this entry's value bits changed during equality,
+                        // matching the previous epoch semantics without restarting on identical
+                        // writes.
+                        if dict.mutations.get() != epoch || entry_value(dict, index) != entry.value
+                        {
                             continue 'restart;
                         }
                         if equal {
@@ -1212,7 +1217,6 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
         if value.is_heap() {
             rt.barrier_range(dict, dict.entries_len.get(), index..index + 1);
         }
-        dict.mutations.set(dict.mutations.get().wrapping_add(1));
     }
 }
 
@@ -1565,7 +1569,6 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
         }
         // SAFETY: as above; the caller's barrier test makes the barrier a no-op.
         unsafe { slot.write(value) };
-        dict.mutations.set(dict.mutations.get().wrapping_add(1));
     }
     true
 }
