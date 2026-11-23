@@ -141,7 +141,7 @@ fn is_binary_operator(kind: &TokenKind) -> bool {
         || kind.is_ident_named("satisfies")
 }
 
-impl Parser {
+impl Parser<'_> {
     // ── Annotations ─────────────────────────────────────────────────────────
 
     /// Consumes `: Type`, returning the hint a bare keyword type gives.

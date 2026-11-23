@@ -61,6 +61,7 @@ pub fn parse_with_jsx(
         body,
         is_module: mode == Mode::Module,
         uses_import_meta: parser.import_meta,
+        has_export: parser.has_export,
     })
 }
 
@@ -93,8 +94,8 @@ struct Checkpoint {
 }
 
 /// The parser state.
-struct Parser {
-    tokens: Vec<Token>,
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
     pos: usize,
     mode: Mode,
     dialect: Dialect,
@@ -135,12 +136,13 @@ struct Parser {
     import_aliases: Vec<u32>,
     /// Whether an `import.meta` expression was parsed.
     import_meta: bool,
+    has_export: bool,
     /// How JSX lowers, in a JSX file.
     jsx: Option<jsx::JsxState>,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>, mode: Mode, dialect: Dialect) -> Self {
+impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token<'a>>, mode: Mode, dialect: Dialect) -> Self {
         Self {
             tokens,
             pos: 0,
@@ -162,6 +164,7 @@ impl Parser {
             value_refs: Vec::new(),
             import_aliases: Vec::new(),
             import_meta: false,
+            has_export: false,
             jsx: None,
         }
     }
@@ -169,6 +172,7 @@ impl Parser {
     fn parse_program_body(&mut self) -> PResult<Vec<Stmt>> {
         let mut body = Vec::new();
         while !self.at(&TokenKind::Eof) {
+            self.has_export |= self.at(&TokenKind::Export);
             if let Some(stmt) = self.parse_stmt_list_item()? {
                 body.push(stmt);
             }
@@ -181,22 +185,22 @@ impl Parser {
     // ── Token access ────────────────────────────────────────────────────────
 
     /// The token `n` places ahead (the final `Eof` past the end).
-    fn nth(&self, n: usize) -> &Token {
+    fn nth(&self, n: usize) -> &Token<'a> {
         &self.tokens[(self.pos + n).min(self.tokens.len() - 1)]
     }
 
     /// The current token.
-    fn current(&self) -> &Token {
+    fn current(&self) -> &Token<'a> {
         self.nth(0)
     }
 
     /// The current token's kind.
-    fn peek(&self) -> &TokenKind {
+    fn peek(&self) -> &TokenKind<'a> {
         &self.current().kind
     }
 
     /// The kind of the token `n` places ahead.
-    fn peek_nth(&self, n: usize) -> &TokenKind {
+    fn peek_nth(&self, n: usize) -> &TokenKind<'a> {
         &self.nth(n).kind
     }
 
@@ -281,7 +285,7 @@ impl Parser {
 
     /// The compound `>` operator starting at the current token (see
     /// [`token::glue_greater`]).
-    fn glue_greater(&self) -> Option<(TokenKind, usize)> {
+    fn glue_greater(&self) -> Option<(TokenKind<'static>, usize)> {
         token::glue_greater(&self.tokens[self.pos..])
     }
 
@@ -414,7 +418,7 @@ impl Parser {
     fn binding_ident(&mut self) -> PResult<(Box<str>, Span)> {
         let span = self.span();
         let name: Box<str> = match self.peek() {
-            TokenKind::Ident(name) => name.clone(),
+            TokenKind::Ident(name) => Box::from(name.as_ref()),
             TokenKind::Await if !self.in_async && self.mode == Mode::Script => "await".into(),
             TokenKind::Await | TokenKind::Yield => {
                 return Err(self.error_here(format!(

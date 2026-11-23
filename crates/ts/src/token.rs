@@ -28,6 +28,7 @@
 //!   attribute strings ([`TokenKind::Str`]), `/`, `>`, [`TokenKind::JsxText`] children,
 //!   and the ordinary tokens of each `{…}` expression container between `{` and `}`.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use frontend::ast::PyString;
@@ -74,9 +75,9 @@ impl Span {
 
 /// One lexed token.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Token {
+pub struct Token<'a> {
     /// What the token is, with its decoded payload.
-    pub kind: TokenKind,
+    pub kind: TokenKind<'a>,
     /// Where the token's source text lies.
     pub span: Span,
     /// Whether a line terminator (including one inside a multi-line comment)
@@ -100,7 +101,7 @@ pub struct TemplateChunk {
 
 /// The kind of a [`Token`] together with its decoded payload.
 #[derive(Clone, Debug, PartialEq)]
-pub enum TokenKind {
+pub enum TokenKind<'a> {
     // ── Literals ────────────────────────────────────────────────────────────
     /// A numeric literal whose value is an integer in `0..=2^53 - 1`
     /// (`Number.MAX_SAFE_INTEGER`), whatever its spelling: `42`, `0x2a`, `0b101`,
@@ -134,9 +135,9 @@ pub enum TokenKind {
 
     // ── Names ───────────────────────────────────────────────────────────────
     /// An identifier, with `\u` escapes decoded. Also every contextual keyword.
-    Ident(Box<str>),
+    Ident(Cow<'a, str>),
     /// A private name `#name`; the payload omits the `#`.
-    PrivateIdent(Box<str>),
+    PrivateIdent(Cow<'a, str>),
 
     // ── Reserved words ──────────────────────────────────────────────────────
     /// `await`
@@ -339,7 +340,7 @@ pub enum TokenKind {
     JsxTagStart,
     /// A name inside a JSX tag: the tag name or one part of a member tag (`A.B`), or an
     /// attribute name. It may contain `-` and one `ns:` prefix (`data-x`, `xlink:href`).
-    JsxName(Box<str>),
+    JsxName(Cow<'a, str>),
     /// The text between JSX tags and expression containers, with entities decoded and
     /// line breaks collapsed as Babel does; never empty.
     JsxText(PyString),
@@ -389,7 +390,7 @@ pub fn is_contextual_keyword(name: &str) -> bool {
     CONTEXTUAL_KEYWORDS.contains(&name)
 }
 
-impl TokenKind {
+impl TokenKind<'_> {
     /// The reserved-word token spelled `text`, if `text` is a reserved word.
     ///
     /// Contextual keywords return `None`: they lex as [`TokenKind::Ident`].
@@ -615,7 +616,7 @@ impl TokenKind {
 /// is not a `>`. Tokens are adjacent when no byte separates them
 /// (`next.span.start == prev.span.end`), so `a > > b` stays two `>`s.
 /// The parser calls this wherever a binary or assignment operator may appear.
-pub fn glue_greater(tokens: &[Token]) -> Option<(TokenKind, usize)> {
+pub fn glue_greater(tokens: &[Token<'_>]) -> Option<(TokenKind<'static>, usize)> {
     let first = tokens.first()?;
     if first.kind != TokenKind::Gt {
         return None;
@@ -641,7 +642,7 @@ pub fn glue_greater(tokens: &[Token]) -> Option<(TokenKind, usize)> {
     Some((kind, count + usize::from(assign)))
 }
 
-impl fmt::Display for TokenKind {
+impl fmt::Display for TokenKind<'_> {
     /// How error messages name the token: ``"`{`"``, ``"`class`"``,
     /// ``"identifier `foo`"``, `"number"`, `"end of input"`, ….
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -16,6 +16,7 @@
 //! `@jsx`, `@jsxFrag`, `@jsxRuntime` and `@jsxImportSource` pragmas of every comment are
 //! collected on the way ([`JsxPragmas`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::IntErrorKind;
 
@@ -35,7 +36,7 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 ///
 /// A leading byte order mark and a `#!` hashbang line are skipped. Spans are byte
 /// offsets into `source` with 1-based lines and `char` columns.
-pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
+pub fn lex(source: &str) -> Result<Vec<Token<'_>>, CompileError> {
     if u32::try_from(source.len()).is_err() {
         return Err(CompileError {
             message: "source file is too large".into(),
@@ -50,9 +51,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
 
 /// The tokens of a JSX file and what the lexer learned about its JSX on the way.
 #[derive(Debug)]
-pub struct Lexed {
+pub struct Lexed<'a> {
     /// The tokens, ending with exactly one [`TokenKind::Eof`].
-    pub tokens: Vec<Token>,
+    pub tokens: Vec<Token<'a>>,
     /// For each `<` (by byte offset) where an expression could start that did not lex as
     /// a JSX element, why not.
     pub jsx_failures: HashMap<u32, CompileError>,
@@ -137,7 +138,7 @@ fn pragma_arg(text: &str, multi_line: bool) -> Option<&str> {
 /// that is the first failed element; in `TypeScript`, where a type parameter list in a
 /// type also fails (running into the end of the file), the first one that failed for
 /// another reason, else the last one.
-pub fn lex_jsx(source: &str, typescript: bool) -> Result<Lexed, CompileError> {
+pub fn lex_jsx(source: &str, typescript: bool) -> Result<Lexed<'_>, CompileError> {
     if u32::try_from(source.len()).is_err() {
         return Err(CompileError {
             message: "source file is too large".into(),
@@ -202,7 +203,7 @@ struct Lexer<'a> {
     newline_before: bool,
     /// The open template substitutions and JSX expression containers, innermost last.
     brace_scopes: Vec<BraceScope>,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'a>>,
     /// Whether `<` may start a JSX element ([`lex_jsx`]).
     jsx: bool,
     /// Whether the JSX file is `TypeScript` (`.tsx`).
@@ -278,36 +279,36 @@ impl StrBuilder {
     }
 }
 
-/// The value of `digits` (ASCII digits of a power-of-two `radix`, no separators),
+/// The value of `digits` (ASCII digits and separators of a power-of-two `radix`),
 /// rounded to the nearest `f64`.
 fn power_of_two_radix_value(digits: &[u8], radix: u32) -> f64 {
     let bits_per_digit = radix.trailing_zeros();
-    let mut bits: Vec<bool> = Vec::with_capacity(digits.len() * bits_per_digit as usize);
+    let mut mantissa = 0u64;
+    let mut bits = 0u32;
+    let mut extra_bits = 0u32;
+    let mut sticky = false;
     for &byte in digits {
+        if byte == b'_' {
+            continue;
+        }
         let digit = char::from(byte).to_digit(radix).unwrap_or(0);
-        for shift in (0..bits_per_digit).rev() {
-            bits.push((digit >> shift) & 1 == 1);
+        let width = if bits == 0 { u32::BITS - digit.leading_zeros() } else { bits_per_digit };
+        let take = width.min(64 - bits);
+        let remaining = width - take;
+        mantissa = (mantissa << take) | u64::from(digit >> remaining);
+        bits += take;
+        extra_bits += remaining;
+        sticky |= digit & ((1 << remaining) - 1) != 0;
+        if extra_bits > 1023 {
+            return f64::INFINITY;
         }
     }
-    let first_one = bits.iter().position(|&bit| bit).unwrap_or(bits.len());
-    let bits = &bits[first_one..];
-    let fold = |acc: u64, &bit: &bool| (acc << 1) | u64::from(bit);
-    if bits.len() <= 64 {
-        return bits.iter().fold(0, fold) as f64;
-    }
-    // Keep the top 64 bits plus a sticky bit: rounding that to 53 bits is exact
-    // round-to-nearest-even of the whole value.
-    let (top, rest) = bits.split_at(64);
-    let mantissa = top.iter().fold(0, fold) | u64::from(rest.iter().any(|&bit| bit));
-    let exponent = rest.len();
-    if exponent > 1023 {
-        return f64::INFINITY;
-    }
-    mantissa as f64 * f64::from_bits((exponent as u64 + 1023) << 52)
+    // The top 64 bits and a sticky bit suffice to round exactly to 53 bits.
+    (mantissa | u64::from(sticky)) as f64 * f64::from_bits((u64::from(extra_bits) + 1023) << 52)
 }
 
 /// The token kind of a numeric literal's value.
-fn number_kind(value: f64) -> TokenKind {
+fn number_kind(value: f64) -> TokenKind<'static> {
     if value.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&value) {
         TokenKind::Int(value as i64)
     } else {
@@ -525,7 +526,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek(&self) -> Option<char> {
-        self.rest().chars().next()
+        match self.src.as_bytes().get(self.pos).copied()? {
+            byte if byte.is_ascii() => Some(char::from(byte)),
+            _ => self.rest().chars().next(),
+        }
     }
 
     fn byte_at(&self, offset: usize) -> u8 {
@@ -569,7 +573,7 @@ impl<'a> Lexer<'a> {
         CompileError::at(message, self.span_from(start))
     }
 
-    fn push(&mut self, kind: TokenKind, start: Mark) {
+    fn push(&mut self, kind: TokenKind<'a>, start: Mark) {
         let span = self.span_from(start);
         let has_newline_before = std::mem::take(&mut self.newline_before);
         self.tokens.push(Token {
@@ -582,13 +586,20 @@ impl<'a> Lexer<'a> {
     // ── Trivia ──────────────────────────────────────────────────────────────
 
     fn skip_trivia(&mut self) -> Result<(), CompileError> {
-        while let Some(c) = self.peek() {
-            match c {
-                c if is_line_terminator(c) => {
+        loop {
+            match self.byte_at(0) {
+                b' ' | b'\t' | 0x0b | 0x0c => {
+                    let start = self.pos;
+                    while matches!(self.byte_at(0), b' ' | b'\t' | 0x0b | 0x0c) {
+                        self.pos += 1;
+                    }
+                    self.col += (self.pos - start) as u32;
+                }
+                b'\r' | b'\n' => {
                     self.newline_before = true;
                     self.bump();
                 }
-                '/' if self.byte_at(1) == b'/' => {
+                b'/' if self.byte_at(1) == b'/' => {
                     self.bump_n(2);
                     let text_start = self.pos;
                     while self.peek().is_some_and(|c| !is_line_terminator(c)) {
@@ -596,7 +607,7 @@ impl<'a> Lexer<'a> {
                     }
                     self.scan_pragmas(text_start, false);
                 }
-                '/' if self.byte_at(1) == b'*' => {
+                b'/' if self.byte_at(1) == b'*' => {
                     let start = self.mark();
                     self.bump_n(2);
                     let text_start = self.pos;
@@ -617,10 +628,12 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                '\u{feff}' => {
-                    self.bump();
-                }
-                c if c.is_whitespace() => {
+                0x80..=0xff => {
+                    let c = self.peek().expect("UTF-8 character at the cursor");
+                    if !c.is_whitespace() && c != '\u{feff}' {
+                        break;
+                    }
+                    self.newline_before |= is_line_terminator(c);
                     self.bump();
                 }
                 _ => break,
@@ -651,7 +664,7 @@ impl<'a> Lexer<'a> {
 
     // ── Tokens ──────────────────────────────────────────────────────────────
 
-    fn scan_token(&mut self, c: char, start: Mark) -> Result<TokenKind, CompileError> {
+    fn scan_token(&mut self, c: char, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         match c {
             '0'..='9' => self.scan_number(start),
             '.' if self.byte_at(1).is_ascii_digit() => self.scan_number(start),
@@ -706,7 +719,7 @@ impl<'a> Lexer<'a> {
         last.kind.allows_regex_after() && !property_name
     }
 
-    fn scan_punctuator(&mut self, c: u8, start: Mark) -> Result<TokenKind, CompileError> {
+    fn scan_punctuator(&mut self, c: u8, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         use TokenKind::*;
         let b1 = self.byte_at(1);
         let b2 = self.byte_at(2);
@@ -804,7 +817,7 @@ impl<'a> Lexer<'a> {
 
     // ── Identifiers ─────────────────────────────────────────────────────────
 
-    fn scan_identifier(&mut self, start: Mark) -> Result<TokenKind, CompileError> {
+    fn scan_identifier(&mut self, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         let (name, escaped) = self.scan_identifier_name(start)?;
         match TokenKind::keyword_from_str(&name) {
             Some(_) if escaped => Err(self.error(
@@ -818,11 +831,21 @@ impl<'a> Lexer<'a> {
 
     /// Scans an `IdentifierName` (with `\u` escapes decoded); returns it and whether
     /// it contained an escape.
-    fn scan_identifier_name(&mut self, start: Mark) -> Result<(Box<str>, bool), CompileError> {
+    fn scan_identifier_name(&mut self, start: Mark) -> Result<(Cow<'a, str>, bool), CompileError> {
         let src = self.src;
         let begin = self.pos;
+        if matches!(self.byte_at(0), b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_') {
+            self.pos += 1;
+            while matches!(self.byte_at(0), b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'$' | b'_') {
+                self.pos += 1;
+            }
+            self.col += (self.pos - begin) as u32;
+            if self.byte_at(0).is_ascii() && self.byte_at(0) != b'\\' {
+                return Ok((Cow::Borrowed(&src[begin..self.pos]), false));
+            }
+        }
         let mut decoded: Option<String> = None;
-        let mut first = true;
+        let mut first = self.pos == begin;
         while let Some(c) = self.peek() {
             if c == '\\' {
                 let text = decoded.get_or_insert_with(|| src[begin..self.pos].to_owned());
@@ -855,14 +878,14 @@ impl<'a> Lexer<'a> {
             return Err(self.error("expected identifier", start));
         }
         Ok(match decoded {
-            Some(text) => (text.into_boxed_str(), true),
-            None => (src[begin..self.pos].into(), false),
+            Some(text) => (Cow::Owned(text), true),
+            None => (Cow::Borrowed(&src[begin..self.pos]), false),
         })
     }
 
     // ── Numbers ─────────────────────────────────────────────────────────────
 
-    fn scan_number(&mut self, start: Mark) -> Result<TokenKind, CompileError> {
+    fn scan_number(&mut self, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         if self.byte_at(0) == b'0' {
             match self.byte_at(1).to_ascii_lowercase() {
                 b'x' => return self.scan_radix_number(16, start),
@@ -882,99 +905,114 @@ impl<'a> Lexer<'a> {
                 _ => {}
             }
         }
-        let mut text = String::new();
         let mut is_integer = true;
-        self.scan_decimal_digits(&mut text, start)?;
+        let mut separated = self.scan_decimal_digits(start)?;
         if self.byte_at(0) == b'.' {
             is_integer = false;
-            text.push('.');
-            self.bump();
-            self.scan_decimal_digits(&mut text, start)?;
+            self.pos += 1;
+            self.col += 1;
+            separated |= self.scan_decimal_digits(start)?;
         }
         if matches!(self.byte_at(0), b'e' | b'E') {
             is_integer = false;
-            text.push('e');
-            self.bump();
+            self.pos += 1;
+            self.col += 1;
             if matches!(self.byte_at(0), b'+' | b'-') {
-                text.push(char::from(self.byte_at(0)));
-                self.bump();
+                self.pos += 1;
+                self.col += 1;
             }
             if !self.byte_at(0).is_ascii_digit() {
                 return Err(self.error("missing exponent digits", start));
             }
-            self.scan_decimal_digits(&mut text, start)?;
+            separated |= self.scan_decimal_digits(start)?;
         }
+        let text = &self.src[start.pos..self.pos];
         if self.byte_at(0) == b'n' {
             if !is_integer {
                 return Err(self.error("a BigInt literal must be an integer", start));
             }
             self.bump();
             self.check_after_number(start)?;
-            return Ok(TokenKind::BigInt(text.into_boxed_str()));
+            return Ok(TokenKind::BigInt(if separated { text.replace('_', "").into_boxed_str() } else { text.into() }));
         }
         self.check_after_number(start)?;
-        let value: f64 = text
-            .parse()
-            .map_err(|_| self.error("invalid numeric literal", start))?;
+        let normalized;
+        let text = if separated {
+            normalized = text.replace('_', "");
+            &normalized
+        } else {
+            text
+        };
+        let value: f64 = text.parse().map_err(|_| self.error("invalid numeric literal", start))?;
         Ok(number_kind(value))
     }
 
-    /// Appends decimal digits (dropping valid `_` separators) to `text`.
-    fn scan_decimal_digits(&mut self, text: &mut String, start: Mark) -> Result<(), CompileError> {
-        let mut last_was_digit = false;
+    /// Consumes decimal digits and validates separators; returns whether any were present.
+    fn scan_decimal_digits(&mut self, start: Mark) -> Result<bool, CompileError> {
+        let begin = self.pos;
+        let mut separated = false;
         loop {
-            let byte = self.byte_at(0);
-            if byte.is_ascii_digit() {
-                text.push(char::from(byte));
-                last_was_digit = true;
-            } else if byte == b'_' {
-                if !last_was_digit || !self.byte_at(1).is_ascii_digit() {
-                    self.bump();
-                    return Err(self.error("numeric separators are only allowed between digits", start));
-                }
-                last_was_digit = false;
-            } else {
-                return Ok(());
+            while self.byte_at(0).is_ascii_digit() {
+                self.pos += 1;
             }
-            self.bump();
+            if self.byte_at(0) != b'_' {
+                self.col += (self.pos - begin) as u32;
+                return Ok(separated);
+            }
+            if self.pos == begin || !self.byte_at(1).is_ascii_digit() {
+                self.pos += 1;
+                self.col += (self.pos - begin) as u32;
+                return Err(self.error("numeric separators are only allowed between digits", start));
+            }
+            separated = true;
+            self.pos += 1;
         }
     }
 
-    fn scan_radix_number(&mut self, radix: u32, start: Mark) -> Result<TokenKind, CompileError> {
-        let prefix = char::from(self.byte_at(1).to_ascii_lowercase());
-        self.bump_n(2);
-        let mut digits = Vec::new();
+    fn scan_radix_number(&mut self, radix: u32, start: Mark) -> Result<TokenKind<'a>, CompileError> {
+        let prefix = self.byte_at(1);
+        self.pos += 2;
+        self.col += 2;
+        let begin = self.pos;
+        let mut separated = false;
         let mut last_was_digit = false;
         loop {
             let byte = self.byte_at(0);
             if char::from(byte).is_digit(radix) {
-                digits.push(byte);
                 last_was_digit = true;
             } else if byte == b'_' {
                 if !last_was_digit || !char::from(self.byte_at(1)).is_digit(radix) {
-                    self.bump();
+                    self.pos += 1;
+                    self.col += (self.pos - begin) as u32;
                     return Err(self.error("numeric separators are only allowed between digits", start));
                 }
+                separated = true;
                 last_was_digit = false;
             } else {
                 break;
             }
-            self.bump();
+            self.pos += 1;
         }
-        if digits.is_empty() {
+        self.col += (self.pos - begin) as u32;
+        if self.pos == begin {
             return Err(self.error("missing digits after the radix prefix", start));
         }
+        let digits = &self.src[begin..self.pos];
         if self.byte_at(0) == b'n' {
+            let text = &self.src[start.pos..self.pos];
             self.bump();
             self.check_after_number(start)?;
+            if !separated && prefix.is_ascii_lowercase() {
+                return Ok(TokenKind::BigInt(text.into()));
+            }
             let mut text = String::with_capacity(digits.len() + 2);
             text.push('0');
-            text.push(prefix);
-            text.extend(digits.iter().map(|&byte| char::from(byte)));
+            text.push(char::from(prefix.to_ascii_lowercase()));
+            text.extend(digits.bytes().filter(|&byte| byte != b'_').map(char::from));
             return Ok(TokenKind::BigInt(text.into_boxed_str()));
         }
         self.check_after_number(start)?;
-        Ok(number_kind(power_of_two_radix_value(&digits, radix)))
+        Ok(number_kind(power_of_two_radix_value(digits.as_bytes(), radix)))
     }
 
     /// Rejects an identifier or digit directly after a numeric literal (`3in`).
@@ -990,7 +1028,7 @@ impl<'a> Lexer<'a> {
 
     // ── Strings & templates ─────────────────────────────────────────────────
 
-    fn scan_string(&mut self, quote: char, start: Mark) -> Result<TokenKind, CompileError> {
+    fn scan_string(&mut self, quote: char, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         self.bump();
         let mut value = StrBuilder::default();
         loop {
@@ -1019,7 +1057,7 @@ impl<'a> Lexer<'a> {
 
     /// Scans a template piece starting at its opening `` ` `` (`first`) or at the
     /// `}` closing a substitution.
-    fn scan_template(&mut self, start: Mark, first: bool) -> Result<TokenKind, CompileError> {
+    fn scan_template(&mut self, start: Mark, first: bool) -> Result<TokenKind<'a>, CompileError> {
         self.bump();
         let raw_start = self.pos;
         let mut cooked = StrBuilder::default();
@@ -1233,7 +1271,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Pushes the one-character token `kind` at the current position.
-    fn push_char(&mut self, kind: TokenKind) {
+    fn push_char(&mut self, kind: TokenKind<'a>) {
         let start = self.mark();
         self.bump();
         self.push(kind, start);
@@ -1347,7 +1385,7 @@ impl<'a> Lexer<'a> {
             }
             self.skip_jsx_name_part();
         }
-        let name = self.src[start.pos..self.pos].into();
+        let name = Cow::Borrowed(&self.src[start.pos..self.pos]);
         self.push(TokenKind::JsxName(name), start);
         Ok(())
     }
@@ -1502,7 +1540,7 @@ impl<'a> Lexer<'a> {
 
     // ── Regular expressions ─────────────────────────────────────────────────
 
-    fn scan_regex(&mut self, start: Mark) -> Result<TokenKind, CompileError> {
+    fn scan_regex(&mut self, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         self.bump();
         let pattern_start = self.pos;
         let mut in_class = false;

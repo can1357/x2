@@ -224,7 +224,7 @@ fn check_update_target(expr: &Expr) -> PResult<()> {
     }
 }
 
-impl Parser {
+impl Parser<'_> {
     // ── Comma & assignment ──────────────────────────────────────────────────
 
     /// `Expression`: assignment expressions separated by commas.
@@ -593,7 +593,7 @@ impl Parser {
         let TokenKind::PrivateIdent(name) = self.peek() else {
             return Err(self.unexpected());
         };
-        let name = name.clone();
+        let name = Box::from(name.as_ref());
         if !self.in_class {
             return Err(self.error_here("private names are only valid inside a class body"));
         }
@@ -842,7 +842,7 @@ impl Parser {
     /// The name after `.` or `?.`.
     fn parse_member_prop(&mut self) -> PResult<MemberProp> {
         if let TokenKind::PrivateIdent(name) = self.peek() {
-            let name = name.clone();
+            let name = Box::from(name.as_ref());
             if !self.in_class {
                 return Err(self.error_here("private names are only valid inside a class body"));
             }
@@ -941,7 +941,7 @@ impl Parser {
                 {
                     return self.parse_function_expr();
                 }
-                let expr = ident_expr(name.clone(), span);
+                let expr = ident_expr(Box::from(name.as_ref()), span);
                 self.value_refs.push(self.pos);
                 expr
             }
@@ -1125,7 +1125,7 @@ impl Parser {
         let key_span = self.span();
         let key_index = self.pos;
         let shorthand = match self.peek() {
-            TokenKind::Ident(name) => Some(name.clone()),
+            TokenKind::Ident(name) => Some(Box::from(name.as_ref())),
             _ => None,
         };
         let key = self.parse_prop_key()?;
@@ -1202,7 +1202,7 @@ impl Parser {
                 if !self.in_class {
                     return Err(self.error_here("private names are only valid inside a class body"));
                 }
-                PropKey::Private(name.clone())
+                PropKey::Private(Box::from(name.as_ref()))
             }
             kind => match kind.identifier_name() {
                 Some(name) => PropKey::Ident(name.into()),

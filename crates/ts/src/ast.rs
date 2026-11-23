@@ -77,6 +77,8 @@ pub struct Program {
     pub is_module: bool,
     /// Whether the source contains `import.meta`.
     pub uses_import_meta: bool,
+    /// Whether the outermost statement list had an export, even if it was erased.
+    pub has_export: bool,
 }
 
 /// An advisory type taken from a simple `TypeScript` annotation.

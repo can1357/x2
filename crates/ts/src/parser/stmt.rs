@@ -81,7 +81,7 @@ fn is_constructor_key(key: &PropKey) -> bool {
     matches!(key, PropKey::Ident(name) | PropKey::Str(name) if &**name == "constructor")
 }
 
-impl Parser {
+impl Parser<'_> {
     // ── Statement lists ─────────────────────────────────────────────────────
 
     /// A `StatementListItem`; `None` when the item was erased (a type declaration,
@@ -508,7 +508,7 @@ impl Parser {
         self.advance();
         let label = match self.peek() {
             TokenKind::Ident(name) if !self.newline_before() => {
-                let name = name.clone();
+                let name = Box::from(name.as_ref());
                 self.advance();
                 Some(name)
             }
@@ -570,7 +570,7 @@ impl Parser {
         let TokenKind::Ident(label) = self.peek() else {
             return Err(self.unexpected());
         };
-        let label = label.clone();
+        let label = Box::from(label.as_ref());
         if self.labels.iter().any(|outer| outer.name == label) {
             return Err(self.error_here(format!("duplicate label `{label}`")));
         }
@@ -1237,7 +1237,7 @@ impl Parser {
             offset += 1;
         }
         let name = match self.peek_nth(offset) {
-            TokenKind::Ident(name) if named => Some((name.clone(), self.nth(offset).span)),
+            TokenKind::Ident(name) if named => Some((Box::from(name.as_ref()), self.nth(offset).span)),
             _ => None,
         };
         let names = match self.parse_declare()? {

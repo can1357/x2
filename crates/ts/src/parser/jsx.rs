@@ -22,6 +22,8 @@
 
 use std::collections::HashMap;
 
+use std::borrow::Cow;
+
 use frontend::ast::PyString;
 
 use super::expr::ident_expr;
@@ -334,7 +336,7 @@ struct Element {
     span: Span,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     /// At a `<` that did not lex as a JSX element in a JSX file: why not, should the `<`
     /// turn out to start an expression.
     pub(super) fn jsx_failure_here(&self) -> Option<CompileError> {
@@ -431,7 +433,7 @@ impl Parser {
 
     /// Consumes a name in a tag: a [`TokenKind::JsxName`], or the identifier an earlier
     /// parse of the same tokens left in its place ([`Self::parse_jsx_tag`]).
-    fn jsx_name(&mut self) -> PResult<Box<str>> {
+    fn jsx_name(&mut self) -> PResult<Cow<'a, str>> {
         let name = match self.peek() {
             TokenKind::JsxName(name) | TokenKind::Ident(name) => name.clone(),
             _ => return Err(self.unexpected()),
@@ -457,9 +459,10 @@ impl Parser {
             // A value read of the name, like any identifier: as an `Ident` token it keeps
             // an `import A = N.B` alias it names from being elided.
             let index = self.pos - 1;
-            self.tokens[index].kind = TokenKind::Ident(first.clone());
+            let expr = ident_expr(first.as_ref().into(), start);
+            self.tokens[index].kind = TokenKind::Ident(first);
             self.value_refs.push(index);
-            ident_expr(first, start)
+            expr
         };
         while self.eat(&TokenKind::Dot) {
             let member_span = self.span();
@@ -471,7 +474,7 @@ impl Parser {
             name.push_str(&member);
             tag = Expr::Member {
                 object: Box::new(tag),
-                prop: MemberProp::Ident(member),
+                prop: MemberProp::Ident(member.into_owned().into_boxed_str()),
                 optional: false,
                 span: self.finish(start),
             };
@@ -495,7 +498,7 @@ impl Parser {
             let span = self.span();
             match self.peek() {
                 TokenKind::JsxName(name) => {
-                    let name = name.clone();
+                    let name: Box<str> = name.as_ref().into();
                     self.advance();
                     let is_key = &*name == "key";
                     if !self.eat(&TokenKind::Eq) {
