@@ -105,5 +105,19 @@ fn init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(Value::NONE);
     };
     let result = super::construct_with_receiver(rt, function, this, args)?;
-    Ok(if is_js_object(result) && result != this { result } else { Value::NONE })
+    if !is_js_object(result) || result == this {
+        return Ok(Value::NONE);
+    }
+    // The constructed object (a function from `Function(...)`, say) inherits the class's
+    // prototype, as `OrdinaryCreateFromConstructor(newTarget)` would have given it.
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, result);
+        let key = rt.name(objects::Name::Prototype);
+        let class_value = class.value(rt);
+        let prototype = get_prop(rt, class_value, key)?;
+        if is_js_object(prototype) {
+            let _ = super::properties::object_set_prototype(rt, roots[0], prototype)?;
+        }
+        Ok(roots[0])
+    })
 }
