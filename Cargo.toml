@@ -2,7 +2,7 @@
 resolver = "3"
 # Crates join the workspace when they are first integrated; directories under `crates/`
 # that are still being written are left out so the rest keeps building.
-members = ["crates/abi", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/isa", "crates/jit", "crates/objects", "crates/pal", "crates/regex", "crates/tcc", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
+members = ["crates/abi", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/isa", "crates/jit", "crates/napi", "crates/objects", "crates/pal", "crates/regex", "crates/tcc", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into
 # the lint policy below with `[lints] workspace = true`.
@@ -25,6 +25,7 @@ isa = { path = "crates/isa" }
 regex = { path = "crates/regex" }
 jit = { path = "crates/jit" }
 capi = { path = "crates/capi" }
+napi = { path = "crates/napi" }
 ts = { path = "crates/ts" }
 tcc = { path = "crates/tcc" }
 wasm = { path = "crates/wasm" }

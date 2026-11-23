@@ -146,6 +146,8 @@ fn record_build_tree() {
 fn main() -> ExitCode {
     // Keeps the C API symbols extensions resolve at load time alive through LTO.
     std::hint::black_box(&capi::exports::KEEP);
+    // Likewise the Node-API and libuv symbols addons resolve (`napi/exports.*`).
+    std::hint::black_box(&napi::exports::KEEP);
     reclose_standard_fds();
     record_build_tree();
     let raw: Vec<OsString> = env::args_os().skip(1).collect();
@@ -346,6 +348,7 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     }
     capi::context::set_context_hooks(&CAPI_CONTEXT_HOOKS);
     capi::pyos::set_os_hooks(&CAPI_OS_HOOKS);
+    napi::install();
     jit::install(vm);
     vm::interpreters::set_new_interpreter_hook(|vm| {
         jit::install(vm);

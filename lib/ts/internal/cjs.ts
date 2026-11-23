@@ -13,15 +13,17 @@
 // `node_modules`.
 //
 // `require` and `require.resolve` consult the module mocks of `bun:test` (`setModuleMocks`)
-// before resolving a request.
+// before resolving a request. A `.node` file is a Node-API addon, loaded by `process.dlopen`
+// (`internal:napi`).
 //
-// Not supported: `.node` addons, package `"imports"` and `"exports"` subpath patterns,
-// `NODE_PATH` and the global folders.
+// Not supported: package `"imports"` and `"exports"` subpath patterns, `NODE_PATH` and the
+// global folders.
 
 import * as builtins from "py:builtins";
 import * as os from "py:os";
 import * as natives from "internal:modules";
 import { codedError } from "internal:errors";
+import { dlopen } from "internal:napi";
 import { validateString } from "internal:validators";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -348,7 +350,7 @@ export class Module {
 				throw err;
 			}
 		} else if (filename.endsWith(".node")) {
-			throw codedError("ERR_DLOPEN_FAILED", `Cannot load native addon ${filename}: native addons are not supported`);
+			dlopen(this, filename);
 		} else {
 			const previous = pending;
 			pending = this;

@@ -453,6 +453,9 @@ pub(super) fn signal_wake(fd: RawFd) {
 enum Target {
     Fd { fd: RawFd, events: i32 },
     Exit { pid: libc::pid_t },
+    /// A descriptor whose readiness only wakes the host: its owner runs from the host turn
+    /// itself (`remote`'s task queue, the Node-API loop driver).
+    Native { fd: RawFd },
 }
 
 struct Watch {
@@ -540,6 +543,9 @@ impl Reactor {
                 self.poller.remove_exit(pid, token);
                 self.ready.retain(|&t| t != token);
             }
+            Target::Native { fd } => {
+                let _ = self.poller.set_interest(fd, token, READABLE, 0);
+            }
         }
         Some(watch)
     }
@@ -573,6 +579,28 @@ pub(super) fn watch_fd(vm: &mut VmThread, fd: RawFd, events: i32, callback: Valu
         if let Some(watch) = reactor.watches.get_mut(&token) {
             watch.target = Target::Fd { fd, events };
         }
+        Ok(token)
+    })?;
+    attach_running(vm)?;
+    Ok(token)
+}
+
+/// Watches `fd` for readability only to wake the host (see [`Target::Native`]); the watch is
+/// unreferenced and lasts as long as the host.
+///
+/// # Errors
+/// As [`watch_fd`].
+pub(in crate::js_runtime) fn watch_native(vm: &mut VmThread, fd: RawFd) -> PyResult<u64> {
+    let token = with_reactor(vm, |reactor| {
+        let token = reactor.insert(Target::Native { fd }, Value::UNDEFINED);
+        if let Err(error) = reactor.poller.set_interest(fd, token, 0, READABLE) {
+            reactor.remove(token);
+            return Err(error);
+        }
+        if let Some(watch) = reactor.watches.get_mut(&token) {
+            watch.refed = false;
+        }
+        reactor.refs -= 1;
         Ok(token)
     })?;
     attach_running(vm)?;
@@ -684,9 +712,10 @@ pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<
         let picked = {
             let mut borrow = cell.borrow_mut();
             let reactor = borrow.as_mut().expect("reactor");
-            let watched = reactor.watches.get(&token).map(|watch| match watch.target {
-                Target::Fd { events, .. } => (watch.callback, Some(events), 0),
-                Target::Exit { pid } => (watch.callback, None, pid),
+            let watched = reactor.watches.get(&token).and_then(|watch| match watch.target {
+                Target::Fd { events, .. } => Some((watch.callback, Some(events), 0)),
+                Target::Exit { pid } => Some((watch.callback, None, pid)),
+                Target::Native { .. } => None,
             });
             match watched {
                 None => None,
@@ -733,11 +762,12 @@ pub(in crate::js_runtime) fn notify(hv: &Value) {
 // No sig: it runs the JS callbacks of ready descriptors.
 static READY: MethodDef = MethodDef::method("_io_ready", NativeFn::NoArgs(ready));
 
-/// The asyncio reader callback: dispatch, then a checkpoint.
+/// The asyncio reader callback: the descriptors' callbacks and the loop driver
+/// (`host::run_io`), then a checkpoint.
 fn ready(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let vm = vm_of(rt);
     let hv = host::host_value(vm)?;
-    dispatch(vm, hv)?;
+    host::run_io(vm, hv)?;
     host::checkpoint(vm)?;
     Ok(Value::NONE)
 }

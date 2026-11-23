@@ -711,7 +711,7 @@ fn this_time(rt: &mut Rt, this: Value) -> PyResult<f64> {
 }
 
 /// The time value stored in a `Date`.
-fn time_value(rt: &Rt, date: Value) -> f64 {
+pub(super) fn time_value(rt: &Rt, date: Value) -> f64 {
     let value = instance::field(rt, date, TIME);
     if value.is_float() {
         value.as_f64()

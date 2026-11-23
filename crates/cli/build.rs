@@ -1,11 +1,13 @@
-//! Link arguments that export the C API from the `x2` executable (`capi/README.md`).
+//! Link arguments that export the C API and Node-API from the `x2` executable
+//! (`capi/README.md`).
 //!
-//! `dlopen`ed extensions resolve `Py*` symbols in the executable (`-undefined dynamic_lookup`
-//! on macOS, no `-lpython` on Linux).  The symbols are `#[no_mangle]` items of `crates/capi`;
-//! `-Zexport-executable-symbols` (set in `.cargo/config.toml`) keeps them external through fat
-//! LTO, and the generated lists `capi/exports.darwin` / `capi/exports.dynlist` (from
-//! `capi/tools/exports.py`) restrict the dynamic symbol table to exactly the C API.  An empty
-//! list (no C API symbols yet) adds no flag.
+//! `dlopen`ed extensions resolve `Py*` symbols, and Node-API addons `napi_*`/`node_api_*`/
+//! `uv_*` symbols, in the executable (`-undefined dynamic_lookup` on macOS, no `-lpython` or
+//! `-lnode` on Linux). The symbols are `#[no_mangle]` items of `crates/capi` and
+//! `crates/napi` (and libuv's, which `crates/napi` links); `-Zexport-executable-symbols` keeps
+//! them external through fat LTO, and the generated lists `capi/exports.*` (from
+//! `capi/tools/exports.py`) and `napi/exports.*` (from `napi/tools/exports.py`), merged here,
+//! restrict the dynamic symbol table to exactly those. Empty lists add no flag.
 
 use std::env;
 use std::fs;
@@ -26,35 +28,51 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
         println!("cargo:rustc-link-arg-bins=-no-pie");
     }
-    // The list names symbols of `crates/capi`: it applies only while this crate links it.
+    // The lists name symbols of `crates/capi` and `crates/napi`: each applies only while this
+    // crate links that crate.
     let manifest_text = fs::read_to_string(manifest.join("Cargo.toml")).unwrap_or_default();
     println!("cargo:rerun-if-changed=Cargo.toml");
-    if !manifest_text
-        .lines()
-        .any(|line| line.trim_start().starts_with("capi"))
-    {
-        return;
-    }
+    let links = |name: &str| manifest_text.lines().any(|line| line.trim_start().starts_with(name));
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let list = match os.as_str() {
-        "macos" => "capi/exports.darwin",
-        "linux" => "capi/exports.dynlist",
+    let suffix = match os.as_str() {
+        "macos" => "exports.darwin",
+        "linux" => "exports.dynlist",
         _ => return,
     };
-    // Relative paths, so a target directory copied to another checkout neither reruns this
-    // script nor links against the old checkout's list: Cargo resolves `rerun-if-changed`
-    // against this package, and rustc, so the linker, runs in the workspace root.
-    println!("cargo:rerun-if-changed=../../{list}");
-    let has_symbols = fs::read_to_string(root.join(list)).is_ok_and(|text| {
-        text.lines()
-            .any(|line| line.trim_start().starts_with(['_', 'P']))
-    });
-    if !has_symbols {
+    let mut symbols = Vec::new();
+    for library in ["capi", "napi"] {
+        if !links(library) {
+            continue;
+        }
+        let list = format!("{library}/{suffix}");
+        // Relative paths, so a target directory copied to another checkout neither reruns
+        // this script nor reads the old checkout's list: Cargo resolves `rerun-if-changed`
+        // against this package.
+        println!("cargo:rerun-if-changed=../../{list}");
+        let text = fs::read_to_string(root.join(&list)).unwrap_or_default();
+        symbols.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && *line != "{" && *line != "};")
+                .map(|line| line.trim_end_matches(';').to_owned()),
+        );
+    }
+    if symbols.is_empty() {
         return;
     }
-    if os == "macos" {
-        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{list}");
+    // One merged list: ld64 takes a single `-exported_symbols_list`.
+    let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let merged = out.join(suffix);
+    let text = if os == "macos" {
+        symbols.iter().map(|symbol| format!("{symbol}\n")).collect::<String>()
     } else {
-        println!("cargo:rustc-link-arg-bins=-Wl,--dynamic-list={list}");
+        format!("{{\n{}}};\n", symbols.iter().map(|symbol| format!("  {symbol};\n")).collect::<String>())
+    };
+    fs::write(&merged, text).expect("write the merged export list");
+    let merged = merged.display();
+    if os == "macos" {
+        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{merged}");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,--dynamic-list={merged}");
     }
 }

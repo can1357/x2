@@ -39,6 +39,8 @@ pub(crate) mod lazy_globals;
 mod library;
 mod math_number;
 mod mock_module;
+pub mod napi_api;
+pub mod napi_hooks;
 mod pyglue;
 mod ops_helpers;
 mod private;
@@ -46,6 +48,8 @@ mod promise;
 mod properties;
 pub(crate) mod proxy;
 mod regexp;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod remote;
 mod protos;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod reactor;
@@ -90,6 +94,7 @@ pub use ops_helpers::{
 
 pub use class_prototype::class_method_wrapper;
 pub use class_prototype::uses_class_prototype_protocol;
+pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
 pub(crate) use class_prototype::mark_class;
 
 pub(crate) use ops_helpers::is_primitive;
@@ -979,6 +984,9 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         });
     }
     if let Some(function) = Gc::<Function>::exact(ctor) {
+        if let Some(value) = napi_api::construct_hook(rt, ctor, rest)? {
+            return Ok(value);
+        }
         let code = function.code();
         let js = code.has_flags(CodeFlags::JS);
         if js && !code.has_flags(CodeFlags::JS_CONSTRUCTABLE) {
@@ -1262,6 +1270,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:modules" {
         return commonjs::natives(vm_of(rt));
+    }
+    if spec == "internal:napi-natives" {
+        return napi_api::natives(vm_of(rt));
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:spawn" {

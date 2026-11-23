@@ -169,6 +169,16 @@ pub(crate) struct JsHost {
     /// Descriptor readiness and child exits (ADR 0185).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     reactor: RefCell<Option<super::reactor::Reactor>>,
+    /// Native tasks other threads post to this host (`remote`), once something asked for
+    /// the queue.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    remote: RefCell<Option<super::remote::RemoteSource>>,
+    /// The native event loop this host drives (`remote::LoopDriver`).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    driver: Cell<Option<&'static super::remote::LoopDriver>>,
+    /// Set while the driver runs (it is never re-entered).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    driving: Cell<bool>,
     /// The reactor's wake-up descriptor (-1 before the reactor exists), read by other threads.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     reactor_wake: AtomicI32,
@@ -219,6 +229,12 @@ impl JsHost {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             reactor: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
+            remote: RefCell::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            driver: Cell::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            driving: Cell::new(false),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             reactor_wake: AtomicI32::new(-1),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             gc_aggression: Cell::new(0),
@@ -248,6 +264,15 @@ impl JsHost {
         !self.microtasks.borrow().is_empty()
             || !self.ticks.borrow().is_empty()
             || !self.inbox.borrow().is_empty()
+            || self.remote_tasks()
+    }
+
+    /// Whether posted remote tasks wait.
+    fn remote_tasks(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return self.remote.borrow().as_ref().is_some_and(super::remote::RemoteSource::has_tasks);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        false
     }
 }
 
@@ -418,6 +443,85 @@ pub(super) fn fs_completions(host: &Value) -> &RefCell<Option<super::fs_native::
     &host_ref(host).fs_completions
 }
 
+/// The remote task queue owned by this host.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn remote_source(host: &Value) -> &RefCell<Option<super::remote::RemoteSource>> {
+    &host_ref(host).remote
+}
+
+/// Makes the host `hv` drive `driver`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn set_driver(hv: &Value, driver: &'static super::remote::LoopDriver) {
+    host_ref(hv).driver.set(Some(driver));
+}
+
+/// Runs the loop driver once (not re-entrantly), then a checkpoint for what it queued.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn drive(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    let h = host_ref(&hv);
+    let Some(driver) = h.driver.get() else { return Ok(()) };
+    if h.driving.get() {
+        return Ok(());
+    }
+    h.driving.set(true);
+    let outcome = (driver.run)(vm);
+    host_ref(&hv).driving.set(false);
+    outcome?;
+    checkpoint(vm)
+}
+
+/// Whether the loop driver keeps the host alive.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn driver_alive(h: &JsHost) -> bool {
+    h.driver.get().is_some_and(|driver| (driver.alive)())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn driver_alive(_: &JsHost) -> bool {
+    false
+}
+
+/// When the loop driver's next timer is due.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn driver_deadline(h: &JsHost) -> Option<Instant> {
+    h.driver.get().and_then(|driver| (driver.timeout)()).map(|delay| Instant::now() + delay)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn driver_deadline(_: &JsHost) -> Option<Instant> {
+    None
+}
+
+/// Adds (`hold`) or releases one unit of external work keeping this thread's host alive.
+///
+/// # Errors
+/// Allocation failures of the host; `OverflowError`/`SystemError` for counter misuse.
+pub(super) fn add_external_work(vm: &mut VmThread, hold: bool) -> PyResult<()> {
+    let hv = host_value(vm)?;
+    let h = host_ref(&hv);
+    let count = if hold {
+        h.external_work.get().checked_add(1)
+            .ok_or_else(|| vm.rt.raise(Exc::OverflowError, "too many pending host operations"))?
+    } else {
+        h.external_work.get().checked_sub(1)
+            .ok_or_else(|| vm.rt.raise(Exc::SystemError, "unbalanced host work release"))?
+    };
+    if hold && let Some(loop_) = running_loop(vm) {
+        set_slot(&vm.rt, hv, S_ATTACHED_LOOP, loop_);
+    }
+    h.external_work.set(count);
+    Ok(())
+}
+
+/// Reports the pending exception as an uncaught error of the host (the `internal:loop`
+/// handler, Node's `uncaughtException`); uncatchable exceptions propagate.
+///
+/// # Errors
+/// Uncatchable exceptions.
+pub(crate) fn report_pending_uncaught(vm: &mut VmThread) -> PyResult<()> {
+    uncaught_pending(vm)
+}
+
 /// The descriptor reactor owned by this host (ADR 0185).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn reactor(host: &Value) -> &RefCell<Option<super::reactor::Reactor>> {
@@ -456,10 +560,12 @@ fn reactor_watching(_: &Value) -> bool {
     false
 }
 
-/// Runs the callbacks of ready descriptors and exited children (never waits).
+/// Runs the callbacks of ready descriptors and exited children (never waits), then the loop
+/// driver (Node-API's libuv loop) once.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    super::reactor::dispatch(vm, hv).map(drop)
+pub(super) fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    super::reactor::dispatch(vm, hv)?;
+    drive(vm, hv)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -524,6 +630,7 @@ pub(crate) fn is_idle(vm: &VmThread) -> bool {
             && h.external_work.get() == 0
             && !h.jobs_pending()
             && !reactor_referenced(&hv)
+            && !driver_alive(h)
     })
 }
 
@@ -850,6 +957,12 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     let h = host_ref(&hv);
     loop {
         take_inbox(&vm.rt, hv);
+        // One posted native task per round, followed by the ticks and microtasks it queued
+        // (Node drains them after every native callback).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if !h.exit_requested.get() {
+            super::remote::run_next(vm, hv)?;
+        }
         loop {
             loop {
                 if h.exit_requested.get() {
@@ -1090,15 +1203,16 @@ fn next_deadline_of(rt: &Rt, h: &JsHost) -> Option<Instant> {
     if !h.immediates.borrow().is_empty() {
         return Some(Instant::now());
     }
+    let driven = driver_deadline(h);
     let mut timers = h.timers.borrow_mut();
     while let Some(entry) = timers.peek() {
         if live(rt, entry) {
-            return Some(entry.deadline);
+            return Some(driven.map_or(entry.deadline, |due| due.min(entry.deadline)));
         }
         timers.pop();
         h.stale.set(h.stale.get().saturating_sub(1));
     }
-    None
+    driven
 }
 
 /// Marks a handle active (counted in `refs` when referenced; a timeout by id).
@@ -1641,6 +1755,7 @@ fn has_any_work(vm: &VmThread, hv: Value) -> bool {
         || h.resumes.get() > 0
         || h.external_work.get() > 0
         || reactor_watching(&hv)
+        || driver_alive(h)
         || next_deadline_of(&vm.rt, h).is_some()
 }
 

@@ -524,6 +524,17 @@ pub fn array_buffer_from_cell(rt: &mut Rt, cell: Rc<BackingCell>, owner: Value) 
     new_array_buffer(rt, class, cell, len, BUFFER_FOREIGN, owner)
 }
 
+/// A `SharedArrayBuffer` over a cell another owner manages (Node-API's
+/// `node_api_create_external_sharedarraybuffer`), as [`array_buffer_from_cell`].
+///
+/// # Errors
+/// Raises when the JS runtime is not installed; propagates allocation failures.
+pub fn shared_array_buffer_from_cell(rt: &mut Rt, cell: Rc<BackingCell>, owner: Value) -> PyResult<Value> {
+    let class = registered(rt, &JS_SHARED_ARRAY_BUFFER_TYPE)?;
+    let len = cell.byte_len();
+    new_array_buffer(rt, class, cell, len, BUFFER_FOREIGN | BUFFER_SHARED, owner)
+}
+
 /// `ArrayBuffer.fromBuffer(obj)`: an `ArrayBuffer` over any C-contiguous Python buffer
 /// exporter (`bytearray`, `memoryview`, `mmap`, `array`, `bytes`), with no copy. The
 /// exporter stays pinned (a `bytearray` cannot resize) until the buffer is detached or

@@ -1128,7 +1128,7 @@ pub fn push_entry(
     unsafe {
         base.copy_from_nonoverlapping(args.as_ptr(), args.len());
         base.sub(FRAME_HEADER_SLOTS)
-            .cast()
+            .cast::<[Value; FRAME_HEADER_SLOTS]>()
             .write(entry_header(th, function, args.len()));
         th.base = base;
         note_top(th, base.add(slots));

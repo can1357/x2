@@ -15,6 +15,7 @@ capi.workspace = true
 compiler.workspace = true
 frontend.workspace = true
 jit.workspace = true
+napi.workspace = true
 ts.workspace = true
 vm.workspace = true
 wasm.workspace = true

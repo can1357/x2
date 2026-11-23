@@ -22,6 +22,7 @@ import { EventEmitter } from "node:events";
 import { codedError, invalidArgType, uvException } from "internal:errors";
 import * as natives from "internal:modules";
 import { validateInteger } from "internal:validators";
+import { dlopen } from "internal:napi";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -337,6 +338,11 @@ class Process extends EventEmitter {
 		} catch (e) {
 			uvException(e, "chdir", posix.getcwd(), directory);
 		}
+	}
+
+	/** Loads the Node-API addon at `filename` into `module.exports` (`internal:napi`). */
+	dlopen(...args: Dynamic[]): void {
+		dlopen(...args);
 	}
 
 	umask(mask?: number): number {
