@@ -242,9 +242,12 @@ impl Fixture {
     }
 
     fn code(&mut self, name: &'static str) -> Gc<Code> {
-        Gc::<Function>::exact(self.global(name))
+        let code = Gc::<Function>::exact(self.global(name))
             .expect("a function")
-            .code()
+            .code();
+        // Hand-installed traces can precede the first Python call that prepares the child body.
+        vm::code::prepare(self.interpreter.main_context_mut(), code).expect("prepare loop metadata");
+        code
     }
 
     fn engine(&mut self) -> &'static Engine {
