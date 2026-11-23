@@ -73,6 +73,7 @@ class SymbolKey {
 
 const kRejection: Dynamic = SymbolCtor === undefined ? new SymbolKey("nodejs.rejection") : SymbolCtor.for("nodejs.rejection");
 const kErrorMonitor: Dynamic = SymbolCtor === undefined ? new SymbolKey("events.errorMonitor") : SymbolCtor("events.errorMonitor");
+const kCapture: Dynamic = SymbolCtor === undefined ? new SymbolKey("kCapture") : SymbolCtor("kCapture");
 
 let defaultMaxListeners = 10;
 
@@ -93,6 +94,77 @@ function emitWarning(warning: Dynamic): void {
 	sys.stderr.write(`(x2:${posix.getpid()}) ${warning.name}: ${warning.message}\n`);
 }
 
+function addCatch(emitter: Dynamic, promise: Dynamic, type: EventName, args: Dynamic[]): void {
+	try {
+		const then = promise.then;
+		if (typeof then === "function") {
+			then.call(promise, undefined, (err: Dynamic) => {
+				nextTick(() => emitUnhandledRejectionOrErr(emitter, err, type, args));
+			});
+		}
+	} catch (err) {
+		emitter.emit("error", err);
+	}
+}
+
+function emitUnhandledRejectionOrErr(emitter: Dynamic, err: Dynamic, type: EventName, args: Dynamic[]): void {
+	if (typeof emitter[kRejection] === "function") {
+		emitter[kRejection](err, type, ...args);
+	} else {
+		const prev = emitter[kCapture];
+		try {
+			emitter[kCapture] = false;
+			emitter.emit("error", err);
+		} finally {
+			emitter[kCapture] = prev;
+		}
+	}
+}
+
+function addListenerImpl(emitter: Dynamic, type: EventName, listener: Listener, prepend: boolean): Dynamic {
+	if (typeof listener !== "function") validateFunction(listener, "listener");
+	let events = emitter._events;
+	let existing: Dynamic;
+	if (events === undefined) {
+		events = emitter._events = Object.create(null);
+		emitter._eventsCount = 0;
+	} else {
+		if (events.newListener !== undefined) {
+			emitter.emit("newListener", type, (listener as Dynamic).listener ?? listener);
+			events = emitter._events;
+		}
+		existing = events[type as Dynamic];
+	}
+
+	if (existing === undefined) {
+		events[type as Dynamic] = listener;
+		++emitter._eventsCount;
+	} else {
+		if (typeof existing === "function") {
+			existing = prepend ? [listener, existing] : [existing, listener];
+			events[type as Dynamic] = existing;
+		} else if (prepend) {
+			existing.unshift(listener);
+		} else {
+			existing.push(listener);
+		}
+		const m = emitter.getMaxListeners();
+		if (m > 0 && existing.length > m && !existing.warned) {
+			existing.warned = true;
+			const w: Dynamic = new Error(
+				`Possible EventEmitter memory leak detected. ${existing.length} ${String(type)} listeners ` +
+					`added to ${inspect(emitter, { depth: -1 })}. MaxListeners is ${m}. Use emitter.setMaxListeners() to increase limit`,
+			);
+			w.name = "MaxListenersExceededWarning";
+			w.emitter = emitter;
+			w.type = type;
+			w.count = existing.length;
+			emitWarning(w);
+		}
+	}
+	return emitter;
+}
+
 export class EventEmitter {
 	static defaultMaxListeners = 10;
 	static captureRejections = false;
@@ -104,14 +176,12 @@ export class EventEmitter {
 	_eventsCount: number;
 	_maxListeners: number | undefined;
 	[kCapture]: boolean;
-	/** Event types whose listener array already produced a leak warning (Node keeps this on the array). */
 
 	constructor(opts?: { captureRejections?: boolean }) {
 		this._events = Object.create(null);
 		this._eventsCount = 0;
 		this._maxListeners = undefined;
-		this.#warned = [];
-		if (opts?.captureRejections) {
+		if (opts !== undefined && opts !== null && opts.captureRejections) {
 			validateBoolean(opts.captureRejections, "options.captureRejections");
 			this[kCapture] = Boolean(opts.captureRejections);
 		} else {
@@ -360,7 +430,12 @@ export class EventEmitter {
 
 /** Node's `EventEmitter.init(opts)`: (re)initializes the listener table of `target`. */
 function init(this: Dynamic, opts?: { captureRejections?: boolean }): void {
-	if (opts?.captureRejections) validateBoolean(opts.captureRejections, "options.captureRejections");
+	if (opts?.captureRejections) {
+		validateBoolean(opts.captureRejections, "options.captureRejections");
+		this[kCapture] = Boolean(opts.captureRejections);
+	} else {
+		this[kCapture] = EventEmitter.captureRejections;
+	}
 	if (this._events === undefined) {
 		this._events = Object.create(null);
 		this._eventsCount = 0;
