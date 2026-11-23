@@ -1,0 +1,1005 @@
+//! JS `RegExp`, with a native ECMAScript regular expression engine.
+//!
+//! A `RegExp` keeps its source, its flags and its compiled program in fields; `lastIndex`
+//! is an own writable, non-enumerable data property in its instance dict. Programs are
+//! compiled once per source and flags ([`syntax`] parses the pattern, [`matcher`] compiles
+//! and runs it over UTF-16 code units) and shared through a small per-thread cache, since a
+//! regular expression literal creates a new object at every evaluation.
+
+mod charset;
+mod jit;
+mod matcher;
+mod syntax;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use abi::{Value, rooted};
+use objects::dict::Dict;
+use objects::list;
+use objects::native::{self, NativeObject};
+use objects::string::{self, Str};
+use objects::typeobj::Type;
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, instance, typeops};
+use regex::input::Input;
+
+use super::ops_helpers::{get_prop, js_to_number, set_prop};
+use super::properties::{self, Attributes};
+use super::{
+    JS_REGEXP_TYPE, arg, call_this, from_utf16, int_value, is_callable, is_js_instance, js_to_string, name,
+    new_str, registered, rust_text, syntax_error, type_error, utf16_units,
+};
+use crate::registry::TypeKey;
+use crate::state::VmThread;
+use matcher::{Program, UNSET};
+
+/// The source field.
+const SOURCE: u32 = 0;
+/// The original flags field.
+const FLAGS: u32 = 1;
+/// The compiled program field.
+const PROGRAM: u32 = 2;
+/// The instance dict field (`lastIndex` and expandos).
+const DICT: u32 = 3;
+
+/// The internal type of a compiled program.
+static PROGRAM_TYPE: TypeKey = TypeKey::new("js.RegExpProgram");
+
+static STREAM_TYPE: TypeKey = TypeKey::new("js.RegExpStream");
+
+struct Stream {
+    state: RefCell<regex::RegexStream>,
+    unicode: bool,
+}
+
+// SAFETY: the stream owns only Rust matcher state, never JS values or input chunks.
+unsafe impl NativeObject for Stream {
+    fn external_bytes(&self) -> usize {
+        self.state.borrow().external_bytes()
+    }
+}
+
+/// The flags of a `RegExp`.
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    indices: bool,
+    global: bool,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+    unicode: bool,
+    sets: bool,
+    sticky: bool,
+}
+
+impl Flags {
+    fn parse(text: &str) -> Option<Self> {
+        let mut flags = Self::default();
+        for c in text.chars() {
+            let slot = match c {
+                'd' => &mut flags.indices,
+                'g' => &mut flags.global,
+                'i' => &mut flags.ignore_case,
+                'm' => &mut flags.multiline,
+                's' => &mut flags.dot_all,
+                'u' => &mut flags.unicode,
+                'v' => &mut flags.sets,
+                'y' => &mut flags.sticky,
+                _ => return None,
+            };
+            if *slot {
+                return None;
+            }
+            *slot = true;
+        }
+        (!(flags.unicode && flags.sets)).then_some(flags)
+    }
+
+    /// The `flags` accessor's string, in the specification's order.
+    fn text(self) -> String {
+        [
+            (self.indices, 'd'),
+            (self.global, 'g'),
+            (self.ignore_case, 'i'),
+            (self.multiline, 'm'),
+            (self.dot_all, 's'),
+            (self.unicode, 'u'),
+            (self.sets, 'v'),
+            (self.sticky, 'y'),
+        ]
+        .into_iter()
+        .filter_map(|(set, c)| set.then_some(c))
+        .collect()
+    }
+
+    const fn full_unicode(self) -> bool {
+        self.unicode || self.sets
+    }
+}
+
+/// A `RegExp`'s compiled program and flags.
+struct Compiled {
+    program: Arc<Program>,
+    flags: Flags,
+}
+
+// SAFETY: the payload holds no GC references.
+unsafe impl NativeObject for Compiled {}
+
+thread_local! {
+    /// Programs by source units and flags. Bounded: cleared when it grows past the limit.
+    static PROGRAMS: RefCell<HashMap<(Vec<u16>, String), Arc<Program>>> = RefCell::new(HashMap::new());
+}
+
+const CACHE_LIMIT: usize = 512;
+
+/// Compiles `source` for `flags`, or the `SyntaxError` detail.
+fn compile(source: &[u16], flags_text: &str, flags: Flags) -> Result<Arc<Program>, &'static str> {
+    let key = (source.to_vec(), flags_text.to_owned());
+    if let Some(program) = PROGRAMS.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok(program);
+    }
+    let unicode = flags.full_unicode();
+    let chars: Vec<u32> = if unicode {
+        char::decode_utf16(source.iter().copied())
+            .map(|c| c.map_or_else(|lone| u32::from(lone.unpaired_surrogate()), u32::from))
+            .collect()
+    } else {
+        source.iter().map(|&u| u32::from(u)).collect()
+    };
+    let mode = syntax::Mode { ignore_case: flags.ignore_case, multiline: flags.multiline, dot_all: flags.dot_all };
+    let pattern = syntax::parse(&chars, unicode, flags.sets, mode)?;
+    let program = Arc::new(matcher::compile(pattern, mode, unicode, flags.sets));
+    PROGRAMS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&program));
+    });
+    Ok(program)
+}
+
+/// `EscapeRegExpPattern`: the `source` that reparses to the same pattern.
+fn escape_source(source: &[u16]) -> Vec<u16> {
+    if source.is_empty() {
+        return "(?:)".encode_utf16().collect();
+    }
+    let mut out = Vec::with_capacity(source.len());
+    let mut in_class = false;
+    let mut index = 0;
+    while index < source.len() {
+        let unit = source[index];
+        match unit {
+            0x5C => {
+                out.push(unit);
+                if let Some(&next) = source.get(index + 1) {
+                    index += 1;
+                    match next {
+                        0x0A => out.extend("n".encode_utf16()),
+                        0x0D => out.extend("r".encode_utf16()),
+                        0x2028 => out.extend("u2028".encode_utf16()),
+                        0x2029 => out.extend("u2029".encode_utf16()),
+                        _ => out.push(next),
+                    }
+                }
+            }
+            0x2F if !in_class => out.extend("\\/".encode_utf16()),
+            0x0A => out.extend("\\n".encode_utf16()),
+            0x0D => out.extend("\\r".encode_utf16()),
+            0x2028 => out.extend("\\u2028".encode_utf16()),
+            0x2029 => out.extend("\\u2029".encode_utf16()),
+            _ => {
+                if unit == 0x5B {
+                    in_class = true;
+                } else if unit == 0x5D {
+                    in_class = false;
+                }
+                out.push(unit);
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+static REGEXP_METHODS: &[MethodDef] = &[
+    MethodDef::static_method("__new__", NativeFn::Keywords(regexp_new)),
+    method("__init__", regexp_init),
+    method("exec", regexp_exec),
+    method("test", regexp_test),
+    method("stream", regexp_stream),
+    MethodDef::method("toString", NativeFn::NoArgs(regexp_to_string)),
+    MethodDef::method("__str__", NativeFn::NoArgs(regexp_to_string)),
+    MethodDef::getter("source", regexp_source),
+    MethodDef::getter("flags", regexp_flags),
+    MethodDef::getter("hasIndices", regexp_has_indices),
+    MethodDef::getter("global", regexp_global),
+    MethodDef::getter("ignoreCase", regexp_ignore_case),
+    MethodDef::getter("multiline", regexp_multiline),
+    MethodDef::getter("dotAll", regexp_dot_all),
+    MethodDef::getter("unicode", regexp_unicode),
+    MethodDef::getter("unicodeSets", regexp_unicode_sets),
+    MethodDef::getter("sticky", regexp_sticky),
+];
+
+static STREAM_METHODS: &[MethodDef] = &[
+    method("push", stream_push),
+    MethodDef::getter("matched", stream_matched),
+];
+
+const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+}
+
+/// Creates the `RegExp` class and its program type.
+///
+/// # Errors
+/// Type-creation failures.
+pub fn install(vm: &mut VmThread) -> PyResult<()> {
+    let base = vm.rt.ty(BuiltinType::Object);
+    let mut layout = base.layout();
+    layout.fields += 4;
+    layout.dict_field = u16::try_from(DICT).expect("a small field index");
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "RegExp",
+            module: "js",
+            doc: None,
+            layout,
+            flags: TypeFlags::BASE_TYPE,
+            methods: REGEXP_METHODS,
+        },
+        &[base],
+    )?;
+    vm.register_type(&JS_REGEXP_TYPE, ty);
+    // Native JS classes expose their type namespace as the prototype (as Date does).
+    let class = ty.value(&vm.rt);
+    super::put(&mut vm.rt, super::type_namespace(ty), "prototype", class)?;
+    let program = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "RegExpProgram",
+            module: "js",
+            doc: None,
+            layout: native::layout(0),
+            flags: TypeFlags::NONE,
+            methods: &[],
+        },
+        &[base],
+    )?;
+    vm.register_type(&PROGRAM_TYPE, program);
+    let stream = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "RegExpStream", module: "js", doc: None, layout: native::layout(0),
+            flags: TypeFlags::NONE, methods: STREAM_METHODS,
+        },
+        &[base],
+    )?;
+    vm.register_type(&STREAM_TYPE, stream);
+    Ok(())
+}
+
+/// The JS `RegExp` class (for the globals).
+///
+/// # Errors
+/// `SystemError` before [`install`].
+pub fn regexp_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
+    registered(rt, &JS_REGEXP_TYPE)
+}
+
+/// Whether `value` is a JS `RegExp`.
+pub fn is_regexp(rt: &Rt, value: Value) -> bool {
+    is_js_instance(rt, value, &JS_REGEXP_TYPE)
+}
+
+/// A `RegExp`'s program and flags.
+fn compiled(rt: &mut Rt, re: Value) -> PyResult<(Arc<Program>, Flags)> {
+    if is_regexp(rt, re) {
+        let program = instance::field(rt, re, PROGRAM);
+        if let Some(compiled) = native::get::<Compiled>(&program) {
+            return Ok((Arc::clone(&compiled.program), compiled.flags));
+        }
+    }
+    Err(type_error(rt, "RegExp method called on an incompatible receiver"))
+}
+
+fn units_of(rt: &mut Rt, value: Value) -> PyResult<Vec<u16>> {
+    let text = js_to_string(rt, value)?;
+    Ok(utf16_units(Gc::<Str>::exact(text).expect("ToString returns a string")))
+}
+
+/// Keep the coerced string rooted while matching or calling JS. Narrow strings can run
+/// directly through the byte JIT; only four-byte VM strings need conversion to JS indices.
+fn with_subject<T>(
+    rt: &mut Rt, value: Value, unicode: bool,
+    f: impl FnOnce(&mut Rt, Value, Input<'_>) -> PyResult<T>,
+) -> PyResult<T> {
+    let value = js_to_string(rt, value)?;
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, value);
+        let text = Gc::<Str>::exact(value).expect("ToString returns a string");
+        if let Some(bytes) = string::narrow_units(&text) {
+            return f(rt, value, Input::Latin1(bytes));
+        }
+        let owned;
+        let units = if let Some(units) = string::ucs2_units(&text) {
+            units
+        } else {
+            owned = utf16_units(text);
+            &owned
+        };
+        f(rt, value, if unicode { Input::Utf16(units) } else { Input::Ucs2(units) })
+    })
+}
+
+fn regexp_stream(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+    let (program, flags) = compiled(rt, this)?;
+    let Some(state) = program.stream(flags.sticky) else { return Ok(Value::UNDEFINED) };
+    let ty = registered(rt, &STREAM_TYPE)?;
+    native::alloc(rt, ty, Stream { state: RefCell::new(state), unicode: flags.full_unicode() })
+}
+
+fn stream_receiver<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a Stream> {
+    native::get(this).ok_or_else(|| type_error(rt, "RegExpStream method called on an incompatible receiver"))
+}
+
+fn stream_matched(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(stream_receiver(rt, &this)?.state.borrow().matched()))
+}
+
+fn stream_push(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let stream = stream_receiver(rt, &this)?;
+    // ToString can call this stream's push again. Don't hold a mutable borrow across it.
+    let chunk = js_to_string(rt, arg(args, 0))?;
+    let text = Gc::<Str>::exact(chunk).expect("ToString returns a string");
+    let mut state = stream.state.borrow_mut();
+    if let Some(bytes) = string::narrow_units(&text) {
+        // Latin-1 cannot contain a surrogate, even in a stream using `u` or `v`.
+        state.push_bytes(bytes);
+    } else {
+        let mut push = |units: &[u16]| {
+            if stream.unicode {
+                state.push_utf16(units);
+            } else {
+                state.push_points(units.iter().copied().map(u32::from));
+            }
+        };
+        if let Some(units) = string::ucs2_units(&text) {
+            push(units);
+        } else {
+            // Encode four-byte strings in bounded windows. Lone surrogates are valid JS units.
+            let mut buf = [0u16; 128];
+            let mut used = 0;
+            for point in string::code_points(text) {
+                if used + 2 > buf.len() {
+                    push(&buf[..used]);
+                    used = 0;
+                }
+                if point <= 0xffff {
+                    buf[used] = point as u16;
+                    used += 1;
+                } else {
+                    let n = point - 0x10000;
+                    buf[used] = 0xd800 | (n >> 10) as u16;
+                    buf[used + 1] = 0xdc00 | (n & 0x3ff) as u16;
+                    used += 2;
+                }
+            }
+            push(&buf[..used]);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn regexp_new(rt: &mut Rt, _: Value, args: &[Value], _: Value) -> PyResult<Value> {
+    let class = Gc::<objects::typeobj::Type>::downcast(arg(args, 0))
+        .ok_or_else(|| type_error(rt, "expected RegExp class"))?;
+    instance::new(rt, class)
+}
+
+fn regexp_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let (pattern, flags_arg) = (arg(args, 0), arg(args, 1));
+    let (source, flags) = if is_regexp(rt, pattern) {
+        let source = instance::field(rt, pattern, SOURCE);
+        let flags = if flags_arg.is_undefined() { instance::field(rt, pattern, FLAGS) } else { js_to_string(rt, flags_arg)? };
+        (source, flags)
+    } else {
+        let source = if pattern.is_undefined() { new_str(rt, "")? } else { js_to_string(rt, pattern)? };
+        let flags = if flags_arg.is_undefined() { new_str(rt, "")? } else { js_to_string(rt, flags_arg)? };
+        (source, flags)
+    };
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, source);
+        roots.set(1, flags);
+        let flags_text = rust_text(Gc::<Str>::exact(flags).expect("a string"));
+        let Some(parsed) = Flags::parse(&flags_text) else {
+            return Err(syntax_error(rt, format_args!("Invalid regular expression flags '{flags_text}'")));
+        };
+        let units = utf16_units(Gc::<Str>::exact(source).expect("a string"));
+        let program = match compile(&units, &flags_text, parsed) {
+            Ok(program) => program,
+            Err(detail) => {
+                let shown = rust_text(Gc::<Str>::exact(source).expect("a string"));
+                return Err(syntax_error(rt, format_args!("Invalid regular expression: /{shown}/{flags_text}: {detail}")));
+            }
+        };
+        let ty = registered(rt, &PROGRAM_TYPE)?;
+        let compiled = native::alloc(rt, ty, Compiled { program, flags: parsed })?;
+        instance::set_field(rt, this, SOURCE, roots[0]);
+        instance::set_field(rt, this, FLAGS, roots[1]);
+        instance::set_field(rt, this, PROGRAM, compiled);
+        set_last_index(rt, this, 0)?;
+        let storage = objects::attrs::existing_dict(rt, this).expect("lastIndex created the instance dict");
+        let key = name(rt, "lastIndex")?;
+        let attributes = Attributes { writable: true, enumerable: false, configurable: false };
+        properties::install_data(rt, storage, key, int_value(0), attributes)?;
+        Ok(Value::NONE)
+    })
+}
+
+fn last_index_key(rt: &mut Rt) -> PyResult<Value> {
+    name(rt, "lastIndex")
+}
+
+/// `ToLength(Get(re, "lastIndex"))`.
+fn last_index(rt: &mut Rt, re: Value) -> PyResult<usize> {
+    let key = last_index_key(rt)?;
+    let value = get_prop(rt, re, key)?;
+    let n = js_to_number(rt, value)?;
+    Ok(if n.is_nan() || n <= 0.0 { 0 } else { n.min(9_007_199_254_740_991.0) as usize })
+}
+
+fn set_last_index(rt: &mut Rt, re: Value, index: usize) -> PyResult<()> {
+    let key = last_index_key(rt)?;
+    if objects::attrs::existing_dict(rt, re).is_none() {
+        let value = int_value(i64::try_from(index).unwrap_or(i64::MAX));
+        return attribute::setattr(rt, re, key, value);
+    }
+    set_prop(rt, re, key, int_value(i64::try_from(index).unwrap_or(i64::MAX)))
+}
+
+/// A successful match: capture slots in UTF-16 units.
+struct Found {
+    slots: Vec<usize>,
+}
+
+impl Found {
+    fn start(&self) -> usize {
+        self.slots[0]
+    }
+
+    fn end(&self) -> usize {
+        self.slots[1]
+    }
+
+    fn group(&self, group: usize) -> Option<(usize, usize)> {
+        let start = self.slots[2 * group];
+        (start != UNSET).then(|| (start, self.slots[2 * group + 1]))
+    }
+}
+
+/// `RegExpBuiltinExec` on the subject's units.
+fn builtin_exec(rt: &mut Rt, re: Value, units: Input<'_>) -> PyResult<Option<Found>> {
+    let (program, flags) = compiled(rt, re)?;
+    let global_or_sticky = flags.global || flags.sticky;
+    let mut start = last_index(rt, re)?;
+    if !global_or_sticky {
+        start = 0;
+    }
+    if start > units.len() {
+        if global_or_sticky {
+            set_last_index(rt, re, 0)?;
+        }
+        return Ok(None);
+    }
+    // In Unicode mode an index inside a surrogate pair names the pair's character.
+    if flags.full_unicode()
+        && start > 0
+        && start < units.len()
+        && (0xDC00..0xE000).contains(&units.raw_unit(start))
+        && (0xD800..0xDC00).contains(&units.raw_unit(start - 1))
+    {
+        start -= 1;
+    }
+    let Some(slots) = matcher::exec(&program, units, start, flags.sticky) else {
+        if global_or_sticky {
+            set_last_index(rt, re, 0)?;
+        }
+        return Ok(None);
+    };
+    let found = Found { slots };
+    if global_or_sticky {
+        set_last_index(rt, re, found.end())?;
+    }
+    Ok(Some(found))
+}
+
+fn input_string(rt: &mut Rt, input: Input<'_>, start: usize, end: usize) -> PyResult<Value> {
+    if let Some(bytes) = input.as_bytes() {
+        string::from_latin1(rt, &bytes[start..end])
+    } else {
+        from_utf16(rt, &input.as_u16().expect("a JS UTF-16 subject")[start..end])
+    }
+}
+
+fn substring(rt: &mut Rt, units: Input<'_>, range: Option<(usize, usize)>) -> PyResult<Value> {
+    match range {
+        Some((start, end)) => input_string(rt, units, start, end),
+        None => Ok(Value::UNDEFINED),
+    }
+}
+
+/// The `groups` object of a match, or `undefined` without named groups.
+fn groups_object(rt: &mut Rt, program: &Program, units: Input<'_>, found: &Found) -> PyResult<Value> {
+    if program.names.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    let object = properties::create(rt, Value::NONE)?;
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, object);
+        let storage = Gc::<Dict>::downcast(object).expect("an object");
+        for (group_name, indices) in &program.names {
+            let range = indices.iter().find_map(|&g| found.group(g));
+            let value = substring(rt, units, range)?;
+            let key = new_str(rt, group_name)?;
+            properties::define_data(rt, storage, key, value)?;
+        }
+        Ok(roots[0])
+    })
+}
+
+/// The match array `exec` returns.
+fn match_array(rt: &mut Rt, re: Value, subject: Value, units: Input<'_>, found: &Found) -> PyResult<Value> {
+    let (program, flags) = compiled(rt, re)?;
+    let indices = flags.indices;
+    let out = list::with_capacity(rt, program.captures + 1)?;
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, out.value(rt));
+        roots.set(1, subject);
+        for group in 0..=program.captures {
+            let value = substring(rt, units, found.group(group))?;
+            list::append(rt, out, value)?;
+        }
+        let groups = groups_object(rt, &program, units, found)?;
+        roots.set(2, groups);
+        let index = int_value(i64::try_from(found.start()).unwrap_or(i64::MAX));
+        super::array_props::define_data(rt, out, "index", index)?;
+        super::array_props::define_data(rt, out, "input", roots[1])?;
+        super::array_props::define_data(rt, out, "groups", roots[2])?;
+        if indices {
+            let pairs = index_pairs(rt, &program, found)?;
+            super::array_props::define_data(rt, out, "indices", pairs)?;
+        }
+        Ok(roots[0])
+    })
+}
+
+/// The `indices` array of a `d`-flag match: `[start, end]` per group, with `groups`.
+fn index_pairs(rt: &mut Rt, program: &Program, found: &Found) -> PyResult<Value> {
+    let pairs = list::with_capacity(rt, program.captures + 1)?;
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, pairs.value(rt));
+        let pair_of = |rt: &mut Rt, range: Option<(usize, usize)>| -> PyResult<Value> {
+            match range {
+                Some((start, end)) => {
+                    let start = int_value(i64::try_from(start).unwrap_or(i64::MAX));
+                    let end = int_value(i64::try_from(end).unwrap_or(i64::MAX));
+                    list::from_slice(rt, &[start, end])
+                }
+                None => Ok(Value::UNDEFINED),
+            }
+        };
+        for group in 0..=program.captures {
+            let pair = pair_of(rt, found.group(group))?;
+            list::append(rt, pairs, pair)?;
+        }
+        let groups = if program.names.is_empty() {
+            Value::UNDEFINED
+        } else {
+            let object = properties::create(rt, Value::NONE)?;
+            let storage = Gc::<Dict>::downcast(object).expect("an object");
+            for (group_name, indices) in &program.names {
+                let pair = pair_of(rt, indices.iter().find_map(|&g| found.group(g)))?;
+                let key = new_str(rt, group_name)?;
+                properties::define_data(rt, storage, key, pair)?;
+            }
+            object
+        };
+        super::array_props::define_data(rt, pairs, "groups", groups)?;
+        Ok(roots[0])
+    })
+}
+
+fn regexp_exec(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let (_, flags) = compiled(rt, this)?;
+    with_subject(rt, arg(args, 0), flags.full_unicode(), |rt, subject, units| {
+        match builtin_exec(rt, this, units)? {
+            Some(found) => match_array(rt, this, subject, units, &found),
+            None => Ok(Value::NONE),
+        }
+    })
+}
+
+fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let (_, flags) = compiled(rt, this)?;
+    with_subject(rt, arg(args, 0), flags.full_unicode(), |rt, _, units| {
+        Ok(Value::from_bool(builtin_exec(rt, this, units)?.is_some()))
+    })
+}
+
+fn regexp_to_string(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let source_key = name(rt, "source")?;
+    let source = get_prop(rt, this, source_key)?;
+    let mut text = vec![u16::from(b'/')];
+    text.extend(units_of(rt, source)?);
+    text.push(u16::from(b'/'));
+    let flags_key = name(rt, "flags")?;
+    let flags = get_prop(rt, this, flags_key)?;
+    text.extend(units_of(rt, flags)?);
+    from_utf16(rt, &text)
+}
+
+fn regexp_source(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !is_regexp(rt, this) {
+        return new_str(rt, "(?:)");
+    }
+    let source = utf16_units(Gc::<Str>::exact(instance::field(rt, this, SOURCE)).expect("a string"));
+    from_utf16(rt, &escape_source(&source))
+}
+
+fn regexp_flags(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if !is_regexp(rt, this) {
+        return new_str(rt, "");
+    }
+    let (_, flags) = compiled(rt, this)?;
+    new_str(rt, &flags.text())
+}
+
+fn flag(rt: &mut Rt, this: Value, test: fn(Flags) -> bool) -> PyResult<Value> {
+    if !is_regexp(rt, this) {
+        return Ok(Value::UNDEFINED);
+    }
+    let (_, flags) = compiled(rt, this)?;
+    Ok(Value::from_bool(test(flags)))
+}
+
+fn regexp_has_indices(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.indices)
+}
+
+fn regexp_global(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.global)
+}
+
+fn regexp_ignore_case(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.ignore_case)
+}
+
+fn regexp_multiline(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.multiline)
+}
+
+fn regexp_dot_all(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.dot_all)
+}
+
+fn regexp_unicode(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.unicode)
+}
+
+fn regexp_unicode_sets(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.sets)
+}
+
+fn regexp_sticky(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    flag(rt, this, |f| f.sticky)
+}
+
+/// A `RegExp` from a `match`/`search`/`matchAll` argument: itself, or `new RegExp(value,
+/// flags)`.
+fn coerce_regexp(rt: &mut Rt, value: Value, flags: &str) -> PyResult<Value> {
+    if is_regexp(rt, value) {
+        return Ok(value);
+    }
+    let class = regexp_type(rt)?.value(rt);
+    let flags = new_str(rt, flags)?;
+    call::call(rt, class, &[value, flags], Value::NONE)
+}
+
+/// Every match of a global `re` from index 0, advancing past empty matches.
+fn all_matches(rt: &mut Rt, re: Value, units: Input<'_>) -> PyResult<Vec<Found>> {
+    let (program, flags) = compiled(rt, re)?;
+    set_last_index(rt, re, 0)?;
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos <= units.len() {
+        let Some(slots) = matcher::exec(&program, units, pos, flags.sticky) else { break };
+        let found = Found { slots };
+        pos = if found.start() == found.end() { units.advance_one(found.end(), units.len()) } else { found.end() };
+        out.push(found);
+    }
+    Ok(out)
+}
+
+/// `subject.match(pattern)`: all matched strings for a global regexp, else the `exec`
+/// result.
+///
+/// # Errors
+/// `SyntaxError` for an invalid pattern; `lastIndex` coercion errors.
+pub fn regexp_match(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Value> {
+    let re = coerce_regexp(rt, pattern, "")?;
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, re);
+        let (_, flags) = compiled(rt, re)?;
+        with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
+            if !flags.global {
+                return match builtin_exec(rt, re, units)? {
+                    Some(found) => match_array(rt, re, subject, units, &found),
+                    None => Ok(Value::NONE),
+                };
+            }
+            let found = all_matches(rt, re, units)?;
+            if found.is_empty() {
+                return Ok(Value::NONE);
+            }
+            let out = list::with_capacity(rt, found.len())?;
+            roots.set(1, out.value(rt));
+            for found in &found {
+                let text = input_string(rt, units, found.start(), found.end())?;
+                list::append(rt, out, text)?;
+            }
+            Ok(roots[1])
+        })
+    })
+}
+
+/// `subject.matchAll(pattern)`: an iterator of the match arrays of a global regexp.
+///
+/// # Errors
+/// `TypeError` for a non-global `RegExp`; `SyntaxError` for an invalid pattern.
+pub fn regexp_match_all(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Value> {
+    if is_regexp(rt, pattern) && !compiled(rt, pattern)?.1.global {
+        return Err(type_error(rt, "String.prototype.matchAll called with a non-global RegExp argument"));
+    }
+    let re = coerce_regexp(rt, pattern, "g")?;
+    // Matching runs on a copy, as the specification's species construction does.
+    let flags = instance::field(rt, re, FLAGS);
+    let class = regexp_type(rt)?.value(rt);
+    let matcher_re = call::call(rt, class, &[re, flags], Value::NONE)?;
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, matcher_re);
+        roots.set(1, re);
+        let start = last_index(rt, re)?;
+        set_last_index(rt, matcher_re, start)?;
+        let (_, flags) = compiled(rt, matcher_re)?;
+        with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
+            let out = list::with_capacity(rt, 0)?;
+            roots.set(2, out.value(rt));
+            while let Some(found) = builtin_exec(rt, matcher_re, units)? {
+                if found.start() == found.end() {
+                    let next = units.advance_one(found.end(), units.len());
+                    set_last_index(rt, matcher_re, next)?;
+                }
+                let array = match_array(rt, matcher_re, subject, units, &found)?;
+                list::append(rt, out, array)?;
+                if !flags.global {
+                    break;
+                }
+            }
+            super::protos::array_value_iterator(rt, out)
+        })
+    })
+}
+
+/// `subject.search(pattern)`: the index of the first match, or -1; `lastIndex` is kept.
+///
+/// # Errors
+/// `SyntaxError` for an invalid pattern; `lastIndex` access errors.
+pub fn regexp_search(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Value> {
+    let re = coerce_regexp(rt, pattern, "")?;
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, re);
+        let (program, flags) = compiled(rt, re)?;
+        with_subject(rt, subject, flags.full_unicode(), |rt, _, units| {
+            let key = last_index_key(rt)?;
+            roots.set(1, get_prop(rt, re, key)?);
+            set_last_index(rt, re, 0)?;
+            let found = matcher::exec(&program, units, 0, flags.sticky);
+            if flags.global || flags.sticky {
+                set_last_index(rt, re, found.as_ref().map_or(0, |slots| slots[1]))?;
+            }
+            set_prop(rt, re, key, roots[1])?;
+            Ok(int_value(found.map_or(-1, |slots| i64::try_from(slots[0]).unwrap_or(i64::MAX))))
+        })
+    })
+}
+
+/// `subject.split(re)`: the pieces between the matches, with the captures in between.
+///
+/// # Errors
+/// Allocation failures.
+pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value) -> PyResult<Value> {
+    let (program, flags) = compiled(rt, re)?;
+    with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
+        let out = list::with_capacity(rt, 0)?;
+        rooted(rt, 1, |rt, roots| {
+            roots.set(0, out.value(rt));
+            let size = units.len();
+            if size == 0 {
+                if matcher::exec(&program, units, 0, true).is_none() {
+                    list::append(rt, out, subject)?;
+                }
+                return Ok(roots[0]);
+            }
+            let (mut p, mut q) = (0, 0);
+            while q < size {
+                let Some(slots) = matcher::exec(&program, units, q, true) else {
+                    q = units.advance_one(q, size);
+                    continue;
+                };
+                let end = slots[1].min(size);
+                if end == p {
+                    q = units.advance_one(q, size);
+                    continue;
+                }
+                let piece = input_string(rt, units, p, q)?;
+                list::append(rt, out, piece)?;
+                let found = Found { slots };
+                for group in 1..=program.captures {
+                    let value = substring(rt, units, found.group(group))?;
+                    list::append(rt, out, value)?;
+                }
+                p = end;
+                q = p;
+            }
+            let rest = input_string(rt, units, p, size)?;
+            list::append(rt, out, rest)?;
+            Ok(roots[0])
+        })
+    })
+}
+
+fn append_input(out: &mut Vec<u16>, input: Input<'_>, start: usize, end: usize) {
+    if let Some(bytes) = input.as_bytes() {
+        out.extend(bytes[start..end].iter().copied().map(u16::from));
+    } else {
+        out.extend_from_slice(&input.as_u16().expect("a JS UTF-16 subject")[start..end]);
+    }
+}
+
+/// `GetSubstitution`: expands `$$`, `$&`, `` $` ``, `$'`, `$n`, `$nn` and `$<name>`.
+fn substitution(
+    rt: &mut Rt,
+    template: &[u16],
+    units: Input<'_>,
+    found: &Found,
+    captures: usize,
+    groups: Value,
+) -> PyResult<Vec<u16>> {
+    let mut out = Vec::with_capacity(template.len());
+    let mut index = 0;
+    let digit = |u: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&u).then(|| usize::from(u - u16::from(b'0')));
+    while index < template.len() {
+        let unit = template[index];
+        if unit != u16::from(b'$') || index + 1 == template.len() {
+            out.push(unit);
+            index += 1;
+            continue;
+        }
+        let next = template[index + 1];
+        match next {
+            0x24 => {
+                out.push(next);
+                index += 2;
+            }
+            0x26 => {
+                append_input(&mut out, units, found.start(), found.end());
+                index += 2;
+            }
+            0x60 => {
+                append_input(&mut out, units, 0, found.start());
+                index += 2;
+            }
+            0x27 => {
+                append_input(&mut out, units, found.end().min(units.len()), units.len());
+                index += 2;
+            }
+            0x3C if !groups.is_undefined() => {
+                let Some(close) = template[index + 2..].iter().position(|&u| u == u16::from(b'>')) else {
+                    out.push(unit);
+                    index += 1;
+                    continue;
+                };
+                let group_name = from_utf16(rt, &template[index + 2..index + 2 + close])?;
+                let value = get_prop(rt, groups, group_name)?;
+                if !value.is_undefined() {
+                    out.extend(units_of(rt, value)?);
+                }
+                index += close + 3;
+            }
+            _ => {
+                let Some(first) = digit(next) else {
+                    out.push(unit);
+                    index += 1;
+                    continue;
+                };
+                let two = template.get(index + 2).and_then(|&u| digit(u)).map(|second| first * 10 + second);
+                let (group, width) = match two {
+                    Some(n) if (1..=captures).contains(&n) => (n, 2),
+                    _ if (1..=captures).contains(&first) => (first, 1),
+                    _ => {
+                        out.push(unit);
+                        index += 1;
+                        continue;
+                    }
+                };
+                if let Some((start, end)) = found.group(group) {
+                    append_input(&mut out, units, start, end);
+                }
+                index += 1 + width;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `subject.replace(re, replacement)` / `replaceAll`.
+///
+/// # Errors
+/// `TypeError` for `replaceAll` with a non-global `RegExp`; the replacer's exceptions.
+pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value, all: bool) -> PyResult<Value> {
+    let (program, flags) = compiled(rt, re)?;
+    if all && !flags.global {
+        return Err(type_error(rt, "replaceAll must be called with a global RegExp"));
+    }
+    rooted(rt, 5, |rt, roots| {
+        roots.set(0, re);
+        roots.set(1, subject);
+        roots.set(2, replacement);
+        with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
+            let functional = is_callable(rt, replacement);
+            let template = if functional { Vec::new() } else { units_of(rt, replacement)? };
+            let results = if flags.global {
+                all_matches(rt, re, units)?
+            } else {
+                builtin_exec(rt, re, units)?.into_iter().collect()
+            };
+            let mut out = Vec::with_capacity(units.len());
+            let mut next = 0;
+            for found in &results {
+                let position = found.start().min(units.len());
+                let groups = groups_object(rt, &program, units, found)?;
+                roots.set(3, groups);
+                let replaced = if functional {
+                    let call_args = list::with_capacity(rt, program.captures + 4)?;
+                    roots.set(4, call_args.value(rt));
+                    for group in 0..=program.captures {
+                        let value = substring(rt, units, found.group(group))?;
+                        list::append(rt, call_args, value)?;
+                    }
+                    list::append(rt, call_args, int_value(i64::try_from(position).unwrap_or(i64::MAX)))?;
+                    list::append(rt, call_args, subject)?;
+                    if !roots[3].is_undefined() {
+                        list::append(rt, call_args, roots[3])?;
+                    }
+                    let snapshot = super::protos::list_snapshot(rt, call_args)?;
+                    let result = call_this(rt, roots[2], Value::UNDEFINED, objects::tuple::as_slice(&snapshot))?;
+                    units_of(rt, result)?
+                } else {
+                    substitution(rt, &template, units, found, program.captures, roots[3])?
+                };
+                if position >= next {
+                    append_input(&mut out, units, next, position);
+                    out.extend_from_slice(&replaced);
+                    next = found.end().max(position);
+                }
+            }
+            append_input(&mut out, units, next, units.len());
+            from_utf16(rt, &out)
+        })
+    })
+}
