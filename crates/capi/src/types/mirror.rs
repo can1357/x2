@@ -182,6 +182,74 @@ pub(crate) unsafe fn present_as_static(
     Ok(tp)
 }
 
+/// Calls `f` with the C references a bound type mirror owns that mirror references of its x2
+/// type (`tp_base`, `tp_bases`, `tp_mro`, `tp_dict`, as [`fill_mirror`] last synced them),
+/// for the C API's cycle detection (`cycles::owned`): their liveness comes from the x2
+/// graph. Without them a class whose type object reached C stayed alive through its own
+/// `tp_mro` (the tuple's mirror, counted by the type, holds the type). Fields that no longer
+/// match the x2 type (it changed since the last fill) are not reported, and neither are the
+/// fields of C-defined types, whose owners C code may have set.
+///
+/// # Safety
+/// After init; `op` is a bound, headed type object.
+pub(crate) unsafe fn visit_owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
+    let tp = op.cast::<PyTypeObject>();
+    // SAFETY: a valid type object (caller contract); the record reference ends here.
+    if unsafe { record(tp) }.is_none_or(|record| record.origin != Origin::Mirror) {
+        return;
+    }
+    // SAFETY: as above.
+    let Some(ty) = (unsafe { type_of_c(tp) }) else {
+        return;
+    };
+    // SAFETY: as above; each field is null or a counted reference.
+    unsafe {
+        let base = (*tp).tp_base;
+        if !base.is_null() && type_of_c(base).is_some() && type_of_c(base) == ty.base.get() {
+            f(base.cast());
+        }
+        // The head's value, not the bindings map: the collector holds the map while it asks.
+        let mirrors = |field: *mut PyObject, value: Value| {
+            !field.is_null()
+                && crate::mirror::has_head(field)
+                && crate::mirror::flags_of(field) & crate::mirror::MirrorFlags::BOUND != 0
+                && (*crate::mirror::head(field)).value == value
+        };
+        for (field, value) in [
+            ((*tp).tp_bases, ty.bases.get()),
+            ((*tp).tp_mro, ty.mro.get()),
+            ((*tp).tp_dict, ty.dict.get()),
+        ] {
+            if mirrors(field, value) {
+                f(field);
+            }
+        }
+    }
+}
+
+/// Breaks the cycle of a type mirror the collector found garbage (its x2 type died while
+/// its own fields kept it counted, `cycles::clear_garbage`): releases `tp_mro`, whose tuple
+/// holds the type, as CPython's `type_clear` does. `tp_base`, `tp_bases` and `tp_dict` stay:
+/// instances in the same garbage are deallocated after this, through `subtype_dealloc`'s walk
+/// of `tp_base` to their C base's deallocator; the rest goes when the count reaches zero
+/// ([`kind_clear`]).
+///
+/// # Safety
+/// After init; `op` is a held type mirror whose value died.
+pub(crate) unsafe fn clear_owned(op: *mut PyObject) {
+    let tp = op.cast::<PyTypeObject>();
+    // SAFETY: a valid type object (caller contract); the record reference ends here.
+    if unsafe { record(tp) }.is_none_or(|record| record.origin != Origin::Mirror) {
+        return;
+    }
+    // SAFETY: the field is detached before it is released (releasing may run C
+    // deallocators).
+    unsafe {
+        let mro = core::mem::replace(&mut (*tp).tp_mro, null_mut());
+        refcnt::xdecref(mro);
+    }
+}
+
 /// The C type object that lays out instances of `ty`: the nearest static or
 /// extension-defined type on its `__base__` chain after itself (`PyBaseObject_Type` at
 /// worst). The chain, not the MRO: in `class M(Mixin, Engine)` the layout is `Engine`'s.
@@ -282,8 +350,7 @@ pub(crate) unsafe fn fill_mirror(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type
         sync_field(rt, &raw mut (*tp).tp_bases, ty.bases.get())?;
         sync_field(rt, &raw mut (*tp).tp_dict, ty.dict.get())?;
         // C reads `tp_mro` directly (numpy's `_descr_from_subtype`); the tuple holds the type
-        // itself, so a class whose type object reached C stays alive (cycles through C
-        // objects are not collected, ADR 0051).
+        // itself, a cycle through C objects the collector explains ([`visit_owned`]).
         sync_field(rt, &raw mut (*tp).tp_mro, ty.mro.get())?;
 
         slots_rev::fill(rt, tp, ty)?;

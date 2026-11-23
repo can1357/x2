@@ -176,3 +176,32 @@ gc.collect()
 show("tagged ref dead", lambda: (plain_ref(), callback_ref(), py_ref(), len(fired),
                                  "TaggedRef" in fired, any(item is py_ref for item in fired),
                                  plain_ref.tag, py_ref.tag))
+
+
+def class_survivors(base, make):
+    refs = []
+    for index in range(3):
+        class Sub(base):
+            pass
+        make(Sub)
+        refs.append(weakref.ref(Sub))
+        del Sub
+    for _ in range(3):
+        gc.collect()
+    return sum(ref() is not None for ref in refs)
+
+
+import weakref
+
+holders_before = m.holder_deallocs()
+show("classes die", lambda: (
+    class_survivors(m.Holder, lambda cls: cls().__setattr__("payload", cls)),
+    class_survivors(m.Holder, lambda cls: cls()),
+    class_survivors(m.Measure, lambda cls: cls(1.5)),
+    class_survivors(m.Plain, lambda cls: cls()),
+    class_survivors(m.Tick, lambda cls: cls(3001)),
+    class_survivors(m.TaggedRef, lambda cls: cls(m)),
+    class_survivors(object, lambda cls: m.inspect(cls())),
+    class_survivors(object, lambda cls: m.inspect(cls)),
+))
+show("holder deallocs", lambda: m.holder_deallocs() - holders_before)

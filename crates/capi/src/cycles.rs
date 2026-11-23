@@ -149,7 +149,8 @@ unsafe fn traverse(op: *mut PyObject, mut f: &mut dyn FnMut(*mut PyObject)) {
 }
 
 /// Calls `f` with every C reference the headed object `op` owns that trial deletion explains:
-/// its `tp_traverse` referents, its pins, and a bound tuple mirror's items.
+/// its `tp_traverse` referents, its pins, and the references a bound mirror's kind holds for
+/// its value (tuple items, a type mirror's `tp_mro`/`tp_bases`/`tp_dict`/`tp_base`, ...).
 ///
 /// # Safety
 /// As for [`traverse`].
@@ -191,6 +192,7 @@ unsafe fn owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
             MirrorKind::Descr => crate::descr::visit_owned(op, &mut visit),
             MirrorKind::Code => crate::eval::visit_owned(op, &mut visit),
             MirrorKind::Module => crate::module::visit_owned(op, &mut visit),
+            MirrorKind::Type => crate::types::mirror::visit_owned(op, &mut visit),
             _ => {}
         }
     }
@@ -497,7 +499,8 @@ pub unsafe fn sweep_major(state: &mut CapiState) -> bool {
 
 /// Breaks the cycles of the garbage the last major collection held (CPython's
 /// `delete_garbage`): runs each `tp_finalize` not run yet; when none ran, calls each tracked
-/// block's `tp_clear` and drops each object's pins; then releases the holds, so the objects
+/// block's `tp_clear`, a type mirror's `tp_mro` (`types::mirror::clear_owned`) and drops each
+/// object's pins; then releases the holds, so the objects
 /// whose counts reach zero are deallocated. A finalizer may resurrect objects, so a pass that
 /// ran one only releases the holds and leaves the rest to the next collection. Returns whether
 /// there was garbage.
@@ -556,6 +559,9 @@ pub fn clear_garbage(rt: &mut Rt) -> bool {
                     {
                         let _ = clear(op);
                         report(rt, "Exception ignored while clearing a C object");
+                    }
+                    if (*mirror::head(op)).kind == MirrorKind::Type {
+                        crate::types::mirror::clear_owned(op);
                     }
                     pins::clear(op);
                 }

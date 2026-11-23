@@ -10,7 +10,8 @@
    while a Python subclass overrides __new__ (pandas' _NaT/NaTType), and a spec type over
    datetime whose own read-only `_year` must not hide the base's storage (pandas'
    _Timestamp), and a weakref.ref subclass whose tp_new calls _PyWeakref_RefType's
-   (gevent's Cython ValuedWeakRef).  A spec type without
+   (gevent's Cython ValuedWeakRef).  Python subclasses of C types are collected once their
+   instances are gone, also when the class object reached C code.  A spec type without
    Py_tp_new inherits object's, so object.__new__(PythonSubclass) is safe (zope.interface's
    _ImmutableDeclaration); one with its own tp_new is not. */
 #define PY_SSIZE_T_CLEAN
@@ -427,6 +428,44 @@ static PyTypeObject TaggedRef_Type = {
     .tp_members = tagged_ref_members,
 };
 
+/* ---- static type over object with its own tp_dealloc (Python subclasses must die) ---- */
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *payload;
+} HolderObject;
+
+static long holder_deallocs;
+
+static void
+holder_dealloc(PyObject *self)
+{
+    holder_deallocs++;
+    Py_CLEAR(((HolderObject *)self)->payload);
+    Py_TYPE(self)->tp_free(self);
+}
+
+static PyObject *
+holder_get_deallocs(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    return PyLong_FromLong(holder_deallocs);
+}
+
+static PyMemberDef holder_members[] = {
+    {"payload", Py_T_OBJECT_EX, offsetof(HolderObject, payload), 0, NULL},
+    {NULL}
+};
+
+static PyTypeObject Holder_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "t_builtinsub.Holder",
+    .tp_basicsize = sizeof(HolderObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = PyType_GenericNew,
+    .tp_dealloc = holder_dealloc,
+    .tp_members = holder_members,
+};
+
 /* ---- spec types over object: inherited tp_new (Plain) and their own (Owned) ---- */
 
 typedef struct {
@@ -493,6 +532,7 @@ inspect(PyObject *module, PyObject *obj)
 static PyMethodDef module_methods[] = {
     {"inspect", inspect, METH_O, NULL},
     {"tick_deallocs", tick_get_deallocs, METH_NOARGS, NULL},
+    {"holder_deallocs", holder_get_deallocs, METH_NOARGS, NULL},
     {NULL}
 };
 
@@ -518,7 +558,8 @@ PyInit_t_builtinsub(void)
     if (PyType_Ready(&Measure_Type) < 0 || PyType_Ready(&Pair_Type) < 0 ||
         PyType_Ready(&CountingDict_Type) < 0 || PyType_Ready(&Failure_Type) < 0 ||
         PyType_Ready(&Error_Type) < 0 || PyType_Ready(&StaticProperty_Type) < 0 ||
-        PyType_Ready(&Stamp_Type) < 0 || PyType_Ready(&TaggedRef_Type) < 0) {
+        PyType_Ready(&Stamp_Type) < 0 || PyType_Ready(&TaggedRef_Type) < 0 ||
+        PyType_Ready(&Holder_Type) < 0) {
         return NULL;
     }
     PyObject *module = PyModule_Create(&module_def);
@@ -533,6 +574,7 @@ PyInit_t_builtinsub(void)
         PyModule_AddObjectRef(module, "static_property", (PyObject *)&StaticProperty_Type) < 0 ||
         PyModule_AddObjectRef(module, "Stamp", (PyObject *)&Stamp_Type) < 0 ||
         PyModule_AddObjectRef(module, "TaggedRef", (PyObject *)&TaggedRef_Type) < 0 ||
+        PyModule_AddObjectRef(module, "Holder", (PyObject *)&Holder_Type) < 0 ||
         PyModule_Add(module, "Plain", PyType_FromSpec(&plain_spec)) < 0 ||
         PyModule_Add(module, "Owned", PyType_FromSpec(&owned_spec)) < 0 ||
         PyModule_Add(module, "Tick",

@@ -1092,13 +1092,19 @@ Reference cycles through C objects are collected at major collections, CPython's
   `CycleState::garbage`; C-only ones are counted for `gc.collect()` (`Rt::note_capi_cyclic`).
 - **Breaking** (`clear_garbage`, first step of the service): runs each tracked GC object's
   `tp_finalize` not run yet (`FINALIZED`); if one ran, only releases the holds (the next
-  collection retries, as resurrection is possible); else calls each tracked object's `tp_clear`
-  and drops every pin, then releases the holds, so counts reach zero and `tp_dealloc` runs.
+  collection retries, as resurrection is possible); else calls each tracked object's `tp_clear`,
+  releases a type mirror's `tp_mro` (`types::mirror::clear_owned`, CPython's `type_clear`;
+  `tp_base` stays for the `subtype_dealloc` of its instances in the same garbage) and drops
+  every pin, then releases the holds, so counts reach
+  zero and `tp_dealloc` runs.
 - **Owned mirror storage.** Trial deletion (`cycles::owned`) subtracts every reference a
   bound mirror's own C storage holds: `tp_traverse`, pins, tuple items, slice
   `start`/`stop`/`step`, builtin-function `m_self`/`m_module`, descriptor `d_type`/`d_name`,
-  datetime `tzinfo`, code fields and module `md_name`, so cycles through any of them are
-  collected (cells hold their value through pins).
+  datetime `tzinfo`, code fields, module `md_name`, and a class mirror's `tp_base`/`tp_bases`/
+  `tp_mro`/`tp_dict` while they are its x2 type's (`types::mirror::visit_owned`; without them
+  every class whose type object reached C stayed alive through its own `tp_mro`), so cycles
+  through any of them are collected (cells hold their value through pins). Test:
+  `capi/tests/t_builtinsub.c` ("classes die").
 - **`DEBUG_SAVEALL`.** An explicit collection that keeps its garbage gives each C-only member
   its x2 value (a companion) instead of clearing it; `gc.garbage` lists it after the
   Python-visible members (`capi::take_saved_garbage`). Test: `capi/tests/t_cycles.c`.
