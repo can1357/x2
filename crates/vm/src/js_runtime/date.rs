@@ -3,8 +3,12 @@
 //!
 //! The arithmetic is the specification's (ECMA-262 §21.4.1): `MakeTime`, `MakeDay`,
 //! `MakeDate` and `TimeClip` in IEEE doubles, in its evaluation order, and the proleptic
-//! Gregorian calendar for the year/month/day fields. Local time is the host's time zone
-//! (`localtime_r`'s `tm_gmtoff` at each instant), and the clock is the system's wall clock.
+//! Gregorian calendar for the year/month/day fields. Local time is JSC's `DateCache`: the
+//! default time zone's ICU calendar (`intl::time_zone`, the host's zone unless `TZ` writes or
+//! `bun:jsc` override it) gives the offset at each instant, and local wall times map back to
+//! UTC through the earlier offset of a repeated or skipped wall time. The clock is the
+//! system's wall clock. `toLocaleString` and its date/time variants format through
+//! `Intl.DateTimeFormat` (`internal:intl/date-time-format`), as JSC's do.
 //!
 //! `Date.parse` accepts the Date Time String Format (date-only forms are UTC, date-time forms
 //! without an offset are local; extra fraction digits are truncated to milliseconds), then
@@ -26,6 +30,7 @@ use objects::{
     typeops,
 };
 
+use super::intl::time_zone;
 use super::ops_helpers::{get_prop, is_primitive, to_primitive};
 use super::{
     arg, call_this, int_value, is_callable, is_js_instance, js_to_number, js_to_string, name,
@@ -245,14 +250,14 @@ static DATE_METHODS: &[MethodDef] = &[
     method("toGMTString", |rt, this, _| {
         format_this(rt, this, Format::Utc)
     }),
-    method("toLocaleString", |rt, this, _| {
-        format_this(rt, this, Format::Locale)
+    method("toLocaleString", |rt, this, args| {
+        to_locale(rt, this, args, "toLocaleString")
     }),
-    method("toLocaleDateString", |rt, this, _| {
-        format_this(rt, this, Format::LocaleDate)
+    method("toLocaleDateString", |rt, this, args| {
+        to_locale(rt, this, args, "toLocaleDateString")
     }),
-    method("toLocaleTimeString", |rt, this, _| {
-        format_this(rt, this, Format::LocaleTime)
+    method("toLocaleTimeString", |rt, this, args| {
+        to_locale(rt, this, args, "toLocaleTimeString")
     }),
 ];
 
@@ -581,117 +586,56 @@ impl Parts {
 // Local time.
 // ---------------------------------------------------------------------------------------
 
-#[cfg(unix)]
-unsafe extern "C" {
-    fn tzset();
+/// The largest magnitude of a time value, as an integer.
+const MAX_TIME_MS: i64 = 8_640_000_000_000_000;
+
+/// `canNarrowToInt64Milliseconds`: whether local-time arithmetic applies to `ms` (the time
+/// value range plus one day of zone offset).
+fn can_narrow(ms: f64) -> bool {
+    ms.is_finite() && ms.abs() <= MAX_TIME + MS_PER_DAY
 }
 
-/// The host zone's offset from UTC at the instant `time` (ms), and its abbreviation.
-#[cfg(unix)]
-fn zone_at(time: f64) -> (f64, Option<String>) {
-    static TZSET: std::sync::Once = std::sync::Once::new();
-    // SAFETY: `tzset` only initializes libc's zone state, once.
-    TZSET.call_once(|| unsafe { tzset() });
-    let seconds = (time / MS_PER_SECOND).floor();
-    if !seconds.is_finite() {
-        return (0.0, None);
-    }
-    let seconds = seconds as libc::time_t;
-    // SAFETY: `tm` is plain data, fully written by a successful `localtime_r`.
-    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    // SAFETY: both pointers are valid for the call.
-    if unsafe { libc::localtime_r(&raw const seconds, &raw mut tm) }.is_null() {
-        return (0.0, None);
-    }
-    let abbreviation = if tm.tm_zone.is_null() {
-        None
-    } else {
-        // SAFETY: a non-null `tm_zone` is a NUL-terminated string owned by libc.
-        let text = unsafe { core::ffi::CStr::from_ptr(tm.tm_zone) };
-        Some(text.to_string_lossy().into_owned()).filter(|name| !name.is_empty())
-    };
-    (tm.tm_gmtoff as f64 * MS_PER_SECOND, abbreviation)
+/// `WTF::equivalentYear`: the year in 2008–2035 with the same leap-ness and first weekday.
+fn equivalent_year(year: i64) -> i64 {
+    let week_day = (days_from_civil(year, 1, 1) + 4).rem_euclid(7);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let recent = (if leap { 1956 } else { 1967 }) + (week_day * 12) % 28;
+    2008 + (recent + 3 * 28 - 2008) % 28
 }
 
-/// UCRT supplies the local calendar fields but no offset; compare them to UTC's epoch.
-#[cfg(windows)]
-fn zone_at(time: f64) -> (f64, Option<String>) {
-    use core::ffi::{CStr, c_char, c_int};
-    use core::mem::MaybeUninit;
-    use std::sync::Once;
-
-    unsafe extern "C" {
-        fn _tzset();
-        fn _get_tzname(size: *mut usize, buffer: *mut c_char, len: usize, daylight: c_int) -> c_int;
-    }
-
-    static TZSET: Once = Once::new();
-    // SAFETY: initializes UCRT's time-zone state.
-    TZSET.call_once(|| unsafe { _tzset() });
-    let seconds = (time / MS_PER_SECOND).floor();
-    if !seconds.is_finite() {
-        return (0.0, None);
-    }
-    let seconds = seconds as libc::time_t;
-    let mut local = MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: both pointers refer to valid storage for the duration of the conversion.
-    if unsafe { libc::localtime_s(local.as_mut_ptr(), &raw const seconds) } != 0 {
-        return (0.0, None);
-    }
-    // SAFETY: the CRT initialized the calendar structure on success.
-    let local = unsafe { local.assume_init() };
-    let day = days_from_civil(
-        i64::from(local.tm_year) + 1900,
-        i64::from(local.tm_mon) + 1,
-        i64::from(local.tm_mday),
-    );
-    let local_seconds = day * 86_400
-        + i64::from(local.tm_hour) * 3_600
-        + i64::from(local.tm_min) * 60
-        + i64::from(local.tm_sec);
-    let mut zone = [0u8; 128];
-    let mut size = 0;
-    // SAFETY: `zone` has the stated writable length; `_get_tzname` reports the status.
-    let status = unsafe {
-        _get_tzname(&raw mut size, zone.as_mut_ptr().cast(), zone.len(), i32::from(local.tm_isdst > 0))
-    };
-    let abbreviation = if status == 0 {
-        CStr::from_bytes_until_nul(&zone)
-            .ok()
-            .filter(|name| !name.is_empty())
-            .map(|name| name.to_string_lossy().into_owned())
-    } else {
-        None
-    };
-    ((local_seconds - seconds as i64) as f64 * MS_PER_SECOND, abbreviation)
+/// `WTF::equivalentTime`: `ms` moved to the same date and time of the equivalent year.
+fn equivalent_time(ms: i64) -> i64 {
+    const DAY: i64 = 86_400_000;
+    let days = ms.div_euclid(DAY);
+    let within = ms - days * DAY;
+    let (year, month, day) = civil_from_days(days);
+    let new_days = days_from_civil(equivalent_year(year), month, 1) + day - 1;
+    new_days * DAY + within
 }
 
-/// The offset (ms) of local time from UTC at the instant `time`.
-fn offset_at(time: f64) -> f64 {
-    zone_at(time).0
+/// `DateCache::localTimeOffset`: whether daylight time applies and the zone's offset (ms) at
+/// the UTC instant `ms`, or for the local wall time `ms` when `local`. Beyond the time-value
+/// range the equivalent time stands in.
+fn zone_offset(ms: i64, local: bool) -> (bool, f64) {
+    let ms = if (-MAX_TIME_MS..=MAX_TIME_MS).contains(&ms) { ms } else { equivalent_time(ms) };
+    time_zone::local_offset(ms as f64, local)
 }
 
 /// `LocalTime(t)`.
 fn local_time(time: f64) -> f64 {
-    time + offset_at(time)
+    if !can_narrow(time) {
+        return time;
+    }
+    time + zone_offset(time as i64, false).1
 }
 
-/// `UTC(t)` of a local time: of two instants showing it (a repeated hour) the earlier, and
-/// for a skipped hour the instant using the offset before the transition.
+/// `UTC(t)` of a local time (`TimeType::LocalTime`): of two instants showing it (a repeated
+/// wall time) the earlier, and for a skipped wall time the offset before the transition.
 fn utc_of_local(local: f64) -> f64 {
-    if !local.is_finite() {
-        return f64::NAN;
+    if !can_narrow(local) {
+        return local;
     }
-    let first = offset_at(local);
-    let second = offset_at(local - first);
-    let fits = |offset: f64| offset_at(local - offset) == offset;
-    let offset = match (fits(first), fits(second)) {
-        (true, true) => first.max(second),
-        (true, false) => first,
-        (false, true) => second,
-        (false, false) => first.min(second),
-    };
-    local - offset
+    local - zone_offset(local as i64, true).1
 }
 
 // ---------------------------------------------------------------------------------------
@@ -733,7 +677,9 @@ fn get_timezone_offset(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value>
     if time.is_nan() {
         return Ok(number_value(f64::NAN));
     }
-    Ok(number_value((time - local_time(time)) / MS_PER_MINUTE))
+    // `-utcOffsetInMinute`: the offset in whole minutes, truncated.
+    let offset = zone_offset(time as i64, false).1 as i64;
+    Ok(int_value(-(offset / 60_000)))
 }
 
 /// The broken-down fields a getter reads.
@@ -932,12 +878,6 @@ enum Format {
     Time,
     /// `toUTCString`: `Sat, 01 Jan 2000 00:00:00 GMT`.
     Utc,
-    /// `toLocaleString`: `1/1/2000, 12:00:00 AM`.
-    Locale,
-    /// `toLocaleDateString`: `1/1/2000`.
-    LocaleDate,
-    /// `toLocaleTimeString`: `12:00:00 AM`.
-    LocaleTime,
 }
 
 fn format_this(rt: &mut Rt, this: Value, format: Format) -> PyResult<Value> {
@@ -959,7 +899,7 @@ fn format_time(time: f64, format: Format) -> String {
     if time.is_nan() {
         return "Invalid Date".to_owned();
     }
-    let (offset, abbreviation) = zone_at(time);
+    let (is_dst, offset) = zone_offset(time as i64, false);
     let p = Parts::of(time + offset);
     let date = || {
         format!(
@@ -971,10 +911,10 @@ fn format_time(time: f64, format: Format) -> String {
         )
     };
     let clock = || {
-        let minutes = (offset / MS_PER_MINUTE) as i64;
+        let minutes = offset as i64 / 60_000;
         let sign = if minutes < 0 { '-' } else { '+' };
-        let zone = abbreviation
-            .as_deref()
+        let zone = time_zone::display_name(is_dst)
+            .filter(|name| !name.is_empty())
             .map_or_else(String::new, |name| format!(" ({name})"));
         format!(
             "{:02}:{:02}:{:02} GMT{sign}{:02}{:02}{zone}",
@@ -985,21 +925,31 @@ fn format_time(time: f64, format: Format) -> String {
             minutes.abs() % 60
         )
     };
-    let locale_date = || format!("{}/{}/{}", p.month + 1, p.date, p.year);
-    let locale_time = || {
-        let hour12 = if p.hours % 12 == 0 { 12 } else { p.hours % 12 };
-        let meridiem = if p.hours < 12 { "AM" } else { "PM" };
-        format!("{hour12}:{:02}:{:02} {meridiem}", p.minutes, p.seconds)
-    };
     match format {
         Format::Full => format!("{} {}", date(), clock()),
         Format::Date => date(),
         Format::Time => clock(),
-        Format::Locale => format!("{}, {}", locale_date(), locale_time()),
-        Format::LocaleDate => locale_date(),
-        Format::LocaleTime => locale_time(),
         Format::Utc => utc_string(time),
     }
+}
+
+/// `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` (ECMA-402,
+/// DatePrototype.cpp): `"Invalid Date"` for a NaN time value, else the time formatted by an
+/// `Intl.DateTimeFormat` for the arguments (the cached default one when both are undefined).
+fn to_locale(rt: &mut Rt, this: Value, args: &[Value], export: &'static str) -> PyResult<Value> {
+    if !is_date(rt, this) {
+        return Err(type_error(rt, "Type error"));
+    }
+    let time = time_value(rt, this);
+    if time.is_nan() {
+        return new_str(rt, "Invalid Date");
+    }
+    super::intl::call_export(
+        rt,
+        "internal:intl/date-time-format",
+        export,
+        &[number_value(time), arg(args, 0), arg(args, 1)],
+    )
 }
 
 /// `toUTCString` of a finite time value.

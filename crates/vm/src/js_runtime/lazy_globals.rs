@@ -30,6 +30,7 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("File", "internal:web", "File"),
     ("FormData", "internal:web", "FormData"),
     ("Headers", "internal:web", "Headers"),
+    ("Intl", "internal:intl", "default"),
     ("ReadableByteStreamController", "internal:web", "ReadableByteStreamController"),
     ("ReadableStream", "internal:web", "ReadableStream"),
     ("ReadableStreamBYOBReader", "internal:web", "ReadableStreamBYOBReader"),

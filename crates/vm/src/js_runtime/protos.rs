@@ -315,6 +315,7 @@ pub(super) static ARRAY_METHODS: &[MethodDef] = &[
     method("values", array_values).with_js_length(0),
     method("entries", array_entries).with_js_length(0),
     method("toString", array_to_string).with_js_length(0),
+    method("toLocaleString", array_to_locale_string).with_js_length(0),
 ];
 
 fn array_push(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -595,6 +596,86 @@ pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 fn array_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let _array = this_array!(rt, args, "toString");
     array_join(rt, Value::NONE, &args[..1])
+}
+
+/// The objects whose `Array.prototype.toLocaleString` is running: JSC's
+/// `StringRecursionChecker` stack (enabled for it in Bun's build), so a cycle yields `""`.
+static LOCALE_STRING_STACK: crate::registry::StateKey = crate::registry::StateKey::new("js.array.to_locale_string_stack");
+
+/// The [`LOCALE_STRING_STACK`] list, created on first use.
+fn locale_string_stack(rt: &mut Rt) -> PyResult<Gc<List>> {
+    if let Some(stack) = Gc::<List>::exact(super::state_rt(rt, &LOCALE_STRING_STACK)) {
+        return Ok(stack);
+    }
+    let stack = list::with_capacity(rt, 4)?;
+    let value = stack.value(rt);
+    vm_of(rt).set_state(&LOCALE_STRING_STACK, value);
+    Ok(stack)
+}
+
+/// `Array.prototype.toLocaleString(locales, options)` (JSC's `arrayProtoFuncToLocaleString`):
+/// `ToObject(this)`, `ToLength(length)`, then each element's `toLocaleString(locales,
+/// options)` joined with `,` (`undefined` and `null` give `""`). A receiver already being
+/// converted further up the stack gives `""`.
+fn array_to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let this = args[0];
+    if this.is_none() || this.is_undefined() {
+        let shown = if this.is_none() { "null" } else { "undefined" };
+        return Err(type_error(rt, format_args!("{shown} is not an object")));
+    }
+    // A primitive receiver gets a fresh wrapper object, which is never on the stack.
+    if is_primitive(this) {
+        return locale_string_parts(rt, this, arg(args, 1), arg(args, 2));
+    }
+    let stack = locale_string_stack(rt)?;
+    if (0..list::len(stack)).any(|index| list::item_at(stack, index) == Some(this)) {
+        return new_str(rt, "");
+    }
+    list::append(rt, stack, this)?;
+    let depth = list::len(stack);
+    let result = locale_string_parts(rt, this, arg(args, 1), arg(args, 2));
+    let stack = locale_string_stack(rt)?;
+    list::truncate(stack, depth - 1);
+    result
+}
+
+/// The joined `toLocaleString` results of `this`'s elements.
+fn locale_string_parts(rt: &mut Rt, this: Value, locales: Value, options: Value) -> PyResult<Value> {
+    let length = match Gc::<List>::downcast(this) {
+        Some(items) => list::len(items) as f64,
+        None => {
+            let key = super::name(rt, "length")?;
+            let length = get_prop(rt, this, key)?;
+            let length = js_to_number(rt, length)?;
+            if length > 0.0 { length.floor().min(9_007_199_254_740_991.0) } else { 0.0 }
+        }
+    };
+    let mut out: Vec<u16> = Vec::new();
+    let mut index = 0_u64;
+    while (index as f64) < length {
+        if index > 0 {
+            out.push(u16::from(b','));
+        }
+        let element = match Gc::<List>::downcast(this) {
+            Some(items) => get_item(rt, items, index as usize)?,
+            None => get_prop(rt, this, int_value(i64::try_from(index).unwrap_or(i64::MAX)))?,
+        };
+        if !element.is_none() && !element.is_undefined() {
+            let text = abi::rooted(rt, 1, |rt, roots| {
+                roots.set(0, element);
+                let key = super::name(rt, "toLocaleString")?;
+                let method = get_prop(rt, roots[0], key)?;
+                if !is_callable(rt, method) {
+                    return Err(type_error(rt, "toLocaleString is not callable"));
+                }
+                let result = call_this(rt, method, roots[0], &[locales, options])?;
+                js_to_string(rt, result)
+            })?;
+            out.extend(utf16_units(Gc::<Str>::exact(text).expect("ToString returns a string")));
+        }
+        index += 1;
+    }
+    from_utf16(rt, &out)
 }
 
 pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1239,8 +1320,8 @@ pub(super) static STRING_METHODS: &[MethodDef] = &[
     method("sup", string_sup).with_js_length(0),
     method("toUpperCase", string_upper).with_js_length(0),
     method("toLowerCase", string_lower).with_js_length(0),
-    method("toLocaleUpperCase", string_upper).with_js_length(0),
-    method("toLocaleLowerCase", string_lower).with_js_length(0),
+    method("toLocaleUpperCase", string_locale_upper).with_js_length(0),
+    method("toLocaleLowerCase", string_locale_lower).with_js_length(0),
     method("replace", string_replace).with_js_length(2),
     method("replaceAll", string_replace_all).with_js_length(2),
     method("repeat", string_repeat),
@@ -1958,18 +2039,47 @@ fn string_normalize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     string::from_code_points(rt, &out)
 }
 
+/// `String.prototype.localeCompare(that, locales, options)` (JSC's
+/// `stringProtoFuncLocaleCompare`): `ToString` of the receiver and of `that`, then the
+/// collator comparison, which reads `locales` and `options` only after both conversions.
 fn string_locale_compare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let text = this_str(rt, args)?;
-    let other = Gc::<Str>::exact(js_to_string(rt, arg(args, 1))?).expect("ToString returns a string");
-    let order = match (string::narrow_units(&text), string::narrow_units(&other)) {
-        (Some(a), Some(b)) => a.cmp(b),
-        _ => utf16_units(text).cmp(&utf16_units(other)),
-    };
-    Ok(int_value(match order {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
-    }))
+    let this = args[0];
+    if this.is_none() || this.is_undefined() {
+        return Err(type_error(rt, "String.prototype.localeCompare requires that |this| not be null or undefined"));
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        let text = js_to_string(rt, this)?;
+        roots.set(0, text);
+        let that = js_to_string(rt, arg(args, 1))?;
+        let text = roots[0];
+        super::intl::locale_compare(rt, text, that, arg(args, 2), arg(args, 3))
+    })
+}
+
+/// `String.prototype.toLocaleUpperCase(locales)`.
+fn string_locale_upper(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    locale_case(rt, args, true)
+}
+
+/// `String.prototype.toLocaleLowerCase(locales)`.
+fn string_locale_lower(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    locale_case(rt, args, false)
+}
+
+/// JSC's `toLocaleCase`: without `locales` the default locale (`en-US`) has no
+/// language-sensitive mapping, so the result is the root conversion (`toUpperCase` /
+/// `toLowerCase`); otherwise `Intl` picks the locale and ICU maps the text.
+fn locale_case(rt: &mut Rt, args: &[Value], upper: bool) -> PyResult<Value> {
+    let this = args[0];
+    if this.is_none() || this.is_undefined() {
+        return Err(type_error(rt, "Type error"));
+    }
+    let locales = arg(args, 1);
+    if locales.is_undefined() {
+        return change_case(rt, args, upper);
+    }
+    let text = js_to_string(rt, this)?;
+    super::intl::to_locale_case(rt, text, locales, upper)
 }
 
 /// `String.prototype.toString`/`valueOf`: `thisStringValue(this)`.
@@ -2105,7 +2215,7 @@ const fn object_value_of(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 static NUMBER_METHODS: &[MethodDef] = &[
     method("toFixed", number_to_fixed),
     method("toString", number_to_string),
-    method("toLocaleString", number_to_string).with_js_length(0),
+    method("toLocaleString", number_to_locale_string).with_js_length(0),
     method("toPrecision", number_to_precision),
     method("toExponential", number_to_exponential),
     method("valueOf", number_value_of).with_js_length(0),
@@ -2386,6 +2496,19 @@ fn number_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return decimal_number_string(rt, x);
     }
     new_str(rt, &radix_text(x, radix))
+}
+
+/// `Number.prototype.toLocaleString(locales, options)`: JSC's `numberProtoFuncToLocaleString`,
+/// formatting with an `Intl.NumberFormat` (the cached default one when both arguments are
+/// undefined, the cached one of the last locale string when only a locale string is given).
+fn number_to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let this = args[0];
+    if !(this.is_int() || this.is_float() || this.is_bigint()) {
+        let kind = super::js_typeof(rt, this)?;
+        let kind = Gc::<Str>::exact(kind).map_or_else(String::new, rust_text);
+        return Err(type_error(rt, format_args!("thisNumberValue called on incompatible {kind}")));
+    }
+    super::intl::call_export(rt, "internal:intl/number-format", "numberToLocaleString", &[this, arg(args, 1), arg(args, 2)])
 }
 
 fn number_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

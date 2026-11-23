@@ -1,0 +1,14 @@
+[package]
+name = "icu"
+description = "Bindings to the ICU4C C API behind JavaScript's Intl: the system libicucore on macOS, a static ICU 78.3 elsewhere (ADR 0186)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "icu"
+
+[build-dependencies]
+# Builds the static ICU off macOS; `parallel` compiles its ~450 sources concurrently.
+cc = { workspace = true, features = ["parallel"] }
+
+[lints]
+workspace = true

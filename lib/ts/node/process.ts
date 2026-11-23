@@ -7,7 +7,8 @@
 // `SystemExit`, which JS code cannot catch; a program that runs to its end emits `exit`
 // through the host's `onExit` hook. `exit`, `beforeExit`, `uncaughtException` and
 // `unhandledRejection` listeners install their host hook when added. `process.env` is a
-// snapshot of the environment taken on first use. x2 has no separate JS heap:
+// snapshot of the environment taken on first use; writes of `TZ` also set the process time
+// zone, as Bun's do (JSEnvironmentVariableMap.cpp). x2 has no separate JS heap:
 // `memoryUsage()` reports the resident set size for the heap figures.
 
 import * as builtins from "py:builtins";
@@ -15,6 +16,7 @@ import * as operator from "py:_operator";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
 import * as time from "py:time";
+import * as icu from "internal:icu";
 import * as loop from "internal:loop";
 import { mockClock, mockedHrtime, mockedHrtimeBigint, mockedPerformanceNow } from "internal:mock-clock";
 import { Buffer } from "node:buffer";
@@ -39,6 +41,41 @@ function resolvePath(path: string): string {
 	}
 	return `/${parts.join("/")}`;
 }
+
+/**
+ * Bun's `applyTZFromString`: a `TZ` value shorter than 32 units becomes the process time zone
+ * when ICU knows it (`""` restores the host's zone); anything else leaves the zone alone.
+ */
+function applyTimeZone(value: string): void {
+	if (value.length < 32) icu.setTimeZoneOverride(value);
+}
+
+/**
+ * The traps of `process.env`'s proxy: only writes and deletes of `TZ` on `process.env` itself
+ * differ from the plain snapshot object (the value is stored as a string and applied to the
+ * process time zone; a delete restores the host's zone). Reads have no trap.
+ */
+const envHandler: ProxyHandler<Dynamic> = {
+	set(target: Dynamic, key: string | symbol, value: unknown, receiver: unknown): boolean {
+		if (key !== "TZ" || receiver !== envCache) return Reflect.set(target, key, value, receiver);
+		const text = `${value as string}`;
+		const stored = Reflect.set(target, key, text);
+		applyTimeZone(text);
+		return stored;
+	},
+	defineProperty(target: Dynamic, key: string | symbol, descriptor: PropertyDescriptor): boolean {
+		if (key !== "TZ" || !("value" in descriptor)) return Reflect.defineProperty(target, key, descriptor);
+		const text = `${descriptor.value as string}`;
+		const defined = Reflect.defineProperty(target, key, { ...descriptor, value: text });
+		applyTimeZone(text);
+		return defined;
+	},
+	deleteProperty(target: Dynamic, key: string | symbol): boolean {
+		const deleted = Reflect.deleteProperty(target, key);
+		if (key === "TZ") icu.setTimeZoneOverride("");
+		return deleted;
+	},
+};
 
 /** Text of a Python `bytes` or `str` environment entry. */
 function envText(value: Dynamic): string {
@@ -183,6 +220,8 @@ function exitStatus(code: Dynamic): number {
 let argvCache: string[] | undefined;
 let argvSource: Dynamic;
 let envCache: Dynamic;
+/** `process.versions`, built on first use. */
+let versionsCache: Dynamic;
 let exitCode: Dynamic;
 let exiting = false;
 
@@ -279,17 +318,27 @@ class Process extends EventEmitter {
 	/** The environment as an object of strings (a snapshot taken on first use). */
 	get env(): Dynamic {
 		if (envCache === undefined) {
-			envCache = {};
+			const snapshot: Dynamic = {};
 			const environ = posix.environ;
 			for (const key of builtins.list(environ)) {
-				envCache[envText(key)] = envText(operator.getitem(environ, key));
+				snapshot[envText(key)] = envText(operator.getitem(environ, key));
 			}
+			envCache = new Proxy(snapshot, envHandler);
 		}
 		return envCache;
 	}
 
 	set env(value: Dynamic) {
 		envCache = value;
+	}
+
+	/** Component versions, as Bun reports them (built on first use). */
+	get versions(): Dynamic {
+		if (versionsCache === undefined) {
+			const [icuVersion, unicodeVersion]: string[] = icu.versions();
+			versionsCache = { icu: icuVersion, unicode: unicodeVersion };
+		}
+		return versionsCache;
 	}
 
 	get ppid(): number {

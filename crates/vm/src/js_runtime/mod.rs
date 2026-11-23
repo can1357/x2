@@ -37,6 +37,7 @@ pub use globals::{
 };
 mod host;
 mod host_asyncio;
+pub(crate) mod intl;
 pub(crate) mod iterators;
 mod json;
 mod layouts;
@@ -1392,6 +1393,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:buffer" {
         return library::buffer_codecs(vm_of(rt));
+    }
+    if spec == "internal:icu" {
+        return intl::module(vm_of(rt));
     }
     if spec == "internal:fs" {
         return fs_native::module(vm_of(rt));

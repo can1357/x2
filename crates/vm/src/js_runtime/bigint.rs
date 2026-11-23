@@ -226,11 +226,15 @@ fn to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     new_str(rt, &text)
 }
 
-/// `BigInt.prototype.toLocaleString`: the decimal digits, as
-/// `Number.prototype.toLocaleString` gives them.
+/// `BigInt.prototype.toLocaleString(locales, options)`: JSC's `bigIntProtoFuncToLocaleString`,
+/// formatting with an `Intl.NumberFormat` (the cached one of the last locale string when only
+/// a locale string is given).
 fn to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let n = this_integer(rt, args[0], "toLocaleString")?;
-    new_str(rt, &int::decimal_text(n))
+    let this = args[0];
+    if integer(this).is_none() {
+        return Err(type_error(rt, "'this' value must be a BigInt or BigIntObject"));
+    }
+    super::intl::call_export(rt, "internal:intl/number-format", "bigIntToLocaleString", &[this, arg(args, 1), arg(args, 2)])
 }
 
 /// `BigInt.prototype.valueOf`.
