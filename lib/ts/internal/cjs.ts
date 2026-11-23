@@ -7,7 +7,13 @@
 // `internal:modules` natives: `run(filename)` runs a CommonJS file, whose prologue claims
 // `pending`, or imports an ES module and returns its namespace; `builtin(specifier)` is the
 // exports of the built-in library module `specifier` (`node:fs`, `bun:ffi`), `has(specifier)`
-// whether it exists.
+// whether it exists, and `tsconfig(request, fromDir)` the file the nearest
+// `tsconfig.json`/`jsconfig.json` maps a bare or absolute request to (`paths`, `baseUrl`;
+// crates/vm/src/js_runtime/tsconfig.rs), which resolution tries before the file system and
+// `node_modules`.
+//
+// `require` and `require.resolve` consult the module mocks of `bun:test` (`setModuleMocks`)
+// before resolving a request.
 //
 // Not supported: `.node` addons, package `"imports"` and `"exports"` subpath patterns,
 // `NODE_PATH` and the global folders.
@@ -60,6 +66,20 @@ function loadBuiltin(id: string): Dynamic {
 let pending: Module | undefined;
 /** The main module (`require.main`). */
 let mainModule: Module | undefined;
+
+/** The module mocks of `bun:test` (`mock.module`): what `require(request)` from the file `from`
+ * gets, and what `require.resolve` gives, for a mocked request; `undefined` otherwise. */
+interface ModuleMocks {
+	load(request: string, from: string | undefined): Dynamic;
+	resolve(request: string, from: string | undefined): string | undefined;
+}
+
+let moduleMocks: ModuleMocks | undefined;
+
+/** Installs the module mocks `require` consults before it resolves a request. */
+export function setModuleMocks(mocks: ModuleMocks): void {
+	moduleMocks = mocks;
+}
 
 /** `package.json` contents by directory (`null`: none). */
 const packageCache = new Map<string, Dynamic>();
@@ -343,6 +363,8 @@ export class Module {
 
 	/** `require(request)` from `parent`: a built-in module's or a file's exports. */
 	static _load(request: string, parent?: Module | null): Dynamic {
+		const mocked = moduleMocks?.load(request, parent?.filename ?? undefined);
+		if (mocked !== undefined) return mocked;
 		if (request.startsWith("node:")) return loadBuiltin(request.slice(5));
 		if (request.startsWith("bun:") && natives.has(request)) return natives.builtin(request);
 		if (isBuiltin(request)) return loadBuiltin(request);
@@ -351,6 +373,8 @@ export class Module {
 
 	/** The canonical file `request` names from `parent`, or the id of a built-in module. */
 	static _resolveFilename(request: string, parent?: Module | null): string {
+		const mocked = moduleMocks?.resolve(request, parent?.filename ?? undefined);
+		if (mocked !== undefined) return mocked;
 		if (request.startsWith("node:")) {
 			if (!natives.has(request)) {
 				throw codedError("ERR_UNKNOWN_BUILTIN_MODULE", `No such built-in module: ${request}`);
@@ -359,9 +383,11 @@ export class Module {
 		}
 		if (isBuiltin(request)) return request;
 		const parentDir = parent?.filename ? os.path.dirname(parent.filename) : os.path.abspath(".");
-		const found = isRelative(request)
-			? tryFileOrDirectory(os.path.abspath(os.path.join(parentDir, request)) + (request.endsWith("/") ? "/" : ""))
-			: resolveNodeModules(request, parent?.paths ?? nodeModulePaths(parentDir));
+		const found =
+			natives.tsconfig(request, parentDir) ??
+			(isRelative(request)
+				? tryFileOrDirectory(os.path.abspath(os.path.join(parentDir, request)) + (request.endsWith("/") ? "/" : ""))
+				: resolveNodeModules(request, parent?.paths ?? nodeModulePaths(parentDir)));
 		if (found === undefined) throw notFound(request, parent);
 		return found;
 	}

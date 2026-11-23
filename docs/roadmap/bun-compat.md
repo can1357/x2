@@ -146,6 +146,19 @@ Everything after this depends on running Bun's tests under x2.
    `target/corpus-cache/bun/<rev>/`, the same way `micro_plb.py` fetches PLB. It keeps one
    manifest per namespace (test files and fixtures), with xfail lists in `corpus/bun/*.xfail`.
 4. **`cargo x bun-compat`.** The two reports above, plus the regression gate.
+
+**How it is exposed.** `x2` takes Bun's commands when the first argument is one of them:
+`x2 test [flags] [filters|paths]` is `bun test`, `x2 run FILE`, `x2 -e CODE` and `x2 -p
+CODE` behave as Bun's, and `x2 FILE.js` runs a file (crates/cli/src/main.rs). `bun:test` is
+`lib/ts/bun/test.ts` over `lib/ts/internal/bun/test/*` (the runner is `cli.ts`, `collect.ts`
+and `run.ts`); the error printer is `lib/ts/internal/bun/print-error.ts`. Test files see
+`describe`, `test`, `expect` and Bun's other injected names as non-enumerable globals, where
+Bun's transpiler binds only the names a test file uses. `x2 test` does not provide
+`--coverage`, `--changed`, `--isolate`, `--parallel` or `--timings` (they need a coverage
+profiler, git and worker processes) and refuses them. `bun_suite.py` takes Bun's test-file
+rule literally, which finds 80 files in `test/js/bun/test`. An xfail file is named after its
+namespace with `:` written as `-` (`corpus/bun/bun-test.xfail`); each entry ends with
+`# <reason>: <detail>`, `<reason>` being `jsc-internals`, `windows` or `bun-cli`.
 5. **omp's dependency closure.** Extend `target/bun-api/pi-usage.ts` to the npm packages omp
    loads at runtime (OpenTelemetry, zod, …). New namespaces found there join their phase.
 

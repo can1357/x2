@@ -4,7 +4,8 @@
 //
 // The clock is the event loop's monotonic clock (`internal:loop` `now()`, milliseconds
 // since the runtime started), so `performance.now()` agrees with timer deadlines;
-// `timeOrigin` is the wall-clock time of that start. Histograms reproduce HdrHistogram_c's
+// `timeOrigin` is the wall-clock time of that start. While `bun:test`'s fake timers run, both
+// come from the fake clock (`internal:mock-clock`). Histograms reproduce HdrHistogram_c's
 // bucket layout (`lowest`, `highest`, `figures`), so `min`/`max`/`mean`/`stddev`/
 // `percentile(s)` match Node for the same recorded values.
 //
@@ -13,7 +14,8 @@
 // entry producers. `detail` values are stored as given (no `structuredClone` yet).
 
 import * as time from "py:time";
-import { now as loopNow } from "internal:loop";
+import { now as realLoopNow } from "internal:loop";
+import { mockClock, mockedPerformanceNow } from "internal:mock-clock";
 import { EventTarget } from "internal:event-target";
 import { codedError, invalidArgType, invalidArgValue, missingArgs, outOfRange } from "internal:errors";
 import { validateFunction, validateInteger, validateNumber, validateObject } from "internal:validators";
@@ -25,7 +27,17 @@ type Dynamic = any;
 const kConstruct = Symbol("kConstruct");
 const kSupportedEntryTypes = Object.freeze(["dns", "function", "gc", "http", "http2", "mark", "measure", "net", "resource"]);
 
-const timeOrigin: number = time.time() * 1000 - loopNow();
+const timeOrigin: number = time.time() * 1000 - realLoopNow();
+
+/** The performance clock: the loop's monotonic clock, or the fake timers' clock. */
+function loopNow(): number {
+	return mockClock.active ? mockedPerformanceNow() : realLoopNow();
+}
+
+/** `performance.timeOrigin`: the fake clock's origin while one is set. */
+function currentTimeOrigin(): number {
+	return mockClock.timeOrigin ?? timeOrigin;
+}
 
 function illegalConstructor(): Error {
 	return codedError("ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor", TypeError);
@@ -306,7 +318,7 @@ export class Performance extends EventTarget {
 	}
 
 	get timeOrigin(): number {
-		return timeOrigin;
+		return currentTimeOrigin();
 	}
 
 	now(): number {
@@ -390,7 +402,7 @@ export class Performance extends EventTarget {
 	}
 
 	toJSON(): Dynamic {
-		return { timeOrigin };
+		return { timeOrigin: currentTimeOrigin() };
 	}
 }
 

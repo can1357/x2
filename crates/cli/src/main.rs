@@ -11,6 +11,15 @@
 //!   environment; `proc_exit(n)` ends `x2` with status `n`.
 //! - `x2 --parse-throughput FILE.py...` times decoding and parsing of the files in-process
 //!   and prints one `parse-throughput` line; Gate 1 reads it.
+//! - Bun's commands (`vm::program::parse_command_line`), when the first argument is one of
+//!   them: `x2 run FILE [args...]` runs `FILE` as `x2 FILE` does; `x2 -e CODE [args...]`
+//!   (`--eval`) runs `CODE` as a JavaScript module named `[eval]` in the current directory;
+//!   `x2 -p CODE` (`--print`) prints the value of the script `CODE`; `x2 test [flags]
+//!   [filters|paths]` is `bun test` (the bundled runner `internal:bun/test/cli`: bunfig.toml
+//!   `[test]`, `-t`, `--timeout`, `--bail`, preloads, Bun's report and exit status). With `-e`,
+//!   `-p` and `test`, `process.argv` is `[execPath, ...args]` as in Bun. A JavaScript file
+//!   runs with `x2 FILE.js`, as `bun FILE.js` does, so `process.execPath` is a Bun-compatible
+//!   front end for Bun's own tests (`bunExe()`).
 //! - Everything else is a CPython-style command line (`x2 [options] FILE.py|-m MOD|-c CMD|-
 //!   [args...]`) parsed by `vm::program::parse_command_line`, which also takes the
 //!   interpreter flags (`--driver=match|threaded`, `--gc-stress`, `--gc-at=N`, `--gc-verify`,

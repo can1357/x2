@@ -16,6 +16,7 @@ import * as posix from "py:posix";
 import * as sys from "py:sys";
 import * as time from "py:time";
 import * as loop from "internal:loop";
+import { mockClock, mockedHrtime, mockedHrtimeBigint, mockedPerformanceNow } from "internal:mock-clock";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { invalidArgType, uvException } from "internal:errors";
@@ -103,9 +104,10 @@ class WriteStream extends EventEmitter {
 	}
 }
 
-/** `process.hrtime([previous])`: `[seconds, nanoseconds]` of a monotonic clock. */
+/** `process.hrtime([previous])`: `[seconds, nanoseconds]` of a monotonic clock (the fake
+ * timers' clock while `bun:test` fakes it). */
 function hrtime(previous?: [number, number]): [number, number] {
-	const [seconds, nanos] = builtins.divmod(time.monotonic_ns(), 1000000000);
+	const [seconds, nanos] = mockClock.active ? mockedHrtime() : builtins.divmod(time.monotonic_ns(), 1000000000);
 	if (previous === undefined) return [seconds, nanos];
 	if (!Array.isArray(previous)) throw invalidArgType("time", "Array", previous);
 	let s = seconds - previous[0];
@@ -119,7 +121,7 @@ function hrtime(previous?: [number, number]): [number, number] {
 
 /** `process.hrtime.bigint()`: the monotonic clock in nanoseconds. */
 hrtime.bigint = function bigint(): bigint {
-	return BigInt(time.monotonic_ns());
+	return mockClock.active ? mockedHrtimeBigint() : BigInt(time.monotonic_ns());
 };
 
 let resourceModule: Dynamic;
@@ -345,9 +347,9 @@ class Process extends EventEmitter {
 		return posix.umask(mask);
 	}
 
-	/** Seconds since the runtime started. */
+	/** Seconds since the runtime started (of the fake timers' clock while `bun:test` fakes it). */
 	uptime(): number {
-		return loop.now() / 1000;
+		return (mockClock.active ? mockedPerformanceNow() : loop.now()) / 1000;
 	}
 
 	/** User and system CPU time in microseconds, since `previous` when given. */

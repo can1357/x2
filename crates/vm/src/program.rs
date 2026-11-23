@@ -47,6 +47,7 @@
 
 use std::borrow::Cow;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -157,6 +158,15 @@ pub enum Target {
     Command(String),
     /// `-` or no target: the program is read from stdin.
     Stdin,
+    /// A JavaScript module given as text, run as the main program under `filename` (Bun's
+    /// front end: `-e`/`-p`, and `test`, which runs the bundled test runner). `sys.argv`
+    /// starts with `-c`, so `process.argv` is `[execPath, ...arguments]` as in Bun.
+    JsSource {
+        /// The file name the module runs as; relative imports resolve against its directory.
+        filename: String,
+        /// The module's source text.
+        source: String,
+    },
 }
 
 /// Everything a command line decides before the interpreter starts.
@@ -191,6 +201,11 @@ pub struct Invocation {
     /// `-X tracemalloc[=N]`, `PYTHONTRACEMALLOC=N`: frames `_tracemalloc.start` keeps; 0
     /// does not trace.
     pub tracemalloc: u32,
+    /// Bun's `--no-ffi-cc`: `bun:ffi`'s `cc` refuses to compile.
+    pub no_ffi_cc: bool,
+    /// Bun's `--no-addons`: `process.dlopen` and `require` of `.node` addons are refused (and
+    /// `cc`, as Bun does).
+    pub no_addons: bool,
 }
 
 /// The outcome of [`parse_command_line`].
@@ -405,6 +420,211 @@ pub const TIERS_BY_DEFAULT: bool = cfg!(any(target_arch = "aarch64", target_arch
 /// `int_max_str_digits`, `cpu_count`, `lazy_imports` or `pathconfig_warnings` value, and for `-X gil` or
 /// `PYTHON_GIL` other than `1` (x2 has no free-threaded mode).
 pub fn parse_command_line(
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Command, CliError> {
+    if let Some(command) = parse_bun_command_line(args, env) {
+        return command;
+    }
+    parse_python_command_line(args, env)
+}
+
+/// The source `x2 test` runs: the bundled `bun test` runner over the remaining arguments.
+const BUN_TEST_SOURCE: &str =
+    "import { main } from \"internal:bun/test/cli\";\nawait main(process.argv.slice(1));\n";
+
+/// Bun's command line, when the first argument (after Bun's runtime flags) is one of its
+/// commands or a JavaScript/TypeScript file:
+///
+/// - `x2 run FILE [args...]` and `x2 FILE.js [args...]` run the file;
+/// - `x2 -e CODE [args...]` / `--eval` runs `CODE` as a module named `[eval]` in the current
+///   directory; `x2 -p CODE` / `--print` prints the value of the script `CODE`;
+/// - `x2 test [args...]` runs Bun's test runner (`internal:bun/test/cli`).
+///
+/// `BUN_OPTIONS` (split as a shell would) goes before the arguments, as in Bun. Bun's runtime
+/// flags `--no-ffi-cc` and `--no-addons` may stand before the command, between `run` and its
+/// file, or among `test`'s arguments; they set [`Invocation::no_ffi_cc`] and
+/// [`Invocation::no_addons`]. `process.argv` is `[execPath, ...args]` for `-e`, `-p` and
+/// `test`. `None` for every other command line, which is CPython's.
+fn parse_bun_command_line(
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<Result<Command, CliError>> {
+    let mut tokens = env("BUN_OPTIONS").map(|text| shell_split(&text)).unwrap_or_default();
+    tokens.extend(args.iter().cloned());
+    let mut flags = BunFlags::default();
+    let mut index = 0;
+    while index < tokens.len() && flags.take(&tokens[index]) {
+        index += 1;
+    }
+    let first = tokens.get(index)?.clone();
+    let rest = &tokens[index + 1..];
+    let as_module = |filename: String, source: String, rest: &[String], flags: BunFlags| {
+        let mut python = vec!["-c".to_owned(), String::new()];
+        python.extend(rest.iter().cloned());
+        let mut command = parse_python_command_line(&python, env)?;
+        if let Command::Run(invocation) = &mut command {
+            invocation.target = Target::JsSource { filename, source };
+            flags.apply(invocation);
+        }
+        Ok(command)
+    };
+    let as_file = |file_and_args: &[String], flags: BunFlags| {
+        let mut python = vec!["--".to_owned()];
+        python.extend(file_and_args.iter().cloned());
+        let mut command = parse_python_command_line(&python, env)?;
+        if let Command::Run(invocation) = &mut command {
+            flags.apply(invocation);
+        }
+        Ok(command)
+    };
+    let in_cwd = |name: &str| {
+        env::current_dir().map_or_else(|_| name.to_owned(), |cwd| cwd.join(name).to_string_lossy().into_owned())
+    };
+    Some(match first.as_str() {
+        "run" => {
+            let mut at = 0;
+            while at < rest.len() && flags.take(&rest[at]) {
+                at += 1;
+            }
+            if at == rest.len() {
+                return Some(Err(CliError::Usage("x2 run: missing the file to run".to_owned())));
+            }
+            as_file(&rest[at..], flags)
+        }
+        "-e" | "--eval" | "-p" | "--print" => {
+            let Some((code, rest)) = rest.split_first() else {
+                return Some(Err(CliError::Usage(format!("{first} requires an argument"))));
+            };
+            let source = if first == "-p" || first == "--print" {
+                format!("console.log((0, eval)({}));\n", js_string_literal(code))
+            } else {
+                code.clone()
+            };
+            as_module(in_cwd("[eval]"), source, rest, flags)
+        }
+        "test" => {
+            let rest: Vec<String> = rest.iter().filter(|arg| !flags.take(arg)).cloned().collect();
+            as_module(in_cwd("[test]"), BUN_TEST_SOURCE.to_owned(), &rest, flags)
+        }
+        file if is_ts_or_js_file(Path::new(file)) && (index > 0 || env("BUN_OPTIONS").is_some()) => {
+            as_file(&tokens[index..], flags)
+        }
+        _ => return None,
+    })
+}
+
+/// Bun's runtime flags that x2's front end takes.
+#[derive(Clone, Copy, Default)]
+struct BunFlags {
+    no_ffi_cc: bool,
+    no_addons: bool,
+}
+
+impl BunFlags {
+    /// Records `arg` when it is one of the flags; whether it was.
+    fn take(&mut self, arg: &str) -> bool {
+        match arg {
+            "--no-ffi-cc" => self.no_ffi_cc = true,
+            "--no-addons" => self.no_addons = true,
+            _ => return false,
+        }
+        true
+    }
+
+    fn apply(self, invocation: &mut Invocation) {
+        invocation.no_ffi_cc = self.no_ffi_cc;
+        invocation.no_addons = self.no_addons;
+    }
+}
+
+/// `text` split into words as a POSIX shell would (whitespace separates; single quotes,
+/// double quotes with `\`-escapes of `"`, `\\`, `$` and `` ` ``, and backslash escapes
+/// outside quotes), without expansion. Bun reads `BUN_OPTIONS` this way.
+fn shell_split(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => match chars.peek() {
+                            Some(&next @ ('"' | '\\' | '$' | '`')) => {
+                                word.push(next);
+                                chars.next();
+                            }
+                            Some('\n') => {
+                                chars.next();
+                            }
+                            _ => word.push('\\'),
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                match chars.next() {
+                    Some('\n') | None => {}
+                    Some(next) => word.push(next),
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// `text` as a JavaScript double-quoted string literal.
+fn js_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// CPython's command line ([`parse_command_line`] without the Bun commands).
+fn parse_python_command_line(
     args: &[String],
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Command, CliError> {
@@ -735,6 +955,8 @@ pub fn parse_command_line(
         cpu_count,
         record_file,
         tracemalloc,
+        no_ffi_cc: false,
+        no_addons: false,
     })))
 }
 
@@ -746,7 +968,7 @@ pub fn parse_command_line(
 pub fn trailing_argv(invocation: &Invocation) -> usize {
     let marker = usize::from(matches!(
         invocation.target,
-        Target::Command(_) | Target::Module(_)
+        Target::Command(_) | Target::Module(_) | Target::JsSource { .. }
     ));
     if invocation.target == Target::Stdin && invocation.argv == [String::new()] {
         0
@@ -1168,7 +1390,7 @@ fn search_path(
     let first = (!flags.safe_path).then(|| match target {
         Target::Script(script) => script_directory(script),
         Target::Module(_) => cwd.map_or_else(String::new, |cwd| cwd.display().to_string()),
-        Target::Command(_) | Target::Stdin => String::new(),
+        Target::Command(_) | Target::Stdin | Target::JsSource { .. } => String::new(),
     });
     (first, entries)
 }
@@ -1568,6 +1790,9 @@ fn run_target(vm: &mut VmThread, target: &Target, inspect: bool) -> u8 {
         Target::Command(code) => run_command(vm, code, inspect),
         Target::Stdin => run_stdin(vm, inspect),
         Target::Module(name) => run_module(vm, name, inspect),
+        Target::JsSource { filename, source } => {
+            finish(vm, inspect, |vm| run_ts_source(vm, filename, source.clone()))
+        }
     }
 }
 
@@ -2600,6 +2825,11 @@ fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResult<()> {
             ),
         )
     })?;
+    run_ts_source(vm, path, source)
+}
+
+/// Runs the `TypeScript`/`JavaScript` module text `source` as the main program named `path`.
+fn run_ts_source(vm: &mut VmThread, path: &str, source: String) -> PyResult<()> {
     crate::js_runtime::ensure_installed(vm)?;
     let code = import::compile_ts_main(vm, Path::new(path), path, source)?;
     let namespace = new_main(vm, MainSource::TypeScript(path))?;

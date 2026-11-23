@@ -17,6 +17,7 @@ mod arguments;
 mod array_props;
 pub(crate) mod asyncfn;
 mod bigint;
+mod bun_test_native;
 pub mod buffers;
 mod collections;
 pub(crate) mod commonjs;
@@ -36,6 +37,7 @@ mod object_literal;
 pub(crate) mod lazy_globals;
 mod library;
 mod math_number;
+mod mock_module;
 mod pyglue;
 mod ops_helpers;
 mod private;
@@ -45,6 +47,7 @@ pub(crate) mod proxy;
 mod regexp;
 mod protos;
 mod trace_leaf;
+mod tsconfig;
 pub mod typed_array;
 mod resource;
 mod structured_clone;
@@ -251,6 +254,10 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
 /// The body's exception, uncatchable exceptions and `SystemExit`.
 pub fn run_main(vm: &mut VmThread, namespace: Gc<Dict>, code: Gc<crate::code::Code>) -> PyResult<()> {
     register_ts_loader(crate::import::load_ts_module);
+    let file_key = vm.rt.name(Name::File);
+    if let Some(file) = dict::lookup(&mut vm.rt, namespace, file_key)?.and_then(Gc::<Str>::exact) {
+        tsconfig::visit_file(Path::new(&rust_text(file)));
+    }
     host::run_ts_main(vm, |vm| crate::import::exec_ts_code(vm, namespace, code))
 }
 
@@ -1226,6 +1233,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let Some(spec) = Gc::<Str>::exact(args[0]).map(rust_text) else {
         return Err(type_error(rt, "module specifier must be a string"));
     };
+    if let Some(mocked) = mock_module::intercept(rt, &spec, args)? {
+        return Ok(mocked);
+    }
     if spec == "internal:loop" {
         return host::loop_module(vm_of(rt));
     }
@@ -1234,6 +1244,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:fs" {
         return fs_native::module(vm_of(rt));
+    }
+    if spec == "internal:bun-test-native" {
+        return bun_test_native::module(vm_of(rt));
     }
     if spec == "internal:py" {
         return pyglue::module(vm_of(rt));
@@ -1250,7 +1263,14 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec.starts_with("node:") || spec.starts_with("bun:") || spec.starts_with("internal:") {
         return library::load(vm_of(rt), &spec);
     }
+    // `bun test`'s aliases (Bun's `BUN_TEST_EXTRA_ALIAS_KVS`).
+    if bun_test_native::bun_test_aliases() && (spec == "@jest/globals" || spec == "vitest") {
+        return library::load(vm_of(rt), "bun:test");
+    }
     let from = Gc::<Str>::exact(arg(args, 1)).map_or_default(rust_text);
+    if let Some(path) = tsconfig::resolve(&from, &spec, tsconfig::Kind::Import) {
+        return load_path(vm_of(rt), Path::new(&path));
+    }
     if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
         let base = Path::new(&from).parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let joined = base.join(&spec);
@@ -1303,6 +1323,7 @@ fn load_path(vm: &mut VmThread, path: &Path) -> PyResult<Value> {
     {
         return Ok(module);
     }
+    tsconfig::visit_file(path);
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if extension == "py" {
         return load_python_file(vm, path, key);

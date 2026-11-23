@@ -337,7 +337,7 @@ fn date_new(rt: &mut Rt, cls: Value, _: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "Date.__new__ needs a class"));
     };
     if type_rt(rt, &JS_DATE_TYPE).is_some_and(|exact| exact == ty) {
-        let text = format_time(now(), Format::Full);
+        let text = format_time(time_clip(now()), Format::Full);
         return new_str(rt, &text);
     }
     let obj = instance::new(rt, ty)?;
@@ -352,7 +352,7 @@ fn date_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "this is not a Date object."));
     }
     let time = match args.len() {
-        0 => now(),
+        0 => time_clip(now()),
         1 => {
             let value = args[0];
             if is_date(rt, value) {
@@ -414,8 +414,24 @@ fn fields_of_args(rt: &mut Rt, args: &[Value]) -> PyResult<[f64; 7]> {
     Ok(fields)
 }
 
-/// The wall clock, in whole milliseconds since the epoch.
+thread_local! {
+    /// The `Date.now()` that `bun:test`'s `setSystemTime`/fake timers set on this thread
+    /// (Bun's `JSGlobalObject::overridenDateNow`); `NaN` is the real clock.
+    static DATE_NOW_OVERRIDE: core::cell::Cell<f64> = const { core::cell::Cell::new(f64::NAN) };
+}
+
+/// Overrides this thread's wall clock with `ms` (`NaN` restores the real clock).
+pub(super) fn set_now_override(ms: f64) {
+    DATE_NOW_OVERRIDE.set(ms);
+}
+
+/// The wall clock, in milliseconds since the epoch: the override when one is set, else the
+/// system clock in whole milliseconds.
 fn now() -> f64 {
+    let overridden = DATE_NOW_OVERRIDE.get();
+    if !overridden.is_nan() {
+        return overridden;
+    }
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_millis() as f64,
         Err(before) => -(before.duration().as_millis() as f64),

@@ -1402,7 +1402,7 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
         if let Some(lp) = super::host_asyncio::upgraded_loop(vm) {
             super::host_asyncio::run_until_idle(vm, lp)?;
             checkpoint(vm)?;
-            if exit_requested(vm) || (is_idle(vm) && !fire_idle(vm, hv)?) {
+            if exit_requested(vm) || (is_idle(vm) && { super::tsconfig::flush_diagnostics(vm); !fire_idle(vm, hv)? }) {
                 return Ok(());
             }
             continue;
@@ -1413,6 +1413,7 @@ fn run_until_idle(vm: &mut VmThread) -> PyResult<()> {
             return Ok(());
         }
         if is_idle(vm) {
+            super::tsconfig::flush_diagnostics(vm);
             if fire_idle(vm, hv)? {
                 continue;
             }
@@ -1524,20 +1525,11 @@ pub fn block_on(vm: &mut VmThread, p: Value) -> PyResult<Value> {
         if defer_to_import(vm, p) {
             return Ok(Value::UNDEFINED);
         }
-        let upgraded = super::host_asyncio::upgraded_loop(vm);
-        let running = match upgraded {
-            Some(lp) => js_truthy(call_named(&mut vm.rt, lp, "is_running", &[])?),
-            None => running_loop(vm).is_some(),
-        };
-        if running {
+        if !drive_until_settled(vm, p)? {
             return Err(vm.rt.raise(
                 Exc::ImportError,
                 "cannot synchronously import a module with a pending top-level await while an event loop is running; use await import(...)",
             ));
-        }
-        match upgraded {
-            Some(lp) => super::host_asyncio::run_until_settled(vm, lp, p)?,
-            None => run_native_until(vm, p)?,
         }
     }
     promise::mark_handled(&vm.rt, p);
@@ -1557,6 +1549,30 @@ pub fn block_on(vm: &mut VmThread, p: Value) -> PyResult<Value> {
             "top-level await never settled: the event loop has no pending work",
         )),
     }
+}
+
+/// Runs the host until the pending promise `p` settles, nothing could settle it, or an exit
+/// request: the upgraded asyncio loop when it is not running, else the host's own loop (with
+/// the running checkpoint's `draining` set aside, so this nests inside a job as Bun's
+/// `waitForPromise` does). False, without running anything, when an asyncio loop is running
+/// on this thread.
+///
+/// # Errors
+/// Exceptions of the loop itself and uncatchable exceptions.
+pub(crate) fn drive_until_settled(vm: &mut VmThread, p: Value) -> PyResult<bool> {
+    let upgraded = super::host_asyncio::upgraded_loop(vm);
+    let running = match upgraded {
+        Some(lp) => js_truthy(call_named(&mut vm.rt, lp, "is_running", &[])?),
+        None => running_loop(vm).is_some(),
+    };
+    if running {
+        return Ok(false);
+    }
+    match upgraded {
+        Some(lp) => super::host_asyncio::run_until_settled(vm, lp, p)?,
+        None => run_native_until(vm, p)?,
+    }
+    Ok(true)
 }
 
 /// The host's own loop until `p` settles, nothing could settle it, or an exit request.

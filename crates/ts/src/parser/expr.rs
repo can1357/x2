@@ -722,10 +722,15 @@ impl Parser {
     /// of `new`, which stops before its argument list.
     fn parse_call_tail(&mut self, mut expr: Expr, start: Span, allow_call: bool) -> PResult<Expr> {
         let mut in_chain = false;
+        // The property name of a `.name` callee: a call through it is reported at the name,
+        // as V8 and JSC place a method call in a stack trace.
+        let mut divot: Option<Span> = None;
         loop {
+            let pending = divot.take();
             match self.peek() {
                 TokenKind::Dot => {
                     self.advance();
+                    divot = Some(self.span());
                     let prop = self.parse_member_prop()?;
                     expr = Expr::Member {
                         object: Box::new(expr),
@@ -750,7 +755,7 @@ impl Parser {
                                 callee: Box::new(expr),
                                 args,
                                 optional: true,
-                                span: self.finish(start),
+                                span: call_span(self.finish(start), pending),
                             }
                         }
                         TokenKind::LBracket => {
@@ -768,6 +773,7 @@ impl Parser {
                             return Err(self.error_here("a tagged template cannot be used in an optional chain"));
                         }
                         _ => {
+                            divot = Some(self.span());
                             let prop = self.parse_member_prop()?;
                             Expr::Member {
                                 object: Box::new(expr),
@@ -795,7 +801,7 @@ impl Parser {
                         callee: Box::new(expr),
                         args,
                         optional: false,
-                        span: self.finish(start),
+                        span: call_span(self.finish(start), pending),
                     };
                 }
                 TokenKind::TemplateNoSub(_) | TokenKind::TemplateHead(_) => {
@@ -808,11 +814,13 @@ impl Parser {
                 TokenKind::Bang if !self.newline_before() => {
                     self.typescript_only("non-null assertions")?;
                     self.advance();
+                    divot = pending;
                 }
                 TokenKind::Lt => {
                     if !self.try_skip_type_args_in_expr() {
                         break;
                     }
+                    divot = pending;
                 }
                 _ => break,
             }
@@ -880,7 +888,7 @@ impl Parser {
         Ok(Expr::New {
             callee: Box::new(callee),
             args,
-            span: self.finish(start),
+            span: call_span(self.finish(start), Some(callee_start)),
         })
     }
 
@@ -1472,5 +1480,19 @@ impl Parser {
             rest,
             span: self.finish(start),
         })
+    }
+}
+
+/// The span of a call or `new` whose position is reported at `divot` (a method's name, a
+/// constructor's callee): from `divot` to the end of `span`.
+fn call_span(span: Span, divot: Option<Span>) -> Span {
+    match divot {
+        Some(divot) if divot.start >= span.start => Span {
+            start: divot.start,
+            end: span.end,
+            line: divot.line,
+            col: divot.col,
+        },
+        _ => span,
     }
 }

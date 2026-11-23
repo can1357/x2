@@ -26,7 +26,8 @@ use objects::string::Str;
 use objects::{Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, attribute};
 
 use super::{
-    add_natives, arg, call_this, library, load_path, name, rust_text, str_is, type_error, vm_of,
+    add_natives, arg, call_this, library, load_path, name, rust_text, str_is, tsconfig, type_error,
+    vm_of,
 };
 use crate::registry::StateKey;
 use crate::{VmThread, frame, import};
@@ -41,6 +42,10 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("run", NativeFn::Positional { min: 1, max: 1, f: run }),
     MethodDef::method("builtin", NativeFn::Positional { min: 1, max: 1, f: builtin }),
     MethodDef::method("has", NativeFn::Positional { min: 1, max: 1, f: has }),
+    MethodDef::method("tsconfig", NativeFn::JsTwoArgs(tsconfig::require_resolve))
+        .with_sig(&tsconfig::REQUIRE_RESOLVE_SIG),
+    MethodDef::method("setTsconfigDiagnostics", NativeFn::JsOneArg(tsconfig::set_diagnostics))
+        .with_sig(&tsconfig::SET_DIAGNOSTICS_SIG),
 ];
 
 /// A function exported by the `internal:cjs` library module.
@@ -91,7 +96,10 @@ pub(super) fn bind(vm: &mut VmThread, filename: Value) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// The natives of `internal:modules`: `run(filename)`, `builtin(specifier)` and `has(specifier)`.
+/// The natives of `internal:modules`: `run(filename)`, `builtin(specifier)`, `has(specifier)`,
+/// `tsconfig(request, fromDir)` (the file the enclosing `tsconfig.json` maps a `require`
+/// request to, else `undefined`) and `setTsconfigDiagnostics(enabled)` (off for `bun test`,
+/// which never prints tsconfig diagnostics).
 ///
 /// # Errors
 /// Allocation failures.
@@ -117,6 +125,7 @@ fn run(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     };
     let vm = vm_of(rt);
     let path = Path::new(&filename);
+    tsconfig::visit_file(path);
     let code = import::compile_ts_file(vm, path, &filename)?;
     if !code.has_flags(CodeFlags::JS_COMMONJS) {
         return load_path(vm, path);
