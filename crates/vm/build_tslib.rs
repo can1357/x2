@@ -47,9 +47,13 @@ pub fn build(root: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> 
                 if entry.file_type()?.is_dir() {
                     pending.push(path);
                 } else if path.extension().is_some_and(|ext| ext == "ts") {
+                    // Registry keys join components with `/` on every host.
                     let relative = path.strip_prefix(&package_dir)?.with_extension("");
-                    let suffix = relative.to_str().ok_or("library path is not UTF-8")?;
-                    modules.push((format!("{package}:{suffix}"), path));
+                    let components = relative
+                        .iter()
+                        .map(|component| component.to_str().ok_or("library path is not UTF-8"))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    modules.push((format!("{package}:{}", components.join("/")), path));
                 }
             }
         }

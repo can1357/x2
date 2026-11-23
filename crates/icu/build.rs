@@ -126,7 +126,8 @@ fn cached_tarball() -> PathBuf {
     if tarball.is_file() && sha256_hex(&fs::read(&tarball).expect("read cached ICU")) == SHA256 {
         return tarball;
     }
-    let partial = cache.join(format!("{name}.part"));
+    // Each builder downloads to its own file, so concurrent cache misses never share one.
+    let partial = cache.join(format!("{name}.{}.part", std::process::id()));
     let url = format!("https://github.com/unicode-org/icu/releases/download/release-{VERSION}/{name}");
     let status = Command::new("curl")
         .args(["-fsSL", "--retry", "3", "-o"])
@@ -136,7 +137,12 @@ fn cached_tarball() -> PathBuf {
         .unwrap_or_else(|error| panic!("run curl to fetch {url} (or set X2_ICU_SOURCE): {error}"));
     assert!(status.success(), "downloading {url} failed; set X2_ICU_SOURCE to the release tarball or its extracted directory");
     verify(&partial);
-    fs::rename(&partial, &tarball).expect("store the ICU download");
+    // Publish atomically; where the rename cannot replace a file (Windows), another builder
+    // has already published the same verified archive.
+    if let Err(error) = fs::rename(&partial, &tarball) {
+        assert!(tarball.is_file(), "store the ICU download: {error}");
+        fs::remove_file(&partial).expect("remove the duplicate ICU download");
+    }
     tarball
 }
 
