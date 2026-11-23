@@ -121,11 +121,13 @@ static DOM_EXCEPTION_METHODS: &[MethodDef] = &[
 ];
 
 /// The getters of the prototype's `name`, `message` and `code` accessors: native prototype
-/// functions receiving `this` as their first argument ([`takes_this`]).
-static NAME_GETTER: MethodDef = getter_def("get name", |rt, _, args| get_name(rt, args[0]));
+/// functions receiving `this` as their first argument ([`MethodDef::js_receiver`]).
+static NAME_GETTER: MethodDef =
+    getter_def("get name", |rt, _, args| get_name(rt, args[0])).with_js_receiver();
 static MESSAGE_GETTER: MethodDef =
-    getter_def("get message", |rt, _, args| get_message(rt, args[0]));
-static CODE_GETTER: MethodDef = getter_def("get code", |rt, _, args| get_code(rt, args[0]));
+    getter_def("get message", |rt, _, args| get_message(rt, args[0])).with_js_receiver();
+static CODE_GETTER: MethodDef =
+    getter_def("get code", |rt, _, args| get_code(rt, args[0])).with_js_receiver();
 
 /// The prototype's attribute accessors: enumerable and configurable.
 const ACCESSOR: Attributes = Attributes {
@@ -157,14 +159,6 @@ const fn getter_def(
     f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>,
 ) -> MethodDef {
     MethodDef::method(name, NativeFn::Positional { min: 1, max: 1, f })
-}
-
-/// Whether `def` is one of this module's native prototype functions, which receive `this` as
-/// their first argument.
-pub(super) fn takes_this(def: &'static MethodDef) -> bool {
-    [&NAME_GETTER, &MESSAGE_GETTER, &CODE_GETTER]
-        .iter()
-        .any(|&entry| core::ptr::eq(entry, def))
 }
 
 /// Creates `DOMException` and adds it, `btoa` and `atob` to the JS globals. Runs after

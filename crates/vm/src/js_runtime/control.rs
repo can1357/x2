@@ -37,7 +37,8 @@ pub(super) static CONTROL: MethodDef = MethodDef::method(
 .as_intrinsic(objects::Intrinsic::JsControl);
 static DEFAULT_ITERATOR_DEF: MethodDef = MethodDef::method(
     "[Symbol.iterator]", NativeFn::Positional { min: 1, max: 1, f: default_iterator },
-);
+)
+.with_js_receiver();
 static BIND_METHODS: &[MethodDef] = &[
     MethodDef::method("next", NativeFn::JsNoArgs(bind_next_object)),
 ];
@@ -114,10 +115,6 @@ pub(super) fn record_prototype_versions(rt: &mut Rt) {
 
 pub(super) fn is_iterator_key(rt: &Rt, key: Value) -> bool {
     key.is_obj() && key == super::symbols::iterator(rt, false)
-}
-
-pub(super) fn takes_this(def: &MethodDef) -> bool {
-    core::ptr::eq(def, &DEFAULT_ITERATOR_DEF)
 }
 
 fn iterator_property_slot(rt: &Rt, proto: Value) -> Option<&'static StateKey> {

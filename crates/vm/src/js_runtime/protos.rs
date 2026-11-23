@@ -2,8 +2,9 @@
 //! `Function.prototype`.
 //!
 //! Every method here takes the JS receiver as its first positional argument (`args[0]`):
-//! `JS_LOAD_METHOD` hands these natives the receiver, and [`takes_this`] tells callers
-//! (`Function.prototype.call`, `ToPrimitive`) to do the same.
+//! `JS_LOAD_METHOD` hands these natives the receiver, and their tables mark them
+//! ([`objects::MethodDef::js_receiver`], [`super::js_receivers`]) so that callers
+//! (`Function.prototype.call`, `ToPrimitive`) do the same.
 
 use abi::Value;
 use objects::dict::{self, Dict};
@@ -24,7 +25,7 @@ use super::ops_helpers::{
 use super::{
     JS_ARRAY_PROTO_KEY, JS_FUNCTION_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY,
     JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY, add_natives, arg, call_this, from_utf16, int_value,
-    is_callable, js_strict_eq, js_to_number, js_to_string, js_truthy, new_str,
+    is_callable, js_receivers, js_strict_eq, js_to_number, js_to_string, js_truthy, new_str,
     number_value, range_error, registered, rust_text, type_error, type_rt, utf16_units, vm_of,
     TypeKey,
 };
@@ -33,24 +34,6 @@ use crate::state::VmThread;
 /// A prototype method `name` taking `this` plus any arguments.
 const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
     MethodDef::method(name, NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f })
-}
-
-/// Whether `def` is one of the prototype methods (they take `this` first).
-pub fn takes_this(def: &MethodDef) -> bool {
-    if super::promise::takes_this(def) {
-        return true;
-    }
-    let def = core::ptr::from_ref(def);
-    [
-        ARRAY_METHODS,
-        STRING_METHODS,
-        OBJECT_METHODS,
-        NUMBER_METHODS,
-        FUNCTION_METHODS,
-        GENERATOR_METHODS,
-    ]
-    .iter()
-    .any(|table| table.as_ptr_range().contains(&def))
 }
 
 /// Builds the prototype dicts and stores them in their state keys.
@@ -277,7 +260,7 @@ fn callable(rt: &mut Rt, callback: Value) -> PyResult<Value> {
 // Array.prototype.
 // ---------------------------------------------------------------------------------------
 
-pub(super) static ARRAY_METHODS: &[MethodDef] = &[
+pub(super) static ARRAY_METHODS: &[MethodDef] = &js_receivers([
     method("push", array_push),
     method("pop", array_pop).with_js_length(0),
     method("shift", array_shift).with_js_length(0),
@@ -316,7 +299,7 @@ pub(super) static ARRAY_METHODS: &[MethodDef] = &[
     method("entries", array_entries).with_js_length(0),
     method("toString", array_to_string).with_js_length(0),
     method("toLocaleString", array_to_locale_string).with_js_length(0),
-];
+]);
 
 fn array_push(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "push");
@@ -1287,7 +1270,7 @@ fn array_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // String.prototype (UTF-16 code units throughout).
 // ---------------------------------------------------------------------------------------
 
-pub(super) static STRING_METHODS: &[MethodDef] = &[
+pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("charAt", string_char_at),
     method("charCodeAt", string_char_code_at),
     method("codePointAt", string_code_point_at),
@@ -1336,7 +1319,7 @@ pub(super) static STRING_METHODS: &[MethodDef] = &[
     method("normalize", string_normalize).with_js_length(0),
     method("toString", string_value_of).with_js_length(0),
     method("valueOf", string_value_of).with_js_length(0),
-];
+]);
 
 /// `this` coerced to a string value.
 fn this_str(rt: &mut Rt, args: &[Value]) -> PyResult<Gc<Str>> {
@@ -2106,14 +2089,14 @@ fn string_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // Object.prototype.
 // ---------------------------------------------------------------------------------------
 
-pub(super) static OBJECT_METHODS: &[MethodDef] = &[
+pub(super) static OBJECT_METHODS: &[MethodDef] = &js_receivers([
     method("hasOwnProperty", object_has_own_property),
     method("isPrototypeOf", object_is_prototype_of),
     method("propertyIsEnumerable", object_property_is_enumerable),
     method("toString", object_to_string).with_js_length(0),
     method("toLocaleString", object_to_string).with_js_length(0),
     method("valueOf", object_value_of).with_js_length(0),
-];
+]);
 
 /// Whether `obj` has the own property `key`.
 pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
@@ -2226,14 +2209,14 @@ const fn object_value_of(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 // Number.prototype.
 // ---------------------------------------------------------------------------------------
 
-static NUMBER_METHODS: &[MethodDef] = &[
+static NUMBER_METHODS: &[MethodDef] = &js_receivers([
     method("toFixed", number_to_fixed),
     method("toString", number_to_string),
     method("toLocaleString", number_to_locale_string).with_js_length(0),
     method("toPrecision", number_to_precision),
     method("toExponential", number_to_exponential),
     method("valueOf", number_value_of).with_js_length(0),
-];
+]);
 
 /// `this` as a double.
 fn this_number(rt: &mut Rt, args: &[Value]) -> PyResult<f64> {
@@ -2535,12 +2518,12 @@ fn number_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // Function.prototype.
 // ---------------------------------------------------------------------------------------
 
-static FUNCTION_METHODS: &[MethodDef] = &[
+static FUNCTION_METHODS: &[MethodDef] = &js_receivers([
     method("call", function_call),
     method("apply", function_apply).with_js_length(2),
     method("bind", function_bind),
     method("toString", function_to_string).with_js_length(0),
-];
+]);
 
 /// The bound function `bind` returns; its receiver is `(target, this, *bound_args)`.
 static BOUND_CALL: MethodDef = MethodDef::method(
@@ -2651,11 +2634,11 @@ fn function_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
     function_text(rt, args[0])
 }
 
-static GENERATOR_METHODS: &[MethodDef] = &[
+static GENERATOR_METHODS: &[MethodDef] = &js_receivers([
     method("next", generator_next),
     method("return", generator_return),
     method("throw", generator_throw),
-];
+]);
 
 /// Identity of the pristine generator `next`, independent of prototype mutations.
 pub(super) fn is_generator_next(value: Value) -> bool {

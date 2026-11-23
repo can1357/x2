@@ -370,7 +370,8 @@ fn append_unlisted(
 }
 
 static SPECIES_GET: MethodDef =
-    MethodDef::method("get [Symbol.species]", NativeFn::Positional { min: 1, max: 1, f: species_get });
+    MethodDef::method("get [Symbol.species]", NativeFn::Positional { min: 1, max: 1, f: species_get })
+        .with_js_receiver();
 
 /// `get [Symbol.species]() { return this; }`.
 fn species_get(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -698,14 +699,11 @@ fn accessor_halves(rt: &mut Rt, class: Gc<Type>, key: Value, raw: Option<Value>)
     })
 }
 
-static ACCESSOR_GET: MethodDef = MethodDef::method("get", NativeFn::Positional { min: 1, max: 1, f: accessor_get });
-static ACCESSOR_SET: MethodDef = MethodDef::method("set", NativeFn::Positional { min: 2, max: 2, f: accessor_set });
-
-/// Whether `def` is one of the functions made for a builtin's native accessor (they take
-/// `this` first).
-pub(super) fn takes_this(def: &MethodDef) -> bool {
-    core::ptr::eq(def, &ACCESSOR_GET) || core::ptr::eq(def, &ACCESSOR_SET) || core::ptr::eq(def, &SPECIES_GET)
-}
+/// The functions made for a builtin's native accessor: they take `this` first.
+static ACCESSOR_GET: MethodDef =
+    MethodDef::method("get", NativeFn::Positional { min: 1, max: 1, f: accessor_get }).with_js_receiver();
+static ACCESSOR_SET: MethodDef =
+    MethodDef::method("set", NativeFn::Positional { min: 2, max: 2, f: accessor_set }).with_js_receiver();
 
 /// The getter function of a native accessor (bound to its descriptor): the descriptor's
 /// checked read of `this`.

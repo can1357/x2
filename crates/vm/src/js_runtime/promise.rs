@@ -38,7 +38,7 @@ use super::ops_helpers::{chain_lookup, get_prop, is_primitive, to_text};
 use super::properties::{self, Attributes};
 use super::{
     JS_ERROR_TYPE, JS_THROWN_VALUE_TYPE, add_natives, arg, call_this, is_callable, is_js_instance,
-    name, new_str, put, registered, rust_text, state_rt, type_error,
+    js_receivers, name, new_str, put, registered, rust_text, state_rt, type_error,
     type_namespace, type_rt, vm_of, wrap_thrown_value,
 };
 use crate::coro::{self, NativeSend};
@@ -413,11 +413,6 @@ pub(crate) fn awaitable_lookup(rt: &mut Rt, obj: Value, key: Value) -> PyResult<
     }
     let proto = state_rt(rt, &JS_PROMISE_PROTO_KEY);
     chain_lookup(rt, proto, key)
-}
-
-/// Whether `def` is a `Promise.prototype` method (they take `this` first).
-pub(crate) fn takes_this(def: &MethodDef) -> bool {
-    PROTO_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
 }
 
 /// Watches the evaluation promise of a TS-hosted main module: a rejection is reported as an
@@ -984,11 +979,11 @@ const fn proto_method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyR
     MethodDef::method(name, NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f })
 }
 
-static PROTO_METHODS: &[MethodDef] = &[
+static PROTO_METHODS: &[MethodDef] = &js_receivers([
     proto_method("then", proto_then).with_js_length(2),
     proto_method("catch", proto_catch),
     proto_method("finally", proto_finally),
-];
+]);
 
 /// `AggregateError.prototype`'s `constructor`, `name` and `message`: writable, configurable,
 /// not enumerable.

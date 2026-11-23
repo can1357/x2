@@ -176,21 +176,14 @@ const fn proto_method(
     )
 }
 
-static DISPOSE: MethodDef = proto_method("[Symbol.dispose]", dispose_iterator);
-static ASYNC_DISPOSE: MethodDef = proto_method("[Symbol.asyncDispose]", dispose_async_iterator);
-static ITERATOR_SELF: MethodDef = proto_method("[Symbol.iterator]", iterator_self);
-static ASYNC_ITERATOR_SELF: MethodDef = proto_method("[Symbol.asyncIterator]", iterator_self);
-
-pub(super) fn takes_this(def: &'static MethodDef) -> bool {
-    [
-        &DISPOSE,
-        &ASYNC_DISPOSE,
-        &ITERATOR_SELF,
-        &ASYNC_ITERATOR_SELF,
-    ]
-    .iter()
-    .any(|&entry| core::ptr::eq(entry, def))
-}
+static DISPOSE: MethodDef =
+    proto_method("[Symbol.dispose]", dispose_iterator).with_js_receiver();
+static ASYNC_DISPOSE: MethodDef =
+    proto_method("[Symbol.asyncDispose]", dispose_async_iterator).with_js_receiver();
+static ITERATOR_SELF: MethodDef =
+    proto_method("[Symbol.iterator]", iterator_self).with_js_receiver();
+static ASYNC_ITERATOR_SELF: MethodDef =
+    proto_method("[Symbol.asyncIterator]", iterator_self).with_js_receiver();
 
 fn iterator_self(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])

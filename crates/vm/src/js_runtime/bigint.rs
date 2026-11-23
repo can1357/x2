@@ -1,7 +1,7 @@
 //! JavaScript's distinct integer primitive, backed by the exact Python integer engine.
 //!
 //! `BigInt.prototype` is an ordinary object (stored under [`JS_BIGINT_PROTO_KEY`]) whose
-//! native methods take `this` first ([`takes_this`]); the native type keeps the constructor,
+//! native methods take `this` first ([`objects::MethodDef::js_receiver`]); the native type keeps the constructor,
 //! the statics and the Python protocol.
 
 use abi::Value;
@@ -17,8 +17,8 @@ use objects::{
 
 use super::ops_helpers::{is_js_space, js_to_number, number_to_text, to_primitive, to_text};
 use super::{
-    add_natives, arg, int_value, new_str, put, range_error, registered, rust_text, syntax_error,
-    type_error, type_rt, vm_of,
+    add_natives, arg, int_value, js_receivers, new_str, put, range_error, registered, rust_text,
+    syntax_error, type_error, type_rt, vm_of,
 };
 use super::JS_BIGINT_TYPE;
 use crate::registry::StateKey;
@@ -73,11 +73,6 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 /// `BigInt.prototype`, where property lookups on BigInt values start.
 pub(super) fn prototype(rt: &Rt) -> Value {
     super::state_rt(rt, &JS_BIGINT_PROTO_KEY)
-}
-
-/// Whether `def` is a `BigInt.prototype` method (they take `this` first).
-pub(super) fn takes_this(def: &MethodDef) -> bool {
-    PROTO_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
 }
 
 pub(super) fn is_constructor(rt: &Rt, ctor: Value) -> bool {
@@ -484,8 +479,8 @@ const fn proto_method(
     )
 }
 
-static PROTO_METHODS: &[MethodDef] = &[
+static PROTO_METHODS: &[MethodDef] = &js_receivers([
     proto_method("toString", to_string).with_js_length(0),
     proto_method("toLocaleString", to_locale_string).with_js_length(0),
     proto_method("valueOf", value_of).with_js_length(0),
-];
+]);

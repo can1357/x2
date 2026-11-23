@@ -568,17 +568,21 @@ pub(crate) fn int_value(i: i64) -> Value {
 }
 
 /// Whether a native function body takes the JS receiver as its first argument (the
-/// prototype methods).
+/// prototype methods, marked [`MethodDef::js_receiver`]).
+#[inline]
 pub(crate) fn native_takes_this(value: Value) -> bool {
-    descr::native_def(value).is_some_and(|def| {
-        protos::takes_this(def)
-            || control::takes_this(def)
-            || iterators::takes_this(def)
-            || web::takes_this(def)
-            || bigint::takes_this(def)
-            || class_prototype::takes_this(def)
-            || globals::takes_this(def)
-    })
+    descr::native_def(value).is_some_and(|def| def.js_receiver)
+}
+
+/// `defs` marked as prototype methods taking `this` first ([`MethodDef::js_receiver`]),
+/// for a method table: `static METHODS: &[MethodDef] = &js_receivers([...]);`.
+pub(super) const fn js_receivers<const N: usize>(mut defs: [MethodDef; N]) -> [MethodDef; N] {
+    let mut index = 0;
+    while index < N {
+        defs[index].js_receiver = true;
+        index += 1;
+    }
+    defs
 }
 
 /// Whether a JS function value binds the receiver: a `Function` whose code uses `this` or is

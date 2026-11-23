@@ -653,6 +653,9 @@ pub struct MethodDef {
     /// A typed entry compiled code calls directly instead of this definition's boxed body
     /// (ADR 0184, [`crate::NativeSig`]).
     pub sig: Option<&'static crate::NativeSig>,
+    /// True for a JavaScript prototype method whose body takes the receiver (`this`) as its
+    /// first argument: a JS method call (`obj.m()`) binds `obj` to it.
+    pub js_receiver: bool,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -713,6 +716,7 @@ impl MethodDef {
             trace_plan: None,
             probe: None,
             sig: None,
+            js_receiver: false,
             data: 0,
             js_length: None,
         }
@@ -806,6 +810,12 @@ impl MethodDef {
     /// Supplies the typed entry compiled code calls directly ([`MethodDef::sig`]).
     pub const fn with_sig(mut self, sig: &'static crate::NativeSig) -> Self {
         self.sig = Some(sig);
+        self
+    }
+
+    /// Marks a JavaScript prototype method that takes `this` first ([`MethodDef::js_receiver`]).
+    pub const fn with_js_receiver(mut self) -> Self {
+        self.js_receiver = true;
         self
     }
 
