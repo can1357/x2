@@ -87,7 +87,8 @@ INTERP = ["--jit=off", "--baseline=off"]
 IMPLS = {"oracle": [], "x2": [], "default": [], "nojit": INTERP,
          "match": ["--driver=match", *INTERP], "threaded": ["--driver=threaded", *INTERP],
          "x2-no-hot": INTERP, "jit": ["--jit=on", "--baseline=off"],
-         "baseline": ["--jit=off", "--baseline=on"]}
+         "baseline": ["--jit=off", "--baseline=on"],
+         "static": INTERP, "turbo": ["--jit=on", "--baseline=on"]}
 NO_HOT = "x2-no-hot"
 MAX_LINES = 3
 SIZE_RANGE = (0.4, 1.0)

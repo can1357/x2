@@ -1,6 +1,6 @@
 """Live table of micro-benchmarks: x2 against the pinned CPython and node, filled in as results arrive.
 
-Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--plb] [--impls oracle,match,threaded] [--x2 PATH]
+Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--plb] [--impls oracle,static,turbo] [--x2 PATH]
                 [--runs N | --fast] [--metric cpu|wall] [--timeout S]
 
 ``--lang`` (default ``py``) picks the languages: ``py`` (``.py``), ``js`` (``.js``) and ``ts``
@@ -16,7 +16,9 @@ The oracle column runs Python under the pinned CPython and JavaScript and TypeSc
 ``node`` from PATH, as ``node FILE`` would: a CommonJS module, TypeScript with its types
 stripped. Interpreter-only x2 implementations compare against ``node --jitless``; implementations
 with either compilation tier enabled compare against normal node. Mixed-tier tables measure both
-Node modes once per round for each JS/TS program. Python always uses one CPython reference. x2 runs
+Node modes once per round for each JS/TS program and display the timings as jitless/JIT.
+Python always uses one CPython reference. The default compares x2 static (both compilation
+tiers off) and x2 turbo (both on). x2 runs
 every language as ``x2 FILE`` does. With several languages, rows are grouped
 by language and named with its suffix (``call.py``, ``call.js``), and each language gets its own
 ``frontend`` and ``geomean`` rows: a summary never mixes two references.
@@ -202,7 +204,8 @@ class Board:
     def widths(self) -> list[int]:
         """Content widths: program, reference, one column per x2 implementation, and progress."""
         x2 = TIME_WIDTH + 1 + self.ratio_width
-        return [self.name_width, *[TIME_WIDTH] * self.first_x2, *[x2] * (len(self.impls) - self.first_x2), PROGRESS_WIDTH]
+        reference = TIME_WIDTH if self.first_x2 == 1 else 2 * TIME_WIDTH + 3
+        return [self.name_width, reference, *[x2] * (len(self.impls) - self.first_x2), PROGRESS_WIDTH]
 
     def fit(self, columns: int) -> None:
         """Spend spare columns on equal-sized bars; drop border padding before dropping the bars."""
@@ -238,14 +241,13 @@ class Board:
             f" · {metric}, best of {self.runs} · {oracle.rel(self.x2)} built {when}", DIM)
         references = "/".join(self.references)
         legend = s(f" programs = eval · frontend = Σ best parse+compile · × = {references} ÷ x2", DIM)
-        if self.first_x2 == 2:
-            legend += s(" · JS/TS interpreter-only × uses jitless node", DIM)
         reference = self.references[0] if len(self.references) == 1 else "reference"
-        header = [s("program".ljust(self.name_width), BOLD), s(reference.rjust(TIME_WIDTH), BOLD)]
         if self.first_x2 == 2:
-            header.append(s("jitless".rjust(TIME_WIDTH), BOLD))
+            legend += s(" · JS/TS: jitless / JIT; interpreter-only × uses jitless", DIM)
+            reference = f"{'jitless':>{TIME_WIDTH}} / {reference:>{TIME_WIDTH}}"
+        header = [s("program".ljust(self.name_width), BOLD), s(reference.rjust(TIME_WIDTH), BOLD)]
         for impl in self.impls[self.first_x2:]:
-            text = s(label(impl).rjust(TIME_WIDTH + 1 + RATIO_WIDTH), BOLD)
+            text = s(f"x2 {impl.name}".rjust(TIME_WIDTH + 1 + RATIO_WIDTH), BOLD)
             if half := self.bar_half:
                 slow, fast = ("slower ", " faster") if half >= 7 else ("−", "+")
                 text += s(f" {slow:>{half}}┊{fast:<{half}}", DIM)
@@ -258,7 +260,12 @@ class Board:
         """Place program results and suite summaries on the same time and speedup axes."""
         comparisons = [f"{timing} {self.multiplier(ratio, final)}"
                        for timing, ratio in zip(timings[self.first_x2:], ratios, strict=True)]
-        return self.join([name, *timings[:self.first_x2], *comparisons, progress])
+        reference = timings[0]
+        if self.first_x2 == 2:
+            jitless = timings[1]
+            separator = " / " if jitless.strip() or reference.strip() else "   "
+            reference = f"{jitless}{separator}{reference}"
+        return self.join([name, reference, *comparisons, progress])
 
     def row_line(self, row: Row, frame: int) -> str:
         """One program's best evaluation time on each runtime."""
@@ -467,12 +474,6 @@ def reference_version(reference: str) -> str:
     found = subprocess.run([NODE, "--version"], capture_output=True, text=True, check=False)
     return f"node {found.stdout.strip()}"
 
-
-def label(impl: bench.Impl) -> str:
-    """Column title: ``cpython``, ``x2``, ``x2 match`` or ``x2 threaded``."""
-    if impl.is_oracle:
-        return impl.label
-    return " ".join(["x2", *(flag.removeprefix("--driver=") for flag in impl.flags)])
 
 
 def frontend_total(rows: list[Row], column: int) -> int | None:
@@ -683,7 +684,7 @@ def main() -> int:
     oracle.ensure()
     parser = argparse.ArgumentParser(description="Live table of x2 against CPython and node on micro-benchmarks.")
     add_program_arguments(parser)
-    parser.add_argument("--impls", default="oracle,match,threaded",
+    parser.add_argument("--impls", default="oracle,static,turbo",
                         help=f"comma list of {', '.join(bench.IMPLS)}; oracle and one x2 at least")
     parser.add_argument("--x2", default="target/release/x2")
     rounds = parser.add_mutually_exclusive_group()
