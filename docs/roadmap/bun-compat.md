@@ -283,7 +283,7 @@ writer and controller classes, the queuing strategies, `CompressionStream`,
 `TextEncoderStream`) are finished class-complete here. They share their implementation with
 `node:stream/web`.
 
-Done ahead of P4 with the Fetch body classes they need (ADR 0185): the streams, `TextEncoderStream`/
+Done ahead of P4 with the Fetch body classes they need (ADR 0189): the streams, `TextEncoderStream`/
 `TextDecoderStream`, `CompressionStream`/`DecompressionStream` (gzip, deflate, deflate-raw, brotli,
 zstd), `Blob`, `File`, `Headers`, `FormData` and `Response` live in `lib/ts/internal`
 (`webstreams/`, `blob.ts`, `fetch/`), re-exported by `internal:web`. `crates/cli/tests/web_streams.rs`

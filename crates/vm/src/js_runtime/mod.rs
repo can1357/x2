@@ -17,6 +17,7 @@ mod arguments;
 mod array_props;
 pub(crate) mod asyncfn;
 mod bigint;
+mod brotli;
 mod bun_test_native;
 pub(crate) mod call_errors;
 pub mod buffers;
@@ -1433,6 +1434,12 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:bun-test-native" {
         return bun_test_native::module(vm_of(rt));
+    }
+    if spec == "internal:brotli" {
+        return brotli::module(vm_of(rt));
+    }
+    if spec == "internal:clone" {
+        return structured_clone::clone_module(vm_of(rt));
     }
     #[cfg(unix)]
     if spec == "internal:ffi" {

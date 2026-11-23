@@ -270,7 +270,16 @@ fn hidden_target(weak: Gc<WeakRef>) -> u64 {
 }
 
 /// The conservative roots of the last collection that resolved to the hidden object: where
+/// each word was found, the word, and the object start it resolved to (debug builds; the
+/// heap records none in release).
+#[cfg(not(debug_assertions))]
+fn retainers(_: &VmThread, _: u64) -> Vec<String> {
+    Vec::new()
+}
+
+/// The conservative roots of the last collection that resolved to the hidden object: where
 /// each word was found, the word, and the object start it resolved to.
+#[cfg(debug_assertions)]
 fn retainers(vm: &VmThread, hidden: u64) -> Vec<String> {
     let address = Value::from_bits(hidden ^ HIDE).addr();
     vm.rt

@@ -44,11 +44,12 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    /// Bun's `MODULE_EXTENSION_ORDER` (imports) or `EXTENSION_ORDER` (`require`).
+    /// Bun's `MODULE_EXTENSION_ORDER` (imports) or `EXTENSION_ORDER` (`require`, which also
+    /// finds an extensionless Node-API addon).
     const fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Import => &[".tsx", ".jsx", ".mts", ".ts", ".mjs", ".js", ".cts", ".cjs", ".json"],
-            Self::Require => &[".tsx", ".ts", ".jsx", ".cts", ".cjs", ".js", ".mjs", ".mts", ".json"],
+            Self::Require => &[".tsx", ".ts", ".jsx", ".cts", ".cjs", ".js", ".mjs", ".mts", ".json", ".node"],
         }
     }
 

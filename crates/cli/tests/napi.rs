@@ -1,5 +1,5 @@
 //! Node-API end to end: a C addon built against `crates/napi/include` with the system C
-//! compiler, loaded through `require` and `process.dlopen` (`import` refuses it, as in Bun), exercising functions
+//! compiler, loaded through `require`, `process.dlopen` and `import` (which Bun refuses), exercising functions
 //! and classes, wraps and finalizers, references, exceptions, strings, numbers, `BigInt`s,
 //! buffers, promises settled from async work, thread-safe functions called from another
 //! thread, the libuv loop, type tags, instance data and cleanup hooks. Each script runs in
@@ -434,12 +434,8 @@ function makeGarbage() {
     }
     assert(!addon.weakAlive(), "a weak reference is cleared once its object dies");
     assert(addon.finalized() >= 51, "wrap and external buffer finalizers ran: " + addon.finalized());
-    try {
-        await import("./addon.node");
-        assert(false, "import of a .node file must be refused");
-    } catch (error) {
-        assert(error instanceof TypeError && error.message === "To load Node-API modules, use require() or process.dlopen instead of import.", "import refused " + error);
-    }
+    const imported = await import("./addon.node");
+    assert(imported.default === addon, "import gives the required addon as its default export");
     console.log("ok");
 })();
 "#;

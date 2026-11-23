@@ -140,6 +140,8 @@ fn load_file(vm: &mut VmThread, path: &str, with_type: Option<&str>) -> PyResult
             let module = load_path(vm, Path::new(path))?;
             modules::exported(&mut vm.rt, module)
         }
+        // Bun refuses this; x2 loads the addon through `require` and makes its exports the
+        // default export.
         Loader::Napi => {
             let exports = require_from(vm, path)?;
             let env = dict::new(&mut vm.rt)?;

@@ -53,7 +53,7 @@ x2's JS values live on a precise, tracing, non-moving collector, its JS runtime 
 7. **Loading as Bun does.** `process.dlopen` (and `require` of `.node`) runs
    `napi_register_module_v1` (version from `node_api_module_get_api_version_v1`, else 8) or
    the registrations `napi_module_register` made while the library loaded, replayed when the
-   same library is opened again. An ESM `import` of a `.node` file throws Bun's `TypeError`.
+   same library is opened again. An ESM `import` of a `.node` file loads it through `require`, with the exports as the default export; Bun refuses it with a `TypeError`, x2 does not.
    `--no-addons` (`set_addons_disabled`) makes loading throw `ERR_DLOPEN_DISABLED`.
 8. **Symbols.** `napi/tools/exports.py` writes `crates/napi/src/exports.rs` (`KEEP`, the
    symbol table `bun:ffi`'s TinyCC gets) and `napi/exports.{darwin,dynlist}`, which

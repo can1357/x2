@@ -3236,8 +3236,7 @@ pub(crate) fn exec_ts_code(
 /// nothing); the new module, with `__file__`, `__package__`, `__loader__` (a
 /// `TsFileLoader`) and `__spec__`, enters `sys.modules` before its body runs so circular
 /// imports see it, and leaves again when the body raises. This is the JS runtime's
-/// [`crate::js_runtime::TsLoaderHook`]. A `.node` file (a Node-API addon) is refused with
-/// Bun's `TypeError`: addons load through `require` and `process.dlopen` only.
+/// [`crate::js_runtime::TsLoaderHook`].
 ///
 /// # Errors
 /// `OSError` when the file cannot be read, `SyntaxError` for invalid source, or the module
@@ -3245,12 +3244,6 @@ pub(crate) fn exec_ts_code(
 pub fn load_ts_module(vm: &mut VmThread, path: &Path, fullname: &str) -> PyResult<Value> {
     crate::js_runtime::ensure_installed(vm)?;
     let filename = path.to_string_lossy();
-    if path.extension().is_some_and(|extension| extension == "node") {
-        return Err(crate::js_runtime::type_error(
-            &mut vm.rt,
-            "To load Node-API modules, use require() or process.dlopen instead of import.",
-        ));
-    }
     let code = compile_ts_file(vm, path, &filename)?;
     let name = string::from_str(&mut vm.rt, fullname)?;
     let file = string::from_str(&mut vm.rt, &filename)?;
