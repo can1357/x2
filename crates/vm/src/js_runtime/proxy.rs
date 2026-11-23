@@ -991,7 +991,7 @@ fn ordinary_own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
             let out = list::with_capacity(rt, dict::len(storage) + 1)?;
             roots.set(0, out.value(rt));
             // A builtin prototype's `@@iterator` lives in a state slot, first among its symbols.
-            let mut iterator = super::control::builtin_iterator_own(rt, object).map(|_| symbols::iterator(rt, false));
+            let mut iterator = super::control::builtin_iterator_own(rt, object).then(|| symbols::iterator(rt, false));
             super::object_literal::visit_dict_keys(rt, storage, true, |rt, _, key| {
                 if symbols::is_symbol_value(key)
                     && let Some(first) = iterator.take()

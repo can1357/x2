@@ -10,9 +10,12 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
+use gc::Tracer;
+use objects::native::{self, NativeObject};
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, container, descr, instance, typeops};
 
 use super::ops_helpers::{get_prop, number_of};
+use super::properties::{CONFIGURABLE, Property, WRITABLE};
 use super::{JS_ARRAY_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_STRING_PROTO_KEY,
     StateKey, TypeKey, call_this, int_value, is_callable, is_js_object, js_truthy,
     name, new_str, registered, state_rt, type_error, vm_of};
@@ -21,8 +24,14 @@ use crate::state::VmThread;
 
 static ENUM_TYPE: TypeKey = TypeKey::new("JsForInIterator");
 static BIND_TYPE: TypeKey = TypeKey::new("JsArrayBindingIterator");
+static DESCRIBED_ITERATOR_TYPE: TypeKey = TypeKey::new("JsIteratorProperty");
 static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
 static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
+// The own `@@iterator` of each builtin prototype below: the only storage of that property
+// (the prototype's dict never holds the key). `UNBOUND` while absent; the value itself for
+// the builtin's attributes (a writable, non-enumerable, configurable data property), which
+// the iteration fast paths compare; else a [`DescribedIterator`]. `properties`' dict
+// operations (`own`, `save`, `remove`, `assign`, `seal`) read and write it.
 static ARRAY_ITERATOR_PROPERTY: StateKey = StateKey::new("js.Array.prototype Symbol.iterator");
 static STRING_ITERATOR_PROPERTY: StateKey = StateKey::new("js.String.prototype Symbol.iterator");
 static GENERATOR_ITERATOR_PROPERTY: StateKey = StateKey::new("js.Generator.prototype Symbol.iterator");
@@ -43,8 +52,37 @@ static BIND_METHODS: &[MethodDef] = &[
     MethodDef::method("next", NativeFn::JsNoArgs(bind_next_object)),
 ];
 
+/// A builtin prototype's own `@@iterator` whose attributes are not the builtin's, as its
+/// slot holds it.
+struct DescribedIterator(Property);
+
+// SAFETY: the property's values are immutable after allocation and reported here.
+unsafe impl NativeObject for DescribedIterator {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.value(self.0.value());
+        tracer.value(self.0.getter());
+        tracer.value(self.0.setter());
+    }
+}
+
+/// The attributes of a builtin prototype's `@@iterator`.
+const BUILTIN_ITERATOR_FLAGS: u32 = WRITABLE | CONFIGURABLE;
+
 pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
     let base = vm.rt.ty(BuiltinType::Object);
+    let described = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "JsIteratorProperty",
+            module: "js",
+            doc: Some("A builtin prototype's @@iterator with other than its builtin attributes."),
+            layout: native::layout(0),
+            flags: TypeFlags::DISALLOW_INSTANTIATION,
+            methods: &[],
+        },
+        &[base],
+    )?;
+    vm.register_type(&DESCRIBED_ITERATOR_TYPE, described);
     for (key, name, fields, methods) in [
         (&ENUM_TYPE, "JsForInIterator", 7, &[][..]),
         (&BIND_TYPE, "JsArrayBindingIterator", 4, BIND_METHODS),
@@ -117,6 +155,7 @@ pub(super) fn is_iterator_key(rt: &Rt, key: Value) -> bool {
     key.is_obj() && key == super::symbols::iterator(rt, false)
 }
 
+/// The slot holding the own `@@iterator` of the builtin prototype `proto`.
 fn iterator_property_slot(rt: &Rt, proto: Value) -> Option<&'static StateKey> {
     [
         (&JS_ARRAY_PROTO_KEY, &ARRAY_ITERATOR_PROPERTY),
@@ -126,20 +165,54 @@ fn iterator_property_slot(rt: &Rt, proto: Value) -> Option<&'static StateKey> {
     ].into_iter().find_map(|(key, slot)| (state_rt(rt, key) == proto).then_some(slot))
 }
 
-/// Store or delete a well-known iterator property without changing the prototype's string
-/// dict layout. User object dictionaries store actual symbol keys.
+/// The slot standing for the property `key` of the dict `target`: the own `@@iterator` of a
+/// builtin prototype that keeps it in a slot.
+pub(super) fn iterator_slot(rt: &Rt, target: Gc<Dict>, key: Value) -> Option<&'static StateKey> {
+    if !is_iterator_key(rt, key) {
+        return None;
+    }
+    iterator_property_slot(rt, target.value(rt))
+}
+
+/// The slot holding the own `@@iterator` of the builtin prototype `target`, if it has one.
+pub(super) fn prototype_iterator_slot(rt: &Rt, target: Gc<Dict>) -> Option<&'static StateKey> {
+    iterator_property_slot(rt, target.value(rt))
+}
+
+/// The property a slot holds, `None` while absent.
+pub(super) fn slot_property(rt: &Rt, slot: &'static StateKey) -> Option<Property> {
+    let held = state_rt(rt, slot);
+    if held.is_unbound() {
+        return None;
+    }
+    Some(match native::get::<DescribedIterator>(&held) {
+        Some(described) => described.0,
+        None => Property::from_parts(BUILTIN_ITERATOR_FLAGS, held, Value::UNDEFINED, Value::UNDEFINED),
+    })
+}
+
+/// Stores `property` (`None`: deletes it) in the slot of the builtin prototype `target`.
+pub(super) fn store_slot(rt: &mut Rt, target: Gc<Dict>, slot: &'static StateKey, property: Option<Property>) -> PyResult<()> {
+    let held = match property {
+        None => Value::UNBOUND,
+        Some(property) if !property.accessor() && property.flags() == BUILTIN_ITERATOR_FLAGS => property.value(),
+        Some(property) => {
+            let ty = registered(rt, &DESCRIBED_ITERATOR_TYPE)?;
+            native::alloc(rt, ty, DescribedIterator(property))?
+        }
+    };
+    vm_of(rt).set_state(slot, held);
+    // The slot stands for a key of the prototype: compiled code that guards the
+    // prototype's keys (or depends on them) relies on the slot too.
+    dict::invalidate_keys_version(rt, target);
+    Ok(())
+}
+
+/// Assigns (`Some`) or deletes (`None`) the `@@iterator` of `obj`, an array or a dict;
+/// `false` for other values. A refused assignment or deletion is the strict `TypeError`.
 pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value>) -> PyResult<bool> {
     if let Some(items) = Gc::<List>::exact(obj) {
         super::array_props::set_symbol_iterator(rt, items, value)?;
-        return Ok(true);
-    }
-    if let Some(slot) = iterator_property_slot(rt, obj) {
-        vm_of(rt).set_state(slot, value.unwrap_or(Value::UNBOUND));
-        // The slot stands for a key of the prototype: compiled code that guards the
-        // prototype's keys (or depends on them) relies on the slot too.
-        if let Some(storage) = Gc::<Dict>::downcast(obj) {
-            dict::invalidate_keys_version(rt, storage);
-        }
         return Ok(true);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
@@ -225,7 +298,7 @@ fn plain_iterator_method(rt: &Rt, value: Value) -> Option<Value> {
         return None;
     };
     let method = state_rt(rt, slot);
-    (!method.is_unbound()).then_some(method)
+    (!method.is_unbound() && native::get::<DescribedIterator>(&method).is_none()).then_some(method)
 }
 
 /// The Symbol.iterator property bypasses string coercion and is not a string key.
@@ -271,12 +344,7 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
     };
     for _ in 0..10_000 {
         let Some(storage) = Gc::<Dict>::downcast(current) else { return Ok(None) };
-        if let Some(slot) = iterator_property_slot(rt, current) {
-            let method = state_rt(rt, slot);
-            if !method.is_unbound() {
-                return Ok(Some(method));
-            }
-        } else if let Some(property) = super::properties::own(rt, storage, key)? {
+        if let Some(property) = super::properties::own(rt, storage, key)? {
             return property.read(rt, obj).map(Some);
         }
         current = super::properties::prototype_or_default(rt, storage);
@@ -304,13 +372,10 @@ fn symbol_iterator_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Opt
     Ok(super::class_prototype::instance_lookup(rt, obj, key, true)?.flatten().filter(|method| !method.is_undefined()))
 }
 
-/// The own `@@iterator` of the builtin prototype `proto` that keeps it in a state slot
-/// (`Array.prototype`, `String.prototype`, …); `None` when `proto` is none of them or the
-/// property was deleted.
-pub(super) fn builtin_iterator_own(rt: &Rt, proto: Value) -> Option<Value> {
-    let slot = iterator_property_slot(rt, proto)?;
-    let method = state_rt(rt, slot);
-    (!method.is_unbound()).then_some(method)
+/// Whether the builtin prototype `proto` has its own `@@iterator` in a slot, which its
+/// own keys list first among its symbols.
+pub(super) fn builtin_iterator_own(rt: &Rt, proto: Value) -> bool {
+    iterator_property_slot(rt, proto).is_some_and(|slot| slot_property(rt, slot).is_some())
 }
 
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

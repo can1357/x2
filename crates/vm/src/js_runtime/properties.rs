@@ -541,6 +541,9 @@ fn plain_flags(rt: &Rt, target: Gc<Dict>) -> u32 {
 }
 
 pub(super) fn own(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Option<Property>> {
+    if let Some(slot) = super::control::iterator_slot(rt, target, key) {
+        return Ok(super::control::slot_property(rt, slot));
+    }
     let Some(value) = dict::lookup(rt, target, key)? else {
         return Ok(None);
     };
@@ -570,11 +573,6 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         return super::proxy::own_property(rt, object, key);
     }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
-        if super::control::is_iterator_key(rt, key)
-            && let Some(method) = super::control::builtin_iterator_own(rt, object)
-        {
-            return Ok(Some(Property::data(method, true, false, true)));
-        }
         return own(rt, storage, key);
     }
     match super::native_props::own(rt, object, key)? {
@@ -651,6 +649,9 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
 }
 
 pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
+    if let Some(slot) = super::control::iterator_slot(rt, target, key) {
+        return super::control::store_slot(rt, target, slot, Some(property));
+    }
     let raw = if property.accessor() { Value::UNDEFINED } else { property.value };
     store(rt, target, key, raw)?;
     if property.flags == plain_flags(rt, target) {
@@ -679,7 +680,7 @@ pub(super) fn metadata_of(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
 
 /// [`save`] that records the attributes even when they are the ordinary defaults.
 pub(super) fn save_explicit(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
-    if property.flags != plain_flags(rt, target) {
+    if property.flags != plain_flags(rt, target) || super::control::iterator_slot(rt, target, key).is_some() {
         return save(rt, target, key, property);
     }
     store(rt, target, key, property.value)?;
@@ -1126,6 +1127,15 @@ pub(super) fn assign(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) ->
     if !own_entry && !extensible(rt, target) {
         return Ok(Err("Cannot add property to a non-extensible object"));
     }
+    if super::control::iterator_slot(rt, target, key).is_some() {
+        // The slot holds the property whatever its attributes; an absent one is created
+        // as an assignment creates any property.
+        let property = match own(rt, target, key)?.filter(|_| own_entry) {
+            Some(current) => Descriptor::value_only(value).apply(Some(current)),
+            None => Property::data(value, true, true, true),
+        };
+        return save(rt, target, key, property).map(Ok);
+    }
     if !own_entry && plain_flags(rt, target) != DEFAULT {
         save(rt, target, key, Property::data(value, true, true, true))?;
         return Ok(Ok(()));
@@ -1148,6 +1158,10 @@ pub(super) fn remove(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Outc
     if !property.configurable() {
         return Ok(Err("Cannot delete non-configurable property"));
     }
+    if let Some(slot) = super::control::iterator_slot(rt, target, key) {
+        super::control::store_slot(rt, target, slot, None)?;
+        return Ok(Ok(()));
+    }
     dict::delitem(rt, target, key)?;
     forget(rt, target, key)?;
     Ok(Ok(()))
@@ -1165,11 +1179,18 @@ pub(super) fn forget(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<()> 
 
 pub(super) fn seal(rt: &mut Rt, target: Gc<Dict>, freeze: bool) -> PyResult<()> {
     prevent_extensions(rt, target)?;
+    let locked = !(CONFIGURABLE | if freeze { WRITABLE } else { 0 });
     let mut cursor = 0;
     while let Some((key, _)) = dict::next_item(target, &mut cursor) {
         let mut property = own(rt, target, key)?.expect("own key");
-        property.flags &= !(CONFIGURABLE | if freeze { WRITABLE } else { 0 });
+        property.flags &= locked;
         save(rt, target, key, property)?;
+    }
+    if let Some(slot) = super::control::prototype_iterator_slot(rt, target)
+        && let Some(mut property) = super::control::slot_property(rt, slot)
+    {
+        property.flags &= locked;
+        super::control::store_slot(rt, target, slot, Some(property))?;
     }
     Ok(())
 }
@@ -1178,12 +1199,15 @@ pub(super) fn sealed(rt: &mut Rt, target: Gc<Dict>, frozen: bool) -> PyResult<bo
     if extensible(rt, target) {
         return Ok(false);
     }
+    let locked = |property: Property| !(property.configurable() || (frozen && !property.accessor() && property.writable()));
     let mut cursor = 0;
     while let Some((key, _)) = dict::next_item(target, &mut cursor) {
         let property = own(rt, target, key)?.expect("own key");
-        if property.configurable() || (frozen && !property.accessor() && property.writable()) {
+        if !locked(property) {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(super::control::prototype_iterator_slot(rt, target)
+        .and_then(|slot| super::control::slot_property(rt, slot))
+        .is_none_or(locked))
 }
