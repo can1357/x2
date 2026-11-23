@@ -2525,10 +2525,10 @@ pub(super) fn forking_dumps(
     with_spare_memo(rt, pickler, |rt| {
         let mut save = new_save(rt, &pickler, None)?;
         save.dump(rt, object)?;
-        let input = if save.out.capacity() > SPARE_OUTPUT_MAX {
+        let input: Cow<'_, [u8]> = if save.out.capacity() > SPARE_OUTPUT_MAX {
             Cow::Owned(core::mem::take(&mut save.out))
         } else {
-            Cow::Borrowed(&save.out)
+            Cow::Borrowed(save.out.as_slice())
         };
         crate::stdlib::io::export_binary_buffer(rt, input)
     })

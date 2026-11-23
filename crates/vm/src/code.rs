@@ -2261,7 +2261,7 @@ fn unit_constant(
         Constant::Complex { real, imag } => {
             complex::new(rt, f64::from_bits(*real), f64::from_bits(*imag))
         }
-        Constant::Str(text) => unit_literal_string(rt, text.as_py_str()),
+        Constant::Str(text) => unit_literal_string(rt, &text.as_py_str()),
         Constant::Bytes(data) => bytes::from_bytes(rt, data),
         Constant::Tuple(items) | Constant::Template(items) => {
             const_tuple(rt, consts, items.iter().copied())
@@ -2452,7 +2452,7 @@ pub(crate) fn function_doc(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Value>
                 }
                 return rooted(vm, 1, |vm, roots| {
                     roots.set(0, code.value(&vm.rt));
-                    let doc = unit_literal_string(&mut vm.rt, text.as_py_str())?;
+                    let doc = unit_literal_string(&mut vm.rt, &text.as_py_str())?;
                     if code.is_prepared() {
                         return Ok(code.docstring());
                     }
@@ -3210,10 +3210,22 @@ fn class_pattern_value(
     positional: u32,
     keywords: impl ExactSizeIterator<Item = NameIdx>,
 ) -> PyResult<Value> {
+    let keywords = name_tuple(rt, names, keywords)?;
+    class_pattern_pair(rt, positional, keywords)
+}
+
+/// The `(positional, keywords)` pair a `MATCH_CLASS` constant holds, from its two parts.
+///
+/// The blob loader reifies `keywords` from name indices ([`class_pattern_value`]); the
+/// `co_code` field protocol supplies it as a tuple of interned `str` already.
+pub(super) fn class_pattern_pair(
+    rt: &mut Rt,
+    positional: u32,
+    keywords: Value,
+) -> PyResult<Value> {
     let Some(positional) = Value::int(i64::from(positional)) else {
         return Err(rt.raise(Exc::SystemError, "class pattern too large"));
     };
-    let keywords = name_tuple(rt, names, keywords)?;
     rooted(rt, 2, |rt, slots| {
         slots.copy_from_slice(0, &[positional, keywords]);
         tuple::from_slice(rt, slots)

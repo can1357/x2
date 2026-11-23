@@ -19,7 +19,8 @@ use objects::{BuiltinType, ErrArg, Exc, Gc, PyResult, Rt, dict, intern, string};
 
 use super::{
     BlockParts, BlockPositions, Code, Counters, NO_KWNAMES, Part, SiteState, Tops, build_block,
-    class_pattern, class_pattern_value, function_spec, function_spec_value, intrinsic_value,
+    class_pattern, class_pattern_pair, class_pattern_value, function_spec, function_spec_value,
+    intrinsic_value,
     set_frame_shape,
 };
 use crate::callables::{LAYOUT_FLAGS, cellvar_indices, instructions, local_slots, name_indices};
@@ -932,7 +933,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
                     &mut vm.rt,
                     keys.iter().map(|&key| (key.raw(), roots[key.index() + 2])),
                 )?,
-                WireConst::ClassPattern { positional, .. } => class_pattern_value(
+                WireConst::ClassPattern { positional, .. } => class_pattern_pair(
                     &mut vm.rt,
                     positional,
                     supplied.next().expect("verified class keywords"),
@@ -981,7 +982,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
             loops: Part::Slice(&unit.loops),
             attr_names: Part::Slice(&unit.sites.attr),
             global_names: Part::Slice(&unit.sites.global),
-            call_kwnames: Part::Slice(&call),
+            call_kwnames: super::CallNames::Indices(Part::Slice(&call)),
             item_count: unit.sites.item,
             iter_kinds: Part::Slice(&unit.sites.iter),
             tops: if u8::try_from(unit.framesize).is_ok() {

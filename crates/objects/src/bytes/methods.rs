@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::{
-    ArgumentBuffer, View, alloc_bytes, array_new, bind, buffer, build, byte_vec, c_int, from_bytes,
-    push_hex, receiver, result_like, ssize,
+    ArgumentBuffer, ByteArray, View, alloc_bytes, array_new, bind, buffer, build, byte_vec, c_int,
+    from_bytes, push_hex, receiver, reserve, result_like, ssize,
 };
 
 #[derive(Clone, Copy)]
