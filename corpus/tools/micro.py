@@ -14,7 +14,10 @@ upstream problems or variants (``nbody`` or ``nbody/2``); no names selects the f
 
 The oracle column runs Python under the pinned CPython and JavaScript and TypeScript under
 ``node`` from PATH, as ``node FILE`` would: a CommonJS module, TypeScript with its types
-stripped. x2 runs every language as ``x2 FILE`` does. With several languages, rows are grouped
+stripped. Interpreter-only x2 implementations compare against ``node --jitless``; implementations
+with either compilation tier enabled compare against normal node. Mixed-tier tables measure both
+Node modes once per round for each JS/TS program. Python always uses one CPython reference. x2 runs
+every language as ``x2 FILE`` does. With several languages, rows are grouped
 by language and named with its suffix (``call.py``, ``call.js``), and each language gets its own
 ``frontend`` and ``geomean`` rows: a summary never mixes two references.
 
@@ -121,11 +124,12 @@ class Row:
 class Board:
     """What the table shows. The runner updates it and the display draws it, both under ``lock``.
 
-    ``impls[0]`` is the oracle column, run by each row's reference interpreter (``REFERENCE``)
-    and dividing the evaluation ratios.
+    Oracle columns precede the x2 columns. The first serves Python and the primary Node mode;
+    a second, when needed, serves only jitless Node.
     """
 
     impls: list[bench.Impl]
+    oracle_modes: tuple[bool, ...]
     rows: list[Row]
     runs: int
     metric: str
@@ -145,7 +149,27 @@ class Board:
         self.built = datetime.fromtimestamp(self.x2.stat().st_mtime)
         self.langs = list(dict.fromkeys(row.program.lang for row in self.rows))
         self.references = list(dict.fromkeys(REFERENCE[lang] for lang in self.langs))
-        self.versus = " and ".join(map(reference_version, self.references))
+        versions = []
+        for reference in self.references:
+            version = reference_version(reference)
+            if reference == "node" and True in self.oracle_modes:
+                version += " and node --jitless" if self.first_x2 == 2 else " --jitless"
+            versions.append(version)
+        self.versus = " and ".join(versions)
+
+    @property
+    def first_x2(self) -> int:
+        """Index of the first x2 column, after the measured oracle modes."""
+        return len(self.oracle_modes)
+
+    def applies(self, lang: str, column: int) -> bool:
+        """The additional Node column does not apply to Python rows."""
+        return not (self.first_x2 == 2 and column == 1 and REFERENCE[lang] != "node")
+
+    def reference_column(self, lang: str, column: int) -> int:
+        """Select the oracle that matches the row's language and the x2 column's tier."""
+        return int(self.first_x2 == 2 and REFERENCE[lang] == "node"
+                   and self.impls[column].interpreter_only)
 
     def fail(self, row: Row, column: int, short: str, problem: str) -> None:
         """Mark a cell failed with ``short`` and report ``problem`` after the table."""
@@ -154,7 +178,8 @@ class Board:
 
     def ratio(self, row: Row, column: int) -> float | None:
         """The reference's best evaluation time divided by x2's, if both are nonzero."""
-        base, mine = row.cells[0], row.cells[column]
+        base = row.cells[self.reference_column(row.program.lang, column)]
+        mine = row.cells[column]
         if base.error or mine.error or not base.eval_ns or not mine.eval_ns:
             return None
         return base.eval_ns / mine.eval_ns
@@ -177,13 +202,13 @@ class Board:
     def widths(self) -> list[int]:
         """Content widths: program, reference, one column per x2 implementation, and progress."""
         x2 = TIME_WIDTH + 1 + self.ratio_width
-        return [self.name_width, TIME_WIDTH, *[x2] * (len(self.impls) - 1), PROGRESS_WIDTH]
+        return [self.name_width, *[TIME_WIDTH] * self.first_x2, *[x2] * (len(self.impls) - self.first_x2), PROGRESS_WIDTH]
 
     def fit(self, columns: int) -> None:
         """Spend spare columns on equal-sized bars; drop border padding before dropping the bars."""
         for padding in (" ", ""):
             self.padding, self.bar_half = padding, 0
-            spare = (columns - self.width()) // (len(self.impls) - 1)
+            spare = (columns - self.width()) // (len(self.impls) - self.first_x2)
             self.bar_half = max(0, min(MAX_HALF, (spare - 2) // 2))
             if self.bar_half >= 3:
                 break
@@ -213,9 +238,13 @@ class Board:
             f" · {metric}, best of {self.runs} · {oracle.rel(self.x2)} built {when}", DIM)
         references = "/".join(self.references)
         legend = s(f" programs = eval · frontend = Σ best parse+compile · × = {references} ÷ x2", DIM)
+        if self.first_x2 == 2:
+            legend += s(" · JS/TS interpreter-only × uses jitless node", DIM)
         reference = self.references[0] if len(self.references) == 1 else "reference"
         header = [s("program".ljust(self.name_width), BOLD), s(reference.rjust(TIME_WIDTH), BOLD)]
-        for impl in self.impls[1:]:
+        if self.first_x2 == 2:
+            header.append(s("jitless".rjust(TIME_WIDTH), BOLD))
+        for impl in self.impls[self.first_x2:]:
             text = s(label(impl).rjust(TIME_WIDTH + 1 + RATIO_WIDTH), BOLD)
             if half := self.bar_half:
                 slow, fast = ("slower ", " faster") if half >= 7 else ("−", "+")
@@ -228,8 +257,8 @@ class Board:
                     progress: str, *, final: bool) -> str:
         """Place program results and suite summaries on the same time and speedup axes."""
         comparisons = [f"{timing} {self.multiplier(ratio, final)}"
-                       for timing, ratio in zip(timings[1:], ratios, strict=True)]
-        return self.join([name, timings[0], *comparisons, progress])
+                       for timing, ratio in zip(timings[self.first_x2:], ratios, strict=True)]
+        return self.join([name, *timings[:self.first_x2], *comparisons, progress])
 
     def row_line(self, row: Row, frame: int) -> str:
         """One program's best evaluation time on each runtime."""
@@ -237,7 +266,7 @@ class Board:
         if not row.done:
             name = self.style(name, BOLD if row.active is not None else DIM)
         timings = [self.time_cell(row, column, frame) for column in range(len(self.impls))]
-        ratios = [self.ratio(row, column) for column in range(1, len(self.impls))]
+        ratios = [self.ratio(row, column) for column in range(self.first_x2, len(self.impls))]
         return self.result_line(name, timings, ratios, self.progress(row), final=row.done)
 
     def time_cell(self, row: Row, column: int, frame: int) -> str:
@@ -281,7 +310,8 @@ class Board:
             return s("·".ljust(PROGRESS_WIDTH), DIM)
         if not row.checked:
             return s("check".ljust(PROGRESS_WIDTH), CYAN)
-        runs = min((cell.runs for cell in row.cells if not cell.error), default=0)
+        runs = min((cell.runs for i, cell in enumerate(row.cells)
+                    if not cell.error and self.applies(row.program.lang, i)), default=0)
         filled = round(runs / self.runs * PROGRESS_WIDTH)
         return s("▰" * filled, CYAN) + s("▱" * (PROGRESS_WIDTH - filled), DIM)
 
@@ -301,11 +331,16 @@ class Board:
         s = self.style
         finished = [row for row in rows if row.done]
         totals = [frontend_total(finished, i) for i in range(len(self.impls))]
-        times = [duration(ns).rjust(TIME_WIDTH) if ns is not None else
-                 s(("✗ missing" if finished else "·").rjust(TIME_WIDTH), RED if finished else DIM)
-                 for ns in totals]
-        base = totals[0]
-        ratios = [base / ns if base and ns else None for ns in totals[1:]]
+        lang = rows[0].program.lang
+        times = []
+        for i, ns in enumerate(totals):
+            missing = finished and self.applies(lang, i)
+            times.append(duration(ns).rjust(TIME_WIDTH) if ns is not None else
+                         s(("✗ missing" if missing else "·").rjust(TIME_WIDTH), RED if missing else DIM))
+        ratios = []
+        for i in range(self.first_x2, len(totals)):
+            base, ns = totals[self.reference_column(lang, i)], totals[i]
+            ratios.append(base / ns if base and ns else None)
         count = f"{len(finished)}/{len(rows)}".ljust(PROGRESS_WIDTH)
         return self.result_line(s(name.ljust(self.name_width), BOLD), times, ratios, s(count, DIM),
                                 final=len(finished) == len(rows))
@@ -314,9 +349,9 @@ class Board:
         """Geometric mean of the evaluation ratios of finished ``rows``, with how many it covers."""
         s = self.style
         finished = [row for row in rows if row.done]
-        counts = [" " * TIME_WIDTH]
+        counts = [" " * TIME_WIDTH] * self.first_x2
         means = []
-        for column in range(1, len(self.impls)):
+        for column in range(self.first_x2, len(self.impls)):
             valid = [ratio for row in finished if (ratio := self.ratio(row, column)) is not None]
             counts.append(s(f"n={len(valid)}".rjust(TIME_WIDTH), DIM))
             means.append(bench.geomean(valid) if valid else None)
@@ -519,8 +554,9 @@ def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float
     except OSError as error:
         with board.lock:
             board.fail(row, 0, "source", f"{program.name}: {error}")
-            for cell in row.cells[1:]:
-                cell.error = "skipped"
+            for i, cell in enumerate(row.cells[1:], 1):
+                if board.applies(program.lang, i):
+                    cell.error = "skipped"
         return None
     expected: bytes | None = None
     workers: dict[int, Worker] = {}
@@ -528,15 +564,19 @@ def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float
         for lap in range(1 + board.runs):
             for column, impl in enumerate(board.impls):
                 cell = row.cells[column]
-                if cell.error:
+                if cell.error or not board.applies(program.lang, column):
                     continue
+                node_jitless = (column < board.first_x2 and board.oracle_modes[column]
+                                and REFERENCE[program.lang] == "node")
                 who = REFERENCE[program.lang] if impl.is_oracle else impl.label
+                if node_jitless:
+                    who += " --jitless"
                 with board.lock:
                     row.active = column
                 try:
                     worker = workers.get(column)
                     if worker is None:
-                        worker = Worker(impl, program, source, board.metric)
+                        worker = Worker(impl, program, source, board.metric, node_jitless=node_jitless)
                         if not program.fresh_worker:
                             workers[column] = stack.enter_context(worker)
                     if program.fresh_worker:
@@ -561,8 +601,9 @@ def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float
                     return swapped
                 if expected is None:  # Without a successful oracle check no sample can be validated.
                     with board.lock:
-                        for other in row.cells[1:]:
-                            other.error = "skipped"
+                        for i, other in enumerate(row.cells[1:], 1):
+                            if board.applies(program.lang, i):
+                                other.error = "skipped"
                     return None
             with board.lock:
                 row.checked = True
@@ -578,7 +619,7 @@ def run(board: Board, display: Display, timeout: float) -> None:
             row.active, row.done = None, True
             if swapped:
                 for rest in board.rows[index:]:
-                    for cell in rest.cells[1:]:
+                    for cell in rest.cells[board.first_x2:]:
                         cell.error = cell.error or "swapped"
                 board.problems.append(swapped)
         display.finished(row)
@@ -593,8 +634,12 @@ def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, m
     x2 = Path(next(impl.cmd[0] for impl in impls if not impl.is_oracle))
     tty = sys.stdout.isatty()
     terminal = shutil.get_terminal_size()
-    rows = [Row(program, [Cell() for _ in impls]) for program in programs]
-    board = Board(impls, rows, max(1, runs), metric, x2, Style(tty and "NO_COLOR" not in os.environ))
+    oracle_modes = (False,)
+    if any(REFERENCE[program.lang] == "node" for program in programs):
+        oracle_modes = tuple(sorted({impl.interpreter_only for impl in impls if not impl.is_oracle}))
+    columns = [*[impls[0]] * len(oracle_modes), *(impl for impl in impls if not impl.is_oracle)]
+    rows = [Row(program, [Cell() for _ in columns]) for program in programs]
+    board = Board(columns, oracle_modes, rows, max(1, runs), metric, x2, Style(tty and "NO_COLOR" not in os.environ))
     if tty:
         board.fit(terminal.columns - 1)
     live = tty and board.width() < terminal.columns and len(board.lines(0, terminal.lines - 1)) < terminal.lines

@@ -111,6 +111,13 @@ class Impl:
         return self.name == "oracle"
 
     @property
+    def interpreter_only(self) -> bool:
+        """Whether x2 runs with both the tracing JIT and baseline tier off
+        (``--jit=off --baseline=off``): bytecode interpretation alone, like the reference
+        interpreters with their own JIT disabled. Never true of the oracle column."""
+        return not self.is_oracle and {"--jit=off", "--baseline=off"} <= set(self.flags)
+
+    @property
     def label(self) -> str:
         """Display name."""
         return "cpython" if self.is_oracle else " ".join([self.history_name, *self.flags])

@@ -25,6 +25,7 @@ LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs"), "ts": (".ts", ".mts", ".
 # The interpreter that checks and times each language in the oracle column.
 REFERENCE = {"py": "cpython", "js": "node", "ts": "node"}
 NODE = shutil.which("node")
+NODE_NO_JIT = "--jitless"
 # The upstream multiprocessing programs rely on children inheriting the parent's state (fork).
 # On Linux CPython 3.13 forks by default; x2 keeps 3.15's forkserver default, and its PLB entry
 # selects fork with this variable (ADR 0169). macOS's default spawn breaks the programs, so there
@@ -82,11 +83,13 @@ class WorkerError(Exception):
 class Worker:
     """A row-local worker; only its first request transfers the source bytes."""
 
-    def __init__(self, impl: bench.Impl, program: Program, source: bytes, metric: str) -> None:
+    def __init__(self, impl: bench.Impl, program: Program, source: bytes, metric: str,
+                 node_jitless: bool = False) -> None:
         self.impl = impl
         self.program = program
         self.source: bytes | None = source
         self.metric = metric
+        self.node_jitless = node_jitless
         self.resources = ExitStack()
 
     def __enter__(self) -> "Worker":
@@ -118,11 +121,12 @@ class Worker:
 
     def interpreter(self) -> list[str]:
         """The worker script under its interpreter: node runs the oracle column of JavaScript and
-        TypeScript programs, the Python worker runs everything else."""
+        TypeScript programs, the Python worker runs everything else. node gets ``--jitless`` when
+        serving as the reference for interpreter-only x2 implementations."""
         if self.impl.is_oracle and REFERENCE[self.program.lang] == "node":
             if NODE is None:
                 raise WorkerError("no node", "node is not on PATH")
-            return [NODE, str(NODE_CHILD)]
+            return [NODE, *([NODE_NO_JIT] if self.node_jitless else []), str(NODE_CHILD)]
         return [*self.impl.cmd, str(CHILD)]
 
     def _stop(self) -> None:
