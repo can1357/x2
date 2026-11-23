@@ -367,6 +367,9 @@ pub enum SunkKind {
         /// Inline slots the trace stores into.
         slots: u16,
     },
+    /// `NEWBIGINT`: a heap integer of this type (a `KOBJ`, rooted by the trace) holding 0
+    /// inline; its replayed `int.low`/`int.high` stores set the payload.
+    BigInt(Value),
     /// A compact format plan and its exact scalar inputs, materialised only on exit.
     Format {
         /// Rooted tuple describing literal strings and formatting words.

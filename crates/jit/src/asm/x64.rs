@@ -3027,6 +3027,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWMETHOD => "new_method",
         IrOp::NEWFUNC => "new_function",
         IrOp::NEWOBJ => "alloc_object",
+        IrOp::NEWBIGINT => "alloc_bigint",
         op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
@@ -3092,9 +3093,11 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     } else {
         let (count, class) = match ins.op() {
             IrOp::NEWOBJ => (ins.op2, Some(ins.ref1())),
+            IrOp::NEWBIGINT => (0, Some(ins.ref1())),
             _ => (ins.op1, None),
         };
         match class {
+            // `alloc_bigint(th, class)` ignores the count register.
             Some(class) => {
                 cx.be.e.mov_ri32(Gpr::RDX, u32::from(count));
                 cx.left(6, class)?;

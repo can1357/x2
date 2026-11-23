@@ -367,6 +367,10 @@ fn sunk_record(
                 },
             }
         }
+        IrOp::NEWBIGINT => SunkKind::BigInt(Value::from_bits(
+            ir.const_bits(object.class)
+                .ok_or(AsmError::BadIr("NEWBIGINT without a type constant"))?,
+        )),
         IrOp::NEWDICT => SunkKind::Dict,
         IrOp::NEWCOMPACTDICT => SunkKind::CompactDict(Value::from_bits(
             ir.const_bits(object.class).ok_or(AsmError::BadIr("missing JS literal template"))?,

@@ -499,7 +499,8 @@ fn initialized_js_prefix(ir: &IrBuf, object: IrRef, count: u16) -> u16 {
 /// a `NEWLIST` of at most `INLINE_MAX` items (the struct `list::fresh_layout`
 /// describes, inline `None` items), or a `NEWOBJ` of an `Instance`-family class without a
 /// finalizer (the header's inline counts, `None` in the bound slots, `UNBOUND` trailing
-/// fields, as `alloc_object` makes it). `None`: the helper only.
+/// fields, as `alloc_object` makes it), or a `NEWBIGINT` (an inline integer of 0, from the
+/// unreleased cursor). `None`: the helper only.
 ///
 /// A class's finalizer flag can only appear with a namespace change, which bumps the
 /// `type.version` the recorder guards before every `NEWOBJ` (`record::calls::class_call`).
@@ -561,6 +562,12 @@ pub(crate) fn inline_alloc_plan(
             );
             (abi::ObjKind::Dict, alloc.dict_type, plan.bytes, u32::try_from(plan.capacity).ok()?)
         }
+        // A heap integer holding 0 inline (`aux` 0), as `int::Output::word` makes it; the
+        // payload stores follow.
+        IrOp::NEWBIGINT if ir.op(ins.ref1()) == IrOp::KOBJ => {
+            payload[0] = PayloadRun::words(objects::int::INLINE_PAYLOAD_OFFSET, 2, 0);
+            (abi::ObjKind::BigInt, ir.payload(ins.ref1()), objects::int::INLINE_SIZE, 0)
+        }
         IrOp::NEWOBJ if ir.op(ins.ref1()) == IrOp::KOBJ => {
             let address = ir.payload(ins.ref1());
             let header = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<
@@ -600,11 +607,18 @@ pub(crate) fn inline_alloc_plan(
         class.layout(),
     );
     header[1] |= u64::from(aux) << (8 * (abi::GcHeader::AUX_OFFSET - 8));
+    // An inline integer owns nothing outside the heap: the unreleased cursor, as
+    // `Rt::alloc_unreleased` allocates it.
+    let (cursor, release) = if ins.op() == IrOp::NEWBIGINT {
+        (heap.unreleased_cursor_addr(class), false)
+    } else {
+        (heap.cursor_addr(class, kind), heap.needs_release(kind))
+    };
     Some(InlineAlloc {
-        cursor: heap.cursor_addr(class, kind).addr() as u64,
+        cursor: cursor.addr() as u64,
         bytes: class.bytes() as u64,
         header,
-        release: heap.needs_release(kind),
+        release,
         payload,
     })
 }

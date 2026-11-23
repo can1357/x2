@@ -1188,6 +1188,22 @@ pub fn forward_load(
             let dense = buf.k32(IrType::U32, 0)?;
             adapt(buf, ins, value_memory, dense)
         }
+        // A fresh heap integer holds its value inline (`aux` 0); its payload is 0 until the
+        // stores right after the allocation.
+        Loc::Field {
+            obj,
+            field: Field::HdrAux,
+        } if obj == floor && buf.op(obj) == IrOp::NEWBIGINT => {
+            let inline = buf.k32(IrType::U32, 0)?;
+            adapt(buf, ins, value_memory, inline)
+        }
+        Loc::Field {
+            obj,
+            field: Field::IntLow | Field::IntHigh,
+        } if obj == floor && buf.op(obj) == IrOp::NEWBIGINT => {
+            let zero = buf.ki64(0)?;
+            adapt(buf, ins, value_memory, zero)
+        }
         // A fresh inline list's capacity equals its initial count. Larger lists may have
         // been overallocated by the helper.
         Loc::Field {
@@ -1206,7 +1222,7 @@ pub fn forward_load(
             obj,
             field: Field::HdrType,
         } if obj == floor
-            && buf.op(obj) == IrOp::NEWOBJ
+            && matches!(buf.op(obj), IrOp::NEWOBJ | IrOp::NEWBIGINT)
             && buf.op(buf.ins(obj).ref1()) == IrOp::KOBJ =>
         {
             let class = buf.payload(buf.ins(obj).ref1());

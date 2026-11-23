@@ -2898,6 +2898,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWMETHOD => ("new_method", 0),
         IrOp::NEWFUNC => ("new_function", 0),
         IrOp::NEWOBJ => ("alloc_object", ins.op2),
+        IrOp::NEWBIGINT => ("alloc_bigint", 0),
         op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
@@ -2999,6 +3000,10 @@ fn alloc_slow_call(
         // The class is the raw address of the `KOBJ` type.
         let class = konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("NEWOBJ without a class"))?;
         cx.be.imm(gpr(args[2]), u64::from(count))?;
+        cx.be.imm(gpr(args[1]), class)?;
+    } else if ins.op() == IrOp::NEWBIGINT {
+        let class =
+            konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("NEWBIGINT without a type"))?;
         cx.be.imm(gpr(args[1]), class)?;
     } else {
         cx.be.imm(gpr(args[1]), u64::from(count))?;
