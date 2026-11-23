@@ -48,4 +48,8 @@ typed arrays and used it for `bun:ffi`'s `ptr()` and `TextEncoder.encodeInto`.
 - A wrong effect declaration is a miscompile; every sig is tested by running the boxed body
   and the typed entry on the same arguments in every tier.
 - TinyCC (LGPL-2.1) is linked into `x2`; its sources are vendored unmodified apart from
-  the fork Bun pins, and the license notice ships with the binary.
+  the fork Bun pins, and the license notice ships with the binary. The `tcc` crate
+  (`crates/tcc`) vendors oven-sh/tinycc at the commit Bun 1.4.4 pins (recorded in
+  `crates/tcc/TINYCC_COMMIT`) and builds it with the `cc` crate, approved here as a build
+  dependency. `cargo x dist` installs TinyCC's `COPYING` as `LICENSE-TinyCC.txt` beside
+  `LICENSE.txt`, which names the vendored commit and where its source is.
