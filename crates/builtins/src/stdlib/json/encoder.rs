@@ -141,6 +141,7 @@ impl Separator {
 
 /// One encoder call's configuration and output.
 struct Encode {
+    numbers: objects::json::NumberSpellings,
     markers: Option<Gc<dict::Dict>>,
     /// Set while `markers` is private to this call (see [`LazyMarkers`]).
     lazy: Option<LazyMarkers>,
@@ -323,13 +324,21 @@ impl Encode {
         add_note(rt, note)
     }
 
+    fn write_float(&mut self, number: f64) {
+        let spelling = self.numbers.get(number, |n, dst| float::with_repr(n, |text| {
+            dst[..text.len()].copy_from_slice(text.as_bytes());
+            text.len()
+        }));
+        self.out.ascii(spelling.as_bytes());
+    }
+
     /// `encoder_listencode_obj`.
     fn object(&mut self, rt: &mut Rt, value: Value, level: usize) -> PyResult<()> {
         // The two commonest scalars are immediates, which no other test below can match.
         if value.is_float() {
             let number = value.as_f64();
             if number.is_finite() {
-                float::with_repr(number, |s| self.out.ascii(s.as_bytes()));
+                self.write_float(number);
                 return Ok(());
             }
         } else if value.is_int() {
@@ -359,7 +368,7 @@ impl Encode {
             self.write_int(rt, value)?;
         } else if let Some(number) = float::value(rt, value) {
             if number.is_finite() {
-                float::with_repr(number, |s| self.out.ascii(s.as_bytes()));
+                self.write_float(number);
             } else {
                 let text = self.nonfinite(rt, value, number)?;
                 self.out.ascii(text.as_bytes());
@@ -701,6 +710,7 @@ fn encoder_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     };
     let markers = Gc::<dict::Dict>::downcast(field(rt, this, MARKERS));
     let mut encode = Encode {
+        numbers: objects::json::NumberSpellings::default(),
         markers,
         lazy: markers
             .is_some_and(|markers| dict::len(markers) == 0)

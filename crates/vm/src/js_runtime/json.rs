@@ -96,6 +96,7 @@ fn primitive(out: &mut String, value: Value) -> bool {
 /// ordinary data dictionaries, and primitive leaves. No VM safepoint or user code
 /// is allowed during this traversal, so prototype checks stay valid throughout.
 struct Compact {
+    numbers: json::NumberSpellings,
     hook: Value,
     arrays: bool,
     objects: bool,
@@ -113,20 +114,32 @@ impl Compact {
             let parent = super::properties::prototype_or_default(rt, d);
             absent(d) && (parent.is_none() || (parent == object && objects))
         });
-        Ok(Self { hook, arrays, objects, stack: Vec::new() })
+        Ok(Self { hook, arrays, objects, stack: Vec::new(), numbers: json::NumberSpellings::default() })
     }
 
     fn emit(&mut self, rt: &Rt, out: &mut String, value: Value) -> bool {
+        if value.is_float() {
+            let f = value.as_f64();
+            if f.is_finite() {
+                out.push_str(self.numbers.get(f, |n, dst| {
+                    let mut bytes = [0; 64];
+                    let text = number_text(n, &mut bytes);
+                    dst[..text.len()].copy_from_slice(text.as_bytes());
+                    text.len()
+                }));
+            } else { out.push_str("null"); }
+            return true;
+        }
         if primitive(out, value) { return true; }
         if self.stack.len() >= 512 || self.stack.contains(&value) { return false; }
         self.stack.push(value);
         if let Some(list) = Gc::<List>::exact(value) {
-            if !self.arrays || list::js_properties(list).is_some() { return false; }
+            if !self.arrays || list::js_properties(list).is_some() || list::has_holes(list) { return false; }
             out.push('[');
-            for i in 0..list::len(list) {
-                if !list::has_own_index(list, i) { return false; }
+            // SAFETY: compact encoding neither calls user code nor mutates any object.
+            for (i, &item) in unsafe { list::items_slice(&list) }.iter().enumerate() {
                 if i != 0 { out.push(','); }
-                if !self.emit(rt, out, list::item_at(list, i).unwrap()) { return false; }
+                if !self.emit(rt, out, item) { return false; }
             }
             out.push(']');
         } else if let Some(d) = Gc::<Dict>::exact(value) {
@@ -571,19 +584,37 @@ impl Parser<'_> {
             self.at += 1;
             return Ok(list::with_capacity(rt, 0)?.value(rt));
         }
-        let out = list::with_capacity(rt, 4)?;
-        abi::rooted(rt, 2, |rt, roots| {
-            roots.set(0, out.value(rt));
+        // Buffer the first elements on the native root stack. A short array gets
+        // one exact-sized allocation and a single copy, without append barriers.
+        const SMALL: usize = 8;
+        abi::rooted(rt, SMALL + 2, |rt, roots| {
+            let mut count = 0;
+            let mut spilled = None;
             loop {
                 let item = self.value(rt, depth + 1)?;
-                roots.set(1, item);
-                list::append(rt, out, item)?;
+                if count < SMALL {
+                    roots.set(count, item);
+                    count += 1;
+                } else {
+                    roots.set(SMALL + 1, item);
+                    let list = match spilled {
+                        Some(list) => list,
+                        None => {
+                            let list = list::with_capacity(rt, SMALL * 2)?;
+                            roots.set(SMALL, list.value(rt));
+                            for &v in &roots[..SMALL] { list::append(rt, list, v)?; }
+                            spilled = Some(list);
+                            list
+                        }
+                    };
+                    list::append(rt, list, item)?;
+                }
                 self.skip_space();
                 if self.byte(self.at) != Some(b',') { break; }
                 self.at += 1;
             }
             self.expect(rt, "]")?;
-            Ok(out.value(rt))
+            if let Some(list) = spilled { Ok(list.value(rt)) } else { list::from_slice(rt, &roots[..count]) }
         })
     }
 

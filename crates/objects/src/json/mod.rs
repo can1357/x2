@@ -148,6 +148,40 @@ pub fn narrow_runs(bytes: &[u8], mut emit: impl FnMut(&str, Option<u8>)) {
     emit(unsafe { std::str::from_utf8_unchecked(&bytes[start..]) }, None);
 }
 
+/// Per-encode cache for a finite number's shortest spelling. Its caller supplies the
+/// language's formatting rule. Signed zeros must occupy distinguishable entries.
+/// A binary64 needs at most 25 bytes in either Python's or JS's spelling.
+#[derive(Clone, Copy)]
+struct Spelling {
+    bits: u64,
+    bytes: [u8; 32],
+    len: u8,
+}
+
+/// Bounded scratch for repeated binary64 values in numeric data sets.
+pub struct NumberSpellings([Spelling; 64]);
+
+impl Default for NumberSpellings {
+    fn default() -> Self {
+        Self([Spelling { bits: 0, bytes: [0; 32], len: 0 }; 64])
+    }
+}
+
+impl NumberSpellings {
+    /// Get one spelling, filling the entry only on a miss. An entry with `len = 0` is empty.
+    #[inline]
+    pub fn get(&mut self, f: f64, format: impl FnOnce(f64, &mut [u8; 32]) -> usize) -> &str {
+        let bits = f.to_bits();
+        let hash = (bits ^ (bits >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let entry = &mut self.0[(hash >> 58) as usize];
+        if entry.bits != bits || entry.len == 0 {
+            entry.len = format(f, &mut entry.bytes) as u8;
+            entry.bits = bits;
+        }
+        std::str::from_utf8(&entry.bytes[..usize::from(entry.len)]).expect("ASCII decimal")
+    }
+}
+
 /// Shortest ECMAScript spelling of a finite, nonzero Number.
 pub fn js_decimal(f: f64, out: &mut [u8; 64]) -> &str {
     use std::io::Write;
