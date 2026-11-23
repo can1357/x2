@@ -78,6 +78,16 @@ fn run_ok(flags: &[&str], script: &Path) -> (String, String) {
     (stdout, stderr)
 }
 
+#[test]
+fn dquickts_language_fixtures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/dquickts");
+    for name in ["closure.js", "control.js", "operators.js", "type-grammar.ts"] {
+        let file = root.join(name);
+        run_ok(&["--jit=off", "--baseline=off"], &file);
+        run_ok(&["--jit=on", "--jit-hotloop=4"], &file);
+    }
+}
+
 /// A TS prelude: `check` throws with its label when a condition fails.
 const CHECK: &str = r#"
 function check(cond: boolean, label: string): void {
