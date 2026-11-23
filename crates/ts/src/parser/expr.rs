@@ -337,23 +337,22 @@ impl<'a> Parser<'a> {
     /// Parses an arrow function if one starts here; otherwise consumes nothing.
     fn try_parse_arrow(&mut self, allow_return_type: bool) -> PResult<Option<Expr<'a>>> {
         let start = self.span();
-        let checkpoint = self.checkpoint();
-        let mut is_async = false;
-        if self.at_ident("async") && !self.nth_newline(1) {
+        // Inspect the optional `async` prefix without advancing. Almost every
+        // assignment is *not* an arrow; it needs neither a checkpoint nor a rewind.
+        let is_async = self.at_ident("async") && !self.nth_newline(1) && {
             let next = self.peek_nth(1);
-            let single_param = self.is_binding_ident(next)
-                && self.peek_nth(2) == &TokenKind::Arrow
-                && !self.nth_newline(2);
-            if single_param || matches!(next, TokenKind::LParen | TokenKind::Lt) {
-                self.advance();
-                is_async = true;
-            }
-        }
+            matches!(next, TokenKind::LParen | TokenKind::Lt)
+                || (self.is_binding_ident(next) && self.peek_nth(2) == &TokenKind::Arrow
+                    && !self.nth_newline(2))
+        };
+        let prefix = usize::from(is_async);
+        let head = self.peek_nth(prefix);
         // `x => …`
-        if self.is_binding_ident(self.peek())
-            && self.peek_nth(1) == &TokenKind::Arrow
-            && !self.nth_newline(1)
+        if self.is_binding_ident(head)
+            && self.peek_nth(prefix + 1) == &TokenKind::Arrow
+            && !self.nth_newline(prefix + 1)
         {
+            self.advance_by(prefix);
             let (name, span) = self.binding_ident()?;
             self.advance();
             let param = Param {
@@ -372,15 +371,20 @@ impl<'a> Parser<'a> {
                 span: self.finish(start),
             }));
         }
-        let may_be_arrow = match self.peek() {
-            TokenKind::LParen => skip_balanced(&self.tokens, self.pos).is_some_and(|end| {
+        let may_be_arrow = match head {
+            TokenKind::LParen => skip_balanced(&self.tokens, self.pos + prefix).is_some_and(|end| {
                 matches!(self.tokens[end].kind, TokenKind::Arrow | TokenKind::Colon)
             }),
-            // A `<` that failed to lex as JSX is reported as such, not tried as an arrow.
-            TokenKind::Lt => self.jsx_failure_here().is_none(),
+            TokenKind::Lt => true,
             _ => false,
         };
         if !may_be_arrow {
+            return Ok(None);
+        }
+        let checkpoint = self.checkpoint();
+        self.advance_by(prefix);
+        // A `<` that failed to lex as JSX is reported as such, not tried as an arrow.
+        if self.at(&TokenKind::Lt) && self.jsx_failure_here().is_some() {
             self.rewind(checkpoint);
             return Ok(None);
         }
@@ -910,9 +914,9 @@ impl<'a> Parser<'a> {
             TokenKind::Float(value) => Expr::Float(*value, span),
             TokenKind::BigInt(digits) => Expr::BigInt(*digits, span),
             TokenKind::Str(value) => Expr::Str(*value, span),
-            TokenKind::Regex { pattern, flags } => Expr::Regex {
-                pattern: *pattern,
-                flags: *flags,
+            TokenKind::Regex(regex) => Expr::Regex {
+                pattern: regex.pattern,
+                flags: regex.flags,
                 span,
             },
             TokenKind::True => Expr::Bool(true, span),
@@ -943,7 +947,7 @@ impl<'a> Parser<'a> {
                     return self.parse_function_expr();
                 }
                 let expr = ident_expr(*name, span);
-                self.value_refs.push(self.pos);
+                self.note_value_ref(self.pos);
                 expr
             }
             TokenKind::Await if !self.in_async && self.mode == Mode::Script => {
@@ -1009,21 +1013,21 @@ impl<'a> Parser<'a> {
         let mut exprs = BumpVec::new_in(self.arena);
         match self.peek() {
             TokenKind::TemplateNoSub(chunk) => {
-                quasis.push(*chunk);
+                quasis.push(**chunk);
                 self.advance();
             }
             TokenKind::TemplateHead(chunk) => {
-                quasis.push(*chunk);
+                quasis.push(**chunk);
                 self.advance();
                 loop {
                     exprs.push(self.with_in(true, Self::parse_expression)?);
                     match self.peek() {
                         TokenKind::TemplateMiddle(chunk) => {
-                            quasis.push(*chunk);
+                            quasis.push(**chunk);
                             self.advance();
                         }
                         TokenKind::TemplateTail(chunk) => {
-                            quasis.push(*chunk);
+                            quasis.push(**chunk);
                             self.advance();
                             break;
                         }
@@ -1163,7 +1167,7 @@ impl<'a> Parser<'a> {
         let Some(name) = shorthand else {
             return Err(self.error_here(format!("expected `:`, found {}", self.peek())));
         };
-        self.value_refs.push(key_index);
+        self.note_value_ref(key_index);
         let value = if self.eat(&TokenKind::Eq) {
             // `{ a = 1 }`: only valid once the literal becomes a pattern.
             let default = self.parse_assignment()?;

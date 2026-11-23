@@ -693,7 +693,7 @@ impl Analyzer {
             name,
             kind,
             owner,
-            slot: 0,
+            slot: u32::MAX, // unassigned until finish lays out fixed slots
             captured: false,
             lazy_cell: false,
             global: false,
@@ -2377,9 +2377,11 @@ impl Analyzer {
     fn finish(mut self) -> ScopeTable {
         // A cell required by an early closure stays observable through Python's
         // `__closure__`, including writes to `cell_contents`. Don't fold any load of it.
-        for &(func, binding) in &self.uses {
-            if func != MODULE {
-                self.t.module_constants.remove(&binding);
+        if !self.t.module_constants.is_empty() {
+            for &(func, binding) in &self.uses {
+                if func != MODULE {
+                    self.t.module_constants.remove(&binding);
+                }
             }
         }
         self.t.module_constants.retain(|&binding, _| {
@@ -2412,38 +2414,40 @@ impl Analyzer {
             let mut current = func;
             while current != owner {
                 let scope = &mut self.t.funcs[current];
-                if !scope.free.contains(&binding) {
-                    scope.free.push(binding);
+                if scope.free.contains(&binding) {
+                    // Its first use installed the whole chain through its owner.
+                    break;
                 }
+                scope.free.push(binding);
                 match scope.parent {
                     Some(parent) => current = parent,
                     None => break,
                 }
             }
         }
-        let mut owned: Vec<Vec<BindingId>> = vec![Vec::new(); self.t.funcs.len()];
-        for (id, binding) in self.t.bindings.iter().enumerate() {
-            if !binding.global && binding.ns_mirror.is_none() {
-                owned[binding.owner].push(id);
+        // Install the calling-convention prefix first. The remaining bindings
+        // already occur in declaration order; append them to their owner directly.
+        for scope in &mut self.t.funcs {
+            let base = scope.base();
+            scope.slots.extend(scope.this_binding);
+            scope.slots.extend_from_slice(&scope.params);
+            scope.slots.extend(scope.rest);
+            scope.slots.extend(scope.arguments);
+            for (index, &id) in scope.slots.iter().enumerate() {
+                self.t.bindings[id].slot = base + index as u32;
             }
         }
-        for (func, owned) in owned.into_iter().enumerate() {
-            let scope = &self.t.funcs[func];
-            let mut slots: Vec<BindingId> = Vec::with_capacity(owned.len());
-            slots.extend(scope.this_binding);
-            slots.extend(scope.params.iter().copied());
-            slots.extend(scope.rest);
-            slots.extend(scope.arguments);
-            for binding in owned {
-                if !slots.contains(&binding) {
-                    slots.push(binding);
-                }
+        for (id, binding) in self.t.bindings.iter_mut().enumerate() {
+            if binding.slot != u32::MAX {
+                continue;
             }
-            let base = scope.base();
-            for (index, &binding) in slots.iter().enumerate() {
-                self.t.bindings[binding].slot = base + index as u32;
+            if binding.global || binding.ns_mirror.is_some() {
+                binding.slot = 0; // no frame slot
+                continue;
             }
-            self.t.funcs[func].slots = slots;
+            let scope = &mut self.t.funcs[binding.owner];
+            binding.slot = scope.base() + scope.slots.len() as u32;
+            scope.slots.push(id);
         }
         for (start, head) in std::mem::take(&mut self.per_iter) {
             let captured: Vec<BindingId> = head

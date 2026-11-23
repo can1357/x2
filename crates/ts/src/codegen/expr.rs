@@ -114,11 +114,11 @@ fn object_index(name: &str) -> u32 {
 }
 
 /// The static name of a property key (`#x` for a private name), when it has one.
-pub fn static_key(key: &PropKey) -> Option<String> {
+pub fn static_key<'a>(key: &PropKey<'a>) -> Option<Cow<'a, str>> {
     match key {
-        PropKey::Ident(name) | PropKey::Str(name) => Some(name.to_string()),
-        PropKey::Num(value) => Some(number_key(*value)),
-        PropKey::Private(name) => Some(format!("#{name}")),
+        PropKey::Ident(name) | PropKey::Str(name) => Some(Cow::Borrowed(*name)),
+        PropKey::Num(value) => Some(Cow::Owned(number_key(*value))),
+        PropKey::Private(name) => Some(Cow::Owned(format!("#{name}"))),
         PropKey::Computed(_) => None,
     }
 }

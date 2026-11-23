@@ -1734,6 +1734,27 @@ mod tests {
     }
 
     #[test]
+    fn captured_slots_follow_the_resumable_call_prefix() {
+        let root = crate::compile(
+            "async function f(a, ...rest) {
+                let local = a;
+                return () => [this, a, rest, arguments, local];
+             }",
+            "slots.js",
+            Mode::Module,
+            crate::Dialect::JavaScript,
+        ).expect("resumable closure compiles");
+        let f = find(&root, "f");
+        let names: Vec<_> = f.slot_names.iter().map(|&id| f.name(id)).collect();
+        assert_eq!(names, [".generator", "this", "a", "rest", "arguments", "local"]);
+        for slot in 1..names.len() {
+            assert!(f.cells.iter().any(|cell| {
+                cell.source == compiler::CellSource::Slot(slot as u32) && f.name(cell.name) == names[slot]
+            }), "missing cell for {}", names[slot]);
+        }
+    }
+
+    #[test]
     fn projected_awaits_keep_their_verified_jump_shapes() {
         use abi::{Ins, Op};
         use compiler::opflags::{YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT_ITEM};

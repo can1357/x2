@@ -91,11 +91,23 @@ pub struct UnitMeta {
     pub js_source: Option<Box<str>>,
 }
 
+/// Only D and X can contain a symbolic jump. Keep its position beside the opcode:
+/// layout and the CFG passes need not search or decode the four operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JumpField {
+    None,
+    D,
+    X,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Inst {
     op: Op,
-    fields: [Operand; 3],
-    x: Option<Operand>,
+    // Operand types have already been checked against the opcode. A jump stores
+    // its label number rather than its (as yet unknown) displacement.
+    fields: [u32; 3],
+    x: u32,
+    jump: JumpField,
     location: Location,
     handler: Option<u32>,
     /// A statement's line marker ([`Emitter::line_nop`]), dropped at layout when redundant.
@@ -124,36 +136,35 @@ impl Inst {
 
     /// Whether a field other than a D jump exceeds its narrow width.
     fn needs_wide(&self) -> bool {
+        let [a, b, c] = self.fields;
         match self.op.info().operands {
-            Operands::Abc { .. } => self.fields.iter().any(|field| field.value() > 0xff),
-            Operands::Ad { .. } => {
-                self.fields[0].value() > 0xff
-                    || match self.fields[1] {
-                        Operand::Jump(_) => false,
-                        Operand::Imm(value) => i16::try_from(value).is_err(),
-                        other => other.value() > 0xffff,
+            Operands::Abc { .. } => (a | b | c) > 0xff,
+            Operands::Ad { d, .. } => {
+                a > 0xff
+                    || match d {
+                        Role::Jump => false,
+                        Role::Imm => i16::try_from(b as i32).is_err(),
+                        _ => b > 0xffff,
                     }
             }
         }
     }
 
     /// The label any jump operand (D or X) targets.
-    fn jump_label(&self) -> Option<Label> {
-        self.fields
-            .iter()
-            .chain(&self.x)
-            .find_map(|operand| match *operand {
-                Operand::Jump(label) => Some(label),
-                _ => None,
-            })
+    const fn jump_label(&self) -> Option<Label> {
+        match self.jump {
+            JumpField::None => None,
+            JumpField::D => Some(Label::new(self.fields[1])),
+            JumpField::X => Some(Label::new(self.x)),
+        }
     }
 
     /// Points the jump operand at `label`.
     fn set_jump_label(&mut self, label: Label) {
-        for operand in self.fields.iter_mut().chain(self.x.iter_mut()) {
-            if matches!(operand, Operand::Jump(_)) {
-                *operand = Operand::Jump(label);
-            }
+        match self.jump {
+            JumpField::D => self.fields[1] = label.index() as u32,
+            JumpField::X => self.x = label.index() as u32,
+            JumpField::None => unreachable!("retargeting a non-branch"),
         }
     }
 
@@ -175,42 +186,29 @@ impl Inst {
         match self.op {
             Op::BR_TRUE => self.op = Op::BR_FALSE,
             Op::BR_FALSE => self.op = Op::BR_TRUE,
-            Op::JS_BR_TRUTHY => {
-                let Operand::Flags(bits) = self.fields[1] else {
-                    unreachable!("JS_BR_TRUTHY carries its sense in B")
-                };
-                self.fields[1] = Operand::Flags(bits ^ opflags::JS_BR_IF_TRUE);
-            }
-            Op::JS_BR_CMP => {
-                let Operand::Flags(bits) = self.fields[2] else {
-                    unreachable!("JS_BR_CMP carries its comparison in C")
-                };
-                self.fields[2] = Operand::Flags(bits ^ opflags::JS_BR_CMP_SENSE_BIT);
-            }
+            Op::JS_BR_TRUTHY => self.fields[1] ^= opflags::JS_BR_IF_TRUE,
+            Op::JS_BR_CMP => self.fields[2] ^= opflags::JS_BR_CMP_SENSE_BIT,
             _ => {
-                let Operand::Flags(bits) = self.fields[2] else {
-                    unreachable!("BR_CMP_* carries its comparison in C")
-                };
-                let flags = u8::try_from(bits)
+                let flags = u8::try_from(self.fields[2])
                     .ok()
                     .and_then(CmpFlags::from_u8)
                     .expect("BR_CMP_* flags were checked when emitted");
-                self.fields[2] = Operand::Flags(u32::from(flags.inverted().to_u8()));
+                self.fields[2] = u32::from(flags.inverted().to_u8());
             }
         }
     }
 
     /// The target of a jump held in D, whose width layout decides.
     const fn short_jump(&self) -> Option<Label> {
-        match self.fields[1] {
-            Operand::Jump(label) => Some(label),
+        match self.jump {
+            JumpField::D => Some(Label::new(self.fields[1])),
             _ => None,
         }
     }
 
     /// Roles of the three fields; `None` for the third field of an AD instruction.
     const fn roles(&self) -> [Option<Role>; 3] {
-        field_roles(self.op.operands_for_c(self.fields[2].value()))
+        field_roles(self.op.operands_for_c(self.fields[2]))
     }
 
     /// The core count operand, which sizes `Count`, `Pairs` and call windows.
@@ -218,35 +216,31 @@ impl Inst {
         self.fields
             .iter()
             .zip(self.roles())
-            .find_map(|(field, role)| (role == Some(Role::Count)).then_some(field.value()))
+            .find_map(|(field, role)| (role == Some(Role::Count)).then_some(*field))
             .unwrap_or(0)
     }
 
     /// Every register window the instruction touches: `(access, first, end)`.
     fn windows(&self) -> impl Iterator<Item = (Access, u32, u32)> + '_ {
-        let count = self.count();
-        let x_count = self.x.map_or(0, Operand::value);
-        self.fields.iter().zip(self.roles()).filter_map(move |(field, role)| {
-            let Operand::Reg(reg) = *field else { return None };
-            if reg == Reg::PENDING {
+        self.fields.iter().zip(self.roles()).filter_map(move |(&start, role)| {
+            if start == Reg::PENDING.index() {
                 return None;
             }
-            let start = reg.index();
             match role? {
                 Role::Reg(access) => Some((access, start, start + 1)),
                 Role::Window(access, span) => {
                     let (first, end) = match span {
                         Window::Fixed(n) => (start, start + u32::from(n)),
-                        Window::Count => (start, start + count),
-                        Window::Pairs => (start, start + 2 * count),
-                        Window::UnpackEx => (start, start + count + 1 + x_count),
+                        Window::Count => (start, start + self.count()),
+                        Window::Pairs => (start, start + 2 * self.count()),
+                        Window::UnpackEx => (start, start + self.count() + 1 + self.x),
                         Window::Call | Window::CallMethod | Window::CallEx => {
                             let header = start.checked_sub(4).unwrap_or_else(|| {
                                 panic!("{:?}: call window at {start} has no room for its frame header", self.op)
                             });
                             let args = match span {
-                                Window::Call => count,
-                                Window::CallMethod => count + 1,
+                                Window::Call => self.count(),
+                                Window::CallMethod => self.count() + 1,
                                 _ => 0,
                             };
                             (header, start + args)
@@ -313,6 +307,7 @@ pub struct Scratch {
     active: Vec<u32>,
     finish: FinishScratch,
     name_index: IndexTable,
+    const_index: IndexTable,
 }
 
 thread_local! {
@@ -412,7 +407,7 @@ impl Emitter {
             has_none_loc: false,
             has_jumps: false,
             flow: Flow::new(bound, stable),
-            consts: ConstPool::default(),
+            consts: ConstPool::with_index(scratch.const_index),
             names: NamePool::with_index(scratch.name_index),
             cells: Vec::new(),
             sites: Sites::default(),
@@ -566,16 +561,20 @@ impl Emitter {
         id
     }
 
+    #[inline]
     fn push(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>) -> InsId {
         let resume_skip = op == Op::JMP && self.insts.last().is_some_and(|previous| {
             previous.op == Op::YIELD && matches!(
-                previous.fields[2].value(),
+                previous.fields[2],
                 opflags::YIELD_JS_AWAIT_NEXT_ITEM | opflags::YIELD_JS_AWAIT_CALL_ITEM
             )
         });
         self.push_inst(op, fields, x, resume_skip)
     }
 
+    // Inline into the typed abc/ad entry points so constant operand tags disappear
+    // before crossing into the shared instruction buffer and flow machinery.
+    #[inline]
     fn push_inst(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>, resume_skip: bool) -> InsId {
         debug_assert!(
             !op.is_quickened() && op != Op::WIDE,
@@ -599,15 +598,32 @@ impl Emitter {
                 (role, operand) => panic!("{op:?}: X word role {role:?} cannot take {operand:?}"),
             }
         }
-        self.check_wide_limit(fields[0]);
-        if matches!(op.info().operands, Operands::Abc { .. }) {
-            self.check_wide_limit(fields[1]);
-            self.check_wide_limit(fields[2]);
+        let [a, mut b, c] = fields.map(Operand::value);
+        if (a | b | c) > u32::from(u16::MAX) {
+            self.check_wide_limit(fields[0]);
+            if matches!(op.info().operands, Operands::Abc { .. }) {
+                self.check_wide_limit(fields[1]);
+                self.check_wide_limit(fields[2]);
+            }
         }
+        let mut x_value = x.map_or(0, Operand::value);
+        let jump = if let Operand::Jump(target) = fields[1] {
+            b = target.index() as u32;
+            JumpField::D
+        } else if let Some(Operand::Jump(target)) = x {
+            x_value = target.index() as u32;
+            JumpField::X
+        } else {
+            JumpField::None
+        };
+        self.append(op, [a, b, c], x_value, jump, resume_skip)
+    }
+
+    fn append(&mut self, op: Op, fields: [u32; 3], x: u32, jump: JumpField, resume_skip: bool) -> InsId {
         let index = u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions");
         if !self.flow.is_reachable() {
-            // Dead code: lowered (so every diagnostic fires) but not emitted. Nothing before
-            // it may be patched or retargeted from here on.
+            // Dead code: its operands were checked, but nothing can be emitted or
+            // retargeted here.
             self.last_target = index;
             return InsId::DEAD;
         }
@@ -615,6 +631,7 @@ impl Emitter {
             op,
             fields,
             x,
+            jump,
             location: self.location,
             handler: self.active.last().copied(),
             line_marker: false,
@@ -623,8 +640,8 @@ impl Emitter {
             resume_skip,
         };
         self.has_none_loc |= inst.location == Location::NONE;
-        self.insts.push(inst);
         self.note_flow(&inst);
+        self.insts.push(inst);
         InsId(index)
     }
 
@@ -691,11 +708,11 @@ impl Emitter {
         if let Some(flow) = fall_through {
             self.flow = flow;
         }
-        let a = inst.fields[0].value();
+        let a = inst.fields[0];
         match inst.op {
             Op::DELETE_LOCAL => self.flow.unbind(a, 1),
-            Op::CLEAR => self.flow.unbind(a, inst.fields[1].value()),
-            Op::LOAD_LOCAL => self.flow.bind(inst.fields[1].value(), 1),
+            Op::CLEAR => self.flow.unbind(a, inst.fields[1]),
+            Op::LOAD_LOCAL => self.flow.bind(inst.fields[1], 1),
             Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
                 if !inst.resume_skip => {
                 self.flow.stop();
@@ -727,7 +744,7 @@ impl Emitter {
         let inst = &mut self.insts[index];
         assert_eq!(
             inst.fields[0],
-            Operand::Reg(Reg::PENDING),
+            Reg::PENDING.index(),
             "{:?} has no pending destination",
             inst.op
         );
@@ -736,7 +753,7 @@ impl Emitter {
             Op::ITER_NEXT,
             "ITER_NEXT delivers its item at the loop body, not here"
         );
-        inst.fields[0] = Operand::Reg(dst);
+        inst.fields[0] = dst.index();
         self.note_dest(dst);
     }
 
@@ -764,11 +781,11 @@ impl Emitter {
         if (self.last_target as usize) > index
             || !plain_write
             || delivers_at_target
-            || inst.fields[0] != Operand::Reg(from)
+            || inst.fields[0] != from.index()
         {
             return false;
         }
-        inst.fields[0] = Operand::Reg(to);
+        inst.fields[0] = to.index();
         self.note_dest(to);
         true
     }
@@ -950,7 +967,8 @@ impl Emitter {
         assert!(
             self.insts
                 .iter()
-                .all(|inst| inst.fields[0] != Operand::Reg(Reg::PENDING)),
+                .all(|inst| inst.fields[0] != Reg::PENDING.index()
+                    || !matches!(inst.roles()[0], Some(Role::Reg(_) | Role::Window(..)))),
             "a pending destination was never placed"
         );
         let mut scratch = mem::take(&mut self.finish_scratch);
@@ -982,7 +1000,7 @@ impl Emitter {
         loops.sort_unstable();
         loops.dedup();
         let framesize = meta.framesize.max(self.extent).max(meta.nlocals);
-        let (mut consts, children) = self.consts.into_parts();
+        let (mut consts, children, const_index) = self.consts.into_parts();
         let (names, name_index) = self.names.into_parts();
         let mut flags = meta.flags;
         if flags.contains(CodeFlags::JS) {
@@ -1029,6 +1047,7 @@ impl Emitter {
             active: self.active,
             finish: scratch,
             name_index,
+            const_index,
         };
         (unit, scratch)
     }
@@ -1303,18 +1322,15 @@ impl Emitter {
     fn entered(&self, entered: &mut Vec<bool>) {
         entered.clear();
         entered.resize(self.insts.len() + 1, false);
-        let handler_targets = self.insts.iter().filter_map(|inst| {
-            inst.handler
-                .map(|handler| self.handlers[handler as usize].target)
-        });
-        for label in self
-            .insts
-            .iter()
-            .filter_map(Inst::jump_label)
-            .chain(handler_targets)
-        {
-            if let Some(at) = self.labels[label.index()].at {
+        for inst in &self.insts {
+            if let Some(at) = inst.jump_label().and_then(|label| self.labels[label.index()].at) {
                 entered[at as usize] = true;
+            }
+            if let Some(handler) = inst.handler {
+                let target = self.handlers[handler as usize].target;
+                if let Some(at) = self.labels[target.index()].at {
+                    entered[at as usize] = true;
+                }
             }
         }
     }
@@ -1385,8 +1401,9 @@ impl Emitter {
                 if to == Some(index + 1) {
                     let marker = &mut self.insts[index];
                     marker.op = Op::NOP;
-                    marker.fields = [Operand::Zero; 3];
-                    marker.x = None;
+                    marker.fields = [0; 3];
+                    marker.x = 0;
+                    marker.jump = JumpField::None;
                     marker.line_marker = true;
                     self.has_line_markers = true;
                 }
@@ -1445,8 +1462,9 @@ impl Emitter {
                 // A jump to the implicit `return None` returns in place, at its own line.
                 let copy = &mut self.insts[index];
                 copy.op = Op::RETURN_NONE;
-                copy.fields = [Operand::Zero; 3];
-                copy.x = None;
+                copy.fields = [0; 3];
+                copy.x = 0;
+                copy.jump = JumpField::None;
                 copy.implicit_return = true;
             } else {
                 // A branch gets a copy of its own after the last instruction, at its line.
@@ -1533,41 +1551,55 @@ impl Emitter {
     /// Sizes only grow, so this terminates.
     fn layout(&self, layout: &mut Layout, jumps: &mut Vec<usize>) {
         layout.wide.clear();
-        jumps.clear();
-        for (index, inst) in self.insts.iter().enumerate() {
-            layout.wide.push(inst.needs_wide());
-            if inst.short_jump().is_some() {
-                jumps.push(index);
-            }
+        layout.wide.reserve(self.insts.len());
+        layout.pcs.clear();
+        layout.pcs.reserve(self.insts.len() + 1);
+        let mut pc = 0u32;
+        for inst in &self.insts {
+            let wide = inst.needs_wide();
+            layout.wide.push(wide);
+            layout.pcs.push(pc);
+            pc = Self::advance_pc(pc, inst, wide);
         }
-        layout.pcs.resize(self.insts.len() + 1, 0);
+        layout.pcs.push(pc);
+        // Every possible displacement fits. Ordinary units need just the first
+        // layout pass, without collecting and revisiting their branch instructions.
+        if pc <= i16::MAX as u32 || !self.has_jumps {
+            return;
+        }
+        jumps.clear();
+        jumps.extend(self.insts.iter().enumerate().filter_map(|(i, inst)| {
+            (inst.jump == JumpField::D && !layout.wide[i]).then_some(i)
+        }));
         loop {
-            let mut pc = 0u32;
-            for (i, inst) in self.insts.iter().enumerate() {
-                layout.pcs[i] = pc;
-                pc = pc
-                    .checked_add(inst.words() + u32::from(layout.wide[i]))
-                    .filter(|&end| i32::try_from(end).is_ok())
-                    .expect("code object fits in 2**31 words");
-            }
-            layout.pcs[self.insts.len()] = pc;
-            let mut grew = false;
+            let mut first_growth = self.insts.len();
             for &i in jumps.iter() {
                 if !layout.wide[i] {
-                    let inst = &self.insts[i];
-                    let target = inst.short_jump().expect("short jump");
-                    let next = i64::from(layout.pcs[i] + inst.words());
-                    let displacement = i64::from(self.label_pc(target, layout)) - next;
+                    let target = self.insts[i].short_jump().expect("short jump");
+                    let displacement =
+                        i64::from(self.label_pc(target, layout)) - i64::from(layout.pcs[i + 1]);
                     if i16::try_from(displacement).is_err() {
                         layout.wide[i] = true;
-                        grew = true;
+                        first_growth = first_growth.min(i);
                     }
                 }
             }
-            if !grew {
+            if first_growth == self.insts.len() {
                 return;
             }
+            let mut pc = layout.pcs[first_growth];
+            for (offset, inst) in self.insts[first_growth..].iter().enumerate() {
+                let i = first_growth + offset;
+                pc = Self::advance_pc(pc, inst, layout.wide[i]);
+                layout.pcs[i + 1] = pc;
+            }
         }
+    }
+
+    fn advance_pc(pc: u32, inst: &Inst, wide: bool) -> u32 {
+        let next = pc + inst.words() + u32::from(wide);
+        assert!(i32::try_from(next).is_ok(), "code object fits in 2**31 words");
+        next
     }
 
     fn encode(&self, layout: &Layout) -> (Vec<Ins>, Vec<ExceptionEntry>, Vec<PositionEntry>) {
@@ -1577,13 +1609,16 @@ impl Emitter {
         for (i, inst) in self.insts.iter().enumerate() {
             let wide = layout.wide[i];
             let next = i64::from(layout.pcs[i + 1]);
-            let field = |operand: Operand| match operand {
-                Operand::Jump(label) => {
-                    (i64::from(self.label_pc(label, layout)) - next) as i32 as u32
-                }
-                other => other.value(),
+            let [a, mut b, mut c] = inst.fields;
+            let mut x = inst.x;
+            let displacement = |label| {
+                (i64::from(self.label_pc(Label::new(label), layout)) - next) as i32 as u32
             };
-            let [a, b, mut c] = inst.fields.map(field);
+            match inst.jump {
+                JumpField::None => {}
+                JumpField::D => b = displacement(b),
+                JumpField::X => x = displacement(x),
+            }
             let op = inst.op;
             // A very large loop body can put the unpack block out of short-JMP reach.
             // Keep the ordinary boxed-result path in that case: it can take a WIDE jump.
@@ -1604,11 +1639,8 @@ impl Emitter {
                 Operands::Ad { .. } if wide => words.extend(Ins::wide_ad(op, a as u16, b)),
                 Operands::Ad { .. } => words.push(Ins::ad(op, a as u8, b as u16)),
             }
-            if let Some(x) = inst.x {
-                words.push(match x {
-                    Operand::Jump(_) => Ins::x_jump(field(x) as i32),
-                    other => Ins::x(other.value()),
-                });
+            if op.info().x.is_some() {
+                words.push(Ins::x(x));
             }
             if positions
                 .last()

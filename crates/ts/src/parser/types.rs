@@ -77,7 +77,7 @@ pub(super) const fn is_start_of_expression(kind: &TokenKind) -> bool {
             | TokenKind::Float(_)
             | TokenKind::BigInt(_)
             | TokenKind::Str(_)
-            | TokenKind::Regex { .. }
+            | TokenKind::Regex(_)
             | TokenKind::TemplateNoSub(_)
             | TokenKind::TemplateHead(_)
             | TokenKind::This

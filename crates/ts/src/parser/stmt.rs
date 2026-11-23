@@ -1636,7 +1636,7 @@ impl<'a> Parser<'a> {
             if !is_type {
                 if is_string {
                     string_local = string_local.or(Some(local_span));
-                } else {
+                } else if self.is_typescript() {
                     local_refs.push(local_index);
                 }
                 specifiers.push(ExportSpecifier {

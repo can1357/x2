@@ -24,7 +24,7 @@ use bumpalo::collections::{String as BumpString, Vec as BumpVec};
 
 use crate::CompileError;
 use crate::jsx_entities;
-use crate::token::{Literal, Span, TemplateChunk, Token, TokenKind};
+use crate::token::{Literal, RegexLiteral, Span, TemplateChunk, Token, TokenKind};
 
 /// Bun's error for input ending inside a JSX element.
 const UNEXPECTED_END: &str = "Unexpected end of file";
@@ -595,10 +595,15 @@ impl<'a> Lexer<'a> {
         Some(c)
     }
 
-    fn bump_n(&mut self, count: usize) {
-        for _ in 0..count {
-            self.bump();
-        }
+    /// Advances past already matched ASCII bytes, none of them line terminators.
+    fn bump_ascii(&mut self, count: usize) {
+        debug_assert!(
+            self.src.as_bytes()[self.pos..self.pos + count]
+                .iter()
+                .all(|&b| b.is_ascii() && !matches!(b, b'\r' | b'\n'))
+        );
+        self.pos += count;
+        self.col += count as u32;
     }
 
     const fn span_from(&self, start: Mark) -> Span {
@@ -633,10 +638,13 @@ impl<'a> Lexer<'a> {
                 }
                 b'\r' | b'\n' => {
                     self.newline_before = true;
-                    self.bump();
+                    let crlf = self.byte_at(0) == b'\r' && self.byte_at(1) == b'\n';
+                    self.pos += 1 + usize::from(crlf);
+                    self.line += 1;
+                    self.col = 1;
                 }
                 b'/' if self.byte_at(1) == b'/' => {
-                    self.bump_n(2);
+                    self.bump_ascii(2);
                     let text_start = self.pos;
                     while self.peek().is_some_and(|c| !is_line_terminator(c)) {
                         self.bump();
@@ -645,14 +653,14 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if self.byte_at(1) == b'*' => {
                     let start = self.mark();
-                    self.bump_n(2);
+                    self.bump_ascii(2);
                     let text_start = self.pos;
                     loop {
                         match self.peek() {
                             None => return Err(self.error("unterminated comment", start)),
                             Some('*') if self.byte_at(1) == b'/' => {
                                 self.scan_pragmas(text_start, true);
-                                self.bump_n(2);
+                                self.bump_ascii(2);
                                 break;
                             }
                             Some(c) => {
@@ -847,7 +855,7 @@ impl<'a> Lexer<'a> {
                 return Err(self.error(format!("unexpected character `{shown}`"), start));
             }
         };
-        self.bump_n(len);
+        self.bump_ascii(len);
         Ok(kind)
     }
 
@@ -928,14 +936,14 @@ impl<'a> Lexer<'a> {
                 b'o' => return self.scan_radix_number(8, start),
                 b'b' => return self.scan_radix_number(2, start),
                 b'0'..=b'9' => {
-                    self.bump_n(2);
+                    self.bump_ascii(2);
                     return Err(self.error(
                         "legacy octal literals and decimals with leading zeros are not allowed",
                         start,
                     ));
                 }
                 b'_' => {
-                    self.bump_n(2);
+                    self.bump_ascii(2);
                     return Err(self.error("numeric separator is not allowed after a leading `0`", start));
                 }
                 _ => {}
@@ -1111,7 +1119,7 @@ impl<'a> Lexer<'a> {
                 }
                 Some('$') if self.byte_at(1) == b'{' => {
                     let chunk = self.template_chunk(raw_start, cooked, valid);
-                    self.bump_n(2);
+                    self.bump_ascii(2);
                     self.brace_scopes.push(BraceScope::Template(0));
                     return Ok(if first {
                         TokenKind::TemplateHead(chunk)
@@ -1144,12 +1152,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn template_chunk(&self, raw_start: usize, cooked: Option<StrBuilder<'a>>, valid: bool) -> TemplateChunk<'a> {
+    fn template_chunk(&self, raw_start: usize, cooked: Option<StrBuilder<'a>>, valid: bool) -> &'a TemplateChunk<'a> {
         let raw = normalize_newlines(&self.src[raw_start..self.pos], self.arena);
-        TemplateChunk {
+        self.arena.alloc(TemplateChunk {
             cooked: valid.then(|| cooked.map_or_else(|| Literal::text(raw), StrBuilder::finish)),
             raw,
-        }
+        })
     }
 
     /// Scans an escape sequence after its `\` into `out`, or returns why it is
@@ -1196,7 +1204,7 @@ impl<'a> Lexer<'a> {
         let value = digits
             .iter()
             .fold(0, |acc, &byte| (acc << 4) | char::from(byte).to_digit(16).unwrap_or(0));
-        self.bump_n(count);
+        self.bump_ascii(count);
         Some(value)
     }
 
@@ -1620,7 +1628,7 @@ impl<'a> Lexer<'a> {
             return Err(self.error("escape sequences are not allowed in regular expression flags", start));
         }
         let flags = &self.src[flags_start..self.pos];
-        Ok(TokenKind::Regex { pattern, flags })
+        Ok(TokenKind::Regex(self.arena.alloc(RegexLiteral { pattern, flags })))
     }
 }
 
@@ -1788,18 +1796,18 @@ cont""#),
         assert_eq!(
             kinds("`a${`b${c}`}d`"),
             vec![
-                TemplateHead(chunk("a", "a")),
-                TemplateHead(chunk("b", "b")),
+                TemplateHead(&chunk("a", "a")),
+                TemplateHead(&chunk("b", "b")),
                 ident("c"),
-                TemplateTail(chunk("", "")),
-                TemplateTail(chunk("d", "d")),
+                TemplateTail(&chunk("", "")),
+                TemplateTail(&chunk("d", "d")),
                 Eof
             ]
         );
         assert_eq!(
             kinds("`x${ {a: 1}.a }y${z}w`"),
             vec![
-                TemplateHead(chunk("x", "x")),
+                TemplateHead(&chunk("x", "x")),
                 LBrace,
                 ident("a"),
                 Colon,
@@ -1807,9 +1815,9 @@ cont""#),
                 RBrace,
                 Dot,
                 ident("a"),
-                TemplateMiddle(chunk("y", "y")),
+                TemplateMiddle(&chunk("y", "y")),
                 ident("z"),
-                TemplateTail(chunk("w", "w")),
+                TemplateTail(&chunk("w", "w")),
                 Eof
             ]
         );
@@ -1822,12 +1830,12 @@ cont""#),
         let lex = |source| lex(source, &arena);
         assert_eq!(
             kinds("`a\\n\r\nb`"),
-            vec![TemplateNoSub(chunk("a\n\nb", "a\\n\nb")), Eof]
+            vec![TemplateNoSub(&chunk("a\n\nb", "a\\n\nb")), Eof]
         );
         assert_eq!(
             kinds(r"`\unicode`"),
             vec![
-                TemplateNoSub(TemplateChunk {
+                TemplateNoSub(&TemplateChunk {
                     cooked: None,
                     raw: r"\unicode".into()
                 }),
@@ -1851,10 +1859,7 @@ cont""#),
             vec![
                 ident("x"),
                 Eq,
-                Regex {
-                    pattern: "ab[/]c\\/".into(),
-                    flags: "gi".into()
-                },
+                Regex(&RegexLiteral { pattern: "ab[/]c\\/", flags: "gi" }),
                 Eof
             ]
         );
@@ -1862,10 +1867,7 @@ cont""#),
             kinds("return /x/"),
             vec![
                 Return,
-                Regex {
-                    pattern: "x".into(),
-                    flags: "".into()
-                },
+                Regex(&RegexLiteral { pattern: "x", flags: "" }),
                 Eof
             ]
         );
@@ -1979,6 +1981,11 @@ cont""#),
         assert_eq!((tokens[0].span.line, tokens[0].span.col), (2, 1));
         assert_eq!((tokens[1].span.line, tokens[1].span.col), (3, 3));
         assert!(tokens[0].has_newline_before);
+        let tokens = lex("α??=β\r\n  γ!==δ").unwrap();
+        assert_eq!(tokens[2].span, Span::new(5, 7, 1, 5));
+        assert_eq!(tokens[3].span, Span::new(11, 13, 2, 3));
+        assert!(tokens[3].has_newline_before);
+        assert_eq!(tokens[5].span, Span::new(16, 18, 2, 7));
         let err = lex_err("a\n  'open");
         assert_eq!((err.line, err.column), (2, 3));
     }
@@ -2064,13 +2071,13 @@ cont""#),
                 name("d"),
                 Eq,
                 LBrace,
-                TemplateHead(TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
+                TemplateHead(&TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
                 Int(1),
-                TemplateTail(TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
+                TemplateTail(&TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
                 RBrace,
                 Gt,
                 LBrace,
-                TemplateNoSub(TemplateChunk {
+                TemplateNoSub(&TemplateChunk {
                     cooked: Some(Literal::text("}")),
                     raw: "}".into()
                 }),

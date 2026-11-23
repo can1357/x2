@@ -461,8 +461,10 @@ impl<'a> Parser<'a> {
             // an `import A = N.B` alias it names from being elided.
             let index = self.pos - 1;
             let expr = ident_expr(first, start);
-            self.tokens[index].kind = TokenKind::Ident(first);
-            self.value_refs.push(index);
+            if self.is_typescript() {
+                self.tokens[index].kind = TokenKind::Ident(first);
+                self.value_refs.push(index);
+            }
             expr
         };
         while self.eat(&TokenKind::Dot) {

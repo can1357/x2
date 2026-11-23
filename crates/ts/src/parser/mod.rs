@@ -221,6 +221,13 @@ impl<'a> Parser<'a> {
         self.current().span
     }
 
+    /// Only TypeScript can elide an `import A = N.B` based on identifier uses.
+    fn note_value_ref(&mut self, index: usize) {
+        if self.is_typescript() {
+            self.value_refs.push(index);
+        }
+    }
+
     /// Whether a line break precedes the current token.
     fn newline_before(&self) -> bool {
         self.current().has_newline_before

@@ -154,6 +154,16 @@ pub struct TemplateChunk<'a> {
     pub raw: &'a str,
 }
 
+/// The two slices of a regex literal. Like template chunks, this less common
+/// payload is arena-backed so it does not determine the size of every token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegexLiteral<'a> {
+    /// The source text between the slashes, verbatim.
+    pub pattern: &'a str,
+    /// The flag letters after the closing slash, verbatim.
+    pub flags: &'a str,
+}
+
 /// The kind of a [`Token`] together with its decoded payload.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TokenKind<'a> {
@@ -173,20 +183,15 @@ pub enum TokenKind<'a> {
     /// escaped surrogate pairs combined).
     Str(Literal<'a>),
     /// A whole template literal without substitutions: `` `text` ``.
-    TemplateNoSub(TemplateChunk<'a>),
+    TemplateNoSub(&'a TemplateChunk<'a>),
     /// The first piece of a template literal, from `` ` `` up to the first `${`.
-    TemplateHead(TemplateChunk<'a>),
+    TemplateHead(&'a TemplateChunk<'a>),
     /// A piece between a substitution's `}` and the next `${`.
-    TemplateMiddle(TemplateChunk<'a>),
+    TemplateMiddle(&'a TemplateChunk<'a>),
     /// The last piece, from a substitution's `}` to the closing `` ` ``.
-    TemplateTail(TemplateChunk<'a>),
+    TemplateTail(&'a TemplateChunk<'a>),
     /// A regular expression literal `/pattern/flags`.
-    Regex {
-        /// The source text between the slashes, verbatim.
-        pattern: &'a str,
-        /// The flag letters after the closing slash, verbatim.
-        flags: &'a str,
-    },
+    Regex(&'a RegexLiteral<'a>),
 
     // ── Names ───────────────────────────────────────────────────────────────
     /// An identifier, with `\u` escapes decoded. Also every contextual keyword.
@@ -645,7 +650,7 @@ impl<'a> TokenKind<'a> {
                 | Self::Str(_)
                 | Self::TemplateNoSub(_)
                 | Self::TemplateTail(_)
-                | Self::Regex { .. }
+                | Self::Regex(_)
                 | Self::Ident(_)
                 | Self::PrivateIdent(_)
                 | Self::This
@@ -714,7 +719,7 @@ impl fmt::Display for TokenKind<'_> {
             | Self::TemplateHead(_)
             | Self::TemplateMiddle(_)
             | Self::TemplateTail(_) => f.write_str("template literal"),
-            Self::Regex { .. } => f.write_str("regular expression"),
+            Self::Regex(_) => f.write_str("regular expression"),
             Self::JsxTagStart => f.write_str("`<`"),
             Self::JsxName(name) => write!(f, "JSX name `{name}`"),
             Self::JsxText(_) => f.write_str("JSX text"),

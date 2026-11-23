@@ -847,7 +847,7 @@ impl<'a> Cx<'a> {
         for &binding in &scope.slots {
             let entry = &t.bindings[binding];
             if entry.captured {
-                let name = emit.name(&entry.name);
+                let name = slot_names[entry.slot as usize];
                 let cell = emit.add_cell(CellDesc {
                     name,
                     source: if entry.lazy_cell {
@@ -878,7 +878,7 @@ impl<'a> Cx<'a> {
             ctor_class: None,
             ctor_initial: None,
             ctor_state: None,
-            qualname: qualname.clone(),
+            qualname,
         });
         self.prologue(func, first_line, matches!(body, Body::Module(_)));
         self.body(func, body);
@@ -893,7 +893,7 @@ impl<'a> Cx<'a> {
         }
         let meta = UnitMeta {
             name: name.into(),
-            qualname,
+            qualname: unit.qualname,
             filename: self.filename.into(),
             first_line,
             flags,

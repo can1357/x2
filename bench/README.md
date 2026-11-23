@@ -96,10 +96,11 @@ How it measures:
 2. Workers take turns for `--runs` rounds (default 7; 1 with `--fast`). Each sample times
    `compile(source, …, "exec")` and `exec(code, …)` separately (JavaScript: x2's `TsFileLoader`
    compiling the file, node's `vm.compileFunction`; node's run lasts until its event loop
-   drains). **Frontend** includes source decoding, parsing and bytecode
-   compilation, not just building an AST. **Eval** runs that newly compiled code in a fresh `__main__`
-   namespace. The interpreter and imported modules stay warm across programs. PLB's HTTP server
-   runs in a forked child each time to stop the previous listener.
+   drains). **Frontend** measures parsing and bytecode compilation. x2 also decodes the source
+   bytes inside that interval and compiles nested functions eagerly. Node decodes before timing
+   and V8 can defer nested-function compilation until first call. **Eval** runs the compiled code in
+   a fresh `__main__` namespace. The interpreter and imported modules stay warm across programs.
+   PLB's HTTP server runs in a forked child each time to stop the previous listener.
 3. Each program row shows its best **eval** time. The single **frontend** row sums each program's
    best parse+compile time per runtime. It updates as programs finish; `×` on that row compares
    the CPython total to the x2 total over the same programs. A missing sample makes that runtime's

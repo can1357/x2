@@ -14,6 +14,14 @@ pub struct ConstPool {
 }
 
 impl ConstPool {
+    /// Starts an empty constant pool backed by a recycled hash index.
+    pub fn with_index(index: IndexTable) -> Self {
+        Self {
+            index,
+            ..Self::default()
+        }
+    }
+
     /// The index of `constant`, adding it on first use. Equality is by kind and exact value.
     pub fn add(&mut self, constant: Constant) -> ConstIdx {
         let hash = hash_of(&constant);
@@ -52,9 +60,10 @@ impl ConstPool {
         self.items.len()
     }
 
-    /// The constants and the nested code units, in index order.
-    pub fn into_parts(self) -> (Vec<Constant>, Vec<CodeUnit>) {
-        (self.items, self.children)
+    /// The constants and nested units in index order, and the index for the next pool.
+    pub fn into_parts(self) -> (Vec<Constant>, Vec<CodeUnit>, IndexTable) {
+        let index = recycle_index(self.index, self.items.len());
+        (self.items, self.children, index)
     }
 }
 
@@ -96,14 +105,18 @@ impl NamePool {
     }
 
     /// The names in index order and the cleared index for the next pool.
-    pub fn into_parts(mut self) -> (Vec<Box<str>>, IndexTable) {
-        if self.names.len() <= 1024 {
-            self.index.clear();
-        } else {
-            self.index = IndexTable::default();
-        }
-        (self.names, self.index)
+    pub fn into_parts(self) -> (Vec<Box<str>>, IndexTable) {
+        let index = recycle_index(self.index, self.names.len());
+        (self.names, index)
     }
+}
+
+fn recycle_index(mut index: IndexTable, len: usize) -> IndexTable {
+    if len > 1024 {
+        return IndexTable::default();
+    }
+    index.clear();
+    index
 }
 
 #[cfg(test)]

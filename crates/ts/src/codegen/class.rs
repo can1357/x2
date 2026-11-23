@@ -157,7 +157,7 @@ impl<'a> Cx<'a> {
             self.e().abc(Op::BUILD_DICT, statics, statics, Count(0));
             statics
         });
-        let mut accessors_done: Vec<(bool, String)> = Vec::new();
+        let mut accessors_done = Vec::new();
         for member in class.members {
             let ClassMember::Method {
                 key,
