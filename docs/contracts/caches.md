@@ -262,13 +262,15 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   `SelfArg` 1, `NoSelf` 2) in bits 0–7 | `PY_BOUND` (bit 8) | `PY_CALLABLE` (bit 9) | the
   number of trailing defaults to fill from bit 16; `cached` = the exact function, `version` =
   its `Function.version`. Requires plain positional parameters (`fast_arity`) and, for a short
-  call, a `__defaults__` tuple covering every missing parameter. The hit, after the window
-  check of the method form:
+  call, a `__defaults__` tuple covering every missing parameter, except for `JavaScript` code,
+  whose missing parameters are `undefined` (its default parameters are compiled into the body,
+  `call::bind_js_params`): a short call to it fills `undefined` instead. The hit, after the
+  window check of the method form:
   1. any exact Python function whose fast arity equals the window's count (the canonical
      inline condition), unless `version` is `POISON`: no identity guard, so a callee that
      varies per receiver type (`LOAD_METHOD_POLY`) keeps hitting;
   2. the cached function by identity and version, filling the `fill` last items of its
-     defaults tuple after the arguments;
+     defaults tuple (`undefined` for `JavaScript` code) after the arguments;
   3. `PY_BOUND`: an exact `method` whose `__func__` is the cached function (`f = obj.m;
      f(x)`, any receiver); `PY_CALLABLE`: a non-type instance whose type's version is
      `class_version` (the type's `__call__` slot held the cached function); both with the

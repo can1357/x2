@@ -787,7 +787,9 @@ fn python_aux(function: Gc<Function>, given: usize) -> Option<u32> {
         return None;
     }
     let fill = usize::from(arity).checked_sub(given)?;
-    if fill != 0 {
+    // `JavaScript` binds each missing parameter to `undefined` (its default parameters are
+    // compiled into the body), never to `__defaults__`: [`enter_exact`] fills those.
+    if fill != 0 && !function.code().has_flags(CodeFlags::JS) {
         let defaults = Gc::<Tuple>::downcast(function.defaults())?;
         if tuple::len(defaults) < fill {
             return None;
@@ -904,7 +906,8 @@ enum Receiver {
 /// Pushes the `PY` frame of an exact Python function from a quickened call (F2, F7) with no
 /// binder and no panic path.
 ///
-/// Places the receiver, fills the `fill` trailing defaults from the function's tuple, writes
+/// Places the receiver, fills the `fill` trailing defaults from the function's tuple (with
+/// `undefined` for `JavaScript` code, which never binds `__defaults__`), writes
 /// the header with the unchecked constructors and continues at the callee's `ENTER` (which
 /// checks and clears the rest of the frame). `given` counts the values the frame starts with
 /// before the defaults, the receiver included. Past the recursion limit, or when the written
@@ -913,7 +916,8 @@ enum Receiver {
 /// # Safety
 /// Handler-body contract; X fetched; `func` is an exact Python function with plain
 /// positional parameters (fast arity `given + fill`) whose guards hold, so its defaults are a
-/// tuple of at least `fill` items; the window starts at `window` in the caller and nothing
+/// tuple of at least `fill` items unless it is `JavaScript` code; the window starts at
+/// `window` in the caller and nothing
 /// live sits at or above `window - 4`.
 #[inline(always)]
 unsafe fn enter_exact(
@@ -955,7 +959,12 @@ unsafe fn enter_exact(
                 base.write(value);
             }
         }
-        if fill != 0
+        if fill != 0 && function.code().has_flags(CodeFlags::JS) {
+            // `JavaScript`'s missing parameters are `undefined` (`call::bind_js_params`).
+            for index in 0..fill {
+                base.add(given + index).write_volatile(Value::UNDEFINED);
+            }
+        } else if fill != 0
             && let Some(defaults) = Gc::<Tuple>::downcast(function.defaults())
         {
             let defaults = tuple::as_slice(&defaults);
