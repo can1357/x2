@@ -415,16 +415,20 @@ thread:
 
 | Host | Mapping | Write window |
 |---|---|---|
-| macOS arm64 | `PROT_NONE` reservation; top 256 KiB `MAP_JIT` RWX, doubled on demand | `pthread_jit_write_protect_np(0/1)`, `sys_icache_invalidate` |
+| macOS arm64 | `PROT_NONE` reservation; top 64 KiB `MAP_JIT` RWX, doubled on demand | `pthread_jit_write_protect_np(0/1)`, `sys_icache_invalidate` |
 | macOS x86-64 (Rosetta 2 probed: MAP_JIT and mprotect both work) | RX | `mprotect` RW/RX |
 | Linux x86-64 / arm64 | RX | `mprotect` RW/RX; arm64 `dc cvau`/`ic ivau` by `CTR_EL0` line |
 
 On macOS arm64 only part of the area is mapped: XNU copies `MAP_JIT` memory eagerly at
 `fork`, at a cost proportional to the mapped size, so a fully mapped 32 MiB area added about
-0.3 ms to every `os.fork()`. `MAP_JIT` refuses `MAP_FIXED`; `grow` unmaps the next chunk of
-the reservation and maps it again with its address as the hint (a race that loses the hole
-stops growth). A trace that does not fit the usable free space grows the area and is
-assembled again; `reserve_for(len)` grows first (the baseline tier knows its length).
+0.3 ms to every `os.fork()`. `MAP_JIT` refuses `MAP_FIXED`, and unmapping a chunk to map it
+again at a hint left a hole other threads' mappings took (a lost first chunk failed the whole
+area). Each chunk (the first one and every `grow`) is mapped `MAP_JIT` anywhere and copied
+over its part of the reservation by `mach_vm_remap` with `VM_FLAGS_FIXED |
+VM_FLAGS_OVERWRITE`, which replaces the reserved pages in one step; the copy keeps the
+per-thread write protection (a failed remap stops growth). A trace that does not fit the
+usable free space grows the area and is assembled again; `reserve_for(len)` grows first (the
+baseline tier knows its length).
 
 Failures (map, protect, full) are errors that abort the trace; a full area (that cannot
 grow) flushes every trace and retries once.

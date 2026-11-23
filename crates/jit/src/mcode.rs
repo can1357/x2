@@ -11,10 +11,13 @@
 //! top is mapped `MAP_JIT` ([`FIRST_CHUNK`] bytes, doubling on demand through
 //! [`McodeArea::grow`]): XNU copies a `MAP_JIT` mapping eagerly at `fork`, walking its whole
 //! size, so a fully mapped 32 MiB area made every `os.fork()` cost hundreds of microseconds
-//! more. `MAP_JIT` cannot be combined with `MAP_FIXED`, so a chunk is placed by unmapping
-//! that part of the reservation and mapping it again with its address as the hint; if another
-//! thread took the hole meanwhile, the area stops growing. Elsewhere the whole area is mapped
-//! at once (a private untouched mapping costs nothing at `fork`).
+//! more. `MAP_JIT` cannot be combined with `MAP_FIXED`, and unmapping a chunk of the
+//! reservation to map it again at a hint leaves a hole another thread's mapping can take. So
+//! a chunk is mapped `MAP_JIT` anywhere and copied over its part of the reservation by
+//! `mach_vm_remap` (`VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`), which replaces the reserved pages
+//! in one step (`pal::memory::slab::commit`); if that fails, the area stops growing.
+//! Elsewhere the whole area is mapped at once (a private untouched mapping costs nothing at
+//! `fork`).
 //!
 //! **Allocation** runs downward, as LuaJIT's: the committed code occupies `[top, end)`; a
 //! [`Reservation`] hands out the free space `[start, top)` writable, the assembler writes the
@@ -100,7 +103,7 @@ pub struct McodeArea {
     /// reserved only (a multiple of the page size).
     low: usize,
     /// End of what the area still owns below `low`: `[0, floor)` is reserved; `[floor, low)`
-    /// was lost to another mapping when a [`Self::grow`] raced one (normally `floor == low`).
+    /// was released by a failed [`Self::grow`] (normally `floor == low`).
     floor: usize,
     /// Offset of the lowest committed byte: `[top, size)` holds code, `[low, top)` is free.
     top: usize,

@@ -3,7 +3,6 @@
 /// The host's mapping primitives.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod platform {
-    use core::ffi::c_void;
     use core::ptr::NonNull;
     use std::io;
 
@@ -17,9 +16,13 @@ mod platform {
 
     /// Maps `[base + offset, base + offset + len)` of a reservation with `MAP_JIT` (read,
     /// write and execute; this thread's `pthread_jit_write_protect_np` state decides which
-    /// of write and execute applies). `MAP_JIT` refuses `MAP_FIXED`, so the range is
-    /// unmapped and mapped again with its address as the hint. On failure, the flag tells
-    /// whether the range is still reserved (another thread may have mapped into it).
+    /// of write and execute applies). Darwin refuses `MAP_JIT | MAP_FIXED` (`EINVAL`), and
+    /// unmapping the range to map it again at a hint leaves a hole another thread's mapping
+    /// can take. So a fresh `MAP_JIT` chunk is mapped anywhere and copied over the range by
+    /// `mach_vm_remap` with `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`: the kernel replaces the
+    /// reserved pages under one map lock, and the copy of the untouched chunk keeps its
+    /// per-thread write protection. On failure, the flag tells whether the range is still
+    /// reserved (a failed remap is assumed to have released it).
     ///
     /// # Safety
     /// The range lies in a reservation from [`reserve`] and holds nothing.
@@ -28,52 +31,74 @@ mod platform {
         offset: usize,
         len: usize,
     ) -> Result<(), (io::Error, bool)> {
-        /// Maps `len` bytes at the hint `at`; the address the kernel chose, or the error.
-        fn map_at(at: *mut c_void, len: usize, prot: i32, flags: i32) -> io::Result<*mut c_void> {
-            // SAFETY: an anonymous private mapping without `MAP_FIXED`: nothing is replaced.
-            let got = unsafe {
-                libc::mmap(
-                    at,
-                    len,
-                    prot,
-                    libc::MAP_PRIVATE | libc::MAP_ANON | flags,
-                    -1,
-                    0,
-                )
-            };
-            if got == libc::MAP_FAILED {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(got)
-            }
-        }
-        // SAFETY: caller contract.
-        let at = unsafe { base.as_ptr().add(offset) }.cast::<c_void>();
-        // SAFETY: the range is this reservation's (caller contract).
-        if unsafe { libc::munmap(at, len) } != 0 {
-            return Err((io::Error::last_os_error(), true));
+        /// `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE` (`<mach/vm_statistics.h>`): place the copy
+        /// at the given address, replacing the mappings there.
+        const FIXED_OVERWRITE: i32 = 0x4000;
+        /// `VM_INHERIT_COPY` (`<mach/vm_inherit.h>`), what `mmap` gives a private mapping.
+        const INHERIT_COPY: u32 = 1;
+        unsafe extern "C" {
+            /// This task's port (`mach_task_self()`).
+            static mach_task_self_: u32;
+            /// `<mach/mach_vm.h>`; `copy` is a `boolean_t`.
+            fn mach_vm_remap(
+                target_task: u32,
+                target_address: *mut u64,
+                size: u64,
+                mask: u64,
+                flags: i32,
+                src_task: u32,
+                src_address: u64,
+                copy: i32,
+                cur_protection: *mut i32,
+                max_protection: *mut i32,
+                inheritance: u32,
+            ) -> i32;
         }
         let rwx = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-        let error = match map_at(at, len, rwx, libc::MAP_JIT) {
-            Ok(got) if got == at => return Ok(()),
-            Ok(got) => {
-                // SAFETY: the mapping just made elsewhere.
-                unsafe { libc::munmap(got, len) };
-                io::Error::other("the machine-code reservation was taken")
-            }
-            Err(error) => error,
+        // SAFETY: an anonymous private mapping without an address: nothing is replaced.
+        let chunk = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                rwx,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
         };
-        // Reserve the range again if it is still free.
-        let kept = match map_at(at, len, libc::PROT_NONE, 0) {
-            Ok(got) if got == at => true,
-            Ok(got) => {
-                // SAFETY: the mapping just made elsewhere.
-                unsafe { libc::munmap(got, len) };
-                false
-            }
-            Err(_) => false,
+        if chunk == libc::MAP_FAILED {
+            return Err((io::Error::last_os_error(), true));
+        }
+        // SAFETY: caller contract.
+        let at = unsafe { base.as_ptr().add(offset) };
+        let mut target = at.addr() as u64;
+        let (mut current, mut max) = (0, 0);
+        // SAFETY: the target range is this reservation's and holds nothing (caller contract);
+        // the source is the untouched chunk mapped above, copied, not shared.
+        let result = unsafe {
+            mach_vm_remap(
+                mach_task_self_,
+                &raw mut target,
+                len as u64,
+                0,
+                FIXED_OVERWRITE,
+                mach_task_self_,
+                chunk.addr() as u64,
+                1,
+                &raw mut current,
+                &raw mut max,
+                INHERIT_COPY,
+            )
         };
-        Err((error, kept))
+        // SAFETY: the chunk mapped above; its copy, if any, lives on at `at`.
+        unsafe { libc::munmap(chunk, len) };
+        if result != libc::KERN_SUCCESS {
+            return Err((
+                io::Error::other(format!("mach_vm_remap of machine code failed ({result})")),
+                false,
+            ));
+        }
+        Ok(())
     }
 
     /// Switches this thread between writing (`writable`) and executing `MAP_JIT` memory.
