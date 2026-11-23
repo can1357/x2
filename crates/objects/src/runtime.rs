@@ -917,7 +917,7 @@ fn hash_secret(seed: Option<u64>) -> [u64; 3] {
 /// [`crate::cobject`]. `state` is the pointer registered with the record.
 pub struct CapiHooks {
     /// Counted C references to a heap value's existing mortal mirror, or zero when absent.
-    /// Excludes the binding's own synthetic reference. Used by `sys.getrefcount`.
+    /// Excludes the binding's synthetic reference and borrow pins. Used by `sys.getrefcount`.
     pub c_refcount: fn(Value) -> u32,
     /// Reports the x2 values C code holds references to, after the runtime's own roots. Must
     /// not allocate, collect or run Python.

@@ -182,6 +182,9 @@ unsafe fn thread_data<'a>() -> &'a mut ThreadData {
 pub struct CapiState {
     /// x2 heap object address → its C object (mirror, extension block, static type).
     pub(crate) bindings: mirror::BindingMap,
+    /// Live borrowed-reference tables, indexed once per table for `sys.getrefcount`.
+    /// Includes C-only owners that have no binding.
+    pub(crate) pin_tables: Vec<ptr::NonNull<pins::Pins>>,
     /// Direct-mapped cache of `bindings` (`mirror::lookup`): (address, C object) pairs, each a
     /// current entry of the map or `(0, null)`; `mirror::bindings_insert`/`bindings_remove`
     /// keep it so.
@@ -261,6 +264,7 @@ impl CapiState {
     fn new() -> Self {
         Self {
             bindings: mirror::BindingMap::default(),
+            pin_tables: Vec::new(),
             lookup_cache: [(0, ptr::null_mut()); mirror::LOOKUP_CACHE],
             static_instances: AddrMap::default(),
             young: Vec::new(),

@@ -90,8 +90,10 @@ pub enum Role {
 const MAX_PER_HASH: usize = 8;
 
 /// The pins of one owner.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Pins {
+    /// This table's index in `CapiState::pin_tables`.
+    index: usize,
     entries: HashMap<PinKey, Vec<NonNull<PyObject>>, BuildHasherDefault<AddrHasher>>,
 }
 
@@ -102,10 +104,16 @@ unsafe fn table(owner: *mut PyObject, create: bool) -> *mut Pins {
     // SAFETY: the head is valid.
     let pins = unsafe { (*head).pins };
     if pins.is_null() && create {
-        let fresh = Box::into_raw(Box::new(Pins::default()));
-        // SAFETY: as above.
-        unsafe { (*head).pins = fresh };
-        return fresh;
+        // SAFETY: pins are created on the interpreter thread after C API initialization.
+        let tables = &mut unsafe { crate::state() }.pin_tables;
+        let fresh = Box::into_non_null(Box::new(Pins {
+            index: tables.len(),
+            entries: HashMap::default(),
+        }));
+        tables.push(fresh);
+        // SAFETY: the owner has a head (caller contract).
+        unsafe { (*head).pins = fresh.as_ptr() };
+        return fresh.as_ptr();
     }
     pins
 }
@@ -234,12 +242,42 @@ pub unsafe fn clear(owner: *mut PyObject) {
     if pins.is_null() {
         return;
     }
-    // SAFETY: the table was created by `Box::into_raw` in `table` and is detached.
+    // SAFETY: the table was created by `Box::into_non_null` in `table` and is detached.
     let pins = unsafe { Box::from_raw(pins) };
+    {
+        // SAFETY: pins are cleared on the interpreter thread after C API initialization.
+        let tables = &mut unsafe { crate::state() }.pin_tables;
+        tables.swap_remove(pins.index);
+        if let Some(moved) = tables.get_mut(pins.index) {
+            // SAFETY: every listed table belongs to a live owner; none is otherwise borrowed.
+            unsafe { moved.as_mut() }.index = pins.index;
+        }
+    }
     for old in pins.entries.into_values().flatten() {
         // SAFETY: each pin was a counted reference of the owner.
         unsafe { refcnt::decref(old.as_ptr()) };
     }
+}
+
+/// Subtracts synthetic borrow pins from a counted C reference total. Used only by
+/// `sys.getrefcount`: pins still count for C lifetime and cycle collection.
+///
+/// # Safety
+/// `tables` is the live registry, held under the interpreter lock. `count` is nonzero.
+pub(crate) unsafe fn subtract_refs(tables: &[NonNull<Pins>], op: *mut PyObject, mut count: u32) -> u32 {
+    for table in tables {
+        // SAFETY: the registry holds only live tables; iteration calls no C or Python code.
+        let pins = unsafe { table.as_ref() };
+        for pin in pins.entries.values().flatten() {
+            if pin.as_ptr() == op {
+                count -= 1;
+                if count == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    count
 }
 
 /// Calls `f` with every pinned object of `owner`.

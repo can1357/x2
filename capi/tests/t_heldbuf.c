@@ -103,12 +103,35 @@ release_view(PyObject *self, PyObject *arg)
     Py_RETURN_NONE;
 }
 
+/* Borrow an item without returning it or acquiring a reference. */
+static PyObject *
+borrow_first(PyObject *self, PyObject *owner)
+{
+    PyObject *item;
+    if (PyList_Check(owner)) {
+        item = PyList_GetItem(owner, 0);
+    }
+    else {
+        PyObject *key = PyLong_FromLong(0);
+        if (key == NULL) {
+            return NULL;
+        }
+        item = PyDict_GetItem(owner, key);
+        Py_DECREF(key);
+    }
+    if (item == NULL && PyErr_Occurred()) {
+        return NULL;
+    }
+    return PyBool_FromLong(item != NULL);
+}
+
 static PyMethodDef methods[] = {
     {"get", get, METH_VARARGS, NULL},
     {"read", read_view, METH_O, NULL},
     {"poke", poke, METH_VARARGS, NULL},
     {"describe", describe, METH_O, NULL},
     {"release", release_view, METH_O, NULL},
+    {"borrow_first", borrow_first, METH_O, NULL},
     {NULL},
 };
 

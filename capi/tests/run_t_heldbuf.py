@@ -16,7 +16,13 @@ def show(label, thunk):
 
 # A bytearray refuses to resize while C holds a view, and resizes again once it is released.
 data = bytearray(b"abc")
+items = [data]
+mapping = {0: data}
 initial_count = sys.getrefcount(data)
+assert m.borrow_first(items)
+assert sys.getrefcount(data) == initial_count
+assert m.borrow_first(mapping)
+assert sys.getrefcount(data) == initial_count
 first = m.get(data, True)
 assert sys.getrefcount(data) == initial_count + 1
 show("describe", lambda: m.describe(first))
@@ -39,6 +45,8 @@ m.release(second)
 assert sys.getrefcount(data) == initial_count
 data.append(100)
 show("append after both released", lambda: bytes(data))
+
+del items, mapping
 
 # The exporter stays alive while only the view references it.
 held = m.get(bytes(range(65, 75)), False)

@@ -10,7 +10,7 @@ use objects::{CObject, CapiHooks, Gc, Rt, Slot, TypeFlags};
 
 use crate::ffi::{Py_TPFLAGS_HAVE_GC, PyObject};
 use crate::mirror::{self, MirrorFlags};
-use crate::{CapiState, refcnt};
+use crate::{CapiState, pins, refcnt};
 
 /// The record registered with the runtime by [`crate::init`].
 pub static HOOKS: CapiHooks = CapiHooks {
@@ -29,9 +29,14 @@ pub static HOOKS: CapiHooks = CapiHooks {
 fn c_refcount(value: Value) -> u32 {
     // SAFETY: the runtime invokes this hook after C API initialization, with the GIL.
     unsafe {
-        mirror::lookup(value)
-            .filter(|&op| !refcnt::is_immortal(op))
-            .map_or(0, |op| mirror::c_count(op))
+        let Some(op) = mirror::lookup(value).filter(|&op| !refcnt::is_immortal(op)) else {
+            return 0;
+        };
+        let count = mirror::c_count(op);
+        if count == 0 {
+            return 0;
+        }
+        pins::subtract_refs(&crate::state().pin_tables, op, count)
     }
 }
 

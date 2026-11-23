@@ -650,6 +650,10 @@ C memory: `PyList_GetItem`, `PyDict_GetItem*` (key hash), `PyDict_Next` (index),
 borrowed getters (roles), `PyErr_Occurred` (role on a holder object), `PySequence_Fast_ITEMS`.
 Tuple items are not pins but the tuple mirror's `ob_item` (W11 clears them in `clear`).
 
+`sys.getrefcount` subtracts pins from its C contribution: a borrowed result does not
+give the C caller a reference. The diagnostic scans the interpreter's live pin tables,
+registered only at creation and cleared with their owner, including owners without a binding.
+
 ### 5.2 The drain list
 
 When `_Py_Dealloc` sees an IMMEDIATE mirror it does not free it: the head goes onto `drain`
@@ -680,8 +684,9 @@ shared object, so `Py_REFCNT(result) == 1` reuse checks and in-place resizes do 
 object Python still holds. The weak sweep releases that reference when the x2 object dies;
 the collector never counts it as a C reference (`mirror::c_count`).
 
-`sys.getrefcount` adds the same C count for an existing mortal heap mirror to its estimate
-of the Python-side count (ADR 0047). The query neither creates a mirror nor counts `X2_REF`.
+`sys.getrefcount` adds the C count for an existing mortal heap mirror, less its borrow pins
+(§5.1), to its estimate of the Python-side count (ADR 0047). The query neither creates a mirror
+nor counts `X2_REF`.
 
 The result a C function returns to x2 is converted inside the call's scope by
 `mirror::steal_result`. When its mirror was bound during this call (it is on `young` at or past
@@ -1006,7 +1011,7 @@ impl CObject { pub fn block(&self) -> usize; pub fn set_block(&self, block: usiz
 
 ```rust
 pub struct CapiHooks {
-    /// C references to an existing mortal heap mirror, excluding X2_REF (sys.getrefcount).
+    /// C references to an existing mortal heap mirror, excluding X2_REF and borrow pins.
     pub c_refcount: fn(Value) -> u32,
     /// Reports C-held x2 values (Rt::report_roots, after the runtime's own roots).
     pub report_roots: unsafe fn(state: *mut (), roots: &mut gc::Roots<'_>),
