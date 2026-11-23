@@ -83,6 +83,7 @@
 //! no group tree.
 
 use core::fmt::Write;
+use core::ops::Range;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::iter::repeat_n;
@@ -397,6 +398,52 @@ fn unregister(vm: &mut VmThread, registry: Gc<List>, index: usize) -> PyResult<(
     Ok((frame, raised))
 }
 
+/// Ends the liveness of the frame objects of the frames on `range` (addresses of a value stack
+/// whose frames will never run or return: an execution context freed or orphaned while it held
+/// frames, ADR 0179). `states` is the per-thread table of the block whose registry holds them;
+/// their entries leave it, and the frame objects keep their fields but no longer read the
+/// stack, which is unmapped next.
+pub(crate) fn detach_frame_objects(rt: &mut Rt, states: &mut [Value], range: Range<usize>) {
+    let slot = |key: &StateKey| key.slot().filter(|&slot| slot < states.len());
+    let Some(registry) = slot(&LIVE_FRAMES).and_then(|slot| Gc::<List>::exact(states[slot])) else {
+        return;
+    };
+    let mut cont = 0;
+    let mut index = entry_count(registry);
+    while index > 0 {
+        index -= 1;
+        let key = entry_word(registry, index, ENTRY_KEY);
+        let Some((address, is_cont)) = live_address(key) else {
+            continue;
+        };
+        if !range.contains(&address) {
+            continue;
+        }
+        set_field(
+            rt,
+            entry_word(registry, index, ENTRY_FRAME),
+            F_LIVE,
+            Value::NONE,
+        );
+        cont += i64::from(is_cont);
+        let position = Value::int((index * ENTRY_WORDS) as i64).expect("a list index");
+        for _ in 0..ENTRY_WORDS {
+            if list::delitem(rt, registry, position).is_err() {
+                rt.clear_exception();
+            }
+        }
+    }
+    if let Some(slot) = slot(&CONT_FRAME_OBJECTS).filter(|_| cont != 0) {
+        let count = states[slot];
+        let left = if count.is_int() {
+            count.as_int() - cont
+        } else {
+            0
+        };
+        states[slot] = Value::int(left.max(0)).expect("a frame count");
+    }
+}
+
 /// Whether the frame at `base` may have a frame object: the [`crate::frame::INFO_FRAME_OBJECT`]
 /// flag of a `PY` or `ENTRY` frame, the `CONT` count for a `CONT` frame, never for `GEN`.
 ///
@@ -522,10 +569,18 @@ pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value, pc: Opti
         return;
     };
     let pending = vm.rt.is_pending().then(|| vm.rt.take_exception());
+    // Entries at or above the end of the running value stack belong to the frames of
+    // suspended execution contexts (ADR 0179), whose value stacks lie elsewhere.
+    let stack_end = vm.rt.th.stack_end.addr();
     let released = (|| -> PyResult<()> {
-        // Entries above `base` belong to frames already gone; the frame's own comes next.
+        // Entries above `base` on this value stack belong to frames already gone; the frame's
+        // own comes next.
         let (frame, raised) = loop {
-            let Some(last) = entry_count(registry).checked_sub(1) else {
+            let mut count = entry_count(registry);
+            while count > 0 && entry_address(registry, count - 1) >= stack_end {
+                count -= 1;
+            }
+            let Some(last) = count.checked_sub(1) else {
                 return Ok(());
             };
             let at = entry_address(registry, last);
@@ -1808,7 +1863,11 @@ pub unsafe fn live_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) ->
 /// # Safety
 /// `base` is the published frame of a thread that stays parked during the call, executing
 /// `pc`.
-unsafe fn parked_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) -> PyResult<Value> {
+pub(crate) unsafe fn parked_frame(
+    vm: &mut VmThread,
+    base: *mut Value,
+    pc: *const Ins,
+) -> PyResult<Value> {
     let mut chain = Vec::new();
     let mut next = Some((base, pc));
     while let Some((base, pc)) = next {

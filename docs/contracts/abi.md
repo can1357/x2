@@ -799,6 +799,7 @@ pub struct Thread {
 | `pub const unsafe fn link_roots(&mut self, range: *mut RootRange)` | Links at the head; `range` must stay at its address until unlinked. |
 | `pub const unsafe fn unlink_roots(&mut self, range: *mut RootRange)` | Unlinks from anywhere in the list. |
 | `pub unsafe fn report_scratch_roots(&self, visit: impl FnMut(&[Value]))` | Visits the active `rooted` windows, innermost first; the scanner must exclude writes to those windows. |
+| `pub const fn exchange_execution(&mut self, other: &mut Thread)` | Swaps the fields of one execution on a value stack — `pc`, `base`, `depth`, the stack bounds, `high_water` and both root lists — with `other`'s; `exc`, `poll`, the recursion limit and the links stay with the OS thread (execution contexts, ADR 0179). |
 
 `#[repr(C)] #[derive(Debug)] pub struct RootRange`: an intrusive doubly linked node covering a run of `Value`s in Rust-owned memory that the collector treats as roots (G1).
 

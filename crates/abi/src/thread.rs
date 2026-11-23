@@ -479,6 +479,22 @@ impl Thread {
             (*range).next = null_mut();
         }
     }
+
+    /// Exchanges the fields that belong to one execution on a value stack with `other`'s:
+    /// `pc`, `base`, `depth`, the stack bounds and mark, and both root lists. The pending
+    /// exception, the poll word, the recursion limit and the links stay: they belong to the
+    /// OS thread (an exception pending at a switch is raised in the execution resumed). An
+    /// execution-context switch (ADR 0179) is two of these.
+    pub const fn exchange_execution(&mut self, other: &mut Self) {
+        core::mem::swap(&mut self.pc, &mut other.pc);
+        core::mem::swap(&mut self.base, &mut other.base);
+        core::mem::swap(&mut self.depth, &mut other.depth);
+        core::mem::swap(&mut self.stack_start, &mut other.stack_start);
+        core::mem::swap(&mut self.stack_end, &mut other.stack_end);
+        core::mem::swap(&mut self.high_water, &mut other.high_water);
+        core::mem::swap(&mut self.extra_roots, &mut other.extra_roots);
+        core::mem::swap(&mut self.scratch_roots, &mut other.scratch_roots);
+    }
 }
 
 #[cfg(test)]

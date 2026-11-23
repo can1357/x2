@@ -548,6 +548,14 @@ pub(crate) fn after_switch_in(vm: &mut VmThread) {
     vm.set_tracing(wanted);
 }
 
+/// The running thread switched execution contexts (ADR 0179): its shadow stack follows the
+/// execution left behind, so a stepping thread rebuilds it before the next event.
+pub(crate) const fn after_exec_switch(vm: &mut VmThread) {
+    if vm.local.trace.active {
+        vm.local.trace.unsynced = true;
+    }
+}
+
 /// Rebuilds the shadow stack of a thread whose stepping [`after_switch_in`] turned on, before
 /// its first event.
 fn ensure_synced(vm: &mut VmThread) -> PyResult<()> {

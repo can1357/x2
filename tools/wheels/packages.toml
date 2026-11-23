@@ -137,6 +137,125 @@ print(msgpack.unpackb(msgpack.packb(msgpack.ExtType(5, b"xy"))))
 '''
 
 [[package]]
+name = "greenlet"
+version = "3.5.6"
+notes = """Switches C stacks (platform assembly). The patch replaces the CPython thread-state and
+frame juggling with x2 execution contexts (cpython/x2exec.h, ADR 0179): the VM swaps each
+greenlet's frames, handled exceptions and contextvars context, greenlet's slp_switch still moves
+the C stack, and spilled C-stack copies are registered for the collector."""
+patches = ["greenlet-3.5.6.patch"]
+smoke = '''
+import contextvars, gc, greenlet
+out = []
+def f(x):
+    out.append(x)
+    y = main.switch(x + 1)
+    out.append(y)
+    return y * 2
+main = greenlet.getcurrent()
+g = greenlet.greenlet(f)
+print(g.switch(1), g.switch(10), g.dead, out)
+def gen():
+    for i in range(3):
+        main.switch(i)
+g2 = greenlet.greenlet(gen)
+print([g2.switch() for _ in range(3)])
+try:
+    greenlet.greenlet(lambda: 1 / 0).switch()
+except ZeroDivisionError:
+    print("ZeroDivisionError propagated")
+g3 = greenlet.greenlet(lambda: main.switch("x"))
+g3.switch()
+try:
+    g3.throw(KeyError("k"))
+except KeyError as e:
+    print("thrown", e, g3.dead)
+def waiter():
+    local = [1, 2, 3]
+    try:
+        main.switch("waiting")
+    except ValueError as e:
+        return sum(local), repr(e)
+g4 = greenlet.greenlet(waiter)
+print(g4.switch(), g4.gr_frame.f_code.co_name, g4.gr_frame.f_locals["local"])
+print(g4.gr_frame.f_back is None, main.gr_frame is None)
+gc.collect()
+print(g4.throw(ValueError("in")), g4.gr_frame, g4.dead)
+def key(v):
+    child = greenlet.greenlet(lambda a: greenlet.getcurrent().parent.switch(a * 10))
+    r = child.switch(v)
+    main.switch(("key", v))
+    return -r
+g5 = greenlet.greenlet(lambda: sorted([3, 1, 2], key=key))
+seen = []
+r = g5.switch()
+while not g5.dead:
+    seen.append(r)
+    garbage = [[object()] for _ in range(2000)]
+    gc.collect()
+    r = g5.switch()
+print(seen, r)
+var = contextvars.ContextVar("var", default="main")
+def cv():
+    var.set("child")
+    main.switch(var.get())
+    return var.get()
+g6 = greenlet.greenlet(cv)
+print(g6.switch(), var.get(), g6.switch(), var.get(), g6.gr_context[var])
+'''
+
+[[package]]
+name = "gevent"
+version = "26.9.0"
+needs = ["greenlet"]
+notes = "Cython extensions and the vendored libev/libuv; switches through the patched greenlet."
+smoke = '''
+from gevent import monkey
+monkey.patch_all()
+import socket
+import gevent
+from gevent.queue import Queue
+order = []
+def sleeper(n):
+    gevent.sleep(0.01 * n)
+    order.append(n)
+    return n * n
+jobs = [gevent.spawn(sleeper, n) for n in (3, 1, 2)]
+gevent.joinall(jobs, timeout=5)
+print(order, [j.value for j in jobs])
+q = Queue()
+def producer():
+    for i in range(5):
+        q.put(i)
+        gevent.sleep(0)
+    q.put(None)
+got = []
+def consumer():
+    while (item := q.get()) is not None:
+        got.append(item * 10)
+gevent.joinall([gevent.spawn(producer), gevent.spawn(consumer)], timeout=5)
+print(got)
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(1)
+def echo():
+    conn, _ = server.accept()
+    with conn:
+        while data := conn.recv(1024):
+            conn.sendall(data.upper())
+srv = gevent.spawn(echo)
+client = socket.create_connection(server.getsockname())
+replies = []
+for word in (b"green", b"let"):
+    client.sendall(word)
+    replies.append(client.recv(1024))
+client.close()
+srv.join(timeout=5)
+server.close()
+print(replies, srv.dead, socket.socket is gevent.socket.socket)
+'''
+
+[[package]]
 name = "xxhash"
 version = "4.1.0"
 smoke = '''
@@ -925,6 +1044,47 @@ try:
 except ValueError as e:
     print(type(e).__name__, e)
 print(jiter.from_json(b'["k", "k"]', cache_mode="all"))
+'''
+
+[[package]]
+name = "fastar"
+version = "0.12.0"
+rust = true
+notes = "maturin, PyO3. Beyond the top 500 (rank 565); fastapi[standard] needs it."
+smoke = '''
+import os, pathlib, tempfile
+import fastar
+d = pathlib.Path(tempfile.mkdtemp())
+(d / "src" / "sub").mkdir(parents=True)
+(d / "src" / "a.txt").write_text("alpha\\n")
+(d / "src" / "sub" / "c.txt").write_text("gamma\\n")
+with fastar.open(d / "x.tar.gz", "w:gz") as w:
+    w.append(d / "src" / "a.txt", arcname="a.txt")
+    w.append(d / "src" / "sub", arcname="sub")
+out = d / "out"
+with fastar.open(d / "x.tar.gz", "r:gz") as r:
+    r.unpack(out)
+print(sorted(str(p.relative_to(out)) for p in out.rglob("*")), (out / "sub" / "c.txt").read_text().strip())
+try:
+    fastar.open(d / "missing.tar", "r")
+except Exception as e:
+    print(type(e).__name__)
+'''
+
+[[package]]
+name = "rignore"
+version = "0.8.1"
+rust = true
+notes = "maturin, PyO3. Beyond the top 500 (rank 552); fastapi[standard] needs it."
+smoke = '''
+import os, pathlib, tempfile
+import rignore
+d = pathlib.Path(tempfile.mkdtemp())
+(d / "sub").mkdir()
+for name, text in [("a.txt", "a"), ("b.log", "b"), ("sub/c.txt", "c"), ("sub/d.log", "d"), (".ignore", "*.log\\n")]:
+    (d / name).write_text(text)
+print(sorted(os.path.relpath(p, d) for p in rignore.walk(d) if os.path.isfile(p)))
+print(sorted(os.path.relpath(p, d) for p in rignore.walk(d, ignore_hidden=False) if os.path.isfile(p)))
 '''
 
 [[package]]

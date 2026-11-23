@@ -16,6 +16,14 @@
  
  #ifndef Py_PYTHON_H
  #define Py_PYTHON_H
+@@ -127,6 +134,7 @@
+ #include "codecs.h"
+ #include "pythread.h"
+ #include "cpython/context.h"
++#include "cpython/x2exec.h"     // x2: execution contexts (ADR 0179)
+ #include "modsupport.h"
+ #include "compile.h"
+ #include "pythonrun.h"
 
 --- a/cpython/abstract.h
 +++ b/cpython/abstract.h

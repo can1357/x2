@@ -531,6 +531,13 @@ function PyLong_IsNegative
 function PyLong_IsPositive
 function PyLong_IsZero
 data PyLong_Type
+function PyX2Exec_Free
+function PyX2Exec_GetContext
+function PyX2Exec_GetFrame
+function PyX2Exec_New
+function PyX2Exec_SetContext
+function PyX2Exec_SetStackCopy
+function PyX2Exec_Switch
 data PyMap_Type
 function PyMapping_Check
 function PyMapping_GetItemString

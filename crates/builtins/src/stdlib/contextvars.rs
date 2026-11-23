@@ -14,6 +14,7 @@ use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, call,
     compare, descr, hashing, instance, int, intern, repr,
 };
+use vm::exec::CURRENT_CONTEXT;
 use vm::{StateKey, TypeKey, VmThread};
 
 use crate::{generics, module};
@@ -34,8 +35,6 @@ pub static VALUES_TYPE: TypeKey = TypeKey::new("contextvars.values");
 pub static ITEMS_TYPE: TypeKey = TypeKey::new("contextvars.items");
 /// Registry identity of construction-private, immutable HAMT nodes.
 pub static HAMT_NODE_TYPE: TypeKey = TypeKey::new("contextvars.hamt_node");
-/// Per-interpreter current context; lazily initialized on the first set or copy.
-pub static CURRENT_CONTEXT: StateKey = StateKey::new("contextvars.context");
 /// Per-interpreter canonical `Token.MISSING` singleton.
 pub static TOKEN_MISSING: StateKey = StateKey::new("contextvars.Token.MISSING");
 /// Per-interpreter stack (a list) of the contexts `PyContext_Enter` replaced, `None` standing

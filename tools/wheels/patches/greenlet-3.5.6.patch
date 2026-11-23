@@ -1,0 +1,581 @@
+diff -r a/src/greenlet/PyGreenlet.cpp b/src/greenlet/PyGreenlet.cpp
+--- a/src/greenlet/PyGreenlet.cpp	2026-11-23 14:13:28.233674000 +0100
++++ b/src/greenlet/PyGreenlet.cpp	2026-11-23 14:16:22.372397490 +0100
+@@ -665,8 +665,17 @@
+ green_getframe(PyGreenlet* self, void* UNUSED(context))
+ {
+     PyCriticalObjectSection cs(self);
++#if GREENLET_X2
++    try {
++        return BorrowedGreenlet(self)->x2_frame().relinquish_ownership();
++    }
++    catch (const PyErrOccurred&) {
++        return nullptr;
++    }
++#else
+     const PythonState::OwnedFrame& top_frame = BorrowedGreenlet(self)->top_frame();
+     return top_frame.acquire_or_None();
++#endif
+ }
+ 
+ 
+diff -r a/src/greenlet/TExceptionState.cpp b/src/greenlet/TExceptionState.cpp
+--- a/src/greenlet/TExceptionState.cpp	2026-11-23 14:13:28.219449000 +0100
++++ b/src/greenlet/TExceptionState.cpp	2026-11-23 14:15:47.726504350 +0100
+@@ -7,8 +7,37 @@
+ namespace greenlet {
+ 
+ 
++#if GREENLET_X2
++// x2: the handled exceptions belong to the greenlet's execution context.
+ ExceptionState::ExceptionState()
+ {
++}
++
++void ExceptionState::operator<<(const PyThreadState *const UNUSED(tstate)) noexcept
++{
++}
++
++void ExceptionState::operator>>(PyThreadState *const UNUSED(tstate)) noexcept
++{
++}
++
++void ExceptionState::clear() noexcept
++{
++}
++
++int ExceptionState::tp_traverse(visitproc UNUSED(visit), void* UNUSED(arg)) noexcept
++{
++    return 0;
++}
++
++void ExceptionState::tp_clear() noexcept
++{
++}
++
++#else // !GREENLET_X2
++
++ExceptionState::ExceptionState()
++{
+     this->clear();
+ }
+ 
+@@ -57,6 +86,8 @@
+ }
+ 
+ 
++#endif // GREENLET_X2
++
+ }; // namespace greenlet
+ 
+ #endif // GREENLET_EXCEPTION_STATE_CPP
+diff -r a/src/greenlet/TGreenlet.cpp b/src/greenlet/TGreenlet.cpp
+--- a/src/greenlet/TGreenlet.cpp	2026-11-23 14:13:28.220658000 +0100
++++ b/src/greenlet/TGreenlet.cpp	2026-11-23 14:16:22.371717655 +0100
+@@ -164,6 +164,15 @@
+         }
+         BorrowedGreenlet current = this->thread_state()->borrow_current();
+         PyThreadState* tstate = PyThreadState_GET();
++#if GREENLET_X2
++        // The Python execution switches here, in x2's VM; slp_switch below
++        // moves the C stack to match. A dying greenlet has released its
++        // context: x2 frees it now. On failure nothing changed.
++        if (PyX2Exec_Switch(current->stack_state.x2_exec(),
++                             this->stack_state.x2_exec()) < 0) {
++            return switchstack_result_t(-1);
++        }
++#endif
+ 
+         current->python_state << tstate;
+         current->exception_state << tstate;
+@@ -288,7 +297,15 @@
+         /* Currently running greenlet: context is stored in the thread state,
+            not the greenlet object. */
+         if (GET_THREAD_STATE().state().is_current(this->self())) {
++#if GREENLET_X2
++            PyObject* context = nullptr;
++            if (PyX2Exec_GetContext(nullptr, &context) < 0) {
++                throw PyErrOccurred::from_current();
++            }
++            result = OwnedObject::consuming(context);
++#else
+             result = PythonStateContext::context(PyThreadState_GET());
++#endif
+         }
+         else {
+             throw ValueError(
+@@ -296,6 +313,16 @@
+                             "greenlet that is running in a different thread");
+         }
+     }
++#if GREENLET_X2
++    else if (this->python_state.x2_suspended() && this->stack_state.x2_exec()) {
++        /* Suspended: the context is the execution's. */
++        PyObject* context = nullptr;
++        if (PyX2Exec_GetContext(this->stack_state.x2_exec(), &context) < 0) {
++            throw PyErrOccurred::from_current();
++        }
++        result = OwnedObject::consuming(context);
++    }
++#endif
+     else {
+         /* Greenlet is not running: just return context. */
+         result = this->python_state.context();
+@@ -331,9 +358,23 @@
+ 
+         /* Currently running greenlet: context is stored in the thread state,
+            not the greenlet object. */
++#if GREENLET_X2
++        (void)tstate;
++        if (PyX2Exec_SetContext(nullptr, context.borrow()) < 0) {
++            throw PyErrOccurred::from_current();
++        }
++#else
+         OwnedObject octx = OwnedObject::consuming(PythonStateContext::context(tstate));
+         PythonStateContext::context(tstate, context.relinquish_ownership());
++#endif
+     }
++#if GREENLET_X2
++    else if (this->python_state.x2_suspended() && this->stack_state.x2_exec()) {
++        if (PyX2Exec_SetContext(this->stack_state.x2_exec(), context.borrow()) < 0) {
++            throw PyErrOccurred::from_current();
++        }
++    }
++#endif
+     else {
+         /* Greenlet is not running: just set context. Note that the
+            greenlet may be dead.*/
+@@ -517,6 +558,10 @@
+     // Throw away any saved stack.
+     this->stack_state = StackState();
+     assert(!this->stack_state.active());
++#if GREENLET_X2
++    // And the execution it belonged to.
++    this->stack_state.x2_free_exec();
++#endif
+     // Throw away any Python references.
+     // We're holding a borrowed reference to the last
+     // frame we executed. Since we borrowed it, the
+@@ -610,16 +655,38 @@
+     if (own_top_frame) {
+         // Throw away any saved stack state since the owned frame is cleared.
+         this->stack_state.set_inactive();
++#if GREENLET_X2
++        this->stack_state.x2_free_exec();
++#endif
+     }
+     return 0;
+ }
+ 
+ bool Greenlet::is_currently_running_in_some_thread() const
+ {
++#if GREENLET_X2
++    return this->stack_state.active() && !this->python_state.x2_suspended();
++#else
+     return this->stack_state.active() && !this->python_state.top_frame();
++#endif
+ }
+ 
+-#if GREENLET_PY312
++#if GREENLET_X2
++OwnedObject
++Greenlet::x2_frame() const
++{
++    if (!this->python_state.x2_suspended() || !this->stack_state.x2_exec()) {
++        return OwnedObject::None();
++    }
++    OwnedObject frame = OwnedObject::consuming(PyX2Exec_GetFrame(this->stack_state.x2_exec()));
++    if (!frame) {
++        throw PyErrOccurred::from_current();
++    }
++    return frame;
++}
++#endif
++
++#if GREENLET_PY312 && !GREENLET_X2
+ void GREENLET_NOINLINE(Greenlet::expose_frames)()
+ {
+     if (!this->python_state.top_frame()) {
+diff -r a/src/greenlet/TGreenlet.hpp b/src/greenlet/TGreenlet.hpp
+--- a/src/greenlet/TGreenlet.hpp	2026-11-23 14:13:28.233871000 +0100
++++ b/src/greenlet/TGreenlet.hpp	2026-11-23 14:15:47.726109349 +0100
+@@ -26,12 +26,12 @@
+ #  define _PyInterpreterFrame _interpreter_frame
+ #endif
+ 
+-#if GREENLET_PY312
++#if GREENLET_PY312 && !GREENLET_X2
+ #  define Py_BUILD_CORE
+ #  include "internal/pycore_frame.h"
+ #endif
+ 
+-#if GREENLET_PY314
++#if GREENLET_PY314 && !GREENLET_X2
+ #  include "internal/pycore_interpframe_structs.h"
+ #if defined(_MSC_VER) || defined(__MINGW64__)
+ #   include "greenlet_msvc_compat.hpp"
+@@ -45,7 +45,7 @@
+ #endif
+ 
+ 
+-#if GREENLET_PY315
++#if GREENLET_PY315 && !GREENLET_X2
+ #include "internal/pycore_gc.h"
+ #if !defined(_MSC_VER) && !defined(__MINGW64__)
+ #include "internal/pycore_stackref.h"
+@@ -66,8 +66,10 @@
+         // them, when they're not null.
+         // XXX: Express that in the API.
+     private:
++#if !GREENLET_X2
+         _PyErr_StackItem* exc_info;
+         _PyErr_StackItem exc_state;
++#endif
+     public:
+         ExceptionState();
+         void operator<<(const PyThreadState *const tstate) noexcept;
+@@ -126,6 +128,11 @@
+         // won't be reachable from the place that normally decref's
+         // it, so we need to do it (hence owning it).
+         OwnedFrame _top_frame;
++#if GREENLET_X2
++        // Between operator<< and operator>>: the greenlet's execution is suspended in its
++        // x2 execution context.
++        bool _x2_suspended;
++#else
+ #if GREENLET_USE_CFRAME
+         _PyCFrame* cframe;
+         int use_tracing;
+@@ -166,6 +173,7 @@
+         PyObject** datastack_top;
+         PyObject** datastack_limit;
+ #endif
++#endif // GREENLET_X2
+         // The PyInterpreterFrame list on 3.12+ contains some entries that are
+         // on the C stack, which can't be directly accessed while a greenlet is
+         // suspended. In order to keep greenlet gr_frame introspection working,
+@@ -207,6 +215,14 @@
+         void may_switch_away() noexcept;
+         inline void will_switch_from(PyThreadState *const origin_tstate) noexcept;
+         void did_finish(PyThreadState* tstate) noexcept;
++#if GREENLET_X2
++        // Whether the greenlet's execution is suspended (it was switched away from and
++        // not back yet): what a saved top frame means on CPython.
++        inline bool x2_suspended() const noexcept
++        {
++            return this->_x2_suspended;
++        }
++#endif
+     };
+ 
+     class StackState
+@@ -224,6 +240,12 @@
+         char* stack_copy;
+         intptr_t _stack_saved;
+         StackState* stack_prev;
++#if GREENLET_X2
++        // The x2 execution context of the greenlet this stack belongs to (owned): the
++        // identity of the greenlet, so assignment leaves it alone. Its registered stack
++        // copy follows stack_copy.
++        PyX2Exec* _x2_exec;
++#endif
+         inline int copy_stack_to_heap_up_to(const char* const stop) noexcept;
+         inline void free_stack_copy() noexcept;
+ 
+@@ -261,6 +283,27 @@
+         // be on this greenlet's stack, or on the heap, but not on a different
+         // greenlet's stack.
+         void copy_from_stack(void* dest, const void* src, size_t n) const;
++#if GREENLET_X2
++        inline PyX2Exec* x2_exec() const noexcept
++        {
++            return this->_x2_exec;
++        }
++        // Takes ownership of a context from PyX2Exec_New.
++        inline void x2_set_exec(PyX2Exec* exec) noexcept
++        {
++            assert(!this->_x2_exec);
++            this->_x2_exec = exec;
++        }
++        // The execution has finished: x2 frees its context at the switch away from it
++        // (PyX2Exec_Switch with no context to save into).
++        inline void x2_release_exec() noexcept
++        {
++            this->_x2_exec = nullptr;
++        }
++        // Frees the context, dropping a suspended execution it holds (the greenlet can
++        // never run again).
++        void x2_free_exec() noexcept;
++#endif
+     };
+ #ifdef GREENLET_USE_STDIO
+     std::ostream& operator<<(std::ostream& os, const StackState& s);
+@@ -508,6 +551,11 @@
+         {
+             return this->python_state.top_frame();
+         }
++#if GREENLET_X2
++        // gr_frame: the innermost frame of the suspended execution, None while the
++        // greenlet runs, before it starts and once it is dead.
++        OwnedObject x2_frame() const;
++#endif
+ 
+         virtual const OwnedObject& run() const = 0;
+         virtual void run(const refs::BorrowedObject nrun) = 0;
+diff -r a/src/greenlet/TMainGreenlet.cpp b/src/greenlet/TMainGreenlet.cpp
+--- a/src/greenlet/TMainGreenlet.cpp	2026-11-23 14:13:28.220521000 +0100
++++ b/src/greenlet/TMainGreenlet.cpp	2026-11-23 14:16:22.371862655 +0100
+@@ -48,6 +48,10 @@
+       _self(p),
+       _thread_state(state)
+ {
++#if GREENLET_X2
++    // Takes over the thread's own execution when the thread first switches away.
++    this->stack_state.x2_set_exec(PyX2Exec_New());
++#endif
+     G_TOTAL_MAIN_GREENLETS++;
+ }
+ 
+diff -r a/src/greenlet/TPythonState.cpp b/src/greenlet/TPythonState.cpp
+--- a/src/greenlet/TPythonState.cpp	2026-11-23 14:13:28.233489000 +0100
++++ b/src/greenlet/TPythonState.cpp	2026-11-23 14:15:47.726334849 +0100
+@@ -6,7 +6,67 @@
+ 
+ namespace greenlet {
+ 
++#if GREENLET_X2
++// x2: the execution context (owned by StackState) carries the frames, the
++// recursion depth, the handled exceptions and the contextvars context of a
++// started greenlet. PythonState keeps only the context of a greenlet that has
++// no execution (not started yet, or dead), and whether it is suspended.
+ PythonState::PythonState()
++    : _top_frame(),
++      _x2_suspended(false)
++{
++}
++
++inline void PythonState::may_switch_away() noexcept
++{
++}
++
++void PythonState::operator<<(const PyThreadState *const UNUSED(tstate)) noexcept
++{
++    this->_x2_suspended = true;
++}
++
++void PythonState::operator>>(PyThreadState *const UNUSED(tstate)) noexcept
++{
++    this->_x2_suspended = false;
++}
++
++void PythonState::unexpose_frames()
++{
++}
++
++inline void PythonState::will_switch_from(PyThreadState *const UNUSED(origin_tstate)) noexcept
++{
++}
++
++void PythonState::set_initial_state(const PyThreadState* const UNUSED(tstate)) noexcept
++{
++    this->_x2_suspended = false;
++}
++
++int PythonState::tp_traverse(visitproc visit, void* arg, bool UNUSED(visit_top_frame)) noexcept
++{
++    Py_VISIT(this->_context.borrow());
++    return 0;
++}
++
++void PythonState::tp_clear(bool UNUSED(own_top_frame)) noexcept
++{
++    PythonStateContext::tp_clear();
++}
++
++const PythonState::OwnedFrame& PythonState::top_frame() const noexcept
++{
++    return this->_top_frame;
++}
++
++void PythonState::did_finish(PyThreadState* UNUSED(tstate)) noexcept
++{
++}
++
++#else // !GREENLET_X2
++
++PythonState::PythonState()
+     : _top_frame()
+ #if GREENLET_USE_CFRAME
+     ,cframe(nullptr)
+@@ -609,6 +669,8 @@
+ }
+ 
+ 
++#endif // GREENLET_X2
++
+ }; // namespace greenlet
+ 
+ #endif // GREENLET_PYTHON_STATE_CPP
+diff -r a/src/greenlet/TStackState.cpp b/src/greenlet/TStackState.cpp
+--- a/src/greenlet/TStackState.cpp	2026-11-23 14:13:28.219879000 +0100
++++ b/src/greenlet/TStackState.cpp	2026-11-23 14:29:46.920309128 +0100
+@@ -32,6 +32,9 @@
+       stack_prev(current._stack_start
+                  ? &current
+                  : current.stack_prev)
++#if GREENLET_X2
++      ,_x2_exec(nullptr)
++#endif
+ {
+ }
+ 
+@@ -41,6 +44,9 @@
+       stack_copy(nullptr),
+       _stack_saved(0),
+       stack_prev(nullptr)
++#if GREENLET_X2
++      ,_x2_exec(nullptr)
++#endif
+ {
+ }
+ 
+@@ -52,6 +58,9 @@
+       stack_copy(nullptr),
+       _stack_saved(0),
+       stack_prev(nullptr)
++#if GREENLET_X2
++      ,_x2_exec(nullptr)
++#endif
+ {
+     this->operator=(other);
+ }
+@@ -78,6 +87,11 @@
+ 
+ inline void StackState::free_stack_copy() noexcept
+ {
++#if GREENLET_X2
++    if (this->_x2_exec) {
++        PyX2Exec_SetStackCopy(this->_x2_exec, nullptr, nullptr, 0);
++    }
++#endif
+     PyMem_Free(this->stack_copy);
+     this->stack_copy = nullptr;
+     this->_stack_saved = 0;
+@@ -127,6 +141,13 @@
+         memcpy(c + sz1, this->_stack_start + sz1, sz2 - sz1);
+         this->stack_copy = c;
+         this->_stack_saved = sz2;
++#if GREENLET_X2
++        // The spilled slice may hold the only references to objects; x2's
++        // collector scans the copy while the greenlet is suspended.
++        if (this->_x2_exec) {
++            PyX2Exec_SetStackCopy(this->_x2_exec, this->_stack_start, c, sz2);
++        }
++#endif
+     }
+     return 0;
+ }
+@@ -224,8 +245,26 @@
+     if (this->_stack_saved != 0) {
+         this->free_stack_copy();
+     }
++#if GREENLET_X2
++    if (this->_x2_exec) {
++        PyX2Exec_Free(this->_x2_exec);
++    }
++#endif
+ }
+ 
++#if GREENLET_X2
++void StackState::x2_free_exec() noexcept
++{
++    if (this->_stack_saved != 0) {
++        this->free_stack_copy();
++    }
++    if (this->_x2_exec) {
++        PyX2Exec_Free(this->_x2_exec);
++        this->_x2_exec = nullptr;
++    }
++}
++#endif
++
+ void StackState::copy_from_stack(void* vdest, const void* vsrc, size_t n) const
+ {
+     char* dest = static_cast<char*>(vdest);
+diff -r a/src/greenlet/TUserGreenlet.cpp b/src/greenlet/TUserGreenlet.cpp
+--- a/src/greenlet/TUserGreenlet.cpp	2026-11-23 14:13:28.232774000 +0100
++++ b/src/greenlet/TUserGreenlet.cpp	2026-11-23 14:16:22.372272865 +0100
+@@ -289,6 +289,12 @@
+ #endif
+     /* start the greenlet */
+     ThreadState& thread_state = GET_THREAD_STATE().state();
++#if GREENLET_X2
++    // The new execution's x2 context; kept across the assignment below.
++    if (!this->stack_state.x2_exec()) {
++        this->stack_state.x2_set_exec(PyX2Exec_New());
++    }
++#endif
+     this->stack_state = StackState(mark,
+                                    thread_state.borrow_current()->stack_state);
+     this->python_state.set_initial_state(PyThreadState_GET());
+@@ -414,6 +420,14 @@
+     // EXCEPT: That can't be true, we access run, among others, here.
+ 
+     this->stack_state.set_active(); /* running */
++#if GREENLET_X2
++    // The execution starts with the context gr_context gave the greenlet
++    // before it started (none otherwise).
++    if (this->python_state.context()) {
++        PyX2Exec_SetContext(nullptr, this->python_state.context().borrow());
++        this->python_state.context().CLEAR();
++    }
++#endif
+ 
+     // We're about to possibly run Python code again, which
+     // could switch back/away to/from us, so we need to grab the
+@@ -533,6 +547,21 @@
+         result = single_result(result);
+     }
+     this->release_args();
++#if GREENLET_X2
++    {
++        // A dead greenlet keeps its last context (gr_context); its execution
++        // ends at the switch to the parent, which frees the x2 context.
++        PyErrPieces saved_exc;
++        PyObject* context = nullptr;
++        if (PyX2Exec_GetContext(nullptr, &context) < 0) {
++            PyErr_Clear();
++        }
++        this->python_state.context().CLEAR();
++        this->python_state.context().steal(context);
++        saved_exc.PyErrRestore();
++        this->stack_state.x2_release_exec();
++    }
++#endif
+     this->python_state.did_finish(PyThreadState_GET());
+ 
+     result = g_handle_exit(result);
+diff -r a/src/greenlet/greenlet_cpython_compat.hpp b/src/greenlet/greenlet_cpython_compat.hpp
+--- a/src/greenlet/greenlet_cpython_compat.hpp	2026-11-23 14:13:28.232966000 +0100
++++ b/src/greenlet/greenlet_cpython_compat.hpp	2026-11-23 14:14:52.423044167 +0100
+@@ -66,7 +66,20 @@
+ #    define GREENLET_PY315 0
+ #endif
+ 
++/*
++x2 (https://github.com/x2): a Python 3.15 runtime whose thread state has no
++CPython evaluation-loop fields and whose frames are no _PyInterpreterFrames.
++A greenlet's Python execution is an x2 execution context (cpython/x2exec.h,
++x2 ADR 0179) that StackState owns; PythonState and ExceptionState save
++nothing of the thread state. slp_switch still moves the C stack.
++*/
++#ifdef X2_CAPI
++#    define GREENLET_X2 1
++#else
++#    define GREENLET_X2 0
++#endif
+ 
++
+ /* _Py_DEC_REFTOTAL macro has been removed from Python 3.9 by:
+   https://github.com/python/cpython/commit/49932fec62c616ec88da52642339d83ae719e924
+ 

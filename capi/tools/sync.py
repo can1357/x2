@@ -4,7 +4,8 @@ capi/include holds the public and cpython/ headers of the pinned CPython (no int
 either pristine or patched; the patches are the unified diffs in capi/PATCHES (paths
 a/<file> and b/<file>, relative to Include/).  Lines starting with `#` before a file's diff
 are notes about that file and survive --record.  pyconfig.h is local (CPython generates it at
-configure time) and is not part of the patch set.
+configure time) and is not part of the patch set; neither are x2's own headers, which have no
+CPython counterpart (cpython/x2exec.h, ADR 0179).
 
 The pristine headers are read from the running interpreter's installation
 (sysconfig include path), which must be CPython 3.15.2: run this tool with the oracle
@@ -34,7 +35,7 @@ PIN = "3.15.2"
 ROOT = Path(__file__).resolve().parents[2]
 AREA = ROOT / "capi" / "include"
 PATCHES = ROOT / "capi" / "PATCHES"
-LOCAL_FILES = {"pyconfig.h"}
+LOCAL_FILES = {"pyconfig.h", "cpython/x2exec.h"}
 HEADER = "# capi/include patches against CPython v3.15.2 Include/ (capi/tools/sync.py --record).\n"
 ENC = "latin-1"
 

@@ -532,6 +532,13 @@
   PyLong_IsPositive;
   PyLong_IsZero;
   PyLong_Type;
+  PyX2Exec_Free;
+  PyX2Exec_GetContext;
+  PyX2Exec_GetFrame;
+  PyX2Exec_New;
+  PyX2Exec_SetContext;
+  PyX2Exec_SetStackCopy;
+  PyX2Exec_Switch;
   PyMap_Type;
   PyMapping_Check;
   PyMapping_GetItemString;

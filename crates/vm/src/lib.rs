@@ -70,6 +70,7 @@ pub mod coro;
 mod dispatch;
 pub mod dunder;
 pub mod exc;
+pub mod exec;
 pub mod frame;
 pub mod function;
 pub mod generator;

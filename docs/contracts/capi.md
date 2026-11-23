@@ -540,6 +540,16 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
   on interpreters without an import system); the functions call the Python-level methods
   after CPython's exact type checks. `PyContext_Enter/Exit` forward to the hooks the builtins
   `_contextvars` module provides (`context::set_context_hooks`).
+- **Execution contexts** (`x2exec.rs`, `cpython/x2exec.h`, ADR 0179): x2-specific functions
+  for greenlet-style C code, over `vm::exec`. `PyX2Exec_New` (an idle context, never NULL),
+  `PyX2Exec_Free` (NULL ignored; the running context is fatal; a no-op after teardown),
+  `PyX2Exec_Switch(save_into, restore_from)` (0/-1; `save_into` NULL ends and frees the
+  running context; the caller moves the C stack next), `PyX2Exec_SetStackCopy(ctx, origin,
+  copy, len)` (the heap copy of a C-stack slice spilled from `origin`; while `ctx` is suspended
+  the part from its saved driver floor up is scanned conservatively; needs no GIL), `PyX2Exec_GetFrame` (`gr_frame`: new reference, `None` when no
+  suspended frame), `PyX2Exec_GetContext(ctx, &out)` / `PyX2Exec_SetContext(ctx, context)`
+  (`ctx` NULL: the running execution; 1/0/-1 and 0/-1). The header is local to x2
+  (`capi/tools/sync.py` `LOCAL_FILES`) and included by `Python.h`.
 - **OS helpers** (`pyos.rs`): `PyOS_InterruptOccurred`, `PySignal_SetWakeupFd` and
   `PyOS_BeforeFork`/`AfterFork_*` forward to the `_signal`/`posix` hooks
   (`pyos::set_os_hooks`); without hooks they return 0/-1 or do nothing.

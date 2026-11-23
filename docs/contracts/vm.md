@@ -122,6 +122,29 @@ directly readable at their ABI offsets. See ADR 0173 and design §3.
 | `vm.is_main_thread()`, `vm.has_other_threads()`, `vm.thread_serial()`, `vm.main_thread_ident()`, `vm.is_thread_ident(u64)`, `vm.thread_dict()`, `vm.existing_thread_dict()`, `vm.add_thread_exit_hook(fn(&mut VmThread))` | Thread queries; the per-thread dict (`PyThreadState_GetDict`); cleanup every thread runs before it ends (`_thread` clears its `_local` dicts). |
 | `StateKey::is_per_thread()` | Keys named in `registry::PER_THREAD` (`contextvars.context`, `contextvars.capi_previous`, `traceback.live_frames`, `traceback.cont_frame_objects`, `import.lazy_resolving`) keep one value per thread. |
 
+**Execution contexts (`vm::exec`, ADR 0179).** A block can run several Python executions
+one at a time (greenlet): `exec::ExecContext` holds one suspended execution, and
+`exec::switch(vm, save_into, restore_from)` exchanges the *swap set* — the ABI thread's `pc`,
+`base`, `depth`, value-stack bounds and mark and both root lists
+(`Thread::exchange_execution`), `VmLocal`'s handled-exception top, driver floor,
+recording-suspension count and JIT stepping flag, and the per-thread `exec::CURRENT_CONTEXT`
+(`contextvars.context`). Everything else stays per thread, as in CPython's shared
+`PyThreadState`: the pending exception and `last_annotated`, the async exception, tracing, the
+thread dict, the other per-thread keys (one `traceback.live_frames` registry ordered by address
+serves every value stack of the block; `traceback::release_frame_object` ignores entries above
+the running stack's end), and the C API record. The thread's own execution is no context: an
+idle context takes it over as the save side of a switch and gives it back when restored; every
+other execution runs on its context's own value stack (`EXEC_STACK_BYTES`, 8 MiB, reserved
+when it starts), above its own bottom `ExcEntry`, starting at its creator's depth. A switch
+aborts a JIT or `--record` recording, starts a new thread-switch epoch (C API call marks) and
+makes a stepping tracer rebuild its shadow stack; it never touches the native stack, which the
+caller moves. `switch(vm, None, ctx)` ends the running context's execution (no frames left)
+and frees it; `exec::free` drops a suspended execution without unwinding, ending the liveness
+of its frame objects first (`traceback::detach_frame_objects`), as does a block leaving the
+registry for the contexts it orphans. `exec::frame` makes `gr_frame` (live frame object on the
+same block, a detached copy on another), `exec::context`/`set_context` read and write a
+suspended execution's `contextvars` context. Roots: gc.md "Suspended execution contexts".
+
 Safepoints hand the GIL over (`Thread::POLL_GIL`, §5.4): backward jumps, `SEND`, and
 entry-counter trips (`ENTER` reads no poll word; counters re-arm, so recursion-only code trips
 periodically and `hot::service` services the poll bits). Python signal handlers run on the main

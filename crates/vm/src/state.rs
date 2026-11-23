@@ -1013,8 +1013,11 @@ impl VmThread {
     /// # Safety
     /// `state` is registered here, not active, and no OS thread runs on it.
     pub unsafe fn unregister_thread(&mut self, state: NonNull<ThreadState>) -> Box<ThreadState> {
-        // SAFETY: caller contract.
-        unsafe { self.shared.get_mut().threads.unregister(state) }
+        // SAFETY: caller contract; the block's tables are disjoint from this runtime.
+        unsafe {
+            (*state.as_ptr()).detach_context_frames(&mut self.rt);
+            self.shared.get_mut().threads.unregister(state)
+        }
     }
 
     /// Whether the baseline tier may run: configured on and not excluded by a mode that
@@ -1116,6 +1119,9 @@ impl VmThread {
     /// Takes the running thread's `state` out of the registry, for its
     /// thread's end; the caller releases the GIL and then frees the state.
     pub fn retire_thread(&mut self, state: NonNull<ThreadState>) -> Box<ThreadState> {
+        // SAFETY: the running thread's registered block; its tables are disjoint from this
+        // runtime.
+        unsafe { (*state.as_ptr()).detach_context_frames(&mut self.rt) };
         self.shared.get_mut().threads.set_active(null_mut());
         // SAFETY: the state is registered here and no longer active.
         unsafe { self.shared.get_mut().threads.unregister(state) }
@@ -1239,20 +1245,26 @@ impl VmThread {
             })
     }
 
-    /// The running thread is about to release the GIL while other threads exist: a
-    /// recording in progress stops (docs/design/threads.md §7.3).
-    fn abort_recording_for_release(&mut self) {
+    /// Stops a JIT or `--record` recording in progress, for `reason`: the running thread is
+    /// about to release the GIL while other threads exist (docs/design/threads.md §7.3), or
+    /// to switch execution contexts (ADR 0179). A recording follows one execution.
+    pub(crate) fn abort_recording(&mut self, reason: &'static str) {
         if let Some(engine) = self.shared.get_mut().jit {
             // SAFETY: a registered engine lives as long as this interpreter; its methods take
             // `&self` and may be called with the interpreter borrowed (`jit_api` module docs).
             let engine = unsafe { engine.as_ref() };
             if engine.is_recording() {
-                engine.abort_recording(self, "GIL released");
+                engine.abort_recording(self, reason);
             }
         }
         if self.shared.get_mut().hot.recording() {
-            crate::record::abort(self, "GIL released");
+            crate::record::abort(self, reason);
         }
+    }
+
+    /// The running thread's registered block.
+    pub(crate) const fn thread_state(&self) -> *mut ThreadState {
+        self.state
     }
 
     /// Runs `blocking` with the GIL released, as CPython's `Py_BEGIN_ALLOW_THREADS` /
@@ -2862,7 +2874,7 @@ unsafe fn release(
     let state = NonNull::new(vm.state).expect("a running thread state");
     let others = vm.threads().several();
     if others {
-        vm.abort_recording_for_release();
+        vm.abort_recording("GIL released");
     }
     let forced = forced || (others && vm.config().thread_stress.is_some());
     // SAFETY: the running thread's state is registered; only its own thread writes
@@ -2959,7 +2971,8 @@ fn wake_parked(waiter: NonNull<ThreadState>) {
     word.wake_one();
 }
 
-/// Reports the stable value stacks and local roots of every attached or starting block.
+/// Reports the stable value stacks and local roots of every attached or starting block, and
+/// the execution contexts suspended on each (ADR 0179).
 ///
 /// # Safety
 /// The interpreter is live and collecting; parked ranges are frozen up to their stack bases.
@@ -2980,6 +2993,7 @@ unsafe fn report_threads(
             frame::report_stack(&raw mut (*vm).rt.th, roots, margin);
             (*vm).local.report(roots);
             roots.label(|_| format!("thread state {state:p}"));
+            (*state).report_contexts(roots, margin);
             let low = (*state).park_low;
             if state != active && low != 0 {
                 roots.conservative(low..(*state).stack_base);

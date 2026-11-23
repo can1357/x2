@@ -128,6 +128,15 @@ unsafe fn checked(
     }
 }
 
+/// The value of `op` when it is exactly a `contextvars.Context`, else `TypeError`.
+///
+/// # Safety
+/// `op` is a valid object.
+pub(crate) unsafe fn context_value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
+    // SAFETY: caller contract; the static's address.
+    unsafe { checked(rt, op, &raw mut PyContext_Type, "Context") }
+}
+
 /// Calls `object.<method>(*args)`.
 fn call_method(
     vm: &mut VmThread,

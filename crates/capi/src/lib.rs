@@ -60,6 +60,7 @@ pub mod dict;
 pub(crate) mod eval;
 pub mod fileobject;
 pub mod list;
+pub mod x2exec;
 pub mod mem;
 pub mod pyos;
 pub(crate) mod runtime;

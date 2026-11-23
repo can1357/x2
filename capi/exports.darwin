@@ -531,6 +531,13 @@ _PyLong_IsNegative
 _PyLong_IsPositive
 _PyLong_IsZero
 _PyLong_Type
+_PyX2Exec_Free
+_PyX2Exec_GetContext
+_PyX2Exec_GetFrame
+_PyX2Exec_New
+_PyX2Exec_SetContext
+_PyX2Exec_SetStackCopy
+_PyX2Exec_Switch
 _PyMap_Type
 _PyMapping_Check
 _PyMapping_GetItemString

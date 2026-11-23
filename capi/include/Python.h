@@ -134,6 +134,7 @@ __pragma(warning(disable: 4201))
 #include "codecs.h"
 #include "pythread.h"
 #include "cpython/context.h"
+#include "cpython/x2exec.h"     // x2: execution contexts (ADR 0179)
 #include "modsupport.h"
 #include "compile.h"
 #include "pythonrun.h"

@@ -11,7 +11,7 @@
 )]
 
 /// Addresses of every exported C API symbol.
-pub struct Keep(pub [*const (); 1350]);
+pub struct Keep(pub [*const (); 1357]);
 
 // SAFETY: the table only stores addresses; nothing is read or written through them.
 unsafe impl Sync for Keep {}
@@ -552,6 +552,13 @@ pub static KEEP: Keep = Keep([
     crate::long::PyLong_IsPositive as *const (),
     crate::long::PyLong_IsZero as *const (),
     (&raw const crate::types::builtin::PyLong_Type).cast::<()>(),
+    crate::x2exec::PyX2Exec_Free as *const (),
+    crate::x2exec::PyX2Exec_GetContext as *const (),
+    crate::x2exec::PyX2Exec_GetFrame as *const (),
+    crate::x2exec::PyX2Exec_New as *const (),
+    crate::x2exec::PyX2Exec_SetContext as *const (),
+    crate::x2exec::PyX2Exec_SetStackCopy as *const (),
+    crate::x2exec::PyX2Exec_Switch as *const (),
     (&raw const crate::types::builtin::PyMap_Type).cast::<()>(),
     crate::abstract_::PyMapping_Check as *const (),
     crate::abstract_::PyMapping_GetItemString as *const (),

@@ -4,6 +4,7 @@
 //! The interpreter's registry tracks these blocks; a GIL hand-off never moves their fields.
 
 use core::cell::{Cell, UnsafeCell};
+use core::mem::replace;
 use core::ptr::{self, NonNull, null, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::collections::{HashMap, VecDeque};
@@ -15,6 +16,7 @@ use std::thread;
 use abi::{FRAME_HEADER_SLOTS, Thread, Value};
 use gc::Roots;
 
+use crate::exec::ExecContext;
 use crate::gil::{self, Gil, WaitWord};
 use crate::stack::StackRegion;
 use crate::state::{ExcEntry, Interpreter, VmThread};
@@ -148,6 +150,12 @@ pub struct ThreadState {
     /// While parked: the lower end of the native-stack range a collection scans conservatively
     /// (the address of a `gc::NativeFloor` in a suspended frame); 0 when nothing is published.
     pub(crate) park_low: usize,
+    /// The execution context whose execution runs on this block (ADR 0179); null while the
+    /// thread's own execution runs.
+    pub(crate) exec_running: *mut ExecContext,
+    /// The newest execution context suspended on this block, null when none; the others
+    /// follow through their links. Every collection scans them.
+    pub(crate) exec_suspended: *mut ExecContext,
 }
 
 impl ThreadState {
@@ -179,6 +187,8 @@ impl ThreadState {
             ident: AtomicU64::new(0),
             native_id: 0,
             park_low: 0,
+            exec_running: null_mut(),
+            exec_suspended: null_mut(),
         });
         // SAFETY: the fresh box is placed, and only this constructor can access it.
         unsafe { VmThread::link_context(state.context.get(), &raw mut *state) };
@@ -279,6 +289,76 @@ impl ThreadState {
         roots.values(&self.boot);
         roots.value(self.dict);
         roots.values(&self.states);
+    }
+
+    /// Reports what the execution contexts of this block hold (ADR 0179): every suspended
+    /// one's value stack, saved fields and spilled native-stack copy, and the bottom
+    /// handled-exception entry of the running one. `margin` is
+    /// [`crate::frame::report_stack`]'s.
+    ///
+    /// # Safety
+    /// The block is registered and a collection is reporting roots: nothing runs on it.
+    pub(crate) unsafe fn report_contexts(&self, roots: &mut Roots<'_>, margin: usize) {
+        if !self.exec_running.is_null() {
+            // SAFETY: the running context stays live while it runs (caller contract).
+            roots.value(unsafe { (*self.exec_running).bottom_handled() });
+        }
+        let mut context = self.exec_suspended;
+        while !context.is_null() {
+            // SAFETY: linked contexts stay live and suspended while linked.
+            unsafe {
+                (*context).report(roots, margin);
+                context = (*context).next_suspended();
+            }
+        }
+    }
+
+    /// Ends the liveness of the frame objects of the frames this block's execution contexts
+    /// still hold (ADR 0179), before the block leaves the registry and orphans them: those
+    /// frames never run again, and their value stacks are unmapped when their owners free
+    /// the contexts.
+    ///
+    /// # Safety
+    /// Under the GIL, with the block registered; `rt` is the interpreter's running runtime.
+    pub(crate) unsafe fn detach_context_frames(&mut self, rt: &mut objects::Rt) {
+        let mut context = self.exec_suspended;
+        while !context.is_null() {
+            // SAFETY: linked contexts stay live while linked (caller contract).
+            unsafe {
+                if let Some(range) = (*context).own_stack() {
+                    crate::traceback::detach_frame_objects(rt, &mut self.states, range);
+                }
+                context = (*context).next_suspended();
+            }
+        }
+        if !self.exec_running.is_null() {
+            // SAFETY: as above.
+            if let Some(range) = unsafe { (*self.exec_running).own_stack() } {
+                crate::traceback::detach_frame_objects(rt, &mut self.states, range);
+            }
+        }
+    }
+
+    /// Detaches every execution context of this block, which leaves the registry (its thread
+    /// ended): they cannot run again, and their owners free them later.
+    ///
+    /// # Safety
+    /// Under the GIL; the contexts linked here are live.
+    unsafe fn orphan_contexts(&mut self) {
+        let mut context = replace(&mut self.exec_suspended, null_mut());
+        while !context.is_null() {
+            // SAFETY: caller contract.
+            unsafe {
+                let next = (*context).next_suspended();
+                (*context).orphan();
+                context = next;
+            }
+        }
+        let running = replace(&mut self.exec_running, null_mut());
+        if !running.is_null() {
+            // SAFETY: caller contract.
+            unsafe { (*running).orphan() };
+        }
     }
 }
 
@@ -528,7 +608,7 @@ fn current_native_id() -> u64 {
 /// A thread for `stack` with no frame running. The bottom frame is a sentinel: four zero
 /// header words (floats to the scanner) and no function, so its top is its base and the first
 /// real frame goes right above it.
-const fn fresh_thread(stack: &StackRegion) -> Thread {
+pub(crate) const fn fresh_thread(stack: &StackRegion) -> Thread {
     let mut th = Thread::new(stack.start(), stack.end());
     // SAFETY: the region holds far more than four slots.
     th.base = unsafe { stack.start().add(FRAME_HEADER_SLOTS) };
@@ -599,6 +679,12 @@ impl Threads {
         self.epoch
     }
 
+    /// Starts a new epoch for work scoped to one execution of the GIL holder: the running
+    /// thread switched execution contexts (ADR 0179), as a change of active block does.
+    pub(crate) const fn advance_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// Links `state` at the head: it is scanned by every collection from now on, and owned by
     /// the registry until [`Self::unregister`] or the interpreter's end.
     pub fn register(&mut self, state: Box<ThreadState>) -> NonNull<ThreadState> {
@@ -639,6 +725,7 @@ impl Threads {
             if !next.is_null() {
                 (*next).prev = prev;
             }
+            (*state.as_ptr()).orphan_contexts();
             ThreadReaders::synchronize();
             (*state.as_ptr()).prev = null_mut();
             Box::from_raw(state.as_ptr())
@@ -664,6 +751,7 @@ impl Drop for Threads {
             unsafe {
                 let next = (*state).next();
                 if state == active || (*state).kind == ThreadKind::Main || (*state).ident() == 0 {
+                    (*state).orphan_contexts();
                     drop(Box::from_raw(state));
                 }
                 state = next;
