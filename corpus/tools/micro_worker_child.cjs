@@ -15,9 +15,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { createRequire, stripTypeScriptTypes } = require("node:module");
 
-const [descriptor, length, metric, , file, ...args] = process.argv.slice(2);
+const [descriptor, metric] = process.argv.slice(2);
 const fd = Number(descriptor);
-const typescript = /\.[cm]?ts$/i.test(file);
 const WRAPPER = ["exports", "require", "module", "__filename", "__dirname"];
 const clock = metric === "cpu"
   ? () => { const { user, system } = process.cpuUsage(); return BigInt(user + system) * 1000n; }
@@ -35,22 +34,37 @@ function read(size) {
   return buffer.subarray(0, filled);
 }
 
-const source = read(Number(length));
-if (source.length !== Number(length)) throw new Error("incomplete benchmark source");
-const text = source.toString("utf8");
-const argv = [process.argv[0], file, ...args];
-const cwd = process.cwd();
+const node = process.argv[0];
+const baselineEnv = { ...process.env };
+const baselineCwd = process.cwd();
+const baselineArgv = process.argv.slice();
 let running = null; // [start, compiled] of the run whose event loop has not drained yet
 let requests = 0; // requests served, naming each compiled text apart from the cached ones
 
 /** Wait for the next request, then compile and start one run; returns at end of requests. */
 function serve() {
-  if (read(1).length === 0) return;
-  process.argv = argv.slice();
+  const header = read(8);
+  if (header.length === 0) return;
+  if (header.length !== 8) throw new Error("incomplete benchmark metadata length");
+  const metadataLength = Number(header.readBigUInt64BE());
+  const metadata = read(metadataLength);
+  if (metadata.length !== metadataLength) throw new Error("incomplete benchmark metadata");
+  const { path: file, args, cwd, env } = JSON.parse(metadata.toString("utf8"));
+  const sourceHeader = read(8);
+  if (sourceHeader.length !== 8) throw new Error("incomplete benchmark source length");
+  const sourceLength = Number(sourceHeader.readBigUInt64BE());
+  const source = read(sourceLength);
+  if (source.length !== sourceLength) throw new Error("incomplete benchmark source");
+
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, baselineEnv, env);
+  process.chdir(baselineCwd);
+  process.argv = baselineArgv.slice();
   process.chdir(cwd);
-  const unique = `${text}\n// micro_worker request ${++requests}\n`;
+  process.argv = [node, file, ...args];
+  const unique = `${source.toString("utf8")}\n// micro_worker request ${++requests}\n`;
   const start = clock();
-  const body = vm.compileFunction(typescript ? stripTypeScriptTypes(unique) : unique, WRAPPER, { filename: file });
+  const body = vm.compileFunction(/\.[cm]?ts$/i.test(file) ? stripTypeScriptTypes(unique) : unique, WRAPPER, { filename: file });
   const compiled = clock();
   running = [start, compiled];
   const module = { exports: {} };

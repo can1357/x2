@@ -10,6 +10,9 @@ nor probes or writes a code cache (``.pyc``), so the result does not depend on t
 """
 
 import builtins
+import json
+import multiprocessing
+import os
 import posix
 import sys
 import time
@@ -72,39 +75,80 @@ def measure(source, path, clock, ts):
 
 
 def serve():
-    """Read the source once, then return two nanosecond counters per sample on the control FD."""
-    _, descriptor, length, metric, start_method, path, *args = sys.argv
-    fd, size = int(descriptor), int(length)
+    """Read framed programs and return two nanosecond counters per request."""
+    _, descriptor, metric = sys.argv
+    fd = int(descriptor)
     posix.set_inheritable(fd, False)
-    if start_method:
-        import multiprocessing
-        multiprocessing.set_start_method(start_method)
     clock = time.process_time_ns if metric == "cpu" else time.perf_counter_ns
-    ts = ts_runtime() if path.lower().endswith(TS_SUFFIXES) else None
-    search_path = [path.rpartition("/")[0] or "/", *sys.path[1:]]
-    argv = [path, *args]
-    orig_argv = [*sys.orig_argv[:-len(sys.argv)], *argv]
-    cwd = posix.getcwd()
+    base_path = sys.path.copy()
+    environ = os.environ
+    base_env = environ.copy()
+    base_start_method = multiprocessing.get_start_method(allow_none=True)
+    orig_argv_prefix = sys.orig_argv[:-len(sys.argv)]
     stdio = sys.stdin, sys.stdout, sys.stderr
     worker_main = sys.modules["__main__"]
+    ts = None
+
+    def read_exact(stream, size):
+        data = stream.read(size)
+        if len(data) != size:
+            raise EOFError("incomplete benchmark request")
+        return data
+
     with open(fd, "rb", closefd=False) as requests, open(fd, "wb") as replies:
-        source = requests.read(size)
-        if len(source) != size:
-            raise EOFError("incomplete benchmark source")
-        while requests.read(1):
-            sys.argv = argv.copy()
-            sys.orig_argv = orig_argv.copy()
-            sys.path = search_path.copy()
-            sys.stdin, sys.stdout, sys.stderr = stdio
-            posix.chdir(cwd)
-            parse_ns, eval_ns = measure(source, path, clock, ts)
-            sys.modules["__main__"] = worker_main
-            # Flush the real output descriptors even if the program replaced sys.stdout/stderr.
-            for stream in (*stdio[1:], sys.stdout, sys.stderr):
-                if stream is not None and not getattr(stream, "closed", False):
-                    stream.flush()
-            replies.write(parse_ns.to_bytes(8, "big") + eval_ns.to_bytes(8, "big"))
-            replies.flush()
+        while True:
+            header = requests.read(8)
+            if not header:
+                break
+            if len(header) != 8:
+                raise EOFError("incomplete benchmark request")
+            metadata = json.loads(read_exact(requests, int.from_bytes(header, "big")))
+            source_size = int.from_bytes(read_exact(requests, 8), "big")
+            source = read_exact(requests, source_size)
+
+            pid = os.fork() if metadata.get("fresh_worker", False) else None
+            if pid:
+                _, status = os.waitpid(pid, 0)
+                if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                    raise RuntimeError(f"benchmark worker failed with status {status}")
+                continue
+            try:
+                path = metadata["path"]
+                argv = [path, *metadata["args"]]
+                sys.argv = argv
+                sys.orig_argv = [*orig_argv_prefix, *argv]
+                sys.path = [path.rpartition("/")[0] or "/", *base_path[1:]]
+                sys.stdin, sys.stdout, sys.stderr = stdio
+                os.environ = environ
+                environ.clear()
+                environ.update(base_env)
+                environ.update(metadata["env"])
+                posix.chdir(metadata["cwd"])
+                multiprocessing.set_start_method(
+                    "fork" if metadata["fork_workers"] else base_start_method, force=True
+                )
+                if path.lower().endswith(TS_SUFFIXES):
+                    if ts is None:
+                        ts = ts_runtime()
+                    runtime = ts
+                else:
+                    runtime = None
+                parse_ns, eval_ns = measure(source, path, clock, runtime)
+                sys.modules["__main__"] = worker_main
+                # Flush real output descriptors even if the program replaced sys.stdout/stderr.
+                for stream in (*stdio[1:], sys.stdout, sys.stderr):
+                    if stream is not None and not getattr(stream, "closed", False):
+                        stream.flush()
+                replies.write(parse_ns.to_bytes(8, "big") + eval_ns.to_bytes(8, "big"))
+                replies.flush()
+            except BaseException:
+                if pid == 0:
+                    import traceback
+                    traceback.print_exc(file=stdio[2])
+                    os._exit(1)
+                raise
+            if pid == 0:
+                os._exit(0)
 
 
 if __name__ == "__main__":

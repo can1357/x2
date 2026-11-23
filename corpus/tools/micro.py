@@ -23,7 +23,7 @@ every language as ``x2 FILE`` does. With several languages, rows are grouped
 by language and named with its suffix (``call.py``, ``call.js``), and each language gets its own
 ``frontend`` and ``geomean`` rows: a summary never mixes two references.
 
-For each program, one worker per implementation receives the source bytes. After a correctness
+One worker per implementation receives each program’s source bytes. After a correctness
 check, the workers take turns compiling and executing the source ``--runs`` more times (one with
 ``--fast``: quicker, less precise), each time in a fresh ``__main__`` namespace (a fresh module
 function under node). Each worker times compilation (parse + bytecode compilation of the source
@@ -34,10 +34,9 @@ time. The ``frontend`` row sums the best compilation times across programs; its 
 those totals. The geometric mean compares execution alone. Both phases default to process CPU time;
 ``--metric wall`` uses elapsed time. Neither clock includes interpreter startup or worker IPC.
 
-Every sample must succeed and print exactly the checking oracle's stdout. A changed x2 binary
-(mtime, inode or size) stops the session. Workers are discarded between programs; imports may
-already be warm on repeated runs of the same program. PLB's HTTP server gets a fresh worker each
-time because its daemon thread keeps listening after execution returns.
+Every sample must succeed and print exactly the checking oracle's stdout. Workers persist across
+programs, so imports may already be warm. PLB's HTTP server runs in a forked child each time
+because its daemon thread keeps listening after execution returns.
 
 On a terminal the table fits its bars to the available width and follows the active program
 on short screens. The final table includes every program. Piped output prints results as
@@ -548,8 +547,8 @@ def local_programs(names: list[str], langs: list[str]) -> list[Program]:
     return selected
 
 
-def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float) -> str | None:
-    """Check and sample one program, returning the binary-change diagnostic if timing must stop."""
+def measure_row(board: Board, row: Row, workers: dict[tuple[int, str], Worker | WorkerError], timeout: float) -> None:
+    """Check and sample one program using the session workers."""
     program = row.program
     try:
         source = program.path.read_bytes()
@@ -561,72 +560,73 @@ def measure_row(board: Board, row: Row, watch: bench.BinaryWatch, timeout: float
                     cell.error = "skipped"
         return None
     expected: bytes | None = None
-    workers: dict[int, Worker] = {}
-    with ExitStack() as stack:
-        for lap in range(1 + board.runs):
-            for column, impl in enumerate(board.impls):
-                cell = row.cells[column]
-                if cell.error or not board.applies(program.lang, column):
-                    continue
-                node_jitless = (column < board.first_x2 and board.oracle_modes[column]
-                                and REFERENCE[program.lang] == "node")
-                who = REFERENCE[program.lang] if impl.is_oracle else impl.label
-                if node_jitless:
-                    who += " --jitless"
-                with board.lock:
-                    row.active = column
-                try:
-                    worker = workers.get(column)
-                    if worker is None:
-                        worker = Worker(impl, program, source, board.metric, node_jitless=node_jitless)
-                        if not program.fresh_worker:
-                            workers[column] = stack.enter_context(worker)
-                    if program.fresh_worker:
-                        with worker:
-                            got = worker.sample(timeout)
-                    else:
-                        got = worker.sample(timeout)
-                except (WorkerError, OSError) as error:
-                    short = error.short if isinstance(error, WorkerError) else "worker"
-                    with board.lock:
-                        board.fail(row, column, short, f"{program.name} [{who}]: {error}")
-                else:
-                    with board.lock:
-                        if expected is None:
-                            expected = got.stdout
-                        elif got.stdout != expected:
-                            board.fail(row, column, "differs", f"{program.name} [{who}]: "
-                                       f"printed {got.stdout[:200]!r}, expected {expected[:200]!r}")
-                        elif lap:
-                            cell.record(got)
-                if swapped := watch.changed():
-                    return swapped
-                if expected is None:  # Without a successful oracle check no sample can be validated.
-                    with board.lock:
-                        for i, other in enumerate(row.cells[1:], 1):
-                            if board.applies(program.lang, i):
-                                other.error = "skipped"
-                    return None
+    for lap in range(1 + board.runs):
+        for column, impl in enumerate(board.impls):
+            cell = row.cells[column]
+            if cell.error or not board.applies(program.lang, column):
+                continue
+            node_jitless = (column < board.first_x2 and board.oracle_modes[column]
+                            and REFERENCE[program.lang] == "node")
+            who = REFERENCE[program.lang] if impl.is_oracle else impl.label
+            if node_jitless:
+                who += " --jitless"
             with board.lock:
-                row.checked = True
+                row.active = column
+            try:
+                key = (column, REFERENCE[program.lang] if impl.is_oracle else "x2")
+                worker = workers[key]
+                if isinstance(worker, WorkerError):
+                    raise worker
+                got = worker.sample(program, source, timeout)
+            except (WorkerError, OSError) as error:
+                short = error.short if isinstance(error, WorkerError) else "worker"
+                with board.lock:
+                    board.fail(row, column, short, f"{program.name} [{who}]: {error}")
+            else:
+                with board.lock:
+                    if expected is None:
+                        expected = got.stdout
+                    elif got.stdout != expected:
+                        board.fail(row, column, "differs", f"{program.name} [{who}]: "
+                                   f"printed {got.stdout[:200]!r}, expected {expected[:200]!r}")
+                    elif lap:
+                        cell.record(got)
+            if expected is None:  # Without a successful oracle check no sample can be validated.
+                with board.lock:
+                    for i, other in enumerate(row.cells[1:], 1):
+                        if board.applies(program.lang, i):
+                            other.error = "skipped"
+                return None
+        with board.lock:
+            row.checked = True
     return None
 
 
 def run(board: Board, display: Display, timeout: float) -> None:
-    """Run programs in order, releasing each one's workers before starting the next."""
-    watch = bench.BinaryWatch(board.impls)
-    for index, row in enumerate(board.rows):
-        swapped = measure_row(board, row, watch, timeout)
-        with board.lock:
-            row.active, row.done = None, True
-            if swapped:
-                for rest in board.rows[index:]:
-                    for cell in rest.cells[board.first_x2:]:
-                        cell.error = cell.error or "swapped"
-                board.problems.append(swapped)
-        display.finished(row)
-        if swapped:
-            return
+    """Start each interpreter once, then run all programs through those workers."""
+    workers: dict[tuple[int, str], Worker | WorkerError] = {}
+    with ExitStack() as stack:
+        for row in board.rows:
+            for column, impl in enumerate(board.impls):
+                if not board.applies(row.program.lang, column):
+                    continue
+                reference = REFERENCE[row.program.lang] if impl.is_oracle else "x2"
+                key = (column, reference)
+                if key in workers:
+                    continue
+                try:
+                    worker = Worker(impl, row.program, board.metric,
+                                    node_jitless=impl.is_oracle and board.oracle_modes[column]
+                                    and reference == "node")
+                    workers[key] = stack.enter_context(worker)
+                except (WorkerError, OSError) as error:
+                    workers[key] = (error if isinstance(error, WorkerError)
+                                    else WorkerError("worker error", str(error)))
+        for row in board.rows:
+            measure_row(board, row, workers, timeout)
+            with board.lock:
+                row.active, row.done = None, True
+            display.finished(row)
 
 
 def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, metric: str,

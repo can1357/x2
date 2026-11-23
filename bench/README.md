@@ -90,7 +90,7 @@ published Linux run; use `--metric=wall` so the timing reflects child-process wo
 
 How it measures:
 
-1. For each program, one worker per implementation receives the same source bytes. Its first run
+1. Each persistent worker receives the same source bytes for each program. Its first run
    is a check, not a sample. Every check and timed run must succeed and match the checking
    CPython (or node) worker's stdout byte for byte.
 2. Workers take turns for `--runs` rounds (default 7; 1 with `--fast`). Each sample times
@@ -98,8 +98,8 @@ How it measures:
    compiling the file, node's `vm.compileFunction`; node's run lasts until its event loop
    drains). **Frontend** includes source decoding, parsing and bytecode
    compilation, not just building an AST. **Eval** runs that newly compiled code in a fresh `__main__`
-   namespace. Within a row the interpreter and imported modules stay warm; the next program gets
-   new workers. PLB's HTTP server gets a fresh worker every time to stop the previous listener.
+   namespace. The interpreter and imported modules stay warm across programs. PLB's HTTP server
+   runs in a forked child each time to stop the previous listener.
 3. Each program row shows its best **eval** time. The single **frontend** row sums each program's
    best parse+compile time per runtime. It updates as programs finish; `×` on that row compares
    the CPython total to the x2 total over the same programs. A missing sample makes that runtime's

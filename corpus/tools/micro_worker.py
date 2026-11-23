@@ -1,5 +1,6 @@
-"""Drive one persistent interpreter per micro-benchmark program and implementation."""
+"""Drive persistent interpreters for micro-benchmark implementations."""
 
+import json
 import os
 import shutil
 import signal
@@ -81,13 +82,12 @@ class WorkerError(Exception):
 
 
 class Worker:
-    """A row-local worker; only its first request transfers the source bytes."""
+    """A persistent worker for one implementation and reference interpreter."""
 
-    def __init__(self, impl: bench.Impl, program: Program, source: bytes, metric: str,
+    def __init__(self, impl: bench.Impl, program: Program, metric: str,
                  node_jitless: bool = False) -> None:
         self.impl = impl
         self.program = program
-        self.source: bytes | None = source
         self.metric = metric
         self.node_jitless = node_jitless
         self.resources = ExitStack()
@@ -100,14 +100,9 @@ class Worker:
             with child:
                 self.control = self.resources.enter_context(parent)
                 fd = child.fileno()
-                assert self.source is not None
-                program = self.program
-                start_method = "fork" if program.fork_workers else ""
-                cmd = [*self.interpreter(), str(fd), str(len(self.source)), self.metric,
-                       start_method, str(program.path.resolve()), *program.args]
+                cmd = [*self.interpreter(), str(fd), self.metric]
                 env = oracle.child_env()
-                env.update(program.env)
-                self.proc = subprocess.Popen(cmd, cwd=program.cwd, env=env,
+                self.proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=env,
                                              stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
                                              pass_fds=(fd,), start_new_session=True)
                 self.resources.callback(self._stop)
@@ -140,7 +135,7 @@ class Worker:
     def __exit__(self, *exc) -> None:
         self.resources.close()
 
-    def _exchange(self, deadline: float) -> tuple[int, int]:
+    def _exchange(self, program: Program, source: bytes, deadline: float) -> tuple[int, int]:
         def remaining() -> float:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -148,12 +143,14 @@ class Worker:
             return left
 
         try:
-            if self.source is not None:
-                self.control.settimeout(remaining())
-                self.control.sendall(self.source)
-                self.source = None
+            metadata = json.dumps({"path": str(program.path.resolve()), "args": program.args,
+                                   "cwd": str(program.cwd.resolve()), "env": program.env,
+                                   "fork_workers": program.fork_workers,
+                                   "fresh_worker": program.fresh_worker}).encode()
             self.control.settimeout(remaining())
-            self.control.sendall(b"R")
+            self.control.sendall(len(metadata).to_bytes(8, "big") + metadata)
+            self.control.settimeout(remaining())
+            self.control.sendall(len(source).to_bytes(8, "big") + source)
             reply = bytearray()
             while len(reply) < TIMINGS.size:
                 self.control.settimeout(remaining())
@@ -169,10 +166,10 @@ class Worker:
             raise WorkerError(f"exit {status}", f"worker exited {status} without timings" +
                               (f": {tail}" if tail else "")) from None
 
-    def sample(self, timeout: float) -> Sample:
-        """Run the cached source once, bounding startup, execution and the protocol exchange."""
+    def sample(self, program: Program, source: bytes, timeout: float) -> Sample:
+        """Run a source once, bounding execution and the protocol exchange."""
         try:
-            parse_ns, eval_ns = self._exchange(time.monotonic() + timeout)
+            parse_ns, eval_ns = self._exchange(program, source, time.monotonic() + timeout)
             self.stdout.seek(0)
             output = self.stdout.read(os.fstat(self.stdout.fileno()).st_size)
             # The child flushed both streams before replying and is awaiting its next command.
