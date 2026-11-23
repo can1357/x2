@@ -281,6 +281,12 @@ fn compare_operand(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
     Ok((!n.is_nan()).then_some(Value::from_f64(n)))
 }
 
+/// Executes a binary arithmetic or bitwise `JS_OP_*` on guarded BigInt operands
+/// without coercing either operand.
+pub fn js_bigint_binary(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
+    arithmetic(rt, op, integer(a), integer(b))
+}
+
 pub(super) fn arithmetic(
     rt: &mut Rt,
     op: u32,

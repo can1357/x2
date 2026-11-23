@@ -10,6 +10,8 @@
 //! - The 32-bit bitwise operators widen to `i64` (`CONV int.i64`, or the pure `js_to_int32`
 //!   helper of a float), operate on `i64` and truncate through `i32`/`u32`: no call, no
 //!   overflow exit.
+//! - BigInt arithmetic and bitwise operations guard the primitive type and call the
+//!   exact integer kernels without coercion.
 //! - Comparisons of numbers guard the observed outcome (unordered compares keep `NaN` right);
 //!   strict and abstract (in)equality of other primitives and objects is settled by the
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
@@ -36,7 +38,7 @@ use compiler::opflags::{
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Gc, Type};
+use objects::{Gc, Type, int};
 use vm::function::Function;
 use vm::generator::AnyGen;
 use vm::js_runtime::{self, typed_array};
@@ -406,6 +408,11 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.set(insn.a, r);
             Ok(())
         }
+        JS_OP_ADD..=JS_OP_SHR if int::js_object(vx).is_some() && int::js_object(vy).is_some() => {
+            let r = bigint_arithmetic(rec, op, x, y)?;
+            rec.set(insn.a, r);
+            Ok(())
+        }
         JS_OP_IN => property_in(rec, insn, x, y),
         JS_OP_INSTANCEOF => instanceof(rec, insn, x, y),
         JS_OP_SEQ..=JS_OP_GE => match compare(rec, op, x, y)? {
@@ -418,6 +425,24 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         },
         _ => generic::callg(rec, insn),
     }
+}
+
+/// A boxed BigInt operation. The helper preserves exact precision and raises JS errors.
+fn bigint_arithmetic(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<IrRef> {
+    let ty = vm(rec)
+        .registered_type(&js_runtime::JS_BIGINT_TYPE)
+        .ok_or(Abort("unregistered JS BigInt type"))?;
+    let mut boxed_bigint = |operand: Operand| -> RecResult<IrRef> {
+        let r = operand.load(rec)?;
+        // An OBJ tag alone also admits unrelated objects. Constants are already exact.
+        if operand.constant.is_none() {
+            access::guard_type_is(rec, r, ty)?;
+        }
+        rec.boxed(r)
+    };
+    let (x, y) = (boxed_bigint(x)?, boxed_bigint(y)?);
+    let op = helpers::ir_ok(rec.ir().k32(IrType::I32, op))?;
+    helpers::call(rec, helpers::JS_BIGINT_BINARY, &[x, y, op])
 }
 
 /// `x op y` for `+ - * / % **` on numbers. Floats, including wide JS integers, keep their

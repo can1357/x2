@@ -78,6 +78,7 @@ use objects::{
 };
 
 pub(crate) use arguments::original_arguments;
+pub use bigint::js_bigint_binary;
 pub(crate) use host::on_thread_exit;
 pub use ops_helpers::{
     canonical_index, instance_of_function_fast, instance_of_type, set_index,

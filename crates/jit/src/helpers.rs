@@ -56,7 +56,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = EXC_PENDING.0 as usize + 1;
+const CORE_COUNT: usize = JS_BIGINT_BINARY.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -601,6 +601,8 @@ pub const STR_PLAN_WRITE: CallId = CallId(128);
 /// `None`: after a typed native call that may run callbacks ([`typed`]), the `ERRCHK` that
 /// raises out of the call an exception a callback left pending.
 pub const EXC_PENDING: CallId = CallId(129);
+/// Exact JS BigInt arithmetic or bitwise operation on two guarded BigInts.
+pub const JS_BIGINT_BINARY: CallId = CallId(130);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -714,6 +716,17 @@ unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     to_abi(vm::js_runtime::js_to_string(rt, v))
+}
+
+/// [`JS_BIGINT_BINARY`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `a` and `b` are
+/// live JS BigInts, and `op` is an arithmetic or bitwise `JS_OP_*` selector.
+unsafe extern "C" fn js_bigint_binary(th: *mut Thread, a: Value, b: Value, op: u32) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    to_abi(vm::js_runtime::js_bigint_binary(rt, op, a, b))
 }
 
 /// The common Python and VM helpers in ABI order.
@@ -1640,6 +1653,13 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             &[TH],
             IrType::VAL,
             Effects::LOAD.with(Effects::RAISE),
+        ),
+        entry(
+            "js_bigint_binary",
+            js_bigint_binary as *const () as usize,
+            &[TH, VL, VL, ArgKind::I32],
+            IrType::VAL,
+            ALLOC_RAISE,
         ),
     ]
 }
@@ -4394,6 +4414,7 @@ mod tests {
             (LIST_REPEAT, "list_repeat"),
             (STR_PLAN_WRITE, "str_plan_write"),
             (EXC_PENDING, "exc_pending"),
+            (JS_BIGINT_BINARY, "js_bigint_binary"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {
