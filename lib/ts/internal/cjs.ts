@@ -5,8 +5,9 @@
 // A CommonJS file's code binds its wrapper names itself: its prologue calls `wrapperArgs`
 // (crates/vm/src/js_runtime/commonjs.rs). `Module#load` evaluates a file through the
 // `internal:modules` natives: `run(filename)` runs a CommonJS file, whose prologue claims
-// `pending`, or imports an ES module and returns its namespace; `builtin(id)` is the
-// exports of the built-in library module `node:<id>`, `has(id)` whether it exists.
+// `pending`, or imports an ES module and returns its namespace; `builtin(specifier)` is the
+// exports of the built-in library module `specifier` (`node:fs`, `bun:ffi`), `has(specifier)`
+// whether it exists.
 //
 // Not supported: `.node` addons, package `"imports"` and `"exports"` subpath patterns,
 // `NODE_PATH` and the global folders.
@@ -36,9 +37,10 @@ export const builtinModules: string[] = [
 
 const builtinIds = new Set(builtinModules);
 
-/** Whether `id` names a built-in module (`fs`, `node:fs`, `node:test`, but not `test`). */
+/** Whether `id` names a built-in module (`fs`, `node:fs`, `node:test`, `bun:ffi`, but not `test`). */
 export function isBuiltin(id: string): boolean {
 	if (typeof id !== "string") return false;
+	if (id.startsWith("bun:")) return natives.has(id);
 	if (id.startsWith("node:")) {
 		const bare = id.slice(5);
 		return builtinIds.has(bare) || builtinIds.has(id);
@@ -46,12 +48,12 @@ export function isBuiltin(id: string): boolean {
 	return builtinIds.has(id);
 }
 
-/** The exports of built-in module `id` (without `node:`). */
+/** The exports of built-in Node module `id` (without `node:`). */
 function loadBuiltin(id: string): Dynamic {
-	if (!natives.has(id)) {
+	if (!natives.has(`node:${id}`)) {
 		throw codedError("ERR_UNKNOWN_BUILTIN_MODULE", `No such built-in module: node:${id}`);
 	}
-	return natives.builtin(id);
+	return natives.builtin(`node:${id}`);
 }
 
 /** The module whose file `Module#load` is running, until the file's prologue claims it. */
@@ -342,6 +344,7 @@ export class Module {
 	/** `require(request)` from `parent`: a built-in module's or a file's exports. */
 	static _load(request: string, parent?: Module | null): Dynamic {
 		if (request.startsWith("node:")) return loadBuiltin(request.slice(5));
+		if (request.startsWith("bun:") && natives.has(request)) return natives.builtin(request);
 		if (isBuiltin(request)) return loadBuiltin(request);
 		return loadFile(Module._resolveFilename(request, parent), parent);
 	}
@@ -349,7 +352,7 @@ export class Module {
 	/** The canonical file `request` names from `parent`, or the id of a built-in module. */
 	static _resolveFilename(request: string, parent?: Module | null): string {
 		if (request.startsWith("node:")) {
-			if (!natives.has(request.slice(5))) {
+			if (!natives.has(request)) {
 				throw codedError("ERR_UNKNOWN_BUILTIN_MODULE", `No such built-in module: ${request}`);
 			}
 			return request;

@@ -34,8 +34,11 @@ pub fn build(root: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> 
 
     let library = root.join("lib/ts");
     let mut modules = Vec::new();
-    for package in ["node", "internal"] {
+    for package in ["bun", "internal", "node"] {
         let package_dir = library.join(package);
+        if !package_dir.is_dir() {
+            continue;
+        }
         let mut pending = vec![package_dir.clone()];
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(dir)? {

@@ -91,7 +91,7 @@ pub(super) fn bind(vm: &mut VmThread, filename: Value) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// The natives of `internal:modules`: `run(filename)`, `builtin(id)` and `has(id)`.
+/// The natives of `internal:modules`: `run(filename)`, `builtin(specifier)` and `has(specifier)`.
 ///
 /// # Errors
 /// Allocation failures.
@@ -132,24 +132,24 @@ fn run(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// `builtin(id)`: the `default` export of the built-in library module `node:<id>`, what
-/// `require(id)` returns.
+/// `builtin(specifier)`: the `default` export of the built-in library module `specifier`
+/// (`node:fs`, `bun:ffi`), what `require` returns for it.
 fn builtin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let Some(id) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
-        return Err(type_error(rt, "builtin() needs a module id"));
+    let Some(specifier) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
+        return Err(type_error(rt, "builtin() needs a module specifier"));
     };
     let vm = vm_of(rt);
-    let module = library::load(vm, &format!("node:{id}"))?;
+    let module = library::load(vm, &specifier)?;
     let key = name(&mut vm.rt, "default")?;
     attribute::getattr(&mut vm.rt, module, key)
 }
 
-/// `has(id)`: whether the library has the built-in module `node:<id>`.
+/// `has(specifier)`: whether the library has the built-in module `specifier`.
 fn has(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let Some(id) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
+    let Some(specifier) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
         return Ok(Value::FALSE);
     };
-    Ok(Value::from_bool(library::contains(&format!("node:{id}"))))
+    Ok(Value::from_bool(library::contains(&specifier)))
 }
 
 /// Fills `namespace`, a module importing the CommonJS file at `filename`, from that file's

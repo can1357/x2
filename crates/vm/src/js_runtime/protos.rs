@@ -1254,16 +1254,25 @@ pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
         }
         return Ok(out.value(rt));
     }
+    // Match slice's representation for strings stored as individual UTF-16 units.
+    let stored_as_units = string::unit_width(this) <= 2;
+    let part = |rt: &mut Rt, start, end| {
+        if stored_as_units {
+            string::substring(rt, this, start, end)
+        } else {
+            from_utf16(rt, &units[start..end])
+        }
+    };
     let mut start = 0;
     while let Some(found) = find_units(&units, &needle, start) {
-        let piece = from_utf16(rt, &units[start..found])?;
+        let piece = part(rt, start, found)?;
         list::append(rt, out, piece)?;
         if list::len(out) >= limit {
             return Ok(out.value(rt));
         }
         start = found + needle.len();
     }
-    let piece = from_utf16(rt, &units[start..])?;
+    let piece = part(rt, start, units.len())?;
     list::append(rt, out, piece)?;
     Ok(out.value(rt))
 }

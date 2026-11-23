@@ -13,7 +13,7 @@ use crate::{VmThread, import, module};
 
 use super::{finish_module_evaluation, new_str};
 
-/// Module code, indexed by exact `node:` or `internal:` specifier.
+/// Module code, indexed by exact `bun:`, `node:` or `internal:` specifier.
 static LIBRARY: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/tslib.rs"));
 
 static LOADED: StateKey = StateKey::new("js.library");

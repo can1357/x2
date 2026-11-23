@@ -1249,7 +1249,7 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:modules" {
         return commonjs::natives(vm_of(rt));
     }
-    if spec.starts_with("node:") || spec.starts_with("internal:") {
+    if spec.starts_with("node:") || spec.starts_with("bun:") || spec.starts_with("internal:") {
         return library::load(vm_of(rt), &spec);
     }
     let from = Gc::<Str>::exact(arg(args, 1)).map_or_default(rust_text);
