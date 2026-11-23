@@ -3468,13 +3468,10 @@ unsafe extern "C" fn new_function(
 ) -> u64 {
     // SAFETY: caller contract.
     let bits = unsafe { make_function(th, code, spec, parent, w0, w1) };
-    if bits != Value::ERR.to_bits() {
-        return bits;
-    }
-    // SAFETY: caller contract: the running thread, its state published.
-    let vm = unsafe { VmThread::from_thread(th) };
-    vm.rt.clear_exception();
-    Value::MISSING.to_bits()
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let made = rt.from_abi(bits);
+    allocated(rt, made)
 }
 
 /// [`NEW_BUILTIN`].
@@ -3531,6 +3528,10 @@ unsafe extern "C" fn dict_set(th: *mut Thread, dict: Value, key: Value, value: V
 /// `th` is the running thread with the trace's state published; the three values are ints
 /// (the trace guards them), so no `__index__` runs.
 unsafe extern "C" fn range_new(th: *mut Thread, start: Value, stop: Value, step: Value) -> u64 {
+    if step.is_int() && step.as_int() == 0 {
+        // `range()` raises for a zero step: the interpreter does that.
+        return Value::MISSING.to_bits();
+    }
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let made = range::new(rt, start, stop, step);
@@ -3636,14 +3637,21 @@ unsafe extern "C" fn num_binary(th: *mut Thread, a: Value, b: Value, op: u32) ->
 
 /// An allocation helper's result: the new object, or `MISSING` with the pending exception
 /// (`MemoryError`) dropped, so the trace exits and the interpreter, re-executing the
-/// allocating instruction, raises it itself.
+/// allocating instruction, raises it itself. Any other exception panics.
 fn allocated(rt: &mut Rt, result: PyResult<Value>) -> u64 {
     if let Ok(object) = result {
-        object.to_bits()
-    } else {
-        rt.clear_exception();
-        Value::MISSING.to_bits()
+        return object.to_bits();
     }
+    // Any other failure is a helper bug: the trace would leave through this exit on every pass
+    // while the interpreter succeeds (a decline checks its inputs and returns `MISSING`
+    // before it can raise).
+    assert!(
+        rt.pending_matches(objects::Exc::MemoryError),
+        "an allocating trace helper raised {} instead of declining",
+        rt.exception_class().map_or_else(|| "nothing".to_owned(), |class| class.display_name().to_string()),
+    );
+    rt.clear_exception();
+    Value::MISSING.to_bits()
 }
 
 /// [`ALLOC_BIGINT`].

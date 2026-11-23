@@ -777,7 +777,10 @@ now; a loop that runs past 4056 passes during an import is traced.
 - **Allocations** the sink pass leaves (`NEWTUPLE`/`NEWLIST`/`NEWOBJ`, guarded) call
   `alloc_tuple`/`alloc_list`/`alloc_object`; a failure returns `MISSING` with no exception
   pending and the trace exits through the allocation's snapshot, so the interpreter
-  re-executes it and raises. Like every allocating helper call it is a GC point: the trace's
+  re-executes it and raises. Every allocating helper (`helpers::allocated`) drops only a
+  `MemoryError` so; any other exception panics: a helper declines by checking its inputs
+  and returning `MISSING` before it can raise (`range_new` on a zero step, `js_new_error`
+  on a class whose `__new__` does more than allocate), never by raising and clearing. Like every allocating helper call it is a GC point: the trace's
   live references are in spill slots or callee-saved registers, which the conservative scan of
   the native stack and registers covers (gc.md; the heap does not move).
 - **Fast exits** (LuaJIT's hot-counted exit stubs): every guard exit without sunk objects or a
