@@ -104,12 +104,14 @@ struct Inst {
     implicit_return: bool,
     /// A `JMP` CPython's layout does not have ([`Emitter::jump_hidden`]).
     hidden: bool,
+    /// The JS async driver may skip this jump and resume at the following instruction.
+    resume_skip: bool,
 }
 
 impl Inst {
     /// Whether control can continue to the next instruction.
     const fn falls_through(&self) -> bool {
-        !matches!(
+        self.resume_skip || !matches!(
             self.op,
             Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
         )
@@ -380,6 +382,9 @@ pub struct Emitter {
     finish_scratch: FinishScratch,
     location: Location,
     last_target: u32,
+    has_line_markers: bool,
+    has_none_loc: bool,
+    has_jumps: bool,
     flow: Flow,
     consts: ConstPool,
     names: NamePool,
@@ -403,6 +408,9 @@ impl Emitter {
             finish_scratch: scratch.finish,
             location: Location::NONE,
             last_target: 0,
+            has_line_markers: false,
+            has_none_loc: false,
+            has_jumps: false,
             flow: Flow::new(bound, stable),
             consts: ConstPool::default(),
             names: NamePool::with_index(scratch.name_index),
@@ -537,6 +545,13 @@ impl Emitter {
         self.ad(Op::JMP, (), target)
     }
 
+    /// Jumps over a scheduler-only `YIELD` following a zero-argument `CALL_METHOD`.
+    /// The native method cache can enter that `YIELD` instead of running this jump.
+    pub fn jump_over_projected_call(&mut self, ordinary: Label) {
+        debug_assert!(!self.is_reachable() || self.last_op() == Some(Op::CALL_METHOD));
+        self.push_inst(Op::JMP, [Operand::Zero, Operand::Jump(ordinary), Operand::Zero], None, true);
+    }
+
     /// A `JMP` CPython's layout does not have: over handler code (CPython places handlers at
     /// the end of the unit), out of a handler, or into a loop's test at its bottom (CPython
     /// tests at the top). It keeps no position, so it starts no line and reports no `JUMP`
@@ -552,6 +567,16 @@ impl Emitter {
     }
 
     fn push(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>) -> InsId {
+        let resume_skip = op == Op::JMP && self.insts.last().is_some_and(|previous| {
+            previous.op == Op::YIELD && matches!(
+                previous.fields[2].value(),
+                opflags::YIELD_JS_AWAIT_NEXT_ITEM | opflags::YIELD_JS_AWAIT_CALL_ITEM
+            )
+        });
+        self.push_inst(op, fields, x, resume_skip)
+    }
+
+    fn push_inst(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>, resume_skip: bool) -> InsId {
         debug_assert!(
             !op.is_quickened() && op != Op::WIDE,
             "{op:?} is never emitted by the compiler"
@@ -595,7 +620,9 @@ impl Emitter {
             line_marker: false,
             implicit_return: false,
             hidden: false,
+            resume_skip,
         };
+        self.has_none_loc |= inst.location == Location::NONE;
         self.insts.push(inst);
         self.note_flow(&inst);
         InsId(index)
@@ -638,6 +665,7 @@ impl Emitter {
 
     fn note_flow(&mut self, inst: &Inst) {
         let jump = inst.jump_label();
+        self.has_jumps |= jump.is_some();
         // SEND writes on both paths. ITER_NEXT writes only on the taken path.
         let edge_after_write = matches!(inst.op, Op::SEND | Op::ITER_NEXT);
         let fall_through = (inst.op == Op::ITER_NEXT && jump.is_some()).then(|| self.flow.clone());
@@ -668,7 +696,8 @@ impl Emitter {
             Op::DELETE_LOCAL => self.flow.unbind(a, 1),
             Op::CLEAR => self.flow.unbind(a, inst.fields[1].value()),
             Op::LOAD_LOCAL => self.flow.bind(inst.fields[1].value(), 1),
-            Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL => {
+            Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
+                if !inst.resume_skip => {
                 self.flow.stop();
             }
             _ => {}
@@ -925,11 +954,23 @@ impl Emitter {
             "a pending destination was never placed"
         );
         let mut scratch = mem::take(&mut self.finish_scratch);
-        self.remove_redundant_nops(false, &mut scratch);
-        self.optimise_jumps(&mut scratch);
-        self.remove_redundant_nops(true, &mut scratch);
-        self.duplicate_exits(&mut scratch);
-        self.propagate_locations(&mut scratch);
+        if self.has_line_markers {
+            self.remove_redundant_nops(false, &mut scratch);
+        }
+        // A handler can make a return reachable following a terminator, even without JMPs.
+        let has_handlers = !self.handlers.is_empty();
+        if self.has_jumps || has_handlers {
+            self.optimise_jumps(&mut scratch);
+        }
+        if self.has_line_markers {
+            self.remove_redundant_nops(true, &mut scratch);
+        }
+        if self.has_none_loc {
+            if self.has_jumps {
+                self.duplicate_exits(&mut scratch);
+            }
+            self.propagate_locations(&mut scratch);
+        }
         self.layout(&mut scratch.layout, &mut scratch.jump_indices);
         let (code, exceptions, positions) = self.encode(&scratch.layout);
         let mut loops: Vec<u32> = self
@@ -1052,6 +1093,7 @@ impl Emitter {
         let id = self.ad(Op::NOP, (), ());
         if id != InsId::DEAD {
             self.insts[id.0 as usize].line_marker = true;
+            self.has_line_markers = true;
         }
         id
     }
@@ -1066,9 +1108,6 @@ impl Emitter {
     /// its path. `NOP`s cannot raise, so the exception table of every other instruction is
     /// unchanged.
     fn remove_redundant_nops(&mut self, jumps_final: bool, scratch: &mut FinishScratch) {
-        if !self.insts.iter().any(|inst| inst.line_marker) {
-            return;
-        }
         self.entered(&mut scratch.entered);
         let entered = &scratch.entered;
         let count = self.insts.len();
@@ -1076,6 +1115,7 @@ impl Emitter {
         scratch.removed.resize(count, false);
         let removed = &mut scratch.removed;
         let mut previous: Option<usize> = None;
+        self.has_line_markers = false;
         for index in 0..count {
             let inst = &self.insts[index];
             if inst.line_marker {
@@ -1098,6 +1138,7 @@ impl Emitter {
                     removed[index] = true;
                     continue;
                 }
+                self.has_line_markers = true;
             }
             previous = Some(index);
         }
@@ -1152,7 +1193,7 @@ impl Emitter {
         let copies = &mut scratch.exit_copies;
         copies.clear();
         for (index, inst) in self.insts.iter().enumerate() {
-            if inst.op != Op::JMP {
+            if inst.op != Op::JMP || inst.resume_skip {
                 continue;
             }
             let Some(start) = target_of(inst).filter(|&at| at > index && paths[at] > 1) else {
@@ -1347,10 +1388,12 @@ impl Emitter {
                     marker.fields = [Operand::Zero; 3];
                     marker.x = None;
                     marker.line_marker = true;
+                    self.has_line_markers = true;
                 }
             } else if inst.is_conditional_branch()
                 && let Some(next) = self.insts.get(index + 1)
                 && next.op == Op::JMP
+                && !next.resume_skip
                 && !entered[index + 1]
                 && same_line(next, &inst)
                 && target(inst.jump_label().expect("branches carry a label")) == Some(index + 2)
@@ -1365,7 +1408,7 @@ impl Emitter {
         self.remove_insts(removed, &mut scratch.offsets);
         for index in 0..self.insts.len() {
             let inst = self.insts[index];
-            if inst.op != Op::JMP && !inst.is_conditional_branch() {
+            if inst.resume_skip || (inst.op != Op::JMP && !inst.is_conditional_branch()) {
                 continue;
             }
             let label = inst.jump_label().expect("jumps carry a label");
@@ -1540,8 +1583,13 @@ impl Emitter {
                 }
                 other => other.value(),
             };
-            let [a, b, c] = inst.fields.map(field);
+            let [a, b, mut c] = inst.fields.map(field);
             let op = inst.op;
+            // A very large loop body can put the unpack block out of short-JMP reach.
+            // Keep the ordinary boxed-result path in that case: it can take a WIDE jump.
+            if op == Op::YIELD && c == opflags::YIELD_JS_AWAIT_NEXT_ITEM && layout.wide[i + 1] {
+                c = opflags::YIELD_JS_AWAIT_NEXT;
+            }
             match op.info().operands {
                 Operands::Abc { .. } if wide => {
                     words.extend(Ins::wide_abc(op, a as u16, b as u16, c as u16));

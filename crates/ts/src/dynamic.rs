@@ -15,6 +15,8 @@
 //!   starts with a `"use strict"` directive, its top-level `var` and function declarations
 //!   are properties of the global object ([`EvalCode::global_vars`]).
 
+use std::rc::Rc;
+
 use compiler::CodeUnit;
 
 use crate::ast::{
@@ -48,7 +50,7 @@ pub struct EvalCode {
     pub cells: Vec<u32>,
     /// The global object properties the code declares with `var` or `function`: those it
     /// lacks are defined as `undefined` before the body runs.
-    pub global_vars: Vec<Box<str>>,
+    pub global_vars: Vec<Rc<str>>,
 }
 
 /// Compiles eval code `source` for `scope`.

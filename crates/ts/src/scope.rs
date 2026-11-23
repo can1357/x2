@@ -33,7 +33,10 @@
 //! ([`ScopeTable::refs`]); declarations without an identifier span (functions, classes,
 //! enums, namespaces) by the `span.start` of the declaration ([`ScopeTable::decls`]).
 
+use std::rc::Rc;
+
 use compiler::Constant;
+
 use frontend::ast::PyString;
 use frontend::hash::FastMap;
 
@@ -202,7 +205,7 @@ impl BindKind {
 #[derive(Clone, Debug)]
 pub struct Binding {
     /// The declared name.
-    pub name: Box<str>,
+    pub name: Rc<str>,
     /// What declared it.
     pub kind: BindKind,
     /// The function whose frame holds it.
@@ -394,7 +397,7 @@ pub struct ScopeTable {
     pub templates: FastMap<u32, BindingId>,
     /// The exported enum and namespace declarations of each namespace binding (the outer
     /// declaration and the block's own parameter), for inlining `NS.E.A`.
-    pub ns_members: FastMap<BindingId, FastMap<Box<str>, BindingId>>,
+    pub ns_members: FastMap<BindingId, FastMap<Rc<str>, BindingId>>,
     /// Each direct `eval(…)` call, by the `span.start` of its `eval` identifier.
     pub direct_evals: FastMap<u32, EvalSite>,
 }
@@ -419,7 +422,7 @@ impl ScopeTable {
                 ..
             } => {
                 let namespace = self.static_binding(object)?;
-                self.ns_members.get(&namespace)?.get(name).copied()
+                self.ns_members.get(&namespace)?.get(name.as_ref()).copied()
             }
             _ => None,
         }
@@ -446,6 +449,8 @@ pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError
     let mut analyzer = Analyzer {
         t: ScopeTable::default(),
         frames: Vec::new(),
+        names: FastMap::default(),
+        shadows: Vec::new(),
         uses: Vec::new(),
         per_iter: Vec::new(),
         func: MODULE,
@@ -489,9 +494,17 @@ enum FrameKey {
 struct Frame {
     func: FuncId,
     key: FrameKey,
-    names: FastMap<Box<str>, BindingId>,
+    first_name: Option<usize>,
     class: Option<BindingId>,
     export: ExportTarget,
+}
+
+/// An installed name: its outer shadow and the next name to undo on frame exit.
+struct Shadow {
+    frame: usize,
+    binding: BindingId,
+    outer: Option<usize>,
+    next_in_frame: Option<usize>,
 }
 
 /// A derived class's explicit constructor being analyzed: what its instance initialization
@@ -510,6 +523,8 @@ struct DerivedCtor {
 struct Analyzer {
     t: ScopeTable,
     frames: Vec<Frame>,
+    names: FastMap<Rc<str>, usize>,
+    shadows: Vec<Shadow>,
     uses: Vec<(FuncId, BindingId)>,
     per_iter: Vec<(u32, Vec<BindingId>)>,
     func: FuncId,
@@ -559,14 +574,75 @@ impl Analyzer {
         self.frames.push(Frame {
             func: self.func,
             key,
-            names: FastMap::default(),
+            first_name: None,
             class: None,
             export,
         });
     }
 
     fn pop_frame(&mut self) {
-        self.frames.pop();
+        let frame = self.frames.pop().expect("a frame to leave");
+        let mut index = frame.first_name;
+        while let Some(at) = index {
+            let entry = &self.shadows[at];
+            let name = &*self.t.bindings[entry.binding].name;
+            if let Some(outer) = entry.outer {
+                *self.names.get_mut(name).expect("the current binding") = outer;
+            } else {
+                self.names.remove(name);
+            }
+            index = entry.next_in_frame;
+        }
+        if self.frames.is_empty() {
+            self.shadows.clear();
+        }
+    }
+
+    /// Finds the declaration in one particular frame, not an outer one with the same name.
+    fn lookup_in(&self, frame: usize, name: &str) -> Option<BindingId> {
+        let mut at = *self.names.get(name)?;
+        loop {
+            let entry = &self.shadows[at];
+            if entry.frame <= frame {
+                return (entry.frame == frame).then_some(entry.binding);
+            }
+            at = entry.outer?;
+        }
+    }
+
+    /// Makes `binding` visible in `frame`. A `var` can be hoisted into an outer frame
+    /// while an inner binding shadows it, so splice into the chain at the owning frame.
+    fn install_name(&mut self, frame: usize, binding: BindingId) {
+        let name = &self.t.bindings[binding].name;
+        let head = self.names.get(&**name).copied();
+        let mut outer = head;
+        let mut closer = None;
+        while let Some(at) = outer {
+            let entry = &mut self.shadows[at];
+            if entry.frame < frame {
+                break;
+            }
+            if entry.frame == frame {
+                entry.binding = binding;
+                return;
+            }
+            closer = Some(at);
+            outer = entry.outer;
+        }
+        let at = self.shadows.len();
+        self.shadows.push(Shadow {
+            frame,
+            binding,
+            outer,
+            next_in_frame: self.frames[frame].first_name.replace(at),
+        });
+        if let Some(closer) = closer {
+            self.shadows[closer].outer = Some(at);
+        } else if head.is_some() {
+            *self.names.get_mut(&**name).expect("the outer binding") = at;
+        } else {
+            self.names.insert(Rc::clone(name), at);
+        }
     }
 
     /// Makes `func` current with a new top frame; returns the previous function.
@@ -595,8 +671,12 @@ impl Analyzer {
     }
 
     fn new_binding(&mut self, name: &str, kind: BindKind, owner: FuncId) -> BindingId {
+        self.push_binding(name.into(), kind, owner)
+    }
+
+    fn push_binding(&mut self, name: Rc<str>, kind: BindKind, owner: FuncId) -> BindingId {
         self.t.bindings.push(Binding {
-            name: name.into(),
+            name,
             kind,
             owner,
             slot: 0,
@@ -612,8 +692,8 @@ impl Analyzer {
 
     /// Declares `name` in frame `index`, merging with a mergeable earlier declaration.
     fn declare_in(&mut self, index: usize, name: &str, kind: BindKind, exported: bool) -> BindingId {
-        let frame = &self.frames[index];
-        if let Some(&existing) = frame.names.get(name)
+        let existing = self.lookup_in(index, name);
+        if let Some(existing) = existing
             && self.t.bindings[existing].kind.conflicts_with(kind)
         {
             self.fail(
@@ -622,7 +702,7 @@ impl Analyzer {
             );
         }
         let frame = &self.frames[index];
-        let binding = if let Some(&existing) = frame.names.get(name)
+        let binding = if let Some(existing) = existing
             && self.t.bindings[existing].kind.merges_with(kind)
         {
             let current = &mut self.t.bindings[existing];
@@ -643,7 +723,7 @@ impl Analyzer {
             if module_top && self.script {
                 self.t.bindings[binding].global = true;
             }
-            self.frames[index].names.insert(name.into(), binding);
+            self.install_name(index, binding);
             binding
         };
         if exported {
@@ -659,18 +739,13 @@ impl Analyzer {
     /// Binds `name` in the current frame to the property `name` of the object in `object`
     /// (another namespace block's export, an enum member), unless the frame declares it.
     fn declare_member(&mut self, name: &str, kind: BindKind, object: BindingId) {
-        let frame = self.frames.last().expect("a frame");
-        if frame.names.contains_key(name) {
+        let frame = self.frames.len() - 1;
+        if self.lookup_in(frame, name).is_some() {
             return;
         }
-        let func = frame.func;
-        let binding = self.new_binding(name, kind, func);
+        let binding = self.new_binding(name, kind, self.frames[frame].func);
         self.t.bindings[binding].ns_mirror = Some(object);
-        self.frames
-            .last_mut()
-            .expect("a frame")
-            .names
-            .insert(name.into(), binding);
+        self.install_name(frame, binding);
     }
 
     fn declare(&mut self, name: &str, kind: BindKind, exported: bool) -> BindingId {
@@ -690,10 +765,7 @@ impl Analyzer {
     }
 
     fn lookup(&self, name: &str) -> Option<BindingId> {
-        self.frames
-            .iter()
-            .rev()
-            .find_map(|frame| frame.names.get(name).copied())
+        self.names.get(name).map(|&at| self.shadows[at].binding)
     }
 
     fn use_binding(&mut self, binding: BindingId) {
@@ -719,9 +791,10 @@ impl Analyzer {
     }
 
     fn resolve_arguments(&mut self) -> Option<BindingId> {
-        for frame in self.frames.iter().rev() {
-            if let Some(&binding) = frame.names.get("arguments") {
-                return Some(binding);
+        let explicit = self.names.get("arguments").map(|&at| &self.shadows[at]);
+        for (index, frame) in self.frames.iter().enumerate().rev() {
+            if let Some(entry) = explicit.filter(|entry| entry.frame == index) {
+                return Some(entry.binding);
             }
             if let FrameKey::Func(func) = frame.key
                 && self.t.funcs[func].kind.provides_this()
@@ -1800,9 +1873,7 @@ impl Analyzer {
                 ..
             } => {
                 for specifier in specifiers {
-                    let Some(binding) = self.frames.first().and_then(|frame| {
-                        frame.names.get(&*specifier.local).copied()
-                    }) else {
+                    let Some(binding) = self.lookup_in(0, &specifier.local) else {
                         continue;
                     };
                     self.use_binding(binding);
@@ -1812,7 +1883,7 @@ impl Analyzer {
                     if entry.kind == BindKind::Import {
                         continue;
                     }
-                    if !(entry.global && entry.name == specifier.exported)
+                    if !(entry.global && *entry.name == *specifier.exported)
                         && !entry.mirrors.contains(&specifier.exported)
                     {
                         entry.mirrors.push(specifier.exported.clone());
@@ -1843,7 +1914,7 @@ impl Analyzer {
     /// Records the enum and namespace declarations namespace block `func` (parameter
     /// `param`, declaration at `start`) exports, under both namespace bindings.
     fn note_ns_members(&mut self, func: FuncId, param: BindingId, start: u32) {
-        let exports: Vec<(Box<str>, BindingId)> = self.t.funcs[func]
+        let exports: Vec<(Rc<str>, BindingId)> = self.t.funcs[func]
             .body_bindings
             .iter()
             .filter(|&&binding| {
@@ -1851,7 +1922,7 @@ impl Analyzer {
                 entry.ns_mirror == Some(param)
                     && matches!(entry.kind, BindKind::Enum | BindKind::Namespace)
             })
-            .map(|&binding| (self.t.bindings[binding].name.clone(), binding))
+            .map(|&binding| (Rc::clone(&self.t.bindings[binding].name), binding))
             .collect();
         if exports.is_empty() {
             return;

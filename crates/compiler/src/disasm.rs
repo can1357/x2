@@ -490,6 +490,8 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
             YIELD_DELEGATED => "DELEGATED",
             crate::opflags::YIELD_JS_AWAIT => "JS_AWAIT",
             crate::opflags::YIELD_JS_AWAIT_NEXT => "JS_AWAIT_NEXT",
+            crate::opflags::YIELD_JS_AWAIT_NEXT_ITEM => "JS_AWAIT_NEXT_ITEM",
+            crate::opflags::YIELD_JS_AWAIT_CALL_ITEM => "JS_AWAIT_CALL_ITEM",
             _ => "VALUE",
         }),
         Op::RAISE => f.write_str(match value {

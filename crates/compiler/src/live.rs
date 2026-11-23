@@ -14,7 +14,7 @@
 use abi::{Access, Ins, Op, Role, Span};
 
 use crate::code::{CodeUnit, Constant, ExceptionEntry, FunctionSpec};
-use crate::decode::{Instruction, decode};
+use crate::decode::{Instruction, decode, projected_call, projected_resume};
 use crate::opflags::{ASSERT_NO_MESSAGE, RAISE_CAUSE, RAISE_EXC, YIELD_DELEGATED};
 
 /// The parts of a code object that liveness reads.
@@ -289,6 +289,16 @@ impl Graph {
                     to: index_of(target)?,
                     kill,
                 });
+            }
+            // Allocation-free JS async iteration injects the item after the unpack jump;
+            // a guarded native method call can bypass its jump to the ordinary await.
+            let projected = match ins.op {
+                Op::YIELD => projected_resume(instructions, index),
+                Op::CALL_METHOD => projected_call(instructions, index),
+                _ => None,
+            };
+            if let Some(to) = projected {
+                out.push(Edge { to, kill: Kill::Writes });
             }
             if ins.op == Op::YIELD
                 && ins.value(2) == YIELD_DELEGATED
@@ -934,6 +944,26 @@ mod tests {
         );
         // r3 lives from pc 1 to pc 4; r2 from pc 2 to pc 3.
         assert_eq!(live_tops(&code), Some(vec![1, 4, 4, 4, 4, 1]));
+    }
+
+    #[test]
+    fn projected_resume_keeps_fast_path_temporary_alive() {
+        let code = unit(
+            1,
+            6,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 5, 0),
+                Ins::abc(Op::YIELD, 0, 1, crate::opflags::YIELD_JS_AWAIT_NEXT_ITEM as u8),
+                Ins::aj(Op::JMP, 0, 1),
+                Ins::ad(Op::RETURN, 5, 0),
+                Ins::ad(Op::LOAD_NONE, 5, 0),
+                Ins::ad(Op::RETURN, 5, 0),
+            ],
+        );
+        // Only the fast continuation reads the old r5: the ordinary path reuses its slot.
+        // If the scheduler edge is omitted r5 is lost at suspension.
+        assert_eq!(live_tops(&code).expect("valid liveness graph")[2], 6);
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //! `free` list selects the environment cells its closure receives.
 
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use frontend::hash::FastMap;
 
@@ -33,7 +34,7 @@ pub struct EvalSite {
     /// the environment cells the call passes.
     pub scope: FuncId,
     /// Every name visible at the call (the innermost declaration of each), sorted by name.
-    pub names: Vec<(Box<str>, BindingId)>,
+    pub names: Vec<(Rc<str>, BindingId)>,
     /// The caller's `this` binding, when its nearest non-arrow function has one.
     pub this: Option<BindingId>,
     /// The caller's `arguments` (the implicit object or a declared binding).
@@ -63,7 +64,7 @@ pub struct Outer {
 #[derive(Clone, Debug)]
 pub struct OuterEntry {
     /// The name.
-    pub name: Box<str>,
+    pub name: Rc<str>,
     /// What declared it.
     pub kind: BindKind,
     /// The index of its cell among the environment cells; `None` for a namespace member.
@@ -228,7 +229,7 @@ pub struct EvalScope {
     pub home: Option<BindingId>,
     /// The `var` and function names that are properties of the global object (global
     /// code that is not strict), for the caller to define before the body runs.
-    pub global_vars: Vec<Box<str>>,
+    pub global_vars: Vec<Rc<str>>,
 }
 
 /// Analyzes the `eval` code `program` in the environment `outer`. With `global_vars`, the
@@ -241,6 +242,8 @@ pub fn analyze_eval(
     let mut analyzer = Analyzer {
         t: ScopeTable::default(),
         frames: Vec::new(),
+        names: FastMap::default(),
+        shadows: Vec::new(),
         uses: Vec::new(),
         per_iter: Vec::new(),
         func: MODULE,
@@ -264,7 +267,7 @@ pub fn analyze_eval(
     analyzer.push_frame(FrameKey::Func(scope), ExportTarget::None);
     let mut bindings = Vec::with_capacity(outer.entries.len());
     for entry in &outer.entries {
-        let binding = analyzer.new_binding(&entry.name, entry.kind, scope);
+        let binding = analyzer.push_binding(Rc::clone(&entry.name), entry.kind, scope);
         if let Some(import) = &entry.import {
             analyzer.t.import_values.insert(binding, import.clone());
         }
@@ -273,8 +276,7 @@ pub fn analyze_eval(
     for (entry, &binding) in outer.entries.iter().zip(&bindings) {
         analyzer.t.bindings[binding].ns_mirror = entry.ns.map(|ns| bindings[ns]);
         if entry.visible {
-            let frame = analyzer.frames.last_mut().expect("the outer frame");
-            frame.names.insert(entry.name.clone(), binding);
+            analyzer.install_name(0, binding);
         }
     }
     analyzer.t.funcs[scope].this_binding = outer.this.map(|entry| bindings[entry]);
@@ -361,12 +363,12 @@ impl Analyzer {
         if &**name != "eval" || self.t.refs.contains_key(&span.start) {
             return;
         }
-        let mut visible: FastMap<Box<str>, BindingId> = FastMap::default();
-        for frame in &self.frames {
-            for (name, &binding) in &frame.names {
-                visible.insert(name.clone(), binding);
-            }
-        }
+        let mut names: Vec<(Rc<str>, BindingId)> = self
+            .names
+            .iter()
+            .map(|(name, &at)| (Rc::clone(name), self.shadows[at].binding))
+            .collect();
+        names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         // As `super` resolves: the innermost class, unless an object literal method
         // (whose home object `super` does not support) comes first.
         let mut home = None;
@@ -386,8 +388,6 @@ impl Analyzer {
         let saved = self.enter_func(scope, ExportTarget::None);
         let arguments = self.resolve_arguments();
         let this = this_func.map(|func| self.ensure_this(func));
-        let mut names: Vec<(Box<str>, BindingId)> = visible.into_iter().collect();
-        names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for binding in this
             .into_iter()
             .chain(arguments)

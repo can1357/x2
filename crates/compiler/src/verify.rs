@@ -7,7 +7,7 @@ use std::fmt;
 use abi::{CmpFlags, CommonConst, Op, Role, SiteKind, Span};
 
 use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite, MAX_FRAMESIZE};
-use crate::decode::{Instruction, decode};
+use crate::decode::{Instruction, decode, projected_call, projected_resume};
 use crate::live::{Graph, TempSets};
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_MODE_MASK, JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT,
@@ -138,6 +138,22 @@ fn verify_unit(code: &CodeUnit) -> Result<(), VerifyError> {
         verify_local_operands(code, ins)?;
         verify_constant_operands(code, ins)?;
         verify_delegation(code, &instructions, index)?;
+        if ins.op == Op::YIELD {
+            use crate::opflags::{YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT_ITEM};
+            let flag = ins.value(2);
+            if matches!(flag, YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM)
+                && projected_resume(&instructions, index).is_none()
+            {
+                return Err(error(code, pc, "yield", "projected await must precede a one-word JMP and a continuation"));
+            }
+            if flag == YIELD_JS_AWAIT_CALL_ITEM
+                && (ins.value(0) < code.nlocals
+                    || ins.value(1) != ins.value(0)
+                    || index.checked_sub(2).and_then(|call| projected_call(&instructions, call)) != Some(index))
+            {
+                return Err(error(code, pc, "yield", "projected call must consume its private method result"));
+            }
+        }
         if let Some((target, displacement)) = ins.jump() {
             if !(0..=i64::from(u32::MAX)).contains(&target)
                 || !boundary(&instructions, target as u32)
@@ -466,7 +482,10 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
         Op::LOAD_BOOL | Op::ASSERT_FAIL => value <= 1,
         Op::YIELD => value <= 1 || (matches!(
                 value,
-                crate::opflags::YIELD_JS_AWAIT | crate::opflags::YIELD_JS_AWAIT_NEXT
+                crate::opflags::YIELD_JS_AWAIT
+                    | crate::opflags::YIELD_JS_AWAIT_NEXT
+                    | crate::opflags::YIELD_JS_AWAIT_NEXT_ITEM
+                    | crate::opflags::YIELD_JS_AWAIT_CALL_ITEM
             )
             && code.flags.contains(CodeFlags::JS)
             && code.flags.intersects(CodeFlags::ASYNC_GENERATOR | CodeFlags::COROUTINE)),

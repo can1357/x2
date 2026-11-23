@@ -1294,30 +1294,46 @@ impl<'a> Cx<'a> {
         // `next()`, its result awaited, `done` then `value` read: the steps run outside the
         // protected body, so their errors leave the iterator open.
         let delegate = self.alloc();
-        if self.awaits_in_driver() {
-            // The driver calls `next()` and awaits its result.
-            let flags = Flags(compiler::opflags::YIELD_JS_AWAIT_NEXT);
+        let projected = if self.awaits_in_driver() {
+            let unpack = self.label();
+            let item = self.e().loop_label();
+            let flags = Flags(compiler::opflags::YIELD_JS_AWAIT_NEXT_ITEM);
             self.e().abc(Op::YIELD, iterator, delegate, flags);
+            self.jump(unpack);
+            self.bind(item);
+            Some((unpack, item))
         } else {
             self.control(JsControlOp::AsyncNext, &[iterator], delegate);
             self.js_await(delegate, delegate);
-        }
-        let done = self.alloc();
-        self.control(JsControlOp::AsyncDone, &[delegate], done);
-        self.e().ad(Op::BR_TRUE, done, exhausted);
-        self.free_reg(done);
-        self.get_prop(delegate, delegate, "value");
+            self.unpack_async_item(delegate, exhausted);
+            None
+        };
         self.iteration(Some(&close), top, end, labels, |cx| {
             cx.enter_loop_head(BlockKey::ForEach(span.start), None);
             cx.for_each_body(left, delegate, false, body);
         });
-        self.free_reg(delegate);
         self.e().set_location(Location::NONE);
         self.jump(top);
+        if let Some((unpack, item)) = projected {
+            self.bind(unpack);
+            self.set_loc(right.span());
+            self.unpack_async_item(delegate, exhausted);
+            self.jump(item);
+        }
+        self.free_reg(delegate);
         self.iterator_exits(close, end, right.span());
         self.bind(exhausted);
         self.bind(end);
         self.regs().release_to(mark);
+    }
+
+    /// Unpacks an ordinary iterator result, which can run user code or throw.
+    fn unpack_async_item(&mut self, result: Reg, exhausted: Label) {
+        let done = self.alloc();
+        self.control(JsControlOp::AsyncDone, &[result], done);
+        self.e().ad(Op::BR_TRUE, done, exhausted);
+        self.free_reg(done);
+        self.get_prop(result, result, "value");
     }
 
     /// Supplies the typed operation directly in the intrinsic call window.
@@ -1706,14 +1722,62 @@ mod tests {
     /// Whether `unit` awaits: `YIELD … JS_AWAIT`/`JS_AWAIT_NEXT` in a function, `JsAwait` in
     /// a module.
     fn awaits(unit: &CodeUnit) -> bool {
-        use compiler::opflags::{YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT};
+        use compiler::opflags::{YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT, YIELD_JS_AWAIT_NEXT_ITEM};
         uses(unit, Intrinsic::JsAwait)
             || compiler::decode(&unit.code).expect("decodable code").iter().any(|ins| {
                 ins.op == abi::Op::YIELD
-                    && [YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT]
+                    && [YIELD_JS_AWAIT, YIELD_JS_AWAIT_NEXT, YIELD_JS_AWAIT_NEXT_ITEM]
                         .map(i64::from)
                         .contains(&ins.fields[2].value)
             })
+    }
+
+    #[test]
+    fn projected_awaits_keep_their_verified_jump_shapes() {
+        use abi::{Ins, Op};
+        use compiler::opflags::{YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT_ITEM};
+
+        let unit = crate::compile(
+            "async function f(g) {
+                try { return (await g.next()).value; } finally {}
+             }
+             async function loop(g) {
+                for await (const v of g) return v;
+             }
+             async function unmarked(g) {
+                return (await g.next(1)).value + (await g.next()).done;
+             }",
+            "projected.js",
+            Mode::Module,
+            crate::Dialect::JavaScript,
+        ).expect("projected awaits compile");
+
+        for (name, expected) in [("f", YIELD_JS_AWAIT_CALL_ITEM), ("loop", YIELD_JS_AWAIT_NEXT_ITEM)] {
+            let code = find(&unit, name);
+            let code_words = compiler::decode(&code.code).expect("valid code");
+            let (i, marked) = code_words.iter().enumerate().find(|(_, ins)| {
+                ins.op == Op::YIELD && ins.value(2) == expected
+            }).expect("projected await");
+            assert_eq!(code.code[marked.next as usize].op(), Some(Op::JMP));
+            checked_corruption(code, marked.next);
+            if expected == YIELD_JS_AWAIT_CALL_ITEM {
+                let ordinary = &code_words[i - 1];
+                assert_eq!(ordinary.next, marked.pc);
+                assert_eq!(ordinary.op, Op::JMP);
+                checked_corruption(code, ordinary.pc);
+            }
+        }
+        let unmarked = find(&unit, "unmarked");
+        assert!(compiler::decode(&unmarked.code).unwrap().iter().all(|ins| {
+            ins.op != Op::YIELD || !matches!(ins.value(2), YIELD_JS_AWAIT_CALL_ITEM | YIELD_JS_AWAIT_NEXT_ITEM)
+        }));
+
+        fn checked_corruption(code: &CodeUnit, at: u32) {
+            let mut corrupted = code.clone();
+            corrupted.code[at as usize] = Ins::ad(Op::NOP, 0, 0);
+            let error = compiler::verify(&corrupted).expect_err("lost jump must be rejected");
+            assert!(error.to_string().contains("projected"), "{error}");
+        }
     }
 
     /// Every exit of a `using` scope (fallthrough, `return`, `break`, `continue`, `throw`,

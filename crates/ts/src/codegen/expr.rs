@@ -982,6 +982,13 @@ impl<'a> Cx<'a> {
             return;
         }
         let location = self.set_loc(span);
+        if !optional && matches!(prop, MemberProp::Ident(name) if &**name == "value")
+            && self.awaits_in_driver()
+            && self.projected_next_value(object, dst)
+        {
+            self.e().set_location(location);
+            return;
+        }
         let object = match prop {
             MemberProp::Computed(key) => self.expr_before(object, key),
             _ => self.expr(object),
@@ -994,6 +1001,50 @@ impl<'a> Cx<'a> {
         self.free_key(key);
         self.free(object);
         self.e().set_location(location);
+    }
+
+    /// Lowers `(await receiver.next()).value` when the call and await are the property's
+    /// sole input. Both paths keep their intermediates in a private temporary: even a
+    /// handler reached from the call, await or getter must still see the old `dst`.
+    fn projected_next_value(&mut self, object: &'a Expr, dst: Reg) -> bool {
+        let Expr::Await(arg, await_span) = object else { return false };
+        let Expr::Call { callee, args, optional: false, span: call_span } = &**arg else {
+            return false;
+        };
+        let Expr::Member { object, prop: MemberProp::Ident(name), optional: false, .. } = &**callee else {
+            return false;
+        };
+        if !args.is_empty() || &**name != "next" || matches!(&**object, Expr::Super(_)) {
+            return false;
+        }
+
+        let result = self.alloc();
+        let property_location = self.set_loc(*call_span);
+        self.method_call(object, name, false, false, &[], args, result);
+        self.set_loc(*await_span);
+        let ordinary = self.label();
+        let slow = self.label();
+        let finish = self.label();
+        self.e().jump_over_projected_call(ordinary);
+        self.e().abc(
+            Op::YIELD,
+            result,
+            result,
+            Flags(compiler::opflags::YIELD_JS_AWAIT_CALL_ITEM),
+        );
+        self.jump(slow);
+        self.jump(finish);
+
+        // The call-handler proof requires this label to land directly on the ordinary await.
+        self.bind(ordinary);
+        self.js_await(result, result);
+        self.bind(slow);
+        self.e().set_location(property_location);
+        self.get_prop(result, result, "value");
+        self.bind(finish);
+        self.e().ad(Op::MOVE, dst, result);
+        self.free_reg(result);
+        true
     }
 
     // ── assignment ─────────────────────────────────────────────────────────────

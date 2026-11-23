@@ -66,6 +66,42 @@ impl Instruction {
     }
 }
 
+/// The short unpack jump and continuation a projected await resumes past.
+pub(crate) fn projected_resume(instructions: &[Instruction], index: usize) -> Option<usize> {
+    let yield_ = instructions.get(index)?;
+    if yield_.op != Op::YIELD || !matches!(
+        yield_.value(2),
+        crate::opflags::YIELD_JS_AWAIT_NEXT_ITEM | crate::opflags::YIELD_JS_AWAIT_CALL_ITEM
+    ) {
+        return None;
+    }
+    let jump = instructions.get(index + 1)?;
+    (jump.op == Op::JMP && jump.next == jump.pc + 1 && index + 2 < instructions.len())
+        .then_some(index + 2)
+}
+
+/// The internal yield a guarded method call can enter instead of its ordinary jump.
+pub(crate) fn projected_call(instructions: &[Instruction], index: usize) -> Option<usize> {
+    let call = instructions.get(index)?;
+    let jump = instructions.get(index + 1)?;
+    let marked = instructions.get(index + 2)?;
+    if call.op != Op::CALL_METHOD || call.value(2) != 0 || jump.op != Op::JMP || jump.next != jump.pc + 1
+        || marked.op != Op::YIELD || marked.value(2) != crate::opflags::YIELD_JS_AWAIT_CALL_ITEM
+        || marked.value(0) != call.value(0)
+    {
+        return None;
+    }
+    let resume = projected_resume(instructions, index + 2)?;
+    let ordinary_pc = u32::try_from(jump.jump()?.0).ok()?;
+    if ordinary_pc < instructions[resume].pc {
+        return None;
+    }
+    let ordinary = instructions.binary_search_by_key(&ordinary_pc, |ins| ins.pc).ok()?;
+    let next = &instructions[ordinary];
+    (next.op == Op::YIELD && next.value(2) == crate::opflags::YIELD_JS_AWAIT
+        && next.value(0) == call.value(0)).then_some(index + 2)
+}
+
 /// Code words that do not decode, at word offset `pc` when known.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DecodeError {
