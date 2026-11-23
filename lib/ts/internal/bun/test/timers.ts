@@ -16,6 +16,7 @@
 import * as time from "py:time";
 import * as loop from "internal:loop";
 import { setDateNow, waitForPromise } from "internal:bun-test-native";
+import { registerFakeTimers } from "internal:bun/inspect";
 import { codedError } from "internal:errors";
 import { mockClock } from "internal:mock-clock";
 // Evaluated before the globals are replaced below: its timers stay on the event loop.
@@ -631,41 +632,17 @@ function schedule(kind: number, name: string, callback: Dynamic, delay: Dynamic,
     const countdown = countdownOf(delay);
     if (!fake.active) {
         if (kind === KIND_TIMEOUT) return real.setTimeout(callback, countdown, ...args);
-        const handle = real.setInterval(callback, countdown, ...args);
-        realIntervals.add(handle);
-        return handle;
+        return real.setInterval(callback, countdown, ...args);
     }
     return newTimer(kind, countdown, callback, args);
 }
 
-/** The event loop's `setInterval` handles, which do not tell themselves apart from
- * `setTimeout`'s, for `timerInfo`. */
-const realIntervals = new WeakSet<object>();
-
-/** The prototypes of the event loop's own timer handles. */
-const realTimeoutProto = (() => {
-    const probe = real.setTimeout(() => {}, MAX_COUNTDOWN);
-    real.clearTimeout(probe);
-    return Object.getPrototypeOf(probe);
-})();
-const realImmediateProto = (() => {
-    const probe = real.setImmediate(() => {});
-    real.clearImmediate(probe);
-    return Object.getPrototypeOf(probe);
-})();
-
-/** What Bun's formatter prints for a timer object (`Timeout (#1)`, `Timeout (#2, repeats)`,
- * `Immediate (#3)`): its kind and id, for the fake timers and the event loop's handles alike;
- * `undefined` for anything else. */
-export function timerInfo(value: unknown): { kind: "timeout" | "interval" | "immediate"; id: number } | undefined {
-    if (typeof value !== "object" || value === null) return undefined;
+// The console formatter names the fake handles (`Timeout (#1)`); it knows the event loop's.
+registerFakeTimers((value) => {
     const record = findRecord(value);
-    if (record !== undefined) return { kind: record.kind === KIND_INTERVAL ? "interval" : "timeout", id: record.id };
-    const proto = Object.getPrototypeOf(value);
-    if (proto === realTimeoutProto) return { kind: realIntervals.has(value) ? "interval" : "timeout", id: +(value as Dynamic) };
-    if (proto === realImmediateProto) return { kind: "immediate", id: +(value as Dynamic) };
-    return undefined;
-}
+    if (record === undefined) return undefined;
+    return { kind: record.kind === KIND_INTERVAL ? "interval" : "timeout", id: record.id };
+});
 
 /** The timer a `clearTimeout`/`clearInterval` argument names, when this module created it. */
 function namedRecord(value: Dynamic): TimerRecord | undefined {

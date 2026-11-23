@@ -25,7 +25,8 @@ import {
     runner,
     takeQueued,
 } from "internal:bun/test/collect";
-import { formatThrown, prettyFmt } from "internal:bun/test/format";
+import { formatThrown } from "internal:bun/inspect";
+import { prettyFmt } from "internal:bun/pretty-fmt";
 import { type RunningTest, state } from "internal:bun/test/state";
 import { real } from "internal:bun/test/timers";
 import { Prng, shuffleWithIndex, wyhash } from "internal:bun/test/random";

@@ -27,6 +27,7 @@ import { codedError, determineSpecificType } from "internal:errors";
 import { isModuleNamespaceObject, isProxy } from "internal:types";
 import { promiseState } from "internal:bun-test-native";
 import { namespaceOf, overrideExport, setHook, virtualNamespace } from "internal:bun-mock-native";
+import { registerMockFunctions } from "internal:bun/inspect";
 import * as modules from "internal:modules";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -638,6 +639,9 @@ function createMock(): MockState {
 export function isMockFunction(value: unknown): boolean {
     return isObject(value) && mockStates.has(value);
 }
+
+// The console formatter prints mock functions as Bun does.
+registerMockFunctions(isMockFunction);
 
 /** The live `mock.calls` array of the mock `value` (Bun's `JSMockFunction__getCalls`), or
  * `undefined` when `value` is not a mock. */

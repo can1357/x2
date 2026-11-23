@@ -15,6 +15,7 @@ import * as threading from "py:threading";
 import { Buffer } from "node:buffer";
 import { codedError } from "internal:errors";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
+import { bunInspect, bunInspectTable } from "internal:bun/inspect";
 import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
 import { Terminal } from "internal:bun/terminal";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
@@ -46,6 +47,23 @@ export function which(command?: unknown, options: unknown = undefined): string |
 export function gc(force?: unknown): number {
 	return runtime.gc(Boolean(force));
 }
+
+/** `Bun.inspect(value, options)`: Bun's console formatter (what `console.log` prints), strings
+ * quoted; `inspect.custom` is `util.inspect.custom`, `inspect.table` the `console.table` text. */
+export function inspect(value?: unknown, options?: unknown): string {
+	return bunInspect(value, options);
+}
+Object.defineProperties(inspect, {
+	custom: { value: Symbol.for("nodejs.util.inspect.custom"), writable: true, enumerable: true, configurable: true },
+	table: {
+		value: function table(data?: unknown, properties?: unknown, options?: unknown): string {
+			return bunInspectTable(data, properties, options);
+		},
+		writable: true,
+		enumerable: true,
+		configurable: true,
+	},
+});
 
 /** `Bun.sleepSync(ms)`: blocks the thread. */
 export function sleepSync(milliseconds?: unknown): void {
@@ -121,6 +139,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["cwd", value(true, false, cwd)],
 	["env", value(false, true, env)],
 	["gc", value(true, true, gc)],
+	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
 	[
 		"main",

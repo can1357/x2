@@ -2,7 +2,8 @@
 // shares (Bun's expect.rs: `get_signature`, the `throw!` sink, `process_promise`, the
 // `ConsoleObject` formatter matchers print values with, `throw_invalid_arguments`).
 
-import { inspect, prettyFmt } from "internal:bun/test/format";
+import { inspect } from "internal:bun/inspect";
+import { prettyFmt } from "internal:bun/pretty-fmt";
 import { state } from "internal:bun/test/state";
 import { promiseState, waitForPromise } from "internal:bun-test-native";
 

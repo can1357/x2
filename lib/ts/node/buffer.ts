@@ -155,5 +155,29 @@ export class Buffer extends Uint8Array {
     }
 }
 
+/** How many bytes the inspection of a `Buffer` shows. */
+export const INSPECT_MAX_BYTES = 50;
+
+// `<Buffer 68 69>`: how Bun's console and `util.inspect` print a Buffer (`inspect.custom`),
+// its bytes in hex, then its own named properties.
+Object.defineProperty(Buffer.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value: function inspect(this: Buffer, _depth?: unknown, options?: unknown, inspectValue?: unknown): string {
+        const shown = Math.min(INSPECT_MAX_BYTES, this.length);
+        let text = "";
+        for (let i = 0; i < shown; i++) text += `${i === 0 ? "" : " "}${this[i].toString(16).padStart(2, "0")}`;
+        const remaining = this.length - INSPECT_MAX_BYTES;
+        if (remaining > 0) text += ` ... ${remaining} more byte${remaining > 1 ? "s" : ""}`;
+        const format = typeof inspectValue === "function" ? (inspectValue as (value: unknown, options?: unknown) => string) : String;
+        for (const key of Object.keys(this)) {
+            if (/^(0|[1-9][0-9]*)$/.test(key)) continue;
+            text += `, ${key}: ${format((this as unknown as Record<string, unknown>)[key], options)}`;
+        }
+        return `<${this.constructor.name} ${text}>`;
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+});
+
 export const SlowBuffer = Buffer.allocUnsafeSlow;
-export default { Buffer, SlowBuffer };
+export default { Buffer, SlowBuffer, INSPECT_MAX_BYTES };

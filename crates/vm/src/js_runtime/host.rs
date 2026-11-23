@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use abi::{FRAME_HEADER_SLOTS, Value};
 use objects::dict::{self, Dict};
+use objects::list;
 use objects::native::{self, NativeObject};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
@@ -2019,6 +2020,7 @@ static LOOP_FUNCTIONS: &[MethodDef] = &[
     function("onIdle", on_idle),
     function("onExit", on_exit),
     function("setExitCode", set_exit_code),
+    function("timerInfo", timer_info),
 ];
 
 /// Keeps the submitting host alive until a worker posts completion to it.
@@ -2339,6 +2341,23 @@ fn handle_is_active(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// `valueOf()`, and `[Symbol.toPrimitive](hint)` whatever the hint: the id.
 fn handle_value_of(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
     Ok(instance::field(rt, this, H_ID))
+}
+
+/// `timerInfo(value)`: `[kind, id]` of a `Timeout` or `Immediate` handle, `kind` being
+/// `"timeout"`, `"interval"` or `"immediate"`; `undefined` for any other value. Bun's console
+/// formatter prints handles as `Timeout (#1)`, `Timeout (#2, repeats)`, `Immediate (#3)`.
+fn timer_info(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    let kind = if is_js_instance(rt, value, &JS_TIMEOUT_TYPE) {
+        if flags(rt, value) & REPEAT != 0 { "interval" } else { "timeout" }
+    } else if is_js_instance(rt, value, &JS_IMMEDIATE_TYPE) {
+        "immediate"
+    } else {
+        return Ok(Value::UNDEFINED);
+    };
+    let kind = new_str(rt, kind)?;
+    let id = instance::field(rt, value, H_ID);
+    list::from_slice(rt, &[kind, id])
 }
 
 fn handle_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {

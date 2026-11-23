@@ -19,7 +19,7 @@ import {
     pretty,
     processPromise,
 } from "internal:bun/test/expect-util";
-import { type AsymmetricMatcherInfo, asymmetricMatcher, isConstructor } from "internal:bun/test/format";
+import { type AsymmetricMatcherInfo, asymmetricMatcher, isConstructor } from "internal:bun/inspect";
 import { isProxy } from "internal:types";
 import * as types from "node:util/types";
 

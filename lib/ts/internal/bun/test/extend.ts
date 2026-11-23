@@ -18,7 +18,7 @@ import {
     show,
     waitFor,
 } from "internal:bun/test/expect-util";
-import { type AsymmetricMatcherInfo, asymmetricMatcher, inspect } from "internal:bun/test/format";
+import { type AsymmetricMatcherInfo, asymmetricMatcher, inspect } from "internal:bun/inspect";
 import { state } from "internal:bun/test/state";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */

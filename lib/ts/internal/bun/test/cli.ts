@@ -15,7 +15,8 @@ import * as modules from "internal:modules";
 import * as testNative from "internal:bun-test-native";
 import { clearSourceCache, formatError } from "internal:bun/print-error";
 import { FileRun, runner } from "internal:bun/test/collect";
-import { prettyFmt } from "internal:bun/test/format";
+import { colorsFor, envFlag } from "internal:bun/inspect";
+import { prettyFmt } from "internal:bun/pretty-fmt";
 import { endFile as endMockFile, hasPendingModulePatches } from "internal:bun/test/mock";
 import {
     beforePrint,
@@ -446,19 +447,6 @@ function isCi(env: Record<string, string | undefined>): boolean {
         "SEMAPHORE",
         "BUILD_ID",
     ].some(name => env[name] !== undefined && env[name] !== "");
-}
-
-/** Bun's env-var booleans: set and not `0`/`false`. */
-function envFlag(value: string | undefined): boolean {
-    return value !== undefined && value !== "0" && value !== "false";
-}
-
-/** `Output::enable_ansi_colors_*`: `FORCE_COLOR`, else `NO_COLOR`, else whether `fd` is a TTY. */
-function colorsFor(fd: number, env: Record<string, string | undefined>): boolean {
-    const force = env.FORCE_COLOR;
-    if (force !== undefined && force !== "0" && force !== "false") return true;
-    if (envFlag(env.NO_COLOR)) return false;
-    return os.isatty(fd);
 }
 
 /** `Output::is_ai_agent`. */

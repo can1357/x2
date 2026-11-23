@@ -12,7 +12,9 @@ import { Buffer } from "node:buffer";
 import fs from "node:fs";
 import { highlightJavaScript, parseStack } from "internal:bun/print-error";
 import { printDiff } from "internal:bun/test/diff";
-import { inspect, prettyFmt, prettyFormat } from "internal:bun/test/format";
+import { inspect } from "internal:bun/inspect";
+import { prettyFmt } from "internal:bun/pretty-fmt";
+import { prettyFormat } from "internal:bun/test/format";
 import type { RunningTest } from "internal:bun/test/state";
 import { state } from "internal:bun/test/state";
 

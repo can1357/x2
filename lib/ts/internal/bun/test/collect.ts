@@ -2,7 +2,7 @@
 // ScopeFunctions.rs, Collection.rs): the describe/test tree a file builds while it loads, the
 // `test`/`describe` scope functions with their modifiers, and the lifecycle hooks.
 
-import { inspect } from "internal:bun/test/format";
+import { inspect } from "internal:bun/inspect";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary

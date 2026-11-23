@@ -334,6 +334,8 @@ static CONSOLE_FUNCTIONS: &[MethodDef] = &[
     function("warn", console_error),
     function("trace", console_error),
     function("assert", console_assert),
+    function("dir", console_dir),
+    function("table", console_table),
 ];
 
 /// Writes `text` to `sys.<stream>`.
@@ -353,31 +355,68 @@ fn write_stream(rt: &mut Rt, stream: &'static str, text: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// The `console.log` line for `args`: strings raw, everything else inspected.
-fn format_line(rt: &mut Rt, args: &[Value]) -> PyResult<String> {
+/// The file descriptors of the console's streams, which decide its colors.
+const STDOUT: i64 = 1;
+const STDERR: i64 = 2;
+
+/// Calls the `internal:bun/inspect` export `export` (Bun's console formatter) and returns
+/// the text it formats.
+fn console_formatter(rt: &mut Rt, export: &'static str, args: &[Value]) -> PyResult<String> {
+    let module = super::library::load(super::vm_of(rt), "internal:bun/inspect")?;
+    let key = name(rt, export)?;
+    let function = attribute::getattr(rt, module, key)?;
+    let text = super::call_this(rt, function, Value::UNDEFINED, args)?;
+    Ok(Gc::<Str>::exact(text).map_or_else(String::new, rust_text))
+}
+
+/// The console line of `args` when each prints as its `ToString` (strings, numbers, booleans,
+/// `null`, `undefined`) and no string is a format string; `None` otherwise. Bun's formatter
+/// prints them so, and they need not load it.
+fn plain_line(rt: &mut Rt, args: &[Value]) -> PyResult<Option<String>> {
     let mut line = String::new();
     for (index, &value) in args.iter().enumerate() {
         if index > 0 {
             line.push(' ');
         }
-        if value.is_str() {
+        if let Some(text) = Gc::<Str>::exact(value) {
+            let text = rust_text(text);
+            if index + 1 < args.len() && text.contains('%') {
+                return Ok(None);
+            }
+            line.push_str(&text);
+        } else if value.is_float() && value.as_f64() == 0.0 && value.as_f64().is_sign_negative() {
+            line.push_str("-0");
+        } else if value.is_int() || value.is_float() || value.is_bool() || value.is_none() || value.is_undefined() {
             line.push_str(&to_text(rt, value)?);
         } else {
-            line.push_str(&inspect(rt, value, 0)?);
+            return Ok(None);
         }
     }
+    Ok(Some(line))
+}
+
+/// The line `console.log(...args)` writes to `fd`, with its newline: [`plain_line`], else
+/// Bun's formatter (`formatLog`).
+fn format_line(rt: &mut Rt, args: &[Value], fd: i64) -> PyResult<String> {
+    let mut line = match plain_line(rt, args)? {
+        Some(line) => line,
+        None => {
+            let values = list::from_slice(rt, args)?;
+            console_formatter(rt, "formatLog", &[values, int_value(fd)])?
+        }
+    };
     line.push('\n');
     Ok(line)
 }
 
 fn console_log(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let line = format_line(rt, args)?;
+    let line = format_line(rt, args, STDOUT)?;
     write_stream(rt, "stdout", &line)?;
     Ok(Value::UNDEFINED)
 }
 
 fn console_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let line = format_line(rt, args)?;
+    let line = format_line(rt, args, STDERR)?;
     write_stream(rt, "stderr", &line)?;
     Ok(Value::UNDEFINED)
 }
@@ -389,12 +428,27 @@ fn console_assert(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let mut line = String::from("Assertion failed");
     if args.len() > 1 {
         line.push_str(": ");
-        let rest = format_line(rt, &args[1..])?;
+        let rest = format_line(rt, &args[1..], STDERR)?;
         line.push_str(&rest);
     } else {
         line.push('\n');
     }
     write_stream(rt, "stderr", &line)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `console.dir(value, options)`: the value at `options.depth`.
+fn console_dir(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let mut line = console_formatter(rt, "formatDir", &[arg(args, 0), arg(args, 1), int_value(STDOUT)])?;
+    line.push('\n');
+    write_stream(rt, "stdout", &line)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `console.table(data, properties)`.
+fn console_table(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = console_formatter(rt, "consoleTable", &[arg(args, 0), arg(args, 1), int_value(STDOUT)])?;
+    write_stream(rt, "stdout", &text)?;
     Ok(Value::UNDEFINED)
 }
 

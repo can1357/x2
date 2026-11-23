@@ -48,7 +48,7 @@ import {
     executeCustomMatcher,
     matcherNameOf,
 } from "internal:bun/test/extend";
-import { inspect, isConstructor } from "internal:bun/test/format";
+import { inspect, isConstructor } from "internal:bun/inspect";
 import { getMockCalls, getMockResults } from "internal:bun/test/mock";
 import { countInlineSnapshot, matchInlineSnapshot, matchSnapshot } from "internal:bun/test/snapshot";
 import { type RunningTest, state } from "internal:bun/test/state";
