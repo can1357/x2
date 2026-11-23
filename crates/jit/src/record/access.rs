@@ -930,6 +930,16 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
     let code = rec.code();
     let name = code.attr_sites().get(insn.c)?.name;
     let rt = runtime_mut(rec);
+    // A module's own `__getattribute__` keeps `probe_load` generic; an exact module whose
+    // namespace value no type descriptor overrides is an entry of its namespace, as the
+    // interpreter's module plan (`LOAD_ATTR_MODULE`) resolves it.
+    if let Some(namespace) = vm::modules::cache_namespace(rt, object, name) {
+        let index = dict::str_entry_index(namespace, Gc::<Str>::exact(name)?)?;
+        let keys = dict::keys_version(rt, namespace);
+        let load = Load::Module { module: object, namespace, index, keys };
+        return (keys != 0 && keys != vm::quicken::POISON)
+            .then(|| (rt.type_of(object).version.get(), load));
+    }
     let Ok(plan) = objects::attrs::probe_load(rt, object, name) else {
         rt.clear_exception();
         return None;

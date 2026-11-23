@@ -221,7 +221,7 @@ fn readonly_namespace(rt: &mut Rt, _this: Value, _value: Option<Value>) -> PyRes
 }
 
 /// A namespace eligible for a plain module-value cache (no type descriptor takes priority).
-pub(crate) fn cache_namespace(rt: &Rt, value: Value, name: Value) -> Option<Gc<dict::Dict>> {
+pub fn cache_namespace(rt: &Rt, value: Value, name: Value) -> Option<Gc<dict::Dict>> {
     if !rt.is_exact(value, BuiltinType::Module) {
         return None;
     }
