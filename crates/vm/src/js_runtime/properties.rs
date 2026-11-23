@@ -639,7 +639,9 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         }
         return Ok(None);
     }
-    Ok(None)
+    // No dict: own string and symbol properties may still be ordinary inline values.
+    Ok(objects::attrs::instance_attribute(rt, object, key)?
+        .map(|value| Property::data(value, true, true, true)))
 }
 
 pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {

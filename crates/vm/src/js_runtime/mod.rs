@@ -1209,11 +1209,7 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(Value::from_bool(array_props::delete(rt, items, key)?));
     }
     if symbols::is_symbol(rt, key) {
-        if let Some(storage) = symbols::own_dict(rt, obj)
-            && dict::lookup(rt, storage, key)?.is_some()
-        {
-            dict::delitem(rt, storage, key)?;
-        }
+        symbols::delete(rt, obj, key)?;
         return Ok(Value::TRUE);
     }
     if obj.is_obj() {
@@ -1363,14 +1359,7 @@ fn copy_enumerable(
     abi::rooted(rt, 1, |rt, roots| {
         let keys = own_keys(rt, source)?;
         roots.set(0, keys.value(rt));
-        if let Some(storage) = symbols::own_dict(rt, source) {
-            let mut cursor = 0;
-            while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-                if symbols::is_symbol_value(key) {
-                    list::append(rt, keys, key)?;
-                }
-            }
-        }
+        symbols::append_own_symbols(rt, source, keys)?;
         for index in 0..list::len(keys) {
             let key = list::item_at(keys, index).expect("snapshot key");
             if let Some(property) = properties::reflect_own(rt, source, key)?

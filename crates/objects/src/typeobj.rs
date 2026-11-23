@@ -286,6 +286,10 @@ pub struct Type {
     /// One bit per shared key (bit `hash % 64` of each key's string hash), so most names that
     /// are not shared keys are rejected without a dict probe (§15.1).
     pub shared_key_bloom: Cell<u64>,
+    /// Positions of anonymous JS symbol pairs among the shared string slots. A set bit
+    /// reserves that slot for an instance's own symbol key and the next for its value.
+    /// Holds no GC edges; owned by `crate::attrs`.
+    pub(crate) shared_symbol_slots: Cell<u64>,
     /// The native `__next__` body of exact instances of this type, for interpreters that
     /// advance a native iterator without a call (objects-api §17.3).
     ///
@@ -957,6 +961,7 @@ fn init_type(ty: Gc<Type>) {
     ty.builtin.set(None);
     ty.inline_capacity.set(0);
     ty.shared_key_bloom.set(0);
+    ty.shared_symbol_slots.set(0);
     ty.iternext.set(None);
     ty.iternext_into.set(None);
     ty.iternext_fast.set(None);

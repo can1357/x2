@@ -343,11 +343,12 @@ pub fn state_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
 /// of the class (CPython's `LOAD_METHOD` instance-dict check). `None` when the instance holds
 /// none.
 ///
-/// Never materialises; runs no Python code for `str` names.
+/// Never materialises; runs no Python code for `str` names or JS symbols.
 pub fn instance_attribute(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
     if let Some(instance) = instance::inline_instance(obj) {
         let Some(key) = Gc::<Str>::downcast(name) else {
-            return Ok(None);
+            return Ok(symbol_pairs(instance)
+                .find_map(|(_, symbol, value)| (name == symbol).then_some(value)));
         };
         let _ = string::hash(rt, key);
         return Ok(key_index(rt.type_of(obj), key)
@@ -422,22 +423,28 @@ const fn bloom_bit(hash: i64) -> u64 {
     1 << (hash as u64 % 64)
 }
 
-/// Appends `name` to `ty`'s shared keys when there is room (fewer keys than the class's inline
-/// capacity), returning its index. A key that shadows a class attribute re-assigns the class
-/// version (the shadowing invariant of §15.1).
+/// The first unassigned index. Each bit in the symbol mask represents two slots, neither
+/// of which has an entry in the shared string keys.
+fn next_inline_index(ty: Gc<Type>, keys: Option<Gc<Dict>>) -> usize {
+    keys.map_or(0, dict::len) + 2 * ty.shared_symbol_slots.get().count_ones() as usize
+}
+
+/// Appends `name` to `ty`'s shared keys when there is room, returning its index. A key
+/// that shadows a class attribute re-assigns the class version (§15.1).
 fn append_key(rt: &mut Rt, ty: Gc<Type>, name: Gc<Str>) -> PyResult<Option<usize>> {
     let capacity = usize::from(instance::capacity(rt, ty));
-    let keys = if let Some(keys) = shared_keys(ty) {
+    let keys = shared_keys(ty);
+    let index = next_inline_index(ty, keys);
+    if index >= capacity {
+        return Ok(None);
+    }
+    let keys = if let Some(keys) = keys {
         keys
     } else {
         let created = dict::new(rt)?;
         ty.shared_keys.set(rt, ty, created);
         Gc::<Dict>::downcast(created).expect("dict::new returns a dict")
     };
-    let index = dict::len(keys);
-    if index >= capacity {
-        return Ok(None);
-    }
     let interned = intern::intern(rt, name)?;
     let position = Value::int(index as i64).expect("inline indices are small");
     dict::setitem(rt, keys, interned, position)?;
@@ -511,25 +518,113 @@ fn store_inline(
     }
 }
 
+/// The populated symbol pairs, in inline index (insertion) order.
+fn symbol_pairs(instance: Gc<Instance>) -> impl Iterator<Item = (usize, Value, Value)> {
+    let mut mask = instance.ty().shared_symbol_slots.get();
+    core::iter::from_fn(move || {
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if index + 1 >= instance.used() {
+                mask = 0;
+                break;
+            }
+            let key = instance.slot(index);
+            if !key.is_unbound() {
+                return Some((index, key, instance.slot(index + 1)));
+            }
+        }
+        None
+    })
+}
+
+/// The own inline identity-keyed properties of `obj`, in insertion order. The JS runtime
+/// supplies only identity-hashed symbols for these slots.
+pub fn inline_symbol_properties(obj: Value) -> impl Iterator<Item = (Value, Value)> {
+    instance::inline_instance(obj)
+        .into_iter()
+        .flat_map(symbol_pairs)
+        .map(|(_, key, value)| (key, value))
+}
+
+/// Sets or deletes an ordinary own symbol property in the inline storage of a JS instance.
+/// `false` delegates to the normal dictionary path (which may materialise the instance).
+/// Only the JS runtime calls this and `key` must be an identity-hashed symbol.
+pub fn try_store_inline_symbol(
+    rt: &mut Rt,
+    obj: Value,
+    key: Value,
+    value: Option<Value>,
+) -> PyResult<bool> {
+    let Some(instance) = instance::inline_instance(obj) else {
+        return Ok(false);
+    };
+    let ty = instance.ty();
+    if ty.js_prototype.get().is_unbound() {
+        return Ok(false);
+    }
+    if let Some((index, _, _)) = symbol_pairs(instance).find(|&(_, found, _)| found == key) {
+        if let Some(value) = value {
+            instance.set_slot(rt, index + 1, value);
+        } else if index + 2 == instance.used() {
+            instance.clear_last(rt); // value
+            instance.clear_last(rt); // key
+        } else {
+            // The fallback deletes from the ordered, materialised dict.
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    let Some(value) = value else {
+        return Ok(true);
+    };
+    let mask = ty.shared_symbol_slots.get();
+    let used = instance.used();
+    let available = mask.checked_shr(used as u32).unwrap_or(0);
+    let index = if available != 0 {
+        used + available.trailing_zeros() as usize
+    } else {
+        let index = next_inline_index(ty, shared_keys(ty));
+        if index + 1 >= instance.limit().min(u64::BITS as usize) {
+            return Ok(false);
+        }
+        // No Python code runs here. If invalidation fails, no pair has been reserved.
+        slots::type_modified(rt, ty, Change::Attribute)?;
+        ty.shared_symbol_slots.set(mask | (1 << index));
+        index
+    };
+    // No allocation or callback between the two stores: a pair is always traced together.
+    instance.append_slot(rt, index, key);
+    instance.append_slot(rt, index + 1, value);
+    Ok(true)
+}
+
 /// Moves `instance`'s inline values into a new dict, in key order, and makes the dict its
-/// storage for good (§15.1). Runs no Python code (the keys are exact `str`s).
+/// storage for good (§15.1). Keys are exact strings and VM-owned identity-hashed symbols.
 fn materialize(rt: &mut Rt, instance: Gc<Instance>) -> PyResult<Gc<Dict>> {
     let ty = instance.ty();
     let created = dict::new(rt)?;
     let namespace = Gc::<Dict>::downcast(created).expect("dict::new returns a dict");
+    let mut symbols = symbol_pairs(instance).peekable();
     if let Some(keys) = shared_keys(ty) {
-        // Keys are in index order (the dict keeps insertion order and never loses an entry).
+        // Both streams are in index order. The symbol mask holds positions, never keys.
         let mut cursor = 0;
         while let Some((key, position)) = dict::next_item(keys, &mut cursor) {
             let index = position.as_int() as usize;
             if index >= instance.used() {
                 break;
             }
+            while let Some((_, key, value)) = symbols.next_if(|&(symbol, _, _)| symbol < index) {
+                dict::setitem(rt, namespace, key, value)?;
+            }
             let value = instance.slot(index);
             if !value.is_unbound() {
                 dict::setitem(rt, namespace, key, value)?;
             }
         }
+    }
+    for (_, key, value) in symbols {
+        dict::setitem(rt, namespace, key, value)?;
     }
     let layout = ty.layout();
     instance

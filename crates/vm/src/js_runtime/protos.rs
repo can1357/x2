@@ -2109,10 +2109,7 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         return Ok(super::array_props::reflect_own(rt, items, key)?.is_some());
     }
     if super::symbols::is_symbol(rt, key) {
-        return match super::symbols::own_dict(rt, obj) {
-            Some(storage) => Ok(dict::lookup(rt, storage, key)?.is_some()),
-            None => Ok(false),
-        };
+        return Ok(super::symbols::own_value(rt, obj, key)?.is_some());
     }
     if let Some(has) = super::typed_array::has_property(rt, obj, key, true)? {
         return Ok(has);

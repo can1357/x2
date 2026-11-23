@@ -2,8 +2,9 @@
 
 use abi::Value;
 use gc::Tracer;
-use objects::native::{self, NativeObject};
 use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::native::{self, NativeObject};
 use objects::string::Str;
 use objects::typeobj::Type;
 use objects::{
@@ -292,19 +293,72 @@ fn description(rt: &mut Rt, value: Value) -> PyResult<Value> {
         .ok_or_else(|| type_error(rt, "Symbol.prototype.description requires that |this| be a symbol or a symbol object"))
 }
 
-/// Finds the storage shared with Python for an object's own symbol keys.
-pub(super) fn own_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
+/// Dict-backed storage for own symbol keys, when present.
+fn own_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
     Gc::<Dict>::downcast(obj)
         .or_else(|| Gc::<Type>::downcast(obj).map(type_namespace))
         .or_else(|| super::native_props::storage(obj))
         .or_else(|| attrs::existing_dict(rt, obj))
 }
 
+fn inline_own(obj: Value, key: Value) -> Option<Value> {
+    attrs::inline_symbol_properties(obj)
+        .find_map(|(symbol, value)| (symbol == key).then_some(value))
+}
+
+pub(super) fn own_value(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+    if let Some(value) = inline_own(obj, key) {
+        return Ok(Some(value));
+    }
+    match own_dict(rt, obj) {
+        Some(storage) => dict::lookup(rt, storage, key),
+        None => Ok(None),
+    }
+}
+
+/// Appends the object's own symbol keys in insertion order, without materialising inline
+/// attributes.
+pub(super) fn append_own_symbols(rt: &mut Rt, obj: Value, out: Gc<List>) -> PyResult<()> {
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, obj);
+        roots.set(1, out.value(rt));
+        if let Some(storage) = own_dict(rt, obj) {
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+                if is_symbol_value(key) {
+                    list::append(rt, out, key)?;
+                }
+            }
+        } else {
+            for (key, _) in attrs::inline_symbol_properties(obj) {
+                list::append(rt, out, key)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn delete(rt: &mut Rt, obj: Value, key: Value) -> PyResult<()> {
+    let storage = if inline_own(obj, key).is_some() {
+        if attrs::try_store_inline_symbol(rt, obj, key, None)? {
+            return Ok(());
+        }
+        attrs::instance_dict(rt, obj)?
+    } else {
+        own_dict(rt, obj)
+    };
+    if let Some(storage) = storage
+        && dict::lookup(rt, storage, key)?.is_some()
+    {
+        dict::delitem(rt, storage, key)?;
+    }
+    Ok(())
+}
+
 pub(super) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
     let class = Gc::<Type>::downcast(obj);
     if class.is_none()
-        && let Some(storage) = own_dict(rt, obj)
-        && let Some(value) = dict::lookup(rt, storage, key)?
+        && let Some(value) = own_value(rt, obj, key)?
     {
         return Ok(Some(value));
     }
@@ -330,6 +384,9 @@ pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult
                 break;
             }
         }
+    }
+    if attrs::try_store_inline_symbol(rt, obj, key, Some(value))? {
+        return Ok(());
     }
     let storage = if let Some(storage) = own_dict(rt, obj) {
         Some(storage)

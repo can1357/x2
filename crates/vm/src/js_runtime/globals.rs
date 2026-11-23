@@ -919,14 +919,7 @@ fn object_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         super::array_props::append_own_symbols(rt, items, out)?;
         return Ok(out.value(rt));
     }
-    if let Some(storage) = super::symbols::own_dict(rt, obj) {
-        let mut cursor = 0;
-        while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-            if super::symbols::is_symbol(rt, key) {
-                list::append(rt, out, key)?;
-            }
-        }
-    }
+    super::symbols::append_own_symbols(rt, obj, out)?;
     Ok(out.value(rt))
 }
 

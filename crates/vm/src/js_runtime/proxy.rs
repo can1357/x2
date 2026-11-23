@@ -986,14 +986,7 @@ fn ordinary_own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
         }
         let out = super::string_keys(rt, object, false)?;
         roots.set(0, out.value(rt));
-        if let Some(storage) = symbols::own_dict(rt, object) {
-            let mut cursor = 0;
-            while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-                if symbols::is_symbol_value(key) {
-                    list::append(rt, out, key)?;
-                }
-            }
-        }
+        symbols::append_own_symbols(rt, object, out)?;
         Ok(out)
     })
 }
