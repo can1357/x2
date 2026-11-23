@@ -1,0 +1,76 @@
+keys write,end,close,flush,error true
+w 6 2
+{done:false, value:u8[104,101,108,108,111,32,65,66,120]}
+keys write,end,close,flush,error true
+w 6 2
+{done:false, value:u8[104,101,108,108,111,32,65,66,120]}
+{done:true, value:undefined}
+pulls 2
+direct text => ab
+direct resolve w/o close => ab
+direct sync later => st
+direct end => u8[101]
+direct close(err) !! Error: source failed
+direct throws !! Error: thrown
+direct rejects !! Error: rej
+direct close(0) => z
+late 0
+direct late write => hw
+direct byob !! TypeError: A BYOB reader requires a ReadableStream with an underlying byte source
+direct response => response
+{done:false, value:u8[49]}
+cancelled with bye
+utf-8
+u8[104,226,130,172],u8[240,159,152,128,33],u8[53],u8[239,191,189]
+utf-8 false false
+"h","€","�"
+tds bad label !! RangeError: Unsupported encoding label "nope" [ERR_ENCODING_NOT_SUPPORTED]
+tds string !! TypeError: The "chunk" argument must be of type BufferSource. Received type string ('str') [ERR_INVALID_ARG_TYPE]
+"h","i"
+fatal !! TypeError: The encoded data was not valid for encoding utf-8 [ERR_ENCODING_INVALID_ENCODED_DATA]
+é
+a€b
+gzip u8[31,139,8,0,0,0,0,0,0,19],u8[203,72,205,201,201,87,40,207,47,202,73,1,0,133,17,74,13,11,0,0,0]
+gzip roundtrip => roundtrip gzip
+gzip truncated !! TypeError: unexpected end of file
+gzip trailing !! TypeError: inflate failed
+gzip double => roundtrip gziproundtrip gzip
+gzip garbage !! TypeError: inflate failed
+gzip empty !! TypeError: unexpected end of file
+gzip empty comp u8[31,139,8,0,0,0,0,0,0,19,3,0,0,0,0,0,0,0,0,0]
+deflate u8[120,156],u8[203,72,205,201,201,87,40,207,47,202,73,1,0,26,11,4,93]
+deflate roundtrip => roundtrip deflate
+deflate truncated !! TypeError: unexpected end of file
+deflate trailing !! TypeError: Trailing junk found after the end of the compressed stream [ERR_TRAILING_JUNK_AFTER_STREAM_END]
+deflate double !! TypeError: Trailing junk found after the end of the compressed stream [ERR_TRAILING_JUNK_AFTER_STREAM_END]
+deflate garbage !! TypeError: inflate failed
+deflate empty !! TypeError: unexpected end of file
+deflate empty comp u8[120,156,3,0,0,0,0,1]
+deflate-raw u8[203,72,205,201,201,87,40,207,47,202,73,1,0]
+deflate-raw roundtrip => roundtrip deflate-raw
+deflate-raw truncated !! TypeError: unexpected end of file
+deflate-raw trailing !! TypeError: Trailing junk found after the end of the compressed stream [ERR_TRAILING_JUNK_AFTER_STREAM_END]
+deflate-raw double !! TypeError: Trailing junk found after the end of the compressed stream [ERR_TRAILING_JUNK_AFTER_STREAM_END]
+deflate-raw garbage !! TypeError: inflate failed
+deflate-raw empty !! TypeError: unexpected end of file
+deflate-raw empty comp u8[3,0]
+brotli u8[11,5,128,104,101,108,108,111,32,119,111,114,108,100,3]
+brotli roundtrip => roundtrip brotli
+brotli truncated !! TypeError: unexpected end of file
+brotli trailing !! TypeError: Trailing junk found after the end of the compressed stream [ERR_TRAILING_JUNK_AFTER_STREAM_END]
+brotli double !! TypeError: Trailing junk found after the end of the compressed stream [ERR_TRAILING_JUNK_AFTER_STREAM_END]
+brotli garbage !! TypeError: unexpected end of file
+brotli empty !! TypeError: unexpected end of file
+brotli empty comp u8[59]
+zstd u8[40,181,47,253,0,88,89,0,0,104,101,108,108,111,32,119,111,114,108,100]
+zstd roundtrip => roundtrip zstd
+zstd truncated !! TypeError: unexpected end of file
+zstd trailing !! TypeError: Trailing junk found after the end of the compressed stream [ERR_TRAILING_JUNK_AFTER_STREAM_END]
+zstd double => roundtrip zstdroundtrip zstd
+zstd garbage !! TypeError: zstd decode failed
+zstd empty !! TypeError: unexpected end of file
+zstd empty comp u8[40,181,47,253,32,0,1,0,0]
+comp number !! TypeError: The "chunk" argument must be of type BufferSource. Received type number (5) [ERR_INVALID_ARG_TYPE]
+bad format !! TypeError: The argument 'format' must be one of: deflate, deflate-raw, gzip, brotli, zstd. Received 'br' [ERR_INVALID_ARG_VALUE]
+no format !! TypeError: The argument 'format' must be one of: deflate, deflate-raw, gzip, brotli, zstd. Received undefined [ERR_INVALID_ARG_VALUE]
+big roundtrip true

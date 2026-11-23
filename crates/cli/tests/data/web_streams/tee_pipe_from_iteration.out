@@ -1,0 +1,48 @@
+released closed !! TypeError: Invalid state: Writer has been released [ERR_INVALID_STATE]
+released ready => undefined
+released closed2 !! TypeError: Invalid state: Writer has been released [ERR_INVALID_STATE]
+true {done:false, value:[object Object]} {done:true, value:undefined} {done:false, value:[object Object]}
+tee cancel ["one","two"]
+tee err 1 !! Error: tee err
+tee err 2 !! Error: tee err
+1,2,closed
+pipe dest error !! Error: dest fail
+src canceled with dest fail
+pipe src error !! Error: src fail
+dest aborted with src fail
+preventClose k
+pipeTo locked !! TypeError: Invalid state: The ReadableStream is locked [ERR_INVALID_STATE]
+pipeTo bad dest !! TypeError: ReadableStream.prototype.pipeTo requires a WritableStream destination
+pipeThrough bad !! TypeError: The transform's 'readable' property must be a ReadableStream
+pipeThrough bad writable !! TypeError: The transform's 'writable' property must be a WritableStream
+pipeTo bad signal !! TypeError: The pipe options' 'signal' property must be an AbortSignal
+qq
+ab gh
+xy
+s str
+from num !! TypeError: 1 must be iterable [ERR_ARG_NOT_ITERABLE]
+from obj !! TypeError: {} must be iterable [ERR_ARG_NOT_ITERABLE]
+from promise values => pv
+{done:false, value:"n"}
+return called true
+{done:false, value:1}
+{done:true, value:"done"}
+false {done:true, value:undefined}
+prevent locked false
+iter3 cancel bye
+iter error !! Error: iterr
+next,return
+values locked !! TypeError: Invalid state: ReadableStream is locked [ERR_INVALID_STATE]
+sink aborted Error
+slow canceled Error
+aborted pipe !! Error: stop piping
+ticks>0 true
+chunk 1,2
+chunk 3
+v a
+locked after break false
+a 1
+b 2
+x 1
+3456
+decoded €!

@@ -1,0 +1,35 @@
+start:2 ds:1 pull:1
+true {done:false, value:"a"} {done:false, value:"p3"}
+start:2 ds:1 pull:1 pull:1 pull:1
+{done:false, value:"p4"} {done:false, value:"p5"} {done:false, value:"p6"}
+false
+closed after release !! TypeError: Invalid state: Reader released [ERR_INVALID_STATE]
+read after release !! TypeError: Invalid state: The reader is not attached to a stream [ERR_INVALID_STATE]
+read errored !! Error: boom
+closed errored !! Error: boom
+cancel errored !! Error: boom
+cancel got why
+cancel => undefined
+cancel again => undefined
+text => x€
+json => {"a":[1,2]}
+bytes => u8[195,169,65,65]
+blob => true 4 ""
+text bad chunk !! TypeError: Expected text, ArrayBuffer or ArrayBufferView
+text errored !! TypeError: bad
+text locked !! TypeError: Invalid state: ReadableStream is locked [ERR_INVALID_STATE]
+locked during text false
+text value => a
+locked async true
+late => late
+after false
+1,2
+ds6 3
+ds7 16
+ds7b 11
+ds8 7
+size throws !! Error: sz
+size NaN !! RangeError: The queuing strategy's chunk size must be a non-negative, finite number
+start throws !! Error: st
+start rejects !! Error: st2
+pull rejects !! Error: pl

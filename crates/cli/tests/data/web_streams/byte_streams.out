@@ -1,0 +1,24 @@
+bs start 0 null
+pull byobRequest 4
+{done:false, value:u8[7,8]}
+pull byobRequest 4
+{done:false, value:Uint16Array[7,8]} 0 false
+pull byobRequest null
+{done:false, value:u8[1,2,3]}
+byob on default stream !! TypeError: A BYOB reader requires a ReadableStream with an underlying byte source
+byob read no view !! TypeError: ReadableStreamBYOBReader.prototype.read requires an ArrayBufferView
+byob zero view !! TypeError: Invalid state: The view passed to read() must have a non-zero byteLength [ERR_INVALID_STATE]
+bytes enqueue string !! TypeError: The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('x') [ERR_INVALID_ARG_TYPE]
+bytes size fn !! RangeError: The queuing strategy of a readable byte stream cannot have a size function
+bad type !! TypeError: 'nope' is not a valid underlying source 'type'; expected "bytes", "direct", or undefined
+enqueue detaches 0
+auto view 8
+u8[5,6]
+{done:true, value:u8[]}
+{done:false, value:u8[1,2,3]}
+u8[1,2],u8[3] u8[1,2],u8[3]
+hi
+iter u8[1]
+iter u8[2]
+{done:false, value:u8[1,2,3]} {done:false, value:u8[4]} {done:true, value:u8[]}
+false ["u8[1]","u8[2]"] 2 false

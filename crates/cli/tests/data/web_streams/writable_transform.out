@@ -1,0 +1,41 @@
+ds 2 true
+ds2 0
+ds3 -1
+ds4 2
+start write:a write:b write:c close
+closed => undefined
+write after close !! TypeError: Cannot write to a WritableStream that is closing or closed
+close again !! TypeError: Invalid state: Cannot close a WritableStream that is closed or errored [ERR_INVALID_STATE]
+write throws !! Error: wfail
+closed after write error !! Error: wfail
+ready after error !! Error: wfail
+ds after error null
+abort sink r1
+abort => undefined
+abort locked !! TypeError: Invalid state: Cannot abort a locked WritableStream [ERR_INVALID_STATE]
+close locked !! TypeError: Invalid state: Cannot close a locked WritableStream [ERR_INVALID_STATE]
+getWriter twice !! TypeError: Invalid state: WritableStream is locked [ERR_INVALID_STATE]
+start error write !! Error: early
+signal true stop
+released write !! TypeError: Invalid state: Writer is not bound to a WritableStream [ERR_INVALID_STATE]
+released ds !! TypeError: Invalid state: Writer is not bound to a WritableStream [ERR_INVALID_STATE]
+sink type !! RangeError: The underlying sink's 'type' property is reserved and must not be present
+ws ctor writer bad !! TypeError: WritableStreamDefaultWriter constructor requires a WritableStream as its first argument
+ws7 direct
+"AB","!","CD","!","END"
+identity ds 1 false
+1
+transform throws !! Error: tfail
+readable errored !! Error: tfail
+terminated read => {done:true, value:undefined}
+terminated write !! TypeError: The TransformStream has been terminated
+ds5 2
+ds5 1
+tw5 ds 1
+{done:false, value:1}
+tw5 ds2 1
+readableType !! RangeError: The transformer's 'readableType' property is reserved and must not be present
+transformer cancel rc
+write after readable cancel !! undefined: undefined
+flush rejects !! Error: ffail
+readable after flush !! Error: ffail

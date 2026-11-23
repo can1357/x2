@@ -1,0 +1,58 @@
+[["a","1, 3"],["b","2"],["c","z"],["set-cookie","x=1"],["set-cookie","y=2"]] 5 1, 3 x=1, y=2 ["x=1","y=2"] ["x=1","y=2"] {"set-cookie":["x=1","y=2"],"b":"2","a":"1, 3","c":"z"} {"set-cookie":["x=1","y=2"],"b":"2","a":"1, 3","c":"z"}
+getAll a !! TypeError: Only "set-cookie" is supported.
+["a","b","c","set-cookie","set-cookie"] ["1, 3","2","z","x=1","y=2"]
+fe a 1, 3 true 7
+fe b 2 true 7
+fe c z true 7
+fe set-cookie x=1 true 7
+fe set-cookie y=2 true 7
+bad name !! TypeError: Invalid header name: 'bad name'
+bad value !! TypeError: Header 'x' has invalid value
+bad pair !! TypeError: Header sub-sequence must contain exactly two items
+number init !! TypeError: Type error
+append 1 arg !! TypeError: Not enough arguments [ERR_MISSING_ARGS]
+get 0 args !! TypeError: Not enough arguments [ERR_MISSING_ARGS]
+1, 2 1 true null
+false 4
+["q=1"]
+é 0
+{"value":["b","2"],"done":false}
+["a","b"]
+text/plain 1 "a b"
+value > 0xff !! TypeError: Header 'x' has invalid value
+{"content-type":"v","accept":"v","cookie":"v","authorization":"v","content-length":"v","host":"v","set-cookie":["v"],"x-b":"v","x-a":"v","zeta":"v"} ["accept","authorization","content-length","content-type","cookie","host","x-a","x-b","zeta","set-cookie"]
+a=1; b=2
+[["x-a","2"],["x-m","3"],["x-z","1"]]
+[["m","1"]]
+symbol key !! TypeError: Cannot convert a symbol to a string
+true undefined text/plain;charset=utf-8 2 0 c.txt ["1","2"] true null 5 orig.bin app/x
+{"a":["1","2"],"b":{},"c":{},"f":{}} {"a":["1","2"],"b":{},"c":{},"f":{}}
+["a","b","c","a","f"] 5 false
+["only"] ["a","b","c","f"]
+["b","c","f"]
+append 1 !! TypeError: Not enough arguments [ERR_MISSING_ARGS]
+string with filename !! TypeError: Expected argument to be a Blob.
+has 0 !! TypeError: Not enough arguments [ERR_MISSING_ARGS]
+ctor arg => 0
+[object Object]
+fe b object true 3
+fe c object true 3
+fe f object true 3
+fe 1 string true 3
+[["a","1"],["b"," x y"],["c",""]] [["q","1"]] [["q","2"]]
+from num !! TypeError: input must be a string or ArrayBufferView [ERR_INVALID_ARG_TYPE]
+from none !! TypeError: input must not be empty [ERR_INVALID_ARG_TYPE]
+from bad mp !! Error: missing final boundary while parsing FormData
+"------WKB\r\nContent-Disposition: form-data; name=\"b\"; filename=\"\"\r\nContent-Type: text/plain;charset=utf-8\r\n\r\nxx\r\n------WKB\r\nContent-Disposition: form-data; name=\"c\"; filename=\"c.txt\"\r\nContent-Type: application/octet-stream\r\n\r\nyy\r\n------WKB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"renamed.bin\"\r\nContent-Type: app/x\r\n\r\nz\r\n------WKB\r\nContent-Disposition: form-data; name=\"1\"\r\n\r\n[object Object]\r\n------WKB--\r\n"
+true
+[["b","File(undefined,\"\",xx)"],["c","File(c.txt,\"text/plain;charset=utf-8\",yy)"],["f","File(renamed.bin,\"application/octet-stream\",z)"],["1","[object Object]"]]
+mp1 => [["a","File(a.txt,\"text/plain;charset=utf-8\",AAA)"],["t","hello"],["b","File(b.bin,\"application/octet-stream\",BBB)"]]
+mp2 => [["a","File(a.txt,\"image/png\",AAA)"]]
+mp3 => [["q\\\"x","File(f\\\"g,\"\",v)"]]
+mp4 png sniff => [["p","File(undefined,\"\",PNG\r\n\u001a\nzz)"]]
+mp exts => [["a.TXT","File(a.TXT,\"text/plain;charset=utf-8\",zz)"],["x.json","File(x.json,\"application/json;charset=utf-8\",zz)"],["y.js","File(y.js,\"text/javascript;charset=utf-8\",zz)"],["z.unknownext","File(z.unknownext,\"\",zz)"],["noext","File(noext,\"\",zz)"],[".bashrc","File(.bashrc,\"\",zz)"],["a.tar.gz","File(a.tar.gz,\"application/gzip\",zz)"]]
+mp garbage !! TypeError: FormData parse error missing final boundary [ERR_FORMDATA_PARSE_ERROR]
+mp quoted boundary => [["x","1"]]
+urlenc => [["a","é"],["b",""]]
+no ct !! TypeError: Can't decode form data from body because of incorrect MIME type/boundary [ERR_FORMDATA_PARSE_ERROR]
+"------WKB\r\nContent-Disposition: form-data; name=\"na%22me%0D%0A\"\r\n\r\nv\r\nx\r\n------WKB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"fi%22le%0D%0A.txt\"\r\nContent-Type: application/octet-stream\r\n\r\n1\r\n------WKB--\r\n"

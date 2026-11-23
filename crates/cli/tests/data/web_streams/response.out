@@ -1,0 +1,66 @@
+201 Made true default "" false false true false
+text => abc
+text again !! TypeError: Body already used [ERR_BODY_ALREADY_USED]
+true
+status 99 !! RangeError: The status provided (99) must be 101 or in the range of [200, 599]
+status 600 !! RangeError: The status provided (600) must be 101 or in the range of [200, 599]
+status 204 => 204
+status 101 => 101
+status 250 => 250
+status 200.7 => 200
+204 with body => 204
+statusText newline => a
+b
+error 0 false "" null false
+301 http://x.com/a default null
+redirect bad status !! RangeError: Failed to execute 'redirect' on 'Response': Invalid status code
+redirect rel => /rel
+redirect default => 302
+redirect obj => b
+{"x":[1]} 200 application/json;charset=utf-8
+json undefined !! TypeError: Value is not JSON serializable
+json no args => 
+json init => [["content-type","zz"]]
+null "" false 0
+clone me clone me
+clone used !! TypeError: Body is disturbed or locked [ERR_BODY_ALREADY_USED]
+s1! s1!
+stream text => str!
+bytes => u8[195,169]
+arrayBuffer => 2
+json => {"a":1}
+blob type default => "text/plain;charset=utf-8"
+blob type header => "Foo/Bar"
+blob type blob => "a/b"
+blob of bytes => "text/plain;charset=utf-8"1
+body then text => false,q
+locked body !! TypeError: Body already used [ERR_BODY_ALREADY_USED]
+disturbed body !! TypeError: Body already used [ERR_BODY_ALREADY_USED]
+textStream => true,hello
+init bad !! TypeError: Failed to construct 'Response': The provided body value is not of type 'ResponseInit' [ERR_INVALID_ARG_TYPE]
+[["a","1"]]
+blob body => blob!
+ab body => hi
+usp body => a=b+c
+number body => 123
+obj body => [object Object]
+asyncgen body => ab
+gen fn body => q
+dataview body => B
+bom text => A
+locked stream body !! TypeError: Body object should not be disturbed or locked
+A
+ct string null
+ct blob typed a/b
+ct file null
+ct usp application/x-www-form-urlencoded;charset=UTF-8
+ct bytes null
+ct stream null
+late ct null
+true
+ERR_INVALID_STATE Invalid state: ReadableStream has already been used
+ERR_INVALID_STATE Invalid state: ReadableStream has already been used
+after text locked false
+ERR_INVALID_STATE Invalid state: ReadableStream has already been used
+disturbed ERR_INVALID_STATE Invalid state: ReadableStream has already been used
+r3 locked true

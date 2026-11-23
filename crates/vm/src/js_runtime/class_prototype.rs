@@ -64,7 +64,6 @@ pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Val
         .then_some(wrapper)
 }
 
-pub(crate) fn mark_class(rt: &Rt, ty: Gc<Type>) {
     // A custom metaclass can return a class that already has its own prototype.
     if !is_class(ty) && ty.has_flags(TypeFlags::HEAP_TYPE) {
         ty.js_prototype.set(rt, ty, Value::NONE);

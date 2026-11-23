@@ -1,6 +1,14 @@
 //! Locate the pinned CPython stdlib, compile its importlib bootstrap and record its digest
-//! (`bootstrap_digest.rs`), the self-hosted TypeScript library (`build_tslib.rs`), and the
-//! vendored C stdlib modules (`build_cext.rs`).
+//! (`bootstrap_digest.rs`), the self-hosted TypeScript library (`build_tslib.rs`), the
+//! vendored C stdlib modules (`build_cext.rs`), and link the system libbrotli for
+//! `internal:brotli` (ADR 0189).
+//!
+//! libbrotli's directory comes from `X2_BROTLI_LIB_DIR`, else `pkg-config --variable=libdir
+//! libbrotlienc` when building for the host, else the Homebrew prefixes on macOS, where the
+//! static archives are preferred and must contain the target architecture (`lipo -archs`).
+//! With a usable library the build links `brotlienc`, `brotlidec` and `brotlicommon` and sets
+//! `cfg(x2_brotli)`; without one `internal:brotli` raises on use, as `_zstd` is left out
+//! without libzstd.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,6 +75,77 @@ fn main() {
     println!("cargo:rerun-if-changed={ROOT}/lib/ts");
     build_tslib::build(&root, &out).unwrap_or_else(|error| panic!("TypeScript library: {error}"));
     build_cext::build(&root);
+    link_brotli();
+}
+
+/// Links libbrotli when a usable copy exists, setting `cfg(x2_brotli)`.
+fn link_brotli() {
+    println!("cargo:rustc-check-cfg=cfg(x2_brotli)");
+    println!("cargo:rerun-if-env-changed=X2_BROTLI_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    let Some((directory, kind)) = find_brotli() else {
+        return;
+    };
+    println!("cargo:rustc-link-search=native={}", directory.display());
+    for library in ["brotlienc", "brotlidec", "brotlicommon"] {
+        println!("cargo:rustc-link-lib={kind}={library}");
+    }
+    println!("cargo:rustc-cfg=x2_brotli");
+}
+
+/// The directory holding usable libbrotli libraries and how to link them (`static` or `dylib`).
+fn find_brotli() -> Option<(PathBuf, &'static str)> {
+    let macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.extend(env::var_os("X2_BROTLI_LIB_DIR").map(PathBuf::from));
+    candidates.extend(brotli_pkg_config_libdir());
+    if macos {
+        candidates.push(PathBuf::from("/opt/homebrew/opt/brotli/lib"));
+        candidates.push(PathBuf::from("/usr/local/opt/brotli/lib"));
+    }
+    let kinds: [(&str, &str); 2] = if macos { [("a", "static"), ("dylib", "dylib")] } else { [("so", "dylib"), ("a", "static")] };
+    for directory in candidates {
+        for (extension, kind) in kinds {
+            let paths: Vec<PathBuf> = ["brotlienc", "brotlidec", "brotlicommon"]
+                .iter()
+                .map(|library| directory.join(format!("lib{library}.{extension}")))
+                .collect();
+            if paths.iter().all(|path| path.is_file() && (!macos || has_target_architecture(path))) {
+                for path in &paths {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+                return Some((directory, kind));
+            }
+        }
+    }
+    None
+}
+
+/// `pkg-config`'s libbrotlienc directory, only when building for the host.
+fn brotli_pkg_config_libdir() -> Option<PathBuf> {
+    if env::var("HOST").ok()? != env::var("TARGET").ok()? {
+        return None;
+    }
+    let output = Command::new("pkg-config").args(["--variable=libdir", "libbrotlienc"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+/// Whether the Mach-O library at `path` contains code for the target architecture.
+fn has_target_architecture(path: &Path) -> bool {
+    let architecture = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        _ => return false,
+    };
+    Command::new("lipo").arg("-archs").arg(path).output().is_ok_and(|output| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).split_whitespace().any(|name| name == architecture)
+    })
 }
 
 /// Compiles the pinned importlib bootstrap to verified, target-independent code cache blobs.

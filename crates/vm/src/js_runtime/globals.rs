@@ -1581,7 +1581,7 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     Ok(Value::UNDEFINED)
 }
 
-/// `new Error(message?, options?)`: sets `message`, `name` and `cause`.
+/// `new Error(message?, options?)`: sets `message` and `cause`.
 fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     init_error(rt, this, args, &[])
 }
@@ -1592,15 +1592,6 @@ fn init_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) -> PyR
         v => js_to_string(rt, v)?,
     };
     let message_key = name(rt, "message")?;
-    attribute::setattr(rt, this, message_key, message)?;
-    let actual = rt.type_of(this);
-    let class_name = ERROR_CLASSES
-        .iter()
-        .find(|(key, _)| type_rt(rt, key).is_some_and(|ty| mro::is_subtype(actual, ty)))
-        .map_or("Error", |(_, n)| *n);
-    let name_value = name(rt, class_name)?;
-    let name_key = name(rt, "name")?;
-    attribute::setattr(rt, this, name_key, name_value)?;
     let options = arg(args, 1);
     if Gc::<Dict>::downcast(options).is_some() {
         let cause_key = name(rt, "cause")?;

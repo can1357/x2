@@ -23,12 +23,20 @@
 //! `DataView` (as the builtin classes, sharing the clone of their buffer); the `Error` family
 //! and `DOMException`. Anything else (functions, symbols, `SharedArrayBuffer`s, promises,
 //! weak collections, proxies, Python objects, …) throws a `DataCloneError` `DOMException`.
+//!
+//! Platform objects the self-hosted library implements as JS classes (`Blob`, `File`)
+//! register a *host cloner* through `internal:clone`'s `registerHostCloner(fn)`: before a
+//! class instance is cloned as an ordinary object, each registered function is called with
+//! it and the first result other than `undefined` is its clone, made at serialization.
 
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, attribute, attrs, call, instance, mro};
+use objects::{
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Raised, Rt, SigArg, SigEffects, SigRet, attribute,
+    attrs, call, instance, mro,
+};
 
 use super::buffers::{self, ElemKind, JS_DATA_VIEW_TYPE, JS_TYPED_ARRAY_KINDS};
 use super::collections::{self, Cursor};
@@ -38,9 +46,86 @@ use super::{
     JS_REFERENCE_ERROR_TYPE, JS_SET_TYPE, JS_SYNTAX_ERROR_TYPE, JS_TYPE_ERROR_TYPE,
     JS_URI_ERROR_TYPE, arg, bigint, control, date, int_value, is_callable, is_js_instance,
     js_to_string, name, number_value, own_keys, properties, registered, rust_text, str_is,
-    symbols, type_error, type_rt, web,
+    symbols, type_error, type_rt, vm_of, web,
 };
-use crate::registry::TypeKey;
+use crate::VmThread;
+use crate::registry::{StateKey, TypeKey};
+
+/// The functions registered by `registerHostCloner`, in registration order (a list).
+static HOST_CLONERS: StateKey = StateKey::new("js.structuredClone.hostCloners");
+/// The `internal:clone` module.
+static CLONE_MODULE: StateKey = StateKey::new("js.library.clone");
+
+extern "C" fn register_host_cloner_typed(th: *mut abi::Thread, cloner: Value) -> u64 {
+    // SAFETY: compiled code passes the running thread.
+    let rt = unsafe { Rt::from_thread(th) };
+    objects::to_abi(register_host_cloner(rt, Value::UNDEFINED, &[cloner]))
+}
+
+static REGISTER_HOST_CLONER: NativeSig = NativeSig {
+    entry: register_host_cloner_typed as *const (),
+    thread: true,
+    args: &[SigArg::Value],
+    ret: SigRet::Value,
+    effects: SigEffects::WRITES.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
+};
+
+static CLONE_FUNCTIONS: &[MethodDef] = &[MethodDef::method(
+    "registerHostCloner",
+    NativeFn::Positional { min: 1, max: 1, f: register_host_cloner },
+)
+.with_sig(&REGISTER_HOST_CLONER)];
+
+/// Returns the `internal:clone` module.
+///
+/// # Errors
+/// Allocation failures.
+pub(super) fn clone_module(vm: &mut VmThread) -> PyResult<Value> {
+    let cached = vm.state(&CLONE_MODULE);
+    if !cached.is_unbound() {
+        return Ok(cached);
+    }
+    let module = dict::new(&mut vm.rt)?;
+    let storage = Gc::<Dict>::exact(module).expect("fresh dict");
+    super::add_natives(&mut vm.rt, storage, CLONE_FUNCTIONS)?;
+    vm.set_state(&CLONE_MODULE, module);
+    Ok(module)
+}
+
+/// `registerHostCloner(fn)`: adds `fn` to the host cloners.
+fn register_host_cloner(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let cloner = arg(args, 0);
+    if !is_callable(rt, cloner) {
+        return Err(type_error(rt, "registerHostCloner requires a function"));
+    }
+    let vm = vm_of(rt);
+    let current = vm.state(&HOST_CLONERS);
+    let list = match Gc::<List>::exact(current) {
+        Some(list) => list,
+        None => {
+            let fresh = list::with_capacity(&mut vm.rt, 1)?;
+            vm.set_state(&HOST_CLONERS, fresh.value(&vm.rt));
+            fresh
+        }
+    };
+    list::append(rt, list, cloner)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// The clone a registered host cloner makes of the class instance `value`, if any.
+fn host_clone(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
+    let Some(cloners) = Gc::<List>::exact(vm_of(rt).state(&HOST_CLONERS)) else {
+        return Ok(None);
+    };
+    for index in 0..list::len(cloners) {
+        let cloner = slot(cloners, index);
+        let clone = call::call(rt, cloner, &[value], Value::NONE)?;
+        if !clone.is_undefined() {
+            return Ok(Some(clone));
+        }
+    }
+    Ok(None)
+}
 
 static GLOBAL_FUNCTIONS: &[MethodDef] = &[MethodDef::method(
     "structuredClone",
@@ -166,8 +251,8 @@ pub(super) fn is_class_instance(rt: &Rt, value: Value) -> bool {
     }
     let ty = rt.type_of(value);
     let object = rt.ty(BuiltinType::Object);
-    !ty.js_prototype.get().is_unbound()
-        && mro::mro_types(ty).all(|base| base == object || !base.js_prototype.get().is_unbound())
+    super::class_prototype::is_js_class(ty)
+        && mro::mro_types(ty).all(|base| base == object || super::class_prototype::is_js_class(base))
 }
 
 /// Whether `key` names a private element (`#name`), stored beside the properties of a
@@ -284,7 +369,13 @@ impl Cloner {
         if is_js_instance(rt, value, &JS_ERROR_TYPE) {
             return self.serialize_error(rt, value);
         }
-        if is_ordinary_dict(rt, value) || (!is_callable(rt, value) && is_class_instance(rt, value)) {
+        if !is_callable(rt, value) && is_class_instance(rt, value) {
+            if let Some(clone) = host_clone(rt, value)? {
+                return self.record(rt, value, LEAF, clone, &[]);
+            }
+            return self.serialize_ordinary(rt, value);
+        }
+        if is_ordinary_dict(rt, value) {
             return self.serialize_ordinary(rt, value);
         }
         Err(uncloneable(rt, value))
