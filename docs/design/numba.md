@@ -1,0 +1,45 @@
+# numba on x2: scope (Nov 23, not decided)
+
+numba 0.68.1 does not run on x2. This note sizes what would make it run, so the work can be
+decided. Sources studied: the numba 0.68.1 sdist and CPython 3.15.2's compiler sources.
+
+## Why it cannot run today
+
+numba never executes `co_code`, but it reads it:
+- **Decoding:** `dis._unpack_opargs` turns `co_code` into instructions (`numba/core/bytecode.py:162-207`).
+- **Simulation:** `numba/core/byteflow.py` runs CPython's stack machine symbolically to build numba's own IR (`interpreter.py`, more than 50 opcode handlers).
+- **Other code-object fields:** `co_exceptiontable` (through `dis.Bytecode.exception_entries`), the line table, and `co_consts`, `co_names`, `co_varnames`, `co_cellvars`, `co_freevars`, which must line up with the opcode arguments.
+- **Instruction shapes:** it expects the shapes CPython 3.13–3.15 emit, not just any valid stack program. One example is the `BUILD_LIST/SWAP/FOR_ITER/END_FOR/SWAP` comprehension pattern in `bytecode.py:429-640`. It tolerates some aliases (`LOAD_FAST_BORROW*`, `NOT_TAKEN`) and computes stack effects itself.
+
+x2's code objects carry no CPython bytecode (ADR 0011). `co_code` is an opaque blob encoded as `NOP`s, so numba sees an empty program. x2's `dis` patch (ADR 0094) only patches listing; it doesn't touch `_unpack_opargs`, and its view drops the register operands, so it cannot stand in for `co_code`.
+
+After bytecode, numba also needs:
+1. **The monitoring C API.** `PyMonitoring_EnterScope`, `PyMonitoring_ExitScope` and `_PyMonitoring_Fire*`, used by `_dispatcher.cpp`'s 3.13+ path. x2 declares them but does not implement them.
+2. **`_PySet_NextEntry` through `internal/pycore_setobject.h`** (`_typeof.cpp`). x2 exports the function but ships no `internal/` headers.
+3. **The cached unicode hash.** `_helperlib.c` reads `PyASCIIObject.hash` directly; under x2's headers it must use `_PyX2_UnicodeCachedHash`.
+4. **Every C API symbol numba's generated LLVM code calls**, exported and resolvable by llvmlite. Reference counting goes through `Py_IncRef`/`Py_DecRef` calls, never through inline `ob_refcnt` writes, so x2's object heads suffice.
+5. **numpy's C ABI and numba's NRT array model.** numpy already builds and runs on x2.
+
+## Options
+
+| Option | Size | Verdict |
+|---|---|---|
+| (a) A CPython 3.15 stack-bytecode emitter in x2's compiler, run lazily for the functions numba compiles (and their nested scopes). It reuses x2's AST and symbol table. | A few thousand lines of Rust | Recommended |
+| (b) Port CPython's compiler (`codegen.c` 6,688 lines, `flowgraph.c` 4,250, `assemble.c` 804, `compile.c` 1,808, `instruction_sequence.c` 490, constant folding 996) | 12–18k lines of Rust | Byte-identical output, but a permanent second backend that has to track every CPython release (ADR 0011 rejected this) |
+| (c) An existing pure-Python AST → CPython bytecode compiler | none exists for 3.13+ | `bytecode` only assembles, `python-compiler` targets Python 2, `xdis` only disassembles |
+| (d) Patch numba's front end (`byteflow.py` 2,473 lines, `interpreter.py` 3,646 lines) to read x2 bytecode | medium | A deep fork tied to numba's version; rejected |
+
+The main risk of (a) is that the coverage numba's pattern matchers demand grows toward CPython's full optimiser output. The mitigation is to test the emitter against numba's own `ByteCode` and `Flow` from the first stage, and to fail explicitly on constructs numba does not support.
+
+## Staged plan for (a)
+
+| Stage | Work | Effort |
+|---|---|---|
+| 0 | Build numba's C extensions against x2's headers; list the exact compile/link failures and the patch set. | days |
+| 1 | Emitter MVP: functions, names, attributes, subscripts, calls, arithmetic, comparisons, bool ops, `if`/`while`/`for`, `return`. Validated by numba's `ByteCode` + `Flow`. | 1–2 months |
+| 2 | The rest of the front end: exception table, line table and positions, comprehensions, generators, closures, `with`, `raise`. Code objects with emitted bytecode use CPython's `dis` decoders. | 1–2 months |
+| 3 | Monitoring C API, the set and unicode patches; `import numba` and `@njit` dispatch work. | 2–4 weeks |
+| 4 | Symbol export for generated code, `numba_*`/`NRT_*` wiring, refcount checks. | 2–4 weeks |
+| 5 | numpy/NRT array model, `_typeof` fast paths, numba's test tiers. | 1–3 months |
+
+Total: roughly 4–9 engineering months. PyPy and GraalPy do not support numba either.
