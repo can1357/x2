@@ -55,20 +55,24 @@ numba's tolerance. The code generator is ported over x2's AST and symbol table.
   `FunctionIdentity.from_function`. The monitoring C API is ADR 0180, and `_Py_HashSecret`
   is exported. `import numba` works.
 - **Stages 1 and 2, emitter.** `crates/compiler/src/cpython/` contains:
-  - `codegen/`, a port of `codegen.c` and `compile.c` for function scopes. It covers
-    statements, expressions, calls, comprehensions (PEP 709), closures, generators,
-    `try`/`with`/`raise`, `async`, and annotation scopes.
+  - `codegen/`, a port of `codegen.c` and `compile.c` for function scopes. It covers every
+    statement and expression a function body can hold: comprehensions (PEP 709), closures,
+    generators, `async`, `try`/`try*`/`with`, classes, `match`, PEP 695 generics, and
+    `from __future__ import annotations` (via a port of `ast_unparse.c`).
   - `flowgraph.rs`, `assemble.rs` and `linetable.rs` (encoder and decoder), ported in full.
   - `opcode.rs`, generated from CPython's headers. `_opcode` reads the same tables.
 
   Twins (`vm::code::cpython_code`) recompile the function's file and check it against the
   live code. They fold constants with the runtime's arithmetic.
 - **Verification.**
-  - `cargo test -p compiler --test cpython_emit`: every code object of the corpus is
-    byte-identical to CPython 3.15.2. The corpus files are basic, calls, closures,
-    exceptions, generators, misc, nested, strings and numba_kernels; folding is checked
-    through twins only.
-  - `x2 tools/cpython_emit_golden.py twins`: 161/161 code objects, through the runtime.
+  - `cargo test -p compiler --test cpython_emit`: 22 corpus files, every code object
+    byte-identical to CPython 3.15.2.
+  - `x2 tools/cpython_emit_golden.py twins`: the same corpus through the runtime.
+  - `tools/cpython_emit_golden.py sweep`: every root function is twinned and compared with
+    CPython. numba 0.68.1's sources match on 18,991 of 18,991 functions; the full stdlib,
+    `test/` included, on 60,895 of 60,895.
+  - The numba wheel in x2's index builds, and its smoke test (`@njit` over a NumPy array,
+    `@vectorize`) prints what CPython prints.
 - **Open.**
   - Code compiled from strings or AST objects has no twin yet. numba's parfors, jitclass,
     structref, stencils, `literal_unroll` and array expressions build such code, so
