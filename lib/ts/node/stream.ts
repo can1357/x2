@@ -249,25 +249,28 @@ function checkError(err: Dynamic, w: Dynamic, r: Dynamic): void {
 	}
 }
 
-function destroy(this: Dynamic, err?: Dynamic, cb?: Callback): Dynamic {
-	const r = this._readableState;
-	const w = this._writableState;
+function destroyImpl(self: Dynamic, err?: Dynamic, cb?: Callback): Dynamic {
+	const r = self._readableState;
+	const w = self._writableState;
 	const s = w || r;
 	if ((w && w.destroyed) || (r && r.destroyed)) {
 		if (typeof cb === "function") cb();
-		return this;
+		return self;
 	}
-	checkError(err, w, r);
+	if (err) {
+		if (w && !w.errored) w.errored = err;
+		if (r && !r.errored) r.errored = err;
+	}
 	if (w) w.destroyed = true;
 	if (r) r.destroyed = true;
 	if (!s.constructed) {
-		this.once(kDestroy, function (this: Dynamic, er: Dynamic) {
+		self.once(kDestroy, function (this: Dynamic, er: Dynamic) {
 			destroyNow(this, aggregateTwoErrors(er, err), cb);
 		});
 	} else {
-		destroyNow(this, err, cb);
+		destroyNow(self, err, cb);
 	}
-	return this;
+	return self;
 }
 
 function destroyNow(self: Dynamic, err: Dynamic, cb?: Callback): void {
@@ -520,7 +523,7 @@ class BufferList {
 	}
 
 	clear(): void {
-		this.items = [];
+		if (this.items.length !== 0) this.items.length = 0;
 		this.head = 0;
 	}
 
@@ -890,9 +893,11 @@ export class Readable extends Stream {
 			if (typeof options.construct === "function") this._construct = options.construct;
 			if (options.signal && !isDuplex) addAbortSignalNoValidate(options.signal, this);
 		}
-		constructStream(this, () => {
-			if (this._readableState.needReadable) maybeReadMore(this, this._readableState);
-		});
+		if (typeof this._construct === "function") {
+			constructStream(this, () => {
+				if (this._readableState.needReadable) maybeReadMore(this, this._readableState);
+			});
+		}
 	}
 
 	static from(iterable: Dynamic, opts?: Dynamic): Readable {
@@ -900,7 +905,7 @@ export class Readable extends Stream {
 	}
 
 	destroy(err?: Dynamic, cb?: Callback): this {
-		return destroy.call(this, err, cb);
+		return destroyImpl(this, err, cb);
 	}
 
 	[EventEmitter.captureRejectionSymbol](err: Dynamic): void {
@@ -1483,9 +1488,10 @@ export class WritableState {
 		this.decodeStrings = !(options?.decodeStrings === false);
 		const encoding = options?.defaultEncoding;
 		if (encoding == null) this.defaultEncoding = "utf8";
+		else if (encoding === "utf8" || encoding === "latin1" || encoding === "ascii" || encoding === "binary" || encoding === "hex" || encoding === "base64" || encoding === "utf16le" || encoding === "ucs2" || encoding === "base64url") this.defaultEncoding = encoding;
 		else if (Buffer.isEncoding(encoding)) this.defaultEncoding = String(encoding).toLowerCase() === "utf-8" ? "utf8" : String(encoding).toLowerCase();
 		else throw unknownEncoding(encoding);
-		this.onwrite = onwrite.bind(undefined, stream);
+		this.onwrite = (er?: Dynamic) => onwrite(stream, er);
 		this.emitClose = !options || options.emitClose !== false;
 		this.autoDestroy = !options || options.autoDestroy !== false;
 	}
@@ -1513,7 +1519,16 @@ function writeImpl(stream: Dynamic, chunk: Dynamic, encoding: Dynamic, cb?: Dyna
 		encoding = state.defaultEncoding;
 	} else {
 		if (!encoding) encoding = state.defaultEncoding;
-		else if (encoding !== "buffer" && !Buffer.isEncoding(encoding)) throw unknownEncoding(encoding);
+		else if (
+			encoding !== "buffer" &&
+			encoding !== "utf8" &&
+			encoding !== "latin1" &&
+			encoding !== "ascii" &&
+			encoding !== "utf-8" &&
+			!Buffer.isEncoding(encoding)
+		) {
+			throw unknownEncoding(encoding);
+		}
 		if (typeof cb !== "function") cb = nop;
 	}
 	if (chunk === null) {
@@ -1919,11 +1934,13 @@ export class Writable extends WritableMixin(Stream) {
 		super(options);
 		this._writableState = new WritableState(options, this, false);
 		applyWritableOptions(this, options);
-		constructStream(this, () => {
-			const state = this._writableState;
-			if (!state.writing) clearBuffer(this, state);
-			finishMaybe(this, state);
-		});
+		if (typeof this._construct === "function") {
+			constructStream(this, () => {
+				const state = this._writableState;
+				if (!state.writing) clearBuffer(this, state);
+				finishMaybe(this, state);
+			});
+		}
 	}
 
 	static [Symbol.hasInstance](object: Dynamic): boolean {
@@ -1935,8 +1952,7 @@ export class Writable extends WritableMixin(Stream) {
 	destroy(err?: Dynamic, cb?: Callback): this {
 		const state = this._writableState;
 		if (!state.destroyed && (state.bufferedIndex < state.buffered.length || state[kOnFinished].length)) nextTick(errorBuffer, state);
-		destroy.call(this, err, cb);
-		return this;
+		return destroyImpl(this, err, cb);
 	}
 
 	[EventEmitter.captureRejectionSymbol](err: Dynamic): void {
@@ -2042,7 +2058,7 @@ export class Duplex extends WritableMixin(Readable) {
 	destroy(err?: Dynamic, cb?: Callback): this {
 		const state = this._writableState;
 		if (state && !state.destroyed && (state.bufferedIndex < state.buffered.length || state[kOnFinished].length)) nextTick(errorBuffer, state);
-		return destroy.call(this, err, cb);
+		return destroyImpl(this, err, cb);
 	}
 
 	get destroyed(): boolean {
