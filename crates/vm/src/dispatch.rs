@@ -606,6 +606,34 @@ pub unsafe fn reserved(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Raise
 }
 
+// Fuse a narrow compare into its producer only when the active dispatch entry is
+// ordinary: counting, tracing and step drivers must still see both boundaries.
+macro_rules! fuse_loop_compare {
+    (@emit $st:ident, $next:ident, $dispatch:ident) => {
+        if $next.op_byte() == Op::JS_BR_CMP as u8
+            && core::ptr::fn_addr_eq((*$dispatch.add(Op::JS_BR_CMP as usize)).0,
+                threaded::JS_BR_CMP as abi::Handler)
+        {
+            $st.ins = $next;
+            let cmp_pc = $st.pc;
+            let operand = Fast::of(&$st);
+            match ops::JS_BR_CMP(&mut $st, operand) {
+                Ctl::Next => $next = $st.fetch(),
+                Ctl::Exit(BAIL) => become generic::JS_BR_CMP(cmp_pc, $st.base, $st.kbase,
+                    $dispatch, $st.th, $st.ins),
+                Ctl::Exit(POLL_AFTER) => become poll_then_next($st.pc, $st.base, $st.kbase,
+                    $dispatch, $st.th, $st.ins),
+                Ctl::Exit(word) => return word,
+                Ctl::Raise => become raised($st.pc, $st.base, $st.kbase, $dispatch, $st.th, $st.ins),
+            }
+        }
+    };
+    (JS_UNARY, $($arg:ident),+) => { fuse_loop_compare!(@emit $($arg),+) };
+    (JS_BINOP_K, $($arg:ident),+) => { fuse_loop_compare!(@emit $($arg),+) };
+    (LOAD_CELL, $($arg:ident),+) => { fuse_loop_compare!(@emit $($arg),+) };
+    ($other:ident, $($arg:ident),+) => {};
+}
+
 /// One fast threaded handler (D8): the body's fast variant, then `become` the next handler;
 /// bails, raises and pending polls leave by tail call to their out-of-line continuations.
 macro_rules! threaded_handler {
@@ -632,7 +660,9 @@ macro_rules! threaded_handler {
             unsafe {
                 match $body(&mut st, o) {
                     Ctl::Next => {
-                        let next = st.fetch();
+                        #[allow(unused_mut)]
+                        let mut next = st.fetch();
+                        fuse_loop_compare!($name, st, next, dispatch);
                         become ((*dispatch.add(usize::from(next.op_byte()))).0)(
                             st.pc, st.base, st.kbase, dispatch, st.th, next,
                         )

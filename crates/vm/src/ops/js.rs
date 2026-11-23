@@ -525,6 +525,46 @@ pub unsafe fn JS_BINOP(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { binop_into(st, o, op, x, y) }
 }
 
+/// Guarded immediate arithmetic. The opcode fixes the operation; the hit path does not
+/// load the operator extension or the independently allocated site record.
+#[inline(always)]
+unsafe fn int_arithmetic<const ADD: bool>(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: canonical JS_BINOP layout verified the inputs and extension.
+    let (x, y) = unsafe { (st.r(o.b()), st.r(o.c())) };
+    if x.is_int() && y.is_int() {
+        let result = if ADD { x.int_add(y) } else { x.int_sub(y) }.unwrap_or_else(|| {
+            let (a, b) = (x.as_int() as f64, y.as_int() as f64);
+            Value::from_f64(if ADD { a + b } else { a - b })
+        });
+        unsafe {
+            st.pc = st.pc.add(1);
+            st.w(o.a(), result);
+        }
+        return Ctl::Next;
+    }
+    generic!(st, o);
+    // SAFETY: guard failure left all operands intact, PC still points at the extension.
+    unsafe {
+        let site = js_bin_site(st.kbase, o.start());
+        quicken::miss(st.th, o.start(), &raw mut (*site).state);
+        JS_BINOP(st, o)
+    }
+}
+
+/// # Safety
+/// Handler-body contract for the quickened add opcode.
+#[inline(always)]
+pub unsafe fn JS_BINOP_INT_ADD(st: &mut St, o: impl Operands) -> Ctl {
+    unsafe { int_arithmetic::<true>(st, o) }
+}
+
+/// # Safety
+/// Handler-body contract for the quickened subtract opcode.
+#[inline(always)]
+pub unsafe fn JS_BINOP_INT_SUB(st: &mut St, o: impl Operands) -> Ctl {
+    unsafe { int_arithmetic::<false>(st, o) }
+}
+
 /// The numeric quickened form. A guard miss runs the canonical operation once.
 ///
 /// # Safety
@@ -535,8 +575,6 @@ pub unsafe fn JS_BINOP_NUMERIC(st: &mut St, o: impl Operands) -> Ctl {
     let (x, y, site) = unsafe { (st.r(o.b()), st.r(o.c()), js_bin_site(st.kbase, o.start())) };
     // SAFETY: site was allocated for this instruction; X is the immutable operator word.
     let result = match unsafe { (*site).action } {
-        BinaryAction::IntAdd if x.is_int() && y.is_int() => int_binop(JS_OP_ADD, x, y),
-        BinaryAction::IntSub if x.is_int() && y.is_int() => int_binop(JS_OP_SUB, x, y),
         BinaryAction::IntMul if x.is_int() && y.is_int() => int_binop(JS_OP_MUL, x, y),
         BinaryAction::Int if x.is_int() && y.is_int() => int_binop(unsafe { (*st.pc).bits() }, x, y),
         BinaryAction::Float if x.is_float() && y.is_float() => {
@@ -605,7 +643,12 @@ unsafe fn train_binary(
             quicken::failed(th, state, Op::JS_BINOP);
         } else {
             (*site).action = if quicken::poisoned(th) { BinaryAction::None } else { action };
-            quicken::install(th, pc, Op::JS_BINOP_NUMERIC, state);
+            let opcode = match (*site).action {
+                BinaryAction::IntAdd => Op::JS_BINOP_INT_ADD,
+                BinaryAction::IntSub => Op::JS_BINOP_INT_SUB,
+                _ => Op::JS_BINOP_NUMERIC,
+            };
+            quicken::install(th, pc, opcode, state);
         }
     }
 }
@@ -637,6 +680,11 @@ pub unsafe fn JS_UNARY(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified input register.
     let value = unsafe { st.r(o.b()) };
     let op = o.c() as u32;
+    if value.is_int() && matches!(op, JS_UNARY_INC | JS_UNARY_DEC) {
+        let delta = if op == JS_UNARY_INC { 1 } else { -1 };
+        unsafe { st.w(o.a(), int_or_float(value.as_int() + delta)) };
+        return Ctl::Next;
+    }
     let result = if let Some(result) = fast_unary(op, value) {
         result
     } else {
@@ -687,12 +735,24 @@ pub unsafe fn JS_BR_CMP(st: &mut St, o: impl Operands) -> Ctl {
         (value, other)
     };
     let op = JS_OP_SEQ + ((flags & JS_BR_CMP_MAX) >> 1);
-    let result = if let Some(result) = fast_binop(op, x, y) {
-        result
+    let truth = if x.is_int() && y.is_int() {
+        let (a, b) = (x.as_int(), y.as_int());
+        match op {
+            JS_OP_SEQ | JS_OP_AEQ => a == b,
+            JS_OP_SNE | JS_OP_ANE => a != b,
+            JS_OP_LT => a < b,
+            JS_OP_LE => a <= b,
+            JS_OP_GT => a > b,
+            _ => a >= b, // verifier limits the selector to the eight comparisons
+        }
+    } else if matches!(op, JS_OP_SEQ | JS_OP_SNE) && (x.is_undefined() || y.is_undefined()) {
+        (x == y) == (op == JS_OP_SEQ)
+    } else if let Some(result) = fast_binop(op, x, y) {
+        js_runtime::js_truthy(result)
     } else {
-        slow!(st, o, binop_slow(st.th, op, x, y))
+        js_runtime::js_truthy(slow!(st, o, binop_slow(st.th, op, x, y)))
     };
-    if js_runtime::js_truthy(result) == (flags & JS_BR_CMP_SENSE_BIT != 0) {
+    if truth == (flags & JS_BR_CMP_SENSE_BIT != 0) {
         branch!(st, o, jump);
     }
     Ctl::Next

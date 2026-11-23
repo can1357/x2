@@ -151,3 +151,28 @@ fn js_numeric_quickening_wide_preserves_negative_zero_and_nan() {
         }
     }
 }
+
+#[test]
+fn js_integer_arithmetic_specializes_without_truncating_or_coercing_misses() {
+    use compiler::opflags::{JS_OP_ADD, JS_OP_SUB};
+
+    for (op, byte, unit) in [(JS_OP_ADD, Op::JS_BINOP_INT_ADD, 1), (JS_OP_SUB, Op::JS_BINOP_INT_SUB, -1)] {
+        let mut vm = support::start_vm(VmConfig {
+            quicken: Quicken::On,
+            ..support::config(Driver::Threaded, false, false)
+        });
+        let code = function_unit("arithmetic", &["a", "b"], vec![
+            Ins::ad(Op::ENTER, 0, 0),
+            Ins::abc(Op::JS_BINOP, 0, 0, 1), Ins::x(op), Ins::ad(Op::RETURN, 0, 0),
+        ]);
+        let function = make_function(&mut vm, &code);
+        for _ in 0..16 {
+            assert_eq!(invoke(&mut vm, function, &[int(4), int(unit)], &[]), Ok(int(5)));
+        }
+        assert_eq!(function.code().execution_op(1), Some(byte));
+        assert_eq!(invoke(&mut vm, function, &[int(Value::INT_MAX), int(unit)], &[]),
+            Ok(Value::from_f64((Value::INT_MAX + 1) as f64)));
+        assert_eq!(invoke(&mut vm, function, &[Value::from_f64(0.25), int(unit)], &[]),
+            Ok(Value::from_f64(1.25)));
+    }
+}

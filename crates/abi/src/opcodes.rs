@@ -25,7 +25,8 @@
 //! e0-ef     reserved for JIT entry forms
 //! f0-f5     quickened JavaScript forms (runtime only)
 //! f6        CMP_K: value-producing Python comparison with a constant operand
-//! f7-ff     reserved for instrumentation
+//! f7-f8     quickened JavaScript immediate add/subtract
+//! f9-ff     reserved for instrumentation
 //! ```
 //!
 //! Every number not in the table is reserved and invalid; the verifier rejects it.
@@ -38,8 +39,8 @@ pub const JIT_OPCODES: RangeInclusive<u8> = 0xe0..=0xef;
 pub const JLOOP: u8 = 0xe0;
 /// Anchor byte of a compiled function entry (JIT): patched over `ENTER`.
 pub const JENTER: u8 = 0xe1;
-/// Opcode bytes reserved for instrumentation; no [`Op`] uses them.
-pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xf7..=0xff;
+/// Remaining opcode bytes reserved for instrumentation; no [`Op`] uses them.
+pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xf9..=0xff;
 
 /// `JS_BR_CMP` C bit 4: `B` is an index into `K` instead of a register.
 pub const JS_BR_CMP_CONST: u32 = 1 << 4;
@@ -740,6 +741,10 @@ macro_rules! for_each_op {
             /// Compare `R[B]` and `K[C]` into `R[A]` without coercing the result.
             /// X is the comparison id, with bit 4 set for `K[C] op R[B]`.
             0xf6 CMP_K [ABC(W, R, K) + FLG],
+            /// Quickened JavaScript addition on two immediate integers.
+            0xf7 JS_BINOP_INT_ADD [ABC(W, R, R) + FLG => JS_BINOP],
+            /// Quickened JavaScript subtraction on two immediate integers.
+            0xf8 JS_BINOP_INT_SUB [ABC(W, R, R) + FLG => JS_BINOP],
         }
     };
 }
@@ -958,6 +963,8 @@ mod tests {
 
     #[test]
     fn reserved_ranges_are_empty() {
+        assert_eq!(Op::from_u8(0xf7), Some(Op::JS_BINOP_INT_ADD));
+        assert_eq!(Op::from_u8(0xf8), Some(Op::JS_BINOP_INT_SUB));
         let reserved = [JIT_OPCODES, INSTRUMENTATION_OPCODES];
         for range in reserved {
             for byte in range {
@@ -1009,6 +1016,7 @@ mod tests {
                 op.is_quickened(),
                 (0xbe..=0xdf).contains(&(op as u8))
                     || (0xf0..=0xf5).contains(&(op as u8))
+                    || matches!(op, Op::JS_BINOP_INT_ADD | Op::JS_BINOP_INT_SUB)
                     || op == Op::STORE_ATTR_POLY,
                 "{op:?}"
             );
