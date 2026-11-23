@@ -6,9 +6,9 @@
 //! A [`Code`] is a fixed-size heap object whose tables live in two blocks it owns, each one
 //! exact-size allocation ([`build_block`], [`materialise`]); its `Table` fields are views:
 //!
-//! - **The block** is built by [`prepare`]. Only a blob's root is prepared at load; its
-//!   child constants start as code objects with the frame shape and names, but without a
-//!   block. Each retains the indexed blob and its shared string table until prepared.
+//! - **The block** is built by [`prepare`] or at root load. Child constants start as code
+//!   objects with the frame shape and names, but without a block. Each retains its backing
+//!   compiler tree or indexed blob (with its shared string table) until prepared.
 //!   The block contains:
 //!   - the **K block**: [`KBlockHeader`] followed by the constants. `KBASE` points at `K[0]`,
 //!     with `kbase[-10]` the optional JS binary side table, `kbase[-9]` the baseline record,
@@ -83,8 +83,9 @@ use std::sync::Arc;
 use abi::{GcHeader, Ins, ObjKind, Op, St, Thread, Value};
 use compiler::cache::{Blob, CachedStr, ConstView, NarrowPosition, Record, Records, UnitView};
 use compiler::{
-    CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, ExceptionEntry, FunctionInputs,
-    FunctionSpec, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx, PositionEntry,
+    CallSite, CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
+    FunctionInputs, FunctionSpec, Int, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx,
+    PositionEntry,
 };
 use gc::Tracer;
 use objects::dict::Dict;
@@ -642,12 +643,30 @@ pub struct Code {
     /// The analyses computed the first time they are needed ([`Analyses`]); null until then,
     /// released with the code.
     analyses: Cell<*mut Analyses>,
-    /// One raw Arc reference to the verified backing blob while the tables are deferred.
-    pending: Cell<*const Blob>,
+    /// Owned blob Arc or boxed in-memory unit while deferred; `blob_unit` selects the type.
+    pending: Cell<*const ()>,
+}
+
+/// `blob_unit` tag for an in-memory unit rather than a blob index.
+const PENDING_UNIT: u32 = u32::MAX;
+
+#[derive(Clone)]
+struct PendingUnit {
+    owner: Arc<Vec<CodeUnit>>,
+    unit: NonNull<CodeUnit>,
+}
+
+impl PendingUnit {
+    fn unit(&self) -> &CodeUnit {
+        // SAFETY: `unit` points into the immutable tree kept alive by `owner`.
+        unsafe { self.unit.as_ref() }
+    }
 }
 
 /// Per-instruction analyses a code object keeps once computed, and its CPython twin.
 struct Analyses {
+    /// The live-top table when the loaded unit did not supply one.
+    tops: OnceCell<Option<Vec<u16>>>,
     /// The collector sets ([`Code::collector_temporaries_at`]), for the collector.
     collector: OnceCell<Option<LiveSets>>,
     /// The live-register sets ([`Code::live_sets`]), for the JIT's recorder.
@@ -670,6 +689,7 @@ struct Analyses {
 impl Default for Analyses {
     fn default() -> Self {
         Self {
+            tops: OnceCell::new(),
             collector: OnceCell::new(),
             live: OnceCell::new(),
             twin: ValueCell::new(Value::NONE),
@@ -757,11 +777,7 @@ unsafe impl HeapObject for Code {
     }
 
     unsafe fn release(&self) -> usize {
-        let pending = self.pending.replace(null());
-        if !pending.is_null() {
-            // SAFETY: exactly one strong reference was published in `pending`.
-            drop(unsafe { Arc::from_raw(pending) });
-        }
+        self.release_pending();
         let poly: usize = self
             .sites_table(&self.attr)
             .iter()
@@ -900,9 +916,10 @@ impl Code {
     /// Pins the backing blob over an allocation or reentrant call.
     fn pending_blob(&self) -> Option<Arc<Blob>> {
         let ptr = self.pending.get();
-        if ptr.is_null() {
+        if ptr.is_null() || self.blob_unit.get() == PENDING_UNIT {
             return None;
         }
+        let ptr = ptr.cast::<Blob>();
         // SAFETY: `pending` still owns a strong reference; the GIL serializes updates.
         unsafe {
             Arc::increment_strong_count(ptr);
@@ -910,12 +927,43 @@ impl Code {
         }
     }
 
-    /// The number of closure cells from the loaded table or the indexed blob.
+    fn pending_unit(&self) -> Option<&PendingUnit> {
+        if self.blob_unit.get() != PENDING_UNIT {
+            return None;
+        }
+        // SAFETY: a non-null pointer under this tag is the box owned by this code.
+        // Its borrow must not cross a callback which could prepare the code.
+        unsafe { self.pending.get().cast::<PendingUnit>().as_ref() }
+    }
+
+    fn release_pending(&self) {
+        let pending = self.pending.replace(null());
+        if !pending.is_null() {
+            if self.blob_unit.get() == PENDING_UNIT {
+                // SAFETY: exactly one box was published in this field.
+                drop(unsafe { Box::from_raw(pending.cast_mut().cast::<PendingUnit>()) });
+            } else {
+                // SAFETY: exactly one strong reference was published in this field.
+                drop(unsafe { Arc::from_raw(pending.cast::<Blob>()) });
+            }
+        }
+    }
+
+    /// The number of closure cells from the loaded table or its deferred input.
     pub fn free_count(&self) -> usize {
         let is_free = |cell: CellDesc| matches!(cell.source, CellSource::Closure(_));
         let pending = self.pending.get();
-        // SAFETY: a non-null pointer is owned by this code; no Python call or GC here.
-        if let Some(blob) = unsafe { pending.as_ref() } {
+        if let Some(unit) = self.pending_unit() {
+            return unit
+                .unit()
+                .cells
+                .iter()
+                .copied()
+                .filter(|&cell| is_free(cell))
+                .count();
+        }
+        // SAFETY: a non-null pointer after the unit case above points to the owned blob.
+        if let Some(blob) = unsafe { pending.cast::<Blob>().as_ref() } {
             blob.unit(self.blob_unit.get())
                 .expect("indexed code unit")
                 .cells()
@@ -1474,13 +1522,24 @@ impl Code {
     /// The number of leading frame slots that may hold a live value while the instruction
     /// containing word `pc` executes (codegen.md, "Live tops": one entry per code word, the
     /// WIDE prefix and X words carrying their instruction's value), clamped to
-    /// `[nlocals, framesize]`; `framesize` when the code has no table (hand-built units) or
-    /// `pc` is past it. Stored as one byte per word when `framesize` fits a byte, else two.
+    /// `[nlocals, framesize]`; `framesize` when the analysis cannot model the code or `pc`
+    /// is past its end. A unit may supply a table; otherwise it is computed on first use.
     /// The collector scans exactly these slots of a frame at `pc` and clears the rest.
     pub fn live_top(&self, pc: u32) -> usize {
         let framesize = self.framesize();
         let index = pc as usize;
-        let top = if u8::try_from(framesize).is_ok() {
+        if index >= self.canon_len() {
+            return framesize;
+        }
+        let top = if self.live_tops_narrow.len.get() == 0 {
+            self.analyses()
+                .tops
+                .get_or_init(|| compiler::live_tops(&CodeLive(self)))
+                .as_ref()
+                .and_then(|tops| tops.get(index))
+                .copied()
+                .map(usize::from)
+        } else if self.narrow_tops() {
             self.block_table(&self.live_tops_narrow)
                 .get(index)
                 .map(|&top| usize::from(top))
@@ -2009,11 +2068,223 @@ pub fn init(rt: &mut Rt) {
     );
 }
 
-/// Loads `unit` through the same indexed representation as a cached or embedded module.
+/// Loads a compiler unit without encoding it as a cache file.
 pub fn load(vm: &mut VmThread, unit: &CodeUnit) -> PyResult<Gc<Code>> {
-    let blob = Blob::new(compiler::cache::encode(unit))
-        .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
-    load_blob(vm, blob)
+    let owner = (!unit.children.is_empty()).then(|| Arc::new(unit.children.clone()));
+    load_unit(vm, unit, owner.as_ref())
+}
+
+/// Loads a freshly compiled tree, retaining unprepared descendants without copying it.
+pub fn load_owned(vm: &mut VmThread, mut unit: CodeUnit) -> PyResult<Gc<Code>> {
+    let owner = (!unit.children.is_empty()).then(|| Arc::new(core::mem::take(&mut unit.children)));
+    load_unit(vm, &unit, owner.as_ref())
+}
+
+fn load_unit(
+    vm: &mut VmThread,
+    unit: &CodeUnit,
+    owner: Option<&Arc<Vec<CodeUnit>>>,
+) -> PyResult<Gc<Code>> {
+    rooted(vm, 1, |vm, roots| {
+        let code = new_unit_shell(&mut vm.rt, unit, Value::UNBOUND)?;
+        roots.set(0, code.value(&vm.rt));
+        let children = owner.map_or(&[][..], |owner| owner.as_slice());
+        prepare_unit(vm, code, unit, children, owner)?;
+        Ok(code)
+    })
+}
+
+fn new_unit_shell(rt: &mut Rt, unit: &CodeUnit, filename: Value) -> PyResult<Gc<Code>> {
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, unit_string(rt, &unit.name, true)?);
+        roots.set(1, if unit.qualname == unit.name {
+            roots[0]
+        } else {
+            unit_string(rt, &unit.qualname, false)?
+        });
+        roots.set(2, if filename.is_unbound() {
+            unit_string(rt, &unit.filename, false)?
+        } else {
+            filename
+        });
+        let code = rt.alloc::<Code>(rt.ty(BuiltinType::Code), size_of::<Code>())?;
+        let param_base = unit.param_base();
+        code.argcount.set(unit.argcount);
+        code.posonly.set(unit.posonly);
+        code.kwonly.set(unit.kwonly);
+        code.nlocals.set(unit.nlocals);
+        code.framesize.set(unit.framesize);
+        code.param_base.set(param_base as u8);
+        code.locals_slot.set(if unit.flags.contains(CodeFlags::OPTIMIZED) {
+            NO_LOCALS_SLOT
+        } else {
+            (param_base - 1) as u8
+        });
+        code.param_count.set(unit.param_count());
+        code.first_line.set(unit.first_line);
+        code.flags.set(unit.flags.bits());
+        code.docstring.set(unit.docstring.map_or(NO_DOCSTRING, ConstIdx::raw));
+        code.name.set(rt, code, roots[0]);
+        code.qualname.set(rt, code, roots[1]);
+        code.filename.set(rt, code, roots[2]);
+        Ok(code)
+    })
+}
+
+fn prepare_unit(
+    vm: &mut VmThread,
+    code: Gc<Code>,
+    unit: &CodeUnit,
+    children: &[CodeUnit],
+    owner: Option<&Arc<Vec<CodeUnit>>>,
+) -> PyResult<()> {
+    let was_pending = !code.is_prepared();
+    abi::try_rooted(vm, 2 + unit.consts.len(), |vm, roots| {
+        let rt = &mut vm.rt;
+        roots.set(0, code.value(rt));
+        let names = tuple::new_uninitialized(rt, unit.names.len())?;
+        roots.set(1, names.value(rt));
+        for (index, name) in unit.names.iter().enumerate() {
+            let name = unit_string(rt, name, true)?;
+            // SAFETY: the names tuple is private until it is published below.
+            unsafe { tuple::set_initial_item(rt, names, index, name) };
+        }
+        let source = code.retained();
+        let mut intrinsics = Vec::new();
+        for (index, constant) in unit.consts.iter().enumerate() {
+            if let Constant::Intrinsic(intrinsic) = constant {
+                intrinsics.push((index, *intrinsic));
+            }
+            let value = if index as u32 == code.docstring_index() && code.stand_in.get().is_str() {
+                code.stand_in.get()
+            } else if let Constant::Code(child) = constant {
+                let child = children.get(*child as usize).ok_or_else(|| {
+                    vm.rt.raise(Exc::SystemError, "code constant without its unit")
+                })?;
+                let filename = if unit.filename == child.filename {
+                    code.filename()
+                } else {
+                    Value::UNBOUND
+                };
+                let pending = PendingUnit {
+                    owner: Arc::clone(owner.expect("a unit with children has an owner")),
+                    unit: NonNull::from(child),
+                };
+                let child = new_unit_shell(&mut vm.rt, child, filename)?;
+                child.blob_unit.set(PENDING_UNIT);
+                child.pending.set(Box::into_raw(Box::new(pending)).cast());
+                if let Some(source) = &source {
+                    child.set_retained(source);
+                }
+                child.value(&vm.rt)
+            } else {
+                unit_constant(vm, names, &roots[2..index + 2], constant)?
+            };
+            roots.set(index + 2, value);
+        }
+        if was_pending && code.is_prepared() {
+            return Ok(());
+        }
+
+        let counters = Counters::of(vm);
+        code.cold_counter
+            .set(SiteState::cold(vm.config().quicken).counter);
+        let tops = Part::Slice(&unit.live_tops);
+        let parts = BlockParts {
+            consts: &roots[2..],
+            canon: Part::Slice(&unit.code),
+            slot_names: Part::Slice(&unit.slot_names),
+            cells: Part::Slice(&unit.cells),
+            exceptions: Part::Slice(&unit.exceptions),
+            tops: if u8::try_from(unit.framesize).is_ok() {
+                Tops::Narrowing(tops)
+            } else {
+                Tops::Wide(tops)
+            },
+            positions: BlockPositions::Wide(Part::Slice(&unit.positions)),
+            loops: Part::Slice(&unit.loops),
+            attr_names: Part::Slice(&unit.sites.attr),
+            global_names: Part::Slice(&unit.sites.global),
+            call_kwnames: CallNames::Sites(&unit.sites.call),
+            iter_kinds: Part::Slice(&unit.sites.iter),
+            item_count: unit.sites.item,
+        };
+        build_block(&mut vm.rt, code, &parts, counters)?;
+        code.names.set(&vm.rt, code, roots[1]);
+        code.set_intrinsic_constants(intrinsics.into_boxed_slice());
+        code.stand_in.set_immediate(Value::UNBOUND);
+        code.release_pending();
+        Ok(())
+    })
+    .map_err(|_| vm.rt.raise(Exc::MemoryError, ErrArg::Empty))?
+}
+
+fn unit_string(rt: &mut Rt, text: &str, name: bool) -> PyResult<Value> {
+    let value = string::from_str(rt, text)?;
+    if name || compiler::cache::interned_literal(text.as_bytes()) {
+        if let Some(text) = Gc::<Str>::exact(value) {
+            return intern::intern(rt, text);
+        }
+    }
+    Ok(value)
+}
+
+fn unit_literal_string(rt: &mut Rt, text: &frontend::ast::PyStr) -> PyResult<Value> {
+    match std::str::from_utf8(text.as_bytes()) {
+        Ok(text) => unit_string(rt, text, false),
+        Err(_) => {
+            let points: Vec<u32> = text.code_points().collect();
+            string::from_code_points(rt, &points)
+        }
+    }
+}
+
+fn unit_constant(
+    vm: &mut VmThread,
+    names: Gc<Tuple>,
+    consts: &[Value],
+    constant: &Constant,
+) -> PyResult<Value> {
+    let rt = &mut vm.rt;
+    match constant {
+        Constant::None => Ok(Value::NONE),
+        Constant::Ellipsis => Ok(Value::ELLIPSIS),
+        Constant::Undefined => Ok(Value::UNDEFINED),
+        Constant::Bool(value) => Ok(Value::from_bool(*value)),
+        Constant::Int(Int::Small(small)) => {
+            Value::int(*small).map_or_else(|| int::from_i64(rt, *small), Ok)
+        }
+        Constant::Int(Int::Big { negative, magnitude }) => {
+            big_int_value(rt, *negative, magnitude.iter().copied())
+        }
+        Constant::Float(bits) => Ok(Value::from_f64(f64::from_bits(*bits))),
+        Constant::Complex { real, imag } => {
+            complex::new(rt, f64::from_bits(*real), f64::from_bits(*imag))
+        }
+        Constant::Str(text) => unit_literal_string(rt, text.as_py_str()),
+        Constant::Bytes(data) => bytes::from_bytes(rt, data),
+        Constant::Tuple(items) | Constant::Template(items) => {
+            const_tuple(rt, consts, items.iter().copied())
+        }
+        Constant::FrozenSet(items) => {
+            let items = const_tuple(rt, consts, items.iter().copied())?;
+            let frozenset = rt.ty(BuiltinType::FrozenSet).value(rt);
+            call::call(rt, frozenset, &[items], Value::NONE)
+        }
+        Constant::Slice { start, stop, step } => {
+            slice_object::new(rt, consts[start.index()], consts[stop.index()], consts[step.index()])
+        }
+        Constant::Code(_) => unreachable!("code constants are loaded as shells"),
+        Constant::Function(spec) => function_spec_value(rt, *spec),
+        Constant::KwNames(items) => name_tuple(rt, names, items.iter().copied()),
+        Constant::DictShape(items) => dict::literal_descriptor(
+            rt, items.iter().map(|item| (item.raw(), consts[item.index()])),
+        ),
+        Constant::ClassPattern(pattern) => class_pattern_value(
+            rt, names, pattern.positional, pattern.keywords.iter().copied(),
+        ),
+        Constant::Intrinsic(intrinsic) => intrinsic_value(vm, *intrinsic),
+    }
 }
 
 /// Loads the root unit and defers the tables of its child code objects.
@@ -2052,7 +2323,7 @@ fn new_pending(
         code.filename.set(rt, code, roots[2]);
         code.blob_unit.set(unit.index());
         code.stand_in.set(rt, code, strings.value(rt));
-        code.pending.set(Arc::into_raw(Arc::clone(blob)));
+        code.pending.set(Arc::into_raw(Arc::clone(blob)).cast());
         Ok(code)
     })
 }
@@ -2091,6 +2362,10 @@ fn cached_str(rt: &mut Rt, text: CachedStr<'_>) -> PyResult<Value> {
 
 /// Loads a code object's constants and tables without running it or allocating its caches.
 pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
+    if let Some(pending) = code.pending_unit().cloned() {
+        let unit = pending.unit();
+        return prepare_unit(vm, code, unit, &unit.children, Some(&pending.owner));
+    }
     let Some(blob) = code.pending_blob() else {
         return Ok(());
     };
@@ -2133,9 +2408,7 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
         code.names.set(&vm.rt, code, roots[2]);
         code.set_intrinsic_constants(intrinsics.into_boxed_slice());
         code.stand_in.set_immediate(Value::UNBOUND);
-        let pending = code.pending.replace(null());
-        // SAFETY: this code owns one raw strong reference, cleared above.
-        drop(unsafe { Arc::from_raw(pending) });
+        code.release_pending();
         Ok(())
     })
     .map_err(|_| vm.rt.raise(Exc::MemoryError, ErrArg::Empty))?
@@ -2169,6 +2442,31 @@ pub(crate) fn function_doc(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Value>
     let index = code.docstring_index();
     if index == NO_DOCSTRING {
         return Ok(Value::NONE);
+    }
+    if let Some(pending) = code.pending_unit().cloned() {
+        match pending.unit().consts.get(index as usize) {
+            Some(Constant::Str(text)) => {
+                let cached = code.stand_in.get();
+                if cached.is_str() {
+                    return Ok(cached);
+                }
+                return rooted(vm, 1, |vm, roots| {
+                    roots.set(0, code.value(&vm.rt));
+                    let doc = unit_literal_string(&mut vm.rt, text.as_py_str())?;
+                    if code.is_prepared() {
+                        return Ok(code.docstring());
+                    }
+                    let cached = code.stand_in.get();
+                    if cached.is_str() {
+                        return Ok(cached);
+                    }
+                    code.stand_in.set(&vm.rt, code, doc);
+                    Ok(doc)
+                });
+            }
+            Some(Constant::None) => return Ok(Value::NONE),
+            _ => prepare(vm, code)?,
+        }
     }
     if let Some(blob) = code.pending_blob() {
         let unit = blob.unit(code.blob_unit.get()).expect("indexed code unit");
@@ -2217,7 +2515,7 @@ fn prepare_block(
         loops: Part::Blob(unit.loops()),
         attr_names: Part::Blob(unit.attr_names()),
         global_names: Part::Blob(unit.global_names()),
-        call_kwnames: Part::Blob(unit.call_kwnames()),
+        call_kwnames: CallNames::Indices(Part::Blob(unit.call_kwnames())),
         iter_kinds: Part::Blob(unit.iter_sites()),
         item_count: unit.item_count(),
     };
@@ -2403,6 +2701,30 @@ impl BlockPositions<'_> {
     }
 }
 
+enum CallNames<'a> {
+    Indices(Part<'a, u32, 4>),
+    Sites(&'a [CallSite]),
+}
+
+impl CallNames<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Indices(indices) => indices.len(),
+            Self::Sites(sites) => sites.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        let (indices, sites) = match self {
+            Self::Indices(indices) => (Some(indices.iter()), &[][..]),
+            Self::Sites(sites) => (None, *sites),
+        };
+        indices.into_iter().flatten().chain(
+            sites.iter().map(|site| site.kwnames.map_or(NO_KWNAMES, ConstIdx::raw)),
+        )
+    }
+}
+
 /// The data from which a code object's load block is built.
 struct BlockParts<'a> {
     /// The initial contents of the `K` slots, already rooted.
@@ -2426,7 +2748,7 @@ struct BlockParts<'a> {
     /// Global-site names.
     global_names: Part<'a, NameIdx, 4>,
     /// The call sites' [`NO_KWNAMES`]-or-constant-index keyword names.
-    call_kwnames: Part<'a, u32, 4>,
+    call_kwnames: CallNames<'a>,
     /// Iterator-site purposes.
     iter_kinds: Part<'a, IterSite, 1>,
     /// Number of subscript sites.
@@ -2883,9 +3205,29 @@ fn constant_value(
     }
 }
 
+fn class_pattern_value(
+    rt: &mut Rt,
+    names: Gc<Tuple>,
+    positional: u32,
+    keywords: impl ExactSizeIterator<Item = NameIdx>,
+) -> PyResult<Value> {
+    let Some(positional) = Value::int(i64::from(positional)) else {
+        return Err(rt.raise(Exc::SystemError, "class pattern too large"));
+    };
+    let keywords = name_tuple(rt, names, keywords)?;
+    rooted(rt, 2, |rt, slots| {
+        slots.copy_from_slice(0, &[positional, keywords]);
+        tuple::from_slice(rt, slots)
+    })
+}
+
 /// An exact int constant too large for `i64`, from its sign and little-endian base-2**32
 /// limbs.
-fn big_int_value(rt: &mut Rt, negative: bool, magnitude: Records<'_, u32, 4>) -> PyResult<Value> {
+fn big_int_value(
+    rt: &mut Rt,
+    negative: bool,
+    magnitude: impl ExactSizeIterator<Item = u32> + DoubleEndedIterator,
+) -> PyResult<Value> {
     let mut digits = String::with_capacity(magnitude.len() * 8 + 1);
     if negative {
         digits.push('-');
@@ -2901,7 +3243,11 @@ fn big_int_value(rt: &mut Rt, negative: bool, magnitude: Records<'_, u32, 4>) ->
 }
 
 /// An exact tuple of earlier constants.
-fn const_tuple(rt: &mut Rt, consts: &[Value], items: Records<'_, ConstIdx, 4>) -> PyResult<Value> {
+fn const_tuple(
+    rt: &mut Rt,
+    consts: &[Value],
+    items: impl ExactSizeIterator<Item = ConstIdx>,
+) -> PyResult<Value> {
     let tuple = tuple::new_uninitialized(rt, items.len())?;
     for (index, item) in items.enumerate() {
         let value = consts[item.index()];
@@ -2912,7 +3258,11 @@ fn const_tuple(rt: &mut Rt, consts: &[Value], items: Records<'_, ConstIdx, 4>) -
 }
 
 /// An exact tuple of interned names.
-fn name_tuple(rt: &mut Rt, names: Gc<Tuple>, items: Records<'_, NameIdx, 4>) -> PyResult<Value> {
+fn name_tuple(
+    rt: &mut Rt,
+    names: Gc<Tuple>,
+    items: impl ExactSizeIterator<Item = NameIdx>,
+) -> PyResult<Value> {
     let tuple = tuple::new_uninitialized(rt, items.len())?;
     for (index, name) in items.enumerate() {
         let value = tuple::item(names, name.index());
@@ -3104,7 +3454,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         loops: Part::Slice(code.loops()),
         attr_names: Part::Slice(code.block_table(&code.attr_names)),
         global_names: Part::Slice(code.block_table(&code.global_names)),
-        call_kwnames: Part::Slice(code.block_table(&code.call_kwnames)),
+        call_kwnames: CallNames::Indices(Part::Slice(code.block_table(&code.call_kwnames))),
         iter_kinds: Part::Slice(code.block_table(&code.iter_kinds)),
         item_count: code.item_count.get(),
     };

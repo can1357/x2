@@ -6,7 +6,8 @@
 //! `type_ignores`; source containing type comments raises the AST bridge's explicit
 //! `ValueError`. Without the flag, such comments remain ordinary ignored comments.
 
-use crate::module;
+use std::borrow::Cow;
+
 use abi::{FUNC_SLOT, Value};
 use frontend::{SyntaxError, ast::Mode};
 use objects::dict::Dict;
@@ -22,6 +23,8 @@ use vm::{
     function::{self, FunctionField},
     traceback,
 };
+
+use crate::module;
 
 static COMPILE: MethodDef = MethodDef::method("compile", NativeFn::Keywords(compile));
 static EXEC: MethodDef = MethodDef::method("exec", NativeFn::Keywords(exec));
@@ -205,6 +208,15 @@ pub fn bind<const N: usize>(
     }
     Ok(result)
 }
+fn ascii_text(text: &Gc<Str>) -> Option<&str> {
+    let units = string::narrow_units(text)?;
+    if !units.is_ascii() {
+        return None;
+    }
+    // SAFETY: every byte is ASCII.
+    Some(unsafe { std::str::from_utf8_unchecked(units) })
+}
+
 fn source_bytes(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<u8>> {
     if let Some(text) = Gc::<Str>::downcast(value) {
         let mut bytes = Vec::new();
@@ -270,13 +282,13 @@ fn compile_unit(
         },
     )
 }
-fn decode_source(
+fn decode_source<'a>(
     vm: &mut VmThread,
     original: Value,
-    raw: &[u8],
+    raw: &'a [u8],
     filename: &str,
     audit_filename: Value,
-) -> PyResult<String> {
+) -> PyResult<Cow<'a, str>> {
     // CPython rejects embedded NUL before entering the compiler (and before its audit event).
     if !raw.contains(&0) && crate::sys::has_audit_hooks(vm) {
         let bytes = bytes::from_bytes(&mut vm.rt, raw)?;
@@ -292,7 +304,7 @@ fn decode_source(
     } else {
         frontend::lex::SourceKind::Bytes
     };
-    vm::source::decode(vm, raw, filename, kind)
+    vm::source::decode_borrowed(vm, raw, filename, kind)
 }
 
 enum Inheritance {
@@ -504,12 +516,33 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     } else {
         filename
     };
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.copy_from_slice(0, &[filename, source, mode]);
+        compile_bound(
+            rt, source, filename, mode, flags, dont_inherit, optimize, feature_version, module,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_bound(
+    rt: &mut Rt,
+    source: Value,
+    filename: Value,
+    mode: Value,
+    flags: Value,
+    dont_inherit: Value,
+    optimize: Value,
+    feature_version: Value,
+    module: Value,
+) -> PyResult<Value> {
     let filename_object = filename;
-    let filename = if let Some(text) = Gc::<Str>::downcast(filename) {
-        text.to_string()
-    } else if rt.has_type_flags(filename, objects::TypeFlags::BYTES_SUBCLASS) {
-        let bytes = bytes::as_vec(filename).expect("bytes contents");
-        String::from_utf8_lossy(&bytes).into_owned()
+    let filename_text = Gc::<Str>::downcast(filename);
+    let filename_bytes = Gc::<bytes::Bytes>::downcast(filename);
+    let filename = if let Some(text) = filename_text.as_ref() {
+        ascii_text(text).map_or_else(|| Cow::Owned(text.to_string()), Cow::Borrowed)
+    } else if let Some(data) = filename_bytes.as_ref() {
+        String::from_utf8_lossy(bytes::as_bytes(data))
     } else {
         return Err(rt.raise(
             Exc::TypeError,
@@ -548,7 +581,9 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
         return Err(rt.raise(Exc::ValueError, "compile(): unrecognised flags"));
     }
     let ast_output = flags & 0x400 != 0;
-    let mode = match mode_text.to_string().as_str() {
+    let mode_text = ascii_text(&mode_text)
+        .map_or_else(|| Cow::Owned(mode_text.to_string()), Cow::Borrowed);
+    let mode = match mode_text.as_ref() {
         "exec" => Mode::Module,
         "eval" => Mode::Expression,
         "single" => Mode::Interactive,
@@ -617,7 +652,15 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
             crate::stdlib::ast::compile_object(vm, source, &filename, mode, options, module)
         };
     }
-    let raw = source_bytes(&mut vm.rt, source, "compile")?;
+    let source_text = Gc::<Str>::downcast(source);
+    let source_data = Gc::<bytes::Bytes>::downcast(source);
+    let raw = if let Some(text) = source_text.as_ref().and_then(ascii_text) {
+        Cow::Borrowed(text.as_bytes())
+    } else if let Some(data) = source_data.as_ref() {
+        Cow::Borrowed(bytes::as_bytes(data))
+    } else {
+        Cow::Owned(source_bytes(&mut vm.rt, source, "compile")?)
+    };
     let text = decode_source(vm, source, &raw, &filename, filename_object)?;
     // `PyCF_DONT_IMPLY_DEDENT` (0x200) and `PyCF_ALLOW_INCOMPLETE_INPUT` (0x4000), as codeop
     // and the interactive consoles use them; CPython's parser applies them to AST output too
@@ -636,7 +679,7 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
         vm::source::set_syntax_metadata(vm, &text, mode);
         raised
     })?;
-    let code = load_text_code(vm, &unit, &text, mode, options)?;
+    let code = load_text_code(vm, unit, &text, mode, options)?;
     Ok(code.value(&vm.rt))
 }
 
@@ -644,12 +687,12 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
 /// CPython bytecode twins once a consumer asked for it (ADR 0181, `vm::code::keep_sources`).
 fn load_text_code(
     vm: &mut VmThread,
-    unit: &compiler::CodeUnit,
+    unit: compiler::CodeUnit,
     text: &str,
     mode: Mode,
     options: compiler::Options,
 ) -> PyResult<Gc<vm::code::Code>> {
-    let code = vm.load_code(unit)?;
+    let code = vm::code::load_owned(vm, unit)?;
     if vm::code::keeps_sources(vm) {
         vm::code::retain(
             code,
@@ -805,7 +848,7 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
             vm::source::set_syntax_metadata(vm, &text, mode);
             raised
         })?;
-        load_text_code(vm, &unit, &text, mode, options)?
+        load_text_code(vm, unit, &text, mode, options)?
     };
     if matches!(execution, Execution::Eval) {
         let value = code.value(rt);

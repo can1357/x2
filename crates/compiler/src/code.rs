@@ -640,7 +640,7 @@ pub struct CodeUnit {
     pub docstring: Option<ConstIdx>,
     /// The live-top table (codegen.md §1.3): one entry per code word, the number of leading
     /// frame registers that may hold a live value while the instruction containing that word
-    /// executes. Empty for hand-built units, which the collector scans up to `framesize`.
+    /// executes. Empty in emitted units; the VM computes it on demand.
     pub live_tops: Vec<u16>,
 }
 

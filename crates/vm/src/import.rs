@@ -3075,7 +3075,7 @@ pub(crate) fn compile_ts(
 ) -> PyResult<Gc<crate::code::Code>> {
     let unit = ts::compile_module(source, filename)
         .map_err(|error| ts_syntax_error(vm, &error, source, filename))?;
-    vm.load_code(&unit)
+    crate::code::load_owned(vm, unit)
 }
 
 /// Raises the `SyntaxError(message, (filename, lineno, offset, text))` of a rejected

@@ -2,7 +2,7 @@
 //! fall outside it, never so small that a later read finds a cleared slot.
 
 use abi::{Ins, Op};
-use compiler::{CodeUnit, compile, verify};
+use compiler::{CodeUnit, compile, live_tops, verify};
 use frontend::ast::Mode;
 use frontend::parse::parse;
 use frontend::symtable::build;
@@ -10,7 +10,16 @@ use frontend::symtable::build;
 fn module(source: &str) -> CodeUnit {
     let mut ast = parse(source, Mode::Module).expect("source parses");
     let symbols = build(&mut ast).expect("symbol table builds");
-    compile(&ast, &symbols, "live.py").expect("source compiles")
+    fn materialize(unit: &mut CodeUnit) {
+        assert!(unit.live_tops.is_empty());
+        unit.live_tops = live_tops(unit).expect("emitted code has a live-top table");
+        for child in &mut unit.children {
+            materialize(child);
+        }
+    }
+    let mut unit = compile(&ast, &symbols, "live.py").expect("source compiles");
+    materialize(&mut unit);
+    unit
 }
 
 fn function<'c>(module: &'c CodeUnit, name: &str) -> &'c CodeUnit {

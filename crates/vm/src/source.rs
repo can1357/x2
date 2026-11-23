@@ -13,6 +13,7 @@
 //! `importlib.util.cache_from_source` names them (`__pycache__/<name>.x2-315.pyc`,
 //! [`CACHE_TAG`], [`pyc_magic_number_token`]) beside the source, or in the per-user cache
 //! directory (ADR 0033, 0079); importlib, `py_compile` and `compileall` share the files.
+use std::borrow::Cow;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,16 @@ pub fn decode(
     filename: &str,
     kind: SourceKind<'_>,
 ) -> PyResult<String> {
+    decode_borrowed(vm, raw, filename, kind).map(Cow::into_owned)
+}
+
+/// Decodes source without copying text that already needs no transformation.
+pub fn decode_borrowed<'a>(
+    vm: &mut VmThread,
+    raw: &'a [u8],
+    filename: &str,
+    kind: SourceKind<'_>,
+) -> PyResult<Cow<'a, str>> {
     let mut propagated = None;
     let mut generated_nul_prefix = None;
     let mut failed_encoding = None;
@@ -99,7 +110,7 @@ pub fn decode(
         return Err(vm.rt.raise_value(exception));
     }
     match decoded {
-        Ok(text) => Ok(text.into_owned()),
+        Ok(text) => Ok(text),
         Err(error) => Err(decoding_error(
             vm,
             error,
@@ -145,7 +156,7 @@ fn compile_bytes(
         let filename_value = string::from_str(&mut vm.rt, filename)?;
         vm.audit("compile", &[source, filename_value])?;
     }
-    let text = decode(vm, raw, filename, SourceKind::Bytes)?;
+    let text = decode_borrowed(vm, raw, filename, SourceKind::Bytes)?;
     compile_text_in(vm, &text, filename, &options, Mode::Module, module)
 }
 

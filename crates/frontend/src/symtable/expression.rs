@@ -43,6 +43,8 @@ impl Builder<'_> {
                     .contains(ScopeFlags::COMPREHENSION)
                 {
                     self.walrus_scope(target)?;
+                } else if let Expr::Name { id: name, .. } = self.ast[target] {
+                    self.table[current].walrus_targets.push(name);
                 }
                 self.expression(value)?;
                 self.expression(target)?;
@@ -148,6 +150,9 @@ impl Builder<'_> {
             Expr::Name { id: name, ctx } => {
                 if !self.blocks[current.index()].unevaluated {
                     self.check_name(name, span, ctx)?;
+                    if ctx == ExprContext::Del {
+                        self.table[current].unbinds.push(name);
+                    }
                     let flag = if ctx == ExprContext::Load {
                         SymbolFlags::USE
                     } else {
@@ -231,6 +236,7 @@ impl Builder<'_> {
                     );
                     return Err(self.error(span, &message));
                 }
+                self.table[scope].walrus_targets.push(raw_name);
                 continue;
             }
             match self.table[scope].kind {
@@ -246,6 +252,7 @@ impl Builder<'_> {
                         .entry(name)
                         .or_insert(span);
                     self.define_at(scope, name, SymbolFlags::DEF_LOCAL, span)?;
+                    self.table[scope].walrus_targets.push(raw_name);
                     return Ok(());
                 }
                 ScopeKind::Module => {
@@ -255,6 +262,7 @@ impl Builder<'_> {
                         .entry(name)
                         .or_insert(span);
                     self.define_at(ScopeId::MODULE, name, SymbolFlags::DEF_GLOBAL, span)?;
+                    self.table[ScopeId::MODULE].walrus_targets.push(raw_name);
                     return Ok(());
                 }
                 ScopeKind::Class => {

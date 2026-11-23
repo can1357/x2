@@ -102,6 +102,14 @@ pub struct IndexTable {
 impl IndexTable {
     const EMPTY: u32 = u32::MAX;
 
+    /// Removes the indexed entries without releasing their backing storage.
+    pub fn clear(&mut self) {
+        if self.len != 0 {
+            self.slots.fill((0, Self::EMPTY));
+            self.len = 0;
+        }
+    }
+
     const fn short(hash: u64) -> u32 {
         (hash ^ (hash >> 32)) as u32
     }

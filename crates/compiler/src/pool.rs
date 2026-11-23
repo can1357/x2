@@ -67,6 +67,14 @@ pub struct NamePool {
 }
 
 impl NamePool {
+    /// Starts an empty name pool backed by a recycled hash index.
+    pub fn with_index(index: IndexTable) -> Self {
+        Self {
+            names: Vec::new(),
+            index,
+        }
+    }
+
     /// The index of `name`, adding it on first use.
     pub fn intern(&mut self, name: &str) -> NameIdx {
         let hash = hash_of(name);
@@ -87,9 +95,14 @@ impl NamePool {
         self.names.len()
     }
 
-    /// The names in index order.
-    pub fn into_names(self) -> Vec<Box<str>> {
-        self.names
+    /// The names in index order and the cleared index for the next pool.
+    pub fn into_parts(mut self) -> (Vec<Box<str>>, IndexTable) {
+        if self.names.len() <= 1024 {
+            self.index.clear();
+        } else {
+            self.index = IndexTable::default();
+        }
+        (self.names, self.index)
     }
 }
 
@@ -157,6 +170,6 @@ mod tests {
         let x = names.intern("x");
         assert_eq!(names.intern("x"), x);
         assert_ne!(names.intern("y"), x);
-        assert_eq!(&*names.into_names()[x.index()], "x");
+        assert_eq!(&*names.into_parts().0[x.index()], "x");
     }
 }

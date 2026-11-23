@@ -24,14 +24,17 @@
 //! entry) is bound. Dropped jumps add no incoming edge, dropped back edges make no loop
 //! header, and dropped instructions get no exception-table or position entries.
 
+use std::cell::RefCell;
+use std::mem;
+
 use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
+use frontend::hash::IndexTable;
 
 use crate::code::{
     CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, IterSite,
     LimitError, Location, MAX_FRAMESIZE, NameIdx, PositionEntry, Sites,
 };
 use crate::flow::{Flow, SlotSet, merge};
-use crate::live::live_tops;
 use crate::operand::{Label, Operand, Reg, Site};
 use crate::opflags;
 use crate::pool::{ConstPool, NamePool};
@@ -288,6 +291,7 @@ struct Handler {
 }
 
 /// PCs of every instruction (plus the end) and which instructions carry `WIDE`.
+#[derive(Debug, Default)]
 struct Layout {
     pcs: Vec<u32>,
     wide: Vec<bool>,
@@ -301,6 +305,65 @@ pub struct Scratch {
     labels: Vec<LabelState>,
     handlers: Vec<Handler>,
     active: Vec<u32>,
+    finish: FinishScratch,
+    name_index: IndexTable,
+}
+
+thread_local! {
+    static SAVED_SCRATCH: RefCell<Vec<Scratch>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Scratch buffers reused between units and, on the same thread, compilations.
+#[derive(Debug)]
+pub struct ScratchStack(Vec<Scratch>);
+
+impl Default for ScratchStack {
+    fn default() -> Self {
+        Self(SAVED_SCRATCH.with(|saved| mem::take(&mut *saved.borrow_mut())))
+    }
+}
+
+impl ScratchStack {
+    /// Takes buffers for the next unit.
+    pub fn take(&mut self) -> Scratch {
+        self.0.pop().unwrap_or_default()
+    }
+
+    /// Returns cleared buffers for reuse.
+    pub fn put(&mut self, scratch: Scratch) {
+        self.0.push(scratch);
+    }
+}
+
+impl Drop for ScratchStack {
+    fn drop(&mut self) {
+        // Keep only ordinary-sized buffers across compilations. Large inputs should not pin
+        // their peak scratch memory for the lifetime of the thread.
+        self.0.retain(|scratch| {
+            scratch.insts.capacity().max(scratch.finish.copied_insts.capacity()) <= 16_384
+        });
+        self.0.truncate(8);
+        let _ = SAVED_SCRATCH.try_with(|saved| {
+            let mut saved = saved.borrow_mut();
+            if self.0.len() >= saved.len() {
+                mem::swap(&mut self.0, &mut *saved);
+            }
+        });
+    }
+}
+
+#[derive(Debug, Default)]
+struct FinishScratch {
+    entered: Vec<bool>,
+    removed: Vec<bool>,
+    offsets: Vec<u32>,
+    paths: Vec<u32>,
+    jump_entries: Vec<(u32, usize)>,
+    handler_entries: Vec<bool>,
+    exit_copies: Vec<(usize, usize, usize)>,
+    copied_insts: Vec<Inst>,
+    jump_indices: Vec<usize>,
+    layout: Layout,
 }
 
 /// Builder of one code unit.
@@ -310,6 +373,7 @@ pub struct Emitter {
     labels: Vec<LabelState>,
     handlers: Vec<Handler>,
     active: Vec<u32>,
+    finish_scratch: FinishScratch,
     location: Location,
     last_target: u32,
     flow: Flow,
@@ -332,11 +396,12 @@ impl Emitter {
             labels: scratch.labels,
             handlers: scratch.handlers,
             active: scratch.active,
+            finish_scratch: scratch.finish,
             location: Location::NONE,
             last_target: 0,
             flow: Flow::new(bound, stable),
             consts: ConstPool::default(),
-            names: NamePool::default(),
+            names: NamePool::with_index(scratch.name_index),
             cells: Vec::new(),
             sites: Sites::default(),
             extent: 0,
@@ -483,35 +548,32 @@ impl Emitter {
     }
 
     fn push(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>) -> InsId {
-        assert!(
+        debug_assert!(
             !op.is_quickened() && op != Op::WIDE,
             "{op:?} is never emitted by the compiler"
         );
-        let info = op.info();
-        let operands = op.operands_for_c(fields[2].value());
-        let wide_max = [
-            0xffff,
-            if matches!(operands, Operands::Abc { .. }) {
-                0xffff
-            } else {
-                u32::MAX
-            },
-            0xffff,
-        ];
-        for (field, (role, operand)) in field_roles(operands)
-            .into_iter()
-            .zip(fields)
-            .enumerate()
-        {
-            match role {
-                Some(role) => self.check(op, field, role, operand, wide_max[field]),
-                None => assert_eq!(operand, Operand::Zero, "{op:?} has only A and D"),
+        if cfg!(debug_assertions) {
+            let operands = op.operands_for_c(fields[2].value());
+            for (field, (role, operand)) in field_roles(operands)
+                .into_iter()
+                .zip(fields)
+                .enumerate()
+            {
+                match role {
+                    Some(role) => self.check(op, field, role, operand),
+                    None => assert_eq!(operand, Operand::Zero, "{op:?} has only A and D"),
+                }
+            }
+            match (op.info().x, x) {
+                (Some(role), Some(operand)) => self.check(op, 3, role, operand),
+                (None, None) => {}
+                (role, operand) => panic!("{op:?}: X word role {role:?} cannot take {operand:?}"),
             }
         }
-        match (info.x, x) {
-            (Some(role), Some(operand)) => self.check(op, 3, role, operand, u32::MAX),
-            (None, None) => {}
-            (role, operand) => panic!("{op:?}: X word role {role:?} cannot take {operand:?}"),
+        self.check_wide_limit(fields[0]);
+        if matches!(op.info().operands, Operands::Abc { .. }) {
+            self.check_wide_limit(fields[1]);
+            self.check_wide_limit(fields[2]);
         }
         let index = u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions");
         if !self.flow.is_reachable() {
@@ -531,12 +593,11 @@ impl Emitter {
             hidden: false,
         };
         self.insts.push(inst);
-        self.note_extent(&inst);
         self.note_flow(&inst);
         InsId(index)
     }
 
-    fn check(&mut self, op: Op, field: usize, role: Role, operand: Operand, max: u32) {
+    fn check(&self, op: Op, field: usize, role: Role, operand: Operand) {
         let fits = match (role, operand) {
             (Role::Unused, Operand::Zero)
             | (Role::Imm, Operand::Imm(_))
@@ -558,50 +619,45 @@ impl Emitter {
             fits,
             "{op:?}: operand {operand:?} cannot fill role {role:?}"
         );
-        let checked = !matches!(operand, Operand::Imm(_) | Operand::Jump(_))
-            && operand != Operand::Reg(Reg::PENDING);
-        if checked && operand.value() > max {
+    }
+
+    fn check_wide_limit(&mut self, operand: Operand) {
+        if operand.value() > u32::from(u16::MAX)
+            && !matches!(operand, Operand::Imm(_) | Operand::Jump(_))
+            && operand != Operand::Reg(Reg::PENDING)
+        {
             self.limit.get_or_insert_with(|| LimitError {
                 what: operand.noun(),
             });
         }
     }
 
-    fn note_extent(&mut self, inst: &Inst) {
-        if let Some(end) = inst.windows().map(|(_, _, end)| end).max() {
-            self.extent = self.extent.max(end);
-            self.note_framesize(end);
-        }
-    }
-
     fn note_flow(&mut self, inst: &Inst) {
-        let jump = inst
-            .fields
-            .iter()
-            .chain(&inst.x)
-            .find_map(|operand| match *operand {
-                Operand::Jump(label) => Some(label),
-                _ => None,
-            });
-        match (inst.op, jump) {
-            // SEND stores its result on both paths.
-            (Op::SEND, Some(target)) => {
-                self.note_writes(inst);
-                self.edge(target);
+        let jump = inst.jump_label();
+        // SEND writes on both paths. ITER_NEXT writes only on the taken path.
+        let edge_after_write = matches!(inst.op, Op::SEND | Op::ITER_NEXT);
+        let fall_through = (inst.op == Op::ITER_NEXT && jump.is_some()).then(|| self.flow.clone());
+        if !edge_after_write && let Some(target) = jump {
+            self.edge(target);
+        }
+        let mut extent = self.extent;
+        for (access, first, end) in inst.windows() {
+            extent = extent.max(end);
+            match access {
+                Access::Write => self.flow.bind(first, end - first),
+                Access::ReadWrite if inst.op == Op::IMPORT_FROM => self.flow.bind(first, 1),
+                Access::Read | Access::ReadWrite => {}
             }
-            // ITER_NEXT stores the next item only on its taken jump (back to the loop body);
-            // falling through means the iterator is exhausted and A is untouched.
-            (Op::ITER_NEXT, Some(target)) => {
-                let fall_through = self.flow.clone();
-                self.note_writes(inst);
-                self.edge(target);
-                self.flow = fall_through;
-            }
-            (_, Some(target)) => {
-                self.edge(target);
-                self.note_writes(inst);
-            }
-            (_, None) => self.note_writes(inst),
+        }
+        if extent > self.extent {
+            self.extent = extent;
+            self.note_framesize(extent);
+        }
+        if edge_after_write && let Some(target) = jump {
+            self.edge(target);
+        }
+        if let Some(flow) = fall_through {
+            self.flow = flow;
         }
         let a = inst.fields[0].value();
         match inst.op {
@@ -612,16 +668,6 @@ impl Emitter {
                 self.flow.stop();
             }
             _ => {}
-        }
-    }
-
-    fn note_writes(&mut self, inst: &Inst) {
-        for (access, first, end) in inst.windows() {
-            match access {
-                Access::Write => self.flow.bind(first, end - first),
-                Access::ReadWrite if inst.op == Op::IMPORT_FROM => self.flow.bind(first, 1),
-                Access::Read | Access::ReadWrite => {}
-            }
         }
     }
 
@@ -874,27 +920,26 @@ impl Emitter {
                 .all(|inst| inst.fields[0] != Operand::Reg(Reg::PENDING)),
             "a pending destination was never placed"
         );
-        let limited = self.limit.is_some();
-        self.remove_redundant_nops(false);
-        self.optimise_jumps();
-        self.remove_redundant_nops(true);
-        self.duplicate_exits();
-        self.propagate_locations();
-        let layout = self.layout();
-        let code = self.encode(&layout);
-        let exceptions = self.exception_table(&layout);
-        let positions = self.position_table(&layout);
+        let mut scratch = mem::take(&mut self.finish_scratch);
+        self.remove_redundant_nops(false, &mut scratch);
+        self.optimise_jumps(&mut scratch);
+        self.remove_redundant_nops(true, &mut scratch);
+        self.duplicate_exits(&mut scratch);
+        self.propagate_locations(&mut scratch);
+        self.layout(&mut scratch.layout, &mut scratch.jump_indices);
+        let (code, exceptions, positions) = self.encode(&scratch.layout);
         let mut loops: Vec<u32> = self
             .labels
             .iter()
             .filter(|label| label.header && label.back_edge)
-            .filter_map(|label| label.at.map(|at| layout.pcs[at as usize]))
+            .filter_map(|label| label.at.map(|at| scratch.layout.pcs[at as usize]))
             .collect();
         loops.sort_unstable();
         loops.dedup();
         let framesize = meta.framesize.max(self.extent).max(meta.nlocals);
         let (consts, children) = self.consts.into_parts();
-        let mut unit = CodeUnit {
+        let (names, name_index) = self.names.into_parts();
+        let unit = CodeUnit {
             name: meta.name,
             qualname: meta.qualname,
             filename: meta.filename,
@@ -908,7 +953,7 @@ impl Emitter {
             code,
             consts,
             children,
-            names: self.names.into_names(),
+            names,
             slot_names: meta.slot_names,
             cells: self.cells,
             sites: self.sites,
@@ -918,10 +963,6 @@ impl Emitter {
             docstring: meta.docstring,
             live_tops: Vec::new(),
         };
-        // A unit whose operands overflowed `WIDE` is reported as a SyntaxError and never runs.
-        if !limited {
-            unit.live_tops = live_tops(&unit).expect("emitted code has a live-top table");
-        }
         self.insts.clear();
         self.labels.clear();
         self.handlers.clear();
@@ -930,6 +971,8 @@ impl Emitter {
             labels: self.labels,
             handlers: self.handlers,
             active: self.active,
+            finish: scratch,
+            name_index,
         };
         (unit, scratch)
     }
@@ -1007,13 +1050,16 @@ impl Emitter {
     /// instruction of its line on
     /// its path. `NOP`s cannot raise, so the exception table of every other instruction is
     /// unchanged.
-    fn remove_redundant_nops(&mut self, jumps_final: bool) {
+    fn remove_redundant_nops(&mut self, jumps_final: bool, scratch: &mut FinishScratch) {
         if !self.insts.iter().any(|inst| inst.line_marker) {
             return;
         }
-        let entered = self.entered();
+        self.entered(&mut scratch.entered);
+        let entered = &scratch.entered;
         let count = self.insts.len();
-        let mut removed = vec![false; count];
+        scratch.removed.clear();
+        scratch.removed.resize(count, false);
+        let removed = &mut scratch.removed;
         let mut previous: Option<usize> = None;
         for index in 0..count {
             let inst = &self.insts[index];
@@ -1040,7 +1086,7 @@ impl Emitter {
             }
             previous = Some(index);
         }
-        self.remove_insts(&removed);
+        self.remove_insts(removed, &mut scratch.offsets);
     }
 
     /// CPython's `duplicate_exits_without_lineno`: a forward `JMP` to a straight run of
@@ -1048,15 +1094,18 @@ impl Emitter {
     /// `if`/`else`), which more than one path enters, becomes a copy of that run with the
     /// jump's position, so returning reports the line it came from. Runs that touch an inline
     /// cache site are not copied; copies keep the original's handlers.
-    fn duplicate_exits(&mut self) {
+    fn duplicate_exits(&mut self, scratch: &mut FinishScratch) {
         let count = self.insts.len();
-        let entered = self.entered();
+        self.entered(&mut scratch.entered);
+        let entered = &scratch.entered;
         let target_of = |inst: &Inst| {
             inst.jump_label()
                 .and_then(|label| self.labels[label.index()].at)
                 .map(|at| at as usize)
         };
-        let mut paths = vec![0_u32; count];
+        scratch.paths.clear();
+        scratch.paths.resize(count, 0);
+        let paths = &mut scratch.paths;
         for (index, inst) in self.insts.iter().enumerate() {
             if let Some(at) = target_of(inst).filter(|&at| at < count) {
                 paths[at] += 1;
@@ -1085,7 +1134,8 @@ impl Emitter {
                 index += 1;
             }
         };
-        let mut copies = Vec::new();
+        let copies = &mut scratch.exit_copies;
+        copies.clear();
         for (index, inst) in self.insts.iter().enumerate() {
             if inst.op != Op::JMP {
                 continue;
@@ -1101,9 +1151,11 @@ impl Emitter {
         if copies.is_empty() {
             return;
         }
-        let mut insts = Vec::with_capacity(count + copies.len() * 4);
-        let mut moved = vec![0_u32; count + 1];
-        let mut pending = copies.into_iter().peekable();
+        let insts = &mut scratch.copied_insts;
+        insts.reserve(count + copies.len() * 4);
+        scratch.offsets.resize(count + 1, 0);
+        let moved = &mut scratch.offsets;
+        let mut pending = copies.iter().copied().peekable();
         for index in 0..count {
             moved[index] = u32::try_from(insts.len()).expect("fewer than 2**32 instructions");
             let Some((_, start, end)) = pending.next_if(|&(jump, _, _)| jump == index) else {
@@ -1129,7 +1181,8 @@ impl Emitter {
                 *at = moved[*at as usize];
             }
         }
-        self.insts = insts;
+        mem::swap(&mut self.insts, insts);
+        insts.clear();
     }
 
     /// Gives an instruction without a position ([`Location::NONE`]: generated cleanup, a jump
@@ -1139,17 +1192,16 @@ impl Emitter {
     /// are no predecessors: a handler's generated entry keeps no position, so it starts no
     /// line, and neither does an instruction several paths reach. A hidden `JMP`
     /// ([`Emitter::jump_hidden`]) passes the position on but keeps none itself.
-    fn propagate_locations(&mut self) {
+    fn propagate_locations(&mut self, scratch: &mut FinishScratch) {
         let count = self.insts.len();
-        let artificial: Vec<bool> = self
-            .insts
-            .iter()
-            .map(|inst| inst.op == Op::JMP && inst.hidden)
-            .collect();
         // Per instruction: the jumps entering it (how many, the last one), and whether a
         // handler starts there.
-        let mut jumps = vec![(0_u32, 0_usize); count];
-        let mut handlers = vec![false; count];
+        scratch.jump_entries.clear();
+        scratch.jump_entries.resize(count, (0, 0));
+        scratch.handler_entries.clear();
+        scratch.handler_entries.resize(count, false);
+        let jumps = &mut scratch.jump_entries;
+        let handlers = &mut scratch.handler_entries;
         for (index, inst) in self.insts.iter().enumerate() {
             let target = inst
                 .jump_label()
@@ -1183,8 +1235,8 @@ impl Emitter {
                 self.insts[index].location = self.insts[from].location;
             }
         }
-        for (inst, artificial) in self.insts.iter_mut().zip(artificial) {
-            if artificial {
+        for inst in &mut self.insts {
+            if inst.op == Op::JMP && inst.hidden {
                 inst.location = Location::NONE;
             }
         }
@@ -1192,8 +1244,9 @@ impl Emitter {
 
     /// Per instruction (plus one past the end), whether a jump or an exception handler
     /// enters it (labels nothing targets do not count).
-    fn entered(&self) -> Vec<bool> {
-        let mut entered = vec![false; self.insts.len() + 1];
+    fn entered(&self, entered: &mut Vec<bool>) {
+        entered.clear();
+        entered.resize(self.insts.len() + 1, false);
         let handler_targets = self.insts.iter().filter_map(|inst| {
             inst.handler
                 .map(|handler| self.handlers[handler as usize].target)
@@ -1208,16 +1261,16 @@ impl Emitter {
                 entered[at as usize] = true;
             }
         }
-        entered
     }
 
     /// Deletes the instructions marked in `removed`; a label bound to a deleted instruction
     /// moves to the next one kept.
-    fn remove_insts(&mut self, removed: &[bool]) {
+    fn remove_insts(&mut self, removed: &[bool], kept_before: &mut Vec<u32>) {
         if !removed.contains(&true) {
             return;
         }
-        let mut kept_before = Vec::with_capacity(removed.len() + 1);
+        kept_before.clear();
+        kept_before.reserve(removed.len() + 1);
         let mut kept = 0_u32;
         for &gone in removed {
             kept_before.push(kept);
@@ -1257,11 +1310,14 @@ impl Emitter {
     /// Only `JMP`s are removed or turned into `NOP`s or returns, none of which can raise, so
     /// positions and the exception table of every raising instruction are unchanged. Loop
     /// headers are recomputed afterwards.
-    fn optimise_jumps(&mut self) {
+    fn optimise_jumps(&mut self, scratch: &mut FinishScratch) {
         let count = self.insts.len();
         // Instructions some jump or exception handler enters (labels nothing targets do not count).
-        let entered = self.entered();
-        let mut removed = vec![false; count];
+        self.entered(&mut scratch.entered);
+        let entered = &scratch.entered;
+        scratch.removed.clear();
+        scratch.removed.resize(count, false);
+        let removed = &mut scratch.removed;
         for index in 0..count {
             if removed[index] {
                 continue;
@@ -1291,7 +1347,7 @@ impl Emitter {
                 removed[index + 1] = true;
             }
         }
-        self.remove_insts(&removed);
+        self.remove_insts(removed, &mut scratch.offsets);
         for index in 0..self.insts.len() {
             let inst = self.insts[index];
             if inst.op != Op::JMP && !inst.is_conditional_branch() {
@@ -1355,22 +1411,20 @@ impl Emitter {
             }
         }
         // A return that every predecessor now has a copy of is unreachable.
-        let entered = self.entered();
-        let removed: Vec<bool> = (0..self.insts.len())
-            .map(|index| {
-                let inst = &self.insts[index];
-                let after_exit = index > 0 && !self.insts[index - 1].falls_through();
-                !entered[index]
-                    && if inst.implicit_return {
-                        index == 0 || after_exit
-                    } else {
-                        after_exit && matches!(inst.op, Op::RETURN | Op::RETURN_NONE)
-                    }
-            })
-            .collect();
-        if removed.contains(&true) {
-            self.remove_insts(&removed);
-        }
+        self.entered(&mut scratch.entered);
+        let entered = &scratch.entered;
+        scratch.removed.clear();
+        scratch.removed.extend((0..self.insts.len()).map(|index| {
+            let inst = &self.insts[index];
+            let after_exit = index > 0 && !self.insts[index - 1].falls_through();
+            !entered[index]
+                && if inst.implicit_return {
+                    index == 0 || after_exit
+                } else {
+                    after_exit && matches!(inst.op, Op::RETURN | Op::RETURN_NONE)
+                }
+        }));
+        self.remove_insts(&scratch.removed, &mut scratch.offsets);
         for label in &mut self.labels {
             label.back_edge = false;
         }
@@ -1419,49 +1473,49 @@ impl Emitter {
     /// Assigns PCs, growing short jumps whose displacement does not fit 16 bits until none changes.
     ///
     /// Sizes only grow, so this terminates.
-    fn layout(&self) -> Layout {
-        let mut wide: Vec<bool> = self.insts.iter().map(Inst::needs_wide).collect();
-        let jumps: Vec<usize> = (0..self.insts.len())
-            .filter(|&i| self.insts[i].short_jump().is_some())
-            .collect();
-        let mut layout = Layout {
-            pcs: vec![0; self.insts.len() + 1],
-            wide: Vec::new(),
-        };
+    fn layout(&self, layout: &mut Layout, jumps: &mut Vec<usize>) {
+        layout.wide.clear();
+        jumps.clear();
+        for (index, inst) in self.insts.iter().enumerate() {
+            layout.wide.push(inst.needs_wide());
+            if inst.short_jump().is_some() {
+                jumps.push(index);
+            }
+        }
+        layout.pcs.resize(self.insts.len() + 1, 0);
         loop {
             let mut pc = 0u32;
             for (i, inst) in self.insts.iter().enumerate() {
                 layout.pcs[i] = pc;
                 pc = pc
-                    .checked_add(inst.words() + u32::from(wide[i]))
+                    .checked_add(inst.words() + u32::from(layout.wide[i]))
                     .filter(|&end| i32::try_from(end).is_ok())
                     .expect("code object fits in 2**31 words");
             }
             layout.pcs[self.insts.len()] = pc;
             let mut grew = false;
-            for &i in &jumps {
-                let inst = &self.insts[i];
-                let Some(target) = inst.short_jump() else {
-                    continue;
-                };
-                if !wide[i] {
+            for &i in jumps.iter() {
+                if !layout.wide[i] {
+                    let inst = &self.insts[i];
+                    let target = inst.short_jump().expect("short jump");
                     let next = i64::from(layout.pcs[i] + inst.words());
-                    let displacement = i64::from(self.label_pc(target, &layout)) - next;
+                    let displacement = i64::from(self.label_pc(target, layout)) - next;
                     if i16::try_from(displacement).is_err() {
-                        wide[i] = true;
+                        layout.wide[i] = true;
                         grew = true;
                     }
                 }
             }
             if !grew {
-                layout.wide = wide;
-                return layout;
+                return;
             }
         }
     }
 
-    fn encode(&self, layout: &Layout) -> Vec<Ins> {
+    fn encode(&self, layout: &Layout) -> (Vec<Ins>, Vec<ExceptionEntry>, Vec<PositionEntry>) {
         let mut words = Vec::with_capacity(layout.pcs[self.insts.len()] as usize);
+        let mut entries: Vec<ExceptionEntry> = Vec::new();
+        let mut positions: Vec<PositionEntry> = Vec::with_capacity(self.insts.len());
         for (i, inst) in self.insts.iter().enumerate() {
             let wide = layout.wide[i];
             let next = i64::from(layout.pcs[i + 1]);
@@ -1493,13 +1547,15 @@ impl Emitter {
                     other => Ins::x(other.value()),
                 });
             }
-        }
-        words
-    }
-
-    fn exception_table(&self, layout: &Layout) -> Vec<ExceptionEntry> {
-        let mut entries: Vec<ExceptionEntry> = Vec::new();
-        for (i, inst) in self.insts.iter().enumerate() {
+            if positions
+                .last()
+                .is_none_or(|last| last.location != inst.location)
+            {
+                positions.push(PositionEntry {
+                    pc: layout.pcs[i],
+                    location: inst.location,
+                });
+            }
             let Some(handler) = inst.handler else {
                 continue;
             };
@@ -1522,23 +1578,7 @@ impl Emitter {
                 entries.push(entry);
             }
         }
-        entries
-    }
-
-    fn position_table(&self, layout: &Layout) -> Vec<PositionEntry> {
-        let mut positions: Vec<PositionEntry> = Vec::with_capacity(self.insts.len());
-        for (i, inst) in self.insts.iter().enumerate() {
-            if positions
-                .last()
-                .is_none_or(|last| last.location != inst.location)
-            {
-                positions.push(PositionEntry {
-                    pc: layout.pcs[i],
-                    location: inst.location,
-                });
-            }
-        }
-        positions
+        (words, entries, positions)
     }
 }
 

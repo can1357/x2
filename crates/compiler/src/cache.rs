@@ -1285,7 +1285,7 @@ struct StringTable<'u> {
 }
 
 /// Name-like string constants are canonical without interning a key at execution time.
-pub(crate) fn interned_literal(text: &[u8]) -> bool {
+pub fn interned_literal(text: &[u8]) -> bool {
     text.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 

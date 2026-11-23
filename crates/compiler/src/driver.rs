@@ -36,7 +36,7 @@ use crate::code::{
     CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, ConstIdx, Location, NameIdx,
 };
 use crate::desc::ExprDesc;
-use crate::emit::{Emitter, Region, Scratch, UnitMeta};
+use crate::emit::{Emitter, Region, ScratchStack, UnitMeta};
 use crate::flow::SlotSet;
 use crate::names::mangle;
 use crate::operand::{Flags, Label, Reg};
@@ -281,7 +281,7 @@ pub struct Compiler<'a> {
     filename: Box<str>,
     units: Vec<Unit>,
     /// Emitter buffers of closed units, for the next units to open.
-    scratch: Vec<Scratch>,
+    scratch: ScratchStack,
     error: Option<SyntaxError>,
     /// `SyntaxWarning`s issued so far, in code generation order.
     warnings: Vec<CompileWarning>,
@@ -347,7 +347,7 @@ impl<'a> Compiler<'a> {
             symbols,
             filename: filename.into(),
             units: Vec::new(),
-            scratch: Vec::new(),
+            scratch: ScratchStack::default(),
             error: None,
             warnings: Vec::new(),
             quiet: 0,
@@ -746,11 +746,8 @@ impl<'a> Compiler<'a> {
         let params = u32::try_from(scope.varnames.len()).expect("parameters fit u32");
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
-        let (stable, walrus, overflow) = self.slot_sets(key, id, private, base, &frame);
-        if overflow {
-            self.overflow();
-        }
-        let scratch = self.scratch.pop().unwrap_or_default();
+        let (stable, walrus) = self.slot_sets(id, private, base, &frame);
+        let scratch = self.scratch.take();
         let mut emit = Emitter::new(bound, stable, scratch);
         let slot_names = frame.names.iter().map(|name| emit.name(name)).collect();
         let mut cells: FastMap<Box<str>, CellIdx> = FastMap::default();
@@ -796,16 +793,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The stable slots (no statement of the unit unbinds them), the slots a walrus assigns,
-    /// and whether the scan behind them stopped at the native-stack limit.
+    /// The stable slots (no statement of the unit unbinds them) and slots a walrus assigns.
     fn slot_sets(
         &self,
-        key: ScopeKey,
         id: ScopeId,
         private: Option<Name>,
         base: u32,
         frame: &Frame<'_>,
-    ) -> (SlotSet, SlotSet, bool) {
+    ) -> (SlotSet, SlotSet) {
         let ast = self.ast;
         let scope = &self.symbols[id];
         let nlocals = u32::try_from(frame.names.len()).expect("fixed slots fit u32");
@@ -814,9 +809,8 @@ impl<'a> Compiler<'a> {
             let symbol = ast.lookup_name(&text).and_then(|name| scope.lookup(name))?;
             symbol.slot.map(|slot| base + slot)
         };
-        let facts = scan::facts(ast, key);
         let mut stable = SlotSet::full(nlocals);
-        for slot in facts.unbound.iter().filter_map(|&name| local_slot(name)) {
+        for slot in scope.unbinds.iter().filter_map(|&name| local_slot(name)) {
             stable.remove(slot);
         }
         let comprehension_slots = self
@@ -831,10 +825,10 @@ impl<'a> Compiler<'a> {
             stable.remove(slot.index());
         }
         let mut walrus = SlotSet::empty(nlocals);
-        for slot in facts.walrus.iter().filter_map(|&name| local_slot(name)) {
+        for slot in scope.walrus_targets.iter().filter_map(|&name| local_slot(name)) {
             walrus.insert(slot);
         }
-        (stable, walrus, facts.overflow)
+        (stable, walrus)
     }
 
     /// The inlined comprehensions compiled as part of the unit for scope `id`.
@@ -1125,7 +1119,7 @@ impl<'a> Compiler<'a> {
             docstring: unit.docstring,
         };
         let (code, scratch) = unit.emit.finish(meta);
-        self.scratch.push(scratch);
+        self.scratch.put(scratch);
         code
     }
 

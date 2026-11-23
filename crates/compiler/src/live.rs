@@ -536,14 +536,14 @@ impl TempSets {
 /// touches, and covers every temporary read later on some path (normal, exceptional or
 /// through a delegation loop) before being written. `None` when the code does not decode or
 /// an operand or edge does not fit the frame (the verifier reports those).
-pub fn live_tops(code: &CodeUnit) -> Option<Vec<u16>> {
+pub fn live_tops<C: LiveCode + ?Sized>(code: &C) -> Option<Vec<u16>> {
     let (instructions, graph, live) = solve(code)?;
-    let mut tops = vec![0; code.code.len()];
+    let mut tops = vec![0; code.words().len()];
     for (index, ins) in instructions.iter().enumerate() {
         let top = live
             .top(live.row(index))
             .max(graph.effects[index].end())
-            .max(code.nlocals);
+            .max(code.nlocals());
         let top = u16::try_from(top).ok()?;
         tops[ins.pc as usize..ins.next as usize].fill(top);
     }

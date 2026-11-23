@@ -30,7 +30,7 @@ mod stmt;
 use std::collections::HashMap;
 
 use abi::Op;
-use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, Scratch, SlotSet, UnitMeta};
+use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, ScratchStack, SlotSet, UnitMeta};
 use compiler::opflags::{MAKE_CELL_KEEP, MAKE_CELL_LAZY_EMPTY, RESUME_START};
 use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location};
 use frontend::ast::PyStr;
@@ -50,7 +50,7 @@ pub fn compile_program(
         t: &table,
         filename,
         units: Vec::new(),
-        scratch: Vec::new(),
+        scratch: ScratchStack::default(),
         error: None,
         classes: Vec::new(),
     };
@@ -233,7 +233,7 @@ pub(crate) struct Cx<'a> {
     /// The units being built, innermost last.
     pub units: Vec<Unit<'a>>,
     /// Emitter buffers of finished units.
-    pub scratch: Vec<Scratch>,
+    pub scratch: ScratchStack,
     /// The first error.
     pub error: Option<CompileError>,
     /// The inner name bindings of the classes being compiled, innermost last (the home
@@ -776,7 +776,7 @@ impl<'a> Cx<'a> {
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
         let stable = SlotSet::full(nlocals);
-        let scratch = self.scratch.pop().unwrap_or_default();
+        let scratch = self.scratch.take();
         let mut emit = Emitter::new(bound, stable, scratch);
         let mut slot_names = Vec::with_capacity(nlocals as usize);
         if scope.kind == FuncKind::ClassBody {
@@ -850,7 +850,7 @@ impl<'a> Cx<'a> {
             docstring: None,
         };
         let (code, scratch) = emit.finish(meta);
-        self.scratch.push(scratch);
+        self.scratch.put(scratch);
         code
     }
 

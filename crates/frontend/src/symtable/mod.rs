@@ -561,6 +561,7 @@ impl Builder<'_> {
                     self.optional_expression(handler.type_)?;
                     if let Some(name) = handler.name {
                         self.define(name, SymbolFlags::DEF_LOCAL, handler.span)?;
+                        self.table[current].unbinds.push(name);
                     }
                     self.statements(handler.body)?;
                 }

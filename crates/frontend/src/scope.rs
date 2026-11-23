@@ -301,6 +301,10 @@ pub struct Scope {
     pub mangle_only: Option<ScopeId>,
     /// The type parameters a generic class header mangles (for the scope that owns them).
     pub mangled_names: Vec<Name>,
+    /// Unmangled names this scope can unbind with `del` or an exception handler.
+    pub unbinds: Vec<Name>,
+    /// Unmangled assignment-expression targets, including in nested comprehensions.
+    pub walrus_targets: Vec<Name>,
     symbols: Vec<Symbol>,
     by_name: FastMap<Name, u32>,
 }
@@ -320,6 +324,8 @@ impl Scope {
             slot_count: 0,
             mangle_only: None,
             mangled_names: Vec::new(),
+            unbinds: Vec::new(),
+            walrus_targets: Vec::new(),
             symbols: Vec::new(),
             by_name: FastMap::default(),
         }

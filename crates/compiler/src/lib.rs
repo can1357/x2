@@ -23,7 +23,7 @@
 //!   `MAKE_FUNCTION` and closures.
 //! - `decode`: encoded words back to instructions with typed fields (verifier, liveness).
 //! - `live`: register liveness and the live-top table the collector scans by
-//!   ([`live_tops`]; the emitter fills `CodeUnit::live_tops`, hand-built units may call it),
+//!   ([`live_tops`]; runtime code computes the table on demand),
 //!   and the per-instruction live-register sets ([`live_sets`]) over any [`LiveCode`].
 //! - `driver`: the `Compiler`, units and frame layout, scope entry, blocks (`BlockKind::With`
 //!   carries the context expression's location for exits on `return`/`break`/`continue`),
@@ -80,7 +80,7 @@ mod warnings;
 /// The emitter and operand types a front end outside this crate (`TypeScript`) builds code
 /// units with.
 pub mod build {
-    pub use crate::emit::{Emitter, InsId, Region, Scratch, Suspended, UnitMeta};
+    pub use crate::emit::{Emitter, InsId, Region, Scratch, ScratchStack, Suspended, UnitMeta};
     pub use crate::flow::SlotSet;
     pub use crate::operand::{Count, Flags, Imm, Label, Operand, Reg, Site};
     pub use crate::regs::{CallWindow, Registers};
