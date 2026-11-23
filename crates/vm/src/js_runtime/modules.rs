@@ -604,6 +604,22 @@ fn read(rt: &mut Rt, resolution: Resolution, export: Value) -> PyResult<Value> {
     }
 }
 
+/// JSC's `JSModuleNamespaceObject::overrideExportValue` (`mock.module`, `spyOn` on a
+/// namespace): stores `value` in the binding export `export` of `namespace` resolves to, the
+/// declaring module's local or a Python module's attribute, so every import and re-export of
+/// it reads the new value. `false` when the export resolves to no writable binding (a missing,
+/// ambiguous, unlinked or `export * as` name, or `namespace` is no namespace).
+///
+/// # Errors
+/// What storing the value raises.
+pub(super) fn override_export(rt: &mut Rt, namespace: Value, export: Value, value: Value) -> PyResult<bool> {
+    match resolve_export(rt, namespace, export, &mut Vec::new())? {
+        Resolution::Local(env, key) => dict::setitem(rt, env, key, value).map(|()| true),
+        Resolution::Attribute(module, key) => super::ops_helpers::set_prop(rt, module, key, value).map(|()| true),
+        Resolution::Namespace(_) | Resolution::Unlinked | Resolution::Ambiguous | Resolution::Missing => Ok(false),
+    }
+}
+
 /// The sorted export names of `namespace` (`[[OwnPropertyKeys]]` without the symbol),
 /// cached once every module they depend on is linked.
 fn export_names(rt: &mut Rt, namespace: Value) -> PyResult<Gc<List>> {

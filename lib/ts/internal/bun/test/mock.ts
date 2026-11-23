@@ -5,25 +5,29 @@
 // A mock is a callable object of Bun's internal `Mock` class: `typeof` is "function", its
 // prototype is `Mock.prototype` (whose prototype is `Function.prototype`) and its only own
 // properties are the ones Bun gives it (`name`, and `length` when copied from an
-// implementation). Here a mock is a `Proxy` over a constructible function whose traps forward
-// every property operation to a plain object holding those own properties, with
-// `Mock.prototype` as its prototype; calls and `new` run Bun's `jsMockFunctionCall`.
+// implementation). Here a mock is a `Proxy` over a constructible function with no own
+// properties (a bound function stripped of `length` and `name`) whose traps forward every
+// property operation to a plain object holding those own properties, with `Mock.prototype` as
+// its prototype; calls and `new` run Bun's `jsMockFunctionCall`. Non-configurable properties
+// and non-extensibility are mirrored onto the target, as the proxy invariants require.
 //
 // `mock.module(specifier, factory)` registers a virtual module under the specifier resolved
-// from the caller's file. Module loading consults the registry before resolving: an ES `import`
-// through the hook `internal:bun-mock-native` installs in the VM's `import` (setHook), a
-// `require` through `internal:cjs` (setModuleMocks). A module already loaded when it is mocked
-// is patched in place: its exports (and, through re-exports, the exports they forward to) take
-// the factory's values, and a CommonJS entry's `module.exports` becomes the factory's object.
+// (by the runtime's resolver) from the caller's file. Module loading consults the registry
+// before resolving: an ES `import` through the hook `internal:bun-mock-native` installs in the
+// VM's `import` (setHook), a `require` through `internal:cjs` (setModuleMocks). A virtual
+// module is a synthetic module record over the factory's exports. A module already loaded when
+// it is mocked is patched in place: each of its exports takes the factory's value in the
+// binding it resolves to (so every import and re-export of it sees the value), and a CommonJS
+// entry's `module.exports` becomes the factory's object.
 
 import * as builtins from "py:builtins";
-import * as os from "py:os";
 import * as sys from "py:sys";
-import { Module, isBuiltin, setModuleMocks } from "internal:cjs";
+import { Module, setModuleMocks } from "internal:cjs";
 import { codedError, determineSpecificType } from "internal:errors";
-import { isProxy } from "internal:types";
+import { isModuleNamespaceObject, isProxy } from "internal:types";
 import { promiseState } from "internal:bun-test-native";
-import { reexports, setHook } from "internal:bun-mock-native";
+import { namespaceOf, overrideExport, setHook, virtualNamespace } from "internal:bun-mock-native";
+import * as modules from "internal:modules";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -101,11 +105,27 @@ interface MockResult {
 /** Mock → state. A mock's own keys must be exactly Bun's (no symbol of ours may show in
  * `Reflect.ownKeys(mock)`), so its state cannot be a property of it. */
 const mockStates = new WeakMap<object, MockState>();
-/** The state of a mock, on the function its proxy wraps (never exposed). */
-const kState = Symbol("mock.state");
-/** Every mock, for `clearAllMocks`/`resetAllMocks` (Bun's `activeMocks`). Bun holds them
- * weakly; x2 has no weak references to proxies, so these live as long as the process. */
-const activeMocks = new Set<MockState>();
+/** The function a mock's proxy wraps → the mock's state (never exposed). Not a property of
+ * the target: once the mock is made non-extensible, the target's own keys must be exactly the
+ * mock's. */
+const targetStates = new WeakMap<object, MockState>();
+/** Every mock, for `clearAllMocks`/`resetAllMocks` (Bun's `activeMocks`), held weakly as Bun
+ * does: a mock nothing else references is collected with its recorded calls. */
+const activeMocks = new Set<WeakRef<MockState>>();
+
+/** Tracks `state` for `clearAllMocks`/`resetAllMocks`. */
+function trackMock(state: MockState): void {
+    activeMocks.add(new WeakRef(state));
+}
+
+/** Runs `action` on every live tracked mock, dropping the collected ones. */
+function forEachActiveMock(action: (state: MockState) => void): void {
+    for (const ref of activeMocks) {
+        const state = ref.deref();
+        if (state === undefined) activeMocks.delete(ref);
+        else action(state);
+    }
+}
 /** Every spy, for `restoreAllMocks` (Bun's `activeSpies`). */
 const activeSpies = new Set<MockState>();
 
@@ -116,8 +136,9 @@ function isObject(value: unknown): value is Dynamic {
     return (typeof value === "object" && value !== null) || typeof value === "function";
 }
 
-/** Whether `value` is a module object (an ES module of this runtime). */
-function isModuleObject(value: unknown): boolean {
+/** Whether `value` is a Python module object: a Python module, or the module the runtime ran
+ * ES module code in (which holds its namespace record, `namespaceOf`). */
+function isPythonModule(value: unknown): boolean {
     return isObject(value) && builtins.isinstance(value, builtins.type(sys));
 }
 
@@ -517,9 +538,18 @@ Object.defineProperty(mockPrototype, Symbol.dispose, {
 
 // ───────────────────────────── the callable façade ─────────────────────────────
 
+/** Copies the own property `key` of `props` onto the proxy target, or removes it there. */
+function mirror(target: object, props: Dynamic, key: PropertyKey): void {
+    const descriptor = Reflect.getOwnPropertyDescriptor(props, key);
+    if (descriptor === undefined) Reflect.deleteProperty(target, key);
+    else Reflect.defineProperty(target, key, descriptor);
+}
+
 /**
- * Traps that make a proxy over a function behave as the object `props` (its own properties
- * and prototype) while calls go to the function. `props` is found through `propsOf`.
+ * Traps that make a proxy over `target` (a function without own properties) behave as the
+ * object `props` (its own properties and prototype) while calls go to the function. The
+ * target mirrors what the invariants check: every non-configurable property of `props` and,
+ * once `props` is not extensible, all of its own properties and its non-extensibility.
  */
 function facadeHandler(propsOf: (target: object) => Dynamic): ProxyHandler<Dynamic> {
     return {
@@ -531,29 +561,53 @@ function facadeHandler(propsOf: (target: object) => Dynamic): ProxyHandler<Dynam
         has: (target, key) => Reflect.has(propsOf(target), key),
         ownKeys: (target) => Reflect.ownKeys(propsOf(target)),
         getOwnPropertyDescriptor: (target, key) => Reflect.getOwnPropertyDescriptor(propsOf(target), key),
-        defineProperty: (target, key, descriptor) => Reflect.defineProperty(propsOf(target), key, descriptor),
-        deleteProperty: (target, key) => Reflect.deleteProperty(propsOf(target), key),
+        defineProperty: (target, key, descriptor) => {
+            const props = propsOf(target);
+            if (!Reflect.defineProperty(props, key, descriptor)) return false;
+            const defined = Reflect.getOwnPropertyDescriptor(props, key);
+            if (defined?.configurable === false || !Reflect.isExtensible(target)) mirror(target, props, key);
+            return true;
+        },
+        deleteProperty: (target, key) => {
+            if (!Reflect.deleteProperty(propsOf(target), key)) return false;
+            Reflect.deleteProperty(target, key);
+            return true;
+        },
         getPrototypeOf: (target) => Reflect.getPrototypeOf(propsOf(target)),
         setPrototypeOf: (target, prototype) => Reflect.setPrototypeOf(propsOf(target), prototype),
-        isExtensible: (target) => Reflect.isExtensible(propsOf(target)),
-        preventExtensions: (target) => Reflect.preventExtensions(propsOf(target)),
+        isExtensible: (target) => Reflect.isExtensible(target),
+        preventExtensions: (target) => {
+            const props = propsOf(target);
+            for (const key of Reflect.ownKeys(props)) mirror(target, props, key);
+            Reflect.preventExtensions(props);
+            return Reflect.preventExtensions(target);
+        },
     };
 }
 
+/** A constructible function without own properties: a proxy target whose invariants the
+ * facade can keep. */
+function bareTarget(): Dynamic {
+    const target: Dynamic = function () {}.bind(undefined);
+    delete target.length;
+    delete target.name;
+    return target;
+}
+
 const mockHandler: ProxyHandler<Dynamic> = {
-    ...facadeHandler((target) => target[kState].props),
-    apply: (target, thisArg, args) => callMock(target[kState], thisArg, args),
+    ...facadeHandler((target) => (targetStates.get(target) as MockState).props),
+    apply: (target, thisArg, args) => callMock(targetStates.get(target) as MockState, thisArg, args),
     // Bun runs the implementation with `new.target` as `this` and returns what it returns; a
     // construct result must be an object here, so a non-object result gives that `this`.
     construct: (target, args, newTarget) => {
-        const result = callMock(target[kState], newTarget, args);
+        const result = callMock(targetStates.get(target) as MockState, newTarget, args);
         return isObject(result) ? result : newTarget;
     },
 };
 
 /** `JSMockFunction::create`: a mock with no implementation and no own properties. */
 function createMock(): MockState {
-    const target: Dynamic = function () {};
+    const target = bareTarget();
     const state: MockState = {
         fn: undefined,
         props: Object.create(mockPrototype),
@@ -575,7 +629,7 @@ function createMock(): MockState {
     };
     const fn = new Proxy(target, mockHandler);
     state.fn = fn;
-    target[kState] = state;
+    targetStates.set(target, state);
     mockStates.set(fn, state);
     return state;
 }
@@ -616,7 +670,7 @@ function mockFn(implementation?: unknown): Dynamic {
     } else {
         setName(state, "mockConstructor");
     }
-    activeMocks.add(state);
+    trackMock(state);
     return state.fn;
 }
 
@@ -655,12 +709,12 @@ export function spyOn(object: Dynamic, propertyKey: unknown): Dynamic {
         throw new Error("spyOn(target, prop) does not support accessor properties yet");
     }
     const hasValue = found !== undefined;
+    const onNamespace = isModuleNamespaceObject(object) || isPythonModule(object);
     let value: unknown;
     if (hasValue) {
-        value = isModuleObject(object) || virtualNamespaces.has(object) ? object[key] : found.value;
+        value = onNamespace ? object[key] : found.value;
         if (isMockFunction(value)) return value;
     }
-    const onNamespace = isModuleObject(object) || virtualNamespaces.has(object);
     const attributes: Attributes = hasValue
         ? { writable: !!found.writable, enumerable: !!found.enumerable, configurable: !!found.configurable }
         : NO_ATTRIBUTES;
@@ -696,7 +750,7 @@ export function spyOn(object: Dynamic, propertyKey: unknown): Dynamic {
     }
     state.spyOriginal = value;
     activeSpies.add(state);
-    activeMocks.add(state);
+    trackMock(state);
     return state.fn;
 }
 
@@ -708,12 +762,12 @@ export function restoreAllMocks(_a?: unknown, _b?: unknown): void {
 
 /** `clearAllMocks()`: `mockClear()` on every mock. */
 export function clearAllMocks(_a?: unknown, _b?: unknown): void {
-    for (const state of activeMocks) clearMock(state);
+    forEachActiveMock(clearMock);
 }
 
 /** `resetAllMocks()`: `mockReset()` on every mock, without restoring spies. */
 export function resetAllMocks(_a?: unknown, _b?: unknown): void {
-    for (const state of activeMocks) resetMock(state);
+    forEachActiveMock(resetMock);
 }
 
 // ───────────────────────────── mock.module ─────────────────────────────
@@ -727,17 +781,15 @@ interface ModuleMock {
     key: string;
     /** The factory's promise is pending and patches the already-loaded module when it settles. */
     pendingPatch: boolean;
-    /** An `import` waiting for the factory's promise: the namespace it fills. */
-    loading: { namespace: Dynamic; evaluation: Promise<unknown> } | undefined;
+    /** While the factory's promise is pending for an `import`: the evaluation that fulfills
+     * with the module's namespace. */
+    loading: Promise<unknown> | undefined;
 }
 
 /** The registry (Bun's `onLoadPlugins.virtualModules`), by resolved specifier. */
 const moduleMocks = new Map<string, ModuleMock>();
 /** Namespaces of virtual modules loaded so far, by key (their entries in the module registry). */
 const loadedVirtual = new Map<string, Dynamic>();
-/** Every namespace object of a virtual module (non-extensible, and its own keys are exactly its
- * exports, so it cannot carry a tag). */
-const virtualNamespaces = new WeakSet<object>();
 /** `mustDoExpensiveRelativeLookup`: a mock was registered under a path joined from a relative
  * specifier that did not resolve, so relative imports are joined before the lookup. */
 let relativeLookup = false;
@@ -755,55 +807,6 @@ function executeOnce(mock: ModuleMock): Dynamic {
     if (!isObject(result)) throw new TypeError(FACTORY_RESULT_ERROR);
     mock.factoryOrResult = result;
     return result;
-}
-
-/** Python module attributes that are not exports. */
-function isDunder(name: string): boolean {
-    return name.length > 4 && name.startsWith("__") && name.endsWith("__");
-}
-
-/** The names an object exports when it stands for a module: its own enumerable string keys
- * (a module object's exports). */
-function exportNames(exports: Dynamic): string[] {
-    const names = Object.keys(exports);
-    return isModuleObject(exports) ? names.filter((name) => !isDunder(name)) : names;
-}
-
-/** Whether the module namespace `namespace` exports `name`. */
-function exportsName(namespace: Dynamic, name: PropertyKey): boolean {
-    if (typeof name !== "string") return false;
-    if (isModuleObject(namespace)) return !isDunder(name) && Object.hasOwn(namespace, name);
-    return Object.hasOwn(namespace, name);
-}
-
-/** A namespace object for a virtual module, filled by `fillNamespace`. */
-function newNamespace(): Dynamic {
-    const namespace = Object.create(null);
-    Object.defineProperty(namespace, Symbol.toStringTag, {
-        value: "Module",
-        writable: false,
-        enumerable: false,
-        configurable: false,
-    });
-    virtualNamespaces.add(namespace);
-    return namespace;
-}
-
-/** Fills `namespace` with the exports of `exports` (each read once, in order), sorted by name
- * as a module namespace lists them. */
-function fillNamespace(namespace: Dynamic, exports: Dynamic): void {
-    const names = exportNames(exports);
-    const values = names.map((name) => exports[name]);
-    const order = names.map((_, index) => index).sort((a, b) => (names[a] < names[b] ? -1 : names[a] > names[b] ? 1 : 0));
-    for (const index of order) {
-        Object.defineProperty(namespace, names[index], {
-            value: values[index],
-            writable: true,
-            enumerable: true,
-            configurable: false,
-        });
-    }
-    Object.preventExtensions(namespace);
 }
 
 /** A path as a `file:` URL. */
@@ -830,46 +833,6 @@ function relativeToPath(base: URL, specifier: string): string {
     );
 }
 
-/** The suffixes the runtime's `import` tries for a relative specifier (js_import). */
-const RELATIVE_CANDIDATES = [".ts", ".mts", ".js", ".mjs", ".py", "/index.ts", "/index.js", "/__init__.py", "/index.mjs"];
-const TS_EXTENSIONS: Record<string, string> = { ".js": ".ts", ".mjs": ".mts", ".cjs": ".cts" };
-
-/** The file a relative `import` of `specifier` from `from` loads, as the runtime's `import`
- * finds it, else as `require` does. */
-function resolveRelative(specifier: string, from: string | undefined): string | undefined {
-    const base = from === undefined ? "." : os.path.dirname(from);
-    const joined: string = os.path.join(base, specifier);
-    const candidates = [joined];
-    const extension: string = os.path.splitext(joined)[1];
-    const swapped = TS_EXTENSIONS[extension];
-    if (swapped !== undefined) candidates.push(joined.slice(0, joined.length - extension.length) + swapped);
-    for (const suffix of RELATIVE_CANDIDATES) candidates.push(joined + suffix);
-    for (const candidate of candidates) {
-        if (os.path.isfile(candidate)) return os.path.realpath(candidate);
-    }
-    return resolveRequire(specifier, from);
-}
-
-/** Set while this module resolves a request through `require`'s resolver, which must not
- * consult the mocks again. */
-let resolving = false;
-
-/** What `require.resolve(specifier)` from the file `from` gives, or `undefined`. */
-function resolveRequire(specifier: string, from: string | undefined): string | undefined {
-    const outer = resolving;
-    resolving = true;
-    try {
-        const parent = new Module(from ?? os.path.join(os.getcwd(), "[eval]"), null);
-        parent.filename = parent.id;
-        parent.paths = (Module as Dynamic)._nodeModulePaths(os.path.dirname(parent.id));
-        return (Module as Dynamic)._resolveFilename(specifier, parent);
-    } catch {
-        return undefined;
-    } finally {
-        resolving = outer;
-    }
-}
-
 /** Bun's own `bun:` modules. */
 const BUN_MODULES: Record<string, true> = {
     "bun:test": true,
@@ -880,17 +843,19 @@ const BUN_MODULES: Record<string, true> = {
 };
 
 /** `Bun__resolveSyncWithSourceIfExists`: what `specifier` resolves to from the file `from`
- * (`node:<id>` for a built-in module), or `undefined` when it does not resolve. */
-function resolveIfExists(specifier: string, from: string | undefined): string | undefined {
+ * (`node:<id>` for a built-in module) with the runtime's own resolver, for an `import` or a
+ * `require` (`isRequire`), or `undefined` when it does not resolve. */
+function resolveIfExists(specifier: string, from: string | undefined, isRequire: boolean): string | undefined {
     // The runtime's own modules: library modules and Python modules.
     if (specifier.startsWith("internal:") || specifier.startsWith("py:")) return undefined;
     if (specifier.startsWith("bun:")) return Object.hasOwn(BUN_MODULES, specifier) ? specifier : undefined;
-    if (isBuiltin(specifier)) return specifier.startsWith("node:") ? specifier : `node:${specifier}`;
-    if (specifier.startsWith("node:")) return undefined;
-    if (specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("/")) {
-        return resolveRelative(specifier, from);
+    const dir = from === undefined ? process.cwd() : from.slice(0, from.lastIndexOf("/") + 1) || "/";
+    try {
+        return modules.resolve(specifier, dir, isRequire) ?? undefined;
+    } catch {
+        // A malformed request (an invalid URL, an unknown `node:` name) resolves to nothing.
+        return undefined;
     }
-    return resolveRequire(specifier, from);
 }
 
 /** The file this module runs from, as stack frames name it. */
@@ -929,22 +894,23 @@ function virtualKey(specifier: string, from: string | undefined): string | undef
 
 /** The registry key a load of `specifier` from the file `from` hits: before resolution, else
  * the resolved specifier. */
-function mockedKey(specifier: string, from: string | undefined): string | undefined {
+function mockedKey(specifier: string, from: string | undefined, isRequire: boolean): string | undefined {
     if (moduleMocks.size === 0) return undefined;
     const key = virtualKey(specifier, from);
     if (key !== undefined) return key;
-    const resolved = resolveIfExists(specifier, from);
+    const resolved = resolveIfExists(specifier, from, isRequire);
     return resolved !== undefined && moduleMocks.has(resolved) ? resolved : undefined;
 }
 
-/** The module registry's entry for `key`: a loaded virtual module, else the ES module the
- * runtime loaded from that file. */
+/** The module registry's entry for `key` as an import binds it: a loaded virtual module, else
+ * the namespace of the module the runtime loaded from that file (a Python module stands for
+ * itself). */
 function loadedNamespace(key: string): Dynamic {
     const virtual = loadedVirtual.get(key);
     if (virtual !== undefined) return virtual;
     if (!key.startsWith("/")) return undefined;
     const module = (sys.modules as Dynamic)[key];
-    return isModuleObject(module) ? module : undefined;
+    return isPythonModule(module) ? namespaceOf(module) : undefined;
 }
 
 /** The `require` cache entry of `key`, if any. */
@@ -952,44 +918,44 @@ function loadedCommonJS(key: string): Dynamic {
     return (Module as Dynamic)._cache[key];
 }
 
-/** `runVirtualModule`: evaluates the mock `key` as a module. The namespace, and while the
- * factory's promise is not fulfilled, the evaluation that fills it. */
+/** `runVirtualModule`: evaluates the mock `key` as a module: its namespace (a synthetic module
+ * record over the factory's exports), or while the factory's promise is pending, the
+ * evaluation that fulfills with it. */
 function loadVirtual(mock: ModuleMock): [Dynamic, Promise<unknown> | undefined] {
-    if (mock.loading !== undefined) return [mock.loading.namespace, mock.loading.evaluation];
+    if (mock.loading !== undefined) return [undefined, mock.loading];
     let result = executeOnce(mock);
     if (result instanceof Promise) {
         const [status, value] = promiseState(result);
-        if (status === 1) {
-            result = value;
-        } else {
-            const namespace = newNamespace();
+        if (status !== 1) {
             const evaluation = result.then(
                 (exports: unknown) => {
                     mock.loading = undefined;
                     if (!isObject(exports)) throw new TypeError(FACTORY_RESULT_ERROR);
-                    fillNamespace(namespace, exports);
+                    const namespace = virtualNamespace(mock.key, exports);
                     loadedVirtual.set(mock.key, namespace);
+                    return namespace;
                 },
                 (reason: unknown) => {
                     mock.loading = undefined;
                     throw reason;
                 },
             );
-            mock.loading = { namespace, evaluation };
-            return [namespace, evaluation];
+            mock.loading = evaluation;
+            return [undefined, evaluation];
         }
+        result = value;
     }
     if (!isObject(result)) throw new TypeError("virtual module expects an object returned");
-    const namespace = newNamespace();
-    fillNamespace(namespace, result);
+    const namespace = virtualNamespace(mock.key, result);
     loadedVirtual.set(mock.key, namespace);
     return [namespace, undefined];
 }
 
 /** The VM's `import` hook: `undefined` when `specifier` (imported from `from`) is not mocked,
- * else the module and the evaluation the import waits for. */
+ * else `[namespace, undefined]`, or `[undefined, evaluation]` while the factory's promise is
+ * pending. */
 function importHook(specifier: string, from: string): [Dynamic, Promise<unknown> | undefined] | undefined {
-    const key = mockedKey(specifier, from || undefined);
+    const key = mockedKey(specifier, from || undefined, false);
     if (key === undefined) return undefined;
     const loaded = loadedNamespace(key);
     if (loaded !== undefined) return [loaded, undefined];
@@ -999,8 +965,7 @@ function importHook(specifier: string, from: string): [Dynamic, Promise<unknown>
 /** The `require` hook: the exports `require(request)` from the file `from` gets when the
  * request is mocked. */
 function requireHook(request: string, from: string | undefined): Dynamic {
-    if (resolving) return undefined;
-    const key = mockedKey(request, from);
+    const key = mockedKey(request, from, true);
     if (key === undefined) return undefined;
     const cached = loadedCommonJS(key);
     if (cached !== undefined) return cached.exports;
@@ -1015,109 +980,16 @@ function requireHook(request: string, from: string | undefined): Dynamic {
 
 /** The `require.resolve` hook: the registry key of a mocked request. */
 function resolveHook(request: string, from: string | undefined): string | undefined {
-    return resolving ? undefined : mockedKey(request, from);
+    return mockedKey(request, from, true);
 }
 
-// Re-exports: an override of an export that a module forwards from another module changes the
-// binding in the module that declares it, and every module forwarding it sees the new value.
-
-/** `[exported, specifier, imported]` of each re-export of a source file (`imported` `*` for
- * `export * from`), by file. */
-const linkCache = new Map<string, [string, string, string][]>();
-
-function linksOf(module: Dynamic): [string, string, string][] {
-    const file = module.__file__;
-    if (typeof file !== "string" || !file.startsWith("/")) return [];
-    let links = linkCache.get(file);
-    if (links === undefined) {
-        try {
-            links = reexports(file) as [string, string, string][];
-        } catch {
-            links = [];
-        }
-        linkCache.set(file, links);
-    }
-    return links;
-}
-
-/** The loaded ES module the specifier of a re-export in `module` names. */
-function linkedModule(module: Dynamic, specifier: string): Dynamic {
-    const file = module.__file__ as string;
-    const key = mockedKey(specifier, file) ?? resolveIfExists(specifier, file);
-    return key === undefined ? undefined : loadedNamespace(key);
-}
-
-/** The module and export name that `name` of `namespace` is bound to: through named
- * re-exports and `export *`, the module declaring it. */
-function bindingOf(namespace: Dynamic, name: string, depth = 0): [Dynamic, string] {
-    if (depth > 64 || !isModuleObject(namespace)) return [namespace, name];
-    const links = linksOf(namespace);
-    for (const [exported, specifier, imported] of links) {
-        if (exported !== name || imported === "*") continue;
-        const target = linkedModule(namespace, specifier);
-        return target !== undefined && exportsName(target, imported) ? bindingOf(target, imported, depth + 1) : [namespace, name];
-    }
-    if (name !== "default") {
-        for (const [, specifier, imported] of links) {
-            if (imported !== "*") continue;
-            const target = linkedModule(namespace, specifier);
-            // A local export of the same name shadows the star export.
-            if (target !== undefined && exportsName(target, name) && target[name] === namespace[name]) {
-                return bindingOf(target, name, depth + 1);
-            }
-        }
-    }
-    return [namespace, name];
-}
-
-/** The loaded ES modules of source files. */
-function loadedModules(): Dynamic[] {
-    const modules: Dynamic[] = [];
-    const registry = sys.modules as Dynamic;
-    for (const key of Object.keys(registry)) {
-        const module = registry[key];
-        if (key.startsWith("/") && isModuleObject(module)) modules.push(module);
-    }
-    return modules;
-}
-
-/** `JSModuleNamespaceObject::overrideExportValue`: sets export `name` of `namespace`, where it
- * is declared, and in every module re-exporting it. A name the namespace does not export is
- * ignored. */
+/** `JSModuleNamespaceObject::overrideExportValue`: sets export `name` of `namespace` in the
+ * binding it resolves to, which every import and re-export of it reads. A name the namespace
+ * does not export is ignored; a Python module's attribute is set directly. */
 function overrideExportValue(namespace: Dynamic, name: PropertyKey, value: unknown): void {
-    if (!exportsName(namespace, name)) return;
-    const [origin, originName] = bindingOf(namespace, name as string);
-    const previous = origin[originName];
-    origin[originName] = value;
-    if (!isModuleObject(origin)) return;
-    // Every (module, name) bound to the origin: named re-exports, and `export *` copies.
-    const bound: [Dynamic, string][] = [[origin, originName]];
-    const isBound = (module: Dynamic, exported: string): boolean =>
-        bound.some(([m, n]) => m === module && n === exported);
-    const modules = loadedModules();
-    let changed = true;
-    while (changed) {
-        changed = false;
-        for (const module of modules) {
-            for (const [exported, specifier, imported] of linksOf(module)) {
-                const target = linkedModule(module, specifier);
-                if (target === undefined) continue;
-                if (imported === "*") {
-                    for (const [boundModule, boundName] of bound) {
-                        if (boundModule !== target || boundName === "default" || isBound(module, boundName)) continue;
-                        if (exportsName(module, boundName) && module[boundName] === previous) {
-                            bound.push([module, boundName]);
-                            changed = true;
-                        }
-                    }
-                } else if (isBound(target, imported) && !isBound(module, exported) && exportsName(module, exported)) {
-                    bound.push([module, exported]);
-                    changed = true;
-                }
-            }
-        }
-    }
-    for (const [module, exported] of bound) module[exported] = value;
+    if (typeof name !== "string") return;
+    if (isModuleNamespaceObject(namespace)) overrideExport(namespace, name, value);
+    else if (isPythonModule(namespace) && Object.hasOwn(namespace, name)) namespace[name] = value;
 }
 
 interface LoadedModule {
@@ -1134,7 +1006,7 @@ function findLoadedModule(key: string): LoadedModule {
  * export read before any is overridden. */
 function overrideLoadedModuleExports(loaded: LoadedModule, exports: Dynamic): void {
     if (loaded.namespace !== undefined) {
-        const names = exportNames(exports);
+        const names = Object.keys(exports);
         const values = names.map((name) => exports[name]);
         for (let index = 0; index < names.length; index++) {
             overrideExportValue(loaded.namespace, names[index], values[index]);
@@ -1181,7 +1053,7 @@ function module(specifier: unknown, factory: unknown): Promise<void> | undefined
             key = path;
             relativeLookup = true;
         } else {
-            const resolved = resolveIfExists(specifier, caller);
+            const resolved = resolveIfExists(specifier, caller, false);
             if (resolved !== undefined && resolved.length > 0) {
                 key = resolved;
             } else if (specifier.startsWith("./") || specifier.startsWith("..")) {
@@ -1258,13 +1130,6 @@ export function endFile(): void {
     for (const mock of moduleMocks.values()) mock.pendingPatch = false;
 }
 
-/** Drops every module mock (`Bun.plugin.clearAll()` clears them with the other plugins).
- * Modules already loaded keep what they were patched with. */
-export function clearModuleMocks(): void {
-    moduleMocks.clear();
-    relativeLookup = false;
-}
-
 // ───────────────────────────── mock ─────────────────────────────
 
 /** `mock`'s own properties: `length`, `name`, then `module`, `restore`, `clearAllMocks`. */
@@ -1285,6 +1150,3 @@ export const mock: Dynamic = new Proxy(mockTarget, {
     ...facadeHandler(() => mockProps),
     apply: (_target, thisArg, args) => Reflect.apply(mockFn, thisArg, args),
 });
-
-/** `jest.fn`/`vi.fn`: the same function as `mock`. */
-export const fn = mock;

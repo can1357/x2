@@ -5,29 +5,35 @@
 //! resolves or loads a module. Here `js_import` asks [`intercept`] first: once
 //! `internal:bun/test/mock` has installed its hook (`setHook(fn)`, on the first
 //! `mock.module()`), every `import` calls `fn(specifier, importerFile)`, which returns
-//! `undefined` for a module that is not mocked, else `[module, evaluation]`: the namespace the
-//! import binds and, while the factory's promise is still pending, the promise that fills it.
-//! That promise is waited for as a pending top-level await is ([`host::block_on`]): a
-//! synchronous importer waits for it, an `import()` resolves when it fulfills.
+//! `undefined` for a module that is not mocked, else `[module, undefined]`, or `[undefined,
+//! evaluation]` while the factory's promise is pending: the promise that fulfills with the
+//! module. The import binds the module's namespace ([`modules::exported`]), as every import
+//! does. A pending evaluation is waited for nested, by every importer, an `import()` too: a
+//! virtual module's export names come from the factory's result, so its namespace cannot exist
+//! before the factory settles.
 //!
 //! - `setHook(fn)`: installs the import hook.
-//! - `reexports(path)`: the re-exports of the source file `path`, `[exported, specifier,
-//!   imported]` each (`["*", specifier, "*"]` for `export * from`): `export { a as b } from
-//!   "m"`, and `export { b }` of a binding imported by name or as default. An override of a
-//!   re-exported name changes the module that declares the binding, as JSC's
-//!   `JSModuleNamespaceObject::overrideExportValue` does.
+//! - `namespaceOf(module)`: the namespace an import of `module` binds (the module record of a
+//!   module running ES code, else the module itself).
+//! - `virtualNamespace(file, exports)`: a synthetic module record named `file` whose exports are
+//!   the own enumerable string-keyed properties of `exports`, each read once, in order (a
+//!   virtual module; `export *` from it and live bindings work as for any module).
+//! - `overrideExport(namespace, name, value)`: JSC's
+//!   `JSModuleNamespaceObject::overrideExportValue`: stores `value` in the binding the export
+//!   resolves to (through re-exports and `export *`), so every import and re-export of it reads
+//!   the new value; `false` when `name` resolves to no binding.
 
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::Str;
 use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt};
-use ts::ast::{ExportDecl, ImportSpecifier, Stmt};
 
 use crate::registry::StateKey;
 use crate::state::VmThread;
 
-use super::{add_natives, arg, call_this, host, new_str, rust_text, syntax_error, type_error, vm_of};
+use super::promise::{self, PromiseState};
+use super::{add_natives, arg, call_this, host, modules, rust_text, type_error, vm_of};
 
 /// The specifier of the natives module.
 const NATIVES_SPECIFIER: &str = "internal:bun-mock-native";
@@ -40,17 +46,21 @@ static HOOK: StateKey = StateKey::new("js.bun_mock_native.hook");
 static FUNCTIONS: &[MethodDef] = &[
     // No `NativeSig`: called once per process; what it stores is called back as JavaScript.
     MethodDef::method("setHook", NativeFn::JsOneArg(set_hook)),
-    // No `NativeSig`: reads and parses a source file.
-    MethodDef::method("reexports", NativeFn::JsOneArg(reexports)),
+    // No `NativeSig`: may allocate a module's record.
+    MethodDef::method("namespaceOf", NativeFn::JsOneArg(namespace_of)),
+    // No `NativeSig`: reads the exports object's properties, which can run getters.
+    MethodDef::method("virtualNamespace", NativeFn::Positional { min: 2, max: 2, f: virtual_namespace }),
+    // No `NativeSig`: storing into a Python module's attribute can run Python code.
+    MethodDef::method("overrideExport", NativeFn::Positional { min: 3, max: 3, f: override_export }),
 ];
 
-/// `js_import`'s first step: the natives module for its specifier, the mocked module when the
-/// hook mocks `specifier` (args: `[specifier, importerFile]`), else `None` and the import
-/// proceeds.
+/// `js_import`'s first step: the natives module for its specifier, the namespace of the mocked
+/// module when the hook mocks `specifier` (args: `[specifier, importerFile]`), else `None` and
+/// the import proceeds.
 ///
 /// # Errors
-/// What the hook raises (a factory's error, a non-object export) and what waiting for a
-/// pending factory raises (its rejection).
+/// What the hook raises (a factory's error, a non-object export), what waiting for a pending
+/// factory raises (its rejection), and `ImportError` when nothing can settle it.
 pub(super) fn intercept(rt: &mut Rt, spec: &str, args: &[Value]) -> PyResult<Option<Value>> {
     let vm = vm_of(rt);
     if spec == NATIVES_SPECIFIER {
@@ -64,16 +74,24 @@ pub(super) fn intercept(rt: &mut Rt, spec: &str, args: &[Value]) -> PyResult<Opt
     let Some(pair) = Gc::<List>::exact(result) else {
         return Ok(None);
     };
-    let namespace = list::item_at(pair, 0).unwrap_or(Value::UNDEFINED);
+    let module = list::item_at(pair, 0).unwrap_or(Value::UNDEFINED);
     let evaluation = list::item_at(pair, 1).unwrap_or(Value::UNDEFINED);
     if evaluation.is_undefined() {
-        return Ok(Some(namespace));
+        return modules::exported(&mut vm.rt, module).map(Some);
     }
-    abi::rooted(&mut vm.rt, 2, |rt, roots| {
-        roots.set(0, namespace);
-        roots.set(1, evaluation);
-        host::block_on(vm_of(rt), evaluation)?;
-        Ok(Some(roots[0]))
+    abi::rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, evaluation);
+        let vm = vm_of(rt);
+        if promise::is_promise(&vm.rt, roots[0]) && promise::state(&vm.rt, roots[0]) == PromiseState::Pending {
+            host::drive_until_settled(vm, roots[0])?;
+        }
+        // Settled now, unless nothing could settle it: then an `import()` would be handed
+        // `undefined` for a module that does not exist yet.
+        let module = host::block_on(vm, roots[0])?;
+        if module.is_undefined() {
+            return Err(vm.rt.raise(Exc::ImportError, "mock.module(): the factory's promise never settled"));
+        }
+        modules::exported(&mut vm.rt, module).map(Some)
     })
 }
 
@@ -94,74 +112,38 @@ fn set_hook(rt: &mut Rt, _: Value, hook: Value) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-fn reexports(rt: &mut Rt, _: Value, path: Value) -> PyResult<Value> {
-    let Some(path) = Gc::<Str>::exact(path).map(rust_text) else {
-        return Err(type_error(rt, "reexports() needs a file path"));
+fn namespace_of(rt: &mut Rt, _: Value, module: Value) -> PyResult<Value> {
+    modules::exported(rt, module)
+}
+
+fn virtual_namespace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(file) = Gc::<Str>::exact(arg(args, 0)).map(rust_text) else {
+        return Err(type_error(rt, "virtualNamespace() needs a file name"));
     };
-    let source = std::fs::read_to_string(&path).map_err(|error| rt.raise(Exc::OSError, format_args!("{path}: {error}")))?;
-    let program = ts::parser::parse(&source, ts::Mode::Module, ts::Dialect::of_filename(&path))
-        .map_err(|error| syntax_error(rt, error.message))?;
-    let links = links(&program.body);
-    abi::rooted(rt, 4, |rt, roots| {
-        let out = list::with_capacity(rt, links.len())?;
-        roots.set(0, out.value(rt));
-        for (exported, specifier, imported) in links {
-            let text = new_str(rt, exported)?;
-            roots.set(1, text);
-            let text = new_str(rt, specifier)?;
-            roots.set(2, text);
-            let text = new_str(rt, imported)?;
-            roots.set(3, text);
-            let entry = list::from_slice(rt, &roots[1..4])?;
-            list::append(rt, out, entry)?;
-        }
-        Ok(roots[0])
+    let exports = arg(args, 1);
+    let env = dict::new(rt)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, env);
+        let env = Gc::<Dict>::exact(roots[0]).expect("fresh dict");
+        let mut keys = Vec::new();
+        super::copy_enumerable(rt, exports, |rt, key, property| {
+            if Gc::<Str>::exact(key).is_none() {
+                return Ok(());
+            }
+            let value = property.read(rt, exports)?;
+            dict::setitem(rt, env, key, value)?;
+            keys.push(key);
+            Ok(())
+        })?;
+        modules::synthetic(rt, env, &file, &keys)
     })
 }
 
-/// The re-exports of a module body (see the module documentation).
-fn links(body: &[Stmt]) -> Vec<(&str, &str, &str)> {
-    let mut imports: Vec<(&str, &str, &str)> = Vec::new();
-    for stmt in body {
-        let Stmt::Import(decl) = stmt else { continue };
-        for specifier in &decl.specifiers {
-            match specifier {
-                ImportSpecifier::Default(local) => imports.push((&**local, &*decl.source, "default")),
-                ImportSpecifier::Named { imported, local } => imports.push((&**local, &*decl.source, &**imported)),
-                ImportSpecifier::Namespace(_) => {}
-            }
-        }
+fn override_export(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (namespace, name, value) = (arg(args, 0), arg(args, 1), arg(args, 2));
+    if !modules::is_namespace(namespace) || Gc::<Str>::exact(name).is_none() {
+        return Ok(Value::FALSE);
     }
-    let mut links = Vec::new();
-    for stmt in body {
-        let Stmt::Export(decl, _) = stmt else { continue };
-        match decl {
-            ExportDecl::Named {
-                decl: None,
-                specifiers,
-                source: Some(source),
-                ..
-            } => {
-                for specifier in specifiers {
-                    links.push((&*specifier.exported, &**source, &*specifier.local));
-                }
-            }
-            ExportDecl::Named {
-                decl: None,
-                specifiers,
-                source: None,
-                ..
-            } => {
-                for specifier in specifiers {
-                    let local = &*specifier.local;
-                    if let Some(&(_, source, imported)) = imports.iter().find(|&&(name, ..)| name == local) {
-                        links.push((&*specifier.exported, source, imported));
-                    }
-                }
-            }
-            ExportDecl::All { alias: None, source, .. } => links.push(("*", &**source, "*")),
-            _ => {}
-        }
-    }
-    links
+    let stored = modules::override_export(rt, namespace, name, value)?;
+    Ok(if stored { Value::TRUE } else { Value::FALSE })
 }
