@@ -8,8 +8,13 @@ use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand, SnapEntry, Sn
 /// The dump of `buf`: header, constants, then instructions with each snapshot before the first
 /// instruction it covers.
 pub fn dump(buf: &IrBuf) -> String {
+    dump_with_id(buf, buf.id)
+}
+
+/// Dumps a native trace under its installed ID rather than its recording attempt number.
+pub(crate) fn dump_with_id(buf: &IrBuf, id: u32) -> String {
     let mut out = String::new();
-    let _ = write!(out, "trace {} start {}", buf.id, buf.start_pc);
+    let _ = write!(out, "trace {id} start {}", buf.start_pc);
     if buf.assembled {
         out.push_str(" asm");
     }

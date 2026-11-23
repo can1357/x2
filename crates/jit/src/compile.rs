@@ -71,7 +71,7 @@ impl record::Backend for Compiler {
             ..
         } = trace;
         let extent = (max_top, max_frames);
-        match Self::install_ir(engine, &ir, &roots, start, extent, (link, false)) {
+        let installed = match Self::install_ir(engine, &ir, &roots, start, extent, (link, false)) {
             // The loop carries more values than the assembler shuffles (LuaJIT `NYIPHI`;
             // `opt::loop_` caps what forwarded loads carry, not what arithmetic does): the
             // recorded iteration is installed without `LOOP`, its tail entering it again
@@ -79,12 +79,17 @@ impl record::Backend for Compiler {
             // to the interpreter and to whatever traces its calls grow.
             Err(abort) if link == Link::Loop && abort == abort_of(AsmError::PhiTooComplex) => {
                 let ended = (Link::Stop, true);
-                let id = Self::install_ir(engine, &plain, &roots, start, extent, ended)?;
-                engine.link_own_tail(id);
-                Ok(id)
+                Self::install_ir(engine, &plain, &roots, start, extent, ended).inspect(|&id| {
+                    engine.link_own_tail(id);
+                })
             }
             installed => installed,
+        };
+        if installed.is_err() && engine.options().dump & vm::state::JIT_DUMP_IR != 0 {
+            let text = crate::ir::dump::dump(&ir);
+            crate::listing::write_stdout(&format!("[jit] uninstalled ir\n{text}"));
         }
+        installed
     }
 }
 
@@ -420,6 +425,10 @@ impl Compiler {
                 Ok(placed)
             })?
         };
+        if engine.options().dump & vm::state::JIT_DUMP_IR != 0 {
+            let text = crate::ir::dump::dump_with_id(ir, id);
+            crate::listing::write_stdout(&format!("[jit] ir\n{text}"));
+        }
         if let Some(listing) = listing {
             engine.publish_listing(id, &listing);
         }

@@ -1627,10 +1627,12 @@ function object (globals and builtins through `func.globals`/`func.builtins`, fr
 through `func.closure`) come from the frame's function word (`XLOAD [BASE - 16]` at depth 0),
 so one entry trace serves every closure of the same code.
 
-A closed trace is verified, dumped under `--jit-dump=ir` (to stdout: `[jit] ir` then
-`ir::dump`), and
-handed to the registered `record::Backend` (`TraceRecorder::set_backend`). Without a backend it
-is kept (`TraceRecorder::take_finished`) and the start is given up with `no backend`.
+A closed trace is verified and handed to the registered `record::Backend`
+(`TraceRecorder::set_backend`). With `--jit-dump=ir`, stdout shows `[jit] ir` and the
+IR under the installed trace ID, matching native listings and summaries even after a
+failed recording. A backend rejection prints `[jit] uninstalled ir` and the recording's
+IR. Without a backend the recorder dumps and keeps the IR (`TraceRecorder::take_finished`)
+and gives up the start with `no backend`.
 `record::Finished` carries the IR, the `TraceStart`, the roots, the loop frame's slots at
 the start and at the close, the plain trace (`plain`) and the loop optimisation's failure
 (`loop_error`, `None` when `ir` loops). Tests replay the plain trace on the start slots with

@@ -25,6 +25,9 @@ mod date;
 mod dynamic_source;
 mod fs_native;
 mod globals;
+pub use globals::{
+    builtin_string_conversion, exact_error_constructor, trace_error_message, trace_new_error,
+};
 mod host;
 mod host_asyncio;
 pub(crate) mod iterators;

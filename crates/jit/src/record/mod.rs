@@ -6011,9 +6011,6 @@ impl TraceRecorder {
             }
             return Err(Abort(invalid_ir(&error)));
         }
-        if self.dump & JIT_DUMP_IR != 0 {
-            crate::listing::write_stdout(&format!("[jit] ir\n{}", dump::dump(&ir)));
-        }
         let plain = plain.ok_or(Abort("loop not closed"))?;
         let roots = roots.borrow().clone();
         let trace = Finished {
@@ -6032,6 +6029,9 @@ impl TraceRecorder {
         if let Some(backend) = self.backend.get() {
             backend.install(engine, trace).map(drop)
         } else {
+            if self.dump & JIT_DUMP_IR != 0 {
+                crate::listing::write_stdout(&format!("[jit] ir\n{}", dump::dump(&trace.ir)));
+            }
             self.finished.borrow_mut().push(trace);
             Err(Abort("no backend"))
         }
