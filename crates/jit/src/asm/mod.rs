@@ -567,7 +567,7 @@ pub(crate) fn inline_alloc_plan(
             {
                 return None;
             }
-            let layout = objects::instance::fresh_layout(class);
+            let layout = objects::instance::fresh_layout(class)?;
             let bound = ins.op2;
             if usize::from(bound) > layout.capacity {
                 return None;
@@ -578,7 +578,7 @@ pub(crate) fn inline_alloc_plan(
                 u16::try_from(layout.fields).ok()?,
                 abi::Value::UNBOUND.to_bits(),
             );
-            let aux = objects::instance::fresh_aux(class, u32::from(bound));
+            let aux = layout.aux(u32::from(bound));
             (abi::ObjKind::Instance, address, layout.size, aux)
         }
         _ => return None,

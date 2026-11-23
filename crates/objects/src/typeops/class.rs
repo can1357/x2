@@ -25,7 +25,7 @@ use crate::runtime::Rt;
 use crate::slots;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
-use crate::typeobj::{Type, TypeFlags};
+use crate::typeobj::{Type, TypeFlags, UNDECIDED_CAPACITY};
 use crate::{attribute, container, intern};
 
 use super::metatype::check_type_name;
@@ -167,7 +167,11 @@ pub fn new_class(
 
     set_attributes(rt, ty, name, &plan, usize::from(base_layout.fields))?;
     finish_ready(rt, ty)?;
-    let capacity = inline_capacity(rt, ty);
+    let capacity = if has_inline_values(rt, ty) {
+        UNDECIDED_CAPACITY
+    } else {
+        0
+    };
     ty.inline_capacity.set(capacity);
     set_names(rt, ty)?;
     init_subclass(rt, ty, kwargs, kwnames)?;
@@ -554,36 +558,54 @@ fn init_subclass(rt: &mut Rt, ty: Gc<Type>, kwargs: &[Value], kwnames: Value) ->
 
 /// Most inline attribute slots a class gets (CPython's shared-keys limit).
 const MAX_INLINE_VALUES: usize = 30;
-/// Inline slots of a class whose `__static_attributes__` name nothing.
+/// Inline slots of a class whose `__static_attributes__` and dataclass fields name nothing.
 const DEFAULT_INLINE_VALUES: usize = 4;
 
-/// The inline attribute capacity of the new class `ty` (objects-api §15.1): for an
-/// `Instance`-family class with a `__dict__` whose nearest static base is `object`, the number
-/// of distinct names in the `__static_attributes__` of `ty` and its heap bases (or
-/// `DEFAULT_INLINE_VALUES` when there are none), at most `MAX_INLINE_VALUES`; else 0.
-fn inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
+/// Whether instances of the new class `ty` keep their attributes as inline values
+/// (objects-api §15.1): an `Instance`-family class with a `__dict__` whose nearest static base
+/// is `object`.
+fn has_inline_values(rt: &Rt, ty: Gc<Type>) -> bool {
     let layout = ty.layout();
     let static_base = mro::base_chain(ty).find(|class| !class.has_flags(TypeFlags::HEAP_TYPE));
-    if layout.kind != Some(ObjKind::Instance)
-        || !layout.has_dict()
-        || static_base != Some(rt.ty(BuiltinType::Object))
-    {
-        return 0;
-    }
-    let key = Gc::<Str>::downcast(rt.name(Name::StaticAttributes)).expect("interned name");
-    // The names are held by the classes' `__static_attributes__` tuples, and nothing below
-    // allocates (G1).
+    layout.kind == Some(ObjKind::Instance)
+        && layout.has_dict()
+        && static_base == Some(rt.ty(BuiltinType::Object))
+}
+
+/// Decides and fixes the inline attribute capacity of class `ty`, whose instances keep their
+/// attributes inline (objects-api §15.1): the number of distinct names in the
+/// `__static_attributes__` and the `__dataclass_fields__` keys of `ty` and its heap bases (or
+/// `DEFAULT_INLINE_VALUES` when there are none), at most `MAX_INLINE_VALUES`.
+///
+/// Runs at the class's first allocation, not at its creation, so it sees what class
+/// decorators added: `@dataclass` generates the `__init__` that stores the fields, which no
+/// class body holds. `ClassVar` and `InitVar` pseudo-fields are counted too (an unused slot
+/// each). Runs no Python code and never allocates.
+#[cold]
+pub fn decide_inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
+    let [statics_key, fields_key] = [Name::StaticAttributes, Name::DataclassFields]
+        .map(|key| Gc::<Str>::downcast(rt.name(key)).expect("interned name"));
+    // The names are held by the classes' tuples and dicts, and nothing below allocates (G1).
     let mut names: Vec<Gc<Str>> = Vec::new();
+    let mut add = |name: Value| {
+        if let Some(name) = Gc::<Str>::downcast(name)
+            && !names.iter().any(|&seen| string::eq(seen, name))
+        {
+            names.push(name);
+        }
+    };
     for class in mro::mro_types(ty).filter(|class| class.has_flags(TypeFlags::HEAP_TYPE)) {
-        let Some(attributes) = mro::own_attribute(class, key).and_then(Gc::<Tuple>::downcast)
-        else {
-            continue;
-        };
-        for index in 0..tuple::len(attributes) {
-            if let Some(name) = Gc::<Str>::downcast(tuple::item(attributes, index))
-                && !names.iter().any(|&seen| string::eq(seen, name))
-            {
-                names.push(name);
+        if let Some(attributes) =
+            mro::own_attribute(class, statics_key).and_then(Gc::<Tuple>::downcast)
+        {
+            for index in 0..tuple::len(attributes) {
+                add(tuple::item(attributes, index));
+            }
+        }
+        if let Some(fields) = mro::own_attribute(class, fields_key).and_then(Gc::<Dict>::downcast) {
+            let mut cursor = 0;
+            while let Some((name, _)) = dict::next_item(fields, &mut cursor) {
+                add(name);
             }
         }
     }
@@ -592,5 +614,7 @@ fn inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
     } else {
         names.len()
     };
-    count.min(MAX_INLINE_VALUES) as u16
+    let capacity = count.min(MAX_INLINE_VALUES) as u16;
+    ty.inline_capacity.set(capacity);
+    capacity
 }

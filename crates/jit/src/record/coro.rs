@@ -218,7 +218,7 @@ fn asend_class(rec: &Recorder) -> Option<Gc<Type>> {
         let layout = class.layout();
         layout.kind == Some(abi::ObjKind::Instance)
             && layout.fields >= 4
-            && class.inline_capacity.get() == 0
+            && class.inline_capacity() == Some(0)
     })
 }
 
@@ -254,7 +254,7 @@ fn new_asend(
     }
     let class_ref = rec.kobj(class.value(rt))?;
     let asend = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
-    let aux = k32(rec, objects::instance::fresh_aux(class, 0))?;
+    let aux = k32(rec, objects::instance::fresh_aux(rt, class, 0))?;
     let aux_field = rec.emit(IrOp::FREF, IrType::PTR, asend.0, Field::HdrAux as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
     let fields = vm::coro::fresh_asend_fields(object.value(), abi::Value::NONE);

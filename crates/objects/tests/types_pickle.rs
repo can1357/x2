@@ -355,7 +355,7 @@ fn sizeof_reports_the_allocation() {
     let with_dict = call_method(rt, value, "__sizeof__", &[])
         .expect("sizeof")
         .as_int();
-    let inline = i64::from(class_type(a).inline_capacity.get());
+    let inline = i64::from(instance::capacity(rt, class_type(a)));
     assert_eq!(
         inline, 4,
         "a class without __static_attributes__ gets the default capacity"

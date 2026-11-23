@@ -229,6 +229,10 @@ pub type IterNextFastFn = fn(&mut Rt, Value) -> Option<PyResult<Value>>;
 /// `Some(Err)` when the iterator raised. The caller roots `out`.
 pub type IterNextIntoFn = fn(&mut Rt, Value, &mut abi::RootSlots<'_>) -> Option<PyResult<bool>>;
 
+/// [`Type::inline_capacity`] of a class whose first allocation has not decided its inline
+/// capacity yet (objects-api §15.1). Above every real capacity (at most `u8::MAX`).
+pub(crate) const UNDECIDED_CAPACITY: u16 = u16::MAX;
+
 /// A type object. Its own type (the header's `ty`) is the metaclass.
 ///
 /// Every `Value` member starts as `Value::UNBOUND` ([`Rt::alloc_type`]) until the types
@@ -275,8 +279,10 @@ pub struct Type {
     /// §15.1); `UNBOUND` until the first instance attribute is stored. Owned by `crate::attrs`.
     pub shared_keys: ValueCell,
     /// Inline attribute value slots each new instance gets (§15.1); 0 for types whose
-    /// instances keep attributes only in a dict or have none.
-    pub inline_capacity: Cell<u16>,
+    /// instances keep attributes only in a dict or have none; [`UNDECIDED_CAPACITY`] for a
+    /// class none of whose instances was allocated yet. Read it through
+    /// [`Type::inline_capacity`] or `instance::capacity`.
+    pub(crate) inline_capacity: Cell<u16>,
     /// One bit per shared key (bit `hash % 64` of each key's string hash), so most names that
     /// are not shared keys are rejected without a dict probe (§15.1).
     pub shared_key_bloom: Cell<u64>,
@@ -384,6 +390,17 @@ impl Type {
     #[inline(always)]
     pub const fn layout(&self) -> InstanceLayout {
         self.layout.get()
+    }
+
+    /// Inline attribute value slots of this type's instances (objects-api §15.1); `None`
+    /// for a class whose first allocation has not decided them yet (`instance::capacity`
+    /// decides).
+    #[inline(always)]
+    pub const fn inline_capacity(&self) -> Option<u16> {
+        match self.inline_capacity.get() {
+            UNDECIDED_CAPACITY => None,
+            capacity => Some(capacity),
+        }
     }
 
     /// The buffer-protocol operations of instances: this type's own [`Type::buffer`], else

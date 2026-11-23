@@ -1829,7 +1829,8 @@ fn allocate_class_instance(
     }
     // The counts `alloc_object` writes, stored again so that `opt::mem` forwards them to the
     // `__init__` appends' guards (the allocation then sinks when it does not escape).
-    let aux = access::k32(rec, objects::instance::fresh_aux(class, 0))?;
+    let aux = objects::instance::fresh_aux(runtime(rec), class, 0);
+    let aux = access::k32(rec, aux)?;
     let aux_field = rec.emit(IrOp::FREF, IrType::PTR, instance.0, Field::HdrAux as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
     Ok(instance)
@@ -2166,7 +2167,7 @@ fn enumerate_class(callee: Value) -> Option<Gc<Type>> {
     let fits = text_is(Gc::<Str>::exact(class.name.get())?, "enumerate")
         && layout.kind == Some(ObjKind::Instance)
         && layout.fields >= 2
-        && class.inline_capacity.get() == 0;
+        && class.inline_capacity() == Some(0);
     fits.then_some(class)
 }
 
@@ -2188,7 +2189,8 @@ fn new_enumerate(
     let tuple = rec.ir().ty(sequence).base() == IrType::TUPLE;
     let source = iter::new_seq_iter(rec, sequence, tuple)?;
     let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
-    let aux = access::k32(rec, objects::instance::fresh_aux(class, 0))?;
+    let aux = objects::instance::fresh_aux(runtime(rec), class, 0);
+    let aux = access::k32(rec, aux)?;
     let aux_field = rec.emit(IrOp::FREF, IrType::PTR, it.0, Field::HdrAux as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
     let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;

@@ -124,16 +124,16 @@ fn attributes_live_inline_and_take_less_memory() {
     let mut runtime = Runtime::new();
     let rt = &mut *runtime;
     let point = class_with_statics(rt, "Point", &[], &["x", "y"]);
-    assert_eq!(class_type(point).inline_capacity.get(), 2);
+    assert_eq!(instance::capacity(rt, class_type(point)), 2);
     let empty = class_with_statics(rt, "Empty", &[], &[]);
     assert_eq!(
-        class_type(empty).inline_capacity.get(),
+        instance::capacity(rt, class_type(empty)),
         4,
         "default capacity"
     );
     let list_type = rt.ty(BuiltinType::List).value(rt);
     let builtin_based = class_with_statics(rt, "L", &[list_type], &["x"]);
-    assert_eq!(class_type(builtin_based).inline_capacity.get(), 0);
+    assert_eq!(class_type(builtin_based).inline_capacity(), Some(0));
 
     let p = new(rt, point);
     set(rt, p, "x", int(1));
@@ -157,6 +157,43 @@ fn attributes_live_inline_and_take_less_memory() {
         "AttributeError: 'Point' object has no attribute 'z'"
     );
     runtime.verify_heap();
+}
+
+#[test]
+fn dataclass_fields_size_instances_at_the_first_allocation() {
+    const FIELDS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    let mut runtime = Runtime::new();
+    let rt = &mut *runtime;
+    // `__post_init__` stores `total`; `@dataclass` adds `__dataclass_fields__` after the
+    // class exists and generates the `__init__` storing the fields.
+    let record = class_with_statics(rt, "Record", &[], &["total"]);
+    let early = class_with_statics(rt, "Early", &[], &[]);
+    new(rt, early);
+    for class in [record, early] {
+        let fields = dict::new(rt).expect("dict");
+        let map = Gc::<Dict>::downcast(fields).expect("dict");
+        for field in FIELDS {
+            let key = name(rt, field);
+            dict::setitem(rt, map, key, Value::NONE).expect("field");
+        }
+        set(rt, class, "__dataclass_fields__", fields);
+    }
+    assert_eq!(
+        instance::capacity(rt, class_type(early)),
+        4,
+        "an allocation before decoration fixed the default"
+    );
+
+    let r = new(rt, record);
+    for (field, index) in FIELDS.into_iter().chain(["total"]).zip(0..) {
+        set(rt, r, field, int(index));
+    }
+    assert_eq!(instance::capacity(rt, class_type(record)), 7);
+    assert_eq!(
+        instance::inline_value(r, 6),
+        Some(int(6)),
+        "fields and post-init attributes stay inline"
+    );
 }
 
 #[test]

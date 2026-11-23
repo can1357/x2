@@ -46,7 +46,7 @@ use crate::{attrs, descr};
 
 pub(crate) use builtin_docs::{attribute_doc, function_doc, type_doc};
 pub use checks::{isinstance, isinstance_quick, issubclass};
-pub(crate) use class::mangle;
+pub(crate) use class::{decide_inline_capacity, mangle};
 pub use class::new_class;
 use docs::native_type_doc;
 pub use metatype::{TYPE_METHODS, graft_bases};

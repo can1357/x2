@@ -3588,7 +3588,7 @@ unsafe extern "C" fn alloc_object(th: *mut Thread, class: *mut GcHeader, slots: 
     };
     // SAFETY: caller contract: the address of a live type object.
     let class = unsafe { Gc::<Type>::from_header(class) };
-    if u32::from(class.inline_capacity.get()) < slots {
+    if u32::from(instance::capacity(rt, class)) < slots {
         return Value::MISSING.to_bits();
     }
     let result = instance::new(rt, class);

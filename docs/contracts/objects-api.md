@@ -1618,11 +1618,17 @@ sets `used = i + 1`. Objects allocated by other packages through
 
 **Which instances get inline values.** Instances of classes created by `class`/`type()`
 whose storage family is `Instance` and that have a `__dict__` (not `__slots__`-only, not
-subclasses of `int`/`list`/… or native types). The class's inline capacity `K` is fixed at
-class creation: the number of distinct names in `__static_attributes__` of the class and its
-heap-type bases (the compiler emits it, as CPython 3.13+ does), or 4 when that is empty,
-capped at 30. The shared keys list starts empty and grows up to `K` names as instances assign
-attributes. `object.__new__` allocates with capacity `K`.
+subclasses of `int`/`list`/… or native types). The class's inline capacity `K`
+(`instance::capacity`) is decided by its first allocation (or the first trace that allocates
+one) and fixed from then on: the number of distinct names in the `__static_attributes__` (the
+compiler emits it, as CPython 3.13+ does) and the `__dataclass_fields__` keys of the class and
+its heap-type bases, or 4 when there are none, capped at 30. Deciding at the first allocation
+rather than at class creation sees what class decorators added: a `@dataclass` stores its
+fields from a generated `__init__` that no class body holds, so its `__static_attributes__`
+name none of them. `Type::inline_capacity()` is `None` until then; nothing reads `K` without
+deciding it except inline allocation in compiled code, which follows a recorded allocation. The
+shared keys list starts empty and grows up to `K` names as instances assign attributes.
+`object.__new__` allocates with capacity `K`.
 
 **Writes** (`attrs::generic_setattr`, no data descriptor): the name's index `i` in the
 shared keys (appending it when absent and fewer than `K` keys exist):

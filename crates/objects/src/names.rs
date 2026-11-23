@@ -208,6 +208,7 @@ define_names! {
         TypeParams = "__type_params__",
         FirstLineNo = "__firstlineno__",
         StaticAttributes = "__static_attributes__",
+        DataclassFields = "__dataclass_fields__",
         ClassCell = "__classcell__",
         ClassDictCell = "__classdictcell__",
         All = "__all__",

@@ -470,11 +470,21 @@ pub fn getstate(rt: &mut Rt, object: Value) -> PyResult<Value> {
     typeops::object_getstate(rt, object, false)
 }
 
+/// The inline attribute capacity of `ty`'s instances (§15.1).
+///
+/// A class's first allocation (or the first trace that allocates one) decides it from the
+/// class as decorated by then; it stays fixed from then on. Runs no Python code.
+#[inline(always)]
+pub fn capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
+    ty.inline_capacity()
+        .unwrap_or_else(|| typeops::decide_inline_capacity(rt, ty))
+}
+
 /// A new instance of `ty` (an `Instance`-family type), every field `UNBOUND`, with the
-/// type's inline attribute capacity (`Type::inline_capacity`, §15.1). Runs no Python code.
+/// type's inline attribute [`capacity`] (§15.1). Runs no Python code.
 #[inline]
 pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
-    let capacity = usize::from(ty.inline_capacity.get());
+    let capacity = usize::from(capacity(rt, ty));
     let size = size_of::<Instance>() + capacity * size_of::<Value>();
     // SAFETY: the family's content is the header (written by the allocator, with `aux = 0`)
     // and the inline slots, which are read and traced only below `used`, 0 until an append;
@@ -490,7 +500,7 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
 /// ([`Rt::alloc_uninit_unfinalized`]).
 #[inline]
 pub fn new_unfinalized(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
-    let capacity = usize::from(ty.inline_capacity.get());
+    let capacity = usize::from(capacity(rt, ty));
     let size = size_of::<Instance>() + capacity * size_of::<Value>();
     // SAFETY: as in `new`.
     let instance = unsafe { rt.alloc_uninit_unfinalized::<Instance>(ty, size)? };
@@ -512,24 +522,37 @@ pub struct FreshLayout {
     pub fields: usize,
 }
 
-/// The layout of a [`new`] instance of `ty`, an `Instance`-family type.
-pub fn fresh_layout(ty: Gc<Type>) -> FreshLayout {
-    let capacity = usize::from(ty.inline_capacity.get());
+impl FreshLayout {
+    /// The header `aux` word of the instance after its first `bound` inline slots were
+    /// appended.
+    pub const fn aux(&self, bound: u32) -> u32 {
+        aux_word(self.capacity as u32, bound)
+    }
+}
+
+/// The layout of a [`new`] instance of `ty`, an `Instance`-family type; `None` while no
+/// allocation has decided the type's [`capacity`].
+pub fn fresh_layout(ty: Gc<Type>) -> Option<FreshLayout> {
+    let capacity = usize::from(ty.inline_capacity()?);
     let content = size_of::<Instance>() + capacity * size_of::<Value>();
     let fields = usize::from(ty.layout().fields);
     let offset = fields_offset(content);
-    FreshLayout {
+    Some(FreshLayout {
         size: offset + fields * size_of::<Value>(),
         capacity,
         fields_offset: offset,
         fields,
-    }
+    })
 }
 
 /// The header `aux` word of a [`new`] instance of `ty` after its first `bound` inline slots
-/// were appended: capacity and limit the type's inline capacity, `used` = `bound`.
-pub fn fresh_aux(ty: Gc<Type>, bound: u32) -> u32 {
-    let capacity = u32::from(ty.inline_capacity.get());
+/// were appended: capacity and limit the type's inline [`capacity`], `used` = `bound`.
+pub fn fresh_aux(rt: &Rt, ty: Gc<Type>, bound: u32) -> u32 {
+    aux_word(u32::from(capacity(rt, ty)), bound)
+}
+
+/// The `aux` word of a fresh instance with `capacity` inline slots, the first `bound` bound.
+const fn aux_word(capacity: u32, bound: u32) -> u32 {
     debug_assert!(bound <= capacity && capacity <= COUNT_MASK);
     capacity | bound << USED_SHIFT | capacity << LIMIT_SHIFT
 }

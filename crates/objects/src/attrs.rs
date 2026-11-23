@@ -404,7 +404,7 @@ const fn bloom_bit(hash: i64) -> u64 {
 /// capacity), returning its index. A key that shadows a class attribute re-assigns the class
 /// version (the shadowing invariant of §15.1).
 fn append_key(rt: &mut Rt, ty: Gc<Type>, name: Gc<Str>) -> PyResult<Option<usize>> {
-    let capacity = usize::from(ty.inline_capacity.get());
+    let capacity = usize::from(instance::capacity(rt, ty));
     let keys = if let Some(keys) = shared_keys(ty) {
         keys
     } else {
@@ -953,7 +953,7 @@ pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> 
         let version = ty.version.get();
         if let Some(index) = index
             && version != 0
-            && index < usize::from(ty.inline_capacity.get())
+            && index < usize::from(instance::capacity(rt, ty))
         {
             return Ok(StorePlan::InlineValue {
                 type_version: version,
