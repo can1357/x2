@@ -120,6 +120,24 @@ impl Str {
         // SAFETY: this owner's initialized prefix never moves or changes.
         Some(unsafe { slice::from_raw_parts(self.payload(), self.length.get()) })
     }
+
+    /// Borrows the payload when it consists of two-byte (UCS-2) code units.
+    pub(crate) fn ucs2(&self) -> Option<&[u16]> {
+        if self.width() != 2 {
+            return None;
+        }
+        // SAFETY: payload is 8-aligned, initialized, immutable, and holds `length` u16 units.
+        Some(unsafe { slice::from_raw_parts(self.payload().cast::<u16>(), self.length.get()) })
+    }
+
+    /// Borrows the payload when it consists of four-byte (UCS-4) code units.
+    pub(crate) fn ucs4(&self) -> Option<&[u32]> {
+        if self.width() != 4 {
+            return None;
+        }
+        // SAFETY: payload is 8-aligned, initialized, immutable, and holds `length` u32 units.
+        Some(unsafe { slice::from_raw_parts(self.payload().cast::<u32>(), self.length.get()) })
+    }
 }
 
 impl fmt::Display for Str {
@@ -1243,6 +1261,18 @@ pub fn utf8_into(
 #[inline]
 pub fn narrow_units(text: &Gc<Str>) -> Option<&[u8]> {
     text.narrow()
+}
+
+/// The code units of a width-2 (UCS-2) string; `None` for other widths.
+#[inline]
+pub fn ucs2_units(text: &Gc<Str>) -> Option<&[u16]> {
+    text.ucs2()
+}
+
+/// The code units of a width-4 (UCS-4) string; `None` for other widths.
+#[inline]
+pub fn ucs4_units(text: &Gc<Str>) -> Option<&[u32]> {
+    text.ucs4()
 }
 
 /// Writes Latin-1 `units` at code-point offset `start` of a fresh, unpublished width-1
