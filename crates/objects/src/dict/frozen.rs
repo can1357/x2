@@ -25,6 +25,7 @@ use super::{Dict, len, next_item, repr as dict_repr};
 pub struct FrozenDict {
     /// The entries; never changed after construction.
     dict: Dict,
+    table: super::Table,
     /// The cached `hash(self)`, valid when `hashed` is set.
     hash: Cell<i64>,
     hashed: Cell<bool>,

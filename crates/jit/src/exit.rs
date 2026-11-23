@@ -589,6 +589,10 @@ unsafe fn delayed_store(
                 let offset = crate::ir::field::inline_value_offset(index) as usize;
                 at.add(offset).cast::<u64>().write_unaligned(bits);
             }
+            SunkTarget::DictInline(slot) => {
+                let offset = objects::dict::Dict::INLINE_VALUES_OFFSET + 8 * usize::from(slot);
+                at.add(offset).cast::<u64>().write_unaligned(bits);
+            }
             SunkTarget::DictWord(word) => {
                 let entries = at
                     .add(crate::ir::Field::DictEntries.offset() as usize)
@@ -830,7 +834,8 @@ unsafe fn materialise(
     }
     // Dict insertion can grow its table and collect. Finish every allocating write
     // with its normal barriers before replaying any raw tuple/list/instance stores.
-    for (index, record) in records.iter().enumerate().filter(|(_, r)| r.kind == SunkKind::Dict) {
+    let is_dict = |record: &SunkRecord| matches!(record.kind, SunkKind::Dict | SunkKind::CompactDict(_));
+    for (index, record) in records.iter().enumerate().filter(|(_, r)| is_dict(r)) {
         // SAFETY: the shell is rooted in this slot and every other shell exists now.
         let object = unsafe { objects.add(index).read() };
         let Some(mapping) = Gc::<objects::dict::Dict>::exact(object) else {
@@ -838,10 +843,6 @@ unsafe fn materialise(
             return false;
         };
         for write in &record.stores {
-            let SunkTarget::DictKey(key) = write.target else {
-                let _ = rt.raise(Exc::SystemError, "x2: invalid sunk dictionary entry");
-                return false;
-            };
             let value = if let Some(raw) = sunk_raw(write.loc) {
                 Value::from_bits(raw)
             } else {
@@ -852,12 +853,38 @@ unsafe fn materialise(
                 // SAFETY: this recipe's value is in the saved state.
                 box_value(unsafe { state.raw(write.loc) }, ty)
             };
-            if objects::dict::setitem(rt, mapping, Value::from_bits(key), value).is_err() {
+            let key = match (record.kind, write.target) {
+                (SunkKind::Dict, SunkTarget::DictKey(bits)) => Value::from_bits(bits),
+                (SunkKind::CompactDict(template), SunkTarget::DictInline(slot)) => {
+                    // Shell creation and earlier replay can allocate. Recheck the current
+                    // owner before every direct store, and publish its edge before any
+                    // subsequent allocation. A materialized shell is restored by key.
+                    if mapping.shape.get() != 0 && objects::dict::inline_key_owner(mapping) == Some(template)
+                        && usize::from(slot) < objects::dict::len(mapping) && !rt.is_lazy_import(value)
+                    {
+                        // SAFETY: the guarded template is still the shell's live layout.
+                        unsafe { objects::dict::set_value_at(rt, mapping, u32::from(slot), value) };
+                        continue;
+                    }
+                    let Some(keys) = objects::dict::frozen_storage(template)
+                        .filter(|&keys| usize::from(slot) < objects::dict::len(keys)) else {
+                        let _ = rt.raise(Exc::SystemError, "x2: invalid compact dictionary slot");
+                        return false;
+                    };
+                    // SAFETY: a prepared literal's immutable table is dense, and slot is in range.
+                    unsafe { objects::dict::key_at(keys, u32::from(slot)) }
+                }
+                _ => {
+                    let _ = rt.raise(Exc::SystemError, "x2: invalid sunk dictionary entry");
+                    return false;
+                }
+            };
+            if objects::dict::setitem(rt, mapping, key, value).is_err() {
                 return false;
             }
         }
     }
-    for (index, record) in records.iter().enumerate().filter(|(_, r)| r.kind != SunkKind::Dict) {
+    for (index, record) in records.iter().enumerate().filter(|(_, r)| !is_dict(r)) {
         // SAFETY: written above.
         let object = unsafe { objects.add(index).read() };
         // The record lists the stores in replay order (`asm::snap::sunk_record`): inline
@@ -902,19 +929,6 @@ unsafe fn replay(
 ) -> bool {
     let value = ty.map_or_else(|| Value::from_bits(raw), |ty| box_value(raw, ty));
     match (target, kind) {
-        (SunkTarget::DictWord(word), SunkKind::CompactDict(_)) => {
-            let Some(dict) = Gc::<objects::dict::Dict>::exact(object) else { return false };
-            if usize::from(word) >= objects::dict::len(dict) {
-                return false;
-            }
-            // SAFETY: blank_literal created this private compact shell, no structural
-            // writes occur during replay, and word is a checked physical value index.
-            unsafe {
-                object.as_ptr::<u8>().add(objects::dict::Dict::INLINE_VALUES_OFFSET)
-                    .cast::<Value>().add(usize::from(word)).write(value);
-            }
-            true
-        }
         (SunkTarget::Item(item), SunkKind::Tuple(count)) => {
             let Some(tuple) = Gc::<Tuple>::exact(object) else {
                 return false;

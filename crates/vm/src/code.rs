@@ -384,6 +384,21 @@ impl DictGuard {
             Self::Keys(version) => version == map.keys_version.get(),
         }
     }
+
+    /// Reads the current receiver's slot without rediscovering its physical representation.
+    ///
+    /// # Safety
+    /// `index` must have been cached under this guard, which still matches `map`.
+    #[inline(always)]
+    pub(crate) unsafe fn value_at(self, map: Gc<Dict>, index: u32) -> Value {
+        // SAFETY: a matching shape pins an inline slot, a keys version pins a live entry.
+        unsafe {
+            match self {
+                Self::Shape(_) => dict::inline_value_at(map, index),
+                Self::Keys(_) => dict::value_at(map, index),
+            }
+        }
+    }
 }
 
 /// A subscript site (`GET_ITEM`, `SET_ITEM`, `DEL_ITEM`, `GET_ITEM_K`, `SET_ITEM_K`).

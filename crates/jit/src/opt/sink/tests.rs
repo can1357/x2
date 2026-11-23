@@ -66,7 +66,6 @@ impl Env for FakeEnv {
             use objects::dict::Dict;
             let entries = addr + Dict::INLINE_VALUES_OFFSET as u64;
             self.store(addr + Dict::LITERAL_OWNER_OFFSET as u64, Width::W64, template);
-            self.store(addr + Dict::ENTRIES_OFFSET as u64, Width::W64, entries);
             for word in 0..count {
                 self.store(entries + 8 * u64::from(word), Width::W64, Value::NONE.to_bits());
             }
@@ -226,7 +225,7 @@ snap 2 ins 0012 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
 #[test]
 fn compact_dict_exit_reuses_the_template_and_restores_aliased_children() {
     let tail = "0007 > dict NEWCOMPACTDICT K008 #1
-0008 ptr FLOAD 0007 dict.entries
+0008 ptr FREF 0007 dict.inline_values
 0009 ptr AREF 0008 K004
 0010 nil ASTORE 0009 0003
 snap 1 ins 0011 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0007 3:0003 ]

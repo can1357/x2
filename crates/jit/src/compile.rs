@@ -596,6 +596,7 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
                 )
             }
             SunkTarget::Inline(_) => true,
+            SunkTarget::DictInline(slot) => crate::ir::Field::DictInlineValues.offset() / 8 + u32::from(slot) <= 4095,
             SunkTarget::DictWord(word) => u32::from(word) <= 4095,
             SunkTarget::Item(_) | SunkTarget::DictKey(_) => false,
         }

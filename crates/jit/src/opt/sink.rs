@@ -497,7 +497,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
                     mark_operands(&mut marked, ins);
                 }
             }
-            IrOp::FLOAD if matches!(Field::from_u16(ins.op2), Some(Field::ListItems | Field::DictEntries)) => {
+            IrOp::FLOAD if ins.op2 == Field::ListItems as u16 => {
                 if marked_here {
                     mark_operands(&mut marked, ins);
                 }

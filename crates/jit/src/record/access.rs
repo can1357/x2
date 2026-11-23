@@ -201,23 +201,33 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         globals
     };
     let holder = Gc::<Dict>::exact(holder).ok_or(Abort("global namespace"))?;
+    if !holder.has_embedded_table() && dict::inline_key_owner(holder).is_none() {
+        // The cached pointer is in external metadata, not a field of this allocation.
+        return uncached_global(rec, insn, site.name);
+    }
     let value = slot_value(rec, holder, site.slot)?;
     rec.set(insn.a, value);
     Ok(())
 }
 
 /// The value at `slot`, an entry value of `dict`'s current storage, loaded through the dict
-/// (`FLOAD dict.entries`, `AREF` of the word index, `ALOAD`): its own alias class, which no
+/// (`FREF dict.inline_values` or `FLOAD dict.entries`, `AREF`, `ALOAD`): its own alias class, which no
 /// instance, list or tuple store kills (an `XLOAD` of the raw address would alias every
 /// store). The caller guarded the dict's keys version, which pins the storage.
 fn slot_value(rec: &mut Recorder, dict: Gc<Dict>, slot: *const Value) -> RecResult<IrRef> {
-    // SAFETY: `dict` is a live exact dict; `dict.entries` is its entry pointer (jit-ir.md §4).
-    let entries = unsafe {
-        dict.as_ptr()
-            .cast::<u8>()
-            .add(Field::DictEntries.offset() as usize)
-            .cast::<*const Value>()
-            .read()
+    // The caller guards the unique version assigned to this receiver and layout.
+    let (base, field, entries) = if dict::inline_key_owner(dict).is_some() {
+        (IrOp::FREF, Field::DictInlineValues,
+            dict.as_ptr().cast::<u8>().wrapping_add(Dict::INLINE_VALUES_OFFSET).cast::<Value>().cast_const())
+    } else {
+        if !dict.has_embedded_table() {
+            return Err(Abort("external dict storage"));
+        }
+        // SAFETY: only an embedded table has an entries field at this offset.
+        let ptr = unsafe {
+            dict.as_ptr().cast::<u8>().add(Dict::ENTRIES_OFFSET).cast::<*const Value>().read()
+        };
+        (IrOp::FLOAD, Field::DictEntries, ptr)
     };
     let words = (slot as usize)
         .checked_sub(entries as usize)
@@ -225,12 +235,7 @@ fn slot_value(rec: &mut Recorder, dict: Gc<Dict>, slot: *const Value) -> RecResu
         .and_then(|bytes| i64::try_from(bytes / size_of::<Value>()).ok())
         .ok_or(Abort("entry outside its dict"))?;
     let dict_ref = rec.kobj(dict.value(runtime(rec)))?;
-    let storage = rec.emit(
-        IrOp::FLOAD,
-        IrType::PTR,
-        dict_ref.0,
-        Field::DictEntries as u16,
-    )?;
+    let storage = rec.emit(base, IrType::PTR, dict_ref.0, field as u16)?;
     let index = ki64(rec, words)?;
     let at = aref(rec, storage, index)?;
     rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
@@ -569,10 +574,7 @@ fn emit_load(
             rec.guard(IrOp::EQ, object, expected)?;
             let dict = rec.kobj(namespace.value(runtime(rec)))?;
             guard_keys_version(rec, dict, Some(namespace), keys)?;
-            // SAFETY: the keys version just matched the one the entry index was recorded
-            // at, so `index` is a live entry of the namespace's current storage.
-            let slot = unsafe { dict::value_slot(namespace, index) };
-            slot_value(rec, namespace, slot)
+            versioned_slot(rec, namespace, dict, index)
         }
     }
 }
@@ -2096,10 +2098,15 @@ fn dict_probe(
     forbidden: u8,
     bucket: bool,
 ) -> RecResult<Option<DictHit>> {
+    // Only the embedded layout has the receiver-relative fields below. The full mode
+    // equality guard emitted before those loads proves this again at run time.
+    if !dict.has_embedded_table() {
+        return Ok(None);
+    }
     let Some((mode, slots, previous)) = dict::identity_probe_layout(dict, key) else {
         return Ok(None);
     };
-    if mode & (forbidden | dict::MODE_INLINE) != 0 {
+    if mode & forbidden != 0 {
         return Ok(None);
     }
     let Some(layout) = DictProbeLayout::for_table(slots, mode & dict::MODE_GENERAL != 0, bucket)
@@ -2365,8 +2372,8 @@ fn item_entry(
 }
 
 /// Resolves a named access to the live value word and its physical entry index (for the
-/// write barrier). A nonzero shape proves layout, **not** object identity: always load the
-/// entries pointer from the current receiver. Unshaped dicts retain their per-dict guard.
+/// write barrier). A nonzero shape proves a slot at a constant offset on the current
+/// receiver, **not** object identity. An ordinary table needs its unique version guard.
 /// Neither guard admits watched dicts or dicts with lazy-import entries.
 fn guarded_str_entry(
     rec: &mut Recorder,
@@ -2377,6 +2384,10 @@ fn guarded_str_entry(
     let Some(text) = Gc::<Str>::exact(key) else {
         return Ok(None);
     };
+    let inline = dict.shape.get() != 0;
+    if !inline && !dict.has_embedded_table() {
+        return Ok(None);
+    }
     let Some((entry_index, word_offset, previous)) = dict::str_entry_slot(runtime(rec), dict, text) else {
         return Ok(None);
     };
@@ -2386,12 +2397,12 @@ fn guarded_str_entry(
     if !guard_dict_keys(rec, receiver, dict)? {
         return Ok(None);
     }
-    let storage = rec.emit(
-        IrOp::FLOAD,
-        IrType::PTR,
-        receiver.0,
-        Field::DictEntries as u16,
-    )?;
+    let (op, field) = if inline {
+        (IrOp::FREF, Field::DictInlineValues)
+    } else {
+        (IrOp::FLOAD, Field::DictEntries)
+    };
+    let storage = rec.emit(op, IrType::PTR, receiver.0, field as u16)?;
     let index = ki64(rec, word_offset)?;
     let at = aref(rec, storage, index)?;
     let entry = ki64(rec, i64::from(entry_index))?;
@@ -2414,6 +2425,24 @@ pub(super) fn guard_dict_keys(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict
     let loaded = rec.emit(IrOp::FLOAD, field.kind().ir_type(), receiver.0, field as u16)?;
     rec.guard(IrOp::EQ, loaded, expected)?;
     Ok(true)
+}
+
+/// A nonzero shape implies a fixed arity. Only an embedded table has a count field at
+/// `DictUsed`: an arbitrary dict in the same trace slot can be inline or detached.
+pub(super) fn dict_len(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict>) -> RecResult<IrRef> {
+    if dict.shape.get() != 0 {
+        guard_dict_keys(rec, receiver, dict)?;
+        return ki64(rec, dict::len(dict) as i64);
+    }
+    if !dict.has_embedded_table() {
+        return helpers::call(rec, helpers::shapes::DICT_LEN, &[receiver]);
+    }
+    let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+    let mask = ir_ok(rec.ir().k32(IrType::U8, u32::from(dict::MODE_INLINE | dict::MODE_DETACHED)))?;
+    let layout = rec.emit(IrOp::BAND, IrType::U8, mode.0, mask.0)?;
+    let zero = ir_ok(rec.ir().k32(IrType::U8, 0))?;
+    rec.guard(IrOp::EQ, layout, zero)?;
+    rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::DictUsed as u16)
 }
 
 /// Loads a dict entry value word at `at` (`AREF`), typed and guarded as `int`/`flt` when
@@ -3532,7 +3561,7 @@ pub(super) fn dict_pack(
         names.push(key);
     }
     let receiver = rec.get(slot)?;
-    let used = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::DictUsed as u16)?;
+    let used = dict_len(rec, receiver, mapping)?;
     let count = i64::try_from(names.len()).map_err(|_| Abort("pack too long"))?;
     let expected = ki64(rec, count)?;
     rec.guard(IrOp::EQ, used, expected)?;
@@ -3563,6 +3592,15 @@ pub(super) fn versioned_entry(
 ) -> RecResult<IrRef> {
     let dict = rec.kobj(mapping.value(runtime(rec)))?;
     guard_keys_version(rec, dict, Some(mapping), version)?;
+    versioned_slot(rec, mapping, dict, index)
+}
+
+/// Loads a guarded entry index without interpreting external metadata as object fields.
+fn versioned_slot(rec: &mut Recorder, mapping: Gc<Dict>, object: IrRef, index: u32) -> RecResult<IrRef> {
+    if !mapping.has_embedded_table() && dict::inline_key_owner(mapping).is_none() {
+        let index = ki64(rec, i64::from(index))?;
+        return helpers::call(rec, helpers::shapes::DICT_ENTRY_AT, &[object, index]);
+    }
     // SAFETY: the keys version just matched the one `index` was taken at, so it is a live
     // entry of the dict's current storage.
     let slot = unsafe { dict::value_slot(mapping, index) };

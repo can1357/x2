@@ -47,7 +47,7 @@ impl ShapeIds {
     /// Intern the *ordered*, length-prefixed spellings. Do not key on GC
     /// addresses (interned names can die) or hashes alone (two names can collide).
     fn intern(&mut self, table: Gc<Dict>) -> u16 {
-        let count = table.used.get();
+        let count = table.used();
         if count > MAX_INLINE_VALUES {
             return 0;
         }
@@ -108,7 +108,7 @@ fn make_template(
     for (i, (key, metadata)) in fields.enumerate() {
         if Gc::<Str>::exact(key).is_none() { return Ok(None) }
         setitem(rt, table, key, metadata)?;
-        if table.used.get() == i {
+        if table.used() == i {
             return Ok(None);
         }
     }
@@ -116,7 +116,7 @@ fn make_template(
     if shape != 0 {
         template.literal_shape.set(shape);
         table.mode.set(table.mode.get() | MODE_TEMPLATE);
-        if table.used.get() == 0 {
+        if table.used() == 0 {
             rt.shared.get_mut().literal_shapes.empty.get_or_insert(template);
         }
     }
@@ -153,7 +153,7 @@ pub fn literal_descriptor(
 pub fn literal_indices(descriptor: Value) -> Option<Vec<u32>> {
     let index = |v: Value| v.is_int().then(|| u32::try_from(v.as_int()).ok()).flatten();
     if let Some(table) = super::frozen_storage(descriptor) {
-        return (0..table.used.get()).map(|i| index(table.entry_unhashed(i).value)).collect();
+        return (0..table.used()).map(|i| index(table.entry_unhashed(i).value)).collect();
     }
     let fallback = Gc::<tuple::Tuple>::exact(descriptor)?;
     let (pairs, tail) = tuple::as_slice(&fallback).as_chunks::<2>();
@@ -198,7 +198,7 @@ pub unsafe fn from_literal_descriptor_window(
 }
 
 /// Initializers for an exact compact literal. The owner must be rooted while the plan is
-/// used: `indices` is a borrowed pointer into its frozen buffer, not a collector root.
+/// used; its embedded table owns all key/index metadata, including the live count.
 #[derive(Clone, Copy, Debug)]
 pub struct LiteralPlan {
     /// Object content bytes, starting at its GC header.
@@ -209,11 +209,7 @@ pub struct LiteralPlan {
     pub capacity: usize,
     /// Frozen owner, stored at [`Dict::LITERAL_OWNER_OFFSET`].
     pub template: Value,
-    /// Shared hash table's bucket count.
-    pub slots: usize,
-    /// Shared, read-only compact bucket indices. Never write through this pointer.
-    pub indices: *mut u8,
-    /// Mode initializer (inline with the template's collision flag).
+    /// Mode initializer for an inline receiver. Collision flags live only on the owner.
     pub mode: u8,
     /// Nonzero runtime-local shape; valid only without watchers or lazy imports.
     pub shape: u16,
@@ -227,16 +223,14 @@ pub fn prepared_literal_plan(template: Gc<FrozenDict>) -> Option<LiteralPlan> {
         return None;
     }
     let table = FrozenDict::table(template);
-    let count = table.used.get();
+    let count = table.used();
     let capacity = if count == 0 { DYNAMIC_CAPACITY } else { count };
     Some(LiteralPlan {
         bytes: Dict::INLINE_VALUES_OFFSET + capacity * size_of::<Value>(),
         count,
         capacity,
         template: Value::heap(abi::Kind::Obj, template.as_ptr()),
-        slots: table.slots.get(),
-        indices: table.indices.get(),
-        mode: MODE_INLINE | (table.mode.get() & MODE_COLLISIONS),
+        mode: MODE_INLINE,
         shape,
     })
 }
@@ -260,11 +254,10 @@ unsafe fn init_inline(rt: &Rt, dict: Gc<Dict>, plan: LiteralPlan, values: *const
     let mut lazy = false;
     // SAFETY: caller supplies valid fresh storage and a readable window or null; no
     // allocation or safepoint until all metadata, owner and live values are published.
-    let entries = unsafe {
+    unsafe {
         (*dict.header_ptr().as_ptr()).set_aux(plan.capacity as u32);
-        let owner = dict.as_ptr().add(1).cast::<Value>();
-        owner.write(plan.template);
-        let entries = owner.add(1);
+        dict.tail().cast::<Value>().write(plan.template);
+        let entries = dict.inline_values();
         if values.is_null() {
             for i in 0..plan.count {
                 entries.add(i).write(Value::NONE);
@@ -276,13 +269,7 @@ unsafe fn init_inline(rt: &Rt, dict: Gc<Dict>, plan: LiteralPlan, values: *const
                 lazy |= rt.is_lazy_import(value);
             }
         }
-        entries
-    };
-    dict.entries.set(entries);
-    dict.indices.set(plan.indices);
-    dict.slots.set(plan.slots);
-    dict.used.set(plan.count);
-    dict.entries_len.set(plan.count);
+    }
     if lazy {
         dict.keys_version.set(KEYS_UNCACHEABLE);
     } else {
@@ -334,7 +321,7 @@ pub fn new_dynamic_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
 pub(super) fn can_transition(dict: Gc<Dict>) -> bool {
     dict.shape.get() != 0
         && dict.mode.get() & (MODE_INLINE | super::MODE_JIT | super::MODE_WATCHED) == MODE_INLINE
-        && dict.used.get() < dict.header().aux() as usize
+        && dict.used() < dict.header().aux() as usize
 }
 
 /// Cached target of adding this exact interned key. A hit proves absence on the old
@@ -370,11 +357,11 @@ pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value
         return false;
     }
     let target = FrozenDict::table(template);
-    let index = dict.used.get();
+    let index = dict.used();
     let count = index + 1;
     // Shapes describe *spellings*. Swapping owners must retain every pre-existing
     // key object as well. The bounded prefix has at most DYNAMIC_CAPACITY - 1 keys.
-    if target.used.get() != count || template.literal_shape.get() == 0
+    if target.used() != count || template.literal_shape.get() == 0
         || (0..index).any(|i| dict.entry_unhashed(i).key != target.entry_unhashed(i).key)
     {
         return false;
@@ -383,15 +370,12 @@ pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value
     // Both writes precede the new count; the GIL and absence of safepoints make this
     // publication indivisible. A full barrier covers BOTH the new owner and the value.
     unsafe {
-        dict.as_ptr().add(1).cast::<Value>().write(template.value(rt));
-        dict.entries.get().add(index).write(value);
+        dict.tail().cast::<Value>().write(template.value(rt));
+        dict.inline_values().add(index).write(value);
     }
-    dict.indices.set(target.indices.get());
-    dict.slots.set(target.slots.get());
-    dict.mode.set(MODE_INLINE | (target.mode.get() & MODE_COLLISIONS));
-    dict.used.set(count);
-    dict.entries_len.set(count);
-    dict.changed(rt);
+    // The immutable owner carries the new count and collision state. No watcher, lazy
+    // import or JIT dependency survives can_transition; a new key still drops the version.
+    dict.keys_version.set(super::KEYS_UNVERSIONED);
     dict.shape.set(template.literal_shape.get());
     rt.barrier(dict);
     true
@@ -423,7 +407,7 @@ pub(super) fn try_growable_store<const JS: bool>(
         super::set_entry_value(rt, dict, index, value);
         return Ok(true);
     }
-    let count = dict.used.get();
+    let count = dict.used();
     if rt.heap().alloc_observed() || count >= DYNAMIC_CAPACITY
         || rt.shared.get().literal_shapes.transitions.len() >= MAX_TRANSITIONS
     {
@@ -495,8 +479,8 @@ pub unsafe fn from_literal_window(
     let source = FrozenDict::table(template);
     if template.ty() != rt.ty(BuiltinType::FrozenDict)
         || source.general()
-        || source.entries_len.get() != count
-        || source.used.get() != count
+        || source.entries_len() != count
+        || source.used() != count
     {
         return Err(rt.raise(Exc::SystemError, "invalid object literal template"));
     }
@@ -510,22 +494,22 @@ pub unsafe fn from_literal_window(
     let ty = rt.ty(BuiltinType::Dict);
     let dict = new_with_type(rt, ty)?;
     if count != 0 {
-        let slots = source.slots.get();
+        let slots = source.slots();
         let width = index_width(slots);
-        let (entries, indices) = allocate_table(rt, slots, 2, width)?;
+        let (entries, indices) = allocate_table(rt, dict, slots, 2, width)?;
         let collisions = source.mode.get() & MODE_COLLISIONS;
         let flags = if collisions == 0 { 0 } else { slots };
         // SAFETY: both tables have `slots` buckets of this width. When collisions are
         // tracked, the preceding flag bytes are initialized too and copied with them.
         unsafe {
             ptr::copy_nonoverlapping(
-                source.indices.get().sub(flags),
+                source.indices().sub(flags),
                 indices.as_ptr().sub(flags),
                 flags + slots * width,
             );
         }
         let mut lazy = false;
-        let keys = source.entries.get();
+        let keys = source.entries();
         for i in 0..count {
             // SAFETY: caller's rooted window, read after the final buffer allocation.
             let value = unsafe { values.add(i).read() };
@@ -538,13 +522,13 @@ pub unsafe fn from_literal_window(
             }
             lazy |= rt.is_lazy_import(value);
         }
-        dict.indices.set(indices.as_ptr());
-        dict.entries.set(entries.as_ptr());
-        dict.slots.set(slots);
+        dict.writable().indices.set(indices.as_ptr());
+        dict.writable().entries.set(entries.as_ptr());
+        dict.writable().slots.set(slots);
         dict.mode.set(collisions);
-        dict.entries_len.set(count);
-        dict.used.set(count);
-        dict.usable.set(source.usable.get());
+        dict.writable().entries_len.set(count);
+        dict.writable().used.set(count);
+        dict.writable().usable.set(source.usable());
         if lazy {
             dict.keys_version.set(KEYS_UNCACHEABLE);
         }

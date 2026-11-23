@@ -162,12 +162,12 @@ fn literals_share_read_only_buckets_through_colliding_deletions() {
     let template = template(rt, &[first, second]);
     let a = literal(rt, template, &[i(1), i(2)]);
     let b = literal(rt, template, &[i(3), i(4)]);
-    assert_eq!(a.indices.get(), FrozenDict::table(template).indices.get());
-    assert_eq!(a.indices.get(), b.indices.get());
-    assert_ne!(a.entries.get(), b.entries.get());
-    assert_ne!(a.mode.get() & super::MODE_COLLISIONS, 0);
+    assert_eq!(a.indices(), FrozenDict::table(template).indices());
+    assert_eq!(a.indices(), b.indices());
+    assert_ne!(a.entries(), b.entries());
+    assert_ne!(a.key_table().mode.get() & super::MODE_COLLISIONS, 0);
     delitem(rt, a, first).unwrap();
-    assert_ne!(a.indices.get(), b.indices.get());
+    assert_ne!(a.indices(), b.indices());
     assert_eq!(lookup(rt, a, second).unwrap(), Some(i(2)));
     assert_eq!(lookup(rt, b, first).unwrap(), Some(i(3)));
     setitem(rt, a, first, i(5)).unwrap();
@@ -232,14 +232,20 @@ fn compact_aliases_transition_without_changing_copies_or_shared_keys() {
     let template = template(rt, &[x, y]);
     let table = FrozenDict::table(template);
     assert_eq!(table.shape.get(), 0);
+    let before = rt.heap().stats();
     let a = Gc::<Dict>::exact(super::blank_literal(rt, template).unwrap()).unwrap();
+    let after = rt.heap().stats();
+    assert_eq!(after.objects_allocated - before.objects_allocated, 1);
+    assert_eq!(after.bytes_allocated - before.bytes_allocated, 48);
+    assert_eq!(rt.heap().allocated_size(a.header_ptr()), Some(48));
+    assert_eq!(crate::typeops::allocation_size(rt, a.value(rt)), 48);
     let b = literal(rt, template, &[i(3), i(4)]);
     let version = keys_version(rt, a);
     let peer_version = keys_version(rt, b);
     let (index, word, blank) = super::str_entry_slot(rt, a, Gc::exact(y).unwrap()).unwrap();
     assert_eq!((index, word, blank), (1, 1, Value::NONE));
     assert_eq!(
-        a.entries.get().addr() - a.as_ptr().addr(),
+        a.entries().addr() - a.as_ptr().addr(),
         Dict::INLINE_VALUES_OFFSET
     );
     assert!(super::identity_probe_layout(a, y).is_none());
@@ -258,6 +264,8 @@ fn compact_aliases_transition_without_changing_copies_or_shared_keys() {
     let size = crate::typeops::allocation_size(rt, a.value(rt));
     setitem(rt, a, i(1), i(5)).unwrap(); // materialize directly into general entries
     assert!(!a.inline());
+    assert!(!a.has_embedded_table());
+    assert!(super::identity_probe_layout(a, y).is_none());
     assert_eq!(a.shape.get(), 0);
     assert_ne!(keys_version(rt, a), version);
     assert_eq!(b.keys_version.get(), peer_version);
@@ -272,9 +280,15 @@ fn compact_aliases_transition_without_changing_copies_or_shared_keys() {
     clear(rt, a);
     assert_eq!(crate::typeops::allocation_size(rt, a.value(rt)), size);
     clear(rt, b); // drop owner and inline value edges without allocating a table
+    assert!(!b.has_embedded_table());
     assert!(!b.inline());
     assert_ne!(keys_version(rt, b), peer_version);
-    assert!(b.entries.get().is_null());
+    assert!(b.entries().is_null());
+    // Repopulating a cleared compact receiver doesn't reinstall a shape or move it.
+    setitem(rt, b, y, i(9)).unwrap();
+    assert_eq!(lookup(rt, b, y).unwrap(), Some(i(9)));
+    assert_eq!(b.shape.get(), 0);
+    assert_eq!(rt.heap().allocated_size(b.header_ptr()), Some(48));
     rt.collect();
     rt.heap().verify().expect("materialized, copied and cleared owners");
 }
@@ -392,6 +406,63 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
 }
 
 #[test]
+fn compact_subtype_field_stays_after_capacity_across_detach_and_clear() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let base = rt.ty(crate::BuiltinType::Dict);
+    let mut layout = base.layout();
+    layout.fields += 1;
+    let ty = crate::typeops::new_static_type(
+        rt,
+        &crate::typeops::StaticTypeSpec {
+            name: "DictWithPrototype",
+            module: "test",
+            doc: None,
+            layout,
+            flags: crate::TypeFlags::BASE_TYPE,
+            methods: &[],
+        },
+        &[base],
+    ).unwrap();
+    let dict = super::new_dynamic_with_type(rt, ty).unwrap();
+    let object = dict.value(rt);
+    let content = Dict::INLINE_VALUES_OFFSET + dict.header().aux() as usize * size_of::<Value>();
+    let field = rt.fields(object).unwrap();
+    assert_eq!(field.len(), 1);
+    assert_eq!(crate::typeops::allocation_size(rt, object), content + size_of::<Value>());
+    rt.collect();
+    let proto = new(rt).unwrap();
+    field.set(rt, 0, proto);
+    let key = rt.name(crate::Name::Init);
+    super::set_js_property(rt, dict, key, i(1)).unwrap();
+    assert_ne!(dict.shape.get(), 0);
+    let version = keys_version(rt, dict);
+    super::watch_keys_for_jit(dict);
+    // A JIT-dependent receiver cannot take the inline add-property transition.
+    let value = string::from_str(rt, "detached value").unwrap();
+    let key2 = rt.name(crate::Name::Del);
+    super::set_js_property(rt, dict, key2, value).unwrap();
+    assert!(!dict.has_embedded_table());
+    assert_eq!(dict.shape.get(), 0);
+    assert_ne!(keys_version(rt, dict), version);
+    rt.heap().verify().unwrap();
+    rt.heap_mut().collect_young();
+    assert_eq!(lookup(rt, dict, key2).unwrap(), Some(value));
+    assert_eq!(rt.fields(object).unwrap().get(0), proto);
+    let before = rt.heap().stats().objects_allocated;
+    clear(rt, dict);
+    assert_eq!(rt.heap().stats().objects_allocated, before);
+    assert_eq!(super::len(dict), 0);
+    assert_eq!(crate::typeops::allocation_size(rt, object), content + size_of::<Value>());
+    assert_eq!(rt.fields(object).unwrap().get(0), proto);
+    setitem(rt, dict, i(2), value).unwrap();
+    rt.collect();
+    assert_eq!(lookup(rt, dict, i(2)).unwrap(), Some(value));
+    assert_eq!(rt.fields(object).unwrap().get(0), proto);
+    rt.heap().verify().unwrap();
+}
+
+#[test]
 fn oversized_literals_and_unprepared_frozen_keys_use_ordinary_storage() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;
@@ -423,11 +494,11 @@ fn ordered_moves_remember_young_values_at_their_new_entry() {
         setitem(rt, dict, i(key), i(key)).expect("insert");
     }
     rt.collect();
-    let buffer = dict.entries.get();
+    let buffer = dict.entries();
     let young = string::from_str(rt, "young tail").expect("string");
     setitem(rt, dict, i(0), young).expect("replace first value");
     assert!(super::move_ordered_key(rt, dict, i(0), true).expect("move to tail"));
-    assert_eq!(dict.entries.get(), buffer, "move used the spare tail entry");
+    assert_eq!(dict.entries(), buffer, "move used the spare tail entry");
     rt.heap()
         .verify()
         .expect("destination card remembers the young value");
@@ -436,7 +507,7 @@ fn ordered_moves_remember_young_values_at_their_new_entry() {
     let young = string::from_str(rt, "young head").expect("string");
     setitem(rt, dict, i(0), young).expect("replace tail value");
     assert!(super::move_ordered_key(rt, dict, i(0), false).expect("move to head"));
-    assert_eq!(dict.entries.get(), buffer, "move reused the leading hole");
+    assert_eq!(dict.entries(), buffer, "move reused the leading hole");
     rt.heap()
         .verify()
         .expect("front destination card remembers the young value");

@@ -541,10 +541,10 @@ impl Machine<'_> {
         }
         for store in &object.stores {
             let target = match store.target {
-                SunkTarget::DictWord(word) if object.op == IrOp::NEWCOMPACTDICT && word < object.count => {
+                SunkTarget::DictInline(word) if object.op == IrOp::NEWCOMPACTDICT && word < object.count => {
                     addr + objects::dict::Dict::INLINE_VALUES_OFFSET as u64 + 8 * u64::from(word)
                 }
-                SunkTarget::DictKey(_) | SunkTarget::DictWord(_) => {
+                SunkTarget::DictKey(_) | SunkTarget::DictWord(_) | SunkTarget::DictInline(_) => {
                     return Err(error(alloc, "unexpected dictionary store"));
                 }
                 SunkTarget::Field(field) => addr + u64::from(field.offset()),
@@ -621,6 +621,10 @@ impl Machine<'_> {
             // A generator image slot (§11.4): the image follows the object's core inline.
             crate::ir::StoreTarget::Image(slot) => (
                 object + u64::from(Field::GenImage.offset()) + 8 * u64::from(slot),
+                None,
+            ),
+            crate::ir::StoreTarget::DictInline(slot) => (
+                object + u64::from(Field::DictInlineValues.offset()) + 8 * u64::from(slot),
                 None,
             ),
             crate::ir::StoreTarget::DictWord(word) => {

@@ -214,10 +214,12 @@ enum Items {
     GenImage,
     /// A dict's entry array (`FLOAD dict.entries`; keys and values as `Value` words).
     DictEntries,
+    /// Values in a compact dict's inline tail. Layout changes kill cached dict memory.
+    DictInline,
 }
 
 /// The kind and owner of an item array address: `FREF obj tuple.item0`, `FLOAD obj
-/// list.items`, `FREF obj gen.image` or `FLOAD obj dict.entries`. Arrays of different kinds
+/// list.items`, `FREF obj gen.image`, `FREF obj dict.inline_values` or `FLOAD obj dict.entries`. Arrays of different kinds
 /// never overlap.
 fn items_owner(buf: &IrBuf, base: IrRef) -> Option<(Items, IrRef)> {
     let ins = buf.ins(base);
@@ -226,6 +228,7 @@ fn items_owner(buf: &IrBuf, base: IrRef) -> Option<(Items, IrRef)> {
         (IrOp::FLOAD, Some(Field::ListItems)) => Some((Items::List, ins.ref1())),
         (IrOp::FREF, Some(Field::GenImage)) => Some((Items::GenImage, ins.ref1())),
         (IrOp::FLOAD, Some(Field::DictEntries)) => Some((Items::DictEntries, ins.ref1())),
+        (IrOp::FREF, Some(Field::DictInlineValues)) => Some((Items::DictInline, ins.ref1())),
         _ => None,
     }
 }
@@ -869,7 +872,7 @@ fn dict_memory(buf: &IrBuf, loc: Loc) -> bool {
     match loc {
         Loc::Field { field, .. } => field.name().starts_with("dict."),
         Loc::Item { base, .. } => {
-            items_owner(buf, base).is_none_or(|(kind, _)| kind == Items::DictEntries)
+            items_owner(buf, base).is_none_or(|(kind, _)| matches!(kind, Items::DictEntries | Items::DictInline))
         }
         Loc::Inline { .. } => false,
         Loc::Raw { ptr, .. } => matches!(

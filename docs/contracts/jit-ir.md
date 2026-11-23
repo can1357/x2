@@ -490,8 +490,8 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
   zeroed. For a tuple, `len` plus `None` items. For a list of at most `INLINE_MAX` items, the
   struct words `objects::list::fresh_layout` gives (the items pointer is the object's address
   plus the inline area's offset) and `None` inline items. A compact `NEWCOMPACTDICT` holds its
-  frozen literal template and a private inline value window. Its entries pointer addresses
-  that window; the lookup table belongs to the template. For an instance, exactly what
+  frozen literal template and a private inline value window. After guarding the shape, native
+  code addresses a slot directly from the receiver; the lookup table belongs to the template. For an instance, exactly what
   `alloc_object` does (`objects::instance::fresh_layout`/`fresh_aux`): `hdr.aux` with the
   capacity, limit and bound count, the bound inline slots `None`, every trailing field
   `UNBOUND`. Both backends implement it (`asm::inline_alloc_plan`, `arm64::inline_alloc`,
@@ -1036,13 +1036,14 @@ generators are heap refs defined before the snapshot, generator markers are inne
 
 A loop that repeats a store into an object living across the loop keeps the value in a
 register and leaves the store to its exits. The cases are a range iterator's `current` and
-`remaining`, an attribute updated in place (`p.x += …`), and a dict entry at a guarded,
-constant word offset in the receiver's entries buffer.
+`remaining`, an attribute updated in place (`p.x += …`), and a dict value at a guarded,
+constant word offset in the receiver or its entries buffer.
 
 **When.** `opt::defer::defer_stores(buf)` runs after loop optimisation, narrowing and sinking
 (`record::Recorder::close`). A location qualifies when all of these hold:
 - it is a field (`FSTORE` through `FREF o f`), an inline value (`ISTORE` through `IREF o i`),
-  or a dict value (`ASTORE` through `AREF (FLOAD o dict.entries) w`, `0 ≤ w ≤ 4095`);
+  or a dict value (`ASTORE` through `AREF (FLOAD o dict.entries) w` for an ordinary entry,
+  or `AREF (FREF o dict.inline_values) i` for a shaped slot);
 - the trace stores to it on both sides of `LOOP`: the pre-roll's last store is of `v0` and the
   body's last of `v1`, with `PHI v0 v1` (or `v0 == v1`); `s0` is the first store of all (a
   location stored several times per iteration, `b.vx -= …` once per partner, defers all of
@@ -1117,7 +1118,8 @@ past a `NEWTUPLE`; the entry.rs test `allocations_in_traces_survive_collections`
 - flag `STORE` (0x10);
 - `value` in the ref bits;
 - `target` in the slot bits (`StoreTarget::Field(id)`, `Inline(i)` = bit 16 | i, or
-  `Image(k)` = bit 17 | k for generator image slot `k` (§11.4), or `DictWord(w)` = bit 18 | w);
+  `Image(k)` = bit 17 | k for generator image slot `k` (§11.4), `DictWord(w)` = bit 18 | w
+  for an ordinary entry, or `DictInline(i)` = bit 19 | i for a shaped slot);
 - `object` in the aux bits;
 - flag `SINK` when the value is a sunk allocation (only an `Image` store's, always).
 
@@ -1129,7 +1131,8 @@ snapshot (verifier).
 - An exit through a snapshot with deferred-store entries first writes each value into its
   object, exactly as the store would have:
   - into a `Value` field, an inline value, or a dict value word: boxed by its IR type.
-    A dict exit loads the entries pointer from the receiver and writes word `w` of that buffer;
+    `DictWord` loads the entries pointer and writes word `w` of that buffer; `DictInline`
+    writes slot `i` directly in the receiver, without dereferencing an entries pointer;
   - into a raw field: raw.
 
   The object is never a sunk allocation. The value is one only for an image store (§11.4):

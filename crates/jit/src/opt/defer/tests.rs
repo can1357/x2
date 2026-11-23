@@ -595,6 +595,11 @@ fn a_pre_roll_observer_leaves_the_body_stores_deferred() {
 
 #[test]
 fn dict_entry_stores_defer_and_respect_aliasing_and_exit_flush() {
+    dict_store_exits(false);
+    dict_store_exits(true);
+}
+
+fn dict_store_exits(inline: bool) {
     const DICT_A: u64 = 0x4_0000;
     const ENTRIES_A: u64 = 0x6_0000;
     const LIMIT: i64 = 12;
@@ -627,6 +632,17 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
 snap 1 ins 0015 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
 "
     );
+    let layout = |ir: String| {
+        if inline {
+            ir.replace("FLOAD 0002 dict.entries", "FREF 0002 dict.inline_values")
+                .replace("FLOAD 0003 dict.entries", "FREF 0003 dict.inline_values")
+                .replace("u32 K32 77", "u16 K32 77")
+                .replace("u32 FLOAD 0002 dict.keys_version", "u16 FLOAD 0002 dict.shape")
+        } else {
+            ir
+        }
+    };
+    let plain_ir = layout(plain_ir);
     // All three arithmetic/limit guards share a snapshot in the sparse trace. Its
     // post-store guards cannot replay either new value from the old snapshot.
     let sparse = looped(&plain_ir);
@@ -641,18 +657,26 @@ snap 1 ins 0015 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
     assert_eq!(defer_stores(&mut deferred), 2);
     verify(&deferred, None).expect("deferred dict stores verify");
     let dumped = crate::ir::dump::dump(&deferred);
-    assert!(dumped.contains("S0002[1]="), "missing deferred word 1:\n{dumped}");
-    assert!(dumped.contains("S0002[3]="), "missing deferred word 3:\n{dumped}");
+    let markers = if inline { ["S0002{1}=", "S0002{3}="] } else { ["S0002[1]=", "S0002[3]="] };
+    for marker in markers {
+        assert!(dumped.contains(marker), "missing deferred target {marker}:\n{dumped}");
+    }
     let reparsed = parse(&dumped).expect("deferred dict IR parses");
     assert_eq!(crate::ir::dump::dump(&reparsed), dumped);
     let run_dict = |buf: &IrBuf, x: i64, y: i64| {
         let mut memory = Memory::default();
         let boxed = crate::ir::types::box_bits(crate::ir::IrType::DICT, DICT_A).expect("boxes");
         memory.store(CONFIG.base, Width::W64, boxed);
-        memory.store(DICT_A + u64::from(Field::DictKeysVersion.offset()), Width::W32, 77);
-        memory.store(DICT_A + u64::from(Field::DictEntries.offset()), Width::W64, ENTRIES_A);
-        memory.store(ENTRIES_A + 8, Width::W64, int(x));
-        memory.store(ENTRIES_A + 24, Width::W64, int(y));
+        let entries = if inline {
+            memory.store(DICT_A + u64::from(Field::DictShape.offset()), Width::W16, 77);
+            DICT_A + u64::from(Field::DictInlineValues.offset())
+        } else {
+            memory.store(DICT_A + u64::from(Field::DictKeysVersion.offset()), Width::W32, 77);
+            memory.store(DICT_A + u64::from(Field::DictEntries.offset()), Width::W64, ENTRIES_A);
+            ENTRIES_A
+        };
+        memory.store(entries + 8, Width::W64, int(x));
+        memory.store(entries + 24, Width::W64, int(y));
         let outcome = interp::run(buf, &mut memory, &CONFIG).expect("runs");
         let summary = match outcome {
             Outcome::Exit(exit) => format!("{:?} pc {} {:?}", exit.kind, exit.pc, exit.slots),
@@ -660,8 +684,8 @@ snap 1 ins 0015 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
         };
         (
             summary,
-            memory.load(ENTRIES_A + 8, Width::W64),
-            memory.load(ENTRIES_A + 24, Width::W64),
+            memory.load(entries + 8, Width::W64),
+            memory.load(entries + 24, Width::W64),
         )
     };
     for (x, y) in [(1, 2), (0, 0), (5, LIMIT - 1), (10, LIMIT + 5), (-1, Value::INT_MAX)] {
@@ -695,7 +719,7 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
 snap 1 ins 0013 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
 "
     );
-    let mut aliased = looped(&alias_ir);
+    let mut aliased = looped(&layout(alias_ir));
     assert_eq!(
         defer_stores(&mut aliased),
         0,

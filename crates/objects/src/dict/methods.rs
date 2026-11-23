@@ -165,8 +165,12 @@ fn sizeof_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     // template's key table. As before, exclude private probe flags from ordinary sizes.
     let mut size = typeops::allocation_size(rt, this);
     if !dict.inline() {
-        size += dict.slots.get() * index_width(dict.slots.get())
-            + super::entry_capacity(dict.slots.get()) * dict.entry_words() * size_of::<Value>();
+        let slots = dict.slots();
+        size += slots * index_width(slots)
+            + super::entry_capacity(slots) * dict.entry_words() * size_of::<Value>();
+        if slots != 0 && !dict.has_embedded_table() {
+            size += size_of::<super::Table>();
+        }
     }
     int::from_i128(rt, size as i128)
 }
@@ -239,20 +243,20 @@ fn popitem(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if len(dict) == 0 {
         return Err(rt.raise(Exc::KeyError, "popitem(): dictionary is empty"));
     }
-    let mut index = dict.entries_len.get();
+    let mut index = dict.entries_len();
     loop {
         index -= 1;
         let entry = dict.entry(rt, index);
         if entry.key.is_missing() {
             continue;
         }
-        let mut probe = Probe::new(entry.hash, dict.slots.get());
+        let mut probe = Probe::new(entry.hash, dict.slots());
         while dict.bucket(probe.slot) != index {
             probe.advance();
         }
         super::prepare_removal(rt, dict)?;
         let old = remove_at(rt, dict, probe.slot, index);
-        dict.entries_len.set(index);
+        dict.writable().entries_len.set(index);
         return tuple::from_slice(rt, &[old.key, old.value]);
     }
 }
@@ -284,10 +288,10 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
         EntryKind::Strings
     };
     let clone_table = match mode {
-        CopyMode::Copy => len(source) >= source.entries_len.get() * 2 / 3,
+        CopyMode::Copy => len(source) >= source.entries_len() * 2 / 3,
         CopyMode::Merge => {
-            len(source) == source.entries_len.get()
-                && (source.slots.get() == 8 || len(source) > source.slots.get() / 3)
+            len(source) == source.entries_len()
+                && (source.slots() == 8 || len(source) > source.slots() / 3)
         }
     };
     if clone_table {
@@ -302,7 +306,7 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
         slots *= 2;
     }
     rebuild(rt, target, slots, kind)?;
-    for index in 0..source.entries_len.get() {
+    for index in 0..source.entries_len() {
         let entry = source.entry(rt, index);
         if !entry.key.is_missing() {
             append_unique(rt, target, entry);

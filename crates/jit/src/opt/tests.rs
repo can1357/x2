@@ -903,6 +903,32 @@ k K008 int KINT 1
 }
 
 #[test]
+fn compact_dict_barrier_is_elided_only_while_the_owner_is_fresh() {
+    let input = trace(
+        "k K004 obj KOBJ 0x1000\n",
+        "0002 > dict NEWCOMPACTDICT K004 #2
+0003 nil OBAR 0002
+0004 > tuple NEWTUPLE #2
+0005 nil OBAR 0002
+0006 > dict NEWCOMPACTDICT K004 #2
+0007 > nil LOOP
+0008 nil OBAR 0006
+",
+    );
+    let expected = trace(
+        "k K004 obj KOBJ 0x1000\n",
+        "0002 > dict NEWCOMPACTDICT K004 #2
+0003 > tuple NEWTUPLE #2
+0004 nil OBAR 0002
+0005 > dict NEWCOMPACTDICT K004 #2
+0006 > nil LOOP
+0007 nil OBAR 0005
+",
+    );
+    check_with(&input, &expected, OptFlags::FOLD);
+}
+
+#[test]
 fn raw_integer_reassociation_and_shifts() {
     let consts = "k K004 i64 KI64 12
 k K006 i64 KI64 10

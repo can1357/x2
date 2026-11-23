@@ -419,10 +419,7 @@ impl Checker<'_> {
             }
             (IrOp::ASTORE, _) => crate::ir::sunk::image_slot(buf, ins)
                 .map(|(object, slot)| (object, crate::ir::StoreTarget::Image(slot)))
-                .or_else(|| {
-                    crate::ir::sunk::dict_word(buf, ins)
-                        .map(|(object, word)| (object, crate::ir::StoreTarget::DictWord(word)))
-                }),
+                .or_else(|| crate::ir::sunk::dict_store(buf, ins)),
             _ => None,
         }
     }
@@ -1053,6 +1050,9 @@ impl Checker<'_> {
     /// `FLOAD` field kind against the type.
     fn check_fload(&self, ins: IrIns) -> Res {
         let field = self.check_field_object(ins)?;
+        ensure(field != Field::DictInlineValues, || {
+            "dict.inline_values is an array base; use FREF and ALOAD".to_owned()
+        })?;
         if field.kind() == FieldKind::Val {
             Self::check_value_load(ins.t)
         } else {
@@ -1327,6 +1327,7 @@ impl Checker<'_> {
             }
             crate::ir::StoreTarget::Inline(_)
             | crate::ir::StoreTarget::Image(_)
+            | crate::ir::StoreTarget::DictInline(_)
             | crate::ir::StoreTarget::DictWord(_) => {
                 ensure(t.is_value(), || {
                     "deferred inline store of a raw value".to_owned()

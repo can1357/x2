@@ -1406,6 +1406,11 @@ impl Compiler<'_, '_> {
             self.asm.imm(X16, tag);
             self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Ne, other);
+            if tag == DICT_HI {
+                self.asm.mem(IntMem::Ldrb, X4, X3, DICT_MODE);
+                self.asm.tbz(true, X4, objects::dict::MODE_INLINE.trailing_zeros(), slow);
+                self.asm.tbz(true, X4, objects::dict::MODE_DETACHED.trailing_zeros(), slow);
+            }
             self.asm.ldr(X4, X3, length);
             self.asm.cbz(false, X, X4, falsy);
             self.asm.b(Target::Label(truthy));
@@ -2898,6 +2903,7 @@ impl Compiler<'_, '_> {
             .put(a::logical_imm(Logic::And, X, X6, X1, Value::PAYLOAD_MASK));
         self.asm.mem(IntMem::Ldrb, X11, X6, DICT_MODE);
         self.asm.tbz(true, X11, objects::dict::MODE_INLINE.trailing_zeros(), helper);
+        self.asm.tbz(true, X11, objects::dict::MODE_DETACHED.trailing_zeros(), helper);
         self.asm.ldr(X7, X6, DICT_SLOTS);
         self.asm.put(a::add_imm(AddSub::Sub, X, X8, X7, 1, false));
         self.asm

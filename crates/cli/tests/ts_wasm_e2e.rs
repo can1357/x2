@@ -2123,8 +2123,8 @@ fn js_dict_property_loops_keep_typed_phis_and_handle_identical_alias_and_gc() {
     let ir_body = listing.split("[jit] ir\n").find(|ir| ir.starts_with(&header))
         .expect("hotFields IR listing");
     assert!(ir_body.lines().any(|line| line.starts_with("snap ")
-        && line.split_whitespace().any(|word| word.starts_with('S') && word.contains("]="))),
-        "no deferred dict entries:\n{ir_body}");
+        && line.split_whitespace().any(|word| word.starts_with('S') && word.contains("}="))),
+        "no deferred inline dictionary slots:\n{ir_body}");
     assert!(
         !ir_body.contains("dict.mutations"),
         "hot dict value overwrites should not touch dict.mutations:\n{ir_body}"

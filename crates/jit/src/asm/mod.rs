@@ -470,10 +470,10 @@ fn initialized_js_prefix(ir: &IrBuf, object: IrRef, count: u16) -> u16 {
         }
         match ins.op() {
             IrOp::NOP | IrOp::AREF => {}
-            IrOp::FLOAD if ins.ref1() == object && ins.op2 == crate::ir::field::Field::DictEntries as u16 => {}
+            IrOp::FREF if ins.ref1() == object && ins.op2 == crate::ir::field::Field::DictInlineValues as u16 => {}
             IrOp::ASTORE
                 if !(ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK))
-                    && crate::ir::sunk::dict_word(ir, ins) == Some((object, prefix)) =>
+                    && crate::ir::sunk::dict_store(ir, ins) == Some((object, crate::ir::StoreTarget::DictInline(prefix))) =>
             {
                 prefix += 1;
                 if prefix == count {
@@ -538,29 +538,14 @@ pub(crate) fn inline_alloc_plan(
             if usize::from(count) != plan.count {
                 return None;
             }
-            // A normal compact dict starts with a zeroed Dict. Initialize those
-            // words too: the granted nursery slot may contain arbitrary old data.
-            const _: () = assert!(
-                Dict::MODE_OFFSET % 8 == 0 && Dict::SHAPE_OFFSET / 8 == Dict::MODE_OFFSET / 8
-            );
+            // Compact headers contain only the common flags/version word and the
+            // traced template. The values follow directly; no self pointer to install.
+            const _: () = assert!(Dict::MODE_OFFSET == abi::GcHeader::SIZE
+                && Dict::LITERAL_OWNER_OFFSET == Dict::MODE_OFFSET + 8 && JS_DICT_WORDS == 2);
             let flags = u64::from(plan.mode)
                 | (u64::from(plan.shape) << (8 * (Dict::SHAPE_OFFSET - Dict::MODE_OFFSET)));
-            for (index, run) in payload[..JS_DICT_WORDS].iter_mut().enumerate() {
-                let offset = abi::GcHeader::SIZE + 8 * index;
-                let word = match offset {
-                    Dict::USED_OFFSET | Dict::ENTRIES_LEN_OFFSET => u64::from(count),
-                    Dict::SLOTS_OFFSET => plan.slots as u64,
-                    Dict::INDICES_OFFSET => plan.indices.addr() as u64,
-                    Dict::ENTRIES_OFFSET => Dict::INLINE_VALUES_OFFSET as u64,
-                    Dict::MODE_OFFSET => flags,
-                    Dict::LITERAL_OWNER_OFFSET => plan.template.to_bits(),
-                    _ => 0,
-                };
-                *run = PayloadRun {
-                    relative: offset == Dict::ENTRIES_OFFSET,
-                    ..PayloadRun::words(offset, 1, word)
-                };
-            }
+            payload[0] = PayloadRun::words(Dict::MODE_OFFSET, 1, flags);
+            payload[1] = PayloadRun::words(Dict::LITERAL_OWNER_OFFSET, 1, plan.template.to_bits());
             let prefix = initialized_js_prefix(ir, r, count);
             payload[JS_DICT_WORDS] = PayloadRun::words(
                 Dict::INLINE_VALUES_OFFSET + 8 * usize::from(prefix),

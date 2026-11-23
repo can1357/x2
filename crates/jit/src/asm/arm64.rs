@@ -2326,6 +2326,24 @@ fn mem_operand_avoiding(
     // An invariant constant offset can fuse across the loop; an indexed address needs
     // both registers and only fuses within it.
     if cx.can_fold_address(at) {
+        // Fold AREF (FREF receiver first_slot) constant into a single load/store,
+        // rather than allocating a register for the interior array base.
+        if ins.op() == IrOp::AREF
+            && let Some(k) = konst(cx.ir, ins.ref2())
+            && cx.ir.op(ins.ref1()) == IrOp::FREF
+            && cx.can_fold_address(ins.ref1())
+        {
+            let first = cx.ir.ins(ins.ref1());
+            if let Some(field) = Field::from_u16(first.op2)
+                && let Some(offset) = (k as i64).checked_mul(8)
+                    .and_then(|n| n.checked_add(i64::from(field.offset())))
+                && offset >= 0 && offset % i64::from(size) == 0
+                && offset / i64::from(size) <= 4095
+            {
+                let base = cx.alloc1(first.ref1(), allow)?;
+                return Ok(Addr::Scaled(gpr(base), offset));
+            }
+        }
         let offset = match ins.op() {
             IrOp::FREF => Field::from_u16(ins.op2).map(|field| i64::from(field.offset())),
             IrOp::IREF => Some(iref_offset(ins.op2)),
@@ -4116,6 +4134,9 @@ fn fast_store(e: &mut Emitter<'_>, store: &crate::trace::StoreRecord) -> Result<
     let (offset, width, indirect) = match store.target {
         SunkTarget::Field(field) => (i64::from(field.offset()), field.kind().width(), false),
         SunkTarget::Inline(index) => (iref_offset(index), 8, false),
+        SunkTarget::DictInline(slot) => (
+            i64::from(Field::DictInlineValues.offset()) + 8 * i64::from(slot), 8, false,
+        ),
         SunkTarget::DictWord(word) if word <= 4095 => (8 * i64::from(word), 8, true),
         SunkTarget::DictWord(_) => return Err(AsmError::BadIr("deferred dict word out of range")),
         SunkTarget::Item(_) | SunkTarget::DictKey(_) => {

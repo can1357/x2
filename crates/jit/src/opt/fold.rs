@@ -246,6 +246,7 @@ fold_rules! {
 
     // ── write barriers ──────────────────────────────────────────────────────────────
     (OBAR, NEWTUPLE, any) => barrier_new;
+    (OBAR, NEWCOMPACTDICT, any) => barrier_new;
     (OBAR, NEWLIST, any) => barrier_new;
     (OBAR, NEWOBJ, any) => barrier_new;
     (OBAR, NEWITER, any) => barrier_new;

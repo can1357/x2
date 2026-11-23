@@ -4,7 +4,7 @@
 //! loop (a range iterator's `current`/`remaining`, an attribute updated in place) are removed
 //! from the trace and written by the exits instead.
 //!
-//! A location (`FSTORE` through `FREF o f`, `ISTORE` through `IREF o i`) qualifies when the
+//! A location (an object field, instance inline value, or constant dict entry/inline slot) qualifies when the
 //! trace has a `LOOP` and stores to it on both sides of it, the last one of the pre-roll
 //! (of `v0`) and the last one of the body (of `v1`) with `PHI v0 v1` (or `v0 == v1`); `o` is a
 //! constant or a pre-roll value that is no `PHI` and no allocation; and nothing after the
@@ -15,7 +15,9 @@
 //! while a store is pending, so the collector never sees stale memory. An inline value that
 //! is only stored floats is the exception to the last two: its memory keeps the valid older
 //! value, which the (non-moving) collector traces as it would have before the trace, and a
-//! float needs no barrier; so allocations and allocating exits may come while it is pending. All its stores
+//! float needs no barrier; so allocations and allocating exits may come while it is pending.
+//! Dict slots, including those storing floats, never get this exception: both addressing
+//! forms require the guarded layout to remain live until the exit replays them. Eligible stores
 //! then get `RID_SINK` (no code), and every snapshot after `s0` gets a deferred-store entry at
 //! the front of its map: the value of the last store before it (in the body, up to the
 //! body's first store, `v0`: the `PHI`'s current value). When something in the pre-roll does
@@ -79,9 +81,13 @@ fn place(buf: &IrBuf, r: IrRef) -> Option<(IrRef, StoreTarget, Loc)> {
         } => None,
         Loc::Field { obj, field } => Some((obj, StoreTarget::Field(field as u16), loc)),
         Loc::Inline { obj, index, .. } => Some((obj, StoreTarget::Inline(index), loc)),
-        Loc::Item { .. } => crate::ir::sunk::dict_word(buf, ins)
-            .filter(|&(_, word)| word <= 4095)
-            .map(|(obj, word)| (obj, StoreTarget::DictWord(word), loc)),
+        Loc::Item { .. } => crate::ir::sunk::dict_store(buf, ins)
+            .filter(|&(_, target)| match target {
+                StoreTarget::DictWord(word) => word <= 4095,
+                StoreTarget::DictInline(slot) => Field::DictInlineValues.offset() / 8 + u32::from(slot) <= 4095,
+                _ => false,
+            })
+            .map(|(obj, target)| (obj, target, loc)),
         _ => None,
     }
 }
@@ -125,10 +131,9 @@ fn may_touch(
         (Loc::Field { obj: a, field: f }, Loc::Field { obj: b, field: g }) if f == g => (a, b),
         (Loc::Item { base: ba, .. }, Loc::Item { base: bb, .. }) => {
             let (ia, ib) = (buf.ins(ba), buf.ins(bb));
-            if ia.op() == IrOp::FLOAD
-                && ib.op() == IrOp::FLOAD
-                && ia.op2 == Field::DictEntries as u16
-                && ib.op2 == Field::DictEntries as u16
+            if ia.op() == ib.op() && ia.op2 == ib.op2
+                && matches!((ia.op(), Field::from_u16(ia.op2)),
+                    (IrOp::FLOAD, Some(Field::DictEntries)) | (IrOp::FREF, Some(Field::DictInlineValues)))
             {
                 (ia.ref1(), ib.ref1())
             } else {

@@ -292,6 +292,9 @@ fn entry(text: &str, out: &mut Vec<SnapEntry>) -> Res<()> {
             (object, StoreTarget::Field(field as u16))
         } else if let Some((object, slot)) = place.split_once('@') {
             (object, StoreTarget::Image(number(slot)?))
+        } else if let Some((object, rest)) = place.split_once('{') {
+            let slot = rest.strip_suffix('}').ok_or_else(bad)?;
+            (object, StoreTarget::DictInline(number(slot)?))
         } else if let Some((object, rest)) = place.split_once('[') {
             let word = rest.strip_suffix(']').ok_or_else(bad)?;
             (object, StoreTarget::DictWord(number(word)?))

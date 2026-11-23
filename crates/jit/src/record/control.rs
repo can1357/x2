@@ -90,7 +90,11 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         }
         IrType::LIST => length(rec, Field::ListLen)?,
         IrType::TUPLE => length(rec, Field::TupleLen)?,
-        IrType::DICT => length(rec, Field::DictUsed)?,
+        IrType::DICT => {
+            let dict = Gc::<objects::dict::Dict>::exact(value).ok_or(Abort("dict truth"))?;
+            let len = access::dict_len(rec, r, dict)?;
+            test(len, rec.ki64(0)?)
+        }
         IrType::STR => {
             if let Some(text) = super::join::known_text(rec, r) {
                 // Immutable contents: the outcome is a constant.

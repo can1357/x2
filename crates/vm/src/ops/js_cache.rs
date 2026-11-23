@@ -69,7 +69,7 @@ impl Prototype {
     fn value(self) -> Option<Value> {
         let map = Gc::<Dict>::exact(self.owner)?;
         // SAFETY: a matching guard pins the entry on this live prototype.
-        self.guard.matches(map).then(|| unsafe { dict::value_at(map, self.index) })
+        self.guard.matches(map).then(|| unsafe { self.guard.value_at(map, self.index) })
     }
 }
 
@@ -388,7 +388,7 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
     match *plan {
         Plan::Dict { guard, index, proto_type } => {
             // SAFETY: this guard pins the live entry for the site's immutable name.
-            Some(unsafe { dict::value_at(dict_plan(object, guard, proto_type)?, index) })
+            Some(unsafe { guard.value_at(dict_plan(object, guard, proto_type)?, index) })
         }
         Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
             // SAFETY: type version pins the Instance storage family and shared-key index.
@@ -515,7 +515,7 @@ pub(super) fn get_elem(site: &ItemCache, object: Value, key: Value, leaf: bool) 
         Plan::Dict { guard, index, proto_type } => {
             let map = dict_plan(object, guard, proto_type)?;
             // SAFETY: the guard pins the entry and the current key compares equal to its key.
-            guarded_elem_key(map, index, key, leaf).then(|| unsafe { dict::value_at(map, index) })
+            guarded_elem_key(map, index, key, leaf).then(|| unsafe { guard.value_at(map, index) })
         }
         _ => None,
     })

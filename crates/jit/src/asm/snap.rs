@@ -711,6 +711,7 @@ fn store_record(
         crate::ir::StoreTarget::Inline(index) => SunkTarget::Inline(index),
         crate::ir::StoreTarget::Image(slot) => SunkTarget::Item(i64::from(slot)),
         crate::ir::StoreTarget::DictWord(word) => SunkTarget::DictWord(word),
+        crate::ir::StoreTarget::DictInline(slot) => SunkTarget::DictInline(slot),
     };
     if entry.is_sink() {
         let index = sunk_refs

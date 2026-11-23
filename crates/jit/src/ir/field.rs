@@ -127,9 +127,9 @@ fields! {
     /// The first inline item of a tuple.
     8 TupleItem0 "tuple.item0" 24 Val true,
     /// `Dict.used`.
-    9 DictUsed "dict.used" 16 U64 false,
+    9 DictUsed "dict.used" 24 U64 false,
     /// `Dict.keys_version`: deletion of a key invalidates it.
-    10 DictKeysVersion "dict.keys_version" 76 U32 false,
+    10 DictKeysVersion "dict.keys_version" 20 U32 false,
     /// `Function.kbase`.
     11 FuncKbase "func.kbase" 16 Ptr true,
     /// `Function.entry`.
@@ -198,13 +198,13 @@ fields! {
     /// `GenCore.frame`: the cached `gi_frame` object, or `None`.
     43 GenFrame "gen.frame" 80 Val false,
     /// `Dict.slots`: the index table's size (a power of two, or 0).
-    44 DictSlots "dict.slots" 48 U64 false,
+    44 DictSlots "dict.slots" 56 U64 false,
     /// `Dict.indices`: the index table (entry numbers, `index_width(slots)` bytes each).
-    45 DictIndices "dict.indices" 56 Ptr false,
+    45 DictIndices "dict.indices" 64 Ptr false,
     /// `Dict.entries`: the entry array (`[key, value]`, or `[hash, key, value]` in general mode).
-    46 DictEntries "dict.entries" 64 Ptr false,
+    46 DictEntries "dict.entries" 72 Ptr false,
     /// `Dict.mode`: bit 0 general (entries carry hashes), bit 1 watched.
-    47 DictMode "dict.mode" 72 U8 false,
+    47 DictMode "dict.mode" 16 U8 false,
     /// `Dict.mutations`: bumped by every change; lookups restart when it moves.
     48 DictMutations "dict.mutations" 80 U64 false,
     /// `Str.hash`: the cached hash, `-1` until computed.
@@ -251,15 +251,19 @@ fields! {
     /// The step value of an exact slice.
     68 SliceStep "slice.step" 32 Val true,
     /// Shared layout of an exact literal dict; zero means no layout guarantee.
-    69 DictShape "dict.shape" 74 U16 false,
+    69 DictShape "dict.shape" 18 U16 false,
     /// `Type.flags`, including the flag identifying lazy imports.
     70 TypeFlags "type.flags" 20 U32 false,
+    /// First value in a compact dict's trailing array (`FREF` only, under a layout guard).
+    71 DictInlineValues "dict.inline_values" 32 Val true,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);
+    assert!(Field::DictInlineValues.offset() as usize == objects::dict::Dict::INLINE_VALUES_OFFSET);
+    assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
     assert!(Field::TypeFlags.offset() as usize == core::mem::offset_of!(objects::Type, flags));
     assert!(Field::ListSorting.offset() as usize == objects::list::List::SORTING_OFFSET);
     assert!(Field::SliceStart.offset() as usize == objects::slice::Slice::START_OFFSET);

@@ -119,7 +119,7 @@ fn compact_dict(
     let count = u16::try_from(values.len()).map_err(|_| Abort("literal too wide"))?;
     let dict = rec.emit(IrOp::NEWCOMPACTDICT, IrType::DICT.guarded(), template.0, count)?;
     if count != 0 {
-        let entries = rec.emit(IrOp::FLOAD, IrType::PTR, dict.0, Field::DictEntries as u16)?;
+        let entries = rec.emit(IrOp::FREF, IrType::PTR, dict.0, Field::DictInlineValues as u16)?;
         let mut barrier = false;
         for (index, value) in values.enumerate() {
             barrier |= !crate::opt::mem::immediate_value(rec.ir(), value);
@@ -158,7 +158,7 @@ fn private_stores(
     let is_entries = |r: IrRef| {
         r > object && {
             let ins = ir.ins(r);
-            ins.op() == IrOp::FLOAD && ins.ref1() == object && ins.op2 == Field::DictEntries as u16
+            ins.op() == IrOp::FREF && ins.ref1() == object && ins.op2 == Field::DictInlineValues as u16
         }
     };
     let is_slot = |r: IrRef| {
@@ -195,9 +195,10 @@ fn private_stores(
             }
             match op {
                 IrOp::OBAR | IrOp::ABAR => {}
+                IrOp::FREF if ins.op2 == Field::DictInlineValues as u16 => {}
                 IrOp::FLOAD if matches!(
                     Field::from_u16(ins.op2),
-                    Some(Field::DictEntries | Field::DictShape | Field::DictKeysVersion)
+                    Some(Field::DictShape | Field::DictKeysVersion)
                 ) => {}
                 _ => return None,
             }

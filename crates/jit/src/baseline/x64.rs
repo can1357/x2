@@ -1387,6 +1387,11 @@ impl Compiler<'_, '_> {
             let other = self.asm.label();
             self.asm.cmpi(RDX, tag);
             self.asm.jcc(Cond::Ne, other);
+            if tag == DICT_HI {
+                self.asm.ldb(RCX, RSI, DICT_MODE);
+                self.asm.e(|e| e.test_ri(W, RCX, i32::from(objects::dict::MODE_INLINE | objects::dict::MODE_DETACHED)));
+                self.asm.jcc(Cond::Ne, slow);
+            }
             let length = self.asm.m(RSI, length);
             self.asm.e(|e| e.alu_mi(Alu::Cmp, X, length, 0));
             self.asm.jcc(Cond::E, falsy);
@@ -2861,7 +2866,7 @@ impl Compiler<'_, '_> {
         // The first slot of a one-byte index table.
         self.asm.payload(R9, RSI);
         self.asm.ldb(RCX, R9, DICT_MODE);
-        self.asm.e(|e| e.test_ri(W, RCX, i32::from(objects::dict::MODE_INLINE)));
+        self.asm.e(|e| e.test_ri(W, RCX, i32::from(objects::dict::MODE_INLINE | objects::dict::MODE_DETACHED)));
         self.asm.jcc(Cond::Ne, helper);
         self.asm.ld(R10, R9, DICT_SLOTS);
         self.asm.alui(Alu::Sub, R10, 1);

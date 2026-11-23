@@ -3287,6 +3287,7 @@ fn store_parts(
             (field.offset(), false)
         }
         SunkTarget::Inline(index) => (crate::ir::field::inline_value_offset(index), false),
+        SunkTarget::DictInline(slot) => (Field::DictInlineValues.offset() + 8 * u32::from(slot), false),
         SunkTarget::DictWord(word) => (8 * u32::from(word), true),
         _ => return Err(AsmError::BadIr("delayed store target")),
     };

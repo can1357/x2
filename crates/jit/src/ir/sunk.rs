@@ -66,6 +66,8 @@ pub enum SunkTarget {
     DictKey(u64),
     /// Word `w` of a live dict's `entries` buffer (`ASTORE` through `AREF (FLOAD d dict.entries) KI64 w`).
     DictWord(u16),
+    /// A compact dict's inline value slot; distinct from an ordinary table's entry word.
+    DictInline(u16),
 }
 
 /// One store an exit replays into a materialised object.
@@ -126,12 +128,12 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
                 return None;
             }
             let base = buf.ins(address.ref1());
-            if base.op() == IrOp::FLOAD && base.op2 == Field::DictEntries as u16 {
+            if base.op() == IrOp::FREF && base.op2 == Field::DictInlineValues as u16 {
                 let owner = base.ref1();
                 let alloc = buf.get(owner)?;
                 let word = u16::try_from(buf.payload(index)).ok()?;
                 return (alloc.op() == IrOp::NEWCOMPACTDICT && word < alloc.op2)
-                    .then_some((owner, SunkTarget::DictWord(word)));
+                    .then_some((owner, SunkTarget::DictInline(word)));
             }
             let items_of = match (base.op(), Field::from_u16(base.op2)) {
                 (IrOp::FREF, Some(Field::TupleItem0)) | (IrOp::FLOAD, Some(Field::ListItems)) => {
@@ -254,9 +256,9 @@ pub fn image_slot(buf: &IrBuf, store: IrIns) -> Option<(IrRef, u16)> {
     Some((image.ref1(), slot))
 }
 
-/// The dict and constant entry-buffer word offset of an entry store (`ASTORE` through
-/// `AREF (FLOAD d dict.entries) KI64 w`), if `store` is one.
-pub fn dict_word(buf: &IrBuf, store: IrIns) -> Option<(IrRef, u16)> {
+/// Classify constant-offset dictionary stores by their addressing mode. A shape-guarded
+/// receiver never carries a pointer to its own slots.
+pub fn dict_store(buf: &IrBuf, store: IrIns) -> Option<(IrRef, super::StoreTarget)> {
     if store.op() != IrOp::ASTORE {
         return None;
     }
@@ -265,11 +267,13 @@ pub fn dict_word(buf: &IrBuf, store: IrIns) -> Option<(IrRef, u16)> {
         return None;
     }
     let entries = buf.ins(address.ref1());
-    if entries.op() != IrOp::FLOAD || entries.op2 != Field::DictEntries as u16 {
-        return None;
-    }
     let word = u16::try_from(buf.payload(address.ref2())).ok()?;
-    Some((entries.ref1(), word))
+    let target = match (entries.op(), Field::from_u16(entries.op2)) {
+        (IrOp::FLOAD, Some(Field::DictEntries)) => super::StoreTarget::DictWord(word),
+        (IrOp::FREF, Some(Field::DictInlineValues)) => super::StoreTarget::DictInline(word),
+        _ => return None,
+    };
+    Some((entries.ref1(), target))
 }
 
 /// True when `r` is an allocation the sink pass removed (`r = RID_SINK`).

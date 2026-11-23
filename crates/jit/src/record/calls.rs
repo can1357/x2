@@ -2782,13 +2782,17 @@ fn emit_leaf(
                 return ir_ok(rec.ir().kint(len));
             }
             // A str's code-point count is a field; a `NEWSTR` reads it from its template.
-            let (x, field) = match base {
-                IrType::STR => (super::join::contents(rec, x), Field::StrLength),
-                IrType::LIST => (x, Field::ListLen),
-                IrType::TUPLE => (x, Field::TupleLen),
-                _ => (x, Field::DictUsed),
+            let len = if let Some(dict) = Gc::<Dict>::downcast(values[0]) {
+                access::dict_len(rec, x, dict)?
+            } else {
+                let (x, field) = match base {
+                    IrType::STR => (super::join::contents(rec, x), Field::StrLength),
+                    IrType::LIST => (x, Field::ListLen),
+                    IrType::TUPLE => (x, Field::TupleLen),
+                    _ => return Err(Abort("unsupported len receiver")),
+                };
+                rec.emit(IrOp::FLOAD, IrType::I64, x.0, field as u16)?
             };
-            let len = rec.emit(IrOp::FLOAD, IrType::I64, x.0, field as u16)?;
             rec.emit(
                 IrOp::CONV,
                 IrType::INT.guarded(),

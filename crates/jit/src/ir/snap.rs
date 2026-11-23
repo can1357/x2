@@ -191,6 +191,8 @@ pub enum StoreTarget {
     Image(u16),
     /// Dict entry value word `w` (`ASTORE` through `AREF (FLOAD d dict.entries) KI64 w`).
     DictWord(u16),
+    /// Direct value slot in the trailing array of a shape-guarded compact dict.
+    DictInline(u16),
 }
 
 impl StoreTarget {
@@ -200,6 +202,7 @@ impl StoreTarget {
     const IMAGE: u32 = 1 << 17;
     /// Bit 18 of the code marks a dict entry value word.
     const DICT_WORD: u32 = 1 << 18;
+    const DICT_INLINE: u32 = 1 << 19;
 
     /// The entry's slot bits for this target.
     pub const fn code(self) -> u32 {
@@ -208,12 +211,15 @@ impl StoreTarget {
             Self::Inline(index) => Self::INLINE | index as u32,
             Self::Image(slot) => Self::IMAGE | slot as u32,
             Self::DictWord(word) => Self::DICT_WORD | word as u32,
+            Self::DictInline(slot) => Self::DICT_INLINE | slot as u32,
         }
     }
 
     /// The target of slot bits `code`.
     pub const fn from_code(code: u32) -> Self {
-        if code & Self::DICT_WORD != 0 {
+        if code & Self::DICT_INLINE != 0 {
+            Self::DictInline(code as u16)
+        } else if code & Self::DICT_WORD != 0 {
             Self::DictWord(code as u16)
         } else if code & Self::IMAGE != 0 {
             Self::Image(code as u16)

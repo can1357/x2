@@ -77,17 +77,7 @@ const fn entry_capacity(slots: usize) -> usize {
 #[repr(C)]
 pub struct Dict {
     header: GcHeader,
-    used: Cell<usize>,
-    entries_len: Cell<usize>,
-    /// Lower bound on the first live entry, advanced lazily by `OrderedDict` endpoint
-    /// operations. Capacity needn't be stored: it is a function of `slots`.
-    first: Cell<usize>,
-    usable: Cell<usize>,
-    slots: Cell<usize>,
-    indices: Cell<*mut u8>,
-    entries: Cell<*mut Value>,
-    /// [`MODE_GENERAL`] (entries carry hashes) and [`MODE_WATCHED`] (watcher bits are set),
-    /// one byte so hot paths test both with the load they already make.
+    /// Layout, collision and dependency flags; see the `MODE_*` constants.
     mode: Cell<u8>,
     /// The C API's dict-watcher bits (`PyDict_Watch`); nonzero makes the dict uncacheable.
     watchers: Cell<u8>,
@@ -99,6 +89,21 @@ pub struct Dict {
     /// that only compare a recorded nonzero version may load it directly; 0 (changed since,
     /// or never asked) and `u32::MAX` (uncacheable) never match one.
     pub keys_version: Cell<u32>,
+}
+
+// Only this common prefix is present in every Dict. At offset size_of::<Dict>() an
+// ordinary allocation embeds Table; a compact allocation has a descriptor word followed
+// by its own value slots. FrozenDict always embeds Table too.
+#[repr(C)]
+#[derive(Default)]
+struct Table {
+    used: Cell<usize>,
+    entries_len: Cell<usize>,
+    first: Cell<usize>,
+    usable: Cell<usize>,
+    slots: Cell<usize>,
+    indices: Cell<*mut u8>,
+    entries: Cell<*mut Value>,
     mutations: Cell<u64>,
 }
 
@@ -109,18 +114,25 @@ unsafe impl HeapObject for Dict {
 
     fn trace(&self, tracer: &mut Tracer) {
         if self.inline() {
-            // The template owns all key words, flags and indices. `entries` points into
-            // this object, not to a separately allocated GC buffer.
+            // The template owns all key words, flags, count and indices.
             tracer.value(self.literal_owner());
-            for index in tracer.item_range(self.entries_len.get()) {
+            let count = self.key_table().embedded().used.get();
+            for index in tracer.item_range(count) {
                 // SAFETY: every inline value is initialized before publishing MODE_INLINE.
-                tracer.value(unsafe { self.entries.get().add(index).read() });
+                tracer.value(unsafe { self.inline_values().add(index).read() });
             }
             return;
         }
         // One heap buffer holds the entries, dependency bytes and buckets (`rebuild`).
-        tracer.buffer(self.entries.get());
-        for index in tracer.item_range(self.entries_len.get()) {
+        let Some(table) = self.private_table() else { return };
+        if self.has_embedded_table() {
+            tracer.buffer(table.entries.get());
+        } else {
+            // Detached metadata is the beginning of the combined buffer; `entries`
+            // points inside it and is not itself a buffer root.
+            tracer.buffer(core::ptr::from_ref(table).cast_mut());
+        }
+        for index in tracer.item_range(table.entries_len.get()) {
             let entry = self.entry_unhashed(index);
             if !entry.key.is_missing() {
                 tracer.value(entry.key);
@@ -132,7 +144,7 @@ unsafe impl HeapObject for Dict {
     fn size(&self) -> usize {
         // `aux` is the original inline capacity, even after clear/materialization.
         match self.header.aux() {
-            0 => size_of::<Self>(),
+            0 => Self::ORDINARY_SIZE,
             n => Self::INLINE_VALUES_OFFSET + n as usize * size_of::<Value>(),
         }
     }
@@ -216,6 +228,9 @@ pub const MODE_INLINE: u8 = 16;
 /// The embedded dictionary of a sealed literal template. Even Rust callers that obtained
 /// its table for a read must not change storage a compact instance or trace points at.
 const MODE_TEMPLATE: u8 = 32;
+/// This receiver was allocated compact and no longer has a shared key owner. Its
+/// descriptor points to private table metadata, or is null after allocation-free clear.
+pub const MODE_DETACHED: u8 = 64;
 
 /// Marks `dict` so that the next change of its keys version reports to the JIT once.
 ///
@@ -227,26 +242,135 @@ pub fn watch_keys_for_jit(dict: Gc<Dict>) {
 }
 
 impl Dict {
-    /// Byte offset of the number of live entries (`usize`).
-    pub const USED_OFFSET: usize = core::mem::offset_of!(Self, used);
-    /// Byte offset of the end of initialized entries (`usize`).
-    pub const ENTRIES_LEN_OFFSET: usize = core::mem::offset_of!(Self, entries_len);
+    /// Object content size for an ordinary dict (before any subtype fields).
+    pub const ORDINARY_SIZE: usize = size_of::<Self>() + size_of::<Table>();
+    /// Byte offset of the number of live entries (`usize`) on an embedded table only.
+    pub const USED_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, used);
+    /// Byte offset of the end of initialized entries on an embedded table only.
+    pub const ENTRIES_LEN_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, entries_len);
     /// Byte offset of the traced frozen owner (`Value`), present only with inline storage.
     pub const LITERAL_OWNER_OFFSET: usize = size_of::<Self>();
     /// Byte offset of the first inline property value.
     pub const INLINE_VALUES_OFFSET: usize = Self::LITERAL_OWNER_OFFSET + size_of::<Value>();
-    /// Byte offset of the bucket count (`usize`, a power of two or 0), for compiled code.
-    pub const SLOTS_OFFSET: usize = core::mem::offset_of!(Self, slots);
-    /// Byte offset of the index table pointer (`*mut u8`), for compiled code.
-    pub const INDICES_OFFSET: usize = core::mem::offset_of!(Self, indices);
-    /// Byte offset of the entry storage pointer (`*mut Value`), for compiled code.
-    pub const ENTRIES_OFFSET: usize = core::mem::offset_of!(Self, entries);
-    /// Byte offset of the mode byte ([`MODE_GENERAL`], [`MODE_WATCHED`]), for compiled code.
+    /// Byte offset of the bucket count on an embedded table only.
+    pub const SLOTS_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, slots);
+    /// Byte offset of the index table pointer on an embedded table only.
+    pub const INDICES_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, indices);
+    /// Byte offset of the entries pointer on an embedded table only.
+    pub const ENTRIES_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, entries);
+    /// Byte offset of the mode byte (all representations).
     pub const MODE_OFFSET: usize = core::mem::offset_of!(Self, mode);
-    /// Byte offset of the runtime-local literal shape (`u16`), for compiled code.
+    /// Byte offset of the runtime-local literal shape (all representations).
     pub const SHAPE_OFFSET: usize = core::mem::offset_of!(Self, shape);
-    /// Byte offset of the mutation counter (`u64`), for compiled code.
-    pub const MUTATIONS_OFFSET: usize = core::mem::offset_of!(Self, mutations);
+    /// Byte offset of the mutation counter on an embedded table only.
+    pub const MUTATIONS_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, mutations);
+
+    /// Whether compiled code may read ordinary table fields relative to this object.
+    #[inline(always)]
+    pub const fn has_embedded_table(&self) -> bool {
+        self.mode.get() & (MODE_INLINE | MODE_DETACHED) == 0
+    }
+
+    #[inline(always)]
+    const fn tail(&self) -> *mut u8 {
+        core::ptr::from_ref(self).wrapping_add(1).cast_mut().cast()
+    }
+
+    #[inline(always)]
+    const fn inline_values(&self) -> *mut Value {
+        self.tail().cast::<Value>().wrapping_add(1)
+    }
+
+    #[inline(always)]
+    const fn embedded(&self) -> &Table {
+        debug_assert!(self.has_embedded_table());
+        // SAFETY: both ordinary and frozen allocations reserve a Table after this prefix.
+        unsafe { &*self.tail().cast::<Table>() }
+    }
+
+    /// Private regular table (possibly absent on a cleared compact allocation).
+    #[inline(always)]
+    const fn private_table(&self) -> Option<&Table> {
+        if self.has_embedded_table() { Some(self.embedded()) } else { self.detached_table() }
+    }
+
+    #[inline(always)]
+    const fn detached_table(&self) -> Option<&Table> {
+        debug_assert!(self.mode.get() & MODE_DETACHED != 0 && !self.inline());
+        // SAFETY: a detached descriptor is null or the start of our private buffer.
+        unsafe { self.tail().cast::<*mut Table>().read().as_ref() }
+    }
+
+    #[inline(always)]
+    const fn writable(&self) -> &Table {
+        self.private_table().expect("installed writable dict table")
+    }
+
+    /// Metadata for lookup and iteration, independent of who owns the value words.
+    #[inline(always)]
+    const fn key_metadata(&self) -> Option<&Table> {
+        if self.has_embedded_table() {
+            Some(self.embedded())
+        } else if self.inline() {
+            Some(self.key_table().embedded())
+        } else {
+            self.detached_table()
+        }
+    }
+
+    #[inline(always)]
+    fn used(&self) -> usize {
+        self.key_metadata().map_or(0, |t| t.used.get())
+    }
+
+    #[inline(always)]
+    fn entries_len(&self) -> usize {
+        self.key_metadata().map_or(0, |t| t.entries_len.get())
+    }
+
+    #[inline(always)]
+    fn first(&self) -> usize {
+        self.key_metadata().map_or(0, |t| t.first.get())
+    }
+
+    #[inline(always)]
+    fn usable(&self) -> usize {
+        // Shared keys never grant credits to append into the receiver's private buffer.
+        if self.inline() { 0 } else { self.private_table().map_or(0, |t| t.usable.get()) }
+    }
+
+    #[inline(always)]
+    fn slots(&self) -> usize {
+        self.key_metadata().map_or(0, |t| t.slots.get())
+    }
+
+    #[inline(always)]
+    fn indices(&self) -> *mut u8 {
+        self.key_metadata().map_or(null_mut(), |t| t.indices.get())
+    }
+
+    #[inline(always)]
+    fn entries(&self) -> *mut Value {
+        if self.inline() {
+            self.inline_values()
+        } else {
+            self.private_table().map_or(null_mut(), |t| t.entries.get())
+        }
+    }
+
+    fn mutations(&self) -> u64 {
+        if self.inline() {
+            // Inline keys only grow, one at a time. Materialization seeds its private
+            // counter from this count, then immediately advances it.
+            self.used() as u64
+        } else if let Some(table) = self.private_table() {
+            table.mutations.get()
+        } else {
+            // SAFETY: a cleared compact allocation keeps its epoch in the first unused
+            // value word. Even empty-origin literals reserve at least one word.
+            unsafe { self.inline_values().cast::<u64>().read() }
+        }
+    }
 
     /// Whether entries carry hashes (a general table rather than a string-key table).
     #[inline(always)]
@@ -263,7 +387,7 @@ impl Dict {
     const fn literal_owner(&self) -> Value {
         debug_assert!(self.inline());
         // SAFETY: an inline dict always has an initialized owner immediately after `Dict`.
-        unsafe { core::ptr::from_ref(self).add(1).cast::<Value>().read() }
+        unsafe { self.tail().cast::<Value>().read() }
     }
 
     #[inline(always)]
@@ -274,6 +398,31 @@ impl Dict {
         } else {
             self
         }
+    }
+
+    /// Installs a fully initialized table; all source reads must precede this call.
+    /// `entries` in a compact allocation has space for this metadata immediately before
+    /// it, so detaching costs just the table-buffer allocation, not a second allocation.
+    #[inline]
+    fn install_table(&self, table: Table, general: bool, collisions: u8) {
+        let embedded = self.has_embedded_table();
+        let destination = if embedded {
+            self.tail().cast::<Table>()
+        } else {
+            table.entries.get().cast::<Table>().wrapping_sub(1)
+        };
+        // SAFETY: `allocate_table` selects this layout from the immutable physical
+        // allocation class. The source may have been this table; its fields have all
+        // been copied to `table` before overwriting. Only Cell-backed metadata changes.
+        unsafe {
+            destination.write(table);
+            if !embedded {
+                self.tail().cast::<*mut Table>().write(destination);
+            }
+        }
+        self.reset_layout(general);
+        let detached = if embedded { 0 } else { MODE_DETACHED };
+        self.mode.set(self.mode.get() | detached | collisions);
     }
 
     /// Publishes the key layout of a fresh table with no tracked collisions.
@@ -293,21 +442,21 @@ impl Dict {
         }
     }
 
-    const fn entry_unhashed(&self, index: usize) -> Entry {
+    fn entry_unhashed(&self, index: usize) -> Entry {
         if self.inline() {
             // SAFETY: the immutable template has dense two-word string entries; our own
             // trailing value array has one initialized word at each of the same indices.
             return unsafe {
                 Entry {
                     hash: 0,
-                    key: self.key_table().entries.get().add(index * 2).read(),
-                    value: self.entries.get().add(index).read(),
+                    key: self.key_table().embedded().entries.get().add(index * 2).read(),
+                    value: self.inline_values().add(index).read(),
                 }
             };
         }
         // SAFETY: callers pass an initialized entry index, and copy before any callback.
         unsafe {
-            let p = self.entries.get().add(index * self.entry_words());
+            let p = self.entries().add(index * self.entry_words());
             if self.general() {
                 Entry {
                     hash: p.cast::<i64>().read(),
@@ -324,11 +473,11 @@ impl Dict {
         }
     }
 
-    const fn write_entry(&self, index: usize, entry: Entry) {
+    fn write_entry(&self, index: usize, entry: Entry) {
         debug_assert!(self.mode.get() & (MODE_INLINE | MODE_TEMPLATE) == 0);
         // SAFETY: callers supply a reserved entry and publish any new edges before a safepoint.
         unsafe {
-            let p = self.entries.get().add(index * self.entry_words());
+            let p = self.entries().add(index * self.entry_words());
             if self.general() {
                 p.cast::<i64>().write(entry.hash);
                 p.add(1).write(entry.key);
@@ -360,13 +509,15 @@ impl Dict {
 
     #[inline]
     fn bucket(&self, slot: usize) -> usize {
+        let table = self.key_metadata().expect("nonempty dict key table");
         // SAFETY: probes supply slots within this initialized index allocation.
-        unsafe { index::load(self.indices.get(), slot, index_width(self.slots.get())) }
+        unsafe { index::load(table.indices.get(), slot, index_width(table.slots.get())) }
     }
 
     #[inline]
-    const fn probe_flags(&self) -> *mut u8 {
-        self.indices.get().wrapping_sub(self.slots.get())
+    fn probe_flags(&self) -> *mut u8 {
+        let table = self.writable();
+        table.indices.get().wrapping_sub(table.slots.get())
     }
 
     /// Initializes the flag area lazily, at the first displacement since rebuild.
@@ -375,7 +526,7 @@ impl Dict {
         let mode = self.mode.get();
         if mode & MODE_COLLISIONS == 0 {
             // SAFETY: the installed table reserves one flag byte per slot.
-            unsafe { flags.write_bytes(EMPTY as u8, self.slots.get()) };
+            unsafe { flags.write_bytes(EMPTY as u8, self.slots()) };
             self.mode.set(mode | MODE_COLLISIONS);
         }
         flags
@@ -395,7 +546,7 @@ impl Dict {
 
     /// Finds and marks a vacancy when absence is known and the table has no dummies.
     fn free_bucket(&self, hash: i64) -> usize {
-        let mut probe = Probe::new(hash, self.slots.get());
+        let mut probe = Probe::new(hash, self.slots());
         if self.bucket(probe.slot) == EMPTY {
             return probe.slot;
         }
@@ -410,22 +561,22 @@ impl Dict {
         }
     }
 
-    const fn set_bucket(&self, slot: usize, entry: usize) {
+    fn set_bucket(&self, slot: usize, entry: usize) {
+        let table = self.writable();
         // SAFETY: probes supply slots within this exclusively owned index allocation.
-        unsafe {
-            index::store(
-                self.indices.get(),
-                slot,
-                index_width(self.slots.get()),
-                entry,
-            );
-        };
+        unsafe { index::store(table.indices.get(), slot, index_width(table.slots.get()), entry) };
     }
 
     /// Records a key or storage change: the keys version is dropped (a fresh one is assigned
     /// when a cache next asks, [`keys_version`]); a watched dict stays uncacheable, since
     /// every store must reach the watcher hook (a select, not a branch).
     fn changed(&self, rt: &Rt) {
+        let epoch = &self.writable().mutations;
+        epoch.set(epoch.get().wrapping_add(1));
+        self.invalidate_layout(rt);
+    }
+
+    fn invalidate_layout(&self, rt: &Rt) {
         self.shape.set(0);
         let mode = self.mode.get();
         self.keys_version.set(if mode & MODE_WATCHED != 0 {
@@ -433,7 +584,6 @@ impl Dict {
         } else {
             KEYS_UNVERSIONED
         });
-        self.mutations.set(self.mutations.get().wrapping_add(1));
         if mode & MODE_JIT != 0 {
             self.report_to_jit(rt);
         }
@@ -464,13 +614,14 @@ impl Dict {
 /// new key goes through it, and a call costs `insert_absent` its leaf shape.
 #[inline(always)]
 fn append_entry(rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) {
-    let index = dict.entries_len.get();
+    let table = dict.writable();
+    let index = table.entries_len.get();
     let end = index + 1;
     dict.write_entry(index, entry);
     dict.set_bucket(slot, index);
-    dict.entries_len.set(end);
-    dict.used.set(dict.used.get() + 1);
-    dict.usable.set(dict.usable.get() - 1);
+    table.entries_len.set(end);
+    table.used.set(table.used.get() + 1);
+    table.usable.set(table.usable.get() - 1);
     if entry.key.is_heap() || entry.value.is_heap() {
         rt.barrier_range(dict, end, index..end);
     }
@@ -481,6 +632,7 @@ fn append_entry(rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) {
 /// the first entry and first index; the owner must publish the buffer behind the barrier.
 fn allocate_table(
     rt: &mut Rt,
+    owner: Gc<Dict>,
     slots: usize,
     words: usize,
     width: usize,
@@ -491,9 +643,13 @@ fn allocate_table(
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
     let entry_bytes = entry_capacity(slots) * words * size_of::<Value>();
-    let storage = rt.heap_buffer::<u8>(entry_bytes + index::storage_bytes(slots, width))?;
-    // SAFETY: the first bucket follows the entries and `slots` flag bytes.
-    Ok((storage.cast(), unsafe { storage.add(entry_bytes + slots) }))
+    let metadata = if owner.has_embedded_table() { 0 } else { size_of::<Table>() };
+    let storage = rt.heap_buffer::<u8>(metadata + entry_bytes + index::storage_bytes(slots, width))?;
+    // SAFETY: optional aligned metadata, entries, flags and buckets fit this buffer.
+    unsafe {
+        let entries = storage.add(metadata);
+        Ok((entries.cast(), entries.add(entry_bytes + slots)))
+    }
 }
 
 /// Clones the index, flags and ordered entries into one ordinary private buffer. The
@@ -503,44 +659,43 @@ fn clone_table(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> 
     if target.mode.get() & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
     }
-    let slots = source.slots.get();
-    let count = source.entries_len.get();
+    let slots = source.slots();
+    let count = source.entries_len();
     let keys = source.key_table();
     let words = keys.entry_words();
     let width = index_width(slots);
-    let (entries, indices) = allocate_table(rt, slots, words, width)?;
-    let collisions = source.mode.get() & MODE_COLLISIONS;
+    let (entries, indices) = allocate_table(rt, target, slots, words, width)?;
+    let collisions = keys.mode.get() & MODE_COLLISIONS;
     let flags = if collisions == 0 { 0 } else { slots };
     // SAFETY: allocate_table reserves storage for the same bucket count and entry
     // layout as the source key table. Flags are copied only when initialized. All reads
     // precede publication, even when source == target; the new buffer is disjoint.
     unsafe {
         core::ptr::copy_nonoverlapping(
-            source.indices.get().sub(flags),
+            source.indices().sub(flags),
             indices.as_ptr().sub(flags),
             flags + slots * width,
         );
         if source.inline() {
             for i in 0..count {
                 let pair = entries.as_ptr().add(i * 2);
-                pair.write(keys.entries.get().add(i * 2).read());
-                pair.add(1).write(source.entries.get().add(i).read());
+                pair.write(keys.entries().add(i * 2).read());
+                pair.add(1).write(source.entries().add(i).read());
             }
         } else {
-            core::ptr::copy_nonoverlapping(source.entries.get(), entries.as_ptr(), count * words);
+            core::ptr::copy_nonoverlapping(source.entries(), entries.as_ptr(), count * words);
         }
     }
-    let usable = keys.usable.get();
-    let general = keys.general();
-    target.first.set(source.first.get());
-    target.entries_len.set(count);
-    target.used.set(source.used.get());
-    target.usable.set(usable);
-    target.entries.set(entries.as_ptr());
-    target.indices.set(indices.as_ptr());
-    target.slots.set(slots);
-    target.reset_layout(general);
-    target.mode.set(target.mode.get() | collisions);
+    target.install_table(Table {
+        first: source.first().into(),
+        entries_len: count.into(),
+        used: source.used().into(),
+        usable: keys.usable().into(),
+        entries: entries.as_ptr().into(),
+        indices: indices.as_ptr().into(),
+        slots: slots.into(),
+        mutations: target.mutations().into(),
+    }, keys.general(), collisions);
     rt.barrier(target);
     target.changed(rt);
     Ok(())
@@ -568,7 +723,7 @@ fn rebuild_ordered(
     // A front move that ran out of headroom opens a gap proportional to the live
     // population. Split spare space with appends so alternating ends amortize too.
     let first = if matches!(moved, Some((_, false))) {
-        (cap - dict.used.get()) / 2
+        (cap - dict.used()) / 2
     } else {
         0
     };
@@ -580,28 +735,28 @@ fn rebuild_ordered(
     // A front move opens a gap before the live entries and needs a fresh buffer.
     let in_place = !dict.inline()
         && !matches!(moved, Some((_, false)))
-        && slots == dict.slots.get()
+        && slots == dict.slots()
         && general == dict.general()
-        && !dict.entries.get().is_null();
+        && !dict.entries().is_null();
     let (entries, indices) = if in_place {
         // SAFETY: the published buffer is non-null and has room for `cap` entries of
         // `words` words followed by the dependency flags and the index.
         unsafe {
             (
-                core::ptr::NonNull::new_unchecked(dict.entries.get()),
-                core::ptr::NonNull::new_unchecked(dict.indices.get()),
+                core::ptr::NonNull::new_unchecked(dict.entries()),
+                core::ptr::NonNull::new_unchecked(dict.indices()),
             )
         }
     } else {
-        allocate_table(rt, slots, words, width)?
+        allocate_table(rt, dict, slots, words, width)?
     };
-    let old_len = dict.entries_len.get();
+    let old_len = dict.entries_len();
     let live = if in_place {
         copy_live_entries(rt, dict, entries.as_ptr(), general, moved)
     } else if !dict.inline()
         && moved.is_none()
         && general == dict.general()
-        && old_len == dict.used.get()
+        && old_len == dict.used()
     {
         // No deleted entries and the same entry layout (growth): one block copy.
         if old_len != 0 {
@@ -609,7 +764,7 @@ fn rebuild_ordered(
             // `old_len <= cap` fit the fresh buffer, and the two buffers are distinct.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    dict.entries.get(),
+                    dict.entries(),
                     entries.as_ptr(),
                     old_len * words,
                 );
@@ -632,13 +787,16 @@ fn rebuild_ordered(
     // can be cleared now: every byte becomes the EMPTY representation.
     // SAFETY: `indices` holds `slots * width` bucket bytes.
     unsafe { indices.as_ptr().write_bytes(0xff, slots * width) };
-    dict.indices.set(indices.as_ptr());
-    dict.entries.set(entries.as_ptr());
-    dict.slots.set(slots);
-    dict.first.set(first);
-    dict.entries_len.set(first + live);
-    dict.usable.set(cap - first - live);
-    dict.reset_layout(general);
+    dict.install_table(Table {
+        indices: indices.as_ptr().into(),
+        entries: entries.as_ptr().into(),
+        slots: slots.into(),
+        first: first.into(),
+        entries_len: (first + live).into(),
+        used: live.into(),
+        usable: (cap - first - live).into(),
+        mutations: dict.mutations().into(),
+    }, general, 0);
     rt.barrier(dict);
     let table = TableView::of(&dict);
     let indices = indices.as_ptr();
@@ -681,7 +839,7 @@ fn copy_live_entries(
     };
     let order = first
         .into_iter()
-        .chain((0..dict.entries_len.get()).filter(move |&index| Some(index) != skip));
+        .chain((0..dict.entries_len()).filter(move |&index| Some(index) != skip));
     let write = |live: usize, entry: Entry| {
         // SAFETY: `live` is below the capacity of `entries` (it holds every live entry).
         // In the dict's own storage, `live` never exceeds the index being read, and the
@@ -749,11 +907,11 @@ enum Location {
 
 fn locate(rt: &mut Rt, dict: Gc<Dict>, key: Value, hash: i64) -> PyResult<Location> {
     'restart: loop {
-        if dict.slots.get() == 0 {
+        if dict.slots() == 0 {
             return Ok(Location::Empty);
         }
-        let epoch = dict.mutations.get();
-        let mut probe = Probe::new(hash, dict.slots.get());
+        let epoch = dict.mutations();
+        let mut probe = Probe::new(hash, dict.slots());
         let mut vacancy = None;
         loop {
             let slot = probe.slot;
@@ -776,7 +934,7 @@ fn locate(rt: &mut Rt, dict: Gc<Dict>, key: Value, hash: i64) -> PyResult<Locati
                         // not: restart when this entry's value bits changed during equality,
                         // matching the previous epoch semantics without restarting on identical
                         // writes.
-                        if dict.mutations.get() != epoch || entry_value(dict, index) != entry.value
+                        if dict.mutations() != epoch || entry_value(dict, index) != entry.value
                         {
                             continue 'restart;
                         }
@@ -857,7 +1015,7 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.set_builtin_layout(
         BuiltinType::Dict,
         InstanceLayout {
-            basic_size: size_of::<Dict>() as u32,
+            basic_size: Dict::ORDINARY_SIZE as u32,
             ..InstanceLayout::family(ObjKind::Dict)
         },
     );
@@ -895,7 +1053,7 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 
 /// Allocates an empty dict of the given dict subtype, including its declared instance fields.
 pub fn new_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
-    let dict = rt.alloc::<Dict>(ty, size_of::<Dict>())?;
+    let dict = rt.alloc::<Dict>(ty, Dict::ORDINARY_SIZE)?;
     dict.keys_version.set(KEYS_UNVERSIONED);
     Ok(dict)
 }
@@ -934,11 +1092,11 @@ fn reserve_strings(rt: &mut Rt, dict: Gc<Dict>, count: usize) -> PyResult<()> {
 /// Number of active entries.
 #[inline]
 pub fn len(dict: Gc<Dict>) -> usize {
-    dict.used.get()
+    dict.used()
 }
 
 fn next_entry(dict: Gc<Dict>, cursor: &mut usize) -> Option<Entry> {
-    while *cursor < dict.entries_len.get() {
+    while *cursor < dict.entries_len() {
         let entry = dict.entry_unhashed(*cursor);
         *cursor += 1;
         if !entry.key.is_missing() {
@@ -950,7 +1108,7 @@ fn next_entry(dict: Gc<Dict>, cursor: &mut usize) -> Option<Entry> {
 
 /// The cursor just past the last entry, for reverse iteration with [`prev_item`].
 pub fn entries_end(dict: Gc<Dict>) -> usize {
-    dict.entries_len.get()
+    dict.entries_len()
 }
 
 /// Returns the live entry before `cursor` (decrementing it first), skipping deleted ones,
@@ -958,7 +1116,7 @@ pub fn entries_end(dict: Gc<Dict>) -> usize {
 pub fn prev_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
     while *cursor > 0 {
         *cursor -= 1;
-        if *cursor < dict.entries_len.get() {
+        if *cursor < dict.entries_len() {
             let entry = dict.entry_unhashed(*cursor);
             if !entry.key.is_missing() {
                 return Some((entry.key, entry.value));
@@ -971,17 +1129,19 @@ pub fn prev_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
 /// Returns the live index at an endpoint. Remember a skipped prefix: insertion only
 /// appends, moving to the front explicitly lowers `first`, and rebuilding resets it.
 fn end_index(dict: Gc<Dict>, last: bool) -> Option<usize> {
-    if dict.used.get() == 0 {
+    if dict.used() == 0 {
         return None;
     }
     if last {
-        let mut index = dict.entries_len.get();
+        let mut index = dict.entries_len();
         prev_item(dict, &mut index)?;
         Some(index)
     } else {
-        let mut cursor = dict.first.get();
+        let mut cursor = dict.first();
         next_entry(dict, &mut cursor)?;
-        dict.first.set(cursor - 1);
+        if !dict.inline() {
+            dict.writable().first.set(cursor - 1);
+        }
         Some(cursor - 1)
     }
 }
@@ -1052,18 +1212,18 @@ fn move_entry(
     // the lookup table's load nor the key/value/hash changes; all mapping APIs still
     // see the order by walking the entries. No watcher delete/add events for a move.
     let destination = if last {
-        if dict.usable.get() != 0 {
-            let end = dict.entries_len.get();
-            dict.entries_len.set(end + 1);
-            dict.usable.set(dict.usable.get() - 1);
+        if dict.usable() != 0 {
+            let end = dict.entries_len();
+            dict.writable().entries_len.set(end + 1);
+            dict.writable().usable.set(dict.usable() - 1);
             Some(end)
         } else {
             None
         }
     } else {
-        let front = dict.first.get().checked_sub(1);
+        let front = dict.first().checked_sub(1);
         if let Some(front) = front {
-            dict.first.set(front);
+            dict.writable().first.set(front);
         }
         front
     };
@@ -1073,7 +1233,7 @@ fn move_entry(
         dict.write_entry(entry, HOLE);
         dict.set_bucket(slot, destination);
         if old.key.is_heap() || old.value.is_heap() {
-            rt.barrier_range(dict, dict.entries_len.get(), destination..destination + 1);
+            rt.barrier_range(dict, dict.entries_len(), destination..destination + 1);
         }
         dict.changed(rt);
     } else {
@@ -1082,7 +1242,7 @@ fn move_entry(
         } else {
             EntryKind::Strings
         };
-        let slots = growth_slots(rt, dict.used.get())?;
+        let slots = growth_slots(rt, dict.used())?;
         rebuild_ordered(rt, dict, slots, kind, Some((entry, last)))?;
     }
     Ok(true)
@@ -1099,12 +1259,12 @@ pub fn pop_ordered_end(
         return Ok(None);
     };
     let endpoint = dict.entry(rt, index);
-    let first_slot = Probe::new(endpoint.hash, dict.slots.get()).slot;
+    let first_slot = Probe::new(endpoint.hash, dict.slots()).slot;
     let (entry, slot, truncate) = if dict.bucket(first_slot) == index {
         // The endpoint is the first probe: no equality callbacks precede the match.
         (index, first_slot, last)
     } else {
-        let epoch = dict.mutations.get();
+        let epoch = dict.mutations();
         let Location::Found { entry, slot } = locate(rt, dict, endpoint.key, endpoint.hash)? else {
             return Err(rt.raise(Exc::KeyError, endpoint.key));
         };
@@ -1112,7 +1272,7 @@ pub fn pop_ordered_end(
         (
             entry,
             slot,
-            last && index == entry && epoch == dict.mutations.get(),
+            last && index == entry && epoch == dict.mutations(),
         )
     };
     prepare_removal(rt, dict)?;
@@ -1127,7 +1287,7 @@ pub fn pop_ordered_end_fast(rt: &mut Rt, dict: Gc<Dict>, last: bool) -> Option<(
     }
     let index = end_index(dict, last)?;
     let endpoint = dict.entry(rt, index);
-    let first = Probe::new(endpoint.hash, dict.slots.get()).slot;
+    let first = Probe::new(endpoint.hash, dict.slots()).slot;
     let slot = if dict.bucket(first) == index {
         first
     } else {
@@ -1156,7 +1316,7 @@ fn remove_ordered_entry(
 ) -> Entry {
     let removed = remove_at(rt, dict, slot, entry);
     if truncate {
-        dict.entries_len.set(entry);
+        dict.writable().entries_len.set(entry);
     }
     removed
 }
@@ -1330,11 +1490,11 @@ pub fn lookup_known_hash(
 }
 
 fn str_entry(dict: Gc<Dict>, key: Gc<Str>) -> Option<usize> {
-    if dict.slots.get() == 0 {
+    if dict.slots() == 0 {
         return None;
     }
     if let Some(hash) = string::cached_hash(key) {
-        let mut probe = Probe::new(hash, dict.slots.get());
+        let mut probe = Probe::new(hash, dict.slots());
         loop {
             let index = dict.bucket(probe.slot);
             if index == EMPTY {
@@ -1353,7 +1513,7 @@ fn str_entry(dict: Gc<Dict>, key: Gc<Str>) -> Option<usize> {
             probe.advance();
         }
     }
-    for index in 0..dict.entries_len.get() {
+    for index in 0..dict.entries_len() {
         let entry = dict.entry_unhashed(index);
         if let Some(candidate) = Gc::<Str>::downcast(entry.key)
             && (candidate == key || string::eq(candidate, key))
@@ -1368,7 +1528,7 @@ fn str_entry(dict: Gc<Dict>, key: Gc<Str>) -> Option<usize> {
 fn entry_value(dict: Gc<Dict>, index: usize) -> Value {
     let words = dict.entry_words();
     // SAFETY: callers supply a live entry index obtained from a validated lookup/cache.
-    unsafe { dict.entries.get().add(index * words + words - 1).read() }
+    unsafe { dict.entries().add(index * words + words - 1).read() }
 }
 
 #[inline]
@@ -1381,13 +1541,13 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
     }
     let words = dict.entry_words();
     // SAFETY: callers supply a live entry; no allocation or Python call occurs here.
-    let slot = unsafe { dict.entries.get().add(index * words + words - 1) };
+    let slot = unsafe { dict.entries().add(index * words + words - 1) };
     // SAFETY: this initialized value slot belongs to the live entry.
     if unsafe { slot.read() } != value {
         // SAFETY: the owner exclusively owns the slot; no references into its buffer escape.
         unsafe { slot.write(value) };
         if value.is_heap() {
-            rt.barrier_range(dict, dict.entries_len.get(), index..index + 1);
+            rt.barrier_range(dict, dict.entries_len(), index..index + 1);
         }
     }
 }
@@ -1424,6 +1584,18 @@ pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
     entry_value(dict, index as usize)
 }
 
+/// Reads a property directly from a shape-guarded receiver, without loading a table
+/// pointer or testing the storage mode.
+///
+/// # Safety
+/// `dict.shape` matches a nonzero shape on which `index` was resolved for a live key.
+/// Only inline receivers carry shapes, and every such shape fixes the key's value offset.
+#[inline(always)]
+pub unsafe fn inline_value_at(dict: Gc<Dict>, index: u32) -> Value {
+    // SAFETY: the shape guard proves the slot exists and is initialized.
+    unsafe { dict.inline_values().add(index as usize).read() }
+}
+
 /// The address of a live entry's value slot, for a cache that reads it after its version
 /// guard.
 ///
@@ -1439,7 +1611,7 @@ pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
 pub unsafe fn value_slot(dict: Gc<Dict>, index: u32) -> *const Value {
     let words = dict.entry_words();
     // SAFETY: a live entry index lies within the entry storage.
-    unsafe { dict.entries.get().add(index as usize * words + words - 1) }
+    unsafe { dict.entries().add(index as usize * words + words - 1) }
 }
 
 /// Replaces a version-guarded entry value with a barrier, preserving its key version.
@@ -1535,7 +1707,7 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
 #[inline]
 pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     let hash = fast_key_hash(rt, key)?;
-    let slots = dict.slots.get();
+    let slots = dict.slots();
     if slots == 0 {
         return Some(None);
     }
@@ -1574,14 +1746,15 @@ struct TableView {
 impl TableView {
     /// The view of `dict`'s current table; `dict.slots` must be nonzero.
     #[inline(always)]
-    const fn of(dict: &Dict) -> Self {
-        let dict = dict.key_table();
+    fn of(dict: &Dict) -> Self {
+        let table = dict.key_metadata().expect("nonempty dict key table");
+        let general = dict.general();
         Self {
-            indices: dict.indices.get(),
-            width: index_width(dict.slots.get()),
-            entries: dict.entries.get(),
-            words: dict.entry_words(),
-            general: dict.general(),
+            indices: table.indices.get(),
+            width: index_width(table.slots.get()),
+            entries: table.entries.get(),
+            words: if general { 3 } else { 2 },
+            general,
         }
     }
 
@@ -1646,7 +1819,7 @@ fn first_probe_match(stored: Value, key: Value) -> bool {
 )]
 fn first_entry<const STRINGS: bool>(dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     let hash = first_probe_hash(key)?;
-    let slots = dict.slots.get();
+    let slots = dict.slots();
     if slots == 0 {
         return Some(None);
     }
@@ -1698,11 +1871,11 @@ pub fn probe_first_str(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Va
 /// Dummies and different hashes cannot match; equal hashes on non-identical keys require
 /// Python equality, so the trace does not specialise in that case.
 pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Value)> {
-    if dict.inline() || !(key.is_int() && key.as_int() != -1 || key.is_str()) {
+    if !dict.has_embedded_table() || !(key.is_int() && key.as_int() != -1 || key.is_str()) {
         return None;
     }
     let hash = first_probe_hash(key)?;
-    let slots = dict.slots.get();
+    let slots = dict.slots();
     if slots == 0 {
         return None;
     }
@@ -1767,7 +1940,7 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
     };
     let words = dict.entry_words();
     // SAFETY: `index` names a live entry of the current table; its value is the last word.
-    let slot = unsafe { dict.entries.get().add(index * words + words - 1) };
+    let slot = unsafe { dict.entries().add(index * words + words - 1) };
     // SAFETY: as above; no references into the entry buffer escape.
     if unsafe { slot.read() } != value {
         if lazy {
@@ -1907,7 +2080,7 @@ pub fn remove_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<bool> {
 /// a call returned the location through memory.
 #[inline(always)]
 fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Location> {
-    let slots = dict.slots.get();
+    let slots = dict.slots();
     if slots == 0 {
         return Some(Location::Empty);
     }
@@ -1995,11 +2168,11 @@ fn insert_absent(
     let general = mode & MODE_GENERAL != 0 || !key.is_str();
     // One compare covers a full table, a table kind change and a watched or JIT-marked
     // dict (whose `MODE_WATCHED`/`MODE_JIT` bit makes `mode` differ from the wanted kind).
-    if dict.usable.get() != 0
-        && mode & !MODE_COLLISIONS == u8::from(general)
+    if mode & !(MODE_COLLISIONS | MODE_DETACHED) == u8::from(general)
+        && dict.usable() != 0
         && let Location::Vacant(slot) = vacant
     {
-        let probe = Probe::new(hash, dict.slots.get());
+        let probe = Probe::new(hash, dict.slots());
         if probe.slot != slot {
             dict.mark_insert_path(probe, slot);
         }
@@ -2047,10 +2220,10 @@ fn insert_slot(
     general: bool,
     vacant: Location,
 ) -> PyResult<usize> {
-    Ok(if dict.usable.get() == 0 || general != dict.general() {
+    Ok(if dict.usable() == 0 || general != dict.general() {
         // Deleted entries and popitem do not restore append credits. Rebuilding only when
         // those credits run out preserves CPython's observable iterator cursor positions.
-        let slots = growth_slots(rt, dict.used.get())?;
+        let slots = growth_slots(rt, dict.used())?;
         let kind = if general {
             EntryKind::General
         } else {
@@ -2062,7 +2235,7 @@ fn insert_slot(
         let Location::Vacant(slot) = vacant else {
             unreachable!("allocated table")
         };
-        let probe = Probe::new(hash, dict.slots.get());
+        let probe = Probe::new(hash, dict.slots());
         if probe.slot != slot {
             dict.mark_insert_path(probe, slot);
         }
@@ -2093,7 +2266,7 @@ fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
         (EMPTY & !0xff) | usize::from(low)
     };
     dict.set_bucket(slot, replacement);
-    dict.used.set(dict.used.get() - 1);
+    dict.writable().used.set(dict.used() - 1);
     dict.changed(rt);
     old
 }
@@ -2182,21 +2355,31 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
         dict.mode.get() & MODE_TEMPLATE == 0,
         "cannot clear a frozen literal template"
     );
-    if dict.slots.get() != 0 {
+    if dict.slots() != 0 {
         notify(rt, dict, DictEvent::Cleared, Value::UNBOUND, Value::UNBOUND);
     }
-    dict.indices.set(null_mut());
-    dict.entries.set(null_mut());
-    let was_inline = dict.inline();
-    let slots = dict.slots.replace(0);
-    dict.first.set(0);
-    dict.entries_len.set(0);
-    dict.used.set(0);
-    dict.usable.set(0);
-    dict.reset_layout(false);
-    if slots != 0 || was_inline {
-        dict.changed(rt);
+    if dict.slots() == 0 && !dict.inline() {
+        return;
     }
+    let mutations = dict.mutations().wrapping_add(1);
+    if dict.has_embedded_table() {
+        // SAFETY: the table is physically embedded, with all fields interior-mutable.
+        unsafe { dict.tail().cast::<Table>().write(Table {
+            mutations: mutations.into(),
+            ..Table::default()
+        }) };
+    } else {
+        // Drop the owner (or entire detached buffer). No allocation even for dict.clear()
+        // on a live compact instance. Its first reserved slot now retains its probe epoch.
+        // SAFETY: a compact allocation always has a descriptor and at least one slot.
+        unsafe {
+            dict.tail().cast::<*mut Table>().write(null_mut());
+            dict.inline_values().cast::<u64>().write(mutations);
+        }
+        dict.mode.set(dict.mode.get() | MODE_DETACHED);
+    }
+    dict.reset_layout(false);
+    dict.invalidate_layout(rt);
 }
 
 /// Compares mappings without depending on insertion order.
@@ -2209,7 +2392,7 @@ pub fn eq(rt: &mut Rt, a: Gc<Dict>, b: Gc<Dict>) -> PyResult<bool> {
         return Ok(false);
     }
     let mut index = 0;
-    while index < a.entries_len.get() {
+    while index < a.entries_len() {
         let entry = a.entry(rt, index);
         index += 1;
         if entry.key.is_missing() {
@@ -2233,7 +2416,7 @@ pub fn repr(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Value> {
         text.push(u32::from('{'));
         let mut index = 0;
         let mut first = true;
-        while index < dict.entries_len.get() {
+        while index < dict.entries_len() {
             let entry = dict.entry_unhashed(index);
             index += 1;
             if entry.key.is_missing() {
@@ -2293,14 +2476,14 @@ fn iter_entry(
                 return IterEntry::End;
             }
             let index = *cursor - 1;
-            if index >= dict.entries_len.get() {
+            if index >= dict.entries_len() {
                 return IterEntry::End;
             }
             *cursor = index;
             index
         } else {
             let index = *cursor;
-            if index >= dict.entries_len.get() {
+            if index >= dict.entries_len() {
                 return IterEntry::End;
             }
             *cursor = index + 1;
@@ -2362,7 +2545,7 @@ fn new_iter(rt: &mut Rt, dict: Gc<Dict>, ty: BuiltinType) -> PyResult<Value> {
     it.size.set(len(dict));
     it.remaining.set(len(dict) as isize);
     if is_reverse(ty) {
-        it.cursor.set(dict.entries_len.get());
+        it.cursor.set(dict.entries_len());
     }
     Ok(it.value(rt))
 }
@@ -2568,7 +2751,7 @@ pub fn next_entry_slot(it: Gc<DictIter>) -> Option<*const Value> {
             let index = if is_reverse(ty) { cursor } else { cursor - 1 };
             let words = dict.entry_words();
             // SAFETY: `index` is an initialised entry below `entries_len`.
-            Some(unsafe { dict.entries.get().add(index * words + words - 2) }.cast_const())
+            Some(unsafe { dict.entries().add(index * words + words - 2) }.cast_const())
         }
         IterEntry::End => {
             it.cursor.set(cursor);

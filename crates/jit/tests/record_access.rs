@@ -1449,6 +1449,23 @@ def incremental_python_shapes(n):
         total += d['left'] + d['right']
     return total
 
+def dict_layout_changes(n):
+    d = dict()
+    d['x'] = 1
+    total = 0
+    for i in range(n):
+        if i == 64:
+            d = {'x': 2}
+        elif i == 96:
+            # Keep the compact allocation but give it external ordinary metadata.
+            del d['x']
+        elif i == 128:
+            d['x'] = 4
+        total += len(d)
+        if d:
+            total += d['x']
+    return total
+
 def fixed_dict_checkpoint(d, alias, i):
     if i == 55:
         assert d is alias
@@ -1874,7 +1891,9 @@ fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
             fixture.interpreter.main_context_mut().rt.heap().verify().expect("valid compact literals");
         } else {
             let traces = fixture.traces("literalShapes", 100, int(10500));
-            assert_lowered("JS literals", &traces, &["NEWCOMPACTDICT", "dict.shape", "dict.entries"]);
+            assert_lowered("JS literals", &traces, &["NEWCOMPACTDICT", "dict.shape", "dict.inline_values"]);
+            assert!(traces.iter().all(|text| !text.contains("dict.entries")),
+                "shaped properties must not load a self pointer:\n{}", traces.join("\n"));
             let traces = fixture.traces("incrementalShapes", 100, int(10000));
             let id = jit::helpers::table().iter().position(|call| call.name == "dict_shape_add").unwrap();
             let add = format!("call:{id}");
@@ -2858,10 +2877,12 @@ fn incremental_python_displays_use_guarded_shape_additions() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("incremental_python_shapes", 100, int(10000));
     let id = jit::helpers::table().iter().position(|call| call.name == "dict_shape_add").unwrap();
-    assert_lowered("Python shape transitions", &traces, &["NEWCOMPACTDICT", &format!("call:{id}")]);
+    assert_lowered("Python shape transitions", &traces, &["NEWCOMPACTDICT", &format!("call:{id}"), "dict.inline_values"]);
     drop(fixture);
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("incremental_python_shapes", 300), int(90000));
+    // One receiver site sees all three layouts (including an empty detached dictionary).
+    assert_eq!(compiled.call("dict_layout_changes", 160), int(64 * 2 + 32 * 3 + 32 * 5));
 }
 
 /// An observer installed before or after compilation must see each Python dict, not
