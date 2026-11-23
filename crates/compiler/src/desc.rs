@@ -340,8 +340,8 @@ impl Compiler<'_> {
                 Constant::None | Constant::Undefined => Some(false),
                 Constant::Ellipsis => Some(true),
                 Constant::Bool(value) => Some(*value),
-                Constant::Int(Int::Small(value)) => Some(*value != 0),
-                Constant::Int(Int::Big { .. }) => Some(true),
+                Constant::Int(Int::Small(value)) | Constant::BigInt(Int::Small(value)) => Some(*value != 0),
+                Constant::Int(Int::Big { .. }) | Constant::BigInt(Int::Big { .. }) => Some(true),
                 Constant::Float(bits) => Some(f64::from_bits(*bits) != 0.0),
                 Constant::Complex { real, imag } => {
                     Some(f64::from_bits(*real) != 0.0 || f64::from_bits(*imag) != 0.0)

@@ -1293,7 +1293,7 @@ options; entries carry a checksum and only units that pass `compiler::verify` ar
 in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables
 it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
 
-Blob format 8 (`compiler::cache`): `b"X2CO"`, the 64-bit magic,
+Blob format 9 (`compiler::cache`): `b"X2CO"`, the 64-bit magic,
 a string table (count; one kind byte per string: `0` ASCII, `1` UTF-8, `2` generalised UTF-8
 with a lone surrogate, bit `0x80` interned by the runtime: names and identifier-like
 constants; `u32` end offsets; the bytes), then the root unit: string indices of `co_name`,
@@ -1304,6 +1304,9 @@ attribute and global site names, call-site keyword-name constants with `NO_INDEX
 positions (one width flag followed by a table of seven-byte relative or twenty-byte
 full-width records), loop headers, the docstring constant, live tops as `u16`); the child
 count; the constants (tag byte and payload; a str constant is a string index); the children.
+Python int and JS BigInt literals have distinct constant tags but the same signed word or
+base-2³² limb payload. The loader materializes the proper immutable primitive once per
+constant pool entry; execution needs only `LOAD_CONST`.
 A `DictShape` constant records indices of earlier string constants, not a process-local shape
 ID. The loader builds its immutable literal template with those exact key objects. Equal
 ordered spellings can share a shape ID without changing Python key identity.

@@ -221,7 +221,6 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     for (id, def) in [
         (Intrinsic::JsNew, &JS_NEW),
         (Intrinsic::JsConstructorResult, &JS_CONSTRUCTOR_RESULT),
-        (Intrinsic::JsBigInt, &JS_BIGINT),
         (Intrinsic::JsReadonly, &JS_READONLY),
         (Intrinsic::JsDeleteProp, &JS_DELETE_PROP),
         (Intrinsic::JsEnumKeys, &JS_ENUM_KEYS),
@@ -719,7 +718,6 @@ fn thrown_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
 // Intrinsics.
 // ---------------------------------------------------------------------------------------
 
-static JS_BIGINT: MethodDef = MethodDef::method("_js_bigint", NativeFn::OneArg(js_bigint));
 static JS_READONLY: MethodDef = MethodDef::method("_js_readonly", NativeFn::NoArgs(js_readonly));
 static JS_NEW: MethodDef = MethodDef::method(
     "_js_new",
@@ -775,10 +773,6 @@ fn is_js_object(value: Value) -> bool {
 
 fn js_readonly(rt: &mut Rt, _: Value) -> PyResult<Value> {
     Err(type_error(rt, "Assignment to constant variable."))
-}
-
-fn js_bigint(rt: &mut Rt, _: Value, integer: Value) -> PyResult<Value> {
-    bigint::from_int(rt, integer)
 }
 
 /// A linked, fixed positional JS constructor that can run in the caller's driver.

@@ -72,7 +72,6 @@
 
 use core::alloc::Layout;
 use core::cell::{Cell, OnceCell};
-use core::fmt::Write;
 use core::marker::PhantomData;
 use core::ptr::{NonNull, null, null_mut};
 use core::slice;
@@ -2252,11 +2251,12 @@ fn unit_constant(
         Constant::Ellipsis => Ok(Value::ELLIPSIS),
         Constant::Undefined => Ok(Value::UNDEFINED),
         Constant::Bool(value) => Ok(Value::from_bool(*value)),
-        Constant::Int(Int::Small(small)) => {
-            Value::int(*small).map_or_else(|| int::from_i64(rt, *small), Ok)
-        }
-        Constant::Int(Int::Big { negative, magnitude }) => {
-            big_int_value(rt, *negative, magnitude.iter().copied())
+        Constant::Int(n) | Constant::BigInt(n) => {
+            let output = integer_output(vm, matches!(constant, Constant::BigInt(_)))?;
+            match n {
+                Int::Small(word) => output.word(&mut vm.rt, i128::from(*word)),
+                Int::Big { negative, magnitude } => output.from_digits(&mut vm.rt, *negative, magnitude.iter().copied()),
+            }
         }
         Constant::Float(bits) => Ok(Value::from_f64(f64::from_bits(*bits))),
         Constant::Complex { real, imag } => {
@@ -3212,11 +3212,12 @@ fn constant_value(
         ConstView::Ellipsis => Ok(Value::ELLIPSIS),
         ConstView::Undefined => Ok(Value::UNDEFINED),
         ConstView::Bool(truth) => Ok(Value::from_bool(truth)),
-        ConstView::Int(small) => Value::int(small).map_or_else(|| int::from_i64(rt, small), Ok),
-        ConstView::BigInt {
-            negative,
-            magnitude,
-        } => big_int_value(rt, negative, magnitude),
+        ConstView::Word { bigint, value } => {
+            integer_output(vm, bigint)?.word(&mut vm.rt, i128::from(value))
+        }
+        ConstView::Limbs { bigint, negative, magnitude } => {
+            integer_output(vm, bigint)?.from_digits(&mut vm.rt, negative, magnitude)
+        }
         ConstView::Float(bits) => Ok(Value::from_f64(f64::from_bits(bits))),
         ConstView::Complex { real, imag } => {
             complex::new(rt, f64::from_bits(real), f64::from_bits(imag))
@@ -3289,25 +3290,18 @@ pub(super) fn class_pattern_pair(
     })
 }
 
-/// An exact int constant too large for `i64`, from its sign and little-endian base-2**32
-/// limbs.
-fn big_int_value(
-    rt: &mut Rt,
-    negative: bool,
-    magnitude: impl ExactSizeIterator<Item = u32> + DoubleEndedIterator,
-) -> PyResult<Value> {
-    let mut digits = String::with_capacity(magnitude.len() * 8 + 1);
-    if negative {
-        digits.push('-');
+/// Resolves the integer constant's primitive type once, at code-object preparation.
+fn integer_output(vm: &mut VmThread, bigint: bool) -> PyResult<int::Output> {
+    if !bigint {
+        return Ok(int::Output::Python);
     }
-    let mut limbs = magnitude.rev();
-    if let Some(top) = limbs.next() {
-        let _ = write!(digits, "{top:x}");
+    let key = &crate::js_runtime::JS_BIGINT_TYPE;
+    if let Some(ty) = vm.registered_type(key) {
+        return Ok(int::Output::Js(ty));
     }
-    for limb in limbs {
-        let _ = write!(digits, "{limb:08x}");
-    }
-    int::from_str_radix(rt, &digits, 16)
+    // A marshalled code object may be read before this interpreter has run JS.
+    crate::js_runtime::ensure_installed(vm)?;
+    crate::js_runtime::registered(&mut vm.rt, key).map(int::Output::Js)
 }
 
 /// An exact tuple of earlier constants.

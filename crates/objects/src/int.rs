@@ -174,8 +174,9 @@ pub enum Output {
 }
 
 impl Output {
+    /// Packs a signed machine integer directly in the chosen representation.
     #[inline]
-    pub(crate) fn word(self, rt: &mut Rt, n: i128) -> PyResult<Value> {
+    pub fn word(self, rt: &mut Rt, n: i128) -> PyResult<Value> {
         match self {
             Self::Python => from_i128(rt, n),
             Self::Js(ty) => allocate_inline(rt, ty, n),
@@ -191,6 +192,23 @@ impl Output {
                 Err(_) => allocate_wide(rt, ty, n),
             },
         }
+    }
+
+    /// Loads a sign and little-endian base-2³² digits from a constant pool. Consume digits
+    /// in place (also from unaligned cache records), without a text round trip.
+    pub fn from_digits(self, rt: &mut Rt, negative: bool, mut digits: impl ExactSizeIterator<Item = u32>) -> PyResult<Value> {
+        let words = digits.len().div_ceil(2);
+        if words <= MEDIUM_LIMBS {
+            return self.fill(rt, negative, words, |out| {
+                for word in &mut *out {
+                    *word = u64::from(digits.next().expect("digit pair"))
+                        | (u64::from(digits.next().unwrap_or(0)) << 32);
+                }
+                words
+            });
+        }
+        let sign = if negative { Sign::Minus } else { Sign::Plus };
+        self.big(rt, Integer::new(sign, digits.collect()))
     }
 
     /// Preserves an operand already in the desired representation. Conversion across the

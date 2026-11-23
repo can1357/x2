@@ -180,6 +180,9 @@ impl Builder<'_> {
         if rt.is_exact(value, BuiltinType::Int) {
             return Some(Constant::Int(int_constant(value)));
         }
+        if int::js_object(value).is_some() {
+            return Some(Constant::BigInt(int_constant(value)));
+        }
         if rt.is_exact(value, BuiltinType::Float) {
             return Some(Constant::Float(value.as_f64().to_bits()));
         }
@@ -272,7 +275,7 @@ impl Builder<'_> {
 
 /// An exact int's canonical [`Int`].
 pub(super) fn int_constant(value: Value) -> Int {
-    if let Some(small) = int::to_i64(value) {
+    if let Some(small) = int::operand_small(value).and_then(|n| i64::try_from(n).ok()) {
         return Int::Small(small);
     }
     let magnitude = Int::from_limbs(&int::with_big(value, |big| big.magnitude().to_u32_digits()));

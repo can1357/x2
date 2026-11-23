@@ -326,8 +326,10 @@ pub enum Constant {
     Undefined,
     /// `True` or `False`.
     Bool(bool),
-    /// An exact integer.
+    /// A Python integer (also used for immediate JS Numbers).
     Int(Int),
+    /// A distinct BigInt primitive, with the same exact sign and digits as `Int`.
+    BigInt(Int),
     /// A float, by bit pattern.
     Float(u64),
     /// A complex number, by the bit patterns of its parts.
@@ -433,8 +435,6 @@ pub enum Intrinsic {
     JsAddDisposable,
     /// Runs a lexical stack's disposers, combining any errors with a pending exception.
     JsDispose,
-    /// Wraps a constant Python integer as a JavaScript BigInt literal.
-    JsBigInt,
     /// Raises a JavaScript TypeError on writing an immutable lexical binding.
     JsReadonly,
     /// Closes a JavaScript iterator when a loop finishes abruptly.

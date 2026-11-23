@@ -201,7 +201,7 @@ fn bigint_constant(text: &str) -> Constant {
             limbs.push(carry as u32);
         }
     }
-    Constant::Int(Int::from_limbs(&limbs))
+    Constant::BigInt(Int::from_limbs(&limbs))
 }
 
 impl<'a> Cx<'a> {
@@ -314,12 +314,7 @@ impl<'a> Cx<'a> {
             return;
         }
         match expr {
-            Expr::BigInt(text, _) => {
-                let integer = self.alloc();
-                self.load_const(integer, bigint_constant(text));
-                self.call_with(Callee::Intrinsic(Intrinsic::JsBigInt), &[integer], dst);
-                self.free_reg(integer);
-            }
+            Expr::BigInt(text, _) => self.load_const(dst, bigint_constant(text)),
             Expr::Regex { pattern, flags, .. } => {
                 let args = self.regs().reserve(2);
                 self.load_str(args, pattern);

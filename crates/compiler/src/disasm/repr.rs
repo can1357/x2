@@ -21,15 +21,17 @@ impl fmt::Display for ConstantRepr<'_> {
             Constant::Ellipsis => f.write_str("Ellipsis"),
             Constant::Undefined => f.write_str("undefined"),
             Constant::Bool(value) => f.write_str(if *value { "True" } else { "False" }),
-            Constant::Int(Int::Small(value)) => write!(f, "{value}"),
-            Constant::Int(Int::Big {
-                negative,
-                magnitude,
-            }) => {
-                if *negative {
-                    f.write_char('-')?;
+            Constant::Int(n) | Constant::BigInt(n) => {
+                match n {
+                    Int::Small(value) => write!(f, "{value}")?,
+                    Int::Big { negative, magnitude } => {
+                        if *negative {
+                            f.write_char('-')?;
+                        }
+                        write!(f, "{}", IntLiteral::Big(magnitude))?;
+                    }
                 }
-                write!(f, "{}", IntLiteral::Big(magnitude))
+                if matches!(self.constant, Constant::BigInt(_)) { f.write_char('n') } else { Ok(()) }
             }
             Constant::Float(bits) => f.write_str(&float_repr(f64::from_bits(*bits))),
             Constant::Complex { real, imag } => {

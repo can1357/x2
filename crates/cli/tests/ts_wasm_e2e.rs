@@ -1970,6 +1970,29 @@ print("ok")
     assert_eq!(out, "ok\n", "{err}");
 }
 
+#[test]
+fn js_bigint_literals_survive_constant_pool_and_marshal_roundtrip() {
+    let s = Scratch::new("bigint-constants");
+    s.write(
+        "values.ts",
+        "export function word() { return 9007199254740993n; }\n\
+         export function wide() { return 0x10000000000000000000000000000000001n; }\n",
+    );
+    let script = s.write("read_values.py", r#"
+from values import word, wide
+import marshal, types
+for fn, expected in ((word, 9007199254740993), (wide, 2**136 + 1)):
+    for code in (fn.__code__, marshal.loads(marshal.dumps(fn.__code__))):
+        rebuilt = types.FunctionType(code, fn.__globals__)
+        value = rebuilt()
+        assert type(value).__name__ == "BigInt" and int(value) == expected
+        assert any(constant is value for constant in code.co_consts)
+print("ok")
+"#);
+    let (out, err) = run_ok(&["--jit=off", "--baseline=off"], &script);
+    assert_eq!(out, "ok\n", "{err}");
+}
+
 const HOT_NUMBERS: &str = r#"
 function crossing(n: number): string {
     let pos = 70368744177660;

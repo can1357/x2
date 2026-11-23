@@ -52,7 +52,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 9;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -608,10 +608,17 @@ pub enum ConstView<'a> {
     Undefined,
     /// `True` or `False`.
     Bool(bool),
-    /// An int that fits `i64`.
-    Int(i64),
-    /// A larger int: its sign and its little-endian base-2**32 limbs.
-    BigInt {
+    /// An integer that fits a machine word.
+    Word {
+        /// Whether this holds a BigInt primitive rather than a Python int.
+        bigint: bool,
+        /// The exact signed value.
+        value: i64,
+    },
+    /// A larger integer: its sign and its little-endian base-2**32 limbs.
+    Limbs {
+        /// Whether this holds a BigInt primitive rather than a Python int.
+        bigint: bool,
         /// Whether it is negative.
         negative: bool,
         /// The limbs of its absolute value.
@@ -906,18 +913,18 @@ impl<'a> UnitView<'a> {
                 ConstView::Ellipsis => Constant::Ellipsis,
                 ConstView::Undefined => Constant::Undefined,
                 ConstView::Bool(value) => Constant::Bool(value),
-                ConstView::Int(value) => Constant::Int(Int::Small(value)),
-                ConstView::BigInt {
+                ConstView::Word { bigint, value } => {
+                    if bigint { Constant::BigInt(Int::Small(value)) } else { Constant::Int(Int::Small(value)) }
+                }
+                ConstView::Limbs {
+                    bigint,
                     negative,
                     magnitude,
                 } => {
                     let limbs: Vec<u32> = magnitude.collect();
                     let magnitude = Int::from_limbs(&limbs);
-                    Constant::Int(if negative {
-                        magnitude.negated()
-                    } else {
-                        magnitude
-                    })
+                    let n = if negative { magnitude.negated() } else { magnitude };
+                    if bigint { Constant::BigInt(n) } else { Constant::Int(n) }
                 }
                 ConstView::Float(bits) => Constant::Float(bits),
                 ConstView::Complex { real, imag } => Constant::Complex { real, imag },
@@ -1466,15 +1473,13 @@ impl Writer {
                 self.u8(2);
                 self.u8(u8::from(*value));
             }
-            Constant::Int(Int::Small(value)) => {
-                self.u8(3);
+            Constant::Int(Int::Small(value)) | Constant::BigInt(Int::Small(value)) => {
+                self.u8(if matches!(constant, Constant::BigInt(_)) { 20 } else { 3 });
                 self.u64(*value as u64);
             }
-            Constant::Int(Int::Big {
-                negative,
-                magnitude,
-            }) => {
-                self.u8(4);
+            Constant::Int(Int::Big { negative, magnitude })
+            | Constant::BigInt(Int::Big { negative, magnitude }) => {
+                self.u8(if matches!(constant, Constant::BigInt(_)) { 21 } else { 4 });
                 self.u8(u8::from(*negative));
                 self.indices(magnitude.iter().copied());
             }
@@ -1546,7 +1551,7 @@ impl Writer {
 }
 
 /// Every [`Intrinsic`], in tag order.
-pub const INTRINSICS: [Intrinsic; 31] = [
+pub const INTRINSICS: [Intrinsic; 30] = [
     Intrinsic::StopAsyncIteration,
     Intrinsic::PrintExpr,
     Intrinsic::TypeVar,
@@ -1573,7 +1578,6 @@ pub const INTRINSICS: [Intrinsic; 31] = [
     Intrinsic::JsImportAsync,
     Intrinsic::JsAddDisposable,
     Intrinsic::JsDispose,
-    Intrinsic::JsBigInt,
     Intrinsic::JsReadonly,
     Intrinsic::JsCloseIterator,
     Intrinsic::JsDirectEval,
@@ -1783,8 +1787,9 @@ impl<'a> Reader<'a> {
             0 => ConstView::None,
             1 => ConstView::Ellipsis,
             2 => ConstView::Bool(self.flag()?),
-            3 => ConstView::Int(self.u64()? as i64),
-            4 => ConstView::BigInt {
+            tag @ (3 | 20) => ConstView::Word { bigint: tag == 20, value: self.u64()? as i64 },
+            tag @ (4 | 21) => ConstView::Limbs {
+                bigint: tag == 21,
                 negative: self.flag()?,
                 magnitude: self.records()?,
             },
