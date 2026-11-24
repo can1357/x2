@@ -1815,8 +1815,10 @@ intrinsic or typed entry after guarding both definitions and the receiver conven
 Callable expandos and replaced methods keep the ordinary lookup path.
 
 Constructor static data reads guard the class identity and version; a staticmethod or
-classmethod wrapper reloads its callable field. Method loads additionally guard the
-callee and its `this` convention. JS RegExp literals use an allocating typed entry with
+classmethod wrapper reloads its callable field. A method load from that specific wrapper
+guards an exact function by identity and its current code/version, so an inlined call
+can address the function's closure cells directly; their contents are still live.
+Other method loads guard the callee's `this` convention. JS RegExp literals use an allocating typed entry with
 a constant recipe, not a constructor call. String trim, case conversion, indexing, slice
 and `padStart` have boxed typed entries for their common arities; they declare callbacks
 because borrowed receivers and arguments may run JS coercions.

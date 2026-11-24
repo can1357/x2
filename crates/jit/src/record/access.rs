@@ -1536,6 +1536,14 @@ pub(super) fn js_class_static(rec: &mut Recorder, insn: &Insn, name: Gc<Str>, me
         }
     };
     let value = if method {
+        // The class proof pins one particular wrapper, not one wrapper per receiver.
+        // Guard its mutable payload directly so an inlined method can address its
+        // own closure cells instead of walking func.closure on every invocation.
+        let value = if !value.is_const() && Gc::<vm::function::Function>::exact(observed).is_some() {
+            calls::guard_identity(rec, value, observed)?
+        } else {
+            value
+        };
         let callee = super::js::guard_method_callee(rec, value, observed)?;
         let this = if vm::js_runtime::binds_receiver(observed) { class } else { rec.kval(Value::NO_SELF)? };
         rec.set(insn.a + 2, this);
