@@ -766,8 +766,11 @@ impl AnyGen {
         matches!(self.js_await_flag(), Some(YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM))
     }
 
+    #[inline]
     fn suspension_instruction(self) -> (u8, usize, usize) {
-        let at = self.func().code().at(self.yield_pc());
+        // SAFETY: the image's linked frame function holds its execution entry,
+        // and yield_pc is an instruction offset in that function (as on resume).
+        let at = unsafe { frame_function(self.func.get()).entry().add(self.yield_pc() as usize) };
         // SAFETY: `yield_pc` is an instruction start in this code (a `YIELD`, or the
         // instruction of a synthetic suspension, `GenCore::suspend_at`), possibly
         // WIDE-prefixed, and the verifier guarantees the core word follows a prefix.
@@ -995,6 +998,24 @@ unsafe fn push_frame(
     sent: Option<Value>,
     leaf: bool,
 ) {
+    // SAFETY: `base` has room for the verified frame header.
+    unsafe {
+        base.offset(CALLER_BASE_SLOT).write(CallerBase::new_unchecked(caller).to_value());
+        base.offset(RET_SLOT).write(ret.to_value());
+        base.offset(INFO_SLOT).write(info.to_value());
+        activate_image(vm, object, base, sent, leaf);
+    }
+}
+
+/// Activate a resumable in an already linked GEN frame. A direct job handoff
+/// replaces its callee, but keeps its base, native caller, return PC and flags.
+///
+/// # Safety
+/// As for `push_frame`, with the three linkage words already initialized.
+#[inline(always)]
+unsafe fn activate_image(
+    vm: &mut VmThread, object: AnyGen, base: *mut Value, sent: Option<Value>, leaf: bool,
+) {
     let nslots = object.nslots();
     // Image slots at or above `image_top` are `None` and dead: a fresh object's top is
     // `nslots`, a suspended one's the YIELD's live top (`suspend`), raised by `set_slot`. Only
@@ -1015,12 +1036,7 @@ unsafe fn push_frame(
         {
             base.add(object.send_slot() as usize).write(sent);
         }
-        // Stack addresses are below 2**47.
-        base.offset(CALLER_BASE_SLOT)
-            .write(CallerBase::new_unchecked(caller).to_value());
-        base.offset(RET_SLOT).write(ret.to_value());
         base.offset(FUNC_SLOT).write(object.func.get());
-        base.offset(INFO_SLOT).write(info.to_value());
         vm.push_handled(object.exc());
         frame::note_top(&mut vm.rt.th, base.add(nslots));
     }
@@ -3282,20 +3298,8 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
     let base = st.base;
     // SAFETY: caller contract: `st.th` is the running thread.
     let chain = !unsafe { crate::record::recording(st) };
-    // SAFETY: caller contract: the header words and the saved word are intact.
-    let (driver, caller, ret) = unsafe {
-        (
-            base.sub(JOB_DRIVER_SLOT).read(),
-            CallerBase::from_value(frame::header(base, CALLER_BASE_SLOT)).base(),
-            FrameRet::from_value(frame::header(base, RET_SLOT)),
-        )
-    };
-    // SAFETY: as above: the native caller's frame is the innermost one again, at the
-    // instruction it published.
-    unsafe {
-        (*st.th).base = caller;
-        (*st.th).pc = ret.pc();
-    }
+    // SAFETY: caller contract: this job frame's saved driver is still live.
+    let driver = unsafe { base.sub(JOB_DRIVER_SLOT).read() };
     // SAFETY: as above.
     let vm = unsafe { VmThread::from_thread(st.th) };
     let room = (chain && !vm.tracing_active())
@@ -3310,29 +3314,48 @@ unsafe fn leave_job(st: &mut St, object: AnyGen, end: StepEnd, yielded: Option<(
     let next = if let Some(next) = handoff {
         next
     } else {
-        // The popped frame and its saved word are dead to a collection. Only the general
-        // completion path can collect: keep the driver and result rooted there (G1).
+        // Only this path can allocate or enter user code. Publish the caller and
+        // root the popped frame's driver and result before running it. A direct
+        // handoff instead retains its linkage without loading or publishing it.
+        // SAFETY: the job frame header remains intact until a collection or reentry.
+        let (caller, ret) = unsafe {
+            let caller = CallerBase::from_value(frame::header(base, CALLER_BASE_SLOT)).base();
+            let ret = FrameRet::from_value(frame::header(base, RET_SLOT));
+            vm.rt.th.base = caller;
+            vm.rt.th.pc = ret.pc();
+            (caller, ret)
+        };
         match rooted(vm, 2, |vm, slots| {
             slots.set(0, driver);
             slots.set(1, value);
             crate::js_runtime::asyncfn::job_left(vm, driver, object, end, room)
         }) {
-            Ok(Some(next)) => next,
+            Ok(Some(next)) => {
+                // This path can reenter or collect with the caller published.
+                // The vacant stack area may have been reused or cleared.
+                let info = FrameInfo::new_unchecked(0, frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER, 0);
+                // SAFETY: this persistent job frame has room for its header.
+                unsafe {
+                    base.offset(CALLER_BASE_SLOT).write(CallerBase::new_unchecked(caller).to_value());
+                    base.offset(RET_SLOT).write(ret.to_value());
+                    base.offset(INFO_SLOT).write(info.to_value());
+                }
+                next
+            }
             Ok(None) => return Ctl::Exit(Value::NONE.to_bits()),
             Err(_) => return Ctl::Exit(Value::ERR.to_bits()),
         }
     };
     // SAFETY: `job_left` checked that the frame fits `room` above `base` and the recursion
     // limit (as did a direct handoff), and nothing ran since. The object is suspended
-    // or created with `None` sent. `ret` and `caller` are the
-    // driver's native caller, as for every frame of this activation.
+    // or created with `None` sent. The linkage names the same native caller
+    // throughout this activation.
     unsafe {
         let counted = frame::push_depth(&mut *st.th);
         debug_assert!(counted, "the job driver checked the recursion depth");
         let vm = VmThread::from_thread(st.th);
         base.sub(JOB_DRIVER_SLOT).write(next.driver);
-        let info = FrameInfo::new_unchecked(0, frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER, 0);
-        push_frame(vm, next.object, base, caller, ret, info, Some(next.sent), false);
+        activate_image(vm, next.object, base, Some(next.sent), false);
         let function = frame_function(next.object.func.get());
         st.base = base;
         st.kbase = function.kbase();

@@ -115,6 +115,14 @@ pub struct Native {
 }
 
 impl Native {
+    /// The Rust payload's identity, or `None` before its operations were published.
+    #[inline]
+    pub fn payload_type(&self) -> Option<TypeId> {
+        // SAFETY: a non-null operations pointer names the initialized payload's static table.
+        unsafe { self.operations.get().as_ref() }.map(|ops| ops.type_id)
+    }
+
+    #[inline]
     const fn payload(&self) -> *mut u8 {
         ptr::from_ref(self)
             .cast_mut()
@@ -278,15 +286,7 @@ fn alloc_payload<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResu
 
 fn typed<T: NativeObject>(value: &Value) -> Option<Gc<Native>> {
     let object = Gc::<Native>::downcast(*value)?;
-    let operations = object.operations.get();
-    if operations.is_null() {
-        return None;
-    }
-    // SAFETY: the published operations table is static and belongs to initialized storage.
-    if unsafe { (*operations).type_id } != TypeId::of::<T>() {
-        return None;
-    }
-    Some(object)
+    (object.payload_type() == Some(TypeId::of::<T>())).then_some(object)
 }
 
 /// Returns an inline T only when the storage family and Rust payload type both match.

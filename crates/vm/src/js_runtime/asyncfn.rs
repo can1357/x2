@@ -34,7 +34,7 @@ use objects::list::{self, List};
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Raised, Rt, SigArg, SigEffects,
-    SigRet, Slot, TypeFlags, attribute, attrs,
+    SigRet, Slot, TypeFlags, attribute,
     call, container, descr, instance, mro, number, tuple, typeops,
 };
 
@@ -112,7 +112,8 @@ const PY_VIEW: i64 = 4;
 /// awaiting frame, which gets the outcome from a job as if it awaited a promise settled with
 /// it (`promise::deliver_await`), with no promise made.
 const DIRECT: i64 = 8;
-/// An idle native `next()` whose only consumer can resume with the raw yielded item.
+/// An idle native `next()` whose consumer has a raw-item continuation. Whether
+/// that continuation may run is decided at settlement, not when issuing `next`.
 const PROJECT_ITEM: i64 = 16;
 
 /// The carried value of a `JsReturnSignal`.
@@ -173,6 +174,10 @@ pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
             },
             &[base],
         )?;
+        if core::ptr::eq(key, &JS_ASYNC_GENERATOR_TYPE) {
+            // new_type appends the expando slot to our private fields.
+            debug_assert_eq!(ty.layout().dict_field, AG_FIELDS);
+        }
         vm.register_type(key, ty);
     }
     for (id, def) in [
@@ -363,17 +368,15 @@ fn after_resumption(
 /// promise, the same job), and serving it is the returned tail call. Any other async
 /// iterator is stepped by [`async_next`] and the result awaited.
 fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool) -> PyResult<Tail> {
-    let exact = exact_async_generator(&vm.rt, iterator);
-    let native = exact || is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE);
-    if exact {
+    if let Some(fields) = plain_generator_fields(&vm.rt, iterator) {
         let mut kind = NEXT | DIRECT;
-        if project && idle_raw_generator(&vm.rt, iterator).is_some() && can_project_request(vm) {
+        if project && idle_raw_fields(fields).is_some() {
             kind |= PROJECT_ITEM;
         }
         push_request(&mut vm.rt, iterator, kind, Value::UNDEFINED, driver)?;
         return Ok(idle(&vm.rt, iterator).then_some(iterator));
     }
-    let result = if native {
+    let result = if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
         call_iterator_next(vm, iterator, None)?
     } else {
         async_next(vm, iterator, None)?
@@ -386,9 +389,16 @@ fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool
 }
 
 /// Only a pristine wrapper can bypass lookup of a potentially shadowed iterator method.
-fn exact_async_generator(rt: &Rt, value: Value) -> bool {
-    value.is_obj() && super::type_rt(rt, &JS_ASYNC_GENERATOR_TYPE) == Some(rt.type_of(value))
-        && attrs::existing_dict(rt, value).is_none()
+#[inline]
+fn plain_generator_fields(rt: &Rt, value: Value) -> Option<objects::layout::Fields> {
+    let wrapper = Gc::<instance::Instance>::downcast(value)?;
+    if super::type_rt(rt, &JS_ASYNC_GENERATOR_TYPE)?.as_ptr() != wrapper.ty().as_ptr() {
+        return None;
+    }
+    let fields = wrapper.fields();
+    // This exact Instance has the expando field immediately after its private
+    // fields. A materialized dictionary (even an empty one) keeps ordinary lookup.
+    fields.get(usize::from(AG_FIELDS)).is_unbound().then_some(fields)
 }
 
 #[inline]
@@ -731,7 +741,7 @@ pub(super) fn async_next(
     iterator: Value,
     received: Option<Value>,
 ) -> PyResult<Value> {
-    if exact_async_generator(&vm.rt, iterator) {
+    if plain_generator_fields(&vm.rt, iterator).is_some() {
         return enqueue(&mut vm.rt, iterator, NEXT, received.unwrap_or(Value::UNDEFINED));
     }
     if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
@@ -801,7 +811,7 @@ pub(super) fn async_abrupt(vm: &mut VmThread, iterator: Value, exception: Value)
     } else {
         unwrap_reason(&mut vm.rt, exception)?
     };
-    if exact_async_generator(&vm.rt, iterator) {
+    if plain_generator_fields(&vm.rt, iterator).is_some() {
         let kind = if returning { RETURN } else { THROW };
         return enqueue(&mut vm.rt, iterator, kind, value);
     }
@@ -1728,8 +1738,7 @@ unsafe fn enter_projected_next_call(
     let vm = unsafe { VmThread::from_thread_ref(st.th) };
     // SAFETY: the generic handler's recording state may be inspected.
     if unsafe { crate::record::recording(st) }
-        || !exact_async_generator(&vm.rt, receiver)
-        || idle_raw_generator(&vm.rt, receiver).is_none()
+        || plain_generator_fields(&vm.rt, receiver).and_then(idle_raw_fields).is_none()
         || !can_project_request(vm)
     {
         return false;
@@ -1931,10 +1940,11 @@ pub(crate) fn job_resumption(rt: &Rt, job: &Job) -> Option<JobResumption> {
 /// A scheduler driver's suspended frame, if one can be resumed without calling user code.
 fn suspended_driver(rt: &Rt, driver: Value) -> Option<AnyGen> {
     let object = if is_js_instance(rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
-        if state(rt, driver) != EXEC {
+        let fields = rt.fields(driver)?;
+        if fields.len() < AG_FIELDS as usize || fields.get(STATE as usize) != Value::int(EXEC).expect("small state") {
             return None;
         }
-        AnyGen::downcast(instance::field(rt, driver, AG))?
+        AnyGen::downcast(fields.get(AG as usize))?
     } else if promise::is_promise(rt, driver) {
         AnyGen::downcast(promise::driven(rt, driver))
             .filter(|object| object.kind() != GenKind::AsyncGenerator)?
@@ -2018,17 +2028,15 @@ pub(crate) fn handoff_yield(
     let rt = &vm.rt;
     match flag {
         YIELD_JS_AWAIT_NEXT | YIELD_JS_AWAIT_NEXT_ITEM | YIELD_JS_AWAIT_CALL_ITEM => {
-            if !exact_async_generator(rt, value) {
-                return None;
-            }
-            let fields = rt.fields(value)?;
+            let fields = plain_generator_fields(rt, value)?;
             let (producer, state) = idle_raw_fields(fields)?;
             if producer.nslots() + FRAME_HEADER_SLOTS > room {
                 return None;
             }
-            // As in request_next: even when projection is unavailable the native request
-            // runs synchronously. Its consumer then receives the ordinary boxed result.
-            let project = flag != YIELD_JS_AWAIT_NEXT && can_project_request(vm);
+            // Starting a DIRECT request is synchronous either way. PROJECT_ITEM
+            // describes its consumer, not permission to run a job. Sample the live
+            // queues and then descriptor at delivery, after the producer has run.
+            let project = flag != YIELD_JS_AWAIT_NEXT;
             let kind = NEXT | DIRECT | if project { PROJECT_ITEM } else { 0 };
             let sent = if state == START { Value::NONE } else { Value::UNDEFINED };
             write_front(rt, fields, Value::int(kind).expect("small request kind"), Value::UNDEFINED, driver);
@@ -2036,11 +2044,12 @@ pub(crate) fn handoff_yield(
             host::handoff_stack_target(vm, value);
             Some(JobResumption { driver: value, object: producer, sent, skip_unpack: false })
         }
-        YIELD_VALUE if object.kind() == GenKind::AsyncGenerator && super::is_primitive(value) => {
+        // resume_primitive_yield already proved both facts for its adjacent value YIELD.
+        YIELD_VALUE if elided_await || (object.kind() == GenKind::AsyncGenerator && super::is_primitive(value)) => {
             // Only wrappers drive raw async generators here. Another pending request
             // must be drained before the consumer runs, so leave it to settle_resumed.
             let projected = Value::int(NEXT | DIRECT | PROJECT_ITEM).expect("small request kind");
-            let fields = rt.fields(driver)?;
+            let fields = Gc::<instance::Instance>::downcast(driver)?.fields();
             if fields.len() < AG_FIELDS as usize || fields.get(FRONT_KIND as usize) != projected
                 || !fields.get(BACK as usize).is_unbound()
             {

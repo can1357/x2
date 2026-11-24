@@ -23,7 +23,7 @@ use objects::typeobj::Type;
 use objects::{Gc, PyResult, Rt};
 
 use super::buffers::{
-    ElemKind, JsTypedArray, array_buffer, builtin_prototype,
+    ElemKind, JsArrayBuffer, JsDataView, JsTypedArray, array_buffer, builtin_prototype,
     construct_builtin, data_view, is_builtin_instance, typed_array as payload,
 };
 use super::ops_helpers::{
@@ -219,8 +219,13 @@ fn exact_named(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Value) -
 /// Whether `value` is a typed array, `ArrayBuffer`/`SharedArrayBuffer` or `DataView` of any
 /// class. Named and symbol-keyed own properties on these objects take the JS descriptor
 /// protocol even when their payload also supports native or Python attribute lookups.
+#[inline]
 pub fn is_buffer_family(value: Value) -> bool {
-    payload(&value).is_some() || array_buffer(&value).is_some() || data_view(&value).is_some()
+    use core::any::TypeId;
+    let Some(id) = Gc::<objects::native::Native>::downcast(value).and_then(|obj| obj.payload_type()) else {
+        return false;
+    };
+    id == TypeId::of::<JsTypedArray>() || id == TypeId::of::<JsArrayBuffer>() || id == TypeId::of::<JsDataView>()
 }
 
 /// Outer `None` means not a buffer/view; inner `None` means no payload dictionary.

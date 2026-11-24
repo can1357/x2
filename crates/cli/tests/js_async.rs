@@ -173,6 +173,38 @@ consume();
     }
 }
 
+/// Reuse an explicit-next handoff site, then switch to a shadowing method and
+/// back. A posted job midway through the producer must precede its consumer.
+#[test]
+fn projected_next_rechecks_own_method_and_delivery_queue() {
+    let dir = Scratch::new("projected_next_guards");
+    let script = dir.write("main.js", r#"
+const order = [];
+async function* source() {
+    for (let i = 0; i < 100; i++) {
+        if (i === 40) queueMicrotask(() => order.push("queued"));
+        yield i;
+    }
+}
+async function run() {
+    const it = source();
+    let sum = 0;
+    for (let i = 0; i < 101; i++) {
+        if (i === 64) it.next = async () => ({value: 500, done: false});
+        if (i === 65) delete it.next;
+        const n = (await it.next()).value;
+        if (n === 40) order.push("delivered");
+        sum += n;
+    }
+    console.log(sum, order.join(","));
+}
+run();
+"#);
+    for flags in [&["--jit=off", "--baseline=off"][..], &["--baseline=always"][..]] {
+        expect(flags, &script, 0, "5450 queued,delivered\n");
+    }
+}
+
 // Explicit `.then` calls observe the patch; primitive yields must not call it.
 #[test]
 fn async_generator_yield_with_patched_promise_prototype() {

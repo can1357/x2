@@ -1078,6 +1078,10 @@ the consumer's delivery would be the next job. Pending work, observable promise
 operations, tracing, and frames that do not fit retain the general scheduling
 path. An elided implicit await can execute its adjacent value yield directly;
 suspension still uses the value yield's resume PC, live slots, and send slot.
+The request records whether the consumer has a projected continuation, not whether
+it may run immediately. Delivery checks the live scheduler state after the producer
+has run. A direct handoff retains the persistent frame's native caller, return PC
+and flags; the allocating fallback republishes the caller and rebuilds that linkage.
 
 The trace recorder uses the same canonical marker decoder and checks the exact
 builtin identity before typed lowering. A marked call ends the trace before the
