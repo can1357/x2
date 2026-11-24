@@ -15,7 +15,7 @@ use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Exc, Gc, Name, PyResult, Rt, Slot, attribute, attrs, call, container, float, int,
+    BuiltinType, Exc, Gc, Name, PyResult, Rt, Slot, attribute, attrs, call, container, float, instance, int,
     mro, repr,
 };
 
@@ -1403,6 +1403,22 @@ pub fn get_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     get_ordinary_prop(rt, obj, key)
 }
 
+/// An unshadowed inline field below the JS exotic-object hooks. Defining an own
+/// descriptor materializes the instance dict and retires its inline values.
+fn inline_class_field(rt: &Rt, obj: Value, name: Gc<Str>) -> Option<Value> {
+    let ty = Gc::<instance::Instance>::downcast(obj)?.ty();
+    if !super::class_prototype::is_js_class(ty) {
+        return None;
+    }
+    string::hash(rt, name);
+    let index = attrs::key_index(ty, name)?;
+    let value = instance::inline_value(obj, index as u32)?;
+    (attribute::uses_generic_getattribute(rt, ty)
+        && !super::class_prototype::reparented(rt, ty)
+        && mro::lookup_cached(rt, ty, name).is_none())
+        .then_some(value)
+}
+
 /// Ordinary `[[Get]]` of a non-symbol key, below the typed-array hook (which falls back
 /// here, so this must never call back into it).
 pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
@@ -1470,6 +1486,11 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
         {
             return Ok(unit);
         }
+    }
+    if let Some(name) = text
+        && let Some(value) = inline_class_field(rt, obj, name)
+    {
+        return Ok(unbind_js_method(rt, obj, value));
     }
     if bigint::integer(obj).is_some() {
         let proto = bigint::prototype(rt);

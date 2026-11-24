@@ -1651,6 +1651,10 @@ across the hierarchy. With no statically named fields the reservation is at leas
 Computed keys still take their actual insertion order; exhausting the slots materialises the
 dictionary.
 
+An ordinary JS property read can use a live inline field without a bytecode cache, including
+reads from native code. This requires generic `__getattribute__`, an unchanged prototype chain
+(no reparenting), and no class member of that name. A materialised instance uses normal lookup.
+
 **Writes** (`attrs::generic_setattr`, no data descriptor): the name's index `i` in the
 shared keys (appending it when absent and fewer than `K` keys exist):
 - slot `i` set: overwrite in place;
