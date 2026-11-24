@@ -28,9 +28,10 @@ code that the host drives, not a JS socket API.
    released, delivered on a later loop turn; `node:dns` has `lookup` and its promise form,
    not the c-ares resolver.
 4. `node:http` parses message heads natively (`internal:net` `parseHead`, llhttp's
-   strictness for methods, tokens, header values, line ends and the 16 KiB head limit) and
-   frames bodies in TypeScript (Content-Length, chunked with extensions and trailers, read
-   until close). The rest follows Node's `_http_*.js` at v26: header order and framing
+   strictness for methods, tokens, header values, line ends and the 16 KiB head limit).
+   The native pass returns the raw header pairs, content length, and framing flags from
+   **all** fields. TypeScript consumes the body (fixed length, chunks with extensions and
+   trailers, or until close). The rest follows Node's `_http_*.js` at v26: header order and framing
    choices, keep-alive and `Agent` pooling, `globalAgent` with keep-alive, pipelining,
    server timeouts and error responses.
 5. `node:stream` ports Node's stream state machines (`Readable`, `Writable`, `Duplex`,

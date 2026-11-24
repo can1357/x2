@@ -84,31 +84,10 @@ const kState = Symbol("kState");
 // Validation (lib/_http_common.js, lib/_http_outgoing.js).
 // ---------------------------------------------------------------------------------------
 
-// Valid RFC 7230 tchar table (ASCII 0..127): ^_`a-zA-Z-0-9!#$%&'*+.|~
-const tokenChars = new Uint8Array(128);
-for (let c = 0; c < 128; c++) {
-	if (
-		(c >= 97 && c <= 122) ||
-		(c >= 65 && c <= 90) ||
-		(c >= 48 && c <= 57) ||
-		c === 33 || c === 35 || c === 36 || c === 37 || c === 38 || c === 39 || c === 42 ||
-		c === 43 || c === 45 || c === 46 || c === 94 || c === 95 || c === 96 || c === 124 || c === 126
-	) {
-		tokenChars[c] = 1;
-	}
-}
+const checkIsHttpToken = native.isHttpToken;
 
-function checkIsHttpToken(value: string): boolean {
-	const len = value.length;
-	if (len === 0) return false;
-	for (let i = 0; i < len; i++) {
-		const c = value.charCodeAt(i);
-		if (c >= 128 || tokenChars[c] === 0) return false;
-	}
-	return true;
-}
-
-function checkInvalidHeaderChar(value: string): boolean {
+function checkInvalidHeaderChar(value: Dynamic): boolean {
+	if (typeof value === "string") return !native.isHttpFieldValue(value);
 	const len = value.length;
 	for (let i = 0; i < len; i++) {
 		const c = value.charCodeAt(i);
@@ -124,34 +103,6 @@ function hasInvalidPathChar(value: string): boolean {
 		if (c < 0x21 || c > 0xff) return true;
 	}
 	return false;
-}
-
-function parseContentLength(value: string): number {
-	const len = value.length;
-	let i = 0;
-	while (i < len) {
-		const c = value.charCodeAt(i);
-		if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) i++;
-		else break;
-	}
-	const start = i;
-	let n = 0;
-	while (i < len) {
-		const c = value.charCodeAt(i);
-		if (c >= 48 && c <= 57) {
-			n = n * 10 + (c - 48);
-			i++;
-		} else {
-			break;
-		}
-	}
-	if (i === start) return -1;
-	while (i < len) {
-		const c = value.charCodeAt(i);
-		if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) i++;
-		else return -1;
-	}
-	return n;
 }
 
 export function validateHeaderName(name: unknown, label = "Header name"): void {
@@ -216,6 +167,10 @@ const headErrors: [string, string][] = [
 	["HPE_INVALID_HEADER_TOKEN", "Invalid header value char"],
 	["HPE_HEADER_OVERFLOW", "Header overflow"],
 	["HPE_CR_EXPECTED", "Missing expected CR after header value"],
+	["HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length"],
+	["HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length"],
+	["HPE_UNEXPECTED_CONTENT_LENGTH", "Transfer-Encoding can't be present with Content-Length"],
+	["HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`"],
 ];
 
 function parseError(code: string, reason: string): Dynamic {
@@ -505,81 +460,19 @@ function parserHeadersComplete(parser: HTTPParser, parsed: Dynamic[]): Dynamic {
 	const versionMajor = parsed[1];
 	const versionMinor = parsed[2];
 	const response = parser.response;
-	const raw = parsed.slice(5);
-	let chunked = false;
-	let hasTE = false;
-	let contentLength = -1;
-	let close = false;
-	let keepAlive = false;
-	let connectionUpgrade = false;
-	let upgradeHeader = false;
-	let hasHost = false;
-	let expect = false;
-	for (let i = 0; i < raw.length; i += 2) {
-		const name: string = raw[i];
-		const length = name.length;
-		if (length !== 4 && length !== 6 && length !== 7 && length !== 10 && length !== 14 && length !== 17) continue;
-		const lower = name.toLowerCase();
-		const value: string = raw[i + 1];
-		switch (lower) {
-			case "host":
-				hasHost = true;
-				break;
-			case "expect":
-				expect = true;
-				break;
-			case "upgrade":
-				upgradeHeader = true;
-				break;
-			case "connection": {
-				if (value === "keep-alive" || value === "Keep-Alive") {
-					keepAlive = true;
-				} else if (value === "close" || value === "Close") {
-					close = true;
-				} else {
-					for (const token of value.split(",")) {
-						const t = token.trim().toLowerCase();
-						if (t === "close") close = true;
-						else if (t === "keep-alive") keepAlive = true;
-						else if (t === "upgrade") connectionUpgrade = true;
-					}
-				}
-				break;
-			}
-			case "content-length": {
-				const n = parseContentLength(value);
-				if (n < 0) return parseError("HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
-				if (contentLength !== -1 && contentLength !== n) return parseError("HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length");
-				contentLength = n;
-				break;
-			}
-			case "transfer-encoding": {
-				hasTE = true;
-				if (value === "chunked") {
-					chunked = true;
-				} else {
-					const tokens = value.split(",");
-					chunked = tokens[tokens.length - 1].trim().toLowerCase() === "chunked";
-				}
-				break;
-			}
-		}
-	}
-	if (hasTE && contentLength !== -1 && !response) {
-		return parseError("HPE_UNEXPECTED_CONTENT_LENGTH", "Transfer-Encoding can't be present with Content-Length");
-	}
-	if (hasTE && !chunked && !response) return parseError("HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`");
+	const raw: string[] = parsed[5];
+	const flags: number = parsed[6];
+	const contentLength: number = parsed[7];
 	let method: string | null = null;
 	if (!response) {
 		method = parsed[3];
 		if (knownMethods[method as string] !== true) return parseError("HPE_INVALID_METHOD", "Invalid method encountered");
 	}
 	const status: number = response ? parsed[3] : 0;
-	const bodiless = response && (status === 204 || status === 304 || (status >= 100 && status < 200));
-	// A response with a body but no framing is read until close (llhttp's `message_needs_eof`;
-	// like llhttp, decided before the hook can skip the body of a HEAD response).
-	const eofBody = response && !bodiless && !chunked && contentLength === -1;
-	const shouldKeepAlive = !eofBody && (versionMajor > 1 || (versionMajor === 1 && versionMinor >= 1) ? !close : keepAlive && !close);
+	// See `Framing::finish` in `net_native.rs`.
+	const chunked = (flags & 1) !== 0;
+	const shouldKeepAlive = (flags & 2) !== 0;
+	const bodiless = (flags & 32) !== 0;
 	parser.shouldKeepAlive = shouldKeepAlive;
 	const action = parser.hooks.onHeadersComplete({
 		versionMajor,
@@ -590,10 +483,10 @@ function parserHeadersComplete(parser: HTTPParser, parsed: Dynamic[]): Dynamic {
 		statusMessage: response ? parsed[4] : "",
 		rawHeaders: raw,
 		headersCount: Math.min(raw.length, parser.maxHeaderPairs),
-		upgrade: (upgradeHeader && connectionUpgrade) || method === "CONNECT",
+		upgrade: (flags & 4) !== 0 || method === "CONNECT",
 		shouldKeepAlive,
-		hasHost,
-		expect,
+		hasHost: (flags & 8) !== 0,
+		expect: (flags & 16) !== 0,
 	});
 	if (action === UPGRADE) {
 		parser.state = DEAD;

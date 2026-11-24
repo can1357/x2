@@ -77,6 +77,13 @@ const kCapture: Dynamic = SymbolCtor === undefined ? new SymbolKey("kCapture") :
 
 let defaultMaxListeners = 10;
 
+const apply = Reflect.apply;
+
+function emitTo(emitter: EventEmitter, listener: Listener, type: EventName, args: Dynamic[]): void {
+	const result = apply(listener, emitter, args);
+	if (result !== undefined && result !== null && emitter[kCapture]) addCatch(emitter, result, type, args);
+}
+
 /** `process.nextTick` once node:process is loaded, the microtask queue otherwise. */
 function nextTick(fn: Listener, ...args: Dynamic[]): void {
 	const proc = (globalThis as Dynamic).process;
@@ -202,38 +209,22 @@ export class EventEmitter {
 	}
 
 	/** Synchronously calls each of the listeners registered for the event. */
-	emit(type: EventName, a1?: Dynamic, a2?: Dynamic): boolean {
+	emit(type: EventName, ...args: Dynamic[]): boolean {
 		const events = this._events;
-		const argc = arguments.length - 1;
 		if (type === "error") {
-			let doError = true;
-			if (events !== undefined) {
-				if (events[kErrorMonitor] !== undefined) {
-					if (argc <= 0) this.emit(kErrorMonitor);
-					else if (argc === 1) this.emit(kErrorMonitor, a1);
-					else if (argc === 2) this.emit(kErrorMonitor, a1, a2);
-					else {
-						const rest: Dynamic[] = [kErrorMonitor];
-						for (let i = 1; i < arguments.length; i++) rest.push(arguments[i]);
-						this.emit.apply(this, rest as Dynamic);
-					}
-				}
-				doError = events.error === undefined;
-			}
-			if (doError) {
-				const er: Dynamic = argc > 0 ? a1 : undefined;
-				if (er instanceof Error) {
-					throw er; // Unhandled 'error' event
-				}
-				let stringifiedEr: Dynamic;
+			if (events !== undefined && events[kErrorMonitor] !== undefined) this.emit(kErrorMonitor, ...args);
+			if (events === undefined || events.error === undefined) {
+				const er = args[0];
+				if (er instanceof Error) throw er;
+				let message: Dynamic;
 				try {
-					stringifiedEr = inspect(er);
+					message = inspect(er);
 				} catch {
-					stringifiedEr = er;
+					message = er;
 				}
-				const err: Dynamic = unhandledError(stringifiedEr);
+				const err: Dynamic = unhandledError(message);
 				err.context = er;
-				throw err; // Unhandled 'error' event
+				throw err;
 			}
 		} else if (events === undefined) {
 			return false;
@@ -241,50 +232,17 @@ export class EventEmitter {
 
 		const handler = events[type as Dynamic];
 		if (handler === undefined) return false;
-		const capture = this[kCapture];
 		if (typeof handler === "function") {
-			let result: Dynamic;
-			if (argc === 0) {
-				result = handler.call(this);
-				if (capture && result !== undefined && result !== null) addCatch(this, result, type, []);
-			} else if (argc === 1) {
-				result = handler.call(this, a1);
-				if (capture && result !== undefined && result !== null) addCatch(this, result, type, [a1]);
-			} else if (argc === 2) {
-				result = handler.call(this, a1, a2);
-				if (capture && result !== undefined && result !== null) addCatch(this, result, type, [a1, a2]);
-			} else {
-				const args: Dynamic[] = [];
-				for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
-				result = handler.apply(this, args);
-				if (capture && result !== undefined && result !== null) addCatch(this, result, type, args);
-			}
+			emitTo(this, handler, type, args);
+		} else if (handler.length === 2) {
+			// A callback can remove or replace the other listener while this emit is running.
+			const first = handler[0];
+			const second = handler[1];
+			emitTo(this, first, type, args);
+			emitTo(this, second, type, args);
 		} else {
-			// Listeners added or removed while emitting do not affect this emit.
 			const listeners = handler.slice();
-			const len = listeners.length;
-			let args: Dynamic[] | null = null;
-			if (argc > 2) {
-				args = [];
-				for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
-			}
-			for (let i = 0; i < len; ++i) {
-				const fn = listeners[i];
-				let result: Dynamic;
-				if (argc === 0) {
-					result = fn.call(this);
-					if (capture && result !== undefined && result !== null) addCatch(this, result, type, []);
-				} else if (argc === 1) {
-					result = fn.call(this, a1);
-					if (capture && result !== undefined && result !== null) addCatch(this, result, type, [a1]);
-				} else if (argc === 2) {
-					result = fn.call(this, a1, a2);
-					if (capture && result !== undefined && result !== null) addCatch(this, result, type, [a1, a2]);
-				} else {
-					result = fn.apply(this, args);
-					if (capture && result !== undefined && result !== null) addCatch(this, result, type, args as Dynamic[]);
-				}
-			}
+			for (let i = 0; i < listeners.length; i++) emitTo(this, listeners[i], type, args);
 		}
 		return true;
 	}
@@ -449,7 +407,7 @@ function onceWrap(target: EventEmitter, type: EventName, listener: Listener): Li
 		if (!fired) {
 			target.removeListener(type, wrapped);
 			fired = true;
-			return listener.apply(target, args);
+			return apply(listener, target, args);
 		}
 	};
 	wrapped.listener = listener;

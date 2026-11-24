@@ -778,7 +778,7 @@ function emitReadableNT(stream: Dynamic): void {
 }
 
 function maybeReadMore(stream: Dynamic, state: ReadableState): void {
-	if (!state.readingMore && state.constructed) {
+	if (!state.readingMore && !state.reading && state.constructed) {
 		state.readingMore = true;
 		nextTick(maybeReadMoreNT, stream, state);
 	}
@@ -1099,11 +1099,12 @@ export class Readable extends Stream {
 
 	on(ev: Dynamic, fn: Dynamic): this {
 		const res = super.on(ev, fn);
-		const state = this._readableState;
 		if (ev === "data") {
+			const state = this._readableState;
 			state.readableListening = this.listenerCount("readable") > 0;
 			if (state.flowing !== false) this.resume();
 		} else if (ev === "readable") {
+			const state = this._readableState;
 			if (!state.endEmitted && !state.readableListening) {
 				state.readableListening = state.needReadable = true;
 				state.flowing = false;

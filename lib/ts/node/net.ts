@@ -860,8 +860,10 @@ export class Socket extends Duplex {
 	setNoDelay(enable?: boolean): this {
 		const st = this[kSocketState];
 		const on = enable === undefined ? true : !!enable;
-		st.setNoDelay = on;
-		if (st.fd >= 0) native.setNoDelay(st.fd, on);
+		if (st.setNoDelay !== on) {
+			st.setNoDelay = on;
+			if (st.fd >= 0) native.setNoDelay(st.fd, on);
+		}
 		return this;
 	}
 
@@ -869,9 +871,11 @@ export class Socket extends Duplex {
 		const st = this[kSocketState];
 		const on = !!enable;
 		const delay = ~~((initialDelayMsecs ?? 0) / 1000);
-		st.setKeepAlive = on;
-		st.setKeepAliveInitialDelay = delay;
-		if (st.fd >= 0) native.setKeepAlive(st.fd, on, delay);
+		if (st.fd < 0 || st.setKeepAlive !== on || (on && st.setKeepAliveInitialDelay !== delay)) {
+			st.setKeepAlive = on;
+			st.setKeepAliveInitialDelay = delay;
+			if (st.fd >= 0) native.setKeepAlive(st.fd, on, delay);
+		}
 		return this;
 	}
 

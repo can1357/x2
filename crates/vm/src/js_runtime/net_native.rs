@@ -25,7 +25,8 @@
 //! `parseHead` reads the start line and header fields of an HTTP/1.x request (`response`
 //! false) or response from `bytes[start..end]`, after optional empty lines. It returns `0`
 //! while the head is incomplete, a negative [`HeadError`] for a malformed or oversized head,
-//! or `[bodyStart, major, minor, methodOrStatus, urlOrReason, name, value, …]`: names keep
+//! or `[bodyStart, major, minor, methodOrStatus, urlOrReason, rawHeaders, flags, contentLength]`:
+//! `rawHeaders` holds the alternating names and values; names keep
 //! their case, values lose surrounding whitespace, both decoded as Latin-1. Lines end in CRLF
 //! or a bare LF; obsolete line folding is rejected, as llhttp does by default.
 //!
@@ -46,7 +47,7 @@ use objects::{Gc, MethodDef, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet
 use objects::string::Str;
 
 use super::spawn_native::{V1, V2, V3, errno, failure, int_arg, module, positional, string_arg, value_entry, value_sig};
-use super::{arg, buffers, int_value, new_str, rust_text, type_error, vm_of};
+use super::{arg, buffers, int_value, new_str, number_value, rust_text, type_error, vm_of};
 use crate::VmThread;
 use crate::registry::StateKey;
 
@@ -716,6 +717,10 @@ enum HeadError {
     HeaderValue = 6,
     Overflow = 7,
     LineEnd = 8,
+    ContentLength,
+    DuplicateLength,
+    AmbiguousFraming,
+    TransferEncoding,
 }
 
 /// A parsed head: offsets into the parsed slice.
@@ -740,6 +745,121 @@ fn is_token(byte: u8) -> bool {
 /// A field-value or reason-phrase byte: HTAB, visible ASCII, space and obs-text.
 fn is_text(byte: u8) -> bool {
     byte == b'\t' || (0x20..0x7F).contains(&byte) || byte >= 0x80
+}
+
+fn latin1_all(text: Gc<Str>, accept: impl Fn(u8) -> bool) -> bool {
+    if let Some(bytes) = string::narrow_units(&text) {
+        bytes.iter().copied().all(accept)
+    } else {
+        string::code_points(text).all(|c| u8::try_from(c).is_ok_and(&accept))
+    }
+}
+
+extern "C" fn http_token_entry(value: Value) -> bool {
+    Gc::<Str>::downcast(value).is_some_and(|s| string::len(s) != 0 && latin1_all(s, is_token))
+}
+
+extern "C" fn http_value_entry(value: Value) -> bool {
+    Gc::<Str>::downcast(value).is_some_and(|s| latin1_all(s, is_text))
+}
+
+const fn string_test(entry: extern "C" fn(Value) -> bool) -> NativeSig {
+    NativeSig { entry: entry as *const (), thread: false, args: V1, ret: SigRet::Bool, effects: SigEffects::PURE }
+}
+
+static HTTP_TOKEN_SIG: NativeSig = string_test(http_token_entry);
+static HTTP_VALUE_SIG: NativeSig = string_test(http_value_entry);
+
+fn http_token(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(http_token_entry(arg(args, 0))))
+}
+
+fn http_value(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(http_value_entry(arg(args, 0))))
+}
+
+// `HTTPParser` in node:http consumes these flags after dispatching the headers callback.
+const CHUNKED: u8 = 1;
+const KEEP_ALIVE: u8 = 2;
+const UPGRADE: u8 = 4;
+const HOST: u8 = 8;
+const EXPECT: u8 = 16;
+const BODYLESS: u8 = 32;
+
+#[derive(Default)]
+struct Framing {
+    length: Option<f64>,
+    transfer: bool,
+    chunked: bool,
+    close: bool,
+    keep_alive: bool,
+    connection_upgrade: bool,
+    upgrade: bool,
+    flags: u8,
+}
+
+impl Framing {
+    /// Interpret all fields, including those beyond the user-visible header-pair limit.
+    fn field(&mut self, name: &[u8], value: &[u8]) -> Result<(), HeadError> {
+        match name.len() {
+            4 if name.eq_ignore_ascii_case(b"host") => self.flags |= HOST,
+            6 if name.eq_ignore_ascii_case(b"expect") => self.flags |= EXPECT,
+            7 if name.eq_ignore_ascii_case(b"upgrade") => self.upgrade = true,
+            10 if name.eq_ignore_ascii_case(b"connection") => {
+                for token in value.split(|&b| b == b',').map(trim_token) {
+                    if token.eq_ignore_ascii_case(b"close") {
+                        self.close = true;
+                    } else if token.eq_ignore_ascii_case(b"keep-alive") {
+                        self.keep_alive = true;
+                    } else if token.eq_ignore_ascii_case(b"upgrade") {
+                        self.connection_upgrade = true;
+                    }
+                }
+            }
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                if value.is_empty() { return Err(HeadError::ContentLength); }
+                let mut length = 0.0;
+                for &digit in value {
+                    if !digit.is_ascii_digit() { return Err(HeadError::ContentLength); }
+                    length = length * 10.0 + f64::from(digit - b'0');
+                }
+                if self.length.replace(length).is_some_and(|previous| previous != length) {
+                    return Err(HeadError::DuplicateLength);
+                }
+            }
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                self.transfer = true;
+                let last = value.rsplit(|&b| b == b',').next().unwrap_or_default();
+                self.chunked = trim_token(last).eq_ignore_ascii_case(b"chunked");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&self, head: &Head, response: bool) -> Result<u8, HeadError> {
+        if !response && self.transfer {
+            if self.length.is_some() { return Err(HeadError::AmbiguousFraming); }
+            if !self.chunked { return Err(HeadError::TransferEncoding); }
+        }
+        let mut flags = self.flags;
+        if self.chunked { flags |= CHUNKED; }
+        if self.connection_upgrade && self.upgrade { flags |= UPGRADE; }
+        let bodyless = response && (matches!(head.status, 204 | 304) || (100..200).contains(&head.status));
+        if bodyless { flags |= BODYLESS; }
+        let eof_body = response && !bodyless && !self.chunked && self.length.is_none();
+        if !eof_body && !self.close && ((head.major, head.minor) >= (1, 1) || self.keep_alive) {
+            flags |= KEEP_ALIVE;
+        }
+        Ok(flags)
+    }
+}
+
+/// JS `trim` on a token from a validated Latin-1 field (other control bytes were rejected).
+fn trim_token(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t' | 0xa0, rest @ ..] = value { value = rest; }
+    while let [rest @ .., b' ' | b'\t' | 0xa0] = value { value = rest; }
+    value
 }
 
 /// The next line from `from`: `(content end, next line start)`, or `None` when it is not
@@ -854,7 +974,7 @@ fn parse_head_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             Ok(None) => return Ok(int_value(0)),
             Err(error) => return Ok(int_value(-(error as i64))),
         };
-        let items = list::with_capacity(rt, 5 + 2 * head.fields.len())?;
+        let items = list::with_capacity(rt, 8)?;
         list::append(rt, items, int_value((start + head.body) as i64))?;
         list::append(rt, items, int_value(i64::from(head.major)))?;
         list::append(rt, items, int_value(i64::from(head.minor)))?;
@@ -868,12 +988,25 @@ fn parse_head_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             let target = string::from_latin1(rt, &bytes[head.second.0..head.second.1])?;
             list::append(rt, items, target)?;
         }
-        for ((name_start, name_end), (value_start, value_end)) in head.fields {
-            let name = string::from_latin1(rt, &bytes[name_start..name_end])?;
-            list::append(rt, items, name)?;
-            let value = string::from_latin1(rt, &bytes[value_start..value_end])?;
-            list::append(rt, items, value)?;
+        let raw = list::with_capacity(rt, 2 * head.fields.len())?;
+        list::append(rt, items, raw.value(rt))?;
+        let mut framing = Framing::default();
+        for &((a, b), (c, d)) in &head.fields {
+            let (name, value) = (&bytes[a..b], &bytes[c..d]);
+            if let Err(error) = framing.field(name, value) {
+                return Ok(int_value(-(error as i64)));
+            }
+            let name = string::from_latin1(rt, name)?;
+            list::append(rt, raw, name)?;
+            let value = string::from_latin1(rt, value)?;
+            list::append(rt, raw, value)?;
         }
+        let flags = match framing.finish(&head, response) {
+            Ok(flags) => flags,
+            Err(error) => return Ok(int_value(-(error as i64))),
+        };
+        list::append(rt, items, int_value(i64::from(flags)))?;
+        list::append(rt, items, number_value(framing.length.unwrap_or(-1.0)))?;
         Ok(items.value(rt))
     })
 }
@@ -910,6 +1043,8 @@ static NET_FUNCTIONS: &[MethodDef] = &[
     positional("sendStr", 3, send_str).with_sig(&SEND_STR_SIG),
     positional("lookup", 3, lookup).with_sig(&LOOKUP_SIG),
     positional("aiFlags", 0, ai_flags).with_sig(&AI_FLAGS_SIG),
+    positional("isHttpToken", 1, http_token).with_sig(&HTTP_TOKEN_SIG),
+    positional("isHttpFieldValue", 1, http_value).with_sig(&HTTP_VALUE_SIG),
     positional("parseHead", 5, parse_head_native).with_sig(&PARSE_HEAD_SIG),
 ];
 

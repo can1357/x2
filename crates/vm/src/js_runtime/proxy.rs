@@ -1276,17 +1276,30 @@ fn reflect_target(rt: &mut Rt, args: &[Value], function: &str) -> PyResult<Value
     Ok(target)
 }
 
+/// Snapshot the arguments before re-entering JS. Packed arrays need no property calls
+/// or intermediate heap list; sparse/array-like inputs still observe every indexed Get.
+fn with_arguments(
+    rt: &mut Rt,
+    source: Value,
+    invoke: impl FnOnce(&mut Rt, &[Value]) -> PyResult<Value>,
+) -> PyResult<Value> {
+    let items = match Gc::<List>::exact(source) {
+        Some(items) if !list::has_holes(items) && list::js_properties(items).is_none() => items,
+        _ => list_from_array_like(rt, source, false)?,
+    };
+    rooted(rt, list::len(items), |rt, args| {
+        // SAFETY: no list mutation or callback until the copy into the rooted window finishes.
+        args.copy_from_slice(0, unsafe { list::items_slice(&items) });
+        invoke(rt, args)
+    })
+}
+
 fn reflect_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let func = arg(args, 0);
     if !is_callable(rt, func) {
         return Err(type_error(rt, "Function.prototype.apply was called on a non-function"));
     }
-    let values = list_from_array_like(rt, arg(args, 2), false)?;
-    rooted(rt, 1, |rt, roots| {
-        roots.set(0, values.value(rt));
-        let values: Vec<Value> = (0..list::len(values)).map(|i| list::item_at(values, i).unwrap_or(Value::UNDEFINED)).collect();
-        call(rt, func, arg(args, 1), &values)
-    })
+    with_arguments(rt, arg(args, 2), |rt, values| call(rt, func, arg(args, 1), values))
 }
 
 fn reflect_construct(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1295,12 +1308,7 @@ fn reflect_construct(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if !is_constructor(rt, ctor) || !is_constructor(rt, new_target) {
         return Err(type_error(rt, "Reflect.construct called on non-constructor"));
     }
-    let values = list_from_array_like(rt, arg(args, 1), false)?;
-    rooted(rt, 1, |rt, roots| {
-        roots.set(0, values.value(rt));
-        let values: Vec<Value> = (0..list::len(values)).map(|i| list::item_at(values, i).unwrap_or(Value::UNDEFINED)).collect();
-        construct(rt, ctor, &values, new_target)
-    })
+    with_arguments(rt, arg(args, 1), |rt, values| construct(rt, ctor, values, new_target))
 }
 
 /// The target and its property key (`ToPropertyKey` of argument 1), rooted for `body`.

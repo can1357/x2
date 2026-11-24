@@ -2410,18 +2410,18 @@ export function domainToUnicode(domain: unknown): string {
 /** `url.urlToHttpOptions(url)`: an `http.request` options object for a URL. */
 export function urlToHttpOptions(url: Dynamic): Dynamic {
 	validateObject(url, "url", kValidateObjectAllowObjects);
-	const options: Dynamic = Object.create(null);
-	for (const key in url) {
-		if (Object.hasOwn(url, key)) options[key] = url[key];
-	}
 	const { hostname, pathname, port, username, password, search } = url;
-	options.protocol = url.protocol;
-	options.hostname = hostname && hostname[0] === "[" ? hostname.slice(1, -1) : hostname;
-	options.hash = url.hash;
-	options.search = search;
-	options.pathname = pathname;
-	options.path = search ? `${pathname || ""}${search}` : pathname || "";
-	options.href = url.href;
+	const options: Dynamic = {
+		__proto__: null,
+		...url,
+		protocol: url.protocol,
+		hostname: hostname && hostname[0] === "[" ? hostname.slice(1, -1) : hostname,
+		hash: url.hash,
+		search,
+		pathname,
+		path: `${pathname || ""}${search || ""}`,
+		href: url.href,
+	};
 	if (port !== "") options.port = Number(port);
 	if (username || password) options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
 	return options;
