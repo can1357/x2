@@ -1482,6 +1482,23 @@ console.log("regexp ok");
 }
 
 #[test]
+fn js_iterator_subclass_and_grapheme_boundaries() {
+    let scratch = Scratch::new("iterator_subclass");
+    let script = scratch.write("iterator.js", r#"
+class Once extends Iterator {
+    next() { return { value: "first", done: false }; }
+}
+const it = new Once();
+console.log(it instanceof Once, it[Symbol.iterator]() === it, it.next().value);
+try { new Iterator(); } catch (e) { console.log(e.name); }
+const words = new Intl.Segmenter().segment("x👩‍👩‍👦e\u0301");
+for (const {index, segment} of words) console.log(index, segment.length);
+"#);
+    let (out, _) = run_ok(&[], &script);
+    assert_eq!(out, "true true first\nTypeError\n0 1\n1 8\n9 2\n");
+}
+
+#[test]
 fn js_regexp_streams() {
     let s = Scratch::new("regexp_stream");
     let script = s.write("stream.ts", r#"

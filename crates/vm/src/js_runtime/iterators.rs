@@ -153,8 +153,8 @@ fn install_proto(
 
 static ITERATOR_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Keywords(iterator_new))];
 
-fn iterator_new(rt: &mut Rt, _: Value, args: &[Value], _: Value) -> PyResult<Value> {
-    let ctor = Gc::<objects::typeobj::Type>::downcast(arg(args, 0))
+fn iterator_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    let ctor = Gc::<objects::typeobj::Type>::downcast(class)
         .ok_or_else(|| type_error(rt, "Iterator constructor requires a class"))?;
     if Some(ctor) == super::type_rt(rt, &JS_ITERATOR_TYPE) {
         return Err(type_error(rt, "Iterator is an abstract class"));
