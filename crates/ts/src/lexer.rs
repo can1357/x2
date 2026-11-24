@@ -522,9 +522,9 @@ impl<'a> Lexer<'a> {
 
     /// Lexes the whole source into `tokens`, ending with [`TokenKind::Eof`].
     fn run(&mut self) -> Result<(), CompileError> {
-        // About one token per eight source bytes in typical code: most of the vector without
-        // regrowing it, without reserving much more than it needs for sparse sources.
-        self.tokens.reserve(self.src.len() / 8 + 1);
+        // An ordinary file has about one token per four source bytes. Cap the hint so
+        // a huge comment or template does not reserve a token array for its contents.
+        self.tokens.reserve((self.src.len() / 4).min(32 * 1024) + 1);
         if self.src.starts_with('\u{feff}') {
             self.pos = '\u{feff}'.len_utf8();
         }
@@ -532,13 +532,60 @@ impl<'a> Lexer<'a> {
             self.skip_line_comment();
         }
         loop {
-            self.skip_trivia()?;
-            let start = self.mark();
-            let Some(c) = self.peek() else {
-                self.push(TokenKind::Eof, start);
+            let Some(&byte) = self.src.as_bytes().get(self.pos) else {
+                self.push(TokenKind::Eof, self.mark());
                 return Ok(());
             };
-            self.scan_next(c, start)?;
+            // Normal tokens share a single dispatch and cursor load. Most token
+            // boundaries have no trivia; do not enter the comment/Unicode scanner
+            // or decode an ASCII character a second time.
+            let start = self.mark();
+            let kind = match byte {
+                b' ' | b'\t' => {
+                    let bytes = self.src.as_bytes();
+                    let mut end = self.pos + 1;
+                    while matches!(bytes.get(end), Some(b' ' | b'\t')) {
+                        end += 1;
+                    }
+                    self.col += (end - self.pos) as u32;
+                    self.pos = end;
+                    continue;
+                }
+                b'\n' => {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                    self.newline_before = true;
+                    continue;
+                }
+                b'\r' | 0x0b | 0x0c => {
+                    self.skip_trivia()?;
+                    continue;
+                }
+                b'/' if matches!(self.byte_at(1), b'/' | b'*') => {
+                    self.skip_trivia()?;
+                    continue;
+                }
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => self.ascii_identifier(start)?,
+                b'0'..=b'9' => self.scan_number(start)?,
+                b'\'' | b'"' => self.scan_string(char::from(byte), start)?,
+                b'(' | b')' | b'[' | b']' | b';' | b',' | b'.' | b'=' | b'+' | b'*'
+                | b'>' | b':' | b'?' | b'!' | b'~' | b'%' | b'&' | b'|' | b'^' | b'@'
+                    if byte != b'.' || !self.byte_at(1).is_ascii_digit() =>
+                {
+                    self.scan_punctuator(byte, start)?
+                }
+                _ => {
+                    let c = self.peek().expect("a byte at the cursor");
+                    if !byte.is_ascii() && (c.is_whitespace() || c == '\u{feff}') {
+                        self.skip_trivia()?;
+                    } else {
+                        self.scan_next(c, start)?;
+                    }
+                    continue;
+                }
+            };
+            self.push(kind, start);
         }
     }
 
@@ -917,9 +964,36 @@ impl<'a> Lexer<'a> {
 
     // ── Identifiers ─────────────────────────────────────────────────────────
 
+    /// The first character is already known to be ASCII `IdentifierStart`.
+    fn ascii_identifier(&mut self, start: Mark) -> Result<TokenKind<'a>, CompileError> {
+        let bytes = self.src.as_bytes();
+        let end = self.ascii_identifier_end();
+        if bytes.get(end).is_none_or(|&byte| byte.is_ascii() && byte != b'\\') {
+            let name = &self.src[start.pos..end];
+            return Ok(TokenKind::keyword_from_str(name).unwrap_or(TokenKind::Ident(name)));
+        }
+        let (name, escaped) = self.identifier_tail(start.pos, start)?;
+        self.identifier_kind(name, escaped, start)
+    }
+
+    fn ascii_identifier_end(&mut self) -> usize {
+        let bytes = self.src.as_bytes();
+        let mut end = self.pos + 1;
+        while matches!(bytes.get(end), Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'$' | b'_')) {
+            end += 1;
+        }
+        self.col += (end - self.pos) as u32;
+        self.pos = end;
+        end
+    }
+
     fn scan_identifier(&mut self, start: Mark) -> Result<TokenKind<'a>, CompileError> {
         let (name, escaped) = self.scan_identifier_name(start)?;
-        match TokenKind::keyword_from_str(&name) {
+        self.identifier_kind(name, escaped, start)
+    }
+
+    fn identifier_kind(&self, name: &'a str, escaped: bool, start: Mark) -> Result<TokenKind<'a>, CompileError> {
+        match TokenKind::keyword_from_str(name) {
             Some(_) if escaped => Err(self.error(
                 format!("keyword `{name}` must not contain escape sequences"),
                 start,
@@ -936,16 +1010,16 @@ impl<'a> Lexer<'a> {
         let begin = self.pos;
         let bytes = src.as_bytes();
         if matches!(bytes.get(begin), Some(b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_')) {
-            let mut end = begin + 1;
-            while matches!(bytes.get(end), Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'$' | b'_')) {
-                end += 1;
-            }
-            self.pos = end;
-            self.col += (end - begin) as u32;
+            let end = self.ascii_identifier_end();
             if bytes.get(end).is_none_or(|&byte| byte.is_ascii() && byte != b'\\') {
                 return Ok((&src[begin..end], false));
             }
         }
+        self.identifier_tail(begin, start)
+    }
+
+    fn identifier_tail(&mut self, begin: usize, start: Mark) -> Result<(&'a str, bool), CompileError> {
+        let src = self.src;
         let mut decoded: Option<BumpString<'a>> = None;
         let mut first = self.pos == begin;
         while let Some(c) = self.peek() {

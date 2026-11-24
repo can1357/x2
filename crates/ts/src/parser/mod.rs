@@ -225,7 +225,7 @@ impl<'a> Parser<'a> {
 
     /// The current token.
     fn current(&self) -> &Token<'a> {
-        self.nth(0)
+        &self.tokens[self.pos]
     }
 
     /// The current token's kind.
@@ -268,9 +268,7 @@ impl<'a> Parser<'a> {
     }
 
     fn advance_by(&mut self, count: usize) {
-        for _ in 0..count {
-            self.advance();
-        }
+        self.pos = (self.pos + count).min(self.tokens.len() - 1);
     }
 
     /// Matches a grammar terminal (a keyword or punctuation), not a token payload.

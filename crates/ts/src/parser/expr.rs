@@ -179,7 +179,7 @@ fn target_with_default<'a>(arena: &'a ParseArena, expr: Expr<'a>) -> PResult<(Pa
             left,
             right,
             ..
-        } => Ok((assign_target_into_pattern(left), Some(*right))),
+        } => Ok((assign_target_into_pattern(*left), Some(*right))),
         other => Ok((expr_to_pattern(arena, other)?, None)),
     }
 }
@@ -248,7 +248,21 @@ impl<'a> Parser<'a> {
         if self.at(&TokenKind::Yield) && self.in_generator {
             return self.parse_yield();
         }
-        if let Some(arrow) = self.try_parse_arrow(allow_return_type)? {
+        // A short primary immediately followed by a delimiter is the entire
+        // assignment expression. No operator, arrow or suffix can extend it;
+        // the enclosing production still checks which delimiter it accepts.
+        if matches!(self.peek_nth(1), TokenKind::Comma | TokenKind::Semi | TokenKind::RParen
+            | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Colon | TokenKind::Eof
+            | TokenKind::TemplateMiddle(_) | TokenKind::TemplateTail(_))
+            && let Some(atom) = self.take_atom()
+        {
+            return Ok(atom);
+        }
+        let arrow_head = match self.peek() {
+            TokenKind::Lt | TokenKind::LParen | TokenKind::Ident("async") => true,
+            token => self.is_binding_ident(token) && matches!(self.peek_nth(1), TokenKind::Arrow),
+        };
+        if arrow_head && let Some(arrow) = self.try_parse_arrow(allow_return_type)? {
             return Ok(arrow);
         }
         let start = self.span();
@@ -265,7 +279,7 @@ impl<'a> Parser<'a> {
             let right = self.parse_assignment()?;
             return Ok(Expr::Assign {
                 op,
-                left,
+                left: node(self.arena, left),
                 right: node(self.arena, right),
                 span: self.finish(start),
             });
@@ -513,7 +527,16 @@ impl<'a> Parser<'a> {
     /// Binary operators binding at least as tightly as `min_prec`.
     fn parse_binary(&mut self, min_prec: u8) -> PResult<Expr<'a>> {
         let start = self.span();
-        let mut left = if matches!(self.peek(), TokenKind::PrivateIdent(_))
+        let mut left = if let Some(atom) = self.take_atom() {
+            let expr = match self.peek() {
+                TokenKind::Dot | TokenKind::LBracket | TokenKind::QuestionDot | TokenKind::LParen
+                | TokenKind::TemplateHead(_) | TokenKind::TemplateNoSub(_) | TokenKind::Bang | TokenKind::Lt => {
+                    self.parse_call_tail(atom, start, true)?
+                }
+                _ => atom,
+            };
+            self.postfix_update(expr, start)?
+        } else if matches!(self.peek(), TokenKind::PrivateIdent(_))
             && self.peek_nth(1) == &TokenKind::In
             && min_prec <= PREC_RELATIONAL
             && !self.no_in
@@ -699,6 +722,10 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let expr = self.parse_lhs()?;
+        self.postfix_update(expr, start)
+    }
+
+    fn postfix_update(&mut self, expr: Expr<'a>, start: Span) -> PResult<Expr<'a>> {
         let op = match self.peek() {
             TokenKind::PlusPlus => UpdateOp::Inc,
             TokenKind::MinusMinus => UpdateOp::Dec,
@@ -907,7 +934,8 @@ impl<'a> Parser<'a> {
 
     // ── Primary expressions ─────────────────────────────────────────────────
 
-    fn parse_primary(&mut self) -> PResult<Expr<'a>> {
+    /// A complete one-token primary, leaving the cursor unchanged on a miss.
+    fn take_atom(&mut self) -> Option<Expr<'a>> {
         let span = self.span();
         let expr = match self.peek() {
             TokenKind::Int(value) => Expr::Int(*value, span),
@@ -923,66 +951,60 @@ impl<'a> Parser<'a> {
             TokenKind::False => Expr::Bool(false, span),
             TokenKind::Null => Expr::Null(span),
             TokenKind::This => Expr::This(span),
-            TokenKind::TemplateNoSub(_) | TokenKind::TemplateHead(_) => {
-                return self.parse_template(None, span);
-            }
-            TokenKind::Super => {
-                self.advance();
-                if !matches!(
-                    self.peek(),
-                    TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen
-                ) {
-                    return Err(CompileError::at(
-                        "`super` must be followed by an argument list or a member access",
-                        span,
-                    ));
-                }
-                return Ok(Expr::Super(span));
-            }
             TokenKind::Ident(name) => {
-                if &**name == "async"
-                    && self.peek_nth(1) == &TokenKind::Function
-                    && !self.nth_newline(1)
-                {
-                    return self.parse_function_expr();
+                if *name == "async" && matches!(self.peek_nth(1), TokenKind::Function) && !self.nth_newline(1) {
+                    return None;
                 }
                 let expr = ident_expr(*name, span);
                 self.note_value_ref(self.pos);
                 expr
             }
-            TokenKind::Await if !self.in_async && self.mode == Mode::Script => {
-                Expr::Ident("await", span)
+            TokenKind::Await if !self.in_async && self.mode == Mode::Script => Expr::Ident("await", span),
+            _ => return None,
+        };
+        self.advance();
+        Some(expr)
+    }
+
+    fn parse_primary(&mut self) -> PResult<Expr<'a>> {
+        if let Some(atom) = self.take_atom() {
+            return Ok(atom);
+        }
+        let span = self.span();
+        match self.peek() {
+            TokenKind::TemplateNoSub(_) | TokenKind::TemplateHead(_) => self.parse_template(None, span),
+            TokenKind::Super => {
+                self.advance();
+                if !matches!(self.peek(), TokenKind::Dot | TokenKind::LBracket | TokenKind::LParen) {
+                    return Err(CompileError::at(
+                        "`super` must be followed by an argument list or a member access",
+                        span,
+                    ));
+                }
+                Ok(Expr::Super(span))
             }
-            TokenKind::Await => {
-                return Err(self.error_here(
-                    "`await` is only valid in async functions and at the top level of modules",
-                ));
-            }
-            TokenKind::Yield => {
-                return Err(self.error_here("`yield` is only valid in generator functions"));
-            }
-            TokenKind::Function => return self.parse_function_expr(),
-            TokenKind::Class => return self.parse_class_expr(),
-            TokenKind::LBracket => return self.parse_array_literal(),
-            TokenKind::LBrace => return self.parse_object_literal(),
+            TokenKind::Ident("async") | TokenKind::Function => self.parse_function_expr(),
+            TokenKind::Await => Err(self.error_here(
+                "`await` is only valid in async functions and at the top level of modules",
+            )),
+            TokenKind::Yield => Err(self.error_here("`yield` is only valid in generator functions")),
+            TokenKind::Class => self.parse_class_expr(),
+            TokenKind::LBracket => self.parse_array_literal(),
+            TokenKind::LBrace => self.parse_object_literal(),
             TokenKind::LParen => {
                 self.advance();
                 let expr = self.with_in(true, Self::parse_expression)?;
                 self.expect(&TokenKind::RParen)?;
-                return Ok(expr);
+                Ok(expr)
             }
-            TokenKind::Import => return self.parse_import_expr(),
-            TokenKind::JsxTagStart => return self.parse_jsx_element(),
-            TokenKind::PrivateIdent(_) => {
-                return Err(self.error_here(
-                    "a private name is only valid in a member access or `#x in obj`",
-                ));
-            }
-            TokenKind::At => return Err(self.error_here("decorators are not supported")),
-            _ => return Err(self.unexpected()),
-        };
-        self.advance();
-        Ok(expr)
+            TokenKind::Import => self.parse_import_expr(),
+            TokenKind::JsxTagStart => self.parse_jsx_element(),
+            TokenKind::PrivateIdent(_) => Err(self.error_here(
+                "a private name is only valid in a member access or `#x in obj`",
+            )),
+            TokenKind::At => Err(self.error_here("decorators are not supported")),
+            _ => Err(self.unexpected()),
+        }
     }
 
     /// `import(specifier)` or `import.meta`.
@@ -1174,7 +1196,7 @@ impl<'a> Parser<'a> {
             self.cover_init.push(key_span);
             Expr::Assign {
                 op: AssignOp::Assign,
-                left: AssignTarget::Ident(name, key_span),
+                left: node(self.arena, AssignTarget::Ident(name, key_span)),
                 right: node(self.arena, default),
                 span: self.finish(key_span),
             }
@@ -1234,14 +1256,14 @@ impl<'a> Parser<'a> {
         let Some((params, body)) = self.parse_function_rest(is_async, is_generator)? else {
             return Err(self.error_here(format!("expected `{{`, found {}", self.peek())));
         };
-        Ok(Expr::FuncExpr(FuncExpr {
+        Ok(Expr::FuncExpr(node(self.arena, FuncExpr {
             name,
             params,
             body,
             is_async,
             is_generator,
             span: self.finish(start),
-        }))
+        })))
     }
 
     /// `<T>(params): R { body }` of a function; `None` when the body is missing
