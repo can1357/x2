@@ -806,6 +806,8 @@ pub struct Recorder {
     slice_use: Option<slice_use::Candidate>,
     /// A BigInt product whose only use is a truncating remainder.
     product_mod: Option<js::bigint::ProductMod>,
+    /// A BigInt sign-test diamond awaiting its immediately following MOVE or ADD.
+    sign_adjust: Option<js::bigint::SignAdjust>,
     /// A guarded `str.split(old)` whose only consumer may be a builtin join.
     split_join: Option<split_join::Candidate>,
     /// A guarded UTF-8 `str.encode` whose only consumer may be builtin `len`.
@@ -1054,6 +1056,7 @@ impl Recorder {
             case_eq: None,
             slice_use: None,
             product_mod: None,
+            sign_adjust: None,
             split_join: None,
             encode_len: None,
             fill_slice: None,
@@ -4575,6 +4578,11 @@ impl Recorder {
             self.profile_point(insn.pc, charge)?;
         }
         let byte = insn.op as u8;
+        if let Some(adjust) = self.sign_adjust.take()
+            && adjust.consume(self, insn)?
+        {
+            return Ok(());
+        }
         if fill::record(self, insn)? {
             return Ok(());
         }

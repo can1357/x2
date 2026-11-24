@@ -25,7 +25,8 @@
 use abi::{Kind, Op, Value};
 use compiler::opflags::{
     JS_OP_ADD, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV, JS_OP_ANE, JS_OP_AEQ, JS_OP_SEQ, JS_OP_SNE,
-    JS_OP_MOD, JS_OP_MUL, JS_OP_POW, JS_OP_SHL, JS_OP_SHR, JS_OP_SUB, JS_UNARY_BITNOT,
+    JS_BR_CMP_SENSE_BIT, JS_OP_GE, JS_OP_GT, JS_OP_LE, JS_OP_LT, JS_OP_MOD, JS_OP_MUL, JS_OP_POW,
+    JS_OP_SHL, JS_OP_SHR, JS_OP_SUB, JS_UNARY_BITNOT,
     JS_UNARY_DEC, JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_TONUMERIC,
 };
 use objects::{Gc, Type};
@@ -82,8 +83,9 @@ fn constant(rec: &Recorder, operand: Operand) -> Option<Value> {
 fn bigint_result(rec: &Recorder, r: IrRef) -> bool {
     let ins = rec.ir.ins(r);
     ins.op() == IrOp::CALLA
-        && [helpers::JS_BIGINT_BINARY, helpers::JS_BIGINT_UNARY, helpers::JS_BIGINT_MULMOD]
-            .iter().any(|id| id.0 == ins.op2)
+        && ((helpers::bigint::ADD.0..=helpers::bigint::ADD_IF_NEGATIVE.0).contains(&ins.op2)
+            || [helpers::JS_BIGINT_BINARY, helpers::JS_BIGINT_UNARY, helpers::JS_BIGINT_MULMOD]
+                .iter().any(|id| id.0 == ins.op2))
 }
 
 /// The `BigInt` operand as a typed `obj`, its type guarded (a constant as it is).
@@ -194,17 +196,27 @@ pub(super) fn binary(
         rec.set(dst, r);
         return Ok(true);
     }
-    let kernel = js_runtime::js_bigint_binop(op).ok_or(Abort("BigInt operator without a kernel"))?;
-    let (a, b) = (value(rec, x)?, value(rec, y)?);
-    if op == JS_OP_MUL || (op == JS_OP_POW && constant(rec, y).is_some() && by == Big::Word(2)) {
-        let square = op == JS_OP_POW;
-        let rhs = if square { x } else { y };
-        if objects::numeric::inline_product_fits(x.value(rec), rhs.value(rec)) {
-            register_product(rec, insn, a, if square { a } else { b });
-        }
+    let a = value(rec, x)?;
+    let square = op == JS_OP_POW && constant(rec, y).is_some() && by == Big::Word(2);
+    let b = if square { a } else { value(rec, y)? };
+    if (op == JS_OP_MUL || square)
+        && objects::numeric::inline_product_fits(x.value(rec), if square { x } else { y }.value(rec))
+    {
+        register_product(rec, insn, a, b);
     }
-    let op = access::binop_index(rec, kernel)?;
-    let result = helpers::call(rec, helpers::JS_BIGINT_BINARY, &[a, b, op])?;
+    use helpers::bigint as fast;
+    let result = match op {
+        JS_OP_ADD => helpers::call(rec, fast::ADD, &[a, b])?,
+        JS_OP_SUB => helpers::call(rec, fast::SUB, &[a, b])?,
+        JS_OP_MUL => helpers::call(rec, fast::MUL, &[a, b])?,
+        JS_OP_MOD => helpers::call(rec, fast::MOD, &[a, b])?,
+        _ if square => helpers::call(rec, fast::SQUARE, &[a])?,
+        _ => {
+            let kernel = js_runtime::js_bigint_binop(op).ok_or(Abort("BigInt operator without a kernel"))?;
+            let op = access::binop_index(rec, kernel)?;
+            helpers::call(rec, helpers::JS_BIGINT_BINARY, &[a, b, op])?
+        }
+    };
     rec.set(dst, result);
     Ok(true)
 }
@@ -332,6 +344,98 @@ fn constant_zero(rec: &Recorder, op: u32, operand: Operand) -> bool {
     }
     !matches!(op, JS_OP_SEQ | JS_OP_SNE)
         && ((value.is_int() && value.as_int() == 0) || (value.is_float() && value.as_f64() == 0.0))
+}
+
+/// A sign comparison followed by a one-instruction diamond that writes the same
+/// register on both paths: `r` when nonnegative, `r + b` otherwise (in either order).
+/// The normal branch guard stays installed until the recorder enters an arm, so a
+/// trace ending at the intervening boundary still represents its observed path.
+pub(in crate::record) struct SignAdjust {
+    group: Group,
+    code: Gc<::vm::code::Code>,
+    base: usize,
+    count: u32,
+    arms: [u32; 2],
+    r: usize,
+    b: usize,
+}
+
+/// Register only when the arm continuations are the same join (possibly through
+/// a jump), or each immediately returns the same result register. No computation
+/// or effect other than the guarded primitive BigInt addition may differ.
+pub(super) fn sign_adjust(
+    rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand,
+) {
+    let (r, holds_if_negative) = if x.constant.is_none()
+        && matches!(op, JS_OP_LT | JS_OP_GE) && constant_zero(rec, op, y)
+    {
+        (x.slot, op == JS_OP_LT)
+    } else if y.constant.is_none()
+        && matches!(op, JS_OP_GT | JS_OP_LE) && constant_zero(rec, op, x)
+    {
+        (y.slot, op == JS_OP_GT)
+    } else {
+        return;
+    };
+    let Some(r_size) = classify(rec, rec.value(r)) else { return };
+    let branch_if_negative = holds_if_negative == (insn.c as u32 & JS_BR_CMP_SENSE_BIT != 0);
+    let (add, keep) = if branch_if_negative {
+        (insn.target(), insn.next)
+    } else {
+        (insn.next, insn.target())
+    };
+    let code = rec.code();
+    let (Some(add), Some(keep)) = (decode(code, add), decode(code, keep)) else { return };
+    if add.op != Op::JS_BINOP || add.x != JS_OP_ADD || keep.op != Op::MOVE
+        || keep.d as usize != r || add.a != keep.a
+    {
+        return;
+    }
+    let b = if add.b == r { add.c } else if add.c == r { add.b } else { return };
+    let Some(b_size) = classify(rec, rec.value(b)) else { return };
+    if matches!((r_size, b_size), (Big::Word(_), Big::Word(_))) {
+        return; // Leave sinkable word arithmetic alone.
+    }
+    let (Some(a), Some(k)) = (decode(code, add.next), decode(code, keep.next)) else { return };
+    let continuation = |i: Insn| if i.op == Op::JMP { i.target() } else { i.pc };
+    if !(a.op == Op::RETURN && k.op == Op::RETURN && a.a == add.a && k.a == keep.a)
+        && continuation(a) != continuation(k)
+    {
+        return;
+    }
+    if rec.elided.is_some() || rec.run.is_some() || rec.snap_override.is_some()
+        || rec.frames.iter().any(|f| !f.plain_return() || f.generator.is_some())
+        || access::runtime(rec).heap().alloc_observed()
+    {
+        return;
+    }
+    rec.sign_adjust = Some(SignAdjust {
+        group: Group { start: rec.ir.nins(), slots: rec.slots.clone(), pc: insn.pc },
+        code, base: rec.baseslot, count: rec.count + 1, arms: [add.pc, keep.pc], r, b,
+    });
+}
+
+impl SignAdjust {
+    pub(in crate::record) fn consume(self, rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+        if rec.count != self.count || rec.code() != self.code || rec.baseslot != self.base
+            || !self.arms.contains(&insn.pc)
+        {
+            return Ok(false);
+        }
+        case_eq::restart(rec, self.group);
+        helpers::guard_unobserved_allocs(rec)?;
+        let r = value(rec, Operand::reg(self.r))?;
+        let b = value(rec, Operand::reg(self.b))?;
+        // No addition or allocation on the keep arm. A type change or allocation
+        // failure retries the branch, including any conversion/exception at the ADD.
+        let result = helpers::call(rec, helpers::bigint::ADD_IF_NEGATIVE, &[r, b])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::NE, result, missing)?;
+        rec.set(insn.a, result);
+        rec.pc = insn.pc;
+        rec.needsnap = true;
+        Ok(true)
+    }
 }
 
 /// The exact result of `a op b` when it is a word (and raises nothing).

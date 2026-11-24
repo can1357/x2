@@ -376,21 +376,56 @@ pub fn js_bigint_binop(op: u32) -> Option<BinOp> {
     })
 }
 
+/// # Safety
+/// `value` is a live JS BigInt of its registered native class.
+#[inline(always)]
+unsafe fn guarded_object(value: Value) -> Gc<int::BigInt> {
+    debug_assert!(int::js_object(value).is_some());
+    // SAFETY: the type guard proves this is a non-null, integer-family object.
+    unsafe { Gc::from_header(core::ptr::NonNull::new_unchecked(value.as_ptr::<abi::GcHeader>())) }
+}
+
 /// `a op b` of two values a trace has guarded to be JS BigInts (its `js_bigint_binary`
 /// helper; `op` from [`js_bigint_binop`]): no operand checks beyond the operator's own
 /// (`RangeError`s for a zero divisor, a negative exponent and results past the size limit).
-#[inline]
-pub fn js_bigint_binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
-    let left = Gc::<int::BigInt>::downcast(a).expect("guarded BigInt");
-    let right = Gc::<int::BigInt>::downcast(b).expect("guarded BigInt");
+///
+/// # Safety
+/// Both inputs are live JS BigInts of the registered class.
+#[inline(always)]
+pub unsafe fn js_bigint_binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
+    // SAFETY: caller contract.
+    let (left, right) = unsafe { (guarded_object(a), guarded_object(b)) };
     boxed_kernel(rt, op, (a, left), (b, right))
 }
 
+/// Square of a guarded JS BigInt for an exact literal or guarded `2n` exponent.
+/// Only external digits can approach the JS engine's exponentiation size limit.
+///
+/// # Safety
+/// `a` is a live JS BigInt of the registered class.
 #[inline]
+pub unsafe fn js_bigint_square(rt: &mut Rt, a: Value) -> PyResult<Value> {
+    // SAFETY: caller contract.
+    square(rt, a, unsafe { guarded_object(a) })
+}
+
+#[inline]
+fn square(rt: &mut Rt, a: Value, object: Gc<int::BigInt>) -> PyResult<Value> {
+    if object.header().aux() == int::WIDE && int::magnitude_bits(a) > MAX_BITS / 2 {
+        return Err(range_error(rt, "Maximum BigInt size exceeded"));
+    }
+    numeric::js_square(rt, object)
+}
+
+#[inline(always)]
 fn boxed_kernel(
     rt: &mut Rt, op: BinOp, (a, left): (Value, Gc<int::BigInt>), (b, right): (Value, Gc<int::BigInt>),
 ) -> PyResult<Value> {
-    let (x, y) = (left.inline(), right.inline());
+    let y = right.inline();
+    if op == BinOp::Pow && y == Some(2) {
+        return square(rt, a, left);
+    }
+    let x = left.inline();
     let medium = match (x, y) {
         (None, None) => numeric::js_magnitude_arithmetic(rt, op, left, right),
         (Some(n), None) if op == BinOp::Mul => numeric::js_scale_magnitude(rt, right, n),

@@ -365,12 +365,23 @@ fn javascript_bigint_words_stay_in_traces() {
         &["--jit=on", "--baseline=off", "--jit-dump=ir,asm,trace"],
         program,
     );
-    for operation in [" MULOV ", " NEWBIGINT ", "js_bigint_binary", "js_bigint_compare", "js_bigint_mulmod"] {
+    for operation in [" MULOV ", " NEWBIGINT ", "js_bigint_binary", "js_bigint_compare", "js_bigint_mulmod",
+        "js_bigint_square", "js_bigint_add", "js_bigint_mul"] {
         assert!(listing.contains(operation), "missing {operation}:\n{listing}\n{log}");
     }
     for refusal in ["generic instruction in an inlined frame", "mostly fallback"] {
         assert!(!log.contains(refusal), "{log}");
     }
+}
+
+/// The sign-adjustment diamond doesn't exit when the sign changes. Type changes
+/// replay the comparison; they must not coerce the untaken addition's operand.
+#[test]
+fn javascript_bigint_conditional_add() {
+    let program = data!("jit_shape_bigint_adjust.js");
+    same_everywhere(program, "true true true true true\ntrue 0 true 1\ntrue true\n");
+    let listing = ir_listing(program);
+    assert!(listing.contains("call:js_bigint_add_if_negative"), "{listing}");
 }
 
 /// Comparisons of BigInts with zero and their truth agree with node in every representation,

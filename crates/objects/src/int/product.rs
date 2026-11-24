@@ -119,7 +119,6 @@ pub(super) fn sqr_into(a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
     let n = a.len();
     debug_assert_eq!(out.len(), 2 * n);
     if n < KARATSUBA_SQUARE {
-        out.fill(0);
         magnitude::square(a, out);
     } else if n >= TRANSFORM_SQUARE {
         transform(kernel(), a, None, out);
@@ -660,7 +659,6 @@ pub(super) mod tests {
             let three = best(|| transform(Transform::ThreePrime, &a, Some(&b), &mut out));
             let gold = best(|| transform(Transform::Goldilocks, &a, Some(&b), &mut out));
             let sq_school = best(|| {
-                out.fill(0);
                 magnitude::square(&a, &mut out);
             });
             let sq_kara = best(|| karatsuba(&a, None, &mut out, &mut scratch));

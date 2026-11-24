@@ -127,7 +127,7 @@ impl BigInt {
 
     /// The arbitrary-precision payload of a value outside `i128`.
     #[inline]
-    fn wide(&self) -> Option<&Integer> {
+    pub(crate) fn wide(&self) -> Option<&Integer> {
         (self.header.aux() == WIDE).then(|| {
             // SAFETY: `allocate_wide` wrote this aligned, immutable payload before setting
             // `WIDE`; it lives until this object is released.
@@ -579,6 +579,37 @@ pub(crate) fn inline_product(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64
     let capacity = a.len() + b.len();
     debug_assert!((4..=MEDIUM_LIMBS).contains(&capacity) && !a.is_empty() && !b.is_empty());
     product_result(rt, ty, negative, capacity, |dest| { magnitude::mul(a, b, dest); })
+}
+
+/// Keep both the allocation size and the schoolbook window fixed for a four-word pair.
+pub(crate) fn product4(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], b: &[u64; 4]) -> PyResult<Value> {
+    product_result(rt, ty, negative, 8, |dest| magnitude::mul4(a, b, dest))
+}
+
+/// A positive square of a normalized magnitude with at least two limbs.
+pub(crate) fn js_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<Value> {
+    debug_assert!(a.len() >= 2);
+    if let Some(four) = a.as_array::<4>() {
+        return product_result(rt, ty, false, 8, |dest| { magnitude::square(four, dest); });
+    }
+    let capacity = a.len() * 2;
+    if capacity <= MEDIUM_LIMBS {
+        return product_result(rt, ty, false, capacity, |dest| { magnitude::square(a, dest); });
+    }
+    from_fill::<true>(rt, ty, false, capacity, |dest| magnitude::square(a, dest))
+}
+
+/// Pack an already-reduced four-word magnitude. Small residues use the usual word cache,
+/// not a four-limb slot, while full-width residues have a constant allocation size.
+pub(crate) fn js_four_words(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: [u64; 4]) -> PyResult<Value> {
+    if words[3] | words[2] == 0 {
+        return from_limbs::<true>(rt, ty, negative, &words[..2]);
+    }
+    let object = allocate_magnitude(rt, ty, 4)?;
+    // SAFETY: this fresh allocation holds four writable words.
+    unsafe { tail(object, 4) }.copy_from_slice(&words);
+    set_magnitude(object, negative, 4 - usize::from(words[3] == 0));
+    Ok(object.value(rt))
 }
 
 /// Nonzero word times a normalized four-limb magnitude: the result has four

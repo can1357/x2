@@ -41,6 +41,7 @@ macro_rules! js_helpers {
 }
 pub(crate) use js_helpers;
 
+pub(crate) mod bigint;
 pub(crate) mod constructors;
 pub(crate) mod members;
 pub(crate) mod natives;
@@ -54,10 +55,11 @@ mod js_base {
     pub(super) const members: u16 = constructors + super::constructors::COUNT as u16;
     pub(super) const natives: u16 = members + super::members::COUNT as u16;
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
+    pub(super) const bigint: u16 = shapes + super::shapes::COUNT as u16;
 }
 
 const CORE_COUNT: usize = JS_BIGINT_MULMOD.0 as usize + 1;
-const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
+const HELPER_COUNT: usize = js_base::bigint as usize + bigint::COUNT;
 
 
 use abi::{GcHeader, Kind, Thread, Value};
@@ -781,7 +783,8 @@ unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
 unsafe extern "C" fn js_bigint_binary(th: *mut Thread, a: Value, b: Value, op: u32) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    to_abi(vm::js_runtime::js_bigint_binary(rt, BinOp::ALL[op as usize], a, b))
+    // SAFETY: the recorder guarded both inputs.
+    to_abi(unsafe { vm::js_runtime::js_bigint_binary(rt, BinOp::ALL[op as usize], a, b) })
 }
 
 /// [`JS_BIGINT_MULMOD`].
@@ -1947,7 +1950,8 @@ static TABLE: LazyLock<typed::CallTable> = LazyLock::new(|| {
         .chain(constructors::rows())
         .chain(members::rows())
         .chain(natives::rows())
-        .chain(shapes::rows());
+        .chain(shapes::rows())
+        .chain(bigint::rows());
     let table = typed::CallTable::new(rows);
     assert_eq!(table.len(), HELPER_COUNT, "native helper table length");
     table

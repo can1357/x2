@@ -72,6 +72,20 @@ function productRemainders() {
         }
     }
 }
+// A square escaping the arithmetic expression must stay a JS BigInt in every
+// representation. Changing a nonliteral exponent must still use that exponent.
+function squares() {
+    const values = [0n, -11n, -(1n << 62n), 1n << 124n, (1n << 255n) - 11n,
+                    -((1n << 260n) + 3n), (1n << 1500n) - 11n];
+    for (let i = 0; i < 800; i++) {
+        const x = values[i % values.length];
+        const y = x ** 2n;
+        if (typeof y !== 'bigint' || y !== x * x) throw new Error('bad square');
+        const e = i < 600 ? 2n : 3n;
+        if (x ** e !== (e === 2n ? y : y * x)) throw new Error('bad dynamic power');
+    }
+}
+squares();
 productRemainders();
 signedRemainders();
 console.log(words());

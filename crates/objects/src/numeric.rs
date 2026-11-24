@@ -263,9 +263,33 @@ pub fn js_scale_magnitude(
     Some(scale_words::<true>(rt, int::Output::Js(object.ty()), object.value(rt), negative, words, scalar))
 }
 
+/// Exact `a ** 2n` for a guarded JS BigInt. The caller checks the JS power size
+/// limit for external digits; every inline magnitude fits that limit when squared.
+pub fn js_square(rt: &mut Rt, a: crate::Gc<int::BigInt>) -> PyResult<Value> {
+    let ty = a.ty();
+    let out = int::Output::Js(ty);
+    let result = if let Some((_, words)) = a.magnitude() {
+        int::js_square_words(rt, ty, words)
+    } else if let Some(n) = a.inline() {
+        let n = n.unsigned_abs();
+        if let Ok(word) = u64::try_from(n) {
+            let p = u128::from(word) * u128::from(word);
+            if p <= i128::MAX as u128 { out.word(rt, p as i128) } else { out.high_unsigned(rt, p) }
+        } else {
+            int::js_square_words(rt, ty, &[n as u64, (n >> 64) as u64])
+        }
+    } else {
+        let wide = a.wide().expect("wide integer");
+        out.big(rt, Integer::from(int::magnitude::wide_square(wide.magnitude())))
+    };
+    black_box(a); // owns the borrowed magnitude across the result allocation
+    result
+}
+
 /// The binary kernel for a pair already known to be heap integers. When both digit
 /// arrays live in their objects, borrow them directly instead of probing the word
 /// kernel and redispatching. Neither operand can be zero in this representation.
+#[inline]
 pub fn js_magnitude_arithmetic(
     rt: &mut Rt, op: BinOp, left: crate::Gc<int::BigInt>, right: crate::Gc<int::BigInt>,
 ) -> Option<PyResult<Value>> {
@@ -275,12 +299,34 @@ pub fn js_magnitude_arithmetic(
     let (neg_a, a) = left.magnitude()?;
     let (neg_b, b) = right.magnitude()?;
     let ty = left.ty();
-    if matches!(op, BinOp::Add | BinOp::Sub)
+    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
         && let (Some(a), Some(b)) = (a.as_array::<4>(), b.as_array::<4>())
     {
-        let result = sum_words::<true>(rt, ty, neg_a, a, neg_b ^ (op == BinOp::Sub), b);
+        let result = if op == BinOp::Mul {
+            int::product4(rt, ty, neg_a != neg_b, a, b)
+        } else {
+            sum_words::<true>(rt, ty, neg_a, a, neg_b ^ (op == BinOp::Sub), b)
+        };
         black_box((left, right));
         return Some(result);
+    }
+    if op == BinOp::Mod {
+        if a.len() < b.len() {
+            return Some(Ok(left.value(rt)));
+        }
+        if let Some(c) = int::magnitude::radix_complement4(b) {
+            if let &[lo, hi, mid, top] = a {
+                // Only the low word can differ when a >= 2^256 - c.
+                if hi & mid & top != u64::MAX || lo < c.wrapping_neg() {
+                    return Some(Ok(left.value(rt)));
+                }
+                let r = i128::from(lo.wrapping_add(c));
+                return Some(int::Output::Js(ty).word(rt, if neg_a { -r } else { r }));
+            }
+            if let Some(words) = int::magnitude::remainder_mod4(a, c) {
+                return Some(int::js_four_words(rt, ty, neg_a, words));
+            }
+        }
     }
     let lhs = (left.value(rt), neg_a, a);
     let rhs = (right.value(rt), neg_b, b);
@@ -308,10 +354,7 @@ pub fn js_product_remainder(
     if let (Some(a), Some(b)) = (a.as_array::<4>(), b.as_array::<4>())
         && let Some(c) = int::magnitude::radix_complement4(m)
     {
-        let result = int::from_fill::<true>(rt, ty, na != nb, 4, |dest| {
-            dest.copy_from_slice(&int::magnitude::product_mod4(a, b, c));
-            4
-        });
+        let result = int::js_four_words(rt, ty, na != nb, int::magnitude::product_mod4(a, b, c));
         black_box((left, right, modulus));
         return Some(result);
     }

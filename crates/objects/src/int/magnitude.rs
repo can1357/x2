@@ -183,7 +183,7 @@ pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
 pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
     if let (Some(x), Some(y)) = (a.as_array::<4>(), b.as_array::<4>()) {
         // Fixed-width operands let LLVM keep the four partial products in registers.
-        product_block::<4, false>(x, y, &mut out[..8]);
+        mul4(x, y, &mut out[..8]);
         return 8;
     }
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
@@ -205,6 +205,12 @@ pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
         product_tail::<false>(a, tail, out);
     }
     a.len() + b.len()
+}
+
+/// Fixed operands for both the boxed product and the scratch product in modular arithmetic.
+#[inline]
+pub(crate) fn mul4(a: &[u64; 4], b: &[u64; 4], out: &mut [u64]) {
+    product_block::<4, false>(a, b, out);
 }
 
 #[inline]
@@ -236,18 +242,24 @@ fn product_block<const N: usize, const ADD: bool>(a: &[u64], block: &[u64; N], o
     top[..N].copy_from_slice(&window);
 }
 
-/// Computes a square into zeroed storage. Each off-diagonal product is computed once;
-/// combine twice their sum with the diagonal squares in a single carry pass.
+/// Computes a square without reading prior contents. Each off-diagonal product is computed
+/// once; combine twice their sum with the diagonal squares in a single carry pass.
+#[inline(always)]
 pub fn square(a: &[u64], out: &mut [u64]) -> usize {
     let n = a.len();
-    for (i, &x) in a.iter().enumerate() {
+    let Some((&first, rest)) = a.split_first() else { return 0 };
+    out[0] = 0;
+    let mut carry = 0;
+    for (digit, &y) in out[1..n].iter_mut().zip(rest) {
+        (*digit, carry) = first.carrying_mul(y, carry);
+    }
+    out[n] = carry;
+    for (i, &x) in a.iter().enumerate().skip(1) {
         let mut carry = 0;
         for (digit, &y) in out[2 * i + 1..i + n].iter_mut().zip(&a[i + 1..]) {
-            let z = u128::from(x) * u128::from(y) + u128::from(*digit) + carry;
-            *digit = z as u64;
-            carry = z >> 64;
+            (*digit, carry) = x.carrying_mul_add(y, *digit, carry);
         }
-        out[i + n] = carry as u64;
+        out[i + n] = carry;
     }
     let mut carry = 0;
     for (pair, &word) in out[..2 * n].as_chunks_mut::<2>().0.iter_mut().zip(a) {
@@ -579,13 +591,29 @@ fn fold4(r: &[u64; 4], carry: u64, c: u64) -> [u64; 4] {
 }
 
 #[inline]
-fn double_width_mod4(blocks: &[u64; 8], c: u64) -> [u64; 4] {
+fn fold_high4<const N: usize>(mut low: [u64; 4], high: &[u64; N], c: u64) -> [u64; 4] {
     let mut carry = 0;
-    let mut r = [0; 4];
-    for i in 0..4 {
-        (r[i], carry) = blocks[4 + i].carrying_mul_add(c, blocks[i], carry);
+    for i in 0..N {
+        (low[i], carry) = high[i].carrying_mul_add(c, low[i], carry);
     }
-    fold4(&r, carry, c)
+    for digit in &mut low[N..] {
+        let overflow;
+        (*digit, overflow) = digit.overflowing_add(carry);
+        carry = u64::from(overflow);
+    }
+    fold4(&low, carry, c)
+}
+
+/// Reduce a dividend with one through four excess words by `2^256 - c`.
+#[inline]
+pub(crate) fn remainder_mod4(a: &[u64], c: u64) -> Option<[u64; 4]> {
+    let (low, high) = a.split_first_chunk::<4>()?;
+    Some(match high {
+        &[x] => fold4(low, x, c),
+        &[x, y] => fold_high4(*low, &[x, y], c),
+        &[x, y, z] => fold_high4(*low, &[x, y, z], c),
+        _ => fold_high4(*low, high.as_array::<4>()?, c),
+    })
 }
 
 /// Keep both the four-word product window and its reduction fixed width, even
@@ -593,8 +621,9 @@ fn double_width_mod4(blocks: &[u64; 8], c: u64) -> [u64; 4] {
 #[inline]
 pub(crate) fn product_mod4(a: &[u64; 4], b: &[u64; 4], c: u64) -> [u64; 4] {
     let mut product = [0; 8];
-    product_block::<4, false>(a, b, &mut product);
-    double_width_mod4(&product, c)
+    mul4(a, b, &mut product);
+    let [low, high] = product.as_chunks::<4>().0 else { unreachable!() };
+    fold_high4(*low, high, c)
 }
 
 /// Unsigned remainder of two inline magnitudes (`a > b > 0`) into divisor-width storage.
@@ -610,16 +639,11 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if quotient_is_one(a, b) {
         return sub(a, b, out);
     }
-    if let Some(c) = radix_complement4(b) {
-        // A scalar times a field element frequently leaves just one high word.
-        let fixed = match a {
-            &[lo, hi, mid, top, carry] => Some(fold4(&[lo, hi, mid, top], carry, c)),
-            _ => a.as_array::<8>().map(|blocks| double_width_mod4(blocks, c)),
-        };
-        if let Some(words) = fixed {
-            out[..4].copy_from_slice(&words);
-            return 4;
-        }
+    if let Some(c) = radix_complement4(b)
+        && let Some(words) = remainder_mod4(a, c)
+    {
+        out[..4].copy_from_slice(&words);
+        return 4;
     }
     if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
         return len;
@@ -822,8 +846,8 @@ mod tests {
                     let mut out = vec![0; k];
                     let n = reduce_near_radix(|| a.iter().copied(), modulus.iter().copied(), &mut out).unwrap();
                     assert_eq!(big_from_limbs(&out[..n]), big_from_limbs(&a) % &m);
-                    if k == 4 && matches!(len, 5 | 8) {
-                        // Exercise both fixed-width folds, including a wrap and re-fold.
+                    if k == 4 && len <= 8 {
+                        // Exercise each fixed-width fold, including a wrap and re-fold.
                         for top in [1, 1 << 63, u64::MAX] {
                             a[len - 1] = top;
                             let n = remainder(&a, &modulus, &mut out);

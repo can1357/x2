@@ -115,7 +115,7 @@ use objects::{
 };
 
 pub(crate) use arguments::original_arguments;
-pub use bigint::{js_bigint_binary, js_bigint_binop};
+pub use bigint::{js_bigint_binary, js_bigint_binop, js_bigint_square};
 pub(crate) use collections::CollectionMethod;
 pub(crate) use host::on_thread_exit;
 pub(crate) use open_class::build as build_open_class;

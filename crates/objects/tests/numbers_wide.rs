@@ -510,6 +510,51 @@ fn modular_field_arithmetic_on_256_bit_ints_never_leaves_exact_results() {
     }
 }
 
+#[test]
+fn guarded_js_square_covers_all_storage_and_positive_result_boundaries() {
+    let mut rt = support::Runtime::new();
+    let out = int::Output::Js(rt.ty(objects::BuiltinType::Int));
+    for x in [
+        Integer::ZERO, Integer::from(-1), Integer::from(u64::MAX), Integer::from(i128::MIN),
+        Integer::from(1_u128 << 127), -patterned(4, 3), patterned(8, 5),
+        -patterned(9, 7), patterned(16, 9), -patterned(17, 11),
+    ] {
+        let result = out.from_digits(&mut rt, x.sign() == Sign::Minus, x.iter_u32_digits());
+        let base = Gc::<int::BigInt>::downcast(rt.ok(result)).expect("boxed integer");
+        let result = numeric::js_square(&mut rt, base);
+        assert_eq!(int::to_big(rt.ok(result)), &x * &x);
+    }
+}
+
+#[test]
+fn guarded_js_products_and_standalone_remainders_keep_the_dividend_sign() {
+    let mut rt = support::Runtime::new();
+    let m = (Integer::ONE << 256_usize) - u64::MAX;
+    let get = |rt: &mut support::Runtime, x: &Integer| Gc::<int::BigInt>::downcast(value(rt, x)).unwrap();
+    let divisor = get(&mut rt, &(-&m));
+    let a = get(&mut rt, &(-&m));
+    let b = get(&mut rt, &m);
+    let product = numeric::js_magnitude_arithmetic(&mut rt, BinOp::Mul, a, b).unwrap();
+    let product = rt.ok(product);
+    assert_eq!(int::to_big(product), -(&m * &m));
+    let product = Gc::<int::BigInt>::downcast(product).unwrap();
+    let r = numeric::js_magnitude_arithmetic(&mut rt, BinOp::Mod, product, divisor).unwrap();
+    assert_eq!(int::to_big(rt.ok(r)), Integer::ZERO);
+
+    for x in [
+        -(&m - 1_u32), -&m, -(&m + 1_u32), -(Integer::ONE << 256_usize),
+        -patterned(6, 47), -patterned(7, 53), -patterned(8, 59),
+    ] {
+        let a = get(&mut rt, &x);
+        let result = numeric::js_magnitude_arithmetic(&mut rt, BinOp::Mod, a, divisor).unwrap();
+        let result = rt.ok(result);
+        assert_eq!(int::to_big(result), &x % &m);
+        if x.magnitude() < m.magnitude() {
+            assert_eq!(result, a.value(&rt));
+        }
+    }
+}
+
 /// Long operands take x2's kernels (Karatsuba, Toom-3, the transform, Burnikel–Ziegler and
 /// the decimal splitting) in both languages' semantics: Python floors quotients and gives
 /// remainders the divisor's sign; JavaScript BigInt truncates and gives them the dividend's.

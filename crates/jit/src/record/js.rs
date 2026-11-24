@@ -280,6 +280,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 Operand::reg(insn.b)
             };
             let (x, y) = if f & JS_BR_CMP_CONST_LEFT != 0 { (y, x) } else { (x, y) };
+            bigint::sign_adjust(rec, insn, op, x, y);
             match compare(rec, op, x, y)? {
                 Some(scratch) => {
                     rec.scratch = scratch;
