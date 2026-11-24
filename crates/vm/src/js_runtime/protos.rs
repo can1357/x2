@@ -51,6 +51,10 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         add_natives(&mut vm.rt, storage, defs)?;
         vm.set_state(key, proto);
     }
+    // Annex B: `Object.prototype.__proto__`, a configurable, non-enumerable accessor.
+    let object_proto = vm.state(&JS_OBJECT_PROTO_KEY);
+    let key = super::name(&mut vm.rt, "__proto__")?;
+    super::open_class::define_accessor(&mut vm.rt, object_proto, key, Some(&PROTO_GET), Some(&PROTO_SET), false)?;
     // `Function.prototype` is itself a function named "" of length 0 (ECMA-262 §20.2.3);
     // functions that delete their own `name` or `length` inherit these.
     let function_proto = Gc::<Dict>::exact(vm.state(&JS_FUNCTION_PROTO_KEY)).expect("installed above");
@@ -2173,6 +2177,44 @@ fn object_property_is_enumerable(rt: &mut Rt, _: Value, args: &[Value]) -> PyRes
     let key = super::properties::key(rt, arg(args, 1))?;
     let own = super::properties::reflect_own(rt, args[0], key)?;
     Ok(Value::from_bool(own.is_some_and(super::properties::Property::enumerable)))
+}
+
+/// The getter of `Object.prototype.__proto__` (Annex B): `[[GetPrototypeOf]]` of `this`.
+static PROTO_GET: MethodDef = MethodDef::method(
+    "get __proto__",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: object_proto_get },
+)
+.with_js_receiver();
+
+/// The setter of `Object.prototype.__proto__` (Annex B): `[[SetPrototypeOf]]` of an object
+/// `this` to an object or `null`; anything else is ignored.
+static PROTO_SET: MethodDef = MethodDef::method(
+    "set __proto__",
+    NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: object_proto_set },
+)
+.with_js_receiver()
+.with_js_length(1);
+
+fn object_proto_get(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let this = arg(args, 0);
+    if this.is_none() || this.is_undefined() {
+        return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    super::proxy::get_prototype_of(rt, this)
+}
+
+fn object_proto_set(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (this, proto) = (arg(args, 0), arg(args, 1));
+    if this.is_none() || this.is_undefined() {
+        return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    if !super::is_js_object(this) || (!proto.is_none() && !super::is_js_object(proto)) {
+        return Ok(Value::UNDEFINED);
+    }
+    if !super::proxy::set_prototype_of(rt, this, proto)? {
+        return Err(type_error(rt, "Object.prototype.__proto__ setter failed"));
+    }
+    Ok(Value::UNDEFINED)
 }
 
 fn object_is_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
