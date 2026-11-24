@@ -74,6 +74,11 @@ fn http_error_paths() {
 }
 
 #[test]
+fn upgrade_and_connect_heads_carry_trailing_bytes() {
+    check("upgrade_head");
+}
+
+#[test]
 fn tls_verifies_peers_and_wraps_existing_sockets() {
     check("tls_roundtrip");
 }
