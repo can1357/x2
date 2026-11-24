@@ -2359,13 +2359,21 @@ fn create_readable_event_ops(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     })
 }
 
-/// Probes the ordinary null-prototype listener table without descriptor or prototype lookup.
+/// An own data listener shadows the prototype; only a miss needs the table's prototype.
 fn event_property(rt: &mut Rt, events: Value, key: Value) -> PyResult<Value> {
     if key.is_str()
         && let Some(storage) = super::exact_property_dict(rt, events)
-        && super::properties::prototype(rt, storage).is_some_and(Value::is_none)
     {
-        return Ok(dict::lookup(rt, storage, key)?.unwrap_or(Value::UNDEFINED));
+        match dict::lookup_fast(rt, storage, key) {
+            Some(Some(handler)) => return Ok(handler),
+            found if super::properties::prototype(rt, storage).is_some_and(Value::is_none) => {
+                return match found {
+                    Some(None) => Ok(Value::UNDEFINED),
+                    _ => Ok(dict::lookup(rt, storage, key)?.unwrap_or(Value::UNDEFINED)),
+                };
+            }
+            _ => {}
+        }
     }
     get_elem(rt, events, key)
 }
@@ -2833,22 +2841,15 @@ fn remove_listener_from_bound(
 fn event_emitter_emit(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Value> {
     let state = Gc::<Tuple>::exact(state).expect("EventEmitter emit state");
     let s = tuple::as_slice(&state);
-    let monitor = s[EE_MONITOR];
-    let capture = s[EE_CAPTURE];
-    let unhandled = s[EE_UNHANDLED];
-    let add_catch = s[EE_ADD_CATCH];
-    let fallback = s[EE_FALLBACK];
-    let events_key = s[EE_K_EVENTS];
     let error = s[EE_K_ERROR];
-    let emit = s[EE_K_EMIT];
     let this = arg(args, 0);
     let event = arg(args, 1);
     let payload = args.get(2..).unwrap_or(&[]);
-    let events = get_prop(rt, this, events_key)?;
+    let events = get_prop(rt, this, s[EE_K_EVENTS])?;
     let is_error = event == error || Gc::<Str>::exact(event).is_some_and(|text| super::str_is(text, "error"));
     if events.is_undefined() {
         return if is_error {
-            call_this(rt, unhandled, Value::UNDEFINED, &[arg(payload, 0)])
+            call_this(rt, s[EE_UNHANDLED], Value::UNDEFINED, &[arg(payload, 0)])
         } else {
             Ok(Value::FALSE)
         };
@@ -2857,17 +2858,17 @@ fn event_emitter_emit(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Val
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, events);
         if is_error {
-            if !event_property(rt, events, monitor)?.is_undefined() {
-                let notify = get_prop(rt, this, emit)?;
+            if !event_property(rt, events, s[EE_MONITOR])?.is_undefined() {
+                let notify = get_prop(rt, this, s[EE_K_EMIT])?;
                 abi::rooted(rt, payload.len() + 2, |rt, args| {
                     args.set(0, notify);
-                    args.set(1, monitor);
+                    args.set(1, s[EE_MONITOR]);
                     args.copy_from_slice(2, payload);
                     call_this(rt, args[0], this, &args[1..])
                 })?;
             }
             if get_prop(rt, events, error)?.is_undefined() {
-                return call_this(rt, unhandled, Value::UNDEFINED, &[arg(payload, 0)]);
+                return call_this(rt, s[EE_UNHANDLED], Value::UNDEFINED, &[arg(payload, 0)]);
             }
         }
         let handler = event_property(rt, events, event)?;
@@ -2875,7 +2876,7 @@ fn event_emitter_emit(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Val
             return Ok(Value::FALSE);
         }
         roots.set(0, handler);
-        let invoke = |rt: &mut Rt, listener| emit_one(rt, this, listener, payload, event, capture, add_catch);
+        let invoke = |rt: &mut Rt, listener| emit_one(rt, this, listener, payload, event, s);
         if is_callable(rt, handler) {
             invoke(rt, handler)?;
         } else if let Some(items) = Gc::<List>::exact(handler)
@@ -2896,7 +2897,7 @@ fn event_emitter_emit(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Val
             abi::rooted(rt, 1, |rt, roots| {
                 let payload = list::from_slice(rt, payload)?;
                 roots.set(0, payload);
-                call_this(rt, fallback, this, &[event, handler, payload])
+                call_this(rt, s[EE_FALLBACK], this, &[event, handler, payload])
             })?;
         }
         Ok(Value::TRUE)
@@ -2909,8 +2910,7 @@ fn emit_one(
     listener: Value,
     payload: &[Value],
     event: Value,
-    capture: Value,
-    add_catch: Value,
+    state: &[Value],
 ) -> PyResult<()> {
     let result = if is_js_instance(rt, listener, &JS_ONCE_WRAP_TYPE) {
         invoke_once_wrap(rt, listener, payload)?
@@ -2920,10 +2920,10 @@ fn emit_one(
     if !result.is_undefined() && !result.is_none() {
         abi::rooted(rt, 2, |rt, roots| {
             roots.set(0, result);
-            if js_truthy(get_elem(rt, this, capture)?) {
+            if js_truthy(get_elem(rt, this, state[EE_CAPTURE])?) {
                 let args = list::from_slice(rt, payload)?;
                 roots.set(1, args);
-                call_this(rt, add_catch, Value::UNDEFINED, &[this, result, event, args])?;
+                call_this(rt, state[EE_ADD_CATCH], Value::UNDEFINED, &[this, result, event, args])?;
             }
             Ok(())
         })?;
