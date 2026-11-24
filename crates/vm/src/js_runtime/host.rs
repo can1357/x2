@@ -216,7 +216,6 @@ pub(crate) struct JsHost {
     external_work: Cell<u32>,
     fs_completions: RefCell<Option<super::fs_native::CompletionSource>>,
     /// Descriptor readiness and child exits (ADR 0185).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     reactor: RefCell<Option<super::reactor::Reactor>>,
     /// Native tasks other threads post to this host (`remote`), once something asked for
     /// the queue.
@@ -274,7 +273,6 @@ impl JsHost {
             resumes: Cell::new(0),
             external_work: Cell::new(0),
             fs_completions: RefCell::new(None),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             reactor: RefCell::new(None),
             remote: RefCell::new(None),
             polling: Cell::new(false),
@@ -326,7 +324,6 @@ unsafe impl NativeObject for JsHost {
         if let Some(source) = self.fs_completions.borrow().as_ref() {
             source.trace(tracer);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(reactor) = self.reactor.borrow().as_ref() {
             reactor.trace(tracer);
         }
@@ -682,35 +679,21 @@ pub(crate) fn report_pending_uncaught(vm: &mut VmThread) -> PyResult<()> {
 }
 
 /// The descriptor reactor owned by this host (ADR 0185).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn reactor(host: &Value) -> &RefCell<Option<super::reactor::Reactor>> {
     &host_ref(host).reactor
 }
 
 /// Whether the reactor has reports waiting for the next dispatch.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn reactor_ready(hv: &Value) -> bool {
     host_ref(hv).reactor.borrow().as_ref().is_some_and(super::reactor::Reactor::has_ready)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn reactor_referenced(hv: &Value) -> bool {
     host_ref(hv).reactor.borrow().as_ref().is_some_and(super::reactor::Reactor::is_referenced)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn reactor_referenced(_: &Value) -> bool {
-    false
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn reactor_watching(hv: &Value) -> bool {
     host_ref(hv).reactor.borrow().as_ref().is_some_and(super::reactor::Reactor::has_watches)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn reactor_watching(_: &Value) -> bool {
-    false
 }
 
 /// Node's poll phase, never waiting: one turn of the libuv loop (not re-entrantly; Node-API
@@ -726,7 +709,6 @@ pub(super) fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         host_ref(&hv).polling.set(false);
         checkpoint(vm)?;
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     super::reactor::dispatch(vm, hv).map(drop)?;
     Ok(())
 }
@@ -1941,7 +1923,6 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     if h.jobs_pending() {
         return Ok(());
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if reactor_ready(&hv) {
         return Ok(());
     }

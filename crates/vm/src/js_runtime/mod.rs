@@ -69,7 +69,6 @@ mod regexp;
 pub mod event_loop;
 mod remote;
 mod protos;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod reactor;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod net_native;
@@ -80,7 +79,6 @@ mod js_error;
 mod native_entry;
 mod runtime_native;
 mod wyhash;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod worker;
 mod trace_leaf;
 mod resolve;
@@ -360,16 +358,9 @@ pub fn run_main(vm: &mut VmThread, namespace: Gc<Dict>, code: Gc<crate::code::Co
 /// runs there (ADR 0194). The worker's exit code and unhandled error go to its parent.
 ///
 /// # Errors
-/// `RuntimeError` for an unknown channel, or where workers are unsupported (no reactor).
+/// `RuntimeError` for an unknown channel.
 pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        worker::run_worker(vm, id)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(vm.rt.raise(objects::Exc::RuntimeError, format_args!("node:worker_threads needs macOS or Linux (worker channel {id})")))
-    }
+    worker::run_worker(vm, id)
 }
 
 /// Drives an imported module's top-level await before returning its namespace to a sync caller.
@@ -1582,7 +1573,6 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:net" {
         return net_native::net_module(vm_of(rt));
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:worker" {
         return worker::module(vm_of(rt));
     }

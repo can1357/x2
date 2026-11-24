@@ -7,10 +7,10 @@
 //!
 //! Parent and worker talk through a [`Channel`]: per direction, a queue of interpreter-neutral
 //! [`Message`]s (direct snapshots of ordinary data, or `internal:serialize` bytes with the
-//! stores of shared buffers, moved buffer storage, port endpoints and owned file descriptors) and a
-//! non-blocking pipe whose read end the receiving JS host watches with its reactor (ADR 0185):
-//! a sender queues the message, then writes one byte, which wakes the receiver's loop wherever
-//! it waits. A referenced watch keeps the receiving loop alive (the parent's until the worker's
+//! stores of shared buffers, moved buffer storage, port endpoints and owned file descriptors)
+//! and a thread-safe wake-up (an async watch of the receiving JS host, ADR 0185): a sender
+//! queues the message, then raises the watch, which wakes the receiver's loop wherever it
+//! waits. A referenced watch keeps the receiving loop alive (the parent's until the worker's
 //! exit message; the worker's while `parentPort` has `message` listeners).
 //!
 //! A worker's control record lives in a process-wide table until its thread finishes.
@@ -29,7 +29,6 @@ mod data;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::fd::RawFd;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use abi::{Thread, Value};
@@ -84,32 +83,19 @@ struct Inbox {
     messages: VecDeque<Message>,
     signaled: bool,
     closed: bool,
+    /// The receiving host's async watch, once its reactor watches this side. A message queued
+    /// before then latches [`Inbox::signaled`], raised when the watch is installed.
+    wake: Option<Arc<reactor::Signal>>,
 }
 
 /// One direction of a channel.
 struct Side {
     inbox: Mutex<Inbox>,
-    /// The pipe: the receiver watches `read`, senders write a byte to `write`.
-    read: RawFd,
-    write: RawFd,
 }
 
 impl Side {
-    fn new() -> std::io::Result<Self> {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` holds two descriptors for `pipe` to fill.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        for fd in fds {
-            // SAFETY: fresh descriptors this side owns.
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-        Ok(Self { inbox: Mutex::default(), read: fds[0], write: fds[1] })
+    fn new() -> Self {
+        Self { inbox: Mutex::default() }
     }
 
     fn inbox(&self) -> MutexGuard<'_, Inbox> {
@@ -123,49 +109,55 @@ impl Side {
             return false;
         }
         inbox.messages.push_back(message);
-        self.signal(&mut inbox);
+        Self::signal(&mut inbox);
         true
     }
 
-    /// Readiness is latched: a single byte covers even a queue larger than the pipe.
-    fn signal(&self, inbox: &mut Inbox) {
+    /// Latches readiness and raises the receiver's watch, if it has one.
+    fn signal(inbox: &mut Inbox) {
         if !inbox.signaled && !inbox.messages.is_empty() {
-            let byte = 1u8;
-            // SAFETY: both pipe ends remain live; no other use writes this pipe.
-            while unsafe { libc::write(self.write, (&raw const byte).cast(), 1) } < 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {}
             inbox.signaled = true;
+            if let Some(wake) = &inbox.wake {
+                wake.raise();
+            }
         }
     }
 
+    /// Installs the receiver's watch, raising a latch left by a message queued before it existed.
+    fn set_wake(&self, wake: Arc<reactor::Signal>) {
+        let mut inbox = self.inbox();
+        if !inbox.signaled && !inbox.messages.is_empty() {
+            inbox.signaled = true;
+        }
+        let pending = inbox.signaled;
+        inbox.wake = Some(Arc::clone(&wake));
+        if pending {
+            wake.raise();
+        }
+    }
+
+    /// Re-arms a paused, nonempty inbox after its watch was (re-)installed.
+    fn rearm(&self) {
+        Self::signal(&mut self.inbox());
+    }
+
     /// Pop only the next message. A paused watch acknowledges readiness without removing a
-    /// user message; starting it again re-arms the pipe. A close at the head is always ready.
+    /// user message; starting it again re-arms the watch. A close at the head is always ready.
     fn pop(&self, receive_messages: bool) -> Option<Message> {
         let mut inbox = self.inbox();
         let ready = receive_messages || matches!(inbox.messages.front(), Some(Message::Control(CLOSE, _)));
         let result = if ready { inbox.messages.pop_front() } else { None };
         if inbox.signaled && (!ready || inbox.messages.is_empty()) {
-            let mut byte = 0u8;
-            // SAFETY: reads at most one byte into a live local.
-            while unsafe { libc::read(self.read, (&raw mut byte).cast(), 1) } < 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {}
             inbox.signaled = false;
-        } else if ready {
-            self.signal(&mut inbox);
+        } else if ready && !inbox.messages.is_empty() {
+            // Messages remain: an async wake is coalesced, not level-triggered like the poll
+            // watch on a pipe was, so raise again to keep the callback running next turn.
+            inbox.signaled = true;
+            if let Some(wake) = &inbox.wake {
+                wake.raise();
+            }
         }
         result
-    }
-}
-
-impl Drop for Side {
-    fn drop(&mut self) {
-        // SAFETY: the descriptors belong to this side and are closed once.
-        unsafe {
-            libc::close(self.read);
-            libc::close(self.write);
-        }
     }
 }
 
@@ -177,14 +169,11 @@ struct Port {
 }
 
 impl Port {
-    fn pair(rt: &mut Rt) -> PyResult<[Self; 2]> {
-        let side = |rt: &mut Rt| {
-            Side::new().map(Arc::new).map_err(|error| throw(rt, &JS_ERROR_TYPE, Exc::OSError, format_args!("pipe: {error}")))
-        };
-        let a = side(rt)?;
-        let b = side(rt)?;
+    fn pair() -> [Self; 2] {
+        let a = Arc::new(Side::new());
+        let b = Arc::new(Side::new());
         let to_a = Arc::downgrade(&a);
-        Ok([Self { incoming: a, outgoing: Arc::downgrade(&b) }, Self { incoming: b, outgoing: to_a }])
+        [Self { incoming: a, outgoing: Arc::downgrade(&b) }, Self { incoming: b, outgoing: to_a }]
     }
 }
 
@@ -425,7 +414,7 @@ fn open(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     for index in 0..list::len(items) {
         argv.push(string_arg(rt, slot(items, index), "argv item")?);
     }
-    let [parent, worker] = Port::pair(rt)?;
+    let [parent, worker] = Port::pair();
     let channel = Arc::new(Channel {
         parent: Arc::clone(&parent.incoming),
         path,
@@ -474,7 +463,7 @@ fn worker_port(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 
 /// A new entangled pair, unreferenced and not receiving events until started.
 fn pair(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
-    let [a, b] = Port::pair(rt)?;
+    let [a, b] = Port::pair();
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, Handle::new_value(rt, Some(a))?);
         let b = Handle::new_value(rt, Some(b))?;
@@ -508,11 +497,12 @@ fn watch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let h = handle(rt, &value)?;
     let borrowed = h.port.borrow();
     let Some(port) = borrowed.as_ref() else { return Ok(Value::UNDEFINED) };
-    port.incoming.signal(&mut port.incoming.inbox());
     let token = if let Some(token) = h.watch.get() {
+        port.incoming.rearm();
         token
     } else {
-        let token = reactor::watch_fd(vm_of(rt), port.incoming.read, reactor::READABLE, arg(args, 1))?;
+        let (token, wake) = reactor::watch_signal(vm_of(rt), arg(args, 1))?;
+        port.incoming.set_wake(wake);
         h.watch.set(Some(token));
         token
     };
