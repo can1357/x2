@@ -451,32 +451,7 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     // Called directly (`'a'.__mul__(x)`), the method reports `__index__`'s error, as
     // CPython's `sq_repeat` wrapper does; the `*` operator checks first (`number::repeat_slot`).
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
-    let text = receiver(this);
-    if count <= 0 || len(text) == 0 {
-        return Ok(rt.shared.get_mut().consts.empty_str);
-    }
-    if count == 1 {
-        return exact(rt, text);
-    }
-    let length = len(text)
-        .checked_mul(count as usize)
-        .filter(|&length| isize::try_from(length).is_ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "repeated string is too long"))?;
-    let result = allocation(rt, rt.ty(BuiltinType::Str), length, maximum_for(text))?;
-    let bytes = len(text) * text.width();
-    let total = length * text.width();
-    // SAFETY: the source is immutable, result is fresh, and every copied prefix is initialized.
-    unsafe {
-        let output = result.payload().cast_mut();
-        ptr::copy_nonoverlapping(text.payload(), output, bytes);
-        let mut filled = bytes;
-        while filled < total {
-            let size = filled.min(total - filled);
-            ptr::copy_nonoverlapping(output, output.add(filled), size);
-            filled += size;
-        }
-    }
-    Ok(result.value(rt))
+    super::repeat(rt, receiver(this), count.max(0) as usize, false)
 }
 
 macro_rules! comparison {

@@ -1600,6 +1600,87 @@ fn sequence_joins_surrogates(parts: impl Iterator<Item = Gc<Str>>) -> bool {
     false
 }
 
+/// Code points as UTF-16 decoding sees them. A stored astral point is already decoded,
+/// but a Python string can also store the two halves next to each other.
+fn decoded_points(text: Gc<Str>) -> impl Iterator<Item = u32> {
+    let mut points = code_points(text).peekable();
+    std::iter::from_fn(move || {
+        let high = points.next()?;
+        if is_high_surrogate(high)
+            && let Some(low) = points.next_if(|&cp| is_low_surrogate(cp))
+        {
+            return Some(combine_surrogates(high, low));
+        }
+        Some(high)
+    })
+}
+
+fn combine_surrogates(high: u32, low: u32) -> u32 {
+    0x1_0000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+}
+
+/// JavaScript repetition preserves UTF-16 units, combining adjacent surrogate halves.
+/// The caller enforces its UTF-16 length limit before allocation.
+pub fn repeat_utf16(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> {
+    repeat(rt, text, count, true)
+}
+
+fn repeat(rt: &mut Rt, text: Gc<Str>, count: usize, utf16: bool) -> PyResult<Value> {
+    if count == 0 || len(text) == 0 {
+        return Ok(rt.shared.get().consts.empty_str);
+    }
+    if count == 1 {
+        return exact(rt, text);
+    }
+    let wide_utf16 = utf16 && text.width() != 1 && len(text) > 1;
+    let points = if wide_utf16 { decoded_points(text).count() } else { len(text) };
+    let joins = wide_utf16 && joins_surrogates(text, text);
+    // For L-mid-H with joining halves, the result is L (mid-HL) ... mid H:
+    // one leading low, a periodic interior, and a final unpaired high.
+    let edge = usize::from(joins);
+    let period = points - edge;
+    let length = period
+        .checked_mul(count)
+        .and_then(|n| n.checked_add(edge))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "repeated string is too long"))?;
+    let merged = joins || points != len(text);
+    let maximum = if merged { 0x10_FFFF } else { maximum_for(text) };
+    let result = unfilled_allocation(rt, length, maximum)?;
+    if !merged {
+        copy_into(result, 0, text);
+    } else {
+        for (index, cp) in decoded_points(text).take(period).enumerate() {
+            write_point(result, index, cp);
+        }
+        if joins {
+            let high = text.point(len(text) - 1);
+            write_point(result, period, combine_surrogates(high, text.point(0)));
+            write_point(result, length - 1, high);
+        }
+    }
+
+    let width = result.width();
+    let total = (length - 2 * edge) * width;
+    let mut filled = period * width;
+    // SAFETY: the fresh result has an initialized period starting at `edge`. Every
+    // subsequent copy is from that initialized prefix to a disjoint range in the
+    // same payload, stopping before the final high surrogate when boundaries join.
+    unsafe {
+        let output = result.payload().cast_mut().add(edge * width);
+        if filled == 1 {
+            ptr::write_bytes(output.add(1), output.read(), total - 1);
+        } else {
+            while filled < total {
+                let size = filled.min(total - filled);
+                ptr::copy_nonoverlapping(output, output.add(filled), size);
+                filled += size;
+            }
+        }
+    }
+    Ok(result.value(rt))
+}
+
 /// The JavaScript string of the strs `parts` concatenated: their code points in order with
 /// every high surrogate directly followed by a low surrogate combined into one astral code
 /// point, as UTF-16 concatenation reads them. Non-strs are skipped.

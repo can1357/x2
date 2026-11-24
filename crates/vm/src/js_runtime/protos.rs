@@ -1737,22 +1737,33 @@ fn string_replace_all(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 }
 
 fn string_repeat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let count = arg(args, 1);
+    if let Some(text) = Gc::<Str>::exact(args[0]) {
+        return repeat_string(rt, text, count);
+    }
     let text = this_str(rt, args)?;
-    let len = string::utf16_len(text);
-    let count = to_integer(rt, arg(args, 1))?;
+    // Count conversion can call user code. A coerced receiver is not necessarily
+    // reachable from the arguments, unlike the exact string on the fast path.
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, text.value(rt));
+        repeat_string(rt, text, count)
+    })
+}
+
+fn repeat_string(rt: &mut Rt, text: Gc<Str>, count: Value) -> PyResult<Value> {
+    let count = to_integer(rt, count)?;
     if count < 0.0 || count.is_infinite() {
         return Err(range_error(rt, format_args!("Invalid count value: {}", number_to_text(count))));
     }
     let count = count as usize;
-    if len.saturating_mul(count) > 1 << 29 {
+    // At most two UTF-16 units per stored point; only scan astral text when the
+    // upper bound can actually exceed the JS limit.
+    const LIMIT: usize = 1 << 29;
+    let points = string::len(text).saturating_mul(count);
+    if points > LIMIT || (points > LIMIT / 2 && string::utf16_len(text).saturating_mul(count) > LIMIT) {
         return Err(range_error(rt, "Invalid string length"));
     }
-    if count == 1 || len == 0 { return Ok(text.value(rt)); }
-    if count == 0 { return new_str(rt, ""); }
-    if let Some(bytes) = string::narrow_units(&text) {
-        return string::padded_latin1(rt, bytes, bytes, len * (count - 1), false);
-    }
-    from_utf16(rt, &utf16_units(text).repeat(count))
+    string::repeat_utf16(rt, text, count)
 }
 
 /// `padStart`/`padEnd`.
