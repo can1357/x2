@@ -15,6 +15,11 @@
 //! the trace, without hot exits or start chains at the `new`. The `jit_shape_js_throw*.js`
 //! programs (outputs from node) throw errors their `catch` clause cannot observe, which the
 //! trace neither builds nor raises, and errors it observes after all.
+//! The `jit_shape_js_const*.js` programs (outputs from node) read module `const`s from
+//! hoisted functions: folded when nothing can run before their initializer, real bindings
+//! with their dead zone otherwise. `jit_shape_js_fused_compare.js` (output from node) drives
+//! the compare-and-branch the interpreter runs inside the preceding instruction across the
+//! immediate-int range, NaN, a dead zone, polled back edges and compiled loop headers.
 
 use std::process::Command;
 
@@ -687,4 +692,66 @@ fn the_javascript_join_plan_follows_every_change_of_the_array() {
         data!("jit_shape_join_plan_edges.js"),
         include_str!("data/jit_shape_join_plan_edges.out"),
     );
+}
+
+/// The `cells:` lines of `program`'s bytecode listing: the bindings its code reads as cells.
+fn cell_lines(program: &str) -> Vec<String> {
+    let (listing, _) = run(&["--dump=bc"], program);
+    listing.lines().filter(|line| line.trim_start().starts_with("cells:")).map(str::to_owned).collect()
+}
+
+/// Primitive `const`s declared before any statement that can run code are constants in the
+/// hoisted functions too: no code object keeps a cell for `N` or `LIMIT`, while `AFTER`,
+/// declared after a `let`, stays a binding. Parameters, locals and block bindings of the
+/// same name shadow them, and generators, async functions and class bodies read them.
+#[test]
+fn prefix_constants_fold_into_hoisted_functions() {
+    let program = data!("jit_shape_js_const_prefix.js");
+    same_everywhere(
+        program,
+        "10,-2.5,s,true,,,5000,4,5 1 2 inner numberstringundefinedobject 11 10\n\
+         10,11 10 10 6 10,-2.5,s,true,,,5000,4,6\n25010 25010 4990 4990\n10\n",
+    );
+    let cells = cell_lines(program);
+    assert!(
+        !cells.iter().any(|line| line.contains(" N ") || line.contains(" LIMIT ")),
+        "a prefix constant is still read through a cell: {cells:?}"
+    );
+    assert!(cells.iter().any(|line| line.contains(" AFTER ")), "`AFTER` was folded: {cells:?}");
+}
+
+/// A hoisted function called before a `const`'s initializer (from a statement, a class
+/// static block, a later declarator of the same list) throws `ReferenceError`, and returns
+/// the value afterwards: such constants stay cells.
+#[test]
+fn a_const_a_hoisted_function_can_reach_early_keeps_its_dead_zone() {
+    let program = data!("jit_shape_js_const_tdz.js");
+    same_everywhere(
+        program,
+        "ReferenceError 1 ReferenceError number ReferenceError 8 ReferenceError 4 85000\n",
+    );
+    let cells = cell_lines(program);
+    assert!(cells.iter().any(|line| line.contains(" N ")), "`N` was folded: {cells:?}");
+}
+
+/// An assignment to a prefix `const` throws `TypeError` and direct `eval` reads it by name,
+/// beside functions that only read it.
+#[test]
+fn a_written_or_evaluated_prefix_const_stays_one_binding() {
+    same_everywhere(data!("jit_shape_js_const_observed.js"), "true 10 5010 s10 21 50000 50000\n");
+}
+
+/// `++`/`--`, `x + k`, `k + x`, `x - k` and a closure variable read, each followed by the
+/// compare-and-branch the interpreter runs inside them: counters crossing 2**46 in both
+/// directions (floats from there on), every comparison with NaN, -0, the range bounds and
+/// non-numbers on either side as taken and untaken branches, a closure variable read in its
+/// dead zone, 4000 allocating back edges per pair, and compares that are loop headers
+/// entered from the instruction before them once the JIT has compiled them.
+#[test]
+fn a_compare_run_inside_the_instruction_before_it_keeps_every_edge() {
+    let program = data!("jit_shape_js_fused_compare.js");
+    same_everywhere(program, include_str!("data/jit_shape_js_fused_compare.js.out"));
+    let (_, log) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=trace"], program);
+    let headers = log.lines().filter(|line| line.contains(" Loop at header pc ")).count();
+    assert!(headers >= 3, "the compares at loop headers were not compiled:\n{log}");
 }

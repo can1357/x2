@@ -57,6 +57,16 @@ on the left. `JS_BINOP_KV` is `JS_BINOP_K` with the constant-left flag in its X 
 Both retain source operand order for coercion; neither requires a temporary register for
 the constant. The verifier, liveness analysis and disassembler use the decoded operand roles.
 
+A read of an unexported module-level `const` with a primitive literal initializer compiles
+to that constant (so to these operand forms) when no code can observe the binding
+uninitialized: every read that follows the declaration, and reads in hoisted function
+declarations when the `const` is in the module's inert prefix (only function declarations,
+imports, empty statements, string-literal statements and earlier such declarators precede
+it) and the module exports no function declaration (`export function`, `export default
+function`, a local `export { … }` list), which an import cycle could call before the body
+runs. Scripts never fold, and a `const` that any function writes or passes to direct `eval`
+keeps its cell for every use.
+
 Changes to report 08 made here:
 
 1. `ENTER` (0x67) exists; every code object starts with it.

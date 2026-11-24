@@ -45,6 +45,7 @@ use compiler::opflags::{
     JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TONUMERIC, JS_UNARY_TOSTRING,
 };
 use objects::dict::{self, Dict};
+use objects::int;
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::{Gc, Rt, to_abi, unit_to_abi};
@@ -179,6 +180,24 @@ fn fast_numbers(op: u32, x: Value, y: Value) -> Option<Value> {
     }
 }
 
+/// `x === y` for two values that are not both numbers, decided without a call. `None`
+/// when long strings, two big ints or two `BigInt`s need their contents compared: every
+/// other pair is equal only when identical.
+#[inline(always)]
+fn leaf_strict_eq(x: Value, y: Value) -> Option<bool> {
+    if x == y {
+        Some(true)
+    } else if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) {
+        string::eq_short(a, b)
+    } else if (x.is_bigint() && y.is_bigint())
+        || (int::js_object(x).is_some() && int::js_object(y).is_some())
+    {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 /// `op` decided without running anything or allocating: numbers, and strict
 /// (in)equality of any two values. `None` means "ask the slow path".
 #[inline(always)]
@@ -200,6 +219,38 @@ pub fn fast_binop(op: u32, x: Value, y: Value) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// [`fast_binop`] for the fast handler variants (D8): it also declines what needs a call
+/// (a float remainder, a comparison of contents), so those handlers keep no frame for it
+/// and the generic variant decides instead. It repeats the cases rather than sharing them:
+/// native callback loops inline [`fast_binop`], and their inlining is sensitive to its size.
+#[inline(always)]
+fn leaf_binop(op: u32, x: Value, y: Value) -> Option<Value> {
+    if x.is_int() && y.is_int() {
+        return int_binop(op, x, y);
+    }
+    if let (Some(a), Some(b)) = (number(x), number(y)) {
+        return if op == JS_OP_MOD { None } else { float_binop(op, a, b) };
+    }
+    match op {
+        JS_OP_SEQ | JS_OP_SNE => {
+            leaf_strict_eq(x, y).map(|equal| Value::from_bool(equal == (op == JS_OP_SEQ)))
+        }
+        JS_OP_AEQ | JS_OP_ANE => {
+            let x_nullish = x.is_none() || x.is_undefined();
+            let y_nullish = y.is_none() || y.is_undefined();
+            (x_nullish || y_nullish)
+                .then(|| Value::from_bool((x_nullish && y_nullish) == (op == JS_OP_AEQ)))
+        }
+        _ => None,
+    }
+}
+
+/// [`leaf_binop`] in a fast handler variant, [`fast_binop`] in a generic one.
+#[inline(always)]
+fn handler_binop(o: impl Operands, op: u32, x: Value, y: Value) -> Option<Value> {
+    if o.fast() { leaf_binop(op, x, y) } else { fast_binop(op, x, y) }
 }
 
 /// `op` on an int, float, bool, `null` or `undefined`, without running anything;
@@ -591,7 +642,7 @@ unsafe extern "C" fn set_elem_slow(
 /// Handler-body contract.
 #[inline(always)]
 unsafe fn binop_into(st: &mut St, o: impl Operands, op: u32, x: Value, y: Value) -> Ctl {
-    let value = if let Some(value) = fast_binop(op, x, y) {
+    let value = if let Some(value) = handler_binop(o, op, x, y) {
         value
     } else {
         slow!(st, o, binop_slow(st.th, op, x, y))
@@ -770,6 +821,22 @@ unsafe fn train_binary(
 pub unsafe fn JS_BINOP_K(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified operands; the X word exists.
     let (value, constant, flags) = unsafe { (st.r(o.b()), st.k(o.c()), st.fetch().bits()) };
+    // `x + k`, `k + x` and `x - k` on immediate ints skip the operand order and the operator
+    // switch. A result outside the immediate range is a float, made by the general path.
+    if value.is_int() && constant.is_int() {
+        let result = if flags & !JS_BINOP_K_LEFT == JS_OP_ADD {
+            value.int_add(constant)
+        } else if flags == JS_OP_SUB {
+            value.int_sub(constant)
+        } else {
+            None
+        };
+        if let Some(result) = result {
+            // SAFETY: A is a verified register.
+            unsafe { st.w(o.a(), result) };
+            return Ctl::Next;
+        }
+    }
     let (x, y) = if flags & JS_BINOP_K_LEFT != 0 {
         (constant, value)
     } else {
@@ -789,9 +856,17 @@ pub unsafe fn JS_UNARY(st: &mut St, o: impl Operands) -> Ctl {
     let value = unsafe { st.r(o.b()) };
     let op = o.c() as u32;
     if value.is_int() && matches!(op, JS_UNARY_INC | JS_UNARY_DEC) {
-        let delta = if op == JS_UNARY_INC { 1 } else { -1 };
-        unsafe { st.w(o.a(), int_or_float(value.as_int() + delta)) };
-        return Ctl::Next;
+        const UP: Value = Value::int(1).unwrap();
+        const DOWN: Value = Value::int(-1).unwrap();
+        let delta = if op == JS_UNARY_INC { UP } else { DOWN };
+        if let Some(result) = value.int_add(delta) {
+            // SAFETY: verified destination register.
+            unsafe { st.w(o.a(), result) };
+            return Ctl::Next;
+        }
+        // Leaving the immediate range is a branch to the generic variant, never a select: a
+        // conversion on the hit path would sit on the loop counter's dependency chain.
+        generic!(st, o);
     }
     let result = if let Some(result) = fast_unary(op, value) {
         result
@@ -820,6 +895,34 @@ pub unsafe fn JS_BR_TRUTHY(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Next
 }
 
+/// `JS_BR_CMP` on two immediate ints, as one bit test instead of a switch on the
+/// comparison: bit `selector * 3 + ordering` is set when the branch is taken, where
+/// `selector = C & JS_BR_CMP_MAX` (the comparison id and the sense) and `ordering` is 0, 1
+/// or 2 for a left operand less than, equal to or greater than the right one.
+const INT_BRANCHES: u64 = {
+    let mut table = 0;
+    let mut selector = 0;
+    while selector <= JS_BR_CMP_MAX {
+        let mut ordering = 0;
+        while ordering < 3 {
+            let truth = match JS_OP_SEQ + (selector >> 1) {
+                JS_OP_SEQ | JS_OP_AEQ => ordering == 1,
+                JS_OP_SNE | JS_OP_ANE => ordering != 1,
+                JS_OP_LT => ordering == 0,
+                JS_OP_LE => ordering != 2,
+                JS_OP_GT => ordering == 2,
+                _ => ordering != 0,
+            };
+            if truth == (selector & JS_BR_CMP_SENSE_BIT != 0) {
+                table |= 1 << (selector * 3 + ordering);
+            }
+            ordering += 1;
+        }
+        selector += 1;
+    }
+    table
+};
+
 /// `JS_BR_CMP A, B, C + X:J`: jump by X when `R[A] <cmp> R[B]` equals the sense, with
 /// `C = (cmp << 1) | sense`. `JS_BR_CMP_CONST` selects `K[B]`; `JS_BR_CMP_CONST_LEFT`
 /// puts it first. Comparison ids are the `JS_BINOP` sub-ops `JS_OP_SEQ..=JS_OP_GE`.
@@ -844,20 +947,18 @@ pub unsafe fn JS_BR_CMP(st: &mut St, o: impl Operands) -> Ctl {
     } else {
         (value, other)
     };
-    let op = JS_OP_SEQ + ((flags & JS_BR_CMP_MAX) >> 1);
-    let truth = if x.is_int() && y.is_int() {
+    if x.is_int() && y.is_int() {
         let (a, b) = (x.as_int(), y.as_int());
-        match op {
-            JS_OP_SEQ | JS_OP_AEQ => a == b,
-            JS_OP_SNE | JS_OP_ANE => a != b,
-            JS_OP_LT => a < b,
-            JS_OP_LE => a <= b,
-            JS_OP_GT => a > b,
-            _ => a >= b, // verifier limits the selector to the eight comparisons
+        let ordering = u32::from(a >= b) + u32::from(a > b);
+        if INT_BRANCHES >> ((flags & JS_BR_CMP_MAX) * 3 + ordering) & 1 != 0 {
+            branch!(st, o, jump);
         }
-    } else if matches!(op, JS_OP_SEQ | JS_OP_SNE) && (x.is_undefined() || y.is_undefined()) {
+        return Ctl::Next;
+    }
+    let op = JS_OP_SEQ + ((flags & JS_BR_CMP_MAX) >> 1);
+    let truth = if matches!(op, JS_OP_SEQ | JS_OP_SNE) && (x.is_undefined() || y.is_undefined()) {
         (x == y) == (op == JS_OP_SEQ)
-    } else if let Some(result) = fast_binop(op, x, y) {
+    } else if let Some(result) = handler_binop(o, op, x, y) {
         js_runtime::js_truthy(result)
     } else {
         js_runtime::js_truthy(slow!(st, o, binop_slow(st.th, op, x, y)))

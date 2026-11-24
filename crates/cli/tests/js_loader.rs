@@ -294,6 +294,29 @@ function
 "##);
 }
 
+/// A module in an import cycle runs after its importer has called its hoisted exports, so
+/// a `const` those functions read is still in its temporal dead zone then, however the
+/// function is exported: the compiler must not fold the constant into them (node's output).
+#[test]
+fn cycle_reads_a_const_before_its_module_body() {
+    let scratch = Scratch::new("cycle_reads_a_const_before_its_module_body");
+    let exports = [
+        ("declared", "export function read() { return N; }"),
+        ("listed", "function read() { return N; }\nexport { read };"),
+        ("default", "export default function read() { return N; }"),
+    ];
+    for (name, export) in exports {
+        scratch.write(&format!("{name}1.mjs"), &format!(
+            "import {{ early }} from \"./{name}2.mjs\";\nconst N = 7;\n{export}\nconsole.log(\"{name}\", early, read());\n"
+        ));
+        scratch.write(&format!("{name}2.mjs"), &format!(
+            "import * as first from \"./{name}1.mjs\";\nexport let early;\n\
+             try {{ early = (first.read ?? first.default)(); }} catch (e) {{ early = e.name; }}\n"
+        ));
+        expect(&scratch, &format!("{name}1.mjs"), &format!("{name} ReferenceError 7\n"));
+    }
+}
+
 /// `require` of builtins as Bun has them (aliases such as `sys`, no `bun:<node module>`
 /// names, Bun's `builtinModules` and `isBuiltin`), and of data files an import already
 /// loaded (their namespace: Bun keeps one registry); a type-only export makes a `.ts` file

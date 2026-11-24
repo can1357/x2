@@ -33,6 +33,26 @@ instruction or a dispatch entry that is not the plain threaded entry. Code
 that can invoke a getter, throw, or evaluate an argument with side effects is
 never skipped. No extra bytecode or independently invalidated callee is stored.
 
+Plain threaded dispatch also runs a following `JS_BR_CMP` inside `JS_UNARY`,
+`JS_BINOP_K` and `LOAD_CELL`, under the same conditions: the next word is an
+unanchored `JS_BR_CMP` and its dispatch entry is the plain threaded one. The
+compare sees its own PC, so its bail, poll and raise continuations are those of
+a separately dispatched `JS_BR_CMP`. The fast variants of these handlers, of
+`JS_BR_CMP` and of `JS_BINOP` are leaves (no frame, no call). They decide the
+numeric operators on immediate ints and floats, and strict equality of identical
+words, of pairs with an immediate and of strings of at most 16 bytes; a float
+remainder and a strict comparison of longer strings, heap ints or `BigInt`s bail
+to the generic variant before any effect.
+On two immediate ints:
+
+- `JS_UNARY` `++`/`--` and `JS_BINOP_K` `x + k`, `k + x`, `x - k` add with the
+  overflow flag. A result outside the 47-bit immediate range is a float, made by
+  the generic variant (`JS_UNARY`) or the general operator path (`JS_BINOP_K`),
+  never by a select on the hit path.
+- `JS_BR_CMP` tests one bit of a constant table indexed by
+  `(C & JS_BR_CMP_MAX) * 3 + ordering` (`ordering` 0, 1, 2 for less, equal,
+  greater), which holds the comparison and the branch sense together.
+
 Measured anchors on the dev machine (Apple M4 Max), loop `s = 0; i = 0; while i < N: s += 1; i += 1`:
 
 | Implementation | ns/iteration |

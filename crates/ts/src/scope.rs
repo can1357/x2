@@ -1442,6 +1442,31 @@ impl<'p> Analyzer<'p> {
 
     // ── module and functions ────────────────────────────────────────────────────
 
+    /// Registers the primitive `const`s of the module's inert prefix: those initialized
+    /// before any statement that can run code. The hoisted functions exist by then, but
+    /// nothing has called one (the caller rules out exported ones, which an import cycle
+    /// reaches before the body runs), so their reads fold like the reads that follow the
+    /// declaration: none can observe the temporal dead zone.
+    fn prefix_constants(&mut self, body: &'p [Stmt<'p>]) {
+        for stmt in body {
+            match stmt {
+                Stmt::FuncDecl(_) | Stmt::Import(_) | Stmt::Empty(_) | Stmt::Expr(Expr::Str(..), _) => {}
+                Stmt::VarDecl { kind: VarKind::Const, decls, .. } => {
+                    for decl in decls.iter() {
+                        let (Pattern::Ident(name, _), Some(constant)) =
+                            (&decl.pat, decl.init.as_ref().and_then(primitive_constant))
+                        else {
+                            return;
+                        };
+                        let Some(binding) = self.lookup(name) else { return };
+                        self.t.module_constants.insert(binding, constant);
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
     fn module(&mut self, program: &Program<'p>) {
         // The resolved references table is populated once and queried throughout
         // lowering. Use a bounded source-size hint rather than repeatedly rehashing
@@ -1487,6 +1512,9 @@ impl<'p> Analyzer<'p> {
         }
         self.hoist_vars(&program.body, false);
         self.hoist_lexical(&program.body);
+        if !self.script && !program.body.iter().any(exports_function) {
+            self.prefix_constants(program.body);
+        }
         // Hoisted functions already exist before any lexical initializer runs. Analyze
         // their bodies at that point, not at the source position of their declarations.
         for stmt in program.body.iter().filter(|stmt| module_hoisted(stmt)) {
@@ -2813,6 +2841,19 @@ fn module_hoisted(stmt: &Stmt) -> bool {
         Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => {
             matches!(&**decl, Stmt::FuncDecl(_))
         }
+        _ => false,
+    }
+}
+
+/// Whether `stmt` exports a function declaration, which importers in a cycle can call
+/// before this module's body has run. A local export list counts: it may name one.
+fn exports_function(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Export(ExportDecl::DefaultFunc(_), _) => true,
+        Stmt::Export(ExportDecl::Named { decl, specifiers, source: None, .. }, _) => match decl {
+            Some(decl) => matches!(&**decl, Stmt::FuncDecl(_)),
+            None => !specifiers.is_empty(),
+        },
         _ => false,
     }
 }
