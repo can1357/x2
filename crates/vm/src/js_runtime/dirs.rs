@@ -46,11 +46,19 @@ impl Kind {
     }
 }
 
+/// A listed name.
+#[derive(Clone, Copy)]
+enum Entry {
+    /// Not a symbolic link.
+    Plain(Kind),
+    /// A symbolic link, with what it leads to once followed.
+    Link(Option<Kind>),
+}
+
 /// One directory's entries.
 enum Listing {
-    /// Each entry's kind (`None`: a symbolic link not followed yet), and the ASCII-lowercased
-    /// names.
-    Read { entries: FastMap<Box<str>, Option<Kind>>, folded: FastSet<Box<str>> },
+    /// Each entry by name, and the ASCII-lowercased names.
+    Read { entries: FastMap<Box<str>, Entry>, folded: FastSet<Box<str>> },
     /// No such directory.
     Absent,
     /// A directory that could not be listed: every probe `stat`s.
@@ -83,12 +91,12 @@ pub(crate) fn is_dir(path: &str) -> bool {
 
 /// `path` with its symbolic links resolved, itself when that fails.
 ///
-/// A file its directory's listing holds as a regular file or directory is the directory's
-/// canonical path (resolved once) and its name; anything else resolves in full.
+/// A file or directory its directory's listing holds (not a symbolic link) is the
+/// directory's canonical path (resolved once) and its name; anything else resolves in full.
 pub(crate) fn canonical(path: &str) -> String {
     let full = || fs::canonicalize(path).map_or_else(|_| path.to_owned(), |real| real.to_string_lossy().into_owned());
     let Some((dir, name)) = split(path) else { return full() };
-    if !matches!(listed(dir, name), Some(Kind::File | Kind::Dir)) {
+    if !matches!(listed(dir, name), Some(Entry::Plain(Kind::File | Kind::Dir))) {
         return full();
     }
     if dir.is_empty() {
@@ -113,25 +121,27 @@ pub(crate) fn forget() -> bool {
 
 /// What `path` names: from its directory's listing when it can answer, else a `stat`.
 fn kind(path: &str) -> Kind {
-    match split(path) {
-        Some((dir, name)) => listed(dir, name).unwrap_or_else(|| stat(path)),
-        None => stat(path),
+    match split(path).and_then(|(dir, name)| listed(dir, name)) {
+        Some(Entry::Plain(kind) | Entry::Link(Some(kind))) => kind,
+        Some(Entry::Link(None)) | None => stat(path),
     }
 }
 
-/// What `name` is in the listing of `dir`, read on first use; `None` when the listing cannot
-/// tell (see the module documentation).
-fn listed(dir: &str, name: &str) -> Option<Kind> {
+/// What `name` is in the listing of `dir`, read on first use, a symbolic link followed;
+/// `None` when the listing cannot tell (see the module documentation).
+fn listed(dir: &str, name: &str) -> Option<Entry> {
     let mut guard = lock();
     let state = guard.get_or_insert_with(State::default);
     let listing = state.listings.entry(dir.into()).or_insert_with(|| list(dir));
     match listing {
-        Listing::Absent => Some(Kind::Missing),
+        Listing::Absent => Some(Entry::Plain(Kind::Missing)),
         Listing::Unlisted => None,
         Listing::Read { entries, folded } => match entries.get_mut(name) {
-            Some(Some(kind)) => Some(*kind),
-            Some(link) => Some(*link.insert(stat(&format!("{dir}/{name}")))),
-            None if name.is_ascii() && !folded.contains(name.to_ascii_lowercase().as_str()) => Some(Kind::Missing),
+            Some(Entry::Link(target @ None)) => Some(Entry::Link(Some(*target.insert(stat(&format!("{dir}/{name}")))))),
+            Some(entry) => Some(*entry),
+            None if name.is_ascii() && !folded.contains(name.to_ascii_lowercase().as_str()) => {
+                Some(Entry::Plain(Kind::Missing))
+            }
             None => None,
         },
     }
@@ -151,7 +161,8 @@ fn list(dir: &str) -> Listing {
         // A name that is not UTF-8 never matches a probe.
         let Ok(name) = entry.file_name().into_string() else { continue };
         folded.insert(name.to_ascii_lowercase().into_boxed_str());
-        entries.insert(name.into_boxed_str(), (!file_type.is_symlink()).then(|| Kind::of(file_type)));
+        let entry = if file_type.is_symlink() { Entry::Link(None) } else { Entry::Plain(Kind::of(file_type)) };
+        entries.insert(name.into_boxed_str(), entry);
     }
     Listing::Read { entries, folded }
 }
