@@ -9,7 +9,7 @@ use compiler::opflags::{
     JS_UNARY_POS, JS_UNARY_TONUMERIC, JS_UNARY_TOSTRING, JS_UNARY_TYPEOF,
 };
 use objects::compare::RichOp;
-use objects::number::UnaryOp;
+use objects::number::{self, BinOp, UnaryOp};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -312,14 +312,7 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
         ["valueOf", "toString"]
     };
     let base_exception = rt.ty(BuiltinType::BaseException);
-    let is_python_object = !val.is_dict()
-        && !val.is_list()
-        && Gc::<Dict>::downcast(val).is_none()
-        && !super::proxy::is_proxy(rt, val)
-        && super::iterators::instance_proto(rt, val).is_none()
-        && !super::class_prototype::has_view(rt.type_of(val))
-        && !super::class_prototype::uses_class_prototype_protocol(rt, val)
-        && inherited_proto(rt, val).is_none();
+    let is_python_object = lacks_js_object_model(rt, val);
     for method in order {
         let key = name(rt, method)?;
         let found = if is_python_object {
@@ -363,6 +356,59 @@ pub(super) fn to_primitive(rt: &mut Rt, val: Value, hint: PrimitiveHint) -> PyRe
         return repr::to_str(rt, val);
     }
     Err(type_error(rt, "Cannot convert object to primitive value"))
+}
+
+/// Whether the object `val` has no JS object model: no dict (a JS object), list (an array),
+/// proxy, iterator or generator with a JS prototype, JS class or builtin with a JS view, or
+/// builtin a class wraps or extends. `ToPrimitive` reads such an object's Python attributes.
+fn lacks_js_object_model(rt: &Rt, val: Value) -> bool {
+    !val.is_dict()
+        && !val.is_list()
+        && Gc::<Dict>::downcast(val).is_none()
+        && !super::proxy::is_proxy(rt, val)
+        && super::iterators::instance_proto(rt, val).is_none()
+        && !super::class_prototype::has_view(rt.type_of(val))
+        && !super::class_prototype::uses_class_prototype_protocol(rt, val)
+        && inherited_proto(rt, val).is_none()
+}
+
+/// Whether JS arithmetic applies Python's operators to `value` (x2's interop: `ndarray + 1`,
+/// `date - date`): an object with no JS object model ([`lacks_js_object_model`]) that is no
+/// primitive, symbol, callable, exception (a JS error) or instance of one of the runtime's
+/// JS types (module `js`: `WeakRef`, `Promise`, …).
+///
+/// # Errors
+/// Propagates a failed lookup of the type's `__module__`.
+fn is_python_operand(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    if is_primitive(value) || symbols::is_symbol(rt, value) || is_callable(rt, value) || !lacks_js_object_model(rt, value) {
+        return Ok(false);
+    }
+    let ty = rt.type_of(value);
+    if mro::is_subtype(ty, rt.ty(BuiltinType::BaseException)) {
+        return Ok(false);
+    }
+    let module_key = rt.name(Name::Module);
+    let module = dict::lookup(rt, super::type_namespace(ty), module_key)?;
+    Ok(!module.and_then(Gc::<Str>::exact).is_some_and(|module| str_is(module, "js")))
+}
+
+/// The Python operator of the JS binary operator `op` for [`is_python_operand`] values:
+/// `+ - * / % **` and the bitwise operators but `>>>`, which Python lacks.
+const fn python_binop(op: u32) -> Option<BinOp> {
+    Some(match op {
+        JS_OP_ADD => BinOp::Add,
+        JS_OP_SUB => BinOp::Sub,
+        JS_OP_MUL => BinOp::Mul,
+        JS_OP_DIV => BinOp::TrueDiv,
+        JS_OP_MOD => BinOp::Mod,
+        JS_OP_POW => BinOp::Pow,
+        JS_OP_BITAND => BinOp::And,
+        JS_OP_BITOR => BinOp::Or,
+        JS_OP_BITXOR => BinOp::Xor,
+        JS_OP_SHL => BinOp::LShift,
+        JS_OP_SHR => BinOp::RShift,
+        _ => return None,
+    })
 }
 
 /// `Function.prototype.toString`: a JS function's original source text, else a placeholder
@@ -585,12 +631,22 @@ fn compare_primitives_lt(rt: &mut Rt, pa: Value, pb: Value) -> PyResult<Option<b
 // Operators.
 // ---------------------------------------------------------------------------------------
 
-/// The JS binary operator `op` (`compiler::opflags::JS_OP_*`).
+/// The JS binary operator `op` (`compiler::opflags::JS_OP_*`). An arithmetic or bitwise
+/// operator ([`python_binop`]) with a Python operand ([`is_python_operand`]) is Python's
+/// (`a.__add__(b)`, then `b.__radd__(a)`), except `+` with a string, which concatenates.
 ///
 /// # Errors
-/// Propagates conversion errors; `TypeError` for `in`/`instanceof` on non-objects.
+/// Propagates conversion errors and those of the Python operator; `TypeError` for
+/// `in`/`instanceof` on non-objects.
 pub fn js_binop_slow(vm: &mut VmThread, op: u32, a: Value, b: Value) -> PyResult<Value> {
-    binop(&mut vm.rt, op, a, b)
+    let rt = &mut vm.rt;
+    if let Some(python) = python_binop(op)
+        && !(op == JS_OP_ADD && (a.is_str() || b.is_str()))
+        && (is_python_operand(rt, a)? || is_python_operand(rt, b)?)
+    {
+        return number::binary_op(rt, python, a, b);
+    }
+    binop(rt, op, a, b)
 }
 
 /// [`js_binop_slow`] on a runtime.
@@ -722,10 +778,11 @@ fn arithmetic(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
     })
 }
 
-/// The JS unary operator `op` (`compiler::opflags::JS_UNARY_*`).
+/// The JS unary operator `op` (`compiler::opflags::JS_UNARY_*`); `-` and `~` of a Python
+/// operand ([`is_python_operand`]) are Python's (`+x` stays `ToNumber`).
 ///
 /// # Errors
-/// Propagates conversion errors.
+/// Propagates conversion errors and those of the Python operator.
 pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> {
     let rt = &mut vm.rt;
     match op {
@@ -745,6 +802,9 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
             if val.is_float() {
                 return Ok(Value::from_f64(-val.as_f64()));
             }
+            if is_python_operand(rt, val)? {
+                return number::unary_op(rt, UnaryOp::Neg, val);
+            }
             let primitive = to_primitive(rt, val, PrimitiveHint::Number)?;
             with_converted(rt, val, primitive, |rt, primitive| {
                 if let Some(n) = bigint::integer(primitive) {
@@ -754,6 +814,9 @@ pub fn js_unary_slow(vm: &mut VmThread, op: u32, val: Value) -> PyResult<Value> 
             })
         }
         JS_UNARY_BITNOT => {
+            if is_python_operand(rt, val)? {
+                return number::unary_op(rt, UnaryOp::Invert, val);
+            }
             let primitive = to_primitive(rt, val, PrimitiveHint::Number)?;
             with_converted(rt, val, primitive, |rt, primitive| {
                 if let Some(n) = bigint::integer(primitive) {

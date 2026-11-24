@@ -454,6 +454,46 @@ try {
 }
 
 #[test]
+fn javascript_arithmetic_takes_python_operators_for_python_values() {
+    let s = Scratch::new("ts_python_operators");
+    s.write(
+        "helper.py",
+        "class Vec:\n    __slots__ = ('items',)\n    def __init__(self, *items):\n        self.items = items\n\
+         \x20   def __add__(self, k):\n        return Vec(*(x + k for x in self.items))\n\
+         \x20   __radd__ = __add__\n\
+         \x20   def __truediv__(self, k):\n        return Vec(*(x / k for x in self.items))\n\
+         \x20   def __neg__(self):\n        return Vec(*(-x for x in self.items))\n\
+         \x20   def __str__(self):\n        return f'Vec{self.items}'\n",
+    );
+    let main = s.write(
+        "main.ts",
+        r#"
+import { Vec } from "./helper.py";
+import * as builtins from "py:builtins";
+import datetime from "py:datetime";
+
+const v: any = Vec(1, 2);
+console.log(`${v + 1} ${1 + v} ${v / 2} ${-v}`);
+console.log(`${datetime.date(2024, 3, 1) - (datetime.date(2024, 1, 1) as any)}`);
+console.log("v=" + v, v + "!", `${v > 1}`, `${(v as any) >>> 1}`);
+let total: any = Vec(0);
+for (let i = 0; i < 2000; i++) total += 1;
+console.log(`${total}`);
+try {
+    builtins.tuple([1]) + 1;
+} catch (error) {
+    console.log(String(error));
+}
+"#,
+    );
+    assert_eq!(
+        run_ok(&[], &main).0,
+        "Vec(2, 3) Vec(2, 3) Vec(0.5, 1.0) Vec(-1, -2)\n60 days, 0:00:00\nv=Vec(1, 2) Vec(1, 2)! false 0\n\
+         Vec(2000,)\nTypeError: can only concatenate tuple (not \"int\") to tuple\n"
+    );
+}
+
+#[test]
 fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     let scratch = Scratch::new("ts_file_cache");
     let source = scratch.write("entry.ts", "console.log('first');");
