@@ -98,11 +98,24 @@ function writeBytes(stream: Dynamic, view: Dynamic): void {
 	binary.write(data);
 }
 
-/** `process.stdout` / `process.stderr`: writes go to Python's `sys.stdout` / `sys.stderr`. */
+/**
+ * `process.stdout` / `process.stderr`: writes go to Python's `sys.stdout` / `sys.stderr`
+ * and complete before `write` returns, so the `Writable` state shows nothing buffered
+ * (`writableLength` 0, never `writableNeedDrain`) and `end()` finishes at once.
+ */
 class WriteStream extends EventEmitter {
 	fd: number;
 	isTTY: boolean | undefined;
 	_name: string;
+	/** Bun's `writableHighWaterMark` for stdio. */
+	readonly writableHighWaterMark = 65536;
+	readonly writableObjectMode = false;
+	readonly writableLength = 0;
+	readonly writableNeedDrain = false;
+	readonly writableCorked = 0;
+	readonly destroyed = false;
+	/** Whether `end()` was called; the stream finishes at once. */
+	writableEnded = false;
 
 	constructor(fd: number, name: string) {
 		super();
@@ -151,8 +164,17 @@ class WriteStream extends EventEmitter {
 		if (typeof chunk === "function") callback = chunk;
 		else if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
 		if (typeof encoding === "function") callback = encoding;
+		this.writableEnded = true;
 		if (typeof callback === "function") loop.nextTick(callback);
 		return this;
+	}
+
+	get writable(): boolean {
+		return !this.writableEnded;
+	}
+
+	get writableFinished(): boolean {
+		return this.writableEnded;
 	}
 
 	get columns(): number | undefined {
