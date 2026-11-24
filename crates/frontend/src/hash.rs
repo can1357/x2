@@ -33,11 +33,23 @@ impl Hasher for FastHasher {
         for chunk in chunks {
             self.mix(u64::from_le_bytes(*chunk));
         }
-        let mut last = [0_u8; 8];
-        last[..rest.len()].copy_from_slice(rest);
+        // Two fixed-width loads may overlap: their common bytes are ORed at the same
+        // shift. This leaves all unused bits zero without a variable-sized memcpy
+        // for the tail of every identifier. Neither load can cross the end of `rest`.
+        let n = rest.len();
+        let tail = if let (Some(first), Some(last)) = (rest.first_chunk::<4>(), rest.last_chunk()) {
+            let lo = u64::from(u32::from_le_bytes(*first));
+            let hi = u64::from(u32::from_le_bytes(*last));
+            lo | (hi << ((n - 4) * 8))
+        } else if let (Some(first), Some(last)) = (rest.first_chunk::<2>(), rest.last_chunk()) {
+            let lo = u64::from(u16::from_le_bytes(*first));
+            let hi = u64::from(u16::from_le_bytes(*last));
+            lo | (hi << ((n - 2) * 8))
+        } else {
+            u64::from(rest.first().copied().unwrap_or(0))
+        };
         // The length in the top byte keeps `"a"` and `"a\0"` apart.
-        last[7] |= (rest.len() as u8) << 4;
-        self.mix(u64::from_le_bytes(last));
+        self.mix(tail | ((n as u64) << 60));
     }
 
     #[inline]
@@ -168,7 +180,31 @@ impl IndexTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexTable, hash_of};
+    use std::hash::Hasher;
+
+    use super::{FastHasher, IndexTable, hash_of};
+
+    #[test]
+    fn byte_hash_mixes_zero_padded_little_endian_tails() {
+        let bytes: Vec<u8> = (0..40u8).map(|byte| byte.wrapping_mul(173)).collect();
+        for start in 0..8 {
+            for end in start..=bytes.len() {
+                let input = &bytes[start..end];
+                let mut expected = FastHasher::default();
+                let (words, rest) = input.as_chunks::<8>();
+                for word in words {
+                    expected.mix(u64::from_le_bytes(*word));
+                }
+                let mut tail = [0; 8];
+                tail[..rest.len()].copy_from_slice(rest);
+                tail[7] = (rest.len() as u8) << 4;
+                expected.mix(u64::from_le_bytes(tail));
+                let mut actual = FastHasher::default();
+                actual.write(input);
+                assert_eq!(actual.finish(), expected.finish());
+            }
+        }
+    }
 
     #[test]
     fn the_index_finds_every_entry_across_growth() {
