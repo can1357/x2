@@ -369,6 +369,14 @@ enum ExplicitCollection {
     Full,
     Young,
     Finish,
+    Snapshot,
+}
+
+/// The snapshot entry shim takes this instead of a bare heap pointer, keeping the result
+/// and all snapshot bookkeeping off ordinary heaps and collection paths.
+struct SnapshotCollection<'a> {
+    heap: &'a mut Heap,
+    roots: Vec<NonNull<GcHeader>>,
 }
 
 impl Heap {
@@ -380,6 +388,23 @@ impl Heap {
     /// if a reachable object has a kind that was never registered.
     pub fn collect(&mut self) {
         self.collect_explicit(ExplicitCollection::Full);
+    }
+
+    /// Collects the full heap and returns its current roots (possibly repeated), including
+    /// conservative native roots, frozen objects and objects queued for finalization. The
+    /// root report uses the same mutator register spill and stack range as the collection;
+    /// frames of the collector and the profiler are not mistaken for mutator frames.
+    /// Addresses are valid only until the next managed allocation or collection.
+    pub fn collect_snapshot_roots(&mut self) -> Vec<NonNull<GcHeader>> {
+        let mut request = SnapshotCollection {
+            heap: self,
+            roots: Vec::new(),
+        };
+        // SAFETY: the Snapshot entry receives this live, exclusive request, not a bare heap.
+        unsafe {
+            Self::collect_entry(ptr::from_mut(&mut request).cast(), ExplicitCollection::Snapshot);
+        }
+        request.roots
     }
 
     fn collect_full(&mut self) {
@@ -777,8 +802,14 @@ impl Heap {
         operation: ExplicitCollection,
         registers: *const usize,
     ) {
-        // SAFETY: the entry shim forwards the heap supplied by `collect_explicit`.
-        let heap = unsafe { &mut *heap.cast::<Self>() };
+        let (heap, snapshot) = if matches!(operation, ExplicitCollection::Snapshot) {
+            // SAFETY: `collect_snapshot_roots` supplies a live, unaliased request.
+            let request = unsafe { &mut *heap.cast::<SnapshotCollection<'_>>() };
+            (&mut *request.heap, Some(&mut request.roots))
+        } else {
+            // SAFETY: for every other operation the shim forwards `collect_explicit`'s heap.
+            (unsafe { &mut *heap.cast::<Self>() }, None)
+        };
         assert!(!heap.collecting, "collection started during a collection");
         let saved = heap.entry_roots;
         if saved.is_none() {
@@ -791,6 +822,17 @@ impl Heap {
             ExplicitCollection::Full => heap.collect_full(),
             ExplicitCollection::Young => heap.collect_minor_or_finish(),
             ExplicitCollection::Finish => heap.finish_cycle_inner(),
+            ExplicitCollection::Snapshot => {
+                heap.collect_full();
+                // The sweep can clear weak references and enqueue new roots (callbacks,
+                // finalizers). Report the roots of the *surviving* graph, before returning
+                // through the entry shim and losing the original native register spill.
+                let mut tracer = Tracer::new();
+                heap.push_major_roots(&mut tracer);
+                snapshot.expect("snapshot request").extend(
+                    tracer.drain().filter(|&object| heap.is_object_start(object)),
+                );
+            }
         }
         heap.entry_roots = saved;
     }

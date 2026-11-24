@@ -600,24 +600,28 @@ fn namespace_lookup(rec: &mut Recorder, object: IrRef, name: Value) -> RecResult
     helpers::call(rec, helpers::ATTR_LOOKUP, &[object, name])
 }
 
-/// The load of a bound attribute value at `at` (an `IREF`): typed and guarded as a float or
-/// an immediate int when the recorded value `observed` is one (that guard also rejects
-/// `UNBOUND`, so a numeric attribute costs one check), else a `val` guarded not `UNBOUND`.
+/// The load of a bound attribute at `at`. A tag or singleton guard also rejects `UNBOUND`:
+/// later method calls, numerical uses and nullish tests can reuse the typed result.
 ///
 /// # Errors
 /// As [`Recorder::emit`].
 fn bound_load(rec: &mut Recorder, at: IrRef, observed: Option<Value>) -> RecResult<IrRef> {
-    let t = match observed {
-        Some(value) if value.is_float() => IrType::FLT,
-        Some(value) if value.is_int() => IrType::INT,
-        _ => {
-            let value = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
-            let unbound = kval(rec, Value::UNBOUND)?;
-            rec.guard(IrOp::NE, value, unbound)?;
-            return Ok(value);
+    if let Some(value) = observed {
+        let t = super::value_type(value);
+        if t.is_heap() || t == IrType::INT || t == IrType::FLT {
+            return rec.emit(IrOp::ILOAD, t.guarded(), at.0, 0);
         }
-    };
-    rec.emit(IrOp::ILOAD, t.guarded(), at.0, 0)
+        if value.is_undefined() || super::is_kpri(t) {
+            let loaded = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            let expected = kval(rec, value)?;
+            rec.guard(IrOp::EQ, loaded, expected)?;
+            return rec.constant(value);
+        }
+    }
+    let loaded = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, loaded, unbound)?;
+    Ok(loaded)
 }
 
 /// The `hdr.aux` capacity byte of an instance: its inline values.

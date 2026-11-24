@@ -1565,6 +1565,20 @@ impl Heap {
         }
     }
 
+    /// Walks every allocation and its full list of traced field pointers, reusing one
+    /// scratch stack across the walk. Includes internal backing storage; excludes header
+    /// type pointers (available from the object), weak targets and ephemeron entries.
+    /// A field can point outside this heap; a heap graph should resolve it against the
+    /// allocation set from [`Self::visit_objects`], not dereference it.
+    pub fn visit_graph(&self, mut visitor: impl FnMut(NonNull<GcHeader>, &[NonNull<GcHeader>])) {
+        let mut tracer = Tracer::new();
+        self.visit_objects(|object| {
+            self.trace_fields(object, &mut tracer);
+            visitor(object, tracer.pending());
+            tracer.clear();
+        });
+    }
+
     /// Reports the outgoing references of `object` as its kind's trace function reports
     /// them, without the header's type pointer.
     ///
