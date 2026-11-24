@@ -47,6 +47,11 @@ fn messages_transfers_and_worker_globals() {
 }
 
 #[test]
+fn message_ports_move_with_their_queues_and_can_be_polled_synchronously() {
+    check("ports");
+}
+
+#[test]
 fn shared_array_buffers_and_atomics_across_workers() {
     check("shared_atomics");
 }

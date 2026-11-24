@@ -400,10 +400,11 @@ Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpatter
   `Worker` (messages, transfer lists, `online`/`message`/`error`/`exit`, `terminate`,
   `ref`/`unref`), `parentPort`, `workerData`, `threadId`, `isMainThread`, `SHARE_ENV` and the
   environment data exist, with `SharedArrayBuffer` memory and `Atomics.wait`/`notify` shared
-  across workers and worker output relayed through the parent. Still missing: `MessageChannel`,
-  `BroadcastChannel`, transferring `MessagePort`s, `receiveMessageOnPort`, `eval` workers, the
-  worker stdio streams, the web `Worker` global and `structuredClone`'s transfer of ports. Web
-  tests: `js/web/{workers 15, broadcastchannel 4}`.
+  across workers and worker output relayed through the parent. `MessageChannel` endpoints
+  transfer in worker messages or `structuredClone`, preserving pending messages;
+  `receiveMessageOnPort` polls one message without running the event loop. Still missing:
+  `BroadcastChannel`, `eval` workers, the worker stdio streams and the web `Worker` global.
+  Web tests: `js/web/{workers 15, broadcastchannel 4}`.
 - **`node:async_hooks`**: `AsyncLocalStorage` and `AsyncResource` capture a per-thread context.
   Promise reactions and `await` capture it at subscription, timers and I/O watches at creation.
   Microtasks, immediates and `nextTick` callbacks also restore their scheduler's context. Like

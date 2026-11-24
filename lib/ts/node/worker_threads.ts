@@ -27,8 +27,10 @@
 // before the `exit` event. A pipe holds 64 KiB: a worker writing more blocks until its parent
 // reads, which it cannot while it blocks in `Atomics.wait`.
 //
-// Not provided: `MessageChannel`, `BroadcastChannel`, transferring `MessagePort`s,
-// `receiveMessageOnPort`, `markAsUntransferable`, `eval: true` workers, the `worker.stdin`/
+// `MessageChannel` makes two native endpoints. Transferring one moves its still-native queue,
+// including messages not yet read; `receiveMessageOnPort` polls a single entry synchronously.
+//
+// Not provided: `BroadcastChannel`, `markAsUntransferable`, `eval: true` workers, the `worker.stdin`/
 // `stdout`/`stderr` streams and their options, `resourceLimits` enforcement and
 // `getHeapSnapshot`.
 
@@ -39,7 +41,8 @@ import * as loop from "internal:loop";
 import * as io from "internal:spawn";
 import * as natives from "internal:worker";
 import { codedError, invalidArgType } from "internal:errors";
-import { deserialize, serialize } from "internal:serialize";
+import { registerMessagePortTransfer } from "internal:clone";
+import { deserialize, serialize, setMessagePortBrand } from "internal:serialize";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 
@@ -54,93 +57,123 @@ const ONLINE = 2;
 const ERROR = 3;
 const EXIT = 4;
 
-/** Channel sides: the one the parent receives on, and the worker's. */
-const PARENT = 0;
-const WORKER = 1;
+const CLOSE = 5;
+const portToken = Symbol("MessagePort");
+// Unlike process.nextTick, scheduling a microtask does not synchronously invoke async_hooks
+// init observers in the middle of committing a batch of transferred ports.
+const enqueueClose = queueMicrotask;
 
 /** `internal:spawn` watch event: readable. */
 const READABLE = 1;
 
-/** A received message: kind, bytes, shared buffers, transferred buffers, exit code. */
-type Entry = [number, Uint8Array, Dynamic[], Dynamic[], number];
+/** A received message: kind, bytes, shared buffers, moved buffers, exit code, native port handles. */
+type Entry = [number, Uint8Array, Dynamic[], Dynamic[], number, Dynamic[]];
+type Packed = { bytes: Uint8Array; shared: Dynamic[]; transfer: ArrayBuffer[]; ports: MessagePort[]; handles: Dynamic[] };
+
+let endpointOf: (value: unknown) => Endpoint | undefined;
 
 export const SHARE_ENV: symbol = Symbol.for("nodejs.worker_threads.SHARE_ENV");
 
 /** `setEnvironmentData`'s values, copied into every worker started afterwards. */
 let environmentData = new Map<unknown, unknown>();
 
-/** `value`'s bytes and the buffers that go beside them; `transferList` is an array or `{ transfer }`. */
-function pack(value: unknown, transferList: unknown): [Uint8Array, Dynamic[], Dynamic[]] {
-	const transfer: Dynamic[] = [];
-	if (transferList !== undefined && transferList !== null) {
-		const list: Dynamic = Array.isArray(transferList) ? transferList : (transferList as Dynamic).transfer;
-		for (const item of list ?? []) {
-			if (!(item instanceof ArrayBuffer)) throw new DOMException("Found invalid value in transferList.", "DataCloneError");
-			if (transfer.includes(item)) throw new DOMException("Transfer list contains duplicate", "DataCloneError");
-			transfer.push(item);
+/** `transferList` is an iterable, or options with a `transfer` iterable. No ownership changes
+ * here, including when a getter throws. Native code checks the handles again before commit. */
+function pack(value: unknown, transferList: Dynamic, source?: MessagePort): Packed {
+	const transfer: ArrayBuffer[] = [];
+	const ports: MessagePort[] = [];
+	const handles: Dynamic[] = [];
+	if (transferList != null) {
+		if (typeof transferList !== "object" && typeof transferList !== "function") throw invalidArgType("transferList", "object", transferList);
+		const list = typeof transferList[Symbol.iterator] === "function" ? transferList : transferList.transfer;
+		if (list !== undefined) {
+			const seen = new Set<unknown>();
+			for (const item of list) {
+				if (seen.has(item)) throw new DOMException("Transfer list contains duplicate", "DataCloneError");
+				seen.add(item);
+				const endpoint = endpointOf(item);
+				if (endpoint !== undefined) {
+					if (item === source || endpoint.closed) throw new DOMException("Cannot transfer source or detached MessagePort", "DataCloneError");
+					ports.push(item);
+					handles.push(endpoint.handle);
+				} else if (item instanceof ArrayBuffer) transfer.push(item);
+				else throw new DOMException("Found invalid value in transferList.", "DataCloneError");
+			}
 		}
 	}
 	const shared: Dynamic[] = [];
-	const bytes = serialize(value, { shared, transfer });
-	return [bytes, shared, transfer];
+	const bytes = serialize(value, { shared, transfer, ports });
+	return { bytes, shared, transfer, ports, handles };
 }
 
 /** The value an entry carries. */
 function unpack(entry: Entry): unknown {
-	return deserialize(entry[1], { shared: entry[2], transfer: entry[3] });
+	const ports: MessagePort[] = [];
+	for (const handle of entry[5]) ports.push(new MessagePort(portToken, handle));
+	return deserialize(entry[1], { shared: entry[2], transfer: entry[3], ports });
 }
 
-/** One side's end of a channel: its reactor watch and the messages not delivered yet. */
+/** Listener and ref state belong to the wrapper; queued messages never leave the native
+ * endpoint until consumed. The native handle owns its reactor watch and removes it on move. */
 class Endpoint {
-	id: number;
-	side: number;
-	token = -1;
-	pending: Entry[] = [];
-	/** Messages are delivered only once started (a worker's `parentPort` starts on its first listener). */
-	started = true;
+	handle: Dynamic;
+	started = false;
+	referenced = false;
+	closed = false;
 	flushing = false;
-	deliver: (entry: Entry) => void;
+	readonly #deliver: (entry: Entry) => void;
+	readonly #onClose?: () => void;
+	readonly #ready = () => this.flush();
 
-	constructor(id: number, side: number, deliver: (entry: Entry) => void) {
-		this.id = id;
-		this.side = side;
-		this.deliver = deliver;
+	constructor(handle: Dynamic, deliver: (entry: Entry) => void, onClose?: () => void) {
+		this.handle = handle;
+		this.#deliver = deliver;
+		this.#onClose = onClose;
 	}
 
-	listen(referenced: boolean): void {
-		this.token = io.watch(natives.fd(this.id, this.side), READABLE, () => {
-			for (const entry of natives.receive(this.id, this.side)) this.pending.push(entry);
-			this.flush();
-		});
-		if (!referenced) io.setRef(this.token, false);
+	listen(): void {
+		if (!this.closed) natives.watch(this.handle, this.#ready, this.referenced);
 	}
 
-	setRef(referenced: boolean): void {
-		if (this.token >= 0) io.setRef(this.token, referenced);
-	}
-
-	/** Delivers the pending messages, each followed by a microtask checkpoint. A listener that
-	 * throws leaves the rest for the next turn. */
 	flush(): void {
 		if (this.flushing) return;
 		this.flushing = true;
 		try {
-			while (this.started && this.token >= 0 && this.pending.length > 0) {
-				this.deliver(this.pending.shift() as Entry);
+			// Bound work per turn. A nonempty queue keeps the fd readable, even when a
+			// listener throws or the next message must be delivered in another interpreter.
+			for (let i = 0; i < 1000 && !this.closed; i++) {
+				const entry: Entry | undefined = natives.receive(this.handle, this.started);
+				if (entry === undefined) break;
+				this.#deliver(entry);
 				loop.runMicrotasks();
 			}
 		} finally {
 			this.flushing = false;
-			if (this.started && this.token >= 0 && this.pending.length > 0) setImmediate(() => this.flush());
 		}
 	}
 
-	close(): void {
-		if (this.token < 0) return;
-		io.unwatch(this.token);
-		this.token = -1;
-		natives.release(this.id, this.side);
+	post(value: unknown, transferList: unknown, source?: MessagePort): void {
+		const m = pack(value, transferList, source);
+		natives.post(this.handle, m.bytes, m.shared, m.transfer, m.handles);
+		detached(m.ports);
 	}
+
+	close(): void {
+		if (this.closed) return;
+		natives.close(this.handle);
+		this.finish();
+	}
+
+	finish(): void {
+		this.closed = true;
+		this.referenced = false;
+		if (this.#onClose !== undefined) enqueueClose(this.#onClose);
+	}
+}
+
+/** The native move already detached these handles and disconnected their old watches. */
+function detached(ports: MessagePort[]): void {
+	for (let i = 0; i < ports.length; i++) endpointOf(ports[i])!.finish();
 }
 
 /** A worker's stdout or stderr: the pipe it writes, copied to the parent's stream. */
@@ -239,6 +272,7 @@ export class Worker extends EventEmitter {
 	threadId: number;
 	resourceLimits: Dynamic;
 	#endpoint: Endpoint;
+	#id: number;
 	#stdout: Relay;
 	#stderr: Relay;
 	#exitCode: number | undefined = undefined;
@@ -265,13 +299,16 @@ export class Worker extends EventEmitter {
 			for (const key in options.env) env[key] = String(options.env[key]);
 		} else throw invalidArgType("options.env", ["Object", "SHARE_ENV"], options.env);
 		const init = { workerData: options.workerData, env, environmentData };
-		const [bytes, shared, transfer] = pack(init, options.transferList);
-		const [id, threadId] = natives.open(path, argv);
-		natives.post(id, WORKER, INIT, bytes, shared, transfer);
-		this.threadId = threadId;
 		this.resourceLimits = { ...(options.resourceLimits ?? {}) };
-		this.#endpoint = new Endpoint(id, PARENT, (entry) => this.#receive(entry));
-		this.#endpoint.listen(true);
+		const m = pack(init, options.transferList);
+		const [id, threadId, handle] = natives.open(path, argv, m.bytes, m.shared, m.transfer, m.handles);
+		detached(m.ports);
+		this.#id = id;
+		this.threadId = threadId;
+		this.#endpoint = new Endpoint(handle, (entry) => this.#receive(entry));
+		this.#endpoint.started = true;
+		this.#endpoint.referenced = true;
+		this.#endpoint.listen();
 		this.#stdout = new Relay("stdout");
 		this.#stderr = new Relay("stderr");
 		const out = this.#stdout.write;
@@ -318,8 +355,7 @@ export class Worker extends EventEmitter {
 
 	postMessage(value: unknown, transferList: unknown = undefined): void {
 		if (this.#exitCode !== undefined) return;
-		const [bytes, shared, transfer] = pack(value, transferList);
-		natives.post(this.#endpoint.id, WORKER, MESSAGE, bytes, shared, transfer);
+		this.#endpoint.post(value, transferList);
 	}
 
 	/** Stops the worker as soon as possible; the promise settles with its exit code. */
@@ -327,26 +363,39 @@ export class Worker extends EventEmitter {
 		if (this.#exitCode !== undefined) return Promise.resolve(undefined);
 		const { promise, resolve } = Promise.withResolvers<number>();
 		this.#terminations.push(resolve);
-		natives.terminate(this.#endpoint.id);
+		natives.terminate(this.#id);
 		return promise;
 	}
 
 	ref(): void {
-		this.#endpoint.setRef(true);
+		this.#endpoint.referenced = true;
+		this.#endpoint.listen();
 	}
 
 	unref(): void {
-		this.#endpoint.setRef(false);
+		this.#endpoint.referenced = false;
+		this.#endpoint.listen();
 	}
 }
 
-/** A worker's `parentPort`: messages to and from its parent. */
+/** An entangled endpoint, initially paused. Only listening, explicitly referenced ports or
+ * ports observing their peer's close need a reactor watch. */
 export class MessagePort extends EventEmitter {
 	#endpoint: Endpoint;
 
-	constructor(id: number) {
+	static {
+		endpointOf = (value: unknown) =>
+			value !== null && typeof value === "object" && #endpoint in value ? (value as MessagePort).#endpoint : undefined;
+	}
+
+	constructor(token: symbol, handle: Dynamic) {
 		super();
-		this.#endpoint = new Endpoint(id, WORKER, (entry) => {
+		if (token !== portToken) throw codedError("ERR_CONSTRUCT_CALL_INVALID", "Cannot construct MessagePort directly", TypeError);
+		this.#endpoint = new Endpoint(handle, (entry) => {
+			if (entry[0] === CLOSE) {
+				this.#endpoint.close();
+				return;
+			}
 			let value: unknown;
 			try {
 				value = unpack(entry);
@@ -355,54 +404,96 @@ export class MessagePort extends EventEmitter {
 				return;
 			}
 			this.emit("message", value);
-		});
-		this.#endpoint.started = false;
-		this.#endpoint.listen(false);
+		}, () => this.emit("close"));
 		this.on("newListener", (type: unknown) => {
-			if (type === "message" || type === "messageerror") {
-				this.ref();
-				this.start();
-			}
+			if (type === "message" && this.listenerCount("message") === 0 && !this.#endpoint.closed) {
+				this.#endpoint.started = true;
+				this.#endpoint.referenced = true;
+				this.#endpoint.listen();
+			} else if (type === "close") this.#endpoint.listen();
 		});
 		this.on("removeListener", (type: unknown) => {
-			if ((type === "message" || type === "messageerror") && this.listenerCount("message") + this.listenerCount("messageerror") === 0) {
-				this.unref();
+			if (type === "message" && this.listenerCount("message") === 0) {
+				this.#endpoint.started = false;
+				this.#endpoint.referenced = false;
 			}
+			if (type === "message" || type === "close") this.#updateWatch();
 		});
 	}
 
-	/** Takes the messages already queued (they arrived before the port existed). */
-	adopt(entries: Entry[]): void {
-		for (const entry of entries) this.#endpoint.pending.push(entry);
+	#updateWatch(): void {
+		const ep = this.#endpoint;
+		if (ep.closed) return;
+		if (ep.started || ep.referenced || this.listenerCount("close") > 0) ep.listen();
+		else natives.unwatch(ep.handle);
 	}
 
 	postMessage(value: unknown, transferList: unknown = undefined): void {
-		if (this.#endpoint.token < 0) return;
-		const [bytes, shared, transfer] = pack(value, transferList);
-		natives.post(this.#endpoint.id, PARENT, MESSAGE, bytes, shared, transfer);
+		if (!arguments.length) throw codedError("ERR_MISSING_ARGS", "Not enough arguments to MessagePort.postMessage", TypeError);
+		this.#endpoint.post(value, transferList, this);
 	}
 
-	/** Begins delivering messages, from the next turn on. */
 	start(): void {
-		if (this.#endpoint.started) return;
+		if (this.#endpoint.closed) return;
 		this.#endpoint.started = true;
-		setImmediate(() => this.#endpoint.flush());
+		this.#updateWatch();
 	}
 
-	close(): void {
-		if (this.#endpoint.token < 0) return;
+	close(callback?: () => void): void {
+		if (typeof callback === "function") this.once("close", callback);
 		this.#endpoint.close();
-		loop.nextTick(() => this.emit("close"));
 	}
 
 	ref(): void {
-		this.#endpoint.setRef(true);
+		if (this.#endpoint.closed) return;
+		this.#endpoint.referenced = true;
+		this.#updateWatch();
 	}
 
 	unref(): void {
-		this.#endpoint.setRef(false);
+		this.#endpoint.referenced = false;
+		this.#updateWatch();
+	}
+
+	hasRef(): boolean {
+		return this.#endpoint.referenced;
 	}
 }
+
+export class MessageChannel {
+	readonly port1: MessagePort;
+	readonly port2: MessagePort;
+
+	constructor() {
+		const [a, b] = natives.pair();
+		this.port1 = new MessagePort(portToken, a);
+		this.port2 = new MessagePort(portToken, b);
+	}
+}
+
+export function receiveMessageOnPort(port: MessagePort): { message: unknown } | undefined {
+	const endpoint = endpointOf(port);
+	if (endpoint === undefined) throw invalidArgType("port", "MessagePort", port);
+	const entry: Entry | undefined = natives.receive(endpoint.handle, true);
+	if (entry === undefined) return undefined;
+	if (entry[0] === CLOSE) {
+		endpoint.close();
+		return undefined;
+	}
+	return { message: unpack(entry) };
+}
+
+const isMessagePort = (value: unknown): boolean => endpointOf(value) !== undefined;
+setMessagePortBrand(isMessagePort);
+registerMessagePortTransfer(isMessagePort, (ports: MessagePort[]) => {
+	const handles: Dynamic[] = [];
+	for (let i = 0; i < ports.length; i++) handles.push(endpointOf(ports[i])!.handle);
+	const moved: Dynamic[] = natives.movePorts(handles);
+	detached(ports);
+	const out: MessagePort[] = [];
+	for (let i = 0; i < moved.length; i++) out.push(new MessagePort(portToken, moved[i]));
+	return out;
+});
 
 export function setEnvironmentData(key: unknown, value: unknown): void {
 	if (value === undefined) environmentData.delete(key);
@@ -423,17 +514,18 @@ export let parentPort: MessagePort | null = null;
 
 /** Sets up this interpreter's side of worker channel `id`: its options, `parentPort`, the
  * error report to the parent, and the `online` message. */
-function startWorker(id: number): void {
-	const entries: Entry[] = natives.receive(id, WORKER);
-	const first = entries.shift();
+function startWorker(): void {
+	const handle = natives.workerPort();
+	const first: Entry | undefined = natives.receive(handle, true);
 	if (first === undefined || first[0] !== INIT) throw new Error("node:worker_threads: the worker's options are missing");
 	const init: Dynamic = unpack(first);
 	workerData = init.workerData === undefined ? null : init.workerData;
 	if (init.env !== undefined) process.env = init.env;
 	environmentData = init.environmentData;
-	const port = new MessagePort(id);
-	port.adopt(entries);
-	parentPort = port;
+	parentPort = new MessagePort(portToken, handle);
+	// Install the unreferenced startup watch so terminate() can wake a parked worker even
+	// if it subsequently closes or transfers parentPort.
+	endpointOf(parentPort)!.listen();
 	// Like Node's `serializeError`: the error with its own enumerable properties (`code`,
 	// custom fields), which the structured clone of an error drops; an error that cannot be
 	// cloned goes as an `Error` with its text.
@@ -456,16 +548,18 @@ function startWorker(id: number): void {
 				bytes = serialize({ error: new Error(String(reason)), extra: {} });
 			}
 		}
-		natives.post(id, PARENT, ERROR, bytes, [], []);
+		natives.report(bytes);
 	});
-	natives.post(id, PARENT, ONLINE, null, [], []);
+	natives.report();
 }
 
-if (context !== null) startWorker(context[0]);
+if (context !== null) startWorker();
 
 export default {
 	Worker,
 	MessagePort,
+	MessageChannel,
+	receiveMessageOnPort,
 	isMainThread,
 	get parentPort() {
 		return parentPort;

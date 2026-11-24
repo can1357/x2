@@ -13,30 +13,35 @@
 //! it waits. A referenced watch keeps the receiving loop alive (the parent's until the worker's
 //! exit message; the worker's while `parentPort` has `message` listeners).
 //!
-//! Channels live in a process-wide table by id; each side releases its hold when done, and the
-//! last release closes the pipes. Message kinds (the TS layer's constants): 0 a message, 1
+//! A worker's control record lives in a process-wide table until its thread finishes.
+//! MessagePorts instead own endpoints directly. Transfer takes the endpoint out of its old
+//! interpreter's opaque handle and carries it in the message, including its undelivered queue.
+//! Nothing in the wire bytes can identify or acquire an endpoint. Message kinds: 0 a message, 1
 //! the worker's options and `workerData` (queued before it starts), 2 online, 3 an error the
 //! worker did not handle, 4 exit (with the exit code, queued by the parent's thread once the
-//! subinterpreter is destroyed).
+//! subinterpreter is destroyed), 5 the entangled port closed.
 //!
 //! `terminate` raises the worker's stop request (`VmThread::set_stop_request`): its next poll
 //! raises `SystemExit(1)`, also out of a parked loop or an `Atomics.wait`.
 
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::RawFd;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use abi::{Thread, Value};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
+use objects::native::{self, NativeObject};
 use objects::string::Str;
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, attribute, intern};
+use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, intern, typeops};
 
 use super::buffers::{self, MovedBuffer, SharedStore};
-use super::{JS_ERROR_TYPE, add_natives, arg, int_value, library, rust_text, throw, type_error, vm_of};
+use super::structured_clone::data_clone_error;
+use super::{JS_ERROR_TYPE, add_natives, arg, host, int_value, library, reactor, rust_text, throw, type_error, type_rt, vm_of};
 use crate::VmThread;
-use crate::registry::StateKey;
+use crate::registry::{StateKey, TypeKey};
 
 /// A message the receiver delivers as a `message` event.
 const MESSAGE: i64 = 0;
@@ -45,10 +50,10 @@ const ERROR: i64 = 3;
 /// The worker ended; the message carries its exit code.
 const EXIT: i64 = 4;
 
-/// The side that receives what the worker posts.
-const PARENT: usize = 0;
-/// The side that receives what the parent posts.
-const WORKER: usize = 1;
+/// The entangled endpoint closed. Delivered after all the messages it sent.
+const CLOSE: i64 = 5;
+
+static PORT_TYPE: TypeKey = TypeKey::new("js.WorkerPortHandle");
 
 static WORKER_MODULE: StateKey = StateKey::new("js.internal_worker");
 /// The channel id of the worker this interpreter runs (unbound in a main interpreter).
@@ -60,17 +65,29 @@ struct Message {
     bytes: Vec<u8>,
     shared: Vec<Arc<SharedStore>>,
     moved: Vec<MovedBuffer>,
+    ports: Vec<Port>,
     code: i32,
+}
+
+impl Message {
+    fn control(kind: i64, code: i32) -> Self {
+        Self { kind, code, bytes: Vec::new(), shared: Vec::new(), moved: Vec::new(), ports: Vec::new() }
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    messages: VecDeque<Message>,
+    signaled: bool,
+    closed: bool,
 }
 
 /// One direction of a channel.
 struct Side {
-    queue: Mutex<VecDeque<Message>>,
+    inbox: Mutex<Inbox>,
     /// The pipe: the receiver watches `read`, senders write a byte to `write`.
     read: RawFd,
     write: RawFd,
-    /// The receiver let go: messages to it are dropped.
-    closed: AtomicBool,
 }
 
 impl Side {
@@ -88,36 +105,53 @@ impl Side {
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
         }
-        Ok(Self { queue: Mutex::new(VecDeque::new()), read: fds[0], write: fds[1], closed: AtomicBool::new(false) })
+        Ok(Self { inbox: Mutex::default(), read: fds[0], write: fds[1] })
     }
 
-    fn queue(&self) -> MutexGuard<'_, VecDeque<Message>> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Queues `message` and wakes the receiver; false (dropping it) once the receiver closed.
     fn push(&self, message: Message) -> bool {
-        if self.closed.load(Ordering::Acquire) {
+        let mut inbox = self.inbox();
+        if inbox.closed {
             return false;
         }
-        self.queue().push_back(message);
-        self.wake();
+        inbox.messages.push_back(message);
+        self.signal(&mut inbox);
         true
     }
 
-    /// Makes the read end readable (a full pipe is readable already).
-    fn wake(&self) {
-        let byte = 1u8;
-        // SAFETY: writes one byte from a live local to the pipe this side owns.
-        unsafe { libc::write(self.write, (&raw const byte).cast(), 1) };
+    /// Readiness is latched: a single byte covers even a queue larger than the pipe.
+    fn signal(&self, inbox: &mut Inbox) {
+        if !inbox.signaled && !inbox.messages.is_empty() {
+            let byte = 1u8;
+            // SAFETY: both pipe ends remain live; no other use writes this pipe.
+            while unsafe { libc::write(self.write, (&raw const byte).cast(), 1) } < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {}
+            inbox.signaled = true;
+        }
     }
 
-    /// Empties the pipe, then takes every queued message.
-    fn take(&self) -> VecDeque<Message> {
-        let mut sink = [0u8; 64];
-        // SAFETY: reads into a live local buffer from the pipe this side owns.
-        while unsafe { libc::read(self.read, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
-        core::mem::take(&mut *self.queue())
+    /// Pop only the next message. A paused watch acknowledges readiness without removing a
+    /// user message; starting it again re-arms the pipe. A close at the head is always ready.
+    fn pop(&self, receive_messages: bool) -> Option<Message> {
+        let mut inbox = self.inbox();
+        let ready = receive_messages || inbox.messages.front().is_some_and(|m| m.kind == CLOSE);
+        let result = if ready { inbox.messages.pop_front() } else { None };
+        if inbox.signaled && (!ready || inbox.messages.is_empty()) {
+            let mut byte = 0u8;
+            // SAFETY: reads at most one byte into a live local.
+            while unsafe { libc::read(self.read, (&raw mut byte).cast(), 1) } < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {}
+            inbox.signaled = false;
+        } else if ready {
+            self.signal(&mut inbox);
+        }
+        result
     }
 }
 
@@ -131,9 +165,69 @@ impl Drop for Side {
     }
 }
 
+/// Exactly one owner, whether in a guest handle or in a message on its way to another
+/// interpreter. Sending to a closed peer never prolongs that peer's lifetime.
+struct Port {
+    incoming: Arc<Side>,
+    outgoing: Weak<Side>,
+}
+
+impl Port {
+    fn pair(rt: &mut Rt) -> PyResult<[Self; 2]> {
+        let side = |rt: &mut Rt| {
+            Side::new().map(Arc::new).map_err(|error| throw(rt, &JS_ERROR_TYPE, Exc::OSError, format_args!("pipe: {error}")))
+        };
+        let a = side(rt)?;
+        let b = side(rt)?;
+        let to_a = Arc::downgrade(&a);
+        Ok([Self { incoming: a, outgoing: Arc::downgrade(&b) }, Self { incoming: b, outgoing: to_a }])
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        let messages = {
+            let mut inbox = self.incoming.inbox();
+            inbox.closed = true;
+            core::mem::take(&mut inbox.messages)
+        };
+        // Releasing a nested port can notify some other queue. Never drop one under a lock.
+        drop(messages);
+        if let Some(peer) = self.outgoing.upgrade() {
+            peer.push(Message::control(CLOSE, 0));
+        }
+    }
+}
+
+struct Handle {
+    port: RefCell<Option<Port>>,
+    watch: Cell<Option<u64>>,
+}
+
+// SAFETY: no GC references; dropping an endpoint touches only native queues/descriptors.
+unsafe impl NativeObject for Handle {}
+
+impl Handle {
+    fn new_value(rt: &mut Rt, port: Option<Port>) -> PyResult<Value> {
+        let ty = type_rt(rt, &PORT_TYPE).expect("internal:worker initialized");
+        native::alloc(rt, ty, Self { port: RefCell::new(port), watch: Cell::new(None) })
+    }
+
+    fn unwatch(&self, rt: &mut Rt) -> PyResult<()> {
+        if let Some(token) = self.watch.get() {
+            reactor::unwatch(vm_of(rt), token)?;
+            self.watch.set(None);
+        }
+        Ok(())
+    }
+}
+
 /// A parent and its worker.
 struct Channel {
-    sides: [Side; 2],
+    /// Control reports (online, error, exit) do not need a live worker-side JS wrapper.
+    parent: Arc<Side>,
+    /// The worker claims its public parentPort exactly once.
+    worker: Mutex<Option<Port>>,
     /// The worker's file (absolute) and `argv` option.
     path: String,
     argv: Vec<String>,
@@ -143,20 +237,22 @@ struct Channel {
     /// `terminate` was called.
     stop: Arc<AtomicBool>,
     /// The poll word of the thread running the worker (null when none runs it).
-    poll: Mutex<usize>,
-    /// Sides still held: the channel leaves the table when both released it.
-    holders: AtomicU32,
+    /// Also the reactor wake fd once the worker installed its first watch.
+    poll: Mutex<(usize, RawFd)>,
 }
 
 impl Channel {
     /// Raises the stop request on the running worker thread, if any.
     fn interrupt(&self) {
         let poll = self.poll.lock().unwrap_or_else(PoisonError::into_inner);
-        if *poll != 0 {
+        if poll.0 != 0 {
             // SAFETY: [`run_worker`] publishes the address of its thread's poll word only
             // while that thread runs the worker and clears it under this lock before it ends.
-            let word = unsafe { &*core::ptr::with_exposed_provenance::<AtomicU32>(*poll) };
+            let word = unsafe { &*core::ptr::with_exposed_provenance::<AtomicU32>(poll.0) };
             word.fetch_or(Thread::POLL_ASYNC_EXC, Ordering::Relaxed);
+            if poll.1 >= 0 {
+                reactor::signal_wake(poll.1);
+            }
         }
     }
 }
@@ -188,12 +284,8 @@ fn channel_arg(rt: &mut Rt, value: Value) -> PyResult<Arc<Channel>> {
     lookup(id).ok_or_else(|| type_error(rt, "internal:worker: unknown channel"))
 }
 
-fn side_arg(rt: &mut Rt, value: Value) -> PyResult<usize> {
-    match value.is_int().then(|| value.as_int()) {
-        Some(0) => Ok(PARENT),
-        Some(1) => Ok(WORKER),
-        _ => Err(type_error(rt, "internal:worker: bad side")),
-    }
+fn handle<'a>(rt: &mut Rt, value: &'a Value) -> PyResult<&'a Handle> {
+    native::get::<Handle>(value).ok_or_else(|| type_error(rt, "internal:worker: expected a port handle"))
 }
 
 fn list_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<Gc<List>> {
@@ -206,69 +298,121 @@ fn string_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<String> {
         .ok_or_else(|| type_error(rt, format_args!("internal:worker: {what} must be a string")))
 }
 
-/// Builds a message: its bytes (a `Uint8Array`), the stores of `shared` (`SharedArrayBuffer`s)
-/// and the storage of `transfer` (`ArrayBuffer`s, detached here).
-fn message(rt: &mut Rt, kind: i64, bytes: Value, shared: Value, transfer: Value) -> PyResult<Message> {
-    let bytes = if bytes.is_none() || bytes.is_undefined() {
-        Vec::new()
-    } else {
-        buffers::with_source(rt, bytes, |_, data| Ok(data.to_vec()))?
-    };
-    let mut stores = Vec::new();
-    if !shared.is_undefined() && !shared.is_none() {
-        let items = list_arg(rt, shared, "shared")?;
-        for index in 0..list::len(items) {
-            let item = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
-            let Some(store) = buffers::shared_store(&item) else {
-                return Err(type_error(rt, "internal:worker: shared holds a non-SharedArrayBuffer"));
-            };
-            stores.push(store);
+fn slot(list: Gc<List>, index: usize) -> Value {
+    list::item_at(list, index).expect("in-bounds transfer array index")
+}
+
+/// Identity, not JS equality; an internal caller cannot smuggle duplicate opaque handles.
+fn check_distinct(rt: &mut Rt, items: Gc<List>) -> PyResult<()> {
+    let len = list::len(items);
+    if len > 1 {
+        let mut seen = HashSet::with_capacity(len);
+        if (0..len).any(|i| !seen.insert(slot(items, i).to_bits())) {
+            return Err(data_clone_error(rt, "Transfer list contains a duplicate."));
         }
     }
-    let mut moved = Vec::new();
-    if !transfer.is_undefined() && !transfer.is_none() {
-        let items = list_arg(rt, transfer, "transfer")?;
-        for index in 0..list::len(items) {
-            let item = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
-            moved.push(buffers::move_array_buffer(rt, item)?);
+    Ok(())
+}
+
+/// After serialization (including arbitrary getters), validate every handle before taking
+/// any. The batch is VM-private; no guest code runs between validation and commit.
+fn validate_ports(rt: &mut Rt, ports: Gc<List>, source: Value) -> PyResult<()> {
+    check_distinct(rt, ports)?;
+    for i in 0..list::len(ports) {
+        let value = slot(ports, i);
+        if value == source {
+            return Err(data_clone_error(rt, "Transfer list contains the source port."));
+        }
+        if handle(rt, &value)?.port.borrow().is_none() {
+            return Err(data_clone_error(rt, "MessagePort is already detached."));
         }
     }
-    Ok(Message { kind, bytes, shared: stores, moved, code: 0 })
+    Ok(())
+}
+
+fn unwatch_ports(rt: &mut Rt, ports: Gc<List>) -> PyResult<()> {
+    for i in 0..list::len(ports) {
+        handle(rt, &slot(ports, i))?.unwatch(rt)?;
+    }
+    Ok(())
+}
+
+fn take_port(list: Gc<List>, index: usize) -> Port {
+    native::get::<Handle>(&slot(list, index)).expect("validated handle").port.take().expect("validated port")
+}
+
+/// Build a message from the serialized bytes and the out-of-band buffers and ports.
+fn message(rt: &mut Rt, kind: i64, args: &[Value], source: Value) -> PyResult<Message> {
+    let mut msg = Message::control(kind, 0);
+    let bytes = arg(args, 0);
+    if !bytes.is_none() && !bytes.is_undefined() {
+        msg.bytes = buffers::with_source(rt, bytes, |_, data| Ok(data.to_vec()))?;
+    }
+    if args.len() <= 1 {
+        return Ok(msg);
+    }
+    let shared = list_arg(rt, arg(args, 1), "shared")?;
+    msg.shared.reserve_exact(list::len(shared));
+    for i in 0..list::len(shared) {
+        let Some(store) = buffers::shared_store(&slot(shared, i)) else {
+            return Err(type_error(rt, "internal:worker: shared holds a non-SharedArrayBuffer"));
+        };
+        msg.shared.push(store);
+    }
+    let transfer = list_arg(rt, arg(args, 2), "transfer")?;
+    let ports = list_arg(rt, arg(args, 3), "ports")?;
+    validate_ports(rt, ports, source)?;
+    check_distinct(rt, transfer)?;
+    for i in 0..list::len(transfer) {
+        let value = slot(transfer, i);
+        if let Some(reason) = buffers::transfer_refusal(rt, &value) {
+            return Err(data_clone_error(rt, reason));
+        }
+    }
+    msg.moved.reserve_exact(list::len(transfer));
+    for i in 0..list::len(transfer) {
+        msg.moved.push(buffers::move_array_buffer(rt, slot(transfer, i))?);
+    }
+    unwatch_ports(rt, ports)?;
+    msg.ports.extend((0..list::len(ports)).map(|i| take_port(ports, i)));
+    Ok(msg)
 }
 
 // ---------------------------------------------------------------------------------------
 // Natives.
 // ---------------------------------------------------------------------------------------
 
-/// `open(path, argv)`: a channel for a new worker running the file `path` (absolute) with
-/// `process.argv` `[execPath, path, ...argv]`; `[id, threadId]`.
+/// `open(path, argv, ...packedInit)`: create a worker channel and enqueue INIT atomically;
+/// return `[id, threadId, parentHandle]`.
 fn open(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let path = string_arg(rt, arg(args, 0), "path")?;
     let items = list_arg(rt, arg(args, 1), "argv")?;
     let mut argv = Vec::with_capacity(list::len(items));
     for index in 0..list::len(items) {
-        argv.push(string_arg(rt, list::item_at(items, index).unwrap_or(Value::UNDEFINED), "argv item")?);
+        argv.push(string_arg(rt, slot(items, index), "argv item")?);
     }
-    let sides = match (Side::new(), Side::new()) {
-        (Ok(parent), Ok(worker)) => [parent, worker],
-        (Err(error), _) | (_, Err(error)) => {
-            return Err(throw(rt, &JS_ERROR_TYPE, Exc::OSError, format_args!("pipe: {error}")));
-        }
-    };
-    let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed) as i64;
-    let channel = Channel {
-        sides,
+    let [parent, worker] = Port::pair(rt)?;
+    let channel = Arc::new(Channel {
+        parent: Arc::clone(&parent.incoming),
         path,
         argv,
-        thread_id,
+        thread_id: NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed) as i64,
         exit_code: AtomicI32::new(1),
         stop: Arc::new(AtomicBool::new(false)),
-        poll: Mutex::new(0),
-        holders: AtomicU32::new(2),
-    };
+        poll: Mutex::new((0, -1)),
+        worker: Mutex::new(None),
+    });
     let id = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
-    channels().insert(id, Arc::new(channel));
-    list::from_slice(rt, &[int_value(id as i64), int_value(thread_id)])
+    abi::rooted(rt, 1, |rt, roots| {
+        let handle = Handle::new_value(rt, Some(parent))?;
+        let out = list::from_slice(rt, &[int_value(id as i64), int_value(channel.thread_id), handle])?;
+        roots.set(0, out);
+        let init = message(rt, 1, args.get(2..).unwrap_or_default(), Value::UNDEFINED)?;
+        worker.incoming.push(init);
+        *channel.worker.lock().unwrap_or_else(PoisonError::into_inner) = Some(worker);
+        channels().insert(id, channel);
+        Ok(roots[0])
+    })
 }
 
 /// `context()`: `[id, threadId]` of the worker this interpreter runs, `null` in a main
@@ -285,64 +429,148 @@ fn context(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
     list::from_slice(&mut vm.rt, &[id, int_value(channel.thread_id)])
 }
 
-/// `fd(id, side)`: the descriptor the receiving side watches.
-fn fd(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let channel = channel_arg(rt, arg(args, 0))?;
-    let side = side_arg(rt, arg(args, 1))?;
-    Ok(int_value(i64::from(channel.sides[side].read)))
+/// Claim this worker's endpoint; the process-wide table has no general endpoint lookup.
+fn worker_port(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let id = vm_of(rt).state(&WORKER_CHANNEL);
+    let channel = channel_arg(rt, id)?;
+    let port = channel.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let port = port.ok_or_else(|| type_error(rt, "internal:worker: parentPort already claimed"))?;
+    Handle::new_value(rt, Some(port))
 }
 
-/// `post(id, side, kind, bytes, shared, transfer)`: queues a message for `side`; false when
-/// that side is closed (the message is dropped, its transfers still detached).
+/// A new entangled pair, unreferenced and not receiving events until started.
+fn pair(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    let [a, b] = Port::pair(rt)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, Handle::new_value(rt, Some(a))?);
+        let b = Handle::new_value(rt, Some(b))?;
+        list::from_slice(rt, &[roots[0], b])
+    })
+}
+
+/// The in-interpreter structuredClone path uses exactly the same ownership move as post().
+fn move_ports(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let ports = list_arg(rt, arg(args, 0), "ports")?;
+    validate_ports(rt, ports, Value::UNDEFINED)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        let out = list::with_capacity(rt, list::len(ports))?;
+        roots.set(0, out.value(rt));
+        for _ in 0..list::len(ports) {
+            let fresh = Handle::new_value(rt, None)?;
+            list::append(rt, out, fresh)?;
+        }
+        unwatch_ports(rt, ports)?;
+        for i in 0..list::len(ports) {
+            native::get::<Handle>(&slot(out, i)).expect("fresh handle").port.replace(Some(take_port(ports, i)));
+        }
+        Ok(roots[0])
+    })
+}
+
+/// Install/refresh a watch, also re-arming a paused, nonempty inbox. Watch tokens never
+/// travel with a port; its old reactor is disconnected before transfer publishes the message.
+fn watch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    let h = handle(rt, &value)?;
+    let borrowed = h.port.borrow();
+    let Some(port) = borrowed.as_ref() else { return Ok(Value::UNDEFINED) };
+    port.incoming.signal(&mut port.incoming.inbox());
+    let token = if let Some(token) = h.watch.get() {
+        token
+    } else {
+        let token = reactor::watch_fd(vm_of(rt), port.incoming.read, reactor::READABLE, arg(args, 1))?;
+        h.watch.set(Some(token));
+        let vm = vm_of(rt);
+        let worker_id = vm.state(&WORKER_CHANNEL);
+        if worker_id.is_int() && let Some(channel) = lookup(worker_id.as_int() as u64) {
+            channel.poll.lock().unwrap_or_else(PoisonError::into_inner).1 = host::reactor_wake(&host::host_value(vm)?);
+        }
+        token
+    };
+    reactor::set_ref(vm_of(rt), token, arg(args, 2) == Value::TRUE)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn unwatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    handle(rt, &arg(args, 0))?.unwatch(rt)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn close(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    let h = handle(rt, &value)?;
+    h.unwatch(rt)?;
+    drop(h.port.take());
+    Ok(Value::UNDEFINED)
+}
+
+/// Serialize even on a detached sender. Posting the destination to itself cannot deliver:
+/// drop the message rather than forming an ownership cycle with its own queue.
 fn post(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let channel = channel_arg(rt, arg(args, 0))?;
-    let side = side_arg(rt, arg(args, 1))?;
-    let kind = arg(args, 2);
-    let kind = if kind.is_int() { kind.as_int() } else { MESSAGE };
-    let message = message(rt, kind, arg(args, 3), arg(args, 4), arg(args, 5))?;
-    Ok(Value::from_bool(channel.sides[side].push(message)))
+    let source = arg(args, 0);
+    let h = handle(rt, &source)?;
+    let msg = message(rt, MESSAGE, args.get(1..).unwrap_or_default(), source)?;
+    let target = h.port.borrow().as_ref().and_then(|port| port.outgoing.upgrade());
+    if let Some(target) = target && !msg.ports.iter().any(|port| Arc::ptr_eq(&port.incoming, &target)) {
+        target.push(msg);
+    }
+    Ok(Value::UNDEFINED)
 }
 
-/// `receive(id, side)`: every message queued for `side`, oldest first, each
-/// `[kind, bytes, shared, transfer, code]` (`bytes` a `Uint8Array`, `shared` new
-/// `SharedArrayBuffer`s over the sent stores, `transfer` the transferred `ArrayBuffer`s).
+/// One entry, `[kind, bytes, shared, transfer, code, portHandles]`, or undefined.
 fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let channel = channel_arg(rt, arg(args, 0))?;
-    let side = side_arg(rt, arg(args, 1))?;
-    let messages = channel.sides[side].take();
-    let out = list::with_capacity(rt, messages.len())?;
-    for message in messages {
-        let entry = list::with_capacity(rt, 5)?;
-        let entry_value = entry.value(rt);
-        list::append(rt, out, entry_value)?;
-        list::append(rt, entry, int_value(message.kind))?;
-        let bytes = buffers::uint8_from_vec(rt, message.bytes)?;
+    let value = arg(args, 0);
+    let h = handle(rt, &value)?;
+    let msg = h.port.borrow().as_ref().and_then(|port| port.incoming.pop(arg(args, 1) == Value::TRUE));
+    let Some(msg) = msg else { return Ok(Value::UNDEFINED) };
+    abi::rooted(rt, 1, |rt, roots| {
+        let entry = list::with_capacity(rt, 6)?;
+        roots.set(0, entry.value(rt));
+        list::append(rt, entry, int_value(msg.kind))?;
+        let bytes = buffers::uint8_from_vec(rt, msg.bytes)?;
         list::append(rt, entry, bytes)?;
-        let shared = list::with_capacity(rt, message.shared.len())?;
-        let shared_value = shared.value(rt);
-        list::append(rt, entry, shared_value)?;
-        for store in message.shared {
+        let shared = list::with_capacity(rt, msg.shared.len())?;
+        let list = shared.value(rt);
+        list::append(rt, entry, list)?;
+        for store in msg.shared {
             let buffer = buffers::shared_buffer_from_store(rt, store)?;
             list::append(rt, shared, buffer)?;
         }
-        let moved = list::with_capacity(rt, message.moved.len())?;
-        let moved_value = moved.value(rt);
-        list::append(rt, entry, moved_value)?;
-        for storage in message.moved {
+        let moved = list::with_capacity(rt, msg.moved.len())?;
+        let list = moved.value(rt);
+        list::append(rt, entry, list)?;
+        for storage in msg.moved {
             let buffer = buffers::array_buffer_from_moved(rt, storage)?;
             list::append(rt, moved, buffer)?;
         }
-        list::append(rt, entry, int_value(i64::from(message.code)))?;
-    }
-    Ok(out.value(rt))
+        list::append(rt, entry, int_value(i64::from(msg.code)))?;
+        let ports = list::with_capacity(rt, msg.ports.len())?;
+        let list = ports.value(rt);
+        list::append(rt, entry, list)?;
+        for port in msg.ports {
+            let fresh = Handle::new_value(rt, Some(port))?;
+            list::append(rt, ports, fresh)?;
+        }
+        Ok(roots[0])
+    })
 }
 
 /// `terminate(id)`: stops the worker at its next poll (exit code 1).
 fn terminate(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let channel = channel_arg(rt, arg(args, 0))?;
-    channel.stop.store(true, Ordering::Release);
-    channel.interrupt();
-    channel.sides[WORKER].wake();
+    let id = id_arg(rt, arg(args, 0))?;
+    if let Some(channel) = lookup(id) {
+        channel.stop.store(true, Ordering::Release);
+        channel.interrupt();
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Control reports remain available if JS closed or transferred its parentPort.
+fn report(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let id = vm_of(rt).state(&WORKER_CHANNEL);
+    let channel = channel_arg(rt, id)?;
+    let kind = if args.is_empty() { 2 } else { ERROR };
+    channel.parent.push(message(rt, kind, args, Value::UNDEFINED)?);
     Ok(Value::UNDEFINED)
 }
 
@@ -350,38 +578,17 @@ fn terminate(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// gone: queues for the parent an `ERROR` message with `errorBytes` (the worker could not
 /// start or run; `null` when it did), then the `EXIT` message with the worker's exit code.
 fn finish(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let channel = channel_arg(rt, arg(args, 0))?;
+    let id = id_arg(rt, arg(args, 0))?;
+    let channel = channels().remove(&id).ok_or_else(|| type_error(rt, "internal:worker: unknown worker"))?;
     let error = arg(args, 1);
-    let parent = &channel.sides[PARENT];
     if !error.is_none() && !error.is_undefined() {
-        let failure = message(rt, ERROR, error, Value::UNDEFINED, Value::UNDEFINED)?;
-        parent.push(failure);
+        channel.parent.push(message(rt, ERROR, &[error], Value::UNDEFINED)?);
         channel.exit_code.store(1, Ordering::Release);
     }
-    let code = channel.exit_code.load(Ordering::Acquire);
-    parent.push(Message { kind: EXIT, bytes: Vec::new(), shared: Vec::new(), moved: Vec::new(), code });
+    channel.parent.push(Message::control(EXIT, channel.exit_code.load(Ordering::Acquire)));
     Ok(Value::UNDEFINED)
 }
 
-/// `release(id, side)`: `side` is done with the channel: later messages to it are dropped,
-/// and the last side to release it closes the channel.
-fn release(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let id = id_arg(rt, arg(args, 0))?;
-    let side = side_arg(rt, arg(args, 1))?;
-    release_side(id, side);
-    Ok(Value::UNDEFINED)
-}
-
-fn release_side(id: u64, side: usize) {
-    let mut table = channels();
-    let Some(channel) = table.get(&id) else { return };
-    if channel.sides[side].closed.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if channel.holders.fetch_sub(1, Ordering::AcqRel) == 1 {
-        table.remove(&id);
-    }
-}
 
 const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
@@ -390,12 +597,17 @@ const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
 static FUNCTIONS: &[MethodDef] = &[
     function("open", open),
     function("context", context),
-    function("fd", fd),
+    function("workerPort", worker_port),
+    function("pair", pair),
+    function("movePorts", move_ports),
+    function("watch", watch),
+    function("unwatch", unwatch),
+    function("close", close),
+    function("report", report),
     function("post", post),
     function("receive", receive),
     function("terminate", terminate),
     function("finish", finish),
-    function("release", release),
 ];
 
 /// The `internal:worker` module object, built once per interpreter.
@@ -407,6 +619,15 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
     if !cached.is_unbound() {
         return Ok(cached);
     }
+    let base = vm.rt.ty(BuiltinType::Object);
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &typeops::StaticTypeSpec {
+            name: "WorkerPortHandle", module: "js", doc: None, layout: native::layout(0), flags: TypeFlags::NONE, methods: &[],
+        },
+        &[base],
+    )?;
+    vm.register_type(&PORT_TYPE, ty);
     let module = dict::new(&mut vm.rt)?;
     let storage = Gc::<Dict>::exact(module).expect("fresh dict");
     add_natives(&mut vm.rt, storage, FUNCTIONS)?;
@@ -434,8 +655,7 @@ fn set_argv(vm: &mut VmThread, path: &str, argv: &[String]) -> PyResult<()> {
 /// Runs the worker of channel `id` in this interpreter (`_x2.run_js_worker`): its file as the
 /// main program, as `x2 FILE` runs it, after `node:worker_threads` set up the worker's side.
 /// Records the exit code for the parent: 0, a `process.exit` code, 1 for an error it did not
-/// handle (reported to the parent by the fatal hook) or a `terminate`. Releases the worker's
-/// side of the channel.
+/// handle (reported to the parent by the fatal hook) or a `terminate`.
 ///
 /// # Errors
 /// `RuntimeError` for an unknown channel; everything else ends up in the exit code.
@@ -445,7 +665,7 @@ pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
     };
     vm.set_state(&WORKER_CHANNEL, int_value(id as i64));
     vm.set_stop_request(Some(Arc::clone(&channel.stop)));
-    *channel.poll.lock().unwrap_or_else(PoisonError::into_inner) =
+    channel.poll.lock().unwrap_or_else(PoisonError::into_inner).0 =
         core::ptr::from_ref(vm.rt.th.poll_word()).expose_provenance();
     if channel.stop.load(Ordering::Acquire) {
         vm.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
@@ -475,10 +695,9 @@ pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
             }
         }
     };
-    *channel.poll.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+    *channel.poll.lock().unwrap_or_else(PoisonError::into_inner) = (0, -1);
     vm.set_stop_request(None);
     vm.rt.th.clear_poll(Thread::POLL_ASYNC_EXC);
     channel.exit_code.store(code, Ordering::Release);
-    release_side(id, WORKER);
     Ok(())
 }

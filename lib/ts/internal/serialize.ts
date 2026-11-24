@@ -12,6 +12,7 @@
 //   String     16 StringData, "" → 17
 //   RegExp     18 <source:StringData> <flags:StringData>
 //   reference  19 <object pool index>            (an object written before: aliases, cycles)
+//   MessagePort reference 20 <index:u32>         (an index into Transfers.ports, never pooled)
 //   ArrayBuffer 21 <byteLength:u64> <bytes>; resizable 54 <byteLength:u64> <max:u64> <bytes>
 //   transferred ArrayBuffer 23 <index:u32>, SharedArrayBuffer 34 <index:u32>  (with Transfers)
 //   view       22 <subtag:u8> <byteOffset:u64> <byteLength:u64> (ArrayBuffer | reference)
@@ -30,7 +31,8 @@
 // With `Transfers` (`node:worker_threads` messages, ADR 0194), a SharedArrayBuffer is written
 // as an index into `shared` (the receiver gets a buffer over the same store) and an
 // ArrayBuffer listed in `transfer` as an index into that list (the receiver gets the moved
-// storage); the bytes alone cannot rebuild either.
+// storage). A MessagePort must be in `ports`, and the receiver supplies the corresponding
+// entangled port at that index. The bytes alone cannot rebuild any of these.
 //
 // Serializable: primitives other than symbols, plain objects (ordinary objects and instances
 // of JS classes: own enumerable string-keyed properties, read with [[Get]]), arrays (holes
@@ -64,6 +66,7 @@ const STRING = 16;
 const EMPTY_STRING = 17;
 const REGEXP = 18;
 const OBJECT_REFERENCE = 19;
+const MESSAGE_PORT_REFERENCE = 20;
 const ARRAY_BUFFER = 21;
 const ARRAY_BUFFER_VIEW = 22;
 const ARRAY_BUFFER_TRANSFER = 23;
@@ -115,12 +118,22 @@ function cloneError(): Error {
   return new DOMException("The object can not be cloned.", "DataCloneError");
 }
 
-/** The buffers a message carries beside its bytes: filled while writing, given to the reader. */
+/** Installed once by the MessagePort module. A prototype or a property is not a port brand. */
+let messagePortBrand: ((value: unknown) => boolean) | undefined;
+
+export function setMessagePortBrand(check: (value: unknown) => boolean): void {
+  if (typeof check !== "function" || messagePortBrand !== undefined) throw new TypeError("Invalid MessagePort brand registration");
+  messagePortBrand = check;
+}
+
+/** The resources carried beside a message's bytes. */
 export interface Transfers {
   /** The SharedArrayBuffers the value reaches, by index. */
   shared: Dynamic[];
   /** The ArrayBuffers moved with the value, by index (the transfer list). */
   transfer: Dynamic[];
+  /** The MessagePorts moved with the value, in transfer-list order (not payload order). */
+  ports?: Dynamic[];
 }
 
 /** Bytes written so far, grown by doubling. */
@@ -305,6 +318,13 @@ function writeTerminal(w: Writer, value: Dynamic): boolean {
   }
   if (value === null) {
     w.u8(NULL);
+    return true;
+  }
+  if (messagePortBrand !== undefined && messagePortBrand(value)) {
+    const index = w.transfers?.ports?.indexOf(value) ?? -1;
+    if (index < 0) throw cloneError();
+    w.u8(MESSAGE_PORT_REFERENCE);
+    w.u32(index);
     return true;
   }
   if (Array.isArray(value)) return false;
@@ -511,7 +531,7 @@ function writeValue(w: Writer, root: unknown): void {
 }
 
 /** `value` as structured-clone bytes (the version header first); with `transfers`, shared
- * and listed buffers go by index ([`Transfers`]). */
+ * buffers and listed ports go by index ([`Transfers`]). */
 export function serialize(value: unknown, transfers?: Transfers): Uint8Array {
   const w = new Writer();
   w.transfers = transfers ?? null;
@@ -683,8 +703,10 @@ function readCarried(r: Reader, tag: number): Dynamic {
   if (r.transfers === null) malformed();
   const list = tag === SHARED_ARRAY_BUFFER ? r.transfers.shared : r.transfers.transfer;
   const index = r.u32();
-  if (index >= list.length) malformed();
-  return r.pool(list[index]);
+  if (!Array.isArray(list) || index >= list.length || !Object.hasOwn(list, index)) malformed();
+  const buffer = list[index];
+  if (!(tag === SHARED_ARRAY_BUFFER ? buffer instanceof SharedArrayBuffer : buffer instanceof ArrayBuffer)) malformed();
+  return r.pool(buffer);
 }
 
 function readBuffer(r: Reader, tag: number): Dynamic {
@@ -811,6 +833,14 @@ function readOne(r: Reader, stack: ReadFrame[]): Dynamic {
     }
     case OBJECT_REFERENCE:
       return r.object();
+    case MESSAGE_PORT_REFERENCE: {
+      const index = r.u32();
+      const ports = r.transfers?.ports;
+      if (!Array.isArray(ports) || index >= ports.length || !Object.hasOwn(ports, index)) malformed();
+      const port = ports[index];
+      if (messagePortBrand === undefined || !messagePortBrand(port)) malformed();
+      return port;
+    }
     case ARRAY_BUFFER:
     case RESIZABLE_ARRAY_BUFFER:
     case SHARED_ARRAY_BUFFER:
@@ -926,7 +956,7 @@ export function bytesOf(data: unknown): Uint8Array {
   throw new TypeError("First argument must be an ArrayBuffer");
 }
 
-/** The value `bytes` hold, with the buffers that came beside them (`transfers`);
+/** The value `bytes` hold, with the resources that came beside them (`transfers`);
  * `TypeError: Unable to deserialize data.` when they are malformed. */
 export function deserialize(data: unknown, transfers?: Transfers): unknown {
   const r = new Reader(bytesOf(data), transfers ?? null);

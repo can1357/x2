@@ -29,13 +29,20 @@ and `Atomics` that hold across threads (they assumed one agent per process).
 2. **Messages are `internal:serialize` bytes on a channel with one queue and one pipe per
    direction** (`js_runtime/worker.rs`, `internal:worker`). A sender queues the message
    (bytes, the stores of the `SharedArrayBuffer`s it reaches, the storage of the transferred
-   `ArrayBuffer`s) and writes a byte to the pipe; the receiver's reactor watches the read end,
+   `ArrayBuffer`s, and any transferred MessagePort endpoints) and signals the pipe; the
+   receiver's reactor watches the read end,
    so the message wakes the receiving loop wherever it waits, and arrives as a macrotask with a
    microtask checkpoint after it. The parent's watch is referenced until the worker's exit
    message (queued by the parent's thread once the subinterpreter is destroyed, after every
    message the worker sent); the worker's while `parentPort` has `message` listeners.
-   `internal:serialize` gains index tags for shared and transferred buffers (JSC's
-   `SharedArrayBufferTag` 34 and `ArrayBufferTransferTag` 23).
+   `internal:serialize` uses JSC's index tags for shared buffers (34), transferred buffers
+   (23) and ports (20). `MessageChannel` uses the same native endpoints as worker messages.
+   Each endpoint has exactly one owner: an opaque handle in one interpreter or a message in
+   transit. Serialization and transfer-list validation finish before the handle is emptied;
+   the move disconnects its old reactor, not its pipe or queue. The receiver wraps the
+   transferred endpoint, not an id from the wire. `structuredClone` uses the same move.
+   Both listener delivery and `receiveMessageOnPort` take one entry at a time, so a transfer
+   during a listener preserves the unread tail. Starting a paused watch re-arms its pipe.
 3. **Errors and exits go to the parent.** `internal:loop` gets a fatal hook: in TS-hosted mode,
    an error nothing handled (uncaught, an unhandled rejection, a throwing main) goes to the hook
    instead of `Uncaught …` on stderr, and the program still stops with exit code 1. The worker's
@@ -66,8 +73,9 @@ and `Atomics` that hold across threads (they assumed one agent per process).
 - PLB `spectral-norm/6.js` runs with Node's output; any program using `Worker`, `parentPort`,
   `workerData`, `threadId`, `SharedArrayBuffer` and `Atomics` across workers runs.
 - A worker costs a subinterpreter (about 17 ms of CPU to start, as a Node isolate) and a thread.
-- Not provided yet: `MessageChannel`, `BroadcastChannel`, transferring `MessagePort`s,
-  `receiveMessageOnPort`, `eval: true` workers, the `worker.stdout`/`stderr`/`stdin` streams,
+- The `node:worker_threads` exports do not provide the Web Worker global or browser worker
+  bootstrap. Also not provided: `BroadcastChannel`, `eval: true` workers, the
+  `worker.stdout`/`stderr`/`stdin` streams,
   `resourceLimits` enforcement. A worker writing more than a pipe's 64 KiB of output blocks
   until its parent reads it.
 - Windows has no reactor, so `internal:worker` exists on macOS and Linux only.
@@ -81,5 +89,5 @@ and `Atomics` that hold across threads (they assumed one agent per process).
 - Four subinterpreters each running a JS loop with their own event loop took 0.221 s wall and
   0.873 s CPU, the same wall time as one; starting sixteen subinterpreters with the JS runtime
   cost 0.27 s CPU, the same as sixteen empty Node workers (0.26–0.28 s).
-- `crates/cli/tests/node_worker_threads.rs` compares three probes with Node's recorded output in
-  every tier.
+- `crates/cli/tests/node_worker_threads.rs` compares worker probes against Node in every tier,
+  including a blocked parent synchronously receiving replies on a transferred port.

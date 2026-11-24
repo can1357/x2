@@ -1,0 +1,9 @@
+rejected true true true true 1
+rollback still owned
+moved 0 true true
+replies true:true:before 1:42 before 2
+nested nested true
+exit 0
+handoff first true third true
+refs false true false
+peer close false

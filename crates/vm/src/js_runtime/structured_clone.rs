@@ -2,10 +2,10 @@
 //!
 //! As in the specification, cloning is `StructuredSerializeWithTransfer` followed by
 //! `StructuredDeserializeWithTransfer`:
-//! 1. the transfer list is validated (only non-shared `ArrayBuffer`s, no duplicates);
+//! 1. the transfer list is validated (non-shared `ArrayBuffer`s and `MessagePort`s, no duplicates);
 //! 2. `value` is serialized into *records*, the only place getters and other guest code run;
-//! 3. every listed buffer is checked once more, then detached into a new buffer (also those
-//!    `value` does not reach); a failure anywhere before this step detaches nothing;
+//! 3. after checking the buffers again, the registered MessagePort hook validates and moves
+//!    all ports in one batch. Each buffer moves into a new buffer (even when not reached);
 //! 4. the records are deserialized into the clone graph, running no guest code.
 //!
 //! A record is a GC list `[tag, clone, ...payload]` whose payload holds primitives and other
@@ -54,6 +54,9 @@ use crate::registry::{StateKey, TypeKey};
 
 /// The functions registered by `registerHostCloner`, in registration order (a list).
 static HOST_CLONERS: StateKey = StateKey::new("js.structuredClone.hostCloners");
+/// Private brand check and batch ownership mover registered by the MessagePort module.
+static PORT_BRAND: StateKey = StateKey::new("js.structuredClone.portBrand");
+static MOVE_PORTS: StateKey = StateKey::new("js.structuredClone.movePorts");
 /// The `internal:clone` module.
 static CLONE_MODULE: StateKey = StateKey::new("js.library.clone");
 
@@ -71,11 +74,11 @@ static REGISTER_HOST_CLONER: NativeSig = NativeSig {
     effects: SigEffects::WRITES.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
 };
 
-static CLONE_FUNCTIONS: &[MethodDef] = &[MethodDef::method(
-    "registerHostCloner",
-    NativeFn::Positional { min: 1, max: 1, f: register_host_cloner },
-)
-.with_sig(&REGISTER_HOST_CLONER)];
+static CLONE_FUNCTIONS: &[MethodDef] = &[
+    MethodDef::method("registerHostCloner", NativeFn::Positional { min: 1, max: 1, f: register_host_cloner })
+        .with_sig(&REGISTER_HOST_CLONER),
+    MethodDef::method("registerMessagePortTransfer", NativeFn::Positional { min: 2, max: 2, f: register_port_transfer }),
+];
 
 /// Returns the `internal:clone` module.
 ///
@@ -111,6 +114,24 @@ fn register_host_cloner(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     };
     list::append(rt, list, cloner)?;
     Ok(Value::UNDEFINED)
+}
+
+/// `registerMessagePortTransfer(brand, movePorts)`: installs the hooks once per interpreter.
+fn register_port_transfer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let brand = arg(args, 0);
+    let mover = arg(args, 1);
+    if !vm_of(rt).state(&PORT_BRAND).is_unbound() || !is_callable(rt, brand) || !is_callable(rt, mover) {
+        return Err(type_error(rt, "Invalid MessagePort transfer registration"));
+    }
+    let vm = vm_of(rt);
+    vm.set_state(&PORT_BRAND, brand);
+    vm.set_state(&MOVE_PORTS, mover);
+    Ok(Value::UNDEFINED)
+}
+
+fn is_message_port(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    let brand = vm_of(rt).state(&PORT_BRAND);
+    Ok(!brand.is_unbound() && call::call(rt, brand, &[value], Value::NONE)? == Value::TRUE)
 }
 
 /// The clone a registered host cloner makes of the class instance `value`, if any.
@@ -213,7 +234,7 @@ fn push(rt: &mut Rt, record: Gc<List>, values: &[Value]) -> PyResult<()> {
 }
 
 /// Raises a `DataCloneError` `DOMException`.
-fn data_clone_error(rt: &mut Rt, message: &str) -> Raised {
+pub(super) fn data_clone_error(rt: &mut Rt, message: &str) -> Raised {
     match web::new_dom_exception(rt, message, "DataCloneError") {
         Ok(exception) => rt.raise_value(exception),
         Err(raised) => raised,
@@ -266,6 +287,14 @@ impl Cloner {
     /// The record of an already serialized object.
     fn recall(&self, rt: &Rt, original: Value) -> Option<Value> {
         collections::trace_probe(rt, self.memory, original).flatten()
+    }
+
+    fn finish_transfer(&self, rt: &mut Rt, item: Value, moved: Value) -> PyResult<()> {
+        let record = self
+            .recall(rt, item)
+            .and_then(Gc::<List>::exact)
+            .ok_or_else(|| rt.raise(Exc::SystemError, "a transferred object lost its record"))?;
+        set_index(rt, record, CLONE, moved)
     }
 
     /// A new record `[tag, clone, ...payload]` for `original` (rooted by the caller),
@@ -371,6 +400,10 @@ impl Cloner {
             return self.serialize_error(rt, value);
         }
         if !is_callable(rt, value) && is_class_instance(rt, value) {
+            // Listed ports already have records. A port is never an ordinary object.
+            if is_message_port(rt, value)? {
+                return Err(uncloneable(rt, value));
+            }
             if let Some(clone) = host_clone(rt, value)? {
                 return self.record(rt, value, LEAF, clone, &[]);
             }
@@ -630,7 +663,7 @@ fn insert(rt: &mut Rt, storage: Value, key: Value, item: Option<Value>) -> PyRes
 fn structured_clone(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
     let options = arg(args, 1);
-    abi::rooted(rt, 3, |rt, roots| {
+    abi::rooted(rt, 5, |rt, roots| {
         roots.set(0, value);
         let transfer = list::with_capacity(rt, 0)?;
         roots.set(1, transfer.value(rt));
@@ -640,21 +673,35 @@ fn structured_clone(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         roots.set(2, memory_map);
         let cloner = Cloner { memory: new_table(rt, memory_map, true)? };
 
+        let mut ports = None;
         for index in 0..list::len(transfer) {
             let item = slot(transfer, index);
-            if !buffers::array_buffer(&item).is_some_and(|buffer| !buffer.is_shared()) {
+            let kind = if buffers::array_buffer(&item).is_some_and(|buffer| !buffer.is_shared()) {
+                "ArrayBuffer"
+            } else if is_message_port(rt, item)? {
+                let items = match ports {
+                    Some(items) => items,
+                    None => {
+                        let items = list::with_capacity(rt, 1)?;
+                        roots.set(3, items.value(rt));
+                        ports = Some(items);
+                        items
+                    }
+                };
+                list::append(rt, items, item)?;
+                "MessagePort"
+            } else {
                 return Err(data_clone_error(rt, &format!("Value at index {index} does not have a transferable type.")));
-            }
+            };
             if cloner.recall(rt, item).is_some() {
                 return Err(data_clone_error(
                     rt,
                     &format!(
-                        "ArrayBuffer at index {index} is a duplicate of an earlier ArrayBuffer. \
+                        "{kind} at index {index} is a duplicate of an earlier {kind}. \
                          Duplicate entries are not allowed when transferring."
                     ),
                 ));
             }
-            // The clone is the transferred buffer, made once serialization succeeded.
             cloner.record(rt, item, LEAF, item, &[])?;
         }
 
@@ -662,21 +709,34 @@ fn structured_clone(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
         for index in 0..list::len(transfer) {
             let item = slot(transfer, index);
-            if buffers::array_buffer(&item).is_some_and(|buffer| buffer.cell().is_detached()) {
+            let Some(buffer) = buffers::array_buffer(&item) else { continue };
+            if buffer.cell().is_detached() {
                 return Err(detached(rt));
             }
             if let Some(reason) = buffers::transfer_refusal(rt, &item) {
                 return Err(data_clone_error(rt, &format!("ArrayBuffer at index {index} could not be transferred: {reason}.")));
             }
         }
+        if let Some(ports) = ports {
+            // The hook checks every port before moving any of them; no guest getters run
+            // between this point and the buffer moves below.
+            let mover = vm_of(rt).state(&MOVE_PORTS);
+            let src = ports.value(rt);
+            let moved = call::call(rt, mover, &[src], Value::NONE)?;
+            roots.set(4, moved);
+            let moved = super::js_array(rt, moved)
+                .filter(|items| list::len(*items) == list::len(ports))
+                .ok_or_else(|| rt.raise(Exc::SystemError, "MessagePort mover returned an invalid batch"))?;
+            for index in 0..list::len(ports) {
+                cloner.finish_transfer(rt, slot(ports, index), slot(moved, index))?;
+            }
+        }
         for index in 0..list::len(transfer) {
             let item = slot(transfer, index);
-            let moved = buffers::transfer_array_buffer(rt, item)?;
-            let record = cloner
-                .recall(rt, item)
-                .and_then(Gc::<List>::exact)
-                .ok_or_else(|| rt.raise(Exc::SystemError, "a transferred buffer lost its record"))?;
-            set_index(rt, record, CLONE, moved)?;
+            if buffers::array_buffer(&item).is_some() {
+                let moved = buffers::transfer_array_buffer(rt, item)?;
+                cloner.finish_transfer(rt, item, moved)?;
+            }
         }
 
         cloner.deserialize(rt, serialized)
