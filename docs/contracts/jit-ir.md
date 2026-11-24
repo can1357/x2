@@ -1646,7 +1646,7 @@ no row is ever changed or removed, so ids stay valid across trace flushes for th
 (every engine shares the table, as it shares the static rows). A sig whose arguments need
 more registers than the C ABI has (arm64 8 + 8, x86-64 6 + 8; the thread counts) or that
 declares `THROWS` without a `Value` result gets no row; its calls keep the generic paths.
-`--jit-dump=ir` names these calls (`call:131:atan2`); the asm listing names every call.
+`--jit-dump=ir` writes these calls as `call:131:atan2` (§8); the asm listing names every call.
 Runtime natives declare sigs too: a JS async generator's argumentless `next()`, `return()`
 and `throw()` are `Value → Value` entries with `CALLBACKS | THROWS` (serving the request
 resumes the generator's body), so a trace calls them directly after the receiver's type
@@ -1993,7 +1993,7 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
 0003 > + int ADDOV 0002 K004
 snap 1 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ 1:0003 2:0002! F4:K010/2/12/0/1 4:K001 ]
 0004 > nil LOOP
-0005 nil CALLS 0003 call:3
+0005 nil CALLS 0003 call:flt_mod
 0006 int PHI 0003 0007
 ```
 
@@ -2005,7 +2005,9 @@ snap 1 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ 1:0003 2:0002! F4:K
 - One line per instruction (`nnnn [>] [+] [*] type OP operands [@r/s]`): `>` GUARD, `+` PHI,
   `*` MARK; operands by mode: refs `nnnn` / `Knnn` / `-` (0), literals `#n` / `#0xn`, field names
   (`list.len`), `CONV` modes `src.dst` (`int.flt`), `FPMATH` names (`floor ceil trunc sqrt`),
-  call ids `call:N`; `@r/s` (decimal register byte and spill byte) on every slot in register mode.
+  calls by helper name (`call:flt_mod`; a typed native entry `call:N:name`, §6.3; `parse` also
+  reads an id, `call:N`); `@r/s` (decimal register byte and spill byte) on every slot in register
+  mode.
 - `snap N ins nnnn pc P top T depth D flags F count C mcofs M [ entries ]` before the first
   instruction it covers (after the last instruction when it covers none); entries `slot:ref` with
   `!` NORESTORE and `~` SINK suffixes, frame markers `Fslot:fref/ret_dst/resume/flags/nargs`.

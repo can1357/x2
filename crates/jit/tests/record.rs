@@ -1010,9 +1010,9 @@ fn a_call_that_cannot_be_inlined_ends_the_trace_with_a_stitch() {
 /// interpreter's results compiled.
 #[test]
 fn an_exception_caught_in_the_loop_is_recorded_through_its_handler() {
-    let raise_caught = format!("call:{}", jit::helpers::RAISE_CAUGHT.0);
-    let raised_by = format!("call:{}", jit::helpers::RAISED_BY.0);
-    let lookup = format!("call:{}", jit::helpers::DICT_LOOKUP.0);
+    let raise_caught = "call:raise_caught";
+    let raised_by = "call:raised_by";
+    let lookup = "call:dict_lookup";
     for (name, elided) in [("catches", true), ("catches_named", false)] {
         let mut fixture = Fixture::new(Driver::Threaded);
         assert_eq!(fixture.call(name, &[int(100)]), int(500), "{name}");
@@ -1039,11 +1039,11 @@ fn an_exception_caught_in_the_loop_is_recorded_through_its_handler() {
             .iter()
             .map(|trace| dump::dump(&trace.plain))
             .collect();
-        let raising = texts.iter().any(|text| text.contains(&lookup));
+        let raising = texts.iter().any(|text| text.contains(lookup));
         assert!(raising, "{name}: a trace records the dict miss");
         let built = texts
             .iter()
-            .any(|text| text.contains(&raise_caught) && text.contains(&raised_by));
+            .any(|text| text.contains(raise_caught) && text.contains(raised_by));
         assert_eq!(
             built, !elided,
             "{name}: the exception is built only when observable"

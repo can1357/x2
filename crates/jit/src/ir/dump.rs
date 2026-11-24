@@ -3,7 +3,7 @@
 use core::fmt::Write as _;
 
 use crate::ir::ops::{FPM_NAMES, conv_dst, conv_src};
-use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand, SnapEntry, SnapShot};
+use crate::ir::{CallId, Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand, SnapEntry, SnapShot};
 
 /// The dump of `buf`: header, constants, then instructions with each snapshot before the first
 /// instruction it covers.
@@ -117,9 +117,20 @@ pub fn lit_text(op: IrOp, second: bool, value: u16) -> String {
             Some(name) => (*name).to_owned(),
             None => format!("#{value}"),
         },
-        (op, true) if op.is_call() => format!("call:{value}"),
+        (op, true) if op.is_call() => call_text(CallId(value)),
         (IrOp::SLOAD | IrOp::XLOAD, true) => format!("#{value:#x}"),
         _ => format!("#{value}"),
+    }
+}
+
+/// The text of a call of `id`: `call:name` for a static helper, `call:N:name` for a typed
+/// native entry (its id is assigned at run time and its name may repeat, so the id stays) and
+/// `call:N` for an id the call table does not hold.
+pub fn call_text(id: CallId) -> String {
+    match crate::helpers::table().get(usize::from(id.0)) {
+        Some(info) if crate::helpers::is_native(id) => format!("call:{}:{}", id.0, info.name),
+        Some(info) => format!("call:{}", info.name),
+        None => format!("call:{}", id.0),
     }
 }
 
@@ -299,7 +310,8 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
             "int.flt"
         );
         assert_eq!(lit_text(IrOp::FPMATH, true, 3), "sqrt");
-        assert_eq!(lit_text(IrOp::CALLA, true, 7), "call:7");
+        assert_eq!(lit_text(IrOp::CALLA, true, 7), "call:dict_get");
+        assert_eq!(lit_text(IrOp::CALLA, true, 0x7fff), "call:32767");
         assert_eq!(lit_text(IrOp::SLOAD, false, 9), "#9");
     }
 

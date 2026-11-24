@@ -29,7 +29,7 @@ target/release/x2 --jit=on --jit-dump=trace prog.py 2>&1 >/dev/null | grep -v 'h
 bytes at <address>`, then regions (`-- fast exit blocks`, `-- body`, `-- tail and exit handler
 call`, `-- exit stubs`). Before the code each note applies to: `;; <file>:<line>  <source>`
 when the line changes, `;; <pc> <line>  <BYTECODE>` and `;; exit N: pc P` for each snapshot,
-`;; <IR line>` (helper names instead of call ids, `@x12 [sp+40]` register/spill allocation).
+`;; <IR line>` (`@x12 [sp+40]` register/spill allocation).
 Branch targets are named: `; exit 12`, `; -> loop`, `; runtime transfer`. An IR instruction
 with no code is noted where the next one's code starts. Embedded exit-stub words and literal
 pools are marked as data. Elsewhere `.word`/`.byte` means `isa` could not decode those bytes:

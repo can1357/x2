@@ -427,7 +427,7 @@ impl Compiler {
             })?
         };
         if engine.options().dump & vm::state::JIT_DUMP_IR != 0 {
-            let text = crate::listing::name_native_calls(&crate::ir::dump::dump_with_id(ir, id));
+            let text = crate::ir::dump::dump_with_id(ir, id);
             crate::listing::write_stdout(&format!("[jit] ir\n{text}"));
         }
         if let Some(listing) = listing {

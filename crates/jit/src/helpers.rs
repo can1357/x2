@@ -1744,6 +1744,16 @@ pub fn is_native(id: CallId) -> bool {
     usize::from(id.0) >= HELPER_COUNT
 }
 
+/// The static helper named `name`: what a dump's `call:name` reads back as. `None` for a
+/// typed native entry's name (those may repeat, and their ids are assigned at run time).
+pub fn static_id(name: &str) -> Option<CallId> {
+    table()[..HELPER_COUNT]
+        .iter()
+        .position(|info| info.name == name)
+        .and_then(|id| u16::try_from(id).ok())
+        .map(CallId)
+}
+
 /// The table entry of `id`.
 ///
 /// # Panics
@@ -4363,6 +4373,18 @@ unsafe extern "C" fn str_mod(th: *mut Thread, template: Value, args: Value) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_helper_names_are_unique() {
+        let mut seen = std::collections::HashMap::new();
+        for info in &table()[..HELPER_COUNT] {
+            assert!(
+                seen.insert(info.name, ()).is_none(),
+                "helpers share the name `{}`",
+                info.name
+            );
+        }
+    }
 
     #[test]
     fn table_rows_match_their_ids() {

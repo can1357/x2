@@ -1801,11 +1801,19 @@ fn check(trace: &Finished) -> String {
     text
 }
 
-/// Asserts that one of `traces` contains every one of `needles` and no `CALLG`.
+/// Asserts that one of `traces` contains every one of `needles` and no `CALLG`. A call
+/// (`call:name`) is a whole word: one helper's name may start with another's.
 fn assert_lowered(name: &str, traces: &[String], needles: &[&str]) {
+    let holds = |text: &str, needle: &str| {
+        if needle.starts_with("call:") {
+            text.split_whitespace().any(|word| word == needle)
+        } else {
+            text.contains(needle)
+        }
+    };
     let found = traces
         .iter()
-        .any(|text| needles.iter().all(|needle| text.contains(needle)) && !text.contains("CALLG"));
+        .any(|text| needles.iter().all(|needle| holds(text, needle)) && !text.contains("CALLG"));
     assert!(
         found,
         "{name}: no trace holds {needles:?} without CALLG:\n{}",
@@ -1920,9 +1928,11 @@ fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
             assert!(traces.iter().all(|text| !text.contains("dict.entries")),
                 "shaped properties must not load a self pointer:\n{}", traces.join("\n"));
             let traces = fixture.traces("incrementalShapes", 100, int(10000));
-            let id = jit::helpers::table().iter().position(|call| call.name == "dict_shape_add").unwrap();
-            let add = format!("call:{id}");
-            assert_lowered("JS shape transitions", &traces, &["NEWCOMPACTDICT", &add, "dict.shape"]);
+            assert_lowered(
+                "JS shape transitions",
+                &traces,
+                &["NEWCOMPACTDICT", "call:dict_shape_add", "dict.shape"],
+            );
         }
     }
 }
@@ -1930,16 +1940,7 @@ fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
 /// Asserts that one of `traces` holds every one of `needles` and neither `CALLG` nor a call
 /// of any helper named in `helpers`.
 fn assert_native(name: &str, traces: &[String], needles: &[&str], helpers: &[&str]) {
-    let calls: Vec<String> = helpers
-        .iter()
-        .map(|helper| {
-            let id = jit::helpers::table()
-                .iter()
-                .position(|call| call.name == *helper)
-                .unwrap_or_else(|| panic!("no helper {helper}"));
-            format!("call:{id}")
-        })
-        .collect();
+    let calls: Vec<String> = helpers.iter().map(|helper| format!("call:{helper}")).collect();
     let found = traces.iter().any(|text| {
         needles.iter().all(|needle| text.contains(needle))
             && !text.contains("CALLG")
@@ -2145,8 +2146,7 @@ fn dict_collision_churn_inlines_hits_but_not_reinsertion() {
 fn keyword_method_calls_trace_the_native_without_binding() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("ordered_keyword_calls", 100, int(2));
-    let native = format!("call:{}", jit::helpers::TRACE_NATIVE.0);
-    assert_lowered("keyword method", &traces, &[&native]);
+    assert_lowered("keyword method", &traces, &["call:trace_native"]);
 }
 
 #[test]
@@ -2223,7 +2223,7 @@ fn whitelisted_builtins_record_as_ir_and_helpers() {
     assert_lowered(
         "leaves",
         &traces,
-        &["FPMATH", "list.len", "ABS", "MIN", "MAX", "call:6"],
+        &["FPMATH", "list.len", "ABS", "MIN", "MAX", "call:cos"],
     );
 }
 
@@ -2243,9 +2243,11 @@ fn variadic_numeric_and_bounded_string_calls_lower_with_python_guards() {
     let traces = fixture.traces("variadic_leaves", 100, Value::from_f64(600.0));
     assert_lowered("numeric leaves", &traces, &["FPMATH", "ABS", "MIN", "MAX"]);
     let traces = fixture.traces("bounded_search", 100, int(300));
-    let method = format!("call:{}", jit::helpers::NATIVE_METHOD.0);
-    let index = format!("call:{}", jit::helpers::SEQ_INDEX.0);
-    assert_lowered("bounded string and sequence search", &traces, &[&method, &index]);
+    assert_lowered(
+        "bounded string and sequence search",
+        &traces,
+        &["call:native_method", "call:seq_index"],
+    );
     drop(fixture);
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("variadic_leaves", 100), Value::from_f64(600.0));
@@ -2257,7 +2259,6 @@ fn variadic_numeric_and_bounded_string_calls_lower_with_python_guards() {
 fn tail_pop_records_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("pops", 100, int(4952));
-    let native = format!("call:{}", jit::helpers::NATIVE_METHOD.0);
     assert!(
         traces.iter().any(|text| {
             [
@@ -2271,7 +2272,7 @@ fn tail_pop_records_inline() {
             ]
             .iter()
             .all(|op| text.contains(op))
-                && !text.contains(&native)
+                && !text.contains("call:native_method")
         }),
         "no inline pop in:\n{}",
         traces.join("\n")
@@ -2287,7 +2288,7 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     // side trace); at a full list it is the `list_append` helper.
     let traces = fixture.traces("appends", 100, int(100));
     let appended = traces.iter().any(|text| {
-        (text.contains("list.cap") || text.contains("call:12")) && !text.contains("CALLG")
+        (text.contains("list.cap") || text.contains("call:list_append")) && !text.contains("CALLG")
     });
     assert!(
         appended,
@@ -2295,12 +2296,12 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
         traces.join("\n")
     );
     let traces = fixture.traces("adds", 100, int(8));
-    assert_lowered("adds", &traces, &["call:19"]);
+    assert_lowered("adds", &traces, &["call:set_add"]);
     let traces = fixture.traces("deletes", 100, int(0));
     // `del d[i]` of a key the trace can find by identity is an inline `DPROBE` and the
     // entry/bucket stores (no `dict_del` call); the insertion stays `dict_set`.
-    assert_lowered("deletes", &traces, &["call:8", "DPROBE"]);
-    let probe = format!("call:{}", jit::helpers::SET_CONTAINS.0);
+    assert_lowered("deletes", &traces, &["call:dict_set", "DPROBE"]);
+    let probe = "call:set_contains";
     for (name, hits, hash_op) in [
         ("membership", 75, "CONV"),
         ("membership_str", 100, "str.hash"),
@@ -2311,7 +2312,7 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
                 ["hdr.type", "set.cap", "set.entries", "ALOAD", hash_op]
                     .iter()
                     .all(|op| text.contains(op))
-                    && !text.contains(&probe)
+                    && !text.contains(probe)
                     && !text.contains("CALLG")
             }),
             "{name}: expected an inline set probe without a helper:\n{}",
@@ -2319,9 +2320,9 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
         );
     }
     let traces = fixture.traces("membership_equal_float", 100, int(100));
-    assert_lowered("membership_equal_float", &traces, &["hdr.type", &probe]);
+    assert_lowered("membership_equal_float", &traces, &["hdr.type", probe]);
     let traces = fixture.traces("formatted", 100, int(390));
-    assert_lowered("formatted", &traces, &["call:78", "VSTR"]);
+    assert_lowered("formatted", &traces, &["call:str_plan_len", "VSTR"]);
     let traces = fixture.traces("enumerated", 100, int(4950));
     assert_lowered(
         "enumerated",
@@ -2470,23 +2471,23 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
         finished
             .iter()
             .map(check)
-            .all(|text| !text.contains("call:34")),
+            .all(|text| !text.contains("call:gen_next")),
         "a generator step never runs as a nested activation"
     );
     let traces = fixture.traces("strings", 100, int(529_034_375));
     assert_lowered(
         "strings",
         &traces,
-        &["call:69", "call:61", "call:62", "str.data"],
+        &["call:str_plan", "call:str_build", "call:str_join_items", "str.data"],
     );
     // The f-string and the only `%` expression each use STR_PLAN, not STR_MOD.
     assert!(
         traces.iter().any(|text| {
             !text.contains("CALLG")
-                && !text.split_whitespace().any(|word| word == "call:33")
+                && !text.split_whitespace().any(|word| word == "call:str_mod")
                 && text
                     .split_whitespace()
-                    .filter(|&word| word == "call:69")
+                    .filter(|&word| word == "call:str_plan")
                     .count()
                     >= 2
         }),
@@ -2497,7 +2498,7 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
     assert!(
         traces
             .iter()
-            .all(|text| !text.split_whitespace().any(|word| word == "call:29")),
+            .all(|text| !text.split_whitespace().any(|word| word == "call:str_item")),
         "strings: Latin-1 indexing through its helper:\n{}",
         traces.join("\n")
     );
@@ -2505,7 +2506,7 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
     assert!(
         traces
             .iter()
-            .all(|text| !text.split_whitespace().any(|word| word == "call:30")),
+            .all(|text| !text.split_whitespace().any(|word| word == "call:ord")),
         "strings: ord through its helper:\n{}",
         traces.join("\n")
     );
@@ -2576,7 +2577,7 @@ fn call_shapes_pass_their_arguments_exactly() {
 fn exceptions_and_iter_construct_directly() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("exc_build", 100, int(10_795));
-    assert_lowered("construction", &traces, &["call:64", "call:40"]);
+    assert_lowered("construction", &traces, &["call:new_direct", "call:new_iter"]);
     let traces = fixture.traces("nexts", 100, int(1685));
     assert_lowered(
         "next of a leaf iterator",
@@ -2621,8 +2622,7 @@ fn dict_item_loops_match_cpython() {
 fn formatted_constant_diamonds_stay_in_the_trace() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("formatted_choices", 61, int(599));
-    let plan = format!("call:{}", jit::helpers::STR_PLAN_LEN.0);
-    assert_lowered("formatted_choices", &traces, &["ALOAD", &plan]);
+    assert_lowered("formatted_choices", &traces, &["ALOAD", "call:str_plan_len"]);
 
     let mut fixture = Fixture::start(true);
     assert_eq!(fixture.call("formatted_choices", 601), int(5909));
@@ -2640,15 +2640,17 @@ fn formatted_constant_diamonds_stay_in_the_trace() {
 fn format_lengths_only_when_strings_do_not_escape() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("formatted_length_row", 100, int(1290));
-    let length = format!("call:{}", jit::helpers::STR_PLAN_LEN.0);
-    let build = format!("call:{}", jit::helpers::STR_PLAN.0);
+    // `str_plan_len` starts with `str_plan`: the words are compared whole.
     assert!(
-        traces
-            .iter()
-            .any(|t| { t.contains(&length) && t.contains("VSTR") && !t.contains(&build) })
+        traces.iter().any(|t| {
+            let words: Vec<&str> = t.split_whitespace().collect();
+            words.contains(&"call:str_plan_len")
+                && t.contains("VSTR")
+                && !words.contains(&"call:str_plan")
+        })
     );
     let traces = fixture.traces("formatted_length_escape", 100, int(7));
-    assert_lowered("escaping row", &traces, &[&build]);
+    assert_lowered("escaping row", &traces, &["call:str_plan"]);
 
     let mut fixture = Fixture::start(true);
     assert_eq!(fixture.call("formatted_length_row", 1000), int(13_890));
@@ -2666,9 +2668,9 @@ fn format_lengths_only_when_strings_do_not_escape() {
 fn string_concatenation_chains_build_once() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("str_chains", 100, int(6800));
-    assert_lowered("concatenation chain", &traces, &["call:61"]);
+    assert_lowered("concatenation chain", &traces, &["call:str_build"]);
     let traces = fixture.traces("str_joins", 100, int(17_452));
-    assert_lowered("join of a built tuple", &traces, &["call:62"]);
+    assert_lowered("join of a built tuple", &traces, &["call:str_join_items"]);
     let mut fixture = Fixture::start(true);
     assert_eq!(
         fixture.call("str_chains", 300),
@@ -2752,13 +2754,13 @@ fn python_wide_arithmetic_truth_and_value_equality() {
     let traces = fixture.traces("wide_truth", 100, int(99));
     assert!(
         traces.iter().any(|text| text.contains("MULOV")
-            && !text.contains("call:56")
+            && !text.contains("call:box_wide")
             && !text.contains("CALLG")),
         "truth and `is None` must not box a wide int:\n{}",
         traces.join("\n")
     );
     let traces = fixture.traces("string_value_eq", 100, int(100));
-    assert_lowered("str equality as a value", &traces, &["call:38"]);
+    assert_lowered("str equality as a value", &traces, &["call:str_eq"]);
 
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("wide_float_peer", 100), Value::from_f64(4950.0));
@@ -2780,7 +2782,7 @@ fn slice_reversals_fuse_into_native_swaps() {
     let traces = fixture.traces("rev_constant", 99, int(40));
     assert_lowered("reverse constant prefix", &traces, &["LREV", "OBAR"]);
     let traces = fixture.traces("rev_tail", 100, int(3590));
-    assert_lowered("reversed copy", &traces, &["call:51"]);
+    assert_lowered("reversed copy", &traces, &["call:slice_rev"]);
     let mut fixture = Fixture::start(true);
     let cases: [(&str, i64, i64); 13] = [
         ("rev_prefix", 100, 797_071),
@@ -2905,13 +2907,13 @@ fn compiled_truth_tests_follow_class_changes() {
     }
 }
 
-/// Asserts that one of `traces` holds every one of `needles` (whole words of the dump, such
-/// as `call:42`: a helper call's id may be followed by a sinking tag) and that none steps an
-/// instruction through `CALLG` or calls a function opaquely (`call`, `call_python`,
-/// `call_python_args`): every call was bound at recording and inlined.
+/// Asserts that one of `traces` holds every one of `needles` (whole words of the dump: one
+/// helper's name may start with another's) and that none steps an instruction through
+/// `CALLG` or calls a function opaquely (`call`, `call_python`, `call_python_args`): every
+/// call was bound at recording and inlined.
 fn assert_bound(name: &str, traces: &[String], needles: &[&str]) {
     let holds = |text: &str, needle: &str| text.split_whitespace().any(|word| word == needle);
-    let opaque = ["CALLG", "call:18", "call:27", "call:28"];
+    let opaque = ["CALLG", "call:call", "call:call_python", "call:call_python_args"];
     for text in traces {
         for marker in opaque {
             assert!(
@@ -2958,8 +2960,8 @@ fn keyword_and_star_calls_bind_at_recording() {
         // The private **kwargs pack can disappear, but its volatile observer check cannot.
         ("star_param_calls", 15_550, &["XLOAD", "#0x4"]),
         ("bound_kw_calls", 35_350, &["method.self"]),
-        ("star_calls", 16_450, &["call:67"]),
-        ("dict_star_calls", 16_450, &["call:66", "call:35"]),
+        ("star_calls", 16_450, &["call:list_extend"]),
+        ("dict_star_calls", 16_450, &["call:dict_merge_str", "call:dict_lookup"]),
     ];
     for (name, expected, needles) in cases {
         let traces = fixture.traces(name, 100, int(expected));
@@ -3007,7 +3009,16 @@ fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
             && ir.inst_refs().filter(|&r| matches!(ir.op(r), IrOp::NEWCOMPACTDICT | IrOp::NEWDICT))
                 .all(|r| jit::ir::sunk::is_sunk(ir, r))
     }), "expected a loop with every dictionary allocation sunk:\n{}", traces.join("\n"));
-    for marker in ["DPROBE", "CALLG", "call:7", "call:8", "call:35", "call:42", "call:66"] {
+    let materialised = [
+        "DPROBE",
+        "CALLG",
+        "call:dict_get",
+        "call:dict_set",
+        "call:dict_lookup",
+        "call:new_dict",
+        "call:dict_merge_str",
+    ];
+    for marker in materialised {
         assert!(traces.iter().all(|trace| !trace.split_whitespace().any(|word| word == marker)),
             "fixed dictionary was materialised or probed ({marker}):\n{}", traces.join("\n"));
     }
@@ -3022,8 +3033,11 @@ fn fixed_dict_fields_survive_inlined_calls_and_mapping_patterns() {
 fn incremental_python_displays_use_guarded_shape_additions() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("incremental_python_shapes", 100, int(10000));
-    let id = jit::helpers::table().iter().position(|call| call.name == "dict_shape_add").unwrap();
-    assert_lowered("Python shape transitions", &traces, &["NEWCOMPACTDICT", &format!("call:{id}"), "dict.inline_values"]);
+    assert_lowered(
+        "Python shape transitions",
+        &traces,
+        &["NEWCOMPACTDICT", "call:dict_shape_add", "dict.inline_values"],
+    );
     drop(fixture);
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("incremental_python_shapes", 300), int(90000));
@@ -3138,11 +3152,11 @@ fn callable_instances_keyword_calls_and_super_inits_record_inline() {
 fn consumers_bound_raises_and_reversed_loops_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("reducers", 100, int(5950));
-    assert_lowered("reducers", &traces, &["MIN", "MAX", "call:95"]);
+    assert_lowered("reducers", &traces, &["MIN", "MAX", "call:consumer_build"]);
     let traces = fixture.traces("bound_args", 100, int(295));
     assert!(
-        traces.iter().any(|text| text.contains("call:64")
-            && !text.contains("call:63")
+        traces.iter().any(|text| text.contains("call:new_direct")
+            && !text.contains("call:raise_through")
             && !text.contains("CALLG")),
         "bound args: the raise kept its construction only:\n{}",
         traces.join("\n")
@@ -3154,7 +3168,7 @@ fn consumers_bound_raises_and_reversed_loops_record_inline() {
     assert!(
         traces
             .iter()
-            .any(|text| !text.contains("call:71") && !text.contains("CALLG")),
+            .any(|text| !text.contains("call:gen_new") && !text.contains("CALLG")),
         "nested consumer: no generator made:\n{}",
         traces.join("\n")
     );

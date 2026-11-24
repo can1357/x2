@@ -158,11 +158,16 @@ fn native_calls(buf: &IrBuf) -> Vec<(&'static str, IrOp)> {
         .collect()
 }
 
-/// The first root trace of `traces`, verified, with no `CALLG`.
+/// The first root trace of `traces`, each one verified and its dump read back whole (a typed
+/// call is `call:N:name`), with no `CALLG`.
 fn loop_trace(traces: &[Finished]) -> &Finished {
     for trace in traces {
+        let text = dump::dump(&trace.ir);
         verify::verify(&trace.ir, Some(jit::helpers::table()))
-            .unwrap_or_else(|error| panic!("verify: {error:?}\n{}", dump::dump(&trace.ir)));
+            .unwrap_or_else(|error| panic!("verify: {error:?}\n{text}"));
+        let parsed = jit::ir::parse::parse(&text)
+            .unwrap_or_else(|error| panic!("parse: {error:?}\n{text}"));
+        assert_eq!(dump::dump(&parsed), text, "dump and parse round trip");
     }
     let trace = traces.first().expect("the loop was recorded");
     assert!(

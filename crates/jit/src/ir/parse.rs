@@ -224,13 +224,23 @@ fn literal(op: IrOp, second: bool, text: &str) -> Res<u16> {
             .position(|name| *name == text)
             .map(|index| index as u16)
             .ok_or_else(|| format!("bad function `{text}`")),
-        (op, true) if op.is_call() => {
-            let id = text
-                .strip_prefix("call:")
-                .ok_or_else(|| format!("bad call id `{text}`"))?;
-            number(id)
-        }
+        (op, true) if op.is_call() => call_id(text),
         _ => Err(format!("bad literal `{text}`")),
+    }
+}
+
+/// A call operand: `call:name` of a static helper, or by id, `call:N` and `call:N:name` (a
+/// typed native entry's name may repeat, so only its id identifies it).
+fn call_id(text: &str) -> Res<u16> {
+    let call = text
+        .strip_prefix("call:")
+        .ok_or_else(|| format!("bad call id `{text}`"))?;
+    match call.split_once(':') {
+        Some((id, _)) => number(id),
+        None if call.starts_with(|c: char| c.is_ascii_digit()) => number(call),
+        None => Ok(crate::helpers::static_id(call)
+            .ok_or_else(|| format!("no helper named `{call}`"))?
+            .0),
     }
 }
 
@@ -555,6 +565,29 @@ mod tests {
         assert!(parse("trace 1 start 0\n0000 ptr NOSUCH\n").is_err());
         let error = parse("trace 1 start 0\n0005 ptr BASE #0 #0\n").expect_err("order");
         assert_eq!(error.line, 2);
+    }
+
+    #[test]
+    fn calls_read_by_name_or_id() {
+        const TRACE: &str = "trace 1 start 0\n0000 ptr BASE #0 #0\n0001 int CALLN 0000 call:";
+        for (call, id) in [
+            ("dict_get", 7),
+            ("7", 7),
+            ("7:dict_get", 7),
+            ("9999:native", 9999),
+        ] {
+            let buf = parse(&format!("{TRACE}{call}\n"))
+                .unwrap_or_else(|error| panic!("{call}: {error}"));
+            assert_eq!(buf.ins(IrRef(REF_BIAS + 1)).op2, id, "`call:{call}`");
+        }
+        let error = parse(&format!("{TRACE}atan2\n")).expect_err("no static helper of that name");
+        assert_eq!(
+            error,
+            ParseError {
+                line: 3,
+                message: "no helper named `atan2`".to_owned(),
+            }
+        );
     }
 
     #[test]

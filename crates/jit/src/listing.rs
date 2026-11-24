@@ -396,20 +396,19 @@ const fn prefix(kind: NoteKind) -> &'static str {
     }
 }
 
-/// The IR line `text` with helper names for call ids (`call:61` → `call:str_build`) and host
-/// register names for the `@reg/slot` allocation (`@12/5` → `@x12 [sp+40]`).
+/// The IR line `text` with typed native calls by name alone (`call:131:atan2` → `call:atan2`)
+/// and host register names for the `@reg/slot` allocation (`@12/5` → `@x12 [sp+40]`).
 fn ir_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 16);
     for (index, word) in text.split(' ').enumerate() {
         if index != 0 {
             out.push(' ');
         }
-        if let Some(info) = word
-            .strip_prefix("call:")
-            .and_then(|id| id.parse::<usize>().ok())
-            .and_then(|id| crate::helpers::table().get(id))
-        {
-            let _ = write!(out, "call:{}", info.name);
+        if let Some(mut call) = word.strip_prefix("call:") {
+            if let Some((_, name)) = call.split_once(':') {
+                call = name;
+            }
+            let _ = write!(out, "call:{call}");
         } else if let Some((reg, slot)) = word.strip_prefix('@').and_then(|rs| rs.split_once('/'))
             && let (Ok(reg), Ok(slot)) = (reg.parse::<u8>(), slot.parse::<u8>())
         {
@@ -426,33 +425,6 @@ fn ir_text(text: &str) -> String {
         } else {
             out.push_str(word);
         }
-    }
-    out
-}
-
-/// An IR dump with each typed native call (ADR 0184) named after its id: `call:N` →
-/// `call:N:atan2`. Their ids are assigned at run time, so the name is what identifies them;
-/// the static helpers keep their numeric form.
-pub fn name_native_calls(dump: &str) -> String {
-    let mut out = String::with_capacity(dump.len());
-    for line in dump.split_inclusive('\n') {
-        let (text, end) = line.strip_suffix('\n').map_or((line, ""), |text| (text, "\n"));
-        for (index, word) in text.split(' ').enumerate() {
-            if index != 0 {
-                out.push(' ');
-            }
-            out.push_str(word);
-            if let Some(id) = word
-                .strip_prefix("call:")
-                .and_then(|id| id.parse::<u16>().ok())
-                .map(crate::ir::CallId)
-                .filter(|&id| crate::helpers::is_native(id))
-                && let Some(info) = crate::helpers::table().get(usize::from(id.0))
-            {
-                let _ = write!(out, ":{}", info.name);
-            }
-        }
-        out.push_str(end);
     }
     out
 }

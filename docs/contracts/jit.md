@@ -886,10 +886,10 @@ now; a loop that runs past 4056 passes during an import is traced.
   handler call, exit stubs; for each snapshot its source line when it changes, its bytecode
   instruction (`compiler::write_instruction` over `vm::code::listing::CodeListing`) and
   `exit N: pc P`, a snapshot after the last instruction just before the tail; each IR
-  instruction as `ir::dump` prints it, with helper names for call ids and host register names
-  for the allocation). An instruction without code is noted where the
-  next one with code starts. `--jit-dump=asm` prints each listing to stdout once the code is
-  committed: `=== <title>: <bytes> bytes at <address>`, then the code disassembled by
+  instruction as `ir::dump` prints it, with host register names for the allocation). An
+  instruction without code is noted where the next one with code starts. `--jit-dump=asm`
+  prints each listing to stdout once the code is committed: `=== <title>: <bytes> bytes at
+  <address>`, then the code disassembled by
   `isa` (the machine instruction codecs shared with Wasm, [ADR 0182](../adr/0182-native-instruction-codecs.md)).
   The listing marks embedded exit-block words and literals as data independently of decoding;
   undecodable input prints as `.word`/`.byte`. Notes are interleaved and branch targets named
