@@ -68,6 +68,13 @@ impl CollectionLog {
         }
     }
 
+    /// End of the most recent completed collection, in the same clock as `ts_stop`.
+    pub(super) fn last_stop(&self) -> i64 {
+        self.young[self.young_index].ts_stop
+            .max(self.old[0][self.old_index[0]].ts_stop)
+            .max(self.old[1][self.old_index[1]].ts_stop)
+    }
+
     /// Adds `collection` to `generation`'s totals in the ring's next slot (CPython's
     /// `add_stats`).
     pub(super) fn record(&mut self, generation: usize, collection: &Collection) {

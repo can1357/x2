@@ -931,9 +931,16 @@ impl Heap {
             }
         }
         let census = self.sweep(Scope::Young);
+        let elapsed = started.elapsed();
+        let ts_stop = perf_counter_ns();
         if sample {
             let before = self.nursery.bytes;
-            self.nursery.after_minor(&census);
+            let previous = self.log.last_stop();
+            let interval = ts_stop.saturating_sub(previous);
+            // Compare this minor to its allocation interval, not time since an older
+            // minor across a major cycle. Idle intervals do not encourage growth.
+            let costly = previous != 0 && interval > 0 && elapsed.as_nanos() * 16 >= interval as u128;
+            self.nursery.after_minor(&census, costly);
             if self.nursery.bytes < before {
                 self.arenas.trim_cache(self.nursery.bytes / ARENA_SIZE);
             }
@@ -944,12 +951,11 @@ impl Heap {
         let candidates =
             (census.freed_objects + census.promoted_objects + census.retained_young) as u64;
         self.stats.minor_candidates += candidates;
-        let elapsed = started.elapsed();
         self.stats.minor_time += elapsed;
         self.log.record(
             0,
             &Collection {
-                ts_stop: perf_counter_ns(),
+                ts_stop,
                 duration: elapsed,
                 collected: census.freed_objects as u64,
                 candidates,

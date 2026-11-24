@@ -351,10 +351,12 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 **Adaptive nursery.** Only an automatic minor whose pending allocation would exceed the
 budget in heap allocations alone contributes a sample, and only if at least half the
 budget was already allocated and the pending allocation is smaller than the budget.
-The budget doubles after two consecutive samples with at least an eighth of young bytes
-promoted and an eighth freed. Near-total survival alone does not grow it: the higher major
-floor already helps a heap that mainly retains objects. Sixteen consecutive samples with
-less than an eighth surviving (including finalizer rescue) halve the budget. An automatic
+The budget doubles after two consecutive samples freeing at least an eighth of young bytes
+if either an eighth was promoted or the minor took at least one sixteenth of the time
+since the preceding collection finished. This accounts for root/sweep overhead even
+when most objects die young. Near-total survival alone does not grow it. Sixteen
+consecutive inexpensive samples with less than an eighth surviving (including finalizer
+rescue) halve the budget. An automatic
 major also doubles the budget when those minors promoted at least one current nursery
 since the last major and the sweep frees at least half that many bytes of old objects.
 Old deaths are a proxy for premature promotion, not a per-object record of when they were

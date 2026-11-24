@@ -36,7 +36,7 @@ impl Nursery {
             && allocated.saturating_add(pending as u64) > self.bytes as u64
     }
 
-    pub(super) fn after_minor(&mut self, census: &Census) {
+    pub(super) fn after_minor(&mut self, census: &Census, costly: bool) {
         let (promoted, freed) = (census.promoted_bytes, census.freed_bytes);
         let surviving = promoted + census.retained_bytes;
         let young = surviving + freed;
@@ -45,9 +45,11 @@ impl Nursery {
         }
         self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
         let eighth = young.div_ceil(8);
-        if promoted >= eighth && freed >= eighth {
-            // A mix of enough survivors to make promotion costly and enough garbage that
-            // waiting longer might help. Near-total survival alone is not that evidence.
+        if (promoted >= eighth || costly) && freed >= eighth {
+            // Mixed survival can mean premature promotion. Even with few survivors the
+            // root scan and sweep have a fixed cost: don't shrink a busy allocator's
+            // nursery while minor pauses are consuming its execution time. Require actual
+            // garbage in either case; delaying a scan of an almost-live heap won't help.
             self.streak = self.streak.max(0) + 1;
             if self.streak == 2 {
                 self.grow();
@@ -96,7 +98,7 @@ mod tests {
             retained_bytes: rescued,
             freed_bytes: freed,
             ..Census::default()
-        });
+        }, false);
     }
 
     #[test]
@@ -138,6 +140,21 @@ mod tests {
         assert_eq!(nursery.bytes, DEFAULT_BUDGET);
         sample(&mut nursery, 13, 0, 87);
         sample(&mut nursery, 13, 0, 87);
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn costly_minor_pauses_grow_only_a_churning_nursery() {
+        let mut nursery = adaptive();
+        let mut sample = Census { promoted_bytes: 100, ..Census::default() };
+        for _ in 0..3 {
+            nursery.after_minor(&sample, true);
+        }
+        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
+        sample.promoted_bytes = 0;
+        sample.freed_bytes = 100;
+        nursery.after_minor(&sample, true);
+        nursery.after_minor(&sample, true);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
     }
 
