@@ -370,9 +370,10 @@ at the instruction (`th.pc = ret - 1`) and runs the kind's post-step (`dunder::r
 | `start_getattr(.., object, name, dst, method)` | `LOAD_ATTR`, `LOAD_METHOD` | pre-step `attribute::getattribute_opt` (slow path); on a miss `__getattr__` as `CONT_GETATTR` (11, `LOAD_ATTR`) or `CONT_METHOD_ATTR` (10, writes `NO_SELF` to `R[dst+2]`), both saving `object, name`; an `AttributeError` leaving the frame gets them as `name`/`obj` (`set_attribute_error_context`) | the value |
 | `start_setattr(.., object, name, Option<value>)` | `STORE_ATTR`, `DELETE_ATTR` | `CONT_DISCARD` | dropped |
 | `start_with_enter(.., manager, dst)` | `WITH_ENTER` | binds `__exit__` (slow path), `CONT_WITH_ENTER` (9), saves the exit | `R[dst] = exit`, `R[dst+1] = result` |
+| `emit::start(.., ..)` (ADR 0200) | `CALL_METHOD`, and its `CALL_METHOD_NATIVE` plan marked `AUX_EMIT`, of the built-in `EventEmitter.prototype.emit` on a receiver whose `_events` is a plain null-prototype table, with a string event other than `'error'` and a plain JS function or exact array of listeners | `CONT_EMIT` (extended id `0x1f`); for an array, bit 8 set and the array and index in its two saved words, the array on `node:events`' emitting stack | the next listener of an array as another `CONT_EMIT` frame (or natively); a non-nullish result to `node:events`' `addCatch`; `true` → `R[dst]`; the unwinder pops the emitting stack |
 | `start_with_exit(.., exit, exception, dst)` | `WITH_EXIT` | `PY`, args `(self, type, exc, tb)` | the raw result |
 
-- **State** lives in the frame: the id in `FrameInfo.flags` bits 0–3 (`frame::CONT_ID_MASK`), the
+- **State** lives in the frame: the id in `FrameInfo.flags` bits 0–3 (`frame::CONT_ID_MASK`); short id 15 (`frame::CONT_EXTENDED`) extends the id to bits 0–7 (`frame::cont_id`, `CONT_JS_NEW` = `0x0f`, `CONT_EMIT` = `0x1f`), whose data starts at bit 8; the
   kind's data above it (truth kinds: bits 12–13 use, 14 negate, 15 `WIDE`; `CONT_TRUTH` bit 4
   `__len__`; `CONT_NEXT` bit 15 `WIDE`; operator kinds: 4–6 stage, 7 compare, 8 in place, 9–13 operator), the destination
   in `ret_dst`, and up to `frame::MAX_SAVED_SLOTS` values just below the header
