@@ -96,6 +96,8 @@ use objects::{
 };
 
 pub mod listing;
+mod js_entry_pair;
+pub(crate) use js_entry_pair::plan as js_entry_pair_plan;
 mod twin;
 mod unit;
 pub(crate) mod wire;
@@ -485,11 +487,13 @@ pub struct IterCache {
     pub site: IterSite,
     /// For an `ITER_NEXT_NATIVE` site: whether its item register is a dead temporary after
     /// the `UNPACK` at the loop body. For `AITER_NEXT`, whether its delegation sequence
-    /// can be fused. In either case: 0 until decided, 1 eligible, 2 ineligible.
+    /// can be fused. 0 until decided, 1 eligible, 2 ineligible; 3 denotes a
+    /// JS entry-binding plan in `native_version`, not a Python `UNPACK`.
     pub fusion: u8,
     /// Quickening state.
     pub state: SiteState,
-    /// A type with only a plain native next body (no row fusion or continuation).
+    /// Type version for a plain native next body. For `fusion == 3` instead: the
+    /// checked pair of local slots and header-to-body displacement of a JS loop.
     pub native_version: u32,
 }
 
@@ -2754,7 +2758,7 @@ pub(crate) fn js_function_metadata(
     let Some(record) = code.consts().last().copied().and_then(Gc::<Tuple>::exact) else {
         return Ok(None);
     };
-    let &[length, source] = tuple::as_slice(&record) else { return Ok(None) };
+    let &[length, source, ..] = tuple::as_slice(&record) else { return Ok(None) };
     if !length.is_int() {
         return Ok(None);
     }

@@ -507,6 +507,8 @@ pub struct Interpreter {
     pub(crate) name_cache: [Cell<NameSlot>; NAME_SLOTS],
     /// Last ordinary JS inline field read without a bytecode-site cache; guarded by type version.
     pub(crate) js_field: Cell<NameSlot>,
+    /// Versioned proof of the inner protocol of a fresh, dense JS array binding.
+    pub(crate) js_array_binding: Cell<crate::js_runtime::ArrayBindingGuard>,
     /// Weak class-prototype values for ordinary `instanceof`, guarded by the unique
     /// live class version and the keys versions of Function.prototype and Object.prototype.
     pub(crate) js_instance_targets: [Cell<Option<((u32, u32, u32), Value)>>; 4],
@@ -631,6 +633,7 @@ impl Interpreter {
             jit: None,
             name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
             js_field: Cell::new(NameSlot::EMPTY),
+            js_array_binding: Cell::default(),
             js_instance_targets: [const { Cell::new(None) }; 4],
             cache_stats: config.cache_stats.then(Box::default),
             config,

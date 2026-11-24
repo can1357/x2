@@ -18,7 +18,7 @@ use compiler::{Constant, Int, Intrinsic, IterSite, Location};
 
 use super::{Block, BlockKind, Callee, ClassRef, Cx, Storage, Val, number_constant};
 use crate::ast::{
-    CatchClause, EnumMember, ExportDecl, Expr, ForEachLeft, ForInit, Pattern,
+    ArrayPatElem, CatchClause, EnumMember, ExportDecl, Expr, ForEachLeft, ForInit, Pattern,
     Span, Stmt, SwitchCase, VarDeclarator, VarKind,
 };
 use crate::ast::ImportSpecifier;
@@ -1110,6 +1110,39 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Only these two stores, and the lexical resets they overwrite, may be skipped
+    /// by the interpreter. Do not skip disposal, export mirrors, cells, defaults,
+    /// assignment references or nested patterns (any of them can expose the row).
+    fn entry_pair(&mut self, left: ForLeft<'a>, scope: BlockKey) -> Option<[Reg; 2]> {
+        let (pat, decl) = match left {
+            ForEachLeft::VarDecl { kind, pat, .. } if !kind.is_using() => (pat, true),
+            ForEachLeft::Pattern(pat) => (pat, false),
+            _ => return None,
+        };
+        let Pattern::Array { elems, .. } = pat else { return None };
+        let [Some(first), Some(second)] = *elems else { return None };
+        let mut slot = |elem: &ArrayPatElem<'a>| {
+            let ArrayPatElem::Elem { pat: Pattern::Ident(_, span), default: None } = elem else { return None };
+            let binding = self.t.refs.get(span.start)?;
+            let entry = &self.t.bindings[binding];
+            if !entry.mirrors.is_empty() || entry.ns_mirror.is_some() || (!decl && entry.kind.is_read_only()) {
+                return None;
+            }
+            match self.storage(binding) {
+                Storage::Slot(slot) if decl || self.unit().emit.is_bound(slot) => Some(slot),
+                _ => None,
+            }
+        };
+        let slots = [slot(first)?, slot(second)?];
+        if slots[0] == slots[1] || self.t.blocks.get(&scope).is_some_and(|bindings| bindings.iter().any(|&id| {
+            let entry = &self.t.bindings[id];
+            entry.capture.is_some() || entry.global || !slots.contains(&Reg::new(entry.slot))
+        })) {
+            return None;
+        }
+        Some(slots)
+    }
+
     fn assign_left(&mut self, left: ForLeft<'a>, item: Reg) {
         match left {
             ForEachLeft::VarDecl { pat, .. } => self.bind_pattern(pat, item, true),
@@ -1161,6 +1194,7 @@ impl<'a> Cx<'a> {
         self.free(iterable);
         let site = self.e().iter_site(IterSite::For);
         let direct = self.direct_item(left);
+        let pair = if keys { None } else { self.entry_pair(left, BlockKey::ForEach(span.start)) };
         let item = direct.unwrap_or_else(|| self.alloc());
         // `for…in` iterates its own key list: nothing to close.
         let close = (!keys).then(|| self.iterator_close(iterator, false));
@@ -1172,7 +1206,15 @@ impl<'a> Cx<'a> {
         self.e().mark_bound(item);
         self.iteration(close.as_ref(), next, end, labels, |cx| {
             cx.enter_loop_head(BlockKey::ForEach(span.start), direct);
-            cx.for_each_body(left, item, direct.is_some(), body);
+            if let Some([first, second]) = pair {
+                cx.assign_left(left, item);
+                let initialized = cx.label();
+                cx.bind(initialized);
+                cx.e().js_entry_pair(site, first, second, initialized);
+                cx.stmt(body);
+            } else {
+                cx.for_each_body(left, item, direct.is_some(), body);
+            }
         });
         self.bind(next);
         self.set_loc(right.span());

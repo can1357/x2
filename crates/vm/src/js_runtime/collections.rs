@@ -531,6 +531,19 @@ pub(super) static ITERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("next", NativeFn::JsNoArgs(iterator_next)),
 ];
 
+/// Whether Get(iterator, "next") still binds our native body to this exact iterator.
+pub(super) fn builtin_next(rt: &Rt, iterator: Value, next_name: Value) -> bool {
+    if !is_iterator(rt, iterator) { return false }
+    let ty = rt.type_of(iterator);
+    let Some(Some(next)) = dict::lookup_fast(rt, super::type_namespace(ty), next_name) else { return false };
+    rt.is_exact(next, BuiltinType::MethodDescriptor)
+        && Gc::<objects::descr::NativeFunction>::downcast(next).is_some_and(|descriptor| {
+            descriptor.owner() == Some(ty) && ITERATOR_METHODS.iter().any(|def| {
+                def.name == "next" && core::ptr::eq(def, descriptor.def())
+            })
+        })
+}
+
 pub(super) fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Value> {
     let target = storage(rt, this)?;
     alloc_iterator(rt, target, is_map(rt, this), pick)
@@ -568,6 +581,20 @@ impl Iter {
         self.cursor.set(cursor);
         Some(entry)
     }
+}
+
+/// Try one nonallocating entry step. Misses (including holes, compaction and the end)
+/// do not advance the cursor: normal `iterator_step` reconciles it against the live table.
+pub(super) fn next_entry_pair(rt: &Rt, this: Value) -> Option<(Value, Value)> {
+    if !is_iterator(rt, this) { return None }
+    let iterator = native::get::<Iter>(&this)?;
+    if iterator.pick != Pick::Entries || iterator.done.get() {
+        return None;
+    }
+    let mut cursor = iterator.cursor.get();
+    let pair = table::of(&iterator.table).pair_step(&mut cursor)?;
+    iterator.cursor.set(cursor);
+    Some(pair)
 }
 
 /// The iterator's next item, `None` once exhausted.

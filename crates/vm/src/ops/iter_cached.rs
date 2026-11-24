@@ -288,8 +288,43 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
     // SAFETY: B is a verified register.
     let iterator = unsafe { st.r(o.b()) };
     // SAFETY: the running code roots the site; native versions are unique per type.
-    let version = unsafe { (*iter_site(st, o.c())).native_version };
-    if version != 0 {
+    let site = unsafe { iter_site(st, o.c()) };
+    let version = unsafe { (*site).native_version };
+    if unsafe { (*site).fusion } == FUSION_JS_ENTRY {
+        // Peek at X: a failed guard must leave the normal step entirely untouched.
+        let jump = unsafe { (*st.pc).x_displacement() };
+        let header = unsafe { st.pc.add(1).offset(jump) };
+        let vm = unsafe { VmThread::from_thread(st.th) };
+        let code = unsafe { running_code(st) };
+        if !vm.tracing_active() && !vm.recording() && !vm.config().step_reenter
+            && !vm.rt.heap().alloc_observed()
+            && vm.rt.th.pending_poll() == 0
+            && unsafe { (*header).op_byte() } != abi::JLOOP
+            // A counter trip must see the canonical header with the row materialized.
+            && unsafe { *code.loop_counter(code.pc_of(header)) } != 1
+            && let Some((key, value)) = crate::js_runtime::next_binding_pair(&mut vm.rt, iterator)
+        {
+            // A request arriving during the step still gets the original header/row
+            // and the pre-binding locals (including a poll that throws or enables hooks).
+            if unsafe { (*st.th).pending_poll() } != 0 {
+                let row = slow!(st, o, entry_array(st.th, key, value));
+                unsafe { st.w(o.a(), row); st.fetch() };
+                branch!(st, o, jump);
+                return Ctl::Next;
+            }
+            quicken::plans::taken(Op::ITER_NEXT_NATIVE, "js_entry_pair");
+            // The immutable certificate names two fixed slots and an instruction boundary.
+            // No call/collection between stepping the cursor and publishing both values.
+            unsafe {
+                st.w((version & 255) as usize, key);
+                st.w(((version >> 8) & 255) as usize, value);
+                abi::branch_barrier();
+                st.pc = header.add((version >> 16) as usize);
+                crate::hot::tick_loop(st.kbase, header);
+            }
+            return Ctl::Next;
+        }
+    } else if version != 0 {
         let ty = unsafe { Rt::type_of_thread(st.th, iterator) };
         if ty.version.get() == version && let Some(body) = ty.iternext.get() {
             let jump = unsafe { st.fetch().x_displacement() };
@@ -407,6 +442,9 @@ const FUSION_UNKNOWN: u8 = 0;
 const FUSION_DEAD: u8 = 1;
 /// [`IterCache::fusion`]: the item register may be read after it.
 const FUSION_LIVE: u8 = 2;
+/// The native data word holds two one-byte binding slots and a two-byte displacement
+/// from the canonical loop header to the body after the JavaScript pattern.
+const FUSION_JS_ENTRY: u8 = 3;
 
 /// The narrow `UNPACK R[first..first+count], R[item]` at the loop body `jump` leads to, when
 /// a row can be written straight into its targets: at most [`FUSED_ROW`] of them, and
@@ -514,6 +552,12 @@ unsafe fn next_body(th: *mut Thread, iterator: Value, body: objects::IterNextFn)
     else { lookup_to_abi(result) }
 }
 
+#[cold]
+unsafe fn entry_array(th: *mut Thread, key: Value, value: Value) -> u64 {
+    // SAFETY: slow! published the frame; its iterator still roots the table and this entry.
+    objects::to_abi(objects::list::from_slice(unsafe { Rt::from_thread(th) }, &[key, value]))
+}
+
 /// `ITER_NEXT_NATIVE`'s advancement: `container::next` tries the exact type's native body or
 /// probe before using the slot. The item, `MISSING` when exhausted, or `ERR`.
 ///
@@ -607,6 +651,10 @@ unsafe fn specialize(th: *mut Thread, iterator: Value, site: *mut IterCache) {
             return;
         }
         let rt = Rt::from_thread_ref(th);
+        if (*site).fusion == FUSION_JS_ENTRY {
+            (*site).fusion = FUSION_UNKNOWN;
+            (*site).native_version = 0;
+        }
         let candidate = if rt.is_exact(iterator, BuiltinType::ListIterator) {
             Some((Op::ITER_NEXT_LIST, Op::ITER_NEXT_TUPLE))
         } else if rt.is_exact(iterator, BuiltinType::TupleIterator) {
@@ -623,7 +671,16 @@ unsafe fn specialize(th: *mut Thread, iterator: Value, site: *mut IterCache) {
             Some((Op::ITER_NEXT_GEN, Op::ITER_NEXT_LIST))
         } else if let Some(row) = native_next_of(th, iterator) {
             let ty = rt.type_of(iterator);
-            (*site).native_version = if row.is_none() && ty.iternext.get().is_some()
+            let code = crate::function::frame_function(crate::frame::header((*th).base, abi::FUNC_SLOT)).code();
+            (*site).native_version = if code.has_flags(compiler::CodeFlags::JS)
+                && crate::js_runtime::native_binding(rt, iterator).is_some()
+                && let Some(plan) = crate::code::js_entry_pair_plan(
+                    &code, code.pc_of((*th).pc), VmThread::from_thread_ref(th).intrinsic(compiler::Intrinsic::JsControl),
+                )
+            {
+                (*site).fusion = FUSION_JS_ENTRY;
+                plan
+            } else if row.is_none() && ty.iternext.get().is_some()
                 && !matches!(family_of(iterator), Some(ObjKind::SeqIter | ObjKind::RangeIter | ObjKind::DictIter | ObjKind::SetIter | ObjKind::Generator))
                 && !dunder::iteration_may_call(VmThread::from_thread_ref(th), iterator)
             {

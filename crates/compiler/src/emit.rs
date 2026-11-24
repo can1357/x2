@@ -501,6 +501,7 @@ pub struct Emitter {
     names: NamePool,
     cells: Vec<CellDesc>,
     sites: Sites,
+    js_entry_pairs: Vec<(Site, Reg, Reg, Label)>,
     extent: u32,
     allocated_frame: bool,
     limit: Option<LimitError>,
@@ -525,6 +526,7 @@ impl Emitter {
             names: NamePool::default(),
             cells: Vec::new(),
             sites: Sites::default(),
+            js_entry_pairs: Vec::new(),
             extent: 0,
             allocated_frame: false,
             limit: None,
@@ -595,6 +597,13 @@ impl Emitter {
     pub fn iter_site(&mut self, purpose: IterSite) -> Site {
         self.sites.iter.push(purpose);
         Self::site(SiteKind::Iter, self.sites.iter.len())
+    }
+
+    /// An optional interpreter shortcut for a JS for-of: once an exact builtin entry
+    /// has initialized these two plain slots, resume at the first instruction of the body.
+    /// Keep labels symbolic through jump rewriting and WIDE layout.
+    pub fn js_entry_pair(&mut self, site: Site, first: Reg, second: Reg, body: Label) {
+        self.js_entry_pairs.push((site, first, second, body));
     }
 
     fn site(kind: SiteKind, count: usize) -> Site {
@@ -1171,7 +1180,23 @@ impl Emitter {
             consts.push(meta.js_source.map_or(Constant::None, |source| {
                 Constant::Str(frontend::ast::PyString::from_utf8(source))
             }));
-            consts.push(Constant::Tuple(Box::new([length, source])));
+            let metadata: Box<[_]> = if self.js_entry_pairs.is_empty() {
+                Box::new([length, source])
+            } else {
+                // Sparse fixed-width records (site, two slots, body word). Kept only by JS
+                // units with eligible bindings; no extra operands or Python cache records.
+                let pairs = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
+                let mut bytes = Vec::with_capacity(self.js_entry_pairs.len() * 16);
+                for (site, first, second, body) in self.js_entry_pairs.drain(..) {
+                    let at = self.labels[body.index()].at.expect("bound JS entry body");
+                    for field in [site.index, first.index(), second.index(), scratch.layout.pcs[at as usize]] {
+                        bytes.extend_from_slice(&field.to_le_bytes());
+                    }
+                }
+                consts.push(Constant::Bytes(bytes.into()));
+                Box::new([length, source, pairs])
+            };
+            consts.push(Constant::Tuple(metadata));
             flags.insert(CodeFlags::JS_FUNCTION_METADATA);
         }
         let unit = CodeUnit {

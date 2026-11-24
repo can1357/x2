@@ -1443,7 +1443,7 @@ impl<'a> Cx<'a> {
                 // indexing if a store can reenter the program or leave this pattern abruptly.
                 let entry = &self.t.bindings[binding];
                 !entry.global && entry.mirrors.is_empty() && entry.ns_mirror.is_none()
-                    && (decl || !self.needs_tdz_write_check(binding))
+                    && (decl || (!entry.kind.is_read_only() && !self.needs_tdz_write_check(binding)))
             })
         });
         let item = self.alloc();

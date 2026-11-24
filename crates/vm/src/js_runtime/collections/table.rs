@@ -589,6 +589,15 @@ impl Table {
     /// a moved table, a hole (the step builds the live index) or the end; [`Self::next`]
     /// decides those.
     pub(super) fn trace_step(&self, cursor: &mut Cursor) -> Option<usize> {
+        self.live_step(cursor, |entry| core::ptr::from_ref(entry).addr())
+    }
+
+    /// As `trace_step`, but copy the two live values before the table can be mutated.
+    pub(super) fn pair_step(&self, cursor: &mut Cursor) -> Option<(Value, Value)> {
+        self.live_step(cursor, |entry| (entry.key, entry.value.get()))
+    }
+
+    fn live_step<R>(&self, cursor: &mut Cursor, read: impl FnOnce(&Entry) -> R) -> Option<R> {
         if cursor.epoch != self.epoch.get() {
             return None;
         }
@@ -599,7 +608,7 @@ impl Table {
         let entry = entries.get(cursor.pos).filter(|entry| entry.is_live())?;
         cursor.pos += 1;
         cursor.seq = entry.seq + 1;
-        Some(core::ptr::from_ref(entry).addr())
+        Some(read(entry))
     }
 
     /// Whether [`Self::trace_step`] takes an entry at `cursor` now.

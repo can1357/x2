@@ -27,6 +27,18 @@ static BIND_TYPE: TypeKey = TypeKey::new("JsArrayBindingIterator");
 static DESCRIBED_ITERATOR_TYPE: TypeKey = TypeKey::new("JsIteratorProperty");
 static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
 static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
+static NEXT_NAME: StateKey = StateKey::new("js.iterator.next name");
+static RETURN_NAME: StateKey = StateKey::new("js.iterator.return name");
+static ARRAY_NEXT: StateKey = StateKey::new("js.ArrayIterator.next descriptor");
+
+/// Neither a heap pointer nor a cached property value. Changing either namespace's
+/// keys retires the proof; an overwrite of `next` is detected by the live-slot load.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ArrayBindingGuard {
+    iterator_keys: u32,
+    object_keys: u32,
+    next_index: u32,
+}
 // The own `@@iterator` of each builtin prototype below: the only storage of that property
 // (the prototype's dict never holds the key). `UNBOUND` while absent; the value itself for
 // the builtin's attributes (a writable, non-enumerable, configurable data property), which
@@ -117,8 +129,15 @@ pub(super) fn install_iterator_methods(rt: &mut Rt) -> PyResult<()> {
     let array = Gc::<Dict>::downcast(state_rt(rt, &JS_ARRAY_PROTO_KEY)).expect("installed array prototype");
     let values = name(rt, "values")?;
     let values = dict::lookup(rt, array, values)?.expect("installed Array.prototype.values");
+    let next = name(rt, "next")?;
+    vm_of(rt).set_state(&NEXT_NAME, next);
+    let ret = name(rt, "return")?;
+    vm_of(rt).set_state(&RETURN_NAME, ret);
+    let array_iter = registered(rt, &super::protos::ARRAY_ITER_TYPE)?;
+    let array_next = dict::lookup(rt, super::type_namespace(array_iter), next)?.expect("installed ArrayIterator.next");
     for (key, value) in [
         (&ARRAY_VALUES, values),
+        (&ARRAY_NEXT, array_next),
         (&ARRAY_ITERATOR_PROPERTY, values),
         (&STRING_ITERATOR_PROPERTY, method),
         (&GENERATOR_ITERATOR_PROPERTY, method),
@@ -149,6 +168,7 @@ pub(super) fn record_prototype_versions(rt: &mut Rt) {
         let version = dict::keys_version(rt, proto);
         vm_of(rt).set_state(recorded, int_value(i64::from(version)));
     }
+    refresh_array_binding(rt);
 }
 
 pub(super) fn is_iterator_key(rt: &Rt, key: Value) -> bool {
@@ -235,6 +255,68 @@ pub fn default_array_iteration(rt: &Rt) -> bool {
     state_rt(rt, &ARRAY_ITERATOR_PROPERTY) == state_rt(rt, &ARRAY_VALUES)
 }
 
+/// The builtin array iterator has no instance dictionary. Read its live `next` descriptor:
+/// a keys-version guard alone cannot detect an overwrite. A `return` on either namespace
+/// (including accessor metadata, whose raw property is `undefined`) must run on close.
+fn array_binding_intact(rt: &Rt) -> bool {
+    // SAFETY: a JS helper runs with the live thread's Rt.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    let guard = vm.interpreter().js_array_binding.get();
+    if guard.iterator_keys == 0 { return false }
+    let Some(ty) = super::protos::array_iterator_type(rt) else { return false };
+    let namespace = super::type_namespace(ty);
+    let Some(object) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return false };
+    namespace.keys_version.get() == guard.iterator_keys
+        && object.keys_version.get() == guard.object_keys
+        // SAFETY: the nonzero, unique keys version pins this dictionary and entry.
+        && unsafe { dict::value_at(namespace, guard.next_index) } == state_rt(rt, &ARRAY_NEXT)
+}
+
+/// Cold path after an insertion, deletion, descriptor change or uncacheable namespace.
+/// Check presence without invoking getters. If versioning is unavailable this one
+/// immediate binding may proceed, but no versioned proof is installed.
+#[cold]
+fn refresh_array_binding(rt: &mut Rt) -> bool {
+    let Some((namespace, next_index, _)) = array_iterator_next_plan(rt) else { return false };
+    let Some(object) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return false };
+    let ret = state_rt(rt, &RETURN_NAME);
+    if dict::lookup_fast(rt, namespace, ret) != Some(None) || dict::lookup_fast(rt, object, ret) != Some(None) {
+        return false;
+    }
+    let iterator_keys = dict::keys_version(rt, namespace);
+    let object_keys = dict::keys_version(rt, object);
+    if iterator_keys != 0 && object_keys != 0 {
+        vm_of(rt).interpreter().js_array_binding.set(ArrayBindingGuard { iterator_keys, object_keys, next_index });
+    }
+    true
+}
+
+/// Hooks may install a `return` between BindStart and BindClose.
+fn unobserved_binding(rt: &Rt) -> bool {
+    // SAFETY: JS helpers execute on their owning VM thread.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    !vm.tracing_active() && !vm.config().step_reenter
+}
+
+/// The live namespace entry a recorder must guard before replacing acquisition of a
+/// fresh array iterator by direct steps. A plain overwrite need not change its index.
+pub fn array_iterator_next_plan(rt: &Rt) -> Option<(Gc<Dict>, u32, Value)> {
+    let namespace = super::type_namespace(super::protos::array_iterator_type(rt)?);
+    let key = Gc::<Str>::exact(state_rt(rt, &NEXT_NAME))?;
+    let (index, _, value) = dict::str_entry_slot(rt, namespace, key)?;
+    (value == state_rt(rt, &ARRAY_NEXT)).then_some((namespace, index, value))
+}
+
+/// No allocation, callbacks or partial advancement on a miss. The outer record captured
+/// the native `next` at acquisition; the fresh row's *inner* protocol is checked per step.
+pub(crate) fn next_binding_pair(rt: &mut Rt, state: Value) -> Option<(Value, Value)> {
+    let (_, source) = native_binding(rt, state)?;
+    if !default_array_iteration(rt) || !(array_binding_intact(rt) || refresh_array_binding(rt)) {
+        return None;
+    }
+    super::collections::next_entry_pair(rt, source)
+}
+
 /// The namespaces whose keys decide that `IteratorClose` of a builtin array iterator
 /// finds no `return` method and so does nothing: the array iterator class's and
 /// `Object.prototype`, when neither (nor `object`, which never changes) has one. `None`
@@ -242,7 +324,7 @@ pub fn default_array_iteration(rt: &Rt) -> bool {
 pub fn array_iterator_close_keys(rt: &mut Rt) -> Option<[Gc<Dict>; 2]> {
     let ty = super::protos::array_iterator_type(rt)?;
     let root = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
-    let key = name(rt, "return").ok()?;
+    let key = state_rt(rt, &RETURN_NAME);
     let text = Gc::<Str>::exact(key)?;
     // `Object.prototype` ends every chain (`prototype_or_default`).
     if objects::mro::lookup(ty, text).is_some() || !matches!(super::properties::own(rt, root, key), Ok(None)) {
@@ -257,7 +339,7 @@ pub fn array_iterator_close_keys(rt: &mut Rt) -> Option<[Gc<Dict>; 2]> {
 /// [`default_array_iteration`].
 pub fn binds_directly(rt: &Rt, value: Value, need: usize) -> bool {
     Gc::<List>::exact(value).is_some_and(|items| items.header().aux() == 0 && need <= list::len(items))
-        && default_array_iteration(rt)
+        && default_array_iteration(rt) && unobserved_binding(rt) && array_binding_intact(rt)
 }
 
 /// The interpreter's answer to a call of the control helper with `args` (the operation, then
@@ -564,17 +646,21 @@ pub(super) fn bind_start_method(
     if let Some(items) = Gc::<List>::exact(value)
         && method == Some(state_rt(rt, &ARRAY_VALUES))
     {
-        if fast.is_some_and(|need| need <= list::len(items) && !list::has_holes(items)) {
+        if fast.is_some_and(|need| need <= list::len(items) && !list::has_holes(items))
+            && unobserved_binding(rt) && (array_binding_intact(rt) || refresh_array_binding(rt))
+        {
             return Ok(value);
         }
         // The builtin returns a new iterator with its native `next` method. Its
         // state advances through sparse values without building a result per item.
-        return super::protos::array_value_iterator(rt, items);
+        let iterator = super::protos::array_value_iterator(rt, items)?;
+        return custom_binder(rt, iterator);
     }
     if method == Some(state_rt(rt, &ARRAY_VALUES))
         && let Some(items) = super::arguments::items(rt, value)
     {
-        return super::protos::array_value_iterator(rt, items);
+        let iterator = super::protos::array_value_iterator(rt, items)?;
+        return custom_binder(rt, iterator);
     }
     if method == Some(state_rt(rt, &DEFAULT_ITERATOR)) {
         if Gc::<Str>::exact(value).is_some() {
@@ -662,19 +748,24 @@ fn custom_binder(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
     if !is_js_object(iterator) {
         return Err(type_error(rt, "Symbol.iterator did not return an object"));
     }
-    // The builtin array, `Map` and `Set` iterators step natively: their `next` is fixed.
-    if super::protos::is_array_iterator(rt, iterator) {
+    // These exact builtin iterators have no instance dictionary. Their original method
+    // descriptor can be captured without materializing the bound function.
+    let ty = rt.type_of(iterator);
+    if super::protos::is_array_iterator(rt, iterator)
+        && dict::lookup_fast(rt, super::type_namespace(ty), state_rt(rt, &NEXT_NAME))
+            == Some(Some(state_rt(rt, &ARRAY_NEXT)))
+    {
         return Ok(iterator);
     }
-    if super::collections::is_iterator(rt, iterator)
-        || super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_ITERATOR_TYPE) == Some(rt.type_of(iterator))
+    if super::collections::builtin_next(rt, iterator, state_rt(rt, &NEXT_NAME))
+        || super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_ITERATOR_TYPE) == Some(ty)
     {
         return binder(rt, iterator, Value::NONE, NATIVE);
     }
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, iterator);
-        let next = name(rt, "next")?;
-        let next = get_prop(rt, iterator, next)?;
+        let next = state_rt(rt, &NEXT_NAME);
+        let next = iterator_member(rt, iterator, next)?;
         binder(rt, iterator, next, JS)
     })
 }
@@ -829,20 +920,53 @@ pub(super) fn is_loop_iterator(rt: &Rt, value: Value) -> bool {
 }
 
 pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
-    if AnyGen::downcast(state).is_some_and(is_js_generator) || super::protos::is_array_iterator(rt, state) {
+    if super::protos::is_array_iterator(rt, state) {
+        // IteratorStep has already observed `done`; do not even GetMethod(return).
+        if instance::field(rt, state, super::protos::ARRAY_ITER_SOURCE).is_none() {
+            return Ok(());
+        }
         return iterator_close_source(rt, state);
     }
-    if state.is_list() || instance::field(rt, state, BIND_KIND).as_int() != JS {
+    if AnyGen::downcast(state).is_some_and(is_js_generator) {
+        return iterator_close_source(rt, state);
+    }
+    if state.is_list() {
+        return Ok(());
+    }
+    let kind = instance::field(rt, state, BIND_KIND).as_int();
+    let iterator = instance::field(rt, state, BIND_SOURCE);
+    if kind != JS && !(kind == NATIVE && super::collections::is_iterator(rt, iterator)) {
         return Ok(());
     }
     instance::set_field(rt, state, BIND_KIND, int_value(DONE));
-    let iterator = instance::field(rt, state, BIND_SOURCE);
     iterator_close_source(rt, iterator)
 }
 
+/// A JS accessor on a native iterator prototype lives in the namespace's descriptor
+/// metadata, not in the Python `next` slot. Invoke it once with the actual iterator.
+fn iterator_member(rt: &mut Rt, iterator: Value, key: Value) -> PyResult<Value> {
+    if super::protos::is_array_iterator(rt, iterator) || super::collections::is_iterator(rt, iterator) {
+        let namespace = super::type_namespace(rt.type_of(iterator));
+        if let Some(property) = super::properties::own(rt, namespace, key)? {
+            if property.accessor() {
+                return property.read(rt, iterator);
+            }
+            // The builtin method descriptor needs its ordinary receiver binding.
+            return get_prop(rt, iterator, key);
+        }
+        if let Some(value) = attribute::getattr_opt(rt, iterator, key)? {
+            return Ok(value);
+        }
+        let root = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+        return super::ops_helpers::lookup_chain(rt, root, iterator, key, true)
+            .map(|value| value.unwrap_or(Value::UNDEFINED));
+    }
+    get_prop(rt, iterator, key)
+}
+
 fn iterator_close_source(rt: &mut Rt, iterator: Value) -> PyResult<()> {
-    let key = name(rt, "return")?;
-    let close = get_prop(rt, iterator, key)?;
+    let key = state_rt(rt, &RETURN_NAME);
+    let close = iterator_member(rt, iterator, key)?;
     if close.is_undefined() || close.is_none() {
         return Ok(());
     }

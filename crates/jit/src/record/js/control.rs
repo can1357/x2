@@ -118,19 +118,43 @@ pub(in crate::record) fn record(
     if matches!(plan, Plan::Start(_) | Plan::Spread(_) | Plan::Intact) && !array_proto_keys(rec, false)? {
         return Ok(false);
     }
-    if let Plan::CloseIterator(keys) = plan
-        && !keys
-            .into_iter()
-            .all(|keys| keys_version(rec, keys).is_some())
-    {
+    let close_keys = match plan {
+        Plan::Start(Some(_)) => {
+            let Some(keys) = js_runtime::array_iterator_close_keys(access::runtime_mut(rec)) else {
+                return Ok(false);
+            };
+            Some(keys)
+        }
+        Plan::CloseIterator(keys) => Some(keys),
+        _ => None,
+    };
+    if close_keys.is_some_and(|keys| keys.into_iter().any(|keys| keys_version(rec, keys).is_none())) {
         return Ok(false);
     }
+    let next = if matches!(plan, Plan::Start(_)) {
+        let Some((namespace, index, value)) = js_runtime::array_iterator_next_plan(access::runtime(rec)) else {
+            return Ok(false);
+        };
+        let Some(version) = keys_version(rec, namespace) else { return Ok(false) };
+        Some((namespace, version, index, value))
+    } else { None };
 
     let target = access::value_ref(rec, callee_slot)?;
     calls::guard_identity(rec, target, callee)?;
     guard_int(rec, insn.b, selector.as_int())?;
     if let (Some(slot), Some(index)) = (operand, index) {
         guard_int(rec, slot, index)?;
+    }
+    if let Some((namespace, version, index, expected)) = next {
+        let value = access::versioned_entry(rec, namespace, version, index)?;
+        calls::guard_identity(rec, value, expected)?;
+    }
+    if let Some(keys) = close_keys {
+        for storage in keys {
+            let version = keys_version(rec, storage).expect("checked keys version");
+            let constant = rec.kobj(storage.value(access::runtime(rec)))?;
+            access::guard_keys_version(rec, constant, Some(storage), version)?;
+        }
     }
     let result = match plan {
         Plan::Start(fast) => {
@@ -180,14 +204,9 @@ pub(in crate::record) fn record(
             rec.get(object)?;
             rec.kval(Value::UNDEFINED)?
         }
-        Plan::CloseIterator(keys) => {
+        Plan::CloseIterator(_) => {
             let it = rec.get(object)?;
             guard_iterator_class(rec, it)?;
-            for storage in keys {
-                let version = keys_version(rec, storage).expect("checked keys version");
-                let constant = rec.kobj(storage.value(access::runtime(rec)))?;
-                access::guard_keys_version(rec, constant, Some(storage), version)?;
-            }
             rec.kval(Value::UNDEFINED)?
         }
         Plan::ForIn => {
