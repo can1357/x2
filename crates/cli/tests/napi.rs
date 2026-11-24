@@ -17,6 +17,7 @@ const ADDON: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <uv.h>
 
 #define CHECK(call) do { napi_status s_ = (call); if (s_ != napi_ok) { \
@@ -267,6 +268,29 @@ static napi_value from_thread(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+static void* unref_thread(void* arg) {
+    napi_threadsafe_function tsfn = arg;
+    usleep(20 * 1000);
+    napi_call_threadsafe_function(tsfn, (void*)7, napi_tsfn_blocking);
+    napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+    return NULL;
+}
+
+/* An unreferenced thread-safe function (napi-rs's default for event callbacks) called later
+   from another thread: only the JS host keeps the program running meanwhile. */
+static napi_value unref_from_thread(napi_env env, napi_callback_info info) {
+    napi_value callback, name;
+    args1(env, info, &callback);
+    napi_threadsafe_function tsfn;
+    CHECK(napi_create_string_utf8(env, "unref", NAPI_AUTO_LENGTH, &name));
+    CHECK(napi_create_threadsafe_function(env, callback, NULL, name, 0, 1, NULL, NULL, NULL, tsfn_call, &tsfn));
+    CHECK(napi_unref_threadsafe_function(env, tsfn));
+    pthread_t thread;
+    pthread_create(&thread, NULL, unref_thread, tsfn);
+    pthread_detach(thread);
+    return NULL;
+}
+
 static napi_ref timer_callback;
 static uv_timer_t timer;
 
@@ -347,6 +371,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"weakAlive", NULL, weak_alive, NULL, NULL, NULL, napi_enumerable, NULL},
         {"doubleAsync", NULL, double_async, NULL, NULL, NULL, napi_enumerable, NULL},
         {"fromThread", NULL, from_thread, NULL, NULL, NULL, napi_enumerable, NULL},
+        {"unrefFromThread", NULL, unref_from_thread, NULL, NULL, NULL, napi_enumerable, NULL},
         {"uvTimeout", NULL, uv_timeout, NULL, NULL, NULL, napi_enumerable, NULL},
         {"tags", NULL, tags, NULL, NULL, NULL, napi_enumerable, NULL},
         {"keys", NULL, keys, NULL, NULL, NULL, napi_enumerable, NULL},
@@ -426,6 +451,11 @@ function makeGarbage() {
     const fromThread = [];
     await new Promise(resolve => addon.fromThread(value => { fromThread.push(value); if (value === 3) resolve(); }));
     assert(fromThread.join() === "1,2,3", "thread-safe function calls in order " + fromThread);
+    // libuv polls an unreferenced handle's events while the host is alive for its own reasons.
+    const keepAlive = setTimeout(() => {}, 10000);
+    const fromUnref = await new Promise(resolve => addon.unrefFromThread(resolve));
+    clearTimeout(keepAlive);
+    assert(fromUnref === 7, "an unreferenced thread-safe function delivers its call " + fromUnref);
     await new Promise(resolve => addon.uvTimeout(resolve));
     makeGarbage();
     for (let round = 0; round < 20 && (addon.weakAlive() || addon.finalized() < 51); round++) {
