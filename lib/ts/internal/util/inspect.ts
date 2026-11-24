@@ -29,8 +29,12 @@
 // - plain objects are Python dicts, arrays are Python lists, class instances are
 //   instances of the TS class (a Python type), `Map`/`Set`/`RegExp`/`Error` are the
 //   runtime's JS types; Python exceptions are `instanceof Error`.
-// - Values that are not JS values (modules, tuples, bytes, objects without a
-//   `__dict__`) print as `[Python <type>: <repr>]`.
+// - Python values with no JS object model ({@link isForeignPython}: modules, tuples,
+//   bytes, objects without a `__dict__` of no runtime JS type) print as
+//   `[Python <type>: <repr>]`.
+// - Node's V8 internals have natives: `previewEntries` (Map/Set iterators) and
+//   `promiseDetails` (`internal:types`); weak collections cannot be previewed, so they
+//   print `<items unknown>` even under `showHidden`.
 // - Without stack traces an error prints as Node prints a frameless error:
 //   `[TypeError: msg]`.
 // - `inspect.custom` and symbol keys need the runtime's `Symbol`; when the global is
@@ -38,7 +42,16 @@
 
 import * as builtins from "py:builtins";
 import * as icu from "internal:icu";
-import { isModuleNamespaceObject } from "internal:types";
+import { isModuleNamespaceObject, isWeakMap, isWeakSet, previewEntries, promiseDetails } from "internal:types";
+import {
+	isAnyArrayBuffer,
+	isArrayBuffer,
+	isDataView,
+	isGeneratorObject,
+	isMapIterator,
+	isPromise,
+	isSetIterator,
+} from "node:util/types";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -261,9 +274,24 @@ function isClass(value: unknown): boolean {
 	return builtins.isinstance(value, PyType);
 }
 
-/** Python objects that have no JS object model: modules and instances without `__dict__`. */
-function isForeignPython(value: unknown): boolean {
-	return builtins.isinstance(value, ModuleType) || !builtins.hasattr(value, "__dict__");
+/**
+ * Whether `value` is a Python value with no JS object model, which `inspect`, Bun's console
+ * formatter and `bun:test` print as {@link formatForeignPython} and `bun:test` compares with
+ * Python `==`: a module, or an object without a `__dict__` that is no JS value (a function, an
+ * array, a plain object, a generator, an instance of a runtime JS type such as `Map`,
+ * `WeakRef` or `ArrayBuffer`: module `js`).
+ */
+export function isForeignPython(value: unknown): boolean {
+	if (typeof value === "function" || Array.isArray(value)) return false;
+	if (builtins.isinstance(value, ModuleType)) return true;
+	if (isPlainObject(value) || builtins.hasattr(value, "__dict__") || isGeneratorObject(value)) return false;
+	return builtins.type(value).__module__ !== "js";
+}
+
+/** `[Python <type>: <repr>]` for an {@link isForeignPython} value, the repr cut at `maxLength`. */
+export function formatForeignPython(value: unknown, maxLength = Infinity): string {
+	const type = builtins.isinstance(value, ModuleType) ? "module" : pyTypeName(value);
+	return `[Python ${type}: ${pyRepr(value, maxLength)}]`;
 }
 
 function functionName(value: Dynamic): string {
@@ -318,7 +346,25 @@ export function getConstructorName(value: Dynamic): string | null {
 		}
 		return null;
 	}
+	// The runtime's JS types (module `js`) and generators: the first own `constructor` on the
+	// prototype chain that `value` is an instance of, as Node looks it up (`Object` for
+	// iterators and generators); other values name their Python type.
+	if (builtins.type(value).__module__ === "js" || isGeneratorObject(value)) {
+		for (let proto = value; proto !== null && proto !== undefined; proto = Object.getPrototypeOf(proto)) {
+			const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+			if (typeof ctor === "function" && ctor.name !== "" && isInstance(value, ctor)) return String(ctor.name);
+		}
+	}
 	return pyTypeName(value);
+}
+
+/** `value instanceof ctor`, `false` where `instanceof` throws. */
+function isInstance(value: unknown, ctor: Dynamic): boolean {
+	try {
+		return value instanceof ctor;
+	} catch {
+		return false;
+	}
 }
 
 function getUserOptions(ctx: Context): Dynamic {
@@ -410,7 +456,7 @@ function formatValue(ctx: Context, value: Dynamic, recurseTimes: number, typedAr
 	}
 	if (value === null) return ctx.stylize("null", "null");
 
-	if (ctx.customInspect && customInspectSymbol !== undefined && !isForeignPythonLike(value)) {
+	if (ctx.customInspect && customInspectSymbol !== undefined && !isForeignPython(value)) {
 		let maybeCustom: Dynamic;
 		try {
 			maybeCustom = value[customInspectSymbol];
@@ -440,14 +486,6 @@ function formatValue(ctx: Context, value: Dynamic, recurseTimes: number, typedAr
 		return ctx.stylize(`[Circular *${index}]`, "special");
 	}
 	return formatRaw(ctx, value, recurseTimes, typedArray);
-}
-
-/** Objects that are JS values never take the foreign-Python path. */
-function isForeignPythonLike(value: Dynamic): boolean {
-	if (typeof value === "function") return false;
-	if (Array.isArray(value) || isPlainObject(value) || value instanceof Map || value instanceof Set || value instanceof RegExp) return false;
-	if (isError(value)) return false;
-	return isForeignPython(value);
 }
 
 function getKeys(value: Dynamic, ctx: Context): string[] {
@@ -621,20 +659,17 @@ function formatNamespace(ctx: Context, value: Dynamic, recurseTimes: number): st
 
 function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArray?: boolean): string {
 	let keys: string[] = [];
-	const tag = "";
 	let base = "";
 	let formatter: (ctx: Context, value: Dynamic, recurseTimes: number) => string[] = getEmptyFormatArray;
 	let braces: string[] = ["{", "}"];
 	let extrasType = kObjectType;
+	let extraKeys: string[] | undefined;
 
 	if (isModuleNamespaceObject(value)) return formatNamespace(ctx, value, recurseTimes);
-
-	if (typeof value !== "function" && isForeignPythonLike(value)) {
-		const type = builtins.isinstance(value, ModuleType) ? "module" : pyTypeName(value);
-		return ctx.stylize(`[Python ${type}: ${pyRepr(value, ctx.maxStringLength)}]`, "special");
-	}
+	if (isForeignPython(value)) return ctx.stylize(formatForeignPython(value, ctx.maxStringLength), "special");
 
 	const constructor = getConstructorName(value);
+	const tag = getTag(ctx, value);
 
 	if (Array.isArray(value)) {
 		const prefix = constructor !== "Array" ? getPrefix(constructor, tag, "Array", `(${value.length})`) : "";
@@ -664,6 +699,11 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 		if (size === 0) return `${braces[0]}]`;
 		formatter = formatTypedArray;
 		extrasType = kArrayExtrasType;
+	} else if (isMapIterator(value) || isSetIterator(value)) {
+		keys = getKeys(value, ctx);
+		const iteratorBraces = getIteratorBraces(isMapIterator(value) ? "Map" : "Set", tag);
+		braces = iteratorBraces;
+		formatter = (ctx, value, recurseTimes) => formatIterator(iteratorBraces, ctx, value, recurseTimes);
 	} else {
 		keys = getKeys(value, ctx);
 		braces = ["{", "}"];
@@ -671,6 +711,7 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 			base = getFunctionBase(ctx, value, constructor, tag);
 			if (keys.length === 0) return ctx.stylize(base, "special");
 		} else if (constructor === "Object") {
+			if (tag !== "") braces[0] = `${getPrefix(constructor, tag, "Object")}{`;
 			if (keys.length === 0) return `${braces[0]}}`;
 		} else if (value instanceof RegExp) {
 			base = `/${value.source}/${value.flags}`;
@@ -686,6 +727,29 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 		} else if (isError(value)) {
 			base = formatError(value, constructor, tag, ctx, keys);
 			if (keys.length === 0) return base;
+		} else if (isAnyArrayBuffer(value)) {
+			// DataView takes the slow path: its `buffer` is no primitive.
+			const prefix = getPrefix(constructor, tag, isArrayBuffer(value) ? "ArrayBuffer" : "SharedArrayBuffer");
+			if (typedArray === undefined) {
+				formatter = formatArrayBuffer;
+			} else if (keys.length === 0) {
+				return `${prefix}{ [byteLength]: ${formatNumber(ctx.stylize, value.byteLength, false)} }`;
+			}
+			braces[0] = `${prefix}{`;
+			extraKeys = ["byteLength"];
+		} else if (isDataView(value)) {
+			braces[0] = `${getPrefix(constructor, tag, "DataView")}{`;
+			// `buffer` goes last: it is no primitive like the others.
+			extraKeys = ["byteLength", "byteOffset", "buffer"];
+		} else if (isPromise(value)) {
+			braces[0] = `${getPrefix(constructor, tag, "Promise")}{`;
+			formatter = formatPromise;
+		} else if (isWeakSet(value)) {
+			braces[0] = `${getPrefix(constructor, tag, "WeakSet")}{`;
+			formatter = formatWeakCollection;
+		} else if (isWeakMap(value)) {
+			braces[0] = `${getPrefix(constructor, tag, "WeakMap")}{`;
+			formatter = formatWeakCollection;
 		} else {
 			if (keys.length === 0) return `${getCtxStyle(constructor, tag)}{}`;
 			braces[0] = `${getCtxStyle(constructor, tag)}{`;
@@ -701,6 +765,16 @@ function formatRaw(ctx: Context, value: Dynamic, recurseTimes: number, typedArra
 	ctx.seen.push(value);
 	ctx.currentDepth = recurseTimes;
 	const output = formatter(ctx, value, recurseTimes);
+	for (const key of extraKeys ?? []) {
+		let formatted: string;
+		try {
+			formatted = formatExtraProperty(ctx, value, recurseTimes, key, typedArray);
+		} catch {
+			// A detached buffer: its view's properties come from the buffer.
+			formatted = formatExtraProperty(ctx, { [key]: value.buffer[key] }, recurseTimes, key, typedArray);
+		}
+		output.push(formatted);
+	}
 	for (let i = 0; i < keys.length; i++) {
 		output.push(formatProperty(ctx, value, recurseTimes, keys[i], extrasType));
 	}
@@ -802,6 +876,108 @@ function formatMap(ctx: Context, value: Dynamic, recurseTimes: number): string[]
 	if (remaining > 0) output.push(remainingText(remaining));
 	ctx.indentationLvl -= 2;
 	return output;
+}
+
+/**
+ * The `Symbol.toStringTag` a prefix shows (`Object [Generator] {}`): `value`'s tag, unless
+ * `value` lists it as a property itself (own and enumerable; own under `showHidden`).
+ */
+function getTag(ctx: Context, value: Dynamic): string {
+	if (SymbolCtor === undefined) return "";
+	const key = SymbolCtor.toStringTag;
+	let tag: unknown;
+	try {
+		tag = value[key];
+	} catch {
+		return "";
+	}
+	if (typeof tag !== "string") return "";
+	const listed = ctx.showHidden ? Object.hasOwn(value, key) : Object.prototype.propertyIsEnumerable.call(value, key);
+	return tag !== "" && listed ? "" : tag;
+}
+
+function getIteratorBraces(type: string, tag: string): string[] {
+	if (tag !== `${type} Iterator`) {
+		if (tag !== "") tag += "] [";
+		tag += `${type} Iterator`;
+	}
+	return [`[${tag}] {`, "}"];
+}
+
+/** A `Map`/`Set` iterator's remaining entries, read without advancing it; an `entries()` iterator's braces say `Entries`. */
+function formatIterator(braces: string[], ctx: Context, value: Dynamic, recurseTimes: number): string[] {
+	const [entries, isKeyValue] = previewEntries(value);
+	if (isKeyValue) {
+		braces[0] = braces[0].replace(/ Iterator] \{$/, " Entries] {");
+		return formatMapIterInner(ctx, recurseTimes, entries);
+	}
+	return formatSetIterInner(ctx, recurseTimes, entries);
+}
+
+function formatSetIterInner(ctx: Context, recurseTimes: number, entries: Dynamic[]): string[] {
+	const maxLength = Math.min(Math.max(ctx.maxArrayLength, 0), entries.length);
+	const output: string[] = [];
+	ctx.indentationLvl += 2;
+	for (let i = 0; i < maxLength; i++) output.push(formatValue(ctx, entries[i], recurseTimes));
+	ctx.indentationLvl -= 2;
+	const remaining = entries.length - maxLength;
+	if (remaining > 0) output.push(remainingText(remaining));
+	return output;
+}
+
+/** An `entries()` iterator's `[key, value]` pairs, each as `[ key, value ]`. */
+function formatMapIterInner(ctx: Context, recurseTimes: number, entries: Dynamic[][]): string[] {
+	const maxLength = Math.min(Math.max(ctx.maxArrayLength, 0), entries.length);
+	const output: string[] = [];
+	ctx.indentationLvl += 2;
+	for (let i = 0; i < maxLength; i++) {
+		const [key, item] = entries[i];
+		const pair = [formatValue(ctx, key, recurseTimes), formatValue(ctx, item, recurseTimes)];
+		output.push(reduceToSingleString(ctx, pair, "", ["[", "]"], kArrayExtrasType, recurseTimes, undefined));
+	}
+	ctx.indentationLvl -= 2;
+	const remaining = entries.length - maxLength;
+	if (remaining > 0) output.push(remainingText(remaining));
+	return output;
+}
+
+function formatArrayBuffer(ctx: Context, value: Dynamic): string[] {
+	let buffer: Uint8Array;
+	try {
+		buffer = new Uint8Array(value);
+	} catch {
+		return [ctx.stylize("(detached)", "special")];
+	}
+	const shown = buffer.subarray(0, Math.max(0, Math.min(ctx.maxArrayLength, buffer.length)));
+	let str = Array.from(shown, (byte) => byte.toString(16).padStart(2, "0")).join(" ");
+	const remaining = buffer.length - ctx.maxArrayLength;
+	if (remaining > 0) str += ` ... ${remaining} more byte${remaining > 1 ? "s" : ""}`;
+	return [`${ctx.stylize("[Uint8Contents]", "special")}: <${str}>`];
+}
+
+/** `promiseDetails` states. */
+const kPending = 0;
+const kRejected = 2;
+
+function formatPromise(ctx: Context, value: Dynamic, recurseTimes: number): string[] {
+	const [state, result] = promiseDetails(value);
+	if (state === kPending) return [ctx.stylize("<pending>", "special")];
+	ctx.indentationLvl += 2;
+	const str = formatValue(ctx, result, recurseTimes);
+	ctx.indentationLvl -= 2;
+	return [state === kRejected ? `${ctx.stylize("<rejected>", "special")} ${str}` : str];
+}
+
+function formatWeakCollection(ctx: Context): string[] {
+	return [ctx.stylize("<items unknown>", "special")];
+}
+
+/** A getter Node lists in brackets: an `ArrayBuffer`'s or `DataView`'s `byteLength`, … */
+function formatExtraProperty(ctx: Context, value: Dynamic, recurseTimes: number, key: string, typedArray?: boolean): string {
+	ctx.indentationLvl += 2;
+	const str = formatValue(ctx, value[key], recurseTimes, typedArray);
+	ctx.indentationLvl -= 2;
+	return `${ctx.stylize(`[${key}]`, "string")}: ${str}`;
 }
 
 function formatProperty(ctx: Context, value: Dynamic, recurseTimes: number, key: Dynamic, type: number): string {

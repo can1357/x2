@@ -530,6 +530,36 @@ pub(super) fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     super::iterator_result(rt, item.unwrap_or(Value::UNDEFINED), item.is_none())
 }
 
+/// What a `Map`/`Set` iterator has left to yield, read from a copy so the iterator does not
+/// advance (Node's `previewEntries(iterator, true)`): `[items, isKeyValue]`, the items of an
+/// `entries()` iterator being `[key, value]` pairs; `None` for any other value.
+///
+/// # Errors
+/// Allocation failure.
+pub(super) fn preview_entries(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
+    if !is_iterator(rt, value) {
+        return Ok(None);
+    }
+    let iterator = iterator_of(rt, &value)?;
+    let (table, pick, cursor, done) = (iterator.table, iterator.pick, iterator.cursor.get(), iterator.done.get());
+    let map = type_rt(rt, &MAP_ITERATOR_TYPE) == Some(rt.type_of(value));
+    let copy = alloc_iterator(rt, table, map, pick)?;
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, copy);
+        let copied = iterator_of(rt, &copy)?;
+        copied.cursor.set(cursor);
+        copied.done.set(done);
+        let items = list::with_capacity(rt, 0)?;
+        roots.set(1, items.value(rt));
+        while let Some(item) = iterator_step(rt, copy)? {
+            roots.set(2, item);
+            list::append(rt, items, item)?;
+        }
+        let key_value = Value::from_bool(matches!(pick, Pick::Entries));
+        list::from_slice(rt, &[items.value(rt), key_value]).map(Some)
+    })
+}
+
 /// Whether `value` is a JS `Map`.
 pub fn is_map(rt: &Rt, value: Value) -> bool {
     is_js_instance(rt, value, &JS_MAP_TYPE)

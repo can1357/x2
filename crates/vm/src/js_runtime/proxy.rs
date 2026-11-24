@@ -153,6 +153,8 @@ static TYPE_CHECKS: &[MethodDef] = &[
     function("isProxy", types_is_proxy),
     function("isWeakMap", types_is_weak_map),
     function("isWeakSet", types_is_weak_set),
+    function("previewEntries", types_preview_entries),
+    function("promiseDetails", types_promise_details),
 ];
 
 /// Creates the proxy types, the `Proxy` constructor and the `Reflect` namespace, and adds
@@ -196,7 +198,9 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 }
 
 /// The `internal:types` module of the self-hosted library: `isModuleNamespaceObject`,
-/// `isProxy`, `isWeakMap` and `isWeakSet`, none of which runs a trap.
+/// `isProxy`, `isWeakMap` and `isWeakSet`, none of which runs a trap, and what Node's
+/// inspector reads without running JS: `previewEntries` (a `Map`/`Set` iterator's remaining
+/// entries, see [`super::collections::preview_entries`]) and `promiseDetails`.
 ///
 /// # Errors
 /// Propagates allocation failures.
@@ -224,6 +228,26 @@ fn types_is_weak_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn types_is_weak_set(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::from_bool(super::weak_collections::is_weak_set(rt, arg(args, 0))))
+}
+
+fn types_preview_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(super::collections::preview_entries(rt, arg(args, 0))?.unwrap_or(Value::UNDEFINED))
+}
+
+/// `promiseDetails(p)`: `[state, result]` of a promise (`0` pending with `result`
+/// `undefined`, `1` fulfilled, `2` rejected) without marking a rejection handled (Node's
+/// `getPromiseDetails`); `undefined` for any other value.
+fn types_promise_details(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let p = arg(args, 0);
+    if !super::promise::is_promise(rt, p) {
+        return Ok(Value::UNDEFINED);
+    }
+    let (code, result) = match super::promise::state(rt, p) {
+        super::promise::PromiseState::Pending => (0, Value::UNDEFINED),
+        super::promise::PromiseState::Fulfilled => (1, super::promise::result(rt, p)),
+        super::promise::PromiseState::Rejected => (2, super::promise::result(rt, p)),
+    };
+    list::from_slice(rt, &[int_value(code), result])
 }
 
 // ---------------------------------------------------------------------------------------

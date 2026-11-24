@@ -19,7 +19,7 @@ import { responseInternal } from "internal:fetch/response";
 import { promiseStatus } from "internal:bun-test-native";
 import * as loop from "internal:loop";
 import { isProxy } from "internal:types";
-import { functionKind } from "internal:util/inspect";
+import { formatForeignPython, functionKind, isForeignPython } from "internal:util/inspect";
 import { isArgumentsObject, isGeneratorObject, isMapIterator, isSetIterator } from "node:util/types";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -1132,22 +1132,6 @@ const NO_TAG_OPTIONS: ConsoleTagOptions = { hideGlobal: false, disableInspectCus
 
 const REACT_TRANSITIONAL_ELEMENT = Symbol.for("react.transitional.element");
 
-const ModuleType: Dynamic = builtins.type(builtins);
-
-/**
- * A Python value with no JS object model: a module, or an object with no `__dict__` that is
- * neither a dict (a JS object) nor of one of the runtime's JS types (module `js`: `WeakRef`,
- * `ArrayBuffer`, …). It prints as `node:util`'s `inspect` prints it, `[Python <type>: <repr>]`.
- */
-function isForeignPython(value: Dynamic): boolean {
-    if (builtins.isinstance(value, ModuleType)) return true;
-    return (
-        !builtins.isinstance(value, builtins.dict) &&
-        !builtins.hasattr(value, "__dict__") &&
-        builtins.type(value).__module__ !== "js"
-    );
-}
-
 /** Bun's console `Tag::get_advanced`. */
 function consoleTag(value: unknown, opts: ConsoleTagOptions): ConsoleTagResult {
     if (value === undefined) return { tag: "Undefined", cell: "None" };
@@ -1611,7 +1595,7 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
             case "Proxy":
                 return this.printProxy(value);
             case "Python": {
-                const text = `[Python ${builtins.type(value).__name__}: ${builtins.repr(value)}]`;
+                const text = formatForeignPython(value);
                 this.addForNewLine(text.length);
                 const indented = text.replaceAll("\n", `\n${"  ".repeat(this.indent)}`);
                 this.out += this.c("<r><cyan>") + indented + this.c("<r>");

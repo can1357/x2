@@ -107,6 +107,12 @@ fn install_prototypes(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
         Gc::<Dict>::exact(sync_generator).expect("sync generator prototype"),
         sync,
     )?;
+    let tag_key = symbols::to_string_tag(&vm.rt);
+    for (proto, tag) in [(sync_generator, "Generator"), (async_generator, "AsyncGenerator")] {
+        let storage = Gc::<Dict>::downcast(proto).expect("generator prototype");
+        let tag = super::new_str(&mut vm.rt, tag)?;
+        super::properties::install_data(&mut vm.rt, storage, tag_key, tag, TAG)?;
+    }
     let base = vm.rt.ty(BuiltinType::Object);
     let ctor = typeops::new_static_type(
         &mut vm.rt,
@@ -132,6 +138,10 @@ fn install_prototypes(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
 /// Builtin prototype members: writable and configurable, but not enumerable.
 const BUILTIN: super::properties::Attributes =
     super::properties::Attributes { writable: true, enumerable: false, configurable: true };
+
+/// A prototype's `Symbol.toStringTag`: configurable only.
+const TAG: super::properties::Attributes =
+    super::properties::Attributes { writable: false, enumerable: false, configurable: true };
 
 fn install_proto(
     rt: &mut Rt,
