@@ -55,7 +55,7 @@ static EMITTING: StateKey = StateKey::new("js.node.events.emitting");
 /// Node's `EventEmitter`.
 pub(crate) struct EventEmitter;
 
-#[native(js, open, module = "events", fields = ["_events", "_eventsCount", "_maxListeners"])]
+#[native(js, open, module = "events", fields = ["_events", "_eventsCount", "_maxListeners", "[shapeMode]", "[kCapture]"])]
 impl EventEmitter {
     /// `new EventEmitter(opts)`, `EventEmitter.call(this, opts)`.
     #[constructor]

@@ -99,7 +99,7 @@ pub(crate) struct ClientRequest;
 #[native(js, open, module = "http", extends = OutgoingMessage, fields = [
     "agent", "socketPath", "timeout", "method", "maxHeaderSize", "insecureHTTPParser", "joinDuplicateHeaders",
     "_ended", "res", "aborted", "timeoutCb", "upgradeOrConnect", "parser", "maxHeadersCount", "reusedSocket",
-    "host", "protocol",
+    "host", "protocol", "[kPath]", "[requestOptions]",
 ])]
 impl ClientRequest {
     /// `new ClientRequest(url[, options][, cb])`.

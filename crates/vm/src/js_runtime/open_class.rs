@@ -40,8 +40,11 @@ pub(crate) fn build(rt: &mut Rt, class: &'static OpenClass, base: Option<Value>)
         roots.set(1, class_name);
         let key = rt.name(objects::Name::QualName);
         dict::setitem(rt, namespace, key, class_name)?;
-        let fields = abi::rooted(rt, class.fields.len(), |rt, names| {
-            for (index, &field) in class.fields.iter().enumerate() {
+        // `[description]` entries are symbol-keyed properties: counted, not named.
+        let named = || class.fields.iter().filter(|field| !field.starts_with('['));
+        let symbol_fields = class.fields.len() - named().count();
+        let fields = abi::rooted(rt, named().count(), |rt, names| {
+            for (index, &field) in named().enumerate() {
                 let field = name(rt, field)?;
                 names.set(index, field);
             }
@@ -58,7 +61,8 @@ pub(crate) fn build(rt: &mut Rt, class: &'static OpenClass, base: Option<Value>)
         let made = call::call(rt, metatype, &[roots[1], roots[2], roots[0]], Value::NONE)?;
         roots.set(3, made);
         let ty = Gc::<Type>::downcast(made).expect("type() makes a class");
-        super::mark_class(rt, ty, Value::NONE)?;
+        let computed = Value::int(i64::try_from(symbol_fields).unwrap_or(i64::MAX)).unwrap_or(Value::NONE);
+        super::mark_class(rt, ty, computed)?;
         let prototype_key = rt.name(objects::Name::Prototype);
         let prototype = get_prop(rt, made, prototype_key)?;
         roots.set(0, prototype);

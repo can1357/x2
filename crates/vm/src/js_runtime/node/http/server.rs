@@ -116,7 +116,9 @@ fn net_server(vm: &mut VmThread) -> PyResult<Value> {
 /// Node's `ServerResponse`.
 pub(crate) struct ServerResponse;
 
-#[native(js, open, module = "http", extends = OutgoingMessage, fields = ["req", "_sent100", "_expect_continue"])]
+#[native(js, open, module = "http", extends = OutgoingMessage, fields = [
+    "req", "_sent100", "_expect_continue", "_maxRequestsPerSocket", "statusMessage", "statusCode",
+])]
 impl ServerResponse {
     /// `new ServerResponse(req, options)`.
     #[constructor]
@@ -352,7 +354,8 @@ pub(crate) struct Server;
     "maxHeaderSize", "insecureHTTPParser", "requestTimeout", "headersTimeout", "keepAliveTimeout",
     "keepAliveTimeoutBuffer", "connectionsCheckingInterval", "requireHostHeader", "joinDuplicateHeaders",
     "rejectNonStandardBodyWrites", "shouldUpgradeCallback", "httpAllowHalfOpen", "timeout", "maxHeadersCount",
-    "maxRequestsPerSocket",
+    "maxRequestsPerSocket", "[IncomingMessage]", "[ServerResponse]", "[kOptimizeEmptyRequests]", "[kUniqueHeaders]",
+    "[http.server.connections]", "[http.server.connectionsCheckingInterval]",
 ])]
 impl Server {
     /// `new Server(options, requestListener)`.

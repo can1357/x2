@@ -57,7 +57,8 @@ pub(crate) struct IncomingMessage;
 #[native(js, open, module = "http", base = readable_base, fields = [
     "socket", "httpVersionMajor", "httpVersionMinor", "httpVersion", "complete", "rawHeaders", "rawTrailers",
     "joinDuplicateHeaders", "aborted", "upgrade", "url", "method", "statusCode", "statusMessage", "client",
-    "_consuming", "_dumped",
+    "_consuming", "_dumped", "req", "[kHeaders]", "[kHeadersCount]", "[kTrailers]", "[kTrailersCount]",
+    "[kAbortController]",
 ])]
 impl IncomingMessage {
     /// `new IncomingMessage(socket)`.

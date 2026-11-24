@@ -90,7 +90,8 @@ pub struct OpenClass {
     pub(crate) module: &'static str,
     pub(crate) name: &'static str,
     base: Option<Base>,
-    /// The own properties the initializer creates, which size inline storage.
+    /// The own properties the initializer creates, which size inline storage: names, and
+    /// `[description]` for each symbol-keyed one (a symbol property takes two inline slots).
     pub(crate) fields: &'static [&'static str],
     /// The `__init__`, a `js_receiver`, `js_es5_init` native.
     pub(crate) init: Option<&'static MethodDef>,

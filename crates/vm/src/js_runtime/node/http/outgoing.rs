@@ -80,6 +80,8 @@ pub(crate) struct OutgoingMessage;
     "maxRequestsOnConnectionReached", "_defaultKeepAlive", "useChunkedEncodingByDefault", "sendDate",
     "_removedConnection", "_removedContLen", "_removedTE", "strictContentLength", "_contentLength", "_hasBody",
     "_trailer", "finished", "_headerSent", "_closed", "_header", "_keepAliveTimeout", "_onPendingData",
+    "[kBytesWritten]", "[kNeedDrain]", "[corked]", "[kChunkedBuffer]", "[kChunkedLength]", "[kSocket]",
+    "[kOutHeaders]", "[errored]", "[kHighWaterMark]", "[kRejectNonStandardBodyWrites]", "[kUniqueHeaders]",
 ])]
 impl OutgoingMessage {
     /// `new OutgoingMessage(options)`.
