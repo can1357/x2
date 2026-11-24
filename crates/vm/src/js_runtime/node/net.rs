@@ -57,6 +57,11 @@ static K_KEEP_ALIVE: Key = Key::symbol("kSetKeepAlive");
 static K_KEEP_ALIVE_DELAY: Key = Key::symbol("kSetKeepAliveInitialDelay");
 static K_SET_TOS: Key = Key::symbol("kSetTOS");
 static K_PERF_CONNECT: Key = Key::symbol("kPerfHooksNetConnectContext");
+/// The `onread` option: the user's buffer (`true` while `buffer()` makes them), its
+/// callback, and the buffer factory.
+static K_BUFFER: Key = Key::symbol("kBuffer");
+static K_BUFFER_CB: Key = Key::symbol("kBufferCb");
+static K_BUFFER_GEN: Key = Key::symbol("kBufferGen");
 static K_BYTES_READ: Key = Key::symbol("kBytesRead");
 static K_BYTES_WRITTEN: Key = Key::symbol("kBytesWritten");
 static PENDING_DATA: Key = Key::name("_pendingData");
@@ -130,6 +135,7 @@ static LISTENER_COUNT: Key = Key::name("listenerCount");
 static PUSH: Key = Key::name("push");
 static READ: Key = Key::name("read");
 static RESUME: Key = Key::name("resume");
+static PAUSE: Key = Key::name("pause");
 static DESTROY: Key = Key::name("destroy");
 static END: Key = Key::name("end");
 static IS_PAUSED: Key = Key::name("isPaused");
@@ -206,10 +212,14 @@ static DUPLEX_WRITE: StateKey = StateKey::new("js.node.net.duplexWrite");
 static DUPLEX_END: StateKey = StateKey::new("js.node.net.duplexEnd");
 static DUPLEX_PUSH: StateKey = StateKey::new("js.node.net.duplexPush");
 static DUPLEX_RESUME: StateKey = StateKey::new("js.node.net.duplexResume");
-/// `Socket.prototype`'s own `write`, `_write` and `_read`, which the fast paths require.
+static DUPLEX_PAUSE: StateKey = StateKey::new("js.node.net.duplexPause");
+static DUPLEX_READ: StateKey = StateKey::new("js.node.net.duplexRead");
+/// `Socket.prototype`'s own `write`, `_write`, `_read` and `resume`, which the fast paths
+/// require.
 static SOCKET_WRITE: StateKey = StateKey::new("js.node.net.socketWrite");
 static SOCKET_WRITE_ONE: StateKey = StateKey::new("js.node.net.socketWriteOne");
 static SOCKET_READ: StateKey = StateKey::new("js.node.net.socketRead");
+static SOCKET_RESUME: StateKey = StateKey::new("js.node.net.socketResume");
 /// `Buffer`, which wraps the bytes read.
 static BUFFER: StateKey = StateKey::new("js.node.net.buffer");
 /// The `ArrayBuffer` reads go into and the offset of its free part.
@@ -1020,9 +1030,57 @@ fn slab(rt: &mut Rt) -> PyResult<(Value, usize)> {
     Ok((pool, 0))
 }
 
+/// Whether `value` is a `Uint8Array` (Node's `isUint8Array`).
+fn is_uint8_array(value: Value) -> bool {
+    buffers::typed_array(&value).is_some_and(|array| array.kind() == buffers::ElemKind::U8)
+}
+
+/// Node's `onread` option: `{ buffer, callback }` reads into the user's buffer (or one
+/// `buffer()` makes) and hands it to `callback` instead of the stream.
+fn take_onread(rt: &mut Rt, socket: Value, options: Value) -> PyResult<()> {
+    static ONREAD: Key = Key::name("onread");
+    static BUFFER_OPTION: Key = Key::name("buffer");
+    static CALLBACK: Key = Key::name("callback");
+    let onread = field(rt, options, &ONREAD)?;
+    if is_nullish(onread) || !is_object(rt, onread)? || is_callable(rt, onread) {
+        return Ok(());
+    }
+    let buffer = field(rt, onread, &BUFFER_OPTION)?;
+    let generated = is_callable(rt, buffer);
+    if !generated && !is_uint8_array(buffer) {
+        return Ok(());
+    }
+    let callback = field(rt, onread, &CALLBACK)?;
+    if !is_callable(rt, callback) {
+        return Ok(());
+    }
+    if generated {
+        assign(rt, socket, &K_BUFFER, Value::TRUE)?;
+        assign(rt, socket, &K_BUFFER_GEN, buffer)?;
+    } else {
+        assign(rt, socket, &K_BUFFER, buffer)?;
+    }
+    assign(rt, socket, &K_BUFFER_CB, callback)
+}
+
+/// Node's `tryReadStart` for an `onread` socket that is connected and not reading.
+fn start_user_reads(rt: &mut Rt, socket: Value) -> PyResult<()> {
+    if !js_truthy(field(rt, socket, &K_BUFFER)?) || js_truthy(field(rt, socket, &CONNECTING)?) {
+        return Ok(());
+    }
+    let hv = socket_handle(rt, socket)?;
+    match handle_of(rt, &hv) {
+        Some(handle) if !handle.reading.get() => start_reading(rt, hv, handle),
+        _ => Ok(()),
+    }
+}
+
 /// Reads what the socket of `handle` has, handing it to the stream.
 fn read_ready(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
     let socket = handle.owner.get();
+    if js_truthy(field(rt, socket, &K_BUFFER)?) {
+        return read_into_user_buffer(rt, hv, handle, socket);
+    }
     for _ in 0..READ_ROUNDS {
         let (pool, offset) = slab(rt)?;
         let room = POOL_SIZE - offset;
@@ -1038,30 +1096,84 @@ fn read_ready(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
             if !deliver(rt, socket, hv, handle, chunk)? || handle.fd.get() < 0 || !handle.reading.get() || count < room {
                 return Ok(());
             }
-        } else if got == 0 {
-            handle.reading.set(false);
-            handle.eof.set(true);
-            sync_watch(rt, hv, handle)?;
-            unref_timer(rt, socket)?;
-            let readable_state = field(rt, socket, &READABLE_STATE)?;
-            let ended = field(rt, readable_state, &END_EMITTED)?;
-            if !js_truthy(ended) {
-                invoke(rt, socket, &PUSH, &[Value::NONE])?;
-                invoke(rt, socket, &READ, &[int_value(0)])?;
+        } else {
+            return read_stopped(rt, hv, handle, socket, got);
+        }
+    }
+    Ok(())
+}
+
+/// The reads of an `onread` socket: into its buffer, then `callback(nread, buffer)`; a
+/// `false` answer stops reading (Node's `onStreamRead` with `kBuffer`).
+fn read_into_user_buffer(rt: &mut Rt, hv: Value, handle: &Handle, socket: Value) -> PyResult<()> {
+    for _ in 0..READ_ROUNDS {
+        let buffer = field(rt, socket, &K_BUFFER)?;
+        let fd = handle.fd.get();
+        let (got, room) = if is_uint8_array(buffer) {
+            // libuv refuses an empty buffer.
+            buffers::with_target(rt, buffer, |bytes| {
+                if bytes.is_empty() { (-i64::from(libc::ENOBUFS), 0) } else { (net_native::read_some(fd, bytes), bytes.len()) }
+            })?
+        } else {
+            // A factory that never made a buffer leaves `true`: the bytes go to the slab
+            // and the callback gets `true`, as Node's own allocation does.
+            let (pool, offset) = slab(rt)?;
+            let room = POOL_SIZE - offset;
+            (buffers::with_target(rt, pool, |bytes| net_native::read_some(fd, &mut bytes[offset..offset + room]))?, room)
+        };
+        if got <= 0 {
+            return read_stopped(rt, hv, handle, socket, got);
+        }
+        let count = usize::try_from(got).unwrap_or(0);
+        handle.bytes_read.set(handle.bytes_read.get() + count as f64);
+        unref_timer(rt, socket)?;
+        if js_truthy(field(rt, socket, &DESTROYED)?) {
+            return Ok(());
+        }
+        let callback = field(rt, socket, &K_BUFFER_CB)?;
+        let more = call_this(rt, callback, socket, &[int_value(got), buffer])? != Value::FALSE;
+        let generate = field(rt, socket, &K_BUFFER_GEN)?;
+        if !is_nullish(generate) {
+            let next = call_this(rt, generate, Value::UNDEFINED, &[])?;
+            if is_uint8_array(next) {
+                assign(rt, socket, &K_BUFFER, next)?;
+            }
+        }
+        if !more {
+            if !js_truthy(field(rt, socket, &DESTROYED)?) {
+                stop_reading(rt, hv, handle)?;
             }
             return Ok(());
-        } else {
-            let errno = c_int::try_from(-got).unwrap_or(libc::EIO);
-            if matches!(errno, libc::EAGAIN | libc::EINTR) || errno == libc::EWOULDBLOCK {
-                return Ok(());
-            }
-            unref_timer(rt, socket)?;
-            let error = errno_exception(rt, errno, "read")?;
-            invoke(rt, socket, &DESTROY, &[error])?;
+        }
+        if handle.fd.get() < 0 || !handle.reading.get() || count < room {
             return Ok(());
         }
     }
     Ok(())
+}
+
+/// A read that came back empty: `got` is 0 at the end of the stream, else a negative errno.
+fn read_stopped(rt: &mut Rt, hv: Value, handle: &Handle, socket: Value, got: i64) -> PyResult<()> {
+    if got == 0 {
+        handle.reading.set(false);
+        handle.eof.set(true);
+        sync_watch(rt, hv, handle)?;
+        unref_timer(rt, socket)?;
+        let readable_state = field(rt, socket, &READABLE_STATE)?;
+        let ended = field(rt, readable_state, &END_EMITTED)?;
+        if !js_truthy(ended) {
+            invoke(rt, socket, &PUSH, &[Value::NONE])?;
+            invoke(rt, socket, &READ, &[int_value(0)])?;
+        }
+        return Ok(());
+    }
+    let errno = c_int::try_from(-got).unwrap_or(libc::EIO);
+    if matches!(errno, libc::EAGAIN | libc::EINTR) || errno == libc::EWOULDBLOCK {
+        return Ok(());
+    }
+    unref_timer(rt, socket)?;
+    let error = errno_exception(rt, errno, "read")?;
+    invoke(rt, socket, &DESTROY, &[error]).map(drop)
 }
 
 /// Hands `chunk` to the stream: `push(chunk)`, or the `'data'` emit `push` would make on a
@@ -1796,6 +1908,38 @@ impl Socket {
         call_this(rt, write, socket, &[chunk, encoding, callback])
     }
 
+    /// Stops the handle of an `onread` socket, then `Duplex.prototype.pause`.
+    fn pause(this: This, rt: &mut Rt) -> PyResult<Value> {
+        let socket = this.value();
+        if js_truthy(field(rt, socket, &K_BUFFER)?) && !js_truthy(field(rt, socket, &CONNECTING)?) {
+            let hv = socket_handle(rt, socket)?;
+            if let Some(handle) = handle_of(rt, &hv).filter(|handle| handle.reading.get()) {
+                handle.reading.set(false);
+                if !js_truthy(field(rt, socket, &DESTROYED)?) {
+                    stop_reading(rt, hv, handle)?;
+                }
+            }
+        }
+        let pause = state(rt, &DUPLEX_PAUSE);
+        call_this(rt, pause, socket, &[])
+    }
+
+    /// Starts the handle of an `onread` socket, then `Duplex.prototype.resume`.
+    fn resume(this: This, rt: &mut Rt) -> PyResult<Value> {
+        let socket = this.value();
+        start_user_reads(rt, socket)?;
+        let resume = state(rt, &DUPLEX_RESUME);
+        call_this(rt, resume, socket, &[])
+    }
+
+    /// Starts the handle of an `onread` socket, then `Duplex.prototype.read(n)`.
+    fn read(this: This, rt: &mut Rt, n: Value) -> PyResult<Value> {
+        let socket = this.value();
+        start_user_reads(rt, socket)?;
+        let read = state(rt, &DUPLEX_READ);
+        call_this(rt, read, socket, &[n])
+    }
+
     /// `node:stream`'s hook for a flowing switch without `resume()`: starts reading at once.
     #[native(hidden, js = "_onFastResume")]
     fn on_fast_resume(this: This, rt: &mut Rt) -> PyResult<bool> {
@@ -1806,7 +1950,7 @@ impl Socket {
             || handle.fd.get() < 0
             || handle.eof.get()
             || field(rt, socket, &READ_METHOD)? != state(rt, &SOCKET_READ)
-            || field(rt, socket, &RESUME)? != state(rt, &DUPLEX_RESUME)
+            || field(rt, socket, &RESUME)? != state(rt, &SOCKET_RESUME)
         {
             return Ok(false);
         }
@@ -1883,6 +2027,7 @@ fn init_socket(rt: &mut Rt, this: Value, options: Value) -> PyResult<()> {
             assign(rt, this, &K_HANDLE, hv)?;
         }
     }
+    take_onread(rt, this, copy)?;
     let no_delay = js_truthy(field(rt, copy, &NO_DELAY)?);
     assign(rt, this, &K_NO_DELAY, Value::from_bool(no_delay))?;
     let keep_alive = js_truthy(field(rt, copy, &KEEP_ALIVE)?);
@@ -1929,10 +2074,39 @@ fn init_socket_handle(rt: &mut Rt, socket: Value) -> PyResult<()> {
     invoke(rt, socket, &UNDESTROY, &[])?;
     assign(rt, socket, &SOCKNAME, Value::NONE)?;
     let hv = socket_handle(rt, socket)?;
-    if let Some(handle) = handle_of(rt, &hv) {
-        handle.owner.set(rt, This::new(hv), socket);
+    let Some(handle) = handle_of(rt, &hv) else { return Ok(()) };
+    handle.owner.set(rt, This::new(hv), socket);
+    let generate = field(rt, socket, &K_BUFFER_GEN)?;
+    if !is_nullish(generate) && js_truthy(field(rt, socket, &K_BUFFER)?) {
+        let buffer = call_this(rt, generate, Value::UNDEFINED, &[])?;
+        if is_uint8_array(buffer) {
+            assign(rt, socket, &K_BUFFER, buffer)?;
+        }
     }
     Ok(())
+}
+
+/// libuv's `uv_guess_handle`: what kind of handle the descriptor `fd` needs.
+fn guess_handle_type(fd: c_int) -> &'static str {
+    // SAFETY: an all-zero `stat` is valid; fstat fills it.
+    let mut info: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: a live `stat` buffer.
+    if unsafe { libc::fstat(fd, &raw mut info) } < 0 {
+        return "UNKNOWN";
+    }
+    match info.st_mode & libc::S_IFMT {
+        libc::S_IFSOCK => match net_native::socket_type(fd) {
+            libc::SOCK_STREAM if net_native::endpoint(fd, false).is_ok_and(|(_, _, family)| family == 0) => "PIPE",
+            libc::SOCK_STREAM => "TCP",
+            libc::SOCK_DGRAM => "UDP",
+            _ => "UNKNOWN",
+        },
+        libc::S_IFIFO => "PIPE",
+        libc::S_IFREG => "FILE",
+        // SAFETY: plain query.
+        libc::S_IFCHR if unsafe { libc::isatty(fd) } == 1 => "TTY",
+        _ => "UNKNOWN",
+    }
 }
 
 /// A handle for the descriptor `fd` a socket wraps (`new net.Socket({ fd })`): a pipe for a
@@ -1942,23 +2116,7 @@ fn open_fd(rt: &mut Rt, owner: Value, fd: Value) -> PyResult<Value> {
         validate_named(rt, "validateInt32", fd, "fd", &[int_value(0)])?;
     }
     let fd = c_int::try_from(js_to_number(rt, fd)? as i64).unwrap_or(-1);
-    // SAFETY: an all-zero `stat` is valid; fstat fills it.
-    let mut info: libc::stat = unsafe { core::mem::zeroed() };
-    // SAFETY: a live `stat` buffer.
-    let kind = if unsafe { libc::fstat(fd, &raw mut info) } < 0 {
-        "UNKNOWN"
-    } else {
-        match info.st_mode & libc::S_IFMT {
-            libc::S_IFSOCK => {
-                if net_native::endpoint(fd, false).is_ok_and(|(_, _, family)| family == 0) { "PIPE" } else { "TCP" }
-            }
-            libc::S_IFIFO => "PIPE",
-            libc::S_IFREG => "FILE",
-            // SAFETY: plain query.
-            libc::S_IFCHR if unsafe { libc::isatty(fd) } == 1 => "TTY",
-            _ => "UNKNOWN",
-        }
-    };
+    let kind = guess_handle_type(fd);
     if kind != "PIPE" && kind != "TCP" {
         return Err(throw_coded(rt, "ERR_INVALID_FD_TYPE", &format!("Unsupported fd type: {kind}"), Some(&JS_TYPE_ERROR_TYPE)));
     }
@@ -3661,7 +3819,12 @@ type Listened = Result<Value, c_int>;
 fn create_server_handle(rt: &mut Rt, owner: Value, address: Value, port: Value, address_type: i64, fd: Value, flags: i32, backlog: c_int) -> PyResult<Listened> {
     if is_number(fd) && number_of(fd) >= 0.0 {
         let Ok(fd) = c_int::try_from(number_of(fd) as i64) else { return Ok(Err(libc::EINVAL)) };
-        let pipe = net_native::endpoint(fd, false).is_ok_and(|(_, _, family)| family == 0);
+        // Node's `createHandle` takes TCP and pipe descriptors only.
+        let pipe = match guess_handle_type(fd) {
+            "PIPE" => true,
+            "TCP" => false,
+            _ => return Ok(Err(libc::EINVAL)),
+        };
         nonblocking_entry(fd, true);
         // SAFETY: plain syscall on a descriptor the caller owns.
         if unsafe { libc::listen(fd, backlog) } < 0 {
@@ -3815,11 +3978,11 @@ fn accept_connections(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
         }
         let client = new_handle(rt, Value::NONE, handle.pipe, fd)?;
         let key = ONCONNECTION.get(rt)?;
-        if crate::js_runtime::protos::has_own(rt, hv, key)? {
-            let method = get(rt, hv, key)?;
-            call_this(rt, method, hv, &[int_value(0), client])?;
-        } else {
+        let method = get(rt, hv, key)?;
+        if Handle::JS.method("onconnection").is_some_and(|def| super::is_native(method, def)) {
             on_connection(rt, server, client)?;
+        } else {
+            call_this(rt, method, hv, &[int_value(0), client])?;
         }
     }
     Ok(())
@@ -4017,12 +4180,12 @@ pub(super) fn export(vm: &mut VmThread, module: Value) -> PyResult<()> {
     let base = duplex(vm_of(rt))?;
     set_state(rt, &DUPLEX, base);
     let base_prototype = field(rt, base, &PROTOTYPE)?;
-    for (target, key) in [(&DUPLEX_WRITE, &WRITE_PUBLIC), (&DUPLEX_END, &END), (&DUPLEX_PUSH, &PUSH), (&DUPLEX_RESUME, &RESUME)] {
+    for (target, key) in [(&DUPLEX_WRITE, &WRITE_PUBLIC), (&DUPLEX_END, &END), (&DUPLEX_PUSH, &PUSH), (&DUPLEX_RESUME, &RESUME), (&DUPLEX_PAUSE, &PAUSE), (&DUPLEX_READ, &READ)] {
         let method = field(rt, base_prototype, key)?;
         set_state(rt, target, method);
     }
     let prototype = field(rt, socket, &PROTOTYPE)?;
-    for (target, key) in [(&SOCKET_WRITE, &WRITE_PUBLIC), (&SOCKET_WRITE_ONE, &WRITE_METHOD), (&SOCKET_READ, &READ_METHOD)] {
+    for (target, key) in [(&SOCKET_WRITE, &WRITE_PUBLIC), (&SOCKET_WRITE_ONE, &WRITE_METHOD), (&SOCKET_READ, &READ_METHOD), (&SOCKET_RESUME, &RESUME)] {
         let method = field(rt, prototype, key)?;
         set_state(rt, target, method);
     }

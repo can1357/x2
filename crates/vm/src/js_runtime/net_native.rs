@@ -380,6 +380,17 @@ pub(super) fn set_no_delay(fd: c_int, on: bool) -> c_int {
     set_flag(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, c_int::from(on))
 }
 
+/// The `SO_TYPE` of the socket `fd` (`SOCK_STREAM`, `SOCK_DGRAM`, ...), or -1.
+pub(super) fn socket_type(fd: c_int) -> c_int {
+    let mut kind: c_int = -1;
+    let mut length = mem::size_of::<c_int>() as libc::socklen_t;
+    // SAFETY: a live int option buffer.
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&raw mut kind).cast(), &raw mut length) } < 0 {
+        return -1;
+    }
+    kind
+}
+
 /// Sets the type of service of `fd` (`IP_TOS`, else `IPV6_TCLASS`), as Node's
 /// `TCPWrap::SetTypeOfService`: 0 or `-errno`.
 pub(super) fn set_type_of_service(fd: c_int, tos: c_int) -> c_int {

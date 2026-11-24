@@ -139,14 +139,16 @@ impl ServerResponse {
             put(rt, this, &CHUNKED_BY_DEFAULT, boolean(chunked))?;
             put(rt, this, &SHOULD_KEEP_ALIVE, Value::FALSE)?;
         }
-        Ok(())
+        super::start_perf(rt, this, &super::SERVER_STATISTICS, "serverPerfContext", &[req])
     }
 
-    /// `res._finish()`.
+    /// `res._finish()`: the `'http'` entry ends, then everything is handed to the socket.
     #[native(js = "_finish")]
     fn finish(this: This, rt: &mut Rt) -> PyResult<()> {
         static PREFINISH: Key = Key::name("prefinish");
-        emit(rt, this.value(), &PREFINISH, &[]).map(drop)
+        let this = this.value();
+        super::stop_perf(rt, this, &super::SERVER_STATISTICS, "serverResponsePerfDetail", &[this])?;
+        emit(rt, this, &PREFINISH, &[]).map(drop)
     }
 
     /// `res.assignSocket(socket)`.

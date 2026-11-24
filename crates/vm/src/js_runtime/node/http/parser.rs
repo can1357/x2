@@ -71,6 +71,8 @@ enum State {
     BodyEof,
     /// Closed, failed, or switched to another protocol: further input is ignored.
     Dead,
+    /// After a request with `Connection: close`: input other than empty lines is an error.
+    Closed,
 }
 
 /// Node's `HTTPParser`: one message after another from a socket's bytes.
@@ -125,6 +127,7 @@ impl HttpParser {
         let max = if max.is_int() && max.as_int() > 0 { usize::try_from(max.as_int()).unwrap_or(MAX_HEADER_SIZE) } else { MAX_HEADER_SIZE };
         self.reset(response, max, js_truthy(lenient));
         if !connections.is_undefined() && !connections.is_none() {
+            self.message_start.set(super::now_ms());
             self.connections.set(rt, this, connections);
             server::list_push(rt, connections, this.value())?;
         }
@@ -353,6 +356,8 @@ pub(super) fn alloc(rt: &mut Rt, response: bool, max: Value, lenient: bool, conn
     let max = if max.is_int() && max.as_int() > 0 { usize::try_from(max.as_int()).unwrap_or(MAX_HEADER_SIZE) } else { MAX_HEADER_SIZE };
     record.reset(response, max, lenient);
     if !connections.is_undefined() && !connections.is_none() {
+        // A connection that sends nothing still meets the server's timeouts.
+        record.message_start.set(super::now_ms());
         record.connections.set(rt, This::new(parser), connections);
         server::list_push(rt, connections, parser)?;
     }
@@ -390,8 +395,7 @@ pub(super) fn free(rt: &mut Rt, parser: Value) -> PyResult<()> {
         pool = list::from_slice(rt, &[])?;
         vm_of(rt).set_state(&POOL, pool);
     }
-    let max = state_rt(rt, &POOL_MAX);
-    let max = if max.is_int() { usize::try_from(max.as_int()).unwrap_or(0) } else { 1000 };
+    let max = pool_limit(rt);
     let items = crate::js_runtime::js_array(rt, pool).expect("the pool is an array");
     if list::len(items) < max {
         list::append(rt, items, parser)?;
@@ -401,15 +405,28 @@ pub(super) fn free(rt: &mut Rt, parser: Value) -> PyResult<()> {
     Ok(())
 }
 
+/// How many freed parsers the pool keeps (1000 until `setMaxIdleHTTPParsers`).
+pub(super) fn max_idle(rt: &Rt) -> Value {
+    let max = state_rt(rt, &POOL_MAX);
+    if max.is_unbound() { int_value(1000) } else { max }
+}
+
+/// [`max_idle`] as a count; an integer past `usize` keeps every parser.
+fn pool_limit(rt: &Rt) -> usize {
+    let max = max_idle(rt);
+    if max.is_int() { usize::try_from(max.as_int()).unwrap_or(0) } else { usize::MAX }
+}
+
 /// `http.setMaxIdleHTTPParsers(max)`.
 ///
 /// # Errors
 /// None beyond allocation.
 pub(super) fn set_max_idle(rt: &mut Rt, max: Value) -> PyResult<()> {
     vm_of(rt).set_state(&POOL_MAX, max);
+    let limit = pool_limit(rt);
     let pool = state_rt(rt, &POOL);
     if let Some(items) = crate::js_runtime::js_array(rt, pool) {
-        list::truncate(items, list::len(items).min(usize::try_from(max.as_int()).unwrap_or(0)));
+        list::truncate(items, list::len(items).min(limit));
     }
     Ok(())
 }
@@ -448,10 +465,19 @@ struct HeadInfo {
 enum Step<T> {
     /// More bytes are needed.
     Incomplete,
-    /// Malformed input: llhttp's code and reason.
-    Error(&'static str, &'static str),
+    /// Malformed input: llhttp's code and reason, and the offset from the position where
+    /// llhttp stops (`bytesParsed`).
+    Error(&'static str, &'static str, usize),
     /// A complete item.
     Done(T),
+}
+
+impl<T> Step<T> {
+    /// The step of a malformed head.
+    fn fault((error, offset): parse::Fault) -> Self {
+        let (code, reason) = error.describe();
+        Self::Error(code, reason, offset)
+    }
 }
 
 /// Reads a head from `bytes`, its strings made as the bytes are lent.
@@ -459,10 +485,7 @@ fn read_head(rt: &mut Rt, bytes: &[u8], response: bool, max: usize, lenient: boo
     let head = match parse::parse_head(bytes, response, max, lenient) {
         Ok(Some(head)) => head,
         Ok(None) => return Ok(Step::Incomplete),
-        Err(error) => {
-            let (code, reason) = error.describe();
-            return Ok(Step::Error(code, reason));
-        }
+        Err(fault) => return Ok(Step::fault(fault)),
     };
     let mut method = Value::UNDEFINED;
     let mut connect = false;
@@ -470,25 +493,22 @@ fn read_head(rt: &mut Rt, bytes: &[u8], response: bool, max: usize, lenient: boo
         objects::string::from_latin1(rt, &bytes[head.first.0..head.first.1])?
     } else {
         let token = &bytes[head.first.0..head.first.1];
-        let Some(known) = parse::METHODS.iter().find(|known| known.as_bytes() == token) else {
-            let (code, reason) = HeadError::Method.describe();
-            return Ok(Step::Error(code, reason));
-        };
+        let known = parse::METHODS.iter().find(|known| known.as_bytes() == token).expect("parse_head checks the method");
         connect = *known == "CONNECT";
         method = name(rt, known)?;
         objects::string::from_latin1(rt, &bytes[head.second.0..head.second.1])?
     };
     let raw = list::with_capacity(rt, 2 * head.fields().count())?;
     let mut framing = Framing::default();
-    for &((a, b), (c, d)) in head.fields() {
-        let (field, value) = (&bytes[a..b], &bytes[c..d]);
-        if let Err(error) = framing.field(field, value, lenient) {
-            let (code, reason) = error.describe();
-            return Ok(Step::Error(code, reason));
+    for &field in head.fields() {
+        if let Err(fault) = framing.field(bytes, field, lenient) {
+            return Ok(Step::fault(fault));
         }
+        let ((a, b), (c, d)) = field;
+        let (name, value) = (&bytes[a..b], &bytes[c..d]);
         // SAFETY: the token predicate accepted every byte of the field name.
-        let field = unsafe { objects::string::from_ascii_unchecked(rt, field)? };
-        list::append(rt, raw, field)?;
+        let name = unsafe { objects::string::from_ascii_unchecked(rt, name)? };
+        list::append(rt, raw, name)?;
         let value = if value.iter().any(|&byte| byte == b'\n' || byte == b'\r') {
             objects::string::from_latin1(rt, &unfold(value))?
         } else {
@@ -496,13 +516,10 @@ fn read_head(rt: &mut Rt, bytes: &[u8], response: bool, max: usize, lenient: boo
         };
         list::append(rt, raw, value)?;
     }
-    let flags = match framing.finish(&head, response, lenient) {
-        Ok(flags) => flags,
-        Err(error) => {
-            let (code, reason) = error.describe();
-            return Ok(Step::Error(code, reason));
-        }
-    };
+    let mut flags = framing.finish(&head, response, lenient);
+    if connect {
+        flags &= !parse::INVALID_TRANSFER;
+    }
     Ok(Step::Done(HeadInfo {
         size: head.body,
         major: head.major,
@@ -527,18 +544,15 @@ enum Trailer {
 
 /// Reads a trailer line from `bytes`, with the rules of header lines.
 fn read_trailer(rt: &mut Rt, bytes: &[u8], max: usize, lenient: bool) -> PyResult<Step<Trailer>> {
-    let error = |error: HeadError| -> PyResult<Step<Trailer>> {
-        let (code, reason) = error.describe();
-        Ok(Step::Error(code, reason))
-    };
-    let incomplete = || -> PyResult<Step<Trailer>> { if bytes.len() > max { error(HeadError::Overflow) } else { Ok(Step::Incomplete) } };
+    let error = |error: HeadError, offset: usize| -> PyResult<Step<Trailer>> { Ok(Step::fault((error, offset))) };
+    let incomplete = || -> PyResult<Step<Trailer>> { if bytes.len() > max { error(HeadError::Overflow, bytes.len()) } else { Ok(Step::Incomplete) } };
     match (bytes.first(), bytes.get(1)) {
         (None, _) | (Some(b'\r'), None) => return incomplete(),
         (Some(b'\r'), Some(b'\n')) => return Ok(Step::Done(Trailer::End(2))),
         (Some(b'\r' | b'\n'), _) if lenient => return Ok(Step::Done(Trailer::End(1))),
-        (Some(b'\r'), _) => return error(HeadError::HeadersLf),
-        (Some(b'\n'), _) => return error(HeadError::FieldChar),
-        (Some(b' ' | b'\t'), _) => return error(HeadError::Fold),
+        (Some(b'\r'), _) => return error(HeadError::HeadersLf, 1),
+        (Some(b'\n'), _) => return error(HeadError::FieldChar, 1),
+        (Some(b' ' | b'\t'), _) => return error(HeadError::Fold, 0),
         _ => {}
     }
     let colon = bytes.iter().position(|&byte| !parse::is_token(byte)).unwrap_or(bytes.len());
@@ -546,7 +560,7 @@ fn read_trailer(rt: &mut Rt, bytes: &[u8], max: usize, lenient: bool) -> PyResul
         return incomplete();
     }
     if colon == 0 || bytes[colon] != b':' {
-        return error(HeadError::HeaderToken);
+        return error(HeadError::HeaderToken, colon);
     }
     let Some(offset) = bytes[colon..].iter().position(|&byte| byte == b'\r' || byte == b'\n') else {
         return incomplete();
@@ -556,12 +570,20 @@ fn read_trailer(rt: &mut Rt, bytes: &[u8], max: usize, lenient: bool) -> PyResul
         (b'\r', None) => return incomplete(),
         (b'\r', Some(b'\n')) => end + 2,
         (_, _) if lenient => end + 1,
-        (b'\n', _) => return error(HeadError::ValueCr),
-        _ => return error(HeadError::ValueLf),
+        (b'\n', _) => return error(HeadError::ValueCr, end),
+        _ => return error(HeadError::ValueLf, end + 1),
     };
+    if !lenient && let Some(bad) = bytes[colon + 1..end].iter().position(|&byte| !parse::is_text(byte)) {
+        return error(HeadError::HeaderValue, colon + 1 + bad);
+    }
     let value = bytes[colon + 1..end].trim_ascii();
-    if !lenient && !value.iter().all(|&byte| parse::is_text(byte)) {
-        return error(HeadError::HeaderValue);
+    // The trailers of a chunked message cannot reframe it.
+    let name = &bytes[..colon];
+    if !lenient && name.eq_ignore_ascii_case(b"content-length") {
+        return error(HeadError::LengthWithTransfer, colon + 1);
+    }
+    if !lenient && name.eq_ignore_ascii_case(b"transfer-encoding") && !value.is_empty() {
+        return error(HeadError::TransferValue, colon + 2);
     }
     // SAFETY: the token predicate accepted every byte of the field name.
     let field = unsafe { objects::string::from_ascii_unchecked(rt, &bytes[..colon])? };
@@ -643,11 +665,15 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                         parser.pending.set(rt, owner, rest);
                         return Ok(Ok(chunk_length));
                     }
-                    Step::Error(code, reason) => return parse_error(rt, parser, code, reason, parsed(at)).map(Err),
+                    Step::Error(code, reason, offset) => return parse_error(rt, parser, code, reason, parsed(at + offset)).map(Err),
                     Step::Done(head) => head,
                 };
                 at += head.size;
                 let stop = headers_complete(rt, this, parser, &head)?;
+                if head.flags & parse::INVALID_TRANSFER != 0 && parser.live(epoch) {
+                    let (code, reason) = HeadError::TransferEncoding.describe();
+                    return parse_error(rt, parser, code, reason, parsed(at - 1)).map(Err);
+                }
                 if stop && parser.epoch.get() == epoch {
                     parser.set_state(State::Dead);
                     return Ok(Ok(parsed(at)));
@@ -678,9 +704,9 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                     Ok(match parse::chunk_line(&bytes[at.min(bytes.len())..], lenient) {
                         Ok(Some(line)) => Step::Done(line),
                         Ok(None) => Step::Incomplete,
-                        Err(error) => {
+                        Err((error, offset)) => {
                             let (code, reason) = ChunkError::describe(error);
-                            Step::Error(code, reason)
+                            Step::Error(code, reason, offset)
                         }
                     })
                 })?;
@@ -690,7 +716,7 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                         parser.pending.set(rt, owner, rest);
                         return Ok(Ok(chunk_length));
                     }
-                    Step::Error(code, reason) => return parse_error(rt, parser, code, reason, parsed(at)).map(Err),
+                    Step::Error(code, reason, offset) => return parse_error(rt, parser, code, reason, parsed(at + offset)).map(Err),
                     Step::Done((size, chunk)) => {
                         at += size;
                         if chunk == 0 {
@@ -709,8 +735,8 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                         [b'\r', b'\n', ..] => Step::Done(2),
                         [b'\r' | b'\n', ..] if lenient => Step::Done(1),
                         _ if lenient => Step::Done(0),
-                        [b'\n', ..] => Step::Error("HPE_CR_EXPECTED", "Missing expected CR after chunk data"),
-                        _ => Step::Error("HPE_STRICT", "Expected LF after chunk data"),
+                        [b'\n', ..] => Step::Error("HPE_CR_EXPECTED", "Missing expected CR after chunk data", 1),
+                        _ => Step::Error("HPE_STRICT", "Expected LF after chunk data", 0),
                     })
                 })?;
                 match step {
@@ -719,7 +745,7 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                         parser.pending.set(rt, owner, rest);
                         return Ok(Ok(chunk_length));
                     }
-                    Step::Error(code, reason) => return parse_error(rt, parser, code, reason, parsed(at)).map(Err),
+                    Step::Error(code, reason, offset) => return parse_error(rt, parser, code, reason, parsed(at + offset)).map(Err),
                     Step::Done(size) => {
                         at += size;
                         parser.set_state(State::ChunkSize);
@@ -735,7 +761,7 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                         parser.pending.set(rt, owner, rest);
                         return Ok(Ok(chunk_length));
                     }
-                    Step::Error(code, reason) => return parse_error(rt, parser, code, reason, parsed(at)).map(Err),
+                    Step::Error(code, reason, offset) => return parse_error(rt, parser, code, reason, parsed(at + offset)).map(Err),
                     Step::Done(Trailer::End(size)) => {
                         at += size;
                         parser.set_state(State::Head);
@@ -764,6 +790,14 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                 on_body(rt, parser, piece)?;
                 if !parser.live(epoch) {
                     return Ok(Ok(chunk_length));
+                }
+            }
+            State::Closed => {
+                at = with_source(rt, data, |_, bytes| {
+                    Ok(bytes.iter().skip(at).position(|&byte| !matches!(byte, b'\r' | b'\n')).map_or(bytes.len(), |n| at + n))
+                })?;
+                if at < length {
+                    return parse_error(rt, parser, "HPE_CLOSED_CONNECTION", "Data after `Connection: close`", parsed(at + 1)).map(Err);
                 }
             }
             State::Dead => break,
@@ -842,6 +876,10 @@ fn headers_complete(rt: &mut Rt, this: Value, parser: &HttpParser, head: &HeadIn
     if action == UPGRADE {
         parser.upgrade.set(true);
     }
+    if head.flags & parse::INVALID_TRANSFER != 0 {
+        // `execute` fails the message before any body.
+        return Ok(false);
+    }
     let upgrade = parser.upgrade.get();
     let skip = action != BODY || (response && head.flags & BODYLESS != 0);
     let has_body = head.flags & CHUNKED != 0 || head.length.is_some_and(|length| length > 0.0);
@@ -859,6 +897,8 @@ fn headers_complete(rt: &mut Rt, this: Value, parser: &HttpParser, head: &HeadIn
     } else if let Some(length) = head.length.filter(|&length| length > 0.0) {
         parser.set_state(State::BodyLength);
         parser.remaining.set(length as u64);
+    } else if head.flags & parse::UNFRAMED != 0 {
+        parser.set_state(State::BodyEof);
     } else if head.length.is_some() || !response {
         parser.set_state(State::Head);
         return message_complete(rt, parser);
@@ -891,6 +931,8 @@ fn message_complete(rt: &mut Rt, parser: &HttpParser) -> PyResult<bool> {
     let stop = parser.upgrade.get();
     if stop || (!parser.keep_alive.get() && parser.response.get()) {
         parser.set_state(State::Dead);
+    } else if !parser.keep_alive.get() && !parser.lenient.get() {
+        parser.set_state(State::Closed);
     }
     let trailers = parser.trailers.get();
     parser.trailers.set_immediate(Value::UNDEFINED);
@@ -923,7 +965,7 @@ pub(super) fn finish(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
             message_complete(rt, parser)?;
             false
         }
-        State::Dead => false,
+        State::Dead | State::Closed => false,
         State::Head => {
             let pending = parser.pending.get();
             !pending.is_none() && !pending.is_undefined() && byte_length(rt, pending)? > 0

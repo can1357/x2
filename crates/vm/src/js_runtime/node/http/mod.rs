@@ -82,6 +82,10 @@ static WRITABLE_STATE: Key = Key::name("_writableState");
 static HAD_ERROR: Key = Key::name("_hadError");
 static CLOSED: Key = Key::name("_closed");
 static NEED_DRAIN: Key = Key::symbol("kNeedDrain");
+/// Where a request's `'http'` performance entry waits for its response.
+static CLIENT_STATISTICS: Key = Key::symbol("ClientRequestStatistics");
+/// Where a server response's `'http'` performance entry waits for its end.
+static SERVER_STATISTICS: Key = Key::symbol("ServerResponseStatistics");
 static OUT_HEADERS: Key = Key::symbol("kOutHeaders");
 static SKIP_PENDING_DATA: Key = Key::symbol("SkipPendingData");
 static INCOMING_MESSAGE_KEY: Key = Key::symbol("IncomingMessage");
@@ -156,6 +160,39 @@ fn throw_http(rt: &mut Rt, code: &'static str, args: &[Value]) -> Raised {
 /// Loading `internal:http`; what the helper throws.
 fn helper(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<Value> {
     crate::js_runtime::node::call_export(rt, "internal:http", name, args)
+}
+
+/// Whether a `PerformanceObserver` watches `'http'` entries: `node:perf_hooks`'
+/// `hasObserver`, once something loaded the module (no observer exists before).
+fn http_observed(rt: &mut Rt) -> PyResult<bool> {
+    if crate::js_runtime::library::loaded(vm_of(rt), "node:perf_hooks")?.is_none() {
+        return Ok(false);
+    }
+    let http = crate::js_runtime::name(rt, "http")?;
+    let observed = crate::js_runtime::node::call_export(rt, "node:perf_hooks", "hasObserver", &[http])?;
+    Ok(crate::js_runtime::js_truthy(observed))
+}
+
+/// Node's `startPerf(target, key, context)` with the context the `internal:http` helper
+/// `maker` builds from `args`, when an observer watches `'http'` entries.
+fn start_perf(rt: &mut Rt, target: Value, key: &'static Key, maker: &'static str, args: &[Value]) -> PyResult<()> {
+    if !http_observed(rt)? {
+        return Ok(());
+    }
+    let context = helper(rt, maker, args)?;
+    let key = key.get(rt)?;
+    crate::js_runtime::node::call_export(rt, "node:perf_hooks", "startPerf", &[target, key, context]).map(drop)
+}
+
+/// Node's `stopPerf(target, key, { detail: { res } })` for an entry `start_perf` began, with
+/// the `res` detail the `internal:http` helper `maker` builds from `args`.
+fn stop_perf(rt: &mut Rt, target: Value, key: &'static Key, maker: &'static str, args: &[Value]) -> PyResult<()> {
+    if !truthy(rt, target, key)? || !http_observed(rt)? {
+        return Ok(());
+    }
+    let context = helper(rt, maker, args)?;
+    let key = key.get(rt)?;
+    crate::js_runtime::node::call_export(rt, "node:perf_hooks", "stopPerf", &[target, key, context]).map(drop)
 }
 
 /// `target.emit(event, ...args)`; whether it had listeners.
@@ -612,8 +649,14 @@ fn http_server_pre_close(rt: &mut Rt, server: Value) -> PyResult<()> {
     server::pre_close(rt, server)
 }
 
+/// `parsers.max` of `_http_common`: how many freed parsers the pool keeps.
+#[native(js = "maxIdleHTTPParsers")]
+fn max_idle_http_parsers(rt: &mut Rt) -> Value {
+    parser::max_idle(rt)
+}
+
 /// The natives `internal:node/http` exports by name.
-static FUNCTIONS: [MethodDef; 9] = [
+static FUNCTIONS: [MethodDef; 10] = [
     validate_header_name::JS,
     validate_header_value::JS,
     check_is_http_token::JS,
@@ -623,6 +666,7 @@ static FUNCTIONS: [MethodDef; 9] = [
     request::JS,
     get_request::JS,
     http_server_pre_close::JS,
+    max_idle_http_parsers::JS,
 ];
 
 /// A native function that takes its receiver (`this`) first: a listener Node defines as a
@@ -890,6 +934,7 @@ pub(super) fn export(vm: &mut VmThread, module: Value) -> PyResult<()> {
         ("kSkipPendingData", &SKIP_PENDING_DATA),
         ("kConnections", &server::CONNECTIONS),
         ("kConnectionsCheckingInterval", &server::CHECKING_INTERVAL),
+        ("kHighWaterMark", &outgoing::HIGH_WATER_MARK_KEY),
     ] {
         let symbol = key.get(rt)?;
         super::export(rt, module, name, symbol)?;

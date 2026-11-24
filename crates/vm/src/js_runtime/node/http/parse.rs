@@ -53,6 +53,9 @@ pub(super) enum HeadError {
 }
 
 type Field = ((usize, usize), (usize, usize));
+
+/// A malformed head, and the offset in the parsed bytes where llhttp stops (`bytesParsed`).
+pub(super) type Fault = (HeadError, usize);
 const INLINE_HEADER_FIELDS: usize = 4;
 
 /// A parsed head: offsets into the parsed slice.
@@ -191,6 +194,12 @@ pub(super) const UPGRADE: u8 = 4;
 pub(super) const HOST: u8 = 8;
 pub(super) const EXPECT: u8 = 16;
 pub(super) const BODYLESS: u8 = 32;
+/// A request whose `Transfer-Encoding` does not end in `chunked`: llhttp fails it after
+/// the head's callback.
+pub(super) const INVALID_TRANSFER: u8 = 64;
+/// A lenient request whose `Transfer-Encoding` does not end in `chunked`: its body ends with
+/// the connection.
+pub(super) const UNFRAMED: u8 = 128;
 
 #[derive(Default)]
 pub(super) struct Framing {
@@ -206,7 +215,11 @@ pub(super) struct Framing {
 
 impl Framing {
     /// Interpret all fields, including those beyond the user-visible header-pair limit.
-    pub(super) fn field(&mut self, name: &[u8], value: &[u8], lenient: bool) -> Result<(), HeadError> {
+    pub(super) fn field(&mut self, bytes: &[u8], field: Field, lenient: bool) -> Result<(), Fault> {
+        let ((name_start, name_end), (value_start, value_end)) = field;
+        let (name, value) = (&bytes[name_start..name_end], &bytes[value_start..value_end]);
+        // llhttp checks a field against the framing so far at the byte after its colon.
+        let after_colon = name_end + 1;
         match name.len() {
             4 if name.eq_ignore_ascii_case(b"host") => self.flags |= HOST,
             6 if name.eq_ignore_ascii_case(b"expect") => self.flags |= EXPECT,
@@ -223,26 +236,41 @@ impl Framing {
                 }
             }
             14 if name.eq_ignore_ascii_case(b"content-length") => {
-                if value.is_empty() { return Err(HeadError::EmptyLength); }
-                if self.transfer && !lenient { return Err(HeadError::LengthWithTransfer); }
+                if value.is_empty() { return Err((HeadError::EmptyLength, value_start + 2)); }
+                if self.transfer && !lenient { return Err((HeadError::LengthWithTransfer, after_colon)); }
                 let mut length = 0_u64;
-                for &digit in value {
-                    if !digit.is_ascii_digit() { return Err(HeadError::ContentLength); }
+                for (index, &digit) in value.iter().enumerate() {
+                    if !digit.is_ascii_digit() {
+                        let blanks = value[index..].iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+                        return Err((HeadError::ContentLength, value_start + index + blanks));
+                    }
                     length = length
                         .checked_mul(10)
                         .and_then(|length| length.checked_add(u64::from(digit - b'0')))
-                        .ok_or(HeadError::LengthOverflow)?;
+                        .ok_or((HeadError::LengthOverflow, value_start + index + 1))?;
                 }
                 if self.length.replace(length as f64).is_some() {
-                    return Err(HeadError::DuplicateLength);
+                    return Err((HeadError::DuplicateLength, value_start));
                 }
             }
             17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
-                if self.length.is_some() && !lenient { return Err(HeadError::TransferWithLength); }
+                if self.length.is_some() && !lenient { return Err((HeadError::TransferWithLength, after_colon)); }
+                // llhttp notes the field once a value byte arrives: an empty one is absent.
+                if value.is_empty() { return Ok(()); }
                 self.transfer = true;
-                for token in value.split(|&b| b == b',').map(trim_token).filter(|token| !token.is_empty()) {
-                    if self.chunked && !lenient { return Err(HeadError::TransferValue); }
-                    self.chunked = token.eq_ignore_ascii_case(b"chunked");
+                let mut start = value_start;
+                let mut here = false;
+                for segment in value.split(|&b| b == b',') {
+                    let token = trim_token(segment);
+                    if !token.is_empty() {
+                        if self.chunked && !lenient {
+                            let at = if here { start } else { value_start + 1 };
+                            return Err((HeadError::TransferValue, at));
+                        }
+                        self.chunked = token.eq_ignore_ascii_case(b"chunked");
+                        here = true;
+                    }
+                    start += segment.len() + 1;
                 }
             }
             _ => {}
@@ -250,20 +278,22 @@ impl Framing {
         Ok(())
     }
 
-    pub(super) fn finish(&self, head: &Head, response: bool, lenient: bool) -> Result<u8, HeadError> {
-        if !response && self.transfer && !self.chunked && !lenient {
-            return Err(HeadError::TransferEncoding);
-        }
+    pub(super) fn finish(&self, head: &Head, response: bool, lenient: bool) -> u8 {
         let mut flags = self.flags;
+        // An upgrade ends at its head before llhttp looks at `Transfer-Encoding`.
+        let upgrade = self.connection_upgrade && self.upgrade;
+        if !response && self.transfer && !self.chunked && !upgrade {
+            flags |= if lenient { UNFRAMED } else { INVALID_TRANSFER };
+        }
         if self.chunked { flags |= CHUNKED; }
-        if self.connection_upgrade && self.upgrade { flags |= UPGRADE; }
+        if upgrade { flags |= UPGRADE; }
         let bodyless = response && (matches!(head.status, 204 | 304) || (100..200).contains(&head.status));
         if bodyless { flags |= BODYLESS; }
         let eof_body = response && !bodyless && !self.chunked && self.length.is_none();
         if !eof_body && !self.close && ((head.major, head.minor) >= (1, 1) || self.keep_alive) {
             flags |= KEEP_ALIVE;
         }
-        Ok(flags)
+        flags
     }
 }
 
@@ -323,24 +353,40 @@ fn version(text: &[u8], lenient: bool) -> Result<(u8, u8), HeadError> {
 }
 
 /// Parses the head at the start of `bytes`: `Ok(None)` until it is complete.
-pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool) -> Result<Option<Head>, HeadError> {
+pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool) -> Result<Option<Head>, Fault> {
     let mut at = 0;
     while at < bytes.len() && (bytes[at] == b'\r' || bytes[at] == b'\n') {
         at += 1;
     }
-    let incomplete = |at: usize| if bytes.len() - at > max { Err(HeadError::Overflow) } else { Ok(None) };
+    let incomplete = |at: usize| if bytes.len() - at > max { Err((HeadError::Overflow, bytes.len())) } else { Ok(None) };
     let origin = at;
+    // llhttp fails at the first byte that cannot begin the start line, complete or not.
+    if response {
+        let seen = &bytes[at..bytes.len().min(at + 5)];
+        if let Some(bad) = seen.iter().zip(b"HTTP/").position(|(a, b)| a != b) {
+            return Err((HeadError::Constant, at + bad));
+        }
+    } else {
+        let seen = &bytes[at..];
+        let token = seen.iter().position(|&b| !is_token(b)).unwrap_or(seen.len());
+        if !METHODS.iter().any(|known| known.as_bytes().starts_with(&seen[..token])) {
+            request_line(seen, lenient).map_err(|(error, offset)| (error, at + offset))?;
+        }
+    }
     let (end, mut next) = match line_end(bytes, at, lenient) {
         LineEnd::Incomplete => return incomplete(origin),
         LineEnd::End(end, next) => (end, next),
         LineEnd::BareLf | LineEnd::LoneCr if !response => {
             // The request line is checked up to the version, which then wants its CRLF.
             let at_lf = bytes[at..].iter().position(|&b| b == b'\r' || b == b'\n').map_or(bytes.len(), |n| at + n);
-            request_line(&bytes[at..at_lf], lenient)?;
-            return Err(HeadError::VersionEnd);
+            request_line(&bytes[at..at_lf], lenient).map_err(|(error, offset)| (error, at + offset))?;
+            return Err((HeadError::VersionEnd, at_lf + 1));
         }
-        LineEnd::BareLf => return Err(HeadError::StatusCr),
-        LineEnd::LoneCr => return Err(HeadError::StatusLf),
+        LineEnd::BareLf | LineEnd::LoneCr => {
+            let at_lf = bytes[at..].iter().position(|&b| b == b'\r' || b == b'\n').map_or(bytes.len(), |n| at + n);
+            let error = if bytes[at_lf] == b'\n' { HeadError::StatusCr } else { HeadError::StatusLf };
+            return Err((error, at_lf + 1));
+        }
     };
     let start = &bytes[at..end];
     let mut head = Head {
@@ -348,28 +394,28 @@ pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool
         inline_fields: [((0, 0), (0, 0)); INLINE_HEADER_FIELDS], inline_len: 0, overflow: Vec::new(),
     };
     if response {
-        let (major, minor) = version(start, lenient).map_err(|_| HeadError::Version)?;
+        let (major, minor) = version(start, lenient).map_err(|_| (HeadError::Version, at + 8))?;
         head.major = major;
         head.minor = minor;
         let rest = &start[8.min(start.len())..];
-        let [b' ', rest @ ..] = rest else { return Err(HeadError::Version) };
+        let [b' ', rest @ ..] = rest else { return Err((HeadError::Version, at + 8)) };
         let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
         if digits < 3 {
-            return Err(HeadError::Status);
+            return Err((HeadError::Status, at + 9 + digits));
         }
         let tail = &rest[3..];
         if tail.first().is_some_and(|&t| t != b' ') {
-            return Err(HeadError::ResponseStatus);
+            return Err((HeadError::ResponseStatus, at + 12));
         }
-        let [a, b, c, ..] = *rest else { return Err(HeadError::Status) };
+        let [a, b, c, ..] = *rest else { return Err((HeadError::Status, at + 9)) };
         head.status = u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
         if head.status < 100 {
-            return Err(HeadError::Status);
+            return Err((HeadError::Status, at + 12));
         }
         let reason_start = at + 12 + usize::from(!tail.is_empty());
         head.first = (reason_start, end);
     } else {
-        let (method_end, target_end, major, minor) = request_line(start, lenient)?;
+        let (method_end, target_end, major, minor) = request_line(start, lenient).map_err(|(error, offset)| (error, at + offset))?;
         head.major = major;
         head.minor = minor;
         head.first = (at, at + method_end);
@@ -377,7 +423,7 @@ pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool
     }
     loop {
         if next - origin > max {
-            return Err(HeadError::Overflow);
+            return Err((HeadError::Overflow, next));
         }
         let Some(&first) = bytes.get(next) else { return incomplete(origin) };
         match first {
@@ -391,23 +437,23 @@ pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool
                     head.body = next + 1;
                     return Ok(Some(head));
                 }
-                Some(_) => return Err(HeadError::HeadersLf),
+                Some(_) => return Err((HeadError::HeadersLf, next + 1)),
             },
             b'\n' if lenient => {
                 head.body = next + 1;
                 return Ok(Some(head));
             }
-            b'\n' => return Err(HeadError::FieldChar),
+            b'\n' => return Err((HeadError::FieldChar, next + 1)),
             b' ' | b'\t' => {
                 // An obsolete line folding: the lenient mode continues the last value.
                 if !lenient {
-                    return Err(HeadError::Fold);
+                    return Err((HeadError::Fold, next));
                 }
                 let (end, after) = match line_end(bytes, next, lenient) {
                     LineEnd::End(end, after) => (end, after),
                     _ => return incomplete(origin),
                 };
-                let Some(last) = head.last_field() else { return Err(HeadError::HeaderToken) };
+                let Some(last) = head.last_field() else { return Err((HeadError::HeaderToken, next)) };
                 let content = &bytes[next..end];
                 let leading = content.len() - content.trim_ascii_start().len();
                 if leading < content.len() {
@@ -426,7 +472,7 @@ pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool
             return incomplete(origin);
         }
         if colon == next || bytes[colon] != b':' {
-            return Err(HeadError::HeaderToken);
+            return Err((HeadError::HeaderToken, colon));
         }
         let mut value_start = colon + 1;
         while value_start < bytes.len() && (bytes[value_start] == b' ' || bytes[value_start] == b'\t') {
@@ -435,11 +481,13 @@ pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool
         let (mut value_end, after) = match line_end(bytes, value_start, lenient) {
             LineEnd::Incomplete => return incomplete(origin),
             LineEnd::End(end, after) => (end, after),
-            LineEnd::BareLf => return Err(HeadError::ValueCr),
-            LineEnd::LoneCr => return Err(HeadError::ValueLf),
+            LineEnd::BareLf | LineEnd::LoneCr => {
+                let at = bytes[value_start..].iter().position(|&b| b == b'\r' || b == b'\n').map_or(bytes.len(), |n| value_start + n);
+                return Err(if bytes[at] == b'\n' { (HeadError::ValueCr, at) } else { (HeadError::ValueLf, at + 1) });
+            }
         };
-        if !lenient && !bytes[value_start..value_end].iter().all(|&byte| is_text(byte)) {
-            return Err(HeadError::HeaderValue);
+        if !lenient && let Some(bad) = bytes[value_start..value_end].iter().position(|&byte| !is_text(byte)) {
+            return Err((HeadError::HeaderValue, value_start + bad));
         }
         while value_end > value_start && (bytes[value_end - 1] == b' ' || bytes[value_end - 1] == b'\t') {
             value_end -= 1;
@@ -451,25 +499,37 @@ pub(super) fn parse_head(bytes: &[u8], response: bool, max: usize, lenient: bool
 
 /// The request line without its line end: the method's end, the target's end, and the
 /// version.
-fn request_line(start: &[u8], lenient: bool) -> Result<(usize, usize, u8, u8), HeadError> {
+fn request_line(start: &[u8], lenient: bool) -> Result<(usize, usize, u8, u8), Fault> {
     let method_end = start.iter().position(|&b| !is_token(b)).unwrap_or(start.len());
-    let known = METHODS.iter().any(|known| known.as_bytes() == &start[..method_end]);
-    if !known {
-        return Err(HeadError::Method);
+    let method = &start[..method_end];
+    if !METHODS.iter().any(|known| known.as_bytes() == method) {
+        // llhttp matches methods byte by byte; an unknown leading capital still counts.
+        let matched = METHODS
+            .iter()
+            .map(|known| known.bytes().zip(method).take_while(|(a, b)| a == *b).count())
+            .max()
+            .unwrap_or(0);
+        let leading = usize::from(start.first().is_some_and(u8::is_ascii_uppercase));
+        return Err((HeadError::Method, matched.max(leading)));
     }
     if start.get(method_end) != Some(&b' ') {
-        return Err(HeadError::MethodSpace);
+        return Err((HeadError::MethodSpace, method_end));
     }
     let target_start = method_end + 1;
     let target_end = start[target_start..].iter().position(|&b| b == b' ').map_or(start.len(), |n| target_start + n);
-    let target = &start[target_start..target_end];
-    if target.is_empty() || !target.iter().all(|&b| b > 0x20 && b != 0x7F) {
-        return Err(HeadError::Url);
+    if target_end == target_start {
+        return Err((HeadError::Url, target_start));
+    }
+    if let Some(bad) = start[target_start..target_end].iter().position(|&b| b <= 0x20 || b == 0x7F) {
+        return Err((HeadError::Url, target_start + bad + 1));
     }
     let rest = start.get(target_end + 1..).unwrap_or_default();
-    let (major, minor) = version(rest, lenient)?;
+    let (major, minor) = version(rest, lenient).map_err(|error| {
+        let offset = if error == HeadError::Constant { 0 } else { 8 };
+        (error, target_end + 1 + offset)
+    })?;
     if rest.len() != 8 {
-        return Err(HeadError::VersionEnd);
+        return Err((HeadError::VersionEnd, target_end + 9));
     }
     Ok((method_end, target_end, major, minor))
 }
@@ -539,9 +599,9 @@ pub(super) fn has_invalid_header_char(text: Gc<Str>) -> bool {
 /// The most chunk-extension bytes (names and values) Node accepts per chunk.
 const MAX_CHUNK_EXTENSIONS: usize = 16 * 1024;
 
-/// A chunk-size line, without the body: the bytes it took and the size. Keep the length
-/// exact in a JS Number.
-pub(super) fn chunk_line(bytes: &[u8], lenient: bool) -> Result<Option<(usize, u64)>, ChunkError> {
+/// A chunk-size line, without the body: the bytes it took and the size, or the error and
+/// the offset where llhttp stops. Keep the length exact in a JS Number.
+pub(super) fn chunk_line(bytes: &[u8], lenient: bool) -> Result<Option<(usize, u64)>, (ChunkError, usize)> {
     let mut size = 0u64;
     let mut digits = 0;
     while let Some(&byte) = bytes.get(digits) {
@@ -552,11 +612,11 @@ pub(super) fn chunk_line(bytes: &[u8], lenient: bool) -> Result<Option<(usize, u
             _ => break,
         };
         size = size * 16 + u64::from(value);
-        if size >= 1 << 53 { return Err(ChunkError::Overflow); }
+        if size >= 1 << 53 { return Err((ChunkError::Overflow, digits + 1)); }
         digits += 1;
     }
     if digits == bytes.len() { return Ok(None); }
-    if digits == 0 { return Err(ChunkError::Size); }
+    if digits == 0 { return Err((ChunkError::Size, 1)); }
     let mut at = digits;
     if lenient {
         while matches!(bytes.get(at), Some(b' ' | b'\t')) { at += 1; }
@@ -564,7 +624,7 @@ pub(super) fn chunk_line(bytes: &[u8], lenient: bool) -> Result<Option<(usize, u
     if bytes.get(at) == Some(&b';') {
         let end = bytes[at..].iter().position(|&b| b == b'\r' || b == b'\n').map_or(bytes.len(), |n| at + n);
         let extensions = bytes[at..end].iter().filter(|&&b| !matches!(b, b';' | b'=' | b'"')).count();
-        if extensions > MAX_CHUNK_EXTENSIONS { return Err(ChunkError::Extensions); }
+        if extensions > MAX_CHUNK_EXTENSIONS { return Err((ChunkError::Extensions, end + 1)); }
         at = end;
     }
     match (bytes.get(at), bytes.get(at + 1)) {
@@ -572,9 +632,9 @@ pub(super) fn chunk_line(bytes: &[u8], lenient: bool) -> Result<Option<(usize, u
         (Some(b'\r'), Some(b'\n')) => Ok(Some((at + 2, size))),
         (Some(b'\n'), _) if lenient => Ok(Some((at + 1, size))),
         (Some(b'\r'), Some(_)) if lenient => Ok(Some((at + 1, size))),
-        (Some(b'\n'), _) => Err(ChunkError::Cr),
-        (Some(b'\r'), Some(_)) => Err(ChunkError::LineEnd),
-        (Some(_), _) => Err(ChunkError::Size),
+        (Some(b'\n'), _) => Err((ChunkError::Cr, at + 1)),
+        (Some(b'\r'), Some(_)) => Err((ChunkError::LineEnd, at + 1)),
+        (Some(_), _) => Err((ChunkError::Size, at + 1)),
     }
 }
 
@@ -599,7 +659,7 @@ mod tests {
         assert_eq!(text(bytes, value), b"text/plain");
         assert_eq!(&bytes[head.body..], b"body");
         assert_eq!(parse_head(b"GET / HTTP/1.1\r\nHost: x\r\n", false, 16384, false), Ok(None));
-        assert_eq!(parse_head(b"GET / HTTP/1.0\nA: b\n\n", false, 16384, false), Err(HeadError::VersionEnd));
+        assert_eq!(parse_head(b"GET / HTTP/1.0\nA: b\n\n", false, 16384, false).map_err(|(error, _)| error), Err(HeadError::VersionEnd));
         assert_eq!(parse_head(b"GET / HTTP/1.0\nA: b\n\n", false, 16384, true).expect("bare LF").expect("complete").minor, 0);
     }
 
@@ -608,14 +668,14 @@ mod tests {
         assert_eq!(chunk_line(b"A;ext=val\r", false), Ok(None));
         assert_eq!(chunk_line(b"A;ext=val\r\nbody", false), Ok(Some((11, 10))));
         assert_eq!(chunk_line(b"1fffffffffffff\r\n", false), Ok(Some((16, (1 << 53) - 1))));
-        assert_eq!(chunk_line(b"20000000000000\r\n", false), Err(ChunkError::Overflow));
-        assert_eq!(chunk_line(b"f x\r\n", false), Err(ChunkError::Size));
-        assert_eq!(chunk_line(b"f \r\n", true), Ok(Some((5, 15))));
-        assert_eq!(chunk_line(b"f\n", false), Err(ChunkError::Cr));
+        assert_eq!(chunk_line(b"20000000000000\r\n", false).map_err(|(error, _)| error), Err(ChunkError::Overflow));
+        assert_eq!(chunk_line(b"f x\r\n", false).map_err(|(error, _)| error), Err(ChunkError::Size));
+        assert_eq!(chunk_line(b"f \r\n", true), Ok(Some((4, 15))));
+        assert_eq!(chunk_line(b"f\n", false).map_err(|(error, _)| error), Err(ChunkError::Cr));
         assert_eq!(chunk_line(b"f\n", true), Ok(Some((2, 15))));
-        assert_eq!(chunk_line(b"f;foo\rbar\n", false), Err(ChunkError::LineEnd));
+        assert_eq!(chunk_line(b"f;foo\rbar\n", false).map_err(|(error, _)| error), Err(ChunkError::LineEnd));
         let long = [b"1;".as_slice(), &[b'a'; 16 * 1024 + 1]].concat();
-        assert_eq!(chunk_line(&long, false), Err(ChunkError::Extensions));
+        assert_eq!(chunk_line(&long, false).map_err(|(error, _)| error), Err(ChunkError::Extensions));
     }
 
     #[test]
@@ -669,19 +729,21 @@ mod tests {
 
     #[test]
     fn malformed_heads() {
-        assert_eq!(parse_head(b"G(T / HTTP/1.1\r\n\r\n", false, 100, false), Err(HeadError::Method));
-        assert_eq!(parse_head(b"GET\r\n\r\n", false, 100, false), Err(HeadError::MethodSpace));
-        assert_eq!(parse_head(b"GET / HTTP/1.2\r\n\r\n", false, 100, false), Err(HeadError::Version));
-        assert_eq!(parse_head(b"GET /a b HTTP/1.1\r\n\r\n", false, 100, false), Err(HeadError::Constant));
-        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n", false, 100, false), Err(HeadError::HeaderToken));
-        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\r\n folded\r\n\r\n", false, 100, false), Err(HeadError::Fold));
-        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\x01c\r\n\r\n", false, 100, false), Err(HeadError::HeaderValue));
-        assert_eq!(parse_head(b"HTTP/1.1 2x0 OK\r\n\r\n", true, 100, false), Err(HeadError::Status));
-        assert_eq!(parse_head(b"HTTP/1.1 2000 OK\r\n\r\n", true, 100, false), Err(HeadError::ResponseStatus));
-        assert_eq!(parse_head(&[b'a'; 200], false, 100, false), Err(HeadError::Overflow));
-        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\rc\r\n\r\n", false, 100, false), Err(HeadError::ValueLf));
-        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\nc: d\r\n\r\n", false, 100, false), Err(HeadError::ValueCr));
-        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\r\n\n", false, 100, false), Err(HeadError::FieldChar));
+        assert_eq!(parse_head(b"G(T / HTTP/1.1\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::Method));
+        assert_eq!(parse_head(b"GET\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::MethodSpace));
+        assert_eq!(parse_head(b"GET / HTTP/1.2\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::Version));
+        assert_eq!(parse_head(b"GET /a b HTTP/1.1\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::Constant));
+        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::HeaderToken));
+        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\r\n folded\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::Fold));
+        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\x01c\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::HeaderValue));
+        assert_eq!(parse_head(b"HTTP/1.1 2x0 OK\r\n\r\n", true, 100, false).map_err(|(error, _)| error), Err(HeadError::Status));
+        assert_eq!(parse_head(b"HTTP/1.1 2000 OK\r\n\r\n", true, 100, false).map_err(|(error, _)| error), Err(HeadError::ResponseStatus));
+        let long = [b"GET /".as_slice(), &[b'a'; 200]].concat();
+        assert_eq!(parse_head(&long, false, 100, false).map_err(|(error, _)| error), Err(HeadError::Overflow));
+        assert_eq!(parse_head(b"hi", true, 100, false).map_err(|(error, _)| error), Err(HeadError::Constant));
+        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\rc\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::ValueLf));
+        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\nc: d\r\n\r\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::ValueCr));
+        assert_eq!(parse_head(b"GET / HTTP/1.1\r\nA: b\r\n\n", false, 100, false).map_err(|(error, _)| error), Err(HeadError::FieldChar));
     }
 
     #[test]

@@ -2199,6 +2199,7 @@ static HANDLE_METHODS: &[MethodDef] = &[
     MethodDef::method("close", NativeFn::NoArgs(handle_close)),
     MethodDef::method("cancel", NativeFn::NoArgs(handle_cancel)),
     MethodDef::method("isActive", NativeFn::NoArgs(handle_is_active)),
+    MethodDef::getter("_destroyed", handle_destroyed),
     MethodDef::method("valueOf", NativeFn::Positional { min: 0, max: 1, f: handle_value_of }),
     MethodDef::method("__repr__", NativeFn::NoArgs(handle_repr)),
 ];
@@ -2515,6 +2516,11 @@ fn handle_cancel(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn handle_is_active(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(flags(rt, this) & ACTIVE != 0))
+}
+
+/// Node's `_destroyed`: the handle was cleared, or has run and will not run again.
+fn handle_destroyed(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Ok(Value::from_bool(flags(rt, this) & ACTIVE == 0))
 }
 
 /// `valueOf()`, and `[Symbol.toPrimitive](hint)` whatever the hint: the id.
