@@ -37,7 +37,7 @@ pub use literal::{
     LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
-    prepared_literal_plan, register_js_symbol_type, set_js_property, shape_excludes, try_from_literal_template,
+    prepared_literal_plan, register_js_symbol_type, seed_literal_spread, set_js_property, shape_excludes, try_from_literal_template,
 };
 pub use views::new_view;
 
@@ -171,10 +171,10 @@ unsafe impl HeapObject for Dict {
             // The template owns all key words, flags, count and indices.
             tracer.shared_owner(self.literal_owner());
             let count = self.key_table().embedded().used.get();
-            for index in tracer.item_range(count) {
-                // SAFETY: every inline value is initialized before publishing MODE_INLINE.
-                tracer.value(unsafe { self.inline_values().add(index).read() });
-            }
+            // SAFETY: every value in the immutable owner's live prefix is initialized
+            // before publishing MODE_INLINE; the trailing capacity is never visited.
+            let values = unsafe { core::slice::from_raw_parts(self.inline_values(), count) };
+            tracer.values(&values[tracer.item_range(count)]);
             return;
         }
         // One heap buffer holds the entries, dependency bytes and buckets (`rebuild`).
@@ -188,6 +188,18 @@ unsafe impl HeapObject for Dict {
         }
         if let Some(metadata) = table.metadata.get() {
             tracer.object(metadata.as_ptr());
+        }
+        if !self.general() {
+            let range = tracer.item_range(table.entries_len.get());
+            if !range.is_empty() {
+                // String-only entries contain exactly two Values (no hash word).
+                // A deleted entry has MISSING in both words. Keep their original
+                // key/value order for census and incremental card scans.
+                let start = table.entries.get().wrapping_add(2 * range.start);
+                // SAFETY: each of these initialized entries belongs to this table.
+                tracer.values(unsafe { core::slice::from_raw_parts(start, 2 * range.len()) });
+            }
+            return;
         }
         for index in tracer.item_range(table.entries_len.get()) {
             let entry = self.entry_unhashed(index);

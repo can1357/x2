@@ -13,6 +13,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use xutf::{Utf16, Utf32, unit_offset};
 
+use crate::Gc;
+use super::Str;
+
 /// The `UTF-16` lookup cache of a four-byte string. All zeros (a fresh allocation) is empty.
 /// Every field is only a cache; atomics so that a reader on another thread sees a whole
 /// cursor.
@@ -97,6 +100,111 @@ pub(super) fn locate(units: &[u32], index: &Utf16Index, offset: usize) -> Option
             .store(((before as u64) << 32) | at as u64, Relaxed);
     }
     Some((at, offset > at + before))
+}
+
+/// A position *between* UTF-16 units. `low` means the boundary falls between
+/// the halves of the astral code point at `at`. Only positioning uses the shared
+/// lookup cache; stepping and copying a candidate cursor have no side effects.
+#[derive(Clone, Copy)]
+struct Cursor {
+    text: Gc<Str>,
+    at: usize,
+    low: bool,
+}
+
+impl Cursor {
+    fn at(text: Gc<Str>, offset: usize) -> Self {
+        let (at, low) = if offset == 0 { (0, false) }
+        else if let Some((units, cache)) = text.utf16() {
+            locate(units, cache, offset).unwrap_or((units.len(), false))
+        } else { (offset.min(super::len(text)), false) };
+        Self { text, at, low }
+    }
+
+    fn step<const BACK: bool>(&mut self) -> Option<u16> {
+        if BACK {
+            if !self.low {
+                self.at = self.at.checked_sub(1)?;
+                let cp = self.text.point(self.at);
+                if cp <= 0xffff { return Some(cp as u16); }
+                self.low = true;
+                return Some((0xdc00 | ((cp - 0x10000) & 1023)) as u16);
+            }
+            self.low = false;
+            return Some((0xd800 | ((self.text.point(self.at) - 0x10000) >> 10)) as u16);
+        }
+        if self.at == super::len(self.text) { return None; }
+        let cp = self.text.point(self.at);
+        if cp > 0xffff && !self.low {
+            self.low = true;
+            return Some((0xd800 | ((cp - 0x10000) >> 10)) as u16);
+        }
+        self.at += 1;
+        self.low = false;
+        Some(if cp <= 0xffff { cp as u16 } else { (0xdc00 | ((cp - 0x10000) & 1023)) as u16 })
+    }
+
+    fn matches<const BACK: bool>(mut self, mut pattern: Self) -> bool {
+        while let Some(unit) = pattern.step::<BACK>() {
+            if self.step::<BACK>() != Some(unit) { return false; }
+        }
+        true
+    }
+}
+
+/// `startsWith` at `pos`, or `endsWith` at `pos` (the exclusive end).
+/// Positions beyond the end are clamped as in ECMAScript.
+#[inline]
+pub fn affix(text: Gc<Str>, pattern: Gc<Str>, pos: usize, suffix: bool) -> bool {
+    if text.width() <= 2 && pattern.width() <= 2 {
+        let n = super::len(pattern);
+        let pos = pos.min(super::len(text));
+        let Some(start) = (if suffix { pos.checked_sub(n) } else { Some(pos) }) else { return false };
+        return n <= super::len(text) - start && super::slice_eq(text, start, start + n, pattern);
+    }
+    let hay = Cursor::at(text, pos);
+    if suffix {
+        hay.matches::<true>(Cursor { text: pattern, at: super::len(pattern), low: false })
+    } else {
+        hay.matches::<false>(Cursor::at(pattern, 0))
+    }
+}
+
+/// First occurrence starting at or after `pos`, or last occurrence starting at or
+/// before it. One-/two-byte texts already have UTF-16 offsets. A four-byte string
+/// must match even half an astral character, without allocating a transcoded copy.
+pub fn find<const BACK: bool>(
+    text: Gc<Str>, pattern: Gc<Str>, pos: usize,
+) -> Option<usize> {
+    let len = super::utf16_len(text);
+    let n = super::utf16_len(pattern);
+    let last = len.checked_sub(n)?;
+    if n == 0 { return Some(pos.min(len)); }
+    if text.width() <= 2 && pattern.width() <= 2 {
+        use super::search::{Direction, find_range};
+        return if BACK {
+            find_range(text, pattern, 0, pos.min(last) + n, Direction::Reverse)
+        } else {
+            find_range(text, pattern, pos, len, Direction::Forward)
+        };
+    }
+    if !BACK && pos > last { return None; }
+    let mut start = pos.min(last);
+    let mut hay = Cursor::at(text, if BACK { start + n } else { start });
+    let mut pat = Cursor { text: pattern, at: if BACK { super::len(pattern) } else { 0 }, low: false };
+    let first = pat.step::<BACK>()?;
+    loop {
+        if hay.step::<BACK>() == Some(first) && hay.matches::<BACK>(pat) {
+            return Some(start);
+        }
+        if BACK {
+            start = start.checked_sub(1)?;
+        } else if start == last {
+            return None;
+        } else {
+            start += 1;
+        }
+    }
 }
 
 #[cfg(test)]

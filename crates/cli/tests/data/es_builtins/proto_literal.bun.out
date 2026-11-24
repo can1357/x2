@@ -10,3 +10,5 @@ true true true __proto__
 true 3 0
 a,b,c,d,e 0 1 2 3 4
 hot 6003000
+x,y,w,a true,1,2,false,4,true,5
+x,z false,3,true,false

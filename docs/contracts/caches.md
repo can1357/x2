@@ -188,6 +188,13 @@ or deleting a JS symbol, or installing data attributes on that symbol, preserves
 this index. Keys-version dependencies still invalidate on these changes. Arbitrary
 Python keys cannot train a projection; watchers and lazy stores disable it.
 
+A named JS store may cache an add-property transition on an exact compact receiver.
+Its template proves the missing key; the hit checks the receiver's actual spare capacity,
+and a guard pins absence on the default object prototype. A changed receiver layout,
+descriptor, prototype setter or nonextensible receiver takes the ordinary assignment path.
+The leaf declines a watched owner even for an immediate value: the template being installed
+is itself a heap edge.
+
 **Materialized JS named properties.** `PlainEntry` predicts an insertion-order
 index across exact dictionaries. The `PLAIN_TABLE` certificate (objects.md),
 a bounds check, and an exact-string key comparison on the *current table*

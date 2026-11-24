@@ -497,6 +497,14 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
     assert!(!super::apply_transition(rt, full, second, Value::FALSE));
     assert_eq!(super::len(full), 1);
 
+    // The first full receiver still spills; later allocations at this particular
+    // template can take the already known edge (without overrunning their peers).
+    super::set_js_property(rt, full, y.value(rt), Value::TRUE).unwrap();
+    assert!(!full.inline());
+    let grown = literal(rt, one, &[i(13)]);
+    assert!(super::apply_transition(rt, grown, second, i(14)));
+    assert_eq!(lookup(rt, grown, y.value(rt)).unwrap(), Some(i(14)));
+
     let python = literal(rt, empty, &[]);
     setitem(rt, python, x, i(4)).unwrap();
     assert_eq!(python.shape.get(), x_shape);

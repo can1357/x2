@@ -1679,11 +1679,7 @@ impl<'a> Cx<'a> {
                     self.control(JsControlOp::ArrayElide, &[dst, n], dst);
                     self.free_reg(n);
                 }
-                Item::Spread(expr) => {
-                    let value = self.expr(expr);
-                    self.control(JsControlOp::ArraySpread, &[dst, value.reg], dst);
-                    self.free(value);
-                }
+                Item::Spread(expr) => self.spread_list(dst, expr),
                 other => {
                     let value = self.alloc();
                     self.item_to(other, value);
@@ -1696,6 +1692,59 @@ impl<'a> Cx<'a> {
             self.e().ad(Op::MOVE, result, dst);
             self.free_reg(dst);
         }
+    }
+
+    fn spread_list(&mut self, target: Reg, expr: &'a Expr<'a>) {
+        fn short<'a>(expr: &'a Expr<'a>) -> Option<&'a [ArrayElem<'a>]> {
+            match expr {
+                Expr::Array(items, _) if matches!(*items, [] | [ArrayElem::Expr(_)]) => Some(items),
+                _ => None,
+            }
+        }
+        if let Expr::Conditional { test, consequent, alternate, .. } = expr
+            && let (Some(yes), Some(no)) = (short(consequent), short(alternate))
+        {
+            let otherwise = self.label();
+            let done = self.label();
+            self.branch(test, false, otherwise);
+            self.spread_short_list(target, yes);
+            self.jump(done);
+            self.bind(otherwise);
+            self.spread_short_list(target, no);
+            self.bind(done);
+        } else if let Some(items) = short(expr) {
+            self.spread_short_list(target, items);
+        } else {
+            let value = self.expr(expr);
+            self.control(JsControlOp::ArraySpread, &[target, value.reg], target);
+            self.free(value);
+        }
+    }
+
+    /// The element initializer can replace Array.prototype[Symbol.iterator],
+    /// so check *after* evaluating it. A custom iterator sees the ordinary fresh
+    /// array, even for `...[]`. The builtin sees no holes and cannot observe it.
+    fn spread_short_list(&mut self, target: Reg, items: &'a [ArrayElem<'a>]) {
+        let value = match items {
+            [] => None,
+            [ArrayElem::Expr(expr)] => Some(self.expr(expr)),
+            _ => unreachable!("empty or singleton dense literal"),
+        };
+        let generic = self.label();
+        let done = self.label();
+        let scratch = self.alloc();
+        self.control(JsControlOp::ArrayIntact, &[target], scratch);
+        self.e().ad(Op::BR_FALSE, scratch, generic);
+        if let Some(item) = &value {
+            self.e().ad(Op::LIST_APPEND, target, item.reg);
+        }
+        self.jump(done);
+        self.bind(generic);
+        self.e().abc(Op::BUILD_LIST, scratch, value.as_ref().map_or(scratch, |item| item.reg), Count(items.len() as u32));
+        self.control(JsControlOp::ArraySpread, &[target, scratch], target);
+        self.bind(done);
+        self.free_reg(scratch);
+        if let Some(item) = value { self.free(item); }
     }
 
     pub(crate) fn item_to(&mut self, item: Item<'a>, dst: Reg) {
@@ -1779,6 +1828,25 @@ impl<'a> Cx<'a> {
                     self.call_with(Callee::Intrinsic(Intrinsic::JsObjectWithProto), &[object, proto.reg], object);
                     self.free(proto);
                 }
+                ObjectProp::Spread(expr, _) if let Some((test, yes, no)) = Self::conditional_spread(expr) =>
+                {
+                    // Both sources are unpublished literals. Copy only the chosen arm's
+                    // data properties; even an empty arm must still evaluate the test.
+                    let end = self.label();
+                    if yes.is_empty() {
+                        self.branch(test, true, end);
+                    } else {
+                        let otherwise = if no.is_empty() { end } else { self.label() };
+                        self.branch(test, false, otherwise);
+                        self.spread_data(object, yes);
+                        if !no.is_empty() {
+                            self.jump(end);
+                            self.bind(otherwise);
+                        }
+                    }
+                    self.spread_data(object, no);
+                    self.bind(end);
+                }
                 ObjectProp::Spread(expr, _) => {
                     let source = self.expr(expr);
                     self.call_with(Callee::Intrinsic(Intrinsic::JsObjectSpread), &[object, source.reg], object);
@@ -1791,6 +1859,36 @@ impl<'a> Cx<'a> {
         }
         self.e().ad(Op::MOVE, dst, object);
         self.free_reg(object);
+    }
+
+    /// Every falsey JS primitive (including the empty string) spreads no keys.
+    fn conditional_spread(expr: &'a Expr<'a>) -> Option<(&'a Expr<'a>, &'a [ObjectProp<'a>], &'a [ObjectProp<'a>])> {
+        match expr {
+            Expr::Conditional { test, consequent, alternate, .. } => {
+                Some((test, Self::simple_spread(consequent)?, Self::simple_spread(alternate)?))
+            }
+            Expr::Logical { op: LogicalOp::And, left, right, .. } => {
+                Some((left, Self::simple_spread(right)?, &[]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Plain named data properties copy in evaluation order: no getters, prototype
+    /// setter, computed keys, or integer indices that OwnPropertyKeys could reorder.
+    fn simple_spread(expr: &'a Expr<'a>) -> Option<&'a [ObjectProp<'a>]> {
+        let Expr::Object(props, _) = expr else { return None };
+        props.iter().all(|prop| matches!(prop,
+            ObjectProp::KeyValue { key: PropKey::Ident(name) | PropKey::Str(name), .. }
+            if prop.proto_setter_span().is_none() && object_index(name) == u32::MAX
+        )).then_some(props)
+    }
+
+    fn spread_data(&mut self, object: Reg, props: &'a [ObjectProp<'a>]) {
+        for prop in props {
+            let ObjectProp::KeyValue { key, .. } = prop else { unreachable!() };
+            self.object_property(object, key, prop);
+        }
     }
 
     fn object_method_to(&mut self, prop: &'a ObjectProp<'a>, name: &str, dst: Reg) {

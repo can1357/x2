@@ -20,6 +20,13 @@ const checks = () => [
   String(H) + String(L) === E,
   "a\ud83d".slice(1) + "\ude0ab".slice(0, 1) === E,
   (H + L) == E,
+  (E + E).indexOf(L + H, 1) === 1,
+  (E + E).lastIndexOf(L, 2) === 1,
+  (E + E).lastIndexOf(L + H, 0) === -1,
+  ("a" + E + "b").includes(H, 1),
+  (E + "b").startsWith(L + "b", 1),
+  ("a" + E).endsWith("a" + H, 2),
+  ("abcΩ").startsWith("bc", 1),
 ];
 let last;
 // Hot loop: the tracing JIT records the concatenations.

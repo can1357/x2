@@ -19,7 +19,7 @@ enum Conversion {
 
 /// Whether U+03A3 at `position` of `text` is at the end of a word (Unicode `Final_Sigma`),
 /// so its lowercase is U+03C2; shared by Python's and JavaScript's lowercase conversions.
-pub fn final_sigma(text: Gc<Str>, position: usize) -> bool {
+fn final_sigma(text: Gc<Str>, position: usize) -> bool {
     let before = (0..position)
         .rev()
         .map(|index| text.point(index))
@@ -184,10 +184,10 @@ fn convert_latin1_by(
 /// The result of a conversion that maps every code point of `text` to itself: `text` when
 /// it is an exact str, else an exact copy (the shared string for one Latin-1 character).
 fn unchanged(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
-    match super::char_at(rt, text, 0) {
-        Some(shared) if len(text) == 1 => Ok(shared),
-        _ => super::exact(rt, text),
+    if len(text) == 1 && let Some(shared) = super::char_at(rt, text, 0) {
+        return Ok(shared);
     }
+    super::exact(rt, text)
 }
 
 /// `conversion` of the receiver. The code points are scanned up to the first one the
@@ -198,12 +198,24 @@ fn convert(rt: &mut Rt, this: Value, conversion: Conversion) -> PyResult<Value> 
     if len(text) == 0 {
         return Ok(rt.shared.get_mut().consts.empty_str);
     }
+    let flag = match conversion {
+        Conversion::Lower => super::LOWER_UNCHANGED,
+        Conversion::Upper => super::UPPER_UNCHANGED,
+        _ => 0,
+    };
+    if text.state.get() & flag != 0 { return unchanged(rt, text); }
     if let Some(units) = text.narrow() {
         if super::is_ascii(text) {
-            return match ascii_change(units, conversion) {
-                Some(first) => convert_ascii(rt, units, conversion, first),
-                None => unchanged(rt, text),
+            let Some(first) = ascii_change(units, conversion) else {
+                text.state.set(text.state.get() | flag);
+                return unchanged(rt, text);
             };
+            let result = convert_ascii(rt, units, conversion, first)?;
+            if flag != 0 {
+                let result = Gc::<Str>::exact(result).expect("exact case conversion");
+                result.state.set(result.state.get() | flag);
+            }
+            return Ok(result);
         }
         if let Some(result) = convert_latin1(rt, text, units, conversion) {
             return result;
@@ -261,8 +273,15 @@ fn convert(rt: &mut Rt, this: Value, conversion: Conversion) -> PyResult<Value> 
     if started {
         result.finish(rt)
     } else {
+        text.state.set(text.state.get() | flag);
         unchanged(rt, text)
     }
+}
+
+/// Locale-independent Unicode case conversion for a JS string receiver. The Python
+/// operations below use the same mappings, including context-sensitive final sigma.
+pub fn change_case(rt: &mut Rt, text: Gc<Str>, upper: bool) -> PyResult<Value> {
+    convert(rt, text.value(rt), if upper { Conversion::Upper } else { Conversion::Lower })
 }
 
 macro_rules! conversion {

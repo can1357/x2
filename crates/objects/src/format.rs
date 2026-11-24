@@ -160,9 +160,20 @@ pub fn format_value(rt: &mut Rt, value: Value, spec: Value, conversion: u32) -> 
 /// When only one part is non-empty the result is that part (an exact copy of a subclass
 /// instance), as for a chain of `+`.
 pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
+    build_parts::<false>(rt, values)
+}
+
+/// An untagged JS template joins UTF-16, not code points. Check the boundary of
+/// each nonempty part while measuring the output, rather than scanning it twice.
+pub fn build_js_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
+    build_parts::<true>(rt, values)
+}
+
+fn build_parts<const JS: bool>(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     let mut length = 0_usize;
     let mut maximum = 0;
     let mut filled = 0_usize;
+    let mut joins = false;
     let mut last_filled = None;
     for (index, &value) in values.iter().enumerate() {
         let Some(text) = Gc::<Str>::downcast(value) else {
@@ -175,6 +186,9 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
             ));
         };
         if string::len(text) != 0 {
+            if JS && let Some(last) = last_filled {
+                joins |= string::joins_surrogates(last, text);
+            }
             filled += 1;
             last_filled = Some(text);
         }
@@ -188,6 +202,9 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
                 )
             })?;
         maximum = maximum.max(string::maximum_for(text));
+    }
+    if JS && joins {
+        return string::concat_utf16_parts(rt, values);
     }
     if length == 0 {
         return Ok(rt.shared.get_mut().consts.empty_str);

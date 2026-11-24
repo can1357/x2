@@ -1475,14 +1475,6 @@ fn find_units(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     (from..=haystack.len() - needle.len()).find(|&i| haystack[i..i + needle.len()] == *needle)
 }
 
-/// The last index `<= from` where `needle` occurs in `haystack`.
-fn rfind_units<T: PartialEq>(haystack: &[T], needle: &[T], from: usize) -> Option<usize> {
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    let last = (haystack.len() - needle.len()).min(from);
-    (0..=last).rev().find(|&i| haystack[i..i + needle.len()] == *needle)
-}
 
 pub(super) fn string_char_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
@@ -1541,17 +1533,8 @@ pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult
     let text = this_str(rt, args)?;
     let needle = js_to_string(rt, arg(args, 1))?;
     let needle = Gc::<Str>::exact(needle).expect("ToString returns a string");
-    let found = if string::unit_width(text) == 1 {
-        // Latin-1 contains no surrogates, so a wider needle cannot match.
-        let from = clamped(rt, arg(args, 2), string::len(text), 0)?;
-        string::find_str_from(text, needle, from)
-    } else {
-        let units = utf16_units(text);
-        let needle = utf16_units(needle);
-        let from = clamped(rt, arg(args, 2), units.len(), 0)?;
-        find_units(&units, &needle, from)
-    };
-    Ok(found.map_or_else(|| int_value(-1), index_value))
+    let from = clamped(rt, arg(args, 2), string::utf16_len(text), 0)?;
+    Ok(string::utf16_find::<false>(text, needle, from).map_or_else(|| int_value(-1), index_value))
 }
 
 pub(super) fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1560,36 +1543,15 @@ pub(super) fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyR
     let position = js_to_number(rt, arg(args, 2))?;
     let len = string::utf16_len(text);
     let from = if position.is_nan() { len } else { (position as usize).min(len) };
-    let found = if let Some(bytes) = string::narrow_units(&text) {
-        string::narrow_units(&needle).and_then(|pattern| rfind_units(bytes, pattern, from))
-    } else { rfind_units(&utf16_units(text), &utf16_units(needle), from) };
+    let found = string::utf16_find::<true>(text, needle, from);
     Ok(found.map_or_else(|| int_value(-1), index_value))
 }
 
-/// Compare only the requested UTF-16 range. A string can
-/// contain an astral character anywhere; that must not force decoding both entire
-/// strings just to reject a prefix at its first different unit.
-fn affix_at(text: Gc<Str>, needle: Gc<Str>, pos: usize, suffix: bool) -> bool {
-    if let Some(bytes) = string::narrow_units(&text) {
-        return string::narrow_units(&needle).is_some_and(|pattern| {
-            if suffix { bytes[..pos].ends_with(pattern) } else { bytes[pos..].starts_with(pattern) }
-        });
-    }
-    let count = string::utf16_len(needle);
-    let start = if suffix {
-        let Some(start) = pos.checked_sub(count) else { return false };
-        start
-    } else {
-        if count > string::utf16_len(text) - pos { return false; }
-        pos
-    };
-    (0..count).all(|i| string::utf16_unit_at(text, start + i) == string::utf16_unit_at(needle, i))
-}
 
 /// `text.startsWith(needle)` (or `endsWith`, `suffix`) without a position: UTF-16 units
 /// compared, as the method does for string arguments.
 pub fn has_affix(text: Gc<Str>, needle: Gc<Str>, suffix: bool) -> bool {
-    affix_at(text, needle, if suffix { string::utf16_len(text) } else { 0 }, suffix)
+    string::utf16_affix(text, needle, if suffix { string::utf16_len(text) } else { 0 }, suffix)
 }
 
 enum Search { Includes, Starts, Ends }
@@ -1601,15 +1563,10 @@ fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value
         && let Some(text) = Gc::<Str>::exact(arg(args, 0))
         && let Some(needle) = Gc::<Str>::exact(arg(args, 1))
     {
-        match mode {
-            Search::Starts | Search::Ends => {
-                return Ok(Value::from_bool(has_affix(text, needle, matches!(mode, Search::Ends))));
-            }
-            Search::Includes if string::unit_width(text) <= 2 && string::unit_width(needle) <= 2 => {
-                return Ok(Value::from_bool(string::find_str_from(text, needle, 0).is_some()));
-            }
-            Search::Includes => {}
-        }
+        return Ok(Value::from_bool(match mode {
+            Search::Starts | Search::Ends => has_affix(text, needle, matches!(mode, Search::Ends)),
+            Search::Includes => string::utf16_find::<false>(text, needle, 0).is_some(),
+        }));
     }
     let text = this_str(rt, args)?;
     if is_regexp_like(rt, arg(args, 1))? {
@@ -1620,13 +1577,9 @@ fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value
     let len = string::utf16_len(text);
     let pos = clamped(rt, arg(args, 2), len, if matches!(mode, Search::Ends) { len } else { 0 })?;
     let result = match mode {
-        Search::Starts => affix_at(text, needle, pos, false),
-        Search::Ends => affix_at(text, needle, pos, true),
-        // A code-point search is also a UTF-16 search if neither string has
-        // astral characters. Otherwise the pattern may match half a surrogate pair.
-        Search::Includes if string::unit_width(text) <= 2 && string::unit_width(needle) <= 2 =>
-            string::find_str_from(text, needle, pos).is_some(),
-        Search::Includes => find_units(&utf16_units(text), &utf16_units(needle), pos).is_some(),
+        Search::Includes => string::utf16_find::<false>(text, needle, pos).is_some(),
+        Search::Starts => string::utf16_affix(text, needle, pos, false),
+        Search::Ends => string::utf16_affix(text, needle, pos, true),
     };
     Ok(Value::from_bool(result))
 }
@@ -1756,40 +1709,8 @@ fn string_trim_end(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// point that changes and returns the string itself when none does, else builds the result
 /// once from there.
 fn change_case(rt: &mut Rt, args: &[Value], upper: bool) -> PyResult<Value> {
-    let this = this_str(rt, args)?;
-    if string::is_ascii(this) {
-        let bytes = string::narrow_units(&this).expect("ASCII is narrow");
-        let changes = |byte: &u8| if upper { byte.is_ascii_lowercase() } else { byte.is_ascii_uppercase() };
-        let Some(first) = bytes.iter().position(changes) else { return Ok(this.value(rt)); };
-        return string::from_ascii_fn(rt, bytes.len(), |out| {
-            out.copy_from_slice(bytes);
-            let rest = &mut out[first..];
-            if upper { rest.make_ascii_uppercase(); } else { rest.make_ascii_lowercase(); }
-        });
-    }
-    let mut built: Option<Vec<u32>> = None;
-    for (index, cp) in string::code_points(this).enumerate() {
-        let mapping = if upper { unicode::upper(cp) } else { unicode::lower(cp) };
-        let mapped: &[u32] = if !upper && cp == 0x3A3 && string::final_sigma(this, index) {
-            &[0x3C2]
-        } else {
-            mapping.as_slice()
-        };
-        match &mut built {
-            Some(points) => points.extend_from_slice(mapped),
-            None if *mapped == [cp] => {}
-            None => {
-                let mut points = Vec::with_capacity(string::len(this) + mapped.len());
-                points.extend(string::code_points(this).take(index));
-                points.extend_from_slice(mapped);
-                built = Some(points);
-            }
-        }
-    }
-    match built {
-        Some(points) => string::from_code_points(rt, &points),
-        None => Ok(this.value(rt)),
-    }
+    let text = this_str(rt, args)?;
+    string::change_case(rt, text, upper)
 }
 
 pub(super) fn string_upper(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

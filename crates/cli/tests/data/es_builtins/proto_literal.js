@@ -51,3 +51,17 @@ for (let i = 0; i < 2000; i++) {
 	total += o["__proto__"] + o.a + o.b;
 }
 console.log("hot", total);
+
+const order = [];
+const record = value => (order.push(value), value);
+for (const yes of [true, false]) {
+	const row = {
+		__proto__: { set y(_) { throw Error("inherited setter"); } },
+		x: 0,
+		...(record(yes) ? { y: record(1), x: record(2) } : { z: record(3) }),
+		...(record(!yes) ? {} : { w: record(4) }),
+		...(record(yes) ? { get a() { return record(5); } } : {}),
+	};
+	console.log(Object.keys(row).join(","), order.join(","));
+	order.length = 0;
+}

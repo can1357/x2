@@ -25,5 +25,6 @@ groupBy {"odd":[1,3],"even":[2]}
 groupBy proto null
 fromAsync type "function"
 flat [1,2,3,4]
+literal spread custom iterator [1,7,0,"empty"]
 hot 46050
 fromAsync [1,2]

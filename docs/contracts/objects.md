@@ -42,7 +42,14 @@ Generic value loads, copies and GC visit the same canonical words as cached load
 JS reflection still applies integer/string/symbol ordering and descriptors; Python
 still sees the symbol entries as ordinary identity keys. A non-symbol structural edit,
 watcher, lazy value, or descriptor change affecting strings spills the live prefix to
-the detached table and invalidates its guards. No extra word is reserved in a literal.
+the detached table and invalidates its guards. No word is reserved solely for symbols.
+
+A JS string-key insertion that outgrows a small literal trains that allocation template
+to reserve up to eight inline words on subsequent allocations. Transition guards use
+the receiver's actual capacity, including on compiled allocations. A data-only first
+spread into an empty literal can reuse the source's compact template with private value
+words; beyond inline capacity it seeds the destination's hash table in one copy. Neither
+path changes own-key order or the behavior of getters and symbol descriptors.
 
 The raw shape word `0x8000` (a zero string shape with the suffix bit set) is
 distinct from a projected literal. It certifies a *materialized exact dict*
@@ -52,6 +59,10 @@ Both complete-shape and string-shape queries return zero. This certificate
 does **not** fix offsets, key order, arity, or presence. Changing the keys,
 storage, or descriptor state retires it. JS sites may learn it again by
 checking the current table; the ordinary hashed path remains valid throughout.
+An ASCII upper/lower mapping writes into the final width-one buffer; an immutable string
+may cache that default casing leaves it unchanged. JS affix tests and string searches
+compare UTF-16 units without transcoding either operand into temporary buffers. A match
+may begin or end between the surrogate halves of a four-byte code point.
 
 A repeated certified materialized layout may also receive a nonzero byte from a
 bounded per-runtime interner. `dict::plain_layout(dict)` is zero otherwise. This

@@ -275,7 +275,7 @@ Dropping a `Heap` runs the release function of every object still allocated, exa
 | Item | Meaning |
 |---|---|
 | `struct HeapConfig { reserve_bytes: usize, budget_bytes: usize, max_budget_bytes: usize, major_growth_percent: u32, stress: bool, collect_at: Option<NonZeroU64>, verify: bool }` | `reserve_bytes`: address space for small-object arenas, which costs nothing until used (the small-object heap cannot outgrow it). `budget_bytes`: starting and minimum nursery size. `max_budget_bytes`: maximum nursery size; no greater than `budget_bytes` makes it fixed. `major_growth_percent`: how far the old generation may grow past its size after the last major before the next major cycle starts. `stress`: start in stress mode. `collect_at`: replace automatic pacing with one collection at an absolute allocation ordinal (see [Collection triggers](#collection-triggers)). `verify`: start in verify mode. |
-| `impl Default for HeapConfig` | `reserve_bytes` = 64 GiB, `budget_bytes` = 2 MiB, `max_budget_bytes` = 16 MiB. A positive `X2_NURSERY_KB` sets both budgets to that size in KiB. `major_growth_percent` = 50, `stress` = false, `collect_at` = `None`, `verify` = false. |
+| `impl Default for HeapConfig` | `reserve_bytes` = 64 GiB, `budget_bytes` = 2 MiB, `max_budget_bytes` = 64 MiB. A positive `X2_NURSERY_KB` sets both budgets to that size in KiB. `major_growth_percent` = 50, `stress` = false, `collect_at` = `None`, `verify` = false. |
 | `enum Stress { Off, On }` | Argument of `set_stress`. `On` runs a collection step at every allocation: a minor, or a 16-object marking slice during a major cycle; every eighth minor starts a major cycle. |
 | `struct HeapStats` | Counters; all fields are `pub` and the struct is `Copy`. |
 | `HeapStats::bytes_allocated: u64` | Bytes handed out since creation: slot sizes for small objects, whole pages for large ones. |
@@ -357,11 +357,17 @@ since the preceding collection finished. This accounts for root/sweep overhead e
 when most objects die young. Near-total survival alone does not grow it. Sixteen
 consecutive inexpensive samples with less than an eighth surviving (including finalizer
 rescue) halve the budget. An automatic
-major also doubles the budget when those minors promoted at least one current nursery
+major also doubles the budget when automatic minors promoted at least one current nursery
 since the last major and the sweep frees at least half that many bytes of old objects.
+This promotion counter includes intervals triggered partly by external allocations:
+the promoted objects and their eventual old deaths are measured heap bytes regardless.
 Old deaths are a proxy for premature promotion, not a per-object record of when they were
 promoted. Forced majors discard the accumulated promotion sample without resizing.
-The default bounds are 2–16 MiB. `X2_NURSERY_KB` fixes the budget and disables adaptation.
+The default starting budget is 2 MiB. After an automatic major, the adaptive ceiling is
+the larger of 16 MiB and one quarter of the surviving managed heap, limited by the
+configured maximum (64 MiB by default). Only sustained churn grows the nursery up to
+that ceiling; a transient allocation spike cannot justify a larger one. A shrinking
+live heap restores the smaller ceiling. `X2_NURSERY_KB` fixes the budget and disables adaptation.
 `--gc-stress`, `--gc-at`, explicit collections, and the object cap keep their own triggers.
 
 `import gc` reports CPython's default thresholds `(2000, 10, 10)` without changing heap

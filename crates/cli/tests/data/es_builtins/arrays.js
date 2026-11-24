@@ -26,6 +26,15 @@ t("groupBy", () => Object.groupBy([1, 2, 3], (x) => (x % 2 ? "odd" : "even")));
 t("groupBy proto", () => Object.getPrototypeOf(Object.groupBy([], (x) => x)));
 t("fromAsync type", () => typeof Array.fromAsync);
 t("flat", () => [1, [2, [3, [4]]]].flat(Infinity));
+t("literal spread custom iterator", () => {
+	const original = Array.prototype[Symbol.iterator];
+	function change() {
+		Array.prototype[Symbol.iterator] = function* () { yield this.length; yield this[0] ?? "empty"; };
+		return 7;
+	}
+	try { return [...[change()], ...(true ? [] : [9])]; }
+	finally { Array.prototype[Symbol.iterator] = original; }
+});
 let sum = 0;
 for (let i = 0; i < 300; i++) sum += [i, i + 1].toReversed()[0] + [i].with(0, 1)[0] + [1, 2, 3].toSpliced(0, 1).length;
 console.log("hot", sum);

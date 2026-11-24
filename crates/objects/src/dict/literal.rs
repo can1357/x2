@@ -27,6 +27,8 @@ const DYNAMIC_CAPACITY: usize = 8;
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(Dict::INLINE_VALUES_OFFSET + DYNAMIC_CAPACITY * size_of::<Value>() == Dict::ORDINARY_SIZE);
 const MAX_TRANSITIONS: usize = 512;
+const GROWABLE: u8 = 1;
+const INTERNED_KEYS: u8 = 2;
 
 /// Per-interpreter hints for computed property names across compact objects with the
 /// same ordered keys. `index == u16::MAX` is a proven miss on that shape.
@@ -163,10 +165,12 @@ fn make_template(
     let table = FrozenDict::table(template);
     reserve_strings(rt, table, fields.len())?;
     let mut filter = 0;
+    let mut interned = true;
     for (i, (key, metadata)) in fields.enumerate() {
         let Some(text) = Gc::<Str>::exact(key) else { return Ok(None) };
         setitem(rt, table, key, metadata)?;
         filter |= key_bit(string::hash(rt, text));
+        interned &= string::is_interned(text);
         if table.used() == i {
             return Ok(None);
         }
@@ -175,6 +179,7 @@ fn make_template(
     if shape != 0 {
         template.literal_shape.set(shape);
         template.key_filter.set(filter);
+        if interned { template.literal_flags.set(INTERNED_KEYS); }
         table.mode.set(table.mode.get() | MODE_TEMPLATE);
         if table.used() == 0 {
             rt.shared.get_mut().literal_shapes.empty.get_or_insert(template);
@@ -284,7 +289,7 @@ pub fn prepared_literal_plan(template: Gc<FrozenDict>) -> Option<LiteralPlan> {
     }
     let table = FrozenDict::table(template);
     let count = table.used();
-    let capacity = if count == 0 { DYNAMIC_CAPACITY } else { count };
+    let capacity = if count == 0 || template.literal_flags.get() & GROWABLE != 0 { DYNAMIC_CAPACITY } else { count };
     Some(LiteralPlan {
         bytes: Dict::INLINE_VALUES_OFFSET + capacity * size_of::<Value>(),
         count,
@@ -425,8 +430,12 @@ pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value
     let count = index + 1;
     // Shapes describe *spellings*. Swapping owners must retain every pre-existing
     // key object as well. The bounded prefix has at most DYNAMIC_CAPACITY - 1 keys.
-    if target.used() != count || template.literal_shape.get() == 0
-        || (0..index).any(|i| dict.entry_unhashed(i).key != target.entry_unhashed(i).key)
+    if target.used() != count || template.literal_shape.get() == 0 { return false; }
+    let source = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("inline literal owner");
+    // If both use canonical keys, equal spellings imply identical objects. Python
+    // literals with noninterned keys still compare every original prefix identity.
+    if source.literal_flags.get() & template.literal_flags.get() & INTERNED_KEYS == 0
+        && (0..index).any(|i| dict.entry_unhashed(i).key != target.entry_unhashed(i).key)
     {
         return false;
     }
@@ -443,6 +452,35 @@ pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value
     dict.shape.set(template.literal_shape.get());
     rt.barrier(dict);
     true
+}
+
+/// Seed the first spread of a literal from an already validated source in JS
+/// enumeration order. The target must still be the fresh empty shape, without
+/// watchers, descriptors or compiled key dependencies. No source callbacks run.
+pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<bool> {
+    if target.mode.get() != MODE_INLINE || target.shape.get() == 0 || target.used() != 0 {
+        return Ok(false);
+    }
+    let count = source.used();
+    if count == 0 { return Ok(true); }
+    if count <= target.header().aux() as usize {
+        if !source.inline() || source.shape.get() == 0 { return Ok(false); }
+        // SAFETY: the source has `count` initialized live values, the disjoint
+        // destination has that many reserved words, and no allocation can run.
+        unsafe {
+            ptr::copy_nonoverlapping(source.inline_values(), target.inline_values(), count);
+            target.tail().cast::<Value>().write(source.literal_owner());
+        }
+        target.keys_version.set(super::KEYS_UNVERSIONED);
+        target.shape.set(source.shape.get());
+        rt.barrier(target);
+    } else {
+        // Known not to fit the inline tail. Clone a dense table or reserve its
+        // final size and copy live entries, instead of learning doomed edges and
+        // successively rehashing each extra property.
+        super::methods::merge_dict(rt, target, source)?;
+    }
+    Ok(true)
 }
 
 /// JS own-property assignment after resolving prototypes/accessors. JS may canonicalize
@@ -467,6 +505,12 @@ pub fn register_js_symbol_type(rt: &mut Rt, ty: Gc<Type>) {
 pub(super) fn try_growable_insert<const JS: bool>(
     rt: &mut Rt, dict: Gc<Dict>, text: Gc<Str>, value: Value,
 ) -> PyResult<bool> {
+    // Train the allocation site, not every literal with these spellings. An already
+    // compiled allocation can keep its smaller capacity; transitions guard the receiver.
+    if JS && dict.inline() && dict.used() == dict.header().aux() as usize && dict.used() < DYNAMIC_CAPACITY {
+        let owner = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("inline literal owner");
+        owner.literal_flags.set(owner.literal_flags.get() | GROWABLE);
+    }
     if !can_transition(dict) || rt.is_lazy_import(value) || (!JS && !string::is_interned(text)) {
         return Ok(false);
     }

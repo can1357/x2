@@ -2941,10 +2941,7 @@ unsafe extern "C" fn str_build(
     if count < 2 || !parts.iter().all(|&part| Gc::<Str>::exact(part).is_some()) {
         return Value::UNBOUND.to_bits();
     }
-    if n & STR_BUILD_JS != 0 && string::parts_join_surrogates(parts) {
-        return to_abi(string::concat_utf16_parts(rt, parts));
-    }
-    to_abi(format::build_str(rt, parts))
+    to_abi(if n & STR_BUILD_JS != 0 { format::build_js_str(rt, parts) } else { format::build_str(rt, parts) })
 }
 
 /// [`STR_PLAN`].

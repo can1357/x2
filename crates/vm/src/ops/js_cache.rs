@@ -135,6 +135,8 @@ pub(super) enum Plan {
     NativeGetter { address: usize, version: u32, descriptor: Value },
     Getter { version: u32, descriptor: Value },
     AbsentDict { receiver: DictGuard, prototype: DictGuard, plain_name: Option<Value> },
+    // The sealed template identifies both the prior shape and the single added key.
+    AddDict { template: Value, prototype: DictGuard },
     // A named site on materialized objects: the index is a hint, not a guard.
     PlainEntry { index: u32, name: Value },
     // `proto_type == 0` means exact dict; the only other permitted type is JsProtoDict
@@ -234,6 +236,9 @@ impl JsCache {
                     tracer.value(prior.owner);
                 }
             }
+            if let Plan::AddDict { template, .. } = *plan {
+                tracer.value(template);
+            }
             // Wrappers and native getters are weak: a matching live type version pins them.
         }
     }
@@ -290,7 +295,7 @@ pub(super) unsafe fn install(
             cache.len = 0;
         } else {
             cache.insert(plan);
-            if matches!(plan, Plan::Prototype { .. }) {
+            if matches!(plan, Plan::Prototype { .. } | Plan::AddDict { .. }) {
                 rt.barrier(owner);
             }
         }
@@ -466,6 +471,20 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         }
         if let Some(plan) = data_entry(rt, object, map, name, op != Op::JS_SET_PROP) {
             return Some(plan);
+        }
+        // No own descriptor table on a growable compact receiver: it is extensible
+        // and uses the default Object prototype. The cached edge proves own absence;
+        // guard the prototype's absence too (a later inherited setter must run).
+        if op == Op::JS_SET_PROP && object.is_dict()
+            && let Some(next) = dict::lookup_js_transition(rt, map, name)
+        {
+            let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+            if let Some(prototype) = absent_guard(rt, proto)
+                && dict::find_fast(rt, proto, name)?.is_none()
+                && object != js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY)
+            {
+                return Some(Plan::AddDict { template: next.value(rt), prototype });
+            }
         }
         if matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
             && Gc::<Dict>::exact(object).is_some()
@@ -953,6 +972,18 @@ pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> b
 #[inline(always)]
 fn store_prop(rt: &Rt, plan: &Plan, object: Value, value: Value, leaf: bool) -> bool {
     match *plan {
+        Plan::AddDict { template, prototype } => {
+            let Some(map) = Gc::<Dict>::exact(object) else { return false };
+            let Some(proto) = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return false };
+            if !prototype.matches(proto) || object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) {
+                return false;
+            }
+            // The write installs a heap template even when the value is immediate.
+            // SAFETY: the exact receiver's header is live.
+            if leaf && unsafe { gc::Heap::needs_barrier(map.header_ptr()) } { return false; }
+            let template = Gc::downcast(template).expect("sealed add-property template");
+            dict::apply_transition(rt, map, template, value)
+        }
         Plan::PlainEntry { index, name } => Gc::<Dict>::exact(object).is_some_and(|map| {
             dict::plain_entry(map, index, name).is_some() &&
                 // SAFETY: certified data-only string property at this live index.
@@ -1169,13 +1200,28 @@ mod tests {
         let vm = interpreter.main_context_mut();
         js_runtime::install_language(vm).unwrap();
         let rt = &mut vm.rt;
-        abi::rooted(rt, 9, |rt, roots| {
+        abi::rooted(rt, 12, |rt, roots| {
             let key = intern::intern_static(rt, "cache_test").unwrap();
             roots.set(0, key);
             let receiver = dict::new(rt).unwrap();
             roots.set(1, receiver);
             let default = js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY);
             assert!(dict::metadata(Gc::exact(default).unwrap()).is_some());
+            let template = dict::literal_template(rt, core::iter::empty()).unwrap();
+            roots.set(9, template);
+            let fresh = |rt: &mut Rt| dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &[]).unwrap();
+            let sample = fresh(rt);
+            roots.set(10, sample);
+            set(rt, sample, key, Value::FALSE).unwrap();
+            let row = fresh(rt);
+            roots.set(10, row);
+            let add = probe_attr(rt, Op::JS_SET_PROP, row, key).unwrap();
+            assert!(matches!(add, Plan::AddDict { .. }));
+            assert!(store_prop(rt, &add, row, Value::TRUE, false));
+            assert!(!store_prop(rt, &add, row, Value::FALSE, false));
+            assert_eq!(get(rt, row, key).unwrap(), Value::TRUE);
+            let late = fresh(rt);
+            roots.set(11, late);
             let absent = probe_attr(rt, Op::JS_GET_PROP, receiver, key).unwrap();
             assert!(matches!(absent, Plan::AbsentDict { .. }));
             assert_eq!(prop_value(rt, &absent, receiver), Some(Value::UNDEFINED));
@@ -1213,6 +1259,7 @@ mod tests {
             let define = get(rt, ctor, define_key).unwrap();
             roots.set(8, define);
             call(rt, define, ctor, &[default, key, descriptor]).unwrap();
+            assert!(!store_prop(rt, &add, late, Value::FALSE, false));
             assert_eq!(prop_value(rt, &absent, receiver), None);
             assert_eq!(get(rt, receiver, key).unwrap(), Value::TRUE);
         });

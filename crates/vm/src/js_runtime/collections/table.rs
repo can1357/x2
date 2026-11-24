@@ -355,21 +355,22 @@ impl Table {
         self.live.get()
     }
 
-    /// The index slot and entry position of `key`.
+    /// The index slot and entry position of `key`, or the first vacant bucket
+    /// (zero for an unallocated table). An insertion reuses it until a reindex.
     #[inline]
-    fn find(&self, key: Key) -> Option<(usize, usize, &Entry)> {
+    fn probe(&self, key: Key) -> Result<(usize, usize, &Entry), usize> {
         // SAFETY: Table is thread-confined. No caller holds a mutable borrow of either
         // buffer on entry, and comparison neither allocates nor reenters the runtime.
         // Callers consume the entry before mutating either buffer; only its value Cell
         // may be written through the returned reference.
         let (slots, entries) = unsafe { (&*self.slots.as_ptr(), &*self.entries.as_ptr()) };
-        let mask = slots.len().checked_sub(1)?;
+        let mask = slots.len().checked_sub(1).ok_or(0_usize)?;
         let (slot, pos) = self.hint.get();
         if pos != EMPTY {
             // SAFETY: a nonempty table's hint is either cleared or names a live entry.
             let entry = unsafe { entries.get_unchecked(pos as usize) };
             if entry.key.to_bits() == key.value.to_bits() {
-                return Some((slot, pos as usize, entry));
+                return Ok((slot, pos as usize, entry));
             }
         }
         let mut slot = home(key.hash, mask);
@@ -378,15 +379,20 @@ impl Table {
             // holds the position of a live entry.
             let pos = unsafe { *slots.get_unchecked(slot) };
             if pos == EMPTY {
-                return None;
+                return Err(slot);
             }
             let entry = unsafe { entries.get_unchecked(pos as usize) };
             if entry.hash == key.hash && same_key(entry.key, key.value) {
                 self.hint.set((slot, pos));
-                return Some((slot, pos as usize, entry));
+                return Ok((slot, pos as usize, entry));
             }
             slot = (slot + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn find(&self, key: Key) -> Option<(usize, usize, &Entry)> {
+        self.probe(key).ok()
     }
 
     #[inline]
@@ -442,10 +448,12 @@ impl Table {
 
     /// Sets `key` to `value`, keeping the position (and original key) of an existing entry.
     pub(super) fn set(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
-        if self.set_existing(rt, owner, key, value) {
-            Ok(())
-        } else {
-            self.append(rt, owner, key, value)
+        match self.probe(key) {
+            Ok((_, _, entry)) => {
+                Self::replace(rt, owner, entry, value);
+                Ok(())
+            }
+            Err(vacant) => self.append(rt, owner, key, value, vacant),
         }
     }
 
@@ -455,14 +463,19 @@ impl Table {
         let Some((_, _, entry)) = self.find(key) else {
             return false;
         };
+        Self::replace(rt, owner, entry, value);
+        true
+    }
+
+    #[inline]
+    fn replace(rt: &Rt, owner: Value, entry: &Entry, value: Value) {
         entry.value.set(value);
         if value.is_heap() {
             barrier(rt, owner);
         }
-        true
     }
 
-    fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
+    fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value, mut slot: usize) -> PyResult<()> {
         let live = self.live.get() + 1;
         let mut entries = self.entries.borrow_mut();
         let pos = entries.len();
@@ -474,17 +487,17 @@ impl Table {
         let reindex = live * 2 > slots.len();
         if reindex {
             Self::reindex(&mut slots, &entries, live);
+            let mask = slots.len() - 1;
+            slot = home(key.hash, mask);
+            while slots[slot] != EMPTY {
+                slot = (slot + 1) & mask;
+            }
         }
         let layout_changed = reindex || pos == entries.capacity();
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
         entries.push(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
 
-        let mask = slots.len() - 1;
-        let mut slot = home(key.hash, mask);
-        while slots[slot] != EMPTY {
-            slot = (slot + 1) & mask;
-        }
         slots[slot] = index;
         self.hint.set((slot, index));
         self.live.set(live);

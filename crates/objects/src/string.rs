@@ -27,11 +27,12 @@ mod utf16;
 
 pub(crate) use codecs::name_capi;
 pub use codecs::{builtin_utf8, encode, encode_builtin};
-pub use case::final_sigma;
+pub use case::change_case;
 pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
 pub use search::count_range;
 pub use split::{join_parts, split_word_count};
 
+pub use utf16::{affix as utf16_affix, find as utf16_find};
 use utf16::Utf16Index;
 
 const ASCII: u32 = 8;
@@ -43,6 +44,10 @@ const CONCAT: u32 = 32;
 // The content of a published string never changes, so the answer stays valid.
 const JSON_CHECKED: u32 = 128;
 const JSON_PLAIN: u32 = 256;
+// Full default case mapping leaves this immutable string unchanged. Kept separately
+// because a string containing no cased characters satisfies both conditions.
+const LOWER_UNCHANGED: u32 = 512;
+const UPPER_UNCHANGED: u32 = 1024;
 
 /// The immutable `str` family, followed by inline units or an append-buffer prefix.
 #[repr(C)]
@@ -1639,13 +1644,7 @@ pub fn joins_surrogates(left: Gc<Str>, right: Gc<Str>) -> bool {
     l != 0 && r != 0 && is_high_surrogate(left.point(l - 1)) && is_low_surrogate(right.point(0))
 }
 
-/// Whether concatenating the strs `parts` in order joins a surrogate pair at any boundary
-/// ([`joins_surrogates`]); empty parts are transparent. Non-strs are skipped.
-pub fn parts_join_surrogates(parts: &[Value]) -> bool {
-    sequence_joins_surrogates(parts.iter().filter_map(|&part| Gc::<Str>::downcast(part)))
-}
-
-/// [`parts_join_surrogates`] over a sequence of strs.
+/// Whether concatenating this sequence joins a surrogate pair across a boundary.
 fn sequence_joins_surrogates(parts: impl Iterator<Item = Gc<Str>>) -> bool {
     let mut previous: Option<Gc<Str>> = None;
     for text in parts {

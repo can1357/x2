@@ -29,6 +29,8 @@ pub struct FrozenDict {
     /// The cached `hash(self)`, valid when `hashed` is set.
     hash: Cell<i64>,
     hashed: Cell<bool>,
+    /// Sealed literal hints (growth feedback and canonical key identities).
+    pub(super) literal_flags: Cell<u8>,
     /// Assigned only to a sealed compiler literal; never exposed as a receiver shape.
     pub(super) literal_shape: Cell<u16>,
     /// Nonzero only on the destination template of a cached add-property transition.

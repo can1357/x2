@@ -323,6 +323,12 @@ impl Arena {
 
     /// Marks the slot for `walk`, returning its previous age and whether the mark is new.
     fn mark(&mut self, offset: usize, walk: Mark) -> (bool, bool) {
+        // Taking a cursor always puts its arena on the young list. If the last
+        // sweep left no young survivors and no allocation has reused this arena
+        // since, every child pointing here is old: no slot or bitmap access.
+        if walk != Mark::Major && !self.young {
+            return (true, false);
+        }
         let slot = self.slot_of(offset);
         debug_assert!(
             offset.is_multiple_of(self.class.bytes())

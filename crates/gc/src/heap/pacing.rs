@@ -4,13 +4,15 @@ use crate::arena::Census;
 
 pub(super) const DEFAULT_BUDGET: usize = 2 << 20;
 // Only churn-driven adaptation reaches this ceiling; the starting budget stays small.
-pub(super) const DEFAULT_MAX_BUDGET: usize = 16 << 20;
+const SMALL_HEAP_MAX: usize = 16 << 20;
+pub(super) const DEFAULT_MAX_BUDGET: usize = 64 << 20;
 pub(super) const MAJOR_FLOOR: usize = 32 << 20;
 
 pub(super) struct Nursery {
     pub(super) bytes: usize,
     minimum: usize,
     maximum: usize,
+    ceiling: usize,
     promoted_since_major: usize,
     /// Positive for consecutive high-survival samples, negative for low ones.
     streak: i8,
@@ -22,6 +24,7 @@ impl Nursery {
             bytes: minimum,
             minimum,
             maximum: maximum.max(minimum),
+            ceiling: maximum.min(SMALL_HEAP_MAX).max(minimum),
             promoted_since_major: 0,
             streak: 0,
         }
@@ -36,6 +39,13 @@ impl Nursery {
             && allocated.saturating_add(pending as u64) > self.bytes as u64
     }
 
+    /// Track actual old-space growth from every automatic minor, even if external
+    /// allocations helped trigger it. Such an interval cannot train the byte-rate
+    /// heuristic, but the next major's old deaths still include these promotions.
+    pub(super) fn note_promotions(&mut self, promoted: usize) {
+        self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
+    }
+
     pub(super) fn after_minor(&mut self, census: &Census, costly: bool) {
         let (promoted, freed) = (census.promoted_bytes, census.freed_bytes);
         let surviving = promoted + census.retained_bytes;
@@ -43,7 +53,6 @@ impl Nursery {
         if young == 0 {
             return;
         }
-        self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
         let eighth = young.div_ceil(8);
         if (promoted >= eighth || costly) && freed >= eighth {
             // Mixed survival can mean premature promotion. Even with few survivors the
@@ -78,8 +87,16 @@ impl Nursery {
         }
     }
 
+    /// A large *surviving* heap can amortize longer nursery intervals. Never
+    /// use the high-water allocation count (spikes of short-lived objects), or
+    /// untraced external memory, as evidence that the live managed heap is large.
+    pub(super) fn set_live_heap(&mut self, live: usize) {
+        self.ceiling = SMALL_HEAP_MAX.max(live / 4).min(self.maximum).max(self.minimum);
+        self.bytes = self.bytes.min(self.ceiling);
+    }
+
     fn grow(&mut self) {
-        self.bytes = self.bytes.saturating_mul(2).min(self.maximum);
+        self.bytes = self.bytes.saturating_mul(2).min(self.ceiling);
         self.streak = 0;
     }
 }
@@ -89,16 +106,41 @@ mod tests {
     use super::{Census, DEFAULT_BUDGET, DEFAULT_MAX_BUDGET, Nursery};
 
     fn adaptive() -> Nursery {
-        Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET)
+        let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
+        nursery.set_live_heap(DEFAULT_MAX_BUDGET * 4);
+        nursery
+    }
+
+    #[test]
+    fn large_nursery_needs_a_large_live_heap_and_contracts_after_a_spike() {
+        let mut nursery = Nursery::new(DEFAULT_BUDGET, DEFAULT_MAX_BUDGET);
+        for _ in 0..8 { nursery.grow(); }
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_MAX);
+        nursery.set_live_heap(128 << 20);
+        nursery.grow();
+        nursery.grow();
+        assert_eq!(nursery.bytes, 32 << 20);
+        nursery.set_live_heap(12 << 20);
+        assert_eq!(nursery.bytes, super::SMALL_HEAP_MAX);
     }
 
     fn sample(nursery: &mut Nursery, promoted: usize, rescued: usize, freed: usize) {
+        nursery.note_promotions(promoted);
         nursery.after_minor(&Census {
             promoted_bytes: promoted,
             retained_bytes: rescued,
             freed_bytes: freed,
             ..Census::default()
         }, false);
+    }
+
+    #[test]
+    fn externally_paced_minors_contribute_promotions_without_training_survival() {
+        let mut nursery = adaptive();
+        nursery.note_promotions(DEFAULT_BUDGET);
+        assert_eq!(nursery.bytes, DEFAULT_BUDGET);
+        nursery.after_major(Some(DEFAULT_BUDGET));
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
     }
 
     #[test]
@@ -122,7 +164,7 @@ mod tests {
         assert_eq!(nursery.bytes, DEFAULT_BUDGET, "streak was interrupted");
         sample(&mut nursery, 25, 0, 75);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
-        for _ in 0..8 {
+        for _ in 0..12 {
             sample(&mut nursery, 25, 0, 75);
         }
         assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET);
@@ -161,9 +203,7 @@ mod tests {
     #[test]
     fn only_sustained_low_survival_shrinks_and_never_below_the_start() {
         let mut nursery = adaptive();
-        nursery.grow();
-        nursery.grow();
-        nursery.grow();
+        for _ in 0..6 { nursery.grow(); }
         for _ in 0..15 {
             sample(&mut nursery, 0, 0, 80);
         }
@@ -175,7 +215,7 @@ mod tests {
             sample(&mut nursery, 0, 0, 80);
         }
         assert_eq!(nursery.bytes, DEFAULT_MAX_BUDGET / 2);
-        for _ in 0..32 {
+        for _ in 0..64 {
             sample(&mut nursery, 0, 0, 80);
         }
         assert_eq!(nursery.bytes, DEFAULT_BUDGET);

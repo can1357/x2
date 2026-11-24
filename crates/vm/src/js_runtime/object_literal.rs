@@ -131,6 +131,7 @@ fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage: Gc<Dict>) 
             next = dict::next_item(storage, &mut cursor);
         }
         if next.is_none() {
+            if dict::seed_literal_spread(rt, target, storage)? { return Ok(()); }
             cursor = 0;
             while let Some((key, value)) = dict::next_item(storage, &mut cursor) {
                 create_data(rt, target, key, value)?;

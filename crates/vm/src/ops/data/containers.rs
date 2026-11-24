@@ -687,10 +687,7 @@ pub unsafe extern "C" fn build_slice(th: *mut Thread, items: *const Value, count
 pub unsafe extern "C" fn build_str(th: *mut Thread, items: *const Value, count: usize, js: bool) -> u64 {
     // SAFETY: caller contract.
     let (rt, items) = unsafe { (Rt::from_thread(th), values(items, count)) };
-    if js && objects::string::parts_join_surrogates(items) {
-        return to_abi(objects::string::concat_utf16_parts(rt, items));
-    }
-    to_abi(format::build_str(rt, items))
+    to_abi(if js { format::build_js_str(rt, items) } else { format::build_str(rt, items) })
 }
 
 /// Appends an item to the exact list the compiler built.

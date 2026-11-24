@@ -291,6 +291,11 @@ impl<'a> Roots<'a> {
     pub fn values(&mut self, values: &[Value]) {
         if let Some(search) = self.search.as_deref_mut() {
             search.find(values);
+        } else if self.kind == CollectionKind::Major {
+            // Neither a per-value age test nor verifier search bookkeeping is
+            // needed on a full mark / ordinary verification report.
+            self.tracer.values(values);
+            return;
         }
         for &value in values {
             self.value(value);
@@ -933,6 +938,9 @@ impl Heap {
         let census = self.sweep(Scope::Young);
         let elapsed = started.elapsed();
         let ts_stop = perf_counter_ns();
+        if pending.is_some() && !self.config.stress {
+            self.nursery.note_promotions(census.promoted_bytes);
+        }
         if sample {
             let before = self.nursery.bytes;
             let previous = self.log.last_stop();
@@ -1065,8 +1073,10 @@ impl Heap {
         remembered.clear();
         *self.remembered.get_mut() = remembered;
         let census = self.sweep(Scope::Full);
-        self.nursery
-            .after_major(sample.then_some(census.freed_old_bytes));
+        if sample {
+            self.nursery.set_live_heap(census.bytes);
+        }
+        self.nursery.after_major(sample.then_some(census.freed_old_bytes));
         self.stats.major_collections += 1;
         self.stats.minor_collections_since_major = 0;
         self.stats.major_objects_collected += census.freed_objects as u64;
