@@ -225,6 +225,14 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         if super::js::control::iter_next(rec, insn)? || js_collection_next(rec, insn)? {
             return Ok(());
         }
+        if js_runtime::for_in_end(rt, iterator).is_some() {
+            let it = value_ref(rec, insn.b)?;
+            let end = helpers::call(rec, helpers::members::JS_FOR_IN_END, &[it])?;
+            let one = ki64(rec, 1)?;
+            rec.guard(IrOp::EQ, end, one)?;
+            rec.pending = Pending::IterEnd;
+            return Ok(());
+        }
         let ty = rt.type_of(iterator);
         let source = match ty.builtin.get() {
             Some(BuiltinType::BytesIterator) => Some(BuiltinType::Bytes),

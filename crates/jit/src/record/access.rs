@@ -3109,13 +3109,7 @@ fn guarded_str_entry(
         return Ok(None);
     };
     if inline {
-        // An identity-symbol suffix changes neither the semantic nor the address
-        // of a named own string. Do not admit the suffix for whole-layout guards.
-        let bits = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
-        let mask = ir_ok(rec.ir().k32(IrType::U16, u32::from(dict::DictShape::SYMBOL_SUFFIX - 1)))?;
-        let strings = rec.emit(IrOp::BAND, IrType::U16, bits.0, mask.0)?;
-        let expected = ir_ok(rec.ir().k32(IrType::U16, u32::from(shape)))?;
-        rec.guard(IrOp::EQ, strings, expected)?;
+        guard_string_shape(rec, receiver, shape)?;
     } else if !guard_dict_keys(rec, receiver, dict)? {
         return Ok(None);
     }
@@ -3129,6 +3123,46 @@ fn guarded_str_entry(
     let at = aref(rec, storage, index)?;
     let entry = ki64(rec, i64::from(entry_index))?;
     Ok(Some((at, entry, previous)))
+}
+
+/// The ordered string slots (including their absence) survive a symbol-only suffix.
+pub(super) fn guard_string_shape(rec: &mut Recorder, receiver: IrRef, shape: u16) -> RecResult<()> {
+    let bits = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
+    let mask = ir_ok(rec.ir().k32(IrType::U16, u32::from(dict::DictShape::SYMBOL_SUFFIX - 1)))?;
+    let strings = rec.emit(IrOp::BAND, IrType::U16, bits.0, mask.0)?;
+    let expected = ir_ok(rec.ir().k32(IrType::U16, u32::from(shape)))?;
+    rec.guard(IrOp::EQ, strings, expected)
+}
+
+/// Prove an own string is absent on a receiver whose metadata affects only
+/// symbol keys. For a materialized table the certificate fixes no key positions.
+pub(super) fn ordinary_named_miss(
+    rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, key: Value,
+) -> RecResult<bool> {
+    if map.shape.strings() != 0 {
+        guard_string_shape(rec, receiver, map.shape.strings())?;
+    } else {
+        if !vm::js_runtime::learn_plain_table(runtime(rec), map) || map.keys_version.get() == dict::KEYS_UNCACHEABLE {
+            return Ok(false);
+        }
+        guard_plain_table(rec, receiver)?;
+        if dict_probe(rec, map, receiver, key, None, 0, DictProbeKind::Absent)?.is_none() {
+            let key = rec.kobj(key)?;
+            let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
+            let missing = rec.kval(Value::MISSING)?;
+            rec.guard(IrOp::EQ, actual, missing)?;
+        }
+    }
+    Ok(true)
+}
+
+fn guard_plain_table(rec: &mut Recorder, receiver: IrRef) -> RecResult<()> {
+    let shape = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
+    let plain = ir_ok(rec.ir().k32(IrType::U16, u32::from(dict::DictShape::PLAIN_TABLE)))?;
+    rec.guard(IrOp::EQ, shape, plain)?;
+    let version = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::DictKeysVersion as u16)?;
+    let invalid = k32(rec, dict::KEYS_UNCACHEABLE)?;
+    rec.guard(IrOp::NE, version, invalid)
 }
 
 /// A materialized dictionary's keys version belongs to one object. At a failed
@@ -3194,6 +3228,85 @@ fn dict_entry_load(rec: &mut Recorder, at: IrRef, observed: Value) -> RecResult<
         IrType::VAL
     };
     rec.emit(IrOp::ALOAD, ty, at.0, 0)
+}
+
+/// Predict a materialized JS object's entry position without pinning the receiver's
+/// keys version. The certificate excludes string descriptors and user key comparisons;
+/// it does not imply presence, order, storage kind, or a stable entry buffer.
+pub(super) fn predicted_named_entry(
+    rec: &mut Recorder, slot: usize, map: Gc<Dict>, name: Value,
+) -> RecResult<Option<IrRef>> {
+    let Some(text) = Gc::<Str>::exact(name) else { return Ok(None); };
+    if !vm::js_runtime::learn_plain_table(runtime(rec), map)
+        || map.keys_version.get() == dict::KEYS_UNCACHEABLE
+    {
+        return Ok(None);
+    }
+    let Some((index, value_word, observed)) = dict::str_entry_slot(runtime(rec), map, text) else {
+        return Ok(None);
+    };
+    // SAFETY: the index was freshly resolved on this unchanged, live dict.
+    let physical_key = unsafe { dict::key_at(map, index) };
+    let receiver = guard_dict(rec, slot, map)?;
+    guard_plain_table(rec, receiver)?;
+    let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+    let flags = dict::MODE_DETACHED | dict::MODE_GENERAL;
+    let mask = ir_ok(rec.ir().k32(IrType::U8, u32::from(flags)))?;
+    let layout = rec.emit(IrOp::BAND, IrType::U8, mode.0, mask.0)?;
+    // A general entry has three words (hash, key, value); a string entry has two.
+    let general = (value_word + 1) / (index as usize + 1) == 3;
+    let bits = if general { dict::MODE_GENERAL } else { 0 }
+        | if map.has_embedded_table() { 0 } else { dict::MODE_DETACHED };
+    let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(bits)))?;
+    rec.guard(IrOp::EQ, layout, expected)?;
+    let descriptor = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictLiteralOwner as u16)?;
+    let table = if bits & dict::MODE_DETACHED == 0 {
+        descriptor
+    } else {
+        let table = js_probe_load(rec, descriptor, 0, IrType::PTR)?;
+        let null = kptr(rec, 0)?;
+        rec.guard(IrOp::NE, table, null)?;
+        table
+    };
+    let len = js_probe_load(rec, table, (Dict::ENTRIES_LEN_OFFSET - size_of::<Dict>()) as i64, IrType::I64)?;
+    let minimum = ki64(rec, i64::from(index))?;
+    rec.guard(IrOp::UGT, len, minimum)?;
+    let entries = js_probe_load(rec, table, (Dict::ENTRIES_OFFSET - size_of::<Dict>()) as i64, IrType::PTR)?;
+    let key_word = ki64(rec, (value_word - 1) as i64)?;
+    let at = aref(rec, entries, key_word)?;
+    let live = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+    if physical_key != name && let Some(bytes) = objects::string::narrow_units(&text)
+        && (1..=8).contains(&bytes.len()) {
+        // Decoded or copied objects can give each row its own equal key. Check short
+        // inline Latin-1 spellings without hashing or pinning any one key object.
+        let key = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), live.0, 0)?;
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, key.0, Field::StrLength as u16)?;
+        let expected = ki64(rec, bytes.len() as i64)?;
+        rec.guard(IrOp::EQ, len, expected)?;
+        let state = rec.emit(IrOp::FLOAD, IrType::U32, key.0, Field::StrState as u16)?;
+        let mask = k32(rec, Str::PREFIX_FLAG | 6)?;
+        let state = rec.emit(IrOp::BAND, IrType::U32, state.0, mask.0)?;
+        let zero = k32(rec, 0)?;
+        rec.guard(IrOp::EQ, state, zero)?;
+        let base = rec.emit(IrOp::FREF, IrType::PTR, key.0, Field::StrData as u16)?;
+        let mut offset = 0;
+        for (width, ty, mode) in [(8, IrType::I64, 3), (4, IrType::U32, 2), (2, IrType::U16, 1), (1, IrType::U8, 0)] {
+            if offset + width > bytes.len() { continue; }
+            let at = js_probe_address(rec, base, offset as i64)?;
+            let got = rec.emit(IrOp::XLOAD, ty, at.0, mode | XLOAD_READONLY)?;
+            let mut raw = [0u8; 8];
+            raw[..width].copy_from_slice(&bytes[offset..offset + width]);
+            let bits = u64::from_le_bytes(raw);
+            let expected = if width == 8 { ki64(rec, bits as i64)? } else { ir_ok(rec.ir().k32(ty, bits as u32))? };
+            rec.guard(IrOp::EQ, got, expected)?;
+            offset += width;
+        }
+    } else {
+        calls::guard_identity(rec, live, physical_key)?;
+    }
+    let word = ki64(rec, value_word as i64)?;
+    let at = aref(rec, entries, word)?;
+    dict_entry_load(rec, at, observed).map(Some)
 }
 
 /// A `JavaScript` own-property read of the exact dict in slot `slot` (`dict`) at the key `key`
@@ -3530,7 +3643,10 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
             let cell = rec.value(slot);
             Ok(heap_ref(rec, slot)?.map(|r| (r, cell)))
         }
-        CellSource::LazySlot(_) => Ok(None),
+        CellSource::LazySlot(slot) => {
+            let (r, boxed) = lazy_binding(rec, slot as usize)?;
+            Ok(boxed.then(|| (r, rec.value(slot as usize))))
+        }
         CellSource::Closure(entry) => {
             // SAFETY: every running frame's header holds an exact function.
             let function = unsafe { frame_function(frame_function_value(rec)) };
@@ -3620,9 +3736,92 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
     }
 }
 
+/// A captured RHS of a fused case conversion and comparison. Do not stage the
+/// LOAD_CELL destination: all guards still resume before the original conversion.
+pub(super) fn captured_string(rec: &mut Recorder, index: usize) -> RecResult<IrRef> {
+    let Some((cell, _)) = cell_ref(rec, index, true)? else {
+        return Err(Abort("fused comparison lost its capture"));
+    };
+    rec.emit(IrOp::FLOAD, IrType::STR.guarded(), cell.0, Field::CellContents as u16)
+}
+
+fn lazy_slot(rec: &Recorder, index: usize) -> Option<usize> {
+    match rec.code().cells().get(index)?.source {
+        CellSource::LazySlot(slot) => Some(slot as usize),
+        _ => None,
+    }
+}
+
+/// A lazy binding holds either a cell or its unwrapped initial value. `OBJ` alone
+/// cannot distinguish those cases. Special values are exact-value guarded by `get`.
+fn lazy_binding(rec: &mut Recorder, slot: usize) -> RecResult<(IrRef, bool)> {
+    let value = rec.value(slot);
+    let r = rec.get(slot)?;
+    if rec.ty(r).base() == IrType::OBJ {
+        guard_type_is(rec, r, runtime(rec).type_of(value))?;
+    }
+    Ok((r, Gc::<vm::cell::ClosureCell>::downcast(value).is_some()))
+}
+
+fn new_cell(rec: &mut Recorder, contents: IrRef) -> RecResult<IrRef> {
+    helpers::guard_unobserved_allocs(rec)?;
+    let value = helpers::call(rec, helpers::NEW_CELL, &[contents])?;
+    rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), value.0, 0)
+}
+
+/// Ordinary cells are allocated now; iteration-local lazy cells stay raw until captured.
+pub(super) fn make_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    use compiler::opflags::{MAKE_CELL_LAZY_EMPTY, MAKE_CELL_LAZY_NEXT};
+    let contents = match insn.d {
+        MAKE_CELL_LAZY_EMPTY => {
+            let empty = kval(rec, Value::UNBOUND)?;
+            rec.set(insn.a, empty);
+            return Ok(());
+        }
+        MAKE_CELL_LAZY_NEXT => {
+            let (r, boxed) = lazy_binding(rec, insn.a)?;
+            if !boxed { return Ok(()); }
+            // A cell stored as a user value needs an outer cell. Leave that case to
+            // the interpreter rather than confusing a value with its binding.
+            let Some(value) = cell_contents(rec.value(insn.a)) else { return generic::callg(rec, insn); };
+            if value.is_obj() { return generic::callg(rec, insn); }
+            let live = rec.emit(IrOp::FLOAD, IrType::VAL, r.0, Field::CellContents as u16)?;
+            let ty = super::value_type(value);
+            let raw = if ty == IrType::VAL || super::is_kpri(ty) {
+                let expected = kval(rec, value)?;
+                rec.guard(IrOp::EQ, live, expected)?;
+                expected
+            } else {
+                rec.emit(IrOp::UNBOX, ty.guarded(), live.0, 0)?
+            };
+            rec.set(insn.a, raw);
+            return Ok(());
+        }
+        0 => kval(rec, Value::UNBOUND)?,
+        _ => value_ref(rec, insn.a)?,
+    };
+    if runtime(rec).heap().alloc_observed() { return generic::callg(rec, insn); }
+    let cell = new_cell(rec, contents)?;
+    rec.set(insn.a, cell);
+    Ok(())
+}
+
 /// `CELL_REF A, D`: the cell itself (a frame slot's cell, or the frame function's closure
 /// entry) to A; anything else through `CALLG`.
 pub(super) fn cell_reference(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if let Some(slot) = lazy_slot(rec, insn.d as usize) {
+        let (contents, boxed) = lazy_binding(rec, slot)?;
+        let cell = if boxed {
+            contents
+        } else {
+            if runtime(rec).heap().alloc_observed() { return generic::callg(rec, insn); }
+            let cell = new_cell(rec, contents)?;
+            rec.set(slot, cell);
+            cell
+        };
+        rec.set(insn.a, cell);
+        return Ok(());
+    }
     let Some((cell, _)) = cell_ref(rec, insn.d as usize, false)? else {
         return generic::callg(rec, insn);
     };
@@ -3630,9 +3829,8 @@ pub(super) fn cell_reference(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// `MAKE_FUNCTION A, B, C` whose window (optional inputs, then closure cells) holds at most
-/// two values: a `NEWFUNC` of the code and spec constants, the frame's function (its globals
-/// and builtins) and the window values; anything else through `CALLG`.
+/// `MAKE_FUNCTION A, B, C`: a small window can sink as `NEWFUNC`; a wider
+/// capture-only window builds its closure tuple once and shares it with the function.
 pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let code = rec.code();
     let (Some(&code_k), Some(&spec_k)) = (code.consts().get(insn.b), code.consts().get(insn.c))
@@ -3650,10 +3848,24 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     .filter(|&flag| spec.inputs.contains(flag))
     .count();
     let count = inputs + spec.cells as usize;
-    if count > 2 || Gc::<vm::code::Code>::downcast(code_k).is_none()
+    if Gc::<vm::code::Code>::downcast(code_k).is_none()
         || runtime(rec).heap().alloc_observed()
     {
         return generic::callg(rec, insn);
+    }
+    if count > 2 {
+        if inputs != 0 { return generic::callg(rec, insn); }
+        helpers::guard_unobserved_allocs(rec)?;
+        let cells = (0..count)
+            .map(|index| value_ref(rec, spec.base as usize + index))
+            .collect::<RecResult<Vec<_>>>()?;
+        let closure = new_tuple(rec, &cells)?;
+        let code = rec.kobj(code_k)?;
+        let parent = frame_function_ref(rec)?;
+        let value = helpers::call(rec, helpers::CAPTURE_FUNCTION, &[code, parent, closure])?;
+        let function = rec.emit(IrOp::UNBOX, IrType::FUNC.guarded(), value.0, 0)?;
+        rec.set(insn.a, function);
+        return Ok(());
     }
     let none = kval(rec, Value::NONE)?;
     let mut window = [none; 2];
@@ -3694,6 +3906,14 @@ fn cell_contents(cell: Value) -> Option<Value> {
 /// `LOAD_CELL A, D`: load the live cell contents and guard against an empty cell, or
 /// guard the loaded identity for self recursion. An observed empty cell runs through `CALLG`.
 pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if let Some(slot) = lazy_slot(rec, insn.d as usize) {
+        let (value, boxed) = lazy_binding(rec, slot)?;
+        if !boxed {
+            if rec.value(slot).is_unbound() { return generic::callg(rec, insn); }
+            rec.set(insn.a, value);
+            return Ok(());
+        }
+    }
     let Some((cell, value)) = cell_ref(rec, insn.d as usize, true)? else {
         return generic::callg(rec, insn);
     };
@@ -3722,6 +3942,15 @@ pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// `STORE_CELL A, D`: `FSTORE cell.contents` + `OBAR cell`.
 pub(super) fn store_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if let Some(slot) = lazy_slot(rec, insn.a) {
+        let (_, boxed) = lazy_binding(rec, slot)?;
+        if !boxed {
+            let (value, is_cell) = lazy_binding(rec, insn.d as usize)?;
+            if is_cell { return generic::callg(rec, insn); }
+            rec.set(slot, value);
+            return Ok(());
+        }
+    }
     let Some((cell, value)) = cell_ref(rec, insn.a, false)? else {
         return generic::callg(rec, insn);
     };

@@ -25,6 +25,9 @@ use crate::ir::{Field, IrOp, IrRef, IrType};
 /// specialise on): the instruction's snapshot, then the step.
 pub(super) fn callg(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if rec.depth() != 0 {
+        if rec.callg_ops.is_some() && matches!(insn.op, Op::CALL | Op::CALL_KW | Op::CALL_METHOD) {
+            eprintln!("[jit] unsupported inline call at pc {}: {}", insn.pc, rec.describe_callee(insn));
+        }
         return Err(Abort("generic instruction in an inlined frame"));
     }
     // The step writes the frame back as `Value`s: no slot may hold a wide int (`i64`), so they

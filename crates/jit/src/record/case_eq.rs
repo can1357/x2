@@ -167,6 +167,8 @@ enum Other {
         result: usize,
         name: Value,
     },
+    /// A read of an enclosing closure cell staged just before the comparison.
+    Capture { index: usize, result: usize },
     /// A register the group does not write, or a constant, as it is.
     Plain(Operand),
 }
@@ -226,6 +228,17 @@ fn shape(rec: &Recorder, insn: &Insn, method: &str, js: bool) -> Option<Shape> {
     let left = insn.a;
     let next = decode(code, insn.next)?;
     let load = if js { Op::JS_LOAD_METHOD } else { Op::LOAD_METHOD };
+    if js && next.op == Op::LOAD_CELL && next.a != left {
+        let index = next.d as usize;
+        if !matches!(code.cells().get(index)?.source, compiler::CellSource::Closure(_)) {
+            return None;
+        }
+        let consumer = decode(code, next.next)?;
+        let eq = equality(rec, &consumer)?;
+        if eq.other(left)? != Operand::Reg(next.a) { return None; }
+        return Some(Shape { other: Other::Capture { index, result: next.a },
+            consumer, eq, distance: 2, writes: [left, next.a, left, next.a] });
+    }
     if next.op != load {
         let eq = equality(rec, &next)?;
         let other = eq.other(left)?;
@@ -346,6 +359,7 @@ pub(super) fn consume(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<Scrat
             }
             rec.value(result)
         }
+        Other::Capture { result, .. } => rec.value(result),
         Other::Plain(Operand::Reg(slot)) => rec.value(slot),
         Other::Plain(Operand::Const(value)) => value,
     };
@@ -381,6 +395,7 @@ pub(super) fn consume(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<Scrat
                 receiver
             }
         }
+        Other::Capture { index, .. } => super::access::captured_string(rec, index)?,
         Other::Plain(Operand::Reg(slot)) => rec.get(slot)?,
         Other::Plain(Operand::Const(value)) => rec.constant(value)?,
     };

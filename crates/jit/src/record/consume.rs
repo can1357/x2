@@ -475,6 +475,7 @@ impl Recorder {
         self.frames.push(InlineFrame {
             base_slot,
             function: deferred.function_ref,
+            marker: deferred.function_ref,
             value: deferred.function,
             ret_pc: insn.pc,
             ret_dst,

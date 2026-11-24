@@ -50,6 +50,10 @@ pub(super) fn record(
     {
         return Ok(false);
     }
+    if leaf == JsLeaf::StringLocaleCompare && args.len() != 1 {
+        // Locales and options change collation and may have observable getters.
+        return Ok(false);
+    }
     let limit = leaf.arg_limit();
     if let Some(limit) = limit {
         args.end = args.end.min(args.start + limit);

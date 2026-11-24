@@ -1573,7 +1573,8 @@ frame's plus the inline depth.
 
 | Callee | Window, values | IR |
 |---|---|---|
-| `CALL` of an exact function | B, the C values | identity guard; defaults as constants under `func.version`; `push_frame` |
+| `CALL` of an exact Python function | B, the C values | identity guard; defaults as constants under `func.version`; `push_frame` |
+| Positional call to a JS closure | B or B+1; receiver if supplied, missing parameters `undefined` and excess inputs dropped on the plain binder path | guard the exact function tag, live `func.code`, and linked entry. The live closure supplies the captures, globals and builtins. Exits restore that same closure into `FUNC_SLOT` using a code marker and a normal value entry; a side head can inherit the function from the parent's materialized slot without an exemplar-identity guard. |
 | `CALL_METHOD` with a receiver (`LOAD_METHOD_FUNC`/`_POLY`) | B, the receiver and the C values | as above |
 | `CALL_METHOD` with `NO_SELF` (`LOAD_METHOD_MODULE`, staticmethods) | B + 1, the C values | `NO_SELF` guard on R[B]; as above |
 | `math.isfinite`/`isFinite` or `math.isnan`/`isNaN` | one positional immediate int or float | identity and definition-word guards, then the boolean inline ([jit-ir.md §6.3](jit-ir.md#63-typed-native-calls-helperstyped-recordcallstypedrs-adr-0184)); other arguments keep the language binding's conversions |
@@ -2040,7 +2041,11 @@ caller's resume pc (`RET_SLOT`). This needs a `Py` frame kind, and the caller's 
   caller's continuation has no trace, the engine arms it and the anchor waits disarmed (the
   callee's `Return` tail arms it again) or the exit waits `RETURN_REARM` more exits, instead of
   recording an abort (`no return target yet`) that would blacklist it. An anchorless resume
-  point does not wait. A hot caller-guard failure at the returning trace's own anchor can
+  point does not wait. A blacklisted JS continuation likewise permits a guarded
+  `DownExit` into its caller. A native callback's entry frame returns to its native driver: it
+  has no bytecode continuation to compile. A hot exit at that return waits instead of
+  recording a bare return; future bytecode callers can still specialize the exit.
+  A hot caller-guard failure at the returning trace's own anchor can
   record a side trace through the saved `RETURN` to specialize on a different caller.
 - **Exclusions.** Return links do not pop a native-resumed generator or a general `Cont`
   frame. A class call's `CONT_INIT` can use `DownRec` into a traced continuation without

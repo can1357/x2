@@ -2948,6 +2948,67 @@ console.log("constructors ok");
 "#;
 
 #[test]
+fn js_case_compare_reloads_captured_operand_after_deopt() {
+    let scratch = Scratch::new("captured_fold");
+    let script = scratch.write("fold.js", r#"
+function make(target) {
+    function scan(text) {
+        let hits = 0;
+        for (let i = 0; i < 300; i++) if (text.toLowerCase() === target) hits++;
+        return hits;
+    }
+    return [scan, value => {target = value;}];
+}
+const [scan, set] = make("id");
+if (scan("ID") !== 300) throw Error("warmup");
+set(17);
+if (scan("ID") !== 0) throw Error("changed type");
+set("i\u0307");
+if (scan("\u0130") !== 300) throw Error("changed text");
+console.log("fold ok");
+"#);
+    let args = ["--baseline=off", "--jit-hotloop=4", "--jit-dump=ir,trace"];
+    let (ir, events) = run_ok(&args, &script);
+    assert!(ir.ends_with("fold ok\n"));
+    let body = assert_member_trace(&ir, &events, "make.<locals>.scan");
+    assert!(body.contains("call:str_eq_fold"), "{body}");
+}
+
+#[test]
+fn js_inlined_callbacks_restore_the_current_closure_on_exit() {
+    let scratch = Scratch::new("js_closure_exit");
+    let script = scratch.write("closure_exit.js", r#"
+function make(seed) {
+    let captured = seed;
+    return (i) => {
+        captured++;
+        if (i === 123) return captured + 10000;
+        return captured;
+    };
+}
+function drive(f) {
+    let sum = 0;
+    for (let i = 0; i < 160; i++) sum += f(i);
+    return sum;
+}
+for (let seed = 0; seed < 60; seed++) {
+    const sum = drive(make(seed));
+    if (sum !== 160 * seed + 22880) throw Error(`wrong closure: ${seed} ${sum}`);
+}
+console.log("closures ok");
+"#);
+    let flags = ["--baseline=off", "--jit=on", "--jit-hotloop=4", "--gc-verify"];
+    let mut stress = flags.to_vec();
+    stress.push("--deopt-stress");
+    assert_eq!(run_ok(&stress, &script).0, "closures ok\n");
+    let mut diagnostics = flags.to_vec();
+    diagnostics.push("--jit-dump=ir,trace");
+    let (ir, events) = run_ok(&diagnostics, &script);
+    let body = assert_member_trace(&ir, &events, "drive");
+    assert!(body.contains("func.code") && body.contains(" depth 1 "), "{body}");
+}
+
+#[test]
 fn js_constructor_traces_guard_live_construction_and_resume_body_exits() {
     let s = Scratch::new("js_constructors");
     let script = s.write("constructors.js", format!("{CHECK}{CONSTRUCTOR_TRACES}"));
@@ -3376,6 +3437,41 @@ console.log(aliasedDicts(1500, false));
 console.log(aliasedDicts(1500, true));
 console.log(heapBarriers(1500));
 "#;
+
+#[test]
+fn js_traced_named_slots_recheck_metadata_and_key_position() {
+    let scratch = Scratch::new("js_named_slot");
+    let script = scratch.write("slots.js", r#"
+const tag = Symbol("tag");
+const rows = [];
+for (let i = 0; i < 128; i++) {
+    const r = Object.assign({}, JSON.parse(`{"id":${i},"name":"item"}`));
+    if (i % 3 === 0) r.extra = i;
+    Object.defineProperty(r, tag, {value:i, configurable:true});
+    rows.push(r);
+}
+function read() {
+    let n = 0;
+    for (let i = 0; i < rows.length; i++) n += rows[i].id + (rows[i].rank ?? 0);
+    return n;
+}
+for (let j = 0; j < 40; j++) if (read() !== 8128) throw Error("warmup");
+let called = 0;
+Object.defineProperty(rows[42], "id", {get() { called++; return 100; }});
+Object.setPrototypeOf(rows[43], {get rank() { called++; return 9; }});
+delete rows[44].id;
+rows[44].id = 2;
+rows[45].rank = 3;
+for (let j = 0; j < 40; j++) if (read() !== 8156) throw Error("slot");
+if (called !== 80) throw Error(`getter count ${called}`);
+console.log("named slots ok");
+"#);
+    for stress in [false, true] {
+        let mut args = vec!["--baseline=off", "--jit-hotloop=4", "--gc-verify"];
+        if stress { args.push("--deopt-stress"); }
+        assert_eq!(run_ok(&args, &script).0, "named slots ok\n");
+    }
+}
 
 #[test]
 fn js_dict_property_loops_keep_typed_phis_and_handle_identical_alias_and_gc() {

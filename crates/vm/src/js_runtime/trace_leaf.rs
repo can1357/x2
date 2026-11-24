@@ -62,6 +62,9 @@ pub enum JsLeaf {
     StringPadEnd,
     StringCharAt,
     StringAt,
+    StringMatch,
+    RegExpTest,
+    StringLocaleCompare,
 }
 
 impl JsLeaf {
@@ -119,9 +122,13 @@ impl JsLeaf {
                 "charCodeAt" => StringCharCodeAt,
                 "codePointAt" => StringCodePointAt,
                 "indexOf" => StringIndexOf,
+                "match" => StringMatch,
+                "localeCompare" => StringLocaleCompare,
                 "slice" => StringSlice,
                 _ => return None,
             }
+        } else if in_table(super::regexp::REGEXP_METHODS) && def.name == "test" {
+            RegExpTest
         } else if in_table(protos::OBJECT_METHODS) && def.name == "hasOwnProperty" {
             ObjectHasOwnProperty
         } else if in_table(collections::MAP_METHODS) {
@@ -178,7 +185,7 @@ impl JsLeaf {
         matches!(self, ArrayPush | ArrayPop | ArrayJoin | ArraySlice | ArrayIndexOf
             | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
             | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty
-            | StringCharAt | StringAt)
+            | StringCharAt | StringAt | StringMatch | StringLocaleCompare)
     }
 
     /// Whether the operation uses an exact Map or Set receiver's storage.
@@ -228,6 +235,9 @@ impl JsLeaf {
                 (0..list::len(items)).all(|i| plain(list::item_at(items, i).expect("in bounds")))
             }),
             StringSplit => receiver.is_str() && (a0.is_str() || a0.is_undefined()) && plain(a1),
+            StringMatch => receiver.is_str() && super::regexp::trace_readable(rt, a0, true),
+            RegExpTest => a0.is_str() && super::regexp::trace_readable(rt, receiver, false),
+            StringLocaleCompare => receiver.is_str() && a0.is_str() && super::intl::default_collator_ready(rt),
             StringUpper | StringLower => receiver.is_str(),
             StringPadStart | StringPadEnd => receiver.is_str() && plain(a0) && plain(a1),
             StringCharCodeAt | StringCodePointAt | StringCharAt | StringAt => receiver.is_str() && plain(a0),
@@ -307,6 +317,9 @@ impl JsLeaf {
             StringAt => protos::string_at(rt, Value::NONE, &method),
             StringIndexOf => protos::string_index_of(rt, Value::NONE, &method),
             StringSlice => protos::string_slice(rt, Value::NONE, &method),
+            StringMatch => super::regexp::regexp_match(rt, a0, receiver),
+            RegExpTest => super::regexp::regexp_test(rt, receiver, &[a0]),
+            StringLocaleCompare => super::intl::locale_compare(rt, receiver, a0, Value::UNDEFINED, Value::UNDEFINED),
             ObjectKeys => globals::object_keys(rt, Value::NONE, &args),
             _ => unreachable!("fixed JS leaf"),
         }

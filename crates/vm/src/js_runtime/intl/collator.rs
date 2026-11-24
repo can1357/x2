@@ -30,6 +30,11 @@ pub(super) static FUNCTIONS: &[MethodDef] = natives! {
 /// (`JSGlobalObject::defaultCollator`).
 static DEFAULT_COLLATOR: StateKey = StateKey::new("js.intl.default_collator");
 
+/// Only the warmed default collator compares exact strings without a guest call.
+pub(crate) fn default_collator_ready(rt: &Rt) -> bool {
+    !state_rt(rt, &DEFAULT_COLLATOR).is_unbound()
+}
+
 /// An open `UCollator` with what JSC derives from it once opened.
 pub(super) struct Collator {
     /// The ICU collator.

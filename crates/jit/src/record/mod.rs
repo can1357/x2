@@ -69,6 +69,7 @@ use compiler::opflags::{JS_UNARY_TOSTRING, RAISE_EXC, RAISE_JS, YIELD_DELEGATED}
 use compiler::{CodeFlags, ExceptionEntry, LiveSets};
 use gc::Roots;
 use objects::Gc;
+use objects::string::Str;
 use vm::VmThread;
 use vm::code::Code;
 use vm::cpu_profile::Charge;
@@ -551,8 +552,10 @@ enum ConstructorReturn {
 struct InlineFrame {
     /// The callee's BASE relative to the loop BASE.
     base_slot: usize,
-    /// The actual function: a constant after an identity guard, or a proven fresh `NEWFUNC`.
+    /// Actual closure, restored into FUNC_SLOT when dynamic.
     function: IrRef,
+    /// Non-generator frame marker: the static function or the dynamic closure's fixed code.
+    marker: IrRef,
     /// The callee function.
     value: Value,
     /// The caller's resume pc: the word after the call (a word offset in the caller's code).
@@ -1191,17 +1194,30 @@ impl Recorder {
             if frame.flags != 0 && !known {
                 return Err(Abort("side trace in a continuation frame"));
             }
-            // A seeded frame currently carries an identity-guarded constant. Never seed
-            // one from the particular closure the slow exit just materialised.
-            let value = frame.function.constant().ok_or(Abort("side trace in a fresh function"))?;
+            let base_slot = frame.base_slot as usize;
+            // The side head writes the dynamic header value among the parent's ordinary
+            // entries. Load it at entry, while it is live; never specialize on the closure
+            // from the recording run. The parent guarded its code and type.
+            let (value, function, marker) = if let Some(value) = frame.function.constant() {
+                let r = self.kobj(value)?;
+                (value, r, r)
+            } else {
+                let slot = base_slot.checked_add_signed(FUNC_SLOT).ok_or(Abort("malformed dynamic frame"))?;
+                // SAFETY: the full parent restore populated this frame's header.
+                let value = unsafe { self.frame_base.add(slot).read() };
+                let code = frame.function.code().ok_or(Abort("dynamic frame without code"))?;
+                if Gc::<Function>::exact(value).is_none_or(|func| func.code() != code) {
+                    return Err(Abort("dynamic frame changed while recording"));
+                }
+                let r = self.emit(IrOp::SLOAD, IrType::FUNC, slot_literal(slot)?, SLOAD_PARENT)?;
+                (value, r, self.kobj(code.value(&vm.rt))?)
+            };
             let callee = Gc::<Function>::exact(value).ok_or(Abort("callee is not a function"))?;
             let code = callee.code();
             if !code.has_flags(CodeFlags::OPTIMIZED) || code.is_resumable() {
                 return Err(Abort("callee without OPTIMIZED"));
             }
             let live = live_of(code)?;
-            let base_slot = frame.base_slot as usize;
-            let function = self.kobj(value)?;
             // A class call's `__init__` frame: the instance, the call's value, is the second
             // of the two saved words below its header (the exit restored both).
             // The two saved words below a continuation's header (the exit restored them): the
@@ -1235,6 +1251,7 @@ impl Recorder {
             self.frames.push(InlineFrame {
                 base_slot,
                 function,
+                marker,
                 value,
                 ret_pc: frame.ret_pc,
                 ret_dst: frame.ret_dst,
@@ -1411,6 +1428,7 @@ impl Recorder {
             self.frames.push(InlineFrame {
                 base_slot,
                 function,
+                marker: function,
                 value: function_value,
                 ret_pc: record.resume,
                 ret_dst,
@@ -2182,6 +2200,7 @@ impl Recorder {
             base_slot,
             function,
             value: function_value,
+            marker: function,
             ret_pc: insn.pc,
             ret_dst,
             nargs: 0,
@@ -2791,10 +2810,12 @@ impl Recorder {
             let body = self.baseslot + self.code.framesize() + FRAME_HEADER_SLOTS;
             self.max_top = self.max_top.max(u32::try_from(body).unwrap_or(u32::MAX));
         }
+        let marker = if function_ref.is_const() { function_ref } else { self.kobj(code.value(access::runtime(self)))? };
         self.frames.push(InlineFrame {
             base_slot,
             function: function_ref,
             value: function,
+            marker,
             ret_pc: insn.next,
             ret_dst,
             nargs,
@@ -3218,12 +3239,7 @@ impl Recorder {
                     let slot =
                         u32::try_from(frame.base_slot).map_err(|_| Abort("slot out of range"))?;
                     let data = FrameData::new(frame.ret_pc, frame.data_flags(), frame.nargs);
-                    let marker = if frame.function.is_const() {
-                        frame.function
-                    } else {
-                        crate::ir::sunk::format_args(&self.ir, self.ir.ins(frame.function).ref1())
-                            .ok_or(Abort("fresh frame without a construction"))?[0]
-                    };
+                    let marker = frame.marker;
                     entries.push(SnapEntry::frame(slot, marker, frame.ret_dst));
                     entries.push(SnapEntry(data.0));
                     if !frame.function.is_const() {
@@ -3447,7 +3463,7 @@ impl Recorder {
         // function the loop calls, too (ADR 0161): every loop of an inlined callee is nested
         // in the trace's own.
         let small_trip = backward
-            && self.is_loop_root()
+            && (self.is_loop_root() || (!self.frames.is_empty() && (self.entry || self.stitch)))
             && if self.frames.is_empty() {
                 // Only a loop nested in the trace's own (an enclosing loop is left, not
                 // unrolled).
@@ -3831,7 +3847,10 @@ impl Recorder {
         }
         if self.callg_ops.is_some() {
             // (`--jit-dump=trace`: what ended a call's recording, before it stitches or links.)
-            eprintln!("[jit] fall back at pc {}: {}", self.pc, abort.0);
+            let code = Gc::<Str>::downcast(self.code.qualname());
+            let name = code.map_or_else(|| "?".into(), |s| s.to_string());
+            let op = self.insn.map(|insn| insn.form);
+            eprintln!("[jit] fall back at pc {}: {} [{name} {op:?}]", self.pc, abort.0);
         }
         if self.start.nest {
             // A loop nest is one loop or nothing (ADR 0161): no trace that ends before a call.
@@ -4321,6 +4340,7 @@ impl Recorder {
             Op::BUILD_LIST => access::build_list(self, insn),
             Op::BUILD_DICT => fixed_dict::build(self, insn),
             Op::BUILD_DICT_SHAPE => fixed_dict::build_shape(self, insn),
+            Op::MAKE_CELL => access::make_cell(self, insn),
             Op::MAKE_FUNCTION => access::make_function(self, insn),
             Op::CELL_REF => access::cell_reference(self, insn),
             Op::BUILD_SLICE => {
@@ -5543,16 +5563,20 @@ impl Recorder {
         // its start is its head, which writes its parent exit's values, and its code relies on
         // the parent's guards.
         let own = code == self.start.code && resume == self.header && self.stitch;
+        // SAFETY: the recording's thread has its engine registered for its life.
+        let engine = unsafe { Engine::of(VmThread::from_thread(self.st.th)) }?;
         let trace = if own {
             Some(0)
         } else {
-            // SAFETY: the recording's thread has its engine registered for its life.
-            let engine = unsafe { Engine::of(VmThread::from_thread(self.st.th)) }?;
-            engine
-                .trace_at(code, resume)
-                .filter(|&id| engine.trace(id).is_some())
+            engine.trace_at(code, resume).filter(|&id| engine.trace(id).is_some())
         };
-        let link = return_link(code, resume, k, trace)?;
+        let link = return_link(code, resume, k, trace).or_else(|| {
+            // A blacklisted continuation cannot become a link target, just like
+            // an anchorless word. Pop into the interpreter at the caller instead
+            // of repeatedly recording an empty RETURN and blacklisting its exit.
+            (code.has_flags(CodeFlags::JS) && engine.is_blacklisted(resume_pc))
+                .then_some(Link::DownExit { k, code })
+        })?;
         let down_exit = matches!(link, Link::DownExit { .. });
         let has_cells = !code.cells().is_empty();
         if init && (down_exit || has_cells) {
@@ -6285,6 +6309,10 @@ impl TraceRecorder {
             End::Abort(reason) => reason,
         };
         *self.live_roots.borrow_mut() = None;
+        if self.dump & JIT_DUMP_TRACE != 0 {
+            let code = Gc::<Str>::downcast(start.code.qualname());
+            eprintln!("[jit] recording failed [{} pc {}]: {}", code.map_or_else(|| "?".into(), |s| s.to_string()), start.anchor, reason.0);
+        }
         self.aborts.borrow_mut().push((start.anchor, reason.0));
         engine.abort(&start, reason);
     }

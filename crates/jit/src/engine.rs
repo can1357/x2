@@ -2078,7 +2078,7 @@ impl Engine {
             .get(start.anchor as usize)
             .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
             // SAFETY: caller contract: `base` is the anchor's live frame.
-            && unsafe { self.waits_for_continuation(base) }
+            && unsafe { self.waits_for_continuation(base) || returns_to_native(base) }
         {
             // SAFETY: as above.
             unsafe { self.arm_return_continuation(base, None) };
@@ -3456,7 +3456,9 @@ impl Engine {
         let recordable = !tail
             && snapshot.kind == ExitKind::Guard
             && (snapshot.frames.is_empty() || !self.options.knobs.noframeside)
-            && snapshot.frames.iter().all(|frame| frame.function.constant().is_some())
+            && snapshot.frames.iter().all(|frame| frame.function.constant().is_some() ||
+                frame.base_slot.checked_add_signed(FUNC_SLOT as i32).is_some_and(|slot|
+                    snapshot.entries.iter().any(|e| e.slot == slot && !matches!(e.loc, crate::trace::Loc::Sunk(_)))))
             && (snapshot.sunk.is_empty() || !self.options.knobs.nosunkside)
             && snapshot.generators.is_empty()
             // A head makes delayed stores (jit-ir.md §5.10; those naming a sunk object in its
@@ -3676,13 +3678,17 @@ impl Engine {
             // continuation that can never be armed does not wait (`waits_for_continuation`):
             // the side trace can pop the frame and exit at an anchorless caller word, or
             // give up if no return link is possible.
-            let waits = returns
-                && resume == anchor
-                // SAFETY: the exit restored and published the returning frame at its BASE.
-                && unsafe { self.waits_for_continuation(state.base()) };
+            // Returning to a native caller cannot link into another trace. Keep this
+            // exit available to a later bytecode caller instead of repeatedly trying
+            // (then permanently blacklisting) an empty return recording.
+            // SAFETY: the exit restored and published the returning frame at its BASE.
+            let native = returns && unsafe { returns_to_native(state.base()) };
+            let waits = native || (returns && (resume == anchor || trace.code.has_flags(compiler::CodeFlags::JS))
+                // SAFETY: as above.
+                && unsafe { self.waits_for_continuation(state.base()) });
             if waits {
                 // SAFETY: the exit restored and published the returning frame at its BASE.
-                unsafe { self.arm_return_continuation(state.base(), None) };
+                if !native { unsafe { self.arm_return_continuation(state.base(), None) }; }
                 counter.set(0);
                 self.rearm_exit(id, exitno, RETURN_REARM);
             } else {
@@ -3977,6 +3983,12 @@ impl Engine {
         // minimum for coroutine and async-generator fragments. For other non-loops,
         // the model covers only the work before their tail links to another pass or trace.
         let looping = trace.tail.get().is_none();
+        // A call link can use a cheap entry prologue as the bridge to its
+        // compiled loop. Its measured IR excludes all loop work; retiring the
+        // bridge would route every linked caller back through the dispatcher.
+        let loop_bridge = trace.kind == AnchorKind::Entry && trace.linked_in.get()
+            && trace.self_link.get() && trace.link_poll_target.get().is_some_and(|target|
+                self.trace(target).is_some_and(|target| target.kind == AnchorKind::Loop));
         let short = if looping && !trace.code.is_resumable() {
             average < knobs.short_nanos.unwrap_or(SHORT_RUN_NANOS)
         } else if trace.code.is_resumable() && !trace.recursive.get() {
@@ -3986,7 +3998,7 @@ impl Engine {
         } else {
             average < LONG_RUN_NANOS && spent > saved
         };
-        if short {
+        if short && !loop_bridge {
             self.dump_trace(format_args!(
                 "short window of trace {}: {runs} runs, avg {average} ns, spent {} ns, \
                  saved {} ns",
@@ -4545,9 +4557,16 @@ pub(crate) fn anchorless(code: Gc<Code>, offset: u32) -> bool {
         .is_some_and(|ins| matches!(ins.op(), Some(Op::YIELD | Op::SEND | Op::WIDE)))
 }
 
-/// The code and word offset the frame at `base` returns to: its caller's resume point, when
-/// the caller is Python code running a function and the frame returns plainly (`Py`, or a
-/// class call's `CONT_INIT` continuation).
+/// A callback entered by the native driver has no caller bytecode continuation.
+///
+/// # Safety
+/// `base` is a live frame's base on the running thread's value stack.
+unsafe fn returns_to_native(base: *mut Value) -> bool {
+    // SAFETY: caller supplies the live returning frame.
+    unsafe { FrameRet::from_value(base.offset(RET_SLOT).read()).kind() == FrameKind::Entry }
+}
+
+/// The code and word offset the frame returns to, when it has a bytecode caller.
 ///
 /// # Safety
 /// `base` is a live frame's base on the running thread's value stack.

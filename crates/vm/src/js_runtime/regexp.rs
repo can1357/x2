@@ -326,7 +326,7 @@ fn regexp_escape(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     string::from_sized_code_points(rt, length, maximum, escapes.flat_map(LiteralEscape::points))
 }
 
-static REGEXP_METHODS: &[MethodDef] = &[
+pub(super) static REGEXP_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(regexp_new)),
     MethodDef::static_method("escape", NativeFn::JsOneArg(regexp_escape)),
     method("__init__", regexp_init),
@@ -798,6 +798,27 @@ pub(super) fn builtin_protocol(rt: &mut Rt, value: Value) -> PyResult<bool> {
     Ok(true)
 }
 
+/// A read-only, callback-free regex step. Never warm the protocol cache here:
+/// establishing it can invoke getters, while a trace's inlined frames are virtual.
+pub(super) fn trace_readable(rt: &Rt, re: Value, protocol: bool) -> bool {
+    if !last_index_field(rt, re).is_some_and(Value::is_int) || rt.heap().alloc_observed() {
+        return false;
+    }
+    let program = instance::field(rt, re, PROGRAM);
+    if !native::get::<Compiled>(&program).is_some_and(|p| !p.flags.global && !p.flags.sticky) {
+        return false;
+    }
+    if !protocol { return true; }
+    let ty = rt.type_of(re);
+    let Some(proto) = Gc::<objects::dict::Dict>::exact(super::state_rt(rt, &super::JS_OBJECT_PROTO_KEY)) else {
+        return false;
+    };
+    let keys = proto.keys_version.get();
+    objects::attrs::existing_dict(rt, re).is_none() && !super::class_prototype::reparented(rt, ty)
+        && ty.version.get() != 0 && keys != 0 && keys != objects::dict::KEYS_UNCACHEABLE
+        && PROTOCOL_FREE.get() == (ty.as_ptr().addr(), ty.version.get(), keys)
+}
+
 /// `[[GetOwnProperty]]` of a plain `RegExp`'s `lastIndex` while it lives in its field.
 pub(super) fn own_last_index(rt: &Rt, value: Value, key: Value) -> Option<Property> {
     if !is_last_index_key(key) {
@@ -1020,7 +1041,7 @@ fn regexp_exec(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
-fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (program, flags) = compiled(rt, this)?;
     with_subject(rt, arg(args, 0), flags.full_unicode(), |rt, _, units| {
         Ok(Value::from_bool(builtin_exec(rt, this, &program, flags, units)?.is_some()))

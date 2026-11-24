@@ -1607,8 +1607,35 @@ fn named_property(
         crate::deps::guard_version(rec, object, ctor, Field::TypeVersion, version, version)?;
         return rec.constant(value).map(Some);
     }
+    if let Some(name) = key.constant
+        && let Some(map) = Gc::<Dict>::exact(object)
+        && map.shape.strings() == 0
+        && let Some(value) = access::predicted_named_entry(rec, slot, map, name)?
+    {
+        return Ok(Some(value));
+    }
     if let Some(map) = projected_own_slot(rec, object, key) {
         return access::dict_own_get(rec, slot, map, key.value(rec), None).map(Some);
+    }
+    // A metadata-bearing ordinary object may simply lack this optional property.
+    // Only a certified ordinary receiver inherits from the fixed Object.prototype.
+    if let Some(name) = key.constant
+        && let Some(map) = Gc::<Dict>::exact(object)
+        && dict::metadata(map).is_some()
+        && dict::lookup_fast(access::runtime(rec), map, name) == Some(None)
+        && !js_runtime::is_builtins_dict(vm(rec), object)
+    {
+        let receiver = access::guard_dict(rec, slot, map)?;
+        if access::ordinary_named_miss(rec, receiver, map, name)? {
+            let proto = js_runtime::object_proto(vm(rec));
+            let globals = rec.kobj(vm(rec).state(&js_runtime::JS_BUILTINS_KEY))?;
+            rec.guard(IrOp::NE, receiver, globals)?;
+            return match chain_property(rec, proto, None, key, true)? {
+                Some(Some((_, value))) => Ok(Some(value)),
+                Some(None) => rec.kval(Value::UNDEFINED).map(Some),
+                None => Ok(None),
+            };
+        }
     }
     if let Some(map) = Gc::<Dict>::exact(object)
         && dict::metadata(map).is_some()
@@ -2124,9 +2151,14 @@ fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     generic::callg(rec, insn)
 }
 
-/// Pin the observed callable as well as any mutable Function code that determines its
-/// receiver convention. This also exposes a constant callee to the call recorder.
+/// Guard the receiver convention: a JS function's code fixes the convention for
+/// every closure; other callable representations retain their identity guards.
 pub(super) fn guard_method_callee(rec: &mut Recorder, callee: IrRef, observed: Value) -> RecResult<IrRef> {
+    if !callee.is_const() && let Some(function) = Gc::<Function>::exact(observed)
+        && function.code().has_flags(compiler::CodeFlags::JS)
+    {
+        return super::calls::guard_closure_code(rec, callee, function.code());
+    }
     let expected = rec.constant(observed)?;
     guard_identity(rec, callee, expected)?;
     if let Some(function) = Gc::<Function>::exact(observed) {
@@ -2259,7 +2291,14 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     let key = Operand::name(name);
-    let result = if let Some(proto) = primitive_proto(rec, object) {
+    let result = if let Some(map) = Gc::<Dict>::exact(object)
+        && let Some(observed) = js_runtime::own_data(access::runtime(rec), object, name)
+        && Gc::<Function>::exact(observed).is_some()
+        && (map.shape.strings() != 0 || js_runtime::learn_plain_table(access::runtime(rec), map))
+        && let Some(value) = named_property(rec, insn.b, key, text)?
+    {
+        Some(Some((observed, value)))
+    } else if let Some(proto) = primitive_proto(rec, object) {
         rec.get(insn.b)?;
         if guard_no_array_properties(rec, insn.b, object)? {
             chain_property(rec, proto, None, key, true)?

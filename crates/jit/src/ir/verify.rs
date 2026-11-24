@@ -1357,16 +1357,17 @@ impl Checker<'_> {
                 } else {
                     above |= in_gen;
                     frames += 1;
-                    // A fresh frame has a code KOBJ in the marker. Its following value
-                    // entry must restore this very construction into the header (and serves
-                    // as an ordinary alias-preserving sink/GC root).
+                    // The marker for a dynamic closure is its guarded code. Its value
+                    // entry must restore a function into FUNC_SLOT; for an unescaped
+                    // NEWFUNC we can also verify the code directly from the recipe.
                     let dynamic = self.ty(value.0) == IrType::OBJ
                         && entries.get(index + 2).is_some_and(|function| {
                             !function.is_frame() && !function.is_store() && !function.is_norestore()
                                 && entry.slot().checked_add_signed(abi::FUNC_SLOT as i32) == Some(function.slot())
-                                && self.buf.op(function.value()) == IrOp::NEWFUNC
-                                && crate::ir::sunk::format_args(self.buf, self.buf.ins(function.value()).ref1())
-                                    .is_some_and(|args| args[0] == value)
+                                && self.ty(function.value().0) == IrType::FUNC
+                                && (self.buf.op(function.value()) != IrOp::NEWFUNC
+                                    || crate::ir::sunk::format_args(self.buf, self.buf.ins(function.value()).ref1())
+                                        .is_some_and(|args| args[0] == value))
                         });
                     ensure(self.buf.op(value) == IrOp::KOBJ && (self.ty(value.0) == IrType::FUNC || dynamic),
                         || "frame marker needs a function or a fresh function's code and header slot".to_owned())?;

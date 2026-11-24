@@ -1214,6 +1214,36 @@ fn enum_next_fast(rt: &mut Rt, state: Value) -> Option<PyResult<Value>> {
     step(rt).transpose()
 }
 
+/// Cursor the ordinary final-layer step stores when it exhausts this `for … in`
+/// iterator. Inspect only immutable key snapshots and ranges; never invoke a
+/// descriptor, prototype walk, indexed getter, or iterator hook.
+pub fn for_in_end(rt: &Rt, state: Value) -> Option<usize> {
+    if !state.is_obj() || super::type_rt(rt, &ENUM_TYPE) != Some(rt.type_of(state))
+        || instance::field(rt, state, ENUM_HAS_PROTO).as_bool()
+    {
+        return None;
+    }
+    let keys = instance::field(rt, state, ENUM_KEYS);
+    let index = instance::field(rt, state, ENUM_INDEX).as_int() as usize;
+    if let Some(owner) = dict::frozen_storage(keys) {
+        (index >= dict::entries_end(owner)).then_some(index)
+    } else if let Some(items) = Gc::<Tuple>::exact(keys) {
+        (index >= tuple::len(items)).then_some(index + 1)
+    } else if keys.is_int() {
+        (index >= keys.as_int() as usize).then_some(index)
+    } else {
+        keys.is_none().then_some(index)
+    }
+}
+
+/// Complete only the terminal step proved by [`for_in_end`]. On decline all
+/// state remains unchanged for the interpreter's normal step.
+pub fn finish_for_in(rt: &Rt, state: Value) -> bool {
+    let Some(index) = for_in_end(rt, state) else { return false };
+    instance::set_field(rt, state, ENUM_INDEX, int_value(index as i64));
+    true
+}
+
 fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
     loop {
         let source = instance::field(rt, state, ENUM_SOURCE);

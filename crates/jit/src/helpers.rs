@@ -56,7 +56,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = STR_UTF8_LEN.0 as usize + 1;
+const CORE_COUNT: usize = CAPTURE_FUNCTION.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -650,6 +650,10 @@ pub const STR_SPLIT_JOIN: CallId = CallId(138);
 /// The UTF-8 encoded length of an exact str, or -1 when it holds a surrogate (or is not an
 /// exact str). Reads only the immutable string.
 pub const STR_UTF8_LEN: CallId = CallId(139);
+/// A new closure cell holding the argument, or `MISSING` on allocation failure.
+pub const NEW_CELL: CallId = CallId(140);
+/// Creates a function with the supplied closure tuple in its parent's environment.
+pub const CAPTURE_FUNCTION: CallId = CallId(141);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -1906,6 +1910,8 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             IrType::I64,
             Effects::PURE,
         ),
+        entry("new_cell", new_cell as *const () as usize, &[TH, VL], IrType::VAL, Effects::ALLOC),
+        entry("capture_function", capture_function as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
     ]
 }
 
@@ -3556,6 +3562,29 @@ pub(crate) unsafe fn make_function_at_exit(
 ) -> u64 {
     // SAFETY: caller contract.
     unsafe { make_function(th, code, spec, parent, w0, w1) }
+}
+
+/// # Safety
+/// `th` is the published trace thread and `contents` is live.
+unsafe extern "C" fn new_cell(th: *mut Thread, contents: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let result = vm::cell::new(rt, contents).map(|cell| cell.value(rt));
+    allocated(rt, result)
+}
+
+/// # Safety
+/// The arguments are a code constant, an exact function, and a tuple of closure cells.
+unsafe extern "C" fn capture_function(th: *mut Thread, code: Value, parent: Value, closure: Value) -> u64 {
+    // SAFETY: caller contract; the native frame roots all arguments over allocation.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let code = Gc::<vm::code::Code>::downcast(code).expect("code constant");
+    let parent = Gc::<vm::function::Function>::exact(parent).expect("frame function");
+    let result = vm::function::new(vm, code, parent.globals(), parent.builtins()).map(|function| {
+        vm::function::set_field(vm, function, vm::function::FunctionField::Closure, closure);
+        function.value(&vm.rt)
+    });
+    allocated(&mut vm.rt, result)
 }
 
 /// [`CONTEXT_ENTER`].

@@ -41,7 +41,7 @@ use crate::VmThread;
 use crate::registry::{StateKey, TypeKey};
 
 pub(crate) use case_mapping::to_locale_case;
-pub(crate) use collator::locale_compare;
+pub(crate) use collator::{default_collator_ready, locale_compare};
 
 /// The native class of every ICU object payload.
 static ICU_OBJECT_TYPE: TypeKey = TypeKey::new("js.IcuObject");

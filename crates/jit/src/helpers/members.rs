@@ -35,7 +35,16 @@ super::js_helpers!(members;
     /// The `for … in` key iterator of a source whose enumeration starts without user code
     /// (`js_runtime::for_in_iterator`), or `MISSING` before any effect.
     JS_FOR_IN => ("js_for_in", for_in, &[TH, VL], IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
+    /// Completes a final-layer exhausted for-in step, else declines without advancing.
+    JS_FOR_IN_END => ("js_for_in_end", for_in_end, &[TH, VL], IrType::I64, Effects::STORE),
 );
+
+/// # Safety
+/// `th` is the live trace thread.
+unsafe extern "C" fn for_in_end(th: *mut Thread, state: Value) -> i64 {
+    // SAFETY: caller contract.
+    i64::from(js_runtime::finish_for_in(unsafe { objects::Rt::from_thread_ref(th) }, state))
+}
 
 extern "C" fn index(key: Value) -> i64 {
     js_runtime::canonical_index(key).map_or(-1, |index| index as i64)

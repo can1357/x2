@@ -1052,6 +1052,10 @@ fn inline_python(
     if super::fresh_function::inline(rec, function, callee_ref, window, given)? {
         return Ok(());
     }
+    if function.code().has_flags(CodeFlags::JS) && !callee_ref.is_const() {
+        let actual = rec.get(callee_slot)?;
+        return inline_js(rec, function, actual, window, JsInputs::Window(given), has_receiver);
+    }
     guard_identity(rec, callee_ref, callee)?;
     let Some((arity, fill)) = binds_positionally(function, given) else {
         let inputs = window_refs(rec, window..window + given)?;
@@ -1371,6 +1375,73 @@ fn inline_bound(
     rec.push_frame(callee, window, count)
 }
 
+/// The current code fixes a JS closure's binding convention, not its identity.
+pub(super) fn guard_closure_code(rec: &mut Recorder, actual: IrRef, code: Gc<vm::code::Code>) -> RecResult<IrRef> {
+    let typed = if rec.ty(actual).base() == IrType::FUNC { actual } else {
+        rec.emit(IrOp::UNBOX, IrType::FUNC.guarded(), actual.0, 0)?
+    };
+    let current = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::FuncCode as u16)?;
+    rec.kobj(code.value(runtime(rec)))?;
+    let expected = access::kptr(rec, code.as_ptr() as usize)?;
+    rec.guard(IrOp::EQ, current, expected)?;
+    Ok(typed)
+}
+
+/// `CALL` already has its inputs in the right window; a spread call does not.
+enum JsInputs<'a> {
+    Window(usize),
+    Packed(&'a [IrRef]),
+}
+
+/// The positional binder for a JS function depends on its current code, not its
+/// closure identity or Python defaults. Use the live function in frame snapshots,
+/// global namespace guards, and capture loads. Handles a staged method receiver and
+/// missing/excess callback arguments as well as an exact call window.
+fn inline_js(
+    rec: &mut Recorder, function: Gc<Function>, actual: IrRef, window: usize,
+    inputs: JsInputs<'_>, has_receiver: bool,
+) -> RecResult<()> {
+    let code = function.code();
+    let params = code.argcount();
+    if code.kwonly() != 0 || code.param_base() != 0 || code.param_count() != params
+        || code.flags() & (CodeFlags::VARARGS | CodeFlags::VARKEYWORDS | CodeFlags::JS_ARGUMENTS).bits() != 0
+    {
+        return refused("call into Python: binding refused");
+    }
+    let implicit_this = !has_receiver && code.has_flags(CodeFlags::JS_THIS)
+        && (!code.has_flags(CodeFlags::METHOD) || rec.code().has_flags(CodeFlags::JS));
+    let shift = usize::from(implicit_this);
+    if shift > params { return refused("malformed JS function"); }
+    let typed = guard_closure_code(rec, actual, code)?;
+    let entry = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::FuncEntry as u16)?;
+    let null = access::kptr(rec, 0)?;
+    rec.guard(IrOp::NE, entry, null)?;
+    let given = match inputs { JsInputs::Window(count) => count, JsInputs::Packed(refs) => refs.len() };
+    let copied = given.min(params - shift);
+    // Shift backwards so inserting a missing JS `this` doesn't clobber a live input.
+    match inputs {
+        JsInputs::Window(_) if implicit_this => {
+            for index in (0..copied).rev() {
+                let r = rec.get_val(window + index)?;
+                rec.set(window + index + 1, r);
+            }
+        }
+        JsInputs::Packed(refs) => {
+            for (index, &r) in refs[..copied].iter().enumerate() {
+                rec.set(window + shift + index, r);
+            }
+        }
+        JsInputs::Window(_) => {}
+    }
+    if implicit_this || shift + copied < params {
+        let undef = rec.kval(Value::UNDEFINED)?;
+        if implicit_this { rec.set(window, undef); }
+        for index in shift + copied..params { rec.set(window + index, undef); }
+    }
+    let value = function.value(runtime(rec));
+    rec.push(value, super::Binding::Window(window), params, None, Some(typed))
+}
+
 /// The values of the call window slots `slots`, in order.
 fn window_refs(rec: &mut Recorder, slots: Range<usize>) -> RecResult<Vec<IrRef>> {
     let mut refs = Vec::with_capacity(slots.len());
@@ -1563,6 +1634,13 @@ pub(super) fn call_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         };
         (pack.0, pack.1, false)
     };
+    if method.is_none() && names.is_empty()
+        && let Some(func) = Gc::<Function>::exact(function)
+        && func.code().has_flags(CodeFlags::JS)
+    {
+        let actual = rec.get(callee_slot)?;
+        return inline_js(rec, func, actual, insn.b, JsInputs::Packed(&positional), false);
+    }
     let mut inputs = target_inputs(rec, callee_slot, callee, method)?;
     let npos = inputs.len() + positional.len();
     inputs.extend(positional);

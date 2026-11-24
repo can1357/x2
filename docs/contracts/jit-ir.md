@@ -338,8 +338,8 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | prefix | `WIDE` | recorded as its core instruction (P13); loops whose header is wide are not compiled |
 | moves/constants | `NOP MOVE CLEAR LOAD_CONST LOAD_SMALLINT LOAD_NONE LOAD_BOOL LOAD_COMMON_CONST COPY_RANGE` | slot renames and constants, no code (P13) |
 | checked locals | `LOAD_LOCAL DELETE_LOCAL` | `NE slot, KVAL(UNBOUND)` guard; delete = rename to `KVAL(UNBOUND)` (P13) |
-| cells | `LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL` | `FLOAD/FSTORE cell.contents` (+`OBAR`, `NE UNBOUND`) (P14); `MAKE_CELL` G |
-| functions | `MAKE_FUNCTION` | G |
+| cells | `LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL` | `FLOAD/FSTORE cell.contents` (+`OBAR`, `NE UNBOUND`); `new_cell` under an allocation-observer guard. Lazy raw slots stay unboxed until captured; guards distinguish an actual cell from an ordinary object. A delete or unsupported lazy transition uses G. |
+| functions | `MAKE_FUNCTION` | `NEWFUNC` for up to two inputs; a larger capture-only window builds the live closure tuple and passes it to `capture_function`. Other windows use G. |
 | globals/names | `LOAD_GLOBAL` / `LOAD_GLOBAL_CACHED` | P14: `FLOAD dict.keys_version` == K32 guards (globals, builtins), `XLOAD KPTR(slot) VALUE`; P13: G |
 | | `STORE_GLOBAL DELETE_GLOBAL LOAD_NAME STORE_NAME DELETE_NAME LOAD_LOCALS LOAD_FROM_DICT_OR_GLOBALS LOAD_FROM_DICT_OR_DEREF` | G (code without `OPTIMIZED` is not compiled in Phase 13) |
 | attributes | `LOAD_ATTR` forms `_DICT _SLOT _NAMESPACE _CLASS _MODULE _POLY _PROPERTY _GETSET`, `STORE_ATTR` forms `_DICT _SLOT _NAMESPACE _PROPERTY`, `LOAD_METHOD` forms `_FUNC _POLY _MODULE` | P14: `FLOAD hdr.type`, `FLOAD type.version` == K32, `ILOAD/FLOAD` + `NE UNBOUND`, or `KOBJ cached`; stores + `OBAR`; properties inline the accessor frame; P13: G |
@@ -668,10 +668,7 @@ bits 48-63  aux    FRAME: the callee frame's ret_dst; otherwise 0
 - Value entries list the live slots (the live set, codegen.md §1.3.2, of the snapshot pc for the
   innermost frame; for each caller the live set at its resume pc minus `ret_dst`), ascending by
   slot within a frame. `NORESTORE`: the slot already holds this value (unmodified `SLOAD` of
-  that slot, or `READONLY`). Assigning a temporary its own earlier `SLOAD` (possibly unboxed)
-  is a write: the collector may have cleared the old slot while it was dead (§6.2). Live
-  snapshots, including `CALLG` write-back, must then restore it.
-  `SINK`: the ref is a sunk allocation (`NEWTUPLE/NEWLIST/NEWOBJ`
+  that slot, or `READONLY`). `SINK`: the ref is a sunk allocation (`NEWTUPLE/NEWLIST/NEWOBJ`
   with `r == RID_SINK`): the exit allocates it and replays its sunk stores; entries with the same
   sunk ref share one object.
 - **Frame marker** (one per inlined frame, outermost first, placed before that frame's value
@@ -1406,6 +1403,8 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 46 `ITEM_SLICE` | `item_slice` | `(th, seq, slice)` | val | ALLOC RAISE | `seq[slice]` as `slice_get` on the slice's parts |
 | 47 `NATIVE_METHOD` | `native_method` | `(th, callee, nargs i64, receiver, a0, a1)` | val | ALLOC RAISE LOAD STORE | a whitelisted method of an exact str/list/dict (`calls::NATIVE_METHODS`: `str.join`/`split`/`strip`/…, `list.extend`/`pop`/`insert`/…, `dict.items`/`keys`/`values`/…) with kind-guarded arguments that keep it free of Python |
 | 48 `MAKE_FUNCTION` | `make_function` | `(th, code, spec i64, parent, w0, w1)` | val | ALLOC RAISE | `MAKE_FUNCTION` with its ≤ 2 window values (defaults, closure cells…) by value, in the parent function's globals/builtins |
+| 140 `NEW_CELL` | `new_cell` | `(th, contents)` | val | ALLOC | new closure cell, or `MISSING` on allocation failure for interpreter replay |
+| 141 `CAPTURE_FUNCTION` | `capture_function` | `(th, code, parent, cells)` | val | ALLOC | closure-only construction from an existing tuple of captured cells; `MISSING` on allocation failure |
 | 49 `GLOBAL_LOOKUP` | `global_lookup` | `(globals, builtins, name)` | val | LOAD | an uncached `LOAD_GLOBAL`: the value in the exact globals dict, else builtins; `UNBOUND` when missing, lazy or not a dict (the interpreter decides) |
 | 50 `SET_REMOVE` | `set_remove` | `(th, set, key, missing_ok i64)` | val | STORE | `set.remove`/`set.discard` with one probe (`objects::set::remove_fast`) when it runs no Python; `UNBOUND` (nothing changed) when it would, or `remove`'s key is absent; never allocates or raises |
 | 51 `SLICE_REV` | `slice_rev` | `(th, seq, start, stop)` | val | ALLOC RAISE | `seq[start:stop][::-1]` at once (a dying slice copy fused with its reversal, `Recorder::fuse_previous`); `UNBOUND` for other kinds |
@@ -1570,6 +1569,16 @@ out a materialized dict; a `used` guard can cover both method lookup and field a
 For materialized fields a `DPROBE` can locate the name in the current receiver's plain
 dictionary. Its guarded load or barriered store uses that table's entry, not an index
 learned from a different instance; unsupported keys and descriptors take the runtime path.
+A named read on a materialized ordinary JS table may use a predicted physical entry
+instead of hashing or pinning one receiver. Guard the plain-table certificate, a
+cacheable keys word, entry stride and embedded/detached layout; check the live entry
+limit and key before loading its value. A detached descriptor must be non-null. A
+non-interned inline Latin-1 key of up to eight bytes can match by length, width and
+exact spelling. No certificate or guessed index proves absence: a miss needs an
+actual probe (or a guarded string layout), then a guarded prototype walk. A receiver
+with string descriptors, user-comparable keys or a custom prototype cannot enter
+the materialized-table path.
+
 A side trace starting at a failed JS dictionary property guard can reuse a shared shape,
 but not another materialized receiver's keys version. For an unshaped, nonconstant receiver
 it probes the current table, still checking descriptors, the prototype and unsupported keys.
@@ -1620,7 +1629,11 @@ equality directly after it) and JS `a.toLowerCase() === b.toLowerCase()` and its
 consumer proof of `len(s.split())`, the comparison replaces the group with one
 `STR_EQ_FOLD` and a guard of its observed outcome (the comparison's own guard then has
 nothing left); its exits resume at the first conversion. The JS form re-guards the dropped
-`JS_LOAD_METHOD`'s `String.prototype` lookup. A result kept in a local is not fused.
+`JS_LOAD_METHOD`'s `String.prototype` lookup. A one-sided JS comparison can stage its
+other operand through `LOAD_CELL` from the enclosing closure: the fused operation reads
+the live cell as a guarded string, not a constant or a value cached at trace entry.
+A changed kind or empty cell exits before the conversion. Both staging temporaries must
+die at the comparison. A result kept in a local is not fused.
 
 `s[a:b] == t` and `!=` (`BUILD_SLICE` of int or `None` bounds then `GET_ITEM`, or
 `GET_ITEM_K` of a constant step-less slice, on an exact str; `t` a register or str constant)
