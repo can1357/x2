@@ -417,8 +417,8 @@ pub(super) fn destroyer(rt: &mut Rt, stream: Value, error: Value) -> PyResult<()
 static CAPTURE_REJECTION: Native = Native::method("", capture_rejection);
 
 /// `[EE.captureRejectionSymbol](err)`: `this.destroy(err)`.
-fn capture_rejection(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    call(rt, this, &DESTROY, &[arg(args, 0)])?;
+fn capture_rejection(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    call(rt, arg(args, 0), &DESTROY, &[arg(args, 1)])?;
     Ok(Value::UNDEFINED)
 }
 

@@ -294,8 +294,9 @@ fn flush_callback(rt: &mut Rt, bound: Value, args: &[Value]) -> PyResult<Value> 
 static PREFINISH_LISTENER: Native = Native::method("prefinish", prefinish);
 
 /// Node's transform `prefinish`: runs `final` when `_final` was replaced.
-fn prefinish(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
+fn prefinish(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     static FINAL: std::sync::LazyLock<&'static objects::MethodDef> = std::sync::LazyLock::new(|| member(Transform::JS, "_final"));
+    let this = arg(args, 0);
     if !is_native(prop(rt, this, &FINAL_METHOD)?, *FINAL) {
         transform_final(rt, this, Value::UNDEFINED)?;
     }

@@ -1773,11 +1773,11 @@ fn pipe_of(record: &Value) -> &Pipe {
     objects::native::get::<Pipe>(record).expect("bound to a pipe record")
 }
 
-static PIPE_UNPIPE: Native = Native::new("onunpipe", pipe_on_unpipe);
+static PIPE_UNPIPE: Native = Native::new("onunpipe", pipe_on_unpipe).length(2);
 static PIPE_END: Native = Native::new("onend", pipe_on_end);
 static PIPE_UNPIPE_DEST: Native = Native::new("unpipe", pipe_unpipe);
-static PIPE_DATA: Native = Native::new("ondata", pipe_on_data);
-static PIPE_ERROR: Native = Native::new("onerror", pipe_on_error);
+static PIPE_DATA: Native = Native::new("ondata", pipe_on_data).length(1);
+static PIPE_ERROR: Native = Native::new("onerror", pipe_on_error).length(1);
 static PIPE_CLOSE: Native = Native::new("onclose", pipe_on_close);
 static PIPE_FINISH: Native = Native::new("onfinish", pipe_on_finish);
 static PIPE_DRAIN: Native = Native::new("pipeOnDrainFunctionResult", pipe_on_drain);

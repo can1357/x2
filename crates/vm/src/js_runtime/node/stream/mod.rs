@@ -101,8 +101,8 @@ pub(super) struct Native {
     def: MethodDef,
 }
 
-/// The body of a [`Native`]: the bound value (or the call's `this` for a
-/// [`Native::method`]) and the call's arguments.
+/// The body of a [`Native`]: the bound value and the call's arguments, which for a
+/// [`Native::method`] start with the call's `this`.
 type Body = fn(&mut Rt, Value, &[Value]) -> PyResult<Value>;
 
 impl Native {
@@ -112,11 +112,18 @@ impl Native {
         Self { state: StateKey::new(name), def: MethodDef::method(name, entry) }
     }
 
-    /// A function named `name` whose body gets the call's `this` (a listener that reads its
-    /// emitter).
+    /// A function named `name` whose body gets the call's `this` as its first argument (a
+    /// listener that reads its emitter).
     pub(super) const fn method(name: &'static str, body: Body) -> Self {
         let entry = NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: body };
         Self { state: StateKey::new(name), def: MethodDef::method(name, entry).with_js_receiver() }
+    }
+
+    /// The same function with the JavaScript `length` `length` (the parameters Node's
+    /// closure declares, which `listener.length` shows).
+    pub(super) const fn length(mut self, length: u16) -> Self {
+        self.def = self.def.with_js_length(length);
+        self
     }
 
     /// This interpreter's function object, made on first use.

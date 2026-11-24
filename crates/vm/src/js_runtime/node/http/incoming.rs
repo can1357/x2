@@ -159,6 +159,53 @@ impl IncomingMessage {
         Ok(())
     }
 
+    /// `node:stream`'s hook for a flowing switch without `resume()` (`_fastDataResume`): the
+    /// body counts as consumed at once and the socket starts reading, as `_read` would.
+    #[native(hidden, js = "_onFastResume")]
+    fn on_fast_resume(this: This, rt: &mut Rt) -> PyResult<bool> {
+        static READ_METHOD: Key = Key::name("_read");
+        static RESUME_METHOD: Key = Key::name("resume");
+        static READING: Key = Key::name("reading");
+        static FLOWING: Key = Key::name("flowing");
+        let this = this.value();
+        let prototype_key = rt.name(objects::Name::Prototype);
+        let class = IncomingMessage::JS.install(vm_of(rt))?;
+        let prototype = get(rt, class, prototype_key)?;
+        let base = readable_base(vm_of(rt))?;
+        let base_prototype = get(rt, base, prototype_key)?;
+        if prop(rt, this, &READ_METHOD)? != prop(rt, prototype, &READ_METHOD)?
+            || prop(rt, this, &RESUME_METHOD)? != prop(rt, base_prototype, &RESUME_METHOD)?
+        {
+            return Ok(false);
+        }
+        let state = prop(rt, this, &super::READABLE_STATE)?;
+        if truthy(rt, state, &READING)? {
+            return Ok(false);
+        }
+        if !truthy(rt, this, &CONSUMING)? {
+            put(rt, state, &READING_MORE, Value::FALSE)?;
+            put(rt, this, &CONSUMING, Value::TRUE)?;
+        }
+        let socket = prop(rt, this, &SOCKET)?;
+        if js_truthy(socket) && truthy(rt, socket, &READABLE)? {
+            let socket_state = prop(rt, socket, &super::READABLE_STATE)?;
+            if !js_truthy(socket_state) || !truthy(rt, socket_state, &FLOWING)? {
+                read_start(rt, socket)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// `IncomingMessage.prototype._fastDataResume`, which lets `node:stream` call
+    /// `_onFastResume`.
+    #[native(setup)]
+    fn setup(rt: &mut Rt, _class: Value, prototype: Value) -> PyResult<()> {
+        use crate::js_runtime::open_class::define;
+        use crate::js_runtime::properties::Descriptor;
+        let key = crate::js_runtime::name(rt, "_fastDataResume")?;
+        define(rt, prototype, key, &Descriptor::full_data(Value::TRUE, true, false, true))
+    }
+
     /// `_destroy(err, cb)`: aborts an unfinished message and destroys its socket.
     #[native(js = "_destroy")]
     fn destroy(this: This, rt: &mut Rt, error: Value, callback: Value) -> PyResult<()> {

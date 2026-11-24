@@ -1189,6 +1189,9 @@ fn connection_cork_nt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 
 /// Node's `addTrailers(headers)`.
 fn add_trailers(rt: &mut Rt, this: Value, headers: Value) -> PyResult<()> {
+    if super::super::is_nullish(headers) {
+        return Err(crate::js_runtime::type_error(rt, "Cannot convert undefined or null to object"));
+    }
     let mut trailer = Vec::new();
     let keys = crate::js_runtime::own_keys(rt, headers)?.value(rt);
     let is_array = super::array(rt, headers).is_some();

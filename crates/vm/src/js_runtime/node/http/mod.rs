@@ -606,8 +606,14 @@ fn get_request(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     Ok(req)
 }
 
+/// Node's `httpServerPreClose(server)`, which `https.Server.prototype.close` calls.
+#[native(js = "httpServerPreClose")]
+fn http_server_pre_close(rt: &mut Rt, server: Value) -> PyResult<()> {
+    server::pre_close(rt, server)
+}
+
 /// The natives `internal:node/http` exports by name.
-static FUNCTIONS: [MethodDef; 8] = [
+static FUNCTIONS: [MethodDef; 9] = [
     validate_header_name::JS,
     validate_header_value::JS,
     check_is_http_token::JS,
@@ -616,6 +622,7 @@ static FUNCTIONS: [MethodDef; 8] = [
     create_server::JS,
     request::JS,
     get_request::JS,
+    http_server_pre_close::JS,
 ];
 
 /// A native function that takes its receiver (`this`) first: a listener Node defines as a
@@ -871,7 +878,6 @@ pub(super) fn export(vm: &mut VmThread, module: Value) -> PyResult<()> {
         ("_connectionListener", server::CONNECTION_LISTENER.get(rt)?),
         ("setupConnectionsTracking", server::SETUP_TRACKING.get(rt)?),
         ("storeHTTPOptions", server::STORE_OPTIONS.get(rt)?),
-        ("httpServerPreClose", server::PRE_CLOSE.get(rt)?),
     ] {
         super::export(rt, module, name, function)?;
     }
