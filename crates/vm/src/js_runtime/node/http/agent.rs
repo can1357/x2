@@ -202,7 +202,7 @@ fn init(rt: &mut Rt, this: Value, class: Value, options: Value) -> PyResult<()> 
     }
     if total.is_undefined() {
         put(rt, this, &MAX_TOTAL_SOCKETS, Value::from_f64(f64::INFINITY))?;
-    } else if !(total.is_int() || total.is_float()) || number_of(rt, total)? < 1.0 {
+    } else if !(total.is_int() || total.is_float()) || number_of(rt, total).is_ok_and(|total| total.is_nan() || total < 1.0) {
         let label = new_str(rt, "maxTotalSockets")?;
         super::super::validate(rt, "validateNumber", &[total, label, small(1)])?;
     }

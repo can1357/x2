@@ -28,6 +28,7 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import { codedError, invalidArgType, invalidArgValue, methodNotImplemented, outOfRange } from "internal:errors";
+import { format } from "internal:util/inspect";
 import { validateInteger, validateNumber, validateObject } from "internal:validators";
 import { Buffer } from "node:buffer";
 import * as net from "node:net";
@@ -78,7 +79,7 @@ export function httpError(code: string, a?: Dynamic, b?: Dynamic, c?: Dynamic): 
 		case "ERR_HTTP_SOCKET_ASSIGNED":
 			return codedError(code, "ServerResponse has an already assigned socket");
 		case "ERR_HTTP_INVALID_STATUS_CODE":
-			return codedError(code, `Invalid status code: ${a}`, RangeError);
+			return codedError(code, format("Invalid status code: %s", a), RangeError);
 		case "ERR_OUT_OF_RANGE":
 			return outOfRange(a, b, c);
 		case "ERR_HTTP_SOCKET_ENCODING":
@@ -193,7 +194,7 @@ export function writeInformation(res: Dynamic, statusCode: number, headers: Dyna
 	return res._writeRaw(head, "ascii", cb);
 }
 
-const linkValueRegExp = /^(?:<[^>]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
+const linkValueRegExp = /^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
 
 function validateLinkHeaderFormat(value: string, name: string): void {
 	if (typeof value === "undefined" || !linkValueRegExp.test(value)) {

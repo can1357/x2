@@ -675,9 +675,10 @@ fn destroy_request(rt: &mut Rt, req: Value, socket: Value, error: Value) -> PyRe
 /// Node's `tickOnSocket(req, socket)`.
 fn tick_on_socket(rt: &mut Rt, req: Value, socket: Value) -> PyResult<()> {
     let max = prop(rt, req, &MAX_HEADER_SIZE)?;
-    let parser = parser::alloc(rt, true, max, Value::UNDEFINED)?;
+    let lenient = prop(rt, req, &INSECURE_HTTP_PARSER)? == Value::TRUE;
+    let parser = parser::alloc(rt, true, max, lenient, Value::UNDEFINED)?;
     put(rt, req, &SOCKET, socket)?;
-    let record = parser::record(&parser).expect("a parser");
+    let record = parser::record(rt, &parser).expect("a parser");
     record.socket.set(rt, This::new(parser), socket);
     record.outgoing.set(rt, This::new(parser), req);
     put(rt, req, &PARSER, parser)?;
@@ -915,7 +916,7 @@ fn socket_on_data(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         Ok(parsed) => parsed,
     };
-    let res = parser::record(&parser).map_or(Value::NONE, |record| record.incoming.get());
+    let res = parser::record(rt, &parser).map_or(Value::NONE, |record| record.incoming.get());
     if js_truthy(res) && truthy(rt, res, &super::UPGRADE)? {
         put(rt, req, &RES, res)?;
         listen(rt, socket, &super::REMOVE_LISTENER, &DATA, on_data)?;
@@ -972,14 +973,14 @@ fn informational(rt: &mut Rt, status: Value) -> PyResult<bool> {
 /// # Errors
 /// What the `response`, `continue` and `information` listeners throw.
 pub(super) fn on_incoming(rt: &mut Rt, parser: Value, res: Value, keep_alive: bool) -> PyResult<u8> {
-    let record = parser::record(&parser).expect("a parser");
+    let record = parser::record(rt, &parser).expect("a parser");
     let socket = record.socket.get();
     let req = prop(rt, socket, &HTTP_MESSAGE)?;
     let existing = prop(rt, req, &RES)?;
     if js_truthy(existing) {
         invoke(rt, socket, &DESTROY, &[])?;
         let socket_parser = parser::of_socket(rt, socket)?;
-        if let Some(record) = parser::record(&socket_parser) {
+        if let Some(record) = parser::record(rt, &socket_parser) {
             record.incoming.set(rt, This::new(socket_parser), existing);
             put(rt, existing, &super::SKIP_PENDING_DATA, Value::TRUE)?;
         }

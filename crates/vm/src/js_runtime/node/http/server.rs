@@ -367,7 +367,7 @@ impl Server {
             (super::super::new_object(rt)?, listener)
         } else {
             let name = new_str(rt, "options")?;
-            if !options.is_heap() || is_callable(rt, options) || super::array(rt, options).is_some() {
+            if !options.is_heap() || options.is_str() || is_callable(rt, options) || super::array(rt, options).is_some() {
                 super::super::validate(rt, "validateObject", &[options, name])?;
             }
             (options, listener)
@@ -421,7 +421,7 @@ impl Server {
         let all = record.snapshot(rt, |_| true)?;
         for index in 0..len(rt, all)? {
             let parser = super::item(rt, all, index)?;
-            let socket = parser::record(&parser).map_or(Value::NONE, |p| p.socket.get());
+            let socket = parser::record(rt, &parser).map_or(Value::NONE, |p| p.socket.get());
             if js_truthy(socket) {
                 invoke(rt, socket, &DESTROY, &[])?;
             }
@@ -626,15 +626,9 @@ fn store_options_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     store_options(rt, arg(args, 0), arg(args, 1)).map(|()| Value::UNDEFINED)
 }
 
-/// Node's `httpServerPreClose(server)`.
-pub(super) static PRE_CLOSE: Receiver = Receiver::new("httpServerPreClose", pre_close_native);
-
-fn pre_close_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    pre_close(rt, arg(args, 1)).map(|()| Value::UNDEFINED)
-}
-
-/// Closes idle connections and stops the connection checks.
-fn pre_close(rt: &mut Rt, server: Value) -> PyResult<()> {
+/// Node's `httpServerPreClose(server)`: closes idle connections and stops the connection
+/// checks.
+pub(super) fn pre_close(rt: &mut Rt, server: Value) -> PyResult<()> {
     invoke(rt, server, &CLOSE_IDLE, &[])?;
     let interval = prop(rt, server, &CHECKING_INTERVAL)?;
     clear_interval(rt, interval)
@@ -657,7 +651,7 @@ fn close_idle(rt: &mut Rt, server: Value) -> PyResult<()> {
     let idle = record.snapshot(rt, |parser| parser.message_start.get() == 0.0)?;
     for index in 0..len(rt, idle)? {
         let parser = super::item(rt, idle, index)?;
-        let socket = parser::record(&parser).map_or(Value::NONE, |p| p.socket.get());
+        let socket = parser::record(rt, &parser).map_or(Value::NONE, |p| p.socket.get());
         if !js_truthy(socket) {
             continue;
         }
@@ -722,7 +716,7 @@ impl ConnectionsList {
         let out = list::with_capacity(rt, 0)?;
         for index in 0..list::len(items) {
             let parser = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
-            if parser::record(&parser).is_some_and(&keep) {
+            if parser::record(rt, &parser).is_some_and(&keep) {
                 list::append(rt, out, parser)?;
             }
         }
@@ -798,8 +792,9 @@ fn connection_listener_internal(rt: &mut Rt, server: Value, socket: Value) -> Py
     listen(rt, socket, &super::ON, &TIMEOUT, on_timeout)?;
     let max = prop(rt, server, &MAX_HEADER_SIZE)?;
     let connections = prop(rt, server, &CONNECTIONS)?;
-    let parser = parser::alloc(rt, false, max, connections)?;
-    let record = parser::record(&parser).expect("a parser");
+    let lenient = prop(rt, server, &INSECURE_HTTP_PARSER)? == Value::TRUE;
+    let parser = parser::alloc(rt, false, max, lenient, connections)?;
+    let record = parser::record(rt, &parser).expect("a parser");
     record.socket.set(rt, This::new(parser), socket);
     put(rt, socket, &PARSER, parser)?;
     let max_headers = prop(rt, server, &MAX_HEADERS_COUNT)?;
@@ -908,7 +903,7 @@ static SOCKET_ON_TIMEOUT: Receiver = Receiver::new("socketOnTimeout", socket_on_
 fn socket_on_timeout(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let socket = arg(args, 0);
     let parser = parser::of_socket(rt, socket)?;
-    let req = parser::record(&parser).map_or(Value::NONE, |p| p.incoming.get());
+    let req = parser::record(rt, &parser).map_or(Value::NONE, |p| p.incoming.get());
     let req_timeout = js_truthy(req) && !truthy(rt, req, &super::COMPLETE)? && emit(rt, req, &TIMEOUT, &[socket])?;
     let res = prop(rt, socket, &HTTP_MESSAGE)?;
     let res_timeout = js_truthy(res) && emit(rt, res, &TIMEOUT, &[socket])?;
@@ -1006,7 +1001,7 @@ fn execute_common(rt: &mut Rt, state: Value, parser: Value, result: Result<usize
         }
         Ok(parsed) => parsed,
     };
-    let req = parser::record(&parser).map_or(Value::NONE, |p| p.incoming.get());
+    let req = parser::record(rt, &parser).map_or(Value::NONE, |p| p.incoming.get());
     if js_truthy(req) && truthy(rt, req, &super::UPGRADE)? {
         let connect = super::super::str_is(prop(rt, req, &super::METHOD)?, "CONNECT");
         let event = if connect { &CONNECT } else { &UPGRADE_EVENT };
@@ -1142,7 +1137,7 @@ pub(super) fn check_connections(rt: &mut Rt, server: Value) -> PyResult<()> {
     let expired = record.expired(rt, headers, request)?;
     for index in 0..len(rt, expired)? {
         let parser = super::item(rt, expired, index)?;
-        let socket = parser::record(&parser).map_or(Value::NONE, |p| p.socket.get());
+        let socket = parser::record(rt, &parser).map_or(Value::NONE, |p| p.socket.get());
         if js_truthy(socket) {
             let error = http_error(rt, "ERR_HTTP_REQUEST_TIMEOUT", &[])?;
             socket_on_error(rt, socket, error)?;
@@ -1161,7 +1156,7 @@ fn clear_incoming_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 fn clear_incoming(rt: &mut Rt, req: Value) -> PyResult<()> {
     let socket = prop(rt, req, &SOCKET)?;
     let parser = parser::of_socket(rt, socket)?;
-    let Some(record) = parser::record(&parser) else {
+    let Some(record) = parser::record(rt, &parser) else {
         return Ok(());
     };
     if record.incoming.get() == req {

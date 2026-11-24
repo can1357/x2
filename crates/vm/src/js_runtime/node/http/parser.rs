@@ -74,9 +74,11 @@ enum State {
 }
 
 /// Node's `HTTPParser`: one message after another from a socket's bytes.
-#[native(module = "http", name = "HTTPParser")]
+#[native(subclass, module = "http", name = "HTTPParser")]
 pub(super) struct HttpParser {
     response: Cell<bool>,
+    /// llhttp's lenient flags are all on (`insecureHTTPParser`).
+    lenient: Cell<bool>,
     max_header_size: Cell<usize>,
     state: Cell<u8>,
     remaining: Cell<u64>,
@@ -118,10 +120,10 @@ impl HttpParser {
     }
 
     /// `parser.initialize(type, resource, maxHeaderSize, lenient, connections)`.
-    fn initialize(&self, this: This, rt: &mut Rt, kind: Value, _resource: Value, max: Value, _lenient: Value, connections: Value) -> PyResult<()> {
+    fn initialize(&self, this: This, rt: &mut Rt, kind: Value, _resource: Value, max: Value, lenient: Value, connections: Value) -> PyResult<()> {
         let response = kind.is_int() && kind.as_int() == RESPONSE;
         let max = if max.is_int() && max.as_int() > 0 { usize::try_from(max.as_int()).unwrap_or(MAX_HEADER_SIZE) } else { MAX_HEADER_SIZE };
-        self.reset(response, max);
+        self.reset(response, max, js_truthy(lenient));
         if !connections.is_undefined() && !connections.is_none() {
             self.connections.set(rt, this, connections);
             server::list_push(rt, connections, this.value())?;
@@ -239,6 +241,7 @@ impl HttpParser {
     fn fresh() -> Self {
         Self {
             response: Cell::new(false),
+            lenient: Cell::new(false),
             max_header_size: Cell::new(MAX_HEADER_SIZE),
             state: Cell::new(State::Head as u8),
             remaining: Cell::new(0),
@@ -272,9 +275,11 @@ impl HttpParser {
         self.state.set(state as u8);
     }
 
-    /// Node's `initialize`: a fresh parser of `response`s with heads up to `max` bytes.
-    fn reset(&self, response: bool, max: usize) {
+    /// Node's `initialize`: a fresh parser of `response`s with heads up to `max` bytes,
+    /// `lenient` or strict.
+    fn reset(&self, response: bool, max: usize, lenient: bool) {
         self.response.set(response);
+        self.lenient.set(lenient);
         self.max_header_size.set(max);
         self.set_state(State::Head);
         self.remaining.set(0);
@@ -303,8 +308,8 @@ impl HttpParser {
 }
 
 /// The parser record of `value`.
-pub(super) fn record(value: &Value) -> Option<&HttpParser> {
-    objects::native::get::<HttpParser>(value)
+pub(super) fn record<'a>(rt: &Rt, value: &'a Value) -> Option<&'a HttpParser> {
+    crate::binding::class_payload::<HttpParser>(rt, value)
 }
 
 /// Installs the class and its statics.
@@ -326,11 +331,11 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<Value> {
 }
 
 /// Node's `parsers.alloc()` then `parser.initialize(type, resource, maxHeaderSize || 0,
-/// lenient, connections)`.
+/// lenient, connections)`; `lenient` is the `insecureHTTPParser` option.
 ///
 /// # Errors
 /// Allocation failures.
-pub(super) fn alloc(rt: &mut Rt, response: bool, max: Value, connections: Value) -> PyResult<Value> {
+pub(super) fn alloc(rt: &mut Rt, response: bool, max: Value, lenient: bool, connections: Value) -> PyResult<Value> {
     let pool = state_rt(rt, &POOL);
     let parser = match crate::js_runtime::js_array(rt, pool).and_then(|items| {
         let count = list::len(items);
@@ -340,13 +345,13 @@ pub(super) fn alloc(rt: &mut Rt, response: bool, max: Value, connections: Value)
     }) {
         Some(parser) => parser,
         None => {
-            let class = HttpParser::JS.install(vm_of(rt))?;
-            crate::binding::class_alloc(rt, class, HttpParser::fresh())?
+            HttpParser::JS.install(vm_of(rt))?;
+            crate::binding::class_instance(rt, &HttpParser::JS, HttpParser::fresh())?
         }
     };
-    let record = record(&parser).expect("a parser");
+    let record = record(rt, &parser).expect("a parser");
     let max = if max.is_int() && max.as_int() > 0 { usize::try_from(max.as_int()).unwrap_or(MAX_HEADER_SIZE) } else { MAX_HEADER_SIZE };
-    record.reset(response, max);
+    record.reset(response, max, lenient);
     if !connections.is_undefined() && !connections.is_none() {
         record.connections.set(rt, This::new(parser), connections);
         server::list_push(rt, connections, parser)?;
@@ -360,7 +365,7 @@ pub(super) fn alloc(rt: &mut Rt, response: bool, max: Value, connections: Value)
 /// # Errors
 /// What leaving the connections list throws.
 pub(super) fn free(rt: &mut Rt, parser: Value) -> PyResult<()> {
-    let Some(record) = record(&parser) else {
+    let Some(record) = record(rt, &parser) else {
         return Ok(());
     };
     let connections = record.connections.get();
@@ -390,6 +395,8 @@ pub(super) fn free(rt: &mut Rt, parser: Value) -> PyResult<()> {
     let items = crate::js_runtime::js_array(rt, pool).expect("the pool is an array");
     if list::len(items) < max {
         list::append(rt, items, parser)?;
+        static FREE: Key = Key::name("free");
+        invoke(rt, parser, &FREE, &[])?;
     }
     Ok(())
 }
@@ -448,8 +455,8 @@ enum Step<T> {
 }
 
 /// Reads a head from `bytes`, its strings made as the bytes are lent.
-fn read_head(rt: &mut Rt, bytes: &[u8], response: bool, max: usize) -> PyResult<Step<HeadInfo>> {
-    let head = match parse::parse_head(bytes, response, max) {
+fn read_head(rt: &mut Rt, bytes: &[u8], response: bool, max: usize, lenient: bool) -> PyResult<Step<HeadInfo>> {
+    let head = match parse::parse_head(bytes, response, max, lenient) {
         Ok(Some(head)) => head,
         Ok(None) => return Ok(Step::Incomplete),
         Err(error) => {
@@ -475,17 +482,21 @@ fn read_head(rt: &mut Rt, bytes: &[u8], response: bool, max: usize) -> PyResult<
     let mut framing = Framing::default();
     for &((a, b), (c, d)) in head.fields() {
         let (field, value) = (&bytes[a..b], &bytes[c..d]);
-        if let Err(error) = framing.field(field, value) {
+        if let Err(error) = framing.field(field, value, lenient) {
             let (code, reason) = error.describe();
             return Ok(Step::Error(code, reason));
         }
         // SAFETY: the token predicate accepted every byte of the field name.
         let field = unsafe { objects::string::from_ascii_unchecked(rt, field)? };
         list::append(rt, raw, field)?;
-        let value = objects::string::from_latin1(rt, value)?;
+        let value = if value.iter().any(|&byte| byte == b'\n' || byte == b'\r') {
+            objects::string::from_latin1(rt, &unfold(value))?
+        } else {
+            objects::string::from_latin1(rt, value)?
+        };
         list::append(rt, raw, value)?;
     }
-    let flags = match framing.finish(&head, response) {
+    let flags = match framing.finish(&head, response, lenient) {
         Ok(flags) => flags,
         Err(error) => {
             let (code, reason) = error.describe();
@@ -514,29 +525,61 @@ enum Trailer {
     Field(usize, Value, Value),
 }
 
-/// Reads a trailer line from `bytes`.
-fn read_trailer(rt: &mut Rt, bytes: &[u8], max: usize) -> PyResult<Step<Trailer>> {
-    let Some(lf) = bytes.iter().position(|&byte| byte == b'\n') else {
-        if bytes.len() > max {
-            let (code, reason) = HeadError::Overflow.describe();
-            return Ok(Step::Error(code, reason));
-        }
-        return Ok(Step::Incomplete);
+/// Reads a trailer line from `bytes`, with the rules of header lines.
+fn read_trailer(rt: &mut Rt, bytes: &[u8], max: usize, lenient: bool) -> PyResult<Step<Trailer>> {
+    let error = |error: HeadError| -> PyResult<Step<Trailer>> {
+        let (code, reason) = error.describe();
+        Ok(Step::Error(code, reason))
     };
-    let line = bytes[..lf].strip_suffix(b"\r").unwrap_or(&bytes[..lf]);
-    if line.is_empty() {
-        return Ok(Step::Done(Trailer::End(lf + 1)));
+    let incomplete = || -> PyResult<Step<Trailer>> { if bytes.len() > max { error(HeadError::Overflow) } else { Ok(Step::Incomplete) } };
+    match (bytes.first(), bytes.get(1)) {
+        (None, _) | (Some(b'\r'), None) => return incomplete(),
+        (Some(b'\r'), Some(b'\n')) => return Ok(Step::Done(Trailer::End(2))),
+        (Some(b'\r' | b'\n'), _) if lenient => return Ok(Step::Done(Trailer::End(1))),
+        (Some(b'\r'), _) => return error(HeadError::HeadersLf),
+        (Some(b'\n'), _) => return error(HeadError::FieldChar),
+        (Some(b' ' | b'\t'), _) => return error(HeadError::Fold),
+        _ => {}
     }
-    let colon = line.iter().position(|&byte| byte == b':');
-    let Some(colon) = colon.filter(|&colon| colon > 0 && line[..colon].iter().all(|&byte| parse::is_token(byte))) else {
-        let (code, reason) = HeadError::HeaderToken.describe();
-        return Ok(Step::Error(code, reason));
+    let colon = bytes.iter().position(|&byte| !parse::is_token(byte)).unwrap_or(bytes.len());
+    if colon == bytes.len() {
+        return incomplete();
+    }
+    if colon == 0 || bytes[colon] != b':' {
+        return error(HeadError::HeaderToken);
+    }
+    let Some(offset) = bytes[colon..].iter().position(|&byte| byte == b'\r' || byte == b'\n') else {
+        return incomplete();
     };
-    let value = line[colon + 1..].trim_ascii();
+    let end = colon + offset;
+    let next = match (bytes[end], bytes.get(end + 1)) {
+        (b'\r', None) => return incomplete(),
+        (b'\r', Some(b'\n')) => end + 2,
+        (_, _) if lenient => end + 1,
+        (b'\n', _) => return error(HeadError::ValueCr),
+        _ => return error(HeadError::ValueLf),
+    };
+    let value = bytes[colon + 1..end].trim_ascii();
+    if !lenient && !value.iter().all(|&byte| parse::is_text(byte)) {
+        return error(HeadError::HeaderValue);
+    }
     // SAFETY: the token predicate accepted every byte of the field name.
-    let field = unsafe { objects::string::from_ascii_unchecked(rt, &line[..colon])? };
+    let field = unsafe { objects::string::from_ascii_unchecked(rt, &bytes[..colon])? };
     let value = objects::string::from_latin1(rt, value)?;
-    Ok(Step::Done(Trailer::Field(lf + 1, field, value)))
+    Ok(Step::Done(Trailer::Field(next, field, value)))
+}
+
+/// A folded field value (the lenient mode's obsolete line folding): its lines, trimmed,
+/// joined by one space.
+fn unfold(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    for line in value.split(|&byte| byte == b'\n' || byte == b'\r').map(<[u8]>::trim_ascii).filter(|line| !line.is_empty()) {
+        if !out.is_empty() {
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+    }
+    out
 }
 
 /// Node's parse error: `Error('Parse Error: <reason>')` with `code`, `reason` and
@@ -555,7 +598,8 @@ fn parse_error(rt: &mut Rt, parser: &HttpParser, code: &'static str, reason: &'s
 /// # Errors
 /// What the callbacks throw.
 pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usize, Value>> {
-    let parser = record(&this).expect("execute on a parser");
+    let parser = record(rt, &this).expect("execute on a parser");
+    let lenient = parser.lenient.get();
     let owner = This::new(this);
     parser.current.set(rt, owner, chunk);
     let chunk_length = byte_length(rt, chunk)?;
@@ -592,7 +636,7 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                     message_begin(rt, parser);
                 }
                 let (response, max) = (parser.response.get(), parser.max_header_size.get());
-                let step = with_source(rt, data, |rt, bytes| read_head(rt, &bytes[at.min(bytes.len())..], response, max))?;
+                let step = with_source(rt, data, |rt, bytes| read_head(rt, &bytes[at.min(bytes.len())..], response, max, lenient))?;
                 let head = match step {
                     Step::Incomplete => {
                         let rest = slice(rt, data, at, length, length)?;
@@ -604,12 +648,12 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                 };
                 at += head.size;
                 let stop = headers_complete(rt, this, parser, &head)?;
-                if !parser.live(epoch) {
-                    return Ok(Ok(chunk_length));
-                }
-                if stop {
+                if stop && parser.epoch.get() == epoch {
                     parser.set_state(State::Dead);
                     return Ok(Ok(parsed(at)));
+                }
+                if !parser.live(epoch) {
+                    return Ok(Ok(chunk_length));
                 }
             }
             State::BodyLength | State::ChunkData => {
@@ -631,7 +675,7 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
             }
             State::ChunkSize => {
                 let step = with_source(rt, data, |_, bytes| {
-                    Ok(match parse::chunk_line(&bytes[at.min(bytes.len())..]) {
+                    Ok(match parse::chunk_line(&bytes[at.min(bytes.len())..], lenient) {
                         Ok(Some(line)) => Step::Done(line),
                         Ok(None) => Step::Incomplete,
                         Err(error) => {
@@ -663,7 +707,9 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
                     Ok(match bytes.get(at..).unwrap_or_default() {
                         [b'\r'] => Step::Incomplete,
                         [b'\r', b'\n', ..] => Step::Done(2),
-                        [b'\n', ..] => Step::Done(1),
+                        [b'\r' | b'\n', ..] if lenient => Step::Done(1),
+                        _ if lenient => Step::Done(0),
+                        [b'\n', ..] => Step::Error("HPE_CR_EXPECTED", "Missing expected CR after chunk data"),
                         _ => Step::Error("HPE_STRICT", "Expected LF after chunk data"),
                     })
                 })?;
@@ -682,7 +728,7 @@ pub(super) fn run(rt: &mut Rt, this: Value, chunk: Value) -> PyResult<Result<usi
             }
             State::Trailers => {
                 let max = parser.max_header_size.get();
-                let step = with_source(rt, data, |rt, bytes| read_trailer(rt, &bytes[at.min(bytes.len())..], max))?;
+                let step = with_source(rt, data, |rt, bytes| read_trailer(rt, &bytes[at.min(bytes.len())..], max, lenient))?;
                 match step {
                     Step::Incomplete => {
                         let rest = slice(rt, data, at, length, length)?;
@@ -867,7 +913,7 @@ fn message_complete(rt: &mut Rt, parser: &HttpParser) -> PyResult<bool> {
 /// # Errors
 /// What the callbacks throw.
 pub(super) fn finish(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
-    let Some(parser) = record(&this) else {
+    let Some(parser) = record(rt, &this) else {
         return Ok(None);
     };
     let state = parser.state();
