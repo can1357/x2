@@ -42,8 +42,8 @@ One attribute, `vm::binding::native`, on a function, a struct or an inherent imp
 - No name-only compiler rewrite: globals and module attributes stay replaceable, and the
   typed paths guard the callee's identity and definition. Purity is a promise about the Rust
   body; conversions still run user code where the language requires it.
-- A method cannot run its instance's write barrier, so changing guest values live in a
-  guest collection.
+- A guest value a method replaces is a `Slot` field, stored through its own instance
+  (`this: This`) so the write barrier names it; growing state lives in a guest collection.
 - A subclassable class covers `class X(Base)` and `class X extends Base`. ES5 inheritance
   (`Base.call(this)`) and methods called on receivers that are not instances are the open
   classes of ADR 0200, which Node's `EventEmitter` and streams use.

@@ -178,7 +178,13 @@ impl Class {
                 let holder = typeops::new_static_type(&mut vm.rt, &spec, &[object])?;
                 vm.register_type(&HOLDER, holder);
             }
+            // The payload field, then a `__dict__`: the class's own instances take own
+            // properties (a guest shadowing a method, Node's `parser.free = ...`) as a
+            // subclass's do.
             let mut layout = object.layout();
+            debug_assert_eq!(u32::from(layout.fields), PAYLOAD);
+            layout.fields += 1;
+            layout.dict_field = layout.fields;
             layout.fields += 1;
             let spec = self.spec(layout, TypeFlags::BASE_TYPE, 0);
             typeops::new_static_type(&mut vm.rt, &spec, &[object])?
@@ -283,14 +289,15 @@ pub fn class_arg<'a, L: super::Language, T: ClassInfo>(
     rt: &mut Rt,
     value: &'a Value,
 ) -> PyResult<&'a T> {
-    payload::<T>(rt, value).ok_or_else(|| {
+    class_payload::<T>(rt, value).ok_or_else(|| {
         let found = rt.type_name(*value);
         L::type_error(rt, format_args!("expected {}, not {found}", T::NAME))
     })
 }
 
-/// The payload `value` holds, if it is an instance of a class of `T` that has one.
-fn payload<'a, T: ClassInfo>(rt: &Rt, value: &'a Value) -> Option<&'a T> {
+/// The payload `value` holds, if it is an instance of a class of `T` that has one: the
+/// non-raising [`class_ref`], for code that also meets values of other types.
+pub fn class_payload<'a, T: ClassInfo>(rt: &Rt, value: &'a Value) -> Option<&'a T> {
     if !T::SUBCLASS {
         return native::get::<T>(value);
     }
@@ -300,6 +307,15 @@ fn payload<'a, T: ClassInfo>(rt: &Rt, value: &'a Value) -> Option<&'a T> {
     // Only `class_instance` and `class_init` write the field, once, so `value` references
     // the holder for as long as it lives, and objects never move: the payload outlives `'a`.
     Some(unsafe { &*payload })
+}
+
+/// The object holding the payload of the instance `value` of a subclassable class (its
+/// hidden payload field), or `None` for any other value.
+pub(crate) fn payload_holder(rt: &Rt, value: Value) -> Option<Value> {
+    let holder_type = vm_of(rt).registered_type(&HOLDER)?;
+    Gc::<objects::instance::Instance>::downcast(value)?;
+    let holder = instance::field(rt, value, PAYLOAD);
+    (rt.type_of(holder) == holder_type).then_some(holder)
 }
 
 /// The error of deleting the property `name`, which generated setters raise.
@@ -318,7 +334,7 @@ pub fn undeletable(rt: &mut Rt, name: &str) -> Raised {
 /// Raises `TypeError` if `this` has no `T` payload: it is not an instance of a class of
 /// `T`, or it is an instance of a subclass whose constructor never ran `T`'s `__init__`.
 pub fn class_ref<'a, T: ClassInfo>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a T> {
-    payload::<T>(rt, this).ok_or_else(|| {
+    class_payload::<T>(rt, this).ok_or_else(|| {
         let found = rt.type_name(*this);
         let name = T::NAME;
         let reason = if T::SUBCLASS {

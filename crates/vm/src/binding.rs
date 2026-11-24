@@ -118,8 +118,8 @@ mod payload;
 
 pub use abi::Value;
 pub use class::{
-    ALLOCATE, Class, ClassInfo, class_alloc, class_arg, class_init, class_instance, class_ref,
-    undeletable,
+    ALLOCATE, Class, ClassInfo, class_alloc, class_arg, class_init, class_instance, class_payload,
+    class_ref, undeletable,
 };
 pub use open::{Base, Member, MemberKind, OpenClass, Setup};
 pub use gc::Tracer;

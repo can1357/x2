@@ -952,10 +952,15 @@ fn unwrap_static(rt: &mut Rt, class: Gc<Type>, value: Value) -> PyResult<Value> 
     Ok(value)
 }
 
-/// The JS `length` of a class: its constructor's.
+/// The JS `length` of a class: its constructor's (a native `__init__`'s `js_length`, for an
+/// open class).
 fn class_length(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
     let init = Gc::<Str>::exact(rt.name(Name::Init)).expect("interned __init__ name");
-    let Some(function) = mro::own_attribute(class, init).and_then(Gc::<Function>::exact) else {
+    let own = mro::own_attribute(class, init);
+    if let Some(length) = own.and_then(descr::native_def).and_then(|def| def.js_length) {
+        return Ok(int_value(i64::from(length)));
+    }
+    let Some(function) = own.and_then(Gc::<Function>::exact) else {
         return Ok(int_value(0));
     };
     let code = function.code();

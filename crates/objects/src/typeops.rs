@@ -517,7 +517,13 @@ pub fn initialize(
     if exceptions::init_is_redundant(obj, init, new, args, kwnames) {
         return Ok(obj);
     }
-    let result = call_method_value(rt, init, obj, args, kwnames)?;
+    // A JS open class's native `__init__` is a plain builtin function that takes the
+    // receiver first (`MethodDef::js_es5_init`), as `F.call(obj, ...)` passes it.
+    let result = if descr::native_def(init).is_some_and(|def| def.js_es5_init) {
+        call_with_self(rt, init, obj, args, kwnames)?
+    } else {
+        call_method_value(rt, init, obj, args, kwnames)?
+    };
     check_init_result(rt, result)?;
     Ok(obj)
 }

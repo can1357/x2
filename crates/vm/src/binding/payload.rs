@@ -94,7 +94,9 @@ impl Slot {
     #[inline]
     pub fn set(&self, rt: &Rt, owner: This, value: Value) {
         let field = core::ptr::from_ref(self).cast::<u8>();
-        let Some(holder) = native::holder(&owner.value(), field, size_of::<Self>()) else {
+        // A subclassable class's instance keeps its payload in a holder object.
+        let owner = super::class::payload_holder(rt, owner.value()).unwrap_or(owner.value());
+        let Some(holder) = native::holder(&owner, field, size_of::<Self>()) else {
             panic!("Slot::set: the owner does not hold this slot");
         };
         rt.barrier_object(holder);

@@ -313,8 +313,9 @@ impl Field {
     pub(crate) fn set(&'static self, rt: &mut Rt, obj: Value, value: Value) -> PyResult<()> {
         let held = self.cache(rt)?;
         let cache = Self::payload(&held);
+        // The store overwrites the slot, or appends it when it is the instance's next one
+        // (a fresh receiver being initialized); a retired or out-of-order slot declines.
         if let Some(index) = Self::slot(cache, obj)
-            && objects::instance::inline_value(obj, index).is_some()
             && objects::instance::set_inline_value(rt, obj, index, value)
         {
             return Ok(());

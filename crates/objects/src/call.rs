@@ -135,7 +135,9 @@ pub fn call_method_value(
         return result;
     }
     let method_type = rt.type_of(method);
-    if method_type.has_flags(TypeFlags::METHOD_DESCRIPTOR) {
+    // A JavaScript prototype method or open-class `__init__` takes `this` first, so a class
+    // call `C(...)` without `new` initializes the instance it allocated.
+    if method_type.has_flags(TypeFlags::METHOD_DESCRIPTOR) || descr::native_def(method).is_some_and(|def| def.js_receiver) {
         return call_with_self(rt, method, self_, args, kwnames);
     }
     if let Some(get) = method_type.slot(Slot::Get) {
