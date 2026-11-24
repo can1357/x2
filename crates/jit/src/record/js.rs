@@ -1243,6 +1243,9 @@ fn guard_dict_presence(
     if dict::metadata(map).is_none() {
         access::guard_plain_js_dict(rec, receiver)?;
     }
+    if !present && let Some(slot) = key.key_slot() && access::guard_dict_miss(rec, receiver, map, slot)? {
+        return Ok(());
+    }
     let key = key.load(rec)?;
     let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
     let missing = rec.kval(Value::MISSING)?;

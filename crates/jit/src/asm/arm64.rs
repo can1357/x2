@@ -36,6 +36,7 @@ use isa::arm64::{
     ExtendOp, Fp1, Fp2, FpInt, FpMem, Fpr, Gpr, IntMem, Logic, PairAddr, PairOp, Shift, Width,
 };
 use crate::ir::ops::{
+    DictProbeKind,
     FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
     XLOAD_WIDTH, conv_dst, conv_src,
 };
@@ -2445,8 +2446,8 @@ fn address(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.be.imm(TMP, offset)
 }
 
-/// The dict's perturb sequence. Empty buckets and equal hashes of non-identical keys
-/// exit before the instruction; dummy buckets and hash mismatches continue the probe.
+/// The dict's perturb sequence. Identity and EMPTY take opposite branches for an
+/// absence guard; an equal hash without identity always exits for general equality.
 fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let args = crate::ir::ops::DictProbeArgs::decode(cx.ir, ins.ref2())
         .ok_or(AsmError::BadIr("bad DPROBE arguments"))?;
@@ -2470,10 +2471,11 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     let (slot, perturb, indices, entries) = (gpr(slot), gpr(perturb), gpr(indices), gpr(entries));
 
     let exit = cx.be.stub_addr(cx.snapno);
-    if layout.bucket {
+    if layout.kind == DictProbeKind::Bucket {
         cx.be.emit(enc::mov(Width::X, dst, slot))?;
     }
-    let found = cx.be.e.addr();
+    let done = cx.be.e.addr();
+    let (found, empty) = if layout.kind == DictProbeKind::Absent { (exit, done) } else { (done, exit) };
 
     // Advance: perturb >>= 5; slot = (slot * 5 + perturb + 1) & mask.
     cx.be.emit(enc::b(0))?;
@@ -2566,7 +2568,7 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     }
 
     cx.be.e.b_cond(Cond::Eq, advance).map_err(asm_error)?;
-    cx.be.e.b_cond(Cond::Hi, exit).map_err(asm_error)?;
+    cx.be.e.b_cond(Cond::Hi, empty).map_err(asm_error)?;
     if layout.width_log == 0 {
         cx.be
             .emit(enc::cmp_imm(Width::W, dst, layout.dummy(), false))?;

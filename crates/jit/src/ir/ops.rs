@@ -464,6 +464,18 @@ impl IrOp {
     }
 }
 
+/// Outcome guarded by a `DPROBE`. An absence probe succeeds only on an empty bucket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum DictProbeKind {
+    /// Return the physical entry index on an identity hit.
+    Entry,
+    /// Return the bucket on an identity hit, for deletion.
+    Bucket,
+    /// Return the EMPTY sentinel on a complete miss; exit on any possible match.
+    Absent,
+}
+
 /// Compile-time table layout of a `DPROBE`.
 #[derive(Clone, Copy)]
 pub(crate) struct DictProbeLayout {
@@ -471,12 +483,12 @@ pub(crate) struct DictProbeLayout {
     pub width_log: u8,
     /// Whether entries hold an explicit hash word before the key and value.
     pub general: bool,
-    /// Whether the probe returns the bucket instead of the physical entry index.
-    pub bucket: bool,
+    /// On success, returns the entry index, its bucket, or the table's EMPTY sentinel.
+    pub kind: DictProbeKind,
 }
 
 impl DictProbeLayout {
-    pub const fn for_table(slots: usize, general: bool, bucket: bool) -> Option<Self> {
+    pub const fn for_table(slots: usize, general: bool, kind: DictProbeKind) -> Option<Self> {
         let width_log = match slots {
             1..=256 => 0,
             257..=65_536 => 1,
@@ -486,12 +498,12 @@ impl DictProbeLayout {
         Some(Self {
             width_log,
             general,
-            bucket,
+            kind,
         })
     }
 
     pub const fn bits(self) -> u32 {
-        self.width_log as u32 | ((self.general as u32) << 2) | ((self.bucket as u32) << 3)
+        self.width_log as u32 | ((self.general as u32) << 2) | ((self.kind as u32) << 3)
     }
 
     pub const fn width(self) -> u32 {
@@ -555,13 +567,18 @@ impl DictProbeArgs {
             return None;
         }
         let bits = buf.const_raw(flags)?;
-        if bits > 15 || bits & 3 == 3 {
+        if bits & 3 == 3 {
             return None;
         }
         let layout = DictProbeLayout {
             width_log: (bits & 3) as u8,
             general: bits & 4 != 0,
-            bucket: bits & 8 != 0,
+            kind: match bits >> 3 {
+                0 => DictProbeKind::Entry,
+                1 => DictProbeKind::Bucket,
+                2 => DictProbeKind::Absent,
+                _ => return None,
+            },
         };
         Some(Self {
             indices: key.ref1(),

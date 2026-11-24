@@ -1943,12 +1943,12 @@ pub fn probe_first_str(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Va
     Some(first_entry::<true>(dict, key)?.map(|index| entry_value(dict, index)))
 }
 
-/// Returns the mode, slot count and value when the compiled probe can find `key` by identity.
+/// The mode, slot count and outcome of a compiled identity probe (`None` value at EMPTY).
 ///
 /// Only immediate ints (except `-1`) and exact strings with a cached hash are supported.
 /// Dummies and different hashes cannot match; equal hashes on non-identical keys require
 /// Python equality, so the trace does not specialise in that case.
-pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Value)> {
+pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>)> {
     if !dict.has_embedded_table() || !(key.is_int() && key.as_int() != -1 || key.is_str()) {
         return None;
     }
@@ -1962,12 +1962,12 @@ pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, V
     loop {
         let index = dict.bucket(probe.slot);
         if index == EMPTY {
-            return None;
+            return Some((dict.mode.get(), slots, None));
         }
         if index != DUMMY {
             let entry = dict.entry_unhashed(index);
             if entry.key == key {
-                return Some((dict.mode.get(), slots, entry.value));
+                return Some((dict.mode.get(), slots, Some(entry.value)));
             }
             let candidate_hash = if dict.general() {
                 entry.hash

@@ -53,6 +53,7 @@ use isa::x64::{
     Width, Xmm,
 };
 use crate::ir::ops::{
+    DictProbeKind,
     FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
     XLOAD_WIDTH, conv_dst, conv_src,
 };
@@ -2712,8 +2713,8 @@ const fn load_raw(cx: &mut Cx<'_, '_>, dst: Gpr, mem: Mem, width: u32, t: IrType
     }
 }
 
-/// The dict's perturb sequence. Empty buckets and equal hashes of non-identical keys
-/// exit before the instruction; dummy buckets and hash mismatches continue the probe.
+/// The dict's perturb sequence. Identity and EMPTY take opposite branches for an
+/// absence guard; an equal hash without identity always exits for general equality.
 fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let args = crate::ir::ops::DictProbeArgs::decode(cx.ir, ins.ref2())
         .ok_or(AsmError::BadIr("bad DPROBE arguments"))?;
@@ -2745,10 +2746,11 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     };
     let exit = cx.be.stub_addr(cx.snapno);
     let e = &mut cx.be.e;
-    if layout.bucket {
+    if layout.kind == DictProbeKind::Bucket {
         e.mov_rr(Width::W64, dst, slot);
     }
-    let found = e.addr();
+    let done = e.addr();
+    let (found, empty) = if layout.kind == DictProbeKind::Absent { (exit, done) } else { (done, exit) };
 
     // Advance: perturb >>= 5; slot = (slot * 5 + perturb + 1) & mask.
     let back = e.jmp32_fixup();
@@ -2786,7 +2788,7 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     }
 
     e.jcc32(Cond::E, advance).map_err(asm_error)?;
-    e.jcc32(Cond::A, exit).map_err(asm_error)?;
+    e.jcc32(Cond::A, empty).map_err(asm_error)?;
     e.alu_ri(Alu::Cmp, Width::W32, dst, layout.dummy() as i32);
     let bucket = indexed(indices, slot, width_scale, 0)?;
     match layout.width_log {

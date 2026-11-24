@@ -29,7 +29,7 @@ use super::{
     SliceSource, calls, generic,
 };
 use crate::helpers::{self, ir_ok};
-use crate::ir::ops::{DictProbeLayout, TableProbeLayout, XLOAD_READONLY, XLOAD_VALUE, conv_mode};
+use crate::ir::ops::{DictProbeKind, DictProbeLayout, TableProbeLayout, XLOAD_READONLY, XLOAD_VALUE, conv_mode};
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand, RangeBound};
 
 /// `AttrCache::index` of a plan without a `NoDict` shadow check.
@@ -2574,7 +2574,7 @@ pub(super) fn first_probe(
             return Ok(None);
         };
         let template = rec.kobj(owner)?;
-        let Some(hit) = dict_probe(rec, table, template, key, slot, 0, false)? else {
+        let Some(hit) = dict_probe(rec, table, template, key, slot, 0, DictProbeKind::Entry)? else {
             return Ok(None);
         };
         guard_dict_keys(rec, receiver, dict)?;
@@ -2582,13 +2582,13 @@ pub(super) fn first_probe(
         return Ok(Some((aref(rec, values, hit.index)?, hit.index, value)));
     }
     let forbidden = if store { dict::MODE_WATCHED } else { 0 };
-    let Some(DictHit {
+    let Some(DictProbe {
         index,
         entries,
         layout,
-        value,
+        value: Some(value),
         ..
-    }) = dict_probe(rec, dict, receiver, key, slot, forbidden, false)?
+    }) = dict_probe(rec, dict, receiver, key, slot, forbidden, DictProbeKind::Entry)?
     else {
         return Ok(None);
     };
@@ -2704,19 +2704,24 @@ fn js_probe_address(rec: &mut Recorder, ptr: IrRef, offset: i64) -> RecResult<Ir
     rec.emit(IrOp::ADD, IrType::PTR, ptr.0, offset.0)
 }
 
-struct DictHit {
+struct DictProbe {
     index: IrRef,
     entries: IrRef,
     indices: IrRef,
     slots: IrRef,
     mode: u8,
     layout: DictProbeLayout,
-    value: Value,
+    value: Option<Value>,
 }
 
-/// Guard the recorded table layout (including watcher and collision bits) and find an exact int or
-/// string by identity anywhere in its probe sequence. A miss or ambiguous equality
-/// exits before the bytecode runs. `bucket` asks for the bucket number for deletion.
+/// Checks a dynamic own-key miss without pinning the receiver's shape. For compact
+/// objects the probe follows the live template, not the one seen while recording.
+pub(super) fn guard_dict_miss(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict>, slot: usize) -> RecResult<bool> {
+    Ok(dict_probe(rec, dict, receiver, rec.value(slot), Some(slot), 0, DictProbeKind::Absent)?.is_some())
+}
+
+/// Guard the table layout and the recorded outcome of its perturb probe. An
+/// ambiguous comparison exits before the bytecode; deletion also needs the bucket.
 fn dict_probe(
     rec: &mut Recorder,
     dict: Gc<Dict>,
@@ -2724,20 +2729,21 @@ fn dict_probe(
     key: Value,
     slot: Option<usize>,
     forbidden: u8,
-    bucket: bool,
-) -> RecResult<Option<DictHit>> {
-    // Only the embedded layout has the receiver-relative fields below. The full mode
-    // equality guard emitted before those loads proves this again at run time.
-    if !dict.has_embedded_table() {
-        return Ok(None);
-    }
-    let Some((mode, slots, previous)) = dict::identity_probe_layout(dict, key) else {
+    kind: DictProbeKind,
+) -> RecResult<Option<DictProbe>> {
+    let compact_miss = kind == DictProbeKind::Absent && dict.shape.get() != 0;
+    let table = if compact_miss {
+        dict::inline_key_owner(dict).and_then(dict::frozen_storage).expect("compact literal template")
+    } else {
+        dict
+    };
+    let Some((mode, slots, previous)) = dict::identity_probe_layout(table, key) else {
         return Ok(None);
     };
-    if mode & forbidden != 0 {
+    if mode & forbidden != 0 || previous.is_none() != (kind == DictProbeKind::Absent) {
         return Ok(None);
     }
-    let Some(layout) = DictProbeLayout::for_table(slots, mode & dict::MODE_GENERAL != 0, bucket)
+    let Some(layout) = DictProbeLayout::for_table(slots, mode & dict::MODE_GENERAL != 0, kind)
     else {
         return Ok(None);
     };
@@ -2759,9 +2765,18 @@ fn dict_probe(
     };
     // An uncached string or int(-1), whose hash must be remapped, takes the slow path.
     rec.guard(IrOp::NE, hash, minus_one)?;
-    let loaded_mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
-    let expected_mode = ir_ok(rec.ir().k32(IrType::U8, u32::from(mode)))?;
-    rec.guard(IrOp::EQ, loaded_mode, expected_mode)?;
+    let receiver = if compact_miss {
+        // A nonzero shape guarantees an embedded, exact-string key table on the owner.
+        let shape = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
+        let zero = ir_ok(rec.ir().k32(IrType::U16, 0))?;
+        rec.guard(IrOp::NE, shape, zero)?;
+        rec.emit(IrOp::FLOAD, IrType::OBJ.guarded(), receiver.0, Field::DictLiteralOwner as u16)?
+    } else {
+        let loaded_mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+        let expected_mode = ir_ok(rec.ir().k32(IrType::U8, u32::from(mode)))?;
+        rec.guard(IrOp::EQ, loaded_mode, expected_mode)?;
+        receiver
+    };
     let slots = rec.emit(
         IrOp::FLOAD,
         IrType::I64,
@@ -2795,7 +2810,7 @@ fn dict_probe(
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, mask.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, flags.0)?;
     let index = rec.emit(IrOp::DPROBE, IrType::I64.guarded(), entries.0, args.0)?;
-    Ok(Some(DictHit {
+    Ok(Some(DictProbe {
         index,
         entries,
         indices,
@@ -3750,7 +3765,7 @@ pub(super) fn del_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let receiver = rec.get(insn.a)?;
-    if let Some(DictHit {
+    if let Some(DictProbe {
         index: bucket,
         entries,
         indices,
@@ -3765,7 +3780,7 @@ pub(super) fn del_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         key,
         Some(insn.b),
         dict::MODE_WATCHED | dict::MODE_JIT,
-        true,
+        DictProbeKind::Bucket,
     )? {
         let width = ki64(rec, i64::from(layout.width()))?;
         let offset = rec.emit(IrOp::MUL, IrType::I64, bucket.0, width.0)?;

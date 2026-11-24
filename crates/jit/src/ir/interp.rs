@@ -14,7 +14,7 @@ use core::fmt;
 
 use crate::ir::field::FieldKind;
 use crate::ir::ops::{
-    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, UNBOX_INTS, XLOAD_VALUE, XLOAD_WIDTH,
+    DictProbeKind, FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, UNBOX_INTS, XLOAD_VALUE, XLOAD_WIDTH,
     conv_dst, conv_src,
 };
 use crate::ir::sunk::SunkTarget;
@@ -1051,13 +1051,17 @@ impl Machine<'_> {
                 .env
                 .load(indices + slot * u64::from(layout.width()), width);
             if index > dummy {
-                return Ok(None);
+                return Ok((layout.kind == DictProbeKind::Absent).then_some(index));
             }
             if index < dummy {
                 let at = entries + stride * index;
                 let stored = self.env.load(at + (stride - 16), Width::W64);
                 if stored == key {
-                    return Ok(Some(if layout.bucket { slot } else { index }));
+                    return Ok(match layout.kind {
+                        DictProbeKind::Entry => Some(index),
+                        DictProbeKind::Bucket => Some(slot),
+                        DictProbeKind::Absent => None,
+                    });
                 }
                 let hash_at = if layout.general {
                     at
@@ -2002,6 +2006,46 @@ snap 2 ins 0007 pc 10 top 2 depth 0 flags 1 count 0 mcofs 0 [ ]
         assert_eq!(exit.kind, ExitKind::Raise);
         assert_eq!(exit.snapno, 1);
         assert!(raising.steps.is_empty());
+    }
+
+    #[test]
+    fn dict_absence_guard_probes_past_dummies_but_not_equal_hashes() {
+        let buf = parse("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 ptr KPTR 0x2000
+k K006 ptr KPTR 0x3000
+k K008 i64 KI64 1
+k K010 i64 KI64 7
+k K012 u32 K32 20
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 val SLOAD #0 #0x0
+0003 nil CARG K006 0002
+0004 nil CARG 0003 K008
+0005 nil CARG 0004 K010
+0006 nil CARG 0005 K012
+0007 > i64 DPROBE K004 0006
+snap 1 ins 0008 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+").expect("absence probe");
+        verify(&buf, None).unwrap();
+        let mut env = FakeEnv::default();
+        frame(&mut env, &[int(1)]);
+        // Probe sequence 1 -> 6 -> 7: deleted bucket, live entry, empty bucket.
+        env.store(0x3001, Width::W8, 254);
+        env.store(0x3006, Width::W8, 0);
+        env.store(0x3007, Width::W8, 255);
+        env.store(0x2000, Width::W64, 9);
+        env.store(0x2008, Width::W64, int(9));
+        let outcome = |env: &mut FakeEnv| exit_of(run(&buf, env, &config(1)).unwrap()).kind;
+        assert_eq!(outcome(&mut env), ExitKind::End);
+        env.store(0x2000, Width::W64, 1);
+        env.store(0x2008, Width::W64, Value::from_f64(1.0).to_bits());
+        assert_eq!(outcome(&mut env), ExitKind::Guard, "equal numeric key with a different tag");
+        env.store(0x2008, Width::W64, int(1));
+        assert_eq!(outcome(&mut env), ExitKind::Guard, "key is present");
     }
 
     #[test]

@@ -276,7 +276,7 @@ set), **M** guard bit mandatory.
 | 75 | `CALLG` | ref | — | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc, depth 0); writes back the current snapshot first (§5.5) |
 | 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple), or an exhausted `range_iterator` of step 1 (op2 2, op1 the `KOBJ` of the `range_iterator` type; the stores after it set `rangeit.current` and `rangeit.remaining`, ADR 0161); sinkable, §5.6; unsunk: the `new_iter` helper (on the sequence, or on the type for kind 2) + `NE MISSING`, §6.2 |
 | 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates |
-| 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; returns an entry index or bucket (§3.6) |
+| 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; guards a hit (entry index or bucket) or absence (EMPTY; §3.6) |
 | 81 | `NEWFUNC` | ref | — | A M | func | guard: a new function object, `make_function` with the five arguments of the `CARG` chain op1 (code `KOBJ`, spec `i64`, parent `func`/`val`, window `w0`, `w1`); sinkable (§5.6): only snapshots and the loads `opt::mem` forwards (`func.code` is the code's address, `func.globals`/`func.builtins` the parent's) may use it; its arguments stay real values, which an exit materialising it passes to `make_function` (`SunkKind::Function`). Unsunk: the `new_function` helper (`MISSING` with no exception pending on allocation failure) |
 | 82 | `MULERR` | ref | ref | N C | flt | the rounding error of the `flt` product `a * b`, exactly: `fma(a, b, -(a * b))` (finite whenever the product neither overflows nor is subnormal). Emitted only when `target::fused_multiply()` holds: x86-64 assembles `movaps d, a; mulsd d, b; vfmsub231sd d, a, b` and needs FMA3 (`AsmError::Unsupported` without), AArch64 `fmul d, a, b; fnmsub d, a, b, d`; both operands stay in registers other than the destination |
 | 83 | `FSQRT2` | ref | ref | N | flt | the square roots of the `flt` values a and b in one packed operation (§5.11): the result is `sqrt(a)`; `sqrt(b)` is the result of the `FHI` right after it. x86-64: `movaps d, a; unpcklpd d, b; sqrtpd d, d`; AArch64: `fmov d, a; mov vd.d[1], vb.d[0]; fsqrt vd.2d, vd.2d` |
@@ -428,8 +428,10 @@ with hash `-1` has not been hashed yet.
 
 `DPROBE` starts at `hash & (slots - 1)`. It skips `DUMMY` indexes and checks the stored
 key's identity before loading the candidate's hash (from the entry in general mode,
-from the key in string-only mode). On `EMPTY` or a hash match without identity it exits
-before the bytecode, so the interpreter handles absence or checks equality. Otherwise it
+from the key in string-only mode). In entry and bucket modes an identity hit succeeds
+and `EMPTY` exits. In absence mode `EMPTY` succeeds (returning the width's unsigned
+sentinel) and an identity hit exits. A hash match without identity always exits before
+the bytecode so the interpreter can check equality. Otherwise the probe
 advances `perturb >>= 5; bucket = (bucket * 5 + perturb + 1) & (slots - 1)`, with
 unsigned `perturb` starting at the hash. Identical probes may CSE only across code that
 cannot change the table.
@@ -444,7 +446,11 @@ For an observed own miss on a computed string key, the recorder can instead guar
 clear bit in the **live** template's 16-bit key filter. Each own key sets `hash & 15`'s bit
 when the template is sealed. The receiver must still have a nonzero shape and the query
 must have a cached hash. A clear bit skips only this object's table probe; the prototype
-link and subsequent reads keep their usual guards. A set bit proves nothing.
+link and subsequent reads keep their usual guards. A set bit proves nothing. When the
+filter cannot prove the recorded miss, an absence-mode `DPROBE` can follow the full probe
+sequence on the live template or on an embedded table guarded for its layout. The trace
+does not pin a particular receiver shape. Unsupported layouts and comparisons keep the
+runtime lookup.
 
 - **Get** (`d[k]` or `d.get(k, ...)`) loads through the returned physical entry index.
 - **Store of an existing key** only specialises on unwatched dicts and non-lazy-import
