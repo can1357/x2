@@ -1,33 +1,43 @@
 //! `internal:net`: the socket natives behind `node:net` (`node::net`), `node:dns`, `node:http`
-//! and `Bun.serve` (`lib/ts/node/{dns,http}.ts`, `lib/ts/internal/bun/serve.ts`), on the host
-//! reactor of ADR 0185.
+//! and `Bun.serve` (`lib/ts/node/{dns,http}.ts`, `lib/ts/internal/bun/serve.ts`), on the host's
+//! libuv loop (ADR 0202).
 //!
-//! Sockets are created non-blocking and close-on-exec (and, on macOS, without `SIGPIPE`).
-//! `node::net` calls the socket functions here directly; failures come back as errnos for it
-//! to turn into Node's errors. The JS functions:
+//! A socket is a libuv stream — `uv_tcp_t` for TCP, `uv_pipe_t` for Unix-domain sockets and
+//! Windows named pipes — created on the calling thread's loop and driven by libuv itself:
+//! `uv_read_start`/`uv_write`/`uv_shutdown`, `uv_listen`/`uv_accept`,
+//! `uv_tcp_connect`/`uv_pipe_connect`, `uv_close`. libuv's callbacks queue an [`Event`] for the
+//! owner's next [`dispatch`], which runs the stream callbacks of `node::net`. `node::net` also
+//! calls the socket functions here directly; failures come back as negative errnos for it to
+//! turn into Node's errors. The JS functions:
 //!
 //! | Function | Result |
 //! |---|---|
-//! | `listen(address, port, backlog, ipv6Only)` | a listening socket bound to a numeric address |
-//! | `listenUnix(path, backlog)` | a listening Unix-domain socket |
+//! | `listen(address, port, backlog, ipv6Only)` | a token for a bound listening TCP socket |
+//! | `listenUnix(path, backlog)` | a token for a bound listening Unix-domain socket / pipe |
 //! | `lookup(host, family, flags)` | `getaddrinfo`: `[[address, family], …]` in resolver order, or an error code (`ENOTFOUND`, `EAI_AGAIN`, …) |
 //! | `aiFlags()` | `[AI_ADDRCONFIG, AI_V4MAPPED, AI_ALL]` |
 //!
-//! `lookup` blocks in `getaddrinfo` with the GIL released, as libuv's thread pool does; the
-//! TS layer delivers its result asynchronously.
+//! A `listen` token is adopted by the server that passes it to `_listen2` ([`take_bound`]).
+//! `lookup` blocks in `getaddrinfo` with the GIL released, as libuv's thread pool does; the TS
+//! layer delivers its result asynchronously.
 
-use core::ffi::c_int;
+use core::cell::Cell;
+use core::ffi::{c_char, c_int};
 use core::mem;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+use libuv_sys2 as uv;
 
 use abi::Value;
 use objects::list;
 use objects::{Gc, MethodDef, NativeSig, PyResult, Rt, SigArg};
 use objects::string::Str;
 
+use super::event_loop::{Loop, free_record, new_record};
 use super::spawn_native::{V2, V3, errno, int_arg, module, positional, string_arg, value_entry, value_sig};
 use super::{arg, int_value, new_str, rust_text, type_error, vm_of};
 use crate::VmThread;
@@ -38,457 +48,737 @@ static NET_MODULE: StateKey = StateKey::new("js.internal_net");
 const V4: &[SigArg] = &[SigArg::Value; 4];
 
 // ---------------------------------------------------------------------------------------
-// Socket addresses.
-// ---------------------------------------------------------------------------------------
-
-/// A numeric IP address with an optional IPv6 zone (`fe80::1%lo0`, `fe80::1%2`).
-fn parse_ip(text: &str) -> Option<(IpAddr, u32)> {
-    if let Ok(ip) = text.parse::<IpAddr>() {
-        return Some((ip, 0));
-    }
-    let (address, zone) = text.split_once('%')?;
-    let ip = address.parse::<Ipv6Addr>().ok()?;
-    let scope = match zone.parse::<u32>() {
-        Ok(index) => index,
-        Err(_) => {
-            let name = CString::new(zone).ok()?;
-            // SAFETY: a live C string.
-            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-            if index == 0 {
-                return None;
-            }
-            index
-        }
-    };
-    Some((IpAddr::V6(ip), scope))
-}
-
-/// The kernel form of `ip:port`.
-fn inet_sockaddr(ip: IpAddr, scope: u32, port: u16) -> (libc::sockaddr_storage, libc::socklen_t) {
-    // SAFETY: an all-zero sockaddr_storage is a valid value.
-    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    let length = match ip {
-        IpAddr::V4(v4) => {
-            // SAFETY: sockaddr_storage is large and aligned enough for every address family.
-            let sin = unsafe { &mut *(&raw mut storage).cast::<libc::sockaddr_in>() };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = port.to_be();
-            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
-            #[cfg(target_os = "macos")]
-            {
-                sin.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
-            }
-            mem::size_of::<libc::sockaddr_in>()
-        }
-        IpAddr::V6(v6) => {
-            // SAFETY: as above.
-            let sin6 = unsafe { &mut *(&raw mut storage).cast::<libc::sockaddr_in6>() };
-            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin6.sin6_port = port.to_be();
-            sin6.sin6_addr.s6_addr = v6.octets();
-            sin6.sin6_scope_id = scope;
-            #[cfg(target_os = "macos")]
-            {
-                sin6.sin6_len = mem::size_of::<libc::sockaddr_in6>() as u8;
-            }
-            mem::size_of::<libc::sockaddr_in6>()
-        }
-    };
-    (storage, length as libc::socklen_t)
-}
-
-/// The kernel form of a Unix-domain path, or `None` when it does not fit.
-fn unix_sockaddr(path: &CStr) -> Option<(libc::sockaddr_storage, libc::socklen_t)> {
-    // SAFETY: an all-zero sockaddr_storage is a valid value.
-    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    // SAFETY: as in `inet_sockaddr`.
-    let sun = unsafe { &mut *(&raw mut storage).cast::<libc::sockaddr_un>() };
-    let bytes = path.to_bytes();
-    if bytes.len() > sun.sun_path.len() {
-        return None;
-    }
-    sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (slot, &byte) in sun.sun_path.iter_mut().zip(bytes) {
-        *slot = byte as libc::c_char;
-    }
-    // A path filling `sun_path` goes without its terminator, as libuv passes it.
-    let length = mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + usize::from(bytes.len() < sun.sun_path.len());
-    #[cfg(target_os = "macos")]
-    {
-        sun.sun_len = length as u8;
-    }
-    Some((storage, length as libc::socklen_t))
-}
-
-/// An address the kernel reported: `(address, port, family)`, family 4, 6 or 0 (Unix).
-fn decode_sockaddr(storage: &libc::sockaddr_storage, length: libc::socklen_t) -> Option<(String, u16, u8)> {
-    match c_int::from(storage.ss_family) {
-        libc::AF_INET => {
-            // SAFETY: the kernel wrote a sockaddr_in.
-            let sin = unsafe { &*(&raw const *storage).cast::<libc::sockaddr_in>() };
-            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            Some((ip.to_string(), u16::from_be(sin.sin_port), 4))
-        }
-        libc::AF_INET6 => {
-            // SAFETY: the kernel wrote a sockaddr_in6.
-            let sin6 = unsafe { &*(&raw const *storage).cast::<libc::sockaddr_in6>() };
-            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            let mut text = ip.to_string();
-            if sin6.sin6_scope_id != 0 {
-                text.push('%');
-                text.push_str(&scope_name(sin6.sin6_scope_id));
-            }
-            Some((text, u16::from_be(sin6.sin6_port), 6))
-        }
-        libc::AF_UNIX => {
-            // SAFETY: the kernel wrote a sockaddr_un of `length` bytes.
-            let sun = unsafe { &*(&raw const *storage).cast::<libc::sockaddr_un>() };
-            let offset = mem::offset_of!(libc::sockaddr_un, sun_path);
-            let available = (length as usize).saturating_sub(offset).min(sun.sun_path.len());
-            let path: Vec<u8> = sun.sun_path[..available].iter().map(|&c| c as u8).take_while(|&b| b != 0).collect();
-            Some((String::from_utf8_lossy(&path).into_owned(), 0, 0))
-        }
-        _ => None,
-    }
-}
-
-/// An interface's name for an IPv6 zone (its index when it has none), as libuv prints it.
-fn scope_name(index: u32) -> String {
-    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: a buffer of IF_NAMESIZE bytes, as the call requires.
-    let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
-    if found.is_null() {
-        return index.to_string();
-    }
-    // SAFETY: if_indextoname wrote a NUL-terminated name.
-    unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned()
-}
-
-// ---------------------------------------------------------------------------------------
 // Sockets.
 // ---------------------------------------------------------------------------------------
 
-/// A non-blocking, close-on-exec stream socket of `family`, or `-errno`.
-fn stream_socket(family: c_int) -> c_int {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: plain syscall.
-        let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
-        if fd < 0 { -errno() } else { fd }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: plain syscall.
-        let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
-        if fd < 0 {
-            return -errno();
+/// Whether a stream is a TCP socket (`uv_tcp_t`) or a Unix-domain socket / Windows named pipe
+/// (`uv_pipe_t`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A `uv_tcp_t`.
+    Tcp,
+    /// A `uv_pipe_t`.
+    Pipe,
+}
+
+/// A libuv stream (ADR 0202): a `uv_tcp_t` or `uv_pipe_t` in `handle`, interpreted by `kind`,
+/// with the id of the JS handle it serves while its events wait for the owner's next
+/// [`dispatch`]. The libuv record is the first field, so the pointer libuv hands a callback
+/// *is* this record; `data` points back here for the callbacks that only receive a
+/// `uv_stream_t`.
+#[repr(C)]
+pub(super) struct Socket {
+    handle: uv::uv_pipe_t,
+    kind: Cell<Kind>,
+    id: Cell<u64>,
+    event_loop: *mut uv::uv_loop_t,
+    /// The buffer an `onread` socket reads into (null: the pooled slab), and its length.
+    dest: Cell<*mut u8>,
+    dest_len: Cell<usize>,
+}
+
+/// A readiness event a libuv callback queued for the owner thread's next dispatch.
+pub(super) enum Event {
+    /// Bytes read (`uv_read_cb` with a positive count).
+    Read(Vec<u8>),
+    /// The peer ended its side of the stream (`UV_EOF`).
+    Eof,
+    /// The read failed with this errno.
+    ReadError(c_int),
+    /// A write completed: how many bytes the kernel took and `0` or an errno.
+    Written { written: usize, status: c_int },
+    /// A connect settled: `0` or an errno.
+    Connected(c_int),
+    /// A listener's accept: the client stream and `0` or an errno (`client` then null).
+    Accepted { client: *mut Socket, status: c_int },
+    /// A shutdown completed: `0` or an errno.
+    ShutDown(c_int),
+}
+
+/// One queued event, named by the id of the JS handle that owns `sock`.
+pub(super) struct Report {
+    /// The id of the JS handle the event belongs to.
+    pub id: u64,
+    /// What happened.
+    pub event: Event,
+}
+
+/// A listening socket `internal:net`'s `listen`/`listenUnix` bound, held until the server
+/// adopts it (the token it returned is passed to `_listen2`).
+pub(super) struct Bound {
+    /// The bound, listening stream.
+    pub sock: *mut Socket,
+    /// A Unix-domain socket / Windows named pipe.
+    pub pipe: bool,
+    /// The path a pipe bound, removed on close as libuv does.
+    pub path: Option<String>,
+}
+
+thread_local! {
+    /// The events libuv's callbacks queued during the loop turn, run by the owner's next
+    /// dispatch. Owner thread only.
+    static SINK: RefCell<VecDeque<Report>> = RefCell::new(VecDeque::new());
+    /// Reused fixed-size read buffers for `uv_read_start`'s alloc callback.
+    static READ_BUFFERS: RefCell<Vec<Box<[u8]>>> = RefCell::new(Vec::new());
+    /// Listening sockets awaiting adoption by a server.
+    static BOUND: RefCell<HashMap<u64, Bound>> = RefCell::new(HashMap::new());
+    /// The next token a bound listening socket is held under.
+    static NEXT_TOKEN: Cell<u64> = const { Cell::new(1 << 40) };
+}
+
+/// The size of one read buffer.
+const READ_SIZE: usize = 65536;
+
+/// The kind of `sock`.
+pub(super) fn kind_of(sock: *mut Socket) -> Kind {
+    // SAFETY: a live record.
+    unsafe { (*sock).kind.get() }
+}
+
+/// The events queued since the last call, in arrival order.
+pub(super) fn take_reports() -> Vec<Report> {
+    SINK.with(|sink| sink.borrow_mut().drain(..).collect())
+}
+
+/// Whether events wait for a dispatch.
+pub(super) fn has_reports() -> bool {
+    SINK.with(|sink| !sink.borrow().is_empty())
+}
+
+/// Gives a bound listening socket to its adopting server, or `None` for an unknown token.
+pub(super) fn take_bound(token: u64) -> Option<Bound> {
+    BOUND.with(|bound| bound.borrow_mut().remove(&token))
+}
+
+/// The libuv stream pointer of `sock`.
+fn stream(sock: *mut Socket) -> *mut uv::uv_stream_t {
+    // SAFETY: a live record whose handle is its first field.
+    unsafe { (&raw mut (*sock).handle).cast::<uv::uv_stream_t>() }
+}
+
+/// The libuv handle pointer of `sock`.
+fn handle(sock: *mut Socket) -> *mut uv::uv_handle_t {
+    // SAFETY: a live record whose handle is its first field.
+    unsafe { (&raw mut (*sock).handle).cast::<uv::uv_handle_t>() }
+}
+
+/// A libuv stream of `kind` on `event_loop`: the record, or an errno.
+fn new_socket(event_loop: *mut uv::uv_loop_t, kind: Kind) -> Result<*mut Socket, c_int> {
+    // SAFETY: an all-zero record is the state every `uv_*_init` starts from.
+    let sock = Box::into_raw(Box::new(Socket {
+        handle: unsafe { mem::zeroed() },
+        kind: Cell::new(kind),
+        id: Cell::new(0),
+        event_loop,
+        dest: Cell::new(core::ptr::null_mut()),
+        dest_len: Cell::new(0),
+    }));
+    // SAFETY: a fresh heap record that never moves.
+    let status = unsafe {
+        match kind {
+            Kind::Tcp => uv::uv_tcp_init(event_loop, (&raw mut (*sock).handle).cast::<uv::uv_tcp_t>()),
+            Kind::Pipe => uv::uv_pipe_init(event_loop, &raw mut (*sock).handle, 0),
         }
-        prepare(fd);
-        fd
+    };
+    if status < 0 {
+        // SAFETY: the record above, freed once (libuv did not take it).
+        drop(unsafe { Box::from_raw(sock) });
+        return Err(status);
     }
+    // SAFETY: a live record; the callbacks that only get the stream pointer find it here.
+    unsafe { (*sock).handle.data = sock.cast() };
+    Ok(sock)
 }
 
-/// Close-on-exec, non-blocking and `SO_NOSIGPIPE` on a fresh macOS socket.
-#[cfg(target_os = "macos")]
-fn prepare(fd: c_int) {
-    // SAFETY: flag changes on a descriptor this module just created.
+/// A fresh TCP stream on `event_loop`.
+pub(super) fn tcp(event_loop: Loop) -> Result<*mut Socket, c_int> {
+    new_socket(event_loop.as_ptr(), Kind::Tcp)
+}
+
+/// A fresh Unix-domain socket / Windows named-pipe stream on `event_loop`.
+pub(super) fn pipe(event_loop: Loop) -> Result<*mut Socket, c_int> {
+    new_socket(event_loop.as_ptr(), Kind::Pipe)
+}
+
+/// Adopts `fd` (a socket, or a Unix-domain socket for `pipe`): the stream, or an errno. libuv
+/// takes ownership of the descriptor on success.
+pub(super) fn adopt_fd(event_loop: Loop, fd: c_int, pipe: bool) -> Result<*mut Socket, c_int> {
+    let kind = if pipe { Kind::Pipe } else { Kind::Tcp };
+    let sock = new_socket(event_loop.as_ptr(), kind)?;
+    // SAFETY: a live record; the descriptor's type matches the platform's socket descriptor.
+    let status = unsafe {
+        if pipe {
+            uv::uv_pipe_open(&raw mut (*sock).handle, fd as uv::uv_file)
+        } else {
+            uv::uv_tcp_open((&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), fd as uv::uv_os_sock_t)
+        }
+    };
+    if status < 0 {
+        // SAFETY: the record above, closed once (the descriptor stays the caller's).
+        unsafe { uv::uv_close(handle(sock), Some(free_record::<Socket>)) };
+        return Err(status);
+    }
+    Ok(sock)
+}
+
+/// Binds `sock` to the numeric address `ip:port` (`uv_tcp_bind`, `UV_TCP_IPV6ONLY` and
+/// `UV_TCP_REUSEPORT` as asked): 0 or an errno.
+pub(super) fn bind_tcp(sock: *mut Socket, ip: &str, port: u16, ipv6_only: bool, reuse_port: bool) -> c_int {
+    let Some(text) = CString::new(ip).ok() else { return libc::EINVAL };
+    // SAFETY: an all-zero storage is a valid address buffer for either family.
+    let mut storage: uv::sockaddr_storage = unsafe { mem::zeroed() };
+    // SAFETY: a live string and storage buffer; the helpers fill one address.
+    let filled = unsafe {
+        if ip.contains(':') {
+            uv::uv_ip6_addr(text.as_ptr(), c_int::from(port), (&raw mut storage).cast::<uv::sockaddr_in6>())
+        } else {
+            uv::uv_ip4_addr(text.as_ptr(), c_int::from(port), (&raw mut storage).cast::<uv::sockaddr_in>())
+        }
+    };
+    if filled < 0 {
+        return filled;
+    }
+    let mut flags = 0;
+    if ipv6_only {
+        flags |= uv::uv_tcp_flags_UV_TCP_IPV6ONLY;
+    }
+    if reuse_port {
+        flags |= uv::uv_tcp_flags_UV_TCP_REUSEPORT;
+    }
+    // SAFETY: a live record and a filled address.
+    let status = unsafe { uv::uv_tcp_bind((&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), (&raw const storage).cast::<uv::sockaddr>(), flags) };
+    status
+}
+
+/// Binds the pipe `sock` to `path`: 0 or an errno.
+pub(super) fn bind_pipe(sock: *mut Socket, path: &str) -> c_int {
+    let Some(text) = CString::new(path).ok() else { return libc::EINVAL };
+    // SAFETY: a live record and a live string.
+    let status = unsafe { uv::uv_pipe_bind(&raw mut (*sock).handle, text.as_ptr()) };
+    status
+}
+
+/// Starts accepting connections on the bound `sock`: 0 or an errno.
+pub(super) fn listen(sock: *mut Socket, backlog: c_int) -> c_int {
+    // SAFETY: a live, bound record.
+    let status = unsafe { uv::uv_listen(stream(sock), backlog, Some(on_connection)) };
+    status
+}
+
+/// Starts connecting the TCP `sock` to `ip:port`; its settlement arrives as
+/// [`Event::Connected`]. 0 or an errno.
+pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16, id: u64) -> c_int {
+    // SAFETY: a live record.
+    unsafe { (*sock).id.set(id) };
+    let Some(text) = CString::new(ip).ok() else { return libc::EINVAL };
+    // SAFETY: an all-zero storage is a valid address buffer.
+    let mut storage: uv::sockaddr_storage = unsafe { mem::zeroed() };
+    // SAFETY: a live string and storage buffer.
+    let filled = unsafe {
+        if ip.contains(':') {
+            uv::uv_ip6_addr(text.as_ptr(), c_int::from(port), (&raw mut storage).cast::<uv::sockaddr_in6>())
+        } else {
+            uv::uv_ip4_addr(text.as_ptr(), c_int::from(port), (&raw mut storage).cast::<uv::sockaddr_in>())
+        }
+    };
+    if filled < 0 {
+        return filled;
+    }
+    let req = new_record::<uv::uv_connect_t>();
+    // SAFETY: an exclusively owned request; the callback takes the box back.
+    unsafe { (*req).data = Box::into_raw(Box::new(ConnectData { sock })).cast() };
+    // SAFETY: a live record, address and request; on success libuv owns `req` until `on_connect`.
+    let status = unsafe { uv::uv_tcp_connect(req, (&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), (&raw const storage).cast::<uv::sockaddr>(), Some(on_connect)) };
+    if status < 0 {
+        // SAFETY: libuv refused the request; both boxes are still exclusively ours.
+        unsafe {
+            drop(Box::from_raw((*req).data.cast::<ConnectData>()));
+            drop(Box::from_raw(req));
+        }
+        return status;
+    }
+    0
+}
+
+/// Starts connecting the pipe `sock` to `path`; its settlement arrives as
+/// [`Event::Connected`]. 0 or an errno.
+pub(super) fn connect_pipe(sock: *mut Socket, path: &str, id: u64) -> c_int {
+    // SAFETY: a live record.
+    unsafe { (*sock).id.set(id) };
+    let Some(text) = CString::new(path).ok() else { return libc::EINVAL };
+    let req = new_record::<uv::uv_connect_t>();
+    // SAFETY: an exclusively owned request; the callback takes the box back.
+    unsafe { (*req).data = Box::into_raw(Box::new(ConnectData { sock })).cast() };
+    // `uv_pipe_connect` has no immediate result; a failure arrives at `on_connect`.
+    // SAFETY: a live record, request and string.
+    unsafe { uv::uv_pipe_connect(req, &raw mut (*sock).handle, text.as_ptr(), Some(on_connect)) };
+    0
+}
+
+/// Starts reading on `sock` (`uv_read_start`); `id` names the JS handle to report to. `dest`
+/// (with its byte length) is the `onread` buffer to read into, or null for a pooled slab.
+pub(super) fn read_start(sock: *mut Socket, id: u64, dest: *mut u8, dest_len: usize) -> c_int {
+    // SAFETY: a live record.
     unsafe {
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        let one: c_int = 1;
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const one).cast(), 4);
+        (*sock).id.set(id);
+        (*sock).dest.set(dest);
+        (*sock).dest_len.set(dest_len);
+    }
+    // SAFETY: a live, connected record.
+    let status = unsafe { uv::uv_read_start(stream(sock), Some(on_alloc), Some(on_read)) };
+    status
+}
+
+/// Stops reading on `sock`.
+pub(super) fn read_stop(sock: *mut Socket) {
+    // SAFETY: a live record.
+    unsafe { uv::uv_read_stop(stream(sock)) };
+}
+
+/// Queues all of `bytes` for writing on `sock` (`uv_write`); the completion arrives as
+/// [`Event::Written`]. 0 or an errno.
+pub(super) fn write(sock: *mut Socket, bytes: &[u8]) -> c_int {
+    let owned: Box<[u8]> = bytes.into();
+    let req = new_record::<uv::uv_write_t>();
+    // SAFETY: the buffer is owned until the callback takes it back.
+    let buf = unsafe { uv::uv_buf_init(owned.as_ptr().cast_mut().cast::<c_char>(), owned.len() as u32) };
+    // SAFETY: an exclusively owned request; the callback takes the box back.
+    unsafe { (*req).data = Box::into_raw(Box::new(WriteData { sock, bytes: owned })).cast() };
+    // SAFETY: a live record, buffer and request; on success libuv owns `req` until `on_write`.
+    let status = unsafe { uv::uv_write(req, stream(sock), &buf, 1, Some(on_write)) };
+    if status < 0 {
+        // SAFETY: libuv refused the write; both boxes are still exclusively ours.
+        unsafe {
+            drop(Box::from_raw((*req).data.cast::<WriteData>()));
+            drop(Box::from_raw(req));
+        }
+        return status;
+    }
+    0
+}
+
+/// Shuts down the sending side of `sock` (`uv_shutdown`); its completion arrives as
+/// [`Event::ShutDown`]. 0 or an errno.
+pub(super) fn shutdown(sock: *mut Socket) -> c_int {
+    let req = new_record::<uv::uv_shutdown_t>();
+    // SAFETY: an exclusively owned request; the callback takes the box back.
+    unsafe { (*req).data = Box::into_raw(Box::new(ShutdownData { sock })).cast() };
+    // SAFETY: a live, connected record and request.
+    let status = unsafe { uv::uv_shutdown(req, stream(sock), Some(on_shutdown)) };
+    if status < 0 {
+        // SAFETY: libuv refused the shutdown; the box is still exclusively ours.
+        unsafe {
+            drop(Box::from_raw((*req).data.cast::<ShutdownData>()));
+            drop(Box::from_raw(req));
+        }
+        return status;
+    }
+    0
+}
+
+/// Closes `sock` at the loop's next turn (a TCP reset when `reset`); its close callback frees
+/// the record. Idempotent.
+pub(super) fn close(sock: *mut Socket, reset: bool) {
+    // SAFETY: a live record; the close callback frees it once.
+    unsafe {
+        if reset && (*sock).kind.get() == Kind::Tcp {
+            let _ = uv::uv_tcp_close_reset((&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), Some(free_record::<Socket>));
+        } else {
+            uv::uv_close(handle(sock), Some(free_record::<Socket>));
+        }
     }
 }
 
-fn set_flag(fd: c_int, level: c_int, option: c_int, value: c_int) -> c_int {
-    // SAFETY: a live int option on a caller-owned socket.
-    let done = unsafe { libc::setsockopt(fd, level, option, (&raw const value).cast(), mem::size_of::<c_int>() as libc::socklen_t) };
+/// References or unreferences `sock`, so it keeps the loop alive or not (`ref`/`unref`).
+pub(super) fn set_ref(sock: *mut Socket, referenced: bool) {
+    // SAFETY: a live record.
+    unsafe {
+        if referenced { uv::uv_ref(handle(sock)) } else { uv::uv_unref(handle(sock)) };
+    }
+}
+
+/// The socket's descriptor (`uv_fileno`), or `-1`.
+pub(super) fn fileno(sock: *mut Socket) -> c_int {
+    let mut fd: uv::uv_os_fd_t = 0;
+    // SAFETY: a live record and out-parameter.
+    let status = unsafe { uv::uv_fileno((&raw const (*sock).handle).cast::<uv::uv_handle_t>(), &raw mut fd) };
+    if status < 0 { -1 } else { fd as c_int }
+}
+
+/// `(address, port, family)` of `sock`'s local (`peer` false) or remote end (family 4 or 6; a
+/// pipe: `(path, 0, 0)`), or the errno.
+pub(super) fn endpoint(sock: *mut Socket, peer: bool) -> Result<(String, u16, u8), c_int> {
+    if kind_of(sock) == Kind::Pipe {
+        let mut buffer = [0 as c_char; 256];
+        let mut size = buffer.len();
+        // SAFETY: a live record and a writable buffer of its stated size.
+        let status = unsafe {
+            if peer {
+                uv::uv_pipe_getpeername(&raw const (*sock).handle, buffer.as_mut_ptr(), &raw mut size)
+            } else {
+                uv::uv_pipe_getsockname(&raw const (*sock).handle, buffer.as_mut_ptr(), &raw mut size)
+            }
+        };
+        if status < 0 {
+            return Err(-status);
+        }
+        let bytes: Vec<u8> = buffer[..size.min(buffer.len())].iter().map(|&c| c as u8).collect();
+        return Ok((String::from_utf8_lossy(&bytes).into_owned(), 0, 0));
+    }
+    // SAFETY: an all-zero storage is a valid address buffer.
+    let mut storage: uv::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut length = mem::size_of::<uv::sockaddr_storage>() as c_int;
+    // SAFETY: a live record and a writable storage buffer of its stated size.
+    let status = unsafe {
+        if peer {
+            uv::uv_tcp_getpeername((&raw const (*sock).handle).cast::<uv::uv_tcp_t>(), (&raw mut storage).cast::<uv::sockaddr>(), &raw mut length)
+        } else {
+            uv::uv_tcp_getsockname((&raw const (*sock).handle).cast::<uv::uv_tcp_t>(), (&raw mut storage).cast::<uv::sockaddr>(), &raw mut length)
+        }
+    };
+    if status < 0 {
+        return Err(-status);
+    }
+    let mut buffer = [0 as c_char; 96];
+    match c_int::from(unsafe { storage.ss_family }) {
+        libc::AF_INET => {
+            // SAFETY: the kernel wrote a `sockaddr_in`; the buffer holds 96 bytes.
+            let status = unsafe { uv::uv_ip4_name((&raw const storage).cast::<uv::sockaddr_in>(), buffer.as_mut_ptr(), buffer.len()) };
+            if status < 0 {
+                return Err(-status);
+            }
+            let address = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned();
+            let port = u16::from_be(unsafe { (*((&raw const storage).cast::<uv::sockaddr_in>())).sin_port });
+            Ok((address, port, 4))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: as above, for `sockaddr_in6`.
+            let status = unsafe { uv::uv_ip6_name((&raw const storage).cast::<uv::sockaddr_in6>(), buffer.as_mut_ptr(), buffer.len()) };
+            if status < 0 {
+                return Err(-status);
+            }
+            let address = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned();
+            let port = u16::from_be(unsafe { (*((&raw const storage).cast::<uv::sockaddr_in6>())).sin6_port });
+            Ok((address, port, 6))
+        }
+        _ => Err(libc::EAFNOSUPPORT),
+    }
+}
+
+/// Turns Nagle's algorithm off (`on`) or back on: 0 or an errno.
+pub(super) fn set_no_delay(sock: *mut Socket, on: bool) -> c_int {
+    // SAFETY: a live TCP record.
+    let status = unsafe { uv::uv_tcp_nodelay((&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), c_int::from(on)) };
+    status
+}
+
+/// Turns TCP keep-alive on or off, probing after `seconds` idle when positive: 0 or an errno.
+pub(super) fn set_keep_alive(sock: *mut Socket, on: bool, seconds: u32) -> c_int {
+    // SAFETY: a live TCP record.
+    let status = unsafe { uv::uv_tcp_keepalive((&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), c_int::from(on), seconds) };
+    status
+}
+
+/// Sets the type of service of `sock` (`IP_TOS`, else `IPV6_TCLASS`): 0 or an errno.
+pub(super) fn set_type_of_service(sock: *mut Socket, tos: c_int) -> c_int {
+    let fd = fileno(sock);
+    if fd < 0 {
+        return libc::EBADF;
+    }
+    let v4 = set_socket_option(fd, IPPROTO_IP, IP_TOS, tos);
+    if v4 == 0 || set_socket_option(fd, IPPROTO_IPV6, IPV6_TCLASS, tos) == 0 {
+        0
+    } else {
+        v4
+    }
+}
+
+/// The type of service of `sock` (`IP_TOS`, else `IPV6_TCLASS`), or an errno.
+pub(super) fn type_of_service(sock: *mut Socket) -> c_int {
+    let fd = fileno(sock);
+    if fd < 0 {
+        return libc::EBADF;
+    }
+    let v4 = socket_option(fd, IPPROTO_IP, IP_TOS);
+    if v4 >= 0 {
+        return v4;
+    }
+    let v6 = socket_option(fd, IPPROTO_IPV6, IPV6_TCLASS);
+    if v6 >= 0 { v6 } else { v4 }
+}
+
+/// `IPPROTO_IP` (the same number on every supported platform).
+const IPPROTO_IP: c_int = 0;
+/// `IP_TOS`: 1 on Unix, 3 on Windows.
+#[cfg(unix)]
+const IP_TOS: c_int = 1;
+#[cfg(windows)]
+const IP_TOS: c_int = 3;
+/// `IPPROTO_IPV6`: 41 on Unix, 41 on Windows.
+const IPPROTO_IPV6: c_int = 41;
+/// `IPV6_TCLASS`: 61 on macOS, 67 on Linux, 39 on Windows.
+#[cfg(target_os = "macos")]
+const IPV6_TCLASS: c_int = 61;
+#[cfg(target_os = "linux")]
+const IPV6_TCLASS: c_int = 67;
+#[cfg(windows)]
+const IPV6_TCLASS: c_int = 39;
+
+/// Writes one int socket option on the descriptor `fd`: 0 or an errno.
+fn set_socket_option(fd: c_int, level: c_int, option: c_int, value: c_int) -> c_int {
+    let socket = fd as uv::uv_os_fd_t;
+    #[cfg(unix)]
+    let length = mem::size_of::<c_int>() as libc::socklen_t;
+    #[cfg(windows)]
+    let length = mem::size_of::<c_int>() as c_int;
+    // SAFETY: a live int option on the socket's own descriptor.
+    let done = unsafe { libc::setsockopt(socket, level, option, (&raw const value).cast(), length) };
     if done < 0 { -errno() } else { 0 }
 }
 
-/// Closes `fd` and returns `-error` (the errno of the failure that made it useless).
-fn discard(fd: c_int, error: c_int) -> c_int {
-    // SAFETY: closes a descriptor this module created.
-    unsafe { libc::close(fd) };
-    -error
+/// Reads one int socket option on the descriptor `fd`: its value or an errno.
+fn socket_option(fd: c_int, level: c_int, option: c_int) -> c_int {
+    let socket = fd as uv::uv_os_fd_t;
+    let mut value: c_int = 0;
+    #[cfg(unix)]
+    let mut length = mem::size_of::<c_int>() as libc::socklen_t;
+    #[cfg(windows)]
+    let mut length = mem::size_of::<c_int>() as c_int;
+    // SAFETY: a live int option buffer on the socket's own descriptor.
+    let done = unsafe { libc::getsockopt(socket, level, option, (&raw mut value).cast(), &raw mut length) };
+    if done < 0 { -errno() } else { value }
 }
 
-/// Binds and listens on a fresh socket for `sockaddr`: the descriptor, or `-errno`.
-/// `reuse_port` is libuv's `UV_TCP_REUSEPORT` (`ENOTSUP` where the kernel cannot balance).
-pub(super) fn bind_listen(family: c_int, sockaddr: &libc::sockaddr_storage, length: libc::socklen_t, backlog: c_int, ipv6_only: bool, reuse_port: bool) -> c_int {
-    let fd = stream_socket(family);
-    if fd < 0 {
-        return fd;
+/// The `SO_TYPE` of a socket descriptor (`SOCK_STREAM`, `SOCK_DGRAM`, ...), or -1. Used only to
+/// guess the kind of a descriptor a `net.Socket` wraps; the stream itself is a libuv handle.
+#[cfg(unix)]
+pub(super) fn socket_type(fd: c_int) -> c_int {
+    socket_option(fd, libc::SOL_SOCKET, libc::SO_TYPE)
+}
+
+// ---------------------------------------------------------------------------------------
+// libuv callbacks: each queues one event for the owner's next dispatch (owner thread only).
+// ---------------------------------------------------------------------------------------
+
+/// A `uv_connect_t` payload: the stream the connect settles.
+struct ConnectData {
+    sock: *mut Socket,
+}
+
+/// A `uv_write_t` payload: the stream and the bytes libuv may not have taken yet.
+struct WriteData {
+    sock: *mut Socket,
+    bytes: Box<[u8]>,
+}
+
+/// A `uv_shutdown_t` payload.
+struct ShutdownData {
+    sock: *mut Socket,
+}
+
+/// libuv's connect callback: notes the settlement.
+unsafe extern "C" fn on_connect(req: *mut uv::uv_connect_t, status: c_int) {
+    // SAFETY: libuv returns the request it was given, exactly once.
+    let data = unsafe { Box::from_raw((*req).data.cast::<ConnectData>()) };
+    // SAFETY: as above.
+    unsafe { drop(Box::from_raw(req)) };
+    push_event(data.sock, Event::Connected(status));
+}
+
+/// libuv's write callback: notes the completion and frees the bytes.
+unsafe extern "C" fn on_write(req: *mut uv::uv_write_t, status: c_int) {
+    // SAFETY: libuv returns the request it was given, exactly once.
+    let written = unsafe { uv::uv_write_nwritten(req) };
+    // SAFETY: as above.
+    let data = unsafe { Box::from_raw((*req).data.cast::<WriteData>()) };
+    // SAFETY: as above.
+    unsafe { drop(Box::from_raw(req)) };
+    drop(data.bytes);
+    push_event(data.sock, Event::Written { written, status });
+}
+
+/// libuv's shutdown callback: notes the completion.
+unsafe extern "C" fn on_shutdown(req: *mut uv::uv_shutdown_t, status: c_int) {
+    // SAFETY: libuv returns the request it was given, exactly once.
+    let data = unsafe { Box::from_raw((*req).data.cast::<ShutdownData>()) };
+    // SAFETY: as above.
+    unsafe { drop(Box::from_raw(req)) };
+    push_event(data.sock, Event::ShutDown(status));
+}
+
+/// libuv's alloc callback: lends libuv the `onread` buffer, or one pooled read buffer.
+unsafe extern "C" fn on_alloc(handle: *mut uv::uv_handle_t, _suggested: usize, buf: *mut uv::uv_buf_t) {
+    // SAFETY: libuv hands the handle a callback belongs to.
+    let sock = unsafe { (*handle).data as *mut Socket };
+    // SAFETY: a live record.
+    let dest = unsafe { (*sock).dest.get() };
+    if !dest.is_null() {
+        // A long-lived `onread` buffer; `on_read` does not reclaim it.
+        // SAFETY: libuv lent a writable `uv_buf_t` out-parameter.
+        unsafe {
+            (*buf).base = dest.cast::<c_char>();
+            (*buf).len = (*sock).dest_len.get();
+        }
+        return;
     }
-    if family != libc::AF_UNIX {
-        // libuv sets SO_REUSEADDR on every TCP listener on Unix.
-        set_flag(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+    let buffer = READ_BUFFERS.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(|| vec![0u8; READ_SIZE].into_boxed_slice());
+    let base = buffer.as_ptr().cast_mut();
+    let len = buffer.len();
+    // libuv reads into the box until `on_read` reclaims it.
+    mem::forget(buffer);
+    // SAFETY: libuv lent a writable `uv_buf_t` out-parameter.
+    unsafe {
+        (*buf).base = base.cast::<c_char>();
+        (*buf).len = len;
     }
-    if reuse_port {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let done = set_flag(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let done = -libc::ENOTSUP;
-        if done < 0 {
-            return discard(fd, -done);
+}
+
+/// libuv's read callback: copies the bytes out and notes the result, returning the buffer.
+unsafe extern "C" fn on_read(stream: *mut uv::uv_stream_t, nread: isize, buf: *const uv::uv_buf_t) {
+    // SAFETY: libuv hands the stream a callback belongs to.
+    let sock = unsafe { (*stream).data as *mut Socket };
+    // SAFETY: a live `uv_buf_t` filled by `on_alloc`.
+    let (base, len) = unsafe { ((*buf).base, (*buf).len) };
+    if base.is_null() {
+        return;
+    }
+    // SAFETY: a live record.
+    let pooled = unsafe { (*sock).dest.get().is_null() };
+    if nread > 0 {
+        let count = (nread as usize).min(len);
+        // SAFETY: libuv filled `count` bytes at `base` (the buffer `on_alloc` lent).
+        let bytes = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), count) }.to_vec();
+        push_event(sock, Event::Read(bytes));
+    } else if nread == uv::uv_errno_t_UV_EOF as isize {
+        push_event(sock, Event::Eof);
+    } else if nread < 0 {
+        let error = -(nread as c_int);
+        if error != libc::EAGAIN && error != libc::EWOULDBLOCK && error != libc::EINTR {
+            push_event(sock, Event::ReadError(error));
         }
     }
-    if family == libc::AF_INET6 {
-        set_flag(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, c_int::from(ipv6_only));
+    if pooled {
+        // SAFETY: the `len`-byte box `on_alloc` leaked; lent to libuv and reclaimed here.
+        let buffer = unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(base.cast::<u8>(), len)) };
+        READ_BUFFERS.with(|pool| pool.borrow_mut().push(buffer));
     }
-    // SAFETY: a live address of `length` bytes.
-    if unsafe { libc::bind(fd, (&raw const *sockaddr).cast(), length) } < 0 {
-        return discard(fd, errno());
-    }
-    // SAFETY: plain syscall.
-    if unsafe { libc::listen(fd, backlog) } < 0 {
-        return discard(fd, errno());
-    }
-    fd
 }
 
-/// The family and kernel address of a numeric IP and port, or `None` for text that is not one.
-pub(super) fn ip_sockaddr(address: &str, port: u16) -> Option<(c_int, libc::sockaddr_storage, libc::socklen_t)> {
-    let (ip, scope) = parse_ip(address)?;
-    let (sockaddr, length) = inet_sockaddr(ip, scope, port);
-    Some((if ip.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 }, sockaddr, length))
+/// libuv's connection callback: accepts the pending client and notes both.
+unsafe extern "C" fn on_connection(server: *mut uv::uv_stream_t, status: c_int) {
+    // SAFETY: libuv hands the stream a callback belongs to.
+    let sock = unsafe { (*server).data as *mut Socket };
+    if status < 0 {
+        push_event(sock, Event::Accepted { client: core::ptr::null_mut(), status });
+        return;
+    }
+    // SAFETY: a live record.
+    let (kind, event_loop) = unsafe { ((*sock).kind.get(), (*sock).event_loop) };
+    let client = match new_socket(event_loop, kind) {
+        Ok(client) => client,
+        Err(error) => {
+            push_event(sock, Event::Accepted { client: core::ptr::null_mut(), status: error });
+            return;
+        }
+    };
+    // SAFETY: a live server and a fresh client of the same loop and kind.
+    let accepted = unsafe { uv::uv_accept(server, stream(client)) };
+    if accepted < 0 {
+        // SAFETY: the fresh client above, closed once.
+        unsafe { uv::uv_close(handle(client), Some(free_record::<Socket>)) };
+        push_event(sock, Event::Accepted { client: core::ptr::null_mut(), status: accepted });
+        return;
+    }
+    push_event(sock, Event::Accepted { client, status: 0 });
 }
 
-/// The kernel address of a Unix-domain path, or `None` when it does not fit.
-pub(super) fn path_sockaddr(path: &str) -> Option<(libc::sockaddr_storage, libc::socklen_t)> {
-    unix_sockaddr(&CString::new(path).ok()?)
+/// Queues `event` for the JS handle of `sock`.
+fn push_event(sock: *mut Socket, event: Event) {
+    // SAFETY: a live record.
+    let id = unsafe { (*sock).id.get() };
+    SINK.with(|sink| sink.borrow_mut().push_back(Report { id, event }));
 }
 
-/// `listen(address, port, backlog, ipv6Only)`.
-fn listen(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+// ---------------------------------------------------------------------------------------
+// The `internal:net` functions.
+// ---------------------------------------------------------------------------------------
+
+/// `listen(address, port, backlog, ipv6Only)`: a token for the bound listening TCP socket, or
+/// `-errno`. The server adopts it by passing the token to `_listen2`.
+fn listen_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let address = text_arg(rt, arg(args, 0), "address")?;
     let port = port_arg(rt, arg(args, 1))?;
     let backlog = int_arg(rt, arg(args, 2), "backlog")?;
     let ipv6_only = arg(args, 3) == Value::TRUE;
-    let Some((family, sockaddr, length)) = ip_sockaddr(&address, port) else { return Ok(int_value(-i64::from(libc::EINVAL))) };
-    Ok(int_value(i64::from(bind_listen(family, &sockaddr, length, backlog, ipv6_only, false))))
+    let event_loop = super::host::io_loop(vm_of(rt))?;
+    let sock = match tcp(event_loop) {
+        Ok(sock) => sock,
+        Err(error) => return Ok(int_value(i64::from(error))),
+    };
+    let bound = bind_tcp(sock, &address, port, ipv6_only, false);
+    if bound < 0 {
+        close(sock, false);
+        return Ok(int_value(i64::from(bound)));
+    }
+    let listening = listen(sock, backlog);
+    if listening < 0 {
+        close(sock, false);
+        return Ok(int_value(i64::from(listening)));
+    }
+    super::host::attach_running(vm_of(rt))?;
+    Ok(hold_bound(sock, false, None))
 }
 
-value_entry!(listen_entry, listen, a, b, c, d);
+value_entry!(listen_entry, listen_native, a, b, c, d);
 static LISTEN_SIG: NativeSig = value_sig(listen_entry as *const (), V4);
 
-/// `listenUnix(path, backlog)`.
+/// `listenUnix(path, backlog)`: a token for the bound listening pipe, or `-errno`.
 fn listen_unix(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let path = string_arg(rt, arg(args, 0), "path")?;
     let backlog = int_arg(rt, arg(args, 1), "backlog")?;
-    let Some((sockaddr, length)) = unix_sockaddr(&path) else { return Ok(int_value(-i64::from(libc::ENAMETOOLONG))) };
-    Ok(int_value(i64::from(bind_listen(libc::AF_UNIX, &sockaddr, length, backlog, false, false))))
+    let shown = path.to_string_lossy().into_owned();
+    let event_loop = super::host::io_loop(vm_of(rt))?;
+    let sock = match pipe(event_loop) {
+        Ok(sock) => sock,
+        Err(error) => return Ok(int_value(i64::from(error))),
+    };
+    let bound = bind_pipe(sock, &shown);
+    if bound < 0 {
+        close(sock, false);
+        return Ok(int_value(i64::from(bound)));
+    }
+    let listening = listen(sock, backlog);
+    if listening < 0 {
+        close(sock, false);
+        return Ok(int_value(i64::from(listening)));
+    }
+    super::host::attach_running(vm_of(rt))?;
+    Ok(hold_bound(sock, true, Some(shown)))
 }
 
 value_entry!(listen_unix_entry, listen_unix, a, b);
 static LISTEN_UNIX_SIG: NativeSig = value_sig(listen_unix_entry as *const (), V2);
 
-/// Accepts a pending connection of the listening socket `fd`: a non-blocking, close-on-exec
-/// descriptor, or `-errno` (`-EAGAIN` when none is pending).
-pub(super) fn accept(fd: c_int) -> c_int {
-    loop {
-        #[cfg(target_os = "linux")]
-        // SAFETY: plain syscall; the peer address is not wanted.
-        let accepted = unsafe { libc::accept4(fd, core::ptr::null_mut(), core::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
-        #[cfg(target_os = "macos")]
-        // SAFETY: as above.
-        let accepted = unsafe { libc::accept(fd, core::ptr::null_mut(), core::ptr::null_mut()) };
-        if accepted < 0 {
-            let error = errno();
-            if error == libc::EINTR {
-                continue;
-            }
-            return -error;
-        }
-        #[cfg(target_os = "macos")]
-        prepare(accepted);
-        return accepted;
-    }
+/// Holds a bound listening socket under a fresh token.
+fn hold_bound(sock: *mut Socket, pipe: bool, path: Option<String>) -> Value {
+    let token = NEXT_TOKEN.with(|next| {
+        let token = next.get();
+        next.set(token.wrapping_add(1));
+        token
+    });
+    BOUND.with(|bound| bound.borrow_mut().insert(token, Bound { sock, pipe, path }));
+    int_value(token as i64)
 }
 
-/// How starting a connection failed.
-#[derive(Clone, Copy)]
-pub(super) enum ConnectFailure {
-    /// The kernel refused at once (or the address is unusable): the errno.
-    Now(c_int),
-    /// The peer refused at once; libuv reports this from the event loop, as it would an
-    /// asynchronous refusal (`delayed_error`).
-    Later(c_int),
-}
-
-/// A fresh stream socket of `family`, bound to `local` when given: the descriptor or the
-/// errno.
-pub(super) fn bound_socket(family: c_int, local: Option<(&libc::sockaddr_storage, libc::socklen_t)>) -> Result<c_int, c_int> {
-    let fd = stream_socket(family);
-    if fd < 0 {
-        return Err(-fd);
-    }
-    if let Some((local, length)) = local {
-        set_flag(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
-        // SAFETY: a live address of `length` bytes.
-        if unsafe { libc::bind(fd, (&raw const *local).cast(), length) } < 0 {
-            return Err(-discard(fd, errno()));
-        }
-    }
-    Ok(fd)
-}
-
-/// Starts connecting the fresh socket `fd` to `sockaddr`; it reports writable once the
-/// connection settles, and [`socket_error`] then tells how. `fd` is closed on failure.
-pub(super) fn connect_fd(fd: c_int, sockaddr: &libc::sockaddr_storage, length: libc::socklen_t) -> Result<(), ConnectFailure> {
-    // SAFETY: a live address of `length` bytes.
-    if unsafe { libc::connect(fd, (&raw const *sockaddr).cast(), length) } == 0 {
+/// Runs the events libuv's callbacks queued this turn, through the stream layer.
+///
+/// # Errors
+/// What the stream layer's callbacks raise (uncatchable exceptions).
+pub(super) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    if !has_reports() {
         return Ok(());
     }
-    match errno() {
-        // An interrupted connect goes on asynchronously, as one in progress does.
-        libc::EINTR | libc::EINPROGRESS => Ok(()),
-        libc::ECONNREFUSED => Err(ConnectFailure::Later(-discard(fd, libc::ECONNREFUSED))),
-        error => Err(ConnectFailure::Now(-discard(fd, error))),
-    }
-}
-
-/// How the connection of `fd` settled: `0` or the pending errno (`SO_ERROR`).
-pub(super) fn socket_error(fd: c_int) -> c_int {
-    let mut error: c_int = 0;
-    let mut length = mem::size_of::<c_int>() as libc::socklen_t;
-    // SAFETY: a live int and its length.
-    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut error).cast(), &raw mut length) } < 0 {
-        return errno();
-    }
-    error
-}
-
-/// `(address, port, family)` of `fd`'s local (`peer` false) or remote end (family 4 or 6;
-/// a Unix socket: `(path, 0, 0)`), or the errno.
-pub(super) fn endpoint(fd: c_int, peer: bool) -> Result<(String, u16, u8), c_int> {
-    // SAFETY: an all-zero sockaddr_storage is a valid value.
-    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    let mut length = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let address = (&raw mut storage).cast::<libc::sockaddr>();
-    // SAFETY: a live address buffer and its length.
-    let done = unsafe { if peer { libc::getpeername(fd, address, &raw mut length) } else { libc::getsockname(fd, address, &raw mut length) } };
-    if done < 0 {
-        return Err(errno());
-    }
-    decode_sockaddr(&storage, length).ok_or(libc::EAFNOSUPPORT)
-}
-
-/// Turns Nagle's algorithm off (`on`) or back on: `0` or `-errno`.
-pub(super) fn set_no_delay(fd: c_int, on: bool) -> c_int {
-    set_flag(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, c_int::from(on))
-}
-
-/// The `SO_TYPE` of the socket `fd` (`SOCK_STREAM`, `SOCK_DGRAM`, ...), or -1.
-pub(super) fn socket_type(fd: c_int) -> c_int {
-    let mut kind: c_int = -1;
-    let mut length = mem::size_of::<c_int>() as libc::socklen_t;
-    // SAFETY: a live int option buffer.
-    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&raw mut kind).cast(), &raw mut length) } < 0 {
-        return -1;
-    }
-    kind
-}
-
-/// Sets the type of service of `fd` (`IP_TOS`, else `IPV6_TCLASS`), as Node's
-/// `TCPWrap::SetTypeOfService`: 0 or `-errno`.
-pub(super) fn set_type_of_service(fd: c_int, tos: c_int) -> c_int {
-    let v4 = set_flag(fd, libc::IPPROTO_IP, libc::IP_TOS, tos);
-    if v4 == 0 || set_flag(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, tos) == 0 {
-        return 0;
-    }
-    v4
-}
-
-/// The type of service of `fd` (`IP_TOS`, else `IPV6_TCLASS`), or `-errno`.
-pub(super) fn type_of_service(fd: c_int) -> c_int {
-    let read = |level: c_int, option: c_int| {
-        let mut value: c_int = 0;
-        let mut length = mem::size_of::<c_int>() as libc::socklen_t;
-        // SAFETY: a live int option on a caller-owned socket.
-        let done = unsafe { libc::getsockopt(fd, level, option, (&raw mut value).cast(), &raw mut length) };
-        if done < 0 { -errno() } else { value }
-    };
-    let v4 = read(libc::IPPROTO_IP, libc::IP_TOS);
-    if v4 >= 0 {
-        return v4;
-    }
-    let v6 = read(libc::IPPROTO_IPV6, libc::IPV6_TCLASS);
-    if v6 >= 0 { v6 } else { v4 }
-}
-
-/// Turns TCP keep-alive on or off, probing after `seconds` idle when positive: `0` or `-errno`.
-pub(super) fn set_keep_alive(fd: c_int, on: bool, seconds: c_int) -> c_int {
-    let done = set_flag(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, c_int::from(on));
-    if done < 0 || !on || seconds <= 0 {
-        return done;
-    }
-    // libuv's probe settings: the idle delay, then 1 s apart, 10 of them.
-    #[cfg(target_os = "macos")]
-    let idle = libc::TCP_KEEPALIVE;
-    #[cfg(target_os = "linux")]
-    let idle = libc::TCP_KEEPIDLE;
-    let done = set_flag(fd, libc::IPPROTO_TCP, idle, seconds);
-    if done < 0 {
-        return done;
-    }
-    set_flag(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1);
-    set_flag(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 10);
-    0
-}
-
-/// Makes the next `close` of `fd` reset the connection (`SO_LINGER` with a zero timeout).
-pub(super) fn set_reset_on_close(fd: c_int) -> c_int {
-    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
-    // SAFETY: a live `linger` and its size.
-    let done = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), mem::size_of::<libc::linger>() as libc::socklen_t) };
-    if done < 0 { -errno() } else { 0 }
-}
-
-/// Reads into `span`, retrying on `EINTR`: the count (`0` at end of file) or `-errno`.
-pub(super) fn read_some(fd: c_int, span: &mut [u8]) -> i64 {
-    if span.is_empty() {
-        return -i64::from(libc::EINVAL);
-    }
-    loop {
-        // SAFETY: reads into a live, writable span.
-        let got = unsafe { libc::read(fd, span.as_mut_ptr().cast(), span.len()) };
-        if got >= 0 {
-            return got as i64;
-        }
-        let error = errno();
-        if error != libc::EINTR {
-            return -i64::from(error);
-        }
-    }
-}
-
-/// Writes `rest` to the socket `fd` without `SIGPIPE`: the bytes written or `-errno`.
-pub(super) fn send_bytes(fd: c_int, rest: &[u8]) -> i64 {
-    if rest.is_empty() {
-        return 0;
-    }
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_NOSIGNAL;
-    #[cfg(target_os = "macos")]
-    let flags = 0;
-    let mut plain = false;
-    loop {
-        // SAFETY: writes from a live, pinned span.
-        let done = unsafe {
-            if plain { libc::write(fd, rest.as_ptr().cast(), rest.len()) } else { libc::send(fd, rest.as_ptr().cast(), rest.len(), flags) }
-        };
-        if done >= 0 {
-            return done as i64;
-        }
-        match errno() {
-            libc::EINTR => {}
-            // A pipe or terminal wrapped in a socket (`new net.Socket({ fd })`).
-            libc::ENOTSOCK if !plain => plain = true,
-            error => return -i64::from(error),
-        }
-    }
+    super::node::net::dispatch(vm, hv)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -498,7 +788,9 @@ pub(super) fn send_bytes(fd: c_int, rest: &[u8]) -> i64 {
 /// Node's code for a `getaddrinfo` failure (`ENOTFOUND` for a name with no address).
 fn resolver_code(code: c_int) -> &'static str {
     match code {
-        libc::EAI_NONAME | libc::EAI_NODATA => "ENOTFOUND",
+        libc::EAI_NONAME => "ENOTFOUND",
+        #[cfg(not(windows))]
+        libc::EAI_NODATA => "ENOTFOUND",
         libc::EAI_AGAIN => "EAI_AGAIN",
         libc::EAI_BADFLAGS => "EAI_BADFLAGS",
         libc::EAI_FAIL => "EAI_FAIL",
@@ -565,15 +857,22 @@ fn resolve(host: &CStr, family: c_int, flags: c_int) -> Result<Vec<(String, u8)>
     while !entry.is_null() {
         // SAFETY: a node of the list getaddrinfo returned.
         let info = unsafe { &*entry };
-        if !info.ai_addr.is_null() && (info.ai_addrlen as usize) <= mem::size_of::<libc::sockaddr_storage>() {
-            // SAFETY: an all-zero sockaddr_storage is a valid value.
-            let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-            // SAFETY: copies `ai_addrlen` bytes of a live address into storage that holds them.
-            unsafe { core::ptr::copy_nonoverlapping(info.ai_addr.cast::<u8>(), (&raw mut storage).cast::<u8>(), info.ai_addrlen as usize) };
-            if let Some((text, _, family @ (4 | 6))) = decode_sockaddr(&storage, info.ai_addrlen)
-                && !out.iter().any(|(seen, _)| *seen == text)
-            {
-                out.push((text, family));
+        if !info.ai_addr.is_null() {
+            let mut buffer = [0 as c_char; 96];
+            // SAFETY: `ai_addr` is a live address of the family `ai_family`.
+            let (status, family) = unsafe {
+                match info.ai_family {
+                    libc::AF_INET => (uv::uv_ip4_name(info.ai_addr.cast::<uv::sockaddr_in>(), buffer.as_mut_ptr(), buffer.len()), 4u8),
+                    libc::AF_INET6 => (uv::uv_ip6_name(info.ai_addr.cast::<uv::sockaddr_in6>(), buffer.as_mut_ptr(), buffer.len()), 6u8),
+                    _ => (-libc::EAFNOSUPPORT, 0u8),
+                }
+            };
+            if status >= 0 {
+                // SAFETY: libuv wrote a NUL-terminated name into the buffer.
+                let text = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned();
+                if !out.iter().any(|(seen, _)| *seen == text) {
+                    out.push((text, family));
+                }
             }
         }
         entry = info.ai_next;
@@ -653,7 +952,7 @@ fn port_arg(rt: &mut Rt, value: Value) -> PyResult<u16> {
 }
 
 static NET_FUNCTIONS: &[MethodDef] = &[
-    positional("listen", 4, listen).with_sig(&LISTEN_SIG),
+    positional("listen", 4, listen_native).with_sig(&LISTEN_SIG),
     positional("listenUnix", 2, listen_unix).with_sig(&LISTEN_UNIX_SIG),
     positional("lookup", 3, lookup).with_sig(&LOOKUP_SIG),
     positional("aiFlags", 0, ai_flags).with_sig(&AI_FLAGS_SIG),

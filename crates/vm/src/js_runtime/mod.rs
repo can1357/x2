@@ -70,7 +70,6 @@ pub mod event_loop;
 mod remote;
 mod protos;
 mod reactor;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod net_native;
 mod spawn_native;
 mod color;
@@ -1567,7 +1566,6 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:spawn" {
         return spawn_native::spawn_module(vm_of(rt));
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:net" {
         return net_native::net_module(vm_of(rt));
     }

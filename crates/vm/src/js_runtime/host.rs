@@ -721,6 +721,7 @@ pub(super) fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         checkpoint(vm)?;
     }
     super::reactor::dispatch(vm, hv).map(drop)?;
+    super::net_native::dispatch(vm, hv)?;
     super::spawn_native::dispatch(vm, hv)?;
     Ok(())
 }

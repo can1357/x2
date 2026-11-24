@@ -973,6 +973,14 @@ impl JsTypedArray {
         self.core.bounds(self.kind().shift())
     }
 
+    /// The first byte's address and the byte length while in bounds, for natives that lend the
+    /// bytes to the OS until they are replaced (a socket's `onread` buffer, as Node lends it to
+    /// libuv); `None` once detached or out of bounds.
+    pub fn byte_span(&self) -> Option<(*mut u8, usize)> {
+        let shift = self.kind().shift();
+        self.core.bounds(shift).map(|(data, count)| (data, count << shift))
+    }
+
     /// `ta[index]` for a canonical integer index: the element, or `undefined` out of bounds.
     ///
     /// # Errors
