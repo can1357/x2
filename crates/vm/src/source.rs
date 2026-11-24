@@ -1255,18 +1255,11 @@ pub(crate) fn compile_ts_module(
     compile_cached(vm, path, filename, Options::default(), Some(&fingerprint), source, compile)
 }
 
-/// The source of a [`compile_cached`] module: open (read only on a miss), already read, or
-/// unopenable (an entry may still match its `stat`, as importlib's `get_code` allows).
-enum SourceFile {
-    Open(File),
-    Read(Vec<u8>),
-    Failed(std::io::Error),
-}
-
 /// The code of the module source file at `path` through the code cache ([`compile_module`]).
 ///
-/// The source is opened once: its `fstat` keys the entry and a miss reads it from the same
-/// descriptor. A miss whose unit is not written loads the unit directly
+/// The source's `stat` keys the entry, and the file is opened only on a miss: a hit costs the
+/// `stat` and the entry's open, not a second open (the dearest of these calls where every
+/// open is screened). A miss whose unit is not written loads the unit directly
 /// ([`code::load_owned`]) instead of encoding a blob only to decode it again; a written unit
 /// is verified (the only verification a fresh unit gets in release builds), encoded once
 /// and loaded from that blob, as a hit is.
@@ -1279,22 +1272,12 @@ fn compile_cached(
     source: Option<Vec<u8>>,
     compile: impl FnOnce(&mut VmThread, Vec<u8>) -> PyResult<CodeUnit>,
 ) -> PyResult<Gc<Code>> {
-    let source = match source {
-        Some(raw) => SourceFile::Read(raw),
-        None => File::open(path).map_or_else(SourceFile::Failed, SourceFile::Open),
-    };
-    let metadata = match &source {
-        SourceFile::Open(file) => file.metadata().ok(),
-        SourceFile::Read(_) | SourceFile::Failed(_) if *CACHE_ENABLED => fs::metadata(path).ok(),
-        SourceFile::Read(_) | SourceFile::Failed(_) => None,
-    };
-    let entry = if *CACHE_ENABLED {
-        metadata
-            .as_ref()
-            .and_then(|metadata| CacheEntry::new(vm, path, metadata, filename, options, ts_codegen))
-    } else {
-        None
-    };
+    let metadata = if *CACHE_ENABLED { fs::metadata(path).ok() } else { None };
+    // An entry may match the `stat` of a source that cannot be opened, as importlib's
+    // `get_code` allows.
+    let entry = metadata
+        .as_ref()
+        .and_then(|metadata| CacheEntry::new(vm, path, metadata, filename, options, ts_codegen));
     let verbose = crate::program::flags(vm).verbose > 0;
     if let Some(entry) = &entry {
         if let Some((blob, location, trusted)) = entry.read() {
@@ -1313,10 +1296,10 @@ fn compile_cached(
         bump(vm, &CACHE_MISSES);
     }
     let raw = match source {
-        SourceFile::Read(raw) => raw,
-        SourceFile::Open(file) => read_open(&file, metadata.as_ref().map(fs::Metadata::len))
+        Some(raw) => raw,
+        None => File::open(path)
+            .and_then(|file| read_open(&file, metadata.as_ref().map(fs::Metadata::len)))
             .map_err(|error| import::os_error(&mut vm.rt, error, path))?,
-        SourceFile::Failed(error) => return Err(import::os_error(&mut vm.rt, error, path)),
     };
     let unit = compile(vm, raw)?;
     if verbose {
@@ -1338,8 +1321,8 @@ fn compile_cached(
     vm.load_blob(blob)
 }
 
-/// The contents of the open source `file`, `size` bytes by its `fstat` when known: no second
-/// `fstat` and seek as `fs::read` makes.
+/// The contents of the open source `file`, `size` bytes by its `stat` when known: no `fstat`
+/// and seek as `fs::read` makes.
 fn read_open(file: &File, size: Option<u64>) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
     if let Some(size) = size.and_then(|size| usize::try_from(size).ok()) {
