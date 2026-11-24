@@ -17,7 +17,9 @@ enum Conversion {
     Fold,
 }
 
-fn final_sigma(text: Gc<Str>, position: usize) -> bool {
+/// Whether U+03A3 at `position` of `text` is at the end of a word (Unicode `Final_Sigma`),
+/// so its lowercase is U+03C2; shared by Python's and JavaScript's lowercase conversions.
+pub fn final_sigma(text: Gc<Str>, position: usize) -> bool {
     let before = (0..position)
         .rev()
         .map(|index| text.point(index))
@@ -57,33 +59,77 @@ fn map_units(output: &mut [MaybeUninit<u8>], units: &[u8], map: impl Fn(u8) -> u
     }
 }
 
-/// [`convert`] of an ASCII string, unit by unit into one exact-size allocation.
-fn convert_ascii(rt: &mut Rt, units: &[u8], conversion: Conversion) -> PyResult<Value> {
-    super::narrow_with(rt, units.len(), 127, |output| match conversion {
-        Conversion::Lower | Conversion::Fold => {
-            map_units(output, units, |unit| unit.to_ascii_lowercase());
-        }
-        Conversion::Upper => map_units(output, units, |unit| unit.to_ascii_uppercase()),
-        Conversion::Swap => map_units(output, units, |unit| {
-            if unit.is_ascii_alphabetic() {
-                unit ^ 0x20
-            } else {
-                unit
-            }
-        }),
+/// The first unit of the nonempty ASCII `units` that `conversion` changes, if any.
+fn ascii_change(units: &[u8], conversion: Conversion) -> Option<usize> {
+    match conversion {
+        Conversion::Lower | Conversion::Fold => units.iter().position(u8::is_ascii_uppercase),
+        Conversion::Upper => units.iter().position(u8::is_ascii_lowercase),
+        Conversion::Swap => units.iter().position(u8::is_ascii_alphabetic),
         Conversion::Capitalize => {
-            map_units(output, units, |unit| unit.to_ascii_lowercase());
-            output[0].write(units[0].to_ascii_uppercase());
+            if units[0].is_ascii_lowercase() {
+                Some(0)
+            } else {
+                units[1..]
+                    .iter()
+                    .position(u8::is_ascii_uppercase)
+                    .map(|index| index + 1)
+            }
         }
         Conversion::Title => {
             let mut previous_cased = false;
-            for (slot, &unit) in output.iter_mut().zip(units) {
-                slot.write(if previous_cased {
-                    unit.to_ascii_lowercase()
+            units.iter().position(|&unit| {
+                let changes = if previous_cased {
+                    unit.is_ascii_uppercase()
                 } else {
-                    unit.to_ascii_uppercase()
-                });
+                    unit.is_ascii_lowercase()
+                };
                 previous_cased = unit.is_ascii_alphabetic();
+                changes
+            })
+        }
+    }
+}
+
+/// [`convert`] of an ASCII string whose unit `first` is the first one `conversion` changes:
+/// the unchanged prefix copied, the rest mapped unit by unit, into one exact-size allocation.
+fn convert_ascii(
+    rt: &mut Rt,
+    units: &[u8],
+    conversion: Conversion,
+    first: usize,
+) -> PyResult<Value> {
+    super::narrow_with(rt, units.len(), 127, |output| {
+        let (kept, output) = output.split_at_mut(first);
+        map_units(kept, &units[..first], |unit| unit);
+        let rest = &units[first..];
+        match conversion {
+            Conversion::Lower | Conversion::Fold => {
+                map_units(output, rest, |unit| unit.to_ascii_lowercase());
+            }
+            Conversion::Upper => map_units(output, rest, |unit| unit.to_ascii_uppercase()),
+            Conversion::Swap => map_units(output, rest, |unit| {
+                if unit.is_ascii_alphabetic() {
+                    unit ^ 0x20
+                } else {
+                    unit
+                }
+            }),
+            Conversion::Capitalize => {
+                map_units(output, rest, |unit| unit.to_ascii_lowercase());
+                if first == 0 {
+                    output[0].write(rest[0].to_ascii_uppercase());
+                }
+            }
+            Conversion::Title => {
+                let mut previous_cased = first != 0 && units[first - 1].is_ascii_alphabetic();
+                for (slot, &unit) in output.iter_mut().zip(rest) {
+                    slot.write(if previous_cased {
+                        unit.to_ascii_lowercase()
+                    } else {
+                        unit.to_ascii_uppercase()
+                    });
+                    previous_cased = unit.is_ascii_alphabetic();
+                }
             }
         }
     })
@@ -92,7 +138,12 @@ fn convert_ascii(rt: &mut Rt, units: &[u8], conversion: Conversion) -> PyResult<
 /// [`convert`] of a non-ASCII Latin-1 string whose result maps each unit to one Latin-1
 /// unit (lower; upper and casefold without U+00B5, U+00DF or U+00FF), so it stays non-ASCII;
 /// `None` for the other conversions.
-fn convert_latin1(rt: &mut Rt, units: &[u8], conversion: Conversion) -> Option<PyResult<Value>> {
+fn convert_latin1(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    units: &[u8],
+    conversion: Conversion,
+) -> Option<PyResult<Value>> {
     let escapes = || {
         units.iter().fold(false, |found, &unit| {
             found | matches!(unit, 0xB5 | 0xDF | 0xFF)
@@ -104,15 +155,44 @@ fn convert_latin1(rt: &mut Rt, units: &[u8], conversion: Conversion) -> Option<P
         Conversion::Upper if !escapes() => false,
         _ => return None,
     };
-    Some(super::narrow_with(rt, units.len(), 255, |output| {
-        if lower {
-            map_units(output, units, latin1_lower);
-        } else {
-            map_units(output, units, latin1_upper);
-        }
-    }))
+    Some(if lower {
+        convert_latin1_by(rt, text, units, latin1_lower)
+    } else {
+        convert_latin1_by(rt, text, units, latin1_upper)
+    })
 }
 
+/// [`convert_latin1`] by `map`: `text` unchanged when `map` keeps every unit, else the
+/// unchanged prefix copied and the rest mapped into one allocation.
+#[inline(always)]
+fn convert_latin1_by(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    units: &[u8],
+    map: impl Fn(u8) -> u8,
+) -> PyResult<Value> {
+    let Some(first) = units.iter().position(|&unit| map(unit) != unit) else {
+        return unchanged(rt, text);
+    };
+    super::narrow_with(rt, units.len(), 255, |output| {
+        let (kept, rest) = output.split_at_mut(first);
+        map_units(kept, &units[..first], |unit| unit);
+        map_units(rest, &units[first..], map);
+    })
+}
+
+/// The result of a conversion that maps every code point of `text` to itself: `text` when
+/// it is an exact str, else an exact copy (the shared string for one Latin-1 character).
+fn unchanged(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
+    match super::char_at(rt, text, 0) {
+        Some(shared) if len(text) == 1 => Ok(shared),
+        _ => super::exact(rt, text),
+    }
+}
+
+/// `conversion` of the receiver. The code points are scanned up to the first one the
+/// conversion changes; when there is none the result is the receiver itself (an exact copy
+/// for a subclass), else the unchanged prefix is copied and the rest converted, once.
 fn convert(rt: &mut Rt, this: Value, conversion: Conversion) -> PyResult<Value> {
     let text = receiver(this);
     if len(text) == 0 {
@@ -120,14 +200,18 @@ fn convert(rt: &mut Rt, this: Value, conversion: Conversion) -> PyResult<Value> 
     }
     if let Some(units) = text.narrow() {
         if super::is_ascii(text) {
-            return convert_ascii(rt, units, conversion);
+            return match ascii_change(units, conversion) {
+                Some(first) => convert_ascii(rt, units, conversion, first),
+                None => unchanged(rt, text),
+            };
         }
-        if let Some(result) = convert_latin1(rt, units, conversion) {
+        if let Some(result) = convert_latin1(rt, text, units, conversion) {
             return result;
         }
     }
+    // Empty until the first changed code point, which copies the unchanged prefix.
     let mut result = Builder::new();
-    result.reserve(rt, len(text))?;
+    let mut started = false;
     let mut previous_cased = false;
     for (index, cp) in code_points(text).enumerate() {
         let action = match conversion {
@@ -149,26 +233,36 @@ fn convert(rt: &mut Rt, this: Value, conversion: Conversion) -> PyResult<Value> 
             Conversion::Swap if unicode::islower(cp) => Conversion::Upper,
             other => other,
         };
-        if matches!(action, Conversion::Lower) && cp == 0x3A3 && final_sigma(text, index) {
-            result.push(rt, 0x3C2)?;
-        } else {
-            let mapped = match action {
-                Conversion::Lower => unicode::lower(cp),
-                Conversion::Upper => unicode::upper(cp),
-                Conversion::Title => unicode::title(cp),
-                Conversion::Fold => unicode::casefold(cp),
-                Conversion::Swap | Conversion::Capitalize => {
-                    result.push(rt, cp)?;
-                    continue;
-                }
-            };
-            result.extend(rt, mapped.as_slice().iter().copied())?;
+        let sigma = matches!(action, Conversion::Lower) && cp == 0x3A3 && final_sigma(text, index);
+        let mapping = match action {
+            _ if sigma => None,
+            Conversion::Lower => Some(unicode::lower(cp)),
+            Conversion::Upper => Some(unicode::upper(cp)),
+            Conversion::Title => Some(unicode::title(cp)),
+            Conversion::Fold => Some(unicode::casefold(cp)),
+            Conversion::Swap | Conversion::Capitalize => None,
+        };
+        if !started && (sigma || mapping.is_some_and(|mapping| mapping.as_slice() != [cp])) {
+            result.reserve(rt, len(text))?;
+            result.extend(rt, code_points(text).take(index))?;
+            started = true;
+        }
+        if started {
+            match mapping {
+                _ if sigma => result.push(rt, 0x3C2)?,
+                Some(mapping) => result.extend(rt, mapping.as_slice().iter().copied())?,
+                None => result.push(rt, cp)?,
+            }
         }
         if matches!(conversion, Conversion::Title) {
             previous_cased = unicode::is_cased(cp);
         }
     }
-    result.finish(rt)
+    if started {
+        result.finish(rt)
+    } else {
+        unchanged(rt, text)
+    }
 }
 
 macro_rules! conversion {

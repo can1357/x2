@@ -619,9 +619,20 @@ fn expandtabs(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRes
     } else {
         c_int(rt, args[0])?
     };
+    let text = receiver(this);
+    let Some(first) = code_points(text).position(|cp| cp == 9) else {
+        return exact(rt, text);
+    };
+    let line_start = (0..first)
+        .rev()
+        .find(|&index| matches!(text.point(index), 10 | 13))
+        .map_or(0, |index| index + 1);
     let mut result = Builder::new();
-    let mut column = 0_usize;
-    for cp in code_points(receiver(this)) {
+    result.reserve(rt, len(text))?;
+    result.extend(rt, code_points(text).take(first))?;
+    let mut column = first - line_start;
+    for index in first..len(text) {
+        let cp = text.point(index);
         if cp == 9 {
             let count = if tabsize <= 0 {
                 0
@@ -647,21 +658,25 @@ fn expandtabs(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRes
 }
 
 fn translate(rt: &mut Rt, this: Value, table: Value) -> PyResult<Value> {
+    let source = receiver(this);
+    // Empty until the first code point that maps to something else, which copies the
+    // unchanged prefix (Go's `strings.Map`); the table is still asked once per code point.
     let mut result = Builder::new();
-    for cp in code_points(receiver(this)) {
+    let mut started = false;
+    for (index, cp) in code_points(source).enumerate() {
         let key = int::from_i64(rt, i64::from(cp))?;
         let value = match container::getitem(rt, table, key) {
             Err(_) if rt.catch(Exc::LookupError) => {
-                result.push(rt, cp)?;
+                if started {
+                    result.push(rt, cp)?;
+                }
                 continue;
             }
             other => other?,
         };
-        if value.is_none() {
-            continue;
-        }
-        if let Some(text) = Gc::<Str>::downcast(value) {
-            result.extend(rt, code_points(text))?;
+        let text = Gc::<Str>::downcast(value);
+        let point = if value.is_none() || text.is_some() {
+            None
         } else if value.is_int_or_bool()
             || value.is_bigint()
             || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
@@ -673,15 +688,34 @@ fn translate(rt: &mut Rt, this: Value, table: Value) -> PyResult<Value> {
                     "character mapping must be in range(0x110000)",
                 ));
             };
-            result.push(rt, value as u32)?;
+            Some(value as u32)
         } else {
             return Err(rt.raise(
                 Exc::TypeError,
                 "character mapping must return integer, None or str",
             ));
+        };
+        if !started {
+            let same = point == Some(cp)
+                || text.is_some_and(|text| len(text) == 1 && text.point(0) == cp);
+            if same {
+                continue;
+            }
+            result.reserve(rt, len(source))?;
+            result.extend(rt, code_points(source).take(index))?;
+            started = true;
+        }
+        if let Some(text) = text {
+            result.extend(rt, code_points(text))?;
+        } else if let Some(point) = point {
+            result.push(rt, point)?;
         }
     }
-    result.finish(rt)
+    if started {
+        result.finish(rt)
+    } else {
+        exact(rt, source)
+    }
 }
 
 fn maketrans(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {

@@ -154,6 +154,13 @@ pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
             fmt.value(rt)
         });
     }
+    if let Some(text) = sole_text(fmt, args) {
+        return Ok(if string::len(text) == 0 {
+            rt.shared.get_mut().consts.empty_str
+        } else {
+            text.value(rt)
+        });
+    }
     if let Some(result) = percent_narrow(rt, fmt, args) {
         return result;
     }
@@ -162,6 +169,21 @@ pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
     let output = interpolate(rt, &template, args, Domain::Text);
     return_scratch(rt, template);
     output?.finish(rt)
+}
+
+/// The exact str `s` of `"%s" % s` or `"%s" % (s,)`: the result is `s` itself, as CPython's
+/// writer adopts a sole str operand; `None` for any other template or argument (a subclass
+/// runs its `__str__`).
+fn sole_text(fmt: Gc<Str>, args: Value) -> Option<Gc<Str>> {
+    if string::narrow_units(&fmt)? != b"%s".as_slice() {
+        return None;
+    }
+    let argument = match Gc::<Tuple>::downcast(args) {
+        Some(items) if tuple::len(items) == 1 => tuple::item(items, 0),
+        Some(_) => return None,
+        None => args,
+    };
+    Gc::<Str>::exact(argument)
 }
 
 /// A record-time percent plan part. Fields consume arguments in order.

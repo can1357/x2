@@ -1,0 +1,201 @@
+== case conversions
+'' str:'' str:'' str:'' str:'' str:'' str:''
+'a' str:'a' str:'A' str:'a' str:'A' str:'A' str:'A'
+'A' str:'a' str:'A' str:'a' str:'a' str:'A' str:'A'
+'1' str:'1' str:'1' str:'1' str:'1' str:'1' str:'1'
+' ' str:' ' str:' ' str:' ' str:' ' str:' ' str:' '
+'é' str:'é' str:'É' str:'é' str:'É' str:'É' str:'É'
+'É' str:'é' str:'É' str:'é' str:'é' str:'É' str:'É'
+'ß' str:'ß' str:'SS' str:'ss' str:'SS' str:'Ss' str:'Ss'
+'µ' str:'µ' str:'Μ' str:'μ' str:'Μ' str:'Μ' str:'Μ'
+'ÿ' str:'ÿ' str:'Ÿ' str:'ÿ' str:'Ÿ' str:'Ÿ' str:'Ÿ'
+'Ÿ' str:'ÿ' str:'Ÿ' str:'ÿ' str:'ÿ' str:'Ÿ' str:'Ÿ'
+'İ' str:'i̇' str:'İ' str:'i̇' str:'i̇' str:'İ' str:'İ'
+'ı' str:'ı' str:'I' str:'ı' str:'I' str:'I' str:'I'
+'ǅ' str:'ǆ' str:'Ǆ' str:'ǆ' str:'ǅ' str:'ǅ' str:'ǅ'
+'ǆ' str:'ǆ' str:'Ǆ' str:'ǆ' str:'Ǆ' str:'ǅ' str:'ǅ'
+'Ǆ' str:'ǆ' str:'Ǆ' str:'ǆ' str:'ǆ' str:'ǅ' str:'ǅ'
+'Σ' str:'σ' str:'Σ' str:'σ' str:'σ' str:'Σ' str:'Σ'
+'σ' str:'σ' str:'Σ' str:'σ' str:'Σ' str:'Σ' str:'Σ'
+'ς' str:'ς' str:'Σ' str:'σ' str:'Σ' str:'Σ' str:'Σ'
+'ﬁ' str:'ﬁ' str:'FI' str:'fi' str:'FI' str:'Fi' str:'Fi'
+'ŉ' str:'ŉ' str:'ʼN' str:'ʼn' str:'ʼN' str:'ʼN' str:'ʼN'
+'ᾳ' str:'ᾳ' str:'ΑΙ' str:'αι' str:'ΑΙ' str:'ᾼ' str:'ᾼ'
+'😀' str:'😀' str:'😀' str:'😀' str:'😀' str:'😀' str:'😀'
+'𐐀' str:'𐐨' str:'𐐀' str:'𐐨' str:'𐐨' str:'𐐀' str:'𐐀'
+'𐐨' str:'𐐨' str:'𐐀' str:'𐐨' str:'𐐀' str:'𐐀' str:'𐐀'
+'hello' str:'hello' str:'HELLO' str:'hello' str:'HELLO' str:'Hello' str:'Hello'
+'HELLO' str:'hello' str:'HELLO' str:'hello' str:'hello' str:'Hello' str:'Hello'
+'Hello' str:'hello' str:'HELLO' str:'hello' str:'hELLO' str:'Hello' str:'Hello'
+'hELLO' str:'hello' str:'HELLO' str:'hello' str:'Hello' str:'Hello' str:'Hello'
+'Hello World' str:'hello world' str:'HELLO WORLD' str:'hello world' str:'hELLO wORLD' str:'Hello world' str:'Hello World'
+'hello world' str:'hello world' str:'HELLO WORLD' str:'hello world' str:'HELLO WORLD' str:'Hello world' str:'Hello World'
+'HeLLo wOrLd' str:'hello world' str:'HELLO WORLD' str:'hello world' str:'hEllO WoRlD' str:'Hello world' str:'Hello World'
+'123 abc' str:'123 abc' str:'123 ABC' str:'123 abc' str:'123 ABC' str:'123 abc' str:'123 Abc'
+'123' str:'123' str:'123' str:'123' str:'123' str:'123' str:'123'
+'  ' str:'  ' str:'  ' str:'  ' str:'  ' str:'  ' str:'  '
+'x1y' str:'x1y' str:'X1Y' str:'x1y' str:'X1Y' str:'X1y' str:'X1Y'
+"they're bill's friends" str:"they're bill's friends" str:"THEY'RE BILL'S FRIENDS" str:"they're bill's friends" str:"THEY'RE BILL'S FRIENDS" str:"They're bill's friends" str:"They'Re Bill'S Friends"
+'hello_world' str:'hello_world' str:'HELLO_WORLD' str:'hello_world' str:'HELLO_WORLD' str:'Hello_world' str:'Hello_World'
+'a-b c.d' str:'a-b c.d' str:'A-B C.D' str:'a-b c.d' str:'A-B C.D' str:'A-b c.d' str:'A-B C.D'
+'élan' str:'élan' str:'ÉLAN' str:'élan' str:'ÉLAN' str:'Élan' str:'Élan'
+'ÉLAN' str:'élan' str:'ÉLAN' str:'élan' str:'élan' str:'Élan' str:'Élan'
+'Élan' str:'élan' str:'ÉLAN' str:'élan' str:'éLAN' str:'Élan' str:'Élan'
+'éLAN' str:'élan' str:'ÉLAN' str:'élan' str:'Élan' str:'Élan' str:'Élan'
+'straße' str:'straße' str:'STRASSE' str:'strasse' str:'STRASSE' str:'Straße' str:'Straße'
+'STRASSE' str:'strasse' str:'STRASSE' str:'strasse' str:'strasse' str:'Strasse' str:'Strasse'
+'mµ' str:'mµ' str:'MΜ' str:'mμ' str:'MΜ' str:'Mµ' str:'Mµ'
+'Mµ' str:'mµ' str:'MΜ' str:'mμ' str:'mΜ' str:'Mµ' str:'Mµ'
+'ÿes' str:'ÿes' str:'ŸES' str:'ÿes' str:'ŸES' str:'Ÿes' str:'Ÿes'
+'ÀÉÎõü' str:'àéîõü' str:'ÀÉÎÕÜ' str:'àéîõü' str:'àéîÕÜ' str:'Àéîõü' str:'Àéîõü'
+'àéîõü' str:'àéîõü' str:'ÀÉÎÕÜ' str:'àéîõü' str:'ÀÉÎÕÜ' str:'Àéîõü' str:'Àéîõü'
+'Àéîõü' str:'àéîõü' str:'ÀÉÎÕÜ' str:'àéîõü' str:'àÉÎÕÜ' str:'Àéîõü' str:'Àéîõü'
+'plain ascii then é' str:'plain ascii then é' str:'PLAIN ASCII THEN É' str:'plain ascii then é' str:'PLAIN ASCII THEN É' str:'Plain ascii then é' str:'Plain Ascii Then É'
+'PLAIN ASCII THEN É' str:'plain ascii then é' str:'PLAIN ASCII THEN É' str:'plain ascii then é' str:'plain ascii then é' str:'Plain ascii then é' str:'Plain Ascii Then É'
+'µ only µ' str:'µ only µ' str:'Μ ONLY Μ' str:'μ only μ' str:'Μ ONLY Μ' str:'Μ only µ' str:'Μ Only Μ'
+'ΑΣ' str:'ας' str:'ΑΣ' str:'ασ' str:'ας' str:'Ας' str:'Ας'
+'ΑΣ Α' str:'ας α' str:'ΑΣ Α' str:'ασ α' str:'ας α' str:'Ας α' str:'Ας Α'
+'ΑΣΑ' str:'ασα' str:'ΑΣΑ' str:'ασα' str:'ασα' str:'Ασα' str:'Ασα'
+'Σ.' str:'σ.' str:'Σ.' str:'σ.' str:'σ.' str:'Σ.' str:'Σ.'
+"aΣ'" str:"aς'" str:"AΣ'" str:"aσ'" str:"Aς'" str:"Aς'" str:"Aς'"
+'ΣΑΣ' str:'σας' str:'ΣΑΣ' str:'σασ' str:'σας' str:'Σας' str:'Σας'
+'ωmega' str:'ωmega' str:'ΩMEGA' str:'ωmega' str:'ΩMEGA' str:'Ωmega' str:'Ωmega'
+'Ωmega' str:'ωmega' str:'ΩMEGA' str:'ωmega' str:'ωMEGA' str:'Ωmega' str:'Ωmega'
+'ΩMEGA' str:'ωmega' str:'ΩMEGA' str:'ωmega' str:'ωmega' str:'Ωmega' str:'Ωmega'
+'ǅungla' str:'ǆungla' str:'ǄUNGLA' str:'ǆungla' str:'ǅUNGLA' str:'ǅungla' str:'ǅungla'
+'ǆungla' str:'ǆungla' str:'ǄUNGLA' str:'ǆungla' str:'ǄUNGLA' str:'ǅungla' str:'ǅungla'
+'Ǆungla' str:'ǆungla' str:'ǄUNGLA' str:'ǆungla' str:'ǆUNGLA' str:'ǅungla' str:'ǅungla'
+'ǅUNGLA' str:'ǆungla' str:'ǄUNGLA' str:'ǆungla' str:'ǅungla' str:'ǅungla' str:'ǅungla'
+'a😀b' str:'a😀b' str:'A😀B' str:'a😀b' str:'A😀B' str:'A😀b' str:'A😀B'
+'A😀B' str:'a😀b' str:'A😀B' str:'a😀b' str:'a😀b' str:'A😀b' str:'A😀B'
+'𐐀𐐨' str:'𐐨𐐨' str:'𐐀𐐀' str:'𐐨𐐨' str:'𐐨𐐀' str:'𐐀𐐨' str:'𐐀𐐨'
+'ﬁsh' str:'ﬁsh' str:'FISH' str:'fish' str:'FISH' str:'Fish' str:'Fish'
+'Ŀ' str:'ŀ' str:'Ŀ' str:'ŀ' str:'ŀ' str:'Ŀ' str:'Ŀ'
+'İstanbul' str:'i̇stanbul' str:'İSTANBUL' str:'i̇stanbul' str:'i̇STANBUL' str:'İstanbul' str:'İstanbul'
+'ıi' str:'ıi' str:'II' str:'ıi' str:'II' str:'Ii' str:'Ii'
+'ᾳ ᾼ' str:'ᾳ ᾳ' str:'ΑΙ ΑΙ' str:'αι αι' str:'ΑΙ ᾼ' str:'ᾼ ᾳ' str:'ᾼ ᾼ'
+'Ǳ ǲ ǳ' str:'ǳ ǳ ǳ' str:'Ǳ Ǳ Ǳ' str:'ǳ ǳ ǳ' str:'ǳ ǲ Ǳ' str:'ǲ ǳ ǳ' str:'ǲ ǲ ǲ'
+'123 ΣΑΣ' str:'123 σας' str:'123 ΣΑΣ' str:'123 σασ' str:'123 σας' str:'123 σας' str:'123 Σας'
+'café ΩΣ' str:'café ως' str:'CAFÉ ΩΣ' str:'café ωσ' str:'CAFÉ ως' str:'Café ως' str:'Café Ως'
+'no change 1' str:'no change 1' str:'NO CHANGE 1' str:'no change 1' str:'NO CHANGE 1' str:'No change 1' str:'No Change 1'
+'NO CHANGE 2' str:'no change 2' str:'NO CHANGE 2' str:'no change 2' str:'no change 2' str:'No change 2' str:'No Change 2'
+== case conversions of subclass instances
+'' str:'' str:'' str:'' str:'' str:'' str:''
+'a' str:'a' str:'A' str:'a' str:'A' str:'A' str:'A'
+'A' str:'a' str:'A' str:'a' str:'a' str:'A' str:'A'
+'hello' str:'hello' str:'HELLO' str:'hello' str:'HELLO' str:'Hello' str:'Hello'
+'HELLO' str:'hello' str:'HELLO' str:'hello' str:'hello' str:'Hello' str:'Hello'
+'Hello World' str:'hello world' str:'HELLO WORLD' str:'hello world' str:'hELLO wORLD' str:'Hello world' str:'Hello World'
+'élan' str:'élan' str:'ÉLAN' str:'élan' str:'ÉLAN' str:'Élan' str:'Élan'
+'ÉLAN' str:'élan' str:'ÉLAN' str:'élan' str:'élan' str:'Élan' str:'Élan'
+'ωmega' str:'ωmega' str:'ΩMEGA' str:'ωmega' str:'ΩMEGA' str:'Ωmega' str:'Ωmega'
+'ΑΣ' str:'ας' str:'ΑΣ' str:'ασ' str:'ας' str:'Ας' str:'Ας'
+'😀' str:'😀' str:'😀' str:'😀' str:'😀' str:'😀' str:'😀'
+== hot case loop
+480 ['abc', 'ABC', 'abc', 'ABC', 'abc', 'ABC', 'x1', 'X1'] ['élan', 'ÉLAN', 'subclass', 'SUBCLASS', 'abc', 'ABC'] ['ως', 'ΩΣ', 'é', 'É']
+480
+== hot upper split
+320
+== expandtabs
+'' ['', '', '', '', '']
+'no tabs here' ['no tabs here', 'no tabs here', 'no tabs here', 'no tabs here', 'no tabs here']
+'\t' ['        ', '    ', ' ', '', '']
+'a\tb' ['a       b', 'a   b', 'a b', 'ab', 'ab']
+'ab\tc\td' ['ab      c       d', 'ab  c   d', 'ab c d', 'abcd', 'abcd']
+'abc\rde\tf' ['abc\rde      f', 'abc\rde  f', 'abc\rde f', 'abc\rdef', 'abc\rdef']
+'ab\ncd\tx' ['ab\ncd      x', 'ab\ncd  x', 'ab\ncd x', 'ab\ncdx', 'ab\ncdx']
+'\t\t' ['                ', '        ', '  ', '', '']
+'x\n\ty' ['x\n        y', 'x\n    y', 'x\n y', 'x\ny', 'x\ny']
+'é\tΩ\t😀' ['é       Ω       😀', 'é   Ω   😀', 'é Ω 😀', 'éΩ😀', 'éΩ😀']
+'line one\r\n\tline two' ['line one\r\n        line two', 'line one\r\n    line two', 'line one\r\n line two', 'line one\r\nline two', 'line one\r\nline two']
+'1234567\t8' ['1234567 8', '1234567 8', '1234567 8', '12345678', '12345678']
+'12345678\t9' ['12345678        9', '12345678    9', '12345678 9', '123456789', '123456789']
+str:'no tab' str:'a b' str:''
+TypeError 'str' object cannot be interpreted as an integer
+OverflowError Python int too large to convert to C int
+== translate
+'' ["str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''", "str:''"]
+'a' ["str:'a'", "str:'a'", "str:'a'", "str:'a'", "str:'\\x01'", "str:''", "str:'A'", "str:'aa'", "str:''", "str:'a'", "str:'a'", "str:'a'", "str:'a'", "str:'a'", "str:'x'"]
+'abc' ["str:'abc'", "str:'abc'", "str:'abc'", "str:'abc'", "str:'\\x01bc'", "str:'bc'", "str:'Abc'", "str:'aabc'", "str:'bc'", "str:'abC'", "str:'abc'", "str:'abc'", "str:'abc'", "str:'abc'", "str:'xyz'"]
+'cab' ["str:'cab'", "str:'cab'", "str:'cab'", "str:'cab'", "str:'c\\x01b'", "str:'cb'", "str:'cAb'", "str:'caab'", "str:'cb'", "str:'Cab'", "str:'cab'", "str:'cab'", "str:'cab'", "str:'cab'", "str:'zxy'"]
+'aéb' ["str:'aéb'", "str:'aéb'", "str:'aéb'", "str:'aéb'", "str:'\\x01éb'", "str:'éb'", "str:'Aéb'", "str:'aaéb'", "str:'éb'", "str:'aéb'", "str:'aeb'", "str:'aéb'", "str:'aéb'", "str:'aéb'", "str:'xy'"]
+'élan' ["str:'élan'", "str:'élan'", "str:'élan'", "str:'élan'", "str:'él\\x01n'", "str:'éln'", "str:'élAn'", "str:'élaan'", "str:'éln'", "str:'élan'", "str:'elan'", "str:'élan'", "str:'élan'", "str:'élan'", "str:'lxn'"]
+'Ωmega😀' ["str:'Ωmega😀'", "str:'Ωmega😀'", "str:'Ωmega😀'", "str:'Ωmega😀'", "str:'Ωmeg\\x01😀'", "str:'Ωmeg😀'", "str:'ΩmegA😀'", "str:'Ωmegaa😀'", "str:'Ωmeg😀'", "str:'Ωmega😀'", "str:'Ωmega😀'", "str:'Omega'", "str:'Ωmega😀'", "str:'Ωmega😀'", "str:'Ωmegx😀'"]
+'zzz' ["str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'", "str:'zzz'"]
+'ab\x01' ["str:'ab\\x01'", "str:'ab\\x01'", "str:'ab\\x01'", "str:'ab\\x01'", "str:'\\x01b\\x01'", "str:'b\\x01'", "str:'Ab\\x01'", "str:'aab\\x01'", "str:'b\\x01'", "str:'ab\\x01'", "str:'ab\\x01'", "str:'ab\\x01'", "str:'ab\\x01'", "str:'ab\\x01'", "str:'xy\\x01'"]
+str:'abc' str:'zbc'
+'aébé' str:'aébé' [97, 233, 98, 233]
+'aébé' str:'aébé' [97, 233, 98, 233]
+'aébé' str:'aéBé' [97, 233, 98, 233]
+'aébé' str:'ab' [97, 233, 98, 98, 233]
+'aébé' str:'aébé' [97, 233, 98, 233]
+'aébé' ValueError 98 [97, 233, 98]
+'aébé' TypeError character mapping must return integer, None or str [97, 233]
+'aébé' ValueError character mapping must be in range(0x110000) [97, 233, 98]
+'aébé' ValueError character mapping must be in range(0x110000) [97, 233, 98]
+'aébé' ZeroDivisionError 98 [97, 233, 98]
+== percent
+'%s' str:'hello'
+'%s' str:''
+'%s' str:'hello'
+'%s' str:''
+'%s' str:'é😀'
+'%s' str:'sub'
+'%s' str:'sub'
+'%s' str:'custom'
+'%s' str:'custom'
+'%s' str:"['list']"
+'%s' str:'42'
+'%s' str:'3.5'
+'%s' str:'None'
+'%r' str:"'hello'"
+'%a' str:"'\\xe9'"
+'%5s' str:'   ab'
+'%-5s|' str:'ab   |'
+'%.1s' str:'a'
+'%s!' str:'ab!'
+'<%s' str:'<ab'
+'%s%s' str:'ab'
+'%(k)s' str:'v'
+'%%' str:'%'
+'%s' str:'from subclass template'
+'%s' TypeError not enough arguments for format string (got 0)
+'%s' TypeError not all arguments converted during string formatting (required 1, got 2)
+'%s' str:"{'k': 'v'}"
+== f-strings
+["str:'text'", "str:'text'", "str:'text'", "str:'text'", "str:''", "str:'texttext'", "str:'text!'", "str:'é😀'", "str:'sub'", "str:'sub'", 'str:"\'text\'"', "str:'  text'", "str:'42'", "str:'text'", "str:'text'"]
+400 ['a', '<>', 'b', '<b>', '', '<>', 'cd', '<c>'] ['s', '<s>', '7', '<>', '', '<>'] ['str', 'str', 'str', 'str']
+== str of ints
+-1025 -1025 -1025 -1025 -1025 -1025 -1025 -1025 -1025 -1025
+-1024 -1024 -1024 -1024 -1024 -1024 -1024 -1024 -1024 -1024
+-1000 -1000 -1000 -1000 -1000 -1000 -1000 -1000 -1000 -1000
+-11 -11 -11 -11 -11 -11 -11 -11 -11 -11
+-10 -10 -10 -10 -10 -10 -10 -10 -10 -10
+-9 -9 -9 -9 -9 -9 -9 -9 -9 -9
+-1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+0 0 0 0 0 0 0 0 0 0
+1 1 1 1 1 1 1 1 1 1
+9 9 9 9 9 9 9 9 9 9
+10 10 10 10 10 10 10 10 10 10
+11 11 11 11 11 11 11 11 11 11
+99 99 99 99 99 99 99 99 99 99
+100 100 100 100 100 100 100 100 100 100
+101 101 101 101 101 101 101 101 101 101
+255 255 255 255 255 255 255 255 255 255
+256 256 256 256 256 256 256 256 256 256
+999 999 999 999 999 999 999 999 999 999
+1000 1000 1000 1000 1000 1000 1000 1000 1000 1000
+1022 1022 1022 1022 1022 1022 1022 1022 1022 1022
+1023 1023 1023 1023 1023 1023 1023 1023 1023 1023
+1024 1024 1024 1024 1024 1024 1024 1024 1024 1024
+1025 1025 1025 1025 1025 1025 1025 1025 1025 1025
+4096 4096 4096 4096 4096 4096 4096 4096 4096 4096
+2147483648 2147483648 2147483648 2147483648 2147483648 2147483648 2147483648 2147483648 2147483648 2147483648
+9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807
+-9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808
+18446744073709551616 18446744073709551616 18446744073709551616 18446744073709551616 18446744073709551616 18446744073709551616 18446744073709551616 18446744073709551616 18446744073709551616 18446744073709551616
+1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000 1000000000000000000000000000000
+True False True loud LoudInt() loud
+525 ['-20', '-20', '-60', '-13', '-13', '-39'] ['1191', '1191', '3573', '1198', '1198', '3594']
+1715 515375
+512 True True

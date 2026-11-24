@@ -84,6 +84,7 @@ pub struct Singletons {                 // every field starts as Value::UNBOUND
     pub empty_tuple: Value,             // set by tuple::init
     pub latin1_chars: [Value; 256],     // one-character strs U+0000..U+00FF, string::init
     pub single_bytes: [Value; 256],     // one-byte bytes, bytes::init
+    pub small_int_strs: [Value; 1014],  // decimal strs of 10..=1023, each made on first use by string::from_i64
     pub memory_error: Value,            // preallocated MemoryError instance, exceptions::init
 }
 ```

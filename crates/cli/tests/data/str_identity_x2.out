@@ -1,0 +1,121 @@
+== case conversions
+lower 'hello world' True
+casefold 'hello world' True
+lower '123 abc!' True
+casefold '123 abc!' True
+lower 'élan café' True
+casefold 'élan café' True
+lower 'ωmega' True
+casefold 'ωmega' True
+lower 'ǆungla' True
+casefold 'ǆungla' True
+lower 'a😀b' True
+casefold 'a😀b' True
+upper 'HELLO WORLD' True
+upper '123 ABC!' True
+upper 'ÉLAN CAFÉ' True
+upper 'ΩMEGA' True
+upper 'ǄUNGLA' True
+upper 'A😀B' True
+title 'Hello World' True
+title 'Élan Café' True
+title 'Ωmega' True
+title 'ǅungla' True
+title '123 Abc' True
+capitalize 'Hello world' True
+capitalize 'Élan café' True
+capitalize 'Ωmega' True
+capitalize 'ǅungla' True
+capitalize '123 abc' True
+swapcase '123 !?' True
+swapcase '  ' True
+swapcase '😀😀' True
+swapcase 'ǅǅ' True
+changed lower 'Hello' True
+changed lower 'ÉLAN' True
+changed lower 'ΑΣ' True
+changed lower 'İx' True
+changed upper 'hELLO' True
+changed upper 'straße' True
+changed upper 'µs' True
+changed upper 'ÿes' True
+changed casefold 'ẞig' True
+changed casefold 'µs' True
+changed title 'hello World' True
+changed title 'ǆungla' True
+changed capitalize 'hello' True
+changed capitalize 'Hello World' True
+changed swapcase 'aB' True
+subclass lower '123 abc' True
+subclass lower 'Hello World' True
+subclass lower 'ωmega' True
+subclass upper '123 abc' True
+subclass upper 'Hello World' True
+subclass upper 'ωmega' True
+subclass casefold '123 abc' True
+subclass casefold 'Hello World' True
+subclass casefold 'ωmega' True
+subclass swapcase '123 abc' True
+subclass swapcase 'Hello World' True
+subclass swapcase 'ωmega' True
+subclass capitalize '123 abc' True
+subclass capitalize 'Hello World' True
+subclass capitalize 'ωmega' True
+subclass title '123 abc' True
+subclass title 'Hello World' True
+subclass title 'ωmega' True
+one character results are the shared strs True
+== expandtabs
+expandtabs without a tab True
+expandtabs(0) without a tab True
+expandtabs with a tab True
+subclass expandtabs True
+== translate
+translate empty table True
+translate same ordinal True
+translate same character True
+translate same astral character True
+translate lookup errors True
+translate deletion True
+translate replacement True
+translate expansion True
+translate ordinal True
+subclass translate True
+== percent
+%s of an exact str True
+%s of a one-tuple True
+%r makes a new str True
+%5s makes a new str True
+%s! makes a new str True
+%s of a subclass instance True
+%s of a subclass in a tuple True
+== f-strings
+one part True
+empty then part True
+part then empties True
+many empties then part True
+two parts True
+part and literal True
+subclass part True
+== small int strs
+str(10) shared True
+str(11) shared True
+str(99) shared True
+str(100) shared True
+str(255) shared True
+str(256) shared True
+str(500) shared True
+str(1000) shared True
+str(1022) shared True
+str(1023) shared True
+str(-1) fresh True
+str(-10) fresh True
+str(-1023) fresh True
+str(1024) fresh True
+str(1025) fresh True
+str(1099511627776) fresh True
+repr shares True
+f-string shares True
+int.__str__ shares True
+one digit is the shared character True
+bool stays a name True

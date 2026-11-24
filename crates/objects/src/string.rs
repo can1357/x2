@@ -26,6 +26,7 @@ mod utf16;
 
 pub(crate) use codecs::name_capi;
 pub use codecs::{encode, encode_builtin};
+pub use case::final_sigma;
 pub use search::count_range;
 pub use split::{join_parts, split_word_count};
 
@@ -929,14 +930,30 @@ pub unsafe fn from_ascii_unchecked(rt: &mut Rt, units: &[u8]) -> PyResult<Value>
     Ok(text.value(rt))
 }
 
-/// The decimal spelling of `value` as a new exact str: its digits are counted, then written
-/// straight into the allocation two per division (no scratch buffer, no copy); `0` to `9`
-/// are the shared one-character strs. Language-level digit limits are the caller's.
+/// Non-negative ints below this have one shared decimal str per runtime (JSC's
+/// `NumericStrings`): `0` to `9` the one-character strs, the rest
+/// [`crate::runtime::Singletons::small_int_strs`].
+pub const SMALL_INT_STRS: usize = 1024;
+
+/// The decimal spelling of `value` as an exact str: its digits are counted, then written
+/// straight into the allocation two per division (no scratch buffer, no copy). Values below
+/// [`SMALL_INT_STRS`] share one immutable str each, created on first use, which must never
+/// be written in place. Language-level digit limits are the caller's.
 pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     let magnitude = value.unsigned_abs();
     if value >= 0 && magnitude < 10 {
         let unit = u32::from(b'0' + magnitude as u8);
         return from_known(rt, &[unit], unit);
+    }
+    let cached = usize::try_from(value)
+        .ok()
+        .filter(|&value| value < SMALL_INT_STRS)
+        .map(|value| value - 10);
+    if let Some(index) = cached {
+        let shared = rt.shared.get().consts.small_int_strs[index];
+        if !shared.is_unbound() {
+            return Ok(shared);
+        }
     }
     let digits = magnitude.checked_ilog10().map_or(1, |log| log as usize + 1);
     let length = digits + usize::from(value < 0);
@@ -961,7 +978,11 @@ pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     if value < 0 {
         units[0] = b'-';
     }
-    Ok(text.value(rt))
+    let result = text.value(rt);
+    if let Some(index) = cached {
+        rt.shared.get_mut().consts.small_int_strs[index] = result;
+    }
+    Ok(result)
 }
 
 /// Pad Latin-1 text with a possibly truncated repetition of a nonempty pattern.

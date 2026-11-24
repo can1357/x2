@@ -157,9 +157,13 @@ pub fn format_value(rt: &mut Rt, value: Value, spec: Value, conversion: u32) -> 
 }
 
 /// Concatenates already-formatted strings into an exact str with at most one allocation.
+/// When only one part is non-empty the result is that part (an exact copy of a subclass
+/// instance), as for a chain of `+`.
 pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     let mut length = 0_usize;
     let mut maximum = 0;
+    let mut filled = 0_usize;
+    let mut last_filled = None;
     for (index, &value) in values.iter().enumerate() {
         let Some(text) = Gc::<Str>::downcast(value) else {
             return Err(rt.raise(
@@ -170,8 +174,9 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
                 ),
             ));
         };
-        if values.len() == 1 {
-            return string::exact(rt, text);
+        if string::len(text) != 0 {
+            filled += 1;
+            last_filled = Some(text);
         }
         length = length
             .checked_add(string::len(text))
@@ -186,6 +191,9 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     }
     if length == 0 {
         return Ok(rt.shared.get_mut().consts.empty_str);
+    }
+    if let (1, Some(text)) = (filled, last_filled) {
+        return string::exact(rt, text);
     }
     let mut roots = RootRange::new(values.as_ptr(), values.len());
     // SAFETY: the immutable input slice and root node remain fixed across this allocation.
