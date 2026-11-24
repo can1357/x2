@@ -1796,6 +1796,8 @@ impl Fixture {
     /// Runs `name(n)`, checks its result against `expected` and returns the dumps of the
     /// traces finished meanwhile, each checked by [`check`].
     fn traces(&mut self, name: &'static str, n: i64, expected: Value) -> Vec<String> {
+        // Importing the JS module can record loops in the runtime's initialization code.
+        self.recorder().take_finished();
         let result = self.call(name, n);
         assert_eq!(result, expected, "{name}({n})");
         let finished = self.recorder().take_finished();

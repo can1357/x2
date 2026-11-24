@@ -3368,15 +3368,10 @@ fn js_constructor_traces_guard_live_construction_and_resume_body_exits() {
     let class = assert_member_trace(&listing, &events, "hotClassNew");
     assert!(class.contains(" NEWOBJ ") && class.contains(" depth 1 "), "{class}");
     let function = assert_member_trace(&listing, &events, "hotFunctionNew");
-    let receiver = jit::helpers::table()
-        .iter()
-        .position(|helper| helper.name == "js_new_receiver")
-        .expect("constructor receiver helper registered");
-    let operand = format!("call:{receiver}");
     assert!(
         function.lines().any(|line| {
             let mut words = line.split_whitespace();
-            words.any(|word| word == "CALLA") && words.any(|word| word == operand)
+            words.any(|word| word == "CALLA") && words.any(|word| word == "call:js_new_receiver")
         }) && function.contains(" depth 1 "),
         "expected receiver allocation and an inlined constructor frame:\n{function}"
     );

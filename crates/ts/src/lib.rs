@@ -112,6 +112,16 @@ mod scratch_tests {
     }
 
     #[test]
+    fn file_goal_controls_top_level_return() {
+        let jsx = JsxOptions::default();
+        let code = compile_module("return 1;", "entry.js", &jsx).unwrap();
+        assert!(code.flags.contains(compiler::CodeFlags::JS_COMMONJS));
+        let error = compile_module("return 1;\nexport {};", "entry.js", &jsx).err().unwrap();
+        assert_eq!(error.message.as_ref(), "`return` is only valid inside a function");
+        assert_eq!((error.line, error.column), (1, 1));
+    }
+
+    #[test]
     fn commonjs_wrapper_is_controlled_by_observable_uses() {
         let jsx = JsxOptions::default();
         for (source, binds_wrapper) in [
@@ -516,7 +526,7 @@ pub fn compile_module_lazy_with_dialect(
 ) -> Result<LazyModule, CompileError> {
     let mode = Mode::Module;
     let arena = ParseScratch::new(source.len());
-    let program = parser::parse_with_jsx(source, &arena, mode, dialect, jsx)?;
+    let program = parser::parse_source(source, &arena, mode, dialect, jsx, None)?;
     let table = scope::analyze(&program, mode)?;
     let commonjs = is_commonjs(&program, &table, filename)?;
     let allow_lazy = dialect == Dialect::JavaScript && !program.lower_callable_source;
@@ -647,7 +657,7 @@ pub fn compile_module_with_dialect(
 ) -> Result<compiler::CodeUnit, CompileError> {
     let mode = Mode::Module;
     let arena = ParseScratch::new(source.len());
-    let program = parser::parse_with_jsx(source, &arena, mode, dialect, jsx)?;
+    let program = parser::parse_source(source, &arena, mode, dialect, jsx, None)?;
     let table = scope::analyze(&program, mode)?;
     let commonjs = is_commonjs(&program, &table, filename)?;
     verified(codegen::compile_analyzed(&program, &table, source, filename, commonjs)?)

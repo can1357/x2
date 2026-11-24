@@ -34,6 +34,7 @@ fn node<T: Copy>(arena: &ParseArena, value: T) -> &T {
 
 /// Parses a whole source file into a [`Program`]: every `TypeScript` type construct is
 /// erased in [`Dialect::TypeScript`] and rejected in [`Dialect::JavaScript`].
+/// Both ECMAScript parse goals reject a `return` outside a function.
 pub fn parse<'a>(source: &'a str, arena: &'a ParseArena, mode: Mode, dialect: Dialect) -> Result<Program<'a>, CompileError> {
     parse_with_jsx(source, arena, mode, dialect, None)
 }
@@ -165,10 +166,16 @@ pub fn parse_with_jsx<'a>(
     dialect: Dialect,
     jsx: Option<&JsxOptions>,
 ) -> Result<Program<'a>, CompileError> {
-    parse_source(source, arena, mode, dialect, jsx, None)
+    let program = parse_source(source, arena, mode, dialect, jsx, None)?;
+    if let Some(span) = program.top_level_return {
+        return Err(CompileError::at("`return` is only valid inside a function", span));
+    }
+    Ok(program)
 }
 
-/// Transpiled files can have CommonJS top-level returns (including eval cell fragments).
+/// Parse before the loader selects CommonJS or ESM. Module mode records top-level
+/// returns so the caller can reject them if there is no CommonJS wrapper.
+/// Source output also accepts CommonJS returns (including eval cell fragments).
 pub(crate) fn parse_source<'a>(
     source: &'a str,
     arena: &'a ParseArena,

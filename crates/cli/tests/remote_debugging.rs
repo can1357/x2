@@ -21,18 +21,22 @@ def address(pid):
     return f'/tmp/x2-{posix.getuid()}/{pid}'
 
 
+def socket_address(fd):
+    try:
+        listener = socket(fileno=fd)
+    except OSError:
+        return None
+    try:
+        return listener.getsockname()
+    finally:
+        listener.detach()
+
+
 def listener_before(first_fd):
     expected = address(posix.getpid())
     for fd in range(first_fd):
-        try:
-            listener = socket(fileno=fd)
-        except OSError:
-            continue
-        try:
-            if listener.getsockname() == expected:
-                return fd
-        finally:
-            listener.detach()
+        if socket_address(fd) == expected:
+            return fd
     raise AssertionError(f'no listener at {expected!r} before first open returned {first_fd}')
 
 
@@ -53,28 +57,38 @@ listener_fd = listener_before(first_fd)
 check_idle_listener(first_fd)
 posix.close(first_fd)
 
+parent_address = address(posix.getpid())
+read_fd, write_fd = posix.pipe()
 pid = posix.fork()
 if pid == 0:
     first_fd = posix.open('/dev/null', posix.O_RDONLY)
-    assert listener_before(first_fd) == listener_fd, 'the inherited socket was not replaced'
+    child_listener_fd = listener_before(first_fd)
+    assert socket_address(listener_fd) != parent_address, 'the inherited socket is still open'
     check_idle_listener(first_fd)
     posix.close(first_fd)
+    posix.write(write_fd, str(child_listener_fd).encode())
     sys.exit(0)
 assert posix.waitpid(pid, 0) == (pid, 0)
+child_listener_fd = int(posix.read(read_fd, 32))
 
 # A child whose listener cannot bind must release the inherited fd and still run Python.
 # Restoring the limit after fork must not let an asynchronous bind reserve the slot again.
 limit = resource.getrlimit(resource.RLIMIT_NOFILE)
-resource.setrlimit(resource.RLIMIT_NOFILE, (listener_fd, limit[1]))
+# Keep both pipe ends open across both forks so the sibling gets the same fd layout.
+# Darwin's fork bookkeeping can free lower slots (e.g. kqueues are not inherited).
+resource.setrlimit(resource.RLIMIT_NOFILE, (child_listener_fd, limit[1]))
 pid = posix.fork()
 resource.setrlimit(resource.RLIMIT_NOFILE, limit)
 if pid == 0:
     first_fd = posix.open('/dev/null', posix.O_RDONLY)
-    assert first_fd == listener_fd, (first_fd, listener_fd)
+    assert first_fd == child_listener_fd, (first_fd, child_listener_fd)
+    assert socket_address(listener_fd) != parent_address, 'the inherited socket is still open'
     assert sys.is_remote_debug_enabled()
     posix.close(first_fd)
     sys.exit(0)
 assert posix.waitpid(pid, 0) == (pid, 0)
+posix.close(read_fd)
+posix.close(write_fd)
 if sys.platform == 'darwin':
     posix.stat(address(posix.getpid()))  # child teardown must not unlink the parent's socket
 ";

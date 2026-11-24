@@ -213,8 +213,6 @@ fn listen() {
     let listener = ManuallyDrop::new(unsafe { UnixListener::from_raw_fd(fd) });
     let uid = channel::own_uid();
     let pid = BOUND_PID.load(Ordering::Acquire);
-    #[cfg(target_os = "macos")]
-    channel::prune(uid);
     while wait_for_client(fd) {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
