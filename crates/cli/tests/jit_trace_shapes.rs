@@ -6,7 +6,9 @@
 //! the divisor varies; a `yield` boxes no dead 64-bit temporary; JS array destructuring,
 //! spread and `for … of` and Python starred unpacking record without a generic step; JS
 //! `g.next()` and Python `g.__next__()`/`g.send(x)` method calls inline the generator's body;
-//! a strip-unrolled loop holds a whole number of periods of a parity branch.
+//! a strip-unrolled loop holds a whole number of periods of a parity branch; a loop whose
+//! accumulator changed type for good is retrained, once (`jit_shape_retyped*`, JS outputs
+//! from node); a JS square needs no `-0` guard while other zero products keep their sign.
 //! The `jit_shape_js_error*.js` programs (outputs from node) construct built-in JS errors in
 //! the trace, without hot exits or start chains at the `new`.
 
@@ -71,6 +73,79 @@ fn a_retrained_loop_is_recorded_before_its_callees_entries() {
     assert!(
         next.is_some_and(|line| line.starts_with("[jit] start loop at pc ")),
         "the retired loop is not the next recording ({next:?}):\n{log}"
+    );
+}
+
+/// The lines retiring a trace because a loop-carried slot changed type.
+fn retyped(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains("retire trace") && line.contains("a loop-carried slot changed type"))
+        .collect()
+}
+
+/// Three JS sums that pass 2**46 and are floats from then on: one whose type check exits
+/// inside the iteration, one consumed from a generator whose check is the trace's first
+/// guard (its exit resumes at the loop's own anchor), and a pair of recurrences feeding each
+/// other. Each loop is retired once and recorded again at its next arrival, with the float:
+/// the new root is entered once and runs as one looping trace to the loop's end (no exit
+/// counted, no side trace bounced through at every pass).
+#[test]
+fn a_loop_whose_accumulator_changed_type_is_retrained() {
+    let program = data!("jit_shape_retyped.js");
+    same_everywhere(program, "20971415142400000 2666646666700000 true\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert_eq!(retyped(&log).len(), 3, "one retraining per loop:\n{log}");
+    let mut lines = log.lines();
+    while lines.any(|line| line.contains("a loop-carried slot changed type (penalty)")) {
+        let next = lines.find(|line| line.starts_with("[jit] start "));
+        assert!(
+            next.is_some_and(|line| line.starts_with("[jit] start loop at pc ")),
+            "the retired loop is not the next recording ({next:?}):\n{log}"
+        );
+    }
+    for name in ["plain", "consumed", "fib"] {
+        let marker = format!(" Loop at {name} pc ");
+        let live: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with("[jit] summary trace ") && line.contains(&marker))
+            .collect();
+        assert!(
+            matches!(live[..], [root] if root.contains(", 1 slow entries, 0 fast entries,")
+                && root.ends_with(" 0 counted exits []")),
+            "`{name}` does not end as one looping trace ({live:?}):\n{log}"
+        );
+    }
+    assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
+}
+
+/// An accumulator whose type changes again and again is retrained once per loop (later
+/// changes get side traces): int and float phases in turn, a number sum that becomes a
+/// string (non-ASCII, with a lone surrogate), then a float, then an int, and in Python a
+/// float sum made an int and back. A loop whose item differs in type from pass to pass is
+/// not retrained at all. No anchor is given up.
+#[test]
+fn alternating_accumulator_types_retrain_a_loop_once() {
+    let program = data!("jit_shape_retyped_again.js");
+    same_everywhere(program, "1400006 350000.25 [9006.5,3007]\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert_eq!(retyped(&log).len(), 2, "`phases` and `text` once, `mixed` never:\n{log}");
+    assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
+
+    let program = data!("jit_shape_retyped.py");
+    same_everywhere(program, "(8183808, 450000) 450000\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert_eq!(retyped(&log).len(), 2, "`flip` and `once`, once each:\n{log}");
+    assert!(!log.contains("blacklist"), "an anchor was given up:\n{log}");
+}
+
+/// `x * x` on ints records no guard for the sign of a zero product (a square is never
+/// `-0`); `x * 0` with a negative `x` and `x * y` with one zero and one negative factor
+/// still give `-0`.
+#[test]
+fn javascript_zero_products_keep_their_sign() {
+    same_everywhere(
+        data!("jit_shape_js_square.js"),
+        "[[5333333340000,0],[20000,20000],10000,[0,20000]]\n",
     );
 }
 

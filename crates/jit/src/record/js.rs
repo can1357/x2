@@ -578,6 +578,10 @@ fn int_arithmetic(
                 return rec.kflt(-0.0);
             }
             let product = rec.emit(guarded, int, x.0, y.0)?;
+            if x == y {
+                // A square is `-0` for no int: its zero needs no sign guard.
+                return Ok(product);
+            }
             if exact == 0 {
                 let either = rec.emit(IrOp::BOR, IrType::INT, x.0, y.0)?;
                 rec.guard(IrOp::GE, either, zero)?;

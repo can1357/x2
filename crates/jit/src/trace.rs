@@ -559,6 +559,11 @@ pub struct Trace {
     /// `jit::compile`: one that holds a big int at an exit back at the anchor retires the root,
     /// whose re-recording reads it as a wide int.
     pub int_slots: core::cell::OnceCell<Box<[u16]>>,
+    /// The frame slots a root loop trace carries around its loop as a recurrence on
+    /// themselves (accumulators), set by `jit::compile`: one that holds a value of another
+    /// type than the trace loads when its type check's exit turns hot retires the root once
+    /// for retraining.
+    pub carried_slots: core::cell::OnceCell<Box<[CarriedSlot]>>,
     /// The fast-entry slot of a root trace (`None` for side traces): its `untimed` count is
     /// the entries still to run without timing (the trace proved itself), made by the
     /// anchor without calling the engine (docs/contracts/jit.md §10.7).
@@ -593,6 +598,19 @@ pub struct Trace {
     pub work: core::cell::OnceCell<Work>,
     /// The machine-code generation the trace belongs to (set at installation).
     pub generation: Rc<Generation>,
+}
+
+/// A frame slot a root loop trace carries around its loop as a recurrence on itself
+/// ([`Trace::carried_slots`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CarriedSlot {
+    /// The slot, relative to the loop frame's BASE.
+    pub slot: u16,
+    /// The type the trace's first load of the slot checks.
+    pub loaded: crate::ir::IrType,
+    /// The exit (= snapshot) of that check, in the loop frame: up to it the trace has not
+    /// written the slot.
+    pub exit: u32,
 }
 
 /// The exit a side trace grows from: trace `trace`, exit number `exit`.
@@ -675,6 +693,7 @@ impl Trace {
             timed: Cell::new((0, 0)),
             iter_slot: core::cell::OnceCell::new(),
             int_slots: core::cell::OnceCell::new(),
+            carried_slots: core::cell::OnceCell::new(),
             slot: None,
             tail: Cell::new(None),
             link_poll_target: Cell::new(None),

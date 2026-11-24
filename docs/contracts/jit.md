@@ -748,7 +748,26 @@ now; a loop that runs past 4056 passes during an import is traced.
   the interpreter run the loop, calls included, until the entry anchors of the functions the
   trace inlined trip (with the baseline tier their threshold is the lower one), and the
   loop, recorded last, would end at a call link into an entry trace instead of inlining the
-  call (lru: 1920 instead of 1530 instructions per iteration). When such an exit of a loop trace is hot and
+  call (lru: 1920 instead of 1530 instructions per iteration). So does the hot exit of the
+  type check of a *carried slot* that now holds a value of another type
+  (`retire trace N: a loop-carried slot changed type`), wherever that exit resumes (at the
+  anchor when the check is the trace's first guard, else inside the iteration). A carried
+  slot (`Trace::carried_slots`, computed by `jit::compile` from the installed IR) is a frame
+  slot whose value in the loop snapshot is the left operand of a `PHI` whose right operand
+  is computed from it, directly or through other `PHI`s (`s += v`; `a, b = b, a + b`): an
+  accumulator, whose type at the header follows from its own history, so the check fails at
+  every later pass (a JS sum that passed 2**46 is a float for good). The slot's type is
+  compared by the recorder's own mapping (`record::value_type`) with the type its first
+  `SLOAD` in the trace checks; the check's exit is the snapshot of that `SLOAD` (up to
+  it the trace has not written the slot, so the frame holds the header's value). A slot
+  the body fills from elsewhere at every pass (a loop's item, whose type may differ from
+  one pass to the next) is no carried slot and never retrains; an `int` slot holding a big
+  int stays with the wide-int rule above. Without the rule the exit grew a side trace that
+  ran each iteration from its own slot loads and guards back to the root's failing check
+  (generator.js: 13.5 ms, 4.2 ms retrained; `s += i * 1048576` over 2e7 items: 87 ms, 14 ms
+  retrained). Once per anchor like the other retrainings (`State::retires` has no entry
+  yet): a type that changes again, or alternates, gets the side trace, so no loop is
+  recorded more than once for it and none is blacklisted by it. When such an exit of a loop trace is hot and
   recordable, it first grows a side trace that starts at the anchor itself (the recorder runs
   the anchor's saved instruction and links back to the root at the header). Otherwise, once
   it has fired `hotexit` times and accounts for at least 3/4 of the trace's entries, the
@@ -1767,6 +1786,13 @@ Floating JS Number `%` also uses this guard for a loaded immediate power-of-two 
 Its reduction scales the dividend's magnitude by the exact reciprocal, truncates, and
 subtracts the rescaled quotient. Restoring the dividend's sign preserves `-0` on exact
 negative multiples; other divisors retain the normal remainder path.
+
+**JS int products** (`record/js.rs` `int_arithmetic`). `x * y` on two immediate ints whose
+product stays immediate is a `MULOV` and a guard on the sign of a zero product: recorded
+non-zero, `NE product, 0` (a zero product may be `-0`); recorded `+0`, `GE (BOR x, y), 0`
+(no negative factor); recorded `-0`, the guards `LT negative, 0` and `EQ other, 0` and the
+constant. `x * x` (one SSA value as both operands) gets no such guard: a square is `-0`
+for no int.
 
 **Inlined consumers** (`record/consume.rs`, ADR 0093). `all(…)`, `any(…)`, `sum(…)`, `min(…)` and
 `max(…)` of a generator expression in the loop frame (`GET_ITER` of an exact list, tuple, str, dict or range, the

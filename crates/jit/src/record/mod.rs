@@ -922,7 +922,7 @@ fn slot_literal(index: usize) -> RecResult<u16> {
 }
 
 /// The IR type a typed read of `value` gets.
-fn value_type(value: Value) -> IrType {
+pub(crate) fn value_type(value: Value) -> IrType {
     match value.kind() {
         Kind::Int => IrType::INT,
         Kind::Float => IrType::FLT,

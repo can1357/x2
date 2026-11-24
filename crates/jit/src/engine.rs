@@ -38,6 +38,11 @@
 //! such an exit has fired `hotexit` times, the trace is retired: its anchor is unpatched and
 //! penalised like an aborted start (re-recorded later, blacklisted after repeated failures).
 //!
+//! **Retraining.** A root loop whose guard shows that the program changed its ways for good
+//! (a `dict.get` recorded missing now hits, a speculated divisor varies, an accumulator the
+//! loop carries changed type) is retired once per anchor and recorded again at its next
+//! arrival (`Engine::retrain`), instead of growing a side trace every pass runs through.
+//!
 //! **Flush** unpatches every anchor and forgets every trace and penalty; the machine code is
 //! freed at once, or, while a trace is on the native stack (it called back into Python), when
 //! the outermost entry returns: until then no trace is entered or installed.
@@ -3633,6 +3638,20 @@ impl Engine {
                 "dict.get miss guard became hot"
             };
             self.retrain(&trace, Abort(reason));
+        } else if hot
+            && trace.kind == AnchorKind::Loop
+            && trace.parent.is_none()
+            && !self.state.borrow().retires.contains_key(&anchor.addr())
+            // SAFETY: restore published the loop frame at the trace's BASE.
+            && unsafe { carried_retyped(&trace, exitno, state.base()) }
+        {
+            // The same failure at every pass from now on (a JS sum that left the int range
+            // is a float for good), and a side trace there would run the rest of each
+            // iteration from its own loads and guards back to the root's failing check
+            // (`s += i * 1048576` over 2e7 items: 87 ms against 14 ms with a float sum from
+            // the start). Retrained instead, once per anchor: a type that changes again
+            // gets the side trace, so alternating types cannot keep recording.
+            self.retrain(&trace, Abort("a loop-carried slot changed type"));
         } else if no_progress {
             if start_chain && counter.get() >= self.options.hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);
@@ -4616,6 +4635,25 @@ pub(crate) fn anchorless(code: Gc<Code>, offset: u32) -> bool {
     code.canon()
         .get(offset as usize)
         .is_some_and(|ins| matches!(ins.op(), Some(Op::YIELD | Op::SEND | Op::WIDE)))
+}
+
+/// Whether exit `exitno` of the root loop `trace` is the type check of a slot its loop
+/// carries as a recurrence on itself ([`Trace::carried_slots`]) which now holds a value of
+/// another type (by the recorder's own mapping, `record::value_type`): the check fails at
+/// every pass until the slot's type changes back. Not an `int` slot holding a big int:
+/// that one is the wide-int rule's (`Trace::int_slots`).
+///
+/// # Safety
+/// `base` is the loop frame's BASE, restored by this exit.
+unsafe fn carried_retyped(trace: &Trace, exitno: u32, base: *mut Value) -> bool {
+    trace.carried_slots.get().is_some_and(|slots| {
+        slots.iter().filter(|carried| carried.exit == exitno).any(|carried| {
+            // SAFETY: caller contract; the slot is below the loop frame's size.
+            let value = unsafe { base.add(usize::from(carried.slot)).read() };
+            crate::record::value_type(value) != carried.loaded
+                && !(carried.loaded == crate::ir::IrType::INT && value.is_bigint())
+        })
+    })
 }
 
 /// A callback entered by the native driver has no caller bytecode continuation.

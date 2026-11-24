@@ -480,6 +480,7 @@ impl Compiler {
             let _ = trace.work.set(recorded_work(ir));
             if start.parent.is_none() && start.kind == AnchorKind::Loop {
                 let _ = trace.int_slots.set(int_slots(ir, start.code.framesize()));
+                let _ = trace.carried_slots.set(carried_slots(ir, start.code.framesize()));
             }
             // A return link's tail snapshot lies in the caller's code.
             trace.tail_code.set(tail_code);
@@ -518,6 +519,95 @@ fn int_slots(ir: &IrBuf, framesize: usize) -> Box<[u16]> {
         .collect();
     slots.sort_unstable();
     slots.dedup();
+    slots.into_boxed_slice()
+}
+
+/// The frame slots below `framesize` that the loop of `ir` carries as a recurrence on
+/// themselves, each with the type its first load (a type-checked `SLOAD` of the pre-roll)
+/// guards and that guard's exit: the slot's value in the loop snapshot is the left operand
+/// of a `PHI` whose right operand is computed from it, directly or through other `PHI`s
+/// (`s += v`; `a, b = b, a + b`). A slot the body fills from elsewhere at every pass (a
+/// loop's item) is none: its type may differ from one pass to the next. Empty without
+/// `LOOP`.
+fn carried_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot]> {
+    use crate::ir::ops::{SLOAD_INTS, SLOAD_TYPECHECK};
+    use crate::ir::{IrRef, Operand, REF_BIAS};
+    let refs: Vec<IrRef> = ir.inst_refs().collect();
+    let Some(loop_ref) = refs.iter().copied().find(|&r| ir.op(r) == IrOp::LOOP) else {
+        return Box::default();
+    };
+    let Some(head) = ir.snaps().iter().rposition(|snap| snap.ins <= loop_ref) else {
+        return Box::default();
+    };
+    let head = ir.snap_entries(head as u32);
+    // (The loop closes in the loop frame, every generator suspended: no markers, whose
+    // data words are no entries.)
+    if head.iter().copied().any(SnapEntry::is_frame) {
+        return Box::default();
+    }
+    let phis: Vec<(IrRef, IrRef)> = refs
+        .iter()
+        .map(|&r| ir.ins(r))
+        .filter(|ins| ins.op() == IrOp::PHI)
+        .map(|ins| (ins.ref1(), ins.ref2()))
+        .collect();
+    let next_of = |left: IrRef| phis.iter().find(|&&(l, _)| l == left).map(|&(_, right)| right);
+    // Whether the value `left` has in the next pass is computed from `left`.
+    let recurs = |left: IrRef| {
+        let mut seen = vec![false; usize::from(ir.nins().0 - REF_BIAS)];
+        let mut work: Vec<IrRef> = next_of(left).into_iter().collect();
+        while let Some(r) = work.pop() {
+            if r == left {
+                return true;
+            }
+            if r.is_const() || std::mem::replace(&mut seen[usize::from(r.0 - REF_BIAS)], true) {
+                continue;
+            }
+            if r < loop_ref {
+                // A pre-roll value: loop invariant, or what another `PHI` carries.
+                work.extend(next_of(r));
+                continue;
+            }
+            let ins = ir.ins(r);
+            let info = ins.op().info();
+            if info.op1 == Operand::Ref {
+                work.push(ins.ref1());
+            }
+            if info.op2 == Operand::Ref {
+                work.push(ins.ref2());
+            }
+        }
+        false
+    };
+    let mut loaded: Vec<u16> = Vec::new();
+    let mut slots = Vec::new();
+    for &r in refs.iter().take_while(|&&r| r < loop_ref) {
+        let ins = ir.ins(r);
+        if ins.op() != IrOp::SLOAD || usize::from(ins.op1) >= framesize || loaded.contains(&ins.op1) {
+            continue;
+        }
+        loaded.push(ins.op1);
+        // (An `int` load that takes a bool too has no single type to compare with.)
+        if ins.op2 & (SLOAD_TYPECHECK | SLOAD_INTS) != SLOAD_TYPECHECK {
+            continue;
+        }
+        let carried = head
+            .iter()
+            .find(|entry| !entry.is_store() && entry.slot() == u32::from(ins.op1))
+            .is_some_and(|entry| recurs(entry.value()));
+        // The guard's snapshot: the last one that starts at or before it.
+        let exit = ir.snaps().iter().rposition(|snap| snap.ins <= r);
+        if carried
+            && let Some(exit) = exit
+            && ir.snaps()[exit].depth == 0
+        {
+            slots.push(crate::trace::CarriedSlot {
+                slot: ins.op1,
+                loaded: ins.t.base(),
+                exit: exit as u32,
+            });
+        }
+    }
     slots.into_boxed_slice()
 }
 
