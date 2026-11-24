@@ -747,8 +747,9 @@ struct State {
     /// Innermost loops of failed nests ([`Engine::nest_failed`]): ordinary loops whose next
     /// recording starts, like a nest's, at a back edge with an item left.
     prompt: HashSet<usize, BuildHasherDefault<WordHasher>>,
-    /// Armed stitch anchors (no trace yet) by address: arrivals left until a recording.
-    armed: WordMap<usize, u16>,
+    /// Armed stitch anchors by address: arrivals left and whether disarming should give
+    /// the continuation back to an existing baseline re-entry slot.
+    armed: WordMap<usize, (u16, bool)>,
     /// Side traces installed so far (the `X2_JIT_SIDEMAX` limit).
     side_installs: u64,
     /// Code objects (addresses) with at least one installed trace.
@@ -1947,7 +1948,8 @@ impl Engine {
 
     /// Arms the stitch point at word `cont` of `code` (docs/contracts/jit.md §15): patches
     /// `JSTITCH` there without a trace, so arrivals count down to a continuation recording.
-    /// Nothing when the word is an anchor already, blacklisted, or cannot be patched.
+    /// A baseline return slot can be promoted: it already has the right anchor byte.
+    /// Nothing when the word is already traced/armed, blacklisted, or cannot be patched.
     fn arm_stitch(&self, code: Gc<Code>, cont: u32) {
         let pc = code.at(cont).addr();
         // A loop header's own anchor takes over there.
@@ -1964,16 +1966,27 @@ impl Engine {
         {
             return;
         }
-        {
+        let baseline = {
             let state = self.state.borrow();
-            if self.options.knobs.nostitch
-                || state.anchors.contains_key(&pc)
-                || state.blacklist.contains(&pc)
-            {
+            if self.options.knobs.nostitch || state.blacklist.contains(&pc) {
                 return;
             }
-        }
-        let Ok(saved) = patch_anchor(code, cont, AnchorKind::Stitch) else {
+            match state.anchors.get(&pc) {
+                Some(entry) if entry.trace == BASELINE_ANCHOR => Some(entry.saved),
+                Some(_) => return,
+                None => None,
+            }
+        };
+        let saved = if let Some(saved) = baseline {
+            // A baseline call's re-entry slot bypasses enter_armed. Clear just its cell
+            // (distinct for each instruction); keep JSTITCH and the canonical saved byte.
+            if let Some((_, table)) = self.loop_slots.borrow().get(&code.as_ptr().addr()) {
+                table[code.jit_slot_index(code.at(cont))].set(core::ptr::null());
+            }
+            saved
+        } else if let Ok(saved) = patch_anchor(code, cont, AnchorKind::Stitch) {
+            saved
+        } else {
             return;
         };
         {
@@ -1988,7 +2001,7 @@ impl Engine {
                 },
             );
             let count = u16::try_from(self.options.hotexit.max(1)).unwrap_or(u16::MAX);
-            state.armed.insert(pc, count);
+            state.armed.insert(pc, (count, baseline.is_some()));
         }
         self.forget_anchor(pc);
         self.dump_trace(format_args!("arm stitch at pc {cont}"));
@@ -2056,20 +2069,28 @@ impl Engine {
         self.arm_stitch(code, to);
     }
 
-    /// Removes the armed stitch anchor at address `pc` (blacklisted): its instruction comes
-    /// back.
+    /// Removes the armed stitch anchor at address `pc`: its instruction comes back, or the
+    /// baseline return slot when the compiled caller already has one at this continuation.
     fn disarm(&self, pc: usize) {
-        let entry = {
+        let (entry, promoted) = {
             let mut state = self.state.borrow_mut();
-            state.armed.remove(&pc);
-            match state.anchors.get(&pc) {
+            let promoted = state.armed.remove(&pc).is_some_and(|(_, promoted)| promoted);
+            let entry = match state.anchors.get(&pc) {
                 Some(entry) if entry.trace == 0 => state.anchors.remove(&pc),
                 _ => None,
-            }
+            };
+            (entry, promoted)
         };
         if let Some(entry) = entry {
             self.forget_anchor(pc);
             unpatch_anchor(entry.code, entry.offset, entry.saved);
+            if promoted && !self.flush_pending.get()
+                && let Some(tier) = &self.baseline
+                && tier.is_compiled(entry.code)
+                && let Some(slot) = tier.osr_slot(self, entry.code, entry.offset)
+            {
+                self.baseline_anchor(entry.code, entry.offset, slot);
+            }
         }
     }
 
@@ -2085,7 +2106,7 @@ impl Engine {
             let Some(entry) = state.anchors.get(&pc.addr()).copied() else {
                 return NOT_ENTERED;
             };
-            let Some(left) = state.armed.get_mut(&pc.addr()) else {
+            let Some((left, _)) = state.armed.get_mut(&pc.addr()) else {
                 return NOT_ENTERED;
             };
             if entry.trace != 0 || *left > 1 {
@@ -3852,8 +3873,8 @@ impl Engine {
         };
         if hits == CALLER_ARM_ENTRIES {
             self.arm_stitch(code, offset);
-            // A root trace of the caller that ended at this call with a stitch was recorded
-            // before the callee had an entry trace: re-recorded now, it links into it
+            // A caller trace that ended at this call with a stitch was recorded before
+            // the callee had an entry trace: re-recorded now, it links into it
             // (`Link::Call`) instead of leaving to the interpreter for every call.
             let stitched: Vec<Rc<Trace>> = self
                 .state
@@ -3861,14 +3882,24 @@ impl Engine {
                 .traces
                 .values()
                 .filter(|trace| {
-                    trace.parent.is_none()
-                        && trace.code == code
-                        && trace.stitch.get() == Some(offset)
+                    trace.code == code && trace.stitch.get() == Some(offset)
                 })
                 .cloned()
                 .collect();
             for trace in stitched {
-                self.retire(&trace, Abort("its call now has a trace to link to"), false);
+                if let Some(parent) = trace.parent {
+                    // A continuation can run up to its loop header and grow a side trace
+                    // there *before* the callee has an entry. That side ends at the call too.
+                    // Re-record it, not the whole caller; ignore superseded children of the
+                    // same parent exit so we never unpatch a newer link by mistake.
+                    if self.trace(parent.trace).is_some_and(|up| {
+                        up.linked.get(parent.exit as usize).is_some_and(|id| id.get() == trace.id)
+                    }) {
+                        self.unlink_side(&trace, false);
+                    }
+                } else {
+                    self.retire(&trace, Abort("its call now has a trace to link to"), false);
+                }
             }
         }
     }
@@ -3961,10 +3992,16 @@ impl Engine {
         let knobs = self.options.knobs;
         let looping = trace.kind == AnchorKind::Loop && trace.tail.get().is_none();
         let before = u64::from(trace.work_before(resume));
+        let linked_loop = trace.kind == AnchorKind::Loop && trace.self_link.get() && !looping;
         let work = if looping {
             iterations.map(|n| {
                 before.saturating_add(n.saturating_mul(u64::from(trace.work_before(None))) / 2)
             })
+        } else if linked_loop && let Some(n) = iterations {
+            // A bound call can close the loop through a callee entry and a return
+            // continuation rather than a local LOOP. Credit only *measured* additional
+            // passes, not the (unknown) work in the linked traces.
+            Some(before.saturating_add(n.saturating_sub(1).saturating_mul(u64::from(trace.work_before(None)))))
         } else {
             Some(before)
         };
@@ -4000,7 +4037,7 @@ impl Engine {
         trace.window.set((spent, saved));
         // Function and continuation traces get a longer first window: they pay off only once
         // their call, return and continuation links form, which takes a while.
-        let window = if trace.kind == AnchorKind::Loop || trace.parent.is_some() {
+        let window = if (trace.kind == AnchorKind::Loop && !linked_loop) || trace.parent.is_some() {
             SHORT_RUN_MIN_ENTRIES
         } else {
             LINKED_RUN_MIN_ENTRIES

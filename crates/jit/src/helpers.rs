@@ -56,7 +56,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = CAPTURE_FUNCTION.0 as usize + 1;
+const CORE_COUNT: usize = TRACE_NATIVE_DIRECT.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -654,6 +654,9 @@ pub const STR_UTF8_LEN: CallId = CallId(139);
 pub const NEW_CELL: CallId = CallId(140);
 /// Creates a function with the supplied closure tuple in its parent's environment.
 pub const CAPTURE_FUNCTION: CallId = CallId(141);
+/// A guarded native definition's checked trace body, with a known receiver and positional
+/// arity (at most two). Like `TRACE_NATIVE`, may decline before any visible effect.
+pub const TRACE_NATIVE_DIRECT: CallId = CallId(142);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -1912,6 +1915,13 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
         ),
         entry("new_cell", new_cell as *const () as usize, &[TH, VL], IrType::VAL, Effects::ALLOC),
         entry("capture_function", capture_function as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+        entry(
+            "trace_native_direct",
+            trace_native_direct as *const () as usize,
+            &[TH, ArgKind::Ptr, VL, ArgKind::I64, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
     ]
 }
 
@@ -2751,6 +2761,30 @@ unsafe extern "C" fn trace_native(
         _ => None,
     };
     result.map_or(Value::MISSING.to_bits(), to_abi)
+}
+
+/// [`TRACE_NATIVE_DIRECT`].
+///
+/// # Safety
+/// As [`trace_native`]. `def` is a static definition pinned by a callee/slot and definition
+/// guard; `receiver` fits it and `count` is the number of actual arguments (0..=2).
+unsafe extern "C" fn trace_native_direct(
+    th: *mut Thread,
+    def: *const MethodDef,
+    receiver: Value,
+    count: usize,
+    a0: Value,
+    a1: Value,
+) -> u64 {
+    // SAFETY: the running thread and the static definition are guaranteed by the call site.
+    let (rt, def) = unsafe { (runtime(th), &*def) };
+    if tool_active(rt) {
+        return Value::MISSING.to_bits();
+    }
+    let args = [a0, a1];
+    def.trace
+        .and_then(|body| body(rt, receiver, &args[..count], Value::NONE))
+        .map_or(Value::MISSING.to_bits(), to_abi)
 }
 
 /// [`TRACE_FOREIGN`].
@@ -4805,6 +4839,9 @@ mod tests {
             (STR_EQ_SLICE, "str_eq_slice"),
             (STR_SPLIT_JOIN, "str_split_join"),
             (STR_UTF8_LEN, "str_utf8_len"),
+            (NEW_CELL, "new_cell"),
+            (CAPTURE_FUNCTION, "capture_function"),
+            (TRACE_NATIVE_DIRECT, "trace_native_direct"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

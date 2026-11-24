@@ -736,24 +736,20 @@ pub(super) fn may_trace_native(rec: &Recorder, callee: Value) -> bool {
     has_trace_body(callee) && site_allows_native(rec)
 }
 
-/// The site half of [`may_trace_native`]. A subscript side entry may try a native missing
-/// hook: the parent's ordinary dict probe can exit here before any native call. Do not
-/// try it again at the start of a side trace grown from another side trace.
+/// Only a decline of the native itself trains the site away from its checked trace body.
+/// A different guard at the same bytecode (callee, receiver, dict probe, etc.) is not
+/// evidence that the new operands need interpreter dispatch.
 fn site_allows_native(rec: &Recorder) -> bool {
     let site = rec.code.at(rec.pc).addr();
-    if rec.side && rec.count <= 1 {
-        let first_missing_hook = super::decode(rec.code, rec.pc)
-            .is_some_and(|insn| matches!(insn.op, Op::GET_ITEM | Op::GET_ITEM_K))
-            && rec.start.parent.is_some_and(|parent| {
-                // SAFETY: the recording's running thread has its engine registered.
-                unsafe { super::Engine::of(vm::VmThread::from_thread(rec.st.th)) }
-                    .and_then(|engine| engine.trace(parent.trace))
-                    .is_some_and(|trace| trace.parent.is_none())
-            });
-        if !first_missing_hook {
-            rec.refused_natives.borrow_mut().insert(site);
-            return false;
-        }
+    if rec.side && rec.count <= 1 && rec.start.parent.is_some_and(|parent| {
+        // SAFETY: the recording's running thread has its engine registered.
+        unsafe { super::Engine::of(vm::VmThread::from_thread(rec.st.th)) }
+            .and_then(|engine| engine.trace(parent.trace))
+            .is_some_and(|trace| trace.snapshots.get(parent.exit as usize)
+                .is_some_and(|snap| snap.declined && snap.pc == rec.pc))
+    }) {
+        rec.refused_natives.borrow_mut().insert(site);
+        return false;
     }
     !rec.refused_natives.borrow().contains(&site)
 }
@@ -783,8 +779,44 @@ fn native_window(
     window[..args.len()].copy_from_slice(args);
     let [a0, a1, a2] = window;
     let result = helpers::call(rec, id, &[callee, names, a0, a1, a2])?;
-    rec.guard(IrOp::NE, result, missing)?;
+    rec.guard_accepted(result)?;
     Ok(result)
+}
+
+/// Call a definition fixed by guards, with its already-bound receiver. There are no keyword
+/// names, descriptor lookup, owner check or argument-window scan left for the helper.
+fn direct_native(
+    rec: &mut Recorder,
+    def: &'static objects::MethodDef,
+    receiver: IrRef,
+    args: &[IrRef],
+) -> RecResult<IrRef> {
+    let address = access::kptr(rec, core::ptr::from_ref(def).addr())?;
+    let count = ki64(rec, args.len() as i64)?;
+    let [a0, a1] = core::array::from_fn(|i| args.get(i).copied().unwrap_or(IrRef::NONE));
+    let result = helpers::call(rec, helpers::TRACE_NATIVE_DIRECT, &[address, receiver, count, a0, a1])?;
+    rec.guard_accepted(result)?;
+    Ok(result)
+}
+
+/// A native slot fixed by a guard on `object`'s type version, `args[0]` the guarded receiver.
+pub(super) fn trace_slot(
+    rec: &mut Recorder,
+    slot: Value,
+    object: Value,
+    args: &[IrRef],
+) -> RecResult<IrRef> {
+    let callee = rec.kobj(slot)?;
+    if let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(slot)
+        && def.trace.is_some()
+        && descr::receiver_fits(runtime(rec).type_of(object), owner)
+        && let [receiver, rest @ ..] = args
+        && rest.len() <= 2
+    {
+        guard_definition(rec, callee, def)?;
+        return direct_native(rec, def, *receiver, rest);
+    }
+    trace_native(rec, callee, IrRef::NONE, args)
 }
 
 /// The `__len__` slot wrapper of `value`'s type when `len(value)` and the value's truth run
@@ -867,6 +899,22 @@ fn trace_call(
     };
     if slots.len() > 3 || !site_allows_native(rec) || trace_declines(rec, callee, &slots, names) {
         return Ok(false);
+    }
+    if id == helpers::TRACE_NATIVE && names.is_none() && slots.len() <= 2
+        && let Some(NativeEntry::Bound { def, bound }) = descr::native_entry(callee)
+        && Gc::<Module>::downcast(bound).is_some()
+        && helpers::plan_sink(callee, names).is_none()
+    {
+        guard_target(rec, callee_slot, callee, def)?;
+        let receiver = rec.constant(bound)?;
+        let count = slots.len();
+        let mut args = [IrRef::NONE; 2];
+        for (arg, slot) in args.iter_mut().zip(slots) {
+            *arg = value_ref(rec, slot)?;
+        }
+        let result = direct_native(rec, def, receiver, &args[..count])?;
+        rec.set(insn.a, result);
+        return Ok(true);
     }
     let direct = if id == helpers::TRACE_FOREIGN {
         direct_site(rec, callee, &slots, names)
@@ -2825,6 +2873,10 @@ fn native_call(
 fn guard_target(rec: &mut Recorder, slot: usize, callee: Value, def: &objects::MethodDef) -> RecResult<()> {
     let target = value_ref(rec, slot)?;
     let function = guard_identity(rec, target, callee)?;
+    guard_definition(rec, function, def)
+}
+
+fn guard_definition(rec: &mut Recorder, function: IrRef, def: &objects::MethodDef) -> RecResult<()> {
     let current = rec.emit(IrOp::FLOAD, IrType::PTR, function.0, Field::NativeDef as u16)?;
     let expected = access::kptr(rec, core::ptr::from_ref(def).addr())?;
     rec.guard(IrOp::EQ, current, expected)

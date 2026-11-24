@@ -2523,9 +2523,8 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             && let Some(receiver) = heap_ref(rec, insn.b)?
         {
             guard_type_version(rec, receiver, ty.version.get())?;
-            let getter = rec.kobj(getter)?;
             let key = key_operand(rec, insn, key, constant)?;
-            let item = calls::trace_native(rec, getter, IrRef::NONE, &[receiver, key])?;
+            let item = calls::trace_slot(rec, getter, object, &[receiver, key])?;
             rec.set(insn.a, item);
             return Ok(());
         }
@@ -2630,7 +2629,7 @@ fn increment_item(
     let mode = kval(rec, helpers::TRACE_NATIVE_DICT_INCREMENT)?;
     let missing = kval(rec, Value::MISSING)?;
     let value = helpers::call(rec, helpers::TRACE_NATIVE, &[hook, mode, receiver, key, missing])?;
-    rec.guard(IrOp::NE, value, missing)?;
+    rec.guard_accepted(value)?;
     let value = rec.emit(IrOp::UNBOX, IrType::INT.guarded(), value.0, 0)?;
     rec.set(add.a, value);
     rec.dict_increment = Some((add.pc, store.pc, store.next));
@@ -2877,6 +2876,25 @@ fn dict_probe(
     forbidden: u8,
     kind: DictProbeKind,
 ) -> RecResult<Option<DictProbe>> {
+    emit_dict_probe(rec, dict, receiver, key, forbidden, kind, |rec| match slot {
+        Some(slot) if key.is_bigint() => rec.get_val(slot),
+        Some(slot) => rec.get(slot),
+        None => rec.constant(key),
+    })
+}
+
+/// `key_ref` is evaluated only if the recorded table supports an identity probe. For a
+/// heap int keep its original boxed word: equality of two *different* ints with the same
+/// hash cannot be decided by identity and must exit before any write.
+fn emit_dict_probe(
+    rec: &mut Recorder,
+    dict: Gc<Dict>,
+    receiver: IrRef,
+    key: Value,
+    forbidden: u8,
+    kind: DictProbeKind,
+    key_ref: impl FnOnce(&mut Recorder) -> RecResult<IrRef>,
+) -> RecResult<Option<DictProbe>> {
     let compact_miss = kind == DictProbeKind::Absent && dict.shape.get() != 0;
     let table = if compact_miss {
         dict::inline_key_owner(dict).and_then(dict::frozen_storage).expect("compact literal template")
@@ -2893,11 +2911,14 @@ fn dict_probe(
     else {
         return Ok(None);
     };
-    let key_ref = if let Some(slot) = slot {
-        rec.get(slot)?
-    } else {
-        rec.constant(key)?
-    };
+    if key.is_bigint() && Gc::<objects::int::BigInt>::exact(key).and_then(|key| key.inline()).is_none() {
+        return Ok(None);
+    }
+    let key_ref = key_ref(rec)?;
+    if key.is_bigint() && rec.ty(key_ref).base() == IrType::I64 && kind != DictProbeKind::Absent {
+        // Re-boxing this SSA word cannot reproduce a stored heap key's identity.
+        return Ok(None);
+    }
     let minus_one = ki64(rec, -1)?;
     let hash = if key.is_int() {
         rec.emit(
@@ -2906,10 +2927,28 @@ fn dict_probe(
             key_ref.0,
             conv_mode(IrType::INT, IrType::I64),
         )?
+    } else if key.is_bigint() {
+        let sign_bit = ki64(rec, 63)?;
+        let (raw, sign) = if rec.ty(key_ref).base() == IrType::I64 {
+            (key_ref, rec.emit(IrOp::BSAR, IrType::I64, key_ref.0, sign_bit.0)?)
+        } else {
+            let object = slice_typed(rec, key_ref, IrType::BIGINT)?;
+            let [low, high] = inline_int_words(rec, object)?;
+            let sign = rec.emit(IrOp::BSAR, IrType::I64, low.0, sign_bit.0)?;
+            rec.guard(IrOp::EQ, high, sign)?;
+            (low, sign)
+        };
+        let hash = wide_key_hash(rec, raw, sign)?;
+        if objects::int::to_i64(key).is_some_and(|n| n % objects::hashing::MODULUS == -1) {
+            rec.guard(IrOp::EQ, hash, minus_one)?;
+            ki64(rec, -2)?
+        } else {
+            hash
+        }
     } else {
         rec.emit(IrOp::FLOAD, IrType::I64, key_ref.0, Field::StrHash as u16)?
     };
-    // An uncached string or int(-1), whose hash must be remapped, takes the slow path.
+    // An uncached string or an unexpected reserved hash takes the slow path.
     rec.guard(IrOp::NE, hash, minus_one)?;
     let receiver = if compact_miss {
         // A nonzero shape guarantees an embedded, exact-string key table on the owner.
@@ -2935,7 +2974,14 @@ fn dict_probe(
     rec.guard(IrOp::UGT, slots, lower)?;
     let one = ki64(rec, 1)?;
     let mask = rec.emit(IrOp::SUB, IrType::I64, slots.0, one.0)?;
-    let boxed = rec.boxed(key_ref)?;
+    let boxed = if kind == DictProbeKind::Absent && rec.ty(key_ref).base() == IrType::I64 {
+        // On a miss probe *any* equal hash must exit, whether or not the keys are
+        // identical. No live entry holds MISSING, so the hash check decides it without
+        // allocating a temporary BigInt for the identity check.
+        kval(rec, Value::MISSING)?
+    } else {
+        rec.boxed(key_ref)?
+    };
     let flags = ir_ok(rec.ir().k32(IrType::U32, layout.bits()))?;
     let entries = rec.emit(
         IrOp::FLOAD,
@@ -2963,6 +3009,25 @@ fn dict_probe(
         layout,
         value: previous,
     }))
+}
+
+/// CPython's signed reduction by 2**61 - 1 before the reserved -1 remapping. The first
+/// fold is at most modulus + 3, so the carry of `fold + 1` supplies the final subtraction:
+/// `(fold + carry) & modulus`. No integer division or sign-dependent guard.
+fn wide_key_hash(rec: &mut Recorder, raw: IrRef, sign: IrRef) -> RecResult<IrRef> {
+    let mask = ki64(rec, objects::hashing::MODULUS)?;
+    let digits = ki64(rec, 61)?;
+    let one = ki64(rec, 1)?;
+    let mag = rec.emit(IrOp::ABS, IrType::I64, raw.0, 0)?;
+    let low = rec.emit(IrOp::BAND, IrType::I64, mag.0, mask.0)?;
+    let high = rec.emit(IrOp::BSHR, IrType::I64, mag.0, digits.0)?;
+    let fold = rec.emit(IrOp::ADD, IrType::I64, low.0, high.0)?;
+    let next = rec.emit(IrOp::ADD, IrType::I64, fold.0, one.0)?;
+    let carry = rec.emit(IrOp::BSHR, IrType::I64, next.0, digits.0)?;
+    let adjusted = rec.emit(IrOp::ADD, IrType::I64, fold.0, carry.0)?;
+    let residue = rec.emit(IrOp::BAND, IrType::I64, adjusted.0, mask.0)?;
+    let signed = rec.emit(IrOp::BXOR, IrType::I64, residue.0, sign.0)?;
+    rec.emit(IrOp::SUB, IrType::I64, signed.0, sign.0)
 }
 
 fn dict_entry_word(rec: &mut Recorder, entry: IrRef, layout: DictProbeLayout) -> RecResult<IrRef> {
@@ -3106,10 +3171,9 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             && let Some(receiver) = heap_ref(rec, insn.b)?
         {
             guard_type_version(rec, receiver, ty.version.get())?;
-            let setter = rec.kobj(setter)?;
             let key = key_operand(rec, insn, key, constant)?;
             let value = value_ref(rec, insn.a)?;
-            calls::trace_native(rec, setter, IrRef::NONE, &[receiver, key, value])?;
+            calls::trace_slot(rec, setter, object, &[receiver, key, value])?;
             return Ok(());
         }
         return generic::callg(rec, insn);
@@ -4267,6 +4331,14 @@ pub(super) fn membership(
     found: bool,
 ) -> RecResult<()> {
     let rt = runtime(rec);
+    if key.is_bigint() && rec.ty(container).base() == IrType::DICT
+        && let Some(dict) = Gc::<Dict>::exact(value)
+    {
+        let kind = if found { DictProbeKind::Entry } else { DictProbeKind::Absent };
+        if emit_dict_probe(rec, dict, container, key, 0, kind, |_| Ok(item))?.is_some() {
+            return Ok(());
+        }
+    }
     let set_type = [BuiltinType::Set, BuiltinType::FrozenSet]
         .into_iter()
         .find(|&ty| rt.is_exact(value, ty))
@@ -5741,6 +5813,17 @@ pub(super) fn box_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
 // ---------------------------------------------------------------------------------------
 // Wide loads (WideInt).
 
+/// The signed 128-bit payload of a typed exact Python BigInt, guarded to its inline
+/// representation. Reading the fields keeps the original box available to identity probes
+/// and lets a fresh integer's initializing stores forward without materialization.
+pub(super) fn inline_int_words(rec: &mut Recorder, object: IrRef) -> RecResult<[IrRef; 2]> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+    let inline = k32(rec, 0)?;
+    rec.guard(IrOp::EQ, aux, inline)?;
+    Ok([
+        rec.emit(IrOp::FLOAD, IrType::I64, object.0, Field::IntLow as u16)?,
+        rec.emit(IrOp::FLOAD, IrType::I64, object.0, Field::IntHigh as u16)?,
+    ])
 }
 
 /// The exact signed 64-bit integer in `r`, without changing the original slot.
