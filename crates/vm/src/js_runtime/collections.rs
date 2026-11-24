@@ -93,6 +93,8 @@ fn make_private_type(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Gc<Type>> {
         methods: if tag.is_some() { ITERATOR_METHODS } else { &[] },
     }, &[base])?;
     if let Some(tag) = tag {
+        use super::iterators::NativeKind;
+        (if core::ptr::eq(key, &MAP_ITERATOR_TYPE) { NativeKind::Map } else { NativeKind::Set }).mark(ty);
         ty.iternext.set(Some(iterator_step as IterNextFn));
         super::iterators::install_iterator_symbols(rt, ty, tag)?;
     }
@@ -182,19 +184,12 @@ fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// Iterates an iterable, feeding each item to `each`.
-fn for_each_item(rt: &mut Rt, iterable: Value, mut each: impl FnMut(&mut Rt, Value) -> PyResult<()>) -> PyResult<()> {
+fn for_each_item(rt: &mut Rt, iterable: Value, each: impl FnMut(&mut Rt, Value) -> PyResult<()>) -> PyResult<()> {
     if iterable.is_none() || iterable.is_undefined() {
         return Ok(());
     }
     let method = super::control::iterator_property(rt, iterable)?;
-    if method.is_some() || iterable.is_list() || iterable.is_str() {
-        return super::control::for_each_value(rt, iterable, method, each);
-    }
-    let iterator = container::iter(rt, iterable)?;
-    while let Some(item) = container::next(rt, iterator)? {
-        each(rt, item)?;
-    }
-    Ok(())
+    super::control::for_each_value(rt, iterable, method, each)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -532,18 +527,6 @@ pub(super) static ITERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("next", NativeFn::JsNoArgs(iterator_next)),
 ];
 
-/// Whether Get(iterator, "next") still binds our native body to this exact iterator.
-pub(super) fn builtin_next(rt: &Rt, iterator: Value, next_name: Value) -> bool {
-    if !is_iterator(rt, iterator) { return false }
-    let ty = rt.type_of(iterator);
-    let Some(Some(next)) = dict::lookup_fast(rt, super::type_namespace(ty), next_name) else { return false };
-    rt.is_exact(next, BuiltinType::MethodDescriptor)
-        && Gc::<objects::descr::NativeFunction>::downcast(next).is_some_and(|descriptor| {
-            descriptor.owner() == Some(ty) && ITERATOR_METHODS.iter().any(|def| {
-                def.name == "next" && core::ptr::eq(def, descriptor.def())
-            })
-        })
-}
 
 pub(super) fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Value> {
     let target = storage(rt, this)?;

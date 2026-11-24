@@ -5009,7 +5009,7 @@ pub(super) fn list_extend(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let source = rec.value(source_slot);
     let plain = rec.value(insn.a).is_kind(Kind::List)
         && (source.is_kind(Kind::List) || source.is_kind(Kind::Tuple));
-    if !plain {
+    if !plain || (source.is_list() && rec.code().has_flags(CodeFlags::JS)) {
         return generic::callg(rec, insn);
     }
     let target = rec.get(insn.a)?;

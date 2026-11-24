@@ -556,6 +556,9 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         }
         return native_entry(rt, object, name, Some(map), true, op != Op::JS_SET_PROP);
     }
+    // A branded iterator's inherited members come from a mutable JS prototype,
+    // not the immutable type which implements its step.
+    if js_runtime::has_native_iterator_prototype(rt, object) { return None; }
     if js_runtime::uses_instance_descriptors(rt, object) { return None; }
     if let Some(map) = Gc::<Dict>::downcast(object) {
         if object.is_dict() && dict::learn_plain_table(rt, map)

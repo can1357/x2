@@ -29,7 +29,7 @@ use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
     ErrArg, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Rt, TypeFlags,
-    attribute, call, container, descr, instance, mro, repr, typeops,
+    attribute, call, descr, instance, mro, repr, typeops,
 };
 
 use super::asyncfn::{self, StepInput};
@@ -1462,18 +1462,19 @@ fn for_each_item(
     mut each: impl FnMut(&mut VmThread, Value) -> PyResult<()>,
 ) -> PyResult<()> {
     let plain_object = Gc::<Dict>::downcast(iterable).is_some();
-    if (!iterable.is_heap() && !iterable.is_str()) || plain_object {
+    let method = if iterable.is_none() || iterable.is_undefined() {
+        None
+    } else {
+        super::control::iterator_property(&mut vm.rt, iterable)?
+    };
+    if method.is_none() && ((!iterable.is_heap() && !iterable.is_str()) || plain_object) {
         let text = if plain_object { "object".to_owned() } else { shown(&mut vm.rt, iterable) };
         return Err(type_error(
             &mut vm.rt,
             format_args!("{text} is not iterable (cannot read property Symbol(Symbol.iterator))"),
         ));
     }
-    let iterator = container::iter(&mut vm.rt, iterable)?;
-    while let Some(entry) = container::next(&mut vm.rt, iterator)? {
-        each(vm, entry)?;
-    }
-    Ok(())
+    super::control::for_each_value(&mut vm.rt, iterable, method, |rt, item| each(vm_of(rt), item))
 }
 
 /// `C.resolve` for a non-`%Promise%` constructor (looked up once, as the spec does).

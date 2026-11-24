@@ -323,6 +323,22 @@ pub(super) fn create(rt: &mut Rt, proto: Value) -> PyResult<Value> {
     new_proto_dict_rt(rt, proto)
 }
 
+// Ordinary prototype links do not invoke guest traps. A proxy/exotic prototype
+// ends this cycle check; its internal [[GetPrototypeOf]] is not queried.
+fn ordinary_chain_accepts(rt: &Rt, object: Value, mut next: Value) -> bool {
+    for _ in 0..MAX_CHAIN {
+        if next == object { return false; }
+        if let Some(map) = Gc::<Dict>::downcast(next) {
+            next = prototype_or_default(rt, map);
+        } else if super::iterators::native_kind(rt, next).is_some() {
+            next = super::iterators::instance_proto(rt, next).expect("native iterator prototype");
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// `[[SetPrototypeOf]]`. A `JsProtoDict` keeps its representation: its field is what the
 /// compiled prototype-link guard compares. Exact dicts record an override in metadata,
 /// which excludes them from native shape routes.
@@ -347,16 +363,8 @@ pub(super) fn try_set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> 
     if target.value(rt) == default || !extensible(rt, target) {
         return Ok(Err("Object is not extensible"));
     }
-    let mut next = value;
     let target_value = target.value(rt);
-    for _ in 0..MAX_CHAIN {
-        let Some(object) = Gc::<Dict>::downcast(next) else { break };
-        if next == target_value {
-            return Ok(Err("Cyclic __proto__ value"));
-        }
-        let Some(proto) = prototype(rt, object) else { break };
-        next = proto;
-    }
+    if !ordinary_chain_accepts(rt, target_value, value) { return Ok(Err("Cyclic __proto__ value")); }
     if is_proto_dict(rt, target_value) {
         instance::set_field(rt, target_value, PROTO_FIELD, value);
         return Ok(Ok(()));
@@ -469,6 +477,14 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
 /// A class instance changes class when `proto` is another class's prototype and both lay
 /// out their instances alike.
 pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResult<Outcome> {
+    if super::iterators::native_kind(rt, object).is_some() {
+        if object_prototype(rt, object)? == proto { return Ok(Ok(())); }
+        let storage = super::native_expando::materialize(rt, object)?.expect("enrolled native iterator");
+        if !extensible(rt, storage) { return Ok(Err("Object is not extensible")); }
+        if !ordinary_chain_accepts(rt, object, proto) { return Ok(Err("Cyclic __proto__ value")); }
+        override_prototype(rt, storage, proto)?;
+        return Ok(Ok(()));
+    }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
         return try_set_prototype(rt, storage, proto);
     }

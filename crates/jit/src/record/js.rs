@@ -1140,6 +1140,7 @@ fn is_length(name: Gc<Str>) -> bool {
 /// generic step looks it up.
 fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
     object.is_heap()
+        && !js_runtime::has_native_iterator_prototype(access::runtime(rec), object)
         && !is_native_function(object)
         && !object.is_str()
         && !object.is_bigint()

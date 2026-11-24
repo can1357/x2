@@ -1,25 +1,24 @@
 //! The JavaScript iteration protocol on top of the VM's Python iterators.
 //!
-//! `for…of`, spread and destructuring in JS code take their iterator from [`get_iter`]
-//! (`GetIterator(value, sync)`) and step it with the VM's ordinary Python iteration, so the
-//! native fast paths stay in charge wherever they apply:
+//! [`get_iter`] acquires a synchronous iterator for `yield*`, async-from-sync and `GET_ITER`.
+//! The scoped `for…of`, spread and destructuring paths in `control` use the same public
+//! lookups, with specialized records for native steps:
 //!
-//! - exact lists and strings, tuples and generators are iterated by [`container::iter`]
-//!   without consulting `Symbol.iterator`;
-//! - anything else calls its `[Symbol.iterator]()`. A generator or a Python iterator it
+//! - Python tuples and Python generators are iterated by [`container::iter`];
+//! - JS iterables call their `[Symbol.iterator]()`. A Python iterator it
 //!   returns is used as is; any other object is wrapped in a [`JS_ITERATOR_RECORD_TYPE`]
 //!   instance, the spec's iterator record: the `next` method is read once, each step calls it
 //!   on the iterator and checks the `{ value, done }` result (an object, `done` read before
 //!   `value`);
 //! - a value without `Symbol.iterator` is iterated the Python way only when its type defines
-//!   `__iter__` (`Map`, `Set`, typed arrays, Python objects); a plain JS object (a dict) is
+//!   `__iter__` and the value is a Python interop object; a plain JS object (a dict) is
 //!   not iterable, never an iterable of its keys.
 //!
 //! `JsCloseIterator(iterator, pending, async)` is `IteratorClose`/`AsyncIteratorClose` for
 //! those iterators: a record calls its iterator's `return()` (looked up when closing), a sync
 //! generator is closed natively, a Python async generator gets `aclose()`, the `for await`
-//! adapter over a sync iterator closes that iterator, and the native Python iterators (list,
-//! string, `Map` iterators, …) have nothing to close. `pending` is the exception the loop
+//! adapter over a sync iterator closes that iterator, and native Python slot iterators
+//! have nothing to close. `pending` is the exception the loop
 //! exits with (`undefined` for a normal, `break` or `return` exit; a generator's
 //! `GeneratorExit` and an async generator's `JsReturnSignal` count as returns). Under a
 //! pending throw, close errors are dropped (the caller re-raises `pending`) unless they are
@@ -28,10 +27,17 @@
 //! compiled `await` whenever there is a close to await, registered through the original
 //! `Promise.prototype.then`.
 
+mod native_proto;
+pub(super) use native_proto::{NativeKind, native_kind, next_name};
+
+/// Whether this value uses one of the mutable intrinsic iterator prototypes,
+/// not the attributes of its immutable Python storage type.
+pub fn has_native_iterator_prototype(rt: &Rt, value: Value) -> bool {
+    native_kind(rt, value).is_some()
+}
+
 use abi::Value;
 use objects::dict::{self, Dict};
-use objects::list::List;
-use objects::string::Str;
 use objects::typeobj::IterNextFn;
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, attribute,
@@ -72,6 +78,7 @@ const RECORD_FIELDS: u16 = 3;
 /// Propagates type-creation and allocation failures.
 pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     install_prototypes(vm, globals)?;
+    native_proto::install(vm)?;
     let base = vm.rt.ty(BuiltinType::Object);
     let mut layout = base.layout();
     layout.fields += RECORD_FIELDS;
@@ -231,9 +238,9 @@ fn dispose_async_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     }
 }
 
-/// Gives the native iterator class `ty` (its own prototype, like the other native classes)
-/// its `Symbol.toStringTag` `tag` and, when it defines `__iter__` (the iterator itself), that
-/// method as `Symbol.iterator`. Runs once the well-known symbols exist.
+/// Keeps the legacy symbol aliases on the native storage type for Python interop.
+/// The ECMAScript iterator instance's own and inherited properties are resolved
+/// separately through the mutable intrinsic prototype (`native_proto`).
 ///
 /// # Errors
 /// Propagates allocation failures.
@@ -263,6 +270,9 @@ pub(super) fn generator_proto(rt: &Rt, asynchronous: bool) -> Value {
 
 /// The JS prototype of a generator instance; Python generator APIs remain untouched.
 pub(super) fn instance_proto(rt: &Rt, value: Value) -> Option<Value> {
+    if let Some(kind) = native_kind(rt, value) {
+        return Some(native_proto::prototype_for(rt, kind, value));
+    }
     if is_js_instance(rt, value, &JS_ASYNC_GENERATOR_TYPE) {
         return Some(generator_proto(rt, true));
     }
@@ -282,24 +292,21 @@ pub(super) fn instance_proto(rt: &Rt, value: Value) -> Option<Value> {
 /// `TypeError` when `value` is not iterable, its `Symbol.iterator` is not a function or
 /// returns a non-object; propagates the errors of the lookup and the call.
 pub(crate) fn get_iter(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    if Gc::<List>::exact(value).is_some()
-        || Gc::<Str>::exact(value).is_some()
-        || value.is_tuple()
-        || is_generator(value)
-    {
+    if value.is_tuple() || python_generator(value) {
         return container::iter(rt, value);
     }
     if value.is_none() || value.is_undefined() {
         return Err(not_iterable(rt, value));
     }
-    let key = symbols::iterator(rt, false);
-    let method = get_prop(rt, value, key)?;
-    if method.is_undefined() || method.is_none() {
-        if python_iterable(rt, value) {
+    let method = super::control::iterator_property(rt, value)?;
+    let Some(method) = method.filter(|m| !m.is_undefined() && !m.is_none()) else {
+        if method.is_none() && super::control::python_iteration_fallback(rt, value)
+            && python_iterable(rt, value)
+        {
             return container::iter(rt, value);
         }
         return Err(not_iterable(rt, value));
-    }
+    };
     if !is_callable(rt, method) {
         return Err(type_error(rt, "Symbol.iterator is not a function"));
     }
@@ -309,30 +316,7 @@ pub(crate) fn get_iter(rt: &mut Rt, value: Value) -> PyResult<Value> {
 
 /// Acquires the `yield*` delegate, respecting overridden `@@iterator` and `next`.
 pub(super) fn yield_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    let key = symbols::iterator(rt, false);
-    let method = get_prop(rt, value, key)?;
-    if method.is_none() || method.is_undefined() {
-        if python_iterable(rt, value) {
-            return container::iter(rt, value);
-        }
-        return Err(not_iterable(rt, value));
-    }
-    if !is_callable(rt, method) {
-        return Err(type_error(rt, "Symbol.iterator is not a function"));
-    }
-    let iterator = call_this(rt, method, value, &[])?;
-    if !is_js_object(iterator) {
-        return Err(type_error(rt, "Result of the Symbol.iterator method is not an object"));
-    }
-    abi::rooted(rt, 1, |rt, roots| {
-        roots.set(0, iterator);
-        let key = name(rt, "next")?;
-        let next = get_prop(rt, iterator, key)?;
-        if !is_callable(rt, next) {
-            return Err(type_error(rt, "iterator.next is not a function"));
-        }
-        make_record(rt, iterator, next)
-    })
+    get_iter(rt, value)
 }
 
 /// The iterator the VM steps for the result of a `[Symbol.iterator]()` call.
@@ -343,12 +327,16 @@ fn open(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
             "Result of the Symbol.iterator method is not an object",
         ));
     }
-    if is_generator(iterator) || python_iterator(rt, iterator) {
+    if native_kind(rt, iterator).is_none() && (!is_generator(iterator) || python_generator(iterator))
+        && python_iterator(rt, iterator)
+    {
         return Ok(iterator);
     }
-    let key = name(rt, "next")?;
-    let next = get_prop(rt, iterator, key)?;
-    make_record(rt, iterator, next)
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, iterator);
+        let next = get_prop(rt, iterator, next_name(rt))?;
+        make_record(rt, iterator, next)
+    })
 }
 
 fn make_record(rt: &mut Rt, iterator: Value, next: Value) -> PyResult<Value> {
@@ -367,6 +355,11 @@ fn make_record(rt: &mut Rt, iterator: Value, next: Value) -> PyResult<Value> {
 /// Whether `value` is a sync generator (JS or Python), iterated and closed natively.
 fn is_generator(value: Value) -> bool {
     AnyGen::downcast(value).is_some_and(|g| g.kind() == GenKind::Generator)
+}
+
+fn python_generator(value: Value) -> bool {
+    AnyGen::downcast(value).is_some_and(|g| g.kind() == GenKind::Generator
+        && !g.func().code().has_flags(compiler::CodeFlags::JS))
 }
 
 /// Whether `value` is a Python iterator (a native `__next__`), stepped as is.

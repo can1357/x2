@@ -61,6 +61,30 @@ static PROGRAM_TYPE: TypeKey = TypeKey::new("js.RegExpProgram");
 
 static STREAM_TYPE: TypeKey = TypeKey::new("js.RegExpStream");
 
+static MATCH_ITERATOR_TYPE: TypeKey = TypeKey::new("js.RegExpStringIterator");
+
+struct MatchIterator {
+    matcher: Value,
+    subject: Value,
+    flags: Flags,
+    done: Cell<bool>,
+    // Only a four-byte VM string needs a UTF-16 copy. Build it on the first native exec
+    // and reuse it: a fresh conversion per match would make an astral subject quadratic.
+    wide_units: OnceCell<Vec<u16>>,
+}
+
+// SAFETY: the two immutable Value fields are the only GC edges.
+unsafe impl NativeObject for MatchIterator {
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        tracer.value(self.matcher);
+        tracer.value(self.subject);
+    }
+
+    fn external_bytes(&self) -> usize {
+        self.wide_units.get().map_or(0, |units| units.capacity() * size_of::<u16>())
+    }
+}
+
 struct Stream {
     state: RefCell<regex::RegexStream>,
     unicode: bool,
@@ -417,6 +441,13 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         &[base],
     )?;
     vm.register_type(&STREAM_TYPE, stream);
+    let iter = super::native_expando::new_type(&mut vm.rt, &typeops::StaticTypeSpec {
+        name: "RegExpStringIterator", module: "js", doc: None, layout: native::layout(0),
+        flags: TypeFlags::NONE, methods: &[],
+    }, &[base])?;
+    super::iterators::NativeKind::RegExp.mark(iter);
+    iter.iternext.set(Some(match_iterator_step));
+    vm.register_type(&MATCH_ITERATOR_TYPE, iter);
     Ok(())
 }
 
@@ -426,6 +457,11 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
 /// `SystemError` before [`install`].
 pub fn regexp_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
     registered(rt, &JS_REGEXP_TYPE)
+}
+
+/// Brand check for `%RegExpStringIteratorPrototype%.next`, independent of its prototype.
+pub(super) fn is_match_iterator(rt: &Rt, value: Value) -> bool {
+    value.is_obj() && type_rt(rt, &MATCH_ITERATOR_TYPE) == Some(rt.type_of(value))
 }
 
 /// Whether `value` is a JS `RegExp`.
@@ -470,18 +506,16 @@ fn with_subject<T>(
     rooted(rt, 1, |rt, roots| {
         roots.set(0, value);
         let text = Gc::<Str>::exact(value).expect("ToString returns a string");
-        if let Some(bytes) = string::narrow_units(&text) {
-            return f(rt, value, Input::Latin1(bytes));
-        }
-        let owned;
-        let units = if let Some(units) = string::ucs2_units(&text) {
-            units
-        } else {
-            owned = utf16_units(text);
-            &owned
-        };
-        f(rt, value, if unicode { Input::Utf16(units) } else { Input::Ucs2(units) })
+        f(rt, value, subject_input(&text, unicode, &OnceCell::new()))
     })
+}
+
+fn subject_input<'a>(text: &'a Gc<Str>, unicode: bool, wide: &'a OnceCell<Vec<u16>>) -> Input<'a> {
+    if let Some(bytes) = string::narrow_units(text) {
+        return Input::Latin1(bytes);
+    }
+    let units = string::ucs2_units(text).unwrap_or_else(|| wide.get_or_init(|| utf16_units(*text)));
+    if unicode { Input::Utf16(units) } else { Input::Ucs2(units) }
 }
 
 fn regexp_stream(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
@@ -888,16 +922,16 @@ impl Found {
 
 /// `RegExpBuiltinExec` on the subject's units.
 fn builtin_exec(rt: &mut Rt, re: Value, program: &Program, flags: Flags, units: Input<'_>) -> PyResult<Option<Found>> {
-    let global_or_sticky = flags.global || flags.sticky;
-    let mut start = last_index(rt, re)?;
-    if !global_or_sticky {
-        start = 0;
-    }
+    let start = last_index(rt, re)?;
+    let found = find_match(program, flags, units, start);
+    update_match_index(rt, re, flags, found.as_ref())?;
+    Ok(found)
+}
+
+fn find_match(program: &Program, flags: Flags, units: Input<'_>, start: usize) -> Option<Found> {
+    let mut start = if flags.global || flags.sticky { start } else { 0 };
     if start > units.len() {
-        if global_or_sticky {
-            set_last_index(rt, re, 0)?;
-        }
-        return Ok(None);
+        return None;
     }
     // In Unicode mode an index inside a surrogate pair names the pair's character.
     if flags.full_unicode()
@@ -908,17 +942,14 @@ fn builtin_exec(rt: &mut Rt, re: Value, program: &Program, flags: Flags, units: 
     {
         start -= 1;
     }
-    let Some(slots) = matcher::exec(program, units, start, flags.sticky) else {
-        if global_or_sticky {
-            set_last_index(rt, re, 0)?;
-        }
-        return Ok(None);
-    };
-    let found = Found { slots };
-    if global_or_sticky {
-        set_last_index(rt, re, found.end())?;
+    matcher::exec(program, units, start, flags.sticky).map(|slots| Found { slots })
+}
+
+fn update_match_index(rt: &mut Rt, re: Value, flags: Flags, found: Option<&Found>) -> PyResult<()> {
+    if flags.global || flags.sticky {
+        set_last_index(rt, re, found.map_or(0, Found::end))?;
     }
-    Ok(Some(found))
+    Ok(())
 }
 
 fn input_string(rt: &mut Rt, input: Input<'_>, start: usize, end: usize) -> PyResult<Value> {
@@ -1033,12 +1064,35 @@ fn index_pairs(rt: &mut Rt, program: &Program, found: &Found) -> PyResult<Value>
 
 fn regexp_exec(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (program, flags) = compiled(rt, this)?;
-    with_subject(rt, arg(args, 0), flags.full_unicode(), |rt, subject, units| {
-        match builtin_exec(rt, this, &program, flags, units)? {
-            Some(found) => match_array(rt, &program, flags, subject, units, &found),
-            None => Ok(Value::NONE),
-        }
+    let subject = js_to_string(rt, arg(args, 0))?;
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, subject);
+        let text = Gc::<Str>::exact(subject).expect("ToString returns a string");
+        exec_array(rt, this, &program, flags, text, &OnceCell::new(), None)
     })
+}
+
+/// The intrinsic exec, optionally reusing a match iterator's owned wide conversion.
+/// Finish lastIndex coercion before borrowing the string; reacquire its units after Set.
+fn exec_array(
+    rt: &mut Rt, re: Value, program: &Program, flags: Flags, text: Gc<Str>,
+    wide: &OnceCell<Vec<u16>>, owner: Option<&Value>,
+) -> PyResult<Value> {
+    let start = last_index(rt, re)?;
+    let was_wide = wide.get().is_some();
+    let found = find_match(program, flags, subject_input(&text, flags.full_unicode(), wide), start);
+    if !was_wide && wide.get().is_some() && let Some(owner) = owner {
+        native::sync_external::<MatchIterator>(rt, owner);
+    }
+    update_match_index(rt, re, flags, found.as_ref())?;
+    match found {
+        Some(found) => {
+            let subject = text.value(rt);
+            let units = subject_input(&text, flags.full_unicode(), wide);
+            match_array(rt, program, flags, subject, units, &found)
+        }
+        None => Ok(Value::NONE),
+    }
 }
 
 pub(super) fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -1179,37 +1233,94 @@ pub fn regexp_match(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Val
 /// # Errors
 /// `TypeError` for a non-global `RegExp`; `SyntaxError` for an invalid pattern.
 pub fn regexp_match_all(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Value> {
-    if is_regexp(rt, pattern) && !compiled(rt, pattern)?.1.global {
-        return Err(type_error(rt, "String.prototype.matchAll called with a non-global RegExp argument"));
-    }
     let re = coerce_regexp(rt, pattern, "g")?;
-    // Matching runs on a copy, as the specification's species construction does.
-    let flags = instance::field(rt, re, FLAGS);
-    let class = regexp_type(rt)?.value(rt);
-    let matcher_re = call::call(rt, class, &[re, flags], Value::NONE)?;
     rooted(rt, 3, |rt, roots| {
-        roots.set(0, matcher_re);
-        roots.set(1, re);
+        roots.set(0, re);
+        let program = instance::field(rt, re, PROGRAM);
+        let flags = native::get::<Compiled>(&program)
+            .ok_or_else(|| type_error(rt, "RegExp method called on an incompatible receiver"))?.flags;
+        if !flags.global {
+            return Err(type_error(rt, "String.prototype.matchAll called with a non-global RegExp argument"));
+        }
+        // Clone the matcher and snapshot ToLength(lastIndex) now, but don't run exec yet.
+        let class = regexp_type(rt)?.value(rt);
+        let flags_text = instance::field(rt, re, FLAGS);
+        roots.set(1, call::call(rt, class, &[re, flags_text], Value::NONE)?);
         let start = last_index(rt, re)?;
-        set_last_index(rt, matcher_re, start)?;
-        let (program, flags) = compiled(rt, matcher_re)?;
-        with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
-            let out = list::with_capacity(rt, 0)?;
-            roots.set(2, out.value(rt));
-            while let Some(found) = builtin_exec(rt, matcher_re, &program, flags, units)? {
-                if found.start() == found.end() {
-                    let next = units.advance_one(found.end(), units.len());
-                    set_last_index(rt, matcher_re, next)?;
-                }
-                let array = match_array(rt, &program, flags, subject, units, &found)?;
-                list::append(rt, out, array)?;
-                if !flags.global {
-                    break;
-                }
-            }
-            super::protos::array_value_iterator(rt, out)
-        })
+        set_last_index(rt, roots[1], start)?;
+        roots.set(2, js_to_string(rt, subject)?);
+        let iter = MatchIterator {
+            matcher: roots[1], subject: roots[2], flags,
+            done: Cell::new(false), wide_units: OnceCell::new(),
+        };
+        let ty = registered(rt, &MATCH_ITERATOR_TYPE)?;
+        // SAFETY: matcher and subject, the only traced edges, are held inline.
+        unsafe { native::alloc_direct(rt, ty, iter) }
     })
+}
+
+/// The Python iternext slot and the body of the branded JS next. RegExpExec gets the
+/// current `exec` every time, even when the iterator itself was acquired before a patch.
+fn match_iterator_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, this);
+        let iter = native::get::<MatchIterator>(&this)
+            .ok_or_else(|| type_error(rt, "not a RegExp String Iterator"))?;
+        if iter.done.get() {
+            return Ok(None);
+        }
+        let key = name(rt, "exec")?;
+        // Skip allocating a bound method only when ordinary JS method lookup would do
+        // the same. All other cases, notably getters, go through Get exactly once.
+        let exec = if last_index_field(rt, iter.matcher).is_some()
+            && !super::class_prototype::reparented(rt, rt.type_of(iter.matcher))
+            && let Some(method) = objects::attrs::unbound_method(rt, iter.matcher, key)?
+        {
+            method
+        } else {
+            get_prop(rt, iter.matcher, key)?
+        };
+        let result = if is_callable(rt, exec) && !is_intrinsic_exec(exec, iter.matcher) {
+            super::call_this(rt, exec, iter.matcher, &[iter.subject])?
+        } else {
+            // The matcher has [[RegExpMatcher]], so a non-callable exec falls back to
+            // RegExpBuiltinExec. The intrinsic method itself runs that same algorithm.
+            let (program, flags) = compiled(rt, iter.matcher)?;
+            let text = Gc::<Str>::exact(iter.subject).expect("captured subject string");
+            exec_array(rt, iter.matcher, &program, flags, text, &iter.wide_units, Some(&this))?
+        };
+        if result.is_none() {
+            iter.done.set(true);
+            return Ok(None);
+        }
+        if !super::is_js_object(result) {
+            return Err(type_error(rt, "RegExp exec method must return an object or null"));
+        }
+        roots.set(1, result);
+        if !iter.flags.global {
+            iter.done.set(true);
+        } else {
+            let value = super::ops_helpers::get_elem(rt, result, int_value(0))?;
+            let matched = js_to_string(rt, value)?;
+            if string::len(Gc::<Str>::exact(matched).expect("ToString returns a string")) == 0 {
+                let index = last_index(rt, iter.matcher)?;
+                let text = Gc::<Str>::exact(iter.subject).expect("captured subject string");
+                let pair = iter.flags.full_unicode() && string::utf16_code_point_at(text, index).is_some_and(|cp| cp > 0xffff);
+                set_last_index(rt, iter.matcher, index + if pair { 2 } else { 1 })?;
+            }
+        }
+        Ok(Some(result))
+    })
+}
+
+fn is_intrinsic_exec(exec: Value, matcher: Value) -> bool {
+    use objects::descr::{NativeEntry, native_entry};
+    let def = match native_entry(exec) {
+        Some(NativeEntry::Bound { def, bound }) if bound == matcher => def,
+        Some(NativeEntry::Unbound { def, .. }) => def,
+        _ => return false,
+    };
+    def.sig.is_some_and(|sig| core::ptr::eq(sig, &EXEC_SIG))
 }
 
 /// `subject.search(pattern)`: the index of the first match, or -1; `lastIndex` is kept.

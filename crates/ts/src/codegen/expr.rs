@@ -1332,20 +1332,34 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// A direct binding skips IteratorClose. Besides checking for `return` at acquisition,
+    /// prove that no store/default/nested pattern can install it before the close.
+    fn direct_pattern(&mut self, elems: &[Option<ArrayPatElem<'a>>], decl: bool) -> bool {
+        elems.iter().flatten().all(|elem| {
+            let pat = match elem {
+                ArrayPatElem::Elem { pat, default: None } => pat,
+                ArrayPatElem::Rest(pat) => *pat,
+                ArrayPatElem::Elem { default: Some(_), .. } => return false,
+            };
+            let Pattern::Ident(_, span) = pat else { return false };
+            self.t.refs.get(span.start).is_some_and(|binding| {
+                let entry = &self.t.bindings[binding];
+                !entry.global && entry.mirrors.is_empty() && entry.ns_mirror.is_none()
+                    && (decl || (!entry.kind.is_read_only() && !self.needs_tdz_write_check(binding)))
+            })
+        })
+    }
+
     /// Binds the array pattern `pat` to the array literal `init` (no holes, no spreads)
-    /// without making the array while `Array.prototype[Symbol.iterator]` is the builtin one
-    /// (`ArrayIntact`): the literal's elements go into consecutive registers, and each pattern
-    /// element binds its register, a rest element the remaining ones as a new array, an
-    /// element past the end `undefined`, in the order and with the member references and
-    /// defaults of the iterating path. Nothing else can reach the fresh literal, so its builtin
-    /// iterator would read exactly these values and has no `return` to call. Otherwise the
-    /// array is made from the registers and destructured as usual. False, with nothing
-    /// emitted, for any other pattern or value.
+    /// without making the array while the builtin iterator and `next` are intact and no
+    /// `return` is inherited. Only non-reentrant local bindings may skip the close.
     pub(crate) fn bind_literal(&mut self, pat: &'a Pattern<'a>, init: &'a Expr<'a>, decl: bool) -> bool {
         let (Pattern::Array { elems, span }, Expr::Array(items, _)) = (pat, init) else {
             return false;
         };
-        if items.is_empty() || !items.iter().all(|item| matches!(item, ArrayElem::Expr(_))) {
+        if items.is_empty() || !items.iter().all(|item| matches!(item, ArrayElem::Expr(_)))
+            || !self.direct_pattern(elems, decl)
+        {
             return false;
         }
         let count = items.len() as u32;
@@ -1365,24 +1379,9 @@ impl<'a> Cx<'a> {
         for (index, elem) in elems.iter().enumerate() {
             let Some(elem) = elem else { continue };
             let element_mark = self.regs().top();
-            let (pat, default) = match elem {
-                ArrayPatElem::Elem { pat, default } => (pat, default.as_ref()),
-                ArrayPatElem::Rest(pat) => (*pat, None),
-            };
-            // A member reference is evaluated before the element is read (as before the
-            // iterator step) and kept across the default expression.
-            let member = if let Pattern::Member(member, _) = pat
-                && let Expr::Member { object, prop, span, .. } = &**member
-            {
-                let (object, key) = self.member_target(object, prop, *span);
-                let object = self.keep_binding_ref(object);
-                let key = match key {
-                    Key::Reg(key) => Key::Reg(self.keep_binding_ref(key)),
-                    name => name,
-                };
-                Some((object, key))
-            } else {
-                None
+            let pat = match elem {
+                ArrayPatElem::Elem { pat, .. } => pat,
+                ArrayPatElem::Rest(pat) => *pat,
             };
             let index = index as u32;
             let item = match elem {
@@ -1402,12 +1401,7 @@ impl<'a> Cx<'a> {
                     missing
                 }
             };
-            self.apply_default(item, default, pat);
-            if let Some((object, key)) = &member {
-                self.set_member(item, object.reg, key);
-            } else {
-                self.bind_pattern(pat, item, decl);
-            }
+            self.bind_pattern(pat, item, decl);
             self.regs().release_to(element_mark);
         }
         self.jump(done);
@@ -1431,21 +1425,7 @@ impl<'a> Cx<'a> {
         let location = self.set_loc(span);
         let mark = self.regs().top();
         let iterator = self.alloc();
-        let fast = elems.iter().flatten().all(|elem| {
-            let pat = match elem {
-                ArrayPatElem::Elem { pat, default: None } => pat,
-                ArrayPatElem::Rest(pat) => *pat,
-                ArrayPatElem::Elem { default: Some(_), .. } => return false,
-            };
-            let Pattern::Ident(_, span) = pat else { return false };
-            self.t.refs.get(span.start).is_some_and(|binding| {
-                // Module and export dictionaries are observable from Python. Avoid direct
-                // indexing if a store can reenter the program or leave this pattern abruptly.
-                let entry = &self.t.bindings[binding];
-                !entry.global && entry.mirrors.is_empty() && entry.ns_mirror.is_none()
-                    && (decl || (!entry.kind.is_read_only() && !self.needs_tdz_write_check(binding)))
-            })
-        });
+        let fast = self.direct_pattern(elems, decl);
         let item = self.alloc();
         let index_reg = self.alloc();
         let fixed = elems.len() - usize::from(matches!(elems.last(), Some(Some(ArrayPatElem::Rest(_)))));

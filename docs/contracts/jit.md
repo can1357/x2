@@ -1577,6 +1577,14 @@ use separate kernels. The selector keeps short, observed, exotic and explicit-`t
 calls on the native path. The callback factory, caller, and prototype methods are not
 special-cased by name in the recorder.
 
+Array, Map, Set, String and RegExp string iterator instances inherit from distinct
+mutable ECMAScript prototype objects. Typed and ordinary array iterators share
+`%ArrayIteratorPrototype%`. When acquiring a public iterator record, a fast native
+step is valid only for the original `next`; guards check the live data-property
+value, not just a table layout. An existing record keeps the method already read.
+The internal cursor used by Map/Set `forEach` is **not** such a record and never
+consults the public prototype's `next`.
+
 The loop's index or live cursor, current item, output and callback are ordinary frame
 values. The recorder inlines an eligible callback into that loop; a guard inside the
 callback restores both frames, not the original builtin call. A replacement's result

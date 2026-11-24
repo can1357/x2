@@ -1262,6 +1262,76 @@ console.log("core ok");
 "#;
 
 #[test]
+fn synchronous_native_iterators_in_async_consumers_capture_next_once() {
+    let s = Scratch::new("async_iterator_capture");
+    let script = s.write("main.js", r#"
+(async () => {
+    const map = new Map([[1, 11], [2, 22]]);
+    const cursor = map.keys();
+    const proto = Object.getPrototypeOf(cursor);
+    const next = proto.next;
+    let gets = 0, sum = 0;
+    Object.defineProperty(proto, "next", {configurable: true, get() {
+        if (this !== cursor) throw new Error("wrong async receiver");
+        gets++;
+        return next;
+    }});
+    for await (const k of cursor) {
+        if (!sum) Object.defineProperty(proto, "next", {
+            configurable: true, writable: true, value() { return {done: true}; }
+        });
+        sum += k;
+    }
+    const values = await Promise.all(map.values());
+    if (sum !== 3 || gets !== 1 || values.length || Object.keys(Object.fromEntries(map)).length)
+        throw new Error("sync acquisition");
+    console.log("capture ok");
+})();
+"#);
+    for flags in [&["--jit=off", "--baseline=off"][..], &["--jit=on", "--jit-hotloop=3"][..]] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "capture ok\n");
+    }
+}
+
+#[test]
+fn patched_js_iterator_methods_leave_python_next_slots_intact() {
+    let s = Scratch::new("iterator_slots");
+    s.write("helpers.py", r#"
+def step(iterator):
+    return next(iterator)
+def numbers():
+    yield 7
+    yield 8
+class Counter:
+    def __init__(self):
+        self.n = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        self.n += 1
+        if self.n > 2:
+            raise StopIteration
+        return self.n
+    @property
+    def next(self):
+        raise AssertionError("JS next consulted on Python iterator")
+"#);
+    let script = s.write("main.js", r#"
+import { step, numbers, Counter } from "./helpers.py";
+const it = new Map([[1, 2]]).keys();
+Object.getPrototypeOf(it).next = function () { throw new Error("public next"); };
+const gen = (function* () {})();
+Object.getPrototypeOf(gen).next = function () { throw new Error("JS generator next"); };
+if (step(it) !== 1 || [...numbers()].join() !== "7,8" || [...new Counter()].join() !== "1,2")
+    throw new Error("crossed Python/JS iterator protocols");
+console.log("slots ok");
+"#);
+    let (out, _) = run_ok(&["--jit=on", "--jit-hotloop=3"], &script);
+    assert_eq!(out, "slots ok\n");
+}
+
+#[test]
 fn javascript_builtin_iterators_follow_the_iteration_protocol() {
     let s = Scratch::new("builtin_iterators");
     let script = s.write("iterators.js", r#"const out = [];

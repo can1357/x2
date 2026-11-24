@@ -25,6 +25,7 @@ use super::{
     exact_kind_of_class, kind_of_class, owned_array_buffer, typed_array,
 };
 use crate::js_runtime::callback::Callback;
+use crate::js_runtime::{control, iterators::NativeKind};
 use crate::js_runtime::ops_helpers::{
     get_elem, get_prop, is_primitive, js_truthy, lookup_array_index, number_of,
     number_to_text, to_text,
@@ -34,6 +35,9 @@ use crate::js_runtime::{
     put, range_error, registered, state_rt, type_error, type_namespace, type_rt, vm_of,
 };
 
+use crate::registry::StateKey;
+
+static TYPED_VALUES: StateKey = StateKey::new("js.TypedArray.values builtin");
 /// Creates `%TypedArray%`, the twelve constructors and the iterator type, and adds the
 /// constructors to the globals.
 pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
@@ -92,6 +96,8 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         },
         &[],
     )?;
+    iterator.iternext.set(Some(iterator_step));
+    crate::js_runtime::iterators::NativeKind::Array.mark(iterator);
     vm_of(rt).register_type(&JS_TYPED_ARRAY_ITERATOR_TYPE, iterator);
     Ok(())
 }
@@ -107,6 +113,7 @@ pub(crate) fn install_symbols(rt: &mut Rt) -> PyResult<()> {
     let values = name(rt, "values")?;
     let method = dict::lookup(rt, namespace, values)?
         .ok_or_else(|| rt.raise(objects::Exc::SystemError, "%TypedArray% lost its values method"))?;
+    vm_of(rt).set_state(&TYPED_VALUES, method);
     let iterator = super::super::symbols::iterator(rt, false);
     dict::setitem(rt, namespace, iterator, method)?;
     objects::slots::type_modified(rt, base, objects::slots::Change::Attribute)
@@ -283,10 +290,12 @@ fn store_in_plan(plan: &ViewPlan, kind: ElemKind, index: usize, bits: u64) {
     }
 }
 
-/// Whether `value` iterates through the Python protocol and is not a JS plain object (a
-/// dict, which is an array-like by its `length`).
-fn is_iterable(rt: &Rt, value: Value) -> bool {
-    value.is_heap() && Gc::<Dict>::downcast(value).is_none() && rt.type_of(value).slot(Slot::Iter).is_some()
+/// `GetMethod(value, @@iterator)` selects iteration over array-like indexing. Python
+/// objects without a public JS method may instead supply an iteration slot.
+fn is_iterable(rt: &Rt, value: Value, method: Option<Value>) -> bool {
+    method.is_some_and(|m| !m.is_none() && !m.is_undefined())
+        || (method.is_none() && control::python_iteration_fallback(rt, value)
+            && rt.type_of(value).slot(Slot::Iter).is_some())
 }
 
 /// Whether `value` is exactly a Python `bytes` or `bytearray` (copied bytewise as `Uint8`).
@@ -317,13 +326,14 @@ fn item_of(rt: &mut Rt, object: Value, index: usize) -> PyResult<Value> {
 }
 
 /// The values of an iterable, collected into a fresh list (rooted while guest code runs).
-fn collect(rt: &mut Rt, iterable: Value) -> PyResult<Gc<List>> {
-    let collected = list::with_capacity(rt, 0)?;
-    let iterator = container::iter(rt, iterable)?;
-    while let Some(item) = container::next(rt, iterator)? {
-        list::append(rt, collected, item)?;
-    }
-    Ok(collected)
+fn collect(rt: &mut Rt, iterable: Value, method: Option<Value>) -> PyResult<Gc<List>> {
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, method.unwrap_or(Value::UNDEFINED));
+        let collected = list::with_capacity(rt, 0)?;
+        roots.set(1, collected.value(rt));
+        control::for_each_value(rt, iterable, method, |rt, item| list::append(rt, collected, item))?;
+        Ok(collected)
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -468,10 +478,11 @@ fn construct(rt: &mut Rt, kind: ElemKind, args: &[Value]) -> PyResult<ViewPlan> 
         })?;
         return Ok(plan);
     }
-    let items = if let Some(items) = Gc::<List>::exact(first) {
-        array_snapshot(rt, items)?
-    } else if is_iterable(rt, first) {
-        collect(rt, first)?
+    let method = control::iterator_property(rt, first)?;
+    let items = if let Some(items) = Gc::<List>::exact(first) && control::array_values_method(rt, method) {
+        array_snapshot(rt, items, true)?
+    } else if is_iterable(rt, first, method) {
+        collect(rt, first, method)?
     } else {
         let count = length_of(rt, first)?;
         let plan = fresh_plan(rt, kind, count)?;
@@ -482,35 +493,41 @@ fn construct(rt: &mut Rt, kind: ElemKind, args: &[Value]) -> PyResult<ViewPlan> 
         }
         return Ok(plan);
     };
-    let count = list::len(items);
-    let plan = fresh_plan(rt, kind, count)?;
-    for index in 0..count {
-        let value = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
-        let bits = element::encode(rt, kind, value)?;
-        store_in_plan(&plan, kind, index, bits);
-    }
-    Ok(plan)
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, items.value(rt));
+        let count = list::len(items);
+        let plan = fresh_plan(rt, kind, count)?;
+        for index in 0..count {
+            let value = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
+            let bits = element::encode(rt, kind, value)?;
+            store_in_plan(&plan, kind, index, bits);
+        }
+        Ok(plan)
+    })
 }
 
 /// The values an array source iterates to, captured before any element conversion: array
 /// iteration reads holes through the prototype chain (a getter may run), and conversions run
 /// afterwards, so a `valueOf` that mutates the source cannot change what is converted. The
 /// array itself serves when it has no holes and only primitives (no conversion can call back).
-fn array_snapshot(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
-    if list::has_holes(items) {
-        let snapshot = list::with_capacity(rt, list::len(items))?;
-        let mut index = 0;
-        while index < list::len(items) {
-            let value = lookup_array_index(rt, items, index)?.unwrap_or(Value::UNDEFINED);
-            list::append(rt, snapshot, value)?;
-            index += 1;
-        }
-        return Ok(snapshot);
+fn array_snapshot(rt: &mut Rt, items: Gc<List>, may_borrow: bool) -> PyResult<Gc<List>> {
+    if items.header().aux() != 0 {
+        return abi::rooted(rt, 1, |rt, roots| {
+            let snapshot = list::with_capacity(rt, list::len(items))?;
+            roots.set(0, snapshot.value(rt));
+            let mut index = 0;
+            while index < list::len(items) {
+                let value = lookup_array_index(rt, items, index)?.unwrap_or(Value::UNDEFINED);
+                list::append(rt, snapshot, value)?;
+                index += 1;
+            }
+            Ok(snapshot)
+        });
     }
     // SAFETY: only this scan and the callback-free allocation of `from_slice` run while the
     // slice is borrowed.
     let elements = unsafe { list::items_slice(&items) };
-    if elements.iter().all(|&value| is_primitive(value)) {
+    if may_borrow && elements.iter().all(|&value| is_primitive(value)) {
         return Ok(items);
     }
     let snapshot = list::from_slice(rt, elements)?;
@@ -1311,8 +1328,17 @@ fn from(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
     if mapping && !is_callable(rt, map_fn) {
         return Err(type_error(rt, "TypedArray.from: the mapping function is not a function"));
     }
-    if !mapping && let Some(src) = typed_array(&source) {
-        let (source_kind, count) = (src.kind(), src.length());
+    if source.is_undefined() || source.is_none() {
+        return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    let method = control::iterator_property(rt, source)?;
+    let builtin = Gc::<Type>::downcast(class).and_then(|ty| exact_kind_of_class(rt, ty)).is_some();
+    if !mapping && builtin && let Some(src) = typed_array(&source)
+        && let Some(method) = method && typed_values_method(rt, method, source)
+        && NativeKind::Array.pristine_next(rt)
+    {
+        let source_kind = src.kind();
+        let (_, count) = live(rt, src, "values")?;
         let created = create_from_class(rt, class, count)?;
         let target = typed_array(&created).expect("validated typed array");
         if source_kind.is_bigint() != target.kind().is_bigint() {
@@ -1324,14 +1350,11 @@ fn from(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
         }
         return Ok(created);
     }
-    let items = if let Some(items) = Gc::<List>::exact(source) {
-        items
-    } else if is_iterable(rt, source) {
-        collect(rt, source)?
+    let items = if let Some(items) = Gc::<List>::exact(source) && control::array_values_method(rt, method) {
+        array_snapshot(rt, items, !mapping && builtin)?
+    } else if is_iterable(rt, source, method) {
+        collect(rt, source, method)?
     } else {
-        if source.is_undefined() || source.is_none() {
-            return Err(type_error(rt, "Cannot convert undefined or null to object"));
-        }
         let count = length_of(rt, source)?;
         let collected = list::with_capacity(rt, count)?;
         for index in 0..count {
@@ -1340,17 +1363,29 @@ fn from(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
         }
         collected
     };
-    let count = list::len(items);
-    let created = create_from_class(rt, class, count)?;
-    let target = typed_array(&created).expect("validated typed array");
-    for index in 0..count {
-        let mut value = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
-        if mapping {
-            value = call_this(rt, map_fn, this_arg, &[value, int_value(index as i64)])?;
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, items.value(rt));
+        let count = list::len(items);
+        let created = create_from_class(rt, class, count)?;
+        roots.set(1, created);
+        let target = typed_array(&created).expect("validated typed array");
+        for index in 0..count {
+            let mut value = list::item_at(items, index).unwrap_or(Value::UNDEFINED);
+            if mapping {
+                value = call_this(rt, map_fn, this_arg, &[value, int_value(index as i64)])?;
+            }
+            target.set(rt, index, value)?;
         }
-        target.set(rt, index, value)?;
-    }
-    Ok(created)
+        Ok(created)
+    })
+}
+
+/// A descriptor lookup on a native typed array can bind `values` to its receiver.
+fn typed_values_method(rt: &Rt, method: Value, source: Value) -> bool {
+    let original = state_rt(rt, &TYPED_VALUES);
+    method == original || matches!(objects::descr::native_entry(method),
+        Some(objects::descr::NativeEntry::Bound { def, bound }) if bound == source &&
+            objects::descr::native_def(original).is_some_and(|saved| core::ptr::eq(def, saved)))
 }
 
 /// `TypedArray.of(...items)`.

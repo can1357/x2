@@ -3719,6 +3719,9 @@ impl Compiler<'_, '_> {
     /// instruction published; a generator is its own iterator; anything else takes the
     /// generic step.
     fn get_iter(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if self.input.code.has_flags(compiler::CodeFlags::JS) {
+            return false;
+        }
         let (dest, source) = (ins.a(), ins.d());
         if len != 2 || dest * 8 > MAX_SLOT_BYTES || source * 8 > MAX_SLOT_BYTES {
             return false;

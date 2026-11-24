@@ -48,6 +48,9 @@ use crate::ir::{Field, IrOp, IrRef, IrType};
 /// exact `enumerate`, `zip` and generators included, is itself (its exact type guarded, which
 /// a fresh `enumerate` folds away); anything else through `CALLG`.
 pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if rec.code().has_flags(compiler::CodeFlags::JS) {
+        return generic::callg(rec, insn);
+    }
     let source = insn.d as usize;
     let value = rec.value(source);
     let rt = runtime(rec);

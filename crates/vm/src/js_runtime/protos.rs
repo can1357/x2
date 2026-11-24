@@ -82,6 +82,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         name: "ArrayIterator", module: "js", doc: None, layout: instance::layout(3),
         flags: TypeFlags::NONE, methods: ARRAY_ITER_METHODS,
     }, &[base])?;
+    super::iterators::NativeKind::Array.mark(ty);
     ty.iternext.set(Some(array_iter_next));
     vm.register_type(&ARRAY_ITER_TYPE, ty);
     Ok(())

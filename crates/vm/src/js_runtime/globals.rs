@@ -12,7 +12,7 @@ use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Gc, Intrinsic, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet,
-    TypeFlags, attribute, attrs, call, container, mro, int, repr, typeops,
+    TypeFlags, attribute, attrs, call, mro, int, repr, typeops,
 };
 
 use super::collections::{self, Cursor, is_map, is_set};
@@ -1180,31 +1180,23 @@ fn object_descriptors(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 }
 
 fn object_from_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    abi::rooted(rt, 6, |rt, roots| {
+    abi::rooted(rt, 3, |rt, roots| {
         let out = dict::new(rt)?;
         roots.set(0, out);
         let target = Gc::<Dict>::exact(out).expect("fresh dict");
         let iterable = arg(args, 0);
-        let source = if is_map(rt, iterable) {
-            let key = name(rt, "entries")?;
-            let entries = attribute::getattr(rt, iterable, key)?;
-            call::call(rt, entries, &[], Value::NONE)?
-        } else {
-            iterable
-        };
-        roots.set(1, source);
-        let iterator = container::iter(rt, source)?;
-        roots.set(2, iterator);
-        while let Some(entry) = container::next(rt, iterator)? {
-            roots.set(3, entry);
+        let method = super::control::iterator_property(rt, iterable)?;
+        super::control::for_each_value(rt, iterable, method, |rt, entry| {
+            if !super::is_js_object(entry) {
+                return Err(type_error(rt, "Iterator value is not an entry object"));
+            }
             let key = super::ops_helpers::get_elem(rt, entry, int_value(0))?;
-            roots.set(4, key);
+            roots.set(1, key);
             let value = super::ops_helpers::get_elem(rt, entry, int_value(1))?;
-            roots.set(5, value);
+            roots.set(2, value);
             let key = properties::key(rt, key)?;
-            roots.set(4, key);
-            properties::define_data(rt, target, key, value)?;
-        }
+            properties::define_data(rt, target, key, value)
+        })?;
         Ok(out)
     })
 }
@@ -1487,11 +1479,11 @@ fn array_from_items(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "Array.from requires an array-like or iterable object"));
     }
     let method = super::control::iterator_property(rt, source)?;
-    // Preserve native iterable interop for Map, Set, typed arrays and Python objects.
-    let native = method.is_none() && !is_primitive(source) && !source.is_list()
-        && Gc::<Dict>::downcast(source).is_none();
+    // Objects supplied by Python may be iterable through their slots.
+    let native = method.is_none() && super::control::python_iteration_fallback(rt, source);
     let iterable = method.is_some_and(|value| !value.is_none() && !value.is_undefined()) || native;
-    abi::rooted(rt, 1, |rt, roots| {
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(1, method.unwrap_or(Value::UNDEFINED));
         let out = list::with_capacity(rt, Gc::<List>::downcast(source).map_or(0, list::len))?;
         roots.set(0, out.value(rt));
         let append = |rt: &mut Rt, item| {

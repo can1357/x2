@@ -737,15 +737,9 @@ pub unsafe extern "C" fn list_extend(th: *mut Thread, target: Value, source: Val
     // SAFETY: caller contract: published frame.
     let rt = unsafe { Rt::from_thread(th) };
     let target = Gc::<List>::exact(target).expect("compiler list");
-    if !source.is_list()
-        && !source.is_tuple()
-        // SAFETY: the published frame holds its function in FUNC_SLOT.
-        && unsafe { frame_function(header(rt.th.base, FUNC_SLOT)) }.code().has_flags(CodeFlags::JS)
-    {
-        return match crate::js_runtime::iterators::get_iter(rt, source) {
-            Ok(iterator) => unit_to_abi(list::extend_iterator(rt, target, source, iterator)),
-            Err(raised) => to_abi(Err(raised)),
-        };
+    // SAFETY: the published frame holds its function in FUNC_SLOT.
+    if !source.is_tuple() && unsafe { frame_function(header(rt.th.base, FUNC_SLOT)) }.code().has_flags(CodeFlags::JS) {
+        return unit_to_abi(crate::js_runtime::spread_into(rt, target, source));
     }
     let ty = rt.type_of(source);
     if ty.slot(Slot::Iter).is_none() && !objects::container::sequence_item(ty) {

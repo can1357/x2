@@ -50,3 +50,87 @@ for (let i = 0; i < 300; i++) {
   acc += w.split(/[-_\s.]+/).length + w.replace(/-/, "+").length + w.search(/\./) + Number(/a/g.test(w));
 }
 console.log("hot", acc);
+
+// RegExp String Iterators: keep the transcript above unchanged; failures name the violated step.
+{
+  function check(ok, step) { if (!ok) throw new Error("matchAll: " + step); }
+  function throwsTypeError(f) {
+    try { f(); } catch (e) { return e instanceof TypeError; }
+    return false;
+  }
+
+  const proto = Object.getPrototypeOf("a".matchAll(/./g));
+  const arrayProto = Object.getPrototypeOf([].values());
+  const next = proto.next;
+  const it = "ab".matchAll(/./g);
+  check(proto === Object.getPrototypeOf(it) && proto !== arrayProto, "shared, distinct prototype");
+  check(Object.getPrototypeOf(proto) === Object.getPrototypeOf(arrayProto), "common Iterator prototype");
+  check(proto[Symbol.toStringTag] === "RegExp String Iterator" && it[Symbol.iterator]() === it, "tag and identity");
+  check(throwsTypeError(() => next.call([].values())) && throwsTypeError(() => arrayProto.next.call(it)), "cross-brand next");
+  check(throwsTypeError(() => next.call(Object.create(proto))) && throwsTypeError(() => next.call(new Proxy(it, {}))), "not inherited slots");
+
+  const stop = function () { return { value: undefined, done: true }; };
+  try {
+    let seen = "";
+    for (const m of it) {
+      seen += m[0];
+      proto.next = stop;
+    }
+    check(seen === "ab", "for-of kept the next method acquired before patching");
+    const patched = "x".matchAll(/./g);
+    check(patched.next().done && [...patched].length === 0, "new acquisition saw patched next");
+    patched.next = next;
+    check(patched.next().value[0] === "x", "own next shadows patched prototype");
+    delete patched.next;
+    check(patched.next === stop, "deleting own next reveals the patch");
+  } finally { proto.next = next; }
+
+  const re = /(?<letter>a)(b)?/dg;
+  const subject = "Zab a";
+  let coerced = 0, calls = 0, clone;
+  re.lastIndex = { valueOf() { coerced++; return 1.8; } };
+  const original = RegExp.prototype.exec;
+  try {
+    RegExp.prototype.exec = new Proxy(original, {
+      apply(target, receiver, args) {
+        calls++;
+        clone = receiver;
+        return Reflect.apply(target, receiver, args);
+      }
+    });
+    const matches = subject.matchAll(re);
+    check(coerced === 1 && calls === 0, "lastIndex is captured now, exec runs later");
+    re.lastIndex = 0;
+    const a = matches.next().value;
+    check(calls === 1 && clone !== re && clone.lastIndex === 3 && re.lastIndex === 0, "one exec on the clone");
+    check(a[0] === "ab" && a[1] === "a" && a[2] === "b" && a.groups.letter === "a" &&
+          a.index === 1 && a.indices.groups.letter[0] === 1 && a.input === subject, "match metadata");
+
+    // Replacing exec between next calls affects the existing iterator; a non-callable
+    // value uses RegExpBuiltinExec, while a callable may supply its own result object.
+    RegExp.prototype.exec = null;
+    const b = matches.next().value;
+    check(b.index === 4 && b[2] === undefined && b.indices[2] === undefined && calls === 1, "native fallback");
+    let reads = 0;
+    const custom = { get 0() { clone.lastIndex = 1; return ""; } };
+    Object.defineProperty(clone, "exec", {
+      configurable: true,
+      get() { reads++; return function () { return custom; }; }
+    });
+    check(matches.next().value === custom && reads === 1 && clone.lastIndex === 2,
+          "get exec once, return its object and advance from lastIndex after reading match[0]");
+    delete clone.exec;
+    RegExp.prototype.exec = function () { return 1; };
+    check(throwsTypeError(() => matches.next()), "primitive exec result throws");
+    RegExp.prototype.exec = function () { return null; };
+    check(matches.next().done, "null exhausts");
+    RegExp.prototype.exec = function () { throw new Error("exec after done"); };
+    check(matches.next().done, "exhaustion is sticky");
+  } finally { RegExp.prototype.exec = original; }
+
+  for (const [pattern, indices] of [[/(?:)/gu, [0, 2, 3]], [/(?:)/g, [0, 1, 2, 3]]]) {
+    const empty = "\u{1f600}x".matchAll(pattern);
+    for (const index of indices) check(empty.next().value.index === index, "AdvanceStringIndex at " + index);
+    check(empty.next().done, "empty match at end");
+  }
+}

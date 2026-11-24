@@ -803,6 +803,7 @@ pub unsafe fn GET_ITER(st: &mut St, o: impl Operands) -> Ctl {
         .iternext
         .get()
         .is_some()
+        && !unsafe { running_code(st) }.has_flags(CodeFlags::JS)
     {
         // SAFETY: verified destination.
         unsafe { st.w(o.a(), value) };

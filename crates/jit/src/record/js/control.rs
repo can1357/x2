@@ -7,7 +7,8 @@
 //! header word is zero (no holes, no own properties, so no own `@@iterator`, not locked); and
 //! `Array.prototype[Symbol.iterator]` still the builtin `values`
 //! ([`js_runtime::default_array_iteration`]), which the trace fixes through
-//! `Array.prototype`'s keys (the property's store changes them).
+//! `Array.prototype`'s keys (the property's store changes them), and the live value of the
+//! array iterator prototype's `next` data property.
 //!
 //! - `BindStart` of a list long enough for the pattern is the list itself, so the pattern's
 //!   reads index the array (often a fresh literal the sink pass then removes) and the
@@ -101,7 +102,7 @@ pub(in crate::record) fn record(
         }
         (JsControlOp::BindClose, None, _) if items.is_some() => Plan::CloseList,
         (JsControlOp::BindClose, None, _) if iterator.is_some() && js_runtime::native_expando_storage(rt, observed).is_none() => {
-            let Some(keys) = js_runtime::array_iterator_close_keys(access::runtime_mut(rec)) else {
+            let Some(keys) = js_runtime::array_iterator_close_keys(rt) else {
                 return Ok(false);
             };
             Plan::CloseIterator(keys)
@@ -118,26 +119,25 @@ pub(in crate::record) fn record(
     if matches!(plan, Plan::Start(_) | Plan::Spread(_) | Plan::Intact) && !array_proto_keys(rec, false)? {
         return Ok(false);
     }
-    let close_keys = match plan {
-        Plan::Start(Some(_)) => {
-            let Some(keys) = js_runtime::array_iterator_close_keys(access::runtime_mut(rec)) else {
-                return Ok(false);
-            };
+    // BindStart's direct-index case and ArrayIntact skip IteratorClose entirely.
+    let close_chain = match plan {
+        Plan::CloseIterator(keys) => Some(keys),
+        Plan::Start(Some(_)) | Plan::Intact => {
+            let Some(keys) = js_runtime::array_iterator_close_keys(access::runtime(rec)) else { return Ok(false) };
             Some(keys)
         }
-        Plan::CloseIterator(keys) => Some(keys),
         _ => None,
     };
-    if close_keys.is_some_and(|keys| keys.into_iter().any(|keys| keys_version(rec, keys).is_none())) {
+    if let Some(keys) = close_chain
+        && !keys.into_iter().all(|storage| keys_version(rec, storage).is_some())
+    {
         return Ok(false);
     }
-    let next = if matches!(plan, Plan::Start(_)) {
-        let Some((namespace, index, value)) = js_runtime::array_iterator_next_plan(access::runtime(rec)) else {
-            return Ok(false);
-        };
-        let Some(version) = keys_version(rec, namespace) else { return Ok(false) };
-        Some((namespace, version, index, value))
-    } else { None };
+    if matches!(plan, Plan::Start(Some(_)) | Plan::Intact)
+        && (vm(rec).tracing_active() || vm(rec).config().step_reenter)
+    {
+        return Ok(false);
+    }
 
     let target = access::value_ref(rec, callee_slot)?;
     calls::guard_identity(rec, target, callee)?;
@@ -145,15 +145,17 @@ pub(in crate::record) fn record(
     if let (Some(slot), Some(index)) = (operand, index) {
         guard_int(rec, slot, index)?;
     }
-    if let Some((namespace, version, index, expected)) = next {
-        let value = access::versioned_entry(rec, namespace, version, index)?;
-        calls::guard_identity(rec, value, expected)?;
-    }
-    if let Some(keys) = close_keys {
+    if let Some(keys) = close_chain {
         for storage in keys {
             let version = keys_version(rec, storage).expect("checked keys version");
-            let constant = rec.kobj(storage.value(access::runtime(rec)))?;
+            let object = storage.value(access::runtime(rec));
+            let constant = rec.kobj(object)?;
             access::guard_keys_version(rec, constant, Some(storage), version)?;
+            if object.is_obj() {
+                let link = rec.emit(IrOp::FLOAD, IrType::VAL, constant.0, Field::DictPrototype as u16)?;
+                let expected = rec.constant(storage.fields().get(js_runtime::PROTO_FIELD as usize))?;
+                super::guard_identity(rec, link, expected)?;
+            }
         }
     }
     let result = match plan {
@@ -274,7 +276,7 @@ enum Plan {
     /// `BindClose` of a list (the direct-indexing pattern).
     CloseList,
     /// `BindClose` of an array iterator, with the namespaces whose keys rule out `return`.
-    CloseIterator([Gc<Dict>; 2]),
+    CloseIterator([Gc<Dict>; 3]),
     /// `Enum` (`for … in`) of a source whose enumeration starts without user code.
     ForIn,
     /// `ArraySpread` of the list in this slot.
@@ -343,9 +345,14 @@ fn array_proto_keys(rec: &mut Recorder, emit: bool) -> RecResult<bool> {
     let Some(version) = keys_version(rec, storage) else {
         return Ok(false);
     };
+    let Some((iterator_storage, index, original)) = js_runtime::array_iterator_next_plan(access::runtime(rec))
+        else { return Ok(false) };
+    let Some(iterator_version) = keys_version(rec, iterator_storage) else { return Ok(false) };
     if emit {
         let constant = rec.kobj(proto)?;
         access::guard_keys_version(rec, constant, Some(storage), version)?;
+        let live = access::versioned_entry(rec, iterator_storage, iterator_version, index)?;
+        calls::guard_identity(rec, live, original)?;
     }
     Ok(true)
 }

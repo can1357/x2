@@ -880,6 +880,10 @@ fn with_converted<R>(
 
 /// `key in obj`.
 pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
+    if super::iterators::native_kind(rt, obj).is_some() {
+        let key = properties::key(rt, key)?;
+        return Ok(lookup_chain(rt, obj, obj, key, false)?.is_some());
+    }
     // The RHS check precedes ToPropertyKey; even formatting the key in this
     // error can call a user-defined toString or valueOf.
     if is_primitive(obj) || symbols::is_symbol(rt, obj) {
@@ -1538,6 +1542,9 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
 
 fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
+    if super::iterators::native_kind(rt, obj).is_some() {
+        return Ok(lookup_chain(rt, obj, obj, key, true)?.unwrap_or(Value::UNDEFINED));
+    }
     let text = Gc::<Str>::exact(key);
     if Gc::<Dict>::downcast(obj).is_some() {
         if let Some(value) = chain_lookup(rt, obj, key)? {
@@ -1937,6 +1944,11 @@ fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, V
         Some(method) => (method, Value::NO_SELF),
         None => (Value::UNDEFINED, Value::NO_SELF),
     };
+    if super::iterators::native_kind(rt, obj).is_some() {
+        let key = properties::key(rt, name)?;
+        let found = lookup_chain(rt, obj, obj, key, true)?;
+        return method_with_receiver(rt, found, obj);
+    }
     if !name.is_str() && (super::control::is_iterator_key(rt, name) || symbols::is_symbol(rt, name)) {
         let value = get_prop(rt, obj, name)?;
         return Ok(if value.is_undefined() { (value, Value::NO_SELF) } else { with_receiver(Some(value)) });
@@ -2052,6 +2064,7 @@ fn descr_has_own_call(rt: &Rt, object: Value, key: Value) -> bool {
 /// Fixed by `type(obj)`, so a type-version guard keeps a cached answer valid.
 pub fn uses_python_methods(rt: &Rt, obj: Value) -> bool {
     (obj.is_obj() || obj.is_kind(abi::Kind::Tuple))
+        && super::iterators::native_kind(rt, obj).is_none()
         && Gc::<Dict>::downcast(obj).is_none()
         && super::buffers::typed_array(&obj).is_none()
         && super::buffers::array_buffer(&obj).is_none()
