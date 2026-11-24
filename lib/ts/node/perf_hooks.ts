@@ -263,6 +263,11 @@ export class PerformanceObserver {
 		queueDispatch();
 	}
 
+	/** Whether this observer watches entries of `type`. */
+	_observes(type: string): boolean {
+		return this.#entryTypes.has(type);
+	}
+
 	/** Calls the callback with the buffered entries. */
 	_dispatch(): void {
 		this.#callback(new PerformanceObserverEntryList(kConstruct, this.takeRecords()), this);
@@ -407,6 +412,28 @@ export class Performance extends EventTarget {
 }
 
 export const performance = new Performance(kConstruct);
+
+/** Whether an observer watches entries of `type` (Node's internal `hasObserver`); producers
+ * such as `node:net` time their work only then. */
+export function hasObserver(type: string): boolean {
+	for (const observer of observers) {
+		if (observer._observes(type)) return true;
+	}
+	return false;
+}
+
+/** Node's internal `startPerf`: stamps `target[key]` with `context` and the start time. */
+export function startPerf(target: Dynamic, key: symbol, context: Dynamic): void {
+	target[key] = { ...context, startTime: loopNow() };
+}
+
+/** Node's internal `stopPerf`: an entry for observers from the context `startPerf` stamped. */
+export function stopPerf(target: Dynamic, key: symbol): void {
+	const context = target[key];
+	if (!context) return;
+	const { startTime } = context;
+	enqueue(new PerformanceNodeEntry(kConstruct, context.name, context.type, startTime, loopNow() - startTime, { ...context.detail }));
+}
 
 /** Wraps `fn` so every call adds a `function` entry for observers (and its duration in ns to `histogram`). */
 export function timerify<F extends (...args: Dynamic[]) => Dynamic>(fn: F, options: { histogram?: RecordableHistogram } = {}): F {

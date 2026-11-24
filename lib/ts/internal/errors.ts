@@ -266,7 +266,9 @@ export function ambiguousArgument(name: string, reason: string): Error {
 
 /** ERR_UNKNOWN_ENCODING. */
 export function unknownEncoding(encoding: unknown): Error {
-	return codedError("ERR_UNKNOWN_ENCODING", `Unknown encoding: ${encoding}`, JsTypeError);
+	// Node formats the value with `%s`: an object through `inspect`.
+	const shown = typeof encoding === "object" && encoding !== null ? inspect(encoding, { depth: 0 }) : String(encoding);
+	return codedError("ERR_UNKNOWN_ENCODING", `Unknown encoding: ${shown}`, JsTypeError);
 }
 
 /** ERR_UNKNOWN_SIGNAL. */

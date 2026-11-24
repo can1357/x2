@@ -72,13 +72,15 @@ export function createServer(options?: Dynamic, listener?: Dynamic): Server {
 // Match the order of the TLS fields in Node's https.Agent.getName(). In particular, a socket
 // accepted without verification must never satisfy a request which requires verification.
 const poolFields = ["ca", "cert", "clientCertEngine", "ciphers", "key", "pfx", "rejectUnauthorized", "servername", "minVersion", "maxVersion", "secureProtocol", "crl", "honorCipherOrder", "ecdhCurve", "dhparam", "secureOptions", "sessionIdContext", "sigalgs", "privateKeyIdentifier", "privateKeyEngine"];
-const kPolicyId = Symbol("https.policyId");
+// A side table, not a property: callers pass frozen functions and contexts
+// (`checkServerIdentity: Object.freeze(fn)`), which reject new properties.
+const policyIds = new WeakMap<object, number>();
 let nextPolicyId = 0;
-function policyId(value: Dynamic): number {
-	let id = value[kPolicyId];
+function policyId(value: object): number {
+	let id = policyIds.get(value);
 	if (id === undefined) {
 		id = ++nextPolicyId;
-		value[kPolicyId] = id;
+		policyIds.set(value, id);
 	}
 	return id;
 }

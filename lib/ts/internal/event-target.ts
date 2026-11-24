@@ -421,3 +421,17 @@ export class AbortController {
     /** Aborts the signal once, preserving the first reason. */
     abort(reason?: unknown): void { abort(this.signal, reason); }
 }
+
+// The phase constants are frozen, enumerable members of `Event` and its prototype, and each
+// interface brands its instances with its name (WebIDL, as Node's `event_target.js` defines them).
+for (const [name, value] of [["NONE", 0], ["CAPTURING_PHASE", 1], ["AT_TARGET", 2], ["BUBBLING_PHASE", 3]] as const) {
+    for (const target of [Event, Event.prototype]) {
+        Object.defineProperty(target, name, { value, writable: false, enumerable: true, configurable: false });
+    }
+}
+for (const [constructor, tag] of [
+    [Event, "Event"], [CustomEvent, "CustomEvent"], [EventTarget, "EventTarget"],
+    [AbortSignal, "AbortSignal"], [AbortController, "AbortController"],
+] as const) {
+    Object.defineProperty(constructor.prototype, Symbol.toStringTag, { value: tag, writable: false, enumerable: false, configurable: true });
+}
