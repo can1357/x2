@@ -120,7 +120,7 @@ pub use ops_helpers::{
 
 pub use bigint::js_bigint_compare;
 pub use class_prototype::class_method_wrapper;
-pub use class_prototype::uses_class_prototype_protocol;
+pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub use properties::{plain_writable, raw_readable};
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
 pub(crate) use class_prototype::mark_class;

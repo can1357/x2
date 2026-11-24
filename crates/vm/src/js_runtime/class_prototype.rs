@@ -74,6 +74,33 @@ const CTOR_SEALED: i64 = 2;
 /// [`STATE`] bit: the prototype's `[[Prototype]]` is [`PARENT`] rather than its base
 /// class's prototype.
 const PROTO_REPARENTED: i64 = 4;
+/// Some ordinary instance of this exact class has used JS descriptor attributes.
+const INSTANCE_DESCRIPTORS: i64 = 8;
+
+pub(crate) fn ordinary_instance(rt: &Rt, obj: Value) -> bool {
+    Gc::<instance::Instance>::downcast(obj).is_some() && is_js_class(rt.type_of(obj))
+}
+
+/// These receivers cannot use a type-only Python attribute cache: an own JS getter
+/// or read-only field can shadow the raw value in the instance dictionary.
+pub fn uses_instance_descriptors(rt: &Rt, obj: Value) -> bool {
+    obj.is_obj() && state_bits(rt, rt.type_of(obj)) & INSTANCE_DESCRIPTORS != 0
+}
+
+pub(super) fn descriptor_storage(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
+    if !uses_instance_descriptors(rt, obj) { return None; }
+    attrs::existing_dict(rt, obj).filter(|&dict| dict::metadata(dict).is_some())
+}
+
+fn materialize_instance(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
+    if !ordinary_instance(rt, obj) { return Ok(None); }
+    let class = rt.type_of(obj);
+    if state_bits(rt, class) & INSTANCE_DESCRIPTORS == 0 {
+        set_state_bit(rt, class, INSTANCE_DESCRIPTORS)?;
+        slots::type_modified(rt, class, Change::Attribute)?;
+    }
+    attrs::instance_dict(rt, obj)
+}
 
 const METHOD: u32 = WRITABLE | CONFIGURABLE;
 const GETTER: u32 = ACCESSOR | CONFIGURABLE;
@@ -1209,9 +1236,9 @@ pub(super) fn reparented_instance_lookup(rt: &mut Rt, obj: Value, key: Value, re
         return Ok(None);
     }
     if let Some(storage) = attrs::existing_dict(rt, obj)
-        && let Some(value) = dict::lookup(rt, storage, key)?
+        && let Some(property) = properties::own(rt, storage, key)?
     {
-        return Ok(Some(Some(if read { value } else { Value::TRUE })));
+        return Ok(Some(Some(if read { property.read(rt, obj)? } else { Value::TRUE })));
     }
     instance_lookup(rt, obj, key, read)
 }
@@ -1358,6 +1385,11 @@ pub(super) fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Opti
 }
 
 pub(super) fn property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
+    if let Some(storage) = descriptor_storage(rt, obj)
+        && let Some(prop) = properties::own(rt, storage, key)?
+    {
+        return Ok(Some(Some(if read { prop.read(rt, obj)? } else { Value::TRUE })));
+    }
     if !is_key(rt, key) {
         return Ok(None);
     }
@@ -1480,6 +1512,9 @@ pub(super) fn set_property(rt: &mut Rt, obj: Value, key: Value, value: Value) ->
 
 /// `[[DefineOwnProperty]]` of a prototype view or a class.
 pub(super) fn define_own(rt: &mut Rt, obj: Value, key: Value, requested: &Descriptor) -> PyResult<Option<Outcome>> {
+    if let Some(storage) = materialize_instance(rt, obj)? {
+        return properties::define_checked(rt, storage, key, requested).map(Some);
+    }
     let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
     if !is_key(rt, key) {
         return Ok(None);
@@ -1503,6 +1538,9 @@ pub(super) fn define_own(rt: &mut Rt, obj: Value, key: Value, requested: &Descri
 
 /// `[[Delete]]` of a prototype view or a class; a refusal is the strict error.
 pub(super) fn delete_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Outcome>> {
+    if let Some(storage) = descriptor_storage(rt, obj) {
+        return properties::remove(rt, storage, key).map(Some);
+    }
     let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
     if !is_key(rt, key) {
         return Ok(None);
@@ -1580,6 +1618,10 @@ pub(super) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<List>>> {
 
 /// `[[PreventExtensions]]`; `None` for other values.
 pub(super) fn prevent_extensions(rt: &mut Rt, obj: Value) -> PyResult<Option<()>> {
+    if let Some(storage) = materialize_instance(rt, obj)? {
+        properties::prevent_extensions(rt, storage)?;
+        return Ok(Some(()));
+    }
     let Some((side, class)) = resolve(rt, obj) else { return Ok(None) };
     set_state_bit(rt, class, if side == Side::Proto { PROTO_SEALED } else { CTOR_SEALED })?;
     Ok(Some(()))
@@ -1587,6 +1629,9 @@ pub(super) fn prevent_extensions(rt: &mut Rt, obj: Value) -> PyResult<Option<()>
 
 /// `[[IsExtensible]]`; `None` for other values.
 pub(super) fn is_extensible(rt: &Rt, obj: Value) -> Option<bool> {
+    if let Some(storage) = descriptor_storage(rt, obj) {
+        return Some(properties::extensible(rt, storage));
+    }
     let (side, class) = resolve(rt, obj)?;
     Some(extensible(rt, side, class))
 }

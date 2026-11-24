@@ -350,6 +350,7 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
 }
 
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
+    if js_runtime::uses_instance_descriptors(rt, object) { return None; }
     if let Some(map) = Gc::<Dict>::downcast(object) {
         if let Some(plan) = plain_entry(rt, object, map, name) {
             return Some(plan);

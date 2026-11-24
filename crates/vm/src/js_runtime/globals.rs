@@ -1173,7 +1173,8 @@ fn set_integrity(rt: &mut Rt, value: Value, freeze: bool) -> PyResult<Value> {
 /// Whether `value`'s integrity operations are its internal methods' generic composition
 /// (the class views).
 fn generic_object(rt: &Rt, value: Value) -> bool {
-    super::class_prototype::uses_class_prototype_protocol(rt, value)
+    super::class_prototype::ordinary_instance(rt, value)
+        || super::class_prototype::uses_class_prototype_protocol(rt, value)
         || super::function_props::js_function(value).is_some()
 }
 

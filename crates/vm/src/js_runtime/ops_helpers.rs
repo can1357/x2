@@ -1579,6 +1579,9 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
     {
         return Ok(());
     }
+    if super::class_prototype::descriptor_storage(rt, obj).is_some() {
+        return store_instance_property(rt, obj, key, val);
+    }
     if super::class_prototype::set_property(rt, obj, key, val)? {
         return Ok(());
     }
@@ -1590,6 +1593,10 @@ fn set_symbol_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<
     symbols::set(rt, obj, key, val)
 }
 
+fn store_instance_property(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    if super::proxy::set(rt, obj, key, val, obj)? { Ok(()) } else { Err(type_error(rt, "Attempted to assign to readonly property.")) }
+}
+
 /// Ordinary `[[Set]]` of a non-symbol key, below the typed-array hook (which falls back
 /// here, so this must never call back into it).
 pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
@@ -1598,6 +1605,9 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
         return properties::set(rt, storage, key, val);
     }
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
+    if super::class_prototype::descriptor_storage(rt, obj).is_some() {
+        return store_instance_property(rt, obj, key, val);
+    }
     let text = Gc::<Str>::exact(key);
     if let Some(items) = super::js_array(rt, obj) {
         if let Some(index) = text.and_then(index_text)
@@ -1830,12 +1840,19 @@ pub fn uses_python_methods(rt: &Rt, obj: Value) -> bool {
         && !is_callable(rt, obj)
         && !super::uses_class_prototype_protocol(rt, obj)
         && !super::class_prototype::reparented(rt, rt.type_of(obj))
+        && !super::uses_instance_descriptors(rt, obj)
 }
 
 /// The Python tail of [`js_load_method_slow`]: a method descriptor found on the type with
 /// `obj` as its receiver and no bound method allocated ([`attrs::unbound_method`]), else
 /// `attribute::getattr_opt`'s value, else the JS property.
 fn python_method(rt: &mut Rt, obj: Value, key: Value) -> PyResult<(Value, Value)> {
+    if let Some(storage) = super::class_prototype::descriptor_storage(rt, obj)
+        && let Some(prop) = properties::own(rt, storage, key)?
+    {
+        let callee = prop.read(rt, obj)?;
+        return method_with_receiver(rt, Some(callee), obj);
+    }
     let with_receiver = |method: Value| {
         (method, if binds_receiver(method) { obj } else { Value::NO_SELF })
     };

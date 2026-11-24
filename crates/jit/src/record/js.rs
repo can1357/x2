@@ -1089,6 +1089,7 @@ fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
         && Gc::<List>::exact(object).is_none()
         && AnyGen::downcast(object).is_none()
         && !js_runtime::uses_class_prototype_protocol(access::runtime(rec), object)
+        && !js_runtime::uses_instance_descriptors(access::runtime(rec), object)
         && vm::js_runtime::buffers::typed_array(&object).is_none()
 }
 

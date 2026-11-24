@@ -865,7 +865,7 @@ fn ordinary_set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: 
             return Ok(properties::assign(rt, storage, key, value)?.is_ok());
         }
         // An array reports a refused element or `length` store below instead of throwing.
-        if super::js_array(rt, object).is_none() {
+        if super::js_array(rt, object).is_none() && super::class_prototype::descriptor_storage(rt, object).is_none() {
             super::ops_helpers::set_prop(rt, object, key, value)?;
             return Ok(true);
         }
