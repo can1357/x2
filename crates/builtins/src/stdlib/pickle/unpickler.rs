@@ -38,6 +38,8 @@ thread_local! {
 }
 /// The `BINFLOAT` opcode.
 const BINFLOAT: u8 = b'G';
+/// The `MEMOIZE` opcode.
+const MEMOIZE: u8 = 0x94;
 
 // Unpickler instance fields.
 const READ: usize = 0;
@@ -607,19 +609,18 @@ impl Load<'_> {
     /// (a list of floats) without a dispatch each: the same reads, one stack borrow.
     fn load_binfloat(&mut self, rt: &mut Rt) -> PyResult<()> {
         let start = self.read(rt, 8)?;
-        let end = self.input_len();
-        let mut next = start;
+        let data: [u8; 8] = self.input[start..start + 8].try_into().expect("eight bytes");
+        let tail = &self.input[self.next..self.input_len()];
+        let (words, _) = tail.as_chunks::<9>();
+        let count = words.iter().position(|word| word[0] != BINFLOAT).unwrap_or(words.len());
         let mut stack = self.state.stack.borrow_mut();
-        loop {
-            let data: [u8; 8] = self.input[next..next + 8].try_into().expect("eight bytes");
-            stack.push(Value::from_f64(f64::from_be_bytes(data)));
-            next += 8;
-            if end - next < 9 || self.input[next] != BINFLOAT {
-                break;
-            }
-            next += 1;
-        }
-        self.next = next;
+        stack.reserve(1 + count);
+        stack.push(Value::from_f64(f64::from_be_bytes(data)));
+        stack.extend(words[..count].iter().map(|word| {
+            let [_, payload @ ..] = *word;
+            Value::from_f64(f64::from_be_bytes(payload))
+        }));
+        self.next += 9 * count;
         Ok(())
     }
 
@@ -763,13 +764,23 @@ impl Load<'_> {
         Ok(())
     }
 
-    fn load_counted_tuple(&self, rt: &mut Rt, count: usize) -> PyResult<()> {
+    fn load_counted_tuple(&mut self, rt: &mut Rt, count: usize) -> PyResult<()> {
         let length = self.len();
         if length < count {
             return Err(self.underflow(rt));
         }
         let value = self.pop_tuple(rt, length - count)?;
-        self.push(rt, value);
+        // Protocol 4+ follows a nonempty tuple with MEMOIZE. We already know its
+        // top-of-stack operand. Only consume the opcode if it is in this input frame.
+        if self.next < self.input_len() && self.input[self.next] == MEMOIZE {
+            self.next += 1;
+            self.state.stack.borrow_mut().push(value);
+            // Both edges belong to the unpickler. No Python/GC allocation intervenes;
+            // the memo store's whole-object barrier covers the new stack edge too.
+            self.memo_put(rt, self.state.memo_len.get(), value);
+        } else {
+            self.push(rt, value);
+        }
         Ok(())
     }
 
@@ -1414,7 +1425,7 @@ impl Load<'_> {
             b'q' => self.load_binput(rt, 1)?,
             b'r' => self.load_binput(rt, 4)?,
             b'p' => self.load_put(rt)?,
-            0x94 => self.load_memoize(rt)?,
+            MEMOIZE => self.load_memoize(rt)?,
             b'0' => self.load_pop(rt)?,
             b'1' => self.load_pop_mark(rt)?,
             b's' => self.load_setitem(rt)?,

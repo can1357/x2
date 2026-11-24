@@ -514,15 +514,19 @@ fn repeat_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
     construct(rt, class, &[element, times])
 }
 
-fn repeat_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(super) fn repeat_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let count = index_field(rt, this, A);
     if count == 0 {
-        return Err(stop(rt));
+        return Ok(None);
     }
     if count > 0 {
         set_index(rt, this, A, count - 1)?;
     }
-    Ok(field(rt, this, S))
+    Ok(Some(field(rt, this, S)))
+}
+
+fn repeat_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    repeat_step(rt, this)?.ok_or_else(|| stop(rt))
 }
 
 fn repeat_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {

@@ -163,14 +163,15 @@ impl MemoMap {
         }
     }
 
-    /// The memo index and object stored under `key`.
+    /// The memo index stored under `key`. Lookup need not touch the object array:
+    /// the table keeps it only for tracing and for user-visible memo copies.
     #[inline]
-    fn get(&self, key: u64) -> Option<(usize, Value)> {
+    fn index(&self, key: u64) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
         let slot = &self.slots[self.find(key)];
-        (slot.position != EMPTY).then(|| (slot.index, self.objects[slot.position]))
+        (slot.position != EMPTY).then_some(slot.index)
     }
 
     /// Stores (memo index, object) `entry` under `key`: the position in
@@ -365,12 +366,7 @@ struct Save<'p> {
 
 impl Save<'_> {
     fn memo_index(&self, object: Value) -> Option<usize> {
-        self.state
-            .memo
-            .borrow()
-            .entries
-            .get(memo_key(object))
-            .map(|(index, _)| index)
+        self.state.memo.borrow().entries.index(memo_key(object))
     }
 
     /// `_Pickler_Write`. Inlined so opcode writes of constant length compile to a capacity
@@ -1042,38 +1038,44 @@ impl Save<'_> {
         if !self.bin || self.persistent_id.is_some() {
             return 0;
         }
-        // `boundary` ends the frame before an opcode once it holds `FRAME_SIZE_TARGET`
-        // bytes; the opcode after that, which opens the next frame, is left to `save`.
-        let limit = match (self.framing, self.frame_start) {
-            (false, _) => usize::MAX,
-            (true, Some(start)) => start + FRAME_HEADER_SIZE + FRAME_SIZE_TARGET,
+        let length = self.out.len();
+        // The last opcode may cross the target; `boundary` then ends the frame before
+        // the next opcode. Opening a new frame (or flushing a file) stays in `save`.
+        let count = match (self.framing, self.frame_start) {
             (true, None) => return 0,
+            (true, Some(start)) => {
+                let stop = start + FRAME_HEADER_SIZE + FRAME_SIZE_TARGET;
+                (end - index).min(stop.saturating_sub(length).div_ceil(9))
+            }
+            (false, _) => end - index,
         };
-        let room = 9 * (end - index);
-        if self.out.capacity() - self.out.len() < room {
+        // SAFETY: neither growing the Rust Vec nor writing its spare bytes runs Python,
+        // allocates in the GC, or mutates the list.
+        let items = unsafe { list::items_slice(&items) };
+        let items = &items[index..index + count];
+        if !items.first().is_some_and(|item| item.is_float()) {
+            return 0;
+        }
+        let room = items.len() * 9;
+        if self.out.capacity() - length < room {
             self.grow(room);
         }
-        // SAFETY: the loop does not mutate the list, allocate in the GC, or call Python.
-        let items = unsafe { list::items_slice(&items) };
         let mut saved = 0;
-        for &item in &items[index..end] {
-            if !item.is_float() || self.out.len() >= limit {
+        for (&item, slot) in items.iter().zip(self.out.spare_capacity_mut().chunks_exact_mut(9)) {
+            if !item.is_float() {
                 break;
             }
-            let [b0, b1, b2, b3, b4, b5, b6, b7] = item.as_f64().to_be_bytes();
-            let data = [BINFLOAT, b0, b1, b2, b3, b4, b5, b6, b7];
-            let length = self.out.len();
-            // SAFETY: the room reserved above covers 9 bytes for each item before `end`.
+            let out = slot.as_mut_ptr().cast::<u8>();
+            // SAFETY: the chunk contains nine writable bytes. The payload after the
+            // opcode is not necessarily aligned for a u64.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    self.out.as_mut_ptr().add(length),
-                    data.len(),
-                );
-                self.out.set_len(length + data.len());
+                out.write(BINFLOAT);
+                out.add(1).cast::<u64>().write_unaligned(item.as_f64().to_bits().to_be());
             }
             saved += 1;
         }
+        // SAFETY: exactly the first `saved` chunks have been initialized.
+        unsafe { self.out.set_len(length + saved * 9) };
         saved
     }
 

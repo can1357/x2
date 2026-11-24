@@ -593,7 +593,7 @@ pub struct DictIncrement {
     pub accepts: fn(&Rt, Value) -> bool,
     /// Returns the new immediate int; `None` means fallback with no effect.
     /// Like a trace body, it must not run Python or inspect the calling frame.
-    pub run: fn(&mut Rt, Value, Value) -> Option<PyResult<Value>>,
+    pub run: TraceFn,
 }
 
 /// A trace body for a builtin taking one formatted string and one keyword argument.

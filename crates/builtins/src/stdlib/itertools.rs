@@ -94,6 +94,9 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             },
             &[],
         )?;
+        if core::ptr::eq(key, &REPEAT_TYPE) {
+            ty.iternext.set(Some(repeat_step));
+        }
         vm.register_type(key, ty);
         crate::module::add(vm, module, name, ty.value(&vm.rt))?;
     }

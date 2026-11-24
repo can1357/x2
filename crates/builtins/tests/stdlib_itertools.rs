@@ -208,6 +208,17 @@ class RepeatSubclass(it.repeat): pass
 assert repr(RepeatSubclass(1, 2)) == 'RepeatSubclass(1, 2)', 'repeat heap subclass type name'
 RepeatSubclass.__name__ = 'dotted.RepeatName'
 assert repr(RepeatSubclass(1, 2)) == 'RepeatName(1, 2)', 'repeat last tp_name component'
+class Stopped(it.repeat):
+    def __next__(self):
+        raise StopIteration('from subclass')
+wrapped = zip(Stopped(1))
+try:
+    next(wrapped)
+except StopIteration as exc:
+    assert exc.args == ('from subclass',)
+else:
+    assert False, 'zip skipped overridden __next__'
+assert next(wrapped, 42) == 42
 ");
 }
 

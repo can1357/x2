@@ -375,6 +375,9 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   a stand-in (kind 1) or a twin's fields followed by its original code object (kind 2).
   Kinds 1 and 2 are referenceable once rebuilt; CPython's `'c'` is refused.
 - **`_pickle`**: global names are mangled (`A.__B` → `A._A__B`) before lookup and output.
+  Consecutive `BINFLOAT` opcodes in numeric lists share one output reservation. A run
+  stops at the same opcode boundary as individual writes; decoding never reads across
+  the current frame to extend a run.
 - **`_sre`**: `Pattern.prefixmatch`/`Scanner.prefixmatch` (`match` is an alias whose
   argument errors name `prefixmatch`); locale-ignoring sets test both cases per member.
   Searches skip only starts ruled out by the executable pattern, not by caller-supplied
@@ -385,6 +388,8 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   Its AArch64 and x86-64 kernels specialize on one-, two-, or four-byte units and have a
   bounded backtracking stack. Unsupported SRE translations (including locale-dependent
   predicates) stay on SRE; a native bailout is not a negative match.
+  Traced calls and mutable buffer exports can take the bounded native slice too. They
+  decline at its first poll rather than invoking Python with borrowed storage.
 
   **Incremental search (x2 extension):** `s = re.compile(pattern).stream()`,
   `s.push(chunk)`, `s.matched`. After every push the boolean answers whether the *whole
@@ -471,6 +476,8 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   replace `write` between the argument and the newline. "Unshadowed" means the instance
   dict has no `write` key: other instance attributes (the `mode` that `sys.stdout` and every
   file from `open()` carry) do not disable the direct path.
+  A fused ASCII formatting-and-write plan is laid out in the sink caller's stack
+  workspace; its piece table and digit buffer are not copied back as a return value.
 - **`_locale`**: `getencoding()` ignores UTF-8 mode; `setlocale(category, locale=None, /)`.
 - **`_bisect`**, **`itertools`**: `lo`/`n`/`r cannot be negative`, checked while binding.
   `bisect_left`/`bisect_right` of a float in an exact list or tuple (no `lo`, `hi`, `key`)

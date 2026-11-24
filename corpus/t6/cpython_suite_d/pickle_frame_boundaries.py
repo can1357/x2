@@ -4,6 +4,7 @@
 # _pickle caps reads at the current FRAME's end (PEP 3154, gh-154848): an argument crossing
 # the boundary and a FRAME opened inside an unfinished one are rejected, from bytes and from
 # files; a frame header that drains its frame, and ordinary framed pickles, still load.
+from hashlib import sha256
 import io
 import pickle
 
@@ -40,6 +41,18 @@ big = [bytes(range(256)) * 300, "x" * 70000, list(range(20000))]
 for proto in (4, 5):
     blob = pickle.dumps(big, protocol=proto)
     print(proto, all(load() == big for name, load in readers(blob)))
+# A run of BINFLOATs crosses both list-batch and frame boundaries, and ends before
+# a different opcode. Pin the C pickler's framing and negative-zero representation.
+numbers = [-0.0, 1.25, float("inf"), -12.5] * 2000 + [17, -0.0]
+for proto, digest in (
+    (1, "2817a9eb42f9c51cc4b1e2c5a1f358571fccffa3fdb5c30ea626cbb3004e0d4b"),
+    (4, "960d470b1558c3820cf0681ee7561379fbb675216c3571c589e8c6fe200dbcb0"),
+):
+    blob = pickle.dumps(numbers, proto)
+    assert sha256(blob).hexdigest() == digest
+    for name, load in readers(blob):
+        assert sha256(pickle.dumps(load(), proto)).hexdigest() == digest, name
+
 stream = io.BytesIO(pickle.dumps(1, 4) + pickle.dumps("two", 4))
 u = pickle.Unpickler(stream)
 print(u.load(), u.load())
