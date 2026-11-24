@@ -307,42 +307,17 @@ export class HTTPParser {
 					break;
 				}
 				case CHUNK_SIZE: {
-					let lf = -1;
-					for (let i = at; i < length; i++) {
-						if (data[i] === 10) {
-							lf = i;
-							break;
+					const frame = native.parseChunk(data, at, length);
+					if (typeof frame === "number") {
+						if (frame === 0) {
+							this.pending = data.subarray(at);
+							return undefined;
 						}
+						if (frame === -3) return parserFail(this, "HPE_STRICT", "Expected LF after chunk size");
+						return parserFail(this, "HPE_INVALID_CHUNK_SIZE", frame === -2 ? "Chunk size overflow" : "Invalid character in chunk size");
 					}
-					if (lf === -1) {
-						if (length - at > 4096) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
-						this.pending = data.subarray(at);
-						return undefined;
-					}
-					let size = 0;
-					let digits = 0;
-					let i = at;
-					for (; i < lf; i++) {
-						const c = data[i];
-						let v: number;
-						if (c >= 48 && c <= 57) v = c - 48;
-						else if (c >= 97 && c <= 102) v = c - 87;
-						else if (c >= 65 && c <= 70) v = c - 55;
-						else break;
-						size = size * 16 + v;
-						digits++;
-						if (size > Number.MAX_SAFE_INTEGER) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Chunk size overflow");
-					}
-					if (digits === 0) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
-					// The rest of the line: optional whitespace and `;extensions`, then CR.
-					let end = lf;
-					if (end > i && data[end - 1] === 13) end--;
-					while (i < end && (data[i] === 32 || data[i] === 9)) i++;
-					if (i < end && data[i] !== 59) return parserFail(this, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
-					for (let j = i; j < end; j++) {
-						if (data[j] === 13) return parserFail(this, "HPE_STRICT", "Expected LF after chunk size");
-					}
-					at = lf + 1;
+					at = frame[0];
+					const size = frame[1];
 					if (size === 0) {
 						this.state = TRAILERS;
 						if (this.trailers.length) this.trailers = [];

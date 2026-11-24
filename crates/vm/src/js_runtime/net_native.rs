@@ -21,6 +21,7 @@
 //! | `lookup(host, family, flags)` | `getaddrinfo`: `[[address, family], …]` in resolver order, or an error code (`ENOTFOUND`, `EAI_AGAIN`, …) |
 //! | `aiFlags()` | `[AI_ADDRCONFIG, AI_V4MAPPED, AI_ALL]` |
 //! | `parseHead(bytes, start, end, response, maxSize)` | an HTTP/1 message head (below) |
+//! | `parseChunk(bytes, start, end)` | `[bodyStart, length]`, `0` if incomplete, or a negative chunk error |
 //! | `isHttpToken(text)` / `hasInvalidHeaderChar(text)` | HTTP token and field-value validation |
 //! | `lowerHttpHeader(text)` | ASCII header name in lowercase, or `None` for a non-ASCII name |
 //! | `simpleHttpUrl(text)` | offsets and port for a canonical HTTP URL, or `None` for the full URL parser |
@@ -1142,6 +1143,53 @@ fn parse_head_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 value_entry!(parse_head_entry, parse_head_native, a, b, c, d, e);
 static PARSE_HEAD_SIG: NativeSig = value_sig(parse_head_entry as *const (), V5);
 
+#[derive(Debug, Eq, PartialEq)]
+enum ChunkError { Size = 1, Overflow, LineEnd }
+
+/// A chunk-size line, without the body. Keep the length exact in a JS Number.
+fn chunk_line(bytes: &[u8]) -> Result<Option<(usize, u64)>, ChunkError> {
+    let Some(lf) = bytes.iter().position(|&byte| byte == b'\n') else {
+        return if bytes.len() > 4096 { Err(ChunkError::Size) } else { Ok(None) };
+    };
+    let line = bytes[..lf].strip_suffix(b"\r").unwrap_or(&bytes[..lf]);
+    let mut size = 0u64;
+    let mut digits = 0;
+    while let Some(&byte) = line.get(digits) {
+        let value = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => break,
+        };
+        size = size * 16 + u64::from(value);
+        if size >= 1 << 53 { return Err(ChunkError::Overflow); }
+        digits += 1;
+    }
+    if digits == 0 { return Err(ChunkError::Size); }
+    let rest = &line[digits..];
+    if let Some(first) = rest.iter().position(|&b| !matches!(b, b' ' | b'\t')) {
+        if rest[first] != b';' { return Err(ChunkError::Size); }
+        if rest[first..].contains(&b'\r') { return Err(ChunkError::LineEnd); }
+    }
+    Ok(Some((lf + 1, size)))
+}
+
+fn parse_chunk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let start = usize::try_from(int_arg(rt, arg(args, 1), "start")?).unwrap_or(0);
+    let end = usize::try_from(int_arg(rt, arg(args, 2), "end")?).unwrap_or(0);
+    buffers::with_source(rt, arg(args, 0), |rt, bytes| {
+        let end = end.min(bytes.len());
+        match chunk_line(&bytes[start.min(end)..end]) {
+            Ok(Some((offset, size))) => list::from_slice(rt, &[int_value((start + offset) as i64), int_value(size as i64)]),
+            Ok(None) => Ok(int_value(0)),
+            Err(error) => Ok(int_value(-(error as i64))),
+        }
+    })
+}
+
+value_entry!(parse_chunk_entry, parse_chunk, a, b, c);
+static PARSE_CHUNK_SIG: NativeSig = value_sig(parse_chunk_entry as *const (), V3);
+
 // ---------------------------------------------------------------------------------------
 // Arguments and the module.
 // ---------------------------------------------------------------------------------------
@@ -1176,6 +1224,7 @@ static NET_FUNCTIONS: &[MethodDef] = &[
     positional("lowerHttpHeader", 1, lower_http_header).with_sig(&LOWER_HTTP_HEADER_SIG),
     positional("simpleHttpUrl", 1, simple_http_url).with_sig(&SIMPLE_HTTP_URL_SIG),
     positional("parseHead", 5, parse_head_native).with_sig(&PARSE_HEAD_SIG),
+    positional("parseChunk", 3, parse_chunk).with_sig(&PARSE_CHUNK_SIG),
 ];
 
 /// The `internal:net` module object, built once per interpreter.
@@ -1188,7 +1237,7 @@ pub(super) fn net_module(vm: &mut VmThread) -> PyResult<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeadError, is_text, is_token, parse_head, simple_http_url_parts};
+    use super::{ChunkError, HeadError, chunk_line, is_text, is_token, parse_head, simple_http_url_parts};
 
     fn text<'a>(bytes: &'a [u8], range: (usize, usize)) -> &'a [u8] {
         &bytes[range.0..range.1]
@@ -1208,6 +1257,16 @@ mod tests {
         assert_eq!(&bytes[head.body..], b"body");
         assert_eq!(parse_head(b"GET / HTTP/1.1\r\nHost: x\r\n", false, 16384), Ok(None));
         assert_eq!(parse_head(b"GET / HTTP/1.0\nA: b\n\n", false, 16384).expect("bare LF").expect("complete").minor, 0);
+    }
+
+    #[test]
+    fn chunk_lengths_and_incomplete_extensions() {
+        assert_eq!(chunk_line(b"A ;ext=val\r"), Ok(None));
+        assert_eq!(chunk_line(b"A ;ext=val\r\nbody"), Ok(Some((12, 10))));
+        assert_eq!(chunk_line(b"1fffffffffffff\n"), Ok(Some((15, (1 << 53) - 1))));
+        assert_eq!(chunk_line(b"20000000000000\n"), Err(ChunkError::Overflow));
+        assert_eq!(chunk_line(b"f x\n"), Err(ChunkError::Size));
+        assert_eq!(chunk_line(b"f;foo\rbar\n"), Err(ChunkError::LineEnd));
     }
 
     #[test]

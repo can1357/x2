@@ -30,8 +30,9 @@ code that the host drives, not a JS socket API.
 4. `node:http` parses message heads natively (`internal:net` `parseHead`, llhttp's
    strictness for methods, tokens, header values, line ends and the 16 KiB head limit).
    The native pass returns the raw header pairs, content length, and framing flags from
-   **all** fields. TypeScript consumes the body (fixed length, chunks with extensions and
-   trailers, or until close). The rest follows Node's `_http_*.js` at v26: header order and framing
+   **all** fields. A second native, `parseChunk`, scans one chunk-size line and validates
+   its hexadecimal length and extension. TypeScript buffers incomplete lines and delivers
+   body slices and trailers in wire order. The rest follows Node's `_http_*.js` at v26: header order and framing
    choices, keep-alive and `Agent` pooling, `globalAgent` with keep-alive, pipelining,
    server timeouts and error responses.
 5. `node:stream` ports Node's stream state machines (`Readable`, `Writable`, `Duplex`,
