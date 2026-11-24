@@ -959,12 +959,15 @@ export class ClientHttp2Session extends EventEmitter {
 		this.#nextStreamId += 2;
 		this.#streams.set(id, stream);
 		const requestEnded = stream.writableEnded;
-		stream._assignId(id, requestEnded);
 		const sensitive = (stream.sentHeaders as OutgoingHeaders)[sensitiveHeaders];
 		const block = encodeHeaderFields(fields, Array.isArray(sensitive) ? sensitive : []);
+		// The headers go out before `_assignId`, which flushes a body that was written while
+		// the session was still connecting: a DATA frame ahead of its HEADERS is a protocol
+		// error the peer answers with GOAWAY ("DATA: stream in idle").
 		for (const frame of encodeHeaderBlock(id, block, requestEnded, this._peerMaxFrameSize())) {
 			this._sendFrame(frame);
 		}
+		stream._assignId(id, requestEnded);
 	}
 
 	/** Writes a frame to the socket, queueing it while the socket's buffer is full. */

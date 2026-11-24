@@ -127,6 +127,18 @@ class RawConnection {
 		for (const wake of waiters) wake();
 	}
 
+	/** The earliest queued frame whose type is in `types`, waiting for one if needed. */
+	async nextFrameOf(types: readonly number[]): Promise<Frame> {
+		for (;;) {
+			for (let index = 0; index < this.#queue.length; index++) {
+				if (types.includes(this.#queue[index][0])) return this.#queue.splice(index, 1)[0];
+			}
+			const waiting = Promise.withResolvers<void>();
+			this.#waiters.push(waiting.resolve);
+			await waiting.promise;
+		}
+	}
+
 	/**
 	 * The next frame of `type`, waiting for one if it has not arrived yet. Frames of other
 	 * types stay queued, so a scenario can read the frames it cares about in any order.
@@ -313,6 +325,31 @@ await scenario("get", Buffer.alloc(0), async (server, url) => {
 	connection.sendHeaders(headers[2], Buffer.concat([Buffer.from([0x88]), literalNew("content-type", "text/plain")]));
 	await connection.barrier();
 	connection.sendData(headers[2], Buffer.from("hello"), FLAG_END_STREAM);
+	await connection.barrier();
+	const closing = Promise.withResolvers<void>();
+	session.close(() => closing.resolve());
+	await closing.promise;
+});
+
+// A body written before the session connects must not overtake its own HEADERS frame: the
+// peer answers a DATA frame on an idle stream with GOAWAY PROTOCOL_ERROR.
+await scenario("earlybody", Buffer.alloc(0), async (server, url) => {
+	const accepted = server.accept();
+	const session = http2.connect(url);
+	session.on("error", (error: NodeJS.ErrnoException) => console.log(`earlybody session error ${error.code}`));
+	const request = session.request({ ":method": "POST", ":path": "/earlybody" });
+	console.log(`earlybody pending ${request.pending}`);
+	request.write("early");
+	request.end();
+	request.on("response", (headers: Record<string, unknown>) => console.log(`earlybody response ${show(headers)}`));
+	drain(request);
+	const connection = await accepted;
+	const first = await connection.nextFrameOf([FRAME_HEADERS, FRAME_DATA]);
+	console.log(`earlybody first ${first[0] === FRAME_HEADERS ? "headers" : "data"}`);
+	const second = await connection.nextFrameOf([FRAME_HEADERS, FRAME_DATA]);
+	console.log(`earlybody second ${second[0] === FRAME_DATA ? "data" : "headers"} ${second[3].toString()}`);
+	connection.sendHeaders(first[2], Buffer.from([0x88]));
+	connection.sendData(first[2], Buffer.alloc(0), FLAG_END_STREAM);
 	await connection.barrier();
 	const closing = Promise.withResolvers<void>();
 	session.close(() => closing.resolve());
