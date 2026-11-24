@@ -245,8 +245,10 @@ word; releasing it withdraws that pointer before the block can be freed.
 | `POLL_ASYNC_EXC` | The block to which the exception was posted. |
 | `POLL_SIGNAL`, `POLL_PENDING_CALL`, `POLL_REMOTE` | Main block; the signal bridge also wakes its wait word, while remote work runs only at an eval-breaker site. |
 
-`POLL_WEAKREF` is outside the trace's low-byte mask. Pending C calls have their own bit so a
-worker consuming shared collector work cannot clear main's notification.
+`POLL_CPU_PROFILE` targets the main block only while sampling is enabled; the timer posts a
+request but never inspects the stack. `POLL_WEAKREF` is outside the trace's low-halfword
+mask. Pending C calls have their own bit so a worker consuming shared collector work
+cannot clear main's notification.
 
 ### 4.4 Where polls happen
 

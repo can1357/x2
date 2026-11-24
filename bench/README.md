@@ -136,6 +136,35 @@ forks their workers. End to end, those programs need `fork` (fasta/5-m and knucl
 with `X2_MP_START_METHOD=fork` as its PLB entry would (ADR 0169), and on macOS, whose default
 `spawn` breaks them, both are told to fork. Nothing is recorded.
 
+## CPU and heap profiles
+
+```sh
+x2 --cpu-prof --cpu-prof-md bench/str_concat.py
+x2 --heap-prof app.ts
+x2 --heap-prof-md -e 'globalThis.cache = new Map()'
+```
+
+These flags work with Python and JavaScript/TypeScript VM programs. Put them before the
+script or `-c`/`-e` code; for Bun commands, `BUN_OPTIONS` also accepts them. Reports go in
+the working directory at exit. `x2 test --isolate` writes a separate profile for each
+worker and the runner. Program stdout and exit status are unchanged, including
+for `sys.exit()` and `process.exit()`. An immediate OS exit or a fatal signal bypasses
+the exit hook.
+
+- `--cpu-prof`: open `CPU.*.cpuprofile` in Chrome DevTools **Performance**. The profiler
+  samples the main VM thread at safepoints. It does not unwind native calls or sample
+  worker threads; use `samply` with `--jit-perf` for native stacks.
+- `--cpu-prof-md`: read `CPU.*.md` for hot functions and their source locations. With both
+  CPU flags, JSON and Markdown describe the same samples.
+- `--heap-prof`: `Heap.*.heapprofile` is a V8-format snapshot of the live managed heap, not
+  an allocation timeline or process RSS. Open it in DevTools **Memory** (rename it to
+  `.heapsnapshot` if the file picker filters by extension).
+  Node sizes include managed backing allocations as separate nodes, not off-heap buffers.
+  References come from the collector and need not have a property name.
+- `--heap-prof-md`: `Heap.*.md` lists live objects, sizes and references as Markdown.
+  As in [Bun](https://bun.com/docs/project/benchmarking#heap-profiling), selecting both
+  heap flags writes only Markdown.
+
 ## Seeing what the JIT made
 
 To measure the instruction codecs separately from trace compilation, run

@@ -791,12 +791,13 @@ pub struct Thread {
 | `pub const POLL_SIGNAL: u32` | bit 1: Python signal handlers must run |
 | `pub const POLL_ASYNC_EXC: u32` | bit 2: an asynchronous exception was delivered |
 | `pub const POLL_QUEUES_DUE: u32` | bit 3: the work `POLL_WEAKREF` requested must not wait for JIT trace code to leave (it waited through further collections) |
-| `pub const POLL_WEAKREF: u32` | bit 8: requests the "collector queues" service (Phase 7, [gc.md](gc.md)): queued weak-reference callbacks run first, then finalizers. Outside `TRACE_POLL_BITS`: trace code does not leave for it ([jit.md](jit.md) §10.5 "Determinism") |
+| `pub const POLL_WEAKREF: u32` | bit 16: requests the "collector queues" service (Phase 7, [gc.md](gc.md)): queued weak-reference callbacks run first, then finalizers. Outside `TRACE_POLL_BITS`: trace code does not leave for it ([jit.md](jit.md) §10.5 "Determinism") |
 | `pub const POLL_COLLECTED: u32` | bit 4: a collection finished and its statistics await the collection hook |
 | `pub const POLL_GIL: u32` | bit 5: another thread has waited a switch interval for the GIL |
 | `pub const POLL_REMOTE: u32` | bit 6: `sys.remote_exec` posted a script for the main thread |
 | `pub const POLL_PENDING_CALL: u32` | bit 7: run C pending calls on the main thread |
-| `pub const TRACE_POLL_BITS: u32` | `0xff`, the low byte: the bits JIT trace code (a loop's `POLL`, fast exit blocks) leaves for |
+| `pub const POLL_CPU_PROFILE: u32` | bit 8: sample the main VM thread's published stack |
+| `pub const TRACE_POLL_BITS: u32` | `0xffff`, the low halfword: the bits JIT trace code (a loop's `POLL`, fast exit blocks) leaves for |
 | `pub const DEFAULT_RECURSION_LIMIT: u32` | 1000, as in CPython |
 | `pub const fn new(stack_start: *mut Value, stack_end: *mut Value) -> Thread` | No frame running: `base = high_water = stack_start`, `exc = NONE`, no poll bits set. |
 | `pub fn request_poll(&self, bits: u32)` | Sets bits (relaxed `fetch_or`); safe from signal handlers and other threads. |

@@ -841,7 +841,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule.
   Trace code does not leave for the work a collection queues (`Thread::POLL_WEAKREF`:
   weak-reference callbacks, finalizers, C-API releases): loop and same-frame link `POLL`s
-  and the fast exit blocks load only the poll word's low byte (`Thread::TRACE_POLL_BITS`).
+  and the fast exit blocks load only the poll word's low halfword (`Thread::TRACE_POLL_BITS`).
   The work runs at
   the interpreter's next poll or at the next slow exit (`x2_jit_exit` services every pending
   bit). Leaving for it changed the path: the run re-entered the trace at its start, whose

@@ -84,6 +84,7 @@ pub(crate) fn bun_test_aliases() -> bool {
 }
 
 static FUNCTIONS: &[MethodDef] = &[
+    MethodDef::method("writeExitProfiles", NativeFn::JsNoArgs(write_exit_profiles)),
     MethodDef::method("promiseState", NativeFn::JsOneArg(promise_state)).with_sig(&PROMISE_STATE_SIG),
     MethodDef::method("promiseStatus", NativeFn::JsOneArg(promise_status)).with_sig(&PROMISE_STATUS_SIG),
     MethodDef::method("setDateNow", NativeFn::JsOneArg(set_date_now)).with_sig(&SET_DATE_NOW_SIG),
@@ -92,6 +93,12 @@ static FUNCTIONS: &[MethodDef] = &[
     // No `NativeSig`: runs the event loop, so arbitrary JS callbacks run during the call.
     MethodDef::method("waitForPromise", NativeFn::JsOneArg(wait_for_promise)),
 ];
+
+/// The test command calls `_exit`, bypassing guest shutdown and the normal profile writer.
+fn write_exit_profiles(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    vm_of(rt).write_exit_profiles();
+    Ok(Value::UNDEFINED)
+}
 
 /// The module object, built once per interpreter.
 ///

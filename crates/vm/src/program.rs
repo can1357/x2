@@ -169,6 +169,33 @@ pub enum Target {
     },
 }
 
+/// Profile files to write on program exit. Both CPU formats can share a capture;
+/// Markdown takes precedence when both heap formats are requested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileOptions {
+    /// `--cpu-prof`: a Chrome DevTools CPU profile.
+    pub cpu: bool,
+    /// `--cpu-prof-md`: a Markdown CPU profile.
+    pub cpu_md: bool,
+    /// `--heap-prof`: a V8 heap snapshot.
+    pub heap: bool,
+    /// `--heap-prof-md`: a Markdown heap profile.
+    pub heap_md: bool,
+}
+
+impl ProfileOptions {
+    fn take(&mut self, arg: &str) -> bool {
+        match arg {
+            "--cpu-prof" => self.cpu = true,
+            "--cpu-prof-md" => self.cpu_md = true,
+            "--heap-prof" => self.heap = true,
+            "--heap-prof-md" => self.heap_md = true,
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// Everything a command line decides before the interpreter starts.
 #[derive(Clone, Debug)]
 pub struct Invocation {
@@ -201,6 +228,8 @@ pub struct Invocation {
     /// `-X tracemalloc[=N]`, `PYTHONTRACEMALLOC=N`: frames `_tracemalloc.start` keeps; 0
     /// does not trace.
     pub tracemalloc: u32,
+    /// File profiles requested for this invocation.
+    pub profiles: ProfileOptions,
     /// Bun's `--no-addons`: `process.dlopen` and `require` of `.node` addons are refused.
     pub no_addons: bool,
 }
@@ -293,6 +322,8 @@ x2 options:
 --jit-hotloop=N, --jit-maxmcode=MiB : JIT tuning
 --jit-dump=ir,asm,bc,trace : listings to stdout (IR, annotated disassembly, bytecode), events to stderr
 --jit-perf[=jitdump|map] : describe JIT code to samply/perf (/tmp/jit-PID.dump or /tmp/perf-PID.map)
+--cpu-prof / --cpu-prof-md : sample VM stacks; write DevTools JSON, Markdown, or both on exit
+--heap-prof / --heap-prof-md : snapshot the live heap on exit (V8 JSON; Markdown takes precedence)
 --baseline=off|on|always, --baseline-stress : the baseline template compiler (on by default)
 --baseline-hotfunc=N, --baseline-maxmcode=MiB : baseline compile threshold and code limit
 --dump=tokens|ast|ast-pos|sym|bc|live FILE : print a canonical dump of FILE
@@ -426,9 +457,34 @@ pub fn parse_command_line(
     parse_python_command_line(args, env)
 }
 
-/// The source `x2 test` runs: the bundled `bun test` runner over the remaining arguments.
-const BUN_TEST_SOURCE: &str =
-    "import { main } from \"internal:bun/test/cli\";\nawait main(process.argv.slice(1));\n";
+/// Start the bundled test runner with the same profile switches for its isolated workers.
+fn bun_test_source(profiles: ProfileOptions) -> String {
+    let mut source = String::from(
+        "import { main } from \"internal:bun/test/cli\";\nawait main(process.argv.slice(1), [",
+    );
+    for (flag, enabled) in [
+        ("--cpu-prof", profiles.cpu),
+        ("--cpu-prof-md", profiles.cpu_md),
+        ("--heap-prof", profiles.heap),
+        ("--heap-prof-md", profiles.heap_md),
+    ] {
+        if enabled {
+            let _ = write!(source, "\"{flag}\",");
+        }
+    }
+    source.push_str("]);\n");
+    source
+}
+
+/// These `bun test` options consume their next argument even if it spells a runtime
+/// flag (e.g. `test -t --cpu-prof`). `--bail` consumes only a decimal count.
+/// Matches `VALUE_FLAGS` and their aliases in `internal:bun/test/cli.ts`.
+fn takes_test_value(arg: &str) -> bool {
+    matches!(arg, "--timeout" | "--rerun-each" | "--retry" | "--seed" | "-t" | "--grep"
+        | "--test-name-pattern" | "--reporter" | "--reporter-outfile" | "--max-concurrency"
+        | "--path-ignore-patterns" | "-r" | "--require" | "--import" | "--preload"
+        | "-c" | "--config" | "--cwd" | "--shard")
+}
 
 /// Bun's command line, when the first argument (after Bun's runtime flags) is one of its
 /// commands or a JavaScript/TypeScript file:
@@ -439,8 +495,8 @@ const BUN_TEST_SOURCE: &str =
 /// - `x2 test [args...]` runs Bun's test runner (`internal:bun/test/cli`).
 ///
 /// `BUN_OPTIONS` (split as a shell would) goes before the arguments, as in Bun. Bun's runtime
-/// flags `--no-ffi-cc` and `--no-addons` may stand before the command, between `run` and its
-/// file, or among `test`'s arguments; `--no-addons` sets [`Invocation::no_addons`] and
+/// flags (including [`ProfileOptions`], `--no-ffi-cc` and `--no-addons`) may stand before
+/// the command, between `run` and its file, or among `test`'s options. `--no-addons` sets [`Invocation::no_addons`] and
 /// `--no-ffi-cc` is accepted and ignored (`bun:ffi`'s `cc` never compiles). `process.argv` is `[execPath, ...args]` for `-e`, `-p` and
 /// `test`. `None` for every other command line, which is CPython's.
 fn parse_bun_command_line(
@@ -501,9 +557,23 @@ fn parse_bun_command_line(
             as_module(in_cwd("[eval]"), source, rest, flags)
         }
         "test" => {
-            let rest: Vec<String> = rest.iter().filter(|arg| !flags.take(arg)).cloned().collect();
+            let mut literal = false;
+            let mut value = false;
+            tokens.extract_if(index + 1.., |arg| {
+                if literal || std::mem::take(&mut value) {
+                    return false;
+                }
+                literal = arg == "--";
+                value = takes_test_value(arg);
+                flags.take(arg)
+            }).for_each(drop);
             // An `internal:` name keeps the runner's own frames out of reported stacks.
-            as_module("internal:bun/test/main".to_owned(), BUN_TEST_SOURCE.to_owned(), &rest, flags)
+            as_module(
+                "internal:bun/test/main".to_owned(),
+                bun_test_source(flags.profiles),
+                &tokens[index + 1..],
+                flags,
+            )
         }
         file if is_ts_or_js_file(Path::new(file)) && (index > 0 || env("BUN_OPTIONS").is_some()) => {
             as_file(&tokens[index..], flags)
@@ -516,6 +586,7 @@ fn parse_bun_command_line(
 #[derive(Clone, Copy, Default)]
 struct BunFlags {
     no_addons: bool,
+    profiles: ProfileOptions,
 }
 
 impl BunFlags {
@@ -524,13 +595,14 @@ impl BunFlags {
         match arg {
             "--no-ffi-cc" => {}
             "--no-addons" => self.no_addons = true,
-            _ => return false,
+            _ => return self.profiles.take(arg),
         }
         true
     }
 
     fn apply(self, invocation: &mut Invocation) {
         invocation.no_addons = self.no_addons;
+        invocation.profiles = self.profiles;
     }
 }
 
@@ -634,6 +706,7 @@ fn parse_python_command_line(
         ..VmConfig::default()
     };
     let mut flags = Flags::default();
+    let mut profiles = ProfileOptions::default();
     let mut xoptions: Vec<(String, Option<String>)> = Vec::new();
     let mut first_cpu_count = None;
     let mut bytes_warning = 0_u8;
@@ -668,6 +741,7 @@ fn parse_python_command_line(
                     )));
                 }
                 "version" => version = version.saturating_add(1),
+                _ if profiles.take(arg) => {}
                 _ => x2_option(long, arg, &mut config, &mut record_file)?,
             }
             continue;
@@ -951,6 +1025,7 @@ fn parse_python_command_line(
         cpu_count,
         record_file,
         tracemalloc,
+        profiles,
         no_addons: false,
     })))
 }
@@ -1765,6 +1840,7 @@ pub fn run(vm: &mut VmThread, target: &Target) -> u8 {
     vm.run_exit_hooks();
     shutdown_threads(vm);
     vm.gil().set_finalizing();
+    vm.write_exit_profiles();
     vm.set_finalizing();
     vm.finalize_at_exit();
     vm.flush_std_streams();

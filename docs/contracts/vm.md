@@ -1223,7 +1223,9 @@ limit and the record file. Readers: `sys.flags` (builtins `sys`), the standard s
 level) for scripts, imports and loaders.
 
 `program::run(vm, &Target) -> u8` (`run_file` is its `Script` case) keeps the exit order
-above. `__main__`'s namespace order is CPython's: `__name__ __doc__ __package__ __loader__
+above. The CLI writes CPU and heap profiles after exit hooks and thread shutdown, before
+exit finalizers; the bundled Bun test runner writes them before its fast exit. `__main__`'s namespace order
+is CPython's: `__name__ __doc__ __package__ __loader__
 __spec__ __builtins__` (the `builtins` module) then, for a file or stdin, `__file__`
 (`'<stdin>'` for stdin) and `__cached__ = None`; `__loader__` is
 `SourceFileLoader('__main__', path)` for a script, `BuiltinImporter` otherwise. `-x` blanks

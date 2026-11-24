@@ -1,9 +1,35 @@
 //! Shared JSON lexical kernels for the JavaScript and Python runtimes.
 
+use std::io::{self, Write};
+
 pub mod number;
 mod text;
 
 pub use text::{NUMBER_ROOM, Text, format_i64, write_js_number};
+
+/// Streams a UTF-8 string as a quoted JSON token, without allocating an escaped copy.
+///
+/// # Errors
+/// Propagates errors from `out`.
+pub fn write_quoted(out: &mut (impl Write + ?Sized), text: &str) -> io::Result<()> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    out.write_all(b"\"")?;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte >= 0x20 && !matches!(byte, b'"' | b'\\') {
+            continue;
+        }
+        out.write_all(&bytes[start..i])?;
+        if let Some(escape) = short_escape(u32::from(byte)) {
+            out.write_all(&[b'\\', escape])?;
+        } else {
+            write!(out, "\\u{byte:04x}")?;
+        }
+        start = i + 1;
+    }
+    out.write_all(&bytes[start..])?;
+    out.write_all(b"\"")
+}
 
 /// Entries of a scanner's key cache: half as many pairs, a key being in either slot of its
 /// pair.

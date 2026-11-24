@@ -107,6 +107,7 @@ function exitNow(code: number): never {
         sys.stdout.flush();
         sys.stderr.flush();
     } catch {}
+    testNative.writeExitProfiles();
     return os._exit(code);
 }
 
@@ -196,6 +197,8 @@ Flags:
       --path-ignore-patterns=<val>    Glob patterns for test file paths to ignore.
       --shard=<val>                   Run the index/count shard of the test files (e.g. 1/3).
       --isolate                       Run each test file in a fresh global object. Leaked handles from one file cannot affect another.
+      --cpu-prof, --cpu-prof-md       Write VM stack samples as DevTools JSON, Markdown, or both.
+      --heap-prof, --heap-prof-md     Write a live heap snapshot (Markdown takes precedence over JSON).
   -r, --preload=<val>                 Import a module before other modules are loaded
   -c, --config=<val>                  Specify path to Bun config file
       --cwd=<val>                     Absolute path to resolve files & entry points from.
@@ -765,7 +768,7 @@ function workerArguments(argv: readonly string[]): string[] {
 }
 
 /** `bun test`'s `exec`: `argv` are the arguments after `test`. Never returns. */
-export async function main(argv: readonly string[]): Promise<never> {
+export async function main(argv: readonly string[], workerRuntimeFlags: readonly string[]): Promise<never> {
     const worker = takeWorkerSpec();
     // `bun test` never reports tsconfig problems, and resolves `@jest/globals` and `vitest`
     // to `bun:test`.
@@ -964,7 +967,7 @@ export async function main(argv: readonly string[]): Promise<never> {
         try {
             for (const path of files) {
                 const out = `${scratch}/result.json`;
-                const args = ["test", ...base];
+                const args = [...workerRuntimeFlags, "test", ...base];
                 if (options.bail !== 0) args.push(`--bail=${options.bail - summary.fail}`);
                 if (reporter.dots) args.push("--dots");
                 if (options.onlyFailures) args.push("--only-failures");

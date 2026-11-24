@@ -27,6 +27,8 @@
 //!   `--step-reenter`, `--hot-loop=N`, `--hot-func=N`, `--no-hot`, `--record[=FILE]`);
 //!   the exit status is the program's.
 
+mod profile;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -355,6 +357,7 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     });
     // The remote-debugging channel (ADR 0122): `sys.remote_exec` and `_remote_debugging`.
     builtins::stdlib::remote_debugging::start_listener(vm);
+    profile::start(vm, invocation.profiles);
     let status = program::run(vm, &invocation.target);
     builtins::stdlib::remote_debugging::stop_listener();
     drop(interp);

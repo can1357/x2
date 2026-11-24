@@ -56,6 +56,7 @@ use crate::gil::{self, Gil, Wait, WaitWord};
 use crate::hot::{DEFAULT_HOT_FUNC, DEFAULT_HOT_LOOP, HotState};
 use crate::jit_api::{JitEngine, JitLocal};
 use crate::native::{NativeInit, NativeModule};
+use crate::program::ProfileOptions;
 use crate::quicken::CacheStats;
 use crate::registry::{StateKey, TypeKey};
 use crate::stack::STACK_BYTES;
@@ -541,6 +542,7 @@ pub struct VmThread {
     pub(crate) shared: SharedVm,
     state: *mut ThreadState,
     dispatch_initialized: bool,
+    exit_profiles: Option<(ProfileOptions, fn(&mut VmThread, ProfileOptions))>,
 }
 
 /// Borrowed shared interpreter state, accessed exclusively by the GIL holder.
@@ -834,6 +836,7 @@ impl VmThread {
             shared: SharedVm(interpreter),
             state: null_mut(),
             dispatch_initialized: false,
+            exit_profiles: None,
         }
     }
 
@@ -2181,6 +2184,18 @@ impl VmThread {
             self.rt.clear_exception();
         }
         self.shared.get_mut().collection_baseline = snapshot;
+    }
+
+    /// Registers the CLI's one-shot profile writer for normal shutdown and `x2 test`'s
+    /// fast exit. Unlike an exit hook, it must not run guest code.
+    pub fn set_exit_profiles(&mut self, options: ProfileOptions, write: fn(&mut Self, ProfileOptions)) {
+        self.exit_profiles = Some((options, write));
+    }
+
+    pub(crate) fn write_exit_profiles(&mut self) {
+        if let Some((options, write)) = self.exit_profiles.take() {
+            write(self, options);
+        }
     }
 
     /// Registers `hook` to run when the program ends ([`crate::program::run_file`] runs the
