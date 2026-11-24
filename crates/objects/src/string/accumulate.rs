@@ -7,7 +7,7 @@ use core::{cell::Cell, ptr};
 
 use abi::Value;
 
-use super::{CONCAT, Str, copy_into, init_fields, len, storage_size};
+use super::{CONCAT, Str, clear_utf16_index, copy_into, init_fields, len, storage_size, tail_size};
 use crate::{BuiltinType, Gc, PyResult, Rt};
 
 /// A GC buffer of this header followed by `capacity` canonical units. Nothing but a
@@ -87,7 +87,7 @@ pub(super) fn append(
     // reference to it is a raw pointer in a native local; until then the string's prefix
     // has no backing (traced as none).
     let ty = rt.ty(BuiltinType::Str);
-    let size = size_of::<Str>() + size_of::<Prefix>();
+    let size = size_of::<Str>() + tail_size(false, length, width);
     // SAFETY: initialize both header fields and the traceable tail before allocating again.
     // The inputs remain native roots across allocation (GC rule G1).
     let result = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
@@ -104,6 +104,7 @@ pub(super) fn append(
     result
         .state
         .set(result.state.get() | CONCAT | Str::PREFIX_FLAG);
+    clear_utf16_index(result);
     let backing = if let Some(backing) = previous {
         backing
     } else {

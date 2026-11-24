@@ -1,8 +1,8 @@
 //! ECMAScript built-ins against Bun 1.4.4: each `tests/data/es_builtins/<name>.js` runs under
 //! x2 in every tier (the interpreter alone, the baseline compiler for every function, the
 //! tracing JIT with a low hot-loop threshold) and must print exactly what Bun printed for it,
-//! recorded beside it as `<name>.bun.out`. The scripts cover UTF-16 string concatenation, the
-//! `Array` and `String` methods (generic receivers, species, length limits), the well-known
+//! recorded beside it as `<name>.bun.out`. The scripts cover UTF-16 string concatenation and
+//! indexing, the `Array` and `String` methods (generic receivers, species, length limits), the well-known
 //! symbols, `WeakRef`/`FinalizationRegistry`, subclassing built-ins and functions, the
 //! `Error` stack API, and the engine's `ReferenceError`/`TypeError` texts. Each ends with a
 //! hot loop so the compiled tiers run the natives too.
@@ -52,6 +52,11 @@ fn check(name: &str) {
 #[test]
 fn utf16_strings() {
     check("utf16");
+}
+
+#[test]
+fn utf16_indexing() {
+    check("utf16_index");
 }
 
 #[test]

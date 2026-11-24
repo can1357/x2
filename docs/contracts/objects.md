@@ -10,7 +10,7 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 
 | Object | Layout | Source |
 |---|---|---|
-| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags). Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. | 02 §4.1 |
+| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags). Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. A four-byte string ends with a 16-byte `UTF-16` index at an 8-byte boundary after its terminator or prefix (its astral count and a lookup cursor, `string::utf16`). | 02 §4.1 |
 | `Bytes` | `hash`, `len`, inline payload | 02 §4.1 |
 | `BigInt` | `aux` 0: inline `i128`; `aux` 1: `num-bigint` with external digits; otherwise a signed limb count with up to sixteen inline `u64` limbs (the slot may hold more limbs than the count). Python `int` and JavaScript BigInt share this storage, not an arithmetic type: the JS primitive carries its own type in the header and always uses the `Obj` value tag. | 01 §4.6 |
 | `List` | `len`, `cap`, `items: *mut Value` | 03 §4.3 |

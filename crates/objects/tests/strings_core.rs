@@ -10,6 +10,14 @@ use string::Str;
 fn text(rt: &mut Rt, value: &str) -> Value {
     string::from_str(rt, value).expect("string allocation")
 }
+
+/// The allocation of an inline string: the fixed fields, the units and terminator, and for a
+/// four-byte string its 16-byte `UTF-16` index at the next 8-byte boundary.
+fn inline_size(length: usize, width: usize) -> usize {
+    let units = (length + 1) * width;
+    size_of::<Str>() + if width == 4 { units.next_multiple_of(8) + 16 } else { units }
+}
+
 fn method(rt: &mut Rt, this: Value, name: &str, args: &[Value]) -> PyResult<Value> {
     let name = text(rt, name);
     let method = objects::attribute::getattr(rt, this, name)?;
@@ -150,10 +158,7 @@ fn substring_reuses_full_ranges_and_copies_once_with_canonical_width() {
         assert_eq!(rt.heap().stats().objects_allocated, before + 1);
         let value = Gc::<Str>::downcast(value).expect("substring");
         assert_eq!(string::code_points(value).collect::<Vec<_>>(), expected);
-        assert_eq!(
-            value.size(),
-            size_of::<Str>() + (expected.len() + 1) * width
-        );
+        assert_eq!(value.size(), inline_size(expected.len(), width));
     }
     assert_eq!(
         string::substring(rt, owner, 1, 2).expect("cached character"),
@@ -347,7 +352,7 @@ fn canonical_storage_surrogates_and_oracle_hashes() {
         let value = string::from_code_points(rt, points).expect("code points");
         let owner = Gc::<Str>::downcast(value).expect("str");
         assert_eq!(string::len(owner), points.len());
-        assert_eq!(owner.size(), size_of::<Str>() + (points.len() + 1) * width);
+        assert_eq!(owner.size(), inline_size(points.len(), width));
         assert_eq!(string::code_points(owner).collect::<Vec<_>>(), points);
         assert_eq!(string::hash(rt, owner), expected_hash);
         assert_eq!(string::cached_hash(owner), Some(expected_hash));
