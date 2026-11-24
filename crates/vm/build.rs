@@ -29,7 +29,9 @@ fn main() {
     let pin_file = Path::new(&manifest).join(ROOT).join("corpus/ORACLE");
     println!("cargo:rerun-if-changed={ROOT}/corpus/ORACLE");
     println!("cargo:rerun-if-env-changed=UV_PYTHON_INSTALL_DIR");
-    println!("cargo:rerun-if-env-changed=PATH");
+    // No `rerun-if-env-changed=PATH`: shells differ in it (fnm adds a per-shell directory), and
+    // each difference reran this script and recompiled `vm` and everything above it. `PATH` only
+    // picks the `uv` that locates the stdlib, and the stdlib files read below are tracked by path.
     let pin = std::fs::read_to_string(&pin_file).expect("read corpus/ORACLE");
     let pin = pin.trim();
     let parts: Vec<_> = pin.split('.').collect();
