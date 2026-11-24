@@ -6,7 +6,7 @@
 use abi::Value;
 use objects::compare::{self, RichOp};
 use objects::list::{self, List};
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, int, string};
+use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, bytes, int, numeric, string, tuple};
 use vm::VmThread;
 
 /// Creates `_heapq`; the Python `heapq` module supplies its compatibility aliases.
@@ -61,18 +61,46 @@ fn unchanged(rt: &mut Rt, heap: Gc<List>, size: usize) -> PyResult<()> {
     Ok(())
 }
 
-fn store(rt: &mut Rt, heap: Gc<List>, pos: usize, value: Value) -> PyResult<()> {
-    let key = int::from_i64(rt, pos as i64)?;
-    list::setitem(rt, heap, key, value)
+/// Scalar ordering never runs Python. Tuple priorities commonly start with an exact
+/// integer distance: one unequal integer pair settles both the tuple's equality probe and
+/// its subsequent less-than, without touching the payload that follows it.
+#[inline]
+fn less(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
+    if let Some(order) = int::exact_order(a, b) {
+        return Ok(order.is_lt());
+    }
+    if a.is_float() && b.is_float() {
+        return Ok(a.as_f64() < b.as_f64());
+    }
+    if let (Some(x), Some(y)) = (Gc::<tuple::Tuple>::exact(a), Gc::<tuple::Tuple>::exact(b)) {
+        if let (Some(&x), Some(&y)) = (tuple::as_slice(&x).first(), tuple::as_slice(&y).first())
+            && let Some(order) = int::exact_order(x, y)
+            && !order.is_eq()
+        {
+            rt.check_native_stack(" in comparison")?;
+            return Ok(order.is_lt());
+        }
+    } else if let (Some(x), Some(y)) = (Gc::<string::Str>::exact(a), Gc::<string::Str>::exact(b)) {
+        return Ok(string::compare(x, y).is_lt());
+    } else if a.is_obj() && b.is_obj()
+        && let Some(value) = bytes::compare_exact(rt, a, b, RichOp::Lt)
+    {
+        return Ok(value);
+    } else if (a.is_bigint() || a.is_int()) && (b.is_bigint() || b.is_int()) {
+        return Ok(numeric::compare(a, b, RichOp::Lt));
+    }
+    compare::compare_bool(rt, a, b, RichOp::Lt)
 }
 
-fn swap(rt: &mut Rt, heap: Gc<List>, a: usize, b: usize) -> PyResult<()> {
-    let a_key = int::from_i64(rt, a as i64)?;
-    let b_key = int::from_i64(rt, b as i64)?;
+fn swap(rt: &mut Rt, heap: Gc<List>, a: usize, b: usize) -> PyResult<Value> {
     let a_value = item(rt, heap, a)?;
     let b_value = item(rt, heap, b)?;
-    list::setitem(rt, heap, a_key, b_value)?;
-    list::setitem(rt, heap, b_key, a_value)
+    // SAFETY: both current indices were checked after any comparison. Neither store calls Python.
+    unsafe {
+        list::set_item_unchecked(rt, heap, a, b_value);
+        list::set_item_unchecked(rt, heap, b, a_value);
+    }
+    Ok(a_value)
 }
 
 fn siftdown<const MAX: bool>(
@@ -87,17 +115,16 @@ fn siftdown<const MAX: bool>(
         let parentpos = (pos - 1) >> 1;
         let parent = item(rt, heap, parentpos)?;
         let less = if MAX {
-            compare::compare_bool(rt, parent, newitem, RichOp::Lt)?
+            less(rt, parent, newitem)?
         } else {
-            compare::compare_bool(rt, newitem, parent, RichOp::Lt)?
+            less(rt, newitem, parent)?
         };
         unchanged(rt, heap, size)?;
         if !less {
             break;
         }
         // A successful comparison may have replaced either entry without resizing.
-        newitem = item(rt, heap, pos)?;
-        swap(rt, heap, parentpos, pos)?;
+        newitem = swap(rt, heap, pos, parentpos)?;
         pos = parentpos;
     }
     Ok(())
@@ -114,9 +141,9 @@ fn siftup<const MAX: bool>(rt: &mut Rt, heap: Gc<List>, mut pos: usize) -> PyRes
             let left = item(rt, heap, child)?;
             let right = item(rt, heap, child + 1)?;
             let less = if MAX {
-                compare::compare_bool(rt, right, left, RichOp::Lt)?
+                less(rt, right, left)?
             } else {
-                compare::compare_bool(rt, left, right, RichOp::Lt)?
+                less(rt, left, right)?
             };
             // Equality selects the right child, in both the min and max variants.
             child += usize::from(!less);
@@ -141,19 +168,21 @@ fn pop<const MAX: bool>(rt: &mut Rt, heap: Gc<List>) -> PyResult<Value> {
     }
     let last = item(rt, heap, size - 1)?;
     // Direct deletion bypasses an overridden list-subclass pop or __delitem__.
-    list::delitem(rt, heap, Value::int(-1).expect("immediate index"))?;
+    list::truncate(heap, size - 1);
     if size == 1 {
         return Ok(last);
     }
     let result = item(rt, heap, 0)?;
-    store(rt, heap, 0, last)?;
+    // SAFETY: the root was read above; no callback intervenes.
+    unsafe { list::set_item_unchecked(rt, heap, 0, last) };
     siftup::<MAX>(rt, heap, 0)?;
     Ok(result)
 }
 
 fn replace<const MAX: bool>(rt: &mut Rt, heap: Gc<List>, value: Value) -> PyResult<Value> {
     let result = item(rt, heap, 0)?;
-    store(rt, heap, 0, value)?;
+    // SAFETY: the root was read above; no callback intervenes.
+    unsafe { list::set_item_unchecked(rt, heap, 0, value) };
     siftup::<MAX>(rt, heap, 0)?;
     Ok(result)
 }
@@ -164,9 +193,9 @@ fn pushpop<const MAX: bool>(rt: &mut Rt, heap: Gc<List>, value: Value) -> PyResu
     }
     let top = item(rt, heap, 0)?;
     let less = if MAX {
-        compare::compare_bool(rt, value, top, RichOp::Lt)?
+        less(rt, value, top)?
     } else {
-        compare::compare_bool(rt, top, value, RichOp::Lt)?
+        less(rt, top, value)?
     };
     // Unlike the sifts, this initial comparison accepts any nonempty size change;
     // a false result even accepts an emptied list. The current top is returned.

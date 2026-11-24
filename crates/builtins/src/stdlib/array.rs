@@ -149,6 +149,10 @@ fn code_of(name: &str) -> Option<Code> {
 }
 
 impl Code {
+    fn is_i64(self) -> bool {
+        self.size == size_of::<i64>() && self.kind == Kind::Signed
+    }
+
     const fn is_char(self) -> bool {
         matches!(self.kind, Kind::Char)
     }
@@ -860,8 +864,24 @@ fn slice_span(rt: &mut Rt, key: Gc<Slice>, length: usize) -> PyResult<(isize, is
     Ok((start, step, count))
 }
 
+/// Normalize an immediate subscript against the live number of 64-bit words.
+#[inline]
+fn word_index(key: Value, length: usize) -> Option<usize> {
+    let index = key.as_int();
+    usize::try_from(if index < 0 { index + length as i64 } else { index }).ok()
+}
+
 fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let array = this_array(&this);
+    if key.is_int_or_bool() && array.code.is_i64() {
+        let value = {
+            let data = array.storage.data.borrow();
+            let (words, _) = data.as_chunks::<8>();
+            word_index(key, words.len()).and_then(|i| words.get(i)).copied()
+        };
+        let word = value.ok_or_else(|| rt.raise(Exc::IndexError, "array index out of range"))?;
+        return int::from_i64(rt, i64::from_ne_bytes(word));
+    }
     if let Some(key) = Gc::<Slice>::downcast(key) {
         let (start, step, count) = slice_span(rt, key, len_of(array))?;
         let size = array.code.size;
@@ -885,7 +905,21 @@ fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
 
 fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let [key, value] = [args[0], args[1]];
-    let code = this_array(&this).code;
+    let array = this_array(&this);
+    let code = array.code;
+    if key.is_int_or_bool() && code.is_i64()
+        && (value.is_int_or_bool() || value.is_bigint())
+        && let Some(value) = int::to_i64(value)
+    {
+        let mut data = array.storage.data.borrow_mut();
+        let (words, _) = data.as_chunks_mut::<8>();
+        if let Some(word) = word_index(key, words.len()).and_then(|i| words.get_mut(i)) {
+            *word = value.to_ne_bytes();
+            return Ok(Value::NONE);
+        }
+        drop(data);
+        return Err(rt.raise(Exc::IndexError, "array assignment index out of range"));
+    }
     if let Some(key) = Gc::<Slice>::downcast(key) {
         let Some(source) = payload(&value) else {
             let name = rt.type_name(value);
@@ -924,7 +958,7 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 // Scalar format conversion can run Python for an arbitrary object. Restrict trace bodies
-// to immediate primitives; indexing never exports the Vec or retains its address.
+// to exact primitives; indexing never exports the Vec or retains its address.
 fn trace_getitem(
     rt: &mut Rt,
     this: Value,
@@ -942,7 +976,7 @@ fn trace_setitem(
     names: Value,
 ) -> Option<PyResult<Value>> {
     let &[key, value] = args else { return None };
-    (names.is_none() && key.is_int() && (value.is_int_or_bool() || value.is_float()))
+    (names.is_none() && key.is_int() && (value.is_int_or_bool() || value.is_bigint() || value.is_float()))
         .then(|| setitem(rt, this, args))
 }
 

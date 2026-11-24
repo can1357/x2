@@ -238,6 +238,12 @@ fn ascii_transforms_search_and_hex() {
         let empty = binary(rt, b"");
         let result = method(rt, source, "find", &[empty, integer(100)]);
         assert_eq!(ok(rt, result), integer(-1));
+        let result = method(rt, source, "find", &[integer(0x62), integer(-3), Value::NONE]);
+        assert_eq!(ok(rt, result), integer(3));
+        for (start, matched) in [(6, true), (7, false)] {
+            let result = method(rt, source, "startswith", &[empty, integer(start)]);
+            assert_eq!(ok(rt, result), Value::from_bool(matched));
+        }
         let result = method(rt, source, "count", &[empty]);
         assert_eq!(ok(rt, result), integer(7));
         let hex = binary(rt, b"00 ff\t41");
@@ -411,6 +417,20 @@ fn raise_on_index(rt: &mut Rt, _this: Value) -> PyResult<Value> {
     Err(rt.raise(Exc::RuntimeError, "custom index failure"))
 }
 static RAISING_INDEX: MethodDef = MethodDef::method("__index__", NativeFn::NoArgs(raise_on_index));
+
+#[test]
+fn search_bounds_can_resize_the_bytearray_before_it_is_read() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    for (name, expected) in [("find", integer(-1)), ("startswith", Value::FALSE)] {
+        let target = array(rt, b"abc");
+        let needle = binary(rt, b"a");
+        let index = native_instance(rt, "ClearingIndex", &CLEAR_INDEX, target);
+        let result = method(rt, target, name, &[needle, index]);
+        assert_eq!(ok(rt, result), expected);
+        expect_data(target, b"");
+    }
+}
 
 #[test]
 fn containment_uses_its_documented_buffer_fallback_after_index_failure() {

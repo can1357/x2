@@ -188,6 +188,39 @@ assert calls == ['len', ('get', 1), ('get', 0), ('insert', 1, 2)]
 class MappingSubclass(dict):
     pass
 assert bisect.bisect_left(MappingSubclass(), 1, hi=0) == 0
+wide = 1 << 63
+huge = 1 << 260
+for seq, needle, left, right in [
+    ([-huge, -wide, -1, wide, wide, huge], wide, 3, 5),
+    ((-huge, -wide, -1, wide, huge), -huge, 0, 1),
+    ((-wide, 0, True, 1.0, wide), 1, 2, 4),
+    (['z', '\xff', '\u0100', '\u0100', '\U00010000'], '\u0100', 2, 4),
+    ([b'', b'\x00', b'\x80', b'\x80\x00'], b'\x80', 2, 3),
+    (b'\x00\x80\x80\xff', 128, 1, 3),
+]:
+    assert bisect.bisect_left(seq, needle) == left
+    assert bisect.bisect_right(seq, needle) == right
+# hi is not clamped, but raises only if the search probes outside the sequence.
+assert bisect.bisect_left([0, wide, huge], 0, 0, 4) == 0
+try:
+    bisect.bisect_right([0, wide, huge], huge, 0, 4)
+except IndexError:
+    pass
+else:
+    raise AssertionError('hi was clamped')
+class Contrary(int):
+    def __lt__(self, other):
+        calls.append('lt')
+        return False
+    def __gt__(self, other):
+        calls.append('gt')
+        return True
+# A pure first probe followed by a subclass probe must not swallow or repeat its call.
+seq = [0, Contrary(3), wide, huge]
+calls.clear()
+assert bisect.bisect_left(seq, wide - 1) == 1
+assert bisect.bisect_right(seq, wide - 1) == 1
+assert calls == ['lt', 'gt']
 class Comparable:
     def __init__(self, n):
         self.n = n

@@ -1,9 +1,11 @@
 //! Native bisection with CPython's argument binding, comparison order and insertion rules.
 
+use core::cmp::Ordering;
+
 use abi::Value;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Slot, TypeFlags, attribute,
-    call, compare, container, float, int, intern, list, number, string, tuple,
+    bytes, call, compare, container, float, int, intern, list, number, numeric, string, tuple,
 };
 use vm::VmThread;
 
@@ -11,6 +13,22 @@ use vm::VmThread;
 enum Side {
     Left,
     Right,
+}
+
+impl Side {
+    fn advances(self, element_order: Ordering) -> bool {
+        match self {
+            Self::Left => element_order.is_lt(),
+            Self::Right => !element_order.is_gt(),
+        }
+    }
+
+    fn context(self) -> &'static str {
+        match self {
+            Self::Left => " in _bisect.bisect_left",
+            Self::Right => " in _bisect.bisect_right",
+        }
+    }
 }
 
 struct Arguments {
@@ -22,6 +40,17 @@ struct Arguments {
 }
 
 fn bind(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<Arguments> {
+    if let &[sequence, item] = args
+        && names.is_none()
+    {
+        return Ok(Arguments {
+            sequence,
+            item,
+            lo: 0,
+            hi: -1,
+            key: Value::NONE,
+        });
+    }
     // Argument Clinic's fast path: no keywords and an acceptable positional count.
     let values = if names.is_none() && (2..=4).contains(&args.len()) {
         Value::padded(args)
@@ -218,7 +247,112 @@ fn less_than(rt: &mut Rt, a: Value, b: Value, fast: &mut bool) -> PyResult<bool>
     compare::compare_bool(rt, a, b, RichOp::Lt)
 }
 
+/// Probe exactly CPython's midpoints (also on unsorted input). A non-builtin probe
+/// declines *before* calling Python, so the caller can restart with live sequence access.
+#[inline]
+fn partition<T: Copy>(items: &[T], advances: impl Fn(T) -> Option<bool>) -> Option<usize> {
+    let (mut lo, mut hi) = (0, items.len());
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        let advance = advances(items[mid])?;
+        lo = core::hint::select_unpredictable(advance, mid + 1, lo);
+        hi = core::hint::select_unpredictable(advance, hi, mid);
+    }
+    Some(lo)
+}
+
+#[inline]
+fn machine_int(value: Value) -> Option<i128> {
+    if value.is_int() {
+        Some(i128::from(value.as_int()))
+    } else {
+        Gc::<int::BigInt>::exact(value)?.inline()
+    }
+}
+
+fn search_values(rt: &Rt, items: &[Value], item: Value, side: Side) -> Option<usize> {
+    if item.is_float() {
+        return float::bisect(items, item.as_f64(), matches!(side, Side::Right));
+    }
+    if item.is_int() || item.is_bigint() {
+        let large = |element: Value| {
+            (element.is_int() || element.is_bigint()).then(|| match side {
+                Side::Left => numeric::compare(element, item, RichOp::Lt),
+                Side::Right => !numeric::compare(item, element, RichOp::Lt),
+            })
+        };
+        return if let Some(needle) = machine_int(item) {
+            partition(items, |element| match machine_int(element) {
+                Some(n) => Some(side.advances(n.cmp(&needle))),
+                None => large(element),
+            })
+        } else {
+            partition(items, large)
+        };
+    }
+    if let Some(needle) = Gc::<string::Str>::exact(item) {
+        return partition(items, |element| {
+            let text = Gc::<string::Str>::exact(element)?;
+            Some(side.advances(string::compare(text, needle)))
+        });
+    }
+    let needle = Gc::<bytes::Bytes>::downcast(item)?;
+    let ty = rt.ty(BuiltinType::Bytes);
+    if needle.ty() != ty {
+        return None;
+    }
+    let data = bytes::as_bytes(&needle);
+    partition(items, |element| {
+        let value = Gc::<bytes::Bytes>::downcast(element)?;
+        (value.ty() == ty).then(|| side.advances(bytes::as_bytes(&value).cmp(data)))
+    })
+}
+
+/// Only wholly in-bounds ranges are sliced: an oversized `hi` need not raise until
+/// the search actually probes outside the sequence. Leave such ranges to `Indexer`.
+fn search_range<T>(items: &[T], lo: isize, hi: isize) -> Option<&[T]> {
+    let hi = if hi == -1 {
+        items.len()
+    } else {
+        usize::try_from(hi).ok()?
+    };
+    items.get(usize::try_from(lo).ok()?..hi)
+}
+
+fn scalar_search(
+    rt: &Rt,
+    sequence: Value,
+    item: Value,
+    lo: isize,
+    hi: isize,
+    side: Side,
+) -> Option<isize> {
+    let index = if let Some(list) = Gc::<list::List>::exact(sequence) {
+        // SAFETY: neither the probes nor the exact comparisons can mutate the list or run Python.
+        let items = unsafe { list::items_slice(&list) };
+        search_values(rt, search_range(items, lo, hi)?, item, side)?
+    } else if let Some(tuple) = Gc::<tuple::Tuple>::exact(sequence) {
+        search_values(rt, search_range(tuple::as_slice(&tuple), lo, hi)?, item, side)?
+    } else {
+        let bytes = Gc::<bytes::Bytes>::downcast(sequence)?;
+        if bytes.ty() != rt.ty(BuiltinType::Bytes) {
+            return None;
+        }
+        let needle = machine_int(item)?;
+        partition(search_range(bytes::as_bytes(&bytes), lo, hi)?, |b| {
+            Some(side.advances(i128::from(b).cmp(&needle)))
+        })?
+    };
+    Some(lo + index as isize)
+}
+
 fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<isize> {
+    if args.key.is_none()
+        && let Some(index) = scalar_search(rt, args.sequence, item, args.lo, args.hi, side)
+    {
+        rt.check_native_stack(side.context())?;
+        return Ok(index);
+    }
     let mut lo = args.lo;
     let mut hi = args.hi;
     // An exact list or tuple can fail neither the length nor the sequence check, so only
@@ -240,11 +374,7 @@ fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<is
         validate_sequence(rt, args.sequence)?;
         Indexer::Generic
     };
-    let context = match side {
-        Side::Left => " in _bisect.bisect_left",
-        Side::Right => " in _bisect.bisect_right",
-    };
-    rt.check_native_stack(context)?;
+    rt.check_native_stack(side.context())?;
     let item_type = rt.type_of(item);
     let mut fast = true;
     while lo < hi {
@@ -284,30 +414,31 @@ fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<is
 }
 
 fn bisect(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> PyResult<Value> {
-    if let Some(result) = trace_bisect(rt, args, names, side) {
-        return result;
-    }
     let args = bind(rt, name, args, names)?;
     let index = search(rt, &args, args.item, side)?;
     int::from_i64(rt, index as i64)
 }
 
 fn trace_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option<PyResult<Value>> {
-    let &[sequence, item] = args else {
-        return None;
-    };
-    if !names.is_none() || !item.is_float() {
+    if !names.is_none() {
         return None;
     }
-    let right = matches!(side, Side::Right);
-    let index = if let Some(items) = Gc::<list::List>::exact(sequence) {
-        // SAFETY: the search runs no Python and does not touch the list.
-        float::bisect(unsafe { list::items_slice(&items) }, item.as_f64(), right)?
-    } else {
-        let items = Gc::<tuple::Tuple>::exact(sequence)?;
-        float::bisect(tuple::as_slice(&items), item.as_f64(), right)?
+    let (&[sequence, item], bounds) = args.split_at_checked(2)? else {
+        return None;
     };
-    Some(int::from_i64(rt, index as i64))
+    let bound = |v: Value| {
+        if v.is_int() { isize::try_from(v.as_int()).ok() } else { None }
+    };
+    let (lo, hi) = match bounds {
+        [] => (0, -1),
+        &[lo] => (bound(lo)?, -1),
+        &[lo, hi] => (bound(lo)?, if hi.is_none() { -1 } else { bound(hi)? }),
+        _ => return None,
+    };
+    let index = scalar_search(rt, sequence, item, lo, hi, side)?;
+    Some(rt.check_native_stack(side.context()).and_then(|()| {
+        int::from_i64(rt, index as i64)
+    }))
 }
 
 fn trace_left(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {

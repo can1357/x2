@@ -24,6 +24,12 @@ pub(super) enum Direction {
 }
 
 pub(super) fn find_bytes(haystack: &[u8], needle: &[u8], direction: Direction) -> Option<usize> {
+    if let &[byte] = needle {
+        return match direction {
+            Direction::Forward => memchr::memchr(byte, haystack),
+            Direction::Reverse => memchr::memrchr(byte, haystack),
+        };
+    }
     match direction {
         Direction::Forward => xutf::find::<xutf::Utf8>(haystack, needle),
         Direction::Reverse => xutf::rfind::<xutf::Utf8>(haystack, needle),
@@ -103,8 +109,7 @@ fn raw_bounds(rt: &mut Rt, args: &[Value]) -> PyResult<(isize, isize)> {
     };
     Ok((start, stop))
 }
-fn normalized_bounds(this: Value, (start, stop): (isize, isize)) -> (usize, usize) {
-    let len = receiver(this).len();
+fn normalized_bounds(len: usize, (start, stop): (isize, isize)) -> (usize, usize) {
     let normalize = |n: isize| {
         if n < 0 {
             len.saturating_sub(n.unsigned_abs())
@@ -115,7 +120,34 @@ fn normalized_bounds(this: Value, (start, stop): (isize, isize)) -> (usize, usiz
     (normalize(start), normalize(stop).min(len))
 }
 fn bounds(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<(usize, usize)> {
-    Ok(normalized_bounds(this, raw_bounds(rt, args)?))
+    let raw = raw_bounds(rt, args)?;
+    Ok(normalized_bounds(receiver(this).len(), raw))
+}
+
+/// The positional bounds that are safe to consume on a trace. Never call `__index__`
+/// while a view of the receiver or needle is borrowed.
+fn immediate_bounds(args: &[Value]) -> Option<(isize, isize)> {
+    let bound = |value: Value, default| {
+        if value.is_none() {
+            Some(default)
+        } else if value.is_int_or_bool() {
+            isize::try_from(value.as_int()).ok()
+        } else {
+            None
+        }
+    };
+    match args {
+        [] => Some((0, isize::MAX)),
+        &[start] => Some((bound(start, 0)?, isize::MAX)),
+        &[start, stop] => Some((bound(start, 0)?, bound(stop, isize::MAX)?)),
+        _ => None,
+    }
+}
+
+fn find_in(view: View, needle: &[u8], raw: (isize, isize), direction: Direction) -> Option<usize> {
+    let data = view.data();
+    let (start, stop) = normalized_bounds(data.len(), raw);
+    find_bytes(data.get(start..stop)?, needle, direction).map(|offset| offset + start)
 }
 
 #[derive(Clone, Copy)]
@@ -132,13 +164,7 @@ fn search(
 ) -> PyResult<Value> {
     let raw = raw_bounds(rt, args)?;
     let needle = needle(rt, args[0])?;
-    let (start, stop) = normalized_bounds(this, raw);
-    let view = receiver(this);
-    let found = if start <= stop {
-        find_bytes(&view.data()[start..stop], &needle, direction).map(|n| n + start)
-    } else {
-        None
-    };
+    let found = find_in(receiver(this), &needle, raw, direction);
     match found {
         Some(n) => int::from_i64(rt, n as i64),
         None if matches!(result, SearchResult::Required) => {
@@ -147,8 +173,33 @@ fn search(
         None => int::from_i64(rt, -1),
     }
 }
+pub(super) fn trace_find(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    if !names.is_none() {
+        return None;
+    }
+    let (&arg, bounds) = args.split_first()?;
+    let raw = immediate_bounds(bounds)?;
+    let byte;
+    let view;
+    let needle = if arg.is_int_or_bool() {
+        byte = u8::try_from(arg.as_int()).ok()?;
+        slice::from_ref(&byte)
+    } else {
+        view = View::exact(rt, arg)?;
+        view.data()
+    };
+    let found = find_in(receiver(this), needle, raw, Direction::Forward);
+    Some(int::from_i64(rt, found.map_or(-1, |n| n as i64)))
+}
+
 pub(super) fn find(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    search(rt, this, args, Direction::Forward, SearchResult::Optional)
+    trace_find(rt, this, args, Value::NONE)
+        .unwrap_or_else(|| search(rt, this, args, Direction::Forward, SearchResult::Optional))
 }
 pub(super) fn rfind(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     search(rt, this, args, Direction::Reverse, SearchResult::Optional)
@@ -162,8 +213,8 @@ pub(super) fn rindex(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value
 pub(super) fn count(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let raw = raw_bounds(rt, args)?;
     let needle = needle(rt, args[0])?;
-    let (start, stop) = normalized_bounds(this, raw);
     let view = receiver(this);
+    let (start, stop) = normalized_bounds(view.len(), raw);
     if start > stop {
         return int::from_i64(rt, 0);
     }
@@ -225,8 +276,28 @@ fn affix(rt: &mut Rt, this: Value, args: &[Value], direction: Direction) -> PyRe
     }
     affix_matches(rt, this, args[0], start, stop, direction).map(Value::from_bool)
 }
+pub(super) fn trace_startswith(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    if !names.is_none() {
+        return None;
+    }
+    let (&arg, bounds) = args.split_first()?;
+    let raw = immediate_bounds(bounds)?;
+    let affix = View::exact(rt, arg)?;
+    let view = receiver(this);
+    let data = view.data();
+    let (start, stop) = normalized_bounds(data.len(), raw);
+    let matches = data.get(start..stop).is_some_and(|s| s.starts_with(affix.data()));
+    Some(Ok(Value::from_bool(matches)))
+}
+
 pub(super) fn startswith(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    affix(rt, this, args, Direction::Forward)
+    trace_startswith(rt, this, args, Value::NONE)
+        .unwrap_or_else(|| affix(rt, this, args, Direction::Forward))
 }
 pub(super) fn endswith(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     affix(rt, this, args, Direction::Reverse)
