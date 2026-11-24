@@ -56,8 +56,12 @@ The kernels are:
   true quotient, and then corrected against one product. Otherwise the division is
   Burnikel–Ziegler (D2n1n/D3n2n) over the dispatcher's multiplication, with V8's block sizing:
   the divisor is padded to `j·2^k` limbs with `j ≤ 64`, so the halving recursion ends in
-  schoolbook blocks of `j` limbs. This replaces `magnitude::short_quotient_divrem`. One
-  division still yields both the quotient and the remainder, as ADR 0112 requires.
+  schoolbook blocks of `j` limbs. `divmod` produces both results in one division. Quotient-only
+  callers do not export a remainder; opposite-sign Python floor division rounds up the
+  magnitude only when the division is inexact. In the last D3n2n block, the estimated quotient
+  `q` is corrected by comparing its product with the low divisor block against the residual
+  dividend. Bounds from one leading limb of each factor usually settle that comparison;
+  overlapping bounds use the full product, including to distinguish exact multiples.
 - **Decimal conversion** (`int::decimal`). Divide and conquer over the powers `10^(19·2^i)`.
   To text: balanced divisions down to 32-limb blocks, then repeated division by `10^19` with
   a reciprocal. From text: balanced products of the two halves of the digit string.

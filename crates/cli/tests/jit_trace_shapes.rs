@@ -330,6 +330,14 @@ fn ir_listing(program: &str) -> String {
     listing
 }
 
+#[test]
+fn javascript_bigint_products_cross_pure_calls_without_boxes() {
+    let program = data!("jit_shape_bigint_product_call.js");
+    same_everywhere(program, "product calls ok\n");
+    let listing = ir_listing(program);
+    assert!(listing.contains("call:js_bigint_normalized_product"), "{listing}");
+}
+
 /// Array destructuring (the direct-indexing pattern, defaults, rest, member targets),
 /// spread and `for … of` over arrays record without a generic interpreter step; holes, own
 /// and replaced `@@iterator`s, a `return` method appearing and arrays changing length keep

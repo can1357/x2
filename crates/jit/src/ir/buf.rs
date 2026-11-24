@@ -716,6 +716,28 @@ impl IrBuf {
         Ok(number)
     }
 
+    /// Redirect each inclusive range's guards to its first snapshot, keeping
+    /// snapshot numbers, instruction boundaries and independent writable maps.
+    /// The caller proved the region replayable. Ranges are sorted and disjoint.
+    pub(crate) fn replay_snapshot_ranges(&mut self, ranges: &[(u32, u32)]) -> Result<(), IrError> {
+        let mut map = Vec::with_capacity(self.snapmap.len());
+        let mut snaps = self.snaps.clone();
+        let mut ranges = ranges.iter().copied().peekable();
+        for (index, snap) in snaps.iter_mut().enumerate() {
+            let index = index as u32;
+            if ranges.peek().is_some_and(|&(_, end)| end < index) { let _ = ranges.next(); }
+            let from = ranges.peek().filter(|&&(start, _)| start <= index).map_or(index, |&(start, _)| start);
+            let ins = snap.ins;
+            *snap = self.snaps[from as usize];
+            snap.ins = ins;
+            snap.mapofs = u32::try_from(map.len()).map_err(|_| IrError::SnapshotTooLarge)?;
+            map.extend_from_slice(self.snap_entries(from));
+        }
+        self.snaps = snaps;
+        self.snapmap = map;
+        Ok(())
+    }
+
     /// The snapshots, in instruction order.
     pub fn snaps(&self) -> &[SnapShot] {
         &self.snaps

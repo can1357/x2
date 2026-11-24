@@ -38,20 +38,59 @@ pub(super) fn div_2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
 
 /// `(⌊a/b⌋, a mod b)` for normalized `a` and nonzero normalized `b`, both normalized.
 pub(super) fn divide(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    let mut r = Vec::new();
+    let q = divide_to(a, b, Remainder::Keep(&mut r));
+    (q, r)
+}
+
+/// Quotient only. Round the unsigned quotient up for Python flooring with opposite signs.
+pub(super) fn quotient(a: &[u64], b: &[u64], round_up: bool) -> Vec<u64> {
+    divide_to(a, b, if round_up { Remainder::RoundUp } else { Remainder::Discard })
+}
+
+enum Remainder<'a> {
+    Keep(&'a mut Vec<u64>),
+    Discard,
+    RoundUp,
+}
+
+impl Remainder<'_> {
+    /// Consume a remainder still left-shifted by the division's normalization.
+    fn finish(self, q: &mut Vec<u64>, r: &[u64], shift: u32) {
+        match self {
+            Self::Keep(dest) => {
+                let r = product::trimmed(r);
+                if shift == 0 {
+                    dest.extend_from_slice(r);
+                } else {
+                    dest.resize(r.len(), 0);
+                    shr_into(r, shift, dest);
+                    trim(dest);
+                }
+            }
+            Self::RoundUp if r.iter().any(|&word| word != 0) => increment(q),
+            _ => {}
+        }
+    }
+}
+
+fn divide_to(a: &[u64], b: &[u64], remainder: Remainder<'_>) -> Vec<u64> {
     debug_assert!(b.last().is_some_and(|&top| top != 0) && a.last() != Some(&0));
     if compare(a, b).is_lt() {
-        return (Vec::new(), a.to_vec());
+        let mut q = Vec::new();
+        remainder.finish(&mut q, a, 0);
+        return q;
     }
     let n = b.len();
     if n == 1 {
-        return divide_word(a, b[0]);
+        return divide_word(a, b[0], remainder);
     }
     let quotient_len = a.len() - n + 1;
     if n >= BURNIKEL_ZIEGLER && quotient_len >= BURNIKEL_ZIEGLER {
         return if 2 * (quotient_len + 2) < n {
-            truncated(a, b)
+            truncated(a, b, remainder)
         } else {
-            burnikel_ziegler(a, b)
+            burnikel_ziegler(a, b, remainder)
         };
     }
     let shift = b[n - 1].leading_zeros();
@@ -62,30 +101,31 @@ pub(super) fn divide(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     u[a.len()] = carry;
     let mut q = vec![0; quotient_len];
     schoolbook(&mut u, &v, &mut q);
-    let mut r = vec![0; n];
-    shr_into(&u[..n], shift, &mut r);
     trim(&mut q);
-    trim(&mut r);
-    (q, r)
+    remainder.finish(&mut q, &u[..n], shift);
+    q
 }
 
 /// Division by one limb through its normalized reciprocal.
-fn divide_word(a: &[u64], d: u64) -> (Vec<u64>, Vec<u64>) {
+fn divide_word(a: &[u64], d: u64, remainder: Remainder<'_>) -> Vec<u64> {
     let shift = d.leading_zeros();
     let d = d << shift;
     let v = reciprocal(d);
-    let mut q = vec![0; a.len() + 1];
-    let mut rest = 0;
-    let mut high = 0;
-    for (i, &word) in a.iter().enumerate().rev() {
+    let mut q = vec![0; a.len()];
+    let (top, low) = a.split_last().expect("nonzero dividend");
+    let mut high = *top;
+    // The bits shifted out of the dividend's top limb are already below the normalized
+    // divisor. Seed the remainder directly instead of dividing them into an extra q limb.
+    let mut rest = high.unbounded_shr(64 - shift);
+    for (slot, &word) in q[1..].iter_mut().rev().zip(low.iter().rev()) {
         let shifted = (high << shift) | word.unbounded_shr(64 - shift);
-        (q[i + 1], rest) = div_2by1(rest, shifted, d, v);
+        (*slot, rest) = div_2by1(rest, shifted, d, v);
         high = word;
     }
     (q[0], rest) = div_2by1(rest, high << shift, d, v);
     trim(&mut q);
-    let r = rest >> shift;
-    (q, if r == 0 { Vec::new() } else { vec![r] })
+    remainder.finish(&mut q, &[rest], shift);
+    q
 }
 
 /// Knuth's algorithm D: divides `u` (`n + q.len()` limbs) by `v` (`n ≥ 2` limbs, top bit set),
@@ -135,10 +175,10 @@ fn schoolbook(u: &mut [u64], v: &[u64], q: &mut [u64]) {
 /// the leading `len + 2` of `b` (`len` the quotient's limb bound). Dropping the same low limbs
 /// from both moves `a/b` by less than `q/β^(len+1) < 1/β`, so the estimate is within one of
 /// the quotient; one product of it with `b` corrects it.
-fn truncated(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
+fn truncated(a: &[u64], b: &[u64], remainder: Remainder<'_>) -> Vec<u64> {
     let n = b.len();
     let skip = n - (a.len() - n + 3);
-    let (mut q, _) = divide(&a[skip..], &b[skip..]);
+    let mut q = quotient(&a[skip..], &b[skip..], false);
     let mut multiple = product::multiply(&q, b);
     trim(&mut multiple);
     while compare(&multiple, a).is_gt() {
@@ -146,23 +186,26 @@ fn truncated(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
         sub_assign(&mut multiple, b);
         trim(&mut multiple);
     }
-    let mut r = a.to_vec();
-    sub_assign(&mut r, &multiple);
-    trim(&mut r);
-    while compare(&r, b).is_ge() {
-        increment(&mut q);
-        sub_assign(&mut r, b);
-        trim(&mut r);
-    }
+    // The leading-limb quotient cannot underestimate: if the leading dividend is below
+    // (q+1) times the leading divisor, restoring the low limbs still leaves a < (q+1)·b.
     trim(&mut q);
-    (q, r)
+    match remainder {
+        Remainder::Keep(r) => {
+            r.extend_from_slice(a);
+            sub_assign(r, &multiple);
+            trim(r);
+        }
+        Remainder::RoundUp if a != multiple.as_slice() => increment(&mut q),
+        _ => {}
+    }
+    q
 }
 
 /// Burnikel and Ziegler's recursive division ("Fast recursive division", 1998) with V8's block
 /// sizing: the divisor is padded to `n = j·2^k` limbs with `j` at most the threshold, so the
 /// halving recursion of [`d2n1n`] ends in schoolbook blocks of `j` limbs, and the dividend is
 /// split into `t` blocks of `n`.
-fn burnikel_ziegler(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
+fn burnikel_ziegler(a: &[u64], b: &[u64], remainder: Remainder<'_>) -> Vec<u64> {
     let s = b.len();
     let levels = usize::BITS - (s / BURNIKEL_ZIEGLER).leading_zeros();
     let j = s.div_ceil(1 << levels);
@@ -182,14 +225,32 @@ fn burnikel_ziegler(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     }
     let mut quotient = vec![0; (t - 1) * n];
     let mut scratch = vec![0; n + product::scratch_len(n / 2)];
-    for i in (0..t - 1).rev() {
+    for i in (1..t - 1).rev() {
         d2n1n(&mut dividend[i * n..(i + 2) * n], &divisor, &mut quotient[i * n..(i + 1) * n], &mut scratch);
     }
-    let mut remainder = vec![0; s];
-    shr_into(&dividend[pad..n], sigma, &mut remainder);
+    let a = &mut dividend[..2 * n];
+    let q = &mut quotient[..n];
+    match remainder {
+        Remainder::Keep(_) => {
+            d2n1n(a, &divisor, q, &mut scratch);
+            remainder.finish(&mut quotient, &a[pad..n], sigma);
+        }
+        _ => {
+            // Top-level block sizing always gives an even n. Only the last D3n2n needs no
+            // remainder; all earlier blocks feed their remainder into the next estimate.
+            let h = n / 2;
+            let (low, high) = q.split_at_mut(h);
+            d3n2n(&mut a[h..], &divisor, high, &mut scratch);
+            let a = &mut a[..3 * h];
+            estimate_3n2n(a, &divisor, low, &mut scratch);
+            let inexact = finish_quotient(a, &divisor, low, &mut scratch);
+            if inexact && matches!(remainder, Remainder::RoundUp) {
+                increment(&mut quotient);
+            }
+        }
+    }
     trim(&mut quotient);
-    trim(&mut remainder);
-    (quotient, remainder)
+    quotient
 }
 
 /// D2n1n: `q = ⌊a/b⌋` (`n` limbs) for `a` (`2n` limbs) below `b·β^n`, with `b`'s top bit set.
@@ -210,7 +271,22 @@ fn d2n1n(a: &mut [u64], b: &[u64], q: &mut [u64], scratch: &mut [u64]) {
 /// its top bit set. The remainder replaces `a[..2h]`, and `a[2h..]` is zeroed.
 fn d3n2n(a: &mut [u64], b: &[u64], q: &mut [u64], scratch: &mut [u64]) {
     let h = q.len();
-    let (b2, b1) = b.split_at(h);
+    estimate_3n2n(a, b, q, scratch);
+    // Subtract `q·b2` from the remainder and the low block, adding `b` back while negative
+    // (at most twice).
+    let (partial, rest) = scratch.split_at_mut(2 * h);
+    product::mul_into(q, &b[..h], partial, rest);
+    let mut negative = sub_assign(a, partial);
+    while negative {
+        negative = !add_assign(a, b);
+        decrement(q);
+    }
+}
+
+/// D3n2n's quotient estimate. Leaves `a` equal to the original dividend minus `q·b1·β^h`.
+fn estimate_3n2n(a: &mut [u64], b: &[u64], q: &mut [u64], scratch: &mut [u64]) {
+    let h = q.len();
+    let b1 = &b[h..];
     // `a < b·β^h` bounds the top block by `b1`. Below it, divide the top two blocks by `b1`;
     // at equality the quotient block is β^h - 1 and the remainder `a2 + b1`.
     if a[2 * h..].iter().rev().cmp(b1.iter().rev()) == Ordering::Less {
@@ -221,15 +297,43 @@ fn d3n2n(a: &mut [u64], b: &[u64], q: &mut [u64], scratch: &mut [u64]) {
         let carry = add_assign(&mut a[h..], b1);
         debug_assert!(!borrow && !carry);
     }
-    // Subtract `q·b2` from the remainder and the low block, adding `b` back while negative
-    // (at most twice).
-    let (partial, rest) = scratch.split_at_mut(2 * h);
-    product::mul_into(q, b2, partial, rest);
-    let mut negative = sub_assign(a, partial);
-    while negative {
-        negative = !add_assign(a, b);
+}
+
+/// Correct the last estimated quotient block without forming a remainder; returns whether
+/// the division was inexact. Compare the residual `a` with `q·b2`, adding `b` for each
+/// overestimate as in D3n2n. Usually the leading words settle this without a full product.
+fn finish_quotient(a: &mut [u64], b: &[u64], q: &mut [u64], scratch: &mut [u64]) -> bool {
+    let h = q.len();
+    // With S = β^(h-1), u·S ≤ q < (u+1)·S, and similarly for b2 and v. Thus the top
+    // two words of q·b2 lie between uv and (u+1)(v+1)-1, both representable in u128.
+    let u = u128::from(q[h - 1]);
+    let v = u128::from(b[h - 1]);
+    let lower = u * v;
+    let upper = lower + u + v;
+    let mut corrections = 0;
+    let order = loop {
+        let top = u128::from(a[2 * h - 1]) << 64 | u128::from(a[2 * h - 2]);
+        let order = if a[2 * h] != 0 || top > upper {
+            Ordering::Greater
+        } else if top < lower {
+            Ordering::Less
+        } else {
+            // At a close multiple, compare every digit (including for exact flooring).
+            let (partial, rest) = scratch.split_at_mut(2 * h);
+            product::mul_into(q, &b[..h], partial, rest);
+            compare(a, partial)
+        };
+        if order != Ordering::Less {
+            break order;
+        }
+        let carry = add_assign(a, b);
+        debug_assert!(!carry && corrections < 2);
+        corrections += 1;
+    };
+    for _ in 0..corrections {
         decrement(q);
     }
+    order != Ordering::Equal
 }
 
 /// `x << shift` (`shift < 64`) into the first `x.len()` limbs of `out`; the bits shifted out.
@@ -331,6 +435,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quotient_only_rounding_across_paths_and_full_carry() {
+        let mut words = Words(0x78e2_01bc_569d_34fa);
+        // Word, schoolbook, truncated estimate, balanced and multi-block division.
+        for (n, len) in [(1, 17), (63, 6), (400, 68), (64, 64), (257, 259), (128, 512)] {
+            let b = words.limbs(n, 0);
+            let q = (BigUint::ONE << (64_usize * len)) - 1_u32;
+            let exact = big(&b) * &q;
+            for r in [BigUint::ZERO, BigUint::ONE, big(&b) - 1_u32] {
+                let a = (&exact + &r).to_u64_digits();
+                assert_eq!(big(&quotient(&a, &b, false)), q);
+                assert_eq!(big(&quotient(&a, &b, true)), &q + u32::from(r != BigUint::ZERO));
+            }
+        }
+    }
+
+    #[test]
+    fn last_quotient_block_can_need_two_addbacks() {
+        // q*b2 is nearly β^4, the normalized divisor barely above β^4/2, and the
+        // residual zero. Adding the divisor once still leaves the estimate too high.
+        let mut q = [u64::MAX; 2];
+        let b = [u64::MAX, u64::MAX, 0, 1 << 63];
+        let inexact = finish_quotient(&mut [0; 6], &b, &mut q, &mut [0; 4]);
+        assert!(inexact);
+        assert_eq!(q, [u64::MAX - 2, u64::MAX]);
     }
 
     #[test]

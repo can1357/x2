@@ -14,6 +14,7 @@
 //! stays exact and exits there, and yields [`Folded::Fail`] (LuaJIT aborts the recording with
 //! `LJ_TRERR_GFAIL` at that point; [`Opt::failed`] remembers the first one).
 
+pub(crate) mod bigint;
 pub mod dce;
 pub mod defer;
 pub mod fold;

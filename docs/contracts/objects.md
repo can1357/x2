@@ -30,7 +30,10 @@ limbs: an inline product with at least three guaranteed limbs needs only one
 allocation and one top-word test, never an intermediate Python value.
 A boxed word times an inline magnitude goes directly to scalar multiplication.
 Four-limb sums, differences, and scalar products use fixed-width carry loops;
-cancellation still normalizes all the way down to zero. A fused four-by-four
+cancellation still normalizes all the way down to zero. A four-by-four product
+accumulates four scalar rows; a square computes only the six distinct cross
+products and four diagonal squares. A boxed result uses one eight-word slot
+and publishes a signed count of seven or eight. A fused four-by-four
 product modulo `2^256 - c` (any nonzero `u64` complement `c`) folds its eight
 scratch limbs before trimming, even if the high limb is zero. The signed JS
 remainder uses only the product's sign. The fusion's observer guards and the

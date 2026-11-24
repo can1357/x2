@@ -253,14 +253,26 @@ fn scale_words<const JS: bool>(
     result
 }
 
-/// Mixed representation in the JS boxed multiply: one operand is already
-/// unpacked, and the other may have inline limbs.
+/// Mixed representation in the JS boxed multiply: one operand is already unpacked.
 pub fn js_scale_magnitude(
     rt: &mut Rt, object: crate::Gc<int::BigInt>, scalar: i128,
 ) -> Option<PyResult<Value>> {
     let scalar = i64::try_from(scalar).ok()?;
-    let (negative, words) = object.magnitude()?;
-    Some(scale_words::<true>(rt, int::Output::Js(object.ty()), object.value(rt), negative, words, scalar))
+    let out = int::Output::Js(object.ty());
+    let value = object.value(rt);
+    if let Some((negative, words)) = object.magnitude() {
+        return Some(scale_words::<true>(rt, out, value, negative, words, scalar));
+    }
+    let wide = object.wide()?;
+    // Already have both the borrowed wide payload and the native scalar. Don't box or
+    // reclassify them through the general binary kernel.
+    let product = match scalar {
+        0 => out.word(rt, 0),
+        1 => Ok(value),
+        _ => out.big(rt, wide * scalar),
+    };
+    black_box(value);
+    Some(product)
 }
 
 /// Exact `a ** 2n` for a guarded JS BigInt. The caller checks the JS power size
@@ -341,8 +353,10 @@ pub fn inline_product_fits(left: Value, right: Value) -> bool {
 /// Truncating `(left * right) % modulus` on inline magnitudes. The product is
 /// temporary scratch, not a GC object. `None` retries the original operations
 /// (including a zero divisor, a wide operand, or a product too long for the
-/// inline division workspace). Callers eliding a box must exclude observers.
-pub fn js_product_remainder(
+/// inline division workspace). With `NORMALIZE`, require a positive modulus and
+/// replace a negative residue by `m - |r|` before boxing. Callers that elide an
+/// allocation must exclude observers.
+pub fn js_product_remainder<const NORMALIZE: bool>(
     rt: &mut Rt, left: Value, right: Value, modulus: Value,
 ) -> Option<PyResult<Value>> {
     let object = int::js_object(left)?;
@@ -350,11 +364,19 @@ pub fn js_product_remainder(
     let (mut la, mut lb, mut lm) = ([0; 2], [0; 2], [0; 2]);
     let (na, a) = object.limbs(&mut la)?;
     let (nb, b) = if left == right { (na, a) } else { int::limbs(&right, &mut lb)? };
-    let (_, m) = int::limbs(&modulus, &mut lm)?;
+    let (negative_m, m) = int::limbs(&modulus, &mut lm)?;
+    if NORMALIZE && negative_m {
+        return None; // `r + m` for a negative m is not the Euclidean residue.
+    }
+    let negative = na != nb;
     if let (Some(a), Some(b)) = (a.as_array::<4>(), b.as_array::<4>())
         && let Some(c) = int::magnitude::radix_complement4(m)
     {
-        let result = int::js_four_words(rt, ty, na != nb, int::magnitude::product_mod4(a, b, c));
+        let mut words = int::magnitude::product_mod4(a, b, c);
+        if NORMALIZE && negative && words != [0; 4] {
+            int::magnitude::sub_from(m, &mut words, 4);
+        }
+        let result = int::js_four_words(rt, ty, !NORMALIZE && negative, words);
         black_box((left, right, modulus));
         return Some(result);
     }
@@ -369,15 +391,23 @@ pub fn js_product_remainder(
     let capacity = a.len() + b.len();
     let n = capacity - usize::from(words[capacity - 1] == 0);
     let product = &words[..n];
-    let neg = na != nb;
+    let neg = !NORMALIZE && negative;
     let result = match int::magnitude::order(product, m) {
+        Ordering::Less if NORMALIZE && negative => int::from_fill::<true>(rt, ty, false, m.len(), |dest| {
+            int::magnitude::sub(m, product, dest)
+        }),
         Ordering::Less => int::Output::Js(ty).fill(rt, neg, n, |dest| {
             dest.copy_from_slice(product);
             n
         }),
         Ordering::Equal => int::Output::Js(ty).word(rt, 0),
         Ordering::Greater => int::from_fill::<true>(rt, ty, neg, m.len(), |dest| {
-            int::magnitude::remainder(product, m, dest)
+            let n = int::magnitude::remainder(product, m, dest);
+            if NORMALIZE && negative && dest[..n].iter().any(|&word| word != 0) {
+                int::magnitude::sub_from(m, dest, n)
+            } else {
+                n
+            }
         }),
     };
     black_box((left, right, modulus));
@@ -635,11 +665,11 @@ fn integer_binary(
             match op {
                 BinOp::FloorDiv => match short_quotient(x, y, truncate) {
                     Some(q) => out.word(rt, q),
-                    None if truncate => {
-                        let (q, _) = int::magnitude::div_rem(x.magnitude(), y.magnitude());
-                        out.big(rt, Integer::from_biguint(x.sign() * y.sign(), q))
+                    None => {
+                        let sign = x.sign() * y.sign();
+                        let q = int::magnitude::wide_quotient(x.magnitude(), y.magnitude(), !truncate && sign == Sign::Minus);
+                        out.big(rt, Integer::from_biguint(sign, q))
                     }
-                    None => out.big(rt, floor_div(x, y)),
                 },
                 BinOp::Mod => {
                     if x.bits() <= y.bits() {
@@ -911,7 +941,13 @@ fn short_quotient(a: &Integer, b: &Integer, truncate: bool) -> Option<i128> {
     for _ in 0..=extra {
         head = head << 32 | u128::from(xs.next()?);
     }
-    let q = u64::try_from(head / u128::from(d)).ok()?;
+    // Equal-length operands have a 64-bit prefix on both sides; extract their word
+    // quotient with native division rather than a double-word division routine.
+    let q = if extra == 0 {
+        head as u64 / d
+    } else {
+        u64::try_from(head / u128::from(d)).ok()?
+    };
     let mut delta = head - u128::from(q) * u128::from(d);
     let (q, inexact) = loop {
         // |a| - q*|b| = delta*S + x - q*y. Once delta >= q the difference
@@ -964,11 +1000,6 @@ fn signed_remainder(a: &Integer, b: &Integer, mut r: BigUint, truncate: bool) ->
 pub fn floor_divmod(a: &Integer, b: &Integer) -> (Integer, Integer) {
     let (q, r) = int::magnitude::div_rem(a.magnitude(), b.magnitude());
     floor_adjust(a, b, q, r)
-}
-
-/// Floor quotient only.
-fn floor_div(a: &Integer, b: &Integer) -> Integer {
-    floor_divmod(a, b).0
 }
 
 /// Signed floor quotient and remainder from the truncating division of the magnitudes.

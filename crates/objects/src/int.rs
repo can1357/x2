@@ -376,7 +376,7 @@ unsafe fn write_inline(object: Gc<BigInt>, value: i128) {
 /// A `ty` instance holding `value` inline: one heap allocation, nothing outside the heap.
 #[inline]
 fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
-    let object = allocate_magnitude(rt, ty, 2)?;
+    let object = allocate_digits(rt, ty, INLINE_SIZE)?;
     // SAFETY: this fresh allocation has space for two aligned words after the header.
     unsafe { write_inline(object, value) };
     Ok(object.value(rt))
@@ -532,7 +532,13 @@ fn pack_30bit_digits<const WIDTH: u32>(
 /// inline `i128` form (`aux` 0) until the caller tags it.
 #[inline]
 fn allocate_magnitude(rt: &mut Rt, ty: Gc<Type>, capacity: usize) -> PyResult<Gc<BigInt>> {
-    let size = size_of::<BigInt>() + capacity.max(2) * size_of::<u64>();
+    allocate_digits(rt, ty, size_of::<BigInt>() + capacity.max(2) * size_of::<u64>())
+}
+
+// Fixed-size callers pass the byte size directly. Inlining through the grant path folds
+// its size-class lookup and lets the kernel's full-width writes subsume payload zeroing.
+#[inline(always)]
+fn allocate_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<BigInt>> {
     if crate::instance::trailing_fields(ty.layout()) == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
         return plain_digits(rt, ty, size);
     }
@@ -581,22 +587,28 @@ pub(crate) fn inline_product(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64
     product_result(rt, ty, negative, capacity, |dest| { magnitude::mul(a, b, dest); })
 }
 
-/// Keep both the allocation size and the schoolbook window fixed for a four-word pair.
+/// A normalized four-word pair produces seven or eight limbs of either sign.
 pub(crate) fn product4(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], b: &[u64; 4]) -> PyResult<Value> {
-    product_result(rt, ty, negative, 8, |dest| magnitude::mul4(a, b, dest))
+    fixed_magnitude::<8>(rt, ty, negative, |dest| *dest = magnitude::mul4(a, b))
 }
 
 /// A positive square of a normalized magnitude with at least two limbs.
 pub(crate) fn js_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<Value> {
     debug_assert!(a.len() >= 2);
     if let Some(four) = a.as_array::<4>() {
-        return product_result(rt, ty, false, 8, |dest| { magnitude::square(four, dest); });
+        return fixed_magnitude::<8>(rt, ty, false, |dest| *dest = magnitude::square4(four));
     }
+    variable_square_words(rt, ty, a)
+}
+
+// Keep the variable-width scratch frame off the four-word path.
+#[inline(never)]
+fn variable_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<Value> {
     let capacity = a.len() * 2;
     if capacity <= MEDIUM_LIMBS {
-        return product_result(rt, ty, false, capacity, |dest| { magnitude::square(a, dest); });
+        return product_result(rt, ty, false, capacity, |dest| { magnitude::variable_square(a, dest); });
     }
-    from_fill::<true>(rt, ty, false, capacity, |dest| magnitude::square(a, dest))
+    from_fill::<true>(rt, ty, false, capacity, |dest| magnitude::variable_square(a, dest))
 }
 
 /// Pack an already-reduced four-word magnitude. Small residues use the usual word cache,
@@ -605,11 +617,7 @@ pub(crate) fn js_four_words(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: [u
     if words[3] | words[2] == 0 {
         return from_limbs::<true>(rt, ty, negative, &words[..2]);
     }
-    let object = allocate_magnitude(rt, ty, 4)?;
-    // SAFETY: this fresh allocation holds four writable words.
-    unsafe { tail(object, 4) }.copy_from_slice(&words);
-    set_magnitude(object, negative, 4 - usize::from(words[3] == 0));
-    Ok(object.value(rt))
+    fixed_magnitude::<4>(rt, ty, negative, |dest| *dest = words)
 }
 
 /// Nonzero word times a normalized four-limb magnitude: the result has four
@@ -618,7 +626,20 @@ pub(crate) fn scaled_four_words(
     rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], word: u64,
 ) -> PyResult<Value> {
     debug_assert_ne!(word, 0);
-    product_result(rt, ty, negative, 5, |dest| { magnitude::mul_word(a, word, dest); })
+    fixed_magnitude::<5>(rt, ty, negative, |dest| { magnitude::mul_word(a, word, dest); })
+}
+
+/// Fill a fixed-size slot whose result needs exactly `N` or `N-1` limbs,
+/// both outside the scalar forms. Only the final word determines its count.
+#[inline(always)]
+fn fixed_magnitude<const N: usize>(rt: &mut Rt, ty: Gc<Type>, negative: bool,
+    fill: impl FnOnce(&mut [u64; N])) -> PyResult<Value> {
+    let object = allocate_digits(rt, ty, size_of::<BigInt>() + size_of::<[u64; N]>())?;
+    // SAFETY: the fresh object has exactly this many writable tail words; fill cannot collect.
+    let dest = unsafe { &mut *object.as_ptr().add(1).cast::<[u64; N]>() };
+    fill(dest);
+    set_magnitude(object, negative, N - usize::from(dest[N - 1] == 0));
+    Ok(object.value(rt))
 }
 
 #[inline(always)]

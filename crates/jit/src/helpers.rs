@@ -794,7 +794,7 @@ unsafe extern "C" fn js_bigint_binary(th: *mut Thread, a: Value, b: Value, op: u
 unsafe extern "C" fn js_bigint_mulmod(th: *mut Thread, a: Value, b: Value, m: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    match objects::numeric::js_product_remainder(rt, a, b, m) {
+    match objects::numeric::js_product_remainder::<false>(rt, a, b, m) {
         Some(result) => allocated(rt, result),
         None => Value::MISSING.to_bits(),
     }

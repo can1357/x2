@@ -511,6 +511,20 @@ fn modular_field_arithmetic_on_256_bit_ints_never_leaves_exact_results() {
 }
 
 #[test]
+fn boxed_scalar_product_borrows_wide_payload_for_both_signs() {
+    let mut rt = support::Runtime::new();
+    let out = int::Output::Js(rt.ty(objects::BuiltinType::Int));
+    for x in [patterned(17, 42), -patterned(128, 17)] {
+        let result = out.from_digits(&mut rt, x.sign() == Sign::Minus, x.iter_u32_digits());
+        let wide = Gc::<int::BigInt>::downcast(rt.ok(result)).expect("boxed integer");
+        for scalar in [0, 1, -1, 2, 13, i64::MIN, i64::MAX] {
+            let result = numeric::js_scale_magnitude(&mut rt, wide, i128::from(scalar)).expect("wide scalar product");
+            assert_eq!(int::to_big(rt.ok(result)), &x * scalar);
+        }
+    }
+}
+
+#[test]
 fn guarded_js_square_covers_all_storage_and_positive_result_boundaries() {
     let mut rt = support::Runtime::new();
     let out = int::Output::Js(rt.ty(objects::BuiltinType::Int));
@@ -523,6 +537,31 @@ fn guarded_js_square_covers_all_storage_and_positive_result_boundaries() {
         let base = Gc::<int::BigInt>::downcast(rt.ok(result)).expect("boxed integer");
         let result = numeric::js_square(&mut rt, base);
         assert_eq!(int::to_big(rt.ok(result)), &x * &x);
+    }
+}
+
+#[test]
+fn fixed_products_box_exactly_seven_or_eight_signed_limbs() {
+    let mut rt = support::Runtime::new();
+    let boundary = Integer::ONE << 224_usize; // its square is the first eight-limb result
+    let below = &boundary - 1_u32;
+    let above = &boundary + 1_u32;
+    let max = (Integer::ONE << 256_usize) - 1_u32;
+    for (x, y) in [(&below, &above), (&boundary, &boundary), (&max, &max)] {
+        for (sx, sy) in SIGNS {
+            let a = Gc::<int::BigInt>::downcast(value(&mut rt, &(x * sx))).unwrap();
+            let b = Gc::<int::BigInt>::downcast(value(&mut rt, &(y * sy))).unwrap();
+            let result = numeric::js_magnitude_arithmetic(&mut rt, BinOp::Mul, a, b).unwrap();
+            let product = rt.ok(result);
+            let result = numeric::js_square(&mut rt, a);
+            let square = rt.ok(result);
+            for (got, want) in [(product, x * y * (sx * sy)), (square, x * x)] {
+                let limbs = want.iter_u64_digits().len() as u32;
+                let sign = u32::from(want.sign() == Sign::Minus) << 31;
+                assert_eq!(Gc::<int::BigInt>::downcast(got).unwrap().header().aux(), limbs | sign);
+                assert_eq!(int::to_big(got), want);
+            }
+        }
     }
 }
 

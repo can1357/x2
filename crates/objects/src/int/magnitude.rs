@@ -182,8 +182,7 @@ pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
 /// Multiplies magnitudes into caller-provided scratch; no prior contents are read.
 pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
     if let (Some(x), Some(y)) = (a.as_array::<4>(), b.as_array::<4>()) {
-        // Fixed-width operands let LLVM keep the four partial products in registers.
-        mul4(x, y, &mut out[..8]);
+        *out.first_chunk_mut::<8>().expect("eight product limbs") = mul4(x, y);
         return 8;
     }
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
@@ -208,9 +207,69 @@ pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
 }
 
 /// Fixed operands for both the boxed product and the scratch product in modular arithmetic.
-#[inline]
-pub(crate) fn mul4(a: &[u64; 4], b: &[u64; 4], out: &mut [u64]) {
-    product_block::<4, false>(a, b, out);
+#[inline(always)]
+pub(crate) fn mul4(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
+    let [p0, r1, r2, r3, r4] = mul4_word(a, b[0]);
+    let [p1, r2, r3, r4, r5] = add_row(mul4_word(a, b[1]), [r1, r2, r3, r4]);
+    let [p2, r3, r4, r5, r6] = add_row(mul4_word(a, b[2]), [r2, r3, r4, r5]);
+    let [p3, p4, p5, p6, p7] = add_row(mul4_word(a, b[3]), [r3, r4, r5, r6]);
+    [p0, p1, p2, p3, p4, p5, p6, p7]
+}
+
+/// A scalar row: add the four high product halves to the adjacent low halves as a
+/// single carry chain, independent of the carry chain that adds the previous row.
+#[inline(always)]
+fn mul4_word(a: &[u64; 4], word: u64) -> [u64; 5] {
+    let (p0, h0) = a[0].carrying_mul(word, 0);
+    let (l1, h1) = a[1].carrying_mul(word, 0);
+    let (l2, h2) = a[2].carrying_mul(word, 0);
+    let (l3, h3) = a[3].carrying_mul(word, 0);
+    let (p1, carry) = h0.overflowing_add(l1);
+    let (p2, carry) = h1.carrying_add(l2, carry);
+    let (p3, carry) = h2.carrying_add(l3, carry);
+    [p0, p1, p2, p3, h3 + u64::from(carry)]
+}
+
+#[inline(always)]
+fn add_row(row: [u64; 5], previous: [u64; 4]) -> [u64; 5] {
+    let (p0, carry) = row[0].overflowing_add(previous[0]);
+    let (p1, carry) = row[1].carrying_add(previous[1], carry);
+    let (p2, carry) = row[2].carrying_add(previous[2], carry);
+    let (p3, carry) = row[3].carrying_add(previous[3], carry);
+    // Even the maximal scalar row plus four all-ones overlap limbs fits in five.
+    [p0, p1, p2, p3, row[4] + u64::from(carry)]
+}
+
+/// The six distinct cross products occupy columns 1..=6. Only 0*3 and 1*2
+/// start in the same column. Add those as a double word, carrying into 2*3
+/// two columns higher; the remaining halves form just one carry chain.
+#[inline(always)]
+pub(crate) fn square4(&[a, b, c, d]: &[u64; 4]) -> [u64; 8] {
+    let (x1, h1) = a.carrying_mul(b, 0);
+    let (l2, h2) = a.carrying_mul(c, 0);
+    let (middle, carry) = (u128::from(a) * u128::from(d)).overflowing_add(u128::from(b) * u128::from(c));
+    let (l4, h4) = b.carrying_mul(d, 0);
+    let (l5, h5) = c.carrying_mul(d, u64::from(carry));
+    let (x2, carry) = h1.overflowing_add(l2);
+    let (x3, carry) = h2.carrying_add(middle as u64, carry);
+    let (x4, carry) = l4.carrying_add((middle >> 64) as u64, carry);
+    let (x5, carry) = h4.carrying_add(l5, carry);
+    let x6 = h5 + u64::from(carry);
+
+    // Double this cross term with adjacent shifts, so adding it to the four
+    // disjoint diagonal squares needs only a single one-bit carry chain.
+    let (p0, h0) = a.carrying_mul(a, 0);
+    let (l2, h2) = b.carrying_mul(b, 0);
+    let (l4, h4) = c.carrying_mul(c, 0);
+    let (l6, h6) = d.carrying_mul(d, 0);
+    let (p1, carry) = h0.overflowing_add(x1 << 1);
+    let (p2, carry) = l2.carrying_add(x2 << 1 | x1 >> 63, carry);
+    let (p3, carry) = h2.carrying_add(x3 << 1 | x2 >> 63, carry);
+    let (p4, carry) = l4.carrying_add(x4 << 1 | x3 >> 63, carry);
+    let (p5, carry) = h4.carrying_add(x5 << 1 | x4 >> 63, carry);
+    let (p6, carry) = l6.carrying_add(x6 << 1 | x5 >> 63, carry);
+    let p7 = h6 + (x6 >> 63) + u64::from(carry);
+    [p0, p1, p2, p3, p4, p5, p6, p7]
 }
 
 #[inline]
@@ -242,10 +301,20 @@ fn product_block<const N: usize, const ADD: bool>(a: &[u64], block: &[u64; N], o
     top[..N].copy_from_slice(&window);
 }
 
-/// Computes a square without reading prior contents. Each off-diagonal product is computed
-/// once; combine twice their sum with the diagonal squares in a single carry pass.
-#[inline(always)]
+/// Computes a square without reading prior contents.
+#[inline]
 pub fn square(a: &[u64], out: &mut [u64]) -> usize {
+    if let Some(four) = a.as_array::<4>() {
+        *out.first_chunk_mut::<8>().expect("eight square limbs") = square4(four);
+        return 8;
+    }
+    variable_square(a, out)
+}
+
+/// Each off-diagonal product is computed once; combine twice their sum with the
+/// diagonal squares in a single carry pass.
+#[inline(always)]
+pub(super) fn variable_square(a: &[u64], out: &mut [u64]) -> usize {
     let n = a.len();
     let Some((&first, rest)) = a.split_first() else { return 0 };
     out[0] = 0;
@@ -482,6 +551,15 @@ pub fn div_rem(a: &BigUint, b: &BigUint) -> (BigUint, BigUint) {
     (big_from_limbs(&q), big_from_limbs(&r))
 }
 
+/// Magnitude quotient alone; round up when signed floor division needs a more negative
+/// result. The wide kernel handles that adjustment before converting out of its workspace.
+pub fn wide_quotient(a: &BigUint, b: &BigUint, round_up: bool) -> BigUint {
+    if b.iter_u64_digits().len() < division::BURNIKEL_ZIEGLER || a < b {
+        return if round_up { num_integer::Integer::div_ceil(a, b) } else { a / b };
+    }
+    big_from_limbs(&division::quotient(&a.to_u64_digits(), &b.to_u64_digits(), round_up))
+}
+
 /// `base^exponent` for a nonzero base, squaring from the high exponent bit.
 pub fn power(base: &BigUint, exponent: u64) -> BigUint {
     let Some(top) = exponent.checked_ilog2() else {
@@ -620,8 +698,7 @@ pub(crate) fn remainder_mod4(a: &[u64], c: u64) -> Option<[u64; 4]> {
 /// when the normalized product has only seven words.
 #[inline]
 pub(crate) fn product_mod4(a: &[u64; 4], b: &[u64; 4], c: u64) -> [u64; 4] {
-    let mut product = [0; 8];
-    mul4(a, b, &mut product);
+    let product = if core::ptr::eq(a, b) { square4(a) } else { mul4(a, b) };
     let [low, high] = product.as_chunks::<4>().0 else { unreachable!() };
     fold_high4(*low, high, c)
 }
@@ -855,6 +932,25 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_products_match_biguint_across_carry_boundaries() {
+        // Vary every column of the square independently, particularly the carry
+        // from a*d + b*c. Include unnormalized words as used in product scratch.
+        let edges = [0, 1, 1 << 63, u64::MAX];
+        for mut pattern in 0..256 {
+            let a: [u64; 4] = core::array::from_fn(|_| {
+                let word = edges[pattern % 4];
+                pattern /= 4;
+                word
+            });
+            let x = big_from_limbs(&a);
+            assert_eq!(big_from_limbs(&square4(&a)), &x * &x, "square {a:x?}");
+            for b in [[u64::MAX; 4], [!a[3], a[0], !a[1], a[2]]] {
+                assert_eq!(big_from_limbs(&mul4(&a, &b)), &x * big_from_limbs(&b), "{a:x?} * {b:x?}");
             }
         }
     }

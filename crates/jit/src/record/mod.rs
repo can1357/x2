@@ -1731,6 +1731,16 @@ impl Recorder {
         Ok(())
     }
 
+    /// Replay-based BigInt fusion needs the complete trace's uses and maps.
+    /// Run before DCE and loop copying so the ordinary passes see only the
+    /// fused arithmetic and the newly shortened live ranges.
+    fn finish_arithmetic(&mut self) {
+        if !self.knobs.nosink {
+            crate::opt::bigint::fuse(&mut self.ir);
+        }
+        dce::dce(&mut self.ir);
+    }
+
     /// Packs the finished trace's square roots and divisions two at a time (`opt::pair`, ADR
     /// 0171) unless `X2_JIT_NOPAIR`: before sinking, while the buffer still has its chains,
     /// so that sinking and store deferral see the instructions in their final order.
@@ -3985,7 +3995,7 @@ impl Recorder {
         self.take_snapshot(pc, 0)?;
         self.needsnap = false;
         self.link = Link::Stop;
-        dce::dce(&mut self.ir);
+        self.finish_arithmetic();
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
@@ -4044,7 +4054,7 @@ impl Recorder {
         } else {
             Link::Stitch(call.next)
         };
-        dce::dce(&mut self.ir);
+        self.finish_arithmetic();
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
@@ -5692,7 +5702,7 @@ impl Recorder {
         self.pc = pc;
         self.take_snapshot(pc, 0)?;
         self.needsnap = false;
-        dce::dce(&mut self.ir);
+        self.finish_arithmetic();
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
@@ -5797,7 +5807,7 @@ impl Recorder {
         full(self.ir.snapshot(caller.resume, top, 0, 0, &entries))?;
         self.needsnap = false;
         self.link = caller.link;
-        dce::dce(&mut self.ir);
+        self.finish_arithmetic();
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
@@ -5915,7 +5925,7 @@ impl Recorder {
         self.take_snapshot(1, 0)?;
         self.needsnap = false;
         self.link = self.link_call.map_or(Link::UpRec, Link::Call);
-        dce::dce(&mut self.ir);
+        self.finish_arithmetic();
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
@@ -6042,7 +6052,7 @@ impl Recorder {
         self.pc = frame.ret_pc;
         self.take_snapshot(frame.ret_pc, 0)?;
         self.needsnap = false;
-        dce::dce(&mut self.ir);
+        self.finish_arithmetic();
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
@@ -6063,7 +6073,7 @@ impl Recorder {
         self.needsnap = false;
         // Dead code goes before the loop optimisation copies it (LuaJIT runs `lj_opt_dce`
         // first too).
-        dce::dce(&mut self.ir);
+        self.finish_arithmetic();
         let mut plain = self.ir.clone();
         full(plain.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0))?;
         let loop_snap = u32::try_from(self.ir.snaps().len() - 1).ok();
