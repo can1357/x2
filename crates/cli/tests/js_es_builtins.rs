@@ -4,8 +4,8 @@
 //! recorded beside it as `<name>.bun.out`. The scripts cover UTF-16 string concatenation and
 //! indexing, the `Array` and `String` methods (generic receivers, species, length limits), the well-known
 //! symbols, `WeakRef`/`FinalizationRegistry`, subclassing built-ins and functions, the
-//! `Error` stack API, the engine's `ReferenceError`/`TypeError` texts, and
-//! `JSON.rawJSON`/`JSON.isRawJSON`. Each ends with a
+//! `Error` stack API, the engine's `ReferenceError`/`TypeError` texts, the `DOMException`
+//! prototype and its subclasses, and `JSON.rawJSON`/`JSON.isRawJSON`. Each ends with a
 //! hot loop so the compiled tiers run the natives too.
 //!
 //! To record a new expectation: `bun tests/data/es_builtins/<name>.js > <name>.bun.out`.
@@ -98,6 +98,11 @@ fn error_stack_api() {
 #[test]
 fn reference_and_call_errors() {
     check("calls");
+}
+
+#[test]
+fn dom_exception_prototype_and_subclasses() {
+    check("dom_exception");
 }
 
 #[test]

@@ -1396,9 +1396,16 @@ fn static_lookup(rt: &mut Rt, class: Gc<Type>, receiver: Value, key: Value, read
 /// `[[Get]]`/`HasProperty` of the instance `obj` of a class with views once Python's
 /// attribute protocol found nothing: the rest of its JS prototype chain (the virtual
 /// `constructor`, a builtin's dict prototype, `Object.prototype`). `None` for other values.
+///
+/// A class with a view owns that chain whatever its `__getattribute__` is, so this is not
+/// gated on [`attribute::uses_generic_getattribute`]: the callers run the attribute protocol
+/// (or the symbol and own-property hooks) first and reach this only on a miss. The WebIDL
+/// `DOMException` intercepts `name`/`message`/`code` in a native `__getattribute__` that
+/// delegates everything else to the generic algorithm; the old gate hid its prototype, so
+/// `e.constructor` fell through to `Object.prototype`.
 pub(super) fn instance_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
     let class = rt.type_of(obj);
-    if !has_view(class) || !is_key(rt, key) || !attribute::uses_generic_getattribute(rt, class) {
+    if !has_view(class) || !is_key(rt, key) {
         return Ok(None);
     }
     if let Some(text) = Gc::<Str>::exact(key) {

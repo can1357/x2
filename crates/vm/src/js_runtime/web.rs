@@ -8,9 +8,10 @@
 //! keeping `name` and `message` in two trailing fields; `code` is derived from `name` through
 //! the legacy code table. The three are WebIDL attributes, accessors of the prototype, so an
 //! instance has no own properties: the type's `__getattribute__` answers them from the
-//! fields and its `__setattr__` rejects assignments (a strict-mode write to a getter-only
-//! accessor). `DOMException.prototype` is an ordinary object holding those accessors, whose
-//! getters reject any other receiver; the class keeps its own `name` (`"DOMException"`).
+//! fields, after the class's JS prototype chain (a subclass's own accessor shadows them), and
+//! its `__setattr__` rejects assignments (a strict-mode write to a getter-only accessor).
+//! `DOMException.prototype` is an ordinary object holding those accessors, whose getters
+//! reject any other receiver; the class keeps its own `name` (`"DOMException"`).
 //! Like every WebIDL interface, the class cannot be called without `new`: `__new__` refuses
 //! the exact class, which [`construct`] allocates for `new`.
 
@@ -26,8 +27,8 @@ use objects::{
 use super::buffers::{base64_text, forgiving_base64_text};
 use super::properties::Attributes;
 use super::{
-    JS_ERROR_TYPE, arg, int_value, js_to_string, name, new_str, properties, put, registered,
-    str_is, symbols, type_error, type_namespace, type_rt, vm_of,
+    JS_ERROR_TYPE, arg, class_prototype, int_value, js_to_string, name, new_str, properties, put,
+    registered, str_is, symbols, type_error, type_namespace, type_rt, vm_of,
 };
 use crate::registry::TypeKey;
 
@@ -445,8 +446,16 @@ fn attribute_of(key: Value) -> Option<Gc<Str>> {
 
 /// Instances answer `name`, `message` and `code` from their fields; everything else is the
 /// generic lookup.
+///
+/// The WebIDL attributes are accessors of `DOMException.prototype`, so a subclass's own
+/// `name`/`message`/`code` member (a JS class body's getter) shadows the fields: the class's
+/// JS prototype chain answers first, and the fields only when it has nothing (a reparented
+/// prototype, a Python subclass without a view).
 fn dom_getattribute(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     if let Some(getter) = Gc::<Str>::exact(key).and_then(attribute_getter) {
+        if let Some(value) = class_prototype::instance_lookup(rt, this, key, true)?.flatten() {
+            return Ok(value);
+        }
         return getter(rt, this);
     }
     if let Some(value) = attrs::generic_getattr(rt, this, key)? {
