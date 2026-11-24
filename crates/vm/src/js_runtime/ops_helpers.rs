@@ -1424,7 +1424,7 @@ fn inline_class_field(rt: &mut Rt, obj: Value, name: Gc<Str>) -> Option<Value> {
 /// The inline slot that `obj[name]` reads, as [`inline_class_field`] finds it: its index,
 /// and the class version under which the index stays valid while the slot holds a value
 /// (0: not cacheable, a String wrapper's virtual indices depend on its contents).
-pub(super) fn inline_field_slot(rt: &mut Rt, obj: Value, name: Gc<Str>) -> Option<(u32, u32)> {
+fn inline_field_slot(rt: &mut Rt, obj: Value, name: Gc<Str>) -> Option<(u32, u32)> {
     let ty = Gc::<instance::Instance>::downcast(obj)?.ty();
     if !super::class_prototype::is_js_class(ty) {
         return None;

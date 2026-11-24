@@ -189,6 +189,11 @@ fn owner(value: Value) -> Option<Gc<Type>> {
     Gc::<Type>::downcast(native::get::<Prototype>(&value)?.0)
 }
 
+/// The class whose prototype view `value` is, if it is one.
+pub(crate) fn view_owner(value: Value) -> Option<Gc<Type>> {
+    owner(value)
+}
+
 /// Whether `ty` has the JS views: a JS class or a builtin registered with a layout.
 pub(crate) fn has_view(ty: Gc<Type>) -> bool {
     !ty.js_prototype.get().is_unbound()
@@ -1420,6 +1425,94 @@ pub(super) fn instance_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -
         roots.set(1, obj);
         ops_helpers::lookup_chain(rt, proto, obj, key, read).map(Some)
     })
+}
+
+/// Whether [`instance_lookup`] of the string `key` on an instance of `class` misses every
+/// prototype view and ends at `Object.prototype`, given that `class`'s members (its MRO)
+/// lack `key`: no view on the way declares it (the virtual `constructor`, a proto key table
+/// entry) and each view's next object is the next view or, past the last, `Object.prototype`.
+/// Never allocates or runs JS; `false` when that cannot be told cheaply.
+///
+/// Everything read here is pinned by `class.version`: namespaces, proto key and static
+/// tables, and the reparented bit change only with `type_modified` of the class, which
+/// reaches its subclasses. The caller guards `Object.prototype` itself.
+pub(crate) fn instance_lookup_misses(rt: &Rt, class: Gc<Type>, key: Gc<Str>) -> bool {
+    let value = key.value(rt);
+    if private_key(value) || is_python_name(value) || is_constructor_key(value) {
+        return false;
+    }
+    let prototype = prototype_text(rt);
+    let mut current = class;
+    for _ in 0..ops_helpers::MAX_CHAIN {
+        if !has_view(current) || state_bits(rt, current) & PROTO_REPARENTED != 0 {
+            return false;
+        }
+        // `prototype_object(current)` is the view (else the walk leaves the views).
+        let keys = proto_keys(rt, current);
+        if !keys.is_some_and(|table| dict::len(table) != 0)
+            && (static_values(rt, current).is_some_and(|values| dict::get_str(values, prototype).is_some())
+                || !matches!(dict::find_fast(rt, type_namespace(current), prototype.value(rt)), Some(None)))
+        {
+            return false;
+        }
+        if let Some(table) = keys
+            && !matches!(dict::find_fast(rt, table, value), Some(None))
+        {
+            return false;
+        }
+        match first_base(current) {
+            Some(parent) if has_view(parent) => current = parent,
+            Some(parent) => return parent == rt.ty(BuiltinType::Object),
+            None => return true,
+        }
+    }
+    false
+}
+
+/// `view[key]` of the prototype view `view` when a view on its chain holds `key` as a data
+/// property: the class owning `view` and the value, as [`proto_lookup`] reads it. `None` for
+/// any other view, key or member (an accessor, the virtual `constructor`, a member wrapped
+/// for its receiver convention, a walk leaving the views), or when deciding needs Python.
+/// Never allocates or runs JS.
+///
+/// The answer is pinned by the owner's version: a prototype member is stored through
+/// [`store_proto`] and removed through [`remove`], which run `type_modified` on the class
+/// and so on every class whose view inherits from it.
+pub(crate) fn view_member(rt: &Rt, view: Value, key: Value) -> Option<(Gc<Type>, Value)> {
+    let class = owner(view)?;
+    if !is_key(rt, key) || private_key(key) || is_constructor_key(key) {
+        return None;
+    }
+    let mut current = class;
+    for _ in 0..ops_helpers::MAX_CHAIN {
+        if state_bits(rt, current) & PROTO_REPARENTED != 0 {
+            return None;
+        }
+        let namespace = type_namespace(current);
+        let raw = dict::lookup_fast(rt, namespace, key)?;
+        let flags = match proto_keys(rt, current) {
+            Some(table) => dict::lookup_fast(rt, table, key)?.and_then(flags_of),
+            None => raw.and_then(|raw| implicit_flags(rt, key, raw)),
+        };
+        if let Some(flags) = flags {
+            let raw = raw?;
+            if flags & ACCESSOR != 0 || rt.is_exact(raw, BuiltinType::StaticMethod) {
+                return None;
+            }
+            return Some((class, unwrap_member(rt, raw)));
+        }
+        let parent = first_base(current).filter(|&parent| has_view(parent))?;
+        // The parent's `prototype_object` must be its view for the walk to continue there.
+        let keys = proto_keys(rt, parent);
+        if !keys.is_some_and(|table| dict::len(table) != 0)
+            && (static_values(rt, parent).is_some_and(|values| dict::get_str(values, prototype_text(rt)).is_some())
+                || !matches!(dict::find_fast(rt, type_namespace(parent), rt.name(Name::Prototype)), Some(None)))
+        {
+            return None;
+        }
+        current = parent;
+    }
+    None
 }
 
 /// Outer `None` delegates to Python. `Some(None)` is a JS miss.
