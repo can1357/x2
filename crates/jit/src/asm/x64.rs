@@ -70,12 +70,12 @@ const FTMP: Xmm = Xmm::XMM15;
 const BASE: Gpr = Gpr::RBX;
 /// The thread.
 const TH: Gpr = Gpr::R12;
-/// The attached thread's low poll byte, excluding weak-reference work.
+/// The attached thread's poll word, whose trace bits exclude weak-reference work.
 const TH_POLL: i32 = Field::ThPoll.offset() as i32;
 /// The attached thread's cached recursion limit.
 const TH_LIMIT: i32 = Field::ThRecursionLimit.offset() as i32;
 
-const _: () = assert!(abi::Thread::TRACE_POLL_BITS == 0xff);
+const POLL_MASK: i32 = abi::Thread::TRACE_POLL_BITS as i32;
 /// The stack pointer: the spill base.
 const SP: Gpr = Gpr::RSP;
 /// `Value::ERR`.
@@ -379,9 +379,8 @@ impl Backend for X64<'_> {
             }
             IrOp::POLL => {
                 guard(cx, Cond::Ne)?;
-                // The poll word's low byte: `Thread::TRACE_POLL_BITS`.
                 let poll = Mem::base(TH, TH_POLL);
-                cx.be.e.alu_mi8(Alu::Cmp, poll, 0);
+                cx.be.e.test_mi(Width::W32, poll, POLL_MASK);
                 Ok(())
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
@@ -3844,10 +3843,10 @@ pub fn fast_exits(
         for entry in wides.filter(|entry| entry.ty == crate::trace::BoxType::Wide) {
             fast_wide_check(&mut e, entry, slow)?;
         }
-        // The hot count and pending polls: the poll word's low byte
+        // The hot count and pending polls: the poll word's low halfword
         // (`Thread::TRACE_POLL_BITS`, collector work waits for the interpreter).
         e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
-        e.alu_mi8(Alu::Cmp, Mem::base(TH, TH_POLL), 0);
+        e.test_mi(Width::W32, Mem::base(TH, TH_POLL), POLL_MASK);
         e.jcc32(Cond::E, slow).map_err(asm_error)?;
         e.alu_mi(Alu::Sub, Width::W32, Mem::base(TMP, 0), 1);
         e.load_imm(TMP, counters.wrapping_add(4 * u64::from(exitno)), true);

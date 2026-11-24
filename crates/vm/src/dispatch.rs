@@ -1545,6 +1545,15 @@ for_each_op!(drivers);
 pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
     // SAFETY: the handler receives a linked thread from its VM driver.
     let vm = unsafe { VmThread::from_thread_ptr(th) };
+    // Straight-line programs need not reach a back edge before returning. Honor a request
+    // at their first real frame rather than synthesizing a stack when the profiler stops.
+    // SAFETY: this is the complete frame at the instruction boundary in the caller contract.
+    unsafe {
+        if (*th).pending_poll() & Thread::POLL_CPU_PROFILE != 0 {
+            (*th).clear_poll(Thread::POLL_CPU_PROFILE);
+            crate::cpu_profile::sample(&mut *vm, base, pc);
+        }
+    }
     // A JIT recording belongs to the activation that started it: native code calling back
     // into Python (a nested `execute`, run by the instruction being recorded) suspends it,
     // the nested code runs on the normal dispatch state, and the recording resumes when it

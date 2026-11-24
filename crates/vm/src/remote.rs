@@ -474,6 +474,17 @@ pub struct Frames {
     depth: usize,
 }
 
+impl Frames {
+    /// Walks an active frame and its callers. The caller must hold the GIL and keep this
+    /// frame, its PC, and its callers live until the iterator is dropped.
+    pub(crate) unsafe fn from_active(base: *mut Value, pc: *const Ins) -> Self {
+        Self {
+            next: (!pc.is_null() && !base.is_null()).then_some((base, pc)),
+            depth: 0,
+        }
+    }
+}
+
 impl Iterator for Frames {
     type Item = Frame;
 

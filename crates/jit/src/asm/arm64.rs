@@ -50,12 +50,12 @@ const TMP2: Gpr = Gpr::X17;
 const BASE: Gpr = Gpr::X19;
 /// The thread.
 const TH: Gpr = Gpr::X20;
-/// The attached thread's low poll byte, excluding weak-reference work.
+/// The attached thread's low poll halfword, excluding weak-reference work.
 const TH_POLL: i64 = Field::ThPoll.offset() as i64;
 /// The attached thread's cached recursion limit.
 const TH_LIMIT: i64 = Field::ThRecursionLimit.offset() as i64;
 
-const _: () = assert!(abi::Thread::TRACE_POLL_BITS == 0xff);
+const _: () = assert!(abi::Thread::TRACE_POLL_BITS == 0xffff);
 /// The payload bits of a boxed heap reference.
 const PAYLOAD_MASK: u64 = 0x7fff_ffff_ffff;
 /// Clears the 17 low bits of a shifted int.
@@ -439,7 +439,7 @@ impl Backend for Arm64<'_> {
             IrOp::POLL => {
                 guard_cbz(cx, true, Width::W, TMP)?;
                 cx.be
-                    .emit(enc::ldst(IntMem::Ldrb, TMP, Addr::Scaled(TH, TH_POLL)))
+                    .emit(enc::ldst(IntMem::Ldrh, TMP, Addr::Scaled(TH, TH_POLL)))
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
             IrOp::ADD | IrOp::ADDOV => int_arith(cx, r, ins, false),
@@ -4090,10 +4090,10 @@ fn fast_block(
     for entry in wide {
         fast_wide_check(e, entry, slow)?;
     }
-    // A pending poll takes the slow path: the poll word's low byte (`Thread::TRACE_POLL_BITS`,
+    // A pending poll takes the slow path: the poll word's low halfword (`Thread::TRACE_POLL_BITS`,
     // collector work waits for the interpreter).
     e.cbz(true, Width::W, TMP2, slow).map_err(asm_error)?;
-    put(e, enc::ldst(IntMem::Ldrb, TMP2, Addr::Scaled(TH, TH_POLL)))?;
+    put(e, enc::ldst(IntMem::Ldrh, TMP2, Addr::Scaled(TH, TH_POLL)))?;
     // counters[k] -= 1; zero takes the slow path.
     e.b_cond(Cond::Eq, slow).map_err(asm_error)?;
     put(e, enc::ldst(IntMem::StrW, TMP2, Addr::Scaled(TMP, 0)))?;

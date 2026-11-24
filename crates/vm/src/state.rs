@@ -981,6 +981,8 @@ impl VmThread {
         let current = self.state;
         assert!(!current.is_null(), "fork() from a thread running Python");
         ThreadReaders::after_fork_child();
+        // The sampler's helper thread exists only in the parent; never join it in the child.
+        crate::cpu_profile::discard_after_fork(self);
         let old_main = self.threads().main();
         if !old_main.is_null() && old_main != current {
             // SAFETY: the fork survivor holds the GIL; the former main block is still live.
@@ -2614,6 +2616,11 @@ impl VmThread {
                 | Thread::POLL_REMOTE
                 | Thread::POLL_PENDING_CALL),
         );
+        if bits & Thread::POLL_CPU_PROFILE != 0 {
+            let (base, pc) = (self.rt.th.base, self.rt.th.pc);
+            // SAFETY: the running VM published its frames before entering this safepoint.
+            unsafe { crate::cpu_profile::sample(self, base, pc) };
+        }
         if bits & Thread::POLL_GC != 0 {
             self.shared.get_mut().change_shared_poll(0, Thread::POLL_GC);
             self.rt.collect();

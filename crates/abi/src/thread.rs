@@ -309,7 +309,7 @@ impl Thread {
     /// Outside [`Self::TRACE_POLL_BITS`]: JIT trace code does not leave for it, since when a
     /// collection queues work depends on the allocator's schedule, not on the program; the
     /// work runs at the interpreter's next poll or the trace's next exit.
-    pub const POLL_WEAKREF: u32 = 1 << 8;
+    pub const POLL_WEAKREF: u32 = 1 << 16;
     /// [`Self::poll`] bit: a collection finished and its statistics await the collection hook.
     pub const POLL_COLLECTED: u32 = 1 << 4;
     /// [`Self::poll`] bit: another thread has waited a switch interval for the GIL; the
@@ -320,11 +320,13 @@ impl Thread {
     pub const POLL_REMOTE: u32 = 1 << 6;
     /// A C API pending call that must run on the main thread.
     pub const POLL_PENDING_CALL: u32 = 1 << 7;
+    /// The main thread's CPU sampler requested a stack at the next published safepoint.
+    pub const POLL_CPU_PROFILE: u32 = 1 << 8;
     /// The poll bits JIT trace code leaves for: every bit but [`Self::POLL_WEAKREF`].
     ///
-    /// They are the low byte of [`Self::poll`], which a loop trace's `POLL` and its fast
+    /// They are the low halfword of [`Self::poll`], which a loop trace's `POLL` and its fast
     /// exit blocks load (docs/contracts/jit.md §10.5 "Determinism").
-    pub const TRACE_POLL_BITS: u32 = 0xff;
+    pub const TRACE_POLL_BITS: u32 = 0xffff;
     /// CPython's default recursion limit.
     pub const DEFAULT_RECURSION_LIMIT: u32 = 1000;
 

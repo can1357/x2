@@ -122,6 +122,8 @@ type CapiThreadData = (*mut (), unsafe fn(*mut ()));
 
 /// One OS thread's interpreter state: boxed and never moved while registered.
 pub struct ThreadState {
+    // Drop the timer (and join its poll-word writer) before dropping the execution block.
+    pub(crate) cpu_sampler: Option<Box<crate::cpu_profile::Sampler>>,
     context: UnsafeCell<VmThread>,
     /// The next registered state; null at the end.
     pub(crate) next: AtomicPtr<Self>,
@@ -181,6 +183,7 @@ impl ThreadState {
         let mut state = Box::new(Self {
             next: AtomicPtr::new(null_mut()),
             prev: null_mut(),
+            cpu_sampler: None,
             context: UnsafeCell::new(ctx),
             capi: Cell::new(None),
             kind: ThreadKind::Spawned,
@@ -865,6 +868,8 @@ impl Threads {
             if !next.is_null() {
                 (*next).prev = prev;
             }
+            // Once returned to its owner the block is movable: no timer may keep its address.
+            drop((*state.as_ptr()).cpu_sampler.take());
             (*state.as_ptr()).orphan_contexts(Some(self.orphans.get_mut()));
             ThreadReaders::synchronize();
             (*state.as_ptr()).prev = null_mut();
