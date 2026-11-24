@@ -247,10 +247,17 @@ fn locate(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<Location>
             } else if entry.key == key {
                 return Ok(Location::Found(probe.slot));
             } else if entry.hash == hash {
-                let equal = compare::eq(rt, entry.key, key)?;
-                if table.mutations.get() != epoch {
-                    continue 'restart;
-                }
+                let equal = if dict::is_fast_key(key)
+                    && let Some(equal) = dict::fast_key_eq(entry.key, key)
+                {
+                    equal
+                } else {
+                    let equal = compare::eq(rt, entry.key, key)?;
+                    if table.mutations.get() != epoch {
+                        continue 'restart;
+                    }
+                    equal
+                };
                 if equal {
                     return Ok(Location::Found(probe.slot));
                 }
@@ -392,7 +399,7 @@ fn rebuild_in_place(rt: &Rt, set: SetRef) {
 }
 
 fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
-    // Immediate numbers and exact strings probe without the re-entrant general loop.
+    // Builtin numbers and exact strings probe without the re-entrant general loop.
     let fast = if dict::is_fast_key(key) {
         locate_fast(rt, set, key, hash)
     } else {
@@ -405,7 +412,7 @@ fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
     insert_located(rt, set, key, hash, location)
 }
 
-/// [`locate`] for an immediate number or exact string: `None` when a probed element with an
+/// [`locate`] for an builtin number or exact string: `None` when a probed element with an
 /// equal hash needs the general equality (which could run Python). Always inlined: the
 /// interpreter's `set.add` and the JIT's set helpers spend most of their time in it.
 #[inline(always)]
@@ -763,7 +770,7 @@ fn contains(rt: &mut Rt, set: SetRef, key: Value) -> PyResult<bool> {
     Ok(matches!(locate(rt, set, key, hash)?, Location::Found(_)))
 }
 
-/// Membership of an immediate number or exact string without Python callbacks: `None` when
+/// Membership of an builtin number or exact string without Python callbacks: `None` when
 /// the key or a candidate with an equal hash needs the general protocol.
 #[inline]
 fn contains_fast(rt: &Rt, set: SetRef, key: Value) -> Option<bool> {

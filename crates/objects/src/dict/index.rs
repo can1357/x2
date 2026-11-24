@@ -105,6 +105,7 @@ pub(super) const fn width(slots: usize) -> usize {
     }
 }
 
+#[cfg(test)]
 const fn maximum(width: usize) -> u64 {
     match width {
         1 => u8::MAX as u64,
@@ -118,23 +119,21 @@ const fn maximum(width: usize) -> u64 {
 ///
 /// # Safety
 /// `indices` covers `slot` at the supplied `width`.
+#[inline(always)]
 pub(super) unsafe fn load(indices: *const u8, slot: usize, width: usize) -> usize {
-    // SAFETY: forwarded buffer bounds; unaligned reads also permit compact 2/4/8-byte slots.
-    let raw = unsafe {
+    // Bias before widening: the two sentinels wrap to 0/1 in the narrow unit, then
+    // subtracting the bias at full width gives EMPTY/DUMMY without another width test.
+    // SAFETY: forwarded buffer bounds; the compact buckets need not be aligned.
+    let biased = unsafe {
         let p = indices.add(slot * width);
         match width {
-            1 => u64::from(p.read()),
-            2 => u64::from(p.cast::<u16>().read_unaligned()),
-            4 => u64::from(p.cast::<u32>().read_unaligned()),
-            _ => p.cast::<u64>().read_unaligned(),
+            1 => usize::from(p.read().wrapping_add(2)),
+            2 => usize::from(p.cast::<u16>().read_unaligned().wrapping_add(2)),
+            4 => p.cast::<u32>().read_unaligned().wrapping_add(2) as usize,
+            _ => return p.cast::<u64>().read_unaligned() as usize,
         }
     };
-    let maximum = maximum(width);
-    (if raw >= maximum - 1 {
-        raw | !maximum
-    } else {
-        raw
-    }) as usize
+    biased.wrapping_sub(2)
 }
 
 /// Encodes one bucket index without disturbing adjacent compact slots.

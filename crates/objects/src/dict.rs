@@ -11,6 +11,7 @@ use crate::compare;
 use crate::error::{ErrArg, Exc, PyResult, Raised};
 use crate::float;
 use crate::hashing;
+use crate::int;
 use crate::intern;
 use crate::repr::repr as object_repr;
 use crate::string::{self, Str};
@@ -984,26 +985,30 @@ fn rebuild_ordered(
         allocate_table(rt, dict, slots, words, width)?
     };
     let old_len = dict.entries_len();
-    let live = if in_place {
-        copy_live_entries(rt, dict, entries.as_ptr(), general, moved)
-    } else if !dict.inline()
+    let head = dict.first();
+    let used = dict.used();
+    let live = if !dict.inline()
         && moved.is_none()
         && general == dict.general()
-        && old_len == dict.used()
+        && old_len.checked_sub(head) == Some(used)
     {
-        // No deleted entries and the same entry layout (growth): one block copy.
-        if old_len != 0 {
-            // SAFETY: the old storage holds `old_len` initialised entries of `words` words,
-            // `old_len <= cap` fit the fresh buffer, and the two buffers are distinct.
+        // Dense growth and FIFO churn both leave a contiguous live range. Compact a
+        // skipped prefix with memmove, or copy the range once into a new allocation.
+        if used != 0 && (!in_place || head != 0) {
+            // SAFETY: no entry before `head` is live, hence every one of these `used`
+            // entries is initialized and live. Both buffers fit `used * words`.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    dict.entries(),
-                    entries.as_ptr(),
-                    old_len * words,
-                );
+                let source = dict.entries().add(head * words);
+                if in_place {
+                    core::ptr::copy(source, entries.as_ptr(), used * words);
+                } else {
+                    core::ptr::copy_nonoverlapping(source, entries.as_ptr(), used * words);
+                }
             }
         }
-        old_len
+        used
+    } else if in_place {
+        copy_live_entries(rt, dict, entries.as_ptr(), general, moved)
     } else {
         // SAFETY: `first` whole entries precede the live entries in this allocation.
         // Initialize all their words, including the unused hash in a general table.
@@ -1074,7 +1079,7 @@ fn copy_live_entries(
     };
     let order = first
         .into_iter()
-        .chain((0..dict.entries_len()).filter(move |&index| Some(index) != skip));
+        .chain((dict.first()..dict.entries_len()).filter(move |&index| Some(index) != skip));
     let write = |live: usize, entry: Entry| {
         // SAFETY: `live` is below the capacity of `entries` (it holds every live entry).
         // In the dict's own storage, `live` never exceeds the index being read, and the
@@ -1164,15 +1169,18 @@ fn locate(rt: &mut Rt, dict: Gc<Dict>, key: Value, hash: i64) -> PyResult<Locati
                         return Ok(Location::Found { slot, entry: index });
                     }
                     if dict.entry_hash(rt, entry) == hash {
-                        let equal = compare::eq(rt, entry.key, key)?;
-                        // Structural changes bump `mutations`. In-place value overwrites do
-                        // not: restart when this entry's value bits changed during equality,
-                        // matching the previous epoch semantics without restarting on identical
-                        // writes.
-                        if dict.mutations() != epoch || entry_value(dict, index) != entry.value
+                        let equal = if is_fast_key(key)
+                            && let Some(equal) = fast_key_eq(entry.key, key)
                         {
-                            continue 'restart;
-                        }
+                            equal
+                        } else {
+                            let equal = compare::eq(rt, entry.key, key)?;
+                            // Equality may have rebuilt the table or overwritten this value.
+                            if dict.mutations() != epoch || entry_value(dict, index) != entry.value {
+                                continue 'restart;
+                            }
+                            equal
+                        };
                         if equal {
                             return Ok(Location::Found { slot, entry: index });
                         }
@@ -1367,17 +1375,18 @@ fn end_index(dict: Gc<Dict>, last: bool) -> Option<usize> {
     if dict.used() == 0 {
         return None;
     }
+    // Skip holes by key only. Neither the values nor the probe buckets determine order.
+    let table = TableView::of(&dict);
+    let mut range = dict.first()..dict.entries_len();
+    let live = |&i: &usize| !table.key(i).is_missing();
     if last {
-        let mut index = dict.entries_len();
-        prev_item(dict, &mut index)?;
-        Some(index)
+        range.rfind(live)
     } else {
-        let mut cursor = dict.first();
-        next_entry(dict, &mut cursor)?;
+        let first = range.find(live)?;
         if !dict.inline() {
-            dict.writable().first.set(cursor - 1);
+            dict.writable().first.set(first);
         }
-        Some(cursor - 1)
+        Some(first)
     }
 }
 
@@ -1413,7 +1422,7 @@ pub fn move_ordered_key_fast(
     let Location::Found { slot, entry } = locate_fast(rt, dict, key, hash)? else {
         return None;
     };
-    Some(move_entry(rt, dict, slot, entry, last))
+    Some(move_entry(rt, dict, slot, entry, last, end))
 }
 
 fn move_known_hash(
@@ -1426,7 +1435,9 @@ fn move_known_hash(
     let Location::Found { slot, entry } = locate(rt, dict, key, hash)? else {
         return Ok(None);
     };
-    move_entry(rt, dict, slot, entry, last).map(Some)
+    // Hashing or comparing the key could have changed the endpoint.
+    let end = end_index(dict, last).expect("located a live entry");
+    move_entry(rt, dict, slot, entry, last, end).map(Some)
 }
 
 fn move_entry(
@@ -1435,8 +1446,9 @@ fn move_entry(
     slot: usize,
     entry: usize,
     last: bool,
+    end: usize,
 ) -> PyResult<bool> {
-    if end_index(dict, last) == Some(entry) {
+    if end == entry {
         return Ok(false);
     }
     if dict.mode.get() & MODE_TEMPLATE != 0 {
@@ -1555,6 +1567,9 @@ fn remove_ordered_entry(
     let removed = remove_at(rt, dict, slot, entry);
     if truncate {
         dict.writable().entries_len.set(entry);
+    } else if dict.first() == entry {
+        // A FIFO pop already knows the entire prefix up to this entry is now holes.
+        dict.writable().first.set(entry + 1);
     }
     removed
 }
@@ -1708,7 +1723,7 @@ fn key_context(dict: Gc<Dict>) -> &'static str {
 
 /// Looks up a key, preserving misses as an internal non-exception result.
 pub fn lookup(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
-    // Immediate numbers and exact strings probe without the re-entrant general loop.
+    // Exact numeric and string keys can probe without the re-entrant general loop.
     if let Some(found) = lookup_fast(rt, dict, key) {
         return Ok(found);
     }
@@ -1734,24 +1749,7 @@ fn str_entry(dict: Gc<Dict>, key: Gc<Str>) -> Option<usize> {
         return None;
     }
     if let Some(hash) = string::cached_hash(key) {
-        let mut probe = Probe::new(hash, dict.slots());
-        loop {
-            let index = dict.bucket(probe.slot);
-            if index == EMPTY {
-                return None;
-            }
-            if index != DUMMY {
-                let entry = dict.entry_unhashed(index);
-                if let Some(candidate) = Gc::<Str>::downcast(entry.key)
-                    && (candidate == key
-                        || (string::cached_hash(candidate).is_none_or(|cached| cached == hash)
-                            && string::eq(candidate, key)))
-                {
-                    return Some(index);
-                }
-            }
-            probe.advance();
-        }
+        return str_entry_hashed(dict, key, hash);
     }
     for index in 0..dict.entries_len() {
         let entry = dict.entry_unhashed(index);
@@ -1762,6 +1760,32 @@ fn str_entry(dict: Gc<Dict>, key: Gc<Str>) -> Option<usize> {
         }
     }
     None
+}
+
+/// The cached-hash half of `str_entry`. Read only keys, even for inline literals.
+#[inline]
+fn str_entry_hashed(dict: Gc<Dict>, key: Gc<Str>, hash: i64) -> Option<usize> {
+    let slots = dict.slots();
+    if slots == 0 {
+        return None;
+    }
+    let table = TableView::of(&dict);
+    let mut probe = Probe::new(hash, slots);
+    loop {
+        let index = table.bucket(probe.slot);
+        if index == EMPTY {
+            return None;
+        }
+        if index != DUMMY
+            && let Some(candidate) = Gc::<Str>::downcast(table.key(index))
+            && (candidate == key
+                || (string::cached_hash(candidate).is_none_or(|cached| cached == hash)
+                    && string::eq(candidate, key)))
+        {
+            return Some(index);
+        }
+        probe.advance();
+    }
 }
 
 #[inline]
@@ -1949,28 +1973,27 @@ pub unsafe fn set_value_at_unwatched(dict: Gc<Dict>, index: u32, value: Value) {
     unsafe { value_slot(dict, index).cast_mut().write(value) };
 }
 
-/// The hash of an immediate number or exact string, computed without Python; `None` for
-/// every other key.
+/// The hash of a builtin number or exact string, without Python slot dispatch.
 #[inline]
 pub(crate) fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
     if key.is_int_or_bool() {
         Some(hashing::reserve(key.as_int()))
     } else if key.is_float() {
         Some(float::hash(key.as_f64()))
+    } else if key.is_bigint() {
+        Some(int::hash(key))
     } else {
         Gc::<Str>::exact(key).map(|text| string::hash(rt, text))
     }
 }
 
-/// Whether `key` is an immediate number or an exact string: [`fast_key_hash`] hashes it and
-/// [`fast_key_eq`] compares it with any stored key without Python.
+/// Whether [`fast_key_hash`] hashes `key` without consulting Python.
 #[inline(always)]
 pub(crate) const fn is_fast_key(key: Value) -> bool {
-    key.is_int_or_bool() || key.is_float() || key.is_str()
+    key.is_int_or_bool() || key.is_float() || key.is_str() || key.is_bigint()
 }
 
-/// `candidate == key` when both are immediate numbers or exact strings (no Python runs);
-/// `None` when the general protocol is needed.
+/// Native equality against an [`is_fast_key`] key, or `None` if the full protocol is needed.
 #[inline]
 pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
     if candidate.is_int_or_bool() {
@@ -1983,19 +2006,27 @@ pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
         if key.is_float() {
             return Some(candidate.as_f64() == key.as_f64());
         }
+        // The float may exactly represent a heap integer. Never decide that case
+        // by converting the integer to f64: that would round near-misses to hits.
+        if key.is_bigint() {
+            return None;
+        }
         return Some(key.is_int_or_bool() && candidate.as_f64() == key.as_int() as f64);
     }
     if let Some(candidate) = Gc::<Str>::exact(candidate) {
         return Some(Gc::<Str>::exact(key).is_some_and(|key| string::eq(candidate, key)));
     }
-    if candidate.is_bigint() && (key.is_int_or_bool() || key.is_str()) {
-        // Canonical big ints are outside the immediate range; neither case can be equal.
-        return Some(false);
+    if candidate.is_bigint() {
+        if key.is_bigint() {
+            return Some(int::exact_bigint_eq(candidate, key));
+        }
+        // Canonical heap ints are outside the immediate range, but can equal a float.
+        return (!key.is_float()).then_some(false);
     }
     None
 }
 
-/// Probes immediate numbers or exact strings without allocation or Python callbacks.
+/// Probes builtin numbers or exact strings without allocation or Python callbacks.
 ///
 /// `None` is a guard miss (unsupported key or required user equality); `Some(None)` is a
 /// genuine miss. No pointers into the backing table survive this call.
@@ -2017,6 +2048,10 @@ pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
         let layout = plain_layout(dict);
         if layout != 0 {
             return Some(literal::shape_index(rt, dict, DictShape::PLAIN_TABLE | u16::from(layout), text));
+        }
+        if !dict.general() {
+            // Exact str keys only: no collision in this probe can invoke guest equality.
+            return Some(str_entry_hashed(dict, text, string::hash(rt, text)));
         }
     }
     let hash = fast_key_hash(rt, key)?;
@@ -2180,14 +2215,21 @@ pub fn probe_first_str(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Va
 
 /// The mode, slot count and outcome of a compiled identity probe (`None` value at EMPTY).
 ///
-/// Only immediate ints (except `-1`) and exact strings with a cached hash are supported.
+/// Supports immediate ints except `-1`, boxed signed 64-bit ints except `i64::MIN`,
+/// and exact strings with a cached hash.
 /// Dummies and different hashes cannot match; equal hashes on non-identical keys require
 /// Python equality, so the trace does not specialise in that case.
 pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>)> {
-    if !dict.has_embedded_table() || !(key.is_int() && key.as_int() != -1 || key.is_str()) {
+    if !dict.has_embedded_table() {
         return None;
     }
-    let hash = first_probe_hash(key)?;
+    let hash = if key.is_bigint() && int::to_i64(key)? != i64::MIN {
+        int::hash(key)
+    } else if key.is_str() || key.is_int() && key.as_int() != -1 {
+        first_probe_hash(key)?
+    } else {
+        return None;
+    };
     let slots = dict.slots();
     if slots == 0 {
         return None;
@@ -2287,26 +2329,28 @@ pub fn missing(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Value> {
 
 /// `dict.setdefault(key, default)`: the value `key` holds, else `default`, inserted.
 pub fn setdefault(rt: &mut Rt, dict: Gc<Dict>, key: Value, default: Value) -> PyResult<Value> {
-    if let Some(result) = setdefault_fast(rt, dict, key, default) {
-        return result;
-    }
     let hash = container_hash(rt, key, "dict key")?;
-    let location = locate(rt, dict, key, hash)?;
+    let location = locate_hashed(rt, dict, key, hash)?;
     setdefault_at(rt, dict, key, default, hash, location)
 }
 
 /// `dict[key] = value` when the key needs no Python to hash or to compare with the keys it
 /// meets while probing.
 ///
-/// Returns `None`, with nothing changed, when `key` is not an immediate number or an exact
+/// Returns `None`, with nothing changed, when `key` is not a builtin number or an exact
 /// string, or when a probed key needs the general equality; `Some` carries the store's
 /// result otherwise (an insertion may grow the table and fail with `MemoryError`). Keeps
 /// the original equal key and insertion position, as [`setitem`] does.
 pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
-    set_fast_mode::<false>(rt, dict, key, value)
+    if let Some(result) = store_shaped::<false>(rt, dict, key, value) {
+        return Some(result);
+    }
+    let hash = fast_key_hash(rt, key)?;
+    let location = locate_fast(rt, dict, key, hash)?;
+    Some(store_at(rt, dict, key, value, hash, location))
 }
 
-fn set_fast_mode<const JS: bool>(
+fn store_shaped<const JS: bool>(
     rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value,
 ) -> Option<PyResult<()>> {
     let shape = dict.shape.strings();
@@ -2323,11 +2367,7 @@ fn set_fast_mode<const JS: bool>(
             Ok(false) => {}
         }
     }
-    let hash = fast_key_hash(rt, key)?;
-    Some(match locate_fast(rt, dict, key, hash)? {
-        Location::Found { entry, .. } => replace_value(rt, dict, entry, key, value),
-        vacant => insert_absent(rt, dict, key, value, hash, vacant),
-    })
+    None
 }
 
 /// Inserts `default` only when absent, with the same no-callback probe as [`set_fast`].
@@ -2453,13 +2493,24 @@ fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Locatio
     }
 }
 
-/// Inserts or replaces a value, keeping the original equal key and insertion position.
-pub fn setitem(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
-    // Immediate numbers and exact strings probe without the re-entrant general loop.
-    set_fast(rt, dict, key, value).unwrap_or_else(|| set_general(rt, dict, key, value))
+/// A caller that already has the hash can upgrade to re-entrant equality without hashing again.
+#[inline]
+fn locate_hashed(rt: &mut Rt, dict: Gc<Dict>, key: Value, hash: i64) -> PyResult<Location> {
+    if is_fast_key(key) && let Some(location) = locate_fast(rt, dict, key, hash) {
+        return Ok(location);
+    }
+    locate(rt, dict, key, hash)
 }
 
-fn set_general(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+/// Inserts or replaces a value, keeping the original equal key and insertion position.
+pub fn setitem(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+    setitem_mode::<false>(rt, dict, key, value)
+}
+
+fn setitem_mode<const JS: bool>(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+    if let Some(result) = store_shaped::<JS>(rt, dict, key, value) {
+        return result;
+    }
     let hash = container_hash(rt, key, key_context(dict))?;
     setitem_known_hash(rt, dict, key, value, hash)
 }
@@ -2472,7 +2523,13 @@ pub fn setitem_known_hash(
     value: Value,
     hash: i64,
 ) -> PyResult<()> {
-    match locate(rt, dict, key, hash)? {
+    let location = locate_hashed(rt, dict, key, hash)?;
+    store_at(rt, dict, key, value, hash, location)
+}
+
+#[inline]
+fn store_at(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value, hash: i64, location: Location) -> PyResult<()> {
+    match location {
         Location::Found { entry, .. } => replace_value(rt, dict, entry, key, value),
         vacant => insert_absent(rt, dict, key, value, hash, vacant),
     }
@@ -2671,18 +2728,6 @@ fn forget_metadata_key(rt: &mut Rt, metadata: Gc<Dict>, removed: Entry) {
 }
 
 fn pop_key(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
-    // Immediate numbers and exact strings probe without the re-entrant general loop.
-    if let Some(hash) = fast_key_hash(rt, key)
-        && let Some(location) = locate_fast(rt, dict, key, hash)
-    {
-        return Ok(match location {
-            Location::Found { slot, entry } => {
-                prepare_removal(rt, dict)?;
-                Some(remove_at(rt, dict, slot, entry).value)
-            }
-            _ => None,
-        });
-    }
     let hash = container_hash(rt, key, "dict key")?;
     pop_known_hash(rt, dict, key, hash)
 }
@@ -2700,7 +2745,7 @@ pub fn pop_known_hash(
     key: Value,
     hash: i64,
 ) -> PyResult<Option<Value>> {
-    Ok(match locate(rt, dict, key, hash)? {
+    Ok(match locate_hashed(rt, dict, key, hash)? {
         Location::Found { slot, entry } => {
             prepare_removal(rt, dict)?;
             Some(remove_at(rt, dict, slot, entry).value)

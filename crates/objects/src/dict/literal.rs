@@ -486,8 +486,7 @@ pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> P
 /// JS own-property assignment after resolving prototypes/accessors. JS may canonicalize
 /// a newly added property name; Python never interns or substitutes a key.
 pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
-    let result = super::set_fast_mode::<true>(rt, dict, key, value)
-        .unwrap_or_else(|| super::set_general(rt, dict, key, value));
+    let result = super::setitem_mode::<true>(rt, dict, key, value);
     if result.is_ok() && rt.is_lazy_import(value) {
         dict.set_keys_version(rt, KEYS_UNCACHEABLE);
     }

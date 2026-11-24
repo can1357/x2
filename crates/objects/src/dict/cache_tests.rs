@@ -625,6 +625,86 @@ fn oversized_literals_and_unprepared_frozen_keys_use_ordinary_storage() {
 }
 
 #[test]
+fn heap_integer_keys_keep_identity_and_cross_numeric_equality() {
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 5, |rt, roots| {
+        roots.set(0, new(rt).unwrap());
+        let dict = Gc::<Dict>::exact(roots[0]).unwrap();
+        let n = 1_i128 << 60;
+        let first = crate::int::from_i128(rt, n).unwrap();
+        roots.set(1, first);
+        let equal = crate::int::from_i128(rt, n).unwrap();
+        roots.set(2, equal);
+        let collision = crate::int::from_i128(rt, n + i128::from(crate::hashing::MODULUS)).unwrap();
+        roots.set(3, collision);
+        assert_ne!(first, equal);
+        setitem(rt, dict, first, i(1)).unwrap();
+        setitem(rt, dict, collision, i(2)).unwrap();
+        assert_eq!(super::identity_probe_layout(dict, first).unwrap().2, Some(i(1)));
+        assert!(super::identity_probe_layout(dict, equal).is_none());
+        let min = crate::int::from_i64(rt, i64::MIN).unwrap();
+        assert!(super::identity_probe_layout(dict, min).is_none());
+        setitem(rt, dict, equal, i(3)).unwrap();
+        let float = Value::from_f64(n as f64);
+        assert_eq!(lookup(rt, dict, float).unwrap(), Some(i(3)));
+        assert_eq!(super::pop_ordered_end(rt, dict, false).unwrap(), Some((first, i(3))));
+        assert_eq!(lookup(rt, dict, collision).unwrap(), Some(i(2)));
+        setitem(rt, dict, float, i(4)).unwrap();
+        assert_eq!(super::remove(rt, dict, equal).unwrap(), Some(i(4)));
+
+        let set = crate::set::new(rt).unwrap();
+        roots.set(4, set);
+        crate::set::add_any(rt, set, first).unwrap();
+        crate::set::add_any(rt, set, collision).unwrap();
+        crate::set::add_any(rt, set, equal).unwrap();
+        assert_eq!(crate::set::len_any(set), Some(2));
+        assert!(crate::set::contains_any(rt, set, float).unwrap());
+    });
+}
+
+#[test]
+fn colliding_integer_subclass_equality_is_not_bypassed() {
+    use crate::{BuiltinType, MethodDef, NativeFn, int, typeops};
+
+    static METHODS: &[MethodDef] = &[
+        MethodDef::method("__eq__", NativeFn::OneArg(|rt, _, _| {
+            Err(rt.raise(Exc::ValueError, "comparison ran"))
+        })),
+        MethodDef::method("__hash__", NativeFn::NoArgs(int::to_exact)),
+    ];
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 5, |rt, roots| {
+        let base = rt.ty(BuiltinType::Int);
+        let class = typeops::new_static_type(rt, &typeops::StaticTypeSpec {
+            name: "CollidingInt",
+            module: "test",
+            layout: base.layout(),
+            flags: crate::TypeFlags::NONE,
+            doc: None,
+            methods: METHODS,
+        }, &[base]).unwrap();
+        roots.set(0, class.value(rt));
+        let key = int::from_i64(rt, 1_i64 << 60).unwrap();
+        roots.set(1, key);
+        let sub = int::subclass(rt, class, key).unwrap();
+        roots.set(2, sub);
+        roots.set(3, new(rt).unwrap());
+        let dict = Gc::<Dict>::exact(roots[3]).unwrap();
+        setitem(rt, dict, sub, i(1)).unwrap();
+        assert!(lookup(rt, dict, key).is_err() && rt.catch(Exc::ValueError));
+        clear(rt, dict);
+        setitem(rt, dict, key, i(2)).unwrap();
+        assert!(super::remove(rt, dict, sub).is_err() && rt.catch(Exc::ValueError));
+        assert_eq!(lookup(rt, dict, key).unwrap(), Some(i(2)));
+
+        let set = crate::set::new(rt).unwrap();
+        roots.set(4, set);
+        crate::set::add_any(rt, set, sub).unwrap();
+        assert!(crate::set::contains_any(rt, set, key).is_err() && rt.catch(Exc::ValueError));
+    });
+}
+
+#[test]
 fn ordered_moves_remember_young_values_at_their_new_entry() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;

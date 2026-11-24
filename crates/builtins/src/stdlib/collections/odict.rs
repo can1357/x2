@@ -406,9 +406,32 @@ static POPITEM: Signature = Signature {
     required: 0,
 };
 
+/// These two methods end in the same optional `last` parameter. A single keyword in
+/// its natural position needs no argument shuffle; Clinic handles all other spellings,
+/// keyword orders, subclasses and error messages.
+#[inline]
+fn bind_end<const N: usize>(
+    rt: &mut Rt,
+    signature: &Signature,
+    args: &[Value],
+    names: Value,
+) -> PyResult<[Value; N]> {
+    if let Ok(all) = <&[Value; N]>::try_from(args)
+        && (names.is_none() || Gc::<tuple::Tuple>::downcast(names).is_some_and(|names| {
+            tuple::len(names) == 1
+                && Gc::<string::Str>::exact(tuple::item(names, 0)).is_some_and(|name| {
+                    string::narrow_units(&name) == Some(b"last".as_slice())
+                })
+        }))
+    {
+        return Ok(*all);
+    }
+    clinic::bind(rt, signature, args, names)
+}
+
 /// `OrderedDict.popitem`: LIFO when `last`, FIFO otherwise.
 fn popitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [last] = clinic::bind(rt, &POPITEM, args, names)?;
+    let [last] = bind_end(rt, &POPITEM, args, names)?;
     let last = clinic::flag(rt, last, true)?;
     let storage = table(this);
     let Some((key, value)) = dict::pop_ordered_end(rt, storage, last)? else {
@@ -423,7 +446,7 @@ fn trace_popitem(
     args: &[Value],
     names: Value,
 ) -> Option<PyResult<Value>> {
-    let [last] = match clinic::bind(rt, &POPITEM, args, names) {
+    let [last] = match bind_end(rt, &POPITEM, args, names) {
         Ok(args) => args,
         Err(err) => return Some(Err(err)),
     };
@@ -449,7 +472,7 @@ static MOVE_TO_END: Signature = Signature {
 /// `OrderedDict.move_to_end`: `KeyError` for a missing key; the key already at that end
 /// (the same object) stays put.
 fn move_to_end(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [key, last] = clinic::bind(rt, &MOVE_TO_END, args, names)?;
+    let [key, last] = bind_end(rt, &MOVE_TO_END, args, names)?;
     let last = clinic::flag(rt, last, true)?;
     let storage = table(this);
     let moved = dict::move_ordered_key(rt, storage, key, last)?;
@@ -462,7 +485,7 @@ fn trace_move_to_end(
     args: &[Value],
     names: Value,
 ) -> Option<PyResult<Value>> {
-    let [key, last] = match clinic::bind(rt, &MOVE_TO_END, args, names) {
+    let [key, last] = match bind_end(rt, &MOVE_TO_END, args, names) {
         Ok(args) => args,
         Err(err) => return Some(Err(err)),
     };
