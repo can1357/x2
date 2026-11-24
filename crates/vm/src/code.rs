@@ -391,6 +391,7 @@ pub struct CallCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DictGuard {
     Shape(u16),
+    StringSlots(u16),
     Keys(u32),
 }
 
@@ -408,6 +409,7 @@ impl DictGuard {
     pub(crate) fn matches(self, map: Gc<Dict>) -> bool {
         match self {
             Self::Shape(shape) => shape == map.shape.get(),
+            Self::StringSlots(shape) => shape == map.shape.strings(),
             Self::Keys(version) => version == map.keys_version.get(),
         }
     }
@@ -421,7 +423,7 @@ impl DictGuard {
         // SAFETY: a matching shape pins an inline slot, a keys version pins a live entry.
         unsafe {
             match self {
-                Self::Shape(_) => dict::inline_value_at(map, index),
+                Self::Shape(_) | Self::StringSlots(_) => dict::inline_value_at(map, index),
                 Self::Keys(_) => dict::value_at(map, index),
             }
         }

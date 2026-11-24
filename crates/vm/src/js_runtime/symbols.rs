@@ -152,7 +152,8 @@ pub(super) fn matcher(rt: &Rt, which: Matcher) -> Value {
 }
 
 pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
-    init_type(rt, &JS_SYMBOL_VALUE_TYPE, "symbol", native::layout(0), SYMBOL_METHODS)?;
+    let values = init_type(rt, &JS_SYMBOL_VALUE_TYPE, "symbol", native::layout(0), SYMBOL_METHODS)?;
+    dict::register_js_symbol_type(rt, values);
     let layout = rt.ty(BuiltinType::Object).layout();
     let constructor = init_type(rt, &CONSTRUCTOR, "Symbol", layout, CONSTRUCTOR_METHODS)?;
     let namespace = type_namespace(constructor);
@@ -199,7 +200,6 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     // `Symbol.prototype` is the view of the symbol value type (`layouts::install_symbol`,
     // which adds `@@toStringTag`): its methods and the `description` getter live in that
     // type's namespace.
-    let values = registered(rt, &JS_SYMBOL_VALUE_TYPE)?;
     let namespace = type_namespace(values);
     for def in &PROTO_FUNCTIONS {
         let function = objects::descr::new_native_function(rt, def, Value::NONE)?;

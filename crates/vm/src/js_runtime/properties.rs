@@ -197,6 +197,10 @@ impl Property {
 
 fn metadata(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
     if let Some(existing) = dict::metadata(target) {
+        // The caller may write arbitrary descriptor or prototype state to this table.
+        if target.shape.strings() != 0 {
+            dict::invalidate_keys_version(rt, target);
+        }
         return Ok(existing);
     }
     let data = dict::new(rt)?;
@@ -216,7 +220,7 @@ fn is_js_dict(rt: &Rt, value: Value) -> bool {
 }
 
 /// Writes one data entry after JS semantics selected an own-property store.
-fn store(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+pub(super) fn store_js(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
     if is_js_dict(rt, target.value(rt)) {
         dict::set_js_property(rt, target, key, value)
     } else {
@@ -711,18 +715,29 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
         return super::control::store_slot(rt, target, slot, Some(property));
     }
     let raw = if property.accessor() { Value::UNDEFINED } else { property.value };
-    store(rt, target, key, raw)?;
+    store_js(rt, target, key, raw)?;
     if property.flags == plain_flags(rt, target) {
         return forget(rt, target, key);
     }
-    // Caches accepting the dict (`raw_readable`) guard its keys version.
+    if !property.accessor() {
+        return save_data_flags(rt, target, key, property.flags);
+    }
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
-    if !property.accessor() {
-        return dict::setitem(rt, data, key, int_value(i64::from(property.flags)));
-    }
     dict::mark_accessor(rt, target);
     record_accessor(rt, data, key, property)
+}
+
+fn save_data_flags(rt: &mut Rt, target: Gc<Dict>, key: Value, flags: u32) -> PyResult<()> {
+    let data = if key.is_obj() && symbols::is_symbol_value(key)
+        && let Some(data) = dict::symbol_data_metadata(rt, target)?
+    {
+        data
+    } else {
+        dict::invalidate_keys_version(rt, target);
+        metadata(rt, target)?
+    };
+    dict::setitem(rt, data, key, int_value(i64::from(flags)))
 }
 
 /// Defines the accessor `key` of a builtin prototype that is never a namespace
@@ -732,7 +747,7 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
 /// intrinsic accessor does not slow every property miss that reaches the prototype.
 pub(super) fn save_intrinsic_accessor(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
     debug_assert!(property.accessor());
-    store(rt, target, key, Value::UNDEFINED)?;
+    store_js(rt, target, key, Value::UNDEFINED)?;
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
     record_accessor(rt, data, key, property)
@@ -759,11 +774,8 @@ pub(super) fn save_explicit(rt: &mut Rt, target: Gc<Dict>, key: Value, property:
     if property.flags != plain_flags(rt, target) || super::control::iterator_slot(rt, target, key).is_some() {
         return save(rt, target, key, property);
     }
-    store(rt, target, key, property.value)?;
-    // Caches accepting the dict (`raw_readable`) guard its keys version.
-    dict::invalidate_keys_version(rt, target);
-    let data = metadata(rt, target)?;
-    dict::setitem(rt, data, key, int_value(i64::from(property.flags)))
+    store_js(rt, target, key, property.value)?;
+    save_data_flags(rt, target, key, property.flags)
 }
 
 /// Records `proto` as the `[[Prototype]]` of `target`, whose kind has another default
@@ -1059,7 +1071,7 @@ pub(super) fn same_value(a: Value, b: Value) -> bool {
 /// Creates an ordinary enumerable data property, as object spread does, without invoking setters.
 pub(super) fn define_data(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
     if dict::metadata(target).is_none() {
-        return store(rt, target, key, value);
+        return store_js(rt, target, key, value);
     }
     let outcome = define_checked(rt, target, key, &Descriptor::plain(value))?;
     strict(rt, outcome)
@@ -1201,7 +1213,7 @@ pub(super) fn assign(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) ->
     }
     // An own entry without metadata is a plain writable data property.
     if dict::metadata(target).is_none() && dict::lookup(rt, target, key)?.is_some() {
-        dict::set_js_property(rt, target, key, value)?;
+        store_js(rt, target, key, value)?;
         return Ok(Ok(()));
     }
     let mut current = receiver;
@@ -1256,7 +1268,7 @@ pub(super) fn assign(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) ->
         save(rt, target, key, Property::data(value, true, true, true))?;
         return Ok(Ok(()));
     }
-    dict::set_js_property(rt, target, key, value)?;
+    store_js(rt, target, key, value)?;
     Ok(Ok(()))
 }
 

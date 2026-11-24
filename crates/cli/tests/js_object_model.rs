@@ -167,6 +167,30 @@ console.log(step(a), step(b), saved);
 "#, "201 201 0 79\n202 -202\n203 16 16\n");
 }
 
+#[test]
+fn tagged_literals_share_named_loads_but_not_symbols_or_descriptors() {
+    check("tagged_literals", r#"
+const a = Symbol("tag"), b = Symbol("tag");
+const keyed = { [Symbol.toPrimitive]() { return a; } };
+const entry = Object.fromEntries([[keyed, 7], [b, 8]]);
+if (entry[a] !== 7 || entry[b] !== 8 || ({ [keyed]: 9 })[a] !== 9) throw Error("ToPropertyKey lost the symbol");
+const plain = { id: 0, "2": 2 }, tagged = { id: 0, "2": 2 };
+Object.defineProperty(tagged, a, { value: 7, configurable: true, writable: true });
+tagged[b] = 8;
+function step(object) { object.id = object.id + 1; return object.id; }
+for (let i = 0; i < 200; i++) { step(plain); step(tagged); }
+const keys = Reflect.ownKeys(tagged);
+console.log(keys[0], keys[1], keys[2] === a, keys[3] === b, keys.length);
+const spread = { ...tagged }, clone = structuredClone(tagged);
+console.log(plain.id, tagged.id, spread[b], spread[a], clone.id, clone[b], JSON.stringify(tagged));
+delete tagged[a]; tagged[a] = 9;
+const symbols = Object.getOwnPropertySymbols(tagged);
+console.log(symbols[0] === b, symbols[1] === a, tagged[a]);
+Object.defineProperty(tagged, "id", { get() { return this[b] }, set(n) { this[b] = n * 2 } });
+console.log(step(tagged), step(plain), Object.getOwnPropertyDescriptor(tagged, "id").get !== undefined);
+"#, "2 id true true 4\n200 200 8 undefined 200 undefined {\"2\":2,\"id\":200}\ntrue true 9\n18 201 true\n");
+}
+
 /// A symbol slot is not a per-class key. A different instance can recycle the same
 /// position for a different symbol; materializing an accessor must stop raw stores.
 #[test]

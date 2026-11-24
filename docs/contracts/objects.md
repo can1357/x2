@@ -30,6 +30,20 @@ empty bucket. Marked buckets retain their dummy flag until rebuild. A raw table 
 copies initialized flags with the indices. Append credits and insertion-order cursors
 are independent of the flags.
 
+A compact literal's first JS symbol property detaches its ordered key/probe table, not
+its string values. The table holds **all** keys in Python insertion order and the
+authoritative symbol values; the receiver's original inline words remain authoritative
+for its dense string prefix. The high bit of the shape word marks this projection;
+`MODE_INLINE | MODE_DETACHED` keeps structural edits out of the ordinary append leaf.
+The VM registers its immutable Symbol type; only on the slow path and only for an
+object key can a type-pointer comparison select this layout. JS, Python and native
+extension writes all use the same dict insertion rule.
+Generic value loads, copies and GC visit the same canonical words as cached loads.
+JS reflection still applies integer/string/symbol ordering and descriptors; Python
+still sees the symbol entries as ordinary identity keys. A non-symbol structural edit,
+watcher, lazy value, or descriptor change affecting strings spills the live prefix to
+the detached table and invalidates its guards. No extra word is reserved in a literal.
+
 Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
 
 Numbers: Python floor division and modulo, exact int/float comparison, `hash(1) == hash(1.0) == hash(True)`, shortest-round-trip `repr` (report 01 §3). Do not copy LuaJIT's number formatting or parsing.

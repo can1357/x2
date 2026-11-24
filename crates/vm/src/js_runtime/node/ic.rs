@@ -520,8 +520,8 @@ pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult
     if let Some(map) = plain_object(rt, obj, key) {
         // An own entry is writable data; a new one goes in when nothing inherited intercepts.
         return match entry_of(rt, map, key) {
-            Ok(Some(_)) => dict::set_js_property(rt, map, key, value),
-            Ok(None) if inherits_nothing(rt, obj, key) => dict::set_js_property(rt, map, key, value),
+            Ok(Some(_)) => properties::store_js(rt, map, key, value),
+            Ok(None) if inherits_nothing(rt, obj, key) => properties::store_js(rt, map, key, value),
             _ => set_prop(rt, obj, key, value),
         };
     }

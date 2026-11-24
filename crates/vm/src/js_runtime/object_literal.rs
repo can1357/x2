@@ -202,7 +202,7 @@ fn copy_literal(rt: &mut Rt, source: Value, target: Value) -> PyResult<Value> {
         roots.set(0, target);
         let mut cursor = 0;
         while let Some((key, value)) = dict::next_item(source, &mut cursor) {
-            dict::set_js_property(rt, storage, key, value)?;
+            properties::store_js(rt, storage, key, value)?;
         }
         Ok(target)
     })
@@ -214,7 +214,7 @@ fn define(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return define_property(rt, object, key, value, flags);
     }
     rooted(rt, 1, |rt, roots| {
-        let key = js_to_string(rt, key)?;
+        let key = properties::key(rt, key)?;
         roots.set(0, key);
         define_property(rt, object, key, value, flags)
     })

@@ -182,6 +182,11 @@ invalidates the unrooted name identity; changing the keys changes or clears the 
 An overwrite uses the cached index in the receiving object's own storage, preserving its key
 and insertion order. The normal write barrier and lazy-import invalidation still apply.
 Dictionaries with general keys retain their normal hash and equality protocol.
+`StringSlots` uses the low 15 bits of `dict.shape` for a **present exact string's**
+inline index, not for symbol identity, complete arity, or a template pointer. Adding
+or deleting a JS symbol, or installing data attributes on that symbol, preserves
+this index. Keys-version dependencies still invalidate on these changes. Arbitrary
+Python keys cannot train a projection; watchers and lazy stores disable it.
 
 **JS method loads (`JS_LOAD_METHOD_CACHED`, `ops::js_cache`).** A receiver whose JS lookup is
 Python's (`js_runtime::uses_python_methods`: a plain heap object or tuple outside the dict,

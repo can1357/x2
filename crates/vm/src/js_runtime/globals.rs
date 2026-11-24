@@ -1176,24 +1176,33 @@ fn object_descriptors(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 }
 
 fn object_from_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let out = dict::new(rt)?;
-    let target = Gc::<Dict>::exact(out).expect("fresh dict");
-    let iterable = arg(args, 0);
-    let source = if is_map(rt, iterable) {
-        let key = name(rt, "entries")?;
-        let entries = attribute::getattr(rt, iterable, key)?;
-        call::call(rt, entries, &[], Value::NONE)?
-    } else {
-        iterable
-    };
-    let iterator = container::iter(rt, source)?;
-    while let Some(entry) = container::next(rt, iterator)? {
-        let key = super::ops_helpers::get_elem(rt, entry, int_value(0))?;
-        let value = super::ops_helpers::get_elem(rt, entry, int_value(1))?;
-        let key = js_to_string(rt, key)?;
-        dict::setitem(rt, target, key, value)?;
-    }
-    Ok(out)
+    abi::rooted(rt, 6, |rt, roots| {
+        let out = dict::new(rt)?;
+        roots.set(0, out);
+        let target = Gc::<Dict>::exact(out).expect("fresh dict");
+        let iterable = arg(args, 0);
+        let source = if is_map(rt, iterable) {
+            let key = name(rt, "entries")?;
+            let entries = attribute::getattr(rt, iterable, key)?;
+            call::call(rt, entries, &[], Value::NONE)?
+        } else {
+            iterable
+        };
+        roots.set(1, source);
+        let iterator = container::iter(rt, source)?;
+        roots.set(2, iterator);
+        while let Some(entry) = container::next(rt, iterator)? {
+            roots.set(3, entry);
+            let key = super::ops_helpers::get_elem(rt, entry, int_value(0))?;
+            roots.set(4, key);
+            let value = super::ops_helpers::get_elem(rt, entry, int_value(1))?;
+            roots.set(5, value);
+            let key = properties::key(rt, key)?;
+            roots.set(4, key);
+            properties::define_data(rt, target, key, value)?;
+        }
+        Ok(out)
+    })
 }
 
 fn object_has_own(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

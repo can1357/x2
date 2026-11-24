@@ -59,7 +59,9 @@ pub(super) const fn watched_store(owner: NonNull<GcHeader>, value: Value) -> boo
 /// require a colliding key's Python equality; a keys-version guard alone cannot skip it.
 pub(super) fn string_slot(rt: &mut Rt, map: Gc<Dict>, key: Value) -> Option<(DictGuard, u32)> {
     let (index, _, _) = dict::str_entry_slot(rt, map, Gc::<Str>::exact(key)?)?;
-    Some((DictGuard::new(rt, map)?, index))
+    let shape = map.shape.strings();
+    let guard = if shape != 0 { DictGuard::StringSlots(shape) } else { DictGuard::new(rt, map)? };
+    Some((guard, index))
 }
 
 /// Looks up the immutable key of a Python `*_ITEM_K` site. Cache only an index: fresh

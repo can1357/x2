@@ -348,7 +348,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `SET_ITEM_LIST_INT` | as above + `ASTORE` + `ABAR list index` when the value may be a heap reference |
 | | `GET_ITEM_DICT SET_ITEM_DICT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
 | | `GET_ITEM_STR_INT` | Exact inline width-1 str: normalize the index, guard bounds and storage, `XLOAD u8` from `str.data`, then load the shared Latin-1 str by code unit; otherwise `str_item` with a `MISSING` exit |
-| | `GET_ITEM_K SET_ITEM_K` on a shaped dict | Guard `dict.shape`, load `dict.entries` from the current receiver, then load or overwrite the fixed word. Plain stores retain the indexed barrier. Other layouts can use `DPROBE` or the runtime protocol. |
+| | `GET_ITEM_K SET_ITEM_K` on a shaped dict | For a present exact string, guard `dict.shape & 0x7fff` against its nonzero string layout and address the fixed word in `dict.inline_values` on the current receiver. JS named reads and writes use the same guard, including when only symbols have data descriptors. Plain stores retain the indexed barrier. Other layouts can use `DPROBE` or the runtime protocol. |
 | | `GET_ITEM SET_ITEM DEL_ITEM` (canonical) | Exact sequence and mapping paths when supported; otherwise G. |
 | unary | `POS NEG INVERT NOT BOOL` | int/flt: `NEG` (int `M`), `BNOT`; `NOT`/`BOOL` of known kinds fold to the branch-specialised constant after a truth guard; else G (P13) |
 | compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE`, or `CMP_K` with the same comparison in either operand order | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); `None` equality as below; otherwise G |
@@ -436,7 +436,12 @@ advances `perturb >>= 5; bucket = (bucket * 5 + perturb + 1) & (slots - 1)`, wit
 unsigned `perturb` starting at the hash. Identical probes may CSE only across code that
 cannot change the table.
 
-For a computed string key on a compact dictionary with a nonzero shape, `DPROBE` searches
+Bit 15 of `dict.shape` denotes a string-only projection over a detached mixed table:
+neither arity nor the template pointer is valid under the masked guard. Guards that
+read `dict.literal_owner` must prove `0 < dict.shape < 0x8000`; whole-shape equality
+tests compare the unmasked word.
+
+For a computed string key on a compact dictionary with a complete shape, `DPROBE` searches
 the recorded, rooted template's immutable keys. A matching receiver shape guarantees the
 same spellings in the same positions, even for a different template. The index addresses
 `dict.inline_values` on the **current receiver** for both loads and overwrites. The template

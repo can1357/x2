@@ -48,10 +48,17 @@ pub(crate) struct ShapeIds {
     /// map key cannot be recycled. Unlike spelling IDs, these GC roots are bounded tightly.
     transitions: HashMap<(u16, usize), Gc<FrozenDict>>,
     empty: Option<Gc<FrozenDict>>,
+    /// Exact, immutable VM symbol type. Its keys compare by identity, never to a
+    /// string. Keeping this here lets Python and foreign raw dict stores share the
+    /// same insertion policy without teaching the object crate the VM's JS payload.
+    pub(super) symbol_type: Option<Gc<Type>>,
 }
 
 impl ShapeIds {
     pub(crate) fn report(&self, roots: &mut gc::Roots<'_>) {
+        if let Some(ty) = self.symbol_type {
+            roots.object(ty.as_ptr());
+        }
         if let Some(template) = self.empty {
             roots.object(template.as_ptr());
         }
@@ -91,7 +98,9 @@ impl ShapeIds {
         let Ok(id) = u16::try_from(self.ids.len() + 1) else {
             return 0;
         };
-        if self.words + words > MAX_SHAPE_WORDS || self.ids.try_reserve(1).is_err() {
+        if id >= super::DictShape::SYMBOL_SUFFIX || self.words + words > MAX_SHAPE_WORDS
+            || self.ids.try_reserve(1).is_err()
+        {
             return 0;
         }
         self.words += words;
@@ -443,6 +452,12 @@ pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) ->
         dict.set_keys_version(rt, KEYS_UNCACHEABLE);
     }
     result
+}
+
+/// Registers the immutable JS primitive Symbol type. Only this exact type's keys may
+/// extend a string layout without changing its string equality or absence proofs.
+pub fn register_js_symbol_type(rt: &mut Rt, ty: Gc<Type>) {
+    rt.shared.get_mut().literal_shapes.symbol_type = Some(ty);
 }
 
 /// Tries a shape transition for an absent string. On decline the caller probes again:

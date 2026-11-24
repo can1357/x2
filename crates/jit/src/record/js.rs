@@ -1215,9 +1215,7 @@ fn guard_shape_miss(rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, key: Ope
         return Ok(false);
     }
     let zero = rec.ki64(0)?;
-    let shape = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
-    let no_shape = helpers::ir_ok(rec.ir().k32(IrType::U16, 0))?;
-    rec.guard(IrOp::NE, shape, no_shape)?;
+    access::guard_inline_template(rec, receiver)?;
     let owner = rec.emit(IrOp::FLOAD, IrType::OBJ.guarded(), receiver.0, Field::DictLiteralOwner as u16)?;
     let filter = rec.emit(IrOp::FLOAD, IrType::U16, owner.0, Field::FrozenKeyFilter as u16)?;
     let bits = conv(rec, filter, IrType::U16, IrType::I64)?;
@@ -1609,6 +1607,9 @@ fn named_property(
         crate::deps::guard_version(rec, object, ctor, Field::TypeVersion, version, version)?;
         return rec.constant(value).map(Some);
     }
+    if let Some(map) = projected_own_slot(rec, object, key) {
+        return access::dict_own_get(rec, slot, map, key.value(rec), None).map(Some);
+    }
     if let Some(map) = Gc::<Dict>::exact(object)
         && dict::metadata(map).is_some()
         && js_runtime::own_data(access::runtime(rec), object, key.value(rec)).is_some()
@@ -1660,8 +1661,22 @@ fn named_property(
     }
 }
 
+/// A present constant string on a projected receiver with descriptor metadata:
+/// all descriptors affect symbols alone. The named slot's guard pins that fact.
+fn projected_own_slot(rec: &Recorder, object: Value, key: Operand) -> Option<Gc<Dict>> {
+    let name = key.constant?;
+    let rt = access::runtime(rec);
+    let map = js_runtime::exact_js_dict(rt, object)?;
+    (map.shape.strings() != 0 && dict::metadata(map).is_some() && name.is_str()
+        && dict::lookup_fast(rt, map, name)?.is_some()).then_some(map)
+}
+
 fn dict_set(rec: &mut Recorder, insn: &Insn, key: Operand) -> RecResult<bool> {
     let object = rec.value(insn.b);
+    if let Some(map) = projected_own_slot(rec, object, key) {
+        access::dict_own_set(rec, insn, insn.b, map, key.value(rec), None, None)?;
+        return Ok(true);
+    }
     let Some(map) = js_runtime::exact_property_dict(access::runtime(rec), object) else {
         return Ok(false);
     };

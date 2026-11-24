@@ -295,6 +295,41 @@ if (total({ x: 2 }) !== 4000 || total(0n) !== 2000 || total(key) !== 2000) {
 }
 
 #[test]
+fn mixed_literal_preserves_python_order_and_js_own_key_order() {
+    let s = Scratch::new("mixed_literal_order");
+    s.write("rows.ts", r#"
+export const row = { x: 0 }, first = Symbol("tag"), second = Symbol("tag");
+export function jsKeys() {
+    const keys = Reflect.ownKeys(row);
+    return keys.length === 5 && keys[0] === "1" && keys[1] === "x" && keys[2] === "y"
+        && keys[3] === first && keys[4] === second;
+}
+export function tag() {
+    Object.defineProperty(row, second, { value: 4, configurable: true, writable: true });
+}
+"#);
+    let main = s.write("main.py", r#"
+from rows import row, first, second, jsKeys, tag
+from gc import collect
+keys = row.keys()
+row[first] = 1
+row['x'] = ['live']
+collect()
+assert list(row.items()) == [('x', ['live']), (first, 1)]
+row['1'] = 2
+row['y'] = 3
+tag()
+assert list(keys) == ['x', first, '1', 'y', second]
+assert jsKeys() and len(row) == 5 and row.copy() == row
+assert row.popitem() == (second, 4) and row.pop(first) == 1
+assert list(row.values()) == [['live'], 2, 3]
+"#);
+    for flags in [&["--jit=off", "--baseline=off"][..], &["--jit=on", "--jit-hotloop=4"]] {
+        run_ok(flags, &main);
+    }
+}
+
+#[test]
 fn frozen_node_modules_are_cached_outside_python_importlib() {
     let s = Scratch::new("ts_path");
     let main = s.write(

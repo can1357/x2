@@ -35,7 +35,7 @@ pub use literal::{
     LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
-    prepared_literal_plan, set_js_property, shape_excludes, try_from_literal_template,
+    prepared_literal_plan, register_js_symbol_type, set_js_property, shape_excludes, try_from_literal_template,
 };
 pub use views::new_view;
 
@@ -73,6 +73,39 @@ const fn entry_capacity(slots: usize) -> usize {
     slots / 3 * 2 + (slots % 3) * 2 / 3
 }
 
+/// A complete literal layout, or the string-key projection of one with a symbol suffix.
+#[repr(transparent)]
+pub struct DictShape(Cell<u16>);
+
+impl DictShape {
+    /// High bit of the physical shape word: the key table is detached and contains
+    /// additional symbol entries. Only the string slots are still at inline offsets.
+    pub const SYMBOL_SUFFIX: u16 = 1 << 15;
+
+    /// Complete immutable key layout; zero when key identity, arity or order could vary.
+    #[inline(always)]
+    pub fn get(&self) -> u16 {
+        let bits = self.0.get();
+        if bits < Self::SYMBOL_SUFFIX { bits } else { 0 }
+    }
+
+    /// Layout of the exact string keys, independent of a JS symbol suffix.
+    #[inline(always)]
+    pub fn strings(&self) -> u16 {
+        self.0.get() & !Self::SYMBOL_SUFFIX
+    }
+
+    #[inline(always)]
+    fn projected(&self) -> bool {
+        self.0.get() >= Self::SYMBOL_SUFFIX
+    }
+
+    #[inline(always)]
+    fn set(&self, value: u16) {
+        self.0.set(value);
+    }
+}
+
 /// An ordered mapping with compact bucket indices and either string or general entries.
 #[repr(C)]
 pub struct Dict {
@@ -83,7 +116,7 @@ pub struct Dict {
     watchers: Cell<u8>,
     /// A nonzero literal shape identifies the ordered string keys and their entry indices
     /// within this runtime, NOT the dict or its storage. Zero is never a cache hit.
-    pub shape: Cell<u16>,
+    pub shape: DictShape,
     /// The keys version caches guard on: unique within this runtime among dicts and types,
     /// assigned by [`keys_version`] when a cache asks after a key or storage change. Readers
     /// that only compare a recorded nonzero version may load it directly; 0 (changed since,
@@ -227,8 +260,9 @@ pub const MODE_WATCHED: u8 = 2;
 pub const MODE_JIT: u8 = 4;
 /// [`Dict::mode`] bit: an insertion probed past another bucket; flags are initialized.
 pub const MODE_COLLISIONS: u8 = 8;
-/// Values live inside the dict; all keys, flags and buckets belong to a frozen template.
-/// This bit, unlike the speculative shape ID, survives watchers and lazy value stores.
+/// The allocation uses inline value words. Alone this means a shared frozen template;
+/// together with `MODE_DETACHED` only the string prefix is inline. The latter combination
+/// also routes structural writes through the slow path without taxing ordinary inserts.
 pub const MODE_INLINE: u8 = 16;
 /// The embedded dictionary of a sealed literal template.
 const MODE_TEMPLATE: u8 = 32;
@@ -266,6 +300,37 @@ pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult
     invalidate_keys_version(rt, dict);
     rt.barrier(dict);
     Ok(())
+}
+
+/// The descriptor table for a JS symbol data property, if the receiver still has a
+/// projected string shape. Re-version the complete keys/descriptor layout, but keep
+/// the shape: no string read, write, or prototype lookup is intercepted by this edit.
+pub fn symbol_data_metadata(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Option<Gc<Dict>>> {
+    if !dict.shape.projected() {
+        return Ok(None);
+    }
+    let data = if let Some(data) = dict.attached_metadata() {
+        data
+    } else {
+        let data = Gc::<Dict>::exact(new(rt)?).expect("new exact dict");
+        // Allocation observers may have mutated the receiver.
+        if !dict.shape.projected() {
+            return Ok(None);
+        }
+        if let Some(existing) = dict.attached_metadata() {
+            existing
+        } else {
+            dict.writable().metadata.set(Some(data));
+            dict.mode.set(dict.mode.get() | MODE_METADATA);
+            rt.barrier(dict);
+            data
+        }
+    };
+    dict.keys_version.set(KEYS_UNVERSIONED);
+    if dict.mode.get() & MODE_JIT != 0 {
+        dict.report_to_jit(rt);
+    }
+    Ok(Some(data))
 }
 
 /// Whether raw reads might bypass a JavaScript getter on this mapping. Conservative: a
@@ -444,7 +509,13 @@ impl Dict {
 
     #[inline(always)]
     const fn inline(&self) -> bool {
-        self.mode.get() & MODE_INLINE != 0
+        self.mode.get() & (MODE_INLINE | MODE_DETACHED) == MODE_INLINE
+    }
+
+    fn mark_symbol_suffix(&self, shape: u16) {
+        debug_assert!(self.mode.get() & (MODE_GENERAL | MODE_DETACHED) == MODE_GENERAL | MODE_DETACHED);
+        self.mode.set(self.mode.get() | MODE_INLINE);
+        self.shape.set(shape | DictShape::SYMBOL_SUFFIX);
     }
 
     #[inline]
@@ -509,6 +580,49 @@ impl Dict {
         }
     }
 
+    /// A tagged literal still owns its original inline string values. The general
+    /// table owns the entire key order/probe index and the symbol values, so all
+    /// mapping operations retain Python's ordinary hash/equality and iteration rules.
+    #[inline]
+    fn value_ptr(&self, index: usize) -> *mut Value {
+        let words = self.entry_words();
+        // SAFETY: caller supplies an initialized entry. Only a projected general
+        // table inspects the penultimate (key) word; its strings form the dense prefix.
+        unsafe {
+            let slot = self.entries().add(index * words + words - 1);
+            if self.shape.projected() && slot.sub(1).read().is_str() {
+                self.inline_values().add(index)
+            } else {
+                slot
+            }
+        }
+    }
+
+    /// Make a tagged receiver an ordinary detached dictionary before a structural
+    /// edit or a guard invalidation. No allocation, callbacks, or new GC edges:
+    /// each value stays at the same logical index under the same owner and barrier.
+    fn spill_string_prefix(&self) {
+        if self.shape.projected() {
+            self.copy_string_prefix(self.entries());
+            self.mode.set(self.mode.get() & !MODE_INLINE);
+            self.shape.set(0);
+        }
+    }
+
+    fn copy_string_prefix(&self, destination: *mut Value) {
+        debug_assert!(self.shape.projected() && self.general() && !self.has_embedded_table());
+        for i in 0..self.entries_len() {
+            // SAFETY: mixed tables have general triples; only string prefix entries
+            // have an initialized inline value. Destination has the same dense prefix.
+            unsafe {
+                if !self.entries().add(3 * i + 1).read().is_str() {
+                    break;
+                }
+                destination.add(3 * i + 2).write(self.inline_values().add(i).read());
+            }
+        }
+    }
+
     fn entry_unhashed(&self, index: usize) -> Entry {
         if self.inline() {
             // SAFETY: the immutable template has dense two-word string entries; our own
@@ -528,7 +642,11 @@ impl Dict {
                 Entry {
                     hash: p.cast::<i64>().read(),
                     key: p.add(1).read(),
-                    value: p.add(2).read(),
+                    value: if self.shape.projected() && p.add(1).read().is_str() {
+                        self.inline_values().add(index).read()
+                    } else {
+                        p.add(2).read()
+                    },
                 }
             } else {
                 Entry {
@@ -541,7 +659,7 @@ impl Dict {
     }
 
     fn write_entry(&self, index: usize, entry: Entry) {
-        debug_assert!(self.mode.get() & (MODE_INLINE | MODE_TEMPLATE) == 0);
+        debug_assert!(!self.inline() && self.mode.get() & MODE_TEMPLATE == 0);
         // SAFETY: callers supply a reserved entry and publish any new edges before a safepoint.
         unsafe {
             let p = self.entries().add(index * self.entry_words());
@@ -664,6 +782,7 @@ impl Dict {
     /// the dict is marked ([`watch_keys_for_jit`]).
     #[inline]
     fn set_keys_version(&self, rt: &Rt, version: u32) {
+        self.spill_string_prefix();
         self.shape.set(0);
         self.keys_version.set(version);
         if self.mode.get() & MODE_JIT != 0 {
@@ -755,6 +874,9 @@ fn clone_table(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<()> 
             }
         } else {
             core::ptr::copy_nonoverlapping(source.entries(), entries.as_ptr(), count * words);
+            if source.shape.projected() {
+                source.copy_string_prefix(entries.as_ptr());
+            }
         }
     }
     target.install_table(Table {
@@ -789,6 +911,11 @@ fn rebuild_ordered(
 ) -> PyResult<()> {
     if dict.mode.get() & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
+    }
+    if dict.shape.projected() {
+        // A buffer allocation can fail. Invalidate cached slot addresses before
+        // spilling, even if no replacement table will end up being installed.
+        dict.set_keys_version(rt, KEYS_UNVERSIONED);
     }
     let general = matches!(kind, EntryKind::General);
     let width = index_width(slots);
@@ -1282,6 +1409,9 @@ fn move_entry(
     if dict.mode.get() & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot reorder a frozendict"));
     }
+    if dict.shape.projected() {
+        dict.set_keys_version(rt, KEYS_UNVERSIONED);
+    }
 
     // Repoint the *same* hash bucket at an unused entry beyond the live range. Neither
     // the lookup table's load nor the key/value/hash changes; all mapping APIs still
@@ -1601,9 +1731,8 @@ fn str_entry(dict: Gc<Dict>, key: Gc<Str>) -> Option<usize> {
 
 #[inline]
 fn entry_value(dict: Gc<Dict>, index: usize) -> Value {
-    let words = dict.entry_words();
     // SAFETY: callers supply a live entry index obtained from a validated lookup/cache.
-    unsafe { dict.entries().add(index * words + words - 1).read() }
+    unsafe { dict.value_ptr(index).read() }
 }
 
 #[inline]
@@ -1614,9 +1743,7 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
         // becomes uncacheable until its next key change.
         dict.set_keys_version(rt, KEYS_UNCACHEABLE);
     }
-    let words = dict.entry_words();
-    // SAFETY: callers supply a live entry; no allocation or Python call occurs here.
-    let slot = unsafe { dict.entries().add(index * words + words - 1) };
+    let slot = dict.value_ptr(index);
     // SAFETY: this initialized value slot belongs to the live entry.
     if unsafe { slot.read() } != value {
         // SAFETY: the owner exclusively owns the slot; no references into its buffer escape.
@@ -1644,7 +1771,7 @@ pub fn str_entry_slot(rt: &Rt, dict: Gc<Dict>, key: Gc<Str>) -> Option<(u32, usi
     let index = find_fast(rt, dict, key.value(rt))??;
     let entry = dict.entry_unhashed(index);
     Gc::<Str>::exact(entry.key)?;
-    let word = (index + 1) * dict.entry_words() - 1;
+    let word = if dict.shape.projected() { index } else { (index + 1) * dict.entry_words() - 1 };
     Some((u32::try_from(index).ok()?, word, entry.value))
 }
 
@@ -1664,8 +1791,8 @@ pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
 /// pointer or testing the storage mode.
 ///
 /// # Safety
-/// `dict.shape` matches a nonzero shape on which `index` was resolved for a live key.
-/// Only inline receivers carry shapes, and every such shape fixes the key's value offset.
+/// `dict.shape.strings()` matches a nonzero string shape on which `index` was resolved
+/// for a live exact string. Both a complete template and its projection fix this offset.
 #[inline(always)]
 pub unsafe fn inline_value_at(dict: Gc<Dict>, index: u32) -> Value {
     // SAFETY: the shape guard proves the slot exists and is initialized.
@@ -1685,9 +1812,7 @@ pub unsafe fn inline_value_at(dict: Gc<Dict>, index: u32) -> Value {
 /// obtained from a different dictionary.
 #[inline(always)]
 pub unsafe fn value_slot(dict: Gc<Dict>, index: u32) -> *const Value {
-    let words = dict.entry_words();
-    // SAFETY: a live entry index lies within the entry storage.
-    unsafe { dict.entries().add(index as usize * words + words - 1) }
+    dict.value_ptr(index as usize)
 }
 
 /// Replaces a version-guarded entry value with a barrier, preserving its key version.
@@ -1782,7 +1907,7 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
 /// needs Python.
 #[inline]
 pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
-    let shape = dict.shape.get();
+    let shape = dict.shape.strings();
     if shape != 0 && let Some(text) = Gc::<Str>::exact(key) {
         return Some(literal::shape_index(rt, dict, shape, text));
     }
@@ -2011,16 +2136,14 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
         return false;
     }
     let lazy = crate::runtime::is_lazy_import(value);
-    if lazy && dict.mode.get() & MODE_JIT != 0 {
+    if lazy && (dict.mode.get() & MODE_JIT != 0 || dict.shape.projected()) {
         // The keys version change must reach the JIT, which needs the runtime.
         return false;
     }
     let Some(Some(index)) = first_entry::<true>(dict, key) else {
         return false;
     };
-    let words = dict.entry_words();
-    // SAFETY: `index` names a live entry of the current table; its value is the last word.
-    let slot = unsafe { dict.entries().add(index * words + words - 1) };
+    let slot = dict.value_ptr(index);
     // SAFETY: as above; no references into the entry buffer escape.
     if unsafe { slot.read() } != value {
         if lazy {
@@ -2078,7 +2201,7 @@ pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option
 fn set_fast_mode<const JS: bool>(
     rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value,
 ) -> Option<PyResult<()>> {
-    let shape = dict.shape.get();
+    let shape = dict.shape.strings();
     if shape != 0 && let Some(text) = Gc::<Str>::exact(key) {
         if let Some(index) = literal::shape_index(rt, dict, shape, text) {
             // Only mutable, unwatched receivers have a shape; retain the normal write barrier
@@ -2311,11 +2434,24 @@ fn insert_absent_slow(
     if dict.mode.get() & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
     }
+    // Compact and projected layouts both set MODE_INLINE, so this test stays out
+    // of ordinary table inserts. Only an object key loads the registered symbol type.
+    let shape = dict.shape.strings();
+    let symbol = key.is_obj() && shape != 0
+        && rt.shared.get().literal_shapes.symbol_type == Some(rt.type_of(key))
+        && !rt.is_lazy_import(value);
+    if !symbol && dict.shape.projected() {
+        dict.set_keys_version(rt, KEYS_UNVERSIONED);
+    }
     if dict.mode.get() & MODE_WATCHED != 0 {
         notify(rt, dict, DictEvent::Added, key, value);
     }
     let slot = insert_slot(rt, dict, hash, general, vacant)?;
     append_entry(rt, dict, slot, Entry { hash, key, value });
+    if symbol {
+        // Rebuilds can spill, but never overwrite this allocation's inline words.
+        dict.mark_symbol_suffix(shape);
+    }
     Ok(())
 }
 
@@ -2371,6 +2507,12 @@ fn prepare_removal(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<()> {
 
 fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     let old = dict.entry_unhashed(index);
+    // A hole in the symbol suffix does not disturb a single inline string slot.
+    let keep = dict.shape.projected() && !old.key.is_str();
+    let shape = dict.shape.strings();
+    if !keep {
+        dict.spill_string_prefix();
+    }
     notify(rt, dict, DictEvent::Deleted, old.key, Value::UNBOUND);
     dict.write_entry(index, HOLE);
     let replacement = if dict.mode.get() & MODE_COLLISIONS == 0 {
@@ -2383,6 +2525,9 @@ fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     dict.set_bucket(slot, replacement);
     dict.writable().used.set(dict.used() - 1);
     dict.changed(rt);
+    if keep {
+        dict.mark_symbol_suffix(shape);
+    }
     if let Some(metadata) = dict.attached_metadata() {
         forget_metadata_key(rt, metadata, old);
     }
@@ -2903,7 +3048,7 @@ pub fn next_entry_slot(it: Gc<DictIter>) -> Option<*const Value> {
         return Some(core::ptr::null());
     };
     // Compiled callers require adjacent key and value words. Decline without advancing.
-    if dict.inline() {
+    if dict.inline() || dict.shape.projected() {
         return None;
     }
     if it.failed.get() || len(dict) != it.size.get() {

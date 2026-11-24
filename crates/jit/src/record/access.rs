@@ -2796,9 +2796,7 @@ fn dict_probe(
     rec.guard(IrOp::NE, hash, minus_one)?;
     let receiver = if compact_miss {
         // A nonzero shape guarantees an embedded, exact-string key table on the owner.
-        let shape = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
-        let zero = ir_ok(rec.ir().k32(IrType::U16, 0))?;
-        rec.guard(IrOp::NE, shape, zero)?;
+        guard_inline_template(rec, receiver)?;
         rec.emit(IrOp::FLOAD, IrType::OBJ.guarded(), receiver.0, Field::DictLiteralOwner as u16)?
     } else {
         let loaded_mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
@@ -3091,7 +3089,8 @@ fn guarded_str_entry(
     let Some(text) = Gc::<Str>::exact(key) else {
         return Ok(None);
     };
-    let inline = dict.shape.get() != 0;
+    let shape = dict.shape.strings();
+    let inline = shape != 0;
     if !inline && !dict.has_embedded_table() {
         return Ok(None);
     }
@@ -3101,7 +3100,15 @@ fn guarded_str_entry(
     let Ok(word_offset) = i64::try_from(word_offset) else {
         return Ok(None);
     };
-    if !guard_dict_keys(rec, receiver, dict)? {
+    if inline {
+        // An identity-symbol suffix changes neither the semantic nor the address
+        // of a named own string. Do not admit the suffix for whole-layout guards.
+        let bits = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
+        let mask = ir_ok(rec.ir().k32(IrType::U16, u32::from(dict::DictShape::SYMBOL_SUFFIX - 1)))?;
+        let strings = rec.emit(IrOp::BAND, IrType::U16, bits.0, mask.0)?;
+        let expected = ir_ok(rec.ir().k32(IrType::U16, u32::from(shape)))?;
+        rec.guard(IrOp::EQ, strings, expected)?;
+    } else if !guard_dict_keys(rec, receiver, dict)? {
         return Ok(None);
     }
     let (op, field) = if inline {
@@ -3120,7 +3127,16 @@ fn guarded_str_entry(
 /// guard's side entry, probe the live receiver instead of specializing on the next
 /// object's version. Shared shapes and constant receivers still admit a fixed layout.
 pub(super) fn specialize_dict_layout(rec: &Recorder, receiver: IrRef, dict: Gc<Dict>) -> bool {
-    !rec.side || rec.count > 1 || receiver.is_const() || dict.shape.get() != 0
+    !rec.side || rec.count > 1 || receiver.is_const() || dict.shape.strings() != 0
+}
+
+/// Only a complete shape has a frozen template in the descriptor word.
+pub(super) fn guard_inline_template(rec: &mut Recorder, receiver: IrRef) -> RecResult<()> {
+    let shape = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
+    let zero = ir_ok(rec.ir().k32(IrType::U16, 0))?;
+    rec.guard(IrOp::NE, shape, zero)?;
+    let suffix = ir_ok(rec.ir().k32(IrType::U16, u32::from(dict::DictShape::SYMBOL_SUFFIX)))?;
+    rec.guard(IrOp::ULT, shape, suffix)
 }
 
 /// Guards the complete key layout (including absences) of a dict. Returns `false` for

@@ -2095,7 +2095,7 @@ fn prepare_property_key(rt: &mut Rt, object: Value, key: Value) -> PyResult<Valu
     {
         return Ok(key);
     }
-    js_to_string(rt, key)
+    properties::key(rt, key)
 }
 
 /// `obj[key]`.

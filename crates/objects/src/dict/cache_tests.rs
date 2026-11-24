@@ -146,6 +146,52 @@ fn literal_shapes_share_offsets_not_identity_and_drop_on_key_changes() {
 }
 
 #[test]
+fn symbol_suffix_preserves_only_string_slots_across_copy_gc_and_spill() {
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 4, |rt, roots| {
+        let x = intern::intern_static(rt, "prefix").unwrap();
+        roots.set(0, x);
+        let layout = template(rt, &[x]);
+        roots.set(1, layout.value(rt));
+        let map = literal(rt, layout, &[i(1)]);
+        roots.set(2, map.value(rt));
+        let shape = map.shape.get();
+        let before = keys_version(rt, map);
+        // Static types provide the same disjoint identity-key protocol as VM symbols.
+        let identity_type = rt.ty(crate::BuiltinType::Type);
+        super::register_js_symbol_type(rt, identity_type);
+        let a = rt.ty(crate::BuiltinType::Dict).value(rt);
+        let b = rt.ty(crate::BuiltinType::Tuple).value(rt);
+        setitem(rt, map, a, i(2)).unwrap();
+        assert_ne!(before, keys_version(rt, map));
+        assert_ne!(shape, 0);
+        assert_eq!(map.shape.strings(), shape);
+        assert_eq!(map.shape.get(), 0, "no proof of arity, template or symbol identity");
+        let young = new(rt).unwrap();
+        setitem(rt, map, x, young).unwrap();
+        setitem(rt, map, b, i(3)).unwrap();
+        delitem(rt, map, a).unwrap();
+        setitem(rt, map, a, i(4)).unwrap();
+        rt.collect();
+        assert_eq!(map.shape.strings(), shape);
+        let copy = Gc::<Dict>::exact(super::copy(rt, map).unwrap()).unwrap();
+        roots.set(3, copy.value(rt));
+        for m in [map, copy] {
+            let mut cursor = 0;
+            assert_eq!(super::next_item(m, &mut cursor), Some((x, young)));
+            assert_eq!(super::next_item(m, &mut cursor), Some((b, i(3))));
+            assert_eq!(super::next_item(m, &mut cursor), Some((a, i(4))));
+            assert_eq!(super::next_item(m, &mut cursor), None);
+        }
+        // A Python structural write must spill the current value, not its initial copy.
+        setitem(rt, map, i(7), i(8)).unwrap();
+        assert_eq!(map.shape.strings(), 0);
+        assert_eq!(lookup(rt, map, x).unwrap(), Some(young));
+        assert_eq!(lookup(rt, map, a).unwrap(), Some(i(4)));
+    });
+}
+
+#[test]
 fn literals_share_read_only_buckets_through_colliding_deletions() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;

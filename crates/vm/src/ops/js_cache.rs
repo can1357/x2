@@ -269,7 +269,7 @@ fn namespace_plan(rt: &Rt, object: Value, name: Value, version: u32, keys: u32, 
 }
 
 fn data_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value, read: bool) -> Option<Plan> {
-    if dict::metadata(map).is_some() {
+    if map.shape.strings() == 0 && dict::metadata(map).is_some() {
         if !read || Gc::<Dict>::exact(object).is_none() || js_runtime::is_accessor(rt, map, key) { return None; }
         return Some(Plan::Dict { guard: own_entry_guard(rt, map)?, index: exact_entry(rt, map, key)?, proto_type: 0 });
     }
