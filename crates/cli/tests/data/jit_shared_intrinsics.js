@@ -92,6 +92,25 @@ check((function () { return !Array.isArray(arguments); })(1), 'arguments has no 
 const rev = Proxy.revocable([], {}); check(Array.isArray(rev.proxy), 'proxy'); rev.revoke();
 try { Array.isArray(rev.proxy); throw new Error('revoked proxy accepted'); } catch (e) { check(e instanceof TypeError, 'revoked proxy'); }
 
+const token = {}, other = {};
+const refs = [other, token, token];
+check(refs.includes(token, -2) && refs.indexOf(token, 2) === 2
+    && !refs.includes({}), 'dense reference identity');
+function membership(xs, member) {
+    let present = 0;
+    for (let i=0; i<60; ++i) if (xs.includes(member)) ++present;
+    return present;
+}
+check(membership(refs, token) === 60 && membership(refs, {}) === 0, 'includes witness may disappear');
+refs[1]=other;
+check(membership(refs, token) === 60, 'a moved witness is still present');
+const append = {valueOf() { refs.push(arrowTarget); return 0; }};
+const arrowTarget = () => {};
+check(!refs.includes(arrowTarget, append) && refs.indexOf(arrowTarget) === 3,
+    'fromIndex conversion must not extend the original search range');
+check([BigInt('200')].includes(BigInt('200')) && [NaN].includes(NaN) && [NaN].indexOf(NaN) === -1,
+    'primitive equality is not reference identity');
+
 function integers(x) {
     let out;
     for (let i = 0; i < 50; i++) out = (Number.isInteger(x) ? 1 : 0) + (Number.isSafeInteger(x) ? 2 : 0);

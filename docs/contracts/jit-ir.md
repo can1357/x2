@@ -1741,6 +1741,11 @@ the result; other counts keep the language's coercion and error behavior. Python
 the source at its stored width and doubles the initialized prefix. JS uses that same
 path unless UTF-16 decoding joins surrogate halves.
 
+**JS array membership.** A hit of `includes(x)` by identical boxed bits in a small
+dense array can guard one in-bounds slot against live `x` and return `true`. A changed
+slot exits before the call; it is not proof of absence. Holes and own descriptors are
+excluded before skipping earlier indexed gets. Other hits and misses keep SameValueZero.
+
 **JS `Map`/`Set` leaves** (`record/calls/js_leaf.rs` `on_table`, `access::js_table`,
 `helpers::natives`). A `get`/`has` (Map) or `has` (Set) whose observed probe is short and
 decided by bit identity is probed inline instead (`access::js_collection_probe`, guarded on

@@ -433,6 +433,36 @@ fn inline_receiver(
         return Ok(None);
     };
     match leaf {
+        JsLeaf::ArrayIncludes if args.len() == 1 => {
+            let Some(list) = Gc::<List>::exact(receiver) else { return Ok(None) };
+            // Short observer/dependency lists repeatedly ask about the same
+            // object. One matching slot proves membership, irrespective of the
+            // other slots. Guard the slot, not the identity seen at recording.
+            let target = rec.value(args.start);
+            let n = list::len(list);
+            if list.header().aux() != 0 || n > 8 || !target.is_heap() || target.is_str() {
+                return Ok(None);
+            }
+            let index = (0..n).find(|&i| list::item_at(list, i) == Some(target));
+            if n != 0 && index.is_none() { return Ok(None); }
+            let items = rec.get(slot)?;
+            access::guard_dense_list(rec, items)?;
+            let len = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
+            let Some(index) = index else {
+                let zero = rec.ki64(0)?;
+                rec.guard(IrOp::EQ, len, zero)?;
+                return Ok(Some(crate::ir::IrBuf::kbool(false)));
+            };
+            let index = rec.ki64(index as i64)?;
+            rec.guard(IrOp::ULT, index, len)?;
+            let storage = rec.emit(IrOp::FLOAD, IrType::PTR, items.0, Field::ListItems as u16)?;
+            let at = access::aref(rec, storage, index)?;
+            let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+            let needle = rec.get_val(args.start)?;
+            let needle = rec.boxed(needle)?;
+            rec.guard(IrOp::EQ, value, needle)?;
+            Ok(Some(crate::ir::IrBuf::kbool(true)))
+        }
         JsLeaf::ArrayPush if args.len() == 1 && Gc::<List>::exact(receiver)
             .is_some_and(|items| list::len(items) < list::capacity(items)
                 && list::capacity(items) <= u32::MAX as usize) => {

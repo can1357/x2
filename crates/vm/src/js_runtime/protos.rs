@@ -660,6 +660,19 @@ fn locale_string_parts(rt: &mut Rt, this: Value, locales: Value, options: Value)
     from_utf16(rt, &out)
 }
 
+/// For an identity-only needle, a dense ordinary array needs neither per-index
+/// property lookup nor JS numeric/string equality. Check the length again
+/// because coercing `fromIndex` may have resized the array since `len` was read.
+fn dense_identity_index(items: Gc<List>, target: Value, from: usize, len: usize) -> Option<Option<usize>> {
+    if items.header().aux() != 0 || list::len(items) != len || super::ops_helpers::is_primitive(target) {
+        return None;
+    }
+    // SAFETY: the initialized dense range is unchanged; this scan compares
+    // Value bits only, never allocates, mutates the list or invokes guest code.
+    let values = unsafe { list::items_slice(&items) };
+    Some(values[from..].iter().position(|&v| v == target).map(|offset| from + offset))
+}
+
 pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "indexOf");
     let len = list::len(items);
@@ -667,7 +680,11 @@ pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
         return Ok(int_value(-1));
     }
     let from = relative(rt, arg(args, 2), len, 0)?;
-    index_of(rt, items, arg(args, 1), from..len)
+    let target = arg(args, 1);
+    if let Some(at) = dense_identity_index(items, target, from, len) {
+        return Ok(at.map_or_else(|| int_value(-1), index_value));
+    }
+    index_of(rt, items, target, from..len)
 }
 
 fn array_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -706,6 +723,9 @@ pub(super) fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     }
     let from = relative(rt, arg(args, 2), len, 0)?;
     let target = arg(args, 1);
+    if let Some(at) = dense_identity_index(items, target, from, len) {
+        return Ok(Value::from_bool(at.is_some()));
+    }
     for index in from..len {
         if same_value_zero(get_item(rt, items, index)?, target) {
             return Ok(Value::TRUE);
