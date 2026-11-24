@@ -6,6 +6,7 @@ use objects::{
     float, int, number, string, tuple,
 };
 use vm::VmThread;
+use vm::native::predicates;
 
 // These are the same platform C entry points used by CPython. Keeping the FFI
 // together also prevents Rust's intrinsic implementations from changing rounding.
@@ -200,14 +201,8 @@ fn log1p(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(Value::from_f64(y))
 }
 
-fn isfinite(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    Ok(boolean(number::as_f64(rt, value)?.is_finite()))
-}
 fn isinf(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(boolean(number::as_f64(rt, value)?.is_infinite()))
-}
-fn isnan(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    Ok(boolean(number::as_f64(rt, value)?.is_nan()))
 }
 fn isnormal(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     Ok(boolean(number::as_f64(rt, value)?.is_normal()))
@@ -1449,11 +1444,11 @@ static METHODS: &[MethodDef] = &[
     one_arg!("gamma", gamma),
     MethodDef::method("hypot", NativeFn::Keywords(hypot)),
     MethodDef::method("isclose", NativeFn::Keywords(isclose)),
-    one_arg!("isfinite", isfinite),
+    predicates::is_finite::PY,
     one_arg!("isnormal", isnormal),
     one_arg!("issubnormal", issubnormal),
     one_arg!("isinf", isinf),
-    one_arg!("isnan", isnan),
+    predicates::is_nan::PY,
     MethodDef::method("ldexp", NativeFn::Keywords(ldexp)),
     one_arg!("lgamma", lgamma),
     MethodDef::method("log", NativeFn::Keywords(log)),

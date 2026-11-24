@@ -1,8 +1,9 @@
-//! Native-module initialisers.
+//! Native module initialisers and shared native functions.
 //!
-//! Native-module initialisers: the Rust-only table entry behind lazily created native
-//! modules ([`crate::VmThread::register_native_initializer`]). The import machinery
-//! ([`crate::import`]) decides when an entry runs; nothing here is visible to Python.
+//! The import machinery ([`crate::import`]) decides when a registered native
+//! module initialiser ([`crate::VmThread::register_native_initializer`]) runs.
+
+pub mod predicates;
 
 use abi::Value;
 use objects::PyResult;

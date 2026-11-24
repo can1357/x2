@@ -30,6 +30,7 @@ use super::{
     js_truthy, name, new_str, number_value, own_keys, put, range_error, registered, rust_text,
     state_rt, string_keys, type_error, type_namespace, type_rt,
 };
+use crate::native::predicates;
 use crate::state::VmThread;
 
 /// Interned `stdout`, `stderr` and `write`, in that order.
@@ -236,8 +237,8 @@ fn install_constructors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 static GLOBAL_FUNCTIONS: &[MethodDef] = &[
     function("parseInt", parse_int).with_js_length(2),
     function("parseFloat", parse_float).with_js_length(1),
-    function("isNaN", is_nan).with_js_length(1),
-    function("isFinite", is_finite).with_js_length(1),
+    predicates::is_nan::JS,
+    predicates::is_finite::JS,
 ];
 
 /// `parseInt(string, radix)`.
@@ -316,16 +317,6 @@ pub fn parse_float_text(text: &str) -> f64 {
 fn parse_float(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = to_text(rt, arg(args, 0))?;
     Ok(Value::from_f64(parse_float_text(&text)))
-}
-
-/// `isNaN(x)`.
-fn is_nan(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(js_to_number(rt, arg(args, 0))?.is_nan()))
-}
-
-/// `isFinite(x)`.
-fn is_finite(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(js_to_number(rt, arg(args, 0))?.is_finite()))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -729,7 +720,7 @@ pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
     function("clz32", math_clz32).with_js_length(1),
     function("imul", math_imul).with_js_length(2),
     function("fround", math_fround).with_js_length(1),
-    function("hypot", math_hypot).with_js_length(2),
+    math_hypot::JS.with_js_length(2),
     function("sumPrecise", super::math_number::math_sum_precise).with_js_length(1),
     function("random", math_random),
 ];
@@ -892,7 +883,8 @@ pub(super) fn math_fround(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     let round: fn(f64) -> f64 = |x| f64::from(x as f32);
     unary(rt, args, round)
 }
-fn math_hypot(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+#[crate::binding::native(js = "hypot")]
+fn math_hypot(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let mut sum = 0.0_f64;
     let mut infinite = false;
     let mut nan = false;
