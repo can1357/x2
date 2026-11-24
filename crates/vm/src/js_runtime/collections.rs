@@ -276,7 +276,7 @@ impl CollectionMethod {
         // SAFETY: non-UNBOUND storage in an exact Map was made by `new_storage`.
         let table = unsafe { guarded(&storage) };
         match self {
-            Self::Get => Some(table.get(key).unwrap_or(Value::UNDEFINED)),
+            Self::Get => Some(table.get(rt, key).unwrap_or(Value::UNDEFINED)),
             Self::Set => {
                 if value.is_heap() {
                     let owner = object_of(storage)?;
@@ -287,8 +287,8 @@ impl CollectionMethod {
                 }
                 table.set_existing(rt, storage, key, value).then_some(receiver)
             }
-            Self::Has => Some(Value::from_bool(table.has(key))),
-            Self::Delete => table.delete_noalloc(key).ok().map(Value::from_bool),
+            Self::Has => Some(Value::from_bool(table.has(rt, key))),
+            Self::Delete => table.delete_noalloc(rt, key).ok().map(Value::from_bool),
         }
     }
 }
@@ -333,7 +333,7 @@ fn store(rt: &mut Rt, target: Value, key: Value, value: Value) -> PyResult<()> {
 fn map_get(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
     let key = Key::new(rt, key);
-    Ok(table::of(&target).get(key).unwrap_or(Value::UNDEFINED))
+    Ok(table::of(&target).get(rt, key).unwrap_or(Value::UNDEFINED))
 }
 
 fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value> {
@@ -345,7 +345,7 @@ fn map_set(rt: &mut Rt, this: Value, key: Value, value: Value) -> PyResult<Value
 fn collection_has(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let target = storage(rt, this)?;
     let key = Key::new(rt, key);
-    Ok(Value::from_bool(table::of(&target).has(key)))
+    Ok(Value::from_bool(table::of(&target).has(rt, key)))
 }
 
 fn collection_delete(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
@@ -691,7 +691,7 @@ pub(super) fn deep_equal(
         return None;
     }
     let (left, right) = (exact_storage(rt, a)?, exact_storage(rt, b)?);
-    table::of(&left).deep_equal(table::of(&right), map, child)
+    table::of(&left).deep_equal(rt, table::of(&right), map, child)
 }
 
 /// The observed result of a Map/Set identity probe and the offsets needed to run it in IR.
@@ -737,7 +737,7 @@ pub(super) fn trace_key_supported(key: Value) -> bool {
 }
 
 pub(super) fn trace_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
-    Key::fast(rt, key).map(|key| table::of(&storage).get(key))
+    Key::fast(rt, key).map(|key| table::of(&storage).get(rt, key))
 }
 
 pub(super) fn trace_store(
@@ -821,7 +821,7 @@ unsafe fn guarded(storage: &Value) -> &Table {
 pub(super) unsafe fn guarded_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
     let key = Key::fast(rt, key)?;
     // SAFETY: caller contract.
-    Some(unsafe { guarded(&storage) }.get(key))
+    Some(unsafe { guarded(&storage) }.get(rt, key))
 }
 
 /// [`trace_store`] into a guarded table.
