@@ -2410,21 +2410,24 @@ pub fn increment_int_from_zero(
     if !key.is_int() || dict.mode.get() & (MODE_WATCHED | MODE_TEMPLATE) != 0 {
         return None;
     }
-    let hash = fast_key_hash(rt, key)?;
+    let hash = hashing::reserve(key.as_int());
+    let one = Value::int(1).expect("one fits");
     Some(match locate_fast(rt, dict, key, hash)? {
         Location::Found { entry, .. } => {
-            let old = entry_value(dict, entry);
-            if !old.is_int() {
-                return None;
+            let slot = dict.value_ptr(entry);
+            // SAFETY: a live entry in this unwatched mutable table. No allocation or
+            // callback intervenes. The new immediate needs no barrier or cache invalidation.
+            unsafe {
+                let old = slot.read();
+                if !old.is_int() {
+                    return None;
+                }
+                let new = old.int_add(one)?;
+                slot.write(new);
+                Ok(new)
             }
-            let new = Value::int(old.as_int() + 1)?;
-            set_entry_value(rt, dict, entry, new);
-            Ok(new)
         }
-        vacant => {
-            let one = Value::int(1).expect("one fits");
-            insert_absent(rt, dict, key, one, hash, vacant).map(|()| one)
-        }
+        vacant => insert_absent(rt, dict, key, one, hash, vacant).map(|()| one),
     })
 }
 

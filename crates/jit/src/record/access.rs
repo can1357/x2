@@ -2610,8 +2610,9 @@ fn increment_item(
     else {
         return Ok(false);
     };
+    let Some(increment) = def.dict_increment.as_ref() else { return Ok(false) };
     if dict.ty() != owner
-        || !def.dict_increment.is_some_and(|inc| (inc.accepts)(rt, object))
+        || !(increment.accepts)(rt, object)
         || dict_slot(rt, object, Slot::SetItem) != Some(dict)
         || !calls::may_trace_native(rec, hook)
     {
@@ -2620,10 +2621,8 @@ fn increment_item(
     let receiver = guard_dict(rec, get.b, dict)?;
     let key = key_operand(rec, get, key, constant)?;
     let hook = rec.kobj(hook)?;
-    let mode = kval(rec, helpers::TRACE_NATIVE_DICT_INCREMENT)?;
-    let missing = kval(rec, Value::MISSING)?;
-    let value = helpers::call(rec, helpers::TRACE_NATIVE, &[hook, mode, receiver, key, missing])?;
-    rec.guard_accepted(value)?;
+    calls::guard_definition(rec, hook, def)?;
+    let value = calls::direct_native(rec, &increment.run, receiver, &[key])?;
     let value = rec.emit(IrOp::UNBOX, IrType::INT.guarded(), value.0, 0)?;
     rec.set(add.a, value);
     rec.dict_increment = Some((add.pc, store.pc, store.next));

@@ -1101,6 +1101,10 @@ Every instruction of the loop frame is then recorded in two halves:
 Instructions that run while the recorded one executes (Python under a native call's nested
 driver) are not recorded.
 
+A fused `defaultdict(int)` increment guards the receiver type and native `__missing__`
+definition, then calls its increment body through `trace_native_direct`. The body checks
+instrumentation, the live factory, table, key and count before updating the entry.
+
 **Per-opcode modules.** `control.rs` and `arith.rs` (VmDunder) handle these rows of
 jit-ir.md §3.5:
 - moves and constants, checked locals, `JMP`;

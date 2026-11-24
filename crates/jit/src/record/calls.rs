@@ -785,13 +785,13 @@ fn native_window(
 
 /// Call a definition fixed by guards, with its already-bound receiver. There are no keyword
 /// names, descriptor lookup, owner check or argument-window scan left for the helper.
-fn direct_native(
+pub(super) fn direct_native(
     rec: &mut Recorder,
-    def: &'static objects::MethodDef,
+    body: &'static objects::typeobj::TraceFn,
     receiver: IrRef,
     args: &[IrRef],
 ) -> RecResult<IrRef> {
-    let address = access::kptr(rec, core::ptr::from_ref(def).addr())?;
+    let address = access::kptr(rec, core::ptr::from_ref(body).addr())?;
     let count = ki64(rec, args.len() as i64)?;
     let [a0, a1] = core::array::from_fn(|i| args.get(i).copied().unwrap_or(IrRef::NONE));
     let result = helpers::call(rec, helpers::TRACE_NATIVE_DIRECT, &[address, receiver, count, a0, a1])?;
@@ -808,13 +808,13 @@ pub(super) fn trace_slot(
 ) -> RecResult<IrRef> {
     let callee = rec.kobj(slot)?;
     if let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(slot)
-        && def.trace.is_some()
+        && let Some(body) = def.trace.as_ref()
         && descr::receiver_fits(runtime(rec).type_of(object), owner)
         && let [receiver, rest @ ..] = args
         && rest.len() <= 2
     {
         guard_definition(rec, callee, def)?;
-        return direct_native(rec, def, *receiver, rest);
+        return direct_native(rec, body, *receiver, rest);
     }
     trace_native(rec, callee, IrRef::NONE, args)
 }
@@ -902,6 +902,7 @@ fn trace_call(
     }
     if id == helpers::TRACE_NATIVE && names.is_none() && slots.len() <= 2
         && let Some(NativeEntry::Bound { def, bound }) = descr::native_entry(callee)
+        && let Some(body) = def.trace.as_ref()
         && Gc::<Module>::downcast(bound).is_some()
         && helpers::plan_sink(callee, names).is_none()
     {
@@ -912,7 +913,7 @@ fn trace_call(
         for (arg, slot) in args.iter_mut().zip(slots) {
             *arg = value_ref(rec, slot)?;
         }
-        let result = direct_native(rec, def, receiver, &args[..count])?;
+        let result = direct_native(rec, body, receiver, &args[..count])?;
         rec.set(insn.a, result);
         return Ok(true);
     }
@@ -2877,7 +2878,7 @@ fn guard_target(rec: &mut Recorder, slot: usize, callee: Value, def: &objects::M
     guard_definition(rec, function, def)
 }
 
-fn guard_definition(rec: &mut Recorder, function: IrRef, def: &objects::MethodDef) -> RecResult<()> {
+pub(super) fn guard_definition(rec: &mut Recorder, function: IrRef, def: &objects::MethodDef) -> RecResult<()> {
     let current = rec.emit(IrOp::FLOAD, IrType::PTR, function.0, Field::NativeDef as u16)?;
     let expected = access::kptr(rec, core::ptr::from_ref(def).addr())?;
     rec.guard(IrOp::EQ, current, expected)

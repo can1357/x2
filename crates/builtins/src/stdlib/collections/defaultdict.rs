@@ -105,11 +105,12 @@ fn trace_missing(
 }
 
 fn accepts_increment(rt: &Rt, this: Value) -> bool {
-    Gc::<Type>::downcast(factory_value(rt, this)) == Some(rt.ty(BuiltinType::Int))
+    field(rt, this, FACTORY) == rt.ty(BuiltinType::Int).value(rt)
 }
 
-fn trace_increment(rt: &mut Rt, this: Value, key: Value) -> Option<PyResult<Value>> {
-    if !accepts_increment(rt, this) {
+fn trace_increment(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[key] = args else { return None };
+    if !names.is_none() || !accepts_increment(rt, this) {
         return None;
     }
     dict::increment_int_from_zero(rt, Gc::<dict::Dict>::downcast(this)?, key)
