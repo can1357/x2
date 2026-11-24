@@ -242,6 +242,9 @@ pub struct Input<'a> {
     /// Record where each instruction's code starts ([`Assembled::marks`]) for listings
     /// (`--jit-dump=asm`, `--jit-perf`).
     pub marks: bool,
+    /// The address of the trace's [`crate::trace::SampleSite`]s, which `PROF` op1 indexes;
+    /// 0 when the IR has none.
+    pub samples: usize,
 }
 
 /// What the inline allocation fast path of `NEWTUPLE`, `NEWLIST` and `NEWOBJ` needs from the
@@ -876,7 +879,9 @@ impl<B: Backend> Asm<'_, B> {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
                 }
-                op if op.may_collect() || matches!(op, IrOp::OBAR | IrOp::ABAR) => {
+                // A conditional call saves only the registers live at it: a loop invariant
+                // used before it in the body must not sit in a register it clobbers.
+                op if op.may_collect() || matches!(op, IrOp::OBAR | IrOp::ABAR | IrOp::PROF) => {
                     if inloop {
                         self.modset = self.modset.union(B::SCRATCH);
                     }

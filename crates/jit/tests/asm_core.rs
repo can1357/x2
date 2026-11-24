@@ -530,6 +530,7 @@ fn check_with(
         alloc: None,
         room_check: None,
         marks: false,
+        samples: 0,
     };
     let (result, mock) = assemble(&mut assembled_ir, Mock::default(), input)
         .unwrap_or_else(|error| panic!("assembly failed: {error}"));
@@ -1074,6 +1075,7 @@ fn errors_are_reported_not_panicked() {
         alloc: None,
         room_check: None,
         marks: false,
+        samples: 0,
     };
     let error = assemble(&mut ir, Mock::default(), input)
         .map(|_| ())

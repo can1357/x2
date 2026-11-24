@@ -483,6 +483,7 @@ impl Backend for Arm64<'_> {
             IrOp::LREV => reverse_list(cx, ins),
             op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
+            IrOp::PROF => profile(cx, ins),
             op if op.is_call() => {
                 cx.asm_call(r, |cx| publish(cx, r))
             }
@@ -2887,6 +2888,48 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         TMP,
         Addr::Scaled(gpr(call.owner), offset),
     ))
+}
+
+/// `PROF` (`--cpu-prof`): with the sampler's request pending (`POLL_CPU_PROFILE`), calls
+/// [`crate::trace::sample`] for the instruction's site. As in [`barrier`], the cold call saves
+/// and restores the call-clobbered registers in use, so the hot path is a load and a `tbz`.
+fn profile(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let site = cx.input.samples + usize::from(ins.op1) * size_of::<crate::trace::SampleSite>();
+    let live = SCRATCH.minus(cx.free_set());
+    let bytes = (8 * live.len()).next_multiple_of(16);
+    let end = cx.be.e.addr();
+    if bytes != 0 {
+        cx.be.emit(enc::add_imm(
+            AddSub::Add,
+            Width::X,
+            Gpr::SP,
+            Gpr::SP,
+            bytes,
+            false,
+        ))?;
+    }
+    save_restore(cx, live, false)?;
+    let helper: crate::trace::SampleFn = crate::trace::sample;
+    Arm64::call(cx, helper as usize)?;
+    let args = Arm64::ARG_GPR;
+    cx.be.imm(gpr(args[2]), site as u64)?;
+    Arm64::mov(cx, args[1], Arm64::BASE);
+    Arm64::mov(cx, args[0], Arm64::TH);
+    save_restore(cx, live, true)?;
+    if bytes != 0 {
+        cx.be.emit(enc::add_imm(
+            AddSub::Sub,
+            Width::X,
+            Gpr::SP,
+            Gpr::SP,
+            bytes,
+            false,
+        ))?;
+    }
+    let bit = abi::Thread::POLL_CPU_PROFILE.trailing_zeros();
+    cx.be.e.tbz(false, TMP, bit, end).map_err(asm_error)?;
+    cx.be
+        .emit(enc::ldst(IntMem::Ldrh, TMP, Addr::Scaled(TH, TH_POLL)))
 }
 
 /// [`Backend::c_result`]: the C result in `x0`/`d0` read at its width and converted to the

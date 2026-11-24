@@ -773,7 +773,8 @@ impl Machine<'_> {
                 let pending = poll & u64::from(abi::Thread::TRACE_POLL_BITS);
                 return Ok(if pending == 0 { Step::Next } else { Step::Fail });
             }
-            IrOp::NOP | IrOp::LOOP | IrOp::PHI | IrOp::USE | IrOp::RENAME => 0,
+            // (`PROF` samples only in machine code: nothing a trace computes depends on it.)
+            IrOp::NOP | IrOp::LOOP | IrOp::PHI | IrOp::USE | IrOp::RENAME | IrOp::PROF => 0,
             IrOp::BASE => self.config.base,
             IrOp::TH => self.config.th,
             IrOp::KPRI

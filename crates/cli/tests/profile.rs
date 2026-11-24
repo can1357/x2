@@ -6,7 +6,8 @@ mod support;
 use std::process::Command;
 
 /// A loop-free callee gets its own time: frame changes are safepoints for the sampler in the
-/// interpreter and in baseline code (traces inline it, so they are left out).
+/// interpreter and in baseline code, and traces that inline the callee sample at its entry
+/// and return.
 #[test]
 fn cpu_profile_charges_loop_free_callees_their_own_time() {
     let check = r#"
@@ -27,7 +28,7 @@ def main():
 
 main()
 '''
-for tier in (['--jit=off', '--baseline=off'], ['--jit=off', '--baseline=always']):
+for tier in ([], ['--jit=off', '--baseline=off'], ['--jit=off', '--baseline=always']):
     with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run([sys.executable, '-S', *tier, '--cpu-prof', '-c', program],
                                 cwd=tmp, capture_output=True)

@@ -220,6 +220,10 @@ macro_rules! for_each_irop {
             /// key, hash, nonzero mask and layout. Yields the entry index or `-1` on empty;
             /// an equal hash with a different key exits before the instruction.
             92 TPROBE [Load, Ref, Ref, M],
+            /// With the CPU sampler's request pending (`--cpu-prof`), takes its sample at the
+            /// trace's sample site op1 ([`IrBuf::sample_sites`](crate::ir::IrBuf)): a frame
+            /// change of the inlined frames, recorded only while the sampler runs.
+            93 PROF [Store, Lit, No],
         }
     };
 }

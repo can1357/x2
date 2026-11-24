@@ -5,6 +5,7 @@ use core::fmt;
 
 use crate::ir::types::{box_bits, canonical_f64, int_raw};
 use crate::ir::{IrIns, IrOp, IrRef, IrType, REF_BIAS, SnapEntry, SnapShot};
+use crate::trace::SampleSite;
 
 /// Why an IR buffer refused to grow.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -71,6 +72,8 @@ pub struct IrBuf {
     /// Immutable allocation facts keyed by a rooted constant: dict template shape or
     /// instance class capacity. Empty for parsed IR.
     allocation_shapes: Vec<(IrRef, u16)>,
+    /// The sites `PROF` op1 names (`--cpu-prof`); the installed trace keeps them.
+    pub sample_sites: Vec<SampleSite>,
 }
 
 /// The items a range iterator has left, proved in range once in the pre-roll.
@@ -130,6 +133,7 @@ impl IrBuf {
             iter_classes: [0; 2],
             char_table: 0,
             allocation_shapes: Vec::new(),
+            sample_sites: Vec::new(),
         };
         for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
             buf.push_const(IrIns::new(IrOp::KPRI, t, 0, 0), None);
@@ -163,6 +167,7 @@ impl IrBuf {
             iter_classes: [0; 2],
             char_table: 0,
             allocation_shapes: Vec::new(),
+            sample_sites: Vec::new(),
         }
     }
 

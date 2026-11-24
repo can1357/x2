@@ -235,6 +235,7 @@ impl Fixture {
                     exit_stubs: EXIT_STUBS,
                     snapshots: snapshots.clone(),
                     roots: Vec::new(),
+                    samples: Box::default(),
                 })
             })
             .unwrap_or_else(|abort| panic!("install: {}", abort.0))
@@ -289,6 +290,7 @@ impl Fixture {
                     exit_stubs: entry,
                     snapshots: snapshots.clone(),
                     roots: Vec::new(),
+                    samples: Box::default(),
                 })
             })
             .unwrap_or_else(|abort| panic!("install: {}", abort.0))

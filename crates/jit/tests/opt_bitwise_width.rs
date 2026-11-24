@@ -311,6 +311,7 @@ fn xorshift32_eliminates_conv_guards_and_matches_semantics() {
         alloc: None,
         room_check: None,
         marks: true,
+        samples: 0,
     };
     let (arm_asm, _) = assemble(&mut ir_arm, arm_be, input).expect("arm64 assembles");
     let arm_marks: Marks = arm_asm.marks.expect("marks");
@@ -485,6 +486,7 @@ snap 1 ins 0021 pc 1 top 5 depth 0 flags 0 count 0 mcofs 0 [ 2:0010 3:0014 4:001
         alloc: None,
         room_check: None,
         marks: true,
+        samples: 0,
     };
     let mut arm_ir = folded.clone();
     let mut arm_buf = [0_u8; 8192];

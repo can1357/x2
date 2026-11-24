@@ -156,9 +156,9 @@ the exit hook.
 
 - `--cpu-prof`: open `CPU.*.cpuprofile` in Chrome DevTools **Performance**. The profiler
   samples the main VM thread at safepoints: back edges and, while it runs, function entries,
-  returns and yields, so a function without loops gets its own time. Trace code counts at its
-  loops' polls, a function inlined into a trace there too. It does not unwind native calls or
-  sample worker threads; use `samply` with `--jit-perf` for native stacks.
+  returns and yields, so a function without loops gets its own time, inlined into a trace or
+  not. It does not unwind native calls or sample worker threads; use `samply` with
+  `--jit-perf` for native stacks.
 - `--cpu-prof-md`: read `CPU.*.md` for hot functions and their source locations. With both
   CPU flags, JSON and Markdown describe the same samples.
 - `--heap-prof`: `Heap.*.heapprofile` is a V8-format snapshot of the live managed heap, not
@@ -219,7 +219,7 @@ baseline code) its listing notes at the sampled address, read through the run's
 `/tmp/jit-<pid>.dump` and `/tmp/x2-jit-<pid>/`, its source line and the native code it calls (a
 sample below a JIT frame counts at the call instruction its return address follows); the native
 code JIT code calls with its busiest call sites; the program's hottest functions by `--cpu-prof`
-self time, with the lines sampled in them (trace code counts at its loops' polls); the event counts
+self time, with the lines sampled in them; the event counts
 (starts by kind, installs, aborts, fall backs and retirements by reason, flushes, the busiest
 counted exits with the pc, bytecode instruction and source line each resumes at); and the
 `samply load` command that opens the profile. Samples are weighted by thread CPU time, so idle

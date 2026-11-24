@@ -857,7 +857,9 @@ now; a loop that runs past 4056 passes during an import is traced.
   pending (a fast exit block diverted to the handler with its hot count not run down to zero,
   a root loop's `POLL` at its header, or a linked tail's `LinkPoll` at the destination)
   restores, services the poll and counts nowhere (no entry, exit count, hot exit, retirement
-  or modelled slow exit). A fast exit block never diverts for a write barrier a collection
+  or modelled slow exit). Traces recorded under `--cpu-prof` take the sampler's request at
+  their inlined frame changes without leaving at all (`PROF`, jit-ir.md §3.1): the run goes
+  on. A fast exit block never diverts for a write barrier a collection
   armed: it calls the `barrier` helper itself (saving the call-clobbered registers its
   snapshot names) before writing. Neither do
   the slow exits of the Python the poll runs there (finalizers, callbacks, signal handlers,

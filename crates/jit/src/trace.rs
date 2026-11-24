@@ -436,6 +436,36 @@ pub struct TraceSpec {
     pub kind: AnchorKind,
 }
 
+/// Where a `PROF` instruction is in the program (`--cpu-prof`): the frames its recording had
+/// inlined there, innermost first (code and word offset; a caller at its call), and the word
+/// of the loop frame. Its codes stay alive with the trace's inlined functions.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SampleSite {
+    /// The inlined frames, innermost first.
+    pub inlined: Box<[(Gc<Code>, u32)]>,
+    /// The loop frame's word: the instruction, or the call that entered the outermost
+    /// inlined frame.
+    pub root_pc: *const abi::Ins,
+}
+
+/// The signature of [`sample`], which `PROF` calls.
+pub type SampleFn = unsafe extern "C" fn(*mut abi::Thread, *mut Value, *const SampleSite);
+
+/// `PROF` found the CPU sampler's request pending: samples the frames of `site` above the
+/// loop frame at `base` ([`vm::cpu_profile::sample_inlined`]). Called from trace code, which
+/// keeps the registers it needs live around the call.
+///
+/// # Safety
+/// `th` is the running thread, holding the GIL; `base` is the trace's loop frame and `site`
+/// one of the trace's [`Trace::samples`].
+pub unsafe extern "C" fn sample(th: *mut abi::Thread, base: *mut Value, site: *const SampleSite) {
+    // SAFETY: caller contract.
+    unsafe {
+        let site = &*site;
+        vm::cpu_profile::sample_inlined(th, &site.inlined, base, site.root_pc);
+    }
+}
+
 /// What an assembler returns from [`crate::Engine::install_trace`]'s closure: where it put
 /// the trace in the reservation's buffer, and what only exists after register allocation.
 #[derive(Clone, Debug)]
@@ -450,6 +480,9 @@ pub struct Placed {
     pub snapshots: Vec<ExitSnapshot>,
     /// Every heap value the machine code embeds; rooted for the trace's life.
     pub roots: Vec<Value>,
+    /// The sites the code's `PROF` instructions name, by number; the code holds their
+    /// addresses.
+    pub samples: Box<[SampleSite]>,
 }
 
 /// One installed trace.
@@ -477,6 +510,8 @@ pub struct Trace {
     pub exit_counts: Vec<Cell<u32>>,
     /// Heap values the machine code embeds (rooted).
     pub roots: Box<[Value]>,
+    /// The sites its `PROF` instructions sample (`--cpu-prof`); the code holds their addresses.
+    pub samples: Box<[SampleSite]>,
     /// The highest slot extent of any snapshot or inlined frame, relative to the loop BASE:
     /// what an entry checks against the value stack's end.
     pub max_top: Cell<u32>,
@@ -624,6 +659,7 @@ impl Trace {
             side_aborts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             snapshots: placed.snapshots,
             roots: placed.roots.into_boxed_slice(),
+            samples: placed.samples,
             max_top: Cell::new(max_top),
             max_frames: Cell::new(max_frames),
             floor: Cell::new((0, 0)),

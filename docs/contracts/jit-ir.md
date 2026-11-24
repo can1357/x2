@@ -288,6 +288,7 @@ set), **M** guard bit mandatory.
 | 89 | `NEWMETHOD` | ref | ref | A M | obj | exact Python method binding function constant op1 to receiver op2; exits can materialise the wrapper and restore its receiver |
 | 90 | `NEWCOMPACTDICT` | ref | lit | A M | dict | Exact dict with op2 inline values and a frozen key template in op1. Allocation and stores may sink; exits rebuild a fresh dict with the original keys and latest values. |
 | 91 | `NEWBIGINT` | ref | — | A M | obj | Zero-valued inline integer of type op1 (`KOBJ`); `int.low` and `int.high` stores set its value. May sink with its stores. |
+| 93 | `PROF` | lit | — | S | nil | with `POLL_CPU_PROFILE` pending (`--cpu-prof`), samples the frames of site op1 (`IrBuf::sample_sites`: the inlined frames, then the loop frame's word) and goes on in the trace. Recorded only while the sampler runs, at a frame change (`cpu_profile::frame_change`: an inlined `ENTER` charges its caller; a return, `YIELD` and `ITER_NEXT_GEN` the running frame). The backends test the bit and call `trace::sample`, saving the call-clobbered registers live there; a loop with one keeps its invariants out of them, as for `OBAR`/`ABAR`. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads

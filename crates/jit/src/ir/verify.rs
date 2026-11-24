@@ -669,6 +669,12 @@ impl Checker<'_> {
                 self.check_own_snapshot(r)
             }
             IrOp::POLL | IrOp::NOP | IrOp::USE | IrOp::LOOP => nil(),
+            IrOp::PROF => {
+                nil()?;
+                ensure(usize::from(ins.op1) < self.buf.sample_sites.len(), || {
+                    "PROF names no sample site".to_owned()
+                })
+            }
             IrOp::BASE | IrOp::TH => ensure(t == IrType::PTR, || format!("{name} is ptr")),
             IrOp::PHI => {
                 let loop_ref = loop_ref.ok_or_else(|| "PHI without LOOP".to_owned())?;

@@ -7,9 +7,10 @@
 //! dispatch table wraps the [`frame_change`] instructions and the entry anchor (D6,
 //! `dispatch::profiled_entry`), and baseline code compiled meanwhile tests the bit at the
 //! same instructions ([`active`]). Between two of them only one frame runs, so a sample
-//! charges that frame ([`Charge`]) and a function without loops gets its own time. Trace
-//! code still leaves only at its loops' polls; a callee inlined into it counts there. The
-//! `match` driver has no table: it samples at back edges and activations.
+//! charges that frame ([`Charge`]) and a function without loops gets its own time. Traces
+//! recorded meanwhile test it at the same instructions of their inlined frames and sample
+//! those virtual frames without leaving ([`sample_inlined`]). The `match` driver has no
+//! table: it samples at back edges and activations.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
@@ -23,6 +24,7 @@ use objects::Gc;
 use objects::json::write_quoted;
 use objects::string::{self, Str};
 
+use crate::code::Code;
 use crate::remote::Frames;
 use crate::state::VmThread;
 
@@ -127,16 +129,49 @@ pub unsafe fn sample_requested(th: *mut Thread, base: *mut Value, pc: *const Ins
     }
 }
 
+/// Takes the sample the timer asked for in trace code, whose frames above the loop frame are
+/// virtual: `inlined` (innermost first: each frame's code and word offset), then the loop
+/// frame at `base` at `pc` and its callers. Charges the innermost frame.
+///
+/// # Safety
+/// As [`sample_requested`] for the loop frame; the codes are live.
+pub unsafe fn sample_inlined(
+    th: *mut Thread,
+    inlined: &[(Gc<Code>, u32)],
+    base: *mut Value,
+    pc: *const Ins,
+) {
+    // SAFETY: caller contract.
+    unsafe {
+        (*th).clear_poll(Thread::POLL_CPU_PROFILE);
+        let frames = inlined.iter().copied().chain(walk(base, pc));
+        record(&mut *VmThread::from_thread_ptr(th), frames, Charge::Running);
+    }
+}
+
 /// `base` and `pc` describe the currently published instruction boundary under the GIL.
 ///
 /// # Safety
 /// If non-null, the frame, its PC and the chain of callers must be live and consistent.
 pub(crate) unsafe fn sample(vm: &mut VmThread, base: *mut Value, pc: *const Ins, charge: Charge) {
+    // SAFETY: caller contract.
+    record(vm, unsafe { walk(base, pc) }, charge);
+}
+
+/// The frames from `pc` in the frame at `base` outwards: each one's code and word offset.
+///
+/// # Safety
+/// As [`Frames::from_active`]; no collection or user code runs while the walk goes on.
+unsafe fn walk(base: *mut Value, pc: *const Ins) -> impl Iterator<Item = (Gc<Code>, u32)> {
+    // SAFETY: caller contract.
+    unsafe { Frames::from_active(base, pc) }.map(|frame| (frame.function.code(), frame.offset))
+}
+
+/// Records one sample of `frames` (innermost first), charging `charge`'s frame.
+fn record(vm: &mut VmThread, frames: impl Iterator<Item = (Gc<Code>, u32)>, charge: Charge) {
     // SAFETY: the VM owns the GIL; the sampler slot is disjoint from the VM context.
     let Some(sampler) = (unsafe { &mut (*vm.thread_state()).cpu_sampler }) else { return };
     let at = sampler.clock.micros();
-    // SAFETY: caller contract; no collection or user code runs in the frame walk.
-    let frames = unsafe { Frames::from_active(base, pc) };
     sampler.capture(at, frames, charge);
     if sampler.profile.samples.is_empty() {
         vm.rt.th.request_poll(Thread::POLL_CPU_PROFILE);
@@ -333,16 +368,15 @@ impl Sampler {
         id
     }
 
-    fn capture(&mut self, at: u64, frames: Frames, charge: Charge) {
+    fn capture(&mut self, at: u64, frames: impl Iterator<Item = (Gc<Code>, u32)>, charge: Charge) {
         self.stack.clear();
         let mut leaf_line = 0;
         let mut frames = frames.peekable();
         let entered = if charge == Charge::Caller { frames.next() } else { None };
         let entered = entered.filter(|_| frames.peek().is_none());
-        for frame in entered.into_iter().chain(frames) {
-            let code = frame.function.code();
+        for (code, offset) in entered.into_iter().chain(frames) {
             if self.stack.is_empty() {
-                leaf_line = code.location(frame.offset).line;
+                leaf_line = code.location(offset).line;
             }
             let function = Function {
                 name: self.intern(code.qualname()),

@@ -192,6 +192,7 @@ impl Machine {
                 alloc: None,
                 room_check: None,
                 marks: false,
+                samples: 0,
             };
             let (assembled, exit_stubs) =
                 x64::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
@@ -202,6 +203,7 @@ impl Machine {
                 exit_stubs,
                 snapshots: assembled.snapshots,
                 roots: assembled.roots,
+                samples: Box::default(),
             })
         })
     }
@@ -473,6 +475,7 @@ fn register_pressure_spills_and_exits_read_the_slots() {
         alloc: None,
         room_check: None,
         marks: false,
+        samples: 0,
     };
     x64::assemble_into(&mut ir, &mut buffer, 0x1000_0000, 1, input).expect("assembles");
     assert!(

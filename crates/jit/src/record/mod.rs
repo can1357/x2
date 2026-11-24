@@ -65,6 +65,7 @@ use gc::Roots;
 use objects::Gc;
 use vm::VmThread;
 use vm::code::Code;
+use vm::cpu_profile::Charge;
 use vm::function::Function;
 use vm::generator::{AnyGen, GenKind, GenState, INFO_FEED_RESUMER};
 use vm::jit_api::{AnchorKind, JSTITCH, JitEngine, RecordSink, is_anchor};
@@ -74,7 +75,8 @@ use vm::state::{JIT_DUMP_IR, JIT_DUMP_TRACE};
 use crate::engine::{Engine, Knobs, Options, TraceCompiler, TraceStart};
 use crate::ir::ops::{SLOAD_PARENT, SLOAD_TYPECHECK, XLOAD_VALUE, XLOAD_WIDTH};
 use crate::ir::{
-    Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, SNAP_SYNC, SnapEntry, dump, verify,
+    Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, REF_BIAS, SNAP_SYNC, SnapEntry, dump,
+    verify,
 };
 use crate::opt::loop_::{self, LoopError};
 use crate::opt::mem::Mem;
@@ -82,6 +84,7 @@ use crate::opt::{Folded, Opt};
 use crate::opt::{dce, narrow, pair, sink};
 
 pub use crate::trace::Abort;
+use crate::trace::SampleSite;
 pub(crate) use divisor::refuse as refuse_divisor;
 
 /// The result of a recording step: an [`Abort`] stops the recording.
@@ -806,6 +809,9 @@ pub struct Recorder {
     callee: Option<String>,
     /// Word offset of the previous instruction of the loop frame.
     last: Option<u32>,
+    /// Whether the CPU sampler runs (`--cpu-prof`): each frame change gets a `PROF`
+    /// ([`Self::profile_point`]).
+    profiled: bool,
     /// Heap values the IR embeds, shared with [`TraceRecorder`]'s live roots: the collector
     /// reports them while the recorder itself is borrowed (a collection inside `before` or
     /// `after`).
@@ -1021,6 +1027,7 @@ impl Recorder {
             callg_ops: describe.then(Vec::new),
             callee: None,
             last: None,
+            profiled: vm::cpu_profile::active(),
             roots: Rc::new(RefCell::new(vec![code.value(&vm.rt)])),
             // SAFETY: the loop frame is live and has `framesize` slots.
             entry_slots: unsafe { frame_slots(start.base, code.framesize()) },
@@ -4066,6 +4073,39 @@ impl Recorder {
         generic::after(self, &insn, self.code.at(offset), self.frame_base)
     }
 
+    /// `PROF` at a frame change at word `pc` of the innermost frame (`--cpu-prof`): its site
+    /// lists the frames the sample charges, the innermost's caller at its call for an inlined
+    /// `ENTER` ([`Charge::Caller`]), then the loop frame's word.
+    fn profile_point(&mut self, pc: u32, charge: Charge) -> RecResult<()> {
+        let mut frames = Vec::with_capacity(self.frames.len() + 1);
+        frames.push((self.code, pc));
+        for frame in self.frames.iter().rev() {
+            // A call's last word lies in the call; a generator's consumer resumes at its `ITER_NEXT`.
+            let at = if frame.generator.is_some() {
+                frame.ret_pc
+            } else {
+                frame.ret_pc - 1
+            };
+            frames.push((frame.caller_code, at));
+        }
+        if charge == Charge::Caller && frames.len() > 1 {
+            frames.remove(0);
+        }
+        let Some((root, root_pc)) = frames.pop() else {
+            return Ok(());
+        };
+        let site = u16::try_from(self.ir.sample_sites.len())
+            .ok()
+            .filter(|&site| site < REF_BIAS)
+            .ok_or(Abort("too many sample sites"))?;
+        self.ir.sample_sites.push(SampleSite {
+            inlined: frames.into_boxed_slice(),
+            root_pc: root.at(root_pc),
+        });
+        self.emit(IrOp::PROF, IrType::NIL, site, 0)?;
+        Ok(())
+    }
+
     /// Records `insn` before it runs.
     fn record(&mut self, insn: &Insn) -> RecResult<()> {
         if self
@@ -4074,6 +4114,11 @@ impl Recorder {
             .is_some_and(|elided| !elided.unobserving(insn))
         {
             return Err(Abort("elided exception observed"));
+        }
+        if self.profiled
+            && let Some(charge) = vm::cpu_profile::frame_change(insn.form)
+        {
+            self.profile_point(insn.pc, charge)?;
         }
         let byte = insn.op as u8;
         if fill::record(self, insn)? {

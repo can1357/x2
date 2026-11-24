@@ -417,6 +417,7 @@ impl Backend for X64<'_> {
             IrOp::LREV => reverse_list(cx, ins),
             op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
+            IrOp::PROF => profile(cx, ins),
             op if op.is_call() => cx.asm_call(r, |cx| {
                 publish(cx, r);
                 Ok(())
@@ -3047,6 +3048,35 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     cx.be.e.jcc(Cond::E, end).map_err(asm_error)?;
     let gc = Mem::base(gpr(call.owner), Field::HdrGc.offset() as i32);
     cx.be.e.test_mi8(gc, 1);
+    Ok(())
+}
+
+/// `PROF` (`--cpu-prof`): with the sampler's request pending (`POLL_CPU_PROFILE`), calls
+/// [`crate::trace::sample`] for the instruction's site. As in [`barrier`], the cold call saves
+/// and restores the call-clobbered registers in use, so the hot path is a `test` and a branch.
+fn profile(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let site = cx.input.samples + usize::from(ins.op1) * size_of::<crate::trace::SampleSite>();
+    let live: Vec<Reg> = X64::SCRATCH.minus(cx.free_set()).iter().collect();
+    let bytes = i32::try_from((8 * live.len()).next_multiple_of(16))
+        .map_err(|_| AsmError::BadIr("profile save area"))?;
+    let end = cx.be.e.addr();
+    if bytes != 0 {
+        cx.be.e.alu_ri(Alu::Add, Width::W64, SP, bytes);
+    }
+    save_restore(cx, &live, false);
+    let helper: crate::trace::SampleFn = crate::trace::sample;
+    X64::call(cx, helper as usize)?;
+    let args = X64::ARG_GPR;
+    cx.be.e.load_imm(gpr(args[2]), site as u64, false);
+    X64::mov(cx, args[1], X64::BASE);
+    X64::mov(cx, args[0], X64::TH);
+    save_restore(cx, &live, true);
+    if bytes != 0 {
+        cx.be.e.alu_ri(Alu::Sub, Width::W64, SP, bytes);
+    }
+    cx.be.e.jcc(Cond::E, end).map_err(asm_error)?;
+    let mask = abi::Thread::POLL_CPU_PROFILE as i32;
+    cx.be.e.test_mi(Width::W32, Mem::base(TH, TH_POLL), mask);
     Ok(())
 }
 

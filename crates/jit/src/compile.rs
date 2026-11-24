@@ -344,6 +344,7 @@ impl Compiler {
             alloc: engine.alloc_fast(),
             room_check,
             marks: engine.wants_listings(),
+            samples: 0,
         };
         let mut loops = false;
         // The loop's first instruction, from the entry (`None` without `LOOP`).
@@ -652,6 +653,12 @@ fn assemble(
     // Assembly writes registers and RENAMEs into the IR: every attempt starts from the
     // recorded IR.
     let mut ir = ir.clone();
+    // The code holds the sites' addresses: the trace keeps this very allocation.
+    let samples: Box<[_]> = ir.sample_sites.clone().into_boxed_slice();
+    let input = Input {
+        samples: samples.as_ptr().addr(),
+        ..input
+    };
     let (assembled, exit_stubs) =
         assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input).map_err(abort_of)?;
     let knobs = engine.options().knobs;
@@ -778,6 +785,7 @@ fn assemble(
         exit_stubs: stubs - start,
         snapshots: assembled.snapshots,
         roots: all_roots,
+        samples,
     };
     let loop_at = assembled.loop_start.map(|at| at - assembled.start);
     Ok((placed, loop_at, listing))

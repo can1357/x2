@@ -82,6 +82,7 @@ fn raw_shifts_select_bmi2_and_sparse_alloc_does_not_require_bmi1() {
             }),
             room_check: None,
             marks: true,
+            samples: 0,
         };
         let (assembled, _) = assemble(&mut ir, backend, input).expect("assembles");
         let marks = assembled.marks.expect("instruction ranges");
