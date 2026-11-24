@@ -6,14 +6,14 @@ use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::json::{self, KEY_SLOTS, Text};
 use objects::tuple::{self, Tuple};
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt};
+use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, mro};
 use xutf::{Utf16, Utf32, transcoded_len, unit_offset};
 
 use super::collections::{is_map, is_set};
 use super::ops_helpers::{get_prop, lookup_array_index, set_index};
 use super::{
-    add_natives, arg, int_value, is_callable, js_to_number, js_to_string, name, new_str,
-    number_value, own_keys, syntax_error, type_error,
+    JS_SYNTAX_ERROR_TYPE, add_natives, arg, int_value, is_callable, js_to_number, js_to_string, name,
+    new_str, number_value, own_keys, syntax_error, type_error, type_rt,
 };
 use crate::registry::StateKey;
 use crate::state::VmThread;
@@ -844,6 +844,19 @@ const WHOLE: i64 = 0;
 const PARTIAL: i64 = 1;
 const MALFORMED: i64 = 2;
 
+/// Clears a pending `SyntaxError` ([`syntax_error`]'s, the scanner's only failure besides
+/// running out of memory) and returns true; leaves anything else pending.
+fn catch_syntax_error(rt: &mut Rt) -> bool {
+    let Some(syntax) = type_rt(rt, &JS_SYNTAX_ERROR_TYPE) else {
+        return rt.catch(Exc::SyntaxError);
+    };
+    let matched = rt.exception_class().is_some_and(|class| mro::is_subtype(class, syntax));
+    if matched {
+        rt.clear_exception();
+    }
+    matched
+}
+
 /// `internal:jsonl`, the scanner behind `Bun.JSONL` (`lib/ts/internal/bun/jsonl.ts`).
 pub(super) fn jsonl_module(vm: &mut VmThread) -> PyResult<Value> {
     let cached = vm.state(&JSONL_MODULE);
@@ -901,7 +914,7 @@ fn parse_chunk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                     read = parser.at;
                 }
                 Err(raised) => {
-                    if !rt.catch(Exc::SyntaxError) {
+                    if !catch_syntax_error(rt) {
                         return Err(raised);
                     }
                     break if parser.at >= end { PARTIAL } else { MALFORMED };

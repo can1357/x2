@@ -312,8 +312,9 @@ milestones below are ordered by omp's use. The namespace is done only after the 
 
 The CLI version gate uses `Bun.semver.order`; both `order` and `satisfies` are available
 through `Bun.semver` and the named `bun` export. Configuration readers also have `JSONC`,
-`YAML` and `TOML`. TOML date/time values use Python's date/time types, not JS Temporal.
-These exports do not mark the `bun` namespace complete.
+`YAML` and `TOML`, and session logs `JSONL` (`parse`, `parseChunk`). TOML date/time values use
+Python's date/time types, not JS Temporal. These exports do not mark the `bun` namespace
+complete.
 
 `Bun.hash` and `Bun.hash.wyhash` share a seeded native Wyhash implementation with the
 test runner. The offline package cache uses a different, older Wyhash algorithm; the two

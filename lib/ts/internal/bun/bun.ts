@@ -25,6 +25,7 @@ import { deepEquals } from "internal:bun/equals";
 import { file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { Glob } from "internal:bun/glob";
 import { hash } from "internal:bun/hash";
+import { JSONL } from "internal:bun/jsonl";
 import { YAML } from "internal:bun/yaml";
 import { plugin } from "internal:bun/plugin";
 import { semver } from "internal:bun/semver";
@@ -162,7 +163,7 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { $, CryptoHasher, deepEquals, file, Glob, hash, plugin, randomUUIDv7, resolveSync, semver, serve, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
+export { $, CryptoHasher, deepEquals, file, Glob, hash, JSONL, plugin, randomUUIDv7, resolveSync, semver, serve, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
@@ -182,6 +183,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
 	["JSONC", value(true, true, JSONC)],
+	["JSONL", value(true, true, JSONL)],
 	[
 		"main",
 		{
