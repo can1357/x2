@@ -75,6 +75,8 @@ pub struct Program<'a> {
     pub is_module: bool,
     /// Whether the outermost statement list had an export, even if it was erased.
     pub has_export: bool,
+    /// Callable source needs JavaScript emission instead of the original TS/JSX text.
+    pub lower_callable_source: bool,
 }
 
 /// An advisory type taken from a simple `TypeScript` annotation.

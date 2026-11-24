@@ -627,6 +627,7 @@ impl<'a> Cx<'a> {
                 let class = ClassRef {
                     span: decl.span,
                     name: &decl.name,
+                    source_name: Some(decl.name),
                     super_class: decl.super_class.as_deref(),
                     members: &decl.members,
                 };
@@ -1673,6 +1674,7 @@ impl<'a> Cx<'a> {
                     ClassRef {
                         span: class.span,
                         name,
+                        source_name: class.name,
                         super_class: class.super_class.as_deref(),
                         members: &class.members,
                     },

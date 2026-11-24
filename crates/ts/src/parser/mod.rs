@@ -92,6 +92,7 @@ pub(crate) fn parse_source<'a>(
         body: body.into_bump_slice(),
         is_module: mode == Mode::Module,
         has_export: parser.has_export,
+        lower_callable_source: dialect == Dialect::TypeScript || parser.jsx.is_some_and(|jsx| jsx.parsed_element),
     })
 }
 

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::ast::*;
+use crate::codegen::{Body, FunctionHead};
 use crate::{CompileError, Dialect, JsxOptions, Mode, ParseScratch, parser, scope};
 
 mod expr;
@@ -19,11 +20,8 @@ pub fn transform(source: &str, dialect: Dialect, jsx: Option<&JsxOptions>) -> Re
     let mut attributes = Vec::new();
     let program = parser::parse_source(source, &arena, Mode::Module, dialect, jsx, Some(&mut attributes))?;
     let table = scope::analyze(&program, Mode::Module)?;
-    let mut printer = Printer {
-        out: String::with_capacity(source.len()), source, table: &table,
-        prefix: String::new(), objects: HashSet::new(), exported_objects: HashSet::new(),
-        super_init: None, attributes,
-    };
+    let mut printer = Printer::new(source, &table, source.len());
+    printer.attributes = attributes;
     printer.stmts(program.body);
     Ok(printer.out)
 }
@@ -38,6 +36,42 @@ struct Printer<'a> {
     exported_objects: HashSet<scope::BindingId>,
     super_init: Option<u32>,
     attributes: Vec<Span>,
+}
+
+/// Emits executable JS for the implicit `Function.prototype.toString()` source of a TS/JSX unit.
+pub(crate) fn callable_source(source: &str, size: usize, table: &scope::ScopeTable, func: scope::FuncId, body: Body<'_>) -> Box<str> {
+    let mut p = Printer::new(source, table, size);
+    let scope = &table.funcs[func];
+    match body {
+        Body::Function { head, params, body } => match head {
+            FunctionHead::Function(name) => p.function(name, params, body, scope.is_async, scope.is_generator),
+            FunctionHead::Method(key, kind) => p.method(key, kind, scope.is_async, scope.is_generator, params, body),
+            FunctionHead::Arrow => p.arrow(params, &ArrowBody::Block(body), scope.is_async),
+        },
+        Body::Arrow { params, body } => p.arrow(params, &ArrowBody::Expr(body), scope.is_async),
+        Body::Ctor { class, .. } => p.class(class.source_name, class.super_class, class.members),
+        _ => unreachable!("only callable units have source"),
+    }
+    p.out.into_boxed_str()
+}
+
+impl<'a> Printer<'a> {
+    fn new(source: &'a str, table: &'a scope::ScopeTable<'a>, size: usize) -> Self {
+        Self {
+            out: String::with_capacity(size), source, table, attributes: Vec::new(),
+            prefix: String::new(), objects: HashSet::new(), exported_objects: HashSet::new(), super_init: None,
+        }
+    }
+
+    fn arrow(&mut self, params: &[Param<'_>], body: &ArrowBody<'_>, is_async: bool) {
+        if is_async { self.put("async "); }
+        self.params(params);
+        self.put(" => ");
+        match body {
+            ArrowBody::Block(stmts) => self.block(stmts),
+            ArrowBody::Expr(e) => self.expr(e),
+        }
+    }
 }
 
 impl Printer<'_> {

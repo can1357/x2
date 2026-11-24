@@ -74,6 +74,7 @@ pub(super) struct JsxState<'a> {
     options: JsxOptions,
     /// The lexer's [`crate::lexer::Lexed::jsx_failures`].
     failures: HashMap<u32, CompileError>,
+    pub(super) parsed_element: bool,
     /// Which of [`Import::ALL`] some element used.
     used: [bool; Import::ALL.len()],
     /// The next unused synthetic `span.start` (past the end of the source).
@@ -93,6 +94,7 @@ impl<'a> JsxState<'a> {
             arena,
             options,
             failures,
+            parsed_element: false,
             used: [false; Import::ALL.len()],
             next_span: source_len.saturating_add(1),
         }
@@ -347,6 +349,7 @@ impl<'a> Parser<'a> {
     /// Parses the JSX element or fragment at its [`TokenKind::JsxTagStart`] and lowers it.
     pub(super) fn parse_jsx_element(&mut self) -> PResult<Expr<'a>> {
         let start = self.expect(&TokenKind::JsxTagStart)?;
+        self.jsx.as_mut().expect("parsing JSX").parsed_element = true;
         let tag = if self.at(&TokenKind::Gt) {
             None
         } else {

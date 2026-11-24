@@ -35,7 +35,7 @@ use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int
 use frontend::ast::PyStr;
 use frontend::hash::FastMap;
 
-use crate::ast::{ClassMember, Expr, Param, Program, Span, Stmt};
+use crate::ast::{ClassMember, Expr, MethodKind, Param, Program, PropKey, Span, Stmt};
 use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ScopeTable};
 use crate::{CompileError, Mode};
 
@@ -81,6 +81,7 @@ fn compile_with(
         t: table,
         source,
         filename,
+        lower_callable_source: program.lower_callable_source,
         commonjs,
         esm,
         units: Vec::new(),
@@ -139,10 +140,20 @@ pub(crate) struct ClassRef<'a> {
     pub span: Span,
     /// The class name (`""` for an anonymous class without a name hint).
     pub name: &'a str,
+    /// The explicitly declared name, absent for an anonymous class expression.
+    pub source_name: Option<&'a str>,
     /// The `extends` expression.
     pub super_class: Option<&'a Expr<'a>>,
     /// The members in source order.
     pub members: &'a [ClassMember<'a>],
+}
+
+/// Source spelling of a callable with a block body, before its runtime name is inferred.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FunctionHead<'a> {
+    Function(Option<&'a str>),
+    Method(&'a PropKey<'a>, MethodKind),
+    Arrow,
 }
 
 /// What a code unit's body is.
@@ -152,6 +163,7 @@ pub(crate) enum Body<'a> {
     Module(&'a [Stmt<'a>]),
     /// A function with a statement body.
     Function {
+        head: FunctionHead<'a>,
         /// The formal parameters.
         params: &'a [Param<'a>],
         /// The statements.
@@ -269,6 +281,7 @@ pub(crate) struct Cx<'a> {
     pub t: &'a ScopeTable<'a>,
     /// The source text the program was parsed from (function source for `toString`).
     pub source: &'a str,
+    pub lower_callable_source: bool,
     /// `co_filename`.
     pub filename: &'a str,
     /// Whether the module is a CommonJS module ([`compile_analyzed`]).
@@ -903,7 +916,7 @@ impl<'a> Cx<'a> {
             slot_names,
             docstring: None,
             js_length: js_length(body),
-            js_source: self.js_source(body, span),
+            js_source: self.js_source(func, body, span),
         };
         self.scratch.finish(emit, meta)
     }
@@ -912,7 +925,7 @@ impl<'a> Cx<'a> {
     /// `span`: a function's or arrow's own text as parsed, a constructor's class text;
     /// `None` for module, class body, static initializer and namespace code and for
     /// synthetic units without source (an empty `span`, like eval code's).
-    fn js_source(&self, body: Body<'a>, span: Span) -> Option<Box<str>> {
+    fn js_source(&self, func: FuncId, body: Body<'a>, span: Span) -> Option<Box<str>> {
         let span = match body {
             Body::Function { .. } | Body::Arrow { .. } => span,
             Body::Ctor { class, .. } => class.span,
@@ -920,10 +933,12 @@ impl<'a> Cx<'a> {
                 return None;
             }
         };
-        self.source
-            .get(span.start as usize..span.end as usize)
-            .filter(|text| !text.is_empty())
-            .map(Into::into)
+        let raw = self.source.get(span.start as usize..span.end as usize).filter(|text| !text.is_empty())?;
+        Some(if self.lower_callable_source {
+            crate::emit_js::callable_source(self.source, raw.len(), self.t, func, body)
+        } else {
+            raw.into()
+        })
     }
 
     /// `ENTER`, the function-scope cells, `RESUME`.
@@ -974,7 +989,7 @@ impl<'a> Cx<'a> {
                 self.module_imports(stmts);
                 self.stmts(stmts);
             }
-            Body::Function { params, body } => {
+            Body::Function { params, body, .. } => {
                 self.bind_new_target(func);
                 self.function_entry(func, params);
                 self.hoist_functions(body);

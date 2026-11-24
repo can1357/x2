@@ -103,8 +103,7 @@ impl Printer<'_> {
             Expr::New { callee, args, .. } => { self.put("new ("); self.expr(callee); self.put(")"); self.args(args); }
             Expr::FuncExpr(f) => { self.put("("); self.function(f.name,f.params,f.body,f.is_async,f.is_generator); self.put(")"); }
             Expr::Arrow { params, body, is_async, .. } => {
-                self.put("("); if *is_async { self.put("async "); } self.params(params); self.put(" => ");
-                match body { ArrowBody::Block(stmts) => self.block(stmts), ArrowBody::Expr(e) => self.expr(e) } self.put(")");
+                self.put("("); self.arrow(params, body, *is_async); self.put(")");
             }
             Expr::ClassExpr(c) => { self.put("("); self.class(c.name,c.super_class,c.members); self.put(")"); }
             Expr::Sequence(exprs,_) => { self.put("("); for (i,e) in exprs.iter().enumerate() { self.comma(i); self.expr(e); } self.put(")"); }

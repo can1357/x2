@@ -78,6 +78,7 @@ pub(crate) fn compile_eval_unit(
         t: table,
         source,
         filename,
+        lower_callable_source: false,
         commonjs: false,
         esm: false,
         units: Vec::new(),
@@ -88,7 +89,7 @@ pub(crate) fn compile_eval_unit(
     let unit = cx.compile_unit(
         func,
         "<eval>",
-        Body::Function { params: &[], body },
+        Body::Function { head: super::FunctionHead::Function(None), params: &[], body },
         Span::new(0, 0, 1, 1),
     );
     match cx.error {

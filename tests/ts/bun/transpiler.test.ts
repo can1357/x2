@@ -23,6 +23,14 @@ test("TSX lowers component, props and children to executable factory calls", () 
 	expect(new Function("h", js)((tag: string, props: {title: number}, child: number) => [tag, props.title, child])).toEqual(["span", 5, 4]);
 });
 
+test("TypeScript callables can be serialized and executed as JavaScript", () => {
+	function first<T>(values: readonly T[]): T { return values[0]!; }
+	const inc = (n: number): number => n + 1;
+	const tools = { twice(n: number): number { return n * 2; } };
+	const run = new Function("values", `return (${inc})((${first})(values)) + ({${tools.twice}}).twice(3)`);
+	expect(run([4])).toBe(11);
+});
+
 test("syntax errors are reported instead of returning the input", () => {
 	const ts = new Bun.Transpiler({ loader: "ts" });
 	expect(() => ts.transformSync("const value: number = ;")).toThrow();

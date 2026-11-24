@@ -27,7 +27,7 @@ use compiler::opflags::{JS_BR_CMP_SEQ, JsPrivateOp, RAISE_EXC, RAISE_JS, SUPER_T
 use compiler::{Constant, Intrinsic};
 
 use super::expr::{Item, Key, prop_name, static_key};
-use super::{Body, Callee, ClassRef, Cx, Storage};
+use super::{Body, Callee, ClassRef, Cx, FunctionHead, Storage};
 use crate::ast::{
     CallArg, ClassExpr, ClassMember, Expr, MemberProp, MethodKind, Param, PropKey, Span, Stmt,
 };
@@ -39,6 +39,7 @@ impl<'a> Cx<'a> {
         let class = ClassRef {
             span: class.span,
             name: class.name.as_deref().unwrap_or(name),
+            source_name: class.name,
             super_class: class.super_class.as_deref(),
             members: &class.members,
         };
@@ -181,7 +182,7 @@ impl<'a> Cx<'a> {
                 };
                 let value = self.alloc();
                 let func = t.func_of[&span.start];
-                self.make_function(func, &label, Body::Function { params, body }, value, *span);
+                self.make_function(func, &label, Body::Function { head: FunctionHead::Method(key, *kind), params, body }, value, *span);
                 self.store_binding(info.private_fns[&span.start], value);
                 self.free_reg(value);
                 continue;
@@ -191,7 +192,7 @@ impl<'a> Cx<'a> {
                 let func = t.func_of[&span.start];
                 let value = self.alloc();
                 let label = name.as_deref().unwrap_or("<computed>");
-                self.make_function(func, label, Body::Function { params, body }, value, *span);
+                self.make_function(func, label, Body::Function { head: FunctionHead::Method(key, *kind), params, body }, value, *span);
                 if *is_static {
                     self.wrap_static(func, value);
                 }
@@ -215,14 +216,14 @@ impl<'a> Cx<'a> {
             for (slot, accessor, prefix) in [(pair, getter, "get"), (pair.offset(1), setter, "set")] {
                 match accessor {
                     Some(ClassMember::Method {
-                        params, body, span, ..
+                        params, body, span, key, kind, ..
                     }) => {
                         let func = t.func_of[&span.start];
                         let label = match &name {
                             Some(name) => format!("{prefix} {name}"),
                             None => "<computed>".into(),
                         };
-                        self.make_function(func, &label, Body::Function { params, body }, slot, *span);
+                        self.make_function(func, &label, Body::Function { head: FunctionHead::Method(key, *kind), params, body }, slot, *span);
                     }
                     _ => {
                         self.e().ad(Op::LOAD_NONE, slot, ());

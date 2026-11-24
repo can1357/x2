@@ -18,7 +18,7 @@ use compiler::opflags::{
 use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic};
 use frontend::hash::FastMap;
 
-use super::{Body, Callee, Cx, Storage, Val, number_constant, number_key};
+use super::{Body, Callee, Cx, FunctionHead, Storage, Val, number_constant, number_key};
 use crate::ast::{
     ArrayElem, ArrayPatElem, ArrowBody, AssignOp, AssignTarget, BinaryOp, CallArg, Expr,
     FuncExpr, LogicalOp, MemberProp, MethodKind, ObjectProp, Param, Pattern, PropKey, Span,
@@ -1722,11 +1722,11 @@ impl<'a> Cx<'a> {
     }
 
     fn object_method_to(&mut self, prop: &'a ObjectProp<'a>, name: &str, dst: Reg) {
-        let ObjectProp::Method { params, body, span, .. } = prop else {
+        let ObjectProp::Method { key, kind, params, body, span, .. } = prop else {
             unreachable!("object method has a function body");
         };
         let func = self.t.func_of[&span.start];
-        self.make_function(func, name, Body::Function { params, body }, dst, *span);
+        self.make_function(func, name, Body::Function { head: FunctionHead::Method(key, *kind), params, body }, dst, *span);
     }
 
     /// Evaluates the computed key (including conversion) before evaluating the property value.
@@ -2246,6 +2246,7 @@ impl<'a> Cx<'a> {
             id,
             name,
             Body::Function {
+                head: FunctionHead::Function(func.name),
                 params: &func.params,
                 body: &func.body,
             },
@@ -2267,7 +2268,7 @@ impl<'a> Cx<'a> {
         let id = self.t.func_of[&span.start];
         let body = match body {
             ArrowBody::Expr(expr) => Body::Arrow { params, body: expr },
-            ArrowBody::Block(stmts) => Body::Function { params, body: stmts },
+            ArrowBody::Block(stmts) => Body::Function { head: FunctionHead::Arrow, params, body: stmts },
         };
         self.make_function(id, name, body, dst, *span);
     }
@@ -2276,13 +2277,14 @@ impl<'a> Cx<'a> {
     pub(crate) fn func_decl_value(
         &mut self,
         span: Span,
-        name: &str,
+        name: &'a str,
         params: &'a [Param<'a>],
         body: &'a [Stmt<'a>],
         dst: Reg,
     ) {
         let id = self.t.func_of[&span.start];
-        self.make_function(id, name, Body::Function { params, body }, dst, span);
+        let head = FunctionHead::Function((name != "default").then_some(name));
+        self.make_function(id, name, Body::Function { head, params, body }, dst, span);
     }
 
     // ── suspension ─────────────────────────────────────────────────────────────
