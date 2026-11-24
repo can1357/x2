@@ -1771,14 +1771,12 @@ impl<'a> Cx<'a> {
         // A property initializer can still read the old value of `dst` or throw.
         let object = self.alloc();
         self.static_object_to(plan, object);
-        let mut exotic = false;
         for prop in &props[leading..] {
             match prop {
                 ObjectProp::KeyValue { value, .. } if prop.proto_setter_span().is_some() => {
                     let proto = self.expr(value);
                     self.call_with(Callee::Intrinsic(Intrinsic::JsObjectWithProto), &[object, proto.reg], object);
                     self.free(proto);
-                    exotic = true;
                 }
                 ObjectProp::Spread(expr, _) => {
                     let source = self.expr(expr);
@@ -1786,7 +1784,7 @@ impl<'a> Cx<'a> {
                     self.free(source);
                 }
                 ObjectProp::KeyValue { key, .. } | ObjectProp::Method { key, .. } => {
-                    exotic = self.object_property(object, key, prop, exotic);
+                    self.object_property(object, key, prop);
                 }
             }
         }
@@ -1803,7 +1801,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Evaluates the computed key (including conversion) before evaluating the property value.
-    fn object_property(&mut self, object: Reg, key: &'a PropKey<'a>, prop: &'a ObjectProp<'a>, exotic: bool) -> bool {
+    fn object_property(&mut self, object: Reg, key: &'a PropKey<'a>, prop: &'a ObjectProp<'a>) {
         let name = static_key(key);
         let computed = if let PropKey::Computed(expr) = key {
             let key = self.alloc();
@@ -1847,32 +1845,31 @@ impl<'a> Cx<'a> {
             }
             ObjectProp::Spread(_, _) => unreachable!("object property has a key"),
         };
-        if exotic || kind != 0 {
-            let args = self.regs().reserve(2);
-            let key = match computed {
-                Some(key) => key,
-                None => {
-                    self.load_str(args, name.as_deref().unwrap_or_default());
-                    args
-                }
-            };
-            self.load_int(args.offset(1), kind);
-            self.call_with(
-                Callee::Intrinsic(Intrinsic::JsObjectDefine),
-                &[object, key, value, args.offset(1)],
-                object,
-            );
-            self.regs().release_to(args);
-        } else if let Some(key) = computed {
-            self.set_elem(value, object, key);
-        } else if let Some(name) = name {
-            self.set_prop(value, object, &name);
-        }
+        // An object literal property is `CreateDataPropertyOrThrow`: the own data property is
+        // defined without consulting the prototype chain, so an inherited setter (Annex B's
+        // `Object.prototype.__proto__`, or one a script installed) never runs. The plain
+        // prefix went through `static_object_to`; every property reaching here (a computed
+        // key, one after a spread or a `__proto__` setter, a method or an accessor) is
+        // defined the same way.
+        let args = self.regs().reserve(2);
+        let key = match computed {
+            Some(key) => key,
+            None => {
+                self.load_str(args, name.as_deref().unwrap_or_default());
+                args
+            }
+        };
+        self.load_int(args.offset(1), kind);
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsObjectDefine),
+            &[object, key, value, args.offset(1)],
+            object,
+        );
+        self.regs().release_to(args);
         self.free_reg(value);
         if let Some(key) = computed {
             self.free_reg(key);
         }
-        exotic || kind & 3 != 0
     }
 
     fn template_to(&mut self, quasis: &'a [TemplateChunk<'a>], exprs: &'a [Expr<'a>], dst: Reg) {
