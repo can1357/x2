@@ -1,4 +1,7 @@
-//! The arm64 trampolines (AAPCS64; the caller lays out Apple's packed stack arguments).
+//! The arm64 trampolines (AAPCS64 on Linux and Windows; on Apple the caller lays out the
+//! packed stack arguments). x18 is the platform register on Windows and is never touched:
+//! the stubs use x9/x16/x17 and `x2_ffi_call` saves x19, each scratch or saved under every
+//! arm64 ABI.
 
 use core::arch::naked_asm;
 

@@ -28,7 +28,7 @@ pub(crate) mod commonjs;
 mod control;
 mod date;
 mod dynamic_source;
-#[cfg(all(unix, not(target_os = "emscripten")))]
+#[cfg(not(target_os = "emscripten"))]
 mod ffi;
 pub(crate) mod function_base;
 mod fs_native;
@@ -1549,7 +1549,7 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:serialize" {
         return serialize::module(vm_of(rt));
     }
-    #[cfg(all(unix, not(target_os = "emscripten")))]
+    #[cfg(not(target_os = "emscripten"))]
     if spec == "internal:ffi" {
         return ffi::module(vm_of(rt));
     }

@@ -9,11 +9,14 @@
 //!   calls `handler(context, frame)` and copies the result bits into both ABI return registers.
 //!
 //! Arguments follow the platform's C convention: integers, booleans and pointers in the next
-//! general register (x0–x7; rdi, rsi, rdx, rcx, r8, r9), `f32`/`f64` in the next vector
-//! register (v0–v7; xmm0–xmm7), each class counted on its own; the rest on the stack in
-//! argument order, in 8-byte slots except on Apple arm64, which packs them at their natural
-//! size and alignment. A register or slot defines only the low bits of a narrow integer or
-//! `bool`, so values read back are first [`normalize`]d.
+//! general register (x0–x7; rdi, rsi, rdx, rcx, r8, r9 on System V, rcx, rdx, r8, r9 under
+//! Microsoft x64), `f32`/`f64` in the next vector register (v0–v7; xmm0–xmm7, or xmm0–xmm3
+//! under Microsoft x64). System V and AAPCS64 count the two register files on their own;
+//! Microsoft x64 numbers the argument's position once and uses the general or the vector
+//! register of that position. The rest go on the stack in argument order, in 8-byte slots
+//! except on Apple arm64, which packs them at their natural size and alignment. A register or
+//! slot defines only the low bits of a narrow integer or `bool`, so values read back are first
+//! [`normalize`]d.
 
 use std::ffi::c_void;
 use std::io;
@@ -34,8 +37,13 @@ use x64::{GENERAL_REGISTERS, STUB_BYTES, x2_ffi_call, x2_ffi_enter, stub};
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("bun:ffi's trampolines support only aarch64 and x86-64");
 
-/// Vector registers that pass arguments, on both instruction sets.
-const VECTOR_REGISTERS: usize = 8;
+/// Vector registers that pass arguments: v0–v7 (xmm0–xmm7), or xmm0–xmm3 under Microsoft x64,
+/// which passes only its first four argument positions in registers.
+const VECTOR_REGISTERS: usize = if cfg!(all(target_arch = "x86_64", windows)) { 4 } else { 8 };
+
+/// Whether an argument's position is numbered across the general and vector register files
+/// together (Microsoft x64) rather than each file counted on its own (System V, AAPCS64).
+const SHARED_REGISTER_POSITIONS: bool = cfg!(all(target_arch = "x86_64", windows));
 
 /// Boxed typed entries reserve the first general register for the thread.
 pub(super) const BOXED_ARGUMENTS: usize = GENERAL_REGISTERS - 1;
@@ -69,7 +77,16 @@ struct Placer {
 
 impl Placer {
     fn place(&mut self, ty: FfiType) -> Place {
-        if matches!(ty, FfiType::F32 | FfiType::F64) {
+        let float = matches!(ty, FfiType::F32 | FfiType::F64);
+        if SHARED_REGISTER_POSITIONS {
+            // Microsoft x64 numbers the Nth argument's position once: it uses either the Nth
+            // general register or the Nth vector register, so both files advance together.
+            if self.general < GENERAL_REGISTERS {
+                let position = self.general;
+                self.general += 1;
+                return if float { Place::Vector(position) } else { Place::General(position) };
+            }
+        } else if float {
             if self.vector < VECTOR_REGISTERS {
                 self.vector += 1;
                 return Place::Vector(self.vector - 1);
