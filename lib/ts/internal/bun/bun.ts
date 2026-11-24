@@ -15,7 +15,7 @@ import * as pyos from "py:os";
 import * as sys from "py:sys";
 import * as threading from "py:threading";
 import { Buffer } from "node:buffer";
-import { randomUUIDv7 } from "internal:crypto/random";
+import { randomUUIDv5, randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
@@ -163,7 +163,7 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { $, CryptoHasher, deepEquals, file, Glob, hash, JSONL, plugin, randomUUIDv7, resolveSync, semver, serve, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
+export { $, CryptoHasher, deepEquals, file, Glob, hash, JSONL, plugin, randomUUIDv5, randomUUIDv7, resolveSync, semver, serve, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
@@ -198,6 +198,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	],
 	["version_with_sha", value(false, false, version_with_sha)],
 	["plugin", value(true, true, plugin)],
+	["randomUUIDv5", value(true, true, randomUUIDv5)],
 	["randomUUIDv7", value(true, true, randomUUIDv7)],
 	["resolveSync", value(true, true, resolveSync)],
 	["revision", value(false, true, revision)],

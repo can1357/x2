@@ -27,7 +27,8 @@
 
 import * as posix from "py:posix";
 import { Buffer } from "node:buffer";
-import { invalidArgType, outOfRange } from "internal:errors";
+import { codedError, invalidArgType, outOfRange } from "internal:errors";
+import { newPythonHash } from "internal:crypto/hash";
 import { nextTick } from "internal:loop";
 import { validateBoolean, validateFunction, validateNumber, validateObject } from "internal:validators";
 import { isAnyArrayBuffer, isArrayBufferView } from "internal:crypto/util";
@@ -229,6 +230,54 @@ export function randomUUIDv7(encodingOrTime?: unknown, timestamp?: unknown): str
 	view.setUint32(2, logicalMs);
 	view.setUint16(6, 0x7000 | sequence);
 	bytes[8] = 0x80 | (bytes[8] & 0x3f);
+	return encodeUUID(bytes, encoding);
+}
+
+/** The namespaces `randomUUIDv5` takes by name (in any case), from RFC 9562 appendix C. */
+const kNamespaces: Record<string, string> = {
+	dns: "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+	url: "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+	oid: "6ba7b812-9dad-11d1-80b4-00c04fd430c8",
+	x500: "6ba7b814-9dad-11d1-80b4-00c04fd430c8",
+};
+const kUUIDText = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Bun's `randomUUIDv5`: the RFC 9562 name-based (SHA-1) UUID of `name` within `namespace`,
+ * a UUID string, one of the RFC namespace names, or its 16 bytes.
+ * @throws {TypeError} `ERR_INVALID_ARG_TYPE` for a `name` or `namespace` that is not a string
+ * or bytes, `ERR_INVALID_ARG_VALUE` for a namespace that is no UUID. */
+export function randomUUIDv5(name: unknown, namespace: unknown, encoding?: unknown): string | Buffer {
+	const nameBytes = uuidInput(name, "name");
+	let space: Uint8Array;
+	if (typeof namespace === "string") {
+		const key = namespace.toLowerCase();
+		const text = Object.hasOwn(kNamespaces, key) ? kNamespaces[key] : namespace;
+		if (!kUUIDText.test(text)) throw codedError("ERR_INVALID_ARG_VALUE", "Invalid UUID format for namespace", TypeError);
+		space = Buffer.from(text.replaceAll("-", ""), "hex");
+	} else {
+		space = uuidInput(namespace, "namespace");
+		if (space.byteLength !== 16) throw codedError("ERR_INVALID_ARG_VALUE", "Namespace must be exactly 16 bytes", TypeError);
+	}
+	const sha1 = newPythonHash("sha1");
+	sha1.update(space);
+	sha1.update(nameBytes);
+	const bytes = Buffer.from(sha1.digest()).subarray(0, 16);
+	bytes[6] = 0x50 | (bytes[6] & 0x0f);
+	bytes[8] = 0x80 | (bytes[8] & 0x3f);
+	return encodeUUID(bytes, typeof encoding === "string" ? encoding.toLowerCase() : "hex");
+}
+
+/** `value`'s bytes for a UUID: a string's UTF-8, or a buffer's or view's bytes in place. */
+function uuidInput(value: unknown, name: string): Uint8Array {
+	if (typeof value === "string") return Buffer.from(value, "utf8");
+	if (isAnyArrayBuffer(value)) return new Uint8Array(value as ArrayBuffer);
+	if (isArrayBufferView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+	throw codedError("ERR_INVALID_ARG_TYPE", `${name} must be a string, ArrayBuffer or ArrayBufferView`, TypeError);
+}
+
+/** A UUID's 16 bytes as Bun's `randomUUIDv5`/`v7` return them: `hex` is the dashed text,
+ * `buffer` the bytes, any other Buffer encoding the bytes in it. */
+function encodeUUID(bytes: Buffer, encoding: string): string | Buffer {
 	if (encoding === "buffer") return bytes;
 	if (encoding !== "hex") {
 		if (!Buffer.isEncoding(encoding)) throw new TypeError("Encoding must be one of base64, base64url, hex, or buffer");
