@@ -34,6 +34,7 @@
 //! enums, namespaces) by the `span.start` of the declaration ([`ScopeTable::decls`]).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use compiler::Constant;
 
@@ -49,6 +50,9 @@ use crate::codegen::{number_constant, number_key};
 use crate::{CompileError, Mode};
 
 mod dynamic;
+mod span_map;
+
+pub use span_map::SpanMap;
 
 pub use dynamic::{EvalScope, EvalSite, Outer, OuterEntry, analyze_eval, describe, parse_outer};
 
@@ -60,6 +64,19 @@ pub type BindingId = usize;
 
 /// The module scope's [`FuncId`].
 pub const MODULE: FuncId = 0;
+
+/// `super` reference targeting an enclosing class or object method.
+pub(crate) const LAZY_USES_SUPER: u8 = 1 << 0;
+/// Private field/method reference targeting an enclosing class.
+pub(crate) const LAZY_USES_PRIVATE: u8 = 1 << 1;
+/// Direct `eval(...)` call inside this function or a descendant.
+pub(crate) const LAZY_USES_DIRECT_EVAL: u8 = 1 << 2;
+/// `this` reference inside an arrow function.
+pub(crate) const LAZY_USES_THIS: u8 = 1 << 3;
+/// Tagged template literal (uses module-scope cache cell).
+pub(crate) const LAZY_USES_TAGGED_TEMPLATE: u8 = 1 << 4;
+/// Assignment/update targeting a read-only exported module global.
+pub(crate) const LAZY_WRITES_READONLY_GLOBAL: u8 = 1 << 5;
 
 /// What kind of code unit a function-like scope compiles to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,8 +282,14 @@ pub struct FuncScope {
     pub body_bindings: Vec<BindingId>,
     /// Every binding with a frame slot, in slot order starting at `base()`.
     pub slots: Vec<BindingId>,
+    /// Fixed slots that hold cells.
+    pub captured_locals: usize,
     /// The closure: captured bindings of enclosing functions, in closure order.
     pub free: Vec<BindingId>,
+    /// Bitmask of `LAZY_*` flags inhibiting lazy codegen.
+    pub lazy_flags: u8,
+    /// Private module primitive constants folded inside this function (or nested functions).
+    pub module_const_refs: Vec<BindingId>,
 }
 
 impl FuncScope {
@@ -337,7 +360,7 @@ pub struct ClassInfo {
     pub privates: Vec<(Box<str>, BindingId)>,
     /// The hidden binding holding each private method or accessor function, by the
     /// member's `span.start`.
-    pub private_fns: FastMap<u32, BindingId>,
+    pub private_fns: SpanMap,
 }
 
 /// The compile-time value of an enum member.
@@ -358,12 +381,12 @@ pub struct ScopeTable<'p> {
     pub bindings: Vec<Binding<'p>>,
     /// The binding each identifier (reference, declaration name, parameter) resolves to,
     /// by the identifier's `span.start`. Absent: a global.
-    pub refs: FastMap<u32, BindingId>,
+    pub refs: SpanMap,
     /// The scope of each function-like node, by its `span.start`.
-    pub func_of: FastMap<u32, FuncId>,
+    pub func_of: SpanMap,
     /// The binding a function, class, enum or namespace declaration (or a named function
     /// expression, for its own name) initializes, by the node's `span.start`.
-    pub decls: FastMap<u32, BindingId>,
+    pub decls: SpanMap,
     /// The bindings each block-like scope declares.
     pub blocks: FastMap<BlockKey, Vec<BindingId>>,
     /// The scopes of each class, by the class's `span.start`.
@@ -378,7 +401,7 @@ pub struct ScopeTable<'p> {
     /// Private module primitive constants eligible for propagation.
     pub module_constants: FastMap<BindingId, Constant>,
     /// Identifier read positions eligible for primitive constant propagation.
-    pub constant_reads: FastMap<u32, BindingId>,
+    pub constant_reads: SpanMap,
     /// Statically named instance attributes, keyed by the class body function.
     pub static_attributes: FastMap<FuncId, Vec<PyString>>,
     /// The captured `let`/`const` head bindings of each `for (;;)` loop that needs a fresh
@@ -391,10 +414,10 @@ pub struct ScopeTable<'p> {
     pub const_enums: FastMap<BindingId, FastMap<Box<str>, EnumValue>>,
     /// The private name binding each private reference resolves to: `o.#x` by the
     /// member expression's `span.end`, `#x in o` by its `span.start`.
-    pub private_refs: FastMap<u32, BindingId>,
+    pub private_refs: SpanMap,
     /// The hidden module-scope binding caching each tagged template site's template
     /// object (`undefined` until the site first runs), by the template's `span.end`.
-    pub templates: FastMap<u32, BindingId>,
+    pub templates: SpanMap,
     /// The exported enum and namespace declarations of each namespace binding (the outer
     /// declaration and the block's own parameter), for inlining `NS.E.A`.
     pub ns_members: FastMap<BindingId, FastMap<Cow<'p, str>, BindingId>>,
@@ -402,13 +425,96 @@ pub struct ScopeTable<'p> {
     pub direct_evals: FastMap<u32, EvalSite>,
     /// The binding each `new.target` expression reads, by its `span.start`; absent where
     /// `new.target` is always `undefined` (methods, accessors, static initializers).
-    pub new_targets: FastMap<u32, BindingId>,
+    pub new_targets: SpanMap,
     /// Whether code names `require` where no declaration binds it, so an ES module's
     /// prologue binds Bun's module `require` (as a direct `eval` might name it too).
     pub names_require: bool,
+    /// Whether this CommonJS module can observe its wrapper bindings.
+    pub needs_commonjs_wrapper: bool,
+}
+
+#[derive(Default)]
+struct ScopeBuffers {
+    funcs: Vec<FuncScope>,
+    spans: [SpanMap; 7],
+    blocks: FastMap<BlockKey, Vec<BindingId>>,
+}
+
+thread_local! {
+    static SCOPE_BUFFERS: RefCell<Option<ScopeBuffers>> = const { RefCell::new(None) };
+    static ANALYSIS_BUFFERS: RefCell<Option<AnalysisBuffers>> = const { RefCell::new(None) };
+}
+
+fn take_buffers<T: Default>(slot: &'static std::thread::LocalKey<RefCell<Option<T>>>) -> T {
+    slot.try_with(|slot| slot.borrow_mut().take()).ok().flatten().unwrap_or_default()
+}
+
+fn save_buffers<T>(slot: &'static std::thread::LocalKey<RefCell<Option<T>>>, buffers: T) {
+    let _ = slot.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(buffers);
+        }
+    });
+}
+
+fn retain_vec<T>(vec: &mut Vec<T>, max_capacity: usize) -> Vec<T> {
+    let mut vec = std::mem::take(vec);
+    if vec.capacity() > max_capacity {
+        return Vec::new();
+    }
+    vec.clear();
+    vec
+}
+
+impl Drop for ScopeTable<'_> {
+    fn drop(&mut self) {
+        if self.funcs.capacity() == 0 {
+            return;
+        }
+        let mut blocks = std::mem::take(&mut self.blocks);
+        if blocks.capacity() > 128 {
+            blocks = FastMap::default();
+        } else {
+            blocks.clear();
+        }
+        // Only store buffers with no source/arena borrows. Keep retained pools compact
+        // so compiling a small file after `fork()` touches minimal CoW pages.
+        save_buffers(&SCOPE_BUFFERS, ScopeBuffers {
+            funcs: retain_vec(&mut self.funcs, 64),
+            spans: [
+                self.refs.recycle(1024),
+                self.func_of.recycle(256),
+                self.decls.recycle(256),
+                self.constant_reads.recycle(128),
+                self.private_refs.recycle(128),
+                self.templates.recycle(128),
+                self.new_targets.recycle(128),
+            ],
+            blocks,
+        });
+    }
 }
 
 impl ScopeTable<'_> {
+    fn with_buffers() -> Self {
+        let mut table = Self::default();
+        ScopeBuffers {
+            funcs: table.funcs,
+            spans: [
+                table.refs,
+                table.func_of,
+                table.decls,
+                table.constant_reads,
+                table.private_refs,
+                table.templates,
+                table.new_targets,
+            ],
+            blocks: table.blocks,
+        } = take_buffers(&SCOPE_BUFFERS);
+        table
+    }
+
     /// The value of the `const enum` member `object.member`, when `object` names a
     /// `const enum` directly or through namespace exports (`E`, `NS.E`, `A.B.E`).
     pub fn const_enum_member(&self, object: &Expr, member: &str) -> Option<&EnumValue> {
@@ -423,7 +529,7 @@ impl ScopeTable<'_> {
     /// enum or namespace export of a namespace it denotes.
     fn static_binding(&self, expr: &Expr) -> Option<BindingId> {
         match expr {
-            Expr::Ident(_, span) => self.refs.get(&span.start).copied(),
+            Expr::Ident(_, span) => self.refs.get(span.start),
             Expr::Member {
                 object,
                 prop: MemberProp::Ident(name),
@@ -453,30 +559,95 @@ impl ScopeTable<'_> {
     }
 }
 
+fn is_commonjs_wrapper_name(name: &str) -> bool {
+    matches!(name, "exports" | "require" | "module" | "__filename" | "__dirname")
+}
+
 /// Analyzes `program`.
 pub fn analyze<'p>(program: &Program<'p>, mode: Mode) -> Result<ScopeTable<'p>, CompileError> {
-    let mut analyzer = Analyzer {
-        t: ScopeTable::default(),
-        frames: Vec::new(),
-        names: FastMap::default(),
-        shadows: Vec::new(),
-        uses: Vec::new(),
-        per_iter: Vec::new(),
-        func: MODULE,
-        script: mode == Mode::Script || !program.is_module,
-        deferred_const_uses: Vec::new(),
-        error: None,
-        ns_exports: FastMap::default(),
-        enum_members: FastMap::default(),
-        derived_ctors: Vec::new(),
-        field_initializers: None,
-        eval_in_function: false,
-    };
+    let mut analyzer = Analyzer::new(mode == Mode::Script || !program.is_module, false);
     analyzer.module(program);
-    if let Some(error) = analyzer.error {
+    if let Some(error) = analyzer.error.take() {
         return Err(error);
     }
     Ok(analyzer.finish())
+}
+
+/// The analysis of a lazily compiled JS function.
+pub(crate) struct LazyScope<'p> {
+    /// The scope table, with synthetic outer scope `0` and the target function at `func`.
+    pub table: ScopeTable<'p>,
+    /// The target function's [`FuncId`].
+    pub func: FuncId,
+}
+
+/// Analyzes one lazily compiled JS function seeded with its enclosing closure captures
+/// (in exact closure slot order `0..N`) and any folded module-level primitive constants.
+pub(crate) fn analyze_lazy<'p>(
+    kind: FuncKind,
+    span_start: u32,
+    params: &'p [Param<'p>],
+    body: LazyBody<'p>,
+    is_async: bool,
+    is_generator: bool,
+    captures: &'p [crate::LazyCapture],
+    module_constants: &'p [(Box<str>, Constant)],
+) -> Result<LazyScope<'p>, CompileError> {
+    let mut analyzer = Analyzer::new(false, false);
+    analyzer.preserve_module_constants = !module_constants.is_empty();
+    let outer = analyzer.new_func(FuncKind::Module, false, false);
+    analyzer.func = outer;
+    analyzer.push_frame(FrameKey::Func(outer), ExportTarget::None);
+    let mut capture_bindings = Vec::with_capacity(captures.len());
+    for capture in captures {
+        let binding = analyzer.new_binding(&*capture.name, capture.kind, outer);
+        if let Some(import) = &capture.import_name {
+            analyzer.t.import_values.insert(binding, import.clone());
+        }
+        if !capture.mirrors.is_empty() {
+            analyzer.t.bindings[binding].mirrors = capture.mirrors.to_vec();
+        }
+        let at = analyzer.binding_entry(0, (&*capture.name).into(), binding);
+        analyzer.shadows[at].binding = binding;
+        capture_bindings.push(binding);
+    }
+    for (name, constant) in module_constants {
+        let binding = analyzer.new_binding(&**name, BindKind::Const, outer);
+        analyzer.t.module_constants.insert(binding, constant.clone());
+        let at = analyzer.binding_entry(0, (&**name).into(), binding);
+        analyzer.shadows[at].binding = binding;
+    }
+    let fn_body = match body {
+        LazyBody::Stmts(stmts) => FnBody::Stmts(stmts),
+        LazyBody::Expr(expr) => FnBody::Expr(expr),
+    };
+    let func = analyzer.function(kind, span_start, params, fn_body, is_async, is_generator);
+    analyzer.pop_frame();
+    if let Some(error) = analyzer.error.take() {
+        return Err(error);
+    }
+    let mut table = analyzer.finish();
+    debug_assert!(
+        table.funcs[func]
+            .free
+            .iter()
+            .all(|binding| capture_bindings.contains(binding)),
+        "lazy function discovered unexpected outer capture"
+    );
+    for &binding in &capture_bindings {
+        table.bindings[binding].captured = true;
+    }
+    table.funcs[func].free = capture_bindings;
+    Ok(LazyScope { table, func })
+}
+
+/// Body passed to [`analyze_lazy`].
+#[derive(Clone, Copy)]
+pub(crate) enum LazyBody<'p> {
+    /// Block statement list body.
+    Stmts(&'p [Stmt<'p>]),
+    /// Concise arrow expression body.
+    Expr(&'p Expr<'p>),
 }
 
 /// Where an `export` in the current function's top scope sends the binding.
@@ -531,6 +702,16 @@ struct DerivedCtor {
     arrows: Vec<FuncId>,
 }
 
+#[derive(Default)]
+struct AnalysisBuffers {
+    frames: Vec<Frame>,
+    shadows: Vec<Shadow>,
+    uses: Vec<(FuncId, BindingId)>,
+    per_iter: Vec<(u32, std::ops::Range<BindingId>)>,
+    deferred_const_uses: Vec<(u32, FuncId, BindingId)>,
+    derived_ctors: Vec<DerivedCtor>,
+}
+
 struct Analyzer<'p> {
     t: ScopeTable<'p>,
     frames: Vec<Frame>,
@@ -557,6 +738,22 @@ struct Analyzer<'p> {
     /// reaching scope [`MODULE`] (the caller's environment) without the caller's binding is
     /// then `undefined` rather than a syntax error.
     eval_in_function: bool,
+    /// When `true` ([`analyze_lazy`]), seeded `module_constants` were already verified
+    /// constant by full module analysis and must stay foldable even for inner hoisted functions.
+    preserve_module_constants: bool,
+}
+
+impl Drop for Analyzer<'_> {
+    fn drop(&mut self) {
+        save_buffers(&ANALYSIS_BUFFERS, AnalysisBuffers {
+            frames: retain_vec(&mut self.frames, 64),
+            shadows: retain_vec(&mut self.shadows, 512),
+            uses: retain_vec(&mut self.uses, 1024),
+            per_iter: retain_vec(&mut self.per_iter, 64),
+            deferred_const_uses: retain_vec(&mut self.deferred_const_uses, 128),
+            derived_ctors: retain_vec(&mut self.derived_ctors, 16),
+        });
+    }
 }
 
 /// The body of a function being analyzed.
@@ -567,6 +764,41 @@ enum FnBody<'p> {
 }
 
 impl<'p> Analyzer<'p> {
+    fn new(script: bool, eval_in_function: bool) -> Self {
+        let AnalysisBuffers { frames, shadows, uses, per_iter, deferred_const_uses, derived_ctors } =
+            take_buffers(&ANALYSIS_BUFFERS);
+        Self {
+            t: ScopeTable::with_buffers(),
+            frames,
+            names: FastMap::default(),
+            shadows,
+            uses,
+            per_iter,
+            func: MODULE,
+            script,
+            deferred_const_uses,
+            error: None,
+            ns_exports: FastMap::default(),
+            enum_members: FastMap::default(),
+            derived_ctors,
+            field_initializers: None,
+            eval_in_function,
+            preserve_module_constants: false,
+        }
+    }
+
+    /// Marks `flag` on `start` and its enclosing function scopes up to (excluding) `stop`.
+    fn mark_lazy_ancestors(&mut self, start: FuncId, stop: FuncId, flag: u8) {
+        let mut current = start;
+        while current != stop {
+            self.t.funcs[current].lazy_flags |= flag;
+            match self.t.funcs[current].parent {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+    }
+
     // ── scopes and declarations ─────────────────────────────────────────────────
 
     fn new_func(&mut self, kind: FuncKind, is_async: bool, is_generator: bool) -> FuncId {
@@ -584,7 +816,10 @@ impl<'p> Analyzer<'p> {
             super_state: None,
             body_bindings: Vec::new(),
             slots: Vec::new(),
+            captured_locals: 0,
             free: Vec::new(),
+            lazy_flags: 0,
+            module_const_refs: Vec::new(),
         });
         self.t.funcs.len() - 1
     }
@@ -683,7 +918,8 @@ impl<'p> Analyzer<'p> {
     /// The module-scope binding caching the template object of the tagged template site
     /// ending at `end`: every evaluation of a site passes the same object, distinct per site.
     fn template_site(&mut self, end: u32) -> BindingId {
-        if let Some(&binding) = self.t.templates.get(&end) {
+        self.mark_lazy_ancestors(self.func, MODULE, LAZY_USES_TAGGED_TEMPLATE);
+        if let Some(binding) = self.t.templates.get(end) {
             return binding;
         }
         let binding = self.new_binding(".template", BindKind::Var, MODULE);
@@ -748,6 +984,10 @@ impl<'p> Analyzer<'p> {
                 ExportTarget::None => {}
             }
         }
+        let entry = &self.t.bindings[binding];
+        if entry.global {
+            self.t.needs_commonjs_wrapper |= is_commonjs_wrapper_name(&entry.name);
+        }
         binding
     }
 
@@ -808,10 +1048,19 @@ impl<'p> Analyzer<'p> {
     fn resolve(&mut self, name: &str, start: u32) {
         if let Some(binding) = self.lookup_reference(name) {
             self.t.refs.insert(start, binding);
+            let entry = &self.t.bindings[binding];
+            if entry.global && entry.kind.is_read_only() && entry.owner != self.func {
+                self.mark_lazy_ancestors(self.func, MODULE, LAZY_WRITES_READONLY_GLOBAL);
+            }
             self.use_binding(binding);
         } else {
-            self.t.names_require |= name == "require";
+            self.note_global_name(name);
         }
+    }
+
+    fn note_global_name(&mut self, name: &str) {
+        self.t.names_require |= name == "require";
+        self.t.needs_commonjs_wrapper |= is_commonjs_wrapper_name(name);
     }
 
     fn resolve_arguments(&mut self) -> Option<BindingId> {
@@ -909,8 +1158,9 @@ impl<'p> Analyzer<'p> {
     fn resolve_this(&mut self) {
         let mut current = self.func;
         loop {
-            let scope = &self.t.funcs[current];
+            let scope = &mut self.t.funcs[current];
             if scope.kind.is_transparent() {
+                scope.lazy_flags |= LAZY_USES_THIS;
                 match scope.parent {
                     Some(parent) => current = parent,
                     None => return,
@@ -920,6 +1170,8 @@ impl<'p> Analyzer<'p> {
                 self.use_binding(binding);
                 return;
             } else {
+                // Codegen reads CommonJS's global `this` when no scope supplies it.
+                self.t.needs_commonjs_wrapper = true;
                 return;
             }
         }
@@ -943,10 +1195,25 @@ impl<'p> Analyzer<'p> {
         });
         match home {
             Some(Some(class)) => {
+                let owner = self.t.bindings[class].owner;
+                self.mark_lazy_ancestors(self.func, owner, LAZY_USES_SUPER);
                 self.use_binding(class);
                 self.resolve_this();
             }
-            Some(None) if deleting => self.resolve_this(),
+            Some(None) if deleting => {
+                let mut current = self.func;
+                loop {
+                    self.t.funcs[current].lazy_flags |= LAZY_USES_SUPER;
+                    if self.t.funcs[current].kind == FuncKind::ObjectMethod {
+                        break;
+                    }
+                    match self.t.funcs[current].parent {
+                        Some(parent) => current = parent,
+                        None => break,
+                    }
+                }
+                self.resolve_this();
+            }
             Some(None) => {
                 self.fail("'super' in an object literal method is not supported", span);
             }
@@ -1170,10 +1437,15 @@ impl<'p> Analyzer<'p> {
         // it; large comments, literals and synthetic JSX spans must remain cheap.
         if let (Some(first), Some(last)) = (program.body.first(), program.body.last()) {
             let bytes = last.span().end.saturating_sub(first.span().start) as usize;
-            self.t.refs.reserve((bytes / 24).min(1024));
+            self.t.refs.reserve((bytes / 20).min(2048));
             let declarations = (bytes / 80).min(256);
             self.t.bindings.reserve(declarations);
+            self.names.reserve(declarations);
             self.shadows.reserve(declarations);
+            let functions = (bytes / 160).min(128);
+            self.t.funcs.reserve(functions.max(1));
+            self.t.func_of.reserve(functions);
+            self.t.decls.reserve(functions);
         }
         let module = self.new_func(FuncKind::Module, false, false);
         let export = if self.script {
@@ -1190,8 +1462,8 @@ impl<'p> Analyzer<'p> {
                 for specifier in decl.specifiers {
                     let (local, value) = match specifier {
                         ImportSpecifier::Namespace(local) => (local, None),
-                        ImportSpecifier::Default(local) => (local, Some("default".into())),
-                        ImportSpecifier::Named { local, imported } => (local, Some(imported.clone())),
+                        ImportSpecifier::Default(local) => (local, Some("default")),
+                        ImportSpecifier::Named { local, imported } => (local, Some(*imported)),
                     };
                     let binding = self.declare(local, BindKind::Import, false);
                     if let Some(value) = value {
@@ -1214,7 +1486,7 @@ impl<'p> Analyzer<'p> {
                 for decl in decls.iter() {
                     self.var_decls(std::slice::from_ref(decl));
                     if let (Pattern::Ident(_, span), Some(init)) = (&decl.pat, &decl.init)
-                        && let Some(&binding) = self.t.refs.get(&span.start)
+                        && let Some(binding) = self.t.refs.get(span.start)
                         && let Some(constant) = primitive_constant(init)
                     {
                         self.t.module_constants.insert(binding, constant);
@@ -1337,7 +1609,7 @@ impl<'p> Analyzer<'p> {
             } = member
             {
                 self.use_private(name);
-                self.use_binding(private_fns[&span.start]);
+                self.use_binding(private_fns.at(span.start));
             }
         }
 
@@ -1365,7 +1637,7 @@ impl<'p> Analyzer<'p> {
                 ..
             } = member
             {
-                if let Some(&function) = private_fns.get(&span.start) {
+                if let Some(function) = private_fns.get(span.start) {
                     self.use_binding(function);
                 }
                 let kind = match (is_static, kind) {
@@ -1456,12 +1728,12 @@ impl<'p> Analyzer<'p> {
         &mut self,
         span_start: u32,
         members: &[ClassMember],
-    ) -> (Vec<(Box<str>, BindingId)>, FastMap<u32, BindingId>) {
+    ) -> (Vec<(Box<str>, BindingId)>, SpanMap) {
         let mut privates: Vec<(Box<str>, BindingId)> = Vec::new();
         // Each name's placement and the accessor halves declared so far (`None`: a field
         // or method, which never pairs).
         let mut declared: Vec<(Box<str>, bool, Option<MethodKind>, bool)> = Vec::new();
-        let mut private_fns = FastMap::default();
+        let mut private_fns = SpanMap::default();
         for member in members.iter() {
             let (name, is_static, kind, span) = match member {
                 ClassMember::Field {
@@ -1528,6 +1800,8 @@ impl<'p> Analyzer<'p> {
     fn resolve_private(&mut self, name: &str, key: u32, span: crate::token::Span) {
         match self.use_private(name) {
             Some(binding) => {
+                let owner = self.t.bindings[binding].owner;
+                self.mark_lazy_ancestors(self.func, owner, LAZY_USES_PRIVATE);
                 self.t.private_refs.insert(key, binding);
             }
             None => self.fail(
@@ -1543,7 +1817,7 @@ impl<'p> Analyzer<'p> {
         &mut self,
         members: &'p [ClassMember<'p>],
         derived: bool,
-        private_fns: &FastMap<u32, BindingId>,
+        private_fns: &SpanMap,
     ) -> (FuncId, u8) {
         let explicit = members.iter().find_map(|member| match member {
             ClassMember::Constructor { params, body, span } => Some((params, body, span)),
@@ -1566,7 +1840,7 @@ impl<'p> Analyzer<'p> {
             } = member
             {
                 self.use_private(name);
-                self.use_binding(private_fns[&span.start]);
+                self.use_binding(private_fns.at(span.start));
             }
         }
         let outer_fields = self.field_initializers.replace(func);
@@ -1783,8 +2057,8 @@ impl<'p> Analyzer<'p> {
                 let merged = self
                     .t
                     .decls
-                    .get(&span.start)
-                    .and_then(|binding| self.ns_exports.get(binding))
+                    .get(span.start)
+                    .and_then(|binding| self.ns_exports.get(&binding))
                     .cloned()
                     .unwrap_or_default();
                 for name in &merged {
@@ -2025,7 +2299,7 @@ impl<'p> Analyzer<'p> {
         if exports.is_empty() {
             return;
         }
-        let outer = self.t.decls.get(&start).copied();
+        let outer = self.t.decls.get(start);
         for namespace in outer.into_iter().chain([param]) {
             self.t
                 .ns_members
@@ -2047,7 +2321,7 @@ impl<'p> Analyzer<'p> {
         let mut next = Some(0.0_f64);
         // Initializers see every member of the merged enum, closer bindings first, as a
         // property of the enum object.
-        let object = self.t.decls.get(&start).copied();
+        let object = self.t.decls.get(start);
         self.push_frame(FrameKey::None, ExportTarget::None);
         if let Some(object) = object {
             let names = self.enum_members.get(&object).cloned().unwrap_or_default();
@@ -2081,7 +2355,7 @@ impl<'p> Analyzer<'p> {
         }
         self.pop_frame();
         self.t.enum_values.insert(start, values);
-        if is_const && let Some(&binding) = self.t.decls.get(&start) {
+        if is_const && let Some(binding) = self.t.decls.get(start) {
             self.t
                 .const_enums
                 .entry(binding)
@@ -2206,7 +2480,7 @@ impl<'p> Analyzer<'p> {
                         self.use_binding(binding);
                     }
                 } else {
-                    self.t.names_require |= &**name == "require";
+                    self.note_global_name(name);
                 }
             }
             Expr::This(_) => self.resolve_this(),
@@ -2282,7 +2556,17 @@ impl<'p> Analyzer<'p> {
                     self.expr(arg);
                 }
             }
-            Expr::Update { arg, .. } => self.member_write(arg),
+            Expr::Update { arg, .. } => {
+                self.member_write(arg);
+                if let Expr::Ident(_, span) = &**arg
+                    && let Some(binding) = self.t.refs.get(span.start)
+                {
+                    let entry = &self.t.bindings[binding];
+                    if entry.global && entry.kind.is_read_only() && entry.owner != self.func {
+                        self.mark_lazy_ancestors(self.func, MODULE, LAZY_WRITES_READONLY_GLOBAL);
+                    }
+                }
+            }
             Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -2379,6 +2663,7 @@ impl<'p> Analyzer<'p> {
             }
             Expr::OptionalChain(expr, _) => self.expr(expr),
             Expr::ImportCall(expr, options, _) => {
+                self.t.needs_commonjs_wrapper = true;
                 self.expr(expr);
                 if let Some(options) = options {
                     self.expr(options);
@@ -2396,7 +2681,7 @@ impl<'p> Analyzer<'p> {
     fn finish(mut self) -> ScopeTable<'p> {
         // A cell required by an early closure stays observable through Python's
         // `__closure__`, including writes to `cell_contents`. Don't fold any load of it.
-        if !self.t.module_constants.is_empty() {
+        if !self.t.module_constants.is_empty() && !self.preserve_module_constants {
             for &(func, binding) in &self.uses {
                 if func != MODULE {
                     self.t.module_constants.remove(&binding);
@@ -2407,28 +2692,41 @@ impl<'p> Analyzer<'p> {
             let entry = &self.t.bindings[binding];
             !entry.global && entry.mirrors.is_empty()
         });
-        for (start, func, binding) in self.deferred_const_uses {
+        for (start, func, binding) in self.deferred_const_uses.drain(..) {
             if self.t.module_constants.contains_key(&binding) {
                 self.t.constant_reads.insert(start, binding);
+                let mut current = func;
+                while current != MODULE {
+                    let refs = &mut self.t.funcs[current].module_const_refs;
+                    if !refs.contains(&binding) {
+                        refs.push(binding);
+                    }
+                    match self.t.funcs[current].parent {
+                        Some(parent) => current = parent,
+                        None => break,
+                    }
+                }
             } else {
                 self.uses.push((func, binding));
             }
         }
-        let mut pending = std::mem::take(&mut self.uses);
         let mut index = 0;
-        while index < pending.len() {
-            let (func, binding) = pending[index];
+        while index < self.uses.len() {
+            let (func, binding) = self.uses[index];
             index += 1;
             let entry = &mut self.t.bindings[binding];
             entry.referenced = true;
             if let Some(ns) = entry.ns_mirror {
-                pending.push((func, ns));
+                self.uses.push((func, ns));
                 continue;
             }
             if entry.global || entry.owner == func {
                 continue;
             }
-            entry.captured = true;
+            if !entry.captured {
+                entry.captured = true;
+                self.t.funcs[entry.owner].captured_locals += 1;
+            }
             let owner = entry.owner;
             let mut current = func;
             while current != owner {
@@ -2468,7 +2766,7 @@ impl<'p> Analyzer<'p> {
             binding.slot = scope.base() + scope.slots.len() as u32;
             scope.slots.push(id);
         }
-        for (start, head) in std::mem::take(&mut self.per_iter) {
+        for (start, head) in self.per_iter.drain(..) {
             let captured: Vec<BindingId> = head
                 .filter(|&binding| self.t.bindings[binding].captured)
                 .collect();
@@ -2476,7 +2774,7 @@ impl<'p> Analyzer<'p> {
                 self.t.per_iter.insert(start, captured);
             }
         }
-        self.t
+        std::mem::take(&mut self.t)
     }
 }
 

@@ -936,7 +936,7 @@ impl<'a> Parser<'a> {
 
     /// One class member; `None` when erased (index signature, overload, abstract or
     /// `declare` member).
-    fn parse_class_member(&mut self) -> PResult<Option<ClassMember<'a>>> {
+    pub(super) fn parse_class_member(&mut self) -> PResult<Option<ClassMember<'a>>> {
         let start = self.span();
         if self.at(&TokenKind::At) {
             return Err(self.error_here("decorators are not supported"));

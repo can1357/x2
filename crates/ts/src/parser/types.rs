@@ -214,7 +214,7 @@ impl Parser<'_> {
         match self.peek() {
             TokenKind::Lt | TokenKind::New => true,
             TokenKind::Ident(name) => &**name == "abstract" && self.peek_nth(1) == &TokenKind::New,
-            TokenKind::LParen => skip_balanced(&self.tokens, self.pos)
+            TokenKind::LParen => skip_balanced(self.tokens, self.pos)
                 .is_some_and(|end| self.tokens[end].kind == TokenKind::Arrow),
             _ => false,
         }
@@ -375,10 +375,10 @@ impl Parser<'_> {
         }
         self.advance();
         if self.eat(&TokenKind::Comma) && self.at(&TokenKind::LBrace) {
-            let Some(end) = skip_balanced(&self.tokens, self.pos) else {
+            let Some(end) = skip_balanced(self.tokens, self.pos) else {
                 return Err(self.error_here("unterminated import type options"));
             };
-            self.pos = end;
+            self.set_pos(end);
             self.eat(&TokenKind::Comma);
         }
         self.expect(&TokenKind::RParen)?;

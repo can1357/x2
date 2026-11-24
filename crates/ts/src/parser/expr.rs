@@ -386,7 +386,7 @@ impl<'a> Parser<'a> {
             }));
         }
         let may_be_arrow = match head {
-            TokenKind::LParen => skip_balanced(&self.tokens, self.pos + prefix).is_some_and(|end| {
+            TokenKind::LParen => skip_balanced(self.tokens, self.pos + prefix).is_some_and(|end| {
                 matches!(self.tokens[end].kind, TokenKind::Arrow | TokenKind::Colon)
             }),
             TokenKind::Lt => true,
@@ -1120,7 +1120,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::Object(props, self.finish(start)))
     }
 
-    fn parse_object_prop(&mut self) -> PResult<ObjectProp<'a>> {
+    pub(super) fn parse_object_prop(&mut self) -> PResult<ObjectProp<'a>> {
         let start = self.span();
         if self.eat(&TokenKind::Ellipsis) {
             let value = self.parse_assignment()?;
@@ -1243,7 +1243,7 @@ impl<'a> Parser<'a> {
 
     // ── Functions ───────────────────────────────────────────────────────────
 
-    fn parse_function_expr(&mut self) -> PResult<Expr<'a>> {
+    pub(super) fn parse_function_expr(&mut self) -> PResult<Expr<'a>> {
         let start = self.span();
         let is_async = self.eat_ident("async");
         self.expect(&TokenKind::Function)?;

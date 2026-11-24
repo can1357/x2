@@ -435,11 +435,10 @@ impl<'a> Parser<'a> {
         Err(self.unexpected())
     }
 
-    /// Consumes a name in a tag: a [`TokenKind::JsxName`], or the identifier an earlier
-    /// parse of the same tokens left in its place ([`Self::parse_jsx_tag`]).
+    /// Consumes a [`TokenKind::JsxName`] in a tag.
     fn jsx_name(&mut self) -> PResult<&'a str> {
         let name = match self.peek() {
-            TokenKind::JsxName(name) | TokenKind::Ident(name) => *name,
+            TokenKind::JsxName(name) => *name,
             _ => return Err(self.unexpected()),
         };
         self.advance();

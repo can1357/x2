@@ -284,9 +284,9 @@ impl<'a> Cx<'a> {
 
     fn expr_binding(&self, expr: &Expr) -> Option<BindingId> {
         match expr {
-            Expr::Ident(_, span) if !self.t.constant_reads.contains_key(&span.start) =>
+            Expr::Ident(_, span) if !self.t.constant_reads.contains_key(span.start) =>
             {
-                self.t.refs.get(&span.start).copied()
+                self.t.refs.get(span.start)
             }
             Expr::This(_) => self.t.this_of(self.func()),
             _ => None,
@@ -509,8 +509,8 @@ impl<'a> Cx<'a> {
                 self.load_undefined(dst);
                 self.bind(end);
             }
-            Expr::NewTarget(span) => match self.t.new_targets.get(&span.start) {
-                Some(&binding) => self.load_binding_to(binding, dst),
+            Expr::NewTarget(span) => match self.t.new_targets.get(span.start) {
+                Some(binding) => self.load_binding_to(binding, dst),
                 None => self.load_undefined(dst),
             },
             Expr::ImportMeta(_) => {
@@ -652,8 +652,8 @@ impl<'a> Cx<'a> {
     pub(crate) fn constant_of(&self, expr: &Expr) -> Option<Constant> {
         Some(match expr {
             Expr::Ident(_, span) => {
-                let binding = self.t.constant_reads.get(&span.start)?;
-                self.t.module_constants.get(binding)?.clone()
+                let binding = self.t.constant_reads.get(span.start)?;
+                self.t.module_constants.get(&binding)?.clone()
             }
             Expr::Member {
                 object,
@@ -679,16 +679,16 @@ impl<'a> Cx<'a> {
     }
 
     fn ident_to(&mut self, name: &str, span: Span, dst: Reg) {
-        match self.t.refs.get(&span.start) {
-            Some(&binding) => self.load_binding_to(binding, dst),
+        match self.t.refs.get(span.start) {
+            Some(binding) => self.load_binding_to(binding, dst),
             None => self.load_global(dst, name),
         }
     }
 
     /// Stores `R[value]` into the variable named by the identifier at `span`.
     pub(crate) fn store_ident(&mut self, name: &str, span: Span, value: Reg, decl: bool) {
-        match self.t.refs.get(&span.start) {
-            Some(&binding) => {
+        match self.t.refs.get(span.start) {
+            Some(binding) => {
                 if decl {
                     self.store_binding(binding, value);
                 } else {
@@ -798,7 +798,7 @@ impl<'a> Cx<'a> {
             UnaryOp::Delete => self.delete_to(arg, dst, span),
             UnaryOp::Typeof => {
                 if let Expr::Ident(name, ident) = arg
-                    && !self.t.refs.contains_key(&ident.start)
+                    && !self.t.refs.contains_key(ident.start)
                 {
                     self.typeof_global(name, dst);
                 } else {
@@ -893,7 +893,7 @@ impl<'a> Cx<'a> {
         let old = if prefix { None } else { dst };
         match arg {
             Expr::Ident(name, span) => {
-                let binding = self.t.refs.get(&span.start).copied();
+                let binding = self.t.refs.get(span.start);
                 if let Some(binding) = binding
                     && !self.t.bindings[binding].kind.is_read_only()
                     && let Storage::Slot(slot) = self.storage(binding)
@@ -988,7 +988,7 @@ impl<'a> Cx<'a> {
 
     /// The private name value the private reference recorded under `key` resolves to.
     fn private_name(&mut self, key: u32) -> Val {
-        let binding = self.t.private_refs[&key];
+        let binding = self.t.private_refs.at(key);
         self.load_binding(binding)
     }
 
@@ -1159,7 +1159,7 @@ impl<'a> Cx<'a> {
         right: &'a Expr<'a>,
         dst: Option<Reg>,
     ) {
-        let binding = self.t.refs.get(&span.start).copied();
+        let binding = self.t.refs.get(span.start);
         let writable = binding.is_none_or(|binding| !self.t.bindings[binding].kind.is_read_only());
         if op == AssignOp::Assign {
             if dst.is_none()
@@ -1434,7 +1434,7 @@ impl<'a> Cx<'a> {
                 ArrayPatElem::Elem { default: Some(_), .. } => return false,
             };
             let Pattern::Ident(_, span) = pat else { return false };
-            self.t.refs.get(&span.start).is_some_and(|&binding| {
+            self.t.refs.get(span.start).is_some_and(|binding| {
                 // Module and export dictionaries are observable from Python. Avoid direct
                 // indexing if a store can reenter the program or leave this pattern abruptly.
                 let entry = &self.t.bindings[binding];
@@ -1795,7 +1795,7 @@ impl<'a> Cx<'a> {
         let ObjectProp::Method { key, kind, params, body, span, .. } = prop else {
             unreachable!("object method has a function body");
         };
-        let func = self.t.func_of[&span.start];
+        let func = self.t.func_of.at(span.start);
         self.make_function(func, name, Body::Function { head: FunctionHead::Method(key, *kind), params, body }, dst, *span);
     }
 
@@ -1931,7 +1931,7 @@ impl<'a> Cx<'a> {
         let location = self.set_loc(span);
         // The site's template object: made once (frozen, with its frozen `raw`) and cached
         // in the site's module-scope binding.
-        let site = self.t.templates[&span.end];
+        let site = self.t.templates.at(span.end);
         let strings = self.alloc();
         self.load_binding_to(site, strings);
         let ready = self.label();
@@ -2290,7 +2290,10 @@ impl<'a> Cx<'a> {
         dst: Reg,
         span: Span,
     ) {
-        let code = self.compile_unit(func, name, body, span);
+        let code = match self.try_make_lazy(func, name, body, span) {
+            Some(stub) => stub,
+            None => self.compile_unit(func, name, body, span),
+        };
         let t = self.t;
         let base = self.regs().top();
         let mut cells = 0;
@@ -2322,12 +2325,11 @@ impl<'a> Cx<'a> {
 
     /// A function expression; a named one sees itself through its own (fresh) cell.
     pub(crate) fn func_expr_to(&mut self, func: &'a FuncExpr<'a>, dst: Reg, name: &str) {
-        let id = self.t.func_of[&func.span.start];
+        let id = self.t.func_of.at(func.span.start);
         let own = self
             .t
             .decls
-            .get(&func.span.start)
-            .copied()
+            .get(func.span.start)
             .filter(|&binding| self.t.bindings[binding].captured);
         if let Some(binding) = own {
             self.fresh_cells(&[binding]);
@@ -2355,7 +2357,7 @@ impl<'a> Cx<'a> {
         else {
             unreachable!("arrow_to takes an arrow")
         };
-        let id = self.t.func_of[&span.start];
+        let id = self.t.func_of.at(span.start);
         let body = match body {
             ArrowBody::Expr(expr) => Body::Arrow { params, body: expr },
             ArrowBody::Block(stmts) => Body::Function { head: FunctionHead::Arrow, params, body: stmts },
@@ -2372,7 +2374,7 @@ impl<'a> Cx<'a> {
         body: &'a [Stmt<'a>],
         dst: Reg,
     ) {
-        let id = self.t.func_of[&span.start];
+        let id = self.t.func_of.at(span.start);
         let head = FunctionHead::Function((name != "default").then_some(name));
         self.make_function(id, name, Body::Function { head, params, body }, dst, span);
     }

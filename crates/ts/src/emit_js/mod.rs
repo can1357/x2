@@ -16,7 +16,7 @@ mod stmt;
 /// # Errors
 /// A syntax or binding error with its source position.
 pub fn transform(source: &str, dialect: Dialect, jsx: Option<&JsxOptions>) -> Result<String, CompileError> {
-    let arena = ParseScratch::new();
+    let arena = ParseScratch::new(source.len());
     let mut attributes = Vec::new();
     let program = parser::parse_source(source, &arena, Mode::Module, dialect, jsx, Some(&mut attributes))?;
     let table = scope::analyze(&program, Mode::Module)?;
@@ -39,7 +39,7 @@ struct Printer<'a> {
 }
 
 /// Emits executable JS for the implicit `Function.prototype.toString()` source of a TS/JSX unit.
-pub(crate) fn callable_source(source: &str, size: usize, table: &scope::ScopeTable, func: scope::FuncId, body: Body<'_>) -> Box<str> {
+pub(crate) fn callable_source(source: &str, size: usize, table: &scope::ScopeTable, func: scope::FuncId, body: Body<'_>) -> String {
     let mut p = Printer::new(source, table, size);
     let scope = &table.funcs[func];
     match body {
@@ -52,7 +52,7 @@ pub(crate) fn callable_source(source: &str, size: usize, table: &scope::ScopeTab
         Body::Ctor { class, .. } => p.class(class.source_name, class.super_class, class.members),
         _ => unreachable!("only callable units have source"),
     }
-    p.out.into_boxed_str()
+    p.out
 }
 
 impl<'a> Printer<'a> {
@@ -96,7 +96,7 @@ impl Printer<'_> {
     fn object_param(&mut self, id: usize) { self.generated("ns"); write!(self.out, "{id}").unwrap(); }
 
     fn reference(&mut self, name: &str, span: Span) {
-        if let Some(&id) = self.table.refs.get(&span.start) {
+        if let Some(id) = self.table.refs.get(span.start) {
             let binding = &self.table.bindings[id];
             if let Some(owner) = binding.ns_mirror {
                 self.object_param(owner);

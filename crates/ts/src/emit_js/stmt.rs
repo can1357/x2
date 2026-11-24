@@ -117,7 +117,7 @@ impl Printer<'_> {
     // function, enum, or an earlier namespace; only a freshly introduced object needs a var.
     fn ts_object(&mut self, stmt: &Stmt<'_>, export: bool) {
         let (Stmt::EnumDecl { name, span, .. } | Stmt::NamespaceDecl { name, span, .. }) = stmt else { unreachable!() };
-        let id = self.table.decls[&span.start];
+        let id = self.table.decls.at(span.start);
         if self.objects.insert(id) && matches!(self.table.bindings[id].kind, BindKind::Enum | BindKind::Namespace) {
             self.put("var "); self.put(name); self.put(";\n");
         }
@@ -139,7 +139,7 @@ impl Printer<'_> {
                 }
             }
             Stmt::NamespaceDecl { body, .. } => {
-                let param = self.table.funcs[self.table.func_of[&span.start]].params[0];
+                let param = self.table.funcs[self.table.func_of.at(span.start)].params[0];
                 self.object_param(param); self.put(") {\n");
                 // Exported functions are callable before their declaration.
                 for s in *body {

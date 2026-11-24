@@ -281,7 +281,7 @@ impl<'a> Cx<'a> {
                 None => self.load_undefined(value),
             }
             self.add_disposable(value, kind == VarKind::AwaitUsing, decl.span);
-            match self.t.refs.get(&span.start).copied() {
+            match self.t.refs.get(span.start) {
                 Some(binding) => self.store_binding(binding, value),
                 None => self.store_global(value, name),
             }
@@ -340,7 +340,7 @@ impl<'a> Cx<'a> {
             self.set_loc(stmt.span());
             let value = self.alloc();
             self.func_decl_value(span, name, params, body, value);
-            if let Some(&binding) = self.t.decls.get(&span.start) {
+            if let Some(binding) = self.t.decls.get(span.start) {
                 self.store_binding(binding, value);
             }
             if default {
@@ -632,7 +632,7 @@ impl<'a> Cx<'a> {
                     members: &decl.members,
                 };
                 self.class_to(class, value);
-                if let Some(&binding) = self.t.decls.get(&decl.span.start) {
+                if let Some(binding) = self.t.decls.get(decl.span.start) {
                     self.store_binding(binding, value);
                 }
                 self.free_reg(value);
@@ -700,7 +700,7 @@ impl<'a> Cx<'a> {
             self.set_loc(decl.span);
             match (&decl.pat, &decl.init) {
                 (Pattern::Ident(name, span), Some(init)) => {
-                    match self.t.refs.get(&span.start).copied() {
+                    match self.t.refs.get(span.start) {
                         Some(binding) => self.assign_binding(binding, init, Some(name)),
                         None => {
                             let value = self.alloc();
@@ -712,7 +712,7 @@ impl<'a> Cx<'a> {
                 }
                 (Pattern::Ident(name, span), None) => {
                     if kind != VarKind::Var {
-                        match self.t.refs.get(&span.start).copied() {
+                        match self.t.refs.get(span.start) {
                             Some(binding) => self.init_undefined(binding),
                             None => {
                                 let value = self.alloc();
@@ -1096,7 +1096,7 @@ impl<'a> Cx<'a> {
         let Pattern::Ident(_, span) = pat else {
             return None;
         };
-        let binding = *self.t.refs.get(&span.start)?;
+        let binding = self.t.refs.get(span.start)?;
         let entry = &self.t.bindings[binding];
         if !entry.mirrors.is_empty() || entry.ns_mirror.is_some()
             || (matches!(left, ForEachLeft::Pattern(_))
@@ -1577,7 +1577,7 @@ impl<'a> Cx<'a> {
     }
 
     fn enum_decl(&mut self, members: &'a [EnumMember<'a>], span: Span) {
-        let Some(&binding) = self.t.decls.get(&span.start) else {
+        let Some(binding) = self.t.decls.get(span.start) else {
             return;
         };
         let object = self.alloc();
@@ -1628,9 +1628,9 @@ impl<'a> Cx<'a> {
     }
 
     fn namespace_decl(&mut self, name: &str, body: &'a [Stmt<'a>], span: Span) {
-        let (Some(&binding), Some(&func)) = (
-            self.t.decls.get(&span.start),
-            self.t.func_of.get(&span.start),
+        let (Some(binding), Some(func)) = (
+            self.t.decls.get(span.start),
+            self.t.func_of.get(span.start),
         ) else {
             return;
         };
@@ -1680,7 +1680,7 @@ impl<'a> Cx<'a> {
                     },
                     value,
                 );
-                if let Some(&binding) = self.t.decls.get(&class.span.start) {
+                if let Some(binding) = self.t.decls.get(class.span.start) {
                     self.store_binding(binding, value);
                 }
                 self.store_global(value, "default");

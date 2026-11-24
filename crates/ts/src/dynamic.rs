@@ -63,7 +63,7 @@ pub struct EvalCode {
 /// # Errors
 /// A syntax error in `source` (including `TypeScript` syntax), or a malformed environment.
 pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileError> {
-    let arena = crate::ParseScratch::new();
+    let arena = crate::ParseScratch::new(source.len());
     let program = parser::parse(source, &arena, Mode::Script, Dialect::JavaScript)?;
     let (environment, global) = match scope {
         Scope::Direct(environment) => (environment, false),
@@ -76,7 +76,7 @@ pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileE
 /// introduces global declarations even in strict mode and keeps lexical declarations
 /// in the context's declarative environment.
 pub fn compile_script(source: &str, filename: &str) -> Result<(EvalCode, bool), CompileError> {
-    let arena = crate::ParseScratch::new();
+    let arena = crate::ParseScratch::new(source.len());
     let program = parser::parse(source, &arena, Mode::Script, Dialect::JavaScript)?;
     let strict = has_use_strict(&program, source);
     let code = compile_program(program, source, &arena, GLOBAL_ENVIRONMENT, true, Some(filename))?;
@@ -95,7 +95,7 @@ pub fn compile_script(source: &str, filename: &str) -> Result<(EvalCode, bool), 
 /// A syntax error in either part or in the whole function.
 pub fn compile_function(params: &str, body: &str) -> Result<EvalCode, CompileError> {
     let wrap = |params: &str, body: &str| format!("(function anonymous({params}\n) {{\n{body}\n}})");
-    let mut arena = crate::ParseScratch::new();
+    let mut arena = crate::ParseScratch::new(params.len().saturating_add(body.len()));
     function_expression(&wrap(params, ""), &arena)?;
     function_expression(&wrap("", body), &arena)?;
     arena.reset();

@@ -85,6 +85,9 @@ pub(crate) fn compile_eval_unit(
         scratch: ScratchStack::default(),
         error: None,
         classes: home.into_iter().collect(),
+        lazy: None,
+        root_nested: false,
+        root_qualname: None,
     };
     let unit = cx.compile_unit(
         func,

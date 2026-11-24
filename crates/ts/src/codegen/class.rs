@@ -181,15 +181,15 @@ impl<'a> Cx<'a> {
                     MethodKind::Set => format!("set #{private}"),
                 };
                 let value = self.alloc();
-                let func = t.func_of[&span.start];
+                let func = t.func_of.at(span.start);
                 self.make_function(func, &label, Body::Function { head: FunctionHead::Method(key, *kind), params, body }, value, *span);
-                self.store_binding(info.private_fns[&span.start], value);
+                self.store_binding(info.private_fns.at(span.start), value);
                 self.free_reg(value);
                 continue;
             }
             let name = static_key(key);
             if *kind == MethodKind::Method {
-                let func = t.func_of[&span.start];
+                let func = t.func_of.at(span.start);
                 let value = self.alloc();
                 let label = name.as_deref().unwrap_or("<computed>");
                 self.make_function(func, label, Body::Function { head: FunctionHead::Method(key, *kind), params, body }, value, *span);
@@ -218,7 +218,7 @@ impl<'a> Cx<'a> {
                     Some(ClassMember::Method {
                         params, body, span, key, kind, ..
                     }) => {
-                        let func = t.func_of[&span.start];
+                        let func = t.func_of.at(span.start);
                         let label = match &name {
                             Some(name) => format!("{prefix} {name}"),
                             None => "<computed>".into(),
@@ -505,7 +505,7 @@ impl<'a> Cx<'a> {
         start: u32,
     ) {
         let brand = self.load_binding(self.private_binding(class, name));
-        let function = self.load_binding(self.t.classes[&class.span.start].private_fns[&start]);
+        let function = self.load_binding(self.t.classes[&class.span.start].private_fns.at(start));
         let op = match kind {
             MethodKind::Method => JsPrivateOp::Method,
             MethodKind::Get => JsPrivateOp::Getter,

@@ -28,10 +28,12 @@ pub(crate) mod dynamic;
 mod expr;
 mod stmt;
 
+use std::sync::Arc;
+
 use abi::Op;
 use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, ScratchStack, SlotSet, UnitMeta};
 use compiler::opflags::{JsControlOp, MAKE_CELL_KEEP, MAKE_CELL_LAZY_EMPTY, RESUME_START};
-use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location};
+use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location, Sites};
 use frontend::ast::PyStr;
 use frontend::hash::FastMap;
 
@@ -53,11 +55,9 @@ pub fn compile_program(
 /// Compiles `program`, analyzed into `table` and read from `filename`, to its module code
 /// unit.
 ///
-/// A `commonjs` module's unit has `CodeFlags::JS_COMMONJS` and starts by binding Node's
-/// module wrapper names (`exports`, `require`, `module`, `__filename`, `__dirname`) and its
-/// top-level `this` in its globals: it calls `Intrinsic::JsImport` with the specifier
-/// `"internal:commonjs"`, and its lexical top-level `this` reads the global named `this`
-/// that call bound.
+/// A `commonjs` module's unit has `CodeFlags::JS_COMMONJS`. If its code can observe the
+/// wrapper, it first calls `JsImport("internal:commonjs", …)` to bind Node's wrapper
+/// names (`exports`, `require`, `module`, `__filename`, `__dirname`) and top-level `this`.
 pub fn compile_analyzed(
     program: &Program,
     table: &ScopeTable,
@@ -66,6 +66,17 @@ pub fn compile_analyzed(
     commonjs: bool,
 ) -> Result<CodeUnit, CompileError> {
     compile_with(program, table, source, filename, commonjs, !commonjs)
+}
+
+/// Minimum source byte length for an inner plain-JS function to be compiled lazily.
+const LAZY_MIN_BYTES: u32 = 128;
+
+/// State for collecting deferred inner plain-JS functions during compilation.
+pub(crate) struct LazyCx {
+    pub source: Option<Arc<str>>,
+    pub filename: Option<Arc<str>>,
+    pub source_offset: u32,
+    pub units: Vec<crate::LazyJsUnit>,
 }
 
 /// [`compile_analyzed`], with `esm` saying whether the unit gets the ES module prologue.
@@ -88,6 +99,9 @@ fn compile_with(
         scratch: ScratchStack::default(),
         error: None,
         classes: Vec::new(),
+        lazy: None,
+        root_nested: false,
+        root_qualname: None,
     };
     let unit = cx.compile_unit(
         scope::MODULE,
@@ -98,6 +112,89 @@ fn compile_with(
     match cx.error {
         Some(error) => Err(error),
         None => Ok(unit),
+    }
+}
+
+/// Compiles `program` with eligible plain-JS inner functions deferred into `LazyModule::lazy_units`.
+pub(crate) fn compile_analyzed_lazy(
+    program: &Program,
+    table: &ScopeTable,
+    source: &str,
+    filename: &str,
+    commonjs: bool,
+    allow_lazy: bool,
+) -> Result<crate::LazyModule, CompileError> {
+    let mut cx = Cx {
+        t: table,
+        source,
+        filename,
+        lower_callable_source: program.lower_callable_source,
+        commonjs,
+        esm: !commonjs,
+        units: Vec::new(),
+        scratch: ScratchStack::default(),
+        error: None,
+        classes: Vec::new(),
+        lazy: allow_lazy.then(|| LazyCx {
+            source: None,
+            filename: None,
+            source_offset: 0,
+            units: Vec::new(),
+        }),
+        root_nested: false,
+        root_qualname: None,
+    };
+    let unit = cx.compile_unit(
+        scope::MODULE,
+        "<module>",
+        Body::Module(&program.body),
+        Span::new(0, 0, 1, 1),
+    );
+    match cx.error {
+        Some(error) => Err(error),
+        None => Ok(crate::LazyModule {
+            unit,
+            lazy_units: cx.lazy.map_or_else(Vec::new, |lazy| lazy.units),
+        }),
+    }
+}
+
+/// Compiles one deferred plain-JS function on first invocation.
+pub(crate) fn compile_lazy_unit<'a>(
+    lazy: &'a crate::LazyJsUnit,
+    table: &'a ScopeTable<'a>,
+    func: FuncId,
+    body: Body<'a>,
+    span: Span,
+) -> Result<crate::LazyModule, CompileError> {
+    let slice = lazy.source_slice();
+    let mut cx = Cx {
+        t: table,
+        source: slice,
+        filename: &lazy.filename,
+        lower_callable_source: false,
+        commonjs: lazy.commonjs,
+        esm: false,
+        units: Vec::new(),
+        scratch: ScratchStack::default(),
+        error: None,
+        classes: Vec::new(),
+        lazy: Some(LazyCx {
+            source: Some(Arc::clone(&lazy.source)),
+            filename: Some(Arc::clone(&lazy.filename)),
+            source_offset: lazy.start,
+            units: Vec::new(),
+        }),
+        root_nested: lazy.is_nested,
+        root_qualname: Some(&lazy.qualname),
+    };
+    let unit = cx.compile_unit(func, &lazy.name, body, span);
+    match cx.error {
+        Some(error) => Err(error),
+        None => Ok(crate::LazyModule {
+            unit,
+            lazy_units: cx.lazy.map_or_else(Vec::new, |lazy| lazy.units),
+        }),
     }
 }
 
@@ -298,6 +395,12 @@ pub(crate) struct Cx<'a> {
     /// The inner name bindings of the classes being compiled, innermost last (the home
     /// objects `super` uses).
     pub classes: Vec<BindingId>,
+    /// Lazy inner-function state when compiling with lazy plain-JS codegen enabled.
+    pub lazy: Option<LazyCx>,
+    /// Whether the root unit being compiled carries `CodeFlags::NESTED` (for lazy functions).
+    pub root_nested: bool,
+    /// Explicit `co_qualname` for the root unit being compiled (for lazy functions).
+    pub root_qualname: Option<&'a str>,
 }
 
 /// The source location of `span` (0-based byte-ish columns, one line).
@@ -758,6 +861,7 @@ impl<'a> Cx<'a> {
         if scope
             .parent
             .is_some_and(|parent| self.t.funcs[parent].kind != FuncKind::Module)
+            || (self.units.is_empty() && self.root_nested)
         {
             flags |= CodeFlags::NESTED;
         }
@@ -809,7 +913,9 @@ impl<'a> Cx<'a> {
     }
 
     fn qualname(&self, name: &str) -> Box<str> {
-        let Some(parent) = self.units.last() else { return name.into() };
+        let Some(parent) = self.units.last() else {
+            return self.root_qualname.unwrap_or(name).into();
+        };
         let separator = match self.t.funcs[parent.func].kind {
             FuncKind::Module => return name.into(),
             FuncKind::ClassBody => ".",
@@ -820,6 +926,199 @@ impl<'a> Cx<'a> {
         result.push_str(separator);
         result.push_str(name);
         result.into_boxed_str()
+    }
+
+    /// If `func` is eligible for lazy plain-JS codegen, records its [`crate::LazyJsUnit`]
+    /// and returns a zero-allocation stub `CodeUnit` (`code.is_empty()`, `framesize = index`).
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "straight-line eligibility checks and capture packing for lazy JS functions"
+    )]
+    pub(crate) fn try_make_lazy(
+        &mut self,
+        func: FuncId,
+        name: &str,
+        body: Body<'a>,
+        span: Span,
+    ) -> Option<CodeUnit> {
+        if self.lazy.is_none() || self.lower_callable_source {
+            return None;
+        }
+        if span.end <= span.start
+            || span.end - span.start < LAZY_MIN_BYTES
+            || (span.end as usize) > self.source.len()
+        {
+            return None;
+        }
+        let t = self.t;
+        let scope = &t.funcs[func];
+        let form = match (scope.kind, body) {
+            (FuncKind::Function, Body::Function { .. }) => crate::LazyFuncForm::Function,
+            (FuncKind::Arrow, Body::Function { .. } | Body::Arrow { .. }) => {
+                crate::LazyFuncForm::Arrow
+            }
+            (
+                FuncKind::Method | FuncKind::Getter | FuncKind::Setter | FuncKind::StaticMethod,
+                Body::Function {
+                    head: FunctionHead::Method(key, _),
+                    ..
+                },
+            ) if !matches!(key, PropKey::Computed(_) | PropKey::Private(_)) => {
+                crate::LazyFuncForm::ClassMethod
+            }
+            (
+                FuncKind::ObjectMethod,
+                Body::Function {
+                    head: FunctionHead::Method(key, _),
+                    ..
+                },
+            ) if !matches!(key, PropKey::Computed(_) | PropKey::Private(_)) => {
+                crate::LazyFuncForm::ObjectMethod
+            }
+            _ => return None,
+        };
+        let forbidden = scope::LAZY_USES_SUPER
+            | scope::LAZY_USES_PRIVATE
+            | scope::LAZY_USES_DIRECT_EVAL
+            | scope::LAZY_USES_TAGGED_TEMPLATE
+            | scope::LAZY_WRITES_READONLY_GLOBAL
+            | if scope.kind == FuncKind::Arrow {
+                scope::LAZY_USES_THIS
+            } else {
+                0
+            };
+        if (scope.lazy_flags & forbidden) != 0 {
+            return None;
+        }
+        for (i, &binding) in scope.free.iter().enumerate() {
+            let entry = &t.bindings[binding];
+            if entry.ns_mirror.is_some()
+                || matches!(entry.kind, BindKind::Hidden | BindKind::This | BindKind::ClassInner)
+            {
+                return None;
+            }
+            for &other in &scope.free[..i] {
+                if t.bindings[other].name == entry.name {
+                    return None;
+                }
+            }
+        }
+        for &binding in &scope.module_const_refs {
+            if !t.module_constants.contains_key(&binding) {
+                return None;
+            }
+            let const_name = &t.bindings[binding].name;
+            if scope
+                .free
+                .iter()
+                .any(|&cap| &t.bindings[cap].name == const_name)
+            {
+                return None;
+            }
+        }
+
+        let flags = self.unit_flags(func) | CodeFlags::JS_FUNCTION_METADATA;
+        let argcount = scope.argcount();
+        let js_length = js_length(body);
+        let qualname = self.qualname(name);
+        let is_nested = scope
+            .parent
+            .is_some_and(|parent| t.funcs[parent].kind != FuncKind::Module);
+
+        let captures: Box<[crate::LazyCapture]> = if scope.free.is_empty() {
+            Box::default()
+        } else {
+            scope
+                .free
+                .iter()
+                .map(|&binding| {
+                    let entry = &t.bindings[binding];
+                    crate::LazyCapture {
+                        name: entry.name.as_ref().into(),
+                        kind: entry.kind,
+                        import_name: t.import_values.get(&binding).cloned(),
+                        mirrors: if entry.mirrors.is_empty() {
+                            Box::default()
+                        } else {
+                            entry.mirrors.as_slice().into()
+                        },
+                    }
+                })
+                .collect()
+        };
+
+        let module_constants: Box<[(Box<str>, Constant)]> = if scope.module_const_refs.is_empty() {
+            Box::default()
+        } else {
+            scope
+                .module_const_refs
+                .iter()
+                .map(|&binding| {
+                    (
+                        t.bindings[binding].name.as_ref().into(),
+                        t.module_constants[&binding].clone(),
+                    )
+                })
+                .collect()
+        };
+
+        let source_slice = self.source;
+        let filename_slice = self.filename;
+        let commonjs = self.commonjs;
+        let lazy = self.lazy.as_mut().expect("checked above");
+        let source = Arc::clone(
+            lazy.source
+                .get_or_insert_with(|| Arc::from(source_slice)),
+        );
+        let filename = Arc::clone(
+            lazy.filename
+                .get_or_insert_with(|| Arc::from(filename_slice)),
+        );
+        let lazy_index = u32::try_from(lazy.units.len()).expect("lazy unit count fits u32");
+        lazy.units.push(crate::LazyJsUnit {
+            source,
+            start: lazy.source_offset + span.start,
+            end: lazy.source_offset + span.end,
+            first_line: span.line,
+            first_col: span.col,
+            name: name.into(),
+            qualname,
+            filename,
+            argcount,
+            flags,
+            js_length,
+            kind: scope.kind,
+            form,
+            commonjs,
+            is_nested,
+            captures,
+            module_constants,
+        });
+
+        Some(CodeUnit {
+            name: Box::default(),
+            qualname: Box::default(),
+            filename: Box::default(),
+            first_line: 0,
+            flags: CodeFlags::empty(),
+            argcount: 0,
+            posonly: 0,
+            kwonly: 0,
+            nlocals: 0,
+            framesize: lazy_index,
+            code: Vec::new(),
+            consts: Vec::new(),
+            children: Vec::new(),
+            names: Vec::new(),
+            slot_names: Vec::new(),
+            cells: Vec::new(),
+            sites: Sites::default(),
+            exceptions: Vec::new(),
+            positions: Vec::new(),
+            loops: Vec::new(),
+            docstring: None,
+            live_tops: Vec::new(),
+        })
     }
 
     /// Compiles scope `func` with `body` to a code unit named `name`, starting at the line
@@ -854,6 +1153,9 @@ impl<'a> Cx<'a> {
             slot_names.push(emit.name(".generator"));
         }
         let mut cells = FastMap::default();
+        let cell_count = scope.captured_locals + scope.free.len();
+        cells.reserve(cell_count);
+        emit.reserve_cells(cell_count);
         for &binding in &scope.slots {
             let entry = &t.bindings[binding];
             let name = emit.name(&entry.name);
@@ -925,7 +1227,7 @@ impl<'a> Cx<'a> {
     /// `span`: a function's or arrow's own text as parsed, a constructor's class text;
     /// `None` for module, class body, static initializer and namespace code and for
     /// synthetic units without source (an empty `span`, like eval code's).
-    fn js_source(&self, func: FuncId, body: Body<'a>, span: Span) -> Option<Box<str>> {
+    fn js_source(&self, func: FuncId, body: Body<'a>, span: Span) -> Option<String> {
         let span = match body {
             Body::Function { .. } | Body::Arrow { .. } => span,
             Body::Ctor { class, .. } => class.span,
@@ -937,7 +1239,7 @@ impl<'a> Cx<'a> {
         Some(if self.lower_callable_source {
             crate::emit_js::callable_source(self.source, raw.len(), self.t, func, body)
         } else {
-            raw.into()
+            raw.to_owned()
         })
     }
 
@@ -976,7 +1278,7 @@ impl<'a> Cx<'a> {
         match body {
             Body::Module(stmts) => {
                 self.function_entry(func, &[]);
-                if self.commonjs {
+                if self.commonjs && self.t.needs_commonjs_wrapper {
                     let bound = self.alloc();
                     self.import_module("internal:commonjs", bound);
                     self.free_reg(bound);

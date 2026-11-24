@@ -10,18 +10,16 @@
 //! [`describe`]d environment and those cells.
 //!
 //! The eval code itself is analyzed by [`analyze_eval`]: a synthetic outer scope (function
-//! [`MODULE`]) owns one binding per described entry, all of them captured, and the eval body
+//! [`super::MODULE`]) owns one binding per described entry, all of them captured, and the eval body
 //! is an arrow-like function nested in it (lexical `this`, `arguments`, `super`), whose own
 //! `free` list selects the environment cells its closure receives.
 
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use frontend::hash::FastMap;
-
 use super::{
     Analyzer, BindKind, BindingId, ExportTarget, FnBody, FrameKey, FuncId, FuncKind,
-    MODULE, ScopeTable,
+    LAZY_USES_DIRECT_EVAL, ScopeTable,
 };
 use crate::CompileError;
 use crate::ast::{Expr, Program};
@@ -249,23 +247,7 @@ pub fn analyze_eval<'p>(
     global_vars: bool,
     script_lexicals: bool,
 ) -> Result<EvalScope<'p>, CompileError> {
-    let mut analyzer = Analyzer {
-        t: ScopeTable::default(),
-        frames: Vec::new(),
-        names: FastMap::default(),
-        shadows: Vec::new(),
-        uses: Vec::new(),
-        per_iter: Vec::new(),
-        func: MODULE,
-        script: false,
-        deferred_const_uses: Vec::new(),
-        error: None,
-        ns_exports: FastMap::default(),
-        enum_members: FastMap::default(),
-        derived_ctors: Vec::new(),
-        field_initializers: None,
-        eval_in_function: outer.in_function,
-    };
+    let mut analyzer = Analyzer::new(false, outer.in_function);
     let outer_kind = if outer.arguments.is_some() {
         FuncKind::Function
     } else if outer.this.is_some() {
@@ -379,9 +361,11 @@ impl Analyzer<'_> {
         let Expr::Ident(name, span) = &**callee else {
             return;
         };
-        if &**name != "eval" || self.t.refs.contains_key(&span.start) {
+        if &**name != "eval" || self.t.refs.get(span.start).is_some() {
             return;
         }
+        self.t.needs_commonjs_wrapper = true;
+        self.mark_lazy_ancestors(self.func, super::MODULE, LAZY_USES_DIRECT_EVAL);
         let mut names: Vec<_> = self.names.values().map(|&at| self.shadows[at].binding).collect();
         names.sort_unstable_by_key(|&binding| &self.t.bindings[binding].name);
         // As `super` resolves: the innermost class, unless an object literal method

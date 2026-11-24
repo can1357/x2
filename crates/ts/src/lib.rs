@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use token::Span;
 
@@ -43,12 +44,16 @@ thread_local! {
 struct ParseScratch(Option<parser::ParseArena>);
 
 impl ParseScratch {
-    fn new() -> Self {
+    fn new(source_bytes: usize) -> Self {
         let arena = PARSE_SCRATCH
             .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
             .ok()
             .flatten()
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                // Keep initial arena proportional to source size so small files after
+                // `fork()` touch minimal CoW pages.
+                parser::ParseArena::with_capacity(source_bytes.saturating_mul(8).clamp(2048, 32 * 1024))
+            });
         Self(Some(arena))
     }
 }
@@ -70,8 +75,9 @@ impl DerefMut for ParseScratch {
 impl Drop for ParseScratch {
     fn drop(&mut self) {
         let Some(mut arena) = self.0.take() else { return };
-        // Do not retain a large one-off parse on a long-lived worker thread.
-        if arena.allocated_bytes() > 2 * 1024 * 1024 {
+        // Keep the TLS scratch arena compact (<= 64 KB) so post-fork small compiles
+        // don't fault across dozens of pre-fork CoW pages.
+        if arena.allocated_bytes() > 64 * 1024 {
             return;
         }
         arena.reset();
@@ -92,17 +98,45 @@ mod scratch_tests {
     #[test]
     fn scratch_is_reentrant_and_discards_large_arenas() {
         PARSE_SCRATCH.with(|slot| *slot.borrow_mut() = None);
-        let outer = ParseScratch::new();
+        let outer = ParseScratch::new(128);
         outer.alloc_slice_fill_copy(128, 1u8);
-        let inner = ParseScratch::new();
+        let inner = ParseScratch::new(256);
         inner.alloc_slice_fill_copy(256, 2u8);
         drop(inner);
         drop(outer);
-        let reused = ParseScratch::new();
+        let reused = ParseScratch::new(0);
         assert!(reused.allocated_bytes() > 0);
         reused.alloc_slice_fill_copy(3 * 1024 * 1024, 0u8);
         drop(reused);
         PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn commonjs_wrapper_is_controlled_by_observable_uses() {
+        let jsx = JsxOptions::default();
+        for (source, binds_wrapper) in [
+            ("console.log('hello');", false),
+            ("let require = 1; const module = 2; console.log(require + module);", false),
+            ("function f() { var __filename; return () => this; } f();", false),
+            ("function exports() {} exports();", false),
+            ("(() => () => this)();", true),
+            ("function f() { return __dirname; }", true),
+            ("module.exports = 2;", true),
+            ("exports.foo = 3;", true),
+            ("console.log(__filename);", true),
+            ("require('node:fs');", true),
+            ("function f() { return eval('require'); }", true),
+            ("void import('./other.cjs');", true),
+        ] {
+            let code = compile_module(source, "entry.cjs", &jsx).unwrap();
+            assert!(code.flags.contains(compiler::CodeFlags::JS_COMMONJS));
+            let has_prologue = code.consts.iter().any(|constant| {
+                matches!(constant, compiler::Constant::Str(value)
+                    if value.as_py_str().as_bytes() == b"internal:commonjs")
+            });
+            assert_eq!(has_prologue, binds_wrapper, "{source}");
+        }
+        assert!(compile_module("with ({}) {}", "entry.cjs", &jsx).is_err());
     }
 }
 
@@ -302,7 +336,7 @@ pub fn compile(
     mode: Mode,
     dialect: Dialect,
 ) -> Result<compiler::CodeUnit, CompileError> {
-    let arena = ParseScratch::new();
+    let arena = ParseScratch::new(source.len());
     let program = parser::parse(source, &arena, mode, dialect)?;
     let unit = codegen::compile_program(&program, source, filename, mode)?;
     verified(unit)
@@ -348,6 +382,237 @@ pub fn compile_module(
     compile_module_with_dialect(source, filename, Dialect::of_filename(filename), parses_jsx(filename).then_some(jsx))
 }
 
+/// One outer closure binding captured by a [`LazyJsUnit`], in exact closure slot order `0..N`.
+#[derive(Clone, Debug)]
+pub struct LazyCapture {
+    /// Binding name in the enclosing lexical environment.
+    pub name: Box<str>,
+    /// Original binding kind (`Let`, `Const`, `Var`, `Function`, `FuncName`, `Import`, ...).
+    pub kind: scope::BindKind,
+    /// Export name when this binding is a live ES module import (`table.import_values`).
+    pub import_name: Option<Box<str>>,
+    /// Export alias globals mirrored on writes (`export { x as y }`).
+    pub mirrors: Box<[Box<str>]>,
+}
+
+/// Syntax form of a [`LazyJsUnit`]'s source slice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LazyFuncForm {
+    /// `[async] function[*] [name](...) { ... }`
+    Function,
+    /// `[async] (...) => ...`
+    Arrow,
+    /// `[static] [async] [*] [get|set] name(...) { ... }`
+    ClassMethod,
+    /// `[async] [*] [get|set] name(...) { ... }`
+    ObjectMethod,
+}
+
+/// A deferred plain-JS inner function compiled on first invocation via [`compile_lazy_function`].
+#[derive(Clone, Debug)]
+pub struct LazyJsUnit {
+    /// Shared module source text.
+    pub source: Arc<str>,
+    /// Start byte offset in `source`.
+    pub start: u32,
+    /// End byte offset in `source`.
+    pub end: u32,
+    /// 1-based line of `start` in `source`.
+    pub first_line: u32,
+    /// 1-based char column of `start` in `source`.
+    pub first_col: u32,
+    /// `co_name`.
+    pub name: Box<str>,
+    /// `co_qualname`.
+    pub qualname: Box<str>,
+    /// Shared `co_filename`.
+    pub filename: Arc<str>,
+    /// Positional parameter slots (`this` included when present).
+    pub argcount: u32,
+    /// Exact final `co_flags` (including `CodeFlags::JS_FUNCTION_METADATA`).
+    pub flags: compiler::CodeFlags,
+    /// Formal JavaScript `Function.prototype.length`.
+    pub js_length: u32,
+    /// Function scope kind.
+    pub kind: scope::FuncKind,
+    /// Syntax form of `&source[start..end]`.
+    pub form: LazyFuncForm,
+    /// Whether the enclosing module is CommonJS.
+    pub commonjs: bool,
+    /// Whether this function is nested inside a non-module scope (`CodeFlags::NESTED`).
+    pub is_nested: bool,
+    /// Ordered closure captures matching `MAKE_FUNCTION`'s closure slots `0..N`.
+    pub captures: Box<[LazyCapture]>,
+    /// Private module-level primitive constants folded inside this function.
+    pub module_constants: Box<[(Box<str>, compiler::Constant)]>,
+}
+
+impl LazyJsUnit {
+    /// The original JavaScript source slice of this function.
+    #[must_use]
+    pub fn source_slice(&self) -> &str {
+        &self.source[self.start as usize..self.end as usize]
+    }
+}
+
+/// Output of [`compile_module_lazy`] or [`compile_lazy_function`].
+#[derive(Clone, Debug)]
+pub struct LazyModule {
+    /// Root code unit (stub children with `code.is_empty()` index `lazy_units` by `framesize`).
+    pub unit: compiler::CodeUnit,
+    /// Deferred inner plain-JS functions referenced by stub children in `unit`.
+    pub lazy_units: Vec<LazyJsUnit>,
+}
+
+/// Compiles a source file as a module, deferring bytecode generation of eligible plain-JS
+/// inner functions until first invocation while running full lex + parse + scope analysis
+/// eagerly so all syntax/early errors, strict mode, hoisting, and captures stay identical.
+///
+/// # Errors
+/// A rejected program.
+pub fn compile_module_lazy(
+    source: &str,
+    filename: &str,
+    jsx: &JsxOptions,
+) -> Result<LazyModule, CompileError> {
+    compile_module_lazy_with_dialect(
+        source,
+        filename,
+        Dialect::of_filename(filename),
+        parses_jsx(filename).then_some(jsx),
+    )
+}
+
+/// [`compile_module_lazy`] with explicit dialect and JSX options.
+///
+/// # Errors
+/// A rejected program.
+pub fn compile_module_lazy_with_dialect(
+    source: &str,
+    filename: &str,
+    dialect: Dialect,
+    jsx: Option<&JsxOptions>,
+) -> Result<LazyModule, CompileError> {
+    let mode = Mode::Module;
+    let arena = ParseScratch::new(source.len());
+    let program = parser::parse_with_jsx(source, &arena, mode, dialect, jsx)?;
+    let table = scope::analyze(&program, mode)?;
+    let commonjs = is_commonjs(&program, &table, filename)?;
+    let allow_lazy = dialect == Dialect::JavaScript && !program.lower_callable_source;
+    let mut module = codegen::compile_analyzed_lazy(
+        &program,
+        &table,
+        source,
+        filename,
+        commonjs,
+        allow_lazy,
+    )?;
+    if module.lazy_units.is_empty() {
+        module.unit = verified(module.unit)?;
+    }
+    Ok(module)
+}
+
+/// Compiles one deferred [`LazyJsUnit`] on first invocation.
+///
+/// # Errors
+/// A rejected function or code-unit limit error.
+pub fn compile_lazy_function(lazy: &LazyJsUnit) -> Result<LazyModule, CompileError> {
+    let slice = lazy.source_slice();
+    let arena = ParseScratch::new(slice.len());
+    let parsed = parser::parse_lazy_function(
+        slice,
+        lazy.first_line,
+        lazy.first_col,
+        lazy.form,
+        &arena,
+    )?;
+    let (span, params, scope_body, is_async, is_generator, codegen_body) = match parsed {
+        parser::ParsedLazyFunc::Function {
+            name,
+            params,
+            body,
+            is_async,
+            is_generator,
+            span,
+        } => (
+            span,
+            params,
+            scope::LazyBody::Stmts(body),
+            is_async,
+            is_generator,
+            codegen::Body::Function {
+                head: codegen::FunctionHead::Function(name),
+                params,
+                body,
+            },
+        ),
+        parser::ParsedLazyFunc::Arrow {
+            params,
+            body,
+            is_async,
+            span,
+        } => {
+            let (scope_body, codegen_body) = match body {
+                ast::ArrowBody::Expr(expr) => (
+                    scope::LazyBody::Expr(expr),
+                    codegen::Body::Arrow { params, body: expr },
+                ),
+                ast::ArrowBody::Block(stmts) => (
+                    scope::LazyBody::Stmts(stmts),
+                    codegen::Body::Function {
+                        head: codegen::FunctionHead::Arrow,
+                        params,
+                        body: stmts,
+                    },
+                ),
+            };
+            (span, params, scope_body, is_async, false, codegen_body)
+        }
+        parser::ParsedLazyFunc::Method {
+            key,
+            kind,
+            params,
+            body,
+            is_async,
+            is_generator,
+            span,
+        } => (
+            span,
+            params,
+            scope::LazyBody::Stmts(body),
+            is_async,
+            is_generator,
+            codegen::Body::Function {
+                head: codegen::FunctionHead::Method(arena.alloc(key), kind),
+                params,
+                body,
+            },
+        ),
+    };
+    let analyzed = scope::analyze_lazy(
+        lazy.kind,
+        span.start,
+        params,
+        scope_body,
+        is_async,
+        is_generator,
+        &lazy.captures,
+        &lazy.module_constants,
+    )?;
+    let mut module = codegen::compile_lazy_unit(
+        lazy,
+        &analyzed.table,
+        analyzed.func,
+        codegen_body,
+        span,
+    )?;
+    if module.lazy_units.is_empty() {
+        module.unit = verified(module.unit)?;
+    }
+    Ok(module)
+}
+
 /// Compiles an in-memory module under its actual module ID, with the syntax selected by its
 /// loader rather than inferred from that ID (which need not be a filesystem path).
 ///
@@ -360,7 +625,7 @@ pub fn compile_module_with_dialect(
     jsx: Option<&JsxOptions>,
 ) -> Result<compiler::CodeUnit, CompileError> {
     let mode = Mode::Module;
-    let arena = ParseScratch::new();
+    let arena = ParseScratch::new(source.len());
     let program = parser::parse_with_jsx(source, &arena, mode, dialect, jsx)?;
     let table = scope::analyze(&program, mode)?;
     let commonjs = is_commonjs(&program, &table, filename)?;

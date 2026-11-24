@@ -624,6 +624,7 @@ pub struct Code {
     /// [`JitPolicy`] bits a program set on this code (`bun:jsc`'s tier controls); zero
     /// from allocation.
     jit_policy: Cell<u8>,
+    narrow_positions: Cell<bool>,
     /// The name of each attribute site (immutable descriptors the cache arrays are built from).
     attr_names: Table<NameIdx>,
     /// The name of each global site.
@@ -643,10 +644,8 @@ pub struct Code {
     /// The live tops: one byte per word when `framesize` fits a byte, else two
     /// ([`Self::live_tops_wide`] views the same table).
     live_tops_narrow: Table<u8>,
-    /// The position runs when some run does not fit [`NarrowPosition`]; empty otherwise.
+    /// The position runs; `narrow_positions` selects the entry layout.
     positions: Table<PositionEntry>,
-    /// The position runs, eight bytes each, when every run fits; empty otherwise.
-    positions_narrow: Table<NarrowPosition>,
     loops: Table<u32>,
     hot: Table<u16>,
     name: ValueCell,
@@ -670,22 +669,43 @@ pub struct Code {
     /// The analyses computed the first time they are needed ([`Analyses`]); null until then,
     /// released with the code.
     analyses: Cell<*mut Analyses>,
-    /// Owned blob Arc or boxed in-memory unit while deferred; `blob_unit` selects the type.
+    /// A strong reference to the blob or the compiled tree; `blob_unit` selects the type.
     pending: Cell<*const ()>,
+    /// Element pointer into the backing tree while `pending` is tagged `PENDING_UNIT`
+    /// (`*const CodeUnit`) or `LAZY_JS_UNIT` (`*const ts::LazyJsUnit`).
+    pending_data: Cell<*const ()>,
 }
 
 /// `blob_unit` tag for an in-memory unit rather than a blob index.
 const PENDING_UNIT: u32 = u32::MAX;
+/// `blob_unit` tag for a deferred plain-JS inner function (`ts::LazyJsUnit`).
+const LAZY_JS_UNIT: u32 = u32::MAX - 1;
 
-#[derive(Clone)]
+struct UnitOwner {
+    children: Vec<CodeUnit>,
+    lazy: Option<Arc<Vec<ts::LazyJsUnit>>>,
+}
+
 struct PendingUnit {
-    owner: Arc<Vec<CodeUnit>>,
+    owner: Arc<UnitOwner>,
     unit: NonNull<CodeUnit>,
 }
 
 impl PendingUnit {
     fn unit(&self) -> &CodeUnit {
         // SAFETY: `unit` points into the immutable tree kept alive by `owner`.
+        unsafe { self.unit.as_ref() }
+    }
+}
+
+struct PendingLazyJs {
+    _owner: Arc<Vec<ts::LazyJsUnit>>,
+    unit: NonNull<ts::LazyJsUnit>,
+}
+
+impl PendingLazyJs {
+    fn unit(&self) -> &ts::LazyJsUnit {
+        // SAFETY: `unit` points into the immutable table kept alive by `_owner`.
         unsafe { self.unit.as_ref() }
     }
 }
@@ -943,7 +963,7 @@ impl Code {
     /// Pins the backing blob over an allocation or reentrant call.
     fn pending_blob(&self) -> Option<Arc<Blob>> {
         let ptr = self.pending.get();
-        if ptr.is_null() || self.blob_unit.get() == PENDING_UNIT {
+        if ptr.is_null() || self.blob_unit.get() >= LAZY_JS_UNIT {
             return None;
         }
         let ptr = ptr.cast::<Blob>();
@@ -954,24 +974,68 @@ impl Code {
         }
     }
 
-    fn pending_unit(&self) -> Option<&PendingUnit> {
-        if self.blob_unit.get() != PENDING_UNIT {
+    fn pending_unit(&self) -> Option<&CodeUnit> {
+        if self.blob_unit.get() != PENDING_UNIT || self.pending.get().is_null() {
             return None;
         }
-        // SAFETY: a non-null pointer under this tag is the box owned by this code.
-        // Its borrow must not cross a callback which could prepare the code.
-        unsafe { self.pending.get().cast::<PendingUnit>().as_ref() }
+        // SAFETY: `pending` pins the immutable tree containing `pending_data`.
+        // The borrow must not cross a callback which could prepare this code.
+        unsafe { self.pending_data.get().cast::<CodeUnit>().as_ref() }
+    }
+
+    /// Pins the compiled tree over an allocation or reentrant call.
+    fn pin_pending_unit(&self) -> Option<PendingUnit> {
+        let unit = NonNull::from(self.pending_unit()?);
+        let ptr = self.pending.get().cast::<UnitOwner>();
+        // SAFETY: `pending` still owns one strong reference under the GIL.
+        let owner = unsafe {
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        };
+        Some(PendingUnit { owner, unit })
+    }
+
+    fn pending_lazy_js(&self) -> Option<&ts::LazyJsUnit> {
+        if self.blob_unit.get() != LAZY_JS_UNIT || self.pending.get().is_null() {
+            return None;
+        }
+        // SAFETY: `pending` pins the immutable `Vec<ts::LazyJsUnit>` containing `pending_data`.
+        unsafe { self.pending_data.get().cast::<ts::LazyJsUnit>().as_ref() }
+    }
+
+    /// Pins the deferred JS function table over an allocation or reentrant call.
+    fn pin_lazy_js(&self) -> Option<PendingLazyJs> {
+        let unit = NonNull::from(self.pending_lazy_js()?);
+        let ptr = self.pending.get().cast::<Vec<ts::LazyJsUnit>>();
+        // SAFETY: `pending` still owns one strong reference under the GIL.
+        let owner = unsafe {
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        };
+        Some(PendingLazyJs {
+            _owner: owner,
+            unit,
+        })
     }
 
     fn release_pending(&self) {
         let pending = self.pending.replace(null());
         if !pending.is_null() {
-            if self.blob_unit.get() == PENDING_UNIT {
-                // SAFETY: exactly one box was published in this field.
-                drop(unsafe { Box::from_raw(pending.cast_mut().cast::<PendingUnit>()) });
-            } else {
-                // SAFETY: exactly one strong reference was published in this field.
-                drop(unsafe { Arc::from_raw(pending.cast::<Blob>()) });
+            match self.blob_unit.get() {
+                PENDING_UNIT => {
+                    self.pending_data.set(null());
+                    // SAFETY: exactly one strong reference was published in this field.
+                    drop(unsafe { Arc::from_raw(pending.cast::<UnitOwner>()) });
+                }
+                LAZY_JS_UNIT => {
+                    self.pending_data.set(null());
+                    // SAFETY: exactly one strong reference was published in this field.
+                    drop(unsafe { Arc::from_raw(pending.cast::<Vec<ts::LazyJsUnit>>()) });
+                }
+                _ => {
+                    // SAFETY: exactly one strong reference was published in this field.
+                    drop(unsafe { Arc::from_raw(pending.cast::<Blob>()) });
+                }
             }
         }
     }
@@ -982,14 +1046,16 @@ impl Code {
         let pending = self.pending.get();
         if let Some(unit) = self.pending_unit() {
             return unit
-                .unit()
                 .cells
                 .iter()
                 .copied()
                 .filter(|&cell| is_free(cell))
                 .count();
         }
-        // SAFETY: a non-null pointer after the unit case above points to the owned blob.
+        if let Some(lazy) = self.pending_lazy_js() {
+            return lazy.captures.len();
+        }
+        // SAFETY: a non-null pointer after the unit/lazy cases above points to the owned blob.
         if let Some(blob) = unsafe { pending.cast::<Blob>().as_ref() } {
             blob.unit(self.blob_unit.get())
                 .expect("indexed code unit")
@@ -1669,11 +1735,33 @@ impl Code {
         unsafe { &*analyses }
     }
 
+    const fn narrow_position_table(&self) -> &Table<NarrowPosition> {
+        // SAFETY: `Table<T>` has the same layout for any `T`. Its element type is
+        // used only when writing/reading the entries in the separate load block.
+        unsafe { &*(&raw const self.positions).cast::<Table<NarrowPosition>>() }
+    }
+
+    fn narrow_position_runs(&self) -> &[NarrowPosition] {
+        if self.narrow_positions.get() {
+            self.block_table(self.narrow_position_table())
+        } else {
+            &[]
+        }
+    }
+
+    fn wide_position_runs(&self) -> &[PositionEntry] {
+        if self.narrow_positions.get() {
+            &[]
+        } else {
+            self.block_table(&self.positions)
+        }
+    }
+
     /// The position table runs (decoded when stored narrow).
     pub fn positions(&self) -> Cow<'_, [PositionEntry]> {
-        let narrow = self.block_table(&self.positions_narrow);
+        let narrow = self.narrow_position_runs();
         if narrow.is_empty() {
-            return Cow::Borrowed(self.block_table(&self.positions));
+            return Cow::Borrowed(self.wide_position_runs());
         }
         let first_line = self.first_line();
         Cow::Owned(narrow.iter().map(|run| run.entry(first_line)).collect())
@@ -1681,8 +1769,12 @@ impl Code {
 
     /// Bytes the position table occupies in the load block.
     pub const fn position_bytes(&self) -> usize {
-        self.positions.len() * size_of::<PositionEntry>()
-            + self.positions_narrow.len() * size_of::<NarrowPosition>()
+        let entry_size = if self.narrow_positions.get() {
+            size_of::<NarrowPosition>()
+        } else {
+            size_of::<PositionEntry>()
+        };
+        self.positions.len() * entry_size
     }
 
     /// The positions introspection shows (`co_positions()`, `co_lines()`, `dis`), one per code word.
@@ -1710,10 +1802,10 @@ impl Code {
         };
         let first_line = self.first_line();
         let mut positions = self
-            .block_table(&self.positions_narrow)
+            .narrow_position_runs()
             .iter()
             .map(move |entry| entry.entry(first_line))
-            .chain(self.block_table(&self.positions).iter().copied())
+            .chain(self.wide_position_runs().iter().copied())
             .peekable();
         let mut pc = 0;
         let mut own = Location::NONE;
@@ -1792,7 +1884,7 @@ impl Code {
         // Every raw position run contributes at most one shown run; a positionless run
         // can delay its start through leading jumps, but that cannot add a transition.
         // Each shown run then adds at most one partial eight-word entry.
-        let runs = 1 + self.positions.len() + self.positions_narrow.len();
+        let runs = 1 + self.positions.len();
         let entries = words.min(words / 8 + runs);
         entries > limit / LineTableEntry::MAX_SIZE
     }
@@ -1809,14 +1901,14 @@ impl Code {
 
     /// The source range of the instruction at word offset `pc` ([`Location::NONE`] if none).
     pub fn location(&self, pc: u32) -> Location {
-        let narrow = self.block_table(&self.positions_narrow);
+        let narrow = self.narrow_position_runs();
         if !narrow.is_empty() {
             let after = narrow.partition_point(|run| u32::from(run.pc) <= pc);
             return after.checked_sub(1).map_or(Location::NONE, |index| {
                 narrow[index].entry(self.first_line()).location
             });
         }
-        let table = self.block_table(&self.positions);
+        let table = self.wide_position_runs();
         let after = table.partition_point(|entry| entry.pc <= pc);
         after
             .checked_sub(1)
@@ -2134,26 +2226,91 @@ pub fn init(rt: &mut Rt) {
 
 /// Loads a compiler unit without encoding it as a cache file.
 pub fn load(vm: &mut VmThread, unit: &CodeUnit) -> PyResult<Gc<Code>> {
-    let owner = (!unit.children.is_empty()).then(|| Arc::new(unit.children.clone()));
+    let owner = (!unit.children.is_empty()).then(|| {
+        Arc::new(UnitOwner {
+            children: unit.children.clone(),
+            lazy: None,
+        })
+    });
     load_unit(vm, unit, owner.as_ref())
 }
 
 /// Loads a freshly compiled tree, retaining unprepared descendants without copying it.
 pub fn load_owned(vm: &mut VmThread, mut unit: CodeUnit) -> PyResult<Gc<Code>> {
-    let owner = (!unit.children.is_empty()).then(|| Arc::new(core::mem::take(&mut unit.children)));
+    let owner = (!unit.children.is_empty()).then(|| {
+        Arc::new(UnitOwner {
+            children: core::mem::take(&mut unit.children),
+            lazy: None,
+        })
+    });
     load_unit(vm, &unit, owner.as_ref())
+}
+
+/// Loads a freshly compiled JS module whose eligible inner functions are deferred until first call.
+pub fn load_lazy_js(vm: &mut VmThread, mut module: ts::LazyModule) -> PyResult<Gc<Code>> {
+    let lazy = (!module.lazy_units.is_empty()).then(|| Arc::new(module.lazy_units));
+    let owner = (!module.unit.children.is_empty()).then(|| {
+        Arc::new(UnitOwner {
+            children: core::mem::take(&mut module.unit.children),
+            lazy,
+        })
+    });
+    load_unit(vm, &module.unit, owner.as_ref())
 }
 
 fn load_unit(
     vm: &mut VmThread,
     unit: &CodeUnit,
-    owner: Option<&Arc<Vec<CodeUnit>>>,
+    owner: Option<&Arc<UnitOwner>>,
 ) -> PyResult<Gc<Code>> {
     rooted(vm, 1, |vm, roots| {
         let code = new_unit_shell(&mut vm.rt, unit, Value::UNBOUND)?;
         roots.set(0, code.value(&vm.rt));
-        let children = owner.map_or(&[][..], |owner| owner.as_slice());
+        let children = owner.map_or(&[][..], |owner| owner.children.as_slice());
         prepare_unit(vm, code, unit, children, owner)?;
+        Ok(code)
+    })
+}
+
+fn new_lazy_js_shell(
+    rt: &mut Rt,
+    lazy: &ts::LazyJsUnit,
+    filename: Value,
+) -> PyResult<Gc<Code>> {
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, unit_string(rt, &lazy.name, true)?);
+        roots.set(
+            1,
+            if &*lazy.qualname == &*lazy.name {
+                roots[0]
+            } else {
+                unit_string(rt, &lazy.qualname, false)?
+            },
+        );
+        roots.set(
+            2,
+            if filename.is_unbound() {
+                unit_string(rt, &lazy.filename, false)?
+            } else {
+                filename
+            },
+        );
+        let code = rt.alloc::<Code>(rt.ty(BuiltinType::Code), size_of::<Code>())?;
+        let param_base = lazy.flags.param_base();
+        code.argcount.set(lazy.argcount);
+        code.posonly.set(0);
+        code.kwonly.set(0);
+        code.nlocals.set(0);
+        code.framesize.set(0);
+        code.param_base.set(param_base as u8);
+        code.locals_slot.set(NO_LOCALS_SLOT);
+        code.param_count.set(lazy.flags.param_count(lazy.argcount, 0));
+        code.first_line.set(lazy.first_line);
+        code.flags.set(lazy.flags.bits());
+        code.docstring.set(NO_DOCSTRING);
+        code.name.set(rt, code, roots[0]);
+        code.qualname.set(rt, code, roots[1]);
+        code.filename.set(rt, code, roots[2]);
         Ok(code)
     })
 }
@@ -2200,7 +2357,7 @@ fn prepare_unit(
     code: Gc<Code>,
     unit: &CodeUnit,
     children: &[CodeUnit],
-    owner: Option<&Arc<Vec<CodeUnit>>>,
+    owner: Option<&Arc<UnitOwner>>,
 ) -> PyResult<()> {
     let was_pending = !code.is_prepared();
     abi::try_rooted(vm, 2 + unit.consts.len(), |vm, roots| {
@@ -2225,22 +2382,46 @@ fn prepare_unit(
                 let child = children.get(*child as usize).ok_or_else(|| {
                     vm.rt.raise(Exc::SystemError, "code constant without its unit")
                 })?;
-                let filename = if unit.filename == child.filename {
-                    code.filename()
+                let owner = owner.expect("a unit with children has an owner");
+                let shell = if child.code.is_empty() {
+                    let lazy_owner = owner.lazy.as_ref().ok_or_else(|| {
+                        vm.rt
+                            .raise(Exc::SystemError, "lazy js code constant without its table")
+                    })?;
+                    let lazy_unit = lazy_owner.get(child.framesize as usize).ok_or_else(|| {
+                        vm.rt
+                            .raise(Exc::SystemError, "lazy js code index out of range")
+                    })?;
+                    let filename = if &*unit.filename == &*lazy_unit.filename {
+                        code.filename()
+                    } else {
+                        Value::UNBOUND
+                    };
+                    let shell = new_lazy_js_shell(&mut vm.rt, lazy_unit, filename)?;
+                    shell.blob_unit.set(LAZY_JS_UNIT);
+                    shell
+                        .pending_data
+                        .set(core::ptr::from_ref(lazy_unit).cast());
+                    shell
+                        .pending
+                        .set(Arc::into_raw(Arc::clone(lazy_owner)).cast());
+                    shell
                 } else {
-                    Value::UNBOUND
+                    let filename = if unit.filename == child.filename {
+                        code.filename()
+                    } else {
+                        Value::UNBOUND
+                    };
+                    let shell = new_unit_shell(&mut vm.rt, child, filename)?;
+                    shell.blob_unit.set(PENDING_UNIT);
+                    shell.pending_data.set(core::ptr::from_ref(child).cast());
+                    shell.pending.set(Arc::into_raw(Arc::clone(owner)).cast());
+                    shell
                 };
-                let pending = PendingUnit {
-                    owner: Arc::clone(owner.expect("a unit with children has an owner")),
-                    unit: NonNull::from(child),
-                };
-                let child = new_unit_shell(&mut vm.rt, child, filename)?;
-                child.blob_unit.set(PENDING_UNIT);
-                child.pending.set(Box::into_raw(Box::new(pending)).cast());
                 if let Some(source) = &source {
-                    child.set_retained(source);
+                    shell.set_retained(source);
                 }
-                child.value(&vm.rt)
+                shell.value(&vm.rt)
             } else {
                 unit_constant(vm, names, &roots[2..index + 2], constant)?
             };
@@ -2250,6 +2431,8 @@ fn prepare_unit(
             return Ok(());
         }
 
+        code.nlocals.set(unit.nlocals);
+        code.framesize.set(unit.framesize);
         let counters = Counters::of(vm);
         code.cold_counter
             .set(SiteState::cold(vm.config().quicken).counter);
@@ -2423,11 +2606,38 @@ fn cached_str(rt: &mut Rt, text: CachedStr<'_>) -> PyResult<Value> {
     }
 }
 
+fn prepare_lazy_js(
+    vm: &mut VmThread,
+    code: Gc<Code>,
+    lazy: &ts::LazyJsUnit,
+) -> PyResult<()> {
+    let mut compiled = ts::compile_lazy_function(lazy).map_err(|error| {
+        crate::import::ts_syntax_error(vm, &error, &lazy.source, &lazy.filename)
+    })?;
+    debug_assert_eq!(compiled.unit.argcount, code.argcount.get());
+    debug_assert_eq!(compiled.unit.flags.bits(), code.flags.get());
+    debug_assert_eq!(compiled.unit.first_line, code.first_line.get());
+    let lazy_children = (!compiled.lazy_units.is_empty()).then(|| Arc::new(compiled.lazy_units));
+    let owner = (!compiled.unit.children.is_empty()).then(|| {
+        Arc::new(UnitOwner {
+            children: core::mem::take(&mut compiled.unit.children),
+            lazy: lazy_children,
+        })
+    });
+    let children = owner
+        .as_ref()
+        .map_or(&[][..], |owner| owner.children.as_slice());
+    prepare_unit(vm, code, &compiled.unit, children, owner.as_ref())
+}
+
 /// Loads a code object's constants and tables without running it or allocating its caches.
 pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
-    if let Some(pending) = code.pending_unit().cloned() {
+    if let Some(pending) = code.pin_pending_unit() {
         let unit = pending.unit();
         return prepare_unit(vm, code, unit, &unit.children, Some(&pending.owner));
+    }
+    if let Some(lazy) = code.pin_lazy_js() {
+        return prepare_lazy_js(vm, code, lazy.unit());
     }
     let Some(blob) = code.pending_blob() else {
         return Ok(());
@@ -2508,6 +2718,16 @@ pub(crate) fn js_function_metadata(
     if !code.has_flags(CodeFlags::JS | CodeFlags::JS_FUNCTION_METADATA) {
         return Ok(None);
     }
+    if let Some(lazy) = code.pin_lazy_js() {
+        let unit = lazy.unit();
+        let text = unit.source_slice();
+        let source = if text.is_empty() {
+            Value::NONE
+        } else {
+            string::from_str(&mut vm.rt, text)?
+        };
+        return Ok(Some((unit.js_length, source)));
+    }
     prepare(vm, code)?;
     let Some(record) = code.consts().last().copied().and_then(Gc::<Tuple>::exact) else {
         return Ok(None);
@@ -2525,7 +2745,7 @@ pub(crate) fn function_doc(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Value>
     if index == NO_DOCSTRING {
         return Ok(Value::NONE);
     }
-    if let Some(pending) = code.pending_unit().cloned() {
+    if let Some(pending) = code.pin_pending_unit() {
         match pending.unit().consts.get(index as usize) {
             Some(Constant::Str(text)) => {
                 let cached = code.stand_in.get();
@@ -3024,13 +3244,14 @@ fn build_block(
             code.words.get().write(lazy);
         }
         let positions_len = parts.positions.len();
+        code.narrow_positions.set(narrow_positions);
         match &parts.positions {
             BlockPositions::Narrow(rows) => {
-                code.positions_narrow
+                code.narrow_position_table()
                     .place(base, positions, positions_len, rows.clone());
             }
             BlockPositions::Wide(rows) if narrow_positions => {
-                code.positions_narrow.place(
+                code.narrow_position_table().place(
                     base,
                     positions,
                     positions_len,

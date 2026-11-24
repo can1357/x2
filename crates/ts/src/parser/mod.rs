@@ -38,6 +38,124 @@ pub fn parse<'a>(source: &'a str, arena: &'a ParseArena, mode: Mode, dialect: Di
     parse_with_jsx(source, arena, mode, dialect, None)
 }
 
+/// Parsed AST of a single lazily compiled JS function.
+pub(crate) enum ParsedLazyFunc<'a> {
+    Function {
+        name: Option<&'a str>,
+        params: &'a [crate::ast::Param<'a>],
+        body: &'a [Stmt<'a>],
+        is_async: bool,
+        is_generator: bool,
+        span: Span,
+    },
+    Arrow {
+        params: &'a [crate::ast::Param<'a>],
+        body: crate::ast::ArrowBody<'a>,
+        is_async: bool,
+        span: Span,
+    },
+    Method {
+        key: crate::ast::PropKey<'a>,
+        kind: crate::ast::MethodKind,
+        params: &'a [crate::ast::Param<'a>],
+        body: &'a [Stmt<'a>],
+        is_async: bool,
+        is_generator: bool,
+        span: Span,
+    },
+}
+
+/// Parses one lazily compiled plain-JS function slice starting at 1-based
+/// `(first_line, first_col)`.
+pub(crate) fn parse_lazy_function<'a>(
+    source: &'a str,
+    first_line: u32,
+    first_col: u32,
+    form: crate::LazyFuncForm,
+    arena: &'a ParseArena,
+) -> Result<ParsedLazyFunc<'a>, CompileError> {
+    let tokens = crate::lexer::lex_at(source, first_line, first_col, arena)?;
+    let mut parser = Parser::new(tokens, arena, Mode::Module, Dialect::JavaScript);
+    parser.in_async = false;
+    parser.in_generator = false;
+    parser.in_function = false;
+    let parsed = match form {
+        crate::LazyFuncForm::Function => match parser.parse_function_expr()? {
+            crate::ast::Expr::FuncExpr(func) => ParsedLazyFunc::Function {
+                name: func.name,
+                params: func.params,
+                body: func.body,
+                is_async: func.is_async,
+                is_generator: func.is_generator,
+                span: func.span,
+            },
+            _ => unreachable!("parse_function_expr returns FuncExpr"),
+        },
+        crate::LazyFuncForm::Arrow => match parser.parse_assignment()? {
+            crate::ast::Expr::Arrow {
+                params,
+                body,
+                is_async,
+                span,
+            } => ParsedLazyFunc::Arrow {
+                params,
+                body,
+                is_async,
+                span,
+            },
+            _ => return Err(parser.error_here("expected arrow function")),
+        },
+        crate::LazyFuncForm::ClassMethod => match parser.parse_class_member()? {
+            Some(crate::ast::ClassMember::Method {
+                key,
+                kind,
+                params,
+                body,
+                is_async,
+                is_generator,
+                span,
+                ..
+            }) => ParsedLazyFunc::Method {
+                key,
+                kind,
+                params,
+                body,
+                is_async,
+                is_generator,
+                span,
+            },
+            _ => return Err(parser.error_here("expected class method")),
+        },
+        crate::LazyFuncForm::ObjectMethod => match parser.parse_object_prop()? {
+            crate::ast::ObjectProp::Method {
+                key,
+                kind,
+                params,
+                body,
+                is_async,
+                is_generator,
+                span,
+            } => ParsedLazyFunc::Method {
+                key,
+                kind,
+                params,
+                body,
+                is_async,
+                is_generator,
+                span,
+            },
+            _ => return Err(parser.error_here("expected object method")),
+        },
+    };
+    if !parser.at(&TokenKind::Eof) {
+        return Err(parser.error_here(format!(
+            "unexpected token {} after lazy function",
+            parser.peek()
+        )));
+    }
+    Ok(parsed)
+}
+
 /// [`parse`], with JSX lowered as `jsx` says (after the file's pragma comments) when it is
 /// `Some`; the automatic runtime's imports open the module body.
 pub fn parse_with_jsx<'a>(
@@ -132,7 +250,8 @@ struct Checkpoint {
 /// The parser state.
 struct Parser<'a> {
     arena: &'a ParseArena,
-    tokens: BumpVec<'a, Token<'a>>,
+    tokens: &'a [Token<'a>],
+    current: &'a Token<'a>,
     pos: usize,
     mode: Mode,
     dialect: Dialect,
@@ -183,9 +302,11 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(tokens: BumpVec<'a, Token<'a>>, arena: &'a ParseArena, mode: Mode, dialect: Dialect) -> Self {
+        let tokens: &[_] = tokens.into_bump_slice();
         Self {
             arena,
             tokens,
+            current: &tokens[0],
             pos: 0,
             mode,
             dialect,
@@ -232,8 +353,8 @@ impl<'a> Parser<'a> {
     }
 
     /// The current token.
-    fn current(&self) -> &Token<'a> {
-        &self.tokens[self.pos]
+    const fn current(&self) -> &Token<'a> {
+        self.current
     }
 
     /// The current token's kind.
@@ -270,13 +391,19 @@ impl<'a> Parser<'a> {
 
     /// Moves to the next token (never past `Eof`).
     fn advance(&mut self) {
-        if self.pos + 1 < self.tokens.len() {
+        if let Some(next) = self.tokens.get(self.pos + 1) {
             self.pos += 1;
+            self.current = next;
         }
     }
 
     fn advance_by(&mut self, count: usize) {
-        self.pos = (self.pos + count).min(self.tokens.len() - 1);
+        self.set_pos((self.pos + count).min(self.tokens.len() - 1));
+    }
+
+    fn set_pos(&mut self, pos: usize) {
+        self.current = &self.tokens[pos];
+        self.pos = pos;
     }
 
     /// Matches a grammar terminal (a keyword or punctuation), not a token payload.
@@ -385,7 +512,7 @@ impl<'a> Parser<'a> {
     }
 
     fn rewind(&mut self, checkpoint: Checkpoint) {
-        self.pos = checkpoint.pos;
+        self.set_pos(checkpoint.pos);
         self.cover_init.truncate(checkpoint.cover_init);
         self.value_refs.truncate(checkpoint.value_refs);
     }
