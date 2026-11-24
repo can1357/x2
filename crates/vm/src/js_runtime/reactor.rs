@@ -7,29 +7,36 @@
 //! kernel, no descriptors left) is waited for by a helper thread that only calls `waitid`
 //! with `WNOWAIT` and posts the exit back; the child is always reaped on the owner thread.
 //!
-//! The host owns one [`Reactor`]: a poller plus the JS callback of every watch. Its queue
-//! descriptor is one more descriptor the host loop waits on (`host::wait_for_work`), beside
-//! the filesystem completion socket of ADR 0183; under an asyncio loop it is that loop's
-//! reader. Each reported event runs its callback as a macrotask followed by a microtask
-//! checkpoint, after the due timers and before the immediates (Node's poll phase). A watch
-//! is referenced unless unreferenced: referenced watches keep the loop alive.
+//! The host owns one [`Reactor`]: its watches on the thread's libuv loop (ADR 0202) and the JS
+//! callback of each. A descriptor watch is a `uv_poll_t` (level-triggered too, hang-ups always
+//! reported); exit watches share one poller whose queue descriptor a `uv_poll_t` watches, as
+//! libuv has no exit watch for a child it did not spawn. Poll callbacks only note reports
+//! during the host's loop turn; [`dispatch`] runs them after it, each as a macrotask followed by
+//! a microtask checkpoint, after the due timers and before the immediates (Node's poll phase).
+//! The poll handles are unreferenced on the libuv loop: a watch is referenced unless
+//! unreferenced, and referenced watches keep the host alive through its own count.
 //!
 //! `spawnSync` uses a private poller with no JS callbacks (`spawn_native::run_sync`), so no
 //! timer, immediate or I/O callback of the program runs while it waits.
 
-use core::cell::Cell;
+use core::cell::RefCell;
+use core::ffi::c_int;
 use core::mem::{self, MaybeUninit};
+use core::ptr::NonNull;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 
 use abi::Value;
+use libuv_sys2 as uv;
 use objects::list;
-use objects::{MethodDef, NativeFn, PyResult, Rt, attribute, call, descr};
+use objects::{PyResult, Rt};
 
-use super::{host, int_value, name, vm_of};
+use super::event_loop::{Loop, free_record, uv_error};
+use super::{host, int_value};
 use crate::VmThread;
 
 /// Event bits passed to an I/O callback.
@@ -137,10 +144,6 @@ struct RawEvents {
     items: [MaybeUninit<RawEvent>; READY_BATCH],
     len: usize,
 }
-
-// SAFETY: kevent's opaque udata is a numeric token, never a dereferenced pointer.
-#[cfg(target_os = "macos")]
-unsafe impl Send for RawEvents {}
 
 impl RawEvents {
     const fn new() -> Self {
@@ -258,14 +261,6 @@ impl Poller {
     /// The descriptor that becomes readable when events are pending.
     pub(super) fn fd(&self) -> RawFd {
         self.queue.as_raw_fd()
-    }
-
-    /// The descriptor [`notify`] signals.
-    pub(super) fn wake_fd(&self) -> RawFd {
-        #[cfg(target_os = "macos")]
-        return self.queue.as_raw_fd();
-        #[cfg(target_os = "linux")]
-        return self.wake.as_raw_fd();
     }
 
     #[cfg(target_os = "linux")]
@@ -492,33 +487,130 @@ fn finish_wait(result: io::Result<()>, posted: bool) -> io::Result<()> {
     if posted { Ok(()) } else { result }
 }
 
-/// Wakes a poller from any thread through its [`Poller::wake_fd`].
-pub(super) fn signal_wake(fd: RawFd) {
-    if fd < 0 {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = kevent_change(fd, WAKE as usize, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER, WAKE);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let one = 1u64;
-        // SAFETY: writes 8 bytes from a live u64 to an eventfd.
-        unsafe { libc::write(fd, (&raw const one).cast(), 8) };
-    }
+/// Wakes a poller from a helper thread through its eventfd (Linux exits without a pidfd).
+#[cfg(target_os = "linux")]
+fn signal_wake(fd: RawFd) {
+    let one = 1u64;
+    // SAFETY: writes 8 bytes from a live u64 to an eventfd.
+    unsafe { libc::write(fd, (&raw const one).cast(), 8) };
 }
 
 // ---------------------------------------------------------------------------------------
 // The host's reactor.
 // ---------------------------------------------------------------------------------------
 
+/// The sink token of the exit queue's descriptor; watch tokens count from 1.
+const EXITS: u64 = WAKE;
+
+/// Reports libuv's callbacks noted during a loop turn, merged per token in arrival order,
+/// for the next [`dispatch`]. Shared by the reactor and its poll handles (owner thread only).
+#[derive(Default)]
+struct Sink(RefCell<Vec<(u64, i32)>>);
+
+impl Sink {
+    fn push(&self, token: u64, bits: i32) {
+        merge_event(&mut self.0.borrow_mut(), token, bits);
+    }
+
+    fn take(&self) -> Vec<(u64, i32)> {
+        mem::take(&mut *self.0.borrow_mut())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+}
+
+/// A libuv poll handle and where its callback reports (the handle first: libuv hands the
+/// callback its address). Freed by its close callback.
+#[repr(C)]
+struct PollWatch {
+    handle: uv::uv_poll_t,
+    token: u64,
+    sink: Rc<Sink>,
+}
+
+/// A poll handle on `fd` reporting to `sink` as `token`, unreferenced (the reactor counts
+/// references itself) and not yet started.
+fn open_poll(event_loop: Loop, fd: RawFd, token: u64, sink: &Rc<Sink>) -> io::Result<NonNull<PollWatch>> {
+    // SAFETY: a plain query on a descriptor the caller owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: an all-zero handle is the state `uv_poll_init` starts from.
+    let record = Box::new(PollWatch { handle: unsafe { mem::zeroed() }, token, sink: Rc::clone(sink) });
+    let watch = Box::into_raw(record);
+    // SAFETY: a fresh record that never moves until its close callback frees it.
+    unsafe {
+        let status = uv::uv_poll_init(event_loop.as_ptr(), &raw mut (*watch).handle, fd);
+        if status < 0 {
+            drop(Box::from_raw(watch));
+            return Err(uv_error(status));
+        }
+        // `uv_poll_init` made the descriptor non-blocking; that stays its owner's choice.
+        if flags >= 0 && flags & libc::O_NONBLOCK == 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags);
+        }
+        uv::uv_unref(watch.cast());
+        Ok(NonNull::new_unchecked(watch))
+    }
+}
+
+/// Starts (or changes, or stops for no event) what `poll` waits for. Hang-ups are always
+/// reported.
+fn set_interest(poll: NonNull<PollWatch>, events: i32) -> io::Result<()> {
+    // SAFETY: a live poll handle of the owner thread.
+    let handle = unsafe { &raw mut (*poll.as_ptr()).handle };
+    let status = if events & (READABLE | WRITABLE) == 0 {
+        // SAFETY: as above.
+        unsafe { uv::uv_poll_stop(handle) }
+    } else {
+        let mut flags = uv::uv_poll_event_UV_DISCONNECT;
+        if events & READABLE != 0 {
+            flags |= uv::uv_poll_event_UV_READABLE;
+        }
+        if events & WRITABLE != 0 {
+            flags |= uv::uv_poll_event_UV_WRITABLE;
+        }
+        // SAFETY: as above.
+        unsafe { uv::uv_poll_start(handle, flags as c_int, Some(on_poll)) }
+    };
+    if status < 0 { Err(uv_error(status)) } else { Ok(()) }
+}
+
+/// Stops `poll` now and frees it at the loop's next turn.
+fn close_poll(poll: NonNull<PollWatch>) {
+    // SAFETY: a live poll handle, closed once.
+    unsafe { uv::uv_close(poll.as_ptr().cast(), Some(free_record::<PollWatch>)) };
+}
+
+/// libuv's poll callback, inside the host's loop turn: notes the report for [`dispatch`]. On
+/// an error libuv has stopped the handle; the report carries every bit, so the watch's
+/// callback tries its read or write and meets the error.
+unsafe extern "C" fn on_poll(handle: *mut uv::uv_poll_t, status: c_int, events: c_int) {
+    // SAFETY: the handle is the first field of a live `PollWatch`.
+    let watch = unsafe { &*handle.cast::<PollWatch>() };
+    let bits = if status < 0 {
+        READABLE | WRITABLE | HANGUP | ERROR
+    } else {
+        let events = events as uv::uv_poll_event;
+        let mut bits = 0;
+        if events & uv::uv_poll_event_UV_READABLE != 0 {
+            bits |= READABLE;
+        }
+        if events & uv::uv_poll_event_UV_WRITABLE != 0 {
+            bits |= WRITABLE;
+        }
+        if events & uv::uv_poll_event_UV_DISCONNECT != 0 {
+            bits |= HANGUP;
+        }
+        bits
+    };
+    watch.sink.push(watch.token, bits);
+}
+
 enum Target {
-    Fd { fd: RawFd, events: i32 },
+    /// A descriptor, through its own poll handle.
+    Fd { events: i32, poll: NonNull<PollWatch> },
     Exit { pid: libc::pid_t },
-    /// A descriptor whose readiness only wakes the host: its owner runs from the host turn
-    /// itself (`remote`'s task queue, the Node-API loop driver).
-    Native { fd: RawFd },
 }
 
 struct Watch {
@@ -528,40 +620,38 @@ struct Watch {
     refed: bool,
 }
 
-/// The host's poller and the JS callbacks of its watches.
-pub(in crate::js_runtime) struct Reactor {
+/// Child exits: a kernel queue ([`Poller`], libuv has no exit watch for children it did not
+/// spawn) whose descriptor one poll handle watches. [`dispatch`] reads the queue.
+struct Exits {
     poller: Poller,
+    poll: NonNull<PollWatch>,
+}
+
+/// The host's watches on its libuv loop and their JS callbacks.
+pub(in crate::js_runtime) struct Reactor {
+    event_loop: Loop,
     watches: HashMap<u64, Watch>,
     next: u64,
     /// Referenced watches.
     refs: u32,
-    /// Pending exits reported at registration, plus events already read by a blocking wait.
-    ready: Vec<(u64, i32)>,
-    /// Whether `ready` already contains a batch from the kernel.
-    prefetched: bool,
-    /// Reusable storage when a dispatch has taken `ready` across reentrant callbacks.
-    spare: Vec<(u64, i32)>,
-    /// The asyncio loop the queue descriptor is registered with (`None`: none).
-    attached: Cell<Value>,
+    sink: Rc<Sink>,
+    exits: Option<Exits>,
 }
 
 impl Reactor {
-    fn new() -> io::Result<Self> {
-        Ok(Self {
-            poller: Poller::new()?,
+    fn new(event_loop: Loop) -> Self {
+        Self {
+            event_loop,
             watches: HashMap::with_capacity(128),
-            next: WAKE + 1,
+            next: EXITS + 1,
             refs: 0,
-            ready: Vec::with_capacity(READY_BATCH),
-            prefetched: false,
-            spare: Vec::with_capacity(READY_BATCH),
-            attached: Cell::new(Value::NONE),
-        })
+            sink: Rc::default(),
+            exits: None,
+        }
     }
 
-    /// Reports every callback and the attached loop.
+    /// Reports every callback.
     pub(in crate::js_runtime) fn trace(&self, tracer: &mut gc::Tracer) {
-        tracer.value(self.attached.get());
         for watch in self.watches.values() {
             tracer.value(watch.callback);
             tracer.value(watch.frame);
@@ -578,27 +668,34 @@ impl Reactor {
         !self.watches.is_empty()
     }
 
-    /// Whether an event is ready without waiting.
+    /// Whether reports wait for the next dispatch.
     pub(in crate::js_runtime) fn has_ready(&self) -> bool {
-        !self.ready.is_empty()
+        !self.sink.is_empty()
     }
 
-    /// The descriptor the host waits on.
-    pub(in crate::js_runtime) fn fd(&self) -> RawFd {
-        self.poller.fd()
-    }
-
-    /// The descriptor other threads signal to wake the host.
-    pub(in crate::js_runtime) fn wake_fd(&self) -> RawFd {
-        self.poller.wake_fd()
-    }
-
-    fn insert(&mut self, target: Target, callback: Value, frame: Value) -> u64 {
+    fn token(&mut self) -> u64 {
         let token = self.next;
         self.next += 1;
+        token
+    }
+
+    fn insert(&mut self, token: u64, target: Target, callback: Value, frame: Value) {
         self.watches.insert(token, Watch { target, callback, frame, refed: true });
         self.refs += 1;
-        token
+    }
+
+    /// The exit queue, made on first use.
+    fn exits(&mut self) -> io::Result<&mut Exits> {
+        if self.exits.is_none() {
+            let poller = Poller::new()?;
+            let poll = open_poll(self.event_loop, poller.fd(), EXITS, &self.sink)?;
+            if let Err(error) = set_interest(poll, READABLE) {
+                close_poll(poll);
+                return Err(error);
+            }
+            self.exits = Some(Exits { poller, poll });
+        }
+        Ok(self.exits.as_mut().expect("made above"))
     }
 
     fn remove(&mut self, token: u64) -> Option<Watch> {
@@ -607,29 +704,37 @@ impl Reactor {
             self.refs -= 1;
         }
         match watch.target {
-            Target::Fd { fd, events } => {
-                let _ = self.poller.set_interest(fd, token, events, 0);
-            }
+            Target::Fd { poll, .. } => close_poll(poll),
             Target::Exit { pid } => {
-                self.poller.remove_exit(pid, token);
-                self.ready.retain(|&(t, _)| t != token);
-            }
-            Target::Native { fd } => {
-                let _ = self.poller.set_interest(fd, token, READABLE, 0);
+                if let Some(exits) = self.exits.as_mut() {
+                    exits.poller.remove_exit(pid, token);
+                }
             }
         }
         Some(watch)
     }
 }
 
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        for watch in self.watches.values() {
+            if let Target::Fd { poll, .. } = watch.target {
+                close_poll(poll);
+            }
+        }
+        if let Some(exits) = &self.exits {
+            close_poll(exits.poll);
+        }
+    }
+}
+
 /// This host's reactor, created on first use.
 fn with_reactor<R>(vm: &mut VmThread, body: impl FnOnce(&mut Reactor) -> io::Result<R>) -> PyResult<R> {
+    let event_loop = host::io_loop(vm)?;
     let hv = host::host_value(vm)?;
     let cell = host::reactor(&hv);
     if cell.borrow().is_none() {
-        let reactor = Reactor::new().map_err(|error| super::spawn_native::os_error(&mut vm.rt, error, "kqueue"))?;
-        host::set_reactor_wake(&hv, reactor.wake_fd());
-        *cell.borrow_mut() = Some(reactor);
+        *cell.borrow_mut() = Some(Reactor::new(event_loop));
     }
     let outcome = body(cell.borrow_mut().as_mut().expect("reactor"));
     host::barrier(&vm.rt, hv);
@@ -639,43 +744,21 @@ fn with_reactor<R>(vm: &mut VmThread, body: impl FnOnce(&mut Reactor) -> io::Res
 /// Watches `fd` for `events` (`READABLE | WRITABLE`); `callback(bits)` runs for each report.
 ///
 /// # Errors
-/// The kernel's refusal as a JS system error; allocation failures.
+/// libuv's refusal (`EEXIST`: the descriptor is watched already) as a JS system error;
+/// allocation failures.
 pub(super) fn watch_fd(vm: &mut VmThread, fd: RawFd, events: i32, callback: Value) -> PyResult<u64> {
     let frame = host::async_frame(vm);
     let token = with_reactor(vm, |reactor| {
-        let token = reactor.insert(Target::Fd { fd, events: 0 }, callback, frame);
-        if let Err(error) = reactor.poller.set_interest(fd, token, 0, events) {
-            reactor.remove(token);
+        let token = reactor.token();
+        let poll = open_poll(reactor.event_loop, fd, token, &reactor.sink)?;
+        if let Err(error) = set_interest(poll, events) {
+            close_poll(poll);
             return Err(error);
         }
-        if let Some(watch) = reactor.watches.get_mut(&token) {
-            watch.target = Target::Fd { fd, events };
-        }
+        reactor.insert(token, Target::Fd { events, poll }, callback, frame);
         Ok(token)
     })?;
-    attach_running(vm)?;
-    Ok(token)
-}
-
-/// Watches `fd` for readability only to wake the host (see [`Target::Native`]); the watch is
-/// unreferenced and lasts as long as the host.
-///
-/// # Errors
-/// As [`watch_fd`].
-pub(in crate::js_runtime) fn watch_native(vm: &mut VmThread, fd: RawFd) -> PyResult<u64> {
-    let token = with_reactor(vm, |reactor| {
-        let token = reactor.insert(Target::Native { fd }, Value::UNDEFINED, Value::UNDEFINED);
-        if let Err(error) = reactor.poller.set_interest(fd, token, 0, READABLE) {
-            reactor.remove(token);
-            return Err(error);
-        }
-        if let Some(watch) = reactor.watches.get_mut(&token) {
-            watch.refed = false;
-        }
-        reactor.refs -= 1;
-        Ok(token)
-    })?;
-    attach_running(vm)?;
+    host::attach_running(vm)?;
     Ok(token)
 }
 
@@ -687,18 +770,15 @@ pub(in crate::js_runtime) fn watch_native(vm: &mut VmThread, fd: RawFd) -> PyRes
 pub(super) fn watch_exit(vm: &mut VmThread, pid: libc::pid_t, callback: Value) -> PyResult<u64> {
     let frame = host::async_frame(vm);
     let token = with_reactor(vm, |reactor| {
-        let token = reactor.insert(Target::Exit { pid }, callback, frame);
-        match reactor.poller.add_exit(pid, token) {
-            Ok(ExitWatch::Registered) => {}
-            Ok(ExitWatch::AlreadyExited) => reactor.ready.push((token, EXITED)),
-            Err(error) => {
-                reactor.remove(token);
-                return Err(error);
-            }
+        let token = reactor.token();
+        match reactor.exits()?.poller.add_exit(pid, token)? {
+            ExitWatch::Registered => {}
+            ExitWatch::AlreadyExited => reactor.sink.push(token, EXITED),
         }
+        reactor.insert(token, Target::Exit { pid }, callback, frame);
         Ok(token)
     })?;
-    attach_running(vm)?;
+    host::attach_running(vm)?;
     Ok(token)
 }
 
@@ -708,16 +788,16 @@ pub(super) fn watch_exit(vm: &mut VmThread, pid: libc::pid_t, callback: Value) -
 /// As [`watch_fd`].
 pub(super) fn set_events(vm: &mut VmThread, token: u64, events: i32) -> PyResult<()> {
     with_reactor(vm, |reactor| {
-        let Some(Watch { target: Target::Fd { fd, events: old }, .. }) = reactor.watches.get(&token) else {
+        let Some(Watch { target: Target::Fd { events: old, poll }, .. }) = reactor.watches.get_mut(&token) else {
             return Ok(());
         };
-        let (fd, old) = (*fd, *old);
-        reactor.poller.set_interest(fd, token, old, events)?;
-        if let Some(watch) = reactor.watches.get_mut(&token) {
-            watch.target = Target::Fd { fd, events };
+        if *old & (READABLE | WRITABLE) != events & (READABLE | WRITABLE) {
+            set_interest(*poll, events)?;
         }
+        *old = events;
         Ok(())
-    })
+    })?;
+    host::attach_running(vm)
 }
 
 /// References or unreferences a watch.
@@ -757,74 +837,32 @@ enum Report {
     Exit(ExitStatus),
 }
 
-/// Parks on the reactor's queue, retaining a ready batch for the next dispatch.
-///
-/// # Errors
-/// Kernel wait failures and exceptions from a pending signal handler.
-pub(super) fn wait_blocking(vm: &mut VmThread, hv: Value, timeout_ms: i32) -> PyResult<()> {
-    let cell = host::reactor(&hv);
-    let (fd, timeout_ms, posted) = {
-        let mut borrow = cell.borrow_mut();
-        let reactor = borrow.as_mut().expect("reactor");
-        let (timeout_ms, posted) = reactor.poller.prepare_wait(timeout_ms, &mut reactor.ready);
-        (reactor.fd(), timeout_ms, posted)
-    };
-    let mut raw = RawEvents::new();
-    // The host owns `fd` across the wait. Only fd and stack records cross the GIL release.
-    let result = vm.allow_threads(|| raw.wait(fd, timeout_ms));
-    if result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::Interrupted) {
-        return vm.service_poll();
-    }
-    match finish_wait(result, posted) {
-        Ok(()) => {
-            let mut borrow = cell.borrow_mut();
-            let reactor = borrow.as_mut().expect("reactor");
-            reactor.poller.collect_events(&raw, &mut reactor.ready);
-            reactor.prefetched = reactor.has_ready();
-            Ok(())
-        }
-        Err(error) => Err(vm.rt.raise(objects::Exc::OSError, format_args!("event loop poll: {error}"))),
-    }
-}
-
-/// Runs the callbacks of the events pending now (never waits). True when any ran.
+/// Runs the callbacks of the reports noted so far (never waits): the descriptors the last
+/// loop turn found ready, and the children the exit queue reports. True when any ran.
 ///
 /// # Errors
 /// Uncatchable exceptions of the callbacks.
 pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
     let cell = host::reactor(&hv);
-    let (polled, mut events) = {
+    let (polled, events) = {
         let mut borrow = cell.borrow_mut();
         let Some(reactor) = borrow.as_mut() else { return Ok(false) };
-        if reactor.watches.is_empty() {
-            reactor.ready.clear();
-            reactor.prefetched = false;
-            return Ok(false);
+        let mut events = reactor.sink.take();
+        let mut polled = Ok(());
+        if let Some(at) = events.iter().position(|&(token, _)| token == EXITS) {
+            events.remove(at);
+            if let Some(exits) = &reactor.exits {
+                polled = exits.poller.wait_into(0, &mut events);
+            }
         }
-        let polled = if mem::take(&mut reactor.prefetched) && reactor.has_ready() {
-            Ok(())
-        } else {
-            reactor.poller.wait_into(0, &mut reactor.ready)
-        };
-        let events = mem::replace(&mut reactor.ready, mem::take(&mut reactor.spare));
         (polled, events)
     };
-    let outcome = match polled {
+    match polled {
         Err(error) if error.kind() != io::ErrorKind::Interrupted => {
             Err(super::spawn_native::os_error(&mut vm.rt, error, "kevent"))
         }
         _ => dispatch_events(vm, hv, &events),
-    };
-    events.clear();
-    if let Some(reactor) = cell.borrow_mut().as_mut() {
-        if reactor.ready.is_empty() && reactor.ready.capacity() < events.capacity() {
-            mem::swap(&mut reactor.ready, &mut events);
-        }
-        if reactor.spare.capacity() < events.capacity() {
-            reactor.spare = events;
-        }
     }
-    outcome
 }
 
 fn dispatch_events(vm: &mut VmThread, hv: Value, events: &[(u64, i32)]) -> PyResult<bool> {
@@ -837,10 +875,9 @@ fn dispatch_events(vm: &mut VmThread, hv: Value, events: &[(u64, i32)]) -> PyRes
         let picked = {
             let mut borrow = cell.borrow_mut();
             let reactor = borrow.as_mut().expect("reactor");
-            let watched = reactor.watches.get(&token).and_then(|watch| match watch.target {
-                Target::Fd { events, .. } => Some((watch.callback, watch.frame, Some(events), 0)),
-                Target::Exit { pid } => Some((watch.callback, watch.frame, None, pid)),
-                Target::Native { .. } => None,
+            let watched = reactor.watches.get(&token).map(|watch| match watch.target {
+                Target::Fd { events, .. } => (watch.callback, watch.frame, Some(events), 0),
+                Target::Exit { pid } => (watch.callback, watch.frame, None, pid),
             });
             match watched {
                 None => None,
@@ -854,9 +891,9 @@ fn dispatch_events(vm: &mut VmThread, hv: Value, events: &[(u64, i32)]) -> PyRes
                         Some((callback, frame, Report::Exit(status)))
                     }
                     None => {
-                        match reactor.poller.rearm_exit(pid, token) {
-                            Ok(ExitWatch::AlreadyExited) => reactor.ready.push((token, EXITED)),
-                            Ok(ExitWatch::Registered) | Err(_) => {}
+                        let rearmed = reactor.exits.as_mut().map(|exits| exits.poller.rearm_exit(pid, token));
+                        if let Some(Ok(ExitWatch::AlreadyExited)) = rearmed {
+                            reactor.sink.push(token, EXITED);
                         }
                         None
                     }
@@ -876,91 +913,5 @@ fn dispatch_events(vm: &mut VmThread, hv: Value, events: &[(u64, i32)]) -> PyRes
             host::run_io_callback(vm, hv, frame, callback, argument)
         })?;
     }
-    sync_attachment(vm, hv)?;
     Ok(ran)
-}
-
-/// Wakes the host owning `hv` from another thread.
-pub(in crate::js_runtime) fn notify(hv: &Value) {
-    signal_wake(host::reactor_wake(hv));
-}
-
-// No sig: it runs the JS callbacks of ready descriptors.
-static READY: MethodDef = MethodDef::method("_io_ready", NativeFn::NoArgs(ready));
-
-/// The asyncio reader callback: the descriptors' callbacks and the loop driver
-/// (`host::run_io`), then a checkpoint.
-fn ready(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let vm = vm_of(rt);
-    let hv = host::host_value(vm)?;
-    host::run_io(vm, hv)?;
-    host::checkpoint(vm)?;
-    Ok(Value::NONE)
-}
-
-fn call_loop(rt: &mut Rt, loop_: Value, method: &'static str, args: &[Value]) -> PyResult<Value> {
-    let key = name(rt, method)?;
-    let function = attribute::getattr(rt, loop_, key)?;
-    call::call(rt, function, args, Value::NONE)
-}
-
-fn attach_running(vm: &mut VmThread) -> PyResult<()> {
-    match host::running_loop(vm) {
-        Some(lp) => {
-            let hv = host::host_value(vm)?;
-            attach(vm, hv, lp)
-        }
-        None => Ok(()),
-    }
-}
-
-/// Registers the queue descriptor with the running asyncio loop `loop_` while watches exist.
-///
-/// # Errors
-/// What the loop's `add_reader`/`remove_reader` raise.
-pub(in crate::js_runtime) fn attach(vm: &mut VmThread, hv: Value, loop_: Value) -> PyResult<()> {
-    let cell = host::reactor(&hv);
-    let (fd, previous) = {
-        let borrow = cell.borrow();
-        let Some(reactor) = borrow.as_ref().filter(|reactor| reactor.has_watches()) else { return Ok(()) };
-        (reactor.fd(), reactor.attached.get())
-    };
-    if previous == loop_ {
-        return Ok(());
-    }
-    let fd = int_value(i64::from(fd));
-    if !previous.is_none() {
-        call_loop(&mut vm.rt, previous, "remove_reader", &[fd])?;
-    }
-    let callback = descr::new_native_function(&mut vm.rt, &READY, Value::NONE)?;
-    call_loop(&mut vm.rt, loop_, "add_reader", &[fd, callback])?;
-    if let Some(reactor) = cell.borrow().as_ref() {
-        reactor.attached.set(loop_);
-    }
-    host::barrier(&vm.rt, hv);
-    Ok(())
-}
-
-/// Removes the asyncio registration once no watch is left.
-fn sync_attachment(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    let cell = host::reactor(&hv);
-    let detach = {
-        let borrow = cell.borrow();
-        let Some(reactor) = borrow.as_ref() else { return Ok(()) };
-        if reactor.has_watches() {
-            return Ok(());
-        }
-        let previous = reactor.attached.replace(Value::NONE);
-        (!previous.is_none()).then(|| (previous, reactor.fd()))
-    };
-    if let Some((loop_, fd)) = detach {
-        call_loop(&mut vm.rt, loop_, "remove_reader", &[int_value(i64::from(fd))])?;
-    }
-    Ok(())
-}
-
-/// The queue descriptor registered with an asyncio loop, which does not by itself keep that
-/// loop alive (`host_asyncio::watches_files`): referenced watches do, through `is_idle`.
-pub(in crate::js_runtime) fn attached_fd(hv: &Value) -> Option<RawFd> {
-    host::reactor(hv).borrow().as_ref().and_then(|reactor| (!reactor.attached.get().is_none()).then(|| reactor.fd()))
 }

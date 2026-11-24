@@ -14,22 +14,28 @@
 //!
 //! Where it runs:
 //! - TypeScript-hosted ([`run_ts_main`]): the host's own loop fires due timers (by deadline,
-//!   then creation order), then the callbacks of ready descriptors and exited children (the
-//!   reactor, ADR 0185), then immediates, and parks the thread until the next deadline,
-//!   completion or readiness;
+//!   then creation order), then runs the thread's libuv loop once (ADR 0202: Node-API
+//!   callbacks, finished filesystem requests, posted tasks) and the callbacks of ready
+//!   descriptors and exited children (the reactor, ADR 0185), then immediates, and blocks on
+//!   the libuv loop until the next deadline or event;
 //!   once the program used asyncio it hands over to the upgraded loop (`host_asyncio`).
 //! - Under a running asyncio loop (Python-hosted, or after the upgrade): a batch of jobs is
-//!   drained by one `loop.call_soon(drain)`, and one `loop.call_later(…, wake)` stands for the
-//!   earliest JS timer or immediate.
+//!   drained by one `loop.call_soon(drain)`, one `loop.call_later(…, wake)` stands for the
+//!   earliest JS timer, immediate or libuv deadline, and the libuv loop's descriptor is a
+//!   reader of the asyncio loop.
 //! - Python-hosted with no loop running: jobs wait for a checkpoint (the end of a TS module
 //!   body, a sync import, thread exit).
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use core::cell::OnceCell;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::sync::LazyLock;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
+use std::os::fd::RawFd;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use abi::{FRAME_HEADER_SLOTS, Value};
@@ -51,6 +57,7 @@ use super::{
     JS_ERROR_TYPE, add_natives, arg, call_this, is_callable, is_js_instance,
     js_to_number, js_truthy, name, new_str, registered, rust_text, type_error, vm_of,
 };
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use crate::gil::Wait;
 use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
@@ -194,7 +201,10 @@ const S_TICK_INIT: usize = 13;
 /// The result promise/driver of the job currently executing. Stack capture follows
 /// its pending await reactions; no stack or source positions are copied at suspension.
 const S_STACK_TARGET: usize = 14;
-const SLOTS: usize = 15;
+/// The asyncio loop the libuv loop's backend descriptor is a reader of (`None`: none).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const S_IO_LOOP: usize = 15;
+const SLOTS: usize = 16;
 
 /// The per-thread host.
 pub(crate) struct JsHost {
@@ -217,15 +227,9 @@ pub(crate) struct JsHost {
     /// the queue.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     remote: RefCell<Option<super::remote::RemoteSource>>,
-    /// The native event loop this host drives (`remote::LoopDriver`).
+    /// Set while the libuv loop runs (`uv_run` is never re-entered).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    driver: Cell<Option<&'static super::remote::LoopDriver>>,
-    /// Set while the driver runs (it is never re-entered).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    driving: Cell<bool>,
-    /// The reactor's wake-up descriptor (-1 before the reactor exists), read by other threads.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    reactor_wake: AtomicI32,
+    polling: Cell<bool>,
     /// `Bun.unsafe.gcAggressionLevel`: 0 none, 1 a young collection after every loop turn,
     /// 2 a full collection after every loop turn.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -258,6 +262,11 @@ pub(crate) struct JsHost {
     /// Frame immediately outside the current host callback, or zero outside a callback.
     job_base: Cell<usize>,
     slots: [Cell<Value>; SLOTS],
+    /// The libuv loop all I/O of this thread runs on (ADR 0202), made on first use. Declared
+    /// last, so it drops last: the reactor, remote queue and filesystem source close their
+    /// handles on it first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    event_loop: OnceCell<super::event_loop::EventLoop>,
 }
 
 impl JsHost {
@@ -279,11 +288,7 @@ impl JsHost {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             remote: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            driver: Cell::new(None),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            driving: Cell::new(false),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            reactor_wake: AtomicI32::new(-1),
+            polling: Cell::new(false),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             gc_aggression: Cell::new(0),
             stale: Cell::new(0),
@@ -302,6 +307,8 @@ impl JsHost {
             import_frame: Cell::new(0),
             job_base: Cell::new(0),
             slots,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            event_loop: OnceCell::new(),
         }
     }
 
@@ -500,6 +507,7 @@ fn host_type(vm: &mut VmThread) -> PyResult<Gc<Type>> {
 }
 
 /// The address `park`/`unpark_all` use for the host's waits.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn park_key() -> usize {
     core::ptr::addr_of!(JS_HOST_KEY) as usize
 }
@@ -568,47 +576,119 @@ pub(super) fn remote_source(host: &Value) -> &RefCell<Option<super::remote::Remo
     &host_ref(host).remote
 }
 
-/// Makes the host `hv` drive `driver`.
+/// This thread's libuv loop (ADR 0202), made on first use.
+///
+/// # Errors
+/// `OSError` when libuv cannot make the loop (no descriptors left); allocation failures of
+/// the host.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn set_driver(hv: &Value, driver: &'static super::remote::LoopDriver) {
-    host_ref(hv).driver.set(Some(driver));
-}
-
-/// Runs the loop driver once (not re-entrantly), then a checkpoint for what it queued.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn drive(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    let h = host_ref(&hv);
-    let Some(driver) = h.driver.get() else { return Ok(()) };
-    if h.driving.get() {
-        return Ok(());
+pub(super) fn io_loop(vm: &mut VmThread) -> PyResult<super::event_loop::Loop> {
+    let hv = host_value(vm)?;
+    if let Some(event_loop) = host_ref(&hv).event_loop.get() {
+        return Ok(event_loop.handle());
     }
-    h.driving.set(true);
-    let outcome = (driver.run)(vm);
-    host_ref(&hv).driving.set(false);
-    outcome?;
-    checkpoint(vm)
+    let event_loop = super::event_loop::EventLoop::for_thread(vm)
+        .map_err(|error| vm.rt.raise(Exc::OSError, format_args!("event loop: {error}")))?;
+    let handle = event_loop.handle();
+    // The cell was empty above, and making the loop ran no code of this host.
+    let _ = host_ref(&hv).event_loop.set(event_loop);
+    Ok(handle)
 }
 
-/// Whether the loop driver keeps the host alive.
+/// What wakes this thread's loop from other threads.
+///
+/// # Errors
+/// As [`io_loop`].
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn driver_alive(h: &JsHost) -> bool {
-    h.driver.get().is_some_and(|driver| (driver.alive)())
+pub(super) fn waker(vm: &mut VmThread) -> PyResult<Arc<super::event_loop::Waker>> {
+    io_loop(vm)?;
+    let hv = host_value(vm)?;
+    Ok(Arc::clone(host_ref(&hv).event_loop.get().expect("made above").waker()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn existing_loop(h: &JsHost) -> Option<super::event_loop::Loop> {
+    h.event_loop.get().map(super::event_loop::EventLoop::handle)
+}
+
+/// Whether the libuv loop's users keep the host alive (Node-API handles, async work,
+/// filesystem requests); the host's own handles never do.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn loop_alive(h: &JsHost) -> bool {
+    existing_loop(h).is_some_and(super::event_loop::Loop::alive)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn driver_alive(_: &JsHost) -> bool {
+fn loop_alive(_: &JsHost) -> bool {
     false
 }
 
-/// When the loop driver's next timer is due.
+/// When the libuv loop next needs a turn.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn driver_deadline(h: &JsHost) -> Option<Instant> {
-    h.driver.get().and_then(|driver| (driver.timeout)()).map(|delay| Instant::now() + delay)
+fn loop_deadline(h: &JsHost) -> Option<Instant> {
+    existing_loop(h).and_then(super::event_loop::Loop::deadline)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn driver_deadline(_: &JsHost) -> Option<Instant> {
+fn loop_deadline(_: &JsHost) -> Option<Instant> {
     None
+}
+
+/// [`attach`]es to the running asyncio loop, if any: the I/O an entry point just started
+/// (a watch, a filesystem request, a Node-API handle) then wakes that loop.
+///
+/// # Errors
+/// Allocation failures and uncatchable exceptions of the loop calls.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn attach_running(vm: &mut VmThread) -> PyResult<()> {
+    match running_loop(vm) {
+        Some(lp) => attach(vm, lp),
+        None => Ok(()),
+    }
+}
+
+// No sig: it runs the I/O callbacks of the host.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static IO_READY_DEF: MethodDef = MethodDef::method("_io_ready", NativeFn::NoArgs(io_ready));
+
+/// The asyncio reader of the libuv loop's descriptor: [`run_io`], a checkpoint, and the
+/// wake-up re-armed for what the callbacks scheduled.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn io_ready(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let hv = host_value(vm)?;
+    run_io(vm, hv)?;
+    checkpoint(vm)?;
+    arm_if_running(vm, hv)?;
+    Ok(Value::NONE)
+}
+
+/// Makes the libuv loop's backend descriptor a reader of the asyncio loop `lp` (moving it off
+/// the loop it was registered with). The registration does not by itself keep `lp` alive
+/// (`host_asyncio::watches_files`): what is referenced on the loop does, through [`is_idle`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn attach_io(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
+    let Some(event_loop) = existing_loop(host_ref(&hv)) else { return Ok(()) };
+    let previous = host_ref(&hv).slot(S_IO_LOOP);
+    if previous == lp {
+        return Ok(());
+    }
+    let fd = super::int_value(i64::from(event_loop.backend_fd()));
+    if !previous.is_none() {
+        call_named(&mut vm.rt, previous, "remove_reader", &[fd])?;
+        set_slot(&vm.rt, hv, S_IO_LOOP, Value::NONE);
+    }
+    let callback = descr::new_native_function(&mut vm.rt, &IO_READY_DEF, Value::NONE)?;
+    call_named(&mut vm.rt, lp, "add_reader", &[fd, callback])?;
+    set_slot(&vm.rt, hv, S_IO_LOOP, lp);
+    Ok(())
+}
+
+/// The libuv loop's backend descriptor when it is a reader of the asyncio loop `lp`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn io_reader_of(hv: &Value, lp: Value) -> Option<RawFd> {
+    let h = host_ref(hv);
+    existing_loop(h).filter(|_| h.slot(S_IO_LOOP) == lp).map(super::event_loop::Loop::backend_fd)
 }
 
 /// Adds (`hold`) or releases one unit of external work keeping this thread's host alive.
@@ -647,16 +727,10 @@ pub(super) fn reactor(host: &Value) -> &RefCell<Option<super::reactor::Reactor>>
     &host_ref(host).reactor
 }
 
-/// Records the reactor's wake-up descriptor for other threads ([`reactor_wake`]).
+/// Whether the reactor has reports waiting for the next dispatch.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn set_reactor_wake(host: &Value, fd: i32) {
-    host_ref(host).reactor_wake.store(fd, AtomicOrdering::Release);
-}
-
-/// The reactor's wake-up descriptor, -1 when the host has no reactor.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn reactor_wake(host: &Value) -> i32 {
-    host_ref(host).reactor_wake.load(AtomicOrdering::Acquire)
+fn reactor_ready(hv: &Value) -> bool {
+    host_ref(hv).reactor.borrow().as_ref().is_some_and(super::reactor::Reactor::has_ready)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -679,12 +753,21 @@ fn reactor_watching(_: &Value) -> bool {
     false
 }
 
-/// Runs the callbacks of ready descriptors and exited children (never waits), then the loop
-/// driver (Node-API's libuv loop) once.
+/// Node's poll phase, never waiting: one turn of the libuv loop (not re-entrantly; Node-API
+/// callbacks run in it, and the reactor notes ready descriptors), a checkpoint for what it
+/// queued, then the callbacks of ready descriptors and exited children.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
-    super::reactor::dispatch(vm, hv)?;
-    drive(vm, hv)
+    let h = host_ref(&hv);
+    if let Some(event_loop) = existing_loop(h)
+        && !h.polling.get()
+    {
+        h.polling.set(true);
+        event_loop.run();
+        host_ref(&hv).polling.set(false);
+        checkpoint(vm)?;
+    }
+    super::reactor::dispatch(vm, hv).map(drop)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -751,7 +834,7 @@ pub(crate) fn is_idle(vm: &VmThread) -> bool {
             && h.external_work.get() == 0
             && !h.jobs_pending()
             && !reactor_referenced(&hv)
-            && !driver_alive(h)
+            && !loop_alive(h)
     })
 }
 
@@ -864,11 +947,14 @@ pub(crate) fn post_to_owner(vm: &mut VmThread, owner: Value, p: Value, fulfil: b
     let job = Job { kind: JobKind::Settle(fulfil), v: [p, value, u, u] };
     h.inbox.borrow_mut().push(ScheduledJob { job, frame: Value::UNDEFINED });
     barrier(&vm.rt, owner);
-    vm.unpark_all(park_key());
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    super::fs_native::notify(&owner);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    super::reactor::notify(&owner);
+    if let Some(event_loop) = h.event_loop.get() {
+        event_loop.waker().wake();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    vm.unpark_all(park_key());
+    #[cfg(windows)]
+    super::fs_native::notify(&owner);
     let attached = h.slot(S_ATTACHED_LOOP);
     if !attached.is_none() {
         let drain = host_function(vm, owner, S_DRAIN_FN, &DRAIN_DEF)?;
@@ -1409,7 +1495,7 @@ fn next_deadline_of(rt: &Rt, h: &JsHost) -> Option<Instant> {
     if !h.immediates.borrow().is_empty() {
         return Some(Instant::now());
     }
-    let driven = driver_deadline(h);
+    let driven = loop_deadline(h);
     let mut timers = h.timers.borrow_mut();
     while let Some(entry) = timers.peek() {
         if live(rt, entry) {
@@ -1693,10 +1779,10 @@ fn schedule_drain(vm: &mut VmThread, hv: Value, lp: Value) -> PyResult<()> {
 pub(crate) fn attach(vm: &mut VmThread, lp: Value) -> PyResult<()> {
     let hv = host_value(vm)?;
     set_slot(&vm.rt, hv, S_ATTACHED_LOOP, lp);
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[cfg(windows)]
     super::fs_native::attach(vm, hv, lp)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    super::reactor::attach(vm, hv, lp)?;
+    attach_io(vm, hv, lp)?;
     let h = host_ref(&hv);
     if !h.draining.get() && h.jobs_pending() && h.slot(S_DRAIN_LOOP) != lp {
         schedule_drain(vm, hv, lp)?;
@@ -1748,6 +1834,12 @@ fn drain_native(rt: &mut Rt, _: Value) -> PyResult<Value> {
         set_slot(&vm.rt, hv, S_DRAIN_LOOP, Value::NONE);
     }
     checkpoint(vm)?;
+    // The jobs may have started libuv handles (Node-API) that need a loop turn before the
+    // backend descriptor reflects them.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(hv) = existing(vm) {
+        arm_if_running(vm, hv)?;
+    }
     Ok(Value::NONE)
 }
 
@@ -1890,13 +1982,23 @@ fn fire_idle(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
     Ok(!exit_requested(vm) && !is_idle(vm))
 }
 
-/// Parks the thread until the next deadline, a foreign-thread settlement, a filesystem
-/// completion, a watched descriptor or child exit (ADR 0185) or a signal (whose Python
-/// handler runs; `KeyboardInterrupt` propagates). Returns at once when work is due.
+/// Blocks, with the GIL released, until the next deadline (a JS timer, or the libuv loop's
+/// own: its next timer, or now when it has callbacks to run or registrations to flush) or
+/// until the loop has events: a foreign-thread settlement or posted task, a filesystem
+/// completion, a watched descriptor or child exit, or a signal (whose Python handler runs;
+/// `KeyboardInterrupt` propagates). Returns at once when work is due. Without libuv (other
+/// platforms) the thread parks instead, or waits on Windows' completion socket.
 fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     vm.service_poll()?;
+    // Made first, so the deadline below covers a loop whose registrations are still unflushed.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let event_loop = io_loop(vm)?;
     let h = host_ref(&hv);
     if h.jobs_pending() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if reactor_ready(&hv) {
         return Ok(());
     }
     let deadline = next_deadline_of(&vm.rt, h);
@@ -1909,70 +2011,36 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         let millis = delay.as_nanos().div_ceil(1_000_000);
         i32::try_from(millis).unwrap_or(i32::MAX)
     });
-    #[cfg(windows)]
-    if let Some(fd) = super::fs_native::wait_handle(&hv) {
-        let result = vm.allow_threads(move || super::fs_native::wait(fd, timeout));
-        return match result {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => vm.service_poll(),
-            Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("filesystem completion poll: {error}"))),
-        };
-    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let reactor_fd = {
-            let reactor = h.reactor.borrow();
-            if let Some(reactor) = reactor.as_ref().filter(|reactor| reactor.has_watches()) {
-                if reactor.has_ready() {
-                    return Ok(());
-                }
-                Some(reactor.fd())
-            } else {
-                None
-            }
-        };
-        if let Some(fs_fd) = super::fs_native::wait_handle(&hv) {
-            let watch = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            let mut descriptors = [watch(-1); 4];
-            descriptors[0] = watch(fs_fd);
-            #[cfg(target_os = "linux")]
-            let mut len = {
-                descriptors[1] = watch(super::fs_native::backend_fd().unwrap_or(-1));
-                2
-            };
-            #[cfg(target_os = "macos")]
-            let mut len = 1;
-            if let Some(fd) = reactor_fd {
-                descriptors[len] = watch(fd);
-                len += 1;
-            }
-            let result = vm.allow_threads(move || {
-                // SAFETY: the live host, its reactor, libuv and the callback queue own the
-                // descriptors across this wait.
-                if unsafe { libc::poll(descriptors.as_mut_ptr(), len as libc::nfds_t, timeout) } < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
+        let fd = event_loop.backend_fd();
+        let result = vm.allow_threads(move || super::event_loop::wait(fd, timeout));
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => vm.service_poll(),
+            Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("event loop poll: {error}"))),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        #[cfg(windows)]
+        if let Some(fd) = super::fs_native::wait_handle(&hv) {
+            let result = vm.allow_threads(move || super::fs_native::wait(fd, timeout));
             return match result {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => vm.service_poll(),
-                Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("event loop poll: {error}"))),
+                Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("filesystem completion poll: {error}"))),
             };
         }
-        if reactor_fd.is_some() {
-            return super::reactor::wait_blocking(vm, hv, timeout);
+        match vm.park(Some(park_key()), deadline) {
+            Wait::Interrupted => vm.service_poll(),
+            #[cfg(target_os = "emscripten")]
+            Wait::Unavailable => Err(vm.rt.raise(
+                Exc::NotImplementedError,
+                "blocking JS event loop waits are unavailable in the browser",
+            )),
+            Wait::Woken | Wait::TimedOut => Ok(()),
         }
-    }
-    match vm.park(Some(park_key()), deadline) {
-        Wait::Interrupted => vm.service_poll(),
-        #[cfg(target_os = "emscripten")]
-        Wait::Unavailable => Err(vm.rt.raise(
-            Exc::NotImplementedError,
-            "blocking JS event loop waits are unavailable in the browser",
-        )),
-        Wait::Woken | Wait::TimedOut => Ok(()),
     }
 }
 
@@ -1988,7 +2056,7 @@ fn has_any_work(vm: &VmThread, hv: Value) -> bool {
         || h.resumes.get() > 0
         || h.external_work.get() > 0
         || reactor_watching(&hv)
-        || driver_alive(h)
+        || loop_alive(h)
         || next_deadline_of(&vm.rt, h).is_some()
 }
 
