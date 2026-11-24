@@ -224,6 +224,9 @@ PIC available, including its other ways; poison and failures retire the shortcut
 At a specialized `JS_GET_ELEM` site, `ItemCache.aux == 1` means its only way is
 an exact-array element load (nonnegative immediate index, in bounds and not a
 hole). This is a separate site from a Python subscript or slice-fusion site.
+JS array element paths accept only canonical index names from `0` through
+`4294967294` (numeric `-0` names `"0"`). Other numeric keys, including
+negative integers, use ordinary string-property lookup and assignment.
 
 **JS method loads (`JS_LOAD_METHOD_CACHED`, `ops::js_cache`).** A receiver whose JS lookup is
 Python's (`js_runtime::uses_python_methods`: a plain heap object or tuple outside the dict,

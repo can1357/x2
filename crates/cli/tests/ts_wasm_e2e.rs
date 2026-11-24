@@ -4745,6 +4745,34 @@ const JS_TIERS: [&[&str]; 3] = [
 ];
 
 #[test]
+fn js_array_non_index_numeric_properties() {
+    let s = Scratch::new("js_array_numeric_properties");
+    let script = s.write(
+        "array.js",
+        r#"const a = [1, 2];
+a[-0] = 3;
+a[-1] = 7;
+a[1.5] = 11;
+a[NaN] = 13;
+a[4294967295] = 17;
+a["4294967296"] = 19;
+console.log(a.length, a[0], a[-1], a[0-1], "-1" in a, -1 in a);
+console.log(a["1.5"], a["NaN"], a["4294967295"], a[4294967296]);
+function sum(a, j) {
+    let n = 0;
+    for (let i = 0; i < 80; i++) n += a[j];
+    return n;
+}
+console.log(sum(a, 0), sum(a, -1), sum(a, 1.5), sum(a, NaN), sum(a, 4294967295));
+"#,
+    );
+    for flags in JS_TIERS {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "2 3 7 7 true true\n11 13 17 19\n240 560 880 1040 1360\n", "{flags:?}");
+    }
+}
+
+#[test]
 fn commonjs_process_argv_exit_code_and_stdout_order_match_node() {
     let s = Scratch::new("cjs_process");
     let main = s.write(

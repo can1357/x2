@@ -1280,12 +1280,13 @@ pub fn array_index(_rt: &mut Rt, key: Value) -> PyResult<Option<usize>> {
 /// Canonical array index from a primitive number or a decimal string, with no coercion.
 pub fn canonical_index(key: Value) -> Option<usize> {
     if key.is_int() {
-        return usize::try_from(key.as_int()).ok();
+        let index = key.as_int();
+        return ((index as u64) < u64::from(u32::MAX)).then_some(index as usize);
     }
     if key.is_float() {
         let f = key.as_f64();
-        let index = f as usize;
-        return (f >= 0.0 && f.fract() == 0.0 && f < 9.0e15).then_some(index);
+        let index = f as u32;
+        return (index != u32::MAX && f64::from(index) == f).then_some(index as usize);
     }
     Gc::<Str>::exact(key).and_then(index_text)
 }
@@ -1293,24 +1294,23 @@ pub fn canonical_index(key: Value) -> Option<usize> {
 /// A canonical decimal array index string (`"0"`, `"12"`, not `"01"`).
 fn index_text(text: Gc<Str>) -> Option<usize> {
     let length = string::len(text);
-    if length == 0 || length > 15 {
+    if length == 0 || length > 10 {
         return None;
     }
-    let mut value = 0_usize;
+    let mut value = 0_u64;
     for (position, cp) in string::code_points(text).enumerate() {
         let digit = cp.checked_sub(u32::from(b'0')).filter(|d| *d < 10)?;
         if position == 0 && digit == 0 && length > 1 {
             return None;
         }
-        value = value * 10 + digit as usize;
+        value = value * 10 + u64::from(digit);
     }
-    Some(value)
+    (value < u64::from(u32::MAX)).then_some(value as usize)
 }
 
 /// Canonical array-index property names sort before other string keys.
 pub(super) fn property_index(key: Gc<Str>) -> Option<u32> {
-    let index = u32::try_from(index_text(key)?).ok()?;
-    (index != u32::MAX).then_some(index)
+    index_text(key).map(|index| index as u32)
 }
 
 /// Looks `key` up in `start` and its prototype chain; accessor receivers remain `start`.
@@ -2250,9 +2250,6 @@ pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()>
                 return super::array_props::set(rt, items, key, val);
             }
             return set_index(rt, items, index, val);
-        }
-        if key.is_int() {
-            return Ok(());
         }
         return set_ordinary_prop(rt, obj, key, val);
     }

@@ -1915,17 +1915,6 @@ fn list_item(rec: &mut Recorder, list: IrRef, len: IrRef, index: IrRef) -> RecRe
     access::aref(rec, items, index)
 }
 
-/// A decimal property name that an indexed lookup could generate. Unlike the
-/// parser for string operands, this accepts every decimal name a numeric operand
-/// could produce, including 16 digits.
-fn decimal_property_index(text: Gc<Str>) -> Option<usize> {
-    let bytes = string::narrow_units(&text)?;
-    if !bytes.first()?.is_ascii_digit() || (bytes[0] == b'0' && bytes.len() != 1) {
-        return None;
-    }
-    std::str::from_utf8(bytes).ok()?.parse().ok()
-}
-
 /// Guard the prototype result after a list own miss. In the usual case neither
 /// prototype has indexed keys: their keys-version guards cover every index.
 fn array_proto_index(
@@ -1943,7 +1932,7 @@ fn array_proto_index(
         };
         let mut cursor = 0;
         while let Some((name, _)) = dict::next_item(storage, &mut cursor) {
-            let Some(text) = Gc::<Str>::exact(name) else {
+            if Gc::<Str>::exact(name).is_none() {
                 // A symbol key (`Array.prototype[Symbol.unscopables]`) is never an index and
                 // compares by identity; an arbitrary Python key can participate in
                 // re-entrant equality.
@@ -1951,8 +1940,8 @@ fn array_proto_index(
                     continue;
                 }
                 return Ok(None);
-            };
-            if let Some(n) = decimal_property_index(text) {
+            }
+            if let Some(n) = js_runtime::canonical_index(name) {
                 if n == observed {
                     let expected = rec.ki64(observed as i64)?;
                     rec.guard(IrOp::EQ, index, expected)?;
@@ -2022,15 +2011,16 @@ fn index_ref(rec: &mut Recorder, key: Operand, index: usize) -> RecResult<IrRef>
     let ty = rec.ty(r);
     let raw = if ty == IrType::INT {
         conv(rec, r, IrType::INT, IrType::I64)?
-    } else if ty == IrType::FLT && Value::int(index as i64).is_some() {
+    } else if ty == IrType::FLT {
         // Exact numeric conversion also accepts -0 as index zero.
         let int = rec.emit(IrOp::CONV, IrType::INT.guarded(), r.0, conv_mode(IrType::FLT, IrType::INT))?;
         conv(rec, int, IrType::INT, IrType::I64)?
     } else {
         helpers::call(rec, members::JS_INDEX, &[r])?
     };
-    let zero = rec.ki64(0)?;
-    rec.guard(IrOp::GE, raw, zero)?;
+    // Unsigned comparison rejects both negative keys and names >= 2^32 - 1.
+    let limit = rec.ki64(i64::from(u32::MAX))?;
+    rec.guard(IrOp::ULT, raw, limit)?;
     Ok(raw)
 }
 
@@ -2053,7 +2043,7 @@ fn indexed_read(
     }
     let name = key.value(rec);
     let Some(index) = js_runtime::canonical_index(name) else {
-        if name.is_int() && items.is_none() {
+        if name.is_int() && name.as_int() < 0 && items.is_none() {
             rec.get(slot)?;
             negative_index(rec, key)?;
             return rec.kval(Value::UNDEFINED).map(Some);
