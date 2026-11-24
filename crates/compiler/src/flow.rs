@@ -139,6 +139,11 @@ impl Flow {
         }
     }
 
+    /// The number of fixed slots covered by the bound and stable sets.
+    pub(crate) const fn nlocals(&self) -> u32 {
+        self.bound.len
+    }
+
     /// Whether `slot` holds a value here. In unreachable code everything counts as bound.
     pub fn is_bound(&self, slot: u32) -> bool {
         !self.reachable || self.bound.contains(slot)

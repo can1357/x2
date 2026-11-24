@@ -14,14 +14,6 @@ pub struct ConstPool {
 }
 
 impl ConstPool {
-    /// Starts an empty constant pool backed by a recycled hash index.
-    pub fn with_index(index: IndexTable) -> Self {
-        Self {
-            index,
-            ..Self::default()
-        }
-    }
-
     /// The index of `constant`, adding it on first use. Equality is by kind and exact value.
     pub fn add(&mut self, constant: Constant) -> ConstIdx {
         let hash = hash_of(&constant);
@@ -60,10 +52,13 @@ impl ConstPool {
         self.items.len()
     }
 
-    /// The constants and nested units in index order, and the index for the next pool.
-    pub fn into_parts(self) -> (Vec<Constant>, Vec<CodeUnit>, IndexTable) {
-        let index = recycle_index(self.index, self.items.len());
-        (self.items, self.children, index)
+    /// Hands the items and children to the finished unit, retaining only the hash index.
+    pub fn take_parts(&mut self) -> (Vec<Constant>, Vec<CodeUnit>) {
+        recycle_index(&mut self.index, self.items.len());
+        (
+            std::mem::take(&mut self.items),
+            std::mem::take(&mut self.children),
+        )
     }
 }
 
@@ -76,12 +71,9 @@ pub struct NamePool {
 }
 
 impl NamePool {
-    /// Starts an empty name pool backed by a recycled hash index.
-    pub fn with_index(index: IndexTable) -> Self {
-        Self {
-            names: Vec::new(),
-            index,
-        }
+    /// Reserves space for names known before emission (frame slots).
+    pub fn reserve(&mut self, count: usize) {
+        self.names.reserve(count);
     }
 
     /// The index of `name`, adding it on first use.
@@ -104,19 +96,19 @@ impl NamePool {
         self.names.len()
     }
 
-    /// The names in index order and the cleared index for the next pool.
-    pub fn into_parts(self) -> (Vec<Box<str>>, IndexTable) {
-        let index = recycle_index(self.index, self.names.len());
-        (self.names, index)
+    /// Hands the names to the finished unit, retaining only the hash index.
+    pub fn take_names(&mut self) -> Vec<Box<str>> {
+        recycle_index(&mut self.index, self.names.len());
+        std::mem::take(&mut self.names)
     }
 }
 
-fn recycle_index(mut index: IndexTable, len: usize) -> IndexTable {
+fn recycle_index(index: &mut IndexTable, len: usize) {
     if len > 1024 {
-        return IndexTable::default();
+        *index = IndexTable::default();
+    } else {
+        index.clear();
     }
-    index.clear();
-    index
 }
 
 #[cfg(test)]
@@ -183,6 +175,7 @@ mod tests {
         let x = names.intern("x");
         assert_eq!(names.intern("x"), x);
         assert_ne!(names.intern("y"), x);
-        assert_eq!(&*names.into_parts().0[x.index()], "x");
+        assert_eq!(&*names.take_names()[x.index()], "x");
+        assert_eq!(names.intern("y"), x, "indices restart for the next unit");
     }
 }

@@ -80,7 +80,7 @@ mod warnings;
 /// The emitter and operand types a front end outside this crate (`TypeScript`) builds code
 /// units with.
 pub mod build {
-    pub use crate::emit::{Emitter, InsId, Region, Scratch, ScratchStack, Suspended, UnitMeta};
+    pub use crate::emit::{Emitter, InsId, Region, ScratchStack, Suspended, UnitMeta};
     pub use crate::flow::SlotSet;
     pub use crate::operand::{Count, Flags, Imm, Label, Operand, Reg, Site};
     pub use crate::regs::{CallWindow, Registers};

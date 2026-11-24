@@ -219,7 +219,7 @@ pub struct Unit {
     /// What kind of code object it is.
     pub kind: UnitKind,
     /// Its instructions and tables.
-    pub emit: Emitter,
+    pub emit: Box<Emitter>,
     /// Its registers.
     pub regs: Registers,
     /// Structured regions open at the current point, innermost last.
@@ -747,8 +747,7 @@ impl<'a> Compiler<'a> {
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
         let (stable, walrus) = self.slot_sets(id, private, base, &frame);
-        let scratch = self.scratch.take();
-        let mut emit = Emitter::new(bound, stable, scratch);
+        let mut emit = self.scratch.open(bound, stable, frame.names.len());
         let slot_names = frame.names.iter().map(|name| emit.name(name)).collect();
         let mut cells: FastMap<Box<str>, CellIdx> = FastMap::default();
         let mut make_cells = Vec::new();
@@ -1120,9 +1119,7 @@ impl<'a> Compiler<'a> {
             js_length: 0,
             js_source: None,
         };
-        let (code, scratch) = unit.emit.finish(meta);
-        self.scratch.put(scratch);
-        code
+        self.scratch.finish(unit.emit, meta)
     }
 
     /// The module unit's body for each parse mode.

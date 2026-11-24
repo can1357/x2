@@ -7,7 +7,7 @@
 //! that marks no line of its own (`Emitter::remove_redundant_nops`, CPython's rule: one whose
 //! fall-through predecessor or successor is on the same line).
 //!
-//! Instructions stay symbolic until [`Emitter::finish`]: operands are typed and checked
+//! Instructions stay symbolic until [`ScratchStack::finish`]: operands are typed and checked
 //! against the opcode table when emitted, jumps name [`Label`]s, and every table refers to
 //! instruction positions. Layout then decides which instructions need a `WIDE` prefix
 //! (growing short jumps until every displacement fits), assigns PCs and encodes the words,
@@ -28,7 +28,6 @@ use std::cell::RefCell;
 use std::mem;
 
 use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
-use frontend::hash::IndexTable;
 
 use crate::code::{
     CallSite, CellDesc, CellIdx, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry, Int, IterSite,
@@ -341,58 +340,68 @@ struct Layout {
     wide: Vec<bool>,
 }
 
-/// Buffers a finished [`Emitter`] hands on to the next one, so the units of one compilation
-/// grow them once instead of each from empty.
+/// Emitters are boxed so entering/leaving a nested function moves one pointer, not
+/// the inline state of every pool, site table, flow set and instruction buffer.
 #[derive(Debug, Default)]
-pub struct Scratch {
-    insts: Vec<Inst>,
-    jumps: Vec<usize>,
-    labels: Vec<LabelState>,
-    handlers: Vec<Handler>,
-    active: Vec<u32>,
+struct Cache {
+    #[allow(clippy::vec_box, reason = "recycle the whole allocation across compilation units")]
+    idle: Vec<Box<Emitter>>,
+    // Finish is synchronous and never emits a child: all nesting levels can share this.
     finish: FinishScratch,
-    name_index: IndexTable,
-    const_index: IndexTable,
 }
 
 thread_local! {
-    static SAVED_SCRATCH: RefCell<Vec<Scratch>> = const { RefCell::new(Vec::new()) };
+    static SAVED_SCRATCH: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
-/// Scratch buffers reused between units and, on the same thread, compilations.
+/// Workspaces reused between units and, on the same thread, compilations.
 #[derive(Debug)]
-pub struct ScratchStack(Vec<Scratch>);
+pub struct ScratchStack(Cache);
 
 impl Default for ScratchStack {
     fn default() -> Self {
-        Self(SAVED_SCRATCH.with(|saved| mem::take(&mut *saved.borrow_mut())))
+        Self(SAVED_SCRATCH.with(|saved| saved.borrow_mut().take().unwrap_or_default()))
     }
 }
 
 impl ScratchStack {
-    /// Takes buffers for the next unit.
-    pub fn take(&mut self) -> Scratch {
-        self.0.pop().unwrap_or_default()
+    /// Begins a unit with fresh entry flow and empty instruction/pool state.
+    pub fn open(&mut self, bound: SlotSet, stable: SlotSet, slot_names: usize) -> Box<Emitter> {
+        let flow = Flow::new(bound, stable);
+        let mut emit = if let Some(mut idle) = self.0.idle.pop() {
+            idle.flow = flow;
+            idle
+        } else {
+            Box::new(Emitter::new(flow))
+        };
+        emit.names.reserve(slot_names);
+        emit
     }
 
-    /// Returns cleared buffers for reuse.
-    pub fn put(&mut self, scratch: Scratch) {
-        self.0.push(scratch);
+    /// Encodes the unit, transfers its owned tables and recycles its emitter.
+    pub fn finish(&mut self, mut emit: Box<Emitter>, meta: UnitMeta) -> CodeUnit {
+        let code = emit.finish(meta, &mut self.0.finish);
+        self.0.idle.push(emit);
+        code
     }
 }
 
 impl Drop for ScratchStack {
     fn drop(&mut self) {
-        // Keep only ordinary-sized buffers across compilations. Large inputs should not pin
-        // their peak scratch memory for the lifetime of the thread.
-        self.0.retain(|scratch| {
-            scratch.insts.capacity().max(scratch.finish.copied_insts.capacity()) <= 16_384
+        // Do not pin a large compilation's peak working set. Reentrant compilations
+        // acquire independent workspaces; leave the more useful ordinary cache in TLS.
+        let count = self.0.idle.len();
+        self.0.idle.retain(|emit| {
+            emit.insts.capacity() <= 16_384 && emit.flow.nlocals() <= 16_384
         });
-        self.0.truncate(8);
+        if self.0.idle.len() != count || self.0.finish.copied_insts.capacity() > 16_384 {
+            self.0.finish = FinishScratch::default();
+        }
+        self.0.idle.truncate(8);
         let _ = SAVED_SCRATCH.try_with(|saved| {
             let mut saved = saved.borrow_mut();
-            if self.0.len() >= saved.len() {
-                mem::swap(&mut self.0, &mut *saved);
+            if saved.as_ref().is_none_or(|old| self.0.idle.len() >= old.idle.len()) {
+                *saved = Some(mem::take(&mut self.0));
             }
         });
     }
@@ -418,7 +427,6 @@ pub struct Emitter {
     labels: Vec<LabelState>,
     handlers: Vec<Handler>,
     active: Vec<u32>,
-    finish_scratch: FinishScratch,
     location: Location,
     last_target: u32,
     has_line_markers: bool,
@@ -436,25 +444,20 @@ pub struct Emitter {
 }
 
 impl Emitter {
-    /// An empty emitter that builds in the buffers of `scratch`.
-    ///
-    /// `bound` holds the slots bound on entry (parameters), `stable` the slots no statement of the
-    /// unit unbinds; both are sized to the fixed slots.
-    pub fn new(bound: SlotSet, stable: SlotSet, scratch: Scratch) -> Self {
+    fn new(flow: Flow) -> Self {
         Self {
-            insts: scratch.insts,
-            labels: scratch.labels,
-            handlers: scratch.handlers,
-            active: scratch.active,
-            finish_scratch: scratch.finish,
+            insts: Vec::new(),
+            labels: Vec::new(),
+            handlers: Vec::new(),
+            active: Vec::new(),
             location: Location::NONE,
             last_target: 0,
             has_line_markers: false,
             has_none_loc: false,
-            jumps: scratch.jumps,
-            flow: Flow::new(bound, stable),
-            consts: ConstPool::with_index(scratch.const_index),
-            names: NamePool::with_index(scratch.name_index),
+            jumps: Vec::new(),
+            flow,
+            consts: ConstPool::default(),
+            names: NamePool::default(),
             cells: Vec::new(),
             sites: Sites::default(),
             extent: 0,
@@ -596,7 +599,7 @@ impl Emitter {
     /// A `JMP` CPython's layout does not have: over handler code (CPython places handlers at
     /// the end of the unit), out of a handler, or into a loop's test at its bottom (CPython
     /// tests at the top). It keeps no position, so it starts no line and reports no `JUMP`
-    /// event ([`Emitter::finish`]).
+    /// event ([`ScratchStack::finish`]).
     pub fn jump_hidden(&mut self, target: Label) -> InsId {
         let location = self.set_location(Location::NONE);
         let id = self.jump(target);
@@ -1020,13 +1023,12 @@ impl Emitter {
 
     // ── layout and encoding ──────────────────────────────────────────────────────
 
-    /// Lays out and encodes the unit; also returns the emitter's buffers, emptied, for the
-    /// next unit.
+    /// Lays out and encodes the unit, and resets the emitter for reuse.
     ///
     /// Panics on compiler bugs: a missing `ENTER`, an open region, a pending destination or
     /// a jump to a label that was never bound. Operands beyond the `WIDE` range are
     /// reported by [`Emitter::limit`] and truncated here.
-    pub fn finish(mut self, meta: UnitMeta) -> (CodeUnit, Scratch) {
+    fn finish(&mut self, meta: UnitMeta, scratch: &mut FinishScratch) -> CodeUnit {
         assert!(self.active.is_empty(), "exception regions left open");
         assert_eq!(
             self.insts.first().map(|inst| inst.op),
@@ -1040,23 +1042,22 @@ impl Emitter {
                     || !matches!(inst.roles()[0], Some(Role::Reg(_) | Role::Window(..)))),
             "a pending destination was never placed"
         );
-        let mut scratch = mem::take(&mut self.finish_scratch);
         if self.has_line_markers {
-            self.remove_redundant_nops(false, &mut scratch);
+            self.remove_redundant_nops(false, scratch);
         }
         // A handler can make a return reachable following a terminator, even without JMPs.
         let has_handlers = !self.handlers.is_empty();
         if !self.jumps.is_empty() || has_handlers {
-            self.optimise_jumps(&mut scratch);
+            self.optimise_jumps(scratch);
         }
         if self.has_line_markers {
-            self.remove_redundant_nops(true, &mut scratch);
+            self.remove_redundant_nops(true, scratch);
         }
         if self.has_none_loc {
             if !self.jumps.is_empty() {
-                self.duplicate_exits(&mut scratch);
+                self.duplicate_exits(scratch);
             }
-            self.propagate_locations(&mut scratch);
+            self.propagate_locations(scratch);
         }
         self.layout(&mut scratch.layout);
         let (code, exceptions, positions) = self.encode(&scratch.layout);
@@ -1069,10 +1070,11 @@ impl Emitter {
         loops.sort_unstable();
         loops.dedup();
         let framesize = meta.framesize.max(self.extent).max(meta.nlocals);
-        let (mut consts, children, const_index) = self.consts.into_parts();
-        let (names, name_index) = self.names.into_parts();
+        let (mut consts, children) = self.consts.take_parts();
+        let names = self.names.take_names();
         let mut flags = meta.flags;
         if flags.contains(CodeFlags::JS) {
+            consts.reserve(3);
             let length = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
             consts.push(Constant::Int(Int::Small(i64::from(meta.js_length))));
             let source = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
@@ -1098,8 +1100,8 @@ impl Emitter {
             children,
             names,
             slot_names: meta.slot_names,
-            cells: self.cells,
-            sites: self.sites,
+            cells: mem::take(&mut self.cells),
+            sites: mem::take(&mut self.sites),
             exceptions,
             positions,
             loops,
@@ -1110,17 +1112,13 @@ impl Emitter {
         self.jumps.clear();
         self.labels.clear();
         self.handlers.clear();
-        let scratch = Scratch {
-            insts: self.insts,
-            jumps: self.jumps,
-            labels: self.labels,
-            handlers: self.handlers,
-            active: self.active,
-            finish: scratch,
-            name_index,
-            const_index,
-        };
-        (unit, scratch)
+        self.location = Location::NONE;
+        self.last_target = 0;
+        self.has_line_markers = false;
+        self.has_none_loc = false;
+        self.extent = 0;
+        self.limit = None;
+        unit
     }
 
     // ── line markers ─────────────────────────────────────────────────────────────
@@ -1178,7 +1176,7 @@ impl Emitter {
 
     /// Emits a `NOP` at the current location: the line marker of a statement that leaves its
     /// line without an instruction of its own. Dropped at layout when it turns out to mark no
-    /// line ([`Emitter::finish`]).
+    /// line ([`ScratchStack::finish`]).
     pub fn line_nop(&mut self) -> InsId {
         let id = self.ad(Op::NOP, (), ());
         if id != InsId::DEAD {
@@ -1763,26 +1761,21 @@ impl Emitter {
 mod tests {
     use abi::{BranchSense, CmpFlags, CmpOp, Ins, Op, Operands, Role, Wide};
 
-    use super::{Emitter, InsId, Scratch, UnitMeta};
+    use super::{Emitter, FinishScratch, InsId, ScratchStack, UnitMeta};
     use crate::code::{
         CodeFlags, CodeUnit, Constant, ExceptionEntry, Int, Location, PositionEntry,
     };
-    use crate::flow::SlotSet;
+    use crate::flow::{Flow, SlotSet};
     use crate::operand::{Count, Flags, Imm, Reg};
 
     fn emitter(nlocals: u32) -> Emitter {
-        let mut e = Emitter::new(
-            SlotSet::empty(nlocals),
-            SlotSet::full(nlocals),
-            Scratch::default(),
-        );
+        let mut e = Emitter::new(Flow::new(SlotSet::empty(nlocals), SlotSet::full(nlocals)));
         e.ad(Op::ENTER, (), ());
         e
     }
 
-    fn finish(e: Emitter) -> CodeUnit {
-        assert_eq!(e.limit(), None);
-        e.finish(UnitMeta {
+    fn meta() -> UnitMeta {
+        UnitMeta {
             name: "f".into(),
             qualname: "f".into(),
             filename: "t.py".into(),
@@ -1797,8 +1790,43 @@ mod tests {
             docstring: None,
             js_length: 0,
             js_source: None,
-        })
-        .0
+        }
+    }
+
+    fn finish(mut e: Emitter) -> CodeUnit {
+        assert_eq!(e.limit(), None);
+        e.finish(meta(), &mut FinishScratch::default())
+    }
+
+    #[test]
+    fn recycling_transfers_tables_and_resets_unit_state() {
+        let mut stack = ScratchStack::default();
+        let mut outer = stack.open(SlotSet::empty(1), SlotSet::full(1), 1);
+        outer.set_location(Location::line(7));
+        outer.ad(Op::ENTER, (), ());
+        let mut child = stack.open(SlotSet::full(1), SlotSet::full(1), 1);
+        child.ad(Op::ENTER, (), ());
+        let site = child.global_site("child");
+        child.ad(Op::LOAD_GLOBAL, Reg::new(20), site);
+        child.ad(Op::RETURN, Reg::new(20), ());
+        let code = stack.finish(child, meta());
+        assert_eq!(code.framesize, 21);
+        assert_eq!(code.sites.global.len(), 1);
+        outer.code(code);
+
+        let mut sibling = stack.open(SlotSet::empty(1), SlotSet::full(1), 0);
+        assert!(!sibling.is_bound(Reg::new(0)));
+        sibling.ad(Op::ENTER, (), ());
+        sibling.ad(Op::RETURN_NONE, (), ());
+        let code = stack.finish(sibling, meta());
+        assert!(code.names.is_empty() && code.sites.global.is_empty());
+        assert_eq!(code.framesize, 0);
+        assert_eq!(code.positions[0].location, Location::NONE);
+        outer.code(code);
+        let code = stack.finish(outer, meta());
+        assert_eq!(code.children.len(), 2);
+        assert_eq!(&*code.children[0].names[0], "child");
+        assert_eq!(code.positions[0].location, Location::line(7));
     }
 
     /// One decoded instruction: its PC, opcode, whether it is wide, and its jump target.
@@ -2293,7 +2321,7 @@ mod tests {
     fn loop_headers_keep_only_stable_slots() {
         let mut stable = SlotSet::full(2);
         stable.remove(1);
-        let mut e = Emitter::new(SlotSet::empty(2), stable, Scratch::default());
+        let mut e = Emitter::new(Flow::new(SlotSet::empty(2), stable));
         e.ad(Op::ENTER, (), ());
         e.ad(Op::LOAD_NONE, Reg::new(0), ());
         e.ad(Op::LOAD_NONE, Reg::new(1), ());

@@ -241,7 +241,7 @@ pub(crate) struct Unit<'a> {
     /// Its scope.
     pub func: FuncId,
     /// The emitter.
-    pub emit: Emitter,
+    pub emit: Box<Emitter>,
     /// The register allocator.
     pub regs: Registers,
     /// The cell index of every captured binding the unit can reach.
@@ -796,14 +796,17 @@ impl<'a> Cx<'a> {
     }
 
     fn qualname(&self, name: &str) -> Box<str> {
-        match self.units.last() {
-            None => name.into(),
-            Some(parent) => match self.t.funcs[parent.func].kind {
-                FuncKind::Module => name.into(),
-                FuncKind::ClassBody => format!("{}.{name}", parent.qualname).into(),
-                _ => format!("{}.<locals>.{name}", parent.qualname).into(),
-            },
-        }
+        let Some(parent) = self.units.last() else { return name.into() };
+        let separator = match self.t.funcs[parent.func].kind {
+            FuncKind::Module => return name.into(),
+            FuncKind::ClassBody => ".",
+            _ => ".<locals>.",
+        };
+        let mut result = String::with_capacity(parent.qualname.len() + separator.len() + name.len());
+        result.push_str(&parent.qualname);
+        result.push_str(separator);
+        result.push_str(name);
+        result.into_boxed_str()
     }
 
     /// Compiles scope `func` with `body` to a code unit named `name`, starting at the line
@@ -830,8 +833,7 @@ impl<'a> Cx<'a> {
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
         let stable = SlotSet::full(nlocals);
-        let scratch = self.scratch.take();
-        let mut emit = Emitter::new(bound, stable, scratch);
+        let mut emit = self.scratch.open(bound, stable, nlocals as usize);
         let mut slot_names = Vec::with_capacity(nlocals as usize);
         if scope.kind == FuncKind::ClassBody {
             slot_names.push(emit.name(".locals"));
@@ -903,9 +905,7 @@ impl<'a> Cx<'a> {
             js_length: js_length(body),
             js_source: self.js_source(body, span),
         };
-        let (code, scratch) = emit.finish(meta);
-        self.scratch.put(scratch);
-        code
+        self.scratch.finish(emit, meta)
     }
 
     /// The source text `Function.prototype.toString` shows for a unit with `body` and

@@ -712,6 +712,10 @@ cleanups (CPython's `NOP` before `compiler_unwind_fblock_stack`), so its line is
 before a `finally` body or `__exit__` runs; after a `finally` or `with` cleanup its `JMP` or
 return has no position (CPython's `*ploc = NO_LOCATION`).
 
+**Emission scratch.** `ScratchStack` lends a boxed emitter to each active unit and reuses
+it after the unit finishes. Units in the same compilation share one finish workspace.
+A completed `CodeUnit` owns its output tables; no reference to scratch escapes.
+
 **Constant folding** (2.2.1) and **jump optimisation**, which the emitter applies to every
 unit in `finish` before layout, in this order:
 - a conditional branch (`BR_TRUE`, `BR_FALSE`, `BR_CMP_VV/VK`) whose target is the
