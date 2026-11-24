@@ -1717,8 +1717,8 @@ static NUMBER_STATICS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: wrapper_init }),
     static_fn("isNaN", number_is_nan),
     static_fn("isFinite", number_is_finite),
-    static_fn("isInteger", number_is_integer),
-    static_fn("isSafeInteger", number_is_safe_integer),
+    static_fn("isInteger", number_is_integer).as_intrinsic(Intrinsic::NumberIsInteger),
+    static_fn("isSafeInteger", number_is_safe_integer).as_intrinsic(Intrinsic::NumberIsSafeInteger),
 ];
 
 /// `Number(value)`, or the instance of a subclass being constructed.

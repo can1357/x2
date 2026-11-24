@@ -967,7 +967,8 @@ static FLOAT_METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("__format__", NativeFn::OneArg(format_method)),
     MethodDef::method("as_integer_ratio", NativeFn::NoArgs(ratio_method)),
-    MethodDef::method("is_integer", NativeFn::NoArgs(is_integer)),
+    MethodDef::method("is_integer", NativeFn::NoArgs(is_integer))
+        .as_intrinsic(crate::Intrinsic::FloatIsInteger),
     MethodDef::method("conjugate", NativeFn::NoArgs(identity)),
     MethodDef::method("hex", NativeFn::NoArgs(hex)),
     MethodDef::class_method("fromhex", NativeFn::OneArg(fromhex)),
