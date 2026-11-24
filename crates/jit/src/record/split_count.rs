@@ -29,7 +29,8 @@ pub(super) struct Candidate {
     callgs: u32,
 }
 
-fn builtin_len(callee: Value) -> bool {
+/// Whether `callee` is the builtin `len` (also the consumer of [`super::encode_len`]).
+pub(super) fn builtin_len(callee: Value) -> bool {
     matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. })
         if def.intrinsic == Some(Intrinsic::Len))
 }
@@ -37,7 +38,7 @@ fn builtin_len(callee: Value) -> bool {
 /// The next `CALL len` and its distance in instructions, if the intervening instructions
 /// do nothing except look up and call exact `str.split` (in the `upper` case). Every
 /// intermediate destination must be a dying temporary, not a local or the staged callee.
-fn consumer(rec: &Recorder, insn: &Insn, upper: bool) -> Option<(Insn, u32)> {
+pub(super) fn consumer(rec: &Recorder, insn: &Insn, upper: bool) -> Option<(Insn, u32)> {
     let code = rec.code();
     let mut writes = [insn.a; 4];
     let (split, distance) = if upper {

@@ -26,7 +26,7 @@ mod split;
 mod utf16;
 
 pub(crate) use codecs::name_capi;
-pub use codecs::{encode, encode_builtin};
+pub use codecs::{builtin_utf8, encode, encode_builtin};
 pub use case::final_sigma;
 pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
 pub use search::count_range;

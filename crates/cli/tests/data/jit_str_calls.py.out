@@ -1,0 +1,20 @@
+('abc', 900)
+('a;b;;c', 1800)
+('bb', 600)
+('<>a', 900)
+('+a+b+', 1500)
+('one$&two', 2400)
+('cafe au lait', 3600)
+('\u0100\u4e2d\u0100', 900)
+('a--b--c', 2100)
+('x|y', 900)
+('', 0)
+('', 0)
+(6800, ['a/b/c', 'p_q', 'E:empty separator', 'x!y', 'm$&$1n', 'a/b/c', 'p_q', 'E:empty separator', 'x!y', 'm$&$1n', 'a/b/c', 'p_q', 'E:empty separator', 'x!y', 'm$&$1n', 'a/b/c', 'p_q', 'E:empty separator', 'x!y', 'm$&$1n'])
+[('a+b+c', 1500)] str
+[0, 200, 2200, 1000, 2800, 1200, 600, 800, 2200, 1000]
+[0, 200, 2200, 1000, 2800, 1200, 600, 800, 2200, 1000]
+(3600, [('UnicodeEncodeError', "'utf-8' codec can't encode character '\\udc80' in position 4: surrogates not allowed"), ('UnicodeEncodeError', "'utf-8' codec can't encode character '\\udc80' in position 4: surrogates not allowed")])
+[4200, 2700, 1800, 2700, 2700, 1200]
+250 UnicodeEncodeError 'utf-8' codec can't encode character '\ud800' in position 0: surrogates not allowed
+260 ValueError empty separator

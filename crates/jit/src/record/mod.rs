@@ -37,6 +37,7 @@ mod consume;
 mod control;
 mod coro;
 mod divisor;
+mod encode_len;
 mod fill;
 mod fixed_dict;
 mod format_length;
@@ -51,6 +52,7 @@ mod map_sum;
 mod set_probe;
 mod slice_use;
 mod split_count;
+mod split_join;
 mod str_order;
 mod unstable;
 
@@ -770,6 +772,10 @@ pub struct Recorder {
     case_eq: Option<case_eq::Candidate>,
     /// A str slice whose only consumer may be an equality or a length ([`slice_use`]).
     slice_use: Option<slice_use::Candidate>,
+    /// A guarded `str.split(old)` whose only consumer may be a builtin join.
+    split_join: Option<split_join::Candidate>,
+    /// A guarded UTF-8 `str.encode` whose only consumer may be builtin `len`.
+    encode_len: Option<encode_len::Candidate>,
     /// A straight-line repeated-list slice store with a snapshot before the literal.
     fill_slice: Option<fill::Plan>,
     /// The group the instruction being recorded joined ([`Self::fuse_previous`]): its own
@@ -1007,6 +1013,8 @@ impl Recorder {
             split_count: None,
             case_eq: None,
             slice_use: None,
+            split_join: None,
+            encode_len: None,
             fill_slice: None,
             fused: None,
             caught: None,
@@ -3944,6 +3952,8 @@ impl Recorder {
         self.split_count = None; // Unwinding breaks the straight-line producer/consumer group.
         self.case_eq = None;
         self.slice_use = None;
+        self.split_join = None;
+        self.encode_len = None;
         if self.code.handler_at(insn.pc).is_none() || self.fused.is_some() {
             return Err(Abort("exception"));
         }

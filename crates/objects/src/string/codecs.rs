@@ -640,6 +640,17 @@ pub fn encode_builtin(
     .into_value(rt)
 }
 
+/// Whether `str.encode(encoding)` (no `errors`) surely takes built-in UTF-8 with no registry lookup: the recorder's test for fusing `len(s.encode(...))`.
+pub fn builtin_utf8(encoding_value: Value) -> bool {
+    encoding_value.is_missing()
+        || Gc::<Str>::exact(encoding_value).is_some_and(|name| {
+            crate::codec_registry::ascii_codec_call(&[encoding_value], Value::NONE)
+                && super::ascii_name(&name)
+                    .and_then(encoding)
+                    .is_some_and(|found| matches!(found, Encoding::Utf8))
+        })
+}
+
 pub(super) fn trace_encode(
     rt: &mut Rt,
     this: Value,

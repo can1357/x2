@@ -1,0 +1,39 @@
+"a":0 "b":200 "c":0 "d":0 "":0 "":0 "":0 "":0 "":0 "":0 "b":200 "a":0 "c":0 "a":0 "":0 "":0 "b":200 "b":200 "a":0
+"a" "b" "c" "d" undefined undefined "d" "c" "a" undefined "b" "a" "c" "a" undefined undefined "b" "b" "a"
+"a" "a"
+"é":0 "b":200 "ÿ":0 "\u0000":0 "":0 "":0 "":0 "":0 "":0 "":0 "b":200 "é":0 "ÿ":0 "é":0 "":0 "":0 "b":200 "b":200 "é":0
+"é" "b" "ÿ" "\u0000" undefined undefined "\u0000" "ÿ" "é" undefined "b" "é" "ÿ" "é" undefined undefined "b" "b" "é"
+"é" "é"
+"中":0 "b":200 "文":0 "Ā":0 "":0 "":0 "":0 "":0 "":0 "":0 "b":200 "中":0 "文":0 "中":0 "":0 "":0 "b":200 "b":200 "中":0
+"中" "b" "文" "Ā" undefined undefined "Ā" "文" "中" undefined "b" "中" "文" "中" undefined undefined "b" "b" "中"
+"中" "中"
+"a":0 "\ud83d":0 "\ude00":0 "b":200 "":0 "":0 "":0 "":0 "":0 "":0 "\ud83d":0 "a":0 "\ude00":0 "a":0 "":0 "":0 "\ud83d":0 "\ud83d":0 "a":0
+"a" "\ud83d" "\ude00" "b" undefined undefined "b" "\ude00" "a" undefined "\ud83d" "a" "\ude00" "a" undefined undefined "\ud83d" "\ud83d" "a"
+"a" "a"
+"":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0
+undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined
+"" undefined
+"b":200 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "":0 "b":200 "":0 "b":200 "":0 "":0 "":0 "":0 "b":200
+"b" undefined undefined undefined undefined undefined "b" undefined undefined undefined undefined "b" undefined "b" undefined undefined undefined undefined "b"
+"b" "b"
+6735820,1345,769,292
+"abc":900
+"a;b;;c":1800
+"bb":600
+"<>a":900
+"+a+b+":1500
+"one$&two":2400
+"one$1$'$`$$two":4200
+"a,b,c":1500
+"cafe au lait":3600
+"Ā中Ā":900
+"a--b--c":2100
+"a|\ude00b":1200
+"a\ud83d|b":1200
+"a-b":900
+"a,\ud83d,\ude00":1500
+"":0
+"":0
+"x\ude00\ud83dy":1200
+10600 ["a-b-ca$&b$&ca,b,c","p-qp$&qp,q","中-文中$&文中,文","a-\ude00ba$&\ude00ba,\ude00b","xxx","a-b-ca$&b$&ca,b,c","p-qp$&qp,q","中-文中$&文中,文","a-\ude00ba$&\ude00ba,\ude00b","xxx","a-b-ca$&b$&ca,b,c","p-qp$&qp,q","中-文中$&文中,文","a-\ude00ba$&\ude00ba,\ude00b","xxx","a-b-ca$&b$&ca,b,c","p-qp$&qp,q","中-文中$&文中,文","a-\ude00ba$&\ude00ba,\ude00b","xxx"]
+a+b a+b a+b a+b a+b a+b a+b a+b a+b a+b patched(2+) patched(2+) patched(2+) a+b a+b a+b a+b a+b a+b a+b 

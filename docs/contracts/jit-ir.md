@@ -1455,6 +1455,8 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 135 `JS_STR_COMPARE` | `js_str_compare` | `(th, a, b, op: i64)` | val | pure | JS `<`, `<=`, `>`, `>=` (`op` a `JS_OP_*`) of two guarded strings through `js_compare_lt` (UTF-16 code units, operands swapped and negated as `js_binop_slow` does): `True` or `False` |
 | 136 `STR_EQ_FOLD` | `str_eq_fold` | `(th, a, b, mode: i64)` | val | ALLOC RAISE | `convert(a) == convert(b)` (mode `STR_FOLD_BOTH`) or `convert(a) == b` for `lower`, `upper` or `casefold`, Python's or (`STR_FOLD_JS`) JS's conversions: Latin-1 operands compare unit by unit without allocating (`string::latin1_case_eq`); others build the converted strs. `True`, `False`, `UNBOUND` (not exact strs) or `ERR` |
 | 137 `STR_EQ_SLICE` | `str_eq_slice` | `(text, start, stop, other, mode: i64)` | val | pure | `text[start:stop] == other` without the slice (`string::slice_eq`): Python bounds (ints or `None`, `list::unit_bounds`), or JS `slice`/`substring` bounds (ints or `undefined`) of a text without astral code points; `UNBOUND` for other operands |
+| 138 `STR_SPLIT_JOIN` | `str_split_join` | `(th, replace, text, old, new, units: i64)` | val | ALLOC | a fused split then join: `text.replace(old, new)` through the `str.replace` descriptor `replace`; `MISSING` (nothing pending) when an operand is not an exact str, `old` is empty, `units` is set and an operand is wider than Latin-1, or the replace fails |
+| 139 `STR_UTF8_LEN` | `str_utf8_len` | `(text)` | i64 | pure | UTF-8 length of an exact str without encoding it; -1 for a surrogate (the encode would raise) or another type |
 | 124 `SEQ_INDEX` | `seq_index` | `(container, item, start, stop)` | val | LOAD | First matching index for an exact list/tuple or its bound `index` method; `MISSING` on absence or if comparing items or converting bounds needs Python. No user code runs before a miss. |
 
 **Allocation helpers and the collector.** Rows 11, 25 and 26 are the backend's lowering of an
@@ -1588,6 +1590,15 @@ immediately preceding exact `str.upper` can also be dropped for ASCII: it preser
 boundaries. Guards resume at the original producer, so a non-ASCII input still performs
 Unicode uppercasing before splitting.
 
+`sep.join(s.split(old))` (exact strs, one positional separator, nonempty) and JS
+`s.split(old).join(sep)` (`sep` a string, `MOVE`/`LOAD_CONST`-staged, or absent for `","`)
+are `s.replace(old, sep)`: with the same producer/consumer proof, the join call replaces the
+group with `STR_SPLIT_JOIN`, so neither the list nor its pieces exist. The replacement is
+literal; JS fuses only Latin-1 operands (the helper refuses others), where code points are
+UTF-16 units, and the recorder re-guards the dropped `JS_LOAD_METHOD`'s proof that
+`Array.prototype.join` is the builtin (a patched `join` exits). An empty Python separator
+exits so the interpreter raises.
+
 `<`, `<=`, `>`, `>=` of two exact strs (`CMP_*`, `CMP_K`, `BR_CMP_*`, JS relational) record
 without a step: against a constant one-character Latin-1 str or a char-table str, an operand
 observed as one inline Latin-1 unit is guarded so and the units compare as `i64`s; otherwise
@@ -1611,6 +1622,11 @@ become `STR_EQ_SLICE`, and `len(s[a:b])` becomes the clamped bounds' difference 
 followed by `===`/`!==`/`==`/`!=` or `.length` fuse the same way, the latter behind the
 width guard of `.length` (no astral code points).
 
+`len(s.encode())` and `len(s.encode("utf-8"))` (`string::builtin_utf8`: no registry or
+error-handler lookup in any mode) of an exact str become `STR_UTF8_LEN` behind a `GE 0` guard;
+a surrogate exits before the encode, which raises `UnicodeEncodeError`. Other codecs and an
+`errors` argument keep the ordinary call.
+
 Before an observer-sensitive elision, the trace guards a volatile byte load of the shared
 heap's allocation-observer flag against zero. The heap outlives the trace. Neither a
 record-time check nor an earlier guard (even in the same loop) substitutes for that load:
@@ -1633,6 +1649,7 @@ returns control to the language implementation, including its coercions and exce
 | `find`/`indexOf` | Scan a bounded Latin-1 range for one byte; the same trace returns an index on hits and `-1` on misses. |
 | `chr`, `fromCharCode`, `fromCodePoint` | One immediate integer in `0..256` indexes the runtime character cache. Wider and variadic calls retain their distinct contracts. |
 | `ord(s[i])`, `codePointAt(i)`, string `.at(i)` | An in-range Latin-1 index reads a byte or its cached character. JavaScript must not treat surrogate halves as independent code points in `codePointAt`. |
+| JS `charAt(i)`, `at(i)` (`JsLeaf::StringCharAt`/`StringAt`, `record/calls/js_leaf.rs`) | An immediate index in range of an inline Latin-1 string loads the cached character with the `s[i]` proof, so `s.charAt(i) === "c"` makes no call. A recorded miss on a string of width at most 2 guards the miss (`at` adds a negative index to the length) and yields `""` or `undefined`. A missing or non-integer index and wider strings call `JS_LEAF`. |
 | `substr(start, length)` | Immediate bounds on Latin-1/BMP strings normalize to a code-point range for the substring kernel. Wider strings keep UTF-16 slicing. |
 | `atob`, `btoa` | Primitive Latin-1 strings go directly to the allocating web base64 kernels. Decoding uses the forgiving web alphabet, padding and whitespace rules; errors remain `InvalidCharacterError`. |
 | Array and typed-array `.at(i)` | Reuse indexed loads after normalizing an in-range integer against length. Arrays guard dense storage; fixed-length numeric typed arrays also guard class, flags and live backing. Holes may need inherited reads, and detached views may throw. |

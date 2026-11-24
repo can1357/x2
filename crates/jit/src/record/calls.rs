@@ -108,6 +108,9 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if super::slice_use::consume_len(rec, insn, callee_slot, callee)? {
         return Ok(());
     }
+    if super::encode_len::consume(rec, insn, callee_slot, callee)? {
+        return Ok(());
+    }
     // The consumer of a generator expression the previous instruction left unmade: its body
     // inlined (`consume.rs`), or the generator made after all.
     if let Some(kind) = ConsumerKind::of(runtime(rec), insn, callee, rec.value(insn.b))
@@ -271,6 +274,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let callee = slot_value(rec, callee_slot)?;
+    if super::split_join::consume(rec, insn, callee_slot, callee)? {
+        return Ok(());
+    }
     let receiver = window_receiver(rec, insn.b, callee)?;
     let names = rec.code().call_kwnames(insn.x as usize);
     if !names.is_none() {
@@ -410,6 +416,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let joined = helpers::call(rec, helpers::STR_JOIN, &[separator, items])?;
         rec.guard_accepted(joined)?;
         rec.set(insn.a, joined);
+        return Ok(());
+    }
+    if super::encode_len::producer(rec, insn, callee_slot, callee, receiver)? {
         return Ok(());
     }
     let append = insn.c == 1
@@ -664,6 +673,9 @@ fn native_method(
         } else {
             rec.get(slot)?
         };
+    }
+    if insn.c == 1 && rec.ty(receiver) == IrType::STR && rec.ty(args[0]) == IrType::STR {
+        super::split_join::producer(rec, insn, callee, receiver, args[0])?;
     }
     let callee_ref = rec.kobj(callee)?;
     let result = helpers::call(

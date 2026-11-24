@@ -56,7 +56,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = JS_BIGINT_COMPARE.0 as usize + 1;
+const CORE_COUNT: usize = STR_UTF8_LEN.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -643,6 +643,14 @@ pub const STR_SLICE_PY: i64 = 0;
 pub const STR_SLICE_JS: i64 = 1;
 /// [`STR_EQ_SLICE`] with `String.prototype.substring`'s bounds.
 pub const STR_SUBSTRING_JS: i64 = 2;
+/// `text.replace(old, new)` through the `str.replace` descriptor for a fused split then join
+/// (`[TH, replace, text, old, new, units]`): the result, or `MISSING` with nothing pending when
+/// an operand is not an exact str, `old` is empty, `units` is set and an operand is wider than
+/// Latin-1 (JavaScript's UTF-16 units), or the replace fails.
+pub const STR_SPLIT_JOIN: CallId = CallId(138);
+/// The UTF-8 encoded length of an exact str, or -1 when it holds a surrogate (or is not an
+/// exact str). Reads only the immutable string.
+pub const STR_UTF8_LEN: CallId = CallId(139);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -1860,6 +1868,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             IrType::VAL,
             Effects::PURE,
         ),
+        entry(
             "str_compare",
             str_compare as *const () as usize,
             &[VL, VL],
@@ -1888,6 +1897,19 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             Effects::PURE,
         ),
         entry(
+            "str_split_join",
+            str_split_join as *const () as usize,
+            &[TH, VL, VL, VL, VL, ArgKind::I64],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "str_utf8_len",
+            str_utf8_len as *const () as usize,
+            &[VL],
+            IrType::I64,
+            Effects::PURE,
+        ),
     ]
 }
 
@@ -4412,6 +4434,64 @@ extern "C" fn str_split_count(text: Value, upper: i64) -> i64 {
     i64::try_from(string::split_word_count(text)).unwrap_or(-1)
 }
 
+/// [`STR_SPLIT_JOIN`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `replace` is the rooted
+/// `str.replace` descriptor and the operands are live.
+unsafe extern "C" fn str_split_join(
+    th: *mut Thread,
+    replace: Value,
+    text: Value,
+    old: Value,
+    new: Value,
+    units: i64,
+) -> u64 {
+    let fits = |value: Value| {
+        Gc::<Str>::exact(value).is_some_and(|text| units == 0 || string::narrow_units(&text).is_some())
+    };
+    let needle = Gc::<Str>::exact(old).is_some_and(|needle| string::len(needle) != 0);
+    if !(needle && fits(text) && fits(old) && fits(new)) {
+        return Value::MISSING.to_bits();
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    // A native-stack array: the conservative scan keeps the operands alive.
+    let args = [text, old, new];
+    match objects::call::call(rt, replace, &args, Value::NONE) {
+        Ok(result) => result.to_bits(),
+        Err(_) => {
+            rt.clear_exception();
+            Value::MISSING.to_bits()
+        }
+    }
+}
+
+/// [`STR_UTF8_LEN`]; the recorder also folds a known text with it.
+pub(crate) extern "C" fn str_utf8_len(text: Value) -> i64 {
+    let Some(text) = Gc::<Str>::exact(text) else {
+        return -1;
+    };
+    let total = if string::is_ascii(text) {
+        string::len(text)
+    } else if let Some(units) = string::narrow_units(&text) {
+        units.len() + units.iter().filter(|&&unit| unit >= 0x80).count()
+    } else {
+        let mut total = 0;
+        for point in string::code_points(text) {
+            total += match point {
+                0..0x80 => 1,
+                0x80..0x800 => 2,
+                0xD800..0xE000 => return -1,
+                0x800..0x1_0000 => 3,
+                _ => 4,
+            };
+        }
+        total
+    };
+    i64::try_from(total).unwrap_or(-1)
+}
+
 /// [`LIST_ITEMS_MATCH`]. Identity of every element, not Python equality. A same-length
 /// mutation, including a store emitted directly by compiled code, is visible here.
 extern "C" fn list_items_match(items: Value, expected: Value) -> i64 {
@@ -4702,6 +4782,8 @@ mod tests {
             (JS_STR_COMPARE, "js_str_compare"),
             (STR_EQ_FOLD, "str_eq_fold"),
             (STR_EQ_SLICE, "str_eq_slice"),
+            (STR_SPLIT_JOIN, "str_split_join"),
+            (STR_UTF8_LEN, "str_utf8_len"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

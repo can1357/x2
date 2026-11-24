@@ -57,6 +57,8 @@ pub enum JsLeaf {
     StringLower,
     StringPadStart,
     StringPadEnd,
+    StringCharAt,
+    StringAt,
 }
 
 impl JsLeaf {
@@ -107,6 +109,8 @@ impl JsLeaf {
                 "toLowerCase" => StringLower,
                 "padStart" => StringPadStart,
                 "padEnd" => StringPadEnd,
+                "charAt" => StringCharAt,
+                "at" => StringAt,
                 "charCodeAt" => StringCharCodeAt,
                 "codePointAt" => StringCodePointAt,
                 "indexOf" => StringIndexOf,
@@ -168,7 +172,8 @@ impl JsLeaf {
         use JsLeaf::*;
         matches!(self, ArrayPush | ArrayPop | ArrayJoin | ArraySlice | ArrayIndexOf
             | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
-            | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty)
+            | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty
+            | StringCharAt | StringAt)
     }
 
     /// Whether the operation uses an exact Map or Set receiver's storage.
@@ -219,7 +224,7 @@ impl JsLeaf {
             StringSplit => receiver.is_str() && (a0.is_str() || a0.is_undefined()) && plain(a1),
             StringUpper | StringLower => receiver.is_str(),
             StringPadStart | StringPadEnd => receiver.is_str() && plain(a0) && plain(a1),
-            StringCharCodeAt | StringCodePointAt => receiver.is_str() && plain(a0),
+            StringCharCodeAt | StringCodePointAt | StringCharAt | StringAt => receiver.is_str() && plain(a0),
             StringIndexOf | StringSlice => receiver.is_str() && plain(a0) && plain(a1),
             ObjectKeys => own_keys_supported(a0),
             ObjectHasOwn | ObjectHasOwnProperty => {
@@ -290,6 +295,8 @@ impl JsLeaf {
             StringPadEnd => protos::string_pad_end(rt, Value::NONE, &method),
             StringCharCodeAt => protos::string_char_code_at(rt, Value::NONE, &method),
             StringCodePointAt => protos::string_code_point_at(rt, Value::NONE, &method),
+            StringCharAt => protos::string_char_at(rt, Value::NONE, &method),
+            StringAt => protos::string_at(rt, Value::NONE, &method),
             StringIndexOf => protos::string_index_of(rt, Value::NONE, &method),
             StringSlice => protos::string_slice(rt, Value::NONE, &method),
             ObjectKeys => globals::object_keys(rt, Value::NONE, &args),

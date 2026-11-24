@@ -1357,7 +1357,7 @@ fn rfind_units<T: PartialEq>(haystack: &[T], needle: &[T], from: usize) -> Optio
     (0..=last).rev().find(|&i| haystack[i..i + needle.len()] == *needle)
 }
 
-fn string_char_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_char_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
     let at = to_integer(rt, arg(args, 1))?;
     if at >= 0.0 && let Some(unit) = string::utf16_char_at(rt, text, at as usize)? {
@@ -1847,7 +1847,7 @@ fn string_concat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
-fn string_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
     let n = to_integer(rt, arg(args, 1))?;
     let at = if n < 0.0 { string::utf16_len(text) as f64 + n } else { n };

@@ -15,7 +15,7 @@ use super::{Abort, Insn, RecResult, Recorder, as_float, guard_target, helpers, r
 use crate::helpers::natives;
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, XLOAD_READONLY, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
-use crate::record::{access, js};
+use crate::record::{access, join, js};
 
 /// Try an exact native leaf with the interpreter's effective positional call window.
 pub(super) fn record(
@@ -100,6 +100,7 @@ pub(super) fn record(
             let can_count = leaf == JsLeaf::StringSplit && args.len() <= 1;
             let [a0, a1] = operands(rec, args)?;
             if can_count { crate::record::split_count::js_producer(rec, insn, this, a0); }
+            if can_count { crate::record::split_join::js_producer(rec, insn, this, a0)?; }
             crate::record::case_eq::js_producer(rec, insn, leaf, this);
             crate::record::slice_use::js_producer(rec, insn, leaf, this, [a0, a1]);
             helpers::call(rec, natives::JS_LEAF, &[selector, this, a0, a1])?
@@ -388,7 +389,7 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
 }
 
 /// Receiver leaves with an inline lowering: exact Map/Set probes, dense array push/pop and
-/// `charCodeAt`/`codePointAt` of an in-range int index into eligible inline string storage.
+/// `charCodeAt`/`codePointAt`/`charAt`/`at` of an int index into eligible inline string storage.
 fn inline_receiver(
     rec: &mut Recorder,
     leaf: JsLeaf,
@@ -421,7 +422,81 @@ fn inline_receiver(
             access::pop_last(rec, items).map(Some)
         }
         JsLeaf::StringCharCodeAt | JsLeaf::StringCodePointAt => char_code_at(rec, leaf, slot, receiver, args),
+        JsLeaf::StringCharAt | JsLeaf::StringAt => char_at(rec, leaf, slot, receiver, args),
         _ => Ok(None),
+    }
+}
+
+/// `charAt`/`at` of an int index (`at` counts a negative one from the end). In range of an
+/// inline Latin-1 string: the cached one-character string behind the proof `s[i]` uses. Out
+/// of range of a string whose code points are its UTF-16 units (width at most 2): `""` or
+/// `undefined` behind the range guard. Other cases keep the helper.
+fn char_at(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    slot: usize,
+    receiver: Value,
+    args: Range<usize>,
+) -> RecResult<Option<IrRef>> {
+    let Some(text) = Gc::<Str>::exact(receiver) else {
+        return Ok(None);
+    };
+    let Some(arg) = args.clone().next() else {
+        return Ok(None);
+    };
+    let at = rec.value(arg);
+    let width = string::unit_width(text);
+    if width > 2 || !at.is_int() {
+        return Ok(None);
+    }
+    let len = string::len(text);
+    let relative = leaf == JsLeaf::StringAt;
+    let negative = relative && at.as_int() < 0;
+    let hit = if relative {
+        access::position(at.as_int(), len).is_some()
+    } else {
+        usize::try_from(at.as_int()).is_ok_and(|index| index < len)
+    };
+    if hit && (width != 1 || !text.has_inline_units()) {
+        return Ok(None);
+    }
+    let source = rec.get(slot)?;
+    let index = rec.get(arg)?;
+    if rec.ty(source) != IrType::STR || rec.ty(index) != IrType::INT {
+        return Ok(None);
+    }
+    let source = join::contents(rec, source);
+    if hit {
+        let key = access::Key::Slot { key: index, negative };
+        return access::latin1_str_item(rec, source, key).map(Some);
+    }
+    let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
+    let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+    let mask = rec.ki64(7)?;
+    let bits = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
+    let two = rec.ki64(2)?;
+    rec.guard(IrOp::LE, bits, two)?;
+    let length = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
+    let raw = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::INT, IrType::I64))?;
+    // An unsigned compare also sends a negative `charAt` index (or `at` index past the
+    // start) to the miss.
+    let position = if relative {
+        let zero = rec.ki64(0)?;
+        rec.guard(if negative { IrOp::LT } else { IrOp::GE }, raw, zero)?;
+        if negative {
+            rec.emit(IrOp::ADD, IrType::I64, length.0, raw.0)?
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    rec.guard(IrOp::ULE, length, position)?;
+    if relative {
+        rec.kval(Value::UNDEFINED).map(Some)
+    } else {
+        let empty = runtime(rec).shared().consts.empty_str;
+        rec.kobj(empty).map(Some)
     }
 }
 
