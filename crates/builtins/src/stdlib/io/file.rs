@@ -136,6 +136,23 @@ fn readable_descriptor(rt: &mut Rt, this: Value) -> PyResult<i32> {
     Ok(descriptor)
 }
 
+/// [`exact_readinto_uninit`] into bytes that are already initialized (a caller's exported
+/// target buffer).
+pub(super) fn exact_readinto(
+    rt: &mut Rt,
+    raw: Value,
+    data: &mut [u8],
+) -> Option<PyResult<Option<usize>>> {
+    // SAFETY: MaybeUninit<u8> has u8's layout; the bytes are initialized already and the read
+    // only writes initialized bytes into this exclusive span.
+    let data = unsafe {
+        core::slice::from_raw_parts_mut(
+            data.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            data.len(),
+        )
+    };
+    exact_readinto_uninit(rt, raw, data)
+}
 
 /// `FileIO.readinto` straight into the buffered layer's storage. Only the reported
 /// prefix is initialized; `Ok(None)` means would-block and outer `None` declines a subclass.
