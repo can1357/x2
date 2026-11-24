@@ -98,7 +98,9 @@ fn pair(rt: &mut Rt, a: i64, b: i64) -> PyResult<Value> {
     list::from_slice(rt, &[int_value(a), int_value(b)])
 }
 
-/// The errno flag of a failure to enter the cgroup (`spawn` returns `-(errno | CGROUP_FAILURE)`).
+/// The errno flag of a failure to enter the cgroup (`spawn` returns `-(errno | CGROUP_FAILURE)`;
+/// cgroups are Linux's).
+#[cfg(target_os = "linux")]
 pub(super) const CGROUP_FAILURE: c_int = 0x1_0000;
 
 // The typed-entry trampoline is portable and lives in `native_entry`; these natives use it

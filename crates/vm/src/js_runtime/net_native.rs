@@ -441,7 +441,7 @@ pub(super) fn endpoint(sock: *mut Socket, peer: bool) -> Result<(String, u16, u8
         return Err(-status);
     }
     let mut buffer = [0 as c_char; 96];
-    match c_int::from(unsafe { storage.ss_family }) {
+    match c_int::from(storage.ss_family) {
         libc::AF_INET => {
             // SAFETY: the kernel wrote a `sockaddr_in`; the buffer holds 96 bytes.
             let status = unsafe { uv::uv_ip4_name((&raw const storage).cast::<uv::sockaddr_in>(), buffer.as_mut_ptr(), buffer.len()) };
@@ -775,11 +775,11 @@ fn hold_bound(sock: *mut Socket, pipe: bool, path: Option<String>) -> Value {
 ///
 /// # Errors
 /// What the stream layer's callbacks raise (uncatchable exceptions).
-pub(super) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+pub(super) fn dispatch(vm: &mut VmThread) -> PyResult<()> {
     if !has_reports() {
         return Ok(());
     }
-    super::node::net::dispatch(vm, hv)
+    super::node::net::dispatch(vm)
 }
 
 // ---------------------------------------------------------------------------------------

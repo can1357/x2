@@ -246,7 +246,7 @@ impl Processes {
                         return Err(uv_error(status));
                     }
                     // SAFETY: the record is live and heap-owned.
-                    let stream = unsafe { (&raw mut record.handle).cast::<uv::uv_stream_t>() };
+                    let stream = (&raw mut record.handle).cast::<uv::uv_stream_t>();
                     created.push(record);
                     created_slots.push(index);
                     uv::uv_stdio_container_t {

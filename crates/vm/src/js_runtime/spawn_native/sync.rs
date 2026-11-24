@@ -341,7 +341,7 @@ fn run_in_loop(
                     stdin_pipe = Some(&raw mut record.handle);
                 }
                 // SAFETY: the record is live.
-                let stream = unsafe { (&raw mut record.handle).cast::<uv::uv_stream_t>() };
+                let stream = (&raw mut record.handle).cast::<uv::uv_stream_t>();
                 let container = uv::uv_stdio_container_t {
                     flags: super::process::pipe_flags(index, ipc),
                     data: uv::uv_stdio_container_s__bindgen_ty_1 { stream },

@@ -72,7 +72,6 @@ static ABORTED: Key = Key::name("_aborted");
 static RESET_AND_CLOSING: Key = Key::name("resetAndClosing");
 static ATTEMPTED: Key = Key::name("autoSelectFamilyAttemptedAddresses");
 static READABLE_STATE: Key = Key::name("_readableState");
-static WRITABLE_STATE: Key = Key::name("_writableState");
 static WRITABLE_LENGTH: Key = Key::name("writableLength");
 static WRITABLE_BUFFER: Key = Key::name("writableBuffer");
 static READABLE_FLOWING: Key = Key::name("readableFlowing");
@@ -185,11 +184,6 @@ static DATA_EMITTED: Key = Key::name("dataEmitted");
 static MULTI_AWAIT_DRAIN: Key = Key::name("multiAwaitDrain");
 static AWAIT_DRAIN_WRITERS: Key = Key::name("awaitDrainWriters");
 static CLEAR: Key = Key::name("clear");
-static CORKED: Key = Key::name("corked");
-static WRITING: Key = Key::name("writing");
-static ENDING: Key = Key::name("ending");
-static CONSTRUCTED: Key = Key::name("constructed");
-static DEFAULT_ENCODING: Key = Key::name("defaultEncoding");
 // Server fields.
 static CONNECTIONS: Key = Key::name("_connections");
 static USING_WORKERS: Key = Key::name("_usingWorkers");
@@ -228,8 +222,6 @@ static AUTO_SELECT_TIMEOUT_DEFAULT: StateKey = StateKey::new("js.node.net.autoSe
 /// The size of a read slab, and the room below which a fresh slab replaces it.
 const POOL_SIZE: usize = 65536;
 const MIN_READ: usize = 16384;
-/// Readiness reports a read loop handles before yielding to the rest of the loop.
-const READ_ROUNDS: usize = 64;
 /// Node's `TIMEOUT_MAX`: longer delays become 1 ms.
 const TIMEOUT_MAX: f64 = 2_147_483_647.0;
 
@@ -996,15 +988,15 @@ fn take_pending(handle: &Handle) -> Value {
 ///
 /// # Errors
 /// Uncatchable exceptions of the stream callbacks.
-pub(crate) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+pub(crate) fn dispatch(vm: &mut VmThread) -> PyResult<()> {
     for report in net_native::take_reports() {
-        deliver_report(vm, hv, report)?;
+        deliver_report(vm, report)?;
     }
     crate::js_runtime::host::checkpoint(vm)
 }
 
 /// Runs one queued event for the handle it names (a closed handle's events are dropped).
-fn deliver_report(vm: &mut VmThread, hv: Value, report: net_native::Report) -> PyResult<()> {
+fn deliver_report(vm: &mut VmThread, report: net_native::Report) -> PyResult<()> {
     let rt = &mut vm.rt;
     let handle_value = registered_handle(rt, report.id)?;
     let Some(handle) = handle_of(rt, &handle_value) else { return Ok(()) };
@@ -1028,9 +1020,12 @@ fn on_read(rt: &mut Rt, hv: Value, handle: &Handle, bytes: Vec<u8>) -> PyResult<
     if js_truthy(field(rt, socket, &K_BUFFER)?) {
         return read_into_user_buffer(rt, handle, socket, &bytes);
     }
+    // Every byte libuv read is pushed: unlike the kernel buffer, nothing would keep the rest.
+    // Backpressure (`deliver` returning false) has stopped further reads; the readable buffers
+    // what this read still holds.
     let mut rest = &bytes[..];
     while !rest.is_empty() {
-        if handle.socket().is_null() || !handle.reading.get() {
+        if handle.socket().is_null() {
             return Ok(());
         }
         let (pool, offset) = slab(rt)?;
@@ -1042,9 +1037,7 @@ fn on_read(rt: &mut Rt, hv: Value, handle: &Handle, bytes: Vec<u8>) -> PyResult<
         unref_timer(rt, socket)?;
         let buffer = state(rt, &BUFFER);
         let chunk = construct(rt, buffer, &[pool, int_value(offset as i64), int_value(count as i64)])?;
-        if !deliver(rt, socket, hv, handle, chunk)? {
-            return Ok(());
-        }
+        deliver(rt, socket, hv, handle, chunk)?;
         rest = &rest[count..];
     }
     Ok(())
