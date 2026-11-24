@@ -94,6 +94,9 @@ pub enum JsControlOp {
     /// entered it offered, else (a class constructor) the class of the receiver in the
     /// second argument, else `undefined` (`docs/contracts/vm.md`).
     NewTarget,
+    /// `super[key]` in a method of the class (the first operand), `this` and the key the
+    /// second and third (`js_runtime::super_get`).
+    SuperGet,
 }
 
 impl JsControlOp {
@@ -122,6 +125,7 @@ impl JsControlOp {
             20 => Self::YieldAbrupt,
             21 => Self::ArrayIntact,
             22 => Self::NewTarget,
+            23 => Self::SuperGet,
             _ => return None,
         })
     }
@@ -185,6 +189,11 @@ pub const FORMAT_HAS_SPEC: u32 = 4;
 pub const SUPER_ZERO_ARGS: u32 = 0;
 /// `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` X: `super(C, obj)`, staged as `super`, `C`, `obj`.
 pub const SUPER_TWO_ARGS: u32 = 1;
+/// `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` X bit 1: JavaScript's `super.name` in a method of
+/// the class `R[B+1]` (`js_runtime::super_get`): `[[Get]]` from the home object's
+/// `[[Prototype]]` with the object as receiver, the value unbound; the method form passes
+/// the object to a callee that takes `this`.
+pub const SUPER_JS: u32 = 2;
 
 /// `IMPORT_NAME` C bits 0–1: an import the PEP 810 global mode (`-X lazy_imports`,
 /// `sys.set_lazy_imports`, `__lazy_modules__`, the filter) may make lazy.

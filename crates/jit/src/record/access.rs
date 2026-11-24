@@ -9,6 +9,7 @@
 //! instruction from the unchanged state.
 
 use abi::{FUNC_SLOT, Kind, Op, Value};
+use compiler::opflags::SUPER_JS;
 use compiler::{CellSource, CodeFlags, FunctionInputs};
 use objects::dict::{self, Dict};
 use objects::instance::Instance;
@@ -5654,7 +5655,9 @@ pub(super) fn gen_suspend(
 /// type's MRO with the site's name holds a method descriptor (a Python function), the
 /// interpreter stages it unbound with the instance (A = the function, A+2 = the instance);
 /// the trace guards `R[B]` and `R[B+1]` by identity and the instance's type version (which
-/// fixes its MRO and every class in it), then stages the same. Anything else (a
+/// fixes its MRO and every class in it), then stages the same. With `SUPER_JS` (a
+/// `JavaScript` `super.m(…)`) that applies only to the class body method
+/// `js_runtime::super_method` finds, which the JS lookup would find too. Anything else (a
 /// descriptor to bind, a class-level `super`, a name no later class has) through `CALLG`.
 pub(super) fn load_super_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let rt = runtime(rec);
@@ -5675,6 +5678,9 @@ pub(super) fn load_super_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()
         && obj_type.version.get() != 0
         && class.is_some_and(|class| objects::mro::is_subtype(obj_type, class));
     let found = match (name, class) {
+        (Some(name), Some(class)) if plain && insn.x & SUPER_JS != 0 => {
+            vm::js_runtime::super_method(rt, class, obj_type, name)
+        }
         (Some(name), Some(class)) if plain => objects::mro::mro_types(obj_type)
             .skip_while(|ty| *ty != class)
             .skip(1)

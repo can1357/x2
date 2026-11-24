@@ -11,7 +11,8 @@ use crate::decode::{Instruction, decode, projected_call, projected_resume};
 use crate::live::{Graph, TempSets};
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_MODE_MASK, JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT,
-    JS_BR_CMP_MAX, JS_BR_IF_TRUE, JS_OP_MAX, JS_OP_PREPARE_KEY, JS_UNARY_MAX, SUPER_TWO_ARGS,
+    JS_BR_CMP_MAX, JS_BR_IF_TRUE, JS_OP_MAX, JS_OP_PREPARE_KEY, JS_UNARY_MAX, SUPER_JS,
+    SUPER_TWO_ARGS,
 };
 
 /// A violated bytecode invariant, with the offending code object and word offset.
@@ -522,7 +523,7 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
         }
         Op::BUILD_INTERPOLATION => value <= 3,
         Op::TRY_COUNT_RANGE_BIT => value & 63 < 46 && value >> 6 <= 46,
-        Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => value <= SUPER_TWO_ARGS,
+        Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => value <= SUPER_TWO_ARGS | SUPER_JS,
         Op::IMPORT_NAME => value & IMPORT_MODE_MASK != IMPORT_MODE_MASK,
         Op::JS_BINOP => value <= JS_OP_MAX || value == JS_OP_PREPARE_KEY,
         Op::JS_BINOP_K => value & !JS_BINOP_K_LEFT <= JS_OP_MAX,

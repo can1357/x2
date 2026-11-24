@@ -12,7 +12,7 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use gc::Tracer;
 use objects::native::{self, NativeObject};
-use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, container, descr, instance, typeops};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, attribute, container, descr, instance, typeops};
 
 use super::ops_helpers::{get_prop, number_of};
 use super::properties::{CONFIGURABLE, Property, WRITABLE};
@@ -41,7 +41,7 @@ static STRING_KEYS_VERSION: StateKey = StateKey::new("js.String.prototype enumer
 static OBJECT_KEYS_VERSION: StateKey = StateKey::new("js.Object.prototype enumerable keys");
 
 pub(super) static CONTROL: MethodDef = MethodDef::method(
-    "_js_control", NativeFn::Positional { min: 2, max: 3, f: dispatch },
+    "_js_control", NativeFn::Positional { min: 2, max: 4, f: dispatch },
 )
 .as_intrinsic(objects::Intrinsic::JsControl);
 static DEFAULT_ITERATOR_DEF: MethodDef = MethodDef::method(
@@ -381,6 +381,14 @@ pub(super) fn builtin_iterator_own(rt: &Rt, proto: Value) -> bool {
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let op = args[0].is_int().then(|| JsControlOp::from_i64(args[0].as_int())).flatten();
     let obj = args[1];
+    if let (Some(JsControlOp::SuperGet), Some(class), &[receiver, key]) =
+        (op, Gc::<Type>::downcast(obj), &args[2..])
+    {
+        return super::class_prototype::super_get(rt, class, receiver, key);
+    }
+    if args.len() > 3 {
+        return Err(type_error(rt, "Invalid JS control operation or arguments"));
+    }
     match (op, args.get(2).copied()) {
         (Some(JsControlOp::Enum), None) => enumerate(rt, obj),
         (Some(JsControlOp::LoopIter), None) => loop_iterator(rt, obj),

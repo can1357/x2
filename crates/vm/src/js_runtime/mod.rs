@@ -122,12 +122,12 @@ pub use ops_helpers::{
 };
 
 pub use bigint::js_bigint_compare;
-pub use class_prototype::class_method_wrapper;
+pub use class_prototype::{class_method_wrapper, super_method};
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub use properties::{plain_writable, raw_readable};
 pub use symbols::inline_symbol_slot;
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
-pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter};
+pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, super_get};
 
 pub(crate) use ops_helpers::is_primitive;
 

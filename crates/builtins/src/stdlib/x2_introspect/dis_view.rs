@@ -543,7 +543,9 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
         Op::STORE_ATTR => first("STORE_ATTR", t.attr(ins.c)),
         Op::DELETE_ATTR => first("DELETE_ATTR", t.attr(ins.c)),
         Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => {
-            let two_args = ins.x_payload() == Some(SUPER_TWO_ARGS as usize);
+            let two_args = ins
+                .x_payload()
+                .is_some_and(|flags| flags & SUPER_TWO_ARGS as usize != 0);
             let method = ins.op == Op::LOAD_SUPER_METHOD;
             first(
                 "LOAD_SUPER_ATTR",

@@ -18,12 +18,18 @@
 //! `super(…)` and `super.m(…)` load `super`, the class (the inner name binding, captured
 //! as a cell) and `this` into a three-slot window for `LOAD_SUPER_METHOD`/`LOAD_SUPER_ATTR`
 //! in their two-argument form, so lookups follow the real MRO for `JavaScript` and Python
-//! base classes alike. A computed `super[k]` calls `super(class, this)` and reads the key
-//! from that proxy.
+//! base classes alike. `super(…)` finds the base constructor (`__init__`) by Python's MRO;
+//! a member `super.m` by `JavaScript`'s lookup (`SUPER_JS`: the JS prototype chain, with
+//! statics kept outside the namespace and builtins' dict prototypes, and `this` for every
+//! callee that takes it). A computed `super[k]` is `JsControl(SuperGet, class, this, k)`.
+//! `super[k](…)` and `super.m(...a)` call the member found with `this` as `o[k](…)` does:
+//! `.call(this, …)`, `.apply(this, [...a])`.
 
 use abi::Op;
 use compiler::build::{Count, Flags, Reg};
-use compiler::opflags::{JS_BR_CMP_SEQ, JsPrivateOp, RAISE_EXC, RAISE_JS, SUPER_TWO_ARGS};
+use compiler::opflags::{
+    JS_BR_CMP_SEQ, JsControlOp, JsPrivateOp, RAISE_EXC, RAISE_JS, SUPER_JS, SUPER_TWO_ARGS,
+};
 use compiler::{Constant, Intrinsic};
 
 use super::expr::{Item, Key, prop_name, static_key};
@@ -32,6 +38,12 @@ use crate::ast::{
     CallArg, ClassExpr, ClassMember, Expr, MemberProp, MethodKind, Param, PropKey, Span, Stmt,
 };
 use crate::scope::{BindingId, BlockKey, FuncId, FuncKind};
+
+/// `LOAD_SUPER_*` X of a member `super.name`: `JavaScript`'s lookup.
+const SUPER_MEMBER: u32 = SUPER_TWO_ARGS | SUPER_JS;
+/// `LOAD_SUPER_*` X of the base constructor `super(…)` calls: Python's MRO, which holds
+/// `__init__`.
+const SUPER_INIT: u32 = SUPER_TWO_ARGS;
 
 impl<'a> Cx<'a> {
     /// A class expression into `dst`, named `name` when anonymous.
@@ -608,18 +620,23 @@ impl<'a> Cx<'a> {
                 self.load_undefined(class);
             }
         }
+        self.super_receiver(object, initial);
+    }
+
+    /// Loads the receiver of a `super` member, `initial` else `this`, into `R[dst]`.
+    fn super_receiver(&mut self, dst: Reg, initial: Option<Reg>) {
         if let Some(initial) = initial {
-            self.e().ad(Op::MOVE, object, initial);
+            self.e().ad(Op::MOVE, dst, initial);
         } else {
             match self.t.this_of(self.func()) {
-                Some(binding) => self.load_binding_to(binding, object),
-                None => self.load_undefined(object),
+                Some(binding) => self.load_binding_to(binding, dst),
+                None => self.load_undefined(dst),
             }
         }
     }
 
-    /// `R[dst]` = `super[key]` (the method bound): stages the class and the receiver
-    /// (`initial`, else `this`), evaluates `key`, then reads it from `super(class, this)`.
+    /// `R[dst]` = `super[key]`: stages the class and the receiver (`initial`, else `this`),
+    /// evaluates `key`, then reads it ([`Self::super_elem_with`]).
     fn super_elem_to(&mut self, key: &'a Expr<'a>, dst: Reg, span: Span, initial: Option<Reg>) {
         let operands = self.regs().reserve(2);
         self.super_operands(operands, operands.offset(1), span, initial);
@@ -629,19 +646,17 @@ impl<'a> Cx<'a> {
         self.regs().release_to(operands);
     }
 
-    /// `R[dst]` = `super(R[operands], R[operands + 1])[R[key]]`.
+    /// `R[dst]` = `super[R[key]]` in a method of the class `R[operands]` whose `this` is
+    /// `R[operands + 1]`.
     fn super_elem_with(&mut self, dst: Reg, operands: Reg, key: Reg) {
-        let proxy = self.alloc();
-        self.call_with(Callee::Global("super"), &[operands, operands.offset(1)], proxy);
-        self.get_elem(dst, proxy, key);
-        self.free_reg(proxy);
+        self.control(JsControlOp::SuperGet, &[operands, operands.offset(1), key], dst);
     }
 
     /// Reads the `super` member `key` for a compound assignment or update whose receiver
     /// (`this`) is already in `R[object]`.
     pub(crate) fn super_get(&mut self, dst: Reg, object: Reg, key: &Key<'_>, span: Span) {
         match key {
-            Key::Name(name) => self.super_attr(dst, name, span, Some(object)),
+            Key::Name(name) => self.super_attr(dst, name, SUPER_MEMBER, span, Some(object)),
             Key::Reg(key) => {
                 let operands = self.regs().reserve(2);
                 self.super_operands(operands, operands.offset(1), span, Some(object));
@@ -673,33 +688,40 @@ impl<'a> Cx<'a> {
         self.e().set_location(location);
     }
 
-    /// `R[dst]` = `super(class, this).name` (the method bound, for a spread call).
-    fn super_attr(&mut self, dst: Reg, name: &str, span: Span, initial: Option<Reg>) {
+    /// `R[dst]` = `super.name` by the lookup `flags` select ([`SUPER_MEMBER`],
+    /// [`SUPER_INIT`]).
+    fn super_attr(&mut self, dst: Reg, name: &str, flags: u32, span: Span, initial: Option<Reg>) {
         let window = self.super_window(span, initial);
         let site = self.e().attr_site(name);
         self.e()
-            .abcx(Op::LOAD_SUPER_ATTR, dst, window, site, Flags(SUPER_TWO_ARGS));
+            .abcx(Op::LOAD_SUPER_ATTR, dst, window, site, Flags(flags));
     }
 
-    /// `super.name(items…)`.
-    fn super_call_items(
-        &mut self,
-        name: &str,
-        items: &[Item<'a>],
-        dst: Reg,
-        span: Span,
-        initial: Option<Reg>,
-    ) {
+    /// `super(items…)`: the base constructor, bound, over a list when an item is spread.
+    fn super_init_call(&mut self, items: &[Item<'a>], dst: Reg, span: Span, initial: Option<Reg>) {
         if items.iter().any(|item| matches!(item, Item::Spread(_))) {
             let function = self.alloc();
-            self.super_attr(function, name, span, initial);
+            self.super_attr(function, "__init__", SUPER_INIT, span, initial);
             let window = self.regs().open_call();
             let callee = window.callee();
             self.e().ad(Op::MOVE, callee, function);
             self.finish_plain_call(window, items, dst);
             self.free_reg(function);
-            return;
+        } else {
+            self.super_method_items("__init__", SUPER_INIT, items, dst, span, initial);
         }
+    }
+
+    /// `super.name(items…)`, none spread, through `LOAD_SUPER_METHOD` with `flags`.
+    fn super_method_items(
+        &mut self,
+        name: &str,
+        flags: u32,
+        items: &[Item<'a>],
+        dst: Reg,
+        span: Span,
+        initial: Option<Reg>,
+    ) {
         let mut window = self.regs().open_call();
         let _ = self.regs().call_arg(&mut window);
         let stage = self.super_window(span, initial);
@@ -710,7 +732,7 @@ impl<'a> Cx<'a> {
             callee,
             stage,
             site,
-            Flags(SUPER_TWO_ARGS),
+            Flags(flags),
         );
         window.set_method();
         for item in items {
@@ -732,7 +754,7 @@ impl<'a> Cx<'a> {
         let state = self.unit().ctor_initial;
         if let Some((initial, called)) = state {
             // `super(…)` in the constructor itself: its receiver is one of its registers.
-            self.super_call_items("__init__", &items, dst, span, Some(initial));
+            self.super_init_call(&items, dst, span, Some(initial));
             if let Some((_, shared)) = self.unit().ctor_state {
                 // An arrow of this constructor may already have run `super(…)`.
                 self.load_binding_to(shared, called);
@@ -743,12 +765,12 @@ impl<'a> Cx<'a> {
             // the running flag from the cells the constructor shares with it.
             let receiver = self.load_binding(initial);
             let running = self.load_binding(called);
-            self.super_call_items("__init__", &items, dst, span, Some(receiver.reg));
+            self.super_init_call(&items, dst, span, Some(receiver.reg));
             self.finish_super(receiver.reg, running.reg, dst);
             self.free(running);
             self.free(receiver);
         } else {
-            self.super_call_items("__init__", &items, dst, span, None);
+            self.super_init_call(&items, dst, span, None);
         }
         if let Some((class, params, ctor)) = self.unit().ctor_class {
             self.init_instance(class, params, ctor);
@@ -761,7 +783,7 @@ impl<'a> Cx<'a> {
         let result = self.alloc();
         let function = self.alloc();
         let (initial, called) = self.unit().ctor_initial.expect("derived receiver");
-        self.super_attr(function, "__init__", Span::default(), Some(initial));
+        self.super_attr(function, "__init__", SUPER_INIT, Span::default(), Some(initial));
         let mut window = self.regs().open_call();
         let callee = window.callee();
         self.e().ad(Op::MOVE, callee, function);
@@ -803,18 +825,22 @@ impl<'a> Cx<'a> {
         span: Span,
     ) {
         let location = self.set_loc(span);
-        match prop {
-            MemberProp::Ident(name) => self.super_call_items(name, items, dst, span, None),
-            MemberProp::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
-            MemberProp::Computed(key) => {
-                let function = self.alloc();
-                self.super_elem_to(key, function, span, None);
-                let window = self.regs().open_call();
-                let callee = window.callee();
-                self.e().ad(Op::MOVE, callee, function);
-                self.finish_plain_call(window, items, dst);
-                self.free_reg(function);
+        let spread = items.iter().any(|item| matches!(item, Item::Spread(_)));
+        if let MemberProp::Ident(name) = prop
+            && !spread
+        {
+            self.super_method_items(name, SUPER_MEMBER, items, dst, span, None);
+        } else {
+            let mut window = self.regs().open_call();
+            let function = self.regs().call_arg(&mut window);
+            let receiver = self.regs().call_arg(&mut window);
+            match prop {
+                MemberProp::Ident(name) => self.super_attr(function, name, SUPER_MEMBER, span, None),
+                MemberProp::Computed(key) => self.super_elem_to(key, function, span, None),
+                MemberProp::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
             }
+            self.super_receiver(receiver, None);
+            self.finish_this_call(window, function, items, dst);
         }
         self.e().set_location(location);
     }
@@ -823,7 +849,7 @@ impl<'a> Cx<'a> {
     pub(crate) fn super_prop_to(&mut self, prop: &'a MemberProp<'a>, dst: Reg, span: Span) {
         let location = self.set_loc(span);
         match prop {
-            MemberProp::Ident(name) => self.super_attr(dst, name, span, None),
+            MemberProp::Ident(name) => self.super_attr(dst, name, SUPER_MEMBER, span, None),
             MemberProp::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
             MemberProp::Computed(key) => self.super_elem_to(key, dst, span, None),
         }

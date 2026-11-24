@@ -1461,6 +1461,78 @@ pub(super) fn lookup_chain(rt: &mut Rt, proto: Value, receiver: Value, key: Valu
     proto_lookup(rt, class, receiver, key, read).map(Some)
 }
 
+/// `super[key]` in a method of the JS class `class` running with `this` = `receiver`:
+/// `[[Get]]` from the home object's `[[Prototype]]`, getters run against `receiver`. The
+/// home object is `class` when `receiver` is it or a subclass (a static method's `this`),
+/// else its prototype. A key that chain lacks comes from the Python classes `class` extends
+/// ([`python_base_member`]), else is `undefined`.
+pub(crate) fn super_get(rt: &mut Rt, class: Gc<Type>, receiver: Value, key: Value) -> PyResult<Value> {
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, receiver);
+        let key = properties::key(rt, key)?;
+        roots.set(1, key);
+        let is_static = Gc::<Type>::downcast(receiver).is_some_and(|ty| mro::is_subtype(ty, class));
+        let home = if is_static { class.value(rt) } else { prototype_object(rt, class)? };
+        let parent = super::proxy::get_prototype_of(rt, home)?;
+        roots.set(2, parent);
+        if is_js_object(parent) && !parent.is_none() && super::proxy::has(rt, parent, key)? {
+            return super::proxy::get(rt, parent, key, receiver);
+        }
+        if !is_static
+            && let Some(name) = Gc::<Str>::exact(key)
+            && let Some(value) = python_base_member(rt, class, receiver, name)?
+        {
+            return Ok(value);
+        }
+        Ok(Value::UNDEFINED)
+    })
+}
+
+/// The member `name` of the Python classes after `class` in the MRO of `obj`'s type that
+/// the JS chain passes over (it goes from a JS class with a Python base to that base's
+/// `prototype` or `Object.prototype`), bound to `obj` as Python's `super` binds it. The walk
+/// ends at `object` and at a builtin JS type, whose own Python bases implement it.
+fn python_base_member(rt: &mut Rt, class: Gc<Type>, obj: Value, name: Gc<Str>) -> PyResult<Option<Value>> {
+    let obj_type = rt.type_of(obj);
+    let object = rt.ty(BuiltinType::Object);
+    let mut classes = mro::mro_types(obj_type).skip_while(|&ty| ty != class);
+    classes.next();
+    let found = classes
+        .take_while(|&ty| ty != object && (!has_view(ty) || is_js_class(ty)))
+        .filter(|&ty| !has_view(ty))
+        .find_map(|ty| mro::own_attribute(ty, name));
+    let Some(found) = found else { return Ok(None) };
+    if !slots::is_descriptor(rt, found) {
+        return Ok(Some(found));
+    }
+    let owner = obj_type.value(rt);
+    slots::descr_get(rt, found, Some(obj), owner).map(Some)
+}
+
+/// The class body method `super.name` finds in a method of the JS class `class` for an
+/// instance of `obj_type` when Python's MRO gives [`super_get`]'s answer: no prototype on
+/// the way was reparented and every class searched up to the method's is a JS class (its
+/// namespace holds its prototype's members). `None` otherwise, which takes [`super_get`].
+/// The answer depends only on `class` and `obj_type`'s version, so the trace recorder
+/// guards those and stages the method with the instance as its receiver.
+pub fn super_method(rt: &Rt, class: Gc<Type>, obj_type: Gc<Type>, name: Gc<Str>) -> Option<Value> {
+    if is_python_name(name.value(rt)) || reparented(rt, obj_type) {
+        return None;
+    }
+    let mut classes = mro::mro_types(obj_type).skip_while(|&ty| ty != class);
+    classes.next()?;
+    for ty in classes {
+        if !is_js_class(ty) {
+            return None;
+        }
+        if let Some(found) = mro::own_attribute(ty, name) {
+            let method = Gc::<Function>::exact(found).is_some_and(|f| f.code().has_flags(CodeFlags::METHOD));
+            return method.then_some(found);
+        }
+    }
+    None
+}
+
 /// The first property `key` along the chain from `start`, by the internal methods.
 fn inherited(rt: &mut Rt, start: Value, key: Value) -> PyResult<Option<Property>> {
     let mut current = start;

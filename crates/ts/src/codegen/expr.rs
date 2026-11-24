@@ -2113,7 +2113,6 @@ impl<'a> Cx<'a> {
         items: &[Item<'a>],
         dst: Reg,
     ) {
-        let spread = items.iter().any(|item| matches!(item, Item::Spread(_)));
         let mut window = self.regs().open_call();
         let function = self.regs().call_arg(&mut window);
         let receiver = self.regs().call_arg(&mut window);
@@ -2140,6 +2139,20 @@ impl<'a> Cx<'a> {
         if optional {
             self.optional_check(function);
         }
+        self.finish_this_call(window, function, items, dst);
+    }
+
+    /// Finishes a call of `R[function]` with `this` the value staged after it, the window's
+    /// first two arguments: `function.call(this, …)`, or `function.apply(this, [...])` when
+    /// an item is spread.
+    pub(crate) fn finish_this_call(
+        &mut self,
+        mut window: CallWindow,
+        function: Reg,
+        items: &[Item<'a>],
+        dst: Reg,
+    ) {
+        let spread = items.iter().any(|item| matches!(item, Item::Spread(_)));
         let callee_slot = window.callee();
         let method = if spread { "apply" } else { "call" };
         let site = self.e().attr_site(method);

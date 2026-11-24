@@ -14,7 +14,7 @@ use crate::live::live_sets;
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_EAGER, IMPORT_LAZY, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK,
     JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
-    JS_BR_IF_TRUE, MAKE_CELL_KEEP, SUPER_TWO_ARGS, YIELD_DELEGATED,
+    JS_BR_IF_TRUE, MAKE_CELL_KEEP, SUPER_JS, SUPER_TWO_ARGS, YIELD_DELEGATED,
 };
 use repr::ConstantRepr;
 pub use repr::Text;
@@ -503,11 +503,13 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
             _ => unreachable!("valid raise flags"),
         }),
         Op::ASSERT_FAIL => f.write_str(if value == 0 { "0" } else { "NO_MESSAGE" }),
-        Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => f.write_str(if value == SUPER_TWO_ARGS {
-            "TWO_ARGS"
-        } else {
-            "ZERO_ARGS"
-        }),
+        Op::LOAD_SUPER_ATTR | Op::LOAD_SUPER_METHOD => {
+            f.write_str(if value & SUPER_TWO_ARGS != 0 { "TWO_ARGS" } else { "ZERO_ARGS" })?;
+            if value & SUPER_JS != 0 {
+                f.write_str("|JS")?;
+            }
+            Ok(())
+        }
         Op::LOAD_COMMON_CONST => write!(
             f,
             "{:?}",
