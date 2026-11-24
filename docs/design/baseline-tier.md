@@ -377,6 +377,13 @@ clearing the frame. Back edges check the header byte for `JLOOP`. A declined tra
 continues in the baseline template; a completed trace transfers using its restored PC
 and base, including when it exited into an inlined callee or its caller.
 
+A baseline body/OSR/return slot uses `JBASE`: the interpreter enters the floor there,
+whereas a compiled transfer simply follows its PC map. Arming a stitch replaces
+that byte (and clears the baseline fast slot) with `JSTITCH`. Compiled returns,
+call fall-through and generic runs hand a stitch back to the driver's anchor:
+arrivals train the continuation and then enter its trace. A side recording can start
+at a floor-only PC; the floor is not a trace link target.
+
 A trace entered from the interpreter can also resume baseline code at a non-anchor
 instruction. After materialization the driver looks up the *current* baseline record and
 PC map, not a native return address saved before a possible recompile or flush. No

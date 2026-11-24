@@ -83,6 +83,9 @@ pub const JENTER: u8 = JLOOP + 1;
 /// The anchor byte of a stitch point: patched over the instruction after a call where a
 /// trace ended to let the interpreter make the call (docs/contracts/jit.md §15).
 pub const JSTITCH: u8 = JLOOP + 2;
+/// Interpreter entry into a baseline PC map. Compiled transfers already consult that
+/// map; unlike [`JSTITCH`], this byte must not cause them to enter another activation.
+pub const JBASE: u8 = JLOOP + 3;
 
 /// [`JitEngine::enter`]: the trace left at the instruction boundary published in
 /// `(th.pc, th.base)`; the driver continues there.
@@ -182,10 +185,10 @@ impl AnchorKind {
     }
 }
 
-/// Whether `byte` is an anchor byte ([`JLOOP`], [`JENTER`] or [`JSTITCH`]).
+/// Whether dispatch must recover an instruction saved under a tier's anchor.
 #[inline(always)]
 pub const fn is_anchor(byte: u8) -> bool {
-    byte == JLOOP || byte == JENTER || byte == JSTITCH
+    byte >= JLOOP && byte <= JBASE
 }
 
 /// What the interpreter calls in a JIT engine; see the module docs.
@@ -594,7 +597,22 @@ pub fn patch_anchor(code: Gc<Code>, offset: u32, kind: AnchorKind) -> Result<u8,
         // The engine arms the word after a call (an instruction start by construction).
         AnchorKind::Stitch => offset > 0,
     };
-    let Some(&canonical) = code.canon().get(offset as usize).filter(|_| valid) else {
+    if !valid {
+        return Err(PatchError::NotAnAnchor);
+    }
+    patch_byte(code, offset, kind.byte())
+}
+
+/// Patches a baseline body, loop or return PC-map entry, never the `ENTER` word.
+pub fn patch_baseline_anchor(code: Gc<Code>, offset: u32) -> Result<u8, PatchError> {
+    if offset == 0 {
+        return Err(PatchError::NotAnAnchor);
+    }
+    patch_byte(code, offset, JBASE)
+}
+
+fn patch_byte(code: Gc<Code>, offset: u32, byte: u8) -> Result<u8, PatchError> {
+    let Some(&canonical) = code.canon().get(offset as usize) else {
         return Err(PatchError::NotAnAnchor);
     };
     match canonical.op() {
@@ -613,7 +631,7 @@ pub fn patch_anchor(code: Gc<Code>, offset: u32, kind: AnchorKind) -> Result<u8,
     if JIT_OPCODES.contains(&saved) {
         return Err(PatchError::AlreadyPatched);
     }
-    let patched = Ins::from_bits((current.bits() & !0xff) | u32::from(kind.byte()));
+    let patched = Ins::from_bits((current.bits() & !0xff) | u32::from(byte));
     // SAFETY: as above; the execution copy is mutable (quickening rewrites it the same way).
     unsafe { word.write(patched) };
     Ok(saved)

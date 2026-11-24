@@ -748,6 +748,10 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.mem(IntMem::Ldrb, X17, X0, 0);
     asm.put(a::cmp_imm(W, X17, u32::from(vm::jit_api::JLOOP), false));
     asm.b_cond(Cond::Eq, run_trace);
+    // The threaded anchor counts an armed continuation or enters its installed
+    // trace directly. A floor-only JBASE still takes the ordinary map lookup.
+    asm.put(a::cmp_imm(W, X17, u32::from(vm::jit_api::JSTITCH), false));
+    asm.b_cond(Cond::Eq, exit_continue);
     asm.ldr(X16, KBASE, K_BASELINE);
     asm.cbz(false, X, X16, traced);
     asm.bind(mapped);
@@ -828,7 +832,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.put(a::cmp_imm(
         W,
         X16,
-        u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP),
+        u32::from(vm::jit_api::JBASE - vm::jit_api::JLOOP),
         false,
     ));
     asm.put(a::cond_select(a::CondSel::Csel, W, INS, X9, INS, Cond::Ls));
@@ -838,7 +842,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.put(a::logical_imm(Logic::And, W, X16, INS, 0xff));
     let jloop = u32::from(vm::jit_api::JLOOP);
     asm.put(a::add_imm(AddSub::Sub, W, X16, X16, jloop, false));
-    let span = u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP);
+    let span = u32::from(vm::jit_api::JBASE - vm::jit_api::JLOOP);
     asm.put(a::cmp_imm(W, X16, span, false));
     asm.b_cond(Cond::Hi, run_common);
     asm.str(Gpr::LR, Gpr::FP, F_LR);
@@ -1281,6 +1285,13 @@ const fn js_cond(cmp: JsCmp) -> Cond {
 impl Compiler<'_, '_> {
     /// The template of the instruction at word `pc`, `len` words long.
     fn instruction(&mut self, pc: usize, len: usize) {
+        if self.input.entry_traces && self.returns[pc] {
+            // A native or inline call can fall through without visiting transfer.
+            self.asm.add_const(X0, KBASE, self.delta(pc));
+            self.asm.mem(IntMem::Ldrb, X9, X0, 0);
+            self.asm.put(a::cmp_imm(W, X9, u32::from(vm::jit_api::JSTITCH), false));
+            self.asm.b_cond(Cond::Eq, self.to_continue);
+        }
         let ins = self.input.canon[pc];
         let Some(canonical) = ins.op() else {
             self.emit_step(pc, len, false, pc + len);
@@ -4990,7 +5001,7 @@ impl Compiler<'_, '_> {
         let jloop = u32::from(vm::jit_api::JLOOP);
         self.asm
             .put(a::add_imm(AddSub::Sub, W, X17, X17, jloop, false));
-        let span = u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP);
+        let span = u32::from(vm::jit_api::JBASE - vm::jit_api::JLOOP);
         self.asm.put(a::cmp_imm(W, X17, span, false));
         self.asm.b_cond(Cond::Hi, slow);
         self.asm.mov(X0, TH);

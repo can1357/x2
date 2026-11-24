@@ -73,6 +73,26 @@ print(sum(scan(a) for _ in range(60)), sum(scan(b) for _ in range(60)))
 }
 
 #[test]
+fn compiled_recursive_returns_train_stitch_traces() {
+    let source = "\
+def fib(n):
+    if n < 2: return n
+    return fib(n - 1) + fib(n - 2)
+print(fib(24))
+";
+    let out = Command::new(env!("CARGO_BIN_EXE_x2"))
+        .args(["--baseline=on", "--jit=on", "--jit-dump=trace", "-S", "-c", source])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"46368\n");
+    assert!(log.contains("[baseline] compile fib:"), "{log}");
+    assert!(log.lines().filter(|row| row.contains("Stitch at fib pc")).count() >= 2,
+            "both recursive calls must train their return continuations: {log}");
+}
+
+#[test]
 fn full_baseline_area_readmits_later_hot_callbacks() {
     let script = r#"
 def nested(fn): return fn()

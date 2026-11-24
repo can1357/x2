@@ -68,7 +68,8 @@ use vm::frame::kbase_of;
 use vm::function::Function;
 use vm::jit_api::{
     AnchorKind, CallbackLoopCoverage, CodeCounters, EXIT_CONTINUE, EXIT_RAISE, EntrySlot,
-    JitEngine, NOT_ENTERED, PatchError, RESTART, RecordSink, patch_anchor, unpatch_anchor,
+    JitEngine, NOT_ENTERED, PatchError, RESTART, RecordSink, patch_anchor, patch_baseline_anchor,
+    unpatch_anchor,
 };
 use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC, JIT_DUMP_TRACE};
 use vm::{VmConfig, VmThread};
@@ -1221,7 +1222,9 @@ impl Engine {
     /// the interpreter executes ENTER (so it can record), and an entry trace still owns
     /// word zero. A trace at word one, e.g. a loop, also takes precedence.
     fn install_floor(&self, tier: &crate::baseline::Tier, code: Gc<Code>) -> bool {
-        if self.flush_pending.get() || code.canon().len() < 2 { return false; }
+        if !self.recording_allowed.get() || self.flush_pending.get() || code.canon().len() < 2 {
+            return false;
+        }
         self.reclaim_baseline(tier);
         let fresh = !tier.is_compiled(code);
         if !fresh && self.state.borrow().anchors.contains_key(&code.at(1).addr()) { return false; }
@@ -1268,9 +1271,7 @@ impl Engine {
     /// re-entry point), unless the word cannot carry an anchor.
     fn baseline_anchor(&self, code: Gc<Code>, offset: u32, slot: *const EntrySlot) {
         let pc = code.at(offset).addr();
-        // A stitch byte, not `JLOOP`: baseline code enters traces at headers whose byte is
-        // `JLOOP` (design §9.3), never its own anchor; the dispatch treats both alike.
-        let Ok(saved) = patch_anchor(code, offset, AnchorKind::Stitch) else {
+        let Ok(saved) = patch_baseline_anchor(code, offset) else {
             return;
         };
         self.state.borrow_mut().anchors.insert(
@@ -1948,7 +1949,7 @@ impl Engine {
 
     /// Arms the stitch point at word `cont` of `code` (docs/contracts/jit.md §15): patches
     /// `JSTITCH` there without a trace, so arrivals count down to a continuation recording.
-    /// A baseline return slot can be promoted: it already has the right anchor byte.
+    /// A baseline return slot gives way to the trace stitch.
     /// Nothing when the word is already traced/armed, blacklisted, or cannot be patched.
     fn arm_stitch(&self, code: Gc<Code>, cont: u32) {
         let pc = code.at(cont).addr();
@@ -1977,16 +1978,15 @@ impl Engine {
                 None => None,
             }
         };
-        let saved = if let Some(saved) = baseline {
-            // A baseline call's re-entry slot bypasses enter_armed. Clear just its cell
-            // (distinct for each instruction); keep JSTITCH and the canonical saved byte.
+        if let Some(saved) = baseline {
+            // Remove the floor's fast entry as well as its byte: all arrivals at the
+            // stitch, including compiled returns, must count down in enter_armed.
+            unpatch_anchor(code, cont, saved);
             if let Some((_, table)) = self.loop_slots.borrow().get(&code.as_ptr().addr()) {
                 table[code.jit_slot_index(code.at(cont))].set(core::ptr::null());
             }
-            saved
-        } else if let Ok(saved) = patch_anchor(code, cont, AnchorKind::Stitch) {
-            saved
-        } else {
+        }
+        let Ok(saved) = patch_anchor(code, cont, AnchorKind::Stitch) else {
             return;
         };
         {
@@ -4387,8 +4387,10 @@ impl Engine {
             .get(exit)
             .is_none_or(|linked| linked.get() != 0);
         // SAFETY: the resume pc is an instruction start of the trace's code.
+        let byte = unsafe { resume.read() }.op_byte();
         let at_anchor = (!restored || resume != trace.code.at(trace.anchor))
-            && vm::jit_api::is_anchor(unsafe { resume.read() }.op_byte());
+            && vm::jit_api::is_anchor(byte)
+            && byte != vm::jit_api::JBASE;
         if blacklisted
             || linked
             || at_anchor

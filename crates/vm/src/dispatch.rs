@@ -80,7 +80,7 @@ use crate::frame::kbase_of;
 use crate::hot;
 #[cfg(not(target_family = "wasm"))]
 use crate::jit_api::{
-    self, EXIT_CONTINUE, EXIT_RAISE, JENTER, JLOOP, JSTITCH, NOT_ENTERED, RESTART,
+    self, EXIT_CONTINUE, EXIT_RAISE, JBASE, JENTER, JLOOP, JSTITCH, NOT_ENTERED, RESTART,
 };
 use crate::operand::{Fast, Narrow, Operands, WideOps};
 use crate::ops;
@@ -1259,8 +1259,9 @@ macro_rules! quick_run_handler {
     };
 }
 
-/// The [`QUICK_RUN`] entry of an anchor byte: runs the instruction the anchor replaced (never
-/// a trace: the baseline tier enters traces at its back edges) and keeps `stop`.
+/// The [`QUICK_RUN`] entry of an anchor byte. A call that falls through inside
+/// the run can reach a stitch: publish it for the tier transfer instead of
+/// swallowing its trip. Other anchors run their saved instruction and keep `stop`.
 #[cfg(not(target_family = "wasm"))]
 unsafe extern "rust-preserve-none" fn run_anchor(
     pc: *const Ins,
@@ -1273,6 +1274,11 @@ unsafe extern "rust-preserve-none" fn run_anchor(
     // SAFETY: as for [`anchor`]; `QUICK_RUN` has an entry for every byte.
     unsafe {
         let start = pc.wrapping_sub(1);
+        if ins.op_byte() == JSTITCH {
+            (*th).pc = start;
+            (*th).base = base;
+            return STEP_EXIT;
+        }
         match anchor_step(th, start, base, ANCHOR_SAVED) {
             Anchor::Run(saved) => {
                 let ins = with_byte(ins, saved);
@@ -1452,6 +1458,7 @@ macro_rules! drivers {
             table[JLOOP as usize] = Entry(recording_anchor);
             table[JENTER as usize] = Entry(recording_anchor);
             table[JSTITCH as usize] = Entry(recording_anchor);
+            table[JBASE as usize] = Entry(recording_anchor);
             table
         };
 
@@ -1469,6 +1476,7 @@ macro_rules! drivers {
             table[JLOOP as usize] = Entry(anchor::<ANCHOR_ENTER>);
             table[JENTER as usize] = Entry(anchor::<ANCHOR_ENTER>);
             table[JSTITCH as usize] = Entry(anchor::<ANCHOR_ENTER>);
+            table[JBASE as usize] = Entry(anchor::<ANCHOR_ENTER>);
             table
         };
 
@@ -1481,6 +1489,7 @@ macro_rules! drivers {
             table[JLOOP as usize] = Entry(anchor::<ANCHOR_SAVED>);
             table[JENTER as usize] = Entry(anchor::<ANCHOR_SAVED>);
             table[JSTITCH as usize] = Entry(anchor::<ANCHOR_SAVED>);
+            table[JBASE as usize] = Entry(anchor::<ANCHOR_SAVED>);
             table
         };
 
@@ -1495,6 +1504,7 @@ macro_rules! drivers {
             table[JLOOP as usize] = Entry(run_anchor);
             table[JENTER as usize] = Entry(run_anchor);
             table[JSTITCH as usize] = Entry(run_anchor);
+            table[JBASE as usize] = Entry(run_anchor);
             table
         };
 
@@ -1511,6 +1521,7 @@ macro_rules! drivers {
             table[JLOOP as usize] = Entry(anchor::<ANCHOR_STRESS>);
             table[JENTER as usize] = Entry(anchor::<ANCHOR_STRESS>);
             table[JSTITCH as usize] = Entry(anchor::<ANCHOR_STRESS>);
+            table[JBASE as usize] = Entry(anchor::<ANCHOR_STRESS>);
             table
         };
 

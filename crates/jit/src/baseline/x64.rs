@@ -859,6 +859,9 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.ldb(R10, RAX, 0);
     asm.cmpi32(R10, u32::from(vm::jit_api::JLOOP));
     asm.jcc(Cond::E, run_trace);
+    // Real stitches use the driver anchor, floor-only JBASE uses the PC map.
+    asm.cmpi32(R10, u32::from(vm::jit_api::JSTITCH));
+    asm.jcc(Cond::E, exit_continue);
     asm.ld(R11, KBASE, K_BASELINE);
     asm.test(R11);
     asm.jcc(Cond::E, traced);
@@ -929,7 +932,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.ld32(HINS, HPC, -4);
     asm.e(|e| e.movzx_rr(W, R11, Ext::Byte, HINS));
     asm.e(|e| e.alu_ri(Alu::Sub, W, R11, i32::from(vm::jit_api::JLOOP)));
-    asm.cmpi32(R11, u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP));
+    asm.cmpi32(R11, u32::from(vm::jit_api::JBASE - vm::jit_api::JLOOP));
     asm.e(|e| e.cmov_rr(Cond::Be, W, HINS, R10));
     asm.jmp(run_common);
     asm.bind(run_header);
@@ -938,7 +941,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.e(|e| e.movzx_rr(W, R11, Ext::Byte, HINS));
     let jloop = i32::from(vm::jit_api::JLOOP);
     asm.e(|e| e.alu_ri(Alu::Sub, W, R11, jloop));
-    asm.cmpi32(R11, u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP));
+    asm.cmpi32(R11, u32::from(vm::jit_api::JBASE - vm::jit_api::JLOOP));
     asm.jcc(Cond::A, run_common);
     asm.e(|e| e.push_r(RAX));
     asm.e(|e| e.push_r(R10));
@@ -1282,6 +1285,13 @@ const fn js_cond(cmp: JsCmp) -> Cond {
 impl Compiler<'_, '_> {
     /// The template of the instruction at word `pc`, `len` words long.
     fn instruction(&mut self, pc: usize, len: usize) {
+        if self.input.entry_traces && self.returns[pc] {
+            // A native or inline call can fall through without visiting transfer.
+            self.asm.lea(RAX, KBASE, self.delta(pc));
+            self.asm.ldb(R10, RAX, 0);
+            self.asm.cmpi32(R10, u32::from(vm::jit_api::JSTITCH));
+            self.asm.jcc(Cond::E, self.to_continue);
+        }
         let ins = self.input.canon[pc];
         let Some(canonical) = ins.op() else {
             self.emit_step(pc, len, false, pc + len);
@@ -4514,7 +4524,7 @@ impl Compiler<'_, '_> {
         let jloop = i32::from(vm::jit_api::JLOOP);
         self.asm.e(|e| e.alu_ri(Alu::Sub, W, RAX, jloop));
         self.asm
-            .cmpi32(RAX, u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP));
+            .cmpi32(RAX, u32::from(vm::jit_api::JBASE - vm::jit_api::JLOOP));
         self.asm.jcc(Cond::A, slow);
         self.asm.mov(RDI, TH);
         let helper: unsafe extern "C" fn(*mut Thread, *const Ins) -> u64 = anchored_byte;

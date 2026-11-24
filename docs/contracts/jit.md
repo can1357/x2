@@ -527,7 +527,8 @@ a materialised iterator's allocation collected.)
 (`JitEngine::set_recording_allowed(false)`) before its start-up steps (faulthandler, `sys`
 paths, `import site` with `os` and the encodings) and on again right before the target runs,
 for every target (`-c`, script, `-m`, stdin and the REPL); embedders that call code directly
-never turn it off. Trips meanwhile start nothing (`Engine::trip`). Under `--jit-stress`
+never turn it off. Trips meanwhile start no recording or speculative baseline floor for
+traceable code (`Engine::trip`, `Engine::install_floor`). Under `--jit-stress`
 recording stays on: its coverage of start-up code is the point. (`-c pass` recorded the
 comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 ms start.)
 
