@@ -820,7 +820,7 @@ mod tests {
             roots.set(4, class);
             let ty = Gc::<Type>::downcast(class).unwrap();
             assert_eq!(js_runtime::class_method_wrapper(rt, class, text), None);
-            js_runtime::mark_class(rt, ty, Gc::exact(statics)).unwrap();
+            js_runtime::mark_class(rt, ty, statics).unwrap();
             assert!(ty.js_prototype.get().is_obj());
             assert_eq!(js_runtime::class_method_wrapper(rt, class, text), Some(wrapper));
             let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();

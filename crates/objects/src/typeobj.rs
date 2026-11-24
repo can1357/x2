@@ -283,6 +283,12 @@ pub struct Type {
     /// class none of whose instances was allocated yet. Read it through
     /// [`Type::inline_capacity`] or `instance::capacity`.
     pub(crate) inline_capacity: Cell<u16>,
+    /// Computed instance fields declared directly by this JS class. Each may need a
+    /// symbol key and value; inherited declarations contribute at allocation time.
+    pub js_computed_fields: Cell<u8>,
+    /// Nonzero type version at which JS prototype lookup verified the entire Python MRO
+    /// has no reparented prototype. Changing an ancestor invalidates the subclass version.
+    pub js_ordinary_mro_version: Cell<u32>,
     /// One bit per shared key (bit `hash % 64` of each key's string hash), so most names that
     /// are not shared keys are rejected without a dict probe (§15.1).
     pub shared_key_bloom: Cell<u64>,
@@ -962,6 +968,8 @@ fn init_type(ty: Gc<Type>) {
     }
     ty.builtin.set(None);
     ty.inline_capacity.set(0);
+    ty.js_computed_fields.set(0);
+    ty.js_ordinary_mro_version.set(0);
     ty.shared_key_bloom.set(0);
     ty.shared_symbol_slots.set(0);
     ty.iternext.set(None);

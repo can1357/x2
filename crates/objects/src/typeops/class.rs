@@ -580,9 +580,9 @@ fn has_inline_values(rt: &Rt, ty: Gc<Type>) -> bool {
 /// attributes inline (objects-api §15.1): the number of distinct names in the
 /// `__static_attributes__` and the `__dataclass_fields__` keys of `ty` and its heap bases (or
 /// `DEFAULT_INLINE_VALUES` when there are none), at most `MAX_INLINE_VALUES` for Python.
-/// JS classes with no statically named fields reserve extra slots for computed keys, up to
-/// `MAX_JS_INLINE_VALUES`. A class with named fields uses those slots first; additional keys
-/// materialise its dictionary when the slots are exhausted.
+/// JS classes also reserve a key/value pair per declared computed field (including
+/// inherited fields), up to `MAX_JS_INLINE_VALUES`. Unknown dynamic writes can still
+/// materialise the instance.
 ///
 /// Runs at the class's first allocation, not at its creation, so it sees what class
 /// decorators added: `@dataclass` generates the `__init__` that stores the fields, which no
@@ -601,7 +601,9 @@ pub fn decide_inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
             names.push(name);
         }
     };
+    let mut computed = 0;
     for class in mro::mro_types(ty).filter(|class| class.has_flags(TypeFlags::HEAP_TYPE)) {
+        computed += usize::from(class.js_computed_fields.get());
         if let Some(attributes) =
             mro::own_attribute(class, statics_key).and_then(Gc::<Tuple>::downcast)
         {
@@ -624,9 +626,9 @@ pub fn decide_inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
     let capacity = if ty.js_prototype.get().is_unbound() {
         count.min(MAX_INLINE_VALUES)
     } else if names.is_empty() {
-        (count + JS_DYNAMIC_INLINE_VALUES).min(MAX_JS_INLINE_VALUES)
+        (count + JS_DYNAMIC_INLINE_VALUES).max(2 * computed).min(MAX_JS_INLINE_VALUES)
     } else {
-        count.min(MAX_JS_INLINE_VALUES)
+        (count + 2 * computed).min(MAX_JS_INLINE_VALUES)
     } as u16;
     ty.inline_capacity.set(capacity);
     capacity

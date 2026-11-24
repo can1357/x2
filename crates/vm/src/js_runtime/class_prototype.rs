@@ -250,17 +250,22 @@ pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Val
 
 /// Marks a class a JS class body created, and distributes its static members.
 ///
-/// `statics` is what the class body returned (`crates/ts` `class_body`): the dict of its
-/// static methods and accessors (`property` objects) by key, when it has any. It travels as
-/// the body's return value, not in the class namespace, because a JS member can have any
-/// string key and so could replace a namespace entry.
-pub(crate) fn mark_class(rt: &mut Rt, ty: Gc<Type>, statics: Option<Gc<Dict>>) -> PyResult<()> {
+/// `body` (`crates/ts` `class_body`) carries a statics dict, a computed instance field
+/// count, or a pair when both are present. Neither can collide with a JS member name.
+pub(crate) fn mark_class(rt: &mut Rt, ty: Gc<Type>, body: Value) -> PyResult<()> {
     // A custom metaclass can return a class that already has its own prototype.
     if has_view(ty) || !ty.has_flags(TypeFlags::HEAP_TYPE) {
         return Ok(());
     }
     ty.js_prototype.set(rt, ty, Value::NONE);
-    let Some(statics) = statics else { return Ok(()) };
+    let (statics, computed) = match Gc::<Tuple>::exact(body) {
+        Some(pair) if let &[statics, computed] = tuple::as_slice(&pair) => (statics, computed),
+        _ => (body, body),
+    };
+    if computed.is_int() {
+        ty.js_computed_fields.set(computed.as_int().clamp(0, i64::from(u8::MAX)) as u8);
+    }
+    let Some(statics) = Gc::<Dict>::exact(statics) else { return Ok(()) };
     let namespace = type_namespace(ty);
     rooted(rt, 3, |rt, roots| {
         roots.set(0, statics.value(rt));
@@ -1191,7 +1196,15 @@ fn parent_override(rt: &Rt, class: Gc<Type>) -> Option<Value> {
 /// protocol and subtype checks then no longer describe it; every such change bumps the
 /// versions of the class and its subclasses.
 pub(crate) fn reparented(rt: &Rt, class: Gc<Type>) -> bool {
-    mro::mro_types(class).any(|base| has_view(base) && state_bits(rt, base) & PROTO_REPARENTED != 0)
+    let version = class.version.get();
+    if version != 0 && class.js_ordinary_mro_version.get() == version {
+        return false;
+    }
+    if mro::mro_types(class).any(|base| has_view(base) && state_bits(rt, base) & PROTO_REPARENTED != 0) {
+        return true;
+    }
+    class.js_ordinary_mro_version.set(version);
+    false
 }
 
 /// `[[SetPrototypeOf]]` of a prototype view: any object or `null`, unless that makes a

@@ -133,8 +133,8 @@ impl<'a> Cx<'a> {
         let t = self.t;
         let info = &t.classes[&class.span.start];
 
-        // type_new sizes inline instance storage from this tuple and the tuples of its
-        // bases. Dynamic keys remain ordinary writes and may grow the instance dict.
+        // type_new deduplicates these names across the bases. Computed fields carry a
+        // separate size hint: evaluating their keys here could run user code.
         let mut names = t.static_attributes.get(&info.body).cloned().unwrap_or_default();
         names.sort_unstable_by(|a, b| a.as_py_str().as_bytes().cmp(b.as_py_str().as_bytes()));
         let names = names
@@ -257,8 +257,28 @@ impl<'a> Cx<'a> {
         let name = self.e().name("__init__");
         self.e().ad(Op::STORE_NAME, init, name);
         self.free_reg(init);
-        if let Some(statics) = statics {
+        let computed = class.members.iter().filter(|member| matches!(
+            member,
+            ClassMember::Field { key: PropKey::Computed(_), is_static: false, .. }
+        )).count();
+        // A body returns its statics, its computed-field count, or both. The common
+        // cases need no wrapper and no JS-visible property holds VM metadata.
+        if computed != 0 {
+            let count = self.alloc();
+            self.load_int(count, computed as i64);
+            if let Some(statics) = statics {
+                let pair = self.regs().reserve(2);
+                self.e().ad(Op::MOVE, pair, statics);
+                self.e().ad(Op::MOVE, pair.offset(1), count);
+                self.e().abc(Op::BUILD_TUPLE, count, pair, Count(2));
+                self.regs().release_to(pair);
+            }
+            self.e().ad(Op::RETURN, count, ());
+            self.free_reg(count);
+        } else if let Some(statics) = statics {
             self.e().ad(Op::RETURN, statics, ());
+        }
+        if let Some(statics) = statics {
             self.free_reg(statics);
         }
     }
