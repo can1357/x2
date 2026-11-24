@@ -88,7 +88,7 @@ pub struct UnitMeta {
     /// Number of JavaScript parameters preceding the first default or rest parameter.
     pub js_length: u32,
     /// Original JavaScript function source, if this unit originates in a function expression.
-    pub js_source: Option<Box<str>>,
+    pub js_source: Option<String>,
 }
 
 /// Only D and X can contain a symbolic jump. Keep its position beside the opcode:
@@ -111,20 +111,23 @@ struct Inst {
     location: Location,
     // One-based so absence needs no extra word in every instruction.
     handler: Option<NonZeroU32>,
-    /// A statement's line marker ([`Emitter::line_nop`]), dropped at layout when redundant.
-    line_marker: bool,
-    /// The `return None` that falls off the end of a body ([`Emitter::implicit_return`]).
-    implicit_return: bool,
-    /// A `JMP` CPython's layout does not have ([`Emitter::jump_hidden`]).
-    hidden: bool,
-    /// The JS async driver may skip this jump and resume at the following instruction.
-    resume_skip: bool,
+    flags: u8,
 }
 
 impl Inst {
+    const LINE_MARKER: u8 = 1 << 0;
+    const IMPLICIT_RETURN: u8 = 1 << 1;
+    const HIDDEN: u8 = 1 << 2;
+    /// The JS async driver may skip this jump and resume at the following instruction.
+    const RESUME_SKIP: u8 = 1 << 3;
+
+    const fn has_flag(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
     /// Whether control can continue to the next instruction.
     const fn falls_through(&self) -> bool {
-        self.resume_skip || !matches!(
+        self.has_flag(Inst::RESUME_SKIP) || !matches!(
             self.op,
             Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
         )
@@ -390,16 +393,16 @@ impl ScratchStack {
 
 impl Drop for ScratchStack {
     fn drop(&mut self) {
-        // Do not pin a large compilation's peak working set. Reentrant compilations
-        // acquire independent workspaces; leave the more useful ordinary cache in TLS.
+        // Keep the TLS emitter cache compact so compiling small files after `fork()`
+        // touches minimal CoW pages.
         let count = self.0.idle.len();
         self.0.idle.retain(|emit| {
-            emit.insts.capacity() <= 16_384 && emit.flow.nlocals() <= 16_384
+            emit.insts.capacity() <= 2048 && emit.flow.nlocals() <= 512
         });
-        if self.0.idle.len() != count || self.0.finish.copied_insts.capacity() > 16_384 {
+        if self.0.idle.len() != count || self.0.finish.copied_insts.capacity() > 2048 {
             self.0.finish = FinishScratch::default();
         }
-        self.0.idle.truncate(8);
+        self.0.idle.truncate(4);
         let _ = SAVED_SCRATCH.try_with(|saved| {
             let mut saved = saved.borrow_mut();
             if saved.as_ref().is_none_or(|old| self.0.idle.len() >= old.idle.len()) {
@@ -451,7 +454,7 @@ pub struct Emitter {
 impl Emitter {
     fn new(flow: Flow) -> Self {
         Self {
-            insts: Vec::new(),
+            insts: Vec::with_capacity(48),
             labels: Vec::new(),
             handlers: Vec::new(),
             active: Vec::new(),
@@ -492,6 +495,11 @@ impl Emitter {
     /// The names-table index of `name`.
     pub fn name(&mut self, name: &str) -> NameIdx {
         self.names.intern(name)
+    }
+
+    /// Reserves the cell descriptors known before opening the body.
+    pub fn reserve_cells(&mut self, count: usize) {
+        self.cells.reserve(count);
     }
 
     /// Adds a cell descriptor.
@@ -612,7 +620,7 @@ impl Emitter {
         let id = self.jump(target);
         self.set_location(location);
         if id != InsId::DEAD {
-            self.insts[id.0 as usize].hidden = true;
+            self.insts[id.0 as usize].flags |= Inst::HIDDEN;
         }
         id
     }
@@ -691,12 +699,12 @@ impl Emitter {
             jump,
             location: self.location,
             handler: self.active.last().copied(),
-            line_marker: false,
-            implicit_return: false,
-            hidden: false,
-            resume_skip,
+            flags: if resume_skip { Inst::RESUME_SKIP } else { 0 },
         };
         if jump != JumpField::None {
+            if self.jumps.capacity() == 0 {
+                self.jumps.reserve(8);
+            }
             self.jumps.push(index as usize);
         }
         self.extra_words += op.x_words();
@@ -782,7 +790,7 @@ impl Emitter {
             Op::CLEAR => self.flow.unbind(a, inst.fields[1]),
             Op::LOAD_LOCAL => self.flow.bind_slot(b),
             Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
-                if !inst.resume_skip => {
+                if !inst.has_flag(Inst::RESUME_SKIP) => {
                 self.flow.stop();
             }
             _ => {}
@@ -1049,12 +1057,12 @@ impl Emitter {
                     || !matches!(inst.roles()[0], Some(Role::Reg(_) | Role::Window(..)))),
             "a pending destination was never placed"
         );
-        if self.has_line_markers {
-            self.remove_redundant_nops(false, scratch);
-        }
+        // Without control-flow rewrites, the sole marker pass can apply the final rules.
         // A handler can make a return reachable following a terminator, even without JMPs.
-        let has_handlers = !self.handlers.is_empty();
-        if !self.jumps.is_empty() || has_handlers {
+        if !self.jumps.is_empty() || !self.handlers.is_empty() {
+            if self.has_line_markers {
+                self.remove_redundant_nops(false, scratch);
+            }
             self.optimise_jumps(scratch);
         }
         if self.has_line_markers {
@@ -1085,7 +1093,7 @@ impl Emitter {
             consts.push(Constant::Int(Int::Small(i64::from(meta.js_length))));
             let source = ConstIdx::new(u32::try_from(consts.len()).expect("constant index"));
             consts.push(meta.js_source.map_or(Constant::None, |source| {
-                Constant::Str(frontend::ast::PyString::from_utf8(source.into()))
+                Constant::Str(frontend::ast::PyString::from_utf8(source))
             }));
             consts.push(Constant::Tuple(Box::new([length, source])));
             flags.insert(CodeFlags::JS_FUNCTION_METADATA);
@@ -1177,7 +1185,7 @@ impl Emitter {
         let id = self.ad(Op::RETURN_NONE, (), ());
         self.set_location(saved);
         if id != InsId::DEAD {
-            self.insts[id.0 as usize].implicit_return = true;
+            self.insts[id.0 as usize].flags |= Inst::IMPLICIT_RETURN;
         }
         id
     }
@@ -1188,7 +1196,7 @@ impl Emitter {
     pub fn line_nop(&mut self) -> InsId {
         let id = self.ad(Op::NOP, (), ());
         if id != InsId::DEAD {
-            self.insts[id.0 as usize].line_marker = true;
+            self.insts[id.0 as usize].flags |= Inst::LINE_MARKER;
             self.has_line_markers = true;
         }
         id
@@ -1214,7 +1222,7 @@ impl Emitter {
         self.has_line_markers = false;
         for index in 0..count {
             let inst = &self.insts[index];
-            if inst.line_marker {
+            if inst.has_flag(Inst::LINE_MARKER) {
                 let line = inst.location.line;
                 let after_same = !entered[index]
                     && previous.is_some_and(|before| {
@@ -1227,7 +1235,7 @@ impl Emitter {
                 // it get a copy at their own line.
                 let before_same = self.insts.get(index + 1).is_some_and(|next| {
                     next.location.line == line
-                        && (!next.implicit_return || (jumps_final && !entered[index]))
+                        && (!next.has_flag(Inst::IMPLICIT_RETURN) || (jumps_final && !entered[index]))
                         && (jumps_final || next.op != Op::JMP)
                 });
                 if line == 0 || after_same || before_same {
@@ -1251,7 +1259,7 @@ impl Emitter {
         // instruction there is no candidate exit, so do not build predecessor maps.
         if !self.jumps.iter().any(|&i| {
             let jump = &self.insts[i];
-            jump.op == Op::JMP && !jump.resume_skip && jump.jump_label()
+            jump.op == Op::JMP && !jump.has_flag(Inst::RESUME_SKIP) && jump.jump_label()
                 .and_then(|label| self.labels[label.index()].at)
                 .is_some_and(|at| at as usize > i && self.insts.get(at as usize)
                     .is_some_and(|inst| inst.location == Location::NONE))
@@ -1299,11 +1307,12 @@ impl Emitter {
         };
         let copies = &mut scratch.exit_copies;
         copies.clear();
-        for (index, inst) in self.insts.iter().enumerate() {
-            if inst.op != Op::JMP || inst.resume_skip {
+        for &index in &self.jumps {
+            let inst = &self.insts[index];
+            if inst.op != Op::JMP || inst.has_flag(Inst::RESUME_SKIP) {
                 continue;
             }
-            let Some(start) = target_of(inst).filter(|&at| at > index && paths[at] > 1) else {
+            let Some(start) = target_of(inst).filter(|&at| at > index && at < count && paths[at] > 1) else {
                 continue;
             };
             if let Some(end) = run_end(start) {
@@ -1333,7 +1342,7 @@ impl Emitter {
                     } else {
                         source.location
                     },
-                    line_marker: false,
+                    flags: source.flags & !Inst::LINE_MARKER,
                     ..*source
                 });
             }
@@ -1359,6 +1368,16 @@ impl Emitter {
     /// line, and neither does an instruction several paths reach. A hidden `JMP`
     /// ([`Emitter::jump_hidden`]) passes the position on but keeps none itself.
     fn propagate_locations(&mut self, scratch: &mut FinishScratch) {
+        if self.jumps.is_empty() && self.handlers.is_empty() {
+            let mut previous = Location::NONE;
+            for inst in &mut self.insts {
+                if inst.location == Location::NONE {
+                    inst.location = previous;
+                }
+                previous = if inst.falls_through() { inst.location } else { Location::NONE };
+            }
+            return;
+        }
         let count = self.insts.len();
         // Per instruction: the jumps entering it (how many, the last one), and whether a
         // handler starts there.
@@ -1400,7 +1419,7 @@ impl Emitter {
         }
         for &index in &self.jumps {
             let inst = &mut self.insts[index];
-            if inst.op == Op::JMP && inst.hidden {
+            if inst.op == Op::JMP && inst.has_flag(Inst::HIDDEN) {
                 inst.location = Location::NONE;
             }
         }
@@ -1498,13 +1517,13 @@ impl Emitter {
                     marker.fields = [0; 3];
                     marker.x = 0;
                     marker.jump = JumpField::None;
-                    marker.line_marker = true;
+                    marker.flags |= Inst::LINE_MARKER;
                     self.has_line_markers = true;
                 }
             } else if inst.is_conditional_branch()
                 && let Some(next) = self.insts.get(index + 1)
                 && next.op == Op::JMP
-                && !next.resume_skip
+                && !next.has_flag(Inst::RESUME_SKIP)
                 && same_line(next, &inst)
                 && target(inst.jump_label().expect("branches carry a label")) == Some(index + 2)
             {
@@ -1525,7 +1544,7 @@ impl Emitter {
         self.remove_insts(&scratch.removed, &mut scratch.offsets);
         for &index in &self.jumps {
             let inst = self.insts[index];
-            if inst.resume_skip || (inst.op != Op::JMP && !inst.is_conditional_branch()) {
+            if inst.has_flag(Inst::RESUME_SKIP) || (inst.op != Op::JMP && !inst.is_conditional_branch()) {
                 continue;
             }
             let label = inst.jump_label().expect("jumps carry a label");
@@ -1542,19 +1561,19 @@ impl Emitter {
             // keeps a `NOP` there, x2 the jump.
             if inst.op == Op::JMP
                 && let Some(exit) = exit
-                && !exit.implicit_return
+                && !exit.has_flag(Inst::IMPLICIT_RETURN)
                 && matches!(exit.op, Op::RETURN | Op::RETURN_NONE)
                 && to.is_some_and(|at| at > index + 1)
                 && same_line(&inst, &exit)
             {
                 self.insts[index] = Inst {
-                    line_marker: false,
+                    flags: exit.flags & !Inst::LINE_MARKER,
                     ..exit
                 };
                 continue;
             }
             let Some(exit) = exit.filter(|exit| {
-                exit.implicit_return && (to != Some(index + 1) || inst.op != Op::JMP)
+                exit.has_flag(Inst::IMPLICIT_RETURN) && (to != Some(index + 1) || inst.op != Op::JMP)
             }) else {
                 continue;
             };
@@ -1565,7 +1584,7 @@ impl Emitter {
                 copy.fields = [0; 3];
                 copy.x = 0;
                 copy.jump = JumpField::None;
-                copy.implicit_return = true;
+                copy.flags |= Inst::IMPLICIT_RETURN;
             } else {
                 // A branch gets a copy of its own after the last instruction, at its line.
                 let label =
@@ -1580,7 +1599,7 @@ impl Emitter {
                 self.insts.push(Inst {
                     location: inst.location,
                     handler: None,
-                    line_marker: false,
+                    flags: exit.flags & !Inst::LINE_MARKER,
                     ..exit
                 });
                 self.insts[index].set_jump_label(label);

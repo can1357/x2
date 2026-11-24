@@ -128,10 +128,13 @@ pub struct NamePool {
 impl NamePool {
     /// Reserves space for names known before emission (frame slots).
     pub fn reserve(&mut self, count: usize) {
-        self.names.reserve(count);
+        if count != 0 {
+            self.names.reserve(count.saturating_add(4).max(8));
+        }
     }
 
     /// The index of `name`, adding it on first use.
+    #[inline]
     pub fn intern(&mut self, name: &str) -> NameIdx {
         let at = self.index.intern(&self.names, name);
         if at as usize == self.names.len() {
