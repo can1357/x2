@@ -72,6 +72,11 @@ pub struct HeapConfig {
     /// Run [`Heap::verify`] around every collection step and panic on the first error
     /// (`--gc-verify`, Gate 7). Switchable later with [`Heap::set_verify`].
     pub verify: bool,
+    /// Take the arena reservation of a dropped recycling heap of the same `reserve_bytes`,
+    /// its used pages still committed, and leave this one's for the next on drop: for
+    /// interpreter heaps that start and exit together (workers), which then skip the
+    /// `munmap` at exit and the page faults at the next start.
+    pub recycle: bool,
 }
 
 /// Buckets of [`HeapStats::pause_histogram`].
@@ -120,6 +125,7 @@ impl Default for HeapConfig {
             stress: false,
             collect_at: None,
             verify: false,
+            recycle: false,
         }
     }
 }
@@ -346,7 +352,11 @@ impl Heap {
             bytes_limit: 0,
             objects_limit: 0,
             stats: HeapStats::default(),
-            arenas: Arenas::reserve(config.reserve_bytes)?,
+            arenas: if config.recycle {
+                Arenas::recycled(config.reserve_bytes)?
+            } else {
+                Arenas::reserve(config.reserve_bytes)?
+            },
             large: LargeObjects::default(),
             kinds: KindTable::EMPTY,
             roots: None,
@@ -393,6 +403,14 @@ impl Heap {
         };
         heap.kinds.register(ObjKind::Buffer, BUFFER_OPS);
         heap.refresh_limits();
+        // An inherited chunk's free slots hold the dropped heap's bytes, not zeros or poison.
+        if heap.arenas.has_spare_chunks() {
+            if heap.poisons() {
+                heap.arenas.poison_spare_chunks();
+            } else {
+                heap.always_poisoned = false;
+            }
+        }
         Ok(heap)
     }
 
@@ -1934,6 +1952,40 @@ mod tests {
         assert_eq!(seen, 1);
         heap.verify()
             .expect("the new header and free slots are valid");
+    }
+
+    #[test]
+    fn a_recycling_heap_reopens_a_dropped_heaps_pages_without_their_bytes() {
+        // No other test reserves this size, so no other heap takes the spare.
+        let config = HeapConfig {
+            reserve_bytes: 37 * ARENA_SIZE,
+            recycle: true,
+            verify: true,
+            ..HeapConfig::default()
+        };
+        let mut first = Heap::new(config).expect("first heap");
+        first.register_kind(ObjKind::Tuple, TUPLE_OPS);
+        let old = first
+            .alloc(ObjKind::Tuple, ptr::null_mut(), 48)
+            .expect("old object");
+        payload(old, 48).fill(0x5a);
+        // Past the first 80-byte slot: stale bytes in a slot the second heap leaves free.
+        let next = first
+            .alloc(ObjKind::Tuple, ptr::null_mut(), 48)
+            .expect("old object");
+        payload(next, 48).fill(0x5a);
+        let old = addr(old);
+        drop(first);
+
+        let mut second = Heap::new(config).expect("second heap");
+        second.register_kind(ObjKind::Tuple, TUPLE_OPS);
+        let fresh = second
+            .alloc(ObjKind::Tuple, ptr::null_mut(), 80)
+            .expect("fresh object");
+        assert_eq!(addr(fresh) & !(ARENA_SIZE - 1), old & !(ARENA_SIZE - 1));
+        assert!(payload(fresh, 80).iter().all(|&byte| byte == 0));
+        second.reset_cursors();
+        second.verify().expect("inherited free slots hold poison");
     }
 
     #[test]

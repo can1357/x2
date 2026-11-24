@@ -3,9 +3,11 @@
 //!
 //! The reservation is mapped inaccessible once at heap creation; fresh chunks become
 //! readable and writable in batches on macOS. An empty chunk may stay committed without a
-//! descriptor for reuse. An active arena's descriptor sits in a table indexed by chunk
-//! number. Interior lookups check its allocation bitmaps and the class cursor's consumed
-//! prefix, which is published to the bitmaps before collection.
+//! descriptor for reuse. A recycling heap's reservation outlives it in a process-wide pool,
+//! its used chunks still committed, for the next heap to open without page faults. An
+//! active arena's descriptor sits in a table indexed by chunk number. Interior lookups check
+//! its allocation bitmaps and the class cursor's consumed prefix, which is published to the
+//! bitmaps before collection.
 //!
 //! Freed slots are not cleared: the sweep only updates bitmaps, and allocation writes the
 //! header and, unless the caller initialises the object itself, zeroes the payload. Only
@@ -15,10 +17,11 @@
 //! Generations live in place. A minor visits only arenas a cursor allocated from or the
 //! previous minor left with objects kept young for finalization.
 
-use core::mem;
+use core::mem::{self, ManuallyDrop};
 use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::slice;
+use std::sync::{Mutex, PoisonError};
 
 use abi::GcHeader;
 
@@ -548,7 +551,10 @@ impl Arena {
 
 /// The arena reservation and the descriptor of every chunk in use.
 pub struct Arenas {
-    region: Mapping,
+    /// Taken by [`Drop`] when the reservation goes back to [`SPARES`].
+    region: ManuallyDrop<Mapping>,
+    /// Whether the reservation goes back to [`SPARES`] on drop ([`Self::recycled`]).
+    recycle: bool,
     /// Chunks the reservation holds.
     chunk_capacity: usize,
     /// Exclusive end of the last fresh commit; `[table.len(), committed_end)` is unused
@@ -561,6 +567,9 @@ pub struct Arenas {
     open: usize,
     /// Decommitted chunks below `table.len()`, reusable by any class.
     free_chunks: Vec<usize>,
+    /// Committed chunks below `table.len()` holding a dropped heap's stale bytes, reusable
+    /// by any class without a page fault ([`Self::recycled`]).
+    spare_chunks: Vec<usize>,
     /// Empty committed chunks. Keeping the unpublished descriptor across an empty/reuse
     /// cycle lets a same-class refill reuse both it and its bitmap allocation.
     #[expect(clippy::vec_box, reason = "recycle the descriptor allocation as well as its bitmaps")]
@@ -579,17 +588,75 @@ impl Arenas {
             .checked_next_multiple_of(ARENA_SIZE)
             .ok_or(HeapError::TooLarge { bytes })?;
         let region = Mapping::map_low(bytes, ARENA_SIZE, Access::Reserved)?;
-        Ok(Self {
+        Ok(Self::adopt(Spare {
             region,
-            chunk_capacity: bytes / ARENA_SIZE,
+            used: 0,
             committed_end: 0,
-            table: Vec::new(),
-            open: 0,
             free_chunks: Vec::new(),
+            dirty_chunks: Vec::new(),
+        }))
+    }
+
+    /// Like [`Self::reserve`], but takes a dropped recycling heap's reservation of the same
+    /// size from [`SPARES`] when there is one, its used chunks still committed and holding
+    /// stale bytes, and gives the reservation back there on drop.
+    ///
+    /// Worker heaps come and go together: reusing their pages skips the `munmap` at exit and
+    /// the page faults at the next start, both serialized on the process's address-space lock.
+    pub fn recycled(bytes: usize) -> Result<Self, HeapError> {
+        let rounded = bytes
+            .max(ARENA_SIZE)
+            .checked_next_multiple_of(ARENA_SIZE)
+            .ok_or(HeapError::TooLarge { bytes })?;
+        let spare = {
+            let mut spares = SPARES.lock().unwrap_or_else(PoisonError::into_inner);
+            let found = spares
+                .iter()
+                .rposition(|spare| spare.region.size() == rounded);
+            found.map(|index| spares.swap_remove(index))
+        };
+        let mut arenas = match spare {
+            Some(spare) => Self::adopt(spare),
+            None => Self::reserve(rounded)?,
+        };
+        arenas.recycle = true;
+        Ok(arenas)
+    }
+
+    fn adopt(spare: Spare) -> Self {
+        Self {
+            chunk_capacity: spare.region.size() / ARENA_SIZE,
+            region: ManuallyDrop::new(spare.region),
+            recycle: false,
+            committed_end: spare.committed_end,
+            table: vec![ptr::null_mut(); spare.used],
+            open: 0,
+            free_chunks: spare.free_chunks,
+            spare_chunks: spare.dirty_chunks,
             cached_chunks: Vec::new(),
             available: [const { Vec::new() }; CLASS_COUNT],
             young: Vec::new(),
-        })
+        }
+    }
+
+    /// Whether chunks inherited from a dropped heap still hold its stale bytes.
+    pub const fn has_spare_chunks(&self) -> bool {
+        !self.spare_chunks.is_empty()
+    }
+
+    /// Fills the chunks inherited from a dropped heap with [`POISON`], as a poisoning sweep
+    /// leaves the chunks it caches.
+    pub fn poison_spare_chunks(&mut self) {
+        for &chunk in &self.spare_chunks {
+            // SAFETY: a spare chunk is committed, inside the reservation, and holds no object.
+            unsafe {
+                self.region
+                    .base()
+                    .add(chunk * ARENA_SIZE)
+                    .as_ptr()
+                    .write_bytes(POISON, ARENA_SIZE);
+            }
+        }
     }
 
     /// The descriptor of the arena whose chunk holds `addr`, or `None` when `addr` is outside
@@ -832,6 +899,10 @@ impl Arenas {
                 *arena = Arena::new(arena.base, arena.chunk, class);
             }
             arena
+        } else if let Some(chunk) = self.spare_chunks.pop() {
+            // SAFETY: chunk < table.len() <= chunk_capacity, inside the reservation.
+            let base = unsafe { self.region.base().add(chunk * ARENA_SIZE) };
+            Box::new(Arena::new(base, chunk, class))
         } else {
             let chunk = match self.free_chunks.pop() {
                 Some(chunk) => chunk,
@@ -918,9 +989,9 @@ impl Arenas {
         self.free_chunks.push(chunk);
     }
 
-    /// Bytes of arena memory committed, including cached empty chunks.
+    /// Bytes of arena memory committed, including cached empty and spare chunks.
     pub const fn committed_bytes(&self) -> usize {
-        (self.open + self.cached_chunks.len()) * ARENA_SIZE
+        (self.open + self.cached_chunks.len() + self.spare_chunks.len()) * ARENA_SIZE
     }
 
     /// Per size class, the arenas open and the bytes of their allocated slots.
@@ -1111,13 +1182,58 @@ impl Arenas {
 
 impl Drop for Arenas {
     fn drop(&mut self) {
+        let mut used =
+            Vec::with_capacity(self.open + self.cached_chunks.len() + self.spare_chunks.len());
         for &arena in &self.table {
             if !arena.is_null() {
                 // SAFETY: every non-null entry came from `Box::into_raw` and is freed only here.
-                drop(unsafe { Box::from_raw(arena) });
+                used.push(unsafe { Box::from_raw(arena) }.chunk);
             }
         }
+        // SAFETY: the region is taken or dropped once, here.
+        let region = unsafe { ManuallyDrop::take(&mut self.region) };
+        if !self.recycle {
+            return;
+        }
+        used.extend(self.cached_chunks.iter().map(|arena| arena.chunk));
+        used.append(&mut self.spare_chunks);
+        if used.len() > SPARE_CHUNKS {
+            return;
+        }
+        let spare = Spare {
+            region,
+            used: self.table.len(),
+            committed_end: self.committed_end,
+            free_chunks: mem::take(&mut self.free_chunks),
+            dirty_chunks: used,
+        };
+        let mut spares = SPARES.lock().unwrap_or_else(PoisonError::into_inner);
+        if spares.len() < SPARE_REGIONS {
+            spares.push(spare);
+        }
     }
+}
+
+/// Reservations of dropped recycling heaps ([`Arenas::recycled`]), ready for the next ones.
+static SPARES: Mutex<Vec<Spare>> = Mutex::new(Vec::new());
+
+/// Reservations [`SPARES`] keeps at most; more are unmapped.
+const SPARE_REGIONS: usize = 16;
+
+/// Used chunks a reservation may keep committed to enter [`SPARES`]: `16 MiB`. A larger
+/// heap unmaps instead, bounding the memory spares hold to `256 MiB`.
+const SPARE_CHUNKS: usize = 64;
+
+/// A reservation and the state of its chunks, between heaps.
+struct Spare {
+    region: Mapping,
+    /// Chunks below this were used: each is decommitted (in `free_chunks`) or committed
+    /// with stale bytes (in `dirty_chunks`).
+    used: usize,
+    /// Exclusive end of the committed prefix; chunks from `used` on are unused and zero.
+    committed_end: usize,
+    free_chunks: Vec<usize>,
+    dirty_chunks: Vec<usize>,
 }
 
 /// Allocation cursors by release policy and then size class.

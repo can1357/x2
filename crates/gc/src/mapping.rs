@@ -188,6 +188,10 @@ impl Mapping {
     }
 }
 
+// SAFETY: a mapping owns its pages like a `Box` owns its allocation; any thread may use or
+// unmap them once it holds the value.
+unsafe impl Send for Mapping {}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: this value owns the whole mapping, and the heap drops it only once no

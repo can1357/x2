@@ -607,6 +607,7 @@ impl Interpreter {
                 stress: config.gc_stress,
                 collect_at: config.gc_at,
                 verify: config.gc_verify,
+                recycle: true,
                 ..HeapConfig::default()
             },
             native_stack_bytes: config.native_stack_bytes,
