@@ -21,6 +21,29 @@ export function literalExit(n) {
     return null;
 }
 
+export function dynamicFields(n) {
+    const rows = [{left: 1, right: 2}, {left: 10, right: 20}];
+    const keys = ["left", "right"];
+    let reads = 0, total = 0;
+    for (let i = 0; i < n; i++) {
+        if (i === (n >> 1)) {
+            rows[1] = {right: 100, left: 50};
+            keys[0] = ["le", "ft"].join("");
+        }
+        if (i === n - 8) {
+            Object.defineProperty(rows[0], "right", {
+                get() { reads++; return this.left; },
+                set(v) { this.left = v; }
+            });
+        }
+        const row = rows[i & 1], key = keys[(i >> 1) & 1];
+        const v = row[key] + 1;
+        row[key] = v;
+        total += v;
+    }
+    return total + 1000 * reads;
+}
+
 export function incrementalShapes(n) {
     let total = 0;
     for (let i = 0; i < n; i++) {

@@ -1921,6 +1921,7 @@ fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
             assert_ne!(child.shape.get(), 0);
             assert_eq!(dict::next_item(child, &mut 0).expect("x").1, int(99));
             assert_eq!(fixture.call("incrementalShapes", 100), int(10000));
+            assert_eq!(fixture.call("dynamicFields", 400), int(26_502));
             fixture.interpreter.main_context_mut().rt.heap().verify().expect("valid compact literals");
         } else {
             let traces = fixture.traces("literalShapes", 100, int(10500));

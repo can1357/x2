@@ -2528,6 +2528,22 @@ pub(super) fn first_probe(
     slot: Option<usize>,
     store: bool,
 ) -> RecResult<Option<(IrRef, IrRef, Value)>> {
+    if slot.is_some() && dict.shape.get() != 0 {
+        // Equal shapes have the same ordered spellings, not the same storage or key
+        // identities. An identity hit on this rooted template proves the live index.
+        let owner = dict::inline_key_owner(dict).expect("nonzero shape has a template");
+        let table = dict::frozen_storage(owner).expect("literal template is frozen");
+        let Some(value) = dict::lookup_fast(runtime(rec), dict, key).flatten() else {
+            return Ok(None);
+        };
+        let template = rec.kobj(owner)?;
+        let Some(hit) = dict_probe(rec, table, template, key, slot, 0, false)? else {
+            return Ok(None);
+        };
+        guard_dict_keys(rec, receiver, dict)?;
+        let values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
+        return Ok(Some((aref(rec, values, hit.index)?, hit.index, value)));
+    }
     let forbidden = if store { dict::MODE_WATCHED } else { 0 };
     let Some(DictHit {
         index,

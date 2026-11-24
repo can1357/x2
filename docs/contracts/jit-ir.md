@@ -432,6 +432,12 @@ advances `perturb >>= 5; bucket = (bucket * 5 + perturb + 1) & (slots - 1)`, wit
 unsigned `perturb` starting at the hash. Identical probes may CSE only across code that
 cannot change the table.
 
+For a computed string key on a compact dictionary with a nonzero shape, `DPROBE` searches
+the recorded, rooted template's immutable keys. A matching receiver shape guarantees the
+same spellings in the same positions, even for a different template. The index addresses
+`dict.inline_values` on the **current receiver** for both loads and overwrites. The template
+never supplies the property value. Missing or equal-but-nonidentical keys exit before access.
+
 - **Get** (`d[k]` or `d.get(k, ...)`) loads through the returned physical entry index.
 - **Store of an existing key** only specialises on unwatched dicts and non-lazy-import
   values. A changed value gets an `ASTORE`, a mutation-count increment and `ABAR` for
