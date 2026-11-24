@@ -1930,6 +1930,20 @@ fn suspended_driver(rt: &Rt, driver: Value) -> Option<AnyGen> {
     (object.state() == GenState::Suspended).then_some(object)
 }
 
+/// The next suspended JS frame in the await chain of the current job. The reaction
+/// (or fused iterator request) owns the driver, which still owns the frame at its
+/// actual `yield_pc`; stack capture needs neither copied locals nor an eager backtrace.
+pub(super) fn stack_awaiter(rt: &Rt, target: Value) -> Option<(Value, AnyGen)> {
+    let driver = if is_js_instance(rt, target, &JS_ASYNC_GENERATOR_TYPE) {
+        let (kind, _, request) = front(rt, target)?;
+        if kind & DIRECT != 0 { request } else { promise::stack_awaiter(rt, request)? }
+    } else {
+        promise::stack_awaiter(rt, target)?
+    };
+    let object = suspended_driver(rt, driver)?;
+    object.func().code().has_flags(compiler::CodeFlags::JS).then_some((driver, object))
+}
+
 /// Runs the microtask `first` in a persistent job driver ([`generator::run_job_driver`]),
 /// which goes on with every directly following microtask it can run; through [`step`] when
 /// the frame does not fit.
@@ -2004,6 +2018,7 @@ pub(crate) fn handoff_yield(
             let sent = if state == START { Value::NONE } else { Value::UNDEFINED };
             set_front(rt, value, Value::int(kind).expect("small request kind"), Value::UNDEFINED, driver);
             set_state(rt, value, EXEC);
+            host::handoff_stack_target(vm, value);
             Some(JobResumption { driver: value, object: producer, sent, skip_unpack: false })
         }
         YIELD_VALUE if object.kind() == GenKind::AsyncGenerator && super::is_primitive(value) => {
@@ -2032,6 +2047,7 @@ pub(crate) fn handoff_yield(
             }
             set_front(rt, driver, Value::UNBOUND, Value::UNBOUND, Value::UNBOUND);
             set_state(rt, driver, YIELDED);
+            host::handoff_stack_target(vm, consumer);
             Some(JobResumption { driver: consumer, object, sent: value, skip_unpack: true })
         }
         _ => None,

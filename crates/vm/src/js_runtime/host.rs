@@ -99,6 +99,21 @@ impl ScheduledJob {
     }
 }
 
+impl Job {
+    /// The promise (or generator request) whose consumers are the async callers of
+    /// this job. A callback with no such result starts a fresh stack.
+    fn stack_target(self) -> Value {
+        match self.kind {
+            // A Then with a custom species carries a capability tuple rather than a
+            // native derived promise. Its arbitrary resolve/reject functions do not
+            // establish a traversable await edge.
+            JobKind::Reaction(ReactionKind::Then | ReactionKind::Await | ReactionKind::AwaitValue, _)
+            | JobKind::Resume | JobKind::AsyncIteratorItem => self.v[0],
+            _ => Value::UNDEFINED,
+        }
+    }
+}
+
 /// The kinds of [`Job`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum JobKind {
@@ -176,7 +191,10 @@ const S_FATAL: usize = 11;
 const S_ASYNC_FRAME: usize = 12;
 /// Builds a callback for a TickObject observed by `createHook({init})`.
 const S_TICK_INIT: usize = 13;
-const SLOTS: usize = 14;
+/// The result promise/driver of the job currently executing. Stack capture follows
+/// its pending await reactions; no stack or source positions are copied at suspension.
+const S_STACK_TARGET: usize = 14;
+const SLOTS: usize = 15;
 
 /// The per-thread host.
 pub(crate) struct JsHost {
@@ -237,6 +255,8 @@ pub(crate) struct JsHost {
     /// The frame base of the innermost `import()` loading a module (0 when none): the frame
     /// [`block_on`] tells that module's evaluation by.
     import_frame: Cell<usize>,
+    /// Frame immediately outside the current host callback, or zero outside a callback.
+    job_base: Cell<usize>,
     slots: [Cell<Value>; SLOTS],
 }
 
@@ -280,6 +300,7 @@ impl JsHost {
             adopted: RefCell::new(HashMap::new()),
             evaluations: RefCell::new(HashMap::new()),
             import_frame: Cell::new(0),
+            job_base: Cell::new(0),
             slots,
         }
     }
@@ -377,26 +398,50 @@ pub(super) fn async_frame(vm: &VmThread) -> Value {
     existing(vm).map_or(Value::UNDEFINED, |hv| host_ref(&hv).slot(S_ASYNC_FRAME))
 }
 
-fn set_frame(rt: &Rt, hv: Value, frame: Value) {
-    let slot = &host_ref(&hv).slots[S_ASYNC_FRAME];
-    if slot.replace(frame) != frame && frame.is_heap() {
+/// The native boundary and result of this host callback. Physical callers outside
+/// the boundary (e.g. the module pumping the event loop) are not JS callers.
+pub(super) fn stack_job(vm: &VmThread) -> Option<(usize, Value)> {
+    let hv = existing(vm)?;
+    let h = host_ref(&hv);
+    let base = h.job_base.get();
+    (base != 0).then(|| (base, h.slot(S_STACK_TARGET)))
+}
+
+fn replace_slot(rt: &Rt, hv: Value, index: usize, value: Value) {
+    let slot = &host_ref(&hv).slots[index];
+    if slot.replace(value) != value && value.is_heap() {
         barrier(rt, hv);
     }
 }
 
+/// A fused iterator handoff replaces the running job in place without popping a
+/// queued reaction. Its saved promise must follow the new producer/consumer too.
+pub(super) fn handoff_stack_target(vm: &VmThread, driver: Value) {
+    let hv = vm.state(&JS_HOST_KEY);
+    replace_slot(&vm.rt, hv, S_STACK_TARGET, driver);
+}
+
 /// A callback may install a different context even if it started in the current one.
-/// Keep a displaced managed frame alive until the callback (including error handling) exits.
-fn in_frame<R>(vm: &mut VmThread, hv: Value, frame: Value, f: impl FnOnce(&mut VmThread) -> R) -> R {
-    let prior = host_ref(&hv).slot(S_ASYNC_FRAME);
+/// Nested event loops displace both the async context and the logical stack: root
+/// the previous job until the callback (including error handling) exits.
+fn in_frame<R>(vm: &mut VmThread, hv: Value, frame: Value, target: Value, f: impl FnOnce(&mut VmThread) -> R) -> R {
+    let h = host_ref(&hv);
+    let prior = h.slot(S_ASYNC_FRAME);
+    let prior_target = h.slot(S_STACK_TARGET);
+    let prior_base = h.job_base.replace(vm.rt.th.base.addr());
     let run = |vm: &mut VmThread| {
-        set_frame(&vm.rt, hv, frame);
+        replace_slot(&vm.rt, hv, S_ASYNC_FRAME, frame);
+        replace_slot(&vm.rt, hv, S_STACK_TARGET, target);
         let result = f(vm);
-        set_frame(&vm.rt, hv, prior);
+        replace_slot(&vm.rt, hv, S_STACK_TARGET, prior_target);
+        replace_slot(&vm.rt, hv, S_ASYNC_FRAME, prior);
+        h.job_base.set(prior_base);
         result
     };
-    if prior.is_heap() {
-        abi::rooted(vm, 1, |vm, roots| {
+    if prior.is_heap() || prior_target.is_heap() {
+        abi::rooted(vm, 2, |vm, roots| {
             roots.set(0, prior);
+            roots.set(1, prior_target);
             run(vm)
         })
     } else {
@@ -654,7 +699,7 @@ fn run_io(_: &mut VmThread, _: Value) -> PyResult<()> {
 /// # Errors
 /// Uncatchable exceptions.
 pub(super) fn run_io_callback(vm: &mut VmThread, hv: Value, frame: Value, callback: Value, argument: Value) -> PyResult<()> {
-    in_frame(vm, hv, frame, |vm| {
+    in_frame(vm, hv, frame, Value::UNDEFINED, |vm| {
         call_this(&mut vm.rt, callback, Value::UNDEFINED, &[argument])
             .map(drop)
             .or_else(|_| uncaught_pending(vm))
@@ -1065,7 +1110,7 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 }
                 let job = h.ticks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
-                in_frame(vm, hv, job.frame, |vm| {
+                in_frame(vm, hv, job.frame, job.job.stack_target(), |vm| {
                     run_job(vm, job.job, false).or_else(|_| uncaught_pending(vm))
                 })?;
             }
@@ -1078,7 +1123,7 @@ fn drain(vm: &mut VmThread, hv: Value) -> PyResult<()> {
                 }
                 let job = h.microtasks.borrow_mut().pop_front();
                 let Some(job) = job else { break };
-                in_frame(vm, hv, job.frame, |vm| run_job(vm, job.job, true))
+                in_frame(vm, hv, job.frame, job.job.stack_target(), |vm| run_job(vm, job.job, true))
                     .or_else(|_| uncaught_pending(vm))?;
             }
         }
@@ -1134,7 +1179,8 @@ pub(crate) fn pop_job_resumption(vm: &mut VmThread, room: usize) -> Option<async
         return None;
     }
     h.microtasks.borrow_mut().pop_front();
-    set_frame(&vm.rt, hv, job.frame);
+    replace_slot(&vm.rt, hv, S_ASYNC_FRAME, job.frame);
+    replace_slot(&vm.rt, hv, S_STACK_TARGET, resumption.driver);
     Some(resumption)
 }
 
@@ -1529,7 +1575,7 @@ fn fire_timer(vm: &mut VmThread, hv: Value, handle: Value) -> PyResult<()> {
     let callback = instance::field(&vm.rt, handle, H_CALLBACK);
     let args = instance::field(&vm.rt, handle, H_ARGS);
     let frame = instance::field(&vm.rt, handle, H_FRAME);
-    in_frame(vm, hv, frame, |vm| {
+    in_frame(vm, hv, frame, Value::UNDEFINED, |vm| {
         call_with_args(vm, callback, handle, args).or_else(|_| uncaught_pending(vm))
     })?;
     if f & REPEAT != 0
@@ -1556,7 +1602,7 @@ fn run_immediates(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         if job.kind == JobKind::Immediate && flags(&vm.rt, job.v[0]) & ACTIVE == 0 {
             continue;
         }
-        in_frame(vm, hv, frame, |vm| {
+        in_frame(vm, hv, frame, job.stack_target(), |vm| {
             match job.kind {
                 JobKind::Resume => {
                     h.resumes.set(h.resumes.get().saturating_sub(1));
@@ -2337,7 +2383,7 @@ fn get_async_frame(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 fn set_async_frame(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let hv = host_value(vm)?;
-    set_frame(&vm.rt, hv, arg(args, 0));
+    replace_slot(&vm.rt, hv, S_ASYNC_FRAME, arg(args, 0));
     Ok(Value::UNDEFINED)
 }
 

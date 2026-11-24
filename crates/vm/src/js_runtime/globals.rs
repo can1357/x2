@@ -1823,18 +1823,26 @@ fn custom_prepare(rt: &mut Rt) -> PyResult<Option<Value>> {
     Ok((is_callable(rt, prepare) && !default).then_some(prepare))
 }
 
-/// The captured `(code, pc)` pairs as `CallSite` records:
-/// `[functionName, fileName, line, column, toplevel]`.
+/// Captured pairs keep no frame or locals alive. A physical (or JIT-inlined) frame
+/// has an unsigned word offset; its bitwise complement marks an async await site.
+fn stack_frames(frames: &[Value]) -> impl Iterator<Item = (Gc<crate::code::Code>, u32, bool)> + '_ {
+    frames.chunks_exact(2).filter_map(|pair| {
+        let code = Gc::<crate::code::Code>::downcast(pair[0])?;
+        if !pair[1].is_int() { return None; }
+        let offset = pair[1].as_int();
+        let asynchronous = offset < 0;
+        let pc = u32::try_from(if asynchronous { !offset } else { offset }).ok()?;
+        Some((code, pc, asynchronous))
+    })
+}
+
+/// The captured pairs as `CallSite` records:
+/// `[functionName, fileName, line, column, toplevel, async]`.
 fn frame_records(rt: &mut Rt, frames: &[Value]) -> PyResult<Value> {
     let out = list::with_capacity(rt, frames.len() / 2)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
-        for pair in frames.chunks_exact(2) {
-            let Some(code) = Gc::<crate::code::Code>::downcast(pair[0]) else { continue };
-            if !pair[1].is_int() {
-                continue;
-            }
-            let Ok(pc) = u32::try_from(pair[1].as_int()) else { continue };
+        for (code, pc, asynchronous) in stack_frames(frames) {
             let location = code.location(pc);
             let function = Gc::<Str>::exact(code.name()).map_or_default(rust_text);
             let toplevel = function == "<module>";
@@ -1845,6 +1853,7 @@ fn frame_records(rt: &mut Rt, frames: &[Value]) -> PyResult<Value> {
                 int_value(i64::from(location.line)),
                 int_value(i64::from(location.col) + 1),
                 Value::from_bool(toplevel),
+                Value::from_bool(asynchronous),
             ])?;
             list::append(rt, out, record)?;
         }
@@ -2040,12 +2049,7 @@ pub(super) fn virtual_stack_keys(rt: &mut Rt, storage: Gc<Dict>) -> PyResult<Opt
 /// The construct site of `frames` (code/offset pairs, innermost first): 1-based line and
 /// column and the file, or `undefined` for each without a frame.
 fn frames_site(frames: &[Value]) -> [Value; 3] {
-    for pair in frames.chunks_exact(2) {
-        let Some(code) = Gc::<crate::code::Code>::downcast(pair[0]) else { continue };
-        if !pair[1].is_int() {
-            continue;
-        }
-        let Ok(pc) = u32::try_from(pair[1].as_int()) else { continue };
+    if let Some((code, pc, _)) = stack_frames(frames).next() {
         let location = code.location(pc);
         let file = code.filename();
         return [int_value(i64::from(location.line)), int_value(i64::from(location.col) + 1), file];
@@ -2234,14 +2238,24 @@ fn with_stack_snapshot(
         .unwrap_or_default()
         .max(0.0) as usize;
     let vm = super::vm_of(rt);
-    let mut frames = vm.python_frames();
-    if !skip_through.is_undefined() {
-        frames.find(|frame| frame.function.value(&vm.rt) == skip_through);
+    let job = super::host::stack_job(vm);
+    let mut frames = vm.python_frames().take_while(|frame| {
+        !job.is_some_and(|(boundary, _)| frame.base.addr() == boundary)
+    });
+    if !skip_through.is_undefined() && !frames.any(|frame| frame.function.value(&vm.rt) == skip_through) {
+        return finish(rt, &[]);
     }
     let physical = frames.map(|frame| {
         [frame.function.code().value(&vm.rt), int_value(i64::from(frame.offset()))]
     });
-    let mut pairs = inline.chunks_exact(2).map(|pair| [pair[0], pair[1]]).chain(physical).take(limit);
+    let mut target = job.map(|(_, target)| target);
+    let callers = core::iter::from_fn(|| {
+        let (driver, frame) = super::asyncfn::stack_awaiter(&vm.rt, target?)?;
+        target = Some(driver);
+        let pc = int_value(!i64::from(frame.yield_pc()));
+        Some([frame.func().code().value(&vm.rt), pc])
+    });
+    let mut pairs = inline.chunks_exact(2).map(|pair| [pair[0], pair[1]]).chain(physical).chain(callers).take(limit);
     let mut slots = [Value::NONE; 20];
     let mut used = 0;
     for pair in pairs.by_ref().take(slots.len() / 2) {
@@ -2259,18 +2273,16 @@ fn with_stack_snapshot(
 
 fn format_stack(rt: &mut Rt, heading: Value, frames: &[Value]) -> PyResult<Value> {
     let mut text = Gc::<Str>::exact(heading).map_or_default(rust_text);
-    for pair in frames.chunks_exact(2) {
-        let Some(code) = Gc::<crate::code::Code>::downcast(pair[0]) else { continue };
-        if !pair[1].is_int() { continue; }
-        let Ok(pc) = u32::try_from(pair[1].as_int()) else { continue };
+    for (code, pc, asynchronous) in stack_frames(frames) {
         let location = code.location(pc);
         let filename = Gc::<Str>::exact(code.filename()).map_or_default(rust_text);
         let function = Gc::<Str>::exact(code.name()).map_or_default(rust_text);
         let column = location.col + 1;
+        let prefix = if asynchronous { "async " } else { "" };
         if function == "<module>" {
-            let _ = write!(text, "\n    at {filename}:{}:{column}", location.line);
+            let _ = write!(text, "\n    at {prefix}{filename}:{}:{column}", location.line);
         } else {
-            let _ = write!(text, "\n    at {function} ({filename}:{}:{column})", location.line);
+            let _ = write!(text, "\n    at {prefix}{function} ({filename}:{}:{column})", location.line);
         }
     }
     new_str(rt, &text)

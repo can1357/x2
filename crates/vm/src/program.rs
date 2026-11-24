@@ -232,6 +232,8 @@ pub struct Invocation {
     pub profiles: ProfileOptions,
     /// Bun's `--no-addons`: `process.dlopen` and `require` of `.node` addons are refused.
     pub no_addons: bool,
+    /// Expose `stream/iter` and `zlib/iter` for this process and its workers.
+    pub experimental_stream_iter: bool,
 }
 
 /// The outcome of [`parse_command_line`].
@@ -586,6 +588,7 @@ fn parse_bun_command_line(
 #[derive(Clone, Copy, Default)]
 struct BunFlags {
     no_addons: bool,
+    experimental_stream_iter: bool,
     profiles: ProfileOptions,
 }
 
@@ -595,9 +598,10 @@ impl BunFlags {
         match arg {
             "--no-ffi-cc" => {}
             "--no-addons" => self.no_addons = true,
+            "--experimental-stream-iter" => self.experimental_stream_iter = true,
             // Node's flags that gate tests of internals and experiments: accepted, without
             // effect (x2 has no `internal/*` modules and warns as Node does by default).
-            "--expose-internals" | "--no-warnings" | "--experimental-quic" | "--experimental-stream-iter" => {}
+            "--expose-internals" | "--no-warnings" | "--experimental-quic" => {}
             _ => return self.profiles.take(arg),
         }
         true
@@ -605,6 +609,7 @@ impl BunFlags {
 
     fn apply(self, invocation: &mut Invocation) {
         invocation.no_addons = self.no_addons;
+        invocation.experimental_stream_iter = self.experimental_stream_iter;
         invocation.profiles = self.profiles;
     }
 }
@@ -1030,6 +1035,7 @@ fn parse_python_command_line(
         tracemalloc,
         profiles,
         no_addons: false,
+        experimental_stream_iter: false,
     })))
 }
 
@@ -1712,6 +1718,9 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         vm.rt.shared_mut().int_max_str_digits = limit;
     }
     vm.rt.shared_mut().cpu_count = invocation.cpu_count;
+    if invocation.experimental_stream_iter {
+        crate::js_runtime::enable_stream_iter();
+    }
     if invocation.no_addons {
         crate::js_runtime::set_addons_disabled(vm);
     }

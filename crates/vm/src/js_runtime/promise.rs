@@ -306,6 +306,24 @@ pub(super) fn deliver_await(vm: &mut VmThread, driver: Value, fulfilled: bool, v
     })
 }
 
+/// The suspended driver awaiting this promise, if its latest reaction is an
+/// await. As in JSC, a shared promise has one displayed branch: never stitch
+/// independent awaiters together as if they were nested calls.
+pub(super) fn stack_awaiter(rt: &Rt, p: Value) -> Option<Value> {
+    if !is_promise(rt, p) {
+        return None;
+    }
+    let (kind, driver) = match Gc::<List>::exact(instance::field(rt, p, P_REACTIONS)) {
+        Some(items) => {
+            let last = list::len(items).checked_sub(5)?;
+            (item(items, last), item(items, last + 1))
+        }
+        None => (instance::field(rt, p, P_R0_KIND), instance::field(rt, p, P_R0_A)),
+    };
+    (kind == small(ReactionKind::AwaitValue as i64) || kind == small(ReactionKind::Await as i64))
+        .then_some(driver)
+}
+
 /// Records the coroutine or iterator driver promise `p` drives (`UNBOUND` clears it).
 pub(crate) fn set_driven(rt: &Rt, p: Value, coro: Value) {
     instance::set_field(rt, p, P_CORO, coro);

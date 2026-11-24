@@ -833,8 +833,8 @@ export function groupBy(items: Dynamic, callback: Dynamic): Dynamic {
 // Error.prepareStackTrace and CallSite (V8's stack trace API as Bun implements it).
 // ---------------------------------------------------------------------------------------
 
-/** A captured frame as the native passes it: `[functionName, fileName, line, column, toplevel]`. */
-type Frame = [string, string, number, number, boolean];
+/** A captured frame as the native passes it: `[functionName, fileName, line, column, toplevel, async]`. */
+type Frame = [string, string, number, number, boolean, boolean];
 
 const callSiteFrames = new WeakMap<object, Frame>();
 
@@ -847,7 +847,8 @@ function frameOf(site: Dynamic): Frame {
 /** The text of one frame in a default stack trace: `name (file:line:col)` or `file:line:col`. */
 function formatFrame(frame: Frame): string {
     const location = `${frame[1]}:${frame[2]}:${frame[3]}`;
-    return frame[0].length > 0 ? `${frame[0]} (${location})` : location;
+    const text = frame[0].length > 0 ? `${frame[0]} (${location})` : location;
+    return frame[5] ? `async ${text}` : text;
 }
 
 /** A stack frame handed to `Error.prepareStackTrace`. */
@@ -905,8 +906,7 @@ class CallSite {
         return false;
     }
     isAsync(): boolean {
-        frameOf(this);
-        return false;
+        return frameOf(this)[5];
     }
     isPromiseAll(): boolean {
         frameOf(this);
