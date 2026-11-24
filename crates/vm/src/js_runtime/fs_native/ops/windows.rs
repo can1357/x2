@@ -6,8 +6,8 @@
 //! CPython's `winerror_to_errno`; CRT calls already report errnos. Behaviour follows `nt`:
 //! `stat` is `win32_xstat` (reparse points, the `FindFirstFileW` fallback, executable
 //! extensions), `readdir` is `listdir`'s `FindFirstFileW` walk, `unlink` removes directory
-//! links with `RemoveDirectoryW`, `rmtree` is `shutil`'s non-descriptor walk, `copyFile` is
-//! `shutil.copyfile`'s read/write loop, `realpath` is `GetFinalPathNameByHandleW` of the
+//! links with `RemoveDirectoryW`, `rmtree` is `shutil`'s non-descriptor walk,
+//! `realpath` is `GetFinalPathNameByHandleW` of the
 //! opened path. Where Node and Python differ, Node wins as on POSIX: `rename` replaces an
 //! existing target, `access` reports `EPERM` for writing a read-only file, `ctime` is the
 //! change time and `birthtime` the creation time, `blksize` is 4096 and `blocks` the
@@ -167,6 +167,7 @@ pub(super) fn execute(request: Request) -> io::Result<Output> {
     let unit = |()| Output::Unit;
     match request {
         Request::Open { path, flags, mode } => open(&wide(&path), flags, mode).map(|fd| Output::Fd(Descriptor(fd))),
+        Request::DescriptorOp(op) => op.execute(),
         Request::Close(fd) => crt(
             // SAFETY: closing a CRT descriptor number has no memory-safety preconditions.
             unsafe { libc::close(fd) },
@@ -188,6 +189,7 @@ pub(super) fn execute(request: Request) -> io::Result<Output> {
         Request::WriteAll { fd, data } => write_all(fd, &data).map(unit),
         Request::Stat { target: StatTarget::Fd(fd), .. } => stat_fd(fd).map(Output::Stat),
         Request::Stat { target: StatTarget::Path(path), follow } => stat_path(&wide(&path), follow).map(Output::Stat),
+        Request::PathOp(op) => op.execute(),
         Request::Readdir(path) => read_dir(&wide(&path)).map(Output::Entries),
         Request::Mkdir { path, .. } => {
             // The mode is ignored on Windows, as Node and `nt` (but for 0o700) do.
@@ -203,7 +205,6 @@ pub(super) fn execute(request: Request) -> io::Result<Output> {
             // SAFETY: both are NUL-terminated.
             win(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) }).map(unit)
         }
-        Request::CopyFile { from, to, exclusive } => copy_file(&wide(&from), &wide(&to), exclusive).map(unit),
         Request::Realpath(path) => realpath(&wide(&path)).map(|path| Output::Path(narrow(&path))),
         Request::Access { path, mode } => access(&wide(&path), mode).map(unit),
     }
@@ -280,7 +281,7 @@ fn crt(result: c_int) -> io::Result<c_int> {
 
 /// The NUL-terminated UTF-16 of a WTF-8 path (lone surrogates kept; bytes that are not
 /// generalized UTF-8 become U+FFFD).
-fn wide(path: &CStr) -> Vec<u16> {
+pub(super) fn wide(path: &CStr) -> Vec<u16> {
     let bytes = path.to_bytes();
     let mut out = Vec::with_capacity(bytes.len() + 1);
     let mut index = 0;
@@ -328,7 +329,7 @@ fn wide(path: &CStr) -> Vec<u16> {
 
 /// The WTF-8 of UTF-16 (without a terminator); lone surrogates become their 3-byte form, as
 /// `surrogatepass` encodes them.
-fn narrow(units: &[u16]) -> Vec<u8> {
+pub(super) fn narrow(units: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(units.len());
     for unit in char::decode_utf16(units.iter().copied()) {
         match unit {
@@ -766,104 +767,8 @@ fn remove_contents(directory: &[u16]) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------
-// copyFile, realpath, access.
+// realpath, access.
 // ---------------------------------------------------------------------------------------
-
-/// An owned CRT descriptor for `copyFile`, closed on drop.
-struct CrtFd(c_int);
-
-impl CrtFd {
-    /// Closes it, reporting the error `drop` would swallow.
-    fn close(self) -> io::Result<()> {
-        let fd = self.0;
-        core::mem::forget(self);
-        // SAFETY: the descriptor is owned and closed once.
-        crt(unsafe { libc::close(fd) }).map(|_| ())
-    }
-}
-
-impl Drop for CrtFd {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor is owned and closed once.
-        unsafe { libc::close(self.0) };
-    }
-}
-
-/// The synchronous `copyFileSync`: with `exclusive`, `EEXIST` when `to` exists, then
-/// `shutil.copyfile`'s Windows path (same-file and named-pipe checks, then reads of
-/// `min(size, COPY_BUFSIZE)`, each written in full).
-fn copy_file(from: &[u16], to: &[u16], exclusive: bool) -> io::Result<()> {
-    if exclusive && stat_path(to, false).is_ok() {
-        return Err(io::Error::from_raw_os_error(libc::EEXIST));
-    }
-    let source_st = stat_path(from, true);
-    let target_st = stat_path(to, true);
-    if let (Ok(a), Ok(b)) = (&source_st, &target_st)
-        && a.ino == b.ino
-        && a.dev == b.dev
-    {
-        return Err(io::Error::other(format!(
-            "{} and {} are the same file",
-            repr(text(from)),
-            repr(text(to))
-        )));
-    }
-    for (path, st) in [(from, &source_st), (to, &target_st)] {
-        if let Ok(st) = st
-            && st.mode & S_IFMT == S_IFIFO
-        {
-            return Err(io::Error::other(format!("`{}` is a named pipe", String::from_utf16_lossy(text(path)))));
-        }
-    }
-    let size = source_st.as_ref().map_or(0, |st| st.size);
-    let length = if size > 0 { usize::try_from(size).unwrap_or(COPY_BUFSIZE).min(COPY_BUFSIZE) } else { COPY_BUFSIZE };
-    let source = CrtFd(open(from, libc::O_RDONLY, 0)?);
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | if exclusive { libc::O_EXCL } else { 0 };
-    let copied = open(to, flags, 0o666).and_then(|target| {
-        let target = CrtFd(target);
-        super::copy_buffer(usize::MAX, length, |ptr, len| read_into(source.0, ptr, len), |data| write_all(target.0, data))?;
-        target.close()
-    });
-    if let Err(error) = copied {
-        // gh-87405 (Issue 43219): a less confusing error for a missing destination directory.
-        if error.raw_os_error() == Some(libc::EISDIR) && stat_path(to, true).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Directory does not exist: {}", String::from_utf16_lossy(text(to))),
-            ));
-        }
-        return Err(error);
-    }
-    source.close()
-}
-
-/// `repr()` of a path for `SameFileError`'s message (quotes as Python picks them; backslashes,
-/// the quote, controls and lone surrogates escaped).
-fn repr(path: &[u16]) -> String {
-    let units: Vec<Result<char, u16>> =
-        char::decode_utf16(path.iter().copied()).map(|unit| unit.map_err(|error| error.unpaired_surrogate())).collect();
-    let has = |c: char| units.iter().any(|unit| *unit == Ok(c));
-    let quote = if has('\'') && !has('"') { '"' } else { '\'' };
-    let mut out = String::with_capacity(path.len() + 2);
-    out.push(quote);
-    for unit in units {
-        match unit {
-            Ok('\\') => out.push_str("\\\\"),
-            Ok('\t') => out.push_str("\\t"),
-            Ok('\n') => out.push_str("\\n"),
-            Ok('\r') => out.push_str("\\r"),
-            Ok(c) if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            Ok(c) if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) => out.push_str(&format!("\\x{:02x}", c as u32)),
-            Ok(c) => out.push(c),
-            Err(surrogate) => out.push_str(&format!("\\u{surrogate:04x}")),
-        }
-    }
-    out.push(quote);
-    out
-}
 
 /// Open the supplied path as-is and return its normalized DOS name, without the verbatim prefix.
 fn realpath(path: &[u16]) -> io::Result<Vec<u16>> {

@@ -34,7 +34,7 @@ use objects::list::{self, List};
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Raised, Rt, SigArg, SigEffects,
-    SigRet, Slot, TypeFlags, attribute,
+    SigRet, Slot, TypeFlags, attribute, attrs,
     call, container, descr, instance, mro, number, tuple, typeops,
 };
 
@@ -156,6 +156,11 @@ pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
         let base = vm.rt.ty(base);
         let mut layout = base.layout();
         layout.fields += fields;
+        if core::ptr::eq(key, &JS_ASYNC_GENERATOR_TYPE) {
+            // Stream iterators expose their source as an own property on the generator.
+            layout.dict_field = layout.fields;
+            layout.fields += 1;
+        }
         let ty = typeops::new_static_type(
             &mut vm.rt,
             &typeops::StaticTypeSpec {
@@ -360,7 +365,7 @@ fn after_resumption(
 fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool) -> PyResult<Tail> {
     let exact = exact_async_generator(&vm.rt, iterator);
     let native = exact || is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE);
-    if exact || (native && !project) {
+    if exact {
         let mut kind = NEXT | DIRECT;
         if project && idle_raw_generator(&vm.rt, iterator).is_some() && can_project_request(vm) {
             kind |= PROJECT_ITEM;
@@ -380,9 +385,10 @@ fn request_next(vm: &mut VmThread, iterator: Value, driver: Value, project: bool
     Ok(None)
 }
 
-/// The exact static wrapper has a read-only native `next` and no instance dictionary.
+/// Only a pristine wrapper can bypass lookup of a potentially shadowed iterator method.
 fn exact_async_generator(rt: &Rt, value: Value) -> bool {
     value.is_obj() && super::type_rt(rt, &JS_ASYNC_GENERATOR_TYPE) == Some(rt.type_of(value))
+        && attrs::existing_dict(rt, value).is_none()
 }
 
 #[inline]
@@ -725,8 +731,11 @@ pub(super) fn async_next(
     iterator: Value,
     received: Option<Value>,
 ) -> PyResult<Value> {
-    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
+    if exact_async_generator(&vm.rt, iterator) {
         return enqueue(&mut vm.rt, iterator, NEXT, received.unwrap_or(Value::UNDEFINED));
+    }
+    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
+        return call_iterator_next(vm, iterator, received);
     }
     if is_js_instance(&vm.rt, iterator, &JS_ASYNC_FROM_SYNC_TYPE) {
         return from_sync_next(vm, iterator, received);
@@ -792,7 +801,7 @@ pub(super) fn async_abrupt(vm: &mut VmThread, iterator: Value, exception: Value)
     } else {
         unwrap_reason(&mut vm.rt, exception)?
     };
-    if is_js_instance(&vm.rt, iterator, &JS_ASYNC_GENERATOR_TYPE) {
+    if exact_async_generator(&vm.rt, iterator) {
         let kind = if returning { RETURN } else { THROW };
         return enqueue(&mut vm.rt, iterator, kind, value);
     }
@@ -888,6 +897,7 @@ fn result_parts(rt: &mut Rt, result: Value) -> PyResult<(Value, bool)> {
 fn python_async_iterator(rt: &Rt, value: Value) -> bool {
     value.is_heap()
         && Gc::<Dict>::downcast(value).is_none()
+        && !is_js_instance(rt, value, &JS_ASYNC_GENERATOR_TYPE)
         && rt
             .type_of(value)
             .slot(Slot::ANext)
@@ -1214,6 +1224,16 @@ macro_rules! request_sig {
 request_sig!(NEXT_SIG, ag_next_typed, NEXT);
 request_sig!(RETURN_SIG, ag_return_typed, RETURN);
 request_sig!(THROW_SIG, ag_throw_typed, THROW);
+
+/// Receiver-taking JS prototype methods; the instance descriptors below also serve Python.
+pub(super) static GENERATOR_PROTO_METHODS: &[MethodDef] = &[
+    MethodDef::method("next", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: |rt, _, args| ag_next(rt, args[0], &args[1..]) })
+        .with_js_receiver().with_sig(&NEXT_SIG),
+    MethodDef::method("return", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: |rt, _, args| ag_return(rt, args[0], &args[1..]) })
+        .with_js_receiver().with_sig(&RETURN_SIG),
+    MethodDef::method("throw", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: |rt, _, args| ag_throw(rt, args[0], &args[1..]) })
+        .with_js_receiver().with_sig(&THROW_SIG),
+];
 
 static ASYNC_GENERATOR_METHODS: &[MethodDef] = &[
     MethodDef::method("next", NativeFn::Positional { min: 0, max: 1, f: ag_next }).with_sig(&NEXT_SIG),

@@ -10,8 +10,8 @@
 // the operating system's asynchronous dispatch (`internal:fs` `submit`) and continue when
 // its completion arrives on the event loop, which keeps running meanwhile; concurrent
 // operations complete in any order. Callbacks run in a `process.nextTick` after the
-// operation completes, so an error they throw is uncaught. Not supported: watchers,
-// streams, `fs.Dir`, `FileHandle`.
+// operation completes, so an error they throw is uncaught. Both `fs/promises` specifiers
+// expose the same functions and file handles as `fs.promises`.
 
 import * as builtins from "py:builtins";
 import * as errno from "py:errno";
@@ -19,11 +19,20 @@ import * as os from "py:os";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
 import { Buffer } from "node:buffer";
-import { codedError, invalidArgType, uvException } from "internal:errors";
+import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { AbortError, codedError, invalidArgType, methodNotImplemented, uvException } from "internal:errors";
 import { realpathSync as canonicalPath, submit } from "internal:fs";
+import { lengthOf, modeOf, ownerId, timestampOf } from "internal:fs/metadata";
+import { createTraversal, Dir } from "internal:fs/traversal";
+import { watchPath } from "internal:fs/watch";
+import * as fdOps from "internal:fs/fd";
+import { FileHandle } from "internal:fs/file-handle";
+import { streamClasses } from "internal:fs/file-stream";
 import { nextTick } from "internal:loop";
 import { inspect } from "internal:util/inspect";
-import { validateFunction, validateInt32 } from "internal:validators";
+import { validateAbortSignal, validateBoolean, validateFunction, validateInt32, validateObject, validateUint32 } from "internal:validators";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -38,6 +47,16 @@ const S_IFBLK = 0o060000;
 const S_IFIFO = 0o010000;
 const S_IFLNK = 0o120000;
 const S_IFSOCK = 0o140000;
+
+/** libuv's directory entry types. */
+const UV_DIRENT_UNKNOWN = 0;
+const UV_DIRENT_FILE = 1;
+const UV_DIRENT_DIR = 2;
+const UV_DIRENT_LINK = 3;
+const UV_DIRENT_FIFO = 4;
+const UV_DIRENT_SOCKET = 5;
+const UV_DIRENT_CHAR = 6;
+const UV_DIRENT_BLOCK = 7;
 
 export const constants = {
 	F_OK: 0,
@@ -54,6 +73,39 @@ export const constants = {
 	O_SYNC: posix.O_SYNC,
 	O_NOFOLLOW: posix.O_NOFOLLOW,
 	O_DIRECTORY: posix.O_DIRECTORY,
+	O_NONBLOCK: posix.O_NONBLOCK,
+	O_NOCTTY: posix.O_NOCTTY,
+	O_DSYNC: posix.O_DSYNC,
+	...(sys.platform === "darwin" ? { O_SYMLINK: posix.O_SYMLINK } : {}),
+	...(sys.platform === "linux" ? { O_DIRECT: posix.O_DIRECT, O_NOATIME: posix.O_NOATIME } : {}),
+	UV_DIRENT_UNKNOWN,
+	UV_DIRENT_FILE,
+	UV_DIRENT_DIR,
+	UV_DIRENT_LINK,
+	UV_DIRENT_FIFO,
+	UV_DIRENT_SOCKET,
+	UV_DIRENT_CHAR,
+	UV_DIRENT_BLOCK,
+	UV_FS_O_FILEMAP: 0,
+	UV_FS_SYMLINK_DIR: 1,
+	UV_FS_SYMLINK_JUNCTION: 2,
+	S_IRWXU: 0o700,
+	S_IRUSR: 0o400,
+	S_IWUSR: 0o200,
+	S_IXUSR: 0o100,
+	S_IRWXG: 0o070,
+	S_IRGRP: 0o040,
+	S_IWGRP: 0o020,
+	S_IXGRP: 0o010,
+	S_IRWXO: 0o007,
+	S_IROTH: 0o004,
+	S_IWOTH: 0o002,
+	S_IXOTH: 0o001,
+	EXTENSIONLESS_FORMAT_JAVASCRIPT: 0,
+	EXTENSIONLESS_FORMAT_WASM: 1,
+	UV_FS_COPYFILE_EXCL: 1,
+	UV_FS_COPYFILE_FICLONE: 2,
+	UV_FS_COPYFILE_FICLONE_FORCE: 4,
 	S_IFMT,
 	S_IFREG,
 	S_IFDIR,
@@ -67,6 +119,8 @@ export const constants = {
 	COPYFILE_FICLONE_FORCE: 4,
 };
 
+Object.setPrototypeOf(constants, null);
+
 export const F_OK = 0;
 export const R_OK = 4;
 export const W_OK = 2;
@@ -78,10 +132,9 @@ function toPath(path: Dynamic, name = "path"): string {
 	if (typeof path === "string") {
 		text = path;
 	} else if (path instanceof Uint8Array) {
-		text = Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString("utf8");
+		text = os.fsdecode(builtins.bytes(path));
 	} else if (path !== null && typeof path === "object" && typeof path.href === "string") {
-		if (path.protocol !== "file:") throw codedError("ERR_INVALID_URL_SCHEME", "The URL must be of scheme file", TypeError);
-		text = decodeURIComponent(path.pathname);
+		text = fileURLToPath(path);
 	} else {
 		throw invalidArgType(name, ["string", "Buffer", "URL"], path);
 	}
@@ -222,7 +275,7 @@ export function closeSync(fd: number): void {
 function readFileOptions(options: Dynamic): Dynamic {
 	const resolved = optionsOf(options, { encoding: null, flag: "r" });
 	const encoding = resolved.encoding;
-	if (encoding !== null && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
+	if (encoding != null && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
 		throw codedError("ERR_INVALID_ARG_VALUE", `The argument 'encoding' is invalid encoding. Received ${inspect(encoding)}`, TypeError);
 	}
 	return resolved;
@@ -329,16 +382,6 @@ export function accessSync(path: PathLike, mode = F_OK): void {
 
 const kType = Symbol("type");
 
-/** libuv's directory entry types. */
-const UV_DIRENT_UNKNOWN = 0;
-const UV_DIRENT_FILE = 1;
-const UV_DIRENT_DIR = 2;
-const UV_DIRENT_LINK = 3;
-const UV_DIRENT_FIFO = 4;
-const UV_DIRENT_SOCKET = 5;
-const UV_DIRENT_CHAR = 6;
-const UV_DIRENT_BLOCK = 7;
-
 function direntType(mode: number): number {
 	switch (mode & S_IFMT) {
 		case S_IFREG:
@@ -360,12 +403,14 @@ function direntType(mode: number): number {
 	}
 }
 
+/** A directory entry with the containing path and the type reported by the filesystem. */
 export class Dirent {
 	name: Dynamic;
+	path: string;
 	parentPath: string;
 	constructor(name: Dynamic, type: number, parentPath: string) {
 		this.name = name;
-		this.parentPath = parentPath;
+		this.path = this.parentPath = parentPath;
 		(this as Dynamic)[kType] = type;
 	}
 	isFile(): boolean {
@@ -426,75 +471,100 @@ export function readdirSync(path: PathLike, options?: Dynamic): Dynamic[] {
 	return result;
 }
 
-export class Stats {
-	dev: number;
-	mode: number;
-	nlink: number;
-	uid: number;
-	gid: number;
-	rdev: number;
-	blksize: number;
-	ino: number;
-	size: number;
-	blocks: number;
-	atimeMs: number;
-	mtimeMs: number;
-	ctimeMs: number;
-	birthtimeMs: number;
+/** Shared metadata fields and predicates; only the representation of the numbers changes. */
+class StatsFields<N extends number | bigint> {
+	dev: N;
+	mode: N;
+	nlink: N;
+	uid: N;
+	gid: N;
+	rdev: N;
+	blksize: N;
+	ino: N;
+	size: N;
+	blocks: N;
+	atimeMs: N;
+	mtimeMs: N;
+	ctimeMs: N;
+	birthtimeMs: N;
 
-	constructor(st: Dynamic) {
-		this.dev = st.st_dev;
-		this.mode = st.st_mode;
-		this.nlink = st.st_nlink;
-		this.uid = st.st_uid;
-		this.gid = st.st_gid;
-		this.rdev = st.st_rdev;
-		this.blksize = st.st_blksize;
-		this.ino = st.st_ino;
-		this.size = st.st_size;
-		this.blocks = st.st_blocks;
-		this.atimeMs = st.st_atime_ns / 1e6;
-		this.mtimeMs = st.st_mtime_ns / 1e6;
-		this.ctimeMs = st.st_ctime_ns / 1e6;
-		const birth = st.st_birthtime;
-		this.birthtimeMs = birth == null ? this.ctimeMs : birth * 1000;
+	constructor(st: Dynamic, convert: (value: number) => N) {
+		this.dev = convert(st.st_dev);
+		this.mode = convert(st.st_mode);
+		this.nlink = convert(st.st_nlink);
+		this.uid = convert(st.st_uid);
+		this.gid = convert(st.st_gid);
+		this.rdev = convert(st.st_rdev);
+		this.blksize = convert(st.st_blksize);
+		this.ino = convert(st.st_ino);
+		this.size = convert(st.st_size);
+		this.blocks = convert(st.st_blocks);
 	}
 
 	get atime(): Date {
-		return new Date(this.atimeMs);
+		return new Date(Number(this.atimeMs));
 	}
 	get mtime(): Date {
-		return new Date(this.mtimeMs);
+		return new Date(Number(this.mtimeMs));
 	}
 	get ctime(): Date {
-		return new Date(this.ctimeMs);
+		return new Date(Number(this.ctimeMs));
 	}
 	get birthtime(): Date {
-		return new Date(this.birthtimeMs);
+		return new Date(Number(this.birthtimeMs));
 	}
 	isFile(): boolean {
-		return (this.mode & S_IFMT) === S_IFREG;
+		return (Number(this.mode) & S_IFMT) === S_IFREG;
 	}
 	isDirectory(): boolean {
-		return (this.mode & S_IFMT) === S_IFDIR;
+		return (Number(this.mode) & S_IFMT) === S_IFDIR;
 	}
 	isSymbolicLink(): boolean {
-		return (this.mode & S_IFMT) === S_IFLNK;
+		return (Number(this.mode) & S_IFMT) === S_IFLNK;
 	}
 	isFIFO(): boolean {
-		return (this.mode & S_IFMT) === S_IFIFO;
+		return (Number(this.mode) & S_IFMT) === S_IFIFO;
 	}
 	isSocket(): boolean {
-		return (this.mode & S_IFMT) === S_IFSOCK;
+		return (Number(this.mode) & S_IFMT) === S_IFSOCK;
 	}
 	isCharacterDevice(): boolean {
-		return (this.mode & S_IFMT) === S_IFCHR;
+		return (Number(this.mode) & S_IFMT) === S_IFCHR;
 	}
 	isBlockDevice(): boolean {
-		return (this.mode & S_IFMT) === S_IFBLK;
+		return (Number(this.mode) & S_IFMT) === S_IFBLK;
 	}
 }
 
+/** Numeric file metadata with millisecond timestamps. */
+export class Stats extends StatsFields<number> {
+	constructor(st: Dynamic) {
+		super(st, Number);
+		this.atimeMs = st.st_atime_ns / 1e6;
+		this.mtimeMs = st.st_mtime_ns / 1e6;
+		this.ctimeMs = st.st_ctime_ns / 1e6;
+		this.birthtimeMs = st.st_birthtime == null ? this.ctimeMs : st.st_birthtime * 1000;
+	}
+}
+
+class BigIntStats extends StatsFields<bigint> {
+	atimeNs: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	birthtimeNs: bigint;
+
+	constructor(st: Dynamic) {
+		super(st, BigInt);
+		this.atimeNs = BigInt(st.st_atime_ns);
+		this.mtimeNs = BigInt(st.st_mtime_ns);
+		this.ctimeNs = BigInt(st.st_ctime_ns);
+		this.birthtimeNs = BigInt(st.st_birthtime_ns ?? st.st_ctime_ns);
+		this.atimeMs = this.atimeNs / 1000000n;
+		this.mtimeMs = this.mtimeNs / 1000000n;
+		this.ctimeMs = this.ctimeNs / 1000000n;
+		this.birthtimeMs = this.birthtimeNs / 1000000n;
+	}
+}
 /** `stat`/`lstat` of `path`; with `throwIfNoEntry: false` a missing entry is `undefined`. */
 function statWith(syscall: "stat" | "lstat", path: PathLike, options?: Dynamic): Stats | undefined {
 	const file = toPath(path);
@@ -546,7 +616,7 @@ function tempName(prefix: string): string {
 
 function encodedPath(path: string, encoding: string): string | Buffer {
 	if (encoding === "utf8" || encoding === "utf-8") return path;
-	const bytes = Buffer.from(path);
+	const bytes = new Buffer(os.fsencode(path));
 	return encoding === "buffer" ? bytes : bytes.toString(encoding);
 }
 
@@ -567,10 +637,11 @@ export function mkdtempSync(prefix: PathLike, options?: Dynamic): string | Buffe
 
 /** `mkdir` options (a mode number or octal string, or `{ recursive, mode }`): `recursive` and the numeric mode. */
 function mkdirOptions(options: Dynamic): { recursive: boolean; permissions: number } {
-	const { recursive, mode } = typeof options === "number" || typeof options === "string"
+	const { recursive = false, mode } = typeof options === "number" || typeof options === "string"
 		? { recursive: false, mode: options }
 		: optionsOf(options, { recursive: false, mode: 0o777 });
-	return { recursive, permissions: typeof mode === "string" ? Number.parseInt(mode, 8) : mode };
+	validateBoolean(recursive, "options.recursive");
+	return { recursive, permissions: modeOf(mode ?? 0o777) & 0o7777 };
 }
 
 /** `mkdir`; with `recursive` it creates missing parents and returns the first directory it created. */
@@ -756,19 +827,59 @@ function readFd(fd: number): Promise<Dynamic> {
 	return submit("readAll", fd).catch((e: unknown) => uvException(e, "read"));
 }
 
+function checkAborted(signal?: AbortSignal): void {
+	if (signal?.aborted) throw new AbortError(undefined, { cause: signal.reason });
+}
+
 function readFileAsync(file: PathLike | number, options?: Dynamic): Promise<Dynamic> {
-	const { encoding, flag } = readFileOptions(options);
-	const read = isFd(file) ? readFd(file as number) : withFile(toPath(file), flagsOf(flag, "r"), 0o666, readFd);
-	return read.then((bytes: Dynamic) => decode(bytes, encoding));
+	const { encoding, flag, signal } = readFileOptions(options);
+	validateAbortSignal(signal, "options.signal");
+	checkAborted(signal);
+	const read = (fd: number) => {
+		checkAborted(signal);
+		return readFd(fd);
+	};
+	if (typeof file === "number") validateFd(file);
+	const pending = typeof file === "number" ? read(file) : withFile(toPath(file), flagsOf(flag, "r"), 0o666, read);
+	return pending.then((bytes: Dynamic) => {
+		checkAborted(signal);
+		return decode(bytes, encoding);
+	});
 }
 
 function writeFileAsync(file: PathLike | number, data: Dynamic, options?: Dynamic, fallback: "w" | "a" = "w"): Promise<void> {
-	const { encoding, flag, mode } = optionsOf(options, { encoding: "utf8", flag: fallback, mode: 0o666 });
-	const bytes = bytesOf(data, encoding);
-	const write = (fd: number): Promise<void> => submit("writeAll", fd, bytes).catch((e: unknown) => uvException(e, "write"));
-	if (!isFd(file)) return withFile(toPath(file), flagsOf(flag, fallback), mode, write);
-	flushStdio(file as number);
-	return write(file as number);
+	if (typeof data !== "string" && !ArrayBuffer.isView(data)) throw invalidArgType("data", ["string", "Buffer", "TypedArray", "DataView"], data);
+	return writeFileDataAsync(file, data, options, fallback);
+}
+
+/** Promise writes consume iterable chunks on demand, keeping the descriptor until the last syscall settles. */
+function writeFileDataAsync(file: PathLike | number, data: Dynamic, options?: Dynamic, fallback: "w" | "a" = "w"): Promise<void> {
+	const { encoding, flag, mode, signal, flush } = optionsOf(options, { encoding: "utf8", flag: fallback, mode: 0o666, flush: false });
+	validateAbortSignal(signal, "options.signal");
+	checkAborted(signal);
+	if (flush != null) validateBoolean(flush, "options.flush");
+	if (encoding != null && !Buffer.isEncoding(encoding)) throw codedError("ERR_INVALID_ARG_VALUE", `encoding '${encoding}' is an invalid encoding`, TypeError);
+	const iterable = typeof data !== "string" && !ArrayBuffer.isView(data)
+		&& (typeof data?.[Symbol.asyncIterator] === "function" || typeof data?.[Symbol.iterator] === "function");
+	const bytes = iterable ? undefined : bytesOf(data, encoding);
+	const write = async (fd: number): Promise<void> => {
+		const send = (chunk: Uint8Array) => submit("writeAll", fd, chunk).catch((e: unknown) => uvException(e, "write"));
+		checkAborted(signal);
+		if (bytes !== undefined) {
+			await send(bytes);
+		} else {
+			for await (const chunk of data) {
+				checkAborted(signal);
+				await send(bytesOf(chunk, encoding));
+			}
+		}
+		checkAborted(signal);
+		if (flush) await submit("fsync", fd).catch((e: unknown) => uvException(e, "fsync"));
+	};
+	if (typeof file !== "number") return withFile(toPath(file), flagsOf(flag, fallback), modeOf(mode ?? 0o666) & 0o7777, write);
+	validateFd(file);
+	flushStdio(file);
+	return write(file);
 }
 
 function appendFileAsync(file: PathLike | number, data: Dynamic, options?: Dynamic): Promise<void> {
@@ -776,8 +887,10 @@ function appendFileAsync(file: PathLike | number, data: Dynamic, options?: Dynam
 }
 
 function readdirAsync(path: PathLike, options?: Dynamic): Promise<Dynamic[]> {
-	const { encoding, withFileTypes, recursive } = optionsOf(options, { encoding: "utf8", withFileTypes: false, recursive: false });
-	return scanTree(toPath(path), encoding, withFileTypes, recursive);
+	const { withFileTypes = false, recursive = false } = optionsOf(options, {});
+	validateBoolean(recursive, "options.recursive");
+	validateBoolean(withFileTypes, "options.withFileTypes");
+	return scanTree(toPath(path), pathEncoding(options), withFileTypes, recursive);
 }
 
 /** The entries `readdirSync(root, …)` returns, in its order (breadth first when `recursive`). */
@@ -792,33 +905,45 @@ async function scanTree(root: string, encoding: Dynamic, withFileTypes: boolean,
 			const entry = relative === "" ? name : os.path.join(relative, name);
 			const type = withFileTypes || recursive ? direntType(mode) : UV_DIRENT_UNKNOWN;
 			if (recursive && type === UV_DIRENT_DIR) pending.push(entry);
-			const shown = encoding === "buffer" ? Buffer.from(withFileTypes ? name : entry) : withFileTypes ? name : entry;
+			const shown = encodedPath(withFileTypes ? name : entry, encoding);
 			result.push(withFileTypes ? new Dirent(shown, type, dir) : shown);
 		}
 	}
 	return result;
 }
 
-/** `stat` (`follow`) or `lstat` of `file`; unlike the sync forms, a missing entry always rejects. */
-function statFile(file: string, follow: boolean): Promise<Stats> {
+function statBigInt(options?: Dynamic): boolean {
+	const value = options?.bigint;
+	if (value === undefined) return false;
+	validateBoolean(value, "options.bigint");
+	return value;
+}
+function statFile(file: string, follow: boolean, options?: Dynamic): Promise<Stats | BigIntStats | undefined> {
+	const bigint = statBigInt(options);
+	const required = options?.throwIfNoEntry;
+	if (required !== undefined) validateBoolean(required, "options.throwIfNoEntry");
 	return submit("stat", file, follow).then(
-		(st: Dynamic) => new Stats(st),
-		(e: unknown) => uvException(e, follow ? "stat" : "lstat", file),
+		(st: Dynamic) => bigint ? new BigIntStats(st) : new Stats(st),
+		(e: unknown) => {
+			if (required === false && e instanceof builtins.FileNotFoundError) return undefined;
+			return uvException(e, follow ? "stat" : "lstat", file);
+		},
 	);
 }
 
-function statAsync(path: PathLike): Promise<Stats> {
-	return statFile(toPath(path), true);
+function statAsync(path: PathLike, options?: Dynamic): Promise<Stats | BigIntStats | undefined> {
+	return statFile(toPath(path), true, options);
 }
 
-function lstatAsync(path: PathLike): Promise<Stats> {
-	return statFile(toPath(path), false);
+function lstatAsync(path: PathLike, options?: Dynamic): Promise<Stats | BigIntStats | undefined> {
+	return statFile(toPath(path), false, options);
 }
 
-function fstatAsync(fd: number): Promise<Stats> {
+function fstatAsync(fd: number, options?: Dynamic): Promise<Stats | BigIntStats> {
 	validateFd(fd);
+	const bigint = statBigInt(options);
 	return submit("stat", fd, true).then(
-		(st: Dynamic) => new Stats(st),
+		(st: Dynamic) => bigint ? new BigIntStats(st) : new Stats(st),
 		(e: unknown) => uvException(e, "fstat"),
 	);
 }
@@ -841,25 +966,33 @@ function mkdirAsync(path: PathLike, options?: Dynamic): Promise<string | undefin
 	const { recursive, permissions } = mkdirOptions(options);
 	const dir = toPath(path);
 	if (!recursive) return submit("mkdir", dir, permissions).catch((e: unknown) => uvException(e, "mkdir", dir));
-	return makeTree(dir, os.path.abspath(dir), permissions);
+	return makeTree(dir, permissions);
 }
 
-/** `mkdirSync(dir, { recursive: true })` of `target`, `dir` made absolute: the first directory created. */
-async function makeTree(dir: string, target: string, permissions: number): Promise<string | undefined> {
-	// Like `os.path.lexists`, any failure to `lstat` an ancestor counts as missing.
-	const missing: string[] = [];
-	for (let current = target; !(await submit("stat", current, false).then(() => true, () => false)); current = os.path.dirname(current)) {
-		missing.push(current);
+/** Retry a missing child after its parent; a racing creator does not count as our first creation. */
+async function makeTree(dir: string, permissions: number): Promise<string | undefined> {
+	const pending = [dir];
+	let first: string | undefined;
+	while (pending.length > 0) {
+		const target = pending.pop()!;
+		try {
+			await submit("mkdir", target, permissions);
+			first ??= target;
+		} catch (e) {
+			if (e instanceof builtins.FileNotFoundError) {
+				const parent = dirname(target);
+				if (target !== "" && parent !== target) {
+					pending.push(target, parent);
+					continue;
+				}
+			} else if (e instanceof builtins.FileExistsError) {
+				const st = await submit("stat", target, true).catch(() => undefined);
+				if (st && (st.st_mode & S_IFMT) === S_IFDIR) continue;
+			}
+			return uvException(e, "mkdir", dir);
+		}
 	}
-	if (missing.length === 0) {
-		const isDirectory = await submit("stat", target, true).then((st: Dynamic) => (st.st_mode & S_IFMT) === S_IFDIR, () => false);
-		if (isDirectory) return undefined;
-		uvException(builtins.OSError(errno.EEXIST, "File exists"), "mkdir", dir);
-	}
-	for (let index = missing.length - 1; index >= 0; index--) {
-		await submit("mkdir", missing[index], permissions).catch((e: unknown) => uvException(e, "mkdir", dir));
-	}
-	return missing[missing.length - 1];
+	return first;
 }
 
 function unlinkAsync(path: PathLike): Promise<void> {
@@ -867,25 +1000,56 @@ function unlinkAsync(path: PathLike): Promise<void> {
 	return submit("unlink", file).catch((e: unknown) => uvException(e, "unlink", file));
 }
 
-function rmdirAsync(path: PathLike): Promise<void> {
+function rmdirAsync(path: PathLike, options?: Dynamic): Promise<void> {
 	const dir = toPath(path);
+	const recursive = options?.recursive;
+	if (recursive !== undefined) validateBoolean(recursive, "options.recursive");
+	if (recursive) return removeTree(dir, options, false);
 	return submit("rmdir", dir).catch((e: unknown) => uvException(e, "rmdir", dir));
 }
 
 function rmAsync(path: PathLike, options?: Dynamic): Promise<void> {
-	const { recursive, force } = optionsOf(options, { recursive: false, force: false });
 	const file = toPath(path);
-	return submit("stat", file, false).then(
-		(st: Dynamic) => {
-			if ((st.st_mode & S_IFMT) !== S_IFDIR) return unlinkAsync(file);
+	if (options !== undefined) validateObject(options, "options");
+	const { recursive, force } = optionsOf(options, { recursive: false, force: false });
+	validateBoolean(recursive, "options.recursive");
+	validateBoolean(force, "options.force");
+	if (recursive) return removeTree(file, options, force);
+	return removeEntry(file, false, force);
+}
+
+async function removeTree(file: string, options: Dynamic, force: boolean): Promise<void> {
+	const maxRetries = options?.maxRetries ?? 0;
+	const retryDelay = options?.retryDelay ?? 100;
+	validateUint32(maxRetries, "options.maxRetries");
+	validateUint32(retryDelay, "options.retryDelay");
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await removeEntry(file, true, force);
+		} catch (e) {
+			if (attempt >= maxRetries || !["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"].includes(e.code)) throw e;
+			await delay(retryDelay * (attempt + 1));
+		}
+	}
+}
+
+async function removeEntry(file: string, recursive: boolean, force: boolean): Promise<void> {
+	let syscall = "lstat";
+	try {
+		const st = await submit("stat", file, false);
+		if ((st.st_mode & S_IFMT) === S_IFDIR) {
 			if (!recursive) throw rmDirectoryError(file);
-			return submit("rmtree", file).catch((e: unknown) => uvException(e, "rm", file));
-		},
-		(e: unknown) => {
-			if (force && e instanceof builtins.FileNotFoundError) return undefined;
-			return uvException(e, "rm", file);
-		},
-	);
+			syscall = "rm";
+			await submit("rmtree", file);
+		} else {
+			syscall = "unlink";
+			await submit("unlink", file);
+		}
+	} catch (e) {
+		if (force && e instanceof builtins.FileNotFoundError) return;
+		if (e.code === "ERR_FS_EISDIR") throw e;
+		uvException(e, syscall, file);
+	}
 }
 
 function renameAsync(oldPath: PathLike, newPath: PathLike): Promise<void> {
@@ -897,8 +1061,8 @@ function renameAsync(oldPath: PathLike, newPath: PathLike): Promise<void> {
 function copyFileAsync(src: PathLike, dest: PathLike, mode = 0): Promise<void> {
 	const from = toPath(src, "src");
 	const to = toPath(dest, "dest");
-	const exclusive = (mode & constants.COPYFILE_EXCL) !== 0;
-	return submit("copyFile", from, to, exclusive).catch((e: unknown) => uvException(e, "copyfile", from, to));
+	validateInt32(mode, "mode", 0, 7);
+	return submit("copyFile", from, to, mode).catch((e: unknown) => uvException(e, "copyfile", from, to));
 }
 
 function realpathAsync(path: PathLike, options: Dynamic, native: boolean): Promise<string | Buffer> {
@@ -916,12 +1080,14 @@ function realpathNativeAsync(path: PathLike, options?: Dynamic): Promise<string 
 
 function accessAsync(path: PathLike, mode = F_OK): Promise<void> {
 	const file = toPath(path);
+	mode ??= F_OK;
+	validateInt32(mode, "mode", 0, 7);
 	return submit("access", file, mode).catch((e: unknown) => uvException(e, "access", file));
 }
 
-function openAsync(path: PathLike, flags?: Dynamic, mode = 0o666): Promise<number> {
+function openAsync(path: PathLike, flags?: Dynamic, mode: number | string = 0o666): Promise<number> {
 	const file = toPath(path);
-	return submit("open", file, flagsOf(flags, "r"), mode).catch((e: unknown) => uvException(e, "open", file));
+	return submit("open", file, flagsOf(flags, "r"), modeOf(mode ?? 0o666) & 0o7777).catch((e: unknown) => uvException(e, "open", file));
 }
 
 function closeAsync(fd: number): Promise<void> {
@@ -993,10 +1159,181 @@ export function exists(path: PathLike, callback: (exists: boolean) => void): voi
 	);
 }
 
+export const {ReadStream, WriteStream} = streamClasses({path: toPath, open: openAsync, close: closeAsync});
+
+export function createReadStream(path: PathLike | null | undefined, options?: Dynamic): Dynamic {
+	return new ReadStream(path, options);
+}
+export function createWriteStream(path: PathLike | null | undefined, options?: Dynamic): Dynamic {
+	return new WriteStream(path, options);
+}
+
+/** The callback API has two success values, unlike Bun's numeric fs.promises.read. */
+export function read(fd: number, ...args: Dynamic[]): void {
+	const cb = args.pop();
+	validateFunction(cb, "cb");
+	fdOps.readResult(fd, ...args).then(
+		({bytesRead, buffer}) => nextTick(cb, null, bytesRead, buffer),
+		(error: unknown) => nextTick(cb, error),
+	);
+}
+Object.defineProperty(read, Symbol.for("nodejs.util.promisify.custom"), {value: promiseForm(fdOps.readResult), configurable: true});
+
+const fileMethods = {readFile: readFileAsync, writeFile: writeFileDataAsync, stat: fstatAsync, readSync, writeSync, closeSync, createReadStream, createWriteStream};
+
+async function openHandle(path: PathLike, flags?: Dynamic, mode: string | number = 0o666): Promise<FileHandle> {
+	return new FileHandle(await openAsync(path, flags, mode), fileMethods);
+}
+
+function readFilePromise(file: FileHandle | PathLike | number, options?: Dynamic): Promise<Dynamic> {
+	return file instanceof FileHandle ? file.readFile(options) : readFileAsync(file, options);
+}
+
+function writeFilePromise(file: FileHandle | PathLike | number, data: Dynamic, options?: Dynamic): Promise<void> {
+	return file instanceof FileHandle ? file.writeFile(data, options) : writeFileDataAsync(file, data, options);
+}
+
+function appendFilePromise(file: FileHandle | PathLike | number, data: Dynamic, options?: Dynamic): Promise<void> {
+	return file instanceof FileHandle ? file.appendFile(data, options) : writeFileDataAsync(file, data, options, "a");
+}
+
+export { Dir };
+
+function chmodPath(op: "chmod" | "lchmod", path: PathLike, mode: number | string): Promise<void> {
+	const file = toPath(path);
+	return submit(op, file, modeOf(mode)).catch((e: unknown) => uvException(e, op, file));
+}
+
+function chmodAsync(path: PathLike, mode: number | string): Promise<void> {
+	return chmodPath("chmod", path, mode);
+}
+
+function lchmodAsync(path: PathLike, mode: number | string): Promise<void> {
+	if (sys.platform !== "darwin") throw methodNotImplemented("lchmod()");
+	return chmodPath("lchmod", path, mode);
+}
+
+function chownPath(op: "chown" | "lchown", path: PathLike, uid: number, gid: number): Promise<void> {
+	const file = toPath(path);
+	return submit(op, file, ownerId(uid, "uid"), ownerId(gid, "gid")).catch((e: unknown) => uvException(e, op, file));
+}
+
+function chownAsync(path: PathLike, uid: number, gid: number): Promise<void> {
+	return chownPath("chown", path, uid, gid);
+}
+
+function lchownAsync(path: PathLike, uid: number, gid: number): Promise<void> {
+	return chownPath("lchown", path, uid, gid);
+}
+
+function linkAsync(existingPath: PathLike, newPath: PathLike): Promise<void> {
+	const source = toPath(existingPath, "oldPath");
+	const dest = toPath(newPath, "newPath");
+	return submit("link", source, dest).catch((e: unknown) => uvException(e, "link", source, dest));
+}
+
+function symlinkAsync(target: PathLike, path: PathLike, type?: string): Promise<void> {
+	const source = toPath(target, "target");
+	const dest = toPath(path);
+	let flags: number;
+	if (type === undefined || type === null) flags = -1; // Windows must inspect the target to infer its type.
+	else if (type === "file") flags = 0;
+	else if (type === "dir") flags = 1;
+	else if (type === "junction") flags = 2;
+	else {
+		const received = typeof type === "string" ? ` Received "${type}"` : "";
+		throw codedError("ERR_INVALID_ARG_VALUE", `Symlink type must be one of "dir", "file", or "junction".${received}`, TypeError);
+	}
+	const linkTarget = sys.platform === "win32" ? source.replace(/\//g, "\\") : source;
+	return submit("symlink", linkTarget, dest, flags).catch((e: unknown) => uvException(e, "symlink", source, dest));
+}
+
+function readlinkAsync(path: PathLike, options?: Dynamic): Promise<string | Buffer> {
+	const file = toPath(path);
+	const encoding = pathEncoding(options);
+	return submit("readlink", file).then(
+		(bytes: Dynamic) => decode(bytes, encoding),
+		(e: unknown) => uvException(e, "readlink", file),
+	);
+}
+
+function truncateAsync(path: PathLike, len = 0): Promise<void> {
+	const file = toPath(path);
+	return submit("truncate", file, lengthOf(len)).catch((e: unknown) => uvException(e, "truncate", file));
+}
+
+function timePath(op: "utimes" | "lutimes", path: PathLike, atime: unknown, mtime: unknown): Promise<void> {
+	const file = toPath(path);
+	return submit(op, file, timestampOf(atime, "atime"), timestampOf(mtime, "mtime")).catch(
+		(e: unknown) => uvException(e, op === "utimes" ? "utime" : "lutime", file),
+	);
+}
+
+function utimesAsync(path: PathLike, atime: unknown, mtime: unknown): Promise<void> {
+	return timePath("utimes", path, atime, mtime);
+}
+
+function lutimesAsync(path: PathLike, atime: unknown, mtime: unknown): Promise<void> {
+	return timePath("lutimes", path, atime, mtime);
+}
+
+const statFsPrototype = Object.defineProperty({}, Symbol.toStringTag, { value: "StatFs", configurable: true });
+const bigintStatFsPrototype = Object.defineProperty({}, Symbol.toStringTag, { value: "BigIntStatFs", configurable: true });
+
+function statfsAsync(path: PathLike, options?: Dynamic): Promise<Dynamic> {
+	const file = toPath(path);
+	const bigint = options?.bigint;
+	if (bigint !== undefined && typeof bigint !== "boolean") {
+		throw codedError("ERR_INVALID_ARG_TYPE", `The "bigint" property must be of type boolean, got ${typeof bigint}`, TypeError);
+	}
+	return submit("statfs", file, bigint === true).then(
+		(result: Dynamic) => Object.setPrototypeOf(result, bigint ? bigintStatFsPrototype : statFsPrototype),
+		(e: unknown) => uvException(e, "statfs", file),
+	);
+}
+
+/** Promise-based filesystem shared by CommonJS, ESM, and the parent module. */
 export const promises = {
-	readFile: promiseForm(readFileAsync),
-	writeFile: promiseForm(writeFileAsync),
-	appendFile: promiseForm(appendFileAsync),
+	...createTraversal({
+		fs: () => promises, toPath, readdirSync, pathEncoding, encodedPath,
+		dirent: (name: string, mode: number, parent: string) => new Dirent(name, direntType(mode), parent),
+	}),
+	open: promiseForm(openHandle),
+	close: promiseForm(closeAsync),
+	read: fdOps.read,
+	readv: fdOps.readv,
+	write: fdOps.write,
+	writev: fdOps.writev,
+	fchmod: fdOps.fchmod,
+	fchown: fdOps.fchown,
+	fdatasync: fdOps.fdatasync,
+	fstat: promiseForm(fstatAsync),
+	fsync: fdOps.fsync,
+	ftruncate: fdOps.ftruncate,
+	futimes: fdOps.futimes,
+	chmod: promiseForm(chmodAsync),
+	chown: promiseForm(chownAsync),
+	lchmod: promiseForm(lchmodAsync),
+	lchown: promiseForm(lchownAsync),
+	link: promiseForm(linkAsync),
+	lutimes: promiseForm(lutimesAsync),
+	readlink: promiseForm(readlinkAsync),
+	statfs: promiseForm(statfsAsync),
+	symlink: promiseForm(symlinkAsync),
+	truncate: promiseForm(truncateAsync),
+	utimes: promiseForm(utimesAsync),
+	watch: (path: PathLike, options?: Dynamic) => watchPath(toPath(path), options),
+	exists: async (path: PathLike): Promise<boolean> => {
+		try {
+			await accessAsync(path);
+			return true;
+		} catch {
+			return false;
+		}
+	},
+	readFile: promiseForm(readFilePromise),
+	writeFile: promiseForm(writeFilePromise),
+	appendFile: promiseForm(appendFilePromise),
 	readdir: promiseForm(readdirAsync),
 	stat: promiseForm(statAsync),
 	lstat: promiseForm(lstatAsync),
@@ -1018,8 +1355,14 @@ export default {
 	R_OK,
 	W_OK,
 	X_OK,
+	Dir,
 	Dirent,
 	Stats,
+	ReadStream,
+	WriteStream,
+	createReadStream,
+	createWriteStream,
+	read,
 	openSync,
 	closeSync,
 	readFileSync,

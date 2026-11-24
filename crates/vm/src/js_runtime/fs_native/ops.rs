@@ -14,9 +14,8 @@
 //!
 //! Behaviour mirrors the synchronous `node:fs` over Python's `posix`, `shutil` and
 //! `posixpath`: descriptors are opened close-on-exec, `EINTR` is retried (PEP 475) and
-//! ignored by `close`; `rmtree` is `shutil.rmtree`'s descriptor-based walk, `copyFile` is
-//! `shutil.copyfile` (`fcopyfile` on Darwin, `copy_file_range`/`sendfile` on Linux, then a
-//! read/write loop). `realpath` canonicalizes the supplied path on the filesystem.
+//! ignored by `close`; `rmtree` is `shutil.rmtree`'s descriptor-based walk. `copyFile` uses
+//! libuv's clone and exclusivity flags. `realpath` canonicalizes the supplied path on the filesystem.
 //! Paths cross as bytes in Python's file system encoding: UTF-8 with `surrogateescape` on
 //! POSIX and `surrogatepass` on Windows (WTF-8), both ways, as `posix`/`nt` do.
 //!
@@ -37,10 +36,19 @@ use objects::{BuiltinType, ErrArg, Exc, Gc, PyResult, Raised, Rt, buffer, bytes,
 
 use crate::js_runtime::{arg, rust_text, type_error};
 
+mod paths;
+use paths::uv_call;
+
+mod fd;
+
 /// One parsed `submit` call: owned values only, no VM references.
 pub(super) enum Request {
+    /// A path-based link, metadata or truncation operation.
+    PathOp(paths::PathOp),
     /// `open(path, flags, mode)`: a new descriptor.
     Open { path: CString, flags: c_int, mode: c_int },
+    /// A borrowed descriptor operation; owned input outlives the submitting VM turn.
+    DescriptorOp(fd::Operation),
     /// `close(fd)`: closes (and so takes) the descriptor.
     Close(c_int),
     /// Full descriptor, bounded range, or one stream pull. A zero offset uses the current position.
@@ -63,9 +71,6 @@ pub(super) enum Request {
     Rmtree(CString),
     /// `rename(from, to)`.
     Rename { from: CString, to: CString },
-    /// `copyFile(from, to, exclusive)`: `shutil.copyfile`, refusing an existing `to` when
-    /// `exclusive` (`COPYFILE_EXCL`).
-    CopyFile { from: CString, to: CString, exclusive: bool },
     /// `realpath(path)`: the canonical absolute path.
     Realpath(CString),
     /// `access(path, mode)`.
@@ -84,6 +89,8 @@ pub(super) enum StatTarget {
 pub(super) enum Output {
     /// No value (`undefined`).
     Unit,
+    /// One read: a Uint8Array that takes ownership of the worker's allocation.
+    Chunk(Vec<u8>),
     /// `open`'s descriptor, closed if the output is dropped before [`materialize`].
     Fd(Descriptor),
     /// `copyBytes`'s transferred byte count.
@@ -92,6 +99,8 @@ pub(super) enum Output {
     Bytes(Vec<u8>),
     /// `stat`'s fields.
     Stat(Stat),
+    /// `statfs` counters, exposed as JS numbers or exact BigInts.
+    StatFs { fields: [u64; 8], bigint: bool },
     /// `readdir`'s sorted `(name, S_IFMT bits)` pairs; the bits are 0 when unknown.
     Entries(Vec<(Vec<u8>, u32)>),
     /// `realpath`'s path.
@@ -158,6 +167,9 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
             flags: int32_arg(rt, at(2), "flags")?,
             mode: int32_arg(rt, at(3), "mode")?,
         },
+        "fdRead" | "fdWrite" | "fdWritev" | "fsync" | "fdatasync" | "ftruncate" | "fchmod" | "fchown" | "futimes" => {
+            Request::DescriptorOp(fd::parse(rt, &op, args)?)
+        }
         "close" => Request::Close(int32_arg(rt, at(1), "fd")?),
         "readAll" => Request::Read { fd: int32_arg(rt, at(1), "fd")?, offset: 0, limit: usize::MAX, once: false },
         "readRange" | "readSome" => {
@@ -189,6 +201,8 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
             };
             Request::Stat { target, follow: bool_arg(rt, at(2), "follow")? }
         }
+        "copyFile" | "chmod" | "lchmod" | "chown" | "lchown" | "link" | "symlink" | "readlink" | "truncate" | "utimes"
+        | "lutimes" | "statfs" => Request::PathOp(paths::parse(rt, &op, args)?),
         "readdir" => Request::Readdir(path_arg(rt, at(1))?),
         "mkdir" => Request::Mkdir {
             path: path_arg(rt, at(1))?,
@@ -200,11 +214,6 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
         "rename" => Request::Rename {
             from: path_arg(rt, at(1))?,
             to: path_arg(rt, at(2))?,
-        },
-        "copyFile" => Request::CopyFile {
-            from: path_arg(rt, at(1))?,
-            to: path_arg(rt, at(2))?,
-            exclusive: bool_arg(rt, at(3), "exclusive")?,
         },
         "realpath" => Request::Realpath(path_arg(rt, at(1))?),
         "access" => Request::Access {
@@ -225,10 +234,26 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
 pub(super) fn materialize(rt: &mut Rt, out: Output) -> PyResult<Value> {
     match out {
         Output::Unit => Ok(Value::UNDEFINED),
+        Output::Chunk(bytes) => crate::js_runtime::buffers::uint8_from_vec(rt, bytes),
         Output::Fd(fd) => Ok(Value::int(i64::from(fd.into_raw())).expect("a descriptor is a small int")),
         Output::Count(count) => int::from_i128(rt, count as i128),
         Output::Bytes(data) => bytes::from_bytes(rt, &data),
         Output::Stat(st) => stat_object(rt, &st),
+        Output::StatFs { fields, bigint } => {
+            let object = dict::new(rt)?;
+            let target = Gc::<Dict>::exact(object).expect("fresh dict");
+            let keys = ["type", "bsize", "frsize", "blocks", "bfree", "bavail", "files", "ffree"];
+            for (key, field) in keys.into_iter().zip(fields) {
+                let value = if bigint {
+                    let integer = int::from_i128(rt, i128::from(field))?;
+                    crate::js_runtime::bigint::from_int(rt, integer)?
+                } else {
+                    Value::from_f64(field as f64)
+                };
+                set(rt, target, key, value)?;
+            }
+            Ok(object)
+        }
         Output::Entries(entries) => {
             let items = list::with_capacity(rt, entries.len())?;
             for (name, mode) in entries {
@@ -409,6 +434,15 @@ impl Request {
 #[cfg(windows)]
 mod windows;
 
+/// Converts an owned filesystem path for APIs that take `std::path::Path` on Windows.
+#[cfg(windows)]
+pub(super) fn windows_path(path: &std::ffi::CStr) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+
+    let wide = windows::wide(path);
+    std::ffi::OsString::from_wide(&wide[..wide.len() - 1]).into()
+}
+
 #[cfg(windows)]
 pub(super) fn dispatch_error(error: io::Error) -> io::Error {
     match error.raw_os_error() {
@@ -507,6 +541,7 @@ mod unix {
                 open_at(libc::AT_FDCWD, &path, flags, mode).map(|fd| Output::Fd(Descriptor(fd.into_raw_fd())))
             }
             Request::Close(fd) => close_raw(fd).map(unit),
+            Request::DescriptorOp(op) => op.execute(),
             Request::Read { fd, offset, limit, once } => {
                 let size = stat_fd(fd)?.st_size;
                 if offset != 0 {
@@ -526,6 +561,7 @@ mod unix {
                 let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
                 stat_at(libc::AT_FDCWD, &path, flags).map(|st| Output::Stat(fields(&st)))
             }
+            Request::PathOp(op) => op.execute(),
             Request::Readdir(path) => read_dir(&path).map(Output::Entries),
             Request::Mkdir { path, mode } => {
                 // SAFETY: `path` is a valid NUL-terminated string.
@@ -538,7 +574,6 @@ mod unix {
                 // SAFETY: both are valid NUL-terminated strings.
                 check(unsafe { libc::rename(from.as_ptr(), to.as_ptr()) }).map(unit)
             }
-            Request::CopyFile { from, to, exclusive } => copy_file(&from, &to, exclusive).map(unit),
             Request::Realpath(path) => std::fs::canonicalize(OsStr::from_bytes(path.as_bytes()))
                 .map(|p| Output::Path(p.into_os_string().into_vec())),
             Request::Access { path, mode } => {
@@ -584,7 +619,7 @@ mod unix {
     }
 
     /// Runs `call` until it does not fail with `EINTR` (PEP 475).
-    fn retry<T: Copy + PartialEq + From<i8>>(mut call: impl FnMut() -> T) -> io::Result<T> {
+    pub(super) fn retry<T: Copy + PartialEq + From<i8>>(mut call: impl FnMut() -> T) -> io::Result<T> {
         loop {
             let result = call();
             if result != T::from(-1) {
@@ -881,180 +916,5 @@ mod unix {
             }
         }
         Ok(())
-    }
-
-    /// The synchronous `copyFileSync`: with `exclusive`, `EEXIST` when `to` exists (`lexists`),
-    /// then `shutil.copyfile(from, to)`.
-    fn copy_file(from: &CStr, to: &CStr, exclusive: bool) -> io::Result<()> {
-        if exclusive && stat_at(libc::AT_FDCWD, to, libc::AT_SYMLINK_NOFOLLOW).is_ok() {
-            return Err(io::Error::from_raw_os_error(libc::EEXIST));
-        }
-        let source_st = stat_at(libc::AT_FDCWD, from, 0);
-        let target_st = stat_at(libc::AT_FDCWD, to, 0);
-        if let (Ok(a), Ok(b)) = (&source_st, &target_st)
-            && same_file(a, b)
-        {
-            return Err(io::Error::other(format!(
-                "{} and {} are the same file",
-                py_repr(from.to_bytes()),
-                py_repr(to.to_bytes())
-            )));
-        }
-        for (path, st) in [(from, &source_st), (to, &target_st)] {
-            if let Ok(st) = st
-                && st.st_mode & libc::S_IFMT == libc::S_IFIFO
-            {
-                return Err(io::Error::other(format!("`{}` is a named pipe", lossy(path.to_bytes()))));
-            }
-        }
-        // `open(from, 'rb')`: `FileIO` refuses a directory after opening it.
-        let source = open_at(libc::AT_FDCWD, from, libc::O_RDONLY, 0)?;
-        if is_dir(&stat_fd(source.as_raw_fd())?) {
-            return Err(io::Error::from_raw_os_error(libc::EISDIR));
-        }
-        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | if exclusive { libc::O_EXCL } else { 0 };
-        let copied = open_at(libc::AT_FDCWD, to, flags, 0o666).and_then(|target| {
-            copy_data(source.as_raw_fd(), target.as_raw_fd())?;
-            close_owned(target)
-        });
-        if let Err(error) = copied {
-            // gh-87405 (Issue 43219): a less confusing error for a missing destination directory.
-            if is_errno(&error, libc::EISDIR) && stat_at(libc::AT_FDCWD, to, 0).is_err() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Directory does not exist: {}", lossy(to.to_bytes())),
-                ));
-            }
-            return Err(error);
-        }
-        close_owned(source)
-    }
-
-    /// `shutil.copyfile`'s data copy on Darwin: `fcopyfile(COPYFILE_DATA)`, falling back to the
-    /// read/write loop on `EINVAL`/`ENOTSUP`.
-    #[cfg(target_os = "macos")]
-    fn copy_data(source: RawFd, target: RawFd) -> io::Result<()> {
-        // SAFETY: both descriptors are open; a null state is allowed.
-        if unsafe { libc::fcopyfile(source, target, core::ptr::null_mut(), libc::COPYFILE_DATA) } >= 0 {
-            return Ok(());
-        }
-        let error = last_error();
-        if is_errno(&error, libc::EINVAL) || is_errno(&error, libc::ENOTSUP) {
-            return copy_loop(source, target);
-        }
-        Err(error)
-    }
-
-    /// `shutil.copyfile`'s data copy on Linux: `copy_file_range`, then `sendfile`, then the
-    /// read/write loop, each giving up only before anything was copied.
-    #[cfg(not(target_os = "macos"))]
-    fn copy_data(source: RawFd, target: RawFd) -> io::Result<()> {
-        // `_determine_linux_fastcopy_blocksize`.
-        let blocksize = stat_fd(source).map_or(1 << 27, |st| usize::try_from(st.st_size).unwrap_or(0).max(1 << 23));
-        if copy_file_range_all(source, target, blocksize)? {
-            return Ok(());
-        }
-        if sendfile_all(source, target, blocksize)? {
-            return Ok(());
-        }
-        copy_loop(source, target)
-    }
-
-    /// Whether the target is still empty at offset 0 (`os.lseek(outfd, 0, SEEK_CUR) == 0`).
-    #[cfg(not(target_os = "macos"))]
-    fn nothing_written(target: RawFd) -> io::Result<bool> {
-        // SAFETY: seeking a descriptor has no memory-safety preconditions.
-        let position = unsafe { libc::lseek(target, 0, libc::SEEK_CUR) };
-        if position == -1 { Err(last_error()) } else { Ok(position == 0) }
-    }
-
-    /// `_fastcopy_copy_file_range`: `Ok(false)` when it gives up before copying anything.
-    #[cfg(not(target_os = "macos"))]
-    fn copy_file_range_all(source: RawFd, target: RawFd, blocksize: usize) -> io::Result<bool> {
-        let mut offset: libc::loff_t = 0;
-        loop {
-            // SAFETY: `offset` is a live `loff_t`; a null source offset uses the file position.
-            let copied = retry(|| unsafe {
-                libc::copy_file_range(source, core::ptr::null_mut(), target, &raw mut offset, blocksize, 0)
-            });
-            match copied {
-                Err(error) => {
-                    if is_errno(&error, libc::ENOSPC) {
-                        return Err(error);
-                    }
-                    if offset == 0 && nothing_written(target)? {
-                        return Ok(false);
-                    }
-                    return Err(error);
-                }
-                Ok(0) if offset == 0 => return Ok(false),
-                Ok(0) => return Ok(true),
-                Ok(_) => {}
-            }
-        }
-    }
-
-    /// `_fastcopy_sendfile`: `Ok(false)` when it gives up before copying anything.
-    #[cfg(not(target_os = "macos"))]
-    fn sendfile_all(source: RawFd, target: RawFd, blocksize: usize) -> io::Result<bool> {
-        let mut offset: libc::off_t = 0;
-        loop {
-            // SAFETY: `offset` is a live `off_t`.
-            let sent = retry(|| unsafe { libc::sendfile(target, source, &raw mut offset, blocksize) });
-            match sent {
-                Err(error) => {
-                    if is_errno(&error, libc::ENOTSOCK) {
-                        return Ok(false);
-                    }
-                    if is_errno(&error, libc::ENOSPC) {
-                        return Err(error);
-                    }
-                    if offset == 0 && nothing_written(target)? {
-                        return Ok(false);
-                    }
-                    return Err(error);
-                }
-                Ok(0) => return Ok(true),
-                Ok(_) => {}
-            }
-        }
-    }
-
-    /// `shutil.copyfileobj`: `COPY_BUFSIZE` reads, each written in full.
-    fn copy_loop(source: RawFd, target: RawFd) -> io::Result<()> {
-        super::copy_buffer(usize::MAX, COPY_BUFSIZE, |ptr, len| read_into(source, ptr, len), |data| write_all(target, data)).map(|_| ())
-    }
-
-    /// The text of a path for a message (`str(path)`; undecodable bytes as U+FFFD).
-    fn lossy(data: &[u8]) -> String {
-        String::from_utf8_lossy(data).into_owned()
-    }
-
-    /// `repr()` of the `surrogateescape`-decoded path, for `SameFileError`'s message: quotes as
-    /// Python picks them, with backslash, quote, control, C1 and surrogate escapes.
-    fn py_repr(data: &[u8]) -> String {
-        let points = code_points(data);
-        let quote = if points.contains(&u32::from('\'')) && !points.contains(&u32::from('"')) { '"' } else { '\'' };
-        let mut out = String::with_capacity(points.len() + 2);
-        out.push(quote);
-        for point in points {
-            match char::from_u32(point) {
-                Some('\\') => out.push_str("\\\\"),
-                Some('\t') => out.push_str("\\t"),
-                Some('\n') => out.push_str("\\n"),
-                Some('\r') => out.push_str("\\r"),
-                Some(c) if c == quote => {
-                    out.push('\\');
-                    out.push(c);
-                }
-                Some(c) if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) => {
-                    out.push_str(&format!("\\x{:02x}", c as u32));
-                }
-                Some(c) => out.push(c),
-                None => out.push_str(&format!("\\u{point:04x}")),
-            }
-        }
-        out.push(quote);
-        out
     }
 }

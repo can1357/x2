@@ -257,6 +257,20 @@ fn watches_files(vm: &mut VmThread, lp: Value) -> PyResult<bool> {
             watched -= 1;
         }
     }
+    // The fs completion readers also cover unreferenced fs.watch subscriptions. Let
+    // the host's is_idle account for the actual requests, not these shared wakeups.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(fd) = super::fs_native::attached_fd(&host::host_value(vm)?, lp) {
+        if container::contains(&mut vm.rt, map, super::int_value(i64::from(fd)))? {
+            watched -= 1;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(backend) = super::fs_native::backend_fd()
+            && container::contains(&mut vm.rt, map, super::int_value(i64::from(backend)))?
+        {
+            watched -= 1;
+        }
+    }
     Ok(watched > 0)
 }
 

@@ -38,9 +38,10 @@ const isWindows = sys.platform === "win32";
 const isMacOS = sys.platform === "darwin";
 
 /** Marker for a `**` path portion. */
-const GLOBSTAR = { globstar: true };
+export const GLOBSTAR = { globstar: true };
 
 type Part = string | RegExp | typeof GLOBSTAR | false;
+export type GlobPattern = Part[];
 
 // ---------------------------------------------------------------------------------------
 // balanced-match / brace-expansion
@@ -705,7 +706,8 @@ function matchOne(file: string[], pattern: Part[], windows: boolean): boolean {
 
 const globMagic = /[?*]|[+@!]\(.*?\)|\[|\]/;
 
-function compilePattern(pattern: string, windows: boolean, nocase: boolean): Part[][] {
+export function compileGlob(pattern: string, windows = isWindows, nocase = isMacOS || isWindows): GlobPattern[] {
+	pattern = pattern.replace(/\\/g, "/");
 	const globSet: string[] = [];
 	const expanded = /\{(?:(?!\{).)*\}/.test(pattern) ? braceExpandAll(pattern) : [pattern];
 	for (const g of expanded) if (!globSet.includes(g)) globSet.push(g);
@@ -731,20 +733,21 @@ function compilePattern(pattern: string, windows: boolean, nocase: boolean): Par
 	return set;
 }
 
+/** Match a candidate against previously compiled alternatives (including globstar sections). */
+export function matchCompiledGlob(path: string, patterns: GlobPattern[], windows = isWindows): boolean {
+	const ff = slashSplit(windows ? path.split("\\").join("/") : path, windows);
+	for (const compiled of patterns) {
+		if (matchOne(ff.slice(), compiled.slice(), windows)) return true;
+	}
+	return false;
+}
+
 /** Node's `matchGlobPattern(path, pattern, windows)`. */
 export function matchGlobPattern(path: unknown, pattern: unknown, windows = isWindows): boolean {
 	validateString(path, "path");
 	validateString(pattern, "pattern");
-	const nocase = isMacOS || isWindows;
-	const glob = (pattern as string).replace(/\\/g, "/");
-	if (!glob) return path === "";
-	let f = path as string;
-	if (windows) f = f.split("\\").join("/");
-	const ff = slashSplit(f, windows);
-	for (const compiled of compilePattern(glob, windows, nocase)) {
-		if (matchOne(ff.slice(), compiled.slice(), windows)) return true;
-	}
-	return false;
+	if (!pattern) return path === "";
+	return matchCompiledGlob(path, compileGlob(pattern, windows), windows);
 }
 
 export default { matchGlobPattern };

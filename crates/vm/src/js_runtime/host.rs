@@ -647,7 +647,7 @@ fn run_io(_: &mut VmThread, _: Value) -> PyResult<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 /// Calls the I/O callback `callback(argument)` as a macrotask: an error it throws is
 /// uncaught, and a checkpoint follows.
 ///
@@ -698,7 +698,7 @@ pub(crate) fn is_idle(vm: &VmThread) -> bool {
     existing(vm).is_none_or(|hv| {
         let h = host_ref(&hv);
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        if super::fs_native::has_pending(&hv) {
+        if super::fs_native::is_referenced(&hv) {
             return false;
         }
         h.refs.get() == 0

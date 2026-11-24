@@ -630,6 +630,47 @@ setTimeout(() => process.exit(12), 10);
     assert_eq!(output.status.code(), Some(12), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+#[cfg(unix)]
+#[test]
+fn node_fs_promises_preserve_descriptor_offsets_and_copy_symlinks() {
+    let scratch = Scratch::new("fs_promises");
+    let script = scratch.write(
+        "files.mjs",
+        r#"
+import files, { open, cp, symlink, readlink } from "fs/promises";
+import { promises } from "node:fs";
+import assert from "node:assert/strict";
+
+assert.equal(files, promises);
+assert.equal(require("node:fs/promises"), files);
+await files.mkdir("src");
+const handle = await open("src/file", "wx+");
+try {
+    await files.writeFile(handle, ["abc", Buffer.from("def")]);
+    const view = Buffer.alloc(4, 0x2d);
+    const { bytesRead, buffer } = await handle.read(view, 1, 2, 0);
+    assert.equal(buffer, view);
+    assert.equal(bytesRead, 2);
+    assert.equal(view.toString(), "-ab-");
+    await handle.write("!");
+    assert.equal((await handle.stat({ bigint: true })).size, 7n);
+} finally {
+    await handle.close();
+}
+await assert.rejects(() => handle.readFile(), { code: "EBADF" });
+await symlink("file", "src/link");
+await cp("src", "dst", { recursive: true, verbatimSymlinks: true });
+assert.equal(await readlink("dst/link"), "file");
+assert.equal(await files.readFile("dst/link", "utf8"), "abcdef!");
+await assert.rejects(() => cp("src", "src/nested", { recursive: true }));
+assert.equal(await files.exists("src/nested"), false);
+console.log("ok");
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &script);
+    assert_eq!(stdout, "ok\n");
+}
+
 #[test]
 fn typed_arrays_and_python_memoryviews_share_storage() {
     let s = Scratch::new("ts_buffers");

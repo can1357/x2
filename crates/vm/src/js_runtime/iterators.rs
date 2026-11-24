@@ -101,6 +101,12 @@ fn install_prototypes(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     let asynchronous = install_proto(&mut vm.rt, true, &ASYNC_DISPOSE, &ASYNC_ITERATOR_SELF)?;
     let async_generator = super::properties::create(&mut vm.rt, asynchronous)?;
     vm.set_state(&ASYNC_GENERATOR_PROTO, async_generator);
+    let storage = Gc::<Dict>::downcast(async_generator).expect("new async generator prototype");
+    for def in asyncfn::GENERATOR_PROTO_METHODS {
+        let key = name(&mut vm.rt, def.name)?;
+        let method = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
+        super::properties::install_data(&mut vm.rt, storage, key, method, BUILTIN)?;
+    }
     let sync_generator = vm.state(&super::JS_GENERATOR_PROTO_KEY);
     super::properties::set_prototype(
         &mut vm.rt,
