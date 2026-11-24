@@ -56,10 +56,14 @@ CPU in 1000 ms of wall time, and never delivered the callback.
    `UV_DISCONNECT` so hang-ups are reported as before, and level-triggered as `uv_poll` is. Poll
    callbacks only note the report in a shared sink; `reactor::dispatch` runs the JS callbacks
    after the turn, each a macrotask followed by a checkpoint.
-7. **Child exits keep the reactor's poller.** libuv has no exit watch for a child it did not
-   spawn, so `Reactor` keeps the private `Poller` (kqueue `EVFILT_PROC`/`NOTE_EXIT`, Linux
-   pidfd, helper-thread fallback) and watches its queue descriptor with one more `uv_poll_t`;
-   `dispatch` reads it without blocking when that descriptor is reported.
+7. **Processes, sockets and ports are libuv handles.** Children are `uv_spawn`ed
+   (`spawn_native`): stdio and IPC pipes are `uv_pipe_t`s, the exit arrives through the
+   process's own exit callback, and `spawnSync` runs `uv_spawn` on a private loop to completion
+   (no JS runs while it waits). `node:net` streams are `uv_tcp_t`/`uv_pipe_t` with
+   `uv_read_start`/`uv_write`/`uv_shutdown` (`net_native`). A worker port's wake-up is a
+   `uv_async_t` watch (`reactor::watch_signal`). The reactor keeps only descriptor watches
+   (`uv_poll_t`, for terminals, raw descriptors and inherited channels) and async watches; the
+   private kqueue/pidfd poller is gone.
 8. **Filesystem requests use the host's loop** (`fs_native/pool.rs`): `uv_queue_work` on the
    requesting thread's loop, results published from libuv's completion callback and drained at
    the next checkpoint. macOS loses its GCD dispatch and Linux its process-wide loop; the
@@ -81,8 +85,11 @@ CPU in 1000 ms of wall time, and never delivered the callback.
   (poll handles, the wake handle) are unreferenced, so they never keep a program running.
 - libuv's pool is shared by filesystem work and Node-API async work, sized by
   `UV_THREADPOOL_SIZE` as in Node, and a request blocked in a syscall holds one of its threads.
-- Windows gains the loop (filesystem work, Node-API, host waits). Descriptor watches and
-  `spawnSync`'s private poller stay macOS/Linux: `uv_poll` on Windows takes sockets only, and
-  `reactor`, `spawn_native` and `node/net` are unix-only. A live loop under a Windows asyncio
-  loop is polled (1 ms) instead of awaited, because there is no descriptor for the loop to
-  register as a reader.
+- Every host module builds on every platform: `reactor`, `spawn_native`, `net_native`,
+  `node/net` and `worker` have no platform gate. On Windows `uv_poll` takes sockets only, so a
+  descriptor watch there must be a socket, and pseudo-terminals stay Unix (`openpty`). A live
+  loop under a Windows asyncio loop is polled (1 ms) instead of awaited, because there is no
+  descriptor for the loop to register as a reader.
+- libuv reaps children itself and reports no resource usage, so `resourceUsage` of a spawned
+  child reads zeros; a `TIOCSCTTY` controlling terminal is no longer set for pty children
+  (`UV_PROCESS_DETACHED` only starts a session).
