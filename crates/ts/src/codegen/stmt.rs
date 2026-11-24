@@ -945,7 +945,7 @@ impl<'a> Cx<'a> {
                 update,
                 body,
                 span,
-            } => self.for_loop(init.as_ref(), test.as_ref(), update.as_ref(), body, *span, labels),
+            } => self.for_loop(init.as_ref(), *test, *update, body, *span, labels),
             Stmt::ForIn {
                 left, right, body, span,
             } => self.for_each(left, right, body, *span, true, labels),

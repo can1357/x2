@@ -444,7 +444,7 @@ impl<'a> Parser<'a> {
                 return self.parse_for_each(start, is_await, ForEachLeft::Pattern(target));
             }
             self.check_cover_init(cover_len)?;
-            init = Some(ForInit::Expr(expr));
+            init = Some(ForInit::Expr(node(self.arena, expr)));
         }
         if is_await {
             return Err(self.error_here("`for await` requires an `of` loop"));
@@ -465,8 +465,8 @@ impl<'a> Parser<'a> {
         let body = self.parse_loop_body()?;
         Ok(Stmt::For {
             init,
-            test,
-            update,
+            test: test.map(|expr| node(self.arena, expr)),
+            update: update.map(|expr| node(self.arena, expr)),
             body: node(self.arena, body),
             span: self.finish(start),
         })
@@ -484,7 +484,7 @@ impl<'a> Parser<'a> {
             let body = self.parse_loop_body()?;
             return Ok(Stmt::ForIn {
                 left,
-                right,
+                right: node(self.arena, right),
                 body: node(self.arena, body),
                 span: self.finish(start),
             });
@@ -496,7 +496,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::ForOf {
             is_await,
             left,
-            right,
+            right: node(self.arena, right),
             body: node(self.arena, body),
             span: self.finish(start),
         })

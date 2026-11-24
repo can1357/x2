@@ -264,9 +264,9 @@ pub enum Stmt<'a> {
         /// The initializer clause.
         init: Option<ForInit<'a>>,
         /// The condition; `None` loops forever.
-        test: Option<Expr<'a>>,
+        test: Option<&'a Expr<'a>>,
         /// The update expression, run after each iteration and `continue`.
-        update: Option<Expr<'a>>,
+        update: Option<&'a Expr<'a>>,
         /// The loop body.
         body: &'a Stmt<'a>,
         /// The whole statement.
@@ -278,7 +278,7 @@ pub enum Stmt<'a> {
         /// The binding or target receiving each key.
         left: ForEachLeft<'a>,
         /// The object whose keys are enumerated.
-        right: Expr<'a>,
+        right: &'a Expr<'a>,
         /// The loop body.
         body: &'a Stmt<'a>,
         /// The whole statement.
@@ -291,7 +291,7 @@ pub enum Stmt<'a> {
         /// The binding or target receiving each value.
         left: ForEachLeft<'a>,
         /// The iterable.
-        right: Expr<'a>,
+        right: &'a Expr<'a>,
         /// The loop body.
         body: &'a Stmt<'a>,
         /// The whole statement.
@@ -336,7 +336,7 @@ pub enum ForInit<'a> {
         span: Span,
     },
     /// `for (i = 0; …)`: an expression evaluated once.
-    Expr(Expr<'a>),
+    Expr(&'a Expr<'a>),
 }
 
 /// What receives each key or value in `for…in` / `for…of`.
@@ -866,7 +866,7 @@ pub enum Expr<'a> {
         /// `right` and stores when `left`'s current value calls for it).
         op: AssignOp,
         /// The target. Only [`AssignOp::Assign`] allows [`AssignTarget::Pattern`].
-        left: AssignTarget<'a>,
+        left: &'a AssignTarget<'a>,
         /// The value.
         right: &'a Expr<'a>,
         /// The whole expression.
@@ -911,7 +911,7 @@ pub enum Expr<'a> {
         span: Span,
     },
     /// A function expression.
-    FuncExpr(FuncExpr<'a>),
+    FuncExpr(&'a FuncExpr<'a>),
     /// `(params) => body` / `async (params) => body`.
     ///
     /// Arrows have no own `this`, `arguments`, `super` or `new.target`: they resolve

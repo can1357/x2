@@ -103,9 +103,9 @@ pub fn compile_function(params: &str, body: &str) -> Result<EvalCode, CompileErr
     let mut program = function_expression(&source, &arena)?;
     if let [Stmt::Expr(Expr::FuncExpr(func), span)] = program.body {
         // `anonymous` is the function's name, not a binding its body sees.
-        let mut func = *func;
+        let mut func = **func;
         func.name = None;
-        program.body = arena.alloc_slice_copy(&[Stmt::Expr(Expr::FuncExpr(func), *span)]);
+        program.body = arena.alloc_slice_copy(&[Stmt::Expr(Expr::FuncExpr(arena.alloc(func)), *span)]);
     }
     let mut code = compile_program(program, &source, &arena, GLOBAL_ENVIRONMENT, false, None)?;
     if let Some(function) = code.unit.children.first_mut() {
@@ -239,7 +239,7 @@ impl<'a> Completion<'a> {
         let target = self.span(at);
         Expr::Assign {
             op: AssignOp::Assign,
-            left: AssignTarget::Ident(COMPLETION, target),
+            left: self.arena.alloc(AssignTarget::Ident(COMPLETION, target)),
             right: self.arena.alloc(value),
             span: self.span(at),
         }
