@@ -229,6 +229,9 @@ impl ThreadState {
     /// Interrupts this block's blocking wait with a pending signal.
     pub fn wake_signal(&self) {
         gil::wake_signal(&self.wake);
+        // A JS host on the main thread waits on the default libuv loop, not on its word.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::js_runtime::event_loop::wake_for_signal();
     }
 
     /// The C API's optional thread-local companion.

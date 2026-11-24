@@ -23,6 +23,7 @@
 use core::ffi::c_int;
 use core::ptr::{NonNull, null_mut};
 use std::io;
+#[cfg(unix)]
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -100,24 +101,101 @@ impl Loop {
         unsafe { uv::uv_loop_alive(self.raw.as_ptr()) != 0 }
     }
 
-    /// The descriptor that becomes readable when the loop has events.
+    /// The descriptor that becomes readable when the loop has events (macOS and Linux;
+    /// Windows has none: the loop is an I/O completion port, waited on by [`wait`]).
+    #[cfg(unix)]
     pub(in crate::js_runtime) fn backend_fd(self) -> RawFd {
         // SAFETY: the owner thread's live loop.
         unsafe { uv::uv_backend_fd(self.raw.as_ptr()) }
     }
+
+    /// What [`wait`] blocks on for this loop.
+    pub(in crate::js_runtime) fn backend(self) -> Backend {
+        #[cfg(unix)]
+        return Backend(self.backend_fd());
+        // SAFETY: the owner thread's live loop; `iocp` is the completion port it waits on
+        // (`uv/win.h`'s `UV_LOOP_PRIVATE_FIELDS`).
+        #[cfg(windows)]
+        return Backend(unsafe { (*self.raw.as_ptr()).iocp });
+    }
 }
 
-/// Blocks until `fd`, a loop's [`Loop::backend_fd`], is readable or `timeout_ms` passed (`-1`:
-/// no limit). Called with the GIL released; it reads no event.
+/// The kernel object a loop waits on: its backend descriptor, or its completion port on
+/// Windows. It reaches nothing of the loop itself, so the owner hands it to its GIL-released
+/// [`wait`]; the loop outlives that wait.
+#[derive(Clone, Copy)]
+pub(in crate::js_runtime) struct Backend(#[cfg(unix)] RawFd, #[cfg(windows)] *mut core::ffi::c_void);
+
+// SAFETY: a completion port handle is usable from any thread, and only the waiting owner
+// thread uses this one.
+#[cfg(windows)]
+unsafe impl Send for Backend {}
+
+/// Blocks until the loop has events or `timeout_ms` passed (`-1`: no limit), reading no event:
+/// called with the GIL released, so the next [`Loop::run`] finds them all.
 ///
 /// # Errors
-/// `poll`'s, `Interrupted` when a signal arrived.
-pub(in crate::js_runtime) fn wait(fd: RawFd, timeout_ms: i32) -> io::Result<()> {
-    let mut descriptor = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one live record; the loop owning `fd` outlives the wait.
+/// The wait's, `Interrupted` when a signal arrived.
+#[cfg(unix)]
+pub(in crate::js_runtime) fn wait(backend: Backend, timeout_ms: i32) -> io::Result<()> {
+    let mut descriptor = libc::pollfd { fd: backend.0, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one live record; the loop owning the descriptor outlives the wait.
     if unsafe { libc::poll(&raw mut descriptor, 1, timeout_ms) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+/// [`wait`] on Windows: a completion port has no descriptor to select on, so take one
+/// completion packet (everything libuv waits for arrives there, `uv_async_send` included) with
+/// the loop's own port and put it straight back, leaving the loop as the wait found it.
+///
+/// # Errors
+/// The completion call's.
+#[cfg(windows)]
+pub(in crate::js_runtime) fn wait(backend: Backend, timeout_ms: i32) -> io::Result<()> {
+    /// No limit.
+    const INFINITE: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetQueuedCompletionStatus(
+            port: *mut core::ffi::c_void,
+            transferred: *mut u32,
+            key: *mut usize,
+            overlapped: *mut *mut core::ffi::c_void,
+            milliseconds: u32,
+        ) -> i32;
+        fn PostQueuedCompletionStatus(
+            port: *mut core::ffi::c_void,
+            transferred: u32,
+            key: usize,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let port = backend.0;
+    if port.is_null() {
+        return Err(io::Error::other("the libuv loop has no completion port"));
+    }
+    let milliseconds = if timeout_ms < 0 { INFINITE } else { timeout_ms as u32 };
+    let mut transferred = 0u32;
+    let mut key = 0usize;
+    let mut overlapped = null_mut();
+    // SAFETY: a live port and out-records; the packet is put back below on success.
+    let got = unsafe {
+        GetQueuedCompletionStatus(port, &raw mut transferred, &raw mut key, &raw mut overlapped, milliseconds)
+    };
+    if got == 0 {
+        let error = io::Error::last_os_error();
+        // A timeout leaves no packet to put back.
+        return match error.kind() {
+            io::ErrorKind::TimedOut => Ok(()),
+            _ => Err(error),
+        };
+    }
+    // SAFETY: the packet taken above; the sender's context stays valid until the next turn
+    // consumes it. Content is identical to what the wait took, except a null context, which
+    // means a wake-up packet that carries nothing.
+    unsafe { PostQueuedCompletionStatus(port, transferred, key, overlapped) };
     Ok(())
 }
 

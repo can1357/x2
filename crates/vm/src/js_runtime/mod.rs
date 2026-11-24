@@ -66,7 +66,7 @@ mod promise;
 mod properties;
 pub(crate) mod proxy;
 mod regexp;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod event_loop;
 mod remote;
 mod protos;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -75,9 +75,10 @@ mod reactor;
 mod net_native;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spawn_native;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod color;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod js_error;
+mod native_entry;
+mod runtime_native;
 mod wyhash;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod worker;
@@ -227,8 +228,9 @@ pub const PROTO_FIELD: u32 = 0;
 /// The thrown-value field of a `JsThrownValue`.
 const THROWN_FIELD: u32 = 0;
 
-/// Whether a Linux filesystem syscall may still be blocked after interpreter shutdown.
-#[cfg(target_os = "linux")]
+/// Whether a filesystem syscall may still be blocked on libuv's pool after interpreter
+/// shutdown (libuv joins its pool at process exit).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn filesystem_work_in_flight() -> bool {
     fs_native::has_in_flight()
 }
@@ -1584,9 +1586,8 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:worker" {
         return worker::module(vm_of(rt));
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:runtime" {
-        return spawn_native::runtime_module(vm_of(rt));
+        return runtime_native::runtime_module(vm_of(rt));
     }
     #[cfg(target_os = "emscripten")]
     if matches!(

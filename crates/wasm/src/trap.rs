@@ -215,12 +215,6 @@ mod win32 {
     }
 }
 
-/// The lowest address of the calling thread's stack, if the system reports it.
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-const fn query_stack_low() -> Option<usize> {
-    None
-}
-
 /// The lowest address of the calling thread's stack (cached), or 1 if the system does not
 /// report it.
 fn thread_stack_low() -> usize {

@@ -27,7 +27,9 @@ use crate::function::Function;
 use crate::registry::StateKey;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use super::remote::{LoopDriver, Remote, RemoteTask, hold_work, release_work, remote, set_loop_driver};
+pub use super::event_loop::uv_loop;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use super::remote::{Remote, RemoteTask, hold_work, release_work, remote};
 
 /// The functions made by `napi_create_function`, weakly mapped to their records.
 static FUNCTIONS: StateKey = StateKey::new("js.napi.functions");

@@ -249,27 +249,13 @@ fn watches_files(vm: &mut VmThread, lp: Value) -> PyResult<bool> {
             watched -= 1;
         }
     }
-    // The host reactor's queue (ADR 0185): its referenced watches count through `is_idle`.
+    // The host's libuv loop (ADR 0202): what is referenced on it (watches, filesystem
+    // requests, Node-API handles) counts through `is_idle`, not this shared wakeup.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(fd) = super::reactor::attached_fd(&host::host_value(vm)?) {
-        let fd = super::int_value(i64::from(fd));
-        if container::contains(&mut vm.rt, map, fd)? {
-            watched -= 1;
-        }
-    }
-    // The fs completion readers also cover unreferenced fs.watch subscriptions. Let
-    // the host's is_idle account for the actual requests, not these shared wakeups.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(fd) = super::fs_native::attached_fd(&host::host_value(vm)?, lp) {
-        if container::contains(&mut vm.rt, map, super::int_value(i64::from(fd)))? {
-            watched -= 1;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(backend) = super::fs_native::backend_fd()
-            && container::contains(&mut vm.rt, map, super::int_value(i64::from(backend)))?
-        {
-            watched -= 1;
-        }
+    if let Some(fd) = host::io_reader_of(&host::host_value(vm)?, lp)
+        && container::contains(&mut vm.rt, map, super::int_value(i64::from(fd)))?
+    {
+        watched -= 1;
     }
     Ok(watched > 0)
 }

@@ -48,7 +48,7 @@ pub(super) const ERROR: i32 = 8;
 /// The token's process exited (never combined with the bits above).
 pub(super) const EXITED: i32 = 16;
 
-/// The token of the wake-up event; watches count from 1.
+/// The token of a poller's own event (Linux's helper-thread eventfd); watches count from 1.
 const WAKE: u64 = 0;
 
 /// How a child ended, with its resource usage (`wait4`).
@@ -233,7 +233,6 @@ impl Poller {
             let queue = unsafe { OwnedFd::from_raw_fd(fd) };
             // SAFETY: setting a flag on an owned descriptor.
             unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-            kevent_change(fd, WAKE as usize, libc::EVFILT_USER, libc::EV_ADD | libc::EV_CLEAR, 0, WAKE)?;
             Ok(Self { queue })
         }
         #[cfg(target_os = "linux")]
@@ -468,9 +467,6 @@ impl Poller {
         #[cfg(target_os = "macos")]
         for event in raw.items() {
             let token = event.udata as usize as u64;
-            if token == WAKE && event.filter == libc::EVFILT_USER {
-                continue;
-            }
             let eof = if event.flags & libc::EV_EOF != 0 { HANGUP } else { 0 };
             let error = if event.flags & libc::EV_ERROR != 0 { ERROR } else { 0 };
             match event.filter {

@@ -3,8 +3,8 @@
 //!
 //! Every JS thread that loads an addon has a libuv loop: the default loop on the main
 //! thread, as `uv_default_loop()` and `napi_get_uv_event_loop` return in Node, a loop of its
-//! own on other threads. The JS host drives it (`napi_api::LoopDriver`): its backend
-//! descriptor joins the host's poll, its next timer bounds the host's wait, its live handles
+//! own on other threads. It is the JS host's own loop (`napi_api::uv_loop`, ADR 0202), on
+//! which all of the thread's I/O runs: its next timer bounds the host's wait, its live handles
 //! keep the program running, and it runs without blocking once per host turn. Async work is
 //! `uv_queue_work` on that loop (libuv's pool, sized by `UV_THREADPOOL_SIZE`), and each
 //! thread-safe function is a `uv_async_t` on it, as in Node's `node_api.cc`, so referencing,
@@ -13,17 +13,15 @@
 use core::ffi::{c_int, c_void};
 use core::ptr::{self, null_mut};
 use std::collections::VecDeque;
-use std::os::fd::RawFd;
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
 
 use abi::{RootRange, Value};
 use libuv_sys2 as uv;
 use objects::PyResult;
 use vm::VmThread;
-use vm::js_runtime::napi_api::{self, LoopDriver};
+use vm::js_runtime::napi_api;
 
-use crate::env::{Env, NapiThread, call_into_module, check_arg, get_env, env_not_in_gc, existing_thread, js, napi_env, napi_finalize, napi_status, napi_value, thread_state};
+use crate::env::{Env, NapiThread, call_into_module, check_arg, get_env, env_not_in_gc, js, napi_env, napi_finalize, napi_status, napi_value, thread_state};
 use crate::lifetime::Finalizer;
 use crate::status;
 
@@ -51,112 +49,22 @@ pub(crate) fn post_local(env: &Env, task: SendBox) -> PyResult<()> {
 /// The loop state of a thread.
 #[derive(Default)]
 pub(crate) struct ThreadWork {
-    /// The thread's loop, null until first used.
+    /// The thread's loop (the host's), null until first used.
     loop_: Option<ptr::NonNull<uv::uv_loop_t>>,
-    /// Whether `loop_` is owned (a worker thread's) rather than libuv's default loop.
-    owned: bool,
     /// Thread-safe functions not yet finalized.
     tsfns: Vec<*mut Tsfn>,
     /// Calls from JS into C currently on the stack (callback scopes close at depth 0).
     pub(crate) depth: usize,
 }
 
-/// This thread's libuv loop, made (and handed to the host to drive) on first use.
+/// This thread's libuv loop: the JS host's (ADR 0202), the default loop on x2's main thread.
 pub(crate) fn thread_loop(thread: &mut NapiThread) -> PyResult<*mut uv::uv_loop_t> {
     if let Some(loop_) = thread.work.loop_ {
         return Ok(loop_.as_ptr());
     }
-    let vm = thread.vm();
-    let (loop_, owned) = if vm.is_main_thread() {
-        // SAFETY: libuv's process-wide default loop.
-        (unsafe { uv::uv_default_loop() }, false)
-    } else {
-        let raw = Box::into_raw(Box::<uv::uv_loop_t>::new_uninit()).cast::<uv::uv_loop_t>();
-        // SAFETY: writable storage for a loop that never moves.
-        if unsafe { uv::uv_loop_init(raw) } < 0 {
-            return Err(vm.rt.raise(objects::Exc::OSError, "uv_loop_init failed"));
-        }
-        (raw, true)
-    };
-    let Some(loop_) = ptr::NonNull::new(loop_) else {
-        return Err(vm.rt.raise(objects::Exc::OSError, "libuv has no default loop"));
-    };
-    thread.work.loop_ = Some(loop_);
-    thread.work.owned = owned;
-    napi_api::set_loop_driver(vm, &DRIVER)?;
-    Ok(loop_.as_ptr())
-}
-
-/// The calling thread's loop, if it has one.
-fn current_loop() -> Option<*mut uv::uv_loop_t> {
-    existing_thread().and_then(|thread| thread.work.loop_).map(ptr::NonNull::as_ptr)
-}
-
-static DRIVER: LoopDriver = LoopDriver {
-    fd: || current_loop().map_or(-1, |loop_| {
-        // SAFETY: the thread's live loop.
-        unsafe { uv::uv_backend_fd(loop_) as RawFd }
-    }),
-    // SAFETY: current_loop returns the calling thread's initialized loop.
-    timeout: || unsafe { backend_timeout(current_loop()?) },
-    alive: || current_loop().is_some_and(|loop_| {
-        // SAFETY: as above.
-        unsafe { uv::uv_loop_alive(loop_) != 0 }
-    }),
-    run: run_loop,
-};
-
-/// libuv returns zero both for runnable work and for a loop that `uv_run` would
-/// immediately leave. Only the former is a deadline for the embedding JS host.
-///
-/// # Safety
-/// `loop_` is initialized and owned by the calling thread.
-unsafe fn backend_timeout(loop_: *mut uv::uv_loop_t) -> Option<Duration> {
-    // SAFETY: caller owns the live loop throughout the queries.
-    let millis = unsafe {
-        if uv::uv_loop_alive(loop_) == 0 {
-            return None;
-        }
-        uv::uv_update_time(loop_);
-        uv::uv_backend_timeout(loop_)
-    };
-    u64::try_from(millis).ok().map(Duration::from_millis)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Duration, backend_timeout, uv};
-
-    #[test]
-    fn inactive_loop_has_no_host_deadline_but_closing_handles_do() {
-        let mut timer = Box::<uv::uv_timer_t>::new_uninit();
-        // SAFETY: this test owns the loop and keeps the initialized timer's storage
-        // alive through its close callback phase. No other thread accesses the loop.
-        unsafe {
-            let loop_ = uv::uv_loop_new();
-            assert!(!loop_.is_null());
-            assert_eq!(backend_timeout(loop_), None);
-            assert_eq!(uv::uv_timer_init(loop_, timer.as_mut_ptr()), 0);
-            uv::uv_close(timer.as_mut_ptr().cast(), None);
-            assert_eq!(backend_timeout(loop_), Some(Duration::ZERO));
-            uv::uv_run(loop_, uv::uv_run_mode_UV_RUN_NOWAIT);
-            assert_eq!(backend_timeout(loop_), None);
-            uv::uv_loop_delete(loop_);
-        }
-    }
-}
-
-/// One non-blocking turn of the thread's loop, in a handle scope.
-fn run_loop(vm: &mut VmThread) -> PyResult<()> {
-    let Some(loop_) = current_loop() else { return Ok(()) };
-    let thread = thread_state(vm);
-    let depth = thread.handles.open(&mut vm.rt, false);
-    // SAFETY: the thread's live loop, run on its thread, never re-entered (the host guards).
-    unsafe { uv::uv_run(loop_, uv::uv_run_mode_UV_RUN_NOWAIT) };
-    while thread.handles.depth() >= depth {
-        thread.handles.close();
-    }
-    Ok(())
+    let loop_ = napi_api::uv_loop(thread.vm())?;
+    thread.work.loop_ = ptr::NonNull::new(loop_);
+    Ok(loop_)
 }
 
 /// Runs the loop (blocking for its events) until `done` or nothing is left to wait for.
@@ -179,22 +87,6 @@ pub(crate) fn drain_until(thread: &mut NapiThread, done: impl Fn(&NapiThread) ->
         unsafe { uv::uv_run(loop_.as_ptr(), uv::uv_run_mode_UV_RUN_ONCE) };
         while thread.handles.depth() >= depth {
             thread.handles.close();
-        }
-    }
-}
-
-/// Closes an owned loop at teardown (the default loop stays, as Node leaves it).
-pub(crate) fn close_loop(thread: &mut NapiThread) {
-    if let Some(loop_) = thread.work.loop_.take()
-        && thread.work.owned
-    {
-        // SAFETY: the thread's own loop; closing fails (and the loop leaks) while handles
-        // remain, which libuv reports and nothing then touches.
-        unsafe {
-            uv::uv_run(loop_.as_ptr(), uv::uv_run_mode_UV_RUN_NOWAIT);
-            if uv::uv_loop_close(loop_.as_ptr()) == 0 {
-                drop(Box::from_raw(loop_.as_ptr()));
-            }
         }
     }
 }

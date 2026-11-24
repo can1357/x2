@@ -42,6 +42,7 @@ use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags
 use super::buffers::{self, MovedBuffer, SharedStore};
 use super::fs_native::{Descriptor, handle::Owner as FileOwner};
 use super::structured_clone::{data_clone_error, file_owner, restore_file};
+use super::event_loop::Waker;
 use super::{JS_ERROR_TYPE, add_natives, arg, host, int_value, library, reactor, rust_text, throw, type_error, type_rt, vm_of};
 use crate::VmThread;
 use crate::registry::{StateKey, TypeKey};
@@ -239,9 +240,9 @@ struct Channel {
     exit_code: AtomicI32,
     /// `terminate` was called.
     stop: Arc<AtomicBool>,
-    /// The poll word of the thread running the worker (null when none runs it).
-    /// Also the reactor wake fd once the worker installed its first watch.
-    poll: Mutex<(usize, RawFd)>,
+    /// The poll word of the thread running the worker (null when none runs it), and the
+    /// waker of its libuv loop once its host has one.
+    poll: Mutex<(usize, Option<Arc<Waker>>)>,
 }
 
 impl Channel {
@@ -253,8 +254,8 @@ impl Channel {
             // while that thread runs the worker and clears it under this lock before it ends.
             let word = unsafe { &*core::ptr::with_exposed_provenance::<AtomicU32>(poll.0) };
             word.fetch_or(Thread::POLL_ASYNC_EXC, Ordering::Relaxed);
-            if poll.1 >= 0 {
-                reactor::signal_wake(poll.1);
+            if let Some(waker) = &poll.1 {
+                waker.wake();
             }
         }
     }
@@ -432,7 +433,7 @@ fn open(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         thread_id: NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed) as i64,
         exit_code: AtomicI32::new(1),
         stop: Arc::new(AtomicBool::new(false)),
-        poll: Mutex::new((0, -1)),
+        poll: Mutex::new((0, None)),
         worker: Mutex::new(None),
     });
     let id = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
@@ -513,11 +514,6 @@ fn watch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         let token = reactor::watch_fd(vm_of(rt), port.incoming.read, reactor::READABLE, arg(args, 1))?;
         h.watch.set(Some(token));
-        let vm = vm_of(rt);
-        let worker_id = vm.state(&WORKER_CHANNEL);
-        if worker_id.is_int() && let Some(channel) = lookup(worker_id.as_int() as u64) {
-            channel.poll.lock().unwrap_or_else(PoisonError::into_inner).1 = host::reactor_wake(&host::host_value(vm)?);
-        }
         token
     };
     reactor::set_ref(vm_of(rt), token, arg(args, 2) == Value::TRUE)?;
@@ -745,6 +741,8 @@ pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
     let outcome = (|| -> PyResult<()> {
         set_argv(vm, &path, &channel.argv)?;
         super::ensure_installed(vm)?;
+        // `terminate` wakes the worker's loop wherever it waits.
+        channel.poll.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(host::waker(vm)?);
         library::load(vm, "node:worker_threads")?;
         let raw = std::fs::read(&path).map_err(|error| {
             throw(&mut vm.rt, &JS_ERROR_TYPE, Exc::OSError, format_args!("Cannot find module '{path}': {error}"))
@@ -766,7 +764,7 @@ pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
             }
         }
     };
-    *channel.poll.lock().unwrap_or_else(PoisonError::into_inner) = (0, -1);
+    *channel.poll.lock().unwrap_or_else(PoisonError::into_inner) = (0, None);
     vm.set_stop_request(None);
     vm.rt.th.clear_poll(Thread::POLL_ASYNC_EXC);
     channel.exit_code.store(code, Ordering::Release);
