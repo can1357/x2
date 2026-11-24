@@ -7,6 +7,7 @@
 mod bind;
 mod class;
 mod function;
+mod open;
 mod options;
 mod payload;
 mod scalar;

@@ -113,6 +113,7 @@
 //! guest code where the language says so, and the body runs once either way.
 
 mod class;
+mod open;
 mod payload;
 
 pub use abi::Value;
@@ -120,19 +121,66 @@ pub use class::{
     ALLOCATE, Class, ClassInfo, class_alloc, class_arg, class_init, class_instance, class_ref,
     undeletable,
 };
+pub use open::{Base, Member, MemberKind, OpenClass, Setup};
 pub use gc::Tracer;
 pub use objects::native::NativeObject;
 pub use objects::string::Str;
 pub use objects::{
     Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet, TypedWindow,
 };
-pub use payload::PayloadField;
+pub use payload::{PayloadField, Slot};
 pub use pybi::native;
 
 use crate::js_runtime::{
     js_to_int32, js_to_number, js_to_string, js_to_uint32, js_truthy, type_error,
 };
 use objects::{Exc, Raised, number};
+
+/// The receiver of a method: any object for an open class (ADR 0200), the instance holding
+/// `&self` for a sealed one, which a [`Slot`] store names. Returning it gives the receiver
+/// back, as chaining methods do (`emitter.on(..).on(..)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct This(Value);
+
+impl This {
+    /// The receiver `value`; generated entries make it.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn new(value: Value) -> Self {
+        Self(value)
+    }
+
+    /// The receiver itself.
+    #[inline(always)]
+    pub const fn value(self) -> Value {
+        self.0
+    }
+}
+
+impl core::ops::Deref for This {
+    type Target = Value;
+
+    #[inline(always)]
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+/// The result of an open class's initializer: `None`, which keeps the receiver, unless the
+/// initializer returned an object to stand for the call (an ES5 `F.call(obj)` returns it).
+#[doc(hidden)]
+#[inline]
+pub fn init_return(result: PyResult<Value>) -> PyResult<Value> {
+    result.map(|value| if value.is_undefined() { Value::NONE } else { value })
+}
+
+impl<L> IntoReturn<L> for This {
+    #[inline]
+    fn into_return(self, _: &mut Rt) -> PyResult<Value> {
+        Ok(self.0)
+    }
+}
 
 /// Selects Python's native argument and result conventions.
 pub struct Python;

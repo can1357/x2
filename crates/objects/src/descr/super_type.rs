@@ -162,8 +162,10 @@ fn lookup_after(this_class: Gc<Type>, obj_type: Gc<Type>, name: Gc<Str>) -> Opti
 /// the class that check selects. With `method`, a method descriptor (a plain function) found
 /// for an instance comes back unbound with `obj` as the second item, the F6 method pair;
 /// anything else is bound through `__get__` (to `obj`, or to nothing when `obj` is the class
-/// itself) and comes back with `Value::NO_SELF`. A name no later class defines is looked up
-/// on a real `super` object: its own attributes, else `AttributeError`.
+/// itself) and comes back with `Value::NO_SELF`. A JavaScript native that takes the receiver
+/// first ([`MethodDef::js_receiver`](crate::MethodDef::js_receiver), the `__init__` of an
+/// open class) pairs with `obj` the same way. A name no later class defines is looked up on
+/// a real `super` object: its own attributes, else `AttributeError`.
 pub fn super_lookup(
     rt: &mut Rt,
     this_class: Gc<Type>,
@@ -175,8 +177,12 @@ pub fn super_lookup(
     let owner = obj_type.value(rt);
     if let Some(found) = lookup_after(this_class, obj_type, name) {
         let instance = (obj != owner).then_some(obj);
-        if method && instance.is_some() && rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR) {
+        let takes_this = super::native_def(found).is_some_and(|def| def.js_receiver);
+        if method && instance.is_some() && (takes_this || rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR)) {
             return Ok((found, obj));
+        }
+        if takes_this && let Some(instance) = instance {
+            return super::new_bound_method(rt, found, instance).map(|bound| (bound, Value::NO_SELF));
         }
         if !slots::is_descriptor(rt, found) {
             return Ok((found, Value::NO_SELF));
@@ -205,11 +211,16 @@ fn super_getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> 
         )
         && let Some(found) = lookup_after(this_class, obj_type, key)
     {
+        let owner = obj_type.value(rt);
+        let instance = field(this, SELF).filter(|&obj| obj != owner);
+        if let Some(instance) = instance
+            && super::native_def(found).is_some_and(|def| def.js_receiver)
+        {
+            return super::new_bound_method(rt, found, instance);
+        }
         if !slots::is_descriptor(rt, found) {
             return Ok(found);
         }
-        let owner = obj_type.value(rt);
-        let instance = field(this, SELF).filter(|&obj| obj != owner);
         return slots::descr_get(rt, found, instance, owner);
     }
     if let Some(value) = attrs::generic_getattr(rt, this, name)? {

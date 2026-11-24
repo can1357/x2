@@ -4,13 +4,16 @@ use core::cell::Cell;
 
 use abi::Value;
 use gc::Tracer;
-use objects::{Gc, HeapObject};
+use objects::{Gc, HeapObject, Rt, native};
+
+use super::This;
 
 /// A field that a `#[native]` struct can trace and destroy safely.
 ///
-/// `Value` and `Gc<T>` are strong references. To mutate a collection of guest values,
-/// store a handle to a guest collection and use its barrier-aware mutation APIs. A raw
-/// `Cell<Value>` permits replacing a reference without notifying the GC:
+/// `Value` and `Gc<T>` are strong references fixed at construction. A guest value that
+/// methods replace is a [`Slot`]; a growing collection is a guest collection, whose own
+/// APIs run the barriers. A raw `Cell<Value>` permits replacing a reference without
+/// notifying the GC:
 ///
 /// ```compile_fail,E0277
 /// #[vm::binding::native]
@@ -49,6 +52,73 @@ unsafe impl PayloadField for Value {
     #[inline]
     fn trace_field(&self, tracer: &mut Tracer) {
         tracer.value(*self);
+    }
+}
+
+/// A guest value that a payload's methods replace, such as a stream's `errored` value or
+/// pending callback.
+///
+/// Storing needs the instance that holds the payload, so its write barrier runs: a method
+/// gets it as its `this: This` parameter.
+///
+/// ```ignore
+/// #[native(js)]
+/// struct WriteState { callback: Slot }
+///
+/// #[native(js)]
+/// impl WriteState {
+///     fn defer(&self, this: This, rt: &mut Rt, callback: Value) {
+///         self.callback.set(rt, this, callback);
+///     }
+/// }
+/// ```
+pub struct Slot(Cell<Value>);
+
+impl Slot {
+    /// A slot holding `value` from construction on.
+    pub const fn new(value: Value) -> Self {
+        Self(Cell::new(value))
+    }
+
+    /// The current value.
+    #[inline(always)]
+    pub const fn get(&self) -> Value {
+        self.0.get()
+    }
+
+    /// Replaces the value, running `owner`'s write barrier.
+    ///
+    /// # Panics
+    /// If `owner` is not the instance whose payload holds this slot: the barrier would name
+    /// the wrong object.
+    #[inline]
+    pub fn set(&self, rt: &Rt, owner: This, value: Value) {
+        let field = core::ptr::from_ref(self).cast::<u8>();
+        let Some(holder) = native::holder(&owner.value(), field, size_of::<Self>()) else {
+            panic!("Slot::set: the owner does not hold this slot");
+        };
+        rt.barrier_object(holder);
+        self.0.set(value);
+    }
+
+    /// Replaces the value with an immediate (`null`, `undefined`, a boolean, a small
+    /// number), which adds no edge and so needs no barrier.
+    ///
+    /// # Panics
+    /// If `value` is a heap object.
+    #[inline(always)]
+    pub fn set_immediate(&self, value: Value) {
+        assert!(!value.is_heap(), "Slot::set_immediate: a heap value needs `set`");
+        self.0.set(value);
+    }
+}
+
+// SAFETY: the slot is one strong edge, traced at its current value; `set` runs the owner's
+// barrier (checked to be the holder), and `set_immediate` stores no edge.
+unsafe impl PayloadField for Slot {
+    #[inline]
+    fn trace_field(&self, tracer: &mut Tracer) {
+        tracer.value(self.0.get());
     }
 }
 

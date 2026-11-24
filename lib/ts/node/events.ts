@@ -23,376 +23,64 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 //
-// x2 differences (runtime object model, not policy):
-// - A TS class is a Python type: static and instance members share one namespace.
-//   The static forms `EventEmitter.once/on/listenerCount/setMaxListeners/
-//   getMaxListeners` would shadow the instance methods, so they are only named
-//   exports. Class statics are also readable through instances.
-// - Classes cannot be called without `new`, so `EventEmitter.call(this)` style
-//   inheritance is unsupported; use `class X extends EventEmitter`.
-// - `defaultMaxListeners` and `captureRejections` are plain static fields (no
-//   validating accessor).
-// - `errorMonitor` and `captureRejectionSymbol` are symbols once the runtime has
-//   `Symbol`; until then they are unique key objects (event keys are property keys,
-//   so the errorMonitor key reads as the string `Symbol(events.errorMonitor)`).
-// - `once()` and `on()` need the runtime's `Promise` (and `Symbol.asyncIterator` for
-//   `for await`). Unhandled-error and leak-warning stack enhancement is absent
-//   because errors carry no stack traces.
+// The class and its methods are natives (internal:node/events, ADR 0200). This module adds the
+// helpers built from promises, async iterators and abort signals, and the module
+// functions that also accept an EventTarget. x2 differences:
+// - Unhandled-error and leak-warning stack enhancement is absent.
 
-import * as posix from "py:posix";
-import * as sys from "py:sys";
-import { AbortError, invalidArgType, unhandledError } from "internal:errors";
-import { createEventEmitterOps } from "internal:loop";
-import { inspect } from "internal:util/inspect";
-import {
-	validateAbortSignal,
-	validateBoolean,
-	validateFunction,
-	validateInteger,
-	validateNumber,
-	validateObject,
-} from "internal:validators";
+import { AbortError, invalidArgType } from "internal:errors";
+import { eventTargetListeners, isEventTarget } from "internal:event-target";
+import { EventEmitter, kErrorMonitor } from "internal:node/events";
+import { validateAbortSignal, validateFunction, validateInteger, validateNumber, validateObject } from "internal:validators";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 type Listener = (...args: Dynamic[]) => unknown;
-type EventName = string | symbol | object;
+type EventName = string | symbol;
 
-const SymbolCtor: Dynamic = typeof (globalThis as Dynamic).Symbol === "function" ? (globalThis as Dynamic).Symbol : undefined;
-
-/** Stand-in for a well-known symbol while the runtime has no `Symbol`. */
-class SymbolKey {
-	description: string;
-	constructor(description: string) {
-		this.description = description;
-	}
-	toString(): string {
-		return `Symbol(${this.description})`;
-	}
-}
-
-const kRejection: Dynamic = SymbolCtor === undefined ? new SymbolKey("nodejs.rejection") : SymbolCtor.for("nodejs.rejection");
-const kErrorMonitor: Dynamic = SymbolCtor === undefined ? new SymbolKey("events.errorMonitor") : SymbolCtor("events.errorMonitor");
-const kCapture: Dynamic = SymbolCtor === undefined ? new SymbolKey("kCapture") : SymbolCtor("kCapture");
-
-let defaultMaxListeners = 10;
-
-const apply = Reflect.apply;
-
-function onUnhandledError(er: Dynamic): never {
-	if (er instanceof Error) throw er;
-	let message: Dynamic;
-	try {
-		message = inspect(er);
-	} catch {
-		message = er;
-	}
-	const err: Dynamic = unhandledError(message);
-	err.context = er;
-	throw err;
-}
-
-/** Preserve property reads on a user-supplied listener collection. */
-function emitNonPacked(this: EventEmitter, type: EventName, handler: Dynamic, args: Dynamic[]): void {
-	const emitTo = (listener: Listener): void => {
-		const result = apply(listener, this, args);
-		if (result !== undefined && result !== null && this[kCapture]) addCatch(this, result, type, args);
-	};
-	if (handler.length === 2) {
-		const first = handler[0];
-		const second = handler[1];
-		emitTo(first);
-		emitTo(second);
-	} else {
-		const listeners = handler.slice();
-		for (let i = 0; i < listeners.length; i++) emitTo(listeners[i]);
-	}
-}
-
-/** `process.nextTick` once node:process is loaded, the microtask queue otherwise. */
-function nextTick(fn: Listener, ...args: Dynamic[]): void {
-	const proc = (globalThis as Dynamic).process;
-	if (proc !== undefined && typeof proc.nextTick === "function") proc.nextTick(fn, ...args);
-	else (globalThis as Dynamic).queueMicrotask(() => fn(...args));
-}
-
-/** `process.emitWarning`, or Node's default warning line on stderr before node:process exists. */
-function emitWarning(warning: Dynamic): void {
-	const proc = (globalThis as Dynamic).process;
-	if (proc !== undefined && typeof proc.emitWarning === "function") {
-		proc.emitWarning(warning);
-		return;
-	}
-	sys.stderr.write(`(x2:${posix.getpid()}) ${warning.name}: ${warning.message}\n`);
-}
-
-function addCatch(emitter: Dynamic, promise: Dynamic, type: EventName, args: Dynamic[]): void {
-	try {
-		const then = promise.then;
-		if (typeof then === "function") {
-			then.call(promise, undefined, (err: Dynamic) => {
-				nextTick(() => emitUnhandledRejectionOrErr(emitter, err, type, args));
-			});
-		}
-	} catch (err) {
-		emitter.emit("error", err);
-	}
-}
-
-function emitUnhandledRejectionOrErr(emitter: Dynamic, err: Dynamic, type: EventName, args: Dynamic[]): void {
-	if (typeof emitter[kRejection] === "function") {
-		emitter[kRejection](err, type, ...args);
-	} else {
-		const prev = emitter[kCapture];
-		try {
-			emitter[kCapture] = false;
-			emitter.emit("error", err);
-		} finally {
-			emitter[kCapture] = prev;
-		}
-	}
-}
-
-function warnMaxListeners(emitter: Dynamic, type: EventName, existing: Dynamic, m: number): void {
-	existing.warned = true;
-	const w: Dynamic = new Error(
-		`Possible EventEmitter memory leak detected. ${existing.length} ${String(type)} listeners ` +
-			`added to ${inspect(emitter, { depth: -1 })}. MaxListeners is ${m}. Use emitter.setMaxListeners() to increase limit`,
-	);
-	w.name = "MaxListenersExceededWarning";
-	w.emitter = emitter;
-	w.type = type;
-	w.count = existing.length;
-	emitWarning(w);
-}
-
-export class EventEmitter {
-	static defaultMaxListeners = 10;
-	static captureRejections = false;
-	static usingDomains = false;
-	static captureRejectionSymbol: Dynamic = kRejection;
-	static errorMonitor: Dynamic = kErrorMonitor;
-
-	_events: Dynamic;
-	_eventsCount: number;
-	_maxListeners: number | undefined;
-	[kCapture]: boolean;
-
-	constructor(opts?: { captureRejections?: boolean }) {
-		this._events = Object.create(null);
-		this._eventsCount = 0;
-		this._maxListeners = undefined;
-		if (opts !== undefined && opts !== null && opts.captureRejections) {
-			validateBoolean(opts.captureRejections, "options.captureRejections");
-			this[kCapture] = Boolean(opts.captureRejections);
-		} else {
-			this[kCapture] = EventEmitter.captureRejections;
-		}
-	}
-
-	/** Increases the max listeners of the event emitter. */
-	setMaxListeners(n: number): this {
-		validateNumber(n, "setMaxListeners", 0);
-		this._maxListeners = n;
-		return this;
-	}
-
-	/** Returns the current max listener value for the event emitter. */
-	getMaxListeners(): number {
-		return this._maxListeners === undefined ? EventEmitter.defaultMaxListeners : this._maxListeners;
-	}
-
-	/** Removes all listeners, or those of the specified `type`. */
-	removeAllListeners(...typeArgs: EventName[]): this {
-		const events = this._events;
-		if (events === undefined) return this;
-		const type = typeArgs[0];
-
-		if (events.removeListener === undefined) {
-			if (typeArgs.length === 0) {
-				this._events = Object.create(null);
-				this._eventsCount = 0;
-			} else if (events[type as Dynamic] !== undefined) {
-				if (--this._eventsCount === 0) this._events = Object.create(null);
-				else delete events[type as Dynamic];
-			}
-			return this;
-		}
-
-		if (typeArgs.length === 0) {
-			for (const key of Object.keys(events)) {
-				if (key === "removeListener") continue;
-				this.removeAllListeners(key);
-			}
-			this.removeAllListeners("removeListener");
-			this._events = Object.create(null);
-			this._eventsCount = 0;
-			return this;
-		}
-
-		const listeners = events[type as Dynamic];
-		if (typeof listeners === "function") {
-			this.removeListener(type, listeners);
-		} else if (listeners !== undefined) {
-			for (let i = listeners.length - 1; i >= 0; i--) this.removeListener(type, listeners[i]);
-		}
-		return this;
-	}
-
-	/** A copy of the listeners for `type` (once-wrappers unwrapped). */
-	listeners(type: EventName): Listener[] {
-		return listenersOf(this, type, true);
-	}
-
-	/** A copy of the listeners for `type`, including once-wrappers. */
-	rawListeners(type: EventName): Listener[] {
-		return listenersOf(this, type, false);
-	}
-
-	/** The number of listeners for `type` (matching `listener` when given). */
-	listenerCount(type: EventName, listener?: Listener): number {
-		const events = this._events;
-		if (events !== undefined) {
-			const evlistener = events[type as Dynamic];
-			if (typeof evlistener === "function") {
-				if (listener != null) return listener === evlistener || listener === evlistener.listener ? 1 : 0;
-				return 1;
-			} else if (evlistener !== undefined) {
-				if (listener != null) {
-					let matching = 0;
-					for (let i = 0, l = evlistener.length; i < l; i++) {
-						if (evlistener[i] === listener || evlistener[i].listener === listener) matching++;
-					}
-					return matching;
-				}
-				return evlistener.length;
-			}
-		}
-		return 0;
-	}
-
-	/** The event names that have listeners. */
-	eventNames(): string[] {
-		return this._eventsCount > 0 ? Object.keys(this._events) : [];
-	}
-}
-
-export interface EventEmitter {
-	/** Synchronously calls each of the listeners registered for the event. */
-	emit(type: EventName, ...args: Dynamic[]): boolean;
-	/** Adds a listener to the event emitter. */
-	addListener(type: EventName, listener: Listener): this;
-	on(type: EventName, listener: Listener): this;
-	/** Adds the `listener` function to the beginning of the listeners array. */
-	prependListener(type: EventName, listener: Listener): this;
-	/** Adds a one-time `listener` function to the event emitter. */
-	once(type: EventName, listener: Listener): this;
-	/** Adds a one-time `listener` function to the beginning of the listeners array. */
-	prependOnceListener(type: EventName, listener: Listener): this;
-	/** Removes the specified `listener` from the listeners array. */
-	removeListener(type: EventName, listener: Listener): this;
-	off(type: EventName, listener: Listener): this;
-}
-
-const [
-	eeEmit,
-	eeOn,
-	eePrependListener,
-	eeOnce,
-	eePrependOnceListener,
-	eeRemoveListener,
-] = createEventEmitterOps(
-	kErrorMonitor,
-	kCapture,
-	onUnhandledError,
-	addCatch,
-	emitNonPacked,
-	validateFunction,
-	warnMaxListeners,
-	EventEmitter,
-	EventEmitter.prototype.getMaxListeners,
-);
-
-for (const [prop, fn] of [
-	["emit", eeEmit],
-	["addListener", eeOn],
-	["on", eeOn],
-	["prependListener", eePrependListener],
-	["once", eeOnce],
-	["prependOnceListener", eePrependOnceListener],
-	["removeListener", eeRemoveListener],
-	["off", eeRemoveListener],
-] as const) {
-	Object.defineProperty(EventEmitter.prototype, prop, {
-		value: fn,
-		writable: true,
-		configurable: true,
-	});
-}
-
-/** Node's `EventEmitter.init(opts)`: (re)initializes the listener table of `target`. */
-function init(this: Dynamic, opts?: { captureRejections?: boolean }): void {
-	if (opts?.captureRejections) {
-		validateBoolean(opts.captureRejections, "options.captureRejections");
-		this[kCapture] = Boolean(opts.captureRejections);
-	} else {
-		this[kCapture] = EventEmitter.captureRejections;
-	}
-	if (this._events === undefined) {
-		this._events = Object.create(null);
-		this._eventsCount = 0;
-	}
-	this._maxListeners = this._maxListeners || undefined;
-}
-
-function listenersOf(target: EventEmitter, type: EventName, unwrap: boolean): Listener[] {
-	const events = target._events;
-	if (events === undefined) return [];
-	const evlistener = events[type as Dynamic];
-	if (evlistener === undefined) return [];
-	if (typeof evlistener === "function") return unwrap ? [evlistener.listener || evlistener] : [evlistener];
-	const ret = evlistener.slice();
-	if (unwrap) {
-		for (let i = 0; i < ret.length; ++i) {
-			const orig = ret[i].listener;
-			if (typeof orig === "function") ret[i] = orig;
-		}
-	}
-	return ret;
-}
+const kRejection: symbol = Symbol.for("nodejs.rejection");
+const kMaxEventTargetListeners: symbol = EventEmitter.kMaxEventTargetListeners;
+const kMaxEventTargetListenersWarned: symbol = EventEmitter.kMaxEventTargetListenersWarned;
 
 /** Sets the max listeners of `eventTargets`, or the process-wide default when none are given. */
-export function setMaxListeners(n = defaultMaxListeners, ...eventTargets: Dynamic[]): void {
+export function setMaxListeners(n: number = EventEmitter.defaultMaxListeners, ...eventTargets: Dynamic[]): void {
 	validateNumber(n, "setMaxListeners", 0);
 	if (eventTargets.length === 0) {
-		defaultMaxListeners = n;
 		EventEmitter.defaultMaxListeners = n;
 		return;
 	}
 	for (let i = 0; i < eventTargets.length; i++) {
 		const target = eventTargets[i];
-		if (typeof target.setMaxListeners === "function") target.setMaxListeners(n);
-		else throw invalidArgType("eventTargets", ["EventEmitter", "EventTarget"], target);
+		if (isEventTarget(target)) {
+			target[kMaxEventTargetListeners] = n;
+			target[kMaxEventTargetListenersWarned] = false;
+		} else if (typeof target.setMaxListeners === "function") {
+			target.setMaxListeners(n);
+		} else {
+			throw invalidArgType("eventTargets", ["EventEmitter", "EventTarget"], target);
+		}
 	}
 }
 
-/** The max listeners of an emitter. */
+/** The max listeners of an emitter or EventTarget. */
 export function getMaxListeners(emitterOrTarget: Dynamic): number {
 	if (typeof emitterOrTarget?.getMaxListeners === "function") return emitterOrTarget.getMaxListeners();
+	if (typeof emitterOrTarget?.[kMaxEventTargetListeners] === "number") return emitterOrTarget[kMaxEventTargetListeners];
 	throw invalidArgType("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
 
-/** A copy of the listeners for `type` of an emitter. */
+/** A copy of the listeners for `type` of an emitter or EventTarget. */
 export function getEventListeners(emitterOrTarget: Dynamic, type: EventName): Listener[] {
 	if (typeof emitterOrTarget.listeners === "function") return emitterOrTarget.listeners(type);
+	if (isEventTarget(emitterOrTarget)) return eventTargetListeners(emitterOrTarget, type as string) as Listener[];
 	throw invalidArgType("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
 
 /** The number of listeners for `type` (deprecated `EventEmitter.listenerCount`). */
-export function listenerCount(emitterOrTarget: Dynamic, type: EventName): number {
-	if (typeof emitterOrTarget.listenerCount === "function") return emitterOrTarget.listenerCount(type);
-	throw invalidArgType("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
+export function listenerCount(emitter: Dynamic, type: EventName): number {
+	if (typeof emitter.listenerCount === "function") return emitter.listenerCount(type);
+	return EventEmitter.prototype.listenerCount.call(emitter, type);
 }
 
 function removeListenerAgnostic(emitter: Dynamic, name: EventName, listener: Listener, flags?: Dynamic): void {
@@ -422,14 +110,14 @@ export function addAbortListener(signal: Dynamic, listener: Listener): Dynamic {
 	validateFunction(listener, "listener");
 	let remove: (() => void) | undefined;
 	if (signal.aborted) {
-		(globalThis as Dynamic).queueMicrotask(() => listener());
+		queueMicrotask(() => listener());
 	} else {
 		signal.addEventListener("abort", listener, { once: true });
 		remove = () => signal.removeEventListener("abort", listener);
 	}
 	const disposable: Dynamic = Object.create(null);
 	disposable.dispose = () => remove?.();
-	if (SymbolCtor !== undefined && SymbolCtor.dispose !== undefined) disposable[SymbolCtor.dispose] = disposable.dispose;
+	disposable[Symbol.dispose] = disposable.dispose;
 	return disposable;
 }
 
@@ -439,26 +127,26 @@ export async function once(emitter: Dynamic, name: EventName, options: Dynamic =
 	const signal = options.signal;
 	validateAbortSignal(signal, "options.signal");
 	if (signal?.aborted) throw new AbortError(undefined, { cause: signal.reason });
-	return new Promise((resolve: Dynamic, reject: Dynamic) => {
-		const errorListener = (err: Dynamic) => {
-			emitter.removeListener(name, resolver);
-			if (signal != null) removeListenerAgnostic(signal, "abort", abortListener);
-			reject(err);
-		};
-		const resolver = (...args: Dynamic[]) => {
-			if (typeof emitter.removeListener === "function") emitter.removeListener("error", errorListener);
-			if (signal != null) removeListenerAgnostic(signal, "abort", abortListener);
-			resolve(args);
-		};
-		const abortListener = () => {
-			removeListenerAgnostic(emitter, name, resolver);
-			removeListenerAgnostic(emitter, "error", errorListener);
-			reject(new AbortError(undefined, { cause: signal?.reason }));
-		};
-		addListenerAgnostic(emitter, name, resolver, { once: true });
-		if (name !== "error" && typeof emitter.once === "function") emitter.once("error", errorListener);
-		if (signal != null) addListenerAgnostic(signal, "abort", abortListener, { once: true });
-	});
+	const { promise, resolve, reject } = Promise.withResolvers<Dynamic[]>();
+	const errorListener = (err: Dynamic) => {
+		emitter.removeListener(name, resolver);
+		if (signal != null) removeListenerAgnostic(signal, "abort", abortListener);
+		reject(err);
+	};
+	const resolver = (...args: Dynamic[]) => {
+		if (typeof emitter.removeListener === "function") emitter.removeListener("error", errorListener);
+		if (signal != null) removeListenerAgnostic(signal, "abort", abortListener);
+		resolve(args);
+	};
+	const abortListener = () => {
+		removeListenerAgnostic(emitter, name, resolver);
+		removeListenerAgnostic(emitter, "error", errorListener);
+		reject(new AbortError(undefined, { cause: signal?.reason }));
+	};
+	addListenerAgnostic(emitter, name, resolver, { once: true });
+	if (name !== "error" && typeof emitter.once === "function") emitter.once("error", errorListener);
+	if (signal != null) addListenerAgnostic(signal, "abort", abortListener, { once: true });
+	return promise;
 }
 
 /**
@@ -476,7 +164,6 @@ export function on(emitter: Dynamic, event: EventName, options: Dynamic = Object
 	const lowWatermark = options.lowWaterMark ?? options.lowWatermark ?? 1;
 	validateInteger(lowWatermark, "options.lowWaterMark", 1);
 
-	const PromiseCtor: Dynamic = (globalThis as Dynamic).Promise;
 	const unconsumedEvents: Dynamic[] = [];
 	const unconsumedPromises: { resolve: Dynamic; reject: Dynamic }[] = [];
 	let paused = false;
@@ -495,7 +182,7 @@ export function on(emitter: Dynamic, event: EventName, options: Dynamic = Object
 		paused = false;
 		const doneResult = { value: undefined, done: true };
 		while (unconsumedPromises.length > 0) (unconsumedPromises.shift() as Dynamic).resolve(doneResult);
-		return PromiseCtor.resolve(doneResult);
+		return Promise.resolve(doneResult);
 	};
 	const errorHandler = (err: Dynamic): void => {
 		if (unconsumedPromises.length === 0) error = err;
@@ -526,17 +213,17 @@ export function on(emitter: Dynamic, event: EventName, options: Dynamic = Object
 					emitter.resume();
 					paused = false;
 				}
-				return PromiseCtor.resolve({ value, done: false });
+				return Promise.resolve({ value, done: false });
 			}
 			if (error) {
-				const p = PromiseCtor.reject(error);
+				const p = Promise.reject(error);
 				error = null;
 				return p;
 			}
 			if (finished) return closeHandler();
-			return new PromiseCtor((resolve: Dynamic, reject: Dynamic) => {
-				unconsumedPromises.push({ resolve, reject });
-			});
+			const { promise, resolve, reject } = Promise.withResolvers();
+			unconsumedPromises.push({ resolve, reject });
+			return promise;
 		},
 		return(): Dynamic {
 			return closeHandler();
@@ -545,10 +232,10 @@ export function on(emitter: Dynamic, event: EventName, options: Dynamic = Object
 			if (!err || !(err instanceof Error)) throw invalidArgType("EventEmitter.AsyncIterator", "Error", err);
 			errorHandler(err);
 		},
+		[Symbol.asyncIterator]() {
+			return iterator;
+		},
 	};
-	if (SymbolCtor !== undefined && SymbolCtor.asyncIterator !== undefined) {
-		iterator[SymbolCtor.asyncIterator] = () => iterator;
-	}
 
 	listen(emitter, event, eventHandler);
 	if (event !== "error" && typeof emitter.on === "function") listen(emitter, "error", errorHandler);
@@ -560,15 +247,19 @@ export function on(emitter: Dynamic, event: EventName, options: Dynamic = Object
 	return iterator;
 }
 
-/** The emitter class doubles as the module object of CommonJS-style `require("events")`. */
-const EventEmitterClass: Dynamic = EventEmitter;
-EventEmitterClass.EventEmitter = EventEmitter;
-EventEmitterClass.init = init;
-EventEmitterClass.getEventListeners = getEventListeners;
-EventEmitterClass.addAbortListener = addAbortListener;
+// The class doubles as the module object of CommonJS `require("events")`, as Node's
+// `module.exports = EventEmitter` makes it.
+EventEmitter.addAbortListener = addAbortListener;
+EventEmitter.once = once;
+EventEmitter.on = on;
+EventEmitter.getEventListeners = getEventListeners;
+EventEmitter.getMaxListeners = getMaxListeners;
+EventEmitter.listenerCount = listenerCount;
+EventEmitter.setMaxListeners = setMaxListeners;
 
-export const errorMonitor: Dynamic = kErrorMonitor;
-export const captureRejectionSymbol: Dynamic = kRejection;
-export { init };
-
+export const errorMonitor: symbol = kErrorMonitor;
+export const captureRejectionSymbol: symbol = kRejection;
+export const init: Dynamic = EventEmitter.init;
+export const defaultMaxListeners: number = EventEmitter.defaultMaxListeners;
+export { EventEmitter };
 export default EventEmitter;

@@ -46,6 +46,8 @@ mod json;
 mod layouts;
 mod jsc;
 mod object_literal;
+mod open_class;
+pub(crate) mod node;
 pub(crate) mod lazy_globals;
 mod library;
 mod math_number;
@@ -113,6 +115,7 @@ pub(crate) use arguments::original_arguments;
 pub use bigint::{js_bigint_binary, js_bigint_binop};
 pub(crate) use collections::MapMethod;
 pub(crate) use host::on_thread_exit;
+pub(crate) use open_class::build as build_open_class;
 pub use ops_helpers::{
     canonical_index, has_instance_override, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
@@ -671,7 +674,20 @@ pub(crate) fn call_this(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -
     if native_takes_this(func) || matches!(descr::native_entry(func), Some(descr::NativeEntry::Unbound { .. })) {
         return call::call_with_self(rt, func, this, args, Value::NONE);
     }
+    if let Some(init) = es5_initializer(rt, func) {
+        let result = call::call_with_self(rt, init, this, args, Value::NONE)?;
+        return Ok(if result.is_none() { Value::UNDEFINED } else { result });
+    }
     call::call(rt, func, args, Value::NONE)
+}
+
+/// The own native `__init__` of a class that a receiver-bound call runs as an ES5
+/// constructor function ([`MethodDef::js_es5_init`], ADR 0200).
+fn es5_initializer(rt: &Rt, func: Value) -> Option<Value> {
+    let class = Gc::<Type>::downcast(func)?;
+    let key = Gc::<Str>::exact(rt.name(Name::Init))?;
+    let init = mro::own_attribute(class, key)?;
+    descr::native_def(init).is_some_and(|def| def.js_es5_init).then_some(init)
 }
 
 /// Whether `value` is callable from JS.
@@ -1077,10 +1093,15 @@ fn js_constructor_result(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
     }
 }
 
-/// The exact JS initializer in the resolved class's slot table (no descriptor can run).
-fn js_initializer(class: Gc<Type>) -> Option<Gc<Function>> {
-    let init = Gc::<Function>::exact(class.slot(Slot::Init)?)?;
-    init.code().has_flags(CodeFlags::JS).then_some(init)
+/// The initializer `new` runs on its receiver, from the resolved class's slot table (no
+/// descriptor can run): an exact JS function, or a native taking `this` first (the
+/// `__init__` of an open class, ADR 0200).
+fn js_initializer(class: Gc<Type>) -> Option<Value> {
+    let init = class.slot(Slot::Init)?;
+    match Gc::<Function>::exact(init) {
+        Some(function) => function.code().has_flags(CodeFlags::JS).then_some(init),
+        None => native_takes_this(init).then_some(init),
+    }
 }
 
 /// `super(...args)` of a class extending the function `ctor`, with the instance `this`
@@ -1167,7 +1188,6 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             let Some(init) = js_initializer(actual) else {
                 return typeops::initialize(rt, ty, new, obj, rest, Value::NONE);
             };
-            let init = init.value(rt);
             let result = call::call_with_self(rt, init, obj, rest, Value::NONE)?;
             Ok(js_new_result(obj, result))
         });
@@ -1466,6 +1486,11 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:fs" {
         return fs_native::module(vm_of(rt));
+    }
+    if let Some(name) = spec.strip_prefix("internal:node/")
+        && let Some(module) = node::module(vm_of(rt), name)
+    {
+        return module;
     }
     if spec == "internal:transpiler" {
         return transpiler::module(vm_of(rt));

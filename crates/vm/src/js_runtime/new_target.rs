@@ -103,10 +103,7 @@ pub(super) fn of_receiver(rt: &Rt, this: Value) -> Value {
 /// What constructing raises.
 pub(super) fn construct_as(rt: &mut Rt, ctor: Value, args: &[Value], target: Value) -> PyResult<Value> {
     match Gc::<Type>::downcast(ctor).and_then(super::js_initializer) {
-        Some(init) => {
-            let init = init.value(rt);
-            constructing(rt, init, target, |rt| super::construct(rt, ctor, args))
-        }
+        Some(init) => constructing(rt, init, target, |rt| super::construct(rt, ctor, args)),
         None => super::construct(rt, ctor, args),
     }
 }

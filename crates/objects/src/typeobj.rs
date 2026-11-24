@@ -684,6 +684,11 @@ pub struct MethodDef {
     /// marks a JS static whose class is the call's `this` (`Uint8Array.from`), so JS reads it
     /// unbound.
     pub js_receiver: bool,
+    /// True for the native `__init__` of a JavaScript class that behaves as an ES5
+    /// constructor function: `F.call(obj, …)`, `F.apply(obj, …)` and `Reflect.apply` run it
+    /// on `obj` instead of constructing (Node's `Readable.call(this, opts)`; ADR 0200).
+    /// What it returns, when not `undefined`, is the call's result.
+    pub js_es5_init: bool,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -788,6 +793,7 @@ impl MethodDef {
             sig: None,
             typed_window: None,
             js_receiver: false,
+            js_es5_init: false,
             data: 0,
             js_length: None,
         }
@@ -894,6 +900,14 @@ impl MethodDef {
     /// Marks a JavaScript prototype method that takes `this` first ([`MethodDef::js_receiver`]).
     pub const fn with_js_receiver(mut self) -> Self {
         self.js_receiver = true;
+        self
+    }
+
+    /// The same `__init__` entry, callable with a receiver as an ES5 constructor
+    /// ([`MethodDef::js_es5_init`]); it also takes `this` first.
+    pub const fn with_js_es5_init(mut self) -> Self {
+        self.js_receiver = true;
+        self.js_es5_init = true;
         self
     }
 

@@ -309,6 +309,12 @@ fn symbol_for(rt: &mut Rt, _: Value, key: Value) -> PyResult<Value> {
     Ok(value)
 }
 
+/// `Symbol(description)`: a fresh, unregistered symbol.
+pub(super) fn new_described(rt: &mut Rt, description: &str) -> PyResult<Value> {
+    let description = new_str(rt, description)?;
+    create(rt, description, Value::UNDEFINED)
+}
+
 /// `Symbol.for(key)`.
 pub(super) fn for_key(rt: &mut Rt, key: &str) -> PyResult<Value> {
     let key = new_str(rt, key)?;

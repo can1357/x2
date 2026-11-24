@@ -23,6 +23,8 @@ pub struct Params {
     fixed: Vec<(Param, String)>,
     /// Starts with `&self`.
     pub receiver: bool,
+    /// Takes `this: This` (after `&self`, before `&mut Rt`): the receiver as a value.
+    pub this: bool,
     /// Takes `&mut Rt` before the positional parameters.
     runtime: bool,
     /// Ends with `&[Value]`: the name of that parameter.
@@ -37,6 +39,18 @@ pub enum Target<'a> {
     /// `<ty>::name`, given the receiver's payload first when the parameters start with
     /// `&self`.
     Associated { ty: &'a Type, name: &'a Ident },
+}
+
+/// Where an entry finds its receiver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Receiver {
+    /// The call window's `self`: a sealed class's instance, a static's class or module.
+    Window,
+    /// The first argument, as a `js_receiver` native gets `this`.
+    FirstArgument,
+    /// The first argument of an open class's `__init__`, whose result replaces an ES5
+    /// call's result unless it is `undefined`.
+    Initializer,
 }
 
 /// What becomes of the Rust return value.
@@ -117,6 +131,7 @@ impl Params {
         let mut params = Self {
             fixed: Vec::new(),
             receiver: false,
+            this: false,
             runtime: false,
             rest: None,
         };
@@ -140,11 +155,29 @@ impl Params {
             params.receiver = true;
             inputs.next();
         }
+        if let Some(FnArg::Typed(arg)) = inputs.peek()
+            && named(&arg.ty, "This")
+        {
+            if !method {
+                return Err(Error::new_spanned(
+                    arg,
+                    "`this: This` needs a `#[native] impl` block",
+                ));
+            }
+            params.this = true;
+            inputs.next();
+        }
         let count = inputs.len();
         for (index, input) in inputs.enumerate() {
             let FnArg::Typed(arg) = input else {
                 return Err(Error::new_spanned(input, "`self` must come first"));
             };
+            if named(&arg.ty, "This") {
+                return Err(Error::new_spanned(
+                    arg,
+                    "`this: This` comes first, after any `&self`",
+                ));
+            }
             if let Some(attr) = arg.attrs.first() {
                 return Err(Error::new_spanned(
                     attr,
@@ -254,7 +287,7 @@ impl Params {
     }
 
     /// The `NativeFn` that reads these parameters from `lang`'s call window, calls
-    /// `target` and encodes `returns`.
+    /// `target` and encodes `returns`; the receiver is the window's `self`.
     pub fn entry(
         &self,
         lang: Language,
@@ -262,15 +295,29 @@ impl Params {
         policy: Policy,
         returns: Returns,
     ) -> TokenStream {
+        self.entry_from(lang, target, policy, returns, Receiver::Window)
+    }
+
+    /// As [`Self::entry`] for a JavaScript entry whose receiver comes as `source` says: the
+    /// methods of an open class are `js_receiver` natives, called with `this` first.
+    pub fn entry_from(
+        &self,
+        lang: Language,
+        target: Target<'_>,
+        policy: Policy,
+        returns: Returns,
+        source: Receiver,
+    ) -> TokenStream {
         let marker = lang.marker();
         let count = self.count();
         let args = self.args();
-        let direct = match (lang, count, self.variadic()) {
-            (Language::Python, 0, false) => Some(quote!(NoArgs)),
-            (Language::Python, 1, false) => Some(quote!(OneArg)),
-            (Language::JavaScript, 0, false) => Some(quote!(JsNoArgs)),
-            (Language::JavaScript, 1, false) => Some(quote!(JsOneArg)),
-            (Language::JavaScript, 2, false) => Some(quote!(JsTwoArgs)),
+        let direct = match (lang, count, self.variadic(), source) {
+            (_, _, _, Receiver::FirstArgument | Receiver::Initializer) => None,
+            (Language::Python, 0, false, _) => Some(quote!(NoArgs)),
+            (Language::Python, 1, false, _) => Some(quote!(OneArg)),
+            (Language::JavaScript, 0, false, _) => Some(quote!(JsNoArgs)),
+            (Language::JavaScript, 1, false, _) => Some(quote!(JsOneArg)),
+            (Language::JavaScript, 2, false, _) => Some(quote!(JsTwoArgs)),
             _ => None,
         };
         let binds = self
@@ -288,6 +335,7 @@ impl Params {
                 };
                 Self::bind(kind, lang, policy, arg, &read)
             });
+        let receiver = self.this.then(|| quote!(::vm::binding::This::new(this),));
         let runtime = self.runtime.then(|| quote!(rt,));
         let rest = self.variadic().then(|| {
             let start = usize::from(count);
@@ -297,7 +345,7 @@ impl Params {
                 Language::JavaScript => quote!(argv.get(#start..).unwrap_or_default()),
             }
         });
-        let actual = quote!(#runtime #(#args,)* #rest);
+        let actual = quote!(#receiver #runtime #(#args,)* #rest);
         let (payload, call) = match target {
             Target::Function(name) => (None, quote!(super::#name(#actual))),
             Target::Associated { ty, name } if self.receiver => (
@@ -336,17 +384,30 @@ impl Params {
                     true,
                 )
             }
+            _ if source == Receiver::Initializer => (
+                quote!(::vm::binding::init_return(::vm::binding::IntoReturn::<#marker>::into_return(result, rt))),
+                false,
+            ),
             _ => (
                 quote!(::vm::binding::IntoReturn::<#marker>::into_return(result, rt)),
                 false,
             ),
         };
-        let this = if self.receiver || class {
+        let shift = (source != Receiver::Window).then(|| {
+            let this = self.this.then(|| {
+                quote!(let this = argv.first().copied().unwrap_or(::vm::binding::Value::UNDEFINED);)
+            });
+            let rest = (count > 0 || self.variadic())
+                .then(|| quote!(let argv = argv.get(1..).unwrap_or_default();));
+            quote!(#this #rest)
+        });
+        let this = if source == Receiver::Window && (self.receiver || self.this || class) {
             quote!(this)
         } else {
             quote!(_)
         };
         let body = quote! {{
+            #shift
             #payload
             #(#binds)*
             let result = #call;
@@ -362,7 +423,12 @@ impl Params {
                 Language::Python => (count, quote!(#count)),
                 Language::JavaScript => (0, quote!(::vm::binding::NativeFn::VARARGS)),
             };
-            quote!(::vm::binding::NativeFn::Positional { min: #min, max: #max, f: |rt, #this, argv| #body })
+            let argv = if (shift.is_some() && self.this) || count > 0 || self.variadic() {
+                quote!(argv)
+            } else {
+                quote!(_)
+            };
+            quote!(::vm::binding::NativeFn::Positional { min: #min, max: #max, f: |rt, #this, #argv| #body })
         }
     }
 
@@ -389,6 +455,7 @@ impl Params {
         property: &LitStr,
     ) -> TokenStream {
         let marker = lang.marker();
+        let receiver = self.this.then(|| quote!(::vm::binding::This::new(this),));
         let runtime = self.runtime.then(|| quote!(rt,));
         let value = format_ident!("value");
         let bind = Self::bind(self.fixed[0].0, lang, policy, &value, &quote!(value));
@@ -399,7 +466,7 @@ impl Params {
                 };
                 let payload = ::vm::binding::class_ref::<#ty>(rt, &this)?;
                 #bind
-                let result = <#ty>::#name(payload, #runtime value);
+                let result = <#ty>::#name(payload, #receiver #runtime value);
                 ::vm::binding::IntoReturn::<#marker>::into_return(result, rt).map(|_| ())
             }
         }

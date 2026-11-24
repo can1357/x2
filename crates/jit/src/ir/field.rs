@@ -282,6 +282,8 @@ fields! {
     81 DictLiteralOwner "dict.literal_owner" 24 Val false,
     /// Low hash bits of a sealed template's string keys. A clear bit proves absence.
     82 FrozenKeyFilter "frozen.key_filter" 110 U16 true,
+    /// Mutable prototype slot of an exact `JsProtoDict`, after the dictionary content.
+    83 DictPrototype "dict.prototype" 96 Val false,
 }
 
 const _: () = {
@@ -292,6 +294,8 @@ const _: () = {
     assert!(Field::IntHigh.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET + 8);
     assert!(Field::DictInlineValues.offset() as usize == objects::dict::Dict::INLINE_VALUES_OFFSET);
     assert!(Field::DictLiteralOwner.offset() as usize == objects::dict::Dict::LITERAL_OWNER_OFFSET);
+    assert!(Field::DictPrototype.offset() as usize == objects::layout::fields_offset(objects::dict::Dict::ORDINARY_SIZE)
+        + vm::js_runtime::PROTO_FIELD as usize * size_of::<abi::Value>());
     assert!(Field::FrozenKeyFilter.offset() as usize == objects::dict::FrozenDict::KEY_FILTER_OFFSET);
     assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
     assert!(Field::TypeFlags.offset() as usize == core::mem::offset_of!(objects::Type, flags));

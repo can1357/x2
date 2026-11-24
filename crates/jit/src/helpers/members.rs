@@ -3,7 +3,7 @@
 use abi::{Thread, Value};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Gc, instance, lookup_to_abi, to_abi, unit_to_abi};
+use objects::{Gc, lookup_to_abi, to_abi, unit_to_abi};
 use vm::js_runtime::{self, typed_array};
 
 use super::{ALLOC_RAISE, ArgKind, Effects, IrType, TH, VL, runtime};
@@ -20,8 +20,6 @@ super::js_helpers!(members;
     /// Indexed assignment to an exact array, creating holes and publishing presence.
     JS_LIST_SET => ("js_list_set", list_set, &[TH, VL, ArgKind::I64, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
-    /// Mutable `[[Prototype]]` link of a `JsProtoDict`.
-    JS_PROTO_LINK => ("js_proto_link", proto_link, &[TH, VL], IrType::VAL, Effects::LOAD),
     /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
     JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Current length of a TypedArray; its buffer may detach or resize.
@@ -69,13 +67,6 @@ unsafe extern "C" fn list_set(th: *mut Thread, items: Value, index: i64, item: V
     // SAFETY: the trace publishes its live values before this allocating helper.
     let rt = unsafe { runtime(th) };
     unit_to_abi(js_runtime::set_index(rt, items, index as usize, item))
-}
-
-unsafe extern "C" fn proto_link(th: *mut Thread, obj: Value) -> u64 {
-    // SAFETY: the thread and boxed receiver are live throughout this call.
-    let proto = instance::field(unsafe { runtime(th) }, obj, js_runtime::PROTO_FIELD);
-    let proto = if proto.is_unbound() { Value::NONE } else { proto };
-    proto.to_bits()
 }
 
 unsafe extern "C" fn function_instanceof(th: *mut Thread, value: Value, ctor: Value) -> u64 {

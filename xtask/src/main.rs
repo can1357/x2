@@ -37,7 +37,8 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   not listed in corpus/import_probe.xfail
   bun-compat [namespace ...] [flags]  per Bun namespace (docs/roadmap/bun-compat.md): surface coverage
                                   against target/bun-api/surface.json and Bun's own test files
-                                  (fetched by corpus/tools/bun_suite.py) run with `x2 test`; fails
+                                  (fetched by corpus/tools/bun_suite.py) run with `x2 test`, and
+                                  the Node tests Bun vendors run with `x2 run`; fails
                                   below 100% coverage or on a failure not in corpus/bun/*.xfail
   capi-test [name ...] [flags]    C API test extensions: x2 vs oracle (--mode=M --gc-stress --gc-verify --driver D --keep-going)
   capi-sync [--check|--record|--force]  rebuild/check capi/include from the oracle + capi/PATCHES, regenerate C API export lists

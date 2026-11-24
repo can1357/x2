@@ -1,3 +1,8 @@
+import { EventEmitter } from "internal:node/events";
+import { inspect } from "internal:util/inspect";
+
+// biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
+type Dynamic = any;
 type Listener = ((event: Event) => void) | { handleEvent(event: Event): void };
 type ListenerOptions = boolean | { capture?: boolean; once?: boolean; passive?: boolean; signal?: AbortSignal };
 type EventOptions = { bubbles?: boolean; cancelable?: boolean; composed?: boolean };
@@ -99,9 +104,31 @@ export class CustomEvent<T = unknown> extends Event {
     }
 }
 
+/** Node's per-target listener limit and whether its leak warning was given (`events`'s
+ * `setMaxListeners`/`getMaxListeners` read and write them). */
+const kMaxEventTargetListeners: symbol = EventEmitter.kMaxEventTargetListeners;
+const kMaxEventTargetListenersWarned: symbol = EventEmitter.kMaxEventTargetListenersWarned;
+
+/** The listeners of `target` for `type`, in order (Node's `getEventListeners` of a target). */
+export let eventTargetListeners: (target: EventTarget, type: string) => Listener[];
+
+/** Whether `value` is an EventTarget (Node's `isEventTarget`). */
+export let isEventTarget: (value: unknown) => boolean;
+
 /** A standalone target with ordered, removable listeners and abort integration. */
 export class EventTarget {
     #subscriptions = new Map<string, Subscription[]>();
+
+    static {
+        eventTargetListeners = (target, type) =>
+            (target.#subscriptions.get(String(type)) ?? []).map(entry => entry.callback);
+        isEventTarget = value => typeof value === "object" && value !== null && #subscriptions in value;
+    }
+
+    constructor() {
+        (this as Dynamic)[kMaxEventTargetListeners] = EventEmitter.defaultMaxListeners;
+        (this as Dynamic)[kMaxEventTargetListenersWarned] = false;
+    }
 
     /** Adds a listener identified by event type, callback identity and capture flag. */
     addEventListener(type: string, callback: Listener | null, options: ListenerOptions = false): void {
@@ -131,6 +158,24 @@ export class EventTarget {
             entry.disconnect = subscribeAbort(signal, () => this.#remove(type, entry));
         }
         entries.push(entry);
+        this.#checkLeak(type, entries.length);
+    }
+
+    /** Node's leak warning once a type has more listeners than the target's limit. */
+    #checkLeak(type: string, size: number): void {
+        const self = this as Dynamic;
+        const max = self[kMaxEventTargetListeners];
+        if (!(max > 0) || size <= max || self[kMaxEventTargetListenersWarned]) return;
+        self[kMaxEventTargetListenersWarned] = true;
+        const warning: Dynamic = new Error(
+            `Possible EventTarget memory leak detected. ${size} ${type} listeners added to ${inspect(this, { depth: -1 })}. ` +
+                `MaxListeners is ${max}. Use events.setMaxListeners() to increase limit`,
+        );
+        warning.name = "MaxListenersExceededWarning";
+        warning.target = this;
+        warning.type = type;
+        warning.count = size;
+        (globalThis as Dynamic).process?.emitWarning(warning);
     }
 
     #remove(type: string, entry: Subscription): void {

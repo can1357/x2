@@ -159,8 +159,13 @@ Bun's transpiler binds only the names a test file uses. `--isolate` runs each fi
 and `::error` workflow commands. `x2 test` does not provide `--coverage`, `--changed`,
 `--parallel` or `--timings` (they need a coverage profiler, git and a worker pool) and refuses
 them. `cargo x bun-compat` runs each file with the environment Bun's CI gives it (forced
-colors, `GITHUB_ACTIONS`, `CI`, a temporary directory of its own). `bun_suite.py` takes Bun's
-test-file rule literally, which finds 80 files in `test/js/bun/test`. An xfail file is named
+colors, `GITHUB_ACTIONS`, `CI`, a temporary directory of its own). A `node:` namespace also
+borrows the Node tests Bun vendors in `test/js/node/test/{parallel,sequential}` (by file-name
+prefix, `bun_suite.NODE_TESTS`); they run as Bun's runner runs them, `x2 run <gating flags of
+the file's "// Flags:" line> FILE` (`x2 test` for `node:test` files), and exit status 0
+passes. `--markdown PATH` writes the passing files and every failure's first error line.
+`bun_suite.py` takes Bun's test-file rule literally, which finds 80 files in
+`test/js/bun/test`. An xfail file is named
 after its namespace with `:` written as `-` (`corpus/bun/bun-test.xfail`); each entry ends
 with `# <reason>: <detail>`, `<reason>` being `jsc-internals`, `windows` or `bun-cli`.
 5. **omp's dependency closure.** Extend `target/bun-api/pi-usage.ts` to the npm packages omp

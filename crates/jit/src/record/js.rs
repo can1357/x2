@@ -1366,8 +1366,10 @@ fn chain_property(
             // prototype re-versions it), as the VM's walk takes it first.
             object = proto;
         } else if object.is_obj() {
-            let proto = js_runtime::proto_dict_proto(access::runtime(rec), object);
-            let actual = helpers::call(rec, members::JS_PROTO_LINK, &[receiver])?;
+            // The receiver's type guard (or rooted constant) proves the JsProtoDict layout.
+            // Guard the raw slot: an unbound link ends the walk just like null.
+            let proto = map.fields().get(js_runtime::PROTO_FIELD as usize);
+            let actual = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::DictPrototype as u16)?;
             let expected = rec.constant(proto)?;
             guard_identity(rec, actual, expected)?;
             object = proto;

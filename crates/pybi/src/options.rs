@@ -2,7 +2,7 @@
 
 use proc_macro2::{Span, TokenStream};
 use syn::parse::Parser;
-use syn::{Attribute, Error, Expr, ExprLit, Lit, LitStr, Meta, Token};
+use syn::{Attribute, Error, Expr, ExprArray, ExprLit, Lit, LitStr, Meta, Path, Token};
 
 use crate::{Language, Policy};
 
@@ -20,7 +20,12 @@ impl Scope {
         match self {
             Self::Function => "expected `py`, `js`, `pure`, `coerce` or `validate`",
             Self::Struct => "expected `module = \"...\"`, `name = \"...\"` or `subclass`",
-            Self::Impl | Self::Member => "expected `py`, `js`, `coerce` or `validate`",
+            Self::Impl => {
+                "expected `py`, `js`, `coerce`, `validate`, or for an open class `open`, `module`, `name`, `fields`, `extends` or `base`"
+            }
+            Self::Member => {
+                "expected `py`, `js`, `coerce`, `validate`, or in an open class `alias`, `hidden`, `enumerable`, `class` or `setup`"
+            }
         }
     }
 }
@@ -41,6 +46,24 @@ pub struct Options {
     pub policy: Option<Policy>,
     pub module: Option<LitStr>,
     pub name: Option<LitStr>,
+    /// `open`: a JS heap class without a payload (ADR 0200).
+    pub open: bool,
+    /// `fields = ["_events", ...]`: the own properties an open class's initializer creates.
+    pub fields: Option<Vec<LitStr>>,
+    /// `extends = Type`: the open class an open class extends.
+    pub extends: Option<Path>,
+    /// `base = path`: a function producing the base class at install.
+    pub base: Option<Path>,
+    /// `alias = "on"`, repeatable: more keys for the same function.
+    pub aliases: Vec<LitStr>,
+    /// `hidden`: a non-enumerable method.
+    pub hidden: bool,
+    /// `enumerable`: an enumerable accessor.
+    pub enumerable: bool,
+    /// `setup`: the open class's setup function, not a member.
+    pub setup: bool,
+    /// `class`: a member of the constructor even though it takes `this` (`EventEmitter.init`).
+    pub class: bool,
 }
 
 /// One value per selected language.
@@ -68,7 +91,9 @@ impl Options {
                 "py" | "js" | "validate" | "coerce" => !class,
                 "pure" => scope == Scope::Function,
                 "subclass" => class,
-                "module" | "name" => class,
+                "module" | "name" => class || scope == Scope::Impl,
+                "open" | "fields" | "extends" | "base" => scope == Scope::Impl,
+                "alias" | "hidden" | "enumerable" | "setup" | "class" => scope == Scope::Member,
                 _ => false,
             };
             if !known {
@@ -81,6 +106,14 @@ impl Options {
                 "subclass" => options.subclass,
                 "module" => options.module.is_some(),
                 "name" => options.name.is_some(),
+                "open" => options.open,
+                "fields" => options.fields.is_some(),
+                "extends" | "base" => options.extends.is_some() || options.base.is_some(),
+                "alias" => false,
+                "hidden" => options.hidden,
+                "enumerable" => options.enumerable,
+                "setup" => options.setup,
+                "class" => options.class,
                 _ => options.policy.is_some(),
             };
             if duplicate {
@@ -104,6 +137,29 @@ impl Options {
                 "subclass" => options.subclass = true,
                 "module" => options.module = Some(meta.value()?.parse()?),
                 "name" => options.name = Some(meta.value()?.parse()?),
+                "open" => options.open = true,
+                "fields" => {
+                    let list: ExprArray = meta.value()?.parse()?;
+                    let names = list
+                        .elems
+                        .iter()
+                        .map(|element| match element {
+                            Expr::Lit(ExprLit {
+                                lit: Lit::Str(text),
+                                ..
+                            }) => Ok(text.clone()),
+                            other => Err(Error::new_spanned(other, "expected a string literal")),
+                        })
+                        .collect::<syn::Result<_>>()?;
+                    options.fields = Some(names);
+                }
+                "extends" => options.extends = Some(meta.value()?.parse()?),
+                "base" => options.base = Some(meta.value()?.parse()?),
+                "alias" => options.aliases.push(meta.value()?.parse()?),
+                "hidden" => options.hidden = true,
+                "enumerable" => options.enumerable = true,
+                "setup" => options.setup = true,
+                "class" => options.class = true,
                 "validate" => options.policy = Some(Policy::Validate),
                 _ => options.policy = Some(Policy::Coerce),
             }

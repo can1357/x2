@@ -776,6 +776,30 @@ impl Descriptor {
         }
     }
 
+    /// A complete data descriptor (every field present).
+    pub(super) const fn full_data(value: Value, writable: bool, enumerable: bool, configurable: bool) -> Self {
+        Self {
+            value: Some(value),
+            getter: None,
+            setter: None,
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+            writable: Some(writable),
+        }
+    }
+
+    /// A complete accessor descriptor; an absent half is `undefined`.
+    pub(super) const fn full_accessor(getter: Value, setter: Value, enumerable: bool, configurable: bool) -> Self {
+        Self {
+            value: None,
+            getter: Some(getter),
+            setter: Some(setter),
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+            writable: None,
+        }
+    }
+
     /// The descriptor `SetIntegrityLevel` applies to one key: non-configurable, and for a
     /// frozen data property also non-writable.
     pub(super) const fn locked(writable: Option<bool>) -> Self {

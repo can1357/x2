@@ -595,6 +595,9 @@ impl BunFlags {
         match arg {
             "--no-ffi-cc" => {}
             "--no-addons" => self.no_addons = true,
+            // Node's flags that gate tests of internals and experiments: accepted, without
+            // effect (x2 has no `internal/*` modules and warns as Node does by default).
+            "--expose-internals" | "--no-warnings" | "--experimental-quic" | "--experimental-stream-iter" => {}
             _ => return self.profiles.take(arg),
         }
         true

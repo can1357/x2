@@ -9,9 +9,12 @@ because Bun's tests run from the repository root: its ``bunfig.toml`` preloads
 A namespace's manifest (``manifests/<namespace>.json`` in the cache) lists the test files of
 its directories (Bun's test-file rule: a ``.test``/``_test``/``.spec``/``_spec`` stem with a
 JavaScript extension), every other file under them as fixtures, and the shared support files
-every Bun test needs. ``corpus/bun/<namespace>.xfail`` (``:`` written as ``-``) lists expected
-failures, one repository path per line with ``# <reason>: <detail>``; the reason must be one
-the roadmap allows (``REASONS``).
+every Bun test needs. A ``node:`` namespace also borrows the Node tests Bun vendors in
+``test/js/node/test/{parallel,sequential}`` whose file names match ``NODE_TESTS``, with Node's
+``test/fixtures`` as their fixtures; they are plain scripts (``is_node_test``).
+``corpus/bun/<namespace>.xfail`` (``:`` written as ``-``) lists expected failures, one
+repository path per line with ``# <reason>: <detail>``; the reason must be one the roadmap
+allows (``REASONS``).
 
 The npm packages a namespace's files import (``test/package.json`` dependencies at its
 versions, minus the names ``bun test`` aliases to ``bun:test``) are installed with ``bun
@@ -33,6 +36,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import oracle
@@ -43,16 +47,31 @@ TREES = "https://api.github.com/repos/oven-sh/bun/git/trees"
 CACHE = oracle.ROOT / "target" / "corpus-cache" / "bun" / REV
 XFAIL_DIR = oracle.CORPUS / "bun"
 
-# Directories (under the repository root) whose files a namespace borrows.
+# Directories and files (under the repository root) whose files a namespace borrows.
 NAMESPACES = {
     "bun:test": ["test/js/bun/test"],
+    "node:events": ["test/js/node/events", "test/js/node/child_process/fixtures/child-process-echo-options.js"],
+    "node:stream": ["test/js/node/stream"],
+    "node:net": ["test/js/node/net"],
+    "node:http": ["test/js/node/http"],
 }
+
+# File names of the vendored Node tests (`NODE_TEST_DIRS`) a namespace borrows.
+NODE_TESTS = {
+    "node:events": re.compile(r"test-events?-"),
+    "node:stream": re.compile(r"test-(stream|readable|writable|duplex|transform|passthrough)"),
+    "node:net": re.compile(r"test-net-"),
+    "node:http": re.compile(r"test-http[-.]"),
+}
+NODE_TEST_DIRS = ("test/js/node/test/parallel", "test/js/node/test/sequential")
+NODE_FIXTURES = "test/js/node/test/fixtures"
 
 # Files and directories every Bun test file needs: the runner configuration and preload, the
 # shared harness and what it imports, the tsconfig `paths` that name them, and Node's
 # `test/common` (vendored Node tests and some Bun tests load it).
 SUPPORT = [
     "bunfig.toml",
+    "bunfig.node-test.toml",
     "tsconfig.base.json",
     "test/bunfig.toml",
     "test/preload.ts",
@@ -123,6 +142,13 @@ def is_test_file(path: str) -> bool:
     return bool(dot) and f".{extension}" in JS_EXTENSIONS and stem.endswith(TEST_SUFFIXES)
 
 
+def is_node_test(path: str) -> bool:
+    """Whether Bun's runner (scripts/runner.node.ts `isNodeTest`) runs ``path`` as a script
+    rather than with ``bun test``."""
+    return any(f"js/{directory}/" in path
+               for directory in ("node/test/parallel", "node/test/sequential", "bun/test/parallel"))
+
+
 def _under(path: str, directory: str) -> bool:
     return path == directory or path.startswith(directory + "/")
 
@@ -137,9 +163,16 @@ def manifest(namespace: str) -> dict:
         return json.loads(cached.read_text(encoding="utf-8"))
     blobs = [entry["path"] for entry in tree() if entry["type"] == "blob"]
     tests, fixtures = [], []
+    node_tests = NODE_TESTS.get(namespace)
     for path in blobs:
         if any(_under(path, directory) for directory in NAMESPACES[namespace]):
             (tests if is_test_file(path) else fixtures).append(path)
+        elif node_tests is not None:
+            directory, _, name = path.rpartition("/")
+            if directory in NODE_TEST_DIRS and node_tests.match(name) and name.endswith(JS_EXTENSIONS):
+                tests.append(path)
+            elif _under(path, NODE_FIXTURES):
+                fixtures.append(path)
     support = []
     for item in SUPPORT:
         if not item.startswith("test/"):
@@ -158,7 +191,7 @@ def fetch(namespace: str, jobs: int = 16) -> dict:
               if not (CACHE / path).is_file()]
 
     def one(path: str) -> None:
-        _save(CACHE / path, _get(f"{RAW}/{path}"))
+        _save(CACHE / path, _get(f"{RAW}/{quote(path)}"))
 
     with ThreadPoolExecutor(jobs) as pool:
         list(pool.map(one, wanted))
@@ -190,8 +223,10 @@ def install(files: dict) -> list[str]:
     done = set(json.loads(marker.read_text(encoding="utf-8"))) if marker.is_file() else set()
     missing = sorted(wanted - done)
     if missing:
+        # One `node_modules` serves every namespace: keep what earlier installs put there.
+        everything = sorted(wanted | done)
         with tempfile.TemporaryDirectory() as staging:
-            manifest = {"private": True, "dependencies": {name: versions[name] for name in sorted(wanted)}}
+            manifest = {"private": True, "dependencies": {name: versions[name] for name in everything}}
             (Path(staging) / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
             if not _install_with(_bun(), ["install", "--ignore-scripts"], staging):
                 npm = shutil.which("npm")
@@ -202,7 +237,7 @@ def install(files: dict) -> list[str]:
             if modules.exists():
                 shutil.rmtree(modules)
             shutil.move(str(Path(staging) / "node_modules"), str(modules))
-        _save(marker, json.dumps(sorted(wanted)).encode())
+        _save(marker, json.dumps(everything).encode())
     return sorted(wanted)
 
 

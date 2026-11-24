@@ -20,7 +20,7 @@
 // `Duplex.from` of non-stream values and the `fromWeb` adapters (`node:stream/web` is the
 // WHATWG streams of the web globals).
 
-import { createReadableEventOps, nextTick } from "internal:loop";
+import { nextTick } from "internal:loop";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
@@ -1317,25 +1317,20 @@ function readableOnReadableAdded(self: Dynamic): void {
 	}
 }
 
-const [readableOn, readableRemoveListener] = createReadableEventOps(
-	EventEmitter.prototype.on,
-	readableOnDataAdded,
-	readableOnReadableAdded,
-	(self: Dynamic) => nextTick(updateReadableListening, self),
-);
+Readable.prototype.on = function on(this: Dynamic, ev: Dynamic, fn: Dynamic): Dynamic {
+	const res = Stream.prototype.on.call(this, ev, fn);
+	if (ev === "data") readableOnDataAdded(this);
+	else if (ev === "readable") readableOnReadableAdded(this);
+	return res;
+};
+Readable.prototype.addListener = Readable.prototype.on;
 
-for (const [prop, fn] of [
-	["on", readableOn],
-	["addListener", readableOn],
-	["removeListener", readableRemoveListener],
-	["off", readableRemoveListener],
-] as const) {
-	Object.defineProperty(Readable.prototype, prop, {
-		value: fn,
-		writable: true,
-		configurable: true,
-	});
-}
+Readable.prototype.removeListener = function removeListener(this: Dynamic, ev: Dynamic, fn: Dynamic): Dynamic {
+	const res = Stream.prototype.removeListener.call(this, ev, fn);
+	if (ev === "readable") nextTick(updateReadableListening, this);
+	return res;
+};
+Readable.prototype.off = Readable.prototype.removeListener;
 
 /** `Readable.from` (lib/internal/streams/from.js). */
 function readableFrom(iterable: Dynamic, opts?: Dynamic): Readable {

@@ -45,7 +45,7 @@ pub fn payload(options: TokenStream, item: &ItemStruct) -> syn::Result<TokenStre
 
 /// What a function of the block is exported as.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub enum Role {
     /// The class's constructor: no receiver, returns `Self`.
     Constructor,
     /// `&self`.
@@ -74,7 +74,7 @@ struct Member {
 }
 
 /// Removes the role and option attributes of a block function and returns what they say.
-fn take(attrs: &mut Vec<Attribute>) -> syn::Result<(Option<Role>, Options)> {
+pub fn take(attrs: &mut Vec<Attribute>) -> syn::Result<(Option<Role>, Options)> {
     let mut role = None;
     let mut options = None;
     let mut error = None;
@@ -123,6 +123,12 @@ impl Member {
         let returns = Returns::parse(&sig.output, Some(ty));
         let instance = matches!(returns, Returns::Instance { .. });
         let fail = |message: &str| Err(Error::new_spanned(sig, message));
+        if !options.aliases.is_empty() || options.hidden || options.enumerable || options.setup || options.class {
+            return fail("`alias`, `hidden`, `enumerable`, `class` and `setup` belong to open classes");
+        }
+        if params.this && (!params.receiver || marked.is_some_and(|role| role != Role::Setter)) {
+            return fail("in a sealed class, `this: This` follows `&self` in a method or setter: it names the payload's instance");
+        }
         let role = match marked {
             Some(Role::Constructor) if params.receiver || !instance => {
                 return fail(
@@ -272,6 +278,15 @@ pub fn methods(options: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStr
         ));
     }
     let options = Options::parse(options, Scope::Impl)?;
+    if options.open {
+        return crate::open::methods(options, item);
+    }
+    if options.module.is_some() || options.name.is_some() || options.fields.is_some() || options.extends.is_some() || options.base.is_some() {
+        return Err(Error::new_spanned(
+            &item.self_ty,
+            "`module`, `name`, `fields`, `extends` and `base` describe an open class: add `open`, or name a sealed class on its struct",
+        ));
+    }
     let languages = options.selected();
     let policy = options.policy.unwrap_or(Policy::Coerce);
     let ty = (*item.self_ty).clone();

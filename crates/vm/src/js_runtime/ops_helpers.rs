@@ -956,7 +956,7 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
 }
 
 /// `value instanceof ctor` (`InstanceofOperator`).
-fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
+pub(super) fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bool> {
     if is_primitive(ctor) || symbols::is_symbol(rt, ctor) {
         return Err(type_error(rt, "Right hand side of instanceof is not an object"));
     }

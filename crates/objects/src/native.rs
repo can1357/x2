@@ -299,6 +299,19 @@ pub fn get<T: NativeObject>(value: &Value) -> Option<&T> {
     Some(unsafe { &*object.payload().cast::<T>() })
 }
 
+/// The object of `owner` when its initialized payload holds the `len` bytes at `field`, for a
+/// store into that field to name the owner its write barrier needs (`vm::binding::Slot`).
+pub fn holder(owner: &Value, field: *const u8, len: usize) -> Option<NonNull<GcHeader>> {
+    let object = Gc::<Native>::downcast(*owner)?;
+    if object.operations.get().is_null() {
+        return None;
+    }
+    let start = object.payload().addr();
+    let end = object.as_ptr().addr().checked_add(object.content_size.get())?;
+    let address = field.addr();
+    (address >= start && address.checked_add(len)? <= end).then(|| NonNull::from(&object.header))
+}
+
 /// Updates owned-memory accounting without allocating, collecting, or running Python.
 ///
 /// Call after any owned-memory change, including before error returns, after dropping

@@ -22,6 +22,10 @@ pub use abi::MAX_INLINE_DICT_VALUES as MAX_INLINE_VALUES;
 // A predicted growable empty display or JS constructor reserves words, not a hash table.
 // Full literals and receivers past the limit materialize on the next structural write.
 const DYNAMIC_CAPACITY: usize = 8;
+// The 64-bit JIT uses one subtype field offset for both new_dynamic_with_type and
+// new_with_type, including after a compact receiver materializes its keys.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(Dict::INLINE_VALUES_OFFSET + DYNAMIC_CAPACITY * size_of::<Value>() == Dict::ORDINARY_SIZE);
 const MAX_TRANSITIONS: usize = 512;
 
 /// Per-interpreter hints for computed property names across compact objects with the

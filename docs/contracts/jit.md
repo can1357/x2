@@ -1223,13 +1223,16 @@ read again at the producer's start when the trace never touched it.
 **JS prototype walks** (`record/js.rs` `chain_property`). A JS property read or method lookup
 with a constant key walks the receiver's prototype chain at recording, at most eight
 objects, each exact JS dict storage: a metadata-free receiver behind its own dict guards, a
-`JsProtoDict`'s next object behind its `js_proto_link` identity guard, and rooted
+`JsProtoDict`'s next object behind a live `dict.prototype` identity guard, and rooted
 prototypes that carry descriptor metadata (builtin prototypes, `Object.defineProperty`
 targets) behind the keys versions of their storage and descriptor table
 (`access::guard_descriptor_table`). The table pins a `[[Prototype]]` override too
 (Generator.prototype's %IteratorPrototype%, an exact dict given one by
 `Object.setPrototypeOf`): setting the prototype re-versions the storage, so the walk follows
-the recorded override with no guard of its own. Anything else (an accessor, a dynamic key
+the recorded override with no guard of its own. On an exact `JsProtoDict`, ordinary and
+compact allocations keep the prototype at the same trailing-field offset, even after
+materialization. The trace reloads the link rather than assuming its value from the
+shape; an unbound or null link ends the walk. Anything else (an accessor, a dynamic key
 on descriptor storage) is the generic step.
 
 **Generator bodies** (jit-ir.md §5.8). `iter::iter_next` on an exact generator checks

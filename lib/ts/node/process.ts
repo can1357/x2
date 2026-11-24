@@ -242,6 +242,8 @@ let argvCache: string[] | undefined;
 let argvSource: Dynamic;
 let stdinCache: typeof stdin | undefined;
 let envCache: Dynamic;
+let configCache: Dynamic;
+let featuresCache: Dynamic;
 /** `process.versions`, built on first use. */
 let versionsCache: Dynamic;
 let exitCode: Dynamic;
@@ -409,6 +411,45 @@ class Process extends EventEmitter {
 
 	get ppid(): number {
 		return posix.getppid();
+	}
+
+	/** The runtime's features (`process.features`). */
+	get features(): Dynamic {
+		featuresCache ??= Object.freeze({
+			inspector: false,
+			debug: false,
+			uv: true,
+			ipv6: true,
+			tls_alpn: true,
+			tls_sni: true,
+			tls_ocsp: true,
+			tls: true,
+			cached_builtins: true,
+			require_module: true,
+			quic: false,
+			typescript: "transform",
+		});
+		return featuresCache;
+	}
+
+	/** The build configuration (`process.config`), as Bun reports it; built on first use. */
+	get config(): Dynamic {
+		if (configCache === undefined) {
+			const arch = this.arch;
+			configCache = Object.freeze({
+				target_defaults: Object.freeze({}),
+				variables: Object.freeze({
+					v8_enable_i18n_support: 1,
+					node_module_version: 147,
+					napi_build_version: 10,
+					node_byteorder: "little",
+					host_arch: arch,
+					target_arch: arch,
+					asan: 0,
+				}),
+			});
+		}
+		return configCache;
 	}
 
 	/** The exit code of a program that ends normally or calls `exit()` without one. */

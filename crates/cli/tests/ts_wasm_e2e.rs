@@ -3748,6 +3748,15 @@ delete child.memberTraceN;
 check(hotLookup(child, "memberTraceN", 128) === 1024, "delete reveals prototype");
 check(hotLookup(Object.create({ memberTraceN: 7 }), "memberTraceN", 128) === 1280, "different prototype");
 delete root.memberTraceN;
+const middle = Object.create({ memberTraceN: 8 });
+const leaf = Object.create(middle);
+check(hotLookup(leaf, "memberTraceN", 128) === 1408, "inherited through two links");
+Object.setPrototypeOf(middle, { memberTraceN: 13 });
+check(hotLookup(leaf, "memberTraceN", 128) === 2048, "replaced middle link without changing own keys");
+for (let i = 0; i < 12; i++) middle["field" + i] = i;
+check(hotLookup(leaf, "memberTraceN", 128) === 2048, "materialized middle retains its link");
+Object.setPrototypeOf(middle, null);
+check(Number.isNaN(hotLookup(leaf, "memberTraceN", 128)), "null middle link stops lookup");
 
 function hotUtf16(text: string, k: number, high: string, low: string, n: number): number {
     let sum = 0;

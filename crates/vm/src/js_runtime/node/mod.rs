@@ -1,0 +1,321 @@
+//! Node's `events`, `stream`, `net` and `http` classes as natives (ADR 0200).
+//!
+//! Each Node constructor is an open class (`vm::binding::open`): a JS heap class whose
+//! members are natives taking `this`, so `class X extends Readable` and ES5
+//! `Readable.call(this, opts)` both work. Node-visible state stays where Node keeps it, in
+//! own properties (`_events`, `_readableState`, …), and the hot state behind them lives in
+//! sealed `#[native]` records.
+//!
+//! The helpers here are the JS protocol as these natives use it: interned keys, property
+//! reads and writes, method calls that respect user overrides, `process.nextTick`, Node's
+//! coded errors and catching what a callback throws.
+//!
+//! The thin TS modules (`node:events`, …) re-export these natives from `internal:node/<name>`
+//! and add the helpers built from promises and async generators.
+
+pub(crate) mod events;
+
+use abi::Value;
+use objects::{Gc, MethodDef, PyResult, Raised, Rt, dict, string::Str};
+
+use super::ops_helpers::{get_prop, set_prop};
+use super::{call_this, is_callable, state_rt, vm_of};
+use crate::registry::StateKey;
+use crate::state::VmThread;
+
+/// `internal:node/<name>`: the native classes and functions the TS module `node:<name>`
+/// re-exports, built once per interpreter; `None` for a name without natives.
+///
+/// Each module installs its classes when first imported, so a class whose base another
+/// module exports (`net.Socket` extends `stream.Duplex`) can load that module then.
+///
+/// # Errors
+/// Allocation failures and errors raised while the classes are built.
+pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
+    static EVENTS: StateKey = StateKey::new("js.node.events.module");
+    let (key, export): (&'static StateKey, fn(&mut VmThread, Value) -> PyResult<()>) = match name {
+        "events" => (&EVENTS, events::export),
+        _ => return None,
+    };
+    let cached = vm.state(key);
+    if !cached.is_unbound() {
+        return Some(Ok(cached));
+    }
+    Some(abi::rooted(vm, 1, |vm, roots| {
+        let module = dict::new(&mut vm.rt)?;
+        roots.set(0, module);
+        export(vm, module)?;
+        vm.set_state(key, module);
+        Ok(module)
+    }))
+}
+
+/// The export `name` of the module `specifier`, loaded if need be: the base of a class
+/// whose parent another module defines (`base = ...` of an open class).
+///
+/// # Errors
+/// Loading the module; `AttributeError` when it has no such export.
+pub(crate) fn export_of(vm: &mut VmThread, specifier: &'static str, name: &'static str) -> PyResult<Value> {
+    let module = super::library::load(vm, specifier)?;
+    let key = super::name(&mut vm.rt, name)?;
+    objects::attribute::getattr(&mut vm.rt, module, key)
+}
+
+/// Sets `module[name] = value` on a module dict being built.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn export(rt: &mut Rt, module: Value, name: &'static str, value: Value) -> PyResult<()> {
+    let key = super::name(rt, name)?;
+    let module = Gc::<dict::Dict>::exact(module).expect("internal:node is a dict");
+    dict::setitem(rt, module, key, value)
+}
+
+/// Exports the native functions `defs` under their names.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn export_functions(rt: &mut Rt, module: Value, defs: &'static [MethodDef]) -> PyResult<()> {
+    for def in defs {
+        let function = objects::descr::new_native_function(rt, def, Value::NONE)?;
+        abi::rooted(rt, 1, |rt, held| {
+            held.set(0, function);
+            export(rt, module, def.name, held[0])
+        })?;
+    }
+    Ok(())
+}
+
+/// What a [`Key`] makes.
+#[derive(Clone, Copy)]
+enum KeyKind {
+    /// An interned string.
+    Name,
+    /// A fresh symbol with this description (`Symbol('kCapture')`).
+    Symbol,
+    /// `Symbol.for(text)`.
+    Registered,
+}
+
+/// A property key a native reads, made once per interpreter and kept there.
+///
+/// ```ignore
+/// static EVENTS: Key = Key::name("_events");
+/// static CAPTURE: Key = Key::symbol("kCapture");
+/// let events = node::get(rt, this, EVENTS.get(rt)?)?;
+/// ```
+pub(crate) struct Key {
+    state: StateKey,
+    text: &'static str,
+    kind: KeyKind,
+}
+
+impl Key {
+    /// The interned string `text`.
+    pub(crate) const fn name(text: &'static str) -> Self {
+        Self { state: StateKey::new(text), text, kind: KeyKind::Name }
+    }
+
+    /// A symbol of its own, described `description`.
+    pub(crate) const fn symbol(description: &'static str) -> Self {
+        Self { state: StateKey::new(description), text: description, kind: KeyKind::Symbol }
+    }
+
+    /// `Symbol.for(key)`.
+    pub(crate) const fn registered(key: &'static str) -> Self {
+        Self { state: StateKey::new(key), text: key, kind: KeyKind::Registered }
+    }
+
+    /// This interpreter's key.
+    ///
+    /// # Errors
+    /// Allocation failures the first time.
+    #[inline]
+    pub(crate) fn get(&'static self, rt: &mut Rt) -> PyResult<Value> {
+        let key = state_rt(rt, &self.state);
+        if key.is_unbound() { self.make(rt) } else { Ok(key) }
+    }
+
+    #[cold]
+    fn make(&'static self, rt: &mut Rt) -> PyResult<Value> {
+        let key = match self.kind {
+            KeyKind::Name => super::name(rt, self.text)?,
+            KeyKind::Symbol => super::symbols::new_described(rt, self.text)?,
+            KeyKind::Registered => super::symbols::for_key(rt, self.text)?,
+        };
+        vm_of(rt).set_state(&self.state, key);
+        Ok(key)
+    }
+}
+
+/// `obj[key]`.
+///
+/// # Errors
+/// What the property read throws (getters, proxies, `undefined`/`null` receivers).
+#[inline]
+pub(crate) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+    get_prop(rt, obj, key)
+}
+
+/// `obj[key] = value`.
+///
+/// # Errors
+/// What the assignment throws (setters, frozen objects, `undefined`/`null` receivers).
+#[inline]
+pub(crate) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
+    set_prop(rt, obj, key, value)
+}
+
+/// `delete obj[key]`; whether the property is gone.
+///
+/// # Errors
+/// `TypeError` for a non-configurable property; what a Proxy trap throws.
+pub(crate) fn delete(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
+    super::js_delete_prop(rt, Value::NONE, &[obj, key]).map(|deleted| deleted == Value::TRUE)
+}
+
+/// `LengthOfArrayLike(value)`.
+///
+/// # Errors
+/// What reading `length` or converting it throws.
+pub(crate) fn length(rt: &mut Rt, value: Value) -> PyResult<f64> {
+    let key = super::name(rt, "length")?;
+    let length = get_prop(rt, value, key)?;
+    let length = if length.is_int() { length.as_int() as f64 } else { super::js_to_number(rt, length)? };
+    Ok(if length.is_nan() { 0.0 } else { length.trunc().clamp(0.0, 9_007_199_254_740_991.0) })
+}
+
+/// `ToNumber(value) + delta` (`++x`, `x -= 1` on a number property).
+///
+/// # Errors
+/// What converting `value` throws.
+#[inline]
+pub(crate) fn add_number(rt: &mut Rt, value: Value, delta: i64) -> PyResult<Value> {
+    if value.is_int()
+        && let Some(sum) = value.as_int().checked_add(delta).and_then(Value::int)
+    {
+        return Ok(sum);
+    }
+    let sum = super::js_to_number(rt, value)? + delta as f64;
+    Ok(number(sum))
+}
+
+/// Whether `value` is a number equal to `n`.
+#[inline]
+pub(crate) fn number_is(value: Value, n: i64) -> bool {
+    (value.is_int() && value.as_int() == n) || (value.is_float() && value.as_f64() == n as f64)
+}
+
+/// `obj[key](...args)`: the method found by property lookup, so a user override runs.
+///
+/// # Errors
+/// `TypeError` when the property is not callable; what the method throws.
+pub(crate) fn call_method(rt: &mut Rt, obj: Value, key: Value, args: &[Value]) -> PyResult<Value> {
+    let method = get_prop(rt, obj, key)?;
+    if !is_callable(rt, method) {
+        return Err(not_a_function(rt, key));
+    }
+    call_this(rt, method, obj, args)
+}
+
+/// `TypeError: <key> is not a function`.
+#[cold]
+pub(crate) fn not_a_function(rt: &mut Rt, key: Value) -> Raised {
+    let shown = super::ops_helpers::to_text(rt, key).unwrap_or_default();
+    super::type_error(rt, format_args!("{shown} is not a function"))
+}
+
+/// Throws the JS value `value` (`throw value`).
+#[cold]
+pub(crate) fn throw(rt: &mut Rt, value: Value) -> Raised {
+    match super::wrap_thrown_value(rt, value) {
+        Ok(exception) => rt.raise_value(exception),
+        Err(raised) => raised,
+    }
+}
+
+/// The JS value of the exception a callback just raised (what `catch (e)` binds). An
+/// uncatchable exception (`SystemExit`, interrupts) stays pending and comes back as `Err`.
+///
+/// # Errors
+/// The uncatchable exception.
+pub(crate) fn caught(rt: &mut Rt) -> PyResult<Value> {
+    super::promise::caught(vm_of(rt))
+}
+
+/// `process.nextTick(callback, ...args)`.
+///
+/// # Errors
+/// Allocation failures; what an `async_hooks` init hook throws.
+pub(crate) fn next_tick(rt: &mut Rt, callback: Value, args: &[Value]) -> PyResult<()> {
+    super::host::schedule_tick(rt, callback, args)
+}
+
+/// Calls the export `name` of `internal:errors` (Node's error factories) and returns the
+/// error it makes, for a native to throw.
+///
+/// # Errors
+/// Loading the module; what the factory throws.
+pub(crate) fn node_error(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<Value> {
+    super::intl::call_export(rt, "internal:errors", name, args)
+}
+
+/// Throws `internal:errors`' `name(...args)`.
+#[cold]
+pub(crate) fn throw_node_error(rt: &mut Rt, name: &'static str, args: &[Value]) -> Raised {
+    match node_error(rt, name, args) {
+        Ok(error) => throw(rt, error),
+        Err(raised) => raised,
+    }
+}
+
+/// Validates `value` with `internal:validators`' `name(value, ...args)` (cold paths only:
+/// the natives test the accepted types themselves first).
+///
+/// # Errors
+/// The validator's error.
+#[cold]
+pub(crate) fn validate(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<()> {
+    super::intl::call_export(rt, "internal:validators", name, args).map(drop)
+}
+
+/// A plain object (`{}`) with `Object.prototype`.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn new_object(rt: &mut Rt) -> PyResult<Value> {
+    dict::new(rt)
+}
+
+/// An object with a null prototype (`{ __proto__: null }`).
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn new_null_object(rt: &mut Rt) -> PyResult<Value> {
+    super::new_proto_dict_rt(rt, Value::NONE)
+}
+
+/// A number value from an `f64`, an immediate int when integral and in range.
+#[inline]
+pub(crate) fn number(f: f64) -> Value {
+    super::number_value(f)
+}
+
+/// `undefined` or `null`.
+#[inline(always)]
+pub(crate) const fn is_nullish(value: Value) -> bool {
+    value.is_undefined() || value.is_none()
+}
+
+/// Whether `callable` is the native function made from `def`, so a native may run the
+/// definition's Rust body directly instead of calling through the JS protocol.
+#[inline]
+pub(crate) fn is_native(callable: Value, def: &'static MethodDef) -> bool {
+    objects::descr::native_def(callable).is_some_and(|found| core::ptr::eq(found, def))
+}
+
+/// Whether `value` is the string `text`.
+#[inline]
+pub(crate) fn str_is(value: Value, text: &str) -> bool {
+    Gc::<Str>::exact(value).is_some_and(|string| super::str_is(string, text))
+}
