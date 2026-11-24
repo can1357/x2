@@ -664,6 +664,9 @@ fn is_commonjs(
         .find(|stmt| matches!(stmt, ast::Stmt::Import(_) | ast::Stmt::Export(..)));
     let top_level_await = table.funcs[scope::MODULE].is_async;
     let module_syntax = declaration.is_some() || program.has_export || top_level_await;
+    if module_syntax && let Some(span) = program.top_level_return {
+        return Err(CompileError::at("`return` is only valid inside a function", span));
+    }
     if is(["cjs", "cts"]) {
         if let Some(stmt) = declaration {
             let message = if matches!(stmt, ast::Stmt::Import(_)) {

@@ -75,6 +75,9 @@ pub struct Program<'a> {
     pub is_module: bool,
     /// Whether the outermost statement list had an export, even if it was erased.
     pub has_export: bool,
+    /// The first `return` outside any function: valid only in a CommonJS module, whose body
+    /// Node runs as a function ([`crate::compile_module`] rejects it in an ES module).
+    pub top_level_return: Option<Span>,
     /// Callable source needs JavaScript emission instead of the original TS/JSX text.
     pub lower_callable_source: bool,
 }

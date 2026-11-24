@@ -551,7 +551,11 @@ impl<'a> Parser<'a> {
     fn parse_return(&mut self) -> PResult<Stmt<'a>> {
         let start = self.span();
         if !self.in_function {
-            return Err(self.error_here("`return` is only valid inside a function"));
+            // A module's top level may turn out to be CommonJS, whose body is a function.
+            if self.mode != Mode::Module || self.in_class || self.in_namespace {
+                return Err(self.error_here("`return` is only valid inside a function"));
+            }
+            self.top_level_return.get_or_insert(start);
         }
         self.advance();
         let arg = if matches!(self.peek(), TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof)

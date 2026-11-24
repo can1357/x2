@@ -215,6 +215,7 @@ pub(crate) fn parse_source<'a>(
         body: body.into_bump_slice(),
         is_module: mode == Mode::Module,
         has_export: parser.has_export,
+        top_level_return: parser.top_level_return,
         lower_callable_source: dialect == Dialect::TypeScript || parser.jsx.is_some_and(|jsx| jsx.parsed_element),
     })
 }
@@ -293,6 +294,8 @@ struct Parser<'a> {
     /// Whether a top-level statement started with `export`, even one erased as type-only
     /// ([`Program::has_export`]).
     has_export: bool,
+    /// The first `return` at a module's top level ([`Program::top_level_return`]).
+    top_level_return: Option<Span>,
     /// JSX grammar is enabled even if the lexer encountered no element.
     jsx_enabled: bool,
     /// JSX elements to lower, or failed element starts to diagnose.
@@ -326,6 +329,7 @@ impl<'a> Parser<'a> {
             value_refs: Vec::new(),
             import_aliases: Vec::new(),
             has_export: false,
+            top_level_return: None,
             output_attributes: None,
             jsx_enabled: false,
             jsx: None,
