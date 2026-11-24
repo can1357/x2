@@ -3,7 +3,6 @@ import * as io from "internal:spawn";
 import * as errno from "py:errno";
 import * as posix from "py:posix";
 import * as termios from "py:termios";
-import * as tty from "py:tty";
 import { Readable } from "node:stream";
 import { systemError } from "internal:bun/errors";
 
@@ -73,10 +72,24 @@ class TerminalInput extends Stdin {
 	setRawMode(enabled: boolean): this {
 		if (Boolean(enabled) === this.isRaw) return this;
 		if (enabled) {
-			this.#saved = tty.setraw(this.fd, termios.TCSANOW);
+			const saved = termios.tcgetattr(this.fd);
+			const [input, output, control, local, ispeed, ospeed, cc] = saved;
+			const chars = cc.slice();
+			chars[termios.VMIN] = 1;
+			chars[termios.VTIME] = 0;
+			// libuv's UV_TTY_MODE_RAW disables cooked input, not output processing.
+			// In particular, a newline must still move the cursor to the next row's start.
+			termios.tcsetattr(this.fd, termios.TCSADRAIN, [
+				input & ~(termios.BRKINT | termios.ICRNL | termios.INPCK | termios.ISTRIP | termios.IXON),
+				output | termios.ONLCR,
+				control | termios.CS8,
+				local & ~(termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG),
+				ispeed, ospeed, chars,
+			]);
+			this.#saved = saved;
 			process.once("exit", this.#restore);
 		} else {
-			termios.tcsetattr(this.fd, termios.TCSANOW, this.#saved);
+			termios.tcsetattr(this.fd, termios.TCSADRAIN, this.#saved);
 			process.removeListener("exit", this.#restore);
 		}
 		this.isRaw = Boolean(enabled);

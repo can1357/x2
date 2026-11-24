@@ -98,6 +98,34 @@ impl Pty {
 }
 
 #[test]
+fn js_raw_input_preserves_output_newlines_and_delivers_shortcuts() {
+    let mut pty = Pty::open();
+    let mut child = Command::new(support::x2())
+        .args(["-e", r#"
+const input = process.stdin;
+input.setRawMode(true);
+input.setEncoding("utf8");
+input.once("data", key => {
+    process.stdout.write("key " + key.charCodeAt(0) + "\n");
+    input.pause();
+    input.setRawMode(false);
+});
+process.stdout.write("ready\n");
+"#])
+        .stdin(pty.stream())
+        .stdout(pty.stream())
+        .stderr(pty.stream())
+        .spawn()
+        .expect("start JS on the terminal");
+    let mut output = Vec::new();
+    assert!(pty.read_until(&mut child, &mut output, |s| s.contains("ready")).is_none(), "{output:?}");
+    pty.master.write_all(b"\x01").expect("type Ctrl+A without Enter");
+    let status = pty.read_until(&mut child, &mut output, |_| false).expect("terminal child exited");
+    assert!(status.success(), "{status}: {output:?}");
+    assert_eq!(output, b"ready\r\nkey 1\r\n");
+}
+
+#[test]
 fn a_terminal_session_runs_the_highlighting_auto_indenting_repl() {
     let mut pty = Pty::open();
     let history = env::temp_dir().join(format!("x2-repl-history-{}", process::id()));
