@@ -1506,6 +1506,16 @@ fn guard_class_version(
     Ok(expected)
 }
 
+/// Load the current callable from a rooted staticmethod wrapper. A class version
+/// pins the wrapper itself, not the field its own `__init__` can replace.
+pub(super) fn wrapped_callable(rec: &mut Recorder, wrapper: Value) -> RecResult<IrRef> {
+    let field = objects::descr::WRAPPED_CALLABLE_FIELD;
+    let capacity = instance_fields(runtime(rec), wrapper, field).ok_or(Abort("invalid static wrapper"))?;
+    let wrapper = rec.kobj(wrapper)?;
+    let at = field_ref(rec, wrapper, capacity, field)?;
+    rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)
+}
+
 /// Reads an own JS constructor data property behind the class-version proof from the VM.
 /// Wrapped callables are reloaded, and the method form also guards the `this` convention.
 pub(super) fn js_class_static(rec: &mut Recorder, insn: &Insn, name: Gc<Str>, method: bool) -> RecResult<bool> {
@@ -1523,11 +1533,8 @@ pub(super) fn js_class_static(rec: &mut Recorder, insn: &Insn, name: Gc<Str>, me
         ClassStatic::Value(value) => (value, rec.constant(value)?),
         ClassStatic::Wrapper(wrapper) => {
             let field = objects::descr::WRAPPED_CALLABLE_FIELD;
-            let capacity = instance_fields(rt, wrapper, field).ok_or(Abort("invalid static wrapper"))?;
             let observed = instance::field(rt, wrapper, field);
-            let wrapper = rec.kobj(wrapper)?;
-            let at = field_ref(rec, wrapper, capacity, field)?;
-            let held = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            let held = wrapped_callable(rec, wrapper)?;
             if !method {
                 let unbound = rec.kval(Value::UNBOUND)?;
                 rec.guard(IrOp::NE, held, unbound)?;

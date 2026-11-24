@@ -178,9 +178,46 @@ fn storage_slow(rt: &mut Rt, this: Value) -> PyResult<Value> {
 #[cold]
 fn new_storage(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let ty = private_type(rt, &TABLE_TYPE)?;
-    let fresh = native::alloc(rt, ty, Table::default())?;
+    // SAFETY: an empty table has no outgoing GC edges.
+    let fresh = unsafe { native::alloc_direct(rt, ty, Table::default()) }?;
     instance::set_field(rt, this, STORAGE, fresh);
     Ok(fresh)
+}
+
+/// Recording-time proof for zero-argument `new Map()`/`new Set()`. Their public
+/// constructors are mutable Python types; the caller guards both versions and
+/// the callable in the exact staticmethod wrapper before bypassing the hooks.
+pub fn empty_collection_plan(rt: &Rt, ctor: Value) -> Option<(Gc<Type>, Value, Value, Gc<Type>)> {
+    use objects::{Slot, descr};
+    let class = Gc::<Type>::downcast(ctor)?;
+    let defs = if type_rt(rt, &JS_SET_TYPE) == Some(class) { SET_METHODS }
+        else if type_rt(rt, &JS_MAP_TYPE) == Some(class) { MAP_METHODS }
+        else { return None };
+    if class.version.get() == 0 || class.ty().version.get() == 0
+        || class.has_flags(TypeFlags::ABSTRACT) || !typeops::uses_default_type_call(rt, class)
+        || typeops::instantiation_disallowed(rt, class) { return None; }
+    let wrapper = class.slot(Slot::New)?;
+    if !rt.is_exact(wrapper, BuiltinType::StaticMethod) { return None; }
+    let target = instance::field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD);
+    if !descr::native_def(target).is_some_and(|def| core::ptr::eq(def, &defs[0]))
+        || !descr::native_def(class.slot(Slot::Init)?).is_some_and(|def| core::ptr::eq(def, &defs[1]))
+    { return None; }
+    Some((class, wrapper, target, type_rt(rt, &TABLE_TYPE)?))
+}
+
+/// Constructs the two fresh allocations used by the builtin zero-argument constructor.
+///
+/// # Safety
+/// Both types come from the live `empty_collection_plan`, with its guards intact.
+pub unsafe fn trace_empty_collection(rt: &mut Rt, class: Gc<Type>, table_class: Gc<Type>) -> PyResult<Value> {
+    let object = instance::new(rt, class)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, object);
+        // SAFETY: a newly allocated empty table has no outgoing edges.
+        let table = unsafe { native::alloc_direct(rt, table_class, Table::default()) }?;
+        instance::set_field(rt, object, STORAGE, table);
+        Ok(object)
+    })
 }
 
 /// Iterates an iterable, feeding each item to `each`.

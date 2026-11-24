@@ -19,6 +19,19 @@ function keysValues(map, set) {
     }
     return out;
 }
+function freshCollections(n) {
+    let last = null;
+    for (let i = 0; i < n; i++) {
+        const m = new Map(), s = new Set();
+        if (m.size !== 0 || s.size !== 0 || last === s) throw Error('shared collection');
+        m.set(i, s);
+        s.add(m);
+        if (m.get(i) !== s || !s.has(m)) throw Error('lost collection storage');
+        last = s;
+    }
+    return last;
+}
+check(freshCollections(200).size === 1, 'fresh default constructors');
 const map = new Map();
 for (let i = 0; i < 40; i++) map.set(`key${i}`, { n: i });
 const set = new Set();

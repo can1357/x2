@@ -131,7 +131,7 @@ fn collection_loops_and_computed_affixes_step_in_ir() {
     let output = same_everywhere(data!("jit_collection_loops.js"));
     assert_eq!(output, "collection loops ok\n");
     let blocks = ir_blocks(data!("jit_collection_loops.js"));
-    for kernel in [":js_table_iter_entry", ":js_str_affix"] {
+    for kernel in [":js_table_iter_entry", ":js_str_affix", ":js_empty_collection"] {
         assert!(blocks.iter().any(|b| b.contains(kernel)), "no {kernel}");
     }
 }

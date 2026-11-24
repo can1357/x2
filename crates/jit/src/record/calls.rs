@@ -1985,6 +1985,21 @@ fn js_new(
         rec.set(insn.a, error);
         return Ok(true);
     }
+    if insn.c == 1 && let Some((class, wrapper, target, table_class)) = js_runtime::empty_collection_plan(rt, ctor) {
+        let intrinsic_ref = value_ref(rec, callee_slot)?;
+        guard_identity(rec, intrinsic_ref, intrinsic)?;
+        let ctor_ref = value_ref(rec, insn.b)?;
+        guard_identity(rec, ctor_ref, ctor)?;
+        let class = guard_constructor_class(rec, class)?;
+        let held = access::wrapped_callable(rec, wrapper)?;
+        guard_identity(rec, held, target)?;
+        helpers::guard_unobserved_allocs(rec)?;
+        let table = rec.kobj(table_class.value(rt))?;
+        let instance = helpers::call(rec, helpers::constructors::JS_EMPTY_COLLECTION, &[class, table])?;
+        rec.guard_accepted(instance)?;
+        rec.set(insn.a, instance);
+        return Ok(true);
+    }
     let Some((plan, arity)) = js_runtime::js_new_plan(rt, ctor) else {
         return js_new_native(rec, insn, callee_slot, intrinsic, ctor);
     };

@@ -1798,6 +1798,12 @@ dense array can guard one in-bounds slot against live `x` and return `true`. A c
 slot exits before the call; it is not proof of absence. Holes and own descriptors are
 excluded before skipping earlier indexed gets. Other hits and misses keep SameValueZero.
 
+Empty `new Map()` and `new Set()` can construct the public instance and its private
+table directly after the table type has been initialized. Both allocations remain fresh.
+The trace guards the intrinsic, exact registered constructor, class/metaclass versions
+and the current callable of the `__new__` staticmethod wrapper; allocation observers
+or non-default hooks keep the normal call path. An iterable is never consumed here.
+
 **JS `Map`/`Set` leaves** (`record/calls/js_leaf.rs` `on_table`, `access::js_table`,
 `helpers::natives`). A `get`/`has` (Map) or `has` (Set) whose observed probe is short and
 decided by bit identity is probed inline instead (`access::js_collection_probe`, guarded on
