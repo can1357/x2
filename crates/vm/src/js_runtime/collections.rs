@@ -445,10 +445,14 @@ fn set_for_each(rt: &mut Rt, this: Value, callback: Value, this_arg: Value) -> P
 // ---------------------------------------------------------------------------------------
 
 /// What an iterator yields per entry.
-#[derive(Clone, Copy)]
-pub(super) enum Pick {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Pick {
+    /// The key (a `Set`'s member).
     Keys,
+    /// The value (a `Set`'s member).
     Values,
+    /// A fresh `[key, value]` array.
     Entries,
 }
 
@@ -483,7 +487,8 @@ pub(super) fn new_iterator(rt: &mut Rt, this: Value, pick: Pick) -> PyResult<Val
 /// A fresh iterator over the table `table` of a `Map` (`map`) or `Set`.
 fn alloc_iterator(rt: &mut Rt, table: Value, map: bool, pick: Pick) -> PyResult<Value> {
     let ty = private_type(rt, if map { &MAP_ITERATOR_TYPE } else { &SET_ITERATOR_TYPE })?;
-    let iterator = Iter { table, pick, cursor: Cell::new(Cursor::default()), done: Cell::new(false) };
+    let cursor = table::of(&table).start();
+    let iterator = Iter { table, pick, cursor: Cell::new(cursor), done: Cell::new(false) };
     // SAFETY: the iterator's only edge, `table`, is a `Value` held inline in the payload.
     unsafe { native::alloc_direct(rt, ty, iterator) }
 }
@@ -689,6 +694,42 @@ pub(super) fn trace_classes(rt: &Rt, this: Value, map: bool) -> Option<(Gc<Type>
 /// directly.
 pub(super) fn trace_iterator_class(rt: &Rt, this: Value) -> Option<Gc<Type>> {
     is_iterator(rt, this).then(|| rt.type_of(this))
+}
+
+/// What a trace step of the `Map`/`Set` iterator `this` yields when
+/// [`trace_iterator_entry`] takes an entry now: its exact class (the trace guards it) and pick.
+pub(super) fn trace_iterator_plan(rt: &Rt, this: Value) -> Option<(Gc<Type>, Pick)> {
+    if !is_iterator(rt, this) {
+        return None;
+    }
+    let iterator = native::get::<Iter>(&this)?;
+    let steps = !iterator.done.get() && table::of(&iterator.table).trace_steps(iterator.cursor.get());
+    steps.then(|| (rt.type_of(this), iterator.pick))
+}
+
+/// Entry stride and offsets of the key, value and hash words of the entry address
+/// [`trace_iterator_entry`] returns.
+pub(super) const TRACE_ENTRY_LAYOUT: [i64; 4] = table::TRACE_ENTRY_LAYOUT;
+
+/// One step of the iterator `this` yielding `pick` (a [`Pick`] as `i64`): the address of the entry it passes, or 0,
+/// with nothing changed, when the step needs the interpreter (another pick, the end, a hole,
+/// a table that moved its entries). The entry is valid until the table next changes.
+///
+/// # Safety
+/// `this` is of the exact class [`trace_iterator_plan`] gave.
+pub(super) unsafe fn trace_iterator_entry(this: Value, pick: i64) -> usize {
+    // SAFETY: caller contract; only `alloc_iterator` instantiates the iterator classes.
+    let iterator = unsafe { native::get_unchecked::<Iter>(&this) };
+    if iterator.done.get() || iterator.pick as i64 != pick {
+        return 0;
+    }
+    let mut cursor = iterator.cursor.get();
+    // SAFETY: an iterator's table is always a storage table.
+    let Some(address) = unsafe { guarded(&iterator.table) }.trace_step(&mut cursor) else {
+        return 0;
+    };
+    iterator.cursor.set(cursor);
+    address
 }
 
 /// The table of `storage`.

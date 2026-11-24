@@ -8,6 +8,8 @@ use objects::{Gc, MethodDef, PyResult, Rt, Type};
 
 use super::{collections, globals, protos};
 
+pub use super::collections::Pick as IteratorPick;
+
 /// A supported JS builtin, identified by its immutable definition, not a property name.
 #[allow(missing_docs)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -413,6 +415,28 @@ impl JsLeaf {
     /// the `{ value, done }` result.
     pub fn step_iterator(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
         collections::iterator_next(rt, iterator)
+    }
+
+    /// For a `Map`/`Set` iterator whose next step a trace can take in IR
+    /// ([`Self::iterator_entry`], then the entry's words at [`Self::ITERATOR_ENTRY_LAYOUT`]):
+    /// its exact class, which the trace guards, and what it yields.
+    pub fn iterator_plan(rt: &Rt, iterator: Value) -> Option<(Gc<Type>, IteratorPick)> {
+        collections::trace_iterator_plan(rt, iterator)
+    }
+
+    /// Entry stride and offsets of the key, value and hash words of an
+    /// [`Self::iterator_entry`] address.
+    pub const ITERATOR_ENTRY_LAYOUT: [i64; 4] = collections::TRACE_ENTRY_LAYOUT;
+
+    /// One step of a `Map`/`Set` iterator yielding `pick` (an [`IteratorPick`] as `i64`):
+    /// the address of the entry passed, or 0 with nothing changed when the step needs the
+    /// interpreter. The entry stays valid until its table next changes.
+    ///
+    /// # Safety
+    /// `iterator` is of the exact class [`Self::iterator_plan`] gave.
+    pub unsafe fn iterator_entry(iterator: Value, pick: i64) -> usize {
+        // SAFETY: caller contract.
+        unsafe { collections::trace_iterator_entry(iterator, pick) }
     }
 }
 

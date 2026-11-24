@@ -1461,6 +1461,18 @@ fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     Ok(found.map_or_else(|| int_value(-1), index_value))
 }
 
+/// `text.startsWith(needle)` (or `endsWith`, `suffix`) without a position: UTF-16 units
+/// compared, as the method does for string arguments.
+pub fn has_affix(text: Gc<Str>, needle: Gc<Str>, suffix: bool) -> bool {
+    if let Some(bytes) = string::narrow_units(&text) {
+        return string::narrow_units(&needle).is_some_and(|pattern| {
+            if suffix { bytes.ends_with(pattern) } else { bytes.starts_with(pattern) }
+        });
+    }
+    let (units, pattern) = (utf16_units(text), utf16_units(needle));
+    if suffix { units.ends_with(&pattern) } else { units.starts_with(&pattern) }
+}
+
 enum Search { Includes, Starts, Ends }
 
 fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value> {

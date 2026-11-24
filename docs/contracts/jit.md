@@ -589,21 +589,41 @@ now; a loop that runs past 4056 passes during an import is traced.
   `link_exit`, come back) and that parent exit is given up, unless the root is retired
   instead (below). A root trace stops growing side traces after `MAX_SIDE` installs
   (100, `maxside`) or once the installed side code reaches 128 KiB. The byte budget
-  also limits compilation in trees with a few large side traces. At `MAX_TRACES`
-  (1000, `maxtrace`) live
-  traces or a full machine-code area the engine flushes, and after `MAX_FLUSHES` (2) flushes it
-  stops compiling for the run (installed traces keep running). Entry traces: once
+  also limits compilation in trees with a few large side traces. Entry traces: once
   `SHORT_RUN_MIN_ENTRIES` (64) entries ran, more than half of them leaving through the entry
   guards (snapshot 0, never a fast exit, so the engine counts it) retires the trace and
   blacklists its anchor.
+- **Capacity.** Only the machine-code area (`--jit-maxmcode`, §10.3) bounds the traces: there
+  is no trace-count limit (LuaJIT's `maxtrace`) and compiling never stops for the run. A root
+  install that finds the area full flushes everything (`[jit] flush (machine-code area full)`,
+  as LuaJIT's `lj_trace_flushall`) and assembles again; a side install that finds it full
+  aborts (its parent may be on the native stack) and the next anchor trip with no trace
+  running flushes. The flush clears penalties, blacklists and failure budgets, so a hot loop
+  records again after `--jit-hotloop` iterations. Trace metadata (snapshots, exit counters,
+  roots) grows with the code, so the area bounds it too. Individual cold traces are not
+  evicted: the area is a bump allocator whose code is reclaimed whole, and traces link into
+  each other (parent exits, stitches, entry links), so a partial eviction would need a free
+  list and the unlinking a flush does wholesale. A long-lived program (the omp TUI: 3000
+  traces, 7.5 MB, by the time its model picker opens) used to hit the former limits (1000
+  live traces, then two flushes, then no compiling for the rest of the run) during startup
+  and ran everything after it in the interpreter.
+- **Nested activations.** A trip is refused while a trace entered in the current driver
+  activation still runs: the interpreter only steps that trace's `CALLG`s there, and a
+  recording would return into machine code. A trip in a driver activation that a running
+  trace's helper started (a native's callback, a non-inlined call: `frame::run_nested`)
+  records: that activation runs to its end before the trace resumes, and a recording ends or
+  aborts at its root frame's return or raise. `run_nested` saves the engine's running trace
+  activations (`JitEngine::running_traces`) as `JitLocal::floor_running`; the trip compares
+  the current count with it. Before, any running trace refused every trip: in the omp TUI a
+  render-loop trace stayed on the stack under all UI code, which then never compiled.
 - **Recording churn.** `mostly fallback` and `exception` (an entry of a function that raises
   with no handler in its frame) give an anchor up at their second occurrence in a row
   (`QUICK_GIVE_UP`), and `empty trace` (and, for an entry, `raise out of the frame`) at once.
   Every code object has a failure budget: after
   `CODE_FAILURE_BUDGET` (12) given-up recordings (`PRODUCTIVE_FAILURE_BUDGET`, 48, once it has
   an installed trace) it starts no more recordings (root or side) until the next flush.
-  Recordings are bounded by counts only (this budget, penalties and blacklisting, `MAX_TRACES`
-  and `MAX_FLUSHES`): no rule reads a clock, so the same program makes the same decisions on
+  Recordings are bounded by counts only (this budget, penalties and blacklisting, the
+  machine-code area): no rule reads a clock, so the same program makes the same decisions on
   any machine load. (The former record-time budget, 50 ms and 5% of the engine's lifetime,
   cut raytrace's side traces 27–35 on a loaded machine: 14% slower.)
 - **No identical re-recordings.** An anchor retired as unprofitable is re-recorded only after a

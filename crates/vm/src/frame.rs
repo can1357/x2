@@ -1333,6 +1333,12 @@ pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u
     // floor of the explicit collection's native-stack scan for the nested run.
     let floor = NativeFloor::capture();
     let saved_floor = vm.swap_driver_native_sp(floor.address());
+    // The traces running as this activation starts (jit.md §10.5 "Nested activations").
+    let running = vm.jit_engine_ptr().map_or(0, |engine| {
+        // SAFETY: the installed engine lives until this VM drops or replaces it.
+        unsafe { engine.as_ref() }.running_traces()
+    });
+    let saved_running = vm.jit_local.floor_running.replace(running);
     let th = vm.thread_ptr();
     // SAFETY: `th` is this state's thread; the driver only reaches it through `th`.
     let word = unsafe {
@@ -1368,6 +1374,7 @@ pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u
         word
     };
     vm.swap_driver_native_sp(saved_floor);
+    vm.jit_local.floor_running.set(saved_running);
     hint::black_box(&floor);
     word
 }

@@ -577,6 +577,37 @@ impl Table {
         native::sync_external::<Self>(rt, &owner);
     }
 
+    /// A cursor before every entry, at the head under the current epoch: what
+    /// `Cursor::default()` resolves to on its first step, so that step needs no epoch catch-up.
+    pub(super) fn start(&self) -> Cursor {
+        Cursor { seq: 0, pos: self.head.get(), epoch: self.epoch.get() }
+    }
+
+    /// The step a trace takes: the address of the live entry at `cursor` (its words at
+    /// [`TRACE_ENTRY_LAYOUT`]) while the entry positions have not moved since its last step,
+    /// advancing it past the entry as [`Self::next`] does. `None`, leaving `cursor` alone, for
+    /// a moved table, a hole (the step builds the live index) or the end; [`Self::next`]
+    /// decides those.
+    pub(super) fn trace_step(&self, cursor: &mut Cursor) -> Option<usize> {
+        if cursor.epoch != self.epoch.get() {
+            return None;
+        }
+        // SAFETY: Table is thread-confined and no mutable borrow is held while a trace runs;
+        // the caller reads the entry before anything can mutate the table.
+        let entries = unsafe { &*self.entries.as_ptr() };
+        // Every entry before the head is a hole, so a live entry at `pos` is past it.
+        let entry = entries.get(cursor.pos).filter(|entry| entry.is_live())?;
+        cursor.pos += 1;
+        cursor.seq = entry.seq + 1;
+        Some(core::ptr::from_ref(entry).addr())
+    }
+
+    /// Whether [`Self::trace_step`] takes an entry at `cursor` now.
+    pub(super) fn trace_steps(&self, cursor: Cursor) -> bool {
+        cursor.epoch == self.epoch.get()
+            && self.entries.borrow().get(cursor.pos).is_some_and(Entry::is_live)
+    }
+
     /// The next live entry at or after `cursor`, advancing it past the entry.
     pub(super) fn next(&self, rt: &mut Rt, owner: Value, cursor: &mut Cursor) -> Option<(Value, Value)> {
         let mut index_built = false;

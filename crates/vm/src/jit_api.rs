@@ -124,6 +124,10 @@ pub struct JitLocal {
     pub parked_trace_overflow: RefCell<Vec<ParkedTraceEntries>>,
     /// Parked baseline activations on this native stack.
     pub parked_baseline: Cell<u32>,
+    /// The engine's running trace activations ([`JitEngine::running_traces`]) when the
+    /// current driver activation started (`frame::run_nested`): more now means a trace was
+    /// entered in this activation and still runs.
+    pub floor_running: Cell<u32>,
 }
 
 impl JitLocal {
@@ -144,6 +148,7 @@ impl JitLocal {
             parked_trace: Cell::new(None),
             parked_trace_overflow: RefCell::new(Vec::new()),
             parked_baseline: Cell::new(0),
+            floor_running: Cell::new(0),
         }
     }
 }
@@ -230,6 +235,9 @@ pub trait JitEngine {
     /// A native call from its interpreter step can have trace-only roots in machine
     /// registers and spills, despite the bytecode call window being published.
     fn has_running_trace(&self) -> bool;
+
+    /// Trace activations running on any thread's native stack, parked ones included.
+    fn running_traces(&self) -> u32;
 
     /// Reports the heap objects the engine's traces hold (constants embedded in machine code,
     /// the code objects they start in) as collector roots.

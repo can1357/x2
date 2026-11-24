@@ -83,8 +83,23 @@ pub(super) fn lower(
     if args.len() > max_bounds || !args.clone().all(|s| rec.value(s).is_int()) {
         return Ok(None);
     }
-    let Some(text) = inline_latin1(first.value(rec)) else { return Ok(None) };
     let pattern = rec.value(arg);
+    if js && !find && args.is_empty() && first.value(rec).is_str() && pattern.is_str() {
+        // Only a constant short Latin-1 affix is compared inline; a needle the trace computes
+        // (a fresh prefix per outer iteration) would fail the identity guard below.
+        let pattern_ref = rec.get(arg)?;
+        let inline = pattern_ref.is_const()
+            && inline_latin1(first.value(rec)).is_some()
+            && inline_latin1(pattern).is_some_and(|needle| string::len(needle) <= 8);
+        if !inline {
+            let source = first.get(rec)?;
+            let source = access::slice_typed(rec, source, IrType::STR)?;
+            let needle = access::slice_typed(rec, pattern_ref, IrType::STR)?;
+            let suffix = rec.ki64(i64::from(suffix))?;
+            return helpers::call(rec, natives::JS_STR_AFFIX, &[source, needle, suffix]).map(Some);
+        }
+    }
+    let Some(text) = inline_latin1(first.value(rec)) else { return Ok(None) };
     let Some(needle) = inline_latin1(pattern) else { return Ok(None) };
     let size = string::len(needle);
     if (find && size != 1) || size > 8 {

@@ -520,11 +520,6 @@ pub const MAX_SIDE: u32 = 100;
 /// Machine code a root spends on side traces before it stops recording more exits.
 const MAX_SIDE_BYTES: usize = 128 * 1024;
 
-/// Traces alive before the engine flushes (LuaJIT `maxtrace`).
-pub const MAX_TRACES: usize = 1000;
-
-/// Flushes for a limit (trace count or machine-code area) before compiling stops for good.
-pub const MAX_FLUSHES: u64 = 2;
 
 /// Retirements of one anchor's traces before the anchor is blacklisted for the run.
 pub const MAX_RETIRES: u8 = 3;
@@ -806,6 +801,9 @@ pub struct Engine {
     parked: Cell<u32>,
     /// A flush is waiting for the running entries to return.
     flush_pending: Cell<bool>,
+    /// A side trace found the machine-code area full; the next trip flushes
+    /// ([`Self::full_flush`]).
+    area_full: Cell<bool>,
     /// Slow entries of entry traces from interpreted callers, by the caller's resume address
     /// ([`Engine::note_interpreted_call`]).
     caller_hits: RefCell<WordMap<usize, u32>>,
@@ -834,8 +832,6 @@ pub struct Engine {
     /// ([`Engine::cut_entry`]): other traces' links may still jump into them until the next
     /// flush, and a new root at the anchor takes those links over ([`Engine::adopt_links`]).
     superseded: RefCell<WordMap<usize, Vec<(u32, bool)>>>,
-    /// Set when the limits were hit after [`MAX_FLUSHES`] flushes: nothing is recorded again.
-    compile_off: Cell<bool>,
     /// The runtime constants of the inline allocation fast path (jit-ir.md §3.6), set when
     /// the engine is installed for a thread.
     alloc_fast: Cell<Option<crate::asm::AllocFast>>,
@@ -989,6 +985,7 @@ impl Engine {
             retired: RefCell::new(Vec::new()),
             parked: Cell::new(0),
             flush_pending: Cell::new(false),
+            area_full: Cell::new(false),
             caller_hits: RefCell::new(WordMap::default()),
             unoptimized_trips: RefCell::new(WordMap::default()),
             rng: Cell::new(options.seed | 1),
@@ -1000,7 +997,6 @@ impl Engine {
             scratch_recordings: Cell::new(0),
             exit_links: RefCell::new(WordMap::default()),
             superseded: RefCell::new(WordMap::default()),
-            compile_off: Cell::new(false),
             alloc_fast: Cell::new(None),
             loop_slots: RefCell::new(WordMap::default()),
             recording: Cell::new(None),
@@ -1552,28 +1548,13 @@ impl Engine {
         }
     }
 
-    /// Whether a recording may start now. At [`MAX_TRACES`] live traces the engine flushes
-    /// (LuaJIT `maxtrace`); see [`Self::limit_flush`].
-    fn may_record(&self) -> bool {
-        if self.compile_off.get() {
-            return false;
-        }
-        if self.state.borrow().traces.len() < MAX_TRACES {
-            return true;
-        }
-        self.limit_flush("trace limit");
-        false
-    }
-
-    /// A limit was hit: flushes everything, or, after [`MAX_FLUSHES`] flushes, stops
-    /// compiling for the rest of the run (installed traces keep running).
-    fn limit_flush(&self, why: &str) {
-        if self.state.borrow().stats.flushes >= MAX_FLUSHES {
-            if !self.compile_off.replace(true) {
-                self.dump_trace(format_args!("compiling stops ({why})"));
-            }
-            return;
-        }
+    /// The machine-code area is full: flushes every trace and goes on compiling (LuaJIT's
+    /// `lj_trace_flushall` on `maxmcode`). Hot code comes back within its loop's hotness
+    /// count; there is no trace-count limit and no point after which compiling stops, so a
+    /// long-lived program keeps a working set of traces (docs/contracts/jit.md §10.5
+    /// "Capacity").
+    fn full_flush(&self, why: &str) {
+        self.area_full.set(false);
         // (The summary of the traces this flush drops, as the final flush prints its own.)
         self.dump_summary();
         self.release_all();
@@ -1945,8 +1926,7 @@ impl Engine {
         }
         {
             let state = self.state.borrow();
-            if self.compile_off.get()
-                || self.options.knobs.nostitch
+            if self.options.knobs.nostitch
                 || state.anchors.contains_key(&pc)
                 || state.blacklist.contains(&pc)
             {
@@ -1989,7 +1969,6 @@ impl Engine {
             return false;
         };
         if self.trace_at(code, offset).is_some()
-            || self.compile_off.get()
             || self.options.knobs.nostitch
             || self.options.knobs.noreclink
             || self
@@ -2208,17 +2187,20 @@ impl Engine {
         if self.flush_pending.get() && self.running() == 0 {
             self.free_code();
         }
-        // A trace on the native stack (a `CALLG` step, or Python a helper runs) would resume
-        // in machine code and leave the recording elsewhere than its start: no trips then.
+        if self.area_full.get() && self.running() == 0 {
+            self.full_flush("machine-code area full");
+        }
+        // A trace entered in this driver activation is still running: the interpreter only
+        // steps its `CALLG`s here, and a recording would return into machine code: no trips
+        // then. Traces entered in outer activations wait for this one (a helper of theirs
+        // called a function: a native's callback, a non-inlined call) to end, and a
+        // recording ends or aborts at its root frame's return or raise: it may record.
+        let nested = self.running() <= vm.jit_local.floor_running.get();
         if vm.jit_local.inhibited.get()
             || self.flush_pending.get()
-            || self.running() > self.parked.get()
+            || (self.running() > self.parked.get() && !nested)
             || !self.recording_allowed.get()
         {
-            return;
-        }
-        if !self.may_record() {
-            self.park(start.code, start.kind, start.anchor, u16::MAX);
             return;
         }
         {
@@ -2591,10 +2573,8 @@ impl Engine {
         };
         let mut outcome = self.assemble_into_area(assemble);
         if matches!(outcome, Err(MCODE_FULL)) {
-            self.limit_flush("machine-code area full");
-            if !self.compile_off.get() {
-                outcome = self.assemble_into_area(assemble);
-            }
+            self.full_flush("machine-code area full");
+            outcome = self.assemble_into_area(assemble);
         }
         let (id, placed, entry, start, len) = match outcome {
             Ok(placed) => placed,
@@ -2661,8 +2641,8 @@ impl Engine {
     /// trace's head), and patches the parent's exit to jump into it; its id. `code` and
     /// `start` are the side trace's code object and starting word offset (the exit's resume
     /// pc); `seeded`: a side trace inside generator bodies that keeps them virtual (§11 step
-    /// C), linked like any other. A full area aborts without flushing: the parent may be on the
-    /// native stack.
+    /// C), linked like any other. A full area aborts without flushing (the parent may be on the
+    /// native stack) and leaves the flush to the next trip ([`Self::area_full`]).
     pub fn install_side_trace(
         &self,
         parent: ParentExit,
@@ -2688,7 +2668,12 @@ impl Engine {
         if linked.get() != 0 {
             return Err(Abort("parent exit is linked already"));
         }
-        let (id, placed, entry, first, len) = self.assemble_into_area(assemble)?;
+        let (id, placed, entry, first, len) =
+            self.assemble_into_area(assemble).inspect_err(|&error| {
+                if error == MCODE_FULL {
+                    self.area_full.set(true);
+                }
+            })?;
         let spec = TraceSpec {
             code,
             anchor: start_pc,
@@ -4374,9 +4359,6 @@ impl Engine {
             self.rearm_exit(trace.id, exitno, u32::MAX);
             return;
         }
-        if !self.may_record() {
-            return;
-        }
         let Some(compiler) = self.compiler.get() else {
             return;
         };
@@ -4891,6 +4873,10 @@ impl JitEngine for Engine {
 
     fn has_running_trace(&self) -> bool {
         self.running() > self.parked.get()
+    }
+
+    fn running_traces(&self) -> u32 {
+        self.running()
     }
 
     fn report_roots(&self, roots: &mut Roots<'_>, explicit: bool) {

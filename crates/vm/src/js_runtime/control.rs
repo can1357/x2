@@ -499,6 +499,28 @@ const TEXT: i64 = 2;
 const JS: i64 = 3;
 const NATIVE: i64 = 4;
 
+/// Field of a binding state holding the iterator it steps.
+pub const BINDING_SOURCE: u32 = BIND_SOURCE;
+/// Field of a binding state holding how it steps its source (an int).
+pub const BINDING_KIND: u32 = BIND_KIND;
+/// [`BINDING_KIND`] of a state stepping a builtin `Map`/`Set` or typed-array iterator by its
+/// native step.
+pub const BINDING_NATIVE: i64 = NATIVE;
+
+/// The exact class of the binding state `value` and the iterator in its [`BINDING_SOURCE`],
+/// when it steps that iterator natively ([`BINDING_NATIVE`]) and keeps its fields inline at
+/// the fixed offsets a trace loads them from.
+pub fn native_binding(rt: &Rt, value: Value) -> Option<(Gc<Type>, Value)> {
+    let class = super::type_rt(rt, &BIND_TYPE)?;
+    let layout = instance::fresh_layout(class)?;
+    let plain = value.is_obj()
+        && rt.type_of(value) == class
+        && layout.capacity == 0
+        && layout.fields_offset == abi::GcHeader::SIZE;
+    let native = plain && instance::field(rt, value, BIND_KIND).as_int() == NATIVE;
+    native.then(|| (class, instance::field(rt, value, BIND_SOURCE)))
+}
+
 fn is_binding(rt: &Rt, value: Value) -> bool {
     value.is_list() || super::protos::is_array_iterator(rt, value)
         || (value.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(value)))

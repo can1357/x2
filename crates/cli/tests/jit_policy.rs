@@ -1,6 +1,7 @@
 //! Trace-engine policy under `--jit=on` (docs/contracts/jit.md §10.5): loops that run while a
-//! module is being imported wait, and a loop over a chain of generators deeper than its trace
-//! is given up instead of being unrolled through side traces.
+//! module is being imported wait, a loop over a chain of generators deeper than its trace
+//! is given up instead of being unrolled through side traces, and code a running trace's
+//! helper calls records.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -265,4 +266,37 @@ fn runs_that_leave_through_unsinking_fast_exits_are_charged() {
             "kept an unprofitable trace: {line}"
         );
     }
+}
+
+/// A JS function a native calls back from inside a running trace (a `sort` comparator the
+/// traced loop's helper runs) that turns hot after the trace was entered: its driver
+/// activation is nested below the trace's entry, so it records (jit.md §10.5 "Nested
+/// activations"); before, every trip under a running trace was refused.
+const NESTED: &str = "\
+let late = 0;
+function cmp(a, b) {
+    let s = 0;
+    for (let i = 0; i < late; i++) s += (i ^ a) & 7;
+    return a - b + s * 0;
+}
+let total = 0;
+for (let r = 0; r < 3000; r++) {
+    if (r === 1500) late = 1;
+    total += [3, 1, 2].sort(cmp)[0];
+}
+console.log(total);
+";
+
+#[test]
+fn a_callback_under_a_running_trace_records() {
+    let dir = scratch("nested");
+    let script = dir.join("nested.js");
+    std::fs::write(&script, NESTED).expect("write the script");
+    let (stdout, stderr) = trace_dump(&script);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "3000\n");
+    assert!(
+        stderr.lines().any(|line| line.starts_with("[jit] summary trace") && line.contains(" at cmp ")),
+        "the comparator records under the running loop trace: {stderr}"
+    );
 }
