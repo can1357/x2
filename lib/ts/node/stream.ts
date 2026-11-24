@@ -14,8 +14,10 @@
 //   synchronous writes run on the next tick; `end` runs `_final`, then `'finish'`.
 // - Destruction (`destroy`, `_destroy`, `_construct`, `autoDestroy`, `emitClose`) emits
 //   `'error'` then `'close'` on later ticks, at most once each.
+// - Web stream adapters (lib/internal/webstreams/adapters.js): `Readable.toWeb`,
+//   `Writable.toWeb`, `Duplex.toWeb`.
 // Not here: `compose`, `duplexPair`, the iterator helpers (`map`, `filter`, …),
-// `Duplex.from` of non-stream values and web stream adapters (`node:stream/web` is the
+// `Duplex.from` of non-stream values and the `fromWeb` adapters (`node:stream/web` is the
 // WHATWG streams of the web globals).
 
 import { createReadableEventOps, nextTick } from "internal:loop";
@@ -23,6 +25,7 @@ import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import { AbortError, codedError, invalidArgType, invalidArgValue, invalidReturnValue, methodNotImplemented, missingArgs, unknownEncoding } from "internal:errors";
+import { validateObject, validateOneOf } from "internal:validators";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -913,6 +916,11 @@ export class Readable extends Stream {
 
 	static from(iterable: Dynamic, opts?: Dynamic): Readable {
 		return readableFrom(iterable, opts);
+	}
+
+	/** A `ReadableStream` of `streamReadable`'s chunks ([`readableToWeb`]). */
+	static toWeb(streamReadable: Dynamic, options?: Dynamic): Dynamic {
+		return readableToWeb(streamReadable, options);
 	}
 
 	destroy(err?: Dynamic, cb?: Callback): this {
@@ -2007,6 +2015,11 @@ export class Writable extends WritableMixin(Stream) {
 		}
 	}
 
+	/** A `WritableStream` writing into `streamWritable` ([`writableToWeb`]). */
+	static toWeb(streamWritable: Dynamic): Dynamic {
+		return writableToWeb(streamWritable);
+	}
+
 	static [Symbol.hasInstance](object: Dynamic): boolean {
 		if (Function.prototype[Symbol.hasInstance].call(this, object)) return true;
 		if (this !== Writable) return false;
@@ -2073,6 +2086,12 @@ Writable.prototype._undestroy = undestroy;
 export class Duplex extends WritableMixin(Readable) {
 	_writableState: WritableState;
 	allowHalfOpen: boolean;
+
+	/** `{ readable, writable }` web streams over the two sides of `duplex` ([`duplexToWeb`]). */
+	static toWeb(duplex: Dynamic, options?: Dynamic): Dynamic {
+		return duplexToWeb(duplex, options);
+	}
+
 	declare _write: (chunk: Dynamic, encoding: string, cb: Callback) => void;
 	declare _writev: ((chunks: Dynamic[], cb: Callback) => void) | null;
 	declare _final: (cb: Callback) => void;
@@ -2604,6 +2623,203 @@ function pipelinePromise(...streams: Dynamic[]): Promise<Dynamic> {
 		opts,
 	);
 	return promise;
+}
+
+// ── Web stream adapters (lib/internal/webstreams/adapters.js) ─────────────────────────────
+
+/** zlib result codes that are failures: Node's negative codes and `Z_NEED_DICT`. */
+const ZLIB_FAILURES = new Set(["Z_NEED_DICT", "Z_ERRNO", "Z_STREAM_ERROR", "Z_DATA_ERROR", "Z_MEM_ERROR", "Z_BUF_ERROR", "Z_VERSION_ERROR"]);
+/** Set on a stream once an adapter swallows its late `'error'` events. */
+const kErrorSentinelAttached = Symbol("kErrorSentinelAttached");
+
+/** A premature close becomes an `AbortError`; a zlib or Brotli (`ERR__ERROR_…`) failure a `TypeError` keeping its code. */
+function handleKnownInternalErrors(cause: Dynamic): Dynamic {
+	const code = cause?.code;
+	if (code === "ERR_STREAM_PREMATURE_CLOSE") return new AbortError(undefined, { cause });
+	if (ZLIB_FAILURES.has(code) || (typeof code === "string" && code.startsWith("ERR__ERROR_"))) {
+		const error: Dynamic = new TypeError(undefined, { cause });
+		error.code = code;
+		return error;
+	}
+	return cause;
+}
+
+/**
+ * `Readable.toWeb(streamReadable[, { strategy, type }])`: a `ReadableStream` the stream's
+ * `'data'` feeds, pausing the stream while the queue is full and resuming it on `pull`;
+ * the stream's end closes it, its error errors it, `cancel` destroys the stream. A
+ * destroyed or ended stream gives an already closed one.
+ */
+function readableToWeb(streamReadable: Dynamic, options: Dynamic = {}): Dynamic {
+	if (typeof streamReadable?._readableState !== "object") {
+		throw invalidArgType("streamReadable", "stream.Readable", streamReadable);
+	}
+	validateObject(options, "options");
+	if (options.type !== undefined) validateOneOf(options.type, "options.type", ["bytes", undefined]);
+	const isBYOB = options.type === "bytes";
+	let controller: Dynamic;
+	let wasCanceled = false;
+	let strategy: Dynamic;
+	const underlyingSource: Dynamic = {
+		type: isBYOB ? "bytes" : undefined,
+		start(c: Dynamic) {
+			controller = c;
+		},
+		cancel(reason: Dynamic) {
+			wasCanceled = true;
+			destroyer(streamReadable, reason);
+		},
+	};
+	const readable = isReadable(streamReadable);
+	const objectMode = streamReadable.readableObjectMode;
+	if (readable) {
+		underlyingSource.pull = () => {
+			streamReadable.resume();
+		};
+		const highWaterMark = streamReadable.readableHighWaterMark;
+		strategy = isBYOB
+			? { highWaterMark }
+			: (options.strategy ?? new (objectMode ? CountQueuingStrategy : ByteLengthQueuingStrategy)({ highWaterMark }));
+	}
+	const readableStream = new ReadableStream(underlyingSource, strategy);
+	// A Duplex's readable side completes without waiting for a half-open writable side.
+	let cleanup = nop;
+	cleanup = eos(streamReadable, { writable: false }, (error: Dynamic) => {
+		error = handleKnownInternalErrors(error);
+		cleanup();
+		if (!(kErrorSentinelAttached in streamReadable)) {
+			// Legacy streams may emit `'error'` again after `finished` called back.
+			streamReadable.on("error", nop);
+			streamReadable[kErrorSentinelAttached] = true;
+		}
+		if (wasCanceled) return;
+		wasCanceled = true;
+		if (error) {
+			controller.error(error);
+			return;
+		}
+		controller.close();
+		if (isBYOB) controller.byobRequest?.respond(0);
+	});
+	if (wasCanceled) {
+		cleanup();
+	} else if (readable) {
+		streamReadable.pause();
+		streamReadable.on("data", (chunk: Dynamic) => {
+			if (wasCanceled) return;
+			// Copy a Buffer to detach it from the pool.
+			if (Buffer.isBuffer(chunk) && !objectMode) chunk = new Uint8Array(chunk);
+			controller.enqueue(chunk);
+			if (controller.desiredSize <= 0) streamReadable.pause();
+		});
+	}
+	return readableStream;
+}
+
+/**
+ * `Writable.toWeb(streamWritable)`: a `WritableStream` whose writes go to `write`, waiting
+ * for `'drain'` while the stream needs it; `close` ends the stream and settles on its
+ * `finished`, `abort` destroys it. A destroyed or ended stream gives an already closed one.
+ */
+function writableToWeb(streamWritable: Dynamic): Dynamic {
+	// Also an `http.OutgoingMessage`, which is not a `Writable`.
+	if (!streamWritable || typeof streamWritable.write !== "function" || typeof streamWritable.on !== "function") {
+		throw invalidArgType("streamWritable", "stream.Writable", streamWritable);
+	}
+	if (isDestroyed(streamWritable) || !isWritable(streamWritable)) {
+		const writable = new WritableStream();
+		writable.close();
+		return writable;
+	}
+	const highWaterMark = streamWritable.writableHighWaterMark;
+	const strategy = streamWritable.writableObjectMode
+		? new CountQueuingStrategy({ highWaterMark })
+		: { highWaterMark, size: (chunk: Dynamic) => chunk?.byteLength ?? chunk?.length ?? 1 };
+	let controller: Dynamic;
+	let backpressure: PromiseWithResolvers<void> | undefined;
+	let closed: PromiseWithResolvers<void> | undefined;
+	const cleanup = eos(streamWritable, (error: Dynamic) => {
+		error = handleKnownInternalErrors(error);
+		cleanup();
+		// Legacy streams may emit `'error'` again after `finished` called back.
+		streamWritable.on("error", nop);
+		if (error != null) {
+			backpressure?.reject(error);
+			// An error after `close` began rejects that close.
+			if (closed !== undefined) {
+				closed.reject(error);
+				closed = undefined;
+			}
+			controller?.error(error);
+			controller = undefined;
+			return;
+		}
+		if (closed !== undefined) {
+			closed.resolve();
+			closed = undefined;
+			return;
+		}
+		controller?.error(new AbortError());
+		controller = undefined;
+	});
+	streamWritable.on("drain", () => backpressure?.resolve());
+	return new WritableStream(
+		{
+			start(c: Dynamic) {
+				controller = c;
+			},
+			write(chunk: Dynamic) {
+				if (!streamWritable.writableObjectMode && (chunk instanceof ArrayBuffer || chunk instanceof SharedArrayBuffer)) {
+					chunk = new Uint8Array(chunk);
+				}
+				if (streamWritable.writableNeedDrain || !streamWritable.write(chunk)) {
+					backpressure = Promise.withResolvers<void>();
+					if (!streamWritable.writableNeedDrain) backpressure.resolve();
+					return backpressure.promise.finally(() => {
+						backpressure = undefined;
+					});
+				}
+			},
+			abort(reason: Dynamic) {
+				destroyer(streamWritable, reason);
+			},
+			close() {
+				if (closed === undefined && !isWritableEnded(streamWritable)) {
+					closed = Promise.withResolvers<void>();
+					streamWritable.end();
+					return closed.promise;
+				}
+				controller = undefined;
+				return Promise.resolve();
+			},
+		},
+		strategy,
+	);
+}
+
+/**
+ * `Duplex.toWeb(duplex[, { readableType }])`: `{ readable, writable }` over the duplex's two
+ * sides ([`readableToWeb`], [`writableToWeb`]); a side the duplex lacks is already closed.
+ */
+function duplexToWeb(duplex: Dynamic, options: Dynamic = {}): Dynamic {
+	if (typeof duplex?._writableState !== "object" || typeof duplex?._readableState !== "object") {
+		throw invalidArgType("duplex", "stream.Duplex", duplex);
+	}
+	validateObject(options, "options");
+	// `type` is the deprecated alias of `readableType`.
+	const readableOptions = { type: options.readableType ?? options.type };
+	if (isDestroyed(duplex)) {
+		const writable = new WritableStream();
+		const readable = new ReadableStream({ type: readableOptions.type });
+		writable.close();
+		readable.cancel();
+		return { readable, writable };
+	}
+	const writable = isWritable(duplex) ? writableToWeb(duplex) : new WritableStream();
+	if (!isWritable(duplex)) writable.close();
+	const readable = isReadable(duplex) ? readableToWeb(duplex, readableOptions) : new ReadableStream({ type: readableOptions.type });
+	if (!isReadable(duplex)) readable.cancel();
+	return { writable, readable };
 }
 
 /** `stream.destroy(stream, err)`. */
