@@ -501,7 +501,7 @@ pub(super) fn object_extensible(rt: &Rt, object: Value) -> bool {
     if let Some(extensible) = super::typed_array::is_extensible(rt, object) {
         return extensible;
     }
-    match Gc::<Dict>::downcast(object).or_else(|| super::native_props::storage(object)) {
+    match Gc::<Dict>::downcast(object).or_else(|| super::native_props::storage(rt, object)) {
         Some(storage) => extensible(rt, storage),
         None => is_js_object(object),
     }

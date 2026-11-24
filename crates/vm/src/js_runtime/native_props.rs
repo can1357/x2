@@ -1,6 +1,7 @@
 //! The JavaScript own properties of native functions: `length` and `name` (non-writable,
 //! non-enumerable, configurable, as for every built-in function) and whatever JS code
-//! stores or defines on them.
+//! stores or defines on them; and those of `RegExp` instances (not of subclasses): their
+//! `lastIndex` (writable, non-enumerable, non-configurable) and their expandos.
 //!
 //! A native function keeps these in an ordinary property dict in its JS-properties slot
 //! (`objects::descr::native_js_properties`), allocated only when JS code first stores,
@@ -8,6 +9,12 @@
 //! definition. Python's attribute protocol never sees the dict: setting an attribute of a
 //! builtin from Python still raises, and Python attributes (`__name__`, …) stay reachable
 //! from JS below the own properties, as before.
+//!
+//! A `RegExp` keeps `lastIndex` in a field until JS code first stores another key, defines,
+//! deletes or seals one, or asks whether it can be extended
+//! ([`regexp::materialize`](super::regexp::materialize)); then its instance dict, which holds
+//! `lastIndex` from then on, is its property dict. Without the dict its method loads need no
+//! shadow check.
 
 use abi::{Value, rooted};
 use objects::descr;
@@ -22,8 +29,15 @@ use super::properties::{self, Outcome, Property};
 use super::{JS_FUNCTION_PROTO_KEY, call_this, int_value, name, new_str, object_literal, state_rt, str_is};
 
 /// The property dict of a native function that has one.
-pub(super) fn storage(function: Value) -> Option<Gc<Dict>> {
-    descr::native_js_properties(function).and_then(Gc::<Dict>::exact)
+pub(super) fn storage(rt: &Rt, function: Value) -> Option<Gc<Dict>> {
+    descr::native_js_properties(function)
+        .and_then(Gc::<Dict>::exact)
+        .or_else(|| super::regexp::property_storage(rt, function))
+}
+
+/// Whether `value` keeps its own properties here: a native function or a `RegExp`.
+pub(super) fn applies(rt: &Rt, value: Value) -> bool {
+    descr::native_def(value).is_some() || super::regexp::is_plain(rt, value)
 }
 
 /// The JS `length` of a native function's definition: its explicit
@@ -66,9 +80,9 @@ pub(super) fn install(rt: &mut Rt, function: Value, function_name: Value, length
 /// `length` and `name` on first need; `None` for every other value.
 pub(super) fn materialize(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>>> {
     let Some(def) = descr::native_def(value) else {
-        return Ok(None);
+        return super::regexp::materialize(rt, value);
     };
-    if let Some(existing) = storage(value) {
+    if let Some(existing) = storage(rt, value) {
         return Ok(Some(existing));
     }
     if let Some(target) = super::proxy::bound_target(value) {
@@ -90,7 +104,7 @@ pub(super) fn materialize(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>
 /// timer's own `util.promisify.custom` property exists from the start, so its dict is
 /// created on the first look at its own properties.
 pub(super) fn own_storage(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>>> {
-    if let Some(existing) = storage(value) {
+    if let Some(existing) = storage(rt, value) {
         return Ok(Some(existing));
     }
     match descr::native_def(value) {
@@ -141,18 +155,25 @@ fn bound_storage(rt: &mut Rt, bound: Value, target: Value) -> PyResult<Gc<Dict>>
 /// The answer of [`own`].
 #[derive(Clone, Copy)]
 pub(super) enum Own {
-    /// The value is not a native function.
+    /// The value is not a native function, or a `RegExp` without that own property.
     NotNative,
     /// A native function without that own property.
     Absent,
-    /// A native function's own property.
+    /// A native function's or a `RegExp`'s own property.
     Present(Property),
 }
 
-/// `[[GetOwnProperty]]` of a native function.
+/// `[[GetOwnProperty]]` of a native function or a `RegExp`.
 pub(super) fn own(rt: &mut Rt, value: Value, key: Value) -> PyResult<Own> {
     let Some(def) = descr::native_def(value) else {
-        return Ok(Own::NotNative);
+        if let Some(property) = super::regexp::own_last_index(rt, value, key) {
+            return Ok(Own::Present(property));
+        }
+        // Absent keys go on to the `RegExp` prototype chain.
+        return Ok(match super::regexp::property_storage(rt, value) {
+            Some(storage) => properties::own(rt, storage, key)?.map_or(Own::NotNative, Own::Present),
+            None => Own::NotNative,
+        });
     };
     let found = if let Some(storage) = own_storage(rt, value)? {
         properties::own(rt, storage, key)?
@@ -186,7 +207,7 @@ fn is_default_key(key: Value) -> bool {
 /// non-extensible function) and propagates setter errors.
 pub(super) fn set(rt: &mut Rt, function: Value, key: Value, value: Value) -> PyResult<bool> {
     if descr::native_def(function).is_none() {
-        return Ok(false);
+        return set_regexp(rt, function, key, value);
     }
     let outcome = rooted(rt, 3, |rt, roots| {
         roots.set(0, function);
@@ -196,6 +217,40 @@ pub(super) fn set(rt: &mut Rt, function: Value, key: Value, value: Value) -> PyR
     })?;
     properties::strict(rt, outcome)?;
     Ok(true)
+}
+
+/// `[[Set]]` with a `RegExp` as its own receiver, for its own properties: `false` for an
+/// inherited or new key, which the ordinary path stores in the dict this creates.
+fn set_regexp(rt: &mut Rt, re: Value, key: Value, value: Value) -> PyResult<bool> {
+    if super::regexp::store_last_index(rt, re, key, value) {
+        return Ok(true);
+    }
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, re);
+        roots.set(1, key);
+        roots.set(2, value);
+        let Some(storage) = super::regexp::materialize(rt, re)? else {
+            return Ok(false);
+        };
+        let Some(property) = properties::own(rt, storage, roots[1])? else {
+            return Ok(false);
+        };
+        let outcome = if property.accessor() {
+            if property.setter().is_undefined() {
+                Err("Cannot set a property which has only a getter")
+            } else {
+                call_this(rt, property.setter(), roots[0], &[roots[2]])?;
+                Ok(())
+            }
+        } else if property.writable() {
+            dict::set_js_property(rt, storage, roots[1], roots[2])?;
+            Ok(())
+        } else {
+            Err("Cannot assign to read-only property")
+        };
+        properties::strict(rt, outcome)?;
+        Ok(true)
+    })
 }
 
 fn assign(rt: &mut Rt, function: Value, key: Value, value: Value) -> PyResult<Outcome> {
@@ -244,30 +299,35 @@ fn assign(rt: &mut Rt, function: Value, key: Value, value: Value) -> PyResult<Ou
 /// # Errors
 /// Throws a `TypeError` for a non-configurable property.
 pub(super) fn delete(rt: &mut Rt, function: Value, key: Value) -> PyResult<Option<()>> {
-    if descr::native_def(function).is_none() {
+    if !applies(rt, function) {
         return Ok(None);
     }
-    if storage(function).is_none() && !is_default_key(key) {
+    let regexp = descr::native_def(function).is_none();
+    let default_key = if regexp { super::regexp::own_last_index(rt, function, key).is_some() } else { is_default_key(key) };
+    if storage(rt, function).is_none() && !default_key {
         return Ok(Some(()));
     }
     let storage = rooted(rt, 1, |rt, roots| {
         roots.set(0, key);
         materialize(rt, function)
     })?
-    .expect("a native function");
+    .expect("a native function or RegExp");
     properties::delete(rt, storage, key).map(Some)
 }
 
-/// Appends the native function `function`'s own string keys to `out` (non-enumerable ones
-/// only when `enumerable_only` is false).
+/// Appends the native function's or `RegExp`'s own string keys to `out` (non-enumerable
+/// ones only when `enumerable_only` is false).
 pub(super) fn append_own_keys(rt: &mut Rt, function: Value, out: Gc<List>, enumerable_only: bool) -> PyResult<()> {
-    if let Some(storage) = storage(function) {
+    if let Some(storage) = storage(rt, function) {
         object_literal::visit_dict_keys(rt, storage, false, |rt, original, key| {
             if !enumerable_only || properties::own(rt, storage, original)?.is_some_and(Property::enumerable) {
                 list::append(rt, out, key)?;
             }
             Ok(())
         })?;
+    } else if !enumerable_only && descr::native_def(function).is_none() {
+        let key = name(rt, "lastIndex")?;
+        list::append(rt, out, key)?;
     } else if !enumerable_only {
         for key in ["length", "name"] {
             let key = name(rt, key)?;

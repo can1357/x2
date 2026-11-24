@@ -1280,7 +1280,7 @@ fn object_is_extensible(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
         super::array_props::is_extensible(rt, items)
     } else if let Some(result) = super::typed_array::is_extensible(rt, value) {
         result
-    } else if let Some(storage) = Gc::<Dict>::downcast(value).or_else(|| super::native_props::storage(value)) {
+    } else if let Some(storage) = Gc::<Dict>::downcast(value).or_else(|| super::native_props::storage(rt, value)) {
         properties::extensible(rt, storage)
     } else {
         super::is_js_object(value)

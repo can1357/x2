@@ -11,10 +11,11 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, descr, instance, typeops};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, Type, TypeFlags, descr, instance, typeops};
 
 use super::array_props;
 use super::callback::{Callback, JsOrder};
+use super::native_entry::{V2, V3, callback_sig, value_entry};
 use super::symbols::Matcher;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
@@ -1291,7 +1292,7 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("includes", string_includes),
     method("startsWith", string_starts_with).as_intrinsic(objects::Intrinsic::JsStartsWith),
     method("endsWith", string_ends_with).as_intrinsic(objects::Intrinsic::JsEndsWith),
-    method("split", string_split).with_js_length(2),
+    method("split", string_split).with_js_length(2).with_sig(&STRING_SPLIT_SIG),
     method("trim", string_trim).with_js_length(0),
     method("trimStart", string_trim_start).with_js_length(0),
     method("trimEnd", string_trim_end).with_js_length(0),
@@ -1314,21 +1315,33 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("toLowerCase", string_lower).with_js_length(0),
     method("toLocaleUpperCase", string_locale_upper).with_js_length(0),
     method("toLocaleLowerCase", string_locale_lower).with_js_length(0),
-    method("replace", string_replace).with_js_length(2),
+    method("replace", string_replace).with_js_length(2).with_sig(&STRING_REPLACE_SIG),
     method("replaceAll", string_replace_all).with_js_length(2),
     method("repeat", string_repeat).as_intrinsic(objects::Intrinsic::StringRepeat),
     method("padStart", string_pad_start),
     method("padEnd", string_pad_end),
     method("concat", string_concat),
     method("at", string_at).as_intrinsic(objects::Intrinsic::StringAt),
-    method("match", string_match),
+    method("match", string_match).with_sig(&STRING_MATCH_SIG),
     method("matchAll", string_match_all),
-    method("search", string_search),
+    method("search", string_search).with_sig(&STRING_SEARCH_SIG),
     method("localeCompare", string_locale_compare),
     method("normalize", string_normalize).with_js_length(0),
     method("toString", string_value_of).with_js_length(0),
     method("valueOf", string_value_of).with_js_length(0),
 ]);
+
+// Typed entries (ADR 0184) of the regex methods' common call shapes: `s.match(re)`,
+// `s.search(re)`, `s.split(sep)` and `s.replace(pattern, replacement)`. The window starts
+// with `this`. A user `Symbol.*` method, coercion or replacer may run JavaScript.
+value_entry!(string_match_entry, string_match, this, pattern);
+value_entry!(string_search_entry, string_search, this, pattern);
+value_entry!(string_split_entry, string_split, this, separator);
+value_entry!(string_replace_entry, string_replace, this, pattern, replacement);
+static STRING_MATCH_SIG: NativeSig = callback_sig(string_match_entry as *const (), V2);
+static STRING_SEARCH_SIG: NativeSig = callback_sig(string_search_entry as *const (), V2);
+static STRING_SPLIT_SIG: NativeSig = callback_sig(string_split_entry as *const (), V2);
+static STRING_REPLACE_SIG: NativeSig = callback_sig(string_replace_entry as *const (), V3);
 
 /// `this` coerced to a string value.
 fn this_str(rt: &mut Rt, args: &[Value]) -> PyResult<Gc<Str>> {
@@ -1904,7 +1917,7 @@ fn require_coercible(rt: &mut Rt, this: Value, method: &str) -> PyResult<()> {
 fn delegate_to_matcher(rt: &mut Rt, args: &[Value], which: Matcher, method: &str, rest: &[Value]) -> PyResult<Option<Value>> {
     require_coercible(rt, args[0], method)?;
     let target = arg(args, 1);
-    if is_primitive(target) || super::symbols::is_symbol(rt, target) {
+    if is_primitive(target) || super::symbols::is_symbol(rt, target) || super::regexp::builtin_protocol(rt, target)? {
         return Ok(None);
     }
     let key = super::symbols::matcher(rt, which);
@@ -2180,7 +2193,7 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         let key = super::properties::key(rt, key)?;
         return super::properties::has_own(rt, storage, key);
     }
-    if descr::native_def(obj).is_some() {
+    if super::native_props::applies(rt, obj) {
         let key = super::properties::key(rt, key)?;
         return Ok(super::properties::reflect_own(rt, obj, key)?.is_some());
     }

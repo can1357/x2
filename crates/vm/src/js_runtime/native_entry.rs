@@ -41,6 +41,12 @@ pub(super) const fn value_sig(entry: *const (), args: &'static [SigArg]) -> Nati
     }
 }
 
+/// A sig over `Value` arguments returning a `Value` that may raise and run JavaScript (a
+/// coercion's `toString`/`valueOf`, a user `Symbol.*` method, a replacer callback).
+pub(super) const fn callback_sig(entry: *const (), args: &'static [SigArg]) -> NativeSig {
+    NativeSig { entry, thread: true, args, ret: SigRet::Value, effects: SigEffects::CALLBACKS.union(SigEffects::THROWS) }
+}
+
 pub(super) const V1: &[SigArg] = &[SigArg::Value];
 pub(super) const V2: &[SigArg] = &[SigArg::Value, SigArg::Value];
 pub(super) const V3: &[SigArg] = &[SigArg::Value, SigArg::Value, SigArg::Value];

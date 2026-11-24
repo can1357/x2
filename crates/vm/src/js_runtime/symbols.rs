@@ -338,7 +338,7 @@ fn description(rt: &mut Rt, value: Value) -> PyResult<Value> {
 fn own_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
     Gc::<Dict>::downcast(obj)
         .or_else(|| Gc::<Type>::downcast(obj).map(type_namespace))
-        .or_else(|| super::native_props::storage(obj))
+        .or_else(|| super::native_props::storage(rt, obj))
         .or_else(|| super::typed_array::existing_expandos(rt, obj))
         .or_else(|| attrs::existing_dict(rt, obj))
 }

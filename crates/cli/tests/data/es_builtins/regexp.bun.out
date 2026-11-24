@@ -1,0 +1,26 @@
+lastIndex own [{"value":0,"writable":true,"enumerable":false,"configurable":false},["lastIndex"],["lastIndex"],[],true,true]
+lastIndex store [3,{"value":3,"writable":true,"enumerable":false,"configurable":false},true,4]
+expando [["foo"],["lastIndex","foo"],2,{"value":2,"writable":true,"enumerable":false,"configurable":false},true,3]
+non-writable exec THROW TypeError
+non-writable test miss THROW TypeError
+non-writable sticky THROW TypeError
+non-writable plain "a"
+redefine enumerable THROW TypeError
+frozen THROW TypeError
+sealed [true,true,1]
+not extensible [false,true,1]
+valueOf lastIndex [true,["valueOf"]]
+literal identity [0,false,9]
+clone ["/q/gi",0,["lastIndex"]]
+subclass [0,true,2]
+warm 4725
+own Symbol.split ["own split","a-b"]
+plain after own ["a","b"]
+proto match "custom match a-b"
+proto replace "custom replace a-b"
+proto search "custom search a-b"
+proto split "custom split a-b"
+restored ["-","a+b",1,["a","b"]]
+again "again"
+split edges [[""],[],["a","b","c"],["a","b",""],["a","1","b","2","c"],["a","b","c"],["ab"],["a","bc"],2,["a","b"]]
+hot 9375

@@ -290,6 +290,22 @@ impl NibbleSieve {
     }
 }
 
+/// Haystacks shorter than this are searched by a plain loop: the setup of a `memmem`
+/// searcher (and even a `memchr` call per candidate) dominates a search of a short string.
+const SHORT_HAYSTACK: usize = 64;
+
+/// The first position of `needle` in `haystack`.
+fn find_literal(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let Some((&first, rest)) = needle.split_first() else {
+        return Some(0);
+    };
+    if haystack.len() >= SHORT_HAYSTACK {
+        return memchr::memmem::find(haystack, needle);
+    }
+    let last = haystack.len().checked_sub(needle.len())?;
+    (0..=last).find(|&at| haystack[at] == first && haystack[at + 1..at + needle.len()] == *rest)
+}
+
 impl Prefilter {
     /// Finds the earliest candidate match start at or after `start` within `haystack[..end]`.
     /// Returns `Some((candidate_start, Some(exact_width)))` if the prefilter proved a complete
@@ -320,7 +336,7 @@ impl Prefilter {
                 if search_from + bytes.len() > end {
                     return None;
                 }
-                let off = memchr::memmem::find(&haystack[search_from..end], bytes)?;
+                let off = find_literal(&haystack[search_from..end], bytes)?;
                 Some((start + off, exact.then_some(bytes.len())))
             }
             Self::Bytes23 {

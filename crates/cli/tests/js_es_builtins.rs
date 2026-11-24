@@ -5,8 +5,9 @@
 //! indexing, the `Array` and `String` methods (generic receivers, species, length limits), the well-known
 //! symbols, `WeakRef`/`FinalizationRegistry`, subclassing built-ins and functions, the
 //! `Error` stack API, the engine's `ReferenceError`/`TypeError` texts, the `DOMException`
-//! prototype and its subclasses, `JSON.rawJSON`/`JSON.isRawJSON`, and the `CreateDataProperty`
-//! semantics of object-literal keys (a computed `__proto__` defines an own property). Each
+//! prototype and its subclasses, `JSON.rawJSON`/`JSON.isRawJSON`, the `CreateDataProperty`
+//! semantics of object-literal keys (a computed `__proto__` defines an own property), and a
+//! `RegExp`'s own `lastIndex` with the `String` methods' `Symbol.*` lookups defined late. Each
 //! ends with a hot loop so the compiled tiers run the natives too.
 //!
 //! To record a new expectation: `bun tests/data/es_builtins/<name>.js > <name>.bun.out`.
@@ -114,4 +115,9 @@ fn raw_json_values() {
 #[test]
 fn object_literal_keys_create_data_properties() {
     check("proto_literal");
+}
+
+#[test]
+fn regexp_last_index_and_string_method_protocol() {
+    check("regexp");
 }

@@ -1,11 +1,17 @@
 //! JS `RegExp`, with a native ECMAScript regular expression engine.
 //!
-//! A `RegExp` keeps its source, its flags and its compiled program in fields; `lastIndex`
-//! is an own writable, non-enumerable data property in its instance dict. A pattern is
+//! A `RegExp` keeps its source, its flags and its compiled program in fields. `lastIndex`,
+//! an own writable, non-enumerable, non-configurable data property, lives in a field too
+//! while the `RegExp` has no instance dict: [`native_props`](super::native_props) reflects
+//! it as an own property, and a method load needs no shadow check. The first expando,
+//! definition, deletion or integrity change creates the dict holding `lastIndex`
+//! ([`materialize`]), which is from then on its home. Instances of subclasses get the dict
+//! when they are initialized. A pattern is
 //! parsed when its `RegExp` is created ([`syntax`], which reports every `SyntaxError`) and
 //! compiled when it first runs ([`matcher`] compiles and runs it over UTF-16 code units).
 //! Programs are compiled once per source and flags and shared through a small per-thread
-//! cache, since a regular expression literal creates a new object at every evaluation.
+//! cache, and the compiled payload itself through a per-interpreter dict, since a regular
+//! expression literal creates a new object at every evaluation.
 
 mod charset;
 mod jit;
@@ -22,16 +28,16 @@ use objects::list;
 use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::typeobj::Type;
-use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, instance, typeops};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, TypeFlags, call, instance, typeops};
 use regex::input::Input;
 
 use super::ops_helpers::{get_prop, js_to_number, set_prop};
-use super::properties::{self, Attributes};
+use super::properties::{self, Attributes, Property};
 use super::{
     JS_REGEXP_TYPE, arg, call_this, from_utf16, int_value, is_callable, is_js_instance, js_to_string, name,
-    new_str, registered, borrowed_rust_text, syntax_error, type_error, utf16_units,
+    new_str, registered, borrowed_rust_text, syntax_error, type_error, type_rt, utf16_units,
 };
-use crate::registry::TypeKey;
+use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
 use matcher::{Program, UNSET};
 use syntax::Pattern;
@@ -42,8 +48,13 @@ const SOURCE: u32 = 0;
 const FLAGS: u32 = 1;
 /// The compiled program field.
 const PROGRAM: u32 = 2;
-/// The instance dict field (`lastIndex` and expandos).
+/// The instance dict field (expandos, and `lastIndex` once materialized).
 const DICT: u32 = 3;
+/// The `lastIndex` value while the instance has no dict; `UNBOUND` once the dict holds it.
+const LAST_INDEX: u32 = 4;
+
+/// Compiled payloads by flags string, then by source string.
+static COMPILED_CACHE: StateKey = StateKey::new("js.RegExp.compiled");
 
 /// The internal type of a compiled program.
 static PROGRAM_TYPE: TypeKey = TypeKey::new("js.RegExpProgram");
@@ -319,8 +330,8 @@ static REGEXP_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(regexp_new)),
     MethodDef::static_method("escape", NativeFn::JsOneArg(regexp_escape)),
     method("__init__", regexp_init),
-    method("exec", regexp_exec),
-    method("test", regexp_test),
+    method("exec", regexp_exec).with_sig(&EXEC_SIG),
+    method("test", regexp_test).with_sig(&TEST_SIG),
     method("stream", regexp_stream),
     MethodDef::method("toString", NativeFn::NoArgs(regexp_to_string)),
     MethodDef::method("__str__", NativeFn::NoArgs(regexp_to_string)),
@@ -341,6 +352,23 @@ static STREAM_METHODS: &[MethodDef] = &[
     MethodDef::getter("matched", stream_matched),
 ];
 
+// Typed entries (ADR 0184) of `re.exec(s)` and `re.test(s)`: the receiver, then the
+// subject. Coercing the subject or `lastIndex` may run JavaScript.
+extern "C" fn exec_entry(th: *mut abi::Thread, this: Value, subject: Value) -> Value {
+    // SAFETY: compiled code calls typed entries with the running thread.
+    let rt = unsafe { Rt::from_thread(th) };
+    regexp_exec(rt, this, &[subject]).unwrap_or(Value::ERR)
+}
+
+extern "C" fn test_entry(th: *mut abi::Thread, this: Value, subject: Value) -> Value {
+    // SAFETY: compiled code calls typed entries with the running thread.
+    let rt = unsafe { Rt::from_thread(th) };
+    regexp_test(rt, this, &[subject]).unwrap_or(Value::ERR)
+}
+
+static EXEC_SIG: NativeSig = super::native_entry::callback_sig(exec_entry as *const (), super::native_entry::V2);
+static TEST_SIG: NativeSig = super::native_entry::callback_sig(test_entry as *const (), super::native_entry::V2);
+
 const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
 }
@@ -352,7 +380,7 @@ const fn method(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResult<
 pub fn install(vm: &mut VmThread) -> PyResult<()> {
     let base = vm.rt.ty(BuiltinType::Object);
     let mut layout = base.layout();
-    layout.fields += 4;
+    layout.fields += 5;
     layout.dict_field = u16::try_from(DICT).expect("a small field index");
     let ty = typeops::new_static_type(
         &mut vm.rt,
@@ -418,7 +446,7 @@ pub(super) fn deep_equal(rt: &Rt, a: Value, b: Value) -> Option<bool> {
 
 /// A `RegExp`'s program and flags.
 fn compiled(rt: &mut Rt, re: Value) -> PyResult<(Arc<Program>, Flags)> {
-    if is_regexp(rt, re) {
+    if is_plain(rt, re) || is_regexp(rt, re) {
         let program = instance::field(rt, re, PROGRAM);
         if let Some(compiled) = native::get::<Compiled>(&program) {
             return Ok((compiled.program(), compiled.flags));
@@ -532,35 +560,213 @@ fn regexp_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         let flags = if flags_arg.is_undefined() { new_str(rt, "")? } else { js_to_string(rt, flags_arg)? };
         (source, flags)
     };
-    rooted(rt, 2, |rt, roots| {
+    rooted(rt, 4, |rt, roots| {
         roots.set(0, source);
         roots.set(1, flags);
-        let flags = Gc::<Str>::exact(flags).expect("a string");
-        let flags_text = borrowed_rust_text(&flags);
-        let Some(parsed) = Flags::parse(&flags_text) else {
-            return Err(syntax_error(rt, format_args!("Invalid regular expression flags '{flags_text}'")));
-        };
-        let units = utf16_units(Gc::<Str>::exact(source).expect("a string"));
-        let compiled = match Compiled::new(&units, &flags_text, parsed) {
-            Ok(compiled) => compiled,
-            Err(detail) => {
-                let source = Gc::<Str>::exact(source).expect("a string");
-                let shown = borrowed_rust_text(&source);
-                return Err(syntax_error(rt, format_args!("Invalid regular expression: /{shown}/{flags_text}: {detail}")));
+        roots.set(3, this);
+        let compiled = match cached_compiled(rt, roots[0], roots[1])? {
+            Some(compiled) => compiled,
+            None => {
+                let compiled = compile_payload(rt, roots[0], roots[1])?;
+                roots.set(2, compiled);
+                remember_compiled(rt, roots[0], roots[1], compiled)?;
+                roots[2]
             }
         };
-        let ty = registered(rt, &PROGRAM_TYPE)?;
-        let compiled = native::alloc(rt, ty, compiled)?;
+        let this = roots[3];
         instance::set_field(rt, this, SOURCE, roots[0]);
         instance::set_field(rt, this, FLAGS, roots[1]);
         instance::set_field(rt, this, PROGRAM, compiled);
-        set_last_index(rt, this, 0)?;
-        let storage = objects::attrs::existing_dict(rt, this).expect("lastIndex created the instance dict");
+        if is_plain(rt, this) && objects::attrs::existing_dict(rt, this).is_none() {
+            instance::set_field(rt, this, LAST_INDEX, int_value(0));
+            return Ok(Value::NONE);
+        }
+        // A subclass instance keeps `lastIndex` in its dict, which the class view manages.
+        instance::set_field(rt, this, LAST_INDEX, Value::UNBOUND);
+        let storage = objects::attrs::instance_dict(rt, this)?.expect("a RegExp has an instance dict");
         let key = name(rt, "lastIndex")?;
         let attributes = Attributes { writable: true, enumerable: false, configurable: false };
         properties::install_data(rt, storage, key, int_value(0), attributes)?;
         Ok(Value::NONE)
     })
+}
+
+/// A new compiled payload for `source` and `flags` (strings), or the `SyntaxError`.
+fn compile_payload(rt: &mut Rt, source: Value, flags: Value) -> PyResult<Value> {
+    let flags = Gc::<Str>::exact(flags).expect("a string");
+    let flags_text = borrowed_rust_text(&flags);
+    let Some(parsed) = Flags::parse(&flags_text) else {
+        return Err(syntax_error(rt, format_args!("Invalid regular expression flags '{flags_text}'")));
+    };
+    let units = utf16_units(Gc::<Str>::exact(source).expect("a string"));
+    let compiled = match Compiled::new(&units, &flags_text, parsed) {
+        Ok(compiled) => compiled,
+        Err(detail) => {
+            let source = Gc::<Str>::exact(source).expect("a string");
+            let shown = borrowed_rust_text(&source);
+            return Err(syntax_error(rt, format_args!("Invalid regular expression: /{shown}/{flags_text}: {detail}")));
+        }
+    };
+    let ty = registered(rt, &PROGRAM_TYPE)?;
+    native::alloc(rt, ty, compiled)
+}
+
+/// The cache of compiled payloads: a dict from flags strings to dicts from sources.
+fn compiled_cache(rt: &mut Rt) -> PyResult<Gc<Dict>> {
+    let vm = super::vm_of(rt);
+    let cached = vm.state(&COMPILED_CACHE);
+    if let Some(cache) = Gc::<Dict>::exact(cached) {
+        return Ok(cache);
+    }
+    let cache = objects::dict::new(&mut vm.rt)?;
+    vm.set_state(&COMPILED_CACHE, cache);
+    Ok(Gc::<Dict>::exact(cache).expect("a fresh dict"))
+}
+
+/// The shared compiled payload of an earlier `RegExp` with these source and flags strings.
+fn cached_compiled(rt: &mut Rt, source: Value, flags: Value) -> PyResult<Option<Value>> {
+    let cache = compiled_cache(rt)?;
+    let Some(by_source) = objects::dict::lookup(rt, cache, flags)?.and_then(Gc::<Dict>::exact) else {
+        return Ok(None);
+    };
+    objects::dict::lookup(rt, by_source, source)
+}
+
+/// Shares `compiled` with later `RegExp`s of the same source and flags. Bounded: a flags
+/// entry is cleared when it grows past [`CACHE_LIMIT`].
+fn remember_compiled(rt: &mut Rt, source: Value, flags: Value, compiled: Value) -> PyResult<()> {
+    rooted(rt, 4, |rt, roots| {
+        roots.set(0, source);
+        roots.set(1, flags);
+        roots.set(2, compiled);
+        let cache = compiled_cache(rt)?;
+        let by_source = match objects::dict::lookup(rt, cache, roots[1])?.and_then(Gc::<Dict>::exact) {
+            Some(by_source) => by_source,
+            None => {
+                let created = objects::dict::new(rt)?;
+                roots.set(3, created);
+                let cache = compiled_cache(rt)?;
+                objects::dict::setitem(rt, cache, roots[1], created)?;
+                Gc::<Dict>::exact(roots[3]).expect("a fresh dict")
+            }
+        };
+        if objects::dict::len(by_source) >= CACHE_LIMIT {
+            objects::dict::clear(rt, by_source);
+        }
+        objects::dict::setitem(rt, by_source, roots[0], roots[2])
+    })
+}
+
+/// Whether `value` is an instance of `RegExp` itself, not of a subclass.
+pub(super) fn is_plain(rt: &Rt, value: Value) -> bool {
+    value.is_obj() && type_rt(rt, &JS_REGEXP_TYPE).is_some_and(|ty| rt.type_of(value) == ty)
+}
+
+/// The `lastIndex` field of a plain `RegExp` without an instance dict.
+fn last_index_field(rt: &Rt, value: Value) -> Option<Value> {
+    if !is_plain(rt, value) {
+        return None;
+    }
+    let field = instance::field(rt, value, LAST_INDEX);
+    (!field.is_unbound()).then_some(field)
+}
+
+fn is_last_index_key(key: Value) -> bool {
+    Gc::<Str>::exact(key).is_some_and(|text| string::narrow_units(&text) == Some(b"lastIndex".as_slice()))
+}
+
+/// The property dict of a plain `RegExp` that has one (`lastIndex` among its entries).
+pub(super) fn property_storage(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
+    if !is_plain(rt, value) {
+        return None;
+    }
+    objects::attrs::existing_dict(rt, value)
+}
+
+/// The property dict of a plain `RegExp`, created with its `lastIndex` on first need; `None`
+/// for every other value.
+///
+/// # Errors
+/// Allocation failures.
+pub(super) fn materialize(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>>> {
+    if !is_plain(rt, value) {
+        return Ok(None);
+    }
+    if let Some(storage) = objects::attrs::existing_dict(rt, value) {
+        return Ok(Some(storage));
+    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, value);
+        roots.set(1, instance::field(rt, value, LAST_INDEX));
+        let key = name(rt, "lastIndex")?;
+        let storage = objects::attrs::instance_dict(rt, roots[0])?.expect("a RegExp has an instance dict");
+        let attributes = Attributes { writable: true, enumerable: false, configurable: false };
+        properties::install_data(rt, storage, key, roots[1], attributes)?;
+        instance::set_field(rt, roots[0], LAST_INDEX, Value::UNBOUND);
+        Ok(Some(storage))
+    })
+}
+
+thread_local! {
+    /// The `RegExp` type (address and version) and `Object.prototype` keys version under
+    /// which [`builtin_protocol`] last found no `Symbol.match`, `matchAll`, `replace`,
+    /// `search` or `split` on the `RegExp` prototype chain.
+    static PROTOCOL_FREE: Cell<(usize, u32, u32)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// Whether the `String.prototype` regex methods may run `value` through the builtin
+/// algorithms without looking up its `Symbol.match`/`matchAll`/`replace`/`search`/`split`:
+/// a plain `RegExp` without own properties beside `lastIndex` whose prototype chain
+/// (`RegExp.prototype`, `Object.prototype`) defines none of them. The answer for the chain is
+/// kept until the `RegExp` class's version (every prototype change, reparenting included) or
+/// `Object.prototype`'s keys change.
+///
+/// # Errors
+/// A getter on the chain may raise while the answer is first computed.
+pub(super) fn builtin_protocol(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    if !is_plain(rt, value) || objects::attrs::existing_dict(rt, value).is_some() {
+        return Ok(false);
+    }
+    let ty = rt.type_of(value);
+    let Some(object_proto) = Gc::<Dict>::exact(super::state_rt(rt, &super::JS_OBJECT_PROTO_KEY)) else {
+        return Ok(false);
+    };
+    let keys = objects::dict::keys_version(rt, object_proto);
+    let state = (ty.as_ptr().addr(), ty.version.get(), keys);
+    if state.1 == 0 || keys == 0 || super::class_prototype::reparented(rt, ty) {
+        return Ok(false);
+    }
+    if PROTOCOL_FREE.get() == state {
+        return Ok(true);
+    }
+    use super::symbols::Matcher;
+    for which in [Matcher::Match, Matcher::MatchAll, Matcher::Replace, Matcher::Search, Matcher::Split] {
+        let key = super::symbols::matcher(rt, which);
+        // An `Object.prototype` entry must be absent, not undefined: its keys version does
+        // not see a later store of a function there.
+        if objects::dict::lookup(rt, object_proto, key)?.is_some() || !get_prop(rt, value, key)?.is_undefined() {
+            return Ok(false);
+        }
+    }
+    PROTOCOL_FREE.set(state);
+    Ok(true)
+}
+
+/// `[[GetOwnProperty]]` of a plain `RegExp`'s `lastIndex` while it lives in its field.
+pub(super) fn own_last_index(rt: &Rt, value: Value, key: Value) -> Option<Property> {
+    if !is_last_index_key(key) {
+        return None;
+    }
+    last_index_field(rt, value).map(|index| Property::data(index, true, false, false))
+}
+
+/// Assigns a plain `RegExp`'s `lastIndex` while it lives in its field: `false` otherwise.
+pub(super) fn store_last_index(rt: &Rt, value: Value, key: Value, index: Value) -> bool {
+    if !is_last_index_key(key) || last_index_field(rt, value).is_none() {
+        return false;
+    }
+    instance::set_field(rt, value, LAST_INDEX, index);
+    true
 }
 
 fn last_index_key(rt: &mut Rt) -> PyResult<Value> {
@@ -569,19 +775,28 @@ fn last_index_key(rt: &mut Rt) -> PyResult<Value> {
 
 /// `ToLength(Get(re, "lastIndex"))`.
 fn last_index(rt: &mut Rt, re: Value) -> PyResult<usize> {
-    let key = last_index_key(rt)?;
-    let value = get_prop(rt, re, key)?;
+    let value = match last_index_field(rt, re) {
+        Some(value) => value,
+        None => {
+            let key = last_index_key(rt)?;
+            get_prop(rt, re, key)?
+        }
+    };
+    if value.is_int() {
+        return Ok(usize::try_from(value.as_int()).unwrap_or(0));
+    }
     let n = js_to_number(rt, value)?;
     Ok(if n.is_nan() || n <= 0.0 { 0 } else { n.min(9_007_199_254_740_991.0) as usize })
 }
 
 fn set_last_index(rt: &mut Rt, re: Value, index: usize) -> PyResult<()> {
-    let key = last_index_key(rt)?;
-    if objects::attrs::existing_dict(rt, re).is_none() {
-        let value = int_value(i64::try_from(index).unwrap_or(i64::MAX));
-        return attribute::setattr(rt, re, key, value);
+    let value = int_value(i64::try_from(index).unwrap_or(i64::MAX));
+    if last_index_field(rt, re).is_some() {
+        instance::set_field(rt, re, LAST_INDEX, value);
+        return Ok(());
     }
-    set_prop(rt, re, key, int_value(i64::try_from(index).unwrap_or(i64::MAX)))
+    let key = last_index_key(rt)?;
+    set_prop(rt, re, key, value)
 }
 
 /// A successful match: capture slots in UTF-16 units.
@@ -605,8 +820,7 @@ impl Found {
 }
 
 /// `RegExpBuiltinExec` on the subject's units.
-fn builtin_exec(rt: &mut Rt, re: Value, units: Input<'_>) -> PyResult<Option<Found>> {
-    let (program, flags) = compiled(rt, re)?;
+fn builtin_exec(rt: &mut Rt, re: Value, program: &Program, flags: Flags, units: Input<'_>) -> PyResult<Option<Found>> {
     let global_or_sticky = flags.global || flags.sticky;
     let mut start = last_index(rt, re)?;
     if !global_or_sticky {
@@ -627,7 +841,7 @@ fn builtin_exec(rt: &mut Rt, re: Value, units: Input<'_>) -> PyResult<Option<Fou
     {
         start -= 1;
     }
-    let Some(slots) = matcher::exec(&program, units, start, flags.sticky) else {
+    let Some(slots) = matcher::exec(program, units, start, flags.sticky) else {
         if global_or_sticky {
             set_last_index(rt, re, 0)?;
         }
@@ -675,8 +889,7 @@ fn groups_object(rt: &mut Rt, program: &Program, units: Input<'_>, found: &Found
 }
 
 /// The match array `exec` returns.
-fn match_array(rt: &mut Rt, re: Value, subject: Value, units: Input<'_>, found: &Found) -> PyResult<Value> {
-    let (program, flags) = compiled(rt, re)?;
+fn match_array(rt: &mut Rt, program: &Program, flags: Flags, subject: Value, units: Input<'_>, found: &Found) -> PyResult<Value> {
     let indices = flags.indices;
     let out = list::with_capacity(rt, program.captures + 1)?;
     rooted(rt, 3, |rt, roots| {
@@ -686,18 +899,33 @@ fn match_array(rt: &mut Rt, re: Value, subject: Value, units: Input<'_>, found: 
             let value = substring(rt, units, found.group(group))?;
             list::append(rt, out, value)?;
         }
-        let groups = groups_object(rt, &program, units, found)?;
+        let groups = groups_object(rt, program, units, found)?;
         roots.set(2, groups);
         let index = int_value(i64::try_from(found.start()).unwrap_or(i64::MAX));
-        super::array_props::define_data(rt, out, "index", index)?;
-        super::array_props::define_data(rt, out, "input", roots[1])?;
-        super::array_props::define_data(rt, out, "groups", roots[2])?;
+        let template = match_template(rt)?;
+        let named = objects::dict::from_literal_template(rt, template, &[index, roots[1], roots[2]])?;
+        roots.set(2, named);
+        list::set_js_properties(rt, out, Some(named))?;
         if indices {
-            let pairs = index_pairs(rt, &program, found)?;
+            let pairs = index_pairs(rt, program, found)?;
             super::array_props::define_data(rt, out, "indices", pairs)?;
         }
         Ok(roots[0])
     })
+}
+
+/// The literal template of a match array's own named properties.
+static MATCH_TEMPLATE: StateKey = StateKey::new("js.RegExp.match.template");
+
+/// The shared template of a match array's `index`, `input` and `groups` properties.
+fn match_template(rt: &mut Rt) -> PyResult<Gc<objects::dict::FrozenDict>> {
+    let mut template = super::state_rt(rt, &MATCH_TEMPLATE);
+    if template.is_unbound() {
+        let keys = [name(rt, "index")?, name(rt, "input")?, name(rt, "groups")?];
+        template = objects::dict::literal_template(rt, keys.into_iter())?;
+        super::vm_of(rt).set_state(&MATCH_TEMPLATE, template);
+    }
+    Ok(Gc::<objects::dict::FrozenDict>::downcast(template).expect("match array template"))
 }
 
 /// The `indices` array of a `d`-flag match: `[start, end]` per group, with `groups`.
@@ -737,19 +965,19 @@ fn index_pairs(rt: &mut Rt, program: &Program, found: &Found) -> PyResult<Value>
 }
 
 fn regexp_exec(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let (_, flags) = compiled(rt, this)?;
+    let (program, flags) = compiled(rt, this)?;
     with_subject(rt, arg(args, 0), flags.full_unicode(), |rt, subject, units| {
-        match builtin_exec(rt, this, units)? {
-            Some(found) => match_array(rt, this, subject, units, &found),
+        match builtin_exec(rt, this, &program, flags, units)? {
+            Some(found) => match_array(rt, &program, flags, subject, units, &found),
             None => Ok(Value::NONE),
         }
     })
 }
 
 fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let (_, flags) = compiled(rt, this)?;
+    let (program, flags) = compiled(rt, this)?;
     with_subject(rt, arg(args, 0), flags.full_unicode(), |rt, _, units| {
-        Ok(Value::from_bool(builtin_exec(rt, this, units)?.is_some()))
+        Ok(Value::from_bool(builtin_exec(rt, this, &program, flags, units)?.is_some()))
     })
 }
 
@@ -856,11 +1084,11 @@ pub fn regexp_match(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Val
     let re = coerce_regexp(rt, pattern, "")?;
     rooted(rt, 2, |rt, roots| {
         roots.set(0, re);
-        let (_, flags) = compiled(rt, re)?;
+        let (program, flags) = compiled(rt, re)?;
         with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
             if !flags.global {
-                return match builtin_exec(rt, re, units)? {
-                    Some(found) => match_array(rt, re, subject, units, &found),
+                return match builtin_exec(rt, re, &program, flags, units)? {
+                    Some(found) => match_array(rt, &program, flags, subject, units, &found),
                     None => Ok(Value::NONE),
                 };
             }
@@ -897,16 +1125,16 @@ pub fn regexp_match_all(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult
         roots.set(1, re);
         let start = last_index(rt, re)?;
         set_last_index(rt, matcher_re, start)?;
-        let (_, flags) = compiled(rt, matcher_re)?;
+        let (program, flags) = compiled(rt, matcher_re)?;
         with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
             let out = list::with_capacity(rt, 0)?;
             roots.set(2, out.value(rt));
-            while let Some(found) = builtin_exec(rt, matcher_re, units)? {
+            while let Some(found) = builtin_exec(rt, matcher_re, &program, flags, units)? {
                 if found.start() == found.end() {
                     let next = units.advance_one(found.end(), units.len());
                     set_last_index(rt, matcher_re, next)?;
                 }
-                let array = match_array(rt, matcher_re, subject, units, &found)?;
+                let array = match_array(rt, &program, flags, subject, units, &found)?;
                 list::append(rt, out, array)?;
                 if !flags.global {
                     break;
@@ -957,12 +1185,15 @@ pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value) -> PyResult<Value> {
                 }
                 return Ok(roots[0]);
             }
+            // The specification tries a sticky match at each `q`; a search from `q` finds the
+            // first `q` where one succeeds, with the same match.
             let (mut p, mut q) = (0, 0);
             while q < size {
-                let Some(slots) = matcher::exec(&program, units, q, true) else {
-                    q = units.advance_one(q, size);
-                    continue;
-                };
+                let Some(slots) = matcher::exec(&program, units, q, false) else { break };
+                q = slots[0];
+                if q >= size {
+                    break;
+                }
                 let end = slots[1].min(size);
                 if end == p {
                     q = units.advance_one(q, size);
@@ -1091,7 +1322,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                 if let (Some(bytes), Some(literal)) = (units.as_bytes(), string::narrow_units(&text))
                     && !literal.contains(&b'$')
                 {
-                    let mut out = Vec::new();
+                    let mut out = Vec::with_capacity(bytes.len() + literal.len());
                     let mut next = 0;
                     let mut append = |found: &Found| {
                         out.extend_from_slice(&bytes[next..found.start()]);
@@ -1107,7 +1338,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                             append(&found);
                             pos = if found.start() == found.end() { found.end() + 1 } else { found.end() };
                         }
-                    } else if let Some(found) = builtin_exec(rt, re, units)? {
+                    } else if let Some(found) = builtin_exec(rt, re, &program, flags, units)? {
                         append(&found);
                     }
                     if out.is_empty() && next == 0 { return Ok(subject); }
@@ -1119,7 +1350,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
             let results = if flags.global {
                 all_matches(rt, re, units)?
             } else {
-                builtin_exec(rt, re, units)?.into_iter().collect()
+                builtin_exec(rt, re, &program, flags, units)?.into_iter().collect()
             };
             let mut out = Vec::with_capacity(units.len());
             let mut next = 0;

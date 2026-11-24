@@ -816,7 +816,7 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
                 let key = name(rt, "length")?;
                 list::append(rt, out, key)?;
             }
-        } else if descr::native_def(obj).is_some() {
+        } else if native_props::applies(rt, obj) {
             native_props::append_own_keys(rt, obj, out, enumerable_only)?;
         } else if is_js_object(obj) {
             let dunder = name(rt, "__dict__")?;
