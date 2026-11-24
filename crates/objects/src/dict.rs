@@ -2076,8 +2076,15 @@ pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option
 fn set_fast_mode<const JS: bool>(
     rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value,
 ) -> Option<PyResult<()>> {
-    if literal::can_transition(dict) {
-        match literal::try_growable_store::<JS>(rt, dict, key, value) {
+    let shape = dict.shape.get();
+    if shape != 0 && let Some(text) = Gc::<Str>::exact(key) {
+        if let Some(index) = literal::shape_index(rt, dict, shape, text) {
+            // Only mutable, unwatched receivers have a shape; retain the normal write barrier
+            // and lazy-import invalidation without looking up the entry a second time.
+            set_entry_value(rt, dict, index, value);
+            return Some(Ok(()));
+        }
+        match literal::try_growable_insert::<JS>(rt, dict, text, value) {
             Ok(true) => return Some(Ok(())),
             Err(error) => return Some(Err(error)),
             Ok(false) => {}
