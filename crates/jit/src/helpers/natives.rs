@@ -74,6 +74,10 @@ super::js_helpers!(natives;
     /// must see the call. May run any code.
     JS_RECEIVER_CALL => ("js_receiver_call", receiver_call, &[TH, VL, VL, ArgKind::I64, VL, VL, VL],
         IrType::VAL, ANYTHING),
+    /// Exact JS string indexOf. No coercion, allocation, or externally visible writes;
+    /// UTF-16 offsets may fall between the halves of a surrogate pair.
+    JS_STR_INDEX_OF => ("js_str_index_of", str_index_of, &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64],
+        IrType::I64, Effects::PURE),
 );
 
 /// [`JS_RECEIVER_CALL`].
@@ -154,6 +158,11 @@ unsafe extern "C" fn table_leaf(th: *mut Thread, leaf: JsLeaf, storage: Value, k
 unsafe extern "C" fn table_iter_entry(iterator: Value, pick: i64) -> usize {
     // SAFETY: caller contract.
     unsafe { JsLeaf::iterator_entry(iterator, pick) }
+}
+
+extern "C" fn str_index_of(text: Gc<objects::string::Str>, pattern: Gc<objects::string::Str>, pos: i64) -> i64 {
+    objects::string::utf16_find::<false>(text, pattern, pos.max(0) as usize)
+        .map_or(-1, |i| i as i64)
 }
 
 /// [`JS_STR_AFFIX`]. Strs are immutable: no runtime access.

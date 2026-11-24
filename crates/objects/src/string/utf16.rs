@@ -206,6 +206,12 @@ pub fn affix(text: Gc<Str>, pattern: Gc<Str>, pos: usize, suffix: bool) -> bool 
 pub fn find<const BACK: bool>(
     text: Gc<Str>, pattern: Gc<Str>, pos: usize,
 ) -> Option<usize> {
+    if !BACK && let (Some(hay), Some(needle)) = (text.narrow(), pattern.narrow()) {
+        // Byte offsets already are UTF-16 offsets. Don't compute both UTF-16
+        // lengths and then redispatch by width in the code-point searcher.
+        let start = pos.min(hay.len());
+        return super::search::find_bytes(&hay[start..], needle).map(|n| start + n);
+    }
     let len = super::utf16_len(text);
     let n = super::utf16_len(pattern);
     let last = len.checked_sub(n)?;

@@ -84,6 +84,24 @@ pub(super) fn lower(
         return Ok(None);
     }
     let pattern = rec.value(arg);
+    if kind == JsIndexOf && first.value(rec).is_str() && pattern.is_str() {
+        let needle = rec.get(arg)?;
+        // A variable needle is not a one-character constant just because it has
+        // length one while recording. Keep the byte intrinsic for literal chars.
+        if !needle.is_const() || inline_latin1(pattern).is_none_or(|p| string::len(p) != 1)
+            || inline_latin1(first.value(rec)).is_none()
+        {
+            let text = first.get(rec)?;
+            let text = access::slice_typed(rec, text, IrType::STR)?;
+            let needle = access::slice_typed(rec, needle, IrType::STR)?;
+            let pos = if let Some(slot) = args.next() {
+                let arg = rec.get(slot)?;
+                access::widen(rec, arg)?
+            } else { rec.ki64(0)? };
+            let index = helpers::call(rec, natives::JS_STR_INDEX_OF, &[text, needle, pos])?;
+            return access::narrow(rec, index).map(Some);
+        }
+    }
     if js && !find && args.is_empty() && first.value(rec).is_str() && pattern.is_str() {
         // Only a constant short Latin-1 affix is compared inline; a needle the trace computes
         // (a fresh prefix per outer iteration) would fail the identity guard below.
@@ -95,6 +113,27 @@ pub(super) fn lower(
             let source = first.get(rec)?;
             let source = access::slice_typed(rec, source, IrType::STR)?;
             let needle = access::slice_typed(rec, pattern_ref, IrType::STR)?;
+            if !suffix
+                && let Some(src) = inline_latin1(first.value(rec))
+                && let Some(pat) = inline_latin1(pattern)
+                && let (Some(&a), Some(&b)) = (string::narrow_units(&src).and_then(|s| s.first()),
+                                               string::narrow_units(&pat).and_then(|s| s.first()))
+                && a != b
+            {
+                // A mismatch of the first UTF-16 units decides startsWith, even
+                // for two changing strings. Don't guard the identities or lengths.
+                let first_byte = |rec: &mut Recorder, text: IrRef| -> RecResult<IrRef> {
+                    guard_inline(rec, text)?;
+                    let n = rec.emit(IrOp::FLOAD, IrType::I64, text.0, Field::StrLength as u16)?;
+                    let zero = rec.ki64(0)?;
+                    rec.guard(IrOp::GT, n, zero)?;
+                    rec.emit(IrOp::FLOAD, IrType::U8, text.0, Field::StrData as u16)
+                };
+                let a = first_byte(rec, source)?;
+                let b = first_byte(rec, needle)?;
+                rec.guard(IrOp::NE, a, b)?;
+                return Ok(Some(IrBuf::kbool(false)));
+            }
             let suffix = rec.ki64(i64::from(suffix))?;
             return helpers::call(rec, natives::JS_STR_AFFIX, &[source, needle, suffix]).map(Some);
         }

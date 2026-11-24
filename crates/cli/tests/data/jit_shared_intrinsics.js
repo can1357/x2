@@ -11,6 +11,15 @@ function textOps(s, pos, end, start, count) {
 check(textOps('zab:xab', 1, 3, -4, 3) === 'true|true|3|:xa|b|97', 'latin1');
 check(textOps('ab', -5, 99, 99, -1) === 'true|true|-1||b|', 'clamping');
 check(textOps('x😀Ω', 1, 3, 2, 1) === 'false|false|-1|\ude00|Ω|128512', 'UTF-16');
+function search(s, needle, pos) {
+    let result = 0;
+    for (let i = 0; i < 60; ++i) result += s.indexOf(needle, pos);
+    return result;
+}
+check(search("alphabet", "pha", 0) === 120, "dynamic substring");
+check(search("alphabet", "", 50) === 480, "empty needle clamps past the end");
+check(search("x😀tail", "\\ude00t", -10) === -60, "literal backslash not a surrogate");
+check(search("x😀tail", "\ude00t", -10) === 120, "match may start inside a surrogate pair");
 let invoked = 0;
 check('abcd'.substr({valueOf() { invoked++; return -2; }}) === 'cd' && invoked === 1, 'substr coercion');
 try { 'abc'.startsWith(/a/); throw new Error('accepted RegExp'); } catch (e) { check(e instanceof TypeError, 'RegExp'); }

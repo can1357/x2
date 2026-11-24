@@ -1690,8 +1690,8 @@ returns control to the language implementation, including its coercions and exce
 
 | Operation | Trace case |
 |---|---|
-| `startswith`/`startsWith`, `endswith`/`endsWith` | For inline Latin-1 strings, compare a guarded affix of up to eight bytes with at most two bounded loads. Python uses slice bounds; JavaScript clamps UTF-16 positions. |
-| `find`/`indexOf` | Scan a bounded Latin-1 range for one byte; the same trace returns an index on hits and `-1` on misses. |
+| `startswith`/`startsWith`, `endswith`/`endsWith` | For inline Latin-1 strings, compare a guarded constant affix of up to eight bytes with at most two bounded loads. A dynamic JS prefix can fail on its first unequal byte, guarding both strings nonempty and inline. Python uses slice bounds; JavaScript clamps UTF-16 positions. |
+| `find`/`indexOf` | Scan a bounded Latin-1 range for one byte. JS `indexOf` on exact strings with a dynamic needle uses the pure UTF-16 search helper, including surrogate halves and empty needles, without the JS call binder. |
 | `chr`, `fromCharCode`, `fromCodePoint` | One immediate integer in `0..256` indexes the runtime character cache. Wider and variadic calls retain their distinct contracts. |
 | `ord(s[i])`, `codePointAt(i)`, string `.at(i)` | An in-range Latin-1 index reads a byte or its cached character. JavaScript must not treat surrogate halves as independent code points in `codePointAt`. |
 | JS `charAt(i)`, `at(i)` (`JsLeaf::StringCharAt`/`StringAt`, `record/calls/js_leaf.rs`) | An immediate index in range of an inline Latin-1 string loads the cached character with the `s[i]` proof, so `s.charAt(i) === "c"` makes no call. A recorded miss on a string of width at most 2 guards the miss (`at` adds a negative index to the length) and yields `""` or `undefined`. A missing or non-integer index and wider strings call `JS_LEAF`. |

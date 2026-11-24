@@ -61,13 +61,7 @@ pub(super) fn find_range(
         && let (Some(haystack), Some(pattern)) = (text.narrow(), needle.narrow())
     {
         let haystack = &haystack[start..end];
-        let at = if let &[unit] = pattern {
-            memchr::memchr(unit, haystack)
-        } else if haystack.len() < 64 {
-            short_find(haystack, pattern, 0)
-        } else {
-            memmem::find(haystack, pattern)
-        };
+        let at = find_bytes(haystack, pattern);
         return at.map(|at| start + at);
     }
     let mut found = None;
@@ -76,6 +70,18 @@ pub(super) fn find_range(
         Ok(false)
     });
     found
+}
+
+/// One forward Latin-1 match. Empty patterns match at the current boundary.
+#[inline]
+pub(super) fn find_bytes(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
+    match pattern {
+        [] => Some(0),
+        [unit] => memchr::memchr(*unit, haystack),
+        _ if pattern.len() > haystack.len() => None,
+        _ if haystack.len() < 64 => short_find(haystack, pattern, 0),
+        _ => memmem::find(haystack, pattern),
+    }
 }
 
 /// Calls `visit` with the code-point offset of each non-overlapping occurrence of the
@@ -203,33 +209,42 @@ fn short_find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     let (&first, &last) = (needle.first()?, needle.last()?);
     let hay = haystack.get(from..)?;
     let count = hay.len().checked_sub(needle.len())? + 1;
-    let heads = &hay[..count];
-    let tails = &hay[needle.len() - 1..];
     let matches = |at: usize| {
-        // SAFETY: at is a candidate offset in 0..count; a full needle fits there.
+        // SAFETY: at is in 0..count: a full needle fits.
         unsafe { equal_bytes(hay.as_ptr().add(at), needle.as_ptr(), needle.len()) }
     };
-    let (head_words, head_tail) = heads.as_chunks::<8>();
-    let (tail_words, tail_tail) = tails.as_chunks::<8>();
-    let firsts = u64::from_le_bytes([first; 8]);
-    let lasts = u64::from_le_bytes([last; 8]);
-    for (i, (heads, tails)) in head_words.iter().zip(tail_words).enumerate() {
-        let diff = (u64::from_le_bytes(*heads) ^ firsts) | (u64::from_le_bytes(*tails) ^ lasts);
-        // A zero byte sets its high bit; a borrow can also flag a later lane,
-        // which is harmless because the full match is always checked.
-        let mut candidates = diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
-        while candidates != 0 {
-            let at = i * 8 + (candidates.trailing_zeros() / 8) as usize;
-            if matches(at) {
-                return Some(from + at);
-            }
-            candidates &= candidates - 1;
-        }
+    if count == 1 {
+        return matches(0).then_some(from);
     }
-    let base = head_words.len() * 8;
-    head_tail.iter().zip(tail_tail).enumerate().find_map(|(i, (&a, &b))| {
-        (a == first && b == last && matches(base + i)).then_some(from + base + i)
-    })
+    if hay.len() < 8 {
+        return hay[..count].iter().enumerate().find_map(|(i, &b)| {
+            (b == first && matches(i)).then_some(from + i)
+        });
+    }
+    let heads = u64::from_le_bytes([first; 8]);
+    let tails = u64::from_le_bytes([last; 8]);
+    let word = |i: usize| {
+        // SAFETY: each caller starts at most hay.len() - 8 bytes into hay.
+        u64::from_le(unsafe { hay.as_ptr().add(i).cast::<u64>().read_unaligned() })
+    };
+    let mut start = 0;
+    loop {
+        let mut diff = word(start) ^ heads;
+        if count >= 8 {
+            diff |= word(start + needle.len() - 1) ^ tails;
+        }
+        let mut bits = diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
+        while bits != 0 {
+            let i = start + (bits.trailing_zeros() / 8) as usize;
+            if i >= count { return None; }
+            if matches(i) { return Some(from + i); }
+            bits &= bits - 1;
+        }
+        if start + 8 >= count { return None; }
+        // Include any tail by overlapping the last full word, instead of
+        // scanning as many as seven more candidate positions byte by byte.
+        start = (start + 8).min(count - 8);
+    }
 }
 
 /// The last offset where the nonempty `needle` occurs in `haystack` ending at or before
