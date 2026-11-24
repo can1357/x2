@@ -1,5 +1,5 @@
 // Argument conversions shared by the path and FileHandle metadata operations.
-import { codedError, invalidArgValue } from "internal:errors";
+import { codedError, invalidArgType, invalidArgValue } from "internal:errors";
 import { validateInteger, validateUint32 } from "internal:validators";
 
 export function modeOf(mode: unknown): number {
@@ -26,13 +26,17 @@ export function lengthOf(len = 0): number {
 	return Math.max(0, len);
 }
 
-/** Numeric negative times mean now; numeric strings and Dates can represent pre-epoch times. */
+/**
+ * Seconds since the epoch from a `utimes` time argument: a number (negative means now), a
+ * numeric string, or a `Date`. Anything else, including a non-numeric string, throws
+ * Node's `ERR_INVALID_ARG_TYPE` naming the argument `name`.
+ */
 export function timestampOf(value: unknown, name: string): number {
 	let seconds: number;
 	if (typeof value === "number") seconds = value < 0 && Number.isFinite(value) ? Date.now() / 1000 : value;
 	else if (typeof value === "string") seconds = Number(value);
 	else if (value instanceof Date) seconds = value.getTime() / 1000;
 	else seconds = NaN;
-	if (!Number.isFinite(seconds)) throw codedError("ERR_INVALID_ARG_TYPE", `${name} must be a number or a Date`, TypeError);
+	if (!Number.isFinite(seconds)) throw invalidArgType(name, ["Date", "Time in seconds"], value);
 	return seconds;
 }

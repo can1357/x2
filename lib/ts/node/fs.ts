@@ -19,18 +19,20 @@ import * as os from "py:os";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
 import { Buffer } from "node:buffer";
-import { dirname } from "node:path";
+import { EventEmitter } from "node:events";
+import { dirname, resolve as resolvePath } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { AbortError, codedError, invalidArgType, methodNotImplemented, uvException } from "internal:errors";
+import { AbortError, codedError, invalidArgType, invalidArgValue, methodNotImplemented, uvException } from "internal:errors";
 import { fileFd, realpathSync as canonicalPath, submit } from "internal:fs";
 import { lengthOf, modeOf, ownerId, timestampOf } from "internal:fs/metadata";
 import { createTraversal, Dir } from "internal:fs/traversal";
-import { watchPath } from "internal:fs/watch";
+import { openWatch, type PathWatch, watchPath } from "internal:fs/watch";
 import * as fdOps from "internal:fs/fd";
 import { bindFileMethods, FileHandle, type FileOwner } from "internal:fs/file-handle";
 import { streamClasses } from "internal:fs/file-stream";
 import { nextTick } from "internal:loop";
+import { callKw } from "internal:py";
 import { inspect } from "internal:util/inspect";
 import { validateAbortSignal, validateBoolean, validateFunction, validateInt32, validateObject, validateUint32 } from "internal:validators";
 
@@ -805,6 +807,36 @@ export function truncateSync(path: PathLike, length = 0): void {
 	}
 }
 
+/**
+ * Applies `atime`/`mtime` to a path or descriptor. `utime` follows symlinks, `lutime` does
+ * not, and `futime` is the descriptor form; the three share libuv's syscall names in errors.
+ */
+function setTimes(file: string | number, atime: unknown, mtime: unknown, syscall: "utime" | "lutime" | "futime"): void {
+	const times = builtins.tuple([timestampOf(atime, "time"), timestampOf(mtime, "time")]);
+	try {
+		if (syscall === "lutime") callKw(posix.utime, [file, times], { follow_symlinks: false });
+		else posix.utime(file, times);
+	} catch (e) {
+		uvException(e, syscall, typeof file === "string" ? file : undefined);
+	}
+}
+
+/** Changes the timestamps of the object `path` refers to. */
+export function utimesSync(path: PathLike, atime: unknown, mtime: unknown): void {
+	setTimes(toPath(path), atime, mtime, "utime");
+}
+
+/** Changes the timestamps of the symbolic link `path` itself. */
+export function lutimesSync(path: PathLike, atime: unknown, mtime: unknown): void {
+	setTimes(toPath(path), atime, mtime, "lutime");
+}
+
+/** Changes the timestamps of the object the descriptor `fd` refers to. */
+export function futimesSync(fd: number, atime: unknown, mtime: unknown): void {
+	validateFd(fd);
+	setTimes(fd, atime, mtime, "futime");
+}
+
 // The asynchronous API. Each `…Async` function checks and normalizes its arguments before
 // it returns (so invalid arguments throw), then queues its system calls with `submit` and
 // continues when their completions arrive; the forms below share them.
@@ -1154,6 +1186,9 @@ export const realpath = Object.assign(callbackForm((path, options) => realpathAs
 export const access = callbackForm(accessAsync);
 export const open = callbackForm(openAsync);
 export const close = callbackForm(closeAsync);
+export const utimes = callbackForm(utimesAsync);
+export const lutimes = callbackForm(lutimesAsync);
+export const futimes = callbackForm(futimesAsync);
 
 /** `exists(path, callback)`: `callback(boolean)`, without an error argument; an invalid path is `false` at once. */
 export function exists(path: PathLike, callback: (exists: boolean) => void): void {
@@ -1279,7 +1314,7 @@ function truncateAsync(path: PathLike, len = 0): Promise<void> {
 
 function timePath(op: "utimes" | "lutimes", path: PathLike, atime: unknown, mtime: unknown): Promise<void> {
 	const file = toPath(path);
-	return submit(op, file, timestampOf(atime, "atime"), timestampOf(mtime, "mtime")).catch(
+	return submit(op, file, timestampOf(atime, "time"), timestampOf(mtime, "time")).catch(
 		(e: unknown) => uvException(e, op === "utimes" ? "utime" : "lutime", file),
 	);
 }
@@ -1290,6 +1325,11 @@ function utimesAsync(path: PathLike, atime: unknown, mtime: unknown): Promise<vo
 
 function lutimesAsync(path: PathLike, atime: unknown, mtime: unknown): Promise<void> {
 	return timePath("lutimes", path, atime, mtime);
+}
+
+function futimesAsync(fd: number, atime: unknown, mtime: unknown): Promise<void> {
+	validateFd(fd);
+	return fdOps.futimes(fd, atime, mtime);
 }
 
 const statFsPrototype = Object.defineProperty({}, Symbol.toStringTag, { value: "StatFs", configurable: true });
@@ -1305,6 +1345,218 @@ function statfsAsync(path: PathLike, options?: Dynamic): Promise<Dynamic> {
 		(result: Dynamic) => Object.setPrototypeOf(result, bigint ? bigintStatFsPrototype : statFsPrototype),
 		(e: unknown) => uvException(e, "statfs", file),
 	);
+}
+
+// ---------------------------------------------------------------------------------------
+// Watching: `fs.watch` over the native watcher, and `fs.watchFile` as a polling stat watch.
+// ---------------------------------------------------------------------------------------
+
+/** `fs.watch`: an `EventEmitter` of `change`, `error` and `close` over one native watch. */
+class FSWatcher extends EventEmitter {
+	#watch: PathWatch | undefined;
+
+	/** Starts the native subscription; `fs.watch` validates `filename` and `options` first. */
+	constructor(filename: string, options: Dynamic) {
+		super();
+		this.#watch = openWatch(filename, options, {
+			event: (eventType, name) => this.emit("change", eventType, name),
+			error: (error) => {
+				this.#watch = undefined;
+				// `throwIfNoEntry: false` swallows a missing path, as Node's unstarted watcher does.
+				if (options.throwIfNoEntry === false && "code" in error && String(error.code) === "ENOENT") return;
+				this.emit("error", error);
+			},
+		});
+	}
+	/** Stops the watch and emits `close` on a later tick; a second call is a no-op. */
+	close(): void {
+		const watch = this.#watch;
+		if (watch === undefined) return;
+		this.#watch = undefined;
+		void watch.close();
+		nextTick(() => this.emit("close"));
+	}
+	ref(): this {
+		this.#watch?.ref();
+		return this;
+	}
+	unref(): this {
+		this.#watch?.unref();
+		return this;
+	}
+}
+
+/**
+ * Watches `filename` for changes. The returned `FSWatcher` emits `change` with the event
+ * type and the changed name; a missing path throws `ENOENT` at once, like Node's.
+ */
+export function watch(filename: PathLike, options?: Dynamic, listener?: Dynamic): FSWatcher {
+	if (typeof options === "function") {
+		listener = options;
+		options = undefined;
+	}
+	const opts = optionsOf(options, { persistent: true, recursive: false, encoding: "utf8" });
+	const file = toPath(filename);
+	validateBoolean(opts.persistent, "options.persistent");
+	validateBoolean(opts.recursive, "options.recursive");
+	if (opts.encoding !== undefined && opts.encoding !== "buffer" && !Buffer.isEncoding(opts.encoding)) {
+		throw invalidArgValue("encoding", opts.encoding, "is invalid encoding");
+	}
+	if (opts.signal !== undefined) validateAbortSignal(opts.signal, "options.signal");
+	// The native start is asynchronous, so check the path here to throw like Node does.
+	if (opts.throwIfNoEntry !== false) {
+		try {
+			posix.stat(file);
+		} catch (e) {
+			uvException(e, "watch", file);
+		}
+	}
+	const watcher = new FSWatcher(file, opts);
+	if (listener !== undefined) watcher.on("change", listener);
+	const signal = opts.signal;
+	if (signal !== undefined) {
+		if (signal.aborted) nextTick(() => watcher.close());
+		else {
+			const onabort = () => watcher.close();
+			signal.addEventListener("abort", onabort, { once: true });
+			watcher.once("close", () => signal.removeEventListener("abort", onabort));
+		}
+	}
+	return watcher;
+}
+
+/** `fs.watchFile`'s zero stat: what a poll reports while the file does not exist. */
+const ZERO_STAT: Record<string, number> = {
+	st_dev: 0, st_mode: 0, st_nlink: 0, st_uid: 0, st_gid: 0, st_rdev: 0, st_blksize: 0,
+	st_ino: 0, st_size: 0, st_blocks: 0, st_atime: 0, st_mtime: 0, st_ctime: 0, st_birthtime: 0,
+	st_atime_ns: 0, st_mtime_ns: 0, st_ctime_ns: 0, st_birthtime_ns: 0,
+};
+
+/** libuv's `statbuf_eq`: the fields whose change makes a poll report a change. */
+function sameStat(a: Dynamic, b: Dynamic): boolean {
+	return a.st_ctime_ns === b.st_ctime_ns && a.st_mtime_ns === b.st_mtime_ns
+		&& (a.st_birthtime_ns ?? 0) === (b.st_birthtime_ns ?? 0)
+		&& a.st_size === b.st_size && a.st_mode === b.st_mode
+		&& a.st_uid === b.st_uid && a.st_gid === b.st_gid && a.st_ino === b.st_ino;
+}
+
+/**
+ * `fs.watchFile`: polls `filename` and emits `change` with the current and previous stats,
+ * like libuv's `uv_fs_poll` (the first poll is immediate, and a missing file reports zeroed
+ * stats). Its timers are unreferenced while `persistent` is false.
+ */
+class StatWatcher extends EventEmitter {
+	#file: string;
+	#bigint: boolean;
+	#timer: Dynamic;
+	#kick: Dynamic;
+	#state = 0; // 0 before the first poll, 1 while the file exists, -1 while it is missing
+	#previous: Dynamic; // the last successful stat, or undefined when there has never been one
+
+	constructor(bigint: boolean) {
+		super();
+		this.#bigint = bigint;
+	}
+	/** Starts the poll loop; a second call is a no-op, as Node's stub `start` is. */
+	start(filename: string, persistent: boolean, interval: number): void {
+		if (this.#timer !== undefined) return;
+		this.#file = filename;
+		this.#timer = setInterval(() => this.#poll(), interval);
+		this.#kick = setTimeout(() => this.#poll(), 0);
+		if (!persistent) this.unref();
+	}
+	/** Stops polling and emits `stop` on a later tick. */
+	stop(): void {
+		if (this.#timer === undefined) return;
+		clearInterval(this.#timer);
+		clearTimeout(this.#kick);
+		this.#timer = undefined;
+		this.#kick = undefined;
+		nextTick(() => this.emit("stop"));
+	}
+	ref(): this {
+		this.#timer?.ref();
+		this.#kick?.ref();
+		return this;
+	}
+	unref(): this {
+		this.#timer?.unref();
+		this.#kick?.unref();
+		return this;
+	}
+	#stats(st: Dynamic): Dynamic {
+		return this.#bigint ? new BigIntStats(st) : new Stats(st);
+	}
+	#emitChange(current: Dynamic, previous: Dynamic): void {
+		this.emit("change", this.#stats(current), this.#stats(previous));
+	}
+	#poll(): void {
+		let current: Dynamic;
+		try {
+			current = posix.stat(this.#file);
+		} catch {
+			current = undefined;
+		}
+		if (this.#state === 0) {
+			if (current === undefined) {
+				this.#state = -1;
+				this.#emitChange(ZERO_STAT, ZERO_STAT);
+			} else {
+				this.#state = 1;
+				this.#previous = current;
+			}
+			return;
+		}
+		if (current === undefined) {
+			if (this.#state !== -1) {
+				this.#state = -1;
+				this.#emitChange(ZERO_STAT, this.#previous ?? ZERO_STAT);
+			}
+			return;
+		}
+		if (this.#state !== 1 || !sameStat(this.#previous, current)) {
+			this.#state = 1;
+			const previous = this.#previous ?? ZERO_STAT;
+			this.#previous = current;
+			this.#emitChange(current, previous);
+		}
+	}
+}
+
+/** Live `watchFile` watchers, keyed by absolute path and shared between callers like Node's. */
+const statWatchers = new Map<string, StatWatcher>();
+
+/** Watches `filename` by polling; `listener(curr, prev)` runs for each change. */
+export function watchFile(filename: PathLike, options?: Dynamic, listener?: Dynamic): StatWatcher {
+	const file = resolvePath(toPath(filename));
+	if (options === null || typeof options !== "object") {
+		listener = options;
+		options = undefined;
+	}
+	validateFunction(listener, "listener");
+	const interval = options?.interval ?? 5007;
+	validateUint32(interval, "interval");
+	let watcher = statWatchers.get(file);
+	if (watcher === undefined) {
+		watcher = new StatWatcher(options?.bigint ?? false);
+		watcher.start(file, options?.persistent ?? true, interval);
+		statWatchers.set(file, watcher);
+	}
+	watcher.on("change", listener);
+	return watcher;
+}
+
+/** Removes one `watchFile` listener, or every one when `listener` is omitted. */
+export function unwatchFile(filename: PathLike, listener?: Dynamic): void {
+	const file = resolvePath(toPath(filename));
+	const watcher = statWatchers.get(file);
+	if (watcher === undefined) return;
+	if (typeof listener === "function") watcher.removeListener("change", listener);
+	else watcher.removeAllListeners("change");
+	if (watcher.listenerCount("change") === 0) {
+		watcher.stop();
+		statWatchers.delete(file);
+	}
 }
 
 /** Promise-based filesystem shared by CommonJS, ESM, and the parent module. */
@@ -1422,5 +1674,14 @@ export default {
 	open,
 	close,
 	exists,
+	utimes,
+	futimes,
+	lutimes,
+	utimesSync,
+	futimesSync,
+	lutimesSync,
+	watch,
+	watchFile,
+	unwatchFile,
 	promises,
 };

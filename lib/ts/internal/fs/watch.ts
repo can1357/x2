@@ -1,10 +1,12 @@
-// Async iteration over OS filesystem notifications. The native subscription buffers no JS
-// values off-thread; its callback runs on the registering event loop.
+// Async iteration over OS filesystem notifications, and the native watch shared with
+// `fs.watch`. The native subscription buffers no JS values off-thread; its callback runs
+// on the registering event loop.
 import { Buffer } from "node:buffer";
 import { basename } from "node:path";
 import { AbortError, codedError, invalidArgType, invalidArgValue, uvException } from "internal:errors";
 import { startWatch, stopWatch } from "internal:fs";
 import { compileGlob, matchCompiledGlob } from "internal:fs/glob";
+import { holdWork, releaseWork } from "internal:loop";
 import { validateAbortSignal, validateBoolean, validateInteger, validateOneOf } from "internal:validators";
 
 // biome-ignore lint/suspicious/noExplicitAny: native Python bytes, errors and public JS options are dynamic.
@@ -12,6 +14,19 @@ type Dynamic = any;
 type Change = { eventType: "rename" | "change"; filename: string | Buffer };
 type Result = IteratorResult<Change>;
 type Waiter = { resolve: (result: Result) => void; reject: (reason: unknown) => void };
+
+/** Where a native subscription delivers its decoded notifications. */
+interface WatchSink {
+	event(eventType: "rename" | "change", filename: string | Buffer): void;
+	error(error: Error): void;
+}
+
+/** A live native watch: `close()` stops it, `ref()`/`unref()` toggle process liveness. */
+export interface PathWatch {
+	close(): Promise<void>;
+	ref(): void;
+	unref(): void;
+}
 
 function ignoreMatcher(ignore: Dynamic): ((filename: string) => boolean) | undefined {
 	if (ignore == null) return undefined;
@@ -33,38 +48,105 @@ function ignoreMatcher(ignore: Dynamic): ((filename: string) => boolean) | undef
 	return (name) => matchers.some((matches) => matches(name));
 }
 
+/**
+ * Registers `path` with the native watcher, decoding every notification into Node's
+ * `(eventType, filename)` pair and mapping a failure onto Node's `watch` error. The native
+ * subscription is always unreferenced; `ref`/`unref` instead hold the host's work counter,
+ * so they keep working after registration (a watcher created unreferenced stays so).
+ */
+export function openWatch(path: string, options: Dynamic, sink: WatchSink): PathWatch {
+	const { persistent = true, recursive = false, encoding = "utf8" } = options ?? {};
+	validateBoolean(persistent, "options.persistent");
+	validateBoolean(recursive, "options.recursive");
+	if (encoding && encoding !== "buffer" && !Buffer.isEncoding(encoding)) throw invalidArgValue("encoding", encoding, "is invalid encoding");
+	const buffer = encoding === "buffer";
+	const utf8 = !encoding || encoding === "utf8" || encoding === "utf-8";
+	let opening: Promise<number> | undefined;
+	let closing: Promise<void> | undefined;
+	let referenced = persistent;
+	let holding = false;
+
+	/** Mirror `referenced` into the host's liveness counter, once (never after `close`). */
+	function applyRef(): void {
+		const want = referenced && closing === undefined;
+		if (want === holding) return;
+		holding = want;
+		if (want) holdWork();
+		else releaseWork();
+	}
+	function close(): Promise<void> {
+		if (closing) return closing;
+		// Closing can race registration, e.g. `close()` in the same turn as `watch()`.
+		// Remove the eventual successful registration even in that case.
+		closing = opening ? opening.then((id) => stopWatch(id), () => undefined) : Promise.resolve();
+		applyRef();
+		return closing;
+	}
+	function fail(error: unknown): void {
+		if (closing) return;
+		void close();
+		try {
+			uvException(error, "watch", path);
+		} catch (mapped) {
+			(mapped as Dynamic).filename = path;
+			sink.error(mapped as Error);
+		}
+	}
+	function onchange(event: Dynamic): void {
+		if (closing) return;
+		if (event[0] === 0) {
+			fail(event[1]);
+			return;
+		}
+		let filename: string | Buffer;
+		try {
+			const bytes = event[1];
+			filename = buffer ? new Buffer(bytes) : utf8 ? bytes.decode("utf-8", "replace") : new Buffer(bytes).toString(encoding);
+		} catch (err) {
+			fail(err);
+			return;
+		}
+		// A listener that throws is the caller's uncaught error, not a broken subscription.
+		sink.event(event[0] === 1 ? "rename" : "change", filename);
+	}
+	// Enqueue the registration first, then hold: holding before it would keep the host alive
+	// for a watch the native side has not accepted yet.
+	opening = startWatch(path, recursive, false, onchange);
+	opening.catch(fail);
+	applyRef();
+	return {
+		close,
+		ref(): void { referenced = true; applyRef(); },
+		unref(): void { referenced = false; applyRef(); },
+	};
+}
+
 /** `path` has already been converted by node:fs's shared path validator. */
 export function watchPath(path: string, options?: Dynamic): AsyncIterableIterator<Change> {
 	if (typeof options === "string") options = { encoding: options };
 	if (options != null && typeof options !== "object") throw invalidArgType("options", ["string", "Object"], options);
-	const { persistent = true, recursive = false, encoding = "utf8", signal, maxQueue = 2048, overflow = "ignore", ignore } = options ?? {};
-	validateBoolean(persistent, "options.persistent");
-	validateBoolean(recursive, "options.recursive");
+	const { signal, maxQueue = 2048, overflow = "ignore", ignore } = options ?? {};
 	validateInteger(maxQueue, "options.maxQueue");
 	validateOneOf(overflow, "options.overflow", ["ignore", "error"]);
 	validateAbortSignal(signal, "options.signal");
-	if (encoding && encoding !== "buffer" && !Buffer.isEncoding(encoding)) throw invalidArgValue("encoding", encoding, "is invalid encoding");
 	const ignored = ignoreMatcher(ignore);
 	const queued: Change[] = [];
 	const waiters: Waiter[] = [];
-	let opening: Promise<number> | undefined;
-	let closing: Promise<void> | undefined;
+	let watch: PathWatch | undefined;
 	let failure: { reason: unknown } | undefined;
 	const done = (): Result => ({ value: undefined, done: true });
 
 	function close(): Promise<void> {
-		if (closing) return closing;
-		// This can race registration, e.g. return() or abort() in the same JS turn as
-		// watch(). Remove the eventual successful registration even in that case.
-		closing = opening ? opening.then((id) => stopWatch(id), () => undefined) : Promise.resolve();
 		signal?.removeEventListener("abort", abort);
 		queued.length = 0;
 		for (const waiter of waiters) waiter.resolve(done());
 		waiters.length = 0;
-		return closing;
+		const current = watch;
+		watch = undefined;
+		return current?.close() ?? Promise.resolve();
 	}
 	function fail(reason: unknown): void {
-		if (closing) return;
+		if (failure !== undefined) return;
 		const first = waiters.shift();
 		if (first) first.reject(reason);
 		else failure = { reason };
@@ -73,31 +155,16 @@ export function watchPath(path: string, options?: Dynamic): AsyncIterableIterato
 	function abort(): void {
 		fail(new AbortError(undefined, { cause: signal.reason }));
 	}
-	function osError(error: unknown): void {
+	function onchange(eventType: "rename" | "change", filename: string | Buffer): void {
 		try {
-			uvException(error, "watch", path);
-		} catch (err) {
-			(err as Dynamic).filename = path;
-			fail(err);
-		}
-	}
-	function onchange(event: Dynamic): void {
-		if (closing) return;
-		if (event[0] === 0) return osError(event[1]);
-		try {
-			const bytes = event[1];
-			const utf8 = !encoding || encoding === "utf8" || encoding === "utf-8";
-			const buffer = encoding === "buffer";
-			const text = utf8 || (buffer && ignored) ? bytes.decode("utf-8", "replace") :
-				buffer ? undefined : new Buffer(bytes).toString(encoding);
-			if (ignored?.(text) || closing) return;
+			const text = typeof filename === "string" ? filename : new Buffer(filename).toString("utf-8");
+			if (ignored?.(text)) return;
 			if (queued.length >= maxQueue) {
 				if (overflow === "error") fail(codedError("ERR_FS_WATCH_QUEUE_OVERFLOW", `fs.watch queue exceeded ${maxQueue} events`));
 				else process.emitWarning("fs.watch maxQueue exceeded");
 				return;
 			}
-			const filename = buffer ? new Buffer(bytes) : text;
-			const value: Change = { eventType: event[0] === 1 ? "rename" : "change", filename };
+			const value: Change = { eventType, filename };
 			const waiter = waiters.shift();
 			if (waiter) waiter.resolve({ value, done: false });
 			else queued.push(value);
@@ -107,9 +174,8 @@ export function watchPath(path: string, options?: Dynamic): AsyncIterableIterato
 	}
 	if (signal?.aborted) abort();
 	else {
-		opening = startWatch(path, recursive, persistent, onchange);
+		watch = openWatch(path, options ?? {}, { event: onchange, error: fail });
 		signal?.addEventListener("abort", abort, { once: true });
-		opening!.catch(osError);
 	}
 	return {
 		next(): Promise<Result> {
@@ -118,7 +184,7 @@ export function watchPath(path: string, options?: Dynamic): AsyncIterableIterato
 				failure = undefined;
 				return Promise.reject(reason);
 			}
-			if (closing) return Promise.resolve(done());
+			if (watch === undefined) return Promise.resolve(done());
 			if (queued.length) return Promise.resolve({ value: queued.shift()!, done: false });
 			const { promise, resolve, reject } = Promise.withResolvers<Result>();
 			waiters.push({ resolve, reject });
