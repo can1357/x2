@@ -792,6 +792,8 @@ pub struct Recorder {
     identity_guards: Vec<IrRef>,
     /// Exact header fields of seeded SSA values until the first possible mutation.
     parent_headers: Vec<(IrRef, Field, u64)>,
+    /// Inline field identities proven across the direct edge, in the child trace's SSA.
+    parent_children: Vec<(IrRef, u16, IrRef)>,
     /// The instruction being recorded has emitted a store or a call that may store: a guard
     /// emitted now would exit to the instruction's start with that effect done.
     stored: bool,
@@ -1049,6 +1051,7 @@ impl Recorder {
             objects: Vec::new(),
             identity_guards: Vec::new(),
             parent_headers: Vec::new(),
+            parent_children: Vec::new(),
             stored: false,
             inner_group: None,
             split_count: None,
@@ -1183,11 +1186,16 @@ impl Recorder {
             self.seed_parent_values(snapshot)?;
             if let Some(facts) = trace.headers.get() {
                 let from = facts.partition_point(|fact| fact.exit < parent.exit);
+                let floor = snapshot.frames[0].base_slot;
                 for fact in facts[from..].iter().take_while(|fact| fact.exit == parent.exit) {
-                    if let Some(&r) = self.slots.get(fact.slot as usize)
-                        && r != IrRef::NONE_OPERAND && !r.is_const()
-                    {
-                        self.parent_headers.push((r, fact.field, fact.bits));
+                    let Some(owner) = self.parent_object(fact.slot, floor)? else { continue };
+                    match fact.known {
+                        header::Known::Header(field, bits) => self.parent_headers.push((owner, field, bits)),
+                        header::Known::Child { index, slot } => {
+                            if let Some(child) = self.parent_object(slot, floor)? {
+                                self.parent_children.push((owner, index, child));
+                            }
+                        }
                     }
                 }
             }
@@ -1567,6 +1575,18 @@ impl Recorder {
 
     // ── the interface of the per-opcode modules ─────────────────────────────────────────
 
+    /// A restored object in a seeded frame, or an unchanged fixed input in the
+    /// physical root frame whose tag the parent guarded.
+    fn parent_object(&mut self, slot: u16, floor: u32) -> RecResult<Option<IrRef>> {
+        let index = usize::from(slot);
+        let mut r = self.slots.get(index).copied().unwrap_or_default();
+        if r == IrRef::NONE_OPERAND && u32::from(slot) < floor {
+            r = self.emit(IrOp::SLOAD, IrType::OBJ, slot, 0)?;
+            self.put(index, r);
+        }
+        Ok((r != IrRef::NONE_OPERAND && !r.is_const() && self.ir.ty(r).base() == IrType::OBJ).then_some(r))
+    }
+
     /// The trace's IR (constants are interned through it; reads are free).
     pub const fn ir(&mut self) -> &mut IrBuf {
         &mut self.ir
@@ -1580,6 +1600,23 @@ impl Recorder {
     /// `trace too long` when the buffer is full; `guard always fails` when FOLD proves the
     /// guard can never hold.
     pub fn emit(&mut self, op: IrOp, t: IrType, op1: u16, op2: u16) -> RecResult<IrRef> {
+        if !self.parent_children.is_empty() {
+            if !header::preserves(op) {
+                self.parent_children.clear();
+            } else if op == IrOp::ISTORE {
+                let at = self.ir.ins(IrRef(op1));
+                self.parent_children.retain(|&(_, i, _)| at.op() == IrOp::IREF && at.op2 != i);
+            } else if op == IrOp::ILOAD {
+                let at = self.ir.ins(IrRef(op1));
+                if at.op() == IrOp::IREF
+                    && let Some(&(_, _, value)) = self.parent_children.iter()
+                        .find(|&&(owner, i, _)| owner == at.ref1() && i == at.op2)
+                {
+                    if t.base() == IrType::OBJ { return Ok(value); }
+                    if t.base() == IrType::VAL { return self.boxed(value); }
+                }
+            }
+        }
         if !self.parent_headers.is_empty() {
             if !header::preserves(op) {
                 self.parent_headers.clear();

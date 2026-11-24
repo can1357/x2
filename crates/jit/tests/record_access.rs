@@ -2024,6 +2024,7 @@ fn js_typed_arrays_and_leaves_lower_natively() {
         fixture.globals = vm::module::namespace(module).value(&vm.rt);
         if backend {
             assert_eq!(fixture.call("changingFields", 400), int(2400));
+            assert_eq!(fixture.call("rewrittenChild", 150), int(150 * 139));
             // Recursive call sites share a changing receiver and a conditional constant.
             // Frames reconstructed on both arms must retain that invocation's values.
             for n in [100, 81] {

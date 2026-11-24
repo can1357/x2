@@ -1643,6 +1643,13 @@ actual probe (or a guarded string layout), then a guarded prototype walk. A rece
 with string descriptors, user-comparable keys or a custom prototype cannot enter
 the materialized-table path.
 
+On a direct guard edge into inlined frames, restored object slots and unchanged fixed
+root-frame inputs may inherit an exact header value or a child identity read from an
+inline field. These are facts proved by the parent, not values seen while recording.
+The child's references are captured at entry. A store to the same inline index on any
+object invalidates the child relationship; an unknown write or call drops all such
+facts. GC write barriers do not change type, inline layout or child pointers.
+
 A side trace starting at a failed JS dictionary property guard can reuse a shared shape,
 but not another materialized receiver's keys version. For an unshaped, nonconstant receiver
 it probes the current table, still checking descriptors, the prototype and unsupported keys.

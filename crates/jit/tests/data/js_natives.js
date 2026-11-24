@@ -103,6 +103,37 @@ export function parentValues(n) {
     return sum;
 }
 
+// A nested leaf rewrites its caller's link through an alias. A later load of
+// that slot must not reuse the former child, even if their classes are identical.
+class Branch {
+    constructor(value, left, right) {
+        this.value = value;
+        this.left = left;
+        this.right = right;
+    }
+    sum(parent, substitute) {
+        if (this.left === null) {
+            if (this.value < 0) parent.left = substitute;
+            return this.value;
+        }
+        const a = this.left.sum(this, substitute);
+        const b = this.right.sum(this, substitute);
+        return a + b + this.left.value;
+    }
+}
+
+export function rewrittenChild(n) {
+    const first = new Branch(-1, null, null), second = new Branch(42, null, null);
+    const inner = new Branch(10, first, new Branch(2, null, null));
+    const root = new Branch(8, inner, inner);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        inner.left = first;
+        sum += root.sum(null, second);
+    }
+    return sum;
+}
+
 const text = "hello, world";
 const wide = "h\u00e9llo\u0101";
 const codes = [104, 233, 108, 108, 111, 257];
