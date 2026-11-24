@@ -125,7 +125,7 @@ pub use ops_helpers::{
 pub use bigint::js_bigint_compare;
 pub use class_prototype::{class_method_wrapper, super_method};
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
-pub use properties::{plain_writable, raw_readable};
+pub use properties::{is_accessor, plain_writable, raw_readable};
 pub use symbols::inline_symbol_slot;
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
 pub(crate) use resolve::enable_stream_iter;
@@ -425,8 +425,9 @@ pub fn exact_js_dict(rt: &Rt, value: Value) -> Option<Gc<Dict>> {
 /// an accessor or read-only, so a present `key` is writable data, with the storage's
 /// `[[Prototype]]` override (`None` without one, `Some(Value::NONE)` for a null prototype).
 /// The dict's keys version pins those facts and the override's identity (every metadata
-/// change, setting the prototype included, changes it); an accessor anywhere makes
-/// `storage` itself uncacheable. `None` without metadata or when a probe needs Python.
+/// change, setting the prototype included, changes it); an accessor a guest defined makes
+/// `storage` itself uncacheable, an intrinsic one ([`is_accessor`]) only declines its own key.
+/// `None` without metadata or when a probe needs Python.
 pub fn descriptor_table(
     rt: &Rt,
     storage: Gc<Dict>,

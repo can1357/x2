@@ -286,9 +286,10 @@ fn js_dict_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
 
 /// The guard of an own entry of a native prototype: a metadata-free dict as
 /// [`js_dict_guard`] guards it. Descriptor-bearing storage (non-enumerable methods, a
-/// `[[Prototype]]` override) is pinned by its keys version, which installing an accessor
-/// poisons (`dict::mark_accessor`): a hit is then always a raw data read, and an own hit
-/// never consults the `[[Prototype]]`.
+/// `[[Prototype]]` override) is pinned by its keys version, which every metadata change
+/// changes and a guest's accessor poisons (`dict::mark_accessor`); a hit on an intrinsic
+/// accessor is declined by key (`js_runtime::is_accessor`), and an own hit never consults
+/// the `[[Prototype]]`.
 fn own_entry_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
     if dict::metadata(map).is_none() {
         return DictGuard::new(rt, map);
@@ -298,6 +299,16 @@ fn own_entry_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
     }
     let version = dict::keys_version(rt, map);
     (version != 0).then_some(DictGuard::Keys(version))
+}
+
+/// The guard of a key's absence from `Object.prototype`, the end of every chain: its keys
+/// version (or shape) pins every key and any `[[Prototype]]` override, refused here.
+/// Accessors of other keys change nothing a miss sees.
+fn absent_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
+    if dict::metadata(map).is_some() && !matches!(js_runtime::descriptor_table(rt, map, None), Some((_, None))) {
+        return None;
+    }
+    own_entry_guard(rt, map)
 }
 
 fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
@@ -312,6 +323,9 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
     let guard = own_entry_guard(rt, storage)?;
     Gc::<Str>::exact(key)?;
     let (prior, owner) = if let Some(index) = dict::find_fast(rt, storage, key)? {
+        if js_runtime::is_accessor(rt, storage, key) {
+            return None;
+        }
         (None, Prototype { owner: first, guard, index: u32::try_from(index).ok()? })
     } else {
         // A miss goes on along the `[[Prototype]]`: refuse an override of it. Other
@@ -329,7 +343,10 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
         }
         let map = Gc::<Dict>::exact(object)?;
         let index = exact_entry(rt, map, key)?;
-        let owner = Prototype { owner: object, guard: js_dict_guard(rt, map)?, index };
+        if js_runtime::is_accessor(rt, map, key) {
+            return None;
+        }
+        let owner = Prototype { owner: object, guard: own_entry_guard(rt, map)?, index };
         // The access to `prior` only checks its keys, never reads an entry.
         (Some(Prototype { owner: first, guard, index: 0 }), owner)
     };
@@ -374,7 +391,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
             && dict::find_fast(rt, map, name)?.is_none()
         {
             let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
-            if let Some(prototype) = js_dict_guard(rt, proto)
+            if let Some(prototype) = absent_guard(rt, proto)
                 && dict::find_fast(rt, proto, name)?.is_none()
             {
                 return Some(Plan::AbsentDict { receiver, prototype });
@@ -543,7 +560,8 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
         Plan::AbsentDict { receiver, prototype } => {
             let map = Gc::<Dict>::exact(object)?;
             let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
-            // Training checked raw readability; a metadata override invalidates the keys guard.
+            // Training refused a `[[Prototype]]` override; any metadata change invalidates the
+            // keys guard.
             (receiver.matches(map) && prototype.matches(proto)
                 && object != js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY))
                 .then_some(Value::UNDEFINED)

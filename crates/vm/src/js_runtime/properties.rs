@@ -500,6 +500,17 @@ pub fn raw_readable(rt: &Rt, target: Gc<Dict>) -> bool {
     metadata_entries_all(rt, target, |flags| flags & ACCESSOR == 0)
 }
 
+/// Whether the present key `key` of JS storage `target` may be an accessor, whose raw entry
+/// is a placeholder: a cache reading the entry raw declines it. The keys version pins the
+/// answer (every metadata change changes it). Conservative when the descriptor table needs
+/// a slow lookup.
+pub fn is_accessor(rt: &Rt, target: Gc<Dict>, key: Value) -> bool {
+    let Some(data) = dict::metadata(target) else {
+        return false;
+    };
+    dict::lookup_fast(rt, data, key).is_none_or(|info| info.is_some_and(|info| !info.is_int() && !info.is_none()))
+}
+
 /// [`raw_readable`], and every property writable: no property of `target` intercepts a
 /// store of its name into an object inheriting from it.
 pub fn plain_writable(rt: &Rt, target: Gc<Dict>) -> bool {
@@ -660,14 +671,32 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
     // Caches accepting the dict (`raw_readable`) guard its keys version.
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
-    let flags = int_value(i64::from(property.flags));
     if !property.accessor() {
-        return dict::setitem(rt, data, key, flags);
+        return dict::setitem(rt, data, key, int_value(i64::from(property.flags)));
     }
     dict::mark_accessor(rt, target);
+    record_accessor(rt, data, key, property)
+}
+
+/// Defines the accessor `key` of a builtin prototype that is never a namespace
+/// (`Object.prototype.__proto__`). Unlike [`save`], it leaves `target`'s keys version
+/// cacheable: global loads read a namespace's entries raw, but every cache over a prototype
+/// declines an accessor key on its own ([`is_accessor`], [`descriptor_table`]), so one
+/// intrinsic accessor does not slow every property miss that reaches the prototype.
+pub(super) fn save_intrinsic_accessor(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
+    debug_assert!(property.accessor());
+    store(rt, target, key, Value::UNDEFINED)?;
+    dict::invalidate_keys_version(rt, target);
+    let data = metadata(rt, target)?;
+    record_accessor(rt, data, key, property)
+}
+
+/// Records the accessor `property` of `key` in the descriptor table `data`.
+fn record_accessor(rt: &mut Rt, data: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
     rooted(rt, 2, |rt, roots| {
         roots.set(0, property.getter);
         roots.set(1, property.setter);
+        let flags = int_value(i64::from(property.flags));
         let descriptor = tuple::from_slice(rt, &[flags, property.getter, property.setter])?;
         dict::setitem(rt, data, key, descriptor)
     })

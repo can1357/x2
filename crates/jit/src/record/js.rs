@@ -1318,10 +1318,12 @@ fn chain_property(
         if dict::metadata(map).is_some() {
             if key.constant.is_none() {
                 if object == object_proto && slot.is_none() {
-                    // The chain's end: a dynamic key reads `Object.prototype` raw unless an
-                    // accessor was ever installed there (which makes its keys version
-                    // permanently uncacheable). Its attributes don't affect a read.
-                    if dict::has_accessors(map) {
+                    // The chain's end: a dynamic key reads `Object.prototype` raw unless a
+                    // guest installed an accessor there (which makes its keys version
+                    // permanently uncacheable). Its attributes don't affect a read. Its
+                    // intrinsic `__proto__` accessor is present: a miss's runtime presence
+                    // guard exits on it, but a hit's raw read could land on it.
+                    if dict::has_accessors(map) || (found.is_some() && !js_runtime::raw_readable(rt, map)) {
                         return Ok(None);
                     }
                     let receiver = rec.kobj(object)?;
@@ -1345,6 +1347,11 @@ fn chain_property(
                     }
                 }
             } else {
+                // A read of an accessor key needs its getter; a store over a present key
+                // needs it writable data (`descriptor_table`).
+                if read && found.is_some() && js_runtime::is_accessor(rt, map, name) {
+                    return Ok(None);
+                }
                 let shadowed = (!read && found.is_some()).then_some(name);
                 let Some((_, proto)) = js_runtime::descriptor_table(rt, map, shadowed) else {
                     return Ok(None);

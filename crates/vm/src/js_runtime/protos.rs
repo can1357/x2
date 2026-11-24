@@ -52,9 +52,14 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         vm.set_state(key, proto);
     }
     // Annex B: `Object.prototype.__proto__`, a configurable, non-enumerable accessor.
-    let object_proto = vm.state(&JS_OBJECT_PROTO_KEY);
-    let key = super::name(&mut vm.rt, "__proto__")?;
-    super::open_class::define_accessor(&mut vm.rt, object_proto, key, Some(&PROTO_GET), Some(&PROTO_SET), false)?;
+    let object_proto = Gc::<Dict>::exact(vm.state(&JS_OBJECT_PROTO_KEY)).expect("installed above");
+    abi::rooted(&mut vm.rt, 3, |rt, held| {
+        held.set(0, super::name(rt, "__proto__")?);
+        held.set(1, descr::new_native_function(rt, &PROTO_GET, Value::NONE)?);
+        held.set(2, descr::new_native_function(rt, &PROTO_SET, Value::NONE)?);
+        let accessor = super::properties::Property::accessor_pair(held[1], held[2], false, true);
+        super::properties::save_intrinsic_accessor(rt, object_proto, held[0], accessor)
+    })?;
     // `Function.prototype` is itself a function named "" of length 0 (ECMA-262 §20.2.3);
     // functions that delete their own `name` or `length` inherit these.
     let function_proto = Gc::<Dict>::exact(vm.state(&JS_FUNCTION_PROTO_KEY)).expect("installed above");

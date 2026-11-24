@@ -270,7 +270,9 @@ pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult
 
 /// Whether raw reads might bypass a JavaScript getter on this mapping. Conservative: a
 /// metadata-bearing receiver is uncacheable after any storage change, and an uncacheable
-/// mapping may run getter code, so it never takes a raw read cache.
+/// mapping may run getter code, so it never takes a raw read cache. A builtin prototype's
+/// intrinsic accessor (`Object.prototype.__proto__`) is not counted: caches over prototypes
+/// decline it by key (`vm::js_runtime::is_accessor`).
 #[inline]
 pub fn has_accessors(dict: Gc<Dict>) -> bool {
     dict.mode.get() & MODE_METADATA != 0 && dict.keys_version.get() == KEYS_UNCACHEABLE

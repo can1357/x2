@@ -1047,10 +1047,14 @@ fn apply_dict_layout(rt: &mut Rt, storage: Gc<Dict>, members: &'static [Member],
             dict::setitem(rt, storage, key, value)?;
             let kind = current.flags() & ACCESSOR;
             let mut flags = (member.flags & !ACCESSOR) | kind;
-            if kind != 0 {
+            if kind == 0 {
+                properties::save(rt, storage, key, current.with_flags(flags))?;
+            } else {
+                // A builtin prototype's own accessors are intrinsic: they keep its keys
+                // version cacheable.
                 flags &= !WRITABLE;
+                properties::save_intrinsic_accessor(rt, storage, key, current.with_flags(flags))?;
             }
-            properties::save(rt, storage, key, current.with_flags(flags))?;
         }
         Ok(())
     })

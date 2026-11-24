@@ -3267,23 +3267,40 @@ pub(super) fn dict_versioned_get(
     dict_entry_load(rec, at, observed).map(Some)
 }
 
-/// Pins the prototype `proto` of a descriptor-free receiver as descriptor-free itself: all of
-/// its properties are then writable data, so none can intercept adding an own property.
-/// Attaching metadata changes its keys version. `false` when the prototype is not cacheable.
-fn guard_plain_proto(rec: &mut Recorder, proto: Value) -> RecResult<bool> {
+/// Pins the prototype `proto` of a descriptor-free receiver so that none of its properties
+/// intercepts adding the own property `key` (slot `key_slot` when dynamic). Attaching
+/// metadata changes its keys version. `false` when the prototype is not cacheable.
+fn guard_plain_proto(rec: &mut Recorder, proto: Value, key: Value, key_slot: Option<usize>) -> RecResult<bool> {
     let rt = runtime(rec);
-    // Attributes that leave every property writable data (a builtin prototype's
-    // non-enumerable methods) intercept no store; any metadata change changes the guarded
-    // keys version.
-    let Some(map) = Gc::<Dict>::exact(proto).filter(|&map| vm::js_runtime::plain_writable(rt, map)) else {
+    let Some(map) = Gc::<Dict>::exact(proto) else {
         return Ok(false);
     };
+    // Attributes that leave every property writable data (a builtin prototype's
+    // non-enumerable methods) intercept no store; any metadata change changes the guarded
+    // keys version. Otherwise (an intrinsic accessor, `Object.prototype.__proto__`) only the
+    // stored key must not be an accessor or read-only: a constant key is checked now, a
+    // dynamic one at run time by its absence from the prototype.
+    let plain = vm::js_runtime::plain_writable(rt, map);
+    if !plain
+        && !match key_slot {
+            None => matches!(vm::js_runtime::descriptor_table(rt, map, Some(key)), Some((_, None))),
+            Some(_) => matches!(vm::js_runtime::descriptor_table(rt, map, None), Some((_, None))),
+        }
+    {
+        return Ok(false);
+    }
     let version = dict::keys_version(runtime_mut(rec), map);
     if version == 0 {
         return Ok(false);
     }
     let constant = rec.kobj(proto)?;
     guard_keys_version(rec, constant, Some(map), version)?;
+    if !plain && let Some(slot) = key_slot {
+        let key = value_ref(rec, slot)?;
+        let found = helpers::call(rec, helpers::DICT_LOOKUP, &[constant, key])?;
+        let missing = kval(rec, Value::MISSING)?;
+        rec.guard(IrOp::EQ, found, missing)?;
+    }
     Ok(true)
 }
 
@@ -3314,7 +3331,7 @@ pub(super) fn dict_own_set(
         && let Some(template) = dict::lookup_js_transition(runtime(rec), dict, key)
     {
         if let Some(proto) = inherited
-            && !guard_plain_proto(rec, proto)?
+            && !guard_plain_proto(rec, proto, key, None)?
         {
             return generic::callg(rec, insn);
         }
@@ -3327,7 +3344,7 @@ pub(super) fn dict_own_set(
         return store_entry(rec, receiver, found, value);
     }
     if let Some(proto) = inherited
-        && !guard_plain_proto(rec, proto)?
+        && !guard_plain_proto(rec, proto, key, key_slot)?
     {
         return generic::callg(rec, insn);
     }
