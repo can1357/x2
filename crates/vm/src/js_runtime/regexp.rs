@@ -1570,6 +1570,26 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                 if let (Some(bytes), Some(literal)) = (units.as_bytes(), string::narrow_units(&text))
                     && !literal.contains(&b'$')
                 {
+                    if !flags.global {
+                        let Some(found) = builtin_exec(rt, re, &program, flags, units)? else {
+                            return Ok(subject);
+                        };
+                        let (start, end) = (found.start(), found.end());
+                        if &bytes[start..end] == literal { return Ok(subject); }
+                        let (prefix, suffix) = (&bytes[..start], &bytes[end..]);
+                        let size = (bytes.len() - (end - start)).checked_add(literal.len())
+                            .ok_or_else(|| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?;
+                        // SAFETY: the three slices partition the output and contain all
+                        // its bytes. The flag describes exactly those retained units.
+                        return unsafe { string::from_latin1_fill(rt, size, |out| {
+                            let (a, rest) = out.split_at_mut(prefix.len());
+                            let (b, c) = rest.split_at_mut(literal.len());
+                            a.write_copy_of_slice(prefix);
+                            b.write_copy_of_slice(literal);
+                            c.write_copy_of_slice(suffix);
+                            prefix.is_ascii() && literal.is_ascii() && suffix.is_ascii()
+                        }) };
+                    }
                     let mut out = Vec::new();
                     let mut next = 0;
                     let mut append = |found: &Found| {
@@ -1578,17 +1598,13 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                         out.extend_from_slice(literal);
                         next = found.end();
                     };
-                    if flags.global {
-                        set_last_index(rt, re, 0)?;
-                        let mut pos = 0;
-                        while pos <= bytes.len() {
-                            let Some(slots) = matcher::exec(&program, units, pos, flags.sticky) else { break };
-                            let found = Found { slots };
-                            append(&found);
-                            pos = if found.start() == found.end() { found.end() + 1 } else { found.end() };
-                        }
-                    } else if let Some(found) = builtin_exec(rt, re, &program, flags, units)? {
+                    set_last_index(rt, re, 0)?;
+                    let mut pos = 0;
+                    while pos <= bytes.len() {
+                        let Some(slots) = matcher::exec(&program, units, pos, flags.sticky) else { break };
+                        let found = Found { slots };
                         append(&found);
+                        pos = if found.start() == found.end() { found.end() + 1 } else { found.end() };
                     }
                     if out.is_empty() && next == 0 { return Ok(subject); }
                     out.extend_from_slice(&bytes[next..]);
