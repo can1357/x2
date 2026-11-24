@@ -13,8 +13,8 @@
 //
 // The version members report Bun 1.4.4 and the Node 26.3.0 it claims to be, except `title`,
 // which defaults to "x2". The credential calls (`setuid`, `setgroups`, …) resolve names
-// through Python's `pwd` and `grp`; `execve` and `reallyExit` end the process through
-// `posix` without emitting `exit`. `report`, `finalization` and `allowedNodeEnvironmentFlags`
+// through Python's `pwd` and `grp`; `execve` replaces the process through `posix`, and
+// `reallyExit`, which `exit()` ends with, ends it without emitting `exit`. `report`, `finalization` and `allowedNodeEnvironmentFlags`
 // are built on first use; a capture callback (`setUncaughtExceptionCaptureCallback`) takes
 // uncaught exceptions ahead of the `uncaughtException` event, as in Node.
 
@@ -864,7 +864,11 @@ class Process extends EventEmitter {
 		loop.setExitCode(exitStatus(code));
 	}
 
-	/** Emits `exit` and ends the program with `code` (default `process.exitCode`, else 0). */
+	/**
+	 * Emits `exit` and ends the program with `code` (default `process.exitCode`, else 0)
+	 * through `process.reallyExit`, read when called as Node and Bun do, so a replacement
+	 * installed over it sees every exit.
+	 */
 	exit(code?: Dynamic): never {
 		if (code !== undefined) this.exitCode = code;
 		if (!exiting) {
@@ -875,7 +879,7 @@ class Process extends EventEmitter {
 				exiting = false;
 			}
 		}
-		return sys.exit(exitStatus(exitCode));
+		return this.reallyExit(exitStatus(exitCode));
 	}
 
 	abort(): never {
@@ -1047,10 +1051,13 @@ class Process extends EventEmitter {
 		}
 	}
 
-	/** Ends the process at once with `code` (truncated to 8 bits by the OS), running no `exit` listener. */
+	/**
+	 * Ends the program with `code` (truncated to 8 bits by the OS), running no `exit`
+	 * listener: `SystemExit` unwinds to the host, which still flushes the streams and writes
+	 * `--cpu-prof` profiles.
+	 */
 	reallyExit(code?: Dynamic): never {
-		flushStdio();
-		return posix._exit(exitStatus(code));
+		return sys.exit(exitStatus(code));
 	}
 
 	/** The memory the process may still use in bytes: what is left under a cgroup limit, else the free physical memory. */
