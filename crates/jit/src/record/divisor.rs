@@ -79,10 +79,31 @@ pub(super) fn speculate(
     if divisor < 2 || divisor & (divisor - 1) != 0 {
         return Ok(y);
     }
-    if !loaded(rec, y) || !allowed(rec.code().at(insn.pc).addr()) {
+    guard_loaded(rec, insn, y, value)
+}
+
+/// Whether `magnitude` is a finite power of two at least one (no subnormals).
+pub(super) fn power_of_two(magnitude: f64) -> bool {
+    magnitude >= 1.0 && magnitude.is_finite() && magnitude.to_bits() & ((1_u64 << 52) - 1) == 0
+}
+
+/// Specializes a loaded numeric divisor after the caller checked that the proposed
+/// remainder computation is exact for that divisor.
+pub(super) fn guard_loaded(
+    rec: &mut Recorder,
+    insn: &Insn,
+    y: IrRef,
+    value: Value,
+) -> RecResult<IrRef> {
+    if y.is_const() || !loaded(rec, y) || !allowed(rec.code().at(insn.pc).addr()) {
         return Ok(y);
     }
-    let constant = rec.kint(divisor)?;
+    let constant = match rec.ty(y) {
+        IrType::INT if value.is_int() => rec.kint(value.as_int())?,
+        IrType::FLT if value.is_float() => rec.kflt(value.as_f64())?,
+        IrType::FLT if value.is_int() => rec.kflt(value.as_int() as f64)?,
+        _ => return Ok(y),
+    };
     // The guard gets its own snapshot, which tells the engine what a hot exit means.
     rec.take_snapshot(rec.pc, SNAP_SPECULATED)?;
     rec.needsnap = false;

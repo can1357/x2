@@ -1929,6 +1929,43 @@ fn assert_native(name: &str, traces: &[String], needles: &[&str], helpers: &[&st
     );
 }
 
+#[test]
+fn js_float_remainders_specialize_loaded_divisors() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/js_natives.js");
+    for backend in [false, true] {
+        let mut fixture = Fixture::start(backend);
+        let vm = fixture.interpreter.main_context_mut();
+        let module = vm::import::load_ts_module(vm, &path, "js_natives")
+            .unwrap_or_else(|_| panic!("load js_natives: {}", pending(vm)));
+        let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+        fixture.globals = vm::module::namespace(module).value(&vm.rt);
+        for name in ["powerOfTwoRemainders", "integerRemainders"] {
+            if backend {
+                assert_eq!(fixture.call(name, 100), int(100), "{name}");
+                assert_eq!(fixture.call(name, 100), int(100), "{name} on compiled code");
+            } else {
+                let traces = fixture.traces(name, 100, int(100));
+                assert_native(name, &traces, &["FPMATH"], &["js_fmod"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn js_static_methods_follow_class_changes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/js_natives.js");
+    let mut fixture = Fixture::start(true);
+    let vm = fixture.interpreter.main_context_mut();
+    let module = vm::import::load_ts_module(vm, &path, "js_natives")
+        .unwrap_or_else(|_| panic!("load js_natives: {}", pending(vm)));
+    let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+    fixture.globals = vm::module::namespace(module).value(&vm.rt);
+    assert_eq!(fixture.call("classMethods", 100), int(4950));
+    assert_eq!(fixture.call("classMethods", 100), int(4950));
+    assert_eq!(fixture.call("replaceClassMethod", 0), int(0));
+    assert_eq!(fixture.call("classMethods", 100), int(5050));
+}
+
 /// Typed array elements (8/16/32-bit integer kinds, `Float64Array`, a subclass, an aliasing
 /// view, out-of-range reads and writes, `length`/`byteLength`/`byteOffset`), and the
 /// `Math`/array/string leaves load and store natively; compiled, they agree with the

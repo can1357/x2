@@ -447,10 +447,10 @@ fn arithmetic(rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand) 
             _ => {}
         }
     }
-    let fx = arith::to_flt(rec, rx)?;
     if op == JS_OP_MOD {
-        return float_remainder(rec, insn, fx, ry, vx, vy);
+        return float_remainder(rec, insn, rx, ry, vx, vy);
     }
+    let fx = arith::to_flt(rec, rx)?;
     let fy = arith::to_flt(rec, ry)?;
     match op {
         JS_OP_ADD => rec.emit(IrOp::ADD, IrType::FLT, fx.0, fy.0),
@@ -462,8 +462,8 @@ fn arithmetic(rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand) 
     }
 }
 
-/// Floating JS `%`: for a loaded immediate divisor use the same guarded power-of-two
-/// specialization as integer division. A hot failed guard disables speculation at this site.
+/// Floating JS `%`: specialize loaded divisors when binary64 arithmetic gives the exact
+/// remainder. A hot failed divisor guard disables speculation at this site.
 fn float_remainder(
     rec: &mut Recorder,
     insn: &Insn,
@@ -474,7 +474,10 @@ fn float_remainder(
 ) -> RecResult<IrRef> {
     let number = |v: Value| if v.is_int() { v.as_int() as f64 } else { v.as_f64() };
     let (a, b) = (number(vx), number(vy));
-    if a.abs() < b.abs() {
+    let integer = rec.ty(x) == IrType::INT;
+    let x = arith::to_flt(rec, x)?;
+    let magnitude = b.abs();
+    if a.abs() < magnitude {
         // Includes signed zero and finite % infinity; an unordered comparison exits.
         let y = arith::to_flt(rec, y)?;
         let ax = rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)?;
@@ -482,27 +485,49 @@ fn float_remainder(
         rec.guard(IrOp::LT, ax, ay)?;
         return Ok(x);
     }
-    let magnitude = b.abs();
-    if magnitude >= 1.0 && magnitude.is_finite() && magnitude.to_bits() & ((1_u64 << 52) - 1) == 0
-        && a.is_finite() && a != 0.0
-        && super::divisor::speculate(rec, insn, y, vy)?.is_const()
+
+    let pow2 = super::divisor::power_of_two(magnitude);
+    let exact_integer = magnitude >= 1.0
+        && magnitude.is_finite()
+        && magnitude.trunc() == magnitude
+        && a.abs() < EXACT_NUMBER_LIMIT_F64
+        && a.trunc() == a;
+    if !a.is_finite()
+        || a == 0.0
+        || !(pow2 || exact_integer)
+        || !super::divisor::guard_loaded(rec, insn, y, vy)?.is_const()
     {
-        let zero = rec.kflt(0.0)?;
-        rec.guard(if a < 0.0 { IrOp::LT } else { IrOp::GT }, x, zero)?;
-        let ax = if a < 0.0 { rec.emit(IrOp::NEG, IrType::FLT, x.0, 0)? } else { x };
-        // Scaling by this reciprocal power of two is exact unless it underflows;
-        // that can only affect quotients whose truncation is zero anyway.
-        let reciprocal = rec.kflt(1.0 / magnitude)?;
-        let q = rec.emit(IrOp::MUL, IrType::FLT, ax.0, reciprocal.0)?;
-        let q = rec.emit(IrOp::FPMATH, IrType::FLT, q.0, crate::ir::ops::FPM_TRUNC)?;
-        let divisor = rec.kflt(magnitude)?;
-        let product = rec.emit(IrOp::MUL, IrType::FLT, q.0, divisor.0)?;
-        let r = rec.emit(IrOp::SUB, IrType::FLT, ax.0, product.0)?;
-        if a < 0.0 { rec.emit(IrOp::NEG, IrType::FLT, r.0, 0) } else { Ok(r) }
-    } else {
         let y = arith::to_flt(rec, y)?;
-        helpers::call(rec, helpers::JS_FMOD, &[x, y])
+        return helpers::call(rec, helpers::JS_FMOD, &[x, y]);
     }
+
+    // Work on the magnitude; restoring the sign afterwards also produces negative zero.
+    let zero = rec.kflt(0.0)?;
+    let negative = a.is_sign_negative();
+    rec.guard(if negative { IrOp::LT } else { IrOp::GT }, x, zero)?;
+    let ax = if negative { rec.emit(IrOp::NEG, IrType::FLT, x.0, 0)? } else { x };
+    if !integer {
+        let limit = rec.kflt(if pow2 { f64::INFINITY } else { EXACT_NUMBER_LIMIT_F64 })?;
+        rec.guard(IrOp::LT, ax, limit)?;
+        if !pow2 {
+            let truncated = rec.emit(IrOp::FPMATH, IrType::FLT, ax.0, crate::ir::ops::FPM_TRUNC)?;
+            rec.guard(IrOp::EQ, ax, truncated)?;
+        }
+    }
+    let divisor = rec.kflt(magnitude)?;
+    let q = if pow2 {
+        // Reciprocal scaling is exact unless it underflows, in which case truncation is zero.
+        let reciprocal = rec.kflt(1.0 / magnitude)?;
+        rec.emit(IrOp::MUL, IrType::FLT, ax.0, reciprocal.0)?
+    } else {
+        // With integer operands and ax < 2^53 the rounded quotient cannot cross an
+        // integer boundary, and truncating it gives an exact product no greater than ax.
+        rec.emit(IrOp::DIV, IrType::FLT, ax.0, divisor.0)?
+    };
+    let q = rec.emit(IrOp::FPMATH, IrType::FLT, q.0, crate::ir::ops::FPM_TRUNC)?;
+    let product = rec.emit(IrOp::MUL, IrType::FLT, q.0, divisor.0)?;
+    let r = rec.emit(IrOp::SUB, IrType::FLT, ax.0, product.0)?;
+    if negative { rec.emit(IrOp::NEG, IrType::FLT, r.0, 0) } else { Ok(r) }
 }
 
 /// Every integer up to and including `2**53` is exactly representable as binary64.

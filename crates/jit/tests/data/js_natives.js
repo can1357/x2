@@ -121,3 +121,47 @@ export function leaves(n) {
     }
     return good;
 }
+
+export function powerOfTwoRemainders(n) {
+    const divisor = 2 ** 31;
+    let good = 0;
+    for (let i = 0; i < n; i++) {
+        const multiple = divisor * (i + 1);
+        const positive = (multiple + 0.25) % divisor;
+        const negative = -multiple % divisor;
+        if (positive === 0.25 && negative === 0 && 1 / negative < 0) {
+            good++;
+        }
+    }
+    return good;
+}
+
+export function integerRemainders(n) {
+    const divisor = 10 ** 12;
+    let good = 0;
+    for (let i = 0; i < n; i++) {
+        const dividend = divisor * (i + 1) + i;
+        if (dividend % divisor === i) {
+            good++;
+        }
+    }
+    return good;
+}
+
+class MethodOwner {
+    static exact(value) { return value; }
+    static forwarded(value) { return this.exact(value); }
+}
+
+export function classMethods(n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+        total += MethodOwner.forwarded(i);
+    }
+    return total;
+}
+
+export function replaceClassMethod() {
+    MethodOwner.exact = value => value + 1;
+    return 0;
+}
