@@ -1944,6 +1944,13 @@ fn js_typed_arrays_and_leaves_lower_natively() {
         let module = Gc::<vm::module::Module>::downcast(module).expect("module");
         fixture.globals = vm::module::namespace(module).value(&vm.rt);
         if backend {
+            assert_eq!(fixture.call("changingFields", 400), int(2400));
+            // Recursive call sites share a changing receiver and a conditional constant.
+            // Frames reconstructed on both arms must retain that invocation's values.
+            for n in [100, 81] {
+                let expected = (0..n).map(|i| 16 * i + 15 * if i & 1 == 0 { 5 } else { i }).sum();
+                assert_eq!(fixture.call("parentValues", n), int(expected));
+            }
             assert_eq!(fixture.call("elements", 300), int(300));
             assert_eq!(fixture.call("detaching", 100), int(50050));
             assert_eq!(fixture.call("nans", 100), int(50050));
@@ -1951,6 +1958,8 @@ fn js_typed_arrays_and_leaves_lower_natively() {
             fixture.interpreter.main_context_mut().rt.heap().verify().expect("valid heap");
             continue;
         }
+        let fields = fixture.traces("changingFields", 400, int(2400));
+        assert!(fields.iter().any(|trace| trace.contains("obj ILOAD")), "{}", fields.join("\n"));
         let traces = fixture.traces("elements", 100, int(100));
         assert_native(
             "typed elements",

@@ -6,7 +6,9 @@ use vm::VmThread;
 
 use super::{Abort, RecResult, Recorder, full};
 use crate::engine::Engine;
-use crate::ir::IrRef;
+use crate::ir::{IrOp, IrRef, IrType};
+use crate::ir::ops::SLOAD_PARENT;
+use crate::trace::{BoxType, ExitSnapshot, Loc};
 use crate::ir::inherit::Plan;
 use crate::opt::sink;
 
@@ -21,6 +23,49 @@ pub(super) struct Inherited {
 }
 
 impl Recorder {
+    /// Reuse facts proved at the *specific guard* that enters this side trace. Its head
+    /// still writes the parent's boxed entries. Seeded frames read them before anything
+    /// can collect, but need not rediscover an int or object tag (or load a constant).
+    /// Never infer a tag from the value the interpreter happened to restore this time.
+    pub(super) fn seed_parent_values(&mut self, exit: &ExitSnapshot) -> RecResult<()> {
+        let Some(first) = exit.frames.first() else { return Ok(()) };
+        let floor = u32::from(first.base_slot);
+        let mut regs = [None; 32];
+        for entry in &exit.entries {
+            if entry.slot < floor || entry.ty == BoxType::Wide || matches!(entry.loc, Loc::Sunk(_)) {
+                // Wide ints may have been boxed by allocation. Sunk objects are the
+                // responsibility of `inherit`, including aliasing and materialization.
+                continue;
+            }
+            let slot = entry.slot as usize;
+            let r = if let Loc::Const(raw) = entry.loc {
+                self.constant(crate::exit::box_value(raw, entry.ty))?
+            } else {
+                let t = match entry.ty {
+                    BoxType::Int => IrType::INT,
+                    BoxType::Float => IrType::FLT,
+                    BoxType::Ptr(kind) => IrType::of_heap_kind(kind).unwrap_or(IrType::VAL),
+                    _ => IrType::VAL,
+                };
+                let cached = match entry.loc {
+                    Loc::Gpr(reg) => regs.get_mut(usize::from(reg)),
+                    _ => None,
+                };
+                if let Some((_, r)) = cached.as_deref().copied().flatten().filter(|(ty, _)| *ty == entry.ty) {
+                    r
+                } else {
+                    let r = self.emit(IrOp::SLOAD, t, super::slot_literal(slot)?, SLOAD_PARENT)?;
+                    if let Some(cached) = cached {
+                        *cached = Some((entry.ty, r));
+                    }
+                    r
+                }
+            };
+            self.put(slot, r);
+        }
+        Ok(())
+    }
+
     /// For a side trace that its parent exit's head enters (compile.rs `head_parent`: no
     /// generator markers, or seeded ones): when the exit's sunk objects can be replayed
     /// ([`crate::ir::inherit::plan`]) and the sink pass runs, loads the inherit slots and

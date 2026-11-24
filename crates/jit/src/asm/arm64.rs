@@ -3007,6 +3007,14 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     // The inline fast path of a small tuple or instance (jit-ir.md §3.6), joining after the
     // helper call; it needs the result's register (an unused allocation keeps the helper).
     let fast = inline_alloc_plan(cx.input.alloc, cx.ir, r).filter(|_| dst.is_some());
+    // NEWOBJ carries its rooted class as a raw object constant. Reuse its register
+    // for successive headers instead of synthesizing the same address on each bump.
+    let class = if fast.is_some() && ins.op() == IrOp::NEWOBJ {
+        let object = dst.ok_or(AsmError::BadIr("inline allocation without a result"))?;
+        Some(gpr(cx.alloc1(ins.ref1(), GPRS.without(object))?))
+    } else {
+        None
+    };
     // The cursor bump has no call clobbers. Preserve the live scratch registers in the
     // collecting slow block only. Its temporary stack window is scanned by the GC and
     // removed before either the success continuation or an allocation-failure exit.
@@ -3044,7 +3052,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         let slow = alloc_slow_call(cx, r, ins, &info, count, saved)?;
         cx.be.e.b(join).map_err(asm_error)?;
         let object = gpr(dst.ok_or(AsmError::BadIr("inline allocation without a result"))?);
-        return inline_alloc(cx, &plan, object, slow);
+        return inline_alloc(cx, &plan, object, class, slow);
     }
     alloc_slow_call(cx, r, ins, &info, count, saved).map(|_| ())
 }
@@ -3143,6 +3151,7 @@ fn inline_alloc(
     cx: &mut Cx<'_, '_>,
     plan: &InlineAlloc,
     object: Gpr,
+    class: Option<Gpr>,
     slow: u64,
 ) -> Result<(), AsmError> {
     let cursor = Gpr::LR;
@@ -3162,10 +3171,13 @@ fn inline_alloc(
         }
     }
     // The header.
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, 8)))?;
+    cx.be.emit(enc::ldst_pair(
+        PairOp::StpX, class.unwrap_or(TMP2), TMP, PairAddr::Offset(object, 0),
+    ))?;
     cx.be.imm(TMP, plan.header[1])?;
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, 0)))?;
-    cx.be.imm(TMP, plan.header[0])?;
+    if class.is_none() {
+        cx.be.imm(TMP2, plan.header[0])?;
+    }
     let init = cx.be.e.addr();
     let top = at(cursor, gc::Cursor::TOP_OFFSET);
     cx.be.emit(enc::ldst(IntMem::StrX, TMP2, top))?;
@@ -3290,39 +3302,60 @@ fn frame_headers(
     frames: &[crate::trace::FrameRecord],
     code_addr: u64,
 ) -> Result<Option<Gc<Code>>, AsmError> {
-    let mut caller_slot = 0;
-    let mut caller_code: Option<Gc<Code>> = None;
-    for frame in frames {
-        let ret_pc = match caller_code {
-            Some(code) => code.at(frame.ret_pc).addr() as u64,
-            None => code_addr.wrapping_add(4 * u64::from(frame.ret_pc)),
-        };
-        let (kind, flags) = if frame.flags & FRAME_CONT != 0 {
-            (FrameKind::Cont, frame.flags & !FRAME_CONT)
-        } else {
-            (FrameKind::Py, frame.flags)
-        };
-        let info = FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs));
-        let header = |offset: isize| {
-            let slot = i64::from(frame.base_slot) + offset as i64;
-            u16::try_from(slot).map_err(|_| AsmError::BadIr("frame header below the trace's BASE"))
-        };
+    let header = |frame: &crate::trace::FrameRecord, offset: isize| {
+        let slot = i64::from(frame.base_slot) + offset as i64;
+        u16::try_from(slot).map_err(|_| AsmError::BadIr("frame header below the trace's BASE"))
+    };
+    let info = |frame: &crate::trace::FrameRecord| {
+        FrameInfo::new(frame.ret_dst, frame.flags & !FRAME_CONT, u32::from(frame.nargs))
+            .to_value().to_bits()
+    };
+    let ret = |frame: &crate::trace::FrameRecord, code: Option<Gc<Code>>| {
+        let pc = code.map_or_else(
+            || code_addr.wrapping_add(4 * u64::from(frame.ret_pc)),
+            |code| code.at(frame.ret_pc).addr() as u64,
+        );
+        let kind = if frame.flags & FRAME_CONT != 0 { FrameKind::Cont } else { FrameKind::Py };
+        pc | kind as u64
+    };
+
+    // The two pairs occupy disjoint VM stack words; no call, poll or exit intervenes.
+    // Write each column together. In a recursive link the same function, frame info
+    // and return address need not be synthesized once per virtual frame.
+    for (index, frame) in frames.iter().enumerate() {
+        let next = frames.get(index + 1);
         if let Some(function) = frame.function.constant() {
-            header_pair(e, header(abi::FUNC_SLOT)?, TMP, TMP2)?;
-            e.load_imm(TMP, function.to_bits()).map_err(asm_error)?;
+            header_pair(e, header(frame, abi::FUNC_SLOT)?, TMP, TMP2)?;
+            if next.and_then(|f| f.function.constant()) != Some(function) {
+                e.load_imm(TMP, function.to_bits()).map_err(asm_error)?;
+            }
         } else {
-            // The value stores already wrote the actual function to FUNC_SLOT.
-            put(e, enc::ldst(IntMem::StrX, TMP2, slot_addr(header(abi::INFO_SLOT)?)?))?;
+            put(e, enc::ldst(IntMem::StrX, TMP2, slot_addr(header(frame, abi::INFO_SLOT)?)?))?;
         }
-        e.load_imm(TMP2, info.to_value().to_bits()).map_err(asm_error)?;
+        let word = info(frame);
+        if next.map(info) != Some(word) {
+            e.load_imm(TMP2, word).map_err(asm_error)?;
+        }
+    }
+
+    let mut caller_slot = 0;
+    let mut caller_code = None;
+    for (index, frame) in frames.iter().enumerate() {
         let caller = if caller_slot == 0 { BASE } else { TMP };
-        header_pair(e, header(abi::CALLER_BASE_SLOT)?, caller, TMP2)?;
-        e.load_imm(TMP2, ret_pc | kind as u64).map_err(asm_error)?;
+        header_pair(e, header(frame, abi::CALLER_BASE_SLOT)?, caller, TMP2)?;
+        let word = ret(frame, caller_code);
+        caller_code = frame.function.code();
+        let offset = 8 * u64::from(caller_slot);
+        // A large caller offset also needs TMP2 for its address calculation.
+        if frames.get(index + 1).map(|next| ret(next, caller_code)) != Some(word)
+            || (caller_slot != 0 && addsub_imm(false, false, TMP, BASE, offset).is_none())
+        {
+            e.load_imm(TMP2, word).map_err(asm_error)?;
+        }
         if caller_slot != 0 {
-            add_const_e(e, TMP, BASE, 8 * u64::from(caller_slot))?;
+            add_const_e(e, TMP, BASE, offset)?;
         }
         caller_slot = frame.base_slot;
-        caller_code = frame.function.code();
     }
     Ok(caller_code)
 }

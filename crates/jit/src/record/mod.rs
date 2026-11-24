@@ -1105,6 +1105,9 @@ impl Recorder {
         if snapshot.frames.is_empty() {
             return Ok(None);
         }
+        if snapshot.kind == crate::trace::ExitKind::Guard {
+            self.seed_parent_values(snapshot)?;
+        }
         let frames = snapshot.frames.clone();
         for frame in frames {
             let init = frame.flags == vm::frame::CONT_INIT | FRAME_CONT;

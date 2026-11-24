@@ -1175,11 +1175,20 @@ pub fn forward_load(
         Loc::Field { obj, field: Field::DictShape }
             if obj == floor && buf.op(obj) == IrOp::NEWCOMPACTDICT =>
         {
-            let Some(shape) = buf.compact_shape(buf.ins(obj).ref1()) else {
+            let Some(shape) = buf.allocation_shape(buf.ins(obj).ref1()) else {
                 return Ok(None);
             };
             let k = buf.k32(IrType::U16, u32::from(shape))?;
             adapt(buf, ins, value_memory, k)
+        }
+        Loc::Field { obj, field: Field::HdrAux } if obj == floor && buf.op(obj) == IrOp::NEWOBJ => {
+            let new = buf.ins(obj);
+            let Some(capacity) = buf.allocation_shape(new.ref1()) else {
+                return Ok(None);
+            };
+            let aux = objects::instance::aux_word(u32::from(capacity), u32::from(new.op2));
+            let aux = buf.k32(IrType::U32, aux)?;
+            adapt(buf, ins, value_memory, aux)
         }
         // NEWLIST publishes every initial slot. A density guard on a still-fresh list
         // must not force its allocation to escape.

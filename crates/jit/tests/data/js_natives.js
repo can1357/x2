@@ -67,6 +67,39 @@ export function nans(n) {
     return count;
 }
 
+class Box {
+    constructor(value) { this.value = value; }
+    read() { return this.value; }
+}
+
+export function changingFields(n) {
+    const child = new Box(3);
+    const outer = new Box(child);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if (i === n >> 2) outer.value = undefined;
+        if (i === n >> 1) outer.value = null;
+        if (i === n - (n >> 2)) outer.value = child;
+        const v = outer.read();
+        sum += v === undefined ? 7 : v === null ? 11 : v.read();
+    }
+    return sum;
+}
+
+function recur(level, shared, flag) {
+    const marker = flag ? shared : null;
+    if (level === 0) return shared.read();
+    const left = recur(level - 1, shared, flag);
+    const extra = marker === null ? 5 : marker.read();
+    return left + extra + recur(level - 1, shared, flag);
+}
+
+export function parentValues(n) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += recur(4, new Box(i), i & 1);
+    return sum;
+}
+
 const text = "hello, world";
 const wide = "h\u00e9llo\u0101";
 const codes = [104, 233, 108, 108, 111, 257];

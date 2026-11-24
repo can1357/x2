@@ -545,14 +545,8 @@ pub fn fresh_layout(ty: Gc<Type>) -> Option<FreshLayout> {
     })
 }
 
-/// The header `aux` word of a [`new`] instance of `ty` after its first `bound` inline slots
-/// were appended: capacity and limit the type's inline [`capacity`], `used` = `bound`.
-pub fn fresh_aux(rt: &Rt, ty: Gc<Type>, bound: u32) -> u32 {
-    aux_word(u32::from(capacity(rt, ty)), bound)
-}
-
 /// The `aux` word of a fresh instance with `capacity` inline slots, the first `bound` bound.
-const fn aux_word(capacity: u32, bound: u32) -> u32 {
+pub const fn aux_word(capacity: u32, bound: u32) -> u32 {
     debug_assert!(bound <= capacity && capacity <= COUNT_MASK);
     capacity | bound << USED_SHIFT | capacity << LIMIT_SHIFT
 }

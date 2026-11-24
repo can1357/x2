@@ -1923,12 +1923,8 @@ fn allocate_class_instance(
     if class.has_flags(TypeFlags::HAS_FINALIZER) {
         rec.emit(IrOp::USE, IrType::NIL, instance.0, 0)?;
     }
-    // The counts `alloc_object` writes, stored again so that `opt::mem` forwards them to the
-    // `__init__` appends' guards (the allocation then sinks when it does not escape).
-    let aux = objects::instance::fresh_aux(runtime(rec), class, 0);
-    let aux = access::k32(rec, aux)?;
-    let aux_field = rec.emit(IrOp::FREF, IrType::PTR, instance.0, Field::HdrAux as u16)?;
-    rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
+    let capacity = objects::instance::capacity(runtime(rec), class);
+    rec.ir().note_allocation_shape(class_ref, capacity);
     Ok(instance)
 }
 
@@ -2304,8 +2300,7 @@ fn enumerate_class(callee: Value) -> Option<Gc<Type>> {
 }
 
 /// `enumerate(x)` of an exact list or tuple `x`, built as `enumerate.__new__` builds it,
-/// which runs no Python: `iter(x)` (`NEWITER`), the instance (`NEWOBJ`, its fresh `hdr.aux`
-/// counts stored again so that `opt::mem` forwards them to the row's guards), its source in
+/// which runs no Python: `iter(x)` (`NEWITER`), the instance (`NEWOBJ`), its source in
 /// field 0 and the count 0 in field 1. The sink pass removes it, its iterator and a fresh
 /// tuple it iterates when the loop over it is unrolled into the trace and nothing else sees
 /// them (nested sinking). The instance's ref.
@@ -2321,10 +2316,8 @@ fn new_enumerate(
     let tuple = rec.ir().ty(sequence).base() == IrType::TUPLE;
     let source = iter::new_seq_iter(rec, sequence, tuple)?;
     let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
-    let aux = objects::instance::fresh_aux(runtime(rec), class, 0);
-    let aux = access::k32(rec, aux)?;
-    let aux_field = rec.emit(IrOp::FREF, IrType::PTR, it.0, Field::HdrAux as u16)?;
-    rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
+    let capacity = objects::instance::capacity(runtime(rec), class);
+    rec.ir().note_allocation_shape(class_ref, capacity);
     let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
     rec.emit(IrOp::ISTORE, IrType::NIL, source_word.0, source.0)?;
     let zero = ir_ok(rec.ir().kint(0))?;

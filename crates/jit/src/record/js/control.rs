@@ -371,7 +371,7 @@ fn store_field(rec: &mut Recorder, it: IrRef, field: u32, value: IrRef) -> RecRe
 }
 
 /// A new builtin array value iterator over `list`, as `Array.prototype.values` makes it:
-/// the instance (`NEWOBJ`, its fresh `hdr.aux` stored so that `opt::mem` forwards it), the
+/// the instance (`NEWOBJ`, its inline capacity known to the recorder), the
 /// list, index 0 and the value kind in its fields. The sink pass removes it when only the
 /// trace's steps see it.
 fn new_iterator(rec: &mut Recorder, list: IrRef) -> RecResult<IrRef> {
@@ -379,9 +379,7 @@ fn new_iterator(rec: &mut Recorder, list: IrRef) -> RecResult<IrRef> {
     let rt = access::runtime(rec);
     let class_ref = rec.kobj(class.value(rt))?;
     let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
-    let aux = access::k32(rec, instance::fresh_aux(rt, class, 0))?;
-    let aux_field = rec.emit(IrOp::FREF, IrType::PTR, it.0, Field::HdrAux as u16)?;
-    rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
+    rec.ir().note_allocation_shape(class_ref, instance::capacity(rt, class));
     let zero = rec.kint(0)?;
     let kind = rec.kint(ARRAY_ITER_VALUES)?;
     for (field, value) in [(ARRAY_ITER_SOURCE, list), (ARRAY_ITER_INDEX, zero), (ARRAY_ITER_KIND, kind)] {

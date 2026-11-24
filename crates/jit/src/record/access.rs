@@ -102,6 +102,18 @@ pub(super) fn guard_type_is(rec: &mut Recorder, object: IrRef, ty: Gc<Type>) -> 
     rec.guard(IrOp::EQ, loaded, expected)
 }
 
+/// Guard a recorded shape: identity belongs to each receiver, but the mutable version
+/// belongs to the class. Multiple instances in the trace share the latter guard (or
+/// its invalidation dependency). NEWOBJ's class identity forwards from the allocation.
+fn guard_shape(rec: &mut Recorder, object: IrRef, observed: Value, version: u32) -> RecResult<()> {
+    let rt = runtime(rec);
+    let class = rt.type_of(observed);
+    let class_value = class.value(rt);
+    let class_ref = rec.kobj(class_value)?;
+    guard_type_is(rec, object, class)?;
+    crate::deps::guard_version(rec, class_value, class_ref, Field::TypeVersion, version, class.version.get())
+}
+
 /// The value of slot `slot` for a use that stores it into `Value` memory or passes it as a
 /// `val`: its ref of any type ([`Recorder::get_val`]), except a wide int (`i64`), which is
 /// narrowed to an immediate `int` (guarded) when it was one at recording, else boxed
@@ -514,7 +526,7 @@ fn emit_load(
     version: u32,
     plan: Load,
 ) -> RecResult<IrRef> {
-    guard_type_version(rec, object, version)?;
+    guard_shape(rec, object, receiver, version)?;
     match plan {
         Load::Inline(index) => {
             let slot = inline_slot(rec, object, index)?;
@@ -549,10 +561,16 @@ fn emit_load(
         }
         Load::UnshadowedInline(value) => {
             let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
-            let mask = k32(rec, LIMIT_MASK)?;
-            let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
-            let zero = k32(rec, 0)?;
-            rec.guard(IrOp::NE, limit, zero)?;
+            if Gc::<Instance>::downcast(receiver).is_some_and(|instance| instance.used() != 0) {
+                // Materializing a dict retires all inline slots: a used slot also
+                // rules out a shadowing dict, and this guard covers a method's reads.
+                guard_used(rec, aux, 0)?;
+            } else {
+                let mask = k32(rec, LIMIT_MASK)?;
+                let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+                let zero = k32(rec, 0)?;
+                rec.guard(IrOp::NE, limit, zero)?;
+            }
             rec.constant(value)
         }
         Load::Unshadowed {
@@ -735,12 +753,17 @@ pub(super) fn js_table(
 /// instance's `used` count covers it.
 fn inline_slot(rec: &mut Recorder, object: IrRef, index: u32) -> RecResult<IrRef> {
     let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+    guard_used(rec, aux, index)?;
+    let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
+    rec.emit(IrOp::IREF, IrType::PTR, object.0, lit)
+}
+
+/// Proves inline slot `index` is initialized (not necessarily bound).
+fn guard_used(rec: &mut Recorder, aux: IrRef, index: u32) -> RecResult<()> {
     let mask = k32(rec, USED_MASK)?;
     let used = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
     let needed = k32(rec, (index + 1) << USED_SHIFT)?;
-    rec.guard(IrOp::UGE, used, needed)?;
-    let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
-    rec.emit(IrOp::IREF, IrType::PTR, object.0, lit)
+    rec.guard(IrOp::UGE, used, needed)
 }
 
 /// `LOAD_ATTR`: the `_DICT`, `_CLASS` and `_MODULE` plans (and those entries of `_POLY`)
@@ -1465,7 +1488,7 @@ fn store_inline(rec: &mut Recorder, at: StoreAt, version: u32, index: u32) -> Re
         return Ok(false);
     };
     let value = value_ref(rec, at.value)?;
-    guard_type_version(rec, receiver, version)?;
+    guard_shape(rec, receiver, object, version)?;
     if bound {
         let slot = inline_slot(rec, receiver, index)?;
         let old = rec.emit(IrOp::ILOAD, IrType::VAL, slot.0, 0)?;

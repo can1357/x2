@@ -509,7 +509,7 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
   plus the inline area's offset) and `None` inline items. A compact `NEWCOMPACTDICT` holds its
   frozen literal template and a private inline value window. After guarding the shape, native
   code addresses a slot directly from the receiver; the lookup table belongs to the template. For an instance, exactly what
-  `alloc_object` does (`objects::instance::fresh_layout`/`fresh_aux`): `hdr.aux` with the
+  `alloc_object` does (`objects::instance::fresh_layout`/`FreshLayout::aux`): `hdr.aux` with the
   capacity, limit and bound count, the bound inline slots `None`, every trailing field
   `UNBOUND`. Both backends implement it (`asm::inline_alloc_plan`, `arm64::inline_alloc`,
   `x64::inline_alloc`); the GC side of the contract is docs/contracts/gc.md "Inline allocation
@@ -518,8 +518,10 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
   for types with a finalizer (`HAS_FINALIZER`, registered by `finish_object`; the flag only
   appears with a namespace change, which fails the `type.version` guard the recorder emits
   before every `NEWOBJ`).
-- **The slow block** stays inline after the fast path: every allocation evicts the
-  call-clobbered registers first, on both paths.
+- **The slow block** stays inline after the fast path. On AArch64 a cursor bump does not
+  evict live call-clobbered registers: only the refill block saves them on the native
+  stack, which the collector scans, and restores them before either continuation. On
+  x86-64 the allocator evicts call-clobbered registers before the allocation.
 - **No check needed for** stress and verify modes: the cursor refill enforces both, and stress
   grants one slot per refill. The guard and the GC-point rule are unchanged: the instruction
   is a GC point on every path.
@@ -707,9 +709,10 @@ iterator's (kind 2) are `FSTORE rangeit.current` and `FSTORE rangeit.remaining`;
 forwards its step (1, never stored).
 
 A class call's instance (`record::calls::class_call`) sinks when its inlined `__init__` and
-the rest of the trace only store into it and read it back: the recorder stores the fresh
-`hdr.aux` counts (`objects::instance::fresh_aux`) right after the `NEWOBJ`, and `opt::mem`
-forwards `hdr.type` of a fresh `NEWOBJ` to its class (`KPTR`) and an inline value read before
+the rest of the trace only store into it and read it back: the recorder notes the
+immutable inline capacity of its class. `opt::mem` forwards the initial `hdr.aux` counts
+from that capacity and the allocation's bound count, `hdr.type` to its class (`KPTR`),
+and an inline value read before
 any store to `None` (below the bound count) or `UNBOUND` (a trailing field: the `NoDict`
 shadow check), so the appends' guards fold away. `ISTORE` through `IREF alloc i` of a
 `NEWOBJ` is a sunk store at any `i`: at or above the bound count it is an append, which the
@@ -1012,7 +1015,12 @@ frame's) stays the side trace's `BASE`, so slot numbers mean the same thing in b
     same function `KOBJ`, base slot, `ret_dst` and `FrameData`.
   - Every snapshot repeats the live markers unchanged, so `depth` counts them.
   - A `RETURN` pops an inherited frame like one the trace pushed itself.
-  - The slot map starts empty, so slots load with `SLOAD`.
+  - At a function-frame guard exit, the parent's restore entries prove constants and
+    raw boxing types in the virtual frames. The child roots constants and reads typed
+    slots with unchecked `SLOAD_PARENT` before the first collection point. Slots
+    sharing a GPR and boxing type may share the loaded value. Wide and sunk values do
+    not use this rule. The head still writes the boxed values and snapshots still
+    reconstruct the virtual frames; an interpreter observation is never proof.
   - The recorder's `max_top`/`max_frames` include the seeded frames.
 - **Room.** A patched side trace is entered by a branch from its parent's exit, so no entry
   check of its own runs. Installing it must widen the room check of its root trace, and so of
@@ -1516,7 +1524,12 @@ object is guarded by type (`hdr.type == method`) and `FLOAD method.func` == the 
 `FLOAD method.self` bound first, so a fresh method each iteration (a classmethod) hits too.
 Class attributes and methods behind the `NoDict` shadow check (an instance with a `__dict__`
 field) guard the instance's capacity (`hdr.aux & 0xff`) and `ILOAD(IREF obj, capacity +
-field) == UNBOUND`. `LOAD_ATTR_PROPERTY`/`_GETSET` and `STORE_ATTR_PROPERTY` are the generic
+field) == UNBOUND`. While attributes are inline, a nonzero `used` or `limit` also rules
+out a materialized dict; a `used` guard can cover both method lookup and field access.
+A bound inline or trailing field load guards its observed heap tag, number tag or singleton
+(`None`, booleans, JS `undefined`) at the load. This one guard excludes `UNBOUND` and
+supplies the typed value to subsequent users; a changed tag exits at the attribute read.
+`LOAD_ATTR_PROPERTY`/`_GETSET` and `STORE_ATTR_PROPERTY` are the generic
 `getattr`/`setattr` helpers at depth 0 (inside an inlined frame the call falls back). `LOAD_METHOD` of a `staticmethod`/`classmethod` (sites the interpreter keeps generic) is
 resolved at recording (`mro::lookup_cached`, `attrs::shadow_check`, `descr::wrapped_callable`):
 the receiver's type version (a class receiver: metatype `type` and its own version) and the

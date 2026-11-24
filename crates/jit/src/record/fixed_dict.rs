@@ -118,7 +118,7 @@ fn compact_dict(
 ) -> RecResult<IrRef> {
     helpers::guard_unobserved_allocs(rec)?;
     let template = rec.kobj(plan.template)?;
-    rec.ir.note_compact_shape(template, plan.shape);
+    rec.ir.note_allocation_shape(template, plan.shape);
     let count = u16::try_from(values.len()).map_err(|_| Abort("literal too wide"))?;
     let dict = rec.emit(IrOp::NEWCOMPACTDICT, IrType::DICT.guarded(), template.0, count)?;
     if count != 0 {
